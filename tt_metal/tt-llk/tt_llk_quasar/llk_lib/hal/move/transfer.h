@@ -7,8 +7,8 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
+#include "../utils/operation.h"
 #include "ckernel_ops.h"
 #include "types.h"
 
@@ -118,21 +118,6 @@ struct Transfer
 
 namespace detail
 {
-
-template <typename T>
-inline constexpr bool is_transfer_v = false;
-
-template <typename Source, typename Destination>
-inline constexpr bool is_transfer_v<Transfer<Source, Destination>> = true;
-
-template <typename T>
-inline constexpr bool is_debug_transfer_v = false;
-
-template <>
-inline constexpr bool is_debug_transfer_v<Transfer<SrcA, Dest>> = true;
-
-template <>
-inline constexpr bool is_debug_transfer_v<Transfer<SrcB, Dest>> = true;
 
 constexpr bool is_valid_single_rows(const RowCount rows)
 {
@@ -349,64 +334,141 @@ constexpr std::uint32_t encode(const Transfer<SrcB, SrcA> t)
 
 } // namespace detail
 
-/** @brief Encode one compile-time-validated @ref Transfer without issuing it. */
-template <auto Descriptor>
-[[nodiscard]] constexpr std::enable_if_t<detail::is_transfer_v<std::remove_cv_t<decltype(Descriptor)>>, hal::Operation> operation()
+namespace detail
 {
-    if constexpr (detail::check_transfer<Descriptor>())
+
+/** @brief Encode a validated transfer; a rejected one yields a placeholder so its diagnostic does not cascade. */
+template <auto Descriptor, bool Debug = false>
+constexpr hal::Operation checked_operation()
+{
+    if constexpr (check_transfer<Descriptor>())
     {
-        constexpr auto op = hal::detail::make_operation(detail::encode(Descriptor));
-        return op;
+        if constexpr (Debug)
+        {
+            return hal::detail::make_operation(encode<true>(Descriptor));
+        }
+        else
+        {
+            return hal::detail::make_operation(encode(Descriptor));
+        }
     }
     return hal::detail::make_operation(TT_OP_NOP);
 }
 
-/** @brief Lower a single transfer through its normal validated encoder. */
-template <typename Source, typename Destination, Transfer<Source, Destination> Descriptor>
-constexpr auto as_sequence(std::integral_constant<Transfer<Source, Destination>, Descriptor>)
+} // namespace detail
+
+/** @brief Encoders that return the instruction without issuing it, one per route. */
+namespace operation
 {
-    return hal::Sequence<operation<Descriptor>()> {};
+
+/** @brief Encode one `MOVA2D` (`SrcA` to `Dest`) without issuing it. */
+template <Transfer<SrcA, Dest> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
+{
+    return detail::checked_operation<Descriptor>();
 }
 
-/** @brief Return the instruction count (`1`) of a compile-time-validated @ref Transfer. */
-template <auto Descriptor>
-[[nodiscard]] constexpr std::enable_if_t<detail::is_transfer_v<std::remove_cv_t<decltype(Descriptor)>>, std::uint32_t> instruction_count()
+/** @brief Encode one `MOVB2D` (`SrcB` to `Dest`) without issuing it. */
+template <Transfer<SrcB, Dest> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
 {
-    if constexpr (detail::check_transfer<Descriptor>())
-    {
-        return 1u;
-    }
-    return 0u;
+    return detail::checked_operation<Descriptor>();
 }
 
-/** @brief Issue one compile-time-validated @ref Transfer as an immediate instruction (`-ftt-nttp`). */
-template <auto Descriptor>
-inline __attribute__((always_inline)) std::enable_if_t<detail::is_transfer_v<std::remove_cv_t<decltype(Descriptor)>>> transfer()
+/** @brief Encode one `MOVD2A` (`Dest` to `SrcA`) without issuing it. */
+template <Transfer<Dest, SrcA> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
 {
-    hal::run(hal::sequence<Descriptor>);
+    return detail::checked_operation<Descriptor>();
+}
+
+/** @brief Encode one `MOVD2B` (`Dest` to `SrcB`) without issuing it. */
+template <Transfer<Dest, SrcB> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
+{
+    return detail::checked_operation<Descriptor>();
+}
+
+/** @brief Encode one `MOVB2A` (`SrcB` to `SrcA`) without issuing it. */
+template <Transfer<SrcB, SrcA> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
+{
+    return detail::checked_operation<Descriptor>();
+}
+
+} // namespace operation
+
+/** @brief Issue one `MOVA2D` (`SrcA` to `Dest`) as an immediate instruction. */
+template <Transfer<SrcA, Dest> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
+}
+
+/** @brief Issue one `MOVB2D` (`SrcB` to `Dest`) as an immediate instruction. */
+template <Transfer<SrcB, Dest> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
+}
+
+/** @brief Issue one `MOVD2A` (`Dest` to `SrcA`) as an immediate instruction. */
+template <Transfer<Dest, SrcA> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
+}
+
+/** @brief Issue one `MOVD2B` (`Dest` to `SrcB`) as an immediate instruction. */
+template <Transfer<Dest, SrcB> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
+}
+
+/** @brief Issue one `MOVB2A` (`SrcB` to `SrcA`) as an immediate instruction. */
+template <Transfer<SrcB, SrcA> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
 }
 
 /** @brief Debug moves (`MOVDBGA2D`, `MOVDBGB2D`) bypassing source-bank ready waits (`src_mask = 0`). */
 namespace debug
 {
 
-/** @brief Encode `MOVDBGA2D` or `MOVDBGB2D` without issuing it. */
-template <auto Descriptor>
-[[nodiscard]] constexpr std::enable_if_t<detail::is_debug_transfer_v<std::remove_cv_t<decltype(Descriptor)>>, hal::Operation> operation()
+/** @brief Encoders that return the debug instruction without issuing it. */
+namespace operation
 {
-    if constexpr (detail::check_transfer<Descriptor>())
-    {
-        constexpr auto op = hal::detail::make_operation(detail::encode<true>(Descriptor));
-        return op;
-    }
-    return hal::detail::make_operation(TT_OP_NOP);
+
+/** @brief Encode one `MOVDBGA2D` (`SrcA` to `Dest`) without issuing it. */
+template <Transfer<SrcA, Dest> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
+{
+    return detail::checked_operation<Descriptor, true /*Debug*/>();
 }
 
-/** @brief Issue one compile-time-validated debug move (`MOVDBGA2D` or `MOVDBGB2D`). */
-template <auto Descriptor>
-inline __attribute__((always_inline)) std::enable_if_t<detail::is_debug_transfer_v<std::remove_cv_t<decltype(Descriptor)>>> transfer()
+/** @brief Encode one `MOVDBGB2D` (`SrcB` to `Dest`) without issuing it. */
+template <Transfer<SrcB, Dest> Descriptor>
+[[nodiscard]] constexpr hal::Operation transfer()
 {
-    hal::detail::run_immediate<static_cast<std::uint32_t>(debug::operation<Descriptor>())>();
+    return detail::checked_operation<Descriptor, true /*Debug*/>();
+}
+
+} // namespace operation
+
+/** @brief Issue one `MOVDBGA2D` (`SrcA` to `Dest`) as an immediate instruction. */
+template <Transfer<SrcA, Dest> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
+}
+
+/** @brief Issue one `MOVDBGB2D` (`SrcB` to `Dest`) as an immediate instruction. */
+template <Transfer<SrcB, Dest> Descriptor>
+inline __attribute__((always_inline)) void transfer()
+{
+    hal::detail::run_immediate<operation::transfer<Descriptor>().word>();
 }
 
 } // namespace debug

@@ -17,7 +17,7 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/live-start.cpp 2>&1 | FileCheck %s --check-prefix=LIVE
 //
 // EMPTY: error: static assertion failed: A HAL sequence must not be empty
-// STEP: error: static assertion failed: Sequence requires a HAL Operation, Sequence or supported descriptor
+// STEP: error: static assertion failed: Sequence requires a HAL Operation or Sequence; encode descriptors with their operation:: encoder
 // LIVE: is not a constant expression
 // FORBIDDEN: error: static assertion failed: Replay cannot record REPLAY, MOP, MOP_CFG, RV_WRCFG, RV_UNPACR or RV_PACR
 // OVERFLOW: error: static assertion failed: Replay range must be nonempty and fit in the active bank
@@ -97,9 +97,9 @@ void probe()
 void probe()
 {
     namespace rwc = hal::rwc;
-    // One descriptor expands to two words. Counting descriptors would miss this overflow.
+    // One counter update encodes to two words. Counting updates would miss this overflow.
     constexpr rwc::Counters step {.src_a = rwc::Set(1), .dest = rwc::Set(2)};
-    hal::replay::record<hal::replay::BUFFER_SIZE<> - 1>(hal::sequence<step>);
+    hal::replay::record<hal::replay::BUFFER_SIZE<> - 1>(rwc::operation::set<step>());
 }
 
 //--- subrange.cpp

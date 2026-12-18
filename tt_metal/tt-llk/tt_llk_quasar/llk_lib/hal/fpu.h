@@ -12,13 +12,14 @@
  *
  * All descriptors are compile-time NTTP aggregates (`-ftt-nttp`) validated at compile time via
  * `static_assert`. Each descriptor can be issued directly (`hal::fpu::*`), encoded to a
- * `constexpr hal::Operation` (`hal::fpu::operation::*`) for MOP or runtime selection, or composed
- * into a static sequence (`hal::sequence<...>`) for `hal::run` and `hal::replay::record`.
+ * `constexpr hal::Operation` (`hal::fpu::operation::*`) for MOP or runtime selection, and those
+ * operations compose into a static sequence (`hal::sequence<...>`) for `hal::run` and `hal::replay::record`.
  *
  * @code
  * #include "hal/fpu.h"
  * #include "hal/replay.h"       // for hal::replay::record
  * #include "hal/rwc/addr_mod.h" // for hal::rwc::addr_mod<0..7>
+ * #include "hal/sequence.h"     // for hal::sequence
  *
  * namespace fpu = hal::fpu;
  * namespace rwc = hal::rwc;
@@ -37,8 +38,8 @@
  * }>();
  *
  * constexpr auto body = hal::sequence<
- *     fpu::Matmul {.address_modifier = rwc::addr_mod<0>},
- *     fpu::Matmul {.address_modifier = rwc::addr_mod<1>, .clear_dvalid = rwc::ClearDvalid::SrcA}>;
+ *     fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<0>}>(),
+ *     fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<1>, .clear_dvalid = rwc::ClearDvalid::SrcA}>()>;
  * const auto image = hal::replay::record<0>(body);
  * @endcode
  *

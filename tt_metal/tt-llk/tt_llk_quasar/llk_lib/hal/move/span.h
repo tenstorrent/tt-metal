@@ -9,43 +9,44 @@
 #include <type_traits>
 #include <utility>
 
+#include "../sequence.h"
 #include "transfer.h"
 
 /**
- * @brief Compile-time greedy multi-row move planner (`hal::move::Span`).
+ * @brief Compile-time greedy multi-row move planner behind the `hal::move` factories (`factories.h`).
  *
- * Compose multiple transfers or spans with `hal::sequence<a, b>`. Use its `.count` for the
- * total instruction count and `hal::run(hal::sequence<a, b>)` to issue them in order.
+ * A planned move lowers a run of rows into consecutive 8-, 4- and 1-row @ref hal::move::Transfer
+ * instructions and returns them as one `hal::Sequence`.
  *
  * @note Address-modifier contract (unverifiable from `AddrModId` alone):
- *       - `address_modifier` applies to every intermediate instruction and MUST keep traversal RWC
- *         counters stationary (use Layer 1 @ref hal::move::Transfer for counter-incrementing loops).
- *       - `final_address_modifier` defaults to `address_modifier` when unset and applies once to
- *         the final instruction.
+ *       - The intermediate modifier applies to every instruction but the last and MUST keep
+ *         traversal RWC counters stationary (use @ref hal::move::Transfer for counter-incrementing loops).
+ *       - The final modifier defaults to the intermediate one when unset and applies once to the
+ *         final instruction.
  * @note Effective addressing: see `transfer.h` for alignment, non-wraparound, `SyncHalf` bank
  *       bounds, synchronization, and format rules. Additionally, `MOVD2B` transpose derives
- *       `start_col` from `(to.row + SrcB_RWC)[3:0]`, so face-relative transpose spans require a
+ *       `start_col` from `(to.row + SrcB_RWC)[3:0]`, so face-relative transposes require a
  *       face-aligned `SrcB` RWC (and partial transposes require `(effective_srcb % 16) + rows <= 16`).
  */
 namespace hal::move
+{
+
+namespace detail
 {
 
 /** @brief Compile-time run of rows lowered into consecutive @ref Transfer instructions. */
 template <typename Source, typename Destination>
 struct Span
 {
-    static_assert(detail::is_valid_route_v<Source, Destination>, "Unsupported hal::move endpoint pair");
+    static_assert(is_valid_route_v<Source, Destination>, "Unsupported hal::move endpoint pair");
 
     Source from {};
     Destination to {};
     RowCount rows {0u};
-    hal::rwc::AddrModId address_modifier = detail::UNSET_ADDR_MOD;
+    hal::rwc::AddrModId address_modifier = UNSET_ADDR_MOD;
     OptionalAddrMod final_address_modifier {};
     RouteOptions<Source, Destination> options {};
 };
-
-namespace detail
-{
 
 template <typename T>
 inline constexpr bool is_span_v = false;
@@ -262,13 +263,14 @@ constexpr EncodedPlan<Count> plan_ops(const Span<Source, Destination>& span)
 template <PlanMeta Meta>
 constexpr bool check_plan()
 {
-    static_assert(Meta.error != PlanError::InvalidDescriptor, "Span must specify non-zero rows, valid address modifiers, and valid DestAccess/route options");
-    static_assert(Meta.error != PlanError::SourceOverflow, "Span from.row + rows exceeds source register capacity");
-    static_assert(Meta.error != PlanError::DestinationOverflow, "Span to.row + rows exceeds destination register capacity");
+    static_assert(
+        Meta.error != PlanError::InvalidDescriptor, "Planned move must specify non-zero rows, valid address modifiers, and valid DestAccess/route options");
+    static_assert(Meta.error != PlanError::SourceOverflow, "Planned move from.row + rows exceeds source register capacity");
+    static_assert(Meta.error != PlanError::DestinationOverflow, "Planned move to.row + rows exceeds destination register capacity");
     static_assert(
         Meta.error != PlanError::InvalidTransposeRange,
-        "MOVD2B transpose span must stay within one 16-row face (partial) or start face-aligned with a multiple of 16 rows (multi-face)");
-    static_assert(Meta.error != PlanError::NoLegalTransfer, "Span cannot be decomposed into legal MOV instructions");
+        "MOVD2B planned transpose must stay within one 16-row face (partial) or start face-aligned with a multiple of 16 rows (multi-face)");
+    static_assert(Meta.error != PlanError::NoLegalTransfer, "Planned move cannot be decomposed into legal MOV instructions");
     return Meta.error == PlanError::None;
 }
 
@@ -279,33 +281,22 @@ constexpr auto plan_sequence(std::index_sequence<Is...>)
     return hal::Sequence<hal::detail::make_operation(encoded.ops[Is])...> {};
 }
 
-} // namespace detail
-
-/** @brief Return the exact number of `MOV*` instructions @ref transfer<SpanDesc>() emits (e.g., for `hal::replay::record`). */
-template <auto SpanDesc>
-[[nodiscard]] constexpr std::enable_if_t<detail::is_span_v<std::remove_cv_t<decltype(SpanDesc)>>, std::uint32_t> instruction_count()
+/** @brief Lower a validated planned move to its ordered MOV operations. */
+template <auto Descriptor>
+constexpr auto plan()
 {
-    constexpr detail::PlanMeta meta = detail::plan_meta(SpanDesc);
-    if constexpr (detail::check_plan<meta>())
+    constexpr PlanMeta meta = plan_meta(Descriptor);
+    if constexpr (check_plan<meta>())
     {
-        return meta.count;
+        return plan_sequence<Descriptor>(std::make_index_sequence<meta.count> {});
     }
-    return 0u;
+    else
+    {
+        // A placeholder keeps the rejected plan's diagnostic from cascading.
+        return hal::Sequence<hal::detail::make_operation(TT_OP_NOP)> {};
+    }
 }
 
-/** @brief Lower the validated span to its ordered MOV operations. */
-template <typename Source, typename Destination, Span<Source, Destination> Descriptor>
-constexpr auto as_sequence(std::integral_constant<Span<Source, Destination>, Descriptor>)
-{
-    constexpr auto count = instruction_count<Descriptor>();
-    return detail::plan_sequence<Descriptor>(std::make_index_sequence<count> {});
-}
-
-/** @brief Emit a compile-time @ref Span as immediate `MOV*` instructions. */
-template <auto SpanDesc>
-inline __attribute__((always_inline)) std::enable_if_t<detail::is_span_v<std::remove_cv_t<decltype(SpanDesc)>>> transfer()
-{
-    hal::run(hal::sequence<SpanDesc>);
-}
+} // namespace detail
 
 } // namespace hal::move

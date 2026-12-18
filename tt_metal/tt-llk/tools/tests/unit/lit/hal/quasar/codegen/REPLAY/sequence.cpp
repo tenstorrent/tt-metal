@@ -25,11 +25,12 @@ namespace replay = hal::replay;
 
 // llk_math_gather_compress: release SrcB only after the final gather.
 template <unsigned Mod>
-constexpr mv::Transfer<mv::SrcB, mv::Dest> gather {.from = {0u}, .to = {0u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<Mod>};
+constexpr auto gather =
+    mv::operation::transfer<mv::Transfer<mv::SrcB, mv::Dest> {.from = {0u}, .to = {0u}, .rows = mv::rows::Four, .address_modifier = rwc::addr_mod<Mod>}>();
 constexpr auto release_b = hal::tensix_registers::SrcB.operation().clear_dvalid();
 
 // Direct issue accepts the same encoder results as replay, without wrappers.
-constexpr auto gather_pair = hal::sequence<mv::operation<gather<0>>(), mv::operation<gather<2>>()>;
+constexpr auto gather_pair = hal::sequence<gather<0>, gather<2>>;
 static_assert(std::is_same_v<decltype(hal::sequence<gather_pair, release_b>), decltype(hal::sequence<gather<0>, gather<2>, release_b>)>);
 
 extern "C" __attribute__((noinline, used)) void gather_direct()
@@ -87,7 +88,7 @@ extern "C" __attribute__((noinline, used)) void mixed_counters()
 {
     constexpr rwc::Counters setup {.src_a = rwc::Step(4u), .src_b = rwc::Set(16u), .dest = rwc::Set(64u)};
     constexpr auto tail = hal::sequence<gather<2>, release_b>;
-    const auto image    = replay::record<27>(hal::sequence<setup, tail>);
+    const auto image    = replay::record<27>(hal::sequence<rwc::operation::set<setup>(), tail>);
     static_assert(image.count == 5);
     image.subrange<3, 2>().run();
 }
@@ -105,11 +106,11 @@ extern "C" __attribute__((noinline, used)) void reference_mixed_counters()
 
 // llk_math_transpose_dest: the same program fills half or all of a Math bank.
 constexpr auto hold       = rwc::addr_mod<1>;
-constexpr auto read_faces = mv::transpose_rows(mv::Dest {0}, mv::SrcB {0}, mv::rows::faces<4>(), hold);
-constexpr auto write_f0   = mv::copy_face(mv::SrcB {0}, mv::Dest {0}, hold);
-constexpr auto write_f1   = mv::copy_face(mv::SrcB {16}, mv::Dest {32}, hold);
-constexpr auto write_f2   = mv::copy_face(mv::SrcB {32}, mv::Dest {16}, hold);
-constexpr auto write_f3   = mv::copy_face(mv::SrcB {48}, mv::Dest {48}, hold);
+constexpr auto read_faces = mv::operation::transpose_rows<mv::Dest {0}, mv::SrcB {0}, mv::rows::faces<4>(), hold>();
+constexpr auto write_f0   = mv::operation::copy_face<mv::SrcB {0}, mv::Dest {0}, hold>();
+constexpr auto write_f1   = mv::operation::copy_face<mv::SrcB {16}, mv::Dest {32}, hold>();
+constexpr auto write_f2   = mv::operation::copy_face<mv::SrcB {32}, mv::Dest {16}, hold>();
+constexpr auto write_f3   = mv::operation::copy_face<mv::SrcB {48}, mv::Dest {48}, hold>();
 constexpr auto transpose  = hal::sequence<read_faces, write_f0, write_f1, write_f2, write_f3>;
 constexpr auto writes     = hal::sequence<write_f0, write_f1, write_f2, write_f3>;
 static_assert(std::is_same_v<decltype(transpose), decltype(hal::sequence<read_faces, writes>)>);

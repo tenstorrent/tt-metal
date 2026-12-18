@@ -196,6 +196,7 @@ static_assert(hal::fpu::operation::shift_srcb<hal::fpu::ShiftSrcB {.address_modi
 
 //--- standalone.cpp
 #include "hal/fpu.h"
+#include "hal/sequence.h"
 
 namespace fpu = hal::fpu;
 namespace rwc = hal::rwc;
@@ -326,18 +327,19 @@ static_assert(
     TT_OP_SHIFTXB(7u, 1u, 63u));
 
 constexpr auto all_six = hal::sequence<
-    fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = rwc::AddrModId {0}},
-    fpu::EltwiseDi {
+    fpu::operation::eltwise<fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = rwc::AddrModId {0}}>(),
+    fpu::operation::eltwise_di<fpu::EltwiseDi {
         .operation        = fpu::EltwiseOperation::Multiply,
         .address_modifier = rwc::AddrModId {1},
         .src_a_row_offset = 4u,
         .src_b_row_offset = 8u,
         .dest_row_offset  = 12u,
-    },
-    fpu::Matmul {.address_modifier = rwc::AddrModId {2}},
-    fpu::MatmulDi {.address_modifier = rwc::AddrModId {3}, .src_a_row_offset = 16u, .src_b_row_offset = 32u, .dest_row_offset = 48u},
-    fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = rwc::AddrModId {4}},
-    fpu::ShiftSrcB {.address_modifier = rwc::AddrModId {5}, .src_b_row_offset = 16u}>;
+    }>(),
+    fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::AddrModId {2}}>(),
+    fpu::operation::matmul_di<fpu::MatmulDi {
+        .address_modifier = rwc::AddrModId {3}, .src_a_row_offset = 16u, .src_b_row_offset = 32u, .dest_row_offset = 48u}>(),
+    fpu::operation::pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = rwc::AddrModId {4}}>(),
+    fpu::operation::shift_srcb<fpu::ShiftSrcB {.address_modifier = rwc::AddrModId {5}, .src_b_row_offset = 16u}>()>;
 static_assert(decltype(all_six)::count == 6u);
 
 //--- four-row-variant.cpp
@@ -631,9 +633,10 @@ constexpr auto bad = hal::fpu::operation::matmul_di<hal::fpu::MatmulDi {
 
 //--- sequence-invalid-desc.cpp
 #include "hal/fpu.h"
+#include "hal/sequence.h"
 constexpr auto bad = hal::sequence<
-    hal::fpu::Matmul {.address_modifier = hal::rwc::AddrModId {0}},
-    hal::fpu::MatmulDi {.address_modifier = hal::rwc::AddrModId {1}, .dest_row_offset = 6u}>;
+    hal::fpu::operation::matmul<hal::fpu::Matmul {.address_modifier = hal::rwc::AddrModId {0}}>(),
+    hal::fpu::operation::matmul_di<hal::fpu::MatmulDi {.address_modifier = hal::rwc::AddrModId {1}, .dest_row_offset = 6u}>()>;
 
 //--- direct-issuer-invalid.cpp
 #include "hal/fpu.h"

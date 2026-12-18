@@ -5,9 +5,7 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
 #include "ckernel_ops.h"
@@ -25,7 +23,7 @@ namespace hal::fpu
  *       max-pool reads as the format identity such as `-inf`, rather than written zeros), requires
  *       `SrcB` datums to be `0` or `1` with matching `SrcA`/`SrcB` formats, and leaves `Dest` rows
  *       past row `+0` in the row group architecturally undefined.
- * @note `Sum` (`GAPOOL`) is affected by a nonzero fidelity counter in Quasar RTL; clear or schedule
+ * @note `Sum` (`GAPOOL`) is affected by a nonzero fidelity counter on Quasar; clear or schedule
  *       fidelity phases intentionally.
  * @note Immediate `dest_row_offset` is validated against `[0, 1023]` (16-bit Dest geometry); keep
  *       effective addresses within `[0, 511]` in 32-bit Dest mode and within the active half in
@@ -69,13 +67,6 @@ template <Pool Descriptor>
 }
 
 } // namespace operation
-
-/** @brief Lower a @ref Pool descriptor into `hal::sequence<...>`. */
-template <Pool Descriptor>
-constexpr auto as_sequence(std::integral_constant<Pool, Descriptor>)
-{
-    return hal::Sequence<operation::pool<Descriptor>()> {};
-}
 
 /** @brief Issue one global pooling instruction immediately (`GAPOOL` or `GMPOOL`). */
 template <Pool Descriptor>

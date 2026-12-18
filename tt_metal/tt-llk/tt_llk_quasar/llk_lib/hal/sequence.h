@@ -28,37 +28,43 @@ constexpr auto operator+(Sequence<Left...>, Sequence<Right...>)
     return Sequence<Left..., Right...> {};
 }
 
-template <typename T, T Step>
-constexpr auto as_sequence(std::integral_constant<T, Step>)
+template <typename T>
+inline constexpr bool is_sequence_v = false;
+
+template <Operation... Ops>
+inline constexpr bool is_sequence_v<Sequence<Ops...>> = true;
+
+/** @brief Lift one step to a Sequence: an Operation becomes a one-instruction Sequence. */
+template <auto Step>
+constexpr auto lift()
 {
+    using T = std::remove_cv_t<decltype(Step)>;
     if constexpr (std::is_same_v<T, Operation>)
     {
         return Sequence<Step> {};
     }
+    else if constexpr (is_sequence_v<T>)
+    {
+        return Step;
+    }
     else
     {
-        static_assert(std::is_same_v<T, Operation>, "Sequence requires a HAL Operation, Sequence or supported descriptor");
+        static_assert(std::is_same_v<T, Operation>, "Sequence requires a HAL Operation or Sequence; encode descriptors with their operation:: encoder");
+        // A placeholder keeps the rejected step's diagnostic from cascading into the composition.
+        return Sequence<make_operation(0u)> {};
     }
-}
-
-template <Operation... Ops, Sequence<Ops...> Body>
-constexpr auto as_sequence(std::integral_constant<Sequence<Ops...>, Body>)
-{
-    return Body;
 }
 
 template <auto... Steps>
 constexpr auto compose()
 {
-    if constexpr ((std::is_same_v<std::remove_cv_t<decltype(Steps)>, Operation> && ...))
+    if constexpr (sizeof...(Steps) == 0)
     {
-        return Sequence<Steps...> {};
+        return Sequence<Steps...> {}; // Dependent, so only an empty composition reports the empty Sequence.
     }
     else
     {
-        // ADL finds each planner's as_sequence overload. The tag keeps the descriptor
-        // a template argument so its expansion can determine the result type.
-        return (as_sequence(std::integral_constant<std::remove_cv_t<decltype(Steps)>, Steps> {}) + ...);
+        return (lift<Steps>() + ...);
     }
 }
 } // namespace detail
@@ -66,12 +72,12 @@ constexpr auto compose()
 /**
  * @brief Compose static steps without materializing an instruction buffer or inserting synchronization.
  *
- * Pass constant Operations, planner descriptors or other sequences. Composition flattens
- * them into one Sequence. Issue directly with `hal::run` or record with `hal::replay::record`.
+ * Pass constant Operations (single-instruction encoders) or Sequences (planned encoders).
+ * Composition flattens them into one Sequence. Issue directly with `hal::run` or record with `hal::replay::record`.
  *
  * @code
  * constexpr auto release = hal::tensix_registers::SrcB.operation().clear_dvalid();
- * constexpr auto body = hal::sequence<setup_counters, copy_rows, release>;
+ * constexpr auto body = hal::sequence<hal::rwc::operation::set<counters>(), copy_rows, release>;
  * const auto image = hal::replay::record<0>(body);
  * image.run();
  * @endcode

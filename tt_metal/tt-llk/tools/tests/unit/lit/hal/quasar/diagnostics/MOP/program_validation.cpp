@@ -23,6 +23,7 @@
 // RUN: not %{diagnose} %t/template1-outer-count-too-wide.cpp 2>&1 | FileCheck %s --check-prefix=REG_COUNT_RANGE
 // RUN: not %{diagnose} %t/template1-inner-count-too-wide.cpp 2>&1 | FileCheck %s --check-prefix=REG_COUNT_RANGE
 // RUN: not %{diagnose} %t/raw-instructions.cpp 2>&1 | FileCheck %s --check-prefix=RAW
+// RUN: not %{diagnose} %t/sequence-slots.cpp 2>&1 | FileCheck %s --check-prefix=SEQ_SLOTS
 // RUN: not %{diagnose} %t/operation-counts.cpp 2>&1 | FileCheck %s --check-prefix=OP_COUNT
 // RUN: not %{diagnose} %t/operation-t0-count-zero.cpp 2>&1 | FileCheck %s --check-prefix=T0_COUNT
 // RUN: not %{diagnose} %t/operation-t0-count-too-large.cpp 2>&1 | FileCheck %s --check-prefix=T0_COUNT
@@ -50,7 +51,8 @@
 // NONCONSTANT-COUNT-2: error: 'action' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'bank' is not a constant expression
 // NONCONSTANT-COUNT-2: error: 'action' is not a constant expression
-// RETIRED-COUNT-2: error: no matching function for call to {{.*}}loop(
+// RETIRED: error: no matching function for call to {{.*}}inner(
+// RETIRED: error: no matching function for call to {{.*}}outer(
 // RETIRED: error: no matching function for call to {{.*}}program(
 // RETIRED-COUNT-2: error: 'update' is not a member of 'mop'
 // RETIRED: error: 'last_outer' is not a member of 'mop'
@@ -79,12 +81,17 @@
 // RAW-DAG: error: no matching function for call to {{.*}}if_clear(
 // RAW-DAG: error: static assertion failed: Template 0 MOP if_clear takes hal::Operation instructions
 // RAW-DAG: error: no matching function for call to {{.*}}otherwise(
-// RAW-DAG: error: no matching function for call to {{.*}}loop<1>(
-// RAW-DAG: error: no matching function for call to {{.*}}loop<2>(
-// RAW-DAG: error: no matching function for call to {{.*}}loop<3>(
-// RAW-DAG: error: cannot convert {{.*}} to 'hal::Operation'
-// RAW-DAG: error: cannot convert {{.*}} to 'hal::Operation'
-// OP_COUNT: error: no matching function for call to {{.*}}loop<
+// RAW-DAG: error: no matching function for call to {{.*}}inner<1>(
+// RAW-DAG: error: no matching function for call to {{.*}}outer<2>(
+// RAW-DAG: error: no matching function for call to {{.*}}outer<3>(
+// RAW-DAG: error: no matching function for call to {{.*}}last_outer(
+// RAW-DAG: error: no matching function for call to {{.*}}last_inner(
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 0 MOP if_clear takes a sequence of 1, 2, 4 or 5 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 0 MOP otherwise takes a sequence of 1 or 2 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 1 MOP inner loop takes a sequence of 1 or 2 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 1 MOP end ops take a sequence of 1 or 2 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: This MOP slot takes a sequence of exactly 1 instruction
+// OP_COUNT: error: no matching function for call to {{.*}}inner<
 // OP_COUNT: error: no matching function for call to {{.*}}run(
 
 // SECOND_END: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP second end op is never issued without an end op"))'
@@ -138,9 +145,9 @@ static_assert(T0::operation_queued<4>(0x55) == 0x01418055u);
 
 // Verify CTAD with `mop::cfg` works for both Template 0 and Template 1 invariant-preserving configs.
 constexpr mop::cfg t0_ctad = mop::foreach_mask_bit(mop::if_clear(OP));
-constexpr mop::cfg t1_ctad = mop::loop<2>(mop::loop<3>(OP));
-static_assert(!std::is_same_v<decltype(t1_ctad), const decltype(mop::loop<1>(mop::loop<3>(OP)))>);
-static_assert(!std::is_same_v<decltype(t1_ctad), const decltype(mop::loop<2>(mop::loop<4>(OP)))>);
+constexpr mop::cfg t1_ctad = mop::outer<2>(mop::inner<3>(OP));
+static_assert(!std::is_same_v<decltype(t1_ctad), const decltype(mop::outer<1>(mop::inner<3>(OP)))>);
+static_assert(!std::is_same_v<decltype(t1_ctad), const decltype(mop::outer<2>(mop::inner<4>(OP)))>);
 
 // Template 1: [23]=1, [22]=done, [18:9]=10-bit outer override, [8:0]=9-bit inner override.
 static_assert(T1::operation() == 0x01800000u);
@@ -152,11 +159,24 @@ static_assert(T1::operation<mop::Bank::Bank1>(0x2a5u, 0x15au) == 0x01c54b5au);
 static_assert(T1::operation_queued(1u) == 0x01c00200u);
 
 // Register loop lengths allow full 10-bit [1, 1023], including inner == 1023 (> 9-bit inline inner override).
-constexpr auto full_reg_counts = mop::loop<1023>(mop::loop<1023>(OP));
-constexpr auto single_outer    = mop::loop<1>(mop::loop<1>(OP)).last_inner(OP);
+constexpr auto full_reg_counts = mop::outer<1023>(mop::inner<1023>(OP));
+constexpr auto single_outer    = mop::outer<1>(mop::inner<1>(OP)).last_inner(OP);
+
+// A slot group also takes one planned Sequence that fits it; the configuration matches the Operation form.
+constexpr auto one  = hal::sequence<OP>;
+constexpr auto pair = hal::sequence<OP, OP>;
+static_assert(std::is_same_v<decltype(mop::if_clear(pair)), decltype(mop::if_clear(OP, OP))>);
+static_assert(std::is_same_v<decltype(mop::if_clear(hal::sequence<pair, pair, one>)), decltype(mop::if_clear(OP, OP, OP, OP, OP))>);
+static_assert(std::is_same_v<decltype(mop::otherwise(pair)), decltype(mop::otherwise(OP, OP))>);
+static_assert(std::is_same_v<decltype(mop::inner<3>(pair)), decltype(mop::inner<3>(OP, OP))>);
+static_assert(std::is_same_v<decltype(mop::outer<2>(one, mop::inner<3>(pair), pair)), decltype(mop::outer<2>(OP, mop::inner<3>(OP, OP), OP, OP))>);
+static_assert(std::is_same_v<decltype(mop::outer<2>(mop::inner<3>(one), one)), decltype(mop::outer<2>(mop::inner<3>(OP), OP))>);
+static_assert(std::is_same_v<decltype(mop::outer<2>(one, mop::inner<3>(one))), decltype(mop::outer<2>(OP, mop::inner<3>(OP)))>);
+constexpr auto sequence_slots = mop::outer<2>(OP, mop::inner<3>(one), pair).last_outer(one).last_inner(one);
 
 void valid_calls()
 {
+    mop::program(sequence_slots);
     mop::program(full_reg_counts);
     mop::program<mop::Bank::Bank1>(single_outer);
     mop::program_queued(single_outer);
@@ -196,9 +216,9 @@ void select_instruction(bool use_second, std::uint32_t inner)
 
 void program_settings(std::uint32_t outer, std::uint32_t inner, mop::Bank program_bank)
 {
-    mop::loop<outer>(mop::loop<1>(OP));
-    mop::loop<inner>(OP);
-    mop::program<program_bank>(mop::loop<1>(mop::loop<1>(OP)));
+    mop::outer<outer>(mop::inner<1>(OP));
+    mop::inner<inner>(OP);
+    mop::program<program_bank>(mop::outer<1>(mop::inner<1>(OP)));
 }
 
 void issue_settings(std::uint32_t count, std::uint32_t mask, mop::MaskHigh high, mop::Bank bank, mop::BankAction action)
@@ -222,12 +242,12 @@ void issue_settings(std::uint32_t count, std::uint32_t mask, mop::MaskHigh high,
 
 void probe(std::uint32_t count, mop::Bank bank, mop::BankAction action)
 {
-    mop::loop(count, OP);
-    mop::loop(count, mop::loop<1>(OP));
-    mop::program(mop::loop<1>(mop::loop<1>(OP)), bank);
+    mop::inner(count, OP);
+    mop::outer(count, mop::inner<1>(OP));
+    mop::program(mop::outer<1>(mop::inner<1>(OP)), bank);
     mop::update(mop::inner_count, count);
     mop::update(mop::last_outer, OP);
-    (void)mop::loop<1>(mop::loop<1>(OP)).patch(mop::last_inner, OP);
+    (void)mop::outer<1>(mop::inner<1>(OP)).patch(mop::last_inner, OP);
     T0::run(count, 0);
     T0::run_queued(count, 0, action);
     T1::run(bank, count);
@@ -257,7 +277,7 @@ void probe()
     const auto mask = mop::program(mop::foreach_mask_bit(mop::if_clear(OP)));
     mask.run<0>();
     (void)mask.operation<9>();
-    const auto queued = mop::program_queued(mop::loop<1>(mop::loop<1>(OP)));
+    const auto queued = mop::program_queued(mop::outer<1>(mop::inner<1>(OP)));
     queued.run<static_cast<mop::BankAction>(2)>();
     constexpr auto bad = queued.operation({.inner = 512});
 }
@@ -269,7 +289,7 @@ void probe()
 {
     const auto mask = mop::program(mop::foreach_mask_bit(mop::if_clear(OP)));
     mask.run<1, mop::MaskHigh::Auto, mop::BankAction::Keep>();
-    const auto queued = mop::program_queued(mop::loop<1>(mop::loop<1>(OP)));
+    const auto queued = mop::program_queued(mop::outer<1>(mop::inner<1>(OP)));
     (void)queued.operation<mop::Bank::Bank1>();
 }
 
@@ -296,32 +316,32 @@ constexpr auto bad = mop::foreach_mask_bit(mop::if_clear(OP), mop::otherwise(OP,
 //--- template1-outer-count-zero.cpp
 #include "configs.h"
 
-auto bad = mop::loop<0>(mop::loop<1>(OP));
+auto bad = mop::outer<0>(mop::inner<1>(OP));
 
 //--- template1-inner-count-zero.cpp
 #include "configs.h"
 
-auto bad = mop::loop<4>(mop::loop<0>(OP));
+auto bad = mop::outer<4>(mop::inner<0>(OP));
 
 //--- template1-inner-count-zero-start-end.cpp
 #include "configs.h"
 
-auto bad = mop::loop<1>(OP, mop::loop<0>(OP), OP);
+auto bad = mop::outer<1>(OP, mop::inner<0>(OP), OP);
 
 //--- template1-second-end-without-end.cpp
 #include "configs.h"
 
-constexpr auto bad = mop::loop<2>(mop::loop<3>(OP), hal::nop::operation::thread(), OP);
+constexpr auto bad = mop::outer<2>(mop::inner<3>(OP), hal::nop::operation::thread(), OP);
 
 //--- template1-outer-count-too-wide.cpp
 #include "configs.h"
 
-auto bad = mop::loop<1024>(mop::loop<1>(OP));
+auto bad = mop::outer<1024>(mop::inner<1>(OP));
 
 //--- template1-inner-count-too-wide.cpp
 #include "configs.h"
 
-auto bad = mop::loop<1>(mop::loop<1024>(OP));
+auto bad = mop::outer<1>(mop::inner<1024>(OP));
 
 //--- raw-instructions.cpp
 #include "configs.h"
@@ -331,11 +351,27 @@ void probe(std::uint32_t count)
     mop::if_clear(count);
     mop::if_clear(OP, count);
     mop::otherwise(count);
-    mop::loop<1>(count);
-    mop::loop<2>(count, mop::loop<1>(OP));
-    mop::loop<3>(mop::loop<1>(OP), count);
-    (void)mop::loop<1>(mop::loop<1>(OP)).last_outer(count);
-    (void)mop::loop<1>(mop::loop<1>(OP)).last_inner(count);
+    mop::inner<1>(count);
+    mop::outer<2>(count, mop::inner<1>(OP));
+    mop::outer<3>(mop::inner<1>(OP), count);
+    (void)mop::outer<1>(mop::inner<1>(OP)).last_outer(count);
+    (void)mop::outer<1>(mop::inner<1>(OP)).last_inner(count);
+}
+
+//--- sequence-slots.cpp
+#include "configs.h"
+
+constexpr auto pair  = hal::sequence<OP, OP>;
+constexpr auto three = hal::sequence<OP, OP, OP>;
+
+void probe()
+{
+    mop::if_clear(three);
+    mop::otherwise(three);
+    mop::inner<1>(three);
+    mop::outer<2>(mop::inner<1>(OP), three);
+    mop::outer<2>(pair, mop::inner<1>(OP));
+    (void)mop::outer<1>(mop::inner<1>(OP)).last_outer(pair);
 }
 
 //--- operation-counts.cpp
@@ -343,7 +379,7 @@ void probe(std::uint32_t count)
 
 void probe()
 {
-    mop::loop<OP>(OP);
+    mop::inner<OP>(OP);
     T1::run(OP);
 }
 
@@ -366,7 +402,7 @@ auto bad = T0::operation<9>();
 //--- cfg-template1-direct-construct.cpp
 #include "configs.h"
 
-constexpr auto bad = decltype(mop::loop<1>(mop::loop<1>(OP))) {OP, mop::loop<1>(OP), OP, OP, OP, OP};
+constexpr auto bad = decltype(mop::outer<1>(mop::inner<1>(OP))) {OP, mop::inner<1>(OP), OP, OP, OP, OP};
 
 //--- cfg-template0-direct-construct.cpp
 #include "configs.h"
@@ -431,5 +467,5 @@ void probe()
 
 void probe()
 {
-    mop::program<static_cast<mop::Bank>(2)>(mop::loop<1>(mop::loop<1>(OP)));
+    mop::program<static_cast<mop::Bank>(2)>(mop::outer<1>(mop::inner<1>(OP)));
 }

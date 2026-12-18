@@ -148,9 +148,9 @@ extern "C" __attribute__((noinline, used)) void reference_dfb_split_pop(const st
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_tiles()
 {
-    hal::mop::program(hal::mop::loop<1u>(
+    hal::mop::program(hal::mop::outer<1u>(
         tiles::counter<2>().operation().wait_tiles<Target::Unpack>(1u),
-        hal::mop::loop<4u>(tiles::counter<2>().operation().pop<tiles::UnpackerMask::Unpacker0>(1u)),
+        hal::mop::inner<4u>(tiles::counter<2>().operation().pop<tiles::UnpackerMask::Unpacker0>(1u)),
         tiles::counter<3>().operation().push<tiles::PackerMask::Packer0>(4u)));
 }
 

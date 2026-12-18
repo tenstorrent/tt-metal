@@ -45,19 +45,19 @@
 // RUN: not %{diagnose} %t/incrwc-dest-oob.cpp 2>&1 | FileCheck %s --check-prefix=DEST_INVALID
 
 // EMPTY_DESC: error: static assertion failed: Counters descriptor must update at least one counter or clear a source bank
-// EMPTY_DESC-NOT: Expected a single RWC instruction
+// EMPTY_DESC-NOT: A HAL sequence must not be empty
 // EMPTY_DESC-NOT: __builtin_trap
 // INVALID_CLEAR_DVALID: error: static assertion failed: Counters clear_dvalid must be None, SrcA, SrcB, or Both
 // DEST_INVALID: error: static assertion failed: Counters dest operation or value is invalid
 // DEST_INVALID-NOT: __builtin_trap
 // SRCA_INVALID: error: static assertion failed: Counters src_a operation or value is invalid
 // SFPU_INVALID: error: static assertion failed: Counters sfpu_sp value must fit in 10 bits (<= 1023)
-// SINGLE_INSTR_ONLY: error: static assertion failed: Expected a single RWC instruction; use set<Descriptor>() instead
+// SINGLE_INSTR_ONLY: error: static assertion failed: This MOP slot takes a sequence of exactly 1 instruction
 // BAD_CONVERSION: {{error: could not convert|cannot convert}}
 // SRCB_INVALID: error: static assertion failed: Counters src_b operation or value is invalid
 // NONCONST: '{{value|mask}}' is not a constant expression
 // NO_ISSUE: error: no matching function for call to {{.*}}set
-// NO_ENCODE: error: no matching function for call to {{.*}}operation
+// NO_ENCODE: error: no matching function for call to {{.*}}set(
 // NO_DEST: error: 'set_dest' is not a member of
 // NO_DEST: error: 'set_dest_operation' is not a member of
 // clang-format on
@@ -75,77 +75,81 @@ static_assert(hal::rwc::FidelityUpdate {hal::rwc::Clear {}}.clear);
 
 namespace rwc = hal::rwc;
 
-static_assert(rwc::instruction_count<rwc::reset_all_math()>() == 1u);
-static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>() == 1u);
-static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Set(16u), .dest = rwc::AdvanceCr(16u)}>() == 1u);
-static_assert(rwc::instruction_count<rwc::Counters {.dest = rwc::Save(0u), .sfpu_sp = rwc::Clear {}}>() == 2u);
-static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Step(4u), .src_b = rwc::Set(16u), .dest = rwc::Set(64u)}>() == 3u);
-static_assert(rwc::instruction_count<rwc::Counters {.src_a = rwc::Set(1u), .src_b = rwc::Set(2u), .dest = rwc::Set(3u), .sfpu_sp = rwc::Set(4u)}>() == 4u);
+// The only word of a one-instruction plan.
+template <hal::Operation Op>
+constexpr std::uint32_t word(hal::Sequence<Op>)
+{
+    return Op.word;
+}
+
+static_assert(rwc::operation::set<rwc::reset_all_math()>().count == 1u);
+static_assert(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>().count == 1u);
+static_assert(rwc::operation::set<rwc::Counters {.src_a = rwc::Set(16u), .dest = rwc::AdvanceCr(16u)}>().count == 1u);
+static_assert(rwc::operation::set<rwc::Counters {.dest = rwc::Save(0u), .sfpu_sp = rwc::Clear {}}>().count == 2u);
+static_assert(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(4u), .src_b = rwc::Set(16u), .dest = rwc::Set(64u)}>().count == 3u);
+static_assert(rwc::operation::set<rwc::Counters {.src_a = rwc::Set(1u), .src_b = rwc::Set(2u), .dest = rwc::Set(3u), .sfpu_sp = rwc::Set(4u)}>().count == 4u);
 
 // Layer 2 single-instruction SETRWC (0x37) bit-exact parity via operation<Descriptor>().
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::reset_all_math()>()) == TT_OP_SETRWC(0u, 0u, 0u, 0x0fu));
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::reset_all_math(rwc::ClearDvalid::SrcB)>()) == TT_OP_SETRWC(2u, 0u, 0u, 0x0fu));
+static_assert(word(rwc::operation::set<rwc::reset_all_math()>()) == TT_OP_SETRWC(0u, 0u, 0u, 0x0fu));
+static_assert(word(rwc::operation::set<rwc::reset_all_math(rwc::ClearDvalid::SrcB)>()) == TT_OP_SETRWC(2u, 0u, 0u, 0x0fu));
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::Clear {}, .src_b = rwc::Clear {}, .clear_dvalid = rwc::ClearDvalid::Both}>()) ==
+    word(rwc::operation::set<rwc::Counters {.src_a = rwc::Clear {}, .src_b = rwc::Clear {}, .clear_dvalid = rwc::ClearDvalid::Both}>()) ==
     TT_OP_SETRWC(3u, 0u, 0u, 0x03u));
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.dest = rwc::Set(0x3ffu)}>()) == TT_OP_SETRWC(0u, 0u, 0x3ffu, 0x04u));
+static_assert(word(rwc::operation::set<rwc::Counters {.dest = rwc::Set(0x3ffu)}>()) == TT_OP_SETRWC(0u, 0u, 0x3ffu, 0x04u));
 static_assert(
-    static_cast<std::uint32_t>(
-        rwc::operation<rwc::Counters {.src_a = rwc::Set(64u), .dest = rwc::Set(64u), .fidelity = rwc::Clear {}, .clear_dvalid = rwc::ClearDvalid::SrcA}>()) ==
+    word(rwc::operation::set<rwc::Counters {
+             .src_a = rwc::Set(64u), .dest = rwc::Set(64u), .fidelity = rwc::Clear {}, .clear_dvalid = rwc::ClearDvalid::SrcA}>()) ==
     TT_OP_SETRWC(1u, 0u, 64u, 0x0du));
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.sfpu_sp = rwc::Set(0x123u)}>()) == TT_OP_SETRWC(0u, 0u, 0x123u, 0x10u));
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.fidelity = rwc::Clear {}}>()) == TT_OP_SETRWC(0u, 0u, 0u, 0x08u));
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.dest = rwc::AdvanceCr(512u)}>()) == TT_OP_SETRWC(0u, 0x4u, 512u, 0x04u));
+static_assert(word(rwc::operation::set<rwc::Counters {.sfpu_sp = rwc::Set(0x123u)}>()) == TT_OP_SETRWC(0u, 0u, 0x123u, 0x10u));
+static_assert(word(rwc::operation::set<rwc::Counters {.fidelity = rwc::Clear {}}>()) == TT_OP_SETRWC(0u, 0u, 0u, 0x08u));
+static_assert(word(rwc::operation::set<rwc::Counters {.dest = rwc::AdvanceCr(512u)}>()) == TT_OP_SETRWC(0u, 0x4u, 512u, 0x04u));
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {
-                                   .src_a = rwc::Rewind {}, .src_b = rwc::Rewind {}, .fidelity = rwc::Clear {}, .clear_dvalid = rwc::ClearDvalid::Both}>()) ==
+    word(rwc::operation::set<rwc::Counters {
+             .src_a = rwc::Rewind {}, .src_b = rwc::Rewind {}, .fidelity = rwc::Clear {}, .clear_dvalid = rwc::ClearDvalid::Both}>()) ==
     TT_OP_SETRWC(3u, 0x3u, 0u, 0x0bu));
 
 // Rewind alone remains meaningful despite its zero increment (prefers INCRWC on equal-cost tie).
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.dest = rwc::Rewind {}}>()) == TT_OP_INCRWC(0x4u, 0u, 0u, 0u));
+static_assert(word(rwc::operation::set<rwc::Counters {.dest = rwc::Rewind {}}>()) == TT_OP_INCRWC(0x4u, 0u, 0u, 0u));
 
 // Equal-cost in-range AdvanceCr prefers INCRWC to avoid the SETRWC math stall.
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.dest = rwc::AdvanceCr(8u)}>()) == TT_OP_INCRWC(0x4u, 0u, 0u, 8u));
-static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::AdvanceCr(8u), .dest = rwc::AdvanceCr(8u)}>()) == TT_OP_INCRWC(0x5u, 8u, 0u, 8u));
+static_assert(word(rwc::operation::set<rwc::Counters {.dest = rwc::AdvanceCr(8u)}>()) == TT_OP_INCRWC(0x4u, 0u, 0u, 8u));
+static_assert(word(rwc::operation::set<rwc::Counters {.src_a = rwc::AdvanceCr(8u), .dest = rwc::AdvanceCr(8u)}>()) == TT_OP_INCRWC(0x5u, 8u, 0u, 8u));
 
 // Mixed-mode single SETRWC: Clear + Rewind, Clear + Save, Set + AdvanceCr + Fidelity.
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {
-                                   .src_a        = rwc::Clear {},
-                                   .src_b        = rwc::Clear {},
-                                   .dest         = rwc::Rewind {},
-                                   .fidelity     = rwc::Clear {},
-                                   .clear_dvalid = rwc::ClearDvalid::Both,
-                               }>()) == TT_OP_SETRWC(3u, 0x4u, 0u, 0x0fu));
+    word(rwc::operation::set<rwc::Counters {
+             .src_a        = rwc::Clear {},
+             .src_b        = rwc::Clear {},
+             .dest         = rwc::Rewind {},
+             .fidelity     = rwc::Clear {},
+             .clear_dvalid = rwc::ClearDvalid::Both,
+         }>()) == TT_OP_SETRWC(3u, 0x4u, 0u, 0x0fu));
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {
-                                   .src_a        = rwc::Clear {},
-                                   .src_b        = rwc::Clear {},
-                                   .dest         = rwc::Save {},
-                                   .fidelity     = rwc::Clear {},
-                                   .clear_dvalid = rwc::ClearDvalid::SrcA,
-                               }>()) == TT_OP_SETRWC(1u, 0xcu, 0u, 0x0fu));
+    word(rwc::operation::set<rwc::Counters {
+             .src_a        = rwc::Clear {},
+             .src_b        = rwc::Clear {},
+             .dest         = rwc::Save {},
+             .fidelity     = rwc::Clear {},
+             .clear_dvalid = rwc::ClearDvalid::SrcA,
+         }>()) == TT_OP_SETRWC(1u, 0xcu, 0u, 0x0fu));
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::Set(16u), .dest = rwc::AdvanceCr(16u), .fidelity = rwc::Clear {}}>()) ==
+    word(rwc::operation::set<rwc::Counters {.src_a = rwc::Set(16u), .dest = rwc::AdvanceCr(16u), .fidelity = rwc::Clear {}}>()) ==
     TT_OP_SETRWC(0u, 0x4u, 16u, 0x0du));
 
 // Dest AdvanceCr (not Save) CAN share a SETRWC with SfpuSp.
-static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.dest = rwc::AdvanceCr(8u), .sfpu_sp = rwc::Set(8u)}>()) == TT_OP_SETRWC(0u, 0x4u, 8u, 0x14u));
+static_assert(word(rwc::operation::set<rwc::Counters {.dest = rwc::AdvanceCr(8u), .sfpu_sp = rwc::Set(8u)}>()) == TT_OP_SETRWC(0u, 0x4u, 8u, 0x14u));
 
 // Step(0) normalization: emits 1 SETRWC, no empty INCRWC.
-static_assert(static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>()) == TT_OP_SETRWC(0u, 0u, 8u, 0x04u));
+static_assert(word(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>()) == TT_OP_SETRWC(0u, 0u, 8u, 0x04u));
 
 // Layer 2 single-instruction INCRWC (0x38) bit-exact parity (including boundary 31/255).
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::Step(31u), .src_b = rwc::Step(17u), .dest = rwc::Step(255u)}>()) ==
-    TT_OP_INCRWC(0u, 31u, 17u, 255u));
+    word(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(31u), .src_b = rwc::Step(17u), .dest = rwc::Step(255u)}>()) == TT_OP_INCRWC(0u, 31u, 17u, 255u));
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::Rewind {}, .src_b = rwc::AdvanceCr(8u), .dest = rwc::AdvanceCr(64u)}>()) ==
+    word(rwc::operation::set<rwc::Counters {.src_a = rwc::Rewind {}, .src_b = rwc::AdvanceCr(8u), .dest = rwc::AdvanceCr(64u)}>()) ==
     TT_OP_INCRWC(7u, 0u, 8u, 64u));
 static_assert(
-    static_cast<std::uint32_t>(rwc::operation<rwc::Counters {.src_a = rwc::Step(1u), .src_b = rwc::AdvanceCr(31u), .dest = rwc::AdvanceCr(255u)}>()) ==
+    word(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(1u), .src_b = rwc::AdvanceCr(31u), .dest = rwc::AdvanceCr(255u)}>()) ==
     TT_OP_INCRWC(0x6u, 1u, 31u, 255u));
 
 //--- empty-nttp.cpp
@@ -212,43 +216,58 @@ void probe()
 }
 
 //--- multi-op-distinct-set.cpp
+#include "hal/mop.h"
 #include "hal/rwc/planner.h"
 
 void probe()
 {
-    (void)hal::rwc::operation<hal::rwc::Counters {.src_a = hal::rwc::Set(16u), .dest = hal::rwc::Set(64u)}>();
+    (void)hal::mop::outer<1>(
+        hal::rwc::operation::set<hal::rwc::Counters {.src_a = hal::rwc::Set(16u), .dest = hal::rwc::Set(64u)}>(),
+        hal::mop::inner<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-mixed-step-set.cpp
+#include "hal/mop.h"
 #include "hal/rwc/planner.h"
 
 void probe()
 {
-    (void)hal::rwc::operation<hal::rwc::Counters {.src_a = hal::rwc::Step(8u), .dest = hal::rwc::Set(64u)}>();
+    (void)hal::mop::outer<1>(
+        hal::rwc::operation::set<hal::rwc::Counters {.src_a = hal::rwc::Step(8u), .dest = hal::rwc::Set(64u)}>(),
+        hal::mop::inner<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-wide-cr-and-step.cpp
+#include "hal/mop.h"
 #include "hal/rwc/planner.h"
 
 void probe()
 {
-    (void)hal::rwc::operation<hal::rwc::Counters {.src_a = hal::rwc::Step(8u), .dest = hal::rwc::AdvanceCr(256u)}>();
+    (void)hal::mop::outer<1>(
+        hal::rwc::operation::set<hal::rwc::Counters {.src_a = hal::rwc::Step(8u), .dest = hal::rwc::AdvanceCr(256u)}>(),
+        hal::mop::inner<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-save-and-sp.cpp
+#include "hal/mop.h"
 #include "hal/rwc/planner.h"
 
 void probe()
 {
-    (void)hal::rwc::operation<hal::rwc::Counters {.dest = hal::rwc::Save(8u), .sfpu_sp = hal::rwc::Set(8u)}>();
+    (void)hal::mop::outer<1>(
+        hal::rwc::operation::set<hal::rwc::Counters {.dest = hal::rwc::Save(8u), .sfpu_sp = hal::rwc::Set(8u)}>(),
+        hal::mop::inner<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-save-zero-and-sp.cpp
+#include "hal/mop.h"
 #include "hal/rwc/planner.h"
 
 void probe()
 {
-    (void)hal::rwc::operation<hal::rwc::Counters {.dest = hal::rwc::Save(0u), .sfpu_sp = hal::rwc::Clear {}}>();
+    (void)hal::mop::outer<1>(
+        hal::rwc::operation::set<hal::rwc::Counters {.dest = hal::rwc::Save(0u), .sfpu_sp = hal::rwc::Clear {}}>(),
+        hal::mop::inner<1>(hal::nop::operation::thread()));
 }
 
 //--- empty-op.cpp
@@ -256,18 +275,18 @@ void probe()
 
 void probe()
 {
-    (void)hal::rwc::operation<hal::rwc::Counters {}>();
+    (void)hal::rwc::operation::set<hal::rwc::Counters {}>();
 }
 
 //--- empty-count.cpp
 #include "hal/rwc/planner.h"
 
-constexpr auto count = hal::rwc::instruction_count<hal::rwc::Counters {}>();
+constexpr auto count = hal::rwc::operation::set<hal::rwc::Counters {}>().count;
 
 //--- invalid-count.cpp
 #include "hal/rwc/planner.h"
 
-constexpr auto count = hal::rwc::instruction_count<hal::rwc::Counters {.dest = hal::rwc::Step(256u)}>();
+constexpr auto count = hal::rwc::operation::set<hal::rwc::Counters {.dest = hal::rwc::Step(256u)}>().count;
 
 //--- src-rejects-save.cpp
 #include "hal/rwc/planner.h"
@@ -347,7 +366,7 @@ namespace rwc = hal::rwc;
 
 void probe(std::uint32_t value)
 {
-    (void)rwc::operation<rwc::Counters {.dest = rwc::AdvanceCr(value)}>();
+    (void)rwc::operation::set<rwc::Counters {.dest = rwc::AdvanceCr(value)}>();
 }
 
 //--- runtime-mask.cpp
@@ -372,7 +391,7 @@ void probe(hal::rwc::Counters counters)
 
 void probe(hal::rwc::Counters counters)
 {
-    (void)hal::rwc::operation(counters);
+    (void)hal::rwc::operation::set(counters);
 }
 
 //--- retired-dest.cpp
@@ -408,5 +427,5 @@ namespace rwc = hal::rwc;
 
 void probe()
 {
-    (void)rwc::operation<rwc::Counters {.dest = rwc::Step(256u)}>();
+    (void)rwc::operation::set<rwc::Counters {.dest = rwc::Step(256u)}>();
 }

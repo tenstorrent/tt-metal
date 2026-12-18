@@ -306,30 +306,32 @@ extern "C" __attribute__((noinline, used)) void reference_runtime_operation_sele
 extern "C" __attribute__((noinline, used)) void sequence_and_replay_composition()
 {
     constexpr auto mixed = hal::sequence<
-        rwc::reset_all_math(),
-        fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = rwc::addr_mod<0>},
-        fpu::EltwiseDi {
+        rwc::operation::set<rwc::reset_all_math()>(),
+        fpu::operation::eltwise<fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = rwc::addr_mod<0>}>(),
+        fpu::operation::eltwise_di<fpu::EltwiseDi {
             .operation        = fpu::EltwiseOperation::Subtract,
             .address_modifier = rwc::addr_mod<1>,
             .src_a_row_offset = 8u,
             .src_b_row_offset = 16u,
             .dest_row_offset  = 24u,
-        },
-        fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = rwc::addr_mod<2>, .dest_row_offset = 8u},
-        mv::Transfer<mv::Dest, mv::SrcB> {
+        }>(),
+        fpu::operation::pool<fpu::Pool {.function = fpu::PoolFunction::Maximum, .address_modifier = rwc::addr_mod<2>, .dest_row_offset = 8u}>(),
+        mv::operation::transfer<mv::Transfer<mv::Dest, mv::SrcB> {
             .from             = {8u},
             .to               = {32u},
             .rows             = mv::rows::One,
             .address_modifier = rwc::addr_mod<0>,
             .options          = {.transpose = true},
-        },
-        fpu::ShiftSrcB {.mode = fpu::ShiftMode::ZeroFill, .address_modifier = rwc::addr_mod<0>, .src_b_row_offset = 32u}>;
+        }>(),
+        fpu::operation::shift_srcb<fpu::ShiftSrcB {.mode = fpu::ShiftMode::ZeroFill, .address_modifier = rwc::addr_mod<0>, .src_b_row_offset = 32u}>()>;
     hal::run(mixed);
 
     constexpr auto matmul_body = hal::sequence<
-        fpu::MatmulDi {.address_modifier = rwc::addr_mod<0>, .src_a_row_offset = 0u, .src_b_row_offset = 0u, .dest_row_offset = 0u},
-        fpu::MatmulDi {.address_modifier = rwc::addr_mod<0>, .src_a_row_offset = 0u, .src_b_row_offset = 8u, .dest_row_offset = 8u},
-        fpu::Matmul {.address_modifier = rwc::addr_mod<1>, .clear_dvalid = rwc::ClearDvalid::SrcA}>;
+        fpu::operation::matmul_di<fpu::MatmulDi {
+            .address_modifier = rwc::addr_mod<0>, .src_a_row_offset = 0u, .src_b_row_offset = 0u, .dest_row_offset = 0u}>(),
+        fpu::operation::matmul_di<fpu::MatmulDi {
+            .address_modifier = rwc::addr_mod<0>, .src_a_row_offset = 0u, .src_b_row_offset = 8u, .dest_row_offset = 8u}>(),
+        fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<1>, .clear_dvalid = rwc::ClearDvalid::SrcA}>()>;
     const auto image = hal::replay::record<0u>(matmul_body);
     image.run();
 }
@@ -369,7 +371,7 @@ template <DiFaceSchedule Config, std::size_t... Step>
 constexpr auto build_di_face_sequence(std::index_sequence<Step...>)
 {
     constexpr std::size_t last = sizeof...(Step) - 1u;
-    return hal::sequence<fpu::EltwiseDi {
+    return hal::sequence<fpu::operation::eltwise_di<fpu::EltwiseDi {
         .operation        = Config.operation,
         .dest_write       = Config.dest_write,
         .address_modifier = (Step == last) ? Config.final_mod : Config.body_mod,
@@ -377,7 +379,7 @@ constexpr auto build_di_face_sequence(std::index_sequence<Step...>)
         .src_b_row_offset = Config.src_b_base_row + static_cast<std::uint32_t>(Step) * fpu::FPU_MATH_ROWS,
         .dest_row_offset  = static_cast<std::uint32_t>(Step) * fpu::FPU_MATH_ROWS,
         .clear_dvalid     = (Step == last) ? Config.final_clear : rwc::ClearDvalid::None,
-    }...>;
+    }>()...>;
 }
 
 extern "C" __attribute__((noinline, used)) void llk2_generated_di_face_replay()
@@ -423,7 +425,7 @@ extern "C" __attribute__((noinline, used)) void mop_fpu_program()
     constexpr auto replay_op = hal::replay::Range<0u, 15u> {}.operation();
     constexpr auto phase_op  = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>();
     constexpr auto done_op   = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>();
-    constexpr auto config    = mop::loop<1u>(mop::loop<4u>(replay_op, phase_op)).last_outer(done_op);
+    constexpr auto config    = mop::outer<1u>(mop::inner<4u>(replay_op, phase_op)).last_outer(done_op);
     mop::program(config);
 }
 
