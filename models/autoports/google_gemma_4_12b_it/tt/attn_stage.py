@@ -398,6 +398,15 @@ class AttnStage:
             return self.xy[self.N - 1]
         return _xy(self.dev, self.out_cores[0])
 
+    def stop_args(self, nplan, plan_of):
+        """DYN late stop: [factor x256 (ATTN_STOP, 0 = off), then per plan core 1 if it may stop]. Cores that read
+        slower than average at their location (READ_WEIGHTS < 1) may stop; the others always claim, so every piece is
+        still taken."""
+        f = int(float(os.environ.get("ATTN_STOP", "0")) * 256)
+        core_of = {j: i for i, j in plan_of.items()}
+        xy = [(self.cores[core_of[j]].x, self.cores[core_of[j]].y) for j in range(nplan)]
+        return [f] + [int(READ_WEIGHTS.get(f"{x},{y}", 1.0) < 1.0) for x, y in xy]
+
     def plan_weights(self, nplan, plan_of):
         """Cumulative plan-core weights (N + 1 words, last 65536) for the K/V split, or zeros (even split).
 
@@ -593,7 +602,10 @@ class AttnStage:
                 compile_time_args=ct,
                 defines=defines,
                 runtime_args=args,
-                common_runtime_args=list(self.xy) + self.plan_weights(nplan, plan_of) + [self.claim_xy()],
+                common_runtime_args=list(self.xy)
+                + self.plan_weights(nplan, plan_of)
+                + [self.claim_xy()]
+                + self.stop_args(nplan, plan_of),
             )
             kernels += [
                 ttnn.KernelDescriptor(

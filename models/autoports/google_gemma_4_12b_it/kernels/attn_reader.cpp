@@ -117,6 +117,38 @@ void kernel_main() {
     const uint32_t cxy = get_common_arg_val<uint32_t>(N_XY + N + 1);  // core of the claim counter
     const uint64_t claim_addr = get_noc_addr(xy_x(cxy), xy_y(cxy), get_semaphore(SEM_FREE));
     const uint32_t my_co = (uint32_t)(get_noc_addr(ret) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;  // this core
+    // Late stop (common args: factor x256, then one eligibility flag per plan core; 0 = off). An eligible core (a
+    // slow-reading location) skips its next claim when its own time per piece exceeds factor x the time the others
+    // need for the pieces left plus half an average piece: near the end a slow core taking a full piece would finish
+    // last. Cores not eligible never stop, so every piece is still claimed. Who computes a piece never changes its
+    // result (piece boundaries and stack rows depend on position only).
+    const uint32_t stop_f = get_common_arg_val<uint32_t>(N_XY + N + 2);
+    const bool stop_ok = stop_f != 0 && C < N && get_common_arg_val<uint32_t>(N_XY + N + 3 + C) != 0;
+    const uint32_t peek = scr + 224;  // counter value read without claiming
+    auto wall = []() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
+    const uint32_t t_start = wall();
+    uint32_t t_first = 0;
+    auto stop_now = [&]() -> bool {
+        if (!stop_ok || nclaimed == 0) {
+            return false;
+        }
+        noc_async_read_set_trid(TR_MISC);
+        noc_async_read(claim_addr, peek, 4);
+        noc_async_read_barrier_with_trid(TR_MISC);
+        invalidate_l1_cache();
+        const uint32_t seen = *reinterpret_cast<volatile uint32_t*>(peek);
+        if (seen >= P.ntot) {
+            return true;  // nothing left: no claim needed
+        }
+        const uint32_t now = wall();
+        const uint64_t elapsed = now - t_start, mine = now - t_first;
+        if (seen == 0 || elapsed == 0) {
+            return false;
+        }
+        // stop iff mine/nclaimed > f/256 * (left * elapsed / seen) + (N * elapsed / seen) / 2
+        const uint64_t left = P.ntot - seen;
+        return mine * seen * 512 > (uint64_t)nclaimed * elapsed * (2 * left * stop_f + 256 * N);
+    };
     auto have_piece = [&](uint32_t i) -> bool {  // piece i of this core exists (claims it if needed)
         if constexpr (!DYN) {
             return i < np;
@@ -153,7 +185,10 @@ void kernel_main() {
                 }
                 continue;
             }
-            if (P.ntot) {
+            if (P.ntot && !stop_now()) {
+                if (nclaimed == 0) {
+                    t_first = wall();
+                }
                 // The old value returns to (NOC_RET_ADDR_COORDINATE, NOC_RET_ADDR_LO) of the atomic command buffer.
                 // The library sets only LO and assumes the coordinate is this core's, but a kernel that used this
                 // buffer for writes (dynamic NOC mode aliases it) leaves a remote destination there. Set both, and
