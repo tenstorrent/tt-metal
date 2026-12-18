@@ -19,6 +19,7 @@ from ..tt.decoder.bench import telemetry
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
 from ..tt.decoder.variants import VARIANTS, schedule
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, check_pages
+from ..tt.layer import buffer, kernel, workers
 from ..tt.roofline import GBPS, VISITS, fpu_s, prefill_macs, suffix_bytes
 from ..tt.tail import LOCAL
 from ..tt.wide.routes import allocate_records, read_records
@@ -57,6 +58,68 @@ def measure(profile, plan, tokens, pos, table):
     floor = telemetry(profile, batch, pos)
     print(
         "point",
+        batch,
+        pos,
+        "ms",
+        round(ms, 4),
+        "floor",
+        round(floor, 4),
+        "util",
+        round(floor / ms, 6),
+        "samples",
+        [round(t, 4) for t in times],
+        flush=True,
+    )
+    return expected
+
+
+def copy_pages(store, source, private):
+    """Clone the last page for each independently writable continuation."""
+    ids = torch.cat([source[None], private])
+    assert ids.shape == (17, GROUPS) and ids.unique().numel() == ids.numel()
+    assert 0 < ids.min() and ids.max() < POOL
+    coords, cores = workers(GROUPS)
+    for physical in store:
+        raw, kv, ah, mh = physical
+        stride = 512 if raw.dtype == ttnn.float32 else 256
+        tiles = kv.shape[0] // POOL * 16
+        assert tiles in (64, 128) and raw.shape[0] == 12 * POOL
+        assert ah.shape[0] == mh.shape[0] == 3 * POOL
+        addrs = [t.buffer_address() for t in physical]
+        args = [(coord, [*addrs, *col.tolist(), stride, tiles]) for coord, col in zip(coords, ids.T)]
+        descriptor = ttnn.ProgramDescriptor(
+            kernels=[kernel("../../tests/fork_page.cpp", cores, physical, ttnn.WriterConfigDescriptor(), args)],
+            cbs=[buffer(cores, 0, ttnn.float32, 16)],
+            semaphores=[],
+        )
+        ttnn.generic_op(list(physical), descriptor)
+
+
+def terminal(profile, plan, tokens, pos, table, restore):
+    """Restore all rotating state outside each individual timed step."""
+    batch = len(tokens)
+    positions = torch.full((batch,), pos, dtype=torch.int32)
+    check_pages(table, positions, POOL)
+    tail = plan.backbone.tail
+    for item in (plan, profile):
+        item.update(tokens, positions, table)
+        restore()
+        item.execute()
+    expected = tail.to_host(plan.logits).clone()
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(expected, tail.to_host(profile.logits), rtol=0, atol=0)
+    times = []
+    for _ in range(5):
+        restore()
+        start = perf_counter()
+        plan.execute()
+        ttnn.synchronize_device(plan.mesh)
+        times.append(1000 * (perf_counter() - start))
+        torch.testing.assert_close(expected, tail.to_host(plan.logits), rtol=0, atol=0)
+    ms = median(times)
+    floor = telemetry(profile, batch, pos)
+    print(
+        "terminal",
         batch,
         pos,
         "ms",
@@ -175,6 +238,30 @@ def run(mesh, options):
             results.append(measure(profile, normal, tokens[:b], pos, table[:b]))
         torch.testing.assert_close(results[0], results[1][:1], rtol=0, atol=0)
         print("shared row exact", pos, flush=True)
+        if not options.last_row:
+            return
+        last = net.tail.to_host(out).clone()
+        start = n - BLOCK
+        table = pages(start, n)[0]
+        ids = text[torch.arange(start, n) % len(text)]
+        partial = seq.forward(ids[:-1], start, table, None, out)
+        assert torch.isfinite(partial).all()
+
+        def restore():
+            copy_pages(store, table[:, start // BLOCK], private)
+            ttnn.synchronize_device(mesh)
+
+        pos = n - 1
+        tokens = text[(torch.arange(16) + pos) % len(text)]
+        branches = fork(pos)
+        results = [
+            terminal(profile, normal, tokens[:b], pos, branches[:b], restore) for b, (normal, profile) in plans.items()
+        ]
+        torch.testing.assert_close(results[0], results[1][:1], rtol=0, atol=0)
+        torch.testing.assert_close(last, results[0], rtol=0, atol=0)
+        restored = seq.forward(ids, start, table, None, out)
+        torch.testing.assert_close(restored, last, rtol=0, atol=0)
+        print("last row exact", pos, flush=True)
 
     try:
         for b, pair in plans.items():
@@ -182,6 +269,8 @@ def run(mesh, options):
                 p.update(text[:b], torch.zeros(b, dtype=torch.int32), fork(0)[:b])
                 p.eager()
         seq.warm(POOL)
+        if options.last_row:
+            copy_pages(store, pages(0, 1)[0, :, 0], private)
         # Recording routes adds a separate MoE program-cache entry.
         # Materialize that allocation before capturing any replay.
         seq.prompts[CHUNK].run(exact=True, records=records)
@@ -208,6 +297,7 @@ def run(mesh, options):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--last-row", action="store_true")
     parser.add_argument("--length", type=int, choices=(4096, 32768, CONTEXT), default=32768)
     parser.add_argument("--variant", nargs="+", choices=(*VARIANTS, "INK_WIDE_FAST"), required=True)
     args = parser.parse_args()
