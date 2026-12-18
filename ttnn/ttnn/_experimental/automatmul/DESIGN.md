@@ -12855,8 +12855,24 @@ numbers in the R2D4 handoff). **Galaxy (0.80 GHz, the 75 W floor): R2D-2 is a pi
   - bf16 x bf16, bf4 x bf16, bf8 x bf16 in place: 136.74 / 136.79 vs 135.95 / 135.89 (1.006), 136.37 vs 135.77 (1.004),
     136.42 vs 135.72 (1.005); prepared ibw 16 faster (133.8 vs 137.4, 133.5 vs 137.3, 133.6 vs 137.5);
   - fp32 x bf16: ibw 16 faster (137.0 vs 140.5 in place, 135.9 vs 140.4 prepared). (bf16 x bf4 picks ibw 8 already.)
-  The ibw 16 depth's starvation (BLK-1b's il_starve, §4 R2D2-2) costs more than its fewer blocks save on Galaxy's bf8
-  weights; not ported yet (§4 R2D5-3). Whether these picks are over tt-metal on Galaxy is the release sets' check.
+  All are under tt-metal's best on the 75 W Galaxy (tt_fix_glx, a09u14 at 0.80 GHz: bf16 x bf8 160.5, bf8 x bf8 158.3,
+  bf16 x bf16 171.4 us; ours 0.76-0.85 of tt), so not a release blocker; a pick 3-5.5 % slower than an available config.
+- **The decomposition (289685 Galaxy zones, dt_dn bf16 x bf4 tr 3/7 1x4, 0.80 GHz, cycles; `r2d2/zovl.py`, `zrows.py`,
+  `ztail.py`).** ibw 16: kernel end 109.5 k measured vs 104.5 k priced; ibw 8: 101.5 k vs 103.6 k.
+  - ibw 16 is light by the overtaken row: the 10 row readers (x 1, NoC1) start block 0 together; rows y 2-4 read it in
+    6.6-7.4 k, y 6-9 in 10.0-11.2 k (the fast rows' block-1 reads, issued after their block-0 multicast into the second
+    slot, overtake them); y 6's block 1 reaches compute 3.5 k after y 2's, then waits 0.4-0.5 k in blocks 2-4: it ends
+    5.9 k after y 2 (ibw 8: block-0 reads 3.6-4.4 k on every row, final lag 0.9 k). The price has one block read for
+    every reader (R1Conc's all-reading value) and the overtaken share only for the read-ahead sender (RA0).
+  - ibw 8 is heavy by its per-block overhead: the steady periods are 10.85 k (ibw 16) and 5.47 k (ibw 8, QB2 289684:
+    5.47 k), i.e. pair cost 32.3 cycles and ~50 cycles per block; the model charges ~451 per block at 1 x 4 with a
+    remainder (C_BLK_FB_4 old 75, C_NOCW 100, C_REM_SWITCH_OLD 60 x 3 subblock rows, ...): 16 blocks x 400 = the 2.1 k.
+    That is FIT2-2's open split (2D_CBLK=1 measured 0.95-0.97 on these Galaxy cells, 290811, and 1.3-2.8 % slower on QB2,
+    290810).
+  - QB2 orders the depths by the clock, not the cycles: ibw 16 measured at 0.920 GHz against 0.870 for ibw 8 (289684),
+    the model solves 0.927 / 0.9225. So the starvation term alone moves QB2's dt_dn picks to ibw 8 (bf16 x bf8: 113.0 ->
+    ~118 us priced against ibw 8's 114.4), which measured 1.6 % slower (291749): the port needs ibw 8's lower clock on
+    QB2 (CAL's activity-to-clock map) or the per-block terms with the QB2 order kept, before its moves can land.
 
 **BANDS_GSND stays off.** Its 7 QB2 losses (291749) are the P 2 / ks 2 moves; GSND's own sender rule is exact (program_gather
 gives one sender at P <= 2 with natural K order), but with it the P 1 plans keep onerect's single multicast (priced
