@@ -103,6 +103,7 @@ class DSA:
     flow_ring = False
     dual_ring = False
     relay_ring = False
+    peer_signals = False
     window_stream = False
     pilot_bins = False
     balance_tail = False
@@ -297,6 +298,7 @@ class DSA:
                     flow_ring=self.flow_ring,
                     dual_ring=self.dual_ring,
                     relay_ring=self.relay_ring,
+                    peer_signals=self.peer_signals,
                     window_stream=self.window_stream,
                     pilot_bins=self.pilot_bins,
                     balance_tail=self.balance_tail,

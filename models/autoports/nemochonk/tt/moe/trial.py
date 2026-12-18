@@ -41,6 +41,13 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument(
+        "--gate-accumulators",
+        type=int,
+        choices=(1, 2, 4),
+        default=MoE.gate_accumulators,
+        help="Decode gate FP32 sums: one, separate high/low, or three high chunks plus low",
+    )
     p.add_argument("--batch-routing", type=int, default=MoE.batch_routing, choices=range(16))
     p.add_argument("--prompt-routing", type=int, default=Prompt.routing, choices=range(16))
     p.add_argument("--decode-vc", type=int, choices=range(10), default=MoE.weight_vc)
@@ -128,6 +135,8 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    if a.gate_accumulators != 1 and not a.correction:
+        p.error("--gate-accumulators 2 or 4 requires gate correction")
     if a.shadow_v:
         if (
             a.check not in ("tt.bench", "tt.bench_prompt", "tt.check_packed", "serving.accuracy")
@@ -224,6 +233,7 @@ def main():
     MoE.row_activation = a.row_activation
     MoE.tail_tiles = a.tail_tiles
     MoE.correction = a.correction
+    MoE.gate_accumulators = a.gate_accumulators
     Pipeline.prompt_activation = a.prompt_activation
     Pipeline.assemble_up = a.assemble_up
     Pipeline.networks = a.networks

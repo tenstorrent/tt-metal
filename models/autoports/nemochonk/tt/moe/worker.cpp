@@ -17,6 +17,7 @@ constexpr uint32_t role = get_compile_time_arg_val(0);
 
 #include "activation.hpp"
 #include "expert_math.hpp"
+#include "gate_math.hpp"
 
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
@@ -25,13 +26,13 @@ void dot() {
         expert_stripe<x, w, kt>(0);
     } else {
         for (uint32_t k = 0; k < kt; ++k) {
-            matmul_tiles(x, w, k, k, 0);
+            matmul_tiles(x, w, k, k, gate_dst(k));
         }
     }
 #ifdef NEMO_GATE_CORRECTION
     if constexpr (role == gate) {
         for (uint32_t k = 0; k < kt; ++k) {
-            matmul_tiles(x, w, k + kt, k, 0);
+            matmul_tiles(x, w, k + kt, k, gate_dst(k + kt));
         }
     }
 #endif
@@ -97,19 +98,19 @@ void kernel_main() {
         constexpr uint32_t prefix = NEMO_AHEAD;
         cb_wait_front(8, prefix);
         for (uint32_t k = 0; k < prefix; ++k) {
-            matmul_tiles(0, 8, k, k, 0);
+            matmul_tiles(0, 8, k, k, gate_dst(k));
         }
         cb_wait_front(1, 96 - prefix);
         for (uint32_t k = prefix; k < 96; ++k) {
-            matmul_tiles(0, 1, k, k - prefix, 0);
+            matmul_tiles(0, 1, k, k - prefix, gate_dst(k));
         }
 #ifdef NEMO_GATE_CORRECTION
         if constexpr (role == gate) {
             for (uint32_t k = 0; k < prefix; ++k) {
-                matmul_tiles(0, 8, k + 96, k, 0);
+                matmul_tiles(0, 8, k + 96, k, gate_dst(k + 96));
             }
             for (uint32_t k = prefix; k < 96; ++k) {
-                matmul_tiles(0, 1, k + 96, k - prefix, 0);
+                matmul_tiles(0, 1, k + 96, k - prefix, gate_dst(k + 96));
             }
         }
 #endif
@@ -122,8 +123,7 @@ void kernel_main() {
             activate();
         }
         if constexpr (role == gate) {
-            sigmoid_tile_init();
-            sigmoid_tile(0);
+            gate_sigmoid();
         }
         emit<16>();
         cb_pop_front(0, cols);

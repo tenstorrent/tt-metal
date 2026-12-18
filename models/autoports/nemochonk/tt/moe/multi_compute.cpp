@@ -16,6 +16,7 @@
 
 #include "activation.hpp"
 #include "expert_math.hpp"
+#include "gate_math.hpp"
 #ifdef NEMO_PARALLEL_SHORTCUT
 #include "../terminal/readout.hpp"
 #endif
@@ -81,14 +82,13 @@ void reused() {
         tile_regs_acquire();
         constexpr uint32_t columns = x == 0 ? reader_tiles : kt;
         for (uint32_t k = 0; k < columns; ++k) {
-            matmul_tiles(x, w, transpose ? k * batch + u : u * columns + k, k % kt, 0);
+            matmul_tiles(x, w, transpose ? k * batch + u : u * columns + k, k % kt, gate_dst(k));
         }
         if constexpr (role == shared && x == 0) {
             activate();
         }
         if constexpr (role == gate && x == 0) {
-            sigmoid_tile_init();
-            sigmoid_tile(0);
+            gate_sigmoid();
         }
         emit<out>();
     }
@@ -115,11 +115,10 @@ void kernel_main() {
             matmul_init(0, 1);
             tile_regs_acquire();
             for (uint32_t k = 0; k < reader_tiles; ++k) {
-                matmul_tiles(0, 1, activation_offset + g * reader_tiles + k, k % 96, 0);
+                matmul_tiles(0, 1, activation_offset + g * reader_tiles + k, k % 96, gate_dst(k));
             }
             if constexpr (role == gate) {
-                sigmoid_tile_init();
-                sigmoid_tile(0);
+                gate_sigmoid();
             }
             emit<16>();
         }

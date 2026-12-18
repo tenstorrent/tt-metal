@@ -93,6 +93,7 @@ def main():
         "flow_ring",
         "dual_ring",
         "relay_ring",
+        "peer_signals",
         "window_stream",
         "pilot_bins",
         "balance_tail",

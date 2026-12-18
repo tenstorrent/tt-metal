@@ -213,6 +213,11 @@ class Group:
                 )
                 + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction or parallel else [])
+                + (
+                    [("NEMO_GATE_ACCUMULATORS", str(layer.gate_accumulators))]
+                    if name == "compute" and role == GATE and layer.gate_accumulators != 1
+                    else []
+                )
                 + ([("NEMO_SKIP_INACTIVE", "1")] if inactive else [])
                 + ([("NEMO_PADDED_ROUTE", "1")] if masked and name == "traffic" else [])
                 + ([("NEMO_PARALLEL_SHORTCUT", "1"), ("NEMO_FP32_IN", "1"), ("EXACT_MIX", "1")] if parallel else []),

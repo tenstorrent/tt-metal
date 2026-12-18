@@ -368,6 +368,7 @@ class MoE:
     profile_workers = False
     precise = True
     correction = True
+    gate_accumulators = 1
     pipeline = True
     parallel_shortcut = True
     skip_inactive = os.environ.get("NEMO_SKIP_INACTIVE", "1") == "1"
@@ -520,6 +521,12 @@ class MoE:
                     "traffic.cpp",
                 }:
                     kernel.defines = [*kernel.defines, ("NEMO_GATE_CORRECTION", "1")]
+                if (
+                    self.gate_accumulators != 1
+                    and Path(kernel.kernel_source).name == "worker.cpp"
+                    and kernel.compile_time_args[0] == GATE
+                ):
+                    kernel.defines = [*kernel.defines, ("NEMO_GATE_ACCUMULATORS", str(self.gate_accumulators))]
             if profile:
                 for group in [*self.workers, self.router]:
                     for index in (28, 29):

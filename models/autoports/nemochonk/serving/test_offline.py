@@ -56,17 +56,36 @@ class Offline(unittest.TestCase):
                 self.assertTrue(stage.striped_tail)
                 self.assertEqual(getattr(stage, "pilot_bins", False), mode != "striped")
                 self.assertEqual(getattr(stage, "balance_tail", False), mode == "balanced")
-                ring = mode in ("ring", "handoff", "flow", "isolated")
+                ring = mode in ("ring", "handoff", "flow", "isolated", "peers")
                 self.assertEqual(getattr(stage, "ring_pairs", 0), 3 if ring else 0)
                 self.assertEqual(stage.detach_at, 0 if ring else 3456)
                 self.assertEqual(getattr(stage, "handoff_tail", False), mode in ("handoff", "flow", "isolated"))
                 for field in ("flow_ring", "pair_stream", "window_stream"):
-                    self.assertEqual(getattr(stage, field, False), mode in ("flow", "isolated"))
+                    self.assertEqual(getattr(stage, field, False), mode in ("flow", "isolated", "peers"))
                 self.assertEqual(getattr(stage, "shared_tiles", False), ring)
                 self.assertEqual(getattr(stage, "isolated_loaders", False), mode == "isolated")
+                for field in ("relay_ring", "peer_signals"):
+                    self.assertEqual(getattr(stage, field, False), mode == "peers")
                 self.assertEqual(getattr(stage, "key_masks", False), ring)
                 self.assertEqual(getattr(stage, "local_pilot", False), ring)
                 self.assertEqual(getattr(stage, "aligned_loaders", False), ring)
+
+    def test_peers(self):
+        from ..tt.million_scan import peer_packets
+
+        for x in range(1, 16):
+            for y in range(1, 8):
+                for gap in range(4):
+                    peers = [(c << 16) | r for r in range(y, y + 8) for c in (x, x + gap + 1)]
+                    packets = [(peers[i], peers[i + 14], 8) for i in range(2)]
+                    actual = peer_packets(packets, peers)
+                    self.assertEqual(actual, [(v, v, 1) for v in peers])
+                    if not gap:
+                        self.assertEqual(peer_packets([(peers[0], peers[-1], 16)], peers), actual)
+                    with self.assertRaises(AssertionError):
+                        peer_packets(packets + [packets[0]], peers)
+                    with self.assertRaises(AssertionError):
+                        peer_packets(packets, peers[:-1] + [0])
 
     def test_cold(self):
         for mode, entry in (

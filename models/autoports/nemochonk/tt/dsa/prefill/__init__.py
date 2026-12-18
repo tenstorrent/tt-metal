@@ -5,6 +5,7 @@ from pathlib import Path
 
 import ttnn
 
+from ...million_scan import peer_packets
 from .. import cache
 
 KERNELS = Path(__file__).resolve().parent
@@ -158,6 +159,7 @@ def bind(
     flow_ring=False,
     dual_ring=False,
     relay_ring=False,
+    peer_signals=False,
     window_stream=False,
     pilot_bins=False,
     handoff_tail=False,
@@ -230,6 +232,8 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
+    if peer_signals:
+        assert relay_ring
     if relay_ring:
         assert flow_ring and ring_pairs == 3 and shared_tiles and striped_tail
         assert split_merge and not (defer_tail or dual_ring)
@@ -1018,6 +1022,9 @@ def bind(
                 loader_rt = ttnn.RuntimeArgs()
                 for j, c in group:
                     packets = destinations[j + len(loaders) * channel]
+                    if peer_signals:
+                        assert channel == 0
+                        packets = peer_packets(packets, peers[j::shards])
                     loader_rt[c.x][c.y] = [
                         channel * shards + j % shards,
                         pos.buffer_address(),

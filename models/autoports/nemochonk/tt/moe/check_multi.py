@@ -35,7 +35,10 @@ def diagnose_routing(index, view, gold, pos, gate, bias):
     ref = gold["shortcut"][pos]
     fp32 = (ref @ gate.T).sigmoid() + bias
     logits = x @ gate.T
-    replay = logits.sigmoid() + bias
+    sigmoid = logits.sigmoid()
+    replay = sigmoid + bias
+    error = (device - sigmoid).abs()
+    print(f"gate L{index} B{batch} mean_sigmoid_error={error.mean():.9g} max_sigmoid_error={error.max():.9g}")
     actual = device + bias
     margins = fp32.topk(11).values
     rows = (ids.sort().values != expected.sort().values).any(-1)
@@ -230,6 +233,7 @@ def main():
                 pos = torch.arange(16) * a.stride
             old = b.alloc(9, gold["input"][pos], dtype=dtype)
             res = b.alloc(9, gold["post_attention"][pos], dtype=dtype)
+            gate_rows = {}
             for batch in a.batches:
                 print("binding", batch)
                 args = (old, res, b.residuals[1], batch)
@@ -349,6 +353,19 @@ def main():
                             striped=striped,
                         )
                         op()
+                        if model.gate_accumulators != 1:
+                            # Check all 512 raw gate scores bitwise on every rank
+                            # and all overlapping rows of the requested buckets.
+                            for rank, tensor in enumerate(ttnn.get_device_tensors(view["scores"])):
+                                data = ring.tile_rows_to_flat(ttnn.to_torch(tensor), batch * 1024)
+                                for row, bits in enumerate(data.view(torch.int32).reshape(batch, 512)):
+                                    assert torch.equal(gate_rows.setdefault(row, bits.clone()), bits), (
+                                        "gate scores",
+                                        index,
+                                        batch,
+                                        rank,
+                                        row,
+                                    )
                         for rank, t in enumerate(ttnn.get_device_tensors(view["output"])):
                             actual = ttnn.to_torch(t).clone()
                             assert torch.equal(actual, baseline.setdefault(rank, actual))
