@@ -19,7 +19,7 @@ class NemoChonkForCausalLM:
         "supports_prefix_caching": False,
         "supports_sample_on_device": True,
         "supports_device_penalties": False,
-        "max_device_top_k": 32,
+        "device_sampler_full_vocab": True,
     }
 
     # ModelRegistry probes the upstream text-generation protocol before the

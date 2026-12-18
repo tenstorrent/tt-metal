@@ -59,6 +59,8 @@ def probe(base):
         repeats = [complete(prompt, 48, seed=2**60 + 1, temperature=1, **policy) for _ in range(2)]
         assert repeats[0] == repeats[1], repeats
     assert complete(prompt, 48) != complete(prompt, 48)
+    # The min_p=1 distribution keeps only maxima, unique on these rows.
+    assert complete(prompt, 48, temperature=1, min_p=1) == expected(prompt, 48)
     print("Stand-in passed greedy, concurrent, chunked, large seed and unseeded checks")
 
 

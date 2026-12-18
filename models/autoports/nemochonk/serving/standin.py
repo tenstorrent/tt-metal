@@ -87,16 +87,15 @@ class Generator:
         return output
 
     def _sample(self, slot, scores):
-        temperature, k, p = slot.params
+        temperature, k, p, minimum = slot.params
         if temperature == 0:
             return self.FIRST + int(scores.argmax())
-        if not 1 <= k <= 32:
-            raise ValueError("Stochastic top_k outside device sampler range")
-        values, ids = scores.topk(k)
-        weights = (values / temperature).softmax(dim=0)
-        weights[weights.cumsum(0) - weights >= p] = 0
+        if 0 < k < self.VOCAB or p != 1.0:
+            raise ValueError("Bounded draws require vLLM host sampling")
+        weights = (scores / temperature).softmax(dim=0)
+        weights[weights < weights.max() * minimum] = 0
         rng = torch.Generator().manual_seed((slot.seed + slot.position) % (1 << 64))
-        return self.FIRST + int(ids[torch.multinomial(weights, 1, generator=rng)])
+        return self.FIRST + int(torch.multinomial(weights, 1, generator=rng))
 
     def decode(
         self,
@@ -134,7 +133,7 @@ class Generator:
             if reload_inputs or reload_page_table:
                 slot.table = page_table[i].clone()
             if reload_sampling_params:
-                slot.params = sampling.temperature[i], sampling.top_k[i], sampling.top_p[i]
+                slot.params = sampling.temperature[i], sampling.top_k[i], sampling.top_p[i], sampling.min_p[i]
             if reset_sampling_state:
                 seed = sampling.seed[i]
                 slot.seed = secrets.randbits(64) if seed is None else int(seed)

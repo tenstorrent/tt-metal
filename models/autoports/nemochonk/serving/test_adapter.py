@@ -57,7 +57,9 @@ def decode(
     blocking=False,
 ):
     n = len(tokens)
-    sampling = SimpleNamespace(temperature=[temperature] * n, top_k=[32] * n, top_p=[1.0] * n, seed=[seed] * n)
+    sampling = SimpleNamespace(
+        temperature=[temperature] * n, top_k=[262144] * n, min_p=[0.005] * n, top_p=[1.0] * n, seed=[seed] * n
+    )
     return model.decode_forward(
         tokens=tokens,
         start_pos=torch.tensor(positions),
