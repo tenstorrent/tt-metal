@@ -13,6 +13,7 @@ from helpers.golden_generators import (
     get_golden_generator,
 )
 from helpers.llk_params import (
+    DestAccumulation,
     DestSync,
     MathFidelity,
     MathOperation,
@@ -46,6 +47,13 @@ from helpers.utils import passed_test, result_tensor
 SEMAPHORE_SECTION_SHAPES = [(4, 1), (1, 4), (4, 4), (8, 1), (8, 2)]
 
 
+def _valid_dest_acc(formats):
+    # A Float32 input unpacks to Dest here, which needs a 32-bit Dest.
+    if formats.input.is_32_bit():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
 # Reduce tests MATH_PACK alone. Copies directly into Dest test all four borrowing pairs.
 # The lender changes independently of the bank, and BF16 covers the bank base at row 512.
 @pytest.mark.quasar
@@ -57,7 +65,7 @@ SEMAPHORE_SECTION_SHAPES = [(4, 1), (1, 4), (4, 4), (8, 1), (8, 2)]
     )
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
     + input_output_formats([DataFormat.Float32, DataFormat.Int32], same=True),
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=_valid_dest_acc,
     dest_sync=[DestSync.Full, DestSync.Half],
     force_unpack_to_dest=lambda formats, dest_acc: (
         [False, True]

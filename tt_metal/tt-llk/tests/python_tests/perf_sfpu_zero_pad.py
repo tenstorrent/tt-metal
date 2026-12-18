@@ -3,10 +3,9 @@
 
 import pytest
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
-from test_sfpu_zero_pad import FORMATS, ROW_RANGES
+from test_sfpu_zero_pad import FORMATS, ROW_RANGES, _valid_dest_acc
 from test_sfpu_zero_pad import test_sfpu_zero_pad as _test_sfpu_zero_pad
 
 
@@ -23,7 +22,7 @@ def _perf_kwargs(perf_report, run_types, loop_factor, is_perf):
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=_valid_dest_acc,
     row_range=ROW_RANGES,
 )
 @parametrize(**PERF_MEASUREMENT_AXES)

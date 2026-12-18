@@ -56,12 +56,20 @@ from helpers.utils import passed_test, result_tensor
 
 _FUNCTIONAL_FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
 
+
+def _valid_dest_acc(formats):
+    # A Float32 input unpacks to Dest here, which needs a 32-bit Dest.
+    if formats.input.is_32_bit():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
 SFPU_EMA_PERF_SWEEP = dict(
     formats=input_output_formats(
         [DataFormat.Float16_b, DataFormat.Float32],
         same=True,
     ),
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=_valid_dest_acc,
 )
 
 # Time tiles per sweep case. Kept small because the sweep is 1000 cases wide;

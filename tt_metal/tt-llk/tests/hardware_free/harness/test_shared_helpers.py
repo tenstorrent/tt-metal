@@ -27,15 +27,20 @@ def test_fp32_bits(value, bits):
 @pytest.mark.parametrize(
     "in_fmt, out_fmt",
     [
-        (DataFormat.Float32, DataFormat.Float32),
-        (DataFormat.Float32, DataFormat.Float16_b),
         (DataFormat.Int32, DataFormat.Int32),
         (DataFormat.UInt32, DataFormat.UInt8),
     ],
 )
-def test_get_valid_dest_accumulation_modes_32bit_input(in_fmt, out_fmt):
+def test_get_valid_dest_accumulation_modes_32bit_int_input(in_fmt, out_fmt):
     formats = InputOutputFormat(in_fmt, out_fmt)
     assert get_valid_dest_accumulation_modes(formats) == [DestAccumulation.Yes]
+
+
+@pytest.mark.parametrize("out_fmt", [DataFormat.Float16_b, DataFormat.Float16])
+def test_get_valid_dest_accumulation_modes_float32_input_16bit_dest(out_fmt):
+    # The unpacker converts Float32 to a 16-bit Src format, so a 16-bit Dest is valid.
+    formats = InputOutputFormat(DataFormat.Float32, out_fmt)
+    assert DestAccumulation.No in get_valid_dest_accumulation_modes(formats)
 
 
 def test_quasar_dest_sync_modes():
