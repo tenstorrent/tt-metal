@@ -276,7 +276,7 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0, dbg_topk=None):
     mix_hc = 0
     for name, fmt, n, cores in [
         ("cst", "bf16", 12, mix_set),
-        ("x", "bf16", 4, hc_crs),
+        ("x", "fp32", 4, hc_crs),  # final hyper state, fp32
         ("nw", "bf16", 4, hc_crs),
         ("wd", "bfp8", 36, hc_crs),
         ("wu", "bfp8", 32, hc_crs),
@@ -474,7 +474,7 @@ class LmHead:
     """Decode tail of one step.
 
     shared: tt.fused.gdn_layer.GdnShared (cst, ts); L: tt.weights.WeightLoader; B: users (1..32);
-    hin: final hyper state [32, 8192] bf16 TILE per chip (replicated, or sharded [64, 8192] with identical halves);
+    hin: final hyper state [32, 8192] fp32 TILE per chip (sharded [64, 8192] with identical halves, or replicated);
     params: params_tensor(); out_tokens: tokens_tensor().
     dbg_topk: also write the final top-32 per row to self.dbg ([32, 64] int32: fp32 bits, ids).
     dbg_logits: also write the full logits to self.lg (fp32 TILE [32, 124160] per chip; chip c = vocab half c).

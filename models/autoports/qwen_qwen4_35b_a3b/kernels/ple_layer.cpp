@@ -29,12 +29,12 @@ struct Role {
 constexpr uint32_t cb_emb = NCT("cb_emb"), cb_g = NCT("cb_g"), cb_pr = NCT("cb_pr"), cb_ts = NCT("cb_ts"),
                    cb_lp = NCT("cb_lp");
 // worker / hub CBs
-constexpr uint32_t cb_cst = NCT("cb_cst"), cb_w = NCT("cb_w"), cb_h = NCT("cb_h"), cb_wqk = NCT("cb_wqk"),
-                   cb_wc = NCT("cb_wc"), cb_cw = NCT("cb_cw"), cb_st = NCT("cb_st"), cb_key = NCT("cb_key"),
-                   cb_val = NCT("cb_val"), cb_a = NCT("cb_a"), cb_sq = NCT("cb_sq"), cb_part = NCT("cb_part"),
-                   cb_gv = NCT("cb_gv"), cb_t = NCT("cb_t"), cb_cp = NCT("cb_cp"), cb_wc3 = NCT("cb_wc3"),
-                   cb_ls = NCT("cb_ls"),
-                   cb_cinb = NCT("cb_cinb"), cb_out = NCT("cb_out"), cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx"), cb_hy = NCT("cb_hy");
+constexpr uint32_t cb_cst = NCT("cb_cst"), cb_w = NCT("cb_w"), cb_h = NCT("cb_h"), cb_hd = NCT("cb_hd"),
+                   cb_wqk = NCT("cb_wqk"), cb_wc = NCT("cb_wc"), cb_cw = NCT("cb_cw"), cb_st = NCT("cb_st"),
+                   cb_key = NCT("cb_key"), cb_val = NCT("cb_val"), cb_a = NCT("cb_a"), cb_sq = NCT("cb_sq"),
+                   cb_part = NCT("cb_part"), cb_gv = NCT("cb_gv"), cb_t = NCT("cb_t"), cb_cp = NCT("cb_cp"),
+                   cb_wc3 = NCT("cb_wc3"), cb_ls = NCT("cb_ls"), cb_cinb = NCT("cb_cinb"), cb_out = NCT("cb_out"),
+                   cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx"), cb_hy = NCT("cb_hy");
 
 constexpr uint32_t SEM_EMB = NCT("sem_emb"), SEM_PR = NCT("sem_pr"), SEM_G = NCT("sem_g"), SEM_LP = NCT("sem_lp");
 constexpr uint32_t SE = NCT("se");  // conv state read before (1) or after (0) the weight stream
@@ -52,7 +52,7 @@ constexpr uint32_t NG = 8;           // leader groups
 constexpr uint32_t C_E = 0, C_SH = 13, C_BC = 16, C_P = 17, N_CST = 21;
 
 enum CA : uint32_t {
-    A_H = 0,  // hin [32, 8192] bf16
+    A_H = 0,  // hin [32, 8192] fp32
     A_EMB,    // emb [32, 2048] bf16
     A_WK,     // bank-packed [Wk | Wv] tiles, bfp8 (pack_ple_weights)
     A_WV,     // unused
@@ -60,7 +60,7 @@ enum CA : uint32_t {
     A_WC,     // [64, 8192] fp32: tile row 0: row 0 = 1 + norm_conv; tile row 1: row 0 = (1 + norm_conv) * tap 3
     A_CW,     // [4*32, 8192] bf16, tile row t: row 0 = conv tap t
     A_ST,     // conv state [9, 1, 32, 8192] bf16
-    A_OUT,    // hout [32, 8192] bf16
+    A_OUT,    // hout [32, 8192] fp32
     A_CST,    // const tiles
     A_TS,
     A_HUBX,
@@ -150,11 +150,14 @@ void kernel_main() {
         read_pages(ca(A_CST), cb_cst, 0, 0, N_CST, 1);
         cb_reserve_back(cb_h, 4);
         read_pages(ca(A_H), cb_h, 0, j, 4, 64);
+        cb_reserve_back(cb_hd, 4);  // same tiles, unpacked straight to DEST (exact fp32 residual)
+        read_pages(ca(A_H), cb_hd, 0, j, 4, 64);
         cb_reserve_back(cb_wqk, 4);
         read_pages(ca(A_WQK), cb_wqk, 0, j, 4, 64);
         noc_async_read_barrier();
         cb_push_back(cb_cst, N_CST);
         cb_push_back(cb_h, 4);
+        cb_push_back(cb_hd, 4);
         cb_push_back(cb_wqk, 4);
         stamp<cb_ts>(1);
         if constexpr (SE) {
@@ -494,6 +497,7 @@ void kernel_main() {
         cb_push_back(cb_t, 4);
         cb_wait_front(cb_t, 4);
         cb_wait_front(cb_gv, 4);
+        cb_wait_front(cb_hd, 4);
         // cin_s = t_s (1 + wc_s) -> state; out_s = h_s + gv_s + silu(cp_s + t_s (1 + wc_s) w3)
         cb_reserve_back(cb_cinb, 4);
         cb_reserve_back(cb_out, 4);
@@ -512,9 +516,9 @@ void kernel_main() {
             add_binary_tile(1, 2, 1);
             silu_tile_init();
             silu_tile(1);
-            cfg_un(cb_h, cb_out);
-            copy_init(cb_h);
-            copy_tile(cb_h, s, 2);
+            cfg_un(cb_hd, cb_out);
+            copy_init(cb_hd);
+            copy_tile(cb_hd, s, 2);
             cfg_un(cb_gv, cb_out);
             copy_init(cb_gv);
             copy_tile(cb_gv, s, 3);
@@ -523,7 +527,9 @@ void kernel_main() {
             add_binary_tile(1, 3, 1);
             tile_regs_commit();
             tile_regs_wait();
+            pack_reconfig_data_format(cb_cinb);
             pack_to(0, cb_cinb, s);
+            pack_reconfig_data_format(cb_out);
             pack_to(1, cb_out, s);
             tile_regs_release();
         }

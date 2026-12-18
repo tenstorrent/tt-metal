@@ -130,10 +130,10 @@ def main():
         sh = GdnShared(md)
         pos = [20 + 4 * r for r in range(32)] if B > 1 else [100] + [0] * 31
 
-        def shard_rows(x):  # [32, C] -> sharded [64, C] (both chips the same)
+        def shard_rows(x):  # [32, C] fp32 -> sharded [64, C] (both chips the same)
             t = ttnn.from_torch(
-                torch.cat([x, x]).bfloat16(),
-                dtype=ttnn.bfloat16,
+                torch.cat([x, x]).float(),
+                dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
             )
@@ -166,13 +166,13 @@ def main():
             h = torch.zeros(32, 8192)
             e = torch.zeros(32, 2048)
             for r in range(B):
-                h[r] = bf(hin_all[pos[r] + step])
+                h[r] = hin_all[pos[r] + step]
                 e[r] = emb_all[pos[r] + step]
             prev = read_state()[0]  # [9, 32, C]
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(
-                    torch.cat([h, h]).bfloat16(),
-                    dtype=ttnn.bfloat16,
+                    torch.cat([h, h]).float(),
+                    dtype=ttnn.float32,
                     layout=ttnn.TILE_LAYOUT,
                     mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
                 ),
@@ -196,7 +196,9 @@ def main():
                 f"step {step}: out PCC {p_:.6f} max abs {err.max():.4f} mean {err.mean():.5f} | vs dump {ref_p:.6f} |"
                 f" cin PCC {pcin:.6f} max abs {cerr:.4f} | shift exact {shift} | chips equal {chips} | NaN {nan}"
             )
-            if p_ < 0.999 or pcin < 0.999 or not shift or not chips or nan:
+            rel = (err.max() / g.abs().max()).item()
+            print(f"   out max abs err / max |golden| = {rel:.2e}; |golden| max {g.abs().max():.2f}")
+            if p_ < 0.99999 or pcin < 0.999 or not shift or not chips or nan:
                 fails.append(f"step {step}")
         # ---- perf
         ttnn.synchronize_device(md)

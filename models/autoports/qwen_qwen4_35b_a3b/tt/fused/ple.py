@@ -150,7 +150,8 @@ def build(md, plan, t, ts):
     cb.add("cst", "bf16", 21, wh_crs)
     for name, fmt, n in [
         ("w", "bfp8", 64 * 5),
-        ("h", "bf16", 4),
+        ("h", "fp32", 4),
+        ("hd", "fp32", 4),
         ("wqk", "fp32", 4),
         ("wc", "fp32", 4),
         ("cw", "bf16", 12),
@@ -166,13 +167,23 @@ def build(md, plan, t, ts):
         ("wc3", "fp32", 4),
         ("ls", "fp32", 1),
         ("cinb", "bf16", 4),
-        ("out", "bf16", 4),
+        ("out", "fp32", 4),
     ]:
         cb.add(name, fmt, n, wk_crs)
     l1_wk = cb.total
     cb.add("hs", "fp32", 1, hub_crs)
     cb.add("hx", "fp32", 4, hub_crs)
     cb.add("hy", "fp32", 2, hub_crs)
+    # residual operands go straight to DEST (exact fp32: out = h + gv + silu(conv) on the SFPU)
+    udest = {cb.ids[n] for n in ("hd", "gv", "cp")}
+    ccfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("PLE_FID", "HiFi4")),
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+    )
+    ccfg.unpack_to_dest_mode = [
+        ttnn.UnpackToDestMode.UnpackToDestFp32 if i in udest else ttnn.UnpackToDestMode.Default for i in range(64)
+    ]
     sems = ["sem_emb", "sem_pr", "sem_g", "sem_lp"]
     named = (
         cb.named_args() + [(s, i) for i, s in enumerate(sems)] + [("kc", plan.kc), ("dfl", plan.dfl), ("se", plan.se)]
@@ -225,11 +236,7 @@ def build(md, plan, t, ts):
         ncrisc_common_runtime_args=common,
         brisc_common_runtime_args=common,
         trisc_common_runtime_args=[f32_bits(EPS)],
-        trisc_compute_config=ttnn.ComputeConfigDescriptor(
-            math_fidelity=getattr(ttnn.MathFidelity, os.environ.get("PLE_FID", "HiFi4")),
-            fp32_dest_acc_en=True,
-            math_approx_mode=False,
-        ),
+        trisc_compute_config=ccfg,
         unified_compile_time_core_descriptors=roles,
         per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
             ncrisc_args=rt, brisc_args=rt, trisc_args=[(cc(c), [0]) for c in allc]
@@ -249,8 +256,8 @@ def build(md, plan, t, ts):
 class PleLayer:
     """PLE of layer L (decode, B users in rows 0..B-1; all 32 slot rows are computed and their state shifted).
 
-    shared: GdnShared (ts); L: WeightLoader; hin / hout: [32, 8192] bf16 TILE per chip (replicated or sharded
-    [64, 8192]); emb: emb_tensor(md) written by the host each step; conv_state: Qwen4State.ple_conv[li]
+    shared: GdnShared (ts); L: WeightLoader; hin / hout: [32, 8192] fp32 TILE per chip (sharded [64, 8192]
+    with identical halves, or replicated); emb: emb_tensor(md) written by the host each step; conv_state: Qwen4State.ple_conv[li]
     ([9, 1, 32, 8192] bf16 TILE per chip, oldest row first; shifted in place)."""
 
     def __init__(self, shared, L, B, hin, hout, emb, conv_state, li=1):
