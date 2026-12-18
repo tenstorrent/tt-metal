@@ -358,6 +358,7 @@ class MoE:
         assert [len(group) for group in groups] == [8 * count for count in READERS]
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
+    ahead = None
     single_readers = 31
     weight_vc = None
     # Two RISCs each rank 256 expert scores for the standard W1.
@@ -394,7 +395,7 @@ class MoE:
             return 64 if self.dual else 0
         return self.reuse if self.reuse is not None else (96 if batch == 16 else 64)
 
-    def bind(self, b, site, old, res, out, profile=False):
+    def bind(self, b, site, old, res, out, profile=False, *, ahead=None):
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
@@ -447,27 +448,28 @@ class MoE:
                 [x, shortcut, shortcut, projected],
                 [normed, scores, projected, selected],
             ):
-                add(
-                    worker.fragment(
-                        b,
-                        wt,
-                        extra,
-                        src,
-                        partial,
-                        self.router.xy,
-                        acts,
-                        dst,
-                        routed,
-                        selected,
-                        shared.peers if worker is gate else [],
-                        self.schedule & (64 << worker.role),
-                        self.correction,
-                        self.router.bias_words if worker is gate and self.schedule & 12288 else None,
-                        relays.get(worker),
-                        self.dual,
-                        self.short_w1 if worker is shared else None,
-                    )
+                fragment = worker.fragment(
+                    b,
+                    wt,
+                    extra,
+                    src,
+                    partial,
+                    self.router.xy,
+                    acts,
+                    dst,
+                    routed,
+                    selected,
+                    shared.peers if worker is gate else [],
+                    self.schedule & (64 << worker.role),
+                    self.correction,
+                    self.router.bias_words if worker is gate and self.schedule & 12288 else None,
+                    relays.get(worker),
+                    self.dual,
+                    self.short_w1 if worker is shared else None,
                 )
+                if ahead is not None and worker.role in ahead.roles:
+                    ahead.consumer(worker, fragment[0])
+                add(fragment)
             # Stripe each single-plane stream by bank and reader. Keep
             # split experts on inherited channels unless forced explicitly.
             vc = self.weight_vc
@@ -484,6 +486,12 @@ class MoE:
                 if self.schedule & (1 << 31) and Path(kernel.kernel_source).name in {"route.cpp", "route_upper.cpp"}:
                     assert ((self.schedule >> 12) & 3) < 2
                     kernel.defines = [*kernel.defines, ("NEMO_BISECT", "1")]
+                if (
+                    ahead is not None
+                    and Path(kernel.kernel_source).name in ("weights.cpp", "worker.cpp")
+                    and kernel.compile_time_args[0] in ahead.roles
+                ):
+                    kernel.defines = [*kernel.defines, ("NEMO_AHEAD", str(ahead.pages))]
                 if vc and Path(kernel.kernel_source).name == "weights.cpp":
                     assert vc in range(1, 10)
                     kernel.defines = [*kernel.defines, ("NEMO_WEIGHT_VC", str(vc))]
@@ -536,6 +544,7 @@ class MoE:
             self.router.bias,
             self.gamma,
             *self.dense,
+            *([ahead.buf] if ahead is not None else []),
             *([self.short_w1] if self.short_w1 is not None else []),
             *self.up,
             *self.down,

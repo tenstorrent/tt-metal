@@ -277,7 +277,7 @@ class Mixer(stream._BankStreamOp):
             cbs,
         )
 
-    def bind(self, b, site, res, out):
+    def bind(self, b, site, res, out, *, ahead=None):
         x, update, partial, projected, mixed = b.scratch(
             3, 3, 3, math.ceil(self.padded / 1024), math.ceil(self.stage.out_k / 32)
         )
@@ -406,6 +406,9 @@ class Mixer(stream._BankStreamOp):
                 from .dsa.projection import configure
 
                 configure(self, reader, writer, compute, cbs, sems, fragment)
+            if ahead is not None:
+                assert not indexer
+                kernels.append(ahead.producer(layout, self.stage.excluded))
             if pace or defer:
                 sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(
@@ -419,6 +422,7 @@ class Mixer(stream._BankStreamOp):
         tensors = [
             res,
             *self.projection_weights,
+            *([ahead.buf, *ahead.weights] if ahead is not None else []),
             self.wide.gamma,
             x,
             projected,

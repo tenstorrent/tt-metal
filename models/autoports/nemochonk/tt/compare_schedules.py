@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single")
+MODES = ("keys", "batch", "single", "ahead")
 
 
 def plan(mode, batch, contexts):
@@ -36,6 +36,15 @@ def plan(mode, batch, contexts):
             ("digits", {"E.batch_unpack": 3, "*.batch_digits": 1}),
             ("bins", {"E.batch_unpack": 3, "*.histogram": 1}),
             ("compact", {"E.batch_unpack": 3, "*.batch_digits": 1, "*.histogram": 1}),
+        ]
+    if mode == "ahead":
+        if batch != 1 or max(contexts) > 73728:
+            raise ValueError("Weight lookahead requires B1 with a standard context")
+        return [
+            ("control", {}),
+            ("gate", {"E.ahead": (56000, 80, 1)}),
+            *((f"lead{t}", {"E.ahead": (t * 1000, 80, 2)}) for t in (44, 50, 54, 58, 62)),
+            ("partial", {"E.ahead": (56000, 64, 2)}),
         ]
     if mode == "single":
         if batch != 1 or max(contexts) > 73728:

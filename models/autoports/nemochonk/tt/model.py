@@ -45,6 +45,7 @@ class Model:
         self.pattern = ckpt.config["hybrid_layer_pattern"]
         self.embedding = Embedding(mesh, ckpt)
         self.head = Head(mesh, ckpt, precision=self.head_precision)
+        self.early_weights = None
         self.layers = []
         index_norm = None
         for i, kind in enumerate(self.pattern):
@@ -195,17 +196,28 @@ class Model:
             return self.bind_batch(cache, tokens, positions, page_table, state_ids, batch)
         res = self.residual_path(1)
         ops = [self.embedding.bind(tokens, res[0], batch)]
+        ahead = None
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
             src, dst = res[i], res[i + 1]
             if kind == "E":
-                run, _ = layer.bind(self.moe_exchange, i % 2, res[i - 1], src, dst)
+                run, _ = layer.bind(self.moe_exchange, i % 2, res[i - 1], src, dst, ahead=ahead)
+                ahead = None
             else:
                 if kind == "*":
                     layer.stage.cache = (positions, page_table, *cache[i])
                 elif kind == "M":
                     layer.stage.history, layer.stage.state = cache[i]
                     layer.stage.routing = (state_ids, positions)
-                run, _, _ = layer.bind(self.exchange, i % 2, src, dst)
+                    if self.pattern[i : i + 2] == "ME" and self.layers[i + 1].ahead:
+                        from .moe.ahead import Ahead, workspace
+
+                        if self.early_weights is None:
+                            self.early_weights = workspace(self.mesh)
+                        ahead = Ahead(self.early_weights, self.layers[i + 1])
+                if ahead is not None:
+                    run, _, _ = layer.bind(self.exchange, i % 2, src, dst, ahead=ahead)
+                else:
+                    run, _, _ = layer.bind(self.exchange, i % 2, src, dst)
             ops.append(run)
         project, logits = self.head.bind(res[-1], batch, scratch=self.head_scratch)
         if include_head:

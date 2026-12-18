@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Stage immutable MoE columns on otherwise unused cores of the preceding GDP program."""
+
+from pathlib import Path
+
+import ttnn
+
+from ..ahead_layout import assign
+from ..dense import BF16, ring
+from . import GATE, LATENT, READERS, ranges
+
+PAGES = 80
+
+
+def workspace(mesh):
+    # One shard per core. Leader excluded from both prefetch and consumption
+    # so its shard remains available for projection scratch at B16.
+    grid = mesh.compute_with_storage_grid_size()
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    cfg = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(cores, (32, 32 * PAGES), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    return ttnn.empty(
+        [1, 1, 32, 32 * PAGES * grid.x * grid.y], dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=cfg
+    )
+
+
+class Ahead:
+    def __init__(self, buf, moe):
+        self.buf = buf
+        self.mesh = moe.mesh
+        self.delay, self.pages, last = moe.ahead
+        assert self.pages in (48, 64, 80) and last in (GATE, LATENT)
+        self.roles = range(GATE, last + 1)
+        self.weights = [moe.dense[i] for i in self.roles]
+        self.lanes = [
+            ((c.x, c.y), xy, divmod(k, READERS[i]), moe.dense[i].buffer_address())
+            for i in self.roles
+            for k, (c, xy) in enumerate(zip(moe.workers[i].workers, moe.workers[i].peers, strict=True))
+        ]
+        assert all(c != ring.BOUNDARY_CORE for c, *_ in self.lanes)
+
+    def producer(self, layout, excluded):
+        grid = self.mesh.compute_with_storage_grid_size()
+        reserved = {(c.x, c.y) for c, *_ in layout.assignments} | set(excluded) | {ring.BOUNDARY_CORE}
+        lanes = assign((grid.x, grid.y), reserved, [c for c, *_ in self.lanes])
+        args = ttnn.RuntimeArgs()
+        cores = []
+        for (x, y), (target, xy, (bank, slot), wt) in zip(lanes, self.lanes, strict=True):
+            cores.append(ttnn.CoreCoord(x, y))
+            args[x][y] = [bank, slot, wt, self.buf.buffer_address(), xy, int((x, y) != target), self.delay]
+        return ttnn.KernelDescriptor(
+            kernel_source=str(Path(__file__).with_name("ahead.cpp")),
+            core_ranges=ranges(cores),
+            compile_time_args=[self.pages],
+            runtime_args=args,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+
+    def consumer(self, worker, cbs):
+        # Pin the prefix in CB8. CB1 carries only the DRAM tail.
+        assert worker.role in self.roles
+        cbs[1] = worker._cb(1, BF16, 2048, 96 - self.pages)
+        cbs.append(ttnn.cb_descriptor_from_sharded_tensor(8, self.buf, 0, 2048 * self.pages, worker.cores))

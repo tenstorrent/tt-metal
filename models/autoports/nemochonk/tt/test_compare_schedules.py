@@ -15,12 +15,12 @@ from . import compare_schedules as schedules
 
 class Compare(unittest.TestCase):
     def test_matrices(self):
-        for mode, n, c in [("keys", 1, 1048576), ("batch", 16, 32768), ("single", 1, 4096)]:
+        for mode, n, c in [("keys", 1, 1048576), ("batch", 16, 32768), ("single", 1, 4096), ("ahead", 1, 32768)]:
             stages = [
                 SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
                 for _ in range(8)
             ]
-            experts = [SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None) for _ in range(28)]
+            experts = [SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None, ahead=None) for _ in range(28)]
             model = SimpleNamespace(
                 pattern="*" * 8 + "E" * 28, layers=[SimpleNamespace(stage=x) for x in stages] + experts
             )
@@ -46,6 +46,27 @@ class Compare(unittest.TestCase):
                         self.assertTrue(all(not getattr(x, field) for x in (experts if symbol == "E" else stages)))
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
+
+    def test_relays(self):
+        from random import Random
+
+        from .ahead_layout import assign
+
+        rng = Random(392)
+        cells = [(x, y) for x in range(11) for y in range(10)]
+        for n in (16, 40):
+            for _ in range(256):
+                used = set(rng.sample(cells, 39))
+                targets = rng.sample(cells, n)
+                readers = list(assign((11, 10), used, targets))
+                self.assertEqual(n, len(set(readers)))
+                self.assertFalse(used.intersection(readers))
+                for reader, target in zip(readers, targets, strict=True):
+                    self.assertTrue(reader == target or reader not in targets)
+        with self.assertRaises(ValueError):
+            list(assign((11, 10), [], [cells[0]] * 2))
+        with self.assertRaises(ValueError):
+            list(assign((11, 10), cells[:105], cells[:6]))
 
     def test_mismatch(self):
         for fault in ("absent", "drift", "extra", "rank", "dtype"):

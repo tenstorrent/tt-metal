@@ -92,7 +92,32 @@ void kernel_main() {
 #endif
         cb_wait_front(0, cols);
         tile_regs_acquire();
+#ifdef NEMO_AHEAD
+        static_assert(role == gate || role == latent);
+        constexpr uint32_t prefix = NEMO_AHEAD;
+        cb_wait_front(8, prefix);
+        for (uint32_t k = 0; k < prefix; ++k) {
+            matmul_tiles(0, 8, k, k, 0);
+        }
+        cb_wait_front(1, 96 - prefix);
+        for (uint32_t k = prefix; k < 96; ++k) {
+            matmul_tiles(0, 1, k, k - prefix, 0);
+        }
+#ifdef NEMO_GATE_CORRECTION
+        if constexpr (role == gate) {
+            for (uint32_t k = 0; k < prefix; ++k) {
+                matmul_tiles(0, 8, k + 96, k, 0);
+            }
+            for (uint32_t k = prefix; k < 96; ++k) {
+                matmul_tiles(0, 1, k + 96, k - prefix, 0);
+            }
+        }
+#endif
+        cb_pop_front(8, prefix);
+        cb_pop_front(1, 96 - prefix);
+#else
         dot<0, 1, 96>();
+#endif
         if constexpr (role == shared) {
             activate();
         }

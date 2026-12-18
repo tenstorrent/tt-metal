@@ -55,7 +55,14 @@ void kernel_main() {
         } else
 #endif
         {
+#ifdef NEMO_AHEAD
+            static_assert(role == gate || role == latent);
+            cb_reserve_back(8, NEMO_AHEAD);
+            cb_push_back(8, NEMO_AHEAD);
+            pull<1, 96 - NEMO_AHEAD, 2048>(src + NEMO_AHEAD * 2048);
+#else
             pull<1, 96, 2048>(src);
+#endif
         }
         if constexpr (role == gate && gate_before_shared) {
             for (uint32_t j = 0; j < 2; ++j) {
