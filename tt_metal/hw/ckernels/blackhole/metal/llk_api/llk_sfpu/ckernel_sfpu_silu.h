@@ -84,6 +84,9 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f)
 //   5. For x < 0, the numerator is (x * tk) * 2^-49.
 //      x * tk is 2^49 times larger than x * t, so it is a normal float. If x * tk is subnormal, the result flushes to
 //      0.
+//   6. 1/d is approx_recip(d) followed by two Newton steps y = y * (2 - d * y). The step y = y + y * (1 - d * y)
+//      is a little more accurate on average. But it rounds x = 5.9375 to a bf16 value, which is one step off,
+//      and that fails the 0 ULP budget of Silu Float16_b -> Float16_b in sfpu_accuracy_budget_bh.yaml.
 //
 // The order of the statements is deliberate. The compiler emits instructions as in the order below.
 // A multiply-add does not have its result ready on the next cycle. If the next instruction uses that result,
@@ -117,15 +120,15 @@ sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x, H neg_ln2_hi, L neg_ln
 
     sfpi::vFloat n = x;
     sfpi::vFloat y = sfpi::approx_recip(d);
-    sfpi::vFloat e1 = 1.0f - d * y;
+    sfpi::vFloat c = d * y - sfpi::vConstFloatPrgm0;  // d * y - 2
     v_if(n < 0.0f) {
         n = n * tk;
         n = n * SILU_FP32_UNSCALE;
     }
     v_endif;
-    y = y * e1 + y;
-    e1 = 1.0f - d * y;
-    y = y * e1 + y;
+    y = y * -c;
+    c = d * y - sfpi::vConstFloatPrgm0;
+    y = y * -c;
     return n * y;
 }
 
@@ -158,8 +161,7 @@ inline void calculate_silu() {
 template <bool APPROXIMATION_MODE>
 inline void silu_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    // calculate_silu reads Prgm1 = 1/ln2 in both arms and Prgm0 = 2.0f in the bf16 arm, so we must use
-    // non-approx sigmoid_init.
+    // calculate_silu reads Prgm1 = 1/ln2 and Prgm0 = 2.0f in both arms, so we must use non-approx sigmoid_init.
     sigmoid_init<false>();
 }
 
