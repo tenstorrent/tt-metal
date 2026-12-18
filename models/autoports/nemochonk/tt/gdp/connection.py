@@ -95,6 +95,7 @@ class Boundary:
         self.rowwise = False
         self.helper_down = False
         self.lagged_output = False
+        self.pair_entry = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -173,6 +174,7 @@ class Boundary:
                 + stream_flags
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
+                + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),

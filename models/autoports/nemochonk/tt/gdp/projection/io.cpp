@@ -223,8 +223,17 @@ void kernel_main() {
             const uint32_t page = index * bytes / dst_page;
             const uint32_t off = index * bytes % dst_page;
             const uint32_t span = dst_page - off < bytes ? dst_page - off : bytes;
+#ifdef NEMO_PAIR_PUBLISH
+            static_assert(first == 0 && stop == 1 && NEMO_GDP_K_BLOCK == 4);
+            cb_wait_front(stripe, m * cols);
+            const uint32_t line_stride = 32 * bytes;
+#else
+            constexpr uint32_t line_stride = 0;
+#endif
             for (uint32_t i = 0; i < m; ++i) {
+#ifndef NEMO_PAIR_PUBLISH
                 cb_wait_front(stripe, cols);
+#endif
 #ifdef NEMO_PANEL_DETAIL
                 if (!i) {
                     stamps.mark(64 + panel);
@@ -235,15 +244,21 @@ void kernel_main() {
                 }
                 for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows && page < ngroups; ++t) {
                     uint32_t line = (start + i * 32 + t) * ngroups + page;
-                    uint32_t p = get_read_ptr(stripe) + t * bytes;
+                    uint32_t p = get_read_ptr(stripe) + i * line_stride + t * bytes;
                     noc_async_write(p, dest.get_noc_addr(line) + off, span);
                     if (span < bytes && page + 1 < ngroups) {
                         noc_async_write(p + span, dest.get_noc_addr(line + 1), bytes - span);
                     }
                 }
+#ifndef NEMO_PAIR_PUBLISH
                 noc_async_write_barrier();
                 cb_pop_front(stripe, cols);
+#endif
             }
+#ifdef NEMO_PAIR_PUBLISH
+            noc_async_write_barrier();
+            cb_pop_front(stripe, m * cols);
+#endif
 #else
             for (uint32_t c = 0; c < cols; ++c) {
                 cb_wait_front(16, m);
@@ -281,14 +296,19 @@ void kernel_main() {
 #ifdef NEMO_PANEL_DETAIL
             stamps.mark(80 + panel);
 #endif
+#ifdef NEMO_PAIR_PUBLISH
+            const uint32_t units = start + 64 < rows ? 2 : 1;
+            publish_panel(sync, units + start / 64, 0, units);
+#else
             publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #ifdef NEMO_GDP_K_BLOCK
             if (!pass && m == 4 && start + 64 < rows) {
                 publish_panel(sync, 2 + start / 64);
             }
+#endif
+#endif
 #ifdef NEMO_PANEL_DETAIL
             stamps.mark(96 + panel);
-#endif
 #endif
 #elif defined(NEMO_GDP_PANELS)
             if (!pass) {

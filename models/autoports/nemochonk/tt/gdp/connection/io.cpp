@@ -92,7 +92,19 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(5, 3);
         auto emit = [&](uint32_t i) {
+#ifdef NEMO_PAIR_ENTRY
+            // Queue both mixes. The second reserve waits for the first
+            // residual's release, before this reader scatters its output.
+            static_assert(workers == 32);
+            if (i % 64 < workers) {
+                read_res(i);
+                if (i + workers < rows) {
+                    read_res(i + workers);
+                }
+            }
+#else
             read_res(i);
+#endif
             cb_wait_front(10, 3);
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
 #ifdef NEMO_GDP_K_BLOCK

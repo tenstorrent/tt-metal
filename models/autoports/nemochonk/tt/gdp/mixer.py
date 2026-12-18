@@ -335,6 +335,11 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
+                + (
+                    [("NEMO_PAIR_PUBLISH", "1")]
+                    if name == "io" and cached and sync.streaming and self.mode & 16777216
+                    else []
+                )
                 + ([("NEMO_W1_PREFETCH", "1")] if cached and self.mode & 8388608 and name == "block_read" else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
@@ -518,6 +523,7 @@ class ProjectionPair:
                 if helper_down:
                     helper_outputs = edge.helpers
                     edge.helper_down = True
+                    edge.pair_entry = streaming and bool(self.mode & 16777216)
                     edge.lagged_output = bool(self.mode & 8192)
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset
