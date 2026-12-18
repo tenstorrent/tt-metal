@@ -88,7 +88,7 @@ def run(mesh, options):
     private = order[history.count - 1 : history.count - 1 + 16 * GROUPS].reshape(16, GROUPS)
     history.pages = order[history.pages - 1]
     assert not torch.isin(private, history.pages).any()
-    store = [cache_pages(mesh, POOL) for _ in range(BUFFER_COUNT)]
+    store = [cache_pages(mesh, POOL, variant=options.variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
     cache = [store[v // GROUPS] for v in range(len(VISITS))]
 
     def pages(lo, hi):

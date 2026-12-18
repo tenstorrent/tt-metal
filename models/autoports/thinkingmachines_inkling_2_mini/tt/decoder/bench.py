@@ -28,7 +28,7 @@ def telemetry(plan, batch, context):
     routes = data[:, 0, 256 : 256 + 16 * batch].reshape(48, batch, 16)[:, :, :8]
     assert routes.min() >= 0 and routes.max() < 128
     assert (routes.sort().values.diff(dim=-1) > 0).all()
-    count = decode(batch, context, routes, scaled=plan.backbone.scaled)
+    count = decode(batch, context, routes, scaled=plan.backbone.scaled, paired_visits=plan.paired_visits)
     stamps = data[:, :, 640:654]
     zero = stamps[:, :1, :1]
 
@@ -180,9 +180,11 @@ if __name__ == "__main__":
     )
     try:
         start = perf_counter()
-        net = Backbone(mesh, ckpt, scaled="INK_MOE_OUTER" in args.variant, direct=args.direct)
+        net = Backbone(
+            mesh, ckpt, scaled="INK_MOE_OUTER" in args.variant, direct=args.direct, paired="INK_LOW_REL" in args.variant
+        )
         print("load_seconds", perf_counter() - start)
-        cache = [cache_pages(mesh, 1 + max(args.batches)) for _ in VISITS]
+        cache = [cache_pages(mesh, 1 + max(args.batches), variant=args.variant, visit=v) for v in range(len(VISITS))]
 
         def select(rows, extra=()):
             flags = tuple(args.variant) + tuple(extra)

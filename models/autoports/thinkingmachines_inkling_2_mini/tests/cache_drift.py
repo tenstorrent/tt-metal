@@ -10,6 +10,7 @@ import torch
 from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt.attention.packing import decode_half, half_rhs
+from ..tt.decoder.variants import paired_visits
 
 
 def load(p):
@@ -64,13 +65,17 @@ def analyze(root, trace, visits, stride):
         stored = load(trace / f"kv_{i:02d}.pt")
         ref = torch.stack((g["history_k"], g["history_v"]))
         raw = stored[:, -ref.shape[1] :]
-        actual = decode_half(raw) if half else raw.float()
+        paired = i < paired_visits(t["variant"])
+        actual = decode_half(raw) if half and not paired else raw.float()
         if not torch.isfinite(actual).all():
             raise ValueError("Nonfinite history")
         ix = torch.arange(0, len(g["q"]), stride)
         orig, mass = attend(g, ref, proj, ix)
         assert l2(orig, g["context"][ix]) < 1e-5
         packed = half_rhs(ref).float() / 512 if half else ref.bfloat16().float()
+        if paired:
+            high = ref.bfloat16().float()
+            packed = high + (ref - high).bfloat16().float()
         lower, _ = attend(g, packed, proj, ix)
         tt, _ = attend(g, actual, proj, ix)
         routes = (g["router_ids"].sort().values != ids[i].sort().values).any(-1)

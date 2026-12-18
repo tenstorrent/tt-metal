@@ -32,7 +32,7 @@ def weights(index, messages, expert_count, expert_bytes=2):
     )
 
 
-def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False):
+def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False, paired_visits=0):
     if batch < 1 or context < 0:
         raise ValueError("Invalid decode shape")
     if routes is None and batch != 1:
@@ -49,6 +49,8 @@ def decode(batch, context, routes=None, expert_bytes=2, *, scaled=False):
         full = index % 6 == 5
         cached = context if full else min(1023, context)
         counts["global_kv" if full else "local_kv"] += batch * cached * 2 * K * 2
+        if visit < paired_visits:
+            counts["low_kv"] += batch * cached * 2 * K * 2
         counts["conv_history"] += batch * min(3, context) * (2 * K * 2 + 2 * H * 4)
     return counts
 

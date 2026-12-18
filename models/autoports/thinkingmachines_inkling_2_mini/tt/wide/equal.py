@@ -27,7 +27,7 @@ def check(mesh, variant):
         mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in variant, direct=True, paired="INK_LOW_REL" in variant
     )
     pages = (len(ids) + 127) // 128
-    cache = [cache_pages(mesh, 2 * pages) for _ in VISITS]
+    cache = [cache_pages(mesh, 2 * pages, variant=variant, visit=v) for v in range(len(VISITS))]
     tables = torch.randperm(2 * pages, generator=torch.Generator().manual_seed(719)).int().view(2, pages)
     small = Plan(net, cache, 16, 65536, chunk=True, variant=variant)
     wide = Prompt(net, cache, 128, 65536, dynamic=True, variant=variant)

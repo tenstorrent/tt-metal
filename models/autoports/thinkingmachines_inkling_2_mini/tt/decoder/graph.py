@@ -14,6 +14,7 @@ from ..hybrid_layout import GROUPS
 from ..roofline import VISITS
 from ..tail import LOCAL, Tail
 from .program import descriptor
+from .variants import paired_visits
 from .weights import load
 
 log = logging.getLogger(__name__)
@@ -32,7 +33,7 @@ class Backbone:
             log.info("Physical layer %d loaded in %.2f s", index, perf_counter() - start)
 
 
-def cache_pages(mesh, count):
+def cache_pages(mesh, count, *, variant=(), visit=0):
     def allocate(shape, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT):
         return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, mesh, ttnn.DRAM_MEMORY_CONFIG)
 
@@ -40,7 +41,7 @@ def cache_pages(mesh, count):
         raise ValueError(count)
     return (
         allocate([count * 12, 128], ttnn.bfloat16),
-        allocate([count * 4, 128, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        allocate([count * (8 if visit < paired_visits(variant) else 4), 128, 128], ttnn.bfloat16, ttnn.TILE_LAYOUT),
         allocate([count * 3, 2304]),
         allocate([count * 3, 2304]),
     )
@@ -53,6 +54,7 @@ class Plan:
         if "INK_MOE_LOW_X" in variant and not {"INK_STRIPE", "INK_DIRECT", "INK_MOE_OUTER"}.issubset(variant):
             raise ValueError("Two-term inputs require direct stripes and scaled experts")
         self.backbone = backbone
+        self.paired_visits = paired_visits(variant)
         self.mesh = backbone.mesh
         self.fabric = Fabric(self.mesh, rows)
         self.rows = rows

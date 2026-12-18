@@ -13,9 +13,10 @@ from ..moe.program import buffers as moe_buffers
 from ..moe.program import semaphores
 from ..rectangles import front_routes
 from ..roofline import VISITS
+from .variants import paired_cache
 
 
-def buffers(cores, stripe=False, fixed=False, dual=False, resident=False):
+def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired=False):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -40,7 +41,7 @@ def buffers(cores, stripe=False, fixed=False, dual=False, resident=False):
             ],
         )
     front = front_buffers(cores)
-    attention = attention_buffers(cores, fixed=fixed)
+    attention = attention_buffers(cores, fixed=fixed, **({"paired": True} if paired else {}))
     if resident:
         if not stripe:
             raise ValueError("Resident projections require the striped input layout")
@@ -90,6 +91,9 @@ def descriptor(
     assert len(prior) == (2 if ctrl else 0) and len(states) == 1 + (index + 5) // 6
     assert 1 <= len(states) + int(save) <= 5
     raw, kv, attn_history, mlp_history = cache
+    paired = paired_cache(variant, visit, raw, kv)
+    if paired:
+        variant = (*variant, "INK_PAIRED_ATTN")
     coords, cores = workers(72)
     xy = [p.x | p.y << 8 for p in fabric.workers]
     routes = front_routes([(p.x, p.y) for p in fabric.workers])
@@ -210,6 +214,7 @@ def descriptor(
             "INKLING_FIXED_SPLITS" in variant,
             dual=dual,
             resident="INK_RESIDENT" in variant,
+            paired=paired,
         ),
         sem,
         extra_semaphores=semaphores(cores),

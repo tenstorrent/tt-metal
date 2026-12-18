@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU coverage for the optional two-term attention cache."""
+
+import unittest
+from types import SimpleNamespace
+
+from ..tt.decoder.variants import paired_cache, paired_visits
+from ..tt.roofline import decode
+
+
+class TestPairedCache(unittest.TestCase):
+    base = ("INKLING_FIXED_SPLITS", "INKLING_FP16_KV")
+
+    def test_groups(self):
+        raw = SimpleNamespace(shape=(12 * 9232, 128))
+        standard = SimpleNamespace(shape=(4 * 9232, 128, 128))
+        paired = SimpleNamespace(shape=(8 * 9232, 128, 128))
+        for selection, n in [((), 0), (("INK_PAIR_FIRST",), 6), (("INK_PAIR_TWO",), 12)]:
+            flags = self.base + selection
+            self.assertEqual(paired_visits(flags), n)
+            for i in range(48):
+                self.assertEqual(paired_cache(flags, i, raw, paired if i < n else standard), i < n)
+                if i < n:
+                    with self.assertRaises(ValueError):
+                        paired_cache(flags, i, raw, standard)
+
+    def test_bad_flags(self):
+        for f in [("INK_PAIR_TWO",), self.base + ("INK_PAIR_TWO", "INK_PAIR_FIRST")]:
+            with self.assertRaises(ValueError):
+                paired_visits(f)
+
+    def test_traffic(self):
+        baseline = decode(1, 32768).total()
+        for n in (6, 12):
+            extra = decode(1, 32768, paired_visits=n).total() - baseline
+            self.assertEqual(extra, (n // 6) * (32768 + 5 * 1023) * 1024)

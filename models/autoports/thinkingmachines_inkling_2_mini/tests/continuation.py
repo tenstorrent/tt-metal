@@ -9,6 +9,7 @@ import torch
 
 import ttnn
 
+from ..tt.decoder.variants import paired_visits
 from ..tt.hybrid_layout import BLOCK, GROUPS, WINDOW
 from ..tt.wide.sweep import main
 from .fidelity import snapshot
@@ -23,12 +24,15 @@ def record(plan, store, table, ids, length, logits, args):
     pages = table(length, length + 1)[:, : length // BLOCK]
     for buffer, physical in enumerate(store):
         shards = ttnn.get_device_tensors(physical[1])
-        by_rank = [ttnn.to_torch(s).reshape(-1, 4, BLOCK, 128) for s in shards]
+        paired = buffer * GROUPS < paired_visits(args.variant)
+        by_rank = [ttnn.to_torch(s).reshape(-1, 8 if paired else 4, BLOCK, 128) for s in shards]
         for group in range(GROUPS):
             visit = buffer * GROUPS + group
             indices = pages[group] if group == GROUPS - 1 else pages[group, -WINDOW // BLOCK :]
             assert indices.min() > 0
             x = torch.stack([a.index_select(0, indices) for a in by_rank], dim=1)
+            if paired:
+                x = x[:, :, :4].float() + x[:, :, 4:].float()
             # [page,rank,kind,head,token,channel] to [kind,position,head,channel]
             x = x.reshape(len(indices), 4, 2, 2, BLOCK, 128).permute(2, 0, 4, 1, 3, 5).reshape(2, -1, 8, 128)
             torch.save(x, dest / f"kv_{visit:02d}.pt")

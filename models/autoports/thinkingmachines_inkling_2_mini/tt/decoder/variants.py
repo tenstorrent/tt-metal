@@ -3,6 +3,8 @@
 """Explicitly selectable diagnostic builds for full and isolated decoder probes."""
 
 VARIANTS = (
+    "INK_PAIR_FIRST",
+    "INK_PAIR_TWO",
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
     "INK_DUAL_COEFF",
@@ -69,3 +71,22 @@ def schedule(variant, rows):
         if "INK_CORRECT_CTRL" not in variant:
             skip.add("INK_TILED_PAIR")
     return tuple(k for k in variant if k not in skip)
+
+
+def paired_visits(variant):
+    """Choose whole groups of six visits, matching the hybrid buffer mapping."""
+    first = "INK_PAIR_FIRST" in variant
+    two = "INK_PAIR_TWO" in variant
+    if first and two:
+        raise ValueError("Select just one paired-cache extent")
+    if (first or two) and not {"INKLING_FIXED_SPLITS", "INKLING_FP16_KV"}.issubset(variant):
+        raise ValueError("The paired schedule extends the fixed FP16 KV path")
+    return 12 if two else 6 if first else 0
+
+
+def paired_cache(variant, visit, raw, kv):
+    """Validate the physical stride before emitting any paired kernel."""
+    active = visit < paired_visits(variant)
+    if active and (raw.shape[0] % 12 or kv.shape[0] != 8 * (raw.shape[0] // 12)):
+        raise ValueError("Paired attention requires eight KV planes per physical page")
+    return active

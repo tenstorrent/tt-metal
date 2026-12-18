@@ -9,6 +9,7 @@ import torch
 import ttnn
 
 from ..attention.prefill import run as attention
+from ..decoder.variants import paired_cache
 from ..hybrid_layout import GROUPS
 from ..moe.prefill.program import launch as experts
 from ..roofline import VISITS
@@ -65,6 +66,7 @@ class Workspace:
         index = VISITS[visit]
         save = index % 6 == 0
         raw, kv, ah, mh = cache
+        paired = paired_cache(self.variant, visit, raw, kv)
         mesh = self.mesh
         assert (valid + 31) // 32 * 32 == self.rows
 
@@ -111,6 +113,7 @@ class Workspace:
             low_rel="INK_LOW_REL" in self.variant,
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
+            **({"paired": True} if paired else {}),
         )
         timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)
         timed(

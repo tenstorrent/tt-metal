@@ -46,7 +46,7 @@ def check(mesh, args, record=None):
     # window. The five rings and absolute global pages have disjoint IDs.
     slots = (WINDOW - 1 + CHUNK + BLOCK - 1) // BLOCK + 1
     count = 1 + pages + (GROUPS - 1) * slots
-    store = [cache_pages(mesh, count) for _ in range(BUFFER_COUNT)]
+    store = [cache_pages(mesh, count, variant=args.variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
     cache = [store[v // GROUPS] for v in range(len(VISITS))]
     order = torch.randperm(count - 1, generator=torch.Generator().manual_seed(537)).int() + 1
 
