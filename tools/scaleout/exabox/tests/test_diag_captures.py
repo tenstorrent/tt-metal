@@ -29,7 +29,7 @@ SUITE_DIR = TESTS_DIR.parent / "health_check_test_suite"
 sys.path.insert(0, str(SUITE_DIR))
 sys.path.insert(0, str(TESTS_DIR))
 
-from diag import aer, captures, common  # noqa: E402
+from diag import aer, captures, sudo  # noqa: E402
 from diag.model import PASS, SKIP, WARN, Phase  # noqa: E402
 from diag.verdict import verdict_lines  # noqa: E402
 from fixtures import fresh_sudo_cache  # noqa: E402
@@ -260,9 +260,9 @@ class Fake:
     """Bmc.raw in-process from regs ("<bus> <addr> <code>" -> bytes, None = no answer; zeros otherwise)."""
 
     def __init__(self, case: unittest.TestCase):
-        common.raw_argv.cache_clear()
-        case.addCleanup(common.raw_argv.cache_clear)
-        no_rules = mock.patch.object(common, "sudo_rules", lambda: ())  # not the machine's own sudo list
+        sudo.raw_argv.cache_clear()
+        case.addCleanup(sudo.raw_argv.cache_clear)
+        no_rules = mock.patch.object(sudo, "sudo_rules", lambda: ())  # not the machine's own sudo list
         no_rules.start()
         case.addCleanup(no_rules.stop)
         tmp = tempfile.TemporaryDirectory()
@@ -717,9 +717,9 @@ User u may run the following commands on h:
 """
 
     def setUp(self):
-        from diag import common
+        from diag import sudo
 
-        self.common = common
+        self.sudo_mod = sudo
         fresh_sudo_cache(self)
         self.calls = []
 
@@ -738,7 +738,7 @@ User u may run the following commands on h:
     def test_the_listing_answers_each_command_by_its_rules(self):
         p1, p2, p3 = self.patched()
         with p1, p2, p3:
-            ok = lambda *c: self.common.sudo_allows(list(c))  # noqa: E731
+            ok = lambda *c: self.sudo_mod.sudo_allows(list(c))  # noqa: E731
             self.assertTrue(ok("ipmitool", "raw", "0x06", "0x52", "0x11"))
             self.assertTrue(ok("ipmitool", "sel", "list"))
             self.assertFalse(ok("ipmitool", "sel", "clear"), "no rule for these arguments")
@@ -770,9 +770,9 @@ class TestListedCase(unittest.TestCase):
         return [f"raw 0x06 0x52 {r}" for r in rows]
 
     def setUp(self):
-        from diag import common, hsc
+        from diag import hsc, sudo
 
-        self.common, self.hsc = common, hsc
+        self.sudo_mod, self.hsc = sudo, hsc
         fresh_sudo_cache(self)
         self.sent, self.denied = [], []
         self.euid = 1000
@@ -856,13 +856,16 @@ class TestListedCase(unittest.TestCase):
         self.euid = 0
         got = self.run_with(
             [],
-            lambda: [self.common.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x7C), self.common.raw_argv(0x06, 0x52, 0x11)],
+            lambda: [
+                self.sudo_mod.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x7C),
+                self.sudo_mod.raw_argv(0x06, 0x52, 0x11),
+            ],
         )
         self.assertEqual(got, [("0x06", "0x52", "0x0d", "0x40", "0x01", "0x7c"), ("0x06", "0x52", "0x11")])
         self.assertEqual(self.sent, [], "no sudo call")
 
     def test_an_unlisted_call_falls_back_to_lower_case(self):
-        got = self.run_with(self.mixed(), lambda: self.common.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x99))
+        got = self.run_with(self.mixed(), lambda: self.sudo_mod.raw_argv(0x06, 0x52, 0x0D, 0x40, 0x01, 0x99))
         self.assertEqual(got, ("0x06", "0x52", "0x0d", "0x40", "0x01", "0x99"))
 
 
@@ -1118,7 +1121,7 @@ class TestOnceAndFlags(unittest.TestCase):
         (f.d / "hung.tsv").unlink(missing_ok=True)
         with mock.patch.object(captures, "PCI", f.pci), mock.patch.object(captures, "log") as log, mock.patch.object(
             captures.os, "geteuid", lambda: 0 if root else 1000
-        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0), mock.patch.object(common, "sudo_rules", lambda: rules):
+        ), mock.patch.object(captures, "HANG_CONFIRM_S", 0), mock.patch.object(sudo, "sudo_rules", lambda: rules):
             self.warned = captures._guard({"stage": {"chips": ["0000:03:00.0"]}}, f.d, "mix", _args(**kw))
         return " ".join(c.args[0] for c in log.call_args_list)
 
@@ -1219,7 +1222,7 @@ class TestOnceAndFlags(unittest.TestCase):
         f.run("stage-start")
         with mock.patch.object(captures.os, "geteuid", lambda: 1000), mock.patch.object(
             captures, "log"
-        ), mock.patch.object(common, "sudo_rules", lambda: ()):
+        ), mock.patch.object(sudo, "sudo_rules", lambda: ()):
             lines = f.run("after", "mix", "pass")
         self.assertEqual(len([ln for ln in lines if ln.startswith("WARN hang guard skipped for 0000:03:00.0")]), 1)
 

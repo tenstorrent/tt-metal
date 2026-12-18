@@ -66,10 +66,10 @@ class TestTestsPhaseRows(unittest.TestCase):
             self.assertEqual(len(rows[check.name]["details_short"]), 200, check.name)
 
     def test_every_bus_bar_check_keeps_its_detail(self):
-        import tiers
         from diag import busbar
+        from diag.busbar_plan import BUSBAR_STEPS
 
-        steps = {s.name for m in tiers.BUSBAR_STEPS.values() for s in m}  # every step a tier can run
+        steps = {s.name for m in BUSBAR_STEPS.values() for s in m}  # every step a tier can run
         names = {busbar.BUSBAR + s for s in (*steps, "part_heavy")}  # and a caller's part step
         names |= {v for k, v in vars(busbar).items() if k.startswith("BUSBAR_") and isinstance(v, str)}
         busbar_phase = Phase(name="busbar")
