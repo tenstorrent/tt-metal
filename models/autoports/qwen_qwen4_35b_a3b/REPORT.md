@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: one-program decoder layers (agent), long-context decode defect (harness+QSA), serving on fused decoder (adapter), prefill fast path (agent) | started 2026-12-18T16:26Z | next: served checks, 128/128, short evals | decode DRAM util @ b1/32K: 0.31 (13.4 ms)
+**Status:** current: one-program decoder layers (agent), long-context decode defect (harness+QSA), serving on fused decoder (adapter), prefill fast path (agent) | started 2026-12-18T16:26Z | next: served checks, 128/128, short evals | decode DRAM util @ b1/32K: 0.327 (12.62 ms)
 
 (Full report is filled in as the run progresses.)
 
@@ -290,3 +290,14 @@
   (zero caches: 5227 → 1558 µs at B=32 32K). B=32 32K selection 414 → 160 µs (sampled-threshold local select).
   Not done (bounded): token-contiguous K/V copy for decode (−580 µs/layer at B=32 32K but +10 GB/chip, halving the
   KV pool that sets eval concurrency).
+- 17:20 **decode table, valid setup** (traced, time_decoder at 4652b..+QSA tie cap; random compressed indexer keys
+  so QSA selects its real top-512; B=32 with fp32 routes of acc_text, 124.5 experts/layer; floors from roofline.py,
+  B=32 floors at that expert union):
+
+  | B | ctx | ms/step | floor ms | DRAM util |
+  |---|---|---|---|---|
+  | 1 | 4096 | 12.17 | 4.09 | 0.337 |
+  | 1 | 32768 | 12.62 | 4.13 | 0.327 |
+  | 32 | 4096 | 45.92 | 24.54 | 0.534 |
+  | 32 | 32768 (aliased pages; only ~12 users fit the pool) | 52.18 | 25.69 | 0.492 |
+  | any | 1048576 | not run: one user's KV at 1M exceeds the 395K-token pool (max-model-len 65536) | 5.40 / 66.3 | — |
