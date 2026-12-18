@@ -275,3 +275,13 @@ gate tiles by a few stores + NoC replication (writer 47 -> 23 us per item). P1 p
 gate 21.7, Gram 5.8, inverse 21.6, W/U0 15.2, A/B 16.1 = 89 us of compute (was 97.5), now the bound.
 GDP prefill layer at 8192: 7.63 ms (reserved L1, auto projection) -> 6.38 ms (proj 1.88, conv 0.63, gates 0.28,
 P1 1.64, P2 1.31, P3 1.10, wo 0.43; synced parts); chunked recurrence alone 4.15 -> 3.61 ms.
+
+## Round 4 (after the 17:37 session loss)
+**One-wave decode role after the gdp_compute.h refactor** (gdp_def_p3db, HEAD 4c98039, card): B=1 56.76 us/program,
+update rel err vs the device model <= 1.06e-3, gain 1.00000..1.00005 (fp32 0.99976..1.00018): PASS; B=16 upc2 112.7 us,
+rel err <= 1.40e-3, PASS.
+**P3 double buffering** (NEMO_GDP_P3_DB=1): no gain (8192: P3 0.95 -> 0.92 ms chunked, 1.07 -> 1.01 in gdp_prefill,
+within run-to-run noise; accuracy identical); off. With the GC_EXPT 3 result (no S reads: 1.04 -> 0.68 ms) and LO_BF16
+(-16 KB per item: -0.07 ms) P3 is bound by its aggregate DRAM bytes (~350 GB/s marginal), not by read latency.
+Remaining byte cuts measured on the CPU model (tf32 operands, decay spikes): W in bf16 o 4.84e-4 -> 5.33e-4
+(acceptable, -24 KB per item, needs a rounding pass in the compute-bound P1), U0 in bf16 1.61e-3 (rejected).
