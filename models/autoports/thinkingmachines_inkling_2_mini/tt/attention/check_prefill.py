@@ -52,6 +52,7 @@ def check(
     low_wo=False,
     low_gate=False,
     fp16_kv=False,
+    dense=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -116,6 +117,7 @@ def check(
             low_wo=low_out,
             low_gate=low_gate,
             fp16_kv=fp16_kv,
+            dense=dense,
             full=full,
             wide=wide,
             audit=audit,
@@ -250,6 +252,7 @@ def main():
     parser.add_argument("--low-wo", action="store_true")
     parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--fp16-kv", action="store_true")
+    parser.add_argument("--dense", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -291,7 +294,23 @@ def main():
                     low_gate=args.low_gate,
                     fp16_kv=args.fp16_kv,
                 )
-                result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
+                result = check(
+                    mesh,
+                    ckpt,
+                    g,
+                    visit,
+                    start,
+                    valid,
+                    grouped=args.grouped and not args.compare,
+                    dense=args.dense,
+                    **opts,
+                )
+                if args.dense and visit == 5 and start + valid > 4096:
+                    original = check(
+                        mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts
+                    )
+                    torch.testing.assert_close(result, original, rtol=0, atol=0)
+                    print("dense pages identical", visit, start, valid, flush=True)
                 if args.edge:
                     from .probe import check as decode_check
 

@@ -14,6 +14,9 @@ struct alignas(64) Ordered {
     uint32_t mass[32][32];
     uint32_t scale[32];
     float bias_row[160];
+#ifdef INKLING_DENSE_PAGES
+    uint32_t prev[32], next[32], old_mass[32], new_mass[32];
+#endif
     uint16_t gates[128];
 #ifdef INKLING_LOW_GATE
     uint16_t low_gate[128];
@@ -25,6 +28,71 @@ static_assert(sizeof(Ordered) <= ordered_pages * 4096);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 inline Vec expand_bits(uint32_t x) { return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vmv_v_x_u32m4(x, lanes)); }
 inline uint32_t scalar_bits(Vec x) { return __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(x)); }
+#ifdef INKLING_DENSE_PAGES
+// Only all-visible, bias-free pages with one shared stripe index. Max commutes
+// with a positive finite scale. Scale each score just once, at exponentiation.
+inline bool dense(const Parameters& p, const QueryTask& t, unsigned page) {
+    unsigned first = p.start + t.offset;
+    return p.full && t.rows == 32 && first % 128 <= 96 && first / 128 >= page + 32;
+}
+
+inline unsigned face(unsigned j) { return ((j & 1) << 8) + ((j >> 1) << 10); }
+__attribute__((noinline)) inline void dense_probabilities(
+    Ordered& state, const float* logits, uint16_t* prob, unsigned s) {
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned base = tile_offset(i, 0);
+        auto x = logits + base;
+        auto dst = prob + base;
+        auto a = read(x);
+        auto b = read(x + face(1));
+#pragma GCC unroll 3
+        for (unsigned j = 2; j < 8; j += 2) {
+            a = maximum(a, read(x + face(j)));
+            b = maximum(b, read(x + face(j + 1)));
+        }
+        auto previous = expand_bits(state.peak[i][s]);
+        auto top = mul(row_max(maximum(a, b)), splat(qk_scale));
+        auto m = maximum(previous, top);
+        state.prev[i] = state.peak[i][s];
+        state.next[i] = scalar_bits(m);
+        state.old_mass[i] = state.mass[i][s];
+        state.peak[i][s] = state.next[i];
+        auto sum_p = splat(0);
+#pragma GCC unroll 1
+        for (unsigned j = 0; j < 8; ++j) {
+            unsigned offset = face(j);
+            auto score = mul(read(x + offset), splat(qk_scale));
+            auto pr = attention_exp(sub(score, m));
+            store_probability(dst + offset, pr);
+            sum_p = add(sum_p, pr);
+        }
+        state.new_mass[i] = scalar_bits(query_sum(sum_p));
+    }
+    // Compute page rescaling in vectors, retaining each FP32 FMA's order.
+    for (unsigned i = 0; i < 32; i += lanes) {
+        auto load = [](uint32_t* p) { return __riscv_vreinterpret_v_u32m4_f32m4(__riscv_vle32_v_u32m4(p, lanes)); };
+        auto store = [](uint32_t* p, Vec v) { __riscv_vse32_v_u32m4(p, __riscv_vreinterpret_v_f32m4_u32m4(v), lanes); };
+        auto factor = attention_exp(sub(load(state.prev + i), load(state.next + i)));
+        store(state.scale + i, factor);
+        store(state.new_mass + i, madd(load(state.old_mass + i), factor, load(state.new_mass + i)));
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        state.mass[i][s] = state.new_mass[i];
+    }
+}
+inline void dense_accumulate(Ordered& state, const float* current, unsigned s) {
+    for (unsigned i = 0; i < 32; ++i) {
+        auto scale = expand_bits(state.scale[i]);
+        auto y = state.y[i][s];
+        auto v = current + tile_offset(i, 0);
+#pragma GCC unroll 8
+        for (unsigned j = 0; j < 8; ++j) {
+            auto ptr = y + j * lanes;
+            save(ptr, madd(read(ptr), scale, read(v + face(j))));
+        }
+    }
+}
+#endif
 inline bool selected(const Parameters& p, const QueryTask& t, unsigned i, unsigned page) {
     unsigned pos = p.start + t.offset + i;
     return i < t.rows && pos >= page * 128 && (p.full || pos - page * 128 < 1151);
@@ -37,6 +105,12 @@ inline void probabilities_ordered(
     const float* projected,
     float* logits,
     uint16_t* prob) {
+#ifdef INKLING_DENSE_PAGES
+    if (dense(p, t, page)) {
+        dense_probabilities(state, logits, prob, ((p.start + t.offset) / 128 - page) % 32);
+        return;
+    }
+#endif
     for (unsigned i = 0; i < 32; ++i) {
         if (!selected(p, t, i, page)) {
             for (unsigned j = 0; j < 128; j += lanes) {
@@ -101,6 +175,12 @@ inline void probabilities_ordered(
 }
 inline void accumulate_ordered(
     const Parameters& p, const QueryTask& t, unsigned page, Ordered& state, const float* current) {
+#ifdef INKLING_DENSE_PAGES
+    if (dense(p, t, page)) {
+        dense_accumulate(state, current, ((p.start + t.offset) / 128 - page) % 32);
+        return;
+    }
+#endif
     for (unsigned i = 0; i < t.rows; ++i) {
         if (!selected(p, t, i, page)) {
             continue;
