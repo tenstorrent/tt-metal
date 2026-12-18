@@ -1,0 +1,1271 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fused QSA decode layer, attention half (one program per chip, 110 cores):
+//   HC mix (64 HC cores + 8 leaders + hub 109) -> x gathered at the hub, one multicast -> projection (cores 0..81,
+//   2 N tiles each of q+gate | k | v | iq | ik, fp32 out) -> attention cores 66..108 (43 cores; G = 43 / B per user)
+//   pull their user's rows (heads in rows), q/iq/k norm + RoPE, cache writes by the tail-page owner, indexer scan of
+//   the owned pages, distributed exact top-512 (radix select with the group leader), flash-decode over the selected
+//   tokens, group max exchange, partials folded at the leader, * sigmoid(gate), rows to the hub -> one multicast to
+//   the HC cores -> out-proj (HC core j: column tile j) -> 2-chip all-reduce -> HC combine -> hyper state out.
+// CB placement is per role; remote CB addresses = base (cb_ts) + host-computed offsets (LayoutAlloc).
+#include "hc_mix.hpp"
+#include "qsa.hpp"
+#if defined(DM)
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#endif
+
+using namespace q4;
+using namespace q4::qsa;
+
+struct Role {
+    static constexpr bool hc = NCT("is_hc") == 1;
+    static constexpr bool leader = NCT("is_leader") == 1;
+    static constexpr bool hub = NCT("is_hub") == 1;
+    static constexpr bool proj = NCT("is_proj") == 1;
+    static constexpr bool att = NCT("is_att") == 1;
+};
+
+// shared
+constexpr uint32_t cb_ts = NCT("cb_ts"), cb_xf = NCT("cb_xf"), cb_of = NCT("cb_of");
+// HC mix
+constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
+                   cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_ssr = NCT("cb_ssr"),
+                   cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
+                   cb_dpr = NCT("cb_dpr"), cb_dl = NCT("cb_dl"), cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"),
+                   cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
+// out-proj, all-reduce, combine
+constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
+                   cb_yi = NCT("cb_yi"), cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
+// projection
+constexpr uint32_t cb_wp = NCT("cb_wp"), cb_po = NCT("cb_po");
+// attention
+// gq FIFO holds (in push order) q raw 8 | iq raw 4 | k raw 8 (tail owner) | gate 8 (leader), fp32
+// w1: fp32 scratch (score relu tile, S, fold temp); w2: fp32 scratch (norm r, 1/L); dm: DM-only scratch
+constexpr uint32_t cb_qc = NCT("cb_qc"), cb_anw = NCT("cb_anw"), cb_cs = NCT("cb_cs"), cb_ctl = NCT("cb_ctl"),
+                   cb_dm = NCT("cb_dm"), cb_gq = NCT("cb_gq"), cb_raw4 = NCT("cb_raw4"), cb_kn = NCT("cb_kn"),
+                   cb_ct = NCT("cb_ct"), cb_cn = NCT("cb_cn"), cb_asq = NCT("cb_asq"), cb_w2 = NCT("cb_w2"),
+                   cb_atmp = NCT("cb_atmp"), cb_q = NCT("cb_q"), cb_iq = NCT("cb_iq"), cb_c = NCT("cb_c"),
+                   cb_w1 = NCT("cb_w1"), cb_sc = NCT("cb_sc"), cb_k = NCT("cb_k"), cb_b = NCT("cb_b"),
+                   cb_v = NCT("cb_v"), cb_p = NCT("cb_p"), cb_al = NCT("cb_al"), cb_m = NCT("cb_m"), cb_l = NCT("cb_l"),
+                   cb_o = NCT("cb_o"), cb_mloc = NCT("cb_mloc"), cb_M = NCT("cb_M"), cb_ob = NCT("cb_ob"),
+                   cb_xo = NCT("cb_xo"), cb_out = NCT("cb_out");
+#define DMA(n) (get_write_ptr(cb_dm) + NCT("doff_" n))
+#define DMOFF(n) (NCT("off_dm") + NCT("doff_" n))
+
+constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
+                   SEM_XF = NCT("sem_xf"), SEM_OF = NCT("sem_of"), SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg"),
+                   SEM_WR = NCT("sem_wr"), SEM_GO = NCT("sem_go"), SEM_PJ = NCT("sem_pj"), SEM_OF2 = NCT("sem_of2"),
+                   SEM_PR = NCT("sem_pr"), SEM_LD = NCT("sem_ld"), SEM_CR = NCT("sem_cr");
+
+constexpr uint32_t NPROJ = 82;  // projection cores 0..81, 2 N tiles each (164 = 5248 / 32)
+constexpr uint32_t ATT0 = 66;   // first attention core
+constexpr uint32_t NATT = 43;   // attention cores 66..108
+constexpr uint32_t NT_ITEMS = 2;
+
+// common args (DM)
+enum : uint32_t {
+    A_HIN = 0,
+    A_CST,
+    A_HNW,
+    A_HWD,
+    A_WP,
+    A_WO,
+    A_HOUT,
+    A_DBGX,
+    A_DBGO,
+    A_TS,
+    A_B,
+    A_RB,
+    A_GSEM,
+    A_POS,
+    A_PT,
+    A_KC,
+    A_VC,
+    A_CC,
+    A_RAW,
+    A_ROPE,
+    A_QC,
+    A_NW,
+    A_G,
+    A_PTW,
+    A_DBGS,
+    A_DBGT,
+    A_DBGSW,
+    A_HCR = 27,   // HC rect noc x0 y0 x1 y1, n (cores 0..65)
+    A_XFR = 32,   // XF rect (cores 0..87)
+    A_HUB = 37,   // hub noc x y
+    A_ATR = 39,   // attention rect (cores 66..109, includes the hub)
+    A_ALLR = 44,  // whole grid rect
+    A_CT = 49,    // 109 x (x | y << 16): noc coordinates of cores 0..108
+    A_END = 158,
+};
+#define CA(i) get_common_arg_val<uint32_t>(i)
+#if defined(DM)
+FORCE_INLINE uint32_t core_x(uint32_t i) { return CA(A_CT + i) & 0xFFFF; }
+FORCE_INLINE uint32_t core_y(uint32_t i) { return CA(A_CT + i) >> 16; }
+#endif
+
+#if defined(DM)
+FORCE_INLINE uint32_t base() { return get_write_ptr(cb_ts); }
+FORCE_INLINE uint32_t raddr(uint32_t off) { return base() + off; }
+FORCE_INLINE volatile tt_l1_ptr uint32_t* p32(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
+FORCE_INLINE volatile tt_l1_ptr uint16_t* p16(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(a); }
+
+FORCE_INLINE void read_blob(uint32_t base_addr, uint32_t cb, uint32_t slot0, uint32_t p0, uint32_t n) {
+    const uint32_t tsz = get_tile_size(cb);
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
+    noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb) + slot0 * tsz, n * tsz);
+}
+
+FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem) {
+    noc_async_write(src, get_noc_addr(x, y, dst), nbytes);
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
+}
+
+FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
+    arg_idx += 2;
+    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
+    conn.open();
+    auto rid = PacketHeaderPool::allocate_header_n(1);
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
+    fabric_set_unicast_route<false>(hdr, 1);
+    const uint32_t tsz = get_tile_size(cb_gg);
+    const uint32_t src0 = get_read_ptr(cb_gg);
+    const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
+    for (uint32_t j = t0; j < t1; j++) {
+        const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
+        hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
+            tsz);
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+    }
+    conn.close();
+    noc_async_full_barrier();
+}
+
+// ------------------------------------------------------------------------------------------- attention context
+struct Att {
+    uint32_t a, u, j, G, B, valid, pos, nb, npg, tp, tail, sparse, comp, leader, nown, npairs, nt, lead_a;
+};
+
+// pos page (int32 [32]) at l1 `pl`
+FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
+    Att c;
+    c.a = idx - ATT0;
+    c.G = CA(A_G);
+    c.B = CA(A_B);
+    c.u = c.a / c.G;
+    c.j = c.a % c.G;
+    c.valid = c.u < c.B;
+    c.lead_a = c.u * c.G + c.G - 1;
+    c.leader = c.valid && c.j == c.G - 1;
+    c.nt = (c.G + 3) / 4;
+    if (!c.valid) {
+        c.pos = c.nb = c.npg = c.tp = c.tail = c.sparse = c.comp = c.nown = c.npairs = 0;
+        return c;
+    }
+    invalidate_l1_cache();
+    c.pos = p32(pl)[c.u];
+    c.nb = (c.pos + 1) / 4;
+    c.npg = c.pos / 64 + 1;
+    c.tp = c.pos / 64;
+    c.tail = (c.tp % c.G) == c.j;
+    c.sparse = c.nb > TOPK;
+    c.comp = c.tail && (c.pos & 3) == 3;
+    c.nown = c.npg > c.j ? (c.npg - c.j + c.G - 1) / c.G : 0;
+    c.npairs = c.sparse ? (c.nown + 1) / 2 : 0;
+    return c;
+}
+
+FORCE_INLINE uint32_t att_x(uint32_t a) { return core_x(ATT0 + a); }
+FORCE_INLINE uint32_t att_y(uint32_t a) { return core_y(ATT0 + a); }
+
+// row u of projection tile n (fp32, on proj core n % NPROJ) -> row r of the local fp32 tile at `dst`
+FORCE_INLINE void pull_row(uint32_t n, uint32_t u, uint32_t dst, uint32_t r) {
+    const uint32_t pc = n % NPROJ, slot = n / NPROJ;
+    const uint32_t src = raddr(NCT("off_po")) + slot * 4096 + qsa::row_off32(u);
+    const uint64_t s = get_noc_addr(core_x(pc), core_y(pc), src);
+    const uint32_t d = dst + qsa::row_off32(r);
+    noc_async_read(s, d, 64);
+    noc_async_read(s + 1024, d + 1024, 64);
+}
+
+// NCRISC <-> BRISC flags: program semaphores (reset at launch); data words in cb_flag
+constexpr uint32_t SEM_FPT = NCT("sem_fpt"), SEM_FTAIL = NCT("sem_ftail"), SEM_FSEL = NCT("sem_fsel");
+enum : uint32_t { F_T = 0, F_ALL = 1, F_ROUNDS = 2 };
+FORCE_INLINE void flag_set(uint32_t id) {
+    noc_semaphore_inc(get_noc_addr(get_semaphore(id)), 1);
+    noc_async_atomic_barrier();
+}
+FORCE_INLINE void flag_wait(uint32_t id) {
+    wait_sem(get_semaphore(id), 1);
+    invalidate_l1_cache();
+}
+
+// chunk plan: full tile-rows (8 complete selected blocks) first, then the remaining selected blocks 8 per chunk
+// (the tail block of the current group last). emit_full(page, tr), emit_blk(page, tr, i, slot, nvalid),
+// end_part(nslots) after each partial chunk.
+struct Plan {
+    const Att& c;
+    uint32_t all, T, keys, pt;
+    FORCE_INLINE bool sel(uint32_t k, uint32_t i, uint32_t b) const {
+        if (b >= c.nb) {
+            return false;
+        }
+        if (all) {
+            return true;
+        }
+        const uint32_t key = p32(keys)[k * 16 + i];
+        return key != INVALID_KEY && key >= T;
+    }
+    FORCE_INLINE bool full(uint32_t k, uint32_t p, uint32_t tr) const {
+        for (uint32_t i = 0; i < 8; i++) {
+            if (!sel(k, tr * 8 + i, p * 16 + tr * 8 + i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // tail block: tokens 4 nb .. pos (incomplete group) on the tail owner
+    FORCE_INLINE uint32_t tail_valid() const { return (c.tail && c.pos + 1 > 4 * c.nb) ? c.pos + 1 - 4 * c.nb : 0; }
+    template <typename FF, typename FB, typename FE>
+    FORCE_INLINE uint32_t run(FF emit_full, FB emit_blk, FE end_part) const {
+        uint32_t nch = 0;
+        for (uint32_t k = 0; k < c.nown; k++) {
+            const uint32_t p = c.j + k * c.G;
+            for (uint32_t tr = 0; tr < 2; tr++) {
+                if (full(k, p, tr)) {
+                    emit_full(p, tr);
+                    nch++;
+                }
+            }
+        }
+        uint32_t slot = 0;
+        for (uint32_t k = 0; k < c.nown; k++) {
+            const uint32_t p = c.j + k * c.G;
+            for (uint32_t tr = 0; tr < 2; tr++) {
+                if (full(k, p, tr)) {
+                    continue;
+                }
+                for (uint32_t i = 0; i < 8; i++) {
+                    if (sel(k, tr * 8 + i, p * 16 + tr * 8 + i)) {
+                        emit_blk(p, tr, i, slot, 4);
+                        if (++slot == 8) {
+                            end_part(8);
+                            nch++;
+                            slot = 0;
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t tv = tail_valid();
+        if (tv) {
+            const uint32_t b = c.nb;  // block index of the tail group
+            emit_blk(c.tp, (b % 16) / 8, b % 8, slot, tv);
+            if (++slot == 8) {
+                end_part(8);
+                nch++;
+                slot = 0;
+            }
+        }
+        if (slot || nch == 0) {
+            end_part(slot);
+            nch++;
+        }
+        return nch;
+    }
+};
+
+// chunk gather from a paged K or V cache (TILE [nblk, 1, 64, 256] bf16): full tile-row or one 4-token block
+FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t dst) {
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
+    for (uint32_t d = 0; d < 8; d++) {
+        noc_async_read(g.get_noc_addr(pg * 16 + tr * 8 + d), dst + d * 2048, 2048);
+    }
+}
+FORCE_INLINE void gather_blk(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t i, uint32_t slot, uint32_t dst) {
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
+    const uint32_t so = qsa::row_off16(4 * i), dofs = qsa::row_off16(4 * slot);
+    for (uint32_t d = 0; d < 8; d++) {
+        const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d);
+        noc_async_read(s + so, dst + d * 2048 + dofs, 128);
+        noc_async_read(s + so + 512, dst + d * 2048 + dofs + 512, 128);
+    }
+}
+FORCE_INLINE void zero_slots(uint32_t dst, uint32_t s0) {
+    for (uint32_t s = s0; s < 8; s++) {
+        const uint32_t o = qsa::row_off16(4 * s);
+        for (uint32_t d = 0; d < 8; d++) {
+            qsa::zero_l1(dst + d * 2048 + o, 128);
+            qsa::zero_l1(dst + d * 2048 + o + 512, 128);
+        }
+    }
+}
+
+// read-modify-write of one row (r) of nt bf16 tiles (pages p0 + t) of `cache`; new row from row 0 of `src`
+// tiles (bf16, 2 KB each; src_fp32: fp32 rows at src + t*128 (compact))
+FORCE_INLINE void rmw_row(
+    uint32_t cache, uint32_t p0, uint32_t nt, uint32_t r, uint32_t buf, uint32_t src, bool src_fp32) {
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
+    for (uint32_t t = 0; t < nt; t++) {
+        noc_async_read(g.get_noc_addr(p0 + t), buf + t * 2048, 2048);
+    }
+    noc_async_read_barrier();
+    const uint32_t ro = qsa::row_off16(r);
+    for (uint32_t t = 0; t < nt; t++) {
+        for (uint32_t col = 0; col < 32; col++) {
+            const uint32_t doff = buf + t * 2048 + ro + (col < 16 ? col * 2 : 512 + (col - 16) * 2);
+            uint16_t v;
+            if (src_fp32) {
+                v = qsa::bf16_rne(p32(src + t * 128 + col * 4)[0]);
+            } else {
+                v = p16(src + t * 2048 + (col < 16 ? col * 2 : 512 + (col - 16) * 2))[0];
+            }
+            p16(doff)[0] = v;
+        }
+    }
+    for (uint32_t t = 0; t < nt; t++) {
+        noc_async_write(buf + t * 2048, g.get_noc_addr(p0 + t), 2048);
+    }
+    noc_async_write_barrier();
+}
+#endif
+
+#if defined(COMPILE_FOR_NCRISC)
+struct MixPoll {
+    uint32_t st = Role::leader ? 0 : 1;
+    static FORCE_INLINE bool ge(uint32_t id, uint32_t n) {
+        invalidate_l1_cache();
+        return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)) >= n;
+    }
+    FORCE_INLINE bool done() const { return st >= 4; }
+    FORCE_INLINE void poll() {
+        while (st < 4) {
+            if (st == 0) {
+                if (!ge(SEM_SS, 8)) {
+                    return;
+                }
+                cb_reserve_back(cb_ssr, 8);
+                cb_push_back(cb_ssr, 8);
+                st = 1;
+            } else if (st == 1) {
+                if (!ge(SEM_R, 1)) {
+                    return;
+                }
+                cb_reserve_back(cb_r, 4);
+                cb_push_back(cb_r, 4);
+                st = Role::leader ? 2 : 3;
+            } else if (st == 2) {
+                if (!ge(SEM_DP, 8)) {
+                    return;
+                }
+                cb_reserve_back(cb_dpr, 72);
+                cb_push_back(cb_dpr, 72);
+                st = 3;
+            } else {
+                if (!ge(SEM_H, 1)) {
+                    return;
+                }
+                cb_reserve_back(cb_h, 8);
+                cb_push_back(cb_h, 8);
+                cb_reserve_back(cb_inj, 4);
+                cb_push_back(cb_inj, 4);
+                st = 4;
+            }
+        }
+    }
+};
+
+// attention core, NCRISC: context, constants, row gathers, tail cache writes, indexer scan reads, K chunks
+FORCE_INLINE void att_ncrisc(uint32_t idx) {
+    // pos page -> cb_pos (offset 0)
+    const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
+    noc_async_read(gp.get_noc_addr(0), DMA("pos"), 128);
+    noc_async_read_barrier();
+    const Att c = att_ctx(idx, DMA("pos"));
+    stamp<cb_ts>(20);
+    // control words for TRISC
+    cb_reserve_back(cb_ctl, 1);
+    {
+        volatile tt_l1_ptr uint32_t* w = p32(get_write_ptr(cb_ctl));
+        w[C_VALID] = c.valid;
+        w[C_SPARSE] = c.sparse;
+        w[C_NPAIRS] = c.npairs;
+        w[C_TAIL] = c.tail;
+        w[C_COMP] = c.comp;
+        w[C_LEADER] = c.leader;
+        w[C_NT] = c.nt;
+    }
+    cb_push_back(cb_ctl, 1);
+    if (!c.valid) {
+        return;
+    }
+    // constants, norm weights, cos/sin (pos: tiles 0, 1; compressed-key position 4 (nb - 1): tiles 2, 3), page table
+    cb_reserve_back(cb_qc, NQC);
+    read_pages(CA(A_QC), cb_qc, 0, 0, NQC, 1);
+    cb_reserve_back(cb_anw, 24);
+    read_pages(CA(A_NW), cb_anw, 0, 0, 24, 1);
+    cb_reserve_back(cb_cs, 4);
+    {
+        const InterleavedAddrGen<true> gr{.bank_base_address = CA(A_ROPE), .page_size = 256};
+        const uint32_t cs = get_write_ptr(cb_cs);
+        const uint32_t ps[2] = {c.pos, c.comp ? 4 * (c.nb - 1) : c.pos};
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint64_t s = gr.get_noc_addr(ps[i]);
+            for (uint32_t h = 0; h < 2; h++) {  // cos, sin
+                noc_async_read(s + h * 128, cs + (2 * i + h) * 4096, 64);
+                noc_async_read(s + h * 128 + 64, cs + (2 * i + h) * 4096 + 1024, 64);
+            }
+        }
+    }
+    {
+        const InterleavedAddrGen<true> gt{.bank_base_address = CA(A_PT), .page_size = CA(A_PTW)};
+        const uint32_t nbytes = ((c.npg * 4 + 63) / 64) * 64;
+        noc_async_read(gt.get_noc_addr(c.u), DMA("pt"), nbytes);
+    }
+    // zero-filled gather targets whose unused rows feed row-mixing matmuls
+    // gq FIFO segments (tile slots): q 0..7, iq 8..11, k 12..19 (tail), gate after (leader)
+    cb_reserve_back(cb_gq, 28);
+    const uint32_t gq = get_write_ptr(cb_gq);
+    const uint32_t g_iq = gq + 8 * 4096, g_k = gq + 12 * 4096, g_t = gq + (c.tail ? 20 : 12) * 4096;
+    qsa::zero_l1(g_iq, 4 * 4096);
+    qsa::zero_l1(get_write_ptr(cb_raw4), 4 * 2048);
+    qsa::zero_l1(get_write_ptr(cb_b), 3 * 2048);
+    if (c.leader) {  // fold slots of absent group members
+        const uint32_t nslot = c.nt * 4;
+        for (uint32_t s = c.G; s < nslot; s++) {
+            const uint32_t t = s / 4, k = s % 4;
+            for (uint32_t d = 0; d < 9; d++) {
+                const uint32_t o = get_write_ptr(cb_xo) + (t * 9 + d) * 2048 + qsa::row_off16(8 * k);
+                qsa::zero_l1(o, 256);
+                qsa::zero_l1(o + 512, 256);
+            }
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_qc, NQC);
+    cb_push_back(cb_anw, 24);
+    cb_push_back(cb_cs, 4);
+    flag_set(SEM_FPT);
+    const uint32_t pt = DMA("pt");
+
+    // projection outputs ready (hub multicast) -> pull this user's rows
+    wait_sem(get_semaphore(SEM_PR), 1);
+    stamp<cb_ts>(21);
+    const uint32_t u = c.u;
+    for (uint32_t h = 0; h < 8; h++) {
+        for (uint32_t d = 0; d < 8; d++) {
+            pull_row(h * 16 + d, u, gq + d * 4096, h);
+        }
+    }
+    for (uint32_t h = 0; h < 4; h++) {
+        for (uint32_t d = 0; d < 4; d++) {
+            pull_row(144 + h * 4 + d, u, g_iq + d * 4096, h);
+        }
+    }
+    if (c.leader) {
+        for (uint32_t h = 0; h < 8; h++) {
+            for (uint32_t d = 0; d < 8; d++) {
+                pull_row(h * 16 + 8 + d, u, g_t + d * 4096, h);
+            }
+        }
+    }
+    if (c.tail) {
+        for (uint32_t d = 0; d < 8; d++) {
+            pull_row(128 + d, u, g_k + d * 4096, 0);
+        }
+        // v and ik rows, compact fp32: v row d at d*128, ik row d at 1024 + d*128
+        const uint32_t vk = DMA("vk");
+        for (uint32_t d = 0; d < 12; d++) {
+            const uint32_t n = d < 8 ? 136 + d : 160 + (d - 8);
+            const uint32_t pc = n % NPROJ, slot = n / NPROJ;
+            const uint64_t s =
+                get_noc_addr(core_x(pc), core_y(pc), raddr(NCT("off_po")) + slot * 4096 + qsa::row_off32(u));
+            noc_async_read(s, vk + d * 128, 64);
+            noc_async_read(s + 1024, vk + d * 128 + 64, 64);
+        }
+        // raw-key row of this user (ROW_MAJOR [32, 4 * 128] bf16: slot s at s * 256 bytes)
+        const InterleavedAddrGen<true> gw{.bank_base_address = CA(A_RAW), .page_size = 1024};
+        noc_async_read(gw.get_noc_addr(u), DMA("rawrow"), 1024);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_gq, 12 + (c.tail ? 8 : 0) + (c.leader ? 8 : 0));
+    stamp<cb_ts>(22);
+    if (c.tail) {
+        const uint32_t pg = p32(pt)[c.tp];
+        const uint32_t tr = (c.pos % 64) / 32, r = c.pos % 32;
+        const uint32_t vk = DMA("vk"), rb = DMA("rmw");
+        // V row
+        rmw_row(CA(A_VC), pg * 16 + tr * 8, 8, r, rb, vk, true);
+        // raw-key slot pos % 4 (bf16), written back as the whole 1 KB row
+        const uint32_t rr = DMA("rawrow");
+        const uint32_t s = c.pos & 3;
+        for (uint32_t e = 0; e < 128; e++) {
+            const uint32_t d = e / 32, col = e % 32;
+            p16(rr + s * 256 + e * 2)[0] = qsa::bf16_rne(p32(vk + 1024 + d * 128 + col * 4)[0]);
+        }
+        {
+            const InterleavedAddrGen<true> gw{.bank_base_address = CA(A_RAW), .page_size = 1024};
+            noc_async_write(rr, gw.get_noc_addr(c.u), 1024);
+        }
+        if (c.comp) {  // raw4: tile d row s = raw slot s, columns d*32 ..
+            cb_reserve_back(cb_raw4, 4);
+            const uint32_t r4 = get_write_ptr(cb_raw4);
+            for (uint32_t sl = 0; sl < 4; sl++) {
+                for (uint32_t e = 0; e < 128; e++) {
+                    const uint32_t d = e / 32, col = e % 32;
+                    p16(r4 + d * 2048 + qsa::row_off16(sl) + (col < 16 ? col * 2 : 512 + (col - 16) * 2))[0] =
+                        p16(rr + sl * 256 + e * 2)[0];
+                }
+            }
+            cb_push_back(cb_raw4, 4);
+        }
+        // K row (normed + roped by TRISC, bf16 row 0)
+        cb_wait_front(cb_kn, 8);
+        rmw_row(CA(A_KC), pg * 16 + tr * 8, 8, r, rb, get_read_ptr(cb_kn), false);
+        cb_pop_front(cb_kn, 8);
+        if (c.comp) {
+            cb_wait_front(cb_cn, 4);
+            rmw_row(CA(A_CC), pg * 4, 4, (c.nb - 1) % 16, rb, get_read_ptr(cb_cn), false);
+            cb_pop_front(cb_cn, 4);
+        }
+        noc_async_write_barrier();
+        flag_set(SEM_FTAIL);
+        stamp<cb_ts>(23);
+    }
+    // indexer scan: owned pages in pairs (4 tiles per pair; page A -> rows 0..15, page B -> rows 16..31)
+    if (c.sparse) {
+        const InterleavedAddrGenFast<true> gc{
+            .bank_base_address = CA(A_CC), .page_size = 2048, .data_format = DataFormat::Float16_b};
+        for (uint32_t q0 = 0; q0 < c.npairs; q0 += 4) {
+            const uint32_t nq = c.npairs - q0 < 4 ? c.npairs - q0 : 4;
+            cb_reserve_back(cb_c, 4 * nq);
+            const uint32_t w = get_write_ptr(cb_c);
+            for (uint32_t q = 0; q < nq; q++) {
+                for (uint32_t h = 0; h < 2; h++) {
+                    const uint32_t k = 2 * (q0 + q) + h;
+                    if (k >= c.nown) {
+                        continue;
+                    }
+                    const uint32_t pg = p32(pt)[c.j + k * c.G];
+                    for (uint32_t d = 0; d < 4; d++) {
+                        noc_async_read(gc.get_noc_addr(pg * 4 + d), w + (q * 4 + d) * 2048 + h * 1024, 1024);
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_c, 4 * nq);
+        }
+        stamp<cb_ts>(24);
+    }
+    // selection (BRISC) -> K chunks + bias
+    flag_wait(SEM_FSEL);
+    stamp<cb_ts>(25);
+    volatile tt_l1_ptr uint32_t* fl = p32(DMA("flag"));
+    Plan pl{c, fl[F_ALL], fl[F_T], DMA("keys"), pt};
+    // count chunks (dry run)
+    const uint32_t nch =
+        pl.run([](uint32_t, uint32_t) {}, [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}, [](uint32_t) {});
+    cb_reserve_back(cb_ctl, 1);
+    p32(get_write_ptr(cb_ctl))[0] = nch;
+    cb_push_back(cb_ctl, 1);
+    const uint32_t kc = CA(A_KC);
+    bool open = false;
+    uint32_t bias_words[16];
+    auto set_bias = [&](uint32_t slot, uint32_t nv) {
+        for (uint32_t r = 0; r < 4; r++) {
+            const uint32_t col = 4 * slot + r;
+            const uint16_t v = r < nv ? 0 : 0xF149;
+            uint16_t* bw = reinterpret_cast<uint16_t*>(bias_words);
+            bw[col] = v;
+        }
+    };
+    auto put_bias = [&]() {
+        cb_reserve_back(cb_b, 1);
+        const uint32_t bt = get_write_ptr(cb_b);
+        const uint16_t* bw = reinterpret_cast<const uint16_t*>(bias_words);
+        for (uint32_t col = 0; col < 32; col++) {
+            p16(bt + (col < 16 ? col * 2 : 512 + (col - 16) * 2))[0] = bw[col];
+        }
+        cb_push_back(cb_b, 1);
+    };
+    pl.run(
+        [&](uint32_t p, uint32_t tr) {
+            cb_reserve_back(cb_k, 8);
+            gather_full(kc, p32(pt)[p], tr, get_write_ptr(cb_k));
+            noc_async_read_barrier();
+            cb_push_back(cb_k, 8);
+            for (uint32_t s = 0; s < 8; s++) {
+                set_bias(s, 4);
+            }
+            put_bias();
+        },
+        [&](uint32_t p, uint32_t tr, uint32_t i, uint32_t slot, uint32_t nv) {
+            if (!open) {
+                cb_reserve_back(cb_k, 8);
+                open = true;
+            }
+            gather_blk(kc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_k));
+            set_bias(slot, nv);
+        },
+        [&](uint32_t ns) {
+            if (!open) {
+                cb_reserve_back(cb_k, 8);
+            }
+            zero_slots(get_write_ptr(cb_k), ns);
+            for (uint32_t s = ns; s < 8; s++) {
+                set_bias(s, 0);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_k, 8);
+            put_bias();
+            open = false;
+        });
+    stamp<cb_ts>(26);
+}
+#endif
+
+#if defined(COMPILE_FOR_BRISC)
+// attention core, BRISC: scores -> keys, radix select (core side + leader side), V chunks, max exchange, partials,
+// leader output rows to the hub
+FORCE_INLINE void att_brisc(uint32_t idx) {
+    const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
+    const uint32_t pl1 = DMA("pos") + 128;
+    noc_async_read(gp.get_noc_addr(0), pl1, 128);
+    noc_async_read_barrier();
+    const Att c = att_ctx(idx, pl1);
+    if (!c.valid) {
+        return;
+    }
+    const uint32_t lx = att_x(c.lead_a), ly = att_y(c.lead_a);
+    const uint32_t s_ld = get_semaphore(SEM_LD), s_cr = get_semaphore(SEM_CR);
+    const uint32_t keys = DMA("keys");
+    volatile tt_l1_ptr uint32_t* fl = p32(DMA("flag"));
+    flag_wait(SEM_FPT);
+    const uint32_t pt = DMA("pt");
+    uint32_t rounds = 0;
+    uint32_t all = 1, T = 0;
+    if (c.sparse) {
+        // scores -> keys (fp32 bits, >= 0 -> order-preserving as uint32); blocks >= nb invalid
+        for (uint32_t q = 0; q < c.npairs; q++) {
+            cb_wait_front(cb_sc, 1);
+            invalidate_l1_cache();
+            const uint32_t st = get_read_ptr(cb_sc);
+            for (uint32_t h = 0; h < 2; h++) {
+                const uint32_t k = 2 * q + h;
+                if (k >= c.nown) {
+                    continue;
+                }
+                const uint32_t p = c.j + k * c.G;
+                for (uint32_t i = 0; i < 16; i++) {
+                    const uint32_t b = p * 16 + i;
+                    const uint32_t bits = p32(st + h * 1024 + i * 4)[0];
+                    p32(keys)[k * 16 + i] = b < c.nb ? (bits & 0x7FFFFFFFu) : INVALID_KEY;
+                }
+            }
+            cb_pop_front(cb_sc, 1);
+        }
+        stamp<cb_ts>(20);
+        if (CA(A_DBGS)) {  // debug: scores per (user, block)
+            const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGS), .page_size = CA(A_DBGSW)};
+            for (uint32_t k = 0; k < c.nown; k++) {
+                const uint32_t p = c.j + k * c.G;
+                noc_async_write(keys + k * 64, gd.get_noc_addr(c.u) + p * 64, 64);
+            }
+            noc_async_write_barrier();
+        }
+        // radix select of the TOPK-th largest key over the group (4 rounds of 8/8/8/7 bits)
+        const uint32_t hist = DMA("hist"), acc = hist + 1024, msg = hist + 2048, rmsg = hist + 4096;
+        const uint32_t mb = raddr(DMOFF("mb")), res = DMA("res");
+        const uint32_t nkeys = c.nown * 16;
+        uint32_t prefix = 0, need = TOPK;
+        constexpr uint32_t SH[4] = {23, 15, 7, 0}, W[4] = {8, 8, 8, 7};
+        for (uint32_t r = 0; r < 4; r++) {
+            const uint32_t sh = SH[r], w = W[r], hi = sh + w, mask = (1u << w) - 1;
+            for (uint32_t i = 0; i < 256; i++) {
+                p32(hist)[i] = 0;
+            }
+            for (uint32_t i = 0; i < nkeys; i++) {
+                const uint32_t key = p32(keys)[i];
+                if (key != INVALID_KEY && (key >> hi) == prefix) {
+                    p32(hist)[(key >> sh) & mask]++;
+                }
+            }
+            uint32_t n = 0;
+            for (uint32_t i = 0; i <= mask; i++) {
+                const uint32_t v = p32(hist)[i];
+                if (v) {
+                    p32(msg)[1 + n] = (i << 16) | v;
+                    n++;
+                }
+            }
+            p32(msg)[0] = n;
+            send_to(msg, ((n + 1) * 4 + 15) / 16 * 16, lx, ly, mb + c.j * 1088, s_ld);
+            if (c.leader) {
+                wait_sem(s_ld, c.G * (r + 1));
+                invalidate_l1_cache();
+                for (uint32_t i = 0; i < 256; i++) {
+                    p32(acc)[i] = 0;
+                }
+                for (uint32_t s = 0; s < c.G; s++) {
+                    const uint32_t sl = mb + s * 1088;
+                    const uint32_t ns = p32(sl)[0];
+                    for (uint32_t e = 0; e < ns; e++) {
+                        const uint32_t v = p32(sl)[1 + e];
+                        p32(acc)[v >> 16] += v & 0xFFFF;
+                    }
+                }
+                uint32_t done = 1, Tn = 0, cum = 0;
+                bool found = false;
+                for (int32_t bin = (int32_t)mask; bin >= 0; bin--) {
+                    const uint32_t cnt = p32(acc)[bin];
+                    if (cum + cnt >= need) {
+                        need -= cum;
+                        prefix = (prefix << w) | (uint32_t)bin;
+                        done = (cnt == need || r == 3) ? 1 : 0;
+                        Tn = prefix << sh;
+                        found = true;
+                        break;
+                    }
+                    cum += cnt;
+                }
+                if (!found) {
+                    done = 1;
+                    Tn = 0;
+                }
+                volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
+                rm[0] = done;
+                rm[1] = Tn;
+                rm[2] = prefix;
+                rm[3] = need;
+                for (uint32_t s = 0; s < c.G; s++) {
+                    const uint32_t a = c.u * c.G + s;
+                    noc_async_write(rmsg, get_noc_addr(att_x(a), att_y(a), res), 16);
+                }
+                noc_async_write_barrier();
+                for (uint32_t s = 0; s < c.G; s++) {
+                    const uint32_t a = c.u * c.G + s;
+                    noc_semaphore_inc(get_noc_addr(att_x(a), att_y(a), s_cr), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+            wait_sem(s_cr, r + 1);
+            invalidate_l1_cache();
+            rounds = r + 1;
+            const uint32_t dn = p32(res)[0];
+            T = p32(res)[1];
+            prefix = p32(res)[2];
+            if (dn) {
+                break;
+            }
+        }
+        all = 0;
+        if (c.leader && CA(A_DBGT)) {
+            p32(msg)[0] = T;
+            p32(msg)[1] = rounds;
+            const InterleavedAddrGen<true> gd{.bank_base_address = CA(A_DBGT), .page_size = 64};
+            noc_async_write(msg, gd.get_noc_addr(c.u), 64);
+            noc_async_write_barrier();
+        }
+    }
+    fl[F_T] = T;
+    fl[F_ALL] = all;
+    fl[F_ROUNDS] = rounds;
+    flag_set(SEM_FSEL);
+    stamp<cb_ts>(21);
+    // V chunks (same plan as NCRISC's K chunks)
+    Plan pl{c, all, T, keys, pt};
+    const uint32_t vc = CA(A_VC);
+    const uint32_t tail_tr = (c.pos % 64) / 32;
+    bool open = false;
+    auto wait_tail = [&](uint32_t p, uint32_t tr) {
+        if (c.tail && p == c.tp && tr == tail_tr) {
+            flag_wait(SEM_FTAIL);
+        }
+    };
+    pl.run(
+        [&](uint32_t p, uint32_t tr) {
+            wait_tail(p, tr);
+            cb_reserve_back(cb_v, 8);
+            gather_full(vc, p32(pt)[p], tr, get_write_ptr(cb_v));
+            noc_async_read_barrier();
+            cb_push_back(cb_v, 8);
+        },
+        [&](uint32_t p, uint32_t tr, uint32_t i, uint32_t slot, uint32_t) {
+            wait_tail(p, tr);
+            if (!open) {
+                cb_reserve_back(cb_v, 8);
+                open = true;
+            }
+            gather_blk(vc, p32(pt)[p], tr, i, slot, get_write_ptr(cb_v));
+        },
+        [&](uint32_t ns) {
+            if (!open) {
+                cb_reserve_back(cb_v, 8);
+            }
+            zero_slots(get_write_ptr(cb_v), ns);
+            noc_async_read_barrier();
+            cb_push_back(cb_v, 8);
+            open = false;
+        });
+    stamp<cb_ts>(22);
+    // max exchange: local m (rows 0..7 of face 0) -> leader slot j; leader computes M and sends it to the group
+    cb_wait_front(cb_mloc, 1);
+    send_to(get_read_ptr(cb_mloc), 512, lx, ly, raddr(DMOFF("mg")) + c.j * 512, s_ld);
+    if (c.leader) {
+        wait_sem(s_ld, c.G * (rounds + 1));
+        invalidate_l1_cache();
+        const uint32_t mg = DMA("mg"), out = DMA("hist");
+        for (uint32_t h = 0; h < 8; h++) {
+            uint32_t best = p32(mg + h * 64)[0];
+            for (uint32_t s = 1; s < c.G; s++) {
+                const uint32_t v = p32(mg + s * 512 + h * 64)[0];
+                if (qsa::fkey(v) > qsa::fkey(best)) {
+                    best = v;
+                }
+            }
+            for (uint32_t col = 0; col < 16; col++) {
+                p32(out + h * 64 + col * 4)[0] = best;
+            }
+        }
+        const uint32_t mdst = raddr(NCT("off_M"));
+        for (uint32_t s = 0; s < c.G; s++) {
+            const uint32_t a = c.u * c.G + s;
+            noc_async_write(out, get_noc_addr(att_x(a), att_y(a), mdst), 512);
+        }
+        noc_async_write_barrier();
+        for (uint32_t s = 0; s < c.G; s++) {
+            const uint32_t a = c.u * c.G + s;
+            noc_semaphore_inc(get_noc_addr(att_x(a), att_y(a), s_cr), 1);
+        }
+        noc_async_atomic_barrier();
+    }
+    wait_sem(s_cr, rounds + 1);
+    cb_reserve_back(cb_M, 1);
+    cb_push_back(cb_M, 1);
+    stamp<cb_ts>(23);
+    // partials -> leader fold slots (tile-set t = j / 4, row group k = j % 4)
+    cb_wait_front(cb_ob, 9);
+    {
+        const uint32_t t = c.j / 4, k = c.j % 4;
+        const uint32_t xo = raddr(NCT("off_xo"));
+        const uint32_t ob = get_read_ptr(cb_ob);
+        for (uint32_t d = 0; d < 9; d++) {
+            const uint32_t dst = xo + (t * 9 + d) * 2048 + qsa::row_off16(8 * k);
+            noc_async_write(ob + d * 2048, get_noc_addr(lx, ly, dst), 256);
+            noc_async_write(ob + d * 2048 + 512, get_noc_addr(lx, ly, dst + 512), 256);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(lx, ly, s_ld), 1);
+        noc_async_atomic_barrier();
+    }
+    stamp<cb_ts>(24);
+    if (c.leader) {
+        wait_sem(s_ld, c.G * (rounds + 2));
+        cb_reserve_back(cb_xo, c.nt * 9);
+        cb_push_back(cb_xo, c.nt * 9);
+        // final rows (heads in rows, bf16) -> hub of tiles: row h of tile d -> row u of tile h * 8 + d
+        cb_wait_front(cb_out, 8);
+        const uint32_t hx = CA(A_HUB), hy = CA(A_HUB + 1), of = raddr(NCT("off_of"));
+        const uint32_t src = get_read_ptr(cb_out);
+        for (uint32_t h = 0; h < 8; h++) {
+            for (uint32_t d = 0; d < 8; d++) {
+                const uint32_t so = src + d * 2048 + qsa::row_off16(h);
+                const uint32_t dofs = of + (h * 8 + d) * 2048 + qsa::row_off16(c.u);
+                noc_async_write(so, get_noc_addr(hx, hy, dofs), 32);
+                noc_async_write(so + 512, get_noc_addr(hx, hy, dofs + 512), 32);
+            }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(hx, hy, get_semaphore(SEM_OF2)), 1);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(25);
+    }
+}
+#endif
+
+#if defined(TRISC)
+template <uint32_t cb_a, uint32_t cb_w, uint32_t cb_o>
+ALWI void mm_cols(uint32_t nt) {
+    cb_wait_front(cb_a, 64);
+    cb_wait_front(cb_w, nt * 64);
+    cfg_mm(cb_a, cb_w, cb_o);
+    matmul_init(cb_a, cb_w);
+    for (uint32_t i = 0; i < nt; i++) {
+        cb_reserve_back(cb_o, 1);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < 64; k++) {
+            matmul_tiles(cb_a, cb_w, k, i * 64 + k, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_o, 0);
+        tile_regs_release();
+        cb_push_back(cb_o, 1);
+    }
+}
+
+ALWI void combine() {
+    cb_wait_front(cb_yp, 1);
+    cb_wait_front(cb_rr, 1);
+    cb_reserve_back(cb_ys, 1);
+    cfg_bin(cb_yp, cb_rr, cb_ys);
+    add_init(cb_yp, cb_rr);
+    tile_regs_acquire();
+    add_tiles(cb_yp, cb_rr, 0, 0, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_to(0, cb_ys, 0);
+    tile_regs_release();
+    cb_push_back(cb_ys, 1);
+
+    cb_wait_front(cb_ys, 1);
+    cb_wait_front(cb_inj, 4);
+    cb_reserve_back(cb_yi, 4);
+    cfg_bin(cb_ys, cb_inj, cb_yi);
+    mul_bcast_cols_init(cb_ys, cb_inj);
+    for (uint32_t s = 0; s < 4; s++) {
+        tile_regs_acquire();
+        mul_tiles_bcast_cols(cb_ys, cb_inj, 0, s, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_yi, s);
+        tile_regs_release();
+    }
+    cb_push_back(cb_yi, 4);
+
+    cb_wait_front(cb_yi, 4);
+    cb_reserve_back(cb_hn, 4);
+    cfg_bin(cb_x, cb_yi, cb_hn);
+    add_init(cb_x, cb_yi);
+    for (uint32_t s = 0; s < 4; s++) {
+        tile_regs_acquire();
+        add_tiles(cb_x, cb_yi, s, s, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_hn, s);
+        tile_regs_release();
+    }
+    cb_push_back(cb_hn, 4);
+}
+
+ALWI void att_trisc(uint32_t eps_bits) {
+    cb_wait_front(cb_ctl, 1);
+    const uint32_t valid = read_tile_value(cb_ctl, 0, C_VALID);
+    if (!valid) {
+        return;
+    }
+    const uint32_t sparse = read_tile_value(cb_ctl, 0, C_SPARSE), npairs = read_tile_value(cb_ctl, 0, C_NPAIRS),
+                   tail = read_tile_value(cb_ctl, 0, C_TAIL), comp = read_tile_value(cb_ctl, 0, C_COMP),
+                   leader = read_tile_value(cb_ctl, 0, C_LEADER), nt = read_tile_value(cb_ctl, 0, C_NT);
+    cb_wait_front(cb_qc, NQC);
+    cb_wait_front(cb_anw, 24);
+    cb_wait_front(cb_cs, 4);
+    constexpr uint32_t M256 = 0x3b800000u, M128 = 0x3c000000u, P16 = 0x3d800000u, PI = 0x3db504f3u;
+    norm_rope(cb_gq, 8, cb_anw, 0, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_q, M256, eps_bits, P16);
+    norm_rope(cb_gq, 4, cb_anw, 16, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_iq, M128, eps_bits, PI);
+    if (tail) {
+        norm_rope(cb_gq, 8, cb_anw, 8, cb_cs, 0, cb_qc, cb_asq, cb_w2, cb_atmp, cb_kn, M256, eps_bits, 0);
+        if (comp) {
+            comp_mean(cb_raw4, cb_qc, cb_ct);
+            norm_rope(cb_ct, 4, cb_anw, 20, cb_cs, 2, cb_qc, cb_asq, cb_w2, cb_atmp, cb_cn, M128, eps_bits, 0);
+        }
+    }
+    if (sparse) {
+        scores(cb_iq, cb_c, cb_qc, cb_w1, cb_sc, npairs);
+    }
+    cb_wait_front(cb_ctl, 2);
+    const uint32_t nch = read_tile_value(cb_ctl, 1, 0);
+    attn(cb_q, cb_k, cb_b, cb_v, cb_qc, cb_w1, cb_p, cb_al, cb_m, cb_l, cb_o, nch);
+    copy1(cb_m, 0, cb_mloc);
+    rescale(cb_m, cb_l, cb_o, cb_M, cb_al, cb_ob);
+    if (leader) {
+        fold(cb_xo, cb_gq, 0, cb_qc, cb_w2, cb_w1, cb_out, nt);
+    }
+}
+#endif
+
+void kernel_main() {
+#if defined(DM)
+    const uint32_t idx = get_arg_val<uint32_t>(0);
+    const uint32_t B = CA(A_B);
+    stamp<cb_ts>(0);
+#endif
+#if defined(COMPILE_FOR_NCRISC)
+    {
+        volatile tt_l1_ptr uint64_t* p = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts));
+        for (uint32_t i = 0; i < 64; i++) {
+            p[192 + i] = get_write_ptr(i);
+        }
+    }
+    constexpr uint32_t nt = NT_ITEMS;
+    if constexpr (Role::hc) {
+        const uint32_t j = idx;
+        cb_reserve_back(cb_hcst, 12);
+        read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
+        cb_reserve_back(cb_x, 4);
+        read_pages(CA(A_HIN), cb_x, 0, j, 4, 64);
+        cb_reserve_back(cb_nw, 4);
+        read_pages(CA(A_HNW), cb_nw, 0, j, 4, 64);
+        noc_async_read_barrier();
+        cb_push_back(cb_hcst, 12);
+        cb_push_back(cb_x, 4);
+        cb_push_back(cb_nw, 4);
+        cb_reserve_back(cb_wd, 36);
+        read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(3), 36);
+        cb_reserve_back(cb_wu, 32);
+        read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(3) + 36 * 8, 32);
+        noc_async_read_barrier();
+        cb_push_back(cb_wd, 36);
+        cb_push_back(cb_wu, 32);
+        stamp<cb_ts>(1);
+        noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
+        wait_sem(get_semaphore(SEM_GO), 1);
+        MixPoll mp;
+        cb_reserve_back(cb_wp, nt * 64);
+        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(4), nt * 64);
+        cb_reserve_back(cb_wo, 64);
+        read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(5), 64);
+        while (!mp.done()) {
+            mp.poll();
+        }
+    } else if constexpr (Role::hub) {
+        cb_reserve_back(cb_hcst, 12);
+        read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
+        // the of gather buffer: rows of absent users stay zero
+        qsa::zero_l1(raddr(NCT("off_of")), 64 * 2048);
+        noc_async_read_barrier();
+        cb_push_back(cb_hcst, 12);
+    }
+    if constexpr (Role::proj && !Role::hc) {
+        wait_sem(get_semaphore(SEM_GO), 1);
+        cb_reserve_back(cb_wp, nt * 64);
+        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(4), nt * 64);
+    }
+    if constexpr (Role::proj || Role::hc) {
+        noc_async_read_barrier();
+        if constexpr (Role::hc) {
+            cb_push_back(cb_wo, 64);
+        }
+        if constexpr (Role::proj) {
+            cb_push_back(cb_wp, nt * 64);
+        }
+        stamp<cb_ts>(2);
+        wait_sem(get_semaphore(SEM_XF), 1);
+        cb_reserve_back(cb_xf, 64);
+        cb_push_back(cb_xf, 64);
+        stamp<cb_ts>(3);
+    }
+    if constexpr (Role::att) {
+        wait_sem(get_semaphore(SEM_GO), 1);
+        att_ncrisc(idx);
+    }
+    if constexpr (Role::hub) {
+        wait_sem(get_semaphore(SEM_WR), 64);
+        noc_semaphore_inc_multicast(
+            mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
+            1,
+            CA(A_ALLR + 4) - 1);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(14);
+        wait_sem(get_semaphore(SEM_SS), 8);
+        cb_reserve_back(cb_ssr, 8);
+        cb_push_back(cb_ssr, 8);
+        wait_sem(get_semaphore(SEM_DP), 8);
+        cb_reserve_back(cb_dpr, 72);
+        cb_push_back(cb_dpr, 72);
+        stamp<cb_ts>(12);
+    }
+    if constexpr (Role::hc) {
+        wait_sem(get_semaphore(SEM_OF), 1);
+        cb_reserve_back(cb_of, 64);
+        cb_push_back(cb_of, 64);
+        stamp<cb_ts>(4);
+        volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CA(A_GSEM));
+        noc_semaphore_wait_min(gs, 1);
+        noc_semaphore_inc(get_noc_addr(CA(A_GSEM)), 0xFFFFFFFFu);
+        noc_async_atomic_barrier();
+        cb_reserve_back(cb_rr, 1);
+        noc_async_read(get_noc_addr(CA(A_RB)), get_write_ptr(cb_rr), get_tile_size(cb_rr));
+        noc_async_read_barrier();
+        cb_push_back(cb_rr, 1);
+        stamp<cb_ts>(5);
+    }
+    if constexpr (Role::hub) {
+        wait_sem(get_semaphore(SEM_G), 64);
+        stamp<cb_ts>(1);
+        fabric_send_tiles(0, 32, 6);
+        stamp<cb_ts>(2);
+    }
+    noc_async_full_barrier();
+    ts_flush<cb_ts>(CA(A_TS), idx);
+#elif defined(COMPILE_FOR_BRISC)
+    const uint32_t s_ss = get_semaphore(SEM_SS), s_dp = get_semaphore(SEM_DP), s_r = get_semaphore(SEM_R),
+                   s_h = get_semaphore(SEM_H), s_xf = get_semaphore(SEM_XF), s_of = get_semaphore(SEM_OF),
+                   s_g = get_semaphore(SEM_G);
+    const uint32_t hub_x = CA(A_HUB), hub_y = CA(A_HUB + 1);
+    if constexpr (Role::hc) {
+        const uint32_t j = idx;
+        const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
+        cb_wait_front(cb_ss, 1);
+        send_to(get_read_ptr(cb_ss), 4096, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss);
+        if constexpr (Role::leader) {
+            cb_wait_front(cb_ssl, 1);
+            send_to(get_read_ptr(cb_ssl), 4096, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss);
+        }
+        cb_wait_front(cb_dp, 9);
+        send_to(get_read_ptr(cb_dp), 9 * 4096, lx, ly, raddr(NCT("off_dpr")) + (j % 8) * 9 * 4096, s_dp);
+        if constexpr (Role::leader) {
+            cb_wait_front(cb_dl, 9);
+            send_to(get_read_ptr(cb_dl), 9 * 4096, hub_x, hub_y, raddr(NCT("off_dpr")) + (j / 8) * 9 * 4096, s_dp);
+        }
+        cb_wait_front(cb_bin, 1);
+        send_to(get_read_ptr(cb_bin), 2048, hub_x, hub_y, raddr(NCT("off_xf")) + j * 2048, get_semaphore(SEM_XG));
+        write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
+        stamp<cb_ts>(1);
+    }
+    if constexpr (Role::hub) {
+        cb_wait_front(cb_r, 4);
+        mcast_tiles(cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), s_r);
+        cb_wait_front(cb_h, 8);
+        cb_wait_front(cb_inj, 4);
+        {
+            const uint32_t th = get_tile_size(cb_h), ti = get_tile_size(cb_inj);
+            const uint32_t ah = get_read_ptr(cb_h), ai = get_read_ptr(cb_inj);
+            const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
+                           n = CA(A_HCR + 4);
+            noc_async_write_multicast(ah, mc_addr(x0, y0, x1, y1, ah), 8 * th, n);
+            noc_async_write_multicast(ai, mc_addr(x0, y0, x1, y1, ai), 4 * ti, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_h), 1, n);
+            noc_async_atomic_barrier();
+        }
+        stamp<cb_ts>(1);
+        wait_sem(get_semaphore(SEM_XG), 64);
+        {
+            const uint32_t a = raddr(NCT("off_xf"));
+            const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
+                           n = CA(A_XFR + 4);
+            noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), 64 * 2048, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_xf), 1, n);
+            noc_async_atomic_barrier();
+        }
+        stamp<cb_ts>(3);
+        // projection done everywhere -> attention cores may pull their rows
+        wait_sem(get_semaphore(SEM_PJ), NPROJ);
+        noc_semaphore_inc_multicast(
+            mc_addr(CA(A_ATR), CA(A_ATR + 1), CA(A_ATR + 2), CA(A_ATR + 3), get_semaphore(SEM_PR)),
+            1,
+            CA(A_ATR + 4) - 1);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(5);
+        // attention output rows of all users -> one multicast to the HC cores
+        wait_sem(get_semaphore(SEM_OF2), B);
+        {
+            const uint32_t a = raddr(NCT("off_of"));
+            const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
+                           n = CA(A_HCR + 4);
+            noc_async_write_multicast(a, mc_addr(x0, y0, x1, y1, a), 64 * 2048, n);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_of), 1, n);
+            noc_async_atomic_barrier();
+            const InterleavedAddrGenFast<true> g{
+                .bank_base_address = CA(A_DBGO), .page_size = 2048, .data_format = DataFormat::Float16_b};
+            for (uint32_t t = 0; t < 64; t++) {
+                noc_async_write(a + t * 2048, g.get_noc_addr(t), 2048);
+            }
+        }
+        stamp<cb_ts>(4);
+        wait_sem(s_g, 64);
+        fabric_send_tiles(32, 64, 6);
+        stamp<cb_ts>(2);
+    }
+    if constexpr (Role::proj) {
+        cb_wait_front(cb_po, NT_ITEMS);
+        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(SEM_PJ)), 1);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(2);
+    }
+    if constexpr (Role::att) {
+        att_brisc(idx);
+    }
+    if constexpr (Role::hc) {
+        const uint32_t j = idx;
+        cb_wait_front(cb_yp, 1);
+        send_to(get_read_ptr(cb_yp), 2048, hub_x, hub_y, raddr(NCT("off_gg")) + j * 2048, s_g);
+        stamp<cb_ts>(3);
+        cb_wait_front(cb_hn, 4);
+        for (uint32_t s = 0; s < 4; s++) {
+            write_pages(CA(A_HOUT), cb_hn, s, s * 64 + j, 1, 1);
+        }
+        noc_async_write_barrier();
+        stamp<cb_ts>(4);
+    }
+    noc_async_full_barrier();
+    ts_flush<cb_ts>(CA(A_TS), idx);
+#elif defined(COMPILE_FOR_TRISC)
+    const uint32_t eps_bits = get_common_arg_val<uint32_t>(0);
+    const uint32_t idx = get_arg_val<uint32_t>(0);
+    if constexpr (Role::hc) {
+        compute_kernel_hw_startup(cb_x, cb_x, cb_sq);
+    } else if constexpr (Role::hub) {
+        compute_kernel_hw_startup(cb_ssr, cb_ssr, cb_hs);
+    } else if constexpr (Role::proj) {
+        compute_kernel_hw_startup(cb_xf, cb_wp, cb_po);
+    } else if constexpr (Role::att) {
+        compute_kernel_hw_startup(cb_gq, cb_gq, cb_asq);
+    }
+    if constexpr (Role::hc) {
+        hc::hc_sumsq<cb_x, cb_hcst, cb_sq, cb_ss>();
+    }
+    if constexpr (Role::leader) {
+        cb_wait_front(cb_ssr, 8);
+        cb_reserve_back(cb_ssl, 1);
+        hc::sum_tiles(cb_ssr, 8, 1, 0, cb_ssl, 0);
+        cb_push_back(cb_ssl, 1);
+    }
+    if constexpr (Role::hub) {
+        hc::hub_norm<cb_ssr, cb_hs, cb_hcst, cb_r>(eps_bits);
+    }
+    if constexpr (Role::hc) {
+        hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
+        hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
+    }
+    if constexpr (Role::leader) {
+        cb_wait_front(cb_dpr, 72);
+        cb_reserve_back(cb_dl, 9);
+        for (uint32_t n = 0; n < 9; n++) {
+            hc::sum_tiles(cb_dpr, 8, 9, n, cb_dl, n);
+        }
+        cb_push_back(cb_dl, 9);
+    }
+    if constexpr (Role::hub) {
+        hc::hub_down<cb_dpr, cb_hs, cb_hcst, cb_h, cb_inj>();
+    }
+    if constexpr (Role::hc) {
+        hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
+    }
+    if constexpr (Role::proj) {
+        mm_cols<cb_xf, cb_wp, cb_po>(NT_ITEMS);
+    }
+    if constexpr (Role::att) {
+        att_trisc(eps_bits);
+    }
+    if constexpr (Role::hc) {
+        mm_cols<cb_of, cb_wo, cb_yp>(1);
+        combine();
+    }
+    (void)idx;
+#endif
+}
