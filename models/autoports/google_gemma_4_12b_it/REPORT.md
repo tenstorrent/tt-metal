@@ -1,4 +1,4 @@
-STATUS: current item: served checkpoint (GPQA-10, served accuracy) | started at: 2026-12-18T04:40Z | next item: prefill speed (TTFT, FPU util) | latest decode DRAM util @ b1/32K: 0.648
+STATUS: current item: fused decode attention (KV update + SDPA + concat) | started at: 2026-12-18T07:25Z | next item: tau2 long eval, P1/P4 gaps | latest decode DRAM util @ b1/32K: 0.648
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
