@@ -68,6 +68,20 @@ bool gather_prog_enabled() {
     return on;
 }
 
+// TINY4 (DESIGN.md 2.77): debug hook BANDS_SWAP (_debug.py): "0" / "1" keeps only the BANDS variants with the
+// activation on NoC1 (no swap) / on NoC0 (swapped), to time both on one call (A / B only); default "" (both). Read once
+// per debug::set generation, per thread.
+int bands_swap_force() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local int v = -1;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        const std::string s = debug::get_or("BANDS_SWAP", "");
+        v = s == "0" ? 0 : (s == "1" ? 1 : -1);
+        gen = g;
+    }
+    return v;
+}
+
 namespace {
 
 // R2D3 (DESIGN.md 2.62): debug hook BANDS_GSND (_debug.py): "1" prices a BANDS plan over an L1-sharded input as the
