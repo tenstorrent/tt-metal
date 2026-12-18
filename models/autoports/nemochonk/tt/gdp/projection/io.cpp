@@ -40,7 +40,12 @@ void kernel_main() {
     const uint32_t arrival = get_semaphore(1);
     auto peer_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival);
     const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
-#ifdef NEMO_ROTATE_W1
+#ifdef NEMO_AHEAD_X
+    static_assert(NEMO_NEIGHBOR_X == 2 && first == 0 && stop == 1);
+    bool prefetched = false;
+    const auto entry_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(sync)));
+#endif
+#if defined(NEMO_ROTATE_W1) || defined(NEMO_AHEAD_X)
     constexpr uint32_t notifications = 5;  // four X blocks and a final read acknowledgment
 #else
     [[maybe_unused]] constexpr uint32_t notifications = 4;
@@ -130,6 +135,20 @@ void kernel_main() {
                 // every helper's X ring. Its full-panel push wraps to base.
                 constexpr uint32_t slices = 16;
                 const auto cache_base = get_write_ptr(52);
+                auto fetch_x = [&](uint32_t row, uint32_t block, uint32_t dst) {
+                    for (uint32_t r = 0; r < slices; ++r) {
+                        const uint32_t i = (index + r) % slices;
+                        const uint32_t page = row / 32 + i / 4;
+                        if (page * 32 >= rows) {
+                            continue;
+                        }
+                        const uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
+                        const uint32_t xy = get_arg_val<uint32_t>(7 + helper);
+                        auto addr = get_noc_addr(xy >> 16, xy & 65535, cache_base + (page % 16) * 6144);
+                        noc_async_read(addr, dst + i * 6144, 6144);
+                    }
+                    noc_async_read_barrier();
+                };
 #ifdef NEMO_NEIGHBOR_X
                 const auto cache_tail = get_write_ptr(18);
 #ifdef NEMO_ROTATE_W1
@@ -158,6 +177,17 @@ void kernel_main() {
                         if (col && cb != 2) {
                             continue;
                         }
+#ifdef NEMO_AHEAD_X
+                        if (!col && !step && prefetched) {
+                            // This is the normal publication point. Never let
+                            // early loads count towards the prior peer barrier.
+                            prefetched = false;
+                            cb_push_back(cb, 3 * slices);
+                            noc_semaphore_inc(notify, 1);
+                            noc_async_atomic_barrier();
+                            continue;
+                        }
+#endif
                         cb_reserve_back(cb, 3 * slices);
                         const auto dst = get_write_ptr(cb);
 #ifdef NEMO_NEIGHBOR_X
@@ -171,6 +201,12 @@ void kernel_main() {
                             noc_async_read(get_noc_addr(peer >> 16, peer & 65535, offset), dst, bytes);
                             noc_async_read_barrier();
                             cb_push_back(cb, 3 * slices);
+#ifdef NEMO_AHEAD_X
+                            if (block < 2 && col + columns_per_slice >= up) {
+                                noc_semaphore_inc(notify, 1);
+                                noc_async_atomic_barrier();
+                            }
+#endif
                             continue;
                         }
 #endif
@@ -199,18 +235,7 @@ void kernel_main() {
                             continue;
                         }
 #endif
-                        for (uint32_t r = 0; r < slices; ++r) {
-                            const uint32_t i = (index + r) % slices;
-                            const uint32_t page = start / 32 + i / 4;
-                            if (page * 32 >= rows) {
-                                continue;
-                            }
-                            const uint32_t helper = (block * 4 + i % 4 + page * 8) % 32;
-                            const uint32_t xy = get_arg_val<uint32_t>(7 + helper);
-                            auto addr = get_noc_addr(xy >> 16, xy & 65535, cache_base + (page % 16) * 6144);
-                            noc_async_read(addr, dst + i * 6144, 6144);
-                        }
-                        noc_async_read_barrier();
+                        fetch_x(start, block, dst);
                         cb_push_back(cb, 3 * slices);
 #ifdef NEMO_NEIGHBOR_X
                         if (cb != 2 && (block >= 6 || NEMO_NEIGHBOR_X >= 2)) {
@@ -220,6 +245,17 @@ void kernel_main() {
 #endif
                     }
                 }
+#ifdef NEMO_AHEAD_X
+                const uint32_t next = start + 128;
+                const uint32_t required = next + 128 <= rows ? next / 64 + 2 : (rows + 63) / 64;
+                if (next < rows && *entry_ready >= required && *peer_ready >= next / 128 * notifications) {
+                    // The peer has finished all reads of the first slot. Its
+                    // owner pops it directly after the final local multiply.
+                    cb_reserve_back(52, 3 * slices);
+                    fetch_x(next, index % 2, cache_base);
+                    prefetched = true;
+                }
+#endif
 #ifdef NEMO_ROTATE_W1
                 if (start + 128 < rows) {
                     // Our partner may recycle its cache as soon as its local

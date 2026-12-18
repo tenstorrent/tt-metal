@@ -55,7 +55,12 @@ void kernel_main() {
                     matmul_block_k<true>(input, w, offset, 0, m, 0, 1, m, kt, chunk, 1);
                 }
 #endif
+#ifdef NEMO_AHEAD_X
+                // A single K slice wraps back to the same CB52 base.
+                if (input == 2 || (input == 52 && c + columns_per_slice >= up)) {
+#else
                 if (input == 2) {
+#endif
                     cb_pop_front(input, m * chunk);
                 }
 #else
@@ -75,7 +80,9 @@ void kernel_main() {
         }
         cb_push_back(16, m * up);
 #ifdef NEMO_CACHE_X
+#ifndef NEMO_AHEAD_X
         cb_pop_front(52, m * chunk);
+#endif
         cb_pop_front(18, 3 * m * chunk);
 #else
         cb_pop_front(2, m * 96);

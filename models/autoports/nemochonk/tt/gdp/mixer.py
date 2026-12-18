@@ -195,6 +195,9 @@ class ProjectionPair:
         if rotate:
             assert share >= 2 and self.mode & 16777216
             assert all(i == b * layout.readers + r for i, (_, b, r, _) in enumerate(layout.assignments))
+        ahead = bool(share and self.mode & (1 << 39))
+        if ahead:
+            assert share == 2 and not rotate and not sync.counters
         if share:
             assert self.mode & 524288 and not self.mode & 33554432
             assert not pair.head_waves
@@ -368,6 +371,7 @@ class ProjectionPair:
                 + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
+                + ([("NEMO_AHEAD_X", "1")] if ahead and name in ("io", "ordered") else [])
                 + (
                     [("NEMO_PAIR_PUBLISH", "1")]
                     if name == "io" and cached and sync.streaming and self.mode & 16777216

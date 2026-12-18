@@ -47,6 +47,7 @@ class DSA:
     multicast_quarters = False
     align_cutoff = False
     parallel_select = False
+    dual_sender = False
     down128 = False
     prefetch_panels = False
     row_max = False
@@ -194,6 +195,7 @@ class DSA:
                 kv_pairs=self.kv_pairs and owned and self.cache[2].shape[-1] == 272,
                 split_direct=self.split_direct and (direct or parallel),
                 parallel_select=self.parallel_select and parallel,
+                dual_sender=self.dual_sender and parallel,
                 short_direct=parallel or (self.short_direct and owned and queries == 2 and shards in (2, 4)),
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 384, 512),

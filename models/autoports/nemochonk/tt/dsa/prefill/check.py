@@ -72,6 +72,7 @@ def run(
     multicast_quarters,
     align_cutoff,
     parallel_select,
+    dual_sender,
     row_max,
     multicast_halves,
     multicast_tiles,
@@ -186,6 +187,7 @@ def run(
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
         parallel_select=parallel_select,
+        dual_sender=dual_sender,
         row_max=row_max,
         multicast_halves=multicast_halves,
         multicast_tiles=multicast_tiles,
@@ -207,6 +209,10 @@ def run(
         us = data[:, 2:7] / data[:, 1:2] / 1350
         print("microseconds per core per query. score stream / select / ids / attention / total")
         print("p50", us.median(dim=0).values.tolist(), "max", us.amax(dim=0).tolist())
+        if queries == shards == 4 and short_direct and prefix + tokens > 2048:
+            detail = data[:, 7:11] / data[:, 1:2] / 1350
+            print("microseconds per core per query, KV gather / wait for output / unpack / TP return")
+            print("short p50", detail.median(dim=0).values.tolist(), "max", detail.amax(dim=0).tolist())
         if scan_profile:
             detail = data[:, 7:16] / data[:, 1:2] / 1350
             print("microseconds per core per query, concurrent counters")
@@ -331,6 +337,7 @@ def run(
             local_refine
             or four_head_refine
             or parallel_select
+            or dual_sender
             or multicast_index
             or multicast_quarters
             or multicast_halves
@@ -355,7 +362,7 @@ def run(
             ttnn.get_device_tensors(control_ids), ttnn.get_device_tensors(selected), strict=True
         ):
             assert torch.equal(ttnn.to_torch(expected), ttnn.to_torch(actual))
-        print("all output heads and rank-local IDs match the unscreened direct reader and full selection exactly")
+        print("all output heads and rank-local IDs match the single-sender direct reader and full selection exactly")
     if check_baseline:
         control = upload(torch.full((capacity, 1024), torch.nan, dtype=torch.bfloat16))
         control_ids = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
@@ -396,6 +403,7 @@ def main():
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--parallel-select", action="store_true")
+    parser.add_argument("--dual-sender", action="store_true")
     parser.add_argument("--row-max", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
@@ -516,6 +524,7 @@ def main():
                 a.multicast_quarters,
                 a.align_cutoff,
                 a.parallel_select,
+                a.dual_sender,
                 a.row_max,
                 a.multicast_halves,
                 a.multicast_tiles,

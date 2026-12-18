@@ -1,4 +1,4 @@
-Current item: Use the validated single-stream reader and deferred GDP reads and test helper waves | Started 2026-12-18T09:52:02Z | Next: Qualify aligned compressed KV and time 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
+Current item: Overlap standard attention traffic and recurrent activation reads | Started 2026-12-18T09:53:56Z | Next: Test expert layer lookahead and qualify long table defaults | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1233,3 +1233,7 @@ T2048 MoE took ~6.8 ms, active expert work ~4.5 ms with ~2.78 ms physical weight
 09:51 UTC. 1797587408 at 64b933eec9 matched standard-window cache bytes and results. 4096-row attention at prefixes 0/2048/12288/28672 measured 3.404/4.330/5.403/6.895 µs/token. Estimate 0.25 h to overlap activation reads and double the output panel, target 0.15–0.30 µs/token saved of ~2.0 (0.62 floor), details in tt/dsa/README.md.
 
 09:52 UTC. 1797587358 matched all 44800 route entries. Adopt 31 (single-token reader placement mode, not reader count) and W2 deferral. GDP prompt helper test 128 rows with stateful writes. Estimate 0.10 h, predicted 130–250 µs per T2048 GDP block, details in tt/gdp/notes.md. Cross-check B16 against saved routes when all B1 defaults are in place.
+
+09:54 UTC. 1797587442 at ea713c356b BFP8_B head only, B16 BF16 cache. Short from 0 and after 128 KL mean/p95 and top-1 .002324/.005184/98.76%, .001235/.004553/98.59%. 32768 .001828/.005323/98.76%, agent .001987/.008524/98.83%. Pass. Await compact KV. 1797587538 ffc2eccb7f all 30 comparisons passed. Splitting the gathered input into 4 parts lowered T2048 L5/27 from 6785/6519 to 6581/6306 µs vs 291 µs bound. Two parts saved 101/88 µs. At most 95 ms saved per 32768 prompt. Try in combination.
+
+Trial independent sender links for alternating query owners (0.20 h, target 0.10–0.20 µs/token) and start first GDP activation read during the previous panel's last dot products (0.08 h, target 75–150 µs per T2048). Schedules and bounds in tt/dsa/README.md and tt/gdp/notes.md.

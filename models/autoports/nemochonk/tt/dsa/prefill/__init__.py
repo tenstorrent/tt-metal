@@ -101,6 +101,7 @@ def bind(
     multicast_quarters=False,
     align_cutoff=False,
     parallel_select=False,
+    dual_sender=False,
     row_max=False,
     multicast_halves=False,
     multicast_tiles=False,
@@ -197,7 +198,12 @@ def bind(
     if fabric:
         from .fabric import Exchange
 
-        exchange = Exchange(mesh, sender, peers)
+        second = None
+        if dual_sender:
+            assert own_queries and short_direct and queries == shards == 4 and n == 96
+            assert n + 2 <= grid.x * grid.y and not peer_index
+            second = ttnn.CoreCoord((n + 1) % grid.x, (n + 1) // grid.x)
+        exchange = Exchange(mesh, sender, peers, second)
         shared = staging.merge(exchange.cores)
     # Both fabric directions need private semaphores on the sender.
     # The five extra multicast counters belong only to the local scan.
@@ -338,6 +344,11 @@ def bind(
     if row_max:
         assert screen_rows
         cache_options.append(("ROW_MAX", "1"))
+    if dual_sender:
+        assert fabric
+        cache_options.append(("DUAL_SENDER", "1"))
+    if timing is not None and queries == shards == 4 and short_direct:
+        cache_options.append(("SHORT_TIMING", "1"))
     if parallel_select:
         assert short_direct and split_direct and queries == shards == 4
         cache_options.append(("PARALLEL_SELECT", "1"))
@@ -487,7 +498,7 @@ def bind(
                 *peers,
                 params.buffer_address() if params is not None else 0,
                 rank,
-                exchange.xy if exchange else 0,
+                exchange.sender_xy(i) if exchange else 0,
                 row_offset,
                 *([sources[i]] if multicast_index else []),
                 *([trace.buffer_address()] if probe is not None else []),

@@ -46,16 +46,23 @@ void kernel_main() {
         noc_async_writes_flushed();
         noc_semaphore_wait_min(sem(address), expected);
     };
+#ifdef NEMO_DSA_LINK
+    static_assert(QUERIES == SHARDS && SHARDS == 4 && OWNERS == 96);
+    constexpr uint32_t links = 2, lane = NEMO_DSA_LINK;
+#else
+    constexpr uint32_t links = 1, lane = 0;
+#endif
+    constexpr uint32_t owned = OWNERS / links;
     uint32_t seen = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         if (pass) {
-            noc_semaphore_wait(sem(get_semaphore(READY)), OWNERS);
+            noc_semaphore_wait(sem(get_semaphore(READY)), owned);
         }
         // Also fences the reuse of all Q inboxes for the returned heads.
         barrier(entry, 3);
         noc_semaphore_set(sem(entry), 0);
-        for (uint32_t j = 0; j < OWNERS; ++j) {
-            const auto i = owner_worker(j);
+        for (uint32_t j = 0; j < owned; ++j) {
+            const auto i = owner_worker(j * links + lane);
             const auto xy = get_arg_val<uint32_t>(3 + i);
             const auto ack = safe_get_noc_addr(xy >> 16, xy & 65535, get_semaphore(DELIVERED), 0);
             for (uint32_t r = 0; r < LOCAL_ROWS; ++r) {
@@ -83,7 +90,7 @@ void kernel_main() {
                     noc_async_writes_flushed();
                 }
             }
-            if ((j + 1) % (16 / LOCAL_ROWS) == 0 && j + 1 < OWNERS) {
+            if ((j + 1) % (16 / LOCAL_ROWS) == 0 && j + 1 < owned) {
                 seen += 3;
                 barrier(get_semaphore(4), seen);
             }

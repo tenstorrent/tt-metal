@@ -435,7 +435,11 @@ void kernel_main() {
 #endif
 #ifdef DENSE_GROUPS
     const bool dense = grouped_dense(start, live);
+#ifdef DUAL_SENDER
+    if (id < 2) {
+#else
     if (id == 0) {
+#endif
         const auto xy = get_arg_val<uint32_t>(SENDER_ARG);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(0)), dense ? 2 : 1);
         noc_async_atomic_barrier();
@@ -572,6 +576,9 @@ void kernel_main() {
             cb_push_back(IDS, ID_PAGES);
         }
         perf.index = stamp();
+#ifdef SHORT_TIMING
+        uint32_t gathered = 0, available = 0;
+#endif
         for (uint32_t r = 0; r < nr; ++r) {
             // Once OUT is ready, every selected ID for this query has
             // been consumed. Its slot now holds the sixteen output heads.
@@ -579,7 +586,13 @@ void kernel_main() {
             gather_half<1>(start + query_row(i, id, r, rank) + 1, get_write_ptr(IDS) + r * TOP * 4, get_read_ptr(TEMP));
 #endif
             const auto result = ALL_HEADS ? heads(get_write_ptr(IDS), r, 0) : flat;
+#ifdef SHORT_TIMING
+            gathered = stamp();
+#endif
             cb_wait_front(OUT, 8);
+#ifdef SHORT_TIMING
+            available = stamp();
+#endif
             for (uint32_t d = 0; d < 8; ++d) {
                 for (uint32_t h = 0; h < HEADS; ++h) {
                     const auto src = get_read_ptr(OUT) + d * 2048 + h * 32;
@@ -593,7 +606,7 @@ void kernel_main() {
             noc_async_write(result + (ALL_HEADS ? rank * 2048 : 0), dst.get_noc_addr(query_row(i, id, r, rank)), 2048);
             noc_async_write_barrier();
         }
-#ifdef SCAN_PROFILE
+#if defined(SCAN_PROFILE) || defined(SHORT_TIMING)
         const auto return_start = stamp();
 #endif
 #ifdef OWN_QUERIES
@@ -619,6 +632,11 @@ void kernel_main() {
                 timing[7 + j] = sparse && !s.early ? words(get_read_ptr(INFO) + 1024)[j] : 0;
             }
             timing[15] = perf.attention - return_start;
+#elif defined(SHORT_TIMING)
+            timing[7] = gathered - perf.index;
+            timing[8] = available - gathered;
+            timing[9] = return_start - available;
+            timing[10] = perf.attention - return_start;
 #endif
             noc_async_write(flat, debug.get_noc_addr(query_row(i, id, 0, rank)), 64);
             noc_async_write_barrier();

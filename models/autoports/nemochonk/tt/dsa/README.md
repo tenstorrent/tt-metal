@@ -786,3 +786,25 @@ and candidate visited the same 910,304 activation and output strips
 with identical completion counts across capacities 64 through 512.
 The larger 128-row output panel requires 425984 bytes of projection
 scratch and does not increase the input program's 700416-byte peak.
+
+### Splitting the short attention head transfer
+
+At 1797587408 the 4096-token native windows passed full and partial
+update, residual and cache comparisons. Costs were 3.404, 4.330, 5.403
+and 6.895 µs per token at 0, 2048, 12288 and 28672. For 384 rows the
+KV plus TP return phase previously cost 1.50–1.69 µs against a KV
+read floor of 1.024. The return consists of 96 × 3 × 2048 bytes of
+payload per rank, plus barriers after every 16 local rows. At 32 bytes
+per cycle, the local source NoC read floor is 0.036 µs per token.
+Every 2048-byte read and fabric send is individually synchronized.
+At 400 cycles of added latency each that costs another 0.222 µs.
+Estimate 0.20 h. Assign alternating owners to two ring senders, aiming
+for 0.1–0.2 µs per token by splitting the messages and periodic
+barriers between independent links. Each sender must release its own
+inboxes only after its owners finish reading their query packets.
+Add per-component timing to the standard short-profile check.
+
+Implementation and host scheduling checks took 0.03 h, covering
+1,774,080 messages over 770 complete or partially filled launches.
+Every source and receiver agreed on the worker-to-link mapping and
+message counts. Each active output row arrived exactly once per rank.
