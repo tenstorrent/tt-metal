@@ -53,11 +53,27 @@ void kernel_main() {
     tape.mark(2);
     noc_async_read(addr(4), buffer + 2048, 2048);
     noc_async_read_barrier();
-    select_experts(buffer);
+    // Expert IDs and mixture weights occupy different cache lines. Let
+    // the weight RISCs proceed using only the first line as soon as known.
+    select_experts(buffer, [&]() {
+        if constexpr (split_decision) {
+            asm volatile("fence" ::: "memory");
+            noc_async_write(buffer + 4096, addr(5), 64);
+            noc_async_write_barrier();
+            tape.mark(11);
+            for (uint32_t i = 0; i < 72; ++i) {
+                if (i < 24 || i >= 40) {
+                    notify(i, 3);
+                }
+            }
+            noc_async_atomic_barrier();
+        }
+    });
     tape.mark(3);
-    noc_async_write(buffer + 4096, addr(5), 128);
+    constexpr uint32_t sent = split_decision ? 64 : 0;
+    noc_async_write(buffer + 4096 + sent, addr(5) + sent, 128 - sent);
     noc_async_write_barrier();
-    if constexpr (early_weights) {
+    if constexpr (early_weights && !split_decision) {
         // Selection is ready. Weights may be read while waiting for the
         // last projection column to publish its activation.
         for (uint32_t i = 0; i < 72; ++i) {
@@ -72,7 +88,7 @@ void kernel_main() {
         tape.mark(5);
     }
     for (uint32_t i = 0; i < 72; ++i) {
-        if (!early_weights && (i < 24 || i >= 40)) {
+        if (!early_weights && !split_decision && (i < 24 || i >= 40)) {
             notify(i, 3);
         }
         if (i >= 40) {

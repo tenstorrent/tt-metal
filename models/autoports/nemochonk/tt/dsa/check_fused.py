@@ -140,6 +140,8 @@ def main():
             "shared",
             "tp_shared",
             "owners",
+            "tp_filter",
+            "tp_filter_dual",
             "tp_dual",
             "tp_pair",
             "tp_both",
@@ -151,7 +153,16 @@ def main():
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
     assert "owners" not in args.modes or args.batch == 16
-    assert args.batch == 1 or not set(args.modes) & {"tp", "tp_shared", "shared", "tp_dual", "tp_pair", "tp_both"}
+    assert args.batch == 1 or not set(args.modes) & {
+        "tp",
+        "tp_shared",
+        "shared",
+        "tp_dual",
+        "tp_pair",
+        "tp_both",
+        "tp_filter",
+        "tp_filter_dual",
+    }
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)

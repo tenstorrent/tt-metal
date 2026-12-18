@@ -10,8 +10,13 @@ void pull(uint64_t src) {
     constexpr uint32_t packet = bytes == 2048 ? 4 * 2048 : 4 * 1088;
     cb_reserve_back(cb, tiles);
     const uint32_t dest = get_write_ptr(cb);
+    uint32_t vc = (get_arg_val<uint32_t>(0) + get_arg_val<uint32_t>(1) + role) & 3;
     for (uint32_t offset = 0; offset < tiles * bytes; offset += packet) {
-        noc_async_read_one_packet(src + offset, dest + offset, packet);
+        if constexpr (rotate_vc) {
+            noc_async_read_one_packet(src + offset, dest + offset, packet, noc_index, vc);
+        } else {
+            noc_async_read_one_packet(src + offset, dest + offset, packet);
+        }
     }
     noc_async_read_barrier();
     cb_push_back(cb, tiles);
@@ -61,7 +66,7 @@ void kernel_main() {
         noc_async_read(
             get_noc_addr(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6)),
             get_write_ptr(6),
-            128);
+            split_decision ? 64 : 128);
         noc_async_read_barrier();
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));

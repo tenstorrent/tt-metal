@@ -11,3 +11,5 @@ constexpr bool shared_on_input = NEMO_MOE_SCHEDULE & 8;
 constexpr bool latent_on_input = NEMO_MOE_SCHEDULE & 16;
 constexpr bool early_weights = NEMO_MOE_SCHEDULE & 32;
 // Bits 6-9 select workers whose DRAM NoC is reversed, by role.
+constexpr bool rotate_vc = NEMO_MOE_SCHEDULE & 1024;
+constexpr bool split_decision = NEMO_MOE_SCHEDULE & 2048;

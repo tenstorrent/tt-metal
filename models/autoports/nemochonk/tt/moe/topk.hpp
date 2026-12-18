@@ -44,7 +44,8 @@ uint32_t probability(uint32_t x, uint32_t sum) {
     return (exponent << 23) | mantissa;
 }
 
-inline void select_experts(uint32_t buffer) {
+template <typename F>
+inline void select_experts(uint32_t buffer, F on_selected) {
     invalidate_l1_cache();
     auto offsets = reinterpret_cast<volatile tt_l1_ptr int32_t*>(buffer);
     auto scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buffer + 2048);
@@ -73,8 +74,13 @@ inline void select_experts(uint32_t buffer) {
         ids[i] = top[i];
         sum += fixed(scores[top[i]]);
     }
+    on_selected();
     for (uint32_t i = 0; i < 10; ++i) {
         ids[i + 16] = probability(fixed(scores[top[i]]), sum);
     }
     asm volatile("fence" ::: "memory");
+}
+
+inline void select_experts(uint32_t buffer) {
+    select_experts(buffer, []() {});
 }

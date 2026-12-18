@@ -95,6 +95,9 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
+    filtered = index_mode in ("tp_filter", "tp_filter_dual")
+    if filtered:
+        index_mode = "tp_dual" if index_mode == "tp_filter_dual" else "tp_shared"
     dual = index_mode in ("dual", "owners", "tp_dual", "tp_both")
     paired = index_mode in ("tp_pair", "tp_both")
     if index_mode in ("tp_dual", "tp_pair", "tp_both"):
@@ -129,6 +132,8 @@ def bind(
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
     exchange = None
+    if filtered:
+        cache_options.append(("FILTER_INDEX", "1"))
     if paired:
         cache_options.append(("PAIR_SCORES", "1"))
     if timing is not None:

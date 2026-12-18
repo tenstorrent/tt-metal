@@ -81,6 +81,16 @@ inline uint32_t first_digit(uint32_t key) {
     return key >> 26;
 #endif
 }
+#ifdef FILTER_INDEX
+// Invert first_digit, including the two saturated tails of each sign.
+// The interval of a bin begins at its lower edge and includes ties.
+inline uint32_t lower_key(uint32_t bin) {
+    if (bin == 0 || bin == 32) {
+        return bin << 26;
+    }
+    return ((bin < 32 ? 479u : 1537u) + (bin & 31)) << 21;
+}
+#endif
 inline void clear_histogram(uint32_t buf) {
     for (uint32_t i = 0; i < 64; ++i) {
         words(buf)[i] = 0;
@@ -260,8 +270,7 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
         const uint32_t next_shift = shift == 32 ? (bucket == 0 || bucket == 31 ? 26 : 15) : (shift > 6 ? shift - 6 : 0);
         clear_histogram(buf);
         uint32_t keep = 0;
-        for (uint32_t i = 0; i < active; ++i) {
-            const auto key = pairs[2 * i];
+        auto accept = [&](uint32_t i, uint32_t key) {
             const auto index = pairs[2 * i + 1];
             const auto digit = shift == 32 ? first_digit(key) : (key >> shift) & 63;
             if (digit > bin) {
@@ -279,6 +288,25 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
                     const auto d = (key >> next_shift) & 63;
                     hist[d] = hist[d] + 1;
                 }
+            }
+        };
+#ifdef FILTER_INDEX
+        if (shift == 32) {
+            const auto lower = lower_key(bin);
+            // Most scores miss the lowest eligible bucket. Do not
+            // read positions or extract digits for those scores.
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < active; ++i) {
+                const auto key = pairs[2 * i];
+                if (__builtin_expect(key >= lower, 0)) {
+                    accept(i, key);
+                }
+            }
+        } else
+#endif
+        {
+            for (uint32_t i = 0; i < active; ++i) {
+                accept(i, pairs[2 * i]);
             }
         }
         if (done) {

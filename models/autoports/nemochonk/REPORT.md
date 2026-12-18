@@ -1,4 +1,4 @@
-Current item: Keep the wide mix and TP sum in FP32 through the residual update | Started 2026-12-18T05:10:57Z | Next: Check against layer goldens and review the SWE verifier | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Bound router delay and diagnose cached prompt replay | Started 2026-12-18T05:14:02Z | Next: Test early expert weight issue and per-reader virtual channels | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -469,3 +469,9 @@ Outlier 32799 alone contributes (0.412091-0.172534)/482 = 0.000497 of the mean d
 05:10 UTC. Estimated 0.18 h. On 6ef4e255c8 layer 5 row 235, normalized input relative error 0.002866 with gain 0.999719. The scale reduction, first mix, and TP sum presently round before use. In a broad-precision control, preserve the three-way mix and RMS statistic through normalization, and reuse CB11 to avoid rounding TP contributions twice. Expect ~0.0017 relative error with pristine input (one BF16 output), plus upstream accumulation error end to end. A 1 µs regression per sublayer costs 72 µs, 0.75% at B1. Test both buckets and keep the baseline available.
 
 SWE-hard 1797570113 on f7decc1889. 25/25 captures, all tool calls, 19,320 output tokens, 740,704 of 801,229 inputs cached, no preemptions, 0/19,320 host steps. Agent 355.454 s, 54.35 tokens/s wall, 81.46 HTTP, 101.36 weighted decode, TTFT mean 1.7014 s. Inspected all commands. Local git log/status/diff, pathlib edit to xarray/core/dataarray.py and pytest, no external fix.
+
+Verified pydata__xarray-3993, raw and audited 1/1 [20.65%, 100%] after a further 151.257 s of verification. Both short tasks passed, pooled 2/2 [34.24%, 100%] on separate commits. These checkpoints do not establish the 100-task result.
+
+At 6ef4e255c8, 1797570626 streaming both planner and tail passed at 512, 513 and 2048 in 4.092, 4.149 and 11.389 ms. At 2048 first plan 2.166, last expert completion 10.773, last residual 11.272 ms. Total benefit 2.247 ms on top of the 13.636 ms result, projected 1.01 s across 32K. 1797570680 generated checkpoint at 1280 restores but fails exact cold replay, mean KL 0.002416 and 127/128 top-1. The first decode logit differs. Keep this mode off. Isolate prefill sizes and checkpoint types on the same prompts. Estimated 0.25 h.
+
+05:13 UTC. 1797570602 B1 layer 5 profiled schedule 7 at 139.866 µs, 39/55/71/135/263/519/327/775 all slower (139.907–142.331). Router input mix ready 20, gate ready 33, selected weights ready 50, last expert output 111, shared projection 124 µs. DRAM readers finish 23–94 µs (shared) and 9–35 (gate). Estimate 0.20 h. Overlap the ten 23-bit probability divisions and activation load with expert weight fetching, upper gain 17 µs, likely ~3 µs. Also vary read request VC by bank and reader to reduce skew, target 4 µs of 12 µs gap in gate completion after input receipt. Require identical rank results and fp32 checks.
