@@ -1,4 +1,4 @@
-Current item: group cold prompt rows using the existing trace widths | started 2026-12-18 21:51:19 UTC | next: verify the TP stage breakdown and long-context intervention | latest B1 32768 DRAM utilization: 43.09% unscheduled precision control, 50.15% latest scheduled real text at b1cc009daea
+Current item: analyze TP stage handoffs and long-context precision interventions | started 2026-12-18 21:52:07 UTC | next: evaluate prompt packing and disjoint cold trace groups | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1877,3 +1877,13 @@ At ed3931ed4ec (0.0363 board h), 128 and 2048 traced medians fell to 116.384/829
 A critical worker at 2048 sees up to 32 active 288 KiB gathers in two 1024-row controlled launches. A 32 B/cycle link at 1350 MHz has a 218 µs lower bound before contention, versus up to 3.4 ms measured in the distribution phase. Split at 12 sources per network with two CB handoffs for exclusive leases. Ideal ceiling on savings from splitting a 3.4 ms transfer is 1.7 ms/visit, expect ~0.5 ms on 28 visits. Estimate .05 h implementation, .025 h validation.
 
 At 58a49a49c88, 0.0142 and 0.0154 h of device time. Global ownership of projection columns passed all 30 exact comparisons each, including 128/512/2048. Controlled visits 18/23 at 2048 took 10550/9235 µs for a single buffer and 10057/10422 µs for double buffering. Visit 0 plain was 6226 and 6562 µs versus 1753 replicated. Both increase activation traffic by independently fetching an input per output. Reject. Split-network code and native check took 0.028 h elapsed including commit-lock waits.
+
+### Cold prompt grouping
+
+Interpolate 116.38 ms for 128 and 829.75 ms for 2048 as ~69 ms per independent trace + .372 ms per padded row. Avoiding a launch pays for up to 185 padded rows per request eliminated. For 16 × 128 the prediction is 1.862→0.830 s before the last projection and vLLM overhead. Use contiguous disjoint requests only, with separate rows for every resumed prompt, and dynamic programming over the available captured widths. Preserve page-conflict ordering. Estimate .04 h and .04 h validation. The generator has no call to this until checks against independent prompts on every rank pass.
+
+Four CPU test groups passed (0.034 h to edits and tests with lock wait), covering collisions, resumed rows, padding, three available width combinations, token indices and both page table layouts. Add one 16-row shuffled-page run containing a 128-token resumption in the middle. Do not enable serving until live validation.
+
+### TP phase breakdown
+
+At 2c8aaec2bcf, 0.023 board h, repeated pages, separate critical-worker intervals inside both reductions. In order, measured publication, peer wait, local gather, unhidden convolution inputs, combine and write. For B1 32K baseline the two phases summed to .0581/.6455/.1707/0/.0520/.0390 ms. For B16 32K they cost .1021/2.5936/.5355/.0257/.6092/.1483 ms. The peer term also includes arrival skew from work on other ranks. With grouped ACK and fanout B16 reduced peer waits to 2.3005 ms, while unhidden convolution reads rose to .1470 ms. Total B16 step at 32K fell 54.494→54.240 ms (25.4841 floor), at 128 fell 40.638→40.298. B1 32K was flat at 11.135→11.1331 ms (5.6024 floor) and 128 was 10.019→10.020. All logits matched for both shapes at both positions. Use the B16 candidate for a real prompt trial, leave the B1 selection open for the handoff tests.

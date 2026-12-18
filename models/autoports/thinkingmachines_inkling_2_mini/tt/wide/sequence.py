@@ -84,6 +84,34 @@ class Sequence:
         self.net.tail.project(plan.final, 1, out=output, last_indices=[n - 1])
         return self.net.tail.to_host(output)
 
+    def forward_packed(self, tokens, lengths, pages, out=None):
+        """Run independent fresh requests in one trace and project each last row."""
+        from .segments import concatenate
+
+        ids, table, indices = concatenate(tokens, lengths, pages)
+        plan = self.prompts[len(ids)]
+        plan.update(ids, 0, table, segments=lengths)
+        if plan.trace is None:
+            plan.run(exact=True, project_last=False)
+        else:
+            plan.replay()
+        output = self.net.tail.project(plan.final, len(lengths), out=out, last_indices=indices)
+        return self.net.tail.to_host(output)
+
+    def forward_batch(self, tokens, starts, ends, pages, narrow, output):
+        """Keep resumptions in order, grouping disjoint rows only when a packed trace fits."""
+        from .segments import batches
+
+        outputs = []
+        for i, j in batches(starts, ends, pages, self.widths):
+            if j == i + 1:
+                start = starts[i]
+                part = self.forward(tokens[i, start : ends[i]], start, pages[i], narrow, output)
+            else:
+                part = self.forward_packed(tokens[i:j], ends[i:j], pages[i:j])
+            outputs.append(part)
+        return torch.cat(outputs)
+
     def close(self):
         for prompt in self.prompts.values():
             prompt.close()

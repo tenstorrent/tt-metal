@@ -16,7 +16,7 @@ from ..tt.decoder.graph import Backbone, Plan, cache_pages
 from ..tt.decoder.variants import schedule
 from ..tt.hybrid_layout import BUFFER_COUNT, GROUPS, VISIT_COUNT
 from ..tt.tail import LOCAL
-from ..tt.wide.segments import capacity, concatenate
+from ..tt.wide.segments import capacity
 from ..tt.wide.sequence import Sequence
 
 CONTEXT = 4096
@@ -116,16 +116,11 @@ def trial(net, store, seq, narrow, decode, lengths, gen, poison):
     reference = torch.cat([seq.forward(ids[i, :n], 0, pages[0, i], narrow, single) for i, n in enumerate(lengths)])
     solo = perf_counter() - t0
     t1 = perf_counter()
-    tokens, table, last = concatenate(ids, lengths, pages[1])
-    plan = seq.prompts[len(tokens)]
-    plan.update(tokens, 0, table, segments=lengths)
-    plan.replay()
-    net.tail.project(plan.final, rows, out=multiple, last_indices=last)
-    output = net.tail.to_host(multiple)
+    output = seq.forward_packed(ids, lengths, pages[1], multiple)
     joint = perf_counter() - t1
     print(
         "packed",
-        len(tokens),
+        sum(map(capacity, lengths)),
         "users",
         rows,
         "solo_s",
@@ -153,6 +148,22 @@ def trial(net, store, seq, narrow, decode, lengths, gen, poison):
     print("all logits and three feedback steps exact", flush=True)
 
 
+def mixed(net, store, seq, narrow, gen, poison):
+    lengths = [128] * 7 + [256] + [128] * 8
+    starts = [0] * 7 + [128] + [0] * 8
+    pages = tables(lengths, gen)
+    tokens = torch.randint(0, 150000, (16, 256), dtype=torch.int32, generator=gen)
+    single = net.tail.allocate(1, LOCAL)
+    if poison:
+        poison_history(net.mesh, store)
+    expected = torch.cat([seq.forward(tokens[i, :n], 0, pages[0, i], narrow, single) for i, n in enumerate(lengths)])
+    seq.forward(tokens[7, :128], 0, pages[1, 7], narrow, single)
+    actual = seq.forward_batch(tokens, starts, lengths, pages[1], narrow, single)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    compare_pages(store, pages, lengths, poison)
+    print("mixed order and resume exact", flush=True)
+
+
 def check(mesh, variant, poison):
     net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=True, direct=True, paired="INK_LOW_REL" in variant)
     store = [cache_pages(mesh, BLOCKS, variant=variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
@@ -173,6 +184,7 @@ def check(mesh, variant, poison):
         decode.capture()
         for lengths in CASES:
             trial(net, store, seq, narrow, decode, lengths, gen, poison)
+        mixed(net, store, seq, narrow, gen, poison)
     finally:
         seq.close()
         narrow.close()

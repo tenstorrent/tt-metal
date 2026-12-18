@@ -6,7 +6,7 @@ import unittest
 
 import torch
 
-from ..tt.wide.segments import capacity, concatenate, controls
+from ..tt.wide.segments import batches, capacity, concatenate, controls
 
 
 class TestSegments(unittest.TestCase):
@@ -45,3 +45,22 @@ class TestSegments(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 controls(lengths, width, torch.tensor(pages))
+
+    def test_schedule(self):
+        widths = (32, 64, 128, 256, 512, 1024, 2048)
+        table = torch.arange(1, 16 * 6 * 16 + 1).view(16, 6, 16)
+        for pages in (table, table[:, 0]):
+
+            def plan(lengths, resumed=()):
+                starts = [int(i in resumed) for i in range(len(lengths))]
+                return list(batches(starts, lengths, pages[: len(starts)], widths))
+
+            self.assertEqual(plan([128] * 16), [(0, 16)])
+            self.assertEqual(plan([128] * 5, (2,)), [(0, 2), (2, 3), (3, 5)])
+            self.assertEqual(plan([257, 511, 33]), [(0, 3)])
+            self.assertEqual(plan([128, 1, 4096, 128, 128]), [(0, 2), (2, 3), (3, 5)])
+            self.assertEqual(plan([1, 1]), [(0, 1), (1, 2)])
+            self.assertEqual(plan([128, 256, 128, 128, 128]), [(0, 3), (3, 5)])
+            alias = pages[:2].clone()
+            alias[1, ..., 0] = alias[0, ..., 0]
+            self.assertEqual(list(batches([0, 0], [128, 128], alias, widths)), [(0, 1), (1, 2)])
