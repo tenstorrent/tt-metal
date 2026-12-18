@@ -35,6 +35,7 @@ class Prompt:
     gate_panels = True
     planner = None
     gate_readers = 0
+    diagonals = 0
     route_rows = None
     share_tiles = False
     paired_shared = None
@@ -365,6 +366,11 @@ class Prompt:
             for k in ks:
                 if role(k) == "exchange.cpp":
                     k.defines = [*k.defines, ("NEMO_PROJECTION_AHEAD", "1")]
+        if self.diagonals:
+            assert self.l1 and self.partitioned and self.projection_ahead == 4 and self.gate_panels
+            for k in ks:
+                if role(k) == "exchange.cpp" or (self.gate_readers and role(k) == "weights.cpp"):
+                    k.defines = [*k.defines, ("NEMO_DIAGONALS", str(self.diagonals))]
         if self.projection_ahead in (2, 4, 6, 8):
             assert self.l1 and self.partitioned
             for k in ks:

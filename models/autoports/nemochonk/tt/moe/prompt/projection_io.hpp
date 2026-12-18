@@ -57,6 +57,28 @@ void await_readers(uint32_t panel) {
     auto ack = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(12 + panel / 4));
     noc_semaphore_wait_min(ack, 40 * (0x01010101u & (~0u << shift)));
 }
+// Give each group of four sources an equal share of the first K
+// piece when consumers start on different rows of the same panel.
+// The same permutation maps producer to column and column to producer.
+inline uint32_t stripe(uint32_t lane, uint32_t row) {
+#ifdef NEMO_DIAGONALS
+    return lane ^ ((row / 32 % 4) * 4);
+#else
+    return lane;
+#endif
+}
+inline uint32_t fetch_row(uint32_t row, uint32_t index) {
+#ifdef NEMO_DIAGONALS
+    static_assert(input_panel % 128 == 0);
+    if constexpr ((role == 32 && (NEMO_DIAGONALS & 1)) || (role == 24 && (NEMO_DIAGONALS & 2))) {
+        if (row / 128 < batch / 128) {
+            return row ^ (index / 4 % 4 * 32);
+        }
+    }
+#endif
+    return row;
+}
+
 void distribute(uint32_t index) {
     auto x = TensorAccessor(accessor, arg(36), 6144);
     for (uint32_t start = 0; start < batch; start += input_panel) {
@@ -74,7 +96,7 @@ void distribute(uint32_t index) {
             cb_reserve_back(25, 8);
             const uint32_t buf = get_write_ptr(25);
             for (uint32_t r = 0; r < 32 && row + r < end; ++r) {
-                noc_async_read_one_packet(x.get_noc_addr(row + r) + index * 384, buf + r * 384, 384);
+                noc_async_read_one_packet(x.get_noc_addr(row + r) + stripe(index, row) * 384, buf + r * 384, 384);
             }
             noc_async_read_barrier();
             cb_push_back(25, 8);
@@ -96,13 +118,14 @@ void collect(uint32_t start, uint32_t index) {
     // CB16 aliases the panel base of CB27 but its pointer is untouched
     // until the expert phase. The CB27 write pointer advances per piece.
     constexpr uint32_t lanes = 16 / NEMO_PROJECTION_PIECES;
-    const uint32_t src = get_write_ptr(16) + (start / 32 % 16) * 6 * 2048;
+    const uint32_t row = fetch_row(start, index);
+    const uint32_t src = get_write_ptr(16) + (row / 32 % 16) * 6 * 2048;
     for (uint32_t begin = 0; begin < 16; begin += lanes) {
         cb_reserve_back(27, lanes * 6);
         const uint32_t buf = get_write_ptr(27);
         for (uint32_t t = 0; t < lanes; ++t) {
             uint32_t lane = (t + index) % lanes;
-            uint32_t xy = arg(tilers + begin + lane);
+            uint32_t xy = arg(tilers + stripe(begin + lane, row));
             noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
         }
         noc_async_read_barrier();
@@ -191,7 +214,7 @@ void run() {
                 prefetch(start + 32);
             }
 #elif defined(NEMO_SHORTCUT_PANELS)
-            static_assert(role != 0 && batch <= 2048);
+            static_assert(role != 0 && (batch + input_panel - 1) / input_panel <= 16);
             if (start % input_panel == 0) {
 #ifdef NEMO_L1_PROJECTION
                 await_panel(start, 12, 16);
@@ -285,11 +308,16 @@ void run() {
                 }
             }
 #endif
+#ifdef NEMO_DIAGONALS
+            const auto output_row = fetch_row(start, index);
+#else
+            const auto output_row = start;
+#endif
             for (uint32_t c = 0; c < cols; ++c) {
                 cb_wait_front(28, blocks);
                 uint32_t tile = get_read_ptr(28);
                 for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
-                    auto dst = y.get_noc_addr(start + r) + (index * cols + c) * 2 * half;
+                    auto dst = y.get_noc_addr(output_row + r) + (index * cols + c) * 2 * half;
 #ifdef NEMO_FAST_PROMPT_PROJECTION
                     noc_async_write_one_packet(tile + r * 2 * half, dst, 2 * half);
 #else
@@ -306,8 +334,16 @@ void run() {
                 // Release each newly complete slice. A partial final tile
                 // may cross one boundary and finish a second short slice.
                 constexpr uint32_t n = route_slice::rows;
-                const uint32_t ready = start + 32 >= batch ? (batch + n - 1) / n : (start + 32) / n;
-                for (uint32_t p = start / n; p < ready; ++p) {
+#if defined(NEMO_DIAGONALS) && (NEMO_DIAGONALS & 2)
+                // Rows are emitted out of order inside a 128-row block.
+                // Never expose a partially populated routing slice.
+                const uint32_t done = (start + 32) / 128 * 128;
+                const uint32_t previous = start / 128 * 128;
+#else
+                const uint32_t done = start + 32, previous = start;
+#endif
+                const uint32_t ready = start + 32 >= batch ? (batch + n - 1) / n : done / n;
+                for (uint32_t p = previous / n; p < ready; ++p) {
                     signal(shared + shared_workers, 56, 4 + p / route_slice::slots, 1u << route_slice::shift(p));
                 }
             }

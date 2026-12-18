@@ -1,4 +1,4 @@
-Current item: Long DSA multicast completion and GPQA regression | Started 2026-12-18T11:12:18Z | Next: B1 DRAM schedule and mixed sampling | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
+Current item: Stagger gate and latent reads within a ready panel | Started 2026-12-18T11:14:55Z | Next: Mixed request replay and B1 DRAM | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1430,3 +1430,7 @@ Real 512-token fp32 route sets repeated to compare group occupancy, 28 layers at
 11:10 UTC. Board resumed cleanly at 11:09:56. CPU checks passed, 93 adapter/model/HTTP tests under the device import guard and 7 evaluation environment checks. Combined B1 schedule 7/1114119/3211271 L5 124.602/119.933/117.625, L27 123.532/118.910/116.925, L61 124.370/120.087/117.857 µs with byte equality. Estimate −188 µs/step for the combination. 1797592196 at c4e62ee1dc. New B16 pressure gate 0.12 h estimate. With 2048 KV tokens plus guards, 16 ragged prompts of 49–127 tokens and four-way packing, require real eviction, resumed requests and cold equality in both greedy and seeded cases.
 
 11:12 UTC. Current GPQA10 c4e62ee1dc. DSA long multicast early receiver release estimate 0.25 h, bound 5–10 µs/token on long scans from less coupling to late senders. Credit simulation checked 4800 randomized schedules covering 3.59M sends and 38502 departures. Probe with transport and L48 regional cutoffs.
+
+11:14 UTC. CPU route and profile reconstruction verified 1797590741, 1797591487 and 1797590650. C32768 B16 sampled 120.84 unique experts per layer. Per-stage gaps in ms GDP 2.252, DSA 1.534, MoE 4.376. C32768 B1 sampled corresponding gaps 0.797, 0.786, 1.063. At T32768 GDP/DSA/MoE FPU utilization 16.55/4.38/10.72%, gaps 1.071/1.205/2.846 s. DSA short readback control 1797592211 exact, 1.905/2.696/2.715/3.806/4.050/6.038 µs/token at prefixes 0/2027/2048/8192/16384/32384.
+
+Projection experiment estimate 0.14 h. Four pieces reduce latency to first dot product, but every first piece is also drawn from just 4 of the 16 producers. At T2048 40 consumers reading the same 49152 B at once from four sources take at least 11.38 µs, versus 2.84 from all sixteen. Rotate physical source by four per tile row and stagger consumption within each ready 128-row block. The average bandwidth floor remains 728 µs. At 1160 µs measured on the gate worker, target 50–150 µs of the difference. Test rotating latent rows only as well as every consumer. Gate readiness must wait until every permuted row has been written, and source reuse until every read has completed.
