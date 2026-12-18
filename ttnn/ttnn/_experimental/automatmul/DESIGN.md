@@ -14366,6 +14366,16 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   price takes the same floor; GCB ABBA (QB2 294141, 12 Llama cells, one-slice GCB) 0.889-0.937 of tt-metal, as before
   (290141: 0.892-0.937). The merged ranges did not move ring32_stream / ff1_r64_stream (1.0088 / 1.0020): the
   dispatch was hidden behind the previous call (§4 GCB5-R).
+- **DIRECT's reads in flight (round (b), QB2 294530 / Galaxy 294910, ABBA x 3).** wk_mcast_r2 with 8 / 2 in flight,
+  block 0 first + 4, block 0 first + 8: QB2 1.004 / 0.9995 / 0.9974 / 1.0345, Galaxy 1.0205 / 1.0131 / 1.0113 / 1.0497.
+  Every worker's further blocks in flight only queue at the banks (R x n block reads), and block 0 and the prefetcher's
+  own reads wait behind them; reading block 0 alone while the others wait behind it costs more than it saves. The plan
+  sets DIRECT's reads in flight to cover the loaded DRAM page latency at the stream's pace, ceil(L_PAGE_DRAM_US f /
+  period), bounded by 2 (double buffering: the next block lands while the current one is consumed; 1 exposes the
+  latency on every block) and 15 (the NoC's read transaction ids; pipe_in0 waits per block on its own id)
+  (in0_win; wk_mcast_r2: 2). The gather's reads in flight (gcb_in0, 2 / 4 vs 8) moved nothing beyond the
+  spread (QB2 ring32 1.007 / 1.0036 / 1.0042, Galaxy 0.9925 / 0.9938 / 0.9936, Galaxy tg_ff2 1.013 / 1.0157 at 2):
+  kept at 8.
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
@@ -14576,14 +14586,26 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 ## 4. Open questions and known gaps
 - **GCB5-R (2026-12-18, §2.74): three prefetcher_pipes cells still above tt-metal (open release items).** QB2 294141
   (tree 5729bcee1df, traced ABBA of 200 calls, tt / amm / amm / tt x 2): wk_mcast_r2 1.0057 (was 1.061), ring32_stream
-  1.0088, ff1_r64_stream 1.0020 (both stream-bound by the tensor prefetcher's DRAM senders; under the device profiler
+  1.0088, ff1_r64_stream 1.0020; Galaxy 293450 (fa3dcbe104c, a09u14): tg_ff2 1.0139 (292979: 1.015), wk_mcast_r2
+  1.0213, ring32_stream 0.992 (under tt there), tg_ff1 1.000 (ring32 / ff1_r64_stream: both stream-bound by the tensor
+  prefetcher's DRAM senders; under the device profiler
   their kernels span the same cycles as tt-metal's). Every model-shaped pipe cell is under tt-metal (o_proj 0.967, qkv
   0.997, ff1 0.994, mcast_pcn2 0.675, wk_qb 0.93 / 0.925). Ruled out: the pipe window (WIN 1 made ring32 1.016-1.023),
   dispatch (merged ranges: no change), the gather's reads in flight alone (PIPE_IN0W 2: 1.0006-1.0043, within the
   spread). wk_mcast_r2's remaining start latency: activation block 0 lands at 1.7-2.6 k cycles (16 workers read the
   same 2 tiles from 2 banks behind the prefetcher's reads); tt-metal reads it once and multicasts. Next: the gather-in0
   window A/B and DIRECT reading block 0 alone first (one QB2 + Galaxy round), then the owner-multicast of the
-  activation (GCB5-4).
+  activation (GCB5-4). tg_ff2 (Galaxy, worker senders, K-order gather, the weight ring holds the whole layer): our
+  activation gather (every core reads the 24 owners' 10 KB shards directly) runs 15-20 k cycles where tt-metal's ring
+  all-gather takes 8-9 k; tg_ff1 (same entry, 6 KB shards) is at 1.000. Candidate: the gather's NoC1 / L1-port load on
+  the ring cores against the prefetcher's writes into them: refuted by round (b) (tg_ff2 at 2 gather reads in flight
+  1.0157 vs 1.013 at 8). tg_ff2 stays unattributed. wk_mcast_r2 after round (b) (DIRECT, 2 in flight): QB2 0.9995,
+  Galaxy 1.013 (the start latency: GCB5-4).
+- **Pipe static audit (GCB5, item 40)**: every pipe program runs guard::dram::check_program_all_tables on its
+  descriptor at build; the mock sweep (scratchpad/gcb3/mock_gcb3.py, runner scratchpad/gcb5/mock_gcb5.sh) built 34
+  forms on 181f65aed92 with fabric off and with FABRIC_BIT=1 forced: 34 / 34 each, 0 failed (sandbox logs
+  /home/tcheda/bt/gcb5_mock_off.log / _on.log): gather K / ring order, mcast shards / DRAM DIRECT / peer (M 512) /
+  streamed (M 2048) / L1 interleaved, transpose_a, untilize, bias, unary epilogues, PIPE_SWAP, PIPE_PLANT.
 - **GCB5-1: the pipe producer's row links and DRAM reader are not priced** (§2.74 "Window"): several worker senders'
   writes share the senders' row links (wk_mcast_r2: the middle banks run 2-4 k cycles per block while the edge banks
   run 0.65 k); the tensor prefetcher's pusher (DRAM senders) is priced as a per-bank channel floor only.
