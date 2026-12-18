@@ -157,9 +157,9 @@ static void partial_sumsq(uint32_t cb, uint32_t n) {
         pack_tile(t, CB_SQ);
     }
     tile_regs_release();
-    cb_push_back(CB_SQ, n);
+    cb_push_back(CB_SQ, NSL);
 
-    cb_wait_front(CB_SQ, n);
+    cb_wait_front(CB_SQ, NSL);
     reconfig_full_operand<SrcOrder::Reverse>(CB_SQ, CB_ONES);
     pack_reconfig_data_format<true>(CB_PART);
     matmul_block_init(CB_SQ, CB_ONES, 0, 1, 1, 1);
