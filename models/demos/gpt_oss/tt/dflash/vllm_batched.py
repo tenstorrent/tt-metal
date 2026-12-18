@@ -109,10 +109,8 @@ DEV_LOOK = _dl.DEV_LOOK
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
 # DFLASH_KVX=1: the batch-32 model holds no dense decode expert gate / up / down (experts/weights.py DeferredDense):
 # its routed prefill reads the batch-1 model's GPTQ weights instead (the same tile values), so the KV cache gets their
-# 2.75 GB per device. DFLASH_KVX_CHECK=1: at boot, every layer's routed prefill MoE on a random 1024-row input through
-# both weight sources, bit-compared.
+# 2.75 GB per device.
 KVX = os.environ.get("DFLASH_KVX", "0") == "1"
-KVX_CHECK = os.environ.get("DFLASH_KVX_CHECK", "0") == "1"
 # prompt lookup for batch-1 rounds: when the request's tokens (prompt + output) end in a suffix seen earlier, at least
 # LOOKUP_MIN tokens long, the round verifies the 7 tokens after that earlier occurrence instead of the drafter's
 LOOKUP = os.environ.get("DFLASH_LOOKUP", "0") == "1"
@@ -1006,49 +1004,19 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
     def _kvx_retarget(self, model):
         """(DFLASH_KVX) every layer's routed prefill experts (dense TP mode) read the batch-1 model's gate|up stream and
-        the batch-1 verify's balanced down copy (prefill_routed.py retarget_b1_kwargs); with DFLASH_KVX_CHECK each
-        layer's MoE output on a random input is first bit-compared against the dense weights (loaded for the check)."""
+        the batch-1 verify's balanced down copy (prefill_routed.py retarget_b1_kwargs)."""
         from ..experts.prefill_routed import decode_stream_kinds
 
         assert self._b1 is not None, "DFLASH_KVX needs the batch-1 runner (DFLASH_B1=1): prefill reads its weights"
         m1, v1 = self._b1_model, self._b1.verify
         mesh = model.mesh_device
-        bad = 0
         for li, L in enumerate(model.layers):
             rp = L.mlp.routed_prefill
-            dw = L.mlp.experts.dense_decode_weights
             dw1 = m1.layers[li].mlp.experts.decode_weights
             kinds = decode_stream_kinds(li)
             assert rp is not None and rp.tp_dense and kinds is not None and dw1 is not None, li
             kw = rp.retarget_b1_kwargs(dw1.gate_up_stream, kinds[0], dw1.intermediate_padded, v1.down_bal[li],
                                        v1.w_split[li], v1._bal_plan)  # fmt: skip
-            if KVX_CHECK:
-                ws = [w.load() if hasattr(w, "load") else w for w in (dw.gate, dw.up, dw.down)]
-                g = torch.Generator().manual_seed(1234 + li)
-                S, H = 1024, model.hf_config.hidden_size
-                x = ttnn.from_torch(torch.randn(1, 1, S, H, generator=g), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                    device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-                idx, w = L.mlp.routed_router(x, True, 1)
-                outs = []
-                own = rp._table_kwargs
-                for k_ in (rp.dense_kwargs(*ws), kw):
-                    rp._table_kwargs = k_
-                    o = rp(x, idx, w, batch_size=1)
-                    outs.append(torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(o)]))
-                    ttnn.deallocate(o)
-                rp._table_kwargs = own
-                ttnn.deallocate(idx)
-                ttnn.deallocate(w)
-                ttnn.deallocate(x)
-                for w_, d_ in zip(ws, (dw.gate, dw.up, dw.down)):
-                    if w_ is not d_:
-                        w_.deallocate(True)
-                same = torch.equal(outs[0], outs[1])
-                bad += not same
-                logger.info(f"DFLASH_KVX_CHECK layer {li}: dense vs batch-1 weights {'IDENTICAL' if same else 'DIFFER'} "
-                            f"(max abs diff {(outs[0] - outs[1]).abs().max().item():.3g}, mean abs {outs[0].abs().mean().item():.3g}, "
-                            f"split {v1.w_split[li]}, gate|up {kinds[0]})")  # fmt: skip
             old_pages = rp._table_kwargs["weight_pages"]
             rp._table_kwargs = kw
             rp.weight_pages = kw["weight_pages"]
@@ -1056,9 +1024,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             ttnn.deallocate(old_pages)
         ttnn.synchronize_device(mesh)
         logger.info(f"gpt-oss batched DFlash: DFLASH_KVX: the batch-32 routed prefill reads the batch-1 weights "
-                    f"({len(model.layers)} layers{f', check: {bad} layers differ' if KVX_CHECK else ''})")  # fmt: skip
-        if KVX_CHECK and bad and os.environ.get("DFLASH_KVX_CHECK_STRICT", "1") == "1":
-            raise RuntimeError(f"DFLASH_KVX_CHECK: {bad} layers differ")
+                    f"({len(model.layers)} layers)")  # fmt: skip
 
     def _l1_fence_set(self, mesh):
         """(DFLASH_L1_FENCE=X) X bytes per bank of free L1 right under the resident buffers, kept apart from the free L1
@@ -2241,7 +2207,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         ):
             # (DFLASH_B1_K15 / DFLASH_B1_LOOK16) all 15 lookup tokens in one 16-row round; no device-written next inputs
             self._v16_tables(u)
-            self._probe = None
             self._b1_dev = None
             self._b1_seq += 1
             self._bstats["rounds"] += 1
@@ -2259,18 +2224,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if LOOKUP_KX and look is not None:  # (the batch-1 runner's 8-row verify: the first 7 lookup tokens)
             look = look[:K]
         if look is not None:
-            probe = None
-            if os.environ.get("DFLASH_LOOKUP_CHECK", "0") == "1":
-                # causality probe first (its K / V rows are overwritten by the real round): rows 0, 1 the same inputs,
-                # rows 2 .. 7 junk; rows 0 and 1 argmaxes must match the real round
+            if not B1_DEVIN or self._b1_dev != (u, int(anchor), int(pos)):
                 r.verify.set_positions(int(pos))
-                h, ev = r._enqueue_lookup([int(anchor), look[0]] + [1234] * (K - 1))
-                ttnn.event_synchronize(ev)
-                probe = ttnn.to_torch(ttnn.get_device_tensors(h)[0]).reshape(-1).long().tolist()
-                self._b1_dev = None
-            if probe is not None or not B1_DEVIN or self._b1_dev != (u, int(anchor), int(pos)):
-                r.verify.set_positions(int(pos))
-            self._probe = probe
             self._b1_dev = None
             self._b1_seq += 1
             self._bstats["rounds"] += 1
@@ -2377,48 +2332,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     out[u_] = p_
                     if cb is not None:
                         cb(u_, p_)
-            pa = int(os.environ.get("DFLASH_PROFILE_AT", "0"))
-            np_ = getattr(self, "_profiled", 0)
-            if pa and np_ < 2 and self._bstats["rounds"] >= pa + 4 * np_:
-                self._profiled = np_ + 1
-                ttnn.synchronize_device(self._b1.model.mesh_device)
-                t = time.perf_counter()
-                ttnn.ReadDeviceProfiler(self._b1.model.mesh_device)
-                try:
-                    data = ttnn._ttnn.profiler.get_latest_programs_perf_data()
-
-                    def ser(o, d=0):
-                        if d > 6:
-                            return repr(o)
-                        if isinstance(o, (int, float, str, bool)) or o is None:
-                            return o
-                        if isinstance(o, dict):
-                            return {str(k): ser(v, d + 1) for k, v in o.items()}
-                        if isinstance(o, (list, tuple, set)):
-                            return [ser(v, d + 1) for v in o]
-                        out = {}
-                        for k in dir(o):
-                            if k.startswith("_"):
-                                continue
-                            try:
-                                v = getattr(o, k)
-                            except Exception:
-                                continue
-                            if callable(v):
-                                continue
-                            out[k] = ser(v, d + 1)
-                        return out or repr(o)
-
-                    import json as _json
-
-                    with open(f"/opt/tt-metal/models/prof_read{np_ + 1}.json", "w") as f:
-                        _json.dump(ser(data), f)
-                except Exception as e:
-                    logger.info(f"DFLASH_PROFILE dump failed: {e!r}")
-                logger.info(
-                    f"DFLASH_PROFILE: device profiler read {np_ + 1} after {self._bstats['rounds']} rounds "
-                    f"at {time.time():.3f} ({(time.perf_counter() - t) * 1e3:.0f} ms)"
-                )
             for u, host, ev_, seq, look in pending["subs"]:
                 if cb is not None and ev_ is not None:
                     t_w = time.perf_counter()
@@ -2488,19 +2401,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 a = out[u].accepted() + 1
                 if B1_V4 and not look:
                     self._lstat.setdefault("h8d", [0] * 9)[min(a, 8)] += 1
-                pr = getattr(self, "_probe", None) if look else None
-                if pr is not None:
-                    self._probe = None
-                    st = self._lstat
-                    st["chk"] = st.get("chk", 0) + 1
-                    if pr[M] != res[M]:
-                        st["chk_row0"] = st.get("chk_row0", 0) + 1
-                    if pr[M + 1] != res[M + 1]:
-                        st["chk_row1"] = st.get("chk_row1", 0) + 1
-                    if pr[M] != res[M] and st.get("chk_row0", 0) < 6:
-                        logger.info(
-                            f"DFLASH_LOOKUP_CHECK row0 differs: probe {pr[M:M + 3]} real {res[M:M + 3]} block {res[:M]}"
-                        )
                 q_ = self._rq[u]
                 pk_ = ("l" if look else "d") + ("post" if self._post[u] else "pre")
                 pv_ = self._lstat.setdefault(pk_, [0, 0])
@@ -3761,15 +3661,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
         t0 = time.perf_counter()
         s = self._bstats
-        if os.environ.get("DFLASH_STALL", "0") == "1":
-            ps = getattr(self, "_pstep", None)
-            if ps is not None and 0.010 < t0 - ps[0] < 2.0:
-                logger.info(
-                    f"DFLASH_STALL {(t0 - ps[0]) * 1e3:.1f} ms since the previous step start; that step: "
-                    f"decode {ps[1] * 1e3:.1f} ms, propose {(self._t_last or t0) - ps[2]:.4f} s after decode start, "
-                    f"between calls {(t0 - (self._t_last or t0)) * 1e3:.1f} ms, prefills {s['prefills']}, flags {ps[3]}"
-                )
-            self._pstep = [t0, 0.0, t0, None]
         self._gap(t0)
         s["steps"] += 1
         if s["steps"] % 500 == 0:
@@ -3906,8 +3797,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 self._fresh.discard(u_)
                 self._stale = False  # (queued after the slot remap of this step)
                 self._bstats["boot_ahead"] = self._bstats.get("boot_ahead", 0) + 1
-        if getattr(self, "_pstep", None) is not None:
-            self._pstep[3] = dict(need=len(need), n=[int(valid[u]) for u in live], wh=[self._withheld[u] for u in live])
         for p in answers.values():
             p.consumed = True
         # the device sampler did not run: apply the step's sampling commands (slot remap, parameters, seeds) so a later
@@ -3925,8 +3814,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             out = VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids, hidden=None)
         self._t_last = time.perf_counter()
         s["t_decode"] += self._t_last - t0
-        if getattr(self, "_pstep", None) is not None:
-            self._pstep[1] = self._t_last - t0
         return out
 
     def _round_reject(self, sampling, row, kwargs):
@@ -4090,21 +3977,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 got = self._collect(ahead)
             self._chain_pending = ahead.get("chain")
             props = {u: got[u] for u in keep}
-            if os.environ.get("DFLASH_REMAP_CHECK", "0") == "1" and not ahead.get("b1") and not ahead.get("b2"):
-                # (diagnosis: recompute the kept rows in a fresh round; compare the target argmaxes)
-                ref_ = self._round({u: round_rows[u] for u in keep})
-                kk_ = "rchk_remap" if ahead.get("remapped") else "rchk_plain"
-                st_ = self._lstat.setdefault(
-                    kk_, [0, 0, 0]
-                )  # rows, rows whose posterior differs, rows whose drafts differ
-                for u in keep:
-                    st_[0] += 1
-                    n_ = min(len(ref_[u].posterior), len(props[u].posterior))
-                    if list(ref_[u].posterior[:n_]) != list(props[u].posterior[:n_]):
-                        st_[1] += 1
-                    if list(ref_[u].drafts) != list(props[u].drafts):
-                        st_[2] += 1
-                    self._ahead = None
             for u in keep:
                 offer[u] = min(offer[u], ahead["alloc"][u])
             rest = {u: rp for u, rp in round_rows.items() if u not in keep}
