@@ -126,6 +126,12 @@ class PrefillModel:
 
             self.emb = _le(mesh) if load_embedding else None
         self.embed_scale = math.sqrt(cfg.hidden)
+        self.io = {}  # persistent device inputs (_in)
+        self._io_last = {}
+        self._capturing, self._touched, self._recording = False, set(), None
+        self.traces = {}  # trace_key -> trace id (capture_traces)
+        self.slab_out = None
+        self._io_frozen = False
 
     # ------------------------------------------------------------------ weights
     def _cached(self, name, make, dtype, layout=ttnn.TILE_LAYOUT, shard=True):
@@ -215,63 +221,59 @@ class PrefillModel:
         )
 
     # ------------------------------------------------------------------ helpers
-    def _rep_int(self, t):
-        return ttnn.from_torch(
-            t.to(torch.int32).contiguous(),
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+    def _in(self, name, t, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT):
+        """Persistent device input `name` set to the host tensor t (replicated). Allocated on first use (in the eager
+        warmup, before any trace exists), then rewritten in place: chunks allocate no inputs, and a captured prefill
+        trace reads them at fixed addresses."""
+        if self._capturing:  # inside a trace capture: no writes; the inputs were set just before
+            self._touched.add(name)
+            return self.io[name]
+        if self._recording is not None:
+            self._recording.add(name)
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        if dtype in (ttnn.int32, ttnn.uint32):
+            t = t.to(torch.int32)
+        h = ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, mesh_mapper=rep)
+        d = self.io.get(name)
+        last = self._io_last.get(name)
+        if d is not None and last is not None and last.dtype == t.dtype and torch.equal(last, t):
+            return d  # unchanged (layers re-set the same block ids and masks within a chunk)
+        self._io_last[name] = t.clone()
+        if d is None:
+            if self._io_frozen:
+                raise RuntimeError(f"prefill input {name} first used after warmup")
+            d = self.io[name] = ttnn.to_device(h, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            ttnn.copy_host_to_device_tensor(h, d)
+        return d
 
-    def _splice_mask(self, ctx, keep_rows, nkv, blk, hd):
-        """Mask keeping rows [0, keep_rows) of a block; one per chunk and shape, freed with the chunk (a device
-        tensor that outlives the call would be allocated behind the captured decode traces)."""
-        key = (keep_rows, nkv, blk, hd)
-        if key not in ctx.masks:
-            m = torch.zeros(1, nkv, blk, hd)
-            m[:, :, :keep_rows] = 1
-            ctx.masks[key] = ttnn.from_torch(
-                m,
-                dtype=ttnn.bfloat16,
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-            )
-        return ctx.masks[key]
+    def _splice_mask(self, kind, keep_rows, nkv, blk, hd):
+        """Mask keeping rows [0, keep_rows) of a block (persistent input, one per layer kind)."""
+        m = torch.zeros(1, nkv, blk, hd)
+        m[:, :, :keep_rows] = 1
+        return self._in(f"mask_{kind}", m, ttnn.bfloat16, ttnn.TILE_LAYOUT)
 
-    def _dyn_slice(self, t, start, dim, size):
-        """t[start : start+size] along dim (other dims whole) with the offset in a device tensor: the program does not
-        depend on the offset (a static ttnn.slice hashes its start, so every new offset would compile a new program
-        after the decode traces are captured). Needs t.shape[dim] % size == 0."""
+    def _dyn_slice(self, t, name, start, dim, size, output_tensor=None):
+        """t[start : start+size] along dim (other dims whole) with the offset in a device tensor (persistent input
+        `name`): the program does not depend on the offset (a static ttnn.slice hashes its start, so every new offset
+        would compile a new program after the decode traces are captured). Needs t.shape[dim] % size == 0."""
         shp = list(t.shape)
+        ts, te = self._slice_inputs(name, shp, start, dim, size)
+        return ttnn.slice(t, ts, te, slice_dim=dim, num_devices=shp[dim] // size, output_tensor=output_tensor)
+
+    def _slice_inputs(self, name, shp, start, dim, size):
         assert shp[dim] % size == 0, (shp, dim, size)
         st = [0] * len(shp)
         st[dim] = start
         en = list(shp)
         en[dim] = start + size
-        mk = lambda v: ttnn.from_torch(  # noqa: E731
-            torch.tensor(v, dtype=torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
-        ts, te = mk(st), mk(en)
-        out = ttnn.slice(t, ts, te, slice_dim=dim, num_devices=shp[dim] // size)
-        ttnn.deallocate(ts)
-        ttnn.deallocate(te)
-        return out
+        ts = self._in(name + ".start", torch.tensor(st), ttnn.uint32)
+        te = self._in(name + f".end{size}x{shp[-1]}", torch.tensor(en), ttnn.uint32)
+        return ts, te
 
     def embed(self, ids):
         """ids: torch [S] int -> [1,1,S,H] bf16 TILE."""
-        t = ttnn.from_torch(
-            ids.reshape(1, -1).to(torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
-        )
+        t = self._in(f"ids{ids.numel()}", ids.reshape(1, -1), ttnn.uint32)
         x = ttnn.embedding(t, self.emb, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         xf = ttnn.typecast(x, ttnn.float32)
         ttnn.deallocate(x)
@@ -386,10 +388,11 @@ class PrefillModel:
         x = kv if off == 0 else ttnn.slice(kv, (0, 0, off, 0), (1, nkv, S, hd))
         if s0 > a_l:  # splice the cached rows [a_l, s0) of the block holding s0
             b = int(ctx.rows_tables[group][s0 // blk])
-            old = ttnn.typecast(self._dyn_slice(cache_t, b, 0, 1), ttnn.bfloat16)
+            old = ttnn.typecast(self._dyn_slice(cache_t, f"blk_g{group}", b, 0, 1), ttnn.bfloat16)
             n = S - off
             head = ttnn.slice(x, (0, 0, 0, 0), (1, nkv, blk, hd)) if n > blk else x
-            head = ttnn.where(self._splice_mask(ctx, s0 - a_l, nkv, blk, hd), old, head)
+            kind = "global" if group == 5 else "sliding"
+            head = ttnn.where(self._splice_mask(kind, s0 - a_l, nkv, blk, hd), old, head)
             x = head if n == blk else ttnn.concat([head, ttnn.slice(x, (0, 0, blk, 0), (1, nkv, n, hd))], dim=2)
         x = ttnn.typecast(x, cache_t.dtype)
         ttnn.experimental.paged_fill_cache(cache_t, x, ctx.fill_table[group])
@@ -404,48 +407,123 @@ class PrefillModel:
 
         ctx = C()
         ctx.cache, ctx.a, ctx.s0, ctx.rows_tables, ctx.e_valid = cache, a, s0, row_tables, e
-        ctx.masks = {}
-        ctx.rope = {k: tuple(self._dyn_slice(t, a, 2, S) for t in v) for k, v in self.rope.items()}
-        ctx.fill_table, ctx.sdpa_table = {}, {}
+        ctx.rope = {k: tuple(self._dyn_slice(t, "rope", a, 2, S) for t in v) for k, v in self.rope.items()}
+        ctx.fill_table, ctx.sdpa_table = self._table_inputs(row_tables, a, s0, e)
+        return ctx
+
+    def _table_inputs(self, row_tables, a, s0, e=0):
+        """Fill and SDPA page tables (persistent inputs) of a chunk at a whose new rows start at s0."""
+        fill_table, sdpa_table = {}, {}
         win = self.cfg.window
         for g, row in row_tables.items():
             blk = GLOBAL_BLOCK if g == 5 else SLIDING_BLOCK
-            if ctx.e_valid > 0 and (ctx.e_valid - 1) // blk >= row.numel():
+            if e > 0 and (e - 1) // blk >= row.numel():
                 raise ValueError(
-                    f"page table of group {g} has {row.numel()} entries, position {ctx.e_valid - 1} needs block index "
-                    f"{(ctx.e_valid - 1) // blk} (vLLM sliding tables use absolute block indices; see doc/PREFILL.md)"
+                    f"page table of group {g} has {row.numel()} entries, position {e - 1} needs block index "
+                    f"{(e - 1) // blk} (vLLM sliding tables use absolute block indices; see doc/PREFILL.md)"
                 )
             a_l = (s0 // blk) * blk
             wf = self.chunk // blk + 2
             ft = torch.zeros(1, wf, dtype=torch.int32)
             seg = row[a_l // blk : a_l // blk + wf]
             ft[0, : seg.numel()] = seg
-            ctx.fill_table[g] = self._rep_int(ft)
+            fill_table[g] = self._in(f"fill_g{g}", ft)
             if g == 5:
                 wg = self.max_pos // GLOBAL_BLOCK  # multiple of 8 (max_pos is a multiple of 24576)
                 st = torch.zeros(1, wg, dtype=torch.int32)
                 st[0, : min(wg, row.numel())] = row[:wg]
-                ctx.sdpa_table[g] = (self._rep_int(st), self._rep_int(torch.tensor([a])))
+                sdpa_table[g] = (self._in(f"sdpa_g{g}", st), self._in(f"sdpa_start_g{g}", torch.tensor([a])))
             else:
                 shift = max(0, a - win)  # keys below a-1023 are never attended: re-base the table
                 ws = -(-((win + self.chunk) // SLIDING_BLOCK + 2) // 8) * 8  # SDPA: table rows of 32 B multiples
                 st = torch.zeros(1, ws, dtype=torch.int32)
                 seg = row[shift // SLIDING_BLOCK : shift // SLIDING_BLOCK + ws]
                 st[0, : seg.numel()] = seg
-                ctx.sdpa_table[g] = (self._rep_int(st), self._rep_int(torch.tensor([a - shift])))
-        return ctx
+                sdpa_table[g] = (
+                    self._in(f"sdpa_g{g}", st),
+                    self._in(f"sdpa_start_g{g}", torch.tensor([a - shift])),
+                )
+        return fill_table, sdpa_table
+
+    # ------------------------------------------------------------------ traced chunks (short chunks are dispatch bound)
+    @staticmethod
+    def trace_key(S, a, s0):
+        """Op sequence of a chunk: length bucket, sliding blocks skipped before s0's block, sliding / global splice."""
+        a_s = (s0 // SLIDING_BLOCK) * SLIDING_BLOCK
+        return (S, a_s - a, s0 > a_s, s0 % GLOBAL_BLOCK != 0)
+
+    def _chunk_inputs(self, cache, ids_chunk, row_tables, a, s0, S, e, r):
+        """Every persistent input a chunk (forward_chunk + the slab slice at row r) reads, with the same names and
+        values the eager path writes; used before replaying a captured chunk."""
+        self._in(f"ids{S}", ids_chunk.reshape(1, -1), ttnn.uint32)
+        for t in self.rope.values():
+            for x in t:
+                self._slice_inputs("rope", list(x.shape), a, 2, S)
+        self._table_inputs(row_tables, a, s0, e)
+        for g in sorted(row_tables):
+            lc = next((cache.layer(i) for i in self.layers if cache.layer(i).group == g), None)
+            if lc is None:
+                continue
+            blk = lc.block_size
+            a_l = (s0 // blk) * blk
+            if s0 > a_l:
+                b = int(row_tables[g][s0 // blk])
+                self._slice_inputs(f"blk_g{g}", list(lc.k.shape), b, 0, 1)
+                _, nkv, _, hd = lc.k.shape
+                self._splice_mask("global" if g == 5 else "sliding", s0 - a_l, nkv, blk, hd)
+        self._slice_inputs("slab", [1, 1, S, self.cfg.hidden], r // 32 * 32, 2, 32)
+
+    def capture_traces(self, cache, sizes=(256, 512, 1024), offsets=(0, 64, 128, 192, 1, 65, 129, 193)):
+        """Capture one trace per (bucket, op sequence) for short chunks (after warmup compiled every program, before
+        decode traces exist). Returns the number captured."""
+        if self.slab_out is None:
+            self.slab_out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, 32, self.cfg.hidden]),
+                self.res_dt,
+                ttnn.TILE_LAYOUT,
+                self.mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+        tables = {g: torch.zeros(self.max_pos // SLIDING_BLOCK, dtype=torch.int32) for g in range(6)}
+        for S in sizes:
+            if S > self.bucket(self.chunk):
+                continue
+            for d in offsets:
+                key = self.trace_key(S, 0, d)
+                if d >= S or key in self.traces:
+                    continue
+                ids = torch.zeros(S, dtype=torch.int64)
+                # eager run first: sets every input (and checks nothing new compiles), recording their names
+                self._recording = set()
+                x = self.forward_chunk(ids, cache, tables, 0, d, e=S)
+                self._dyn_slice(x, "slab", S - 32, 2, 32, output_tensor=self.slab_out)
+                ttnn.deallocate(x)
+                eager_names, self._recording = self._recording, None
+                ttnn.synchronize_device(self.mesh)
+                self._capturing, self._touched = True, set()
+                tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                x = self.forward_chunk(ids, cache, tables, 0, d, e=S)
+                self._dyn_slice(x, "slab", S - 32, 2, 32, output_tensor=self.slab_out)
+                ttnn.deallocate(x)
+                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                self._capturing = False
+                ttnn.synchronize_device(self.mesh)
+                # the replay path must write exactly the inputs the chunk reads
+                self._recording = set()
+                self._chunk_inputs(cache, ids, tables, 0, d, S, S, S - 1)
+                rep_names, self._recording = self._recording, None
+                if rep_names != self._touched or eager_names != self._touched:
+                    raise RuntimeError(
+                        f"trace {key}: replay inputs {sorted(rep_names ^ self._touched)} / eager "
+                        f"{sorted(eager_names ^ self._touched)} differ from the captured chunk's"
+                    )
+                self.traces[key] = tid
+        return len(self.traces)
 
     def _free_ctx(self, ctx):
         for v in ctx.rope.values():
             for t in v:
                 ttnn.deallocate(t)
-        for t in ctx.fill_table.values():
-            ttnn.deallocate(t)
-        for t, st in ctx.sdpa_table.values():
-            ttnn.deallocate(t)
-            ttnn.deallocate(st)
-        for t in ctx.masks.values():
-            ttnn.deallocate(t)
 
     def forward_chunk(self, ids_chunk, cache, row_tables, a, s0, x=None, layers=None, e=0):
         """Run layers on one chunk. ids_chunk: torch [S] (S a bucket). Returns x after the last layer [1,1,S,H]."""
@@ -485,10 +563,19 @@ class PrefillModel:
         for a, s0, e, S in self.plan_row(start, end):
             chunk_ids = torch.zeros(S, dtype=torch.int64)
             chunk_ids[: e - a] = torch.as_tensor(ids[a:e])
+            tid = self.traces.get(self.trace_key(S, a, s0))
+            if tid is not None:
+                r = (e - 1 - a) if e == end else (S - 1)
+                self._chunk_inputs(cache, chunk_ids, row_tables, a, s0, S, e, r)
+                ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
+                if e == end:
+                    h = ttnn.to_torch(ttnn.get_device_tensors(self.slab_out)[0]).reshape(32, -1)
+                    last = (h.to(torch.bfloat16), r % 32)  # host rows (slab_out is rewritten by the next replay)
+                continue
             x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0, e=e)
             if e == end:
                 r = e - 1 - a
-                last = (self._bf(self._dyn_slice(x, r // 32 * 32, 2, 32)), r % 32)  # [1,1,32,H], row in it
+                last = (self._bf(self._dyn_slice(x, "slab", r // 32 * 32, 2, 32)), r % 32)  # [1,1,32,H], row
             ttnn.deallocate(x)
         return last
 
@@ -508,7 +595,7 @@ class PrefillModel:
                     continue
                 ids = torch.zeros(S, dtype=torch.int64)
                 x = self.forward_chunk(ids, cache, tables, 0, d, e=S)
-                slab = self._bf(self._dyn_slice(x, S - 32, 2, 32))
+                slab = self._bf(self._dyn_slice(x, "slab", S - 32, 2, 32))
                 ttnn.deallocate(x)
                 ttnn.deallocate(slab)
                 n += 1
@@ -534,9 +621,13 @@ class PrefillModel:
         if host:
             rows = []
             for slab, r in outs:
+                if isinstance(slab, torch.Tensor):  # traced chunk: already on the host
+                    rows.append(slab.float()[r])
+                    continue
                 rows.append(ttnn.to_torch(ttnn.get_device_tensors(slab)[0]).float().reshape(32, -1)[r])
                 ttnn.deallocate(slab)
             return torch.stack(rows)
+        assert not self.traces, "device output (host=False) is the eager test path"
         outs = [ttnn.slice(slab, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden)) for slab, r in outs]
         bpad = max(32, math.ceil(B / 32) * 32)
         out = ttnn.concat(outs, dim=2) if B > 1 else outs[0]

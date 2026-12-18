@@ -101,6 +101,7 @@ class Gemma4ForCausalLM:
         )
         obj._compiled = set()
         obj._prefill_warm = False
+        obj._prefill_traced = False
         obj._l1_owner = obj.buckets[0]
         obj.base_seed = [None] * max(BUCKETS)
         obj.steps = 0
@@ -268,17 +269,25 @@ class Gemma4ForCausalLM:
         return tid
 
     def warmup_model_prefill(self, kv_cache=None, enable_trace=True, can_sample_on_device=True, **kwargs):
-        """Prefill is not traced; this compiles every prefill program the served path can use (PrefillModel.warmup)
-        once, before any decode trace exists: a program compiled later would allocate its binaries behind the
-        captured traces (the plugin's warmup contract; TT_METAL_TRACE_ALLOC_TRACKING checks it)."""
-        if self._prefill_warm:
-            return
+        """Eager pass (any enable_trace): compiles every prefill program the served path can use
+        (PrefillModel.warmup), before any decode trace exists: a program compiled later would allocate its binaries
+        behind the captured traces (the plugin's warmup contract; TT_METAL_TRACE_ALLOC_TRACKING checks it).
+        enable_trace=True then captures the short-chunk prefill traces (PrefillModel.capture_traces; GEMMA4_PREFILL_TRACE
+        =0 turns them off). Both run once and before decode capture."""
         if self.traces:
-            raise RuntimeError("prefill warmup after decode capture")
-        t0 = time.time()
-        n = self.pre.warmup(self.cache)
-        self._prefill_warm = True
-        _log(f"prefill warmup: {n} chunks in {time.time()-t0:.0f}s")
+            if not self._prefill_warm or (enable_trace and not self._prefill_traced):
+                raise RuntimeError("prefill warmup after decode capture")
+            return
+        if not self._prefill_warm:
+            t0 = time.time()
+            n = self.pre.warmup(self.cache)
+            self._prefill_warm = True
+            _log(f"prefill warmup: {n} chunks in {time.time()-t0:.0f}s")
+        if enable_trace and not self._prefill_traced and os.environ.get("GEMMA4_PREFILL_TRACE", "1") == "1":
+            t0 = time.time()
+            n = self.pre.capture_traces(self.cache)
+            _log(f"prefill traces: {n} captured in {time.time()-t0:.0f}s")
+        self._prefill_traced = self._prefill_traced or enable_trace
 
     def warmup_model_decode(
         self,
@@ -297,6 +306,7 @@ class Gemma4ForCausalLM:
                 self._compile(B)
                 self._compiled.add(B)
         if enable_trace:
+            self.pre._io_frozen = True  # every prefill input exists now; a new one would land behind the traces
             for B in self.buckets:
                 self._trace(B)
         _log(f"decode warmup (trace={enable_trace}) for buckets {self.buckets} in {time.time()-t0:.0f}s")
