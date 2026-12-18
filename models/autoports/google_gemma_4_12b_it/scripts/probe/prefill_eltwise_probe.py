@@ -72,9 +72,19 @@ for M in [int(m) for m in os.environ.get("MS", "128,512,4096").split(",")]:
     act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, s)]
     res["add*s fused"], x4f = timeit(lambda: ttnn.add(x, o2, dtype=ttnn.float32, memory_config=D, activations=act))
     d_fused = maxd(x4, x4f)
-    # candidate: norm of fp32 straight into a bf16-input consumer: norm(x) -> typecast vs typecast(x) first
+    # candidate: gamma as a TILE tensor [1, 1, 32, H] (row 0 = gamma) instead of ROW_MAJOR sticks
+    wt_host = ttnn.to_torch(w).float().reshape(1, 1, 1, H)
+    w_tile = tt(torch.cat([wt_host, torch.zeros(1, 1, 31, H)], 2), ttnn.bfloat16)
+    w_tile1 = ttnn.from_torch(wt_host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=D)
+    for _ in range(2):  # second round: steady state
+        res["norm bf16 +w (RM)"], o2 = timeit(lambda: norm(o, w))
+        res["norm bf16 +w (TILE)"], o2t = timeit(lambda: norm(o, w_tile1))
+    d_gamma = maxd(o2, o2t)
+    res["norm fp32 again"], _ = timeit(lambda: norm(x))
     print(
-        f"M={M}: " + " | ".join(f"{k} {v:.1f}us" for k, v in res.items()) + f" | add*s fused max|d| {d_fused}",
+        f"M={M}: "
+        + " | ".join(f"{k} {v:.1f}us" for k, v in res.items())
+        + f" | add*s fused max|d| {d_fused} | TILE gamma max|d| {d_gamma}",
         flush=True,
     )
 ttnn.close_device(dev)

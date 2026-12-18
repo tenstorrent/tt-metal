@@ -250,6 +250,8 @@ class Gemma4Prefill:
                 None if L is None else {k: self._vec(L[k]) for k in ("q_norm", "k_norm", "post_attn", "post_ff")}
             )
         self.n_layers = len(self.w.layers)
+        # residual add and layer scalar in one op (fp32 residual only; off until it passes test_prefill/test_generator)
+        self.fuse_scale = os.environ.get("GEMMA4_PREFILL_FUSE_SCALE", "0") == "1" and self.res_dtype == ttnn.float32
         self._views = {}
         self.timer = None  # optional callable(name) for per-op timing (tests)
         # traced one-row passes (tt/prefill_trace.py); off by default until it passes test_prefill and test_generator
@@ -651,11 +653,19 @@ class Gemma4Prefill:
         self._t("down_mm")
         d2 = self._norm(d, V["post_ff"])
         ttnn.deallocate(d)
-        x3 = ttnn.add(x2, d2, dtype=self.res_dtype, memory_config=DRAM)
-        ttnn.deallocate(d2)
-        ttnn.deallocate(x2)
-        x4 = ttnn.multiply(x3, float(L["scalar"]), memory_config=DRAM)
-        ttnn.deallocate(x3)
+        if self.fuse_scale:
+            # (x2 + d2) * layer scalar as one op: the scalar is the add's packer-side SFPU multiply, bit-identical to
+            # the separate multiply (scripts/probe/prefill_eltwise_probe.py)
+            act = [ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, float(L["scalar"]))]
+            x4 = ttnn.add(x2, d2, dtype=self.res_dtype, memory_config=DRAM, activations=act)
+            ttnn.deallocate(d2)
+            ttnn.deallocate(x2)
+        else:
+            x3 = ttnn.add(x2, d2, dtype=self.res_dtype, memory_config=DRAM)
+            ttnn.deallocate(d2)
+            ttnn.deallocate(x2)
+            x4 = ttnn.multiply(x3, float(L["scalar"]), memory_config=DRAM)
+            ttnn.deallocate(x3)
         self._t("norm_out_res")
         return x4
 
