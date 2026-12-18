@@ -3,6 +3,7 @@
 """Optional hybrid adapter. Requires six page tables in both prompt and decode plans."""
 
 import os
+from pathlib import Path
 
 from .generator_vllm import Inkling2ForCausalLM as UniformAdapter
 from .hybrid_layout import BLOCK, VISIT_COUNT, WINDOW, allocation, group_tables, refresh_pages, specifications
@@ -43,7 +44,7 @@ class Inkling2ForCausalLM(UniformAdapter):
         if counter_file:
             from ..serving.counters import Counts
 
-            self.counts = Counts(counter_file)
+            self.counts = Counts(Path(counter_file))
         return self.cache
 
     def prefill_forward(self, *, tokens, page_table, page_tables_per_layer, **kwargs):

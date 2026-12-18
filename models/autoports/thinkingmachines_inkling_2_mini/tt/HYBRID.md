@@ -59,3 +59,7 @@ The standalone target is `models.autoports.thinkingmachines_inkling_2_mini.tt.hy
 - Plan.update_pages(table) copies just the tables, using the same padding as Plan.update. The hybrid subclass of AsyncDecode invokes it only after reordering active rows and validating their advanced positions. Resident steps avoid assembling the tables.
 
 The adapter and CPU checks took 0.035 h of the first experiment estimate. All eight `tests.test_hybrid` cases passed, including a page-only refresh with reversed slots, stale IDs, null live pages, unaligned long prefill and the final absolute page. The fixture uses mock device calls. The CPU planner check now calls the adapter's spec and allocation functions directly. Hardware validation remains outstanding.
+
+A CPU check using the pinned InklingTextConfig and checkpoint data confirmed sliding_window=1024 via sliding_window_size. The expanded scheduling overlay must also expand local_layer_ids. Reusing the checkpoint's 20 physical indices at 48 visits produced only 20 hybrid_sliding entries. Using the visit list produced the intended 40. The adapter's hook obtains its 48 specifications independently from the visit list.
+
+The dual-layout comparison and replay fixture took about 0.05 h of the 0.13 h estimate. The fixture rotates expired IDs among local groups and retains all global IDs. The offline CPU cases cover page uniqueness within every live range, forks with shared prior pages and independent suffixes, and correct construction and reading of the optional sampling count file.

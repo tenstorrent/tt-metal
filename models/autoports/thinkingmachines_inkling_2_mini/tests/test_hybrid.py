@@ -3,12 +3,15 @@
 """CPU-only coverage of the optional hybrid adapter."""
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from ..serving.counters import read_counts
 from ..tt import hybrid
 from ..tt.generator_vllm import VOCAB
 from ..tt.hybrid_layout import allocation, check_pages, group_tables, refresh_pages
@@ -149,6 +152,29 @@ class Adapter(unittest.TestCase):
         self.assertTrue(torch.equal(async_decode.decode.call_args.kwargs["page_table"], data[:1]))
         adapter.decode_forward(reload_inputs=False, **inputs)
         self.assertIsNone(async_decode.decode.call_args.kwargs["page_table"])
+
+    def test_counters(self):
+        with tempfile.TemporaryDirectory() as root:
+            counter_file = Path(root) / "counts"
+            adapter = hybrid.Inkling2ForCausalLM(Mock())
+            with (
+                patch.object(hybrid, "_async_decode") as factory,
+                patch.dict(os.environ, {"INKLING_SAMPLING_COUNTS": str(counter_file)}),
+            ):
+                cache = adapter.allocate_kv_cache_per_layer(specs(390))
+            factory.return_value.steps = {"host": 1, "full": 2, "filtered": 3}
+            data = tables()
+            try:
+                adapter.decode_forward(
+                    tokens=torch.tensor([[2]], dtype=torch.int32),
+                    start_pos=[0],
+                    kv_cache=cache,
+                    page_table=data[:, 0],
+                    page_tables_per_layer=layers(data),
+                )
+                self.assertEqual(read_counts(counter_file), {"host": 1, "full": 2, "filtered": 3, "prefill_tokens": 0})
+            finally:
+                adapter.release_persistent_capture()
 
     def test_disabled_manager(self):
         config = SimpleNamespace(
