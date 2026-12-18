@@ -357,6 +357,7 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     kw.rem = a.rem;
     kw.amm_only = true;
     kw.one_chunk = a.one_chunk;  // GCL3
+    kw.tr = a.tr;                // GCL6: transposed candidates (FusedAG)
     kw.ochunk = epi.ochunk;      // GCL4 (C8): output chunks (the fused AG's chunk writes)
     // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
@@ -707,6 +708,9 @@ AgPrice price_ag(
     a.ibws = ibws;
     a.grid = mm_grid(ring);
     a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
+    // GCL6 (DESIGN.md 2.77): the fused AG's 2D plan in either orientation (build_fused_ag places the in0 senders / gate
+    // cores in column 0 or row 0); debug hook CCL_TR=0: untransposed only (A / B)
+    a.tr = debug::get_or("CCL_TR", "1") != "0";
     const auto p_best = plan_2d(w, epi, S, a);
     // GCL3 (DESIGN.md 2.55): the matmul-cheapest plan may chunk M (or N); a later chunk's program starts only when the
     // first program (which carries the gather workers) ends, i.e. after the whole gather, so a gather-bound call pays

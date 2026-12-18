@@ -325,7 +325,9 @@ Prog2D program_2d(
     k.read_ahead = c.read_ahead;
     k.cb_budget = budget.value_or(c.budget);
     k.in0_amm = true;
-    k.tr = false;
+    // GCL6 (DESIGN.md 2.77): the plan's orientation (only FusedAG's plans are transposed: Plan2DArgs::tr); transposed,
+    // the in0 senders are row 0 (block (x, y) on core (y, x)), the in1 senders column 0, on swapped NoCs (mm2d)
+    k.tr = c.tr;
     k.nob = 1;
     k.nobw = 1;
     CallIo io;
@@ -357,6 +359,12 @@ Prog2D program_2d(
                             b == "tt_mm2d_in1_receiver_writer.cpp";
             if (b == "mm2d_in0_sender.cpp") {
                 kd_.defines.emplace_back("AMM_RD1", "1");  // its DRAM tiles <= 1 KiB per command on NoC1 (amm_rd1.h)
+            }
+            // GCL6: a transposed plan's in1 sender reads the weight on NoC1 (mm2d n_in1s): split under the fabric bit as
+            // every NoC1 DRAM read of a collective (AGENT_RULES response-VC lock; cost2d In1Pre prices it so under
+            // plan_2d's FabricScope); untransposed it reads on NoC0 and stays as it was
+            if (c.tr && b == "mm2d_in1_sender_writer.cpp") {
+                kd_.defines.emplace_back("AMM_RD1", "1");
             }
             if (wr && std::any_of(kd_.defines.begin(), kd_.defines.end(),
                                   [](const auto& d) { return d.first == "AMM_OUT_POSTED"; })) {
@@ -718,13 +726,18 @@ std::vector<CclLaunch> build_fused_ag(
                          {"XAG_SEM_BASE", std::to_string(GATE_BASE)},
                          {"XAG_ILV", std::to_string(ilv)},
                          {"XAG_KBW", std::to_string(kbw)}});
+        // the in0 senders, one per M block: column 0 (core (0, y)), or row 0 of a transposed plan (core (y, 0); GCL6,
+        // DESIGN.md 2.77). Each is a gate core of the gather (its gate semaphores; the workers' increments by NoC xy)
         const uint32_t nby = pp.p.nby;
+        const bool tr = c.cfg.tr;
+        auto snd = [&](uint32_t y) { return tr ? Core{y, 0} : Core{0, y}; };
         auto slots = pp.slots;
         for (uint32_t y = 0; y < nby; ++y) {
-            rt_at(k0, 0, y)[7] = io.x;
-            slots.push_back(IoSlot{0, {0, y}, 7, 0, 0});
+            const Core s0 = snd(y);
+            rt_at(k0, s0.first, s0.second)[7] = io.x;
+            slots.push_back(IoSlot{0, s0, 7, 0, 0});
         }
-        const auto crs = rect(0, 0, 0, nby - 1);
+        const auto crs = tr ? rect(0, 0, nby - 1, 0) : rect(0, 0, 0, nby - 1);
         auto sems_ = prog.semaphores;
         for (uint32_t g = 0; g < 4 * L; ++g) {
             sems_.push_back(sem(GATE_BASE + g, crs));
@@ -733,7 +746,7 @@ std::vector<CclLaunch> build_fused_ag(
         if (i == 0) {
             std::vector<std::pair<uint32_t, uint32_t>> vxy;
             for (uint32_t y = 0; y < nby; ++y) {
-                vxy.push_back(env.xy({0, y}));
+                vxy.push_back(env.xy(snd(y)));
             }
             Spec spec(S / 32, Ktl, L, 8, 12, 2, plan.cores, vxy, std::nullopt, WORKER_SEM_BASE, kbw, ilv,
                       plan.row_chunks);

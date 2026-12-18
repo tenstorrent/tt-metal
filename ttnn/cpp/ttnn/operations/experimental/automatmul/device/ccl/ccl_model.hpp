@@ -207,6 +207,9 @@ struct Plan2DArgs {
     uint32_t m_mult = 1;
     bool out_l1 = false;  // GCL2: an L1 interleaved output (the 2D writers' L1 pages)
     bool one_chunk = false;  // GCL3: the one-chunk plan only (CandKw::one_chunk)
+    // GCL6 (DESIGN.md 2.77): transposed candidates too (CandKw::tr; FusedAG only: build_fused_ag puts the in0 senders
+    // and the gather's gate cores in row 0 of a transposed grid)
+    bool tr = false;
 };
 std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a);
 // _mm2d._cfg_out's rounded terms of a chunk (what the RS prices read)
