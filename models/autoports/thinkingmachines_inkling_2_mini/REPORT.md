@@ -1,4 +1,4 @@
-Current item: B1 distributed block attention and cross-pass gates | started 2026-12-18 16:27:17 UTC | next: stage sweep and fp32 accuracy | latest B1 32768 DRAM utilization: unmeasured
+Current item: wide prompt residual and projection fusion | started 2026-12-18 16:32:53 UTC | next: B1 stage sweep and fp32 accuracy | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -136,3 +136,7 @@ The first API test at 31fee0bef95 started 16:21:45 UTC with 16 concurrent reques
 Estimate 0.25 h to first result. The serial 2304-channel reduction and two controller passes cost about 190 µs per controlled branch at B1. Partition each branch among 24 workers with 96 channels apiece. Exchange partial dot products and squared norms, run the low-rank projection on eight workers, distribute its 64 outputs and merge on the 24 owners. Target 30–60 µs per controlled branch, or roughly 6–8 ms saved across 48 controlled branches per step plus savings in the earlier passes. Controller weights require 2.304 µs per branch at full chip read bandwidth.
 
 Extend the same reduction tree to 16 rows for exact batch invariance (0.04 h estimate, 0.04 h actual for the implementation). Cost bound for attention multicast is 8 µs/visit from the attention probe, or 0.384 ms per decode step. The two benchmark switches select these paths independently. The vLLM adapter still uses its initial kernels. Standalone and integrated pack-RISC compiles show no whole-vector register spills.
+
+### Wide prompt programs
+
+Initial implementation estimate 0.45 h. At 128 and 2048 tokens the useful QKV MAC floors are 8.3 and 133.5 µs/visit at 1350 MHz HiFi4. Output projection needs 3.0 and 47.7 µs. The initial fused 16-row program would take 8 and 128 invocations, respectively. Use 96 workers in four disjoint 24-worker groups. Each group owns 32 tokens of one branch, reuses the decoder's 16-row fixed reduction tree twice, multicasts normalized stripes, tilizes, then multiplies by three resident 32-channel weight columns per worker. Streaming normalized activations independently to all column owners would read ~660 MB/chip at 2048 rows even with one shared input, costing at least 1.29 ms. The same grouping can produce the router input for grouped expert prefill. Check against the exact supplied rows and repeated tile groups. The 96-worker attention, two-row fabric exchange and grouped experts require different core layouts and L1 lifetimes. Size these programs and measure boundaries before further fusion.

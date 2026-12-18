@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Wide residual attention, message gates and input projection for causal prompt chunks."""
+
+import ttnn
+
+from ..layer import buffer, kernel
+from ..rectangles import cover
+from ..roofline import VISITS
+from ..stripe.program import buffers
+
+
+def front(mesh, visit, w, states, prior, out, *, mlp):
+    index = VISITS[visit]
+    controlled = 18 <= visit < 42
+    groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
+    rows = out.shape[0]
+    assert len(prior) == 2 * int(controlled) and 1 <= len(states) <= 5
+    assert 32 <= rows <= 2048 and rows % 32 == 0
+    assert all(x.shape[0] == rows and x.shape[1] == 2304 for x in (*states, *prior))
+    assert out.shape[1] == (2304 if mlp else 2240)
+    qkv = w["qkv"]
+    ctrl = w["controllers"]
+    params = w["message" if controlled else "post" if mlp else "front"]
+    participants = min(4, rows // 32 * groups)
+    coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(participants * 24)]
+    stop = (len(coords) // 11) * 11
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[stop - 1]), ttnn.CoreRange(coords[stop], coords[-1])])
+    xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
+    compute = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    compute.enable_trisc2_rvv = True
+    a, b, cargs = [], [], []
+    inputs = [*states, *prior, *([states[-1]] * (7 - len(states) - len(prior))), params, out]
+    for i, c in enumerate(coords):
+        group = i // 24
+        members = xy[group * 24 : (group + 1) * 24]
+        rects = cover(members)
+        args = [i % 24, group, rows // 32, len(states), int(controlled), int(mlp), groups, participants]
+        a.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address()]))
+        b.append(
+            (
+                c,
+                [
+                    *args,
+                    *[t.buffer_address() for t in inputs],
+                    *[x | (y << 8) for x, y in members],
+                    len(rects),
+                    *[int.from_bytes(bytes(r), "little") for r in rects],
+                ],
+            )
+        )
+        cargs.append((c, args))
+    desc = ttnn.ProgramDescriptor(
+        kernels=[
+            kernel("../wide/reader.cpp", cores, [qkv], ttnn.ReaderConfigDescriptor(), a),
+            kernel("../wide/writer.cpp", cores, [states[0], out], ttnn.WriterConfigDescriptor(), b),
+            kernel("../wide/compute.cpp", cores, [], compute, cargs),
+        ],
+        cbs=[
+            buffer(cores, 0, ttnn.bfloat16, 72),
+            buffer(cores, 1, ttnn.bfloat16, 216),
+            buffer(cores, 2, ttnn.bfloat16, 72),
+            *buffers(cores),
+            buffer(cores, 16, ttnn.float32, 1),
+            buffer(cores, 17, ttnn.float32, 3),
+        ],
+        semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(8)],
+    )
+    ttnn.generic_op([qkv, ctrl, *inputs], desc)
+    return out
