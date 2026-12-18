@@ -156,6 +156,8 @@ def main():
                 print(
                     f"  diag chip{c} lstsq coeffs (shared, routed...) {[round(v, 4) for v in sol.tolist()]} rel resid {res:.3f}"
                 )
+                srt = sorted(ids[0, 0].tolist())
+                print(f"     ids {ids[0, 0].tolist()} -> item {[1 + srt.index(e) for e in ids[0, 0].tolist()]}")
                 print(
                     f"     expected: shared gate {sgt[0, 0]:.4f}, routed weights {[round(v, 4) for v in w_.tolist()]}"
                 )
