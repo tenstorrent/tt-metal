@@ -56,6 +56,11 @@ inline void gdp_bcast_first() {
 }  // namespace ckernel::sfpu
 #endif
 
+// stages and frequent helpers out of line: the role kernel's binaries must fit the kernel-config ring twice (two
+// back-to-back programs; 69 KB), inlining them cost ~1.5x the code for no measurable speed
+#ifndef GDP_STAGE
+#define GDP_STAGE __attribute__((noinline))
+#endif
 namespace gdp {
 
 constexpr uint32_t F_EPS_L2 = 0x358637BD;    // 1e-6
@@ -121,13 +126,13 @@ ALWI void bcast_first(uint32_t d) {
     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdp_bcast_first, d, VectorMode::None));
 }
 
-ALWI void cp(uint32_t cb, uint32_t tile, uint32_t dst) {
+GDP_STAGE void cp(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
     copy_init(cb);
     copy_tile(cb, tile, dst);
 }
 
-ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
+GDP_STAGE void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
     matmul_init(in0, in1, transpose);
 }
@@ -153,7 +158,7 @@ ALWI void wait_constants() {
 // Conv + SiLU -> cb_n (the item tile; q / k rows are not normalized here: their l2 norms come from the diagonal of
 // the Gram matrix in recurrence_read); row extraction -> cb_v (v rows), cb_k4 (raw k0, k1, k2, q rows).
 // k: the item's position among the items whose state update is still pending (their n stays in cb_n).
-ALWI void dense_stage(uint32_t k = 0) {
+GDP_STAGE void dense_stage(uint32_t k = 0) {
     {
         DeviceZoneScopedN("gdp-in");
         cb_wait_front(cb_h, 3);
@@ -219,7 +224,7 @@ ALWI void dense_stage(uint32_t k = 0) {
 }
 
 // K3_kt = n^T @ EselT_kt (columns k0, k1, k2 of chunk kt): only the state update needs it (G = K4 K4^T)
-ALWI void k3_stage() {
+GDP_STAGE void k3_stage() {
     {
         cb_wait_front(cb_n, 1);
         begin();
@@ -254,7 +259,7 @@ ALWI void k3_stage() {
 
 // g, Bc, -Bc*g, Br -> cb_gb (SFPU fp32). The gate tiles carry data in face 0 only (zeros elsewhere): the
 // transcendentals run on face 0, then g (all of face 0 equal) is broadcast over its tile for the state update.
-ALWI void gate_stage() {
+GDP_STAGE void gate_stage() {
     cb_wait_front(cb_gt, 3);
     cb_wait_front(cb_hf, 2);
     begin();
@@ -297,7 +302,7 @@ ALWI void gate_stage() {
 // k0, k1, k2, q, times 128^-0.5 for q): |k_i|^2 = Graw_ii, G = diag(rk) Graw diag(rk), and R = diag(rk) Rraw enters
 // U4 only through M2 R = (M2 diag(rk)) Rraw. k: as in dense_stage (cb_s, cb_gb and cb_t1 hold the pending items'
 // pages in front of this item's).
-ALWI void recurrence_read(uint32_t k = 0) {
+GDP_STAGE void recurrence_read(uint32_t k = 0) {
     const uint32_t sb = k * state_tiles, gb = k * 4;
     cb_wait_front(cb_k4, 4);
     cb_wait_front(cb_s, sb + state_tiles);
@@ -449,7 +454,7 @@ ALWI void recurrence_read(uint32_t k = 0) {
 
 // p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles). U4 stays in cb_uc for the state update
 // (k: pending items in front). (silu(z) as a separate pass ahead of the item tile cost ~0.8 us and saved 0.25 here.)
-ALWI void output_stage(uint32_t k = 0) {
+GDP_STAGE void output_stage(uint32_t k = 0) {
     cb_wait_front(cb_uc, 2 * k + 2);
     cb_wait_front(cb_z, 2);
     begin();
@@ -517,7 +522,7 @@ ALWI void output_stage(uint32_t k = 0) {
 }
 
 // S^T <- g S^T + K3 @ U  -> cb_sn, with K3 = K3raw diag(rk): K3 U = K3raw (diag(rk) U) (rows 0..2: rk = the k norms)
-ALWI void state_update() {
+GDP_STAGE void state_update() {
     cb_wait_front(cb_uc, 2);
     cb_wait_front(cb_t1, 2);
     cb_wait_front(cb_u, 2);

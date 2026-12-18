@@ -11,6 +11,9 @@
 //                  users[gdp_items]
 // BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
 // TRISC: none.
+#if defined(COMPILE_FOR_TRISC)
+#pragma GCC optimize("Os")  // binary size: two back-to-back programs must fit the 69 KB kernel-config ring
+#endif
 #include "../../fused/kernels/fused_common.hpp"
 #if defined(COMPILE_FOR_TRISC)
 #include "gdp_compute.h"
