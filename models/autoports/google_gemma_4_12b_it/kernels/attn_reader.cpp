@@ -86,6 +86,13 @@ void kernel_main() {
         }
         cb_push_back(CB_HSC, 1);
     }
+    if (dbg) {
+        uint32_t nchk = 0;
+        for (uint32_t i = 0; i < np; ++i) {
+            nchk += pcs[i].k1 - pcs[i].k0;
+        }
+        reinterpret_cast<volatile uint32_t*>(dbg)[27] = nchk;
+    }
     if (np == 0) {
         stamp(dbg, DBG_R_END);
         return;

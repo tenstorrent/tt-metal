@@ -229,6 +229,34 @@ class Harness:
             lines.append(f"{k}: " + " ".join(f"{x:.1f}" for x in r.tolist()))
         return lines
 
+    def grid(self, cd, sent):
+        """Per chunk core: reader end / partials done (us after sent) and chunk count, laid out x by y."""
+        cells = {}
+        for i, c in enumerate(self.st.cores):
+            v = []
+            for w in (10, 4):
+                if cd[i, w] == 0:
+                    v.append(None)
+                    continue
+                r = (int(cd[i, w]) - sent) & 0xFFFFFFFF
+                r = r - 2**32 if r > 2**31 else r
+                v.append(r / AICLK_MHZ)
+            cells[(c.x, c.y)] = (v, int(cd[i, 27]))
+        xs = sorted({x for x, _ in cells})
+        ys = sorted({y for _, y in cells})
+        f = lambda v: "   -" if v is None else f"{v:4.0f}"
+        lines = ["grid: reader end/partials done us, chunks; columns x=" + ",".join(map(str, xs))]
+        for y in ys:
+            row = []
+            for x in xs:
+                if (x, y) in cells:
+                    (re, pd), n = cells[(x, y)]
+                    row.append(f"{f(re)}/{f(pd)}:{n:2d}")
+                else:
+                    row.append(" " * 13)
+            lines.append(f"y={y}: " + " ".join(row))
+        return lines
+
     def phases(self, cd, sent):
         """Per-phase latest timestamps relative to `sent` (us)."""
         rel = lambda w: ((cd[:, w] - sent) & 0xFFFFFFFF).float()
@@ -391,6 +419,9 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     if os.environ.get("ATTN_DETAIL"):
         for line in H.phase_detail(cd, sent):
             log("  ", line)
+    if os.environ.get("ATTN_GRID"):
+        for line in H.grid(cd, sent):
+            log("  ", line)
     if os.environ.get("ATTN_DUMP"):
         dump(H, full, raw, qf, new_k, new_v, sorted(hist_k))
     kv_bytes = sum((pos[b] + 1 - (0 if full else max(0, pos[b] - 1023))) for b in hist_k) * G * hd * 2 * 1088 / 1024
@@ -429,16 +460,48 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     Kn = ttnn.to_torch(kc).float()
     Vn = ttnn.to_torch(vc).float()
     ek = ev = 0.0
+    wk, wv, rk, rv = [], [], [], []
     for b in rows:
         p = pos[b]
         blk = pt[b, p // bs].long()
         ek = max(ek, ((Kn[blk, :, p % bs] - new_k[b]).abs().max() / new_k[b].abs().max()).item())
         ev = max(ev, ((Vn[blk, :, p % bs] - new_v[b]).abs().max() / new_v[b].abs().max()).item())
+        wk.append(Kn[blk, :, p % bs].reshape(-1))
+        wv.append(Vn[blk, :, p % bs].reshape(-1))
+        rk.append(new_k[b].reshape(-1))
+        rv.append(new_v[b].reshape(-1))
         # the rest of the tile row's block must be unchanged
         other = torch.ones(bs, dtype=torch.bool)
         other[p % bs] = False
         assert torch.equal(Kn[blk][:, other], Kq[blk][:, other]), "cache rows other than pos changed"
     res.update(kv_write_relerr=(round(ek, 4), round(ev, 4)))
+    # bias of the bfp8 rows written by the stage vs the fp32 values (and the host round-to-nearest bfp8 for scale):
+    # (projection gain, mean |w| / mean |ref|) for K and V
+    wk, wv, rk, rv = (torch.cat(x) for x in (wk, wv, rk, rv))
+    res.update(kv_write_gain=(round(gain(wk, rk), 5), round(gain(wv, rv), 5)))
+    res.update(
+        kv_write_absratio=(
+            round((wk.abs().mean() / rk.abs().mean()).item(), 5),
+            round((wv.abs().mean() / rv.abs().mean()).item(), 5),
+        )
+    )
+    if os.environ.get("ATTN_KV_HOSTREF"):
+
+        def host_bfp8(x):
+            n = x.numel()
+            t = x.reshape(-1, 32)
+            t = torch.nn.functional.pad(t, (0, 0, 0, (-t.shape[0]) % 32))
+            q = ttnn.to_torch(ttnn.from_torch(t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
+            return q.reshape(-1)[:n]
+
+        hk, hv = host_bfp8(rk), host_bfp8(rv)
+        res.update(kv_host_gain=(round(gain(hk, rk), 5), round(gain(hv, rv), 5)))
+        res.update(
+            kv_host_absratio=(
+                round((hk.abs().mean() / rk.abs().mean()).item(), 5),
+                round((hv.abs().mean() / rv.abs().mean()).item(), 5),
+            )
+        )
     for t in (kc, vc, pt_dev, pos_dev):
         ttnn.deallocate(t)
     return res
@@ -470,6 +533,8 @@ def main():
                 ("golden", 16, b16),
                 ("golden", 5, [7, -1, 1300, 64, 1100]),
             ]
+        if args.cases == "b16long":  # full layers only (sliding is window-bound)
+            cases += [("random", 16, [32767 - 37 * i for i in range(16)])]
         if args.cases in ("long", "all"):
             cases += [("random", 1, [32767]), ("random", 16, [4096 + 37 * i for i in range(16)])]
         for li in args.layers:
@@ -484,7 +549,10 @@ def main():
                 log(("PASS" if good else "FAIL"), r)
         if args.cases in ("bench", "all"):
             for li in args.layers:
-                for B, pos in ((1, [4095]), (1, [32767]), (16, [4095] * 16), (16, [4096 + 37 * i for i in range(16)])):
+                bl = [(1, [4095]), (1, [32767]), (16, [4095] * 16), (16, [4096 + 37 * i for i in range(16)])]
+                if cfg.is_full(li) and os.environ.get("ATTN_BENCH_B16_32K"):
+                    bl.append((16, [32767] * 16))
+                for B, pos in bl:
                     r = run_case(H, li, B, pos, "random", iters=5, check=False)
                     log(f"BENCH layer {li} B={B} pos={pos[0]}: {r}")
     finally:
