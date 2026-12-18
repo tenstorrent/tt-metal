@@ -338,3 +338,31 @@ input. This exercises orchestration with a CPU backend. Device decode at
 that position measured 13.5868 ms with feedback at B1 in job
 1797565822-bab05844a4. It used a seeded cache, so sustained cold prefill
 still requires its own measurement.
+
+## Independent API diagnostics
+
+Estimated 0.12 agent hours, actual 0.07 including CPU tests. Queue
+`serving.api_diagnostics "$api_job" --cache "$cache" --users 16
+--context 4096 --chunk 128`. Omit the job to run just the controlled
+penalty checks. The optional --effort high supplies checkpoint-native
+high reasoning only to diagnostic requests that omitted it. Otherwise
+the server defaults apply. Short limits on replays increase to --cap
+(default 1,024). Absent limits, higher original limits and every explicit
+reasoning setting are preserved. Results in full-cap.json are separate
+from the original unmodified API test report.
+
+The greedy completion probe identifies two consecutive tokens X and Y
+absent from the prompt. It allows exactly X and Y and adds a common
+positive bias. It searches for the extra bias on X at which the two
+generated tokens switch from X Y to X X. Just above that boundary,
+a penalty should make the second choice revert to Y while leaving the
+first choice fixed. The two additive penalties use 1.2. An increase
+above the boundary of 0.4 should be insufficient to repeat X, while an
+increase of 1.6 should restore the choice of X. The multiplicative
+penalty uses 1.5. The log in penalties.json includes the bracket,
+response IDs, biases and every pair. The reply directory retains the
+corresponding request and response bodies.
+
+Fourteen CPU suites passed 41 tests at 04:04 UTC including synthetic
+penalty boundaries, seeded chat replay, page limits, cold-versus-restored
+teacher comparisons, long schedules and reporting.

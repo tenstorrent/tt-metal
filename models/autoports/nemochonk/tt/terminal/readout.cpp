@@ -164,10 +164,25 @@ void kernel_main() {
             DeviceZoneScopedN("BND_C4_X");
             compute_kernel_hw_startup(cb_y, cb_rs, cb_x);
             tile_regs_acquire();
+#ifdef EXACT_MIX
+            // Preserve the reciprocal and all three pre-scaled tiles in
+            // FP32 DST through multiplication, then round the result once.
+            unary_bcast_init<BroadcastType::SCALAR>(cb_rs);
+            unary_bcast<BroadcastType::SCALAR>(cb_rs, 0, 3);
+            copy_init(cb_y);
+            for (uint32_t t = 0; t < tiles; ++t) {
+                copy_tile(cb_y, t, t);
+            }
+            mul_binary_tile_init();
+            for (uint32_t t = 0; t < tiles; ++t) {
+                mul_binary_tile(t, 3, t);
+            }
+#else
             mul_bcast_scalar_init(cb_y, cb_rs);
             for (uint32_t t = 0; t < tiles; ++t) {
                 mul_tiles_bcast_scalar(cb_y, cb_rs, t, 0, t);
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_x);

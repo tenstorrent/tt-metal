@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 
-from ...reference.fp32 import Checkpoint, snapshot_path
+from ...reference.fp32 import Checkpoint, rms, snapshot_path
 from ..check_dense import check
 from ..dense import flat, ring
 from ..probe import traced_us
@@ -32,6 +32,26 @@ def validate(view, gold, pos, ckpt, index):
     x = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]), 3072).float()
     bias = ckpt(f"layers.{index}.router_biases")
     gate = ckpt(f"layers.{index}.gate.weight")
+    gamma = ckpt(f"layers.{index}.shortcut_moe_pre_norm.weight")
+    gains = ckpt(f"layers.{index}.shortcut_moe_reader.read_logit").sigmoid()
+    source = gold["input"][pos].bfloat16().float()
+    cpu = rms((source * gains[:, None]).sum(0), gamma)
+    cpu_gate = ((gate @ cpu).sigmoid() + bias).topk(10).indices
+    rounded = cpu.bfloat16().float()
+    rounded_gate = ((gate @ rounded).sigmoid() + bias).topk(10).indices
+    print(
+        "readout",
+        index,
+        pos,
+        "input_only",
+        torch.equal(cpu_gate.sort().values, expected.sort().values),
+        "rounded",
+        torch.equal(rounded_gate.sort().values, expected.sort().values),
+        "bf16_differences",
+        int((rounded != x).sum()),
+        "gain",
+        float(torch.dot(cpu, x) / cpu.square().sum()),
+    )
     logits = (gate @ x).sigmoid()
     device = unpack(view["scores"]).view(torch.float32)
     ref = (gate @ gold["shortcut"][pos]).sigmoid() + bias

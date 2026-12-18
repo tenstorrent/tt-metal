@@ -147,3 +147,11 @@ BF16 was unchanged. Queue `tt.terminal.check "$short" --part head
 --head-precision mixed --batches 1 4 16` and repeat with bfp8. These
 use the original isolated head thresholds. Check short and long teacher
 KL and the served path before considering any default change.
+
+The mixed pilot at 1797566585-e4e7736064 took 553.320, 588.944 and
+785.588 µs at B1, B4 and B16. B1 reached 85.92% of the 512 GB/s
+ceiling. All 24 top tokens over 19 distinct positions matched the FP32
+reference. Maximum KL was 0.0003017. Replays and first-row equality
+were exact. Relative to the earlier B1 BF16 check at df0304bd38 the
+projector saved 327.827 µs. The default remains BF16 pending broader
+accuracy tests.

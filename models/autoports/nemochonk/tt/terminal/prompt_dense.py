@@ -17,7 +17,13 @@ HERE = Path(__file__).resolve().parent
 def bind_dense(dense, exchange, res, out, rows, *, blocked=False):
     """Bind a row-major residual pair for a contiguous prefill sequence."""
     mesh = dense.mesh_device
-    x, update = [allocate(mesh, rows, HIDDEN) for _ in range(2)]
+    if exchange.capacity:
+        # The prompt trace only consumes the residual. Diagnostic views
+        # use the same transient storage as GDP and sparse attention.
+        x = exchange.scratch("mixer_input", rows, HIDDEN)
+        update = exchange.scratch("mixer_update", rows, HIDDEN)
+    else:
+        x, update = [allocate(mesh, rows, HIDDEN) for _ in range(2)]
     hidden = None
     if not blocked or 0 < rows % WINDOW <= 64:
         hidden = exchange.scratch("dense_hidden", rows=min(rows, WINDOW), width=HIDDEN, limit=WINDOW)

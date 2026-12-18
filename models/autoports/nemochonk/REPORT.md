@@ -1,4 +1,4 @@
-Current item: Validate larger embedding and FFN windows, prepare SWE checkpoint | Started 2026-12-18T04:04:15Z | Next: SWE easy and full routing precision | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Isolate score rounding in near-tied routing and replay real API requests | Started 2026-12-18T04:05:28Z | Next: Cold and session accuracy, short SWE | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -263,3 +263,5 @@ Add a full cold prompt test through the adapter with real inputs, unfixed physic
 658f48fd81, 1797566526. All B1–16 decode traces resident, physical prompt rows 128/256/512 with mode 2043. Exact last logits for both trials and synchronized per-layer profiling. T128 0.08470 s, 1511.2 tokens/s, 2.867% FPU utilization. Floors M/DSA/dense/E/head 0.830/0.134/0.127/1.335/0.003 ms vs 17.258/4.851/2.329/63.886/0.910 ms and embedding 0.130. T4096 2.12929 s, 1923.6 tokens/s, 3.711% FPU. Floors 26.564/5.683/4.067/42.706/0.003 ms vs 285.209/337.495/64.314/1516.181/0.931 ms and embedding 3.861. Select validated prompt sizes to 512 and mode 2043. Measure 2048 now that projection reuse and transfer windows fit. Allocate one 2 KiB CB page per 512 IDs for the embedding gather (4 pages at 2048) and verify on edge vocabulary IDs plus guard rows. Test blocked dense streams, target 4.8 ms per 2048 vs 7.74 ms baseline, 0.25 h.
 
 e4e7736064 mixed output B1/4/16 553.320/588.944/785.588 µs, B1 down 344 µs (311 predicted). Exact replay and 24/24 top-1, isolated max KL 0.000302. Keep experimental until full KL and serving measured.
+
+Experimental shortcut change (0.15 h). Of 14336 layer-positions, BF16 inputs alone change 143 sets, vs 189 adding rounded shortcut, 272 with rounded mixture as well. A scaled dot product near the cutoff has margin 0.0000824 on layer 5 position zero. Test SFPU scalar broadcast in the last norm multiplication before BF16, evaluate whether the exact-set failure moves and compare to the CPU with same rounded inputs. Earlier run changed 27/511 from a miss to a hit but had readout gain bias around 0.1%. No default change. Also check 32K state drift. Maximum isolated error 0.003674 on recurrent state, 0.004118 on updates (BF16), 0.003674/0.004126 with the protected V layout.

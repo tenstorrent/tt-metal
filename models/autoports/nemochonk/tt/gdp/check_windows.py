@@ -20,7 +20,7 @@ from .mixer import WINDOW, ProjectionPair, allocate
 
 
 @torch.inference_mode()
-def check(mesh, ckpt, layer_id, rows, mode):
+def check(mesh, ckpt, layer_id, rows, mode, piece):
     folder = Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short"
     gold = torch.load(folder / f"layer_{layer_id:02d}.pt", weights_only=True, mmap=True)
     assert rows >= WINDOW
@@ -51,13 +51,13 @@ def check(mesh, ckpt, layer_id, rows, mode):
     dst = allocate(mesh, 3 * rows, 3072)
     run, x, update = pair.bind_wide(exchange, src, dst, rows, metadata=meta, cache=cache)
     pieces = []
-    for offset in range(0, rows, WINDOW):
-        n = min(rows - offset, WINDOW)
+    for offset in range(0, rows, piece):
+        n = min(rows - offset, piece)
         part = upload(mesh, residual[offset : offset + n].flatten(0, 1))
         out = allocate(mesh, 3 * n, 3072)
         op, _, _ = pair.bind_wide(exchange, part, out, n, metadata=meta, cache=cache)
         pieces.append((offset, n, op, out))
-    print("warm", layer_id, rows, mode, flush=True)
+    print("warm", layer_id, rows, mode, piece, flush=True)
     run()
     for _, _, op, _ in pieces:
         op()
@@ -72,6 +72,7 @@ def check(mesh, ckpt, layer_id, rows, mode):
                 assert verify("normalized", x, [normalized] * 4, 0.01)
                 assert verify("update", update, [expected] * 4, 0.04)
                 assert verify("residual", dst, [final] * 4, 0.025)
+            full = [ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(dst)]
             for offset, n, op, out in pieces:
                 if offset >= valid:
                     break
@@ -79,8 +80,8 @@ def check(mesh, ckpt, layer_id, rows, mode):
                 set_meta(start + offset, 1, count)
                 op()
                 rt.sync()
-                for big, small in zip(ttnn.get_device_tensors(dst), ttnn.get_device_tensors(out)):
-                    part = ttnn.to_torch(big)[3 * offset : 3 * (offset + count)]
+                for big, small in zip(full, ttnn.get_device_tensors(out)):
+                    part = big[3 * offset : 3 * (offset + count)]
                     assert torch.equal(ttnn.to_torch(small)[: 3 * count], part), (offset, count)
             for buf in cache:
                 for t in ttnn.get_device_tensors(buf):
@@ -98,6 +99,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rows", type=int, default=2048)
     parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--piece", type=int, choices=(128, 256, 512), default=WINDOW)
     parser.add_argument("--mode", type=int, default=251)
     args = parser.parse_args()
     torch.set_num_threads(2)
@@ -105,7 +107,7 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
-        check(mesh, ckpt, args.layer, args.rows, args.mode)
+        check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece)
     finally:
         ttnn.close_mesh_device(mesh)
 
