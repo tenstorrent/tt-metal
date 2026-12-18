@@ -56,9 +56,11 @@ def probe(mesh, reduction, rows, stress):
 
 
 def main():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--coalesce", action="store_true")
     p.add_argument("--rows", type=int, nargs="+", default=[128, 512, 1024, 2048])
     p.add_argument("--stress", type=int, default=4)
+    p.add_argument("--groups", type=int, nargs="+", default=[0])
     args = p.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -69,9 +71,23 @@ def main():
         trace_region_size=33554432,
     )
     try:
-        reduction = WideReduce(mesh)
-        for n in args.rows:
-            probe(mesh, reduction, n, args.stress)
+        print("fabric maximum bytes", ttnn.get_tt_fabric_max_payload_size_bytes(), flush=True)
+        for group in args.groups:
+            reduction = WideReduce(mesh, group=group, coalesce=args.coalesce)
+            if group == args.groups[0]:
+                nodes = reduction.fabric.nodes
+                print(
+                    "link choices",
+                    [
+                        [int(link) for link in ttnn.get_forwarding_link_indices(mesh, nodes[a], nodes[a ^ hop])]
+                        for a in range(4)
+                        for hop in (1, 3)
+                    ],
+                    flush=True,
+                )
+            print("group", group, "coalesce", args.coalesce, flush=True)
+            for n in args.rows:
+                probe(mesh, reduction, n, args.stress)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

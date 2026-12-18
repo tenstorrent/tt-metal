@@ -1,4 +1,4 @@
-Current item: isolate matrix precision in the first six QKV projections | started 2026-12-18 20:27:20 UTC | next: measure per-stage prompt improvements and validate the final row | latest B1 32768 DRAM utilization: 49.51% on real text at 76ebb30abae
+Current item: amortize Ethernet write acknowledgements across FP32 reduction packets | started 2026-12-18 20:30:52 UTC | next: use measured prompt stage gaps to choose the projection schedule | latest B1 32768 DRAM utilization: 49.51% on real text at 76ebb30abae
 
 # Inkling 2 Mini on QB2
 
@@ -1533,3 +1533,20 @@ At 1ca14b01af7 the eight-plane router ran in 0.0164 device h. Matched short 436 
 All five visits at 0531c68f956 were exact at both projections and all four lengths, 0.0144 device h. Distributed controlled front and MLP times with both changes at 2048 rows were 6.861/1.352 ms and 6.977/1.387 ms at 18 and 23. Separate the overlap and pull gains next. At 17e95aa29d1 prioritizing controller reads saved a median 7.55 µs per visit at B1, 10/10 exact comparisons. Expect 0.18 ms per step over 24 controlled visits, subject to schedule overlap.
 
 Projection test estimate 0.10 h implementation, 0.09 device h. First six QKV visits with eight disjoint K classes cost an additional 6 × 70 × 72 × 2048 × 7 bytes per chip (0.847 ms at peak) for decode if materialized. For a 2048-wide prompt, the diagnostic streams a copy per 32 rows, bounding the added read time from below by 54.2 ms for those visits. Project high and low inputs on the same partition before adding the two accumulators. Evaluate the influence on routing, full short logits and the continuation before optimizing storage.
+
+### Grouped residual exchange at 42d30a1583f
+
+All 52 offset, length and base combinations passed with exact raw history. 224 decoder comparisons had zero maximum error. Measured 0.0126 device h. The four-tile window cuts 573 µs at 2048 dynamic rows vs. 250–400 µs predicted and 540 µs estimated removable from whole-stripe synchronization. At 96 reductions this saves 55 ms per full chunk. A streamed group also eliminates some gaps between worker reads.
+
+| Group | Dynamic 128 µs | Static 512 µs | Static 1024 µs | Dynamic 2048 µs |
+|---:|---:|---:|---:|---:|
+| Whole | 106.15 | 411.63 | 794.24 | 1575.19 |
+| 16 | 105.31 | 402.91 | 642.08 | 1118.99 |
+| 8 | 109.43 | 326.22 | 570.02 | 1050.98 |
+| 4 | 106.67 | 283.64 | 533.26 | 1001.95 |
+
+The eight-plane router at 1ca14b01af7, 0.031 device h, took 21.853 s at 32K with 0.016225 / 0.051872 / 95.18% on the long continuation. Cold, incremental and resumed suffixes were bit-identical. Drop the split router. QKV diagnostic b6aaf234010 took 0.043 h to commit. All 70 columns reconstructed bitwise in the host unit test for plane counts 2, 4, 8.
+
+### Reduce fabric acknowledgement frequency
+
+The busiest 2048-row link moves 9.437 MB per phase, currently 9.42 GB/s with four-tile groups vs. 50 GB/s nominal. Each packet forces the receiving Ethernet RISC to wait for write acknowledgements before incrementing the destination's counter. Send each group's packets to the same worker on one ordered link. Use one flushed atomic after the last payload to acknowledge the whole group. The stack implements this ordering in fabric/hw/inc/edm_fabric/router/router_local_delivery.hpp and fabric_edm_packet_transmission.hpp. Four tiles remove 1728 waits per link. A 100-cycle effective wait at 1350 MHz would save 128 µs at 2048, or ~12 ms per chunk. Check exact sums with changing data and all convolution, page and decoder checks. Estimate 0.06 h implementation, 0.03 device h.

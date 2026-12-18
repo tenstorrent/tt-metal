@@ -20,11 +20,15 @@ from ..layer import kernel, workers
 class WideReduce:
     """Keep the object alive across trace capture and replays, including the associated fabric semaphores."""
 
-    def __init__(self, mesh, *, group=0):
+    def __init__(self, mesh, *, group=0, coalesce=False):
         if group not in (0, 4, 8, 16, 32):
             raise ValueError("Use 4, 8, 16 or 32 tiles per group, or 0 for whole stripes")
         self.group = group
         self.flags = [("INK_SUM_GROUP", str(group))] if group else []
+        if coalesce:
+            if not group:
+                raise ValueError("Only grouped sums have a final acknowledgement per group")
+            self.flags.append(("INK_SUM_COALESCE", "1"))
         if ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("The 1D fabric must support FP32 tiles in a single 4096-byte packet")
         self.fabric = Fabric(mesh, valid_rows=32, phases=1)

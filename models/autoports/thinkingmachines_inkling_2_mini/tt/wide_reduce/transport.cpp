@@ -79,13 +79,34 @@ void kernel_main() {
                 }
                 for (uint32_t j = 0; j < length(i); ++j) {
                     const uint32_t addr = destination + (i + j) * 4096;
+                    const auto destination_noc = safe_get_noc_addr(x, y, addr, 0);
+                    const auto payload = staging.get_write_ptr() + bank + j * 4096;
+#ifdef INK_SUM_COALESCE
+                    // This group traverses one channel in order. Only the
+                    // final atomic needs to drain the remote writes. Its
+                    // flushed increment covers even a short trailing group.
+                    if (i + j + 1 < end) {
+                        fabric_multicast_noc_unicast_write(
+                            &line.connection,
+                            headers[j],
+                            payload,
+                            4096,
+                            tt::tt_fabric::NocUnicastCommandHeader{destination_noc},
+                            1,
+                            line.range);
+                        continue;
+                    }
+                    const uint32_t advance = end - first;
+#else
+                    constexpr uint32_t advance = 1;
+#endif
                     fabric_multicast_noc_fused_unicast_with_atomic_inc(
                         &line.connection,
                         headers[j],
-                        staging.get_write_ptr() + bank + j * 4096,
+                        payload,
                         4096,
                         tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                            safe_get_noc_addr(x, y, addr, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
+                            destination_noc, safe_get_noc_addr(x, y, counter_addr, 0), advance, true},
                         1,
                         line.range);
                 }

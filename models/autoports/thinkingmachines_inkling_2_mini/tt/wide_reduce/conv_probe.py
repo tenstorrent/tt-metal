@@ -178,6 +178,7 @@ def check(mesh, reduction, start, valid, add, dynamic=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--coalesce", action="store_true")
     p.add_argument("--groups", type=int, nargs="+", default=[0])
     opts = p.parse_args()
     torch.set_num_threads(4)
@@ -188,7 +189,7 @@ def main():
     try:
         for group in opts.groups:
             print("group", group, flush=True)
-            reduction = WideReduce(mesh, group=group)
+            reduction = WideReduce(mesh, group=group, coalesce=opts.coalesce)
             for args in (
                 (0, 128, True, True),
                 (2047, 579, True, True),
