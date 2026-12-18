@@ -360,6 +360,10 @@ std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, u
     // GCL6: transposed candidates (FusedAG), not for a pair activation (SwiGLU) or output chunks: neither has a device
     // check on a transposed collective program yet (GCL4, 2026-12-18)
     kw.tr = a.tr && !hw::is_pair(epi.act) && !epi.ochunk;
+    if (a.tr_only && !kw.tr) {
+        return std::nullopt;
+    }
+    kw.tr_only = a.tr_only;
     kw.ochunk = epi.ochunk;      // GCL4 (C8): output chunks (the fused AG's chunk writes)
     // GCL2 (DESIGN.md 2.52): the call's activation dtype, fused bias, Dst format and an in-place weight, as
     // Planner::plan2d_kw sets them; for a prepared bf16 call every value is the CandKw default (prices unchanged)
@@ -720,16 +724,31 @@ AgPrice price_ag(
     a.out_l1 = out_l1;  // GCL2: an L1 interleaved output
     // GCL6 (DESIGN.md 2.77): the fused AG's 2D plan in either orientation (build_fused_ag places the in0 senders / gate
     // cores in column 0 or row 0); debug hook CCL_TR=0: untransposed only (A / B)
-    a.tr = debug::get_or("CCL_TR", "1") != "0";
-    const auto p_best = plan_2d(w, epi, S, a);
+    // Each orientation's matmul-cheapest plan is priced fused: the orientation moves the gate cores and the matmul's
+    // rows per in0 sender, so the matmul-cheaper one is not always the fused-cheaper (Galaxy q_gdn_out bf8: the
+    // transposed plan's matmul is cheaper, its fused price higher)
+    const bool tr_ok = debug::get_or("CCL_TR", "1") != "0";
+    auto p_best = plan_2d(w, epi, S, a);  // untransposed
+    std::optional<Plan2D> p_tr;
+    if (tr_ok) {
+        Plan2DArgs at = a;
+        at.tr = true;
+        at.tr_only = true;
+        p_tr = plan_2d(w, epi, S, at);
+    }
+    if (!p_best) {
+        p_best = p_tr;
+        p_tr.reset();
+    }
     // GCL3 (DESIGN.md 2.55): the matmul-cheapest plan may chunk M (or N); a later chunk's program starts only when the
     // first program (which carries the gather workers) ends, i.e. after the whole gather, so a gather-bound call pays
     // its later chunks after the gather. The one-chunk plan, where one exists, is priced too; the fused price takes the
-    // cheaper of the two (the matmul-cheapest on a tie)
+    // cheaper of the two (the matmul-cheapest on a tie) (GCL6: of the three, either orientation's, untransposed first)
     std::optional<Plan2D> p_one;
-    if (p_best && p_best->chunks.size() > 1) {
+    if ((p_best && p_best->chunks.size() > 1) || (p_tr && p_tr->chunks.size() > 1)) {
         Plan2DArgs a1 = a;
         a1.one_chunk = true;
+        a1.tr = tr_ok;
         p_one = plan_2d(w, epi, S, a1);
     }
     const bool gn = ring != nullptr && gen(*ring);  // GCL: any group but the 4-die ring
@@ -854,11 +873,13 @@ AgPrice price_ag(
         o.plan = pl;
     };
     fused_of(*p_best, out);
-    if (p_one) {
-        AgPrice o1 = out;
-        fused_of(*p_one, o1);
-        if (o1.fused < out.fused) {
-            out = o1;
+    for (const auto* q : {&p_tr, &p_one}) {
+        if (*q) {
+            AgPrice o1 = out;
+            fused_of(**q, o1);
+            if (o1.fused < out.fused) {
+                out = o1;
+            }
         }
     }
     return out;
