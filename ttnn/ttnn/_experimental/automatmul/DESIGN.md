@@ -14012,14 +14012,17 @@ hotfixes; device results: DEVICE_TINY2 below).
   stride (AMM_OUT_DSTRIDE) and write each tile's own size to its page, so no write passes a page of the output buffer in
   DRAM or L1. tiny2d_ok: bf8 / bf4 16x32 activations, bf8 / bf4 outputs at 8 / 16 rows. The tiny 1D keeps whole 64 B
   pages (plan1d refuses the others).
-- **R10 / R12d: bf8 / bf4 outputs of 8x32 inputs packed natively** by BANDS (NAT-4's aligned output slots, 320 / 192 B)
-  and the tiny 2D; no ttnn::typecast (it writes 32x32 pages past a th x 32 buffer: NAT11 diag10, defect T-1; NAT11's
-  guard stays as the backstop). tt-metal on BH (QB2 292943, tt_unknown.py): an 8x32 input with a bf8 / bf4 output
-  (dtype= or a preallocated output_tensor) is accepted by its default / 1D / 2D configs with a bf16 weight and returns
-  PCC 0.00 +- 0.01 (its reuse config too, QB2 292973), with a bf8 weight it is refused; not the readback: a bf8 / bf4
-  8x32 tensor round-trips at PCC 0.99997 / 0.993 (292973). 16x32 / 32x32 block-float outputs are right (PCC 1.0 /
-  0.985). So R10 / R12d are beyond tt-metal (it returns them wrong); automatmul packs them natively (native_matmul's
-  refusal of 8x32 block-float outputs removed; device check: the next round's r10 arm with NAT11's hole + sentinel).
+- **R10 / R12d: bf8 / bf4 outputs of 8x32 inputs: refused (TINY3, device).** TINY2 had them packed natively by BANDS
+  (NAT-4's aligned output slots, 320 / 192 B) and the tiny 2D, no ttnn::typecast (it writes 32x32 pages past a th x 32
+  buffer: NAT11 diag10, defect T-1). On device (Galaxy 293441, bh-glx-110-a09u08, tree 416b7bbd728) every 8x32
+  block-float output reads back wrong: test_tiny8_bfp_output_native PCC -0.02 .. 0.007 at M 8-128, BANDS P1c1k1 / k2 /
+  c2 and the 2D alike, bf8 and bf4; t2_sweep's r10 arm 80 / 80 BAD with NAT11's sentinel intact (no overrun); the race
+  case tiny8_2d_bf8out PCC 0.65 and not even run-to-run identical (1.2 M of 7 G words differ; 16x32 bf8 in / out
+  through the same 2D: PCC 1.0, 0 bad). tt-metal returns them wrong too (PCC ~0, QB2 292943 / 292973; its readback of
+  a bf8 / bf4 8x32 tensor round-trips, so the pack is the wrong step: the packer's block-float form of 8-row tiles).
+  So matmul_io and native_matmul refuse a bf8 / bf4 output with 8x32-tile input before any device work (ValueError
+  naming bf16 / fp32 or 16x32 / 32x32 tiles); tests test_tiny8_bfp_output_refused / _tensor_refused,
+  test_io_tiny_bfp_out_refused_sentinel. Both tt-metal and automatmul are wrong there: recorded as a gap, not "beyond tt".
 - **F4: 8x32 with transpose_a is beyond tt-metal.** Refused by every config (tile.cpp:41: a transposed 8 x 32 tile,
   32 x 8, is not a tile shape), 16x32 too (the in0 tile width check); 32x32 transpose_a runs (PCC 1.0). automatmul
   refuses it as before.
