@@ -1,4 +1,4 @@
-Current item: wide attention output projection | started 2026-12-18 16:35:57 UTC | next: API failure classification and B1 stage sweep | latest B1 32768 DRAM utilization: unmeasured
+Current item: trace sweep and stage attribution | started 2026-12-18 16:39:37 UTC | next: served-path accuracy and gate validation | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -142,3 +142,24 @@ Extend the same reduction tree to 16 rows for exact batch invariance (0.04 h est
 Initial implementation estimate 0.45 h. At 128 and 2048 tokens the useful QKV MAC floors are 8.3 and 133.5 µs/visit at 1350 MHz HiFi4. Output projection needs 3.0 and 47.7 µs. The initial fused 16-row program would take 8 and 128 invocations, respectively. Use 96 workers in four disjoint 24-worker groups. Each group owns 32 tokens of one branch, reuses the decoder's 16-row fixed reduction tree twice, multicasts normalized stripes, tilizes, then multiplies by three resident 32-channel weight columns per worker. Streaming normalized activations independently to all column owners would read ~660 MB/chip at 2048 rows even with one shared input, costing at least 1.29 ms. The same grouping can produce the router input for grouped expert prefill. Check against the exact supplied rows and repeated tile groups. The 96-worker attention, two-row fabric exchange and grouped experts require different core layouts and L1 lifetimes. Size these programs and measure boundaries before further fusion.
 
 The wide front implementation took 0.034 h to a committed probe. Output projection estimate 0.12 h. At 2048 rows, having all 72 columns read a private copy of the context would read 226 MB. Partition into three multicast groups of 24 columns, one source per input tile in each group. This lowers the traffic floor from 0.486 to 0.062 ms including weights and output. Overlap eight-row-tile broadcasts with accumulation on the prior eight.
+
+### TTI API test record
+
+Suite commit 024254b3abed6b4e428c56d08ef9e5f17a483182. See [stand-in startup, cases and failure details](serving/RESULTS.md) for 9ce8141f889 and 9c0042dbe62. The random stand-in has no language ability. Its four failures were the verbatim echo and all three repetition-penalty diversity checks. The real checkpoint uses host sampling on every step of 31fee0bef95. The server runs the API tests before the three cold 128/128 timings. Analysis and explicit visible mode estimate 0.10 h.
+
+**31fee0bef95, real TP4.** The first server job on that commit returned 14/22 in 1012.32 s. Server exited cleanly, test command returned failure. Report directory 1797610818879233300. All failures are visible-content defects in this configuration. No checks were waived.
+
+| Failed case | Evidence |
+|---|---|
+| stop_seq0 | Null content. Independent greedy replay returned finish reason stop and stop reason Stop after 15 tokens, during reasoning. The stop string worked. |
+| coherence_verbatim_echo | Null content in 32 tokens. The same text with the assistant text header gave the exact sentence. |
+| non_uniform_seeding | Seed 1 returned null content before the variation check. Seed 0 also reached 50 tokens with no visible text on a direct replay. |
+| frequency_penalty 1.2, repeat_trap | Empty reply at seed 4. |
+| frequency_penalty 1.2, semantic_repetition | Empty reply at seed 2. |
+| repetition_penalty 1.5, repeat_trap | Empty reply at all five seeds. |
+| repetition_penalty 1.5, natural_repetition | Empty reply at all five seeds. |
+| repetition_penalty 1.5, semantic_repetition | Empty reply at all five seeds. |
+
+All other cases passed, including the lone seed, temperature zero, logprobs, top-k, top-p and three presence penalties. Direct greedy completion of nine copies of the word red repeated the same token eight times unpenalized. Frequency penalty 1.2 changed the fourth token. Repetition penalty 1.5 changed the first. This verifies a sampling effect and leaves the empty-reply defect open. A strict opt-in visible answer header passed offline rendering, preserving the supplied template for normal and tool prompts. Recheck live on the next serving build.
+
+**Initial served speed.** At 128 in, 128 out, three cold prompts on a warm server, TTFT was 494.32, 485.94, 488.36 ms, mean 489.54 ms. Decode 35.36 tokens/s per user and total, 30.92 including prefill. Host sampled 100%. The 5.00 ms device DRAM floor is 17.7% of the served step. With one full routed weight read per visit the TTFT planning floor is 49.78 + 5.00 = 54.78 ms (11.2%), assuming all experts route. The short matmul floor alone is 1.97 ms. Using the [card](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md) rounded 5.4B effective active and 26.4B physical parameters, the TTI ceilings are 207.41 tokens/s and 23.57 ms. This is 17.05% and 20.77×, below FUNCTIONAL because TTFT exceeds 235.71 ms. COMPLETE needs 103.70 tokens/s and 47.14 ms. The spec asks for 100 ms. Wall time of the first full job including startup and speed 0.311 h.
