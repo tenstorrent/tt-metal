@@ -98,7 +98,11 @@ void kernel_main() {
             noc.async_read(bias, bias_tile, 4096, {.page_id = col}, {});
             noc.async_read_barrier();
             bias_tile.push_back(1);
+#ifdef INK_ROUTE_PLANES
+            ink::stream<1, 72 * INK_ROUTE_PLANES, 8>(router, col * 72 * INK_ROUTE_PLANES);
+#else
             ink::stream<1, 72, 8>(router, col * 72);
+#endif
         }
     }
 #ifdef INK_MOE_OUTER

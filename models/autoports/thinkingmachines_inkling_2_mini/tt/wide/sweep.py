@@ -18,6 +18,7 @@ from ...serving.launch import CHECKPOINT
 from ..decoder.graph import Backbone, Plan, cache_pages
 from ..decoder.variants import schedule
 from ..hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, WINDOW, check_pages
+from ..moe.planes import configure
 from ..roofline import VISITS, fpu_s, prefill_macs
 from ..tail import LOCAL
 from .sequence import Sequence
@@ -42,6 +43,7 @@ def check(mesh, args, record=None):
         direct=True,
         paired="INK_LOW_REL" in args.variant,
     )
+    configure(net, Checkpoint(CHECKPOINT), args.route_planes)
     pages = (args.context + BLOCK - 1) // BLOCK
     # In each sliding group, recycle only past the first query's local
     # window. The five rings and absolute global pages have disjoint IDs.
@@ -142,6 +144,7 @@ def main(record=None):
     parser.add_argument(
         "--scheduled", action="store_true", help="Apply the serving row-dependent kernel selection to all three plans"
     )
+    parser.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--corpus", choices=("long", "long131k"), default="long")
     parser.add_argument("--variant", nargs="+", required=True)

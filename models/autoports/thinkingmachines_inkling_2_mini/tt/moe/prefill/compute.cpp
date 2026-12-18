@@ -92,7 +92,7 @@ void kernel_main() {
             reconfig_data_format<SrcOrder::Reverse>(router_input, 1);
             matmul_block_init(router_input, 1);
             tile_regs_acquire();
-            project_into<router_input, 1, 8>(0);
+            project_router<router_input, 1, 8>();
 #ifdef INK_MOE_LOW_X
             ink_residual_tile<false>(0);
 #endif

@@ -180,6 +180,11 @@ def descriptor(
         raise ValueError("Stripe reuse requires the row-vector reductions")
     dual = "INK_MOE_DUAL" in variant
     compute_flags = [(name, "1") for name in variant]
+    if "route_planes" in w:
+        n = w["route_planes"]
+        if n not in (2, 4, 8) or tuple(w["router"].shape) != (4 * n, 2304, 32):
+            raise ValueError("Wrong router bank size")
+        compute_flags.append(("INK_ROUTE_PLANES", str(n)))
     tiny = "INK_CTRL_TINY" in variant and batch <= 4
     if tiny:
         if not {"INK_STRIPE", "INK_TILED_PAIR", "INK_CORRECT_CTRL"}.issubset(variant):

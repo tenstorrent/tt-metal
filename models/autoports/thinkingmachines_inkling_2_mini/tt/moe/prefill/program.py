@@ -88,6 +88,8 @@ def program(
             raise ValueError("U, D and C require T")
         coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
+    if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
+        flags.append(("INK_ROUTE_PLANES", str(weights[0].shape[0] // 4)))
     test_flags = {
         "P": "PACKED",
         "M": "ROW_MOP",

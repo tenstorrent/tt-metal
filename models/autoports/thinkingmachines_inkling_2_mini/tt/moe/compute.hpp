@@ -49,6 +49,19 @@ inline void project_into(uint32_t dst, uint32_t k_tiles = 72) {
     }
 }
 
+template <uint32_t X, uint32_t W, uint32_t Block>
+inline void project_router() {
+    // Each plane has its own weight stream and reads the same input.
+    // All contributions accumulate into the same FP32 destination.
+#ifdef INK_ROUTE_PLANES
+    for (unsigned p = 0; p < INK_ROUTE_PLANES; ++p) {
+        project_into<X, W, Block>(0);
+    }
+#else
+    project_into<X, W, Block>(0);
+#endif
+}
+
 template <uint32_t Id>
 inline void load_scalar_tile(uint32_t dst) {
     DataflowBuffer b(Id);
@@ -90,12 +103,12 @@ inline void compute(uint32_t worker) {
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
         matmul_block_init(0, 48);
         tile_regs_acquire();
-        project_into<0, 48, 24>(0);
+        project_router<0, 48, 24>();
 #else
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         matmul_block_init(0, 1);
         tile_regs_acquire();
-        project_into<0, 1, 8>(0);
+        project_router<0, 1, 8>();
 #endif
 #ifdef INK_MOE_LOW_X
         ink_residual_tile<false>(0);

@@ -35,9 +35,17 @@ inline void reader(
         b.push_back(1);
 #ifdef INK_MOE_BLOCK
         // Down weights only arrive after the whole router has retired.
+#ifdef INK_ROUTE_PLANES
+        ink::stream<48, 72 * INK_ROUTE_PLANES, 24>(router, worker * 72 * INK_ROUTE_PLANES);
+#else
         ink::stream<48, 72, 24>(router, worker * 72);
+#endif
+#else
+#ifdef INK_ROUTE_PLANES
+        ink::stream<1, 72 * INK_ROUTE_PLANES, 8>(router, worker * 72 * INK_ROUTE_PLANES);
 #else
         ink::stream<1, 72, 8>(router, worker * 72);
+#endif
 #endif
     }
     DataflowBuffer meta(50), weights(48);
