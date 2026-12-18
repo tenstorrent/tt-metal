@@ -120,6 +120,8 @@ def main():
             print(f"layer {layer}: setup {time.time()-t0:.0f}s", flush=True)
             upd_check = os.environ.get("DL_UPD_CHECK") == "1"
             if upd_check:
+                dm.P2_KVUPD_MAXB = 64  # the fused path at every batch size
+            if upd_check:
                 kc2, vc2 = ttnn.clone(kc), ttnn.clone(vc)
             L.forward(bk, ready, 0, kc, vc, pt)
             ttnn.synchronize_device(mesh)

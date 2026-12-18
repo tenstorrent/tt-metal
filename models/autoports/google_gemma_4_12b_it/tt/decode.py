@@ -95,7 +95,16 @@ FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.p
 # P2 also writes the step's new K/V rows into the paged cache (replaces the two paged_update_cache programs): P1 packs
 # its bf16 k/v outputs to bfp8 (kv8 tensors, same packer quantization as the stock op), P2 copies user u's row bytes
 # into the cache tile it holds for attention and writes the tile back.
-P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "0") == "1"
+P2_KVUPD = os.environ.get("GEMMA4_P2_KVUPD", "1") == "1"
+# largest batch bucket using it (larger buckets keep the stock programs; chosen by measured step time, REPORT.md)
+P2_KVUPD_MAXB = int(os.environ.get("GEMMA4_P2_KVUPD_MAXB", "4"))
+
+
+def kv_fused(B):
+    """Does the B bucket write its new K/V rows inside P2 (else the two stock paged_update_cache programs)?"""
+    return FUSED_ATTN and P2_KVUPD and B <= P2_KVUPD_MAXB
+
+
 # P4 weight ring depth in blocks per worker (at most 12: one NoC transaction id each): deep enough to keep DRAM streaming through the all-reduce /
 # all-gather waits between its matmul stages
 P4_NBUF = int(os.environ.get("GEMMA4_P4_NBUF", "12"))
@@ -159,7 +168,7 @@ class DecodeLayer:
             return self.progs[key]
         q, k, v = bk.qkv[self.kind]
         rope = bk.rope[self.kind]
-        kv8 = bk.kv8[self.kind] if (FUSED_ATTN and P2_KVUPD) else None
+        kv8 = bk.kv8[self.kind] if kv_fused(bk.B) else None
         assert kv8 is None or bk.th == 16, "the fused KV-cache update uses [16, 32] k / v tiles"
         pr1 = p1.build_program(self.mesh, self.pre, bk.xb[parity], rope, bk.pos, q, k, v, bk.B, bk.th, kv8=kv8)
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)] + (list(kv8) if kv8 else [])
@@ -180,6 +189,7 @@ class DecodeLayer:
         out = bk.attn[self.kind]
         key = (
             bk.B,
+            kv_fused(bk.B),
             q.buffer_address(),
             kn.buffer_address(),
             vn.buffer_address(),
@@ -192,7 +202,7 @@ class DecodeLayer:
         if hit is None:
             g = self.mesh.compute_with_storage_grid_size()
             assert tensor_cores(out)[:8] == [(n % g.x, n // g.x) for n in range(8)], "P2 writes head n to core n"
-            upd = P2_KVUPD
+            upd = kv_fused(bk.B)
             k8, v8 = bk.kv8[self.kind]
             prog = p2.build_program(
                 self.mesh,
@@ -218,7 +228,7 @@ class DecodeLayer:
         pr1, io1, pr4, io4 = self.build(bk, ready_sem, parity)
         q, k, v = bk.qkv[self.kind]
         ttnn.generic_op(io1, pr1)
-        if "upd" not in ABLATE and not (FUSED_ATTN and P2_KVUPD and "sdpa" not in ABLATE):
+        if "upd" not in ABLATE and not (kv_fused(bk.B) and "sdpa" not in ABLATE):
             ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
             ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
         if FUSED_ATTN and "sdpa" not in ABLATE:
