@@ -18,6 +18,7 @@ import ttnn
 
 from .fused import post_attn as p4
 from .fused import pre_attn as p1
+from .fused.pre_attn import tensor_cores
 from .model_config import Gemma4Config
 
 SDPA_GRID = None
@@ -80,6 +81,7 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
     return Bucket(B, th, xf, xb, qkv, attn, pos)
 
 
+FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.py); 0: stock SDPA + concat ops
 ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
 
 
@@ -128,6 +130,7 @@ class DecodeLayer:
         self.pre = p1.PreAttnWeights(mesh, lw, cfg, i, wdtype)
         self.post = p4.PostAttnWeights(mesh, lw, cfg, i, wdtype)
         self.progs = {}
+        self.p2 = {}
 
     def build(self, bk: Bucket, rope, ready_sem, parity):
         """Programs for this layer in bucket bk; reads x[parity], writes x[1 - parity]."""
@@ -144,6 +147,31 @@ class DecodeLayer:
         self.progs[key] = (pr1, io1, pr4, io4)
         return self.progs[key]
 
+    def attn_program(self, bk: Bucket, k_cache, v_cache, page_table):
+        """P2 for this bucket and these cache / page-table buffers (cached by their addresses)."""
+        from .fused import attn as p2
+
+        q = bk.qkv[self.kind][0]
+        out = bk.attn[self.kind]
+        key = (
+            bk.B,
+            q.buffer_address(),
+            out.buffer_address(),
+            k_cache.buffer_address(),
+            v_cache.buffer_address(),
+            page_table.buffer_address(),
+        )
+        hit = self.p2.get(key)
+        if hit is None:
+            g = self.mesh.compute_with_storage_grid_size()
+            assert tensor_cores(out)[:8] == [(n % g.x, n // g.x) for n in range(8)], "P2 writes head n to core n"
+            prog = p2.build_program(
+                self.mesh, self.kind, bk.B, self.cfg, q, k_cache, v_cache, page_table, bk.pos, out, tensor_cores(q)
+            )
+            hit = (prog, [q, k_cache, v_cache, page_table, bk.pos, out])
+            self.p2[key] = hit
+        return hit
+
     def forward(self, bk: Bucket, rope, ready_sem, parity, k_cache, v_cache, page_table):
         pr1, io1, pr4, io4 = self.build(bk, rope, ready_sem, parity)
         q, k, v = bk.qkv[self.kind]
@@ -151,6 +179,11 @@ class DecodeLayer:
         if "upd" not in ABLATE:
             ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
             ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
+        if FUSED_ATTN and "sdpa" not in ABLATE:
+            pr2, io2 = self.attn_program(bk, k_cache, v_cache, page_table)
+            ttnn.generic_op(io2, pr2)
+            ttnn.generic_op(io4, pr4)
+            return
         if "sdpa" in ABLATE or ("sdpa_g" if self.glob else "sdpa_s") in ABLATE:  # timing ablation only (wrong results)
             if "concat" not in ABLATE:
                 g = self.mesh.compute_with_storage_grid_size()
@@ -285,6 +318,9 @@ class DecodeModel:
             for key, (pr1, io1, pr4, io4) in L.progs.items():
                 if key[0] == B:
                     L.progs[key] = (pr1, [swap.get(id(x), x) for x in io1], pr4, [swap.get(id(x), x) for x in io4])
+            for key, (pr2, io2) in L.p2.items():
+                if key[0] == B:
+                    L.p2[key] = (pr2, [swap.get(id(x), x) for x in io2])
         bk.l1_freed = False
         return bk
 

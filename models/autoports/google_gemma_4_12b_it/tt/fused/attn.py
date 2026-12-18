@@ -24,11 +24,8 @@ from .smm import crs
 KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
 TB = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}
 
-SPLITS = {"sliding": 8, "global": 32}  # splits per (user, kv head): fixed, so the reduction tree is too
-CHUNK = {
-    "sliding": 8,
-    "global": 4,
-}  # sliding: one chunk per split (no rescale)  # key tiles per flash chunk (QK subblock <= 4 fp32 DEST tiles)
+SPLITS = {"sliding": 4, "global": 32}  # splits per (user, kv head): fixed, so the reduction tree is too
+CHUNK = {"sliding": 4, "global": 8}  # key tiles per flash chunk (best in the tests/test_attn.py sweeps)
 NW = 64  # max worker cores
 MAXLEV = 5  # binary-counter levels (ipw <= 16)
 MAXROUNDS = 6  # cross-worker rounds (R <= 64)

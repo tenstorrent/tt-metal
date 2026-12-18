@@ -156,7 +156,9 @@ void kernel_main() {
                 if (tile >= end) {
                     tile = end - 1;
                 }
-                const uint32_t phys = (uint32_t)ent[tile / BT - e0];
+                // inactive slot (pos -1): block 0, whatever its page-table row holds
+                const int32_t pe = pos < 0 ? 0 : ent[tile / BT - e0];
+                const uint32_t phys = pe < 0 ? 0u : (uint32_t)pe;
                 const uint32_t id0 = ((phys * NKV + g0) * BT + tile % BT) * DHt;
                 for (uint32_t d = 0; d < DHt; ++d) {
                     noc_async_read(vc.get_noc_addr(id0 + d), vw + (t * DHt + d) * ktb, ktb);
