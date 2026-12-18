@@ -56,6 +56,7 @@ class Sync:
         self.signals = {}
         self.cores = {}
         self.peers = {}
+        self.weight_cache = []
 
     def link(self, source, producers, target, consumers, slot, panels=False):
         assert target not in self.needs and source not in self.signals
@@ -200,6 +201,9 @@ class ProjectionPair:
             assert len(peers) % 2 == 0
             sync.cores.setdefault(1, {}).update({(c.x, c.y): c for c in peers.values()})
             peer_xy = coords(self.mesh, [peers[i] for i in range(len(peers))])
+        cache_xy = coords(self.mesh, sync.weight_cache) if cached and sync.weight_cache else []
+        if cache_xy:
+            assert paired and up_layout is None and not pair.head_waves and len(cache_xy) == 32
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
@@ -285,6 +289,7 @@ class ProjectionPair:
                     pair.projection_weights[int(pair.bfp8)].buffer_address(),
                     output,
                     high,
+                    *([cache_xy[index], r * 9] if cache_xy else []),
                 ]
             else:
                 rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
@@ -354,6 +359,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
+                + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + (
@@ -601,6 +607,7 @@ class ProjectionPair:
                 down_workers=helper_outputs,
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 round_sources=bool(self.mode & 67108864),
+                cache_weights=streaming and bool(self.mode & 2147483648),
                 lane=lane,
                 start=start,
                 metadata=metadata,

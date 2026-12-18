@@ -31,6 +31,7 @@ def bind(
     shards=1,
     prune=False,
     compact=False,
+    max_scores=False,
     preload_scores=False,
     own_queries=False,
     canonical=False,
@@ -278,6 +279,9 @@ def bind(
         cache_options.append(("CANONICAL_ORDER", "1"))
     if prune or compact:
         cache_options.append(("PRUNE_INDEX", "1"))
+    if max_scores:
+        assert compact and not paired
+        cache_options.append(("MAX_SCORES", "1"))
     if preload_scores:
         assert compact
         cache_options.append(("PRELOAD_SCORES", "1"))

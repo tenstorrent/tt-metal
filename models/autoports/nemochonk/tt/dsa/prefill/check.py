@@ -46,6 +46,7 @@ def run(
     lookahead,
     tagged_index,
     peer_index,
+    max_scores,
     preload_scores,
     full_stripe,
     direct,
@@ -141,6 +142,7 @@ def run(
         lookahead=lookahead,
         tagged_index=tagged_index,
         peer_index=peer_index,
+        max_scores=max_scores,
         preload_scores=preload_scores,
         full_stripe=full_stripe,
         direct=direct,
@@ -227,29 +229,35 @@ def run(
             if i == dump_row:
                 rank = i // queries % 4 if fabric else 0
                 raw = ttnn.to_torch(ttnn.get_device_tensors(probe[1])[rank]).view(torch.float32).reshape(-1, 4, 32)
+                if max_scores:
+                    tiles = raw[: (p + 32) // 32]
+                    summary = tiles[:, 1, [0, 1, 8, 9]].amax(1)
+                    assert torch.equal(summary, tiles[:, 0].amax(1))
+                    print("verified score maxima", len(tiles))
                 if block % 32 == 0 and not kv_format.TILED_INDEX:
                     packed = (prefix + min(tokens, (i // queries + 1) * queries)) // 32
                     idx = torch.arange(32)
                     raw[:packed] = raw[:packed, :, (idx % 8) * 4 + idx // 8].clone()
                 device = raw.permute(1, 0, 2).reshape(4, -1)[:, : p + 1]
-                dots = iq[row].bfloat16().float() @ ik[: p + 1].bfloat16().float().T
-                mixed = mix[row].bfloat16().float() @ torch.cat((dots[:1], device[1:])).relu()
-                ref = torch.cat((scores[None], dots[1:]))
-                error = (device - ref).abs()
                 winners = device[0].argsort(descending=True, stable=True)[:2048]
-                print(
-                    "probe raw error median/max",
-                    error.median(1).values.tolist(),
-                    error.max(1).values.tolist(),
-                    "with 3 device heads",
-                    (device[0] - mixed).abs().max().item(),
-                )
+                if not max_scores:
+                    dots = iq[row].bfloat16().float() @ ik[: p + 1].bfloat16().float().T
+                    mixed = mix[row].bfloat16().float() @ torch.cat((dots[:1], device[1:])).relu()
+                    ref = torch.cat((scores[None], dots[1:]))
+                    error = (device - ref).abs()
+                    print(
+                        "probe raw error median/max",
+                        error.median(1).values.tolist(),
+                        error.max(1).values.tolist(),
+                        "with 3 device heads",
+                        (device[0] - mixed).abs().max().item(),
+                    )
                 print(
                     "probe device sort overlap",
                     int(torch.isin(loc, winners).sum()),
                     "raw samples",
                     device[:, :4].tolist(),
-                    ref[:, :4].tolist(),
+                    scores[:4].tolist() if max_scores else ref[:, :4].tolist(),
                 )
                 for changed in [best[~torch.isin(best, loc)], loc[~torch.isin(loc, best)]]:
                     print(
@@ -338,6 +346,7 @@ def main():
     parser.add_argument("--lookahead", action="store_true")
     parser.add_argument("--tagged-index", action="store_true")
     parser.add_argument("--peer-index", action="store_true")
+    parser.add_argument("--max-scores", action="store_true")
     parser.add_argument("--preload-scores", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
@@ -393,6 +402,7 @@ def main():
                 a.lookahead,
                 a.tagged_index,
                 a.peer_index,
+                a.max_scores,
                 a.preload_scores,
                 a.full_stripe,
                 a.direct,

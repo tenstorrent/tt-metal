@@ -46,6 +46,7 @@ class DSA:
     lookahead = False
     tagged_index = False
     peer_index = False
+    max_scores = False
     preload_scores = False
     full_stripe = False
     direct = False
@@ -176,6 +177,7 @@ class DSA:
                 lookahead=self.lookahead
                 and owned
                 and (options.get("split_index") or (self.split_direct and (direct or parallel))),
+                max_scores=self.max_scores and compact,
                 preload_scores=self.preload_scores and compact,
                 full_stripe=self.full_stripe and not compact,
                 direct=direct,

@@ -94,6 +94,30 @@ inline void blend() {
         sfpi::dst_reg++;
     }
 }
+#ifdef MAX_SCORES
+// Preserve all 32 mixed scores and reuse the second head for
+// rejection bounds. Combine both faces before reducing each
+// eight-instance SFPU lane independently.
+template <uint32_t Distance>
+inline sfpi::vFloat compare_shift(sfpi::vFloat a) {
+    auto b = a;
+#pragma GCC unroll 4
+    for (uint32_t j = 0; j < Distance; ++j) {
+        b = sfpi::subvec_shflror1(b);
+    }
+    return sfpi::max(a, b);
+}
+inline void score_maxima() {
+#pragma GCC unroll 4
+    for (uint32_t r = 0; r < PITCH / 2; ++r) {
+        auto m = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), sfpi::vFloat(sfpi::dst_reg[8]));
+        m = compare_shift<1>(m);
+        m = compare_shift<2>(m);
+        sfpi::dst_reg[PITCH / 2] = compare_shift<4>(m);
+        sfpi::dst_reg++;
+    }
+}
+#endif
 #endif
 
 ALWI void rank_scores(uint32_t count, bool both) {
@@ -153,6 +177,9 @@ ALWI void rank_scores(uint32_t count, bool both) {
         copy_tile(WEIGHTS, 0, 1);
         binop_with_scalar_tile_init();
         MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
+#ifdef MAX_SCORES
+        MATH((_llk_math_eltwise_unary_sfpu_params_(score_maxima, 0, VectorMode::RC_custom)));
+#endif
         pack_result<LOGITS>();
         cb_push_back(LOGITS, 1);
         if (both) {

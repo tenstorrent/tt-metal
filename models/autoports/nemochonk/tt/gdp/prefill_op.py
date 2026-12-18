@@ -74,6 +74,7 @@ def stage(
     down_workers=None,
     batch_gate=False,
     round_sources=False,
+    cache_weights=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -137,6 +138,17 @@ def stage(
         cb(sg, [35], 7),
     ]
 
+    if cache_weights:
+        assert sync is not None and local_gate is not None and len(workers) == 32 and len(preparers) >= len(workers)
+        # CB56 is first on this grid, at the same address as the W1
+        # workers' CB52. Only the matching W1 reader accesses its range.
+        cbs.insert(0, cb(pg, [56], 144, BF16))
+        available = preparers.copy()
+        for worker in workers:
+            pick = min(
+                range(len(available)), key=lambda i: abs(available[i].x - worker.x) + abs(available[i].y - worker.y)
+            )
+            sync.weight_cache.append(available.pop(pick))
     if batch_gate:
         assert diagnostic is None and local_gate is not None and panels
         cbs.append(cb(sg, [43], 2))

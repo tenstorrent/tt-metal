@@ -370,6 +370,18 @@ inline void consume(
     const auto floor = threshold;
     auto size = used;
 
+#ifdef MAX_SCORES
+    // Each 32-key block has a maximum per SFPU lane. Only skip
+    // complete intermediate blocks, since the last must finalize
+    // selection even when this block contains no winners.
+    if (n == 32 && k + 32 < end && floor) {
+        const auto summary = scores + (r + PITCH) * 16;
+        const auto a = summary[0], b = summary[1], c = summary[8], d = summary[9];
+        if (ordered(a) <= floor && ordered(b) <= floor && ordered(c) <= floor && ordered(d) <= floor) {
+            return;
+        }
+    }
+#endif
     auto append = [&](uint32_t j, uint32_t bits, bool positive) {
 #ifdef COMPACT_INDEX
         if (positive) {

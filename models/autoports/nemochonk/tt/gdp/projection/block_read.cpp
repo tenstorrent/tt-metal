@@ -28,6 +28,26 @@ void stream() {
     const auto output = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5));
     const uint32_t offset = get_arg_val<uint32_t>(2);
     const uint32_t base = get_write_ptr(cb);
+#ifdef NEMO_W1_REMOTE
+    static_assert(up == 5 && chunk == 12 && depth == 4 && tile == 2048);
+    constexpr uint32_t retained = 12, bytes = chunk * tile;
+    const auto peer = get_arg_val<uint32_t>(8), begin = get_arg_val<uint32_t>(9);
+    const uint64_t cache = get_noc_addr(peer >> 16, peer & 65535, get_write_ptr(52));
+    // Fill the peer's scratch before publishing any weights to the
+    // unpacker. Reuse the whole four-slice CB as one staging buffer.
+    cb_reserve_back(cb, depth * chunk);
+    for (uint32_t part = 0; part < retained; part += depth) {
+        for (uint32_t j = 0; j < depth; ++j) {
+            const uint32_t pos = begin + part + j;
+            const uint32_t col = pos < 32 ? 2 * (pos / 16) + pos % 2 : 4;
+            const uint32_t group = pos < 32 ? pos / 2 % 8 : pos - 32;
+            noc_async_read(src + offset + (96 * col + group * chunk) * tile, base + j * bytes, bytes);
+        }
+        noc_async_read_barrier();
+        noc_async_write(base, cache + part * bytes, depth * bytes);
+        noc_async_write_barrier();
+    }
+#endif
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     noc_async_read_one_packet_set_state<true>(src, packet, get_arg_val<uint32_t>(4));
 #ifdef NEMO_W1_PREFETCH
@@ -51,7 +71,6 @@ void stream() {
 #else
                 cb_reserve_back(cb, previous ? 2 * chunk : chunk);
 #endif
-                noc_async_read_set_trid(next);
                 uint32_t address;
 #ifdef NEMO_ORDERED_K
                 constexpr uint32_t steps = 96 / chunk;
@@ -75,10 +94,26 @@ void stream() {
 #else
                 address = offset + (c * 96 + k) * tile;
 #endif
+#ifdef NEMO_W1_REMOTE
+                const bool hit = (i - begin) < retained;
+                if (i == begin) {
+                    noc_async_read_one_packet_set_state(cache, packet);
+                }
+                if (i == begin + retained) {
+                    noc_async_read_one_packet_set_state<true>(src, packet, get_arg_val<uint32_t>(4));
+                }
+                const uint32_t origin = hit ? cache : src;
+                if (hit) {
+                    address = (i - begin) * bytes;
+                }
+#else
+                const uint32_t origin = src;
+#endif
+                noc_async_read_set_trid(next);
                 for (uint32_t b = 0; b < chunk * tile; b += packet) {
                     const uint32_t addr = address + b;
                     const uint32_t dst = base + (next - 1) * chunk * tile + b;
-                    noc_async_read_one_packet_with_state_with_trid(src, addr, dst, next);
+                    noc_async_read_one_packet_with_state_with_trid(origin, addr, dst, next);
                 }
 #ifdef NEMO_W1_PREFETCH
                 if (++held == 3) {

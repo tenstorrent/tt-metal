@@ -33,6 +33,7 @@ def main():
         "lookahead",
         "tagged_index",
         "peer_index",
+        "max_scores",
         "preload_scores",
         "full_stripe",
         "compact",
