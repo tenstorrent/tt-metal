@@ -13,6 +13,7 @@ import ttnn
 from ...reference.weights import Checkpoint
 from ..layer import buffer, kernel, workers
 from ..platform_probe import traced_us
+from ..rectangles import cover
 from .buffers import attention_buffers
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 
@@ -28,6 +29,10 @@ def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated
         args = [t.buffer_address() for t in tensors]
         if name != "compute":
             args.extend(xy)
+            if name == "writer":
+                routes = cover([(n & 255, n >> 8) for n in xy])
+                args.append(len(routes))
+                args.extend(int.from_bytes(bytes(r), "little") for r in routes)
         runtime = [(c, [i, batch, int(full), *args]) for i, c in enumerate(coords)]
         return kernel(
             f"../attention/probe_{name}.cpp",

@@ -119,8 +119,39 @@ inline void sdpa_read(
         }
         values.reserve_back(16);
         unsigned v = values.get_write_ptr();
-        for (unsigned j = 0; j < 16; ++j) {
-            noc_async_read(kv.get_noc_addr(kv_tile(p, group + 2, 0) + j), v + j * 2048, 2048);
+        unsigned first_tile = kv_tile(p, group + 2, 0);
+        unsigned valid = absolute_page == pos / 128 ? (pos % 128) + 1 : 128;
+        unsigned whole_tiles = (valid / 32) * 4;
+        for (unsigned j = 0; j < whole_tiles; ++j) {
+            noc_async_read(kv.get_noc_addr(first_tile + j), v + j * 2048, 2048);
+        }
+        if (valid < 128) {
+            // Future values in a partially allocated page may contain NaNs. Even a masked
+            // probability of zero cannot suppress those in the following matrix multiply.
+            const Noc noc;
+            if (valid % 32) {
+                for (unsigned j = whole_tiles; j < whole_tiles + 4; ++j) {
+                    for (unsigned half = 0; half < 2; ++half) {
+                        const unsigned rows = valid % 32;
+                        unsigned n = rows <= 16 * half ? 0 : rows >= 16 * (half + 1) ? 16 : rows - 16 * half;
+                        for (unsigned f = 0; f < 2; ++f) {
+                            unsigned offset = 1024 * half + 512 * f;
+                            unsigned dst = v + j * 2048 + offset;
+                            if (n) {
+                                noc_async_read(kv.get_noc_addr(first_tile + j, offset), dst, n * 32);
+                            }
+                            if (n < 16) {
+                                noc.async_write_zeros(CoreLocalMem<uint32_t>(dst + n * 32), (16 - n) * 32);
+                            }
+                        }
+                    }
+                }
+                whole_tiles += 4;
+            }
+            if (whole_tiles < 16) {
+                noc.async_write_zeros(CoreLocalMem<uint32_t>(v + whole_tiles * 2048), (16 - whole_tiles) * 2048);
+            }
+            noc.write_zeros_l1_barrier();
         }
         noc_async_read_barrier();
         values.push_back(16);
@@ -136,16 +167,23 @@ inline void sdpa_write(const Grid& grid) {
     if (worker >= 64 && worker < 70) {
         DataflowBuffer(31).wait_front(4);
     }
-    grid.barrier(4);
     DataflowBuffer cb(3);
     cb.reserve_back(24);
-    for (unsigned h = 0; h < 6; ++h) {
-        auto from = grid.remote(64 + h, DataflowBuffer(31).get_read_ptr());
-        noc_async_read(from, cb.get_write_ptr() + h * 8192, 8192);
+    grid.barrier(4);
+    if (grid.rectangles) {
+        if (worker >= 64 && worker < 70) {
+            broadcast<false>(
+                grid.rectangles, DataflowBuffer(31).get_read_ptr(), cb.get_write_ptr() + (worker - 64) * 8192);
+        }
+    } else {
+        for (unsigned h = 0; h < 6; ++h) {
+            auto from = grid.remote(64 + h, DataflowBuffer(31).get_read_ptr());
+            noc_async_read(from, cb.get_write_ptr() + h * 8192, 8192);
+        }
+        noc_async_read_barrier();
     }
-    noc_async_read_barrier();
-    cb.push_back(24);
     grid.barrier(5);
+    cb.push_back(24);
     if (worker < 64) {
         DataflowBuffer(28).pop_front(1);
     } else if (worker < 70) {

@@ -28,7 +28,7 @@ void kernel_main() {
             noc_async_read_barrier();
             cb.push_back(1);
         }
-        ink::attn::Grid grid{worker, 10, 0, 1, 5 * (row / 16), row + 16 >= length};
+        ink::attn::Grid grid{worker, 10, 0, 1, 4 * (row / 16), row + 16 >= length};
         ink::attn::ChunkPositions pos{start + row, length - row};
         ink::attn::prologue_read(grid, 16, full, coeff, raw, pos, pages, true);
         ink::attn::sdpa_read(grid, 16, full, pos, pages, kv, profiles, true);

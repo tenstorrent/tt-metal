@@ -5,6 +5,7 @@
 import ttnn
 
 from ..layer import buffer, kernel, workers
+from ..rectangles import cover
 from .buffers import attention_buffers
 
 
@@ -34,6 +35,10 @@ def run(mesh, x, coeff, raw, pages, kv, profiles, out, *, start, valid_rows, ful
         args = [t.buffer_address() for t in tensors]
         if tensors:
             args.extend(xy)
+            if name == "writer":
+                routes = cover([(n & 255, n >> 8) for n in xy])
+                args.append(len(routes))
+                args.extend(int.from_bytes(bytes(r), "little") for r in routes)
         runtime = [(c, [i, start, valid_rows, int(full), *args]) for i, c in enumerate(coords)]
         return kernel(f"../attention/prefill_{name}.cpp", cores, tensors, config, runtime)
 
@@ -43,7 +48,7 @@ def run(mesh, x, coeff, raw, pages, kv, profiles, out, *, start, valid_rows, ful
             stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out]),
             stage("compute", cfg, []),
         ],
-        cbs=[buffer(cores, 16, ttnn.float32, 1), buffer(cores, 3, ttnn.bfloat16, 24), *attention_buffers(cores)],
+        cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores)],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)

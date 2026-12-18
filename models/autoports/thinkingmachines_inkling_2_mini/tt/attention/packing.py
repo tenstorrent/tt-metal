@@ -73,7 +73,8 @@ def history(golden, rank, positions, pages, n_pages):
 
 
 def paged_kv(golden, rank, positions, pages, n_pages):
-    kv = torch.zeros(n_pages, 4, 128, 128, dtype=torch.bfloat16)
+    # Poison unallocated rows to detect leakage past the causal boundary.
+    kv = torch.full((n_pages, 4, 128, 128), torch.nan, dtype=torch.bfloat16)
     for i, pos in enumerate(positions):
         for start in range(0, pos, 128):
             physical = int(pages[i, start // 128])

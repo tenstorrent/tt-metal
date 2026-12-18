@@ -5,6 +5,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "shape.hpp"
+#include "multicast.hpp"
 
 namespace ink::attn {
 
@@ -15,6 +16,8 @@ struct Grid {
     unsigned release_id = sem_base + 1;
     unsigned epoch_base = 0;
     bool last = true;
+    unsigned rectangles = 0;
+    unsigned final_epoch = 5;
     inline uint64_t remote(unsigned peer, uint32_t address) const {
         const unsigned xy = get_arg_val<uint32_t>(coord_offset + peer);
         return get_noc_addr(xy & 255, xy >> 8, address);
@@ -31,15 +34,21 @@ struct Grid {
             noc_semaphore_wait_min(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count), workers * (epoch_base + epoch));
             // Reset before fan-out: a worker leaving the last barrier may immediately reuse count.
-            if (last && epoch == 5) {
+            if (last && epoch == final_epoch) {
                 noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count), 0);
             }
-            for (unsigned i = 0; i < workers; ++i) {
-                noc_semaphore_inc(remote(i, get_semaphore(release_id)), 1);
+            if (rectangles) {
+                unsigned flag = get_semaphore(release_id);
+                noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag), epoch_base + epoch);
+                broadcast<true>(rectangles, flag, flag);
+            } else {
+                for (unsigned i = 0; i < workers; ++i) {
+                    noc_semaphore_inc(remote(i, get_semaphore(release_id)), 1);
+                }
             }
         }
         await(epoch);
-        if (last && epoch == 5) {
+        if (last && epoch == final_epoch) {
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(release_id)), 0);
         }
     }
