@@ -1307,7 +1307,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
     return ACCEPT_STALL_PIPE;
 }
 
-// Non-stream copy/batch carve loop (out-of-line so main()'s MoE/TP hot loop stays compact and register-lean).
+// Non-stream copy/batch carve loop (out-of-line so main()'s hot loop stays compact and register-lean).
 FORCE_INLINE AcceptOutcome accept_copy_turn(
     uint32_t slot,
     bool shared,

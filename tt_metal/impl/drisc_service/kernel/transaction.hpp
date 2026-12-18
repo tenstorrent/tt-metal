@@ -16,7 +16,7 @@ struct alignas(64) Transaction {
     uint32_t alloc_bytes;          // what the arena charged, released on retire
     uint32_t posted_sent_target;   // NIU_MST_POSTED_WR_REQ_SENT target once all packets depart L1
     uint32_t stream_sent_l1_addr;  // receiver SENT credit L1 address (decoupled from StreamState for pipelining)
-    uint32_t stream_blocks;        // blocks/units coalesced into this stream transaction (MoE scatter: 1 per receiver)
+    uint32_t stream_blocks;        // blocks/units coalesced into this stream transaction
     uint32_t scatter_blk_bytes;    // per-receiver slice size in bytes when stream_fan > 1
     uint16_t scatter_xy[4];        // receiver NoC XY coords for scatter group (decoupled from StreamState)
     uint8_t client_slot;
