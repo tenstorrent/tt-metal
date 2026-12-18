@@ -450,3 +450,10 @@
   MoE B=32 stage breakdown (U=146): measured 619 µs vs 500 µs floor (246.8 MB experts + 8.9 MB HC mix); the expert
   stream itself runs at ~483 GB/s (94 %); the gap is the ~82 µs chain before routed reads (mix 47 + routing 35) and a
   ~26 µs tail.
+- 23:10 prefill fusion gating rule (fixed before results): a fused prefill program that is not bit-identical is
+  kept only if (1) it is at least as close to an fp32 torch reference at op level as the ttnn chain it replaces, on
+  the same bf16 inputs, and (2) on two texts (acc_text, swe_long first 4096 scored tokens) its acc_prefill KL mean and
+  top-1 lie within the spread of the default path under 3 precision-neutral null perturbations. Pending: fused HC mix
+  (T=4096 1.50 → 1.235 s; acc_prefill KL 0.0698 / top-1 0.933 vs default 0.0637 / 0.9385) and GDN prologue program
+  (1.50 → 1.256 s; one g-input difference of 1.3e-4 being located). Both off until then. QSA compact block list
+  (bit-identical) B=32 32K 1461 → 1194 µs/program; whole-model check pending.
