@@ -20,7 +20,7 @@ from ..serving.launch import CHECKPOINT
 from ..tt.controller.planes import configure as dense
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
 from ..tt.decoder.planes import split_qkv
-from ..tt.decoder.variants import VARIANTS, schedule
+from ..tt.decoder.variants import VARIANTS, schedule, worker_l1_bytes
 from ..tt.hybrid_layout import BUFFER_COUNT, GROUPS
 from ..tt.moe.planes import configure as routers
 from ..tt.roofline import GBPS, VISITS, decode
@@ -176,7 +176,10 @@ if __name__ == "__main__":
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=128 << 20
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_bytes(opts.variant),
+        trace_region_size=128 << 20,
     )
     try:
         run(mesh, opts)

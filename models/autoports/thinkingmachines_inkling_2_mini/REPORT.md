@@ -1,4 +1,4 @@
-Current item: time the corrected graph at measured cache capacity | started 2026-12-18 22:58:58 UTC | next: isolate wide and narrow precision differences | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
+Current item: fit high precision decode without splitting the program | started 2026-12-18 23:01:37 UTC | next: check exact route and logit equality through the full graph | latest B1 32768 DRAM utilization: 51.03% repeated pages at e4d7090b4e7 with early release, 50.92% real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2400,3 +2400,7 @@ e4d7090b4e7, .0215 h device. Two-phase release trials with fixed batches and rep
 | 1 | 32768 | 11.0322 | 10.9778 | 11.0295 |
 | 16 | 128 | 33.6401 | 33.5956 | 33.6349 |
 | 16 | 32768 | 47.6104 | 47.5727 | 47.5818 |
+
+### Fused kernel capacity
+
+At 941d323f8f0, .0193 device h. Wide short 553 scored positions mean KL .00007765, p95 .00008551, 100% top-1. Decode at 16 rows failed before launch on program memory capacity, 133824 B required vs 130144 B. Code bytes BRISC 30444, NCRISC 11204, TRISC0/1/2 18448/31060/40568. The FP32 history diagnostic has the smaller six-tile CB13 and about 56 KiB of headroom from the previous live allocation limit. Move 40 KiB to kernel configuration using worker_l1_size 1328 KiB for that path alone. No additional operations or extra traffic. Retired only the two queued duplicates at 479fa263286 and 46ff1fcc95d before launch. The first rerun uses the local four-way sums and new router. Estimate .023 h integration and .07 h device.

@@ -13,6 +13,9 @@ VARIANTS = (
     "INK_MOE_PLANES",
     "INK_MOE_FINE_A",
     "INK_MOE_CACHE",
+    "INK_MOE_SUM",
+    "INK_MOE_AHEAD",
+    "INK_WIDE_GATE_PAIR",
     "INK_LOCAL_QKV",
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
@@ -212,3 +215,8 @@ def paired_cache(variant, visit, raw, kv):
     if active and (raw.shape[0] % 12 or kv.shape[0] != 8 * (raw.shape[0] // 12)):
         raise ValueError("Paired attention requires eight KV planes per physical page")
     return active
+
+
+def worker_l1_bytes(variant):
+    """The six-tile controller scratch on the extended history path releases text space."""
+    return (1328 if float_history(variant) else 1368) * 1024
