@@ -2,16 +2,16 @@ Current item: Test one producer and consumer per expert group instead of eight |
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 06:35 UTC, 18 December
+## Checkpoint at 06:54 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 at 4096 and 32768 took 9.582 and 9.899 ms (59.19%, 58.46%) at a1dd76f021. Earlier 1048576 took 13.587 ms (49.23%). B16 with eight-row expansion at 4096 and 32768 took 36.503 and 37.803 ms (44.55%, 44.07%). | Integrate parallel routing and retime. |
-| Cold prompt through adapter | Candidate 25f77a7651 reached 0.08258/0.92356/8.02633 s at 128/4096/32768 (2.94/8.56/8.00% FPU). 1M arena fits with 199 MB free after traces. | Close the 4K and 32K TTFT gaps and measure 1M. |
-| Served | 0a830ad7c9, 128 in and 128 out at one user, 108.14 tokens/s and TTFT 103.36 ms. Meets Complete. At 16 users 25.28 tokens/s/user and 323.82 aggregate. No host decode sampling in either. | Full sweep and API qualification. |
-| FP32 comparison | 57699002e0 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00184, top-1 99.22% on 7b49aa3a34. | Check all buckets on release configuration and finish the 1M CPU reference. |
+| Sampled decode on seeded KV | B1 4096/32768 took 8.916/9.242 ms (63.62/62.61%) at fbcd334795. Earlier 1048576 took 13.587 ms (49.23%). B16 4096/32768 took 31.451/32.805 ms (51.71/50.78%) at 2e438dd497. | Retime at 1M and close residual gaps. |
+| Cold prompt through adapter | 3f87d27be9 T32768 6.481 s (~9.9% FPU). 1M arena fits with 199 MB free after traces in earlier capacity check. | Close the 4K and 32K TTFT gaps and measure 1M. |
+| Served | 22288b161d, 128 in and 128 out at one user, 119.84 tokens/s and TTFT 92.25 ms. At 16 users 32.05 tokens/s/user and 412.56 aggregate. Zero host samples across both. 4096 and 32768 TTFT 0.754 and 6.468 s. | Complete sweep and API qualification. |
+| FP32 comparison | 3f87d27be9 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00197, top-1 99.22%. | Check all buckets on release configuration and finish the 1M CPU reference. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](device_jobs.csv) links job IDs below to model commits, command lines, exit status and measured device hours. Time, cost and decisions follow in the experiment record.

@@ -201,13 +201,18 @@ void kernel_main() {
         if (!early) {
             publish_gates();
         }
-        for (uint32_t t = 0; t < 3; ++t) {
-            if (lane.position >= 0) {
-                noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);
+        auto write_history = [&]() {
+            for (uint32_t t = 0; t < 3; ++t) {
+                if (lane.position >= 0) {
+                    noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(lane.id) + 1408 * t, 1408);
+                }
             }
-        }
+        };
+#ifndef NEMO_HEAD_WAVES
+        write_history();
         noc_async_write_barrier();
         stamps.mark(8 + u * 3);
+#endif
         cb_wait_front(23, 1);
         stamps.mark(9 + u * 3);
         uint32_t act = get_read_ptr(23);
@@ -239,6 +244,16 @@ void kernel_main() {
         cb_push_back(24, 10);
         cb_push_back(39, 10);
         stamps.mark(3 + u * 3);
+#ifdef NEMO_HEAD_WAVES
+        // Compute is consuming its private scatter now. CB22 cannot be
+        // overwritten until this reader starts the next wave.
+        write_history();
+        noc_async_writes_flushed();
+        stamps.mark(8 + u * 3);
+#endif
     }
+#ifdef NEMO_HEAD_WAVES
+    noc_async_write_barrier();
+#endif
     stamps.write(params_args, 32 + get_arg_val<uint32_t>(7) * 3 + head);
 }
