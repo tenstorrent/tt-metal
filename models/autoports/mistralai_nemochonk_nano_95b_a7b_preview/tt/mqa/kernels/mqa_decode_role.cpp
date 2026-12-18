@@ -1798,12 +1798,18 @@ void kernel_main() {
             NL_pack_reconfig_data_format(cb_wsc);
             mul_bcast_rows_init(cb_const, cb_relu);
             NL_cb_reserve_back(cb_wsc, RT);
-            for (uint32_t rt = 0; rt < RT; ++rt) {
+            for (uint32_t r0 = 0; r0 < RT; r0 += 4) {  // 4 tiles per DST round
+                const uint32_t nr = (RT - r0) < 4 ? (RT - r0) : 4;
                 NL_tile_regs_acquire();
-                mul_tiles_bcast_rows(cb_const, cb_relu, K_SEL16, (2 * rt) >> 5, 0, (2 * rt) & 31);
+                for (uint32_t j = 0; j < nr; ++j) {
+                    const uint32_t rt = r0 + j;
+                    mul_tiles_bcast_rows(cb_const, cb_relu, K_SEL16, (2 * rt) >> 5, j, (2 * rt) & 31);
+                }
                 NL_tile_regs_commit();
                 NL_tile_regs_wait();
-                NL_pack_tile(0, cb_wsc, rt);
+                for (uint32_t j = 0; j < nr; ++j) {
+                    NL_pack_tile(j, cb_wsc, r0 + j);
+                }
                 NL_tile_regs_release();
             }
             NL_cb_push_back(cb_wsc, RT);
