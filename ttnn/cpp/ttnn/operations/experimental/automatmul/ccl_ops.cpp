@@ -904,7 +904,7 @@ Tensor check_tern(const Tensor& t, uint32_t M, uint32_t N, bool row_ok, const ch
     if (s.rank() < 2 || s[-1] != N || !(rows == M || is_row) || !tile32(t) ||
         !(dt == DataType::BFLOAT16 || dt == DataType::BFLOAT8_B || dt == DataType::BFLOAT4_B ||
           dt == DataType::FLOAT32) ||
-        t.storage_type() != tt::tt_metal::StorageType::DEVICE || !t.is_allocated()) {
+        t.storage_type() != StorageType::DEVICE || !t.is_allocated()) {
         throw std::invalid_argument(std::string("automatmul: ") + name + " must be [..., " + std::to_string(M) + ", " +
                                     std::to_string(N) + "]" + (row_ok ? " or [..., 1, " + std::to_string(N) + "]" : "") +
                                     " per die (the output's rows), bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE "
