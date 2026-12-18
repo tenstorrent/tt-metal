@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[4]
@@ -52,3 +53,17 @@ def test_import_keeps_torch_thread_count():
     assert result.returncode == 0, result.stderr
     changed = json.loads(result.stdout.splitlines()[-1])
     assert changed == {}, f"importing these modules changed torch's thread count (before, after): {changed}"
+
+
+@pytest.fixture(scope="module")
+def omp_thread_limit_2():
+    # Module scope, so the limit is set before the per-test fixture in conftest.py reads it.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("OMP_THREAD_LIMIT", "2")
+        yield
+
+
+@pytest.mark.skipif((os.cpu_count() or 1) < 3, reason="needs more than two CPUs")
+def test_thread_count_within_omp_thread_limit(omp_thread_limit_2):
+    # Asking for more threads than OMP_THREAD_LIMIT can give wrong CPU bfloat16 matmuls on some torch builds.
+    assert torch.get_num_threads() == 2
