@@ -77,6 +77,13 @@ def test_ack_ids_give_each_later_pass_its_own_ids():
     assert SCHEDULE.ack_id_bound == 8
 
 
+# The runner logs each rank's ack ids as these runs (acks=), which the CI summary times its stages by.
+def test_ack_ranges_are_runs_of_consecutive_ids_in_run_order():
+    assert [SCHEDULE.ack_ranges(*rank) for rank in SPLIT] == [[(0, 1)], [(1, 3)], [(6, 8)], [(3, 5)]]
+    # One rank over every position (GLM-5.4 SC1): pass 2 jumps past the layers, the coda comes back.
+    assert SCHEDULE.ack_ranges(0, 7) == [(0, 3), (6, 8), (3, 5)]
+
+
 def test_a_looped_model_publishes_no_kv_table(expect_error):
     """A plain model always builds the KV chunk table; a looped one never does, and refuses a run that asks for
     KV migration rather than leaving it silently unmigrated."""
