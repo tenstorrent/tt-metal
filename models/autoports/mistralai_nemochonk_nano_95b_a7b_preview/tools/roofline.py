@@ -203,6 +203,6 @@ if __name__ == "__main__":
     p.add_argument("--len", type=int, default=4096)
     p.add_argument("--s", type=float)
     p.add_argument("--fidelity", default="hifi2")
-    p.add_argument("--aiclk", type=float, default=1350)
+    p.add_argument("--aiclk", type=float, default=950)  # measured AICLK under full-grid matmul (probe RESULTS.md)
     a = ap.parse_args()
     decode(a) if a.cmd == "decode" else prefill(a)
