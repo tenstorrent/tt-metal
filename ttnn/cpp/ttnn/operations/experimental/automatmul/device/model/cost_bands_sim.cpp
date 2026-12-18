@@ -1603,6 +1603,12 @@ void Sim::closed() {
                 lam = std::max(lam, res_load[rk] * double(nj) / double(std::min(Ga, NB)));  // its shared resource
             }
             lam = std::max(lam, q[2] / double(S));  // the senders' page landing
+            // R2D3 (DESIGN.md 2.57): GATHER's lone sender (S = 1): the next chunk's pages come from the band's own
+            // shard cores, inside the rectangles its multicast covers on the same NoC, so they land on links the
+            // multicast holds (one flit a cycle each): each chunk's landing and multicast run one after the other
+            if (pl.gather_in && S == 1) {
+                lam = std::max(lam, mc + q[2]);
+            }
             if (S == 1) {  // the sender's loop: issue return, loop top, the next chunk's issue, pre
                 lam = std::max(lam, riss + us(C::C_RING_TOP) + q[0] +
                                         us(ring_c.has_value() ? C::C_RING_PRE : C::C_RES_PRE));

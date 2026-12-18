@@ -158,6 +158,7 @@ std::optional<Plan> BandsPlanner::build5(
     a.compact = v.compact;
     a.l1b_kb = v.l1b;
     a.cb_room = cb_room_;
+    a.gather_in = gather_in_ && in_l1;  // R2D3
     auto pl = build(w_, epi_, a);
     // GRD: a candidate whose activation broadcasts can refuse each other's path reservation >= 2 hops out (K6) is
     // dropped before pricing (DESIGN.md §1.2 K6)

@@ -44,12 +44,28 @@
 #include <numeric>
 #include <stdexcept>
 
+#include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "clock.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
 namespace {
+
+// R2D3 (DESIGN.md 2.57): debug hook BANDS_GSND (_debug.py): "1" prices a BANDS plan over an L1-sharded input as the
+// GATHER program runs it (BuildArgs::gather_in: its sender rule, one sender per band at P <= 2 with 32-row tiles, and
+// that lone sender's chunk landing serial with its multicast); default off: priced as the interleaved L1 input (four
+// senders), held until its moves (GATHER variants on L1-sharded decode calls) are measured. Read once per
+// debug::set generation, per thread.
+bool gather_snd_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("BANDS_GSND", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 
 constexpr double INF = std::numeric_limits<double>::infinity();
 
@@ -425,7 +441,14 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     const double strip_b = double(uint64_t(wmax) * sh.Kt * w.tb);
     const double ratio = strip_b / double(uint64_t(sh.NB) * sh.m_r * sh.kb * sh.act_tb);
     uint32_t acap = ratio < 0.6 ? (sh.th < 32 ? 131072 : 65536) : (ratio <= 1.5 ? 65536 : 32768);
-    const bool l1_par = a.in_l1 && a.P <= 2 && sh.NB >= 8;
+    // R2D3 (DESIGN.md 2.57): the GATHER program (a.gather_in) splits the chunks over four senders only for bank-major
+    // strips over a long K (bands_program.cpp program_gather's l1_par; w.kt8 > 0 never holds while K is read in natural
+    // order, DESIGN §2.7), else one sender per band at P <= 2 with 32-row tiles; the interleaved L1 input (astream_out)
+    // splits at P <= 2, NB >= 8 (program5)
+    const bool gth = a.gather_in && gather_snd_enabled();  // R2D3: BANDS_GSND
+    const bool l1_par = gth ? (a.in_l1 && a.P <= 2 && sh.NB >= 8 && sh.Da >= sh.NB && w.kt8 > 0 &&
+                                       uint64_t(sh.Kt) * sh.m_r >= 64)
+                                    : (a.in_l1 && a.P <= 2 && sh.NB >= 8);
     if (l1_par) {
         acap = std::min(acap, std::max<uint32_t>(1, sh.NB / 4) * sh.m_r * sh.kb * sh.act_tb);
     }
@@ -478,7 +501,10 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
             ag.band = bi;
             ag.members = members;
             ag.rects = rects;
-            ag.S = bands::act_senders(a.P, sh.th, sh.Da >= sh.NB, l1_par, pl.nchunk, members.size());
+            // (R2D3: GATHER's sender cap, program_gather's gather_senders: four with l1_par or tiny tiles over a
+            // sharded input, else act_senders' rule)
+            ag.S = bands::act_senders(a.P, sh.th, sh.Da >= sh.NB, gth ? (l1_par || sh.th < 32) : l1_par,
+                                      pl.nchunk, members.size());
             std::vector<std::vector<Core>> sides;
             size_t longest = 0;
             for (const auto& r : rects) {
@@ -510,6 +536,7 @@ std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const Build
     pl.P = a.P;
     pl.cs = a.cs;
     pl.in_l1 = a.in_l1;
+    pl.gather_in = a.in_l1 && a.gather_in && gather_snd_enabled();  // R2D3: BANDS_GSND
     pl.out_l1 = a.out_l1;
     if (a.out_l1) {
         pl.out_geo = epi.out_geo;  // ISR-5 (_cost_bands.build out_geo)

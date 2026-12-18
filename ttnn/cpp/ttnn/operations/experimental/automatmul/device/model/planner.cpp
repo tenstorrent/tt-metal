@@ -374,6 +374,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const std::string* fs = std::get_if<std::string>(&force);
     const uint32_t* fP = std::get_if<uint32_t>(&force);
     const bool fnone = std::holds_alternative<std::monostate>(force);
+    // R2D3 (DESIGN.md 2.57): an L1-sharded input (in_sg, set by l1s_choice) is read by the GATHER program: its BANDS
+    // plans are priced with that program's senders
+    bp_.set_gather_in(in_sg != 0 && in_l1);
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
     const bool tiles_only = w_.il || epi_.tra || w_.subdev;
@@ -481,6 +484,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                         a.compact = v.compact;
                         a.l1b_kb = v.l1b;
                         a.cb_room = cb_room_;
+                        a.gather_in = bp_.gather_in() && in_l1;  // R2D3
                         auto pl = build(w_, epi_, a);
                         if (pl && !guard::bands_ok(w_, *pl)) {  // GRD: K6 (DESIGN.md §1.2), as BandsPlanner::build5
                             pl.reset();
