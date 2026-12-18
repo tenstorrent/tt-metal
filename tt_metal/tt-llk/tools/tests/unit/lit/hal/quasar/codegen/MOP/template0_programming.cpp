@@ -33,9 +33,13 @@ inline constexpr auto OP_B      = hal::replay::Range<8, 2> {}.operation();
 inline constexpr auto OP_SKIP_A = hal::replay::Range<10, 2> {}.operation();
 inline constexpr auto OP_SKIP_B = hal::replay::Range<12, 2> {}.operation();
 
+inline constexpr mop::Slot<mop::MopTemplate::Template0> MASK {};
+inline constexpr mop::Slot<mop::MopTemplate::Template0, mop::Bank::Bank1> MASK_BANK1 {};
+inline constexpr mop::Queue<mop::MopTemplate::Template0> MASK_QUEUE {};
+
 extern "C" __attribute__((noinline, used)) void program_a0_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_bank0()
@@ -50,7 +54,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_bank0()
 
 extern "C" __attribute__((noinline, used)) void program_a0_otherwise_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0), mop::otherwise(OP_SKIP_A)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0), mop::otherwise(OP_SKIP_A)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_otherwise_bank0()
@@ -65,7 +69,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_otherwise_b
 
 extern "C" __attribute__((noinline, used)) void program_a0_b_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_B)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_B)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_b_bank0()
@@ -82,7 +86,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_b_bank0()
 
 extern "C" __attribute__((noinline, used)) void program_a0_b_otherwise_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_b_otherwise_bank0()
@@ -99,7 +103,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_b_otherwise
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_bank0()
@@ -117,7 +121,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_bank0()
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_otherwise_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3), mop::otherwise(OP_SKIP_A)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3), mop::otherwise(OP_SKIP_A)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_otherwise_bank0()
@@ -135,7 +139,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_otherwis
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_b_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_bank0()
@@ -155,7 +159,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_bank0(
 
 extern "C" __attribute__((noinline, used)) void program_a0_a3_b_otherwise_bank0()
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherwise_bank0()
@@ -176,9 +180,9 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
 extern "C" __attribute__((noinline, used)) void program_a0_a3_b_otherwise_bank1()
 {
     constexpr auto body = mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B));
-    const auto program  = mop::program<mop::Bank::Bank1>(body);
-    program.run<9, 0x145u>();
-    hal::run(program.operation<9, 0x145u, mop::MaskHigh::Preset>());
+    MASK_BANK1.program(body);
+    MASK_BANK1.run<9, 0x145u>();
+    hal::run(MASK_BANK1.operation<9, 0x145u, mop::MaskHigh::Preset>());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherwise_bank1()
@@ -201,9 +205,9 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
 
 extern "C" __attribute__((noinline, used)) void program_queued_a0()
 {
-    const auto program = mop::program_queued(mop::foreach_mask_bit(mop::if_clear(OP_A0)));
-    program.run<4, 0u, mop::MaskHigh::Auto, mop::BankAction::Keep>();
-    hal::run(program.operation<4>());
+    MASK_QUEUE.program(mop::foreach_mask_bit(mop::if_clear(OP_A0)));
+    MASK_QUEUE.run<4, 0u, mop::MaskHigh::Auto, mop::BankAction::Keep>();
+    hal::run(MASK_QUEUE.operation<4>());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_queued_a0()
@@ -219,7 +223,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_a0()
 
 extern "C" __attribute__((noinline, used)) void program_queued_a0_a3_b_otherwise()
 {
-    mop::program_queued(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
+    MASK_QUEUE.program(mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_queued_a0_a3_b_otherwise()
@@ -238,7 +242,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_a0_a3_b
 
 extern "C" __attribute__((noinline, used)) void program_runtime_operations(hal::Operation a0, hal::Operation mid, hal::Operation skip_a0)
 {
-    mop::program(mop::foreach_mask_bit(mop::if_clear(a0, mid, mid, mid), mop::otherwise(skip_a0)));
+    MASK.program(mop::foreach_mask_bit(mop::if_clear(a0, mid, mid, mid), mop::otherwise(skip_a0)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_runtime_operations(

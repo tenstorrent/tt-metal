@@ -137,7 +137,7 @@ extern "C" __attribute__((noinline, used)) void program_mop_with_replay()
     namespace rwc = hal::rwc;
     constexpr rwc::Counters advance {.src_b = rwc::Step(4u), .dest = rwc::Set(16u)};
     const auto row_epilogue = replay::record<16>(rwc::operation::set<advance>());
-    mop::program(mop::outer<1>(mop::inner<4>(row_epilogue.operation())));
+    mop::Slot<mop::MopTemplate::Template1>::program(mop::outer<1>(mop::inner<4>(row_epilogue.operation())));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_replay()

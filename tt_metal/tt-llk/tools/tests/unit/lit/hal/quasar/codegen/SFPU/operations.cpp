@@ -686,7 +686,7 @@ extern "C" __attribute__((noinline, used)) void mop_sfpu_program()
     constexpr auto store_op = sfpu::operation::store<sfpu::Store {.source = LReg::L0, .address_modifier = rwc::addr_mod<3>}>();
     constexpr auto done_op  = sfpu::operation::store<sfpu::Store {.source = LReg::L0, .address_modifier = rwc::addr_mod<3>, .done = true}>();
     constexpr auto config   = mop::outer<1u>(mop::inner<4u>(load_op, store_op)).last_outer(done_op);
-    mop::program(config);
+    mop::Slot<mop::MopTemplate::Template1>::program(config);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_mop_sfpu_program()

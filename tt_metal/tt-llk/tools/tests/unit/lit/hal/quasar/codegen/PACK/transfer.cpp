@@ -235,7 +235,7 @@ extern "C" __attribute__((noinline, used)) void reference_rv_pack_untilize(
 
 extern "C" __attribute__((noinline, used)) void program_mop_with_pack()
 {
-    hal::mop::program(hal::mop::outer<1u>(
+    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::outer<1u>(
         pack::Packer0.counters().operation().reset_src(),
         hal::mop::inner<4u>(
             pack::Packer0.operation().tile_inc<pack::DataValid::Clear, pack::Tile {.src_tile = 1u, .dst_tile = 1u}>(tdma::buffer_descriptor<0>),

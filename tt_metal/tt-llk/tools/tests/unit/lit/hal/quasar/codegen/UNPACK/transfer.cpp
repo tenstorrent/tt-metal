@@ -282,7 +282,7 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_misc(co
 
 extern "C" __attribute__((noinline, used)) void program_mop_with_unpack()
 {
-    hal::mop::program(hal::mop::outer<1u>(
+    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::outer<1u>(
         unp::Unpacker1.operation().clear<unp::ClearConfig {.dvalid = unp::DataValid::Set}>(),
         hal::mop::inner<4u>(
             unp::Unpacker0.operation().tile_inc<unp::DataValid::Set, unp::Tile {.src_tile = 1u}>(tdma::buffer_descriptor<0>),
