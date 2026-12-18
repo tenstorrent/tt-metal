@@ -9,6 +9,7 @@
 
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/llk_operand_offset.h"
 #include "api/scratchpad_binding_token.h"
 #include "experimental/kernel_args.h"
 
@@ -100,17 +101,20 @@ public:
     [[nodiscard]] constexpr DataFormat get_dataformat() const noexcept { return data_format_; }
 
 #if defined(COMPILE_FOR_TRISC)
-    // Returns the LLKOperand pointing to the base address of the scratchpad
+    // Returns the LLKOperand that starts `offset` tiles of Operand after the base address of the scratchpad
     // Functionalities meant to be used with LLKOperand for LLK 2.0
     //
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<scratchpad::token>)
+    // - offset: Where the operand starts in the scratchpad; LLK ops index tiles from there. (default: the base)
     //
     // In LLK debug mode, the operand carries the scratchpad's size, so that LLK ops check that each tile they touch is
     // inside the scratchpad.
     template <typename Operand>
-    [[nodiscard]] Operand operand() const noexcept {
-        return operand_at<Operand>(/*offset_bytes=*/0);
+    [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
+        // tile_stride_words is in 16-byte L1 words.
+        const uint32_t tile_bytes = tile_stride_words(Operand::descriptor) * 16;
+        return operand_at<Operand>(offset.num_tiles * tile_bytes);
     }
 #endif
 
