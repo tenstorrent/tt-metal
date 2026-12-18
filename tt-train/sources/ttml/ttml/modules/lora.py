@@ -29,6 +29,24 @@ from .parameter import Parameter
 from _ttml.modules import RunMode
 
 
+class _SumGradAcrossTP(ttml.autograd.Function):
+    """Identity forward, all-reduce (sum) of the gradient across the TP axis in backward.
+
+    A column-parallel LoRA keeps ``lora_A`` replicated while ``lora_B`` is
+    column-sharded, so each TP rank's ``dA`` only covers its output columns.
+    Summing across TP keeps every rank's ``lora_A`` bit-identical across steps.
+    """
+
+    @staticmethod
+    def forward(ctx, input, cluster_axis):
+        ctx.cluster_axis = cluster_axis
+        return input.get_value()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return ttml.core.distributed.all_reduce(grad_output, cluster_axis=ctx.cluster_axis)
+
+
 @dataclass
 class LoraConfig:
     """Configuration for LoRA (Low-Rank Adaptation) injection.
@@ -182,7 +200,8 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         lora_input = x
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             lora_input = ttml.ops.dropout.dropout(x, self.dropout_prob)
-        h = ttml.ops.linear.linear(lora_input, self.lora_A.tensor, None)
+        lora_A = _SumGradAcrossTP.apply(self.lora_A.tensor, self.cluster_axis)
+        h = ttml.ops.linear.linear(lora_input, lora_A, None)
         lora_update = ttml.ops.linear.linear(h, self.lora_B.tensor, None)
         if self.gather_output:
             lora_update = gather_features(lora_update, self.cluster_axis)

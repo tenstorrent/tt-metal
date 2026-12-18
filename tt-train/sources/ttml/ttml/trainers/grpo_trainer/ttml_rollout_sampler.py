@@ -81,10 +81,14 @@ class TTMLRolloutSampler(RolloutSampler):
         base = model.model if isinstance(model, LoraModel) else model
         if isinstance(base, Qwen3):
             self._kind = "qwen3"
+        elif type(base).__name__ == "Qwen38Transformer":
+            self._kind = "qwen38"
         elif isinstance(base, Llama):
             self._kind = "llama"
         else:
-            raise TypeError(f"TTMLRolloutSampler supports ttml Llama and Qwen3 models, got {type(model).__name__}")
+            raise TypeError(
+                f"TTMLRolloutSampler supports ttml Llama, Qwen3, and Qwen38 models, got {type(model).__name__}"
+            )
 
         self._model = model
         self._tokenizer = tokenizer
@@ -168,6 +172,13 @@ class TTMLRolloutSampler(RolloutSampler):
             self._kv_cache.reset()
             return self._kv_cache
 
+        if self._kind == "qwen38":
+            from ttml.models.qwen38 import Qwen38HybridCache
+
+            self._kv_cache = Qwen38HybridCache(self._num_layers)
+            self._kv_cache_B = B_local
+            return self._kv_cache
+
         # Qwen3: fresh instance per generate() so the lazy-init picks up any
         # batch-size change and .clear() at the end returns DRAM cleanly.
         self._kv_cache = Qwen3KVCache(self._num_layers, self._max_seq_len)
@@ -180,6 +191,9 @@ class TTMLRolloutSampler(RolloutSampler):
             return self._model(
                 x, mask, kv_cache=kv, new_tokens=new_tokens, unpadded_token_positions=unpadded_token_positions
             )
+        if self._kind == "qwen38":
+            pos_offset = kv.get_seq_length() if kv is not None else 0
+            return self._model(x, mask, past_key_values=kv, position_offset=pos_offset)
         return self._model(x, mask, past_key_values=kv, unpadded_token_positions=unpadded_token_positions)
 
     def _unpadded_token_positions_decode(self, positions: np.ndarray) -> "ttml.autograd.Tensor":
@@ -428,7 +442,12 @@ class TTMLRolloutSampler(RolloutSampler):
                         break
 
                     cur_pos = self._cache_position(kv)
-                    cache_len = round_up_to_tile(cur_pos + 1) if self._kind == "llama" else self._max_seq_len
+                    if self._kind == "llama":
+                        cache_len = round_up_to_tile(cur_pos + 1)
+                    elif self._kind == "qwen38":
+                        cache_len = cur_pos + 1
+                    else:
+                        cache_len = self._max_seq_len
                     decode_mask = self._decode_causal_mask_right_padded(cur_pos, cache_len, pad_positions)
 
                     # Llama's tile-pad trick: pad the single-token input up to a

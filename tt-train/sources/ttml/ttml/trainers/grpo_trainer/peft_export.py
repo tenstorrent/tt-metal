@@ -47,6 +47,19 @@ ALL_LINEAR_PROJECTIONS: Tuple[str, ...] = (
     "down_proj",
 )
 
+QWEN38_ALL_LINEAR_PROJECTIONS: Tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "out_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+
 # Map HF projection leaf names to ttml module patterns per model architecture.
 _HF_TO_TTML_TARGETS: Dict[str, Dict[str, str]] = {
     "qwen3": {
@@ -57,6 +70,18 @@ _HF_TO_TTML_TARGETS: Dict[str, Dict[str, str]] = {
         "gate_proj": r"\bgate_proj$",
         "up_proj": r"\bup_proj$",
         "down_proj": r"\bdown_proj$",
+    },
+    "qwen38": {
+        "q_proj": r"self_attn\.q_proj$",
+        "k_proj": r"self_attn\.k_proj$",
+        "v_proj": r"self_attn\.v_proj$",
+        "o_proj": r"self_attn\.o_proj$",
+        "in_proj_qkv": r"linear_attn\.in_proj_qkv$",
+        "in_proj_z": r"linear_attn\.in_proj_z$",
+        "out_proj": r"linear_attn\.out_proj$",
+        "gate_proj": r"mlp\.gate_proj$",
+        "up_proj": r"mlp\.up_proj$",
+        "down_proj": r"mlp\.down_proj$",
     },
     "llama": {
         "q_proj": r"\bqkv_linear$",
@@ -77,19 +102,20 @@ def resolve_lora_target_modules(model_type: str, target_modules: Sequence[str] |
     through unchanged. Duplicate resolved patterns are deduplicated while
     preserving order.
     """
+    all_leaves = QWEN38_ALL_LINEAR_PROJECTIONS if model_type == "qwen38" else ALL_LINEAR_PROJECTIONS
     if isinstance(target_modules, str):
-        requested: Sequence[str] = ALL_LINEAR_PROJECTIONS if target_modules == "all-linear" else [target_modules]
+        requested: Sequence[str] = all_leaves if target_modules == "all-linear" else [target_modules]
     else:
         requested = list(target_modules)
         if not requested:
-            requested = ALL_LINEAR_PROJECTIONS
+            requested = all_leaves
 
     mapping = _HF_TO_TTML_TARGETS.get(model_type, {})
     resolved: List[str] = []
     seen = set()
     for target in requested:
         if target == "all-linear":
-            for leaf in ALL_LINEAR_PROJECTIONS:
+            for leaf in all_leaves:
                 pat = mapping.get(leaf, leaf)
                 if pat not in seen:
                     seen.add(pat)
@@ -270,6 +296,51 @@ def build_adapter_config(
     }
 
 
+def _extract_qwen38_peft_tensors(base: Any) -> Tuple[Dict[str, np.ndarray], List[str]]:
+    """Extract HuggingFace PEFT tensors from a Qwen3.8 hybrid LoraModel (Gated Attention + Gated DeltaNet + MLP)."""
+    tensors: Dict[str, np.ndarray] = {}
+    targets_seen: List[str] = []
+
+    def _record_target(leaf: str) -> None:
+        if leaf not in targets_seen:
+            targets_seen.append(leaf)
+
+    for i, layer in enumerate(base.layers):
+        prefix = f"{PEFT_PREFIX}model.layers.{i}"
+        if layer.is_full_attention:
+            attn = layer.self_attn
+            for leaf in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                mod = getattr(attn, leaf)
+                if _is_lora_layer(mod):
+                    a_np = _tensor_to_2d_float32(mod.lora_A.tensor)
+                    b_np = _tensor_to_2d_float32(mod.lora_B.tensor)
+                    tensors[f"{prefix}.self_attn.{leaf}.lora_A.weight"] = a_np
+                    tensors[f"{prefix}.self_attn.{leaf}.lora_B.weight"] = b_np
+                    _record_target(leaf)
+        else:
+            gdn = layer.linear_attn
+            for leaf in ("in_proj_qkv", "in_proj_z", "out_proj"):
+                mod = getattr(gdn, leaf)
+                if _is_lora_layer(mod):
+                    a_np = _tensor_to_2d_float32(mod.lora_A.tensor)
+                    b_np = _tensor_to_2d_float32(mod.lora_B.tensor)
+                    tensors[f"{prefix}.linear_attn.{leaf}.lora_A.weight"] = a_np
+                    tensors[f"{prefix}.linear_attn.{leaf}.lora_B.weight"] = b_np
+                    _record_target(leaf)
+
+        mlp = layer.mlp
+        for leaf in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(mlp, leaf)
+            if _is_lora_layer(mod):
+                a_np = _tensor_to_2d_float32(mod.lora_A.tensor)
+                b_np = _tensor_to_2d_float32(mod.lora_B.tensor)
+                tensors[f"{prefix}.mlp.{leaf}.lora_A.weight"] = a_np
+                tensors[f"{prefix}.mlp.{leaf}.lora_B.weight"] = b_np
+                _record_target(leaf)
+
+    return tensors, targets_seen
+
+
 def _to_torch_dtype(dtype: Any) -> torch.dtype:
     if dtype in (np.float32, torch.float32, "float32", "fp32"):
         return torch.float32
@@ -326,11 +397,14 @@ def export_peft_adapter(
 
     if isinstance(base, Qwen3):
         np_tensors, target_leaves = _extract_qwen3_peft_tensors(base)
+    elif type(base).__name__ == "Qwen38Transformer":
+        np_tensors, target_leaves = _extract_qwen38_peft_tensors(base)
     elif isinstance(base, Llama):
         np_tensors, target_leaves = _extract_llama_peft_tensors(base)
     else:
         raise TypeError(
-            f"export_peft_adapter supports Qwen3 and Llama LoraModel instances, got base {type(base).__name__}"
+            f"export_peft_adapter supports Qwen3, Qwen38Transformer, and Llama LoraModel instances, "
+            f"got base {type(base).__name__}"
         )
 
     if not np_tensors:
