@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#ifdef INK_MOE_SUM
+#include "api/compute/eltwise_unary/fill.h"
+#endif
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
 #endif
@@ -151,7 +154,30 @@ inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
 #endif
     split.push_back(8);
     split.wait_front(8);
+#ifdef INK_MOE_SUM
+    // Accumulate a short interval into tiles 2 and 3. Merge the FP32
+    // high and low faces separately into tiles 0 and 1. Boundaries of W2
+    // groups are relative to an expert, independent of batch composition.
+    static_assert(INK_MOE_SUM >= 1 && INK_MOE_SUM <= 3);
+    constexpr uint32_t gate = INK_MOE_SUM == 1 ? 8 : INK_MOE_SUM == 2 ? 4 : 1;
+    constexpr uint32_t down = INK_MOE_SUM == 1 ? 9 : INK_MOE_SUM == 2 ? 3 : 1;
+    constexpr uint32_t span = X == 0 ? gate : down;
+    matmul_block_k<true>(60, W, 0, w, dst + 2, 0, Columns, 1, 8, 8, 0);
+    split.pop_front(8);
+    if ((x + 1) % span == 0) {
+        add_binary_tile_init();
+        for (unsigned c = 0; c < Columns; ++c) {
+            add_binary_tile(dst + c, dst + 2 + c, dst + c);
+        }
+        fill_tile_init();
+        for (unsigned c = 0; c < Columns; ++c) {
+            fill_tile(dst + 2 + c, 0.0f);
+        }
+        matmul_block_init<true>(60, W, 0, Columns, 1, 8);
+    }
+#else
     matmul_block_k<true>(60, W, 0, w, dst, 0, Columns, 1, 8, 8, 0);
     split.pop_front(8);
+#endif
 }
 }  // namespace ink::moe

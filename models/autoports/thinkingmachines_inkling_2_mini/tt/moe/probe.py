@@ -57,7 +57,19 @@ def validate_grid(mesh, root, *, extended=False):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagnostic=(), planes=1, fine_a=False):
+def program(
+    tensors,
+    rows,
+    writer_rows=0,
+    early=False,
+    *,
+    precision=None,
+    diagnostic=(),
+    planes=1,
+    fine_a=False,
+    route_sum=False,
+    expert_sum=0,
+):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -87,6 +99,14 @@ def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagno
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if route_sum:
+        if tuple(weights[0].shape) != (32, 2304, 32):
+            raise ValueError("Router sums require eight route planes")
+        flags.append(("INK_ROUTE_SUM", "1"))
+    if expert_sum:
+        if planes != 8 or expert_sum not in (1, 2, 3):
+            raise ValueError("Expert sums require eight projection planes and mode 1, 2 or 3")
+        flags.append(("INK_MOE_SUM", str(expert_sum)))
     if fine_a:
         if planes != 8:
             raise ValueError("Packed activation tails require eight planes")

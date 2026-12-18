@@ -62,6 +62,7 @@ def program(
     planes=1,
     fine_a=False,
     route_sum=False,
+    expert_sum=0,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -120,6 +121,10 @@ def program(
         if tuple(weights[0].shape) != (32, 2304, 32) or router_pair:
             raise ValueError("Four router partials require eight planes with one input slab")
         flags.append(("INK_ROUTE_SUM", "1"))
+    if expert_sum:
+        if planes != 8 or expert_sum not in (1, 2, 3):
+            raise ValueError("Expert sums require eight projection planes and mode 1, 2 or 3")
+        flags.append(("INK_MOE_SUM", str(expert_sum)))
     if fine_a:
         if planes != 8:
             raise ValueError("Packed activation tails require eight planes")
@@ -328,6 +333,10 @@ def launch(
     planes=1,
     fine_a=False,
     route_sum=False,
+    expert_sum=0,
+    mask_cache=False,
+    mask_ahead=False,
+    paired_gate=False,
 ):
     """All fast modes preserve ordered FP32 sums.
 
@@ -359,9 +368,12 @@ def launch(
             options.update(exchange="columns", parallel=True, share=low_x is not None or rows >= 512)
         if fast == 3 and low_x is not None and rows <= 1024:
             options.update(dual=True, spread=True)
+    if planes != 8 and (mask_cache or mask_ahead or paired_gate):
+        raise ValueError("Mask scheduling options require eight projection planes")
     if planes == 8:
         # Keep one exact accumulation order at every length, including tail chunks.
-        options = dict(resident=True, experiment="TMXACD", team_mesh=team_mesh)
+        mode = "TMXACD" + ("O" if paired_gate else "") + ("8" if mask_cache else "") + ("9" if mask_ahead else "")
+        options = dict(resident=True, experiment=mode, team_mesh=team_mesh)
     desc = program(
         x,
         weights,
@@ -372,6 +384,7 @@ def launch(
         planes=planes,
         fine_a=fine_a,
         route_sum=route_sum,
+        expert_sum=expert_sum,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

@@ -109,6 +109,13 @@ inline void project_pair(
 #ifdef INK_MOE_SCATTER_DM
     uint32_t in_flight = 0;
 #endif
+#ifdef INK_MOE_SUM
+    // The second row's destination pair now holds the first row's
+    // local partials. Each W2 restore must obey the same grouping.
+    constexpr bool pair_rows = false;
+#else
+    constexpr bool pair_rows = true;
+#endif
     bool load = true;
     for (uint32_t g = 0; g < count; g += 4) {
         activation.wait_front(36);
@@ -120,7 +127,7 @@ inline void project_pair(
 #else
             constexpr bool distinct = false;
 #endif
-            const uint32_t n = (j % 2 == 0 && (distinct || (retire & (1u << j)) == 0)) ? 2 : 1;
+            const uint32_t n = (pair_rows && j % 2 == 0 && (distinct || (retire & (1u << j)) == 0)) ? 2 : 1;
             const uint32_t pages = 2 * n;
 #if defined(TRISC_PACK) && !defined(INK_MOE_RESTORE_DM)
             if (!pending) {
@@ -191,7 +198,8 @@ inline void project_pair(
                 const uint32_t next = g + j + n;
                 const auto* list = plan->list[part];
                 const bool pair =
-                    (next % 2 == 0 && next + 1 < count && plan->expert[list[next]] == plan->expert[list[next + 1]]);
+                    (pair_rows && next % 2 == 0 && next + 1 < count &&
+                     plan->expert[list[next]] == plan->expert[list[next + 1]]);
                 // A different expert in either pair could alias a pending
                 // token in the other. Defer that restore until after scatter.
 #ifdef INK_MOE_DISJOINT

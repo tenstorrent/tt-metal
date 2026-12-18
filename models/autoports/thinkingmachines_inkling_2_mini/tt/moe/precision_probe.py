@@ -97,6 +97,8 @@ def check(
     planes=1,
     route_planes=1,
     fine_a=False,
+    route_sum=False,
+    expert_sum=0,
 ):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -148,6 +150,8 @@ def check(
                     diagnostic=flags,
                     planes=planes,
                     fine_a=fine_a,
+                    route_sum=route_sum,
+                    expert_sum=expert_sum,
                 )
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
                 data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
@@ -203,6 +207,8 @@ def main():
     ap.add_argument("--planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--route-planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--fine-a", action="store_true")
+    ap.add_argument("--route-sum", action="store_true")
+    ap.add_argument("--expert-sum", type=int, choices=(0, 1, 2, 3), default=0)
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
@@ -266,6 +272,8 @@ def main():
                 args.planes,
                 args.route_planes,
                 args.fine_a,
+                args.route_sum,
+                args.expert_sum,
             )
     finally:
         ttnn.close_mesh_device(mesh)

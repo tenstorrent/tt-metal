@@ -86,6 +86,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:48 | First joint masked projections | 0.05 | 0.006 | a92f48f87c failed during JIT. Enabled TRISC2 RVV in the isolated decoder descriptor. |
 | 22:51 | Bound FP32 accumulation order on CPU | 0.08 | 0.02 | Sequential tile-order cumsum raised relative W13 error from 1.95–2.14 to 1.95–2.15 ppm, excluding TT rounding. |
 | 22:52 | Isolate projection gain and orthogonal error | 0.12 | 0.04 | Native DM and three TRISC builds passed. FP64 row-zero reconstruction within 0.37 ppm of W13 after fitting the outer factor and 0.29 ppm of the saved MoE after TP. |
+| 22:55 | Merge short expert sums in SFPU | 0.16 | 0.07 | All three modes compiled for both programs, including a joint build with router sums and FINE_A. |
 
 ### Device results on 8f3296e606b
 
@@ -530,3 +531,11 @@ The module tt.moe.dot_probe projects true checkpoint inputs through a full 2304-
 The device returns the high and low FP32 accumulators separately. Compare each with FP64 products on exactly the same BF16 inputs. For y with reference r the signed gain error is dot(y−r,r)/dot(r,r). Subtracting this times r leaves the orthogonal residual. Report both and the overall relative L2 error in parts per million. The FP32 input measurement includes the additional two-term representation error.
 
 For one through four groups, independent FP32 sums stay in DEST for the full projection and use up to three SFPU adds per tile at completion. Additional groups reload the previous sum from CB49 every three partials. The 27.31 µs matrix floor per worker is unchanged at 72 × 8 tiles of HiFi4 at 1350 MHz. The extra SFPU floor for four groups is at least 3 × 32 instructions or 71 ns per projection.
+
+### Merging short sums in expert projections
+
+INK_MOE_SUM requires INK_MOE_PLANES=8. Equivalent probe arguments are --expert-sum 1, 2 or 3 and --planes 8. The prefill launcher accepts expert_sum, mask_cache, mask_ahead and paired_gate. The latter three select the 8, 9 and O scheduling options independently. Use --route-sum with --route-planes 8 to enable the separate router control.
+
+Mode 1 accumulates eight K tiles in W13 or nine in W2. Mode 2 uses four or three tiles. Mode 3 uses one tile. W2 partials end at expert boundaries and are added in expert order. W13 and W2 keep the current partial in DEST tiles 2 and 3 and the running sum in 0 and 1. In prefill, one row of two output tiles can now be live at a time. No input, weight or CB layouts change.
+
+A decode wave adds and clears 26, 60 or 216 FP32 tiles. With 32 lanes per vector, the additional arithmetic bound is 1.23, 2.84 or 10.24 µs per wave at 1350 MHz, before loads, stores, setup and synchronization. All performance and accuracy claims require device validation.
