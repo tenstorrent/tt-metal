@@ -256,6 +256,9 @@ void kernel_main() {
         const uint32_t per_col = get_arg_val<uint32_t>(RA_NOUT) & 0xFF;
         const uint32_t ncol = get_arg_val<uint32_t>(RA_NOUT) >> 8;
         const uint32_t dst = attn + (head * HDT + part * HDTR) * TB;
+        // never before this layer's q/k/v arrived: with no active user there are no partials, and the zero output
+        // must not reach the M cores' buffer (or SEM_ATTN) while they are still in an earlier stage
+        noc_semaphore_wait_min(reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_H)), 1);
         const uint32_t oidx = head / (NQH / per_col);
         for (uint32_t c = 0; c < ncol; ++c) {
             const uint32_t oc = get_arg_val<uint32_t>(RA_OUTS + c * per_col + oidx);

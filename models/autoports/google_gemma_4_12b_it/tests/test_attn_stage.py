@@ -574,6 +574,8 @@ def main():
                     and r.get("cache_unchanged", True)
                 )
                 good = good and max(r["kv_write_relerr"]) < 0.05
+                # outputs only after the H stage finished (the M cores' buffer is in use before)
+                good = good and r["phases"]["rout"] > r["phases"]["hout"]
                 if "pcc_gold" in r:
                     good = good and r["pcc_gold"] > 0.995
                 ok &= good
