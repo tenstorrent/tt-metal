@@ -91,6 +91,10 @@ void kernel_main() {
     const uint32_t waves = meta.read_tile_value<uint32_t>(0, 0);
     [[maybe_unused]] const uint32_t plan_addr = meta.get_tile_address(0);
     const uint32_t tiles = (rows + 31) / 32;
+#ifdef INK_MOE_OUTER
+    DataflowBuffer factors(52);
+    factors.wait_front(1);
+#endif
     result.reserve_back(tiles);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         tilize_rows<7>();
@@ -99,11 +103,22 @@ void kernel_main() {
         tile_regs_acquire();
         project_into<0, 1, 8>(0);
         project_into<0, 1, 8>(1);
+#ifdef INK_MOE_OUTER
+        const auto gate_factor = factors.read_tile_value<uint32_t>(0, 2 * wave);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, gate_factor);
+        mul_unary_tile(1, gate_factor);
+#endif
         situ_glu_tile_init();
         situ_glu_tile(0, 1, 0);
         load_scalar_tile<45>(2);
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0);
+#ifdef INK_MOE_OUTER
+        const auto down_factor = factors.read_tile_value<uint32_t>(0, 2 * wave + 1);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, down_factor);
+#endif
         store_tiles<46>();
         x.pop_front(72);
 
@@ -162,6 +177,9 @@ void kernel_main() {
         partial.pop_front(8);
 #endif
     }
+#ifdef INK_MOE_OUTER
+    factors.pop_front(1);
+#endif
     meta.pop_front(plan_pages);
     result.push_back(tiles);
 }

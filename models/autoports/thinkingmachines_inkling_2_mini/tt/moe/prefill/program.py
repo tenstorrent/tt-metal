@@ -18,7 +18,15 @@ def program(x, weights, out, rows, *, records=None, exact=False):
         raise ValueError("Expected row-major BF16 input")
     if out.dtype != ttnn.float32 or out.layout != ttnn.TILE_LAYOUT:
         raise ValueError("Expected tiled FP32 rank output")
+    if len(weights) not in (4, 5):
+        raise ValueError("Expected router, bias, gate/up, down, and optional factors")
+    scaled = len(weights) == 5
+    if scaled:
+        factor = weights[4]
+        if tuple(factor.shape) != (32, 32) or factor.dtype != ttnn.float32 or factor.layout != ttnn.TILE_LAYOUT:
+            raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     coords, cores = workers(72)
+    flags = [("INK_MOE_OUTER", "1")] if scaled else []
     compute = fp32_compute_config(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()),
@@ -33,9 +41,10 @@ def program(x, weights, out, rows, *, records=None, exact=False):
             kernel(
                 "../moe/prefill/reader.cpp",
                 cores,
-                weights,
+                weights[:4],
                 ttnn.ReaderConfigDescriptor(),
-                [(c, [*addresses, i, rows]) for i, c in enumerate(coords)],
+                [(c, [*addresses[:4], i, rows, *addresses[4:]]) for i, c in enumerate(coords)],
+                flags,
             ),
             kernel(
                 "../moe/prefill/writer.cpp",
@@ -51,7 +60,7 @@ def program(x, weights, out, rows, *, records=None, exact=False):
                 [],
                 compute,
                 [(c, [i, rows]) for i, c in enumerate(coords)],
-                [("INK_MOE_EXACT", "1")] if exact else [],
+                flags + ([("INK_MOE_EXACT", "1")] if exact else []),
             ),
         ],
         cbs=[
@@ -69,6 +78,7 @@ def program(x, weights, out, rows, *, records=None, exact=False):
             buffer(cores, 48, ttnn.bfloat16, 18),
             buffer(cores, 49, ttnn.float32, 1 if exact else 8),
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
+            *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (6, 7)],

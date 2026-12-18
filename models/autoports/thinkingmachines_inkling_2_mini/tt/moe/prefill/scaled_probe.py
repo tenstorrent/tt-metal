@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Compare grouped scaled prefill with the decoder at every position on the short golden."""
+
+import argparse
+import os
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ....reference.weights import Checkpoint
+from ...platform_probe import traced_us
+from ...roofline import VISITS
+from ..precision_probe import scaled_pack
+from ..probe import program as decoder_program
+from ..probe import stats, upload, validate_grid
+from ..scaled import factor_tile
+from .program import program
+
+
+def decode(mesh, weights, hi, lo, mode):
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+    )
+    all_partials = []
+    all_records = []
+    for i in range(0, len(hi), 16):
+        n = min(len(hi) - i, 16)
+        packed = torch.zeros(32, 2304, dtype=torch.bfloat16)
+        packed[:n] = hi[i : i + n]
+        if "X" in mode:
+            packed[16 : 16 + n] = lo[i : i + n]
+        tensors = [upload(mesh, packed), *weights, out]
+        ttnn.generic_op(tensors, decoder_program(tensors, n, 3, precision=mode.replace("S", "")))
+        data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+        all_partials.append(data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :n])
+        records = data[:, 72].reshape(4, 2, 16, 2, 16).transpose(2, 3).reshape(4, 64, 16)
+        all_records.append(records[:, 16 : 16 + n].view(torch.int32))
+    return torch.cat(all_partials, 1), torch.cat(all_records, 1)
+
+
+def check(mesh, root, visit, sizes, modes):
+    golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
+    g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
+    ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
+    packed, factors = scaled_pack(ckpt, VISITS[visit])
+    weights = [upload(mesh, packed[0][0]), upload(mesh, packed[0][1])]
+    for c in (2, 3):
+        weights.append(upload(mesh, torch.cat([p[c] for p in packed]), shard=True))
+    weights.append(upload(mesh, factor_tile(factors)))
+    del packed
+    x = g["mlp_input"][: max(sizes)]
+    hi = x.bfloat16()
+    lo = (x - hi.float()).bfloat16()
+    for mode in modes:
+        print("visit", visit, "mode", mode, flush=True)
+        expected, reference = decode(mesh, weights, hi, lo, mode)
+        assert torch.equal(reference, reference[0].expand_as(reference))
+        for rows in sizes:
+            padded = (rows + 31) // 32 * 32
+            select = torch.arange(rows) % len(x)
+
+            def input_rows(src):
+                dense = torch.zeros(padded, 2304, dtype=torch.bfloat16)
+                dense[:rows] = src[select]
+                return ttnn.to_device(
+                    ttnn.from_torch(
+                        dense,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                    ),
+                    mesh,
+                )
+
+            inputs = input_rows(hi)
+            out = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([padded, 2304]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
+            records = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
+            desc = program(inputs, weights, out, rows, records=records, exact=True)
+            tensors = [inputs, *weights, records, out]
+            us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=4)
+            partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+            routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
+            actual = (
+                routes.reshape(4, -1, 2, 16, 2, 16)
+                .transpose(3, 4)
+                .reshape(4, -1, 64, 16)[:, :, :32]
+                .reshape(4, -1, 16)[:, :rows]
+            )
+            assert torch.equal(actual, reference[:, select])
+            assert not torch.count_nonzero(partials[:, rows:])
+            data = partials[:, :rows]
+            changes = (actual[0, :, :8].sort(1).values != g["router_ids"][select].sort(1).values).any(1)
+            result = (data[0] + data[1]) + (data[2] + data[3])
+            err, gain = stats(result, g["moe"][select])
+            aligned = stats(result[~changes], g["moe"][select][~changes])[0]
+            delta = float((data - expected[:, select]).abs().max())
+            print(
+                f"rows {rows} trace {us:.2f} us delta {delta:.6g} route changes {int(changes.sum())} FP32 {err:.6g} gain {gain:.7g} same-route {aligned:.6g}",
+                flush=True,
+            )
+            torch.testing.assert_close(data, expected[:, select], rtol=0, atol=0)
+            assert aligned < 0.015
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
+    ap.add_argument("--rows", nargs="+", type=int, default=[17, 128, 512, 579, 2048])
+    ap.add_argument("--modes", nargs="+", choices=["S"], default=["S"])
+    args = ap.parse_args()
+    torch.set_num_threads(4)
+    root = Path(os.environ["TT_METAL_HOME"])
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+    )
+    try:
+        validate_grid(mesh, root)
+        for visit in args.visits:
+            check(mesh, root, visit, args.rows, args.modes)
+    finally:
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()

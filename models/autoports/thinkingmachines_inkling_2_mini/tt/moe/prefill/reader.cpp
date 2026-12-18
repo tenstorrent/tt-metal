@@ -26,9 +26,24 @@ void kernel_main() {
             ink::stream<1, 72, 8>(router, col * 72);
         }
     }
+#ifdef INK_MOE_OUTER
+    DataflowBuffer factors(52);
+    factors.reserve_back(1);
+    noc.async_read(TensorAccessor(b, get_arg_val<uint32_t>(6)), factors, 1024, {.page_id = 0}, {.offset_bytes = 2048});
+    noc.async_read_barrier();
+#endif
     Semaphore<>(6).wait_min(2);
     const auto plan = reinterpret_cast<volatile tt_l1_ptr ink::moe::prefill::Plan*>(DataflowBuffer(50).get_read_ptr());
     const uint32_t waves = plan->waves;
+#ifdef INK_MOE_OUTER
+    auto* pairs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(factors.get_write_ptr());
+    for (uint32_t i = 0; i < waves; ++i) {
+        const uint32_t expert = plan->expert[i * 8 + worker / 9];
+        pairs[2 * i] = pairs[512 + 2 * expert];
+        pairs[2 * i + 1] = pairs[513 + 2 * expert];
+    }
+    factors.push_back(1);
+#endif
     DataflowBuffer weights(48);
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const uint32_t slot = wave * 8 + worker / 9;
