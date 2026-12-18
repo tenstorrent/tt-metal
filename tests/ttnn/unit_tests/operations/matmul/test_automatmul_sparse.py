@@ -194,6 +194,29 @@ def test_sparse_b_masks(device, kind, nnz):
              nnz=nnz)
 
 
+def test_sparse_last_info_plan(device):
+    """SPM7: last_info reports the sparse plan that ran (price and configuration; "plan" in SP_FORCE's form), unforced
+    and under a forced configuration"""
+    from ttnn._experimental.automatmul import _debug
+
+    E, K, N = 8, 256, 512
+    a_t = to_dev(device, torch.randn(1, 1, 32, K), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b)
+    m_t = to_dev(device, mask_of((1, 1, 1, E), "topk", 3), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    pc = tt_cfg(device, 1, K // 32, N // 32)
+    ttnn.deallocate(amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc))
+    li = amm.last_info(b_t)
+    assert li["mode"] == "sparse_matmul" and li["fallback"] is None, li
+    for k in ("t_us", "pcn", "G", "ibw", "sh", "sw", "s1", "vc", "cores", "res", "mc", "plan"):
+        assert k in li, (k, li)
+    assert li["t_us"] > 0 and li["cores"] == (N // 32 // li["pcn"]) * li["G"], li
+    assert li["plan"] == f"{li['pcn']}:{li['G']}:{li['ibw']}:{int(li['res'])}:{int(li['mc'])}:{li['s1']}:{li['vc']}", li
+    with _debug.force(SP_FORCE="2:1:2:*:*"):
+        ttnn.deallocate(amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc))
+    lf = amm.last_info(b_t)
+    assert (lf["pcn"], lf["G"], lf["ibw"]) == (2, 1, 2), lf
+
+
 @pytest.mark.parametrize("wdt", ["bf16", "bf8", "bf4"])
 @pytest.mark.parametrize("out", ["dram", "l1"])
 def test_sparse_b_decode(device, wdt, out):
