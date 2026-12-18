@@ -1,4 +1,4 @@
-Status: current item: long eval tau2 (airline 50 + retail 114 + telecom 114, concurrency 16, snapshot 3aba253de15) | started: 2026-12-18T17:35 | next: final decode sweep + M-engine TH16 probe + config-ring enlargement, then served bench / API tests on the final commit | decode DRAM util b1 32K: 0.909 (29.05 ms; b1 4K 27.83 ms, 0.916)
+Status: current item: long eval tau2 (airline 50 + retail 114 + telecom 114, concurrency 16, snapshot 3aba253de15) | started: 2026-12-18T17:35 | next: final decode sweep + M-engine TH16 probe + config-ring enlargement, then served bench / API tests on the final commit | decode DRAM util b1 32K: 90.9% (0.909; 29.05 ms at 3aba253de15; target 40%; b1 4K 27.83 ms, 91.6%)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -282,6 +282,12 @@ next to this file.
   262144 fits one user only.
 - Prefill: ttnn ops in a per-layer pipeline (chunk 4096, fp32 residual, HiFi2 matmuls); traced prefill kept off
   (no TTFT gain: device-bound), custom small-M matmul kept off (slower than ttnn overall).
+
+- Tau2 started at 17:35Z, before half the budget (08:05Z on 12-19): allowed because decode at b1 32K was already
+  at 90.9% DRAM util (target 40%), about the practical top (~93%). The remaining decode headroom is at b16
+  (0.80–0.82 util). Closing it fully (~10%) would save < 1 h of tau2's ~8 h, and stopping tau2 would waste the
+  hour it has run. Tau2 runs on a frozen snapshot, and the b16 work (M-engine probe, larger config ring) is queued
+  for the device after it. If those land, the final served numbers and a GPQA-10 regression run use the new commit.
 
 ## Known limits (running list)
 - 262144-token context: one user (KV pool 7339 blocks with the bf16 cache); prefill of 262144 tokens takes ~200+ s.
