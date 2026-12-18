@@ -527,10 +527,13 @@ def test_sparse_t16_odd_n(device, N):
     run_case(device, (1, 1, 32, 512), 16, 512, N, mask_shape=(1, 1, 1, 16), k=4, w_t16=True, nnz="exact")
 
 
-@pytest.mark.parametrize("idt,odt", [("bf8", None), ("fp32", "fp32"), ("bf16", "fp32"), ("bf4", "bf16")])
+@pytest.mark.parametrize("idt,odt", [("bf8", None), ("fp32", "fp32"), ("bf16", "fp32"), ("bf4", "bf16"), ("bf16", "bf8"),
+                                     ("bf16", "bf4")])
 def test_sparse_t16_dtypes(device, idt, odt):
-    """activation dtypes and the fp32 output with 32x16 experts (an fp32 [32, 16] page is 2048 B)"""
-    run_case(device, (1, 2, 32, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, idt=idt, odt=odt, w_t16=True)
+    """activation and output dtypes with 32x16 experts (an fp32 [32, 16] page is 2048 B; bf8 / bf4 pages 544 / 288 B in
+    576 / 320 B slots, the default output dtype is the activation's)"""
+    run_case(device, (1, 2, 32, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, idt=idt, odt=odt, w_t16=True,
+             check_tt="if_accepted" if (odt or idt) in ("bf8", "bf4") else True)
 
 
 @pytest.mark.parametrize("fid", ["LoFi", "HiFi2", "HiFi4"])
@@ -630,11 +633,11 @@ def test_sparse_t16_output_tile(device):
         amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc, output_tile=ttnn.Tile([32, 32]))
 
 
-@pytest.mark.parametrize("case", ["bf8_out", "bf4_out", "tiny_a", "transposed"])
+@pytest.mark.parametrize("case", ["tiny_a", "transposed"])
 def test_sparse_t16_refused(device, case):
-    """refused before any device work (ValueError), and run by ttnn.sparse_matmul with fallback=True: block-float
-    outputs with 32x16 experts (NAT8-2: wrong on Galaxy 292436), an activation in 16x32 tiles (no [16, 16] output tile
-    here; no retile, T-2 / T-3), transposed 32x16 tiles (no transposed in1 32x16 MOP on Blackhole)"""
+    """refused before any device work (ValueError), and run by ttnn.sparse_matmul with fallback=True: an activation in
+    16x32 tiles (no [16, 16] output tile here; no retile, T-2 / T-3), transposed 32x16 tiles (no transposed in1 32x16
+    MOP on Blackhole)"""
     torch.manual_seed(0)
     E, K, N = 4, 256, 256
     th = 16 if case == "tiny_a" else 32
@@ -647,8 +650,6 @@ def test_sparse_t16_refused(device, case):
     m_t = to_dev(device, torch.tensor([[[[1.0, 0.0, 0.5, 0.0]]]]).to(torch.bfloat16), ttnn.bfloat16,
                  layout=ttnn.ROW_MAJOR_LAYOUT)
     kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, K // 32, N // 16))
-    if case in ("bf8_out", "bf4_out"):
-        kw["dtype"] = ttnn.bfloat8_b if case == "bf8_out" else ttnn.bfloat4_b
     with pytest.raises(ValueError):
         amm.sparse_matmul(a_t, b_t, **kw)
     try:
@@ -662,14 +663,14 @@ def test_sparse_t16_refused(device, case):
     assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(yr))
 
 
+
 @pytest.mark.parametrize("odt", ["bf8", "bf4"])
 @pytest.mark.parametrize("mode", ["b", "a"])
-def test_sparse_t16_bfp_out_probe(device, mode, odt):
-    """the probe of the bf8 / bf4-output refusal with 32x16 experts (debug hook SP_T16_BFPO=1): the sparse writer moves
-    whole 64 B-aligned [32, 16] pages (576 / 320 B slots, AMM_OUT_TB); 8 calls must agree and match torch (NAT8-2's
-    failure was intermittent and die-dependent)"""
-    from ttnn._experimental.automatmul import _debug as dbg
-
+def test_sparse_t16_bfp_out(device, mode, odt):
+    """bf8 / bf4 outputs with 32x16 experts: the sparse writer moves whole 64 B-aligned [32, 16] pages (576 / 320 B
+    slots, AMM_OUT_TB), so its fence read-back is 64 B-aligned (NAT8-2's dense fault was a 32 B-off read-back); 8 calls
+    must agree (NAT8-2's failure was intermittent and die-dependent) and match torch, and ttnn.sparse_matmul where it is
+    right itself"""
     torch.manual_seed(0)
     E, K, N = 8, 512, 512
     a_shape = (1, 2, 32, K) if mode == "b" else (1, E, 32, K)
@@ -679,16 +680,24 @@ def test_sparse_t16_bfp_out_probe(device, mode, odt):
     m_t = to_dev(device, mask, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, K // 32, N // 16), dtype=DT[odt],
               is_input_a_sparse=mode == "a", is_input_b_sparse=mode == "b")
-    with pytest.raises(ValueError):
-        amm.sparse_matmul(a_t, b_t, **kw)
     a_q, b_q = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
     ref, act = expected(a_q, b_q, mask, None, mode == "a", mode == "b")
     ref, act = ref.reshape(-1, 32, N), act.reshape(-1)
-    with dbg.force(SP_T16_BFPO=1):
-        ys = [ttnn.to_torch(amm.sparse_matmul(a_t, b_t, **kw)).float().reshape(-1, 32, N) for _ in range(8)]
+    ys = []
+    for _ in range(8):
+        y = amm.sparse_matmul(a_t, b_t, **kw)
+        assert list(y.tile.tile_shape) == [32, 16]
+        ys.append(ttnn.to_torch(y).float().reshape(-1, 32, N))
+    assert amm.last_info(b_t)["mode"] == "sparse_matmul"
     for y in ys[1:]:
         assert torch.equal(y, ys[0]), "calls differ"
     y = ys[0]
     assert torch.all(y[~act] == 0)
     floor = 0.995 if odt == "bf8" else 0.97
     assert pcc(y[act], ref[act]) >= floor, pcc(y[act], ref[act])
+    try:
+        yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(-1, 32, N)
+    except Exception:  # noqa: BLE001
+        return
+    if torch.all(yr[~act] == 0) and pcc(yr[act], ref[act]) >= floor:
+        assert pcc(y[act], yr[act]) >= floor

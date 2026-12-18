@@ -21,7 +21,6 @@
 
 #include "automatmul.hpp"
 #include "native_matmul.hpp"
-#include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
 #include "device/amm_lock_scheme.hpp"
 #include "device/automatmul_device_operation.hpp"
@@ -308,12 +307,9 @@ Tensor sparse_matmul(
         }
     }
     const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
-    if (tw != 32 && (odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && prim::debug::get_or("SP_T16_BFPO", "") != "1") {
-        // SPM7-T16: as NAT8's 1D / 2D (DESIGN §2.73, §4 NAT8-2: block-float [32, 16] output pages, 544 / 288 B, came out
-        // wrong on Galaxy 292436); kept until a device run shows them right (debug hook SP_T16_BFPO=1: served, the
-        // device probe; the sparse writer moves whole 64 B-aligned pages, AMM_OUT_TB)
-        sp_refuse("a bfloat8_b / bfloat4_b output with experts in 32x16 tiles is not supported; use bfloat16 / float32");
-    }
+    // (SPM7-T16, DESIGN §2.79: bf8 / bf4 outputs with experts in 32x16 tiles are served: the sparse program's output CB
+    // steps by the 64 B-aligned page (576 / 320 B) and its writer moves whole pages (AMM_OUT_TB), so its posted-write
+    // fence reads a 64 B-aligned window, not NAT8-2's 32 B-off one; device-checked, Galaxy 294605 / QB2)
     sp.zero_fill = !k_ids && sp.cap == 0;
     // the indexed mode's per-group bias (tt-metal: indices only; TILE bf16 interleaved, padded [E, 32, N], tile row e =
     // group e's bias, added row-broadcast inside the matmul): the in1 reader-writer reads tile row ids[j] per item, the
