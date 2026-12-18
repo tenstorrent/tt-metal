@@ -23,7 +23,11 @@ void kernel_main() {
         const uint32_t cols = pass ? down : up;
         const uint32_t kt = pass ? dk : 96;
 #ifdef NEMO_BFP_UP
+#ifdef NEMO_PROTECT_V
+        const uint32_t weight = pass || get_arg_val<uint32_t>(0) ? 19 : 1;
+#else
         const uint32_t weight = pass ? 19 : 1;
+#endif
         reconfig_data_format<SrcOrder::Reverse>(x, weight);
         matmul_init(x, weight);
 #else

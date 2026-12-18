@@ -91,8 +91,8 @@ def bind_mixer(layer, b, site, res, out, batch):
             kernel_source=str(HERE / "project.cpp"),
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
-            runtime_args=[],
-            defines=[("NEMO_BFP_UP", "1")] if layer.bfp8 else [],
+            runtime_args=layer.projection_args(workers),
+            defines=layer.projection_defines,
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)

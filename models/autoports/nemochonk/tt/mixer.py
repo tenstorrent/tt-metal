@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 
+from ..reference.value_columns import VALUE_SLOTS
 from .attention import Attention
 from .dense import BF16, Wide, coords, ring, stream
 from .gdp import op as gdp
@@ -27,6 +28,7 @@ def packed_layouts(up, down, readers):
 
 class GDP:
     bfp8_from = None
+    protect_v = False
     excluded = gdp.WORKERS
     out_k = 12
     in_width = 6 * 784
@@ -77,18 +79,48 @@ class Mixer(stream._BankStreamOp):
         assert 96 % workers == 0
         up = torch.nn.functional.pad(up, (0, 0, 0, self.padded - self.stage.in_width))
 
-        def upload(a, b, dtype):
-            weights = list(packed_layouts(a, b, readers))
+        def upload(a, b, dtype, slots=readers):
+            weights = list(packed_layouts(a, b, slots))
             return stream.as_stream_tensor(mesh, weights, len(weights[0]), dtype, None)
 
         self.bfp8 = stage is GDP and GDP.bfp8_from is not None and index >= GDP.bfp8_from
-        if self.bfp8:
+        self.protect_v = self.bfp8 and GDP.protect_v
+        if self.protect_v:
+            assert readers == 4 and self.cols == 5
+            workers = up.reshape(4, 8, 4, 160, 3072)
+            keep = torch.nn.functional.one_hot(torch.tensor(VALUE_SLOTS), num_classes=4).bool()
+            low = workers[:, ~keep].reshape(4, 8 * 3 * 160, 3072)
+            high = workers[:, keep].reshape(4, 8 * 160, 3072)
+            self.weights = upload(low, None, ttnn.bfloat8_b, 3)
+            self.projection_weights = [self.weights, upload(None, down, BF16), upload(high, None, BF16, 1)]
+        elif self.bfp8:
             self.weights = upload(up, None, ttnn.bfloat8_b)
             self.projection_weights = [self.weights, upload(None, down, BF16)]
         else:
             self.weights = upload(up, down, BF16)
             self.projection_weights = [self.weights]
         self.peers = coords(mesh, [a[0] for a in self.assignments])
+
+    def up_weight(self, bank, slot):
+        """Physical buffer, local slot and use of the dedicated BF16 input stream."""
+        if self.protect_v:
+            selected = VALUE_SLOTS[bank]
+            if selected == slot:
+                return self.projection_weights[2].buffer_address(), 0, 1
+            slot -= int(slot > selected)
+        return self.weights.buffer_address(), slot, 0
+
+    @property
+    def projection_defines(self):
+        return ([("NEMO_BFP_UP", "1")] if self.bfp8 else []) + ([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
+
+    def projection_args(self, workers):
+        if not self.protect_v:
+            return []
+        args = ttnn.RuntimeArgs()
+        for c, bank, slot, _ in workers.assignments:
+            args[c.x][c.y] = [int(slot == VALUE_SLOTS[bank])]
+        return args
 
     def weight_reader(self, workers, depth, panels=1):
         """Share decode weights and bank-local reads across both decode and prefill."""
@@ -101,23 +133,26 @@ class Mixer(stream._BankStreamOp):
             args = [up_tiles, down_tiles, chunk, depth, panels]
             cbs = [
                 workers._cb(1, ttnn.bfloat8_b, 1088, chunk * depth),
-                workers._cb(19, BF16, 2048, down_tiles),
+                workers._cb(19, BF16, 2048, 48 if self.protect_v else down_tiles),
             ]
         else:
             source = stream.KERNEL_DIR / "stream_linear_reader.cpp"
             args = [1, chunk, (up_tiles + down_tiles) // chunk, 2048, stream._page_bytes(chunk, 2048), depth]
             cbs = [workers._cb(1, BF16, 2048, chunk * depth)]
         for c, bank, r, vc in workers.assignments:
-            tail = (
-                [r, self.projection_weights[1].buffer_address()] if self.bfp8 else [r * (up_tiles + down_tiles) * 2048]
-            )
-            rt[c.x][c.y] = [self.weights.buffer_address(), bank, vc, *tail]
+            base, index, high = self.up_weight(bank, r)
+            if self.bfp8:
+                tail = [index, self.projection_weights[1].buffer_address(), r, high]
+            else:
+                tail = [r * (up_tiles + down_tiles) * 2048]
+            rt[c.x][c.y] = [base, bank, vc, *tail]
         return (
             ttnn.KernelDescriptor(
                 kernel_source=str(source),
                 core_ranges=workers.cores,
                 compile_time_args=args,
                 runtime_args=rt,
+                defines=[("NEMO_PROTECT_V", "1")] if self.protect_v else [],
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             cbs,
@@ -176,8 +211,8 @@ class Mixer(stream._BankStreamOp):
                 ),
                 core_ranges=self.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
-                defines=[("NEMO_BFP_UP", "1")] if self.bfp8 else [],
-                runtime_args=[],
+                defines=self.projection_defines,
+                runtime_args=self.projection_args(self),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),

@@ -3,13 +3,15 @@
 
 // Fetch all local output columns over a K slice, in the decode tensor's
 // column-major layout. The 10-slot ring holds two slices.
-void kernel_main() {
+template <bool protect>
+void stream() {
     constexpr uint32_t dk = get_compile_time_arg_val(1), up = get_compile_time_arg_val(2);
     constexpr uint32_t down = get_compile_time_arg_val(3), chunk = get_compile_time_arg_val(6);
-    constexpr uint32_t depth = 2 * up;
+    constexpr uint32_t depth = protect ? 4 : 2 * up;
+    constexpr uint32_t cb = protect ? 19 : 1;
     static_assert(chunk == 12 && up == 5);
 #ifdef NEMO_BFP_UP
-    constexpr uint32_t tile = 1088, packet = 13056;
+    constexpr uint32_t tile = protect ? 2048 : 1088, packet = protect ? 12288 : 13056;
 #else
     constexpr uint32_t tile = 2048, packet = 12288;
 #endif
@@ -17,14 +19,14 @@ void kernel_main() {
     const auto src = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(0));
     const auto output = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5));
     const uint32_t offset = get_arg_val<uint32_t>(2);
-    const uint32_t base = get_write_ptr(1);
+    const uint32_t base = get_write_ptr(cb);
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     noc_async_read_one_packet_set_state<true>(src, packet, get_arg_val<uint32_t>(4));
     uint32_t next = 1, previous = 0;
     for (uint32_t start = 0; start < rows; start += 128) {
         for (uint32_t k = 0; k < 96; k += chunk) {
             for (uint32_t c = 0; c < up; ++c) {
-                cb_reserve_back(1, previous ? 2 * chunk : chunk);
+                cb_reserve_back(cb, previous ? 2 * chunk : chunk);
                 noc_async_read_set_trid(next);
                 for (uint32_t b = 0; b < chunk * tile; b += packet) {
                     const uint32_t addr = offset + (c * 96 + k) * tile + b;
@@ -33,7 +35,7 @@ void kernel_main() {
                 }
                 if (previous) {
                     noc_async_read_barrier_with_trid(previous);
-                    cb_push_back(1, chunk);
+                    cb_push_back(cb, chunk);
                 }
                 previous = next;
                 next = next == depth ? 1 : next + 1;
@@ -41,10 +43,20 @@ void kernel_main() {
         }
     }
     noc_async_read_barrier_with_trid(previous);
-    cb_push_back(1, chunk);
+    cb_push_back(cb, chunk);
     noc_async_read_set_trid(0);
     cb_reserve_back(19, down * dk);
     noc_async_read(output + get_arg_val<uint32_t>(6), get_write_ptr(19), down * dk * 2048);
     noc_async_read_barrier();
     cb_push_back(19, down * dk);
+}
+
+void kernel_main() {
+#ifdef NEMO_PROTECT_V
+    if (get_arg_val<uint32_t>(7)) {
+        stream<true>();
+        return;
+    }
+#endif
+    stream<false>();
 }

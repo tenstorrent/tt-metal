@@ -15,25 +15,30 @@ void kernel_main() {
     constexpr uint32_t m = 4, n = 2;
     const uint32_t rows = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(2, 1, 18);
+#ifdef NEMO_PROTECT_V
+    const uint32_t w = get_arg_val<uint32_t>(1) ? 19 : 1;
+#else
+    constexpr uint32_t w = 1;
+#endif
     for (uint32_t start = 0; start < rows; start += 32 * m) {
-        reconfig_data_format<SrcOrder::Reverse>(2, 1);
-        matmul_block_init<true>(2, 1, 0, 1, m, chunk);
+        reconfig_data_format<SrcOrder::Reverse>(2, w);
+        matmul_block_init<true>(2, w, 0, 1, m, chunk);
         pack_reconfig_data_format(18);
         pack_reconfig_l1_acc(0);
         cb_reserve_back(18, m * up);
         for (uint32_t k = 0; k < 96; k += chunk) {
             cb_wait_front(2, m * chunk);
             for (uint32_t c = 0; c < up; ++c) {
-                cb_wait_front(1, chunk);
+                cb_wait_front(w, chunk);
                 tile_regs_acquire();
-                matmul_block_k<true>(2, 1, 0, 0, 0, 0, 1, m, chunk, chunk, 1);
+                matmul_block_k<true>(2, w, 0, 0, 0, 0, 1, m, chunk, chunk, 1);
                 tile_regs_commit();
                 tile_regs_wait();
                 for (uint32_t i = 0; i < m; ++i) {
                     pack_tile<true>(i, 18, c * m + i);
                 }
                 tile_regs_release();
-                cb_pop_front(1, chunk);
+                cb_pop_front(w, chunk);
             }
             // As in Gemma4's routed GEGLU, overwrite on the first iteration,
             // accumulate in-place subsequently, and drain before revisiting.

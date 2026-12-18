@@ -1,4 +1,4 @@
-Current item: Profile expert stages and compare output head layouts | Started 2026-12-18T03:52:21Z | Next: Prefix reuse and served-path verification | B1 32768 decode DRAM utilization: 57.935% forward, 57.684% with sampling (seeded KV)
+Current item: Validate serving at 133 KiB and check protected value columns | Started 2026-12-18T03:53:21Z | Next: Prefix reuse, short SWE and prompt profile | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -245,3 +245,5 @@ a722c222dd 1797565719 B16 DSA ownership exact. 32768 1326.494 to 843.230 µs, 40
 bab05844a4 long-table B1, 1797565822. Seeded 1048576 forward 13.5212 ms (6.6889 ms floor with TP4 key reads, 49.469%), feedback 13.5868 ms (49.231%). Measured 7.8352 ms forward saving incl 7.364 ms DSA (forecast 6.485) and 0.387 ms expert. Components GDP 3.698, DSA 4.747, dense 0.366, experts 3.782 ms. Confirm on true prompt separately.
 
 Head pilot estimate 0.2 h. BF16 one-pass floor 786 µs, observed 897 µs. First 1280 token rows per bank in BF16, three BFP8_B readers for remaining 6912 per bank give 475 µs floor. Entire BFP8_B gives 418 µs floor. Short host isolated reference KL on teacher hidden states BF16 4.43e-6, mixed 4.96e-5, BFP8_B 7.34e-5. Check actual devices and end-to-end KL before deciding. 1797565786 dense prompt sublayer T128/513/2048 553/2077/7743 µs. GDP BF8 checks at 1797565800 pass with fixed tilize.
+
+bd4368d8bc 1797565952. Schedule 7 and 133 KiB, B1 4096 forward 9.2939 ms (61.030%), feedback 9.3370 (60.748%). 32768 forward 9.6074 (60.232%), feedback 9.6436 (60.006%). Saving 0.381 ms forward vs expected 0.507, with E 4.151 to 3.768 ms. Per-layer mean µs GDP/DSA/dense/MoE 103.53/154.47/91.82/134.56. Keep pending served check. 1797565926 fixed expert routing M8/16/32 all identical after byte count fix, T256 2600/2989/4235 µs. New pilot retains BF16 across 87.5% of value columns of GDP, the largest source of isolated BFP8_B error. Estimate ~19 µs per layer net, test budget 0.25 h.

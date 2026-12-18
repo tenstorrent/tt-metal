@@ -11,6 +11,9 @@ discovery. These are diagnostic results, separate from the eval scores.
 | Short SWE environment and image checks | 0.25 | 0.06 plus background builds |
 | API parameter suite and Mistral compatibility | 0.25 | 0.11 |
 | Served-speed accounting and CPU tests | 0.15 | 0.06 |
+| Concurrent long requests and trajectory replay | 0.14 | 0.06 |
+| Restored-session teacher comparison | 0.26 | 0.05 |
+| API renderer defaults and CPU check | 0.09 | 0.06 |
 
 ## Correctness checks
 
@@ -34,8 +37,9 @@ path. No installed package or underlying tokenizer is changed.
 
 At e0ee886e95 the max-effort stream worked, but the plain probe requested
 unsupported effort none. The checkpoint's Tekken V15 config accepts low,
-high and max. Omitting the field selects high. The smoke and API suite
-therefore use low where short answers are needed. GPQA and SWE use max.
+high and max. The checkpoint defaults to high. Since bab05844a4, all
+launches use low as vLLM's default for omitted values. Explicit request
+values take precedence, including max on GPQA and SWE.
 
 At a64c5c42ad the server returned a correct streamed answer to 23 × 37,
 with reasoning separated from the answer, 171 nonempty chunks and a
@@ -109,6 +113,15 @@ parameter_report_vllm_chat_completions.json against replies/*.body and
 server.json. This model offers no reasoning disable option. Inspect
 truncated responses that spent the entire cap on reasoning. Keep every
 failure in the report and include a direct test of the same parameter.
+
+At e5a57cea66 all 22 tests returned HTTP 400 before inference. The
+suite's optional --chat-template-kwargs sets a request field that the
+pinned Mistral validator rejects. Launches since bab05844a4 omit that
+option and use vLLM's server-wide --default-chat-template-kwargs with
+reasoning_effort set to low. The CPU check_stack validates the native
+request model before rendering. Omitted, low, high and max produced
+effort IDs 2358, 2358, 34037 and 5332, preserving the original request.
+The pinned suite, assertions, caps and prompts are unchanged.
 
 ## SWE smoke
 
@@ -262,3 +275,44 @@ This was the run before enabling the two-user bucket.
 
 Compare only against compatible feedback traces using the same kernels
 and layout. The initial B1 32K benchmark predates these kernels.
+
+## Replay and restore checks
+
+Queue `serving.check_long "$long_32768" --cache "$cache"` for simultaneous
+and staggered requests, solo baselines, two completions above 10,000
+tokens and a 30,771-token ragged session. For a short setup check use
+`serving.check_long "$short" --cache "$cache" --users 8 --context 4096
+--long-prompt 383 --long-output 64 --session-output 16 --stagger-ms 5`.
+The CPU scheduler tests cover 8, 10 and 16 users. Pass --compare with
+an accepted job directory to check exact completion IDs across builds.
+
+Short SWE runs enable local --log-token-ids. The native nonstreaming
+chat handler retained the original token IDs in a CPU probe while the
+external response stayed unchanged. Use --load-log with that job,
+--task-id and optionally --replay-only on serving.check_long. This
+replays exact prompts and lengths with greedy completions to compare
+each turn's restored and cold execution.
+
+For fixed teacher IDs, queue `serving.accuracy "$short" --session --limit
+64 --capacity 4 --context 4096 --chunk 128 --cache "$cache"`. For a
+trajectory, use `serving.accuracy --session --load-log "$swe_job"
+--task-id psf__requests-1142 --turn-count 3 --limit 128 --capacity 4
+--context 131072 --kv-tokens 524288 --chunk 2048 --cache "$cache"`.
+--compare accepts the saved teacher directory. Every cold and restored
+logit row is checked bitwise, including the last prompt row that predicts
+the first completion token. The score mask excludes tool observations.
+
+## Memory at 1,048,576 tokens
+
+The 1797565047-2ac0347ef7 benchmark with a 128 MB trace arena reported
+896,381,312 free bytes per bank after loading weights. Including one
+guard page per 16 slots, the full server pool needs 1,049,088 token
+positions. Compressed KV and BF16 index keys take 6,400 bytes/position
+across eight layers, or 6,714,163,200 bytes per chip. Another 15 live
+recurrent states add 106,536,960 bytes. That leaves an estimated
+350,350,336 bytes before workspace and fragmentation. The API run at
+e5a57cea66 used 26,583,040 trace bytes after capturing through B16 with
+128-token prompt chunks. A 64 MB trace reservation would leave about
+395 MiB before workspace. Check the per-bucket trace and DRAM counters
+and largest contiguous allocation before inferring a supported capacity.
+Prefix snapshots stay disabled for this pool.

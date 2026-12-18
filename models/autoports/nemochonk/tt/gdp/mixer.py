@@ -158,7 +158,7 @@ class ProjectionPair:
                 cb(grid, [3], 2 * k, BF16),
                 cb(grid, [16], 10 if self.mode & 1024 else 8, BF16),
                 cb(grid, [18], 4 * pair.cols),
-                cb(grid, [19], down * k, BF16),
+                cb(grid, [19], 48 if pair.protect_v else down * k, BF16),
             ]
             if self.mode & 1024:
                 # Keep five-tile and three-tile stripes in separate rings.
@@ -193,17 +193,19 @@ class ProjectionPair:
                 assert lower % (32 * pair.cols) == upper % (32 * pair.cols) == 0
                 if lower <= index * pair.cols * 32 < upper:
                     src = self.stage.normalized_x
+            base, slot, high = pair.up_weight(b, r)
             if blocked:
-                up = r * (96 * pair.cols * 1088 if pair.bfp8 else tiles * 2048)
+                up = slot * (96 * pair.cols * (2048 if high else 1088) if pair.bfp8 else tiles * 2048)
                 output = r * down * k * 2048 if pair.bfp8 else up + 96 * pair.cols * 2048
                 rt[c.x][c.y] = [
-                    pair.weights.buffer_address(),
+                    base,
                     b,
                     up,
                     rows,
                     vc,
-                    pair.projection_weights[-1].buffer_address(),
+                    pair.projection_weights[int(pair.bfp8)].buffer_address(),
                     output,
+                    high,
                 ]
             else:
                 rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
@@ -220,7 +222,7 @@ class ProjectionPair:
                 partial.buffer_address(),
                 *deps,
             ]
-            ct[c.x][c.y] = [rows]
+            ct[c.x][c.y] = [rows, high]
         args = [m, k, pair.cols, down, first, stop, chunk, self.pages, self.stage.in_width]
 
         def kernel(name, config, rt, extra=()):
@@ -246,6 +248,7 @@ class ProjectionPair:
                 + ([("NEMO_GDP_K_BLOCK", "1")] if blocked else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
                 + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name in ("compute", "block_read") else [])
+                + ([("NEMO_PROTECT_V", "1")] if pair.protect_v else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
                 + (

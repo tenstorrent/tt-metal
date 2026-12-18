@@ -10,6 +10,7 @@ from ..mixer import GDP
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--protect-v", action="store_true", help="keep one stripe of V columns per bank in BF16")
     parser.add_argument("--first", type=int, default=0, help="first layer eligible for BFP8_B")
     parser.add_argument(
         "check",
@@ -26,6 +27,9 @@ def main():
     args = parser.parse_args()
     print(f"GDP input projections in BFP8_B from layer {args.first}", flush=True)
     GDP.bfp8_from = args.first
+    GDP.protect_v = args.protect_v
+    if GDP.protect_v:
+        print("One BF16 stripe per bank", flush=True)
     sys.argv = [args.check, *args.arguments]
     runpy.run_module("models.autoports.nemochonk." + args.check, run_name="__main__")
 

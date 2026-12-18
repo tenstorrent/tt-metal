@@ -15,6 +15,13 @@ void kernel_main() {
     for (uint32_t pass = first; pass < stop; ++pass) {
         const uint32_t kt = pass ? k_down : 96;
         const uint32_t cols = pass ? down : up;
+#ifdef NEMO_PROTECT_V
+        // The 48-tile ring wraps on the last protected up tile. Its first
+        // 36 slots then hold all down weights, reused for every panel.
+        if (pass) {
+            cb_wait_front(19, down * k_down);
+        }
+#endif
         for (uint32_t start = 0; start < get_arg_val<uint32_t>(0); start += m * 32) {
 #ifdef NEMO_TILED_X
             const uint32_t source = pass ? 3 : 2;
@@ -56,7 +63,11 @@ void kernel_main() {
 #endif
             }
 #ifdef NEMO_BFP_UP
+#ifdef NEMO_PROTECT_V
+            const uint32_t weight = pass || get_arg_val<uint32_t>(1) ? 19 : 1;
+#else
             const uint32_t weight = pass ? 19 : 1;
+#endif
             reconfig_data_format<SrcOrder::Reverse>(source, weight);
 #else
             constexpr uint32_t weight = 1;
@@ -70,17 +81,30 @@ void kernel_main() {
             for (uint32_t c = 0; c < cols; ++c) {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < kt; k += chunk) {
-                    cb_wait_front(weight, chunk);
+#ifdef NEMO_PROTECT_V
+                    const uint32_t offset = pass ? c * k_down + k : 0;
+                    if (!pass)
+#else
+                    constexpr uint32_t offset = 0;
+#endif
+                    {
+                        cb_wait_front(weight, chunk);
+                    }
 #ifdef NEMO_GDP_ROW_MOP
-                    matmul_block_k<true>(source, weight, k, 0, 0, 0, 1, m, kt, chunk, 1);
+                    matmul_block_k<true>(source, weight, k, offset, 0, 0, 1, m, kt, chunk, 1);
 #else
                     for (uint32_t n = 0; n < chunk; ++n) {
                         for (uint32_t i = 0; i < m; ++i) {
-                            matmul_tiles(source, weight, i * kt + k + n, n, i);
+                            matmul_tiles(source, weight, i * kt + k + n, offset + n, i);
                         }
                     }
 #endif
-                    cb_pop_front(weight, chunk);
+#ifdef NEMO_PROTECT_V
+                    if (!pass)
+#endif
+                    {
+                        cb_pop_front(weight, chunk);
+                    }
                 }
                 tile_regs_commit();
                 cb_reserve_back(16, m);
@@ -93,5 +117,10 @@ void kernel_main() {
             }
             cb_pop_front(source, m * kt);
         }
+#ifdef NEMO_PROTECT_V
+        if (pass) {
+            cb_pop_front(19, down * k_down);
+        }
+#endif
     }
 }

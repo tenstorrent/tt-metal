@@ -149,3 +149,23 @@ At 2ac0347ef7 mode 507/1019/2043 took 493.360/522.841/468.619 µs at 128 rows. 2
 ### Eight-panel counters, estimated 0.12 h starting 03:40
 
 At 256 rows the 4-panel byte counters saved 34.7 µs over the panel leader. With 512 rows, 8 panels fall back to the leader per panel in all four stage transitions. Extend to 8 panels with one further semaphore word per stage to recover up to ~70 µs/512 rows, or ~280 µs for a 2048-row trace. Counter writes from all 32 entry helpers to 32 up workers cost 8,192 atomics/window. At one 32 B packet per atomic and 32 B/cycle per endpoint the injection floor for this transition is 256 cycles/helper. Eliminate producer-to-producer waits. The new IDs 6,7,8 are below the 16-semaphore NoC limit and do not overlap TP or GDP readiness channels.
+
+### Prompt blocked results
+
+The 0a72f689b2 trace comparison used layer zero, two links, HiFi4 and BF16 projection weights with output checking before timing. Times in microseconds.
+
+| Input rows | Mode 507 | Mode 1019, K blocked | Mode 2043, plus packed stripes |
+|---:|---:|---:|---:|
+| 128 | 498.532 | 528.187 | 470.436 |
+| 256 | 772.468 | 722.766 | 621.522 |
+| 512 | 1461.308 | 1236.932 | 1041.510 |
+
+Mode 2043 saves 420 µs/window at 512 rows, a 29% reduction. At T512, rank-zero timestamps gave 68 µs entry, 451 µs input projection (including concurrent recurrent work), 183 µs for remaining recurrence plus output projection, 159 µs for TP4 and 105 µs output boundary. The first 128-row stripe completed in 113 µs. The direct T2048 mode 251 trace at 6e35c2981a took 5980.422 µs, with update rel. L2 0.003756 and residual 0.003746. Active outputs, state and history matched separate calls bitwise for counts 2048, 2041, 513, 511, 0 and mixed fresh/warm starts. Elapsed 0.21 h for long windows, 0.11 h for counters, overlapping. The integer counter probe covered 262,440 partial completion patterns with 2/6/8/16/32 producers and no false releases. Mixed BFP8_B prefill mode 251 failed at e5a57cea66 with infinite history error. Reconfigure both unpackers for BF16 tilization after BFP8_B input projections.
+
+### Selective BF16 value columns, estimated 0.35 h starting 03:43
+
+Isolating each projection group against fixed fp32 inputs at all 32 GDP layers found that V alone contributed 54% of the squared error in the attention update. A test of lowering the shared exponent if the corresponding L2 weight error decreased gave less than one percent benefit. Instead keep one group of 160 output columns in BF16 per bank and BFP8_B for the other three groups. The retained workers 3,4,8,13,18,23,27,28 cover 31.5 of 36 value tiles. Output order, recurrence kernels and FP32 state are unchanged. This raises the DRAM floor by 8 × 480 × (2048−1088) / 512 GB/s = 7.2 µs over BFP8_B input-only. Initial target is 18–20 µs below BF16 at B1. Reuse CB19 as a 48-tile ring until down weights are needed. Each protected worker consumes exactly 480 up tiles per panel, returning to offset zero. The 36 down tiles then remain resident. The extra static storage is 24 KiB.
+
+The mode 2043 trace at a722c222dd passed the five long-window cases in 3986.266 µs/2048, saving 1994.156 µs versus mode 251. That is below the 4500 µs stretch target. DSA passed a 1024-row dynamic trace at 0a72f689b2 with prefix 2027. BFP8_B prefill modes 251 and 2043 passed the 32, 128 and 256 row checks at layers 0 and 70 after the mixed-format tilize correction, bab05844a4. At layer 70 timings in µs were 248.496/245.102, 440.632/467.807 and 674.864/616.195 respectively. One blocked 128-row panel leaves a gap between input projection and state updates. Two panels overlap these stages and favor 2043.
+
+At a722c222dd the early output schedule passed four positions on layers 0 and 70, at 103.517/103.522 µs BF16, saving 2.64/2.16 µs over 2ac0347ef7. This fell short of the 4–7 µs estimate. Active work was ~0.08 h plus time waiting for the first stripe and precision baselines.

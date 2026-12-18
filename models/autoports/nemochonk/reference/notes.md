@@ -51,3 +51,21 @@ The short CPU-only tests below use the same reference arithmetic after rounding 
 | Input from mixer 7 | 482 | 0.0008206 | 0.0025130 | 98.96% | 142.18 s |
 
 Two positions (214 and 49) contributed about 77% of total KL in the both-projections trial. The up-only option reduces the weight traffic by nearly as much and leaves more precision margin. The first two trials used a local wrapper around the reference GDP function. The saved equivalent Checkpoint subclass ran the third. Estimated planning time was 0.1 h and elapsed agent time through the three CPU trials was 0.14 h, overlapping decoder work. Each trial ran with two CPU threads while the 1M stream continued.
+
+### Isolated projection tests
+
+Run `python gdp_sensitivity.py` to measure one projection group at a time with fixed fp32 layer inputs. The following are rms values over the 32 layers of relative L2 norms against the saved fp32 traces. Estimated 0.08 h, elapsed 0.04 h including the first two-thread run.
+
+| Weights rounded to BFP8_B | Attention update | Recurrent state |
+|---|---:|---:|
+| Q | .001756 | <.000001 |
+| K | .001696 | .003067 |
+| V | .003646 | .002941 |
+| Beta | .000986 | .000992 |
+| Decay | .000666 | .000966 |
+| Gate | .002054 | <.000001 |
+| All six | .004981 | .004458 |
+
+The V projection produces 54% of the squared update error on its own. Reducing one shared exponent step wherever it decreased weight L2 error reduced V weight error by ~0.5%, so the clipping idea was dropped. The first mixed test preserved six groups of 160 columns per device, at worker indices 3,8,13,18,23,28, reducing CPU-estimated mean KL to .00086245, p95 .00320457 and raising top-1 to 98.96%. This took 136.45 s. Preserving two more groups imposes no extra traffic on the busiest DRAM banks. Run `python precision.py --protect-v` for the corresponding eight-worker version.
+
+The eight-worker run took 134.24 s. CPU-estimated mean KL .00071707, p95 .00182194 and top-1 98.76% over 482 tokens. Relative to input-only BFP8_B, mean and p95 decreased 33% and 44%. A synthetic ordinal test restored the original 160-column slices exactly for all 128 chip/bank/worker assignments.
