@@ -75,6 +75,7 @@ inline __attribute__((always_inline, flatten)) void record(BeginRecording &&begi
     ckernel::disable_gathering();
 #endif
 
+    LLK_PACK_REPLAY_WRITTEN(); // load_replay_buf (ckernel.h) holds the same hook
     std::forward<BeginRecording>(begin_recording)();
     std::forward<Callable>(callable)(std::forward<Args>(args)...);
 

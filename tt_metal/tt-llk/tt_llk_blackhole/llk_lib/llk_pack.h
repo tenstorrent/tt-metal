@@ -480,6 +480,52 @@ inline void _llk_pack_uninit_()
     // No state to restore - Blackhole pack_init sets PAC X counter to FACE_C_DIM - 1 which is the default.
 }
 
+// The fast untilize's uninit, and the close the block packs run if it was not called: back to _llk_pack_init_'s
+// default program, strides, address modes and X counter for 32x32 tiles.
+inline void _llk_pack_restore_default_program_(const std::uint32_t pack_src_format)
+{
+    // set_packer_strides also zeroes the channel-1 Y stride the fast untilize strided path programs.
+    hal_lib::set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
+    // init owns the X counter and sets it itself; strides are restored just above, so skip them in init.
+    _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(
+        pack_src_format, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
+    // A restored default program is a closed fast untilize.
+    pack_state[0] = 0;
+}
+
+// Cold, so out of line: the call sites of the block packs carry a load, a branch and a call.
+template <DstSync Dst>
+__attribute__((cold)) inline void pack_close_fast_untilize_slow_(const std::uint32_t pack_src_format)
+{
+    _llk_pack_restore_default_program_(pack_src_format);
+    // Restore the DEST offset registers the fast untilize moved; the offset id flips with the math thread, so it stays.
+    _llk_init_packer_dest_offset_registers_<Dst>();
+}
+
+/**
+ * @brief Close a fast untilize left open before a block pack: restore the default pack program and the DEST offset registers.
+ *
+ * @tparam Dst: Destination sync mode of the kernel.
+ * @param pack_src_format: Packer source format of the output about to be packed (not the format the fast untilize was
+ *        initialized with, which a reconfigure may have replaced).
+ * @note Only compiled in a kernel that includes llk_pack_fast_untilize.h; a closed or never opened fast untilize costs a
+ *       load and a branch.
+ * @note Pack side only: with Dst = SyncFull the math thread must already be back on SyncFull (the compute API fast untilize
+ *       uninit does it), because the fast untilize init moved it to SyncHalf.
+ * @note Pairs with _llk_pack_fast_untilize_init_ and runs before _llk_pack_block_ and _llk_pack_block_closed_.
+ */
+template <DstSync Dst>
+inline void _llk_pack_close_fast_untilize_(const std::uint32_t pack_src_format)
+{
+    if constexpr (pack_fast_untilize_linked<Dst>)
+    {
+        if (pack_fast_untilize_seen && LLK_PACK_FAST_UNTILIZE_OPEN())
+        {
+            pack_close_fast_untilize_slow_<Dst>(pack_src_format);
+        }
+    }
+}
+
 /**
  * @brief Pack one tile from the destination register to an L1 address.
  *

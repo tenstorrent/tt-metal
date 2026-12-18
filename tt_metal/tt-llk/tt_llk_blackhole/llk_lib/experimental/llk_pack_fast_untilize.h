@@ -88,6 +88,15 @@ inline constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 } // namespace fast_untilize_pack
 } // namespace hal_lib
 
+namespace ckernel::packer
+{
+// The block packs of a kernel that includes this header close a fast untilize left open (_llk_pack_close_fast_untilize_).
+template <>
+inline constexpr bool pack_fast_untilize_linked<DstSync::SyncHalf> = true;
+template <>
+inline constexpr bool pack_fast_untilize_linked<DstSync::SyncFull> = true;
+} // namespace ckernel::packer
+
 namespace ckernel
 {
 
@@ -259,6 +268,9 @@ inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, c
 
     static_assert(block_ct_dim >= 2 && block_ct_dim <= FAST_UNTILIZE_MAX_UNIT_DIM, "BH fast untilize supports block_ct_dim 2, 3, or 4");
 
+    pack_fast_untilize_seen = true;
+    LLK_PACK_FAST_UNTILIZE_MARK_OPEN();
+    LLK_PACK_W_INVALIDATE();
     hal::scalar::set_low<0x000>(hal::gpr<p_gpr_pack::DEST_OFFSET_LO + 0>());
     hal::scalar::set_low<DEST_REGISTER_HALF_SIZE>(hal::gpr<p_gpr_pack::DEST_OFFSET_HI + 0>());
     hal_lib::select_packer_dest_registers<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>();
@@ -451,11 +463,7 @@ inline void _llk_pack_fast_untilize_block_strided_(
 
 inline void _llk_pack_fast_untilize_uninit_(const std::uint32_t pack_src_format)
 {
-    // set_packer_strides also zeroes the channel-1 Y stride the strided path programs.
-    hal_lib::set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
-    // init owns the X counter and sets it itself; strides are restored just above, so skip them in init.
-    _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(
-        pack_src_format, FACE_R_DIM, TILE_C_DIM, FAST_UNTILIZE_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
+    _llk_pack_restore_default_program_(pack_src_format);
 }
 
 } // namespace ckernel
