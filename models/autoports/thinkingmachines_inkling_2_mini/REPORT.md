@@ -1,4 +1,4 @@
-Current item: full wide prompt and per-visit checks | started 2026-12-18 16:48:17 UTC | next: verify fixed-order decoder and short KL | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
+Current item: measure activation and expert precision sensitivity | started 2026-12-18 16:50:56 UTC | next: fixed-order decode comparison and stage sweep | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
 
 # Inkling 2 Mini on QB2
 
@@ -215,3 +215,9 @@ At dc33f62869f all 256 initial logit vectors agreed. The first mismatch at posit
 ### Wide prompt integration
 
 Estimate 0.25 h. Keep residual activations in a bounded set of row buffers across the three loop passes. The 96-worker front, 96-worker attention, 72-worker projection, 72-worker plus transport TP reduction and 72-worker expert plan use different ownership and staging areas. Combining the live QKV and attention scratch sizes exceeds 1368 KiB per worker. Each TP reduction has private transport cores requiring a common CB address map. Check the seven programs per visit and measure the residual cost of separating stages. Following the initial wide timing data the expected prefill time for 128 rows is 0.2–0.4 s vs 0.49 s on narrow chunks. This experiment remains isolated from default serving.
+
+At e7c0abf8fbe all five integrated isolated tests passed exact B1 vs B16 equality at row zero. Times in µs for visits 0, 5, 18, 23, 47 were 223, 222, 268, 270, 234 for B1 and 1068, 1017, 1336, 1276, 989 for contiguous 16. At 678c4a907d8 projection fell from 146 to 47.1 µs at 128 rows and 1682 to 503 µs at 2048. The latter misses the 300 µs estimate. Revisit after the combined profile.
+
+### Precision attribution
+
+Estimate 0.15 h. Probe 579 positions under software rounding at linear inputs and expert weights to distinguish expected BF16 arithmetic effects, discrete router changes, and possible implementation defects. This is a separate diagnostic with FP32 attention. Do not use the rounded results as the reference. The 0–127 KL tail predates any change of page partitioning.
