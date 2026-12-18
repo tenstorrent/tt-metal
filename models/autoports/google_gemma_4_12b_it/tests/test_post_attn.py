@@ -195,7 +195,7 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
         agt = None
         if ag:
             agt = ttnn.from_torch(
-                torch.zeros(1, 1, 32, 64),
+                torch.zeros(2, 1, 32, 64),
                 dtype=ttnn.float32,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh,
