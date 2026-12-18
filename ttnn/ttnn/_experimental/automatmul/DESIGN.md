@@ -16686,6 +16686,30 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   trb_m1024, ttt8_qkv_p2k; QB2 (every die) dt_dn_bf16_bf16 / bf16_bf4 / bf8_bf8 / fp32_bf16 m1024, dt_up_bf16_bf4 m1024,
   il_q27_inproj_m128 prep, l70_wo_p1k, q27_down_p4k, q27_o_p512, q27_qkvg_p2k prep, sub84_m1024, t5120_m128 prep,
   tra_m128_k4096 prep, ws_p512. Each needs its ABBA (both platforms) at the joint landing.
+  **Joint ABBA (2026-12-18): BLKMAX fails the bar; held.** 2D_BLKMAX on vs off, in place with 2D_I1VC (the planner's picks,
+  FIT4 probe E: QB2 293690 d0 / Galaxy 293691 die 10, tree dcd75cd2ca6; R2D6's forced arms in 292220 / 293569; new / old
+  sustained, ABBA means). Faster: Galaxy dt_dn_bf16_bf8 0.960 / 0.967 and dt_dn_bf8_bf8 prep 0.969 (ibw 16 -> 8),
+  dt_up_bf16_bf4 0.993 / 0.997; QB2 dt_dn_bf16_bf8 0.995 / 0.991, dt_dn_bf16_bf4 prep 0.993, q27_o in place 0.985.
+  Slower: QB2 q27_down_p4k in place 1.100 (chunk 0 tt -> amm sender), l70_wo in place 1.047, dt_dn_fp32_bf16 in place
+  1.025, q27_qkvg prep 1.011; Galaxy bs_cm prep / in place 1.124 / 1.054 (-> 4/6/8 tt), trb_m1024 1.089 (ibw 16 -> 8),
+  notra_m128_k4096 1.058 (BANDS -> 2D), notra_m1024 1.048, bias in place 1.021, q27_o prep 1.019, q27_qkvg prep 1.018.
+  The compute's block period is the pairs alone (piece 2's evidence stands), but the removed per-block constants stood in
+  for per-block costs on the sender chains at smaller ibw (the tt in0 sender's read-then-multicast, the per-block
+  multicast and credit round trips) and in 2D vs BANDS. Next: zones of trb_m1024 in place Galaxy ibw 16 vs 8 (4/4 1 x 4
+  tt) to price the per-block sender terms; BLKMAX is re-tested with them.
+  **The trb zones (FIT4 probe F, exabox 294970, Galaxy a09u02 chip 6, tree dcd75cd2ca6; fit2_zones.py + fit4z5.py: tt-metal's
+  in0 sender stamped per block).** trb_m1024 in place 2D pcm 4 pcn 4 1 x 4 tt: the in0 sender's chain binds, not compute.
+  Per block (median over the 8 senders): ibw 16 issue 2.8 k (44 cycles a page), landing wait after the issue 3.25 k,
+  credits 0.05 k, multicast 2.66 k, period 9.26 k (compute waits C_WAIT0 0.3-0.9 k a block); ibw 8 1.27 / 2.33 / 0.06 /
+  1.49 k, period 5.26 k (10.5 k per 16 K tiles: +13 %); span 145.3 k vs 160.6-162.8 k (the timed 1.089). The head's
+  chain is 6.4 k / 3.5 k (compute binds at 8.4 k / 4.3 k): its in0 page rate is the duty-averaged one (tp 48 / 41 cycles
+  at the solved read duty), but without the prefetch the senders are released by the same compute slot and read
+  together every block: at the all-rows rate (tpg_first, 100) the chain is 9.5 k / 5.2 k, as measured. Trial (debug
+  hook 2D_I0SYNC=1 in scratchpad/fit4/var/e_sync.py, not in the tree: tp = tpg_first without the prefetch): trb prices
+  189.7 / 207.5 us (measured 178.1 / 193.9: the ibw ratio 1.094 vs 1.089), 8 + 6 picks move (the tt senders to amm),
+  551 stamped -0.0112 / 0.0658 -> -0.0095 / 0.0679: ttt8_qkv_p2k and dt_dn_fp32_bf16 (tt, pcm 7 / tr 3 / 7) go from +0.03
+  to +0.15. So the tt senders are partly, not fully, in step; the concurrency of slot-released readers is the next
+  mechanism (with it, BLKMAX's ibw-8 moves).
 - **FIT2-5 (2026-12-17, §2.48 FIT2 pieces 11-12): a rows layout on a sub-device hangs (290810). CLOSED (HANG1, §2.58):
   two banks' slices on the same cores after the row clamp; fixed, K18 at launch, FIT2's guard removed.** What is known:
   - Shape and plan: sub86o_m32 prep (M 32, K 2048, N 2048, bf16 activation in DRAM, prepared bf8 strips, HiFi2, fp32
