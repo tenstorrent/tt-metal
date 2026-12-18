@@ -332,6 +332,38 @@ experts and re-reads an expert's weights for every chunk of <= 6 row tiles, so h
 extra weight traffic. The fixes below target that (load-balanced work items, fewer weight re-reads, block matmuls).
 Gate and down read u twice and all-gather separately: one fused linear (3072 -> 320 per chip) would save one u read.
 
+### Prefill experts: load balance, L1 contract, precision (T=8192, real u/g of block 3 from the whole model)
+
+| change | expected | measured |
+|---|---|---|
+| load-balanced work items: core 0 splits every expert into ceil(rows/MT) even items from the global counts and assigns them largest-first to the least-loaded core (binary heap), item tables to every core, all inside the experts program | experts 17.6 -> ~7 ms per block | real u: 17.7 -> 7.3 ms standalone; whole model (lead, bench_prefill3): MoE 0.616 -> 0.318 s over 28 blocks, prefill 8192 1.98 -> 0.97 s |
+| block matmuls (matmul_block_k) in the expert compute | compute-side gain if compute-bound | 7.36 -> 7.29 ms (noise): not compute-bound |
+| next item's list gathered on the W2 read barriers (state machine) | list phase (0.9 ms median per core) hidden | list 919 -> 98 us median, experts 7.23 -> 7.26 ms: the time moved to other waits |
+| W1 units 0/1 issued before the chunk's x gather | ~50 us per chunk | not separable (measured during the L1 bug, see below) |
+| L1 contract (doc/DESIGN.md): W2 n-blocks of 2 latent tiles (writer pieces 128 B), list window per item instead of the whole expert list, 8 landing slots, single routing-weight CB, plan table sized by T, x-rows CB 1 page when 2 do not fit | small loss | CBs 1.28 -> 1.03 MB per core (budget 1.04 MB, +64 KB kernel-config ring); experts 7.18 -> 7.41 ms, moe_prefill 11.70 -> 11.68 ms with the decode L1 reserved |
+
+Every MoE prefill generic_op asserts its static CBs against `l1_cb_budget(mesh)` (`check_cbs`), and
+`test_moe_prefill.py` runs with `reserve_decode_l1(mesh)` (the decode residents' top 320 KB taken), ttnn ops included.
+
+A tick bug cost a round of measurements: compute-side phase ticks stored by the UNPACK thread through
+`get_local_cb_interface(cb).fifo_wr_ptr`, which only the pack thread maintains, wrote 32 B to a wrong L1 address
+on every core; the following ttnn ops in the same process ran up to 1.75x slower (shared expert 1.71 -> 3.0 ms).
+Removed at 2042b624afe.
+
+Precision: LoFi experts with x and H rounded to 1+6 bits (`--fidelity lofi`: latent x in fp32 rounded by a small
+SFPU program, H rounded in the activation) measured routed rel 1.23e-2 vs 7.2e-3 for HiFi2 (gain equal), more than
+the host emulation of the rounding predicts (latent acc rel 4.5e-3 vs 2.3e-3 for bf16 operands): HiFi2 stays the
+prefill default and LoFi off until that is understood. The experts' activation uses `_sfpu_tanh_polynomial_`
+(~1e-3 relative error, signs alternating over the range): host emulation puts its effect on the routed output at
+rel 5.7e-4 after the norm (gain 1.0000), small next to the 7e-3 total.
+
+Shared expert bias (gain 1.0017 vs fp32, outside |gain-1| < 1e-3): host emulation with the device's own bfp8 s1/s2
+(tt-metal's conversion) gives gain 1.00003 (weights unbiased); the ttnn chain multiply/tanh/multiply/relu/square in
+bf16 uses the bf16 tanh, i.e. the 6-term polynomial (c1 = 0.999, rel. error up to 1e-3), and the activation squares
+it: emulated gain 1.00156 from the polynomial alone (+0.0003 from the bf16 roundings of h). Fix: h in fp32 from the
+s1 matmul and the activation in one SFPU pass with `_sfpu_tanh_fp32_accurate_` (the decode shared expert already
+uses it, z gain 1.00003), bf16 out.
+
 Floors per chip: routed expert weights of the touched experts (379 / 480 / 503 of 512) at 512 GB/s = 1.24 / 1.57 /
 1.64 ms; FPU at T=8192 (HiFi2 experts 258 GFLOP + HiFi4 shared 103 GFLOP) ~1.6 ms. Before the slot-sum kernel the
 ttnn slot sum (to_layout + typecast + sum) cost 12.8 ms at T=8192.

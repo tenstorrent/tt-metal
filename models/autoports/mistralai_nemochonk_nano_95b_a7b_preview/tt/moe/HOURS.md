@@ -21,3 +21,9 @@
 | fused-block decode roles (router / expert / combine / red kernels, role.py, standalone role test) | 3.0 | 3.0 | correct on the first device run |
 | decode role speedups (bbox multicasts, route relay, one-pass SFPU, host-expanded consts, cheap weight-tile fill, 24 combine cores, optional HiFi2) | 1.5 | 1.2 | B=16 956 -> 516 us, B=1 108 -> 73 us (TP=2) |
 | decode experts: 4 workers per bank option, changed-rows weight fill, HiFi2 measurement, TP=4 runs | 0.5 | 0.5 | B=16 expert phase 466 -> 427 us (92% of DRAM floor), B=1 33.8 us (96%) |
+| prefill floors per part at 8192 (README), whole-model gap diagnosis (sync stage marks, reader ticks, real-u dumps, host routing stats) | 0.8 | 1.0 | cause: routing skew (max-core 61 chunks vs mean 6) |
+| prefill experts load-balanced plan (core 0 LPT over items, in-kernel) + block matmuls | 1.0 | 1.0 | experts 17.7 -> 7.3 ms (real u); whole model MoE 0.616 -> 0.318 s |
+| list prefetch, early W1 issue, LoFi + rounded activations option, timing ablations | 1.0 | 1.0 | no measurable gain; LoFi less accurate than predicted (open) |
+| compute-tick bug (wrong L1 store) found, removed, re-measured | - | 0.5 | slowed later ttnn ops in the process (shared 1.7 -> 3.0 ms) |
+| L1 contract: experts CBs 1.28 -> 1.03 MB (W2 2-wide, list window, budget checks, test under reserve_decode_l1) | 0.6 | 0.7 | experts +0.23 ms, moe_prefill unchanged |
+| shared-expert bias: host emulation (bfp8 conversion, bf16 chain, polynomial tanh), device stage diag, accurate-tanh act pass | 0.5 | 0.6 | cause: bf16 ttnn tanh polynomial (+0.16%) |
