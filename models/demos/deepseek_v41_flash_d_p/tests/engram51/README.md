@@ -1,0 +1,22 @@
+# Flash 1017 prefill | 51kj
+
+Base revision `0f3f1830a2e` contains P.87. Compare its optional on-device lookup with other implementations using the same table placement, input format and two downstream projections. A chip receives 640 input IDs shared by the four columns of a mesh row. After lookup each chip owns a disjoint 160-token output and applies the complete 6,144 × 25,600 weight at each of layers 1 and 14. This measures an operator slice. The intervening decoder layers, attention and KV history transfer are outside its boundary.
+
+## Reproduce on a single Blackhole Galaxy
+
+Use an isolated checkout with submodules, run `./create_venv.sh`, activate `source python_env/bin/activate` and run `./build_metal.sh --disable-warnings-as-errors`. This revision uses deprecated forwarding headers. Point W at the trusted Flash 1017 checkpoint with its inference package, TOKENS at the agentic_cc input JSON containing token_ids, C at a new private directory on local disk with 220 GB free. Keep checkpoint data and derived tensors local.
+
+```bash
+export TT_METAL_HOME=$PWD PYTHONPATH=$PWD HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=2
+export ENGRAM51_RUN=1
+T=models/demos/deepseek_v41_flash_d_p/tests/engram51
+MOCK=$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml
+TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/cache.py"
+TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python "$T/oracle.py"
+TT_METAL_MOCK_CLUSTER_DESC_PATH=$MOCK python -m pytest --collect-only -q "$T/test_galaxy.py"
+scripts/run_safe_pytest.sh --mesh --run-all --no-precompile "$T/test_galaxy.py::test_galaxy" -vv -s --durations=0
+```
+
+Repeat clean in a fresh process and compare every SHA-256 in ENGRAM51 records. Separately add `--profile` before the test path for device data. Set `ENGRAM51_PROBE=1` for a diagnostic run. The probe adds local completion notifications and reads the hardware cycle clock on the hub. Its five consecutive intervals cover ID exchange, waiting for hash work and natural IDs, waiting for returns, pointer processing, and conversion. These include waits and overlap. The slowest chip can change between intervals. Never sum maxima across chips or use instrumented times for the clean comparison.
+
+The checkpoint implementation supplies hash indices. CPU rows come from raw FP8 weights and scales, rounded in groups of 16 using an independent floating-point BFP8 reference. Require exact rows, pad zeros, embedding IDs, history and consumed explicit tail, repeated input and A/B/A identity. Check both full projections on the first input against FP32 multiplication of rounded inputs with BF16 output (PCC ≥ 0.999 and relative L2 ≤ 0.02). Check bitwise repeated projections. Measure 20 synchronized wall times per stage after three warm-ups. Combined timing includes both projections with one shared lookup, excludes initial uploads, fixture generation, compilation and verification.

@@ -58,7 +58,7 @@ def project(x, w):
 @pytest.mark.parametrize(
     "device_params", [dict(l1_small_size=24576, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)], indirect=True
 )
-def test_galaxy(mesh_device):
+def test_galaxy(mesh_device, monkeypatch):
     mesh = mesh_device
     cache = Path(os.environ["C"])
 
@@ -72,6 +72,10 @@ def test_galaxy(mesh_device):
         packed = np.memmap(cache / f"1017-L{i}.bin", mode="r", dtype=np.uint8, shape=(count, 272))
         seconds = table.load(ed.resident_source(packed))
         emit("setup", layer=i, upload_s=seconds)
+    if os.environ.get("ENGRAM51_PROBE"):
+        from .probe import instrument
+
+        instrument(mesh, monkeypatch)
     lookup = ed.EngramLookup(mesh, h, tables, N)
     hist = ed.new_history(mesh, 160000)
     inputs = []
@@ -121,6 +125,13 @@ def test_galaxy(mesh_device):
         emit("timing", stage=label, ms=samples)
 
     measure("lookup", run_lookup)
+    if os.environ.get("ENGRAM51_PROBE"):
+        for _ in range(5):
+            run_lookup()
+            ttnn.synchronize_device(mesh)
+            clocks = [s.flatten().long().tolist() for s in read_shards(lookup.status)]
+            assert all(not any(x[:8]) for x in clocks), clocks
+            emit("cycles", chips=[[(b - a) % 2**32 for a, b in zip(x[8:13], x[9:14])] for x in clocks])
     weights = {}
     for i in tables:
         weights[i] = ttnn.from_torch(
