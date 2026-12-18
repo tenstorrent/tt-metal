@@ -6,7 +6,7 @@
 // per-op passes). Offsets are in DEST tile slots relative to the pass's tile. Template IT = SFPU iterations per face
 // (2 rows each; 8 = the whole face): IT = R covers the data rows whether DEST holds the [R,32] tile face-aligned
 // (rows 0..R-1 of each face) or compact (face 1's rows right after face 0's: rows 0..2R-1 of face 0); passes on
-// small R skip the empty rows (R = 1: 1 of 8 iterations).
+// small R skip the empty rows (R = 1: 2 of 8 iterations; one load = 4 rows of even or odd columns).
 //
 //   act_w_round(d, w):   d = round_srcb(relu(16 tanh(d/16))^2 * dst[w])   expert activation x routing weight, rounded
 //                                                                          to 1+6 bits for the LoFi W2 matmul
@@ -33,8 +33,10 @@ constexpr int T = 32;  // DEST tile stride in sfpi rows (fp32)
 // SFPU iterations per face for [R,32] operands (see the header comment): R with MOE_SFPU_ROWS=1 (role.py:
 // NEMO_MOE_SFPU_ROWS), else the whole face
 #if defined(MOE_SFPU_ROWS) && MOE_SFPU_ROWS
+// One SFPU load covers 4 DEST rows of the even (or the odd) columns, so an iteration pair covers 4 rows: R = 1 needs 2
+// iterations, not 1 (moe_rows at 4c98039: IT = 1 left the odd columns untouched, B = 1 routes and z wrong; R = 8 PASS).
 template <uint32_t R>
-constexpr int it_for = R < 8 ? (R < 1 ? 1 : (int)R) : 8;
+constexpr int it_for = R < 8 ? (R < 2 ? 2 : (int)R) : 8;
 #else
 template <uint32_t R>
 constexpr int it_for = 8;
