@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Batched DFlash (tt/dflash/batched.py BatchedDFlashRunner, 32 users) served through vllm-tt-plugin's
-speculative-decoding contract. Every request is served greedily (the target's argmax), whatever its sampling
-parameters.
+speculative-decoding contract. The rounds commit the target's argmax (DFLASH_SAMPLE: temperature / top-k / top-p
+draws); a step with a row they cannot serve (a sampled row without DFLASH_SAMPLE, a penalty, logprobs, a grammar, a
+host-sampled step, or a row without a proposal whose anchor has no KV block) runs the plain decode.
 
 Select it with
     TT_MODEL_CLASS_OVERRIDES="TTGptOssForCausalLM=models.demos.gpt_oss.tt.dflash.vllm_batched:GptOssBatchedDFlashForCausalLM"
@@ -902,9 +903,10 @@ class _SlidingRings:
 class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
     model_capabilities = {
         **GptOssDFlashForCausalLM.model_capabilities,
-        # every request is served greedily: its verify argmax ids stand for its device sampler's draws, so the plugin
-        # drafts for requests with a temperature too (they get the greedy continuation)
-        "spec_ids_are_sampled": True,
+        # DFLASH_SAMPLE: a round's verify ids are the device's temperature / top-k / top-p draws, so the plugin drafts
+        # for requests with a temperature too. Without it they are argmaxes: the plugin offers a sampled request no
+        # drafts and the plain decode samples it (#67200)
+        "spec_ids_are_sampled": SAMPLE,
         # DFLASH_APC=1: vLLM prefix caching; a hit resumes the prefill at most at the drafter window's start (the
         # window's target features are recomputed and tapped), floored to APC_ALIGN (the chunked SDPA's chunks)
         "supports_prefix_caching": os.environ.get("DFLASH_APC", "0") == "1",
@@ -923,7 +925,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             from ..attention import prefill as _pf
 
             m = self.model[0]
-            width = -(-int(self.model_args[0].max_seq_len) // 64) + int(os.environ.get("DFLASH_PT_PAD", "0"))
+            width = -(-(int(self.model_args[0].max_seq_len) + KQ) // 64) + int(os.environ.get("DFLASH_PT_PAD", "0"))
             _pf.SWR = self._swr = _SlidingRings(m.mesh_device, USERS + 1, width)
             specs = []
             for i, (shape, dtype, idx) in enumerate(per_layer_specs):
@@ -983,6 +985,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._props = [None] * USERS  # state slot -> RetainedProposal
         # state slot -> the plugin verifies none of its drafts (a request with penalties): it commits one token a step
         self._withheld = [False] * USERS
+        self._plain_step = False  # the latest decode step ran the plain decode: its propose offers no drafts
         self._pt = None  # [USERS, W] the target page table rows of the latest step (row = slot)
         self._uploaded = {}  # lane -> (target, drafter) page tables last copied to its device tensors
         self._kcap_up = {}  # (LANE_EARLY) lane -> per-row KV caps last uploaded
@@ -1040,9 +1043,13 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         kv = kv_cache[0] if isinstance(kv_cache[0][0], list) else kv_cache
         block_size = int(kv[0][0].shape[2])
         self._lv_kv = kv  # (lv RELSNAP) per layer [k cache, v cache]
+        # (the + KQ: a round anchored at max_seq_len - 1 writes K / V KQ positions past it; those entries are the null
+        # block, so the write reads no entry past the row)
         # (DFLASH_PT_PAD: spare page-table columns (null block 0): a verify block at the length limit writes up to 7
         # positions past max_seq_len; without them its block index runs past its row into the next row / buffer)
-        self._dflash_pt_width = -(-int(args.max_seq_len) // block_size) + int(os.environ.get("DFLASH_PT_PAD", "0"))
+        self._kv_block_size = block_size  # vLLM's KV block (page table entries), not the drafter's block
+        pad = int(os.environ.get("DFLASH_PT_PAD", "0"))
+        self._dflash_pt_width = -(-(int(args.max_seq_len) + KQ) // block_size) + pad
         self._pt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
         # (block 0 is vLLM's null block: rows no request owns write their K / V there)
         r = BatchedDFlashRunner(self, model, self._pt.clone(), kv, users=USERS, window=DRAFT_WINDOW, ring=RING,
@@ -3429,8 +3436,9 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
     def _allocated_drafts(self, row, position):
         """How many of the round's drafts at `position` have their KV slots allocated: the anchor (position) and the
-        accepted drafts (position + 1 ..) must land in real blocks; block 0 is vLLM's null block."""
-        bs = int(self._dflash.draft.block_size)
+        accepted drafts (position + 1 ..) must land in real blocks; block 0 is vLLM's null block. Blocks of vLLM's
+        KV block size (the page table's), not the drafter's."""
+        bs = int(self._kv_block_size)
         pt = self._pt[row]
         n = -1
         for p in range(position, position + KQ + 1):
@@ -4507,6 +4515,14 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._withheld[u] = True
             else:
                 need[u] = (block[0], pos)
+        self._plain_step = False
+        sampling_ = kwargs.get("sampling_params")
+        plain_ = sorted(u for u in live if self._round_reject(sampling_, u, kwargs) is not None)
+        unalloc_ = sorted(u for u, (_, pos_) in need.items() if self._allocated_drafts(u, int(pos_)) < 0)
+        if plain_ or unalloc_:
+            return self._plain_answer(
+                args, kwargs, page_tables_per_layer, spec_mode, valid, live, answers, plain_, unalloc_, t0
+            )
         ah_ = self._ahead
         if need and FOLD and ah_ is not None and ah_.get("fold") and not self._stale:
             # (lv FOLD) rows that offered no drafts last step and joined the queued round: their answer is in it
@@ -4549,8 +4565,9 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._pstep[3] = dict(need=len(need), n=[int(valid[u]) for u in live], wh=[self._withheld[u] for u in live])
         for p in answers.values():
             p.consumed = True
-        # (no _prepare_sampling_state: every token comes from the rounds, the device sampler never runs after warmup,
-        # and keeping its penalty history costs a host upload of every row's tokens per step)
+        # the device sampler did not run: apply the step's sampling commands (slot remap, parameters, seeds) so a later
+        # plain decode samples from current state (penalty histories come only with penalty rows, which run plain)
+        self._prepare_sampling_state(kwargs, start_pos, rows)
         if spec_mode is None:
             out = torch.zeros(rows, dtype=torch.int32)
             for u, p in answers.items():
@@ -4565,6 +4582,60 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         s["t_decode"] += self._t_last - t0
         if getattr(self, "_pstep", None) is not None:
             self._pstep[1] = self._t_last - t0
+        return out
+
+    def _round_reject(self, sampling, row, kwargs):
+        """Why a round cannot answer this row (None: it can): GptOssDFlashForCausalLM._not_greedy; with DFLASH_SAMPLE
+        the rounds draw temperature / top-k / top-p samples, so only a penalty, logprobs, a grammar or a host-sampled
+        step rule the row out."""
+        why = self._not_greedy(sampling, row, kwargs)
+        if why is None or not (SAMPLE and why.startswith("temperature=")):
+            return why
+        for name, neutral in (("presence_penalty", 0.0), ("frequency_penalty", 0.0), ("repetition_penalty", 1.0)):
+            v = float(self._value(getattr(sampling, name, None), row, neutral))
+            if v != neutral:
+                return f"{name}={v}"
+        return None
+
+    def _plain_answer(self, args, kwargs, page_tables_per_layer, spec_mode, valid, live, answers, plain, unalloc, t0):
+        """A step with rows no round answers (plain: sampled rows, unalloc: rows without a proposal whose anchor has no
+        KV block, where a bootstrap round would write the row into the null block) runs the plain decode for every row
+        (one batched pass; it also runs the device sampler). A verify step's rows with drafts keep their proposals'
+        argmaxes; the other rows get the plain decode of column 0. vLLM offers the next step no drafts (no round at the
+        following propose)."""
+        from vllm_tt_plugin.spec_decode import PLACEHOLDER_TOKEN_ID, VerifyOutput
+
+        tokens, start_pos = self._inputs(args, kwargs)
+        rows = self._rows(tokens)
+        drafted = [u for u in live if spec_mode is not None and u < len(valid) and int(valid[u]) > 0]
+        if (unalloc and drafted) or set(plain) & set(drafted):
+            raise RuntimeError(
+                f"gpt-oss batched DFlash: rows {unalloc} have no KV block at their anchor / rows {plain} are not "
+                f"served by rounds, and the step verifies drafts of rows {drafted}: the plain decode cannot verify them"
+            )
+        self._drop_ahead("plain")
+        self._b1_dev = None
+        self._plain_step = True
+        for u in live:
+            if u not in drafted:
+                self._props[u] = None
+        for u in drafted:
+            answers[u].consumed = True
+        if spec_mode is None:
+            out = self._plain(args, kwargs, page_tables_per_layer)
+        else:
+            first = self._plain_first_column(args, kwargs, page_tables_per_layer, tokens, start_pos, rows)
+            out = torch.full((rows, KQ + 1), PLACEHOLDER_TOKEN_ID, dtype=torch.int32)
+            for u in live:
+                if u in drafted:
+                    pp_ = answers[u].posterior[: KQ + 1]
+                    out[u, : len(pp_)] = torch.tensor(pp_, dtype=torch.int32)
+                else:
+                    out[u, 0] = int(first[u])
+            out = VerifyOutput(spec_mode="argmax_ids", argmax_ids=out, hidden=None)
+        self._bstats["plain_steps"] = self._bstats.get("plain_steps", 0) + 1
+        self._t_last = time.perf_counter()
+        self._bstats["t_decode"] += self._t_last - t0
         return out
 
     # -- propose -----------------------------------------------------------------------------------------------------
@@ -4600,7 +4671,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 p0 = self._row(positions, rows, u)[0]
                 self._hist_set(u, p0, block[:c])
             self._bstats["tokens"] += c
-            n = min(k, self._allocated_drafts(u, pos), max_len - 1 - pos)
+            # (after a plain-decode step vLLM's next step offers no drafts either: no round)
+            n = 0 if self._plain_step else min(k, self._allocated_drafts(u, pos), max_len - 1 - pos)
             if n < k:
                 self._bstats["partial_rows"] += 1
             if n <= 0:
