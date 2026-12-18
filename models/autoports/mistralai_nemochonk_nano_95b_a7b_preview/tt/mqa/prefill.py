@@ -61,11 +61,11 @@ def _prepare(mesh, block, deployed):
         wq=_rep(mesh, W["wq"].T, ttnn.bfloat8_b, cache_name=f"{tag}_wq"),
         wkv=_rep(mesh, torch.cat([W["wk"], W["wv"]]).T, ttnn.bfloat16, cache_name=f"{tag}_wkv"),
         wo=_rep(mesh, W["wo"].T, ttnn.bfloat8_b, cache_name=f"{tag}_wo"),
-        i_wq=_rep(mesh, W["i_wq"].T, ttnn.bfloat8_b, cache_name=f"{tag}_iwq"),
+        # q-side LayerNorm affine folded into wq_b: qI = (wq_b * w) norm(h) + wq_b b
+        i_wq=_rep(mesh, (W["i_wq"] * W["i_qn_w"][None, :]).T, ttnn.bfloat8_b, cache_name=f"{tag}_iwqf"),
+        i_wq_b=_rep(mesh, (W["i_wq"] @ W["i_qn_b"]).reshape(1, -1), ttnn.bfloat16, cache_name=f"{tag}_iwqb"),
         i_wk=_rep(mesh, W["i_wk"].T, ttnn.bfloat16, cache_name=f"{tag}_iwk"),
         i_ww=_rep(mesh, ww.T, ttnn.bfloat16, cache_name=f"{tag}_iww"),
-        i_qn_w=_rep(mesh, ln(W["i_qn_w"]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, f"{tag}_iqnw"),
-        i_qn_b=_rep(mesh, ln(W["i_qn_b"]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, f"{tag}_iqnb"),
         i_kn_w=_rep(mesh, ln(W["i_kn_w"]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, f"{tag}_iknw"),
         i_kn_b=_rep(mesh, ln(W["i_kn_b"]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, f"{tag}_iknb"),
     )
@@ -150,8 +150,12 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         hq = ttnn.mesh_partition(hs, dim=2, cluster_axis=1)  # [1,1,R,3072], rows s0 + c*R ..
         q = ttnn.linear(hq, w["wq"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,4096]
         q = ttnn.permute(ttnn.reshape(q, [1, R, A_H, A_D]), [0, 2, 1, 3])  # [1,16,R,256]
-        hn = ttnn.layer_norm(hq, epsilon=G.I_EPS, weight=w["i_qn_w"], bias=w["i_qn_b"], compute_kernel_config=_hifi("hifi4"))
-        qI = ttnn.linear(hn, w["i_wq"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,512]
+        # LayerNorm over 3072 by ops (ttnn.layer_norm's CBs for this width overflow L1); affine folded into i_wq
+        mu = ttnn.mean(hq, dim=-1, keepdim=True)
+        hc = ttnn.subtract(hq, mu)
+        var = ttnn.mean(ttnn.multiply(hc, hc), dim=-1, keepdim=True)
+        hn = ttnn.multiply(hc, ttnn.rsqrt(ttnn.add(var, G.I_EPS)))
+        qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,512]
         qI = ttnn.permute(ttnn.reshape(qI, [1, R, I_H, I_D]), [0, 2, 1, 3])  # [1,4,R,128]
         wI = ttnn.linear(hq, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,R,32]
         wI = ttnn.slice(wI, [0, 0, 0, 0], [1, 1, R, I_H])
