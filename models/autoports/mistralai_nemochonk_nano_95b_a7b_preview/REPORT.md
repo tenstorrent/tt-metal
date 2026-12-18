@@ -138,6 +138,11 @@ KL 6.8e-4, top-1 match; 17.448 ms/step = 57.3 tok/s/user, 917 tok/s total. DRAM 
 | (served_fused2, 13:50Z) | 11 | 11 | all failures: empty content (model always reasons) |
 | probe, reasoning_effort low injected (served_fused3, 15:02Z) | 14 | 8 | stop[seq0], non_uniform_seeding, 6 penalties: still empty content; being probed (stop string 'Stop' can match inside the reasoning; seeding has max_tokens 50 < the reasoning; penalties: finish_reason / reasoning length check pending) |
 
+## Fused MQA decode, whole step (job decode_mqaf32k2 at f6dccd5; B=1, ctx 32768)
+KL 5.06e-4 vs the 1-token prefill reference, top-1 match, greedy 4/4; 6.216 ms/step = 160.9 tok/s/user, DRAM util
+0.631 (floor 3.925 ms). Interim MQA at the same context: 7.98 ms, KL 3.7e-4. Fused becomes the default wherever the
+decode layout places it (B=1); B=16 falls back to the interim mixer (no placement with 2 experts/bank + MQA rows).
+
 ## Served speed (15:01Z, job served_fused3; B=1 server, fused traced decode with the interim MQA mixer, device sampling)
 128 in / 128 out, 1 user, warm (5 repeats): TTFT 101.0 ms (max 105.0), 8.62 ms/token = 116.0 tok/s/user.
 - Floors: TTFT floor 52.8 ms (128-token prefill = one read of the weights a 128-token chunk touches, 49 ms, plus one
