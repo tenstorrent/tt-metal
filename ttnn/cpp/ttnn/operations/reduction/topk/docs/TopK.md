@@ -35,8 +35,8 @@ The operation returns both:
 - The dimension to select top K from must have at least 64 elements (min_dim_per_core)
 - Combined batch dimensions (W × H × D) must be a multiple of 32
 - Sharded memory configuration is not yet supported
-- Multi-core implementation only supports K ≤ 64 (`multi_core_max_k`); index outputs may be uint16 or uint32/int32
-- Multi-core implementation requires a power-of-two width in [8192, 65535) (`multi_core_min_width`), **or**, for inputs with at most 2 tile rows (`multi_core_low_ht_max_tile_rows`), a power-of-two width in [1024, 65535) (`multi_core_low_ht_min_width`) — low-tile-row shapes leave the row-parallel single-core factory mostly idle, so they column-split instead (thresholds named in `topk_constants.hpp`, shared predicate `topk_multicore_structurally_eligible()` in `topk_utils.cpp`)
+- W-split implementation only supports K ≤ 64 (`w_split_max_k`); index outputs may be uint16 or uint32/int32
+- W-split implementation requires a power-of-two width in [8192, 65535) (`w_split_min_width`), **or**, for inputs with at most 2 tile rows (`w_split_low_ht_max_tile_rows`), a power-of-two width in [1024, 65535) (`w_split_low_ht_min_width`) — low-tile-row shapes leave the row-parallel H-split factory mostly idle, so they column-split instead (thresholds named in `topk_constants.hpp`, shared predicate `topk_w_split_structurally_eligible()` in `topk_utils.cpp`)
 
 ## Tensor Transformations
 
@@ -106,18 +106,18 @@ The TTNN TopK operation provides two execution strategies, each optimized for di
 
 | Strategy              | Description                                                                                     | Strengths                                                                            | Weaknesses                                                                                   | Typical Use Case                                |
 | --------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------- |
-| **Single Core**       | Each row is processed entirely on a single core using Bitonic Sort.                            | Simple, works for any tensor size, supports both uint16 and uint32 indices.         | Limited parallelism; all work for a row happens on one core.                                 | Default strategy for most cases.                |
-| **Multi Core**        | Work is split across multiple cores: local TopK on each core, then a final gather and TopK. The split is chosen by a fitted makespan model (see below), not by maximizing core count. | Parallel local sort; exploits L1-to-L1 NoC communication; faster for large data. | Only supports K ≤ 64, power-of-two width < 65535 that is ≥ 8192 (or ≥ 1024 with ≤ 2 tile rows), higher memory complexity. | Very wide tensors, or low-tile-row tensors ≥ 1024 wide, with small K. |
+| **H-Split**           | Tile rows (H) are split across cores; each row is processed entirely on one core.              | Simple, works for any tensor size, supports both uint16 and uint32 indices.         | Limited parallelism; all work for a row happens on one core.                                 | Default strategy for most cases.                |
+| **W-Split**           | The width (W) is split across multiple cores: local TopK on each core, then a final gather and TopK. The split is chosen by a fitted makespan model (see below), not by maximizing core count. | Parallel local sort; exploits L1-to-L1 NoC communication; faster for large data. | Only supports K ≤ 64, power-of-two width < 65535 that is ≥ 8192 (or ≥ 1024 with ≤ 2 tile rows), higher memory complexity. | Very wide tensors, or low-tile-row tensors ≥ 1024 wide, with small K. |
 
 ### Key Points:
 
-* **Single Core** is the **most versatile and reliable** strategy, working for:
+* **H-Split** is the **most versatile and reliable** strategy, working for:
   * Any tensor size
   * Any K value
   * Both uint16 and uint32 index types
   * It ensures TopK can always complete, though with limited parallelism.
 
-* **Multi Core** is the **fastest strategy for wide tensors** when applicable because it:
+* **W-Split** is the **fastest strategy for wide tensors** when applicable because it:
   * Distributes work across multiple cores for parallel processing.
   * Uses **internal core-to-core (L1-to-L1) communication** over the on-chip **Network-on-Chip (NoC)** for the gather phase.
   * However, its applicability is limited by:
@@ -128,47 +128,47 @@ The TTNN TopK operation provides two execution strategies, each optimized for di
 
 ## Strategy Selection Logic
 
-The TopK device operation automatically selects the appropriate strategy through a hierarchical decision process implemented in `select_program_factory()`. The selection prioritizes multi-core execution when beneficial and feasible:
+The TopK device operation automatically selects the appropriate strategy through a hierarchical decision process implemented in `select_program_factory()`. The selection prioritizes W-split execution when beneficial and feasible:
 
-### Multi-Core Prerequisites
+### W-Split Prerequisites
 
-All of the following conditions must be satisfied for multi-core execution:
+All of the following conditions must be satisfied for W-split execution:
 
-These are implemented by the shared predicate `topk_multicore_structurally_eligible()`
+These are implemented by the shared predicate `topk_w_split_structurally_eligible()`
 (`topk_utils.cpp`, thresholds in `topk_constants.hpp`), used identically by
 `select_program_factory()`, `validate_on_program_cache_miss()`, and the composite
 router in `topk.cpp`:
 
-1. **Width Check**: Input dimension ≥ 8192 (`multi_core_min_width`), OR the input has
-   at most 2 tile rows (`multi_core_low_ht_max_tile_rows`) and the dimension is
-   ≥ 1024 (`multi_core_low_ht_min_width`)
+1. **Width Check**: Input dimension ≥ 8192 (`w_split_min_width`), OR the input has
+   at most 2 tile rows (`w_split_low_ht_max_tile_rows`) and the dimension is
+   ≥ 1024 (`w_split_low_ht_min_width`)
    - Ensures sufficient work to justify parallel execution overhead
-   - The low-tile-row arm exists because the single-core factory parallelizes across
+   - The low-tile-row arm exists because the H-split factory parallelizes across
      tile rows: with 1–2 tile rows most of the grid idles, so column-splitting wins
      from width 1024 up (measured ~4x on 32×2048, k=32)
 
-2. **K Constraint**: K ≤ 64 (`multi_core_max_k`)
-   - Multi-core algorithm has optimized paths for small K values
+2. **K Constraint**: K ≤ 64 (`w_split_max_k`)
+   - W-split algorithm has optimized paths for small K values
    - Larger K values may not benefit from parallel execution
 
 3. **Width Structure**: Input dimension < 65535 and a power of two
    - The bitonic network addresses elements with 16-bit indices and requires a
      power-of-two width; the index *output* may still be uint16 or uint32/int32
 
-4. **Memory and Core Feasibility**: Pass `verify_multi_core_cost()` checks
+4. **Memory and Core Feasibility**: Pass `verify_w_split_cost()` checks
    - Work must be divisible across available cores without remainder
    - Memory costs (gather + local per core) must fit within L1 cache limits
    - Contiguous rectangular core arrangement must be possible
    - Split size must meet `min_dim_per_core` requirements (≥ 64)
    - Must require genuinely multiple cores (> 1 core beneficial)
 
-If any condition fails, the operation falls back to **Single Core** strategy.
+If any condition fails, the operation falls back to **H-Split** strategy.
 
 ## Strategies Description
 
-### Single Core Strategy
+### H-Split Strategy
 
-The Single Core strategy processes each row of the input tensor independently on a dedicated core, using an **insertion sort with double buffering** algorithm to find the top K elements.
+The H-Split strategy processes each row of the input tensor independently on a dedicated core, using an **insertion sort with double buffering** algorithm to find the top K elements.
 
 #### Overview:
 
@@ -199,7 +199,7 @@ The Single Core strategy processes each row of the input tensor independently on
    - After processing all input tiles, transpose results back from HW to WH format
    - Pack final top K values and corresponding indices to output buffers
 
-#### Circular Buffers (Single Core):
+#### Circular Buffers (H-Split):
 
 - **input_val_cb_index**: Input values (double-buffered)
 - **input_ind_cb_index**: Input indices (double-buffered)
@@ -212,7 +212,7 @@ The Single Core strategy processes each row of the input tensor independently on
 
 #### Memory Considerations:
 
-The Single Core strategy requires sufficient L1 memory to hold:
+The H-Split strategy requires sufficient L1 memory to hold:
 - Input double-buffering
 - Transposed tiles
 - Result preparation buffers
@@ -222,7 +222,7 @@ The total memory cost is validated before execution to ensure the operation can 
 
 #### Example:
 
-For a tensor of shape `[32, 8192]` (1 × 256 tiles), k=32, single core processes one row at a time:
+For a tensor of shape `[32, 8192]` (1 × 256 tiles), k=32, the H-split strategy processes one row at a time:
 
 1. Load 256 tiles of values and generate 256 index tiles
 2. Transpose tiles
@@ -233,9 +233,9 @@ For a tensor of shape `[32, 8192]` (1 × 256 tiles), k=32, single core processes
 
 ---
 
-### Multi Core Strategy
+### W-Split Strategy
 
-The Multi Core strategy exploits parallelism by splitting the width dimension across multiple cores using a **divide-and-conquer approach with Bitonic Sort**. Each core processes its local chunk independently, then a final core performs global aggregation.
+The W-Split strategy exploits parallelism by splitting the width dimension across multiple cores using a **divide-and-conquer approach with Bitonic Sort**. Each core processes its local chunk independently, then a final core performs global aggregation.
 
 #### Overview:
 
@@ -317,7 +317,7 @@ The strategy consists of two phases:
 
 #### Memory Constraints:
 
-The Multi Core strategy is more memory-intensive because:
+The W-Split strategy is more memory-intensive because:
 - Each local core needs space for its local TopK processing.
 - The final core needs space for:
   - Gathering data from all local cores: `num_cores × K` elements
@@ -368,7 +368,7 @@ lowest-scoring one — the search never *assumes* a core count.
 
 The TopK operation uses different sorting algorithms depending on the selected strategy:
 
-#### Single Core: Insertion Sort with Sliding Window
+#### H-Split: Insertion Sort with Sliding Window
 
 1. **Sliding Window Approach**:
    - Maintains a buffer of the current top K elements across all processed input
@@ -385,7 +385,7 @@ The TopK operation uses different sorting algorithms depending on the selected s
    - Space Complexity: O(K) for maintained sorted buffer
    - Memory efficient due to streaming approach
 
-#### Multi-Core: Divide-and-Conquer Bitonic Sort
+#### W-Split: Divide-and-Conquer Bitonic Sort
 
 1. **Bitonic Sequence Construction**:
    - Pairs of tiles are sorted alternately in ascending and descending order
@@ -418,8 +418,8 @@ Throughout the sorting process, indices are maintained in parallel:
 
 Both strategies share common tile-oriented operations:
 - **`topk_local_sort`**: Core sorting primitive that processes two tiles (64 elements), updating both values and indices
-  - **Single Core Usage**: Used for merging new input with existing sorted elements during insertion
-  - **Multi-Core Usage**: Used for bitonic merge operations between tile pairs
+  - **H-Split Usage**: Used for merging new input with existing sorted elements during insertion
+  - **W-Split Usage**: Used for bitonic merge operations between tile pairs
 - **Transpose Operations**: Tiles are transposed between WH and HW formats to match optimal processing layouts
 - **Tile Boundaries**: All operations respect 32-element tile boundaries for hardware efficiency
 

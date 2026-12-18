@@ -28,27 +28,27 @@ namespace ttnn::prim {
  */
 uint32_t largest_power_of_two(uint32_t x) { return x == 0 ? 0 : (1U << (31 - __builtin_clz(x))); }
 
-bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k) {
-    // Requirement #1: enough width for parallel execution to pay off. The single-core
+bool topk_w_split_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k) {
+    // Requirement #1: enough width for parallel execution to pay off. The H-split
     // factory parallelizes across tile ROWS, so when the input has at most
-    // multi_core_low_ht_max_tile_rows tile rows most of the grid idles and the
-    // column-split multi-core path wins from multi_core_low_ht_min_width up
+    // w_split_low_ht_max_tile_rows tile rows most of the grid idles and the
+    // W-split path wins from w_split_low_ht_min_width up
     // (measured ~4x on 32x2048 k=32); wide-and-tall inputs keep the row-parallel
-    // single-core path below multi_core_min_width.
-    const bool width_gate = (reduced_width >= constants::multi_core_min_width) ||
-                            (num_tile_rows <= constants::multi_core_low_ht_max_tile_rows &&
-                             reduced_width >= constants::multi_core_low_ht_min_width);
-    // Requirement #2: the multi-core bitonic sort network addresses elements with
+    // H-split path below w_split_min_width.
+    const bool width_gate =
+        (reduced_width >= constants::w_split_min_width) || (num_tile_rows <= constants::w_split_low_ht_max_tile_rows &&
+                                                            reduced_width >= constants::w_split_low_ht_min_width);
+    // Requirement #2: the W-split bitonic sort network addresses elements with
     // 16-bit indices (the OUTPUT index tensor may still be 16- or 32-bit), and the
     // network requires a power-of-two width.
     const bool is_pow2 = reduced_width != 0 && (reduced_width & (reduced_width - 1)) == 0;
     // Requirement #3: K limit of the local-topk/gather/final-topk pipeline.
-    return width_gate && (reduced_width < constants::multi_core_max_width_exclusive) && is_pow2 &&
-           (k <= constants::multi_core_max_k);
+    return width_gate && (reduced_width < constants::w_split_max_width_exclusive) && is_pow2 &&
+           (k <= constants::w_split_max_k);
 }
 
 /**
- * @brief Finds optimal core configuration for multi-core TopK execution
+ * @brief Finds optimal core configuration for W-split TopK execution
  *
  * This function determines the best way to distribute TopK work across multiple cores
  * by analyzing memory constraints, core availability, and workload balance. It evaluates
@@ -70,8 +70,8 @@ bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_t
  * - Local cost: Per-core memory usage (split_size/TILE_WIDTH * tile_sizes)
  * - Total must fit within L1 memory per core
  *
- * Returns std::nullopt (single-core fallback) instead of throwing when the grid or
- * width cannot support the multi-core layout.
+ * Returns std::nullopt (H-split fallback) instead of throwing when the grid or
+ * width cannot support the W-split layout.
  */
 namespace {
 std::optional<TopKCoreConfig> find_topk_core_config_impl(
@@ -85,10 +85,10 @@ std::optional<TopKCoreConfig> find_topk_core_config_impl(
     uint32_t index_tile_size,
     uint32_t tile_width,
     bool first_valid_only) {
-    // Grid dimensions (inclusive coordinates). The multi-core layout places the local
+    // Grid dimensions (inclusive coordinates). The W-split layout places the local
     // cores in a (max_x x max_y) rectangle and the final gather core on the row below
     // it, so it needs at least 2 columns and 3 rows; smaller grids (e.g. a single-row
-    // sub_core_grids) fall back to single-core via nullopt. Computing the +1 sizes
+    // sub_core_grids) fall back to H-split via nullopt. Computing the +1 sizes
     // first keeps the arithmetic unsigned-underflow-free.
     const uint32_t grid_x = core_range.end_coord.x - core_range.start_coord.x + 1;
     const uint32_t grid_y = core_range.end_coord.y - core_range.start_coord.y + 1;
@@ -141,7 +141,7 @@ std::optional<TopKCoreConfig> find_topk_core_config_impl(
         const uint32_t rem = width % split_size;                      // Remainder after even division
         const uint32_t num_cores = (width / split_size) + (rem > 0);  // Cores needed (extra for remainder)
 
-        // Per-core L1 footprint mirroring the multi-core factory's CBs: charge the gather/output
+        // Per-core L1 footprint mirroring the W-split factory's CBs: charge the gather/output
         // buffers to a single core (they live on one core), not amortised across all cores.
         // Each local core physically produces ceil(k / tile_width) tiles (the writer strides by
         // Kt tiles), so the gathered width is num_cores * Kt tiles — round K UP to the tile
@@ -209,7 +209,7 @@ std::optional<TopKCoreConfig> find_topk_core_config_impl(
         config.selected_x = static_cast<uint16_t>(selected_x);
         config.selected_y = static_cast<uint16_t>(selected_y);
 
-        // Existence checks (verify_multi_core_cost) do not need the best-scoring
+        // Existence checks (verify_w_split_cost) do not need the best-scoring
         // config, just whether any valid one exists — return the first and skip the
         // rest of the sweep.
         if (first_valid_only) {
@@ -242,7 +242,7 @@ std::optional<TopKCoreConfig> find_topk_core_config(
 }
 
 /**
- * @brief Verifies if multi-core TopK execution is feasible
+ * @brief Verifies if W-split TopK execution is feasible
  *
  * This is a convenience function that wraps find_topk_core_config to provide
  * a simple boolean answer: can TopK be executed efficiently on multiple cores
@@ -256,9 +256,9 @@ std::optional<TopKCoreConfig> find_topk_core_config(
  * @param l1_size L1 cache size per core
  * @param value_tile_size Memory size of value tiles
  * @param index_tile_size Memory size of index tiles
- * @return true if multi-core execution is feasible, false otherwise
+ * @return true if W-split execution is feasible, false otherwise
  */
-bool verify_multi_core_cost(
+bool verify_w_split_cost(
     uint32_t width,
     uint32_t min_dim,
     uint32_t max_dim,
@@ -278,9 +278,9 @@ bool verify_multi_core_cost(
 }
 
 /**
- * @brief Verifies if single-core TopK execution fits within memory constraints
+ * @brief Verifies if H-split TopK execution fits within memory constraints
  *
- * Analyzes the memory requirements for executing TopK on a single core by calculating
+ * Analyzes the memory requirements for executing H-split TopK on each core by calculating
  * the total L1 memory needed for all intermediate buffers (circular buffers) used
  * during the TopK algorithm execution.
  *
@@ -296,9 +296,9 @@ bool verify_multi_core_cost(
  * @param input_tensor Input tensor to process (used for data type and device info)
  * @param k Number of top elements to find
  * @param uint16_output Whether indices should be 16-bit (vs 32-bit)
- * @return true if single-core execution fits in L1 memory, false otherwise
+ * @return true if H-split execution fits in L1 memory, false otherwise
  */
-bool verify_single_core_cost(const ttnn::Tensor& input_tensor, uint32_t k, bool uint16_output) {
+bool verify_h_split_cost(const ttnn::Tensor& input_tensor, uint32_t k, bool uint16_output) {
     // Circular buffer configuration constants
     constexpr uint32_t num_cb_unit = 2;                // Base unit for buffer sizing
     constexpr uint32_t cb_in_units = 2 * num_cb_unit;  // Input buffer size multiplier

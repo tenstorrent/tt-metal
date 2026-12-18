@@ -22,7 +22,7 @@ Quasar modelling conventions:
     computed from the raw dtype and lands in the key, so the bf16 substitution is refused (or, for
     multiply, compensated by fast_and_approximate_mode=True).
   * arch-gated paths are resolved for tt::ARCH::QUASAR (no SFPU fp32 reduce, no dense-RM W MAX,
-    topk always single-core, lerp fast_interpolate ignored, unary DRAM work-queue off, ...).
+    topk always H-split (no W-split), lerp fast_interpolate ignored, unary DRAM work-queue off, ...).
   * grid-size dependent splits (reduce H-split) are evaluated for the tt-sim 8x4 = 32-core grid.
 """
 
@@ -1356,9 +1356,9 @@ def _other_red_key(record):
         largest = bool(_lit(kw.get("largest"), True))
         sorted_ = bool(_lit(kw.get("sorted"), True))
         stable = bool(_lit(kw.get("stable"), False))
-        # topk_device_operation.cpp:58: multicore never on Quasar
-        # largest / stable_sort are compile-time args (topk_single_core_program_factory.cpp:402-403); sorted is not
-        return ("TopKSingleCoreProgramFactory", "GENERATE_INDICES=%d" % (0 if idx else 1), "pad" if w % 64 else "",
+        # topk_device_operation.cpp:58: W-split never on Quasar
+        # largest / stable_sort are compile-time args (topk_h_split_program_factory.cpp:402-403); sorted is not
+        return ("TopKHSplitProgramFactory", "GENERATE_INDICES=%d" % (0 if idx else 1), "pad" if w % 64 else "",
                 _q(dt), largest, stable)  # fmt: skip
     if name == "ttnn.experimental.topk_large_indices":
         k = _lit(_arg(record, 1, "k"), 16)
