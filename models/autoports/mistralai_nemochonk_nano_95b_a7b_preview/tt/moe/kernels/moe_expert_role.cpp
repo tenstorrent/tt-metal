@@ -21,6 +21,7 @@
 #ifdef TRISC_MATH
 #include "moe_sfpu.h"
 #endif
+#include "../../fused/kernels/custom_mm_hifi2.h"
 #endif
 
 namespace {
@@ -42,6 +43,8 @@ constexpr uint32_t BLK = U * nemo_moe::UNIT_TILES;                          // 9
 constexpr uint32_t K = nemo_moe::K_TILES;                                    // 24
 constexpr uint32_t TB32 = R * 32 * 4;                                        // fp32 [R,32] tile
 constexpr uint32_t E_MAX = 512;
+constexpr bool HIFI = get_named_compile_time_arg_val("moe_hifi") != 0;  // HiFi2 (phase-major custom_mm_hifi2.h)
+constexpr uint32_t CT2 = 4;  // HiFi W2: output tiles per DEST group (Default layout, half-sync fp32)
 }  // namespace
 
 #if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
@@ -266,9 +269,17 @@ void kernel_main() {
             }
             reconfig_data_format(cb_w, cb_x);
             custom_mm_block_init_short<true, DEF>(cb_x, cb_w, cb_a, 1);
+            if constexpr (HIFI) {
+                MATH((ncf_mm::pm_init<true>(1)));
+            }
             tile_regs_acquire();
             for (uint32_t u = 0; u < U; ++u) {
-                custom_mm_block<DEF>(cb_x, cb_w, rt * K, u * nemo_moe::UNIT_TILES, u, K, 1);
+                if constexpr (HIFI) {
+                    UNPACK((llk_unpack_AB_custom_mm<false>(cb_x, cb_w, rt * K, u * nemo_moe::UNIT_TILES, K, 1)));
+                    MATH((ncf_mm::pm_block(u, K)));
+                } else {
+                    custom_mm_block<DEF>(cb_x, cb_w, rt * K, u * nemo_moe::UNIT_TILES, u, K, 1);
+                }
             }
             reconfig_data_format_srca(cb_wt);
             copy_init(cb_wt);
@@ -293,22 +304,45 @@ void kernel_main() {
                 continue;
             }
             reconfig_data_format(cb_w, cb_a);
-            custom_mm_block_init_short<true, CMP>(cb_a, cb_w, cb_y, HALF);
-            pack_reconfig_l1_acc(1);
-            for (uint32_t hf = 0; hf < 2; ++hf) {
-                tile_regs_acquire();
-                for (uint32_t u = 0; u < U; ++u) {
-                    custom_mm_block<CMP>(cb_a, cb_w, rt * U + u, u * nemo_moe::UNIT_TILES + K + hf * HALF, 0, 1, HALF);
+            if constexpr (HIFI) {
+                custom_mm_block_init_short<true, DEF>(cb_a, cb_w, cb_y, CT2);
+                MATH((ncf_mm::pm_init<true>(CT2)));
+                pack_reconfig_l1_acc(1);
+                for (uint32_t g = 0; g < K / CT2; ++g) {
+                    tile_regs_acquire();
+                    for (uint32_t u = 0; u < U; ++u) {
+                        UNPACK((llk_unpack_AB_custom_mm<false>(
+                            cb_a, cb_w, rt * U + u, u * nemo_moe::UNIT_TILES + K + g * CT2, 1, CT2)));
+                        MATH((ncf_mm::pm_block(0, 1)));
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t t = 0; t < CT2; ++t) {
+                        pack_tile<true>(t, cb_y, rt * K + g * CT2 + t);
+                    }
+                    tile_regs_release();
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t t = 0; t < HALF; ++t) {
-                    pack_tile<true>(t, cb_y, rt * K + hf * HALF + t);
+                pack_reconfig_l1_acc(0);
+                custom_mm_block_uninit<DEF>(cb_y);
+            } else {
+                custom_mm_block_init_short<true, CMP>(cb_a, cb_w, cb_y, HALF);
+                pack_reconfig_l1_acc(1);
+                for (uint32_t hf = 0; hf < 2; ++hf) {
+                    tile_regs_acquire();
+                    for (uint32_t u = 0; u < U; ++u) {
+                        custom_mm_block<CMP>(cb_a, cb_w, rt * U + u, u * nemo_moe::UNIT_TILES + K + hf * HALF, 0, 1,
+                                             HALF);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t t = 0; t < HALF; ++t) {
+                        pack_tile<true>(t, cb_y, rt * K + hf * HALF + t);
+                    }
+                    tile_regs_release();
                 }
-                tile_regs_release();
+                pack_reconfig_l1_acc(0);
+                custom_mm_block_uninit<CMP>(cb_y);
             }
-            pack_reconfig_l1_acc(0);
-            custom_mm_block_uninit<CMP>(cb_y);
         }
         cb_pop_front(cb_a, U * RT);
         cb_pop_front(cb_wt, RT);

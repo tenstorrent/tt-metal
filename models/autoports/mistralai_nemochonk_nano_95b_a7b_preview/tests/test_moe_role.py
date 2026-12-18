@@ -68,6 +68,7 @@ def main():
     ap.add_argument("--block", type=int, default=3)
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--inactive", type=int, default=5, help="token made inactive (pos -1) when B > it; -1 = none")
+    ap.add_argument("--hifi", type=int, default=0, help="expert matmuls at HiFi2 (phase-major)")
     ap.add_argument("--nc", type=int, default=24, help="combine cores (a divisor of 24)")
     a = ap.parse_args()
     blk = ckpt.blocks()[a.block]
@@ -153,7 +154,7 @@ def main():
             dest = Dest(0, sx, sy, sx, sy, sink.buffer_address(), s_sink, 1, 0, 0, 0, S * res.tb16)
             moe = MR.MoEDecode(prog, res, w, router_cores=rcores, expert_cores=placement, combine_cores=ccores,
                                logits_count=lambda chip, core: 0, x_count=lambda chip, core: 0,
-                               up_act_dest=lambda chip: dest, pos_addr=pos_addr)
+                               up_act_dest=lambda chip: dest, pos_addr=pos_addr, hifi=bool(a.hifi))
             prog.enable_trace()
             desc = prog.descriptor()
             t0 = time.perf_counter()

@@ -206,7 +206,7 @@ class MoEDecode:
     """
 
     def __init__(self, prog, res: MoEResident, w: MoEDecodeWeights, *, router_cores, expert_cores, combine_cores,
-                 logits_count, x_count, up_act_dest, pos_addr=0, link=0, name="moe"):
+                 logits_count, x_count, up_act_dest, pos_addr=0, link=0, name="moe", hifi=False):
         mesh = prog.mesh
         self.prog, self.res, self.w = prog, res, w
         R, RT, B, TP, S, EPC, LT = res.R, res.RT, res.B, res.TP, res.S, res.EPC, res.LT
@@ -316,7 +316,8 @@ class MoEDecode:
 
         prog.add_role(Role(
             f"{n}.expert", f"{KDIR}/moe_expert_role.cpp",
-            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_NC": NCc, "moe_CT": CT, "moe_cb_x": cb_x, "moe_cb_w": cb_w,
+            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_NC": NCc, "moe_CT": CT, "moe_hifi": int(hifi), "moe_cb_x": cb_x,
+             "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
              "moe_w_ring": W_RING},
             [Variant(ex)], unpack_fp32_cbs=(cb_wt,),
