@@ -1,0 +1,78 @@
+{
+  "target": {
+    "name": "qb2",
+    "chips": 4,
+    "mesh": [
+      1,
+      4
+    ],
+    "mesh_device": "P300x2"
+  },
+  "budget_hours": 48.0,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.50,
+    "batch": 1,
+    "context": 32768
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-short",
+    "terminal-bench-2.1-subset"
+  ],
+  "long_evals": [
+    "gpqa198",
+    "swe100",
+    "terminal-bench-2.1"
+  ],
+  "reference_scores": {
+    "gpqa198": "card",
+    "swe100": {
+      "score": 79.2,
+      "source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md (section 5. Evaluations, SWEBench Verified, bash only)",
+      "setup": "bash only"
+    },
+    "terminal-bench-2.1": {
+      "score": 71.6,
+      "source": "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md (section 5. Evaluations, Terminal Bench v2.1)",
+      "setup": "Inkling 2 Mini in pi v0.83.0"
+    }
+  },
+  "batch_policy": "Batch 16 is an upper bound. Batch, decode context and prefill length are flexible. Report the largest values that run well and why.",
+  "ttft_targets_s": {
+    "128": 0.10,
+    "4096": 0.50,
+    "32768": 4.0
+  },
+  "eval_policy": {
+    "terminal-bench-2.1": "Subset first. Full set only if the budget allows."
+  },
+  "started_at": "2026-12-18T15:22:31Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@d1ec68c6b15cb2d3775f3e7facd8c3b7533bbc8e",
+    "tt_metal": "37178622051a06321789c9962d1c4b9b753a8131",
+    "tt_metal_patches": 21,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 11,
+    "vllm": "0.32.0",
+    "tt_metal_base": "047ade5eb65e284bbc86e3feda53b327f1ce7f46",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-inkling-astra/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "6f36d14c579f0ebba3e003e53696b5450ab154ac"
+  }
+}
