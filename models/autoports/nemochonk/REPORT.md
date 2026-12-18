@@ -1,4 +1,4 @@
-Current item: Integrate local KV reads and release shared rows at 64 | Started 2026-12-18T12:07:07Z | Next: Measure prompt speed and recheck served teacher accuracy | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Overlap final expert stores with W2 gathers | Started 2026-12-18T12:08:40Z | Next: Audit T4096 arithmetic and allocation | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -636,3 +636,5 @@ Try an independent use of those workers after shortcut readout, estimate 0.24 h.
 12:06 UTC. 1797595381 chunk 128 greedy preemption passed twice, one eviction each, 130 suffix tokens replayed, host 0/318 and 0/321. 1797595515 failed before launching the T4096 kernel. A buffer index list in the large W2 alias descriptors shadowed the routing ID tensor. Rename locals, repeat unchanged audit and checks. Estimate 0.025 h.
 
 12:07 UTC. 1797595536 4096-row attention accepted exact inactive, partial and full rows, updates, residuals and cache contents. Prefix 0/2048/12288/28672 costs 2.622/3.208/4.082/5.372 µs/token vs 2.995/3.773/4.552/5.721 in 1797591447. Applied to parallel 384-row windows with BF16 KV, table span [32768,262144), expected 0.12 s saved over eight layers at 32768. 1797595573 (94733368ff) earlier release of expanded rows exact all. 0/64/32 release T2048 L5 6268/6229/6226 µs, L27 6019/5984/5990. T513 gains 9–27 µs. Choose 64 on 2048 only, expected another 16 ms saved for T32768. Estimate 0.1 h for integration and validation. Larger gains require overlapping shared W2.
+
+12:08 UTC. 1797573532 synthetic T2048 standalone no-scatter bound 548 µs (5318→4770). Delay the W2 store barrier until after next group's CB0 fill. CB17's prior contents remain reserved through the write and CB0 is popped before CB17 reservation even in the single-slot T4096 schedule. Preserve the original per-panel release after the barrier. Expected 0.3–0.6 µs × 280 groups minus queue effects, target 70 µs net. Estimate 0.10 h.

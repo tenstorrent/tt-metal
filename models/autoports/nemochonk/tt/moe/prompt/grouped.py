@@ -25,6 +25,7 @@ class Pipeline:
     networks = 0
     lane_networks = 0
     column_reads = 0
+    defer_scatter = False
     async_notify = 0
     latent_push = 0
     lane_pairing = 0
@@ -150,6 +151,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_GROUP", str(group_rows)),
                 ("MOE_LANES", str(Pipeline.lanes)),
                 ("MOE_LATENT_PUSH", str(Pipeline.latent_push if Pipeline.latent_push <= 4 else 0)),
+                ("MOE_DEFER_SCATTER", str(int(Pipeline.defer_scatter))),
                 ("MOE_ASYNC_NOTIFY", str(Pipeline.async_notify)),
                 ("MOE_COLUMN_READS", str(Pipeline.column_reads)),
                 ("MOE_BURST", str(Pipeline.burst)),

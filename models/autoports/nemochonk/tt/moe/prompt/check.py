@@ -252,6 +252,7 @@ def main():
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
     p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112, 280), default=[Prompt.route_rows])
+    p.add_argument("--defer-scatter", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.defer_scatter)])
     p.add_argument("--async-notify", type=int, nargs="+", choices=range(4), default=[Pipeline.async_notify])
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")
@@ -318,6 +319,7 @@ def main():
                     (burst, pair, balance, small, stage, networks, activation),
                     ahead,
                     lag,
+                    defer_scatter,
                     notify,
                     route_rows,
                     split_shared,
@@ -343,6 +345,7 @@ def main():
                     modes,
                     a.projection_ahead,
                     a.w1_lag,
+                    a.defer_scatter,
                     a.async_notify,
                     a.route_rows,
                     a.split_shared,
@@ -401,6 +404,8 @@ def main():
                     Prompt.planner = planner
                     print("planner", planner, flush=True)
                     print("route rows", route_rows, flush=True)
+                    Pipeline.defer_scatter = bool(defer_scatter)
+                    print("defer scatter", defer_scatter, flush=True)
                     Pipeline.async_notify = notify
                     print("async notify", notify, flush=True)
                     Pipeline.w1_lag = lag

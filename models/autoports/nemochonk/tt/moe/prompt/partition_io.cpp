@@ -441,6 +441,16 @@ void kernel_main() {
     constexpr uint32_t lag = k == 24 && MOE_W1_LAG ? MOE_W1_LAG : ((MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0);
     static_assert(lag < lead);
     static_assert(lead >= 2);
+    constexpr bool pending_store = MOE_DEFER_SCATTER && k == 32;
+    static_assert(!pending_store || !lag);
+    auto retire = [&](uint32_t g) {
+        noc_async_write_barrier();
+        cb_pop_front(17, 3);
+#ifdef NEMO_STREAM_TAIL
+        // No group this lane will still scatter is below this ID.
+        ready(assignment::index(stream, g + 1));
+#endif
+    };
     events::Stalls stalls;
     stalls.start();
     for (uint32_t t = 0; t < groups + lag; ++t) {
@@ -503,6 +513,13 @@ void kernel_main() {
             }
 #endif
             cb_push_back(0, k);
+            if constexpr (pending_store) {
+                // Each GEMM releases CB0 before reserving CB17. Keep
+                // the prior result live during the next input gather.
+                if (g) {
+                    retire(g - 1);
+                }
+            }
 #ifdef NEMO_FEED
             if constexpr (k == 32) {
                 publish(4, 0, bank);
@@ -552,12 +569,9 @@ void kernel_main() {
                 }
 #endif
             }
-            noc_async_write_barrier();
-            cb_pop_front(17, 3);
-#ifdef NEMO_STREAM_TAIL
-            // No group this lane will still scatter is below this ID.
-            ready(assignment::index(stream, g + 1));
-#endif
+            if (!pending_store || g + 1 == groups) {
+                retire(g);
+            }
         }
         stalls.charge(5);
     }
