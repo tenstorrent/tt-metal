@@ -50,7 +50,7 @@ def run(mesh, src, rects, nbytes, chunk, noc, iters=8):
         ),
     )
     prog = ttnn.ProgramDescriptor(kernels=[kern], cbs=cbs, semaphores=[])
-    ttnn.generic_op([out], prog)
+    ttnn.generic_op([out, out], prog)
     ttnn.synchronize_device(mesh)
     cyc = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).to(torch.int64)[0, :iters] & 0xFFFFFFFF
     us = cyc[1:].float().median().item() / 1350.0
