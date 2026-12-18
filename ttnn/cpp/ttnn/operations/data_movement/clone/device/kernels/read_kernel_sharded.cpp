@@ -15,7 +15,8 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer src_dfb(dfb::src);
     // The resident shard is this core's L1: walk it as a loopback NoC endpoint (same transfers as the legacy kernel).
-    const LocalTensorAccessor<uint32_t> s(tensor::input);
+    // Copies whole shards, padding pages included.
+    const LocalTensorAccessor<uint32_t> s(tensor::input, BoundsCheck::Off);
 
     const uint32_t tile_size = src_dfb.get_tile_size();
     uint32_t local_l1_read_offset = 0;

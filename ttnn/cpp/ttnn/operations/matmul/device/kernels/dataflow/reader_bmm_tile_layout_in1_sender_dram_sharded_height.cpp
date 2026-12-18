@@ -34,7 +34,8 @@ void kernel_main() {
     // Output L1 shard. The factory requires the output storage core to be this worker core, so the
     // shard is this core's own L1 and is written as a loopback NoC destination (output_storage_noc_x/y
     // name this core and are not needed).
-    const LocalTensorAccessor<uint32_t> output_shard(tensor::output);
+    // Every worker writes the same number of batches, padding batches of a short last shard included.
+    const LocalTensorAccessor<uint32_t> output_shard(tensor::output, BoundsCheck::Off);
 
     // COMPILE TIME ARGS
     constexpr auto in1_page_size = get_arg(args::in1_page_size);

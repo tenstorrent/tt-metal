@@ -29,8 +29,9 @@ void kernel_main() {
     Noc noc;
     // The input shards and the output shard are all in this core's L1, so each copy below is a
     // NoC read from this core to itself. Addresses are carried as byte offsets into each shard.
-    const auto inputs = make_local_tensor_accessors<uint32_t>(tensor::inputs);
-    const LocalTensorAccessor<uint32_t> output(tensor::output);
+    // Copies whole shards, padding pages included.
+    const auto inputs = make_local_tensor_accessors<uint32_t>(tensor::inputs, BoundsCheck::Off);
+    const LocalTensorAccessor<uint32_t> output(tensor::output, BoundsCheck::Off);
 
     for (uint32_t input_id = 0; input_id < inputs.size(); input_id++) {
         // input_num_sticks is this RISC's sticks per block, for each block in [block_start,

@@ -24,7 +24,8 @@ void kernel_main() {
     // The untilized block the compute kernel packs; drained here row by row.
     DataflowBuffer dfb_untilize_out(dfb::untilize_out);
     // The output shard on this core, which this kernel writes in place; no other kernel accesses it.
-    LocalTensorAccessor<uint32_t> out_shard(tensor::out);
+    // Writes every row of the output shard, padding rows included.
+    LocalTensorAccessor<uint32_t> out_shard(tensor::out, BoundsCheck::Off);
 
     // Byte offset of the next output row within the shard.
     uint32_t write_offset = 0;

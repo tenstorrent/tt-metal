@@ -29,7 +29,8 @@ void kernel_main() {
     // The tiled block the copy compute kernel packs; drained here face by face.
     DataflowBuffer dfb_untilize_out(dfb::untilize_out);
     // The output shard on this core, which this kernel writes in place; no other kernel accesses it.
-    LocalTensorAccessor<uint32_t> out_shard(tensor::out);
+    // Writes every row of the output shard, padding rows included.
+    LocalTensorAccessor<uint32_t> out_shard(tensor::out, BoundsCheck::Off);
 
     // Byte offset of the next face write within the shard.
     uint32_t write_offset = 0;
