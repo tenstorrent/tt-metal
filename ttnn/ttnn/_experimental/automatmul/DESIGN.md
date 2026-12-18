@@ -13700,9 +13700,12 @@ the split path's 2D program writes the chunk tensors itself:
 **F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
 - F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
   before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
-- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): HELD, still refused. Served by the split
-  path it ran 1.12 / 1.07 x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048); it is served when the fused AG reads
-  it (open).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): served by the split path it ran 1.12 / 1.07
+  x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048), so it was held. Now the fused AG reads an L1-interleaved weight
+  in place: wrap_ag_weight accepts it (l1_banks; the 2D in1 sender reads it tile by tile through its accessor, as the
+  2D matmul does, and plan_2d prices the L1 bank serving, kw.l1b), and the path is priced as for a DRAM weight (no
+  forced split). Offline: q4_gdn_out (K 6144, N' 1280) fused 68 / 218 us against split 137 / 458 at S 512 / 2048; its
+  programs pass the door / RVL / fence audit fabric off and on. An L1-sharded AG weight stays refused.
 - C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
   (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
   apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.

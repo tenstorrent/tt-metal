@@ -996,8 +996,12 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
     if (base->tw != 32) {  // NAT8 (DESIGN §2.73): the fused collectives' programs take 32x32 weight tiles
         throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
     }
-    if (base->batch > 1 || base->l1_banks || base->trb) {
-        throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
+    // GCL4 (L1 weight, (b)): an L1-interleaved weight is read in place by the fused AG's 2D in1 sender (tile by tile
+    // through its accessor, as the 2D matmul reads one; tt-metal's fused AG takes it, Galaxy 291832 probe ag_w_l1);
+    // an L1-sharded one stays refused
+    if (base->batch > 1 || (base->l1_banks && t.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) ||
+        base->trb) {
+        throw std::invalid_argument("automatmul: an all-gather weight is a [K, N'] matrix per die, DRAM or L1 interleaved");
     }
     auto lay = std::make_shared<prim::WeightLayout>(*base);
     lay->cached_hash_ = 0;
@@ -1128,11 +1132,8 @@ Tensor all_gather_matmul(
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
-    const bool l1w = L.l1_banks != 0;  // GCL4: an L1 weight: the split path
-    if ((l1w || pair_bias) && path && *path == "fused") {
-        throw std::invalid_argument(std::string("automatmul: ") +
-                                    (l1w ? "an all-gather weight in L1" : "a bias with SwiGLU") +
-                                    " runs the split path only");
+    if (pair_bias && path && *path == "fused") {
+        throw std::invalid_argument("automatmul: a bias with SwiGLU runs the split path only");
     }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
@@ -1196,7 +1197,7 @@ Tensor all_gather_matmul(
     } else {  // planned into a local entry: a refused plan (forced path that cannot run) leaves no entry behind
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
-        if (x32 || l1w || pair_bias) {
+        if (x32 || pair_bias) {  // (GCL4: an L1 weight is priced as any other: the fused AG reads it in place)
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
@@ -1744,7 +1745,7 @@ std::string ccl_choose(CollectiveWeight& w, uint32_t S, const std::optional<std:
     const prim::clk::ModelScope clk_scope(w.layout && w.layout->clock ? w.layout->clock->get() : nullptr);
     const auto& L = *w.layout;
     auto& ring = ring_of(w.mesh, w.axis, w.force_line);
-    if (ring.geo.L == 0 || (w.kind == "ag" && L.l1_banks)) {  // GCL2: a 2D fabric config; GCL4: an L1 AG weight
+    if (ring.geo.L == 0) {  // GCL2: a 2D fabric config
         return "split";
     }
     const ccl::CclRoomScope room_scope(ccl_room(w.mesh));
