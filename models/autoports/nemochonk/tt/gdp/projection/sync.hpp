@@ -6,6 +6,10 @@
 // Consecutive chunks of eight rows rotate through preparation groups.
 // The last three rows of the preceding chunk are still live as a halo.
 inline uint32_t w1_offset(uint32_t chunk) {
+#ifdef NEMO_W1_PACKETS
+    static_assert(NEMO_DIRECT_W1 == 5);
+    return 144 * 2048 + chunk / 5 % 13 * 7 * 2048;
+#else
 #ifdef NEMO_DIRECT_CACHE
     constexpr uint32_t capacity = 70, offset = 144 * 2048;
 #else
@@ -13,6 +17,7 @@ inline uint32_t w1_offset(uint32_t chunk) {
 #endif
     constexpr uint32_t slots = (capacity + NEMO_DIRECT_W1 - 1) / NEMO_DIRECT_W1;
     return offset + chunk / NEMO_DIRECT_W1 % slots * 8 * 1568;
+#endif
 }
 #endif
 

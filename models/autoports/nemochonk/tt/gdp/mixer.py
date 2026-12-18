@@ -61,6 +61,7 @@ class Sync:
         self.peers = {}
         self.weight_cache = []
         self.direct_groups = 0
+        self.w1_packets = False
         self.head_ready = False
 
     def link(self, source, producers, target, consumers, slot, panels=False):
@@ -480,6 +481,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_DIRECT_CACHE", "1")] if name == "io" and cache_xy and sync.direct_groups else [])
+                + ([("NEMO_W1_PACKETS", "1")] if name == "io" and cached and sync.w1_packets else [])
                 + (
                     [("NEMO_W1_PREFETCH", "1")]
                     if cached and not shadow and self.mode & 8388608 and name == "block_read"
@@ -803,6 +805,9 @@ class ProjectionPair:
             local_gate = [] if helpers and len(helpers) == 32 and self.mode & 128 else None
             direct = streaming and bool(self.mode & (1 << 43))
             sync.head_ready = direct and bool(self.mode & (1 << 56))
+            sync.w1_packets = direct and bool(self.mode & (1 << 63))
+            if sync.w1_packets:
+                assert helper_outputs and self.mode & 8192 and self.mode & 2147483648
             if direct:
                 assert self.mode & 16777216 and self.mode & 262144 and helper_outputs
                 assert not self.decode.bfp8 or self.decode.shadow_v

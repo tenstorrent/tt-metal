@@ -546,6 +546,20 @@ void kernel_main() {
                     const uint32_t receiver = sync + 4 + slot % NEMO_DIRECT_W1 * 6 + page;
                     const uint32_t dst = get_write_ptr(52) + w1_offset(slot);
                     const uint32_t src = get_read_ptr(stripe) + (i * 32 + j) * bytes;
+#ifdef NEMO_W1_PACKETS
+                    static_assert(up == 4);
+                    // Seven 8x256 B stripes cover one 1568 B head. The two
+                    // adjacent preparers each receive the full boundary stripe.
+                    auto send = [&](uint32_t id, uint32_t head) {
+                        const uint32_t xy = get_arg_val<uint32_t>(id);
+                        const uint32_t addr = dst + (index - 6 * head) * 2048;
+                        noc_async_write_one_packet(src, get_noc_addr(xy >> 16, xy & 65535, addr), 2048);
+                    };
+                    send(receiver, page);
+                    if (span < bytes && page + 1 < ngroups) {
+                        send(receiver + 1, page + 1);
+                    }
+#else
                     // The unpublished rows of a ragged final chunk are padding.
                     auto send = [&](uint32_t id, uint32_t begin, uint32_t delta, uint32_t width) {
                         const uint32_t xy = get_arg_val<uint32_t>(id);
@@ -558,6 +572,7 @@ void kernel_main() {
                     if (span < bytes && page + 1 < ngroups) {
                         send(receiver + 1, span, 0, bytes - span);
                     }
+#endif
                 }
 #else
                 for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows && page < ngroups; ++t) {

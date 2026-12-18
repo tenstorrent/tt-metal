@@ -115,6 +115,37 @@ void kernel_main() {
             zeros(raw, 3 * 2048);
         }
 #endif
+#ifdef NEMO_W1_PACKETS
+        // In stripe-local coordinates, head h starts at byte 32*h.
+        // Clip both ends to keep the original row and halo padding zero.
+        auto gather = [&](uint64_t base, uint32_t width, uint32_t count, uint32_t out) {
+            const uint32_t first_byte = 32 * head;
+            for (uint32_t s = 0; s < 7; ++s) {
+                if (256 * s >= first_byte + width) {
+                    break;
+                }
+                const uint32_t begin = s ? 256 * s : first_byte;
+                const uint32_t limit = 256 * (s + 1);
+                const uint32_t end = first_byte + width < limit ? first_byte + width : limit;
+                noc_async_read_one_packet_set_state(base, end - begin);
+                const uint32_t src = static_cast<uint32_t>(base) + 2048 * s + begin % 256;
+                const uint32_t dst = out + begin - first_byte;
+                for (uint32_t i = 0; i < count; ++i) {
+                    noc_async_read_one_packet_with_state(src + 256 * i, dst + 2048 * i);
+                }
+            }
+        };
+        if (row) {
+            const uint32_t xy = get_arg_val<uint32_t>(13);
+            const uint32_t src = get_write_ptr(56) + w1_offset(start / 8 - 1) + 5 * 256;
+            gather(get_noc_addr(xy >> 16, xy & 65535, src), 1408, 3, raw);
+        } else if (!fresh) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                noc_async_read(hist.get_noc_addr(slot) + i * 1408, raw + i * 2048, 1408);
+            }
+        }
+        gather(get_noc_addr(get_write_ptr(56) + w1_offset(start / 8)), 1568, valid, raw + 3 * 2048);
+#else
         for (uint32_t i = 0; i < 3; ++i) {
             if (fresh && row == 0) {
                 continue;
@@ -138,6 +169,7 @@ void kernel_main() {
             noc_async_read(projected.get_noc_addr((start + i) * 6 + head), raw + (i + 3) * 2048, 1568);
 #endif
         }
+#endif
         noc_async_read_barrier();
 #ifdef NEMO_DIRECT_W1
         // Only history extraction in scan_write needs this scratch.

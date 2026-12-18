@@ -181,7 +181,13 @@ def stage(
             for slot in (1, 2, 6):
                 sync.cores.setdefault(slot, {}).update({(c.x, c.y): c for c in preparers})
         chunks = 70 if cache_weights else 80
-        size = ((chunks + groups - 1) // groups) * 8 * 1568
+        if sync.w1_packets:
+            assert cache_weights and groups == 5 and len(workers) == 38 and reuse_tail and not batch_masks
+            # 65 chunks distributed evenly across five workers. The first
+            # and last stripes can also carry part of an adjacent head.
+            size = 13 * 7 * 2048
+        else:
+            size = ((chunks + groups - 1) // groups) * 8 * 1568
         retained = 144 if cache_weights else 0
         cbs.insert(0, cb(pg, [56], retained + (size + 2047) // 2048, BF16))
     if cache_weights:
@@ -250,6 +256,8 @@ def stage(
             flags.append(("NEMO_GDP_PANELS", "1"))
         if direct and name == "prepare_read":
             flags.append(("NEMO_DIRECT_W1", str(groups)))
+            if sync.w1_packets:
+                flags.append(("NEMO_W1_PACKETS", "1"))
             if sync.head_ready:
                 flags.append(("NEMO_HEAD_READY", "1"))
         if direct and cache_weights and name in ("prepare_read", "prepare_write"):
