@@ -49,7 +49,7 @@ def summarize(path: Path) -> dict:
                     )
                 summary["mean_critical_stages_us"] = stages.mean(axis=0).round(3).tolist()
                 # The second wave adds a 64-byte completion for every peer.
-                if method in ("direct64", "direct96", "direct_dual", "direct_pipeline"):
+                if method in ("direct64", "direct96", "direct_dual", "direct_pipeline", "direct_flow"):
                     traffic = json.loads((Path(__file__).parent / "results/pipeline_traffic.json").read_text())
                     floor_us = traffic["responses"]["peak_directed_link_B"] / 25000
                 else:

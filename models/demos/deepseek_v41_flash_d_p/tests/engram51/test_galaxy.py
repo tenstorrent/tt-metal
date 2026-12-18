@@ -110,6 +110,7 @@ def test_galaxy(mesh_device, monkeypatch):
             "range",
             "direct48",
             "direct_pipeline",
+            "direct_flow",
         )
         emit("method", name=method)
         exercise(mesh, h, tables, load, method)
@@ -122,8 +123,9 @@ def exercise(mesh, h, tables, load, method):
         tables,
         N,
         direct=method.startswith("direct"),
-        parallel=method in ("range", "direct48", "direct_pipeline"),
-        pipeline=method == "direct_pipeline",
+        parallel=method in ("range", "direct48", "direct_pipeline", "direct_flow"),
+        pipeline=method in ("direct_pipeline", "direct_flow"),
+        split_sender=method == "direct_flow",
     )
     hist = ed.new_history(mesh, 160000)
     inputs = []
@@ -168,7 +170,7 @@ def exercise(mesh, h, tables, load, method):
         return
 
     if os.environ.get("ENGRAM51_TRACE"):
-        assert method in ("direct48", "range", "direct_pipeline")
+        assert method in ("direct48", "range", "direct_pipeline", "direct_flow")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
         return
 

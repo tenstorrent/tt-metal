@@ -627,6 +627,60 @@ void kernel_main() {
 )
 
 # ---------------------------------------------------------------------------------------------------- senders
+_READER = (
+    _HEAD
+    + r"""
+// The second data mover owns table reads and the request cache. One entry
+// per (wave, requester, group), even on empty lists or a request timeout.
+constexpr uint32_t PKT = get_compile_time_arg_val(0);
+constexpr uint32_t REGION = get_compile_time_arg_val(1);
+constexpr auto t0_args = TensorAccessorArgs<2>();
+constexpr auto t1_args = TensorAccessorArgs<t0_args.next_compile_time_args_offset()>();
+constexpr auto ib_args = TensorAccessorArgs<t1_args.next_compile_time_args_offset()>();
+void kernel_main() {
+    const auto T0 = TensorAccessor(t0_args, get_arg_val<uint32_t>(0), ROW_PAGE);
+    const auto T1 = TensorAccessor(t1_args, get_arg_val<uint32_t>(1), ROW_PAGE);
+    const auto IB = TensorAccessor(ib_args, get_arg_val<uint32_t>(2), PKT);
+    const uint32_t n = get_arg_val<uint32_t>(3);
+    cb_reserve_back(3, 1);
+    const uint32_t meta = (get_write_ptr(3) + 63) & ~63u;
+    uint64_t bases[2][NUM_DRAM_BANKS];
+    for (uint32_t b = 0; b < NUM_DRAM_BANKS; ++b) {
+        bases[0][b] = T0.get_noc_addr(b);
+        bases[1][b] = T1.get_noc_addr(b);
+    }
+    const uint32_t ready = get_semaphore(0);
+    const bool received = wait_min(ready, 1);
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
+    for (uint32_t m = 0; m < n; ++m) {
+        const uint32_t d = get_arg_val<uint32_t>(4 + m);
+        noc_async_read(IB.get_noc_addr(d * REGION), meta + m * 4 * 704, 4 * 704);
+    }
+    noc_async_read_barrier();
+    for (uint32_t wave = 0; wave < 2; ++wave) {
+        for (uint32_t m = 0; m < n; ++m) {
+            for (uint32_t g = 0; g < 4; ++g) {
+                const auto list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta + (4 * m + g) * 704);
+                const uint32_t total = received && list[0] <= 160 ? list[0] : 0;
+                const uint32_t prefix = total ? list[161] : 0;
+                const uint32_t count = wave ? total - prefix : prefix;
+                cb_reserve_back(2, 1);
+                const uint32_t head = (get_write_ptr(2) + 63) & ~63u;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(head) = count;
+                for (uint32_t j = 0; j < count; ++j) {
+                    const uint32_t address = list[1 + j + (wave ? prefix : 0)];
+                    const uint64_t src = bases[g / 2][address & 63u] + (address & ~63u);
+                    noc_async_read<STAGE_BYTES>(src, head + 64 + j * STAGE_BYTES, STAGE_BYTES);
+                }
+                noc_async_read_barrier();
+                cb_push_back(2, 1);
+            }
+        }
+    }
+}
+"""
+)
+
 _SEND = (
     _HEAD
     + r"""
@@ -696,7 +750,7 @@ void kernel_main() {
     const auto T1 = TensorAccessor(t1_args, tab1, ROW_PAGE);
     cb_reserve_back(1, 1);
     const uint32_t buf = (get_write_ptr(1) + 63) & ~63u;  // B row slots of STAGE_BYTES, the item window, B headers
-    const uint32_t win = buf + 2 * (PIPELINE ? 160 : B) * STAGE_BYTES;  // (two halves of B windows: one read while the other is sent)
+    const uint32_t win = buf + 2 * (PIPELINE && !SPLIT ? 160 : B) * STAGE_BYTES;  // (two halves of B windows: one read while the other is sent)
     const uint32_t hdrs = win + ITEM_WIN * 8;  // B packet headers of HDR_SLOT bytes (one flush a batch, not a row)
     for (uint32_t i = 0; i < B * HDR_SLOT / 4; ++i) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hdrs)[i] = 0;
@@ -822,6 +876,7 @@ void kernel_main() {
 #endif
     }
     noc_async_writes_flushed();
+#if !SPLIT
     const uint32_t ready = get_semaphore(0);
     const bool received = wait_min(ready, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
@@ -839,6 +894,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
 #endif
+#endif
     for (uint32_t wave = 0; wave < (PIPELINE ? 2u : 1u); ++wave) {
         // Second half. Read exactly the requested rows. Their final positions
         // follow the request order, so no return-side index parsing is needed.
@@ -847,10 +903,16 @@ void kernel_main() {
 #if PIPELINE
             // Keep one group of table reads outstanding while emitting the previous group.
             // The two buffers each hold a full 160-row group, including the all-equal prompt.
-            const auto request = mv + m * 4 * 176;
             if constexpr (FABRIC) {
                 for (uint32_t h = 0; h < NH; ++h) route_to(row_headers[h], get_arg_val<uint32_t>(nodes + cur));
             }
+#if SPLIT
+            for (uint32_t g = 1; g <= 4; ++g) {
+                cb_wait_front(2, 1);
+                const uint32_t head = (get_read_ptr(2) + 63) & ~63u;
+                const uint32_t previous = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(head);
+#else
+            const auto request = mv + m * 4 * 176;
             uint32_t previous = 0;
             for (uint32_t g = 0; g <= 4; ++g) {
                 const uint32_t total = received && g < 4 && request[g * 176] <= 160 ? request[g * 176] : 0;
@@ -862,10 +924,15 @@ void kernel_main() {
                     const uint64_t src = bases[g / 2][address & 63u] + (address & ~63u);
                     noc_async_read<STAGE_BYTES>(src, dst + j * STAGE_BYTES, STAGE_BYTES);
                 }
+#endif
                 for (uint32_t j = 0; j < previous; j += RPP) {
                     const uint32_t n = previous - j < RPP ? previous - j : RPP;
                     const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + (wave ? PREFIX_ROWS : 0) + j) / RPP;
+#if SPLIT
+                    const uint32_t src = head + 64 + j * STAGE_BYTES;
+#else
                     const uint32_t src = buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES;
+#endif
                     if constexpr (FABRIC) {
                         const uint32_t index = (j / RPP) % NH;
                         if (j && !index) noc_async_writes_flushed();
@@ -880,8 +947,12 @@ void kernel_main() {
                 // Local completion is an atomic following the writes, so await acknowledgement.
                 if constexpr (FABRIC) noc_async_writes_flushed();
                 else noc_async_write_barrier();
+#if SPLIT
+                cb_pop_front(2, 1);
+#else
                 noc_async_read_barrier();
                 previous = count;
+#endif
             }
 #else
             for (uint32_t g = 0; g < 4 && received; ++g) {
@@ -1386,6 +1457,7 @@ class EngramLookup:
         direct: bool = False,
         parallel: bool = False,
         pipeline: bool = False,
+        split_sender: bool = False,
     ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -1431,6 +1503,9 @@ class EngramLookup:
         if pipeline and not (direct and parallel and self.rpp == 13):
             raise ValueError("Pipelining requires parallel direct with 13 rows per packet")
         self.pipeline = pipeline
+        if split_sender and not pipeline:
+            raise ValueError("Independent reader requires the direct pipeline")
+        self.split_sender = split_sender
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1495,6 +1570,7 @@ class EngramLookup:
         def source(kernel):
             return (
                 "#define PREFIX_TOKENS 96u\n#define PREFIX_ROWS 104u\n"
+                f"#define SPLIT {int(self.split_sender)}u\n"
                 f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
                 f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
@@ -1591,10 +1667,14 @@ class EngramLookup:
                         conv_cores,
                     ),
                     "send": (
-                        2 * (self.Q if self.pipeline else self.rpp) * STAGE
+                        2 * (self.Q if self.pipeline and not self.split_sender else self.rpp) * STAGE
                         + 256 * 8
                         + 16 * 160
-                        + (max_peers * 4 * 704 if self.pipeline else (1 + L * self.Q * self.slots) * 4)
+                        + (
+                            (1 if self.split_sender else max_peers) * 4 * 704
+                            if self.pipeline
+                            else (1 + L * self.Q * self.slots) * 4
+                        )
                         + 128,
                         send_cores[: len(dirs)],
                     ),
@@ -1607,6 +1687,17 @@ class EngramLookup:
                             format_descriptors=[ttnn.CBFormatDescriptor(1, ttnn.uint8, size)],
                         )
                     )
+                if self.split_sender:
+                    # Two group slots, each aligned with room for count, payload and alignment.
+                    sender_set = _crs(send_cores[: len(dirs)])
+                    for index, size, depth in ((2, 96 * STAGE + 128, 2), (3, max_peers * 4 * 704 + 64, 1)):
+                        cbs.append(
+                            ttnn.CBDescriptor(
+                                total_size=size * depth,
+                                core_ranges=sender_set,
+                                format_descriptors=[ttnn.CBFormatDescriptor(index, ttnn.uint8, size)],
+                            )
+                        )
                 prog.cbs = cbs
                 kernels = []
                 # hub (kernel 0)
@@ -1767,6 +1858,27 @@ class EngramLookup:
                             + ta(outs[1]),
                             runtime_args=rt,
                             config=_dm(lane),
+                        )
+                    )
+                if self.split_sender:
+                    rt = ttnn.RuntimeArgs()
+                    for k, cc in enumerate(send_cores[: len(dirs)]):
+                        peers_for_reader = [d for d in range(n) if dest_sender[d] == k]
+                        rt[cc.x][cc.y] = [
+                            int(tabs[0].buffer_address()),
+                            int(tabs[1].buffer_address()),
+                            int(self.inbox.buffer_address()),
+                            len(peers_for_reader),
+                            *peers_for_reader,
+                        ]
+                    kernels.append(
+                        ttnn.KernelDescriptor(
+                            kernel_source=source(_READER),
+                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                            core_ranges=sender_set,
+                            compile_time_args=[self.pkt, self.region] + ta(tabs[0]) + ta(tabs[1]) + ta(self.inbox),
+                            runtime_args=rt,
+                            config=_dm(1),
                         )
                     )
                 # Sender kernels carry no per-call scalar arguments.
