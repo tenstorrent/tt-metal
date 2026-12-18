@@ -84,13 +84,22 @@ def program(
         coords, cores, routes = extended_grid(team_mesh)
         experiment += "P"
     else:
-        if "U" in experiment:
-            raise ValueError("The unicast control diagnostic requires T")
+        if {"U", "D", "C"}.intersection(experiment):
+            raise ValueError("U, D and C require T")
         coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
-    test_flags = {"P": "PACKED", "M": "ROW_MOP", "X": "SPLIT_X", "A": "PRIOR", "T": "TEAM", "U": "UNICAST"}
+    test_flags = {
+        "P": "PACKED",
+        "M": "ROW_MOP",
+        "X": "SPLIT_X",
+        "A": "PRIOR",
+        "T": "TEAM",
+        "U": "UNICAST",
+        "D": "SHARE_W2",
+        "C": "CONTIGUOUS",
+    }
     if experiment and (not resident or set(experiment) - test_flags.keys()):
-        raise ValueError("Expected resident XA diagnostics P, M, X, A, T or U")
+        raise ValueError("Expected resident XA diagnostics P, M, X, A, T, U, C or D")
     if resident:
         if not (low_x is not None and low_a and exact and scaled):
             raise ValueError("The resident expert diagnostic requires exact XA")
@@ -130,6 +139,8 @@ def program(
     if reuse in ("down", "both"):
         flags.append(("INK_MOE_REUSE_DOWN", "1"))
     sem_ids = [6, 7]
+    if "D" in experiment:
+        sem_ids.extend((0, 1, 2, 5))
     if "X" in experiment:
         sem_ids.extend((3, 4))
     if share:

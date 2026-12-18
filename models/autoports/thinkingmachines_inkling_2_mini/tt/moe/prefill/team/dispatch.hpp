@@ -112,7 +112,7 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
         bases[p] = 0;
     }
     for (uint32_t i = 0; i < blocks; ++i) {
-        const auto owner = bases + (i % 3) * 128;
+        const auto owner = bases + partition(i, blocks) * 128;
         const auto data = counts + i * 128;
 #pragma GCC unroll 8
         for (uint32_t e = 0; e < 128; ++e) {
@@ -122,21 +122,43 @@ inline void assign(volatile tt_l1_ptr Full* schedule, Words counts, uint32_t blo
         }
     }
     uint32_t sizes[3] = {};
+#ifdef INK_MOE_SHARE_W2
+    uint32_t positions[3] = {};
+#endif
     uint32_t slot = 0;
     // The list for each partition is a subsequence of the full table.
     // The global ordering keeps each pair of W13 stripes resident across
     // all three partitions. Within a partition, W2 is likewise ordered.
     for (uint32_t e = 0; e < 128; ++e) {
+#ifdef INK_MOE_SHARE_W2
+        uint32_t targets = 0;
+#endif
         for (uint32_t p = 0; p < partitions; ++p) {
             const auto index = 128 * p + e;
             const auto n = bases[index];
             bases[index] = slot * 16;
+#ifdef INK_MOE_SHARE_W2
+            // CB48 has eight 18-tile slots. Only participating workers
+            // advance, so each may receive this expert at a different slot.
+            if (n != 0) {
+                targets |= (128u + positions[p]++ % 8 * 18) << (8 * p);
+            }
+#endif
             for (uint32_t j = 0; j < n; j += 16) {
                 schedule->expert[slot] = e;
                 schedule->length[slot] = n - j < 16 ? n - j : 16;
                 schedule->list[p][sizes[p]++] = slot++;
             }
         }
+#ifdef INK_MOE_SHARE_W2
+        if (targets) {
+            uint32_t owner = e % 3;
+            while (!(targets & (128u << (8 * owner)))) {
+                owner = (owner + 1) % 3;
+            }
+            schedule->destinations[e] = targets | (owner << 24);
+        }
+#endif
     }
     for (uint32_t p = 0; p < partitions; ++p) {
         schedule->count[p] = sizes[p];
@@ -158,7 +180,7 @@ inline void distribute(
         grid.publish(dispatch, (blocks + 3) * 512);
     });
     if (worker < blocks) {
-        const auto base = counts + (blocks + worker % 3) * 128;
+        const auto base = counts + (blocks + partition(worker, blocks)) * 128;
         for (uint32_t e = 0; e < 128; ++e) {
             data[e] = base[e] + counts[worker * 128 + e];
         }

@@ -661,7 +661,7 @@ void kernel_main() {
 #ifdef INK_MOE_TEAM
     const uint32_t part = worker % 3;
     for (uint32_t i = 0; i < resident::local_pages(blocks, part); ++i) {
-        const uint32_t dst = (i / 2 * 3 + part) * 72 + worker / 3 * 2 + i % 2;
+        const uint32_t dst = resident::global_block(i / 2, part, blocks) * 72 + worker / 3 * 2 + i % 2;
         noc.async_write(output, out, 4096, {.offset_bytes = i * 4096}, {.page_id = dst});
     }
 #else

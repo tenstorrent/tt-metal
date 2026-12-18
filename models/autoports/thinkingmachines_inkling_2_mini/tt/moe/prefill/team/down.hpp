@@ -8,13 +8,20 @@ namespace ink::moe::prefill::resident {
 #ifdef TRISC_PACK
 template <bool Restore>
 inline void pair_move(
-    const volatile Compact* plan, uint32_t part, uint32_t first, uint32_t n, float* tile, float* high, float* low) {
+    const volatile Compact* plan,
+    uint32_t part,
+    uint32_t blocks,
+    uint32_t first,
+    uint32_t n,
+    float* tile,
+    float* high,
+    float* low) {
     for (uint32_t j = 0; j < n; ++j) {
         const uint32_t b = plan->list[part][first + j];
         const uint32_t length = plan->length[b];
         for (uint32_t i = 0; i < length; ++i) {
             const uint32_t token = plan->token[b][i];
-            const uint32_t dst = (token / 96) * 2048 + (token % 32 / 16) * 512 + (token % 16) * 16;
+            const uint32_t dst = local_block(token, part, blocks) * 2048 + (token % 32 / 16) * 512 + (token % 16) * 16;
             for (uint32_t c = 0; c < 2; ++c) {
                 auto* slot = tile + (2 * j + c) * 1024 + i * 16;
                 auto copy = [&](float* a, float* b) {
@@ -45,7 +52,7 @@ inline void project_pair(
     auto* low = reinterpret_cast<float*>(residual.get_write_ptr() << 4);
     auto prepare = [&](uint32_t first, uint32_t n) {
         prior.reserve_back(2 * n);
-        pair_move<true>(plan, part, first, n, reinterpret_cast<float*>(prior.get_write_ptr() << 4), high, low);
+        pair_move<true>(plan, part, blocks, first, n, reinterpret_cast<float*>(prior.get_write_ptr() << 4), high, low);
         prior.push_back(2 * n);
     };
     bool pending = false;
@@ -120,7 +127,7 @@ inline void project_pair(
             partial.wait_front(pages);
             [[maybe_unused]] const uint32_t ptr = partial.get_tile_address(0);
 #ifdef TRISC_PACK
-            pair_move<false>(plan, part, g + j, n, reinterpret_cast<float*>(ptr), high, low);
+            pair_move<false>(plan, part, blocks, g + j, n, reinterpret_cast<float*>(ptr), high, low);
 #endif
             partial.pop_front(pages);
             j += n;

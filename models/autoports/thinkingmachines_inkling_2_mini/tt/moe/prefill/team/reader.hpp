@@ -71,6 +71,12 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
     mark(8);
     epoch.wait_min(4);
     DataflowBuffer weights(48);
+#ifdef INK_MOE_SHARE_W2
+    const uint32_t base_addr = weights.get_write_ptr();
+    const auto coord = [worker](uint32_t p) { return get_arg_val<uint32_t>(7 + worker / 3 * 3 + p); };
+    uint32_t requests[3] = {};
+    uint32_t served = 0;
+#endif
     for (uint32_t j = 0; j < count; ++j) {
         const uint32_t e = expert(j);
         if (j > 0 && e == expert(j - 1)) {
@@ -80,6 +86,19 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
         // retains the same K order as two independent projections.
         const uint32_t base = (e * 72 + (worker / 3) * 2) * 9;
         weights.reserve_back(18);
+#ifdef INK_MOE_SHARE_W2
+        const uint32_t targets = plan->destinations[e];
+        const uint32_t owner = targets >> 24;
+        if (owner != part) {
+            // Only signal after reserving the destination. A receiver
+            // never posts a second request until its first one is served.
+            const auto xy = coord(owner);
+            Semaphore<>(part).up(noc, xy & 255, xy >> 8, 1);
+            Semaphore<>(5).wait_min(++served);
+            weights.push_back(18);
+            continue;
+        }
+#endif
         for (uint32_t k = 0; k < 9; ++k) {
             for (uint32_t c = 0; c < 2; ++c) {
                 noc.async_read(
@@ -87,8 +106,35 @@ inline void read(uint32_t worker, const Pair& pair, const Down& down, DataflowBu
             }
         }
         noc.async_read_barrier();
+#ifdef INK_MOE_SHARE_W2
+        // Distinct arrival counters allow a partition to skip an expert
+        // without the following expert's request releasing this one.
+        for (uint32_t p = 0; p < 3; ++p) {
+            const uint32_t slot = (targets >> (8 * p)) & 255;
+            if (p != part && slot) {
+                Semaphore<>(p).wait_min(++requests[p]);
+                const uint32_t xy = coord(p);
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    18 * 2048,
+                    {.addr = weights.get_write_ptr()},
+                    {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = base_addr + (slot & 127) * 2048});
+            }
+        }
+        noc.async_write_barrier();
+        for (uint32_t p = 0; p < 3; ++p) {
+            if (p != part && (targets & (128u << (8 * p)))) {
+                const uint32_t xy = coord(p);
+                Semaphore<>(5).up(noc, xy & 255, xy >> 8, 1);
+            }
+        }
+#endif
         weights.push_back(18);
     }
+#ifdef INK_MOE_SHARE_W2
+    noc.async_atomic_barrier();
+#endif
     mark(11);
 }
 }  // namespace ink::moe::prefill::resident

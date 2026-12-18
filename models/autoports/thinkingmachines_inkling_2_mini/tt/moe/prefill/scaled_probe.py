@@ -304,7 +304,10 @@ def main():
     ap.add_argument("--resident", action="store_true")
     ap.add_argument("--wide-grid", action="store_true")
     ap.add_argument(
-        "--experiments", nargs="+", default=["base"], help="Resident options P M X A T U, e.g. base PMXA T TMXA TU"
+        "--experiments",
+        nargs="+",
+        default=["base"],
+        help="Resident options P M X A T U C D, e.g. base PMXA T TMXA TU TCD",
     )
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):

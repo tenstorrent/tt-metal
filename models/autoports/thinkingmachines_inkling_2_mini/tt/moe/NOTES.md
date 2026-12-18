@@ -57,6 +57,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 19:44 | Diagnostic integration | 0.06 | 0.02 | 5a0856a8481 preserved mode 3 through 1024 and on non-XA. Mode 4 uses resident kernels on larger XA. |
 | 19:46 | Packed routing and projection overlap | 0.40 | 0.12 | Native compilation and CPU checks passed, including prefetch safety on 216 schedules. Device checks pending. |
 | 19:54 | Assign expert projections across 108 workers | 0.70 | 0.12 | Native compilation for both unicast and multicast control and 224 host schedules passed. Awaiting device validation. |
+| 20:01 | Contiguous partitions and shared W2 | 0.25 | 0.06 | Compiled all five RISCs offline and checked 448 partition schedules. Awaiting device validation. |
 
 ### Device results on 8f3296e606b
 
@@ -305,3 +306,7 @@ CPU route schedules in tt.moe.prefill.team_check cover the 48 micro visits at fo
 | 2048 | 5 | 102 | 419 | 1.081 | 1.872 | 1.299 |
 
 A first-order extrapolation from the measured resident projections at 2048 gives 2.9–3.1 ms for W13 at 100–102 blocks and 2.6–2.7 ms for W2 at 826–838 output tiles. Including setup gives a target near 6.5 ms before the individual micro-optimizations. The short case remains bandwidth bound.
+
+Add C to T to group contiguous token tile rows instead of every third tile row. On the two 2048-token CPU prefixes this gives 97 and 98 W13 blocks per worker and 294 and 307 W2 reads per trio. It lowers the direct DRAM bounds to 1.698 and 1.768 ms and the compute bounds to 1.041 and 1.053 ms.
+
+The D option reads each pair of W2 stripes once for every trio that needs it. The global schedule identifies a participating source worker and a destination CB offset in each active partition. Each receiver reserves 18 tiles before posting an arrival to the source. The source uses a separate cumulative arrival count per sending partition, sends the 36 KiB stripe pair unicast to each active peer and releases each receiver after a write barrier. Semaphores 0–2 count requests and 5 counts completions. Hardware allocates all counters at zero. Strict ascending expert order across partitions keeps these waits acyclic. With C and D together the 2048-token DRAM bounds become 1.245 and 1.299 ms. This trades about 232 and 240 MB of DRAM reads for unicast traffic. The CPU check includes the destination byte offset of every remote write under cyclic and contiguous assignment.
