@@ -334,35 +334,36 @@ def _wrap_checks(t, transposed=False, sparse=False):
     if (not batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and
             (t.dtype in _DTYPES or t.dtype == ttnn.float32) and
             (mc.buffer_type == ttnn.BufferType.L1 or t.dtype == ttnn.float32)):
-        if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-            raise ValueError("transpose_b=True reads an interleaved [N, K] weight in place; convert this sharded one "
-                             "once with ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+        if (transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED and
+                mc.buffer_type == ttnn.BufferType.L1):
+            raise ValueError("transpose_b=True reads an interleaved or DRAM-sharded [N, K] weight in place; convert "
+                             "this L1-sharded one once with ttnn.experimental.automatmul.prepare_weight(device, w, "
+                             "transpose_b=True)")
         if mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
             raise ValueError("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 "
                              "interleaved, WIDTH or BLOCK_SHARDED, or ttnn.experimental.automatmul.prepare_weight(device, w)")
         return "l1_tiles" if mc.buffer_type == ttnn.BufferType.L1 else "interleaved_tiles"
     if batched and t.layout == ttnn.TILE_LAYOUT and list(t.tile.tile_shape) == [32, 32] and (
             t.dtype in _DTYPES or t.dtype == ttnn.float32) and (
-            (mc.memory_layout in (ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED) or
-             (mc.buffer_type == ttnn.BufferType.L1 and mc.memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED))):
+            mc.buffer_type == ttnn.BufferType.DRAM or mc.memory_layout in (
+                ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.TensorMemoryLayout.BLOCK_SHARDED)):
         # NAT round 3: a batched weight [..., B, K, N] (per head / per expert) in DRAM, any float dtype: read in place
-        # by the batched mode (L1 interleaved or sharded by batch: NWT-3 / PV)
+        # by the batched mode (L1 interleaved or sharded by batch: NWT-3 / PV; NAT6: any DRAM-sharded layout, through
+        # its TensorAccessor; the C++ wrap checks the rest)
         return "batched"
-    if mc.buffer_type != ttnn.BufferType.DRAM or mc.memory_layout not in (
-            ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.TensorMemoryLayout.WIDTH_SHARDED) + (
-            (ttnn.TensorMemoryLayout.HEIGHT_SHARDED,) if batched else ()):
-        raise ValueError("a ttnn weight is read in place only when it is DRAM interleaved or DRAM WIDTH_SHARDED "
-                         f"(tt-metal's DRAM-sharded weight), got {mc.buffer_type} {mc.memory_layout}; convert it once "
-                         "with ttnn.experimental.automatmul.prepare_weight(device, w)")
+    if mc.buffer_type != ttnn.BufferType.DRAM:
+        raise ValueError("a ttnn weight is read in place in DRAM (interleaved or sharded in any layout) or L1 "
+                         f"(interleaved, WIDTH or BLOCK_SHARDED), got {mc.buffer_type} {mc.memory_layout}; convert it "
+                         "once with ttnn.experimental.automatmul.prepare_weight(device, w)")
     if t.dtype not in _DTYPES or t.layout != ttnn.TILE_LAYOUT or list(t.tile.tile_shape) != [32, 32]:
         raise ValueError("a ttnn weight is read in place only as bfloat16 / bfloat8_b / bfloat4_b in TILE layout with "
                          f"32x32 tiles, got {t.dtype} {t.layout}; convert it once with "
                          "ttnn.experimental.automatmul.prepare_weight(device, w)")
     if batched:  # NAT round 3: read in place by the batched mode (every core its own in0 / in1 sender)
         return "batched"
-    if transposed and mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
-        raise ValueError("transpose_b=True reads a DRAM-interleaved [N, K] weight in place; convert this one once with "
-                         "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)")
+    # (NAT6, F15 / F16: a DRAM-sharded weight outside tt-metal's DRAM-sharded layout, and an [N, K] one under
+    # transpose_b, is read tile by tile through its TensorAccessor: "dram_tiles", from the C++ layout's dsh)
     # NAT: a DRAM-interleaved weight with ceil(N / 32) % 8 != 0, or stored [N, K] (transpose_b), is read tile by tile
     # through its TensorAccessor (1D / 2D, as tt-metal reads it)
     Nt = t.padded_shape[-2 if transposed else -1] // 32
@@ -548,6 +549,8 @@ def _raw_weight(t, fidelity, transposed=False, sparse=False):
         kind = _wrap_checks(t, transposed, sparse)
         lay = (_op().automatmul_wrap_weight(t, fid, bool(transposed), sparse=True) if sparse else
                _op().automatmul_wrap_weight(t, fid, bool(transposed)))
+        if kind == "dram_sharded" and getattr(lay, "dsh", False):
+            kind = "dram_tiles"  # NAT6: read tile by tile through the accessor
         w = AutoMatmulWeight(dev, t, lay, fid, t.dtype, kind, transposed=bool(transposed))
         _RAW[key] = w
         if len(_RAW) > _RAW_MAX:

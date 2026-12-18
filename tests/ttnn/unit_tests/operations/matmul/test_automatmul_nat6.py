@@ -177,3 +177,49 @@ def test_nat6_untilize_out_io(device):
     io = info(w).get("io", [])
     assert any("untilize_out" in s for s in io), io
     check("untilize_out", y, a_q @ w_t)
+
+
+# ------------------------------------------------------------- F15 / F16: DRAM-sharded weights read tile by tile
+def nd_mc(grid, shape):
+    return ttnn.MemoryConfig(BT.DRAM, ttnn.NdShardSpec(ttnn.Shape(list(shape)), grid))
+
+
+K6, N6 = 1024, 1024
+WLAYOUTS = {
+    # single weights [K, N] (tb: stored [N, K] under transpose_b)
+    "nd_k_n8_g4": (lambda: nd_mc(crs(0, 0, 3, 0), (K6, N6 // 8)), (), False),
+    "nd_k2_n4_g8": (lambda: nd_mc(crs(0, 0, 7, 0), (K6 // 2, N6 // 4)), (), False),
+    "nd_k4_n_g8": (lambda: nd_mc(crs(0, 0, 7, 0), (K6 // 4, N6)), (), False),
+    "hs8": (lambda: smc(TM.HEIGHT_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (K6 // 8, N6)), (), False),
+    "ws4": (lambda: smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 3, 0), (K6, N6 // 4)), (), False),
+    "ws4_off": (lambda: smc(TM.WIDTH_SHARDED, BT.DRAM, crs(2, 0, 5, 0), (K6, N6 // 4)), (), False),
+    "trb_ws8": (lambda: smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (N6, K6 // 8)), (), True),
+    "trb_hs8": (lambda: smc(TM.HEIGHT_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (N6 // 8, K6)), (), True),
+    # batched weights [B, K, N]
+    "b_ws_dram": (lambda: smc(TM.WIDTH_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (4 * 256, N6 // 8)), (4,), False),
+    "b_hs_half": (lambda: smc(TM.HEIGHT_SHARDED, BT.DRAM, crs(0, 0, 7, 0), (128, N6)), (4,), False),
+    "b_nd": (lambda: nd_mc(crs(0, 0, 7, 0), (1, 256, N6 // 2)), (4,), False),
+}
+
+
+@pytest.mark.parametrize("M", [32, 256])
+@pytest.mark.parametrize("wl", list(WLAYOUTS))
+@pytest.mark.parametrize("wdt", ["bf16", "bf8"])
+def test_nat6_dram_sharded_weight(device, wl, M, wdt):
+    """a DRAM-sharded weight outside tt-metal's DRAM-sharded layout (an ND spec, HEIGHT_SHARDED, WIDTH_SHARDED on other
+    banks, [N, K] sharded, batched in any DRAM-sharded layout): read in place tile by tile through its TensorAccessor,
+    against torch; no conversion"""
+    mc_of, lead, tb = WLAYOUTS[wl]
+    K = 256 if lead else K6
+    dt = {"bf16": ttnn.bfloat16, "bf8": ttnn.bfloat8_b}[wdt]
+    torch.manual_seed(0)
+    w_t = torch.randn(*lead, K, N6) / math.sqrt(K)
+    stored = w_t.transpose(-2, -1).contiguous() if tb else w_t
+    w = ttnn.from_torch(stored, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mc_of())
+    w_q = ttnn.to_torch(w).float()
+    w_q = w_q.transpose(-2, -1) if tb else w_q
+    a, a_q = act(device, (*lead, M, K) if lead else (1, 1, M, K))
+    y = amm.matmul(a, w, transpose_b=tb)
+    io = info(w).get("io", [])
+    assert not [s for s in io if not s.startswith("in0: batch")], io
+    check(f"dram_sharded:{wl}:{M}:{wdt}", y, a_q @ w_q, floor=0.998 if wdt == "bf16" else 0.997)
