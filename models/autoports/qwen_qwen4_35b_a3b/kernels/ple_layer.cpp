@@ -705,4 +705,14 @@ void kernel_main() {
         cb_push_back(cb_out, 4);
     }
 #endif
+#if defined(DM)
+    // exit barrier: no NOC transaction (e.g. a semaphore inc) of this RISC may still be in flight when the next
+    // program starts on this core (dynamic-NOC counters resync at program start; see moe_layer.cpp q4_exit_barrier)
+    if constexpr (noc_mode == DM_DYNAMIC_NOC) {
+        noc_async_full_barrier(0);
+        noc_async_full_barrier(1);
+    } else {
+        noc_async_full_barrier();
+    }
+#endif
 }
