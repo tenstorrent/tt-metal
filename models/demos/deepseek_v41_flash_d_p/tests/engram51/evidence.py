@@ -15,6 +15,8 @@ def parse(path: Path) -> dict:
     rev = text.splitlines()[0]
     assert re.fullmatch("[0-9a-f]{40}", rev)
     assert "SAFE_PYTEST_RESULT: PASS" in text and text.strip().endswith("wrapper_rc=0")
+    # The Tracy wrapper may report PASS on a failed pytest process.
+    assert re.search(r"\b1 passed\b", text) and not re.search(r"^FAILED|\b[1-9]\d* failed\b", text, re.M)
     data = dict(revision=rev, upload_s={}, methods={})
     # The initial harness produced invalid FP32 correlations on large vectors.
     # Retain only its digests and timings, then compare its hashes with FP64-verified runs.
