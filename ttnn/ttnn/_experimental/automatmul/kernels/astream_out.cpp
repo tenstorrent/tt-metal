@@ -62,7 +62,9 @@
 #include "amm_ow_fence.h"
 #endif
 
+#include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
+    AMM_IC_PREFETCH_SCOPE;
     constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
     constexpr uint32_t cb_out = get_compile_time_arg_val(1);
     constexpr uint32_t Kt_in = get_compile_time_arg_val(2);

@@ -196,20 +196,25 @@ private:
     std::map<K, std::shared_ptr<const V>> m_;
 };
 
-using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool>;
+using LayKey = std::tuple<Geo, int64_t, int64_t, int64_t, Segs, Place, bool, int>;
+
+// HANG1-1 (DESIGN.md §2.68): a sub-device view's local row y is die row y + oy, so the response routes (bank endpoint ->
+// slice core) and the near placement's hops run to die row y + 2 + oy, as Geo::phys and the link terms do. Debug hook
+// 1D_SDOY=0: the earlier y + 2 (A / B only). The full die (oy 0) is unchanged either way.
+bool sdoy_enabled() { return debug::get_or("1D_SDOY", "1") != "0"; }
 
 std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place,
-                                  bool corner) {
+                                  bool corner, int oyr) {
     const int64_t gxg = geo.gx, gyg = geo.gy;
     const int64_t n = cdiv(Nt, pcn);
     if (n > gxg * gyg) {
         return std::nullopt;
     }
     const auto px = phys_cols(geo);
-    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2}; };
+    auto phys = [&](const Core& c) { return XY{px[c.first], int(c.second) + 2 + oyr}; };  // oyr: HANG1-1
     // FIT2 piece 8: the placement's own columns (the model's under the harvest margin), the routes on px
     const std::vector<int> pxp = geo.place_x && int(geo.place_x->size()) >= geo.gx ? *geo.place_x : px;
-    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2}; };
+    auto phys_pl = [&](const Core& c) { return XY{pxp[c.first], int(c.second) + 2 + oyr}; };
     std::vector<std::vector<std::pair<int, int64_t>>> sl(n);  // (bank, width) per slice
     for (int64_t i = 0; i < n; ++i) {
         const int64_t n0 = i * pcn, n1 = std::min(Nt, (i + 1) * pcn);
@@ -238,10 +243,14 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
     // rows: each bank's slices in its NoC0 endpoint's row (die row = NoC y - 2), on its side of the DRAM column (x 9),
     // east first, so its responses share no link where the slices align with the banks (DESIGN §2.5, NOC-27)
     if (place == Place::Rows) {
+        // HANG1 (DESIGN.md §4 FIT2-5): the die row in the view's rows (- oy), one cursor per (row, side): banks whose rows
+        // clamp to one view row share its cores (mode1d_program.cpp place_slices, the same rule; 290810's hang was two
+        // banks' slices on the same cores)
         std::vector<std::optional<Core>> holder(n);
+        std::map<std::pair<int64_t, bool>, size_t> used;
         for (int b = 0; b < 8; ++b) {
             const auto [ex, ey] = noc::EP_NOC0[b];
-            const int64_t row = std::min<int64_t>(std::max(ey - 2, 0), gyg - 1);
+            const int64_t row = std::clamp<int64_t>(int64_t(ey) - 2 - geo.oy, 0, gyg - 1);
             std::vector<Core> cores;
             for (int64_t x = 0; x < gxg; ++x) {
                 const Core c{uint32_t(x), uint32_t(row)};
@@ -257,12 +266,14 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
                     mine.push_back(i);
                 }
             }
-            if (mine.size() > cores.size()) {
+            size_t& k0 = used[{row, ex == 0}];
+            if (k0 + mine.size() > cores.size()) {
                 return std::nullopt;
             }
             for (size_t k = 0; k < mine.size(); ++k) {
-                holder[mine[k]] = cores[k];
+                holder[mine[k]] = cores[k0 + k];
             }
+            k0 += mine.size();
         }
         uint32_t mx = 0, my = 0;
         for (const auto& c : holder) {
@@ -350,8 +361,9 @@ std::optional<Layout> layout_impl(const Geo& geo, int64_t Nt, int64_t pcn, int64
 std::shared_ptr<const std::optional<Layout>> layout_ptr(
     const Geo& geo, int64_t Nt, int64_t pcn, int64_t w_tb, const Segs& segs, Place place, bool corner) {
     thread_local Memo<LayKey, std::optional<Layout>> memo;
-    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner},
-                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner); });
+    const int oyr = sdoy_enabled() ? geo.oy : 0;  // HANG1-1
+    return memo.get(LayKey{geo, Nt, pcn, w_tb, segs, place, corner, oyr},
+                    [&] { return layout_impl(geo, Nt, pcn, w_tb, segs, place, corner, oyr); });
 }
 
 const Layout& need_layout(const std::shared_ptr<const std::optional<Layout>>& p) {
@@ -392,6 +404,11 @@ bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: No
 //     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
 //     zones) and 775 before.
 bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
+// FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass before the in1 wait (simulate's t_mm). HELD: debug hook 1D_TRAOV=1
+// opts in (A / B only). It moves QB2 tra_m32 prep pcn 2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1, measured a tie over the dies
+// (291729: d0 +0.01 %, d1 +0.31 %, d2 -0.15 %, d3 -0.19 %) and it prices pcn 1 5 % under its measured time: pcn 1's
+// late readers (the door's per-reader service order, PLN-4 / PLN3-1) are not priced yet, so the term lands with them
+bool traov_enabled() { return debug::get_or("1D_TRAOV", "0") == "1"; }
 
 // FIT2c (DESIGN.md 2.48): the 1D TDP activity of every plan at its FPU duty (clk::duty_k, the il table). Debug hook 1D_DUTY
 // (_debug.py): "0" prices the form before FIT2c, il at its duty and every other plan at full activity x power_ratio
@@ -515,7 +532,8 @@ double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" 
 // banks loaded evenly (occ = block bytes x n / 8: tt-metal's interleaved page map, DRM-16)
 bool trb8_weight(const WeightLayout& w) {
     // BLK (DESIGN.md 2.46): see cost1d.hpp
-    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 &&
+    // (NAT6: not on a DRAM-sharded weight read tile by tile: its pages are not interleaved, WeightLayout::dsh)
+    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 && !w.dsh &&
            debug::get_or("1D_TRB8", "") != "0";
 }
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {
@@ -641,11 +659,10 @@ double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, d
     // at f < g_up). The door time in cycles is then non-increasing as f falls everywhere, not only on the grid:
     // rounding f to the nearest grid point applied the factor of g_dn to the channel time at f > g_dn, a saw of up to
     // +7 % in cycles at each half step as the clock fell (sub84 prep forced pcn 3 ibw 8 near: 17102 -> 16741 -> 16381
-    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz). Held at first (Galaxy tra_m32 prep pcn 1 ->
-    // pcn 2 1x2 measured +1.3 %, 290746: the 75 W clock solve's error, gone with FIT2c's duty form); landed by PLN3
-    // (DESIGN.md 2.60): on the head its two moves measure faster. Debug hook 1D_KGRID=0: the nearest grid point's
-    // factor, as before (A / B only)
-    const bool kgrid = debug::get_or("1D_KGRID", "1") != "0";
+    // -> 16020 -> 16993 cycles at 1.075 / 1.05 / 1.025 / 1.0 / 0.975 GHz). HELD (coordinator, 2026-12-17): one of its
+    // moves measured slower (Galaxy tra_m32 prep pcn 1 -> pcn 2 1x2, +1.3 %, 290746): debug hook 1D_KGRID=1 opts in
+    // (A / B only); the default is the nearest grid point's factor, as before
+    const bool kgrid = debug::get_or("1D_KGRID", "") == "1";
     std::vector<std::pair<int, double>> slow_dn, slow_up;
     const double g_up = kresp_grid(f, true), chb_up = noc::ch_bclk(g_up);
     if (!lb) {
@@ -1286,11 +1303,6 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                             const std::vector<Place> places =
                                 kw.w_interleaved ? std::vector<Place>{Place::Blind} : kw.places;
                             for (const Place place : places) {
-                                // FIT2-5 (DESIGN.md 2.48 / §4): no rows layout on a sub-device: a forced 2 / 8 rows
-                                // plan on [2,2]-[9,7] hung the device (exabox 290810); build_1d_program refuses it too
-                                if (place == Place::Rows && kw.subdev) {
-                                    continue;
-                                }
                                 const auto lp = layout_ptr(kw.geo, Nt, pcn, w_tb, segs, place, corner);
                                 if (!lp->has_value() || (place != Place::Blind && !corner)) {
                                     continue;
@@ -2685,7 +2697,7 @@ namespace {
 // P8 debug hook 1D_SIM=1: the 1D strip estimate by the block loop instead of the closed form (A / B only; read once per
 // debug::set generation, per thread)
 // Debug hook 1D_SIM (_debug.py): "1" selects the block loop; default the closed form (DESIGN §2.39 step a2)
-// PLN3 (DESIGN.md 2.60): the straddled banks' block boundary in the strip read's period. Debug hook 1D_STRAD=0: off
+// PLN3 (DESIGN.md 2.61): the straddled banks' block boundary in the strip read's period. Debug hook 1D_STRAD=0: off
 // (A / B only)
 bool strad_enabled() { return debug::get_or("1D_STRAD", "1") != "0"; }
 
@@ -2779,7 +2791,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             fk;
         req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
     }
-    double rd1x = 0.0;  // PLN3 (DESIGN.md 2.60): the busiest straddled bank's door time (us), 0 if none
+    double rd1x = 0.0;  // PLN3 (DESIGN.md 2.61): the busiest straddled bank's door time (us), 0 if none
     auto [rd1c, rd1ch, nreq1] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1, false,
                                              strad_enabled() ? &rd1x : nullptr);
     if (has_geo) {  // request head-of-line wait on the slowest reader's path
@@ -2808,12 +2820,22 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
     const double cyc = c2::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, cfg.dst16, cfg.mmb);
     const double cblk = blk_fixed_cycles(dtype, Mt, pcn, sh, sw, fid, w_tb, ibw, nb, cfg.dst16, cfg.mmb);
     // a block: Mt x pcn x ibw tile pairs at cyc each (cost2d eff_pair_cycles) + c_blk / handshake + C_NOCW (FITTED, C)
-    const double t_blk = (double(Mt * pcn * ibw) * cyc + cblk + C::C_NOCW +
+    // FIT4 (1D_BLKMAX=1, held): the 2D form's twin (mm2d_compute): the fixed work in the unpack thread's slack
+    const double t_blk = (c2::blk_compute_cycles(dtype, Mt * pcn * ibw, cyc, sh, sw, fid, uint32_t(w_tb), ibw, cfg.dst16,
+                                                 cfg.mmb, cblk + C::C_NOCW, debug::get_or("1D_BLKMAX", "") == "1") +
                           (cfg.tra ? cost2d::tra_pass_cycles(double(Mt * ibw)) : 0.0)) / fk;  // NAT-4: transpose_a
     // the last block's partials reload (L1 accumulation, nb >= 2): cost2d reload_cycles, paid once
     const double rl_cyc = nb >= 2 ? c2::reload_cycles(Mt * pcn, cfg.dst16) : 0.0;
     const double reload = rl_cyc / fk;
     const int64_t nsub = (Mt / sh) * (pcn / sw);
+    // FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass needs in0 only. mm2d_compute (AMM_IN0_TR) transposes block k's
+    // in0 (C_TR0) before it waits for in1 (C_WAIT1), so block k ends at max(in0 delivered (and block k - 1 done) +
+    // t_blk, in1 delivered + t_mm), t_mm = t_blk less the pass (the kernel's order, K). 291308 / 291392 zones (tra_m32
+    // prep): after the last in1 landing 1.03 k (pcn 1 ibw 16) / 1.18 k (pcn 2 ibw 8) cycles to the compute's end,
+    // t_mm + reload 0.92 / 1.15 k; t_blk + reload 1.99 / 1.74 k. Debug hook 1D_TRAOV=0: the block from the later of
+    // both (A / B only)
+    const double t_tra = (cfg.tra && traov_enabled()) ? cost2d::tra_pass_cycles(double(Mt * ibw)) / fk : 0.0;
+    const double t_mm = t_blk - t_tra;
 
     // ---- output: each core writes its subblocks of the last block, one in flight (span_of: the kernel span from the
     // last block's compute end and the last landing; IBW round 11: also the request read's bound on T)
@@ -3179,7 +3201,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double lk0 = (!ilq && fit3_enabled()) ? l1_resp_link_us(cfg, Nt, ibw, w_tb, f) : 0.0;
         const double lk = (lk0 > 0.0 && lk0 >= rd1ch * (1.0 - 1e-12)) ? lk0 : 0.0;
         const double reiss = lk > 0.0 ? (IL_ISS0 + noc::lat_oneway(double(noc::FENCE_RT_HOPS) / 2.0)) / fk : 0.0;
-        // PLN3 (DESIGN.md 2.60): a straddled bank's door cannot overlap its block boundaries. Each of its readers also
+        // PLN3 (DESIGN.md 2.61): a straddled bank's door cannot overlap its block boundaries. Each of its readers also
         // reads another bank's segment, lands its block at the later of its two doors and issues the next block only
         // then (the strip read without read-ahead: issue k + 1 after k's barrier), so no reader of that door re-issues
         // while the door still serves block k: between its blocks the door waits one strip read's latency from the
@@ -3328,7 +3350,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         }
         const double fill = std::max(A0, B0_);
         if (nb == 1) {
-            C_last_c = fill + t_blk + reload;
+            C_last_c = std::max(A0 + t_blk, B0_ + t_mm) + reload;  // (FIT4: the transpose pass before in1)
             r1_last_c = std::min(B0_, fill);  // PLN2 (PLN-2): the one in1 block's landing
         } else {
             const double nbd = double(nb);
@@ -3411,13 +3433,15 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 }
                 return v;
             };
-            double c_end = fill + t_blk + P(nb - 1);
-            c_end = std::max(c_end, via(0, fill + t_blk, fill + t_blk) + t_blk);
+            // (FIT4: block j ends at max(in0 + t_blk, in1 + t_mm): the transpose pass runs before the in1 wait)
+            const double ce0 = std::max(A0 + t_blk, B0_ + t_mm);
+            double c_end = ce0 + P(nb - 1);
+            c_end = std::max(c_end, via(0, ce0, ce0) + t_blk);
             for (const int64_t bk : {int64_t(0), int64_t(1), jstar, nb - 1}) {
                 for (int64_t j = std::max<int64_t>(0, bk - 3); j <= std::min<int64_t>(nb - 1, bk + 3); ++j) {
-                    const double sup = std::max(S0(j), S1(j));
-                    c_end = std::max(c_end, sup + t_blk + P(nb - 1 - j));
-                    const double ce = sup + t_blk, cs = std::max(S0(j) - fl0, S1(j)) + t_blk;
+                    const double ce = std::max(S0(j) + t_blk, S1(j) + t_mm);
+                    c_end = std::max(c_end, ce + P(nb - 1 - j));
+                    const double cs = std::max(S0(j) - fl0 + t_blk, S1(j) + t_mm);
                     c_end = std::max(c_end, via(j, cs, ce) + t_blk);
                 }
             }
@@ -3479,9 +3503,9 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             b1 = std::max(r1s, nx1 >= 0 ? C_end[nx1] : NEG) + iss1;
         }
         const double prev = k > 0 ? C_end[k - 1] : 0.0;
-        const double start = std::max({prev, A, b1});
+        const double start = std::max(std::max(prev, A), b1 - t_tra);  // (FIT4: the transpose pass before in1)
         if (k > 0 && start > prev) {
-            if (A >= b1) {
+            if (A >= b1 - t_tra) {
                 exp0 += start - prev;
             } else {
                 exp1 += start - prev;
@@ -3493,7 +3517,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         }
         const double tail = k == nb - 1 ? reload : 0.0;
         C_end[k] = start + t_blk + tail;
-        Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, b1}) + t_blk + tail;
+        Cs_end[k] = std::max({k > 0 ? Cs_end[k - 1] : 0.0, A_own, b1 - t_tra}) + t_blk + tail;
     }
 
     if (ilq) {
