@@ -323,18 +323,6 @@ class DFlashRunner:
         return self.verify4.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
 
     def _read_result(self):
-        if __import__("os").environ.get("DFLASH_READ1", "0") == "1" and not getattr(self, "_read1_off", False):
-            try:
-                return ttnn.get_device_tensors(self.verify.result)[0].cpu(blocking=False)
-            except Exception as e:  # (fall back to the whole mesh tensor)
-                from loguru import logger
-
-                logger.warning(f"DFLASH_READ1 off: {e!r}")
-                self._read1_off = True
-        if __import__("os").environ.get("DFLASH_HOSTBUF", "0") == "1":
-            from .batched import _hostbuf_read
-
-            return _hostbuf_read(self, "result", self.verify.result)
         return self.verify.result.cpu(blocking=False)
 
     def _enqueue_lookup(self, block):

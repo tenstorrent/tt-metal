@@ -2623,24 +2623,6 @@ class BatchedVerify:
         return out, features
 
 
-_HOSTBUF = __import__("os").environ.get("DFLASH_HOSTBUF", "0") == "1"
-
-
-def _hostbuf_read(owner, key, t, nbuf=int(os.environ.get("DFLASH_HOSTBUF_N", "32"))):
-    """(DFLASH_HOSTBUF) a non-blocking device -> host read of t into one of nbuf preallocated host tensors (rotating:
-    a round still in flight never shares its buffer with the next nbuf - 1 reads) instead of t.cpu(blocking=False),
-    which allocates the host tensor every round."""
-    bufs = owner.__dict__.setdefault("_hostbufs", {})
-    ent = bufs.get(key)
-    if ent is None or tuple(ent[0][0].shape) != tuple(t.shape) or ent[0][0].dtype != t.dtype:
-        hs = [ttnn.allocate_tensor_on_host(t.shape, t.dtype, t.layout, t.device()) for _ in range(nbuf)]
-        ent = bufs[key] = [hs, 0]
-    h = ent[0][ent[1]]
-    ent[1] = (ent[1] + 1) % nbuf
-    ttnn.copy_device_to_host_tensor(t, h, blocking=False)
-    return h
-
-
 def _dram_il(t):
     mc = t.memory_config()
     return mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
@@ -3326,10 +3308,7 @@ class BatchedDFlashRunner:
     def _enqueue_round(self):
         """Queue one traced round and non-blocking reads of its token ids. Returns (host tensors, event)."""
         ttnn.execute_trace(self.mesh, self.traces[0], cq_id=0, blocking=False)
-        if _HOSTBUF:
-            host = [_hostbuf_read(self, (id(lane), i), t) for lane in self.lanes for i, t in enumerate(lane.round_out)]
-        else:
-            host = [t.cpu(blocking=False) for lane in self.lanes for t in lane.round_out]
+        host = [t.cpu(blocking=False) for lane in self.lanes for t in lane.round_out]
         return host, ttnn.record_event(self.mesh, 0)
 
     def _generate_queued(self, ids, lens, accept, done, times, max_new_tokens):
