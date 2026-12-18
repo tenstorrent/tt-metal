@@ -30,13 +30,13 @@ void kernel_main() {
     if (n_tr == 0) {
         return;
     }
-    // L1 (cb_out, one page): route records 32 x 128 B | counts[512] | G*16 count page | lists[512][CAPR][2]
+    // L1 (cb_out, one page): route records 32 x 128 B | counts[512] | count page (G*16 + 16 bitmap) | lists[512][CAPR][2]
     cb_reserve_back(cb_out, 1);
     const uint32_t out_l1 = get_write_ptr(cb_out);
     auto* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1);
     auto* counts = rec + 32 * 32;
     auto* cpage = counts + E;
-    auto* lists = cpage + G * 16;
+    auto* lists = cpage + G * 16 + 16;
     for (uint32_t e = 0; e < E; ++e) {
         counts[e] = 0;
     }
@@ -81,7 +81,15 @@ void kernel_main() {
             cpage[g * 16 + k] = (b0 + k < b1) ? counts[b0 + k] : 0;
         }
     }
-    noc_async_write(reinterpret_cast<uint32_t>(cpage), bcnt.get_noc_addr(rc), G * 64);
+    // touched bitmap after the group counts: bit e of the 512
+    for (uint32_t w = 0; w < 16; ++w) {
+        uint32_t b = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            b |= (counts[w * 32 + i] ? 1u : 0u) << i;
+        }
+        cpage[G * 16 + w] = b;
+    }
+    noc_async_write(reinterpret_cast<uint32_t>(cpage), bcnt.get_noc_addr(rc), G * 64 + 64);
     for (uint32_t e = 0; e < E; ++e) {
         if (counts[e]) {
             noc_async_write(reinterpret_cast<uint32_t>(lists + e * CAPR * 2), blist.get_noc_addr(rc * E + e),

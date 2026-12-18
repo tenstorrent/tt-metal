@@ -336,7 +336,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
     crs = merged_crs(use)
     CB_L, CB_B, CB_P, CB_K, CB_O = 0, 1, 2, 3, 4
     capr = rpc * 32
-    out_bytes = 32 * 128 + 512 * 4 + G * 64 + 512 * capr * 8
+    out_bytes = 32 * 128 + 512 * 4 + G * 64 + 64 + 512 * capr * 8
     cbs = [_cbd(crs, CB_L, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_B, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_P, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_K, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_O, ttnn.uint32, out_bytes, 1)]
@@ -436,7 +436,7 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     logits = router_logits(w, u)
     _mark(mesh, "router_logits")
     route_t = _rm(mesh, [T, 32], ttnn.uint32)
-    bcnt = _rm(mesh, [n_rc, G * 16], ttnn.uint32)
+    bcnt = _rm(mesh, [n_rc, G * 16 + 16], ttnn.uint32)  # group counts + touched bitmap per router range
     blist = _rm(mesh, [n_rc * L.E, rpc * 32 * 2], ttnn.uint32)
     ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist], router_program(logits, w.bias_t, route_t, bcnt, blist,
                                                                                T, cores, G))

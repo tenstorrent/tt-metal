@@ -11,7 +11,7 @@
 // Ends with a list page {0} (writer) and ctl {0} (compute).
 // CT: cb_list, cb_ctl, cb_xrm, cb_wt, cb_w1, cb_w2, tile_bytes, MT_MAX, LIST_CAP, G, cb_cnt,
 //     CAPR, TensorAccessorArgs(counts, lists, x)
-// RT: counts, lists, x, w addr, expert_stride, n_rc, g, e_lo, e_hi, dbg_addr (0: off; else 16 words of
+// RT: counts, lists, x, w addr, expert_stride, n_rc, g, (unused), (unused), dbg_addr (0: off; else 16 words of
 //     wall-clock phase totals to page g of a [G, 16] uint32 row-major DRAM tensor)
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -47,8 +47,6 @@ void kernel_main() {
     const uint32_t expert_stride = get_arg_val<uint32_t>(4);
     const uint32_t n_rc = get_arg_val<uint32_t>(5);
     const uint32_t g = get_arg_val<uint32_t>(6);
-    const uint32_t e_lo = get_arg_val<uint32_t>(7);
-    const uint32_t ne = get_arg_val<uint32_t>(8) - e_lo;
     const uint32_t dbg_addr = get_arg_val<uint32_t>(9);
     // phase totals (ticks): 0 counts, 1 list, 2 x+wt, 3 w1 wait for room, 4 w1 read, 5 w2 wait for room, 6 w2 read,
     // 7 total, 8 chunks, 9 rows, 10 experts touched
@@ -59,22 +57,43 @@ void kernel_main() {
     const uint32_t t_start = wall();
     uint32_t t0 = t_start;
 
-    // counts of this group from every router range: cnt[rc][16] (cb_cnt: private scratch, never pushed)
+    // touched experts: OR of the router ranges' bitmaps (16 words after the G*16 count words of each counts page);
+    // core g takes touched experts [g*nt/G, (g+1)*nt/G) in id order (balanced by expert count)
     cb_reserve_back(cb_cnt, 1);
     const uint32_t cnt_l1 = get_write_ptr(cb_cnt);
     for (uint32_t rc = 0; rc < n_rc; ++rc) {
-        noc_async_read(bcnt.get_noc_addr(rc, g * 64), cnt_l1 + rc * 64, 64);
+        noc_async_read(bcnt.get_noc_addr(rc, G * 64), cnt_l1 + rc * 64, 64);
     }
     noc_async_read_barrier();
-    tk[0] = wall() - t0;
     auto* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
-    uint32_t tot[16];
-    for (uint32_t k = 0; k < ne; ++k) {
-        tot[k] = 0;
-        for (uint32_t rc = 0; rc < n_rc; ++rc) {
-            tot[k] += cnt[rc * 16 + k];
+    uint32_t bm[16];
+    for (uint32_t w = 0; w < 16; ++w) {
+        bm[w] = 0;
+    }
+    for (uint32_t rc = 0; rc < n_rc; ++rc) {
+        for (uint32_t w = 0; w < 16; ++w) {
+            bm[w] |= cnt[rc * 16 + w];
         }
     }
+    uint32_t nt = 0;
+    for (uint32_t w = 0; w < 16; ++w) {
+        nt += __builtin_popcount(bm[w]);
+    }
+    const uint32_t my0 = g * nt / G, my1 = (g + 1) * nt / G;
+    uint32_t mine[16];
+    uint32_t ne = 0;
+    {
+        uint32_t idx = 0;
+        for (uint32_t e = 0; e < E && idx < my1; ++e) {
+            if (bm[e >> 5] & (1u << (e & 31))) {
+                if (idx >= my0 && ne < 16) {
+                    mine[ne++] = e;
+                }
+                ++idx;
+            }
+        }
+    }
+    tk[0] = wall() - t0;
 
     // W1 ring: local write pointer (units are issued before they are pushed)
     cb_reserve_back(cb_w1, 24);
@@ -85,13 +104,24 @@ void kernel_main() {
     // private scratch after the counts: aligned bucket landing area (CAPR entries), then the expert's full list
     auto* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
     auto* full = scr + 2 * CAPR * LB;
-    for (uint32_t k = 0; k < ne; ++k) {
-        const uint32_t e = e_lo + k;
-        const uint32_t n = tot[k] < LIST_CAP ? tot[k] : LIST_CAP;  // host sizes LIST_CAP >= T
+    for (uint32_t q = 0; q < ne; ++q) {
+        const uint32_t e = mine[q];
+        t0 = wall();
+        // e's count in every router range: the 64 B block of its group (16 count words), k = slot in the group
+        const uint32_t ge = ((e + 1) * G + E - 1) / E - 1;
+        const uint32_t k = e - ge * E / G;
+        for (uint32_t rc = 0; rc < n_rc; ++rc) {
+            noc_async_read(bcnt.get_noc_addr(rc, ge * 64), cnt_l1 + rc * 64, 64);
+        }
+        noc_async_read_barrier();
+        uint32_t tot = 0;
+        for (uint32_t rc = 0; rc < n_rc; ++rc) {
+            tot += cnt[rc * 16 + k];
+        }
+        const uint32_t n = tot < LIST_CAP ? tot : LIST_CAP;  // host sizes LIST_CAP >= T
         if (n == 0) {
             continue;
         }
-        t0 = wall();
         // bucket segments in batches of LB reads (one barrier per batch), each into its own aligned landing slot
         uint32_t at = 0;
         uint32_t rc = 0;
