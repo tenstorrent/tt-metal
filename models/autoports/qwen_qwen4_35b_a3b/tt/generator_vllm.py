@@ -419,7 +419,8 @@ class ScaffoldDecodeBackend(DecodeBackend):
 
 
 class FusedDecodeBackend(DecodeBackend):
-    """Traced, device-sampled decode through tt.fused.decoder.Qwen4Decoder (buckets B=1 and B=32).
+    """Traced, device-sampled decode through tt.fused.decoder.Qwen4Decoder (buckets QWEN4_DECODE_BUCKETS, default
+    1,2,4,8,16,32).
 
     Decoder API used (existing): Qwen4Decoder(md, L, state, B), .tokens/.params/.ple_emb,
     write_tokens(toks[32]), read_tokens() -> [32], capture(), exec_a(), exec_b(), run_a(), run_b(), release().
@@ -465,8 +466,16 @@ class FusedDecodeBackend(DecodeBackend):
                 )
             self.decode_batch_sizes = (1,)
         else:
-            self.dec[SLOTS] = Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=SLOTS, logits_variant=True)
-            self.decode_batch_sizes = (1, SLOTS)
+            # QWEN4_DECODE_BUCKETS: decoder batch sizes (each its own programs + traces on the shared Qwen4State and
+            # packed weights). A step runs the smallest bucket >= its batch: QSA splits a user's keys over 43 // B
+            # cores, so a 2-user step on B=32 runs each user on one core (1 active: B=1 11.7, B=4 13.1, B=8 14.9,
+            # B=32 28.9 ms). Rows are slots 0..B-1 (decode_forward's slot_remap), which every bucket >= B covers.
+            want = sorted({int(v) for v in os.environ.get("QWEN4_DECODE_BUCKETS", "1,2,4,8,16,32").split(",")} | {1})
+            if want[-1] != SLOTS:
+                raise ValueError(f"QWEN4_DECODE_BUCKETS {want} must include {SLOTS}")
+            for Bk in want[1:]:
+                self.dec[Bk] = Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=Bk, logits_variant=True)
+            self.decode_batch_sizes = tuple(want)
         log.info(
             "fused decoder built in %.1f s: buckets %s, mask_layers %s",
             time.time() - t0,
@@ -483,6 +492,7 @@ class FusedDecodeBackend(DecodeBackend):
         self.pending = None  # last submitted output handle whose token is still only on device
         self.active = np.zeros(SLOTS, dtype=bool)
         self.counts = dict(device=0, host=0, reload=0, pt_only=0, steady=0)
+        self.last_bucket, self.bucket_steps = None, {}
         # host time per step (s): inputs upload, token wait/read after exec_a, PLE ids+gather, PLE upload, whole call;
         # gap = wall time between the end of one decode_forward and the start of the next (outside the adapter)
         self.t = dict(inputs=0.0, read=0.0, ple=0.0, emb_up=0.0, call=0.0, gap=0.0)
@@ -582,10 +592,15 @@ class FusedDecodeBackend(DecodeBackend):
             self.t["gap"] += tc0 - self._t_end
             self.n_gap += 1
         B = tokens.shape[0]
-        Bk = 1 if B <= 1 and not self.force_b32 else SLOTS
+        Bk = SLOTS if self.force_b32 else next(k for k in self.decode_batch_sizes if k >= max(B, 1))
         if Bk not in self.dec:
             raise RuntimeError(f"decode batch {B}: no bucket {Bk} (buckets {self.decode_batch_sizes})")
         d = self.dec[Bk]
+        if Bk != self.last_bucket and not reload_inputs:
+            # the previous step's sampled tokens are resident in the previous bucket's token buffer only
+            raise RuntimeError(f"decode bucket {self.last_bucket} -> {Bk} without reload_inputs")
+        self.last_bucket = Bk
+        self.bucket_steps[Bk] = self.bucket_steps.get(Bk, 0) + 1
         if d.traces is None:
             raise RuntimeError(f"decode bucket {Bk} has no captured trace (warmup_model_decode(enable_trace=True))")
         host_sampled = sampling_params is None
@@ -656,7 +671,7 @@ class FusedDecodeBackend(DecodeBackend):
         n = max(self.step_id, 1)
         ms = {k: round(1e3 * v / (self.n_gap if k == "gap" else n), 3) for k, v in self.t.items() if k != "gap"}
         ms["gap"] = round(1e3 * self.t["gap"] / max(self.n_gap, 1), 3)
-        return f"fused: steps {self.step_id} {self.counts} host ms/step {ms}"
+        return f"fused: steps {self.step_id} {self.counts} buckets {dict(sorted(self.bucket_steps.items()))} host ms/step {ms}"
 
     def _resolve_pending(self):
         if self.pending is not None:
