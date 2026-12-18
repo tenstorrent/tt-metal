@@ -7,7 +7,7 @@
 // writes the new state back.
 //
 // Named CT args: gdp_R (rows per activation tile), gdp_items (users on the core, same on every core).
-// NCRISC per-core: conv, state, hcb, hcf, ccb, ccf, slots (DRAM addresses), land_addr, land_sem, land_count, h,
+// NCRISC per-core: conv, state, hcb, hcf, slots (DRAM addresses), land_addr, land_sem, land_count, h,
 //                  users[gdp_items]
 // BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
 // TRISC: none.
@@ -31,8 +31,6 @@ void kernel_main() {
     const InterleavedAddrGen<true> state{a.next(), FP32_TILE};
     const InterleavedAddrGen<true> hcb{a.next(), BF16_TILE};
     const InterleavedAddrGen<true> hcf{a.next(), FP32_TILE};
-    const InterleavedAddrGen<true> ccb{a.next(), BF16_TILE};
-    const InterleavedAddrGen<true> ccf{a.next(), FP32_TILE};
     const InterleavedAddrGen<true> slots{a.next(), 128};
     const uint32_t land = a.next();
     const uint32_t land_sem = ncf::resolve_sem(a.next());
@@ -46,14 +44,9 @@ void kernel_main() {
     const uint32_t slot_l1 = get_write_ptr(cb_prj);
     const uint32_t stage0 = slot_l1 + 256;
     noc_async_read_page(0, slots, slot_l1);
+    // cb_cb / cb_cf sit at the resident L1 constant tensors (role.py GdpResident): already loaded
     cb_reserve_back(cb_cb, n_const_bf16);
-    for (uint32_t i = 0; i < n_const_bf16; ++i) {
-        noc_async_read_page(i, ccb, get_write_ptr(cb_cb) + i * BF16_TILE);
-    }
     cb_reserve_back(cb_cf, 2);
-    for (uint32_t i = 0; i < 2; ++i) {
-        noc_async_read_page(i, ccf, get_write_ptr(cb_cf) + i * FP32_TILE);
-    }
     zero_cb(cb_gt, NI * 3 * BF16_TILE);
     zero_cb(cb_x, NI * BF16_TILE);
     zero_cb(cb_z, NI * 2 * BF16_TILE);

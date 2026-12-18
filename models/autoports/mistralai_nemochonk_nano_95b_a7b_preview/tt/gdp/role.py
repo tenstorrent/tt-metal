@@ -88,44 +88,98 @@ class AliasCB(CB):
         )
 
 
+def placement(batch: int, origin=(0, 0), users_per_core=1):
+    """Default {(h, g): core}: the grid of 6 columns x ceil(B / upc) rows from origin. Any map (h, g) -> core works
+    (GdpResident / GdpRole `placement=`); producers then multicast where column(h, rt) forms a rectangle."""
+    groups = (batch + users_per_core - 1) // users_per_core
+    ox, oy = origin
+    return {(h, g): ttnn.CoreCoord(ox + h, oy + g) for h in range(gd.H_LOCAL) for g in range(groups)}
+
+
+class GdpResident:
+    """L1 tensors on the GDP cores that live for the whole model (allocate once per mesh, before any program, and
+    pass to every GDP block's GdpRole; all GDP blocks then use the same placement): the projection landing, and the
+    layer-independent constant tiles (gdp_cbs.h cb_cb, cb_cf) loaded once, so no GDP program reads them from DRAM."""
+
+    def __init__(self, mesh, batch: int, origin=(0, 0), users_per_core=1, placement_map=None):
+        import torch
+
+        self.batch, self.upc = batch, users_per_core
+        self.R, self.RT = rows_for(batch)
+        self.map = dict(placement_map or placement(batch, origin, users_per_core))
+        groups = (batch + users_per_core - 1) // users_per_core
+        assert set(self.map) == {(h, g) for h in range(gd.H_LOCAL) for g in range(groups)}, "placement keys"
+        assert len({(c.x, c.y) for c in self.map.values()}) == len(self.map), "placement cores not distinct"
+        self.cores = [self.map[(h, g)] for g in range(groups) for h in range(gd.H_LOCAL)]
+        n = len(self.cores)
+        rs = crs(self.cores)
+
+        def sharded(host, shard_shape, dtype, layout):
+            mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                   ttnn.ShardSpec(rs, shard_shape, ttnn.ShardOrientation.ROW_MAJOR))
+            if host is None:
+                return ttnn.allocate_tensor_on_device(ttnn.Shape([n * shard_shape[0], shard_shape[1]]), dtype, layout,
+                                                      mesh, mc)
+            return ttnn.from_torch(host, dtype=dtype, layout=layout, device=mesh, memory_config=mc,
+                                   mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+        self.land_bytes = LAND_SLOTS * self.R * 64
+        self.landing = sharded(None, [1, self.land_bytes // 2], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        cb = gd.const_tiles_bf16()  # [14*32, 32]
+        cf = gd.const_tiles_fp32()  # [2*32, 32]
+        self.ccb = sharded(torch.cat([cb] * n), [cb.shape[0], 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        self.ccf = sharded(torch.cat([cf] * n), [cf.shape[0], 32], ttnn.float32, ttnn.TILE_LAYOUT)
+
+    def matches(self, batch, users_per_core, placement_map):
+        key = lambda m: {k: (c.x, c.y) for k, c in m.items()}  # noqa: E731
+        return (batch, users_per_core) == (self.batch, self.upc) and key(placement_map) == key(self.map)
+
+
 class GdpRole:
     """The GDP stage of one block on its cores: CBs, landing, semaphore, Role (added to `prog`)."""
 
     PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8}  # CBS entries (first id) whose pages scale with the items per core
 
     def __init__(self, prog, consts: "gd.GdpDecode", slot_tab, *, batch: int, origin=(0, 0), users_per_core=1,
-                 wo_dest=None, land_count=None, name="gdp", cb_base=0):
+                 placement: dict | None = None,
+                 wo_dest=None, land_count=None, name="gdp", cb_base=0, resident: GdpResident | None = None):
         mesh = prog.mesh
         self.prog, self.c, self.slot_tab, self.name = prog, consts, slot_tab, name
         self.B, self.upc = batch, users_per_core
         self.R, self.RT = rows_for(batch)
         assert self.R % self.upc == 0 or self.B <= self.upc, "a user group must not straddle a row tile"
         self.groups = (batch + self.upc - 1) // self.upc
-        grid = mesh.compute_with_storage_grid_size()
-        ox, oy = origin
-        assert ox + gd.H_LOCAL <= grid.x and oy + self.groups <= grid.y, "GDP grid does not fit"
-        self.origin = origin
-        self.core = {(h, g): ttnn.CoreCoord(ox + h, oy + g) for h in range(gd.H_LOCAL) for g in range(self.groups)}
-        self.cores = list(self.core.values())
+        if resident is not None and placement is None:
+            placement = resident.map
+        if placement is None:
+            grid = mesh.compute_with_storage_grid_size()
+            ox, oy = origin
+            assert ox + gd.H_LOCAL <= grid.x and oy + self.groups <= grid.y, "GDP grid does not fit"
+            placement = globals()["placement"](batch, origin, users_per_core)
+        self.core = dict(placement)
+        self.cores = list(self.res.cores)
         self.users = {(h, g): [u for u in range(g * self.upc, min(batch, (g + 1) * self.upc))]
                       for (h, g) in self.core}
         assert all(len(v) == self.upc for v in self.users.values()), "batch must be a multiple of users_per_core"
 
-        # landing: L1 tensor over the GDP cores, LAND_SLOTS [R, 32] bf16 tiles each (same address on every core)
-        self.land_bytes = LAND_SLOTS * self.R * 64
-        shard = ttnn.ShardSpec(crs(self.cores), [1, self.land_bytes // 2], ttnn.ShardOrientation.ROW_MAJOR)
-        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-        self.landing = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([len(self.cores), self.land_bytes // 2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
-        prog.io_tensors += [self.landing, consts.st.conv, consts.st.rec, consts.hcb, consts.hcf, consts.ccb,
-                            consts.ccf, slot_tab]
+        # landing and constants: model-lifetime L1 tensors (GdpResident)
+        self.res = resident or GdpResident(mesh, batch, users_per_core=users_per_core, placement_map=self.core)
+        assert self.res.matches(batch, users_per_core, self.core), "GdpResident placement differs"
+        self.landing, self.land_bytes = self.res.landing, self.res.land_bytes
+        prog.io_tensors += [self.landing, self.res.ccb, self.res.ccf, consts.st.conv, consts.st.rec, consts.hcb,
+                            consts.hcf, slot_tab]
         self.land_sem = prog.sem(f"{name}.land", self.cores)
 
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
+        resident_cb = {8: self.res.ccb, 9: self.res.ccf}  # gdp_cbs.h cb_cb, cb_cf: at the resident tensors
         for ids, dt, pages in gd.CBS:
             pages = pages * (self.upc if ids[0] in self.PER_ITEM else 1)
+            cname = f"{name}.cb{ids[0]}"
+            if ids[0] in resident_cb:
+                prog.cbs[cname] = CB(ids[0] + cb_base, cname, self.cores, gd.TB[dt], pages, dt, (32, 32),
+                                     resident_cb[ids[0]])
+                continue
             ids = tuple(i + cb_base for i in ids)
-            cname = f"{name}.cb{ids[0] - cb_base}"
             prog.cbs[cname] = AliasCB(ids[0], cname, self.cores, gd.TB[dt], pages, dt, (32, 32), None, ids)
         scratch = 256 + self.upc * 4 * 1408
         cname = f"{name}.scratch"
@@ -136,7 +190,7 @@ class GdpRole:
         wo_dest = wo_dest or (lambda chip: None)
         c, st = consts, consts.st
         rd_addr = [st.conv.buffer_address(), st.rec.buffer_address(), c.hcb.buffer_address(), c.hcf.buffer_address(),
-                   c.ccb.buffer_address(), c.ccf.buffer_address(), slot_tab.buffer_address()]
+                   slot_tab.buffer_address()]
         hg = {(v.x, v.y): k for k, v in self.core.items()}
         land = self.landing.buffer_address()
 

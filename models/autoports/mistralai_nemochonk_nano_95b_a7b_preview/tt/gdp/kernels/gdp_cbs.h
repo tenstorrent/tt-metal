@@ -33,7 +33,7 @@ constexpr uint32_t cb_v = B + 16;   // fp32 2 mm: rows v0,v1,v2 per v chunk
 constexpr uint32_t cb_k3 = B + 17;  // fp32 4 mm: columns k0,k1,k2 per k chunk
 constexpr uint32_t cb_gb = B + 18;  // fp32 4 copy: g, Bc, -Bc*g, Br
 constexpr uint32_t cb_r = B + 19;   // fp32 2 mm: K4 S^T
-constexpr uint32_t cb_g = B + 20;   // fp32 1 copy: Gram K4 K3
+// id B + 20 is free (no CB): the fused block program may place one of its CBs there on the GDP cores
 constexpr uint32_t cb_na = B + 21;  // fp32 1 mm: -A (strict lower, row scaled by b)
 constexpr uint32_t cb_x1 = B + 22;  // fp32 1 mm: Horner step 1
 constexpr uint32_t cb_x2 = B + 23;  // fp32 1 mm: Horner step 2

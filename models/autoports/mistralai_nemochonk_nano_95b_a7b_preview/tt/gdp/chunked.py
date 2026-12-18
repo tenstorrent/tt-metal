@@ -10,6 +10,7 @@ Three programs: P1 per (head, chunk) item on up to the whole grid (W, U0, A, B),
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import torch
@@ -148,14 +149,21 @@ class ChunkedGdr:
         o = self._alloc([1, 1, T, H6 * 64])
         p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, o)
 
-        def run(desc, io):
-            ttnn.generic_op(io, desc)
+        sync = os.environ.get("GDP_CHUNK_SYNC") == "1"
 
-        run(p1, [k, v, g, beta, self.sel, self.cst, wy])
+        def run(desc, io, name=""):
+            if sync:
+                print(f"[chunked] launch {name}", flush=True)
+            ttnn.generic_op(io, desc)
+            if sync:
+                ttnn.synchronize_device(self.mesh)
+                print(f"[chunked] done {name}", flush=True)
+
+        run(p1, [k, v, g, beta, self.sel, self.cst, wy], "p1")
         mark("rec-p1")
-        run(p2, [wy, state.rec, sc])
+        run(p2, [wy, state.rec, sc], "p2")
         mark("rec-p2")
-        run(p3, [k, q, g, self.sel, self.cst, wy, sc, o])
+        run(p3, [k, q, g, self.sel, self.cst, wy, sc, o], "p3")
         mark("rec-p3")
         ttnn.deallocate(wy)
         ttnn.deallocate(sc)
