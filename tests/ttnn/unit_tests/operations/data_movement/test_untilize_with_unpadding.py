@@ -1203,7 +1203,8 @@ def test_untilize_with_unpadding_zero_volume_rejects_nonempty_output(device, exp
         ((1, 1, 64, 64), (0, 0, 64, 31)),  # the rows
         ((2, 1, 64, 64), (2, 0, 63, 63)),  # a leading dimension
         ((1, 1, 60, 60), (0, 0, 64, 59)),  # past the tile padding of the rows
-        ((2, 2, 1, 32, 32), (1, 2, 0, 31, 31)),  # rank 5: folding the leading dimensions would hide this end
+        ((2, 2, 1, 32, 32), (1, 2, 0, 31, 31)),  # rank 5, a leading dimension
+        ((2, 2, 1, 32, 32), (0, 3, 0, 31, 31)),  # rank 5: folded into 4D, this end comes back within the input
         ((40,), (64,)),  # rank 1, whose padded shape has one more dimension
     ],
 )
