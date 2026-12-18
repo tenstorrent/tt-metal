@@ -19,6 +19,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--batch", type=int, nargs="+", default=[1])
     ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument(
+        "--carry-check", action="store_true", help="logits with cross-layer carry off and on are bitwise equal"
+    )
     args = ap.parse_args()
     dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
     try:
@@ -42,6 +45,24 @@ def main():
             device=dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        if args.carry_check:
+            import os
+
+            ok = True
+            for B in args.batch:
+                res = []
+                for c in ("0", os.environ.get("GEMMA4_CARRY", "448")):
+                    os.environ["GEMMA4_CARRY"] = c
+                    core.programs.clear()
+                    core.decode_step(kv, B, out)
+                    core.decode_step(kv, B, out)
+                    res.append(ttnn.to_torch(out).float()[0, 0, :B])
+                eq = torch.equal(res[0], res[1])
+                ok &= eq
+                print(
+                    f"B={B}: carry off vs on bitwise equal {eq}, max|d| {(res[0] - res[1]).abs().max():.4f}", flush=True
+                )
+            print("CARRY CHECK", "PASS" if ok else "FAIL", flush=True)
         for B in args.batch:
             t0 = time.time()
             core.decode_step(kv, B, out)

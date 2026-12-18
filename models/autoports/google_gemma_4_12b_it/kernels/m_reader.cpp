@@ -64,6 +64,22 @@ struct Ring {
         return addr;
     }
     uint32_t trid() const { return next_trid; }
+    // A group already in L1 (prefetched by the previous layer's program at this ring position): push without reads.
+    void ghost(uint32_t g) {
+        drain();
+        if (pos + g > RING) {
+            uint32_t skip = RING - pos;
+            cb_reserve_back(CB_W, skip);
+            cb_push_back(CB_W, skip);
+            pos = 0;
+        }
+        cb_reserve_back(CB_W, g);
+        cb_push_back(CB_W, g);
+        pos += g;
+        if (pos == RING) {
+            pos = 0;
+        }
+    }
     void commit(uint32_t g) {
         uint32_t slot = (q_head + q_n) % MAX_IF;
         q_tiles[slot] = g;
@@ -78,7 +94,8 @@ struct Ring {
     }
 };
 
-static void stream_segment(Ring& ring, const Seg& s, uint32_t bank) {
+// Streams segment s: the first `ghost` groups are already in L1 (pushed without reads); stops after `limit` groups.
+static void stream_segment(Ring& ring, const Seg& s, uint32_t bank, uint32_t ghost = 0, uint32_t limit = 0xFFFFFFFF) {
     const uint32_t per_bank = s.nt / 8;
     const uint32_t nblocks = (s.ncols + s.ct - 1) / s.ct;
     const uint64_t bank_base = get_noc_addr_from_bank_id<true>(bank, 0);
@@ -91,6 +108,15 @@ static void stream_segment(Ring& ring, const Seg& s, uint32_t bank) {
         const uint32_t run_bytes = w * WTB;
         noc_async_read_one_packet_set_state<true>(bank_base, run_bytes, 0);
         for (uint32_t k0 = 0; k0 < s.kt; k0 += rpg) {
+            if (limit == 0) {
+                return;
+            }
+            limit--;
+            if (ghost) {
+                ghost--;
+                ring.ghost(g);
+                continue;
+            }
             uint32_t l1 = ring.begin(g);
             const uint32_t t = ring.trid();
             for (uint32_t r = 0; r < rpg; ++r) {
@@ -135,6 +161,16 @@ void kernel_main() {
     Seg segs[8];
     for (uint32_t i = 0; i < n_seg; ++i) {
         uint32_t* p = reinterpret_cast<uint32_t*>(&segs[i]);
+        for (uint32_t j = 0; j < 8; ++j) {
+            p[j] = get_arg_val<uint32_t>(a++);
+        }
+    }
+    const uint32_t start_pos = get_arg_val<uint32_t>(a++);  // ring position the previous layer's carry ended at
+    const uint32_t n_ghost = get_arg_val<uint32_t>(a++);    // leading groups of segment 0 already in L1
+    const uint32_t n_carry = get_arg_val<uint32_t>(a++);    // groups of the next layer's first segment to prefetch
+    Seg next;
+    {
+        uint32_t* p = reinterpret_cast<uint32_t*>(&next);
         for (uint32_t j = 0; j < 8; ++j) {
             p[j] = get_arg_val<uint32_t>(a++);
         }
@@ -196,6 +232,11 @@ void kernel_main() {
     TSMARK(0);
     Ring ring;
     ring.base = get_write_ptr(CB_W);
+    if (start_pos) {
+        cb_reserve_back(CB_W, start_pos);
+        cb_push_back(CB_W, start_pos);
+        ring.pos = start_pos;
+    }
     for (uint32_t i = 0; i < n_seg; ++i) {
         if constexpr (ATTN_FROM_DRAM) {
             // the attention output of a test comes from DRAM, loaded right before the O segment (index n_seg-3)
@@ -211,9 +252,14 @@ void kernel_main() {
                 cb_push_back(CB_ATTN, n_attn);
             }
         }
-        stream_segment(ring, segs[i], bank);
+        stream_segment(ring, segs[i], bank, i == 0 ? n_ghost : 0);
         TSMARK(1 + i);
     }
     ring.drain();
     TSMARK(15);
+    if (n_carry) {
+        stream_segment(ring, next, bank, 0, n_carry);
+        ring.drain();
+        TSMARK(14);
+    }
 }

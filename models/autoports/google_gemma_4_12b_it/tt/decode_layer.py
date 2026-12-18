@@ -156,7 +156,50 @@ class _RA(dict):
         return r
 
 
-RD_ARGS, CP_ARGS, WR_ARGS = 9 + 8 * 6, 4 + 8 * 6, 34 + 2 * 17 + 4  # max over layer kinds (6 segments, 17 QKV tiles)
+# max over layer kinds (6 segments, 17 QKV tiles); reader + carry (start, ghost, carry groups, next segment)
+RD_ARGS, CP_ARGS, WR_ARGS = 9 + 8 * 6 + 3 + 8, 4 + 8 * 6 + 1, 34 + 2 * 17 + 4
+
+
+def ring_groups(segs):
+    """Group sizes (tiles) in ring order, exactly as m_reader.cpp stream_segment issues them."""
+    out = []
+    for kind, _a, _b, _nt, kt, _j0, ncols, ct in segs:
+        for c0 in range(0, ncols, ct):
+            w = min(ct, ncols - c0)
+            tpr = 2 * w if kind == 1 else w
+            rpg = 1 if tpr >= 4 else -(-4 // tpr)
+            out += [tpr * rpg] * len(range(0, kt, rpg))
+    return out
+
+
+def ring_walk(pos, groups, ring):
+    """Ring position after `groups` starting at `pos` (wrap rule of Ring::begin/commit)."""
+    for g in groups:
+        if pos + g > ring:
+            pos = 0
+        pos += g
+        if pos == ring:
+            pos = 0
+    return pos
+
+
+def carry_count(pos, groups, ring, limit):
+    """How many leading groups fit in `limit` ring tiles (wrap skips included) starting at `pos`."""
+    used = n = 0
+    for g in groups:
+        skip = ring - pos if pos + g > ring else 0
+        if used + skip + g > limit:
+            break
+        used += skip + g
+        pos = (0 if skip else pos) + g
+        pos = 0 if pos == ring else pos
+        n += 1
+    return n
+
+
+def carry_tiles():
+    """Tiles of the next layer's weights a layer's reader prefetches into the ring during its tail (0: off)."""
+    return int(os.environ.get("GEMMA4_CARRY", "448"))
 
 
 def seg(kind, a, b, nt, kt, j0, ncols, ct):
@@ -257,10 +300,20 @@ class DecodeLayerM:
         tokens=None,
         ts=None,
         fidelity=None,
+        carry_in=None,
+        next_L=None,
     ):
-        """Returns (kernels, cbs, semaphores) for the M cores of one layer."""
+        """Returns (kernels, cbs, semaphores) for the M cores of one layer.
+
+        Cross-layer carry: with next_L given, each reader prefetches the first groups of the next layer's first segment
+        into the ring after its own stream (during the layer's tail); the next layer's program, built with carry_in =
+        this build's self.carry_out, starts its ring where this one ended and skips those groups' reads. Valid only
+        when the next program runs right after this one on the same CB layout (the decode chain)."""
         full = self.cfg.is_full(layer_idx)
         wdt = L["wq"].dtype
+        ring = self.ring_for(wdt)
+        limit = carry_tiles() if next_L is not None and next_L["wq"].dtype == wdt else 0
+        self.carry_out = {}
         named = [
             ("ring_tiles", self.ring_for(wdt)),
             ("w_tile_bytes", WTILE_BYTES[wdt]),
@@ -283,18 +336,30 @@ class DecodeLayerM:
             bank, half = o // 2, o % 2
             segs, n_attn = self.segments(L, full, half)
             flat = [v for s in segs for v in s]
-            rd[c.x][c.y] = [
-                bank,
-                half,
-                self.ones.buffer_address(),
-                wv.buffer_address(),
-                x_dram.buffer_address() if x_dram is not None else 0,
-                tokens.buffer_address() if tokens is not None else 0,
-                attn_dram.buffer_address() if attn_dram is not None else 0,
-                n_attn,
-                len(segs),
-            ] + flat
-            cp[c.x][c.y] = [8 if half == 0 else 7, n_attn, scalar, len(segs)] + flat
+            start, ghost = carry_in[o] if carry_in else (0, 0)
+            end = ring_walk(start, ring_groups(segs), ring)
+            nseg, n_carry = [0] * 8, 0
+            if limit:
+                nseg = self.segments(next_L, self.cfg.is_full(layer_idx + 1), half)[0][0]
+                n_carry = carry_count(end, ring_groups([nseg]), ring, limit)
+            self.carry_out[o] = (end, n_carry) if n_carry else (0, 0)
+            rd[c.x][c.y] = (
+                [
+                    bank,
+                    half,
+                    self.ones.buffer_address(),
+                    wv.buffer_address(),
+                    x_dram.buffer_address() if x_dram is not None else 0,
+                    tokens.buffer_address() if tokens is not None else 0,
+                    attn_dram.buffer_address() if attn_dram is not None else 0,
+                    n_attn,
+                    len(segs),
+                ]
+                + flat
+                + [start, ghost, n_carry]
+                + nseg
+            )
+            cp[c.x][c.y] = [8 if half == 0 else 7, n_attn, scalar, len(segs)] + flat + [start]
             if qkv_out == 2:
                 pages = self.qkv_pages(full, bank, half)
                 tbl = [v for p in pages for v in (p, 0)]

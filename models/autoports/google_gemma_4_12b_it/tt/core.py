@@ -178,9 +178,12 @@ class Gemma4Core:
     def _build(self, th, out):
         eng = self._engine(th)
         progs = []
+        carry = None
         for i in range(self.n_layers):
             L = self.w.layers[i]
             kw = dict(
+                carry_in=carry,
+                next_L=self.w.layers[i + 1] if i + 1 < self.n_layers else None,
                 x_from_dram=2 if i == 0 else 0,
                 x_dram=self.w.embed if i == 0 else None,
                 tokens=self.inputs["tokens"] if i == 0 else None,
@@ -208,6 +211,7 @@ class Gemma4Core:
                     L, i, self._wv(th, i), qkv_out=1, qkv_table=qkv_table, attn_units=units, **kw
                 )
                 kern, cbs, sems = kern + a_kern, cbs + a_cbs, sems + a_sems
+            carry = eng.carry_out
             progs.append(ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems))
         kern, cbs, sems = eng.build_lmhead(
             self.w.lm_head, out, ts=self.ts_tensor(48) if os.environ.get("GEMMA4_TS") else None

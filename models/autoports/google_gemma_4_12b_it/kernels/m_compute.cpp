@@ -372,8 +372,14 @@ void kernel_main() {
             p[j] = get_arg_val<uint32_t>(a++);
         }
     }
+    const uint32_t start_pos = get_arg_val<uint32_t>(a++);  // ring position this layer starts at (cross-layer carry)
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_IN, CB_W, CB_QKV);
     RingC ring;
+    if (start_pos) {
+        cb_wait_front(CB_W, start_pos);
+        cb_pop_front(CB_W, start_pos);
+        ring.pos = start_pos;
+    }
 
     if constexpr (LMHEAD) {
         cb_wait_front(CB_IN, N_OWNERS * NSL);
