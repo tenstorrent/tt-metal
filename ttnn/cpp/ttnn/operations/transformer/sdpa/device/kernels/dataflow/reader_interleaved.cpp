@@ -646,7 +646,9 @@ void kernel_main() {
                 q_high_idx = Skt;
             }
             uint32_t k_loop_start = 0;
-            if constexpr (use_streaming_compute && sliding_window_size > 0) {
+            // Causal sliding window on the non-streaming kernel too: K chunks wholly left of the window are skipped
+            // (compute's sdpa_inner_loop and the writer's generate_mask start at the same chunk).
+            if constexpr (sliding_window_size > 0 && (use_streaming_compute || is_causal)) {
                 // Must match the compute kernel's K-loop bounds (see sliding_window_geometry.hpp).
                 using window_geom =
                     SlidingWindowLoopGeometry<sliding_window_size, is_causal, tt::constants::TILE_HEIGHT>;

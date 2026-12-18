@@ -1816,7 +1816,16 @@ void generate_mask(
         // forever for the first missing mask. Causal compute stops at Q's end.
         const uint32_t mask_k_end =
             is_causal ? q_high_idx : (unpadded_Sk_mask_0 + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT;
-        for (uint32_t k_chunk = 0; (k_chunk * Sk_chunk_t) < mask_k_end; ++k_chunk) {
+        // Causal sliding window: the reader and compute skip the K chunks wholly left of the window; so do the masks.
+        uint32_t k_first = 0;
+        if constexpr (sliding_window_size > 0) {
+            constexpr uint32_t left_window_tiles =
+                (sliding_window_size - 1 + tt::constants::TILE_HEIGHT - 1) / tt::constants::TILE_HEIGHT;
+            if (is_causal && q_low_idx > left_window_tiles) {
+                k_first = (q_low_idx - left_window_tiles) / Sk_chunk_t;
+            }
+        }
+        for (uint32_t k_chunk = k_first; (k_chunk * Sk_chunk_t) < mask_k_end; ++k_chunk) {
             const uint32_t k_low_idx = k_chunk * Sk_chunk_t;
             const uint32_t k_high_idx = k_low_idx + Sk_chunk_t;
             // Finding the diagonal is harder now that q_chunk_size and k_chunk_size can differ

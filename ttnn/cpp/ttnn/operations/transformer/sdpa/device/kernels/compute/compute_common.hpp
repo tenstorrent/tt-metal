@@ -2034,6 +2034,14 @@ void sdpa_inner_loop(
         // reader streams exactly this many K/V chunks and the writer produces exactly this many mask
         // chunks; any disagreement deadlocks the CBs.
         uint32_t k_chunk_start = iter_k_chunk_start;
+        if constexpr (sdpa_type == STANDARD && sliding_window_size > 0) {
+            // Causal sliding window: K chunks wholly left of this Q chunk's window are fully masked; the reader and
+            // the writer's mask generation skip the same chunks (left window = ceil((W - 1) / 32) tiles).
+            constexpr uint32_t left_window_tiles = (sliding_window_size - 1 + 31) / 32;
+            if (is_causal && q_start_tile > left_window_tiles) {
+                k_chunk_start = (q_start_tile - left_window_tiles) / Sk_chunk_t;
+            }
+        }
         if constexpr (use_windowed_narrowing) {
             CircularBuffer cb_k_range_obj(cb_windowed_k_range);
             cb_k_range_obj.wait_front(1);
