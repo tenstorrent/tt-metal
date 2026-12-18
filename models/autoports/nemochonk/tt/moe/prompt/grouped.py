@@ -16,6 +16,7 @@ class Pipeline:
     partition = True
     pairs = 0
     balance = 0
+    prompt_activation = False
     networks = 0
     block = 0
     stages = 0
@@ -71,6 +72,11 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
         defines=([("MOE_PAYLOAD", "1")] if moe else [])
+        + (
+            [("NEMO_PROMPT_ACTIVATION", "1")]
+            if Pipeline.prompt_activation and name in {"shared_compute.cpp", "partition_compute.cpp"}
+            else []
+        )
         + (
             [
                 ("MOE_GROUP", str(group_rows)),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/compute/tilize.h"
+#include "activation.hpp"
 #include "api/compute/reconfig_data_format.h"
 #ifdef NEMO_FAST_PROMPT_PROJECTION
 #include "api/compute/pack_untilize.h"
@@ -104,6 +105,10 @@ void run() {
                 if constexpr (kind == 0) {
                     if (pass == 0) {
                         for (uint32_t i = 0; i < blocks; ++i) {
+#ifdef NEMO_PROMPT_ACTIVATION
+                            tanh_tile_init();
+                            activate_prompt<32>(i);
+#else
                             binop_with_scalar_tile_init();
                             mul_unary_tile(i, 0x3d800000);
                             tanh_tile_init();
@@ -114,6 +119,7 @@ void run() {
                             mul_binary_tile(i, i, i);
                             binop_with_scalar_tile_init();
                             mul_unary_tile(i, 0x43800000);
+#endif
                         }
                     }
                 }

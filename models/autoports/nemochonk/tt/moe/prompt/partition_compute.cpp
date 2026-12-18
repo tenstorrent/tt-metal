@@ -18,6 +18,7 @@
 #endif
 #endif
 
+#include "activation.hpp"
 #include "partition_probe.hpp"
 #include "assignment.hpp"
 void kernel_main() {
@@ -92,6 +93,12 @@ void kernel_main() {
         }
         cb_pop_front(1, 96);
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
+#ifdef NEMO_PROMPT_ACTIVATION
+            tanh_tile_init();
+            for (uint32_t j = 0; j < cols; ++j) {
+                activate_prompt<MOE_GROUP>(j);
+            }
+#else
             binop_with_scalar_tile_init();
             for (uint32_t j = 0; j < cols; ++j) {
                 mul_unary_tile(j, 0x3d800000);
@@ -112,6 +119,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < cols; ++j) {
                 mul_unary_tile(j, 0x43800000);
             }
+#endif
         }
         tile_regs_commit();
         cb_reserve_back(y, cols);
