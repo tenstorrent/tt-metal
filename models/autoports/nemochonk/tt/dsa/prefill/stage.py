@@ -100,6 +100,7 @@ class DSA:
     defer_tail = 0
     pair_stream = False
     flow_ring = False
+    dual_ring = False
     window_stream = False
     pilot_bins = False
     balance_tail = False
@@ -291,6 +292,7 @@ class DSA:
                     defer_tail=self.defer_tail,
                     pair_stream=self.pair_stream,
                     flow_ring=self.flow_ring,
+                    dual_ring=self.dual_ring,
                     window_stream=self.window_stream,
                     pilot_bins=self.pilot_bins,
                     balance_tail=self.balance_tail,

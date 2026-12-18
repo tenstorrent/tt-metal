@@ -199,6 +199,7 @@ def run(
     defer_tail,
     pair_stream,
     flow_ring,
+    dual_ring,
     window_stream,
     pilot_bins,
     handoff_tail,
@@ -424,6 +425,7 @@ def run(
         defer_tail=defer_tail,
         pair_stream=pair_stream,
         flow_ring=flow_ring,
+        dual_ring=dual_ring,
         window_stream=window_stream,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
@@ -932,6 +934,7 @@ def check_case(mesh, args, ckpt, path):
                 a.defer_tail,
                 a.pair_stream,
                 a.flow_ring,
+                a.dual_ring,
                 a.window_stream,
                 a.pilot_bins,
                 a.handoff_tail,
@@ -1026,6 +1029,7 @@ def main():
     parser.add_argument("--defer-tail", type=int, choices=(0, 8192, 16384, 20480), default=0)
     parser.add_argument("--pair-stream", action="store_true")
     parser.add_argument("--flow-ring", action="store_true")
+    parser.add_argument("--dual-ring", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")

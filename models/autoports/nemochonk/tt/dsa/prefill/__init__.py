@@ -155,6 +155,7 @@ def bind(
     defer_tail=0,
     pair_stream=False,
     flow_ring=False,
+    dual_ring=False,
     window_stream=False,
     pilot_bins=False,
     handoff_tail=False,
@@ -226,6 +227,9 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
+    if dual_ring:
+        assert flow_ring and shared_tiles and striped_tail and ring_pairs in (2, 3)
+        assert not (expand_compact or share_startup)
     if ring_pairs:
         assert ring_pairs in (2, 3) and shared_tiles and striped_tail and early_stream
         assert split_kv and not (share_startup or detach_at or pipeline_ready or expand_compact)
@@ -485,7 +489,11 @@ def bind(
                 )
             )
         target = shared if index == 9 else staging if index in (0, 1, 20) else cores
-        if index in (39, 40) and (striped_tail or shared_tiles):
+        if dual_ring and index in (49, 50, 51, 52):
+            target = loader_cores
+        elif dual_ring and index in (39, 40):
+            target = stripe_cores
+        elif index in (39, 40) and (striped_tail or shared_tiles):
             target = loader_cores if shared_tiles else stripe_cores
             if striped_tail and shared_tiles:
                 target = target.merge(stripe_cores)
@@ -664,6 +672,11 @@ def bind(
         assert shared_tiles and striped_tail and early_stream and blend_and_screen
         assert split_index and split_kv and not (paired or share_startup)
         cache_options.append(("PAIR_STREAM", "1"))
+    if dual_ring:
+        # Two complete groups in each of the two input and output
+        # queues. The seven unicast sources still use CB39 and CB40.
+        cache_options.append(("DUAL_RING", "1"))
+        cbs.extend(cb(i, 16 * ring_pairs) for i in (49, 50, 51, 52))
     if flow_ring:
         assert ring_pairs in (2, 3) and shared_tiles and striped_tail
         cache_options.append(("FLOW_RING", "1"))
@@ -984,7 +997,11 @@ def bind(
                     lane = group[0][0] % 2 if ring_pairs else 0
                     nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
                     feeder = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=nocs[1 - lane])
-                    kernels.append(kernel("shared_fetch.cpp", loader_rt, feeder, active_loaders))
+                    if dual_ring:
+                        odd = (("RING_SECOND", "1"),)
+                        kernels.append(kernel("multicast.cpp", loader_rt, feeder, active_loaders, extra=odd))
+                    else:
+                        kernels.append(kernel("shared_fetch.cpp", loader_rt, feeder, active_loaders))
                     kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, active_loaders))
                     config = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=nocs[lane])
                 elif multicast_tiles:

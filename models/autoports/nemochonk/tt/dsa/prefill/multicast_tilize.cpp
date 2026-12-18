@@ -6,12 +6,33 @@
 
 void kernel_main() {
     using namespace pf;
+#if defined(DUAL_RING) && !defined(STRIPED_PAGES)
+    compute_kernel_hw_startup(EVEN_RM, EVEN_TILES);
+#else
     compute_kernel_hw_startup(SOURCE_RM, SOURCE_TILES);
+#endif
     uint32_t count = 0;
     UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     if (count) {
+#if defined(DUAL_RING) && !defined(STRIPED_PAGES)
+        // All four circular buffers use full BF16 tiles. Both inputs
+        // have the same 32 x 128 layout and use the same tilizer.
+        tilize_init(EVEN_RM, 4, EVEN_TILES);
+        for (uint32_t i = 0; i < count; ++i) {
+            const bool odd = (i / RING_PAIRS) % 2;
+            const auto src = odd ? ODD_RM : EVEN_RM;
+            const auto dst = odd ? ODD_TILES : EVEN_TILES;
+            cb_wait_front(src, 8);
+            cb_reserve_back(dst, 8);
+            tilize_block(src, 4, dst, 0, 0);
+            tilize_block(src, 4, dst, 4, 4);
+            cb_push_back(dst, 8);
+            cb_pop_front(src, 8);
+        }
+        tilize_uninit(EVEN_RM, EVEN_TILES);
+#else
         tilize_init(SOURCE_RM, 4, SOURCE_TILES);
         for (uint32_t i = 0; i < count; ++i) {
 #ifdef STRIPED_PAGES
@@ -31,5 +52,6 @@ void kernel_main() {
 #endif
         }
         tilize_uninit(SOURCE_RM, SOURCE_TILES);
+#endif
     }
 }

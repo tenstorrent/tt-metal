@@ -109,6 +109,7 @@ def check(mesh, ckpt, args):
             pair.stage.defer_tail = 0
             pair.stage.pair_stream = False
             pair.stage.flow_ring = False
+            pair.stage.dual_ring = False
             pair.stage.window_stream = False
             pair.stage.pilot_bins = False
             pair.stage.balance_tail = False

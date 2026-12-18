@@ -830,3 +830,80 @@ and retain the same masks, pilot bins and handoff flags on both sides.
 The scan profile reports the extra keys before each threshold per
 mover. Device validation pending. Estimated 0.32–0.55 h plus 0.08 h
 replay. Host work took approximately 0.19 h.
+
+## Alternating multicast groups across both NoCs
+
+The P811008 control results in µs per query showed where the scan
+stalled. Each comparison includes all eight captured layers.
+
+| Replay | KV and variant | Index | Scan | Private | Shared | Host |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1797622523 | Compact shared tiles | 17.697 | 16.012 | 3.616 | 12.353 | 24.228 |
+| 1797626496 | Compact ring | 15.242 | 13.562 | 3.593 | 9.731 | 21.898 |
+| 1797627840 | Expanded balanced stripe | 15.291 | 13.603 | 2.385 | 11.083 | 20.625 |
+| 1797628768 | Compact ring, bins and handoff | 13.486 | 11.404 | 2.412 | 8.982 | 20.124 |
+| 1797628830 | Expanded ring with bins | 14.119 | 12.398 | 2.404 | 9.953 | 20.057 |
+
+In 1797628768, shard four finished last for seven layers and shard
+two for one. The multicast loader for shard four spent 5.194 µs on
+payload transfers, 2.264 on notifications and 1.097 on credits.
+A single copy of 3968 pages of 8192 bytes needs at least 1.47 µs per
+query on one 43.2 GB/s port, 0.735 with perfect use of both ports.
+The matmul floor remains 1.47 µs on each reader. A CPU event model
+using the eight capture sets and observed payload costs estimated
+7.68 µs of ordinary scan service, versus 8.18 estimated from counters
+on shard four. Varying page service between 760 and 900 cycles,
+adding 1600 to 3200 cycles per group on each producer and inflating
+payload latency by 10–30% for contention predicted a 0.29–0.84 µs
+improvement over the modeled flow, paired and windowed control. The
+last stripe limits this gain if its selection still dominates. With
+a benefit proportional to context beyond 262144, each 1 µs saved at
+811008 is about 5.08 s over eight layers and a million-token prompt.
+The dual sender alone would then be worth 1.5–4.3 s.
+
+With `--dual-ring`, the BRISC and NCRISC on each of the five ordinary
+loaders both fetch and multicast. Even groups use the old sender's
+NoC, odd groups the opposite. Each gets private 2-group input and
+output queues, CB49–52. The same TRISC tilizes every pair in logical
+order. A mover primes its first input before waiting for registration,
+then issues up to one more asynchronous read. Its current output proves
+the corresponding input reached the tilizer, so the following input
+can be published and one further group reserved while transmitting.
+No queue holds more than two groups. This saves 96 KiB per multicast
+loader with three pairs per group and 192 KiB with two. The reader,
+striped loader and communication allocations are unchanged.
+
+* The original metadata semaphore gates the odd loader. The BRISC
+  sends exactly one count to each compute thread, including on empty
+  windows. A lane with no payload does no registration or transmission.
+* Both movers wait for all 16 readers to register before writing TEMP.
+  Every group uses the existing slot and credit target based on its
+  global sequence number. A reuse needs 16 acknowledgements of the
+  previous generation, whose payload was earlier in logical order.
+  Since the tilizer receives both first groups before either sender
+  can need credits, a stalled sender cannot prevent an earlier group
+  from being produced. Readers still retire groups in order.
+* A sender drains each payload before announcing it. Reader semaphore
+  11 has only the even writer and 10 only the odd writer. The odd
+  source word uses loader semaphore 4, disjoint from metadata and
+  credits. Each source drains the notification before reusing its
+  word and drains the last one explicitly. Both active senders wait
+  for all readers to restore the table. The scan profile reports the
+  busier sender and the total number of groups.
+
+CPU mocks exercised the actual tilizer and both loader bodies with
+undefined-behavior sanitization. Of 3360 schedules, 1675 were idle and
+143 used only the even sender. The tests verified 45815328 page
+deliveries, 26960 page-table restores and 9504592 credits including
+registrations. The 1280 descriptor pairs checked core roles, route
+arguments, placement, memory and the normalized key capture flag. Estimated 0.35 h engineering and 0.06 h
+for replay. CPU design, implementation, testing and integration took
+about 0.23 h.
+
+For compact replay, add `--ring-pairs 3 --pilot-bins --handoff-tail
+--flow-ring --pair-stream --window-stream` to the combined arguments
+above. For the expanded BF16 version, replace `--compressed
+--fast-compact --kv-pairs` with `--expand-replay`. Keep the same
+flags on a second run and add `--dual-ring`. Other cutoff options can
+be held fixed in both runs. Require exact output, ID and cache checks.
+Hardware validation of the dual sender schedule is pending.

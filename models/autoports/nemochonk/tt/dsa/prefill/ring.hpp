@@ -30,6 +30,15 @@ static_assert(ARRIVED - DEPTH > METADATA_READY);
 // shard has 224 pages of slack and uses separate credits.
 static_assert((DEPTH - 1) * (KEYS / 32) + 1 >= 11 + 2);
 #endif
+constexpr uint32_t arrival([[maybe_unused]] uint32_t group) {
+#ifdef DUAL_RING
+    // Slots 8..12 on each reader are private to the scan. Its
+    // acknowledgement counters live on the separate loader core.
+    return ARRIVED - (group & 1u);
+#else
+    return ARRIVED;
+#endif
+}
 constexpr uint32_t ack(uint32_t group) { return ARRIVED - DEPTH + group % DEPTH; }
 
 #ifdef SCAN_EVENTS
@@ -148,7 +157,8 @@ inline void issue_group(uint32_t delta, uint32_t total, bool striped) {
     const auto n = page_count(page, total);
     if (!striped) {
         cb_reserve_back(RING_INPUT, 4 * n);
-        noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), page / PAGES + 1);
+        const auto group = page / PAGES;
+        noc_semaphore_wait_min(words(get_semaphore(arrival(group))), group + 1);
         cb_push_back(RING_INPUT, 4 * n);
         return;
     }
@@ -197,6 +207,11 @@ inline void restore(uint32_t loader, uint32_t pt, uint32_t needed, Credit credit
     const auto start = now();
     const auto buffer = get_read_ptr(INFO) + PROFILE_OFFSET;
     noc_async_read(remote(buffer), buffer, 32);
+#ifdef DUAL_RING
+    // Keep the four ordinary profile records live at 1536..1791.
+    const auto odd = get_read_ptr(INFO) + SCAN_EVENTS + 256;
+    noc_async_read(remote(odd), odd, 32);
+#endif
 #endif
     noc_async_read(remote(pt), pt, needed < TABLE_BYTES ? needed : TABLE_BYTES);
     noc_async_read_barrier();
@@ -204,6 +219,21 @@ inline void restore(uint32_t loader, uint32_t pt, uint32_t needed, Credit credit
     credit(REGISTER);
 #ifdef SCAN_EVENTS
     words(buffer)[5] = now() - start;
+#ifdef DUAL_RING
+    if (words(buffer)[0] > 1) {
+        // Report the busier sender, since the two lanes overlap.
+        uint32_t a = 0, b = 0;
+        for (uint32_t j = 1; j <= 4; ++j) {
+            a += words(buffer)[j];
+            b += words(odd)[j];
+        }
+        if (b > a) {
+            for (uint32_t j = 1; j <= 4; ++j) {
+                words(buffer)[j] = words(odd)[j];
+            }
+        }
+    }
+#endif
 #endif
 }
 }  // namespace pf::ring

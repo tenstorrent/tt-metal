@@ -2,6 +2,9 @@
 #include "io.hpp"
 #ifdef RING_PAIRS
 #include "ring.hpp"
+#ifdef DUAL_RING
+#include "dual_ring.hpp"
+#endif
 #endif
 #ifdef MULTICAST_TILES
 #include "ckernel.h"
@@ -16,7 +19,11 @@ void kernel_main() {
     constexpr uint32_t block = get_compile_time_arg_val(5);
     const auto stream = get_arg_val<uint32_t>(0);
     const auto shard = stream % SHARDS;
+#ifdef RING_SECOND
+    constexpr bool other = true;
+#else
     const bool other = stream >= SHARDS;
+#endif
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(1), POS_BYTES);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(2), TABLE_BYTES);
 #ifndef SHARED_TILES
@@ -78,7 +85,7 @@ void kernel_main() {
     const auto start = words(meta)[0] + offset;
     const auto stream_keys = shared_stream(start, valid_rows(meta), shard);
     const auto count_pairs = stream_keys.size() / 64;
-#ifdef MULTICAST_TILES
+#if defined(MULTICAST_TILES) && !defined(RING_SECOND)
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, count_pairs);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_pairs);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_pairs);
@@ -88,8 +95,18 @@ void kernel_main() {
         return;
     }
 #ifdef RING_PAIRS
+#ifdef DUAL_RING
+    const auto source = TensorAccessor(ia, get_arg_val<uint32_t>(3), 256);
+#ifdef RING_SECOND
+    constexpr bool odd = true;
+#else
+    constexpr bool odd = false;
+#endif
+    ring::alternate<odd>(count_pairs, shard, stream_keys, source, pt, send);
+#else
     noc_semaphore_wait(words(get_semaphore(REGISTER)), READERS);
     ring::publish(count_pairs, send);
+#endif
 #else
     const auto target = get_write_ptr(SUMS);
 #ifndef MULTICAST_TILES
