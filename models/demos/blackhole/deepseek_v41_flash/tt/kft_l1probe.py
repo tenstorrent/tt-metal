@@ -51,7 +51,14 @@ def _alloc_view(md):
             "1",
         ):  # (FreeListOpt::get_memory_block_table writes yes / no)
             lo = a if lo is None else min(lo, a)
+    try:  # the allocator base (worker-L1 unreserved base): block addresses below it are base-relative
+        abase = int(ttnn.get_allocator_base_address(md, ttnn.BufferType.L1))
+    except Exception:  # noqa: BLE001
+        abase = None
+    lo_abs = None if lo is None or abase is None else (lo if lo >= abase else abase + lo)
     return dict(
+        allocator_base=abase,
+        lowest_alloc_abs=lo_abs,
         base=base,
         lowest_alloc=lo,
         largest_free=int(mv.largest_contiguous_bytes_free_per_bank),
