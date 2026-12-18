@@ -37,7 +37,7 @@ def matrices(ckpt, root, visit):
     yield "W2", y, w2
 
 
-def projection(tensors, groups):
+def projection(tensors, groups, mask_low):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -57,7 +57,12 @@ def projection(tensors, groups):
                 [(c, [*addresses, i]) for i, c in enumerate(coords)],
             ),
             kernel(
-                "../moe/dot_compute.cpp", cores, [], cfg, [(c, [groups]) for c in coords], [("INK_MOE_PLANES", "8")]
+                "../moe/dot_compute.cpp",
+                cores,
+                [],
+                cfg,
+                [(c, [groups]) for c in coords],
+                [("INK_MOE_PLANES", "8")] + ([("INK_MOE_MASK_LOW", "1")] if mask_low else []),
             ),
         ],
         cbs=[
@@ -84,7 +89,7 @@ def describe(y, ref):
     return "/".join(f"{v:.5g}" for v in errors(y, ref))
 
 
-def check(mesh, x, w, groups):
+def check(mesh, x, w, groups, mask_low):
     import ttnn
 
     from ..platform_probe import traced_us
@@ -108,7 +113,7 @@ def check(mesh, x, w, groups):
     tiles = torch.cat([column_tiles(rank) for rank in w])
     tensors = [upload(mesh, packed, shard=True), upload(mesh, tiles, shard=True), out]
     for count in groups:
-        desc = projection(tensors, count)
+        desc = projection(tensors, count, mask_low)
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
         values = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         result = values.transpose(1, 2).reshape(4, 32, 2304)
@@ -147,6 +152,7 @@ def main():
         choices=(1, 2, 3, 4, 6, 8, 9, 12, 18, 24, 36, 72),
         default=[1, 2, 3, 4, 8, 12, 24, 72],
     )
+    ap.add_argument("--mask-low", action="store_true")
     args = ap.parse_args()
     torch.set_num_threads(2)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -161,7 +167,7 @@ def main():
         for visit in args.visits:
             for name, x, w in matrices(ckpt, golden, visit):
                 print("visit", visit, "matrix", name, flush=True)
-                check(mesh, x, w, args.groups)
+                check(mesh, x, w, args.groups, args.mask_low)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

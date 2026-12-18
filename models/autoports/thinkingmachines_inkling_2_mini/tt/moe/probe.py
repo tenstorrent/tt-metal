@@ -69,6 +69,7 @@ def program(
     fine_a=False,
     route_sum=False,
     expert_sum=0,
+    mask_low=False,
 ):
     import ttnn
 
@@ -103,6 +104,10 @@ def program(
         if tuple(weights[0].shape) != (32, 2304, 32):
             raise ValueError("Router sums require eight route planes")
         flags.append(("INK_ROUTE_SUM", "1"))
+    if mask_low:
+        if planes != 8:
+            raise ValueError("Masking low terms requires eight projection planes")
+        flags.append(("INK_MOE_MASK_LOW", "1"))
     if expert_sum:
         if planes != 8 or expert_sum not in (1, 2, 3):
             raise ValueError("Expert sums require eight projection planes and mode 1, 2 or 3")

@@ -34,6 +34,7 @@ def decode(
     fine_a=False,
     route_sum=False,
     expert_sum=0,
+    mask_low=False,
 ):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
@@ -62,6 +63,7 @@ def decode(
                 fine_a=fine_a,
                 route_sum=route_sum,
                 expert_sum=expert_sum,
+                mask_low=mask_low,
             ),
         )
         data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
@@ -206,6 +208,7 @@ def check(
     fine_a=False,
     route_sum=False,
     expert_sum=0,
+    mask_low=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -230,7 +233,7 @@ def check(
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
         expected, reference = decode(
-            mesh, weights, hi, lo, mode, precise_situ, precise_norm, planes, fine_a, route_sum, expert_sum
+            mesh, weights, hi, lo, mode, precise_situ, precise_norm, planes, fine_a, route_sum, expert_sum, mask_low
         )
         assert torch.equal(reference, reference[0].expand_as(reference))
         variants = [configured]
@@ -296,6 +299,7 @@ def check(
                             fine_a=fine_a,
                             route_sum=route_sum,
                             expert_sum=expert_sum,
+                            mask_low=mask_low,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -333,6 +337,7 @@ def check(
                     fine_a=fine_a,
                     route_sum=route_sum,
                     expert_sum=expert_sum,
+                    mask_low=mask_low,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -394,6 +399,7 @@ def main():
     ap.add_argument("--route-planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--fine-a", action="store_true")
     ap.add_argument("--route-sum", action="store_true")
+    ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--expert-sum", type=int, choices=(0, 1, 2, 3), default=0)
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
@@ -442,6 +448,7 @@ def main():
                 args.fine_a,
                 args.route_sum,
                 args.expert_sum,
+                args.mask_low,
             )
     finally:
         ttnn.close_mesh_device(mesh)

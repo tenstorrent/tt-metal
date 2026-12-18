@@ -93,6 +93,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:07 | First dot measurement | 0.02 | 0.002 | b7f509c53d stopped before launch. Switched the probe to the required eight replays per trace. |
 | 23:14 | Narrow short sums with corrected router | 0.05 | 0.006 | 55e2fca951 matched both ungrouped variants. The first short-sum result failed the accuracy assertion. |
 | 23:15 | Separate the lifetime of partial dots from the sums | 0.14 | 0.05 | Native builds with temporary CB4 and ordered W2 retention passed. Awaiting board confirmation. |
+| 23:25 | FP64 dot comparison | 0.025 | 0.004 | 546afce891 passed 80 cases. W2 by expert reduced mean arithmetic error from 2.82 to 0.61 ppm. |
+| 23:27 | Mask the BF16 residual term | 0.10 | 0.045 | Narrow and team builds compiled without vector spills. Host checked 5000 ring slots including packed W2 tails. |
 
 ### Device results on 8f3296e606b
 
@@ -572,3 +574,25 @@ The initial short-sum control resumed matrix accumulation in destinations that h
 The replacement releases the destination before issuing any further matmul after a sum. Mode 1 sums two W13 halves, plus the contribution from each individual W2 expert. Mode 2 sums four W13 quarters, plus each W2 contribution. Mode 3 keeps the four W13 quarters and the original ungrouped W2 dot. The latter separates the W13 and W2 effects. All preserve the original worker partition and activation transport.
 
 Mode 1 keeps the gate and up halves in four FP32 tiles until both are complete. Mode 2 and 3 use CB4 to retain one gate sum in decode or the two first-half projections in paired prefill. Configure buffers(gate_scratch=True) for those decode tests to alias independent CB4 counters over retired CB43. Prefill reserves 8 KiB on each worker. Both modes add six FP32 SFPU adds for the gate/up pair, or 0.14 µs at a minimum of 32 lane groups per tile. Ordered W2 uses an additional add per expert plus seven FP32 pack/reload pairs per full decoder wave, or 56 KiB of extra L1 traffic.
+
+### Measured projection gain and orthogonal residual
+
+Job 546afce891 passed all 80 projections and padding checks. The table reports means across visits 0, 5, 18, 23 and 47 in ppm. Compare device sums with FP64 on exactly the same split BF16 inputs. The last column compares to FP64 on the original FP32 input. High and low products were returned separately and combined once on the host.
+
+| Projection | Groups | High error | Low error | Both terms | Gain error | Orthogonal | Original input |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| W13 | 1 | 0.473 | 284 | 0.627 | −0.047 | 0.624 | 2.211 |
+| W13 | 2 | 0.199 | 284 | 0.454 | +0.016 | 0.454 | 2.167 |
+| W13 | 4 | 0.105 | 284 | 0.421 | +0.025 | 0.420 | 2.160 |
+| W13 | 8 | 0.077 | 284 | 0.414 | +0.018 | 0.414 | 2.159 |
+| W2 | 1 | 2.758 | 332 | 2.823 | +0.077 | 2.822 | 3.731 |
+| W2 | 2 | 0.951 | 332 | 1.104 | +0.059 | 1.102 | 2.573 |
+| W2 | 4 | 0.601 | 332 | 0.817 | +0.043 | 0.815 | 2.457 |
+| W2 | 8 | 0.242 | 332 | 0.611 | +0.034 | 0.610 | 2.397 |
+| W2 | 24 | 0.127 | 332 | 0.564 | +0.015 | 0.564 | 2.385 |
+
+Directional error dominates. Separating W2 by expert gives the largest improvement. For the actual first W2 row, the mean error on the split inputs fell from 3.04 to 0.62 ppm. Since the low contribution is very small, its 284–332 ppm local error accounts for about 0.4–0.55 ppm of total output error.
+
+### Additional low-term mask control
+
+INK_MOE_MASK_LOW is available under INK_MOE_PLANES=8. Use --mask-low with the dot, narrow or team diagnostic and mask_low=True for the wide launcher. In each lower BF16 face, lane k goes into pass k mod 8. For FINE_A, put the last tiny term in the pass four places away. This keeps the same number of matrix products and permits only one middle and one tiny contribution per contraction group. The minimum mask write service on paired prefill rises from 2.29 to 4.08 ms for 10746 masks per worker. The corresponding full decode wave rises from 1.99 MB to 3.54 MB of writes per worker before reconstructing FINE_A.

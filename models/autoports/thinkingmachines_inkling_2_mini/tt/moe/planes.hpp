@@ -73,9 +73,11 @@ __attribute__((noinline)) void residual_terms(const uint32_t* __restrict__ src, 
 }
 #endif
 // One selected BF16 per group of eight K values prevents the
-// within-group rounding of nonzero products. Low activations occupy
-// faces 2 and 3, so carry all of them on the first pass only.
-// Each uint32 lane holds an even and the following odd K column.
+// within-group rounding of nonzero products. Each uint32 lane holds
+// an even and the following odd K column.
+#ifdef INK_MOE_MASK_LOW
+template <bool Fine = false>
+#endif
 __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
     const bool single = single_mask();
     constexpr unsigned vl = 8;
@@ -101,6 +103,33 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
         write(6, m6);
         write(7, m7);
     }
+#ifdef INK_MOE_MASK_LOW
+    // Mask the lower BF16 term as well. For packed activation tails,
+    // split the reconstructed middle and tiny terms across disjoint
+    // passes of each K lane. Read both words before reusing the slots.
+    for (unsigned i = 256; i < 512; i += single ? 128 : vl) {
+        auto middle = __riscv_vle32_v_u32m2((Fine ? dst : src) + i, vl);
+        auto tiny = zeros;
+        if constexpr (Fine) {
+            tiny = __riscv_vle32_v_u32m2(dst + i + 512, vl);
+        }
+        auto write = [&](unsigned p, vuint32m2_t primary, vuint32m2_t other) {
+            auto y = __riscv_vand_vv_u32m2(middle, primary, vl);
+            if constexpr (Fine) {
+                y = __riscv_vor_vv_u32m2(y, __riscv_vand_vv_u32m2(tiny, other, vl), vl);
+            }
+            __riscv_vse32_v_u32m2(dst + i + p * 512, y, vl);
+        };
+        write(0, m0, m4);
+        write(1, m1, m5);
+        write(2, m2, m6);
+        write(3, m3, m7);
+        write(4, m4, m0);
+        write(5, m5, m1);
+        write(6, m6, m2);
+        write(7, m7, m3);
+    }
+#else
     constexpr unsigned wide = 16;
     [[maybe_unused]] const auto clear = __riscv_vmv_v_x_u32m4(0, wide);
     for (unsigned i = 256; i < 512; i += single ? 128 : wide) {
@@ -115,6 +144,7 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
         __riscv_vse32_v_u32m4(dst + i + 512, clear, wide);
 #endif
     }
+#endif
 }
 #endif
 
@@ -248,12 +278,22 @@ inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
 #endif
     split.reserve_back(8);
 #ifdef TRISC_PACK
+#if defined(INK_MOE_MASK_LOW) && defined(INK_MOE_FINE_A)
+    const auto* src = reinterpret_cast<const uint32_t*>(addr);
+    auto* staging = reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4);
+    constexpr bool fine = (X == 47 || X == 56);
+    if constexpr (fine) {
+        residual_terms(src, staging);
+    }
+    masked_input<fine>(src, staging);
+#else
     masked_input(reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
 #ifdef INK_MOE_FINE_A
     if constexpr (X == 47 || X == 56) {
         residual_terms(
             reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
     }
+#endif
 #endif
 #endif
     split.push_back(8);

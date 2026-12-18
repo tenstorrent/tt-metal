@@ -63,6 +63,7 @@ def program(
     fine_a=False,
     route_sum=False,
     expert_sum=0,
+    mask_low=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -121,6 +122,10 @@ def program(
         if tuple(weights[0].shape) != (32, 2304, 32) or router_pair:
             raise ValueError("Four router partials require eight planes with one input slab")
         flags.append(("INK_ROUTE_SUM", "1"))
+    if mask_low:
+        if planes != 8:
+            raise ValueError("Masking low terms requires eight projection planes")
+        flags.append(("INK_MOE_MASK_LOW", "1"))
     if expert_sum:
         if planes != 8 or expert_sum not in (1, 2, 3):
             raise ValueError("Expert sums require eight projection planes and mode 1, 2 or 3")
@@ -335,6 +340,7 @@ def launch(
     fine_a=False,
     route_sum=False,
     expert_sum=0,
+    mask_low=False,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -386,6 +392,7 @@ def launch(
         fine_a=fine_a,
         route_sum=route_sum,
         expert_sum=expert_sum,
+        mask_low=mask_low,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,
