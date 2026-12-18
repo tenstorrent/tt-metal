@@ -323,7 +323,7 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #define QSA_TAILLATE 1
 #endif
 #ifndef QSA_LDMSEL
-#define QSA_LDMSEL 1
+#define QSA_LDMSEL 0
 #endif
 #ifndef QSA_GSEL_HIST
 #define QSA_GSEL_HIST 0
@@ -1171,8 +1171,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         // more than max(RS, G / RS) sparse lists per round.
         // QSA_LDM: the selection's random-access arrays (radix histograms, small candidate lists, the gather-select
         // and local-select quickselect arrays) live in BRISC local data memory (4 KB of .bss), not in L1
-        // 1024 + 128 words: the BRISC local memory left for kernel data is 0x12a0 bytes
-        static uint32_t lbuf[QSA_LDM ? 1024 + 128 : 1];  // + 128: qsa_select_ldm bins
+        // BRISC local memory: kernel data and stack share 0x12a0 bytes past the firmware's (the linker guarantees only
+        // 256 B of stack). lbuf of 1024 + 128 words (QSA_LDMSEL bins) left 80 B over that, and the attention BRISC's
+        // stack ran into lbuf: r64/r65 hung (group members never saw the gather-select result). QSA_LDMSEL is off
+        // until its bins fit in 1024 words.
+        static uint32_t lbuf[QSA_LDM ? 1024 + (QSA_LDMSEL ? 128 : 0) : 1];  // + 128: qsa_select_ldm bins
         const uint32_t hist = DMA("hist"), msg = hist + 2048, rmsg = hist + 4096, msg2 = hist + 5120;
         uint32_t* const lb = QSA_LDM ? lbuf : reinterpret_cast<uint32_t*>(hist);  // hist area: 8 KB, same layout
         const uint32_t acc = reinterpret_cast<uint32_t>(lb + 256);
