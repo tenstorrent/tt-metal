@@ -189,7 +189,7 @@ def test_wan_dbcache_ab(
 
     config = WanPipelineConfig.default(
         mesh_shape=mesh_device.shape,
-        pipeline_config=pipeline_config,
+        **pipeline_config,
         checkpoint_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         height=height,
         width=width,

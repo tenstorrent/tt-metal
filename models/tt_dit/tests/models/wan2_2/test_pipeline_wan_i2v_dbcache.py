@@ -186,7 +186,7 @@ LINEAR = ttnn.Topology.Linear
         [
             (2, 4),
             WanPipelineI2V.get_device_params((2, 4), **REQ_EXACT),
-            WanPipelineI2V.get_pipeline_config((2, 4), sp_axis=0, tp_axis=1, num_links=1, is_fsdp=True),
+            WanPipelineI2V.get_pipeline_config((2, 4), sp=(2, 0), tp=(4, 1), num_links=1, is_fsdp=True),
             False,
         ],
     ],
@@ -228,19 +228,21 @@ def test_wan_i2v_dbcache_ab(
 
     config = WanPipelineConfig.default(
         mesh_shape=mesh_device.shape,
-        pipeline_config=pipeline_config,
         checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
         model_type="i2v",
         height=height,
         width=width,
         num_frames=num_frames,
-        # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
-        # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
-        **(
-            {"vae_t_chunk_size": int(vae_chunk_env)}
-            if (vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"))
-            else {}
-        ),
+        **{
+            **pipeline_config,
+            # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
+            # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
+            **(
+                {"vae_t_chunk_size": int(vae_chunk_env)}
+                if (vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"))
+                else {}
+            ),
+        },
     )
     skip_if_unsupported_num_links(mesh_device, config.num_links)
     mem_probe = os.environ.get("WAN_DBCACHE_MEM_PROBE") == "1"

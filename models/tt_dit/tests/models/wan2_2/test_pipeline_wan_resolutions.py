@@ -109,7 +109,7 @@ def test_wan_resolutions(
     pipeline_class = WanPipelineI2V if i2v else WanPipeline
     config = WanPipelineConfig.default(
         mesh_shape=mesh_device.shape,
-        pipeline_config=pipeline_config,
+        **pipeline_config,
         model_type=model,
         checkpoint_name=f"Wan-AI/Wan2.2-{model.upper()}-A14B-Diffusers",
         num_frames=num_frames,

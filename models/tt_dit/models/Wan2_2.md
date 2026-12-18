@@ -106,7 +106,7 @@ The DiT model can be parallelized on 2 main axes:
 1. `sp` (sequence parallel) - the input sequence is fractured across a mesh axis. Self-attention is implemented with ring attention, overlapping KV all-gather with computation.
 2. `tp` (tensor parallel) - weights are fractured across a mesh axis. CCLs such as AllGather and ReduceScatter are used to gather and scatter activations.
 
-A parallel config is defined by the mesh shape and the axis assignments for `sp` and `tp`. For example, on a 2x4 mesh with `sp_axis=0, tp_axis=1`, we get `sp` parallelism with factor 2 on axis 0 and `tp` factor 4 on axis 1. On a 4x8 mesh with `sp_axis=1, tp_axis=0`, we get `sp` factor 8 on axis 1 and `tp` factor 4 on axis 0.
+A parallel config gives `sp` and `tp` each as `(factor, mesh axis)`. For example, on a 2x4 mesh `sp=(2, 0), tp=(4, 1)` is `sp` parallelism with factor 2 on axis 0 and `tp` factor 4 on axis 1. On a 4x8 mesh `sp=(8, 1), tp=(4, 0)` is `sp` factor 8 on axis 1 and `tp` factor 4 on axis 0.
 
 The text encoder (UMT5) is parallelized with tensor parallelism. The VAE is parallelized with height/width spatial parallelism across the mesh.
 

@@ -26,7 +26,7 @@ from models.tt_dit.pipelines.pipeline_api import (
     PipelineAPIMixin,
     base_device_params,
     finish_device_params,
-    lookup_preset,
+    lookup_pipeline_config,
 )
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner, WanDBCacheConfig
 from models.tt_dit.pipelines.wan.policy import served_resolutions
@@ -55,68 +55,25 @@ _DEFAULT_CHECKPOINT = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 # share traces and buffers.
 _SPATIAL_BUCKETS_PER_FRAME = (1560, 3600)
 
+# Differences from BASE_PIPELINE_CONFIG_WH / _BH.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (2, 4): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "num_links": 1,
-        "dynamic_load": True,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": True,
-    },
-    (4, 8): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 4,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Ring,
-        "is_fsdp": True,
-    },
+    (2, 4): {"dynamic_load": True, "is_fsdp": True},
+    (4, 8): {"topology": ttnn.Topology.Ring, "dynamic_load": False, "is_fsdp": True},
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (1, 4): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "num_links": 2,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": True,
-    },
-    (2, 2): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "num_links": 2,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": True,
-        "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
-    },
-    (2, 4): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 2,
-        "dynamic_load": True,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": False,
-        "vae_t_chunk_size": 7,
-    },
+    (1, 4): {"dynamic_load": False, "is_fsdp": True},
+    (2, 2): {"dynamic_load": False, "is_fsdp": True, "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME},
+    (2, 4): {"sp": (4, 1), "tp": (2, 0), "dynamic_load": True, "is_fsdp": False, "vae_t_chunk_size": 7},
     (4, 8): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 2,
-        "dynamic_load": False,
         "topology": ttnn.Topology.Ring,
+        "dynamic_load": False,
         "is_fsdp": False,
         "vae_t_chunk_size": None,  # full-T
         "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
     },
     (4, 32): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 2,
         "dynamic_load": False,
-        "topology": ttnn.Topology.Ring,
         "is_fsdp": False,
         "vae_t_chunk_size": None,
         "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
@@ -124,12 +81,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
     },
 }
 
-
-# The pipeline settings a preset may set, which `get_pipeline_config` accepts as overrides. A preset may also carry
-# "device_params", the per-shape values `get_device_params` adds.
-_PRESET_KEYS = frozenset(key for preset in (*_PRESETS_WH.values(), *_PRESETS_BH.values()) for key in preset) - {
-    "device_params"
-}
 # `get_pipeline_config(quant=...)`.
 _QUANT_MODES = {"bf8_lofi": QuantConfig.all_bf8_lofi}
 
@@ -176,24 +127,22 @@ class WanPipelineConfig:
         cls,
         *,
         mesh_shape: ttnn.MeshShape,
-        pipeline_config: dict | None = None,
-        topology: ttnn.Topology | None = None,
-        num_links: int | None = None,
-        dit_parallel_config: DiTParallelConfig | None = None,
-        encoder_parallel_config: EncoderParallelConfig | None = None,
-        vae_parallel_config: VaeHWParallelConfig | None = None,
+        sp: tuple[int, int],
+        tp: tuple[int, int],
+        num_links: int,
+        topology: ttnn.Topology,
+        dynamic_load: bool,
+        is_fsdp: bool,
         boundary_ratio: float | None = None,
         expand_timesteps: bool = False,
-        dynamic_load: bool | None = None,
-        is_fsdp: bool | None = None,
         model_type: str = "t2v",
         vae_dtype: ttnn.DataType = ttnn.bfloat16,
-        vae_t_chunk_size: object = _UNSET,
-        sdpa_t_fracture_w_only: bool | None = None,
+        vae_t_chunk_size: int | None = 1,
+        sdpa_t_fracture_w_only: bool = False,
         height: int | None = None,
         width: int | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
-        spatial_buckets_per_frame: Sequence[int] | None = None,
+        spatial_buckets_per_frame: Sequence[int] = (),
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
@@ -201,17 +150,12 @@ class WanPipelineConfig:
         cache_config: WanDBCacheConfig | DBCacheConfig | None = _UNSET,
         quant_config: QuantConfig | None = None,
     ) -> WanPipelineConfig:
-        """The preset for ``mesh_shape``, or ``pipeline_config`` (`WanPipeline.get_pipeline_config`) in its place.
+        """The config from the settings `WanPipeline.get_pipeline_config` gives for ``mesh_shape``.
 
         ``height`` and ``width`` configure that single size, and ``resolutions`` a list of
         (width, height); otherwise the sizes `policy.served_resolutions` gives for the mesh apply.
-        The spatial buckets default to the preset's when those sizes apply, and to none otherwise.
+        ``spatial_buckets_per_frame`` are those of the served sizes, so other sizes run without buckets.
         """
-        if pipeline_config is not None:
-            preset = pipeline_config
-        else:
-            preset = (_PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH).get(tuple(mesh_shape), {})
-
         if (height is None) != (width is None):
             msg = "pass both height and width, or neither"
             raise ValueError(msg)
@@ -222,9 +166,7 @@ class WanPipelineConfig:
             resolutions = ((width, height),)
         if resolutions is None:
             resolutions = served_resolutions(mesh_shape)
-            if spatial_buckets_per_frame is None:
-                spatial_buckets_per_frame = preset.get("spatial_buckets_per_frame", ())
-        if spatial_buckets_per_frame is None:
+        else:
             spatial_buckets_per_frame = ()
         if not resolutions:
             msg = "resolutions must not be empty"
@@ -242,43 +184,20 @@ class WanPipelineConfig:
             # The checkpoints' own, from their model_index.json.
             boundary_ratio = 0.9 if model_type == "i2v" else 0.875
 
-        if dit_parallel_config is None or vae_parallel_config is None or encoder_parallel_config is None:
-            sp_axis = preset["sp_axis"]
-            tp_axis = preset["tp_axis"]
-            h_factor = tuple(mesh_shape)[tp_axis]
-            w_factor = tuple(mesh_shape)[sp_axis]
-            if dit_parallel_config is None:
-                dit_parallel_config = DiTParallelConfig.from_tuples(
-                    cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis)
-                )
-            if vae_parallel_config is None:
-                vae_parallel_config = VaeHWParallelConfig.from_tuples(
-                    height=(h_factor, tp_axis), width=(w_factor, sp_axis)
-                )
-            if encoder_parallel_config is None:
-                encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-        if vae_t_chunk_size is _UNSET:
-            vae_t_chunk_size = preset.get("vae_t_chunk_size", 1)
-
         return cls(
-            topology=topology if topology is not None else preset["topology"],
-            num_links=num_links if num_links is not None else preset["num_links"],
-            dit_parallel_config=dit_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            vae_parallel_config=vae_parallel_config,
+            topology=topology,
+            num_links=num_links,
+            dit_parallel_config=DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp),
+            encoder_parallel_config=EncoderParallelConfig.from_tuple(tp),
+            vae_parallel_config=VaeHWParallelConfig.from_tuples(height=tp, width=sp),
             boundary_ratio=boundary_ratio,
             expand_timesteps=expand_timesteps,
-            dynamic_load=dynamic_load if dynamic_load is not None else preset["dynamic_load"],
-            is_fsdp=is_fsdp if is_fsdp is not None else preset["is_fsdp"],
+            dynamic_load=dynamic_load,
+            is_fsdp=is_fsdp,
             model_type=model_type,
             vae_dtype=vae_dtype,
             vae_t_chunk_size=vae_t_chunk_size,
-            sdpa_t_fracture_w_only=(
-                sdpa_t_fracture_w_only
-                if sdpa_t_fracture_w_only is not None
-                else preset.get("sdpa_t_fracture_w_only", False)
-            ),
+            sdpa_t_fracture_w_only=sdpa_t_fracture_w_only,
             resolutions=tuple((w, h) for w, h in resolutions),
             spatial_buckets_per_frame=tuple(spatial_buckets_per_frame),
             num_frames=num_frames,
@@ -286,7 +205,7 @@ class WanPipelineConfig:
             max_sequence_length=max_sequence_length,
             checkpoint_name=ensure_cached(checkpoint_name),
             cache_config=WanDBCacheConfig.coerce(cache_config) if cache_config is not None else None,
-            quant_config=quant_config if quant_config is not None else preset.get("quant_config"),
+            quant_config=quant_config,
         )
 
 
@@ -344,30 +263,29 @@ class WanPipeline(PipelineAPIMixin):
 
     @classmethod
     def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        preset = lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Wan")
         params = base_device_params()
-        ring = preset.get("topology") == ttnn.Topology.Ring
+        ring = cls.get_pipeline_config(mesh_shape)["topology"] == ttnn.Topology.Ring
         params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
-        params.update(preset.get("device_params", {}))
         return finish_device_params(params, overrides)
 
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], *, quant: str | None = None, **overrides) -> dict:
-        """The shape's preset settings for `create_pipeline`, with `overrides` (preset keys) on top.
+        """The shape's settings for `WanPipelineConfig.default`, with `overrides` on top.
 
         ``quant`` names a precision recipe (`_QUANT_MODES`) applied to the transformer.
         """
-        unknown = overrides.keys() - _PRESET_KEYS
-        if unknown:
-            raise TypeError(f"unknown Wan preset keys: {', '.join(sorted(unknown))}")
-        preset = lookup_preset(mesh_shape, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Wan")
-        config = {key: value for key, value in preset.items() if key != "device_params"}
-        config.update(overrides)
         if quant is not None:
             if quant not in _QUANT_MODES:
                 raise ValueError(f"unknown Wan quant mode {quant!r}; known: {', '.join(sorted(_QUANT_MODES))}")
-            config["quant_config"] = _QUANT_MODES[quant]()
-        return config
+            overrides["quant_config"] = _QUANT_MODES[quant]()
+        return lookup_pipeline_config(
+            mesh_shape,
+            overrides,
+            wh=_PRESETS_WH,
+            bh=_PRESETS_BH,
+            pipeline="Wan",
+            consumer=WanPipelineConfig.default,
+        )
 
     @classmethod
     def _config_overrides(cls) -> dict[str, object]:
@@ -404,18 +322,17 @@ class WanPipeline(PipelineAPIMixin):
         overrides = {**cls._config_overrides(), **(config_overrides or {})}
         if checkpoint_name is not None:
             overrides["checkpoint_name"] = checkpoint_name
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         return WanPipelineConfig.default(
             mesh_shape=mesh_device.shape,
-            pipeline_config=pipeline_config
-            if pipeline_config is not None
-            else cls.get_pipeline_config(mesh_device.shape),
             height=height,
             width=width,
             resolutions=resolutions,
             num_frames=num_frames,
             cfg_enabled=cfg_enabled,
             max_sequence_length=max_sequence_length,
-            **overrides,
+            **{**pipeline_config, **overrides},
         )
 
     @classmethod
