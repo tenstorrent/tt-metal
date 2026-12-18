@@ -25,6 +25,7 @@ LEAD = list(range(0, 64, 8))
 HUB = 109
 PROJ = list(range(93))
 GDN = list(range(93, 109))
+RED = list(range(99, 108))  # HC-mix down reducers (GDN cores in row 9, idle during the mix; docs/HC_MIX.md)
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
 XFR = list(range(99))  # rectangle (0,0)-(10,8)
 HXF = "fp32" if os.environ.get("QWEN4_HX_FP32", "1") == "1" else "bf16"  # hyper state format (bisect switch)
@@ -143,9 +144,7 @@ def build(md, L, li, t, B, p0, par=0):
         ("ys", "fp32", 1, HC),
         ("hn", HXF, 4, HC),
         ("ssr", "fp32", 8, LEAD + [HUB]),
-        ("dpr", "fp32", 72, LEAD + [HUB]),
         ("ssl", "fp32", 1, LEAD),
-        ("dl", "fp32", 9, LEAD),
         ("hs", "fp32", 16, [HUB]),
         ("wba", "bf16", 64, [92]),  # core 92 is proj-only: low in its own L1, below the HC-core stack
         ("gg", "bf16", 64, [HUB]),
@@ -178,6 +177,11 @@ def build(md, L, li, t, B, p0, par=0):
         ("O", "fp32", 8, GDN),
         ("gtmp", "fp32", 4, GDN),
         ("out", "bf16", 4, GDN),
+        # down reducers last: on top of the GDN stack (GDN cores have ~230 KB below the HC-core peak)
+        ("rdp", "fp32", 64, RED),
+        ("rh", "bf16", 4, RED),
+        ("rt1", "fp32", 1, RED),
+        ("rcs", "bf16", 12, [RED[-1]]),
     ]:
         la.add(name, fmt, n, cores)
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB")
@@ -241,6 +245,10 @@ def build(md, L, li, t, B, p0, par=0):
     emb = t.get("emb_table") is not None
     common += [t["tokens"].buffer_address(), t["emb_table"].buffer_address()] if emb else [0, 0]
     common += [t["wba"].buffer_address()]
+    assert len(common) == 199
+    for i in RED:
+        c = noc(i)
+        common += [c.x, c.y]
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -276,6 +284,7 @@ def build(md, L, li, t, B, p0, par=0):
         UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(HUB)]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_proj", crs([core(i) for i in PROJ]), 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_gdn", crs([core(i) for i in GDN]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_red", crs([core(i) for i in RED]), 1, 0),
     ]
     mpd = ttnn.MeshProgramDescriptor()
     for col in range(2):
@@ -300,7 +309,7 @@ def build(md, L, li, t, B, p0, par=0):
         nohub = [i for i in allc if i != HUB]
         sem_cores = dict(
             sem_ss=LEAD + [HUB],
-            sem_dp=LEAD + [HUB],
+            sem_dp=RED + [HUB],  # reducers: 64 HC partials; hub: 9 reducer results
             sem_r=HCR,
             sem_h=HCR,
             sem_xf=XFR,

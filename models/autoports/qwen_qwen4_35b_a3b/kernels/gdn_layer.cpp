@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Fused GDN decode layer, attention half (one program per chip, 110 cores):
-//   HC mix (64 HC cores + 8 leaders + hub 109) -> x multicast to proj cores -> qkvzab projection (cores 0..92,
-//   2-3 N tiles each, full K) -> tiles to the 16 GDN cores (93..108, one local v-head each) -> GDN core ->
-//   GDN output multicast to HC cores -> out-proj (HC core j: column tile j) -> 2-chip all-reduce (gather to the
-//   hub, fabric to the other chip's HC cores) -> HC combine h + y * inj -> hyper state out.
+//   HC mix (64 HC cores + 8 leaders + hub 109 + 9 down reducers on GDN cores 99..107, docs/HC_MIX.md) -> x multicast to
+//   proj cores -> qkvzab projection (cores 0..92, 2-3 N tiles each, full K) -> tiles to the 16 GDN cores (93..108, one
+//   local v-head each) -> GDN core -> GDN output multicast to HC cores -> out-proj (HC core j: column tile j) -> 2-chip
+//   all-reduce (gather to the hub, fabric to the other chip's HC cores) -> HC combine h + y * inj -> hyper state out.
 // CB placement is per role; remote CB addresses = base (cb_ts) + host-computed offsets (LayoutAlloc).
 #include "common.hpp"
 #if defined(TRISC)
@@ -31,7 +31,9 @@ struct Role {
     static constexpr bool hub = NCT("is_hub") == 1;
     static constexpr bool proj = NCT("is_proj") == 1;
     static constexpr bool gdn = NCT("is_gdn") == 1;
+    static constexpr bool red = NCT("is_red") == 1;  // HC-mix down reducer (GDN cores 99..107, idle during the mix)
 };
+constexpr uint32_t RED0 = 99;
 
 // shared
 constexpr uint32_t cb_ts = NCT("cb_ts"), cb_xf = NCT("cb_xf"), cb_of = NCT("cb_of");
@@ -40,8 +42,10 @@ constexpr uint32_t cb_xe = NCT("cb_xe");  // exact copy of x (UnpackToDestFp32) 
 constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb_nw"), cb_wd = NCT("cb_wd"),
                    cb_wu = NCT("cb_wu"), cb_sq = NCT("cb_sq"), cb_ss = NCT("cb_ss"), cb_ssr = NCT("cb_ssr"),
                    cb_ssl = NCT("cb_ssl"), cb_r = NCT("cb_r"), cb_xn = NCT("cb_xn"), cb_dp = NCT("cb_dp"),
-                   cb_dpr = NCT("cb_dpr"), cb_dl = NCT("cb_dl"), cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"),
-                   cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"), cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
+                   cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"), cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"),
+                   cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
+// down reducers: 64 fp32 partials in, h tile (or the 4 inject tiles) out; rcs = HC const tiles (reducer 8 only)
+constexpr uint32_t cb_rdp = NCT("cb_rdp"), cb_rh = NCT("cb_rh"), cb_rt1 = NCT("cb_rt1"), cb_rcs = NCT("cb_rcs");
 // out-proj, all-reduce, combine
 constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
                    cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
@@ -103,6 +107,7 @@ enum : uint32_t {
     A_TOK = 196,   // EMB: token ids [1, 32] int32 row-major (one 128 B page)
     A_EMB = 197,   // EMB: embedding table [vocab, 2048] bf16 row-major (4 KB pages)
     A_WBA = 198,   // b|a projection weights [2048, 32] bf16 tiles (64 pages, K-major), per chip
+    A_RED = 199,   // 9 x (x, y) of the HC-mix down reducers
 };
 constexpr bool EMB = NCT("emb") != 0;  // layer 0: hyper state = 4 copies of embed(token), built in L1
 #define CA(i) get_common_arg_val<uint32_t>(i)
@@ -187,6 +192,29 @@ FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y,
     noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
 }
 
+// fp32 tiles: write only rows 0..B-1 (rounded up to 8) of each tile: faces 0,1 (rows 0..15), faces 2,3 if B > 16.
+// Rows >= B of the destination keep stale values; every consumer is row-local, so they only reach unused rows.
+FORCE_INLINE void write_rows_f32(
+    uint32_t src, uint32_t x, uint32_t y, uint32_t dst, uint32_t ntiles, uint32_t B, uint8_t noc = noc_index) {
+    const uint32_t r8 = (B + 7) & ~7u;
+    const uint32_t ra = r8 < 16 ? r8 : 16, rb = r8 > 16 ? r8 - 16 : 0;
+    for (uint32_t t = 0; t < ntiles; t++) {
+        const uint32_t o = t * 4096;
+        noc_async_write(src + o, get_noc_addr(x, y, dst + o, noc), ra * 64, noc);
+        noc_async_write(src + o + 1024, get_noc_addr(x, y, dst + o + 1024, noc), ra * 64, noc);
+        if (rb) {
+            noc_async_write(src + o + 2048, get_noc_addr(x, y, dst + o + 2048, noc), rb * 64, noc);
+            noc_async_write(src + o + 3072, get_noc_addr(x, y, dst + o + 3072, noc), rb * 64, noc);
+        }
+    }
+}
+FORCE_INLINE void send_rows(
+    uint32_t src, uint32_t ntiles, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem, uint32_t B) {
+    write_rows_f32(src, x, y, dst, ntiles, B);
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
+}
+
 // Tile j of cb_gg -> HC core j of the other chip (receive buffer rb, global semaphore), tiles [t0, t1).
 FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
     arg_idx += 2;  // dst_mesh, dst_chip (1D fabric, one hop: unused)
@@ -216,7 +244,8 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
 #if defined(COMPILE_FOR_NCRISC)
 // HC cores' NCRISC both streams bulk weights and forwards the HC-mix semaphores to CB pushes; it polls the
 // latter between reads so the latency-critical mix chain is not stuck behind the read issue queue.
-// Stages: 0 SS (leaders), 1 R, 2 DP (leaders), 3 H, 4 done.
+// Stages: 0 SS (leaders), 1 R (SEM_R 1: const tiles, 2: r), 3 H (h + inj from the hub), 4 done. (Stage 2, the
+// leaders' dp partials, is gone: dp goes straight to the reducers.)
 struct MixPoll {
     uint32_t st = Role::leader ? 0 : 1;
     static FORCE_INLINE bool ge(uint32_t id, uint32_t n) {
@@ -235,20 +264,12 @@ struct MixPoll {
                 stamp<cb_ts>(10);
                 st = 1;
             } else if (st == 1) {
-                if (!ge(SEM_R, 1)) {
+                if (!ge(SEM_R, 2)) {
                     return;
                 }
                 cb_reserve_back(cb_r, 4);
                 cb_push_back(cb_r, 4);
                 stamp<cb_ts>(11);
-                st = Role::leader ? 2 : 3;
-            } else if (st == 2) {
-                if (!ge(SEM_DP, 8)) {
-                    return;
-                }
-                cb_reserve_back(cb_dpr, 72);
-                cb_push_back(cb_dpr, 72);
-                stamp<cb_ts>(12);
                 st = 3;
             } else {
                 if (!ge(SEM_H, 1)) {
@@ -429,8 +450,6 @@ void kernel_main() {
     uint32_t nconv = 0;
     if constexpr (Role::hc) {
         const uint32_t j = idx;
-        cb_reserve_back(cb_hcst, 12);
-        read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
         cb_reserve_back(cb_x, 4);
         if constexpr (EMB) {
             embed_tiles(j);
@@ -440,7 +459,6 @@ void kernel_main() {
         cb_reserve_back(cb_nw, 4);
         read_pages(CA(A_HNW), cb_nw, 0, j, 4, 64);
         noc_async_read_barrier();
-        cb_push_back(cb_hcst, 12);
         cb_push_back(cb_x, 4);
         cb_push_back(cb_nw, 4);
         cb_reserve_back(cb_xe, 4);
@@ -453,14 +471,21 @@ void kernel_main() {
         read_blob(CA(A_HWD), cb_wd, 0, get_arg_val<uint32_t>(5), 36);
         cb_reserve_back(cb_wu, 32);
         read_blob(CA(A_HWD), cb_wu, 0, get_arg_val<uint32_t>(5) + 36 * 8, 32);
+        // const tiles: multicast by the hub (one DRAM read instead of 64 on the same pages); SEM_R count 1
+        wait_sem(get_semaphore(SEM_R), 1);
+        cb_reserve_back(cb_hcst, 12);
+        cb_push_back(cb_hcst, 12);
         noc_async_read_barrier();
         cb_push_back(cb_wd, 36);
         cb_push_back(cb_wu, 32);
         stamp<cb_ts>(1);
-        // HC mix inputs are in: tell the hub; bulk prefetch everywhere waits for its go (DRAM priority)
+        // HC mix inputs are in: tell the hub; bulk prefetch everywhere waits for its go (DRAM priority). The mix
+        // semaphores are polled meanwhile, so a leader never holds its group's sum of squares behind the go.
         noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
-        wait_sem(get_semaphore(SEM_GO), 1);
         MixPoll mp;
+        while (!MixPoll::ge(SEM_GO, 1)) {
+            mp.poll();
+        }
         cb_reserve_back(cb_wp, proj_nw(idx) * 64);
         read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
         cb_reserve_back(cb_wo, 64);
@@ -476,6 +501,17 @@ void kernel_main() {
         read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
         noc_async_read_barrier();
         cb_push_back(cb_hcst, 12);
+        mcast_tiles(
+            cb_hcst,
+            0,
+            12,
+            CA(A_HCR),
+            CA(A_HCR + 1),
+            CA(A_HCR + 2),
+            CA(A_HCR + 3),
+            CA(A_HCR + 4),
+            get_semaphore(SEM_R));
+        stamp<cb_ts>(15);
     }
     if constexpr (Role::proj && !Role::hc) {
         wait_sem(get_semaphore(SEM_GO), 1);
@@ -491,25 +527,26 @@ void kernel_main() {
         cb_reserve_back(cb_pcw, 12);
         nconv = read_conv_inputs(idx, nt);
     }
-    // hub: go first (leaders wait for it before forwarding their sums of squares)
+    // hub: GO (all HC mix weights in) and the leaders' sums of squares, whichever comes first
     if constexpr (Role::hub) {
-        wait_sem(get_semaphore(SEM_WR), 64);
-        noc_semaphore_inc_multicast(
-            mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
-            1,
-            CA(A_ALLR + 4) - 1);
-        noc_async_atomic_barrier();
-        stamp<cb_ts>(14);
-    }
-    if constexpr (Role::hub) {
-        wait_sem(get_semaphore(SEM_SS), 8);
-        cb_reserve_back(cb_ssr, 8);
-        cb_push_back(cb_ssr, 8);
-        stamp<cb_ts>(10);
-        wait_sem(get_semaphore(SEM_DP), 8);
-        cb_reserve_back(cb_dpr, 72);
-        cb_push_back(cb_dpr, 72);
-        stamp<cb_ts>(12);
+        bool go = false, ss = false;
+        while (!go || !ss) {
+            if (!go && MixPoll::ge(SEM_WR, 64)) {
+                noc_semaphore_inc_multicast(
+                    mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
+                    1,
+                    CA(A_ALLR + 4) - 1);
+                noc_async_atomic_barrier();
+                stamp<cb_ts>(14);
+                go = true;
+            }
+            if (!ss && MixPoll::ge(SEM_SS, 8)) {
+                cb_reserve_back(cb_ssr, 8);
+                cb_push_back(cb_ssr, 8);
+                stamp<cb_ts>(10);
+                ss = true;
+            }
+        }
     }
     if constexpr (Role::proj || Role::hc) {
         noc_async_read_barrier();
@@ -567,6 +604,18 @@ void kernel_main() {
         cb_push_back(cb_adt, 2);
         cb_push_back(cb_gnw, 4);
         stamp<cb_ts>(1);
+        if constexpr (Role::red) {  // HC-mix down reducer n = idx - RED0: 64 fp32 partials from the HC cores
+            if (idx - RED0 == hc::NT_H) {
+                cb_reserve_back(cb_rcs, 12);
+                read_pages(CA(A_CST), cb_rcs, 0, 0, 12, 1);
+                noc_async_read_barrier();
+                cb_push_back(cb_rcs, 12);
+            }
+            wait_sem(get_semaphore(SEM_DP), 64);
+            cb_reserve_back(cb_rdp, 64);
+            cb_push_back(cb_rdp, 64);
+            stamp<cb_ts>(12);
+        }
         for (uint32_t b = 0; b < B; b++) {
             cb_reserve_back(cb_S, 16);
             const uint32_t s_l1 = get_write_ptr(cb_S);
@@ -599,19 +648,27 @@ void kernel_main() {
         const uint32_t j = idx;
         const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
         cb_wait_front(cb_ss, 1);
-        send_to(get_read_ptr(cb_ss), 4096, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss);
+        send_rows(get_read_ptr(cb_ss), 1, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss, B);
         stamp<cb_ts>(10);
         if constexpr (Role::leader) {
             cb_wait_front(cb_ssl, 1);
-            send_to(get_read_ptr(cb_ssl), 4096, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss);
+            send_rows(get_read_ptr(cb_ssl), 1, hub_x, hub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss, B);
         }
         cb_wait_front(cb_dp, 9);
-        send_to(get_read_ptr(cb_dp), 9 * 4096, lx, ly, raddr(NCT("off_dpr")) + (j % 8) * 9 * 4096, s_dp);
-        stamp<cb_ts>(11);
-        if constexpr (Role::leader) {
-            cb_wait_front(cb_dl, 9);
-            send_to(get_read_ptr(cb_dl), 9 * 4096, hub_x, hub_y, raddr(NCT("off_dpr")) + (j / 8) * 9 * 4096, s_dp);
+        {  // down partial tile n -> reducer n, slot j (rows < B), on the other NOC: the 64 x 9 incast into row 9
+           // is 3-4x faster on NOC1 than on NOC0 (docs/HC_MIX.md)
+            const uint32_t src = get_read_ptr(cb_dp), dst = raddr(NCT("off_rdp")) + j * 4096;
+            const uint8_t nc = 1 - noc_index;
+            for (uint32_t k = 0; k < hc::NT_D; k++) {
+                const uint32_t n = (j + k) % hc::NT_D;
+                write_rows_f32(src + n * 4096, CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), dst, 1, B, nc);
+            }
+            noc_async_write_barrier(nc);
+            for (uint32_t n = 0; n < hc::NT_D; n++) {
+                noc_semaphore_inc(get_noc_addr(CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), s_dp), 1);
+            }
         }
+        stamp<cb_ts>(11);
         // mixed x tile j -> hub (gathered there, then one multicast to every projection core)
         cb_wait_front(cb_bin, 1);
         send_to(get_read_ptr(cb_bin), 2048, hub_x, hub_y, raddr(NCT("off_xf")) + j * 2048, get_semaphore(SEM_XG));
@@ -622,11 +679,10 @@ void kernel_main() {
         cb_wait_front(cb_r, 4);
         mcast_tiles(cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), s_r);
         stamp<cb_ts>(10);
-        cb_wait_front(cb_h, 8);
-        cb_wait_front(cb_inj, 4);
+        wait_sem(s_dp, hc::NT_D);  // h tiles 0..7 and the inject tiles, from the reducers
         {
             const uint32_t th = get_tile_size(cb_h), ti = get_tile_size(cb_inj);
-            const uint32_t ah = get_read_ptr(cb_h), ai = get_read_ptr(cb_inj);
+            const uint32_t ah = raddr(NCT("off_h")), ai = raddr(NCT("off_inj"));
             const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
                            n = CA(A_HCR + 4);
             noc_async_write_multicast(ah, mc_addr(x0, y0, x1, y1, ah), 8 * th, n);
@@ -734,6 +790,14 @@ void kernel_main() {
         noc_async_write_barrier();
         stamp<cb_ts>(4);
     }
+    if constexpr (Role::red) {  // h tile n (or the 4 inject tiles) -> the hub, which multicasts them to the HC cores
+        const uint32_t n = idx - RED0, nt = n == hc::NT_H ? 4 : 1;
+        cb_wait_front(cb_rh, nt);
+        const uint32_t dst = n == hc::NT_H ? raddr(NCT("off_inj")) : raddr(NCT("off_h")) + n * 2048;
+        send_to(get_read_ptr(cb_rh), nt * 2048, hub_x, hub_y, dst, s_dp);
+        noc_async_atomic_barrier();
+        stamp<cb_ts>(5);
+    }
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
         stamp<cb_ts>(1);
@@ -781,19 +845,12 @@ void kernel_main() {
         hc::hc_normalize<cb_x, cb_r, cb_nw, cb_tmp, cb_xn>();
         hc::hc_down_partial<cb_xn, cb_wd, cb_dp>();
     }
-    if constexpr (Role::leader) {
-        cb_wait_front(cb_dpr, 72);
-        cb_reserve_back(cb_dl, 9);
-        for (uint32_t n = 0; n < 9; n++) {
-            hc::sum_tiles(cb_dpr, 8, 9, n, cb_dl, n);
-        }
-        cb_push_back(cb_dl, 9);
-    }
-    if constexpr (Role::hub) {
-        hc::hub_down<cb_dpr, cb_hs, cb_hcst, cb_h, cb_inj>();
+    if constexpr (Role::red) {
+        hc::red_down<cb_rdp, cb_rcs, cb_rt1, cb_rh>(idx - RED0, 64);
+        Q4_TS(8);
     }
     if constexpr (Role::hc) {
-        hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
+        hc::hc_up_gate_b<cb_h, cb_wu, cb_g, cb_xn, cb_bin>(B);
     }
     if constexpr (Role::proj) {
         const uint32_t nt = proj_nt(idx);
