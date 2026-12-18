@@ -1006,9 +1006,31 @@ void kernel_main() {
                 for (uint32_t c = 0; c < ND; ++c) {
                     hc[c] = c == rank ? mine : reinterpret_cast<const uint32_t*>(dm(o_lh) + lh_slot(rnd, c));
                 }
+                // EXP_SPEC: the tie quotas of the cores here too (one put less): every core's count of bin b2 is in the
+                // inbox of b2's slice owner; read it ([core][slice bins], round 1 hit: [core][high | low slice])
+                auto lead_quota = [&](bool hl) {
+                    const uint32_t b2 = X[X_RES2];
+                    const uint32_t stride = hl ? 2 * SS : SS;
+                    noc_async_read(peer_addr(b2 / SS, xb + 4 * (X_INBOX + (hl ? 0 : NBINS))), xb + 4 * X_SEND,
+                                   4 * G * stride);
+                    noc_async_read_barrier();
+                    const uint32_t* in = reinterpret_cast<const uint32_t*>(xb + 4 * X_SEND);
+                    const uint32_t off = (hl ? SS : 0) + b2 % SS;
+                    uint32_t left = X[X_RES2 + 3];
+                    for (uint32_t s = 0; s < G; ++s) {
+                        const uint32_t c = in[s * stride + off];
+                        const uint32_t q = left < c ? left : c;
+                        X[X_QUOTA + s] = q;
+                        left -= q;
+                    }
+                };
                 uint32_t nput = 16;
                 if (rnd) {
                     low(hc, mine, X[X_RES1 + 1]);
+                    if constexpr (EXP_SPEC) {
+                        lead_quota(false);
+                        nput = 4 * (16 + G);
+                    }
                 } else {
                     uint32_t above = 0;
                     const uint32_t bt = thresh(hc, above);
@@ -1024,7 +1046,8 @@ void kernel_main() {
                         }
                         low(hc2, mine2, above);
                         res[2] = 1;
-                        nput = 32;
+                        lead_quota(true);
+                        nput = 4 * (32 + G);
                     }
                     if constexpr (EXP_SPEC) {  // this step's bucket: the next step's prediction
                         volatile tt_l1_ptr uint32_t* sp = L1W(dm(o_stage) + 192);
@@ -1061,12 +1084,12 @@ void kernel_main() {
             }
             xround(1);
         }
-        const uint32_t nglob = hit ? 2 : 3;
+        const uint32_t nglob = EXP_SPEC ? (hit ? 1 : 2) : 3;  // EXP_SPEC: the quotas come with the result
         const uint32_t b2 = X[X_RES2];
         const uint32_t tau = (b1 << 8) | b2;
         // ---- tie quotas in core order: the owner of bin b2's slice holds every core's count of it
         //      (hit: in round 1's inbox, [core][high-byte slice | low-byte slice])
-        if (g == b2 / SS) {
+        if (!EXP_SPEC && g == b2 / SS) {
             volatile tt_l1_ptr uint32_t* in = L1W(xb + 4 * (X_INBOX + (hit ? SS : NBINS)));
             const uint32_t stride = hit ? 2 * SS : SS;
             uint32_t left = X[X_RES2 + 3];
