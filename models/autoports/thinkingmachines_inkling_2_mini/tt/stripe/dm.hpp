@@ -71,11 +71,12 @@ inline void fetch(
     const States& states,
     const Params& params,
     unsigned count,
-    bool retain = false) {
+    bool retain = false,
+    unsigned first_row = 0) {
     const Noc noc;
     DataflowBuffer in(6);
     in.reserve_back(11);
-    for (unsigned r = 0; r < count; ++r) {
+    for (unsigned r = first_row; r < first_row + count; ++r) {
         for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
 #ifdef INK_KEEP_STRIPES
             // The narrow front uses a single 11-page bank. It reads
@@ -93,7 +94,7 @@ inline void fetch(
             }
         }
 #ifdef INK_SHARED_COEFF
-        if (r) {
+        if (r != first_row) {
             continue;
         }
 #endif
@@ -119,12 +120,13 @@ inline void writer(
     const States& states,
     const Params& params,
     unsigned count,
-    bool retain = false) {
+    bool retain = false,
+    unsigned first_row = 0) {
     const Noc noc;
     DataflowBuffer scratch(8), x(9), gather(10), norms(12), down(16);
     stamp(0);
 #ifndef INK_WIDE_PIPE
-    fetch<Separate>(local, blocks, controlled, branch, states, params, count, retain);
+    fetch<Separate>(local, blocks, controlled, branch, states, params, count, retain, first_row);
 #endif
     stamp(1);
 #ifdef INK_STRIPE_VECTOR

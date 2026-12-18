@@ -7,6 +7,9 @@
 #include "../kernels/fabric_worker.h"
 #include "../moe/compute.hpp"
 #include "args.hpp"
+#ifdef INK_STRIPE_ROWS
+#include "../stripe/partition.hpp"
+#endif
 #ifdef INK_STRIPE
 #include "../stripe/compute.hpp"
 #endif
@@ -24,7 +27,13 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #else
     constexpr bool tile = false;
 #endif
-    if (p.worker < 24 * (mlp ? 1 : p.groups())) {
+#ifdef INK_STRIPE_ROWS
+    const Partition part(p, mlp);
+    if (part.split) {
+        stripe::compute(p.worker % 24, n, p.control, part.count, true, split_input(mlp), part.first * 32, part.first);
+    } else
+#endif
+        if (p.worker < 24 * (mlp ? 1 : p.groups())) {
         stripe::compute(p.worker % 24, n, p.control, p.rows, tile, split_input(mlp), stripe_offset(p.rows, mlp));
     }
     if (!tile) {

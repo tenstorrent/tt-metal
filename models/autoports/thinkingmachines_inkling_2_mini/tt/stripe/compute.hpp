@@ -278,10 +278,11 @@ inline void compute(
     unsigned count,
     bool tile = false,
     bool low_x = false,
-    unsigned result_offset = 0) {
+    unsigned result_offset = 0,
+    unsigned first_row = 0) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
     in.wait_front(11);
-    auto input = in.get_tile_address(0);
+    auto input = in.get_tile_address(0) + first_row * 3840;
     scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_REUSE

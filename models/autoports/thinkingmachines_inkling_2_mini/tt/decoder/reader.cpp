@@ -5,6 +5,9 @@
 #include "../attention/sdpa_dm.hpp"
 #include "../moe/reader.hpp"
 #include "args.hpp"
+#ifdef INK_STRIPE_ROWS
+#include "../stripe/partition.hpp"
+#endif
 
 void kernel_main() {
     using namespace ink;
@@ -42,8 +45,13 @@ void kernel_main() {
     }
     stream<1, 24, 8>(o, p.worker * 24);
     fabric_reader(link, 0);
+#ifdef INK_STRIPE_ROWS
+    if (p.control && (p.worker < 24 || Partition(p, true).split)) {
+        control::reader(p.worker % 24, 3, ctrl);
+#else
     if (p.control && p.worker < 24) {
         control::reader(p.worker, 3, ctrl);
+#endif
     }
     DataflowBuffer ready(35);
     ready.wait_front(1);

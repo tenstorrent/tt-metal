@@ -7,6 +7,9 @@
 #include "../moe/writer.hpp"
 #include "../conv/dm.hpp"
 #include "args.hpp"
+#ifdef INK_STRIPE_ROWS
+#include "../stripe/partition.hpp"
+#endif
 #ifdef INK_STRIPE
 #include "../stripe/dm.hpp"
 #endif
@@ -72,6 +75,35 @@ inline void scatter_faces(unsigned index, unsigned src, unsigned dst, unsigned r
 }
 #endif
 
+#ifdef INK_STRIPE_ROWS
+static __attribute__((noinline)) void share_rows(
+    const Partition& part, unsigned local, DataflowBuffer& result, bool split_input) {
+    // All three senders write disjoint 32-byte rows. Signal only after
+    // both writes have completed. Semaphore 1 is clear before grid.finish
+    // because all 72 workers must enter that barrier to release it.
+    const auto base = result.get_read_ptr() + part.first * 32;
+    control::Group all{peers};
+    const unsigned left = local + ((part.group + 1) % 3) * 24;
+    const unsigned right = local + ((part.group + 2) % 3) * 24;
+    for (unsigned j = 0; j < 3; ++j) {
+        for (unsigned f = 0; f < (split_input ? 4u : 2u); ++f) {
+            auto off = j * 2048 + f * 512;
+            for (unsigned peer : {left, right}) {
+                auto xy = all.coord(peer);
+                noc_async_write<512>(base + off, get_noc_addr(xy & 255, xy >> 8, base + off), part.count * 32);
+            }
+        }
+    }
+    noc_async_write_barrier();
+    for (unsigned peer : {left, right}) {
+        auto xy = all.coord(peer);
+        noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(1)), 1);
+    }
+    noc_async_atomic_barrier();
+    all.await(1, 2);
+}
+#endif
+
 static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     unsigned n = p.blocks + (mlp && p.save);
     auto params = TensorAccessor(TensorAccessorArgs<0>(), get_arg_val<uint32_t>(args + 17 + mlp));
@@ -91,18 +123,36 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     DataflowBuffer landing(2), result(7);
 #endif
     landing.reserve_back(72);
-    if (branch < groups) {
+#ifdef INK_STRIPE_ROWS
+    const Partition part(p, mlp);
+    const unsigned producers = part.split ? 3 : groups;
+    const auto count = part.count;
+    const auto first = part.first;
+#else
+    const unsigned producers = groups;
+    const auto count = p.rows;
+    constexpr unsigned first = 0;
+#endif
+    if (branch < producers) {
         stripe::writer<true>(
             local,
             n,
             p.control,
-            mlp && p.control ? 3u : branch,
+            mlp && p.control ? 3u
+            : groups == 1    ? 0
+                             : branch,
             {peers + p.worker - local},
             states,
             params,
-            p.rows,
-            mlp);
+            count,
+            mlp,
+            first);
         result.wait_front(3);
+#ifdef INK_STRIPE_ROWS
+        if (part.split) {
+            share_rows(part, local, result, split_input(mlp));
+        }
+#endif
 #ifdef INK_PULL_STRIPES
         if (p.rows != 1) {
 #endif
@@ -116,8 +166,14 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
                 p.rows,
                 split_input(mlp));
 #else
-            const unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
-            const unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
+            unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
+            unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
+#ifdef INK_STRIPE_ROWS
+            if (part.split) {
+                begin = branch * 24;
+                end = begin + 24;
+            }
+#endif
             control::Group all{peers};
             unsigned peer = begin + local % (end - begin);
             for (unsigned i = begin; i < end; ++i) {
@@ -152,7 +208,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         }
 #endif
     }
-    grid.finish(p.worker, branch < groups, groups * 24);
+    grid.finish(p.worker, branch < producers, producers * 24);
 #ifdef INK_PULL_STRIPES
     if (p.rows == 1) {
         // All 24 partial activations for this projection are now in L1.
@@ -176,7 +232,7 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         noc_async_read_barrier();
     }
 #endif
-    if (branch < groups) {
+    if (branch < producers) {
         result.pop_front(3);
     }
     landing.push_back(72);
@@ -285,15 +341,24 @@ void kernel_main() {
 #ifndef INK_STRIPE
 #error "Local synchronization requires 96-channel MLP stripes"
 #endif
-    // Each MLP reader consumes only these three 32-channel writers.
-    // Semaphore 1 was cleared before QKV. The next Group::finish
-    // cannot publish it until all 24 MLP producers have read their inputs.
-    noc_semaphore_inc(grid.remote(p.worker / 3, get_semaphore(1)), 1);
-    if (p.worker < 24) {
-        Semaphore<> arrived(1);
-        arrived.wait(3);
-        arrived.set(0);
+#ifdef INK_STRIPE_ROWS
+    if (Partition(p, true).split) {
+        // The three groups read different rows from each writer.
+        sync(grid);
+    } else {
+#endif
+        // Each MLP reader consumes only these three 32-channel writers.
+        // Semaphore 1 was cleared before QKV. The next Group::finish
+        // cannot publish it until all 24 MLP producers have read their inputs.
+        noc_semaphore_inc(grid.remote(p.worker / 3, get_semaphore(1)), 1);
+        if (p.worker < 24) {
+            Semaphore<> arrived(1);
+            arrived.wait(3);
+            arrived.set(0);
+        }
+#ifdef INK_STRIPE_ROWS
     }
+#endif
 #else
     sync(grid);
 #endif
