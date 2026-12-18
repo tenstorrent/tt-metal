@@ -15,8 +15,9 @@ class Exchange:
     fwd_hops = 2
     bwd_hops = 1
 
-    def __init__(self, mesh, core, peers, *, owners=False):
+    def __init__(self, mesh, core, peers, *, owners=False, returns=()):
         self.owners = owners
+        self.returns = returns
         self.mesh_device = mesh
         self.core = core
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
@@ -32,12 +33,13 @@ class Exchange:
             ttnn.get_global_semaphore_address(self.ready),
             self.xy,
             *self.peers,
+            *self.returns,
         ]
         sender = ttnn.KernelDescriptor(
-            kernel_source=str(KERNELS / "exchange.cpp"),
+            kernel_source=str(KERNELS / ("head_sender.cpp" if self.returns else "exchange.cpp")),
             core_ranges=self.cores,
             compile_time_args=[],
-            defines=[("OWNER_INDEX", "1")] if self.owners else [],
+            defines=[("PARALLEL_USERS", "1")] if self.returns else [("OWNER_INDEX", "1")] if self.owners else [],
             runtime_args=rt,
             config=ttnn.WriterConfigDescriptor(),
         )

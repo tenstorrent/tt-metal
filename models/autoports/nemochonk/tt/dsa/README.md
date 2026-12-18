@@ -409,3 +409,21 @@ after receiving all 16 key completions. The norm uses the existing three-tile
 reduction over the same repeated values as the serial version. Additional
 scratch per helper is 58 KiB. This removes a serial dependency spanning 16
 rows without changing storage precision or the order of accumulation.
+
+Experiment for 16 users with a BF16 cache and four-way tensor parallelism.
+Each rank owns four users and runs all 16 query heads in the same QK and
+PV tiles. All ranks still publish all 16 new KV rows. Compared with the
+four-wave index-owner path, the new path exchanges 12 × 2 KiB of Q and
+12 × 2 KiB of output rather than three remote copies of 32 KiB of IDs.
+The 64 logical partials per head retain their original reduction order.
+At C32768 this reduces cache reads from 33.55 to 8.39 MB/rank, giving
+a cache and index DRAM floor of 81.92 µs. Estimate 1.1 h and a potential
+155–210 µs attention time (1.10–1.54 ms step saving across eight layers).
+
+Baseline 1797582331 measured 88.47 µs index scan, 74.95 µs select and
+about 178 µs of subsequent work. This revises the all-head estimate to
+roughly 240–265 µs. The filter modes also reuse the B1 first-bin rejection
+test for the 2048-candidate stripe. At 32768, 1797582389 completed all
+schedule comparisons before a Python variable shadowing error advancing
+to 4096. All three produced identical update and residual with measured
+840.48, 547.41 and 466.96 µs respectively including instrumentation.

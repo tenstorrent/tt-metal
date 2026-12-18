@@ -11,6 +11,7 @@ import ttnn
 from ...reference.fp32 import Checkpoint, snapshot_path
 from ..batch.wide import Boundary
 from ..dense import Wide
+from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..probe import traced_us
 from . import LATENT, SHARED, MoE, multi
 from .check_multi import unpack
@@ -90,7 +91,12 @@ def main():
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=64000000,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
+    )
     try:
         b = Boundary(mesh, wide_fp32=True)
         for layer in args.layers:

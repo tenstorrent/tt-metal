@@ -1,4 +1,4 @@
-Current item: Overlap batched expert projections at five-expert intervals while checking the precision fix | Started 2026-12-18T08:22:01Z | Next: Compare both serving profiles and retest every expert layer | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Compare compressed and BF16 adapter accuracy after separating the two normalization buffers | Started 2026-12-18T08:26:00Z | Next: Trial a three-phase expert matmul on MXFP4 weights and verify bitwise agreement | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -886,3 +886,7 @@ Estimate 0.16 h to overlap shared FFN using a rectangular multicast. Previous al
 08:22 UTC. 41fbef7416 1797582074 surfaced a compile error in the uninstrumented batch DSA transport. The profile timestamp destination was constructed even with no buffer parameters. Guarded the accessor in b02558db09, reset and queued an identical full-trajectory timing job. The error occurred before trace capture, no usable sample.
 
 08:24 UTC. Try nearest-bank 38-worker GDP. Current W1 ~123 µs per panel, scan with 40 workers ~101 µs per panel, leaving 22 µs/panel or at most 0.35 ms per 2048-token layer before exposing the scan. Compare adjacent BW allocation and partial weight caching. Estimate 0.15 h. Also pursuing TP4 ownership of all 16 attention heads for one quarter of a batch per chip. Estimated 1.1 h. With B16 C32768 this should lower KV per rank from 33.55 to 8.39 MB per layer, adding Q/Y exchange. Expect a 1.1–1.54 ms step improvement if attention reaches 155–210 µs per layer.
+
+08:26 UTC. 1797582265 e3c9448a9f precise statistic passed 35 paired checks. L61 128 routed relative 0.009632 vs 0.01730. Worst routed relative 0.032380 (L57 T128), worst FFN 0.022033 and final residual 0.008955. Five E layers T2048 37.497 ms vs 38.664 without overlap. 0.0185 h board. 1797582331 host DSA checker rebound slot count to a slice while formatting a profile. Fix the variable name and require the same checks at every prefix.
+
+08:27 UTC. 1797582389 launched on e3c9448a9f before the slot fix. L5 B16 C32768 measured 840.476 µs with the original schedule, 547.407 with striped gathers, 466.964 with concurrent normalization as well. Estimated saving was 20–80 µs. Run all positions with the checker fix, also check newly written and inactive rows and compare 16 heads on each owner to TP4. 1797582341 GDP 4584325115/6731808763/6731825147 exact at 2674.8/2536.3/2529.1 µs, slower than 32 workers. 1797582375 B4 and B16 alternative expert layouts passed. Timings B16 L5/L61 641/601 µs. Use production config ring for the B16 expert probes.

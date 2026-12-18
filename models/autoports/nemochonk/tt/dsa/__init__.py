@@ -100,6 +100,13 @@ def bind(
     filtered = index_mode in ("tp_filter", "tp_filter_dual")
     if filtered:
         index_mode = "tp_dual" if index_mode == "tp_filter_dual" else "tp_shared"
+    heads = index_mode in ("heads", "heads_filter")
+    batch_filter = index_mode in ("heads_filter", "owners_filter")
+    if index_mode == "owners_filter":
+        index_mode = "owners"
+    if heads:
+        assert kv.shape[-1] == 512 and input_stride == 2304 and output_stride == 1024
+        index_mode = "owners"
     dual = index_mode in ("dual", "owners", "tp_dual", "tp_both")
     paired = index_mode in ("tp_pair", "tp_both")
     if index_mode in ("tp_dual", "tp_pair", "tp_both"):
@@ -119,9 +126,9 @@ def bind(
         cb(30, 2),
         cb(31, groups),
         cb(32, 8 * groups),
-        cb(33, 8),
+        cb(33, 16 if heads else 8),
         cb(34, 1),
-        cb(35, 1),
+        cb(35, 2 if heads else 1),
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
@@ -137,7 +144,7 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
-    if filtered:
+    if filtered or batch_filter:
         cache_options.append(("FILTER_INDEX", "1"))
     if paired:
         assert not cache.TILED_INDEX, "Paired scoring uses a separate tilization buffer"
@@ -160,11 +167,14 @@ def bind(
             index_mode = "dual"
         else:
             assert batch == 1 and groups == 1
-        exchange = Exchange(mesh, available[0], peers, owners=owners)
+        returns = [packed(boundary), q, y] if heads else []
+        exchange = Exchange(mesh, available[0], peers, owners=owners, returns=returns)
         combined = cores.merge(exchange.cores)
-        cbs.append(cb(49, 2 if owners else 16, grid=combined))
+        cbs.append(cb(49, 8 if heads else 2 if owners else 16, grid=combined))
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))
         cache_options.append(("OWNER_INDEX" if owners else "TP_INDEX", "1"))
+    if heads:
+        cache_options.append(("DSA_OWNER_HEADS", "1"))
     if chronological or (exchange is not None and not owners):
         cache_options.append(("CHRONOLOGICAL", "1"))
     if groups > 1:

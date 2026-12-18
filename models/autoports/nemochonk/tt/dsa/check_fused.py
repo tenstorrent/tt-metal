@@ -59,6 +59,8 @@ def run(mesh, args):
         return ttnn.to_device(host, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     q, kv, _, ik, _ = projections(gold["attention_input"], w)
+    active = args.batch - args.inactive
+    assert active > 0 and 0 <= args.inactive < args.batch
     pages = max(args.positions) // 32 + 1
     slots = 32 * pages
     perm = torch.randperm(pages)
@@ -83,6 +85,8 @@ def run(mesh, args):
         assert 0 <= p < slots
         positions = (p - torch.arange(args.batch, dtype=torch.int32)).clamp_min(0)
         row = positions.long() % len(q)
+        touched = (all_pages[torch.arange(args.batch), positions // 32] * 32 + positions % 32).long()
+        positions[active:] = -1
         pos = upload(mesh, F.pad(positions[None], (0, 16 - args.batch), value=-1))
         if args.batch == 1:
             res = flat(mesh, 9, gold["input"][row[0]])
@@ -97,10 +101,19 @@ def run(mesh, args):
             return bind_mixer(layer, boundary, site, res, out, args.batch)
 
         reference = None
+        cache_reference = None
         for mode, tiled, schedule in product(args.modes, indices, args.schedules):
             layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
-            layer.stage.cache = (pos, table, cache, indices[tiled], 32)
+            if args.check_cache:
+                # A fresh allocation for each schedule prevents a previous
+                # program's writes from hiding a missing remote publication.
+                assert not (tiled or args.compressed)
+                poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
+                kv_pages, index_pages = (staged(a) for a in poisoned)
+            else:
+                kv_pages, index_pages = cache, indices[tiled]
+            layer.stage.cache = (pos, table, kv_pages, index_pages, 32)
             with patch.object(kv_format, "TILED_INDEX", tiled):
                 op, x, update = bind(0)
                 other, _, _ = bind(1)
@@ -128,12 +141,32 @@ def run(mesh, args):
                         "attention us: inputs, scan, select, QK, AV, subtotal, 3x(wait, receive to QK, AV), total",
                         marks[:, :64],
                     )
-                    for label, slots in (("raw", slice(64, 80)), ("normalized", slice(80, 86)), ("key", slice(86, 88))):
-                        intervals = marks[:, slots, :11].diff(dim=2) % (1 << 32)
+                    for label, region in (
+                        ("raw", slice(64, 80)),
+                        ("normalized", slice(80, 86)),
+                        ("key", slice(86, 88)),
+                    ):
+                        intervals = marks[:, region, :11].diff(dim=2) % (1 << 32)
                         show(f"{label} projection us: 2x(wait, norm, gather, matmul, output)", intervals)
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
-                assert check("update", update, gold["attention_output"][row])
+                assert check("update", update, gold["attention_output"][row[:active]])
+            if args.check_cache:
+                published = []
+                for tensor, expected in zip((kv_pages, index_pages), poisoned):
+                    for chip in ttnn.get_device_tensors(tensor):
+                        host = ttnn.to_torch(chip)
+                        writes = host[touched[:active]].clone()
+                        assert torch.isfinite(writes).all() and writes.abs().amax(dim=1).gt(0).all()
+                        # Compare all untouched bytes, including inactive rows.
+                        host[touched[:active]] = 0
+                        assert torch.equal(host.view(torch.int16), expected.view(torch.int16))
+                        published.append(writes.view(torch.int16))
+                if cache_reference is None:
+                    cache_reference = published
+                else:
+                    torch.testing.assert_close(published, cache_reference, atol=0, rtol=0)
+                print("verified KV and index writes", active, "active lanes")
             values = torch.stack(
                 [
                     ring.tile_rows_to_flat(ttnn.to_torch(t), args.batch * 3 * 3072).float()
@@ -167,6 +200,9 @@ def main():
             "shared",
             "tp_shared",
             "owners",
+            "heads",
+            "heads_filter",
+            "owners_filter",
             "tp_filter",
             "tp_filter_dual",
             "tp_dual",
@@ -177,10 +213,12 @@ def main():
     )
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
     parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
+    parser.add_argument("--inactive", type=int, default=0)
+    parser.add_argument("--check-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
-    assert "owners" not in args.modes or args.batch == 16
+    assert not {"owners", "heads", "owners_filter", "heads_filter"}.intersection(args.modes) or args.batch == 16
     assert args.batch == 1 or not set(args.modes) & {
         "tp",
         "tp_shared",

@@ -5,11 +5,12 @@
 
 void kernel_main() {
     using namespace dsa;
-    constexpr uint32_t batch = get_compile_time_arg_val(0), stride = get_compile_time_arg_val(1);
+    constexpr uint32_t batch = get_compile_time_arg_val(0);
+    [[maybe_unused]] constexpr uint32_t stride = get_compile_time_arg_val(1);
     const auto id = get_arg_val<uint32_t>(0) % N;
-    const auto group = get_arg_val<uint32_t>(0) / N;
-    const auto bx = get_arg_val<uint32_t>(1);
-    const auto y = get_arg_val<uint32_t>(2);
+    [[maybe_unused]] const auto group = get_arg_val<uint32_t>(0) / N;
+    [[maybe_unused]] const auto bx = get_arg_val<uint32_t>(1);
+    [[maybe_unused]] const auto y = get_arg_val<uint32_t>(2);
     [[maybe_unused]] const auto entry = index_clock();
 #ifdef INDEX_TIMING
     uint32_t samples[16] = {};
@@ -21,7 +22,7 @@ void kernel_main() {
     cb_reserve_back(TP_BUFFER, 1);
 #endif
     static_assert(batch % GROUPS == 0);
-    for (uint32_t t = 0; t < batch / GROUPS; ++t) {
+    for (uint32_t t = 0; t < rounds(batch); ++t) {
         cb_wait_front(INFO, 1);
         invalidate_l1_cache();
         const auto info = words(get_read_ptr(INFO));
@@ -87,24 +88,24 @@ void kernel_main() {
             if (valid < 32) {
                 auto p = words(s);
                 for (uint32_t c = valid; c < 32; ++c) {
-                    for (uint32_t h = 0; h < 4; ++h) {
+                    for (uint32_t h = 0; h < HEADS; ++h) {
                         p[(c / 16) * 256 + h * 16 + c % 16] = 0xf149f2ca;  // -1e30
                     }
                 }
             }
             const auto logits = get_write_ptr(LOGITS) + stripe * 128;
-            for (uint32_t h = 0; h < 4; ++h) {
+            for (uint32_t h = 0; h < HEADS; ++h) {
                 noc_async_write(s + h * 64, at(peer(h), logits), 64);
                 noc_async_write(s + h * 64 + 1024, at(peer(h), logits + 64), 64);
             }
         }
         noc_async_write_barrier();
         cb_pop_front(SCORES, GROUPS);
-        for (uint32_t h = 0; h < 4; ++h) {
+        for (uint32_t h = 0; h < HEADS; ++h) {
             signal(peer(h), 5);
         }
         noc_async_atomic_barrier();
-        if (id < 4) {
+        if (id < HEADS) {
             wait_for(5, N * (t + 1));
             cb_push_back(LOGITS, 2);
             cb_wait_front(PROBS, 2);
@@ -123,33 +124,59 @@ void kernel_main() {
             }
             noc_async_atomic_barrier();
         }
-        // The unused rows of P cannot affect the first four rows of PV.
-        wait_for(6, 4 * (t + 1));
+        // The unused rows of P cannot affect the active head rows of PV.
+        wait_for(6, HEADS * (t + 1));
         cb_push_back(P, GROUPS);
         cb_wait_front(PV, 8 * GROUPS);
-        cb_reserve_back(PARTIALS, 8);
-        // One worker contributes four rows of each 32-column slice. Eight
-        // workers fill a tile, ordered by worker, then head.
+        cb_reserve_back(PARTIALS, 8 * COMBINATIONS);
+        // Group each quartet of heads exactly as in the B1 PV reduction.
+        // Eight stripes fill a tile, ordered by stripe and then by head.
         for (uint32_t lane = 0; lane < GROUPS; ++lane) {
             const auto stripe = id * GROUPS + lane;
             const auto dst =
                 get_write_ptr(PARTIALS) + (stripe / 8) * 2048 + (stripe % 8 / 4) * 1024 + (stripe % 4) * 128;
             for (uint32_t d = 0; d < 8; ++d) {
                 const auto src = get_read_ptr(PV) + (lane * 8 + d) * 2048;
-                noc_async_write(src, at(peer(d + 4), dst), 128);
-                noc_async_write(src + 512, at(peer(d + 4), dst + 512), 128);
+                for (uint32_t quartet = 0; quartet < HEADS / 4; ++quartet) {
+#ifdef DSA_OWNER_HEADS
+                    const auto target = peer(d + 8 * (quartet / 2));
+                    const auto out = dst + 16384 * (quartet % 2);
+#else
+                    const auto target = peer(d + 4);
+                    const auto out = dst;
+#endif
+                    noc_async_write(src + 128 * quartet, at(target, out), 128);
+                    noc_async_write(src + 128 * quartet + 512, at(target, out + 512), 128);
+                }
             }
         }
         noc_async_write_barrier();
         cb_pop_front(PV, 8 * GROUPS);
-        for (uint32_t d = 0; d < 8; ++d) {
-            signal(peer(d + 4), 7);
+        constexpr uint32_t first = HEADS == 16 ? 0 : 4, end = HEADS == 16 ? 16 : 12;
+        for (uint32_t d = first; d < end; ++d) {
+            signal(peer(d), 7);
         }
         noc_async_atomic_barrier();
-        if (4 <= id && id < 12) {
+        if (combines(id)) {
             wait_for(7, N * (t + 1));
-            cb_push_back(PARTIALS, 8);
-            cb_wait_front(OUT, 1);
+            cb_push_back(PARTIALS, 8 * COMBINATIONS);
+            cb_wait_front(OUT, COMBINATIONS);
+#ifdef DSA_OWNER_HEADS
+            // Every worker returns two four-head slices. Group leader's
+            // first 8 KiB is the still-live Q inbox, second 8 KiB the result.
+            for (uint32_t r = 0; r < 2; ++r) {
+                const auto out = get_write_ptr(TP_BUFFER) + 8192 + 2048 * ((id / 8) * 2 + r);
+                for (uint32_t h = 0; h < 4; ++h) {
+                    const auto src = get_read_ptr(OUT) + r * 2048 + h * 32;
+                    const auto flat = out + h * 512 + (id % 8) * 64;
+                    noc_async_write(src, at(peer(0), flat), 32);
+                    noc_async_write(src + 512, at(peer(0), flat + 32), 32);
+                }
+            }
+            noc_async_write_barrier();
+            cb_pop_front(OUT, 2);
+            signal(get_arg_val<uint32_t>(68), TP_READY);
+#else
             for (uint32_t h = 0; h < 4; ++h) {
                 const auto src = get_read_ptr(OUT) + h * 32;
                 const auto flat = y + b * stride + h * 512 + (id - 4) * 64;
@@ -158,11 +185,12 @@ void kernel_main() {
             }
             noc_async_write_barrier();
             cb_pop_front(OUT, 1);
-            if (t + 1 == batch / GROUPS) {
+            if (t + 1 == rounds(batch)) {
                 signal(bx, 4);
             } else {
                 signal(peer(0), 3);
             }
+#endif
             noc_async_atomic_barrier();
         }
 #ifdef INDEX_TIMING
@@ -190,7 +218,7 @@ void kernel_main() {
         }
         previous = stop;
         samples[15] = stop - entry;
-        if (t + 1 == batch / GROUPS) {
+        if (t + 1 == rounds(batch)) {
             const auto address = get_write_ptr(RADIX);
             auto marks = words(address);
             for (uint32_t j = 0; j < 16; ++j) {

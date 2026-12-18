@@ -183,14 +183,14 @@ void kernel_main() {
 #endif
     compute_kernel_hw_startup(Q_RM, Q);
     const auto id = get_arg_val<uint32_t>(0) % N;
-    if (id < 4) {
+    if (id < HEADS) {
         cb_wait_front(ONES, 1);
     }
-    if (4 <= id && id < 12) {
+    if (combines(id)) {
         cb_wait_front(COMBINE, 1);
     }
     static_assert(batch % GROUPS == 0);
-    for (uint32_t t = 0; t < batch / GROUPS; ++t) {
+    for (uint32_t t = 0; t < rounds(batch); ++t) {
 #ifdef BFP8_CACHE
         if (id == 0) {
             packed_kv::convert<45, 46, 1>();
@@ -218,7 +218,7 @@ void kernel_main() {
             publish<SCORES>();
         }
         cb_pop_front(Q, 8);
-        if (id < 4) {
+        if (id < HEADS) {
             normalize();
         }
         cb_wait_front(P, GROUPS);
@@ -235,16 +235,18 @@ void kernel_main() {
         }
         cb_pop_front(P, GROUPS);
         cb_pop_front(KV, 16 * GROUPS);
-        if (4 <= id && id < 12) {
-            cb_wait_front(PARTIALS, 8);
+        if (combines(id)) {
+            cb_wait_front(PARTIALS, 8 * COMBINATIONS);
             configure(PARTIALS, COMBINE, OUT);
-            tile_regs_acquire();
-            matmul_init(COMBINE, PARTIALS);
-            for (uint32_t k = 0; k < 8; ++k) {
-                matmul_tiles(COMBINE, PARTIALS, 0, k, 0);
+            for (uint32_t r = 0; r < COMBINATIONS; ++r) {
+                tile_regs_acquire();
+                matmul_init(COMBINE, PARTIALS);
+                for (uint32_t k = 0; k < 8; ++k) {
+                    matmul_tiles(COMBINE, PARTIALS, 0, r * 8 + k, 0);
+                }
+                publish<OUT>();
             }
-            publish<OUT>();
-            cb_pop_front(PARTIALS, 8);
+            cb_pop_front(PARTIALS, 8 * COMBINATIONS);
         }
     }
 }

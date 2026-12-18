@@ -62,16 +62,16 @@ void kernel_main() {
     const auto scratch = get_write_ptr(SCRATCH);
     noc_async_read(pos.get_noc_addr(0), scratch, pos_bytes);
     // Fixed coefficient tiles can be prepared while the projections run.
-    if (id < 4) {
+    if (id < HEADS) {
         cb_reserve_back(ONES, 1);
         zero(get_write_ptr(ONES), 2048);
     }
-    if (4 <= id && id < 12) {
+    if (combines(id)) {
         cb_reserve_back(COMBINE, 1);
         zero(get_write_ptr(COMBINE), 2048);
     }
     noc_async_read_barrier();
-    if (id < 4) {
+    if (id < HEADS) {
         auto p = words(get_write_ptr(ONES));
         for (uint32_t f = 0; f < 4; ++f) {
             for (uint32_t c = 0; c < 8; ++c) {
@@ -80,7 +80,7 @@ void kernel_main() {
         }
         cb_push_back(ONES, 1);
     }
-    if (4 <= id && id < 12) {
+    if (combines(id)) {
         // [I4 I4 ... I4] @ stacked rows. Accumulate eight such products.
         auto p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(COMBINE));
         for (uint32_t h = 0; h < 4; ++h) {
@@ -97,6 +97,7 @@ void kernel_main() {
     static_assert(batch == 16 && GROUPS == 4);
     cb_reserve_back(TP_BUFFER, 1);
     invalidate_l1_cache();
+#ifndef DSA_OWNER_HEADS
     bool sparse_batch = false;
     for (uint32_t row = 0; row < batch; ++row) {
         sparse_batch |= static_cast<int32_t>(words(scratch)[row]) >= static_cast<int32_t>(TOPK);
@@ -106,6 +107,7 @@ void kernel_main() {
         noc_async_atomic_barrier();
     }
 #endif
+#endif
 #if defined(TP_INDEX) || defined(OWNER_INDEX)
     // The extra fabric worker publishes its rank during projection.
     wait_for(TP_RANK, 1);
@@ -113,7 +115,7 @@ void kernel_main() {
     const auto rank = words(get_semaphore(TP_RANK))[0] - 1;
 #endif
     static_assert(batch % GROUPS == 0);
-    for (uint32_t t = 0; t < batch / GROUPS; ++t) {
+    for (uint32_t t = 0; t < rounds(batch); ++t) {
 #ifdef OWNER_INDEX
         // Work on our own four users first. Their QK/PV tail overlaps
         // the broadcast of their selected IDs to the other three ranks.
@@ -145,7 +147,7 @@ void kernel_main() {
         }
         cb_reserve_back(Q_RM, 8);
         const auto query = get_write_ptr(Q_RM);
-        zero(query + 2048, 7 * 2048);
+        zero(query + HEADS * 512, (32 - HEADS) * 512);
         noc_async_read_barrier();
 #ifdef SHARE_TABLE
         if (shared) {
@@ -154,26 +156,34 @@ void kernel_main() {
 #endif
         invalidate_l1_cache();
         auto physical = [&](uint32_t token) { return words(pt)[token / block] * block + token % block; };
-        if (id == 0) {
-            wait_for(3, 1 + 8 * t);
-            if (active) {
-                const uint32_t tmp = scratch + 256;
-                noc_async_read(at(bx, get_arg_val<uint32_t>(68) + b * stride), tmp, 512);
-                noc_async_read(at(bx, get_arg_val<uint32_t>(69) + b * stride), tmp + 512, 512);
-                noc_async_read(at(bx, get_arg_val<uint32_t>(71) + b * stride), tmp + 1024, 256);
-                noc_async_read_barrier();
-                const auto slot = physical(absolute);
+        auto publish_cache = [&](uint32_t user, uint32_t slot) {
+            const uint32_t tmp = scratch + 256;
+            noc_async_read(at(bx, get_arg_val<uint32_t>(68) + user * stride), tmp, 512);
+            noc_async_read(at(bx, get_arg_val<uint32_t>(69) + user * stride), tmp + 512, 512);
+            noc_async_read(at(bx, get_arg_val<uint32_t>(71) + user * stride), tmp + 1024, 256);
+            noc_async_read_barrier();
 #ifdef BFP8_CACHE
-                packed_kv::store(cache, slot, tmp);
+            packed_kv::store(cache, slot, tmp);
 #else
-                noc_async_write(tmp, cache.get_noc_addr(slot), 1024);
+            noc_async_write(tmp, cache.get_noc_addr(slot), 1024);
 #endif
 #ifdef TILED_INDEX_CACHE
-                index_cache::store(keys, slot, tmp + 1024, tmp + 1280);
+            index_cache::store(keys, slot, tmp + 1024, tmp + 1280);
 #else
-                noc_async_write(tmp + 1024, keys.get_noc_addr(slot), 256);
+            noc_async_write(tmp + 1024, keys.get_noc_addr(slot), 256);
 #endif
-                noc_async_write_barrier();
+            noc_async_write_barrier();
+        };
+        if (id == 0) {
+            wait_for(3, 1 + 8 * t);
+#ifdef DSA_OWNER_HEADS
+            if (!group) {
+                signal(get_arg_val<uint32_t>(78), TP_READY);
+                noc_async_atomic_barrier();
+            }
+#endif
+            if (active) {
+                publish_cache(b, physical(absolute));
             }
 #ifdef BFP8_CACHE
             if (!active) {
@@ -187,11 +197,27 @@ void kernel_main() {
         } else {
             wait_for(4, t + 1);
         }
+#ifdef DSA_OWNER_HEADS
+        // Publish every user's KV on every rank for subsequent batch
+        // changes and prefix reuse. Only the owner needs the full page table.
+        if (id && id < 4) {
+            const auto user = ((rank + id) % 4) * GROUPS + group;
+            const auto other = words(scratch)[user];
+            if (static_cast<int32_t>(other) >= 0) {
+                const auto page = other / block;
+                noc_async_read(table.get_noc_addr(user) + (page / 16) * 64, scratch + 192, 64);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                publish_cache(user, words(scratch + 192)[page % 16] * block + other % block);
+            }
+        }
+#else
         if (active) {
             noc_async_read(at(bx, get_arg_val<uint32_t>(67) + b * stride), query, 2048);
         } else {
             zero(query, 2048);
         }
+#endif
         cb_reserve_back(INFO, 1);
         const auto info = get_write_ptr(INFO);
         words(info)[0] = count;
@@ -258,7 +284,23 @@ void kernel_main() {
         } else {
             cb_push_back(INFO, 1);
         }
-#ifdef OWNER_INDEX
+#ifdef DSA_OWNER_HEADS
+        if (id == 0) {
+            // Sender assembles the complete query here while the index runs.
+            wait_for(TP_ARRIVED, 4);
+            for (uint32_t i = 1; i < N; ++i) {
+                signal(peer(i), 4);
+            }
+            noc_async_atomic_barrier();
+        } else {
+            wait_for(4, 2);
+        }
+        if (active) {
+            noc_async_read(at(peer(0), get_write_ptr(TP_BUFFER)), query, 8192);
+        } else {
+            zero(query, 8192);
+        }
+#elif defined(OWNER_INDEX)
         const auto packet = get_write_ptr(TP_BUFFER) + wave * ROWS * 4;
         if (sparse_batch && local) {
             if (count > TOPK) {
