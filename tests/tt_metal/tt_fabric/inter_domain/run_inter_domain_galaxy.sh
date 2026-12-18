@@ -16,7 +16,7 @@ MGDS=$DIR/mesh_graph_descriptors
 SUITES=("$@")
 (( ${#SUITES[@]} )) || SUITES=(split relaying passthrough)
 for s in "${SUITES[@]}"; do
-    [[ $s == split || $s == relaying || $s == passthrough ]] || { echo "unknown suite $s" >&2; exit 2; }
+    [[ $s == split || $s == relaying || $s == passthrough || $s == debug ]] || { echo "unknown suite $s" >&2; exit 2; }
 done
 
 ROOT=${OUT:-$(mktemp -d)}
@@ -61,13 +61,20 @@ run() {
         sort -u | tr '\n' ';')
     note "$name rc=$rc $((SECONDS - start))s fabric_up=$up router_sync_throws=$sync stuck_eth=$stuck split=[$split]"
     if (( rc != 0 )); then
-        note "STOP: $name failed, logs in $OUT"
         grep -HE 'TT_THROW|TT_FATAL|terminate called|what\(\)|Failure|\[  FAILED  \]| critical | error ' "$OUT"/r?.log |
-            grep -vE 'fabric_unit_tests\(|End of error message' | head -n 60
+            grep -vE 'fabric_unit_tests\(|End of error message' | head -n "${ERROR_LINES:-60}"
         tail -n 20 "$OUT/run.log"
+        # debug: a failed check leaves the fabric up, so the next case can still run
+        if [[ ${KEEP_GOING:-} == 1 ]] && (( sync == 0 && stuck == 0 && up > 0 )); then
+            note "FAILED: $name, logs in $OUT; continuing"
+            FAILED=1
+            return
+        fi
+        note "STOP: $name failed, logs in $OUT"
         exit 1
     fi
 }
+FAILED=0
 
 for suite in "${SUITES[@]}"; do
     case $suite in
@@ -109,6 +116,16 @@ for suite in "${SUITES[@]}"; do
             TEST=AllAtOnce TT_METAL_FABRIC_TELEMETRY=1 run "${layout}_AllAtOnce" "$layout"
         done
         ;;
+    debug)
+        # pass-through with every failed pair logged, past failed checks; with telemetry each mesh's router channels
+        KEEP_GOING=1 ERROR_LINES=400
+        TEST=Sanity run quad_1x4_Sanity quad_1x4
+        TEST=Sanity TT_METAL_FABRIC_TELEMETRY=1 run quad_1x4_Sanity_telemetry quad_1x4
+        TEST=AllAtOnce TT_METAL_FABRIC_TELEMETRY=1 run quad_1x4_AllAtOnce quad_1x4
+        TEST=Sanity TT_METAL_FABRIC_TELEMETRY=1 run mixed_2x4_1x4_1x4_Sanity_telemetry mixed_2x4_1x4_1x4
+        TEST=Sanity run equal_Sanity dual_2x4
+        ;;
     esac
 done
+(( FAILED == 0 )) || { note "FAILED: see above"; exit 1; }
 note "ALL PASSED"

@@ -254,7 +254,7 @@
   cmd: |
     # info logging: the runner's summary reads fabric bring-up and splitting from the rank logs
     export TIMEOUT=300 TT_METAL_OPERATION_TIMEOUT_SECONDS=60 TT_LOGGER_LEVEL=info
-    OUT=generated/test_reports/inter_domain_galaxy ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_galaxy.sh passthrough
+    OUT=generated/test_reports/inter_domain_galaxy ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_galaxy.sh debug
   skus:
     bh_galaxy:
       timeout: 45
