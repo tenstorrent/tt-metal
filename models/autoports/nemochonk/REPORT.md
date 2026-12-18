@@ -1,4 +1,4 @@
-Current item: Test exact mixed GDP projection reuse in padding columns | Started 2026-12-18T20:52:16Z | Next: Review B1 BF16 long key routing and batch unpack completion | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Verify adapter prefix replay on the SWE KV pool | Started 2026-12-18T20:55:52Z | Next: Review million-context key schedules | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1120,3 +1120,5 @@ Concurrent flow-control and paired matmul changes for million-token prompt atten
 20:52 UTC. Estimate 0.14 h development and 0.025 h device. The largest B1 gap in 1797626619 combined is GDP at 2.1655 vs 1.3560 ms. Its 31 mixed layers still fetch 13 padding columns each. Replicate 12 BFP8_B columns into bank 7 and leave one unused, as for full BF16. Each omitted column saves 96 × 1088 bytes. Per-chip time bound 2.652 µs/layer, max-bank time −1.632 µs/layer or 51 µs/step. For B16 the same placement could expose 0–51 µs. Keep paced W2 and BF16 V projection widths unchanged. Exact validation against the unrebalanced mix on both paths.
 
 20:53 UTC. Mixed GDP trial staging 0.015 h. Simulated all rotations and target offsets for depth 4/10. The new mapping covers 147 distinct columns with the original format. Each of the eight BF16 rings wraps exactly and the W2 global pacing still uses the protected reader on every bank. Physical W1 read time at peak 39.840→37.188 µs (max bank 38.208).
+
+20:56 UTC. Prefix replay, estimate 0.035 h CPU + 0.06 h device. Actual 0.014 h to extend the offline launcher with a session-only mode using the selected snapshot count, check physical capacity and exercise 211+7 CPU checks. Require bitwise cold vs restored at all positions in addition to the fp32 gates. The 32-slot prompt-only pool, consumed eviction, T4096 and eight-lane shape target high reuse under SWE. Replay three teachers and five real xarray turns, with a maximum of 512 predictions per case. No direct timing gain assumed. An uncached prompt at 4096 costs around 0.49 s in 1797617933.

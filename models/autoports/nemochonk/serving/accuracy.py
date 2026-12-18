@@ -171,10 +171,13 @@ def main():
         pool = CacheSize(a.kv_tokens, a.capacity).slots // 32 - 1
     cases = []
     if a.session:
-        CacheSize(a.kv_tokens or a.context, a.capacity).check_prefix(16, a.chunk)
+        slots = int(os.environ.get("NEMO_PREFIX_SLOTS", "16"))
+        if slots < 1:
+            p.error("Session replay requires at least one prefix slot")
+        CacheSize(a.kv_tokens or a.context, a.capacity).check_prefix(slots, a.chunk)
         if a.chunk % 32:
             p.error("Use block-aligned session chunks")
-        os.environ["NEMO_PREFIX_SLOTS"] = "16"
+        os.environ["NEMO_PREFIX_SLOTS"] = str(slots)
         os.environ["NEMO_PREFIX_TAIL"] = str(int(a.prefix_tail))
         os.environ["NEMO_PREFIX_GENERATED"] = str(int(a.prefix_generated))
         for directory in a.directories:
@@ -206,6 +209,8 @@ def main():
             if a.session:
                 import vllm_tt_plugin
 
+                if model.prefix_slots != slots or model.generator.prefix.store.capacity != slots:
+                    raise AssertionError("Session snapshot capacity differs from launcher")
                 for group, prime in cases:
                     session(model, group, a.chunk, accepted=a.compare, clip=vllm_tt_plugin.prefix_hit_clip, prime=prime)
                 return

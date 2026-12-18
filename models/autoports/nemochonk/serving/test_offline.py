@@ -92,6 +92,21 @@ class Offline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "physical batch"):
             offline.resolve("decode --users 3 -- data".split())
 
+    def test_session(self):
+        flags = "--users 8 --context 131072 --kv-tokens 524288 --chunk 4096 --prefill-4096 --prefill-1024".split()
+        request = [*flags, "--prefix-slots", "32", "--prefix-consumed", "--prefix-tail", "--", "data"]
+        settings, args = offline.resolve(["session", *request])
+        self.assertEqual(settings.prefix_slots, 32)
+        self.assertTrue(settings.prefix_consumed)
+        self.assertEqual(args[:4], ["serving.accuracy", "data", "--session", "--prefix-tail"])
+        for kind in ("accuracy", "routes", "prompt", "decode"):
+            with self.assertRaisesRegex(ValueError, "Cold measurements"):
+                offline.resolve([kind, *request])
+        with self.assertRaisesRegex(ValueError, "prompt-only"):
+            offline.resolve(["session", *flags, "--", "data"])
+        with self.assertRaisesRegex(ValueError, "prompt-only"):
+            offline.resolve(["session", *flags, "--prefix-slots", "32", "--prefix-generated", "--", "data"])
+
     def test_no_overrides(self):
         for argument in offline.RESERVED:
             with self.assertRaises(ValueError):

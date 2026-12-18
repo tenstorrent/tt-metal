@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run a cold adapter measurement or seeded decode with the launcher's resolved model settings.
 
-Use job.py serving.offline {prompt,accuracy,routes,decode} SERVER_FLAGS -- INPUTS MEASUREMENT_FLAGS.
+Use job.py serving.offline {prompt,accuracy,routes,decode,session} SERVER_FLAGS -- INPUTS MEASUREMENT_FLAGS.
 A dry run is CPU-only. The model and physical traces are configured before
 importing any worker code, just as they are on the HTTP path.
 """
@@ -17,6 +17,7 @@ from . import launch
 MODULES = {
     "decode": "tt.bench",
     "prompt": "tt.bench_prompt",
+    "session": "serving.accuracy",
     "accuracy": "serving.accuracy",
     "routes": "serving.routes",
 }
@@ -34,6 +35,8 @@ RESERVED = {
     "--page-order",
     "--sizes",
     "--session",
+    "--prefix-tail",
+    "--prefix-generated",
     "--paired-mode",
 }
 
@@ -51,7 +54,15 @@ def resolve(argv):
     if striped:
         options.remove("--striped-tail")
     opt = launch.options(options)
-    if opt.standin or opt.prefix_slots or opt.path.resolve() != launch.DEFAULT_PATH.resolve():
+    if opt.standin or opt.path.resolve() != launch.DEFAULT_PATH.resolve():
+        raise ValueError("Measurements use the pinned real checkpoint")
+    if kind == "session":
+        if not opt.prefix_slots or not opt.prefix_prompt_only or opt.prefix_retire:
+            raise ValueError("Session measurements require prompt-only snapshots without retirement")
+        rest.append("--session")
+        if opt.prefix_tail:
+            rest.append("--prefix-tail")
+    elif opt.prefix_slots:
         raise ValueError("Cold measurements use the pinned real checkpoint with no prefix snapshots")
     if striped and opt.context != 1048576:
         raise ValueError("Use --striped-tail with the million-token profile")
