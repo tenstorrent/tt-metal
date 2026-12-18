@@ -26,10 +26,12 @@
 #include <tt-metalium/workload/program.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "distributed/mesh_workload_impl.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/dispatch/dry_run_device.hpp"
 #include "program_impl.hpp"
 #include "slow_dispatch.hpp"
 
@@ -214,6 +216,11 @@ void EnqueueMeshWorkload(
         device.id());
     // Short-circuit for inactive MeshDevices (no-op), as distributed::EnqueueMeshWorkload does.
     if (device.get_device_ids().empty()) {
+        return;
+    }
+    // A dry run launches nothing, as there: the workload's kernel builds are queued (experimental/dry_run.hpp).
+    if (internal::dry_run::active(&device)) {
+        workload.impl().queue_builds(&device);
         return;
     }
     auto* sd_mesh_cq = dynamic_cast<distributed::SDMeshCommandQueue*>(&mesh_cq);
