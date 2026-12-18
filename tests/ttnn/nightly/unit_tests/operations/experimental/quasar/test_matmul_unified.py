@@ -1667,8 +1667,14 @@ def test_auto_config_batched_a_unbatched_b(device, sharded_out):
         ((1, 400, 32), (1, 32, 400), (416, 416), False),
         ((1, 400, 32), (1, 32, 128), (416, 128), False),
         ((1, 512, 32), (1, 32, 512), (512, 512), False),
-        # Fused M = 4 * 13 = 52 tiles keeps the per-batch cap (4 block rows) and fits every Quasar grid (<= 4 rows).
-        ((4, 400, 32), (32, 400), (416, 416), False),
+        # Fused M = 4 * 13 = 52 tiles keeps the per-batch cap (4 block rows); on Quasar the output grid is 4 rows.
+        pytest.param(
+            (4, 400, 32),
+            (32, 400),
+            (416, 416),
+            False,
+            marks=pytest.mark.requires_grid_size((1, 4)),
+        ),
         # Fused M = 5 * 13 = 65 tiles needs five block rows to get the 416-row shard (skipped on 4-row grids).
         pytest.param(
             (5, 400, 32),
