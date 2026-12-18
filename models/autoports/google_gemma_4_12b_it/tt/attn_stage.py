@@ -467,14 +467,15 @@ class AttnStage:
                 )
             )
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
+        KVD = int(os.environ.get("ATTN_KVDEPTH", "3"))
         CT = KB * HDT
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
         nblk = (PMAX + 31) // 32
         cbs = [
             _cb(CB_PLAN, crs, 1),
-            _cb(CB_K, crs, 2 * CT, b8),
-            _cb(CB_V, crs, 2 * CT, b8),
+            _cb(CB_K, crs, KVD * CT, b8),  # KVD chunks: one in compute, up to two being read
+            _cb(CB_V, crs, KVD * CT, b8),
             _cb(CB_MASK, crs, KB),
             _cb(CB_SCAL, crs, 1),
             _cb(CB_ZERO, crs, 1),
