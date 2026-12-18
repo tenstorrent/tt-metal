@@ -1,4 +1,4 @@
-Current item: Balance contiguous index shards above 512K on captured prompts | Started 2026-12-18T19:33:42Z | Next: Check server steps with long concurrent prompts | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Measure admission and interleaved decode during simultaneous long prompts | Started 2026-12-18T19:35:13Z | Next: Select the largest TTFT improvement with matched accuracy | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1912,3 +1912,9 @@ Estimate 0.11 h plus 0.10 h device. The MoE trial CLI can request BFP8_B W1 for 
 Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.04 µs/query, scan 16.30, of which shared 12.64. HiFi4 tiled floor 1.47 and the last shard's NoC service bound 3.36 for ~3968 shared pages. On 7/8 layers the last scan finished on shard 5. Shard 3 was also consistently late, 14.6–16.2 vs 13.4–15.1 for 0–2. Transfer 6/144 of pages above 524288 out of shard 5 and 4/144 out of shard 3 to 0–2,4 in proportions 3/3/3/1. Preserve sorted non-overlapping ranges and all pilot and cutoff conditions. At 811008 shorten the last shard by ~373 pages (0.60–1.19 µs at half to full average tail cost), keep over 122880 in that shard to reuse its five pilot samples at the 81920 cutoff. Estimate 0.15 h engineering + 0.04 h replay.
 
 19:34 UTC. Prototype 0.017 h. C++ UBSan using common.hpp checked 3151872 shard intervals across every changed sequence length for contiguity, legal pilot reads, nonoverlap, available shared intervals, multicast pair alignment, final cutoff room and deferred score storage. Observed maximum lag 13 pages of 14. At window end 811520, shard widths 141216,141248,141248,127264,137248,123296.
+
+### Scheduler share with simultaneous long prompts
+
+19:36 UTC. Estimate 0.08 h replay model, 0.08 h device. In 1797622135 the first 32768-token prompt completed in 4.42 s and spent 67.88 s reaching 128 output tokens during continuous arrival of other prompts. The last waited 70.73 s for its first token and 2.66 s to finish. The TT scheduler plugin has a bounded policy, default two prompt steps then one decode. serving/interleave.py charges complete prompt service from solo TTFT and observed consecutive decode launch intervals by bucket. Baseline B16 predictions 4.35/37.07 s and 19.26/3.63 tokens/s at 4096/32768 vs 4.40/37.45 and 19.17/3.58. One prompt step to eight decode steps predicts 5.21/41.52 s, 20.00/14.64 tokens/s and elapsed 12.46/80.07 instead of 11.00/72.53 s. Test that compromise. A higher share serializes too much of the 4K batch. Plan to retain the throughput-oriented schedule unless measured progress during long prompts justifies the increased wait for new requests. CPU estimate took 0.015 h.
+
+1797622382 983d1b067a, B1 compact KV C1048576 XOR, key network 4, matched route control. 9.2522/9.2961 ms forward/sampled, 68.31/67.99%. Sampled gain 482 µs vs 1797618726, about 60 µs per DSA layer.
