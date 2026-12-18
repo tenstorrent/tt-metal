@@ -1614,6 +1614,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                             a[tot++] = lp[1 + e];
                         }
                     }
+                    stamp<cb_ts>(50);  // gathered (profiling split: gather / quickselect)
                     if (QSA_LDMSEL && QSA_LDM && tot >= TOPK) {
                         Tq = qsa_select_ldm(a, tot, TOPK, lbuf + 1024, gt, eq);
                     } else {
@@ -1692,6 +1693,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     invalidate_l1_cache();
                     if (nr == 1) {
                         stamp<cb_ts>(29);
+                    }
+                    if (nr == 2) {
+                        stamp<cb_ts>(51);  // round-2 lists all in
                     }
                     uint32_t tot = 0;
                     for (uint32_t s2 = 0; s2 < c.G; s2++) {
@@ -1780,6 +1784,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                         T0 = tot > rk ? sel_lists(rk, g0, e0) : 0;
                         rm[0] = 3;
                         rm[1] = T0;
+                        stamp<cb_ts>(50);                // round-1 threshold
                     } else if (tot < TOPK && T0 != 0) {  // sample overshot: all valid keys
                         T0 = 0;
                         rm[0] = 3;
@@ -1803,6 +1808,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                     break;
                 }
                 const uint32_t t0 = p32(res)[1];
+                if (nr == 1) {
+                    stamp<cb_ts>(52);  // round-1 result in (member)
+                }
                 n = 0;
                 for (uint32_t i = 0; i < nkeys; i++) {
                     const uint32_t key = kp[i];

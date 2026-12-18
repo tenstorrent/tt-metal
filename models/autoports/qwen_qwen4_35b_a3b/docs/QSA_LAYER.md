@@ -449,30 +449,26 @@ Not kept:
   - To come back, the bins must fit inside the 1024 words, or the stack need must be measured first.
 - **QSA_SGSEL** (sampled two-round gather select for G > 8 and nb > 1024, aimed at the B1 32K radix at about 56 µs): built (b8fef112e38) but never run on the device. It requires QSA_LDMSEL, so it is inactive.
 
-## Token-contiguous K/V layout (design note, r76): not worth building after PLIST
+## Token-contiguous K/V layout (design note, r76 / r80): not built, bound -325 µs per layer at B32 32K
 
-**Verdict.** The bound now says about 0 gain, so do not build it. The note below is kept for when the chunk loop stops being compute-bound.
+**Verdict.** Not built for lack of time (about 16 to 20 h). The r80 bound is large at B=32, but it is before the cost of a decode tilize.
 
-- **Bound.** QSA_XREAD2K replaces each block's 32 reads of 128 B with one 2 KB read, which is exactly what this layout would issue. The math is unchanged and the results are wrong (bound only). Measured on frozen efac9108c01, r76, with PLIST on:
+- **Bound (r80, frozen 3a773dd52f3, NOSELDBG).** QSA_XREAD2K replaces each block's 32 reads of 128 B with one 2 KB read, which is the read this layout would issue. The math is unchanged and the results are wrong (bound only).
 
-| case | as-is | 2 KB reads | delta |
+| case | as-is | 2 KB reads | no reads |
 |---|---|---|---|
-| B32 32K | 1193.0 µs | 1187.7 µs | -5 µs |
-| B32 4K | 777.9 µs | 774.4 µs | -3.5 µs |
-| B1 32K | 261.8 µs | 262.1 µs | 0 |
-| B1 4K | 242.5 µs | 242.6 µs | 0 |
+| B32 32K | 1110.4 µs | 785.2 µs (-325) | 783.5 µs |
+| B32 4K | 767.2 µs | 554.5 µs (-213) | 553.2 µs |
+| B1 32K | 260.5 µs | 245.6 µs (-15) | 242.8 µs |
+| B1 4K | 241.7 µs | 231.8 µs (-10) | 229.4 µs |
 
-- **Why the earlier bound no longer holds.** Before PLIST (r70) the same bound was 1459 → 1033 µs. That gap came from the chunk plan's 8192-key passes, which held back the request issue. With the compact list (PLIST, B32 32K 1461 → 1193 µs, whole model -2.7 ms per step with ROUTES=text), the K/V phase is about 570 µs at B32 32K.
-  - That is 64 chunks per user on one core, about 8.9 µs per chunk.
-  - It is paced neither by the read requests nor by the TRISC math. In r77, QSA_XNOCOMP (no TRISC chunk math) gives 1109.3 µs against 1111.5 µs as-is (no selection debug).
-  - That leaves the data-movement side's per-block work: the plan walk, page-table lookups, per-block read issue, the bias and zero fill per slot, and the CB handshakes. That is about 1.1 µs per selected block per core. The r70 "neither" run (no reads, no math) had already put the DM floor of this loop at about 400 µs.
-  - The layout would not remove that work. It would also add a tilize on the TRISC.
-- **The levers that remain at B32 32K:**
-  - Profile and cut the per-block DM path.
-  - More ATT cores per user (G = 2 to 3 using the idle HC/PROJ cores), which divides that per-core work.
-  - 64-token chunks, which halve the per-chunk fixed costs.
+- **Per step (×10 layers):** B32 32K -3.3 ms, B32 4K -2.1 ms, B1 -0.10 to -0.15 ms.
+- **The r76 bound (about 0) was wrong.** It changed only gather_blk, while most selected blocks go through the coalesced RunGather::flush path. The r77 conclusion that the loop was DM-bound rested on the same miss.
+- **KVPROF (r79) confirms reads are the cost.** At B32 32K the K loop is 623 µs, of which 437 µs is block emit, which is the read issue. With no reads, emit is 48 µs.
+- **With 2 KB reads the loop turns TRISC-bound.** Reserve waits grow: K 3 to 50 µs, V 15 to 116 µs. The decode tilize this layout needs (16 tiles per 32-token chunk) lands on that same TRISC, so part of the gain goes back. Not measured.
+- **QSA_KVSTATE** (stateful NOC reads, r80, bit-identical) takes part of the same read cost without a layout change: B32 32K 1110 → 1024 µs, 4K 767 → 684 µs. It is default on at G == 1.
 
-The design, for when the chunk loop is no longer compute-bound:
+The design:
 
 - **Layout.**
   - K and V become ROW_MAJOR [nbs, 1, 16, 1024] bf16. One 2 KB page row holds 4 tokens × 256 dims, so a 4-token block is one contiguous 2 KB row.
@@ -490,7 +486,7 @@ The design, for when the chunk loop is no longer compute-bound:
   - Tooling: tests/test_prefill.py:174, tests/debug_snapshot.py:72, tests/acc_decode.py:684, and the Kp/Vp builder in tests/test_fused_qsa_layer.py.
   - generator_vllm.py touches only GDN/indexer state, not K/V, so it does not change.
 - **DRAM.** The persistent cost is 0: a [16, 1024] RM page is 32 KB, the same as the 16-tile page. The only addition is prefill's transient TILE gather.
-- **Effect.** B1 4K and B1 32K: 0 (bound above; the B=1 K/V phase is about 20 to 40 µs spread over 43 cores). B32 4K: -3.5 µs; B32 32K: -5 µs per layer, about -0.05 ms per step, before the tilize cost, which would more than cancel it.
+- **Effect (r80 bound, before the tilize).** B1 4K -10 µs and B1 32K -15 µs per layer. B32 4K -213 µs and B32 32K -325 µs per layer, or -2.1 / -3.3 ms per step.
 - **Hours.** About 16 to 20: decode reader, writer and TRISC tilize about 6; prefill RM fill and tilized gather on both paths about 6; tooling readers about 2; tests and whole-model checks about 4.
 - **Test plan.**
   - Keep a QSA_KVRM switch during the work.

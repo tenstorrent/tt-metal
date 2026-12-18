@@ -804,6 +804,10 @@ def main():
                                 )
                             )
                     print(f"chip{c} radix rounds after keys (sent, all in, merged, back) us: {rr}")
+                    print(
+                        f"chip{c} gather/sampled select us after keys: leader s50 {us(st[ld, 1, 50])}, "
+                        f"s51 {us(st[ld, 1, 51])}, member s52 max {us(st[A, 1, 52].max())}"
+                    )
         if int(os.environ.get("MASKCHK", "0")):  # active-slot mask: random half of the users inactive
             from tt.fused.common import active_tensor, write_active
 
