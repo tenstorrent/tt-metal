@@ -33,6 +33,9 @@ constexpr uint32_t B = get_named_compile_time_arg_val("chunk");          // colu
 constexpr uint32_t G = get_named_compile_time_arg_val("group");          // cores per group = DRAM banks (8)
 constexpr uint32_t WT = get_named_compile_time_arg_val("wt");            // column tiles per row (96)
 constexpr uint32_t UB = get_named_compile_time_arg_val("u_bytes");       // u tile bytes (2048 bf16, 4096 fp32)
+// ablation (timing only, tests): 1 no SFPU math, 2 no unpack/pack in pass 1 / 2 (CB handshakes only),
+// 4 no DRAM reads of X / u, 8 no DRAM writes of X' / h
+constexpr uint32_t ABL = get_named_compile_time_arg_val("abl");
 constexpr uint32_t FB = 4096;
 constexpr uint32_t HB = 2048;
 constexpr uint32_t NCH = NCOL / B;

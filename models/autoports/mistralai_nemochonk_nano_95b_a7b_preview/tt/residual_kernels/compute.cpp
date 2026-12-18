@@ -50,7 +50,7 @@ void kernel_main() {
                 cb_wait_front(CB_U, B);
                 cb_reserve_back(CB_XO, 3 * B);
             }
-            for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t b = 0; b < B && !(ABL & 2); ++b) {
                 const uint32_t c = ch * B + b;
                 tile_regs_acquire();
                 cp_init(CB_X);
@@ -61,10 +61,12 @@ void kernel_main() {
                     cp_init(CB_U);
                     copy_tile(CB_U, b, 3);
                 }
-                MATH(({
-                    rks::init();
-                    rks::pass1<WR, NR>(kc);
-                }));
+                if constexpr (!(ABL & 1)) {
+                    MATH(({
+                        rks::init();
+                        rks::pass1<WR, NR>(kc);
+                    }));
+                }
                 tile_regs_commit();
                 tile_regs_wait();
                 if constexpr (WR) {
@@ -175,17 +177,19 @@ void kernel_main() {
             for (uint32_t q = 0; q < NR; ++q) {
                 for (uint32_t ch = 0; ch < NCH; ++ch) {
                     cb_reserve_back(CB_H, B);
-                    for (uint32_t b = 0; b < B; ++b) {
+                    for (uint32_t b = 0; b < B && !(ABL & 2); ++b) {
                         const uint32_t c = ch * B + b;
                         tile_regs_acquire();
                         cp_init(CB_A);
                         copy_tile(CB_A, q * NCOL + c, 0);
                         copy_tile(CB_RS, q, 1);
                         copy_tile(CB_G, q * NCOL + c, 2);
-                        MATH(({
-                            rks::init();
-                            rks::pass2();
-                        }));
+                        if constexpr (!(ABL & 1)) {
+                            MATH(({
+                                rks::init();
+                                rks::pass2();
+                            }));
+                        }
                         tile_regs_commit();
                         tile_regs_wait();
                         pack_reconfig_data_format(CB_H);

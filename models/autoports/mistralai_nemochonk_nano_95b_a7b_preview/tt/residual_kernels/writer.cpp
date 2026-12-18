@@ -32,7 +32,7 @@ void kernel_main() {
                 cb_wait_front(CB_XO, 3 * B);
                 const uint32_t src = get_read_ptr(CB_XO);
                 const uint32_t o = base + ch * B;
-                for (uint32_t s = 0; s < 3; ++s) {
+                for (uint32_t s = 0; s < 3 && !(ABL & 8); ++s) {
                     noc_async_write(src + s * B * FB, get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), B * FB);
                 }
                 noc_async_writes_flushed();
@@ -61,7 +61,9 @@ void kernel_main() {
                 for (uint32_t ch = 0; ch < NCH; ++ch) {
                     cb_wait_front(CB_H, B);
                     const uint32_t o = base + ch * B;
-                    noc_async_write(get_read_ptr(CB_H), get_noc_addr_from_bank_id<true>(k, ah[q] + o * HB), B * HB);
+                    if constexpr (!(ABL & 8)) {
+                        noc_async_write(get_read_ptr(CB_H), get_noc_addr_from_bank_id<true>(k, ah[q] + o * HB), B * HB);
+                    }
                     noc_async_writes_flushed();
                     cb_pop_front(CB_H, B);
                 }

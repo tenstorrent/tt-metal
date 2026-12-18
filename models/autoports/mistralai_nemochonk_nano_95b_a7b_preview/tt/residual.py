@@ -70,7 +70,8 @@ class ResidualKernels:
     chunk: column tiles per CB push; nbuf: chunks of buffering in the X / u / X' / h CBs; read_noc: NoC of the
     readers (NCRISC; the writers take the other): "0", "1", or "mix" (odd groups on NOC1)."""
 
-    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3, read_noc: str | None = None):
+    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3, read_noc: str | None = None,
+                 abl: int = 0):
         self.mesh = mesh
         self.G = mesh.dram_grid_size().x
         nopt = len(mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0))
@@ -83,6 +84,7 @@ class ResidualKernels:
         self.B = chunk
         self.nbuf = nbuf
         self.read_noc = read_noc or os.environ.get("NEMO_RESID_NOC", "0")
+        self.abl = abl  # ablation bits (timing only; residual_kernels/resid_common.h)
         assert self.ncol % chunk == 0
         self.slots = placement(mesh, per_bank)
         self.cores = [self.slots[k][m] for m in range(per_bank) for k in range(self.G)]
@@ -94,7 +96,7 @@ class ResidualKernels:
         G, B, nb, ncol = self.G, self.B, self.nbuf, self.ncol
         rs = crs(self.cores)
         named = [("nreads", nr), ("write", int(write)), ("ncol", ncol), ("chunk", B), ("group", G), ("wt", WT),
-                 ("u_bytes", 4096 if ufp32 else 2048)]
+                 ("u_bytes", 4096 if ufp32 else 2048), ("abl", self.abl)]
         cbs = []
 
         def cb(i, dt, pages):

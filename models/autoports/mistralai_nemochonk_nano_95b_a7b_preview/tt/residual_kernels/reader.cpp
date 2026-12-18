@@ -38,10 +38,10 @@ void kernel_main() {
             }
             // a core's column tiles of one row are consecutive pages of its bank: one read of B tiles per tensor
             const uint32_t o = base + ch * B;
-            for (uint32_t s = 0; s < 3; ++s) {
+            for (uint32_t s = 0; s < 3 && !(ABL & 4); ++s) {
                 noc_async_read(get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), dx + s * B * FB, B * FB);
             }
-            if constexpr (WR) {
+            if constexpr (WR && !(ABL & 4)) {
                 noc_async_read(get_noc_addr_from_bank_id<true>(k, au + o * UB), du, B * UB);
             }
             noc_async_read_barrier();
