@@ -168,6 +168,16 @@ void kernel_main() {
         noc_semaphore_wait_min(complete, peers + pass * dk);
 #endif
         cb_push_back(x, kt * groups);
+#ifdef NEMO_DEFER_STATE
+        if (pass) {
+            // All 12 collectors have drained their writes before signaling
+            // this worker. Each gate owner releases the eight pairs it serves.
+            for (uint32_t i = 0; i < get_arg_val<uint32_t>(gate_args + 1); ++i) {
+                noc_semaphore_inc(remote(gate_args + 2 + i, get_semaphore(7)), 1);
+            }
+            noc_async_atomic_barrier();
+        }
+#endif
 #if defined(NEMO_TILED_READOUT) && !defined(NEMO_SCATTER_READOUT)
         // Preserve the boundary handshake, overlapping it with W2 startup.
         if (pass) {

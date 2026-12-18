@@ -34,7 +34,12 @@ def bind_mixer(layer, b, site, res, out, batch):
         batch_gather = 5 if batch == 16 else 0
     tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
     scatter = tiled and getattr(stage, "scatter_readout", False)
+    defer_state = tiled and getattr(stage, "defer_state", False)
+    if defer_state:
+        assert overlap and stage.paired_conv and not scatter and not getattr(stage, "local_input", False)
     readout = [("NEMO_TILED_READOUT", str(rows))] if tiled else []
+    if defer_state:
+        readout.append(("NEMO_DEFER_STATE", "1"))
     if scatter:
         readout.append(("NEMO_SCATTER_READOUT", "1"))
     local = striped and batch == 16 and getattr(stage, "local_input", False)
@@ -110,6 +115,9 @@ def bind_mixer(layer, b, site, res, out, batch):
                 fragment[2].defines = [*fragment[2].defines, *readout]
                 if not scatter:
                     signals.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
+            if defer_state:
+                assert both_gates
+                signals.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
             if timing:
                 assert striped and len(ready) == 48
                 fragment[0].defines = [*fragment[0].defines, *timing, ("NEMO_TIMED_READER", "1")]

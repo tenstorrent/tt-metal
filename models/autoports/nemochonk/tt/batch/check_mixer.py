@@ -41,6 +41,7 @@ def run(
     both_gates=False,
     scatter_readout=False,
     paired_conv=False,
+    defer_state=False,
     inactive=False,
 ):
     mesh = b.mesh_device
@@ -112,6 +113,7 @@ def run(
                 layer.stage.both_gates = False
                 layer.stage.scatter_readout = False
                 layer.stage.paired_conv = False
+                layer.stage.defer_state = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -134,6 +136,7 @@ def run(
             layer.stage.both_gates = both_gates
             layer.stage.scatter_readout = scatter_readout
             layer.stage.paired_conv = paired_conv
+            layer.stage.defer_state = defer_state
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         if inactive:
@@ -179,6 +182,7 @@ def run(
                     ("reader", events[32:80, 1:7]),
                     ("read/history/conv", events[32:80, 7:13]),
                     ("writer", events[80:128, 1:5]),
+                    *([("release", events[80:128, 5:6])] if defer_state else []),
                 ]:
                     print(f"rank {rank} {phase} max us", (data.amax(0) * 10).round().div(10).tolist())
             layer.stage.batch_profile = None
@@ -204,9 +208,13 @@ def main():
     p.add_argument("--both-gates", action="store_true")
     p.add_argument("--scatter-readout", action="store_true")
     p.add_argument("--paired-conv", action="store_true")
+    p.add_argument("--defer-state", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if a.defer_state:
+        assert not a.scatter_readout
+        a.paired_conv = a.tiled_readout = True
     if a.paired_conv:
         assert a.batches == [16] and a.control and not a.local_input
         a.both_gates = True
@@ -260,6 +268,7 @@ def main():
                     a.both_gates,
                     a.scatter_readout,
                     a.paired_conv,
+                    a.defer_state,
                     inactive,
                 )
     finally:

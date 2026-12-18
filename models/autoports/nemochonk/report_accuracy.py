@@ -56,7 +56,11 @@ def evaluate(job, root):
     results = []
     restored = set()
     for line in (job / "output.log").read_text().splitlines():
-        if line.startswith("accuracy "):
+        if line.startswith("concurrent accuracy teacher_"):
+            _, _, filename, data = line.split(maxsplit=3)
+            key, start = filename.removeprefix("teacher_").rsplit("_", 1)
+            results.append(check(job, root, key, int(start), json.loads(data), False))
+        elif line.startswith("accuracy "):
             _, key, start, data = line.split(maxsplit=3)
             results.append(check(job, root, key, int(start), json.loads(data), False))
         elif line.startswith("session "):

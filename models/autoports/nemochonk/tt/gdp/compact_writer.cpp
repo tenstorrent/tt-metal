@@ -88,6 +88,10 @@ void kernel_main() {
     }
 #ifdef NEMO_PAIRED_CONV
     // Both users' states arrive after both readouts are delivered.
+#ifdef NEMO_DEFER_STATE
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7)), 1);
+    stamps.mark(5);
+#endif
     write_state(0);
     write_state(1);
 #endif
