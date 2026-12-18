@@ -121,7 +121,7 @@ def read_chains(md, p0, k=None):
     read is in. Keeps ~3 streams per bank instead of ~12-20 (hardware.md: 24-33 readers near the banks reach
     ~475 GB/s, 110+ ~300-380). Per core: [wait, succ x, succ y] for wp, then for wo (succ x 0xFFFF: none).
     GDN_CHAINS=0 disables (no waits)."""
-    k = int(os.environ.get("GDN_CHAINS", "3")) if k is None else k
+    k = int(os.environ.get("GDN_CHAINS", "0")) if k is None else k
     out = {i: [0, 0xFFFF, 0] + [0, 0xFFFF, 0] for i in range(110)}
     if k <= 0:
         return out
@@ -233,7 +233,8 @@ def build(md, L, li, t, B, p0, par=0):
         ("dp_noc", int(os.environ.get("GDN_DP_NOC", "0")))
     ]  # 0 own NOC (measured best at B=1 and 32), 1 other, 2 by B
     named += [
-        ("rd_cap", int(os.environ.get("GDN_RD_CAP", "8")))
+        ("rd_cap", int(os.environ.get("GDN_RD_CAP", "8"))),
+        ("rd_split", int(os.environ.get("GDN_RD_SPLIT", "3"))),  # every 3rd weight chunk over the other NOC
     ]  # HC weight-read chunks in flight (8 best: xf 52 us vs 59-69)
     allc = list(range(110))
     cores = crs([core(i) for i in allc])

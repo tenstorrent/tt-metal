@@ -265,6 +265,13 @@ struct MixPoll {
     }
 };
 
+// reads in flight on one NOC (dynamic NOC mode: both DM RISCs' issue counters)
+FORCE_INLINE uint32_t rd_inflight(uint32_t nc) {
+    return get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(nc) +
+           get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(nc) -
+           NOC_STATUS_READ_REG(nc, NIU_MST_RD_RESP_RECEIVED);
+}
+
 // bank-packed blob read in chunks of 8 tiles with a poll between chunks: one big noc_async_read stalls the issuing
 // RISC until all its requests are out, which held the mix semaphores (r, h) back by ~10 us
 FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, uint32_t n, MixPoll& mp) {
@@ -272,19 +279,20 @@ FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, u
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
     // at most rd_cap chunks in flight on this NOC (dynamic NOC mode counters), so the issue never blocks: poll instead
-    auto inflight = [] {
-        return get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index) +
-               get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index) -
-               NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
-    };
-    for (uint32_t i = 0; i < n; i += 8) {
-        while (inflight() >= NCT("rd_cap")) {
+    // every rd_split-th chunk goes over the other NOC (hardware.md: ~2:1 over NOC1:NOC0 streams faster than NOC1 only)
+    for (uint32_t i = 0, k = 0; i < n; i += 8, k++) {
+        const uint32_t nc = (NCT("rd_split") && k % NCT("rd_split") == NCT("rd_split") - 1) ? 1 - noc_index : noc_index;
+        while (rd_inflight(nc) >= NCT("rd_cap")) {
             mp.poll();
         }
         const uint32_t m = n - i < 8 ? n - i : 8;
-        noc_async_read(g.get_noc_addr(p0 + i * 8), get_write_ptr(cb) + i * tsz, m * tsz);
+        noc_async_read(g.get_noc_addr(p0 + i * 8, 0, nc), get_write_ptr(cb) + i * tsz, m * tsz, nc);
         mp.poll();
     }
+}
+FORCE_INLINE void read_barrier_both() {
+    noc_async_read_barrier(noc_index);
+    noc_async_read_barrier(1 - noc_index);
 }
 
 // DRAM read chain (k concurrent readers per bank, tools: gdn_layer.py read_chains): wait for the predecessor's
@@ -300,7 +308,7 @@ FORCE_INLINE void chain_read(uint32_t sem_id, uint32_t a, MixPoll* mp, Issue iss
         }
     }
     issue();
-    while (!ncrisc_dynamic_noc_reads_flushed(noc_index)) {
+    while (!ncrisc_dynamic_noc_reads_flushed(noc_index) || !ncrisc_dynamic_noc_reads_flushed(1 - noc_index)) {
         if (mp) {
             mp->poll();
         }
@@ -545,8 +553,10 @@ void kernel_main() {
     }
     if constexpr (Role::proj && !Role::hc) {
         cb_reserve_back(cb_wp, proj_nw(idx) * 64);
+        MixPoll none;
+        none.st = 4;
         chain_read(SEM_TWP, P_CWP, nullptr, [&] {
-            read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), proj_nw(idx) * 64);
+            read_blob_poll(CA(A_WP), cb_wp, get_arg_val<uint32_t>(6), proj_nw(idx) * 64, none);
         });
         if (idx == BA_CORE) {
             cb_reserve_back(cb_wba, 64);
@@ -578,7 +588,7 @@ void kernel_main() {
         }
     }
     if constexpr (Role::proj || Role::hc) {
-        noc_async_read_barrier();
+        read_barrier_both();
         if constexpr (Role::hc) {
             cb_push_back(cb_wo, 64);
         }
