@@ -124,7 +124,7 @@ constexpr uint32_t o_stage = NAMED("o_stage");
 constexpr uint32_t o_lq = NAMED("o_lq");  // [ND][2 KB] q heads of every chip (leader lands them, multicasts to the group)
 constexpr uint32_t o_lh = NAMED("o_lh");  // leader: [2 rounds][ND][HWORDS] chip histograms (bins | slice totals)
 // program semaphores (ids; the CCL core's ones are incremented by the group cores)
-constexpr uint32_t s_const = NAMED("s_const");    // group: + 1 per constant tile from another core, + 1 gathered q
+constexpr uint32_t s_const = NAMED("s_const");    // group: gathered q landed
 constexpr uint32_t s_in = NAMED("s_in");          // slice inbox: G per round
 constexpr uint32_t s_merged = NAMED("s_merged");  // leader inbound: merged slices (G per round), maxima (G),
                                                   // local combiners' rows (8)
@@ -297,12 +297,12 @@ void kernel_main() {
     const uint32_t u = parg(P_U), g = parg(P_G);
     const uint32_t rank = carg(A_RANK);
     tr.mark(1);
-    // ---- constants: every core of the group reads its share (tiles i = g mod G) from DRAM and multicasts them to
-    //      the group (DRAM reads and multicasts in parallel instead of one core's 56 KB); position and page table
-    //      reads go out with them
+    // ---- constants, built by every core in its own L1 (no group traffic: 26 cores multicasting their DRAM shares
+    //      to the group took ~50K ticks, the leader reading all 28 tiles and multicasting them ~9K): the zero and ones
+    //      tiles from DRAM, the layer's LayerNorm tiles on the leader only (landing mode), the 0/1 patterns
+    //      (decode.py const_tiles) as zero-tile copies plus single 1.0 stores; position and page table with them
     cb_reserve_back(cb_const, N_CONST);
     const uint32_t cbase = get_write_ptr(cb_const);
-    const uint32_t const_mine = (N_CONST > g) ? (N_CONST - 1 - g) / G + 1 : 0;
     const uint32_t stage = dm(o_stage);
     {
         const InterleavedAddrGen<true> pg{.bank_base_address = carg(A_POS), .page_size = 128};
@@ -311,28 +311,53 @@ void kernel_main() {
         const InterleavedAddrGen<true> ptg{.bank_base_address = carg(A_PT), .page_size = ptb};
         noc_async_read(ptg.get_noc_addr(u), dm(o_pt), ptb);
         const InterleavedAddrGen<true> cg{.bank_base_address = carg(A_CONST), .page_size = 2048};
-        for (uint32_t i = g; i < N_CONST; i += G) {
-            noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
+        noc_async_read(cg.get_noc_addr(K_ZERO), cbase + K_ZERO * 2048, 2048);
+        noc_async_read(cg.get_noc_addr(K_ONES), cbase + K_ONES * 2048, 2048);
+        if (IN_LAND && g == 0) {
+            for (const uint32_t i : {K_C1, K_C2, K_KG, K_KB}) {
+                noc_async_read(cg.get_noc_addr(i), cbase + i * 2048, 2048);
+            }
         }
         noc_async_read_barrier();
-    }
-    if (G > 1) {
-        if (const_mine) {
-            for (uint32_t i = g; i < N_CONST; i += G) {
-                for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
-                    if (const uint32_t n = rect_others(r)) {
-                        noc_async_write_multicast(cbase + i * 2048, rect_mcast(r, cbase + i * 2048), 2048, n);
-                    }
-                }
+        const uint32_t zt = cbase + K_ZERO * 2048;
+        for (uint32_t i = 0; i < N_CONST; ++i) {
+            const bool loaded = i == K_ZERO || i == K_ONES || (IN_LAND && g == 0 && (i == K_C1 || i == K_C2 || i == K_KG || i == K_KB));
+            if (!loaded && !(i == K_SELR && RR == 1)) {
+                l1copy(cbase + i * 2048, zt, 2048);
             }
-            noc_async_write_barrier();
-            for (uint32_t r = 0, nr = parg(P_NR); r < nr; ++r) {
-                if (const uint32_t n = rect_others(r)) {
-                    noc_semaphore_inc_multicast(rect_mcast(r, get_semaphore(s_const)), const_mine, n);
-                }
-            }
-            noc_async_atomic_barrier();
         }
+        if (RR == 1) {
+            l1copy(cbase + K_SELR * 2048, cbase + K_ONES * 2048, 2048);
+        }
+        noc_async_read_barrier();
+        constexpr uint16_t ONE = 0x3F80;  // bf16 1.0
+        auto set1 = [&](uint32_t tile, uint32_t r, uint32_t c) { L1H(cbase + tile * 2048 + tofs(r, c, 2))[0] = ONE; };
+        for (uint32_t m = 0; m < 8; ++m) {
+            for (uint32_t h = 0; h < 4; ++h) {
+                set1(K_P0 + m, 4 * m + h, h);
+                set1(K_PALL, 4 * m + h, h);
+                for (uint32_t r = 0; r < 4; ++r) {
+                    set1(K_C0 + r, 8 * r + m, 4 * m + h);
+                }
+            }
+        }
+        for (uint32_t rr = 0; rr < 32; ++rr) {
+            set1(K_SEL4, rr % 4, rr);
+            set1(K_SEL16, rr % 16, rr);
+        }
+        for (uint32_t k = 0; k < 4; ++k) {
+            for (uint32_t h = 0; h < 4; ++h) {
+                set1(K_PT0 + k, h, 4 * k + h);
+            }
+        }
+        if (RR > 1) {
+            for (uint32_t i = 0; i < 32; ++i) {
+                for (uint32_t rr = i % RR; rr < 32; rr += RR) {
+                    set1(K_SELR, i, rr);
+                }
+            }
+        }
+        cbarrier();
     }
     volatile tt_l1_ptr uint32_t* pt = L1W(dm(o_pt));
     // pos < 0: inactive row: no keys anywhere (every core empty: the output row is 0), no append, no page-table use
@@ -361,7 +386,6 @@ void kernel_main() {
         *L1W(get_semaphore(s_meta)) = 1;  // BRISC may read the meta copy
     }
     tr.mark(0x11);
-    noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - const_mine);  // the other cores' constant tiles
     cb_push_back(cb_const, N_CONST);
     tr.mark(0x10);
     const uint32_t zero_tile = cbase + K_ZERO * 2048;
@@ -554,9 +578,9 @@ void kernel_main() {
             noc_semaphore_set(gs, 0);
             tr.mark(0x30);
         }
-        group_put(dm(o_lq), dm(o_lq), ND * 2048, s_const);  // s_const: + 1 after the constant tiles
+        group_put(dm(o_lq), dm(o_lq), ND * 2048, s_const);
     } else {
-        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - const_mine + 1);
+        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), 1);
     }
     cb_reserve_back(cb_qrm, N_QA);  // rows 4r+h = head 4r+h (chip r's slot is its 4 rows), rows >= 4 ND zero
     {
@@ -629,9 +653,6 @@ void kernel_main() {
         if (g == 0) {  // rows NW.. of both tiles: NoC copies of the zero tile (L1 stores one word at a time: ~5K ticks)
             cb_reserve_back(cb_M, 2);
             const uint32_t mb = get_write_ptr(cb_M);
-            if (G > 1) {
-                noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - ((N_CONST > g) ? (N_CONST - 1 - g) / G + 1 : 0));
-            }
             const uint32_t zt = base_of(cb_const) + K_ZERO * 2048;
             for (uint32_t tl = 0; tl < 2; ++tl) {
                 for (uint32_t half = 0; half < 2; ++half) {
@@ -932,9 +953,6 @@ void kernel_main() {
     *L1W(get_semaphore(s_sel)) = 1;
     tr.mark(5);
     const uint32_t zero_tile = base_of(cb_const) + K_ZERO * 2048;
-    if (G > 1) {  // the constant tiles of the other cores have landed (dense users get here without TRISC's scores)
-        noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - ((N_CONST > g) ? (N_CONST - 1 - g) / G + 1 : 0));
-    }
     if (g == 0 && ND < 8) {  // zero the landing rows no chip writes (rows >= 4 ND), off the critical path
         for (uint32_t off = 4 * ND * LROW; off < 32 * LROW; off += 2048) {
             const uint32_t n = 32 * LROW - off < 2048 ? 32 * LROW - off : 2048;
