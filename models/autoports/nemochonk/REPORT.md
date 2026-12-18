@@ -1,4 +1,4 @@
-Current item: Compare memory schedules in one model load with route and logit checks | Started 2026-12-18T20:06:09Z | Next: Measure full B16 packed plus expert schedule and million-token BF16 key reads | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
+Current item: Combine rolling GDP W2 and shorter recurrent SFPU operations at 4096 rows | Started 2026-12-18T20:09:29Z | Next: Validate per-stage attribution and projected time to first token with split experts | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -468,27 +468,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 19:46:56 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1153 completed attempts, including 123 nonzero exits. See entries [1–800](device_jobs.csv), 801–1153 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 20:09:42 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1171 completed attempts, including 124 nonzero exits. See entries [1–800](device_jobs.csv), 801–1171 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,718.8836 API-equivalent · 3,201,812,237 tokens
+$1,745.0444 API-equivalent · 3,247,116,026 tokens
 
-18.5858 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+18.9653 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3193250706 | 3166095472 | 0 | 5865192 | 3199115898 | 1718.2877 | 92.7183 |
+| gpt-6.3-astra | 3238452582 | 3210770564 | 0 | 5967105 | 3244419687 | 1744.4486 | 93.8317 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3195928265 | 3168699204 | 0 | 5883972 | 3201812237 | 1718.8836 | 18.5858 |
+| Total (elapsed) | 3241130141 | 3213374296 | 0 | 5985885 | 3247116026 | 1745.0444 | 18.9653 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1242720919 | 1232668629 | 0 | 1883466 | 1244604385 | 648.8244 | 18.5858 |
+| main | 1268714666 | 1258414920 | 0 | 1925694 | 1270640360 | 662.7917 | 18.9653 |
 | 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 508432855 | 503826584 | 0 | 1026040 | 509458895 | 279.4224 | 18.5668 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 705924013 | 699997514 | 0 | 1396089 | 707320102 | 383.2546 | 18.5744 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 714729804 | 708665850 | 0 | 1419549 | 716149353 | 388.7599 | 18.7987 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 736172919 | 729602745 | 0 | 1559597 | 737732516 | 406.7864 | 18.4363 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 18.5550 |
-| Total (elapsed) | 3195928265 | 3168699204 | 0 | 5883972 | 3201812237 | 1718.8836 | 18.5858 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 746575257 | 739863210 | 0 | 1595822 | 748171079 | 413.4745 | 18.6888 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 18.8121 |
+| Total (elapsed) | 3241130141 | 3213374296 | 0 | 5985885 | 3247116026 | 1745.0444 | 18.9653 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1017,8 +1017,18 @@ $1,718.8836 API-equivalent · 3,201,812,237 tokens
 | Repair prefetch guard and retest exact B1 history pages | 1163140 | 1155325 | 0 | 1598 | 1164738 | 0.5886 | 0.0170 |
 | Carry shared W1 norm ordering into served dual layouts and teacher checks | 3261311 | 3237224 | 0 | 4522 | 3265833 | 1.6685 | 0.0353 |
 | Send lane-local plans to pipeline routed W2 within the same L1 budget | 3452226 | 3435443 | 0 | 5678 | 3457904 | 1.7356 | 0.0381 |
-| Refresh the stage, HTTP and cost checkpoints from captured evidence | 5577427 | 5406612 | 0 | 5101 | 5582528 | 3.7332 | 0.0213 |
-| Total (elapsed) | 3195928265 | 3168699204 | 0 | 5883972 | 3201812237 | 1718.8836 | 18.5858 |
+| Refresh the stage, HTTP and cost checkpoints from captured evidence | 14092036 | 13859010 | 0 | 17178 | 14109214 | 8.0949 | 0.0508 |
+| Hide B16 histogram barriers and combine key lookahead with the KV pipeline | 4324485 | 4181556 | 0 | 17991 | 4342476 | 3.5357 | 0.0601 |
+| B16 ordered score ingestion and tagged lane reconstruction | 1651384 | 1623573 | 0 | 6739 | 1658123 | 1.1415 | 0.0192 |
+| Align offline warmup with the launch sampler and retry the million-token prompt | 2136931 | 2102073 | 0 | 10287 | 2147218 | 1.5312 | 0.0244 |
+| Exercise batched expert unpack and packed DSA and vocabulary on the launcher | 4953666 | 4899814 | 0 | 16274 | 4969940 | 3.0417 | 0.0384 |
+| Carry measured per-batch schedules into offline and HTTP workers | 6613254 | 6560585 | 0 | 13699 | 6626953 | 3.5935 | 0.0340 |
+| Prefer already restored prompt snapshots for eviction under SWE pressure | 6232335 | 6146650 | 0 | 9804 | 6242139 | 3.5363 | 0.0441 |
+| Replay larger multicast groups in the long-prompt indexer | 2975403 | 2949670 | 0 | 3390 | 2978793 | 1.5213 | 0.0324 |
+| Overlap prompt W1 nonlinear activation with the next matrix product | 3489915 | 3468787 | 0 | 4865 | 3494780 | 1.7511 | 0.0382 |
+| Compare memory schedules in one model load with route and logit checks | 3881886 | 3863346 | 0 | 6351 | 3888237 | 1.9477 | 0.0557 |
+| Combine rolling GDP W2 and shorter recurrent SFPU operations at 4096 rows | 428008 | 426640 | 0 | 436 | 428444 | 0.1990 | 0.0034 |
+| Total (elapsed) | 3241130141 | 3213374296 | 0 | 5985885 | 3247116026 | 1745.0444 | 18.9653 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -2018,3 +2028,7 @@ Estimate 0.18 h plus 0.05 h device. In 1797621868 L5 two-phase dual weights W1 w
 Paired generator comparisons, 0.18 h implementation estimate. C32768 native took 67 s including 45.7 s to reach layer 71, several minutes with a cold filesystem cache. Retaining the same weights and scratch across five memory schedules should avoid at least three minutes of repeated cold starts. Reseed KV for every pass, recapture after binding each changed program, compare all expert IDs, final sampled tokens and last logits from every rank for both forward and feedback. Recheck the selected schedule separately before release. BF16 C1M study estimate 0.10 h device. At best recover the 86 µs/layer page locality benefit seen on compact with VC placement and another ~8 µs/layer from projection VC11. Also check both pull policies. B16 comparison estimate 0.08 h device.
 
 20:08 UTC. 1797624368 protected W1, split experts, shadow V and retained residuals. B1 sampled C4096/32768 6.6339/6.8396 ms vs 6.6688/6.8826 in 1797621945. DRAM floor fell 161 µs, saving 35/43 µs (22/27% exposed). 1797624442 stripe unpack control/W2/W1/both on L5 157.40/154.55/157.07/153.28, L27 157.87/154.25/156.97/153.69 and L45 164.77/162.33/165.37/161.08 µs. Expect at most 0.115 ms/step B1 further saving. Decoder paired-run implementation 0.034 h, all 199 host and 7 image tests passed. The checks include mutated and missing tensors, rank-count mismatches and restoring all overrides. Run first on a B1 single-user split layout with five controls including VC11.
+
+20:09 UTC. Estimate 0.04 h engineering and 0.06 h on device. 1797620340 protected GDP rolling W2 saved 91 µs per T4096 layer alone, 80 µs with fused residual gains. In 1797619741 half-decay with folded convolution and gains saves 71 µs. W2 overlaps prepare, so expect 80–150 µs per affected layer or 20–37 ms at T32768. Check combinations 36, 36+62, 36+62+58+59, 62+58+59, each with no-change control, ordered 128-row state and history and fp32 residual, L2. Include per-stage timestamps. Only change T4096 if it wins.
+
+20:10 UTC. Combining the mode bits and checking attribution took 0.011 h. report_speed.py reproduced 1797624368 and 1797624473. The latter, split expert weights plus protected shared W1 and shadow V at B16, feedback at C4096/32768 had 117.89/120.79 experts, 22.6430/23.5525 ms and 56.94/57.62% DRAM utilization. MoE alone took 15.8409/16.1035 ms against a 10.1116/10.3298 floor, more headroom than the input-group layout. The batched unpack change targets this gap.
