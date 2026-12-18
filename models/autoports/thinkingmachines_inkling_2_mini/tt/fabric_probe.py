@@ -96,6 +96,7 @@ if __name__ == "__main__":
     p.add_argument("--stress", type=int, default=4)
     p.add_argument("--compare", action="store_true")
     p.add_argument("--handoff", action="store_true")
+    p.add_argument("--staged", action="store_true")
     args = p.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
@@ -110,6 +111,10 @@ if __name__ == "__main__":
                 variants.extend(
                     [(*base, *v) for v in [(), ("INK_TP_ACK",), ("INK_TP_FANOUT",), ("INK_TP_ACK", "INK_TP_FANOUT")]]
                 )
+            if args.staged:
+                for ack in ((), ("INK_TP_ACK",)):
+                    base = ("INK_TP_PHASES", "INK_TP_BURST", "INK_TP_FANOUT", *ack)
+                    variants.extend([base, (*base, "INK_TP_EARLY"), (*base, "INK_TP_LATE")])
             for flags in variants:
                 probe(mesh, rows, args.phases, args.repeats, args.stress, flags)
     finally:

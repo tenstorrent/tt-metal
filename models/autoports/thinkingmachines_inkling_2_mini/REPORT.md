@@ -1,4 +1,4 @@
-Current item: align HTTP prompt and reply positions with real SWE FP32 references | started 2026-12-18 20:53:06 UTC | next: identify the largest B1 and B16 transfer and attention opportunities | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: overlap TP4 worker reads with the two-hop transfer | started 2026-12-18 20:54:44 UTC | next: quantify reference instability and prefix error growth | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1673,3 +1673,7 @@ Initial 2048-row estimate from stage deltas is 1.196 s minus 48×3.5 ms expert, 
 ### HTTP vs FP32 on SWE prompts
 
 Score the actual captured server distributions at replies 0, 5 and 18 against the independent CPU transcripts. Offset the first reply by exactly the number of scored logits from the system and user input. Those positions are tested separately in the adapter. HTTP captures one output vector per model token, including the prefill boundary and excluding any vector after the last generated token. Verify prompt IDs, continuation, absolute positions and model-output mask first. Require a complete TTI and replay run. Estimated 0.04 h setup, 0.006 h to score 1091 positions once artifacts exist.
+
+### Two-stage worker release
+
+B16 at 32K costs 4.085 ms in the two reductions with convolution and synchronization. Move three of the four reads on each of 36 workers per link into the overlap with the final diagonal transfer. The 221184 bytes per port at 50 GB/s would occupy 4.424 µs per phase, across 96 phases about 0.425 ms. B1 scales to ~27 µs before extra release overhead. Compare the extra multicast before and after issuing the diagonal send. Issue reads by local XOR 0, 1, 3, 2 and deposit by absolute rank for bitwise-identical summation. A consumer seeing the second event can proceed through both waits. Do not clear the first. Estimate 0.04 h implementation plus 0.02 device h. Stress both coalesced and per-packet acknowledgement paths.

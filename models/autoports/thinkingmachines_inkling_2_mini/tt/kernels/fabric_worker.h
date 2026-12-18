@@ -92,10 +92,26 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
     Semaphore<> submit(3), ready(4);
     DataflowBuffer dst(4);
     dst.reserve_back(4);
+#if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
+    ready.wait_min(1);
+    const uint32_t local = get_arg_val<uint32_t>(arg + 3);
+#else
     ready.wait(1);
     ready.set(0);
+#endif
     const auto scratch = submit.value() + phase_offset(phase, bytes);
+#if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
+    for (uint32_t i = 0; i < 4; ++i) {
+        // Read the local copy and both one-hop arrivals before the
+        // diagonal. Always deposit into the original rank order.
+        if (i == 3) {
+            ready.wait_min(2);
+            ready.set(0);
+        }
+        const uint32_t rank = local ^ (i ^ (i >> 1));
+#else
     for (uint32_t rank = 0; rank < 4; ++rank) {
+#endif
         const uint32_t addr = scratch + (rank * 36 + slot) * bytes;
         const uint32_t offset = rank * 4096;
 #ifdef INK_HALF_FACES

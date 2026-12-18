@@ -55,6 +55,11 @@ void kernel_main() {
     const uint32_t complete = scratch + 4 * stride;
 #endif
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(complete) = 1;
+#if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
+    // The final release is immutable and distinct from the first. A
+    // worker that arrives after both writes observes both completions.
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(complete + 4) = 2;
+#endif
 #else
     for (uint32_t c = 0; c < workers; ++c) {
         handshake.relay_unicast(
@@ -160,13 +165,21 @@ void kernel_main() {
         noc_semaphore_set(data, 0);
         handshake.wait(2);
         handshake.set(3);
+#ifdef INK_TP_EARLY
+        ink::attn::broadcast<true>(coordinates, complete, get_semaphore(4));
+#endif
         send(bank + (rank ^ 3) * stride, stride / 2, diagonal_addr);
+#ifdef INK_TP_LATE
+        ink::attn::broadcast<true>(coordinates, complete, get_semaphore(4));
+#endif
         auto* diagonal = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(diagonal_addr);
         noc_semaphore_wait_min(diagonal, 2 * ((stride / 2 + packet - 1) / packet));
         noc_semaphore_set(diagonal, 0);
         handshake.wait(4);
         handshake.set(0);
-#ifdef INK_TP_FANOUT
+#if defined(INK_TP_EARLY) || defined(INK_TP_LATE)
+        ink::attn::broadcast<true>(coordinates, complete + 4, get_semaphore(4));
+#elif defined(INK_TP_FANOUT)
         ink::attn::broadcast<true>(coordinates, complete, get_semaphore(4));
 #else
         for (uint32_t c = 0; c < workers; ++c) {

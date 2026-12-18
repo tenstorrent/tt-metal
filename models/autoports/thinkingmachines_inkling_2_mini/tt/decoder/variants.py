@@ -80,6 +80,8 @@ VARIANTS = (
     "INK_TP_PHASES",
     "INK_TP_BURST",
     "INK_TP_ACK",
+    "INK_TP_EARLY",
+    "INK_TP_LATE",
     "INK_TP_FANOUT",
     "INK_FAST_RELEASE",
     "INK_PULL_STRIPES",
