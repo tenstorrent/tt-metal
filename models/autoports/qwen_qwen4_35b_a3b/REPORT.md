@@ -498,5 +498,7 @@
   436 s (warm 23 s); DRAM 25.75 / 31.58 GiB per chip with the 395,264-token pool; 128/128 TTFT 0.17 s, 84.5
   tok/s/user; tokenization parity 0 mismatches; churn 2 → 5 → 1 users coherent (divergence from solo at tokens 27–63:
   batch-numerics class); 100K fresh prompt TTFT 67.3 s with the needle answered; cached resume at 99,712 tokens TTFT
-  0.55 s; 118K prompt resumed into bucket 131072, needle answered. Served decode at ~100K measured 30 tok/s (being
-  explained: time_decoder B=1 at 200K is 12.8 ms/step). deepswe-short running on this root.
+  0.55 s; 118K prompt resumed into bucket 131072, needle answered. The 30 tok/s seen in that check's 200 decode steps at ~100K is the host-
+  sampling path (the check asked for logprobs: full-logits readback, no async overlap, ~33 ms/step), not long-context
+  decode; evals send no logprobs (deepswe-short #1: 0 of 54,275 steps host-sampled). Per-step served time by context
+  bin added to the adapter stats (f694c7b4456). deepswe-short running on this root.
