@@ -201,6 +201,13 @@ inline void writer(uint32_t worker, uint32_t rows) {
     mark(5);
     const uint32_t waves = schedule[0];
     for (uint32_t wave = 0; wave < waves; ++wave) {
+        gathered.reserve_back(72);
+        if (wave == 0 && rows <= 16) {
+            // The buffer always cycles by its entire capacity. Zero the
+            // unused faces once while the reader streams gate/up.
+            noc.async_write_zeros(gathered, 72 * 2048);
+            noc.write_zeros_l1_barrier();
+        }
         scales.reserve_back(1);
         const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
         const auto scale = matrix + 32 * (wave * 8 + worker / 9);
@@ -219,17 +226,23 @@ inline void writer(uint32_t worker, uint32_t rows) {
         // covers all 72 peers' reads before a slot is reused.
         source.wait_front(1);
         mark(6 + wave * 3);
-        gathered.reserve_back(72);
         barrier(72 + rows + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
+        const uint32_t bytes = rows == 1 ? 32 : rows <= 16 ? 1024 : 2048;
         for (uint32_t j = 0; j < 72; ++j) {
             const uint32_t peer = (j + worker) % 72;
-            noc.async_read(
-                UnicastEndpoint{},
-                gathered,
-                2048,
-                {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = source.get_read_ptr()},
-                {.offset_bytes = peer * 2048});
+            auto read = [&](uint32_t offset) {
+                noc.async_read(
+                    UnicastEndpoint{},
+                    gathered,
+                    bytes,
+                    {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = source.get_read_ptr() + offset},
+                    {.offset_bytes = peer * 2048 + offset});
+            };
+            read(0);
+            if (rows == 1) {
+                read(512);
+            }
         }
         noc.async_read_barrier();
         gathered.push_back(72);

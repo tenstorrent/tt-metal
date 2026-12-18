@@ -10,7 +10,7 @@ import torch
 
 from ...reference.weights import Checkpoint
 from ..roofline import VISITS
-from .program import buffers, pack, semaphores
+from .program import FP32_COPIES, buffers, pack, semaphores
 
 
 def validate_grid(mesh, root):
@@ -50,13 +50,14 @@ def validate_grid(mesh, root):
 def program(tensors, rows):
     import ttnn
 
+    from ..fabric import fp32_compute_config
     from ..layer import buffer, kernel, workers
 
     x, *weights, out = tensors
     coords, cores = workers(72)
     assert 1 <= rows <= 32
-    compute = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    compute = fp32_compute_config(
+        math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
     )
     addresses = [w.buffer_address() for w in weights]
     return ttnn.ProgramDescriptor(

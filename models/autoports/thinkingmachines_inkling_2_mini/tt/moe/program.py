@@ -6,6 +6,8 @@ import torch
 
 from .. import packing
 
+FP32_COPIES = (43, 45, 49)
+
 
 def pack(weights, rank):
     if rank not in range(4):
