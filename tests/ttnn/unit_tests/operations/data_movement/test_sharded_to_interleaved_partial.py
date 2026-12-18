@@ -6,7 +6,7 @@ import pytest
 import torch
 import ttnn
 
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,

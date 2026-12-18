@@ -20,7 +20,11 @@ namespace ckernel::sfpu {
 template <typename T>
 constexpr bool is_supported_threshold_type_v = std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>;
 
-// Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS} for _calculate_threshold_; ADDR_MOD_6 is shared, so call this last.
+/**
+ * @brief Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per body of @ref _calculate_threshold_.
+ *
+ * @note ADDR_MOD_6 is shared: call this after any other init that programs it.
+ */
 inline void threshold_init() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -71,31 +75,38 @@ struct math_for<op::Threshold, LAYOUT> {
     using type = ThresholdMath<false /*IN_PLACE*/, 1 /*ROWS*/>;
 };
 
-// Replaces every Dest value <= threshold with value, in place, two rows per step. Call threshold_init first.
-template <bool APPROXIMATION_MODE, int ITERATIONS, typename T, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+/**
+ * @brief Replaces every Dest value <= threshold with value, over ITERATIONS Dest rows (must be even).
+ *
+ * @tparam T: float, or std::uint32_t holding fp32 bits.
+ * @note Call @ref threshold_init first: the second store of each row pair advances Dest through ADDR_MOD_6.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _calculate_threshold_(T threshold, T value) {
     static_assert(is_supported_threshold_type_v<T>, "Type T must be either float or uint32_t");
     static_assert(ITERATIONS % 2 == 0, "_calculate_threshold_ processes dest rows in pairs.");
 
-    using Math = ThresholdMath<true /*IN_PLACE*/, 2 /*ROWS*/>;
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
-    // The policy takes fp32 bit patterns; a float is passed as its bits.
-    const auto bits = [](const T scalar) -> std::uint32_t {
-        if constexpr (std::is_same_v<T, float>) {
-            return __builtin_bit_cast(std::uint32_t, scalar);
-        } else {
-            return scalar;
-        }
-    };
-    const auto setup = math_setup<Math>(bits(threshold), bits(value));
+    sfpi::vFloat v_threshold;
+    sfpi::vFloat v_value;
+    if constexpr (std::is_same_v<T, float>) {
+        v_threshold = threshold;
+        v_value = value;
+    } else if constexpr (std::is_same_v<T, std::uint32_t>) {
+        v_threshold = Converter::as_float(threshold);
+        v_value = Converter::as_float(value);
+    }
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        sfpi::vFloat in0 = sfpi::dst_reg[0];
+        sfpi::vFloat in1 = sfpi::dst_reg[1];
+        v_if(in0 <= v_threshold) { sfpi::dst_reg[0] = v_value; }
+        v_endif;
+        v_if(in1 <= v_threshold) { sfpi::dst_reg[1].mode(ADDR_MOD_6) = v_value; }
+        v_endif;
     }
 }
 
-/** @brief Dest threshold op type: the in-place ADDR_MOD_6 row-pair loop, see @ref _calculate_threshold_. */
+/** @brief Dest threshold op type: the in-place ADDR_MOD_6 row-pair loop. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<ThresholdMath<false /*IN_PLACE*/, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
@@ -108,7 +119,16 @@ struct SfpuDestOp<ThresholdMath<false /*IN_PLACE*/, 1 /*ROWS*/>, LAYOUT, ITERATI
 
     static void init_op() { threshold_init(); }
     static void calculate(const std::uint32_t threshold, const std::uint32_t value) {
-        _calculate_threshold_<false /*APPROXIMATION_MODE*/, ITERATIONS, std::uint32_t, LAYOUT>(threshold, value);
+        static_assert(ITERATIONS % 2 == 0, "the Dest threshold loop processes dest rows in pairs.");
+
+        using Math = ThresholdMath<true /*IN_PLACE*/, 2 /*ROWS*/>;
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
+        const auto setup = math_setup<Math>(threshold, value);
+#pragma GCC unroll 4
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        }
     }
 };
 

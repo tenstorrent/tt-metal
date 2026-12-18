@@ -93,15 +93,24 @@ struct math_for<op::Softsign<APPROXIMATION_MODE>, LAYOUT> {
     using type = SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>;
 };
 
-// Softsign of a Dest span in place, two rows per iteration (ITERATIONS even); call init_softsign first.
-template <bool APPROXIMATION_MODE, int ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_softsign() {
     static_assert(ITERATIONS % 2 == 0, "calculate_softsign processes two rows per iteration");
-    using Math = SoftsignMath<APPROXIMATION_MODE, 2 /*ROWS*/>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>();
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        sfpi::vFloat v0 = sfpi::dst_reg[0];
+        sfpi::vFloat v1 = sfpi::dst_reg[1];
+        sfpi::vFloat denominator0 = sfpi::abs(v0) + 1.0f;
+        sfpi::vFloat denominator1 = sfpi::abs(v1) + 1.0f;
+        sfpi::vFloat reciprocal0, reciprocal1;
+        _softsign_x2_<APPROXIMATION_MODE ? 0 : 2 /*max_iter*/>(reciprocal0, reciprocal1, denominator0, denominator1);
+        if constexpr (!APPROXIMATION_MODE) {
+            // Reload v: keeping both inputs live across the two interleaved Newton chains exceeds
+            // the 8 LRegs. The LUT-only path has no chain to interleave, so v stays live there.
+            v0 = sfpi::dst_reg[0];
+            v1 = sfpi::dst_reg[1];
+        }
+        sfpi::dst_reg[0] = v0 * reciprocal0;
+        sfpi::dst_reg[1] = v1 * reciprocal1;
         sfpi::dst_reg += 2;
     }
 }
@@ -109,10 +118,10 @@ inline void calculate_softsign() {
 template <bool APPROXIMATION_MODE>
 void init_softsign() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>::init_op();
+    _init_reciprocal_<APPROXIMATION_MODE>();
 }
 
-/** @brief Dest softsign op type: the row-pair loop of @ref calculate_softsign. */
+/** @brief Dest softsign op type: its own row-pair loop. */
 template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
@@ -123,8 +132,25 @@ struct SfpuDestOp<SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>, LAYOUT, ITERATIO
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void init_op() { init_softsign<APPROXIMATION_MODE>(); }
-    static void calculate() { calculate_softsign<APPROXIMATION_MODE, ITERATIONS, LAYOUT>(); }
+    static void init_op() {
+        math::_reset_counters_<p_setrwc::SET_ABD_F>();
+        SoftsignMath<APPROXIMATION_MODE, 1 /*ROWS*/>::init_op();
+    }
+
+    static void calculate() { row_loop(); }
+
+    // The rows of one face, two per iteration. calculate() only calls it: run() takes the address of calculate(), and
+    // a calculate() that holds the loop is also emitted out of line.
+    static void row_loop() {
+        static_assert(ITERATIONS % 2 == 0, "the Dest softsign loop processes two rows per iteration");
+        using Math = SoftsignMath<APPROXIMATION_MODE, 2 /*ROWS*/>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<Math>();
+        for (int d = 0; d < ITERATIONS / 2; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg += 2;
+        }
+    }
 };
 
 }  // namespace ckernel::sfpu

@@ -12,6 +12,7 @@
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
+#include "cmath_common.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -40,20 +41,41 @@ struct math_for<op::Relu, LAYOUT> {
     using type = ReluMath;
 };
 
-// ReLU of a Dest span in place; the Default layout lets the HW derive the format from the ALU config.
+// Calculates RELU for number of rows of output SFPU ops (Quasar = 2 rows)
+inline void _calculate_relu_sfp_rows_() {
+    TTI_SFPLOAD(
+        p_sfpu::LREG0,
+        p_sfpu::sfpmem::DEFAULT,
+        ADDR_MOD_7,
+        0,
+        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+
+    // SFPARECIP with RELU_MODE does relu eltwise
+    TTI_SFPNONLINEAR(
+        p_sfpu::LREG0,
+        p_sfpu::LREG1,
+        p_sfpnonlinear::RELU_MODE);  // Read value from lreg[0], get relu value, load back into lreg[1]
+
+    // Store from lreg[1] into dest register
+    TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0, 0);
+}
+
+// Implements standard relu which does max(0, x)
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_relu_() {
-    // Own loop: this header is reached (via tt-llk's ckernel_sfpu.h) before ckernel_sfpu_dest.h declares SfpuDestOp.
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    const auto setup = math_setup<ReluMath>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<ReluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
+        _calculate_relu_sfp_rows_();
+        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
+                                                                                   // 2 rows)
     }
 }
 
-// A relu threshold, given as a float or as its fp32 bit pattern, as the bit pattern.
+inline void _relu_load_threshold_(const std::uint32_t threshold) {
+    TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, threshold & 0xFFFF);
+    TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, threshold >> 16);
+}
+
 template <typename T>
 inline std::uint32_t _relu_threshold_bits_(T threshold) {
     static_assert(
@@ -92,15 +114,39 @@ struct math_for<op::LeakyRelu, LAYOUT> {
     using type = LeakyReluMath;
 };
 
-// Leaky ReLU of a Dest span in place; slope is an fp32 bit pattern.
+// Calculates Leaky RELU for number of rows of output SFPU ops (Quasar = 2 rows)
+inline void _calculate_lrelu_sfp_rows_() {
+    TTI_SFPLOAD(
+        p_sfpu::LREG0,
+        p_sfpu::sfpmem::DEFAULT,
+        ADDR_MOD_7,
+        0,
+        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+
+    TTI_SFPSETCC(0, p_sfpu::LREG0, 0);  // condition - if value in LREG0 is negative //will set cc result reg
+
+    TTI_SFPMAD(
+        p_sfpu::LREG0,
+        p_sfpu::LREG2,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG0,
+        0);  // Multiply and add - LREG0 * LREG2 + LCONST_0 (x * slope + 0)
+
+    TTI_SFPENCC(0, 0);  // clear cc result reg
+
+    // Store from lreg0 into dest register
+    TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0, 0);
+}
+
+// Implements leaky relu which return x when x > 0 and x*slope when x < 0.
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void _calculate_lrelu_(const std::uint32_t slope) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    const auto setup = math_setup<LeakyReluMath>(slope);
+    _relu_load_threshold_(slope);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<LeakyReluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
+        _calculate_lrelu_sfp_rows_();
+        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
+                                                                                   // 2 rows)
     }
 }
 
@@ -142,30 +188,25 @@ inline void relu_clamp_int(const std::uint32_t threshold) {
     }
 }
 
-/** @brief Float max(x, value) or min(x, value) math policy, one SFPSWAP per row; shared by Dest and SrcS. */
-template <bool IS_MAX_OP>
-struct UnaryMaxMinFloatMath {
-    using value_type = sfpi::vFloat;
+// Calculates RELU MIN for number of rows of output SFPU ops (Quasar = 2 rows)
+inline void _calculate_relu_min_sfp_rows_() {
+    TTI_SFPLOAD(
+        p_sfpu::LREG0,
+        p_sfpu::sfpmem::DEFAULT,
+        ADDR_MOD_7,
+        0,
+        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
 
-    // The scalar, kept in a register across the rows.
-    struct Setup {
-        sfpi::vFloat s;
-    };
+    TTI_SFPGT(p_sfpgt::IMM12_FP32, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpgt::MOD1_SET_CC);
+    TTI_SFPMOV(p_sfpu::LREG2 /*src*/, p_sfpu::LREG0 /*dest*/, 0);
+    TTI_SFPENCC(0, 0);
 
-    // value: the scalar as an fp32 bit pattern.
-    sfpi_inline static Setup setup(const std::uint32_t value) { return {sfpi::as<sfpi::vFloat>(sfpi::vUInt(value))}; }
+    // Store from lreg0 into dest register
+    TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0, 0);
+}
 
-    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
-        if constexpr (IS_MAX_OP) {
-            return sfpi::max(x, setup.s);
-        } else {
-            return sfpi::min(x, setup.s);
-        }
-    }
-};
-
-// ReLU-min of a Dest span in place; threshold is a float or its fp32 bit pattern.
-// VectorType sfpi::vInt is relu_tile_int32's two's-complement path (relu_clamp_int, uint32_t threshold).
+// VectorType = sfpi::vInt is relu_tile_int32's two's-complement path (relu_clamp_int); vFloat runs
+// the SFPGT kernel above.
 template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_min_(T threshold) {
     static_assert(ITERATIONS == SFPU_ITERATIONS);
@@ -176,13 +217,12 @@ inline void _relu_min_(T threshold) {
         static_assert(std::is_same_v<T, std::uint32_t>, "An int32 relu_min takes a uint32_t threshold");
         relu_clamp_int<APPROXIMATION_MODE, true /*IS_LOWER_BOUND*/, ITERATIONS>(threshold);
     } else {
-        using Math = UnaryMaxMinFloatMath<true /*IS_MAX_OP*/>;
-        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-        const auto setup = math_setup<Math>(_relu_threshold_bits_(threshold));
+        _relu_load_threshold_(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-            sfpi::dst_reg++;
+            _calculate_relu_min_sfp_rows_();
+            ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++
+                                                                                       // (increments by 2 rows)
         }
     }
 }
@@ -212,17 +252,34 @@ struct math_for<op::ReluMax, LAYOUT> {
     using type = ReluMaxMath;
 };
 
-// ReLU-max of a Dest span in place; threshold is a float or its fp32 bit pattern.
+// Calculates RELU MAX for number of rows of output SFPU ops (Quasar = 2 rows)
+inline void _calculate_relu_max_sfp_rows_() {
+    TTI_SFPLOAD(
+        p_sfpu::LREG0,
+        p_sfpu::sfpmem::DEFAULT,
+        ADDR_MOD_7,
+        0,
+        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+
+    TTI_SFPGT(p_sfpgt::IMM12_FP32, p_sfpu::LREG2, p_sfpu::LREG0, p_sfpgt::MOD1_SET_CC);
+    TTI_SFPMOV(p_sfpu::LREG2 /*src*/, p_sfpu::LREG0 /*dest*/, 0);
+    TTI_SFPENCC(0, 0);
+
+    TTI_SFPNONLINEAR(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpnonlinear::RELU_MODE);
+
+    TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0, 0);
+}
+
 template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_max_(T threshold) {
     static_assert(ITERATIONS == SFPU_ITERATIONS);
     static_assert(std::is_same_v<VectorType, sfpi::vFloat>, "Quasar relu_max is float-only");
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    const auto setup = math_setup<ReluMaxMath>(_relu_threshold_bits_(threshold));
+    _relu_load_threshold_(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<ReluMaxMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
+        _calculate_relu_max_sfp_rows_();
+        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
+                                                                                   // 2 rows)
     }
 }
 

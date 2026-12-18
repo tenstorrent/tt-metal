@@ -17,7 +17,6 @@ so every non-gated model's existing cache stays valid: only K3 sets `USE_OUTPUT_
 import pytest
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_6_config import KimiK26Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kda.config import KIMI_K3_PROJECTION_DTYPE
@@ -37,15 +36,15 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 
 @pytest.mark.parametrize(
     "model_cfg, expected",
-    [(KimiK3Config, True), (KimiK31Config, True), (KimiK26Config, False), (None, False)],
-    ids=["kimi_k3_gated", "kimi_k3_1_gated", "kimi_k2_6_ungated", "no_model_cfg"],
+    [(KimiK3Config, True), (KimiK31Config, True), (type("Ungated", (), {}), False), (None, False)],
+    ids=["kimi_k3_gated", "kimi_k3_1_gated", "ungated", "no_model_cfg"],
 )
 def test_block_cache_check_forwards_the_output_gate(monkeypatch, tmp_path, model_cfg, expected):
     """K3 and K3.1 (K3's Gated DSA keeps the output gate) ask for `g_proj`; nothing else does, including a
     caller that passes no config at all."""
     seen = {}
 
-    def _spy(cache_path, prefix, has_indexer=False, has_output_gate=False, kv_only=False):
+    def _spy(cache_path, prefix, has_indexer=False, has_output_gate=False, kv_only=False, **kwargs):
         seen["has_output_gate"] = has_output_gate
         return False  # short-circuit: this test is about the argument, not the files
 

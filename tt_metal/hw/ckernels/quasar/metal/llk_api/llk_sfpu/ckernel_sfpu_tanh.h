@@ -16,6 +16,18 @@
 namespace ckernel {
 namespace sfpu {
 
+// Calculates tanh for number of rows of output SFPU ops (Quasar = 2 rows)
+inline void _calculate_tanh_sfp_rows_() {
+    TTI_SFPLOAD(
+        p_sfpu::LREG0,
+        p_sfpu::sfpmem::DEFAULT,
+        ADDR_MOD_7,
+        0,
+        0);  // load from dest into lreg[0], uses ADDR_MOD_7 (set to all zeroes)
+    TTI_SFPNONLINEAR(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpnonlinear::TANH_MODE);  // tanh via SFPU nonlinear unit
+    TTI_SFPSTORE(p_sfpu::LREG1, 0, ADDR_MOD_7, 0, 0);                           // store from lreg[1] into dest register
+}
+
 // Blackhole's accurate fp32 tanh (gelu_tanh's fp32 Dest path), copied verbatim. It reads the constants
 // _init_tanh_fp32_accurate_ programs, not the polynomial coefficients tanh_init loads.
 // tanh(x): t = 0.5*expm1(abs(2*x)); sgn(x) * t / (t + 1)
@@ -90,7 +102,8 @@ inline void _init_tanh_fp32_accurate_() {
     sfpi::vConstFloatPrgm2 = 1.666667163e-1f;       // c1
 }
 
-// Blackhole's SFPI tanh polynomial and its init (softcap and situ_glu call them); calculate_tanh uses SFPNONLINEAR.
+// Blackhole's SFPI tanh polynomial and its init (softcap and situ_glu call them), copied from the
+// Blackhole metal ckernel_sfpu_tanh.h; the SFPNONLINEAR kernel above stays Quasar's calculate_tanh.
 // val * (0.999004364013671875 + val * (3.0897438526153564453125e-2 + val * (-0.4890659749507904052734375 + val *
 // (0.281917631626129150390625 + val * (-6.6649019718170166015625e-2 + val *
 // (5.876733921468257904052734375e-3))))));
@@ -134,6 +147,13 @@ inline void tanh_init() {
     sfpi::vConstFloatPrgm2 = 0.281917631626129150390625;
 }
 
+/** @brief Tanh math policy, shared by Dest and SrcS: the tanh of the SFPU nonlinear unit, which needs no init. */
+struct TanhMath {
+    using value_type = sfpi::vFloat;
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_tanh(in); }
+};
+
 // Passes are pipelined (3 slots each): the next pass's load and the previous pass's store sit
 // between an SFPNONLINEAR and its consumer. The store advances Dest through ADDR_MOD_6, set by
 // tanh_init.
@@ -142,6 +162,12 @@ inline void tanh_init() {
 inline constexpr sfpi::LRegs TANH_RESULT_LREG = sfpi::LRegs::LReg1;
 inline constexpr unsigned TANH_REPLAY_START = 0;
 inline constexpr unsigned TANH_REPLAY_LEN = 3;
+
+/** @brief Math of op::Tanh on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Tanh, LAYOUT> {
+    using type = TanhMath;
+};
 
 template <int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_tanh() {
@@ -162,19 +188,6 @@ inline void calculate_tanh() {
     }
     sfpi::dst_reg[0].mode(ADDR_MOD_6) = sfpi::vFloat(sfpi::l_reg[TANH_RESULT_LREG]);
 }
-
-/** @brief Tanh math policy, shared by Dest and SrcS: the tanh of the SFPU nonlinear unit, which needs no init. */
-struct TanhMath {
-    using value_type = sfpi::vFloat;
-
-    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::approx_tanh(in); }
-};
-
-/** @brief Math of op::Tanh on Dest and SrcS. */
-template <sfpi::DataLayout LAYOUT>
-struct math_for<op::Tanh, LAYOUT> {
-    using type = TanhMath;
-};
 
 /** @brief Dest tanh op type: TanhMath in a pipelined loop; it stores through the ADDR_MOD_6 of the common SFPU init. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>

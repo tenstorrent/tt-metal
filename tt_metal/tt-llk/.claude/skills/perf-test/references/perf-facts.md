@@ -59,6 +59,10 @@ comparison.
   end, so a zone that only one thread fills is still opened, empty, on every
   thread. Its `L1_TO_L1` value then spans thread skew; when the module sweeps
   the isolates, read the filling thread's (`PACK_ISOLATE` for a pack uninit).
+  A zone empty on every thread times only skew and can report a negative
+  `L1_TO_L1`, which the runner rejects. End `UNINIT` with `PROFILER_SYNC()`
+  like every other zone; without the sync, the previous zone's undrained work
+  lands in `UNINIT`.
 - A zone added after `TILE_LOOP` can still move `TILE_LOOP`: its inlined code
   sits ahead of the out-of-line loop bodies and shifts them. This can slow
   `TILE_LOOP` down significantly even when its instructions are unchanged.

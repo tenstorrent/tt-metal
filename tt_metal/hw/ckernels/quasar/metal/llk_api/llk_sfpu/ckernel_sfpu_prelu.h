@@ -44,18 +44,19 @@ struct math_for<op::Prelu, LAYOUT> {
     using type = PreluMath;
 };
 
-// PReLU of a Dest span in place; value is the slope as an fp32 bit pattern. Own loop: it is not unrolled.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void calculate_prelu(const std::uint32_t value) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::Default, sfpi::vFloat>>;
-    const auto setup = math_setup<PreluMath>(value);
+inline void calculate_prelu(const uint value) {
+    // SFPU microcode
+    vFloat init = Converter::as_float(value);
 
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<PreluMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
-        sfpi::dst_reg++;
+        vFloat a = dst_reg[0];
+        v_if(a < 0.0f) { a = a * init; }
+        v_endif;
+        dst_reg[0] = a;
+        dst_reg++;
     }
 }
-
 }  // namespace sfpu
 }  // namespace ckernel

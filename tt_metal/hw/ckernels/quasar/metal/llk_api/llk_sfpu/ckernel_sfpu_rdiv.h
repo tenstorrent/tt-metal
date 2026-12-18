@@ -47,11 +47,11 @@ struct RdivMath {
         }
         sfpi::vFloat result = recip * setup.val;
 
-        // The rounding bodies take no setup: each call creates its own constant.
+        // Each rounding call creates its own constant.
         if constexpr (ROUNDING_MODE == RoundingMode::Trunc) {
-            result = _trunc_body_(result);
+            result = TruncMath::apply(TruncMath::setup(), result);
         } else if constexpr (ROUNDING_MODE == RoundingMode::Floor) {
-            result = _floor_body_(result);
+            result = FloorMath::apply(FloorMath::setup(), result);
         }
         return result;
     }
@@ -64,18 +64,39 @@ struct math_for<op::Rdiv<APPROXIMATION_MODE, ROUNDING_MODE>, LAYOUT> {
     using type = RdivMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32, ROUNDING_MODE>;
 };
 
-// out = value / x over a Dest span in place; value is fp32 bits. Call rdiv_init with the same APPROXIMATION_MODE first.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, RoundingMode rounding_mode, int ITERATIONS>
-inline void calculate_rdiv(const std::uint32_t value) {
-    using Math = RdivMath<APPROXIMATION_MODE, is_fp32_dest_acc_en, rounding_mode>;
-    SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_rdiv(const uint value) {
+    sfpi::vFloat val = Converter::as_float(value);
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat in = sfpi::dst_reg[0];
+        sfpi::vFloat recip;
+        if constexpr (APPROXIMATION_MODE) {
+            recip = _sfpu_reciprocal_<0>(in);
+        } else {
+            if constexpr (is_fp32_dest_acc_en) {
+                recip = _sfpu_reciprocal_<2>(in);
+            } else {
+                recip = _sfpu_reciprocal_<1>(in);
+                recip = sfpi::convert<sfpi::vFloat16b>(recip, sfpi::RoundMode::Nearest);
+            }
+        }
+        sfpi::vFloat result = recip * val;
+
+        if constexpr (rounding_mode == RoundingMode::Trunc) {
+            result = _trunc_body_(result);
+        } else if constexpr (rounding_mode == RoundingMode::Floor) {
+            result = _floor_body_(result);
+        }
+        sfpi::dst_reg[0] = result;
+        sfpi::dst_reg++;
+    }
 }
 
 template <bool APPROXIMATION_MODE>
 void rdiv_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // The constant does not depend on the register width or the rounding mode.
-    RdivMath<APPROXIMATION_MODE, false /*IS_FP32*/, RoundingMode::None>::init_op();
+    _init_reciprocal_<APPROXIMATION_MODE>();
 }
 
 }  // namespace sfpu

@@ -65,50 +65,110 @@ struct math_for<op::UnaryCompFloat<COMP>, LAYOUT> {
 
 inline void unary_ne_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// out = (x != value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_unary_ne(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_ne>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_unary_ne(uint value) {
+    // SFPU microcode
+    sfpi::vFloat s = Converter::as_float(value);
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = 1.0f;
+        v_if(v == s) { sfpi::dst_reg[0] = 0.0f; }
+        v_endif;
+
+        sfpi::dst_reg++;
+    }
 }
 
 inline void unary_eq_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// out = (x == value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_unary_eq(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_eq>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_unary_eq(uint value) {
+    // SFPU microcode
+    sfpi::vFloat s = Converter::as_float(value);
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = 0.0f;
+        v_if(v == s) { sfpi::dst_reg[0] = 1.0f; }
+        v_endif;
+
+        sfpi::dst_reg++;
+    }
 }
 
 inline void unary_gt_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// out = (x > value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_unary_gt(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_gt>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_unary_gt(uint value) {
+    // SFPU microcode
+    sfpi::vFloat s = Converter::as_float(value);
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = 0.0f;
+        v_if(v > s) { sfpi::dst_reg[0] = 1.0f; }
+        v_endif;
+
+        sfpi::dst_reg++;
+    }
 }
 
 inline void unary_lt_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// out = (x < value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_unary_lt(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_lt>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_unary_lt(uint value) {
+    // SFPU microcode
+    sfpi::vFloat s = Converter::as_float(value);
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = 0.0f;
+        v_if(v < s) { sfpi::dst_reg[0] = 1.0f; }
+        v_endif;
+
+        sfpi::dst_reg++;
+    }
 }
 
 inline void unary_ge_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// out = (x >= value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_unary_ge(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_ge>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_unary_ge(uint value) {
+    // SFPU microcode
+    sfpi::vFloat s = Converter::as_float(value);
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = 1.0f;
+        v_if(v < s) { sfpi::dst_reg[0] = 0.0f; }
+        v_endif;
+
+        sfpi::dst_reg++;
+    }
 }
 
 inline void unary_le_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
-// out = (x <= value) ? 1.0 : 0.0 over a Dest span, in place; value is the scalar as an fp32 bit pattern.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_unary_le(std::uint32_t value) {
-    SfpuDestOp<UnaryCompFloatMath<SfpuType::unary_le>, sfpi::DataLayout::Default, ITERATIONS>::calculate(value);
+inline void calculate_unary_le(uint value) {
+    // SFPU microcode
+    sfpi::vFloat s = Converter::as_float(value);
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vFloat v = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = 1.0f;
+        v_if(v > s) { sfpi::dst_reg[0] = 0.0f; }
+        v_endif;
+
+        sfpi::dst_reg++;
+    }
 }
 
 }  // namespace sfpu

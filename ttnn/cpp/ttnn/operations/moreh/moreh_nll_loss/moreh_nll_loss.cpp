@@ -24,6 +24,7 @@ Tensor moreh_nll_loss(
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using namespace operations::moreh;
 
+    ttnn::operations::check_tensor_on_device(target_tensor, "moreh_nll_loss", "target_tensor");
     const auto compute_kernel_config_val =
         init_device_compute_kernel_config(target_tensor.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi4);
     if (reduction == MEAN) {

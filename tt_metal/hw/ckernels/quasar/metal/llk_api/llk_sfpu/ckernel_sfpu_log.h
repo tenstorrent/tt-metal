@@ -203,7 +203,6 @@ struct math_for<op::Log2<FAST_APPROX>, LAYOUT> {
     using type = LogMath<FAST_APPROX, true /*HAS_BASE_SCALING*/, LAYOUT == sfpi::DataLayout::F32, true /*IS_BASE_TWO*/>;
 };
 
-// Log of a Dest span in place; log_base_scale_factor is 1 / ln(base) as fp32 bits. Call log_init first.
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,
@@ -211,20 +210,42 @@ template <
     bool is_fp32_dest_acc_en,
     int ITERATIONS = 8,
     bool IS_BASE_TWO = false>
-inline void calculate_log([[maybe_unused]] std::uint32_t log_base_scale_factor) {
-    using Math = LogMath<FAST_APPROX, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>;
+inline void calculate_log(std::uint32_t log_base_scale_factor) {
     if constexpr (HAS_BASE_SCALING) {
-        SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate(log_base_scale_factor);
-    } else {
-        SfpuDestOp<Math, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+        // Prgm3 holds the base scale (1 / ln(base)) that calculate_log_body multiplies by.
+        sfpi::vConstFloatPrgm3 = sfpi::as<sfpi::vFloat>(sfpi::vUInt(log_base_scale_factor));
+    }
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat result = calculate_log_body<FAST_APPROX, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>(
+            sfpi::dst_reg[0], log_base_scale_factor);
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[0] = result;
+        sfpi::dst_reg++;
     }
 }
 
 template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    // The constants do not depend on the base scaling.
-    LogMath<FAST_APPROX, false /*HAS_BASE_SCALING*/, is_fp32_dest_acc_en>::init_op();
+    const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1
+    const float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
+    // e represents k << 23 rather than k, so pre-fold the 2^(-23) factor into
+    // the constant used for the final exponent contribution.
+    sfpi::vConstFloatPrgm0 = LOG_TWO * TWO_TO_M23;
+
+    if constexpr (is_fp32_dest_acc_en) {
+        // Stored separately because the tuned fp32 m^3 and m^4 coefficients are
+        // no longer the shared exact 1/3 and -1/4 values used in the bf16 path.
+        sfpi::vConstFloatPrgm1 = -0x1.00001ap-2f;
+        sfpi::vConstFloatPrgm2 = 0x1.555572p-2f;
+    } else {
+        // Horner coefficients used by bf16 polynomial
+        sfpi::vConstFloatPrgm1 = 0x1.744p-2f;
+        sfpi::vConstFloatPrgm2 = -0x1.008p-1f;
+    }
 }
 
 }  // namespace sfpu

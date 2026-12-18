@@ -58,10 +58,7 @@ struct SoftcapMath {
     }
 };
 
-inline void softcap_init() {
-    // The init does not depend on the register width.
-    SoftcapMath<true /*IS_FP32*/>::init_op();
-}
+inline void softcap_init() { tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_dest_acc_en=*/false>(); }
 
 /** @brief Math of op::Softcap on Dest and SrcS; values: beta, 1 / beta as fp32 bit patterns. */
 template <sfpi::DataLayout LAYOUT>
@@ -69,25 +66,25 @@ struct math_for<op::Softcap, LAYOUT> {
     using type = SoftcapMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// Softcap of a Dest span in place; param0 / param1: beta and 1 / beta as fp32 bit patterns. Call softcap_init first.
-// Own loop: the shared Dest loop would unroll the row.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en = false,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+// beta and its reciprocal arrive as fp32 bit patterns.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_softcap(std::uint32_t param0, std::uint32_t param1) {
-    using Math = SoftcapMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>(param0, param1);
+    sfpi::vFloat beta = Converter::as_float(param0);
+    sfpi::vFloat inv_beta = Converter::as_float(param1);
 
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        // Round after the beta rescale, not before: the multiply amplifies discarded bits.
+        sfpi::vFloat result = _sfpu_softcap_(sfpi::dst_reg[0], beta, inv_beta);
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+
+        sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest softcap op type: the loop of @ref calculate_softcap, not unrolled. */
+/** @brief Dest softcap op type: its own row loop, not unrolled. */
 template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<SoftcapMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<SoftcapMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -96,9 +93,20 @@ struct SfpuDestOp<SoftcapMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void init_op() { softcap_init(); }
+    static void init_op() {
+        // The init does not depend on the register width.
+        SoftcapMath<true /*IS_FP32*/>::init_op();
+    }
+
     static void calculate(const std::uint32_t param0, const std::uint32_t param1) {
-        calculate_softcap<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(param0, param1);
+        using Math = SoftcapMath<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<Math>(param0, param1);
+
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
     }
 };
 

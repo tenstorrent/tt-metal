@@ -177,22 +177,88 @@ struct math_for<op::Softplus, LAYOUT> {
     using type = SoftplusMath<LAYOUT == sfpi::DataLayout::F32, false /*IN_PLACE*/>;
 };
 
-// Loads vConstFloatPrgm0/1/2 for the bf16 path, once per init (softplus_tile_init); the fp32 path does not read them.
 template <bool is_fp32_dest_acc_en>
-inline void softplus_init() {
-    SoftplusMath<is_fp32_dest_acc_en, true /*IN_PLACE*/>::init_op();
+sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_reciprocal, const float threshold) {
+    sfpi::vFloat val = sfpi::dst_reg[0];
+    sfpi::vFloat t = beta * val;
+
+    // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
+    v_if(t <= threshold) {
+        if constexpr (is_fp32_dest_acc_en) {
+            sfpi::vFloat a = sfpi::setsgn(t, 0);
+            sfpi::vFloat residual = PolynomialEvaluator::eval(
+                a,
+                SOFTPLUS_POLY_C0,
+                SOFTPLUS_POLY_C1,
+                SOFTPLUS_POLY_C2,
+                SOFTPLUS_POLY_C3,
+                SOFTPLUS_POLY_C4,
+                SOFTPLUS_POLY_C5,
+                SOFTPLUS_POLY_C6,
+                SOFTPLUS_POLY_C7,
+                SOFTPLUS_POLY_C8);
+
+            // Tail for a > 5: f(a) ~ exp(-a) via 3-term Taylor ln(1+e) = e*(1 + e*(-1/2 + e/3)).
+            v_if(a > SOFTPLUS_POLY_BOUNDARY) {
+                sfpi::vFloat e = _sfpu_exp_fp32_accurate_(sfpi::setsgn(a, 1));
+                residual = e * (1.0f + e * (-0.5f + e * 0.333333343f));
+            }
+            v_endif;
+
+            t = sfpi::max(t, 0.0f);
+            sfpi::dst_reg[0] = beta_reciprocal * (t + residual);
+        } else {
+            // Tail-preserving bf16 path. Rounding to bf16 is inside the helper.
+            sfpi::dst_reg[0] = softplus_bf16_eval(t, beta_reciprocal);
+        }
+    }
+    v_endif;
+
+    sfpi::dst_reg++;
 }
 
-// Softplus of a Dest span in place; the values are fp32 bit patterns. Call softplus_init first: the bf16 path reads
-// vConstFloatPrgm0/1/2, which another op's init overwrites.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = SFPU_ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+// Loads vConstFloatPrgm0/1/2 for the bf16 path. Wired from softplus_tile_init via
+// SFPU_UNARY_INIT_FN, so it runs once per init rather than on every face. The fp32
+// path does not read these registers. Call again after another SFPU init overwrites them.
+template <bool is_fp32_dest_acc_en>
+inline void softplus_init() {
+    if constexpr (!is_fp32_dest_acc_en) {
+        sfpi::vConstFloatPrgm0 = SOFTPLUS_BF16_NEG_ONE_LN2;
+        sfpi::vConstFloatPrgm1 = SOFTPLUS_BF16_P1;
+        sfpi::vConstFloatPrgm2 = SOFTPLUS_BF16_H1;
+    }
+}
+
+/**
+ * @brief Compute softplus (1/beta * ln(1 + exp(beta * x))) in-place over a Dest tile.
+ *
+ * Uses the abs(x) symmetry: with f(a) = ln(1 + exp(-a)) and t = beta * x,
+ * softplus(x) = 1/beta * (t + f(t)) for t >= 0 and 1/beta * f(-t) for t < 0. Above `threshold` the op
+ * is linear (returns x). is_fp32_dest_acc_en selects a degree-8 polynomial on [0, 5] plus an exp
+ * Taylor tail (32-bit Dest) or the bf16 evaluation in u = exp(-|t|) (16-bit Dest), which keeps the
+ * negative tail instead of clamping it to 0. APPROXIMATION_MODE is accepted for ABI parity but
+ * ignored (softplus is exact).
+ *
+ * @tparam APPROXIMATION_MODE: Accepted for ABI parity; ignored (softplus has no approximate variant).
+ * @tparam is_fp32_dest_acc_en: Select the fp32 (degree-8 + exp tail) vs bf16 (u = exp(-|t|)) path.
+ * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest tile.
+ * @param beta: Sharpness parameter beta, as an fp32 bit pattern.
+ * @param beta_reciprocal: 1/beta, as an fp32 bit pattern.
+ * @param threshold: Linear-region threshold on beta*x above which softplus(x) = x, as an fp32 bit pattern.
+ * @note The fp32 tail calls @ref _sfpu_exp_fp32_accurate_. The `t <= threshold` compare relies on
+ *       vConstNeg1/LREG11 == -1.0, re-established per launch by @ref _init_sfpu_config_reg_. The bf16
+ *       path reads vConstFloatPrgm0/1/2 loaded by @ref softplus_init. Call that init first, and again
+ *       after another SFPU init overwrites those registers.
+ */
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_reciprocal, std::uint32_t threshold) {
-    SfpuDestOp<SoftplusMath<is_fp32_dest_acc_en, true /*IN_PLACE*/>, LAYOUT, ITERATIONS>::calculate(
-        beta, beta_reciprocal, threshold);
+    const float beta_f = Converter::as_float(beta);
+    const float beta_reciprocal_f = Converter::as_float(beta_reciprocal);
+    const float threshold_f = Converter::as_float(threshold);
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        _calculate_softplus_body_<is_fp32_dest_acc_en>(beta_f, beta_reciprocal_f, threshold_f);
+    }
 }
 
 /** @brief Dest softplus op type of op::Softplus: a Dest tile is computed in place, so it runs the IN_PLACE math. */
@@ -206,10 +272,11 @@ struct SfpuDestOp<SoftplusMath<IS_FP32, false /*IN_PLACE*/>, LAYOUT, ITERATIONS,
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void init_op() { softplus_init<IS_FP32>(); }
+    static void init_op() { SoftplusMath<IS_FP32, true /*IN_PLACE*/>::init_op(); }
     static void calculate(
         const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
-        calculate_softplus<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(beta, beta_reciprocal, threshold);
+        SfpuDestOp<SoftplusMath<IS_FP32, true /*IN_PLACE*/>, LAYOUT, ITERATIONS>::calculate(
+            beta, beta_reciprocal, threshold);
     }
 };
 
