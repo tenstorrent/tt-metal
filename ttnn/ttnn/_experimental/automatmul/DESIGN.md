@@ -11508,6 +11508,13 @@ prep, QB2 d0 at the stamped 1.35 GHz): from the last in1 landing to the compute'
 - Gates: krn audit 830 runs / 858 programs clean, fabric off and FABRIC_BIT=1; picks and prices identical over two runs (3
   / 8 threads); planning max 50 ms warm, 70 ms cold (Galaxy q27_inproj_p128 prep).
 
+**FIT4: QB2 trb_m1024 in place on dies 1-3 (piece 13's move, measured on d0 only before).** Exabox 291729
+(qb2-120-p03t06, tree 8c47acd3797, cmp4r ABBA new a, old a, tt a, tt b, old b, new b; sustained us, the a / b means): new =
+2D pcm 3 pcn 6 ibw 16 1 x 3 amm (11 x 8, transposed), old = pcm 3 pcn 5 1 x 1 tt (11 x 10), tt = tt-metal's best (2D
+ibw 8). d1 154.57 / 154.20 / 170.91, d2 157.00 / 158.14 / 174.90, d3 153.99 / 153.87 / 170.74: new / old +0.24 / -0.72
+/ +0.08 % (a tie; the a and b arms differ by 2-5 us with the sustained clock, 1.03 -> 1.01 GHz new, 0.89 -> 0.86 old),
+0.90 of tt on every die. Kept.
+
 ### 2.49 The 2D pricing residuals and C7, re-checked; the in-place weight read in natural order (R2D, 2026-12-17)
 
 Branch `tcheda/automatmul-r2d`. Tools: `scratchpad/r2d/` (`h/`: FIT's harness copy with `nat=1`, an in-place weight
