@@ -746,7 +746,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        compute_with_storage_grid_size is smaller than the device's worker grid is refused (ValueError; the cores it
        leaves free would be used) unless a sub_device_id is passed. core_grid (USE): refused (ValueError): automatmul
        plans its own grid; a rectangular sub_device_id keeps it on a rectangle, ttnn.matmul runs on a given grid.
-       output_tile: must be the output's tile (the input's tile height x 32) or None.
+       output_tile: must be the output's tile (the input's tile height x the weight's tile width: 32, or 16 for a weight in
+       32x16 tiles) or None.
     sub_device_id: planned and run on that sub-device's worker rectangle (1D / 2D programs; NAT-4).
     global_cb, prefetcher_pipes: refused (the DRAM prefetcher; tt-metal refuses a worker-sender global CB on Blackhole;
        automatmul reads the weight itself). An empty prefetcher_pipes (ttnn's default) is accepted.

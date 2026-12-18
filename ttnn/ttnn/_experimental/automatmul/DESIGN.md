@@ -12842,6 +12842,61 @@ NAT6 row). (Section number: the next free one at merge time.)
   runs identical (determinism), planning max 0.070 s; 551 accuracy identical (stamped -0.010 / 0.065, solved
   +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base.
 
+### 2.65 Weights in 32x16 tiles, read natively by the 1D and 2D programs (NAT8, NAT6-2, 2026-12-18)
+
+Branch `tcheda/automatmul-nat8` (head 96589ba8594 + NAT6 5275d15b4eb). Closes §4 NAT6-2. Tools:
+`scratchpad/nat8/` (`gates/`: INT's offline harness, + `h/pharn_t16.cpp` / `krn/krn_audit_t16.cpp` with a `w=t16`
+weight and `cases_t16.txt`; `job/`: the device job, probe, ABBA and race scripts).
+- **What tt-metal does.** ttnn.matmul takes an in1 in 32x16 tiles (ttnn.Tile((32, 16))); validation asks only in0
+  width == in1 height == 32. Nt is counted in in1-tile widths (get_N_dim(b, in1_tile) = N / 16), the CBs take their tile
+  from the tensors (in1: [32, 16], output and interm0: get_output_tile = [in0 h, in1 w] = [32, 16]), the in1 CB pages
+  are DRAM-aligned (in1_aligned_tile_size: bf8 544 -> 576 B, bf4 288 -> 320 B) and the compute is the stock
+  matmul_block, whose LLK runs the in1 32x16 MOP (llk_math_matmul.h matmul_configure_mop is_in1_32x16). Exabox 291640:
+  PCC 0.99997, output in [32, 16] tiles.
+- **What automatmul does now (mirror).** WeightLayout::tw = 16: the weight is Nt = N / 16 pages of 32x16 tiles,
+  tb = their DRAM-aligned bytes (hw::tile_bytes(d, 16)), read tile by tile through its TensorAccessor (il: DRAM
+  interleaved, any DRAM-sharded layout (dsh), L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights). The 1D
+  and 2D programs give the in1 / output / partials CBs TileDescriptor(32, 16) (the kernels take tile sizes from the
+  CBs: get_tile_size, the aligned in1 stride; AMM_OW_TB = the [32, 16] page), run matmul_block (AMM_FAST_MM off:
+  mm_fast.h's row MOP is 32x32-only), whole subblocks (no remainder / padded subblock), and write the output in
+  [th, 16] tiles (bands_output_spec / tra_output_spec / the L1S spec: Tile({th, w.tw})). No kernel source changed.
+  output_tensor / output_tile take [32, 16] (native_matmul, matmul_io, the Python output_tile check).
+- **Pricing, from what the FPU does (cost2d / cost1d, Cfg::tw).** Per tile pair the in1 32x16 MOP issues 8 MVMULs per
+  fidelity phase (4 8-row groups x 1 output face column x 2 K faces; 16 for 32x32): mv = 8 x phases, the hardware's
+  count. The in1 tile's SrcA unpack is one UNPACR of 2 faces (llk_unpack_AB_matmul.h: x_end = faces x 256 - 1): the
+  measured 16 / 17 cycles per 32x32 tile are format-independent, i.e. the unpacker's datum rate, so a 2-face tile takes
+  half (8 / 8.5). The activation's re-unpack (+9; 16 + 9 / sh) is of the 32x32 in0 tile, unchanged; matmul_block's
+  C_MMB_PAIR and the subblock call C_SUB_CALL are per call, unchanged. The FPU duty of the TDP activity (kernel_busy,
+  busy_1d, the grids' busy_lo) counts 8 MVMULs per pair. Output pages are half a 32x32 tile's bytes (oscale x 16 / 32:
+  every output byte, page and door term), the partials CB tile 32 x 16 fp32 (2048 B). Bounds, not fits: the pack
+  thread per [32, 16] tile, the partials reload and c_blk keep their 32x32-tile values (a 2-face tile moves half the
+  datums, at most a 4-face tile's time; the measured section costs are not split into per-face and per-tile parts).
+- **Plan classes.** 1D and 2D (both read tile by tile). 2D at Mt = 1 runs one grid row (11-12 cores; decode M = 32,
+  K = N = 4096 bf8: 133 us priced) where 1D's slices span the grid (58 us priced), so both are offered and priced.
+  Not offered, with the reason: BANDS / ROWS / GATHER (strip / bank-anchored weight reads of 32-wide columns, 32x32 CBs:
+  a weight read tile by tile is 1D / 2D only, as every il weight); the batched and sparse programs (refused at wrap:
+  a batched or expert weight in 32x16 tiles); the fused collectives (refused: their programs and gathers are 32x32).
+- **Refused, with the reason.** (a) transpose_b and Tile((32, 16), transpose_tile=True): Blackhole's LLK has no
+  transposed in1 32x16 MOP (llk_math_matmul.h asserts "Transpose with input 1 dimensions 32x16 not supported");
+  (b) a bias (the bias CB and pass are 32x32 tiles; an add after needs 32x32 tiles: binary_ng's check); (c) an
+  activation in 16x32 / 8x32 tiles (the 1D / 2D programs read 32-row tiles; no retile: ttnn's untilize of tiny tiles
+  is wrong on BH); (d) an L1-sharded input or output (the L1S / GATHER programs are 32x32; no reshard);
+  (e) program_config.untilize_out (no untilize of 32x16 tiles: wrong on BH). What tt-metal does on each: see the
+  probe below.
+- **Epilogue on [32, 16] tiles (the 4-face question).** The in1 32x16 MOP writes the output tile's two faces to Dst
+  rows 0-31 of the tile's slot (DEST rows 0-15 for in0 rows 0-15, 16-31 for 16-31: ADDR_MOD_1/2/4 of the MOP), the
+  region of faces 0-1 of a 32x32 slot. act_half's 16-row form (AMM_ACT_HALF, AMM_ACT_ROWS 16: VectorMode::R, the
+  macro schedule's 16 SFPU rows per tile) covers exactly that, so the bf16-grade forms run there (priced
+  act_cycles(key, 16)); tt-metal's own forms (whole tile, VectorMode::RC: math_approx_mode=False, selu, ...) also run
+  on faces 2-3, which hold no output (the packer packs 2 faces), as tt-metal runs them. The packer's ReLU is per packed
+  datum. Device check: test_automatmul_nat8.py::test_w16_activation (both forms, vs torch and ttnn.linear).
+- **Offline gates (scratchpad/nat8/gates, base = 45ebfb9015c):** 332 + 498 picks: 0 changed (6b07c4a109c), both runs
+  identical (determinism), planning max 0.075 s; 551 accuracy identical (stamped -0.009 / 0.064, solved +0.004 /
+  0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no diff vs base. 32x16 cases (cases_t16.txt, 9
+  calls, 1D and 2D programs): krn audit 0 / 9 exposed fabric off and on (doors OK: the il reads take the accessor's
+  doors as 32x32 il weights; a bf16 32x16 tile is 1024 B, the fp32 one 2048 B split under the fabric bit), planning
+  <= 23 ms.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -15097,10 +15152,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - GCL3 (§2.55): device checks after this section was written: QB2 290788 50 / 50 bench points at or below tt
     (geomean 0.685); Galaxy 290786 63 / 65 (geomean 0.763), two bf8 q_gdn_out points still above tt (GCL3-2).
 
-- **NAT6-2: weight tiles 32x16 (open, counts against the bar).** tt-metal's matmul takes an in1 in 32x16 tiles (output
-  tiles [th, 16]; exabox 291640 PCC 0.99997). automatmul has no 16-wide tile path (CBs, matmul_block, writers, the
-  pricing's tile bytes) and ttnn cannot retile 32x16 tiles correctly on BH (untilize wrong, measured 2026-12-01).
-  No call site in models/ (grep 2026-12-18).
+- **NAT6-2: weight tiles 32x16 (closed by NAT8, §2.65).** Native in the 1D / 2D programs (output in [32, 16] tiles).
+  Left: the configurations §2.65 refuses (bias, transpose_b / transposed tiles, tiny-tile or L1-sharded I/O,
+  batched / sparse / collective weights), each with tt-metal's behaviour from the NAT8 probe.
+- **NAT8-1: the pack, reload and c_blk of [32, 16] tiles are priced at their 32x32 values (bounds, §2.65).** A
+  one-core stamp of the pack section and the partials reload with 2-face tiles (act_probe / CMO's AMM_SKIP_MM probe)
+  would replace them; they bind only at small K blocks (pack-bound subblocks) and in the last block's reload.
 - **NAT6-1: the il price of a DRAM-sharded weight (WeightLayout::dsh).** A weight read tile by tile whose pages are
   not interleaved (ND / HEIGHT / other WIDTH_SHARDED, batched non-HS) is priced with the interleaved page map (each K
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
