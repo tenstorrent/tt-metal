@@ -1,4 +1,4 @@
-Current item: Check GDP mixed precision against corrected fp32 path and bound sparse multicast traffic | Started 2026-12-18T12:10:09Z | Next: Verify prompt expert and service schedules | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Check the inactive route shortcut at 5, 8, 9, 12 and 16 served users | Started 2026-12-18T12:12:20Z | Next: Validate fused T4096 and delayed expert stores | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -642,3 +642,9 @@ Try an independent use of those workers after shortcut readout, estimate 0.24 h.
 12:10 UTC. 1797595610 HTTP selected logprobs returned precisely IDs 1009 and 37 plus sampled ID each step, overlapping scores identical to the top-k control. 1797595707 P262144 eight captured layers exact, detached attention 20.85 vs 19.28 µs/token. 1797595734 screening bands 23.26/39.00/70.46 µs per token on L48 regional 262144/524288/1048064 with exact selection, marginal vs 23.35/38.93/71.81. Test delayed multicast past 65536 per shard with detached overlap. Expect ~3% faster vs cutoff 32768 at P262144, seeking the same or better at P524288/1048064. Estimate 0.035 h.
 
 Revisit GDP BFP8_B with one protected V stripe on layers 1+, previously tested on split K and mixed head at 1797576269 before the routing normalization fixes. Savings ceiling about 0.59 ms/step on B1 input bandwidth on 31 of the 32 GDP layers. Current BF16 setup already overlaps some output traffic with input and has faster projections, so qualify on speed as well as fp32. Estimate 0.22 h.
+
+12:12 UTC. 1797595853 padded routing exact for all live lanes and replicas, finite on inactive lanes, cleared all inactive route IDs and weights. L5/27/61 B16 fully active 593/560/582 µs, contiguous 9 users 527/521/504, scattered 10 users 486/468/485, all inactive 345/344/346. The comparison needs HTTP controls since many padded rows normally repeat ID or input. Estimate 0.10 h, target ~0.8 ms at B9 and equal timing on full B8/B16. Also 1797595788 paired GDP convolution saved <1 µs, unchanged W2 start. 1797595350 38 cached+direct GDP windows 2264.7 vs 2293.4 µs with the extra scan pipeline. No change.
+
+Host startup 1797595610/5381/5097/4850/0650 reached layer 71 after 46/69/95/37/31 s. At 12:11 a CPU mincore sample found 95.832 of 95.833 GB v1 expert cache resident, 36.056 GB v2. Read-ahead on the standard release layout would miss at most 1.53 MB of cold pages here. Skip. Estimated screening effort 0.02 h.
+
+1797595805 concurrent loader detached slow consumers at 3456. Layer 48 regional 524288/1048064 costs 32.76/44.49 µs, vs 32.29/45.39 with detach alone. Candidate ingestion still peaks at 22.37 µs, compaction at 8.08. Probe adaptive compaction with screening bands together, estimate 0.035 h.

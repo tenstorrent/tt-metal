@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused TP4 shortcut MoE. Shared MLP and routing have independent wide readers."""
 
+import os
 from pathlib import Path
 
 import torch.nn.functional as F
@@ -272,7 +273,7 @@ class MoE:
     correction = True
     pipeline = True
     parallel_shortcut = True
-    padded_route = False
+    padded_route = os.environ.get("NEMO_PADDED_ROUTE", "0") == "1"
     row_activation = True
     tagged_reads = 0
     bank_mode = None
