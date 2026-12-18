@@ -34,66 +34,34 @@ void kernel_main() {
         return;
     }
     const uint32_t in1_base = get_write_ptr(CB_IN1);
-    const uint32_t stg_bytes = NSTU * UB;
-    const uint32_t stg_end = get_read_ptr(CB_STG) + stg_bytes;
     volatile tt_l1_ptr uint32_t* credit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_CREDIT));
     const uint32_t wvalid_addr = get_semaphore(SEM_WVALID);
     constexpr uint32_t G = NMB * (NKB / F);
-    // Each unit is written under its own transaction id; the previous unit's acks are awaited (and its receiver
-    // signalled, its staging slot freed) only after the next unit's write is issued, so one unit is always in flight.
-    uint32_t prev_i = 0, prev_t = 0;
-    bool have_prev = false;
-    uint32_t t = 1;
-    auto retire = [&]() {
-#ifdef PMM_FWD_NOTRID
-        noc_async_write_barrier();
-#else
-        noc_async_write_barrier_with_trid(prev_t);
-#endif
-        noc_semaphore_inc(get_noc_addr(rx[prev_i], ry[prev_i], wvalid_addr), 1);
-        cb_pop_front(CB_STG, UT);
-    };
+    // A unit's receiver is signalled once its writes have left this core (flushed), not once they are acked: the
+    // increment follows the data on the same unicast path, so it lands after it, and the next unit's writes start
+    // without the ack round trip. (Writes under transaction ids with per-id barriers hung on this NOC.)
     for (uint32_t g = 0; g < G; ++g) {
-        // receivers credit a group ahead (pmm_wrecv.cpp); should one not have yet, signal the unit in flight first
-        if (have_prev && *credit < nrecv * (g + 1)) {
-            retire();
-            have_prev = false;
-        }
         noc_semaphore_wait_min(credit, nrecv * (g + 1));
         const uint32_t dst = in1_base + (g % S) * UB;
         for (uint32_t i = 0; i < nrecv; ++i) {
-            // this unit sits behind the one still in flight
-            cb_wait_front(CB_STG, have_prev ? 2 * UT : UT);
-            uint32_t src = get_read_ptr(CB_STG) + (have_prev ? UB : 0);
-            if (src >= stg_end) {
-                src -= stg_bytes;
-            }
-#ifndef PMM_ABLATE_FWD
+            cb_wait_front(CB_STG, UT);
+            const uint32_t src = get_read_ptr(CB_STG);
             const uint64_t d = get_noc_addr(rx[i], ry[i], dst);
+#ifndef PMM_ABLATE_FWD
             for (uint32_t off = 0; off < UB; off += NOC_MAX_BURST_SIZE) {
                 const uint32_t n = UB - off < NOC_MAX_BURST_SIZE ? UB - off : NOC_MAX_BURST_SIZE;
-#ifdef PMM_FWD_NOTRID
                 noc_async_write(src + off, d + off, n);
+            }
+#endif
+#ifdef PMM_FWD_ACKED
+            noc_async_write_barrier();
 #else
-                noc_async_write_one_packet_with_trid(src + off, d + off, n, t);
+            noc_async_writes_flushed();
 #endif
-            }
-#endif
-            if (have_prev) {
-                retire();
-            }
-            prev_i = i;
-            prev_t = t;
-            have_prev = true;
-#ifdef PMM_FWD_SERIAL
-            retire();
-            have_prev = false;
-#endif
-            t = t == 15 ? 1 : t + 1;
+            noc_semaphore_inc(get_noc_addr(rx[i], ry[i], wvalid_addr), 1);
+            cb_pop_front(CB_STG, UT);
         }
     }
-    if (have_prev) {
-        retire();
-    }
+    noc_async_write_barrier();
     noc_async_atomic_barrier();
 }
