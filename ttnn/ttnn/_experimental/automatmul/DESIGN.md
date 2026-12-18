@@ -14504,6 +14504,33 @@ hotfixes; device results: DEVICE_TINY2 below).
   - (i8) Galaxy 294411's 1D 4x1 at ibw 4 (z_c96_4x1): fill 7.0 k cycles (the first in0 block: C_WAIT0 6.6 k), block
     period 7.2 k (priced blk_c 8.1 us at 0.863 GHz = 7.0 k). ibw 8 zones of the regressed cells (M 128 K 2048, M 64 / 96
     K 1024) run in Galaxy 294995.
+- **TINY5 round 2 (Galaxy 294995, a09u02, tree 194d1f2b524; data scratchpad/tiny2/data/j294995).**
+  - (i8) Zones (single calls under the profiler), 1D 4x1, ibw 4 / 8: the fill (kernel start to the first matmul) is
+    the first in1 block of every core landing at once at the doors' shared rate, independent of M: 6.8-7.3 k / 12.9-13.4
+    k cycles at pcn 3 (K 2048 N 8192), 11.5-11.8 k / 23.5-24.4 k at pcn 5 (K 1024 N 16384); C_WAIT1 after it is ~40. The
+    steady period per K tile is 3 % lower at ibw 8 (M 128: 2369 vs 2295 cycles), as priced (t_blk 3.5 % lower). Kernel
+    spans: M 128 K 2048 163.7 k vs 166.1 k cycles (+1.5 %), M 96 K 1024 113.8 k vs 129.9 k (+14 %), M 64 K 1024 118.9 k vs
+    130.6 k (+10 %). So at K 1024 the measured ibw 8 loss (+5-10 %) is the doubled fill (4 blocks); at M 128 K 2048 the
+    traced loss (+13 %, 162.2 vs 184.1 us) is NOT in the cycles (+1.5 %): its sustained clock (~0.90 vs ~1.01 GHz implied
+    by cycles / traced time on a 75 W chip) is the open part. The price already holds a fill in the in0 closed form
+    (IL0: block 0's in0 read and multicast; the il chain starts at 0); an il fill term (block 0's in1 at Rb / nb after
+    the first request, debug hook 1D_ILFILL, patch scratchpad/tiny2/t5/patch/ilfill.diff, not committed) moves the
+    prices by ~1 us and no pick: the K 1024 cells' ibw 8 fill (+12 k cycles) is under-priced by about half there. Open
+    (§4 TINY4-i8): the K 1024 fill's rate (every core's block 0 at once) and M 128's sustained clock.
+  - (c) Traced replays under the device profiler with the dispatch cores' zones (t5_dz.py): inside a replay the k-split
+    programs are not slower (go-to-go on dispatch_s: m33 k1 ~8.0 k, k2 ~7.6 k cycles; m9 bf8 k1 ~6.4 k, k4 6.0-6.4 k;
+    per-core go -> done max 6.84-6.97 k vs 6.55-6.72 k), the dispatcher runs ahead (SWO to SWO 2.1-2.5 k) and the
+    replay's first program costs +670 cycles at k2 (launch multicast 520 vs 280, notify 690 vs 560: 0.05 us per call at
+    10 calls). Unprofiled traced times (same job): m33 5.21 / 5.47 us, m9 3.91 / 4.25 us, the same deltas as QB2 (TINY2:
+    3.92 / 4.24), so not a TDP-clock effect either. The k-split's extra 0.26-0.34 us per call exists only without the
+    profiler: not the dispatcher's per-core runtime arguments, not the go signal. Open (§4 TINY4-c); next: unprofiled
+    per-call time vs calls per trace (L 10 / 100: replay share vs in-replay) and with the 74 idle box cores removed.
+  - (d1) The same job's traced times (m1 bf4 swap 0 / 1: 7.47 / 8.69 us) and profiled go-to-go (10.6 k / 12.2 k cycles,
+    +15 %) agree: the swap 1 loss is in-kernel (the NoC1 weight readers, round 1 above), priced as round 1 says.
+- **QB2 294927 (TINY4 probe on p03t06):** the role points (88 / 110 cores, dies 0 / 2) give k within 1-5 % of Galaxy's
+  (QB2 slightly higher; 8-row bf16 0.50-0.56, 16-row 0.79-0.85); merged into clk tiny_tab per class as the platforms'
+  mean (1a7c89bd0d7), with the 16-row classes Galaxy lacked. No moved pick on the 294411 cells. pk8 failed again to
+  build (pk_cp.cpp lacked api/compute/reg_api.h; fixed, restaged for QB2 293440).
 - **R10 diagnosis (TINY4, in progress).** Hypothesis: the packer's exponent section for an 8-row block-float tile differs
   from the host's (ttnn's tilize: one exponent per 16-datum face row, 16 B for 8x32 bf8) or the packer writes past the
   tile's raw size (272 / 144 B), so a reader at the host's layout sees shifted mantissas (deterministic PCC ~0, as
