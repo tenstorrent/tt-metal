@@ -261,7 +261,22 @@ Placement choose_workers(
                         }
                     }
                 }
-                const auto ts = noc::eth_stream_times(streams, f_ghz, 4096, lc.pkt_flits);
+                // GCL6 (DESIGN.md 2.80): NoC1 senders share their links with the incoming payload writes (Ethernet
+                // core -> every bank's NoC1 door, the packets of the same rate the die sends, spread over the 8 banks)
+                noc::Flows rx;
+                if (nc == 1 && lc.rx_wr_flits > 0) {
+                    const double cap = double(lc.rx_wr_flits * noc::FLIT) / (loop_us * 1e3 * f_ghz) / 8.0;
+                    for (uint32_t d = 0; d < 2; ++d) {
+                        for (uint32_t l = 0; l < L; ++l) {
+                            if (g.eth.count({r, d, l})) {
+                                for (const auto& door : noc::EP_NOC1) {
+                                    rx.push_back({noc::route(1, noc::eth_core(g.eth.at({r, d, l})), door), cap});
+                                }
+                            }
+                        }
+                    }
+                }
+                const auto ts = noc::eth_stream_times(streams, rx, f_ghz, 4096, lc.pkt_flits);
                 std::set<noc::Link> seen;
                 if (nc == 1) {
                     seen = rx_door_links(g, r);
@@ -487,8 +502,15 @@ double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4) {
 
 LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb) {
     LoopCosts c = LoopCosts::ag(tpp, tb);
-    if (tpp == 2 && debug::get_or("CCL_PLRD", "") == "1") {
-        c.ret_us = {0.0, gather_rd_us(2, tb, 1) - gather_rd_us(2, tb, 0)};
+    // GCL6 (DESIGN.md 2.80, §4 GCL6-1): debug hook CCL_PLRD=1 (A / B) ranks the placement by the packet time fused_of
+    // charges it: the 2-tile reader with its NoC1 split (gather_rd_us; LoopCosts::ag keeps the stamped 2-tile loop), the
+    // NoC1 senders with the incoming payload writes on their links (rx_wr_flits). Off by default: on the Galaxy it moves
+    // q_gdn_out bf16 4096 to NoC1 senders, measured slower there (GCL3 292054: 860 vs 743 us)
+    if (debug::get_or("CCL_PLRD", "") == "1") {
+        if (tpp == 2) {
+            c.ret_us = {0.0, gather_rd_us(2, tb, 1) - gather_rd_us(2, tb, 0)};
+        }
+        c.rx_wr_flits = int(tpp) * int(noc::wr_flits(double(tb)));
     }
     return c;
 }
@@ -750,12 +772,21 @@ AgPrice price_ag(
     // first program (which carries the gather workers) ends, i.e. after the whole gather, so a gather-bound call pays
     // its later chunks after the gather. The one-chunk plan, where one exists, is priced too; the fused price takes the
     // cheaper of the two (the matmul-cheapest on a tie) (GCL6: of the three, either orientation's, untransposed first)
-    std::optional<Plan2D> p_one;
-    if ((p_best && p_best->chunks.size() > 1) || (p_tr && p_tr->chunks.size() > 1)) {
+    // (GCL6: each orientation's own one-chunk plan: a one-chunk search over both returns the matmul-cheaper one only)
+    std::optional<Plan2D> p_one, p_one_t;
+    if (p_best && p_best->chunks.size() > 1) {
         Plan2DArgs a1 = a;
         a1.one_chunk = true;
-        a1.tr = tr_ok;
+        a1.tr = p_best->chunks[0].cfg.tr;
+        a1.tr_only = a1.tr;
         p_one = plan_2d(w, epi, S, a1);
+    }
+    if (p_tr && p_tr->chunks.size() > 1) {
+        Plan2DArgs a1 = a;
+        a1.one_chunk = true;
+        a1.tr = true;
+        a1.tr_only = true;
+        p_one_t = plan_2d(w, epi, S, a1);
     }
     const bool gn = ring != nullptr && gen(*ring);  // GCL: any group but the 4-die ring
     double t_full = INF;
@@ -885,7 +916,7 @@ AgPrice price_ag(
         o.plan = pl;
     };
     fused_of(*p_best, out);
-    for (const auto* q : {&p_tr, &p_one}) {
+    for (const auto* q : {&p_tr, &p_one, &p_one_t}) {
         if (*q) {
             AgPrice o1 = out;
             fused_of(**q, o1);

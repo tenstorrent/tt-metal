@@ -171,6 +171,9 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     // the NoC1 split under the fabric bit, KRN; unpriced before GCL3)
     static LoopCosts ag(uint32_t tpp, uint32_t tb);
     int pkt_flits = noc::ETH_PKT_FLITS;  // GCL3: a packet's flits on the sender's NoC route (eth_stream_times)
+    // GCL6 (DESIGN.md 2.80): the NoC1 write flits of one incoming packet's payload (the fabric router writes it to
+    // the receiving die's DRAM through each bank's NoC1 door, acked, as fast as the neighbour sends); 0: not counted
+    int rx_wr_flits = 0;
 };
 // GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag; debug hook
 // CCL_PLRD=1 (A / B) also ranks the 2-tile reader by its counted cost on its NoC (the NoC1 split under the fabric bit,

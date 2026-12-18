@@ -14477,9 +14477,23 @@ PRICES / PLAN2D / PLANMS, cases_dit / cases_tr / cases_race / cases_q4; scripts:
   and, where either chunks, the one-chunk plan, each through fused_of (gate stalls, gather, the fused clock), and keeps
   the cheapest fused price (untransposed on a tie). The matmul-cheapest orientation is not always the fused-cheapest:
   Galaxy q_gdn_out bf8 2048 / 4096's transposed plan is matmul-cheaper and fused-dearer (+0.3 / +1.4 %, more gate stall
-  per row block); it stays untransposed. Not for SwiGLU, output chunks, GCL5's fused addcmul (§2.76) or GCL4's L1
-  weight read in place: no device check of a transposed collective with them yet (plan_2d's kw.tr).
+  per row block); it stays untransposed. SwiGLU, output chunks, GCL5's fused addcmul (§2.76) and GCL4's L1 weight read
+  in place keep the untransposed plan (plan_2d's kw.tr): a transposed collective with them is untested on device, not
+  refused (they run as before).
   Debug hook CCL_TR=0: untransposed only (A / B).
+- **One-chunk plans per orientation.** The one-chunk plan is searched in the orientation of each multi-chunk plan (a
+  one-chunk search over both orientations returns only the matmul-cheaper one, whose fused price can be the dearer:
+  Galaxy q_gdn_out bf16 4096 under CCL_PLRD; tr_qkv_x8 S 4096 -1.8 % by default).
+- **L1 room.** The collectives plan under the device's L1 CB room at call time (ccl_room = call_cb_room(
+  cb_room_from_allocator): the lowest allocated L1 address less the output's L1 pages, rounded down to 16 KiB; unset
+  when it covers the full budget; CclRoomScope; ccl_cb_budget = min(1400 KiB, room - the fence CB)). The room is part
+  of the call key (room_sig), so a call is planned once per room it sees, and the price, the 2D plan, the gather
+  placement and the sender NoC are one function of that room: price_ag prices the plan plan_fused_ag builds (the
+  choice's AgPrice is reused) on the placement build_fused_ag places. A different room can give a different plan:
+  flux_o bf16 S 8192 takes the transposed 11 x 8 grid (NoC1 senders, priced 568) at the full budget or at a room under
+  ~1.25 MB, and the 11 x 6 grid (1 % matmul-cheaper; NoC0 senders, the reader on NoC1 with its split, priced 676) at
+  1.3-1.4 MB, which QB2 295297's bench process had (measured 642.7; 294874's planned 11 x 8: flux_o8 597.6). For a fixed room planning is deterministic:
+  krn_audit at croom 1350000, two runs over the DiT / q4 / GCL3-bench cases, identical prices, plans and programs.
 - **Planning.** ccl_ops priced every AG call twice (choose_ag's price_ag, then plan_fused_ag's own): plan_fused_ag now
   takes the choice's AgPrice. Per call (krn_audit PLANMS, M1 Mac): S <= 4096 max 102 ms (was 2 x 84), S 8192 180 ms
   (was 2 x 119); the transposed searches cost ~+20 %. A union search over plan_2d's K blocks (one cost2d::plan) was

@@ -113,8 +113,8 @@ ones this package applies (the ops' arguments):
   CCL_DEPTH=n         C++: the gathers' packets of reads in flight per worker (default 8, <= 15; A / B only)
   CCL_ROW4=0          C++: the 4-tile gather reader without its row form (per-tile cursor; A / B, priced as such)
   CCL_SEGK=0|1        C++: the gathers forward per K block (0) or per row chunk (1) (A / B only)
-  CCL_PLRD=1          C++: the fused gather's placement ranks its 2-tile reader with the NoC1 split it is priced with
-                      (DESIGN.md 2.80; A / B only)
+  CCL_PLRD=1          C++: the fused gather's placement ranked by the packet time it is priced at: the 2-tile reader
+                      with its NoC1 split, NoC1 senders with the incoming payload writes (DESIGN.md 2.80; A / B only)
   CCL_TR=0            C++: the fused all_gather_matmul's 2D plan untransposed only (GCL6's transposed plans off;
                       priced as such; DESIGN.md 2.80; A / B only)
   CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
