@@ -90,7 +90,7 @@ def show_prof(p, dt):
         )
 
 
-def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
+def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("P4_ITERS", "50"))):
     t0 = time.time()
     lw = [weights.layer_weights(layer, cfg, c) for c in range(2)]
     W = pa.PostAttnWeights(mesh, lw, cfg, layer)
@@ -147,9 +147,13 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=20):
             ttnn.generic_op(io, prog)
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-        t1 = time.perf_counter()
-        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
-        dt = (time.perf_counter() - t1) / iters
+        reps = []
+        for _ in range(5):
+            t1 = time.perf_counter()
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            reps.append((time.perf_counter() - t1) / iters)
+        dt = sorted(reps)[len(reps) // 2]
+        print("    reps (us): " + " ".join(f"{r * 1e6:.1f}" for r in reps), flush=True)
         ttnn.release_trace(mesh, tid)
         if prof_d is not None:
             for di, pt in enumerate(ttnn.get_device_tensors(prof_d)):
