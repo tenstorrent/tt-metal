@@ -77,6 +77,8 @@ def flags(args):
         result.extend(["--protect-gdp", args.protect_gdp])
     if getattr(args, "expert_read", None):
         result.extend(["--expert-read", args.expert_read])
+    if getattr(args, "gate_fraction", None):
+        result.extend(["--gate-fraction", str(args.gate_fraction)])
     if getattr(args, "batch_route", None):
         result.extend(["--batch-route", args.batch_route])
     if getattr(args, "million_scan", None) is not None:
@@ -106,6 +108,7 @@ def flags(args):
         "four_scatter",
         "row_decode",
         "deep_experts",
+        "retain_batch",
         "early_experts",
         "stripe_decode",
         "overlap_decode",
@@ -340,8 +343,10 @@ def run(base, args, stats, ids):
                 "short_projection",
                 "four_scatter",
                 "batch_route",
+                "gate_fraction",
                 "row_decode",
                 "deep_experts",
+                "retain_batch",
                 "early_experts",
                 "stripe_decode",
                 "overlap_decode",

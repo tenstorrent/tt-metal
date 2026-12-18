@@ -115,6 +115,11 @@ def configure_weights():
 
             Prompt.local_reads = available()[read]
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
+        MoE.gate_fraction = int(os.getenv("NEMO_GATE_FRACTION", "0"))
+        if os.getenv("NEMO_RETAIN_BATCH") == "1":
+            from ..tt.batch.wide import Boundary
+
+            Boundary.retain_decode = 3
         if os.getenv("NEMO_DEEP_EXPERTS") == "1":
             MoE.cache_level = 6
         if route := os.getenv("NEMO_BATCH_ROUTE"):

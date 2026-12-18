@@ -136,6 +136,23 @@ class TestDispatch(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(["--dual", "--no-local-plans", "--expert-read", name])
 
+    def test_retained_and_rebalanced(self):
+        from . import sweep
+
+        flags = "--users 16 --shadow-v --dual --overlap-decode --retain-batch --gate-fraction".split()
+        for n in (2, 3, 4, 7):
+            config = options([*flags, str(n)])
+            decoded = options(sweep.flags(config))
+            self.assertTrue(decoded.retain_batch)
+            self.assertEqual(decoded.gate_fraction, n)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_RETAIN_BATCH"], "1")
+            self.assertEqual(env["NEMO_GATE_FRACTION"], str(n))
+        for extra in ("--no-dual", "--no-overlap-decode", "--users 1"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*flags, "3", *extra.split()])
+
     def test_scatter(self):
         from . import sweep
 

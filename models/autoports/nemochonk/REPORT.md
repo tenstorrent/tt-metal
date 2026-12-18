@@ -1,4 +1,4 @@
-Current item: Rebalance the two gate operands for Blackhole product alignment | Started 2026-12-18T23:51:07Z | Next: Measure expert prefetch and mixed GDP depth | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
+Current item: Select B16 residual retention and prepare gate qualification | Started 2026-12-18T23:54:26Z | Next: Validate six-shard handoff and 28-layer expert candidates | B1 32768 decode DRAM utilization: 72.472% forward, 72.246% sampled (1797637038, joint 64k/80 pages, row placement, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1603,3 +1603,5 @@ The ISA gate model attributes 99.98% correlation to group-of-eight product align
 Mixed W1 trial design and CPU work .19 h total including retention, estimates .06 and .20 h, .05 h direct device. B16 low stream credits 6 to 12 predicted W1 64.42 to 59.88 µs, 58.15 if effective read bandwidth improves with row placement. See tt/batch/mixed.md for 19,872 pair checks and 504 descriptors.
 
 23:53 UTC. 1797637751 2fb31f2174, 177 s. All batched lead replays passed exact validation, B16 C32768 feedback 21.414 ms (61.748%) control, 84k cycles 48/80 pages 21.511/21.587, 94k 21.502/21.521, 104k 21.593/21.688. Drop for B16. Hold on B2–8 until investigating the stage costs. Gate SFPU implementation .039 h, same high+low input size and weight streams at every gate reader. B16 also checks rank and overlapping row identity of raw scores and consistency of the three streams.
+
+23:54 UTC. 1797637928 dacf32e130 108 s. B16 C32768 measured feedback 21.4232 / 21.2829 / 21.2942 / 21.1478 ms, exact, for neither / regular / expert / both residual retentions. Save .2754 ms (predicted .222), utilization 62.524%. Select both for standard and conversation with 16 physical users. Expected .025 h wiring and CPU tests. Batched lead breakdown control 107.24 µs GDP and 503.18 µs expert. 94k/80 increases GDP to 115.41 and reduces expert to 497.82. 94k/48 increases GDP to 111.05 and reduces expert to 501.62. The read and forward overhead exceeds the savings on both. Gate model and validation in reference/isa_gate.md, .26 h estimate and .112 h actual.

@@ -55,6 +55,17 @@ def interleave_options(parser):
         help="Place B1 GDP projection readers in rows and split recurrent state responses by head and row pair",
     )
     parser.add_argument(
+        "--retain-batch",
+        action=argparse.BooleanOptionalAction,
+        help="Retain the three residual streams locally through the final update at physical batch 16",
+    )
+    parser.add_argument(
+        "--gate-fraction",
+        type=int,
+        choices=(2, 3, 4, 7),
+        help="Split FP32 shortcut for decode gate products using this many leading fraction bits",
+    )
+    parser.add_argument(
         "--deep-experts",
         action=argparse.BooleanOptionalAction,
         help="Reuse more expert weight stripes at B16 with split weights",
@@ -244,6 +255,10 @@ def options(argv=None):
         parser.error("--overlap-decode requires --shadow-v")
     if args.row_decode and not args.overlap_decode:
         parser.error("--row-decode requires --overlap-decode")
+    if args.retain_batch and not (args.dual and args.users == 16 and args.overlap_decode):
+        parser.error("--retain-batch needs 16 users with --dual and --overlap-decode")
+    if args.gate_fraction and not args.dual:
+        parser.error("--gate-fraction needs --dual")
     if args.deep_experts and not (args.users == 16 and args.batch_unpack):
         parser.error("--deep-experts requires --batch-unpack and 16 users")
     if args.early_experts and not (args.stripe_decode and args.overlap_decode):
@@ -368,6 +383,8 @@ def weight_environment(args):
         NEMO_SHORT_FOURTH=str(int(bool(getattr(args, "short_fourth", False)))),
         NEMO_FOUR_SCATTER=str(int(bool(getattr(args, "four_scatter", False)))),
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
+        NEMO_RETAIN_BATCH=str(int(bool(getattr(args, "retain_batch", False)))),
+        NEMO_GATE_FRACTION=str(getattr(args, "gate_fraction", None) or 0),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_DEEP_EXPERTS=str(int(bool(getattr(args, "deep_experts", False)))),
