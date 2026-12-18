@@ -42,3 +42,5 @@ always in us.
 | 32 | MQA role integration: MqaMixerFused (one program; idx/qkv gathered on the relay, 3 row multicasts, role in landing mode); per-core-set semaphore ids; EPI_RNE16 | 1.0 | 0.8 | correct; ~1.2x floor | (queued; role fix 1cd4f201401) | |
 | 33 | whole-step DecodeStep runs: dense FFN names; L1 exhausted by per-program CCL staging (80 x) -> shared staging / gather buffers, no per-program trace buffers | 0.3 | 0.3 | builds | (queued) | |
 | 34 | GDP gather on both NOCs (odd heads from NCRISC) | 0.1 | 0.1 | -6 us at B=16 | (queued) | |
+| 35 | dispatch gap (b): NOP probe v2 (scattered ranges, CB core sets), kernel-config-ring test | 0.3 | 0.3 | cause found | ~0.4 us per core range per kernel group / CB set; hidden only when both programs' binaries fit the 69 KB config ring; GDP +64 KB ring: gap 15.5 -> 0.9 us, 71.4 -> 56.9 us | GDP binary shrink (GDP agent) or ring +64 KB (lead) |
+| 36 | DecodeStep L1 contract check; prefetch option; mqa fused option | 0.4 | 0.4 | | prefill clash found (routed_v2 CBs to 1.366 MB) -> lead's 320 KB contract | |

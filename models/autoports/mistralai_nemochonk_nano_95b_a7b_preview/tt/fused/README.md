@@ -161,9 +161,40 @@ is serial (B=1: hub act 6.9 us, projection DRAM done 32.7, landing 33.9, p 47.9,
 item ~15 us each). At B=16 the projection outputs reached the GDP cores as ~1000 small multicasts (landing complete
 at 99.7 us); gathered on the relay and sent as one multicast per head column (default for B > 1) it is 56.7 us and the
 program 143 us. Host time per program exceeds the kernels' span by ~16-30 us (B=1 72 vs 53-58; B=16 204 vs 169-177
-at 4 chips): dispatch, under study (tests/probe_dispatch.py). Per-sublayer programs leave the DRAM idle during the
+at 4 chips): dispatch, see "Dispatch gap" below. Per-sublayer programs leave the DRAM idle during the
 hub, GDP and tail phases: the fix is one program per block (mixer + FFN) with the streamers' rings deep enough to keep
 loading the next job's weights through those phases.
+
+## Dispatch gap between programs (tests/probe_dispatch.py, card, NOP programs back to back in a trace)
+
+| program shape | us per program beyond the kernel |
+|---|---|
+| 1 core, or the whole grid as 1 range | 1.0-1.1 |
+| grid as 8 contiguous groups (~16 ranges) | 7.8 |
+| 55 scattered single cores (55 ranges), 1 kernel | 21.8 |
+| same + 30 CBs on those cores | 43.0 |
+| grid 1 range, 30 CBs on 55 scattered cores | 22.3 |
+| grid as 8 / 32 / 110 strided groups (110 ranges) | 42.7-43.0 |
+| grid, 16 / 64 / 200 rt words x 3 RISCs per core | 4.7 / 5.3 / 7.9 |
+| grid, 200 common words; 30 CBs; 15 semaphores (1 range) | 1.8 / 1.8 / 1.8 |
+| grid, 20 us kernel | 0.9 (hidden behind the previous program) |
+
+About 0.4 us per core range for each kernel group or CB set placed on it. Unique runtime args cost a few us
+per 100 words. A program can hide this cost behind the previous one only if its binaries fit in the
+kernel-config ring next to the running program's. The dense FFN pair (33 ranges, small binaries) shows a 0.5 us
+gap. GDP mixers (39 / 60 ranges; gdp_role about 43 KB of binaries per core against a 69 KB ring) show
+15.5 us at B=1 and 23.5 us at B=16, which is about 0.4 us x ranges. With the ring enlarged by 64 KB
+(NCF_KCFG_EXTRA_KB=64), the GDP B=1 gap drops to 0.9 us and the program from 71.4 to 56.9 us; +160 KB gives the same.
+
+## Cross-program prefetch (Streamers.prefetch_into, resident.Rings)
+
+The streamer reader of program i loads the first `pre` blocks per core of program i+1 into i+1's resident ring
+after its own blocks; i+1 starts with them pushed. The rings are two L1 tensors on the streamer cores, used
+alternately. Dense FFN pair, B=1, card, us per program by blocks per core: 0: 86.1; 8: 81.9; 12: 81.6 (491 GB/s,
+1.04x the floor); 16: 83.9; 24: 88.5 (the pre blocks fill the whole 24-block ring). DecodeStep: NEMO_DECODE_PREFETCH=blocks
+(GDP and dense programs; MoE streamers sit on other bank positions). L1 contract (doc/DESIGN.md): every decode
+resident lies in the top 320 KB of each core (asserted in DecodeStep), so the two rings must fit next to the
+landings in that share.
 
 ## Write chain (decode)
 
