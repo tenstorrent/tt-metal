@@ -1269,7 +1269,17 @@ def test_flash_quiet_prompt_key_tells_a_clip_with_one_short_line_to_stay_silent_
     assert pf.quiet_worded("He says: “Hello there.”", 5.0).startswith(pf.FLASH_QUIET_PROMPT_HEAD)
     assert pf.quiet_worded(said, 5.0) == said, "10 words fill 5 s"
     two = 'He says: "Hello." She says: "Hi."'
-    for kept in (two, "No line at all.", 'He holds a sign: "".'):
+    kept_prompts = (
+        two,
+        "No line at all.",
+        'He holds a sign: "".',
+        'A neon sign reads "OPEN" above a quiet street.',
+        'A narrator talks about the town. A sign reads "Welcome".',
+        'He says: "Hello." She replies: «Salut tout le monde»',
+        "他说：“欢迎来到绿地！我们有最好的新园艺工具，今天全部半价”",
+        "A long scene. " * 150 + said,
+    )
+    for kept in kept_prompts:
         assert pf.quiet_worded(kept, 10.0) == kept
     pipeline = _built_base_pipeline()
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))

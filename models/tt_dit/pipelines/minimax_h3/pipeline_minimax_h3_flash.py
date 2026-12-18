@@ -397,6 +397,7 @@ FLASH_QUIET_PROMPT_TAIL = (
     " Then a long silent pause until the end: no speech, no voice, no humming, only quiet ambient sound."
 )
 FLASH_QUIET_PROMPT_WORDS_A_SECOND = 1.5
+FLASH_QUIET_PROMPT_MAX_CHARS = 2000
 _QUOTED_LINE = re.compile(r'"([^"]*)"|“([^”]*)”')
 
 
@@ -413,12 +414,21 @@ def quiet_worded(prompt: str, seconds: float) -> str:
 
     Flash fills the whole clip with speech: a 10-word line in a 10 s clip came with 9 to 14 made-up words before,
     between and after it on 8 of 9 seeds. With these two sentences around the prompt the made-up words went to 0 on
-    4 of 4 seeds (one recognizer; the other heard 0 to 2). A prompt with no quoted line, with several, or with
-    `FLASH_QUIET_PROMPT_WORDS_A_SECOND` words a second or more is returned as given.
+    4 of 4 seeds (one recognizer; the other heard 0 to 2). Returned as given: a prompt with no quoted line or with
+    several, with a line of `FLASH_QUIET_PROMPT_WORDS_A_SECOND` words a second or more, with a quote no speaking verb
+    leads to (a sign), with a line in a script without spaces, or over `FLASH_QUIET_PROMPT_MAX_CHARS` letters (the two
+    sentences must not take a long prompt over the text limit).
     """
-    lines = _QUOTED_LINE.findall(prompt)
-    words = len("".join(lines[0]).split()) if len(lines) == 1 else 0
-    if not words or words >= FLASH_QUIET_PROMPT_WORDS_A_SECOND * seconds:
+    lines = list(_QUOTED_LINE.finditer(prompt))
+    if len(lines) != 1 or re.search("[„«»]", prompt) or len(prompt) > FLASH_QUIET_PROMPT_MAX_CHARS:
+        return prompt
+    line = lines[0].group(1) or lines[0].group(2) or ""
+    words = len(line.split())
+    sentence = re.split(r"[.!?]\s", prompt[: lines[0].start()])[-1]
+    # A line with over 12 letters a word is in a script without spaces: its length is not known here.
+    if not words or len(line) > 12 * words or words >= FLASH_QUIET_PROMPT_WORDS_A_SECOND * seconds:
+        return prompt
+    if not _SPOKEN.search(sentence):
         return prompt
     return FLASH_QUIET_PROMPT_HEAD + prompt + FLASH_QUIET_PROMPT_TAIL
 
