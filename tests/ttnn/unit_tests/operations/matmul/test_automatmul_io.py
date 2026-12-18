@@ -229,14 +229,13 @@ def test_io_row_major_input(device, M, mc, idt):
                                              ((16, 32), 32, "native"), ((16, 32), 64, "native"),
                                              ((16, 32), 128, "native"), ((16, 32), 512, "native"),
                                              ((8, 32), 64, "native"), ((8, 32), 128, "native"),
-                                             ((8, 32), 256, "refused"),
+                                             ((8, 32), 256, "native"),
                                              ((32, 16), 32, "refused")])
 def test_io_tiles(device, tile, M, status):
     """8-row tiles are native up to 128 rows (TINY, DESIGN 2.71), 16-row tiles up to 256 rows (NAT-4) (BANDS tiny-tile
     plans, one band). 16x32 tiles above run natively on the tiny-tile 2D / 1D (TINY2, DESIGN 2.77; NAT11 hotfix 2
-    refused their retile to 32x32, which returned wrong data, SUPPORT_MATRIX defect T-3). 8x32 above 128 rows with a
-    block-float weight
-    and tile widths other than 32 are refused: ttnn's device untilize
+    refused their retile to 32x32, which returned wrong data, SUPPORT_MATRIX defect T-3), and so do 8x32 tiles above
+    128 rows (TINY2 / TINY3: Galaxy 293441). Tile widths other than 32 are refused: ttnn's device untilize
     returns wrong data for those tiles (measured: to_layout(ROW_MAJOR) of an 8x32 / 32x16-tile tensor differs from
     its contents; fp_model/io/dbg_tiles.py)."""
     w_t, w = weight(device, K0, N0)
@@ -747,11 +746,11 @@ def test_io_bfp_tiny_tiles_refused(device, dt):
 
 @pytest.mark.parametrize("odt", [ttnn.bfloat8_b, ttnn.bfloat4_b])
 @pytest.mark.parametrize("M", [8, 32])
-def test_io_tiny_bfp_out_native_sentinel(device, odt, M):
-    """NAT11 / TINY2 R10: a block-float output from 8x32-tile input. NAT11's route (bf16 + ttnn::typecast, which writes
-    one 32x32 page per input tile into its ceil(M / 32)-row buffer) is gone: the kernel packs the 8x32 bf8 / bf4 tiles
-    itself (DESIGN.md 2.77). The output lands in a hole of its own spec with a sentinel right after it: the sentinel is
-    unchanged, the result is right, nothing converted"""
+def test_io_tiny_bfp_out_refused_sentinel(device, odt, M):
+    """NAT11 / TINY3 R10: a block-float output from 8x32-tile input is refused before the matmul runs. NAT11's route
+    (bf16 + ttnn::typecast) writes one 32x32 page per input tile into its ceil(M / 32)-row buffer (T-1); the native pack
+    of 8x32 block-float tiles reads back at PCC ~0 on Blackhole (Galaxy 293441, as tt-metal's: DESIGN.md 2.77). A hole of
+    the output's spec is freed with a sentinel right after it: the sentinel is unchanged"""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0), tile=(8, 32))
     hole = ttnn.allocate_tensor_on_device(ttnn.TensorSpec(ttnn.Shape([1, 1, M, N0]), odt, ttnn.TILE_LAYOUT,
@@ -760,11 +759,9 @@ def test_io_tiny_bfp_out_native_sentinel(device, odt, M):
     s_t = torch.full((1, 1, 32, 32 * 256), 7.0)
     s = ttnn.from_torch(s_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     ttnn.deallocate(hole)
-    y = amm.matmul(a, w, dtype=odt)
+    with pytest.raises(ValueError, match="8x32 tiles are wrong on Blackhole"):
+        amm.matmul(a, w, dtype=odt)
     assert torch.equal(ttnn.to_torch(s).float(), s_t)
-    assert y.dtype == odt and list(y.tile.tile_shape) == [8, 32]
-    assert not [x for x in (w.last_info["io"] or []) if "typecast" in str(x)], w.last_info["io"]
-    check(f"tiny8_bfp_out:{odt}:M{M}", w, y, a_q.reshape(M, K0) @ w_t, out_dt="bf8" if odt == ttnn.bfloat8_b else "bf4")
 
 
 @pytest.mark.parametrize("dt", ["bf8", "bf4"])

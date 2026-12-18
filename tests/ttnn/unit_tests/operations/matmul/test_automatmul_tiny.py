@@ -67,8 +67,14 @@ def test_tiny_forced_plans(device, M, th, K, plan):
                                      (8, 8192, 11008)])
 @pytest.mark.parametrize("wdt, fid", [("bf8", "HiFi2"), ("bf4", "LoFi"), ("bf16", "HiFi4")])
 def test_tiny8_wide_native(device, M, K, N, wdt, fid):
-    info = run(device, M, K, N, 8, wdt=wdt, fid=fid)
-    assert info.get("mode") == "BANDS" and not info.get("io"), info
+    info = run(device, M, K, N, 8, wdt=wdt, fid=fid)  # (correct: PCC and the 8-row output tiles, in run())
+    # TINY3 (coordinator, 2026-12-18): the check is correctness, no io, and the pick's price, not its family: since NAT7 /
+    # TINY2 the tiny 1D / 2D are priced beside BANDS and win some cells (Galaxy 293248: bf16 HiFi4 M 32 4096 x 8192 and
+    # M 16 2048 x 16384 pick the 8-row 1D). The pick is priced at or below the BANDS plan the planner would force here.
+    assert not info.get("io"), info
+    bands = run(device, M, K, N, 8, plan="BANDS", wdt=wdt, fid=fid)
+    assert bands.get("mode") == "BANDS" and not bands.get("io"), bands
+    assert float(info["t_us"]) <= float(bands["t_us"]) * (1 + 1e-9), (info, bands)
 
 
 @pytest.mark.parametrize("odt", ["fp32", "bf16"])
@@ -219,35 +225,56 @@ def test_tiny8_above_caps_bfp_weight_native(device):
     assert pcc(ttnn.to_torch(y).float().reshape(M, N), ref) >= 0.998
 
 
-# TINY2 (DESIGN.md 2.77, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is packed by the kernel in 8x32 tiles
-# (64 B-aligned CB slots, page by page), no typecast (ttnn's typecast of th x 32 tiles writes 32x32 pages: NAT11 diag10)
+# TINY3 (DESIGN.md 2.77, R10 / R12d): a bf8 / bf4 output of an 8x32-tile input is refused before any device work. Packed
+# by our kernels (BANDS, the tiny 2D) it read back at PCC ~0 on Galaxy 293441 for every plan, as tt-metal's own (QB2
+# 292943 / 292973); converting from bf16 would need ttnn.typecast of th x 32 tiles, which writes past its buffer (T-1).
+# The preallocated output tensor and a sentinel after a freed hole stay untouched.
 @pytest.mark.parametrize("odt", ["bf8", "bf4"])
-@pytest.mark.parametrize("M, plan", [(8, None), (32, None), (64, None), (128, None), (32, "P1c1k2"), (32, "P1c2k1")])
-def test_tiny8_bfp_output_native(device, odt, M, plan):
+@pytest.mark.parametrize("M, plan", [(8, None), (32, None), (128, None), (32, "P1c1k2"), (256, None)])
+def test_tiny8_bfp_output_refused(device, odt, M, plan):
     K, N = 4096, 2048
-    torch.manual_seed(M)
     w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
                         tile=ttnn.Tile((8, 32)))
-    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
-    y = amm.matmul(a, w, plan=plan, dtype=DT[odt], math_fidelity="HiFi2")
-    info = dict(amm.last_info(w) or {})
-    assert y.dtype == DT[odt] and list(y.tile.tile_shape) == [8, 32], (y.dtype, y.tile.tile_shape)
-    assert not [s for s in (info.get("io") or []) if "typecast" in str(s)], info.get("io")
-    p = pcc(ttnn.to_torch(y).float().reshape(M, N), ref)
-    assert p >= PCC[odt], f"PCC {p:.5f} ({info})"
+    with pytest.raises(ValueError, match="8x32 tiles are wrong on Blackhole"):
+        amm.matmul(a, w, plan=plan, dtype=DT[odt], math_fidelity="HiFi2")
 
 
 @pytest.mark.parametrize("odt", ["bf8", "bf4"])
-def test_tiny8_bfp_output_tensor(device, odt):
+def test_tiny8_bfp_output_tensor_refused(device, odt):
     M, K, N = 32, 2048, 1024
     w = ttnn.from_torch(torch.randn(K, N) / math.sqrt(K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
                         tile=ttnn.Tile((8, 32)))
-    o = ttnn.allocate_tensor_on_device(ttnn.TensorSpec(ttnn.Shape([1, 1, M, N]), DT[odt], ttnn.TILE_LAYOUT,
-                                                       buffer_type=ttnn.BufferType.DRAM, tile=ttnn.Tile((8, 32))), device)
-    ref = ttnn.to_torch(a).float().reshape(M, K) @ ttnn.to_torch(w).float()
-    y = amm.matmul(a, w, dtype=DT[odt], optional_output_tensor=o, math_fidelity="HiFi4")
-    info = dict(amm.last_info(w) or {})
-    assert not [s for s in (info.get("io") or []) if "typecast" in str(s) or "copy" in str(s)], info.get("io")
-    assert pcc(ttnn.to_torch(o).float().reshape(M, N), ref) >= PCC[odt]
+    o_t = torch.full((1, 1, M, N), 3.0)
+    o = ttnn.from_torch(o_t, dtype=DT[odt], layout=ttnn.TILE_LAYOUT, device=device, tile=ttnn.Tile((8, 32)))
+    before = ttnn.to_torch(o).float()
+    with pytest.raises(ValueError, match="8x32 tiles are wrong on Blackhole"):
+        amm.matmul(a, w, dtype=DT[odt], optional_output_tensor=o, math_fidelity="HiFi4")
+    assert torch.equal(ttnn.to_torch(o).float(), before)
+
+
+@pytest.mark.parametrize("M", [16, 48])
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+@pytest.mark.parametrize("out", ["dram", "l1ws"])
+def test_tiny_gather_bfp_out(device, M, odt, out):
+    """NAT15 hotfix (DESIGN.md 2.75): GATHER (l1s_astream.cpp) with block-float outputs in 16x32 tiles (544 / 288 B in
+    64 B CB slots, AMM_OUT_DSTRIDE): every tile from its slot, the DRAM fence 64 B-aligned; repeated calls identical"""
+    g = device.compute_with_storage_grid_size()
+    K, N, C = 4096, 2048, 16
+    crs = ttnn.num_cores_to_corerangeset(C, g, True)
+    in_mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                              ttnn.ShardSpec(crs, (-(-M // 16) * 16, K // C), ttnn.ShardOrientation.ROW_MAJOR))
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
+    a = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.5, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+                        memory_config=in_mc, tile=ttnn.Tile((16, 32)))
+    ref = ttnn.to_torch(a).float().reshape(M, K) @ w_t
+    omc = ttnn.DRAM_MEMORY_CONFIG if out == "dram" else ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
+    dt = ttnn.bfloat8_b if odt == "bf8" else ttnn.bfloat4_b
+    ys = [ttnn.to_torch(amm.matmul(a, w, memory_config=omc, dtype=dt)).float().reshape(M, N) for _ in range(4)]
+    for y in ys:
+        p = pcc(y, ref)
+        assert p >= (0.998 if odt == "bf8" else 0.98), (p, w.last_info)
+    assert all(torch.equal(ys[0], y) for y in ys[1:]), "repeated calls differ"

@@ -421,7 +421,7 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 // interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
-        return false;  // SwiGLU: no fused bias (matmul_io adds it after)
+        return false;  // SwiGLU: no fused bias (matmul_io refuses it; GCL4 F22 held)
     }
     // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
     // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
@@ -677,8 +677,11 @@ Tensor matmul(
     if ((idt == prim::Dt::BF8 || idt == prim::Dt::BF4) && th == 8) {
         refuse("block-float inputs are read in 16x32 / 32x32 tiles only (tt-metal refuses 8x32 too)");
     }
-    // (TINY2 R10, DESIGN.md 2.77: block-float outputs in 8x32 tiles are packed natively too, 64 B-aligned slots; tt-metal
-    // returns them wrong, PCC ~0, QB2 292943 / 292973)
+    // TINY3 (DESIGN.md 2.77 R10): block-float outputs in 8x32 tiles stay refused: packed by our kernels (BANDS, the
+    // tiny 2D) they read back at PCC ~0 on Galaxy 293441 (every plan, bf8 and bf4), as tt-metal's (QB2 292943 / 292973)
+    if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && th == 8) {
+        refuse("block-float (bf8 / bf4) outputs in 8x32 tiles are wrong on Blackhole (the packer's 8-row block-float tiles: automatmul and tt-metal alike, PCC ~0; DESIGN 2.77); pass dtype bf16 / fp32, or 16x32 / 32x32 input tiles");
+    }
     if ((odt == prim::Dt::BF8 || odt == prim::Dt::BF4) && layout->tw != 32) {  // NAT8 (DESIGN §2.73, exabox 292436)
         refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported; use bfloat16 / float32");
     }

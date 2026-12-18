@@ -189,6 +189,9 @@ L1sChoice l1s_choice(
             }
         }
     }
+    // NAT15 (DESIGN.md 2.75): block-float outputs in th < 32 tiles run GATHER again: l1s_astream.cpp reads each tile
+    // from its 64 B CB slot (AMM_OUT_DSTRIDE) since tcheda/automatmul-nat15h (exabox 293725 QB2: right on 4 dies, race
+    // clean); the conversion route the head hotfix sent them to fails in ttnn's copy (16x32 sharded -> interleaved)
     if (!p || p->mode != "BANDS") {
         out.gather = false;  // NAT7: no native plan fits: the route (last resort; empty: nothing fits at all)
         out.interleaved = route();

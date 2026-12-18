@@ -13626,6 +13626,31 @@ the split path's 2D program writes the chunk tensors itself:
 - The fused path (the gather fused with the 2D program) still slices, as does a call without a 2D plan, SwiGLU,
   a sharded memory_config or unequal `chunk_sizes`; each slice is recorded in the weight's `last_info()["io"]`.
 - Test: `test_automatmul_ccl_chunks.py`; race: `p_race_och.py` (the crossing writes, both consumer NoCs).
+- Device (2026-12-18): the first build wrote every chunk into chunk 0 (QB2 291947: mm2d wrote the output's address as
+  each chunk slot's value and the arg-table conversion derives a fixup's offset from the value). Fixed: the program
+  factory (and the collective launches) set each chunk slot's value to its chunk's address first; QB2 293172: the split
+  path's chunks 16 / 16, race 4 x 100k clean. Native chunks stay off by default (CCL_OCHUNK=1 for the split path,
+  CCL_OCHUNK_FUSED=1 for the fused program's, unchecked) until the chunked bench's process kill (291947 / 293572, the
+  first S 2048 arm after native chunk calls) is explained; chunked calls slice.
+
+**F21, (a) / L1 weight, (b) / C3 (GCL4, after the landing; tt-metal acceptance from GCL4's probes, Galaxy 291832).**
+- F21: tt-metal's MMRS signatures' `fused_activation` runs as the split path's matmul activation (bias included),
+  before the reduction, as tt-metal applies it (probe rs_relu, PCC 1.0 against the per-partial activation).
+- An all-gather weight in L1 (tt-metal's fused AG takes it, probe ag_w_l1): HELD, still refused. Served by the split
+  path it ran 1.12 / 1.07 x tt's fused AG (QB2 293572, q4_gdn_out S 512 / 2048); it is served when the fused AG reads
+  it (open).
+- C3: an L1 output with a 2D shard spec is written by the fused AG program's 2D writers through its TensorAccessor
+  (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
+  apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
+
+**F22: SwiGLU with a bias.** tt-metal's fused AG takes `fuse_swiglu` with a `bias_tensor` and adds the bias before
+the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul refused it. Now the 2D program fuses
+the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
+a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
+TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
+path (the fused AG keeps refusing it: a forced fused path raises). HELD (not on the head): the 100k race returned NaN on the transposed 2D grid (QB2 293572, S 1024, N' 4352,
+tr 1; S 512 tr 0 clean): a bias with SwiGLU stays refused until the transposed program's bias pass is fixed. The
+compute change (the bias pass's `epi_pack<2>`) stays in mm2d_compute; no host path builds it.
 
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
@@ -14040,14 +14065,17 @@ hotfixes; device results: DEVICE_TINY2 below).
   stride (AMM_OUT_DSTRIDE) and write each tile's own size to its page, so no write passes a page of the output buffer in
   DRAM or L1. tiny2d_ok: bf8 / bf4 16x32 activations, bf8 / bf4 outputs at 8 / 16 rows. The tiny 1D keeps whole 64 B
   pages (plan1d refuses the others).
-- **R10 / R12d: bf8 / bf4 outputs of 8x32 inputs packed natively** by BANDS (NAT-4's aligned output slots, 320 / 192 B)
-  and the tiny 2D; no ttnn::typecast (it writes 32x32 pages past a th x 32 buffer: NAT11 diag10, defect T-1; NAT11's
-  guard stays as the backstop). tt-metal on BH (QB2 292943, tt_unknown.py): an 8x32 input with a bf8 / bf4 output
-  (dtype= or a preallocated output_tensor) is accepted by its default / 1D / 2D configs with a bf16 weight and returns
-  PCC 0.00 +- 0.01 (its reuse config too, QB2 292973), with a bf8 weight it is refused; not the readback: a bf8 / bf4
-  8x32 tensor round-trips at PCC 0.99997 / 0.993 (292973). 16x32 / 32x32 block-float outputs are right (PCC 1.0 /
-  0.985). So R10 / R12d are beyond tt-metal (it returns them wrong); automatmul packs them natively (native_matmul's
-  refusal of 8x32 block-float outputs removed; device check: the next round's r10 arm with NAT11's hole + sentinel).
+- **R10 / R12d: bf8 / bf4 outputs of 8x32 inputs: refused (TINY3, device).** TINY2 had them packed natively by BANDS
+  (NAT-4's aligned output slots, 320 / 192 B) and the tiny 2D, no ttnn::typecast (it writes 32x32 pages past a th x 32
+  buffer: NAT11 diag10, defect T-1). On device (Galaxy 293441, bh-glx-110-a09u08, tree 416b7bbd728) every 8x32
+  block-float output reads back wrong: test_tiny8_bfp_output_native PCC -0.02 .. 0.007 at M 8-128, BANDS P1c1k1 / k2 /
+  c2 and the 2D alike, bf8 and bf4; t2_sweep's r10 arm 80 / 80 BAD with NAT11's sentinel intact (no overrun); the race
+  case tiny8_2d_bf8out PCC 0.65 and not even run-to-run identical (1.2 M of 7 G words differ; 16x32 bf8 in / out
+  through the same 2D: PCC 1.0, 0 bad). tt-metal returns them wrong too (PCC ~0, QB2 292943 / 292973; its readback of
+  a bf8 / bf4 8x32 tensor round-trips, so the pack is the wrong step: the packer's block-float form of 8-row tiles).
+  So matmul_io and native_matmul refuse a bf8 / bf4 output with 8x32-tile input before any device work (ValueError
+  naming bf16 / fp32 or 16x32 / 32x32 tiles); tests test_tiny8_bfp_output_refused / _tensor_refused,
+  test_io_tiny_bfp_out_refused_sentinel. Both tt-metal and automatmul are wrong there: recorded as a gap, not "beyond tt".
 - **F4: 8x32 with transpose_a is beyond tt-metal.** Refused by every config (tile.cpp:41: a transposed 8 x 32 tile,
   32 x 8, is not a tile shape), 16x32 too (the in0 tile width check); 32x32 transpose_a runs (PCC 1.0). automatmul
   refuses it as before.

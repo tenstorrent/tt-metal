@@ -256,12 +256,13 @@ Tensor io_impl(
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
     if (bias.has_value() && pair) {
+        // (GCL4 F22, held: the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572)
         refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
     std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
-    if (bias.has_value() && activation.has_value()) {
+    if (bias.has_value() && activation.has_value() && !pair) {  // (GCL4 F22: SwiGLU's bias is fused before the fold)
         post_acts.push_back(unary_of(*activation));
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
@@ -551,9 +552,13 @@ Tensor io_impl(
                    "same way); pass the bias in 32x32 tiles or row-major");
         }
     }
-    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; TINY2 R10
-    // (DESIGN.md 2.77): 8-row tiles the same way (272 / 144 B tiles in 320 / 192 B slots), no typecast: ttnn::typecast
-    // of th x 32 tiles writes 32x32 pages past its buffer (NAT11 diag10))
+    // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots. TINY3
+    // (DESIGN.md 2.77 R10): in 8-row tiles it is refused here, before any device work: packed natively it reads back at
+    // PCC ~0 on Galaxy 293441 (tt-metal's too), and converted it would need ttnn::typecast of th x 32 tiles, which writes
+    // 32x32 pages past its buffer (NAT11 diag10, defect T-1))
+    if (bfp_out && th == 8) {
+        refuse("block-float (bf8 / bf4) outputs in 8x32 tiles are wrong on Blackhole (the packer's 8-row block-float tiles: automatmul and tt-metal alike, PCC ~0; DESIGN 2.77); pass dtype bf16 / fp32, or 16x32 / 32x32 input tiles");
+    }
     const DataType core_dt = (bfp_out && bias.has_value() && !bias_try) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // NAT11 (DESIGN 2.59, SUPPORT_MATRIX tt-metal defects): a dtype conversion of a tiny-tile result (ttnn::typecast,
@@ -648,6 +653,8 @@ Tensor io_impl(
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
+    // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)
+    TT_FATAL(!(pair && bias_after), "automatmul: internal: a bias with SwiGLU was not fused by the 2D plan");
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {

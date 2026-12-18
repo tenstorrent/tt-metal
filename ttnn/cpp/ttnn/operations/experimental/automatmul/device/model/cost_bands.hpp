@@ -198,6 +198,7 @@ struct BuildArgs {
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);
 // R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG ("1": GATHER priced as program_gather runs it; default off)
 bool gather_prog_enabled();
+int bands_swap_force();  // TINY4: debug hook BANDS_SWAP (-1: both variants)
 
 struct Detail {
     double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;

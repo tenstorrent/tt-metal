@@ -102,6 +102,10 @@ struct Role {
     uint32_t ibw = 0;          // CAL2 "blk:<ibw>": the K block's width (0: IBW); the same K (KT tiles), nb = KT / ibw
     int sfpu = -1;            // 0: the last K block, 1: every K block
     std::string in0 = "bf16";  // the activation CB's format
+    // TINY4 "mm:<th>:<sh>x<sw>": the contour kernel on th-row activation tiles (8 / 16 / 32; tt-metal's tiny tiles: the
+    // activation, output and partials CBs hold th x 32 tiles, matmul_block, no mm_fast.h row loop below 32 rows) with an
+    // sh x sw output subblock (sh | PCM, sw | PCN): the same pairs per pass at another FPU duty
+    uint32_t th = 32, sh = SH, sw = SW;
 };
 Role parse_role(const std::string& r) {
     Role o;
@@ -140,6 +144,23 @@ Role parse_role(const std::string& r) {
         if (o.ibw != 2 && o.ibw != 4 && o.ibw != 8 && o.ibw != 16) {
             throw std::invalid_argument("automatmul.calibrate: role " + r + ": ibw must be 2, 4, 8 or 16");
         }
+    } else if (k == "mm") {  // TINY4: "mm:<th>:<sh>x<sw>"
+        const auto c2 = v.find(':'), x = v.find('x');
+        try {
+            if (c2 == std::string::npos || x == std::string::npos || x < c2) {
+                throw std::invalid_argument("");
+            }
+            o.th = uint32_t(std::stoul(v.substr(0, c2)));
+            o.sh = uint32_t(std::stoul(v.substr(c2 + 1, x - c2 - 1)));
+            o.sw = uint32_t(std::stoul(v.substr(x + 1)));
+        } catch (const std::exception&) {
+            throw std::invalid_argument("automatmul.calibrate: role " + r + " must be mm:<th>:<sh>x<sw>");
+        }
+        if ((o.th != 8 && o.th != 16 && o.th != 32) || o.sh == 0 || o.sw == 0 || PCM % o.sh != 0 || PCN % o.sw != 0 ||
+            o.sh * o.sw > 8) {
+            throw std::invalid_argument("automatmul.calibrate: role " + r + ": th 8 / 16 / 32, sh | " +
+                                        std::to_string(PCM) + ", sw | " + std::to_string(PCN) + ", sh x sw <= 8");
+        }
     } else if (k == "in0" && (v == "fp32" || v == "bf8" || v == "bf4" || v == "bf16")) {
         o.in0 = v;
     } else {
@@ -148,6 +169,8 @@ Role parse_role(const std::string& r) {
     return o;
 }
 uint32_t in0_page(const std::string& dt) { return dt == "fp32" ? 4096 : tile_bytes(dt); }
+// TINY4: a th-row activation page (role "mm": bf16 only, th x 32 x 2 bytes; 32 rows: in0_page)
+uint32_t in0_page(const std::string& dt, uint32_t th) { return th == 32 ? in0_page(dt) : th * 64; }
 DataType in0_dtype(const std::string& dt) { return dt == "fp32" ? DataType::FLOAT32 : dtype_of(dt); }
 tt::DataFormat in0_format(const std::string& dt) { return dt == "fp32" ? tt::DataFormat::Float32 : format_of(dt); }
 
@@ -186,6 +209,7 @@ struct Probe {
     // randn operands (seeded): activation x 0.5 (bf16), weight / sqrt(K) in the precision's dtype (_Probe.operands)
     const std::pair<Tensor, Tensor>& operands(const std::string& wdt) {
         const std::string key = (role.in0 == "bf16" ? wdt : wdt + "|" + role.in0) + "|" + std::to_string(ibw());
+        // (TINY4 role "mm": th-row pages read out of the same 32-row randn tensor, the same bytes at a th-row page stride)
         auto it = ops.find(key);
         if (it != ops.end()) {
             return it->second;
@@ -222,7 +246,8 @@ struct Probe {
         const auto& [a, w] = operands(wdt);
         const uint32_t res_addr = uint32_t(result().mesh_buffer().address());
         const uint32_t a_addr = uint32_t(a.mesh_buffer().address()), w_addr = uint32_t(w.mesh_buffer().address());
-        const uint32_t tb = tile_bytes(wdt), ap = in0_page(role.in0);
+        const uint32_t th = role.th, sh = role.sh, sw = role.sw;
+        const uint32_t tb = tile_bytes(wdt), ap = in0_page(role.in0, th);
         const CoreRangeSet crs(CoreRange(CoreCoord{0, 0}, CoreCoord{gx - 1, gy - 1}));
         KernelDescriptor feed, drain, comp;
         feed.kernel_source = kdir + (role.kind ? "/clk_feed_role.cpp" : "/clk_feed.cpp");
@@ -243,12 +268,14 @@ struct Probe {
         }
         comp.core_ranges = crs;
         const uint32_t ib = ibw(), nbk = nb(), ab = ablk(), wb = wblk();
-        comp.compile_time_args = {ib, PCM / SH, PCM * ib, SH * ib, PCN / SW, PCN * ib, PCN, nbk, 1, 1, SH, SW,
-                                  SH * SW, 1, PCM * PCN, 0, 0, 0};
+        comp.compile_time_args = {ib, PCM / sh, PCM * ib, sh * ib, PCN / sw, PCN * ib, PCN, nbk, 1, 1, sh, sw,
+                                  sh * sw, 1, PCM * PCN, 0, 0, 0};
         if (!d16) {
             comp.defines.emplace_back("FP32_DEST_ACC_EN", "1");
         }
-        comp.defines.emplace_back("AMM_FAST_MM", "1");
+        if (th == 32) {  // (TINY4: the row loop takes 32-row activation tiles only)
+            comp.defines.emplace_back("AMM_FAST_MM", "1");
+        }
         comp.defines.emplace_back("PACKER_L1_ACC", "1");
         comp.named_compile_time_args = {{"cb_in0", 0}, {"cb_in1", 1}, {"cb_bias", 3}, {"cb_out", 4},
                                         {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", 1}};
@@ -272,7 +299,7 @@ struct Probe {
                 comp.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass});
             }
         }
-        auto cb = [&](uint32_t idx, uint32_t total, tt::DataFormat df, uint32_t page) {
+        auto cb = [&](uint32_t idx, uint32_t total, tt::DataFormat df, uint32_t page, uint32_t tile_h = 32) {
             CBDescriptor d;
             d.total_size = total;
             d.core_ranges = crs;
@@ -280,6 +307,9 @@ struct Probe {
             f.buffer_index = uint8_t(idx);
             f.data_format = df;
             f.page_size = page;
+            if (tile_h != 32) {  // TINY4: tt-metal's th x 32 tiles
+                f.tile = TileDescriptor(tile_h, 32, false);
+            }
             d.format_descriptors.push_back(f);
             return d;
         };
@@ -287,11 +317,12 @@ struct Probe {
         pd.kernels.push_back(feed);
         pd.kernels.push_back(drain);
         pd.kernels.push_back(comp);
-        pd.cbs.push_back(cb(0, ab * NS * ap, in0_format(role.in0), ap));
+        pd.cbs.push_back(cb(0, ab * NS * ap, in0_format(role.in0), ap, th));
         pd.cbs.push_back(cb(1, wb * NS * tb, format_of(wdt), tb));
-        pd.cbs.push_back(cb(4, NOUT * 2048, tt::DataFormat::Float16_b, 2048));
-        pd.cbs.push_back(d16 ? cb(5, NOUT * 2048, tt::DataFormat::Float16_b, 2048)
-                             : cb(5, NOUT * 4096, tt::DataFormat::Float32, 4096));
+        const uint32_t ob = th * 64, pb = d16 ? th * 64 : th * 128;  // th-row bf16 output / partials pages
+        pd.cbs.push_back(cb(4, NOUT * ob, tt::DataFormat::Float16_b, ob, th));
+        pd.cbs.push_back(d16 ? cb(5, NOUT * pb, tt::DataFormat::Float16_b, pb, th)
+                             : cb(5, NOUT * pb, tt::DataFormat::Float32, pb, th));
         // the timestamps (page 0) and the posted write's fence landing (page 1: clk_drain.cpp)
         pd.cbs.push_back(cb(6, 2 * 2048, tt::DataFormat::UInt32, 2048));
         SemaphoreDescriptor sem;
@@ -486,7 +517,7 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     rec["created"] = cal_detail::now_utc();
     rec["role"] = opt.role;
     rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", cal_detail::PCM}, {"pcn", cal_detail::PCN}, {"ibw", pr.ibw()}, {"nb", pr.nb()},
-                    {"sub", {cal_detail::SH, cal_detail::SW}}, {"secs", {secs.first, secs.second}}, {"settle", settle}, {"init", "randn"},
+                    {"sub", {pr.role.sh, pr.role.sw}}, {"th", pr.role.th}, {"secs", {secs.first, secs.second}}, {"settle", settle}, {"init", "randn"},
                     {"by", "amm.calibrate (C++)"}};
     rec["points"] = pts;
     const auto c = clk::contour_from_record_json(rec.dump());
