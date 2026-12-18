@@ -4,7 +4,22 @@
 """Test-only counterfactuals for the fixed two-wave direct lookup. Never consume synthetic outputs."""
 from .probe import ed, patch_once
 
-MODES = ("real", "waits", "both", "short", "reader", "narrow", "local", "empty", "sender", "cheap", "both", "real")
+MODES = (
+    "real",
+    "waits",
+    "both",
+    "short",
+    "reader",
+    "narrow",
+    "local",
+    "loop_send",
+    "empty",
+    "sender",
+    "tiny_sender",
+    "cheap",
+    "both",
+    "real",
+)
 TICK = "auto ticks = []() -> uint32_t {return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);};"
 
 
@@ -119,13 +134,13 @@ def configure(mode, patch):
                 """
             if (!wait_min(go,2)) return;
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
-            for (uint32_t u = u1; u < u1; ++u)""",
+            if constexpr (false) for (uint32_t u = u0; u < u1; ++u)""",
             ),
         )
         read = "noc_async_read<STAGE_BYTES>(src, head + 64 + j * STAGE_BYTES, STAGE_BYTES);"
-        if mode in ("empty", "sender", "cheap"):
+        if mode in ("empty", "sender", "tiny_sender", "cheap"):
             r = patch_once(r, read, "(void)src;")
-            if mode == "sender":
+            if mode in ("sender", "tiny_sender"):
                 # Initialize one reusable packet in otherwise idle sender L1 while hashes run.
                 key = "const uint32_t done = get_semaphore(done_sem);"
                 s = patch_once(
@@ -139,22 +154,24 @@ def configure(mode, patch):
                 )
         elif mode == "narrow":
             r = patch_once(r, read, "noc_async_read<64>(src, head + 64 + j * STAGE_BYTES, 64);")
-        elif mode == "local":
+        elif mode in ("local", "loop_send"):
             r = patch_once(
                 r,
                 read,
                 """static_assert(MEM_ZEROS_SIZE>=STAGE_BYTES);
                 noc_async_read<STAGE_BYTES>(get_noc_addr(MEM_ZEROS_BASE),head+64+j*STAGE_BYTES,STAGE_BYTES);""",
             )
-        if mode == "short":
+        if mode in ("short", "tiny_sender"):
             # Keep local copies unchanged. Only remote data packets get shorter.
             for prefix in (
                 "NocUnicastCommandHeader{IB.get_noc_addr(page)}, ",
                 "conn.send_current_slot_non_blocking(src, ",
             ):
                 s = patch_once(s, prefix + "n * STAGE_BYTES", prefix + "64")
-        elif mode not in ("both", "sender"):
-            s = patch_once(s, "for (uint32_t j = 0; j < previous;", "for (uint32_t j = 0; j < 0u;")
+        elif mode not in ("both", "sender", "loop_send"):
+            s = patch_once(
+                s, "for (uint32_t j = 0; j < previous;", "if constexpr (false) for (uint32_t j = 0; j < previous;"
+            )
         if mode == "cheap":
             # Only interpret the hash interval. Changing the hash changes owner assignment.
             h = ed._HASH
