@@ -253,6 +253,8 @@ class DecodeLayerM:
             int(os.environ["GEMMA4_RING_TILES"]) if "GEMMA4_RING_TILES" in os.environ else 0
         )
         self.set_l1_floor(942080)
+        # constant tiles in DRAM
+        self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
     def set_l1_floor(self, floor):
         """Weight ring: as many bfp8 tiles as fit between the static CBs and the lowest L1 buffer (`floor`, from
@@ -260,8 +262,6 @@ class DecodeLayerM:
         158144 at TH 4, 282560 at TH 16 (linear in TH)."""
         auto = (floor - 8192 - (116672 + 10368 * self.th)) // 1088 // 8 * 8
         self.ring_tiles = self.ring_fixed or auto
-        # constant tiles in DRAM
-        self.ones = ttnn.from_torch(torch.ones(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
 
     def wv_tensor(self, w_post_attn, w_post_ff):
         """[TH, 256*32]: tiles 0..119 post_attn (all rows equal), 128..247 post_ff."""
