@@ -61,3 +61,28 @@
    sound npy byte-equal; `ttp note "ROWS ..."`.
 4. `ttp slop`, ponytail lane, `ttp checks` on the land head, `ttp push --detach` from the land branch, landed note,
    result.json (name the skipped pre-commit hook and its pre-existing cause).
+
+## State 17:01 PST (6th compaction)
+- Kit committed a49054f316d0 (tt-project/t2083/), copy in /home/smarton/fasth3/data/t2083/kit/; tree for the job
+  /home/smarton/fasth3/data/t2083/tree-af5c0ae0ab62 (git archive of L).
+- Chain detached as `chain2083` (pid 1507638): blx04 broker job 487 submitted 16:58 PST (spec job-k-1, arms off,on,
+  one job). Log $TTP_RUN_DIR/chain2083.log, rc $TTP_RUN_DIR/chain2083.rc, results /home/smarton/fasth3/data/t2083/out/k/
+  (off-s42.json, on-s42.json, frames/, sound/, complete-k or failed-k).
+  retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/8495/chain2083.rc
+- Coordinator update 16:56 PST: go ahead with the job, review and landing; landing announced likely 18:10 PST, 20:10
+  at the latest. Route: if blx04 had not taken the job by 17:30 PST, yyz2-c21u08's broker only if it has the build and
+  Flash weights (not needed: blx04 took it). ROWS note gets two more lines: (a) the key hides the step after the decode
+  and does not remove its cause in the latents; (b) Console's seed 42 file
+  /home/smarton/chat-run/master-1217/console/hh/s42.mp4 (read only) beside the key-on clip through the default export,
+  file against file, labelled not like for like against raw frames.
+- Milestone anchor-key-landed (o1133, due 20:10 PST): L an ancestor of origin/ltx-rt and posted with its device rows
+  (key unset frames equal today's, sound byte-equal with the key on); then
+  `ttp obligation receipt o1133 "<evidence>" --milestone anchor-key-landed`.
+- `ttp slop --diff 5a288021fcf4..af5c0ae0ab62`: one line, "models: magic +11" (the fade's constants; no block).
+
+## Next (exact)
+1. Ponytail lane on L (fresh subagent, verdict to $TTP_RUN_DIR/ponytail.json); plain `ttp checks` on the land head.
+2. Console line: key-on clip through the default export against Console's s42.mp4, rail | reel rows on both files.
+3. Job 487 rows: off-s42.json frames_sha256 starts 3531904d5342147f; on-s42.yuv against off (42 frames changed, rest
+   byte-equal, item 1 rows); sound_sha256 equal; look; `ttp note "ROWS ..."`; `ttp obligation progress o1133`.
+4. `ttp push --detach` from the land branch; `ttp note "landed: <sha> ..."`; milestone receipt; result.json.
