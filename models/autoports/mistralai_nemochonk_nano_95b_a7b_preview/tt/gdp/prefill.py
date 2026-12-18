@@ -102,8 +102,9 @@ def _rowmask(mesh, T, n_valid):
 
 KX_ROW_MAJOR_FROM = 4096  # T from which k's step expansion goes through ROW_MAJOR
 # "chunked": the dedicated chunked kernel (chunked.py; token layout, no step expansion); "op": the in-tree
-# chunk_gated_delta_rule on the 3T expanded steps
-RECURRENCE = "op"
+# chunk_gated_delta_rule on the 3T expanded steps. Chunked: layer 2.97 -> 2.45 ms at 2048, 11.31 -> 8.29 ms at 8192,
+# y relerr 6.0e-3 -> 5.5e-3 (README "Chunked recurrence kernel").
+RECURRENCE = "chunked"
 _CHUNKED = {}
 
 
