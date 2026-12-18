@@ -30,9 +30,9 @@ void kernel_main() {
                 get_noc_addr_from_bank_id<true>(source, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 1088;
             cb_reserve_back(1, 96);
             const uint32_t dst = get_write_ptr(1);
-            if (!(NEMO_TIMING_MASK & 1) || g < 6) {
-                for (uint32_t i = 0; i < 96 * 1088; i += 4352) {
-                    noc_async_read_one_packet(src + i, dst + i, 4352);
+            if (!(NEMO_TIMING_MASK & (1 | (get_compile_time_arg_val(0) == 24 ? 512 : 1024))) || i < 2) {
+                for (uint32_t off = 0; off < 96 * 1088; off += 4352) {
+                    noc_async_read_one_packet(src + off, dst + off, 4352);
                 }
             }
             noc_async_read_barrier();

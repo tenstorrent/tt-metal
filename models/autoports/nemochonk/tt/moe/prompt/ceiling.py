@@ -38,6 +38,7 @@ def run(mesh, args):
     out = alloc(10 * n, 1024)
     Pipeline.ahead = 8
     Pipeline.partition = args.partition
+    Pipeline.pairs = args.pairs
     for group in args.groups:
         for mask in args.masks:
             kernels, cbs, semaphores, tensors = expert_parts(layer, n, selected, inputs, out, group_rows=group)
@@ -71,6 +72,7 @@ def main():
     parser.add_argument(
         "--partition", action="store_true", help="Three-way pipelines. Additional mask 256 suppresses W1 activation"
     )
+    parser.add_argument("--pairs", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 7])
     args = parser.parse_args()
     torch.set_num_threads(4)

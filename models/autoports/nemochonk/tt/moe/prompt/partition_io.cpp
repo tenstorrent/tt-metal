@@ -193,7 +193,7 @@ void kernel_main() {
             events::stamp(6);
         }
         const auto entry = record(g);
-        const uint32_t n = entry[1];
+        const uint32_t n = (NEMO_TIMING_MASK & (k == 24 ? 16 : 32)) && g >= 3 ? 0 : entry[1];
         cb_reserve_back(0, k);
         const auto dst = get_write_ptr(0);
         if constexpr (k == 24) {
@@ -228,8 +228,10 @@ void kernel_main() {
         } else {
             noc_semaphore_wait_min(count(0), g + 1);
             const auto src = remote(peer, tiles + (g % (ring / 8)) * 65536);
-            for (uint32_t b = 0; b < 8; ++b) {
-                noc_async_read_one_packet(src + b * 8192, dst + (bank + b) % 8 * 8192, 8192);
+            if (!(NEMO_TIMING_MASK & 2) || g < 3) {
+                for (uint32_t b = 0; b < 8; ++b) {
+                    noc_async_read_one_packet(src + b * 8192, dst + (bank + b) % 8 * 8192, 8192);
+                }
             }
             noc_async_read_barrier();
             noc_semaphore_inc(credit, 1);

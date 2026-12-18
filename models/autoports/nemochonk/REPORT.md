@@ -1,4 +1,4 @@
-Current item: Verify task-scoped SWE image evidence and inventory | Started 2026-12-18T07:07:01Z | Next: Inspect compact KV divergence, then profile expert overlap | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Quantify weight and compute stalls in the paired expert trial | Started 2026-12-18T07:07:49Z | Next: Choose the best bounded improvement and revalidate long responses | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -718,3 +718,5 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 07:06 UTC. 1797577472 78a7ef7c41 B1 cache 1048576 seeded from real 512-token data with noisy extensions, compressed, 5×8 steps. 6.6889 ms DRAM floor. Forward 12.1201 ms 55.188%. Feedback 12.1852 vs 13.587 ms, 54.893%. Offline-only guard extends 40 steps past the full context. Live HTTP is capped at prompt plus output of 1048576. Sampled M 3.049 ms, DSA 4.221 ms (3.657 in attention after QKV), dense 0.372 ms, experts 3.583 ms. The full cache holds one user.
 
 SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances qualified so far. Add a separate local image tag to isolate task-specific dependency solver fixes. Require pinned dataset revision, base commit, exact scripts, image ancestry, build and import evidence. Preserve stock runs and grading. Qualified image details in [eval notes](eval/notes.md).
+
+07:08 UTC. Estimate 0.07 h to bound the paired kernel's 6969 µs problem. With 288 bursts per core, 24.2 µs/burst vs 9.8 µs ideal. Isolate weight reads, activations, transfers and individual matrix chains by job-specific timing variants without changing the complete program.
