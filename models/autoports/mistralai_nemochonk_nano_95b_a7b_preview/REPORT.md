@@ -215,6 +215,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 19:04Z prefill_len2 (294e9ad96be, buckets on): warm-up of 17 buckets 226 s (first start, kernels compiled);
+  start-0 prompts after warm-up: 0.22-0.82 s TTFT, 0-7 new programs (GDP per-n_valid slices: gdp_rt); prefix
+  continuations still 2.7-6.4 s, 14-26 new programs (MQA start dependence + GDP per-slot: in progress).
+  padded == unpadded: 300+1500 KL 7.1e-4 PASS; 1100 (1280 vs 1120 rows) KL 1.12e-2 FAIL (top-1 and 8 greedy tokens
+  equal). Buckets stay opt-in; tests/prefill_pad_diff.py localizes the sublayer (job pad_diff).
 - 16:53Z (found 19:10Z): served B=16 (job served_b16 at 2460bb7d6cd, MAX_NUM_SEQS=16) hangs in the decode warm-up,
   which runs one step with every row inactive: tt-triage shows the step's 2nd program running on all chips after
   15 min. Cause (framework agent, from the triage): the two-wave GDP role deadlocks at 2 items per core (B=16) —
