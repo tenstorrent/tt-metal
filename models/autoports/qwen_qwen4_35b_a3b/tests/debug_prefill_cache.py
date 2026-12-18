@@ -93,7 +93,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--cases",
-        default="0:0:300:0,0:0:310:700,1:0:384:1400,1:384:300:1400,2:0:448:100,2:448:310:100,3:0:1000:0,3:1000:600:0",
+        default="0:0:300:0,0:0:310:700,1:0:384:1400,1:384:300:1400,2:0:448:100,2:448:310:100,3:0:1024:0,3:1024:600:0,0:0:5:9",
     )
     ap.add_argument("--warmup", action="store_true")
     ap.add_argument("--max-ctx", type=int, default=4096)
@@ -134,6 +134,7 @@ def main():
                     print(f"    {n:4d}  {k}", flush=True)
                 if a.warmup:
                     fails += 1
+        print(f"[stats] {dict(P.stats)}", flush=True)
         if a.warmup:
             print("PASS" if not fails else f"FAIL: {fails} cases compiled after warmup", flush=True)
     finally:

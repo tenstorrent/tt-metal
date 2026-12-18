@@ -39,6 +39,7 @@ from prefill_combine import PrefillCombine  # noqa: E402
 from prefill_conv import PrefillConv  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
 from prefill_moe import PrefillMoE, route_layout  # noqa: E402
+from prefill_pagecopy import PrefillPageCopy  # noqa: E402
 
 BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
@@ -68,10 +69,14 @@ class Qwen4State:
     ple_conv     [9, 1, 32, 8192] bf16 TILE       (layer 1; == DESIGN [9, 32 slots, 8192])
     ple_ctx      host: slot -> last 2 token ids
     page_table   host int32 [32, max_blocks]
+    The paged caches hold num_blocks + 1 blocks: block num_blocks (scratch_block) is prefill's write target for
+    the padded rows of a chunk past the last allocated block (no page table entry ever names it).
     """
 
     def __init__(self, mesh, cfg, num_blocks, max_blocks_per_user, slots=32):
         self.mesh, self.cfg, self.num_blocks, self.slots = mesh, cfg, num_blocks, slots
+        self.scratch_block = num_blocks
+        nbs = num_blocks + 1
         z = lambda shape, dt: ttnn.zeros(shape, dtype=dt, layout=TILE, device=mesh, memory_config=DRAM)  # noqa: E731
         nv = cfg.lv_heads // TP
         cd = (2 * cfg.lk_heads * cfg.lk_dim + cfg.lv_heads * cfg.lv_dim) // TP
@@ -81,10 +86,10 @@ class Qwen4State:
                 self.gdn_rec[li] = z([slots, nv, cfg.lk_dim, cfg.lv_dim], FP32)
                 self.gdn_conv[li] = z([cfg.lconv - 1, 1, slots, cd], BF16)
             else:
-                self.k[li] = z([num_blocks, 1, BLOCK, cfg.head_dim], BF16)
-                self.v[li] = z([num_blocks, 1, BLOCK, cfg.head_dim], BF16)
-                self.idx_raw[li] = z([num_blocks, 1, BLOCK, cfg.idx_dim], BF16)
-                self.idx_comp[li] = z([num_blocks, 1, BLOCK // cfg.idx_ratio, cfg.idx_dim], BF16)
+                self.k[li] = z([nbs, 1, BLOCK, cfg.head_dim], BF16)
+                self.v[li] = z([nbs, 1, BLOCK, cfg.head_dim], BF16)
+                self.idx_raw[li] = z([nbs, 1, BLOCK, cfg.idx_dim], BF16)
+                self.idx_comp[li] = z([nbs, 1, BLOCK // cfg.idx_ratio, cfg.idx_dim], BF16)
         self.ple_conv = {
             li: z([(cfg.ple_conv_k - 1) * cfg.ngram_size, 1, slots, cfg.hc * cfg.hidden], BF16) for li in cfg.ple_layers
         }
@@ -179,7 +184,45 @@ class Qwen4Prefill:
             if os.environ.get("QWEN4_PF_CONVK", "0") == "1"
             else None
         )
+        # runtime-offset page copies/gathers: program shapes independent of T, slot and page table
+        self.pc = PrefillPageCopy(mesh)
+        # prefill starts that are not a multiple of BLOCK take the old QSA path, which compiles per start offset;
+        # counted here (and logged) so a served run can show it never happens
+        self.stats = defaultdict(int)
         self._prep_weights()
+
+    # -- shape buckets ---------------------------------------------------------------------------------------------
+    # padded chunk lengths: a fixed set (128, 256, 512, then multiples of 512), so a chunk's programs depend on its
+    # bucket only (QWEN4_PF_BUCKET=0: multiples of 32, one program set per 32-row length)
+    BUCKETS = (128, 256, 512) + tuple(range(1024, 65536 + 1, 512))
+    # context buckets (QSA page-table width, sparse-mask width): powers of two
+    CTX_BUCKETS = tuple(2**i for i in range(7, 21))
+
+    def bucketing(self):
+        return os.environ.get("QWEN4_PF_BUCKET", "1") == "1"
+
+    def padded_len(self, T):
+        if self.bucketing():
+            for b in self.BUCKETS:
+                if b >= T:
+                    return b
+        return ceil_to(T, 32)
+
+    def ctx_len(self, L):
+        """Context bucket (tokens) for a QSA chunk ending at L (multiple of 128)."""
+        if self.bucketing():
+            for b in self.CTX_BUCKETS:
+                if b >= L:
+                    return b
+        return ceil_to(L, 128)
+
+    @staticmethod
+    def nblk_bucket(n):
+        """MoE expert-block count rounded up on a ladder (<= 12.5% pad, 8 steps per octave)."""
+        if n <= 64:
+            return ceil_to(max(n, 1), 8)
+        step = 2 ** (int(math.log2(n)) - 3)
+        return ceil_to(n, step)
 
     # -- small helpers ---------------------------------------------------------------------------------------
     def up(self, t, dtype=BF16, layout=TILE):
@@ -275,9 +318,9 @@ class Qwen4Prefill:
         return ttnn.concat(parts, dim=-1)
 
     # -- depthwise causal conv over time with a state of the previous rows ---------------------------------------
-    def tconv(self, x, prev_rm, taps, dil, T, nstate):
+    def tconv(self, x, prev_rm, taps, dil):
         """x [1,1,Tp,C] fp32 TILE; prev_rm [1,1,nstate,C] fp32 RM (oldest first); taps: K x [1, C] fp32.
-        Returns conv [1,1,Tp,C] fp32 TILE (pre-activation) and the new state rows [1,1,nstate,C] RM."""
+        Returns conv [1,1,Tp,C] fp32 TILE (pre-activation); the new state rows come from state_tail."""
         Tp = x.shape[2]
         hist = ttnn.concat([prev_rm, ttnn.to_layout(x, RM)], dim=2)  # [1,1,nstate+Tp,C]
         out = None
@@ -285,17 +328,44 @@ class Qwen4Prefill:
             sh = ttnn.to_layout(self.rows_rm(hist, k * dil, k * dil + Tp), TILE)
             term = ttnn.multiply(sh, w)
             out = term if out is None else ttnn.add(out, term)
-        new_state = self.rows_rm(hist, T, T + nstate)
-        return out, new_state
+        return out
+
+    def state_tail(self, prev_bf, x, C, T, nstate):
+        """Rows [T, T + nstate) of hist = [prev; x[:, :C]] (the new conv state) as bf16 RM [1, 1, nstate, C].
+        prev_bf [1,1,nstate,C] bf16 RM; x [1,1,Tp,W>=C] fp32 TILE. The two tile rows holding the tail are copied
+        at a runtime offset and the rows picked by an uploaded index: no program depends on T."""
+        Tp, W = x.shape[2], x.shape[-1]
+        nr = min(64, Tp)
+        tr0 = max(0, min((T - nstate) // 32, (Tp - nr) // 32)) if T >= nstate else 0
+        win = self.pc.copy(x, tr0 * (W // 32), [1, 1, nr, W])
+        if W != C:
+            win = self.cols(win, 0, C)
+        win = ttnn.to_layout(ttnn.typecast(win, BF16), RM)
+        hist = ttnn.concat([prev_bf, win], dim=2)  # [1,1,nstate+nr,C]
+        idx = [h if h < nstate else nstate + (h - nstate) - tr0 * 32 for h in range(T, T + nstate)]
+        ii = self.up(torch.as_tensor(idx, dtype=torch.int32).reshape(1, nstate), ttnn.uint32, RM)
+        return ttnn.reshape(ttnn.embedding(ii, hist, layout=RM, dtype=BF16), [1, 1, nstate, C])
+
+    def read_slot_rows_bf(self, st, slot, fresh):
+        """State [n, 1, 32, C] bf16 TILE -> rows of `slot` as [1, 1, n, C] bf16 RM (zeros when fresh), picked by
+        an uploaded index (no program per slot)."""
+        n, C = st.shape[0], st.shape[-1]
+        if fresh:
+            return self.up(torch.zeros(1, 1, n, C), BF16, RM)
+        r = ttnn.reshape(ttnn.to_layout(st, RM), [1, 1, n * 32, C])
+        ii = self.up(
+            torch.as_tensor([k * 32 + slot for k in range(n)], dtype=torch.int32).reshape(1, n), ttnn.uint32, RM
+        )
+        return ttnn.reshape(ttnn.embedding(ii, r, layout=RM, dtype=BF16), [1, 1, n, C])
 
     def read_slot_rows(self, st, slot, fresh):
-        """State [n, 1, 32, C] bf16 TILE -> rows of `slot` as [1, 1, n, C] fp32 RM (zeros when fresh)."""
+        """State rows of `slot` as [1, 1, n, C] fp32 RM (zeros when fresh)."""
         n, C = st.shape[0], st.shape[-1]
         if fresh:
             return self.up(torch.zeros(1, 1, n, C), FP32, RM)
-        r = ttnn.to_layout(ttnn.typecast(st, FP32), RM)  # [n,1,32,C]
-        r = ttnn.slice(r, [0, 0, slot, 0], [n, 1, slot + 1, C])
-        return ttnn.reshape(r, [1, 1, n, C])
+        bf = self.read_slot_rows_bf(st, slot, fresh)
+        t = ttnn.typecast(ttnn.to_layout(bf, TILE), FP32)
+        return self.rows_rm(ttnn.to_layout(t, RM), 0, n)
 
     def write_slot_rows(self, st, rows_rm, slot):
         """rows_rm [1, 1, n, C] RM -> state[:, 0, slot, :] (state [n, 1, 32, C] bf16 TILE), written in place:
@@ -330,9 +400,10 @@ class Qwen4Prefill:
         cin = ttnn.concat(cin, dim=-1)
         st = self.S.ple_conv[li]
         nstate = st.shape[0]
+        prev_bf = self.read_slot_rows_bf(st, slot, fresh)
         prev = self.read_slot_rows(st, slot, fresh)
-        conv, new_rows = self.tconv(cin, prev, p["taps"], c.ngram_size, T, nstate)
-        self.write_slot_rows(st, new_rows, slot)
+        conv = self.tconv(cin, prev, p["taps"], c.ngram_size)
+        self.write_slot_rows(st, self.state_tail(prev_bf, cin, cin.shape[-1], T, nstate), slot)
         return ttnn.add(ttnn.add(h, gv), ttnn.silu(conv))
 
     # -- GDN -------------------------------------------------------------------------------------------------------
@@ -351,27 +422,21 @@ class Qwen4Prefill:
         g = ttnn.multiply(
             ttnn.multiply(ttnn.softplus(ttnn.add(aa, a["dtb_r"]), beta=1.0, threshold=20.0), a["negA_r"]), rowmask
         )
+        C = 2 * kd + vd
+        prev_bf = self.read_slot_rows_bf(self.S.gdn_conv[li], slot, fresh)
         prev = self.read_slot_rows(self.S.gdn_conv[li], slot, fresh)
+        # new conv state = last 3 rows of [prev; x[:T]]
+        self.write_slot_rows(self.S.gdn_conv[li], self.state_tail(prev_bf, y, C, T, c.lconv - 1), slot)
         if self.convk is not None:
-            C = 2 * kd + vd
             pt = self.convk.zero_prev if fresh else self.convk.prev_tile(prev)
             q, k, v = self.convk.run(y, pt, self.convk.taps_full(li, a["conv_taps"]))
-            # new conv state = last 3 rows of [prev; x[:T]]
-            take = min(T, c.lconv - 1)
-            a0 = (T - take) // 32 * 32
-            blk = ttnn.to_layout(ttnn.slice(y, [0, 0, a0, 0], [1, 1, ceil_to(T, 32), C]), RM)
-            blk = self.rows_rm(blk, T - take - a0, T - a0)
-            new_rows = blk if take == c.lconv - 1 else ttnn.concat([self.rows_rm(prev, take, c.lconv - 1), blk], dim=2)
-            self.write_slot_rows(self.S.gdn_conv[li], new_rows, slot)
             if self.dbg is not None:
                 self.dbg.update(gdn_y=y, gdn_g=g, gdn_beta=beta)
             q = ttnn.reshape(q, [1, Tp, kd])
             k = ttnn.reshape(k, [1, Tp, kd])
             v = ttnn.reshape(v, [1, Tp, vd])
         else:
-            conv, new_rows = self.tconv(self.cols(y, 0, 2 * kd + vd), prev, a["taps"], 1, T, c.lconv - 1)
-            self.write_slot_rows(self.S.gdn_conv[li], new_rows, slot)
-            conv = ttnn.silu(conv)
+            conv = ttnn.silu(self.tconv(self.cols(y, 0, C), prev, a["taps"], 1))
             if self.dbg is not None:
                 self.dbg.update(gdn_y=y, gdn_conv=conv, gdn_g=g, gdn_beta=beta)
             q = ttnn.reshape(ttnn.typecast(self.cols(conv, 0, kd), BF16), [1, Tp, kd])
@@ -380,7 +445,11 @@ class Qwen4Prefill:
         g = ttnn.reshape(g, [1, Tp, nv])
         beta = ttnn.reshape(beta, [1, Tp, nv])
         rec = self.S.gdn_rec[li]
-        s0 = None if fresh else ttnn.slice(rec, [slot, 0, 0, 0], [slot + 1] + list(rec.shape)[1:])
+        s0 = None
+        if not fresh:  # the slot's state, copied at a runtime page offset (no program per slot)
+            shp = [1] + list(rec.shape)[1:]
+            n_pg = shp[1] * (shp[2] // 32) * (shp[3] // 32)
+            s0 = self.pc.copy(rec, slot * n_pg, shp)
         eye, tril, ones, masks = self._gdn_consts
         self.T(f"gdn_core")
         o, s1 = ttnn.transformer.chunk_gated_delta_rule(
@@ -489,6 +558,15 @@ class Qwen4Prefill:
         k = self.rope(self.norm(k, a["k_norm"]), cos, sin)
         iq = self.rope(self.norm(iq, a["idx_q_norm"]), cos, sin)
 
+        if pre == 0 and Tp % 128 == 0:
+            return self._qsa_aligned(li, a, T, p0, pt_row, ctx, q, gate, k, v, iq, ik)
+        self.stats["unaligned"] += 1
+        print(
+            f"[prefill] WARNING: QSA chunk at p0={p0} (not a multiple of {BLOCK}) or Tp={Tp} (not a multiple of 128): "
+            f"old path, compiles per offset ({self.stats['unaligned']} so far)",
+            flush=True,
+        )
+
         # ---- cache writes in the a0 frame: rows [a0, p0) from the cache + new rows; R rows end at ceil32(p0+T)
         R = ceil_to(p0 + T, 32) - a0
         Kc, Vc, Ic, Cc = self.S.k[li], self.S.v[li], self.S.idx_raw[li], self.S.idx_comp[li]
@@ -573,6 +651,103 @@ class Qwen4Prefill:
         o = ttnn.multiply(ttnn.typecast(o, FP32), ttnn.sigmoid(gate))
         return self.mm(ttnn.typecast(o, BF16), a["Wo"], dtype=FP32)
 
+    def _pages(self, pt_row, b0, nb, nvalid):
+        """nb page ids for blocks b0.. : the slot's pages below nvalid, the scratch block above."""
+        out = np.full(nb, self.S.scratch_block, dtype=np.int32)
+        n = max(0, min(nb, nvalid - b0))
+        out[:n] = pt_row[b0 : b0 + n]
+        return out
+
+    def _qsa_aligned(self, li, a, T, p0, pt_row, ctx, q, gate, k, v, iq, ik, sparse=None):
+        """QSA for a chunk starting on a block boundary. Every program shape depends on Tp and the context bucket
+        only: the chunk's Tp rows are written to the paged caches (rows past the allocated blocks go to the scratch
+        block), the SDPA chunk start is a device tensor, the compressed keys of the whole context are gathered
+        from the paged cache by a page list."""
+        c = self.cfg
+        Tp = q.shape[2]
+        hd = c.head_dim
+        nq = c.n_heads // TP
+        Kc, Vc, Ic, Cc = self.S.k[li], self.S.v[li], self.S.idx_raw[li], self.S.idx_comp[li]
+        b0 = p0 // BLOCK
+        nb = Tp // BLOCK
+        nvalid = ceil_to(p0 + T, BLOCK) // BLOCK
+        key = ("pt_fill", p0, T, Tp)
+        if key not in ctx:
+            pg = self._pages(pt_row, b0, nb, nvalid)
+            ctx[key] = self.up(torch.as_tensor(pg).reshape(1, nb), ttnn.int32, RM)
+        ptf = ctx[key]
+        k_t, v_t, ik_t = (ttnn.typecast(t, BF16) for t in (k, v, ik))
+        for cache, rows in ((Kc, k_t), (Vc, v_t), (Ic, ik_t)):
+            ttnn.experimental.paged_fill_cache(cache, rows, ptf, batch_idx=0)
+        # compressed keys for this chunk's groups, written block-wise (16 groups per block, TILE pads to 32)
+        ik_rm = ttnn.to_layout(ik_t, RM)
+        G = Tp // c.idx_ratio
+        comp = self.comp_keys(ik_rm, p0 // c.idx_ratio, G, a, None)  # [1,1,G,128] fp32
+        gpb = BLOCK // c.idx_ratio
+        cb = ttnn.reshape(ttnn.to_layout(ttnn.typecast(comp, BF16), RM), [nb, 1, gpb, c.idx_dim])
+        cb = ttnn.pad(cb, [(0, 0), (0, 0), (0, 32 - gpb), (0, 0)], 0.0)
+        cb = ttnn.to_layout(ttnn.reshape(cb, [1, 1, nb * 32, c.idx_dim]), TILE)
+        ttnn.experimental.paged_fill_cache(Cc, cb, ptf, batch_idx=0)
+
+        # ---- attention over the context bucket
+        if sparse is None:
+            sparse = (p0 + T) // c.idx_ratio > c.idx_budget // c.idx_ratio
+        qchunk = 128 if p0 % 128 == 0 else 64
+        Lb = self.ctx_len(p0 + Tp)
+        npages = Lb // BLOCK
+        key = ("pt_attn", p0, T, Lb)
+        if key not in ctx:
+            pt = np.full(npages, pt_row[nvalid - 1], dtype=np.int32)
+            pt[:nvalid] = pt_row[:nvalid]
+            ctx[key] = (
+                self.up(torch.as_tensor(pt).reshape(1, npages), ttnn.int32, RM),
+                self.up(torch.tensor([p0], dtype=torch.int32), ttnn.int32, RM),
+                pt,
+            )
+        pt_dev, cs_dev, pt_host = ctx[key]
+        mask = None
+        if sparse:
+            self.T("qsa_indexer")
+            mask = self.sparse_mask_aligned(li, iq, p0, Tp, npages, pt_host, ctx)
+            self.T("qsa_sdpa")
+        if os.environ.get("QWEN4_PF_DEBUG"):
+            print(f"[qsa L{li}] aligned p0={p0} T={T} Tp={Tp} Lb={Lb} qchunk={qchunk} sparse={sparse}", flush=True)
+        pc = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.mesh.compute_with_storage_grid_size(),
+            q_chunk_size=qchunk,
+            k_chunk_size=qchunk,
+            exp_approx_mode=False,
+        )
+        o = ttnn.transformer.chunked_scaled_dot_product_attention_ext(
+            ttnn.typecast(q, BF16),
+            Kc,
+            Vc,
+            pt_dev,
+            chunk_start_idx_tensor=cs_dev,
+            attn_mask=mask,
+            scale=hd**-0.5,
+            program_config=pc,
+            compute_kernel_config=self.cc_sdpa,
+            memory_config=DRAM,
+        )  # [1,8,Tp,256]
+        o = ttnn.experimental.nlp_concat_heads(o, memory_config=DRAM)  # [1,1,Tp,2048]
+        o = ttnn.multiply(ttnn.typecast(o, FP32), ttnn.sigmoid(gate))
+        return self.mm(ttnn.typecast(o, BF16), a["Wo"], dtype=FP32)
+
+    def sparse_mask_aligned(self, li, iq, a0, Sq, npages, pt_host, ctx):
+        """sparse_mask for a block-aligned chunk (a0 = p0, Sq = Tp): the compressed keys of groups [0, Lv/4) are
+        gathered from the paged cache (this chunk's were just written) by the attention page list."""
+        c = self.cfg
+        R = c.idx_ratio
+        Lv = npages * BLOCK
+        gpb = BLOCK // R
+        blk = self.pc.gather(
+            self.S.idx_comp[li], [int(x) for x in pt_host], c.idx_dim // 32, [1, 1, npages * 32, c.idx_dim]
+        )
+        blk = ttnn.reshape(ttnn.to_layout(blk, RM), [npages, 1, 32, c.idx_dim])
+        allc = ttnn.reshape(ttnn.slice(blk, [0, 0, 0, 0], [npages, 1, gpb, c.idx_dim]), [1, 1, Lv // R, c.idx_dim])
+        return self._mask_from_keys(iq, allc, a0, Sq, Lv, ctx)
+
     def sparse_mask(self, li, a, iq, comp, a0, pre, Tp, Sq, npages, pt_row, ctx):
         """Additive [1,1,Sq,npages*64] mask: 0 for keys in the query's top-512 compressed blocks or in its tail
         (positions >= 4*floor((p+1)/4)), NEG elsewhere. Causality is applied by SDPA."""
@@ -596,15 +771,23 @@ class Qwen4Prefill:
         elif n_all > NB:
             allc = self.rows_rm(allc, 0, NB)
         # indexer queries in the a0 frame
-        iqb = ttnn.typecast(iq, BF16)
+        iqb = iq
         if pre or Sq != Tp:
             qparts = []
             if pre:
                 qparts.append(self.up(torch.zeros(1, c.idx_heads, pre, c.idx_dim), BF16, RM))
-            qparts.append(ttnn.to_layout(iqb, RM))
+            qparts.append(ttnn.to_layout(ttnn.typecast(iq, BF16), RM))
             if Sq - pre - Tp:
                 qparts.append(self.up(torch.zeros(1, c.idx_heads, Sq - pre - Tp, c.idx_dim), BF16, RM))
             iqb = ttnn.to_layout(ttnn.concat(qparts, dim=2), TILE)
+        return self._mask_from_keys(iqb, allc, a0, Sq, Lv, ctx)
+
+    def _mask_from_keys(self, iq, allc, a0, Sq, Lv, ctx):
+        """Additive mask [1,1,Sq,Lv] from indexer queries iq [1,H,Sq,128] (a0 frame) and the compressed keys of
+        groups [0, Lv/4) (allc [1,1,Lv/4,128] bf16 RM)."""
+        c = self.cfg
+        R = c.idx_ratio
+        iqb = ttnn.typecast(iq, BF16)
         key = ("idx_w", Sq)
         if key not in ctx:
             ctx[key] = self.up(torch.full((1, 1, Sq, c.idx_heads), 1.0 / math.sqrt(c.idx_dim)), BF16)
@@ -615,11 +798,12 @@ class Qwen4Prefill:
         k_top = c.idx_budget // R
         vals, _ = ttnn.topk(sblk, k_top, dim=-1, largest=True, sorted=True)
         thr = ttnn.to_layout(self.cols(ttnn.to_layout(vals, RM), k_top - 1, k_top), TILE)  # [1,1,Sq,1]
-        if os.environ.get("QWEN4_PF_MASK2", "0") == "1" or os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
+        mask2 = os.environ.get("QWEN4_PF_MASK2", "1") == "1"  # bit-identical to token-level scores (MASK_CHECK)
+        if mask2 or os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
             # block-level selection expanded to tokens (each complete group's 4 tokens share its score); groups
             # past a query's complete groups are -inf in sblk and covered by the tail term below
             sel2 = ttnn.repeat_interleave(ttnn.ge(sblk, thr), R, dim=3)  # [1,1,Sq,Lv] 1/0
-        if os.environ.get("QWEN4_PF_MASK2", "0") != "1":
+        if not mask2:
             # token-level scores: compressed keys repeated per token, ratio 1 (same dot products per complete group)
             ktok = ttnn.to_layout(ttnn.repeat_interleave(allc, R, dim=2), TILE)  # [1,1,Lv,128]
             stok = ttnn.to_layout(
@@ -638,7 +822,7 @@ class Qwen4Prefill:
         if os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
             al2 = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel2, FP32), tail), FP32)
             d = float(ttnn.to_torch(ttnn.get_device_tensors(ttnn.subtract(allowed, al2))[0]).abs().max())
-            print(f"[mask check L{li}] a0={a0} Sq={Sq} Lv={Lv}: max |allowed - allowed2| = {d}", flush=True)
+            print(f"[mask check] a0={a0} Sq={Sq} Lv={Lv}: max |allowed - allowed2| = {d}", flush=True)
         return ttnn.typecast(ttnn.multiply(ttnn.rsub(allowed, 1.0), NEG), BF16)
 
     # -- MoE -------------------------------------------------------------------------------------------------------
@@ -701,9 +885,12 @@ class Qwen4Prefill:
         flat = ids.reshape(-1)
         order = np.argsort(flat, kind="stable")
         counts = np.bincount(flat, minlength=E)
-        Mb = self.moe_block_rows(T)  # rows per expert block: weights are read once per block
+        Mb = self.moe_block_rows(Tp)  # rows per expert block: weights are read once per block
         nblk_e = (counts + Mb - 1) // Mb
-        NBLK = int(nblk_e.sum())
+        nreal = int(nblk_e.sum())
+        # block count on a ladder so the expert programs do not depend on the routing; pad blocks compute expert
+        # `e_pad` on token-0 rows and are never read back
+        NBLK = self.nblk_bucket(nreal) if self.bucketing() else nreal
         R = NBLK * Mb
         gidx = np.zeros(R, dtype=np.int64)
         pos_of = np.zeros(flat.shape[0], dtype=np.int64)
@@ -720,6 +907,15 @@ class Qwen4Prefill:
             o += n
             r += nblk_e[e] * Mb
             b += nblk_e[e]
+        if NBLK > nreal:
+            sp[nreal:, int(flat[order[-1]])] = 1.0  # the last real block's expert
+        return self._moe_routed(m, xm, gidx, pos_of, sp, NBLK, Mb, wts, T, Tp, sh)
+
+    def _moe_routed(self, m, xm, gidx, pos_of, sp, NBLK, Mb, wts, T, Tp, sh):
+        c = self.cfg
+        E = c.n_experts
+        I = c.moe_inter // TP
+        R = NBLK * Mb
         self.T("moe_experts")
         x_rm = ttnn.reshape(ttnn.to_layout(ttnn.typecast(xm, BF16), RM), [Tp, c.hidden])
         gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(1, R), ttnn.uint32, RM)
@@ -758,6 +954,7 @@ class Qwen4Prefill:
             dtype=BF16,
         )
         self.T("moe_e_weight_gather")
+        K = c.topk
         if os.environ.get("QWEN4_PF_PCR", "0") == "1":
             # each token's 8 expert rows read in place from the expert-major rows (combine_row_index) and
             # weighted-summed in one program (bf16 rows and weights, fp32 accumulation)
@@ -814,6 +1011,15 @@ class Qwen4Prefill:
         c = self.cfg
         K = c.topk
         gidx, pos_of, items, R = route_layout(ids, c.n_experts)
+        if self.bucketing():  # row count on a ladder (pad rows read token 0, never consumed)
+            Rb = self.nblk_bucket(R // 32) * 32
+            gidx = np.concatenate([gidx, np.zeros(Rb - R, dtype=gidx.dtype)])
+            R = Rb
+        return self._moe_kernel_run(m, xm, gidx, pos_of, items, R, wts, T, Tp, sh)
+
+    def _moe_kernel_run(self, m, xm, gidx, pos_of, items, R, wts, T, Tp, sh):
+        c = self.cfg
+        K = c.topk
         self.T("moe_experts")
         x_rm = ttnn.reshape(ttnn.to_layout(xm, RM), [Tp, c.hidden])
         if os.environ.get("QWEN4_PF_MOE_GATHER", "1") == "1":
@@ -844,6 +1050,105 @@ class Qwen4Prefill:
         self.T("moe_post")
         return ttnn.add(ttnn.typecast(routed, FP32), sh)
 
+    # -- warm-up -------------------------------------------------------------------------------------------------------
+    def warmup_shapes(self, max_ctx, max_chunk=None, slot=0, log=print):
+        """Compile every program a prefill chunk can run, so a trace captured afterwards sees no allocation from a
+        later compile. Covers: every Tp bucket up to max_chunk (fresh and continuing chunks), every context bucket
+        up to max_ctx for the QSA attention (both SDPA chunk sizes, with and without the sparse mask) and every MoE
+        block count a chunk of that bucket can route to. Uses `slot` with every page on the scratch block (the
+        slot's GDN/PLE state is left as junk: the next request there must start at p0 = 0, as after server start).
+        Prefill starts that are not a multiple of 64 still compile (counted in self.stats['unaligned'])."""
+        assert self.bucketing(), "warmup_shapes needs QWEN4_PF_BUCKET=1"
+        c = self.cfg
+        max_chunk = max_chunk or self.max_chunk
+        t0 = time.time()
+        n0 = self.mesh.num_program_cache_entries()
+        tps = [b for b in self.BUCKETS if b <= self.padded_len(min(max_chunk, self.max_chunk))]
+        pt = self.S.page_table
+        saved = pt[slot].copy()
+        pt[slot][:] = self.S.scratch_block
+        timers, self.T.enabled = self.T.enabled, False
+        try:
+            lo = 0
+            for Tp in tps:
+                t1 = time.time()
+                toks = [1000 + (i * 7919) % 50000 for i in range(Tp)]
+                self.prefill(toks, slot, 0)
+                if 2 * Tp <= max_ctx:
+                    self.prefill(toks, slot, Tp)
+                nq = self._warm_qsa(Tp, max_ctx)
+                nm = self._warm_moe(Tp, lo)
+                ttnn.synchronize_device(self.mesh)
+                log(
+                    f"[warmup] Tp={Tp}: {time.time() - t1:.1f} s ({nq} QSA context variants, {nm} MoE block counts), "
+                    f"{self.mesh.num_program_cache_entries() - n0} programs so far"
+                )
+                lo = Tp
+        finally:
+            pt[slot][:] = saved
+            self.S.ple_ctx.pop(slot, None)
+            self.T.enabled = timers
+        n = self.mesh.num_program_cache_entries() - n0
+        log(f"[warmup] done: {n} programs in {time.time() - t0:.1f} s (Tp buckets {tps[0]}..{tps[-1]}, ctx {max_ctx})")
+        return dict(programs=n, seconds=time.time() - t0, tp_buckets=tps)
+
+    def _warm_qsa(self, Tp, max_ctx):
+        c = self.cfg
+        li = next(i for i, lw in self.W.layers.items() if lw.kind != "gdn")
+        a = self.W.layers[li].attn
+        nq = c.n_heads // TP
+        z = lambda shape: ttnn.zeros(shape, dtype=FP32, layout=TILE, device=self.mesh, memory_config=DRAM)  # noqa
+        q = z([1, nq, Tp, c.head_dim])
+        gate = z([1, 1, Tp, nq * c.head_dim])
+        k, v = z([1, 1, Tp, c.head_dim]), z([1, 1, Tp, c.head_dim])
+        iq, ik = z([1, c.idx_heads, Tp, c.idx_dim]), z([1, 1, Tp, c.idx_dim])
+        pt_row = np.full(self.S.page_table.shape[1], self.S.scratch_block, dtype=np.int32)
+        n = 0
+        for Lb in self.CTX_BUCKETS:
+            if Lb < self.ctx_len(Tp) or Lb > self.ctx_len(max_ctx):
+                continue
+            for qc in (128, 64):
+                p0 = Lb - Tp - (0 if qc == 128 else 64)
+                if p0 < 0 or self.ctx_len(p0 + Tp) != Lb:
+                    continue
+                p0_min = max(0, ceil_to(Lb // 2 - Tp + 1, BLOCK))  # smallest start with this context bucket
+                variants = []
+                if p0_min <= 2050:
+                    variants.append(False)
+                if Lb > 2048:
+                    variants.append(True)
+                for sp in variants:
+                    self._qsa_aligned(li, a, Tp, p0, pt_row, {}, q, gate, k, v, iq, ik, sparse=sp)
+                    n += 1
+        return n
+
+    def _warm_moe(self, Tp, lo):
+        """Every expert-block count a chunk with T in (lo, Tp] can route to (8 distinct experts per token)."""
+        c = self.cfg
+        E, K = c.n_experts, c.topk
+        m = self.W.layers[0].moe
+        xm = ttnn.zeros([1, 1, Tp, c.hidden], dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
+        sh = ttnn.zeros([1, 1, Tp, c.hidden], dtype=FP32, layout=TILE, device=self.mesh, memory_config=DRAM)
+        pos_of = np.zeros(Tp * K, dtype=np.int64)
+        wts = np.zeros((Tp, K), dtype=np.float32)
+        if self.moek is not None:
+            nmin = max(K, -(-(lo + 1) * K // 32))
+            nmax = Tp * K // 32 + min(E, Tp * K)
+            vals = sorted({self.nblk_bucket(n) for n in range(nmin, nmax + 1)})
+            for v in vals:
+                R = v * 32
+                self._moe_kernel_run(m, xm, np.zeros(R, dtype=np.int64), pos_of, [(0, 0, 1)], R, wts, Tp, Tp, sh)
+            return len(vals)
+        Mb = self.moe_block_rows(Tp)
+        nmin = max(K, -(-(lo + 1) * K // Mb))
+        nmax = Tp * K // Mb + min(E, Tp * K)
+        vals = sorted({self.nblk_bucket(n) for n in range(nmin, nmax + 1)})
+        for v in vals:
+            sp = np.zeros((v, E), dtype=np.float32)
+            sp[:, 0] = 1.0
+            self._moe_routed(m, xm, np.zeros(v * Mb, dtype=np.int64), pos_of, sp, v, Mb, wts, Tp, Tp, sh)
+        return len(vals)
+
     # -- whole model -------------------------------------------------------------------------------------------------
     def prefill(self, tokens, slot, p0, all_logits=False):
         tokens = [int(t) for t in tokens]
@@ -872,17 +1177,6 @@ class Qwen4Prefill:
         if not want_logits:
             return None
         return self.head(h, ctx, all_logits)
-
-    # padded chunk lengths: with QWEN4_PF_BUCKET=1 a fixed set (128, 256, 512, then multiples of 512), so the
-    # programs of a chunk compile once per bucket instead of once per 32-row length (first-request compile time)
-    BUCKETS = (128, 256, 512) + tuple(range(1024, 65536 + 1, 512))
-
-    def padded_len(self, T):
-        if os.environ.get("QWEN4_PF_BUCKET", "0") == "1":
-            for b in self.BUCKETS:
-                if b >= T:
-                    return b
-        return ceil_to(T, 32)
 
     def prepare(self, tokens, slot, p0, ctx):
         """Host side of a chunk (embedding, PLE ids/rows, RoPE tables) -> h [1,1,Tp,8192] fp32 on device."""
@@ -996,21 +1290,17 @@ class Qwen4Prefill:
     def head(self, h, ctx, all_logits=False):
         T = ctx["T"]
         self.T("head")
+        r_last = None
+        if all_logits:
+            hs = h
+        else:  # the 32-row tile block holding the last row, copied at a runtime offset (no program per T)
+            W = h.shape[-1]
+            hs = self.pc.copy(h, (T - 1) // 32 * (W // 32), [1, 1, 32, W])
+            r_last = (T - 1) % 32
         if self.hcp is None:
-            if all_logits:
-                hs = h
-            else:
-                hs = ttnn.to_layout(self.rows_rm(ttnn.to_layout(h, RM), T - 1, T), TILE)
             mixed, _ = self.hc_mix(self.W.final_hc, hs, with_inject=False)
             mixed = ttnn.typecast(mixed, BF16)
-            r_last = 0
         else:
-            if all_logits:
-                hs, r_last = h, None
-            else:  # the 32-row tile block holding the last row (the HC programs work on whole tile rows)
-                r0 = (T - 1) // 32 * 32
-                hs = ttnn.slice(h, [0, 0, r0, 0], [1, 1, r0 + 32, h.shape[-1]])
-                r_last = T - 1 - r0
             mixed, _ = self.hcp.mix(self.W.final_hc, hs, with_inject=False)
         lg = self.mm(mixed, self.W.lm_head, dtype=FP32)  # [1,1,R,V/2] per chip
         lg_t = ttnn.to_torch(lg, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=-1))
