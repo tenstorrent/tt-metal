@@ -61,10 +61,11 @@ double py_round(double x, int n) {
 }
 
 // Tie preference (DESIGN §2.0 Ties, measured): onerect > split > aside, then activation on NoC1 (no swap), then spread
-// over compact, then the 900 KB twin first or last as small_first says
-std::tuple<int, bool, bool, bool> vpref(const BandsVariant& v, bool small_first) {
+// over compact, then the 900 KB twin first or last as small_first says, then (R2D5) GATHER's own sender rule over a
+// forced single sender
+std::tuple<int, bool, bool, bool, bool> vpref(const BandsVariant& v, bool small_first) {
     const int a = v.act == "onerect" ? 2 : (v.act == "split" ? 1 : 0);
-    return {a, !v.swap, !v.compact, v.l1b.has_value() == small_first};
+    return {a, !v.swap, !v.compact, v.l1b.has_value() == small_first, v.snd == 0};
 }
 
 // R2 (DESIGN §2.3 Budget, §2.18 R2): a tie keeps the 900 KB twin where the full shape's resident activation writes DRAM
@@ -126,6 +127,11 @@ std::vector<BandsVariant> BandsPlanner::variants(
             }
             for (const char* act : (multi ? std::vector<const char*>{"aside", "onerect"} : std::vector<const char*>{"onerect"})) {
                 out.push_back(BandsVariant{sw, act, comp, std::nullopt});
+                // R2D5 (DESIGN.md 2.66): GATHER at P >= 3 (the program's rule: up to S_MAX senders per band, a chain)
+                // also prices one sender per band (plan="gather:S=1": s_force)
+                if (gather_in_ && P >= 3 && gather_prog_enabled()) {
+                    out.push_back(BandsVariant{sw, act, comp, std::nullopt, 1});
+                }
             }
         }
     }
@@ -159,6 +165,8 @@ std::optional<Plan> BandsPlanner::build5(
     a.l1b_kb = v.l1b;
     a.cb_room = cb_room_;
     a.gather_in = gather_in_ && in_l1;  // R2D3
+    a.s_force = a.gather_in ? v.snd : 0;  // R2D5
+    a.in_kw = a.gather_in ? gather_ikw_ : 0;
     auto pl = build(w_, epi_, a);
     // GRD: a candidate whose activation broadcasts can refuse each other's path reservation >= 2 hops out (K6) is
     // dropped before pricing (DESIGN.md §1.2 K6)

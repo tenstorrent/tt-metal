@@ -5291,6 +5291,10 @@ std::pair<double, double> in0_l1_link_cycles(uint32_t Mt, uint32_t Kt, uint32_t 
                     for (; Y != sy; Y = (Y + 1) % GY) {
                         lk[size_t((1 * GY + Y) * GX + X)] += w;
                     }
+                } else if (k == 0 && X == sx) {  // R2D5: block 0, NoC1 north (-y) along the sender column (no x leg)
+                    for (; Y != sy; Y = (Y - 1 + GY) % GY) {
+                        lk[size_t((1 * GY + Y) * GX + X)] += w;
+                    }
                 } else {  // NoC1: +y then -x (the measured direction of these responses; see the header)
                     for (; Y != sy; Y = (Y + 1) % GY) {
                         lk[size_t((3 * GY + Y) * GX + X)] += w;
