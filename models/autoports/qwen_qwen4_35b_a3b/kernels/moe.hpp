@@ -347,31 +347,47 @@ FORCE_INLINE void topk_merge_send(
 // topk_merge_rows)
 FORCE_INLINE void topk_collect(
     uint32_t B, uint32_t act, uint32_t a_stage, uint32_t a_sel, uint32_t a_ido, volatile tt_l1_ptr uint32_t* bm_out) {
+    // plain (non-volatile) pointers after one invalidate: the loads pipeline (volatile: 7.6 us for 32 rows)
+    asm volatile("" ::: "memory");
     invalidate_l1_cache();
-    const volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_stage);
-    volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_sel);
-    volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido);
-    uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    asm volatile("" ::: "memory");
+    const uint32_t* st = reinterpret_cast<const uint32_t*>(a_stage);
+    uint32_t* sel = reinterpret_cast<uint32_t*>(a_sel);
+    uint32_t* ido = reinterpret_cast<uint32_t*>(a_ido);
+    uint32_t bm0 = 0, bm1 = 0, bm2 = 0, bm3 = 0, bm4 = 0, bm5 = 0, bm6 = 0, bm7 = 0;
     for (uint32_t b = 0; b < B; b++) {
+        uint32_t* io = ido + b * TOPK;
+        uint32_t* so = sel + f32_off(b, 0);  // columns 0..7 of row b are contiguous
         if (!((act >> b) & 1)) {
             for (uint32_t i = 0; i < TOPK; i++) {
-                ido[b * TOPK + i] = i;
-                sel[f32_off(b, i)] = 0;
+                io[i] = i;
+                so[i] = 0;
             }
             continue;
         }
-        const volatile tt_l1_ptr uint32_t* r = st + b * 32;
+        const uint32_t* r = st + b * 32;
         for (uint32_t i = 0; i < TOPK; i++) {
-            ido[b * TOPK + i] = r[8 + i];
-            sel[f32_off(b, i)] = r[i];
+            so[i] = r[i];
+            io[i] = r[8 + i];
         }
-        for (uint32_t w = 0; w < 8; w++) {
-            bm[w] |= r[16 + w];
-        }
+        bm0 |= r[16];
+        bm1 |= r[17];
+        bm2 |= r[18];
+        bm3 |= r[19];
+        bm4 |= r[20];
+        bm5 |= r[21];
+        bm6 |= r[22];
+        bm7 |= r[23];
     }
-    for (uint32_t w = 0; w < 8; w++) {
-        bm_out[w] = bm[w];
-    }
+    bm_out[0] = bm0;
+    bm_out[1] = bm1;
+    bm_out[2] = bm2;
+    bm_out[3] = bm3;
+    bm_out[4] = bm4;
+    bm_out[5] = bm5;
+    bm_out[6] = bm6;
+    bm_out[7] = bm7;
+    asm volatile("" ::: "memory");
 }
 // hub: merge the 8 candidate lists of rows b = b0, b0 + 2, ... < B -> sel row b (selected logits), ido, bitmap
 FORCE_INLINE void topk_merge_rows(
