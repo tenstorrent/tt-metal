@@ -380,6 +380,7 @@ class FusedDecodeBackend(DecodeBackend):
     """
 
     REQUIRED = ("write_positions", "write_page_table", "remap_slots", "load_prefill_slot", "read_logits")
+    MASKED = ("GdnAttnLayer", "QsaAttnLayer")  # stateful programs that must honour the active mask for B > 1
     device_sampling = True
 
     def __init__(self, ad):
@@ -392,23 +393,57 @@ class FusedDecodeBackend(DecodeBackend):
         missing = [m for m in self.REQUIRED if not hasattr(Qwen4Decoder, m)]
         if missing:
             raise NotImplementedError(f"Qwen4Decoder lacks {missing} (see FusedDecodeBackend docstring)")
-        # the decoder builds its QSA layers itself (advance=True on the last one)
-        self.dec = {B: Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=B) for B in (1, SLOTS)}
-        self.ple = PleHost(ad.ref, li=ad.cfg.ple_layers[0], ctx=ad.state.ple_ctx)
-        self.decode_batch_sizes = (1, SLOTS)
+        t0 = time.time()
+        # the decoder builds its QSA layers itself (advance=True on the last one); logits_variant: host-sampled steps
+        d1 = Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=1, logits_variant=True)
+        self.dec = {1: d1}
+        unmasked = [m for m in self.MASKED if m not in d1.mask_layers]
+        if unmasked:
+            # A B>1 step would also update the GDN/QSA state of slots that are not in the step (empty or mid-prefill
+            # requests). Refuse multi-user serving rather than corrupt them.
+            if ad.max_batch_size > 1:
+                raise RuntimeError(
+                    f"fused decode: {unmasked} do not honour the active-slot mask yet (mask_layers={d1.mask_layers}); "
+                    f"serve with --max-num-seqs 1 (got {ad.max_batch_size})"
+                )
+            self.decode_batch_sizes = (1,)
+        else:
+            self.dec[SLOTS] = Qwen4Decoder(ad.mesh, ad.W.L, ad.state, B=SLOTS, logits_variant=True)
+            self.decode_batch_sizes = (1, SLOTS)
+        log.info(
+            "fused decoder built in %.1f s: buckets %s, mask_layers %s",
+            time.time() - t0,
+            self.decode_batch_sizes,
+            d1.mask_layers,
+        )
+        self.ple = PleHost(
+            ad.ref,
+            li=ad.cfg.ple_layers[0],
+            ctx=ad.state.ple_ctx,
+            preload=os.environ.get("QWEN4_PLE_PRELOAD", "0") == "1",
+        )
         self.step_id = 0
         self.pending = None  # last submitted output handle whose token is still only on device
         self.active = np.zeros(SLOTS, dtype=bool)
-        self.counts = dict(device=0, host=0)
+        self.counts = dict(device=0, host=0, reload=0, pt_only=0, steady=0)
+        # host time per step (s): inputs upload, token wait/read after exec_a, PLE ids+gather, PLE upload, whole call;
+        # gap = wall time between the end of one decode_forward and the start of the next (outside the adapter)
+        self.t = dict(inputs=0.0, read=0.0, ple=0.0, emb_up=0.0, call=0.0, gap=0.0)
+        self.n_gap = 0
+        self._t_end = None
 
     def warmup(self, enable_trace):
         for B, d in self.dec.items():
             if enable_trace:
                 if d.traces is None:
+                    t0 = time.time()
                     d.capture()
+                    log.info("decode trace B=%d captured in %.1f s", B, time.time() - t0)
             else:
                 d.run_a()
                 d.run_b()
+                if d.prog_bl:
+                    d.run_b_logits()
         self.ttnn.synchronize_device(self.ad.mesh)
 
     def remap(self, perm):
@@ -456,16 +491,23 @@ class FusedDecodeBackend(DecodeBackend):
         from tt.fused.ple import write_emb
 
         ttnn, ad = self.ttnn, self.ad
+        tc0 = time.perf_counter()
+        if self._t_end is not None:
+            self.t["gap"] += tc0 - self._t_end
+            self.n_gap += 1
         B = tokens.shape[0]
         Bk = 1 if B <= 1 else SLOTS
+        if Bk not in self.dec:
+            raise RuntimeError(f"decode batch {B}: no bucket {Bk} (buckets {self.decode_batch_sizes})")
         d = self.dec[Bk]
         if d.traces is None:
             raise RuntimeError(f"decode bucket {Bk} has no captured trace (warmup_model_decode(enable_trace=True))")
-        pt = np.zeros((SLOTS, ad.state.qsa_MB), dtype=np.int32)
-        w = min(page_table.shape[1], pt.shape[1])
-        pt[:B, :w] = np.asarray(page_table[:, :w], dtype=np.int32)
+        host_sampled = sampling_params is None
         if reload_inputs:
+            self.counts["reload"] += 1
             self._resolve_pending()
+            pt = np.zeros((SLOTS, page_table.shape[1]), dtype=np.int32)
+            pt[:B] = np.asarray(page_table, dtype=np.int32)[:B]
             toks = torch.zeros(SLOTS, dtype=torch.int64)
             toks[:B] = torch.as_tensor(tokens).reshape(-1)[:B].long()
             pos = np.full(SLOTS, -1, dtype=np.int64)
@@ -477,10 +519,16 @@ class FusedDecodeBackend(DecodeBackend):
             step_tokens = {s: int(toks[s]) for s in range(SLOTS) if self.active[s]}
         else:
             if reload_page_table:
+                self.counts["pt_only"] += 1
+                pt = np.zeros((SLOTS, page_table.shape[1]), dtype=np.int32)
+                pt[:B] = np.asarray(page_table, dtype=np.int32)[:B]
                 d.write_page_table(pt)
+            else:
+                self.counts["steady"] += 1
             step_tokens = None  # resident on device: read after exec_a (sampled by the previous step)
-        if sampling_params is not None and (reload_sampling_params or reset_sampling_state):
+        if not host_sampled and (reload_sampling_params or reset_sampling_state):
             write_params(d.params, self._params(sampling_params, start_pos, B), ad.mesh)
+        tc1 = time.perf_counter()
         d.exec_a()
         if step_tokens is None:
             prev = d.read_tokens()  # waits for the previous step's sampler (ordered after exec_a on the queue)
@@ -488,19 +536,39 @@ class FusedDecodeBackend(DecodeBackend):
                 self.pending.host = prev.clone()
                 self.pending = None
             step_tokens = {s: int(prev[s]) for s in range(SLOTS) if self.active[s]}
+        tc2 = time.perf_counter()
         for s, t in step_tokens.items():
             if ad.hist[s] is not None:
                 ad.hist[s].append(t)
-        write_emb(d.ple_emb, self.ple.emb_step(step_tokens), ad.mesh)
-        d.exec_b()
+        emb = self.ple.emb_step(step_tokens)
+        tc3 = time.perf_counter()
+        write_emb(d.ple_emb, emb, ad.mesh)
+        tc4 = time.perf_counter()
+        d.exec_b(logits=host_sampled)
         self.step_id += 1
-        out = _FusedOut(self.step_id, B, Bk, sampling_params is not None)
+        out = _FusedOut(self.step_id, B, Bk, not host_sampled)
         if out.is_tokens:
             self.pending = out
             self.counts["device"] += 1
         else:
             self.counts["host"] += 1
+        t_end = time.perf_counter()
+        for k, v in (
+            ("inputs", tc1 - tc0),
+            ("read", tc2 - tc1),
+            ("ple", tc3 - tc2),
+            ("emb_up", tc4 - tc3),
+            ("call", t_end - tc0),
+        ):
+            self.t[k] += v
+        self._t_end = t_end
         return out
+
+    def stats(self):
+        n = max(self.step_id, 1)
+        ms = {k: round(1e3 * v / (self.n_gap if k == "gap" else n), 3) for k, v in self.t.items() if k != "gap"}
+        ms["gap"] = round(1e3 * self.t["gap"] / max(self.n_gap, 1), 3)
+        return f"fused: steps {self.step_id} {self.counts} host ms/step {ms}"
 
     def _resolve_pending(self):
         if self.pending is not None:
@@ -860,6 +928,8 @@ class Qwen4ForCausalLM:
         extra = ""
         if isinstance(b, ScaffoldDecodeBackend) and b.row_steps:
             extra = f" scaffold: {b.steps} steps {b.row_steps} row-steps {1e3 * b.t / b.row_steps:.1f} ms/row-step"
+        elif isinstance(b, FusedDecodeBackend):
+            extra = " " + b.stats()
         log.info(
             "stats: %s snapshots %s decode steps %d host-sampled %d%s",
             self.stats,
