@@ -37,6 +37,7 @@ that runs them.
 | `pipelines/matmul.py` | `MatmulGolden` |
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
+| `pipelines/reduce.py` | `ReduceGolden` |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -671,7 +672,35 @@ for information that is `ops + architectures`.
 | Wormhole · Blackhole | Block float — `Bfp8`, `Bfp8_b`, `Bfp4_b`, `Bfp2_b` | **No MX.** |
 
 Available today: `Op.DataCopy`, `Op.EltwiseBinary` and `Op.Matmul` on all
-three, and `Op.EltwiseBinaryReuseDest` on Quasar only.
+three, and `Op.EltwiseBinaryReuseDest` and `Op.Reduce` on Quasar only.
+
+## `ReduceGolden` — `pipelines/reduce.py`
+
+```python
+ReduceGolden(reduce_dim, pool_type, math_fidelity=MathFidelity.LoFi,
+             arch=None, blocks=None, *, tilize_ct_dim=None)
+```
+
+Operand 0 is the data and operand 1 a single scaler tile, of which the kernel
+reads face 0. GAPOOL pools one face into one row,
+`Dest[0, c] += sum_k scaler[0, k] * data[k, c]`, and GMPOOL
+(`blocks.fpu_column_max`) keeps the largest datum of each column. SUM and AVG
+run fidelity phases like any other multiply. MAX compares, so it has none.
+There is no MIN: the FPU has no such pool, and the golden refuses it.
+
+| Dimension | What the kernel does |
+|---|---|
+| Column | Every face pools into row 0 of its face column. |
+| Row SUM and AVG | MVMUL with the data in SrcB, `Dest = data @ scaler.T`, into the first face of each face row. The pack keeps column 0. |
+| Row MAX | The unpacker transposes the data, GMPOOL pools each face of a face row into one row, and MOVD2B then ELWADDDI write that row down column 0. |
+| Scalar | Every face pools into a scratch row, which MOVD2B and MOVB2A move into column 0 of SrcA, and a final pool gives one datum. |
+
+The pack applies the edge mask `_llk_pack_reduce_mask_config_` programs, so a
+datum the reduce did not write packs as zero. `run(..., layout=FoldLayout(n))`
+folds `n` data tiles into each output, as reduce-to-one does, and
+`num_faces_r_dim` gives the face grid of a 32x16 or 16x32 tile.
+`tilize_ct_dim=N` says the data holds whole rows of `N` tiles, which the
+unpacker tilizes before the pools read them.
 
 ## One factory, three registries
 

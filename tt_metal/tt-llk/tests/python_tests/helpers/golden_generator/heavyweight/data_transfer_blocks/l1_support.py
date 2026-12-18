@@ -214,8 +214,9 @@ def _row_major_order(
     values: torch.Tensor, geometry: Geometry
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """`values` flattened, and the row-major index of each datum in tile order."""
-    tile_rows = geometry.face_r_dim * (2 if geometry.num_faces == MAX_NUM_FACES else 1)
-    tile_cols = FACE_C_DIM * (1 if geometry.num_faces == 1 else 2)
+    face_rows, face_columns = geometry.face_grid
+    tile_rows = geometry.face_r_dim * face_rows
+    tile_cols = FACE_C_DIM * face_columns
     cols = geometry.row_major_ct_dim * tile_cols
     flat = values.reshape(-1)
     rows, remainder = divmod(flat.numel(), cols)
