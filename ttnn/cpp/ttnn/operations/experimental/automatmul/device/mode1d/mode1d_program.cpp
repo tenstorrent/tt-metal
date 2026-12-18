@@ -135,7 +135,7 @@ std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DP
     const std::vector<int> px =
         cfg.phys_x.size() >= gxg ? std::vector<int>(cfg.phys_x.begin(), cfg.phys_x.begin() + gxg)
                                  : phys_columns(cfg.east_anchor, gxg);
-    // HANG1-1 (DESIGN.md §2.61): die row y + 2 + oy for a sub-device view's row y (the near placement's hops); debug
+    // HANG1-1 (DESIGN.md §2.68): die row y + 2 + oy for a sub-device view's row y (the near placement's hops); debug
     // hook 1D_SDOY=0 the earlier y + 2 (cost1d layout_impl, the same rule)
     const int oyr = debug::get_or("1D_SDOY", "1") != "0" ? int(w.oy) : 0;
     auto phys = [&](const Core& c) { return std::pair<int, int>{px[c.first], static_cast<int>(c.second) + 2 + oyr}; };

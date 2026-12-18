@@ -93,7 +93,7 @@ uint64_t WeightLayout::content_hash() const {
                        uint64_t(tb), uint64_t(pairs), uint64_t(n_half), uint64_t(out_perm), uint64_t(kt8), uint64_t(kr),
                        uint64_t(gx), uint64_t(gy), uint64_t(dst_fp32), uint64_t(il), uint64_t(trb), uint64_t(batch),
                        uint64_t(bpb), uint64_t(l1_banks), uint64_t(l1_shr), uint64_t(l1_shc), uint64_t(ox), uint64_t(oy),
-                       uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps)}) {
+                       uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps), uint64_t(dsh)}) {
         combine(h, v);
     }
     for (const auto& [x, y] : l1_shard_cores) {  // NWT-3: the in-place batched program runs on the shard cores
@@ -242,7 +242,7 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
             const auto& sp = *k.sparse;
             for (uint64_t v : {uint64_t(0x5BA25E), uint64_t(sp.T), uint64_t(sp.E), uint64_t(sp.D0), uint64_t(sp.pages),
                                uint64_t(sp.page_bytes), uint64_t(sp.k), uint64_t(sp.a_sparse), uint64_t(sp.zero_fill),
-                               uint64_t(sp.cap), uint64_t(sp.res)}) {
+                               uint64_t(sp.cap), uint64_t(sp.res), uint64_t(sp.in1_slots), uint64_t(sp.mc)}) {
                 combine(h, v);
             }
         }
