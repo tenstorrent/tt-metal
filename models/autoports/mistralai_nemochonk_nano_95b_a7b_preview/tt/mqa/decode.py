@@ -176,6 +176,7 @@ class MQADecode:
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         SROWS = max(32, 16 * G)
         RT = SROWS // 32
+        assert RT <= 32  # the combiner's weighted selection tiles reuse cb_qsel (32 pages)
         ndt_max = -(-8 // G)
         al = lambda n: -(-n // 64) * 64  # noqa: E731
         o_pt = 0
@@ -193,7 +194,7 @@ class MQADecode:
             ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 2), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
-            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("wsc", bf, RT), ("ofin", bf, 16), ("qrm", bf, N_QA),
+            ("rs", f32, 1), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # the leader's final tiles follow its combiner tiles without wrapping (LLK tile indices do not wrap)
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, ndt_max * RT * 2 + LPAGES),
             ("cout", bf, ndt_max + 8),

@@ -81,7 +81,8 @@ constexpr uint32_t cb_rs = NAMED("cb_rs");
 constexpr uint32_t cb_o = NAMED("cb_o");
 constexpr uint32_t cb_mx = NAMED("cb_mx");  // TRISC -> BRISC fp32: row maxima; combiner: W; leader: chip l (col 0)
 constexpr uint32_t cb_M = NAMED("cb_M");    // BRISC -> TRISC fp32: combiner: m, M (flat); leader: M_c, M, l_c rows
-constexpr uint32_t cb_wsc = NAMED("cb_wsc");  // combiner, BRISC -> TRISC bf16: weighted selection tiles [RT]
+// combiner, BRISC -> TRISC bf16: weighted selection tiles [RT <= 32]; reuses cb_qsel (32 pages, drained after scoring)
+constexpr uint32_t cb_wsc = cb_qsel;
 constexpr uint32_t cb_ofin = NAMED("cb_ofin");  // TRISC -> BRISC: per d tile k, RM [32 x 64] = O_k | l (stack rows)
 constexpr uint32_t cb_stackrm = NAMED("cb_stackrm");
 constexpr uint32_t cb_stack = NAMED("cb_stack");
