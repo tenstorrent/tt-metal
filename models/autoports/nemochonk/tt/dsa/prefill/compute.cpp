@@ -63,15 +63,16 @@ ALWI void pack_result() {
 }
 
 #ifdef TRISC_MATH
+template <uint32_t W>
 inline void blend() {
     // Two SFPU registers span four rows of each 16-wide face. Rows
     // h*4 through h*4+3 hold adjacent queries for index head h.
 #pragma GCC unroll 2
     for (uint32_t i = 0; i < 2; ++i) {
-        auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[32]);
-        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[34]) + v;
-        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[36]) + v;
-        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[38]) + v;
+        auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W]);
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + 2]) + v;
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + 4]) + v;
+        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + 6]) + v;
         sfpi::dst_reg++;
     }
 }
@@ -80,7 +81,33 @@ inline void blend() {
 ALWI void rank_scores(uint32_t count) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
-    for (uint32_t k = 0; k < count; k += 32) {
+    uint32_t k = 0;
+#ifdef PAIRED_SCORES
+    // K_T is only used by the subsequent attention stage. It holds two
+    // consecutive rows of index-key tiles without growing the L1 footprint.
+    static_assert(EPOCH >= TOKENS);
+    for (; k + 32 < count; k += 64) {
+        tilize_rows<IK_RM, K_T, 4, 2>();
+        configure(K_T, IQ, LOGITS);
+        cb_reserve_back(LOGITS, 2);
+        tile_regs_acquire();
+        matmul_init(IQ, K_T, 1);
+        for (uint32_t n = 0; n < 2; ++n) {
+            for (uint32_t d = 0; d < 4; ++d) {
+                matmul_tiles(IQ, K_T, d, 4 * n + d, n);
+            }
+        }
+        copy_init(WEIGHTS);
+        copy_tile(WEIGHTS, 0, 2);
+        binop_with_scalar_tile_init();
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend<64>, 0, VectorMode::R)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 1, VectorMode::R)));
+        pack_result<LOGITS, 2>();
+        cb_push_back(LOGITS, 2);
+        cb_pop_front(K_T, 8);
+    }
+#endif
+    for (; k < count; k += 32) {
         tilize_rows<IK_RM, IK, 4>();
         configure(IK, IQ, LOGITS);
         cb_reserve_back(LOGITS, 1);
@@ -92,7 +119,7 @@ ALWI void rank_scores(uint32_t count) {
         copy_init(WEIGHTS);
         copy_tile(WEIGHTS, 0, 1);
         binop_with_scalar_tile_init();
-        MATH((_llk_math_eltwise_unary_sfpu_params_(blend, 0, VectorMode::R)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend<32>, 0, VectorMode::R)));
         pack_result<LOGITS>();
         cb_push_back(LOGITS, 1);
         cb_pop_front(IK, 4);

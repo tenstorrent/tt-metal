@@ -1,4 +1,4 @@
-Current item: Pack batch MoE gate and latent inputs into row tiles | Started 2026-12-18T04:21:59Z | Next: Audit SWE and validate cached expert reads | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Add a held-out fp32 check on model-written SWE tokens | Started 2026-12-18T04:23:11Z | Next: Verify SWE patch and review device queue | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -295,3 +295,7 @@ SWE-easy 1797567445-59d6729848 started at 04:17:26 with 4 slots, 131072 context,
 ### Batch projection stripes
 
 Estimate 0.24 h. B16 gate weights for 16 cores and latent for 24 move 7.86 MB total (15.36 µs) under the same B16 startup. Original 52.34 µs input ready to 126.74 µs gate complete. 96 K tiles × 16 rows × 2 cycles/row / 1350 ≈ 2.28 µs FPU, plus a NoC floor of 96 KiB per core / 43.2 GB/s ≈ 2.28 µs input. Share input in stripes, use two M8 tiles per 16 users rather than 16 M1 tiles, keeping each dot product in order. Allow 25 µs extra for distribution and reconfiguration. Target 40–55 µs per layer, 1.12–1.54 ms B16 step. Verify identical to M1 with and without weight reuse.
+
+### Additional agent accuracy sample
+
+Estimated 0.10 agent hours, 0.8 CPU wall hours on three low-priority threads given 0.241 h on eight threads at a similar length. Preserve the independent synthetic short and long checks. Add a held-out 512-token reasoning sample from the first recorded SWE-easy reply with enough generated tokens and at least 32768 input tokens. Use the original served token IDs. The sampled logits start after the last prompt token, excluding all tool response targets, without using the task score. 1797567445, chatcmpl-aa9169f65a9a97b8. Check long-prefix quantization on natural tool returns.

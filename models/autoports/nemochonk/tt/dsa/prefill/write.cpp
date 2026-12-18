@@ -327,7 +327,7 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
     }
     perf.gather += stamp() - begin - (perf.selection - previous);
 #else
-    for (uint32_t base = 0; base < end; base += CHUNK) {
+    for (uint32_t base = 0; base < end;) {
         const auto begin = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
             const auto counts = hist + r * 8192;
@@ -337,7 +337,13 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
                 add(counts, a[j]);
             }
         }
-        const auto high = base + CHUNK < end ? base + CHUNK : end;
+        // Only later stripes need to reserve room for TOP carried winners.
+#ifdef FULL_STRIPE
+        const auto room = base ? CHUNK : CHUNK + TOP;
+#else
+        constexpr auto room = CHUNK;
+#endif
+        const auto high = base + room < end ? base + room : end;
         for (uint32_t k = base; k < high; k += 32) {
             cb_wait_front(LOGITS, 1);
             invalidate_l1_cache();
@@ -384,6 +390,7 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
         }
         perf.gather += done - begin;
         perf.selection += stamp() - done;
+        base = high;
     }
 #endif
     if constexpr (SHARDS > 1) {
