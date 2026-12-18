@@ -11,8 +11,8 @@
 // assignment. Each tile takes two DST slots, the operands' copies, so a batch holds at most 4 tiles in a 16-bit DST
 // and 2 in a 32-bit DST. A ROW operand goes from its row tile straight into its DST slot with unary_bcast<ROW>, in
 // place of the copy. A held operand (COL, SCALAR) is expanded once per page change into its held ring, and a VALUE
-// operand is one ring entry; each is copied from entry 0 for every tile. In fp32 the reader expands a ROW, COL or
-// SCALAR operand in software (A_FILLED, B_FILLED), and this kernel copies it where it would expand it. The where branch
+// operand is one ring entry; each is copied from entry 0 for every tile. Float32 broadcasts unpack to a 32-bit DST;
+// the reader-fill fallback (A_FILLED, B_FILLED) copies an already expanded tile instead. The where branch
 // (WHERE_TST, WHERE_TTS) takes three DST slots per tile, so its batch holds at most 2 tiles in a 16-bit DST. The native
 // gate decides which ops run here.
 
@@ -141,7 +141,9 @@ FORCE_INLINE void process_sfpu_tiles(
     tile_regs_acquire();
     // Startup and preprocessing preserve the physical-LHS SrcA format. An activation chain on a ROW operand ran on its
     // row tiles, and the broadcast copies their row 0, so the bits are those of the activation after the broadcast. A
-    // filled ROW operand is a whole tile already, and is copied.
+    // filled ROW operand is a whole tile already, and is copied. On a 32-bit DST n <= 2, so the other operand can
+    // contribute at most two SrcA-path tiles. Its datacopy uses SrcA (with a SrcB format retag), not the SrcB tile
+    // path forbidden after a from-Dest broadcast in the same section (#63990).
 #if A_ROW && !A_FILLED
     unary_bcast_init<BroadcastType::ROW>(dfb_post_lhs_id);
     for (uint32_t i = 0; i < n; ++i) {

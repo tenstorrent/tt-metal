@@ -223,9 +223,8 @@ Single-operand subtile broadcast (`SCALAR_A/B`, `ROW_A/B`, `COL_A/B`) **and** bo
 factory runs them only with `TTNN_QSR_NATIVE=0`.
 
 - **Mechanism (native factory):** a ROW operand is expanded per tile; a COL or SCALAR operand is expanded once into
-  a held ring. In a mix, the ROW operand is expanded per tile and the COL operand is held. In bf16 and MX the
-  compute expands the operand with `unary_bcast`. In fp32 the reader expands it in software inside
-  `scoped_write_lock`, and the compute copies it.
+  a held ring. In a mix, the ROW operand is expanded per tile and the COL operand is held. In bf16, MX and fp32 the
+  compute expands the operand with `unary_bcast`; Float32 unpacks to a 32-bit Dest (#63990, #69203).
 
 - **Mechanism (single-operand):** `unary_bcast<BroadcastType::{ROW,COL,SCALAR}>` all lower to the MOVB2D
   srcB→dest datacopy, differentiated only by broadcast constants (`dst_lo`/`bcast0`/`srcb_col_inc`); there
@@ -262,9 +261,8 @@ factory runs them only with `TTNN_QSR_NATIVE=0`.
   - Tensor-scalar (`add(t, 5.0)`) is a separate, now-supported path (§7) — a scalar operand is always
     `SubtileBroadcastType::NONE`, so it never engages subtile broadcast and has no interaction with this
     section.
-  - fp32 subtile broadcast runs native: the reader expands the operand in software. Since PR #63990 the LLK
-    `unary_bcast` takes a 32-bit operand that unpacks to Dest; tt-metal#69203 (open) tracks the switch. int32 is
-    not admitted.
+  - fp32 subtile broadcast runs native through `unary_bcast` from a 32-bit Dest (#63990, #69203). The
+    reader-fill helpers remain available but are not selected. int32 is not admitted.
   - On the Metal 2.0 factory, natively-borrowed all-sharded subtile broadcast is **unreachable** (the native
     factory borrows each operand where it sits): `is_native_L1_sharding`
     requires the broadcast operand to be *unsharded*, so `all_borrowed` can't hold for a broadcast pair

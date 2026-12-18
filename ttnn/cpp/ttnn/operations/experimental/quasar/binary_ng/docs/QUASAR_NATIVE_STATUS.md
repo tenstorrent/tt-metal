@@ -22,6 +22,22 @@ and the emulator.**
 
 # ► Week of 2026-12-14 — one bfloat16 and one MX operand take an activation
 
+## Float32 broadcast through `unary_bcast` (#69203) — validation pending
+
+- The native factory no longer selects reader fill for Float32 ROW, COL or SCALAR operands. ROW broadcasts
+  directly into its SFPU Dest slot; COL and SCALAR expand once per page change into their held ring. VALUE
+  operands still use the reader fill. The `A_FILLED` / `B_FILLED` route and fill helpers remain available.
+- Float32 uses unpack-to-Dest on a 32-bit Dest. The SFPU batch holds at most two tiles; beside a bfloat16
+  operand this contributes at most two SrcA-path tiles. The SrcB format retag in that operand's datacopy
+  is not a SrcB tile transfer, so the code does not introduce the SrcB tile path forbidden after a
+  from-Dest broadcast by #63990. This is a static review, not a simulator result.
+- `TensixComputeUnaryBroadcastQuasarDfbToDest` excludes Int8 and UInt8, whose SrcB route hangs under
+  unpack-to-Dest (#69202). Float32, Int32 and Float16_b still cover ROW, COL and SCALAR at one tile
+  SyncHalf and four tiles SyncHalf / SyncFull.
+- Required before merge: run the LLK test and the native float32 and mixed-dtype broadcast oracle tests
+  on ttsim, first verifying that a planted broadcast defect makes the oracle tests fail. No new
+  simulator, emulator, silicon or performance results are claimed here.
+
 ## 1. TL;DR
 
 - **A bfloat16 + MX pair takes an activation** (tt-metal#69692). The native gate admitted one bfloat16 and one MX
