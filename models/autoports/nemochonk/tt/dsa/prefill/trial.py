@@ -22,6 +22,7 @@ def main():
         "hybrid_native",
         "own_queries",
         "canonical",
+        "ordered_bits",
         "paired",
         "burst",
         "lookahead",

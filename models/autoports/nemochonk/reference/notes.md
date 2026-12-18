@@ -91,3 +91,18 @@ After writing these perturbed updates into fp32 residuals, the contribution was 
 ## 1M timing update at 06:31 UTC
 
 Through the second sparse mixer and its MoE, elapsed time was 17871 s on eight threads. The sparse mixer pairs took 6011 and 7952 s. Remaining work is six sparse mixer pairs plus eighteen GDP+MoE, six GDP-only and two GDP+dense pairs. Applying the measured averages with 67 s per checkpoint gives approximately 18 h remaining, or 00:30 UTC on Dec 19 with an uncertainty of ~3 h due to other CPU work.
+
+## TF32 source sensitivity, 07:03–07:06 UTC
+
+Ran gdp_sources.py on two CPU threads for layers 0, 32, 34 and 70 with the same BF16 inputs and BF16 projections for every comparison. This estimates a subset of the numerical effects in the eight-token recurrence. The baseline is the sequential FP32 recurrence after those projections. PyTorch implements the nonlinear functions, and this simulation excludes final BF16 packing, mixed-precision matmul accumulation details and downstream projections. It models 19-bit source truncation as in models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_rows_reference.py. Elapsed ~0.05 h including the probe implementation.
+
+| 19-bit source model | Gated output relative RMS | State relative RMS |
+|---|---:|---:|
+| No truncation, affine vs sequential FP32 | .0000004 | .0000008 |
+| Truncate all modeled sites | .0018132 | .0014982 |
+| Round normalized QK and triangular solve to nearest | .0012018 | .0011246 |
+| Round activations and normalization to nearest | .0010295 | .0009650 |
+| Round both and the decayed inverse to nearest | .0007928 | .0007153 |
+| Round every modeled site to nearest | .0006348 | .0004703 |
+
+Values are the root mean square of four layer-relative L2 errors. The largest individual improvements to gated output when restoring one site to FP32 were Gram and its triangular solve (.001408), QK normalization (.001473) and the final gate multiplication (.001588). These are estimates to select device trials and do not establish a change in KL.

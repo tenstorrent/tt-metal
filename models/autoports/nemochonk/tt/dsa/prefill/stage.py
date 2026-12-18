@@ -38,6 +38,7 @@ class DSA:
     own_queries = False
     compact = False
     canonical = False
+    ordered_bits = False
     paired = False
     burst = False
     lookahead = False
@@ -107,7 +108,8 @@ class DSA:
     def bind(self, projected, mixed, rows, metadata=None, row_offset=0):
         assert self.cache is not None
         hybrid = self.hybrid or self.hybrid_native
-        options = dict(canonical=self.canonical or self.hybrid)
+        canonical = self.canonical or self.hybrid
+        options = dict(canonical=canonical, ordered_bits=self.ordered_bits and canonical)
         context = self.cache[1].shape[-1] * self.cache[-1]
         sharing = self.sharing
         if sharing == "auto":

@@ -79,6 +79,10 @@ inline void merge_rows(uint32_t id, uint32_t first, uint32_t nr, uint32_t local)
         for (uint32_t k = 0; k < TOP; ++k) {
             words(result)[k] = words(ids)[words(result)[k]];
         }
+#ifdef ORDERED_BITS
+        // Both data movers own 128 KiB each until they release the IDs.
+        sort_row(result, scores, first + r);
+#endif
 #else
         select(scores, local + page * i, scratch, count, 0, hist, true, ids);
 #endif

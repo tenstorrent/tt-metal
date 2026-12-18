@@ -34,6 +34,7 @@ def bind(
     preload_scores=False,
     own_queries=False,
     canonical=False,
+    ordered_bits=False,
     paired=False,
     burst=False,
     lookahead=False,
@@ -243,9 +244,13 @@ def bind(
     if full_stripe:
         assert not (prune or compact)
         cache_options.append(("FULL_STRIPE", "1"))
+    if ordered_bits:
+        assert canonical
+        cache_options.append(("ORDERED_BITS", "1"))
     if canonical:
         # High digit counts use the score buffer after the temporary IDs.
-        assert table.shape[-1] * block_size <= (64 * 1024 - 2048) * 1024
+        scratch_words = (32 if ordered_bits and split_merge else 64) * 1024
+        assert table.shape[-1] * block_size <= (scratch_words - 2048) * 1024
         cache_options.append(("CANONICAL_ORDER", "1"))
     if prune or compact:
         cache_options.append(("PRUNE_INDEX", "1"))

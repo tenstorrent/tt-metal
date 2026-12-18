@@ -562,6 +562,7 @@ class ProjectionPair:
                 workers=up_workers,
                 down_workers=helper_outputs,
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
+                round_sources=bool(self.mode & 67108864),
                 lane=lane,
                 start=start,
                 metadata=metadata,

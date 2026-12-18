@@ -37,6 +37,7 @@ def run(
     ties,
     check_baseline,
     canonical,
+    ordered_bits,
     paired,
     burst,
     lookahead,
@@ -127,6 +128,7 @@ def run(
         prune=prune,
         compact=compact,
         own_queries=own_queries,
+        ordered_bits=ordered_bits,
         paired=paired,
         burst=burst,
         lookahead=lookahead,
@@ -323,6 +325,7 @@ def main():
     parser.add_argument("--preload-scores", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
+    parser.add_argument("--ordered-bits", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
@@ -364,6 +367,7 @@ def main():
                 a.ties,
                 a.check_baseline,
                 a.canonical,
+                a.ordered_bits,
                 a.paired,
                 a.burst,
                 a.lookahead,

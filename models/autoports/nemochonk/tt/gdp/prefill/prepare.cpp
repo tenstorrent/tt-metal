@@ -22,6 +22,7 @@ ALWI void conv() {
         add_binary_tile(0, 2, 0);
         silu_tile_init();
         silu_tile(0);
+        round_source(0);
         emit(activations, 1);
     }
     cb_push_back(activations, 8);
@@ -37,6 +38,7 @@ ALWI void decay() {
     copy_tile(control, 0, 0);
     sigmoid_tile_init<false>();
     sigmoid_tile<VectorMode::RC, false>(0);
+    round_source(0);
     emit(beta, 1);
     cb_push_back(beta, 1);
 
@@ -95,6 +97,9 @@ ALWI void normalize() {
     for (uint32_t i = 0; i < 4; ++i) {
         mul_tiles_bcast_cols(vectors, stat, i, 0, i);
     }
+    for (uint32_t i = 0; i < 4; ++i) {
+        round_source(i);
+    }
     emit(unit, 4);
     cb_push_back(unit, 4);
     cb_pop_front(stat, 1);
@@ -119,6 +124,7 @@ ALWI void solve() {
     copy_tile(beta, 0, 3);
     mul_binary_tile_init();
     mul_binary_tile(2, 3, 2);
+    round_source(0);
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(power);
@@ -148,6 +154,7 @@ ALWI void solve() {
         reconfig_data_format<SrcOrder::Reverse>(coeff, inverse);
         matmul_init(coeff, inverse);
         matmul_tiles(coeff, inverse, 0, 0, 0);
+        round_source(0);
         emit(secondary, 1);
         cb_push_back(secondary, 1);
         cb_pop_front(coeff, 1);
@@ -161,6 +168,7 @@ ALWI void solve() {
         reconfig_data_format<SrcOrder::Reverse>(inverse, secondary);
         matmul_init(inverse, secondary);
         matmul_tiles(inverse, secondary, 0, 0, 0);
+        round_source(0);
         emit(inverse, 1);
         cb_pop_front(secondary, 1);
         cb_pop_front(inverse, 1);
@@ -220,6 +228,7 @@ ALWI void pack_affine() {
     copy_tile(decays, 0, 1);
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
+    round_source(0);
     emit(coeff, 1);
     cb_push_back(coeff, 1);
     cb_pop_front(inverse, 1);

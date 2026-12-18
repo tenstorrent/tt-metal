@@ -514,7 +514,7 @@ void kernel_main() {
                     release_winners(id);
 #endif
                 }
-#ifdef CANONICAL_ORDER
+#if defined(CANONICAL_ORDER) && !(defined(ORDERED_BITS) && defined(SPLIT_MERGE))
                 chronological(id, start + mine, owned, local);
 #endif
             }

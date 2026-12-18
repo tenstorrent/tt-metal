@@ -66,15 +66,51 @@ inline void digit_pass(uint32_t src, uint32_t dst, uint32_t histogram, uint32_t 
     }
 }
 
+inline void sort_row(uint32_t ids, uint32_t scratch, uint32_t last) {
+#ifdef ORDERED_BITS
+    if (last < 131072) {
+        // A winner appears once. Mark its bit, then enumerate set bits
+        // from low to high without sorting or changing the winner set.
+        auto chosen = words(ids);
+        auto bits = words(scratch);
+        const uint32_t n = last / 32 + 1;
+        clear(scratch, n);
+        uint32_t repeated = 0;
+        for (uint32_t k = 0; k < TOP; ++k) {
+            const auto index = chosen[k];
+            const auto present = bits[index / 32];
+            const auto bit = 1u << (index % 32);
+            repeated |= present & bit;
+            bits[index / 32] = present | bit;
+        }
+        // Multiplying an isolated bit by a de Bruijn constant gives
+        // a distinct five-bit address for each of its 32 positions.
+        constexpr uint8_t offset[32] = {0,  1,  28, 2,  29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4,  8,
+                                        31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6,  11, 5,  10, 9};
+        if (!repeated) {
+            uint32_t output = 0;
+            for (uint32_t j = 0; j < n; ++j) {
+                for (auto mask = bits[j]; mask; mask &= mask - 1) {
+                    const uint32_t slot = ((mask & -mask) * 0x077cb531u) >> 27;
+                    chosen[output++] = 32 * j + offset[slot];
+                }
+            }
+            return;
+        }
+    }
+#endif
+    const auto hist = scratch + TOP * 4;
+    digit_pass<false>(ids, scratch, hist, last);
+    digit_pass<true>(scratch, ids, hist, last);
+}
+
 inline void chronological(uint32_t id, uint32_t first, uint32_t owned, uint32_t local) {
     const auto scratch = get_write_ptr(CUTOFF);
-    const auto hist = scratch + TOP * 4;
     for (uint32_t i = 0; i < LOCAL_ROWS; ++i) {
         const auto r = (id % SHARDS) * LOCAL_ROWS + i;
         if (r < owned && first + r >= TOP) {
             const auto ids = local + i * TOP * 4;
-            digit_pass<false>(ids, scratch, hist, first + r);
-            digit_pass<true>(scratch, ids, hist, first + r);
+            sort_row(ids, scratch, first + r);
         }
     }
 }

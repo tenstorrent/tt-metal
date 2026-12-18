@@ -1,4 +1,4 @@
-Current item: Quantify weight and compute stalls in the paired expert trial | Started 2026-12-18T07:07:49Z | Next: Choose the best bounded improvement and revalidate long responses | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Repair million-context accuracy and isolate the compression penalty | Started 2026-12-18T07:08:32Z | Next: Compare nearest rounding, ordered lookup, and KV layouts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -720,3 +720,5 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 SWE build support, 0.15 h budget plus unattended local builds. 41/100 instances qualified so far. Add a separate local image tag to isolate task-specific dependency solver fixes. Require pinned dataset revision, base commit, exact scripts, image ancestry, build and import evidence. Preserve stock runs and grading. Qualified image details in [eval notes](eval/notes.md).
 
 07:08 UTC. Estimate 0.07 h to bound the paired kernel's 6969 µs problem. With 288 bursts per core, 24.2 µs/burst vs 9.8 µs ideal. Isolate weight reads, activations, transfers and individual matrix chains by job-specific timing variants without changing the complete program.
+
+07:08 UTC. **Open accuracy defect.** Compact KV with the million-context page table on 60c32a41f3 1797577595 gives short 0.002787/0.004817/98.76%, after 128 prefilled 0.001188/0.003410/98.87%, long 0.003207/0.008323/99.17% and agent 0.002284/0.009916/99.02%. The mean exceeds 0.003 at 32K. The first 128 long positions reach 0.007429/0.03936. 32K normal configuration still at 0.001832. Separate cache and merge-order effects. Test rounding QK and affine coefficients before FPU (~0.20 h, .001813→.000793 predicted relative gated error), and probe bitset ordering for long contexts. Keep original bounds.
