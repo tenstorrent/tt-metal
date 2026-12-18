@@ -1,4 +1,4 @@
-Current item: send normalized controller pairs directly in matmul tile order | started 2026-12-18 17:50:34 UTC | next: inspect hybrid long-prompt results | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: attribute prompt traffic and eval sampling from measured counters | started 2026-12-18 17:52:59 UTC | next: run 32K replay and integrate live hybrid serving | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -564,3 +564,40 @@ Both SWE-short tasks specify a 3000 s agent timeout, Internet enabled and a Dock
 ### Direct controller input tiles
 
 Estimate 0.08 h. On visit 18, 0eac198c05 spent 22.23 μs of the 16-row QKV critical path after distributing the pair of controller inputs and before the down projection completed. For B1 the same span takes ~5 μs. It includes converting 36 tiles with two 16-element vector copies per row per tile. Pack both normalized inputs directly into the upper and lower faces of three scratch tiles per stripe. Route the corresponding face rows to the eight down workers. Save the repeated conversion and reduce the B16 sender from 64 messages to 12 at unchanged payload. With 24 controlled visits and two such phases, a 15 μs saving is 0.72 ms B16. At 2048 rows the controlled layers execute 96 + 32 sequential half-groups each, projecting 46 ms saved. At B1 the increased message count can offset the saved conversion. Test separately for all shapes.
+
+### Measured prompt traffic and eval counters
+
+At e3d8a59a782 (0.021 h device) the second expert launch for route recording preserved the last-token logits on both prompts. Times from 5af85a4b8eb, same input and arithmetic. DRAM ms count useful distinct reads per stage, including states, measured expert unions and weights. The difference method can overcount overlapping work or drift between replays. In particular −0.952 ms is residual noise below 0.06% of total time. TP gaps include the two interchip transfers, writes and FP32 convolution. The no-convolution transport probe at cb4872ea63f cost 3.32 and 49.59 ms per 48 exchanges for the two lengths.
+
+128 tokens. 4403 distinct visit-expert pairs, 91.73 per visit, range 53–123. 4834 expert blocks of at most 32 tokens. Replay less the sum of stage deltas 0.468 ms.
+
+| Stage | Measured ms | FPU ms | Read ms | Excess over larger ms |
+|---|---:|---:|---:|---:|
+| front_qkv | 37.205 | 0.472 | 1.579 | 35.626 |
+| attention | 16.339 | 0.016 | 0.111 | 16.228 |
+| project | 2.066 | 0.143 | 0.350 | 1.716 |
+| attn_tp_conv | 4.802 | 0.000 | 0.206 | 4.596 |
+| mlp_mix | 13.698 | 0.024 | 0.555 | 13.143 |
+| experts | 90.133 | 1.311 | 34.348 | 55.785 |
+| mlp_tp_conv | 4.870 | 0.000 | 0.225 | 4.645 |
+
+2048 tokens. 5834 distinct visit-expert pairs, 121.54 per visit, range 81–128. 27613 expert blocks of at most 32 tokens. Replay less the sum of stage deltas -0.952 ms.
+
+| Stage | Measured ms | FPU ms | Read ms | Excess over larger ms |
+|---|---:|---:|---:|---:|
+| front_qkv | 541.824 | 7.556 | 8.767 | 533.057 |
+| attention | 258.810 | 1.738 | 1.724 | 257.072 |
+| project | 24.895 | 2.288 | 0.627 | 22.607 |
+| attn_tp_conv | 74.638 | 0.000 | 3.247 | 71.391 |
+| mlp_mix | 200.159 | 0.381 | 8.020 | 192.139 |
+| experts | 505.896 | 20.972 | 46.305 | 459.591 |
+| mlp_tp_conv | 75.435 | 0.000 | 3.542 | 71.893 |
+
+
+The short trial expert read time of 34.35 ms is well below the 47.89 ms all-expert scenario. The larger prompt pays for 27,613 expert blocks despite only 5,834 distinct visit-expert pairs. The activation phases and repeated weight reads dominate.
+
+b245b224947 validated 1/2/4/8/16-row sampling with matching compiler settings on every processor. Full sampler μs 71.45, 76.58, 120.24, 252.14, 536.04. Filtered μs 4705.93, 4776.21, 4974.50, 4092.32, 5208.01. Device 0.007 h.
+
+Eval accounting estimate 0.05 h. Snapshot all four worker counters at the same boundaries as the server metrics, excluding the preliminary streaming check. Retain both counts and fractions for per-step host sampling. Preserve Dockerfile image references even when task.toml delegates the build.
+
+All five eval offline tests passed, including a nonzero-offset worker counter case and detection of counter resets.

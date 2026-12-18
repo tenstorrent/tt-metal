@@ -19,6 +19,24 @@ from run import HERE, gpqa_question
 
 
 class CaptureIDs(unittest.TestCase):
+    def test_step_accounting(self):
+        from report import worker_counts
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertIsNone(worker_counts(root))
+            for edge, n in (("before", 1), ("after", 2)):
+                write_json(
+                    root / f"sampling-{edge}.json", dict(host=2 * n, full=3 * n, filtered=5 * n, prefill_tokens=n * 860)
+                )
+            counts = worker_counts(root)
+            self.assertEqual(counts["decode_steps"], 10)
+            self.assertEqual(counts["host_step_fraction"], 0.2)
+            self.assertEqual(counts["prefill_tokens"], 860)
+            write_json(root / "sampling-after.json", dict(host=0, full=6, filtered=10, prefill_tokens=1720))
+            with self.assertRaises(ValueError):
+                worker_counts(root)
+
     def test_reply(self):
         old = Reply().as_dict()
         self.assertNotIn("token_ids", old)

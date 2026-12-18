@@ -152,6 +152,18 @@ def metric_values(text):
     return metrics
 
 
+def worker_counts(root):
+    paths = [root / f"sampling-{edge}.json" for edge in ("before", "after")]
+    if not all(p.is_file() for p in paths):
+        return None
+    before, after = map(read_json, paths)
+    delta = {k: after[k] - before[k] for k in ("host", "full", "filtered", "prefill_tokens")}
+    if min(delta.values()) < 0:
+        raise ValueError("Counter reset within one evaluation")
+    total = delta["host"] + delta["full"] + delta["filtered"]
+    return dict(delta, decode_steps=total, host_step_fraction=delta["host"] / total if total else None)
+
+
 def server_accounting(root, rows, elapsed_s):
     start_path = root / "metrics-before.txt"
     end_path = root / "metrics-after.txt"
@@ -176,6 +188,7 @@ def server_accounting(root, rows, elapsed_s):
     time_to_first = [row["first_token_s"] for row in rows if row["first_token_s"] is not None]
     return {
         "requests": len(rows),
+        "sampling": worker_counts(root),
         "requests_with_usage": len(usage_rows),
         "usage_coverage": len(usage_rows) / len(rows) if rows else None,
         "completion_tokens": total_out,

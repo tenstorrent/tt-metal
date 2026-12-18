@@ -10,6 +10,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from datetime import datetime, timezone
@@ -49,6 +50,7 @@ def parse_args():
     parser.add_argument("--output", type=Path, help="New directory for one attempt.")
     parser.add_argument("--dataset-path", type=Path, help="Authorized GPQA CSV or pinned local Harbor task directory.")
     parser.add_argument("--upstream", default="http://127.0.0.1:8000/v1")
+    parser.add_argument("--sampling-counts", type=Path, help="Sampling counter mmap for this dedicated engine.")
     parser.add_argument("--model", default="thinkingmachines/Inkling-2-Mini")
     parser.add_argument("--server-config", type=Path, help="JSON launch manifest with no credentials.")
     parser.add_argument("--context-window", type=int, default=131072, help="Actual served context, used by Pi.")
@@ -274,6 +276,15 @@ def gpqa_run(args, plan, tasks, address, token):
 
 
 def capture_metrics(args, timing):
+    if args.sampling_counts is not None:
+        if not args.sampling_counts.is_file():
+            raise FileNotFoundError(args.sampling_counts)
+        sys.path.insert(0, str(HERE.parent))
+        try:
+            from serving.counters import read_counts
+        finally:
+            sys.path.pop(0)
+        write_json(args.output / f"sampling-{timing}.json", read_counts(args.sampling_counts))
     key = os.environ.get("OPENAI_API_KEY")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     url = args.upstream.rstrip("/").removesuffix("/v1") + "/metrics"
@@ -298,7 +309,12 @@ def dataset_images(root, tasks):
             config_path = root / task["id"] / "task.toml"
             config = tomllib.loads(config_path.read_text())
             environment = config.get("environment", {})
+            dockerfile = config_path.parent / "environment" / "Dockerfile"
+            base_images = []
+            if dockerfile.is_file():
+                base_images = re.findall(r"(?im)^FROM\s+(?:--platform=\S+\s+)?(\S+)", dockerfile.read_text())
             images[task["id"]] = {
+                "base_images": base_images,
                 "task_toml_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest(),
                 "docker_image": environment.get("docker_image"),
                 "task_agent_timeout_s": config.get("agent", {}).get("timeout_sec"),
@@ -397,7 +413,17 @@ def harbor_run(args, plan, tasks, address, token):
     groups = [[task] for task in tasks] if args.suite == "swe-short" else [tasks]
     env = {
         key: os.environ[key]
-        for key in ("HOME", "PATH", "LANG", "LC_ALL", "USER", "TERM", "XDG_RUNTIME_DIR")
+        for key in (
+            "HOME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "USER",
+            "TERM",
+            "XDG_RUNTIME_DIR",
+            "DOCKER_CONFIG",
+            "UV_CACHE_DIR",
+        )
         if key in os.environ
     }
     env["INKLING_EVAL_PROXY_KEY"] = token
