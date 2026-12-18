@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Grouped prefill MoE. One 9x8 generic_op per TP rank, producing FP32 partials."""
+
+import ttnn
+
+from ...fabric import fp32_compute_config
+from ...layer import buffer, kernel, workers
+from ..program import FP32_COPIES
+
+
+def program(x, weights, out, rows):
+    """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
+    blocks = (rows + 31) // 32
+    if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
+        raise ValueError((rows, x.shape, out.shape))
+    if x.dtype != ttnn.bfloat16 or x.layout != ttnn.ROW_MAJOR_LAYOUT:
+        raise ValueError("Expected row-major BF16 input")
+    if out.dtype != ttnn.float32 or out.layout != ttnn.TILE_LAYOUT:
+        raise ValueError("Expected tiled FP32 rank output")
+    coords, cores = workers(72)
+    compute = fp32_compute_config(
+        math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
+    )
+    compute.enable_trisc2_rvv = True
+    addresses = [w.buffer_address() for w in weights]
+    return ttnn.ProgramDescriptor(
+        kernels=[
+            kernel(
+                "../moe/prefill/reader.cpp",
+                cores,
+                weights,
+                ttnn.ReaderConfigDescriptor(),
+                [(c, [*addresses, i, rows]) for i, c in enumerate(coords)],
+            ),
+            kernel(
+                "../moe/prefill/writer.cpp",
+                cores,
+                [x, out],
+                ttnn.WriterConfigDescriptor(),
+                [(c, [x.buffer_address(), out.buffer_address(), i, rows]) for i, c in enumerate(coords)],
+            ),
+            kernel("../moe/prefill/compute.cpp", cores, [], compute, [(c, [i, rows]) for i, c in enumerate(coords)]),
+        ],
+        cbs=[
+            buffer(cores, 0, ttnn.bfloat16, 72),
+            buffer(cores, 1, ttnn.bfloat16, 16),
+            buffer(cores, 6, ttnn.bfloat16, 72),  # persistent 32-token row-major X stripe
+            buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
+            buffer(cores, 16, ttnn.float32, blocks),
+            buffer(cores, 42, ttnn.float32, 1),
+            buffer(cores, 43, ttnn.float32, 1),
+            buffer(cores, 44, ttnn.float32, 8),
+            buffer(cores, 45, ttnn.float32, 1),
+            buffer(cores, 46, ttnn.bfloat16, 2),
+            buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
+            buffer(cores, 48, ttnn.bfloat16, 18),
+            buffer(cores, 49, ttnn.float32, 8),
+            buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
+        ],
+        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (6, 7)],
+    )
+
+
+def launch(x, weights, out, rows):
+    desc = program(x, weights, out, rows)
+    ttnn.generic_op([x, *weights, out], desc)
+    return out

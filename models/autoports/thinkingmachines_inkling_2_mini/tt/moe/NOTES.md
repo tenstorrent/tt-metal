@@ -10,4 +10,22 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 |---|---|---:|---:|---|
 | 15:34 | Design, packing and first fused stage | 0.5 | 0.11 | CPU simulation on 32 positions at visits 0, 5, 18, 23, 47 agreed on all top-eight sets. TP sums vs FP32 had 0.00201–0.00320 relative error and 0.99984–1.00046 gain. Across all 48 visits BF16 input rounding alone changed the selected set in 10 of 1536 rows. |
 | 15:41 | Device diagnostic | 0.4 | 0.17 | 6e45bf1792 and e30da49c7d detected the coordinate gap between columns 7 and 10. All ranks report identical NoC0 and NoC1 maps. Split at the gap in a2761c89d43. B1 took 194.30 µs traced including I/O, 134.19 µs within the median worker and 39.15 µs gathering 32 rows. First row changed by up to 0.00807 at B16. |
-| 15:51 | FP32 copy and partial gather | 0.15 | active | Remove rounding through SrcA on each group boundary. Read only the two first face rows at B1 and the first two faces at B16. |
+| 15:51 | FP32 copy and partial gather | 0.15 | 0.04 | 8f3296e606b removed rounding through SrcA on each group boundary. Reading the two first face rows at B1 reduced activation gathering from 39.15 µs to 4.19 µs. On visit 0 the median B1 worker took 97.66 µs including routing. |
+| 15:53 | Larger prefill | 0.7 | active | Group tokens by expert to read each set of weights once for as many as 32 assigned tokens. |
+
+### Device results on 8f3296e606b
+
+A frozen 1×4 diagnostic ran all 72 workers and traced each of visits 0, 5, 18, 23 and 47 on micro_fp32. The diagnostic includes reading a redundant 10.62 MB of input per chip, the output and timing writes, and dispatch. Each row matched all selected expert IDs from BF16-input CPU routing. Maximum route weight difference was 0.000522. Each batch shared a prefix with the next. All shared TP sums matched bit for bit.
+
+| Rows | Median trace µs | Max relative error vs FP32 | Gain range | Max per-rank relative error vs packed CPU |
+|---|---:|---:|---|---:|
+| 1 | 149.41 | 0.00359 | 0.99988–1.00318 | 0.00210 |
+| 3 | 357.74 | 0.00356 | 1.00015–1.00247 | 0.00190 |
+| 16 | 646.77 | 0.00336 | 1.00038–1.00118 | 0.00202 |
+| 32 | 1000.12 | 0.00330 | 1.00035–1.00081 | 0.00192 |
+
+### Prefill design
+
+The first 128 positions from the 579-position short golden touch 91.21 distinct experts on average across 48 visits. Grouping assignments by expert takes 100.27 nonempty 32-row blocks, compared with 234 for four independent 32-row unions on a typical early visit. The useful weight floor is 0.71 ms per visit. Loading once per 32-row assignment block gives 0.78 ms before final-group padding. At 512 positions the same figures are 117.67 experts and 195.21 blocks or 0.92 and 1.52 ms. Scaling the observed assignment counts to 2048 suggests roughly 570 blocks and 4.43 ms. This last estimate assumes repeated input.
+
+Plan one program with row-major X striped across workers. Route 32 tokens per worker, collect sparse records and broadcast the stable expert-major schedule. Group eight expert blocks per wave. Reuse the nine-channel-tile split for SiTU, gather all activation tiles and run eight 9-tile down projections on each output stripe. Scatter-add each projection's rows to local FP32 output in stable expert order. The caller handles TP reduction.

@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "../compute.hpp"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/tilize.h"
+#include "layout.hpp"
+
+#ifdef TRISC_PACK
+#include <riscv_vector.h>
+#endif
+
+namespace ink::moe::prefill {
+template <uint32_t Input>
+inline void tilize_rows() {
+    DataflowBuffer raw(Input), x(0);
+    raw.wait_front(72);
+    x.reserve_back(72);
+    reconfig_data_format_srca(Input);
+    pack_reconfig_data_format(0);
+    tilize_init(Input, 72, 0);
+    tilize_block(Input, 72, 0);
+    tilize_uninit(Input, 0);
+    x.push_back(72);
+    raw.pop_front(72);
+    x.wait_front(72);
+}
+
+#ifdef TRISC_PACK
+inline void scatter_add(const volatile Plan* plan, const float* partial, float* output, uint32_t wave) {
+    // A slot holds a 32x32 tile for one expert. Token order is compact
+    // within each slot, but the dense output uses original token positions.
+    for (uint32_t slot = 0; slot < 8; ++slot) {
+        const uint32_t block = wave * 8 + slot;
+        const uint32_t length = plan->length[block];
+        for (uint32_t i = 0; i < length; ++i) {
+            const uint32_t pos = plan->items[block][i].token;
+            const float* src = partial + slot * 1024 + (i / 16) * 512 + (i % 16) * 16;
+            float* dst = output + (pos / 16) * 512 + (pos % 16) * 16;
+            for (uint32_t face = 0; face < 2; ++face) {
+                auto x = __riscv_vle32_v_f32m4(src + face * 256, 16);
+                auto y = __riscv_vle32_v_f32m4(dst + face * 256, 16);
+                __riscv_vse32_v_f32m4(dst + face * 256, __riscv_vfadd_vv_f32m4(x, y, 16), 16);
+            }
+        }
+    }
+}
+#endif
+}  // namespace ink::moe::prefill
+
+void kernel_main() {
+    using namespace ink::moe;
+    using namespace ink::moe::prefill;
+    const uint32_t worker = get_arg_val<uint32_t>(0);
+    const uint32_t rows = get_arg_val<uint32_t>(1);
+    DataflowBuffer x(0), meta(50), activation(47), weights(48), partial(49), result(16);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+    if (worker * 32 < rows) {
+        tilize_rows<6>();
+        for (uint32_t col = 0; col < 4; ++col) {
+            reconfig_data_format<SrcOrder::Reverse>(0, 1);
+            matmul_block_init(0, 1);
+            tile_regs_acquire();
+            project_into<0, 1, 8>(0);
+            sigmoid_tile_init();
+            sigmoid_tile(0);
+            load_scalar_tile<43>(1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 1);
+            store_tiles<44, 2>();
+        }
+        x.pop_front(72);
+    }
+    meta.wait_front(plan_pages);
+    const uint32_t waves = meta.read_tile_value<uint32_t>(0, 0);
+    [[maybe_unused]] const uint32_t plan_addr = meta.get_tile_address(0);
+    const uint32_t tiles = (rows + 31) / 32;
+    result.reserve_back(tiles);
+    for (uint32_t wave = 0; wave < waves; ++wave) {
+        tilize_rows<7>();
+        reconfig_data_format<SrcOrder::Reverse>(0, 1);
+        matmul_block_init(0, 1);
+        tile_regs_acquire();
+        project_into<0, 1, 8>(0);
+        project_into<0, 1, 8>(1);
+        situ_glu_tile_init();
+        situ_glu_tile(0, 1, 0);
+        load_scalar_tile<45>(2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        store_tiles<46>();
+        x.pop_front(72);
+
+        activation.wait_front(72);
+        reconfig_data_format<SrcOrder::Reverse>(47, 48);
+        matmul_block_init(47, 48);
+        for (uint32_t slot = 0; slot < 8; ++slot) {
+            tile_regs_acquire();
+            weights.wait_front(9);
+            for (uint32_t j = 0; j < 9; ++j) {
+                matmul_block(47, 48, slot * 9 + j, j, 0, 0, 1, 1, 1);
+            }
+            weights.pop_front(9);
+            store_tiles<49>();
+        }
+        activation.pop_front(72);
+        // UNPACK waits for all eight packs to retire before sending the
+        // address to PACK. Only PACK reuses this memory on the next wave.
+        partial.wait_front(8);
+        [[maybe_unused]] const uint32_t src = partial.get_tile_address(0);
+#ifdef TRISC_PACK
+        scatter_add(
+            reinterpret_cast<const volatile Plan*>(plan_addr),
+            reinterpret_cast<const float*>(src),
+            reinterpret_cast<float*>(result.get_write_ptr() << 4),
+            wave);
+#endif
+        partial.pop_front(8);
+    }
+    meta.pop_front(plan_pages);
+    result.push_back(tiles);
+}
