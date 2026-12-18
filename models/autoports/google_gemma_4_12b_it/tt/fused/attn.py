@@ -74,7 +74,7 @@ def build_program(
     chunk=None,
     v_on_writer=True,
     rb=None,
-    th=8,
+    th=16,
 ):
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
@@ -83,8 +83,11 @@ def build_program(
     NQ = 8  # q heads per chip
     HPG = NQ // G
     S = splits or SPLITS[kind]
-    TH = th  # q-row tile height: 8 rows hold the chip's 8 q heads (a full 32-row tile does 4x the matmul work)
-    assert NQ <= TH <= 32
+    # q-row tile height: 16-row half tiles as the stock decode kernel (half the matmul/SFPU work of 32 rows). 8 rows
+    # would hold the chip's 8 q heads, but the stock helpers give inf/NaN on 8-row faces (measured); the writer's
+    # scaler/mask/output layouts assume 2 faces, so only 16 is supported.
+    TH = th
+    assert TH == 16, TH
     CK = chunk or CHUNK[kind]
     BT = k_cache.shape[2] // 32  # key tiles per cache block
     NKV = k_cache.shape[1]
