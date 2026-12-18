@@ -427,6 +427,8 @@ def build_program(
     P0, P1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
     N0, N1 = ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default
     FILE = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    if os.environ.get("GEMMA4_P4_FID"):  # timing probe only (e.g. LoFi: is the matmul math-bound?)
+        fidelity = getattr(ttnn.MathFidelity, os.environ["GEMMA4_P4_FID"])
     cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
 
     mesh_prog = ttnn.MeshProgramDescriptor()
