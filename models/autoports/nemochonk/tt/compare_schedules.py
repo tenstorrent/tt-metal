@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single", "ahead")
+MODES = ("keys", "batch", "single", "ahead", "networks")
 
 
 def plan(mode, batch, contexts):
@@ -20,6 +20,20 @@ def plan(mode, batch, contexts):
             ("rotate", {"*.key_network": 6}),
             ("project", {"*.key_network": 4, "*.projection_vc": 11}),
             ("pull", {"*.key_network": 4, "*.pull_exchange": True}),
+        ]
+    if mode == "networks":
+        if batch != 16 or not (4096 <= max(contexts) <= 73728):
+            raise ValueError("Network comparisons require B16 with a standard context")
+        return [
+            ("control", {}),
+            *(
+                (
+                    f"unpack{mask}_network{net}",
+                    {"E.batch_unpack": mask, "E.batch_networks": net, "*.histogram": 1, "*.batch_digits": 1},
+                )
+                for mask in (2, 3)
+                for net in (0, 14)
+            ),
         ]
     if mode == "batch":
         if batch != 16 or not (4096 <= max(contexts) <= 73728):

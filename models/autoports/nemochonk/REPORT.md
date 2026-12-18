@@ -1,4 +1,4 @@
-Current item: Overlap first expert weight reads with the preceding GDP reduction | Started 2026-12-18T22:23:31Z | Next: Measure B1 critical path with feedback | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Measure projection delivery into the GDP receive ring and verify exact output | Started 2026-12-18T22:31:24Z | Next: Probe remapped NoC in expert prefill | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -487,28 +487,28 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 22:16:11 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1227 completed attempts, including 130 nonzero exits. See entries [1–800](device_jobs.csv), 801–1227 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 22:31:24 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1236 completed attempts, including 131 nonzero exits. See entries [1–800](device_jobs.csv), 801–1236 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,884.3993 API-equivalent · 3,494,287,980 tokens
+$1,902.4940 API-equivalent · 3,525,948,378 tokens
 
-21.0736 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+21.3270 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3485170454 | 3454527321 | 0 | 6421187 | 3491591641 | 1883.8035 | 104.9042 |
+| gpt-6.3-astra | 3516769401 | 3485731918 | 0 | 6482638 | 3523252039 | 1901.8982 | 106.5441 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3487848013 | 3457131053 | 0 | 6439967 | 3494287980 | 1884.3993 | 21.0736 |
+| Total (elapsed) | 3519446960 | 3488335650 | 0 | 6501418 | 3525948378 | 1902.4940 | 21.3270 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1418395548 | 1406648477 | 0 | 2162109 | 1420557657 | 743.1203 | 21.0736 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 511810481 | 507193184 | 0 | 1028859 | 512839340 | 280.9700 | 20.5968 |
+| main | 1436695556 | 1424726633 | 0 | 2191184 | 1438886740 | 753.2894 | 21.3270 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 512267270 | 507649087 | 0 | 1028993 | 513296263 | 281.1648 | 21.0881 |
 | 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 740431463 | 733838134 | 0 | 1473913 | 741905376 | 405.2384 | 20.9810 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
 | 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 798274272 | 790927110 | 0 | 1720183 | 799994455 | 443.9555 | 20.8122 |
-| 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 16258690 | 15920416 | 0 | 36123 | 16294813 | 10.5193 | 0.4827 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 20.9581 |
-| Total (elapsed) | 3487848013 | 3457131053 | 0 | 6439967 | 3494287980 | 1884.3993 | 21.0736 |
+| 01a28b0f-3e0e-70d1-b1ad-7e9341c310dd | 29100840 | 28590954 | 0 | 68365 | 29169205 | 18.2501 | 1.0326 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 21.3033 |
+| Total (elapsed) | 3519446960 | 3488335650 | 0 | 6501418 | 3525948378 | 1902.4940 | 21.3270 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1105,8 +1105,13 @@ $1,884.3993 API-equivalent · 3,494,287,980 tokens
 | Validate long scan handoff with flowing keys across full chunks | 1464673 | 1456477 | 0 | 1567 | 1466240 | 0.7108 | 0.0137 |
 | Document the release profiles and ensure supervised service shutdown | 1365745 | 1355730 | 0 | 1477 | 1367222 | 0.6815 | 0.0116 |
 | Correct DRAM alignment in the T8192 expert gather | 1081967 | 1075996 | 0 | 2163 | 1084130 | 0.5647 | 0.0138 |
-| Supervise graceful server shutdown and publish profile commands | 1113198 | 1106728 | 0 | 3255 | 1116453 | 0.6247 | 0.0206 |
-| Total (elapsed) | 3487848013 | 3457131053 | 0 | 6439967 | 3494287980 | 1884.3993 | 21.0736 |
+| Supervise graceful server shutdown and publish profile commands | 7803932 | 7718276 | 0 | 11170 | 7815102 | 4.2194 | 0.0580 |
+| Balance expert groups by measured lane completion with local plans | 10576838 | 10455837 | 0 | 21106 | 10597944 | 5.9946 | 0.0848 |
+| Overlap first expert weight reads with the preceding GDP reduction | 6999670 | 6904191 | 0 | 19352 | 7019022 | 4.2996 | 0.0700 |
+| Compare four-lane T128 expert prefill against inherited HiFi4 | 712517 | 706613 | 0 | 1474 | 713991 | 0.3888 | 0.0075 |
+| Check B16 expert NoC assignments and compact routing using release weights | 6468182 | 6376372 | 0 | 11302 | 6479484 | 3.7371 | 0.0538 |
+| Measure projection delivery into the GDP receive ring and verify exact output | 151006 | 150036 | 0 | 302 | 151308 | 0.0799 | -0.0000 |
+| Total (elapsed) | 3519446960 | 3488335650 | 0 | 6501418 | 3525948378 | 1902.4940 | 21.3270 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -1357,3 +1362,11 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:26 UTC. Weight lookahead 0.056 h through 235 + 7 tests. Replaced the proposed local copy with a pinned first operand of 80 tiles per worker, moving 6.55 MB (12.80 µs at peak) into the GDP tail. Only a worker busy on GDP gets a relay. Each relay uses its own shard and targets the busy worker's distinct allocated shard. Program completion covers remote writes. The 44–62k delay cycles control contention only. The untimed replay executes all programs in order. No cross-layer storage survives the paired layer. Randomized tests covered 512 placements plus duplicate and capacity errors.
 
 22:26 UTC. 1797632610 row gather 3 regressed T4096 9.77 to 9.95 ms and 9.30 to 9.43, neutral at 10.58. Drop. 1797632502 GDP B16 replicas matched including inactive lanes. 1797632760 two T128 GDP layers 438 and 399 µs, output relative .0040 and .0024. 1797632774 short fourth rejected at argument parsing because the VC sweep requires 512+ rows, no execution.
+
+22:27 UTC. Estimate 0.02 h to fix T128 test setup. controls() added a HiFi4 baseline then repeated "inherit" in the VC mode list. Deduplicate the VC labels while keeping every trial and all checks including the minimum length for a VC sweep. Test all combinations of arithmetic, store and reuse controls. Actual 0.012 h.
+
+22:28 UTC. 1797632777 L5/27/61 mean µs B16 across network masks 0/1/2/3/5/6/7/8/9/14/15 were 503.43/503.89/508.91/522.48/534.52/506.15/600.24/517.34/509.40/489.71/610.22. Reversing all except latent in mask 14 saves 13.72 µs on that sample, projects 0.384 ms for 28 layers. Pair with both leading unpack options and the compact histogram. Estimate 0.03 h for harness and checks.
+
+22:31 UTC. Harness through CPU verification 0.016 h. All 235+7 tests pass with both matrices, VC controls retained and no device imports. 1797632796 69c42599d8, B16 sessions on 884736 slots with 4 protected W1 projections. Reuse matches cold exactly, including all five recorded turns. Agentic p95 .0118957, same defect as the eight-user case, retain full W1.
+
+22:31 UTC. 338e5208eaf direct TP prototype, 32 descriptor controls, 160 variants and eight C++ host simulations passed. See tt/gdp/notes.md. Separate instrumented and throughput runs to quantify interference.

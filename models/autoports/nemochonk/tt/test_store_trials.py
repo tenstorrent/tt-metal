@@ -19,6 +19,7 @@ class Controls(unittest.TestCase):
             self.assertEqual(cases[-len(requested) :], requested)
             self.assertEqual(args.expert_vc[0], "inherit")
             self.assertEqual(args.phases[0], 4)
+            self.assertEqual(args.expert_vc, list(dict.fromkeys(x[0] for x in cases)))
 
     def test_preserve_controls(self):
         for dual in (False, True):

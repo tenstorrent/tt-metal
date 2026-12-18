@@ -15,12 +15,21 @@ from . import compare_schedules as schedules
 
 class Compare(unittest.TestCase):
     def test_matrices(self):
-        for mode, n, c in [("keys", 1, 1048576), ("batch", 16, 32768), ("single", 1, 4096), ("ahead", 1, 32768)]:
+        for mode, n, c in [
+            ("keys", 1, 1048576),
+            ("batch", 16, 32768),
+            ("networks", 16, 32768),
+            ("single", 1, 4096),
+            ("ahead", 1, 32768),
+        ]:
             stages = [
                 SimpleNamespace(key_network=0, pull_exchange=None, projection_vc=0, histogram=0, batch_digits=0)
                 for _ in range(8)
             ]
-            experts = [SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None, ahead=None) for _ in range(28)]
+            experts = [
+                SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None, batch_networks=0, ahead=None)
+                for _ in range(28)
+            ]
             model = SimpleNamespace(
                 pattern="*" * 8 + "E" * 28, layers=[SimpleNamespace(stage=x) for x in stages] + experts
             )
