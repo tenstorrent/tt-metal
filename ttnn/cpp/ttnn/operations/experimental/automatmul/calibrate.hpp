@@ -25,6 +25,14 @@ struct CalibrateOptions {
     double warm_s = 2.0;      // seconds of full-grid load before the first point (a cold die reads fast, §1.8)
     bool verbose = false;     // log every point
     std::string kernel_dir;   // automatmul's kernels (clk_feed / clk_drain / clk_mm2d)
+    // CAL-1 (DESIGN §2.57 item 5): a role probe instead of the contour probe (nothing written or installed; the record's
+    // points are the role's): "" the contour probe; "dram_tile:<bytes>" / "dram_strip:<bytes>": that many DRAM bytes
+    // per K block (tile pages, banks rotating / one bank's contiguous pages); "noc_near:<bytes>" / "noc_far:<bytes>":
+    // L1-to-L1 reads from the core one row up (the data 1 hop) / down (~11 hops); "duty:<cycles>": each K block pushed
+    // no earlier than that many cycles after the previous one (the FPU starved); "sfpu_last" / "sfpu_all": the silu
+    // epilogue on the last / every K block; "in0:<fp32|bf8|bf4>": the activation CB in that format (bf16: the probe);
+    // "blk:<2|4|8|16>" (CAL2): the K block that wide, nb = 64 / ibw (the same K and tile pairs per pass; the probe: 8).
+    std::string role;
 };
 // the default precision list (_clockcal.PRECISIONS)
 const std::vector<std::pair<std::string, std::string>>& calibrate_precisions();

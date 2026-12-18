@@ -83,8 +83,10 @@ def test_nat7_sharded_no_route(device, M, inp, out):
 
 @pytest.mark.parametrize("plan", ["1D", "ROWS"])
 def test_nat7_forced_interleaved_plan_routed(device, plan):
-    """R8 (iv): the interleaved-only programs forced on sharded io run through the conversion route (recorded)"""
-    K, N, M = 2048, 2048, 512
+    """R8 (iv): the interleaved-only programs forced on sharded io run through the conversion route (recorded); ROWS
+    on its narrow-N shape (ROWS has no 2048-column config)"""
+    K, M = 2048, 512
+    N = 256 if plan == "ROWS" else 2048
     torch.manual_seed(0)
     w_t = torch.randn(K, N) / math.sqrt(K)
     w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2")
@@ -194,9 +196,9 @@ def test_nat7_tiny_tiles_2d(device, th, M, wdt, inp):
     wl = amm._raw_weight(w, None, False)
     io = wl.last_info["io"]
     assert not any("32x32" in s or s.startswith("route:") for s in io), io
-    assert wl.last_info["mode"] in ("2D", "1D") and wl.last_info["tile_h"] == th, wl.last_info
-    assert y.tile.tile_shape[0] == th, y.tile.tile_shape
     assert pcc(ttnn.to_torch(y).float(), a_t @ w_t) >= (0.998 if wdt == ttnn.bfloat8_b else 0.999)
+    assert wl.last_info["mode"] in ("2D", "1D") and wl.last_info.get("tile_h") == th, wl.last_info
+    assert y.tile.tile_shape[0] == th, y.tile.tile_shape
 
 
 @pytest.mark.parametrize("M", [32, 64, 128])

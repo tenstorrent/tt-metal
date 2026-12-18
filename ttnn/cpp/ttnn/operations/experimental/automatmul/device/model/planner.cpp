@@ -137,7 +137,9 @@ bool Planner::tiny2d_ok(uint32_t th) const {
     const bool fdt = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32; }(epi_.idt) &&
                      (epi_.odt == Dt::BF16 || epi_.odt == Dt::FP32);
     const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32));
-    return (th == 8 || th == 16) && fdt && wok && !hw::is_pair(epi_.act) && !epi_.tra && w_.batch == 1;
+    // (no bias: the tiny 1D / 2D programs do not fuse one, and a bias added after the call cannot run on th x 32
+    // output tiles (ttnn::add's binary_ng takes 32x32 tiles only, NAT6 R9b / R9d); TINY2, 2026-12-18)
+    return (th == 8 || th == 16) && fdt && wok && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.bias && w_.batch == 1;
 }
 
 // _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
@@ -179,6 +181,7 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shr = w_.l1_shr;
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+    kw.ochunk = epi_.ochunk;  // GCL4 (C8)
     return kw;
 }
 
@@ -234,6 +237,37 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
         const std::string dt = dtype_name(w_), fid = fid_name(w_.fidelity);
+        if (epi_.ochunk && w_.out_perm && !w_.il && !w_.trb) {
+            // GCL4 (C8): output chunks need natural output columns: an in-place interleaved weight read in natural
+            // order (R2D's natw: the il read, no output permutation)
+            cost2d::CandKw kn = kw;
+            kn.il = true;
+            kn.out_perm = 0;
+            auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
+                                   cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy},
+                                   budget, w_.tb, bound, hw::act_cycles(epi_.act, 0), 1, kn);
+            if (!rn) {
+                return std::nullopt;
+            }
+            PlanC q;
+            q.mode = "2D";
+            q.t_us = rn->first;
+            q.tile_h = th;  // (NAT7)
+            q.Mt = Mt;
+            q.blocks = rn->second.size();
+            q.P = 0;
+            for (auto& ch : rn->second) {
+                ch.cfg.natw = true;
+            }
+            q.chunks = rn->second;
+            for (size_t i = 0; i < q.chunks.size(); ++i) {
+                add_terms(q.terms, q.chunks[i].terms, q.chunks.size() == 1 ? "" : "chunk" + std::to_string(i) + ".");
+            }
+            return q;
+        }
+        if (w_.batch > 1 && epi_.ochunk) {
+            return std::nullopt;  // (GCL4 C8: one weight only)
+        }
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
             const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
                                                 {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
@@ -432,11 +466,13 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (th && *th != 8 && *th != 16 && *th != 32) {
         throw std::invalid_argument("unsupported activation tile height");
     }
-    // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M; 8-row tiles'
-    // plans need M <= 32)
-    const bool over_cap = th && ((*th == 8 && M > 32) || (*th == 16 && M > BANDS_MAX_M));
+    // (NAT-4: 16-row tiles in one band up to BANDS_MAX_M: tt-metal's 1D / 2D / reuse take them at any M. TINY
+    // (DESIGN.md 2.71): 8-row tiles in one band of up to 16 tile rows too (M <= 128), now that their spill and K split
+    // run on the 8-row tiles themselves; before, only M <= 32 without a spill. NAT7: above the caps the 1D / 2D programs
+    // on tiny tiles (tiny2d), no BANDS)
+    const bool over_cap = th && ((*th == 8 && M > TINY8_MAX_M) || (*th == 16 && M > BANDS_MAX_M));
     if (over_cap && !tiny2d) {
-        throw std::invalid_argument("tiny tiles above M = 32 (8-row) / 256 (16-row)");
+        throw std::invalid_argument("tiny tiles above M = 128 (8-row) / 256 (16-row)");
     }
     if (fs && *fs == "ROWS") {
         auto p = rows(M, in_l1, out_l1);
@@ -459,7 +495,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     std::smatch m;
     if (fs && std::regex_match(*fs, m, exact)) {
         auto p = bp_.estimate5(M, std::stoul(m[1]), th, std::stoul(m[2]), std::stoul(m[3]), in_l1, out_l1);
-        if (!p) {
+        if (!p || (th && p->th != *th)) {  // (TINY: the input's tile height, as the unforced walk below)
             throw std::invalid_argument("no such BANDS plan");
         }
         return {from_bands(*p), {from_bands(*p)}};
