@@ -457,3 +457,9 @@
   (T=4096 1.50 → 1.235 s; acc_prefill KL 0.0698 / top-1 0.933 vs default 0.0637 / 0.9385) and GDN prologue program
   (1.50 → 1.256 s; one g-input difference of 1.3e-4 being located). Both off until then. QSA compact block list
   (bit-identical) B=32 32K 1461 → 1194 µs/program; whole-model check pending.
+- 23:30 122880 blocked a second time, by DRAM: the prefill sparse-mask build keeps fp32 [chunk, context]
+  temporaries (1.34 GB each at chunk 2560, context bucket 131072) against ~5.7 GiB free after the 395K-token KV
+  pool → OOM in warm-up (and in real long chunks). Fix (row-sliced, compact-dtype mask, bit-identical) assigned to
+  prefill. Decode buckets 1, 2, 4, 8, 16, 32 implemented in the adapter (smallest bucket ≥ active requests; QSA's
+  per-user core split is fixed per program, so 1–2 users on the B=32 program run one core each: at 1 active B=1
+  11.7 ms, B=4 13.1, B=8 14.9, B=32 28.9 ms); validation at 65536 running.
