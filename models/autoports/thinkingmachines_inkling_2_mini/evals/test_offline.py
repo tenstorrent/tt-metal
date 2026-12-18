@@ -11,10 +11,33 @@ import unittest
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
-from reply_log import pin_request
+from reply_log import Reply, pin_request
 from report import generate, read_json, read_rows, score, write_json
 from run import HERE, gpqa_question
+
+
+class CaptureIDs(unittest.TestCase):
+    def test_reply(self):
+        old = Reply().as_dict()
+        self.assertNotIn("token_ids", old)
+        self.assertNotIn("prompt_token_ids", old)
+        with patch.dict("os.environ", {"INKLING_CAPTURE_IDS": "1"}):
+            payload = {"stream": True}
+            pin_request(payload, "mock", {}, 8)
+            self.assertTrue(payload["return_token_ids"])
+        streamed, full = Reply(), Reply()
+        streamed.accept({"prompt_token_ids": [4, 5], "choices": [{"delta": {"role": "assistant"}}]}, 0.1)
+        for token in (6, 7):
+            streamed.accept({"choices": [{"token_ids": [token]}]}, 0.2)
+        streamed.accept({"usage": {"completion_tokens": 2}}, 0.3)
+        full.accept({"prompt_token_ids": [4, 5], "choices": [{"token_ids": [6, 7]}]}, 0.2)
+        for reply in (streamed, full):
+            self.assertEqual(reply.as_dict()["prompt_token_ids"], [4, 5])
+            self.assertEqual(reply.as_dict()["token_ids"], [6, 7])
+        with self.assertRaises(ValueError):
+            streamed.accept({"prompt_token_ids": [4]}, 0.4)
 
 
 class MockChat(BaseHTTPRequestHandler):

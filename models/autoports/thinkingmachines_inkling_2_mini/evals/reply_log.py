@@ -3,6 +3,7 @@
 import contextlib
 import http.client
 import json
+import os
 import secrets
 import threading
 import time
@@ -22,6 +23,8 @@ def log_line(path, item):
 def pin_request(payload, model, sampling, cap):
     payload["model"] = model
     payload.update(sampling)
+    if os.environ.get("INKLING_CAPTURE_IDS") == "1":
+        payload["return_token_ids"] = True
     requested_cap = payload.pop("max_completion_tokens", None)
     if requested_cap is None:
         requested_cap = payload.get("max_tokens")
@@ -40,11 +43,19 @@ class Reply:
         self.content = []
         self.reasoning = []
         self.tool_calls = []
+        self.prompt_token_ids = None
+        self.token_ids = []
 
     def accept(self, item, elapsed):
         self.id = item.get("id") or self.id
         self.usage = item.get("usage") or self.usage
+        prompt_ids = item.get("prompt_token_ids")
+        if prompt_ids is not None:
+            if self.prompt_token_ids is not None and self.prompt_token_ids != prompt_ids:
+                raise ValueError("Conflicting prompt IDs in a single reply")
+            self.prompt_token_ids = prompt_ids
         for choice in item.get("choices", []):
+            self.token_ids.extend(choice.get("token_ids") or [])
             self.finish_reason = choice.get("finish_reason") or self.finish_reason
             message = choice.get("delta") or choice.get("message") or {}
             content = message.get("content")
@@ -69,6 +80,11 @@ class Reply:
             "content": "".join(self.content),
             "reasoning": "".join(self.reasoning),
             "tool_calls": self.tool_calls,
+            **(
+                {"prompt_token_ids": self.prompt_token_ids, "token_ids": self.token_ids}
+                if self.prompt_token_ids is not None or self.token_ids
+                else {}
+            ),
         }
 
 
