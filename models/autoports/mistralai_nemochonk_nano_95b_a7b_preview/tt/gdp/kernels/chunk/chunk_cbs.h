@@ -5,6 +5,9 @@
 #include <cstdint>
 // profiler zones; GC_ZONES_OFF (chunked.py, NEMO_GDP_PROF_PHASE) drops them from the phases not being profiled (the
 // device profiler's marker buffer holds about one phase's worth)
+#ifndef GC_EXPT  // timing experiments (chunked.py NEMO_GDP_EXPT; wrong results)
+#define GC_EXPT 0
+#endif
 #ifdef GC_ZONES_OFF
 #define GC_ZONE(name)
 #else

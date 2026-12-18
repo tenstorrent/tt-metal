@@ -34,6 +34,16 @@ void kernel_main() {
         {
         GC_ZONE("c3-norm");
 
+#if GC_EXPT == 4  // timing experiment: no norm / transpose work
+        cb_wait_front(cb_k, 12);
+        cb_pop_front(cb_k, 12);
+        cb_reserve_back(cb_kt, 12);
+        cb_push_back(cb_kt, 12);
+        cb_wait_front(cb_q, 4);
+        cb_pop_front(cb_q, 4);
+        cb_reserve_back(cb_qn, 4);
+        cb_push_back(cb_qn, 4);
+#else
         cb_wait_front(cb_k, 12);
         l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
         cb_pop_front(cb_k, 12);
@@ -43,6 +53,7 @@ void kernel_main() {
         cb_wait_front(cb_q, 4);
         l2norm_rows(cb_q, 1, cb_c, cb_tmp, cb_rs, cb_qn, F_QSCALE);
         cb_pop_front(cb_q, 4);
+#endif
 
         }
         {
