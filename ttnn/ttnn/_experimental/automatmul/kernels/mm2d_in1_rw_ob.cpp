@@ -23,7 +23,9 @@
 #define AMM_OB_Q 1
 #endif
 
+#include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
+    AMM_IC_PREFETCH_SCOPE;
     uint32_t i = 0;
     const uint32_t snd_x = get_arg_val<uint32_t>(i++);
     const uint32_t snd_y = get_arg_val<uint32_t>(i++);
