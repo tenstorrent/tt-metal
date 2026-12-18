@@ -48,10 +48,14 @@ void kernel_main() {
     rel();
     cb_pop_front(cb_s0, 4);
     for (uint32_t c = 0; c < nch; ++c) {
-        cb_wait_front(cb_ain, 16);
-        cb_wait_front(cb_bin, 4);
-        cb_wait_front(cb_hi, 4);
-        cb_wait_front(cb_lo, 4);
+        {
+            GC_ZONE("c2-wait");
+            cb_wait_front(cb_ain, 16);
+            cb_wait_front(cb_bin, 4);
+            cb_wait_front(cb_hi, 4);
+            cb_wait_front(cb_lo, 4);
+        }
+        GC_ZONE("c2-step");
         acq();
         cp_init(cb_bin);
         for (uint32_t m = 0; m < 4; ++m) {

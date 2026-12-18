@@ -24,7 +24,12 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_push_back(cb_s0, 4);
     for (uint32_t c = 0; c < nch; ++c) {
+        GC_ZONE("c2-rd");
         const uint32_t base = (h * nch + c) * WY_TILES;
+        {
+            GC_ZONE("c2-rspace");
+            cb_reserve_back(cb_ain, 16);
+        }
         read_tiles(wy, cb_ain, base + WY_A, 16, FP);
         cb_reserve_back(cb_bin, 4);
         const uint32_t b = get_write_ptr(cb_bin);
