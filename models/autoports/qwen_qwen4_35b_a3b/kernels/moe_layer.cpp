@@ -883,6 +883,7 @@ void kernel_main() {
             if constexpr (TK_MERGE) {
                 const uint32_t mrows = act & (B >= 32 ? 0xFFFFFFFFu : ((1u << B) - 1));
                 wait_sem(s_tk, __builtin_popcount(mrows));
+                stamp<cb_ts>(33);
                 moe::topk_collect(
                     B,
                     act,
@@ -890,6 +891,7 @@ void kernel_main() {
                     get_read_ptr(C::cb_sel),
                     a_ido,
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
+                stamp<cb_ts>(34);
             } else {
                 wait_sem(s_tk, TK_SPLIT ? 64 : 16);
                 moe::topk_merge_rows(
