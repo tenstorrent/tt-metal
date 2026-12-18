@@ -43,14 +43,8 @@ FORCE_INLINE uint32_t arg(FabricMuxV1BindingToken token, Word word) {
     return get_arg_val<uint32_t>(token.rta_word() + word);
 }
 
-// The state of the mux client of the binding of `token` in this kernel instance.
-FORCE_INLINE FabricMuxV1ClientState& client_state(FabricMuxV1BindingToken token) { return *token.client_state(); }
-
 // Ends the mux client of the binding of `token`.
 FORCE_INLINE void end_client(FabricMuxV1BindingToken token) {
-#if defined(WATCHER_ENABLED)
-    client_state(token).ended = true;
-#endif
     const uint32_t termination_count_address = get_semaphore(arg(token, TERMINATION_COUNT_SEMAPHORE_ID));
     if (arg(token, IS_TERMINATION_MASTER) == 0) {
         noc_semaphore_inc(
@@ -77,10 +71,3 @@ FORCE_INLINE void end_client(FabricMuxV1BindingToken token) {
 }
 
 }  // namespace tt::tt_fabric::runtime_interface::fabric_mux_v1_binding
-
-namespace tt::tt_fabric::runtime_interface::fabric_mux_v2_binding {
-
-// The state of the mux client of the binding of `token` in this kernel instance.
-FORCE_INLINE FabricMuxV2ClientState& client_state(FabricMuxV2BindingToken token) { return *token.client_state(); }
-
-}  // namespace tt::tt_fabric::runtime_interface::fabric_mux_v2_binding

@@ -19,7 +19,6 @@
 #include "api/alignment.h"
 #include "api/debug/assert.h"
 #include "api/dataflow/fabric_connection_binding_token.h"
-#include "api/dataflow/fabric_mux_binding_token.h"
 
 #include <cstdint>
 #include <array>
@@ -277,9 +276,6 @@ struct WorkerToFabricEdmSenderBase {
         this->edm_noc_y = edm_worker_y;
         this->data_noc_cmd_buf = data_noc_cmd_buf;
         this->sync_noc_cmd_buf = sync_noc_cmd_buf;
-#if defined(WATCHER_ENABLED)
-        this->binding_client_state = nullptr;
-#endif
 
         if constexpr (I_USE_STREAM_REG_FOR_CREDIT_RECEIVE) {
             // The EDM is guaranteed to know the number of free slots of the downstream EDM
@@ -597,7 +593,6 @@ struct WorkerToFabricEdmSenderBase {
             this->edm_buffer_addr =
                 this->edm_buffer_base_addr + (this->get_buffer_slot_index() * this->buffer_size_bytes);
         }
-        this->set_binding_connected(true);
     }
 
     // SEND_CREDIT_ADDR: True when the EDM sender is IDLE_ETH (mux) as it doesn't have credits on L1 static address
@@ -668,7 +663,6 @@ struct WorkerToFabricEdmSenderBase {
         }
         WAYPOINT("FCFD");
         *(this->worker_teardown_addr) = 0;
-        this->set_binding_connected(false);
     }
 
     template <bool posted = false, uint8_t WORKER_HANDSHAKE_NOC = get_fabric_worker_noc()>
@@ -714,26 +708,9 @@ struct WorkerToFabricEdmSenderBase {
     uint8_t data_noc_cmd_buf;
     uint8_t sync_noc_cmd_buf;
 
-#if defined(WATCHER_ENABLED)
-    // With the watcher: the state of the binding's mux client, for a sender built from a Metal 2.0 V1 fabric mux
-    // binding; nullptr otherwise. init() sets it to nullptr: no default member initializer, so that the default
-    // constructor stays trivial for senders in globals.
-    FabricMuxV1ClientState* binding_client_state;
-#endif
-
 private:
     template <bool STATEFUL_NOC>
     friend void fabric_detail::update_credits_and_slots(WorkerToFabricEdmSender*);
-
-    // With the watcher, for a sender built from a fabric mux binding: records whether the binding's mux client is
-    // connected.
-    FORCE_INLINE void set_binding_connected([[maybe_unused]] bool connected) {
-#if defined(WATCHER_ENABLED)
-        if (this->binding_client_state != nullptr) {
-            this->binding_client_state->connected = connected;
-        }
-#endif
-    }
 
     template <bool stateful_api = false, bool enable_deadlock_avoidance = false>
     FORCE_INLINE void update_edm_buffer_free_slots(uint8_t noc = get_fabric_worker_noc()) {

@@ -64,11 +64,7 @@ public:
     // Builds a Mux sender using a binding token specified in KernelAdvancedOptions::FabricMuxBinding.
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
         std::size_t arg_idx = token.rta_word();
-        FabricMuxV2Sender sender = build_from_args(arg_idx);
-#if defined(WATCHER_ENABLED)
-        sender.binding_client_state = token.client_state();
-#endif
-        return sender;
+        return build_from_args(arg_idx);
     }
 
     static FabricMuxV2Sender build_from_args(std::size_t& arg_idx) {
@@ -160,7 +156,6 @@ public:
         WAYPOINT("MV2D");
         noc_async_write_barrier(noc_index);
         *teardown_ptr = 0;
-        record_binding_client_closed();
     }
 
     // --- Non-stateful send lane (generic fabric helpers) ---
@@ -378,15 +373,6 @@ private:
         state = FabricMuxV2SenderState::Connected;
     }
 
-    // With the watcher, for a sender built from a binding: records that the binding's mux client is closed.
-    FORCE_INLINE void record_binding_client_closed() {
-#if defined(WATCHER_ENABLED)
-        if (binding_client_state != nullptr) {
-            binding_client_state->ended = true;
-        }
-#endif
-    }
-
     void open_staging(uint8_t status_trid) {
         resolve_l1_base();
         init_local_state();
@@ -541,11 +527,6 @@ private:
     uint8_t status_read_trid = kInvalidStatusReadTrid;
     bool status_read_in_flight = false;
     bool stateful_setup_done = false;
-
-#if defined(WATCHER_ENABLED)
-    // With the watcher: the state of the binding's mux client, for a sender built from a binding; nullptr otherwise.
-    FabricMuxV2ClientState* binding_client_state = nullptr;
-#endif
 };
 
 }  // namespace tt::tt_fabric

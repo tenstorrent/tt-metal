@@ -455,10 +455,6 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     content << "#include \"api/dataflow/fabric_connection_binding_token.h\"\n";
     // Likewise for the `get_token_if_present()` helpers of the fabric_mux namespaces.
     content << "#include \"api/dataflow/fabric_mux_binding_token.h\"\n";
-    if (!fabric_mux_v1_entries.empty() || !fabric_mux_v2_entries.empty()) {
-        // For fabric_mux_internal::v1_bindings and fabric_mux_internal::v2_bindings.
-        content << "#include <array>\n";
-    }
 
     if (!tensor_binding_sequence_entries.empty()) {
         content << "#include <tuple>\n";
@@ -609,26 +605,13 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     emit_programmatic_binding_token_getter(content, fabric_connection_entries, "FabricConnectionBindingToken");
     content << "}  // namespace fabric\n";
 
-    // fabric_mux_internal is for the runtime and the fabric library only; the kernel uses the tokens in fabric_mux.
-    // The state of each binding's mux client, which the watcher checks after kernel_main():
-    content << "namespace fabric_mux_internal {\n";
-    content << "namespace client_state {\n";
-    for (const auto& entry : fabric_mux_v1_entries) {
-        content << "inline FabricMuxV1ClientState v1_" << entry.name << "{};\n";
-    }
-    for (const auto& entry : fabric_mux_v2_entries) {
-        content << "inline FabricMuxV2ClientState v2_" << entry.name << "{};\n";
-    }
-    content << "}  // namespace client_state\n";
-    content << "}  // namespace fabric_mux_internal\n";
     content << "namespace fabric_mux {\n";
     const auto emit_fabric_mux_version =
         [&content](string_view version, const vector<FabricMuxEntry>& entries, string_view token_type) {
             content << "namespace " << version << " {\n";
             for (const auto& entry : entries) {
                 content << "constexpr " << token_type << " " << entry.name << "{" << entry.rta_word << "u, "
-                        << entry.num_buffers_per_client << "u, &::fabric_mux_internal::client_state::" << version << "_"
-                        << entry.name << "};\n";
+                        << entry.num_buffers_per_client << "u};\n";
             }
             emit_programmatic_binding_token_getter(content, entries, token_type);
             content << "}  // namespace " << version << "\n";
@@ -636,24 +619,6 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     emit_fabric_mux_version("v1", fabric_mux_v1_entries, "FabricMuxV1BindingToken");
     emit_fabric_mux_version("v2", fabric_mux_v2_entries, "FabricMuxV2BindingToken");
     content << "}  // namespace fabric_mux\n";
-    // All tokens of each version, for the fabric library's post-kernel-main check
-    // (tt::tt_fabric::runtime_interface::post_kernel_main_check), which the firmware runs with the watcher for a kernel
-    // with fabric mux bindings.
-    if (!fabric_mux_v1_entries.empty() || !fabric_mux_v2_entries.empty()) {
-        content << "namespace fabric_mux_internal {\n";
-        const auto emit_bindings =
-            [&content](string_view version, const vector<FabricMuxEntry>& entries, string_view token_type) {
-                content << "constexpr std::array<" << token_type << ", " << entries.size() << "> " << version
-                        << "_bindings{{";
-                for (size_t i = 0; i < entries.size(); ++i) {
-                    content << (i == 0 ? "" : ", ") << "::fabric_mux::" << version << "::" << entries[i].name;
-                }
-                content << "}};\n";
-            };
-        emit_bindings("v1", fabric_mux_v1_entries, "FabricMuxV1BindingToken");
-        emit_bindings("v2", fabric_mux_v2_entries, "FabricMuxV2BindingToken");
-        content << "}  // namespace fabric_mux_internal\n";
-    }
 
     write_file(path, content.str());
 }

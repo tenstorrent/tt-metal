@@ -156,7 +156,7 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
     FabricMuxV1BindingToken token) {
     using namespace runtime_interface::fabric_mux_v1_binding;
     uint32_t fabric_mux_l1_base = 0;
-    auto sender = build_connection_to_program_local_fabric_mux<FABRIC_MUX_CHANNEL_NUM_BUFFERS>(
+    return build_connection_to_program_local_fabric_mux<FABRIC_MUX_CHANNEL_NUM_BUFFERS>(
         static_cast<uint8_t>(arg(token, MUX_NOC_X)),
         static_cast<uint8_t>(arg(token, MUX_NOC_Y)),
         static_cast<uint8_t>(arg(token, CHANNEL_ID)),
@@ -173,10 +173,6 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
         get_semaphore(arg(token, LOCAL_BUFFER_INDEX_SEMAPHORE_ID)),
         get_semaphore(arg(token, LOCAL_SCRATCH_SEMAPHORE_ID)),
         fabric_mux_l1_base);
-#if defined(WATCHER_ENABLED)
-    sender.binding_client_state = &client_state(token);
-#endif
-    return sender;
 }
 
 // Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux. Each kernel instance must end each of its V1 mux
