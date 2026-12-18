@@ -95,13 +95,14 @@ void kernel_main() {
             for (uint32_t face = 0; face < 2; ++face) {
                 const uint32_t* row = t + face * TH * 16 + b * 16;
                 if (thr & 0x80000000u) {
-                    // positive threshold (fp32 bits tf): v > thr only if (int32)v > tf, i.e. tf - v < 0 with no
-                    // overflow for such v; OR the sign bits of the 16 differences branch-free (very negative v can
-                    // overflow into a false positive, which only sends the row through the exact loop below)
+                    // positive threshold (fp32 bits tf): only a positive v (sign bit 0) can exceed it, and then
+                    // v > thr exactly when tf - v < 0 (no overflow: both in [0, 2^31)); OR the sign bits of
+                    // (tf - v) & ~v over the 16 values branch-free, and run the exact loop only if one is set
                     const uint32_t tf = thr & 0x7fffffffu;
                     uint32_t acc = 0;
                     for (uint32_t c = 0; c < 16; ++c) {
-                        acc |= tf - row[c];
+                        const uint32_t v = row[c];
+                        acc |= (tf - v) & ~v;
                     }
                     if (!(acc & 0x80000000u)) {
                         continue;
