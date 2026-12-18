@@ -238,6 +238,9 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 23:1xZ sampler: fused draw (b22c27c4cd1) and merge v2 (5e686129ef6) default; traced sampler step 433 us (19:00Z)
+  -> ~135.6 us grammar on / 114.7 off (topk2). Seeded outputs differ from before (new RNG), still seed-reproducible
+  and slot-invariant. MQA prefill hifi4 cost: +11 % per MQA layer (32768 in one call 232.5 -> 258.1 ms).
 - 23:0xZ decode-bucket L1 defect (found by the MoE agent's moe_wringbk, fixed by the framework agent in 81856b3):
   the resident-shadow registry was one per mesh, so the B=16 bucket's GDP constants took the B=1 bucket's (smaller)
   shadow and became extra residents (B=16 bucket 362 KB > 320). Now keyed by (mesh, batch). RC check is
