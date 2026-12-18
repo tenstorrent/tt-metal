@@ -71,7 +71,8 @@ void kernel_main() {
                 noc_async_write_multicast_loopback_src(
                     get_read_ptr(CB_XS), mc_data_base | l1, BLK * ATB, NDESTS + 1, true);
                 *vsrc = g + 1;
-                noc_semaphore_set_multicast(vsrc_addr, mc_valid, NDESTS);
+                // loopback like the data it is linked to (same destination set)
+                noc_semaphore_set_multicast_loopback_src(vsrc_addr, mc_valid, NDESTS + 1);
                 noc_async_write_barrier();
 #endif
                 cb_pop_front(CB_XS, BLK);
