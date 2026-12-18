@@ -100,6 +100,7 @@ DitFusedDistributedGroupnormSizing gn_make_sizing(
         "C ({}) must be divisible by TILE_WIDTH ({})",
         channels,
         tt::constants::TILE_WIDTH);
+    TT_FATAL(channels % num_groups == 0, "C ({}) must be divisible by num_groups ({})", channels, num_groups);
     DitFusedDistributedGroupnormSizing s;
     s.num_groups = num_groups;
     s.is_local = (ring_size <= 1);
