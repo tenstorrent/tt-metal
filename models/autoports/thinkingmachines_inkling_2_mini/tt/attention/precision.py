@@ -55,7 +55,8 @@ def test_visit(mesh, checkpoint, directory, visit):
     print("paired decode", visit, flush=True)
     batch = decode(*args, tokens, True, **fast)
     for i in (0, 4, 5, 8, 15):
-        solo = decode(*args, [tokens[i]], True, **fast)
+        # Match the B16 projection GEMM. A host GEMV uses a different FP32 reduction order.
+        solo = decode(*args, [tokens[i]], True, repeated=True, **fast)
         for v, b in zip(solo, batch, strict=True):
             torch.testing.assert_close(v, b[..., i : i + 1, :], rtol=0, atol=0)
         print("B1 and B16 identical", visit, tokens[i], flush=True)
