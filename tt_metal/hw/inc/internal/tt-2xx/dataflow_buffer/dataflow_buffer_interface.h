@@ -141,7 +141,8 @@ struct DFBImplicitProgress {
     // Non-zero once this DM credited the side with explicit push_back / pop_front. Those post straight to the
     // counters, so DM0 must not top this DM up from loop and pos. A DM can't use both kinds on one side.
     uint8_t explicit_credits;
-    uint8_t _pad;
+    // Non-zero once this DM completed an implicit-sync batch on the side; loop alone can wrap back to 0.
+    uint8_t implicit_batch;
 };
 static_assert(sizeof(DFBImplicitProgress) == 8, "DFBImplicitProgress size is incorrect");
 extern thread_local DFBImplicitProgress g_dfb_progress[dfb::NUM_DFBS];

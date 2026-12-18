@@ -159,6 +159,7 @@ inline void dfb_implicit_advance(const LocalDFBInterface& intf, DFBImplicitProgr
     if (progress.pos == intf.num_entries_per_txn_id) {
         progress.pos = 0;
         progress.loop++;
+        progress.implicit_batch = 1;
         progress.txn_idx = (progress.txn_idx + 1u == intf.num_txn_ids) ? 0 : progress.txn_idx + 1u;
     }
 }
@@ -169,7 +170,7 @@ inline void dfb_mark_explicit_credits(const LocalDFBInterface& intf, DFBImplicit
     if (intf.num_txn_ids == 0) {
         return;
     }
-    ASSERT(progress.loop == 0 && progress.pos == 0 && progress.share_pos == 0);
+    ASSERT(progress.loop == 0 && progress.pos == 0 && progress.share_pos == 0 && progress.implicit_batch == 0);
     progress.explicit_credits = 1;
 }
 
