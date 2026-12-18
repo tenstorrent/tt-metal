@@ -262,3 +262,6 @@
   bounds. Traced decode (ACC_TRACE=1) = untraced to all printed digits. **Long context defect:** 32K prefill (chunks
   of 4096, as served; last-position logits match fp32, KL 5e-5) then decode: KL 1.78, top-1 67 %, flat from the first
   step → decode/handoff above 2048 broken; being localized (fp32 reference at 32K took 0.41 h CPU).
+- B=32 32K (aliased pages, realistic routes): traced step 97.99 ms vs floor 25.69 ms (124.5 experts) → DRAM util
+  0.26. The step grows 47 ms from 4K to 32K while the floor grows 1.1 ms: QSA's B=32 selected-chunk loop (small
+  DRAM reads) — the QSA agent's read-coalescing item is the lever.
