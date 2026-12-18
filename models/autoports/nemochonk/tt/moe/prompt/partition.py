@@ -142,6 +142,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             cbs.append(cb(17, BF16, page, 3 if large else 6, tiny=True, rows=m))
         assert not (Pipeline.networks and Pipeline.lane_networks)
         assert not Pipeline.lane_networks or lanes == 3
+        if Pipeline.asymmetric:
+            assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.pairs)
+            assert lanes == 3 and 0 < Pipeline.asymmetric < 1024
         movers = {}
         endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
         assembly = [c for i, c in enumerate(up) if not full or i % 4 < 3] if Pipeline.assemble_up else down
@@ -152,6 +155,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             # Each bit moves both corresponding W1 and W2 weight streams.
             # The fourth W1 worker in full mode only participates in projection.
             reverse = bool(Pipeline.networks & (1 if k == 24 else 2) or Pipeline.lane_networks & (1 << lane))
+            if Pipeline.asymmetric and lane < 3:
+                # Low and high triplets choose W1 and W2 independently.
+                # Rotate by bank to spread the alternate port's traffic.
+                offset = (bank * (Pipeline.asymmetric >> 6 & 3) + (bank // 4) * (Pipeline.asymmetric >> 8)) % 3
+                bit = (lane + offset) % 3 + (3 if k == 32 else 0)
+                reverse = bool(Pipeline.asymmetric & (1 << bit))
             if reverse not in movers:
                 movers[reverse] = ([], ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
             group, rd, wr = movers[reverse]

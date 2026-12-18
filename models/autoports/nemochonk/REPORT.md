@@ -1,4 +1,4 @@
-Current item: Measure per-bank expert weight starvation across both projections | Started 2026-12-18T12:42:09Z | Next: Map stalls onto chip coordinates and evaluate prompt scheduling | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Split a single expert weight stream across the two NoCs | Started 2026-12-18T12:44:24Z | Next: Check SWE trajectories and server sampling | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -747,3 +747,5 @@ B1 projection reader trials. Check original vs two reader schedules with identic
 SWE replay estimate 0.17 h. CPU measurements from two tasks repeated with independently jittered tool delays predict at B8 × 524288 BF16 token slots the 16/24/32 recurrent snapshot limits restore 75.13/87.21/90.69% of total text, 466/125/28 misses over 2000 calls. Another 108.4 MiB per chip buys roughly 1985 s of avoided prompt work if these tasks were representative. Check restores under 8 concurrent sessions with feedback before using 32.
 
 12:42 UTC. Estimate 0.13 h for weight RISC counters. For L5 at T4096, 1535 physical × 2 × 768 × 1024 × 17/16 bytes gives a 5.01 ms floor for expert reads alone. Actual routing through W2 retirement cost ≈8.57 ms. Splitting weight and activation traffic across the two NoCs by lane on T2048 previously cost at least 393 µs (1797585927), and permuting W2 alone saved at most 18 µs (1797586452). Sample CB reservation, issue and read completion per slot, bank and rank to locate the longest chains. Planning upper bound 0.47 ms for matching all lanes to the current mean. Active probe only.
+
+12:44 UTC. Estimate 0.11 h for asymmetric expert traffic. Six 104448-byte reads per bank and round take ≥9.79 µs DRAM. At a 32-byte 1.35 GHz port the six transfers in one direction would take 14.51 µs if serialized. Actual T2048 ≈15.86 µs/round (1797585927). Moving a W1 and W2 together slowed this by at least 1.38 µs. Test moving one W1 or W2 stream instead, avoiding a full lane switch and splitting the busiest link up to 12.09 µs for five readers. Also rotate this load by bank to avoid concentrating it on one lane. Target 0.20–0.40 ms over 284 rounds. The directional link value is a hypothesis, not the reported floor.

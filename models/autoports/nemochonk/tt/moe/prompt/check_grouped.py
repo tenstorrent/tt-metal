@@ -119,6 +119,7 @@ def main():
     p.add_argument("--groups", type=int, nargs="+", default=[8])
     p.add_argument("--assemble-up", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.assemble_up)])
     p.add_argument("--lane-networks", nargs="+", type=int, choices=range(8), default=[Pipeline.lane_networks])
+    p.add_argument("--asymmetric", nargs="+", type=int, choices=range(1024), default=[Pipeline.asymmetric])
     p.add_argument(
         "--column-reads", nargs="+", type=int, choices=(0, 1, 2, 3, 5, 6, 7), default=[Pipeline.column_reads]
     )
@@ -172,6 +173,7 @@ def main():
                 phases,
                 lanes,
                 lane_networks,
+                asymmetric,
                 column_reads,
                 latent_push,
             ) in product(
@@ -192,16 +194,19 @@ def main():
                 a.phases,
                 a.lanes,
                 a.lane_networks,
+                a.asymmetric,
                 a.column_reads,
                 a.latent_push,
             ):
                 Pipeline.assemble_up = bool(assemble)
                 Pipeline.networks = networks
                 Pipeline.lane_networks = lane_networks
+                Pipeline.asymmetric = asymmetric
                 Pipeline.column_reads = column_reads
                 Pipeline.latent_push = latent_push
                 print("latent push", latent_push, flush=True)
                 print("lane networks", lane_networks, flush=True)
+                print("asymmetric", asymmetric, flush=True)
                 print("column reads", column_reads, flush=True)
                 Pipeline.block = block
                 Pipeline.phases = phases

@@ -24,6 +24,7 @@ class Pipeline:
     assemble_up = False
     networks = 0
     lane_networks = 0
+    asymmetric = 0
     column_reads = 0
     defer_scatter = False
     async_notify = 0
