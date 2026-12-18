@@ -17,11 +17,17 @@ void kernel_main() {
 #endif
     static_assert(batch % GROUPS == 0);
     for (uint32_t t = 0; t < batch / GROUPS; ++t) {
-        const auto b = t * GROUPS + group;
         cb_wait_front(INFO, 1);
         invalidate_l1_cache();
         const auto info = words(get_read_ptr(INFO));
         const uint32_t count = info[0];
+#ifdef OWNER_INDEX
+        const auto b = info[3];
+        const auto score = t == 0 && count > TOPK;
+#else
+        const auto b = t * GROUPS + group;
+        const auto score = count > TOPK;
+#endif
         uint32_t origin = 0;
         uint32_t span = count;
 #ifdef TP_INDEX
@@ -34,7 +40,7 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
 #endif
-        const auto tiles = count > TOPK ? stripe_tiles(span, id) : 0;
+        const auto tiles = score ? stripe_tiles(span, id) : 0;
         ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, tiles);
         ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, tiles);
         ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, tiles);
@@ -43,7 +49,7 @@ void kernel_main() {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info[17]);
         }
         cb_pop_front(INFO, 1);
-        if (count > TOPK) {
+        if (score) {
             topk(id, span, epoch, b, origin, span != count);
 #ifdef TP_INDEX
             if (span != count) {

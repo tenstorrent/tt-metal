@@ -86,6 +86,11 @@ void kernel_main() {
 
 #ifdef TP_INDEX
     static_assert(batch == 1 && GROUPS == 1);
+#elif defined(OWNER_INDEX)
+    static_assert(batch == 16 && GROUPS == 4);
+    cb_reserve_back(TP_BUFFER, 1);
+#endif
+#if defined(TP_INDEX) || defined(OWNER_INDEX)
     // The extra fabric worker publishes its rank during projection.
     wait_for(TP_RANK, 1);
     invalidate_l1_cache();
@@ -93,7 +98,16 @@ void kernel_main() {
 #endif
     static_assert(batch % GROUPS == 0);
     for (uint32_t t = 0; t < batch / GROUPS; ++t) {
-        const auto b = t * GROUPS + group;
+#ifdef OWNER_INDEX
+        // Work on our own four users first. Their QK/PV tail overlaps
+        // the broadcast of their selected IDs to the other three ranks.
+        const auto wave = (rank + t) % 4;
+        const bool local = t == 0;
+#else
+        const auto wave = t;
+        constexpr bool local = true;
+#endif
+        const auto b = wave * GROUPS + group;
         invalidate_l1_cache();
         const auto absolute = words(scratch)[b];
         const bool active = static_cast<int32_t>(absolute) >= 0;
@@ -161,6 +175,9 @@ void kernel_main() {
         cb_reserve_back(INFO, 1);
         const auto info = get_write_ptr(INFO);
         words(info)[0] = count;
+#ifdef OWNER_INDEX
+        words(info)[3] = b;
+#endif
         uint32_t origin = 0;
         uint32_t span = count;
 #ifdef TP_INDEX
@@ -171,7 +188,8 @@ void kernel_main() {
         words(info)[1] = origin;
         words(info)[2] = span;
 #endif
-        if (count > TOPK) {
+        uint32_t selected = 0;
+        if (local && count > TOPK) {
             cb_reserve_back(IQ_RM, 4);
             const auto iq = get_write_ptr(IQ_RM);
             zero(iq, 8192);
@@ -212,14 +230,38 @@ void kernel_main() {
             }
             cb_wait_front(SELECTED, 1);
             invalidate_l1_cache();
+            selected = get_read_ptr(SELECTED);
+        } else {
+            cb_push_back(INFO, 1);
+        }
+#ifdef OWNER_INDEX
+        const auto packet = get_write_ptr(TP_BUFFER) + wave * ROWS * 4;
+        if (local) {
+            if (count > TOPK) {
+                noc_async_read(get_noc_addr(selected), packet, ROWS * 4);
+            } else {
+                zero(packet, ROWS * 4);
+            }
+            noc_async_read_barrier();
+            signal(get_arg_val<uint32_t>(78), TP_READY);
+            noc_async_atomic_barrier();
+        } else {
+            // Drain every inbound packet even for padded lanes, so that
+            // no remote writes can outlive their worker's program.
+            if (t == 1) {
+                wait_for(TP_ARRIVED, 3);
+                invalidate_l1_cache();
+            }
+            selected = packet;
+        }
+#endif
+        if (count > TOPK) {
             if (const auto addr = get_arg_val<uint32_t>(77)) {
                 // Optional device-check trace. Same interleaved layout as pos.
                 const auto debug = TensorAccessor(pa, addr, 8192);
-                noc_async_write(get_read_ptr(SELECTED), debug.get_noc_addr(b) + id * ROWS * 4, ROWS * 4);
+                noc_async_write(selected, debug.get_noc_addr(b) + id * ROWS * 4, ROWS * 4);
                 noc_async_write_barrier();
             }
-        } else {
-            cb_push_back(INFO, 1);
         }
         noc_async_read_barrier();
         cb_push_back(Q_RM, 8);
@@ -227,7 +269,7 @@ void kernel_main() {
             const uint32_t start = id * ROWS + lane * 32;
             const uint32_t valid = count <= start ? 0 : (count >= start + 32 ? 32 : count - start);
             auto selected_slot = [&](uint32_t i) {
-                const auto token = count > TOPK ? words(get_read_ptr(SELECTED))[lane * 32 + i] : start + i;
+                const auto token = count > TOPK ? words(selected)[lane * 32 + i] : start + i;
                 return physical(token);
             };
 #ifdef BFP8_CACHE
@@ -243,7 +285,7 @@ void kernel_main() {
             cb_push_back(KV_RM, 16);
 #endif
         }
-        if (count > TOPK) {
+        if (local && count > TOPK) {
             cb_pop_front(SELECTED, 1);
         }
     }

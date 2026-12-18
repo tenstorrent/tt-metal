@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare index-key schedules on the complete B1 layer at sparse positions."""
+"""Compare index-key schedules on the complete B1 and B16 layers at sparse positions."""
 
 import argparse
 from pathlib import Path
@@ -24,7 +24,13 @@ def run(mesh, args):
     ckpt = Checkpoint(snapshot_path())
     layer = Mixer(mesh, ckpt, i, Attention, readers=3)
     layer.stage.chronological = any(mode.startswith("tp") for mode in args.modes)
-    boundary = Exchange(mesh)
+    if args.batch == 1:
+        boundary = Exchange(mesh)
+    else:
+        from ..batch.mixer import bind_mixer
+        from ..batch.wide import Boundary
+
+        boundary = Boundary(mesh)
     gold = torch.load(args.goldens / f"layer_{i:02d}.pt", map_location="cpu", weights_only=True, mmap=True)
 
     def w(key):
@@ -43,12 +49,13 @@ def run(mesh, args):
     pages = max(args.positions) // 32 + 1
     slots = 32 * pages
     perm = torch.randperm(pages)
-    table = upload(mesh, F.pad(perm[None], (0, -pages % 16)).int())
+    all_pages = perm[None] + pages * torch.arange(args.batch)[:, None]
+    table = upload(mesh, F.pad(all_pages, (0, -pages % 16)).int())
     inv = perm.argsort()
 
     def shuffled(data):
         rows = extend(data, slots)[:slots].bfloat16().view(pages, 32, -1)
-        return rows[inv].flatten(0, 1)
+        return rows[inv].flatten(0, 1).repeat(args.batch, 1)
 
     physical = shuffled(kv)
     cache = staged(pack_cache(physical) if args.compressed else physical)
@@ -57,26 +64,42 @@ def run(mesh, args):
     # Descending positions keep cache writes out of the next iteration's past.
     for p in sorted(args.positions, reverse=True):
         assert 0 <= p < slots
-        row = p % len(q)
-        pos = upload(mesh, torch.full((1, 16), p, dtype=torch.int32))
+        positions = (p - torch.arange(args.batch, dtype=torch.int32)).clamp_min(0)
+        row = positions.long() % len(q)
+        pos = upload(mesh, F.pad(positions[None], (0, 16 - args.batch), value=-1))
         layer.stage.cache = (pos, table, cache, index, 32)
-        res = flat(mesh, 9, gold["input"][row])
-        out = flat(mesh, 9)
+        if args.batch == 1:
+            res = flat(mesh, 9, gold["input"][row[0]])
+            out = flat(mesh, 9)
+        else:
+            res = boundary.alloc(9, gold["input"][row])
+            out = boundary.residuals[1]
+
+        def bind(site):
+            if args.batch == 1:
+                return layer.bind(boundary, site, res, out)
+            return bind_mixer(layer, boundary, site, res, out, args.batch)
+
         reference = None
         for mode in args.modes:
             layer.stage.index_mode = mode
-            op, x, update = layer.bind(boundary, 0, res, out)
-            other, _, _ = layer.bind(boundary, 1, res, out)
+            op, x, update = bind(0)
+            other, _, _ = bind(1)
             us = traced_us(mesh, lambda: (op(), other()), group=2 if p > 131072 else 8) / 2
-            print(f"DSA layer={i} pos={p} mode={mode} compressed={args.compressed} us={us:.3f}")
+            print(f"DSA layer={i} B{args.batch} pos={p} mode={mode} compressed={args.compressed} us={us:.3f}")
             assert check("normalized", x, gold["attention_input"][row])
             if p < len(q):
                 assert check("update", update, gold["attention_output"][row])
             values = torch.stack(
-                [ring.tile_rows_to_flat(ttnn.to_torch(t), 3 * 3072).float() for t in ttnn.get_device_tensors(out)]
+                [
+                    ring.tile_rows_to_flat(ttnn.to_torch(t), args.batch * 3 * 3072).float()
+                    for t in ttnn.get_device_tensors(out)
+                ]
             )
             assert values.isfinite().all() and torch.equal(values, values[:1].expand_as(values))
-            current = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(update)[0]), 3072).float()
+            current = ring.tile_rows_to_flat(
+                ttnn.to_torch(ttnn.get_device_tensors(update)[0]), args.batch * 3072
+            ).float()
             if reference is None:
                 reference = values, current
             else:
@@ -91,11 +114,14 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared"),
+        choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners"),
         default=["window", "dual"],
     )
+    parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    assert "owners" not in args.modes or args.batch == 16
+    assert args.batch == 1 or not set(args.modes) & {"tp", "tp_shared", "shared"}
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)

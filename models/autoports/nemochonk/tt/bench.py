@@ -145,7 +145,8 @@ def run(mesh, args):
                 routes = routes_for(context, name == "feedback", read(tokens))
                 if batch > 1:
                     torch.save(routes, label + "_routes.pt")
-                parts = decode(routes, context, cache_bytes=17 / 16 if compressed else 2)
+                shards = 4 if batch == 1 and table.shape[-1] * 32 >= 262144 and context >= 65535 else 1
+                parts = decode(routes, context, cache_bytes=17 / 16 if compressed else 2, index_shards=shards)
                 floor = sum(parts.values()) * 1000 / BANDWIDTH
                 print(
                     f"{name} B{batch} {context} floor={floor:.4f}ms step={timing:.4f}ms utilization={floor/timing:.3%} end={end.tolist()} samples={series}"

@@ -15,7 +15,8 @@ class Exchange:
     fwd_hops = 2
     bwd_hops = 1
 
-    def __init__(self, mesh, core, peers):
+    def __init__(self, mesh, core, peers, *, owners=False):
+        self.owners = owners
         self.mesh_device = mesh
         self.core = core
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
@@ -36,6 +37,7 @@ class Exchange:
             kernel_source=str(KERNELS / "exchange.cpp"),
             core_ranges=self.cores,
             compile_time_args=[],
+            defines=[("OWNER_INDEX", "1")] if self.owners else [],
             runtime_args=rt,
             config=ttnn.WriterConfigDescriptor(),
         )

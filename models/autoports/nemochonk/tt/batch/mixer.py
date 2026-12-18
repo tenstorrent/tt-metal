@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """B2 to B16 paired projections interleaved with independent GDP or DSA workers."""
 
+import copy
 import math
 from pathlib import Path
 
@@ -100,9 +101,17 @@ def bind_mixer(layer, b, site, res, out, batch):
             kernels=[reader, writer, project, *fragment, *kernels], semaphores=sems + signals, cbs=cbs + mem + extra
         )
 
-    plan = b.sending_program(build, site, workers.cores, batch)
+    exchange = stage.exchange if sparse else None
+    boundary = b
+    if exchange is not None:
+        # Reserve the second link for the index-owner exchange.
+        boundary = copy.copy(b)
+        boundary.links = 1
+    plan = boundary.sending_program(build, site, workers.cores, batch)
+    if exchange is not None:
+        plan = exchange.program(existing=plan)
     tensors = [res, *layer.projection_weights, layer.wide.gamma, *b.tensors(site), *state, mixed]
     if projected is not res:
         tensors.append(projected)
     tensors.append(out)
-    return lambda: ttnn.generic_op(tensors, plan), b.x, b.update
+    return lambda keepalive=exchange: ttnn.generic_op(tensors, plan), b.x, b.update

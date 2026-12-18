@@ -293,12 +293,17 @@ def main():
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
-    parser.add_argument("--index-mode", choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared"))
+    parser.add_argument(
+        "--index-mode", choices=("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners")
+    )
     parser.add_argument("--groups", type=int, choices=(1, 4), default=1)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--compare-groups", action="store_true")
     a = parser.parse_args()
     a.positions *= a.repeat
+    if a.index_mode == "owners":
+        assert a.batch and len(a.positions) == 16
+        a.groups = 4
     torch.set_num_threads(4)
     torch.manual_seed(27)
     ckpt = Checkpoint(snapshot_path())
@@ -330,7 +335,7 @@ def main():
                         a.ties,
                         a.dump_scores,
                         a.compressed,
-                        a.index_mode,
+                        "dual" if a.index_mode == "owners" and groups == 1 else a.index_mode,
                         groups,
                     )
                 )

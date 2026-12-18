@@ -94,7 +94,7 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    assert index_mode in ("base", "packed", "window", "dual", "tp", "shared", "tp_shared")
+    assert index_mode in ("base", "packed", "window", "dual", "tp", "shared", "tp_shared", "owners")
     cbs = [
         cb(20, 8),
         cb(21, 16),
@@ -129,16 +129,22 @@ def bind(
         semaphores.append(ttnn.SemaphoreDescriptor(15, ttnn.CoreType.WORKER, cores, 0))
         cache_options.append(("SHARE_TABLE", "1"))
         index_mode = "tp" if index_mode == "tp_shared" else "window"
-    if index_mode == "tp":
+    owners = index_mode == "owners"
+    if owners or index_mode == "tp":
         from .exchange import Exchange
 
-        assert batch == 1 and groups == 1 and score_trace is None and available
-        exchange = Exchange(mesh, available[0], peers)
+        assert score_trace is None and available
+        if owners:
+            assert batch == 16 and groups == 4
+            index_mode = "dual"
+        else:
+            assert batch == 1 and groups == 1
+        exchange = Exchange(mesh, available[0], peers, owners=owners)
         combined = cores.merge(exchange.cores)
-        cbs.append(cb(49, 16, grid=combined))
+        cbs.append(cb(49, 2 if owners else 16, grid=combined))
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))
-        cache_options.append(("TP_INDEX", "1"))
-    if chronological or exchange is not None:
+        cache_options.append(("OWNER_INDEX" if owners else "TP_INDEX", "1"))
+    if chronological or (exchange is not None and not owners):
         cache_options.append(("CHRONOLOGICAL", "1"))
     if groups > 1:
         cache_options.append(("PARALLEL_USERS", "1"))
@@ -170,6 +176,7 @@ def bind(
             mix,
             *(a.buffer_address() for a in tensors),
             selected.buffer_address() if selected is not None else 0,
+            exchange.xy if exchange else 0,
         ]
         write_rt[group(core)][core.x][core.y] = [
             i,

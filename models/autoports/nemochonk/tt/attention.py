@@ -78,6 +78,12 @@ class Attention:
         pos, table, kv, ik, block = self.cache
         # The DSA reader consumes sizes from the six buffer base addresses.
         addresses = [projected.buffer_address() + 2 * i for i in (0, 1024, 1280, 1536, 2112, 2240)]
+        # Long-table B1 uses a four-rank scan. Keep the same chronological
+        # reduction order in every bucket to preserve batch invariance.
+        mode = self.index_mode
+        long_table = block % 32 == 0 and table.shape[-1] * block >= 262144
+        if mode is None and long_table and batch == 1:
+            mode = "tp_shared"
         part = dsa.bind(
             self.mesh,
             excluded.merge(self.grid),
@@ -89,8 +95,8 @@ class Attention:
             ik,
             block,
             input_stride=self.in_width,
-            index_mode=self.index_mode,
-            chronological=self.chronological,
+            index_mode=mode,
+            chronological=self.chronological or long_table,
             groups=self.index_groups if batch >= 4 and table.shape[-1] * block <= 262144 else 1,
             batch=batch,
         )

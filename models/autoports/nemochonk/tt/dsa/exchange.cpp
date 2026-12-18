@@ -4,8 +4,8 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
-// Rank r supplies workers [16*r,16*r+16) on every chip. Each of the
-// 16 packets contains 128 consecutive pairs of key and absolute position.
+// B1 sends 16 shortlists of 128 ordered key and position pairs. B16
+// sends 64 lists of 128 selected IDs for the local four queries.
 void kernel_main() {
     using namespace dsa;
     const auto rank = get_arg_val<uint32_t>(0);
@@ -29,7 +29,13 @@ void kernel_main() {
     if (ready[0] == N) {
         // Entry synchronizes globally allocated semaphores before the
         // first write into remote program-local memory.
+#ifdef OWNER_INDEX
+        constexpr uint32_t bytes = 512;
+        const auto dst = buf + rank * bytes;
+#else
+        constexpr uint32_t bytes = 1024;
         const auto dst = buf + 1024;
+#endif
         const auto src = buf + 2048;
         auto broadcast = [&](uint32_t xy, bool data) {
             const auto packet = safe_get_noc_addr(xy >> 16, xy & 65535, dst, 0);
@@ -38,13 +44,13 @@ void kernel_main() {
                 hdr->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
                 if (data) {
                     hdr->to_noc_fused_unicast_write_atomic_inc(
-                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{packet, ack, 1, true}, 1024);
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{packet, ack, 1, true}, bytes);
                 } else {
                     hdr->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{ack, 1});
                 }
                 conn.wait_for_empty_write_slot();
                 if (data) {
-                    conn.send_payload_without_header_non_blocking_from_address(src, 1024);
+                    conn.send_payload_without_header_non_blocking_from_address(src, bytes);
                 }
                 conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
             };
@@ -55,6 +61,16 @@ void kernel_main() {
         broadcast(sender, false);
         noc_semaphore_wait(words(entry), 3);
         noc_semaphore_set(words(entry), 0);
+#ifdef OWNER_INDEX
+        // Every local worker owns 128 selected positions for one user.
+        // Place the packet in the worker's corresponding remote wave.
+        for (uint32_t i = 0; i < N; ++i) {
+            const auto target = peer(i);
+            noc_async_read(at(target, dst), src, bytes);
+            noc_async_read_barrier();
+            broadcast(target, true);
+        }
+#else
         for (uint32_t i = 0; i < 16; ++i) {
             const auto target = peer(16 * rank + i);
             for (uint32_t j = 0; j < 4; ++j) {
@@ -67,6 +83,7 @@ void kernel_main() {
             signal(target, TP_ARRIVED);
         }
         noc_async_atomic_barrier();
+#endif
     }
     fabric.close();
 }
