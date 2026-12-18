@@ -72,6 +72,8 @@ def main():
 
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
     try:
+        from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
+        l1_res = reserve_decode_l1(mesh)  # noqa: F841  (doc/DESIGN.md L1 contract: decode owns the top 320 KB)
         pw = gp.GdpPrefillWeights(mesh, block, host=w)
         state = gd.GdpState(mesh, slots=4)
         slot = 2

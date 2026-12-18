@@ -71,7 +71,9 @@ def main():
     shape = tuple(int(x) for x in os.environ.get("NEMOCHONK_MESH", "1x4").split("x"))
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
     try:
+        l1_res = ch.reserve_decode_l1(mesh)  # noqa: F841  (doc/DESIGN.md L1 contract: decode owns the top 320 KB)
         gdr = ch.ChunkedGdr(mesh)
+        print(f"[chunked] L1: CB budget {ch.l1_cb_budget(mesh)} B per core, margin {gdr.l1_margin} B", flush=True)
         st = GdpState(mesh, 3)
         T = a.t
         q, k, v, glog, beta = inputs(T, 0)

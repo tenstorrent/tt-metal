@@ -55,6 +55,34 @@ def const_tiles() -> torch.Tensor:
     return torch.cat(t)
 
 
+# doc/DESIGN.md "L1 contract": decode residents own the top 320 KB of every core's L1; prefill CBs stay below it
+DECODE_L1_RESERVE = 320 * 1024
+
+
+def l1_cb_budget(mesh) -> int:
+    """Bytes of static CBs a prefill program may place per core (from the allocator base to L1 top - 320 KB)."""
+    view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+    return view.total_bytes_per_bank - DECODE_L1_RESERVE
+
+
+def reserve_decode_l1(mesh):
+    """Tests: occupy the top DECODE_L1_RESERVE bytes of every worker core's L1 (L1 buffers are placed from the top),
+    as the decode residents do in serving, so a prefill program whose CBs cross into it fails here."""
+    g = mesh.compute_with_storage_grid_size()
+    n = g.x * g.y
+    rows, cols = DECODE_L1_RESERVE // (2 * 1024), 1024
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+    mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                           ttnn.ShardSpec(grid, [rows, cols], ttnn.ShardOrientation.ROW_MAJOR))
+    return ttnn.from_torch(torch.zeros(n * rows, cols, dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                           layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=mc,
+                           mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+
+def cb_bytes(table) -> int:
+    return sum(pages * TB[dt] for _, dt, pages in table)
+
+
 def _cbs(table, cores):
     rs = crs(cores)
     return [ttnn.CBDescriptor(total_size=pages * TB[dt], core_ranges=rs, format_descriptors=[
@@ -98,6 +126,10 @@ class ChunkedGdr:
         g = mesh.compute_with_storage_grid_size()
         self.grid = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
         self._cache = {}
+        budget = l1_cb_budget(mesh)
+        for name, table in (("P1", P1_CBS), ("P2", P2_CBS), ("P3", P3_CBS), ("P3N", P3N_CBS)):
+            assert cb_bytes(table) <= budget, f"chunked {name}: CBs {cb_bytes(table)} B > L1 budget {budget} B"
+        self.l1_margin = budget - max(cb_bytes(t) for t in (P1_CBS, P2_CBS, P3_CBS, P3N_CBS))
 
     @staticmethod
     def _dram(t, dtype):
