@@ -14071,7 +14071,8 @@ at each ROWS core's end (ROWS drops its per-tile-page issue term for it); both r
 48 refused at build, all configurations matmul_io never sends row-major (40 on 16-row-tile inputs, 8 Galaxy dt_* with a
 bf8 / bf4 output). Over the 332 set with every call row-major (pharn rm=1) the picks move from 1D 88 / BANDS 68 (tiled
 route) to BANDS 124 / 1D 34 native, e.g. qb2 notra_m32 prep 1D -> BANDS (0.90 x), glx l70_wo prep 0.88 x. Planning
-(both walks): serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms), 0.101 s on one case under 8-way load.
+(both walks): serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms), the bar (coordinator 2026-12-18); 0.101 s
+on that one case under the harness's 8-way parallel load is host-load-induced (the same walk, CPU shared).
 Mock JIT (P150): every BANDS / ROWS row-major case (forced BANDS, P2, K split, spill, ragged, raw strips, ROWS, bias +
 activation, output_tensor) builds. Device: NAT17_DEVICE.
 
