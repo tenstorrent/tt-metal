@@ -111,6 +111,14 @@ To set up pre-commit on your local machine, follow these steps:
 
 ### File structure and formats
 
+The `check-spdx-headers` pre-commit hook checks C/C++, Python, shell and CMake
+source files for SPDX tags in leading comments (or a Python module docstring)
+and rejects the incorrect holder `Tenstorrent Inc.`. Use `Tenstorrent USA, Inc.`
+for that notice, as in the examples below. The hook honors
+`.github/spdx_ignore.yaml` and does not rewrite notices or copyright years.
+The centralized CI checker continues to validate license expressions.
+Run the local check with `pre-commit run check-spdx-headers --files <paths>`.
+
 - Every source file must have the appropriate SPDX header at the top following
   the [Linux conventions](https://elixir.bootlin.com/linux/v6.5.1/source/Documentation/process/license-rules.rst#L71)
   for C++ source files, RST files, ASM files, and
