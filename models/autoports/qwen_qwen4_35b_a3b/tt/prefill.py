@@ -211,7 +211,7 @@ class Qwen4Prefill:
 
     def ctx_len(self, L):
         """Context bucket (tokens) for a QSA chunk ending at L (multiple of 128)."""
-        if self.bucketing():
+        if self.bucketing() and os.environ.get("QWEN4_PF_CTX_FINE", "0") != "1":
             for b in self.CTX_BUCKETS:
                 if b >= L:
                     return b
