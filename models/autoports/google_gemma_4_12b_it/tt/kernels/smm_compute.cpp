@@ -31,9 +31,11 @@ void kernel_main() {
         tile_regs_acquire();
         for (uint32_t b = 0; b < blocks_per_col; ++b) {
             cb_wait_front(cb_w, block_tiles);
+#ifndef SMM_SKIP_MATH
             for (uint32_t i = 0; i < block_tiles; ++i) {
                 matmul_tiles(cb_in0, cb_w, b * block_tiles + i, i, 0);
             }
+#endif
             cb_pop_front(cb_w, block_tiles);
         }
         tile_regs_commit();

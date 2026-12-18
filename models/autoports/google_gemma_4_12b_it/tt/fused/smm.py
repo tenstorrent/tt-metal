@@ -201,6 +201,7 @@ def build_smm_program(
             core_ranges=workers,
             compile_time_args=[CB_IN0, CB_W, CB_OUT, Kt, block_tiles],
             runtime_args=cp_rt,
+            defines=[("SMM_SKIP_MATH", "1")] if skip_math else [],
             config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=fp32_acc),
         ),
         ttnn.KernelDescriptor(
