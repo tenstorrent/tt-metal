@@ -9,6 +9,7 @@
 #include "rs_tern.hpp"
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
@@ -116,9 +117,9 @@ RsTernDeviceOperation::tensor_return_value_t RsTernDeviceOperation::create_outpu
                                                                                          const Tensors& t) {
     const auto specs = compute_output_specs(attrs, t);
     Tensor inter = t.optional_intermediate_tensor ? *t.optional_intermediate_tensor
-                                                  : create_device_tensor(specs[0], t.input_tensor.device());
+                                                  : ttnn::create_device_tensor(specs[0], t.input_tensor.device());
     Tensor out = t.optional_output_tensor ? *t.optional_output_tensor
-                                          : create_device_tensor(specs[1], t.input_tensor.device());
+                                          : ttnn::create_device_tensor(specs[1], t.input_tensor.device());
     return {inter, out};
 }
 
