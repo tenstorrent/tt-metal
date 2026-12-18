@@ -126,6 +126,9 @@ struct BestTen {
             return false;
         }
         uint32_t j = 9;
+#if NEMO_RANK_MODE & 4
+#pragma GCC unroll 9
+#endif
         while (j && best[j - 1] < value) {
             best[j] = best[j - 1];
             top[j] = top[j - 1];
@@ -157,6 +160,9 @@ inline void select_experts(uint32_t buffer, F on_selected) {
             }
         }
     } else {
+#if NEMO_RANK_MODE & 2
+#pragma GCC unroll 4
+#endif
         for (uint32_t i = 0; i < 512; ++i) {
             int32_t value = static_cast<int32_t>(scores[i]);
             list.insert(i, value);
@@ -169,8 +175,16 @@ inline void select_experts(uint32_t buffer, F on_selected) {
         sum += original(i);
     }
     on_selected();
+    // A prepared score includes the bias. Subtract it before computing
+    // the mixture, using exactly the same corrected quotient as direct Q25.
+#if defined(NEMO_MOE_SCHEDULE) && (NEMO_MOE_SCHEDULE & (1 << 21))
+    const ExpertQuotient quotient(sum);
+    const auto* divider = &quotient;
+#else
+    constexpr const ExpertQuotient* divider = nullptr;
+#endif
     for (uint32_t i = 0; i < 10; ++i) {
-        ids[i + 16] = probability(original(i), sum);
+        ids[i + 16] = probability(original(i), sum, divider);
     }
     asm volatile("fence" ::: "memory");
 }

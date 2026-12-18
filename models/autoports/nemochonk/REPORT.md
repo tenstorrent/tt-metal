@@ -1,4 +1,4 @@
-Current item: Emulate BFP8_B shared projections on the served accuracy path | Started 2026-12-18T14:14:40Z | Next: Choose a stored format only after all four windows pass | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
+Current item: Reduce exact top-ten selection work on the B1 coordinator | Started 2026-12-18T14:16:51Z | Next: Inspect the 811K prefix and largest compact attention stalls | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1115,3 +1115,7 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 14:15 UTC. 1797603142 e9f942af8c T4096 with compact KV and 1M capacity passed profile equality and all 26 CB layouts. Cold 128/4096/32768 65.35 ms/615.58 ms/5.479 s. 32K sparse attention 1.669 s vs 1.072 s in the BF16 pool. Traces 56,434,688 bytes, 85,854,208 free per chip with 128 MB reserve. Keep T2048 on compact pending direct comparison. CPU W1-only reduced weights yielded 0.001696 mean/0.002619 p95 KL, 99.17% top-1 at short with everything else fp32. Estimate 0.09 h to emulate joint effects by rounding identical matrices in the adapter's normal BF16 buffers. No bandwidth or speed claims from a rounding-only run.
 
 The offline C1048576 benchmark allocates 56 extra tokens to continue stepping, rounding the table to 1049600. That exceeds the tagged histogram limit. Leave the bound and use the dual filter for this exact benchmark, compare tagged lookup at C1048448 with the served 1M allocation. Already queued beyond-capacity trial is expected to reject.
+
+14:16 UTC. CPU end-to-end shared W1+W2+expansion rounding changed KL by .002377 mean, .006051 p95, top-1 98.13% even with every other operation fp32. W1 alone lower at .001696/.002619. Time 82.72/101.31 s. Keep these changes off by default and check the latter on the served stack.
+
+14:16 UTC. B1 worker reconstruction on 1797593620 (pre-relay) across 3 layers × 4 ranks. Mean gate score final write 35.6 µs, coordinator weight publication 50.5 µs, last shared weight 53.4 µs, last W2 response 91.2 µs, activation done 93.7 µs, expansion done 102.8 µs. A prior distributed gate test 1797583936 was slower than schedule 7. Those workers still used 23-bit iterative division after shipping the partials. Use exact corrected reciprocal also on both distributed schedules and apply the same compile-time loop unrolling variants. Replacing 512 serial fixed-point conversions by 32 in parallel at 8 instructions each has a ~2.84 µs instruction bound, or 79.6 µs/step, before contention and additional publication. Expect ≤1 µs of that per layer. Estimate 0.09 h. Require exact IDs, mixture weights and output.
