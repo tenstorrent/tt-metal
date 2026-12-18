@@ -1,4 +1,4 @@
-Current item: Select the validated six-buffer schedule for 16-row BF16 recurrence | Started 2026-12-18T17:26:35Z | Next: Model the W1 accuracy trade-off and localize remaining expert stalls | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Bound first expert projection stalls and test high-precision alternatives for the activation | Started 2026-12-18T17:28:56Z | Next: Reconcile split store and scan measurements, repeat served checks | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1585,3 +1585,9 @@ GDP prep bit 62, estimate 0.12 h. Duplicate nonlinear decay rows after the last 
 17:27 UTC. 1797614676 64914bdc1e exact 716800 IDs on B16, sampled step 23.1457→22.9789 ms at 4096 and 24.2679→24.0923 ms at 32768. Gains 166.8 and 175.6 µs vs 65–105 projected. GDP at 32768 120.37→115.54 µs/layer. Select the six-buffer, VC5 state reader only on paired, rebalanced B16 BF16. Preserve explicit diagnostic overrides. Estimate 0.05 h, actual prep 0.014 h. Stage and ledger update 0.02 h.
 
 HTTP timing reconciliation, estimate 0.10 h. Serving proxy is for projecting savings before committing to additional hardware changes. Backtest at 1797609147 → 1797613888 using only measured adapter timing changes. TTFT/step/wall prediction errors −8.84/+0.0131/−7.06 ms at B16, −0.57/−0.0084/−1.61 ms B1. 1797612128 rejected for fragmentation. A 326 ms group would predict 354.34 ms TTFT and 652.44 wall tokens/s at 16 users, subject to measurement. Projections excluded from grading.
+
+17:29 UTC. 1797614632 L27 activation gather mode 3 reduced W2 reorder 6.36→4.83 µs/group, but W1 wait and W2 compute grew, layer gain 21 µs. 1797614884 two phases single-plane W1/W2 at B1 exact, 159.91/161.16/159.75→159.59/158.86/158.86 µs. No default change before paired full evaluations. 1797614753 seeded HTTP 16 users native W1 at all batches, mean TTFT 0.43323 s and 45.58 tokens/s/user across three waves. CPU suite 160 plus 7 passed after 33b2d8f2884.
+
+T4096 W1 wait 10.02 µs/group, 1797614563. At least 4.55 µs needed for matmul alone. 1797573532 activation suppression saved 141 µs at T2048 before the current packed W2 and assignment changes. Doubling to 4096 suggests ~250 µs/layer to recover at most. Estimate 0.14 h to seek 75–130 µs per layer by evaluating the same clipped activation with small relative error, subject to all gates. No additional L1 expected.
+
+T4096 GDP markers, estimate 0.10 h. Timing against the same shape. Keep all 32 panels and intervals of 1024 rows for stall summaries. Extend the detailed probes to 38 readers, estimated +2048 B on the preparers. Twelve CPU tape geometries checked.

@@ -10,6 +10,11 @@
 // 32-bit timestamps relative to one worker's first event on the same chip.
 struct Markers {
 #ifdef NEMO_PROFILE
+    // Keep the first 128 words for the summary and operand stalls.
+    // Later words hold contiguous 16- or 32-panel event arrays.
+    static constexpr uint32_t detail = 128;
+    static constexpr uint32_t w1_page = 128, prep_page = 608;
+    static constexpr uint32_t reader_page = 648, writer_page = 708, stalls_page = 744;
 #if defined(NEMO_HELPER_DOWN) || defined(NEMO_TIMED_READER)
     static constexpr uint32_t slot = 55;
 #else

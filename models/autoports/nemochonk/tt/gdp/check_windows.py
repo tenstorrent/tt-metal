@@ -19,10 +19,14 @@ from .check import verify
 from .check_connection import upload
 from .connection import Exchange
 from .mixer import WINDOW, ProjectionPair, allocate
+from .prefill_op import PROFILE_ROWS, STALL_ROWS
 
 
-def report(tape, workers, detail):
-    """Time the last worker to complete each 512-row interval."""
+def report(tape, workers, detail, rows):
+    """Time the last worker at each quarter and the critical path of each 128-row panel."""
+    panels = rows // 128
+    panel_ids = torch.arange(panels)
+    pages = panels // 16
     for rank, t in enumerate(ttnn.get_device_tensors(tape)):
         raw = ttnn.to_torch(t).long()
         us = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
@@ -34,10 +38,10 @@ def report(tape, workers, detail):
             us[96:128, 1:5],  # projection out of the recurrence
             us[48:80, 8:12],  # TP receive plus residual
         ]
-        if len(us) == 456:
+        if len(us) == STALL_ROWS:
             # Microseconds per physical 128-row panel. UNPACK and BRISC
             # operate concurrently. Their counter totals are independent.
-            load = raw[416 : 416 + workers, :10].double() / (16 * 1350)
+            load = raw[PROFILE_ROWS : PROFILE_ROWS + workers, :10].double() / (panels * 1350)
             for label, sample in (("mean", load.mean(0)), ("max", load.amax(0))):
                 print(
                     f"rank {rank} W1 stalls {label} first weight/later weight/helper/partner, IO reserve/helper/ready/partner/notify, first X us",
@@ -47,12 +51,12 @@ def report(tape, workers, detail):
                 f"rank {rank} W1 per-worker later weight/helper/partner us",
                 (load[:, 1:4] * 10).round().div(10).tolist(),
             )
-        if len(us) >= 416:
-            stamps = us[128 : 128 + 6 * workers].reshape(workers, 6, 16)
+        if len(us) >= PROFILE_ROWS:
+            stamps = us[128 : 128 + 6 * workers * pages].reshape(workers, 6, panels)
             # Report the worker whose last output write landed latest
             # on each panel. The barrier re-synchronizes them afterwards.
             final = stamps[:, 4].argmax(0)
-            elapsed = stamps.diff(dim=1)[final, :, torch.arange(16)]
+            elapsed = stamps.diff(dim=1)[final, :, panel_ids]
             print(
                 f"rank {rank} W1 per 128 rows entry/fetch/compute wait/write/sync us",
                 (elapsed * 10).round().div(10).tolist(),
@@ -61,14 +65,15 @@ def report(tape, workers, detail):
             )
             if detail:
                 # The two helper data movement processors overlap. Counts
-                # are averages over 16 panels and 32 workers, in microseconds.
-                waits = torch.cat((raw[48:80, 12:16], raw[96:128, 13:16]), 1).double() / (16 * 1350)
+                # are averages over all panels and 32 workers, in microseconds.
+                waits = torch.cat((raw[48:80, 12:16], raw[96:128, 13:16]), 1).double() / (panels * 1350)
                 print(
                     f"rank {rank} mean helper waits per 128 rows entry/sync/TP/combine and scan/down/sync us",
                     (waits.mean(0) * 100).round().div(100).tolist(),
                 )
-            if detail and workers == 32:
-                prep = us[320:356].reshape(36, 2, 8)
+            if detail and workers in (32, 38):
+                preparers = 36 if workers == 32 else 30
+                prep = us[608 : 608 + preparers].reshape(preparers, 2, 8)
                 durations = prep.diff(dim=2)
                 total = prep[:, :, -1] - prep[:, :, 0]
                 samples = torch.cat((durations, total[..., None]), 2).mean(dim=0)
@@ -77,13 +82,13 @@ def report(tape, workers, detail):
                     (samples * 100).round().div(100).tolist(),
                 )
             if detail:
-                reader = us[368:398].reshape(6, 5, 16)
-                writer = us[398:416].reshape(6, 3, 16)
-                counts = raw[368:398].reshape(6, 5, 16)[:, 2:].double() / 1350
+                reader = us[648 : 648 + 30 * pages].reshape(6, 5, panels)
+                writer = us[708 : 708 + 18 * pages].reshape(6, 3, panels)
+                counts = raw[648 : 648 + 30 * pages].reshape(6, 5, panels)[:, 2:].double() / 1350
                 slow = writer[:, 2].argmax(0)
 
                 def select(times):
-                    return times[slow, :, torch.arange(16)]
+                    return times[slow, :, panel_ids]
 
                 r, w, c = map(select, [reader, writer, counts])
                 intervals = torch.stack(
@@ -106,7 +111,8 @@ def report(tape, workers, detail):
         milestones = torch.stack([phase.amax(0) for phase in phases])
         for i, current in enumerate(milestones.T):
             print(
-                f"rank {rank} through {512*(i+1)} entry/up/scan/down/output us", (current * 10).round().div(10).tolist()
+                f"rank {rank} through {rows // 4 * (i+1)} entry/up/scan/down/output us",
+                (current * 10).round().div(10).tolist(),
             )
 
 
@@ -154,9 +160,12 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
         assert (mode >> 27) & 3 == 2 and mode & 1048576 and not mode & (1 << 42) and (not layer.bfp8 or layer.shadow_v)
         profile = True
     if profile:
-        assert mode & 65536 and rows == 2048
+        assert mode & 65536 and rows in (2048, 4096)
         tape = ttnn.empty(
-            [456 if stalls else 416 if mode & 262144 and (not layer.bfp8 or layer.shadow_v) else 128, 16],
+            [
+                STALL_ROWS if stalls else PROFILE_ROWS if mode & 262144 and (not layer.bfp8 or layer.shadow_v) else 128,
+                16,
+            ],
             device=mesh,
             dtype=ttnn.int32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
@@ -222,7 +231,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
     if profile:
-        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32))
+        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32), rows)
 
 
 def main():
@@ -234,7 +243,9 @@ def main():
     parser.add_argument("--mode", type=int, nargs="+", default=[251])
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     parser.add_argument("--profile", action="store_true")
-    parser.add_argument("--stalls", action="store_true", help="Profile additional paired W1 operand waits on T2048")
+    parser.add_argument(
+        "--stalls", action="store_true", help="Profile additional paired W1 operand waits on T2048 or T4096"
+    )
     parser.add_argument(
         "--precise", action="store_true", help="Enable decode precision for prompt normalization and TP sums"
     )

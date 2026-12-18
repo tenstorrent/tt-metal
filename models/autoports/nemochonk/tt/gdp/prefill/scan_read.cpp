@@ -75,6 +75,7 @@ void kernel_main() {
 #endif
 #ifdef NEMO_SCAN_DETAIL
     Markers stamps;
+    constexpr uint32_t panels = NEMO_SCAN_DETAIL;
     uint32_t free_wait = 0, payload_wait = 0, longest = 0;
 #endif
     for (uint32_t n = 0; n < chunks; ++n) {
@@ -104,7 +105,7 @@ void kernel_main() {
         noc_semaphore_wait(ready, 1);
         noc_semaphore_set(ready, 0);
 #ifdef NEMO_SCAN_DETAIL
-        const uint32_t panel = n / 16;
+        const uint32_t panel = Markers::detail + n / 16;
         if (n % 16 == 0) {
             stamps.mark(panel);
             free_wait = payload_wait = longest = 0;
@@ -115,10 +116,10 @@ void kernel_main() {
             payload_wait += delay;
             longest = delay > longest ? delay : longest;
             if (n % 16 == 15) {
-                stamps.mark(16 + panel);
-                stamps.data[32 + panel] = free_wait;
-                stamps.data[48 + panel] = payload_wait;
-                stamps.data[64 + panel] = longest;
+                stamps.mark(panels + panel);
+                stamps.data[2 * panels + panel] = free_wait;
+                stamps.data[3 * panels + panel] = payload_wait;
+                stamps.data[4 * panels + panel] = longest;
             }
         }
 #endif
@@ -126,6 +127,7 @@ void kernel_main() {
         cb_push_back(21, 13);
     }
 #ifdef NEMO_SCAN_DETAIL
-    stamps.write(sa, 368 + 5 * head, 0, 5);
+    constexpr uint32_t pages = 5 * panels / 16;
+    stamps.write(sa, Markers::reader_page + pages * head, Markers::detail / 16, pages);
 #endif
 }

@@ -8,6 +8,11 @@ import ttnn
 from .op import BF16, FP32, HERE
 from .prefill_cases import masks, solve_masks
 
+# 64-byte records on DRAM. See the corresponding offsets in markers.hpp.
+# 128 summary, 480 W1, 40 preparation, 60 scan reads, 36 scan writes.
+PROFILE_ROWS = 744
+STALL_ROWS = PROFILE_ROWS + 40
+
 
 def constants(mesh):
     data = torch.cat((masks(), solve_masks())).reshape(10, 2, 16, 2, 16).transpose(2, 3).reshape(10, 1024)
@@ -202,11 +207,16 @@ def stage(
         cbs.append(cb(sg, [43], 2))
     if metadata is not None:
         assert tuple(metadata.shape) == (1, 32) and metadata.dtype == ttnn.int32
-        cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
+        if profile is not None:
+            # Metadata is local to each worker. Keep the final allocations
+            # separate so scan timestamps fit beneath the preparation high-water mark.
+            cbs.extend((cb(pg, [41], 1, BF16), cb(sg, [41], 1, BF16), cb(sg, [42], 1, BF16)))
+        else:
+            cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
         lane = metadata.buffer_address()
 
-    scan_detail = profile is not None and profile.shape[0] >= 416 and rows == 2048 and panels
-    prepare_detail = scan_detail and len(workers) == 32 and groups == 6
+    scan_detail = profile is not None and profile.shape[0] >= PROFILE_ROWS and rows in (2048, 4096) and panels
+    prepare_detail = scan_detail and (len(workers), groups) in ((32, 6), (38, 5))
     if prepare_detail:
         cbs.append(cb(pg, [51], 1, BF16))
     if scan_detail:
@@ -272,7 +282,7 @@ def stage(
         if profile is not None and (name == "scan_write" or (scan_detail and name == "scan_read")):
             flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
             if scan_detail:
-                flags.append(("NEMO_SCAN_DETAIL", "1"))
+                flags.append(("NEMO_SCAN_DETAIL", str(rows // 128)))
                 if name == "scan_read":
                     flags.append(("NEMO_TIMED_READER", "1"))
         return ttnn.KernelDescriptor(

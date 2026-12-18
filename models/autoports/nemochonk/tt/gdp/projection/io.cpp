@@ -126,7 +126,8 @@ void kernel_main() {
         constexpr bool pipeline_both = false;
 #endif
 #ifdef NEMO_PANEL_DETAIL
-        stamps.mark(16);
+        constexpr uint32_t panels = NEMO_PANEL_DETAIL;
+        stamps.mark(Markers::detail);
 #endif
         if (pass || pipeline_both) {
             await_panel(sync, m / 2);
@@ -141,7 +142,7 @@ void kernel_main() {
 #ifdef NEMO_PANEL_DETAIL
             const uint32_t panel = start / 128;
             if (start) {
-                stamps.mark(16 + panel);
+                stamps.mark(Markers::detail + panel);
             }
 #endif
             if ((pass || pipeline_both) && start) {
@@ -150,7 +151,7 @@ void kernel_main() {
             }
 #endif
 #ifdef NEMO_PANEL_DETAIL
-            stamps.mark(32 + panel);
+            stamps.mark(Markers::detail + panels + panel);
 #endif
 #ifdef NEMO_TILED_X
             if (pass == 0) {
@@ -508,7 +509,7 @@ void kernel_main() {
             }
 #ifdef NEMO_PACK_STRIPES
 #ifdef NEMO_PANEL_DETAIL
-            stamps.mark(48 + panel);
+            stamps.mark(Markers::detail + 2 * panels + panel);
 #endif
             // Usually all 5 tiles of an input projection land in one DRAM
             // page. Split only the stripes that straddle a head boundary.
@@ -532,7 +533,7 @@ void kernel_main() {
 #endif
 #ifdef NEMO_PANEL_DETAIL
                 if (!i) {
-                    stamps.mark(64 + panel);
+                    stamps.mark(Markers::detail + 3 * panels + panel);
                 }
 #endif
                 if (!start && !i) {
@@ -605,14 +606,15 @@ void kernel_main() {
 #ifdef NEMO_GDP_EDGES
 #if defined(NEMO_GDP_STREAM) && defined(NEMO_PROFILE)
             // Streamed projections have disjoint workers. Sample every
-            // 512 rows in the event slots belonging to the other pass.
-            if (start < 2048 && (start + 32 * m) % 512 == 0) {
-                stamps.mark((pass ? 1 : 7) + start / 512);
+            // quarter in the event slots belonging to the other pass.
+            const uint32_t interval = rows == 4096 ? 1024 : 512;
+            if (start < 4 * interval && (start + 32 * m) % interval == 0) {
+                stamps.mark((pass ? 1 : 7) + start / interval);
             }
 #endif
             // The non-streaming path can share one semaphore across passes.
 #ifdef NEMO_PANEL_DETAIL
-            stamps.mark(80 + panel);
+            stamps.mark(Markers::detail + 4 * panels + panel);
 #endif
 #ifdef NEMO_HEAD_READY
             static_assert(up == 4 && groups == 6 && first == 0 && stop == 1);
@@ -640,7 +642,7 @@ void kernel_main() {
 #endif
 #endif
 #ifdef NEMO_PANEL_DETAIL
-            stamps.mark(96 + panel);
+            stamps.mark(Markers::detail + 5 * panels + panel);
 #endif
 #elif defined(NEMO_GDP_PANELS)
             if (!pass) {
@@ -666,9 +668,10 @@ void kernel_main() {
 #else
     stamps.write(args, index);
 #ifdef NEMO_PANEL_DETAIL
-    stamps.write(args, 128 + index * 6, 1, 6);
+    constexpr uint32_t pages = 6 * NEMO_PANEL_DETAIL / 16;
+    stamps.write(args, Markers::w1_page + index * pages, Markers::detail / 16, pages);
 #ifdef NEMO_W1_STALLS
-    stamps.write(args, 416 + index, 7, 1);
+    stamps.write(args, Markers::stalls_page + index, 7, 1);
 #endif
 #endif
 #endif

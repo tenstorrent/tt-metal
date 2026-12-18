@@ -86,8 +86,9 @@ void kernel_main() {
         cb_pop_front(12, 9);
 #ifdef NEMO_GDP_STREAM
 #ifdef NEMO_PROFILE
-        if (i < 2048 && i % 512 >= 480) {
-            stamps.mark(8 + i / 512);
+        const uint32_t interval = rows == 4096 ? 1024 : 512;
+        if (i < 4 * interval && i % interval >= interval - 32) {
+            stamps.mark(8 + i / interval);
         }
 #endif
         if (i % 128 >= 96) {
@@ -181,8 +182,9 @@ void kernel_main() {
             }
 #ifdef NEMO_GDP_K_BLOCK
 #if defined(NEMO_GDP_STREAM) && defined(NEMO_PROFILE)
-            if (start < 2048 && (start + 64) % 512 == 0) {
-                stamps.mark(4 + start / 512);
+            const uint32_t interval = rows == 4096 ? 1024 : 512;
+            if (start < 4 * interval && (start + 64) % interval == 0) {
+                stamps.mark(4 + start / interval);
             }
 #endif
             stamps.accumulate(13, [&]() {

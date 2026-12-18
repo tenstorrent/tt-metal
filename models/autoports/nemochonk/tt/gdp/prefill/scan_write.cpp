@@ -69,9 +69,9 @@ void kernel_main() {
 #endif
 #ifdef NEMO_SCAN_DETAIL
         if (start % 128 == 0) {
-            stamps.mark(16 + start / 128);
+            stamps.mark(Markers::detail + start / 128);
         } else if (start % 128 == 120) {
-            stamps.mark(32 + start / 128);
+            stamps.mark(Markers::detail + NEMO_SCAN_DETAIL + start / 128);
         }
 #endif
         if (start < 128) {
@@ -124,13 +124,14 @@ void kernel_main() {
 #ifdef NEMO_GDP_PANELS
         if ((start + 8) % 64 == 0 || start + 8 >= rows) {
 #ifdef NEMO_PROFILE
-            if (rows == 2048 && (start + 8) % 512 == 0) {
-                stamps.mark(start / 512);
+            const uint32_t interval = rows == 4096 ? 1024 : 512;
+            if (rows == 4 * interval && (start + 8) % interval == 0) {
+                stamps.mark(start / interval);
             }
 #endif
 #ifdef NEMO_SCAN_DETAIL
             if (start % 128 == 120) {
-                stamps.mark(48 + start / 128);
+                stamps.mark(Markers::detail + 2 * NEMO_SCAN_DETAIL + start / 128);
             }
 #endif
             publish_panel(9, 1 + start / 64);
@@ -148,7 +149,8 @@ void kernel_main() {
 #endif
     stamps.write(sa, 88 + head);
 #ifdef NEMO_SCAN_DETAIL
-    stamps.write(sa, 398 + 3 * head, 1, 3);
+    constexpr uint32_t pages = 3 * NEMO_SCAN_DETAIL / 16;
+    stamps.write(sa, Markers::writer_page + pages * head, Markers::detail / 16, pages);
 #endif
 #ifndef NEMO_PACK_ROWS
     finish(first, 0);

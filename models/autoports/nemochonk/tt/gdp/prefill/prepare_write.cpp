@@ -62,6 +62,6 @@ void kernel_main() {
     }
 #ifdef NEMO_PROFILE
     constexpr auto tape = TensorAccessorArgs<1>();
-    stamps.write(tape, 320 + first * 6 + get_arg_val<uint32_t>(5));
+    stamps.write(tape, Markers::prep_page + first * 6 + get_arg_val<uint32_t>(5));
 #endif
 }

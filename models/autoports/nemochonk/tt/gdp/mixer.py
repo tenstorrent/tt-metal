@@ -436,18 +436,21 @@ class ProjectionPair:
                 + ([("NEMO_ORDERED_K", "1")] if ordered else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
                 + (
-                    [("NEMO_PANEL_DETAIL", "1")]
+                    [("NEMO_PANEL_DETAIL", str(rows // 128))]
                     if name == "io"
                     and cached
-                    and rows == 2048
+                    and rows in (2048, 4096)
                     and self.profile is not None
-                    and self.profile.shape[0] >= 416
+                    and self.profile.shape[0] >= prefill_op.PROFILE_ROWS
                     else []
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
                 + (
                     [("NEMO_W1_STALLS", "1")]
-                    if paired and share == 2 and self.profile is not None and self.profile.shape[0] == 456
+                    if paired
+                    and share == 2
+                    and self.profile is not None
+                    and self.profile.shape[0] == prefill_op.STALL_ROWS
                     else []
                 )
                 # Preserve the direct ring address on preparers. The mixed
