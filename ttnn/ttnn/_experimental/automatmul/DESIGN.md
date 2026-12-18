@@ -13014,6 +13014,30 @@ fastest on the device). Part of it is the harvest: the op places on the column m
 so the routes the doors share are not the modelled ones. Both read phases end 2-2.4 k cycles after the model's while the
 tails (last block's compute + writer) are 1 k shorter than priced (pcn 1: 2.0 k, pcn 2: 2.7 k measured).
 
+**1D_KGRID landed (PLN3, 2026-12-18; 73fbeceecbc).** On the head 0ed29737dc2 (CAL's clock per MeshDevice and FIT2's
+duty form, piece 10, which removed the 75 W clock error behind the pcn 1 -> pcn 2 move above) the door factor between
+kresp_clock's grid points moves two picks, both on the Galaxy, both measured faster: tra_m32 prep pcn 2 ibw 8 1x2 tt near
+(the head's pick, 13.752 priced) -> pcn 1 ibw 16 tt near (13.728), and il_q27_inproj_m128 prep under the fabric bit
+ibw 32 -> 16 (72.720 -> 72.412). Prices only: glx sub84 / sub86o prep -1.5 / -1.0 %, glx tra_m32 fabric on -0.7 %, qb2
+t5120_m128 prep +1.6 % (every die). Default on; debug hook 1D_KGRID=0: the nearest grid point's factor (A / B only).
+test_automatmul_door_clock steps every configuration at 25 MHz. Offline vs 0ed29737dc2 (model mode): 332 / 498 / fabric
+on 1 / 0 / 1 picks (above); 551 accuracy model stamped -0.010 / 0.065 -> -0.009 / 0.064, solved +0.004 / 0.055 (same),
+die mode stamped -0.008 / 0.065 -> -0.008 / 0.064, solved +0.005 / 0.056 (same) (with the straddle term above); clock scans
+at 25 MHz 1.35-0.8 GHz: 0 rises (105 1D-picked cases, 18 door_clock configurations); determinism bit-identical (3 reps
+on fresh threads, fabric on); planning max 74 ms; krn audit of both moved programs clean (doors OK, RVL SAFE, writes
+posted), fabric off and on.
+
+- Device (round 2; tree pln3_73fbeceecbc = this change on 0ed29737dc2, gated build, -Werror; template v2, reset first, end
+  reset served, host reset on exit; `scratchpad/pln3/dev/out_29189{6,7}`). Galaxy 291896 (bh-glx-110-a09u20 dies 1
+  (0x3ffb) and 0 (0x3fbf)), ABBA new / old / tt, us: tra_m32 prep (the device planner's pick: pcn 1 ibw 16 tt near)
+  13.626 / 13.624 vs pcn 2 ibw 8 1x2 13.742 / 13.739 (d1, **0.992**), 13.541 / 13.532 vs 13.752 / 13.751 (d0, **0.984**);
+  tt-metal 14.257 / 14.235, 14.324 / 14.206 (0.956 / 0.951). il_q27_inproj_m128 prep under FABRIC_BIT=1 (the planner's
+  ibw 16, dedicated in0 sender) 71.512 / 71.394 vs ibw 32 73.131 / 73.122 (d1, **0.977**), 73.978 / 73.877 vs 75.464 /
+  75.480 (d0, **0.980**); tt-metal 83.16 / 83.39, 85.97 / 85.84 (0.858 / 0.861). PCC 0.999963-0.999965 every arm.
+  test_automatmul_door_clock (every configuration at 25 MHz steps) 9 passed and test_automatmul_plan_determinism 1 passed
+  on the Galaxy and on QB2 291897 (qb2-120-p01t01), whose tra_m32 pick is unchanged (pcn 2 ibw 8 near, 13.72 / 13.67 on
+  d0 / d1). Both moves faster than the picks they replace and under tt-metal's best.
+
 **PLN3-1, the in-situ door rate: the column model's routes on a 7-west die (found, not priced).** QB2 291897
 (qb2-120-p01t01 d1, mask 0x3fd7, 7 west; tree pln3_73fbeceecbc; template v2, reset first, end reset served) repeats
 291303's d0 on another 7-west die: tra_m32 prep pcn 1 ibw 16 near 13.642 / 13.645, pcn 2 ibw 16 1x2 near 13.979 / 13.981
@@ -14073,12 +14097,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   over-prices full-die near layouts (t5120_m128 prep 1D -> BANDS, glx priced 80.9 -> 97.0 us); by the user's harvest
   decision a margin is for cells that would otherwise be over tt-metal, and none is. Beyond it the least-loaded doors run
   about 4 % over the price (ramp and a small uniform loss), FIT4's block-period side.
-- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
-  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1) is monotone at every clock; in model mode it
-  moves glx sub86o prep amm -> tt near (measured 0.994 / 1.000), glx il_q27_inproj fabric on (0.979) and glx tra_m32
-  prep pcn 1 -> pcn 2 1x2, 0.4-3.0 % slower (291302) and 1.3 % (290746). The tra move is the Galaxy clock solve (pcn 1
-  solved 1.324 vs 1.346 stamped; at the stamped or any pinned clock 1D_KGRID keeps pcn 1) plus PLN3-1; held until one of
-  the two is priced.
+- **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points.** CLOSED (PLN3, §2.61): 1D_KGRID
+  landed on 0ed29737dc2; its two moves (Galaxy tra_m32 prep pcn 2 ibw 8 -> pcn 1 ibw 16, il_q27_inproj prep under the
+  fabric bit ibw 32 -> 16) measure 0.984-0.992 and 0.977-0.980 of the picks they replace (291896).
 - **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.54): priced from its data
   movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
@@ -16140,6 +16161,15 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - Next: the per-block zones were lost to the profiler buffer (block 1-2 stamps of 64 requests per core fill it before
     block 1's I1_BAR); rerun with 16 stamped requests per core and blocks 0-3 zoned only, then price the rows' share of
     the doors with the credit window as the slot count (a closed form in the window, not a queue test).
+  **FIT4 (2026-12-18): the zones are in (exabox 291729, qb2-120-p03t06 d0 at 1.35 GHz, tree 8c47acd3797, FIT2's
+  fit2_zones.py: 16 stamped requests of block 1 per core and every block's I1_* / X_* zones, 20 / 10 blocks complete; out
+  /data/tcheda/ibwx/out_291729 prof_h8on / h8off / h16on / h16off, an/fz_an.py).** il_head_m32 in place pcn 20 1 x 4
+  blind, 97 readers. ILNOC1 on, ibw 8: kernel end 1.164 / 1.177 M cycles (BRISC / NCRISC; 862 / 872 us), steady block
+  period 56.6-59.4 k from block 6, each block's landings spread over ~0.1 M (about two blocks) between the first and the
+  last reader, block 0's own 9 k .. 162 k; ibw 16: 1.220 / 1.237 M, period 122-130 k. ILNOC1 off: blocks land in pairs
+  (a 10-11 k step then a 70-150 k step: the readers run two blocks ahead in turns), 1.215 / 1.229 M (ibw 8), 1.225 /
+  1.240 M (ibw 16). The head prices on 925.1 / 928.4 us (ibw 8 / 16; +6 / +3 % over the zoned NCRISC end) and off
+  1106.8 / 1107.2 us (+23 / +21 %): DBK-1's tail is the larger miss with ILNOC1 off (not the default).
 - **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
   39 pick moves offline: land with their own device ABBA.
 - **FIT2-3 (CLOSED 2026-12-18, FIT4): the harvest margin on the Galaxy is right, not an over-price.** About half the
