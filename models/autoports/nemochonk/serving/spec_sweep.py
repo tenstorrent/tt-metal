@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
-from ..tt.dispatch import SENSITIVE_W1, ring_option, service_options
+from ..tt.dispatch import protected_w1, ring_option, service_options
 from . import shadow
 from .adapter import DUAL_BALANCE, DUAL_PHASES, DUAL_VC
 from .check_server import server
@@ -158,7 +158,7 @@ def main():
     launch = flags(args)
     profile.update(shared_metadata(args))
     if args.protect_shared:
-        profile["protected_shared_layers"] = sorted(SENSITIVE_W1)
+        profile["protected_shared_layers"] = sorted(protected_w1(args.protect_4k))
     if args.dual:
         profile["split_experts"] = dict(
             balance=DUAL_BALANCE,

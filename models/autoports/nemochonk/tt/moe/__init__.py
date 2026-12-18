@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import ttnn
 
 from ..dense import BF16, Exchange, Wide, args, coords, flat, ring, stream
-from ..dispatch import BATCH_BFP8_W1, BFP8_W1, SENSITIVE_W1
+from ..dispatch import BATCH_BFP8_W1, BFP8_W1, protected_w1
 from ..terminal.head import compute
 from . import layout
 from .reader_rows import reserve
@@ -278,7 +278,7 @@ class MoE:
     test_w1 = False
     sort_shared = os.environ.get("NEMO_SORT_SHARED") == "1"
     bfp8_w1 = BFP8_W1
-    sensitive_w1 = SENSITIVE_W1
+    sensitive_w1 = protected_w1(os.getenv("NEMO_PROTECT_4K") == "1")
     protect_shared = os.environ.get("NEMO_PROTECT_SHARED") == "1"
     batch_native_w1 = BATCH_BFP8_W1
 

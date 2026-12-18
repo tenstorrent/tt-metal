@@ -21,11 +21,18 @@ BFP8_W1 = W1_MODE != "0"
 BATCH_BFP8_W1 = W1_MODE == "2"
 # Highest isolated shared W1 residual errors on fixed short inputs.
 SENSITIVE_W1 = frozenset((45, 32, 36, 41))
+# reference.protection on the contiguous 4096-row projection trace.
+# Cover at least 80% of the sum of squared relative residual errors.
+CONTEXT_W1 = frozenset((23, 25, 27, 30, 32, 34, 36, 41, 43, 45, 59, 61, 64, 66))
 DEFAULT_TRACE_BYTES = 64_000_000
 INTERMEDIATE_TRACE_BYTES = 16_000_000
 PACKED_TRACE_BYTES = 96_000_000
 WIDE_TRACE_BYTES = 160_000_000
 TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 8: 160_000_000, 16: 192_000_000}
+
+
+def protected_w1(extended):
+    return CONTEXT_W1 if extended else SENSITIVE_W1
 
 
 def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False):
@@ -42,13 +49,17 @@ def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False)
 def shared_environment(args):
     if args.protect_shared and not args.shared_w1:
         raise ValueError("--protect-shared requires --shared-w1 1 or 2")
+    trace = getattr(args, "protect_4k", False)
     sort_shared = getattr(args, "sort_shared", False)
+    if trace and not (args.protect_shared and not sort_shared):
+        raise ValueError("--protect-4k needs --protect-shared and original channel order")
     if sort_shared and not args.shared_w1:
         raise ValueError("--sort-shared requires --shared-w1 1 or 2")
     return dict(
         NEMO_BFP8_W1=str(args.shared_w1),
         NEMO_PROTECT_SHARED=str(int(args.protect_shared)),
         NEMO_SORT_SHARED=str(int(sort_shared)),
+        NEMO_PROTECT_4K=str(int(bool(trace))),
     )
 
 
@@ -66,6 +77,11 @@ def service_options(parser):
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Order native shared W1 channels by norm within each TP rank, including matching W2 columns.",
+    )
+    parser.add_argument(
+        "--protect-4k",
+        action=argparse.BooleanOptionalAction,
+        help="Extend BF16 W1 coverage to the sensitive projections measured on the 4096-row trace",
     )
     parser.add_argument(
         "--protect-shared",

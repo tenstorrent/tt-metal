@@ -17,7 +17,7 @@ import torch
 
 from .. import floors
 from ..eval.common import collect_metrics, counter_delta
-from ..tt.dispatch import HEAD_PRECISION, SENSITIVE_W1, W1_MODE, ring_option, service_options
+from ..tt.dispatch import HEAD_PRECISION, W1_MODE, protected_w1, ring_option, service_options
 from . import shadow
 from .check_server import server
 from .launch import NAME, interleave_options, options, sampling_options
@@ -48,10 +48,13 @@ def shared_metadata(args):
     return dict(
         shared_w1=mode,
         protect_shared=protected,
+        **({"protect_4k": True} if getattr(args, "protect_4k", False) else {}),
         **({"sort_shared": True} if getattr(args, "sort_shared", False) else {}),
         bfp8_w1=mode != 0,
         batch_bfp8_w1=mode == 2,
-        bfp8_shared_layers=(floors.MOE - len(SENSITIVE_W1) * protected) if mode else 0,
+        bfp8_shared_layers=(floors.MOE - len(protected_w1(getattr(args, "protect_4k", False))) * protected)
+        if mode
+        else 0,
     )
 
 
@@ -97,6 +100,7 @@ def flags(args):
         "bf16_million",
         "shadow_v",
         "protect_shared",
+        "protect_4k",
         "sort_shared",
     ):
         value = getattr(args, key, None)

@@ -10,7 +10,7 @@ import torch
 
 from .. import floors
 from ..tt.cache_size import CacheSize, ConversationPool, default_tokens
-from ..tt.dispatch import SENSITIVE_W1
+from ..tt.dispatch import protected_w1
 
 # Match the split expert trials. VC overrides only apply at 512 rows and above.
 DUAL_PHASES = 2
@@ -19,17 +19,18 @@ DUAL_VC = "one"
 
 
 def verify_shared(model, mode, protected):
+    sensitive = protected_w1(os.getenv("NEMO_PROTECT_4K") == "1")
     count = 0
     # E belongs to the preceding mixer in the checkpoint. Match the
     # index supplied to MoE by Model, one below the execution index.
     for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True), start=-1):
         if kind != "E":
             continue
-        native = bool(mode) and not (protected and i in SENSITIVE_W1)
+        native = bool(mode) and not (protected and i in sensitive)
         if (layer.short_w1 is not None, layer.batch_native_w1) != (native, native and mode == 2):
             raise ValueError(f"Incorrect shared W1 layout at layer {i}")
         count += native
-    if count != floors.MOE - len(SENSITIVE_W1) * protected:
+    if count != floors.MOE - len(sensitive) * protected:
         raise ValueError("Incomplete shared W1 layer coverage")
     print("Verified native shared W1 layers", count, "mode", mode, flush=True)
 

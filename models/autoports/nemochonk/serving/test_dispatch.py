@@ -211,6 +211,39 @@ class TestDispatch(unittest.TestCase):
         with patch("sys.stderr"), self.assertRaises(SystemExit):
             options(["--shared-w1", "0", "--protect-shared"])
 
+    def test_4k_protection(self):
+        from ..tt.dispatch import protected_w1
+        from . import spec_sweep
+        from .adapter import verify_shared
+        from .sweep import shared_metadata
+
+        flags = ["--shared-w1", "2", "--protect-shared", "--protect-4k"]
+        for bad in (["--protect-4k"], [*flags, "--sort-shared"], [*flags, "--no-protect-shared"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(bad)
+        with patch("sys.argv", ["spec_sweep", "goldens", "--dry-run", *flags]), patch("builtins.print") as out:
+            spec_sweep.main()
+        profile = json.loads(out.call_args.args[0])
+        selected = protected_w1(True)
+        self.assertTrue(protected_w1(False) < selected)
+        self.assertEqual(profile["protected_shared_layers"], sorted(selected))
+        args = options(profile["flags"])
+        self.assertEqual(shared_metadata(args)["bfp8_shared_layers"], 28 - len(selected))
+        with TemporaryDirectory() as folder:
+            env, _ = command(args, folder)
+        self.assertEqual(env["NEMO_PROTECT_4K"], "1")
+        pattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+        layers = []
+        for i, kind in enumerate(pattern):
+            enabled = i - 1 not in selected
+            layers.append(SimpleNamespace(short_w1=object() if enabled else None, batch_native_w1=enabled))
+        with patch.dict(os.environ, env):
+            model = SimpleNamespace(pattern=pattern, layers=layers)
+            verify_shared(model, 2, True)
+            layers[min(selected) + 1].short_w1 = object()
+            with self.assertRaisesRegex(ValueError, "Incorrect shared W1"):
+                verify_shared(model, 2, True)
+
     def test_optional_256(self):
         from ..tt.dispatch import prompt_buckets
 

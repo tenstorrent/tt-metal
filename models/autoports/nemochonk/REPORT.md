@@ -1,4 +1,4 @@
-Current item: Isolate agent KL regression with split experts | Started 2026-12-18T21:08:56Z | Next: Select passing shared-expert and GDP precision and confirm all four gates | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Rank shared W1 precision by isolated residual error on contiguous 4K | Started 2026-12-18T21:11:15Z | Next: Apply a layer budget and compare speed and accuracy | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -487,27 +487,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 20:32:01 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1179 completed attempts, including 125 nonzero exits. See entries [1–800](device_jobs.csv), 801–1179 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 21:12:23 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1195 completed attempts, including 127 nonzero exits. See entries [1–800](device_jobs.csv), 801–1195 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,757.9493 API-equivalent · 3,270,596,650 tokens
+$1,807.6811 API-equivalent · 3,357,774,877 tokens
 
-19.3372 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+20.0101 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3261890998 | 3233966715 | 0 | 6009313 | 3267900311 | 1757.3535 | 95.0793 |
+| gpt-6.3-astra | 3348901220 | 3319897002 | 0 | 6177318 | 3355078538 | 1807.0853 | 99.4075 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3264568557 | 3236570447 | 0 | 6028093 | 3270596650 | 1757.9493 | 19.3372 |
+| Total (elapsed) | 3351578779 | 3322500734 | 0 | 6196098 | 3357774877 | 1807.6811 | 20.0101 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1290417576 | 1279881449 | 0 | 1965991 | 1292383567 | 674.8812 | 19.3372 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 510168361 | 505556206 | 0 | 1027951 | 511196312 | 280.2378 | 19.1328 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 714729804 | 708665850 | 0 | 1419549 | 716149353 | 388.7599 | 18.7987 |
+| main | 1343602058 | 1332553304 | 0 | 2040585 | 1345642643 | 703.0348 | 20.0101 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 510610795 | 505997718 | 0 | 1028263 | 511639058 | 280.4342 | 19.6224 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 721900880 | 715664432 | 0 | 1439413 | 723340293 | 393.7339 | 19.9968 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 746575257 | 739863210 | 0 | 1595822 | 748171079 | 413.4745 | 18.6888 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 19.1218 |
-| Total (elapsed) | 3264568557 | 3236570447 | 0 | 6028093 | 3270596650 | 1757.9493 | 19.3372 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 772787487 | 765681548 | 0 | 1669057 | 774456544 | 429.8824 | 19.7967 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 19.9815 |
+| Total (elapsed) | 3351578779 | 3322500734 | 0 | 6196098 | 3357774877 | 1807.6811 | 20.0101 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1059,8 +1059,26 @@ $1,757.9493 API-equivalent · 3,270,596,650 tokens
 | Compare prompt expert overlap across all 28 layers on the release weight layout | 1369314 | 1359596 | 0 | 3131 | 1372445 | 0.7468 | 0.0244 |
 | Map cold BF16 million-token latency by context range and establish stage targets | 2200919 | 2183814 | 0 | 3482 | 2204401 | 1.1496 | 0.0275 |
 | Capture native BF16 long attention during a synchronized prompt replay | 1180233 | 1173149 | 0 | 3138 | 1183371 | 0.6515 | 0.0201 |
-| Check million-token stage timings, update measured floors and compare replay projections | 2043645 | 2032739 | 0 | 1876 | 2045521 | 0.9754 | 0.0171 |
-| Total (elapsed) | 3264568557 | 3236570447 | 0 | 6028093 | 3270596650 | 1757.9493 | 19.3372 |
+| Check million-token stage timings, update measured floors and compare replay projections | 3749959 | 3733025 | 0 | 4021 | 3753980 | 1.7895 | 0.0303 |
+| Allocate suffix snapshots before capture and rerun BF16 million-token replay | 3727303 | 3636159 | 0 | 4861 | 3732164 | 2.3781 | 0.0363 |
+| Screen B16 attention choices against the unpack improvement and check precision candidates | 2996571 | 2952147 | 0 | 3881 | 3000452 | 1.6915 | 0.0166 |
+| Reduce batched expert traffic on split weights and measure the remaining DRAM gap | 5596005 | 5474334 | 0 | 14277 | 5610282 | 3.7342 | 0.0667 |
+| Overlap prompt MoE projection startup and expert routing | 6610687 | 6530970 | 0 | 14182 | 6624869 | 3.8174 | 0.0564 |
+| Qualify the paired multicast ring with BF16 KV and live prompt traces | 4148100 | 4108794 | 0 | 10758 | 4158858 | 2.3883 | 0.0392 |
+| Integrate the winning single-row schedule and compare B16 dispatches | 13606057 | 13523277 | 0 | 18843 | 13624900 | 6.8253 | 0.0775 |
+| Repair the B16 tagged histogram completion barrier and diagnose the stalled trace | 5431437 | 5403198 | 0 | 9367 | 5440804 | 2.7619 | 0.0315 |
+| Test exact mixed GDP projection reuse in padding columns | 6107949 | 6059485 | 0 | 12474 | 6120423 | 3.3105 | 0.0602 |
+| Verify adapter prefix replay on the SWE KV pool | 889159 | 803571 | 0 | 3336 | 892495 | 1.1396 | 0.0247 |
+| Select million-context BF16 key-read routing | 1601015 | 1561746 | 0 | 5680 | 1606695 | 1.1661 | 0.0275 |
+| Bound split MoE prompt critical path at T4096 | 3352281 | 3304856 | 0 | 8511 | 3360792 | 2.0418 | 0.0329 |
+| Design early release of routed prompt groups | 2824629 | 2779245 | 0 | 4642 | 2829271 | 1.6605 | 0.0255 |
+| Overlap the W2 latent column with prompt route planning | 6278238 | 6102900 | 0 | 11419 | 6289657 | 4.3006 | 0.0351 |
+| Check rolling GDP projection and half-width decay on all layers | 4337046 | 4296278 | 0 | 11487 | 4348533 | 2.5041 | 0.0292 |
+| Qualify a B16 BF16 conversation pool with 32 recurrent snapshots | 5183411 | 5150046 | 0 | 10688 | 5194099 | 2.7545 | 0.0273 |
+| Check protected W1 and split expert precision against the four accuracy gates | 3516897 | 3500880 | 0 | 5238 | 3522135 | 1.7380 | 0.0155 |
+| Isolate agent KL regression with split experts | 5816980 | 5780885 | 0 | 10632 | 5827612 | 3.0264 | 0.0389 |
+| Rank shared W1 precision by isolated residual error on contiguous 4K | 3280143 | 3261230 | 0 | 5584 | 3285727 | 1.6792 | 0.0186 |
+| Total (elapsed) | 3351578779 | 3322500734 | 0 | 6196098 | 3357774877 | 1807.6811 | 20.0101 |
 <!-- cost-end -->
 
 ## Experiments from 20:28 UTC, 18 December
@@ -1147,4 +1165,10 @@ Concurrent flow-control and paired matmul changes for million-token prompt atten
 
 1797627840 at 2c62ee5e9e ran in 0.041 h, all eight BF16-expanded proxies exact at P811008. Adding both striping and load balancing to binned pilot (1797622852) reduced host time 26.538→20.625 µs/query, index 20.921→15.291, shared stream 16.668→11.083. Native BF16 prompt integration pending.
 
-21:09 UTC. **Reject** the proposed split weights plus both shadow V and protected shared W1 in 1797627990 at 793d5b20e9. Device run 0.0345 h. All 1920 saved logit rows read back and rescored. Mean KL/p95/top-1 short .001624/.004750/98.76%, suffix .001493/.004284/99.44%, long .002106/.004664/98.34%, agent .002636/.011472/99.22%. Fails the 0.010000 agent p95 limit. Earlier scheduled trials at this precision are diagnostics only. Retain passing references 1797616852 for standard and 1797621161 for 1M. Isolate shared W1 and GDP independently at the same B16 geometry and check the full BF16 projection control there. Estimated 0.10 h CPU + 0.11 h device, restoring 24 shared matrices costs 138 µs/step at peak, restoring all GDP V-protected projections costs ~626 µs. Require the same bounds on all four cases.
+21:09 UTC. **Reject** the proposed split weights plus both shadow V and protected shared W1 in 1797627990 at 793d5b20e9. Device run 0.0345 h. All 1920 saved logit rows read back and rescored. Mean KL/p95/top-1 short .001624/.004750/98.76%, suffix .001493/.004284/99.44%, long .002106/.004664/98.34%, agent .002636/.011472/99.22%. Fails the 0.010000 agent p95 limit. Earlier scheduled trials at this precision are diagnostics only. Retain passing references 1797616852 for standard and 1797621161 for 1M. Isolate shared W1 and GDP independently at the same B16 geometry and check the full BF16 projection control there. Estimated 0.10 h CPU + 0.11 h device, restoring 24 shared matrices costs 138 µs/step at peak, restoring the 104284 BFP8_B GDP columns costs 586.6 µs of useful traffic. Require the same bounds on all four cases.
+
+21:10 UTC. Relative to 1797621161 the KL increase in 1797627990 is concentrated on individual agent predictions, e.g. +0.06418 at 34001, with matching top token. Position 34283 flips top1 from “ omit” to “ remain”. reference.outliers measured mean teacher KL .001770/.002228/.002416/.002636 for 1797621161/1797616852/1797624985/1797627990, respective maxima .04101/.07626/.19607/.09984. CPU analysis 0.024 h. New estimate 0.11 h CPU and 0.035 h board. Rank shared W1 layers on the 4096-token diagnostic from reference/prompt_trace.py using the squared residual error injected by each layer in isolation. Keep enough BF16 to remove 80% of the squared error on those inputs. Each layer costs 5.76 µs B1 at 512 GB/s. Test without changing the reference or the evaluation gates.
+
+21:13 UTC. CPU measurement took 108.43 s. W1 matrices 45, 32, 30, 36, 41, 34, 27, 43, 61, 66, 59, 64, 25 and 23 in decreasing order cover 80.079% of 0.000104738 summed squared error over all 28 shared expert residuals in the fp4096 trace. The other 14 matrices could retain BFP8_B and save up to 80.64 µs per step relative to full BF16 W1. The largest relative residual error was 0.003531 at 45. Sorting by norm would lower total energy 8.59% but requires 15 protections to reach 80% and changes the accumulation order. Keep the original order. The --protect-4k switch is additional to --protect-shared. Measured CPU integration and checks 0.037 h overlapping the trace. 215+7 tests passed including negative counts, layer identity, pinned launch args and floor metadata.
+
+21:13 UTC. 1797628115 2fd3e06a9c single-plane 1:16 completed 4447 timed decode steps on device, 0 on host. B16 T128/4096/32768 per-user 44.44/27.33/28.44 tokens/s. Mean TTFT 0.459/5.970/43.861 s. After first tokens at T32768 all contexts occupied only one decode lane at once. Total 25.36 tokens/s including interleaved prefill vs 26.55 under 1:8 vs 29.46 original. At T4096 total 158.28 vs 173.05 and 192.72. Wall and fairness need both metrics. Device 0.079 h, no preemptions or recomputation. Counts verified from the saved route audit. See .work/http8115.md.
