@@ -534,7 +534,14 @@ class Qwen4ForCausalLM:
     model_capabilities = _caps(BACKEND)
     decode_input_update_contract = 1
 
-    def __init__(self, hf_config, mesh_device, max_batch_size, max_seq_len):
+    def __init__(
+        self, hf_config=None, mesh_device=None, max_batch_size=SLOTS, max_seq_len=32768, *, vllm_config=None, prefix=""
+    ):
+        # vllm_config/prefix, embed_input_ids, forward, compute_logits exist only for vLLM's model-protocol check of the
+        # checkpoint architecture (ModelConfig validation runs before the plugin's TT<arch> rewrite). The plugin builds
+        # the adapter through initialize_vllm_model.
+        if vllm_config is not None:
+            raise TypeError("Qwen4ForCausalLM is built by vllm-tt-plugin through initialize_vllm_model")
         from prefill import Qwen4Prefill  # noqa: F401  (import check before the long weight load)
         from qwen4_ref import DEFAULT_CKPT, Qwen4Ref
         from weights import Qwen4Weights, dram_used_per_chip
@@ -574,6 +581,15 @@ class Qwen4ForCausalLM:
         self.stats = dict(prefill_rows=0, prefill_tokens=0, prefill_s=0.0, continuations=0, restores=0, recompute=0)
         self.host_decode_steps = 0
         self.decode_steps = 0
+
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("TT adapter: use prefill_forward / decode_forward")
+
+    def forward(self, input_ids, positions, **kwargs):
+        raise NotImplementedError("TT adapter: use prefill_forward / decode_forward")
+
+    def compute_logits(self, hidden_states):
+        raise NotImplementedError("TT adapter: use prefill_forward / decode_forward")
 
     # -- factory / sizing ------------------------------------------------------------------------------------------
     @classmethod
