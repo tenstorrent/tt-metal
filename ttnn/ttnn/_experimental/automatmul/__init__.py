@@ -784,7 +784,8 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if prefetcher_pipes:
             raise ValueError("automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; automatmul reads "
                              "the weight from DRAM itself: drop the prefetcher for this call, or pass fallback=True")
-        return _matmul(a, w, plan=plan, **{k: v for k, v in kw.items() if k not in ("prefetcher_pipes", "extra")})
+        return _matmul(a, w, plan=plan, linear_call=linear_call,
+                       **{k: v for k, v in kw.items() if k not in ("prefetcher_pipes", "extra")})
     except (ValueError, TypeError, NotImplementedError) as e:
         if not _fallback_on(fallback) or "trace capture" in str(e):
             raise
@@ -822,7 +823,7 @@ def _check_config_grid(a, program_config, sub_device_id):
 
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
-            global_cb, sub_device_id, in0_column_offset):
+            global_cb, sub_device_id, in0_column_offset, linear_call=False):
     if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
         raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
@@ -899,7 +900,10 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         out_mm = output_tensor
         # NAT12b: program_config.untilize_out -> a row-major output written by the programs (C++: 1D / 2D; elsewhere
         # converted after, recorded in last_info io); tt-metal's own untilize_out is wrong on BH
-        untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
+        # (as tt-metal: ttnn.linear builds its MatmulParams with untilize_out false, so only ttnn.matmul honours it;
+        # GCB4, QB2 292977)
+        untilize = (output_tensor is None and not linear_call and
+                    bool(getattr(program_config, "untilize_out", False)))
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
         if py_io:
             _log_io(py_io)

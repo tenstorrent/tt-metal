@@ -321,6 +321,15 @@ RM_CASES = {  # (M, K, N, plan, weight in place (raw ttnn tensor: permuted outpu
 }
 
 
+def test_rm_linear_ignores_untilize_out(device):
+    """ttnn.linear ignores program_config.untilize_out (its MatmulParams take untilize_out false): amm.linear too"""
+    M, K, N = 64, 1024, 1024
+    torch.manual_seed(7)
+    a = ttnn.from_torch(torch.randn(1, 1, M, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = amm.prepare_weight(device, torch.randn(K, N) / 32, dtype=ttnn.bfloat8_b)
+    assert amm.linear(a, w, program_config=_pc1d_untilize(device, M, N, K)).layout == ttnn.TILE_LAYOUT
+
+
 @pytest.mark.parametrize("out", ["dram", "l1"])
 @pytest.mark.parametrize("odt", ["bf16", "fp32"])
 @pytest.mark.parametrize("case", list(RM_CASES))
@@ -333,7 +342,8 @@ def test_rm_untilize_out(device, case, odt, out):
     w = (ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device) if raw else
          amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2"))
     mc = ttnn.DRAM_MEMORY_CONFIG if out == "dram" else ttnn.L1_MEMORY_CONFIG
-    y = amm.linear(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc, plan=plan)
+    # (untilize_out is ttnn.matmul's: ttnn.linear ignores it, and so does amm.linear)
+    y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc, plan=plan)
     assert y.layout == ttnn.ROW_MAJOR_LAYOUT
     info = amm.last_info(w) or {}
     assert not any("to_layout" in s for s in (info.get("io") or [])), info.get("io")  # written row-major
@@ -371,7 +381,7 @@ def test_rm_tt_untilize_defect(device):
     a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     try:
-        y = ttnn.linear(a, w, program_config=_pc1d_untilize(device, M, N, K))
+        y = ttnn.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K))
         print(f"TT_UNTILIZE_PCC {pcc(ttnn.to_torch(y).float().reshape(1, 1, M, N), a_t.float() @ w_t.float()):.5f} "
               f"layout {y.layout}")
     except Exception as e:  # noqa: BLE001
