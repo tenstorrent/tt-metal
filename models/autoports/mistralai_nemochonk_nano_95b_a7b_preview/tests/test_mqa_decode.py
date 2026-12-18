@@ -10,6 +10,7 @@ caches with the history 0..t-1 (golden projections), run one decode step at posi
 Mode "time": per-step time over context and batch (traced replay), random cache contents.
 Run: python tests/test_mqa_decode.py [correct|time]  (through tools/devjob.sh)
 """
+import os
 import sys
 import time
 
@@ -202,7 +203,7 @@ def main_time():
         BS = C.block_size_for(nd)
         cases = ((1, 4096), (1, 32768), (16, 4096), (16, 32768), (1, 131072), (16, 131072), (1, 1048576))
         if len(sys.argv) > 2:
-            cases = cases[: int(sys.argv[2])]
+            cases = [cases[int(i)] for i in sys.argv[2].split(",")]
         for batch, ctx in cases:
             per = (ctx + 1 + BS - 1) // BS
             nb = per * batch + 4
@@ -237,7 +238,17 @@ def main_time():
             ttnn.release_trace(mesh, tid)
             dec.run()
             ttnn.synchronize_device(mesh)
-            tr = dec.prog.read_trace()[0]
+            trs = dec.prog.read_trace()
+            if os.environ.get("MQA_TRACE_DETAIL"):
+                # per chip (own clock): CCL core and user 0's leader / core 1, ticks since the chip's first event
+                for chip, trc in sorted(trs.items()):
+                    t0c = min(tt for c in trc.values() for evs in c.values() for _, tt in evs)
+                    for core in sorted(trc):
+                        if core in [(dec.ccl_core.x, dec.ccl_core.y), (0, 0), (1, 0)]:
+                            for risc, evs in sorted(trc[core].items()):
+                                print(f"  DETAIL chip{chip} core{core} {risc}: "
+                                      + " ".join(f"{e:x}@{(tt - t0c) & 0xFFFFFFFF}" for e, tt in evs), flush=True)
+            tr = trs[0]
             # per (risc, event): max over cores of the time since the earliest event (wall-clock ticks)
             allt = [tt for c in tr.values() for evs in c.values() for _, tt in evs]
             stages, span = {}, 0

@@ -6,52 +6,93 @@ positions per query (all positions while t < 2048). Math as in doc/ARCH.md §3; 
 (matches `reference/model.py` `Reference.mqa` exactly, max diff 0.0 on 2200 tokens).
 
 Files: `golden.py` (fp32 parts), `cache.py` (paged caches, page copy kernel), `prefill.py` (ttnn ops),
-`decode.py` + `kernels/mqa_decode_role.cpp` (fused decode stage), tests `tests/test_mqa_prefill.py`,
-`tests/test_mqa_decode.py`, op probe `tests/probe_mqa_ops.py`.
+`decode.py` + `kernels/mqa_decode_role.cpp` + `kernels/mqa_ccl_role.cpp` (fused decode stage),
+`kernels/mqa_decode_common.hpp` (layout constants shared with decode.py), tests `tests/test_mqa_prefill.py`
+(`long` mode: 32K selection check + timings), `tests/test_mqa_decode.py` (`time` mode), op probe
+`tests/probe_mqa_ops.py`.
 
-## Caches (cache.py)
+Package API (`tt/mqa/__init__.py`): `allocate_mqa_caches(mesh, mqa_blocks, num_kv_blocks, block_size=None)
+-> {block_idx: MQACache}`, `prepare_mqa_weights(mesh, block)`, `mqa_prefill(...)`, `MQACache`, `num_blocks_for`.
 
-Per MQA layer, replicated on every chip:
+## Caches: sharded by sequence (cache.py)
 
-| tensor | layout | bytes / token |
-|---|---|---|
-| `kv`  | ROW_MAJOR bf16 `[num_blocks * B, 512]`, row = `K(256) \| V(256)` | 1024 |
-| `idx` | TILE bfp8_b `[num_blocks, 1, B, 128]` (indexer keys after LayerNorm) | 136 |
+vLLM block size B = 32 x ND (128 on the 1x4 mesh). Chip c holds positions [32c, 32c+32) of every block; position
+p lives on chip `(p % B) // 32` at local row `pt[p // B] * 32 + p % 32`. Per chip and MQA layer:
 
-Block size B = 64 (multiple of 32; vLLM block tables index both tensors). Physical row of position p:
-`pt[p // B] * B + p % B`. A row of `kv` is one 1 KB NoC read, which is what the decode gather needs (2048 random rows
-per user per layer); the key tiles hold 32 positions so the indexer streams whole tiles.
+| tensor | layout | bytes / token (mesh) | per chip |
+|---|---|---|---|
+| `kv`  | ROW_MAJOR bf16 `[num_blocks * 32, 512]`, row = `K(256) \| V(256)` | 1024 | 256 |
+| `idx` | TILE bfp8_b `[num_blocks, 1, 32, 128]` (indexer keys after LayerNorm) | 136 | 34 |
 
-Capacity: 1160 B per token per layer per chip, 9.28 KB per token per chip over the 8 layers.
-`num_blocks_for(free_bytes_per_chip, B)` sizes the pool from measured free DRAM; with ~16 GB free per chip that is
-~1.7 M cached tokens (all users together). `allocate(mesh, num_blocks, B)` / `allocate_all(...)` allocate.
-Helpers: `fill_kv`, `fill_idx` (contiguous -> paged), `gather_kv`, `gather_idx` (paged -> contiguous), one
-generic_op each (`kernels/page_copy_role.cpp`).
+290 B per token per layer per chip, 2.32 KB per token per chip over the 8 layers: ~1.3 M cached tokens (all users
+together) in ~3 GB per chip. `num_blocks_for(free_bytes_per_chip, reserve_frac, layers)` sizes the pool from measured
+free DRAM; `allocate(mesh, num_blocks)`, `allocate_all`, `allocate_mqa_caches` allocate. A `kv` row is one 1 KB NoC
+read (the decode gather); a key tile holds the chip's 32 positions of a block, so the indexer streams whole tiles.
+Helpers (one generic_op each, `kernels/page_copy_role.cpp`): `fill_kv`, `fill_idx` (contiguous -> paged; every chip
+writes only its own rows), `gather_kv`, `gather_idx` (paged -> contiguous in position order: local copy, then
+all_gather on the row dim).
 
 ## Sharding decision (decode)
 
-Bytes each chip must read per user per layer and step (t = context):
+Bytes each chip must read per user per layer and step (indexer keys of all cached positions + K|V rows of the 2048
+selected; t = context):
 
-| layout | 4K | 32K | 1M | collectives per layer |
-|---|---|---|---|---|
-| R: caches replicated, chip = 4 of the 16 heads | 2.56 MB (5.0 us) | 6.46 MB (12.6 us) | 144.6 MB (282 us) | 0 |
-| H: indexer keys sharded by context, K/V replicated | | 3.1 MB | 37.6 MB | 1 (top-k merge) |
-| S: both sharded by context | | 1.6 MB | 36.2 MB | 2 |
+| layout | per token per chip (8 layers) | 4K | 32K | 1M | cross-chip exchanges per layer |
+|---|---|---|---|---|---|
+| R: replicated, chip = 4 of 16 heads | 9.28 KB (~0.5 M tokens in the free DRAM) | 2.65 MB (5.2 us) | 6.5 MB (12.7 us) | 144.6 MB (282 us) | 0 |
+| D: sharded by head dim | 2.32 KB | | | | all-reduce of all T indexer scores before relu: not possible (relu is per head of the full dot product) |
+| S: sharded by sequence (chosen) | 2.32 KB (~1.3 M tokens) | 0.66 MB (1.3 us) | 1.6 MB (3.2 us) | 36.2 MB (71 us) | 4 small ones (q heads, 2 histograms, partials) |
 
-Per step over the 8 layers at 32K: R 101 us (b1) / 1.6 ms (b16), H 49 us + 8 collectives, S 26 us + 16
-collectives (~10+ us each on this mesh). v1 is R: no collective inside the stage, no extra hop for the indexer
-result, the same program on every chip. Below ~64K tokens per user R costs at most a few us per layer more than H
-once collective latency is counted; above that H/S win and are the next step (the decode kernel already scans an
-arbitrary subset of key groups per core and merges top-k by histograms, so a cross-chip merge is one more
-histogram round over the fabric).
+S has the capacity of a sharded layout and the smallest per-chip read; its cost is fixed latency (four fabric
+exchanges per layer), independent of context. Replicated bfp8 K|V would hold only ~0.87 M tokens and still read 4x
+the keys. No better layout with the same capacity found.
 
 ## Prefill (prefill.py)
 
-`prepare_mqa_weights(mesh, block)` -> dict of device weights (disk-cached under `ckpt.CACHE/mqa`).
-`mqa_prefill(w, h, caches, page_table_row, start_pos)` -> per-chip partial `[1, 1, T, 3072]` (sum over chips =
-the mixer output), as DESIGN.md "Shared helpers and the prefill stage API". `reduced=True` returns the replicated
-output (all_gather instead of the caller's all-reduce). `start_pos % B == 0`. Design notes in the module docstring.
+`prepare_mqa_weights(mesh, block)` -> dict of device weights (disk-cached under `ckpt.CACHE/mqa`); the q-side
+indexer LayerNorm affine is folded into wq_b (weight `W_q * w_qn`, bias `W_q b_qn`).
+`mqa_prefill(w, h, caches, page_table_row, start_pos, n_valid=None, *, reduced=False)` -> per-chip partial
+`[1, 1, T, 3072]` (sum over chips = the mixer output), as DESIGN.md "Shared helpers and the prefill stage API".
+Any `start_pos` (a partial first tile is re-read from the cache), any `n_valid >= 1` (rows >= n_valid never reach
+the caches); `page_table_row` is a host int32 row. `reduced=True` returns the replicated output (all_gather instead
+of the caller's all-reduce). Ops: projections (ttnn.linear; wq/wo full copies per chip, ~27 MB per layer bfp8),
+indexer scores as matmuls, top-2048 by `topk` + mask over [0, t], dense masked SDPA (k chunk 256), each chip computes
+a slice of query rows; keys of the prefix are gathered across chips.
 
-## Decode (decode.py, kernels/mqa_decode_role.cpp)
+Accuracy (1x2 card, real block-3 weights, synthetic normed inputs, vs fp32 golden): fresh 256 / 2560 tokens y PCC
+0.99994 / 0.99989; chunked 1536+1024 0.99992 / 0.99953; chunks [0,37) [37,38) [38,200) equal one prefill [0,200)
+(y PCC 0.99998, caches bit-identical); padding rows untouched / zero; caches K, V PCC 1.0, kI 0.99997. 32K fresh
+prefill on sampled rows (0, 1, 2047-2049, 5000, ..., 32767): PCC 0.996-0.99998 (selection over up to 32K keys).
 
-One program per chip; see the kernel header comment for the per-RISC split. Interface in the decode.py docstring.
+Timings (1x2 card, one layer, host-dispatched ops, synchronized): 128 tokens 1.52 ms, 4096 10.4 ms, 32768 215 ms.
+FPU floor of the stage on 4 chips at HiFi2 (950 MHz, 110 cores; projections 28.7 M MAC/token, indexer 256 t,
+sparse attention 8192 min(t+1, 2048)): 9 us, 0.41 ms, 4.1 ms. The gaps: at 128 op dispatch (~60 ops); at 32K the
+dense masked SDPA (computes all t keys, 8x the sparse work at 32K) and the dense indexer score matrix. A sparse
+prefill attention kernel (gather the 2048 selected rows per query tile) is the next step there.
+
+## Decode (decode.py, kernels/mqa_decode_role.cpp, kernels/mqa_ccl_role.cpp)
+
+One program per chip; the kernel header comment has the per-RISC split. Per user a group of G = 64 / next_pow2(B)
+cores (rectangle in the 8x8 area), core 0 its leader; one CCL core per chip (default logical (8, 0)).
+Per step: the leader sends its 4 q heads to the other chips (fabric); every core scores the chip's key groups it
+owns (j % G == g; 1024 fp32 scores per matmul tile); 16-bit radix select of the mesh top-2048 in two 8-bit
+histogram rounds: slices merged over the NoC inside the chip, merged slices to the leader, chip histograms
+all-gathered over the fabric, the leader multicasts the threshold; tie quotas by chip then core order (the owner of
+the threshold bin's slice has every core's count). Each core gathers its selected K|V rows (1 KB reads) and runs
+flash attention for all 16 heads; the leader collects row maxima and multicasts the chip max; combiners (one per
+d tile) sum the cores' rescaled partials with a selection matmul and normalize; rows of chip d's heads go to chip
+d's leader (one fabric packet per user and chip), which combines the chips flash-decoding style
+(w_c = l_c exp(M_c - M), out = sum_c w_c o_c / sum_c w_c) and writes [B, 4 heads x 256].
+Appends (K|V row, patched indexer-key tile) happen on the chip and core that own position t.
+
+Interface: decode.py docstring. Inputs per user: q [4 heads x 256] of this chip (unscaled), qi [4 x 128] after
+LN + wq_b, wi [4] (x 128^-0.5 x 4^-0.5), K|V [512], kI_t [128] after k-LN; pos, page table. 31 CB ids, 12 program
+semaphores, 4 global semaphores, one L1 staging tensor on the CCL core.
+
+Accuracy (1x2 card, real weights): appends exact (kI bfp8 rel ~0.01); every selection a valid mesh top-2048 of the
+16-bit keys and of the fp32 scores (margin <= 4e-4); out vs attention over the device set PCC >= 0.99999 in all
+cases (b1/b2/b4/b16, t = 5 .. 9200, chips with no positions included); vs fp32 attention: PCC >= 0.9996 except where
+the threshold falls inside a run of exactly-zero indexer scores (t=9200: 747 zero scores, 208 of them needed), where
+the fp32 top-k itself is not unique (any choice among the ties is a valid top-2048).
+
+Timings: see below.
