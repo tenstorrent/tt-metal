@@ -63,20 +63,20 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (1, 4): {"dynamic_load": False, "is_fsdp": True},
-    (2, 2): {"dynamic_load": False, "is_fsdp": True, "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME},
+    (2, 2): {"dynamic_load": False, "is_fsdp": True, "served_spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME},
     (2, 4): {"sp": (4, 1), "tp": (2, 0), "dynamic_load": True, "is_fsdp": False, "vae_t_chunk_size": 7},
     (4, 8): {
         "topology": ttnn.Topology.Ring,
         "dynamic_load": False,
         "is_fsdp": False,
         "vae_t_chunk_size": None,  # full-T
-        "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
+        "served_spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
     },
     (4, 32): {
         "dynamic_load": False,
         "is_fsdp": False,
         "vae_t_chunk_size": None,
-        "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
+        "served_spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
         "sdpa_t_fracture_w_only": True,
     },
 }
@@ -142,7 +142,8 @@ class WanPipelineConfig:
         height: int | None = None,
         width: int | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
-        spatial_buckets_per_frame: Sequence[int] = (),
+        spatial_buckets_per_frame: Sequence[int] | None = None,
+        served_spatial_buckets_per_frame: Sequence[int] = (),
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
@@ -154,8 +155,8 @@ class WanPipelineConfig:
 
         ``height`` and ``width`` configure that single size, and ``resolutions`` a list of
         (width, height); otherwise the sizes `policy.served_resolutions` gives for the mesh apply.
-        ``spatial_buckets_per_frame`` is used as given: a preset's are for the served sizes, so a caller naming
-        sizes leaves them out (`WanPipeline.default_config` does this).
+        The spatial buckets default to ``served_spatial_buckets_per_frame`` when those sizes apply, and to none
+        otherwise.
         """
         if (height is None) != (width is None):
             msg = "pass both height and width, or neither"
@@ -167,6 +168,10 @@ class WanPipelineConfig:
             resolutions = ((width, height),)
         if resolutions is None:
             resolutions = served_resolutions(mesh_shape)
+            if spatial_buckets_per_frame is None:
+                spatial_buckets_per_frame = served_spatial_buckets_per_frame
+        if spatial_buckets_per_frame is None:
+            spatial_buckets_per_frame = ()
         if not resolutions:
             msg = "resolutions must not be empty"
             raise ValueError(msg)
@@ -323,11 +328,6 @@ class WanPipeline(PipelineAPIMixin):
             overrides["checkpoint_name"] = checkpoint_name
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_device.shape)
-        if height is not None or width is not None or resolutions is not None:
-            # The preset's buckets are those of the served sizes.
-            pipeline_config = {
-                key: value for key, value in pipeline_config.items() if key != "spatial_buckets_per_frame"
-            }
         return WanPipelineConfig.default(
             mesh_shape=mesh_device.shape,
             height=height,
