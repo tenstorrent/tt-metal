@@ -260,9 +260,22 @@ std::optional<std::vector<CoreCoord>> shard_local_cores(const Plan& plan) {
                 at = want;
             }
         }
+    }
+    // The native op's cores instead, the grid's first ones row by row, where the plan's shards are the native op's
+    // but for their cores (Geometry::native_out_rows tile-rows each): the clusters then pack the native op's output
+    // where it lies, each reading its band from the cores that hold it. The idle cores of the group's box, the last
+    // row's, are the wave's injectors where there are enough of them (wmc_pads_inject). (Not a plan whose band
+    // outweighs its output, Plan::band_outweighs_output: its clusters stay here and its writers send the output.)
+    if (geo.native_out_rows == plan.rounds_per_group * plan.m_b && plan.grid_x > 0 && plan.packs_native_shards()) {
+        for (i64 m = 0; m < plan.g_m; ++m) {
+            at[m] = {m % plan.grid_x, m / plan.grid_x};
+        }
+    }
+    if (plan.wmc()) {
+        const auto [x0, y0, x1, y1] = boxed(at);
         const auto pads = wmc_pad_groups(plan, to_cores(at));
         const std::size_t pad_count = pads.contains(0) ? pads.at(0).size() : 0;
-        if (at.size() + pad_count != box.size()) {
+        if (static_cast<i64>(at.size() + pad_count) != (x1 - x0 + 1) * (y1 - y0 + 1)) {
             return std::nullopt;
         }
     }
@@ -312,6 +325,16 @@ tt::tt_metal::MemoryConfig output_memory_config(const Plan& plan, const CoreCoor
     if (plan.out_dram) {
         return tt::tt_metal::MemoryConfig{
             tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM};
+    }
+    // Through the writer (Plan::out_through_writer) the output lies in the native op's shards, not the plan's: the
+    // grid's first cores row by row, Geometry::native_out_rows tile-rows each.
+    if (plan.out_through_writer()) {
+        const tt::tt_metal::ShardSpec native(
+            tt::tt_metal::num_cores_to_corerangeset(static_cast<uint32_t>(plan.geo.native_out_cores), grid, true),
+            {static_cast<uint32_t>(plan.geo.native_out_rows * kTile), static_cast<uint32_t>(plan.geo.n_t() * kTile)},
+            tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        return tt::tt_metal::MemoryConfig{
+            tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, tt::tt_metal::BufferType::L1, native};
     }
     const auto shard_set = cluster_cores(plan, grid).shard_set;
     const tt::tt_metal::ShardSpec shard(

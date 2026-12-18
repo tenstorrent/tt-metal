@@ -385,7 +385,13 @@ _DESIGNS = {
     "KsplitPlan": "Ksplit",
     "PlanesPlan": "Planes",
     "PadPlan": "Pad",
+    None: "Native",  # a call in the route's scope that no design has a plan for
 }
+# Why the route leaves a call to the native op whose plan would pack the output into other shards than the native op
+# returns it in (the route query's `plan_refusal`).
+NOT_THE_NATIVE_OPS_SHARDS = "the plan's output shards are not the native op's"
+# Why the route leaves a call to the native op for which no plan of the base design fits a core's L1.
+NO_PLAN_FITS = "no WS2D plan fits"
 
 
 def _resnet(h, w, c_in, c_out, kernel, stride=(1, 1), padding=(0, 0), activation="relu", n=16, **fields):
@@ -401,7 +407,8 @@ def _yolo(side, c_in, c_out, kernel, stride=1, width=None, shard_layout=None):
 
 
 # A matrix product from the host stores its output to DRAM, as the native op's, unless the call asks for a shard
-# layout: height shards in L1 (the base design, NEO_CHANNELS) or block shards in L1 (KSPLIT).
+# layout: height shards in L1 (the base design, NEO_CHANNELS) or block shards in L1 (the native op's: no plan packs
+# the native op's blocks).
 HEIGHT = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
 BLOCK = ttnn.TensorMemoryLayout.BLOCK_SHARDED
 
@@ -424,6 +431,10 @@ def _model_input(shard_rows, cores=None, **fields):
     tests' (no resharding) and `fields`."""
     where = f"L1/rows={shard_rows}" + (f"/{cores}" if cores else "")
     return dict(layout=ttnn.TILE_LAYOUT, where=where, reshard_if_not_optimal=False, **fields)
+
+
+# The fields of the model's `Conv2dConfig` for a block's first convolution: its input is the block's residual.
+KEPT_RESIDUAL = dict(deallocate_activation=False, reallocate_halo_output=True)
 
 
 # The models' calls: (builder, the design the route's planner gives them).
@@ -497,9 +508,10 @@ CASES = {
     "yolov8l_1x1_1280_512_40_height": (_yolo(40, 1280, 512, 1, shard_layout=HEIGHT), "Base"),
     "yolov8l_1x1_2048_512_40_height": (_yolo(40, 2048, 512, 1, shard_layout=HEIGHT), "Base"),
     "yolov8l_1x1_1280_512_20_height": (_yolo(20, 1280, 512, 1, shard_layout=HEIGHT), "Base"),
-    # and for block shards in L1.
-    "yolov8l_1x1_1280_512_40_block": (_yolo(40, 1280, 512, 1, shard_layout=BLOCK), "Ksplit"),
-    "yolov8l_1x1_2048_512_40_block": (_yolo(40, 2048, 512, 1, shard_layout=BLOCK), "Ksplit"),
+    # and for block shards in L1: the native op's blocks are not the blocks a KSPLIT plan packs, so the route leaves
+    # these calls to the native op.
+    "yolov8l_1x1_1280_512_40_block": (_yolo(40, 1280, 512, 1, shard_layout=BLOCK), "Native"),
+    "yolov8l_1x1_2048_512_40_block": (_yolo(40, 2048, 512, 1, shard_layout=BLOCK), "Native"),
 }
 
 # The merge gate's calls, on its two-core device (tt-metal's core grid override GRID_CASES_GRID): (builder, design).
@@ -643,6 +655,10 @@ SHAPE_CASES = {
     # STAIR with M groups of eleven tile-rows, the last one of three: passes that cross between two strips of two, and
     # NEOs without a pass in the last group.
     "stair_3x3_32_256_28": (_resnet(28, 28, 32, 256, (3, 3), (1, 1), (1, 1), n=6), "Pad"),
+    # PADGRID's row pass (the input tiled, in L1 shards) where the input's shards are not the output's: 31 shards of
+    # 52 tile-rows, where the native op returns 31 of 51, so a cluster's band comes from two shards. The native op
+    # cannot read this input (NATIVE_CANNOT_READ).
+    "row_pass_3x3_64_64_56_b16_31x52": (_resnet(56, 56, 64, 64, (3, 3), (1, 1), (1, 1), **_model_input(1664)), "Pad"),
     # The row pass on a grid that goes on past the shards with rows: the native op's shards of 13 tile-rows on 32
     # cores, the last of them empty (a cluster with nothing to untilize, an output grid with an empty shard).
     "row_pass_3x3_128_128_28_b16_32x13": (
@@ -954,6 +970,8 @@ CACHE_CASES = [
     "neo_channels_one_pass_6_rows",  # the band in place: the ring is the new input's shard, the last cluster's too
     "yolov8l_3x3_512_64_20",
     "yolov8l_1x1_1280_512_40",
+    # PADGRID with the row pass: the second call converts its own input and takes its own nonce
+    "row_pass_3x3_64_64_56_b16_31x52",
     "resnet50_layer2_conv2_b16_model_31x13",
     "resnet50_layer3_conv2_b16_model",
 ]
@@ -1057,13 +1075,13 @@ def test_force_native_is_the_native_op(device):
 @quasar_only
 @pytest.mark.parametrize(
     "shape, shard_layout",
-    [((8, 12, 128, 64), None), ((8, 12, 128, 64), HEIGHT), ((40, 40, 1280, 512), BLOCK)],
-    ids=["none", "height", "block"],
+    [((8, 12, 128, 64), None), ((8, 12, 128, 64), HEIGHT)],
+    ids=["none", "height"],
 )
 def test_output_memory_follows_the_native_op(device, shape, shard_layout):
-    """A matrix product from the host returns its output where the native op does: interleaved in DRAM (the same
-    memory config) when the call asks for no shard layout, in L1 in the layout it asks for otherwise (the shard grid
-    and the shard shape are the plan's)."""
+    """A matrix product from the host returns its output where the native op does: interleaved in DRAM when the call
+    asks for no shard layout, and in the native op's height shards in L1 when it asks for height shards: the same
+    memory config in both."""
     configs = []
     for call in (force_native, ttnn.experimental.quasar.conv2d):
         arguments, *_ = yolo_call(device, *shape, 1, shard_layout=shard_layout)
@@ -1073,9 +1091,239 @@ def test_output_memory_follows_the_native_op(device, shape, shard_layout):
         configs.append(output.memory_config())
         ttnn.deallocate(output)
     native, routed = configs
-    assert routed.buffer_type == native.buffer_type and routed.memory_layout == native.memory_layout, configs
     if shard_layout is None:
-        assert routed == native and routed == ttnn.DRAM_MEMORY_CONFIG, configs
+        assert routed == ttnn.DRAM_MEMORY_CONFIG, configs
+    assert routed == native, configs
+
+
+# The routed call whose input the native op cannot read (shards of another height than it computes from the rows and
+# the shard count), so that the native op's output shards are stated here: the input's cores, the even height.
+NATIVE_CANNOT_READ = ("row_pass_3x3_64_64_56_b16_31x52",)
+NATIVE_CANNOT_RUN = ()
+
+
+@quasar_only
+@pytest.mark.parametrize("name", ROUTED_CASES + ROUTED_GRID_CASES)
+def test_output_shards_are_the_native_ops(device, name):
+    """A routed call returns its output in the memory config in which the native op returns it for the same call: the
+    ops that read a conv2d output take its shards for the native op's (an origin-anchored, row-filled grid, shards of
+    ceil(tile-rows / shards) tile-rows). And as the same tensor: its logical shape, its padded shape (the rows in
+    whole tiles), its layout and its dtype are the native op's. The native op is the one this file calls, without
+    TT_METAL_QSR_CONV_SPLIT_PROGRAM: under that switch its split path leaves the padded rows of its matrix product,
+    the whole shards, on a 3x3 or a strided call's output."""
+    skip_unless_device_of(name)
+
+    def tensor_of(t):
+        return tuple(t.shape), tuple(t.padded_shape), t.layout, t.dtype
+
+    arguments, *_ = build(name, device)
+    stated = name in NATIVE_CANNOT_READ or name in NATIVE_CANNOT_RUN
+    input_shards = arguments["input_tensor"].memory_config().shard_spec if stated else None
+    if name in NATIVE_CANNOT_RUN:
+        said = codegen_route(**query_arguments(arguments))["native_output_memory_config"]
+    routed = ttnn.experimental.quasar.conv2d(**arguments)[0]
+    free_input(arguments)
+    config, rows, width = routed.memory_config(), routed.shape[2], routed.padded_shape[3]
+    tensor = tensor_of(routed)
+    ttnn.deallocate(routed)
+    if stated:
+        shards = input_shards.grid.num_cores()
+        native = _height_shards(shards, -(-rows // (shards * TILE)) * TILE, width, device)
+        native_tensor = (tensor[0], (1, 1, -(-rows // TILE) * TILE, width), ttnn.TILE_LAYOUT, ttnn.bfloat16)
+        if name in NATIVE_CANNOT_RUN:
+            assert config == said, (config, said)
+    else:
+        arguments, *_ = build(name, device)
+        output = force_native(**arguments)[0]
+        free_input(arguments)
+        native = output.memory_config()
+        native_tensor = tensor_of(output)
+        ttnn.deallocate(output)
+    assert config == native, (config, native)
+    assert tensor == native_tensor, (tensor, native_tensor)
+
+
+# The base design's and NEO_CHANNELS' calls whose clusters pack other shards than the native op returns the output in:
+# shards of whole rounds, of a group's dealt tile-rows or of row-pairs, on the clusters of a first N group that are not
+# the native op's cores, or on cores beside the clusters' bands. Their writer sends every packed block to the native
+# op's shards, in each way the two designs hand their output over.
+THROUGH_WRITER_CASES = [
+    "yolov8l_1x1_128_64_160_height",  # the window in place: a NEO's run of tile-rows
+    "yolov8l_1x1_768_128_80_height",
+    "inplace_1x1_128_64_8x12",  # one cluster for three shards of one tile-row
+    "inplace_1x1_128_64_8x44",  # (the merge gate's)
+    "cells_1x1s2_128_256_28_b16",  # a gathered block: a NEO's channel tiles of a tile-row
+    "spans_4x4_16_64_12x115",  # TAPS with spans: a NEO's run
+    "spans_4x4_16_64_26x51",  # (the merge gate's)
+    "resnet50_layer3_conv2_full",  # several N groups: every cluster sends
+    "resnet50_layer4_conv2_b16",
+    "resnet50_layer3_downsample_lofi",  # (the merge gate's)
+    "yolov8l_1x1_1280_512_20_height",
+    "yolov8l_1x1_1280_512_40_height",
+    "yolov8l_1x1_2048_512_40_height",
+    # NEO_CHANNELS: every cluster packs block by block for its writer, as the clusters of a second N group do
+    "resnet50_layer3_conv1_full",  # two N groups of row-pairs, one channel tile a NEO
+    "resnet50_layer3_conv3_full",  # and four channel tiles a NEO
+    "resnet50_layer3_conv1_b16",  # one N group, the clusters beside their bands: a band outweighs its output
+]
+
+
+@quasar_only
+@pytest.mark.parametrize("name", THROUGH_WRITER_CASES)
+def test_plan_sends_its_output_to_the_native_ops_shards(device, name):
+    """A base plan or a NeoChannelsPlan whose clusters pack other shards than the native op returns sends its packed
+    tiles to the native op's shards through its writer: the call runs one program, the plan's, and returns its output
+    in the memory config the route states for the native op. (That the output is the convolution is
+    test_routed_call_gives_the_convolution's to say.)"""
+    skip_unless_device_of(name)
+    arguments, *_ = build(name, device)
+    route = codegen_route(**query_arguments(arguments))
+    native = route["native_output_memory_config"]
+    # (the count is of this call's programs alone, whatever ran on the device before; and nothing of the call stays
+    # allocated behind the test, whatever it finds)
+    device.clear_program_cache()
+    made = []
+    try:
+        assert route["design"] in ("Plan", "NeoChannelsPlan"), route
+        assert route["output_through_writer"], route
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        made = [output, *prepared]
+        programs = device.num_program_cache_entries()
+        config = output.memory_config()
+    finally:
+        free_input(arguments)
+        for t in made:
+            ttnn.deallocate(t)
+    assert programs == 1, programs
+    assert config == native, (config, native)
+
+
+# Calls for each way the native op makes a call whose input's grid, or whose output's, goes on past the shards that
+# hold rows (layer 2's 392 tile-rows on 32 cores in shards of 13), as the model configures them. A 1x1 at stride 1 is
+# a matmul, whose output lies on the cores its rows need. A strided call keeps its input's cores, so that its
+# output's last shard holds no rows. With reshard_if_not_optimal the grid is the one the native op sizes for the rows.
+# And a matrix product from the host that asks for block shards: the native op's block grid, not a plan's.
+NATIVE_GRID_CASES = {
+    "matmul_block_from_host": CASES["yolov8l_1x1_1280_512_40_block"][0],
+    "matmul_resharded": _resnet(
+        28,
+        28,
+        512,
+        256,
+        (1, 1),
+        **{**_model_input(416, cores=32, act_block_h_override=0), "reshard_if_not_optimal": True},
+        **KEPT_RESIDUAL,
+    ),
+    "strided_3x3_resharded": _resnet(
+        28, 28, 256, 256, (3, 3), (2, 2), (1, 1), **{**_model_input(416, cores=32), "reshard_if_not_optimal": True}
+    ),
+    "strided_1x1_resharded": _resnet(
+        28,
+        28,
+        512,
+        1024,
+        (1, 1),
+        (2, 2),
+        activation=None,
+        **{**_model_input(416, cores=32), "reshard_if_not_optimal": True},
+    ),
+}
+
+
+@quasar_only
+@pytest.mark.parametrize("name", list(NATIVE_GRID_CASES))
+def test_native_output_memory_config_is_the_native_ops(device, name):
+    """The memory config the route states for the native op's output of a call is the one the native op returns it
+    in, for each of NATIVE_GRID_CASES, whether the route has a plan for the call or not."""
+    if on_grid_device():
+        pytest.skip("runs on the full device")
+    arguments, *_ = NATIVE_GRID_CASES[name](device)
+    arguments["compute_config"] = device_config(device, arguments["compute_config"])
+    stated = codegen_route(**query_arguments(arguments))["native_output_memory_config"]
+    output = force_native(**arguments)[0]
+    free_input(arguments)
+    native = output.memory_config()
+    ttnn.deallocate(output)
+    assert stated == native, (stated, native)
+
+
+@quasar_only
+def test_a_block_height_the_native_op_refuses(device):
+    """The codegen path does not read act_block_h_override: a call with one the native op refuses (not whole tiles)
+    runs, and gives the convolution in its plan's shards."""
+    arguments, x, weight, bias = resnet_call(
+        device, 14, 14, 256, 256, (3, 3), (1, 1), (1, 1), n=1, act_block_h_override=16
+    )
+    arguments["compute_config"] = device_config(device, arguments["compute_config"])
+    try:
+        assert codegen_route(**query_arguments(arguments))["routes"]
+        output = ttnn.experimental.quasar.conv2d(**arguments)[0]
+    finally:
+        # (the session's device goes on to the next test: an input left in L1 would fail that one too)
+        free_input(arguments)
+    expected = expected_of(arguments, x, weight, bias)
+    got = ttnn.to_torch(output).double().reshape(expected.shape)
+    ttnn.deallocate(output)
+    assert pcc(got, expected) >= MIN_PCC and relative_rms(got, expected) <= MAX_RELATIVE_RMS
+
+
+# A call whose plan puts its clusters on other cores than the native op's shards, and one whose plan cuts the output
+# into shards of another height than the native op's.
+NEXT_OP_CASES = ["resnet50_layer2_conv2_full", "resnet50_layer4_conv2_b16"]
+
+
+@quasar_only
+@pytest.mark.parametrize("name", NEXT_OP_CASES)
+def test_the_next_op_reads_a_routed_output(device, name):
+    """The ops that follow a convolution in a model read a routed call's output: a native 1x1 convolution that keeps
+    its input's shards (the model's Conv2dConfig), max_pool2d, and to_layout to row-major. Each is compared with torch
+    on the output read back."""
+    skip_unless_device_of(name)
+    arguments, *_ = build(name, device)
+    output = ttnn.experimental.quasar.conv2d(**arguments)[0]
+    free_input(arguments)
+    n, channels = arguments["batch_size"], arguments["out_channels"]
+    h, w = _output_dims(arguments)
+    read = ttnn.to_torch(output)
+    images = read.double().reshape(n, h, w, channels)
+
+    row_major = ttnn.to_layout(output, ttnn.ROW_MAJOR_LAYOUT)
+    assert torch.equal(ttnn.to_torch(row_major), read)
+    ttnn.deallocate(row_major)
+
+    pooled = ttnn.experimental.quasar.max_pool2d(
+        input_tensor=output,
+        batch_size=n,
+        input_h=h,
+        input_w=w,
+        channels=channels,
+        kernel_size=[3, 3],
+        stride=[2, 2],
+        padding=[1, 1],
+        dilation=[1, 1],
+    )
+    expected = torch.nn.functional.max_pool2d(images.permute(0, 3, 1, 2), 3, 2, 1).permute(0, 2, 3, 1)
+    assert pcc(ttnn.to_torch(pooled).double().reshape(expected.shape), expected) >= MIN_PCC
+    ttnn.deallocate(pooled)
+
+    _, weight, bias = random_values(n, h, w, channels, channels, (1, 1), weight_scale=N_GROUPS_WEIGHT_SCALE, seed=1)
+    after = call_arguments(
+        device,
+        output,
+        weight,
+        bias,
+        n,
+        h,
+        w,
+        conv_config=ttnn.Conv2dConfig(
+            weights_dtype=ttnn.bfloat16, shard_layout=HEIGHT, reshard_if_not_optimal=False, deallocate_activation=True
+        ),
+        compute_config=device_config(device, compute_config(False, ttnn.MathFidelity.LoFi, True)),
+        dtype=ttnn.bfloat16,
+    )
+    got = ttnn.to_torch(force_native(**after)[0])
+    expected = torch_conv2d(images, weight, bias, (1, 1), (0, 0))
+    assert pcc(got.double().reshape(expected.shape), expected) >= MIN_PCC
 
 
 @quasar_only
@@ -1256,6 +1504,149 @@ def test_native_prepared_weights(device, c_in, c_out, kernel, padding, routes):
 # program whose rings reach a tensor. The route's plan fits an L1 that holds the call's own tensors: where L1 holds a
 # tensor lower down, the call takes another plan or the native op.
 
+# The page of the tensors parked in L1: a row of 32 bfloat16 values.
+L1_PAGE_BYTES = 64
+
+
+def l1_pages(device, bank_bytes):
+    """A tensor that takes `bank_bytes` of every L1 bank, allocated and not written: interleaved pages of
+    L1_PAGE_BYTES."""
+    banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+    spec = ttnn.TensorSpec(
+        shape=[1, 1, banks * bank_bytes // L1_PAGE_BYTES, L1_PAGE_BYTES // 2],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        buffer_type=ttnn.BufferType.L1,
+    )
+    return ttnn.allocate_tensor_on_device(spec, device)
+
+
+def park_in_l1(device, address):
+    """A one-page tensor at `address` of an L1 that holds nothing else: a filler takes the L1 above it first, and is
+    freed."""
+    base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
+    top = base + ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+    filler = l1_pages(device, top - address - L1_PAGE_BYTES)
+    parked = l1_pages(device, L1_PAGE_BYTES)
+    ttnn.deallocate(filler)
+    assert device.lowest_occupied_compute_l1_address() == address
+    return parked
+
+
+# One call of each design, the base design's also with TAPS and spans (its program has a word beside its rings), on the
+# full device and on the merge gate's: (name, the call is also made with the tensor below the end of its plan's
+# program). Below that end the call needs another plan or the native op to fit under the tensor: the calls marked False
+# have small programs, which the native op's is larger than.
+UNDER_L1_CASES = [
+    ("resnet50_layer3_conv2_full", True),  # a smaller plan one page down, the native op halfway down
+    ("spans_4x4_16_64_12x115", True),
+    ("planes_3x3_64_32_8x4", True),
+    ("neo_channels_3_rows_256", False),
+    ("slots_3x3_32_64_28", False),
+    ("resnet50_layer1_conv2_lofi", True),
+    ("spans_4x4_16_64_26x51", True),
+    ("yolov8l_1x1_256_80_20", True),
+    ("neo_channels_one_pass_5_rows", False),
+]
+
+
+@quasar_only
+@pytest.mark.parametrize("name, lower", UNDER_L1_CASES)
+def test_call_under_a_tensor_in_l1(device, name, lower):
+    """A call gives the convolution whatever L1 holds under its tensors. With a tensor parked at the end of the
+    route's plan's program (static_l1_bytes above the allocator's base) the call runs that plan: no new program, the
+    same output bit for bit, so the plan's count of its program's L1 is not short of what tt-metal lays out. With
+    the tensor one page lower, and halfway down (as a model's residual sits once what was above it is freed), the
+    route's plan cannot run, and the call gives the convolution by another plan or by the native op."""
+    skip_unless_device_of(name)
+
+    def call():
+        arguments, x, weight, bias = build(name, device)
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        expected = expected_of(arguments, x, weight, bias)
+        got = ttnn.to_torch(output)
+        assert_convolution(name, got.double().reshape(expected.shape), expected)
+        free_input(arguments)
+        for t in (output, *prepared):
+            ttnn.deallocate(t)
+        return got
+
+    arguments, *_ = build(name, device)
+    static = codegen_route(**query_arguments(arguments))["static_l1_bytes"]
+    free_input(arguments)
+    alone = call()
+    entries = device.num_program_cache_entries()
+    end = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1) + static
+    above = -(-end // L1_PAGE_BYTES) * L1_PAGE_BYTES  # the lowest page that is not below the program's end
+    halfway = above - static // 2 // L1_PAGE_BYTES * L1_PAGE_BYTES
+    for address in (above, above - L1_PAGE_BYTES, halfway) if lower else (above,):
+        parked = park_in_l1(device, address)
+        try:
+            got = call()
+            if address == above:
+                assert device.num_program_cache_entries() == entries, "another program than the route's plan's ran"
+                assert torch.equal(got, alone)
+        finally:
+            ttnn.deallocate(parked)
+
+
+# A call that passes the weight and bias an earlier call returned, where L1 holds a tensor that leaves the route's
+# plan no room: (the case, whether the native op reads the returned weight). The base design's weight for a 3x3 window
+# on whole channel tiles is the native op's own; the stem's from the host (TAPS with spans) has rows that only the
+# codegen path reads.
+KEPT_WEIGHT_CASES = [("resnet50_layer3_conv2_full", True), ("spans_4x4_16_64_12x115", False)]
+
+
+@quasar_only
+@pytest.mark.parametrize("name, native_reads", KEPT_WEIGHT_CASES)
+def test_call_with_a_kept_weight_under_a_tensor_in_l1(device, expect_error, name, native_reads):
+    """With a tensor parked halfway down the route's plan's program the plan cannot run. A call that passes a weight
+    the native op reads then gives the convolution by another plan or by the native op, as a call with host weights
+    does. One that passes a weight in a layout of the codegen path's own has no other path: it raises, and the error
+    names what the plans take of L1 and what L1 has, and what the caller can do. With the room back the same weight
+    runs the route's plan again."""
+    skip_unless_device_of(name)
+    arguments, x, weight, bias = build(name, device)
+    static = codegen_route(**query_arguments(arguments))["static_l1_bytes"]
+    first, _, kept = ttnn.experimental.quasar.conv2d(**arguments)
+    expected = expected_of(arguments, x, weight, bias)
+    alone = ttnn.to_torch(first)
+    assert_convolution(name, alone.double().reshape(expected.shape), expected)
+    free_input(arguments)
+    ttnn.deallocate(first)
+
+    def call_with_the_kept_weight():
+        arguments, *_ = build(name, device)
+        arguments["weight_tensor"], arguments["bias_tensor"] = kept
+        try:
+            output = ttnn.experimental.quasar.conv2d(**arguments)[0]
+        finally:
+            free_input(arguments)
+        got = ttnn.to_torch(output)
+        ttnn.deallocate(output)
+        return got
+
+    try:
+        end = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1) + static
+        above = -(-end // L1_PAGE_BYTES) * L1_PAGE_BYTES  # the lowest page that is not below the program's end
+        parked = park_in_l1(device, above - static // 2 // L1_PAGE_BYTES * L1_PAGE_BYTES)
+        try:
+            if native_reads:
+                got = call_with_the_kept_weight()
+                assert_convolution(name, got.double().reshape(expected.shape), expected)
+            else:
+                with expect_error(RuntimeError, "no plan of the codegen path fits L1 as it is") as raised:
+                    call_with_the_kept_weight()
+                text = str(raised.value)
+                assert f"its program takes {static} B of L1 below the tensors" in text, text
+                assert "pass the host weight instead, or free L1" in text, text
+        finally:
+            ttnn.deallocate(parked)
+        assert torch.equal(call_with_the_kept_weight(), alone)
+    finally:
+        for t in kept:
+            ttnn.deallocate(t)
+
 
 # ---------------------------------------------------------------------------
 # Exact values
@@ -1340,6 +1731,7 @@ EXPECTED_PLANS = {
             (2, 1),
             (3, 1),
         ],
+        "output_through_writer": True,
     },
     "resnet50_layer3_conv1_full": {
         "design": "NeoChannelsPlan",
@@ -1371,6 +1763,7 @@ EXPECTED_PLANS = {
             (2, 1),
             (3, 1),
         ],
+        "output_through_writer": True,
     },
     "resnet50_layer4_conv2_b16": {
         "design": "Plan",
@@ -1582,21 +1975,21 @@ EXPECTED_PLANS = {
     },
     "resnet50_layer3_conv3_b16": {
         "design": "NeoChannelsPlan",
-        "g_m": 14,
-        "g_n": 2,
-        "rounds_per_group": 7,
-        "m_b": 1,
+        "g_m": 25,
+        "g_n": 1,
+        "rounds_per_group": 2,
+        "m_b": 2,
         "out_dram": False,
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 98,
         "head_wave": True,
-        "head_share_rows": [2, 4, 2, 4, 4],
+        "head_share_rows": [4, 4, 8, 8, 8],
         "wmc_shares": 5,
         "wmc_bias_inject": True,
         "head_bias_rows": True,
-        "n_neo": 4,
+        "n_neo": 8,
         "pass_rows": 4,
         "n_sub": 2,
         "wslot": True,
@@ -1608,6 +2001,7 @@ EXPECTED_PLANS = {
             (4, 0),
             (5, 0),
             (6, 0),
+            (7, 0),
             (0, 1),
             (1, 1),
             (2, 1),
@@ -1615,6 +2009,7 @@ EXPECTED_PLANS = {
             (4, 1),
             (5, 1),
             (6, 1),
+            (7, 1),
             (0, 2),
             (1, 2),
             (2, 2),
@@ -1622,14 +2017,10 @@ EXPECTED_PLANS = {
             (4, 2),
             (5, 2),
             (6, 2),
+            (7, 2),
             (0, 3),
-            (1, 3),
-            (2, 3),
-            (3, 3),
-            (4, 3),
-            (5, 3),
-            (6, 3),
         ],
+        "output_through_writer": False,
     },
     "resnet50_layer3_conv1_b16": {
         "design": "NeoChannelsPlan",
@@ -1678,6 +2069,7 @@ EXPECTED_PLANS = {
             (6, 3),
             (7, 3),
         ],
+        "output_through_writer": True,
     },
     "resnet50_layer1_conv3_b16": {
         "design": "NeoChannelsPlan",
@@ -1787,6 +2179,26 @@ EXPECTED_PLANS = {
             (5, 3),
             (6, 3),
         ],
+    },
+    "row_pass_3x3_64_64_56_b16_31x52": {
+        "design": "PadPlan",
+        "g_m": 32,
+        "g_n": 1,
+        "rounds_per_group": 7,
+        "m_b": 2,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "",
+        "in_shard_rows": 1664,
+        "wp": 60,
+        "grid_cores": 32,
+        "group_rows": 53,
+        "stair": True,
+        "stair_len": 7,
+        "stair_passes": 4,
+        "head_wave": True,
+        "row_pass": True,
     },
     "resnet50_layer3_conv2_b16_model": {
         "design": "PadPlan",
@@ -3084,24 +3496,8 @@ EXPECTED_PLANS = {
         "n_sub": 8,
     },
     "yolov8l_1x1_1280_512_40_block": {
-        "design": "KsplitPlan",
-        "g_m": 7,
-        "g_n": 4,
-        "rounds_per_group": 4,
-        "m_b": 2,
-        "out_dram": False,
-        "weight_mcast": True,
-        "taps_regime": False,
-        "host_upload": "l1_shards",
-        "in_shard_rows": 256,
-        "g_k": 4,
-        "k_slice_tiles": 10,
-        "in_pitch": 640,
-        "n_blk": 4,
-        "units_per_neo": 1,
-        "wmc_shares": 7,
-        "wmc_pipe": True,
-        "wmc_bias_inject": True,
+        "design": None,
+        "plan_refusal": NOT_THE_NATIVE_OPS_SHARDS,
     },
     "yolov8l_1x1_1024_256_80_height": {
         "design": "NeoChannelsPlan",
@@ -3219,23 +3615,7 @@ EXPECTED_PLANS = {
         "n_sub": 2,
     },
     "yolov8l_1x1_2048_512_40_block": {
-        "design": "KsplitPlan",
-        "g_m": 7,
-        "g_n": 4,
-        "rounds_per_group": 4,
-        "m_b": 2,
-        "out_dram": False,
-        "weight_mcast": True,
-        "taps_regime": False,
-        "host_upload": "l1_shards",
-        "in_shard_rows": 256,
-        "g_k": 4,
-        "k_slice_tiles": 16,
-        "in_pitch": 1024,
-        "n_blk": 4,
-        "units_per_neo": 1,
-        "wmc_shares": 7,
-        "wmc_pipe": True,
-        "wmc_bias_inject": True,
+        "design": None,
+        "plan_refusal": NOT_THE_NATIVE_OPS_SHARDS,
     },
 }

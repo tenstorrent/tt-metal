@@ -265,6 +265,8 @@ std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid) {
     // Only where the output's shards follow the clusters: with the shards row-major, a cluster moved for its band
     // moves away from the shards it stores into. A plan with the row pass is placed for its bands all the same: its
     // bands come from the native op's shards, where two clusters of a band and the bands next to it read one core.
+    // So is a plan whose output keeps the native op's shards (Geometry::native_out_rows): the band's delivery is the
+    // longer of the two ways.
     const bool native_shards = plan.geo.in_untilize || plan.geo.native_out_rows != 0;
     if (!native_shards && !holders_of(plan, slots)) {
         return slots;
@@ -285,7 +287,8 @@ std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid) {
 
 std::optional<std::vector<CoreCoord>> holders_of(const Plan& plan, const std::vector<CoreCoord>& cores) {
     // With the row pass the output keeps the native op's shards (the grid's first cores, row-major), which whatever
-    // reads it next takes for granted.
+    // reads it next takes for granted. So does the output of every call whose native shards are those
+    // (Geometry::native_out_rows): the clusters store into them where they lie.
     if (plan.geo.in_untilize || plan.geo.native_out_rows != 0) {
         return std::nullopt;
     }

@@ -75,6 +75,11 @@ constexpr i64 kNeoChannelsMaxChannelGroups = 2;
 // the holder) leave nothing.
 constexpr double kNeoChannelsGroupIntakeNum = 9.0;
 constexpr double kNeoChannelsGroupIntakeDen = 10.0;
+// A plan that packs other shards than the native op's and cannot send its output there through its writers
+// (Plan::move): the route runs no such plan, and in the rank it stands behind a plan that returns the native op's
+// output by a fixed weight and a weight a tile of the output.
+constexpr double kWMoveFixed = 170.0;
+constexpr double kWMoveTile = 0.1;
 constexpr i64 kKsplitUnitTileRows = 2;
 constexpr i64 kKsplitMaxGroups = 4;
 constexpr i64 kKsplitDramReaders = 2;
@@ -1003,11 +1008,29 @@ bool Plan::out_shadow() const {
     return !out_dram && g_n > 1 && kWriters == 1 && out_shard_rows() / kTile * geo.n_t() * geo.tile_bytes <= kRingCap;
 }
 
+bool Plan::out_through_writer() const {
+    if ((kind != PlanKind::Base && kind != PlanKind::NeoChannels) || out_dram || geo.native_out_rows == 0 ||
+        packs_native_shards()) {
+        return false;
+    }
+    if (kind == PlanKind::NeoChannels) {
+        return true;  // (its ring of the plan's shard is one ring: choose_neo_channels_plan lists no other plan)
+    }
+    // The ring that stands for the plan's shard is one ring.
+    return !(out_in_place() || out_shadow()) || out_shard_rows() / kTile * geo.n_t() * geo.tile_bytes <= kRingCap;
+}
+
 i64 Plan::out_shard_rows() const {
     switch (kind) {
         case PlanKind::NeoChannels:
         case PlanKind::Ksplit: return rounds_per_group * m_b * kTile;
         case PlanKind::Pad: {
+            // The native op's shards where the call has them on the grid's first cores (the writer sends every tile to
+            // its shard's core, so the clusters pack any cut of the tile-rows). A plan with the row pass has its own
+            // count of them (out_cores).
+            if (!geo.in_untilize && geo.native_out_rows) {
+                return geo.native_out_rows * kTile;
+            }
             const i64 holders = out_cores() ? out_cores() : grid_cores ? grid_cores : g_m;
             return ceil_div(geo.m_t(), holders) * kTile;
         }
@@ -1182,9 +1205,16 @@ i64 Plan::footprint_bytes() const {
     switch (kind) {
         case PlanKind::Base: {
             const i64 out_shard = out_dram ? 0 : out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes;
-            return ring_bytes() + band_bytes() + geo.in_shard_bytes + out_shard;
+            // Through the writer the plan's shard is a ring of the program, and the output's own shard, the native
+            // op's, lies beside it.
+            const i64 native_shard =
+                out_through_writer() ? geo.native_out_rows * kTile * geo.n_t() * kTile * geo.elem_bytes : 0;
+            return ring_bytes() + band_bytes() + geo.in_shard_bytes + out_shard + native_shard;
         }
         case PlanKind::NeoChannels:
+            // (through the writer the plan's shard is a ring of the program, and the native op's lies beside it)
+            return ring_bytes() + geo.in_shard_bytes + out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes +
+                   (out_through_writer() ? geo.native_out_rows * kTile * geo.n_t() * kTile * geo.elem_bytes : 0);
         case PlanKind::Pad:
             return ring_bytes() + geo.in_shard_bytes + out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes;
         case PlanKind::Ksplit:
@@ -1193,6 +1223,22 @@ i64 Plan::footprint_bytes() const {
         case PlanKind::Planes: return ring_bytes() + shard_bytes();
     }
     return 0;
+}
+
+i64 Plan::static_bytes() const {
+    if (kind != PlanKind::Base) {
+        // (a NeoChannelsPlan through the writer packs into a ring of the program instead of the output's shard)
+        return ring_bytes() +
+               (kind == PlanKind::NeoChannels && out_through_writer() ? out_entries() * geo.tile_bytes : 0);
+    }
+    // ring_bytes counts cb_out_tiles, which is the output's own shard where the NEOs pack it in place or through its
+    // shadow (through the writer, out_through_writer, a ring of the program of that size instead); the band is a ring
+    // or a scratchpad of the program, and with spans a word names it.
+    const bool shard_ring = out_in_place() || out_shadow();
+    const i64 out_ring = shard_ring ? out_entries() * geo.tile_bytes : 0;
+    const i64 own_shard =
+        shard_ring && out_through_writer() ? out_shard_rows() * geo.n_t() * kTile * geo.elem_bytes : 0;
+    return ring_bytes() - out_ring + own_shard + band_bytes() + (geo.spans_regime ? kBandBaseBytes : 0);
 }
 
 bool Plan::rounds_rotated() const {
@@ -1516,13 +1562,64 @@ double Plan::intake() const {
     return (wave + std::max(band, output)) * kWCopy;
 }
 
+bool Plan::packs_native_shards() const {
+    if ((kind != PlanKind::Base && kind != PlanKind::NeoChannels) || out_dram || geo.native_out_rows == 0 ||
+        out_shard_rows() != geo.native_out_rows * kTile) {
+        return false;
+    }
+    // The shards lie on N group 0's clusters. With one N group those are the grid's first cores row by row (the
+    // clusters row-major; a NeoChannelsPlan of the native op's shard height is kept there, shard_local_cores, unless
+    // its band outweighs its output: that one stays beside its bands and sends). With several, where the N group's
+    // clusters are one grid row or whole grid rows: on rows of their own (compact_placement) or row-major over the
+    // grid, N group 0 then starts at the grid's first core and fills its rows. Any other shape depends on the placement
+    // and counts as not the native op's.
+    if (g_n == 1) {
+        return !band_outweighs_output();
+    }
+    if (grid_x <= 0) {
+        return false;
+    }
+    const i64 rows = ceil_div(g_m, grid_x);
+    return rows == 1 || ceil_div(g_m, rows) == grid_x;
+}
+
+bool Plan::band_outweighs_output() const {
+    if (!(kind == PlanKind::NeoChannels && g_n == 1 && geo.source == Source::Shard && !geo.in_shard_cores.empty() &&
+          !geo.in_shards_by_plan && geo.native_out_rows == rounds_per_group * m_b && band_entries() > out_entries())) {
+        return false;
+    }
+    // Not where the input's shards are the plan's own cut on the native op's cores: every cluster's band then lies
+    // on the core that holds its tile-rows of the output, and nothing crosses.
+    bool bands_at_home =
+        geo.in_shard_rows == out_shard_rows() && grid_x > 0 && static_cast<i64>(geo.in_shard_cores.size()) >= g_m;
+    for (i64 m = 0; bands_at_home && m < g_m; ++m) {
+        bands_at_home = geo.in_shard_cores[static_cast<std::size_t>(m)] == std::pair<i64, i64>{m % grid_x, m / grid_x};
+    }
+    return !bands_at_home;
+}
+
+double Plan::move() const {
+    if (out_dram || geo.native_out_rows == 0 || packs_native_shards()) {
+        return 0.0;
+    }
+    if (out_through_writer()) {
+        // The plan's own writers send it, inside its program. A core that holds a native shard and is one of the
+        // plan's clusters takes that shard in and sends its cluster's tiles out through one interface: a copy each.
+        return static_cast<double>(geo.native_out_rows * geo.n_t() + out_shard_rows() / kTile * n_b()) * kWCopy;
+    }
+    return kWMoveFixed + static_cast<double>(geo.m_t() * geo.n_t()) * kWMoveTile;
+}
+
 std::pair<double, double> Plan::rank() const {
     const double c = chain();
     if (kind == PlanKind::Planes) {
         return {std::max({c, land(), deliver(), limit_terms().part}) + store(), c};
     }
-    if (kind == PlanKind::NeoChannels && g_n > 1) {
-        return {std::max({c, land(), limit_terms().part, intake()}), c};
+    if (kind == PlanKind::NeoChannels) {
+        // The plan's own limit, then the move of its output where its shards are not the native op's.
+        const double limit =
+            g_n > 1 ? std::max({c, land(), limit_terms().part, intake()}) : std::max({c, land(), limit_terms().part});
+        return {limit + move(), c};
     }
     return {std::max({c, land(), limit_terms().part}), c};
 }
@@ -2589,14 +2686,16 @@ double op_land_neo_channels(const Plan& plan) {
            kWCopy;
 }
 
+// The base design's plan as NEO_CHANNELS and PLANES rank it against theirs: its limit, and the move of its output where
+// its shards are not the native op's (Plan::move), as in their own rank.
 std::pair<double, double> op_rank(const Plan& plan) {
     const LimitTerms terms = plan.limit_terms();
     if (plan.mb2()) {
         const auto fused_passes = plan.pass_units() * plan.passes();
         const double chain = terms.engine + static_cast<double>(fused_passes) * kWFusedPass;
-        return {std::max({plan.unit_limit(), chain, op_land_neo_channels(plan)}), chain};
+        return {std::max({plan.unit_limit(), chain, op_land_neo_channels(plan)}) + plan.move(), chain};
     }
-    return {op_land_neo_channels(plan) + terms.engine, terms.engine};
+    return {op_land_neo_channels(plan) + terms.engine + plan.move(), terms.engine};
 }
 
 std::optional<Plan> neo_channels_choice(
@@ -2977,7 +3076,8 @@ std::optional<Plan> padgrid_choice(
 // - a tile-row of the input fits one section of the pass (kRowPassSectionTiles tiles),
 // - every cluster of the grid runs the plan's compute kernel, so that every shard has its NEOs, and
 // - a band's sticks come from kRowPassMaxSources shards at most (the reader's landing slots).
-// Anything else falls through to the call's other plans.
+// Anything else falls through to the call's other plans. Whether the plan's program fits below what L1 holds is the
+// call's to check, as for every plan (the route's run).
 std::optional<Plan> row_pass_choice(
     const Geometry& geo, const std::optional<Plan>& theirs, i64 num_clusters, const PlanInputs& inputs) {
     if (!geo.tiled || geo.source != Source::Shard || geo.host_upload != HostUpload::None || !inputs.input_freed) {

@@ -181,6 +181,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     const bool one_writer = W == 1;
     const bool out_direct = plan.out_in_place();
     const bool out_shadow = plan.out_shadow();
+    // Through the writer (Plan::out_through_writer): the output lies in the native op's shards, which the plan's
+    // clusters do not pack. They pack as below all the same; the ring that is the output's shard below is then a ring
+    // of the program of that layout, and the writer sends each block it takes to the output's pages.
+    const bool out_native = plan.out_through_writer();
     const i64 neo_blocks = plan.rounds_per_group * plan.m_b * (plan.n_b() / plan.n_sub());
     const bool out_blocked = !plan.out_dram && one_writer &&
                              (out_direct || out_shadow || neo_blocks <= plan.out_entries() / (plan.n_sub() * plan.C()));
@@ -307,7 +311,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
     dfbs.push_back(ring("cb_weight", plan.weight_entries(), weight.dtype()));
     if (out_direct || out_shadow) {
-        dfbs.push_back(ring("cb_out_tiles", plan.out_shard_rows() / cg::kTile * geo.n_t(), output.dtype(), 1, kOutput));
+        dfbs.push_back(ring(
+            "cb_out_tiles",
+            plan.out_shard_rows() / cg::kTile * geo.n_t(),
+            output.dtype(),
+            1,
+            out_native ? std::nullopt : std::optional<TensorParamName>(kOutput)));
     } else {
         dfbs.push_back(ring("cb_out_tiles", plan.out_entries(), output.dtype()));
     }
@@ -347,7 +356,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     if (spans) {
         dfbs.push_back(ring("cb_band", plan.band_entries(), input.dtype()));
         ScratchpadSpec band_base{
-            .unique_id = tt::tt_metal::ScratchpadSpecName{kBandBase}, .size_per_node = sizeof(std::uint32_t)};
+            .unique_id = tt::tt_metal::ScratchpadSpecName{kBandBase}, .size_per_node = u32(cg::kBandBaseBytes)};
         band_base.advanced_options.allow_instance_multi_binding = true;
         scratchpads.push_back(std::move(band_base));
     } else if (banded && !unband) {
@@ -806,6 +815,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         {"CONV2D_OUT_DIRECT", out_direct},
         {"CONV2D_OUT_RUN", out_run},
         {"CONV2D_OUT_SHADOW", out_shadow},
+        {"CONV2D_OUT_NATIVE", out_native},
         {"CONV2D_SUB_MAJOR", plan.mb2() && plan.n_sub() != plan.n_b()},
         {"CONV2D_SPANS", spans},
     });
@@ -850,6 +860,22 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         writer.runtime_arg_schema.runtime_arg_names = {"window_rows"};
     } else {
         writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "round_start", "col_start"};
+    }
+    if (out_native) {
+        TT_FATAL(
+            W == 1 && geo.native_out_rows >= 1,
+            "conv2d codegen: the writer sends the output to the native op's shards with one hart ({}), shards of {} "
+            "tile-rows",
+            W,
+            geo.native_out_rows);
+        // The output's shards, in tile-rows; the most tiles of one write; and of a plan that deals tile-rows, the first
+        // one of the cluster's.
+        set_args(
+            writer.compile_time_args,
+            {{"out_shard_tile_rows", geo.native_out_rows}, {"out_write_tiles", cg::kOutWriteMostTiles}});
+        if (window_block) {
+            writer.runtime_arg_schema.runtime_arg_names.push_back("window_first");
+        }
     }
     if (rotated) {
         writer.runtime_arg_schema.runtime_arg_names.push_back("round_rot");
@@ -950,6 +976,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         auto& w = writer_args.runtime_arg_values;
         if (window_block) {
             w["window_rows"][core] = u32(a.window_rows);
+            if (out_native) {
+                w["window_first"][core] = u32(a.window_first);
+            }
         } else {
             w["num_rounds"][core] = u32(a.num_rounds);
             w["round_start"][core] = u32(a.round_start);

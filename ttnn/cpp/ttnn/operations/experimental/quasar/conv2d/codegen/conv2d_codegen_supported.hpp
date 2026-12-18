@@ -5,7 +5,8 @@
 #pragma once
 
 // The codegen route of Quasar's conv2d: which calls the codegen conv2d takes, and the call itself (run: plan, prepared
-// weight and bias, output, the op's copy of a host input, one dispatch).
+// weight and bias, output, the op's copy of a host input, one dispatch, with a plan that fits below what L1 holds at
+// the call).
 
 #include <array>
 #include <cstdint>
@@ -82,7 +83,9 @@ std::string scope_refusal(const Conv2dCall& call);
 
 // The plan plan_of gives the call (or its refusal). The L1 budget of an input the op uploads into L1 is the bank's
 // size less the reserve (l1_budgets), not the largest free block at the call: the two agree while L1 holds nothing
-// else, and the route does not depend on what is allocated when it is asked.
+// else, and the route does not depend on what is allocated when it is asked. A plan whose clusters would pack the
+// output into other shards than the native op returns it in is not the call's: the choice then has no plan and its
+// refusal says so (the ops that read a conv2d output take its shards for the native op's).
 PlanChoice plan_of_call(const Conv2dCall& call);
 
 // The static scope: the codegen conv2d takes the call and has a plan for it (every design has a program factory here:
@@ -98,6 +101,11 @@ PadRegimes pad_regimes_of_call(const Conv2dCall& call, const Plan& plan);
 // Calls the codegen path takes correctly but runs slower than the native op. None so far.
 bool is_demoted(const Conv2dCall& call);
 
+// The memory config the native op returns the call's output in, where it returns it sharded in L1 and the codegen
+// path returns it so too (an input height-sharded in L1, or a matrix product from outside L1 that asks for height
+// shards or for block shards); nullopt for every other call. run returns a routed call's output in it.
+std::optional<tt::tt_metal::MemoryConfig> native_output_memory_config(const Conv2dCall& call);
+
 // The call's weight is one this route prepared (its shape is the route's for the call) in a layout the native op
 // does not read: its logical shape is not the native op's [1, 1, C_in * kH * kW, C_out]. The native op checks a
 // device weight's shape only loosely, so such a weight must not reach it.
@@ -109,7 +117,7 @@ bool supported_arch(const Conv2dCall& call);
 
 // The route's gates, in order: architecture, execution controls, static scope (supported_by_codegen) and perf
 // (is_demoted). Failing any one sends the call to the native op. There is no live-L1 gate: the plan reads the static
-// L1 sizes.
+// L1 sizes, and the call itself (run) checks its plan against what L1 holds when it is made.
 //
 // A weight on the device goes to the path whose layout it has, as far as its shape tells (scope_refusal: the native
 // op's prepared weight keeps unpadded dimensions as its logical shape; where they are whole tiles the two layouts
@@ -125,6 +133,19 @@ using Conv2dCodegenResult =
 
 // One call on the codegen path: the output, (H_out, W_out) and the prepared weight and bias. The call must be in
 // supported_by_codegen.
-Conv2dCodegenResult run(const Conv2dCall& call);
+//
+// tt-metal lays a program's rings and scratchpads from the start of L1's unreserved region up and refuses a program
+// whose rings reach a tensor. The route's plan fits an L1 that holds the call's tensors alone; where L1 holds others
+// lower down (a tensor the caller keeps, or the call's own input left low by what was freed above it), run takes the
+// plan the rule gives for the L1 that is free below them, and returns nullopt where no plan fits there: the call then
+// belongs to the native op. Nothing of the op's stays allocated, and the input is untouched, where it returns nullopt.
+//
+// Where the native op returns the call's output height-sharded in L1, the output has the memory config the native op
+// gives it: the ops that read a conv2d output take its shards for the native op's. A plan whose clusters hold those
+// shards packs into them, and plan_of_call gives the call no plan that packs others.
+//
+// Where run returns nullopt it says why at the log's debug level, and in `no_room` where the caller gives one: what
+// each plan it tried takes of L1 (the bytes of its program below the tensors, or of its store) and what L1 had for it.
+std::optional<Conv2dCodegenResult> run(const Conv2dCall& call, std::string* no_room = nullptr);
 
 }  // namespace ttnn::operations::experimental::quasar::conv2d_codegen

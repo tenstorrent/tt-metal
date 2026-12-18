@@ -152,6 +152,9 @@ void bind_conv2d_route(nb::module_& mod) {
             result["demoted"] = cg::is_demoted(call);
             nb::object design = nb::none();
             if (refusal.empty() && arch) {
+                const auto native_memory = cg::native_output_memory_config(call);
+                result["native_output_memory_config"] =
+                    native_memory.has_value() ? nb::cast(*native_memory) : nb::object(nb::none());
                 const auto choice = cg::plan_of_call(call);
                 result["plan_refusal"] = choice.refusal;
                 if (choice.plan) {
@@ -169,6 +172,8 @@ void bind_conv2d_route(nb::module_& mod) {
                                             : plan.geo.host_upload == cg::HostUpload::Dram   ? "dram"
                                                                                              : "";
                     result["in_shard_rows"] = plan.geo.in_shard_rows;
+                    result["static_l1_bytes"] = plan.static_bytes();
+                    result["output_through_writer"] = plan.out_through_writer();
                     if (plan.kind == cg::PlanKind::Base) {
                         result["window_in_place"] = plan.window_in_place();
                         result["group_rows"] = plan.group_rows_dealt;
@@ -271,9 +276,8 @@ void bind_conv2d_route(nb::module_& mod) {
                 - scope_refusal (str): why the codegen path does not take the call; empty if it does.
                 - demoted (bool): the call is kept on the native op because it would run slower (none today).
                 - design (str or None): the plan the codegen path would run: "Plan" (the base design), "PadPlan",
-                  "PlanesPlan", "NeoChannelsPlan" or "KsplitPlan"; None if the call is off Quasar, out of scope or
-                  has no plan.
-                - plan_refusal (str): why no plan fits; empty if one does. Only for a call on Quasar and in scope.
+                - plan_refusal (str): why no plan fits, or that the plan's output shards are not the native op's;
+                  empty if the call has a plan. Only for a call on Quasar and in scope.
                 - the fields of that plan that decide its program, which depend on the design (for a "PadPlan" also
                   its STAIR and head-first wave choices).
         )doc");

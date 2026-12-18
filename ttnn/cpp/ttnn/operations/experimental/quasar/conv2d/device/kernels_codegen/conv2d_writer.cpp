@@ -30,6 +30,18 @@
 //     its tiles are consecutive pages of one tile-row, so contiguous in the shard that holds the row, and all of the
 //     cluster's rows lie in M group m's shard, whose NoC address is taken once. Every transfer with the user id 0.
 //
+// The native op's shards (CONV2D_OUT_NATIVE, the host's Plan::out_through_writer): the output is cut into other shards
+// than the plan's clusters pack, height shards of out_shard_tile_rows tile-rows. The NEOs pack as above all the same:
+// where cb_out_tiles is the cluster's shard above (CONV2D_OUT_DIRECT, CONV2D_OUT_RUN, CONV2D_OUT_SHADOW, the window in
+// one block) it is a ring of the program laid out as that shard, on every cluster. This hart, the one writer, sends
+// every block it takes to the output's pages before it returns the block's credit: the block's tiles are consecutive
+// pages of the output (a tile-row's part, or whole tile-rows), which are contiguous inside a shard, so they go in NoC
+// writes of up to out_write_tiles tiles inside one shard, each write's place resolved by the accessor (the user id 0).
+// No slot of such a ring is packed twice, so the writes stay in flight and the hart waits for them once, at its end:
+// the output is whole when this kernel returns, and nothing in the program reads it. A ring of the writer's own
+// (CONV2D_OUT_BLOCKED alone), whose slots are packed again, is stored block by block as above, each block where the
+// accessor has its tile-row.
+//
 // The window in place (CONV2D_WINDOW_IN_PLACE, the host's Plan::window_in_place): the program has no gather reader,
 // and cb_window_rows is the cluster's own shard of the input (borrowed, window_ring_rows entries, one a tile-row). This
 // hart reserves and pushes it whole before anything else, no byte moved; the NEOs unpack every window tile from it.
@@ -100,6 +112,33 @@ void kernel_main() {
     DataflowBuffer out(dfb::cb_out_tiles);
     Noc noc;
     const auto acc_out = TensorAccessor(tensor::output);
+#ifdef CONV2D_OUT_NATIVE
+    static_assert(W == 1, "one writer hart takes the ring's blocks in order and sends them");
+    // The pages (tiles) of one shard of the output, and the most of them in one write (the host's).
+    constexpr uint32_t native_shard_tiles = get_arg(args::out_shard_tile_rows) * n_tiles;
+    constexpr uint32_t native_write_tiles = get_arg(args::out_write_tiles);
+    static_assert(native_write_tiles >= 1, "a write holds a tile");
+    constexpr NocOptVals native_txn = {.trid = 0};
+    // `tiles` consecutive pages of the output from `page` on, which lie at `src` in this cluster's L1.
+    auto send_native = [&](uint32_t src, uint32_t page, uint32_t tiles) __attribute__((always_inline)) {
+        const uint32_t page_bytes = out.get_entry_size();
+        while (tiles != 0) {
+            const uint32_t in_shard = native_shard_tiles - page % native_shard_tiles;
+            uint32_t part = tiles < in_shard ? tiles : in_shard;
+            part = part < native_write_tiles ? part : native_write_tiles;
+            noc.async_write<NocOptions::TXN_ID>(
+                UnicastEndpoint{},
+                PrecomposedUnicastEndpoint{},
+                part * page_bytes,
+                {.addr = src},
+                {.noc_addr = acc_out.get_noc_addr(page)},
+                native_txn);
+            src += part * page_bytes;
+            page += part;
+            tiles -= part;
+        }
+    };
+#endif
 
 #ifdef CONV2D_SPANS
     {
@@ -158,6 +197,9 @@ void kernel_main() {
     constexpr uint32_t run_tiles = get_arg(args::neo_run_tiles);  // a NEO's run: its block of the output's shard
     static_assert(run_tiles >= 1, "a NEO's run holds a tile");
     const uint32_t cluster_rows = get_arg(args::window_rows);  // the cluster's tile-rows of the output (0: a pad)
+#ifdef CONV2D_OUT_NATIVE
+    const uint32_t first_page = get_arg(args::window_first) * n_tiles;  // the first page of the cluster's tile-rows
+#endif
 #if !defined(CONV2D_WINDOW_GATHERED)
     constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);
     DataflowBuffer window(dfb::cb_window_rows);
@@ -169,13 +211,24 @@ void kernel_main() {
     constexpr uint32_t neo_tiles = n_tiles / C;
     for (uint32_t b = 0; b < cluster_rows * C; ++b) {
         out.wait_front(neo_tiles);
+#ifdef CONV2D_OUT_NATIVE
+        send_native(out.get_read_ptr(), first_page + b * neo_tiles, neo_tiles);
+#endif
         out.pop_front(neo_tiles);
     }
 #else
     for (uint32_t first = 0; first < cluster_rows * n_tiles; first += run_tiles) {
         out.wait_front(run_tiles);
+#ifdef CONV2D_OUT_NATIVE
+        // (the last run of the plan's last cluster may hold fewer tiles than a run)
+        const uint32_t left = cluster_rows * n_tiles - first;
+        send_native(out.get_read_ptr(), first_page + first, left < run_tiles ? left : run_tiles);
+#endif
         out.pop_front(run_tiles);
     }
+#endif
+#ifdef CONV2D_OUT_NATIVE
+    noc.async_write_barrier<NocOptions::TXN_ID>(native_txn);
 #endif
 #elif defined(CONV2D_OUT_RUN)
     // A block is a NEO's run of the cluster's tile-rows (conv2d_spans::Run), packed in place: this hart returns the
@@ -185,19 +238,46 @@ void kernel_main() {
     static_assert(n_tiles == N_b && run_tiles % N_b == 0, "a NEO's run is whole tile-rows of the output");
     const uint32_t cluster_rows = conv2d_spans::cluster_tile_rows(round_start, num_rounds, C, M_b, m_tiles);
     for (uint32_t neo = w_id; neo < C; neo += W) {
-        if (conv2d_spans::thread_run_rows(neo, neo_rows, cluster_rows) != 0) {
+        const uint32_t rows = conv2d_spans::thread_run_rows(neo, neo_rows, cluster_rows);
+        if (rows != 0) {
             out.wait_front(run_tiles);
+#ifdef CONV2D_OUT_NATIVE
+            // NEO t's run is the cluster's tile-rows from t * neo_rows on.
+            send_native(out.get_read_ptr(), (round_start * C * M_b + neo * neo_rows) * n_tiles, rows * n_tiles);
+#endif
             out.pop_front(run_tiles);
         }
     }
+#ifdef CONV2D_OUT_NATIVE
+    noc.async_write_barrier<NocOptions::TXN_ID>(native_txn);
+#endif
 #elif defined(CONV2D_OUT_DIRECT)
     // The ring's blocks are dealt to the writer harts as to the NEOs, in turn: this hart takes the blocks of its
     // `group` NEOs, in order.
     constexpr uint32_t unit_tiles = M_b * N_b;
+#ifdef CONV2D_OUT_NATIVE
+    static_assert(n_tiles == N_b, "a unit packed in place spans the output's channel tiles");
+#endif
     for (uint32_t b = 0; b < num_rounds * group; ++b) {
         out.wait_front(unit_tiles);
+#ifdef CONV2D_OUT_NATIVE
+        // Block b is NEO b mod C's (b / C)-th unit, at its place in the plan's shard: its tile-rows that the output
+        // has (a unit past the last tile-row is a recomputed one).
+#ifdef CONV2D_ROT
+        const uint32_t unit = (round_start + rot(b / C)) * C + b % C;
+#else
+        const uint32_t unit = round_start * C + b;
+#endif
+        if (unit * M_b < m_tiles) {
+            const uint32_t rows = m_tiles - unit * M_b < M_b ? m_tiles - unit * M_b : M_b;
+            send_native(out.get_read_ptr(), unit * M_b * n_tiles, rows * n_tiles);
+        }
+#endif
         out.pop_front(unit_tiles);
     }
+#ifdef CONV2D_OUT_NATIVE
+    noc.async_write_barrier<NocOptions::TXN_ID>(native_txn);
+#endif
 #elif defined(CONV2D_OUT_SHADOW)
     static_assert(W == 1, "one writer hart takes the BLOCKED ring's blocks in order");
     constexpr uint32_t unit_tiles = M_b * n_tiles;
@@ -207,7 +287,11 @@ void kernel_main() {
     const uint32_t page_bytes = out.get_entry_size();
     for (uint32_t b = 0; b < num_rounds * C; ++b) {
         out.wait_front(unit_tiles);
+#ifdef CONV2D_OUT_NATIVE
+        {  // (every cluster sends: none of them holds the output's shard in its ring)
+#else
         if (col_start != 0) {
+#endif
             const uint32_t src = out.get_read_ptr();
 #ifdef CONV2D_ROT
             const uint32_t unit = (round_start + rot(b / C)) * C + b % C;  // block b: NEO b mod C's (b / C)-th unit
@@ -218,6 +302,9 @@ void kernel_main() {
                 const uint32_t row = unit * M_b + i;
                 if (row < m_tiles) {
                     const uint32_t off = (i * n_tiles + col_start) * page_bytes;
+#ifdef CONV2D_OUT_NATIVE
+                    send_native(src + off, row * n_tiles + col_start, N_b);
+#else
                     noc.async_write<NocOptions::TXN_ID>(
                         UnicastEndpoint{},
                         PrecomposedUnicastEndpoint{},
@@ -225,6 +312,7 @@ void kernel_main() {
                         {.addr = src + off},
                         {.noc_addr = shard_base + (row * n_tiles + col_start - shard_page0) * page_bytes},
                         user_txn);
+#endif
                 }
             }
         }
@@ -259,6 +347,9 @@ void kernel_main() {
                     const uint32_t row_raw = unit * M_b + i;
                     const uint32_t row = row_raw < m_tiles ? row_raw : m_tiles - 1;
                     out.wait_front(N_sub);
+#ifdef CONV2D_OUT_NATIVE
+                    send_native(out.get_read_ptr(), row * n_tiles + col0, N_sub);
+#else
                     noc.async_write<NocOptions::TXN_ID>(
                         UnicastEndpoint{},
                         PrecomposedUnicastEndpoint{},
@@ -266,6 +357,7 @@ void kernel_main() {
                         {.addr = out.get_read_ptr()},
                         {.noc_addr = shard_base + (row * n_tiles + col0 - shard_page0) * page_bytes},
                         user_txn);
+#endif
                     noc.async_write_barrier<NocOptions::TXN_ID>(user_txn);
                     out.pop_front(N_sub);
                 }
