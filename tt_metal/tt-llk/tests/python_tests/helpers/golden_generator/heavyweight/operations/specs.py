@@ -16,6 +16,7 @@ from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
+    Transpose,
 )
 
 if TYPE_CHECKING:
@@ -44,11 +45,17 @@ class DataCopySpec:
     straight to Dest wherever the harness unpacks to Dest. `tilize_ct_dim`
     says the input holds whole rows of that many tiles, which the unpacker
     tilizes, and `untilize_ct_dim` that the packer writes whole rows.
+    `transpose` is the kernel's ``UNPACK_TRANS_FACES`` with
+    ``UNPACK_TRANS_WITHIN_FACE``, which transposes every 32x32 tile.
+    `transpose_dest_faces` runs the kernel's transpose_dest after the copy:
+    None skips it, and otherwise it is ``MATH_TRANSPOSE_FACES``.
     """
 
     data_copy_type: Optional[DataCopyType] = None
     tilize_ct_dim: Optional[int] = None
     untilize_ct_dim: Optional[int] = None
+    transpose: Transpose = Transpose.No
+    transpose_dest_faces: Optional[Transpose] = None
     OP: ClassVar[Op] = Op.DataCopy
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
@@ -57,6 +64,8 @@ class DataCopySpec:
             arch=arch,
             tilize_ct_dim=self.tilize_ct_dim,
             untilize_ct_dim=self.untilize_ct_dim,
+            transpose=self.transpose,
+            transpose_dest_faces=self.transpose_dest_faces,
         )
 
 
