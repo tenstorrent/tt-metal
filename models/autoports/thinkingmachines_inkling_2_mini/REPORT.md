@@ -1,4 +1,4 @@
-Current item: validate the hybrid serving candidate on short and 32K fp32 teacher logits | started 2026-12-18 18:40:28 UTC | next: run all 22 API tests and served speed then the generator comparison and SWE smoke | latest B1 32768 DRAM utilization: 42.84% at 313ec892ff8 QOGXAC
+Current item: split local attention across otherwise idle decode workers | started 2026-12-18 18:42:32 UTC | next: check hybrid teacher logits and run all 22 parameter tests | latest B1 32768 DRAM utilization: 44.69% at 6b2e9b058ab
 
 # Inkling 2 Mini on QB2
 
@@ -1016,3 +1016,31 @@ Estimate 0.15 h integration plus 0.06 h teacher and 0.35 h API, speed and determ
 At f1f159c9948 every one of the 461 replayed rows matched the teacher-forced decode vector, including all vocabulary entries. Capturing all 48 visits and cache plus the prefix, short and split probes took 0.0366 device h. At the first global visit the prefix carried 45.8% of the mean probability of the sampled queries. Holding the suffix at FP32, relative attention L2 from packing the ideal prefix was 0.000275, rising to 0.001031 with the actual prefix. The fraction of differing routed sets grew from 0.22% at visit zero to 4.34% at visit ten. Test further corrections on the intermediate history.
 
 Hardware narrowing at a373a2f6a0f passed all 25 layer comparisons across all four chips. Device time 0.0133 h. Median savings by batch 1/2/4/8/16 were −0.02 / 0.92 / 3.75 / 14.68 / 24.97 µs per visit. Individual measurements were noisy (B16 −66.64 to +68.10 µs). Enable for the hybrid timing check to test the predicted benefit to 16-row stripes.
+
+### Combined schedule measurements on causal text
+
+6b2e9b058ab, 0.0297 device h. Complete first-row logits identical between B1 and B16 at all three points, each matching the corresponding instrumented replay. B1 at 32K improved by 0.5414 ms over the repeated-page six-term benchmark vs the 0.70 ms projection. Prefix times including the projection of each final chunk were 0.14416 / 3.22051 / 29.58531 seconds at 128 / 4096 / 32768. FPU utilization 1.365 / 2.080 / 2.078%. This measurement precedes the hardware narrowing change. At 128 the measured improvement over the six-term sweep was 19.6 ms, consistent with the 20 ms projection across 48 expert calls, with the caveat that the two tests use different cache sizes and CPU load. Stage cells in µs give measured / DRAM floor / excess.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.4711 | 5.0086 | 43.66% |
+| 1 | 4,096 | 11.8961 | 5.1437 | 43.24% |
+| 1 | 32,768 | 12.5356 | 5.6024 | 44.69% |
+| 16 | 128 | 46.6860 | 15.4461 | 33.09% |
+| 16 | 4,096 | 51.4189 | 17.3665 | 33.77% |
+| 16 | 32,768 | 57.8979 | 23.1980 | 40.07% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3283 / 1157 / 2126 | 1931 / 354 / 1577 | 1180 / 6 / 1175 | 4424 / 3041 / 1383 | 652 / 450 / 202 |
+| 1 | 4,096 | 3287 / 1157 / 2130 | 2358 / 490 / 1868 | 1203 / 6 / 1197 | 4424 / 3041 / 1382 | 626 / 450 / 175 |
+| 1 | 32,768 | 3291 / 1157 / 2134 | 3014 / 948 / 2066 | 1101 / 6 / 1096 | 4423 / 3041 / 1382 | 707 / 450 / 256 |
+| 16 | 128 | 14471 / 1157 / 13314 | 3701 / 539 / 3162 | 4819 / 88 / 4731 | 22844 / 13212 / 9632 | 851 / 450 / 401 |
+| 16 | 4,096 | 14472 / 1157 / 13316 | 8771 / 2700 / 6071 | 4964 / 88 / 4877 | 22400 / 12971 / 9428 | 811 / 450 / 361 |
+| 16 | 32,768 | 14469 / 1157 / 13312 | 17732 / 10040 / 7692 | 4755 / 88 / 4667 | 20051 / 11463 / 8588 | 892 / 450 / 441 |
+
+### Local one-user attention
+
+Estimate 0.15 h design and implementation plus 0.04 device h. For one user the 1024-token window occupies at most nine physical 128-token pages. The 32 workers per KV group leave at least 23 idle even at maximum history. Assign one head per worker for local pages, preserving the ordered reduction. Per-page probability work falls by two thirds, from 24 to eight 16-lane vectors. Repeated KV reads could add up to 2.36 MB per chip per visit (4.61 µs DRAM), or 0.184 ms across the 40 local visits. The 1.93 ms attention-plus-O span at 128 and 3.01 ms at 32K leave 1.58 and 2.07 ms over floor. Separately remove clearing and rescaling a new partial whose previous mass is zero, and prepare padding while the reducer waits.
+
+Use the full checkpoint, fixed repeated page, real projected rows, alternating baseline and trial builds, and all-logit comparison. Compile the attention variants under separate flags. The first test combines fresh accumulation and early padding. Compare that to adding the extra head workers. Offline TRISC2 and writer compiles passed, with no RVV spill/fill instructions. Shared helper changes preserve the original branch when the flags are absent.

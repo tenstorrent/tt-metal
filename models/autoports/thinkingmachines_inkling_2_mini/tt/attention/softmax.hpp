@@ -29,10 +29,18 @@ inline unsigned offset(unsigned h, unsigned j) { return (j / 32) * 1024 + tile_o
 // One group of three query heads. Four QK tiles followed by four bias tiles
 // if the page overlaps the learned relative extent.
 inline void probabilities(
-    PartialSet& state, float* logits, uint16_t* prob, unsigned begin, unsigned end, bool relative) {
-    for (unsigned h = 0; h < 3; ++h) {
+    PartialSet& state,
+    float* logits,
+    uint16_t* prob,
+    unsigned begin,
+    unsigned end,
+    bool relative,
+    unsigned first_head,
+    unsigned end_head,
+    bool fresh) {
+    for (unsigned h = first_head; h < end_head; ++h) {
         Partial& row = state.h[h];
-        auto max_score = read(row.maximum);
+        auto max_score = fresh ? splat(-1.e30f) : read(row.maximum);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(h, j);
@@ -49,7 +57,9 @@ inline void probabilities(
             max_score = maximum(max_score, score);
         }
         auto m = row_max(max_score);
-        save(state.rescale[h], attention_exp(sub(read(row.maximum), m)));
+        if (!fresh) {
+            save(state.rescale[h], attention_exp(sub(read(row.maximum), m)));
+        }
         save(row.maximum, m);
         Vec den = splat(0);
 #pragma GCC unroll 1
@@ -59,16 +69,24 @@ inline void probabilities(
             store_probability(prob + idx, p);
             den = add(den, p);
         }
-        save(row.denominator, madd(read(row.denominator), read(state.rescale[h]), sum(den)));
+        auto mass = sum(den);
+        if (!fresh) {
+            mass = madd(read(row.denominator), read(state.rescale[h]), mass);
+        }
+        save(row.denominator, mass);
     }
 }
 
-inline void accumulate(PartialSet& state, const float* current) {
-    for (unsigned h = 0; h < 3; ++h) {
-        auto factor = read(state.rescale[h]);
+inline void accumulate(PartialSet& state, const float* current, unsigned first_head, unsigned end_head, bool fresh) {
+    for (unsigned h = first_head; h < end_head; ++h) {
+        auto factor = fresh ? splat(0) : read(state.rescale[h]);
         for (unsigned j = 0; j < 128; j += lanes) {
             auto y = state.h[h].y + j;
-            save(y, madd(read(y), factor, read(current + offset(h, j))));
+            auto v = read(current + offset(h, j));
+            if (!fresh) {
+                v = madd(read(y), factor, v);
+            }
+            save(y, v);
         }
     }
 }
@@ -87,6 +105,20 @@ inline void clear_context(uint16_t* dst) {
 #ifdef INKLING_LOW_WO
     __riscv_vse16_v_u16m2(dst + 512, zero, lanes);
 #endif
+}
+
+inline void pad_context(uint16_t* out, unsigned batch) {
+    // Zero unused rows before they enter the output GEMM.
+#ifdef INKLING_LOW_WO
+    constexpr unsigned end_row = 16;
+#else
+    constexpr unsigned end_row = 32;
+#endif
+    for (unsigned u = batch; u < end_row; ++u) {
+        for (unsigned j = 0; j < 128; j += lanes) {
+            clear_context(out + offset(u, j));
+        }
+    }
 }
 
 inline void combine(
@@ -159,17 +191,9 @@ inline void combine(
     if (end != batch) {
         return;
     }
-    // Zero unused rows before they enter the output GEMM.
-#ifdef INKLING_LOW_WO
-    constexpr unsigned end_row = 16;
-#else
-    constexpr unsigned end_row = 32;
+#if !defined(INK_EARLY_PAD) || !defined(INKLING_TEAM_REDUCE)
+    pad_context(out, batch);
 #endif
-    for (unsigned u = batch; u < end_row; ++u) {
-        for (unsigned j = 0; j < 128; j += lanes) {
-            clear_context(out + offset(u, j));
-        }
-    }
 }
 }  // namespace ink::attn
 #endif

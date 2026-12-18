@@ -44,6 +44,13 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
     }
     DataflowBuffer gathered(30), out(31);
     out.reserve_back(4);
+#if defined(INK_EARLY_PAD) && defined(TRISC_PACK) && defined(__riscv_vector)
+    // The publisher has no work until its first set of partials arrives.
+    // Only touch unused rows, which no remote partner supplies.
+    if (task.stop == batch) {
+        pad_context(reinterpret_cast<uint16_t*>(out.get_write_ptr() << 4), batch);
+    }
+#endif
     for (unsigned u = task.first; u < task.stop; ++u) {
         gathered.wait_front(combination_pages);
         auto src = gathered.get_tile_address(0);
@@ -120,6 +127,9 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
     Schedule plan(pos, worker, batch, full);
     partial.reserve_back(partial_pages);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
+    const bool single = split_heads(batch, full);
+    const unsigned first_head = single ? (worker % 32) % 3 : 0;
+    const unsigned end_head = single ? first_head + 1 : 3;
     auto* states = reinterpret_cast<PartialSet*>(partial.get_write_ptr() << 4);
 #ifndef INKLING_FIXED_SPLITS
     clear_partial(*states);
@@ -136,11 +146,18 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #ifdef INKLING_FIXED_SPLITS
             unsigned count = 32 / plan.step;
             auto& state = states[i % count];
+#ifdef INK_NEW_PARTIAL
+            // The first update has zero prior mass and no previous values.
+            const bool fresh = i < count;
+#else
+            constexpr bool fresh = false;
             if (i < count) {
                 clear_partial(state);
             }
+#endif
 #else
             auto& state = *states;
+            constexpr bool fresh = false;
 #endif
 #endif
 #ifdef INKLING_PIPELINED_QK
@@ -178,7 +195,10 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                     reinterpret_cast<uint16_t*>(p.get_write_ptr() << 4),
                     0,
                     128,
-                    false);
+                    false,
+                    first_head,
+                    end_head,
+                    fresh);
             } else
 #endif
             {
@@ -191,7 +211,10 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                     reinterpret_cast<uint16_t*>(p.get_write_ptr() << 4),
                     begin,
                     end,
-                    plan.relative(i));
+                    plan.relative(i),
+                    first_head,
+                    end_head,
+                    fresh);
             }
 #endif
             p.push_back(4);
@@ -212,7 +235,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             pv.wait_front(4);
             auto pv_addr = pv.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-            accumulate(state, reinterpret_cast<const float*>(pv_addr));
+            accumulate(state, reinterpret_cast<const float*>(pv_addr), first_head, end_head, fresh);
 #endif
             pv.pop_front(4);
         }

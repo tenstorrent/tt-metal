@@ -46,6 +46,18 @@ struct Reduction {
     }
 };
 #endif
+// The local window spans at most nine pages. With a single user
+// there is room for three workers per logical page in each group.
+inline bool split_heads(unsigned batch, bool full) {
+#ifdef INK_HEAD_WORKERS
+#ifndef INKLING_FIXED_SPLITS
+#error "Separate query head workers require fixed split order"
+#endif
+    return batch == 1 && !full;
+#else
+    return false;
+#endif
+}
 struct Schedule {
     unsigned position;
     unsigned first;
@@ -60,6 +72,9 @@ struct Schedule {
         first_page(pos / 128),
         count(0) {
         unsigned split = worker % step;
+        if (split_heads(batch, full)) {
+            split /= 3;
+        }
         if (pos != UINT32_MAX && first_page >= first / 128 + split) {
             first_page -= split;
             count = 1 + (first_page - first / 128) / step;

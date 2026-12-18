@@ -87,6 +87,7 @@ def warm(net, cache, ids, variant):
 
 def point(net, cache, ids, batch, contexts, variant):
     plans = []
+    checked = []
     try:
         for profile in (False, True):
             plans.append(Plan(net, cache, batch, max(contexts) + 1, profile=profile, variant=variant))
@@ -119,6 +120,7 @@ def point(net, cache, ids, batch, contexts, variant):
                 times.append((perf_counter() - start) * 1000 / repeats)
             ms = median(times)
             torch.testing.assert_close(net.tail.to_host(plans[0].logits), reference, rtol=0, atol=0)
+            checked.append(reference.clone())
             floor = telemetry(plans[1], batch, context)
             print(
                 "point",
@@ -136,10 +138,11 @@ def point(net, cache, ids, batch, contexts, variant):
     finally:
         for plan in plans:
             plan.close()
+    return checked
 
 
 if __name__ == "__main__":
-    from .variants import VARIANTS
+    from .variants import VARIANTS, schedule
 
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -148,6 +151,16 @@ if __name__ == "__main__":
         choices=VARIANTS,
         default=(),
     )
+    ap.add_argument(
+        "--compare",
+        action="append",
+        nargs="+",
+        choices=VARIANTS,
+        default=[],
+        help="One or more extra compile options to verify against the base",
+    )
+    ap.add_argument("--scheduled", action="store_true", help="Select the same transfers and tiling as the generator")
+    ap.add_argument("--direct", action="store_true", help="Use cached, prepacked rank weights")
     ap.add_argument("--contexts", nargs="+", type=int, default=[32768, 4096, 128, 1048448])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     args = ap.parse_args()
@@ -167,12 +180,24 @@ if __name__ == "__main__":
     )
     try:
         start = perf_counter()
-        net = Backbone(mesh, ckpt, scaled="INK_MOE_OUTER" in args.variant)
+        net = Backbone(mesh, ckpt, scaled="INK_MOE_OUTER" in args.variant, direct=args.direct)
         print("load_seconds", perf_counter() - start)
         cache = [cache_pages(mesh, 1 + max(args.batches)) for _ in VISITS]
-        warm(net, cache, ids, args.variant)
+
+        def select(rows, extra=()):
+            flags = tuple(args.variant) + tuple(extra)
+            return schedule(flags, rows) if args.scheduled else flags
+
+        warm(net, cache, ids, select(16))
         for batch in args.batches:
-            point(net, cache, ids, batch, args.contexts, args.variant)
+            print("baseline", batch, select(batch), flush=True)
+            reference = point(net, cache, ids, batch, args.contexts, select(batch))
+            for extra in args.compare:
+                print("candidate", batch, extra, flush=True)
+                actual = point(net, cache, ids, batch, args.contexts, select(batch, extra))
+                for ref, cand in zip(reference, actual, strict=True):
+                    torch.testing.assert_close(cand, ref, rtol=0, atol=0)
+                print("identical", batch, extra, flush=True)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

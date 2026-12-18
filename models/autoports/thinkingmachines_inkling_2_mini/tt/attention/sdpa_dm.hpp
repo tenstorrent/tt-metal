@@ -6,12 +6,15 @@
 #include "sdpa.hpp"
 
 namespace ink::attn {
-inline void read_query(const Grid& grid, unsigned user, unsigned group) {
+inline void read_query(const Grid& grid, unsigned user, unsigned group, bool single) {
     DataflowBuffer query(18);
     query.reserve_back(5);
     unsigned base = query.get_write_ptr();
     unsigned row = DataflowBuffer(result_cb).get_read_ptr() + user * 256;
     for (unsigned h = 0; h < 3; ++h) {
+        if (single && h != (grid.worker % 32) % 3) {
+            continue;
+        }
         unsigned head = group * 3 + h;
         for (unsigned j = 0; j < 8; ++j) {
             noc_async_read(grid.remote(head, row + j * 32), base + (j / 2) * 2048 + tile_offset(h, j % 2) * 2, 32);
@@ -69,8 +72,9 @@ inline void read_slices(const Grid& grid, unsigned batch, bool full, bool contig
         }
         unsigned count = active_splits(a->positions[u], full);
         for (unsigned s = 0; s < count; ++s) {
-            auto from = grid.remote(
-                (h / 3) * 32 + u * n + s % n, parts + (s / n) * sizeof(PartialSet) + (h % 3) * sizeof(Partial));
+            const unsigned source = split_heads(batch, full) ? s * 3 + h % 3 : u * n + s % n;
+            auto from =
+                grid.remote((h / 3) * 32 + source, parts + (s / n) * sizeof(PartialSet) + (h % 3) * sizeof(Partial));
             noc_async_read(from, reinterpret_cast<uint32_t>(&a->parts[s]), sizeof(Partial));
         }
         noc_async_read_barrier();
@@ -246,7 +250,7 @@ inline void sdpa_read(
 #endif
         return;
     }
-    read_query(grid, user, group);
+    read_query(grid, user, group, split_heads(batch, full));
     auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address + 64);
     DataflowBuffer keys(21), rel(23);
     for (unsigned i = 0; i < plan.count; ++i) {
