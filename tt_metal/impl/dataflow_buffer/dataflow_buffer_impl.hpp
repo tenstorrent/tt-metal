@@ -257,7 +257,7 @@ private:
 // Allocates DFB implicit-sync transaction IDs from the runtime pool
 // [DFB_TXN_ID_BASE, HW_TXN_ID_MAX], top-down.
 // Txn id 0 is reserved (NOC_V2_TRID_STATIC). User kernels may use [0, USER_TXN_ID_MAX]; firmware keeps
-// FIRMWARE_TXN_ID.
+// [FIRMWARE_TXN_ID_BASE, DFB_TXN_ID_BASE).
 class TxnIdAllocator {
 public:
     std::vector<uint8_t> allocate(uint8_t count);

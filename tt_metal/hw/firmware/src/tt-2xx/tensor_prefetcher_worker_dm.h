@@ -31,9 +31,15 @@ namespace tpw = tt::tt_metal::tensor_prefetcher_worker;
 static_assert(TENSOR_PREFETCHER_WORKER_DM == tpw::kWorkerDm, "The host and the firmware must name the same DM");
 static_assert(tpw::kRegionBytes == MEM_TENSOR_PREFETCHER_WORKER_SIZE, "dev_mem_map.h sizes the region for this");
 
-// The DM's reads carry the id reserved for firmware, which neither user kernels nor DFBs take, so its barriers wait
-// only for its own reads.
-inline constexpr uint32_t kReadTrid = FIRMWARE_TXN_ID;
+// The DM's reads carry the ids reserved for firmware, which neither user kernels nor DFBs take, so its barriers wait
+// only for its own reads. A prefetch reads its blocks in batches, one id per batch: the DM waits once per batch,
+// then credits the batch's blocks together, and with more than one id the next batch streams while it waits.
+inline constexpr uint32_t kReadTrids[] = {FIRMWARE_TXN_ID_BASE, FIRMWARE_TXN_ID_BASE + 1};
+inline constexpr uint32_t kMaxBatches = sizeof(kReadTrids) / sizeof(kReadTrids[0]);
+static_assert(kMaxBatches == NUM_FIRMWARE_TXN_IDS, "The DM reads with every id kept for firmware");
+// Caps the bytes in one batch, so the receiver is credited part of a large room before the rest of it is read. One
+// block always makes a batch, however large.
+inline constexpr uint32_t kMaxBatchBytes = 64 * 1024;
 
 inline volatile tt_l1_ptr uint32_t* region_word(uint32_t offset) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
@@ -56,14 +62,22 @@ inline void boot() {
     *region_word(tpw::kStateOffset) = tpw::kServiceRunning;
 }
 
-// Reads `bytes` of DRAM bank `bank_id` at `bank_offset` into this tile's L1 at `dst_l1`, and returns once they are
-// in L1.
-inline void read_dram_blocking(uint32_t bank_id, uint32_t bank_offset, uint32_t dst_l1, uint32_t bytes) {
+// Reads `bytes` of DRAM bank `bank_id` at `bank_offset` into this tile's L1 at `dst_l1`, with the transaction id
+// last set on the read command buffer.
+inline void issue_read(uint32_t bank_id, uint32_t bank_offset, uint32_t dst_l1, uint32_t bytes) {
     const uint64_t src = get_noc_addr_from_bank_id<true>(bank_id, bank_offset, noc_index);
     ncrisc_noc_fast_read<DM_DEDICATED_NOC>(noc_index, OVERLAY_RD_CMD_BUF, src, dst_l1, bytes);
-    while (!noc_cmd_buf_ready(noc_index, OVERLAY_RD_CMD_BUF)) {
-    }
-    while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, kReadTrid)) {
+}
+
+inline void set_read_trid(uint32_t trid) { ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, trid); }
+
+inline bool reads_landed(uint32_t trid) { return ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid); }
+
+// Like issue_read, but returns once the bytes are in L1.
+inline void read_dram_blocking(uint32_t bank_id, uint32_t bank_offset, uint32_t dst_l1, uint32_t bytes) {
+    set_read_trid(kReadTrids[0]);
+    issue_read(bank_id, bank_offset, dst_l1, bytes);
+    while (!reads_landed(kReadTrids[0])) {
     }
 }
 
@@ -121,6 +135,13 @@ inline void resize(SenderPage& pipe, uint32_t entry_bytes) {
     pipe.cfg[PREFETCHER_PIPE_CFG_APPLIED_ENTRY_SIZE] = entry_bytes;
 }
 
+// Blocks read on one transaction id, not yet credited: their units, and the write cursor after them.
+struct Batch {
+    uint32_t trid = 0;
+    uint32_t units = 0;
+    uint32_t next_cursor = 0;
+};
+
 inline void prefetch(uint32_t slot) {
     SenderPage pipe(command_word(slot, offsetof(tpw::Command, sender_page)));
     const uint32_t bank_id = command_word(slot, offsetof(tpw::Command, bank_id));
@@ -136,25 +157,71 @@ inline void prefetch(uint32_t slot) {
     // Entries never straddle the end: the one that reaches the last whole entry also credits the trailing gap.
     const uint32_t gap_units = (pipe.ring_bytes - usable) / L1_ALIGNMENT;
     const uint32_t entry_units = entry_bytes / L1_ALIGNMENT;
-    for (uint32_t block = 0; block < num_blocks; ++block) {
-        const uint32_t wr = pipe.cursor();
-        const uint32_t units = entry_units + (wr + entry_bytes >= usable ? gap_units : 0);
-        WAYPOINT("TPWA");
-        while (true) {
-            // A resize's padding can put `sent` more than a ring ahead of `acked`; that is no room, not a lot.
-            const uint32_t outstanding = *pipe.sent - *pipe.acked;
-            if (outstanding < ring_units && ring_units - outstanding >= units) {
+
+    // Batches in flight, oldest first, each on its own id; they are credited in the order they were read.
+    Batch batches[kMaxBatches];
+    uint32_t oldest = 0;
+    uint32_t num_in_flight = 0;
+    // Where the next block lands, and the units read but not yet credited.
+    uint32_t read_cursor = pipe.cursor();
+    uint32_t uncredited_units = 0;
+    uint32_t block = 0;
+    WAYPOINT("TPWR");
+    while (block < num_blocks || num_in_flight != 0) {
+        if (num_in_flight != 0 && reads_landed(batches[oldest].trid)) {
+            const Batch& landed = batches[oldest];
+            pipe.publish(landed.units, landed.next_cursor);
+            uncredited_units -= landed.units;
+            oldest = oldest + 1 == kMaxBatches ? 0 : oldest + 1;
+            --num_in_flight;
+        }
+        if (block == num_blocks || num_in_flight == kMaxBatches) {
+            continue;
+        }
+        // A resize's padding can put `sent` more than a ring ahead of `acked`; that is no room, not a lot.
+        const uint32_t outstanding = *pipe.sent - *pipe.acked + uncredited_units;
+        uint32_t room = outstanding < ring_units ? ring_units - outstanding : 0;
+        const uint32_t newest =
+            oldest + num_in_flight < kMaxBatches ? oldest + num_in_flight : oldest + num_in_flight - kMaxBatches;
+        Batch& batch = batches[newest];
+        batch.trid = kReadTrids[newest];
+        batch.units = 0;
+        set_read_trid(batch.trid);
+        // Blocks that follow each other both in the bank and in the ring go out as one read; the ring's end, and a
+        // command whose blocks are not adjacent in the bank, start another.
+        uint32_t run_offset = bank_offset;
+        uint32_t run_dst = pipe.fifo_start + read_cursor;
+        uint32_t run_bytes = 0;
+        for (uint32_t batch_bytes = 0; block < num_blocks && batch_bytes < kMaxBatchBytes; batch_bytes += entry_bytes) {
+            const uint32_t units = entry_units + (read_cursor + entry_bytes >= usable ? gap_units : 0);
+            if (units > room) {
                 break;
             }
+            const uint32_t dst = pipe.fifo_start + read_cursor;
+            if (dst != run_dst + run_bytes || bank_offset != run_offset + run_bytes) {
+                issue_read(bank_id, run_offset, run_dst, run_bytes);
+                run_offset = bank_offset;
+                run_dst = dst;
+                run_bytes = 0;
+            }
+            run_bytes += entry_bytes;
+            read_cursor += units * L1_ALIGNMENT;
+            if (read_cursor >= pipe.ring_bytes) {
+                read_cursor -= pipe.ring_bytes;
+            }
+            room -= units;
+            batch.units += units;
+            bank_offset += block_stride;
+            ++block;
         }
-        WAYPOINT("TPWR");
-        read_dram_blocking(bank_id, bank_offset, pipe.fifo_start + wr, entry_bytes);
-        uint32_t next = wr + units * L1_ALIGNMENT;
-        if (next >= pipe.ring_bytes) {
-            next -= pipe.ring_bytes;
+        if (run_bytes != 0) {
+            issue_read(bank_id, run_offset, run_dst, run_bytes);
         }
-        pipe.publish(units, next);
-        bank_offset += block_stride;
+        if (batch.units != 0) {
+            batch.next_cursor = read_cursor;
+            uncredited_units += batch.units;
+            ++num_in_flight;
+        }
     }
 }
 
@@ -174,7 +241,6 @@ inline void drain(uint32_t slot) {
 }
 
 [[noreturn]] inline void serve() {
-    ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, kReadTrid);
     uint32_t done = *region_word(tpw::kCmdRdOffset);
     while (true) {
         WAYPOINT("TPWW");
