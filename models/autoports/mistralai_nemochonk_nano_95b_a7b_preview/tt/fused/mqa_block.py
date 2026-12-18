@@ -36,6 +36,16 @@ def mqa_const(mesh):
                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
 
+class _HubAddrs:
+    """What the CCL / partial dests need of a hub (z slots, z semaphore), without a hub role in the program."""
+
+    def __init__(self, state, parity):
+        self.state, self.plan, self.parity = state, state.plan, parity
+
+    z_slot_addr = Hub.z_slot_addr
+    zsem = Hub.zsem
+
+
 def _box(mesh, cores):
     xs, ys = [c.x for c in cores], [c.y for c in cores]
     box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
@@ -147,7 +157,7 @@ class MqaMixer:
 
         # ---------------- P3: wo
         self.p3 = p3 = FusedProgram(mesh, f"mqa_wo.p{parity}")
-        hub3 = Hub(p3, state, parity=parity, head_write=False, tail_write=False)  # addresses only (no role)
+        hub3 = _HubAddrs(state, parity)  # addresses only: P3 has no hub role (a Hub would add CBs on idle cores)
         L_o = landings.get("mqa_o", 1024 // 32)
         a_o = L_o.buffer_address()
         cb_o = p3.cb("mqa.o", scores, ttnn.bfloat16, RT * 32, tile=(R, 32), tensor=L_o)
