@@ -72,7 +72,8 @@ void kernel_main() {
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_pairs);
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, count_pairs);
 #endif
-    if (lo == hi) {
+    // No final pair exists on an empty or partial window.
+    if (count_pairs == 0) {
         return;
     }
     const auto target = get_write_ptr(SUMS);
@@ -149,7 +150,17 @@ void kernel_main() {
 #endif
         noc_semaphore_set(words(ready), pair + 1);
         send(ready, arrived, true);
+#ifdef PIPELINE_READY
+        // Both multicast signals and singleton writes are nonposted. Their
+        // source is a separate word, untouched by load() or credit waits.
+        // The next payload barrier drains them before this word is reused
+        // or the next signal issued. Keep the drain here for the last pair.
+        if (pair + 1 == count_pairs) {
+            noc_async_write_barrier();
+        }
+#else
         noc_async_write_barrier();
+#endif
     };
 #ifdef OVERLAP_LOADER
     // lo < hi guarantees at least one complete pair. Only one DRAM

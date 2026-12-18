@@ -41,8 +41,8 @@ class Prefill:
         buckets += (4096,)
     # Ordered K accumulation with 128-row projection reuse. Keep the
     # reduction order fixed through the dynamic 512-row subwindows.
-    # Neighboring workers feed alternating K blocks to both readers.
-    gdp_mode = 2899390185467
+    # Five readers per bank with directed next-panel delivery.
+    gdp_mode = 5658840892669947
     dense_pipeline = 1
     long_layout = True
     standard_dsa = True

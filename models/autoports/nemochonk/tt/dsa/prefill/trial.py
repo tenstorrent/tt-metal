@@ -81,6 +81,7 @@ def main():
         "four_slots",
         "consume_multicast",
         "overlap_loader",
+        "pipeline_ready",
         "multicast_tiles",
         "screen_rows",
         "paired",

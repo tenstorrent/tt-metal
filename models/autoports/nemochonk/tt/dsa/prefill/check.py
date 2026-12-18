@@ -164,6 +164,7 @@ def run(
     four_slots,
     consume_multicast,
     overlap_loader,
+    pipeline_ready,
     multicast_tiles,
     multicast_after,
     detach_at,
@@ -364,6 +365,7 @@ def run(
         four_slots=four_slots,
         consume_multicast=consume_multicast,
         overlap_loader=overlap_loader,
+        pipeline_ready=pipeline_ready,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
         detach_at=detach_at,
@@ -711,16 +713,21 @@ def check_case(mesh, args, ckpt, path):
         assert a.parallel_select or a.split_suffix or a.screen_rows
         a.check_transport = True
     repeats = (False, True) if a.compare_repeat_exit else (a.repeat_exit,)
+    if a.compare_ready:
+        assert a.overlap_loader
+        a.check_transport = True
+    signals = (False, True) if a.compare_ready else (a.pipeline_ready,)
     if a.compare_loaders:
         assert a.multicast_after or a.multicast_index or a.multicast_halves
         a.check_transport = True
     policies = (False, True) if a.compare_loaders else (a.split_loaders,)
     cases = [
-        (*test, active, repeat, split)
+        (*test, active, repeat, split, pipeline)
         for test in tests
         for active in configurations
         for repeat in repeats
         for split in policies
+        for pipeline in signals
     ]
     for p in a.prefix:
         state = torch.get_rng_state()
@@ -732,6 +739,7 @@ def check_case(mesh, args, ckpt, path):
             fast_cutoff,
             repeat_exit,
             split_loaders,
+            pipeline_ready,
         ) in cases:
             torch.set_rng_state(state)
             print(
@@ -749,6 +757,8 @@ def check_case(mesh, args, ckpt, path):
                 adaptive_compact,
                 "repeat exit",
                 repeat_exit,
+                "pipeline ready",
+                pipeline_ready,
                 "split loaders",
                 split_loaders,
                 "fast tiles",
@@ -849,6 +859,7 @@ def check_case(mesh, args, ckpt, path):
                 a.four_slots,
                 a.consume_multicast,
                 a.overlap_loader,
+                pipeline_ready,
                 a.multicast_tiles,
                 a.multicast_after,
                 a.detach_at,
@@ -928,6 +939,8 @@ def main():
     parser.add_argument("--four-slots", action="store_true")
     parser.add_argument("--consume-multicast", action="store_true")
     parser.add_argument("--overlap-loader", action="store_true")
+    parser.add_argument("--pipeline-ready", action="store_true")
+    compare_modes.add_argument("--compare-ready", action="store_true", help="Compare ready signal barriers")
     parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)
     parser.add_argument("--detach-at", type=int, default=0)

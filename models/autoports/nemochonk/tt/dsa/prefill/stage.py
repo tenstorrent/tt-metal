@@ -91,6 +91,7 @@ class DSA:
     four_slots = False
     consume_multicast = False
     overlap_loader = False
+    pipeline_ready = False
     multicast_tiles = False
     multicast_after = 0
     detach_at = 0
@@ -247,6 +248,7 @@ class DSA:
                     four_slots=self.four_slots,
                     consume_multicast=self.consume_multicast,
                     overlap_loader=self.overlap_loader,
+                    pipeline_ready=self.pipeline_ready,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,
                     detach_at=self.detach_at,

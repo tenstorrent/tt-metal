@@ -142,6 +142,7 @@ def bind(
     four_slots=False,
     consume_multicast=False,
     overlap_loader=False,
+    pipeline_ready=False,
     multicast_tiles=False,
     multicast_after=0,
     detach_at=0,
@@ -188,6 +189,8 @@ def bind(
     if multicast_after:
         assert 0 < multicast_after <= 131072 and multicast_after % 64 == 0
         multicast_index = True
+    if pipeline_ready:
+        assert overlap_loader and queries == 8 and shards == 6 and not multicast_quarters
     if split_loaders:
         assert multicast_index and queries == 8 and shards == 6
         assert not (multicast_quarters or multicast_tiles)
@@ -718,7 +721,7 @@ def bind(
     def kernel(name, args, config, grid=cores):
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / name),
-            defines=cache_options,
+            defines=cache_options + ([("PIPELINE_READY", "1")] if pipeline_ready and name == "multicast.cpp" else []),
             core_ranges=grid,
             compile_time_args=ct,
             runtime_args=args,

@@ -77,7 +77,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         assert m == 32 and Pipeline.packed(m) and Pipeline.stages == 0 and Pipeline.ahead == 8
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
-    vc_mode = Pipeline.expert_vc
+    vc_mode = Pipeline.channel_mode(rows, m, full is not None)
     readback = getattr(full.b, "vc_readback", None) if full is not None else None
     if readback is not None:
         assert rows >= 512 and m == 32 and not (full.profile_stalls or Pipeline.pairs)

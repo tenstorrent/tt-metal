@@ -208,8 +208,14 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                             first = 64 if label == "W1" else 88
                             before, current, after, expected = ticks[:, first + lane : first + 24 : 3, 20:24].unbind(-1)
                             channels = (current >> 13) & 3
-                            if Pipeline.expert_vc != "inherit":
+                            m = Pipeline.small_groups if n <= 512 else Pipeline.group_rows
+                            vc = Pipeline.channel_mode(n, m, True)
+                            if vc != "inherit":
                                 assert torch.equal(channels, expected) and torch.equal(before, after)
+                                if vc == "one":
+                                    assert (channels == 1).all()
+                            else:
+                                assert (expected == 4).all()
                             print(
                                 "channels", label, lane, "in,active", ((before >> 13) & 3).tolist(), channels.tolist()
                             )

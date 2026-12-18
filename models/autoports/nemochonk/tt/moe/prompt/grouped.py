@@ -38,9 +38,19 @@ class Pipeline:
     w1_lag = 0
     packet_tiles = 4
     read_mode = 0
-    vc_modes = ("inherit", "gdp4", "gdp5", "one", "bank", "split", "rotate")
-    expert_vc = "inherit"
+    vc_modes = ("auto", "inherit", "gdp4", "gdp5", "one", "bank", "split", "rotate")
+    expert_vc = "auto"
     pack_rows = None  # use packed writes on the 32-row partition only
+
+    @classmethod
+    def channel_mode(cls, rows, m, integrated):
+        if cls.expert_vc != "auto":
+            return cls.expert_vc
+        # Dedicated NoC headers persist across kernel boundaries. Five
+        # GDP readers leave the E lanes skewed unless reset and restored.
+        if integrated and rows >= 512 and m == 32 and not (cls.read_mode or cls.pairs or cls.column_reads):
+            return "one"
+        return "inherit"
 
     @classmethod
     def packed(cls, m):
