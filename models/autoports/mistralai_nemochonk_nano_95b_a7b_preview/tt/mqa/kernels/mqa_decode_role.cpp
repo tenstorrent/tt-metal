@@ -143,7 +143,7 @@ constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows stag
 enum : uint32_t {
     A_IDX = 0, A_KV, A_PT, A_PTB, A_POS, A_Q, A_QI, A_WI, A_KVNEW, A_KINEW, A_OUT, A_CONST, A_DBG, A_DBGK,
     // rank (mesh column), CCL core (x | y << 16), CCL staging L1 addresses: q [NB][2 KB], hist [2][NB][1 KB],
-    // partials [NB][ND][4 rows][LROW]; global semaphores (L1 addresses): q, hist round 1, 2, partials landed
+    // partials [NB][ND - 1 other chips][4 rows][LROW]; global semaphores (L1 addresses): q, hist round 1, 2, partials landed
     A_RANK, A_CCLXY, A_CQ, A_CH, A_CP, A_GQ, A_GH0, A_GH1, A_GP,
     // landing mode: act, mqa_idx, mqa_qkv landing addresses (same on every core), relay landing address and core
     A_LACT, A_LIDX, A_LQKV, A_LOUT, A_OUTXY, A_NCOMMON
@@ -1042,7 +1042,7 @@ void kernel_main() {
                 const uint32_t s0 = cb0 + kk * 2048 + tofs(h, 0, 2);
                 const uint32_t d = h / 4, hh = h % 4;
                 const uint64_t dst = d == rank ? peer_addr(0, land0 + (4 * rank + hh) * LROW + 64 * k)
-                                               : ccl_addr(carg(A_CP) + ((u * ND + d) * 4 + hh) * LROW + 64 * k);
+                                               : ccl_addr(carg(A_CP) + ((u * (ND - 1) + d - (d > rank)) * 4 + hh) * LROW + 64 * k);
                 noc_async_write(s0, dst, 32);
                 noc_async_write(s0 + 512, dst + 32, 32);
             }
@@ -1075,7 +1075,7 @@ void kernel_main() {
                 l1copy(land + (4 * rank + hh) * LROW + 512, xb + 4 * (X_ML + 4 * h), 16);
             } else {
                 noc_async_write(xb + 4 * (X_ML + 4 * h),
-                                ccl_addr(carg(A_CP) + ((u * ND + d) * 4 + hh) * LROW + 512), 16);
+                                ccl_addr(carg(A_CP) + ((u * (ND - 1) + d - (d > rank)) * 4 + hh) * LROW + 512), 16);
             }
         }
         noc_async_write_barrier();

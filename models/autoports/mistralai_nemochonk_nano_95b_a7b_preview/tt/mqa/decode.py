@@ -351,7 +351,7 @@ class MQADecode:
 
         # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
         q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * HB
-        stg_bytes = p_off + batch * nd * 4 * LROW
+        stg_bytes = p_off + batch * (nd - 1) * 4 * LROW  # partial rows: no slot for this chip
         rows = -(-stg_bytes // 1024)
         shard = ttnn.ShardSpec(crs([cc]), [rows, 256], ttnn.ShardOrientation.ROW_MAJOR)
         mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
@@ -429,7 +429,7 @@ class MQADecode:
                     for d in range(nd):
                         if d == r or (d > r) != fwd:
                             continue
-                        pk.append([stg + p_off + (u * nd + d) * 4 * LROW, 4 * LROW, vl[u].x, vl[u].y,
+                        pk.append([stg + p_off + (u * (nd - 1) + d - (d > r)) * 4 * LROW, 4 * LROW, vl[u].x, vl[u].y,
                                    cb_addr(cb["cb_land"], 4 * r * LROW), GP, abs(d - r), 1])
                 ph.append((sems["s_cp"], 9 * batch, pk))
                 w = [rng, len(ph)]
