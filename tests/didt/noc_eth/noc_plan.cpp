@@ -491,7 +491,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     }
     // The endpoints get_endpoints adds per chip, with room for a slot per source before any waves; none for
     // from_eth_multicast
-    namespace noc_test = experimental::noc_test;
+    namespace noc_test = internal::noc_test;
     const noc_test::EndpointOptions options{
         .dram = p.dram_all_nius != 0,
         .pcie = static_cast<noc_test::Use>(static_cast<uint8_t>(p.pcie)),
