@@ -217,6 +217,7 @@ void kernel_main() {
     for (uint32_t w = 0; w < n_conv; ++w) {
         const uint32_t xy = get_arg_val<uint32_t>(conv_xy + w);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
+        if constexpr (DUAL) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
 #endif
@@ -285,6 +286,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_conv; ++i) {
         const uint32_t xy = get_arg_val<uint32_t>(conv_xy + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
+        if constexpr (DUAL) noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
 #if PARALLEL && !DIRECT
@@ -983,10 +985,11 @@ void kernel_main() {
     const auto O0 = TensorAccessor(o0_args, out0, 1088);
     const auto O1 = TensorAccessor(o1_args, out1, 1088);
     cb_reserve_back(1, 1);
-    const uint32_t rows = (get_write_ptr(1) + 63) & ~63u;  // 32 staged rows
+    constexpr uint32_t stride = 32 * STAGE_BYTES + 8 * 1088 + 128;
+    const uint32_t rows = ((get_write_ptr(1) + 63) & ~63u) + LANE * stride;  // 32 staged rows
     const uint32_t tiles = rows + 32 * STAGE_BYTES;        // 8 tiles
     const uint32_t ptrs = tiles + 8 * 1088;                // the unit's 32 pointers
-    const uint32_t go = get_semaphore(go_sem);
+    const uint32_t go = get_semaphore(go_sem + LANE);
     const bool ok = wait_min(go, 1);
     // Keep both increments if the second arrives before the converter starts.
     if constexpr (!EARLY) noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
@@ -1036,6 +1039,10 @@ void kernel_main() {
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
         }
 #endif
+        // Both processors consume both wakeups, then pack disjoint tile rows.
+        if constexpr (DUAL) {
+            if ((tr & 1u) != LANE) continue;
+        }
         const uint32_t t0 = my_q * Q + tr * 32;  // the tile row's first token (chunk offset)
         const uint32_t live = valid <= t0 ? 0 : ((valid - t0) < 32 ? (valid - t0) : 32);
         uint32_t delta[32];
@@ -1341,6 +1348,7 @@ class EngramLookup:
         parallel: bool = False,
         pipeline: bool = False,
         early_tokens: int = 0,
+        dual: bool = False,
     ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -1389,6 +1397,9 @@ class EngramLookup:
                 "Early conversion needs two packet-aligned groups of 64 and 96 tokens with 13 rows per packet"
             )
         self.early_tokens = early_tokens
+        if dual and not pipeline:
+            raise ValueError("Dual conversion is scoped to the direct pipeline")
+        self.dual = dual
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1452,6 +1463,7 @@ class EngramLookup:
 
         def source(kernel):
             return (
+                f"#define DUAL {int(self.dual)}u\n"
                 f"#define EARLY {self.early_tokens}u\n#define EARLY_ROWS {self.rpp * -(-self.early_tokens // self.rpp)}u\n"
                 f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
@@ -1541,9 +1553,7 @@ class EngramLookup:
                         hash_cores,
                     ),
                     "conv": (
-                        32 * STAGE
-                        + 8 * 1088
-                        + 128
+                        (2 if self.dual else 1) * (32 * STAGE + 8 * 1088 + 128)
                         + 64
                         + (self.Q * 4 + 3 * self.pkt if self.parallel and not self.direct else 0),
                         conv_cores,
@@ -1711,20 +1721,21 @@ class EngramLookup:
                         nc = self.tables[layer].nc
                         conv_args += [entry[4] // nc, (entry[4] + entry[1] - 1) // nc + 1]
                     rt[cc.x][cc.y] = conv_args
-                kernels.append(
-                    ttnn.KernelDescriptor(
-                        kernel_source=source(_CONV),
-                        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
-                        core_ranges=_crs(conv_cores),
-                        compile_time_args=[self.Q, self.slots, L, self.pkt, self.meta_p, self.region, n]
-                        + ta(self.inbox)
-                        + ta(self.ptab)
-                        + ta(outs[0])
-                        + ta(outs[1]),
-                        runtime_args=rt,
-                        config=_dm(0),
+                for lane in range(2 if self.dual else 1):
+                    kernels.append(
+                        ttnn.KernelDescriptor(
+                            kernel_source=f"#define LANE {lane}u\n" + source(_CONV),
+                            source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                            core_ranges=_crs(conv_cores),
+                            compile_time_args=[self.Q, self.slots, L, self.pkt, self.meta_p, self.region, n]
+                            + ta(self.inbox)
+                            + ta(self.ptab)
+                            + ta(outs[0])
+                            + ta(outs[1]),
+                            runtime_args=rt,
+                            config=_dm(lane),
+                        )
                     )
-                )
                 # senders (kernels 3..)
                 for k, key in enumerate(dirs):
                     cc = send_cores[k]
@@ -1799,10 +1810,10 @@ class EngramLookup:
         if self._pp is None:
             md = self._build(io)
             self._pp = ttnn.bringup.prepare_program(
-                md, io, value_slots=[(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+                md, io, value_slots=[(k, i) for k in range(3 + int(self.dual)) for i in range(2)]
             )
         s, v = int(start), int(valid)
-        ttnn.bringup.run_prepared(self._pp, io, [s, v, s, v, s, v])
+        ttnn.bringup.run_prepared(self._pp, io, [s, v] * (3 + int(self.dual)))
         return {i: self.out[i] for i in L}, self.emb_ids
 
     def read_status(self) -> list:

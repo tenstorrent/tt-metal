@@ -99,7 +99,16 @@ def test_galaxy(mesh_device, monkeypatch):
 
         instrument(mesh, monkeypatch)
     for method in os.environ.get("ENGRAM51_METHOD", "baseline").split(","):
-        assert method in ("baseline", "direct", "range", "direct48", "direct_pipe", "direct64", "direct96")
+        assert method in (
+            "baseline",
+            "direct",
+            "range",
+            "direct48",
+            "direct_pipe",
+            "direct64",
+            "direct96",
+            "direct_dual",
+        )
         emit("method", name=method)
         exercise(mesh, h, tables, load, method)
 
@@ -111,9 +120,10 @@ def exercise(mesh, h, tables, load, method):
         tables,
         N,
         direct=method.startswith("direct"),
-        parallel=method in ("range", "direct48", "direct_pipe", "direct64", "direct96"),
-        pipeline=method in ("direct_pipe", "direct64", "direct96"),
-        early_tokens={"direct64": 64, "direct96": 96}.get(method, 0),
+        parallel=method in ("range", "direct48", "direct_pipe", "direct64", "direct96", "direct_dual"),
+        pipeline=method in ("direct_pipe", "direct64", "direct96", "direct_dual"),
+        early_tokens={"direct64": 64, "direct96": 96, "direct_dual": 96}.get(method, 0),
+        dual=method == "direct_dual",
     )
     hist = ed.new_history(mesh, 160000)
     inputs = []
@@ -158,7 +168,7 @@ def exercise(mesh, h, tables, load, method):
         return
 
     if os.environ.get("ENGRAM51_TRACE"):
-        assert method in ("direct48", "range", "direct_pipe", "direct64", "direct96")
+        assert method in ("direct48", "range", "direct_pipe", "direct64", "direct96", "direct_dual")
         compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
         return
 

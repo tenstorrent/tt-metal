@@ -38,7 +38,7 @@ def instrument(mesh, monkeypatch) -> None:
         src,
         key,
         f"""
-        if (!wait_min(go,n_conv)) sv[7]=1;
+        if (!wait_min(go,n_conv * (DUAL ? 2 : 1))) sv[7]=1;
         sv[13]={tick};
         {key}
     """,
