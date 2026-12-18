@@ -15,19 +15,15 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3.reference.modeling_deepseek import MoEGate as ReferenceMoEGate
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.gpt_oss.modeling_gpt_oss import GptOssTopKRouter
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7.modeling_minimax_m2 import MiniMaxM2SparseMoeBlock
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     GATE_KEY_PREFIX_DEEPSEEK,
     create_fabric_router_config,
@@ -61,11 +57,9 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import GOLDEN_LONGBO
 # SCORE_FUNC, so each model is fully described by its config class.
 GATE_MODELS = {
     "dsv3": DeepSeekV3Config,
-    "kimi_k2_7": KimiK27Config,
-    "minimax_m2_7": MiniMaxM27Config,
     "gpt_oss_120b": GptOss120BConfig,
-    "dsv4_pro": DeepSeekV4ProConfig,
-    "dsv4_flash": DeepSeekV4FlashConfig,
+    "dsv4_pro": ProShape,
+    "dsv4_flash": FlashShape,
     "mistral_small_4": MistralSmall4Config,
 }
 
@@ -270,10 +264,6 @@ GALAXY_TP4_MESH_CONFIG = pytest.param(
 REGULAR_GATE_CASES = [
     pytest.param("dsv3", GateComputeMode.HOST_ALL, id="dsv3-host_all"),
     pytest.param("dsv3", GateComputeMode.DEVICE_FP32, id="dsv3-device_fp32"),
-    pytest.param("kimi_k2_7", GateComputeMode.HOST_ALL, id="kimi_k2_7-host_all"),
-    pytest.param("kimi_k2_7", GateComputeMode.DEVICE_FP32, id="kimi_k2_7-device_fp32"),
-    pytest.param("minimax_m2_7", GateComputeMode.HOST_ALL, id="minimax_m2_7-host_all"),
-    pytest.param("minimax_m2_7", GateComputeMode.DEVICE_FP32, id="minimax_m2_7-device_fp32"),
     pytest.param("gpt_oss_120b", GateComputeMode.GPT_HOST, id="gpt_oss_120b-gpt_host"),
     pytest.param("gpt_oss_120b", GateComputeMode.GPT_DEVICE, id="gpt_oss_120b-gpt_device"),
     pytest.param("dsv4_pro", GateComputeMode.DEVICE_FP32, id="dsv4_pro-device_fp32"),
@@ -461,24 +451,6 @@ def _reference_topk(config, gate_model, gate_fallback_mode, gate_w, torch_input)
         router.eval()
         with torch.no_grad():
             _, reference_topk_scores, reference_topk_indices = router(torch_input.float())
-    elif gate_model == "minimax_m2_7":
-        # MiniMax golden from the actual reference routing (route_tokens_to_experts): sigmoid, add
-        # correction bias for selection, top-k, gather unbiased sigmoid, sum-normalize (no route scale).
-        # Called unbound with a duck-typed self so the 256-expert block is never constructed.
-        router_logits = torch_input.float() @ gate_w["weight"].float().T  # gate is bias-free
-        router_shim = SimpleNamespace(
-            top_k=config.n_activated_experts,
-            e_score_correction_bias=gate_w["e_score_correction_bias"].float(),
-        )
-        minimax_indices, minimax_scores = MiniMaxM2SparseMoeBlock.route_tokens_to_experts(router_shim, router_logits)
-        # route_tokens_to_experts uses topk(sorted=False); reorder to descending selection score so the
-        # weights line up with the device/golden order for the position-wise scores PCC.
-        selection_scores = (torch.sigmoid(router_logits) + router_shim.e_score_correction_bias).gather(
-            1, minimax_indices
-        )
-        order = selection_scores.argsort(dim=-1, descending=True)
-        reference_topk_indices = minimax_indices.gather(1, order)
-        reference_topk_scores = minimax_scores.gather(1, order)
     elif config.score_func == "sqrtsoftplus":
         logits_fp32 = torch_input.float() @ gate_w["weight"].float().T
         reference_topk_indices, reference_topk_scores = grouped_gate_golden_act(

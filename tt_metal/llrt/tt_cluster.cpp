@@ -13,9 +13,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include <algorithm>
-#include <cstdio>
 #include <cstdint>
-#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -459,9 +457,10 @@ void Cluster::get_metal_desc_from_tt_desc() {
     if (this->target_type_ == TargetDevice::Silicon || this->target_type_ == TargetDevice::Simulator) {
         default_dram_metadata_yaml = get_soc_description_file(this->arch_, this->target_type_, rtoptions_);
     }
-    // The 1x3, 2x3 and 2x3_DISPATCH emulator models back less DRAM than their soc descriptor declares.
-    // They are recognised by the simulator directory name and their DRAM size is clamped to what they back,
-    // unless TT_METAL_SIMULATOR_DRAM_UNCAPPED=1 asks for the descriptor's size.
+    // The 1x3, 2x3 and 2x3_DISPATCH emulator models back less DRAM than their soc descriptor declares, unless
+    // the descriptor declares the full 2 GiB DRAM tile. They are recognised by the
+    // simulator directory name and their DRAM size is clamped to what they back, unless
+    // TT_METAL_SIMULATOR_DRAM_UNCAPPED=1 asks for the descriptor's size.
     const tt_metal::quasar_emu::ModelInfo* emulator_model = nullptr;
     std::string simulator_name;
     const bool dram_uncapped = rtoptions_.get_simulator_dram_uncapped();
@@ -482,8 +481,10 @@ void Cluster::get_metal_desc_from_tt_desc() {
             umd_soc.device_descriptor_file_path.empty()) {
             umd_soc.device_descriptor_file_path = default_dram_metadata_yaml;
         }
+        const bool fully_backed =
+            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.dram_bank_size);
         std::optional<uint64_t> dram_view_size_limit;
-        if (emulator_model != nullptr && !dram_uncapped) {
+        if (emulator_model != nullptr && !fully_backed && !dram_uncapped) {
             dram_view_size_limit = emulator_model->dram_size_per_channel;
         }
         metal_SocDescriptor sdesc(
@@ -498,6 +499,13 @@ void Cluster::get_metal_desc_from_tt_desc() {
                 "Quasar emulator model '{}': DRAM limited to {} MiB per channel, the DRAM the model backs",
                 simulator_name,
                 sdesc.dram_view_size >> 20);
+        } else if (fully_backed) {
+            log_info(
+                tt::LogDevice,
+                "Quasar emulator model '{}': DRAM is the descriptor's {} MiB per channel, all of it backed{}",
+                simulator_name,
+                sdesc.dram_view_size >> 20,
+                dram_uncapped ? " (TT_METAL_SIMULATOR_DRAM_UNCAPPED: no clamp to lift)" : "");
         } else if (emulator_model != nullptr) {
             log_warning(
                 tt::LogDevice,
@@ -1816,26 +1824,6 @@ bool Cluster::supports_ethernet_link_retraining() const {
         return this->get_ethernet_firmware_version() >= tt::umd::SemVer(1, 9, 0);
     }
     return false;
-}
-
-void Cluster::register_sim_fabric_endpoint_direction(
-    ChipId chip_id, tt_fabric::chan_id_t eth_chan_id, tt_fabric::eth_chan_directions direction) const {
-    if (std::getenv("TTSIM_FABRIC_TERMINAL_TRACE")) {
-        std::fprintf(
-            stderr,
-            "[ttsim-fabric-terminal] tt-metal-register-direction chip=%d chan=%u dir=%u target=%u\n",
-            chip_id,
-            static_cast<uint32_t>(eth_chan_id),
-            static_cast<uint32_t>(direction),
-            static_cast<uint32_t>(this->target_type_));
-    }
-    if (this->target_type_ != tt::TargetDevice::Simulator) {
-        return;
-    }
-#if defined(TT_UMD_BUILD_SIMULATION)
-    this->get_driver()->register_sim_fabric_endpoint_direction(
-        chip_id, static_cast<uint32_t>(eth_chan_id), static_cast<uint32_t>(direction));
-#endif
 }
 
 }  // namespace tt
