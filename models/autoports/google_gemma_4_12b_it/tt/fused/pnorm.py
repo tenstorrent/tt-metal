@@ -49,9 +49,12 @@ class PNorm:
                 self.noc[(x, y)] = (c.x, c.y)
 
     def layout(self, RT):
-        """(row groups, cores per row group): fewest tiles per core (rows per core x CW), then most row groups."""
+        """(row groups, cores per row group): fewest tiles per core (rows per core x CW), then most row groups.
+        NG is fixed (GEMMA4_PN_NG, default 12) for every chunk length: it sets the order in which a row's sum of
+        squares is added up, so a row's result would otherwise depend on the chunk it is prefilled in (12 is the best
+        NG at 256 rows and within 4% of the best at 512-4096 rows by this cost). 0 = free choice per length."""
         best = None
-        force = int(os.environ.get("GEMMA4_PN_NG", "0"))
+        force = int(os.environ.get("GEMMA4_PN_NG", "12"))
         for ng in range(1, self.HT + 1):
             if self.HT % ng or (force and ng != force):
                 continue

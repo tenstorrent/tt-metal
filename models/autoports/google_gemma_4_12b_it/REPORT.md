@@ -1,4 +1,4 @@
-STATUS: current item: decode P4/P1 exchange waits (40 workers: compute headroom so the weight ring streams through the waits) | started at: 2026-12-18T14:25Z | next item: KV update into P2, then tau2 + swe-short on the faster build | latest decode DRAM util @ b1/32K: 0.675
+STATUS: current item: prefill short-chunk fusion (PN norm+residual, PQ heads+norms+rope) | started at: 2026-12-18T15:35Z | next item: prefill GEGLU gate/up + short-chunk matmuls, then tau2 + swe-short on the faster build | latest decode DRAM util @ b1/32K: 0.675
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -267,3 +267,4 @@ tt-inference-server test suite 560d03fc50f8.
 | P1/P4 with 40 workers (5 per bank; expected -1.9 ms/step: compute headroom so the weight ring refills after the exchange waits) | 1.0 | 1.2 | dropped: b1/4K 25.92 vs 18.83 ms (+7 ms), P4 alone 373 vs 258 µs, wrong P4 output at B=1, a TT_THROW at B=16. Consistent with hardware.md (best DRAM rate at 24-33 readers). 32 workers do not divide the 120 hidden tiles. Workers per bank stays a parameter (GEMMA4_PER_BANK, default 3) |
 | new K/V rows written by P2 (bfp8 row patch in its L1 cache copy + write-back; expected -0.5 ms from the pre-ring ablation) | 1.5 | 1.6 | off by default: after the ring the two update programs cost only 0.02-0.07 ms at b1 (18.83 vs 18.85, 19.33 vs 19.40), b16 0.25-0.5 ms slower; its rows also differ from paged_update_cache's (226-256 values per step, decode KL 0.0325 vs 0.0206), not chased since there is no gain to keep. GEMMA4_P2_KVUPD=1 / AT_UPD=1 |
 | P4 deeper weight ring (block 40) | 0.2 | 0.2 | dropped: +0.2 ms (compute-bound at 24 workers) |
+| prefill PN: post-attn norm+add+norm and post-ff norm+add+scale as one program each (expected -4.4 ms per 256-row chunk, -14 ms at 4096) | 1.5 | 2.3 | kept (GEMMA4_PREFILL_PN=1): 256-row chunk 59.65 -> 54.40 ms (-5.3), 4096 0.552 -> 0.524 s (-28 ms), 32K 5.509 -> 5.441 s; more accurate than the chain it replaces (fp32 rinv and residual sum on the SFPU): logits KL gpqa 0.0144 -> 0.0102, code 0.0060 -> 0.0041, agentic 0.0764 -> 0.0649 |
