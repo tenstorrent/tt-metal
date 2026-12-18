@@ -218,3 +218,20 @@ at 32K. No additional persistent or DRAM storage is needed.
 | 1024 | 908.905 | 481.284 |
 | 2048 | 1844.949 | 953.851 |
 | 4096 | 3724.963 | 1927.492 |
+
+## Dense prefetch result at 14:04 UTC
+
+1797602587 checked layer 1, T4096. All alternatives matched the
+ordered control exactly at normalized input, update and residual on
+four ranks. Replay matched eager. The second activation reader did
+not pay for itself. Keep pipeline 1 as the default. Projecting 32
+similar layer calls gives 127.48 ms at 32K versus the 55.9 ms FPU
+floor, excluding other model operations.
+
+| Pipeline | µs |
+|---:|---:|
+| 1 | 3983.740 |
+| 5 | 4326.173 |
+| 6 | 5159.208 |
+| 7 | 4244.582 |
+| 8 | 4543.240 |

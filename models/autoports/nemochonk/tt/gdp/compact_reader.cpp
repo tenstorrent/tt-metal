@@ -25,6 +25,32 @@ void kernel_main() {
 #ifndef NEMO_LOCAL_INPUT
     auto projected = get_noc_addr(get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(4));
 #endif
+    auto load_state = [&](Lane owner, uint32_t dest) {
+        if (owner.position <= 0) {
+            clear_tiles(dest, 8 * 4096);
+            return;
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+#ifdef NEMO_ROTATE_STATE
+            // The eight interleaved pages cover each bank once. Preserve the
+            // order in local memory while spreading the initial requests.
+            const uint32_t tile = (i + owner.id) % 8;
+#else
+            const uint32_t tile = i;
+#endif
+            noc_async_read(states.get_noc_addr(owner.id * 8 + tile), dest + tile * 4096, 4096);
+        }
+    };
+#ifdef NEMO_EARLY_STATE
+    // The two lanes have private storage throughout this B16 invocation.
+    // The first parameter barrier retires these requests too.
+    load_lanes<40, 9>();
+    cb_reserve_back(27, 16);
+    for (uint32_t u = 0; u < 2; ++u) {
+        const uint32_t item = head_item(get_arg_val<uint32_t>(7), head, u);
+        load_state(lane_for<40>(item / 6, item % 6), get_write_ptr(27) + u * 8 * 4096);
+    }
+#endif
     cb_reserve_back(20, 3);  // Parameter staging, private to this RISC
     uint32_t base = get_write_ptr(20);
     cb_reserve_back(21, 4);
@@ -54,7 +80,9 @@ void kernel_main() {
     cb_push_back(21, 4);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
+#ifndef NEMO_EARLY_STATE
     load_lanes<40, 9>();
+#endif
     for (uint32_t u = 0; u < rows; ++u) {
         uint32_t item = head_item(get_arg_val<uint32_t>(7), head, u);
         const auto lane = lane_for<40>(item / 6, item % 6);
@@ -88,7 +116,9 @@ void kernel_main() {
             cb_reserve_back(39, 10);
 #ifdef NEMO_BOTH_GATES
             cb_reserve_back(25, 12);
+#ifndef NEMO_EARLY_STATE
             cb_reserve_back(27, 16);
+#endif
 #else
             cb_reserve_back(25, 6);
 #endif
@@ -135,15 +165,7 @@ void kernel_main() {
             noc_async_read_barrier();
         }
 #endif
-        auto load_state = [&](Lane owner, uint32_t dest) {
-            if (owner.position <= 0) {
-                clear_tiles(dest, 8 * 4096);
-                return;
-            }
-            for (uint32_t i = 0; i < 8; ++i) {
-                noc_async_read(states.get_noc_addr(owner.id * 8 + i), dest + i * 4096, 4096);
-            }
-        };
+#ifndef NEMO_EARLY_STATE
 #ifdef NEMO_BOTH_GATES
         if (!u) {
             load_state(lane, get_write_ptr(27));
@@ -151,6 +173,7 @@ void kernel_main() {
         }
 #else
         load_state(lane, get_write_ptr(27));
+#endif
 #endif
         auto load_history = [&](Lane owner, uint32_t dest) {
             if (owner.position <= 0) {

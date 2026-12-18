@@ -294,6 +294,7 @@ def main():
     p.add_argument("--lane-pairing", nargs="+", type=int, choices=range(11), default=[Pipeline.lane_pairing])
     p.add_argument("--move-readers", nargs="+", type=int, choices=range(64), default=[Pipeline.move_readers])
     p.add_argument("--lane-networks", nargs="+", type=int, choices=range(8), default=[Pipeline.lane_networks])
+    p.add_argument("--bank-networks", type=int, nargs="+", default=[Pipeline.bank_networks])
     p.add_argument("--asymmetric", nargs="+", type=int, choices=range(1024), default=[Pipeline.asymmetric])
     p.add_argument(
         "--column-reads", nargs="+", type=int, choices=(0, 1, 2, 3, 5, 6, 7), default=[Pipeline.column_reads]
@@ -376,6 +377,7 @@ def main():
                     paired_shared,
                     lane_networks,
                     asymmetric,
+                    bank_networks,
                     column_reads,
                     lane_pairing,
                     move_readers,
@@ -408,6 +410,7 @@ def main():
                     a.paired_shared,
                     a.lane_networks,
                     a.asymmetric,
+                    a.bank_networks,
                     a.column_reads,
                     a.lane_pairing,
                     a.move_readers,
@@ -470,6 +473,8 @@ def main():
                     Pipeline.networks = networks
                     Pipeline.lane_networks = lane_networks
                     Pipeline.asymmetric = asymmetric
+                    Pipeline.bank_networks = bank_networks
+                    print("bank networks", bank_networks, flush=True)
                     Pipeline.column_reads = column_reads
                     Pipeline.lane_pairing = lane_pairing
                     Pipeline.move_readers = move_readers

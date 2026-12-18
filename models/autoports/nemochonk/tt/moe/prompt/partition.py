@@ -145,6 +145,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         if Pipeline.asymmetric:
             assert not (Pipeline.networks or Pipeline.lane_networks or Pipeline.pairs)
             assert lanes == 3 and 0 < Pipeline.asymmetric < 1024
+        if Pipeline.bank_networks:
+            assert 0 < Pipeline.bank_networks < 1 << 48
+            assert lanes == 3 and not (
+                Pipeline.networks or Pipeline.lane_networks or Pipeline.asymmetric or Pipeline.pairs
+            )
+            assert not (full and full.feed)
         movers = {}
         endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
         assembly = [c for i, c in enumerate(up) if not full or i % 4 < 3] if Pipeline.assemble_up else down
@@ -161,6 +167,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 offset = (bank * (Pipeline.asymmetric >> 6 & 3) + (bank // 4) * (Pipeline.asymmetric >> 8)) % 3
                 bit = (lane + offset) % 3 + (3 if k == 32 else 0)
                 reverse = bool(Pipeline.asymmetric & (1 << bit))
+            # Six bits per bank, W1 lanes first. Preserve the fourth
+            # projection worker's NoC while redirecting the entire RISC
+            # pair on congested links. No cross-NoC barrier is required.
+            if Pipeline.bank_networks and lane < 3:
+                bit = 6 * bank + (0 if k == 24 else 3) + lane
+                reverse = bool(Pipeline.bank_networks & (1 << bit))
             if reverse not in movers:
                 movers[reverse] = ([], ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
             group, rd, wr = movers[reverse]

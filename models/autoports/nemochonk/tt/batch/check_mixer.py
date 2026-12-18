@@ -216,9 +216,9 @@ def main():
         "--schedule",
         type=int,
         nargs="+",
-        choices=range(4),
+        choices=range(16),
         default=[0],
-        help="B16 BF16 GDP. Bit 0 defers W2, bit 1 combines 8-row groups.",
+        help="B16 BF16 GDP. Bits 0–3 defer W2, combine 8-row groups, rotate state reads and preload states.",
     )
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
@@ -226,6 +226,9 @@ def main():
     if any(a.schedule):
         assert a.batches == [16] and a.control and not a.tile16
         a.rebalance = True
+        if any(s & 12 for s in a.schedule):
+            assert not a.local_input
+            a.both_gates = True
     if a.defer_state:
         assert not a.scatter_readout
         a.paired_conv = a.tiled_readout = True
