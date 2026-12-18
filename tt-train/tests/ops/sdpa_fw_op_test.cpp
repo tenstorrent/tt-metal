@@ -2595,14 +2595,7 @@ SdpaFwCacheInputs make_sdpa_fw_cache_inputs(
     };
     SdpaFwCacheInputs inputs{random_tensor(seed), random_tensor(seed + 1U), random_tensor(seed + 2U), std::nullopt};
     if (with_mask) {
-        // 1 keeps a score and 0 masks it; the diagonal is kept so that no row is fully masked.
-        const auto uniform = ttml::test_utils::make_uniform_xarray<float>(
-            std::array<std::size_t, 4>{1U, 1U, S, S}, 0.0F, 1.0F, seed + 3U);
-        xt::xarray<float> mask = xt::cast<float>(uniform > 0.3F);
-        for (uint32_t i = 0; i < S; ++i) {
-            mask(0, 0, i, i) = 1.0F;
-        }
-        inputs.mask = ttml::core::from_xtensor(mask, device);
+        inputs.mask = ttml::core::from_xtensor(ttml::test_utils::make_random_attn_mask(S, S, seed + 3U), device);
     }
     return inputs;
 }
