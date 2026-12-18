@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
-from tt.fused.common import const_tiles, crs, tile_row_tensor, ts_read, ts_tensor  # noqa: E402
+from tt.fused.common import GRID_X, GRID_Y, const_tiles, crs, tile_row_tensor, ts_read, ts_tensor  # noqa: E402
 from tt.fused.lmhead import (  # noqa: E402
     HUB,
     VL,

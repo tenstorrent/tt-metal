@@ -61,21 +61,21 @@ def _dev(t, md, dt):
     return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def pack_ple_weights(wk, wv):
-    """wk [2048, 8192] (= key_proj^T), wv [2048, 2048] -> [32, 20480*32]: interleaved page P = (jl*320 + k*5 + q)*8 + b
-    holds tile (k, s*64 + j) of wk (q = s < 4) or (k, j) of wv (q = 4), j = 8 jl + b. Worker j's tiles are contiguous
-    in bank j % 8 (bank-local tile index (j / 8) * 320 + k*5 + q)."""
+def pack_ple_weights(wk, wv, c):
+    """Chip c's bank-packed weights. wk [2048, 8192] (= key_proj^T), wv [2048, 2048] -> [32, 12288*32]: interleaved
+    page P = (jl*192 + k*3 + q)*8 + b holds tile (k, (2c + q)*64 + j) of wk (q < 2: the chip's streams 2c, 2c+1) or
+    (k, j) of wv (q = 2), j = 8 jl + b: worker j's 192 tiles are contiguous in bank j % 8."""
     wt = wk.reshape(64, 32, 256, 32).permute(0, 2, 1, 3)  # [k, n, 32, 32]
     vt = wv.reshape(64, 32, 64, 32).permute(0, 2, 1, 3)
-    jl, k, q, b = torch.meshgrid(torch.arange(8), torch.arange(64), torch.arange(5), torch.arange(8), indexing="ij")
-    P = (((jl * 64 + k) * 5 + q) * 8 + b).reshape(-1)
+    jl, k, q, b = torch.meshgrid(torch.arange(8), torch.arange(64), torch.arange(3), torch.arange(8), indexing="ij")
+    P = (((jl * 64 + k) * 3 + q) * 8 + b).reshape(-1)
     j = (8 * jl + b).reshape(-1)
     k, q = k.reshape(-1), q.reshape(-1)
-    out = torch.empty(64 * 320, 32, 32)
-    mk = q < 4
-    out[P[mk]] = wt[k[mk], q[mk] * 64 + j[mk]]
+    out = torch.empty(64 * 192, 32, 32)
+    mk = q < 2
+    out[P[mk]] = wt[k[mk], (2 * c + q[mk]) * 64 + j[mk]]
     out[P[~mk]] = vt[k[~mk], j[~mk]]
-    return out.permute(1, 0, 2).reshape(32, 64 * 320 * 32)
+    return out.permute(1, 0, 2).reshape(32, 64 * 192 * 32)
 
 
 def load_ple_decode(L, li):
@@ -104,10 +104,12 @@ def load_ple_decode(L, li):
 
     return dict(
         wp=L.put(
-            f"{key}.dec_wpack",
-            lambda: pack_ple_weights(raw("key_proj.weight").T, raw("value_proj.weight").T),
+            f"{key}.dec_wpack_split",
+            lambda: torch.cat(
+                [pack_ple_weights(raw("key_proj.weight").T, raw("value_proj.weight").T, c) for c in range(2)], 0
+            ),
             ttnn.bfloat8_b,
-            False,
+            True,
         ),
         wqk=L.put(f"{key}.dec_wqk", b_wqk, ttnn.float32, False),
         wc=L.put(f"{key}.dec_wc2", b_wc, ttnn.float32, False),
@@ -132,7 +134,7 @@ class Plan:
         self.se = int(os.environ.get("PLE_SE", "1"))
 
 
-def build(md, plan, t, ts):
+def build(md, plan, t, ts, par, rx, gsem):
     allc = [(x, y) for y in range(GRID_Y) for x in range(GRID_X)]
     all_crs = crs([cc(c) for c in allc])
     wk_crs = crs([cc(c) for c in plan.wk])
@@ -149,17 +151,17 @@ def build(md, plan, t, ts):
         cb.add(name, fmt, n)
     cb.add("cst", "bf16", 21, wh_crs)
     for name, fmt, n in [
-        ("w", "bfp8", 64 * 5),
+        ("w", "bfp8", 64 * 3),
         ("h", "fp32", 4),
         ("hd", "fp32", 4),
         ("wqk", "fp32", 4),
         ("wc", "fp32", 4),
         ("cw", "bf16", 12),
         ("st", "bf16", 36),
-        ("key", "fp32", 4),
+        ("key", "fp32", 2),
         ("val", "fp32", 1),
-        ("a", "fp32", 4),
-        ("sq", "fp32", 13),
+        ("a", "fp32", 2),
+        ("sq", "fp32", 7),
         ("part", "fp32", 1),
         ("gv", "fp32", 4),
         ("t", "fp32", 4),
@@ -174,6 +176,8 @@ def build(md, plan, t, ts):
     cb.add("hs", "fp32", 1, hub_crs)
     cb.add("hx", "fp32", 4, hub_crs)
     cb.add("hy", "fp32", 2, hub_crs)
+    cb.add("rx", "fp32", 1, hub_crs)
+    cb.add("hs2", "fp32", 1, hub_crs)
     # residual operands go straight to DEST (exact fp32: out = h + gv + silu(conv) on the SFPU)
     udest = {cb.ids[n] for n in ("hd", "gv", "cp")}
     ccfg = ttnn.ComputeConfigDescriptor(
@@ -227,28 +231,36 @@ def build(md, plan, t, ts):
         UnifiedCompileTimeCoreDescriptor("is_hub", hub_crs, 1, 0),
         UnifiedCompileTimeCoreDescriptor("is_lead", crs([cc(plan.wk[8 * g]) for g in range(8)]), 1, 0),
     ]
-    ukd = UnifiedKernelDescriptor(
-        kernel_source=KSRC,
-        core_ranges=all_crs,
-        ncrisc_named_compile_time_args=named,
-        brisc_named_compile_time_args=named,
-        trisc_named_compile_time_args=named,
-        ncrisc_common_runtime_args=common,
-        brisc_common_runtime_args=common,
-        trisc_common_runtime_args=[f32_bits(EPS)],
-        trisc_compute_config=ccfg,
-        unified_compile_time_core_descriptors=roles,
-        per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
-            ncrisc_args=rt, brisc_args=rt, trisc_args=[(cc(c), [0]) for c in allc]
-        ),
-        noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
-    )
-    kr = ukd.get_kernel_descriptors()
-    sem_d = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(len(sems))]
-    prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=cb.descs, semaphores=sem_d)
     mpd = ttnn.MeshProgramDescriptor()
     for col in range(md.get_num_devices()):
-        coord = ttnn.MeshCoordinate(0, col)
+        ccom = common + [col, rx.buffer_address() + 4096 * par, ttnn.get_global_semaphore_address(gsem)]
+        ukd = UnifiedKernelDescriptor(
+            kernel_source=KSRC,
+            core_ranges=all_crs,
+            ncrisc_named_compile_time_args=named,
+            brisc_named_compile_time_args=named,
+            trisc_named_compile_time_args=named,
+            ncrisc_common_runtime_args=ccom,
+            brisc_common_runtime_args=ccom,
+            trisc_common_runtime_args=[f32_bits(EPS), col],
+            trisc_compute_config=ccfg,
+            unified_compile_time_core_descriptors=roles,
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                ncrisc_args=rt, brisc_args=rt, trisc_args=[(cc(c), [0]) for c in allc]
+            ),
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
+        )
+        kr = ukd.get_kernel_descriptors()
+        sem_d = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_crs, initial_value=0) for i in range(len(sems))]
+        prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=cb.descs, semaphores=sem_d)
+        coord, other = ttnn.MeshCoordinate(0, col), ttnn.MeshCoordinate(0, 1 - col)
+        g = kr.get_group_by_arg("is_hub", 1)
+        hc_ = cc(HUB)
+        args = prog.kernels[g.ncrisc_kernel_index].runtime_args[hc_.x][hc_.y]
+        assert len(args) == 5
+        src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
+        args.extend([int(dst.mesh_id), int(dst.chip_id)])
+        args.extend(ttnn.setup_fabric_connection(md, src, dst, 0, prog, hc_))
         mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
     return mpd, l1_wk
 
@@ -267,11 +279,30 @@ class PleLayer:
         w = load_ple_decode(L, li)
         self.cst = _dev(ple_consts(), md, ttnn.bfloat16)
         self.t = dict(hin=hin, hout=hout, emb=emb, st=conv_state, cst=self.cst, **w)
-        self.prog, self.l1_wk = build(md, self.plan, self.t, shared.ts)
-        self.io = [hin, emb, w["wp"], w["wqk"], w["wc"], w["cw"], conv_state, hout, self.cst, shared.ts]
+        # receive slots for the other chip's partial sums: persistent L1 on the hub (2 parity slots of 4 KB), so a
+        # remote write never lands in another program's CBs; global semaphores reset by the receiver
+        self.rx = ttnn.from_torch(
+            torch.zeros(128, 32, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=md,
+            memory_config=ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(crs([cc(HUB)]), [128, 32], ttnn.ShardOrientation.ROW_MAJOR),
+            ),
+            mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        )
+        self.gsems = [ttnn.create_global_semaphore(md, crs([cc(HUB)]), 0) for _ in range(2)]
+        built = [build(md, self.plan, self.t, shared.ts, par, self.rx, self.gsems[par]) for par in range(2)]
+        self.progs = [b[0] for b in built]
+        self.l1_wk = built[0][1]
+        self.io = [hin, emb, w["wp"], w["wqk"], w["wc"], w["cw"], conv_state, hout, self.cst, shared.ts, self.rx]
 
-    def run(self):
-        ttnn.generic_op(self.io, self.prog)
+    def run(self, par=0):
+        """par: exchange slot. One parity is enough inside the decode (the layer all-reduces order the chips);
+        alternate 0 / 1 when the program is launched back-to-back on its own."""
+        ttnn.generic_op(self.io, self.progs[par])
 
 
 def emb_tensor(md):

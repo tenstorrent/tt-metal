@@ -13,6 +13,11 @@
 // Worker partial tile (fp32, row = user): col s = sum key_s^2, col 4+s = sum key_s h_s (1+wk)(1+wq),
 // col 8+s = sum h_s^2, col 12 = sum val^2 over the core's 32 channels (via matmul with E_c, c = column).
 #include "common.hpp"
+#if defined(DM)
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#endif
 #if defined(TRISC)
 #include "api/compute/eltwise_unary/sqrt.h"
 #endif
@@ -34,13 +39,14 @@ constexpr uint32_t cb_cst = NCT("cb_cst"), cb_w = NCT("cb_w"), cb_h = NCT("cb_h"
                    cb_key = NCT("cb_key"), cb_val = NCT("cb_val"), cb_a = NCT("cb_a"), cb_sq = NCT("cb_sq"),
                    cb_part = NCT("cb_part"), cb_gv = NCT("cb_gv"), cb_t = NCT("cb_t"), cb_cp = NCT("cb_cp"),
                    cb_wc3 = NCT("cb_wc3"), cb_ls = NCT("cb_ls"), cb_cinb = NCT("cb_cinb"), cb_out = NCT("cb_out"),
-                   cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx"), cb_hy = NCT("cb_hy");
+                   cb_hs = NCT("cb_hs"), cb_hx = NCT("cb_hx"), cb_hy = NCT("cb_hy"), cb_rx = NCT("cb_rx"),
+                   cb_hs2 = NCT("cb_hs2");
 
 constexpr uint32_t SEM_EMB = NCT("sem_emb"), SEM_PR = NCT("sem_pr"), SEM_G = NCT("sem_g"), SEM_LP = NCT("sem_lp");
 constexpr uint32_t SE = NCT("se");  // conv state read before (1) or after (0) the weight stream
 
 constexpr uint32_t KT = 64;           // K tiles of emb (2048 / 32)
-constexpr uint32_t NQ = 5;            // weight columns per worker: 4 key streams + val
+constexpr uint32_t NQ = 3;            // weight columns per worker: key streams 2c, 2c+1 (chip c) + val
 constexpr uint32_t KC = NCT("kc");    // k-rows per chunk
 constexpr uint32_t DFL = NCT("dfl");  // chunks in flight
 constexpr uint32_t NCH = KT / KC;
@@ -67,8 +73,11 @@ enum CA : uint32_t {
     A_HUBY,
     A_RA = 13,  // rect A x0 y0 x1 y1 n
     A_RB = 18,  // rect B x0 y0 x1 y1 n
+    A_CHIP = 23,
+    A_RX,    // hub: L1 address of the receive slot (persistent L1 buffer, parity slot) for the other chip's S
+    A_GSEM,  // hub: global semaphore incremented by the other chip's packet
 };
-enum PA : uint32_t { P_CIDX = 0, P_J, P_RN, P_LX, P_LY };
+enum PA : uint32_t { P_CIDX = 0, P_J, P_RN, P_LX, P_LY, P_FAB = 5 };
 
 #if defined(DM)
 FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
@@ -143,6 +152,40 @@ void kernel_main() {
         cb_push_back(cb_emb, KT);
         cb_push_back(cb_cst, N_CST);
         stamp<cb_ts>(1);
+        // S exchange: this chip's partial sums (key terms of its 2 streams) -> other chip's hub; receive theirs
+        cb_wait_front(cb_hs, 1);
+        stamp<cb_ts>(4);
+        size_t ai = P_FAB + 2;  // [dst_mesh, dst_chip] then the fabric connection args
+        auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(ai);
+        conn.open();
+        auto rid = PacketHeaderPool::allocate_header_n(1);
+        volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
+        fabric_set_unicast_route<false>(hdr, 1);
+        const uint32_t hx = ca(A_HUBX), hy = ca(A_HUBY), rx = ca(A_RX), gsem = ca(A_GSEM);
+        hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(hx, hy, rx), get_noc_addr(hx, hy, gsem), 1, false},
+            2048);
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_without_header_non_blocking_from_address(get_read_ptr(cb_hs), 2048);
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+        hdr->to_noc_fused_unicast_write_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                get_noc_addr(hx, hy, rx + 2048), get_noc_addr(hx, hy, gsem), 1, false},
+            2048);
+        conn.wait_for_empty_write_slot();
+        conn.send_payload_without_header_non_blocking_from_address(get_read_ptr(cb_hs) + 2048, 2048);
+        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+        conn.close();
+        noc_async_full_barrier();
+        stamp<cb_ts>(5);
+        wait_sem(gsem, 2);
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gsem), 0);
+        stamp<cb_ts>(6);
+        cb_reserve_back(cb_rx, 1);
+        noc_async_read(get_noc_addr(hx, hy, rx), get_write_ptr(cb_rx), 4096);
+        noc_async_read_barrier();
+        cb_push_back(cb_rx, 1);
     }
     if constexpr (Role::wk) {
         const uint32_t j = pa(P_J);
@@ -279,14 +322,27 @@ void kernel_main() {
         pack_to(0, cb_hs, 0);
         tile_regs_release();
         cb_push_back(cb_hs, 1);
-        // hx = [K | P | Q | V] in cols 0..3 (K = sum key^2, P = cross sum, Q = sum h^2, V = sum val^2)
+        // S = own + other chip's (disjoint columns, so the sum is exact and the same on both chips)
         cb_wait_front(cb_hs, 1);
+        cb_wait_front(cb_rx, 1);
+        cb_reserve_back(cb_hs2, 1);
+        cfg_bin(cb_hs, cb_rx, cb_hs2);
+        add_init(cb_hs, cb_rx);
+        tile_regs_acquire();
+        add_tiles(cb_hs, cb_rx, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_to(0, cb_hs2, 0);
+        tile_regs_release();
+        cb_push_back(cb_hs2, 1);
+        // hx = [K | P | Q | V] in cols 0..3 (K = sum key^2, P = cross sum, Q = sum h^2, V = sum val^2)
+        cb_wait_front(cb_hs2, 1);
         cb_reserve_back(cb_hx, 4);
-        cfg_mm(cb_hs, cb_cst, cb_hx);
-        matmul_init(cb_hs, cb_cst);
+        cfg_mm(cb_hs2, cb_cst, cb_hx);
+        matmul_init(cb_hs2, cb_cst);
         for (uint32_t i = 0; i < 4; i++) {
             tile_regs_acquire();
-            matmul_tiles(cb_hs, cb_cst, 0, i < 3 ? C_SH + i : C_BC, 0);
+            matmul_tiles(cb_hs2, cb_cst, 0, i < 3 ? C_SH + i : C_BC, 0);
             tile_regs_commit();
             tile_regs_wait();
             pack_to(0, cb_hx, i);
@@ -369,22 +425,23 @@ void kernel_main() {
         cb_wait_front(cb_cst, N_CST);
         cb_wait_front(cb_h, 4);
         cb_wait_front(cb_wqk, 4);
-        // early: a_s = h_s * wqk_s (row bcast), h_s^2 -> sq[8 + s]
-        cb_reserve_back(cb_sq, 13);
-        mul_n(cb_h, 0, cb_h, 0, 4, cb_sq, 8);
-        cb_reserve_back(cb_a, 4);
+        // own streams s0, s0 + 1 (chip c: s0 = 2c). sq: [key^2 (2) | key a (2) | h^2 (2) | val^2 (chip 0)]
+        const uint32_t chip = get_common_arg_val<uint32_t>(1), s0 = 2 * chip, nsq = chip ? 6 : 7;
+        cb_reserve_back(cb_sq, 7);
+        mul_n(cb_h, s0, cb_h, s0, 2, cb_sq, 4);
+        cb_reserve_back(cb_a, 2);
         cfg_bin(cb_h, cb_wqk, cb_a);
         mul_bcast_rows_init(cb_h, cb_wqk);
-        for (uint32_t s = 0; s < 4; s++) {
+        for (uint32_t q = 0; q < 2; q++) {
             tile_regs_acquire();
-            mul_tiles_bcast_rows(cb_h, cb_wqk, s, s, 0);
+            mul_tiles_bcast_rows(cb_h, cb_wqk, s0 + q, s0 + q, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_to(0, cb_a, s);
+            pack_to(0, cb_a, q);
             tile_regs_release();
         }
-        cb_push_back(cb_a, 4);
-        // key (4 streams) as the weights arrive
+        cb_push_back(cb_a, 2);
+        // key (own 2 streams) as the weights arrive
         cb_wait_front(cb_emb, KT);
         cfg_mm(cb_emb, cb_w, cb_key);
         matmul_init(cb_emb, cb_w);
@@ -392,45 +449,39 @@ void kernel_main() {
         for (uint32_t c = 0; c < NCH; c++) {
             cb_wait_front(cb_w, (c + 1) * KC * NQ);
             for (uint32_t k = c * KC; k < (c + 1) * KC; k++) {
-                for (uint32_t s = 0; s < 4; s++) {
-                    matmul_tiles(cb_emb, cb_w, k, k * NQ + s, s);
+                for (uint32_t q = 0; q < 3; q++) {
+                    matmul_tiles(cb_emb, cb_w, k, k * NQ + q, q);  // q = 2: val
                 }
             }
         }
         tile_regs_commit();
-        cb_reserve_back(cb_key, 4);
-        tile_regs_wait();
-        for (uint32_t s = 0; s < 4; s++) {
-            pack_to(s, cb_key, s);
-        }
-        tile_regs_release();
-        cb_push_back(cb_key, 4);
-        // val
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < KT; k++) {
-            matmul_tiles(cb_emb, cb_w, k, k * NQ + 4, 0);
-        }
-        tile_regs_commit();
+        cb_reserve_back(cb_key, 2);
         cb_reserve_back(cb_val, 1);
         tile_regs_wait();
-        pack_to(0, cb_val, 0);
+        pack_to(0, cb_key, 0);
+        pack_to(1, cb_key, 1);
+        pack_to(2, cb_val, 0);
         tile_regs_release();
+        cb_push_back(cb_key, 2);
         cb_push_back(cb_val, 1);
         // partial sums
-        cb_wait_front(cb_key, 4);
+        cb_wait_front(cb_key, 2);
         cb_wait_front(cb_val, 1);
-        cb_wait_front(cb_a, 4);
-        mul_n(cb_key, 0, cb_key, 0, 4, cb_sq, 0);
-        mul_n(cb_a, 0, cb_key, 0, 4, cb_sq, 4);
-        mul_n(cb_val, 0, cb_val, 0, 1, cb_sq, 12);
-        cb_push_back(cb_sq, 13);
-        cb_wait_front(cb_sq, 13);
+        cb_wait_front(cb_a, 2);
+        mul_n(cb_key, 0, cb_key, 0, 2, cb_sq, 0);
+        mul_n(cb_a, 0, cb_key, 0, 2, cb_sq, 2);
+        if (chip == 0) {
+            mul_n(cb_val, 0, cb_val, 0, 1, cb_sq, 6);
+        }
+        cb_push_back(cb_sq, 7);
+        cb_wait_front(cb_sq, 7);
         cb_reserve_back(cb_part, 1);
         cfg_mm(cb_sq, cb_cst, cb_part);
         matmul_init(cb_sq, cb_cst);
         tile_regs_acquire();
-        for (uint32_t i = 0; i < 13; i++) {
-            matmul_tiles(cb_sq, cb_cst, i, C_E + i, 0);
+        for (uint32_t i = 0; i < nsq; i++) {
+            const uint32_t col = i < 6 ? (i / 2) * 4 + s0 + (i % 2) : 12;
+            matmul_tiles(cb_sq, cb_cst, i, C_E + col, 0);
         }
         tile_regs_commit();
         tile_regs_wait();

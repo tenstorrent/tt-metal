@@ -53,7 +53,8 @@ def report_ts(st, plan):
         print(f"chip{chip} (us from first start):")
         print(
             f"  hub: emb read {f(hub, 0, 1):.1f}, emb mcast done {f(hub, 1, 1):.1f}, partials in {f(hub, 1, 2):.1f},"
-            f" g mcast done {f(hub, 1, 3):.1f}"
+            f" g mcast done {f(hub, 1, 3):.1f}; S exchange: own S {f(hub, 0, 4):.1f}, sent {f(hub, 0, 5):.1f},"
+            f" other chip's S in {f(hub, 0, 6):.1f}"
         )
         print(
             f"  workers (med/max): inputs {md_(0, 1):.1f}/{mx(0, 1):.1f}  emb in {md_(1, 4):.1f}/{mx(1, 4):.1f}"
@@ -64,7 +65,7 @@ def report_ts(st, plan):
         per_bank = {b: max(f(i, 0, 2) for j, i in enumerate(wk) if j % 8 == b) for b in range(8)}
         print("  weights done per bank (max):", {b: round(v, 1) for b, v in per_bank.items()})
         tot = mx(1, 7)
-        mb = (2048 * 8192 + 2048 * 2048) * 1088 / 1024 + 2 * 9 * 32 * 8192 * 2 + 3 * 32 * 8192 * 2
+        mb = (2048 * 4096 + 2048 * 2048) * 1088 / 1024 + 2 * 9 * 32 * 8192 * 2 + 2 * 32 * 8192 * 4 + 32 * 2048 * 2
         print(
             f"  TOTAL {tot:.1f} us; DRAM bytes {mb/1e6:.1f} MB -> floor {mb/512e3:.1f} us @512 GB/s"
             f" -> {tot/(mb/512e3):.2f}x"
@@ -179,7 +180,7 @@ def main():
                 hin,
             )
             write_emb(emb, e, md)
-            layer.run()
+            layer.run(step % 2)
             ttnn.synchronize_device(md)
             o = read_rows(hout)
             s = read_state()
@@ -203,8 +204,8 @@ def main():
         # ---- perf
         ttnn.synchronize_device(md)
         t0 = time.time()
-        for _ in range(nrep):
-            layer.run()
+        for i in range(nrep):
+            layer.run(i % 2)
         ttnn.synchronize_device(md)
         print(f"avg wall per launch (untraced): {(time.time()-t0)/nrep*1e6:.1f} us")
         report_ts(ts_read(sh.ts, md), layer.plan)
