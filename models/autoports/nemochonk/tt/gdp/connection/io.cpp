@@ -15,6 +15,14 @@ void kernel_main() {
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
     const uint32_t first = get_arg_val<uint32_t>(5), rows = get_arg_val<uint32_t>(6);
     const uint32_t links = get_arg_val<uint32_t>(7);
+#ifdef NEMO_ROW_READY
+    // CB53 holds one private, cache-line-aligned arrival counter per row.
+    // Peer writes cannot start until registration and the global barrier.
+    for (uint32_t i = 0; i < 2048; i += MEM_ZEROS_SIZE) {
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), get_write_ptr(53) + i, MEM_ZEROS_SIZE);
+    }
+    noc_async_read_barrier();
+#endif
     // Register only after local semaphores and CBs have been installed.
     for (uint32_t j = 0; j < links; ++j) {
         uint32_t xy = get_arg_val<uint32_t>(8 + j);
@@ -105,11 +113,20 @@ void kernel_main() {
     }
     stamps.mark(1);
     if constexpr (exit) {
+#ifndef NEMO_ROW_READY
         uint32_t count = (rows + workers - first - 1) / workers;
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
         noc_semaphore_wait(ready, count * (1 + 3 * packets));
         stamps.mark(2);
+#endif
         for (uint32_t i = first; i < rows; i += workers) {
+#ifdef NEMO_ROW_READY
+            auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(53) + (i / workers) * 64);
+            noc_semaphore_wait(ready, 1 + 3 * packets);
+            if (i + workers >= rows) {
+                stamps.mark(2);
+            }
+#endif
             cb_reserve_back(4, 12);
             cb_push_back(4, 12);
             read_res(i);

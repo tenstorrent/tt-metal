@@ -65,13 +65,18 @@ void kernel_main() {
         index %= 16;
 #endif
         uint32_t slot = base + index * 4 * payload_bytes;
+#ifdef NEMO_ROW_READY
+        uint32_t arrival = get_write_ptr(53) + index * 64;
+#else
+        uint32_t arrival = get_semaphore(5);
+#endif
         cb_wait_front(15, payload_pages);
         const uint32_t src = get_read_ptr(15);
         noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);
         for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
             uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
             const uint64_t dst = safe_get_noc_addr(x, y, slot + offset, 0);
-            const uint64_t sem = safe_get_noc_addr(x, y, get_semaphore(5), 0);
+            const uint64_t sem = safe_get_noc_addr(x, y, arrival, 0);
             noc_async_writes_flushed();
             for (uint32_t j = 0; j < 2; ++j) {
                 bool long_route = ((i / links) & 1) == j;
@@ -88,7 +93,7 @@ void kernel_main() {
             bwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
         }
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(5)), 1);
+        noc_semaphore_inc(get_noc_addr(x, y, arrival), 1);
         cb_pop_front(15, payload_pages);
     }
     noc_async_atomic_barrier();

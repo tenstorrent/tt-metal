@@ -90,6 +90,7 @@ class Boundary:
         self.local_x = None
         self.panels = False
         self.blocks = False
+        self.rowwise = False
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -151,6 +152,7 @@ class Boundary:
                 runtime_args=rt,
                 defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
                 + panel_flags
+                + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
@@ -165,6 +167,9 @@ class Boundary:
             ),
         ]
         cbs = [cb(self.reserved, [4], self.depth * 12 if self.exit else 12, BF16)]
+        if self.rowwise:
+            assert self.exit and self.depth <= 32
+            cbs.append(cb(self.reserved, [53], 1, BF16))
         cbs.extend(
             cb(grid, [i], size, FP32 if i in (8, 9, 11) else BF16)
             for i, size in [(3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3), (12, 9), (13, 3)]
@@ -242,6 +247,7 @@ class Boundary:
                         core_ranges=core_set([core]),
                         compile_time_args=[len(destinations), b.chunk, link, len(self.senders)],
                         runtime_args=args,
+                        defines=[("NEMO_ROW_READY", "1")] if self.rowwise else [],
                         config=ttnn.WriterConfigDescriptor(),
                     )
                     Port(self.mesh, core)._add_sender(pos, descriptor, kernel, link)

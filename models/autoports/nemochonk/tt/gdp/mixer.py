@@ -381,6 +381,7 @@ class ProjectionPair:
                 edge.profile = self.profile
                 if panels and self.mode & 64 and len(edge.helpers) == 32:
                     edge.panels = True
+                    edge.rowwise = bool(self.mode & 2048)
                     sync.pipeline("entry", edge.helpers, "up")
                     sync.pipeline("down", self.workers, "publish")
                 if self.mode & 8:
