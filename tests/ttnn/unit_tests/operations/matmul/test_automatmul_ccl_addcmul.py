@@ -136,8 +136,9 @@ def test_ag_split_addcmul_plans(mesh_device, device_params, axis, plan, brow):
 @pytest.mark.parametrize("path", ["fused", "split"])
 @pytest.mark.parametrize("brow", [True, False], ids=["brow", "bfull"])
 def test_ag_addcmul_streamed(mesh_device, device_params, axis, path, brow):
-    """S 8192 with a bf8_b weight: the whole block's a / b CBs do not fit, so the plan streams the operands in subblock
-    rows (AMM_TERN_SH; DESIGN.md 2.75) instead of splitting the call into chunks"""
+    """S 8192 with a bf8_b weight: with b one row the whole block's a CB does not fit, so the plan streams a in subblock
+    rows (AMM_TERN_SH; DESIGN.md 2.75) instead of splitting the call into chunks; a full b keeps the whole block (the
+    call in chunks: GCL5-ST, DESIGN.md section 4)"""
     n = ngroups(axis)[1]
     S, K, Nn = 8192, 5120, 1280
     torch.manual_seed(0)

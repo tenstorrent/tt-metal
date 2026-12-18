@@ -703,7 +703,8 @@ Mm2dProgram build_mm2d_program(
     // GCL5 (C9): the operands' CBs (the whole block of a; b's block or row) and the scratch (shared with the bias pass)
     const uint32_t ta_tb = hw::dt_tile_bytes(epi.tadt, 32), tb_tb = hw::dt_tile_bytes(epi.tbdt, 32);
     // (c.tern_st, the streamed operands: two subblock rows of a, and of b unless it is one row; cost2d Cfg::tern_rows)
-    const bool tern_st = tern && c.tern_st;
+    // (GCL5-ST: b one row only; a full b is never planned streamed: the flag is ignored there, so its CBs stay whole)
+    const bool tern_st = tern && c.tern_st && epi.tern_brow;
     const uint32_t ta_rows = tern_st ? std::min<uint32_t>(2, pcm / sh) * sh : pcm;
     const uint32_t tb_tiles = epi.tern_brow ? pcn : ta_rows * pcn;
     const uint32_t tern_cb_b = tern ? ta_rows * pcn * ta_tb + tb_tiles * tb_tb + (bias ? 0 : sh * sw * 4096) : 0;

@@ -4429,8 +4429,10 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     const double base_b = double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) +
                                           double(pcm * pcn) * out_l1(kw.ocb, kw.tw) + double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b;
                     bool tern_st = false;
+                    // (GCL5-ST, DESIGN.md §4: b one row only; a full b keeps the whole block. QB2 294739's node went down
+                    // in the full-b streamed race)
                     if (base_b + tern_b(pcm) > double(budget)) {
-                        if (!kw.tern || base_b + tern_b(std::min<int64_t>(2, pcm / sh_) * sh_) > double(budget)) {
+                        if (kw.tern != 2 || base_b + tern_b(std::min<int64_t>(2, pcm / sh_) * sh_) > double(budget)) {
                             continue;
                         }
                         tern_st = true;

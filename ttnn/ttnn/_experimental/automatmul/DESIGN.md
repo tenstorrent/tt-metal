@@ -13176,6 +13176,26 @@ operands' DRAM bytes in the clock activity. The planners offer nothing but 2D wi
 priced (the earlier `tern_add_us` / `tern_after_us` are gone). Planning: <= 57 ms cold on the 24 native
 cases (offline, krn PLANTIME).
 
+**Streamed operands (tern_st; follow-up after QB2 294245).** With a's whole output block in CB 14 (and a full b's in
+CB 15), a large-M call can leave no one-chunk 2D plan: wan_o (QB2, K 5120, N' 1280, bf8_b weight) at S 8192 split into
+two FusedAG programs, the second after the gather (priced 1418 vs 1052 us; measured addcmul cost +228 us vs tt's
++14.5). grid_cfgs now offers a candidate whose whole-block CBs do not fit with the operands streamed instead
+(`Cfg::tern_st`, carried as `Automatmul2DChunk::tern_st`; the whole block stays the choice wherever it fits): CB 14
+holds two subblock rows of a; b's row stays whole (a full b is not streamed: GCL5-ST). `amm_tern.h` (AMM_TERN_SH = the
+subblock height) reads the first two row groups as before (pieces after the K blocks, pushed after the last), then
+each later group after the compute has popped the group two before it (cb_reserve_back on the in0 RISC, idle by then),
+reads it whole (the same amm_dram_read doors and pieces) and pushes it; groups past the valid rows are pushed unread.
+`mm2d_compute` waits for each row group at the row's first subblock and pops it after the row's last (b's row at the
+end). Price (cost2d): the K-block pieces carry only the first two groups; each late group's read (one round trip L0 plus
+its pages at the stream's page time) overlaps the passes of the row before it, and what it exceeds them by stalls the
+passes once per late row (spread over the block's subblocks in the tail). Offline: wan_o bf8_b S 8192 back to one chunk
+on the 10 x 9 grid (price 1054.7 vs the plain 1051.7); the audit's 35 addcmul cases / 150 programs doors OK, RVL SAFE,
+GRD (K18) OK; mock Galaxy JIT ran the streamed FusedAG. Device, QB2 294739 (tree 04812c9da1a): every test file green
+(test_ag_addcmul_streamed in all four forms); ABBA vs tt_dit's config, wan_o bf8_b S 8192 1316 -> 1129 us (0.990 x tt;
+the addcmul's cost +228 -> +27 us, tt +22.5), flux_o bf8_b S 8192 addcmul cost 12.6 us (tt 16.4), every other cell as
+294245; race fused_row_st (b one row) 100k calls clean. The full-b streamed race took its node down (GCL5-ST, §4):
+streaming is gated to b one row (a full b keeps the whole block).
+
 **RS: in the reduce-scatter's last step (where tt-metal applies it).** `minimal_matmul_strided_reduce_scatter_async`'s
 addcmul acts on the RS output. automatmul's tt-signature RS is its matmul (the returned mm output) then the
 reduce-scatter; with the ternary the reduce-scatter is `device/ccl/rs_tern`: tt-metal's ring strided reduce-scatter
@@ -16404,6 +16424,20 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   row's tiles rotating over the 8 banks). Its true bank loads follow the shard map (e.g. WIDTH_SHARDED on 4 banks: half
   the banks, twice the bytes each). Mechanism to add: the page -> bank map from the buffer's distribution spec in
   cost1d il_col_reads / the 2D il read and plan_batched's bank count.
+- **GCL5-ST (2026-12-18, §2.75): the full-b streamed addcmul took a QB2 node down.** QB2 294739 (tree 04812c9da1a),
+  race phase, second case fused_full_st: FusedAG on (1, 4), S 8192, K 5120, N' 1280, bf8_b weight, b full [S, N']
+  streamed through CB 15 (AMM_TERN_SH), s 0.5, no bias, 100k calls with consumers on both NoCs. At 18:15 UTC
+  qb2-120-p01t01 went "Not responding" (Slurm NODE_FAIL; the node had no other NODE_FAIL since 12-10; now excluded in
+  AGENT_RULES). The first case of the same race (fused_row_st: b one row, bias) ran 100k calls clean (0 bad on NoC0 /
+  NoC1, PCC 0.999995), and the same run's tests passed test_ag_addcmul_streamed in all four forms (full b included).
+  Offline the full-b streamed programs pass the audit: doors OK, RVL SAFE, K18 (GRD) OK; the reads go through the same
+  accessors and doors as the whole-block form, <= 1 KiB per command on NoC1 (amm_dram_read), bounded to the valid
+  rows / columns. Two hypotheses: (1) a host / PCIe-level hang triggered by the device (a device-only deadlock would
+  have ended in the hang guard's kill, not an unresponsive host); (2) a coincident node fault. Not diagnosed: no re-run
+  (coordinator: do not risk another node). Gate: streaming is planned for b one row only (cost2d grid_cfgs: tern == 2;
+  mm2d_program ignores the flag for a full b; amm_tern.h #error under AMM_TERN_SH with AMM_TERN != 2); a full b keeps
+  the whole block (the call in chunks where it does not fit, as before the follow-up). The race case fused_full_st is
+  removed from p_race_tern.py.
 
 ## 5. Contradictions between sources (latest state)
 

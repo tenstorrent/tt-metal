@@ -38,6 +38,9 @@ constexpr uint32_t PCM = AMM_TERN_PCM, PCN = AMM_TERN_PCN, NF = AMM_TERN_NF;
 constexpr bool BROW = AMM_TERN == 2;
 constexpr uint32_t PIECES = AMM_TERN_NB > 1 ? AMM_TERN_NB - 1 : 1;
 #ifdef AMM_TERN_SH
+#if AMM_TERN != 2
+#error "amm_tern: the streamed operands serve b as one row only (GCL5-ST, DESIGN.md section 4)"
+#endif
 constexpr uint32_t SH = AMM_TERN_SH, NG = PCM / SH, PRE = NG < 2 ? NG : 2;
 static_assert(PCM % SH == 0, "amm_tern: the block's rows are whole subblock rows");
 constexpr uint32_t A_ROWS = PRE * SH;  // the rows the CBs hold (read with the K blocks)
