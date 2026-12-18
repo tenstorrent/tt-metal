@@ -494,3 +494,9 @@
 - 23:05Z MoE top-k merge distributed over the routers (bit-identical; 1b172501bcf): B=32 −0.31 ms/step (−8 µs per
   MoE program), B=1 unchanged. Cost so far (bringup/run_cost.py at 23:05Z): **$496 API-equivalent over 18.3 h**.
   Note timestamps from 17:44Z on are UTC (taken from the commit times); earlier notes used local time (UTC+1) in places.
+- 23:10Z **serving at max-model-len 122880 validated** (root 8aff7cec027, buckets 1, 32; tracker clean): cold warm-up
+  436 s (warm 23 s); DRAM 25.75 / 31.58 GiB per chip with the 395,264-token pool; 128/128 TTFT 0.17 s, 84.5
+  tok/s/user; tokenization parity 0 mismatches; churn 2 → 5 → 1 users coherent (divergence from solo at tokens 27–63:
+  batch-numerics class); 100K fresh prompt TTFT 67.3 s with the needle answered; cached resume at 99,712 tokens TTFT
+  0.55 s; 118K prompt resumed into bucket 131072, needle answered. Served decode at ~100K measured 30 tok/s (being
+  explained: time_decoder B=1 at 200K is 12.8 ms/step). deepswe-short running on this root.
