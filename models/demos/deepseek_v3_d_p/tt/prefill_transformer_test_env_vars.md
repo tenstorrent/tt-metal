@@ -1,6 +1,6 @@
 # Environment variables for `test_prefill_transformer.py`
 
-This documents every environment variable reachable from
+This documents the main environment variables reachable from
 `models/demos/deepseek_v3_d_p/tests/test_prefill_transformer.py` — the test file
 itself, its `conftest.py`, and the helper modules it imports.
 
@@ -159,6 +159,16 @@ the smoke rows, and any pcc run where no golden resolved. Falls back under `HF_H
 ### `TT_DS_PREFILL_DEBUG_TOKEN_COUNT`
 `1/true/yes` enables a token-count debug path inside the MoE block (`tt_moe.py`).
 
+### `PREFILL_REF_ATTN`
+Attention backend for the host reference forward (`utils/transformer_helpers.py`). Default `eager`,
+which every PCC path assumes; set `sdpa` for golden generation past ~55k tokens, where eager's
+`[heads, seq, seq]` score matrix does not fit.
+
+### `PREFILL_TORUS_XY_CERTIFIED`
+Set to `1` on a cabling-certified Galaxy allocation to run the wrapped-fabric cases (`FABRIC_2D_TORUS_XY`,
+or `FABRIC_2D_TORUS_X` for a 4x4 stage descriptor) that CI otherwise skips on Galaxy. Requires an explicit
+`TT_MESH_GRAPH_DESC_PATH`; if it is unset while such a case is collected, `conftest.py` exits with code 2.
+
 ### `MESH_DEVICE`
 If `TG`/`GALAXY`, the code treats the device as a Galaxy (`is_tg` in `perf_utils.py`).
 
@@ -184,6 +194,11 @@ Optional guardrail: warns (never fails) if collected test count ≠ this. Inert 
 
 ### `GITHUB_STEP_SUMMARY`
 Path where the above warning is also appended (CI job summary).
+
+### `CI` / `TT_GH_CI_INFRA`
+`CI=true`, or `TT_GH_CI_INFRA` being set to any value, marks a CI run: test-defined `uncollect_if`
+deselections apply (e.g. `test_ds_prefill_transformer` keeps only the `DEVICE_FP32` gate mode), and on
+Galaxy wrapped (ring/torus) fabric cases are skipped unless certified (see `PREFILL_TORUS_XY_CERTIFIED`).
 
 ---
 
