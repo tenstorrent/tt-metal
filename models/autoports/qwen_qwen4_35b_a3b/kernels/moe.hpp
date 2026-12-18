@@ -154,7 +154,8 @@ FORCE_INLINE void route_merge(
     uint32_t a_sel_l1,
     uint32_t a_fid_l1,
     uint32_t a_ido_l1,
-    uint32_t a_rt_l1) {
+    uint32_t a_rt_l1,
+    uint32_t act = 0xFFFFFFFFu) {
     invalidate_l1_cache();
     const volatile tt_l1_ptr uint32_t* lg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_lg_l1);
     const volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_tk_l1);
@@ -186,11 +187,14 @@ FORCE_INLINE void route_merge(
                 }
             }
         }
+        const bool on = (act >> b) & 1;  // inactive slot: ids/logits written (valid W scatter), not in the union
         for (uint32_t i = 0; i < TOPK; i++) {
             const uint32_t e = ids[i];
             ido[b * TOPK + i] = e;
             sel[f32_off(b, i)] = vals[i];
-            bm[e >> 5] |= 1u << (e & 31);
+            if (on) {
+                bm[e >> 5] |= 1u << (e & 31);
+            }
         }
     }
     uint32_t U = 0;
@@ -251,11 +255,15 @@ FORCE_INLINE void topk_tile_send(
     uint32_t hy,
     uint32_t a_tk,
     uint32_t sem,
-    uint32_t step = 2) {
+    uint32_t step = 2,
+    uint32_t act = 0xFFFFFFFFu) {
     invalidate_l1_cache();
     const uint32_t* t = reinterpret_cast<const uint32_t*>(a_t);
     volatile tt_l1_ptr uint32_t* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_scr);
     for (uint32_t b = b0; b < B; b += step) {
+        if (!((act >> b) & 1)) {  // inactive slot: no candidates (the hub skips the row too)
+            continue;
+        }
         topk_tile_row(t, n, b, scr + b * 16);
         noc_async_write(a_scr + b * 64, get_noc_addr(hx, hy, a_tk + (n * 32 + b) * 64), 64);
     }
@@ -265,13 +273,26 @@ FORCE_INLINE void topk_tile_send(
 }
 // hub: merge the 8 candidate lists of rows b = b0, b0 + 2, ... < B -> sel row b (selected logits), ido, bitmap
 FORCE_INLINE void topk_merge_rows(
-    uint32_t b0, uint32_t B, uint32_t a_tk, uint32_t a_sel, uint32_t a_ido, volatile tt_l1_ptr uint32_t* bm_out) {
+    uint32_t b0,
+    uint32_t B,
+    uint32_t a_tk,
+    uint32_t a_sel,
+    uint32_t a_ido,
+    volatile tt_l1_ptr uint32_t* bm_out,
+    uint32_t act = 0xFFFFFFFFu) {
     invalidate_l1_cache();
     const volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_tk);
     volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_sel);
     volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido);
     uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (uint32_t b = b0; b < B; b += 2) {
+        if (!((act >> b) & 1)) {  // inactive slot: ids 0..7 with logit 0 (a valid W scatter), nothing in the union
+            for (uint32_t i = 0; i < TOPK; i++) {
+                ido[b * TOPK + i] = i;
+                sel[f32_off(b, i)] = 0;
+            }
+            continue;
+        }
         // list heads kept in registers: one L1 load per consumed entry instead of 8 per output (RISC L1 loads are
         // slow: the merge of 16 rows took ~20 us at B=32)
         uint32_t pos[8], head[8];

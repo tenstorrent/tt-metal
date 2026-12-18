@@ -52,7 +52,7 @@ struct C {
                               cb_fid = NCT("cb_fid"), cb_tok = NCT("cb_tok"), cb_tok2 = NCT("cb_tok2"),
                               cb_ido = NCT("cb_ido"), cb_tk = NCT("cb_tk"), cb_tks = NCT("cb_tks"),
                               cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"), cb_h = NCT("cb_eh"), cb_hx = NCT("cb_hx"),
-                              cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
+                              cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po"), cb_act = NCT("cb_act");
     static constexpr bool rt_static = NCT("rt_static") != 0;  // batch-invariant expert-to-core map (moe.hpp)
 };
 static_assert(!(C::rt_static && NCT("gu_chain")), "gu_chain assumes the round-robin item list");
@@ -114,6 +114,7 @@ enum : uint32_t {
     A_RED = 178,   // 9 x (x, y) of the down-proj reducers
     A_RES = 196,   // resident HC blob (gdn_layer.res_args): own tag, successor tag (0: none), successor blob address
     A_RMAP = 199,  // rt_static: expert -> expert core map, 2 bits per expert (16 words)
+    A_ACT = 215,   // active-slot mask [1, 32] int32 RM (tt.fused.common.active_tensor); 0: every slot active
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 // per-core args (DM): idx, lead x y, hw blob p0, ridx, b, r, peer[16], hct[16]; fabric args (mix hub) after NPA
@@ -265,6 +266,27 @@ void kernel_main() {
     const uint32_t ridx = get_arg_val<uint32_t>(4), b = get_arg_val<uint32_t>(5), r = get_arg_val<uint32_t>(6);
     const uint32_t B = CA(A_B), forced = CA(A_FORCED), R = CA(A_R);
     auto rmap = [](uint32_t e) { return (CA(A_RMAP + (e >> 4)) >> (2 * (e & 15))) & 3; };
+    // active-slot mask -> bit b = slot b active (routers and the MoE hub; all ones without a mask tensor). Inactive
+    // slots route nothing: no top-k, no experts in the union; their hout rows are don't-care.
+    uint32_t act = 0xFFFFFFFFu;
+    if constexpr (Role::router || Role::hub) {
+        if (CA(A_ACT) != 0) {
+#if defined(COMPILE_FOR_BRISC)
+            const uint32_t l1 = get_write_ptr(C::cb_act) + 128;
+#else
+            const uint32_t l1 = get_write_ptr(C::cb_act);
+#endif
+            const InterleavedAddrGen<true> ga{.bank_base_address = CA(A_ACT), .page_size = 128};
+            noc_async_read(ga.get_noc_addr(0), l1, 128);
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            const volatile tt_l1_ptr int32_t* v = reinterpret_cast<const volatile tt_l1_ptr int32_t*>(l1);
+            act = 0;
+            for (uint32_t b = 0; b < 32; b++) {
+                act |= (v[b] != 0 ? 1u : 0u) << b;
+            }
+        }
+    }
     const uint32_t mhub_x = CA(A_MHUB), mhub_y = CA(A_MHUB + 1), hub_x = CA(A_RHUB), hub_y = CA(A_RHUB + 1);
     uint32_t peer[16], hct[16];
     for (uint32_t i = 0; i < 16; i++) {
@@ -538,7 +560,8 @@ void kernel_main() {
                     hub_y,
                     raddr(NCT("off_tk")),
                     s_tk,
-                    TK_STEP);
+                    TK_STEP,
+                    act);
             }
         } else if (TK_SPLIT && !forced && ridx / 4 < 8) {
             // tk_split: router q of tile n takes rows 2q + 1 (+ 8k) of the final logit tile q=0 forwards
@@ -556,7 +579,8 @@ void kernel_main() {
                 hub_y,
                 raddr(NCT("off_tk")),
                 s_tk,
-                TK_STEP);
+                TK_STEP,
+                act);
         }
     }
     if constexpr (Role::hub) {
@@ -571,7 +595,7 @@ void kernel_main() {
                 wait_sem(s_tk, TK_SPLIT ? 64 : 16);
                 cb_wait_front(C::cb_sel, 1);
                 moe::topk_merge_rows(
-                    1, B, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm);
+                    1, B, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm, act);
             } else {
                 for (uint32_t w = 0; w < 8; w++) {
                     bm[w] = 0;
@@ -814,7 +838,8 @@ void kernel_main() {
                     hub_y,
                     raddr(NCT("off_tk")),
                     s_tk,
-                    TK_STEP);
+                    TK_STEP,
+                    act);
             }
         } else {
             send_tiles(C::cb_rpo, 0, 1, peer[0], peer[1], C::cb_rq, ridx % 4 - 1, s_rq);
@@ -834,7 +859,8 @@ void kernel_main() {
                     hub_y,
                     raddr(NCT("off_tk")),
                     s_tk,
-                    TK_STEP);
+                    TK_STEP,
+                    act);
             }
         }
         stamp<cb_ts>(20);
@@ -856,7 +882,8 @@ void kernel_main() {
                 get_write_ptr(C::cb_tk),
                 get_read_ptr(C::cb_sel),
                 a_ido,
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
+                act);
             cb_wait_front(C::cb_tok2, 1);
             if constexpr (C::rt_static) {
                 moe::union_list_static(
@@ -882,7 +909,8 @@ void kernel_main() {
                 get_read_ptr(C::cb_sel),
                 get_read_ptr(C::cb_fid),
                 a_ido,
-                get_read_ptr(C::cb_rt));
+                get_read_ptr(C::cb_rt),
+                act);
             if constexpr (C::rt_static) {  // re-lay the forced list out per expert core
                 volatile tt_l1_ptr uint32_t* rt =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt));

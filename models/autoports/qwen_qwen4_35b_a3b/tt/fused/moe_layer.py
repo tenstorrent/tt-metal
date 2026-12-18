@@ -218,6 +218,7 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
             ("wr", "bf16", 16, RT),
             ("rpo", "fp32", 1, RT),
             ("tks", "bf16", 1, RT),
+            ("act", "bf16", 1, RT + [RHUB]),  # active mask page: NCRISC at +0, BRISC at +128
             # leaders, hubs
             ("ssr", "fp32", 8, LEAD + [MHUB]),
             ("ssl", "fp32", 1, LEAD),
@@ -244,7 +245,7 @@ def layout(EXP, RT, EXPR, R, KB, NBLK):
     return la
 
 
-def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0), rmap=None):
+def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0), rmap=None, active=None):
     DEPTH = int(os.environ.get("MOE_GU_DEPTH", DEPTH))  # gate/up blocks in flight per expert core (A/B knob)
     exp, router = roles(md, R)
     EXP = sorted(lin(*v) for v in exp.values())
@@ -360,6 +361,8 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
     common += list(res)  # A_RES: own tag, successor tag, successor blob address (gdn_layer.res_args)
     assert len(common) == 199
     common += list(rmap) if rmap is not None else [0] * 16  # A_RMAP (rt_static)
+    assert len(common) == 215
+    common += [active.buffer_address() if active is not None else 0]  # A_ACT
     inv_exp = {lin(*v): k for k, v in exp.items()}
     inv_rt = {lin(*v): k for k, v in router.items()}
     rt_args, tr_args = [], []
@@ -459,9 +462,12 @@ def u32_ids(v, md):
 
 class MoeLayer:
     """MoE half of layer li. hin/hout: [32, 8192] fp32 TILE per chip (sharded [64, 8192]).
-    forced_ids: optional [B, 8] int expert ids replacing the device top-8 (debug)."""
+    forced_ids: optional [B, 8] int expert ids replacing the device top-8 (debug).
+    active: optional active-slot mask (tt.fused.common.active_tensor). Slots with 0 route nothing (no router top-k,
+    no experts in the union, so no expert work for them); their hout rows are don't-care. None: all slots active.
+    Set self.active and call rebuild() to change it after construction."""
 
-    def __init__(self, shared, L, li, B, hin, hout, forced_ids=None, R=3, KB=16, NBLK=8, DEPTH=1):
+    def __init__(self, shared, L, li, B, hin, hout, forced_ids=None, R=3, KB=16, NBLK=8, DEPTH=1, active=None):
         from tt.weights import load_hc, load_moe
 
         R = int(os.environ.get("MOE_R", R))  # expert cores per DRAM bank
@@ -498,6 +504,7 @@ class MoeLayer:
         self._bargs = (md, t, B, p0)
         self._bkw = (forced_ids is not None, R, KB, NBLK, DEPTH)
         self.rmap = rt_map(li, R)
+        self.active = active
         self.rebuild()
         self.io = [
             t[k]
@@ -523,8 +530,11 @@ class MoeLayer:
         ]
 
     def rebuild(self):
-        self.progs = [build(*self._bargs, par, *self._bkw, res=res_args(self), rmap=self.rmap) for par in range(2)]
+        self.progs = [
+            build(*self._bargs, par, *self._bkw, res=res_args(self), rmap=self.rmap, active=self.active)
+            for par in range(2)
+        ]
         self.la, self.roles = self.progs[0][1], self.progs[0][2]
 
     def run(self, par=1):
-        ttnn.generic_op(self.io, self.progs[par][0])
+        ttnn.generic_op(self.io + ([self.active] if self.active is not None else []), self.progs[par][0])

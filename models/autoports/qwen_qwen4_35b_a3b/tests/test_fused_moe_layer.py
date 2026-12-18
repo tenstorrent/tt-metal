@@ -232,6 +232,68 @@ def main():
                 hin,
             )
 
+        if os.environ.get("ACT"):  # active-slot mask: ACT=1,2,8 -> first n slots active (MoeLayer active=)
+            from tt.fused.common import active_tensor, write_active
+
+            def put_h(hv):
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(
+                        torch.cat([hv, hv]),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
+                    ),
+                    hin,
+                )
+
+            def run_get():
+                lay.run(par)
+                lay.run(par)
+                ttnn.synchronize_device(md)
+                a = ts_read(t["ts"], md)[0].astype(np.float64)
+                st = a[:, :, 0]
+                t0c = st[st > 0].min()
+                end = (a[:, :, 190].max() - t0c) * TICK_US
+                tk = (a[RHUB, 1, 22] - t0c) * TICK_US
+                return back(t["hout"], md).view(2, 32, 8192), end, tk
+
+            act = active_tensor(md)
+            lay.active = act
+            lay.rebuild()
+            ho_m, end_m, tk_m = run_get()
+            print(
+                f"ACT mask all ones: rows differing vs no mask {int((ho_m[:, :B] != ho[:, :B]).any(-1).sum())}/{2 * B}, "
+                f"end {end_m:.1f} us, topk {tk_m:.1f} us"
+            )
+            # subset case: rows >= n copy row 0's input, so their routes are a subset of the active rows' routes
+            for n in [int(v) for v in os.environ["ACT"].split(",")]:
+                h4 = h.clone()
+                h4[n:B] = h[0]
+                put_h(h4)
+                write_active(act, [1] * B, md)
+                ho_all, end_all, tk_all = run_get()
+                write_active(act, [1] * n, md)
+                ho_n, end_n, tk_n = run_get()
+                nd = int((ho_n[:, :n] != ho_all[:, :n]).any(-1).sum())
+                print(
+                    f"ACT n={n} subset routes: active rows differing vs all-active {nd}/{2 * n} "
+                    f"max|d| {(ho_n[:, :n] - ho_all[:, :n]).abs().max():.3g}; end {end_all:.1f} -> {end_n:.1f} us"
+                )
+                # real routes: the other rows keep their own inputs (stale-slot case), masked out
+                put_h(h)
+                ho_r, end_r, tk_r = run_get()
+                ids_n = ttnn.to_torch(t["ids"], mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).view(2, 32, 8)
+                Un = len(torch.unique(ids_n[0, :n].long()))
+                nd = int((ho_r[:, :n] != ho[:, :n]).any(-1).sum())
+                print(
+                    f"ACT n={n} own routes: union U={Un}, active rows differing vs all-active {nd}/{2 * n} "
+                    f"max|d| {(ho_r[:, :n] - ho[:, :n]).abs().max():.3g}; chip0 end {end_r:.1f} us "
+                    f"(all active {end_m:.1f}), topk {tk_r:.1f} us (all {tk_m:.1f})"
+                )
+            put_h(h)
+            lay.active = None
+            lay.rebuild()
+
         U = len(torch.unique(ids[0]))
         moe_bytes = 576 * 2048 + (1 + U) * 1536 * 1088
         # per HC core: wd+wu blob, fp32 x in, bf16 nw, fp32 hout out; const tiles
