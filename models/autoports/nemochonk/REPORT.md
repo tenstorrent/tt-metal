@@ -1,4 +1,4 @@
-Current item: Verify fused slot reuse on real routed 4096-row activations | Started 2026-12-18T16:16:11Z | Next: Check batched release timing and propagated channel state | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
+Current item: Validate paired GDP solves through vLLM at batch 16 | Started 2026-12-18T16:20:10Z | Next: Quantify the expert projection compute and traffic limits | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1434,3 +1434,5 @@ B16 direct receive estimate 0.10 h. For L70 schedule 97, readout/W2 complete at 
 16:16 UTC. 1797610407 2e088f8e9c split two-pass B1 4096/32768 sampled 7.4596/7.6654 ms, 68.933/68.578%, forward 7.4368/7.6249 ms, 69.144/68.943%. Savings 107.6/107.5 µs vs BF16 W1 bisection, close to but slower than native W1 without split. CPU schedule test with an independent scan of each pending group vs the kernel header passed 14,208 cases covering n=1..1776, both readiness sizes and multiple routing entropies.
 
 16:19 UTC. Wired routing order into both NoC kernels, reserving an additional 3552 B per planner/worker and using the consumed route table as scratch. Estimated 0.12 h for full integration, ~0.05 h so far. Concurrent wide residual retention probe (0.09 h est.) targets 1–2 µs of 6.15 per GDP layer by retaining four tiles across 18 operations. CPU comparison reported 188,743,680 matching fp32 results with contraction forbidden. Early stream plus 81920 pilot (0.04 h est.) targets the unshared 805 MB/chip initial scan, 3.07 µs/query theoretical cost at peak.
+
+16:20 UTC. 1797610674 8e1bda5eb4 schedule 97 paired GDP vs 33 (1797608019), exact 716800/716800 IDs in seeded KV replays. B16 4096/32768 sampled 23.1457/24.2679 ms (66.849/66.951%) saved 211.2/183.3 µs vs 202–211 predicted. Forward 19.0191/19.7815 ms (54.510/55.278%). Trial default in tiled paired B16 only, served check vs 1797609147 (0.04 h estimate). Pilot multicast-halves transport check (0.03 h est.) may recover 2 µs issue stalls vs 0.82 µs added DRAM floor.

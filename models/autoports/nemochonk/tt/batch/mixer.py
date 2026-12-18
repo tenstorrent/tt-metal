@@ -42,10 +42,10 @@ def bind_mixer(layer, b, site, res, out, batch):
         schedule = schedule or 0
         assert not schedule & 2
     if schedule is None:
-        # The last state write overlaps W2 when both gate rows are ready.
+        # Pair the solves and overlap the last state write with W2.
         # Diagnostic layouts may consume the same scratch earlier.
         paired = tiled and rows == 8 and not scatter and not getattr(stage, "local_input", False)
-        schedule = 33 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
+        schedule = 97 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
     probe_vc = overlap and batch == 16
     release = getattr(stage, "direct_release", 0) if overlap and batch == 16 else 0
     state_vc = getattr(stage, "state_vc", -1) if probe_vc else -1
