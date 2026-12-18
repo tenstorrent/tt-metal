@@ -17,8 +17,8 @@ Calls the previous (native) group_norm accepted that only need host-side handlin
   * Float32 weight / bias on a sharded bf16 input (height and block, ROW_MAJOR and TILE), packed or plain.
   * ROW_MAJOR sharded C % 32 != 0 whose shard sticks are L1-aligned (C = 40: 80 B).
   * sharded inputs the sharded kernels cannot run, through the interleaved op on a DRAM copy: ROW_MAJOR shard sticks
-    padded to the L1 alignment (C = 4: 8 B sticks; a 12-channel block-shard column) and more than 32 groups in one
-    shard.
+    padded to the L1 alignment (C = 4: 8 B sticks; a 12-channel block-shard column), ROW_MAJOR shards smaller than
+    one tile, and more than 32 groups in one shard.
   * a requested L1 interleaved output with no plan that fits beside it (Wormhole fp32 1x1x16384x1152 G=32): computed
     to DRAM and moved to L1.
 """
@@ -300,9 +300,10 @@ def test_packed_affine_row_count_mismatch_refused(device, expect_error, placemen
 # --- zero volume --------------------------------------------------------------------------------------------------
 
 
-def _zero_volume_input(device, shape, layout):
+def _zero_volume_input(device, shape, layout, dtype=BF16):
+    torch_dtype = torch.float32 if dtype == F32 else torch.bfloat16
     try:
-        return ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=BF16, layout=layout, device=device)
+        return ttnn.from_torch(torch.zeros(shape, dtype=torch_dtype), dtype=dtype, layout=layout, device=device)
     except Exception as e:  # from_torch's own limits, not the op's
         pytest.skip(f"from_torch cannot place a zero-volume {shape} {layout} tensor: {e}")
 
@@ -334,6 +335,30 @@ def test_zero_volume_still_checks_num_groups(device, expect_error):
     tt_x = _zero_volume_input(device, (1, 1, 0, 64), TILE)
     with expect_error(ValueError, r"(?i)num_groups"):
         ttnn.group_norm(tt_x, 3, epsilon=EPS, inplace=False)
+
+
+def test_zero_volume_returns_output_tensor(device):
+    tt_x = _zero_volume_input(device, (1, 1, 0, 64), TILE)
+    tt_out = _zero_volume_input(device, (1, 1, 0, 64), TILE)
+
+    out = ttnn.group_norm(tt_x, 8, epsilon=EPS, inplace=False, output_tensor=tt_out)
+
+    assert out.buffer_address() == tt_out.buffer_address()
+
+
+@pytest.mark.parametrize("bad", ["dtype", "host", "inplace"])
+def test_zero_volume_checks_output_tensor(device, expect_error, bad):
+    """The zero-volume return still holds output_tensor to its dtype, placement and inplace contracts."""
+    shape = (1, 1, 0, 64)
+    tt_x = _zero_volume_input(device, shape, TILE)
+    if bad == "dtype":
+        tt_out, message = _zero_volume_input(device, shape, TILE, dtype=F32), "dtype"
+    elif bad == "host":
+        tt_out, message = ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), dtype=BF16), "device"
+    else:
+        tt_out, message = _zero_volume_input(device, shape, TILE), "inplace=True"
+    with expect_error(RuntimeError, message):
+        ttnn.group_norm(tt_x, 8, epsilon=EPS, inplace=bad == "inplace", output_tensor=tt_out)
 
 
 # --- bias without weight ------------------------------------------------------------------------------------------
@@ -666,6 +691,10 @@ SHARDED_FALLBACK = [
     # 64 groups in one shard (a statistic unit holds at most 32)
     pytest.param((1, 1, 1024, 256), 64, (128, 256), (8, 1), HEIGHT, False, id="lanes_height_1024x256_g64"),
     pytest.param((1, 1, 1024, 512), 128, (256, 256), (2, 4), BLOCK, False, id="lanes_block_1024x512_g128_2x4"),
+    # shards of 512 elements, half a tile: the sharded kernels borrow a shard as whole tile pages
+    pytest.param((1, 1, 32, 64), 2, (8, 64), (4, 1), HEIGHT, False, id="sub_tile_height_32x64_g2"),
+    pytest.param((1, 1, 64, 32), 1, (16, 32), (4, 1), HEIGHT, False, id="sub_tile_height_64x32_g1"),
+    pytest.param((1, 1, 64, 64), 2, (16, 32), (2, 4), BLOCK, False, id="sub_tile_block_64x64_g2_2x4"),
 ]
 
 

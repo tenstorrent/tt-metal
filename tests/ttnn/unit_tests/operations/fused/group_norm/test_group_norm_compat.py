@@ -537,3 +537,11 @@ def test_negative_mask_is_complement_of_input_mask():
         expected[0, group, :, start : start + 16] = 1
     assert torch.equal(mask.float(), expected)
     assert torch.equal(negative.float(), 1 - expected)
+
+
+def test_golden_takes_num_groups_positionally():
+    """The binding takes num_groups positionally, and comparison mode forwards the call's arguments to the golden."""
+    golden = ttnn.get_golden_function(ttnn.group_norm)
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 64)
+    assert torch.equal(golden(x, 4, epsilon=EPS), golden(x, num_groups=4, epsilon=EPS))
