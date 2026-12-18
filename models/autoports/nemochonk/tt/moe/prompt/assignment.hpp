@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#ifdef NEMO_FOURTH_START
+#include "fourth.hpp"
+#endif
 
 // Both RISCs and both projection stages must visit the same expert IDs.
 // Within each period the primary lane takes one extra group. The next
@@ -19,6 +22,11 @@ constexpr uint32_t rounds = MOE_BALANCE;
 constexpr uint32_t period = rounds * lanes + 1;
 static_assert(!MOE_PAIRS || !rounds);
 
+#ifdef NEMO_FOURTH_START
+static_assert(!rounds && lanes == 3 && !MOE_PAIRS);
+using fourth::index;
+using fourth::size;
+#else
 inline uint32_t size(uint32_t stream, uint32_t n) {
     if constexpr (!rounds) {
         return (n + lanes - 1 - stream) / lanes;
@@ -34,4 +42,5 @@ inline uint32_t index(uint32_t stream, uint32_t group) {
         return (group / step) * period + (group % step) * lanes + stream;
     }
 }
+#endif
 }  // namespace assignment

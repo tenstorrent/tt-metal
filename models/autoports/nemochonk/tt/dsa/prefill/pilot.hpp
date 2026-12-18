@@ -104,9 +104,23 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     uint32_t sizes[4] = {n, n, n, n};
     const auto inbox = get_read_ptr(IDS) + Half * 256;
     global_cutoff<Half, true>(id, 1, hist, base, inbox, sizes);
+#ifdef LOCAL_PILOT
+    // Use local evidence only while it is disjoint from all future
+    // checkpoint counts. Each later quantile includes this shard's
+    // clipped pilot counts independently of any removed low scores.
+    const bool local = id % SHARDS == SHARDS - 1 && (carry::disjoint(total, FINAL_CUTOFF) >> 16);
+#endif
     for (uint32_t r = 0; r < 4; ++r) {
         const auto bound = words(inbox + 32 * r)[0];
         threshold[r] = bound > 8193 ? bound - 8193 : 0;
+#ifdef LOCAL_PILOT
+        if (local) {
+            const auto candidate = words(inbox + 32 * r)[1];
+            if (candidate > threshold[r]) {
+                threshold[r] = candidate;
+            }
+        }
+#endif
     }
 #ifdef KEY_MASKS
     key_filter::send<Half>(total, nr, 0, threshold);

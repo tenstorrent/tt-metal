@@ -69,6 +69,9 @@ void normalize_latent(uint32_t row) {
     cb_pop_front(latent, 1);
 }
 }  // namespace
+#ifdef NEMO_FOURTH_START
+#include "fourth_compute.hpp"
+#endif
 void kernel_main() {
     const auto count = get_arg_val<uint32_t>(9);
     cb_wait_front(scaler, 1);
@@ -123,6 +126,13 @@ void kernel_main() {
             cb_pop_front(25, 6);
         }
         fast_tilize_uninit<true>(25, 27, 6);
+    }
+#endif
+#ifdef NEMO_FOURTH_START
+    if (get_arg_val<uint32_t>(16) < 8) {
+        fourth::compute<24>();
+    } else {
+        fourth::compute<32>();
     }
 #endif
     return;

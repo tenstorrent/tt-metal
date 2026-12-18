@@ -97,6 +97,7 @@ class DSA:
     shared_tiles = False
     pilot_bins = False
     handoff_tail = False
+    local_pilot = False
     key_masks = False
     pipeline_ready = False
     multicast_tiles = False
@@ -261,6 +262,7 @@ class DSA:
                     shared_tiles=self.shared_tiles,
                     pilot_bins=self.pilot_bins,
                     handoff_tail=self.handoff_tail,
+                    local_pilot=self.local_pilot,
                     key_masks=self.key_masks,
                     pipeline_ready=self.pipeline_ready,
                     multicast_tiles=self.multicast_tiles,

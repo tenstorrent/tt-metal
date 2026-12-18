@@ -106,6 +106,7 @@ def check(mesh, ckpt, args):
             pair.stage.shared_tiles = False
             pair.stage.pilot_bins = False
             pair.stage.handoff_tail = False
+            pair.stage.local_pilot = False
             pair.stage.key_masks = False
             pair.stage.pipeline_ready = False
             pair.stage.multicast_tiles = False

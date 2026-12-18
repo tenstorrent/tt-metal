@@ -269,6 +269,15 @@ inline void global_cutoff(
 #endif
         const auto packet = inbox_addr + 32 * shard;
         words(packet)[0] = cutoff_edge(bucket);
+#ifdef LOCAL_PILOT
+        if constexpr (Pilot) {
+            const auto saved = get_read_ptr(MASK) + Half * 1024;
+            // Keep the entire first radix bucket touching a possible
+            // local winner, including all ties. The message is 16 bytes.
+            const auto edge = cutoff_edge(carry::local_bucket(saved)) & 0xffe00000u;
+            words(packet)[1] = edge ? edge - 1 : 0;
+        }
+#endif
         for (uint32_t j = 0; j < SHARDS; ++j) {
             if (j != shard) {
                 noc_async_write(packet, peer(j, packet), 16);

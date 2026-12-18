@@ -87,6 +87,7 @@ def main():
         "shared_tiles",
         "pilot_bins",
         "handoff_tail",
+        "local_pilot",
         "key_masks",
         "pipeline_ready",
         "multicast_tiles",

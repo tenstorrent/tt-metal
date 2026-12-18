@@ -58,4 +58,35 @@ inline void restore(uint32_t src, uint32_t inbox, uint32_t valid) {
         row(5)[i] = row(5)[i] + (pair >> 16);
     }
 }
+
+#ifdef LOCAL_PILOT
+// The upper halfwords count only true shard five's five sampled
+// blocks. Clipping a column at TOP does not change where their
+// cumulative sum reaches TOP. Use the low edge of a coarse group if
+// its individual columns were not saved during the global pass.
+inline uint32_t local_bucket(uint32_t saved) {
+    const auto p = words(saved);
+    uint32_t take = TOP;
+    for (uint32_t group = 32; group-- > 0;) {
+        const auto n = p[group] >> 16;
+        if (n < take) {
+            take -= n;
+            continue;
+        }
+        const auto offset = group - p[group_word];
+        if (offset < groups) {
+            const auto fine = p + fine_offset + 64 * offset;
+            for (uint32_t digit = 64; digit-- > 0;) {
+                const auto count = fine[digit] >> 16;
+                if (count >= take) {
+                    return 64 * group + digit;
+                }
+                take -= count;
+            }
+        }
+        return 64 * group;
+    }
+    return 0;
+}
+#endif
 }  // namespace pf::carry

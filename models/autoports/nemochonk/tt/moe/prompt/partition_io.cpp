@@ -131,7 +131,12 @@ void kernel_main() {
 #else
             auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
 #endif
-            noc_semaphore_wait_min(flag, 24 * (0x01010101u & (~0u << shift)));
+#ifdef NEMO_FOURTH_START
+            constexpr uint32_t contributors = 32;
+#else
+            constexpr uint32_t contributors = 24;
+#endif
+            noc_semaphore_wait_min(flag, contributors * (0x01010101u & (~0u << shift)));
 #ifdef NEMO_SUM_AHEAD
             weighted::panel(
                 base + bank, base + width < rows ? base + width : rows, selected, out, partial, get_write_ptr(21));
@@ -392,6 +397,16 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 3);
+#ifdef NEMO_FOURTH_START
+        if (!lane) {
+            const auto helper = get_arg_val<uint32_t>(projection::tilers + 56 + bank);
+            noc_semaphore_inc(remote(helper, get_semaphore(4)), column_address(0));
+            noc_semaphore_inc(remote(helper, get_semaphore(5)), column_address(2048));
+            noc_async_atomic_barrier();
+            noc_semaphore_inc(remote(helper, get_semaphore(6)), 1);
+            noc_async_atomic_barrier();
+        }
+#endif
 #endif
         for (uint32_t g = 0; g < lead && g < groups; ++g) {
             reorder(g);

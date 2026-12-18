@@ -54,6 +54,7 @@ class Prompt:
     sum_ahead = 0
     sum_triplets = False
     subpanels = False
+    fourth_start = 0
     slot_reuse = 0
     row_gather = 0
     reader_store = 0
@@ -94,6 +95,7 @@ class Prompt:
             )
             if self.half_sum:
                 self.window = 64
+        self.fourth_start = self.fourth_start if rows == 4096 else 0
         self.slot_reuse = self.slot_reuse if rows == 4096 else 0
         self.reader_store = self.reader_store if rows == 4096 else 0
         self.subpanels = bool(self.subpanels and rows > 2048)
@@ -235,6 +237,8 @@ class Prompt:
             # The first 56 entries still name the expert workers, in the
             # order used for panel release and tiler acknowledgement.
             rt.extend(coords(self.mesh, self.tilers + self.gate + self.down))
+            if self.fourth_start and k == 32:
+                rt.extend(coords(self.mesh, self.spares[8:]))
             if self.feed and k == 24:
                 rt.extend(coords(self.mesh, self.spares[:12]))
         if not k and (self.stage_shared or self.split_shared):
@@ -372,6 +376,7 @@ class Prompt:
             if self.stage_shared:
                 peers.extend(coords(self.mesh, self.spares))
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        extra = shortcut and self.fourth_start
         for i, c in enumerate(workers):
             rd[c.x][c.y] = [i, *[t.buffer_address() for t in ios], *peers]
             if shortcut and self.feed:
@@ -379,6 +384,10 @@ class Prompt:
                 assert len(receivers) == 8
                 rd[c.x][c.y] = [*rd[c.x][c.y], *coords(self.mesh, receivers), v["latent"].buffer_address()]
             cm[c.x][c.y] = [*l.wide.scalars, ceil((n - i) / self.h), *l.router.scalars]
+            if extra:
+                args_wide = list(cm[c.x][c.y])
+                assert len(args_wide) <= 16
+                cm[c.x][c.y] = args_wide + [0] * (16 - len(args_wide)) + [i]
         ct = [n, self.h, self.links, ceil(8192 / b.chunk), *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
         # Keep the shortcut and shared input readout in destination precision
         # independently of the rest of the model's TP update policy.
@@ -449,6 +458,26 @@ class Prompt:
                         ("MOE_PAIRS", "0"),
                         ("MOE_BALANCE", str(balance)),
                     ]
+            if extra:
+                from ....encoding.descriptor import bridge
+
+                # CB20 and CB24 are placed alongside the original workers
+                # by partition.parts. Match the local ring base on W1/W2.
+                space.append(cb(grid, [16], 32, BF16))
+                readers = ttnn.RuntimeArgs()
+                plan = coords(self.mesh, [self.plan])[0]
+                for i, c in enumerate(workers):
+                    weights = l.up if i < 8 else l.down
+                    readers[c.x][c.y] = [i % 8, plan, *[w.buffer_address() for w in weights]]
+                high = ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.bfloat4_b, page_size=576)
+                for tile, fmt in [(576, high), (320, bridge().bfp2(2))]:
+                    space.append(ttnn.CBDescriptor(total_size=192 * tile, core_ranges=grid, format_descriptors=[fmt]))
+                w1, w2 = ranges(workers[:8]), ranges(workers[8:])
+                space.extend([cb(w1, [0], 24, BF16), cb(w2, [0], 32, BF16), cb(w2, [17], 3, BF16)])
+                ks[1].defines = [*ks[1].defines, ("NEMO_PROMPT_ACTIVATION", "1")]
+                ks.append(kernel("fourth_weights.cpp", grid, ttnn.ReaderConfigDescriptor(), [], readers))
+                for k in ks:
+                    k.defines = [*k.defines, ("NEMO_FOURTH_START", str(extra))]
             return ks, space
         cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
         if self.precise_stat:
@@ -673,6 +702,25 @@ class Prompt:
                         role(k) == "exchange.cpp" or (self.row_gather == 4 and role(k) == "weights.cpp")
                     ) and k.compile_time_args[0] == 32:
                         k.defines = [*k.defines, ("NEMO_ROW_GATHER", str(self.row_gather))]
+            if self.fourth_start:
+                assert self.rows == 4096 and 0 < self.fourth_start <= 1152 and self.fourth_start % 3 == 0
+                assert l.dual and Pipeline.balance == 0 and Pipeline.fast_dual and Pipeline.phases == 2
+                assert self.stage_shared and self.pipeline_input and self.paired_shared == 2 and self.h == 16
+                assert Pipeline.packed(32) and Pipeline.prompt_activation == 1
+                assert not (
+                    Pipeline.latent_push or Pipeline.assemble_up or self.half_sum or self.subpanels or self.slot_reuse
+                )
+                assert not (
+                    self.row_gather
+                    or self.feed
+                    or self.split_shared
+                    or self.early_shared
+                    or self.reader_store
+                    or self.profile_stalls
+                )
+                for k in ks:
+                    if role(k) in {"exchange.cpp", "weights.cpp"}:
+                        k.defines = [*k.defines, ("NEMO_FOURTH_START", str(self.fourth_start))]
             if self.slot_reuse:
                 assert self.rows == 4096 and not (self.feed or Pipeline.column_reads or Pipeline.pairs)
                 assert self.slot_reuse in (128, 256)

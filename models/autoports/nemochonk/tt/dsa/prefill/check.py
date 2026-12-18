@@ -180,6 +180,7 @@ def run(
     shared_tiles,
     pilot_bins,
     handoff_tail,
+    local_pilot,
     key_masks,
     pipeline_ready,
     multicast_tiles,
@@ -386,6 +387,7 @@ def run(
         shared_tiles=shared_tiles,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
+        local_pilot=local_pilot,
         key_masks=key_masks,
         pipeline_ready=pipeline_ready,
         multicast_tiles=multicast_tiles,
@@ -885,6 +887,7 @@ def check_case(mesh, args, ckpt, path):
                 a.shared_tiles,
                 a.pilot_bins,
                 a.handoff_tail,
+                a.local_pilot,
                 a.key_masks,
                 pipeline_ready,
                 a.multicast_tiles,
@@ -970,6 +973,7 @@ def main():
     parser.add_argument("--shared-tiles", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
+    parser.add_argument("--local-pilot", action="store_true")
     parser.add_argument("--key-masks", action="store_true")
     parser.add_argument("--pipeline-ready", action="store_true")
     compare_modes.add_argument("--compare-ready", action="store_true", help="Compare ready signal barriers")

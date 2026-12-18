@@ -175,6 +175,10 @@ def harness(args, base):
         str(Path("server.json").resolve()),
     ]
     if args.task.startswith("gpqa"):
+        if args.task == "gpqa198":
+            # A preempted stream can wait for free pages and replay tens
+            # of thousands of generated tokens before its next SSE event.
+            opts.extend(["--timeout", "1800"])
         subprocess.run([sys.executable, str(EVAL / "gpqa.py"), args.task, *opts], check=True)
     else:
         # Build the pinned images once before acquiring the serving slot.

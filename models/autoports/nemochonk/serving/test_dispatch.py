@@ -444,6 +444,25 @@ class TestDispatch(unittest.TestCase):
                     evaluate.main()
                 call.assert_called_once()
 
+    def test_gpqa_long_socket_timeout(self):
+        from . import evaluate
+
+        for task in ("gpqa10", "gpqa198"):
+            args = argparse.Namespace(task=task, users=16)
+            with self.subTest(task=task), patch.object(evaluate.subprocess, "run") as run:
+                evaluate.harness(args, "http://localhost:1")
+                run.assert_called_once()
+                cmd = run.call_args.args[0]
+                self.assertEqual(cmd[2], task)
+                self.assertEqual(cmd[cmd.index("--workers") + 1], "16")
+                self.assertNotIn("--max-tokens", cmd)
+                self.assertTrue(run.call_args.kwargs["check"])
+                if task == "gpqa198":
+                    self.assertEqual(cmd.count("--timeout"), 1)
+                    self.assertEqual(cmd[cmd.index("--timeout") + 1], "1800")
+                else:
+                    self.assertNotIn("--timeout", cmd)
+
     def test_eval_task_profiles(self):
         from . import evaluate
 

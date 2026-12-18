@@ -303,3 +303,40 @@ selector. A second run enabled the narrower merge with address
 and undefined-behavior sanitizers. All 800 descriptor comparisons
 had identical allocation and routing. Add `--handoff-tail` to the
 1797617615 command for the device check.
+
+## A local lower bound from the recent sample
+
+At P811008 in 1797617615 the slowest shard spent 7.18 µs per query
+consuming scores including local selection, versus 1.56 µs/query for
+the ideal matrix products. The global pilot must reserve replacements
+from another shard. Before merging, each shard forwards at most its
+own 2048 best keys. This gives the final shard a second pruning rule.
+
+`--local-pilot` reads only the upper halfword of each saved count,
+covering the five sampled ranges in the final shard. Capping each
+count at 2048 retains the crossing bucket for rank 2048. If the fine
+group was not saved, the coarse edge is a lower bound. Round that edge
+down to the first 11-bit radix bucket and keep the entire bucket.
+Every additional rejected key therefore ranks below at least 2048
+sampled keys on that same shard, even when scores tie. No such key
+could have entered the local shortlist for later refinement.
+
+The local bound is enabled only when all five ranges remain disjoint
+from every checkpoint. Their clipped counts then remain independently
+available to later global passes. The second word of the existing
+16-byte packet carries the bound. The other shards ignore it and
+retain the global guard of 96 and margin of 8193. No new storage
+or communication phase is required.
+
+A host model over 1024 queries from eight P811008 captures reduced the
+per-layer maximum accepted by one mover from 19305 to 13927 on average.
+The estimated reduction on the striped loader was 1.04 µs per query,
+or 0.75 µs with individual key masks. A host test checked 65536000
+sample scores over 1600 packed summaries, plus 1554180 disjoint
+schedules. Both checks passed with sanitizers. The original and
+candidate selectors also agreed on all ordered winners in 320
+synthetic rows with 43253760 input scores, including large tie groups.
+These checks precede the device comparison of refined IDs. All 800
+descriptor pairs preserved storage and routes. Estimated host effort
+was 0.14 h and actual time was 0.07 h, plus 0.05 h for replay.
+Add `--local-pilot` to the command from 1797617615.

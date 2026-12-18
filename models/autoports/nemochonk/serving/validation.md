@@ -548,3 +548,82 @@ For sweeps before the context and pool fields, the helper assumes BF16
 KV and uses the prompt length to infer index sharing. Match the actual
 configured table width and cache layout for final measurements.
 Estimated 0.08 agent hours, actual 0.05 through CPU checks.
+
+## Long evaluation settings and sensitivity
+
+Estimated 0.12 agent h, actual 0.08 through the CPU review. Keep max
+reasoning effort, temperature 1, top-p 1 and min-p 0.005 on both tasks.
+Keep the device first-token sampler and ordinary two-prefill, one-decode
+interleaving. The estimates below exclude initialization, preemption
+and SWE verification. They project time only, never score.
+
+### GPQA Diamond
+
+Use 16 workers, context 73728, 589312 KV tokens plus 16 guard pages
+(589824 BF16 slots), no prefix snapshots and 4096-token chunks. Only
+21 of the 198 prompts fit 128 rows. The idle eight-millisecond window
+requires concurrent short prompts and does not delay a solo request.
+Keep it at the existing value. The optional T256 saved 22.26 ms versus
+T512 in 1797617674. This would save about 2.6 s for 118 eligible
+questions. These small savings alone do not justify a default change.
+
+The longest actual prompt is 2831 tokens. The 65536 generation cap thus
+leaves 5361 unused context positions. Streaming socket inactivity in
+the GPQA-198 client launched by `serving.evaluate` is now 1800 s.
+GPQA-10 keeps 120 s. A preempted request may need to wait for other
+streams to release pages, then rebuild its generated suffix using
+one replay per generated token. At 7.5 ms per replay, 16000 tokens
+alone could keep this request silent for 120 s. The longer timeout
+does not change any answer limit. The client manifest records this
+setting. CPU tests inspect both actual client command lines.
+
+In 1797592235, ten requests generated 118873 tokens, up to 37239 per
+request. No preemptions or host sampling were recorded. With seed 0,
+500 resampled queues of 198 **prompt and completion pairs** projected
+a 1.08 h median including both prefill and output generation. The
+earlier 1797563443 produced a 1.32 h median. None and 26 of the
+respective 500 queues exceeded the shared pool.
+
+For a more representative prompt mix, use all 198 selected questions
+in task order and their native max-effort token counts. These total
+47796 tokens, with about 25 s of modeled prefill. Independently draw
+an output length from the corresponding ten-question run for the
+same difficulty, using hard graduate for the one unrated and one
+post-graduate item. Multiply by the scenario factor, round and cap at
+65536. Reuse the same 500 queues from seed 0 for each scenario.
+`serving.project_eval.gpqa` admits work immediately on a completion,
+accounts for all generated tokens including the underfilled tail,
+and uses context-dependent step costs from 1797594523 with the B1
+allowance described in notes.md. A pool excess indicates potential
+preemption. The model does not predict the recovery cost.
+
+| Source | Length factor | Median output, M tokens | Hours median / p90 | Peak tokens p90 | Over pool / 500 |
+|---|---:|---:|---:|---:|---:|
+| 1797592235 | 1 | 2.45 | 1.12 / 1.20 | 327679 | 0 |
+| 1797592235 | 1.25 | 3.06 | 1.42 / 1.52 | 408523 | 0 |
+| 1797592235 | 1.5 | 3.67 | 1.72 / 1.85 | 489220 | 0 |
+| 1797592235 | 2 | 4.70 | 2.21 / 2.37 | 601064 | 79 |
+| 1797563443 | 1 | 2.82 | 1.37 / 1.51 | 547536 | 11 |
+| 1797563443 | 1.25 | 3.27 | 1.58 / 1.73 | 566332 | 25 |
+| 1797563443 | 1.5 | 3.65 | 1.75 / 1.90 | 580110 | 30 |
+| 1797563443 | 2 | 4.41 | 2.10 / 2.26 | 632383 | 166 |
+
+### SWE-bench Verified
+
+Use eight workers, context 131072, KV budget 524288 plus eight guard
+pages, 32 GDP snapshots (216.75 MiB per chip), prompt-only publication,
+2048-token chunks and the 1024-row trace. Keep retirement, generated
+snapshots and cold packing off. The API limit is 16384 generated tokens
+per call, with at most 250 agent steps and 1800 s API timeout. Monitor
+context pressure independently of the per-call cap.
+
+In 1797597639 the two agents made 37 calls with 39169 generated tokens.
+Maximum output was 5949, maximum prompt 56674 and maximum combined
+length 57290. The server reused 1024672 of 1126765 prompt tokens with
+zero preemptions, snapshot skips or host draws. The 32-slot T1024 check
+1797605333 matched all cold IDs and reached eight active users. The
+SWE-short pressure model in notes.md projected B8 at 1.92 h with
+378003 peak active tokens and no excess admissions, versus B12
+at 2.07 h with 578186 peak and 52 excess admissions. Increasing
+prompt lengths by half at B8 produced 50 excess admissions. Check live
+cache hits, preemptions and tool pauses when interpreting longer runs.

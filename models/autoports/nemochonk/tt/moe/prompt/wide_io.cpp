@@ -33,6 +33,9 @@ void wait(uint32_t sem, uint32_t n) {
 #include "feeder.hpp"
 #endif
 
+#ifdef NEMO_FOURTH_START
+#include "fourth_io.hpp"
+#endif
 void kernel_main() {
     events::stamp(0);
     uint32_t first = get_arg_val<uint32_t>(0);
@@ -186,6 +189,9 @@ void kernel_main() {
         notify(shared, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
         cb_pop_front(27, tiles);
     }
+#endif
+#ifdef NEMO_FOURTH_START
+    fourth::exchange(first);
 #endif
     return;
 #endif

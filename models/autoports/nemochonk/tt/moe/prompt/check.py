@@ -310,6 +310,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--fourth-start", type=int, nargs="+", default=[0])
     p.add_argument("--sum-triplets", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.sum_triplets)])
     p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
     p.add_argument("--w1-pieces", type=int, nargs="+", choices=(0, 1, 2, 4), default=[Prompt.w1_pieces])
@@ -367,6 +368,15 @@ def main():
     experiments = controls(a)
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
+    if any(a.fourth_start) and (
+        a.fourth_start[0]
+        or a.rows != [4096]
+        or not a.dual
+        or 2 not in a.phases
+        or a.balance != [0]
+        or a.fast_dual != [1]
+    ):
+        p.error("Use --fourth-start 0 384 with --rows 4096 --dual --fast-dual 1 --phases 2 --balance 0")
     if any(a.shared_ahead) and (a.shared_ahead[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
         p.error("Use --shared-ahead 0 1 2 3 with packed shared projections at 2048 or 4096 rows")
     if a.expert_vc != ["inherit"] and (a.expert_vc[0] != "inherit" or min(a.rows) < 512 or any(a.read_mode)):
@@ -425,6 +435,7 @@ def main():
                     route_rows,
                     sum_ahead,
                     triplets,
+                    fourth_start,
                     w1_pieces,
                     packed_shared,
                     shared_ahead,
@@ -466,6 +477,7 @@ def main():
                     a.route_rows,
                     a.sum_ahead,
                     a.sum_triplets,
+                    a.fourth_start,
                     a.w1_pieces,
                     a.packed_shared,
                     a.shared_ahead,
@@ -535,6 +547,9 @@ def main():
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
                     Prompt.sum_triplets = bool(triplets)
+                    Prompt.fourth_start = fourth_start if phases == 2 else 0
+                    if any(a.fourth_start):
+                        print("fourth start", Prompt.fourth_start, flush=True)
                     print("sum triplets", triplets, flush=True)
                     Prompt.sum_ahead = sum_ahead
                     print("sum ahead", sum_ahead, flush=True)

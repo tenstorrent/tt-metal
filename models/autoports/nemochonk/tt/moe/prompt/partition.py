@@ -109,7 +109,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     planner = other[0]
     plan = ranges([planner])
     workers = ranges(up + down)
-    grid = workers.merge(plan)
+    bonus = full.spares if full and full.fourth_start else []
+    all_workers = workers.merge(ranges(bonus)) if bonus else workers
+    grid = all_workers.merge(plan)
     capacity = min(10 * rows, (10 * rows + (m - 1) * 512) // m)
     size = (capacity + 1) * 32 * ((m + 17) // 16)
     large = full is not None and rows > 2048
@@ -140,7 +142,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     cbs = [
         raw(grid, 20, size),
         raw(plan, 22, 128 * rows + 2048),
-        raw(workers, 24, (16 if Pipeline.assemble_up or subpanels else 8) * 16),
+        raw(all_workers, 24, (16 if Pipeline.assemble_up or subpanels else 8) * 16),
     ]
     if full:
         if not large:
@@ -176,10 +178,10 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         plan,
         ttnn.ReaderConfigDescriptor(),
         [rows, 56 if full else 0, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
-        args(planner, [ids.buffer_address(), *coords(mesh, up + down)]),
+        args(planner, [ids.buffer_address(), *coords(mesh, up + down + bonus)]),
         group_rows=m,
     )
-    kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down)))]
+    kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down) + len(bonus)))]
     kernels = [kplan]
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
