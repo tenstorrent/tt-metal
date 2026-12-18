@@ -28,7 +28,7 @@ TB = {FP: 4096, BF: 2048}
 WY_TILES, SC_TILES = 42, 16  # Sc: S^T_c per item as hi (8 tiles) and lo (8 tiles) parts
 
 # (id, dtype, pages) per phase (kernels/chunk/chunk_cbs.h)
-P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (3, FP, 3), (4, FP, 12), (6, FP, 7), (7, FP, 6), (8, FP, 6),
+P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (3, FP, 3), (4, FP, 12), (5, FP, 4), (6, FP, 7), (7, FP, 6), (8, FP, 6),
           (10, FP, 12), (11, FP, 6), (12, FP, 6), (13, FP, 3), (14, FP, 3), (15, FP, 12), (16, FP, 6), (17, FP, 12),
           (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4), (23, FP, 3), (24, FP, 12), (25, FP, 6),
           (26, FP, 6), (29, FP, 14), (30, BF, 12)]

@@ -21,6 +21,19 @@ void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(cb_k, cb_c, cb_tmp);
     cb_wait_front(cb_c, N_CONST);
+    // -M_k (k = 2 .. 16) for the recursive inverse: its correction term then accumulates onto a copy of Inv_k in DST
+    acq();
+    cp_init(cb_c);
+    for (uint32_t l = 0; l < 4; ++l) {
+        copy_tile(cb_c, C_M1 + 1 + l, l);
+    }
+    for (uint32_t l = 0; l < 4; ++l) {
+        smul(l, F_MINUS1);
+    }
+    commit();
+    packn(cb_negm, 0, 4);
+    rel();
+    cb_wait_front(cb_negm, 4);
     for (uint32_t it = 0; it < items; ++it) {
         {
             DeviceZoneScopedN("c1-norm");
@@ -167,9 +180,9 @@ void kernel_main() {
             for (uint32_t l = 1; l < 5; ++l) {
                 cb_wait_front(cb_inv, 3);
                 acq();
-                emul_init(cb_n, cb_c);
+                emul_init(cb_n, cb_negm);
                 for (uint32_t i = 0; i < 3; ++i) {
-                    mul_tiles(cb_n, cb_c, i, C_M1 + l, i);
+                    mul_tiles(cb_n, cb_negm, i, l - 1, i);  // -N * M_k
                 }
                 commit();  // exact (mask product)
                 packn(cb_ob, 0, 3);
@@ -186,12 +199,13 @@ void kernel_main() {
                 cb_pop_front(cb_ob, 3);
                 cb_wait_front(cb_xb, 3);
                 acq();
+                cp_init(cb_inv);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    copy_tile(cb_inv, i, i);  // Inv_k (tf32: exact)
+                }
                 mm_init(cb_xb, cb_inv);
                 for (uint32_t i = 0; i < 3; ++i) {
-                    matmul_tiles(cb_xb, cb_inv, i, i, i);
-                }
-                for (uint32_t i = 0; i < 3; ++i) {
-                    rsub(cb_inv, i, i);
+                    matmul_tiles(cb_xb, cb_inv, i, i, i);  // += (Inv_k (-N * M_k)) Inv_k
                 }
                 commit(3);
                 packn(cb_inv, 0, 3);

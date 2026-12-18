@@ -36,6 +36,7 @@ constexpr uint32_t cb_sc = 28;    // fp32 8 UnpackToDestFp32: S^T at the chunk s
 constexpr uint32_t cb_gx = 29;    // fp32 UnpackToDestFp32 (reader): exact gate tiles (chunk_dm.h gate_tiles_p1 / _p3)
 constexpr uint32_t cb_z = 3;      // bf16 2 (p3 reader, GDP_FUSE_NORM): z of the item's tokens
 constexpr uint32_t cb_on = 5;     // fp32 2 (p3 reader, GDP_FUSE_NORM): o_norm weight row-broadcast tiles
+constexpr uint32_t cb_negm = 5;   // fp32 4 (p1): -M_k, k = 2 .. 16 (never popped)
 constexpr uint32_t cb_pn = 19;    // fp32 3 (p3, GDP_FUSE_NORM): p = o * silu(z) (2), sum of p^2 over the pair
 constexpr uint32_t cb_kraw = 30;  // bf16 12 (reader scratch): the j-major K (12) or V (6) source tiles
 // phase 2 (scan)
