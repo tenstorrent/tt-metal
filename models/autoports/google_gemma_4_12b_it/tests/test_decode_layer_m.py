@@ -69,6 +69,9 @@ def main():
             dbg_parts = ttnn.from_torch(
                 torch.zeros(TH, 96 * 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=ACT_TILE, device=dev
             )
+            ts_t = ttnn.from_torch(
+                torch.zeros(16, 512, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
+            )
             kern, cbs, sems = eng.build(
                 L,
                 li,
@@ -82,6 +85,7 @@ def main():
                 x_dbg=True,
                 qkv_cols=qkv_cols,
                 dbg_parts=dbg_parts,
+                ts=ts_t,
             )
             pd = ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems)
             t0 = time.time()
@@ -165,6 +169,13 @@ def main():
                 ttnn.generic_op([x_d, dbg], pd)
             ttnn.synchronize_device(dev)
             dt = (time.time() - t0) / args.iters
+            T = ttnn.to_torch(ts_t).to(torch.int64) & 0xFFFFFFFF
+            torch.save(T, f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/ts_l{li}.pt")
+            t0c = T[:, 0].min()
+            rel_ = lambda col: ((T[:, col] - t0c) % (1 << 32)).tolist()
+            print(f"  ts reader (owner 0): {[rel_(c)[0] for c in range(0, 8)]} drain {rel_(15)[0]}")
+            for o_ in (0, 1):
+                print(f"  ts writer owner {o_}: {[rel_(c)[o_] for c in range(31, 31 + 24)]}")
             nbytes = sum(hw[k].numel() for k in ("wq", "wk", "wv", "wo", "wg", "wu", "wd") if k in hw) * 1.0625
             print(
                 f"layer {li}: {dt * 1e6:.0f} us/run (untraced), weights {nbytes / 1e6:.1f} MB -> {nbytes / dt / 1e9:.0f} GB/s",

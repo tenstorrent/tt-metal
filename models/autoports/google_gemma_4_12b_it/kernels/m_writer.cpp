@@ -13,6 +13,16 @@ constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dr
 constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
 constexpr uint32_t QKV_OUT = get_named_compile_time_arg_val("qkv_out");  // 0 none, 1 to attention cores, 2 to DRAM
 constexpr uint32_t X_DBG = get_named_compile_time_arg_val("x_dbg");
+constexpr uint32_t TS = get_named_compile_time_arg_val("ts");
+#define TSMARK(i)                                                                       \
+    do {                                                                                \
+        if constexpr (TS) {                                                             \
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_TS))[(i)] = \
+                *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);    \
+        }                                                                               \
+    } while (0)
+static uint32_t ts_i = 32;
+#define TSNEXT() TSMARK(ts_i++)
 constexpr uint32_t LOG_PAGE = get_named_compile_time_arg_val("log_page");  // logits page bytes (2048: 32x32 tiles)
 
 static uint32_t own;
@@ -47,6 +57,7 @@ static uint32_t dbg_parts_addr = 0, dbg_parts_page = 0,
 static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
     const uint32_t base = get_write_ptr(parts_cb);  // same layout on every M core
     cb_wait_front(CB_PART, 1);
+    TSNEXT();
     if (dbg_parts_addr && own == 1 && dbg_sq_page < 96 + 20) {
         // debug: owner 1's own partial tile and its CB_SQ contents (8 bf16 tiles = 4 fp32-sized pages) at this gather
         const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_parts_addr, .page_size = PTB};
@@ -60,6 +71,7 @@ static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
     all_gather(get_read_ptr(CB_PART), base, PTB, sem_id);
     cb_pop_front(CB_PART, 1);
     wait_sem(sem_id, N_OWNERS);
+    TSNEXT();
     if (dbg_parts_addr && own == 0 && dbg_parts_page < 64) {
         const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_parts_addr, .page_size = PTB};
         for (uint32_t i = 0; i < N_OWNERS; ++i) {
@@ -75,9 +87,11 @@ static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
 // own slice (src_cb, n tiles) -> owner-major buffer dst_base on every owner
 static void gather_slice(uint32_t src_cb, uint32_t n, uint32_t dst_base, uint32_t sem_id) {
     cb_wait_front(src_cb, n);
+    TSNEXT();
     all_gather(get_read_ptr(src_cb), dst_base, n * ATB, sem_id);
     cb_pop_front(src_cb, n);
     wait_sem(sem_id, N_OWNERS);
+    TSNEXT();
 }
 
 void kernel_main() {
@@ -92,6 +106,8 @@ void kernel_main() {
     const uint32_t n_attn = get_arg_val<uint32_t>(a++);
     const uint32_t attn_units = get_arg_val<uint32_t>(a++);
     const uint32_t dbg_addr = get_arg_val<uint32_t>(a++);  // DRAM tensor for debug outputs (qkv / x / logits)
+    const uint32_t ts_addr = get_arg_val<uint32_t>(a++);   // DRAM uint32 [16, 512] timestamps (ts mode)
+    TSMARK(31);
     const uint32_t n_out = get_arg_val<uint32_t>(a++);     // number of qkv (or logit) tiles
     const uint32_t tbl = a;                                // n_out entries: (noc_xy, l1 addr) or DRAM page
     if constexpr (X_DBG) {
@@ -141,6 +157,7 @@ void kernel_main() {
         }
     }
 
+    TSNEXT();  // QKV sent
     if constexpr (!ATTN_FROM_DRAM) {
         wait_sem(SEM_ATTN, attn_units);
         cb_reserve_back(CB_ATTN, n_attn);
@@ -179,6 +196,12 @@ void kernel_main() {
             const uint32_t pg = bank + 8 * (half * ACT_SL + i);
             noc_async_write(act_base + (own * ACT_SL + i) * ATB, get_noc_addr(xb + 384 + pg, gen), ATB);
         }
+        noc_async_write_barrier();
+    }
+    if constexpr (TS) {
+        TSNEXT();
+        const InterleavedAddrGen<true> gen = {.bank_base_address = ts_addr, .page_size = 2048};
+        noc_async_write(get_write_ptr(CB_TS), get_noc_addr(own, gen), 2048);
         noc_async_write_barrier();
     }
 }

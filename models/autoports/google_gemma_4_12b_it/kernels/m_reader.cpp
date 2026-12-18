@@ -15,6 +15,14 @@ constexpr uint32_t EMB_PAGE = 3840 * 2;  // row-major embedding row (bf16, sqrt(
 constexpr uint32_t ATTN_FROM_DRAM = get_named_compile_time_arg_val("attn_from_dram");
 constexpr uint32_t LMHEAD = get_named_compile_time_arg_val("lmhead");
 constexpr uint32_t MAX_IF = 4;  // groups in flight
+constexpr uint32_t TS = get_named_compile_time_arg_val("ts");
+#define TSMARK(i)                                                                       \
+    do {                                                                                \
+        if constexpr (TS) {                                                             \
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_TS))[(i)] = \
+                *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);    \
+        }                                                                               \
+    } while (0)
 
 struct Ring {
     uint32_t pos = 0;      // ring position (tiles) of the next group's first tile
@@ -184,6 +192,7 @@ void kernel_main() {
         }
     }
 
+    TSMARK(0);
     Ring ring;
     ring.base = get_write_ptr(CB_W);
     for (uint32_t i = 0; i < n_seg; ++i) {
@@ -202,6 +211,8 @@ void kernel_main() {
             }
         }
         stream_segment(ring, segs[i], bank);
+        TSMARK(1 + i);
     }
     ring.drain();
+    TSMARK(15);
 }

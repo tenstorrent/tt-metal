@@ -28,7 +28,7 @@ WTILE_BYTES = {ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.bfloat16: 2048}
 # CB ids (kernels/m_common.hpp)
 CB_IN, CB_W, CB_ATTN, CB_ACT, CB_QKV, CB_SL, CB_X, CB_H, CB_SQ, CB_PART = range(10)
 CB_PA, CB_PB = 10, 11
-CB_S, CB_ONES, CB_WV, CB_XS, CB_ACTS, CB_LOG, CB_XIN = range(15, 22)
+CB_S, CB_ONES, CB_WV, CB_XS, CB_ACTS, CB_LOG, CB_XIN, CB_TS = range(15, 23)
 SEM_IDS_M = list(range(10))
 
 
@@ -164,6 +164,7 @@ class DecodeLayerM:
         qkv_cols=0,
         dbg_parts=None,
         tokens=None,
+        ts=None,
         fidelity=ttnn.MathFidelity.HiFi2,
     ):
         """Returns (kernels, cbs, semaphores) for the M cores of one layer."""
@@ -180,6 +181,7 @@ class DecodeLayerM:
             ("qkv_out", qkv_out),
             ("x_dbg", int(x_dbg)),
             ("log_page", 2048),
+            ("ts", int(ts is not None)),
         ]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         scalar = f32_bits(L["scalar"])
@@ -219,6 +221,7 @@ class DecodeLayerM:
                     n_attn,
                     attn_units,
                     dbg.buffer_address() if dbg is not None else 0,
+                    ts.buffer_address() if ts is not None else 0,
                     n_out,
                 ]
                 + tbl
@@ -237,6 +240,7 @@ class DecodeLayerM:
             ("qkv_out", 0),
             ("x_dbg", 0),
             ("log_page", 2048 if logits.tile.tile_shape[0] == 32 else ATB),
+            ("ts", 0),
         ]
         rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         nt = lm_head.shape[-1] // 32
@@ -248,7 +252,7 @@ class DecodeLayerM:
             cp[c.x][c.y] = [8, 0, 0, 1] + s
             pages = [bank + 8 * (half * per + j) for j in range(per)]
             wr[c.x][c.y] = (
-                [o] + self.xy + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), per] + pages
+                [o] + self.xy + [self.bufs.xn.buffer_address(), 0, 0, 0, 0, logits.buffer_address(), 0, per] + pages
             )
         return self._program(named, rd, wr, cp, 0, lm_head.dtype, fidelity, lmhead=True)
 
@@ -292,6 +296,7 @@ class DecodeLayerM:
         cbs = [
             cbd(CB_IN, crs, N_OWNERS * NSL, tensor=b.xn),
             cbd(CB_W, crs, self.ring_tiles, dtype=wdt, tile=T32),
+            cbd(CB_TS, crs, 1, tile=T32, page=2048),
         ]
         if lmhead:
             cbs.append(cbd(CB_LOG, crs, 8))

@@ -26,6 +26,7 @@ constexpr uint32_t CB_WV = 17;    // post_attn (NSL tiles) then post_ff (NSL til
 constexpr uint32_t CB_XS = 18;    // own xn/hn slice (bf16) -> gathered into CB_IN
 constexpr uint32_t CB_ACTS = 19;  // own act tiles -> gathered into CB_ACT
 constexpr uint32_t CB_LOG = 20;   // LM head output tiles
+constexpr uint32_t CB_TS = 22;    // timestamps (debug): words 0..31 reader, 32..127 writer
 constexpr uint32_t CB_XIN = 21;   // residual input view of CB_X's memory (producer: reader; CB_X producer: compute)
 
 constexpr uint32_t N_OWNERS = 16;
