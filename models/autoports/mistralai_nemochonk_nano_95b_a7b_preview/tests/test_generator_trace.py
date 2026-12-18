@@ -34,6 +34,7 @@ def main():
             out, st = g.generate(ids, 16, page_table_row=pt, slot=0)
             print(f"RES gen{i} len {len(ids)}: {tk.decode(out)!r} ttft {st['ttft_s']:.3f}s decode "
                   f"{st['decode_ms_per_step']:.2f} ms/step (wall {time.time() - t:.1f}s)", flush=True)
+        print("RES stats", dict(g.stats), flush=True)
         print("RES generator trace order PASS", flush=True)
     finally:
         close_mesh(mesh)
