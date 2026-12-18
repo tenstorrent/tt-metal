@@ -128,3 +128,58 @@ def prefeed_ref(ctrl, pack, params, n, U_src, block=5):
         for j in range(1, min(m, n - 1) + 1):
             out[u * n + j, 0] = pack[0, (j - 1) * U_src + src]
     return out
+
+
+def prefeed_ok(ctrl, pack, params, U_dst, n, U_src, block=5):
+    """True where ``prefeed_copy`` takes the operands: 4-byte ROW_MAJOR interleaved tensors, ctrl / params one row per page with
+    ctrl >= U_dst * n rows, the pack one page holding >= block * U_src elements."""
+    import ttnn
+
+    def rm(t):
+        return (
+            t is not None
+            and t.layout == ttnn.ROW_MAJOR_LAYOUT
+            and not t.memory_config().is_sharded()
+            and t.dtype in (ttnn.int32, ttnn.uint32)
+            and int(t.buffer_page_size()) % 4 == 0
+        )
+
+    return (
+        rm(ctrl)
+        and rm(pack)
+        and rm(params)
+        and int(ctrl.shape[0]) >= U_dst * n
+        and int(ctrl.buffer_page_size()) == 4 * int(ctrl.shape[-1])
+        and int(params.shape[0]) >= U_dst
+        and int(params.buffer_page_size()) == 4 * int(params.shape[-1])
+        and int(pack.buffer_page_size()) // 4 >= block * U_src
+    )
+
+
+def prefeed_copy(ctrl, pack, params, U_dst, n, U_src):
+    """DSV41_HOSTLOOP_PREFEED's device program (draft_kernels/prefeed.cpp), every device of the mesh on its own shards: the drafts of
+    ``pack`` into column 0 of ``ctrl`` as ``params`` says (prefeed_ref). In place, nothing allocated; enqueue behind the drafter on CQ 0.
+    """
+    import ttnn
+    from models.demos.blackhole.deepseek_v41_flash.tt import draft_fused as DF
+
+    slot = lambda t: -(-int(t.buffer_aligned_page_size()) // 64) * 64  # noqa: E731
+    cslot, pslot, kslot = slot(ctrl), slot(params), slot(pack)
+    core_set = DF._crs([(0, 0)])
+    ct = [0, int(U_dst), int(n), int(U_src), cslot, pslot, kslot]
+    io = [ctrl, pack, params]
+    for t in io:
+        ct += DF._acc(t)
+    kern = DF._kernel(
+        f"{DF.KDIR}/prefeed.cpp",
+        core_set,
+        ct,
+        ttnn.RuntimeArgs(),
+        ttnn.ReaderConfigDescriptor(),
+        [t.buffer_address() for t in io],
+    )
+    cbs = [DF._cb(core_set, 0, 1, kslot + U_dst * pslot + U_dst * n * cslot, ttnn.uint32)]
+    prog = ttnn.ProgramDescriptor(kernels=[kern], semaphores=[], cbs=cbs)
+    prog.custom_program_hash = DF._hash(0xD17, tuple(ct))
+    ttnn.generic_op(io, prog)
+    return ctrl
