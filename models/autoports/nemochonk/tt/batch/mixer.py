@@ -100,7 +100,7 @@ def bind_mixer(layer, b, site, res, out, batch):
                 early[owner] = (col, ready[h::6])
             for kernel in fragment:
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1"), ("NEMO_PIPELINED", "1")]
-    rows = min(batch, 8)
+    rows = 16 if striped and batch == 16 and getattr(stage, "tile16", False) else min(batch, 8)
     groups = batch // rows
     up = layer.cols
     down = 12 // layer.readers

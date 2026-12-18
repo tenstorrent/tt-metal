@@ -331,7 +331,16 @@ void kernel_main() {
             constexpr uint32_t peers = MOE_ASSEMBLE_UP && k == 24 ? 17 : 4;
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t c = (j + bank) % 8;
-                noc_semaphore_wait_min(count(c), g + 1);
+                // Standalone probe. Once the first two W2 inputs have
+                // been consumed, W1 slot reuse is safe. W2 can only
+                // release the first lead+2 groups before that point.
+#if NEMO_TIMING_MASK & 2048
+                static_assert((NEMO_TIMING_MASK & 2) && !MOE_ASSEMBLE_UP && !MOE_PAIRS);
+                if (g < (k == 24 ? lead + 2 : 2))
+#endif
+                {
+                    noc_semaphore_wait_min(count(c), g + 1);
+                }
                 if (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2) {
                     noc_async_read(
                         remote(get_arg_val<uint32_t>(peers + c), base), dst + c * cols * bytes, cols * bytes);

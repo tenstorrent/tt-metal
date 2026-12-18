@@ -70,11 +70,16 @@ def main():
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--groups", type=int, nargs="+", default=[16, 32])
     parser.add_argument(
-        "--partition", action="store_true", help="Three-way pipelines. Additional mask 256 suppresses W1 activation"
+        "--partition",
+        action="store_true",
+        help="Three-way pipelines. Mask 256 omits W1 activation. Combine 2048 with 2 to decouple after warmup.",
     )
     parser.add_argument("--pairs", type=int, choices=range(7), default=0)
     parser.add_argument("--masks", type=int, nargs="+", default=[0, 1, 2, 3, 4, 7])
     args = parser.parse_args()
+    if any(mask & 2048 for mask in args.masks):
+        assert args.partition and not args.pairs
+        assert all(mask & 2 for mask in args.masks if mask & 2048)
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)

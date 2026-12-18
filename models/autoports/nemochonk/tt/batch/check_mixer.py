@@ -19,7 +19,9 @@ from .mixer import bind_mixer
 from .wide import Boundary
 
 
-def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control, profile, local_input):
+def run(
+    b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control, profile, local_input, tile16=False
+):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
     layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
@@ -76,6 +78,7 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
                 layer.stage.batch_waves = False
                 layer.stage.batch_overlap = False
                 layer.stage.local_input = False
+                layer.stage.tile16 = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -90,6 +93,7 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
             layer.stage.batch_waves = True
             layer.stage.batch_overlap = overlap
             layer.stage.local_input = local_input
+            layer.stage.tile16 = tile16
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -141,6 +145,7 @@ def main():
     p.add_argument("--head-waves", action="store_true")
     p.add_argument("--local-input", action="store_true")
     p.add_argument("--overlap", action="store_true")
+    p.add_argument("--tile16", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
@@ -148,7 +153,7 @@ def main():
         a.striped = a.flush_cols = True
     if a.head_waves:
         a.striped = True
-    if a.overlap or a.local_input:
+    if a.overlap or a.local_input or a.tile16:
         a.striped = a.flush_cols = True
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -172,6 +177,7 @@ def main():
                     a.control,
                     a.profile,
                     a.local_input,
+                    a.tile16,
                 )
     finally:
         ttnn.close_mesh_device(mesh)
