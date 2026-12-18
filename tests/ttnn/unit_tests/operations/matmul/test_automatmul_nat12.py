@@ -88,6 +88,23 @@ def weight(device, K, N, pos, wdt=ttnn.bfloat8_b):
     return _W[key]
 
 
+PAR_MARGIN = 1e-3  # NAT13: ours vs torch may trail tt-metal's own result vs torch by at most this
+
+
+def CKC(device):
+    return ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2,
+                                                  fp32_dest_acc_en=True, packer_l1_acc=True, math_approx_mode=False)
+
+
+def raw_weight(device, K, N, pos):
+    """the same weight values as weight() as a plain ttnn bf8 tensor, for tt-metal's own ttnn.linear (NAT13)"""
+    key = (id(device), K, N, pos, "raw")
+    if key not in _W:
+        w_t, _ = weight(device, K, N, pos)
+        _W[key] = (w_t, ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device))
+    return _W[key][1]
+
+
 def act_of(name):
     if name in TRAIL:
         return name, TRAIL[name][0], TRAIL[name][1]
@@ -137,8 +154,26 @@ def run(device, name, plan_case, odt="bf16", mc=ttnn.DRAM_MEMORY_CONFIG, bias=Fa
         pytest.skip("no torch golden and ttnn's unary takes 32x32 tiles only")
     if golden is not None:
         pre = a_t.float() @ w_t.float() + (b_t.float() if b_t is not None else 0.0)
-        p_t = pcc(got, golden(pre))
-        assert p_t >= PCC_TORCH[odt], f"{name} {plan_case} {odt}: PCC vs torch {p_t:.5f} ({info.get('mode')})"
+        g = golden(pre)
+        p_t = pcc(got, g)
+        # NAT13 parity bar (coordinator 2026-12-18): tt-metal's own result on the same inputs (ttnn.linear on the raw
+        # bf8 weight, the same compute config and output dtype, then its trailing ttnn.unary_chain, as ttnn.linear runs
+        # the op) against torch; ours no worse than it by more than PAR_MARGIN, and the absolute floor only where tt
+        # meets it. (ttnn's unary takes 32x32 tiles: tiny-tile cases keep the floor alone.)
+        p_ref = None
+        if th == 32:
+            tt_y = ttnn.linear(a, raw_weight(device, K, N, pos), bias=kw.get("bias"), dtype=DT[odt],
+                               compute_kernel_config=CKC(device))
+            u = act if not isinstance(act, str) else ttnn.UnaryWithParam(getattr(U, amm.TRAIL_STRINGS[act][0]),
+                                                                          *amm.TRAIL_STRINGS[act][1])
+            tt_z = ttnn.unary_chain(tt_y, [u])
+            p_ref = pcc(ttnn.to_torch(tt_z).float().reshape(1, 1, M, N), g)
+            ttnn.deallocate(tt_y)
+            ttnn.deallocate(tt_z)
+            print(f"PAR {name} {plan_case} {odt} bias={int(b_t is not None)} ours {p_t:.6f} tt {p_ref:.6f}")
+            assert p_t >= p_ref - PAR_MARGIN, f"{name} {plan_case} {odt}: PCC vs torch {p_t:.5f} < tt-metal's {p_ref:.5f}"
+        floor = PCC_TORCH[odt] if p_ref is None else min(PCC_TORCH[odt], p_ref - PAR_MARGIN)
+        assert p_t >= floor, f"{name} {plan_case} {odt}: PCC vs torch {p_t:.5f} ({info.get('mode')})"
     for t in (y, y0, a):
         if t is not None:
             ttnn.deallocate(t)
