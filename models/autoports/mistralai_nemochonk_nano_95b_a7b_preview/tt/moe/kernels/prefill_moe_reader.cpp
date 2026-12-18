@@ -245,53 +245,83 @@ void kernel_main() {
     auto* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
     auto* full = scr + 2 * CAPR * LB;
     uint32_t last_e = 0xFFFFFFFF, n = 0;
+    // list gather of expert e as a state machine (st 1: counts issued, 2: a bucket batch issued, 3: done), so the next
+    // item's gather can ride on the barriers of the current item's W2 reads; each step assumes the reads it issued
+    // before have completed (a barrier in between)
+    uint32_t g_e = 0xFFFFFFFF, g_st = 0, g_k = 0, g_rc = 0, g_at = 0, g_n = 0, g_nb = 0;
+    uint32_t g_cs[LB];
+    auto g_issue_batch = [&]() {
+        g_nb = 0;
+        for (; g_rc < n_rc && g_nb < LB; ++g_rc) {
+            const uint32_t c = cnt[g_rc * 16 + g_k];
+            if (c) {
+                noc_async_read(blist.get_noc_addr(g_rc * E + g_e), cnt_l1 + n_rc * 64 + g_nb * CAPR * 8, c * 8);
+                g_cs[g_nb++] = c;
+            }
+        }
+        g_st = 2;
+    };
+    auto g_start = [&](uint32_t e) {
+        g_e = e;
+        const uint32_t ge = ((e + 1) * G + E - 1) / E - 1;
+        g_k = e - ge * E / G;
+        for (uint32_t rc = 0; rc < n_rc; ++rc) {
+            noc_async_read(bcnt.get_noc_addr(rc, ge * 64), cnt_l1 + rc * 64, 64);
+        }
+        g_st = 1;
+    };
+    auto g_step = [&]() {
+        if (g_st == 1) {
+            uint32_t tot = 0;
+            for (uint32_t rc = 0; rc < n_rc; ++rc) {
+                tot += cnt[rc * 16 + g_k];
+            }
+            g_n = tot < LIST_CAP ? tot : LIST_CAP;  // host sizes LIST_CAP >= T
+            g_rc = 0;
+            g_at = 0;
+            if (g_n == 0) {
+                g_st = 3;
+            } else {
+                g_issue_batch();
+            }
+        } else if (g_st == 2) {
+            for (uint32_t b = 0; b < g_nb; ++b) {
+                auto* src = scr + b * 2 * CAPR;
+                for (uint32_t i = 0; i < 2 * g_cs[b]; ++i) {
+                    full[2 * g_at + i] = src[i];
+                }
+                g_at += g_cs[b];
+            }
+            if (g_rc < n_rc && g_at < g_n) {
+                g_issue_batch();
+            } else {
+                g_st = 3;
+            }
+        }
+    };
     for (uint32_t q = 0; q < ne; ++q) {
 #if PF_PLAN
         const uint32_t e = myplan[1 + 2 * q] & 0xFFFF;
         const uint32_t i_r0 = myplan[1 + 2 * q] >> 16;
         const uint32_t i_rows = myplan[2 + 2 * q];
+        const uint32_t next_e = q + 1 < ne ? (myplan[3 + 2 * q] & 0xFFFF) : 0xFFFFFFFF;
 #else
         const uint32_t e = mine[q];
+        const uint32_t next_e = 0xFFFFFFFF;
 #endif
         t0 = wall();
         if (e != last_e) {
         last_e = e;
-        // e's count in every router range: the 64 B block of its group (16 count words), k = slot in the group
-        const uint32_t ge = ((e + 1) * G + E - 1) / E - 1;
-        const uint32_t k = e - ge * E / G;
-        for (uint32_t rc = 0; rc < n_rc; ++rc) {
-            noc_async_read(bcnt.get_noc_addr(rc, ge * 64), cnt_l1 + rc * 64, 64);
+        if (g_e != e) {
+            g_start(e);
         }
-        noc_async_read_barrier();
-        uint32_t tot = 0;
-        for (uint32_t rc = 0; rc < n_rc; ++rc) {
-            tot += cnt[rc * 16 + k];
+        while (g_st != 3) {
+            noc_async_read_barrier();
+            g_step();
         }
-        n = tot < LIST_CAP ? tot : LIST_CAP;  // host sizes LIST_CAP >= T
+        n = g_n;
         if (n == 0) {
             continue;
-        }
-        // bucket segments in batches of LB reads (one barrier per batch), each into its own aligned landing slot
-        uint32_t at = 0;
-        uint32_t rc = 0;
-        while (rc < n_rc && at < n) {
-            uint32_t cs[LB];
-            uint32_t nb = 0;
-            for (; rc < n_rc && nb < LB; ++rc) {
-                const uint32_t c = cnt[rc * 16 + k];
-                if (c) {
-                    noc_async_read(blist.get_noc_addr(rc * E + e), cnt_l1 + n_rc * 64 + nb * CAPR * 8, c * 8);
-                    cs[nb++] = c;
-                }
-            }
-            noc_async_read_barrier();
-            for (uint32_t b = 0; b < nb; ++b) {
-                auto* src = scr + b * 2 * CAPR;
-                for (uint32_t i = 0; i < 2 * cs[b]; ++i) {
-                    full[2 * at + i] = src[i];
-                }
-                at += cs[b];
-            }
         }
         tk[10] += 1;
         }  // list gathered
@@ -382,6 +412,14 @@ void kernel_main() {
                 for (uint32_t h = 0; h < 32; ++h, d += 4 * tb) {
                     noc_async_read(get_noc_addr_from_bank_id<true>(
                                        h >> 2, ebase + (h & 3) * unit_bytes + (24 + 4 * nb) * tb), d, 4 * tb);
+                }
+                if (r0 + MT_MAX * 32 >= c_hi && next_e != 0xFFFFFFFF && next_e != e) {
+                    // the current item's list is consumed (list page, x rows, weights tiles): prefetch the next one
+                    if (nb == 0) {
+                        g_start(next_e);
+                    } else {
+                        g_step();
+                    }
                 }
                 noc_async_read_barrier();
                 cb_push_back(cb_w2, 128);
