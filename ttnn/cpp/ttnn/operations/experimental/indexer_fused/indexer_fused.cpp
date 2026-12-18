@@ -275,12 +275,16 @@ Resolved resolve(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
-    const tt::tt_metal::GlobalSemaphore& ready_semaphore) {
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
+    const std::optional<Tensor>& projected_q) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
             fmt::format("indexer_fused: tp_axis must be 1 - sp_axis, got sp_axis={}, tp_axis={}", sp_axis, tp_axis));
     }
-    if (rope_tensors.has_value() != rotation.has_value()) {
+    if (projected_q && !rotation) {
+        value_error("indexer_fused: projected_q requires a key rotation");
+    }
+    if (!projected_q && rope_tensors.has_value() != rotation.has_value()) {
         value_error("indexer_fused: rope_tensors and rotation must be given together");
     }
     const bool rope = rope_tensors.has_value();
@@ -343,7 +347,8 @@ Resolved resolve(
     }
     const uint32_t Q = wqb_shape[-2];
     const uint32_t HD = wqb_shape[-1];
-    if (Q % tt::constants::TILE_WIDTH != 0 || HD % (tt::constants::TILE_WIDTH * planner::kHeadDim) != 0) {
+    if ((!projected_q && Q % tt::constants::TILE_WIDTH != 0) ||
+        HD % (tt::constants::TILE_WIDTH * planner::kHeadDim) != 0) {
         value_error(
             fmt::format("indexer_fused: wq_b must be (Q, H*128) with H % 32 == 0, got {}", shape_list(wqb_shape)));
     }
@@ -381,6 +386,17 @@ Resolved resolve(
         {"wk", &wk, {Hs, D}},
         {"weights_proj", &weights_proj, {Hs, H}},
     };
+    if (projected_q) {
+        if (Q != 2 || wq_b.dtype() != DataType::BFLOAT16 || projected_q->dtype() != DataType::BFLOAT16 ||
+            !dram_interleaved(*projected_q)) {
+            value_error(
+                "indexer_fused: projected_q requires BF16 DRAM interleaved queries and BF16 SSMax factors with Q=2");
+        }
+        if (wk.dtype() != DataType::BFLOAT8_B && wk.dtype() != DataType::BFLOAT16) {
+            value_error("indexer_fused: wk must be bfloat8_b or bfloat16");
+        }
+        expect.push_back({"projected_q", &*projected_q, {1, 1, S / G, HD}});
+    }
     Resolved r;
     if (rope) {
         for (const char* key : kRopeKeys) {
@@ -395,6 +411,8 @@ Resolved resolve(
         expect.push_back({"cos_matrix", &*r.cos, {planner::kRopeDim}, 1});
         expect.push_back({"sin_matrix", &*r.sin, {planner::kRopeDim}, 1});
         expect.push_back({"trans_matrix", &*r.trans, {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH}});
+    }
+    if (rotation) {
         expect.push_back({"rotation", &*rotation, {D, D}});
         for (size_t i = 3; i < expect.size(); ++i) {
             const Tensor& t = *expect[i].tensor;
@@ -413,7 +431,7 @@ Resolved resolve(
                 shape_list(e.tensor->logical_shape())));
         }
     }
-    if (wk.dtype() != wq_b.dtype()) {
+    if (!projected_q && wk.dtype() != wq_b.dtype()) {
         value_error("indexer_fused: wk and wq_b must share weight_dtype");
     }
     for (const auto& [name, t] :
@@ -507,6 +525,7 @@ Resolved resolve(
         .tp_axis = static_cast<uint32_t>(tp_axis),
         .epsilon = epsilon,
         .rope = rope,
+        .ssmax = projected_q.has_value(),
         .ring = ring,
         .num_links = static_cast<uint32_t>(links),
         .math_fidelity = math_fidelity,
@@ -556,7 +575,8 @@ std::tuple<Tensor, Tensor> indexer_fused(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
-    std::optional<int32_t> row_blocks) {
+    std::optional<int32_t> row_blocks,
+    const std::optional<Tensor>& projected_q) {
     const Resolved r = resolve(
         hidden_states,
         qr,
@@ -579,7 +599,8 @@ std::tuple<Tensor, Tensor> indexer_fused(
         num_links,
         compute_kernel_config,
         row_blocks,
-        ready_semaphore);
+        ready_semaphore,
+        projected_q);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
     if (output_tensors.has_value()) {
@@ -624,6 +645,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .sin_matrix = r.sin,
         .trans_matrix = r.trans,
         .rotation = rotation,
+        .projected_q = projected_q,
         .q_output = q_output,
         .weights_output = weights_output,
     };
