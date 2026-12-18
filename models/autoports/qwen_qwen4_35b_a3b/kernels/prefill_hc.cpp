@@ -52,7 +52,8 @@ void kernel_main() {
             read_pages(a_inj, cb_d, 0, r * DW, 8, 1);
             noc_async_read_barrier();
             cb_push_back(cb_d, 8);
-            for (uint32_t jj = 0; jj < JG; jj++) {
+            for (uint32_t ji = 0; ji < JG; ji++) {
+                const uint32_t jj = (ji + r) % JG;  // spread the cores over the DRAM banks
                 cb_reserve_back(cb_y, 4);
                 read_pages(a_y, cb_y, 0, r * 4 * NT + jg * JG + jj, 4, NT);
                 noc_async_read_barrier();
@@ -102,7 +103,8 @@ void kernel_main() {
     if constexpr (MODE == 1) {
         const uint32_t jg = u0, rt0 = u1, rt1 = get_arg_val<uint32_t>(2);
         for (uint32_t r = rt0; r < rt1; r++) {
-            for (uint32_t jj = 0; jj < JG; jj++) {
+            for (uint32_t ji = 0; ji < JG; ji++) {
+                const uint32_t jj = (ji + r) % JG;  // spread the cores over the DRAM banks
                 cb_wait_front(cb_o, 1);
                 write_pages(a_xn, cb_o, 0, r * NT + jg * JG + jj, 1, 1);
                 noc_async_write_barrier();
@@ -159,7 +161,8 @@ void kernel_main() {
             cb_push_back(cb_gin, 8);
             cb_pop_front(cb_d, 8);
             cb_wait_front(cb_gin, 8);
-            for (uint32_t jj = 0; jj < JG; jj++) {
+            for (uint32_t ji = 0; ji < JG; ji++) {
+                const uint32_t jj = (ji + r) % JG;  // spread the cores over the DRAM banks
                 cb_wait_front(cb_y, 4);
                 cb_reserve_back(cb_o, 1);
                 tile_regs_acquire();

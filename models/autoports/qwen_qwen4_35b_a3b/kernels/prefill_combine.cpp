@@ -45,7 +45,8 @@ void kernel_main() {
             cb_push_back(cb_w, K);
             prev = rt;
         }
-        for (uint32_t c = c0; c < c0 + CG; c++) {
+        for (uint32_t ci = 0; ci < CG; ci++) {
+            const uint32_t c = c0 + (ci + rt) % CG;  // spread the cores over the DRAM banks
             cb_reserve_back(cb_g, K);
             read_pages(a_g, cb_g, 0, rt * NT + c, K, RT * NT);
             cb_reserve_back(cb_sh, 1);
@@ -59,7 +60,8 @@ void kernel_main() {
     const uint32_t a_o = get_common_arg_val<uint32_t>(0);
     for (uint32_t u = u0; u < u1; u++) {
         const uint32_t rt = u / NG, c0 = (u % NG) * CG;
-        for (uint32_t c = c0; c < c0 + CG; c++) {
+        for (uint32_t ci = 0; ci < CG; ci++) {
+            const uint32_t c = c0 + (ci + rt) % CG;  // spread the cores over the DRAM banks
             cb_wait_front(cb_o, 1);
             write_pages(a_o, cb_o, 0, rt * NT + c, 1, 1);
             noc_async_write_barrier();

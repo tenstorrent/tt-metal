@@ -10,6 +10,9 @@
 //   gate/up: x block (mt x 64 tiles) resident; for n < 8: DST (full sync, 8 fp32 tiles) rows m of gate col n in
 //            slot m and up col n+8 in slot 4+m, accumulated over K = 64 tiles; act = silu(g) * u -> bf16 L1.
 //   down:    act (mt x 8) resident; for ng < 32: 2 output columns x mt rows accumulated over K = 8 tiles.
+// Bank rotation: expert e's gate/up tiles of column n all sit in DRAM bank n % 8 (and its down tiles of column pair
+//   ng in banks 2ng, 2ng+1), so every core walking n (ng) in the same order hit one bank at a time; each item starts
+//   at n = e % 8 (ng = e % 32) instead.
 // GATHER=1: instead of xs, the token rows are read in place from x_rm [Tp, 2048] bf16 ROW_MAJOR by gidx
 //   ([R/32, 32] uint32, token of each row) and tilized on TRISC (no gathered copy of the rows in DRAM).
 #include "common.hpp"
@@ -74,7 +77,8 @@ void kernel_main() {
             cb_push_back(cb_x, 4 * KT);
         }
         const uint32_t wbase = e * KT * 2 * NI;
-        for (uint32_t n = 0; n < NI; n++) {
+        for (uint32_t ni = 0; ni < NI; ni++) {
+            const uint32_t n = (ni + e) % NI;  // bank rotation (see header)
             for (uint32_t kc = 0; kc < KT / KC; kc++) {
                 cb_reserve_back(cb_w, 2 * KC);
                 uint32_t a = get_write_ptr(cb_w);
@@ -91,7 +95,8 @@ void kernel_main() {
             }
         }
         const uint32_t dbase = e * NI * KT;
-        for (uint32_t ng = 0; ng < NG; ng++) {
+        for (uint32_t gi_ = 0; gi_ < NG; gi_++) {
+            const uint32_t ng = (gi_ + e) % NG;
             cb_reserve_back(cb_wd, 2 * NI);
             uint32_t a = get_write_ptr(cb_wd);
             for (uint32_t k = 0; k < NI; k++) {
@@ -111,8 +116,10 @@ void kernel_main() {
     const InterleavedAddrGenFast<true> go{
         .bank_base_address = a_out, .page_size = to, .data_format = get_dataformat(cb_out)};
     for (uint32_t it = 0; it < n_items; it++) {
-        const uint32_t rt0 = get_arg_val<uint32_t>(1 + 3 * it), mt = get_arg_val<uint32_t>(3 + 3 * it);
-        for (uint32_t ng = 0; ng < NG; ng++) {
+        const uint32_t rt0 = get_arg_val<uint32_t>(1 + 3 * it), e = get_arg_val<uint32_t>(2 + 3 * it),
+                       mt = get_arg_val<uint32_t>(3 + 3 * it);
+        for (uint32_t gi_ = 0; gi_ < NG; gi_++) {
+            const uint32_t ng = (gi_ + e) % NG;
             cb_wait_front(cb_out, 8);
             const uint32_t l1 = get_read_ptr(cb_out);
             for (uint32_t m = 0; m < mt; m++) {
@@ -126,7 +133,7 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_TRISC)
     compute_kernel_hw_startup(cb_x, cb_w, cb_act);
     for (uint32_t it = 0; it < n_items; it++) {
-        const uint32_t mt = get_arg_val<uint32_t>(3 + 3 * it);
+        const uint32_t mt = get_arg_val<uint32_t>(3 + 3 * it), e = get_arg_val<uint32_t>(2 + 3 * it);
         if constexpr (GATHER) {
             for (uint32_t m = 0; m < 4; m++) {
                 cb_reserve_back(cb_x, KT);
@@ -145,7 +152,8 @@ void kernel_main() {
         }
         cb_wait_front(cb_x, 4 * KT);
         cb_reserve_back(cb_act, 4 * NI);
-        for (uint32_t n = 0; n < NI; n++) {
+        for (uint32_t ni = 0; ni < NI; ni++) {
+            const uint32_t n = (ni + e) % NI;
             tile_regs_acquire();
             cfg_mm(cb_x, cb_w, cb_act);
             matmul_init(cb_x, cb_w);
