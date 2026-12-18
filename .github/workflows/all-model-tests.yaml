@@ -435,6 +435,10 @@ jobs:
       # Harbor-prefixed and the producer runs GitHub-hosted with no Harbor access.
       base-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
       dockerfile: dockerfile/Dockerfile.prebuilt-tests-env
+      # Throwaway per-run image: the source tree and build output baked for this run's
+      # test jobs, with no SBOM and never released. Skips the Trivy gate; a failed build
+      # leaves the ref empty and the consumers fall back to the artifact.
+      gate: false
       image-name: prebuilt-tests-env-image
       checkout-source: true
       build-args: PROFILE=full
