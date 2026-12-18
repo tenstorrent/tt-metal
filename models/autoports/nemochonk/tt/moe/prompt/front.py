@@ -33,7 +33,7 @@ class Prompt:
     pair_tail = False
     pull_rows = 8
     gate_panels = True
-    planner = 0
+    planner = None
     gate_readers = 0
     route_rows = None
     share_tiles = False
@@ -50,11 +50,13 @@ class Prompt:
     l1_projection = True
 
     def __init__(self, layer, b, old, res, out, rows):
-        assert 1 <= rows <= 2048
+        assert 1 <= rows <= 4096
+        if self.planner is None:
+            self.planner = 2 if rows >= 512 else 0
         self.mesh = layer.mesh
         self.layer, self.b, self.rows = layer, b, rows
         if self.route_rows is None:
-            self.route_rows = 112 if rows >= 512 else 224
+            self.route_rows = 280 if rows > 2048 else (112 if rows >= 512 else 224)
         self.old, self.res, self.out = old, res, out
         self.up, self.down, self.shared, other = placement(self.mesh)
         self.plan = other[0]
@@ -409,7 +411,7 @@ class Prompt:
         if self.gate_panels and (self.rows > 512 or self.partitioned):
             assert Pipeline.partition and early
             if self.route_rows != 224:
-                assert self.route_rows in (112, 168)
+                assert self.route_rows in (112, 168, 280)
                 for k in ks:
                     if role(k) in {"exchange.cpp", "weights.cpp", "plan.cpp"}:
                         k.defines = [*k.defines, ("NEMO_ROUTE_ROWS", str(self.route_rows))]
@@ -438,6 +440,17 @@ class Prompt:
                 for k in ks:
                     if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp"}:
                         k.defines = [*k.defines, ("NEMO_HALF_SUM", "1")]
+        if self.rows > 2048:
+            # The 4096-row path uses sixteen 256-row gathers, twenty
+            # routing counters, and 32 independently signalled reductions.
+            assert self.partitioned and self.overlap_sum and self.stream_tail and not self.half_sum
+            assert self.route_rows == 280 and self.gate_panels and self.projection_ahead == 4
+            assert window == 128 and not self.pair_tail and self.stage_mix == 4 and self.l1
+            assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
+            assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
+            for k in ks:
+                if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "pull.cpp", "wide_io.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_MOE_LARGE", "1")]
         pair_tail = self.pair_tail and self.rows > 512
         if pair_tail:
             assert self.overlap_sum and tail

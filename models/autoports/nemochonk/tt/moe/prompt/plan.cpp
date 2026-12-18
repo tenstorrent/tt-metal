@@ -26,7 +26,12 @@ void kernel_main() {
 #endif
     events::stamp(1);
 #endif
+#ifdef NEMO_MOE_LARGE
+    constexpr uint32_t stride = 34;
+    static_assert(MOE_GROUP == 32 && rows <= 4096);
+#else
     constexpr uint32_t stride = ((MOE_GROUP + 17) / 16) * 16;
+#endif
     constexpr auto a = TensorAccessorArgs<2>();
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
     const uint32_t dst = get_write_ptr(20);

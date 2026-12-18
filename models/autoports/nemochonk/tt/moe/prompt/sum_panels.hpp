@@ -8,5 +8,9 @@ constexpr uint32_t rows = 64;
 #else
 constexpr uint32_t rows = 128;
 #endif
+#ifdef NEMO_MOE_LARGE
+constexpr uint32_t stamp(uint32_t p) { return 8 + p / 2; }
+#else
 constexpr uint32_t stamp(uint32_t p) { return 8 + p / (128 / rows); }
+#endif
 }  // namespace sum_panels

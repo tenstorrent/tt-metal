@@ -18,7 +18,7 @@ class Pipeline:
     partition = True
     lanes = 3
     pairs = 0
-    balance = 0
+    balance = None
     prompt_activation = True
     phases = 4
     assemble_up = False
@@ -126,6 +126,11 @@ def raw(cores, index, size):
 
 
 def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
+    balance = Pipeline.balance
+    if balance is None:
+        # Only the integrated 3-lane assignment has measured skew.
+        rows = ct[2] if moe and name.startswith("partition_") and not Pipeline.pairs else 0
+        balance = 5 if rows == 2048 else (9 if rows == 512 else 0)
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
         defines=([("MOE_PAYLOAD", "1")] if moe else [])
@@ -154,7 +159,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_ISSUE", str(Pipeline.issue)),
                 ("MOE_PACK_ROWS", str(int(Pipeline.packed(group_rows)))),
                 ("MOE_PAIRS", str(int(Pipeline.pairs))),
-                ("MOE_BALANCE", str(Pipeline.balance)),
+                ("MOE_BALANCE", str(balance)),
                 ("MOE_ASSEMBLE_UP", str(int(Pipeline.assemble_up))),
                 ("MOE_BLOCK", str(Pipeline.block)),
                 ("MOE_STAGES", str(Pipeline.stages)),

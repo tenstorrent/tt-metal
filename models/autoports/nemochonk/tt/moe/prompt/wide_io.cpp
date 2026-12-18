@@ -103,8 +103,9 @@ void kernel_main() {
 #ifdef NEMO_SHORTCUT_PANELS
             // The final producer for a partial panel need not have index
             // input_workers-1. Notify once per helper whose stripe is nonempty.
-            if (pass == 0 && (row % 128 + input_workers >= 128 || row + input_workers >= rows)) {
-                uint32_t panel = row / 128;
+            constexpr uint32_t input_panel = rows > 2048 ? 256 : 128;
+            if (pass == 0 && (row % input_panel + input_workers >= input_panel || row + input_workers >= rows)) {
+                uint32_t panel = row / input_panel;
 #ifdef NEMO_L1_PROJECTION
                 notify(shared + shared_workers, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
 #else
@@ -211,7 +212,7 @@ void kernel_main() {
         }
         if (first == 0) {
             if constexpr (panel == 128) {
-                events::stamp(8 + base / panel);
+                events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
         if (window) {
@@ -226,7 +227,7 @@ void kernel_main() {
         }
         if (first == 1) {
             if constexpr (panel == 128) {
-                events::stamp(8 + base / panel);
+                events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
 #ifdef NEMO_PAIR_TAIL
@@ -278,7 +279,7 @@ void kernel_main() {
         }
         if (first == 2) {
             if constexpr (panel == 128) {
-                events::stamp(8 + base / panel);
+                events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
         if (base + 256 < rows) {

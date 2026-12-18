@@ -31,12 +31,21 @@ constexpr uint32_t tile_bytes = 196608;
 #endif
 constexpr uint32_t ring = tile_bytes / (4 * MOE_GROUP * 64), readers = 96 / k;
 constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
+#ifdef NEMO_MOE_LARGE
+static_assert(rows > 2048 && rows <= 4096);
+#else
 static_assert(65536 + rows * 64 <= 196608);
+#endif
 #else
 constexpr uint32_t ring = 2 * lead, readers = MOE_LANES, latent_ring = ring;
 #endif
 static_assert(lead < ring && lead < latent_ring);
-constexpr uint32_t bytes = MOE_GROUP * 64, stride = (MOE_GROUP + 17) / 16 * 16;
+constexpr uint32_t bytes = MOE_GROUP * 64;
+#ifdef NEMO_MOE_LARGE
+constexpr uint32_t stride = 34;
+#else
+constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
+#endif
 constexpr uint32_t row_offset(uint32_t i) { return i / 16 * 1024 + (i % 16) * 32; }
 auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + bank * 16); }
 uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); }
@@ -87,7 +96,7 @@ void kernel_main() {
         constexpr uint32_t width = sum_panels::rows;
         for (uint32_t base = 0; base < rows; base += width) {
             const uint32_t p = base / width, shift = 8 * (3 - p % 4);
-#ifdef NEMO_HALF_SUM
+#if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
             // CB24 is shared at identical offsets. These eight lane-3
             // counters are idle after the shortcut projection.
             auto flag = count(p / 4);
@@ -99,7 +108,7 @@ void kernel_main() {
                 weighted::row(row, selected, out, partial, get_write_ptr(21));
             }
             events::stamp(sum_panels::stamp(p));
-#ifdef NEMO_HALF_SUM
+#if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
             // Eight arrivals fit in a nibble. Pack eight panels per semaphore.
             projection::signal(projection::fabric, projection::links, p / 8, 1u << (4 * (7 - p % 8)));
 #else
@@ -116,7 +125,8 @@ void kernel_main() {
 #endif
         return;
     }
-    noc_async_read(remote(planner, list), list, 2 * stride * (capacity + 1));
+    constexpr uint32_t list_bytes = (2 * stride * (capacity + 1) + 31) / 32 * 32;
+    noc_async_read(remote(planner, list), list, list_bytes);
     noc_async_read_barrier();
     invalidate_l1_cache();
     events::stamp(3);
@@ -183,6 +193,18 @@ void kernel_main() {
 #endif
     static_assert(lead <= 3 && !MOE_ASSEMBLE_UP && MOE_GROUP == 32);
 #endif
+#ifdef MOE_PAYLOAD
+    auto column_address = [&](uint32_t row) {
+#ifdef NEMO_MOE_LARGE
+        if constexpr (k == 32) {
+            if (row >= 2048) {
+                return get_write_ptr(23) + 64 * (row - 2048);
+            }
+        }
+#endif
+        return column + 64 * row;
+    };
+#endif
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
@@ -193,7 +215,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 3; ++j) {
             noc_async_read_one_packet_set_state(remote(get_arg_val<uint32_t>(12 + j), column), 32);
             for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t src = column + 64 * (entry[2 + i] / 10);
+                const uint32_t src = column_address(entry[2 + i] / 10);
                 const uint32_t dst = dst_base + j * bytes + row_offset(i);
                 noc_async_read_one_packet_with_state(src, dst);
                 noc_async_read_one_packet_with_state(src + 32, dst + 512);
@@ -205,7 +227,7 @@ void kernel_main() {
             const uint32_t dst = x_base + (g % slots_x) * 3 * bytes + row_offset(i);
             for (uint32_t j = 0; j < 3; ++j) {
 #ifdef MOE_PAYLOAD
-                auto src = remote(get_arg_val<uint32_t>(12 + j), column + 64 * row);
+                auto src = remote(get_arg_val<uint32_t>(12 + j), column_address(row));
 #else
                 auto src = get_noc_addr(column + 192 * row + 64 * j);
 #endif
@@ -240,7 +262,7 @@ void kernel_main() {
     if constexpr (k == producer) {
         for (uint32_t r = 0; r < rows; ++r) {
 #ifdef MOE_PAYLOAD
-            noc_async_read_one_packet(latent.get_noc_addr(r) + (3 * bank + lane) * 64, column + r * 64, 64);
+            noc_async_read_one_packet(latent.get_noc_addr(r) + (3 * bank + lane) * 64, column_address(r), 64);
 #else
             noc_async_read_one_packet(latent.get_noc_addr(r) + 192 * bank, column + r * 192, 192);
 #endif
@@ -268,7 +290,7 @@ void kernel_main() {
 #ifdef NEMO_OVERLAP_SUM
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t peer = get_arg_val<uint32_t>(projection::tilers + 2 * j + 1);
-#ifdef NEMO_HALF_SUM
+#if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
                 noc_semaphore_inc(remote(peer, get_write_ptr(24) + 16 * (panel / 4)), 1u << (8 * (3 - panel % 4)));
 #else
                 noc_semaphore_inc(remote(peer, get_semaphore(8 + panel / 4)), 1u << (8 * (3 - panel % 4)));

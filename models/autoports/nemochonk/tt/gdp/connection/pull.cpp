@@ -27,9 +27,14 @@ void kernel_main() {
             await_panel(4, 1 + i / 64);
         }
 #endif
-#ifdef NEMO_HALF_SUM
-        if (i % 64 < links) {
-            const uint32_t p = i / 64;
+#if defined(NEMO_HALF_SUM) || defined(NEMO_MOE_LARGE)
+#ifdef NEMO_MOE_LARGE
+        constexpr uint32_t panel = 128;
+#else
+        constexpr uint32_t panel = 64;
+#endif
+        if (i % panel < links) {
+            const uint32_t p = i / panel;
             const uint32_t shift = 4 * (7 - p % 8);
             auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(p / 8));
             noc_semaphore_wait_min(flag, 0x88888888u & (~0u << shift));

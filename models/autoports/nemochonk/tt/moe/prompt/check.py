@@ -188,7 +188,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 down = placement(mesh)[1]
                 print("W2 placement", [(c.x, c.y) for c in down])
                 for lane in range(3):
-                    lane_times = times[8 + lane : 32 : 3, 8 : 8 + (n + 127) // 128]
+                    lane_times = times[8 + lane : 32 : 3, 8 : 8 + min(16, (n + 127) // 128)]
                     if Prompt.profile_stalls:
                         for start, label in [(32, "W1"), (8, "W2")]:
                             data = ticks[:, start + lane : start + 24 : 3, 24:31].float()
@@ -216,7 +216,11 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 (7, "combined"),
             ]:
                 print(
-                    "windows", n, label, " ".join(f"{x:.1f}" for x in times[idx, 8 : 8 + (n + 127) // 128]), flush=True
+                    "windows",
+                    n,
+                    label,
+                    " ".join(f"{x:.1f}" for x in times[idx, 8 : 8 + min(16, (n + 127) // 128)]),
+                    flush=True,
                 )
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
@@ -242,7 +246,7 @@ def main():
     )
     p.add_argument("--gate-readers", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.gate_readers])
     p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
-    p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112), default=[Prompt.route_rows])
+    p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112, 280), default=[Prompt.route_rows])
     p.add_argument("--async-notify", type=int, nargs="+", choices=range(4), default=[Pipeline.async_notify])
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
     p.add_argument("--compare-prompt", action="store_true")

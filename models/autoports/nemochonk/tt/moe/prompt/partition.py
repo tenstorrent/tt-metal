@@ -42,6 +42,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     grid = workers.merge(plan)
     capacity = min(10 * rows, (10 * rows + (m - 1) * 512) // m)
     size = (capacity + 1) * 32 * ((m + 17) // 16)
+    large = full is not None and rows > 2048
+    if large:
+        # Each record holds an expert ID, a count and up to 32 row IDs.
+        # Only the transfer size, not each record, needs NoC alignment.
+        size = ((capacity + 1) * 68 + 31) // 32 * 32
     page = m * 64
     lead = Pipeline.ahead
     if Pipeline.latent_push:
@@ -98,6 +103,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             slots = max(2, Pipeline.w1_lag) if k == 24 else 2
             if k == 24 and 1 <= Pipeline.latent_push <= 4:
                 slots = lead
+            if large and k == 32:
+                # W2 drains the result before launching the next group.
+                assert not Pipeline.stages
+                slots = 1
+                cbs.append(raw(active, 23, (rows - 2048) * 64))
             cbs.append(cb(0, BF16, page, slots * k, tiny=True, rows=m))
         if k == 24 and Pipeline.assemble_up:
             cbs.append(raw(active, 23, 2 * lead * 3 * page + rows * (64 if full else 192)))

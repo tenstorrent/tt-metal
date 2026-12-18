@@ -9,7 +9,11 @@
 void kernel_main() {
     constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
     static_assert(96 % MOE_PACKET_TILES == 0 && packet <= 16384);
+#ifdef NEMO_MOE_LARGE
+    constexpr uint32_t stride = 34;
+#else
     constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
+#endif
     const auto bank = get_arg_val<uint32_t>(0);
     const auto lane = get_arg_val<uint32_t>(1);
 #ifdef MOE_PAYLOAD

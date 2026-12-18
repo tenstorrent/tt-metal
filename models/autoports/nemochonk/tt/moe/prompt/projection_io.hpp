@@ -16,6 +16,8 @@ constexpr uint32_t role = get_compile_time_arg_val(0);
 constexpr uint32_t batch = get_compile_time_arg_val(2);
 constexpr uint32_t helpers = get_compile_time_arg_val(3);
 constexpr uint32_t links = get_compile_time_arg_val(4);
+// Use the existing 16 ready counters and the same 512-row tiler ring.
+constexpr uint32_t input_panel = role != 0 && batch > 2048 ? 256 : 128;
 constexpr uint32_t blocks = role == 0 ? 2 / shared_pairs : 1;
 constexpr auto accessor = TensorAccessorArgs<5>();
 // After the 36 expert arguments: x, intermediate, partial, normalized,
@@ -31,7 +33,7 @@ void signal(uint32_t first, uint32_t n, uint32_t sem, uint32_t amount = 1) {
 #if defined(NEMO_SHORTCUT_PANELS) || defined(NEMO_SHARED_PANELS)
 void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
     static_assert(helpers == 16);
-    uint32_t panel = start / 128;
+    uint32_t panel = start / input_panel;
     const uint32_t shift = 8 * (3 - panel % 4);
     // Earlier bytes must be complete and later counts cannot
     // carry into this byte. All earlier groups were consumed.
@@ -57,17 +59,17 @@ void await_readers(uint32_t panel) {
 }
 void distribute(uint32_t index) {
     auto x = TensorAccessor(accessor, arg(36), 6144);
-    for (uint32_t start = 0; start < batch; start += 128) {
-        uint32_t panel = start / 128;
-        if (panel >= 4) {
-            await_readers(panel - 4);
+    for (uint32_t start = 0; start < batch; start += input_panel) {
+        uint32_t panel = start / input_panel;
+        if (panel >= 512 / input_panel) {
+            await_readers(panel - 512 / input_panel);
         }
 #if defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
         await_panel(start, 8, batch - start < 32 ? batch - start : 32);
 #else
         await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
 #endif
-        uint32_t end = start + 128 < batch ? start + 128 : batch;
+        uint32_t end = start + input_panel < batch ? start + input_panel : batch;
         for (uint32_t row = start; row < end; row += 32) {
             cb_reserve_back(25, 8);
             const uint32_t buf = get_write_ptr(25);
@@ -85,7 +87,7 @@ void distribute(uint32_t index) {
     }
     // The expert activation store aliases the tilizer. No consumer
     // may still be fetching the last panel when that alias goes live.
-    await_readers((batch - 1) / 128);
+    await_readers((batch - 1) / input_panel);
 }
 void collect(uint32_t start, uint32_t index) {
     // CB27 is allocated jointly on the up and down workers. In the
@@ -122,8 +124,8 @@ void collect(uint32_t start, uint32_t index) {
     noc_async_read_barrier();
     cb_push_back(27, 96);
 #endif
-    if ((start + 32) % 128 == 0 || start + 32 >= batch) {
-        const uint32_t panel = start / 128;
+    if ((start + 32) % input_panel == 0 || start + 32 >= batch) {
+        const uint32_t panel = start / input_panel;
         signal(tilers, 16, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
     }
 }
@@ -176,7 +178,7 @@ void run() {
 #if defined(NEMO_PROJECTION_AHEAD) || defined(NEMO_EARLY_PIECES)
         static_assert(blocks == 1 && role != 0);
         auto prefetch = [&](uint32_t next) {
-            if (next % 128 == 0) {
+            if (next % input_panel == 0) {
                 await_panel(next, 12, 16);
             }
             collect(next, index);
@@ -190,7 +192,7 @@ void run() {
             }
 #elif defined(NEMO_SHORTCUT_PANELS)
             static_assert(role != 0 && batch <= 2048);
-            if (start % 128 == 0) {
+            if (start % input_panel == 0) {
 #ifdef NEMO_L1_PROJECTION
                 await_panel(start, 12, 16);
 #else
@@ -199,7 +201,7 @@ void run() {
             }
 #endif
 #ifdef NEMO_SHARED_PANELS
-            if (pass == 0 && start % 128 == 0) {
+            if (pass == 0 && start % input_panel == 0) {
                 await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
             }
 #endif

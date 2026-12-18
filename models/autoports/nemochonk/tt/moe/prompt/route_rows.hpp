@@ -29,7 +29,7 @@ void route_rows() {
 #ifdef NEMO_STREAM_PLAN
     for (uint32_t base = 0; base < rows; base += route_slice::rows) {
 #ifdef NEMO_GATE_PANELS
-        static_assert(rows <= 2048);
+        static_assert(rows <= route_slice::rows * 4 * route_slice::slots);
         const uint32_t p = base / route_slice::rows;
         auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4 + p / route_slice::slots));
         noc_semaphore_wait_min(flag, 16u * route_slice::prefix(p));
