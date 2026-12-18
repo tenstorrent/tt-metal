@@ -125,6 +125,7 @@ def main():
     p.add_argument("--networks", nargs="+", type=int, choices=range(4), default=[Pipeline.networks])
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--phases", type=int, nargs="+", choices=(2, 3, 4), default=[Pipeline.phases])
+    p.add_argument("--latent-push", type=int, nargs="+", choices=range(8), default=[Pipeline.latent_push])
     p.add_argument("--lanes", type=int, nargs="+", choices=range(2, 7), default=[Pipeline.lanes])
     p.add_argument("--block", nargs="+", type=int, choices=range(16), default=[Pipeline.block])
     p.add_argument("--pairs", nargs="+", type=int, choices=range(7), default=[int(Pipeline.pairs)])
@@ -172,6 +173,7 @@ def main():
                 lanes,
                 lane_networks,
                 column_reads,
+                latent_push,
             ) in product(
                 a.groups,
                 a.ahead,
@@ -191,11 +193,14 @@ def main():
                 a.lanes,
                 a.lane_networks,
                 a.column_reads,
+                a.latent_push,
             ):
                 Pipeline.assemble_up = bool(assemble)
                 Pipeline.networks = networks
                 Pipeline.lane_networks = lane_networks
                 Pipeline.column_reads = column_reads
+                Pipeline.latent_push = latent_push
+                print("latent push", latent_push, flush=True)
                 print("lane networks", lane_networks, flush=True)
                 print("column reads", column_reads, flush=True)
                 Pipeline.block = block

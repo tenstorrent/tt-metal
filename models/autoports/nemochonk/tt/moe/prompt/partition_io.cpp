@@ -145,6 +145,13 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
     };
+#if MOE_LATENT_PUSH
+    // Both projections allocate CB0 immediately after their common
+    // buffers. Capture the initial address before the W2 write pointer
+    // starts rolling over its two slots. W1 allocates lead slots instead.
+    const uint32_t activation_base = get_write_ptr(0);
+    static_assert(lead <= 3 && !MOE_ASSEMBLE_UP && MOE_GROUP == 32);
+#endif
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
@@ -177,6 +184,26 @@ void kernel_main() {
         }
 #endif
         noc_async_read_barrier();
+#if MOE_LATENT_PUSH
+        // The first lead entries go into empty slots. After the priming
+        // pass, g-lead has been gathered from all eight W1 workers, each
+        // of which has therefore finished reading this same CB0 slot.
+        constexpr uint32_t strip = 3 * bytes;
+        const uint32_t from = x_base + g % slots_x * strip;
+        const uint32_t to = activation_base + (g % lead * 8 + bank) * strip;
+#if MOE_LATENT_PUSH == 1
+        for (uint32_t j = 0; j < 8; ++j) {
+            const auto xy = get_arg_val<uint32_t>(4 + (bank + j) % 8);
+            noc_async_write_one_packet(from, remote(xy, to), strip);
+        }
+#else
+        const auto first = get_arg_val<uint32_t>(noc_index == 0 ? 4 : 11);
+        const auto last = get_arg_val<uint32_t>(noc_index == 0 ? 11 : 4);
+        const auto target = get_noc_multicast_addr(first >> 16, first & 65535, last >> 16, last & 65535, to);
+        noc_async_write_multicast(from, target, strip, 8);
+#endif
+        noc_async_write_barrier();
+#endif
         publish(MOE_ASSEMBLE_UP ? 17 : 4, 0, bank);
     };
     if constexpr (k == producer) {
@@ -361,7 +388,7 @@ void kernel_main() {
                 {
                     noc_semaphore_wait_min(count(c), g + 1);
                 }
-                if (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2) {
+                if (!(MOE_LATENT_PUSH && k == 24) && (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2)) {
                     noc_async_read(
                         remote(get_arg_val<uint32_t>(peers + c), base), dst + c * cols * bytes, cols * bytes);
                 }

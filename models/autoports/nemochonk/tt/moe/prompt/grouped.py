@@ -9,6 +9,7 @@ from ...dense import BF16, args, coords, stream
 from ...terminal.head import compute
 from .. import ranges
 from ..reader_rows import reserve
+from .rectangles import arrange
 
 HERE = Path(__file__).resolve().parent
 
@@ -24,6 +25,7 @@ class Pipeline:
     networks = 0
     lane_networks = 0
     column_reads = 0
+    latent_push = 0
     lane_pairing = 0
     block = 0
     stages = 0
@@ -62,6 +64,12 @@ def placement(mesh):
         xy = coords(mesh, shared)
         assert xy == [xy[0] + (x << 16) + y for y in range(8) for x in range(4)]
     counts = [4, 3] if Pipeline.shared_network else [4, 3, 4]
+    if Pipeline.latent_push >= 2:
+        assert not (Pipeline.reader_mode or Pipeline.shared_network or Pipeline.multicast)
+        cols = (Pipeline.latent_push - 2) % 3
+        up, down = arrange(free, banks, cols)
+        groups.extend([ttnn.CoreCoord(*xy) for xy in entries] for entries in (up, down))
+        counts = [4]
     if Pipeline.reader_mode:
         assert not Pipeline.shared_network and not Pipeline.multicast and Pipeline.partition
         locations = reserve(free, banks, 6, Pipeline.reader_mode)
@@ -135,6 +143,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
             [
                 ("MOE_GROUP", str(group_rows)),
                 ("MOE_LANES", str(Pipeline.lanes)),
+                ("MOE_LATENT_PUSH", str(Pipeline.latent_push if Pipeline.latent_push <= 4 else 0)),
                 ("MOE_COLUMN_READS", str(Pipeline.column_reads)),
                 ("MOE_BURST", str(Pipeline.burst)),
                 ("MOE_COMBINED_WRITES", str(int(Pipeline.combined_writes))),

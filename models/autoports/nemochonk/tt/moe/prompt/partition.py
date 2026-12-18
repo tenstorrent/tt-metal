@@ -44,6 +44,11 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     size = (capacity + 1) * 32 * ((m + 17) // 16)
     page = m * 64
     lead = Pipeline.ahead
+    if Pipeline.latent_push:
+        assert m == 32 and lanes == 3 and not (Pipeline.pairs or Pipeline.assemble_up or Pipeline.w1_lag)
+        assert not Pipeline.stages
+        if Pipeline.latent_push <= 4:
+            assert lead in (2, 3)
     assert 2 <= lead <= 16 and (not full or lead < 65536 // (3 * page))
     common = stream._BankStreamOp.__new__(stream._BankStreamOp)
     common.cores = workers
@@ -91,6 +96,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
             slots = max(2, Pipeline.w1_lag) if k == 24 else 2
+            if k == 24 and 1 <= Pipeline.latent_push <= 4:
+                slots = lead
             cbs.append(cb(0, BF16, page, slots * k, tiny=True, rows=m))
         if k == 24 and Pipeline.assemble_up:
             cbs.append(raw(active, 23, 2 * lead * 3 * page + rows * (64 if full else 192)))
@@ -132,6 +139,12 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 ),
             ]
             dest = endpoints[lane::lanes] if lane < lanes else [0] * 8
+            if k == 32 and 2 <= Pipeline.latent_push <= 4:
+                # Position in this list only affects signal order on W2.
+                # Each destination gets a distinct counter per source bank.
+                dest = sorted(dest)
+                assert dest == list(range(dest[0], dest[0] + 8))
+                assert dest[0] >> 16 == dest[-1] >> 16
             own = sources[lane::3] if Pipeline.assemble_up and lane < 3 else []
             wr[c.x][c.y] = [
                 i,
