@@ -151,12 +151,86 @@ void kernel_main() {
         stamp(dbg, 7);
     }
 
+    // ---------------- reducer: helpers (its blocks are taken between this core's chunk pieces) ----------------
+    // Users in order: wait for all of the user's pieces, Mref = their max m, then its blocks (rows, Mref column,
+    // Sel) to compute; once compute has consumed them, free their ring slots on every chunk core (SEM_FREE).
+    // Schedule (deadlock free): before this core sends a piece that needs ring blocks [0, nd) freed, it has handed
+    // compute every user whose first block is < nd (P.users_before, the same schedule the reader gives compute:
+    // those blocks right after the previous piece).
+    const bool is_red = ROLE_R && red != NONE;
+    const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
+    volatile uint32_t* cn = reinterpret_cast<volatile uint32_t*>(cnt);
+    uint32_t red_next = 0, red_pushed = 0, red_freed = 0;
+    bool red_first = true;
+    auto tidx = [](uint32_t r, uint32_t c) -> uint32_t {  // element index in a 32x32 tile
+        return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15);
+    };
+    auto mptr = [&](uint32_t row) -> volatile uint16_t* {
+        return reinterpret_cast<volatile uint16_t*>(ostk + row * RBR + (HDTR + 1) * 64);
+    };
+    auto push_user = [&](uint32_t b) {
+        const uint32_t n = P.npieces(b);
+        while (cn[b] < n) {
+            invalidate_l1_cache();
+        }
+        if (red_first) {
+            stamp(dbg, DBG_W_RIN);
+            red_first = false;
+        }
+        const uint32_t nb = P.nblocks(b);
+        uint16_t best = *mptr((P.bq[b] % RB) * 32);
+        for (uint32_t i = 1; i < n; ++i) {
+            const uint16_t v = *mptr(((P.bq[b] + i / 32) % RB) * 32 + (i & 31));
+            if (bf16_key(v) > bf16_key(best)) {
+                best = v;
+            }
+        }
+        for (uint32_t j = 0; j < nb; ++j) {
+            const uint32_t r0 = ((P.bq[b] + j) % RB) * 32;
+            const uint32_t used = n - j * 32 < 32 ? n - j * 32 : 32;
+            if (used < 32) {  // rows of no piece: finite (zero), weight 0
+                zero_l1(ostk + (r0 + used) * RBR, (32 - used) * RBR);
+            }
+            cb_reserve_back(CB_MREF, 1);
+            cb_reserve_back(CB_SEL, 1);
+            const uint32_t wm = get_write_ptr(CB_MREF), wsel = get_write_ptr(CB_SEL);
+            zero_l1(wm, BF_TILE);
+            zero_l1(wsel, BF_TILE);
+            volatile uint16_t* mref = reinterpret_cast<volatile uint16_t*>(wm);
+            volatile uint16_t* sel = reinterpret_cast<volatile uint16_t*>(wsel);
+            for (uint32_t i = 0; i < used; ++i) {
+                mref[tidx(i, 0)] = best;
+                sel[tidx(b, i)] = 0x3F80;
+            }
+            cb_push_back(CB_MREF, 1);
+            cb_push_back(CB_SEL, 1);
+            cb_reserve_back(CB_OSTK, HDTR + 2);
+            cb_push_back(CB_OSTK, HDTR + 2);
+        }
+        red_pushed += nb;
+    };
+    auto free_pushed = [&]() {
+        if (red_pushed > red_freed) {
+            cb_reserve_back(CB_OSTK, RB * (HDTR + 2));  // compute has tilized every pushed block
+            for (; red_freed < red_pushed; ++red_freed) {
+                mcast_inc_rects(get_semaphore(SEM_FREE), nrect, RA_RECTS, my_x, my_y);
+            }
+        }
+    };
+    auto push_users_before = [&](uint32_t nd) {
+        while (red_next < BMAX && (P.npc[red_next] == 0 || P.bq[red_next] < nd)) {
+            if (P.npc[red_next] != 0) {
+                push_user(red_next);
+            }
+            ++red_next;
+        }
+    };
+
     // ---------------- chunk role: Q rows in, partials out ----------------
     const uint32_t np = core_pieces(P, C, pcs, MAXP);
     if (np > 0) {
         volatile uint32_t* sem_h = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_H));
         const uint32_t qrows = get_arg_val<uint32_t>(RA_QROWS);
-        const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
         const uint32_t qb = get_arg_val<uint32_t>(RA_QB);
         const uint32_t rb = get_arg_val<uint32_t>(RA_RB);
         volatile uint32_t* sem_free = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_FREE));
@@ -192,12 +266,15 @@ void kernel_main() {
                 const Piece& p = pcs[i - 1];
                 cb_wait_front(CB_ORM, HDT + 2 * RPH);
                 const uint32_t rd = get_read_ptr(CB_ORM);
-                // stack block of this piece; its ring slot must have been freed by every reducer
-                const uint32_t blk = P.bq[p.b] + p.i / 32;
-                if (blk >= RB) {
-                    noc_semaphore_wait_min(sem_free, NRED * (blk - RB + 1));
+                if (is_red) {
+                    free_pushed();
                 }
-                const uint32_t row = (blk % RB) * 32 + (p.i & 31);
+                // its ring slot must have been freed by every reducer
+                const uint32_t nd = P.need(p.b, p.i, RB);
+                if (nd > 0) {
+                    noc_semaphore_wait_min(sem_free, NRED * nd);
+                }
+                const uint32_t row = ((P.bq[p.b] + p.i / 32) % RB) * 32 + (p.i & 31);
                 for (uint32_t hl = 0; hl < NQ; ++hl) {
                     for (uint32_t part = 0; part < RPH; ++part) {
                         const uint32_t rc = xy_of(rb + (p.g * NQ + hl) * RPH + part);
@@ -212,69 +289,20 @@ void kernel_main() {
                 }
                 cb_pop_front(CB_ORM, HDT + 2 * RPH);
             }
+            if (i < np && is_red) {  // compute takes these after piece i
+                push_users_before(P.need(pcs[i].b, pcs[i].i, RB));
+            }
         }
         stamp(dbg, DBG_W_PART);
     }
 
-    // ---------------- reducer role ----------------
-    // Users in order: wait for all of the user's pieces, Mref = their max m, then its blocks (rows, Mref column,
-    // Sel) to compute; once compute has consumed them, free their ring slots on every chunk core.
-    if (ROLE_R && red != NONE) {
+    // ---------------- reducer role: the remaining users, then the output ----------------
+    if (is_red) {
         const uint32_t head = red / RPH, part = red % RPH;
-        const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
-        volatile uint32_t* cn = reinterpret_cast<volatile uint32_t*>(cnt);
-        auto tidx = [](uint32_t r, uint32_t c) -> uint32_t {  // element index in a 32x32 tile
-            return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15);
-        };
-        auto mptr = [&](uint32_t row) -> volatile uint16_t* {
-            return reinterpret_cast<volatile uint16_t*>(ostk + row * RBR + (HDTR + 1) * 64);
-        };
-        bool first = true;
-        for (uint32_t b = 0; b < BMAX; ++b) {
-            const uint32_t n = P.npieces(b);
-            if (n == 0) {
-                continue;
-            }
-            while (cn[b] < n) {
-                invalidate_l1_cache();
-            }
-            if (first) {
-                stamp(dbg, DBG_W_RIN);
-                first = false;
-            }
-            const uint32_t nb = P.nblocks(b);
-            uint16_t best = *mptr((P.bq[b] % RB) * 32);
-            for (uint32_t i = 1; i < n; ++i) {
-                const uint16_t v = *mptr(((P.bq[b] + i / 32) % RB) * 32 + (i & 31));
-                if (bf16_key(v) > bf16_key(best)) {
-                    best = v;
-                }
-            }
-            for (uint32_t j = 0; j < nb; ++j) {
-                const uint32_t r0 = ((P.bq[b] + j) % RB) * 32;
-                const uint32_t used = n - j * 32 < 32 ? n - j * 32 : 32;
-                if (used < 32) {  // rows of no piece: finite (zero), weight 0
-                    zero_l1(ostk + (r0 + used) * RBR, (32 - used) * RBR);
-                }
-                cb_reserve_back(CB_MREF, 1);
-                cb_reserve_back(CB_SEL, 1);
-                const uint32_t wm = get_write_ptr(CB_MREF), wsel = get_write_ptr(CB_SEL);
-                zero_l1(wm, BF_TILE);
-                zero_l1(wsel, BF_TILE);
-                volatile uint16_t* mref = reinterpret_cast<volatile uint16_t*>(wm);
-                volatile uint16_t* sel = reinterpret_cast<volatile uint16_t*>(wsel);
-                for (uint32_t i = 0; i < used; ++i) {
-                    mref[tidx(i, 0)] = best;
-                    sel[tidx(b, i)] = 0x3F80;
-                }
-                cb_push_back(CB_MREF, 1);
-                cb_push_back(CB_SEL, 1);
-                cb_reserve_back(CB_OSTK, HDTR + 2);
-                cb_push_back(CB_OSTK, HDTR + 2);
-            }
-            cb_reserve_back(CB_OSTK, RB * (HDTR + 2));  // compute has tilized every pushed block
-            for (uint32_t j = 0; j < nb; ++j) {
-                mcast_inc_rects(get_semaphore(SEM_FREE), nrect, RA_RECTS, my_x, my_y);
+        for (; red_next < BMAX; ++red_next) {
+            if (P.npc[red_next] != 0) {
+                push_user(red_next);
+                free_pushed();
             }
         }
         if (P.nblk == 0) {  // no active user: one zero block (zero output)

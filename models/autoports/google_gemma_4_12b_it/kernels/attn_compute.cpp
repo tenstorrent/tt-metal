@@ -202,11 +202,20 @@ void h_phase(uint32_t kind) {
 }
 
 // ---------------- chunk: flash decode over this core's pieces ----------------
+void red_block();
 void chunk_phase(uint32_t np) {
     for (uint32_t pi = 0; pi < np; ++pi) {
-        const uint32_t nch = read_tile_value(CB_PLAN, 0, PL_PIECES + 3 * pi);
-        const uint32_t mfirst = read_tile_value(CB_PLAN, 0, PL_PIECES + 3 * pi + 1);
-        const uint32_t mlast = read_tile_value(CB_PLAN, 0, PL_PIECES + 3 * pi + 2);
+        if (ROLE_R && pi > 0) {  // reducer blocks the plan puts after the previous piece
+            const uint32_t nr = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * (pi - 1) + 3);
+            for (uint32_t r = 0; r < nr; ++r) {
+                red_block();
+            }
+        }
+        const uint32_t nch = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi);
+        const uint32_t mfirst = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi + 1);
+        const uint32_t mlast = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi + 2);
+        reconfig_data_format_srca(CB_QRM);
+        pack_reconfig_data_format(CB_Q);
         compute_kernel_lib::tilize<HDT, CB_QRM, CB_Q>(1);
         cb_wait_front(CB_Q, HDT);
         if (pi == 0) {
@@ -457,77 +466,86 @@ void chunk_phase(uint32_t np) {
 }
 
 // ---------------- reducer ----------------
-// Streams the stack one 32-slot block at a time (the writer pushes each block's rows, Mref and Sel):
-//   e = exp(m - Mref[user of slot]), W = Sel * e^T, ACC += [W @ O_part | W @ l] (fp32, packer L1 accumulation),
-// then out = ACC_O / ACC_l. The sums run over slots in a fixed order; a user's slots depend only on its position.
-void red_phase(uint32_t nblk) {
+static uint32_t red_k = 0;  // reducer blocks done
+void red_block() {
     constexpr uint32_t W = HDTR + 2;
     constexpr uint32_t NA = HDTR + 1;  // accumulators: O part tiles, then l
-    cb_reserve_back(CB_ACC, NA);
-    for (uint32_t k = 0; k < nblk; ++k) {
-        compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(1);
-        cb_wait_front(CB_STK, W);
-        if (k == 0) {
-            cstamp(23);
-        }
-        cb_wait_front(CB_MREF, 1);
-        cb_wait_front(CB_SEL, 1);
-        // e = exp(m - Mref) (column 0)
-        cb_reserve_back(CB_E, 1);
-        reconfig_data_format(CB_STK, CB_MREF);
-        pack_reconfig_data_format(CB_E);
-        sub_init(CB_STK, CB_MREF);
-        exp_tile_init();
+    const uint32_t k = red_k++;
+    reconfig_data_format_srca(CB_OSTK);
+    pack_reconfig_data_format(CB_STK);
+    compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(1);
+    cb_wait_front(CB_STK, W);
+    if (k == 0) {
+        cstamp(23);
+    }
+    cb_wait_front(CB_MREF, 1);
+    cb_wait_front(CB_SEL, 1);
+    // e = exp(m - Mref) (column 0)
+    cb_reserve_back(CB_E, 1);
+    reconfig_data_format(CB_STK, CB_MREF);
+    pack_reconfig_data_format(CB_E);
+    sub_init(CB_STK, CB_MREF);
+    exp_tile_init();
+    acq();
+    sub_tiles(CB_STK, CB_MREF, HDTR + 1, 0, 0);
+    exp_tile(0);  // rows are slots: all 32
+    rel_pack(1, CB_E);
+    cb_push_back(CB_E, 1);
+    // eT (row 0)
+    cb_wait_front(CB_E, 1);
+    cb_reserve_back(CB_ET, 1);
+    reconfig_data_format_srca(CB_E);
+    pack_reconfig_data_format(CB_ET);
+    transpose_init(CB_E);
+    acq();
+    transpose_tile(CB_E, 0, 0);
+    rel_pack(1, CB_ET);
+    cb_push_back(CB_ET, 1);
+    cb_pop_front(CB_E, 1);
+    // W = Sel * bcast_row(eT)
+    cb_wait_front(CB_ET, 1);
+    cb_reserve_back(CB_W, 1);
+    reconfig_data_format(CB_SEL, CB_ET);
+    pack_reconfig_data_format(CB_W);
+    mul_bcast_rows_init(CB_SEL, CB_ET);
+    acq();
+    mul_tiles_bcast_rows(CB_SEL, CB_ET, 0, 0, 0);
+    rel_pack(1, CB_W);
+    cb_push_back(CB_W, 1);
+    cb_pop_front(CB_ET, 1);
+    cb_pop_front(CB_MREF, 1);
+    cb_pop_front(CB_SEL, 1);
+    // ACC += W @ [O part | l]
+    cb_wait_front(CB_W, 1);
+    reconfig_data_format(CB_STK, CB_W);
+    pack_reconfig_data_format(CB_ACC);
+    matmul_init(CB_W, CB_STK, 0);
+    if (k > 0) {
+        pack_reconfig_l1_acc(1);
+    }
+    for (uint32_t a0 = 0; a0 < NA; a0 += DG) {
+        const uint32_t n = NA - a0 < DG ? NA - a0 : DG;
         acq();
-        sub_tiles(CB_STK, CB_MREF, HDTR + 1, 0, 0);
-        exp_tile(0);  // rows are slots: all 32
-        rel_pack(1, CB_E);
-        cb_push_back(CB_E, 1);
-        // eT (row 0)
-        cb_wait_front(CB_E, 1);
-        cb_reserve_back(CB_ET, 1);
-        reconfig_data_format_srca(CB_E);
-        pack_reconfig_data_format(CB_ET);
-        transpose_init(CB_E);
-        acq();
-        transpose_tile(CB_E, 0, 0);
-        rel_pack(1, CB_ET);
-        cb_push_back(CB_ET, 1);
-        cb_pop_front(CB_E, 1);
-        // W = Sel * bcast_row(eT)
-        cb_wait_front(CB_ET, 1);
-        cb_reserve_back(CB_W, 1);
-        reconfig_data_format(CB_SEL, CB_ET);
-        pack_reconfig_data_format(CB_W);
-        mul_bcast_rows_init(CB_SEL, CB_ET);
-        acq();
-        mul_tiles_bcast_rows(CB_SEL, CB_ET, 0, 0, 0);
-        rel_pack(1, CB_W);
-        cb_push_back(CB_W, 1);
-        cb_pop_front(CB_ET, 1);
-        cb_pop_front(CB_MREF, 1);
-        cb_pop_front(CB_SEL, 1);
-        // ACC += W @ [O part | l]
-        cb_wait_front(CB_W, 1);
-        reconfig_data_format(CB_STK, CB_W);
-        pack_reconfig_data_format(CB_ACC);
-        matmul_init(CB_W, CB_STK, 0);
-        if (k > 0) {
-            pack_reconfig_l1_acc(1);
+        for (uint32_t d = 0; d < n; ++d) {
+            matmul_tiles(CB_W, CB_STK, 0, a0 + d, d);
         }
-        for (uint32_t a0 = 0; a0 < NA; a0 += DG) {
-            const uint32_t n = NA - a0 < DG ? NA - a0 : DG;
-            acq();
-            for (uint32_t d = 0; d < n; ++d) {
-                matmul_tiles(CB_W, CB_STK, 0, a0 + d, d);
-            }
-            rel_pack(n, CB_ACC, a0, true);
-        }
-        if (k > 0) {
-            pack_reconfig_l1_acc(0);
-        }
-        cb_pop_front(CB_W, 1);
-        cb_pop_front(CB_STK, W);
+        rel_pack(n, CB_ACC, a0, true);
+    }
+    if (k > 0) {
+        pack_reconfig_l1_acc(0);
+    }
+    cb_pop_front(CB_W, 1);
+    cb_pop_front(CB_STK, W);
+}
+
+// Reducer: streams the stack one 32-slot block at a time (the writer pushes each block's rows, Mref and Sel):
+//   e = exp(m - Mref[user of slot]), W = Sel * e^T, ACC += [W @ O_part | W @ l] (fp32, packer L1 accumulation),
+// then out = ACC_O / ACC_l. The sums run over slots in a fixed order; a user's slots depend only on its position.
+// Blocks are taken between chunk pieces as the plan says (the writer frees their stack slots for later pieces).
+void red_end(uint32_t nblk) {
+    constexpr uint32_t NA = HDTR + 1;
+    while (red_k < nblk) {
+        red_block();
     }
     cb_push_back(CB_ACC, NA);
     cb_wait_front(CB_ACC, NA);
@@ -573,8 +591,11 @@ void kernel_main() {
     const uint32_t nblk = read_tile_value(CB_PLAN, 0, PL_NBLK);
     cb_wait_front(CB_SCAL, 1);
     cb_wait_front(CB_ZERO, 1);
+    if (ROLE_R && nblk > 0) {
+        cb_reserve_back(CB_ACC, HDTR + 1);
+    }
     chunk_phase(np);
     if (ROLE_R && nblk > 0) {
-        red_phase(nblk);
+        red_end(nblk);
     }
 }

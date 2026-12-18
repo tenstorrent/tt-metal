@@ -143,7 +143,8 @@ constexpr uint32_t CB_NEG = 44;
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;
 constexpr uint32_t PL_NBLK = 1;
-constexpr uint32_t PL_PIECES = 2;  // 3 words per piece: nch, mask_first, mask_last
+constexpr uint32_t PL_PIECES = 2;  // PL_W words per piece: nch, mask_first, mask_last, reducer blocks after it
+constexpr uint32_t PL_W = 4;
 constexpr uint32_t MAXP = 48;
 
 // debug timestamps (words in the per-core dbg buffer)

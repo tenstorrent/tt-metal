@@ -89,7 +89,22 @@ struct Plan {
         return (c * M) / N;
     }
     uint32_t npieces(uint32_t b) const { return npc[b]; }
-    uint32_t nblocks(uint32_t b) const { return (npc[b] + 31) / 32; }
+    // stack blocks every reducer must have freed before piece i of user b may be written (ring of rb blocks)
+    uint32_t need(uint32_t b, uint32_t i, uint32_t rb) const {
+        const uint32_t blk = bq[b] + i / 32;
+        return blk >= rb ? blk - rb + 1 : 0;
+    }
+    // users to hand to the reducer after a piece with need `nd`: users from `next` on whose first block is < nd;
+    // returns their blocks and advances `next`
+    uint32_t users_before(uint32_t nd, uint32_t& next) const {
+        uint32_t blocks = 0;
+        while (next < BMAX && (npc[next] == 0 || bq[next] < nd)) {
+            blocks += nblocks(next);
+            ++next;
+        }
+        return blocks;
+    }
+    uint32_t nblocks(uint32_t b) const { return (npc[b] + 31) / 32; }  // 0 for an inactive user
     // chunk needs a mask: first chunk when lo is not tile aligned, last chunk when it runs past pos
     bool mask_first(uint32_t b) const { return (lo[b] & 31) != 0; }
     bool mask_last(uint32_t b) const { return ((t0[b] + nch[b] * KB) << 5) - 1 > (uint32_t)pos[b]; }

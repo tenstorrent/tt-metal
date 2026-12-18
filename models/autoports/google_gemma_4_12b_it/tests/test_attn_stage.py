@@ -621,7 +621,7 @@ def main():
                         ok &= same
                         log(
                             ("PASS" if same else "FAIL"),
-                            f"invariance layer {li} P={P} B={B} slot {slot}: bitwise {same} ({nd} differ, max {(o - base).abs().max().item():.3g}) lat {r['lat_us']}",
+                            f"invariance layer {li} P={P} B={B} slot {slot}: bitwise {same} ({nd} differ, max {(o - base).abs().max().item():.3g}) lat {r['lat_us']} {r['phases']}",
                         )
         if args.cases == "b16perf":
             for li in args.layers:
