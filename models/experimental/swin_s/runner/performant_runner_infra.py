@@ -10,8 +10,9 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_swin_transformer import (
     create_custom_mesh_preprocessor,
     preprocess_attn_mask,
 )
+from models.experimental.swin_s.tt.common import input_memory_config
 from models.experimental.swin_s.tt.tt_swin_transformer import TtSwinTransformer
-from models.common.utility_functions import divup, is_wormhole_b0
+from models.common.utility_functions import divup
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
 from models.experimental.swin_s.common import load_torch_model
@@ -77,12 +78,6 @@ class SwinSPerformanceRunnerInfra:
         self.torch_output_tensor = self.torch_model(self.torch_input_tensor).logits
 
     def _setup_l1_sharded_input(self, device, torch_input_tensor=None, channels=3, padded_channels=16):
-        if is_wormhole_b0():
-            core_grid = ttnn.CoreGrid(y=8, x=8)
-        else:
-            raise RuntimeError("Unsupported device: This implementation currently supports only Wormhole B0 devices.")
-
-        num_devices = device.get_num_devices()
         torch_input_tensor = self.torch_input_tensor if torch_input_tensor is None else torch_input_tensor
 
         n, c, h, w = torch_input_tensor.shape
@@ -91,11 +86,7 @@ class SwinSPerformanceRunnerInfra:
         if c == channels:
             c = padded_channels
 
-        input_mem_config = ttnn.create_sharded_memory_config(
-            [n, c, h, w],
-            ttnn.CoreGrid(x=8, y=8),
-            ttnn.ShardStrategy.HEIGHT,
-        )
+        input_mem_config = input_memory_config(device, [n, c, h, w])
         input_tensor = [torch_input_tensor[i].unsqueeze(0) for i in range(torch_input_tensor.shape[0])]
         tt_inputs_host = ttnn.from_host_shards(
             [ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT) for t in input_tensor], device.shape
@@ -105,6 +96,9 @@ class SwinSPerformanceRunnerInfra:
 
     def setup_dram_sharded_input(self, device, torch_input_tensor=None, mesh_mapper=None, mesh_composer=None):
         tt_inputs_host, input_mem_config = self._setup_l1_sharded_input(device)
+        if not input_mem_config.is_sharded():
+            # The model reads its input from DRAM: the host writes it to interleaved DRAM, which is copied to the input.
+            return tt_inputs_host, ttnn.DRAM_MEMORY_CONFIG, input_mem_config
         dram_grid_size = device.dram_grid_size()
         dram_shard_spec = ttnn.ShardSpec(
             ttnn.CoreRangeSet(
