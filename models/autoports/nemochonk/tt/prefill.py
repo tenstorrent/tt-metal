@@ -52,6 +52,10 @@ class Prefill:
                 if self.later_gdp_mode is not None and i >= self.ordered_layers:
                     mode = self.later_gdp_mode
                 pair = ProjectionPair(layer, mode=mode if kind == "M" else 0)
+                if kind == "*" and 32768 <= self.table.shape[-1] * 32 < 262144:
+                    pair.stage.parallel_select = True
+                    pair.stage.dual_sender = True
+                    pair.stage.prefetch_panels = True
                 if (
                     self.long_layout
                     and kind == "*"
