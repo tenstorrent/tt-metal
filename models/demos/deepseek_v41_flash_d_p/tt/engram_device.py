@@ -475,7 +475,16 @@ void kernel_main() {
             auto append = [&](uint32_t l, uint32_t slot, uint32_t t, uint32_t owner, uint32_t lr) {
                 const uint32_t group = (3 * l + owner % 3) * 176;
                 const uint32_t j = it[group];
+#if PIPELINE
+                // Interleaved pages advance by ROW_PAGE bytes after one turn across banks.
+                // A 64-byte aligned window leaves the six low bits for its bank number.
+                static_assert(NUM_DRAM_BANKS <= 64 && ROW_PAGE % 64 == 0);
+                const uint32_t page = lr / ROWS_PER_PAGE;
+                const uint32_t offset = page / NUM_DRAM_BANKS * ROW_PAGE + (lr % ROWS_PER_PAGE) * ROW_BYTES;
+                it[group + 1 + j] = (offset & ~63u) | (page % NUM_DRAM_BANKS);
+#else
                 it[group + 1 + j] = lr;
+#endif
                 it[group] = j + 1;
                 // Word 161 in each request stores the prefix length, including zero.
                 uint32_t ordinal = j;
@@ -810,6 +819,11 @@ void kernel_main() {
     const bool received = wait_min(ready, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
 #if PIPELINE
+    uint64_t bases[2][NUM_DRAM_BANKS];
+    for (uint32_t b = 0; b < NUM_DRAM_BANKS; ++b) {
+        bases[0][b] = T0.get_noc_addr(b);
+        bases[1][b] = T1.get_noc_addr(b);
+    }
     // Cache the request lists across both waves. No sender handles more than
     // 16 destinations on this mesh, including the single-link configuration.
     for (uint32_t m = 0; m < n_mine; ++m) {
@@ -834,11 +848,9 @@ void kernel_main() {
                 const uint32_t count = wave ? total - prefix : prefix;
                 const uint32_t dst = buf + (g & 1) * 160 * STAGE_BYTES;
                 for (uint32_t j = 0; j < count; ++j) {
-                    const uint32_t lr = request[g * 176 + 1 + j + (wave ? prefix : 0)];
-                    const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
-                    const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
-                                                : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
-                    noc_async_read(src, dst + j * STAGE_BYTES, STAGE_BYTES);
+                    const uint32_t address = request[g * 176 + 1 + j + (wave ? prefix : 0)];
+                    const uint64_t src = bases[g / 2][address & 63u] + (address & ~63u);
+                    noc_async_read<STAGE_BYTES>(src, dst + j * STAGE_BYTES, STAGE_BYTES);
                 }
                 for (uint32_t j = 0; j < previous; j += RPP) {
                     const uint32_t n = previous - j < RPP ? previous - j : RPP;
