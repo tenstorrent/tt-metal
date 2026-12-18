@@ -36,6 +36,7 @@ def bind(
     batch=1,
     input_stride=2240,
     output_stride=1024,
+    selected=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -65,7 +66,7 @@ def bind(
 
     peers = list(map(packed, workers))
     semaphores = [
-        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, plus_boundary if i <= 4 else cores, 0) for i in range(3, 8)
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, plus_boundary if i <= 4 else cores, 0) for i in range(3, 11)
     ]
 
     # All workers reserve the same CBs. Remote writes use the sender's own
@@ -76,6 +77,8 @@ def bind(
         return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=[fmt])
 
     fp = ttnn.float32
+    # Eight bytes per candidate plus histogram, output and prefix scratch.
+    stripe = -(-(table.shape[-1] * block_size) // 2048) * 32
     cbs = [
         cb(20, 8),
         cb(21, 16),
@@ -95,12 +98,30 @@ def bind(
         cb(35, 1),
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
+        cb(38, 4),
+        cb(39, 8),
+        cb(40, 4),
+        cb(41, 4),
+        cb(42, 4, fp),
+        cb(43, 12 + (stripe * 8 + 2047) // 2048),
+        cb(44, 1),
     ]
     read_rt, write_rt, compute_rt = (ttnn.RuntimeArgs() for _ in range(3))
     tensors = (pos, table, kv, ik_cache)
     common = [packed(boundary), y, *peers]
     for i, core in enumerate(workers):
-        read_rt[core.x][core.y] = [i, *common, q, k, v, iq, ik, mix, *(a.buffer_address() for a in tensors)]
+        read_rt[core.x][core.y] = [
+            i,
+            *common,
+            q,
+            k,
+            v,
+            iq,
+            ik,
+            mix,
+            *(a.buffer_address() for a in tensors),
+            selected.buffer_address() if selected is not None else 0,
+        ]
         write_rt[core.x][core.y] = [i, *common]
         compute_rt[core.x][core.y] = [i]
     ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]

@@ -58,6 +58,47 @@ ALWI void statistic() {
     cb_wait_front(Out, 1);
 }
 
+#ifdef TRISC_MATH
+inline sfpi::vFloat weight(uint32_t bits) { return sfpi::vFloat(__builtin_bit_cast(float, bits)); }
+inline void weighted_relu(uint32_t w01, uint32_t w23) {
+    // SFPU addressing advances two tile rows per register. Only row zero
+    // of each face is consumed, so leave the paired lane and other rows dead.
+    auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * weight(w01 << 16);
+    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * weight(w01 & 0xffff0000) + v;
+    v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * weight(w23 << 16) + v;
+    sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * weight(w23 & 0xffff0000) + v;
+}
+#endif
+
+ALWI void index_scores() {
+    uint32_t tiles = 0;
+    UNPACK(tiles = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(tiles = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(tiles = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    if (tiles == 0) {
+        return;
+    }
+    MATH(const auto lo = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(const auto hi = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    tilize_row<IQ_RM, IQ, 4>();
+    cb_wait_front(IQ, 4);
+    for (uint32_t i = 0; i < tiles; ++i) {
+        tilize_row<IK_RM, IK, 4>();
+        cb_wait_front(IK, 4);
+        configure(IK, IQ, RANK_SCORE);
+        tile_regs_acquire();
+        matmul_init(IQ, IK, 1);
+        for (uint32_t k = 0; k < 4; ++k) {
+            matmul_tiles(IQ, IK, k, k, 0);
+        }
+        binop_with_scalar_tile_init();
+        MATH((_llk_math_eltwise_unary_sfpu_params_(weighted_relu, 0, VectorMode::R, lo, hi)));
+        publish<RANK_SCORE>();
+        cb_pop_front(IK, 4);
+    }
+    cb_pop_front(IQ, 4);
+}
+
 ALWI void normalize() {
     cb_wait_front(LOGITS, 2);
     statistic<LOGITS, MAXIMUM, PoolType::MAX>();
@@ -97,6 +138,7 @@ void kernel_main() {
         cb_wait_front(COMBINE, 1);
     }
     for (uint32_t b = 0; b < batch; ++b) {
+        index_scores();
         tilize_row<Q_RM, Q, 8>();
         tilize_row<KV_RM, KV, 16>();
         cb_wait_front(Q, 8);

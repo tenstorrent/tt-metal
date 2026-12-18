@@ -91,20 +91,61 @@ void kernel_main() {
         } else {
             zero(query, 2048);
         }
+        cb_reserve_back(INFO, 1);
+        const auto info = get_write_ptr(INFO);
+        words(info)[0] = count;
+        if (count > TOPK) {
+            cb_reserve_back(IQ_RM, 4);
+            const auto iq = get_write_ptr(IQ_RM);
+            zero(iq, 8192);
+            noc_async_read(at(bx, get_arg_val<uint32_t>(72) + b * stride), info + 64, 32);
+            noc_async_read_barrier();
+            cb_push_back(INFO, 1);
+            // Head h goes to tile row 4*h. Four SFPU registers can then read
+            // all four dots for the same 16 keys, without permuting lanes.
+            for (uint32_t h = 0; h < 4; ++h) {
+                noc_async_read(at(bx, get_arg_val<uint32_t>(70) + b * stride + h * 256), iq + h * 1024, 256);
+            }
+            noc_async_read_barrier();
+            cb_push_back(IQ_RM, 4);
+            const auto begin = stripe_start(count, id);
+            const auto end = stripe_start(count, id + 1);
+            for (uint32_t i = begin; i < end; i += 32) {
+                cb_reserve_back(IK_RM, 4);
+                const auto dst = get_write_ptr(IK_RM);
+                const auto n = i + 32 <= count ? 32 : count - i;
+                for (uint32_t j = 0; j < n; ++j) {
+                    noc_async_read(keys.get_noc_addr(physical(i + j)), dst + j * 256, 256);
+                }
+                zero(dst + n * 256, (32 - n) * 256);
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, 4);
+            }
+            cb_wait_front(SELECTED, 1);
+            invalidate_l1_cache();
+            if (const auto addr = get_arg_val<uint32_t>(77)) {
+                // Optional device-check trace. Same interleaved layout as pos.
+                const auto debug = TensorAccessor(pa, addr, 8192);
+                noc_async_write(get_read_ptr(SELECTED), debug.get_noc_addr(b) + id * 128, 128);
+                noc_async_write_barrier();
+            }
+        } else {
+            cb_push_back(INFO, 1);
+        }
         cb_reserve_back(KV_RM, 16);
         const auto base = get_write_ptr(KV_RM);
         const uint32_t start = id * 32;
         const uint32_t valid = count <= start ? 0 : (count >= start + 32 ? 32 : count - start);
         for (uint32_t i = 0; i < valid; ++i) {
-            noc_async_read(cache.get_noc_addr(physical(start + i)), base + i * 1024, 1024);
+            const auto token = count > TOPK ? words(get_read_ptr(SELECTED))[i] : start + i;
+            noc_async_read(cache.get_noc_addr(physical(token)), base + i * 1024, 1024);
         }
         zero(base + valid * 1024, (32 - valid) * 1024);
         noc_async_read_barrier();
         cb_push_back(Q_RM, 8);
         cb_push_back(KV_RM, 16);
-        cb_reserve_back(INFO, 1);
-        // An inactive user has one zero-valued dummy token for a finite softmax.
-        words(get_write_ptr(INFO))[0] = active || id != 0 ? valid : 1;
-        cb_push_back(INFO, 1);
+        if (count > TOPK) {
+            cb_pop_front(SELECTED, 1);
+        }
     }
 }

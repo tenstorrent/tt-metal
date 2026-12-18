@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "noc.hpp"
+#include "radix.hpp"
+#include "ckernel.h"
+#include "ckernel_defs.h"
 
 void kernel_main() {
     using namespace dsa;
@@ -7,11 +9,29 @@ void kernel_main() {
     const auto id = get_arg_val<uint32_t>(0);
     const auto bx = get_arg_val<uint32_t>(1);
     const auto y = get_arg_val<uint32_t>(2);
+    Epoch epoch{};
+    cb_reserve_back(RADIX, 1);
     for (uint32_t b = 0; b < batch; ++b) {
         cb_wait_front(INFO, 1);
         invalidate_l1_cache();
-        const uint32_t valid = words(get_read_ptr(INFO))[0];
+        const auto info = words(get_read_ptr(INFO));
+        const uint32_t count = info[0];
+        const auto tiles = count > TOPK ? stripe_tiles(count, id) : 0;
+        ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, tiles);
+        ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, tiles);
+        ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, tiles);
+        if (tiles > 0) {
+            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info[16]);
+            ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, info[17]);
+        }
         cb_pop_front(INFO, 1);
+        if (count > TOPK) {
+            topk(id, count, epoch);
+        }
+        // One dummy zero row makes the inactive case a finite softmax.
+        const auto length = count ? count : 1;
+        const auto start = 32 * id;
+        const auto valid = length <= start ? 0 : (length >= start + 32 ? 32 : length - start);
         cb_wait_front(SCORES, 1);
         const auto s = get_read_ptr(SCORES);
         // Scatter FP32 head rows. Each worker owns a contiguous interval on

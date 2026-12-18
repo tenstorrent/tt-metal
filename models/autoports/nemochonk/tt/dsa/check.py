@@ -38,11 +38,31 @@ def projections(x, w):
     return q, kv, iq, ik, mix
 
 
-def run(mesh, inputs, w, gold, positions, block, timing):
+def extend(source, rows):
+    # No precomputed long-layer goldens are required for the sparse kernel
+    # stress test. Preserve real rows, then add distinct noisy cache rows.
+    if rows <= len(source):
+        return source
+    x = torch.empty((rows, source.shape[1]), dtype=torch.bfloat16)
+    sigma = source.std(0) * 0.1
+    x[: len(source)] = source
+    for i in range(len(source), rows, 8192):
+        a = x[i : i + 8192]
+        a.copy_(source[torch.arange(i, i + len(a)) % len(source)] + torch.randn(a.shape) * sigma)
+    return x
+
+
+def run(mesh, inputs, w, gold, positions, block, timing, ties=False):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
-    assert 0 < rows <= len(q)
+    assert rows > 0
+    if rows > len(q):
+        print("Using extended synthetic caches beyond real position", len(q) - 1)
+    kv = extend(kv, rows)
+    ik = extend(ik, rows)
+    if ties:
+        mix = torch.zeros_like(mix)
     n = -(-rows // block)
     perm = torch.randperm(batch * n).reshape(batch, n)
     table = F.pad(perm, (0, -n % 16)).int()
@@ -51,6 +71,7 @@ def run(mesh, inputs, w, gold, positions, block, timing):
     cache = torch.full((perm.numel() * block, 512), torch.nan, dtype=torch.bfloat16)
     keys = torch.full((len(cache), 128), torch.nan, dtype=torch.bfloat16)
     expected = []
+    reference_ids = {}
     vectors = []
     for user, p in enumerate(positions):
         if p == -1:
@@ -60,10 +81,18 @@ def run(mesh, inputs, w, gold, positions, block, timing):
         past = slots[user, :p]
         cache[past] = kv[:p].bfloat16()
         keys[past] = ik[:p].bfloat16()
-        v = torch.cat((kv[p], iq[p].flatten(), ik[p], F.pad(mix[p], (0, 60))))
-        vectors.append(torch.cat([q[p].reshape(4, 1024), v.expand(4, -1)], dim=1))
-        k, value = kv[: p + 1].bfloat16().float().chunk(2, -1)
-        attention = (q[p].bfloat16().float() @ k.T / 16).softmax(-1)
+        r = p % len(q)
+        v = torch.cat((kv[p], iq[r].flatten(), ik[p], F.pad(mix[r], (0, 60))))
+        vectors.append(torch.cat([q[r].reshape(4, 1024), v.expand(4, -1)], dim=1))
+        chosen = kv[: p + 1]
+        if p >= 2048:
+            scores = (iq[r].bfloat16().float() @ ik[: p + 1].bfloat16().float().T).relu()
+            scores = mix[r].bfloat16().float() @ scores
+            ids = scores.argsort(descending=True, stable=True)[:2048]
+            reference_ids[user] = ids
+            chosen = kv[ids]
+        k, value = chosen.bfloat16().float().chunk(2, -1)
+        attention = (q[r].bfloat16().float() @ k.T / 16).softmax(-1)
         expected.append(attention @ value)
 
     pages = -(-(batch * 2240) // 1024)
@@ -88,8 +117,9 @@ def run(mesh, inputs, w, gold, positions, block, timing):
         )
 
     state = list(map(upload, (pos, table, cache, keys)))
+    selected = upload(torch.full((batch, 2048), -1, dtype=torch.int32))
     addrs = [vectors_tt.buffer_address() + offset * 2 for offset in (0, 1024, 1280, 1536, 2048, 2176)]
-    part = bind(mesh, [], *addrs, out.buffer_address(), *state, block, batch=batch)
+    part = bind(mesh, [], *addrs, out.buffer_address(), *state, block, batch=batch, selected=selected)
     core = ttnn.CoreCoord(0, 1)
     send = ttnn.KernelDescriptor(
         kernel_source=str(KERNELS / "check_boundary.cpp"),
@@ -101,7 +131,7 @@ def run(mesh, inputs, w, gold, positions, block, timing):
     program = ttnn.ProgramDescriptor(kernels=[send, *part.kernels], cbs=part.cbs, semaphores=part.semaphores)
 
     def op():
-        ttnn.generic_op([vectors_tt, *state, out], program)
+        ttnn.generic_op([vectors_tt, *state, selected, out], program)
 
     print(f"positions {positions}, block {block}")
     op()
@@ -115,13 +145,27 @@ def run(mesh, inputs, w, gold, positions, block, timing):
 
     got = result()
     ok = True
+    if reference_ids:
+        rank_ids = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(selected)]
+        assert all(torch.equal(rank_ids[0], idx) for idx in rank_ids[1:])
+        for user, ids in reference_ids.items():
+            device_ids = rank_ids[0][user].long()
+            assert len(device_ids.unique()) == 2048 and 0 <= device_ids.min() and device_ids.max() <= positions[user]
+            overlap = int(torch.isin(ids, device_ids).sum())
+            print(f"row {user} indexer overlap {overlap}/2048 first {device_ids[:8].tolist()}")
+            ok &= overlap >= (2048 if ties else 2044)
     for user, p in enumerate(positions):
         if p < 0:
             ok &= bool((got[user] == 0).all())
             continue
         ok &= compare(f"row {user} attention", got[user], expected[user])
         projected = F.linear(got[user].flatten(), w("wo.weight"))
-        ok &= compare(f"row {user} projected", projected, gold["attention_output"][p])
+        target = (
+            gold["attention_output"][p]
+            if p < len(q) and not ties
+            else F.linear(expected[user].flatten(), w("wo.weight"))
+        )
+        ok &= compare(f"row {user} projected", projected, target)
         slot = slots[user, p]
         cache[slot] = kv[p].bfloat16()
         keys[slot] = ik[p].bfloat16()
@@ -144,6 +188,7 @@ def main():
     parser.add_argument("--block", type=int, default=32)
     parser.add_argument("--batch", action="store_true")
     parser.add_argument("--timing", action="store_true")
+    parser.add_argument("--ties", action="store_true")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(27)
@@ -159,7 +204,7 @@ def main():
     try:
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
-            assert run(mesh, inputs, w, gold, case, a.block, a.timing)
+            assert run(mesh, inputs, w, gold, case, a.block, a.timing, a.ties)
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -7,5 +7,12 @@ constexpr uint32_t Q_RM = 20, KV_RM = 21, Q = 22, KV = 23, SCORES = 24;
 constexpr uint32_t LOGITS = 25, ONES = 26, MAXIMUM = 27, EXP = 28, INV_SUM = 29;
 constexpr uint32_t PROBS = 30, P = 31, PV = 32, PARTIALS = 33, COMBINE = 34, OUT = 35;
 constexpr uint32_t INFO = 36, SCRATCH = 37;
-constexpr uint32_t N = 64;
+constexpr uint32_t IQ_RM = 38, IK_RM = 39, IQ = 40, IK = 41, RANK_SCORE = 42, RADIX = 43, SELECTED = 44;
+constexpr uint32_t N = 64, TOPK = 2048;
+
+// Split only on 32-token boundaries. Ties are ordered by worker, then by position.
+constexpr uint32_t stripe_start(uint32_t count, uint32_t id) { return ((count + 31) / 32 * id / N) * 32; }
+constexpr uint32_t stripe_tiles(uint32_t count, uint32_t id) {
+    return (stripe_start(count, id + 1) - stripe_start(count, id)) / 32;
+}
 }  // namespace dsa
