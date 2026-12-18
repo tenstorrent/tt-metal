@@ -19,7 +19,11 @@ from tests.ttnn.utils.docstring_support import (
     docstring_sharded_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.conv.conv_test_utils import docstring_sharded_input_config
+from tests.ttnn.unit_tests.operations.conv.conv_test_utils import (
+    check_docstring_says,
+    docstring_sharded_input_config,
+    placement,
+)
 
 from tests.ttnn.nightly.unit_tests.operations.conv.test_conv_transpose2d import (
     run_conv_transpose2d,
@@ -645,6 +649,18 @@ def test_prepare_conv_transpose2d_weights_rejects_zero_params(device, override, 
 _DOC_BATCH, _DOC_OUT_CHANNELS, _DOC_HEIGHT, _DOC_WIDTH = 1, 64, 8, 8
 
 
+def _torch_conv_transpose2d(x, w, b, stride, padding, output_padding):
+    """The transposed convolution for [pad_height, pad_width] or [pad_top, pad_bottom, pad_left, pad_right] padding: the
+    unpadded result with `output_padding` rows and columns added at the bottom and the right, cropped by the padding."""
+    pad_top, pad_bottom, pad_left, pad_right = (
+        padding if len(padding) == 4 else (padding[0], padding[0], padding[1], padding[1])
+    )
+    full = torch.nn.functional.conv_transpose2d(x, w, stride=stride)
+    full = torch.nn.functional.pad(full, (0, output_padding[1], 0, output_padding[0]))
+    height, width = full.shape[2] - pad_top - pad_bottom, full.shape[3] - pad_left - pad_right
+    return full[:, :, pad_top : pad_top + height, pad_left : pad_left + width] + b.reshape(1, -1, 1, 1)
+
+
 def _docstring_conv_transpose2d(
     device,
     *,
@@ -658,12 +674,21 @@ def _docstring_conv_transpose2d(
     output_dtype=ttnn.bfloat16,
     output_layout=ttnn.TILE_LAYOUT,
     prepared=None,
+    kernel_size=4,
+    stride=2,
+    padding=(1, 1),
+    output_padding=(0, 0),
+    mirror_kernel=True,
+    shard_layout=None,
+    dram_slice_config=None,
+    memory_config=None,
 ):
-    """Runs a 4x4, stride-2 ttnn.conv_transpose2d with a bias, given on the host or as `prepared` device tensors, and
-    returns the weights and bias it prepared."""
+    """Runs a ttnn.conv_transpose2d with a square kernel and a bias, given on the host or as `prepared` device tensors,
+    and returns its output, output height and width, and the weights and bias it prepared. With `mirror_kernel` False,
+    it passes host weights that are already flipped."""
     torch.manual_seed(0)
     x = torch.randn(_DOC_BATCH, in_channels, _DOC_HEIGHT, _DOC_WIDTH)
-    w = torch.randn(in_channels, _DOC_OUT_CHANNELS, 4, 4)
+    w = torch.randn(in_channels, _DOC_OUT_CHANNELS, kernel_size, kernel_size)
     b = torch.randn(_DOC_OUT_CHANNELS)
     nhwc = x.permute(0, 2, 3, 1)
     if input_memory_config.is_sharded():
@@ -675,7 +700,9 @@ def _docstring_conv_transpose2d(
         input_tensor=input_tensor,
         weight_tensor=prepared[0]
         if prepared
-        else ttnn.from_torch(w, dtype=host_weights_dtype, layout=host_weights_layout),
+        else ttnn.from_torch(
+            w if mirror_kernel else torch.flip(w, [2, 3]), dtype=host_weights_dtype, layout=host_weights_layout
+        ),
         bias_tensor=prepared[1]
         if prepared
         else ttnn.from_torch(b.reshape(1, 1, 1, -1), dtype=host_weights_dtype, layout=host_weights_layout),
@@ -685,11 +712,17 @@ def _docstring_conv_transpose2d(
         batch_size=_DOC_BATCH,
         input_height=_DOC_HEIGHT,
         input_width=_DOC_WIDTH,
-        kernel_size=(4, 4),
-        stride=(2, 2),
-        padding=(1, 1),
+        kernel_size=(kernel_size, kernel_size),
+        stride=(stride, stride),
+        padding=padding,
+        output_padding=output_padding,
         dtype=output_dtype,
-        conv_config=ttnn.Conv2dConfig(weights_dtype=weights_dtype, output_layout=output_layout),
+        conv_config=ttnn.Conv2dConfig(
+            weights_dtype=weights_dtype, output_layout=output_layout, shard_layout=shard_layout
+        ),
+        memory_config=memory_config,
+        dram_slice_config=dram_slice_config,
+        mirror_kernel=mirror_kernel,
         return_output_dim=True,
         return_weights_and_bias=True,
     )
@@ -697,7 +730,7 @@ def _docstring_conv_transpose2d(
     assert output.dtype == output_dtype
     assert output.layout == output_layout
     result = ttnn.to_torch(output).float().reshape(_DOC_BATCH, output_height, output_width, _DOC_OUT_CHANNELS)
-    expected = torch.nn.functional.conv_transpose2d(x, w, b, stride=2, padding=1)
+    expected = _torch_conv_transpose2d(x, w, b, stride, padding, output_padding)
     actual = result.permute(0, 3, 1, 2)
     # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
     # largest error by a fraction of the largest output.
@@ -705,7 +738,7 @@ def _docstring_conv_transpose2d(
     for channel in range(expected.shape[1]):
         assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
     assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
-    return weights, bias
+    return output, (output_height, output_width), (weights, bias)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
@@ -753,7 +786,7 @@ def test_conv_transpose2d_docstring_host_weights(device, dtype, layout):
     """Passes host weights and a host bias in every dtype and layout the ttnn.conv_transpose2d docstring lists. Without
     conv_config.weights_dtype, they are prepared in their own dtype."""
     check_readable(dtype, layout)
-    weights, bias = _docstring_conv_transpose2d(device, host_weights_dtype=dtype, host_weights_layout=layout)
+    _, _, (weights, bias) = _docstring_conv_transpose2d(device, host_weights_dtype=dtype, host_weights_layout=layout)
     assert weights.dtype == dtype
     assert bias.dtype == dtype
 
@@ -766,8 +799,127 @@ def test_conv_transpose2d_docstring_host_weights(device, dtype, layout):
 def test_conv_transpose2d_docstring_prepared_weights(device, dtype, layout):
     """Prepares the weights and bias in every conv_config.weights_dtype the ttnn.conv_transpose2d docstring lists."""
     check_readable(dtype, layout)
-    weights, bias = _docstring_conv_transpose2d(device, weights_dtype=dtype)
+    _, _, (weights, bias) = _docstring_conv_transpose2d(device, weights_dtype=dtype)
     assert (weights.dtype, weights.layout) == (dtype, layout)
     assert (bias.dtype, bias.layout) == (dtype, layout)
     # The prepared weights and bias work as inputs to a later call with the same arguments.
     _docstring_conv_transpose2d(device, weights_dtype=dtype, prepared=(weights, bias))
+
+
+# Where the output goes on each path, as the ttnn.conv_transpose2d docstring describes it. Each case names the docstring
+# sentence it checks, so it fails once that sentence changes.
+_RUNS_IN_L1 = (
+    "With `dram_slice_config` ``ttnn.Conv2dL1FullSliceConfig`` or a DRAM slice config with `num_slices` 1, or with no "
+    "`dram_slice_config` and an input in L1, the convolution runs in L1"
+)
+_ZERO_SLICES = "A DRAM slice config with `num_slices` 0 chooses the count, and runs in L1 when one slice is enough"
+_MATMUL = "runs as a matmul instead, whatever the slice config, unless `conv_config.shard_layout` is WIDTH_SHARDED"
+_OUTPUT = "L1 sharded when the convolution runs in L1, and DRAM interleaved when it slices through DRAM"
+_MATMUL_OUTPUT = (
+    "As a matmul, L1 sharded when the input is sharded or `conv_config.shard_layout` is set, and DRAM interleaved "
+    "otherwise"
+)
+_MEMORY_CONFIG = "`memory_config` sets it when the convolution runs in L1 or as a matmul"
+_HS, _WS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.TensorMemoryLayout.WIDTH_SHARDED
+_ONE_SLICE = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=1)
+_ZERO_SLICE_COUNT = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=0)
+# A 1x1 transposed convolution with stride 1, no padding and dilation 1 runs as a matmul.
+_MATMUL_KERNEL = dict(kernel_size=1, stride=1, padding=(0, 0))
+_DOC_PLACEMENT_CASES = {
+    # case: (docstring sentence, input placement, other arguments, expected output placement)
+    "l1_input": (_OUTPUT, "L1", {}, "L1 sharded"),
+    "dram_input": (_OUTPUT, "DRAM", {}, "DRAM interleaved"),
+    "dram_input_l1_full": (_RUNS_IN_L1, "DRAM", dict(dram_slice_config=ttnn.Conv2dL1FullSliceConfig), "L1 sharded"),
+    "dram_input_one_slice": (_RUNS_IN_L1, "DRAM", dict(dram_slice_config=_ONE_SLICE), "L1 sharded"),
+    # One slice is enough for this convolution. Choosing the count needs conv_config.weights_dtype.
+    "dram_input_zero_slices": (
+        _ZERO_SLICES,
+        "DRAM",
+        dict(dram_slice_config=_ZERO_SLICE_COUNT, weights_dtype=ttnn.bfloat16),
+        "L1 sharded",
+    ),
+    "matmul_dram_input": (_MATMUL_OUTPUT, "DRAM", _MATMUL_KERNEL, "DRAM interleaved"),
+    "matmul_l1_input": (_MATMUL_OUTPUT, "L1", _MATMUL_KERNEL, "DRAM interleaved"),
+    "matmul_sharded_input": (_MATMUL_OUTPUT, "HEIGHT_SHARDED", _MATMUL_KERNEL, "L1 sharded"),
+    "matmul_shard_layout": (_MATMUL_OUTPUT, "DRAM", dict(**_MATMUL_KERNEL, shard_layout=_HS), "L1 sharded"),
+    # A matmul, so the L1 slice config doesn't give an L1 sharded output.
+    "matmul_l1_full": (
+        _MATMUL,
+        "DRAM",
+        dict(**_MATMUL_KERNEL, dram_slice_config=ttnn.Conv2dL1FullSliceConfig),
+        "DRAM interleaved",
+    ),
+    # Not a matmul, so the DRAM input slices through DRAM instead of giving an L1 sharded output.
+    "width_sharded_not_matmul": (_MATMUL, "DRAM", dict(**_MATMUL_KERNEL, shard_layout=_WS), "DRAM interleaved"),
+    "l1_memory_config": (_MEMORY_CONFIG, "L1", dict(memory_config=ttnn.DRAM_MEMORY_CONFIG), "DRAM interleaved"),
+    "matmul_memory_config": (
+        _MEMORY_CONFIG,
+        "DRAM",
+        dict(**_MATMUL_KERNEL, memory_config=ttnn.L1_MEMORY_CONFIG),
+        "L1 interleaved",
+    ),
+}
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "sentence, input_placement, arguments, expected",
+    list(_DOC_PLACEMENT_CASES.values()),
+    ids=list(_DOC_PLACEMENT_CASES),
+)
+def test_conv_transpose2d_docstring_output_placement(device, sentence, input_placement, arguments, expected):
+    """Runs each path the ttnn.conv_transpose2d docstring describes and checks where the output goes."""
+    check_docstring_says(ttnn.conv_transpose2d, sentence)
+    if input_placement == "HEIGHT_SHARDED":
+        rows = _DOC_BATCH * _DOC_HEIGHT * _DOC_WIDTH
+        input_memory_config = docstring_sharded_input_config(_HS, ttnn.BufferType.L1, rows, 32)
+    else:
+        input_memory_config = interleaved_memory_config(getattr(ttnn.BufferType, input_placement))
+    output, _, _ = _docstring_conv_transpose2d(device, input_memory_config=input_memory_config, **arguments)
+    assert placement(output) == expected
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.conv_transpose2d))
+@pytest.mark.parametrize(
+    "padding, output_padding",
+    [((1, 1), (1, 1)), ((1, 2, 0, 1), (1, 1)), ((2, 0, 1, 1), (1, 0))],
+    ids=["two_values", "four_values", "four_values_output_padding_height"],
+)
+def test_conv_transpose2d_docstring_padding(device, buffer_type, padding, output_padding):
+    """Runs both padding forms the ttnn.conv_transpose2d docstring lists, with output_padding, and checks the output
+    height and width against the docstring's formulas."""
+    check_readable(buffer_type)
+    check_docstring_says(
+        ttnn.conv_transpose2d,
+        "output_height = (input_height - 1) * stride[0] - (pad_top + pad_bottom) + dilation[0] * (kernel_size[0] - 1) "
+        "+ output_padding[0] + 1",
+    )
+    check_docstring_says(
+        ttnn.conv_transpose2d,
+        "output_width = (input_width - 1) * stride[1] - (pad_left + pad_right) + dilation[1] * (kernel_size[1] - 1) "
+        "+ output_padding[1] + 1",
+    )
+    _, output_size, _ = _docstring_conv_transpose2d(
+        device,
+        input_memory_config=interleaved_memory_config(buffer_type),
+        padding=padding,
+        output_padding=output_padding,
+    )
+    pad_top, pad_bottom, pad_left, pad_right = (
+        padding if len(padding) == 4 else (padding[0], padding[0], padding[1], padding[1])
+    )
+    # The formulas with the helper's kernel_size 4, stride 2 and dilation 1.
+    assert output_size == (
+        (_DOC_HEIGHT - 1) * 2 - (pad_top + pad_bottom) + 1 * (4 - 1) + output_padding[0] + 1,
+        (_DOC_WIDTH - 1) * 2 - (pad_left + pad_right) + 1 * (4 - 1) + output_padding[1] + 1,
+    )
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.conv_transpose2d))
+def test_conv_transpose2d_docstring_mirror_kernel(device, buffer_type):
+    """Passes host weights already flipped along their height and width, with mirror_kernel False."""
+    check_readable(buffer_type)
+    check_docstring_says(ttnn.conv_transpose2d, "Pass `False` for host weights that are already flipped")
+    _docstring_conv_transpose2d(device, input_memory_config=interleaved_memory_config(buffer_type), mirror_kernel=False)
