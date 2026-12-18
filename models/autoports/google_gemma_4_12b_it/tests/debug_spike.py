@@ -126,7 +126,7 @@ def main():
                 if li < core.n_layers:
                     xs.append(read_x(core, dev, th)[0].clone())
                     xns.append(read_xn(core, th)[0].clone())
-                    if args.kv:
+                    if args.kv and p in args.pos:
                         k, v = kv[li]
                         grp = layout.group_of(li)
                         blk = int(tables[layout.layer_group[li]][0, p // grp.block_size])
