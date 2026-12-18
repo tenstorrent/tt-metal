@@ -7,6 +7,7 @@
 // (mock Wormhole).
 
 #include <gtest/gtest.h>
+#include <string>
 #include <vector>
 
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -20,8 +21,12 @@
 namespace tt::tt_metal::experimental {
 namespace {
 
+using test_helpers::BindTensorParameterToKernel;
+using test_helpers::MakeMinimalGen1ComputeKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
+using test_helpers::MakeShardedTensorParameter;
+using test_helpers::ProgramSpecTestBlackhole;
 using test_helpers::ProgramSpecTestGen1;
 
 // Test helper (not a public API): a ProgramSpec with one DM kernel of source `source` on node (0, 0).
@@ -131,6 +136,63 @@ void kernel_main() {}
 TEST_F(ProgramSpecTestGen1, CPU_NoPageIsValidOnANodeWithoutABank) {
     // A node outside the tensor's shard grid holds no tensor data.
     Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kNoBankSource));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+// Test helper (not a public API): a ProgramSpec that runs `kernel` in LLK debug mode on node (0, 0), with a sharded
+// TensorParameter "t" bound as "t".
+ProgramSpec MakeLlkDebugProgramSpecBindingT(KernelSpec kernel) {
+    kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    BindTensorParameterToKernel(kernel, "t", "t");
+    const std::string kernel_name = kernel.unique_id.get();
+    return ProgramSpec{
+        .name = "lta_page_check",
+        .kernels = {kernel},
+        .tensor_parameters = {MakeShardedTensorParameter("t", Shape{3 * 32, 32}, {2 * 32, 32}, /*num_cores=*/2)},
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {kernel_name})},
+    };
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_ElementAccessCompilesInLlkDebugMode) {
+    // A DM kernel in LLK debug mode compiles element access to a sharded LocalTensorAccessor, with the page check.
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    t[0] = t[1];
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestBlackhole, CPU_LlkOperandOfALocalTensorAccessorCompilesInLlkDebugMode) {
+    // A compute kernel in LLK debug mode compiles an LLK op on a LocalTensorAccessor operand, with the page check.
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    using Op = LLKOperandFrom<tensor::t>;
+    compute_kernel_hw_startup(Op{0}, Op{0}, Op{0});
+    ckernel::experimental::add_init(Op{0}, /*acc_to_dest=*/false);
+    tile_regs_acquire();
+    ckernel::experimental::add_tiles(t.operand<Op>(), t.operand<Op>(), 0, 1, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    ckernel::experimental::pack_tile(t.operand<Op>(), 0, 0);
+    tile_regs_release();
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
 
     EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
 }

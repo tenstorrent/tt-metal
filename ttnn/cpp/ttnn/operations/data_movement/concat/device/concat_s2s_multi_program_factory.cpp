@@ -319,6 +319,8 @@ ttnn::device_operation::ProgramArtifacts ConcatS2SMultiProgramFactory::create_pr
                     .members = input_accessor_names,
                 },
             },
+        // The copies read and write whole shards, padding pages included.
+        .llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE,
     };
 
     Group<KernelSpec> kernels;

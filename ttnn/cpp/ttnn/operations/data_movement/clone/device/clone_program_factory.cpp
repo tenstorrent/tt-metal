@@ -206,6 +206,11 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
         .runtime_arg_schema = {.runtime_arg_names = rta_names},
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
+    if (shards_in_l1) {
+        // The L1-sharded kernels copy whole shards, padding pages included.
+        reader.advanced_options.llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE;
+        writer.advanced_options.llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE;
+    }
     spec.kernels.push_back(reader);
     spec.kernels.push_back(writer);
 

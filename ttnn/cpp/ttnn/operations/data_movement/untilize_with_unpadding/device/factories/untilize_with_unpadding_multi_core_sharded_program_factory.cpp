@@ -238,6 +238,8 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
             .tensor_parameter_name = SH_OUTPUT,
             .accessor_name = "out",
         }};
+        // The writer writes whole rows of the output shard, padding pages included.
+        writer.advanced_options.llk_debug_mode = tt::tt_metal::experimental::LLKDebugMode::DISABLE;
         if (unpad_tensor_w_16) {
             writer.runtime_arg_schema = {.runtime_arg_names = {"num_padded_tiles_per_core"}};
         } else {

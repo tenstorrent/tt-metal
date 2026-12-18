@@ -1174,6 +1174,9 @@ ProgramArtifacts create_native_artifacts(
         .runtime_arg_schema = {.runtime_arg_names = writer_rt_names},
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
+    // The reader and writer move whole tiles of resident shards, padding pages included.
+    reader_spec.advanced_options.llk_debug_mode = m2::experimental::LLKDebugMode::DISABLE;
+    writer_spec.advanced_options.llk_debug_mode = m2::experimental::LLKDebugMode::DISABLE;
 
     // Compute: consumes pre_lhs/pre_rhs, produces out. When an operand has activations, the kernel both
     // produces (PREPROCESS writes) and consumes (binary op reads) its post DFB — a self-loop pair
