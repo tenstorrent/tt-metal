@@ -63,7 +63,9 @@ class PrefillMatmul:
         # fwd: 16 bank-adjacent reader cores (tt/cores.py m_cores) read the weight and forward it to the compute cores
         # (500 GB/s measured with 16 such readers, logs/probe_dram3.log); direct: every core reads its own columns
         self.mode = os.environ.get("GEMMA4_PMM_MODE", "fwd")
-        self.stage_blocks = int(os.environ.get("GEMMA4_PMM_STAGE", 2))
+        self.stage_bytes = int(os.environ.get("GEMMA4_PMM_STAGE_BYTES", 400_000))
+        self.f_env = int(os.environ.get("GEMMA4_PMM_F", 0))
+        self.null_compute = os.environ.get("GEMMA4_PMM_NULL_COMPUTE") == "1"  # probe only
         self.readers = m_cores(dev)
         rset = {(c.x, c.y) for c in self.readers}
         self.workers = [c for c in self.cores if (c.x, c.y) not in rset]
@@ -155,7 +157,7 @@ class PrefillMatmul:
         )
         cc.unpack_to_dest_mode = vec(modes) if vec else modes
         kc = ttnn.KernelDescriptor(
-            kernel_source=COMPUTE,
+            kernel_source=os.path.join(KDIR, "pmm_null_compute.cpp") if self.null_compute else COMPUTE,
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=crs,
             compile_time_args=compute_args,
@@ -282,18 +284,27 @@ class PrefillMatmul:
             n_dests=len(self.cores) - 1,
             n_ready=len(comp) - 1,
         )
-        named1 = dict(mb=mb, kt=Kt, bw=bw, nkb=nkb, nmb=nmb, pn=pn)
+        # K blocks per forwarded unit: units of >= 32 KB keep the per-unit handshakes cheap
+        f = self.f_env or next(
+            (d for d in (1, 2, 3, 4) if nkb % d == 0 and d * bw * pn * WTB >= 32768), 4 if nkb % 4 == 0 else 1
+        )
+        ub = f * bw * pn * WTB
+        nstu = max(2, min(12, self.stage_bytes // ub))
+        max_if = min(nstu, 15 // f)
+        named1 = dict(mb=mb, kt=Kt, bw=bw, nkb=nkb, nmb=nmb, pn=pn, f=f)
         namedr = dict(
             bw=bw,
+            f=f,
             nkb=nkb,
             nmb=nmb,
             pn=pn,
             per_bank=Nt // 8,
             w_tile_bytes=WTB,
-            in1_slots=self.in1_blocks,
-            stage_blocks=self.stage_blocks,
+            stage_units=nstu,
             max_recv=maxr,
+            max_inflight=max_if,
         )
+        namedf = dict(bw=bw, f=f, nkb=nkb, nmb=nmb, pn=pn, w_tile_bytes=WTB, in1_slots=self.in1_blocks, max_recv=maxr)
 
         def kd(src, crs, named, rt, ncommon, proc, noc):
             return ttnn.KernelDescriptor(
@@ -311,21 +322,20 @@ class PrefillMatmul:
         k0 = kd("pmm_in0.cpp", ccrs, named0, rt0, 2, R0, ttnn.NOC.NOC_1)
         k1 = kd("pmm_wrecv.cpp", ccrs, named1, rt1, 2, R1, ttnn.NOC.NOC_0)
         kr = kd("pmm_wread.cpp", rcrs, namedr, rtr, 1, R1, ttnn.NOC.NOC_0)
+        kf = kd("pmm_wfwd.cpp", rcrs, namedf, rtr, 0, R0, ttnn.NOC.NOC_1)
         kc = self._compute(ccrs, mb, nmb, nkb, pn, sh, sw, act)
-        unitb = bw * pn * WTB
         cbs = [
             # on every core, first, so their addresses agree everywhere (readers write into CB_IN1 by address,
             # the activation multicast covers the reader cores' CB_IN0)
             _cb(self.crs, 0, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
-            _cb(self.crs, 1, self.in1_blocks * bw * pn, ttnn.bfloat8_b, WTB),
+            _cb(self.crs, 1, self.in1_blocks * f * bw * pn, ttnn.bfloat8_b, WTB),
             _cb(_crs([sender]), 2, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
             _cb(ccrs, 4, mb * pn, ttnn.bfloat16, ATB),
             _cb(ccrs, 5, mb * pn, ttnn.float32, FTB),
-            _cb(rcrs, 6, self.stage_blocks * maxr * bw * pn, ttnn.bfloat8_b, WTB),
+            _cb(rcrs, 6, nstu * f * bw * pn, ttnn.bfloat8_b, WTB),
         ]
-        assert unitb * maxr * self.stage_blocks < 700_000
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(4)]
-        self._progs[key] = ([k0, k1, kr, kc], cbs, sems)
+        self._progs[key] = ([k0, k1, kr, kf, kc], cbs, sems)
         return self._progs[key]
 
     def __call__(self, x, w, act=None, out=None):
@@ -338,7 +348,7 @@ class PrefillMatmul:
             )
         kernels[0].common_runtime_args = [x.buffer_address(), out.buffer_address()]
         kernels[1].common_runtime_args = [w.buffer_address(), x.buffer_address()]
-        if len(kernels) == 4:
+        if len(kernels) == 5:
             kernels[2].common_runtime_args = [w.buffer_address()]
         pd = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
         return ttnn.generic_op([x, w, out], pd)
