@@ -46,6 +46,12 @@ def main():
             m = NemoChonk(mesh, max_slots=1)
         nb = (max(lens) + 127) // 128 + 1
         m.allocate_caches(num_kv_blocks=nb, block_size=128)
+        if os.environ.get("NEMO_RESERVE", "1") == "1":
+            # as served: the decode step's residents occupy the top 320 KB of every core (doc/DESIGN.md L1 contract)
+            from ..tt.gdp.chunked import reserve_decode_l1
+
+            _resv = reserve_decode_l1(mesh)  # noqa: F841 (kept alive for the whole bench)
+            print("decode L1 reservation: on (NEMO_RESERVE=0 to measure without)", flush=True)
         pt = torch.arange(nb, dtype=torch.int32)
         g = torch.Generator().manual_seed(0)
         for L in lens:
