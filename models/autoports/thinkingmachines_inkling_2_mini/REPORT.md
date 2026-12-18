@@ -1,4 +1,4 @@
-Current item: accelerate the inner products in decode and distributed QKV | started 2026-12-18 20:40:07 UTC | next: measure activation traffic gains and inspect 32K precision results | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
+Current item: add genuine SWE prompts and model-written continuations to FP32 controls | started 2026-12-18 20:42:44 UTC | next: amortize decode exchanges and gather timings with convolution | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1622,3 +1622,15 @@ At 04fbf8f5b00 the full attention option and all four CPU checks took 0.016 h th
 B1 at 17e95aa29d1 spends 538 and 202 µs in QKV and WO. At 1350 MHz, 48 visits × (72+24) tiles × 64 cycles is 218 µs on each critical worker, before read overlap and rounding. Measure one Blackhole math micro-op per complete reuse row and a single inner loop per 24 or 8 K tiles instead of separate destination updates. Estimate 0.05 h implementation and 0.035 device h. Removing 25–50 cycles per iteration saves 85–171 µs.
 
 At 0531c68f956, controlled front and MLP for 2048 rows at visit 18 took 8.204 and 1.706 ms without the transport changes and 6.861 and 1.352 ms after both. The activation gathering strategy especially changes the front timings. Test evaluating high and low rows of each projection together. This halves dispatches from 144 to 72 per result tile, preserving the 72 input-channel tiles in order. With 4480 result tiles on 96 workers and 50 dispatch cycles hidden, expect ~124 µs per projection. Also test one final flushed atomic per three 4096-byte packets at each distribution destination. At 14.16 MB across both launches on the busy link that eliminates 2304 waits, ~171 µs at 100 cycles each. Estimate 0.07 h implementation plus 0.04 device h.
+
+### Standalone sums and controlled activation distribution
+
+At 65fc4748e51 (0.0086 device h) coalesced acknowledgements passed 162/162 exact full-tensor comparisons, including seven fresh-input replays per shape. The pinned stack offers two links on all eight directed edges with payloads up to 4352 bytes. The 2048-token FP32 sum without convolution took 499.39/450.43/456.62 µs for groups of 4/8/16. With eight, effective bandwidth per link was 20.95 GB/s, up from 9.13. Saving 583 µs against cb4872ea63f is above the 128 µs conservative estimate. Verify the fused convolution before selecting a group.
+
+At 0531c68f956 a further 120 exact comparisons passed (0.043 device h). At 2048 rows, visit 18 front / MLP in µs was 8204/1706 in the baseline, 7724/1708 with pulls, 6822/1358 with streaming, 6861/1352 with both. Visit 23 front was 8316, 9638, 7054 and 6977 respectively. Keep streaming for controlled visits, given 1.26–1.38 ms front gains vs. 1–1.6 ms expected. Pull measurements change sign with shape. Visits 5 and 47 with three plain projections both benefited from streaming and pulls, reaching 4324 / 4659 µs vs. 5993 / 7160 replicated. One-input plain QKV at visit 0 was faster replicated (1746 vs. 2561 µs).
+
+### QKV diagnostic and new reference samples
+
+At b6aaf234010 (0.021 device h) eight QKV planes reduced changed expert sets in the initial 128×48 visits to 952. Across 553 short positions KL mean 0.011522, p95 0.022326, top-1 96.93%. Matched 436 positions 0.006510 / 0.017620 / 97.71%. B1/B16 32K diagnostic 14.1299/61.6169 ms. Long-context comparison queued.
+
+Add independent FP32 checks from the original served SWE smoke run without replacing any reference. Use the first reply with the complete system and user prompt. Then take the first replies of length ≥512 after 8192 and 32768 input tokens, scoring the first 512 model-written tokens. These are recorded indices 0, 5 and 18, selected by length before scoring. Never count tool output. Estimate 0.05 h setup and 1.35 CPU wall h at five threads, extrapolated from the 32K FP32 reordering diagnostic. Keep input records and generated tensors local.

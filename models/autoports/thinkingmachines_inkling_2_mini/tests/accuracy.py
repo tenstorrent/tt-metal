@@ -144,7 +144,12 @@ def run(mesh, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--datasets", nargs="+", choices=("short", "long", "long131k", "long512k"), default=["short"])
+    parser.add_argument(
+        "--datasets",
+        nargs="+",
+        choices=("short", "long", "long131k", "long512k", "agent_first", "agent10k", "agent32k"),
+        default=["short"],
+    )
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--pool", type=int, default=131072)
     parser.add_argument("--controls", type=Path, help="Also run the offline controls for tests.served")
