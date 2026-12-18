@@ -1,4 +1,4 @@
-Current item: Stagger gate and latent reads within a ready panel | Started 2026-12-18T11:14:55Z | Next: Mixed request replay and B1 DRAM | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
+Current item: Long DSA intermediate cutoff and GPQA qualification | Started 2026-12-18T11:16:25Z | Next: Seeded companion correctness | B1 32768 decode DRAM utilization: 65.523% forward, 65.325% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1434,3 +1434,5 @@ Real 512-token fp32 route sets repeated to compare group occupancy, 28 layers at
 11:14 UTC. CPU route and profile reconstruction verified 1797590741, 1797591487 and 1797590650. C32768 B16 sampled 120.84 unique experts per layer. Per-stage gaps in ms GDP 2.252, DSA 1.534, MoE 4.376. C32768 B1 sampled corresponding gaps 0.797, 0.786, 1.063. At T32768 GDP/DSA/MoE FPU utilization 16.55/4.38/10.72%, gaps 1.071/1.205/2.846 s. DSA short readback control 1797592211 exact, 1.905/2.696/2.715/3.806/4.050/6.038 µs/token at prefixes 0/2027/2048/8192/16384/32384.
 
 Projection experiment estimate 0.14 h. Four pieces reduce latency to first dot product, but every first piece is also drawn from just 4 of the 16 producers. At T2048 40 consumers reading the same 49152 B at once from four sources take at least 11.38 µs, versus 2.84 from all sixteen. Rotate physical source by four per tile row and stagger consumption within each ready 128-row block. The average bandwidth floor remains 728 µs. At 1160 µs measured on the gate worker, target 50–150 µs of the difference. Test rotating latent rows only as well as every consumer. Gate readiness must wait until every permuted row has been written, and source reuse until every read has completed.
+
+11:16 UTC. Diagonal mapping at f9f59ecdf4d, 2720 CPU scheduling cases covering 1–4096 rows, complete, partial and reused panels. Each lane fetches each of its rows exactly once and each completed gate slice is signalled exactly once. I also caught the T4096 compile guard, now checking the 16 actual panels (rows rounded up by input panel size). DSA estimate 0.16 h to exchange histograms once more at 65536 keys per shard. CPU L48 six-region stress reduced pressure tiles 212601→189682 and overflows 569→270 while retaining identical IDs. Check 524288 and 1048064 with full transport.

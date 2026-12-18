@@ -1116,3 +1116,28 @@ reuse even when the worker switches to a direct read. A host check
 of the same credit functions passed 4800 randomized schedules with
 4, 8 or 16 readers, 3589720 pair publications and 38502 departures.
 Actual effort 0.11h before hardware verification.
+
+### Fifth global cutoff at 65536 keys per shard
+
+Estimate 0.10 h, opt-in. CPU replay of the data movers on a six-region
+cache with 1048704 keys (174784 per shard), 32 queries per layer,
+tested the four original checkpoints and three alternatives. Layer
+48 processed 722079 32-key tiles and reached a full local candidate
+list 6238 times with the original min-of-six bound. Four global
+checkpoints reduced those counts to 212601 and 569. Adding a fifth
+at 65536 keys per shard gave 189682 and 270. All selected IDs matched
+across the eight layers and all schedules. The fifth update adds at
+most another 48 KiB per reducer, or 1.14 µs at 32 B/cycle. The extra
+integer histogram plus group alignment must save more than ~300 µs
+per busy worker to be worthwhile. Aim for 2–5 µs/token in the final
+half-million rows. Keep the same ID staging, L1 peak and counters.
+
+Implementation and host checks took 0.14 h, including adapting the
+schedule to the shared reads. Each of the two later checkpoints can
+defer a maximum of 14 score tiles. Five rounds use 30 bits of each
+semaphore and 1280 of the 2048 inbox bytes. A host simulation passed
+7,127,775 keys and 2560 thresholds on 12 concurrent processors.
+Address and progress checks covered every start position through 1M
+and 48,980 schedules for each of 4, 8 and 16 readers per stream.
+`--fifth-cutoff` requires both global and aligned cutoffs and excludes
+the earlier spacing schedule.

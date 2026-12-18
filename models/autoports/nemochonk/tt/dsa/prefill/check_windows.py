@@ -64,6 +64,7 @@ def check(mesh, ckpt, args):
             pair.stage.multicast_quarters = False
             pair.stage.align_cutoff = False
             pair.stage.global_cutoff = False
+            pair.stage.fifth_cutoff = False
             pair.stage.spaced_cutoff = False
             pair.stage.adaptive_compact = False
             pair.stage.parallel_select = False

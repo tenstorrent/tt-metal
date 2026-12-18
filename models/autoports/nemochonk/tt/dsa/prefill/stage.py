@@ -47,6 +47,7 @@ class DSA:
     multicast_quarters = False
     align_cutoff = False
     global_cutoff = False
+    fifth_cutoff = False
     spaced_cutoff = False
     adaptive_compact = False
     parallel_select = False
@@ -181,6 +182,7 @@ class DSA:
                     multicast_quarters=self.multicast_quarters,
                     align_cutoff=self.align_cutoff,
                     global_cutoff=self.global_cutoff,
+                    fifth_cutoff=self.fifth_cutoff,
                     spaced_cutoff=self.spaced_cutoff,
                     adaptive_compact=self.adaptive_compact,
                     row_max=self.row_max,

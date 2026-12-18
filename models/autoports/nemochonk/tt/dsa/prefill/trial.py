@@ -36,6 +36,7 @@ def main():
         "multicast_quarters",
         "align_cutoff",
         "global_cutoff",
+        "fifth_cutoff",
         "spaced_cutoff",
         "adaptive_compact",
         "parallel_select",

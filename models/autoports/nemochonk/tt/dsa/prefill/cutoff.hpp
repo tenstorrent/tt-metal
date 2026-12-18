@@ -32,6 +32,11 @@ inline void global_cutoff(
         const auto xy = get_arg_val<uint32_t>(9 + id - shard + j);
         return get_noc_addr(xy >> 16, xy & 65535, addr);
     };
+#ifdef FIFTH_CUTOFF
+    constexpr uint32_t bits = 30;
+#else
+    constexpr uint32_t bits = 24;
+#endif
     // Two base-eight digits per round, highest first. Next-phase
     // releases cannot satisfy a missing arrival in a higher digit.
     auto barrier = [&](uint32_t inc) {
@@ -42,7 +47,7 @@ inline void global_cutoff(
             }
         }
         noc_async_atomic_barrier();
-        noc_semaphore_wait_min(words(sem), (((1u << 24) - inc) / 7) * (SHARDS - 1));
+        noc_semaphore_wait_min(words(sem), (((1u << bits) - inc) / 7) * (SHARDS - 1));
         invalidate_l1_cache();
     };
     for (uint32_t r = 0; r < 4; ++r) {
@@ -55,7 +60,7 @@ inline void global_cutoff(
             counts[bin] = counts[bin] + 1;
         }
     }
-    const auto inc = 1u << (24 - 6 * round);
+    const auto inc = 1u << (bits - 6 * round);
     barrier(inc * 8);
     if (shard < 4) {
         const auto incoming = hist + 32768;
@@ -116,8 +121,13 @@ inline void share_cutoff(
     const uint32_t round = processed == 2048            ? 1
                            : processed == SECOND_CUTOFF ? 2
                            : processed == THIRD_CUTOFF  ? 3
-                           : processed == FINAL_CUTOFF  ? 4
-                                                        : 0;
+#ifdef FIFTH_CUTOFF
+                           : processed == 65536        ? 4
+                           : processed == FINAL_CUTOFF ? 5
+#else
+                           : processed == FINAL_CUTOFF ? 4
+#endif
+                                                       : 0;
     if (!round) {
         return;
     }
@@ -125,7 +135,13 @@ inline void share_cutoff(
     const auto base = Half ? get_read_ptr(CUTOFF) + 131072 : get_read_ptr(SORT);
     // The sender's Q packets use the inbox beyond the final IDs.
     // Until selection finishes, ID slots are free for the small bounds.
+#ifdef FIFTH_CUTOFF
+    // Four payloads per data mover. Five rounds occupy only 1280
+    // bytes, disjoint from the deferred score tiles starting at 2048.
+    const auto inbox_addr = get_read_ptr(IDS) + 256 * (round - 1) + 128 * Half;
+#else
     const auto inbox_addr = get_read_ptr(IDS) + 512 * (round - 1) + 256 * Half;
+#endif
 #ifdef GLOBAL_CUTOFF
     global_cutoff<Half>(id, round, hist, base, inbox_addr, sizes);
 #else
@@ -213,8 +229,9 @@ inline uint32_t saved_tile(uint32_t delta) {
     return get_read_ptr(IDS) + 2048 + (delta / 64) * 2048 + ((delta / 32) & 1) * 512;
 }
 template <uint32_t Half>
-inline bool defer_tile(uint32_t k, uint32_t lag, uint32_t input) {
-    const auto delta = k - FINAL_CUTOFF;
+inline bool defer_tile(uint32_t k, CutoffSchedule schedule, uint32_t input) {
+    const auto lag = schedule.delay(k);
+    const auto delta = k - CutoffSchedule::checkpoint(k);
     if (delta >= lag) {
         return false;
     }
@@ -238,15 +255,17 @@ inline void aligned_cutoff(
     uint32_t nr,
     uint32_t* sizes,
     uint32_t* threshold,
-    uint32_t lag,
+    CutoffSchedule schedule,
     Counters& perf) {
-    if (processed != FINAL_CUTOFF + lag) {
-        if (processed != FINAL_CUTOFF) {
+    const auto lag = schedule.delay(processed);
+    const auto checkpoint = CutoffSchedule::checkpoint(processed);
+    if (processed != checkpoint + lag) {
+        if (processed != checkpoint) {
             share_cutoff<Half>(id, processed, total, nr, sizes, threshold);
         }
         return;
     }
-    share_cutoff<Half>(id, FINAL_CUTOFF, total, nr, sizes, threshold);
+    share_cutoff<Half>(id, checkpoint, total, nr, sizes, threshold);
     // Selection on every deferred page uses all 32 keys, with no
     // causal or final masks this far inside the shard.
     const auto hist = get_read_ptr(CUTOFF) + Half * 65536;
@@ -255,7 +274,7 @@ inline void aligned_cutoff(
         for (uint32_t j = 0; j < 4; ++j) {
             consume(
                 4 * Half + j,
-                FINAL_CUTOFF + delta,
+                checkpoint + delta,
                 total,
                 total,
                 base + j * 32768,

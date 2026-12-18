@@ -73,6 +73,7 @@ def run(
     multicast_quarters,
     align_cutoff,
     global_cutoff,
+    fifth_cutoff,
     spaced_cutoff,
     adaptive_compact,
     parallel_select,
@@ -238,6 +239,7 @@ def run(
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
+        fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
         adaptive_compact=adaptive_compact,
         parallel_select=parallel_select,
@@ -602,6 +604,7 @@ def check_case(mesh, args, ckpt, path):
                 a.multicast_quarters,
                 a.align_cutoff,
                 global_cutoff,
+                a.fifth_cutoff and global_cutoff,
                 spaced_cutoff,
                 adaptive_compact,
                 a.parallel_select,
@@ -637,6 +640,7 @@ def main():
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--global-cutoff", action="store_true")
+    parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")
     parser.add_argument("--adaptive-compact", action="store_true")
     cases = parser.add_mutually_exclusive_group()
