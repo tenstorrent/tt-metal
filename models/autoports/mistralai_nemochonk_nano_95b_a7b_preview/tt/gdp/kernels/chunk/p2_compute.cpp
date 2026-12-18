@@ -18,12 +18,27 @@ ALWI void split_pack() {
     tile_regs_wait();
     packn(cb_hi, 4, 4);
     packn(cb_lo, 0, 4);
+#ifdef GC_LO_BF16
+    cb_reserve_back(cb_so, 4);
+    pack_reconfig_data_format(cb_so);
+    for (uint32_t m = 0; m < 4; ++m) {
+        pack_tile(4 + m, cb_so);  // hi (fp32)
+    }
+    cb_push_back(cb_so, 4);
+    cb_reserve_back(cb_sol, 4);
+    pack_reconfig_data_format(cb_sol);
+    for (uint32_t m = 0; m < 4; ++m) {
+        pack_tile(m, cb_sol);  // lo (bf16)
+    }
+    cb_push_back(cb_sol, 4);
+#else
     cb_reserve_back(cb_so, 8);
     pack_reconfig_data_format(cb_so);
     for (uint32_t m = 0; m < 8; ++m) {
         pack_tile((m + 4) & 7, cb_so);  // hi 0..3, then lo 0..3
     }
     cb_push_back(cb_so, 8);
+#endif
 }
 
 void kernel_main() {

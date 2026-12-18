@@ -10,7 +10,11 @@ constexpr uint32_t BF = 2048, FP = 4096;
 // items: item = h * nch + c (head-major); conv outputs [1, T, W] bf16 TILE: tile (c, col) = c * (W / 32) + col
 constexpr uint32_t K_TILES_ROW = 72, V_TILES_ROW = 36, Q_TILES_ROW = 24;
 constexpr uint32_t WY_TILES = 42, WY_A = 0, WY_B = 16, WY_W = 24, WY_U = 36;  // per item in the wy tensor
+#ifdef GC_LO_BF16
+constexpr uint32_t SC_TILES = 8;  // per item in the Sc (fp32 hi) and Scl (bf16 lo) tensors: tile kt*2+vt
+#else
 constexpr uint32_t SC_TILES = 16;  // per item in the Sc tensor: S^T_c as hi (kt*2+vt) and lo (8 + kt*2+vt)
+#endif
 constexpr uint32_t gc_n_const = 12;  // constant tiles (chunk_compute.h N_CONST)
 
 template <typename A>

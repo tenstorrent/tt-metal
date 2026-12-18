@@ -25,7 +25,11 @@ KDIR = Path(__file__).resolve().parent / "kernels" / "chunk"
 H6, C = 6, 32
 FP, BF = ttnn.float32, ttnn.bfloat16
 TB = {FP: 4096, BF: 2048}
-WY_TILES, SC_TILES = 42, 16  # Sc: S^T_c per item as hi (8 tiles) and lo (8 tiles) parts
+# NEMO_GDP_LO_BF16=1 (opt-in until its device check): Sc holds S^T_c per item as its hi part (8 fp32 tiles,
+# tf32-exact) and Scl its lo part (8 bf16 tiles: lo is ~2^-11 of S, so bf16 keeps S to ~2^-20; P3 is DRAM-bound and S
+# was 64 of its 168 KB per item). Off: Sc holds hi (8 tiles) and lo (8 tiles) in fp32 (GC_LO_BF16 in the kernels).
+LO_BF16 = os.environ.get("NEMO_GDP_LO_BF16", "0") == "1"
+WY_TILES, SC_TILES = 42, (8 if LO_BF16 else 16)
 
 # (id, dtype, pages) per phase (kernels/chunk/chunk_cbs.h)
 P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (3, FP, 3), (4, FP, 12), (5, FP, 4), (6, FP, 7), (7, FP, 6), (8, FP, 6),
@@ -33,10 +37,10 @@ P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (3, FP, 3), (4, FP, 12), (5, FP,
           (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4), (23, FP, 3), (24, FP, 12), (25, FP, 6),
           (26, FP, 6), (29, FP, 14), (30, BF, 12)]
 P1_FP32 = (29,)
-P2_CBS = [(1, FP, 32), (2, FP, 8), (3, FP, 4), (4, FP, 4), (5, FP, 8), (6, FP, 4)]
+P2_CBS = [(1, FP, 32), (2, FP, 8), (3, FP, 4), (4, FP, 4), (5, FP, 8), (6, FP, 4)] + ([(7, BF, 8)] if LO_BF16 else [])
 P2_FP32 = (0, 2, 6)
 P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 12), (6, FP, 1), (8, FP, 3), (9, FP, 12), (10, FP, 12), (11, FP, 8),
-          (12, FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6), (21, FP, 4), (22, FP, 4),
+          (12, BF if LO_BF16 else FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6), (21, FP, 4), (22, FP, 4),
           (26, FP, 1), (27, BF, 8), (29, FP, 8), (30, BF, 12)]
 P3_FP32 = (28, 29)
 # GDP_FUSE_NORM: + z (bf16), o_norm tiles, p / sum p^2; the output p in bf16
@@ -111,7 +115,7 @@ PROF_PHASE = int(os.environ.get("NEMO_GDP_PROF_PHASE", "0"))
 
 
 def _kd(name, cores, rt, config, defines=()):
-    extra = [("GC_LO_FID", str(LO_FIDELITY))]
+    extra = [("GC_LO_FID", str(LO_FIDELITY))] + ([("GC_LO_BF16", "1")] if LO_BF16 else [])
     if os.environ.get("NEMO_GDP_EXPT"):  # timing experiments (wrong results): chunk_compute.h GC_EXPT
         extra.append(("GC_EXPT", os.environ["NEMO_GDP_EXPT"]))
     if PROF_PHASE and not name.startswith(f"p{PROF_PHASE}_"):
@@ -190,14 +194,14 @@ class ChunkedGdr:
         self._cache[(T, fused)] = d
         return d
 
-    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, o, norm=None):
+    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, scl, o, norm=None):
         A = lambda t: t.buffer_address()  # noqa: E731
         d = self._descs(q.shape[-2], norm is not None)
         p3n = [] if norm is None else [A(norm[0]), norm[0].shape[-1] // 32, Z_COL0 // 32, A(norm[1])]
         common = dict(
             p1=[[A(k), A(v), A(self.cst)], [A(wy), A(g), A(beta)], []],
-            p2=[[A(wy), A(rec), 0xFFFFFFFF if start_pos == 0 else slot * H6 * 8], [A(sc), A(rec), slot * H6 * 8], []],
-            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc)] + p3n, [A(o), A(g)], []],
+            p2=[[A(wy), A(rec), 0xFFFFFFFF if start_pos == 0 else slot * H6 * 8], [A(sc), A(rec), slot * H6 * 8, A(scl)], []],
+            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc), A(scl)] + p3n, [A(o), A(g)], []],
         )
         out = []
         for p in ("p1", "p2", "p3"):
@@ -219,11 +223,12 @@ class ChunkedGdr:
         nch = T // C
         wy = self._alloc([H6 * nch * WY_TILES * 32, 32])
         sc = self._alloc([H6 * nch * SC_TILES * 32, 32])
+        scl = self._alloc([H6 * nch * SC_TILES * 32, 32], BF) if LO_BF16 else sc
         o = self._alloc([1, 1, T, H6 * 64], BF if norm is not None else FP)
         t0 = time.perf_counter()
         if norm is not None:
             norm = (self._dram(norm[0], BF), norm[1])
-        p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, o, norm)
+        p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, scl, o, norm)
         t_build = time.perf_counter() - t0
 
         sync = os.environ.get("GDP_CHUNK_SYNC") == "1"
@@ -242,15 +247,17 @@ class ChunkedGdr:
         run(p1, [k, v, g, beta, self.cst, wy], "p1")
         t_p1 = time.perf_counter() - t0
         mark("rec-p1")
-        run(p2, [wy, state.rec, sc], "p2")
+        run(p2, [wy, state.rec, sc, scl], "p2")
         mark("rec-p2")
-        run(p3, [k, q, g, self.cst, wy, sc, o] + ([] if norm is None else list(norm)), "p3")
+        run(p3, [k, q, g, self.cst, wy, sc, scl, o] + ([] if norm is None else list(norm)), "p3")
         mark("rec-p3")
         if os.environ.get("GDP_CHUNK_HOSTTIME") == "1":
             print(f"[chunked] host: descriptors {t_build * 1e3:.2f} ms, p1 generic_op {t_p1 * 1e3:.2f} ms", flush=True)
         if getattr(self, "keep", False):  # diagnostics (tests/test_gdp_chunked_diag.py)
-            self.kept = (wy, sc)
+            self.kept = (wy, sc, scl)
         else:
             ttnn.deallocate(wy)
             ttnn.deallocate(sc)
+            if LO_BF16:
+                ttnn.deallocate(scl)
         return o

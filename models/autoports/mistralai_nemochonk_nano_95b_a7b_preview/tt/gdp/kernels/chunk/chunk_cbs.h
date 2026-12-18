@@ -25,7 +25,7 @@ constexpr uint32_t cb_d = 8;      // fp32 6: p1 F = b * exp(G_r - G_r') * (r' < 
 constexpr uint32_t cb_kn = 9;     // fp32 12: normalized K (p3)
 constexpr uint32_t cb_kt = 10;    // fp32 12: transposed tiles (Kn^T, then K~^T)
 constexpr uint32_t cb_n = 11;     // fp32 6: N per lower tile (p3: S hi 8)
-constexpr uint32_t cb_inv = 12;   // fp32 6: the diagonal tiles of T = (I + N)^-1 (queue of 2 x 3) (p3: S lo 8)
+constexpr uint32_t cb_inv = 12;   // fp32 6: the diagonal tiles of T = (I + N)^-1 (queue of 2 x 3) (p3: S lo 8, bf16)
 constexpr uint32_t cb_toff = 13;  // fp32 3: T (1,0), (2,1), (2,0) (p3: U 6)
 constexpr uint32_t cb_ob = 14;    // fp32 3: N * M_k, then Z
 constexpr uint32_t cb_kb = 15;    // fp32 12: diag(b Gamma) Kn, then K~neg (p3: QK 3)
@@ -55,6 +55,7 @@ constexpr uint32_t cb_ain = 1;    // fp32 16: A
 constexpr uint32_t cb_bin = 2;    // fp32 4 UnpackToDestFp32: B column vt
 constexpr uint32_t cb_hi = 3, cb_lo = 4;  // fp32 4
 constexpr uint32_t cb_so = 5;     // fp32 4: S^T at each chunk start, then the final state (out)
+constexpr uint32_t cb_sol = 7;    // bf16 4: S^T lo at each chunk start (out)
 constexpr uint32_t cb_s0 = 6;     // fp32 4 UnpackToDestFp32: the initial state (reader; a CB has one producer)
 // p1 gate tiles in cb_gx: GC_i (0..2: G of row 32 i + x), GR_s (3..5: G of column 32 s + c), GL (6)
 constexpr uint32_t GX_P1 = 7, GX_GC = 0, GX_GR = 3, GX_GL = 6;
