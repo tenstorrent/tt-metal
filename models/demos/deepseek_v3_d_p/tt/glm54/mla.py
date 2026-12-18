@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import StageWindow
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, window_kv_format
@@ -40,23 +40,10 @@ class _HistoryPrefetch:
 class TtGlm54LoopMLA(ttMLA):
     """A GLM-5.4 loop layer's MLA on a stage that runs loop pass 2 (one rank, or G2)."""
 
-    def __init__(self, *args, window_factory=None, **kwargs):
+    def __init__(self, *args, window_factory: StageWindow, **kwargs):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
-        # A separate history per transformer, even if two stages share a mesh.
-        # Standalone MLA fixtures use the mesh's serial layer group.
-        if window_factory is None:
-            key = (
-                "glm54_history",
-                self._two_bank,
-                self.slot_num,
-                self.config.loop_first_layer,
-                self.config.loop_last_layer,
-                self.sparse_kv_cache_format,
-            )
-            self._window = self.tt_ccl.get_layer_shared(key, lambda: SharedWindow(self))
-        else:
-            self._window = window_factory(self)
+        self._window = window_factory(self)
         if self._window.overlap:
             self._history_manager = self._dispatch.history_prefetch_manager()
 

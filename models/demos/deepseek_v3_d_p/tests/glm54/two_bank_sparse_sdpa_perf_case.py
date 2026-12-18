@@ -38,6 +38,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     prefix_chunk_input,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import StageWindow
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
@@ -250,6 +251,7 @@ class TwoBankSparseSdpaPerfCase:
         self.config.loop_window_format = KV_FORMAT
         self.cache_layers = CACHE_LAYERS
         topology = per_axis_topology(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
+        self.stage_window = StageWindow()
         self.common = dict(
             seq_len=self.capacity,
             sp_axis=SP_AXIS,
@@ -270,7 +272,9 @@ class TwoBankSparseSdpaPerfCase:
                 weights[group[0]] = data.weights(self.config)
         factory = module_factory or (
             lambda layer, w, case: (
-                TtGlm54LoopMLA(case.p2, w, mesh_device, layer_idx=layer, **case.common),
+                TtGlm54LoopMLA(
+                    case.p2, w, mesh_device, layer_idx=layer, window_factory=case.stage_window, **case.common
+                ),
                 None,
             )
         )

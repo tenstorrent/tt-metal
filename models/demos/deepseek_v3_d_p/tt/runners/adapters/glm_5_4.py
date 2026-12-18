@@ -14,6 +14,8 @@
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
 * The single-rank shared-window trunk can export MLA, index and window caches in pass order.
+  Keep the runtime with its cache. Rebuilding it loses window history unless a snapshot
+  is restored. A rewind past overwritten rows also requires a snapshot at the new start.
   Packed forwards and multi-stage KV migration remain unsupported.
 """
 

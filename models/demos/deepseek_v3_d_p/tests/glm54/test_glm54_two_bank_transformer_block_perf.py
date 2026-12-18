@@ -16,6 +16,7 @@ Both L58 (median) and L42 (max) have timing targets at 64k and 512k for
 first_full, shared_last and full. Report shared_presend until calibrated.
 """
 
+import functools
 import os
 from pathlib import Path
 
@@ -126,7 +127,7 @@ def _transformer_block(case, layer, kind):
         sparse_kv_cache_format=WINDOW_FORMATS[KV_FORMAT],
         moe_impl=glm54_moe_impl(),
         first_layer_idx=case.ids[0],
-        mla_cls=TtGlm54LoopMLA,
+        mla_cls=functools.partial(TtGlm54LoopMLA, window_factory=case.stage_window),
     )
 
 
@@ -135,7 +136,12 @@ def transformer_block_factory(kinds: dict):
 
     def factory(layer, weights, case):
         if layer not in kinds:
-            return TtGlm54LoopMLA(case.p2, weights, case.mesh, layer_idx=layer, **case.common), None
+            return (
+                TtGlm54LoopMLA(
+                    case.p2, weights, case.mesh, layer_idx=layer, window_factory=case.stage_window, **case.common
+                ),
+                None,
+            )
         transformer_block = _transformer_block(case, layer, kinds[layer])
         return transformer_block.mla, transformer_block
 

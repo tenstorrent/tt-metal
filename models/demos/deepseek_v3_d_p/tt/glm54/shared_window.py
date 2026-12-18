@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 pass-2 storage. One serial writer per stage. A nonzero start
-requires the previous chunk's history, including after restoring a prefix.
+"""GLM-5.4 pass-2 storage. One serial writer per stage. The transformer owns
+the history for its bound KV cache for the lifetime of that runtime. A nonzero
+start requires history ending at that exact position. To rewind after the
+window has wrapped, restore the corresponding prefix snapshot first.
 No migration consumer may read an entry concurrently with an update.
 
 Consecutive pass-2 layers share one SAVE_RESTORE transfer. On a 12x10 grid
@@ -162,3 +164,15 @@ class SharedWindow:
             tp_axis=tp_axis,
             rope=rope,
         )
+
+
+class StageWindow:
+    """Allocate once from the first loop MLA's geometry, never across transformers."""
+
+    def __init__(self) -> None:
+        self.window: SharedWindow | None = None
+
+    def __call__(self, mla) -> SharedWindow:
+        if self.window is None:
+            self.window = SharedWindow(mla)
+        return self.window

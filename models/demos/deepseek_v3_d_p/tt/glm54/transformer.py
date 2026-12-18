@@ -33,7 +33,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, StageWindow
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
@@ -70,7 +70,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
-        self.shared_window = None
+        self._stage_window = StageWindow()
         self._model_config = config
         config = stage_config(config, self._loop_passes)
         # A stage running pass 2 uses the same physical stride for all layers.
@@ -118,15 +118,14 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # MTP follows all logical passes even though its local cache follows the physical layers.
         return len(self._positions)
 
-    def _get_window(self, mla):
-        if self.shared_window is None:
-            self.shared_window = SharedWindow(mla)
-        return self.shared_window
+    @property
+    def shared_window(self) -> SharedWindow | None:
+        return self._stage_window.window
 
     def _layer_mla_cls(self, layer_idx: int):
         if layer_idx not in self._pass2_layers:
             return super()._layer_mla_cls(layer_idx)
-        return functools.partial(TtGlm54LoopMLA, window_factory=self._get_window)
+        return functools.partial(TtGlm54LoopMLA, window_factory=self._stage_window)
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
