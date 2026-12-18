@@ -114,7 +114,7 @@ class Indexer:
         cb = {}
         for name, dt, pages in (("q", bf, 32), ("w", bf, 8), ("k", b8, 12), ("const", bf, 18), ("relu", f32, 4 * NS),
                                 ("acc", f32, 4), ("hout", f32, 8), ("par", f32, 2), ("cls", bf, 32),
-                                ("bits", f32, 4), ("sc", bf, 16)):
+                                ("bits", f32, 4), ("sc", f32, 16)):
             cb["cb_" + name] = P.cb(name, cores, dt, pages)
         cb["cb_pt"] = P.cb("pt", cores, u32, 1, page=(pt_bytes + 63) // 64 * 64)
         cb["cb_raw"] = P.cb("raw", cores, u32, 1, page=2048)
@@ -167,7 +167,7 @@ class Indexer:
         return rec, cnt, hists
 
 
-    def _resolve(self, phase, lst, h256g, l256, flag, rec, cnt):
+    def _resolve(self, phase, lst, h256g, lgs, lout, flag, rec, cnt):
         mesh, nd = self.mesh, self.nd
         cores = self.cores
         P = FusedProgram(mesh, f"sp_res{phase}")
@@ -176,13 +176,14 @@ class Indexer:
         addr = lambda t: t.buffer_address() if t is not None else 0  # noqa: E731
 
         def common(chip):
-            return [addr(lst), addr(h256g), addr(l256), addr(flag), addr(rec), addr(cnt), self.p0, self.a, self.nv,
-                    chip[1], self.Tp]
+            lg = [addr(t) for t in lgs] + [0] * (3 - len(lgs))
+            return [addr(lst), addr(h256g)] + lg + [addr(lout), addr(flag), addr(rec), addr(cnt), self.p0, self.a,
+                                                     self.nv, chip[1], self.Tp]
 
         pc = _per_core_lists(self.lists, cores)
         P.add_role(Role(name="res", source=f"{KDIR}/sel_resolve.cpp", named=named, variants=[Variant(cores)],
                         common={"brisc": common}, per_core={"ncrisc": pc, "brisc": pc, "trisc": pc}))
-        P.run(extra_tensors=[t for t in (lst, h256g, l256, flag, rec, cnt) if t is not None])
+        P.run(extra_tensors=[t for t in [lst, h256g] + list(lgs) + [lout, flag, rec, cnt] if t is not None])
 
     def _gather(self, t):
         if self.nd == 1:
@@ -193,7 +194,7 @@ class Indexer:
 
     def run_v2(self, qi, wi, stats=None):
         """Sampled threshold (4 histogram passes over 1 in SAMP key tiles), candidates (one full scoring pass),
-        exact selection among the candidates (2 BRISC programs). Falls back to the 5-pass run if a row's candidates
+        exact selection among the candidates by their 32-bit keys (4 BRISC programs). Falls back to the 5-pass run if a row's candidates
         do not hold its top-2048 for sure (fewer than 2048, or a list overflow)."""
         mesh, Tp = self.mesh, self.Tp
         hins = []
@@ -212,25 +213,28 @@ class Indexer:
             stats["lst"] = [ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF for t in ttnn.get_device_tensors(lst)]
             stats["h256"] = [ttnn.to_torch(t).to(torch.int64) for t in ttnn.get_device_tensors(h256)]
         h256g = self._gather(h256)
-        l256 = _alloc(mesh, [1, 1, Tp, 256], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        flag = _alloc(mesh, [self.nqt, 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        self._resolve(1, lst, h256g, l256, flag, None, None)
-        l256g = self._gather(l256)
-        fl = ttnn.to_torch(ttnn.get_device_tensors(flag)[0]).to(torch.int64)[:, 0]
-        nfail = int((fl != 0).sum())
-        if stats is not None:
-            stats["v2_fail_tiles"] = nfail
-        ttnn.deallocate(flag)
-        if nfail:
-            for t in (lst, h256g, l256g):
-                ttnn.deallocate(t)
-            rec, cnt, _ = self.run(qi, wi)
-            return rec, cnt
+        lgs = []
+        for phase in (1, 2, 3):
+            lout = _alloc(mesh, [1, 1, Tp, 256], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            flag = _alloc(mesh, [self.nqt, 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT) if phase == 1 else None
+            self._resolve(phase, lst, h256g, lgs, lout, flag, None, None)
+            lgs.append(self._gather(lout))
+            if phase == 1:
+                fl = ttnn.to_torch(ttnn.get_device_tensors(flag)[0]).to(torch.int64)[:, 0]
+                nfail = int((fl != 0).sum())
+                if stats is not None:
+                    stats["v2_fail_tiles"] = nfail
+                ttnn.deallocate(flag)
+                if nfail:
+                    for t in [lst, h256g] + lgs:
+                        ttnn.deallocate(t)
+                    rec, cnt, _ = self.run(qi, wi)
+                    return rec, cnt
         nu = 2 * self.nqt
         rec = _alloc(mesh, [nu, 2 * CAP], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         cnt = _alloc(mesh, [nu, 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        self._resolve(2, lst, h256g, l256g, None, rec, cnt)
-        for t in (lst, h256g, l256g):
+        self._resolve(4, lst, h256g, lgs, None, None, rec, cnt)
+        for t in [lst, h256g] + lgs:
             ttnn.deallocate(t)
         return rec, cnt
 

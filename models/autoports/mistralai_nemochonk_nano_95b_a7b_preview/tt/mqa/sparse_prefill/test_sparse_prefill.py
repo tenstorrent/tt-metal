@@ -112,6 +112,16 @@ def run_case(mesh, W, name, L, start, seed):
         fo, fm, fl = (bool(torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(keep[k])[c]).float()).all())
                       for k in ("o", "m", "l"))
         print(f"DBG {name} chip {c}: finite O {fo} m {fm} l {fl}", flush=True)
+        if not (fo and fl):
+            od_ = ttnn.to_torch(ttnn.get_device_tensors(keep["o"])[c]).float()[0, 0]
+            md_ = ttnn.to_torch(ttnn.get_device_tensors(keep["m"])[c]).float()[0, 0, :, 0]
+            ld_ = ttnn.to_torch(ttnn.get_device_tensors(keep["l"])[c]).float()[0, 0, :, 0]
+            cn_ = ttnn.to_torch(ttnn.get_device_tensors(keep["cnt"])[c]).to(torch.int64)[:, 0]
+            badr = torch.nonzero(~torch.isfinite(od_).all(-1) | ~torch.isfinite(ld_)).flatten()
+            us = sorted(set((badr // 256).tolist()))
+            print(f"   nonfinite rows {len(badr)} of {len(ld_)}; units {us[:12]} (counts {[int(cn_[u]) for u in us[:12]]});"
+                  f" first rows {badr[:6].tolist()} m {md_[badr[:6]].tolist()} l {ld_[badr[:6]].tolist()};"
+                  f" all-unit counts {cn_.tolist()[:16]}", flush=True)
     # debug: candidate keys (v2 lists) vs the host keys of the fp32 scores, for the last row
     if "lst" in keep:
         r = a + nv - 1
@@ -123,7 +133,7 @@ def run_case(mesh, W, name, L, start, seed):
             e = keep["lst"][c][r, : 2 * min(n, SP.CAPQ)].reshape(-1, 2)
             Lp = (e[:, 0] // 32) * B + 32 * c + e[:, 0] % 32
             ok = Lp <= pos
-            d = (e[ok, 1] - uh[Lp[ok]]).abs()
+            d = ((e[ok, 1] >> 16) - uh[Lp[ok]]).abs()  # 32-bit device keys vs the host 16-bit keys
             col = e[:, 0] % 32
             bad = d > 2
             print(f"DBG {name} row {r} chip {c}: candidates {n}, keys vs host: max|d| {int(d.max()) if len(d) else -1} "
@@ -131,7 +141,7 @@ def run_case(mesh, W, name, L, start, seed):
                   flush=True)
             if bad.any():
                 i = torch.nonzero(bad).flatten()[:4]
-                print(f"   e.g. pos {Lp[ok][i].tolist()} dev {e[ok, 1][i].tolist()} host {uh[Lp[ok][i]].tolist()} "
+                print(f"   e.g. pos {Lp[ok][i].tolist()} dev {(e[ok, 1][i] >> 16).tolist()} host {uh[Lp[ok][i]].tolist()} "
                       f"host score {sc[Lp[ok][i]].tolist()}", flush=True)
     # debug: per-chip attention statistics of unit 0 vs host (m, l of the rows over the chip's selected keys)
     for c in range(nd):

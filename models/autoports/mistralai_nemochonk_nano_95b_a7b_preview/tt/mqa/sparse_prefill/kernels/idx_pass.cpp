@@ -331,8 +331,8 @@ void kernel_main() {
             noc_async_write(bs, hog.get_noc_addr(qt), F32_TILE);
             noc_async_write_barrier();
         } else if constexpr (PASS == 6) {
-            // ---- candidates (u >= the sampled threshold): (local key index, key) per row -> list rows (CAPQ),
-            //      per-row 256-bin histogram of key >> 8 -> h256 rows
+            // ---- candidates (u >= the sampled threshold): (local key index, 32-bit order key of the fp32 score)
+            //      per row -> list rows (CAPQ), per-row 256-bin histogram of key >> 24 -> h256 rows
             const InterleavedAddrGen<true> lg{.bank_base_address = carg(ARG_LIST), .page_size = CAPQ * 8};
             const InterleavedAddrGen<true> h2g{.bank_base_address = carg(ARG_H256), .page_size = 1024};
             uint32_t* h256 = hist + 512;
@@ -351,7 +351,7 @@ void kernel_main() {
                 cb_wait_front(cb_sc, 16);
                 cb_wait_front(cb_bits, 2);
                 volatile tt_l1_ptr uint32_t* ab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_bits));
-                volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(cb_sc));
+                volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_sc));
                 for (uint32_t t = 0; t < ng; ++t) {
                     const uint32_t j = gi * 16 + t;
                     for (uint32_t r = 0; r < 32; ++r) {
@@ -366,8 +366,8 @@ void kernel_main() {
                             }
                             aw &= aw - 1;
                             const uint32_t b = sc[t * 1024 + tidx(r, col)];
-                            const uint32_t key = (b & 0x8000u) ? (0xFFFFu - b) : (b | 0x8000u);
-                            h256[r * 256 + (key >> 8)]++;
+                            const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+                            h256[r * 256 + (key >> 24)]++;
                             if (ncand[r] < CAPQ) {
                                 volatile tt_l1_ptr uint32_t* e =
                                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg + r * 256 + nst[r] * 8);
@@ -618,7 +618,8 @@ void kernel_main() {
                 for (uint32_t s = 0; s < 2 * ns; ++s) {
                     pack_tile(3 + s, cb_cls);
                 }
-                if constexpr (PASS == 6) {  // the scores, bf16 (= the 16-bit order key's bits) for BRISC
+                if constexpr (PASS == 6) {  // the fp32 scores for BRISC (32-bit order keys)
+                    pack_reconfig_data_format(cb_sc);
                     for (uint32_t s = 0; s < ns; ++s) {
                         pack_tile(s, cb_sc);
                     }
