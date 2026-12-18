@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: QSA B=32/32K stage floors (agent), MoE batch-invariant map (agent), prefill post-capture allocation fix (agent, serving blocker), deepswe-short + long agentic accuracy text (adapter, harness) | started 2026-12-18T20:15Z | next: deepswe-short on a root with the chip-1 prefill fix, long agentic accuracy at 32K, prefill FPU table | decode DRAM util @ b1/32K: 0.335 (12.32 ms, before resident blob; 4K now 11.65 ms)
+**Status:** current: B=1 decode latency — HC-mix chain (MoE/GDN agent), QSA B=1 stages (QSA agent); prefill persistent-L1 fix + fusion gating (prefill agent); served validation at 122880 + deepswe-short (adapter) | started 2026-12-18T23:05Z | next: long-eval server (262144, buckets 1,2,8,32) validation, long evals gpqa198 / deepswe113 from ~04:46Z | decode DRAM util @ b1/32K: 0.341 (12.12 ms)
 
 (Full report is filled in as the run progresses; outcome sections below are current, running notes at the end.)
 
@@ -326,7 +326,7 @@
   an estimated 25–29 h. Taken instead: HC-mix weight blob (74 KB per HC core) kept resident in L1 across programs
   and refilled in the previous program's idle DRAM window, x read before the weights (bound −1.3 ms at B=1, ~6 h).
   The 8 µs chip start skew looks like mesh trace dispatch, outside the model (open question for tt-metal).
-- 18:10 long-context "defect" resolved as text behaviour, not a port error. On the 32K tech-report text (tables, one
+- 17:44Z long-context "defect" resolved as text behaviour, not a port error. On the 32K tech-report text (tables, one
   open user turn) the fp32 reference predicts <|endoftext|> mid-document at ~26 % of sampled positions and hits the
   actual next token only ~39 %; the device matches that per 4K bucket (hit 41 % vs 39 %, EOS-argmax rate the same).
   Independent check: transformers' qwen4_exp (from_pretrained, bf16) agrees with qwen4_ref in the dense (<2048) and
@@ -334,7 +334,7 @@
   Device-side checks on the same text: caches within ~2 % of fp32 at all 32K positions, QSA reader correct on them,
   GDN state matches fp32, prefill/decode chunking-invariant. Long-context accuracy is being re-measured on a clean,
   eval-like long agentic transcript.
-- 18:40 served TTFT at 128/128: **0.271 s** on a quiet host (3 runs 0.266–0.277; decode 11.97 ms/token = 83.5
+- 18:25Z served TTFT at 128/128: **0.271 s** on a quiet host (3 runs 0.266–0.277; decode 11.97 ms/token = 83.5
   tok/s/user) → **tier FUNCTIONAL** (TTFT ≤ 10× its 62.5 ms ceiling; decode 49 % of the 169.6 tok/s ceiling). The adapter adds ~20 ms (slot
   snapshot now skipped below 1024 tokens: −15 ms); the earlier 0.70 s was host CPU contention (prefill dispatch is
   GIL/CPU-bound; a CPU reference job used ~9 of 16 cores) — TTFT is measured with no CPU jobs running. Prefill
@@ -342,14 +342,14 @@
   pass). Determinism classified: no slot-state leak (bit-exact under slot reuse); a row's MoE output depends on its
   batch neighbours at ~1e-8 (accumulation order), which then flips near-tie routes → batched ≠ solo token-for-token.
   Known limit for now; a fixed-order MoE accumulation is being bounded.
-- 19:00 prefill defect found and fixed (prefill agent, d7f8ddb0e24): ttnn.experimental.indexer_score_dsa treats the
+- 19:18Z prefill defect found and fixed (prefill agent, d7f8ddb0e24): ttnn.experimental.indexer_score_dsa treats the
   1×2 mesh as a sequence-parallel ring unless seq_shard_axes is given, so chip 1 masked its (replicated) queries as
   if they started Sq later — no -inf for future/incomplete compressed groups on chip 1 and its top-k admitted future
   groups (non-causal sparse attention on chip 1's heads above 2048 positions in prefill; decode uses its own
   kernels). Fix: seq_shard_axes=[0]; verification and a sparse-length causal check queued. Prefill T=128 device path:
   279 → 166 ms untraced (MoE kernel, combine kernel, device routing, fused HC combine, fused RoPE; all bit-identical
   or gated), 150 ms traced; traced fresh prefill per Tp bucket (128/256/512) implemented, verification queued.
-- 19:10 **short eval gpqa10: 10/10** (95 % Wilson 72–100 %; card settings: thinking, reasoning_effort high, temp
+- 19:35Z **short eval gpqa10: 10/10** (95 % Wilson 72–100 %; card settings: thinking, reasoning_effort high, temp
   1.0, top_p 0.95, top_k 20, min_p 0; served fused decoder pinned at 9ed65ee9e1a). Eval wall 553 s, aggregate 98.2
   tok/s, 0 preemptions, 0 % cached prompt tokens, 0 answers at the max_tokens cap (longest reply 25,088 tokens, so
   max-model-len 65536 does not limit GPQA). A first run (gpqa10_fused1, 0/10) was an eval-harness failure: vLLM 0.32's
@@ -358,17 +358,17 @@
   re-tokenizes it, so control-token strings inside content became control tokens and tool-result newlines merged;
   `--enable-prompt-embeds` routes chat through the encoder's token ids (0 mismatches on 4 cases, TTFT unchanged) —
   now the server default. gpqa10 above ran before this change (plain Q&A text, unaffected in practice).
-- 19:40 chip-1 mask fix verified: sparse-position PCC test_prefill long L3 0.99756 → 0.99990, L23 0.99389 → 0.99935
+- 19:37Z chip-1 mask fix verified: sparse-position PCC test_prefill long L3 0.99756 → 0.99990, L23 0.99389 → 0.99935
   (bucketed now = fine = chunked); new sparse causal check (2300 vs 2304, 4000 vs 4096: prefix max |diff| 0.0; on the
   pre-fix code 83.5 → the check catches it). acc_prefill unchanged within noise (acc_text is mostly dense
   positions): one-shot KL 0.0637 [0.0488, 0.0811], p95 0.254, top-1 0.9385; resumed vs one-shot 0.0075.
-- 20:00 API parameter tests (tt-inference-server; old pin 9ed65ee9e1a, --enable-prompt-embeds): **21 / 22 pass**.
+- 20:04Z API parameter tests (tt-inference-server; old pin 9ed65ee9e1a, --enable-prompt-embeds): **21 / 22 pass**.
   Fail: test_non_uniform_seeding (16 concurrent seed=0 requests → 2 distinct outputs) — class: batch-composition
   numerics (MoE accumulation order, see the determinism note), not seed handling (the single same-seed test passes).
   Decoder at HEAD afd80585975 validated (B=1 11.95 ms traced / 12.29 ms served loop; B=32 41.8 / 37.36 ms; no hang).
   Serving HEAD blocked: new prefill programs allocate 2 device buffers after the decode capture (tracker refuses the
   replay) → prefill agent fixing; deepswe-short waits for a root with the chip-1 prefill fix.
-- 20:20 decode speed round (MoE/GDN and QSA agents), all bit-identical:
+- 20:07Z decode speed round (MoE/GDN and QSA agents), all bit-identical:
   - resident HC blob (each program prefetches its successor's 74 KB HC-mix weights into a fixed L1 region in its
     DRAM-idle window; tag-checked): B=1 4K 11.934 → 11.643 ms (−0.29 ms; estimate was −1.3 ms: the mix chain behind
     the weights, ~23 µs/program, is unchanged), B=32 41.26 → 41.15 ms. Now linked in the decoder (34ab8826a8d).
@@ -380,11 +380,11 @@
   - MoE batch invariance: cause found (union routing list → which core sums a row's expert and in what order
     depends on the other rows). A fixed expert→core map fixes it (0/32 rows differ) but costs +2.2 % of the B=32 step
     (load imbalance); a popularity-balanced fixed map is being built (target ≤ 1 %).
-- 20:40 served root HEAD 2bb5d16cddd validated (chip-1 prefill fix, post-capture allocation fix, resident HC blob):
+- 20:22Z served root HEAD 2bb5d16cddd validated (chip-1 prefill fix, post-capture allocation fix, resident HC blob):
   decode B=1 11.66 ms traced / 11.95 ms served loop, B=32 40.83 / 37.45 ms; tracker clean; tokenization parity 0
   mismatches. **128/128: TTFT 0.172 s, 11.77 ms/token = 85.0 tok/s/user** (decode half at COMPLETE ≥ 84.8; TTFT
   FUNCTIONAL, COMPLETE needs ≤ 125 ms). Cold TTFT 2048 → 0.863 s, 8192 → 3.26 s. deepswe-short queued on this root.
-- 20:45 prefill round (prefill agent, ~8.6 h): 1.5–1.7× at every length, all gates pass.
+- 20:23Z prefill round (prefill agent, ~8.6 h): 1.5–1.7× at every length, all gates pass.
 
   | length | FPU floor | before s (FPU util) | now s (FPU util) |
   |---|---|---|---|
@@ -395,13 +395,13 @@
   Per-part gap at 4096 (measured / floor, ms): hc_mix 573 / 14, gdn_proj 312 / 21, moe_routed 249 / 33, all-reduce
   71, qsa_indexer 65 / 0.2, qsa_proj 51 / 6, moe_router 43 / 4, qsa_attention 42 / 3. At 128 the cost is op count
   (~22 µs/op). Next: hc_mix as one fused program (largest gap at every length, ~3 h), GDN prologue as one program.
-- 20:50 batch invariance decision: MOE_RT_STATIC (fixed, popularity-balanced expert→core map) gives batched ==
+- 20:23Z batch invariance decision: MOE_RT_STATIC (fixed, popularity-balanced expert→core map) gives batched ==
   solo MoE rows (0/32 rows differ with half the batch replaced) but costs +1.9 % of the B=32 step (+0.86 ms; random
   routes +2.7 %) because the imbalance is per batch. It buys determinism across batch compositions, not accuracy vs
   fp32, so it stays **off** (choice: keep/drop by served speed and accuracy). Known limit: served outputs depend on
   which requests share the batch (the API test test_non_uniform_seeding fails for this reason). LI=23 MoE unit test
   fails identically on the pre-round commit 9ed65ee9e1a (one routing row outside the test's tie margin), not new.
-- 21:00 **short eval deepswe-short: 0/2** (root 2bb5d16cddd, card settings): both tasks hit max-model-len 65536
+- 21:26Z **short eval deepswe-short: 0/2** (root 2bb5d16cddd, card settings): both tasks hit max-model-len 65536
   (total reached 65,535 tokens; vLLM then returned truncated tool calls with empty arguments → RepeatedFormatError).
   Infra/setup cause, not a model failure. Wall 3695 s, 95.7 % cached prompt tokens, 0 preemptions, 27.8 tok/s
   aggregate at concurrency 2 (being accounted). Decision: max-model-len → the card's 262144 (KV pool 395K tokens:
@@ -428,20 +428,20 @@
   Hard case kept (32K tech-report text, out-of-template; rerun on the same root): decode KL 1.67, p95 8.4, top-1
   71.3 % (was 1.78 / 67 % before d7f8ddb0e24); prefill last position KL 7e-5. bf16 HF vs fp32 ref differs as much
   there (see 18:10), so it measures the text, not the port.
-- 21:50 long-context accuracy on the served path **within bounds** (harness agent; clean agentic text = served
+- 21:36Z long-context accuracy on the served path **within bounds** (harness agent; clean agentic text = served
   kombu trajectory, 38,245 tokens, re-encoded = served prompt_tokens; tool output unscored): decode at 32768 (300
   steps) KL 0.0031 / p95 0.013 / top-1 97.3 %; prefill samples (assistant) KL 0.0090 / p95 0.030 / top-1 97.5 %;
   short reference 0.0082 / 97.2 %. Tool-output samples (unscored): fp32 itself hits only 35 % → KL 0.44. Tech-report
   hard case after the chip-1 fix: decode top-1 67 → 71.3 %, KL 1.78 → 1.67 (measures the text; bf16 HF differs as much).
-- 21:50 deepswe-short wall accounted (3695 s): decode 64 % (B=32 trace at 43.8 ms for 2 users → 22.8 tok/s/user;
+- 21:36Z deepswe-short wall accounted (3695 s): decode 64 % (B=32 trace at 43.8 ms for 2 users → 22.8 tok/s/user;
   MoE does not honour the active mask, so inactive rows pull ~100 experts into the union → being fixed), prefill
   33 % of which ~94 % redundant (62 of 79 rows recomputed from 0: adapter's GDN snapshot lookup misses → being fixed),
   tool/harness < 2 %, host gap 2 %.
-- 22:10 max-model-len 262144 does not build: the QSA attention cores' L1 scratch (per-user key list, candidates,
+- 21:40Z max-model-len 262144 does not build: the QSA attention cores' L1 scratch (per-user key list, candidates,
   page table) scales with the page-table width, and at B=32 (one user per core) it passes the L1 limit above about
   126K tokens. Interim serving cap **122880**; QSA streaming of those lists (target 262144) assigned. Served warm-up
   at ctx 65536: 20 s warm JIT, 415 s cold.
-- 22:40 MoE honours the active mask (51d63e626e0, d0b153d4359): inactive slots skip router top-k and the hub merge and
+- 21:52Z MoE honours the active mask (51d63e626e0, d0b153d4359): inactive slots skip router top-k and the hub merge and
   add no experts to the union; active rows bit-identical to the all-active run (unit, B=32). Whole-model B=32
   trace at 4K by active users: 32 → 41.18 ms, 8 → 33.89, 4 → 31.48, 2 → 29.41, 1 → 28.24 ms (served loop clean at
   all). The rest of the gap to the B=1 trace (11.6 ms) is in the other programs (being profiled). With the
@@ -450,44 +450,47 @@
   MoE B=32 stage breakdown (U=146): measured 619 µs vs 500 µs floor (246.8 MB experts + 8.9 MB HC mix); the expert
   stream itself runs at ~483 GB/s (94 %); the gap is the ~82 µs chain before routed reads (mix 47 + routing 35) and a
   ~26 µs tail.
-- 23:10 prefill fusion gating rule (fixed before results): a fused prefill program that is not bit-identical is
+- 21:59Z prefill fusion gating rule (fixed before results): a fused prefill program that is not bit-identical is
   kept only if (1) it is at least as close to an fp32 torch reference at op level as the ttnn chain it replaces, on
   the same bf16 inputs, and (2) on two texts (acc_text, swe_long first 4096 scored tokens) its acc_prefill KL mean and
   top-1 lie within the spread of the default path under 3 precision-neutral null perturbations. Pending: fused HC mix
   (T=4096 1.50 → 1.235 s; acc_prefill KL 0.0698 / top-1 0.933 vs default 0.0637 / 0.9385) and GDN prologue program
   (1.50 → 1.256 s; one g-input difference of 1.3e-4 being located). Both off until then. QSA compact block list
   (bit-identical) B=32 32K 1461 → 1194 µs/program; whole-model check pending.
-- 23:30 122880 blocked a second time, by DRAM: the prefill sparse-mask build keeps fp32 [chunk, context]
+- 22:10Z 122880 blocked a second time, by DRAM: the prefill sparse-mask build keeps fp32 [chunk, context]
   temporaries (1.34 GB each at chunk 2560, context bucket 131072) against ~5.7 GiB free after the 395K-token KV
   pool → OOM in warm-up (and in real long chunks). Fix (row-sliced, compact-dtype mask, bit-identical) assigned to
   prefill. Decode buckets 1, 2, 4, 8, 16, 32 implemented in the adapter (smallest bucket ≥ active requests; QSA's
   per-user core split is fixed per program, so 1–2 users on the B=32 program run one core each: at 1 active B=1
   11.7 ms, B=4 13.1, B=8 14.9, B=32 28.9 ms); validation at 65536 running.
-- 23:40 QSA compact selected-block list (bit-identical; unit B=32 32K 1461 → 1194 µs/program ≈ −2.7 ms/step). The
+- 22:12Z QSA compact selected-block list (bit-identical; unit B=32 32K 1461 → 1194 µs/program ≈ −2.7 ms/step). The
   whole-model check (td_r74) proved served-loop safety at B=32 32K and B=1 32K (HOST=300 clean; B=1 32K 12.12 ms,
   util 0.341), but its B=32 step times (44.52 vs 48.26 ms) are **not valid speed numbers**: without ROUTES=text the
   synthetic inputs route narrowly and differently per run (35.0 vs 81.7 distinct experts per layer, against 124.5 on
   real text). time_decoder now takes its floor from the real-route union under ROUTES=text and labels the uniform
   estimate otherwise (cc082df082a); B=32 step times in this report come from ROUTES=text runs only. Re-measure queued.
-- 00:20 decode buckets: **1, 2, 8, 32** (8aff7cec027; corrected 00:50 — a fifth instance already overlaps by 64 B, so 4 fit). A further decoder instance does not fit: each instance keeps
+- 22:21Z decode buckets: **1, 2, 8, 32** (8aff7cec027; corrected 22:32Z — a fifth instance already overlaps by 64 B, so 4 fit). A further decoder instance does not fit: each instance keeps
   ~12.8 KB of persistent L1 (per-layer global semaphores and all-reduce receive slots) below the CB region;
   3–8 users run on B=8, 9–31 on B=32 (inactive slots skip GDN/MoE work). Full-occupancy
   step per bucket at 4K (synthetic routes, served loop): B=1 12.01, B=2 13.41, B=4 15.38, B=8 18.84, B=16 26.12,
   B=32 37.89 ms/step. GDN inactive skip + HC blob memo (MoE/GDN agent): B=32 trace with 1 active 28.9 → 18.3 ms, 2
   active 29.4 → 19.8 ms, active rows bit-identical; a second decoder costs +9 MiB DRAM (was +190).
-- 00:30 QSA compact block list, valid re-measure (frozen efac9108c01, ROUTES=text 124.5 experts/layer, aliased
+- 22:23Z QSA compact block list, valid re-measure (frozen efac9108c01, ROUTES=text 124.5 experts/layer, aliased
   pages, B=32, interleaved ×2): 32K **49.21 ms** (PLIST=0: 51.93 ms; −2.72 ms = 10 layers × the unit −267 µs), DRAM util
   0.523; 4K **45.74 ms** (no change), util 0.537. These replace the 23:40 B=32 numbers.
-- 00:40 not built, with reason: token-contiguous K/V layout (one 2 KB read per 4-token block). Bound before the
+- 22:28Z not built, with reason: token-contiguous K/V layout (one 2 KB read per 4-token block). Bound before the
   compact block list was −426 µs per B=32 32K QSA program; measured after it with the exact read pattern (QSA_XREAD2K)
   −5 µs (B=1 0), because the read-issue stall it targeted is gone and the K/V phase is now compute-bound; it would
   also add a tilize on the same core and 16–20 h across prefill, decode and tooling (docs/QSA_LAYER.md, r76).
-- 01:00 decode at 262144 context works with QSA_STREAM=1 (fixed-size per-core candidate window; r77): B=1 CTX
+- 22:38Z decode at 262144 context works with QSA_STREAM=1 (fixed-size per-core candidate window; r77): B=1 CTX
   200000 12.78 ms, 262000 13.15 ms; B=32 (ROUTES=text, aliased pages) 61.69 / 65.25 ms; finite, no hang. The
   window costs +2.05 ms/step at B=32 32K (+4.2 %; B=1 +0.04 ms), so it is enabled at build time only when
   max-model-len > 122880. The 1M context (decode_contexts) needs > 1M KV tokens against the 395K-token pool and is
   not run.
-- 01:15 not built, with reason: extra attention cores per user at B=32 (2 chunk-only helpers per user on the idle
+- 22:52Z not built, with reason: extra attention cores per user at B=32 (2 chunk-only helpers per user on the idle
   ATT and HC/PROJ cores; selection unchanged, softmax fold 3-way). Bound −350 µs per QSA program at 32K / −265 at 4K
   (≈ −3.5 / −2.65 ms per B=32 step, ~7 %), estimated 20–26 h plus accuracy gating, in the last day before long
   evals; B=1 (the headline target) gains nothing from it. Effort went to B=1 instead.
+- 23:05Z MoE top-k merge distributed over the routers (bit-identical; 1b172501bcf): B=32 −0.31 ms/step (−8 µs per
+  MoE program), B=1 unchanged. Cost so far (bringup/run_cost.py at 23:05Z): **$496 API-equivalent over 18.3 h**.
+  Note timestamps from 17:44Z on are UTC (taken from the commit times); earlier notes used local time (UTC+1) in places.
