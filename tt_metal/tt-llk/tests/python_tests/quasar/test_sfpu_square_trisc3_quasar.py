@@ -9,7 +9,12 @@ Same structure and parameter coverage as test_sfpu_square_quasar but SFPU runs o
 
 import pytest
 import torch
-from helpers.golden_generators import UnarySFPUGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuSpec,
+    Square,
+    get_golden,
+)
 from helpers.llk_params import (
     DataCopyType,
     DestSync,
@@ -27,7 +32,11 @@ from helpers.param_config import (
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
@@ -110,6 +119,7 @@ def test_sfpu_square_trisc3_quasar(
     Same parameter coverage as test_sfpu_square_quasar.
     """
     assert isinstance(format_variant, QuasarSfpuVariant)
+    skip_if_direct_golden_unsupported("the heavyweight square golden")
     formats = format_variant.formats
     dest_acc = format_variant.dest_acc
 
@@ -128,17 +138,21 @@ def test_sfpu_square_trisc3_quasar(
 
     num_faces = MAX_NUM_FACES
 
-    generate_golden = get_golden_generator(UnarySFPUGolden)
-    golden_tensor = generate_golden(
-        MathOperation.Square,
-        src_A,
-        formats.output_format,
-        dest_acc,
-        formats.input_format,
-        input_dimensions,
-    )
-
     unpack_to_dest = format_variant.unpack_to_dest
+    golden_tensor = None
+    if should_compute_direct_golden():
+        # sfpu_src is the Dest format the SFPU loads.
+        dest_format = format_variant.sfpu_src
+        golden_tensor = get_golden(
+            SfpuSpec(Square(), unpack_to_dest=unpack_to_dest), QUASAR
+        ).run(
+            src_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=dest_format.is_32_bit(),
+            dest_format=dest_format,
+            num_faces=num_faces,
+        )
     configuration = TestConfig(
         "sources/quasar/sfpu_square_trisc3_quasar_test.cpp",
         formats,

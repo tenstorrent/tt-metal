@@ -31,6 +31,7 @@ from ...data_transfer_blocks.units.sfpu import (
     Dst,
     EnccMod1,
     GtMod1,
+    MadMod1,
     Mod0,
     MovMod1,
     NonlinearMod1,
@@ -99,6 +100,12 @@ def harness_boot(vu: VectorUnit) -> None:
     """The SFPU part of the test harness's boot.h, which every kernel runs
     after: lanes follow their flags, all of which are set."""
     vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
+    vu.sfpconfig(0, 11, ConfigMod1.IMM16_IS_VALUE)
+
+
+def _config_reset(vu: VectorUnit) -> None:
+    """The SFPU config reset an op's init starts with."""
+    vu.sfpconfig(0, 15, ConfigMod1.IMM16_IS_VALUE)
     vu.sfpconfig(0, 11, ConfigMod1.IMM16_IS_VALUE)
 
 
@@ -206,8 +213,7 @@ class Typecast:
     @staticmethod
     def _init(vu: VectorUnit) -> None:
         """The SFPU config reset, then init_typecast's vConstFloatPrgm0 = 32767.5."""
-        vu.sfpconfig(0, 15, ConfigMod1.IMM16_IS_VALUE)
-        vu.sfpconfig(0, 11, ConfigMod1.IMM16_IS_VALUE)
+        _config_reset(vu)
         vu.sfploadi(_L0, 32767.5)
         vu.sfpconfig(0, _PRGM0, 0)
 
@@ -438,8 +444,60 @@ def _simplified_store(values: torch.Tensor, dest_format: DataFormat) -> torch.Te
     return values.to(format_dict[dest_format])
 
 
+@dataclass(frozen=True)
+class Square:
+    """``calculate_square``, x * x in place on one Dest tile.
+
+    It loads and stores in mode SRCB, in the format Dest holds, and is
+    modelled for a Float32 or Float16_b Dest.
+    """
+
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Always."""
+        return True
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest held, which the store keeps."""
+        return dest_format
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The square of one Dest tile holding `dest_format`, as the new Dest."""
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(
+                f"a square loads in mode SRCB, which a {dest_format} Dest gives "
+                f"no modelled format"
+            )
+        if model == SfpuModel.Simplified:
+            return self._simplified(dest_values, dest_format)
+        dst, vu, addr = _start(blocks, dest_values, dest_format, geometry, "square")
+        _config_reset(vu)
+        vu.sfpload(_L0, Mod0.SRCB, addr)
+        vu.sfpmul(_L0, _L0, _ZERO, _L0, MadMod1(0))
+        vu.sfpstore(_L0, Mod0.SRCB, addr)
+        return dst.read_values(dest_format, dest_values.numel())
+
+    @staticmethod
+    def _simplified(dest_values: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
+        """x * x, rounded once to fp32. A denormal input is zero, and so is a
+        result below the normal range, which for a square is any input below
+        2**-63."""
+        x = dest_values.to(torch.float64)
+        x = torch.where(x.abs() < 2.0**-126, 0.0, x)
+        product = (x * x).to(torch.float32)
+        product = torch.where(product < 2.0**-126, 0.0, product)
+        return _simplified_store(product, dest_format)
+
+
 #: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill]
+SfpuOp = Union[Typecast, Fill, Square]
 
 
 class SfpuGolden(Golden):
@@ -517,4 +575,4 @@ class SfpuGolden(Golden):
         )
 
 
-__all__ = ["Fill", "SfpuGolden", "SfpuOp", "Typecast", "harness_boot"]
+__all__ = ["Fill", "SfpuGolden", "SfpuOp", "Square", "Typecast", "harness_boot"]

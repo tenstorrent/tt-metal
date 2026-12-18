@@ -44,6 +44,7 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import
     CastMod1,
     EnccMod1,
     GtMod1,
+    MadMod1,
     Mod0,
     RoundingMode,
     StochRndMod1,
@@ -1447,6 +1448,50 @@ def test_sfpcast_converts_as_quasar_does(value, mode, expected):
     vu.lreg[0] = value
     vu.sfpcast(0, 1, mode)
     assert _lane0(vu, 1) == expected
+
+
+def _sfpmad(a, b, c, mod1=0):
+    """LReg[3] after SFPMAD of `a`, `b` and `c`."""
+    _, vu = _vector_unit()
+    for vd, value in enumerate((a, b, c)):
+        vu.lreg[vd] = value
+    vu.sfpmad(0, 1, 2, 3, MadMod1(mod1))
+    return vu.lreg[3][0, 0]
+
+
+def test_sfpmul_rounds_the_product_to_nearest_even():
+    """(1 + 2**-12)**2 is 1 + 2**-11 + 2**-24, half an ulp, a tie that goes
+    to even. (1 + 3 * 2**-13)(1 + 5 * 2**-13) is 1 + 2**-10 and 1.875 ulps,
+    which goes up to 2."""
+    assert _sfpmad(1 + 2**-12, 1 + 2**-12, 0.0) == 1 + 2**-11
+    assert _sfpmad(1 + 3 * 2**-13, 1 + 5 * 2**-13, 0.0) == 1 + 2**-10 + 2 * 2**-23
+
+
+@pytest.mark.parametrize(
+    "a, b, c, expected",
+    [
+        # A denormal input is zero.
+        (1e-40, 2.0**100, 0.0, 0.0),
+        # A result below the normal range is a zero of its sign.
+        (-(2.0**-63), 2.0**-63.5, 0.0, -0.0),
+        (2.0**-70, 2.0**-70, 0.0, 0.0),
+        # An overflow is infinite, and plus the opposite infinity it is NaN.
+        (2.0**100, 2.0**100, 0.0, float("inf")),
+        (2.0**100, 2.0**100, float("-inf"), float("nan")),
+        (float("inf"), 0.0, 1.0, float("nan")),
+    ],
+)
+def test_sfpmad_edge_cases(a, b, c, expected):
+    result = _sfpmad(a, b, c)
+    expected = torch.tensor(expected, dtype=torch.float64)
+    assert torch.equal(result.isnan(), expected.isnan())
+    if not expected.isnan():
+        assert result == expected and torch.signbit(result) == torch.signbit(expected)
+
+
+def test_sfpmad_negates_its_operands():
+    assert _sfpmad(2.0, 3.0, 1.0, MadMod1.NEGATE_VA) == -5.0
+    assert _sfpmad(2.0, 3.0, 1.0, MadMod1.NEGATE_VC) == 5.0
 
 
 def test_sfpabs_saturates_the_most_negative_integer():
