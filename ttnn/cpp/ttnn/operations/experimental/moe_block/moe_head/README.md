@@ -69,8 +69,9 @@ A call whose rows do not fit the head's L1 at once runs as k row blocks: one lau
 the call's rows (`device/kernels/row_block.hpp`: every kernel's `kernel_main` runs `row_block::begin` / its work /
 `row_block::end` in a plain `for` loop; k is each kernel's named compile-time arg `row_blocks`). The head's planner
 picks k (`plan_moe_head`, `HeadFit.row_blocks`): 1 wherever the rows fit, else the count whose plan fits with the least
-predicted time, among the counts that give every block whole tile rows and whole pages of every DRAM bank of x and the
-shared expert's output (the kernels step a block's stride a bank). Tests can force it
+predicted time; a pick of more than two row chunks a block gives way to the least predicted plan of at most two (any
+count, within 1.3x of its predicted time). The counts give every block whole tile rows and whole pages of every DRAM
+bank of x and the shared expert's output (the kernels step a block's stride a bank). Tests can force it
 (`MoEBlockConfig.force_head_row_blocks`, test only).
 
 The dispatch, the routed experts and the combine run once on the call's rows whatever k is, so every expert's weights
@@ -173,8 +174,8 @@ Every compile-time value is a named compile-time arg (`kernels/head_named_args.h
 which the program hash includes. A feature that is off still has its names (0, or 1 chunk, 1 iteration), so the
 `if constexpr` branch not taken compiles. What stays positional: the `TensorAccessorArgs` chains (the offsets they start
 at are named args) and the kernel_lib multicast families' args. What stays a define: the list defines
-(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` (they select the SFPU headers
-included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
+(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` and `ROUTER_SOFTMAX` (they
+select the SFPU headers included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
 hash may include them: addresses are common runtime args, read into the kernels' args structs. A
 value that differs by chip (`ROUTING_EXCHANGE_MY_CHIP`, `ROUTING_PLANNER_MY_CHIP`, `ROUTING_PLANNER_PORTS`,
 `ROUTING_PLANNER_NUM_PORTS`, `ROUTER_MY_CHIP`, `ROUTER_TP_POSITION`, `WATCHER_ROUTING_ARGS_OFFSET`) becomes a common

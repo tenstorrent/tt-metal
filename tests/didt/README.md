@@ -19,6 +19,191 @@ This directory contains DIDT tests for validating the behavior, performance, and
 - **`test_sdxl_matmul.py`**: SDXL-specific matmul operations
 - **`test_sharded_ff1.py`**: Legacy sharded FF1 tests
 
+## didt_runner
+
+`didt_runner.py` runs the DIDT ND/hang screens of one config on one Blackhole galaxy, with one command.
+It writes one `status.json` that names each failing chip by hardware identity (`bdf tray asic asic_id kmd`) and,
+when the test logs it, the failing cores. A FAIL or HANG in one step never stops the next step.
+
+### Setup
+
+- Build as usual: `./build_metal.sh`, then `./create_venv.sh` and `source python_env/bin/activate`.
+- Run from the repo root, on the galaxy itself. Never on a login node.
+- Needs a Blackhole galaxy (32 chips) and permission to run `tt-smi -glx_reset_auto`: the runner resets before every attempt.
+- Under SLURM `sbatch`: launch with `srun --propagate=NONE` and wrap the command in `sg slurmusers -c '...'`.
+  Without them the job gets `ulimit -u 512` (too few processes for metal) and the reset fails with `Operation not permitted`.
+
+### Run
+
+| command | what it does |
+|---|---|
+| `python tests/didt/didt_runner.py` | every step of the weekly config |
+| `python tests/didt/didt_runner.py --list` | print step keys, test ids and fallbacks, then exit |
+| `python tests/didt/didt_runner.py --co` | collect gate only: every test id must still collect; no device work |
+| `python tests/didt/didt_runner.py --only nd:ff1,nd:mcast-ack` | only these step keys (comma-separated) |
+| `python tests/didt/didt_runner.py --skip maxutil:all-devices` | every step except these |
+| `python tests/didt/didt_runner.py --config daily` | a shipped tier config by name, or `--config <file.json>`; default `weekly` |
+| `python tests/didt/didt_runner.py --out <dir>` | parent of the run dir; default `generated/didt_runner` |
+
+Exit code: `0` every step PASS or WARN, `1` any step FAIL or HANG, `2` config/usage error or no chips found.
+
+Shipped configs, in `tests/didt/runner_configs/`:
+
+| tier | steps | used by |
+|---|---|---|
+| `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
+| `weekly` | every step | exabox health check `weekly` and `full`; the default |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` |
+
+### Results
+
+Each run makes a new dir `<out>/LOG_<YYYY_MM_DD_HH_MM>_<host>_<commit>/` (suffix `_2`, `_3`, ... if it exists).
+
+| path | content |
+|---|---|
+| `status.json` | the only result: chips, steps, attempts, failing devices; rewritten after every change |
+| `run.log` | one timestamped line per attempt start and end |
+| `collect/` | collect gate logs |
+| `nd/<name>/` | first attempt of step `nd:<name>`: `reset.log`, `log` (test output), `tt-smi.json`, `crash_triage.csv` on a hang, `chips/chip<N>/` (`each_chip` steps: that chip's `pytest.log`, `crash_triage.csv` on a hang) |
+| `nd/<name>_throttle/` | `throttle` fallback: same test with `TT_MM_THROTTLE_PERF=5` |
+| `nd/<name>_pin_core_dev<N>/` | `pin_core` fallback: the per-chip test on failing device `N` alone, twice the iterations |
+| `nd/<name>_throttle_hang/` | `throttle_hang` fallback (`each_chip` steps): every chip again, `TT_MM_THROTTLE_PERF=5`, `MATMUL_ITERS=100` |
+
+Fallbacks run only after a FAIL or HANG that their `on` list names (default both), in config order, each in its own
+`<dir>_<name>` folder.
+Status values: `PENDING RUN PASS WARN FAIL HANG SKIP`. A step's status is its first attempt; fallbacks never change it.
+The `status.json` fields are listed in [runner/CLAUDE.md](runner/CLAUDE.md).
+
+### How chips run and fallbacks
+
+| attempt | chips |
+|---|---|
+| pytest step (minimal, ff1, ...), first attempt | one pytest over the full 32-chip mesh |
+| pytest step, `throttle` | the same, full mesh |
+| pytest step, `pin_core` (daily) | the per-chip test on one failing chip; failing chips one after another |
+| `each_chip` step (mcast-ack), first attempt | one pytest per chip, every chip at once |
+| `each_chip` step, `throttle_hang` | the same, every chip at once |
+
+| step type | fallback | runs after | knobs | reset before it |
+|---|---|---|---|---|
+| pytest | `throttle` | FAIL or HANG | `TT_MM_THROTTLE_PERF=5` | normal galaxy reset |
+| pytest | `pin_core` | FAIL or HANG, per hung or ND device | that chip alone, twice the iterations, at least the first loop time | ND: normal; hang: `tt-smi -r` |
+| `each_chip` | `throttle_hang` | HANG only; ND alone is FAIL with no fallback | `TT_MM_THROTTLE_PERF=5`, `MATMUL_ITERS=100` (first: 10) | normal galaxy reset |
+
+`each_chip` steps have no `pin_core`: their first attempt already runs each chip in its own process.
+
+| `throttle_hang` result | status | reason |
+|---|---|---|
+| every chip passes | PASS | `32/32 chips passed`: throttle cures the hang |
+| ND on some chips, no hang | FAIL | `failed on k/32 chips`, ND device rows |
+| any chip hangs | HANG | `hang persists at throttle 5`, hung device rows from each chip's triage |
+
+| `pin_core` result (pytest steps) | status | reason |
+|---|---|---|
+| the chip hangs again | HANG | `triage <csv>`, hung device row |
+| the chip shows ND again | FAIL | `ND reproduced on chip alone: k/c checks` |
+| the chip passes | WARN | `not reproduced on chip alone` |
+| another chip fails | adds | `WARNING failure on device N, outside the pinned chip` |
+
+Gap: `throttle` on a pytest step gives one verdict for the whole mesh; only the first attempt's failing chips get a
+`pin_core`.
+
+#### weekly and install: throttle and VF-sweep fallbacks
+
+weekly and install (the same file) run every pytest step on the full galaxy, the load that causes droop, and every
+fallback keeps that load: a chip alone often does not reproduce what it did in the mesh. daily keeps `throttle` +
+`pin_core`.
+
+| attempt | chips |
+|---|---|
+| first | one pytest over the full 32-chip mesh; ND names chip and cores |
+| `throttle` (HANG) | the same full-mesh test with `TT_MM_THROTTLE_PERF=5`; its ND chips go on to `vf_sweep` |
+| `vf_sweep` (ND) | the same full-mesh test over the clocks, AICLK/VDD forced only on the ND chips (first attempt, or ND in `throttle`); the other chips run at the firmware's clock and voltage |
+| `vf_sweep` margin | the same again at the failing clocks, VDD +0/+25/+50 mV, forced on the chips whose sweep failed |
+
+`vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>
+--vf-sweep-devices=<ND chips>` (OpTestBase forces AICLK and VDD through ARC on those devices; reference outputs at the
+lowest clock, taken from the cross-device majority so a chip that corrupted its own reference is still judged; only
+for tests whose devices all get the same inputs, see `outputs_identical_across_devices` in OpTestBase, and outputs
+compare bit for bit, so a deterministic NaN matches itself). A sweep needs determinism checks on. Clocks
+with ND at +0 get a margin pass at the lowest clock plus those clocks with `--enable-vdd-offsets` (+0/+25/+50 mV; the
+lowest clock keeps the reference clean). `"force": "all"` in the fallback forces every device instead.
+
+A chip is swept once per run: an ND chip already swept in an earlier step gets a SKIP entry with `swept_in`.
+`budget_s` (weekly: 2700 s) bounds all sweeping in a run: no pass starts with less than 600 s of it left (a reset and
+a mesh open alone take minutes), and each pass's timeout is the fallback's `timeout` (3600 s) cut to what is left. Chips it leaves out get a SKIP entry with `budget`; a
+margin pass it stops leaves `margin_skipped` and an `INCOMPLETE` verdict. A pass that reaches its timeout without a
+triage CSV is a FAIL (`no_summary`), not a hang. When triage names the hung devices, only those get the `HANG`
+verdict; the other chips of the run are judged on the points they have.
+
+Each load gets its own sweep: chips with ND in the first attempt are swept at full load, chips with ND only in a
+later fallback (the throttled rerun after a hang) under that fallback's env and opts, and `trigger` names which (`nd` or the
+fallback). The reset before each pass can drop a chip and renumber `dev`: the runner finds each target by BDF in the
+chip set after that reset, and `forced` lists the devs it passed to `--vf-sweep-devices` in that run.
+
+| `vf_sweep` verdict | status | meaning |
+|---|---|---|
+| `MARGINAL` | FAIL | at a failing clock, +25/+50 mV pooled fail less often than +0 (one-sided Fisher exact p < 0.05) |
+| `DEFECT` | FAIL | still fails at +25/+50 mV, no significant drop: more voltage does not help |
+| `INCONCLUSIVE` | FAIL | no failure at +25/+50 mV, but too few checks for p < 0.05 |
+| `NOT_REPRODUCED` | WARN | no ND on the chip at any clock of the sweep, or +0 did not fail again in the margin pass |
+| `HANG` | HANG | the sweep hung at a forced point; `hung_at` names clock, offset and the devices triage named |
+| `INCOMPLETE` | FAIL | the margin pass has no +0 or no offset point at a failing clock (VDD limit, early stop) |
+
+Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offset`, `vcore`, `vcore_min`, `k`, `n`,
+`result` PASS/ND/HANG), `margin` (clock -> verdict), `verdict`, `force` and `forced`. Each pass is one full-mesh run
+after a galaxy reset; every swept chip of the step reads its own points from that run's summary.
+
+`maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
+at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it
+has no ND, no core and no sweep; `util_throttle` reruns it at `MAX_UTIL_FPU_UTILIZATION_PCT=50` after a FAIL or HANG.
+It needs `TT_METAL_SLOW_DISPATCH_MODE=1` (fast dispatch to active ETH is unsupported), so the dispatch-timeout
+triage hook does not fire: a hang ends as `timeout after 1200 s` (FAIL), not HANG.
+
+`nd:mla-soak` (weekly and install) runs gwdt's `mla-soak`: Kimi K2.7 MLA chunked prefill of one 5k chunk after a 200k
+prefix on the full 8x4 torus (`test_mla_chunked_prefill[...-deep-200k+5k-func-torus-xy-8x4]`, random weights), the
+forward repeated `--mla-determinism-reps=2500` times and compared on device against the first run, then 10 trace
+replays. Check `mla_determinism`: it passes only on the test's pass line with those 2500 eager runs; a failure names
+each device whose output differed in `devices[]` (`differs`: eager runs, replays, traced vs eager), from the device ids
+the test prints. A run that differs once and then matches again shows in the marker but not in the per-element diff,
+which compares only the last run: syncing after every run to keep each diff would change the load. It is a
+gate step: the MLA path has no OpTestBase ND lines, so no core attribution, sweep or rerun, and a hang is reported
+as is. Its DRAM check is the GDDR EDC read from tt-smi after the step, as for every step.
+
+### Env knobs
+
+All opt-in: unset, the test runs as before. The runner passes your shell environment to every step (except
+`TT_VISIBLE_DEVICES`, `TT_METAL_VISIBLE_DEVICES`, `TT_MESH_GRAPH_DESC_PATH`, `TT_MM_THROTTLE_PERF`, the dispatch
+timeout variables and the `pin_core` knobs `DIDT_DEVICE_ID`, `DIDT_MIN_LOOP_SECONDS`), so an exported knob changes
+every step that reads it. A step that needs a mesh graph descriptor sets it in its config `env`.
+
+| variable | read by | effect |
+|---|---|---|
+| `DIDT_DEVICE_ID=<dev>` | `didt_chip.py` (per-chip tests) | run on device `<dev>` instead of the test's own chip id (also a device id); `pin_core` sets it |
+| `DIDT_MIN_LOOP_SECONDS=<s>` | `OpTestBase.run_op_test` | keep iterating until the loop has run `<s>` seconds; `pin_core` sets it |
+| `DIDT_MINIMAL_M=<M>` | `test_minimal_matmul.py` | override M (default 16384); M > N transposes the core grid |
+| `DIDT_GRID_X=<x>`, `DIDT_GRID_Y=<y>` | `test_ff1_matmul.py` | shrink the compute grid, anchored at core (0,0) |
+| `DIDT_MATH_FIDELITY=<name>` | `test_minimal_matmul.py`, `test_ff1_matmul.py` | `LoFi`, `HiFi2`, `HiFi3` or `HiFi4` |
+| `DIDT_IN0_DTYPE`, `DIDT_IN1_DTYPE`, `DIDT_OUT_DTYPE` | `test_ff1_matmul.py` | `ttnn.DataType` name, e.g. `BFLOAT4_B`; defaults `BFLOAT16`, `BFLOAT8_B`, `BFLOAT16` |
+| `MCAST_ACK_WORK_DIR=<dir>` | `test_mm_mcast_write_ack_failure.py` | per-chip logs dir of the standalone scan (default `/tmp/mm_mcast_write_ack_failure`) |
+| `MCAST_ACK_CACHE_DIR=<dir>` | `test_mm_mcast_write_ack_failure.py` | kernel cache dir of the standalone scan (default: the work dir); keep it on local disk |
+
+### Unit tests
+
+No device needed:
+
+```bash
+python -m pytest -q --noconftest -p no:cacheprovider tests/didt/runner tests/didt/test_didt_chip.py \
+  tests/didt/test_mcast_ack_scan_dirs.py tests/didt/test_op_test_base_min_loop.py tests/didt/test_nd_core_map.py
+```
+
+Expected: every test passes, none skipped.
+
+### Changing the runner
+
+Read [runner/CLAUDE.md](runner/CLAUDE.md) first: it has the rules, the `status.json` shape and where each change goes.
+PR and commit rules: [CONTRIBUTING.md](../../CONTRIBUTING.md).
+
 ## Analysis Tools
 
 - **`process_profiler_output.py`**: Tool for processing profiler CSV output
@@ -98,6 +283,72 @@ Some tests require a full 11×10 grid (Deepseek V3, MLA SDPA).
 # Reduced grid size testing (maintains compute per core)
 pytest tests/didt/test_ff1_matmul.py::test_grid_size_ff1_matmul -k "2chips and 6x8"
 ```
+
+## ND core attribution
+
+When a determinism check fails, these tests name the Tensix core that computed and wrote the mismatching output:
+the matmul tests (`minimal_matmul`, `mm_mcast_write_ack_failure`, `ff1`, `lm_head`, `sdxl_matmul`, `mm_after_non_mm`,
+`duty_cycle`, `deepseek_v3_128k_matmul`), `binary_mul`, `sdpa_op`, `mla_sdpa` and the conv tests with a sharded output
+(`resnet_conv`, `sdxl_conv_1280x1280_upsample`). `didt_runner` reads the end-of-run summary lines.
+Each failing check logs the cores and how many elements differ on each, in device logical and translated coordinates,
+and the run ends with a per-device summary that includes the chip's tray, ASIC, PCI device and board id:
+
+```
+ND device 22 logical core (11,0) translated=(14,2): 3 elements differ
+ND summary device 22 [UBB4 ASIC7 /dev/tenstorrent/30 0000:87:00.0 board=0x...]: 81/200 checks; pattern single core (11,0); ...
+```
+
+The map from output to core comes from the op's own work split (`tt_py_test_utils_common/nd_core_map.py`):
+
+| Op | Map |
+|---|---|
+| matmul 2D / 1D with a program config | one output block per core, from the config (1D: blocks row-major over the grid) |
+| binary_ng (interleaved) | contiguous tile ranges per core |
+| SDPA, flash MLA prefill (non-causal) | (batch, head, q-chunk) ranges per core |
+| conv2d, sharded output | the output's shard spec |
+
+`sdxl_conv` has no core map: conv2d picks its shard layout and DRAM slices at run time and writes a DRAM-interleaved
+output, so its ND is reported per device. A layout that cannot be mapped is reported with the reason, never guessed.
+For a 2D matmul block the summary also describes where the wrong elements sit inside it (row or column strips, whole
+tiles, one face lane, scattered) and which bits flipped. A test opts in by declaring its layout (`nd_core_block`,
+`nd_core_config`, `nd_core_owner` or `nd_core_from_shard_spec`, see `OpTestBase`); a test that declares nothing runs
+exactly as before. Host-only tests for the maps: `pytest tests/didt/test_nd_core_map.py tests/didt/test_matmul_window.py`.
+
+### Core-exclusion windows (DeepSeek matmuls)
+
+`test_deepseek_v3_128k_matmul` can run each matmul on a window of its grid, with every core in the window computing
+exactly the block it computes on the full grid (`tt_py_test_utils_common/matmul_window.py`): `--grid-size XxY` with
+`--grid-origin XxY`. Excluding a suspect column or row and checking whether the ND goes away separates a bad core from
+a bad forwarding path. Narrow down by core, not by chip: run the window on the full mesh, good chips included. A
+single-chip rerun iterates faster and loads the chip differently from the multichip screen, and often does not
+reproduce the ND. Every DeepSeek matmul passes its program config (the batched MLA ones the model's, from
+`mla_config.py`), so the window is cut from that config. Other didt tests refuse `--grid-origin`.
+
+```bash
+pytest "tests/didt/test_deepseek_v3_128k_matmul.py::test_deepseek_v3_mla_matmul[blackhole-1chips-x_wq_a]" \
+  --grid-size 4x10 --grid-origin 6x0 --didt-workload-iterations 200 --determinism-check-interval 10
+```
+
+## VF sweep
+
+Any didt test can run as a voltage/frequency sweep, to tell a marginal core (fixed by more voltage or less clock)
+from a defective one (fails at every point). AICLK and VDD are forced through ARC messages on every MMIO chip, the
+reference outputs are taken at the lowest clock, and each point runs `--sweep-iterations` iterations:
+
+```bash
+pytest "tests/didt/test_mla_sdpa.py::test_mla_sdpa[blackhole-galaxy]" --didt-vf-sweep 800,900,1000,1100,1200,1350 \
+  --enable-vdd-offsets --sweep-iterations 1000 --determinism-check-interval 50
+```
+
+Sweep the full mesh, as the screen ran it (see "Core-exclusion windows"). `DIDT_MIN_LOOP_SECONDS` does not apply: a sweep has
+fixed steps, so scale `--sweep-iterations` instead. `--didt-vf-sweep` with no value runs 800,1000,1200,1350 MHz. `--enable-vdd-offsets` runs each clock at the firmware's
+VCORE and at +25 and +50 mV. The run ends with a pass/fail grid per point (failed checks with a 95 % interval) and,
+for tests with core attribution, the failing cores per clock, plus per-step telemetry: VCORE, temperature, TDC, TDP,
+whether the clock held, and whether the firmware would have throttled.
+
+FORCE_AICLK bypasses the firmware's power, current and thermal throttling. The sweep releases both forces and checks
+THERM_TRIP_COUNT on every exit path; still, watch temperature and current on the first run on a new system. Faster
+telemetry readback needs firmware 19.17+ and `pip install pyluwen` (optional).
 
 ## Analysis Tools
 

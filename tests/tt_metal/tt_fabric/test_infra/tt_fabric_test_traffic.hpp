@@ -31,32 +31,34 @@ struct FlowDescriptor {
 };
 
 struct SenderMetadataFields {
-    SenderMetadataFields(uint32_t num_packets, uint32_t seed, uint32_t payload_buffer_size) :
-        num_packets(num_packets), seed(seed), payload_buffer_size(payload_buffer_size) {}
+    SenderMetadataFields(uint32_t num_packets, uint32_t seed, uint32_t payload_buffer_size, bool sfpu_payload) :
+        num_packets(num_packets), seed(seed), payload_buffer_size(payload_buffer_size), sfpu_payload(sfpu_payload) {}
 
     std::vector<uint32_t> get_args() const {
-        std::vector<uint32_t> args = {num_packets, seed, payload_buffer_size};
+        std::vector<uint32_t> args = {num_packets, seed, payload_buffer_size, sfpu_payload ? 1u : 0u};
         return args;
     }
 
     uint32_t num_packets;
     uint32_t seed;
     uint32_t payload_buffer_size;
+    bool sfpu_payload;  // payloads come from the core's compute engine (tt_fabric_test_payload_gen.cpp)
 };
 
 struct ReceiverMetadataFields {
     // TODO: add sender id to these fields
-    ReceiverMetadataFields(uint32_t num_packets, uint32_t seed, uint32_t payload_buffer_size) :
-        num_packets(num_packets), seed(seed), payload_buffer_size(payload_buffer_size) {}
+    ReceiverMetadataFields(uint32_t num_packets, uint32_t seed, uint32_t payload_buffer_size, bool sfpu_verify) :
+        num_packets(num_packets), seed(seed), payload_buffer_size(payload_buffer_size), sfpu_verify(sfpu_verify) {}
 
     std::vector<uint32_t> get_args() const {
-        std::vector<uint32_t> args = {num_packets, seed, payload_buffer_size};
+        std::vector<uint32_t> args = {num_packets, seed, payload_buffer_size, sfpu_verify ? 1u : 0u};
         return args;
     }
 
     uint32_t num_packets;
     uint32_t seed;
     uint32_t payload_buffer_size;
+    bool sfpu_verify;  // payloads are checked on the core's compute engine (tt_fabric_test_payload_verify.cpp)
 };
 
 struct ChipUnicastFields1D {
@@ -296,6 +298,7 @@ struct TestTrafficConfig {
     std::optional<tt::tt_metal::NOC> noc_id;
     uint8_t vc_id = 0;  // VC selection: 0=VC0 (default), 2=VC2
     bool use_vc2() const { return vc_id == 2; }
+    bool host_rdma = false;  // The host issues this traffic through the host_rdma service (source: host_rdma)
 
     // Credit info (copied from pattern if populated by allocator)
     std::optional<SenderCreditInfo> sender_credit_info;
@@ -303,6 +306,23 @@ struct TestTrafficConfig {
 
     // TODO: add later
     // mode - BW, latency etc
+};
+
+// One host RDMA flow as its stimulus core runs it: `num_requests` payloads of `request_bytes`, the first seeded with
+// `seed`.
+struct TestStimulusFlowConfig {
+    uint32_t num_requests = 0;
+    uint32_t seed = 0;
+    uint32_t request_bytes = 0;
+};
+
+// Where a stimulus flow lives in its core's L1: the ring its payloads are generated in, and the two pointer words
+// (see STIMULUS_FLOW_ARG_WORDS in kernels/tt_fabric_test_pattern.hpp).
+struct StimulusFlowLayout {
+    uint32_t ring_base = 0;
+    uint32_t ring_bytes = 0;
+    uint32_t wrptr_addr = 0;
+    uint32_t rdptr_addr = 0;
 };
 
 struct ReceiverCreditInfo {
@@ -339,7 +359,8 @@ struct TestTrafficSenderConfig {
 
     FlowUid flow_uid = 0;  // Host-only: index into TestContext::flow_descriptors_
 
-    std::vector<uint32_t> get_args(bool is_sync_config = false) const;
+    // sfpu_payload: this config's payloads come from the core's compute engine.
+    std::vector<uint32_t> get_args(bool is_sync_config = false, bool sfpu_payload = false) const;
 };
 
 struct TestTrafficSyncConfig {
@@ -360,16 +381,21 @@ struct TestTrafficReceiverConfig {
 
     FlowUid flow_uid = 0;  // Host-only: index into TestContext::flow_descriptors_
 
-    std::vector<uint32_t> get_args() const;
+    // Host-only: the packets come from the host_rdma service, and the host paces them on this config's count of
+    // checked packets.
+    bool host_rdma = false;
+
+    // sfpu_verify: this config's payloads are checked on the core's compute engine.
+    std::vector<uint32_t> get_args(bool sfpu_verify = false) const;
 };
 
-inline std::vector<uint32_t> TestTrafficSenderConfig::get_args(bool is_sync_config) const {
+inline std::vector<uint32_t> TestTrafficSenderConfig::get_args(bool is_sync_config, bool sfpu_payload) const {
     std::vector<uint32_t> args;
     args.reserve(20);  // Reserve a reasonable upper bound to avoid reallocations
 
     if (!is_sync_config) {
-        const auto metadata =
-            SenderMetadataFields(this->parameters.num_packets, this->parameters.seed, this->payload_buffer_size);
+        const auto metadata = SenderMetadataFields(
+            this->parameters.num_packets, this->parameters.seed, this->payload_buffer_size, sfpu_payload);
         const auto metadata_args = metadata.get_args();
         args.insert(args.end(), metadata_args.begin(), metadata_args.end());
     }
@@ -497,12 +523,12 @@ inline std::vector<uint32_t> TestTrafficSenderConfig::get_args(bool is_sync_conf
     return args;
 }
 
-inline std::vector<uint32_t> TestTrafficReceiverConfig::get_args() const {
+inline std::vector<uint32_t> TestTrafficReceiverConfig::get_args(bool sfpu_verify) const {
     std::vector<uint32_t> args;
     args.reserve(10);  // Reserve a reasonable upper bound to avoid reallocations
 
-    const auto metadata =
-        ReceiverMetadataFields(this->parameters.num_packets, this->parameters.seed, this->payload_buffer_size);
+    const auto metadata = ReceiverMetadataFields(
+        this->parameters.num_packets, this->parameters.seed, this->payload_buffer_size, sfpu_verify);
     const auto metadata_args = metadata.get_args();
     args.insert(args.end(), metadata_args.begin(), metadata_args.end());
 

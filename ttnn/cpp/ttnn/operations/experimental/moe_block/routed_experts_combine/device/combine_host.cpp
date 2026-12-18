@@ -22,7 +22,7 @@ RowSlot row_slot(uint32_t W) {
     return p;
 }
 
-StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
+StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source, uint32_t row_headers) {
     const uint32_t AP = (A + 3) / 4 * 4;
     const uint32_t rw = align64(4ull * N * AP);
     StateLayout s;
@@ -42,14 +42,15 @@ StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
     s.misc_words_offset = s.counts_offset + 512;
     s.row_headers_offset = s.misc_words_offset + kMiscBytes;
     s.rings_offset = align64(
-        s.row_headers_offset + N * kNumHeaders * kHeaderStride + kNumHeaders * 4 * AP * (1 + grants_per_source));
+        s.row_headers_offset + N * row_headers * kHeaderStride + row_headers * 4 * AP * (1 + grants_per_source));
     return s;
 }
 
 uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t NT, uint32_t rows, uint32_t tab) {
     const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
     return align64(tab) + align64(rows * NT * kTile) + align64(rows * 32) +
-           align64(max_tokens_per_accumulator * NT * 4096) + align64(2 * NT * kTile) + align64(rows * kTile);
+           align64(max_tokens_per_accumulator * NT * 4096) + align64(2 * NT * kTile) + align64(rows * kTile) +
+           align64(kFinishedCbPages * 32) + align64(32);  // (+ CB_FINISHED, CB_SYNC: combine_program.hpp)
 }
 
 CombineLayout combine_l1_layout(
@@ -63,10 +64,11 @@ CombineLayout combine_l1_layout(
     uint32_t depth,
     uint32_t local_ring_slots_reserved,
     bool shared_landing,
-    uint32_t pool_slots) {
+    uint32_t pool_slots,
+    uint32_t row_headers) {
     const auto pc = row_slot(W);
     const int64_t slot_bytes = pc.slot_bytes;
-    const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0).rings_offset;
+    const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0, row_headers).rings_offset;
     const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
     CombineLayout out;
     out.slot_bytes = pc.slot_bytes;
@@ -160,7 +162,8 @@ CombineAuto combine_auto(
     uint32_t a_max,
     std::optional<CombineMode> mode,
     CombineLanding landing,
-    uint32_t pool_slots) {
+    uint32_t pool_slots,
+    uint32_t row_headers) {
     const bool shared_landing = landing_shared(landing);
     if (!landing_on_flat(landing)) {
         pool_slots = 0;
@@ -206,7 +209,8 @@ CombineAuto combine_auto(
                     depth,
                     local_reserve,
                     shared_landing,
-                    pool_slots);
+                    pool_slots,
+                    row_headers);
                 if (!lay.fits) {
                     last = lay;
                     continue;
@@ -264,19 +268,22 @@ std::tuple<uint32_t, bool, uint32_t, uint32_t, uint32_t, uint32_t> combine_choic
 
 CreditPolicy credit_policy(
     uint32_t N, uint32_t landing_slots_per_source, bool shared_landing, std::optional<uint32_t> batch) {
-    // With > 16 chips (a Galaxy) idle snapshots batched, 8 rows or 6 us old: the snapshots' own traffic counts there
-    // (GLM-5.3 at its Galaxy D 2, 31 sources emulated: accumulators on the ports 836 -> 762 us). The rings on 16 chips
-    // (a Galaxy's 4x4 sub-torus) too: 4x4 GLM-5.3 chunk 10240 D 2 combine 2.915 ms at a batch of 1 (D / 2), 2.782 at
-    // 2, 2.774 at 4, 2.735 at 8; chunk 7680 D 3: 2.198 / 2.117 / 2.114 at 1 / 4 / 8. (The shared landing there stays at
-    // 1: 4x4 chunk 7680 D 1 ~4 % slower at 8, chunk 5120 D 3 ~2-3 % faster at 2-8.) With fewer, a batch is never more
-    // than half a source's slots - a source with D slots waited for 8 consumed rows, or the age (2x4 GLM-5.3-Flash 1280
-    // rings experts + combine 723 -> 532 us at D 2, 1307 -> 888 at D 1, 515 at D 8 either way); shared: a grant is on
-    // its source's critical path - every snapshot at once (688 -> 546 us at D 2, 1172 -> 800 at D 1).
+    // A source chip gets its landing-slot credits back (and idle snapshots go out) every b consumed rows:
+    // - > 16 chips (a Galaxy): 8, or 6 us old - with 31 sources the snapshots' own traffic counts;
+    // - 16 chips (a Galaxy's 4x4 sub-torus) with landing rings (each source its own receive slots): 4 - with the ports
+    //   spread over the core columns (port_placement.cpp) the rows drain fast enough that a batch of 8 holds the
+    //   sources back;
+    // - a shared landing (one receive pool for all sources) at <= 16 chips: 1 - a credit is on its source's critical
+    //   path;
+    // - fewer chips with landing rings: at most half a source's slots (D), else a source with D slots waits for 8
+    //   consumed rows (or the age).
+    // A config's credit_batch wins.
     CreditPolicy p;
-    const uint32_t b = batch                                      ? std::max<uint32_t>(1, *batch)
-                       : (N > 16 || (N == 16 && !shared_landing)) ? 8u
-                       : shared_landing                           ? 1u
-                                        : std::clamp<uint32_t>(landing_slots_per_source / 2, 1, 8);
+    const uint32_t b = batch                        ? std::max<uint32_t>(1, *batch)
+                       : N > 16                     ? 8u
+                       : N == 16 && !shared_landing ? 4u
+                       : shared_landing             ? 1u
+                                                    : std::clamp<uint32_t>(landing_slots_per_source / 2, 1, 8);
     p.return_credits_after_rows = b;
     p.idle_snapshot_rows = b;
     return p;

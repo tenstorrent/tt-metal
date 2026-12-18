@@ -16,12 +16,9 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_real_token_counts
 from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
@@ -254,7 +251,7 @@ class TtMoEGateConfig:
                     mcast_in0=False,
                 )
             ),
-            (GATE_PRODUCTION_SP_DIM, KimiK27Config.EMB_SIZE // 4, KimiK27Config.NUM_ROUTED_EXPERTS): (
+            (GATE_PRODUCTION_SP_DIM, 7168 // 4, 384): (
                 ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(11, 10),
                     in0_block_w=14,
@@ -296,7 +293,7 @@ class TtMoEGateConfig:
                     mcast_in0=False,
                 )
             ),
-            (GATE_PRODUCTION_SP_DIM, MiniMaxM27Config.EMB_SIZE // 4, MiniMaxM27Config.NUM_ROUTED_EXPERTS): (
+            (GATE_PRODUCTION_SP_DIM, 3072 // 4, 256): (
                 ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(11, 10),
                     in0_block_w=8,
@@ -312,8 +309,8 @@ class TtMoEGateConfig:
             ),
             (
                 GATE_PRODUCTION_SP_DIM,
-                DeepSeekV4FlashConfig.EMB_SIZE // 4,
-                DeepSeekV4FlashConfig.NUM_ROUTED_EXPERTS,
+                4096 // 4,
+                256,
             ): (
                 ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(11, 10),
@@ -382,7 +379,7 @@ class TtMoEGateConfig:
                     fuse_batch=True,
                 )
             ),
-            (GATE_PRODUCTION_SP_DIM, KimiK27Config.EMB_SIZE // 4, KimiK27Config.NUM_ROUTED_EXPERTS): (
+            (GATE_PRODUCTION_SP_DIM, 7168 // 4, 384): (
                 ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(6, 10),
                     in0_block_w=8,
@@ -424,7 +421,7 @@ class TtMoEGateConfig:
                     fuse_batch=True,
                 )
             ),
-            (GATE_PRODUCTION_SP_DIM, MiniMaxM27Config.EMB_SIZE // 4, MiniMaxM27Config.NUM_ROUTED_EXPERTS): (
+            (GATE_PRODUCTION_SP_DIM, 3072 // 4, 256): (
                 ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(8, 10),
                     in0_block_w=8,
@@ -438,7 +435,7 @@ class TtMoEGateConfig:
                     fuse_batch=True,
                 )
             ),
-            (GATE_PRODUCTION_SP_DIM, DeepSeekV4FlashConfig.EMB_SIZE // 4, DeepSeekV4FlashConfig.NUM_ROUTED_EXPERTS): (
+            (GATE_PRODUCTION_SP_DIM, 4096 // 4, 256): (
                 ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
                     compute_with_storage_grid_size=ttnn.CoreCoord(8, 10),
                     in0_block_w=8,
@@ -863,7 +860,7 @@ class TtMoEGatePrefill(LightweightModule):
         # DeepSeek-V4 hash routing: reuse the V4 reference HashRouter on host (indices via tid2eid
         # lookup; weights via score_func(x@W) gathered/normalized/scaled). No bespoke gate math here.
         if fallback_mode == GateComputeMode.HASH_HOST:
-            from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import DeepseekV4HashRouter
+            from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4HashRouter
 
             if hash_table is None:
                 raise ValueError("GateComputeMode.HASH_HOST requires a hash_table (tid2eid).")
