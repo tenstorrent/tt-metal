@@ -93,6 +93,7 @@ class ChunkedGdr:
         self.cst = ttnn.from_torch(const_tiles(), dtype=FP, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
         g = mesh.compute_with_storage_grid_size()
         self.grid = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+        self._cache = {}
 
     @staticmethod
     def _dram(t, dtype):
@@ -109,43 +110,49 @@ class ChunkedGdr:
         return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), FP, ttnn.TILE_LAYOUT, self.mesh,
                                               ttnn.DRAM_MEMORY_CONFIG)
 
-    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, o):
-        T = q.shape[-2]
+    def _descs(self, T):
+        """Kernel and CB descriptors of the three programs for T tokens, cached: per-core args (item ranges) are
+        static; the tensor addresses are common args set per call (building the descriptors took ~0.5 ms host time
+        per call)."""
+        if T in self._cache:
+            return self._cache[T]
         nch = T // C
-        items = H6 * nch
-        A = lambda t: t.buffer_address()  # noqa: E731
-        # P1
-        sp = _split(items, self.grid)
+        sp = _split(H6 * nch, self.grid)
         cores = [c for c, _, _ in sp]
-        p1 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p1_reader.cpp", cores, [(c, [A(k), A(v), A(self.cst), nch, f, n])
-                                         for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
-            _kd("p1_writer.cpp", cores, [(c, [A(wy), A(g), A(beta), nch, f, n]) for c, f, n in sp],
-                ttnn.WriterConfigDescriptor()),
-            _kd("p1_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P1_FP32)),
-        ], semaphores=[], cbs=_cbs(P1_CBS, cores))
-        # P2
         cores2 = self.grid[:H6 * 2]
-        s0 = 0xFFFFFFFF if start_pos == 0 else slot * H6 * 8
-        rd, wr, cp = [], [], []
-        for i, c in enumerate(cores2):
-            h, vt = divmod(i, 2)
-            rd.append((c, [A(wy), A(rec), h, vt, nch, s0 if s0 == 0xFFFFFFFF else s0 + h * 8]))
-            wr.append((c, [A(sc), A(rec), h, vt, nch, slot * H6 * 8 + h * 8]))
-            cp.append((c, [nch]))
-        p2 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p2_reader.cpp", cores2, rd, ttnn.ReaderConfigDescriptor()),
-            _kd("p2_writer.cpp", cores2, wr, ttnn.WriterConfigDescriptor()),
-            _kd("p2_compute.cpp", cores2, cp, _compute_cfg(P2_FP32)),
-        ], semaphores=[], cbs=_cbs(P2_CBS, cores2))
-        # P3
-        p3 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p3_reader.cpp", cores, [(c, [A(k), A(q), A(self.cst), A(wy), A(sc), nch, f, n])
-                                         for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
-            _kd("p3_writer.cpp", cores, [(c, [A(o), A(g), nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
-            _kd("p3_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P3_FP32)),
-        ], semaphores=[], cbs=_cbs(P3_CBS, cores))
-        return p1, p2, p3
+        p2rt = [(c, list(divmod(i, 2)) + [nch]) for i, c in enumerate(cores2)]
+        d = dict(
+            p1=([_kd("p1_reader.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
+                 _kd("p1_writer.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
+                 _kd("p1_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P1_FP32))],
+                _cbs(P1_CBS, cores)),
+            p2=([_kd("p2_reader.cpp", cores2, p2rt, ttnn.ReaderConfigDescriptor()),
+                 _kd("p2_writer.cpp", cores2, p2rt, ttnn.WriterConfigDescriptor()),
+                 _kd("p2_compute.cpp", cores2, [(c, [nch]) for c in cores2], _compute_cfg(P2_FP32))],
+                _cbs(P2_CBS, cores2)),
+            p3=([_kd("p3_reader.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
+                 _kd("p3_writer.cpp", cores, [(c, [nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
+                 _kd("p3_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P3_FP32))],
+                _cbs(P3_CBS, cores)),
+        )
+        self._cache[T] = d
+        return d
+
+    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, o):
+        A = lambda t: t.buffer_address()  # noqa: E731
+        d = self._descs(q.shape[-2])
+        common = dict(
+            p1=[[A(k), A(v), A(self.cst)], [A(wy), A(g), A(beta)], []],
+            p2=[[A(wy), A(rec), 0xFFFFFFFF if start_pos == 0 else slot * H6 * 8], [A(sc), A(rec), slot * H6 * 8], []],
+            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc)], [A(o), A(g)], []],
+        )
+        out = []
+        for p in ("p1", "p2", "p3"):
+            kds, cbs = d[p]
+            for kd, ca in zip(kds, common[p]):
+                kd.common_runtime_args = ca
+            out.append(ttnn.ProgramDescriptor(kernels=kds, semaphores=[], cbs=cbs))
+        return out
 
     def __call__(self, q, k, v, g, beta, state, slot, start_pos, timer=None):
         mark = timer or (lambda name: None)

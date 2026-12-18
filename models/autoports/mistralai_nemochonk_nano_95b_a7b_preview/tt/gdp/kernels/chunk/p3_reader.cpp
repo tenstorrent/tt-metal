@@ -1,16 +1,14 @@
-// Chunked GDP prefill, phase 3 reader. Args: k, q, const, wy, sc addresses, nch, first, items.
+// Chunked GDP prefill, phase 3 reader. Common args: k, q, const, wy, sc addresses; per core: nch, first, items.
 #include "chunk_dm.h"
 using namespace gcd;
 using namespace gcb;
 void kernel_main() {
-    uint32_t a = 0;
-    const InterleavedAddrGen<true> k{get_arg_val<uint32_t>(a++), BF};
-    const InterleavedAddrGen<true> q{get_arg_val<uint32_t>(a++), BF};
-    const InterleavedAddrGen<true> cst{get_arg_val<uint32_t>(a++), FP};
-    const InterleavedAddrGen<true> wy{get_arg_val<uint32_t>(a++), FP};
-    const InterleavedAddrGen<true> sc{get_arg_val<uint32_t>(a++), FP};
-    const uint32_t nch = get_arg_val<uint32_t>(a++), first = get_arg_val<uint32_t>(a++);
-    const uint32_t items = get_arg_val<uint32_t>(a++);
+    const InterleavedAddrGen<true> k{get_common_arg_val<uint32_t>(0), BF};
+    const InterleavedAddrGen<true> q{get_common_arg_val<uint32_t>(1), BF};
+    const InterleavedAddrGen<true> cst{get_common_arg_val<uint32_t>(2), FP};
+    const InterleavedAddrGen<true> wy{get_common_arg_val<uint32_t>(3), FP};
+    const InterleavedAddrGen<true> sc{get_common_arg_val<uint32_t>(4), FP};
+    const uint32_t nch = get_arg_val<uint32_t>(0), first = get_arg_val<uint32_t>(1), items = get_arg_val<uint32_t>(2);
     read_tiles(cst, cb_c, 0, gc_n_const, FP);
     cb_reserve_back(cb_kraw, 12);
     const uint32_t kraw = get_write_ptr(cb_kraw);  // scratch (never pushed)

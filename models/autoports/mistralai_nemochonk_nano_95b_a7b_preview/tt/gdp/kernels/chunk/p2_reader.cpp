@@ -1,13 +1,14 @@
-// Chunked GDP prefill, phase 2 reader. Args: wy, rec addresses, h, vt, nch, initial-state tile base in rec
-// (0xFFFFFFFF = zero state). Per chunk: A (16 tiles), B column vt (4 tiles).
+// Chunked GDP prefill, phase 2 reader. Common args: wy, rec addresses, the slot's tile base in rec (0xFFFFFFFF =
+// zero initial state); per core: h, vt, nch. Per chunk: A (16 tiles), B column vt (4 tiles).
 #include "chunk_dm.h"
 using namespace gcd;
 using namespace gcb;
 void kernel_main() {
-    const InterleavedAddrGen<true> wy{get_arg_val<uint32_t>(0), FP};
-    const InterleavedAddrGen<true> rec{get_arg_val<uint32_t>(1), FP};
-    const uint32_t h = get_arg_val<uint32_t>(2), vt = get_arg_val<uint32_t>(3), nch = get_arg_val<uint32_t>(4);
-    const uint32_t s0 = get_arg_val<uint32_t>(5);
+    const InterleavedAddrGen<true> wy{get_common_arg_val<uint32_t>(0), FP};
+    const InterleavedAddrGen<true> rec{get_common_arg_val<uint32_t>(1), FP};
+    const uint32_t slot0 = get_common_arg_val<uint32_t>(2);
+    const uint32_t h = get_arg_val<uint32_t>(0), vt = get_arg_val<uint32_t>(1), nch = get_arg_val<uint32_t>(2);
+    const uint32_t s0 = slot0 == 0xFFFFFFFF ? slot0 : slot0 + h * 8;
     cb_reserve_back(cb_s0, 4);
     const uint32_t l1 = get_write_ptr(cb_s0);
     if (s0 == 0xFFFFFFFF) {

@@ -1,12 +1,12 @@
-// Chunked GDP prefill, phase 3 writer. Args: o, g addresses, nch, first item, items. Builds the gate tiles one item
+// Chunked GDP prefill, phase 3 writer. Common args: o, g addresses; per core: nch, first item, items. Builds the gate tiles one item
 // ahead of the compute (chunk_dm.h) and writes each item's outputs.
 #include "chunk_dm.h"
 using namespace gcd;
 using namespace gcb;
 void kernel_main() {
-    const InterleavedAddrGen<true> o{get_arg_val<uint32_t>(0), FP};
-    const InterleavedAddrGen<true> g{get_arg_val<uint32_t>(1), FP};
-    const uint32_t nch = get_arg_val<uint32_t>(2), first = get_arg_val<uint32_t>(3), items = get_arg_val<uint32_t>(4);
+    const InterleavedAddrGen<true> o{get_common_arg_val<uint32_t>(0), FP};
+    const InterleavedAddrGen<true> g{get_common_arg_val<uint32_t>(1), FP};
+    const uint32_t nch = get_arg_val<uint32_t>(0), first = get_arg_val<uint32_t>(1), items = get_arg_val<uint32_t>(2);
     cb_reserve_back(cb_ga, 1);
     const uint32_t raw = get_write_ptr(cb_ga);  // scratch (never pushed)
     push_gates<false>(g, g, raw, first / nch, first % nch);

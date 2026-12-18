@@ -1,13 +1,14 @@
 // Chunked GDP prefill, phase 2 writer: S^T_c column vt of every chunk to the Sc tensor (item tiles kt*2+vt), then the
-// final state to rec (tile base s1 + kt*2 + vt). Args: sc, rec addresses, h, vt, nch, s1.
+// final state to rec (tile base s1 + kt*2 + vt). Common args: sc, rec addresses, the slot's tile base in rec; per
+// core: h, vt, nch.
 #include "chunk_dm.h"
 using namespace gcd;
 using namespace gcb;
 void kernel_main() {
-    const InterleavedAddrGen<true> sc{get_arg_val<uint32_t>(0), FP};
-    const InterleavedAddrGen<true> rec{get_arg_val<uint32_t>(1), FP};
-    const uint32_t h = get_arg_val<uint32_t>(2), vt = get_arg_val<uint32_t>(3), nch = get_arg_val<uint32_t>(4);
-    const uint32_t s1 = get_arg_val<uint32_t>(5);
+    const InterleavedAddrGen<true> sc{get_common_arg_val<uint32_t>(0), FP};
+    const InterleavedAddrGen<true> rec{get_common_arg_val<uint32_t>(1), FP};
+    const uint32_t h = get_arg_val<uint32_t>(0), vt = get_arg_val<uint32_t>(1), nch = get_arg_val<uint32_t>(2);
+    const uint32_t s1 = get_common_arg_val<uint32_t>(2) + h * 8;
     for (uint32_t c = 0; c <= nch; ++c) {
         // split_hi_lo emits one tile per pass: wait them one at a time
         for (uint32_t kt = 0; kt < 4; ++kt) {
