@@ -71,6 +71,16 @@ void kernel_main() {
         noc.async_write_barrier();
     };
 
+    auto barrier = [&](uint32_t step) {
+        arrivals.up(noc, x0, y0, 1);
+        if (worker == 0) {
+            arrivals.wait_min(72 * step);
+            release(1 + step);
+        } else {
+            epoch.wait_min(1 + step);
+        }
+    };
+
     const uint32_t stripe_addr = stripe.get_write_ptr();
     if (worker < blocks) {
         stripe.reserve_back(72);
@@ -104,6 +114,11 @@ void kernel_main() {
             route(storage, storage + 256 + 16 * i);
         }
         scores.pop_front(8);
+#ifdef INK_MOE_RECORDS
+        constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+        const auto debug = TensorAccessor(c, get_arg_val<uint32_t>(4));
+        noc.async_write(scratch, debug, 2048, {.offset_bytes = 1024}, {.page_id = worker});
+#endif
         // CB47 is scratch until the schedule is published. Reuse it for
         // the 72 gathered activation tiles after dispatch.
         noc.async_write(
@@ -174,25 +189,28 @@ void kernel_main() {
             }
         }
         scales.push_back(1);
-        source.wait_front(1);
+        // All writers reserve a receive slot before any worker sends.
+        // A slow reader can still stream projection weights in parallel.
         gathered.reserve_back(72);
-        arrivals.up(noc, x0, y0, 1);
-        if (worker == 0) {
-            arrivals.wait_min(72 * (wave + 2));
-            release(3 + wave);
-        } else {
-            epoch.wait_min(3 + wave);
-        }
-        for (uint32_t j = 0; j < 72; ++j) {
-            const uint32_t peer = (j + worker) % 72;
-            noc.async_read(
-                UnicastEndpoint{},
-                gathered,
-                2048,
-                {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = source.get_read_ptr()},
-                {.offset_bytes = peer * 2048});
-        }
-        noc.async_read_barrier();
+        barrier(2 + 2 * wave);
+        source.wait_front(1);
+        auto send = [&](uint32_t left, uint32_t right, uint32_t peers, bool local) {
+            const auto target = noc_dst_args_mcast_t<DataflowBuffer>{
+                .noc_x_start = reverse ? right : left,
+                .noc_y_start = sy,
+                .noc_x_end = reverse ? left : right,
+                .noc_y_end = ey,
+                .offset_bytes = worker * 2048};
+            if (local) {
+                noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(source, gathered, 2048, peers, {}, target);
+            } else {
+                noc.async_write_multicast(source, gathered, 2048, peers, {}, target);
+            }
+        };
+        send(x0, x0 + 6, 56, worker % 9 < 7);
+        send(x0 + 9, x0 + 10, 16, worker % 9 >= 7);
+        noc.async_write_barrier();
+        barrier(3 + 2 * wave);
         gathered.push_back(72);
         source.pop_front(1);
     }

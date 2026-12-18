@@ -53,13 +53,38 @@ def check(mesh, root, visit, sizes):
         out = ttnn.allocate_tensor_on_device(
             ttnn.Shape(list(dense.shape)), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        desc = program(inputs, weights, out, rows)
+        records = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+        desc = program(inputs, weights, out, rows, records=records)
         counts = ids[select].flatten().bincount(minlength=128)
         waves = int((((counts + 31) // 32).sum() + 7) // 8)
         floor = ((counts > 0).sum().item() * 3 * 288 * 2304 + 128 * 2304) * 2 / 512000
         print(f"rows {rows} waves {waves} useful weight floor {floor:.2f} us")
-        us = traced_us(mesh, lambda: ttnn.generic_op([inputs, *weights, out], desc), repeats=8)
+        us = traced_us(mesh, lambda: ttnn.generic_op([inputs, *weights, records, out], desc), repeats=8)
         device = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
+        routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
+        actual = routes.reshape(4, -1, 2, 16, 2, 16).transpose(3, 4).reshape(4, -1, 64, 16)[:, :, :32, :8]
+        actual = actual.reshape(4, -1, 8)[:, :rows].long()
+        assert torch.equal(actual, actual[0].expand_as(actual))
+        differences = (actual[0].sort(1).values != ids[select].sort(1).values).any(1).nonzero().flatten()
+        if len(differences):
+            logits = (scores + bias[:, 0].flatten()).topk(9).values
+            margin = logits[:, 7] - logits[:, 8]
+            for j in differences[:8].tolist():
+                i = int(select[j])
+                print(
+                    "router change",
+                    j,
+                    "margin",
+                    float(margin[i]),
+                    "TP",
+                    actual[0, j].tolist(),
+                    "CPU packed",
+                    ids[i].tolist(),
+                    "FP32",
+                    g["router_ids"][i].tolist(),
+                )
         err, gain = stats(device[:, :rows], expected[:, select])
         output = device[:, :rows].sum(0)
         full = stats(output, g["moe"][select])
@@ -84,7 +109,9 @@ def main():
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+    )
     try:
         validate_grid(mesh, root)
         for visit in args.visits:

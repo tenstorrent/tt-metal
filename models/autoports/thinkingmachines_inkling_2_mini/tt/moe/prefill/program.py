@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def program(x, weights, out, rows):
+def program(x, weights, out, rows, *, records=None):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
     if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
@@ -24,6 +24,8 @@ def program(x, weights, out, rows):
     )
     compute.enable_trisc2_rvv = True
     addresses = [w.buffer_address() for w in weights]
+    debug = [] if records is None else [records]
+    extra = [r.buffer_address() for r in debug]
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -36,9 +38,10 @@ def program(x, weights, out, rows):
             kernel(
                 "../moe/prefill/writer.cpp",
                 cores,
-                [x, out],
+                [x, out, *debug],
                 ttnn.WriterConfigDescriptor(),
-                [(c, [x.buffer_address(), out.buffer_address(), i, rows]) for i, c in enumerate(coords)],
+                [(c, [x.buffer_address(), out.buffer_address(), i, rows, *extra]) for i, c in enumerate(coords)],
+                [("INK_MOE_RECORDS", "1")] if debug else [],
             ),
             kernel("../moe/prefill/compute.cpp", cores, [], compute, [(c, [i, rows]) for i, c in enumerate(coords)]),
         ],
@@ -54,7 +57,7 @@ def program(x, weights, out, rows):
             buffer(cores, 45, ttnn.float32, 1),
             buffer(cores, 46, ttnn.bfloat16, 2),
             buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
-            buffer(cores, 48, ttnn.bfloat16, 18),
+            buffer(cores, 48, ttnn.bfloat16, 72),  # hide down reads behind the exchange
             buffer(cores, 49, ttnn.float32, 8),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
