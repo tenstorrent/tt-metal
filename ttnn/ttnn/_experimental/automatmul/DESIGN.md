@@ -13731,6 +13731,8 @@ standalone for the dearest rm signatures (q27_*_p128 prep on Galaxy), 0.102 s ma
 8-way parallel load (tiled alone there: 0.073 s). The real fix for the cases where the tiled route wins: row-major page
 writers for BANDS (astream_out) and ROWS (§4 NAT13-2).
 
+**Offline (NAT13).** Gates on nat12b 80057e1029e vs the head (a7736148d28): 0 / 332 and 0 / 498 moves (no row-major case in the sets), determinism, accuracy 551 identical, krn 857 OK with fabric off and on, 0 diff. The static door audit with every case's output row-major (krn_audit rm=1: the row-page writers' requests, io.out_rowb as the buffer's aligned page): 861 programs OK with fabric off and on; 8 refused at build (Galaxy dt_* M 1024 with a bf8 / bf4 output, which matmul_io never sends row-major: no block-float row-major).
+
 **Device.** NAT12B_DEVICE.
 
 ### 2.73 Every ttnn unary activation in the compute epilogue (NAT12, 2026-12-18)
