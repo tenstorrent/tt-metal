@@ -170,6 +170,7 @@ run_nemochonk decode --profile million
 run_nemochonk prompt
 run_nemochonk prompt --profile million
 run_nemochonk http
+run_nemochonk routes
 run_nemochonk http --profile million
 run_nemochonk api
 run_nemochonk gpqa10

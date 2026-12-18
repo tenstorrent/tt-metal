@@ -21,6 +21,7 @@ SWE = ("swe-short", "swe100")
 ACTIONS = {
     "serve": tuple(PROFILES),
     "http": ("standard", "million"),
+    "routes": ("standard",),
     "decode": ("standard", "million"),
     "decode-one": ("standard",),
     "prompt": ("standard", "million"),
@@ -114,6 +115,10 @@ def command(a):
             "--trials",
             "7",
         ]
+    elif action == "routes":
+        # Reproduce only the B1 points whose TTFT floor depends on the
+        # number of distinct expert weights. Verify logits on every replay.
+        measurement = [str(gold / "short"), "--lengths", "128", "2048", "--repeats", "3"]
     elif action == "prompt":
         if profile == MILLION:
             measurement = [str(gold / "long_1048064"), "--lengths", "1048576", "--progress", "16384", "--trials", "1"]

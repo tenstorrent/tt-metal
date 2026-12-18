@@ -1,4 +1,4 @@
-Current item: Separate marker-free decode throughput from per-layer profiling overhead | Started 2026-12-18T23:13:58Z | Next: Evaluate response channel schedules and the HTTP latency distribution | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
+Current item: Compare all HTTP points and model prompt interleaving for multi-user latency | Started 2026-12-18T23:15:21Z | Next: Qualify long index exchange and diagnose B16 gate choices | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1507,3 +1507,7 @@ Errors are relative L2 against FP32, after consuming the given number of tokens.
 23:14 UTC. 1797635533 HTTP B1 32K measures ~6.97 ms, close to the 6.98 ms instrumented measurement. The measured payload of 72 × 8 × 4 bytes of markers is negligible (about 0.005 µs at DRAM peak) but reading the clock, registering the destination and switching state can bias a marker-heavy trace. Even 50 cycles per mark at 6 marks per layer is 16 µs. Compare complete marker-free and instrumented trials with identical routes, tokens, final scores and positions. Keep separate signed differences for the timings. Estimate 0.10 h through CPU checks and 0.03 h board.
 
 23:15 UTC. Marker comparison harness and reprocessing took 0.015 h. Restored the 1797634904 control table independently, including all route unions. All 246+7 CPU checks pass.
+
+23:15 UTC. 1797635533 at e863e66ac6, 171 s board, standard profile HTTP. B1 T128/4096/32768 TTFT 59.47/480.44/4131.58 ms, 151.64/147.77/143.48 tokens/s per user. B16 T128/4096/32768 mean TTFT .268/4.880/40.172 seconds and 50.08/21.84/16.09 tokens/s/user. At 1 prefill to 16 decode 1797631154 (earlier weights) the last two were 5.826/42.945 seconds and 27.72/29.20 tokens/s/user. The 2 to 16 cadence admits more prompts early, with longer gaps on decoding requests. No preemption and no sampled steps on the host. Estimated 0.05 h CPU review and 0.02 h board replay of the six short B1 expert unions. 0.011 h for the missing release action and first checks, 246+7 passed. Served decoder routes are in served_routes.pt. Reading a prompt union file from this job failed because it belongs to the separate offline replay.
+
+T4096 MoE structural overlap and bottleneck investigation in parallel. 0.30–0.50 h estimated. A 9.3 ms expert layer vs ≥4.07 ms for routed weight reads, with much of layer setup preceding them, leaves a large remaining fraction of T4096 latency. Seek another 10–20% reduction within the same fused program while retaining the same checkpoint representation.
