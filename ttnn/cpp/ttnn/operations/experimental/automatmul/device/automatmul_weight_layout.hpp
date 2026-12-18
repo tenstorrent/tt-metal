@@ -82,7 +82,7 @@ struct WeightLayout {
     // HEIGHT / BLOCK_SHARDED, a WIDTH_SHARDED layout other than tt-metal's 8 in-order banks, [N, K]): read through its
     // TensorAccessor only (no K-strip read: AMM_IN1_TRB8 assumes interleaved pages); priced as interleaved (DESIGN §4)
     bool dsh = false;
-    // NAT8 (NAT6-2, DESIGN §2.65): the weight's tile width: 32, or 16 for a weight in 32x16 tiles (ttnn.Tile((32, 16)),
+    // NAT8 (NAT6-2, DESIGN §2.69): the weight's tile width: 32, or 16 for a weight in 32x16 tiles (ttnn.Tile((32, 16)),
     // as tt-metal's matmul takes it): Nt = N / 16 pages of 32x16 tiles (tb their bytes, DRAM-aligned), read tile by
     // tile (il) by the 1D / 2D programs only; the output comes out in [th, 16] tiles (tt-metal's get_output_tile)
     uint32_t tw = 32;

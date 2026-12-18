@@ -141,7 +141,10 @@ std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DP
     const std::vector<int> px =
         cfg.phys_x.size() >= gxg ? std::vector<int>(cfg.phys_x.begin(), cfg.phys_x.begin() + gxg)
                                  : phys_columns(cfg.east_anchor, gxg);
-    auto phys = [&](const Core& c) { return std::pair<int, int>{px[c.first], static_cast<int>(c.second) + 2}; };
+    // HANG1-1 (DESIGN.md §2.68): die row y + 2 + oy for a sub-device view's row y (the near placement's hops); debug
+    // hook 1D_SDOY=0 the earlier y + 2 (cost1d layout_impl, the same rule)
+    const int oyr = debug::get_or("1D_SDOY", "1") != "0" ? int(w.oy) : 0;
+    auto phys = [&](const Core& c) { return std::pair<int, int>{px[c.first], static_cast<int>(c.second) + 2 + oyr}; };
     const uint32_t n = cdiv(Nt, pcn);
     if (n > gxg * gyg) {
         return std::nullopt;
@@ -275,7 +278,7 @@ Mode1DProgram build_1d_program(
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
-    // NAT8 (DESIGN §2.65): a 32x16-tile weight (w.tw 16): in1 CB pages of 32x16 tiles (DRAM-aligned, w.tb), output and
+    // NAT8 (DESIGN §2.69): a 32x16-tile weight (w.tw 16): in1 CB pages of 32x16 tiles (DRAM-aligned, w.tb), output and
     // partials CBs in [32, 16] tiles; matmul_block (no mm_fast.h row loop); read tile by tile, no bias
     const uint32_t tw = w.tw;
     const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);

@@ -127,7 +127,7 @@ struct Cfg {
     // the box on NoC1 (RISCV_1); no compute, no weight columns, no output (mode1d_program.cpp, kernels in0d_rd.cpp /
     // in0d_mc.cpp)
     bool ded = false;
-    // NAT8 (DESIGN §2.65): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: 8 MVMULs and half the
+    // NAT8 (DESIGN §2.69): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: 8 MVMULs and half the
     // SrcA datums per pair, [32, 16] output / partials tiles; cost2d's mm_pair_cycles tw)
     uint32_t tw = 32;
 };

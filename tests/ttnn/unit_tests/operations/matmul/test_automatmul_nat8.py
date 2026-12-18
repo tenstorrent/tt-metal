@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""NAT8 (NAT6-2, 2026-12-18; DESIGN.md §2.65): a weight in 32x16 tiles (ttnn.Tile((32, 16))) read natively by the 1D
+"""NAT8 (NAT6-2, 2026-12-18; DESIGN.md §2.69): a weight in 32x16 tiles (ttnn.Tile((32, 16))) read natively by the 1D
 and 2D programs, as tt-metal's matmul takes it: the output in [32, 16] tiles, every call checked against torch (PCC of the
 operands as stored) and, where tt-metal serves the same call, against ttnn.matmul / ttnn.linear's own result.
 
@@ -261,7 +261,7 @@ def test_w16_bias(device, plan, act, bdt):
 
 
 def test_w16_refusals(device):
-    """configurations not served with 32x16 weight tiles raise ValueError before any device work (DESIGN.md 2.65)"""
+    """configurations not served with 32x16 weight tiles raise ValueError before any device work (DESIGN.md 2.69)"""
     w, _ = w16(device, 512, 512, "bf16")
     a, _ = act_in(device, (1, 1, 64, 512))
     b = ttnn.from_torch(torch.randn(1, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)

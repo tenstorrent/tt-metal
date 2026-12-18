@@ -148,7 +148,7 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
         kw.out_perm = w_.out_perm;
         kw.dst16 = !hw::dst_fp32(w_.dst_fp32, epi_.fp32_out());
     }
-    // NAT8 (DESIGN §2.65): a 32x16-tile weight's output tiles are [32, 16]: half a 32x32 tile's bytes per output page
+    // NAT8 (DESIGN §2.69): a 32x16-tile weight's output tiles are [32, 16]: half a 32x32 tile's bytes per output page
     // (every 2048 x oscale of the 2D price is an output page's bytes)
     const double osc = hw::out_scale(epi_.act, epi_.odt) * double(w_.tw) / 32.0;  // AutoMatmulWeight.epi_kw
     if (hw::is_pair(epi_.act) || osc != 1.0) {
@@ -163,7 +163,7 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
     kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
     kw.mmb = w_.ttr && w_.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block, whole subblocks
-    // NAT8 (DESIGN §2.65): 32x16 weight tiles: matmul_block (mm_fast.h's row MOP is 32x32-only), whole subblocks, the
+    // NAT8 (DESIGN §2.69): 32x16 weight tiles: matmul_block (mm_fast.h's row MOP is 32x32-only), whole subblocks, the
     // pair priced on the in1 32x16 MOP (cost2d mm_pair_cycles tw)
     kw.tw = w_.tw;
     kw.mmb = kw.mmb || w_.tw != 32;
@@ -234,7 +234,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             add_terms(q.terms, b->second.terms);  // USE2
             return q;
         }
-        // NAT8 (DESIGN §2.65): a [32, 16] output tile's epilogue covers Dst faces 0-1 (act_half's 16-row form; the
+        // NAT8 (DESIGN §2.69): a [32, 16] output tile's epilogue covers Dst faces 0-1 (act_half's 16-row form; the
         // program's act_defines, mm2d_program.cpp); N counted in the weight's tiles (w_.Nt of 32 x tw)
         const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half(epi_.act, 16, 16);
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
@@ -386,13 +386,13 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     const bool fnone = std::holds_alternative<std::monostate>(force);
     // R2D3 (DESIGN.md 2.62): an L1-sharded input (in_sg, set by l1s_choice) is read by the GATHER program: its BANDS
     // plans are priced with that program's senders
-    bp_.set_gather_in(in_sg != 0 && in_l1);
+    bp_.set_gather_in(in_sg != 0 && in_l1, uint32_t((in_sg >> 16) & 0xffff));  // (R2D5: the shard width)
     // NAT: a weight read tile by tile (w.il: interleaved with ceil(N / 32) % 8 != 0, or [N, K]) has no strips: 1D / 2D.
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
     // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
     // weight; a bank-major one (kt8) keeps 1D / 2D)
     const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
-    if (w_.tw != 32 && (fP || (fs && *fs != "1D" && *fs != "2D"))) {  // NAT8 (DESIGN §2.65)
+    if (w_.tw != 32 && (fP || (fs && *fs != "1D" && *fs != "2D"))) {  // NAT8 (DESIGN §2.69)
         throw std::invalid_argument("a weight in 32x16 tiles is planned 1D / 2D only");
     }
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
@@ -500,6 +500,8 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                         a.l1b_kb = v.l1b;
                         a.cb_room = cb_room_;
                         a.gather_in = bp_.gather_in() && in_l1;  // R2D3
+                        a.s_force = a.gather_in ? v.snd : 0;      // R2D5
+                        a.in_kw = a.gather_in ? uint32_t((in_sg >> 16) & 0xffff) : 0;
                         auto pl = build(w_, epi_, a);
                         if (pl && !guard::bands_ok(w_, *pl)) {  // GRD: K6 (DESIGN.md §1.2), as BandsPlanner::build5
                             pl.reset();

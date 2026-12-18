@@ -106,7 +106,7 @@ tt::tt_metal::TensorSpec bands_output_spec(
     shape[shape.rank() - 1] = hw::is_pair(epi.act) ? w.n_half : w.N;
     const uint32_t th = std::max(plan_tile_h, a.tensor_spec().tile().get_height());
     using namespace tt::tt_metal;
-    // NAT8 (DESIGN §2.65): [th, w.tw] tiles: a 32x16-tile weight's output in [th, 16] tiles (tt-metal's get_output_tile)
+    // NAT8 (DESIGN §2.69): [th, w.tw] tiles: a 32x16-tile weight's output in [th, 16] tiles (tt-metal's get_output_tile)
     return TensorSpec(
         shape,
         TensorLayout(

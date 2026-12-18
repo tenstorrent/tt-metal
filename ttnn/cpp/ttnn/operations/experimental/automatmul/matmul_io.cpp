@@ -264,7 +264,7 @@ Tensor io_impl(
     if (!is_float(out_dt)) {
         refuse(std::string("output dtype must be bfloat16, float32, bfloat8_b or bfloat4_b, got ") + dt_name(out_dt));
     }
-    // NAT8 (DESIGN §2.65): a weight in 32x16 tiles is served natively (the 1D / 2D programs; output in [32, 16] tiles, as
+    // NAT8 (DESIGN §2.69): a weight in 32x16 tiles is served natively (the 1D / 2D programs; output in [32, 16] tiles, as
     // tt-metal) on an interleaved 32x32-tile input and an interleaved output written as it is; no conversion route
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {
@@ -287,13 +287,13 @@ Tensor io_impl(
                 pair) {
                 refuse("with a weight in 32x16 tiles a bias is fused as a [1, N] bf16 / fp32 row in 32x16 tiles; this "
                        "bias would be added after the call, which ttnn's eltwise add refuses for 32x16 tiles "
-                       "(DESIGN 2.65)");
+                       "(DESIGN 2.69)");
             }
         }
         if (a_in.layout() != Layout::TILE || t.get_height() != 32 || t.get_width() != 32 ||
             sharded(a_in.memory_config()) || sharded(wmc)) {
             refuse("a weight in 32x16 tiles takes an interleaved TILE input in 32x32 tiles and an interleaved output "
-                   "(DESIGN 2.65)");
+                   "(DESIGN 2.69)");
         }
         if (output.has_value()) {
             const auto ot = output->tensor_spec().tile();

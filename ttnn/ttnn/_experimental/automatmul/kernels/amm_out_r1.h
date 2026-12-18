@@ -46,7 +46,7 @@ inline void amm_out_r1(uint32_t rt0) {
 #endif
     constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t NF = AMM_OW_NF, SW = AMM_OW_SW, SH = AMM_OW_SH, TB = AMM_OW_TB;
-    // NAT8 (DESIGN.md 2.65): the page stride in a bank: the tile bytes DRAM-aligned (a [32, 16] bf8 / bf4 page is 544 /
+    // NAT8 (DESIGN.md 2.69): the page stride in a bank: the tile bytes DRAM-aligned (a [32, 16] bf8 / bf4 page is 544 /
     // 288 B, its DRAM page 576 / 320 B, as the buffer's aligned page size); L1 pages are 16 B-aligned already. Every
     // 32x32 tile size is a multiple of 64 (PS == TB: the same code as before)
     constexpr uint32_t PS = AMM_OW_DRAM ? ((TB + DRAM_ALIGNMENT - 1) & ~(DRAM_ALIGNMENT - 1)) : TB;
