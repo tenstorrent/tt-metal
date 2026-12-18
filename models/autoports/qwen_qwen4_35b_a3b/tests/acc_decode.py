@@ -564,6 +564,7 @@ def long_main(a, open_q4_mesh):
                         kls[pos] = (
                             float((rlp.exp() * (rlp - dlp[ids])).sum()),
                             int(lg[pos - c0].argmax()) == int(ids[0]),
+                            int(lg[pos - c0].argmax()),
                         )
                 del lg
                 ks = [kls[q][0] for q in kls if c0 <= q < c0 + 1024]
