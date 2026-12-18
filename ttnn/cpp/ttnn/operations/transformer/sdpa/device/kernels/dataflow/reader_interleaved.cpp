@@ -57,6 +57,42 @@ FORCE_INLINE void read_chunk_for_forwarding(
 #endif
 }
 
+#ifdef SDPA_EXT_MASK_SKT
+// Chunked SDPA with an additive mask: stamp the causal diagonal onto a bf16 mask tile already in L1,
+// i.e. overwrite every entry with col > row by -inf and leave the rest (the user's mask) untouched.
+// bf16 tile = 4 faces of 16x16 (face 0: rows 0-15 cols 0-15, 1: rows 0-15 cols 16-31, 2: rows 16-31
+// cols 0-15, 3: rows 16-31 cols 16-31), 8 uint32 words per face row, low half-word = even column.
+template <uint32_t tile_bytes>
+void ext_mask_stamp_causal_diag_bf16(uint32_t l1_addr) {
+    static_assert(tile_bytes == tt::constants::TILE_HW * 2, "chunked SDPA mask must be bf16");
+    constexpr uint32_t NEGINF_PAIR = 0xFF80FF80;
+    constexpr uint32_t words_per_face_row = tt::constants::FACE_WIDTH / 2;  // 8
+    constexpr uint32_t words_per_face = tt::constants::FACE_HW / 2;         // 128
+    volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_addr);
+    // Face 1: cols 16-31 > rows 0-15, all masked.
+    for (uint32_t i = 0; i < words_per_face; i++) {
+        ptr[words_per_face + i] = NEGINF_PAIR;
+    }
+    // Face 2 (rows 16-31, cols 0-15): all visible, untouched. Faces 0 and 3: row r keeps cols 0..r.
+    for (uint32_t f = 0; f < 2; f++) {
+        const uint32_t face_base = (f == 0) ? 0 : 3 * words_per_face;
+        for (uint32_t row = 0; row + 1 < tt::constants::FACE_WIDTH; row++) {
+            const uint32_t first_masked = row + 1;
+            const uint32_t row_base = face_base + row * words_per_face_row;
+            uint32_t w = first_masked / 2;
+            if (first_masked % 2 != 0) {
+                // low half (col == row) stays, high half (col == row + 1) masked
+                ptr[row_base + w] = (ptr[row_base + w] & 0x0000FFFF) | 0xFF800000;
+                w++;
+            }
+            for (; w < words_per_face_row; w++) {
+                ptr[row_base + w] = NEGINF_PAIR;
+            }
+        }
+    }
+}
+#endif
+
 // Causal chains: hand a landed K/V slot (or the per Q chunk {entry count, 0} header) to the writer, which forwards it.
 FORCE_INLINE void post_kv_forward(CircularBuffer& cb_kv_fwd, uint32_t address, uint32_t bytes) {
     cb_kv_fwd.reserve_back(1);
@@ -348,6 +384,7 @@ void kernel_main() {
     uint32_t v_slot_fwd_seq[kv_slots] = {};
 
     uint32_t chunked_q_chunk_offset = 0;
+#ifndef BATCHED_CHUNK_START
     if constexpr (is_chunked) {
         if (chunk_start_idx_addr != 0) {
             CircularBuffer cb_chunk_compute(cb_id_chunk_start_idx_compute);
@@ -374,6 +411,8 @@ void kernel_main() {
             }
         }
     }
+
+#endif
 
     // Windowed narrowing: load cu_window_seqlens once (the reader's own copy — the writer has its own
     // CB with its own producer contract), resolving the per-device Q-offset override first so the
@@ -432,6 +471,28 @@ void kernel_main() {
         for (uint32_t global_q_iter = 0; global_q_iter < global_q_count; ++global_q_iter) {
             const auto decoded =
                 decompose_global_q_index(global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
+#ifdef BATCHED_CHUNK_START
+            // One offset packet per global Q chunk, in exactly compute/writer order.
+            CircularBuffer cb_chunk_compute(cb_id_chunk_start_idx_compute);
+            cb_chunk_compute.reserve_back(1);
+            uint32_t cp = cb_chunk_compute.get_write_ptr();
+            // Read from aligned DRAM/L1 addresses; a four-byte offset read must
+            // not land at an L1 address with a different NoC alignment.
+            noc.async_read(chunk_start_idx_reader, CoreLocalMem<uint32_t>(cp), B * 4, {.page_id = 0}, {});
+            noc.async_read_barrier();
+            auto starts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cp);
+            uint32_t absolute_start = starts[decoded.nb];
+            starts[0] = absolute_start;
+            ASSERT(absolute_start % (Sq_chunk_t * tt::constants::TILE_HEIGHT) == 0);
+            cb_chunk_compute.push_back(1);
+            CircularBuffer cb_chunk_writer(cb_id_chunk_start_idx_writer);
+            cb_chunk_writer.reserve_back(1);
+            uint32_t wp = cb_chunk_writer.get_write_ptr();
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wp) = absolute_start;
+            cb_chunk_writer.push_back(1);
+            chunked_q_chunk_offset = absolute_start / (Sq_chunk_t * tt::constants::TILE_HEIGHT);
+            valid_Skt_bound = std::min(chunked_q_chunk_offset * Sq_chunk_t + valid_Sqt, valid_Skt);
+#endif
             if (decoded.nb != prev_nb) {
                 if constexpr (!broadcast_provided_mask_batch) {
                     if constexpr (broadcast_provided_mask_heads) {
@@ -830,6 +891,67 @@ void kernel_main() {
                 // soon as it lands, so the compute kernel can start applying a q_subblock's rows
                 // without waiting for the whole Sq_chunk_t x Sk_chunk_t block (matches the per-subblock
                 // wait/pop in compute_streaming.hpp).
+#ifdef SDPA_EXT_MASK_SKT
+                if constexpr (use_provided_mask) {
+                    // Chunked SDPA with an additive mask [Bm, Hm, ext_mask_Sqt*32, ext_mask_Skt*32]:
+                    // row = LOCAL Q row, column = VIRTUAL key position. q_chunk is already offset by the
+                    // chunk start here, so the local row tile is q_low_idx - offset. The causal mask is
+                    // stamped in: tiles right of the diagonal are -inf (not read), the diagonal tile gets
+                    // -inf above its diagonal. Q tiles past the mask's rows (Q padding) read as zeros.
+                    constexpr uint32_t ext_mask_Sqt = SDPA_EXT_MASK_SQT;
+                    constexpr uint32_t ext_mask_Skt = SDPA_EXT_MASK_SKT;
+                    const uint32_t local_q_tile0 = q_low_idx - chunked_q_chunk_offset * Sq_chunk_t;
+                    uint32_t ext_plane = 0;
+                    if constexpr (!broadcast_provided_mask_batch) {
+                        ext_plane = nb * (broadcast_provided_mask_heads ? 1 : NQH);
+                    }
+                    if constexpr (!broadcast_provided_mask_heads) {
+                        ext_plane += nq;
+                    }
+                    const uint32_t ext_plane_start = ext_plane * ext_mask_Sqt * ext_mask_Skt;
+                    for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
+                        const uint32_t local_q_tile = local_q_tile0 + row;
+                        const uint32_t abs_q_tile = q_low_idx + row;
+                        const bool q_valid = local_q_tile < ext_mask_Sqt;
+                        cb_mask.reserve_back(Sk_chunk_t);
+                        const uint32_t mask_row_l1 = cb_mask.get_write_ptr();
+                        uint32_t mask_write_ptr = mask_row_l1;
+                        uint32_t barrier_count = 0;
+                        int32_t diag_col = -1;
+                        for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                            const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
+                            if (global_k_tile > abs_q_tile) {
+                                // reserve_back reset the write ptr to this row, so index by col.
+                                fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                            } else if (!q_valid) {
+                                fill_zeros_async(noc, cb_mask_in, mask_tile_bytes, col * mask_tile_bytes);
+                            } else {
+                                noc.async_read(
+                                    mask_reader,
+                                    CoreLocalMem<uint32_t>(mask_write_ptr),
+                                    mask_tile_bytes,
+                                    {.page_id = ext_plane_start + local_q_tile * ext_mask_Skt + global_k_tile},
+                                    {});
+                                if (++barrier_count == barrier_threshold) {
+                                    noc.async_read_barrier();
+                                    barrier_count = 0;
+                                }
+                            }
+                            if (global_k_tile == abs_q_tile) {
+                                diag_col = static_cast<int32_t>(col);
+                            }
+                            mask_write_ptr += mask_tile_bytes;
+                        }
+                        noc.async_read_barrier();
+                        noc.write_zeros_l1_barrier();
+                        if (diag_col >= 0) {
+                            ext_mask_stamp_causal_diag_bf16<mask_tile_bytes>(
+                                mask_row_l1 + static_cast<uint32_t>(diag_col) * mask_tile_bytes);
+                        }
+                        cb_mask.push_back(Sk_chunk_t);
+                    }
+                }
+#else
                 if constexpr (use_provided_mask) {
                     uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
                     if constexpr (!broadcast_provided_mask_heads) {
@@ -869,6 +991,7 @@ void kernel_main() {
                         }
                     }
                 }
+#endif
 
                 // Q subblock push: K is fully forwarded, now push Q one subblock at
                 // a time. Compute waits for K first (waiting for K*N tiles in cb_k_in),
