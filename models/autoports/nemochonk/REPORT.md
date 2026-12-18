@@ -50,3 +50,9 @@ Estimate 3.5 h first integrated layer. B1 each rank reads BF16 shared 12.583 MB,
 - 32 workers compute shared 3072→1024→3072, each owning 1 then 3 columns.
 - 40 workers independently project the normalized shortcut into 512 gate logits and 768 latent values. 32 also stream routed weights for ten 768→1024 projections, with 24 consumers for the ten weighted 1024→768 products. Hold and reuse weights by DRAM bank.
 - The remaining workers produce the routed output, mix and normalize each input, route and reduce. A single sender broadcasts both partials, waiting for the 32 shared and 24 routed producers. Sum at fixed rank order, RMS normalize latent, expand to 3072, then add to shared and update all three residuals.
+
+165482412e first layer 5 at positions 0/17/235/511. The router picked 106 over 4 for slot ten at position 0. Reference scores including the load-balancing biases are 0.0955 and 0.0956. Output relative L2 was 0.002310. Keep exact-ID failure visible. All other positions passed in 24babdb8e3, cached weights, 159.162 µs (51.4% for the operands read). First result in 0.21 h. Run a sweep of all 28 layers, including a counterfactual fp32 gate on device shortcut vectors, estimated 0.15 h to check and cache all expert weights.
+
+### Embedding, readout and sampler
+
+The f97f64e97a unsegmented replicated embedding upload stalled. Triage blocked on the driver's power lock. Terminated our stalled device job after watchdog and reset. acbd541fd7 made diagnostic timeout handling independent of the child exiting. Changed to TP4 sharding and split transfers, saving 1.125 GiB per chip. See [endpoint tests](tt/terminal/notes.md) and [sampler](serving/sampler). B1 906 µs head and 5 µs embedding. B16 1126 and 11 µs. Feedback with real logits, device sampling and lookup passed 194 steps at both sizes.

@@ -19,7 +19,7 @@ def unpack(tensor):
     return ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(tensor)[0]), 1024)
 
 
-def validate(view, gold, pos):
+def validate(view, gold, pos, ckpt, index):
     selected = unpack(view["selected"])
     ids = selected.view(torch.int32)[:10].long()
     weights = selected.view(torch.float32)[16:26]
@@ -29,6 +29,18 @@ def validate(view, gold, pos):
     print("scores", unpack(view["scores"]).view(torch.float32)[:10].tolist())
     print("latent", unpack(view["latent"])[:10].tolist(), "normalized", unpack(view["normalized"])[:10].tolist())
     good = torch.equal(ids.sort().values, expected.sort().values)
+    x = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(view["shortcut"])[0]), 3072).float()
+    bias = ckpt(f"layers.{index}.router_biases")
+    gate = ckpt(f"layers.{index}.gate.weight")
+    logits = (gate @ x).sigmoid()
+    device = unpack(view["scores"]).view(torch.float32)
+    ref = (gate @ gold["shortcut"][pos]).sigmoid() + bias
+    ref_cut = ref.topk(11).values
+    local = (logits + bias).topk(10).indices
+    print(
+        f"route layer={index} position={pos} exact={good} fp32_margin={ref_cut[9]-ref_cut[10]:.8f} local_match={torch.equal(ids.sort().values,local.sort().values)} max_sigmoid_error={(logits-device).abs().max():.8f}"
+    )
+    good &= torch.equal(ids.sort().values, (device + bias).topk(10).indices.sort().values)
     if good:
         good &= torch.allclose(
             weights[ids.argsort()], gold["expert_weights"][pos][expected.argsort()], rtol=0.04, atol=0.003
@@ -65,15 +77,11 @@ def main():
                 op, view = layer.bind(b, 0, old, res, out)
                 print("layer", index, "position", pos)
                 op()
-                good &= validate(view, gold, pos)
-                if not good:
-                    break
-            if not good:
-                break
+                good &= validate(view, gold, pos, ckpt, index)
             op2, _ = layer.bind(b, 1, old, res, out)
             us = traced_us(mesh, lambda: (op(), op2()), group=8) / 2
             print(f"layer {index} {us:.3f} us")
-            good &= validate(view, gold, pos)
+            good &= validate(view, gold, pos, ckpt, index)
     finally:
         ttnn.close_mesh_device(mesh)
     assert good
