@@ -391,10 +391,13 @@ def run_resume(args):
             lp, lb = torch.log_softmax(last, -1), torch.log_softmax(base[0], -1)
             kl = float((lb.exp() * (lb - lp)).sum())
             match = int(last.argmax()) == int(base[0].argmax())
-            good = match and kl < 2e-3 and dworst > -0.002
+            kmaxd = max(max(float((c[j] - b[j]).abs().max()) for j in (0, 1)) for c, b in zip(caches, base[1]))
+            exact = kmaxd == 0.0 and d_logit == 0.0
+            good = match and kl < 2e-3 and dworst > -0.002 and exact
             ok &= good
             log(
-                f"split {sp}: top1 match {match} | logits vs one-pass max|d| {d_logit:.4f} KL {kl:.2e} | cache vs "
+                f"split {sp}: bit-exact {exact} (cache max|d| {kmaxd}) | top1 match {match} | logits vs one-pass max|d| "
+                f"{d_logit:.4f} KL {kl:.2e} | cache vs "
                 f"one-pass min PCC {kmin:.5f} | cache vs fp32: worst layer {worst} PCC {min(g_res[worst]):.5f} "
                 f"(one-pass {min(base[2][worst]):.5f}, delta {dworst:+.5f}) -> {'OK' if good else 'FAIL'}"
             )
