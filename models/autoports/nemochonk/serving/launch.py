@@ -42,7 +42,7 @@ def interleave_options(parser):
     parser.add_argument(
         "--stripe-decode",
         action=argparse.BooleanOptionalAction,
-        help="Unpack whole W1 and W2 stripes and distribute attention projection reads over four VCs at B1",
+        help="B1 full expert stripes with four projection VCs or split key reads at BF16 million",
     )
     parser.add_argument(
         "--batch-unpack",

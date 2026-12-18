@@ -101,7 +101,13 @@ def configure_weights():
             from ..tt.attention import Attention
 
             MoE.stripe_unpack = 3
-            Attention.projection_vc = 11
+            if Model.bf16_million:
+                # B1 with a 32-token block and TP bitmap search. Keep
+                # projection VCs intact and split index reads by X parity.
+                Attention.key_network = 4
+                Attention.pull_exchange = True
+            else:
+                Attention.projection_vc = 11
 
 
 def verify_weights(model):

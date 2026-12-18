@@ -65,7 +65,8 @@ def run(mesh, args):
                 )
                 layer.stage.log_key_vc = True
             layer.stage.key_vc = args.key_vc
-            layer.stage.key_network = args.key_network
+            if args.key_network is not None:
+                layer.stage.key_network = args.key_network
             if args.batch_digits is not None:
                 layer.stage.batch_digits = args.batch_digits
             if args.kv_pipeline is not None:
@@ -436,7 +437,7 @@ def main():
     p.add_argument("--histogram", type=int, choices=range(5), help="B16 heads_bins histogram schedule")
     p.add_argument("--prefetch-keys", type=int, choices=range(17), help="B16 heads_bins index prefetch")
     p.add_argument("--key-wave", type=int, choices=(1, 2, 4))
-    p.add_argument("--key-network", type=int, choices=range(8), default=0)
+    p.add_argument("--key-network", type=int, choices=range(8))
     p.add_argument(
         "--dsa-pull", action=argparse.BooleanOptionalAction, help="B1 probability reads and six projection buffers"
     )

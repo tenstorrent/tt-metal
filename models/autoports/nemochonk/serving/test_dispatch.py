@@ -141,6 +141,13 @@ class TestDispatch(unittest.TestCase):
             adapter.verify_weights(model)
             verify_shadow.assert_called_once_with(model, prefill)
             verify_shared.assert_called_once_with(model, 2, True)
+            long_stage = SimpleNamespace(projection_vc=0)
+            with patch.dict(os.environ, NEMO_BF16_MILLION="1"), patch.object(
+                modules[tt + ".attention"], "Attention", long_stage
+            ):
+                adapter.configure_weights()
+                self.assertTrue(long_stage.pull_exchange)
+                self.assertEqual((long_stage.key_network, long_stage.projection_vc), (4, 0))
 
     def test_sorted_w1(self):
         from . import spec_sweep
