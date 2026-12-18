@@ -184,14 +184,43 @@ def test_nat5_in0_column_offset_refused(device):
 
 
 # --------------------------------------------------------------------------------------------- fp32 tiny tiles
-@pytest.mark.parametrize("K", [1024, 2048])
-@pytest.mark.parametrize("tile, M", [((16, 32), 16), ((16, 32), 32), ((16, 32), 48), ((16, 32), 64), ((16, 32), 128),
-                                     ((16, 32), 256), ((16, 32), 288), ((16, 32), 512), ((8, 32), 8), ((8, 32), 32)])
-def test_nat5_fp32_tiny_tiles(device, tile, M, K):
-    """float32 activations in 16x32 / 8x32 tiles: refused (open, DESIGN 2.54), and fallback=True gives the right result
-    (ttnn.matmul reads them correctly). Regression (NAT5): the route before NAT5 typecast the input to bf16, and
-    ttnn.typecast of fp32 tiny tiles is wrong on BH from the second tile row on (8x32: every row); no io test had fp32 in
-    tiny tiles. A bf16 weight: tt-metal refuses a block-float weight with 8-row tiles on its multicast configs."""
+WDT = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32}
+
+
+@pytest.mark.parametrize("K", [1024, 2048, 4096])
+@pytest.mark.parametrize("M", [16, 32, 48, 64, 128, 256])
+@pytest.mark.parametrize("wdt", ["bf8", "bf4", "bf16"])
+@pytest.mark.parametrize("plan", [None, "P1c1k1", "P1c1k2"])
+def test_nat5_fp32_tiny_tiles(device, M, K, wdt, plan):
+    """float32 activations in 16x32 tiles up to 256 rows, read natively by the tiny-tile plans, correct vs torch and
+    ttnn.matmul at every M, K, weight dtype and forced plan. Regression (NAT5): the route before NAT5 typecast the input
+    to bf16, and ttnn.typecast of fp32 tiny tiles is wrong on BH from the second tile row on; no io test had fp32 in tiny
+    tiles."""
+    torch.manual_seed(K)
+    w_t = torch.randn(K, K) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=WDT[wdt], layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=(16, 32))
+    try:
+        y = amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc(), plan=plan)
+    except ValueError as e:
+        if plan is not None and "no such BANDS plan" in str(e):
+            pytest.skip(f"{plan}: no such plan at M {M}, K {K}")
+        raise
+    li = amm.last_info(w)
+    assert no_conv(li) == [] and li["tile_h"] == 16, li
+    ref = a_q @ ttnn.to_torch(w).float()
+    got = ttnn.to_torch(y).float().reshape(ref.shape)
+    assert pcc(got, ref) >= (0.99 if wdt == "bf4" else 0.998), (pcc(got, ref), li)
+    yt = ttnn.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
+    assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= (0.99 if wdt == "bf4" else 0.998)
+
+
+@pytest.mark.parametrize("tile, M", [((16, 32), 288), ((16, 32), 512), ((8, 32), 8), ((8, 32), 32)])
+def test_nat5_fp32_tiny_tiles_refused(device, tile, M):
+    """float32 activations in 16x32 tiles above 256 rows (R3: NAT7's tiny-tile 1D / 2D) and in 8x32 tiles (the 8-row
+    K-split fix): refused, and fallback=True gives the right result (ttnn.matmul reads them correctly). Regression: before
+    NAT5 these went through ttnn's typecast / untilize, which are wrong on BH (QB2 291539: PCC 0.05 at M 288)."""
+    K = 1024
     torch.manual_seed(0)
     w_t = torch.randn(K, K) / math.sqrt(K)
     w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
