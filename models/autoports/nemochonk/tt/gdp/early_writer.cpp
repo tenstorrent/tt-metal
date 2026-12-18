@@ -15,7 +15,19 @@ void kernel_main() {
         uint32_t input = pass ? 2 : 0;
         uint32_t output = pass ? 17 : 16;
         uint32_t k = pass ? down_k : 96;
+#ifdef NEMO_SPLIT_VALUE
+        // The auxiliary worker owns the last two rotated input columns.
+        // Its output-projection stripe remains with the original worker.
+        if (pass && !get_arg_val<uint32_t>(9)) {
+            noc_semaphore_wait(ready, 2);
+            noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(0)), 1);
+            noc_async_atomic_barrier();
+            return;
+        }
+        uint32_t cols = pass ? down : get_arg_val<uint32_t>(8);
+#else
         uint32_t cols = pass ? down : up;
+#endif
         auto src = get_noc_addr(x, y, get_arg_val<uint32_t>(2 + 2 * pass));
         auto dst = get_noc_addr(x, y, get_arg_val<uint32_t>(3 + 2 * pass));
         cb_reserve_back(input, k);
@@ -23,6 +35,17 @@ void kernel_main() {
         noc_async_read(src, get_write_ptr(input), k * 64);
         noc_async_read_barrier();
         cb_push_back(input, k);
+#ifdef NEMO_SPLIT_VALUE
+        if (!pass) {
+            for (uint32_t i = 0; i < cols; ++i) {
+                cb_wait_front(output, i + 1);
+                noc_async_write_one_packet(get_read_ptr(output) + 64 * i, dst + 64 * ((first + i) % up), 64);
+                if (!i && peer) {
+                    noc_async_write_barrier();
+                    noc_semaphore_inc(get_noc_addr(peer >> 16, peer & 65535, get_semaphore(5)), 1);
+                }
+            }
+#else
         if (!pass && peer) {
             cb_wait_front(output, 1);
             noc_async_write_one_packet(get_read_ptr(output), dst + first * 64, 64);
@@ -36,11 +59,24 @@ void kernel_main() {
             if (first) {
                 noc_async_write_one_packet(get_read_ptr(output) + (1 + after) * 64, dst, first * 64);
             }
+#endif
         } else {
             cb_wait_front(output, cols);
             noc_async_write_one_packet(get_read_ptr(output), dst, cols * 64);
         }
         noc_async_write_barrier();
+#ifdef NEMO_BANK_TIMER
+        if (!pass) {
+            const uint32_t stamp = *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#ifdef NEMO_SPLIT_VALUE
+            constexpr uint32_t index = 10;
+#else
+            constexpr uint32_t index = 8;
+#endif
+            noc_inline_dw_write(get_noc_addr(x, y, get_arg_val<uint32_t>(index)), stamp);
+            noc_async_write_barrier();
+        }
+#endif
         cb_pop_front(output, cols);
         noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(pass ? 0 : 2)), 1);
         noc_async_atomic_barrier();

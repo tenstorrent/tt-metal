@@ -1,4 +1,4 @@
-Current item: Overlap expert output writes with next latent reorder | Started 2026-12-18T05:06:08Z | Next: Compare streamed tail and aggregate results | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Balance protected GDP readers and trace 32K accuracy | Started 2026-12-18T05:09:14Z | Next: SWE audit and residual precision | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 

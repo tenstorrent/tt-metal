@@ -32,6 +32,9 @@ class GDP:
     early_gate = False
     pipelined = False
     inflight = 2
+    pace_output = False
+    split_values = False
+    bank_profile = False
     excluded = gdp.WORKERS
     out_k = 12
     in_width = 6 * 784
@@ -117,15 +120,17 @@ class Mixer(stream._BankStreamOp):
     def projection_defines(self):
         return ([("NEMO_BFP_UP", "1")] if self.bfp8 else []) + ([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
 
-    def projection_args(self, workers):
+    def projection_args(self, workers, split=False):
         if not self.protect_v:
             return []
         args = ttnn.RuntimeArgs()
         for c, bank, slot, _ in workers.assignments:
-            args[c.x][c.y] = [int(slot == VALUE_SLOTS[bank])]
+            aux = slot == self.readers
+            high = slot == VALUE_SLOTS[bank] or aux
+            args[c.x][c.y] = [int(high), *([2 if aux else 3 if high else self.cols, int(not aux)] if split else [])]
         return args
 
-    def weight_reader(self, workers, depth, panels=1, early=None):
+    def weight_reader(self, workers, depth, panels=1, early=None, split=False, pace=False):
         """Share decode weights and bank-local reads across both decode and prefill."""
         up_tiles = 96 * self.cols
         down_tiles = self.stage.out_k * (12 // self.readers)
@@ -136,7 +141,7 @@ class Mixer(stream._BankStreamOp):
             args = [up_tiles, down_tiles, chunk, depth, panels]
             cbs = [
                 workers._cb(1, ttnn.bfloat8_b, 1088, chunk * depth),
-                workers._cb(19, BF16, 2048, 48 if self.protect_v else down_tiles),
+                workers._cb(19, BF16, 2048, 96 if split else 48 if self.protect_v else down_tiles),
             ]
         else:
             source = stream.KERNEL_DIR / "stream_linear_reader.cpp"
@@ -146,8 +151,18 @@ class Mixer(stream._BankStreamOp):
             assert panels == 1
             source = gdp.HERE / "projection" / "mixed_read.cpp"
             args = [up_tiles, down_tiles, chunk, depth, panels]
+        if pace:
+            low_cores = [
+                coords(
+                    self.mesh_device,
+                    [c for c, b, r, _ in workers.assignments if b == bank and r < self.readers and r != VALUE_SLOTS[b]],
+                )
+                for bank in range(8)
+            ]
         for c, bank, r, vc in workers.assignments:
-            base, index, high = self.up_weight(bank, r)
+            aux = split and r == self.readers
+            slot = VALUE_SLOTS[bank] if aux else r
+            base, index, high = self.up_weight(bank, slot)
             if self.bfp8:
                 tail = [index, self.projection_weights[1].buffer_address(), r, high]
             else:
@@ -155,7 +170,10 @@ class Mixer(stream._BankStreamOp):
             if early is not None:
                 if not self.bfp8:
                     tail = [r, base, r, 0]
-                tail.append(96 * early.get(bank * self.readers + r, (0, 0))[0])
+                column = early.get(bank * self.readers + slot, (0, 0))[0]
+                tail.append(96 * ((column + 3) % self.cols if aux else column))
+                if pace and high:
+                    tail.extend(low_cores[bank])
             rt[c.x][c.y] = [base, bank, vc, *tail]
         return (
             ttnn.KernelDescriptor(
@@ -165,6 +183,8 @@ class Mixer(stream._BankStreamOp):
                 runtime_args=rt,
                 defines=([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
                 + ([("NEMO_EARLY_GATE", "1")] if early is not None else [])
+                + ([("NEMO_SPLIT_VALUE", "1")] if split else [])
+                + ([("NEMO_PACE_OUTPUT", "2" if split else "1")] if pace else [])
                 + (
                     [("NEMO_GDP_INFLIGHT", str(self.stage.inflight))]
                     if early is not None and self.stage.inflight > 2
@@ -198,8 +218,26 @@ class Mixer(stream._BankStreamOp):
                 # and decay therefore fit within one 32-wide column.
                 owner, column = divmod((h * 784 + 704) // 32, self.cols)
                 early[owner] = (column, xy)
-        for core, bank, r, vc in self.assignments:
-            idx = bank * self.readers + r
+        split = self.protect_v and early is not None and self.stage.split_values
+        pace = self.protect_v and early is not None and self.stage.pace_output
+        layout = (
+            stream._BankStreamOp(self.mesh_device, self.readers + 1, exclude=(ring.BOUNDARY_CORE, *self.stage.excluded))
+            if split
+            else self
+        )
+        targets = coords(self.mesh_device, [a[0] for a in layout.assignments]) if split else self.peers
+        bank_profile = early is not None and self.stage.bank_profile
+        divide = [("NEMO_SPLIT_VALUE", "1")] if split else []
+        for core, bank, r, vc in layout.assignments:
+            aux = split and r == self.readers
+            slot = VALUE_SLOTS[bank] if aux else r
+            idx = bank * self.readers + slot
+            gate = []
+            if early is not None:
+                column, peer = early.get(idx, (0, 0))
+                gate = [(column + 3) % self.cols, 0] if aux else [column, peer]
+                if split:
+                    gate.extend([2 if aux else 3 if slot == VALUE_SLOTS[bank] else self.cols, int(not aux)])
             wt[core.x][core.y] = [
                 *b.noc_xy,
                 self.stage.normalized.buffer_address() if indexer and 16 <= idx < 22 else x.buffer_address(),
@@ -207,9 +245,10 @@ class Mixer(stream._BankStreamOp):
                 mixed.buffer_address(),
                 partial.buffer_address() + 64 * down_cols * idx,
                 *([idx, *self.stage.xy] if indexer else []),
-                *(early.get(idx, (0, 0)) if early is not None else []),
+                *gate,
+                *([self.wide.substep + 64 * (1 + bank * layout.readers + r)] if bank_profile else []),
             ]
-        peers = self.cores.merge(b.cores)
+        peers = layout.cores.merge(b.cores)
         extra_args = (x, self.peers) if indexer else ()
         fragment, mem, signals, state = self.stage.fragment(peers, projected, mixed, *extra_args)
         if indexer:
@@ -221,11 +260,11 @@ class Mixer(stream._BankStreamOp):
                 if self.stage.pipelined:
                     kernel.defines = [*kernel.defines, ("NEMO_PIPELINED", "1")]
             begin, end = [ttnn.CoreCoord(*xy) for xy in (gdp.WORKERS[0], gdp.WORKERS[-1])]
-            gate_cores = self.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(begin, end)]))
+            gate_cores = layout.cores.merge(ttnn.CoreRangeSet([ttnn.CoreRange(begin, end)]))
 
         def build():
-            cb = self._cb
-            reader, wcbs = self.weight_reader(self, depth, early=early)
+            cb = layout._cb
+            reader, wcbs = self.weight_reader(layout, depth, early=early, split=split, pace=pace)
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
@@ -235,10 +274,12 @@ class Mixer(stream._BankStreamOp):
             ]
             writer = ttnn.KernelDescriptor(
                 kernel_source=str(gdp.HERE / "early_writer.cpp" if early is not None else KERNELS / "mixer_writer.cpp"),
-                core_ranges=self.cores,
+                core_ranges=layout.cores,
                 compile_time_args=[self.cols, down_cols, down_k],
                 runtime_args=wt,
-                defines=[("INDEXER", "1")] if indexer else [],
+                defines=(
+                    [("INDEXER", "1")] if indexer else divide + ([("NEMO_BANK_TIMER", "1")] if bank_profile else [])
+                ),
                 config=ttnn.WriterConfigDescriptor(),
             )
             compute = ttnn.KernelDescriptor(
@@ -247,25 +288,25 @@ class Mixer(stream._BankStreamOp):
                     if self.bfp8 or early is not None
                     else KERNELS / "mixer_compute.cpp"
                 ),
-                core_ranges=self.cores,
+                core_ranges=layout.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
-                defines=self.projection_defines + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
-                runtime_args=self.projection_args(self),
+                defines=self.projection_defines + divide + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
+                runtime_args=self.projection_args(layout, split=split),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),
             )
-            extra, kernels = self.wide.program(
-                b, site, self.peers, res, x, out, update, self.stage.ready, self.stage.done
-            )
+            extra, kernels = self.wide.program(b, site, targets, res, x, out, update, self.stage.ready, self.stage.done)
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, peers, 0) for i in (1, 2)]
             if early is not None:
                 sems.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, gate_cores, 0))
+            if pace:
+                sems.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, layout.cores, 0))
             return ttnn.ProgramDescriptor(
                 kernels=[reader, writer, compute, *kernels, *fragment], semaphores=sems + signals, cbs=cbs + extra + mem
             )
 
-        program = b.sending_program(build, partial, site, self.cores)
+        program = b.sending_program(build, partial, site, layout.cores)
         exchange = self.stage.exchange if indexer else None
         if exchange is not None:
             program = exchange.program(existing=program)

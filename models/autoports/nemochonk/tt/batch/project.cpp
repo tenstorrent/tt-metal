@@ -20,7 +20,14 @@ void kernel_main() {
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0;
         const uint32_t y = pass ? 17 : 16;
+#ifdef NEMO_SPLIT_VALUE
+        if (pass && !get_arg_val<uint32_t>(2)) {
+            break;
+        }
+        const uint32_t cols = pass ? down : get_arg_val<uint32_t>(1);
+#else
         const uint32_t cols = pass ? down : up;
+#endif
         const uint32_t kt = pass ? dk : 96;
 #ifdef NEMO_BFP_UP
 #ifdef NEMO_PROTECT_V

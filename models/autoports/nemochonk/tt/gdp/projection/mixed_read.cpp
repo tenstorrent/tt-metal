@@ -9,7 +9,12 @@ void stream() {
     constexpr uint32_t up_tiles = get_compile_time_arg_val(0);
     constexpr uint32_t down_tiles = get_compile_time_arg_val(1);
     constexpr uint32_t chunk = get_compile_time_arg_val(2);
+#ifdef NEMO_SPLIT_VALUE
+    constexpr uint32_t depth = protect ? 8 : get_compile_time_arg_val(3);
+    const bool aux = get_arg_val<uint32_t>(5) == 4;
+#else
     constexpr uint32_t depth = protect ? 4 : get_compile_time_arg_val(3);
+#endif
     constexpr uint32_t panels = get_compile_time_arg_val(4);
     constexpr uint32_t cb = protect ? 19 : 1;
 #ifdef NEMO_SHARED_WEIGHT_CB
@@ -26,6 +31,11 @@ void stream() {
     const auto up = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(0));
 #ifndef NEMO_SHARED_WEIGHT_CB
     const auto down = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(4));
+#endif
+#ifdef NEMO_SPLIT_VALUE
+    const uint32_t input_tiles = protect ? 96 * (aux ? 2 : 3) : up_tiles;
+#else
+    constexpr uint32_t input_tiles = stride;
 #endif
     const uint32_t base = get_write_ptr(cb);
     // Match stream_linear_reader: keep a second tagged request outstanding
@@ -47,7 +57,7 @@ void stream() {
     uint32_t next = 1, previous = 0;
 #endif
     for (uint32_t panel = 0; panel < panels; ++panel) {
-        for (uint32_t tile = 0; tile < stride; tile += chunk) {
+        for (uint32_t tile = 0; tile < input_tiles; tile += chunk) {
 #ifdef NEMO_GDP_INFLIGHT
             cb_reserve_back(cb, (held + 1) * chunk);
 #else
@@ -91,6 +101,24 @@ void stream() {
 #endif
     noc_async_read_set_trid(0);
 #ifndef NEMO_SHARED_WEIGHT_CB
+#ifdef NEMO_PACE_OUTPUT
+    if constexpr (protect) {
+        // All protected input reads on this core have retired. Release the
+        // three lower-precision readers on this bank to fetch W2.
+        for (uint32_t i = 0; i < 3; ++i) {
+            const uint32_t xy = get_arg_val<uint32_t>(8 + i);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(6)), 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), NEMO_PACE_OUTPUT);
+    }
+#endif
+#ifdef NEMO_SPLIT_VALUE
+    if (aux) {
+        return;
+    }
+#endif
     // The whole down matrix fits in a single 72 KiB CB. Republish it for
     // every output panel without rereading DRAM.
     cb_reserve_back(19, down_tiles);

@@ -10,6 +10,7 @@ import torch
 import ttnn
 
 from ..reference.fp32 import Checkpoint, snapshot_path
+from ..reference.value_columns import VALUE_SLOTS
 from .check_dense import check
 from .dense import Exchange, flat, ring
 from .gdp.cases import fixtures
@@ -42,11 +43,16 @@ def main():
     parser.add_argument("--early-gate", action="store_true")
     parser.add_argument("--pipelined", action="store_true")
     parser.add_argument("--inflight", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument("--pace-output", action="store_true")
+    parser.add_argument("--split-values", action="store_true")
+    parser.add_argument("--bank-profile", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument(
         "--control", action="store_true", help="Require bitwise agreement with compact GDP before early gates"
     )
     args = parser.parse_args()
+    args.profile |= args.bank_profile
+    args.pipelined |= args.pace_output or args.split_values or args.bank_profile
     args.early_gate |= args.pipelined
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -66,6 +72,10 @@ def main():
             layer.stage.pipelined = args.pipelined
             assert args.inflight == 2 or args.early_gate and args.depth >= args.inflight
             layer.stage.inflight = args.inflight
+            assert layer.protect_v or not (args.pace_output or args.split_values)
+            layer.stage.pace_output = args.pace_output
+            layer.stage.bank_profile = args.bank_profile
+            layer.stage.split_values = args.split_values
             if args.profile:
                 timer = flat(mesh, 2)
                 layer.wide.substep = timer.buffer_address()
@@ -119,6 +129,22 @@ def main():
                         "cumulative entry up GDP TP us",
                         [round(x, 3) for x in ((a[1:5] - a[0]).float() / 1350).tolist()],
                     )
+                    if args.bank_profile:
+                        n = 4 + int(args.split_values)
+                        finishes = ((a[16 : 16 * (8 * n + 1) : 16] - a[0]).float() / 1350).view(8, n)
+                        print(
+                            "rank", rank, "last column per bank us", finishes.amax(1).mul(10).round().div(10).tolist()
+                        )
+                        if layer.protect_v:
+                            high = torch.arange(n)[None, :] == torch.tensor(VALUE_SLOTS)[:, None]
+                            high[:, 4:] = True
+                            print(
+                                "  BF16 and BFP8_B min/max us",
+                                [
+                                    [round(float(v.min()), 1), round(float(v.max()), 1)]
+                                    for v in (finishes[high], finishes[~high])
+                                ],
+                            )
     finally:
         ttnn.close_mesh_device(mesh)
     assert good
