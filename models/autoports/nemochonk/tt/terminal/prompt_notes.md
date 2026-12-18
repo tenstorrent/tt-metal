@@ -265,3 +265,24 @@ actual NoC scheduling with `tt.terminal.check_prompt_dense` on the
 short reference and `--rows 128 256 512 4096 --layers 1 --pipeline
 1 9 10 11`. The checker compares all three tensors with the ordered
 control, verifies all ranks match and checks trace replay against eager.
+
+## T8192 embedding, 21:39 UTC
+
+The optional 8192-row binding uses 96 helpers. Each sender serves a
+contiguous span of 4096 rows with 48 dedicated helpers on two links.
+One link uses the full set of helpers. Each helper collects at most
+86 rows of four 1536-byte stripes. CB4 takes 528384 bytes, the same
+as at T4096. Including CB0 and CB15, each sender needs 577536 bytes on
+two links or 593920 on one. At 512 GB/s the 12 MiB embedding read and
+144 MiB residual write cost at least 319.488 µs per chip. Job 1797602501
+took 1927.492 µs at T4096 on two links, suggesting about 3.85 ms for
+twice as many rows. This change leaves all default prompt sizes intact.
+
+The CPU mock compared the binding against the earlier one at every
+length from 1 through 4096 on both link counts. All 8192 descriptors
+matched. At T8192 each version placed 32768 rank stripes into distinct
+slots and wrote every one of the 24576 output pages exactly once.
+Twelve invalid inputs were rejected. The device check is
+`tt.terminal.check_prompt reference/_local/short --part embedding --links 2 --rows 4096 8192`.
+It tests lookup boundaries, exact eager and replay outputs, unchanged
+guard rows and the single-link control.

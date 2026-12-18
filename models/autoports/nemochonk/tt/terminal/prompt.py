@@ -16,7 +16,7 @@ def bind_embedding(embedding, tokens, res, rows, *, links=2):
     """Bind [pages,32] UINT32 token pages and [3*T,3072] BF16 residuals."""
     if (
         links not in (1, 2)
-        or not 1 <= rows <= 4096
+        or not (1 <= rows <= 4096 or rows == 8192)
         or len(tokens.shape) != 2
         or tokens.shape[-1] != 32
         or tokens.shape[0] * 32 < rows
@@ -28,20 +28,25 @@ def bind_embedding(embedding, tokens, res, rows, *, links=2):
         or res.dtype != BF16
         or res.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
-        raise ValueError("Expected RM token pages and wide residuals for up to 4096 rows")
+        raise ValueError("Expected RM token pages and wide residuals for 1–4096 or 8192 rows")
 
     b = embedding
     grid = b.mesh_device.compute_with_storage_grid_size()
     workers = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) != (b.core.x, b.core.y)]
-    # Each helper stores 6144 bytes per assigned row until the four
-    # stripes arrive. At T4096 keep CB4 at 516 KiB on the shared grid.
     # Independent half-ranges on complete token pages. Retain a
     # single sender for short prompts and arbitrary ragged probes.
     if rows < 512 or rows % 64:
         links = 1
     span = rows // links
     senders = [b.core, workers[-1]][:links]
-    workers = workers[: min(48 if rows > 2048 else 32, rows)]
+    # CB4 holds all four stripes until the final arrival. Double the
+    # T4096 helper count at T8192 to retain 86 slots (516 KiB) per core.
+    helpers_needed = 48 if rows > 2048 else min(32, rows)
+    if rows == 8192:
+        helpers_needed = 96
+        if len(workers) < helpers_needed + links - 1:
+            raise ValueError("8192-row embedding needs 96 helpers separate from the senders")
+    workers = workers[:helpers_needed]
     count = len(workers) // links
     assert count * links == len(workers)
     helpers = core_set(workers)
