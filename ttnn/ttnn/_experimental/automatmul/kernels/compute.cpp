@@ -32,6 +32,15 @@
 // first min(KB, max(0, AMM_KV - b KB)) K tiles (the global CB's padded K rows hold whatever the prefetcher read past the
 // weight's shard, as tt-metal's gathered program skips them by its unpadded in0 shard widths); a block with none is
 // still waited for and popped. Without it every block is KB deep (the other programs: unchanged).
+// AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.65): the blocks arrive rotated by this core's ring index
+// (runtime arg 4): stream block b is K block (b + ring) % NB (tt-metal's stream_in1 ring order), so AMM_KV's real
+// depth is taken at that K block.
+// AMM_PIPE (host define, GCB3, DESIGN.md 2.65): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
+// the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
+// constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
+// AMM_PIPE_PLANT (race-test hook, pipe programs only, SPILL 0): the planted race: each weight block is popped (its
+// pipe entry handed back to the sender) before the unpacker reads it, which then reads the slot behind the moved
+// read pointer; the race test must catch it.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -42,6 +51,9 @@
 #include "mm_fast.h"
 #ifdef AMM_BIAS
 #include "api/compute/bcast.h"
+#endif
+#ifdef AMM_PIPE
+#include "api/dataflow/dataflow_buffer.h"
 #endif
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0  // 1: mm_fast.h inner loop (32-row activation tiles only; the host sets it)
@@ -132,9 +144,17 @@ inline void body() {
     DeviceZoneScopedN("C_ALL");
 #ifdef AMM_KV
     constexpr uint32_t KVT = AMM_KV;
+#ifdef AMM_KROT
+    const uint32_t krot = get_arg_val<uint32_t>(4);
+    auto nk_of = [krot](uint32_t s) -> uint32_t {
+        const uint32_t b = (s + krot) % NB;
+        return KVT > b * KB ? ((KVT - b * KB) < KB ? (KVT - b * KB) : KB) : 0u;
+    };
+#else
     auto nk_of = [](uint32_t b) -> uint32_t {
         return KVT > b * KB ? ((KVT - b * KB) < KB ? (KVT - b * KB) : KB) : 0u;
     };
+#endif
 #else
     auto nk_of = [](uint32_t) -> uint32_t { return KB; };
 #endif
@@ -175,6 +195,17 @@ inline void body() {
             const uint32_t i0 = A_RES ? b * ablk : 0;
             const uint32_t i1 = W_RES ? b * wblk : 0;
             const uint32_t nk = nk_of(b);
+#ifdef AMM_PIPE_PLANT
+            static_assert(!W_RES, "AMM_PIPE_PLANT: a weight ring");
+            // the planted race: hand the block back before reading it, then read it behind the moved pointer
+            cb_pop_front(cb_in1, wslot);
+            UNPACK(({
+                auto& itf = get_local_cb_interface(cb_in1);
+                const uint32_t blk = wslot * itf.fifo_page_size;
+                itf.fifo_rd_ptr = (itf.fifo_rd_ptr - blk >= itf.fifo_limit - itf.fifo_size) ? itf.fifo_rd_ptr - blk
+                                                                                          : itf.fifo_limit - blk;
+            }));
+#endif
             if constexpr (!SKIP) {
                 if constexpr (FAST) {
                     if (nk > 0) {
@@ -189,9 +220,18 @@ inline void body() {
                     }
                 }
             }
+#ifdef AMM_PIPE_PLANT
+            UNPACK(({
+                auto& itf = get_local_cb_interface(cb_in1);
+                const uint32_t blk = wslot * itf.fifo_page_size;
+                itf.fifo_rd_ptr = (itf.fifo_rd_ptr + blk >= itf.fifo_limit) ? itf.fifo_limit - itf.fifo_size
+                                                                          : itf.fifo_rd_ptr + blk;
+            }));
+#else
             if constexpr (!W_RES) {
                 cb_pop_front(cb_in1, wslot);
             }
+#endif
             if constexpr (!A_RES) {
                 cb_pop_front(cb_in0, ablk);
             }
@@ -371,6 +411,14 @@ void kernel_main() {
     if (get_arg_val<uint32_t>(0) == 0) {
         return;
     }
+#ifdef AMM_PIPE
+    // the Metal 2.0 DFB ids are the ct CB indices (declaration order), and the relay's TRISC pointers start at the
+    // pipe's durable cursor (the constructor aligns them; nothing else is done with the object)
+    static_assert(uint32_t(dfb::in0) == get_compile_time_arg_val(0) && uint32_t(dfb::in1) == get_compile_time_arg_val(1) &&
+                      uint32_t(dfb::out) == get_compile_time_arg_val(2),
+                  "AMM_PIPE: DFB ids differ from the ct CB indices");
+    { DataflowBuffer relay_align(dfb::in1); }
+#endif
     if (get_arg_val<uint32_t>(1) == 0) {
         body<get_compile_time_arg_val(5), get_compile_time_arg_val(8), get_compile_time_arg_val(9)>();
     } else {

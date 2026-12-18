@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// automatmul PIPE: plan and price (pipe_program.hpp; DESIGN.md 2.65).
+
+#include "pipe_program.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+#include "../amm_hw.hpp"
+#include "../model/clock.hpp"
+#include "../model/cost_bands_internal.hpp"
+#include "../model/noc.hpp"
+
+namespace ttnn::experimental::prim::automatmul::pipe {
+
+namespace {
+
+uint32_t largest_divisor_le(uint32_t x, uint32_t cap) {
+    uint32_t best = 1;
+    for (auto d : hw::divisors(x)) {
+        if (d <= cap) {
+            best = std::max(best, d);
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+PipePlan plan_pipe(const PipeShape& s) {
+    if (s.R == 0 || s.MR == 0 || s.KB == 0 || s.NB == 0 || s.W == 0) {
+        throw std::invalid_argument("automatmul: prefetcher_pipes: an empty ring, activation or output block");
+    }
+    if (s.ring_blocks < 2) {
+        throw std::invalid_argument("automatmul: prefetcher_pipes: the pipe ring holds " +
+                                    std::to_string(s.ring_blocks) + " K block(s) of " +
+                                    std::to_string(s.KB * s.W * s.w_tb) +
+                                    " B; the consumer needs two (one published, one compute may still drain)");
+    }
+    PipePlan p;
+    // Dst: the whole MR x W output block accumulates across K when it fits 8 fp32 Dst tiles (compute.cpp SPILL 0);
+    // else SBH x SBW subblocks packed to fp32 partials with L1 accumulation after every block (SPILL 1, KCB 1: two
+    // blocks per partials pass would read across the relay's wrap whenever the pipe's durable cursor starts at an odd
+    // entry, which the program cannot know)
+    p.spill = s.MR * s.W > 8 ? 1u : 0u;
+    if (p.spill) {
+        p.sbw = largest_divisor_le(s.W, 8);
+        p.sbh = 1;
+        for (auto d : hw::divisors(s.MR)) {
+            if (d * p.sbw <= 8 && d <= p.sbw) {
+                p.sbh = std::max(p.sbh, d);
+            }
+        }
+    } else {
+        p.sbh = s.MR;
+        p.sbw = s.W;
+    }
+    // pipe_in1: the published block and the one compute may still drain stay unacked (the ring holds >= 2 entries);
+    // a deeper window only delays the acks (each entry goes back once compute has drained it either way)
+    p.win = 2;
+
+    // ---- price (DESIGN.md 2.65 "Price"), cycles at the price clock (the pinned clock, else F_MAX) ----
+    const double f = clk::price_clock();
+    p.f_ghz = f;
+    // one NoC round trip (a request and its reply cover each torus ring once; the target's service; injection /
+    // ejection at both ends)
+    const double rt = 2.0 * (noc::L_INJ + noc::L_EJ) + noc::L_HOP * noc::FENCE_RT_HOPS + noc::T_SVC_L1;
+    // compute: per block its real K tiles x MR x W tile pairs; the final pack (or, spilling, an accumulating pack per
+    // block and the fp32 copy-out); the epilogue on the pack thread
+    const double pair = hw::mm_pair_cycles(32, p.spill ? p.sbh : s.MR, p.spill ? p.sbw : s.W, s.fid, s.w_tb, s.KB);
+    double comp = 0, c_block = 0;
+    for (uint32_t b = 0; b < s.NB; ++b) {
+        const uint32_t nk = s.KV > b * s.KB ? std::min(s.KB, s.KV - b * s.KB) : 0u;
+        const double cb_ = double(nk) * s.MR * s.W * pair;
+        comp += cb_;
+        c_block = std::max(c_block, cb_);
+    }
+    const double out_tiles = double(s.MR) * s.W;
+    double pack = cost::C::C_PACK_BF16 * out_tiles + cost::C::C_PACK_BF16_PASS;
+    if (p.spill) {
+        pack = cost::C::C_PACK_ACC * out_tiles * double(s.NB) + cost::C::C_COPY * out_tiles + cost::C::C_COPY_PASS;
+    }
+    pack += hw::act_cycles(s.epi.act, 0) * out_tiles;
+
+    // the activation on one worker (it ingests all of it through its NIU at a flit per cycle, a header flit per packet,
+    // reads issued back to back at C_ISS_FLOOR)
+    const double a_bytes = double(s.MR) * s.NB * s.KB * s.a_tb;
+    double res_cyc = 0, in0_cyc = 0;
+    if (s.form == PipeForm::Gather) {
+        // R shard reads, every step a different owner (GCB's gather); K order: ring core 1 gets shard 0 last, so its
+        // blocks start after R - 1 steps; ring order: block j is the j-th read, compute follows each landing
+        const double shard_b = double(s.MR) * s.KB * s.a_tb;
+        const double pkts = std::ceil(shard_b / noc::PKT_MAX);
+        const double step = std::max(pkts * noc::C_ISS_FLOOR, shard_b / noc::LINK_B + pkts);
+        in0_cyc = rt + s.R * step;
+        res_cyc = s.ring_order ? rt + std::max(step + comp, s.R * step + c_block) + pack
+                               : rt + std::max((s.R - 1) * step + comp, s.R * step + c_block) + pack;
+    } else if (s.in0 == In0Src::Shards) {
+        // every (block, row) is one read per shard run it crosses; the owners are spread by the rotated start, so the
+        // reader's NIU binds
+        const double runs_per_row = std::ceil(double(s.KB) / std::max(1u, s.in0_sw)) + (s.KB % std::max(1u, s.in0_sw) ? 1 : 0);
+        const double nreads = double(s.NB) * s.MR * runs_per_row;
+        in0_cyc = rt + std::max(nreads * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + nreads);
+        // K-order compute behind the K-order prefix: worker i's first block lands after its rotation wraps
+        res_cyc = std::max(in0_cyc + c_block, rt + comp) + pack;
+    } else {
+        // phase 1: this worker's NB / R blocks, tile by tile from the banks (DRAM: the channel's rate shared by every
+        // worker's reads of the whole activation over the 8 banks; one door round trip first); its bits to the others
+        // (R - 1 atomics); phase 2: the other blocks out of the owners' L1 (one read per owner block)
+        const double own_blocks = std::ceil(double(s.NB) / s.R);
+        const double own_tiles = own_blocks * s.MR * s.KB;
+        const double own_b = own_tiles * s.a_tb;
+        double ph1 = std::max(own_tiles * noc::C_ISS_FLOOR, own_b / noc::LINK_B + own_tiles);
+        if (s.in0_dram) {
+            ph1 = std::max(ph1, a_bytes / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
+        } else {
+            ph1 += rt;
+        }
+        const double sig = (s.R - 1) * noc::C_ATOM_ISS + rt;
+        const double other_reads = double(s.NB) - own_blocks;
+        const double ph2 = std::max(other_reads * noc::C_ISS_FLOOR, (a_bytes - own_b) / noc::LINK_B + other_reads) + rt;
+        in0_cyc = ph1 + sig + ph2;
+        res_cyc = std::max(in0_cyc + c_block, ph1 + comp) + pack;
+    }
+    // the consumer's share of the stream: entries land at the producer's pace (the producer is tt-metal's: one sender
+    // feeding its receivers); its own cost per block is the relay handshake, inside the compute terms. The price takes
+    // the consumer's side only (the prefetcher's per-layer cost is DESIGN.md 2.64 GCB-1's).
+    const double entry_b = double(s.KB) * s.W * s.w_tb;
+    const double stream_cyc = rt + entry_b / noc::LINK_B + c_block + pack;
+    // the interleaved output: one write per real tile, posted, then the fence's round trip to each bank
+    double out_cyc = 0;
+    if (!s.out_sharded) {
+        const double wt = out_tiles;
+        out_cyc = std::max(wt * noc::C_ISS_FLOOR, wt * s.o_tb / noc::LINK_B + wt) + (s.out_dram ? noc::DOOR_LAT_CYC : rt);
+    }
+    p.t_in0_us = in0_cyc / (f * 1e3);
+    p.t_compute_us = (comp + pack) / (f * 1e3);
+    p.t_resident_us = res_cyc / (f * 1e3);
+    p.t_stream_us = stream_cyc / (f * 1e3);
+    p.t_out_us = out_cyc / (f * 1e3);
+    p.price_us = (std::max(res_cyc, stream_cyc) + out_cyc) / (f * 1e3);
+    return p;
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::pipe

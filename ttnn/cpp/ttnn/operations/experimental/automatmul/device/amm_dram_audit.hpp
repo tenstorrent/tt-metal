@@ -644,6 +644,18 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_xrd_out(c, "xrd_wr.cpp:137, the last stage");
         } else if (b == "xrd_fin.cpp") {
             k_xrd_out(c, "xrd_fin.cpp:34");
+        } else if (b == "pipe_in0.cpp") {
+            // GCB3 (DESIGN.md 2.65): MODE (ct 5) 1 with IN0_DRAM (ct 8): phase 1's activation tiles of ct 4 bytes by
+            // bank id built for its NoC (amm_read under AMM_RD1); MODE 0 and phase 2 read L1 only
+            if (ct_at(k, 5) == 1 && ct_at(k, 8) == 1) {
+                c.read(rd1_if(k, *noc, ct_at(k, 4)), ALL_BANKS, "activation tiles (pipe_in0.cpp phase 1)");
+            }
+        } else if (b == "pipe_in1.cpp") {
+            // GCB3 (DESIGN.md 2.65): the pipe's credits are atomics to the sender's L1; AMM_PIPE_OUT_IL with OUT_DRAM
+            // (ct 6): one posted write of ct 8 bytes per output tile through amm_ow_fence.h (its 64 B fence reads)
+            if (has_def(k, "AMM_PIPE_OUT_IL") && ct_at(k, 6) == 1) {
+                c.write(ct_at(k, 8), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"), "output tiles (pipe_in1.cpp P_OUT)");
+            }
         } else if (!no_dram().contains(b)) {
             throw std::runtime_error("automatmul DRAM audit: kernel " + b +
                                      " is not in the audit's table (amm_dram_audit.hpp program_ops)");

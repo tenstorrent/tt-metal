@@ -1,0 +1,776 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.65).
+//
+// The program is first written as a ProgramDescriptor (the form the DRAM audit, guard::dram, reads: kernels, NoCs,
+// compile-time and runtime args, defines, CBs), checked like every native program, and then lowered one to one into a
+// Metal 2.0 ProgramSpec: CB i -> DFB i (the ids are the declaration order, so the kernels' CB-index args hold; each
+// kernel static_asserts it), compile-time args -> compile-time varargs, runtime args -> runtime varargs (positional
+// in both, as the classic API reads them), plus what only Metal 2.0 has: the pipe parameters, the relay DFB over the
+// pipes' rings, the pipe binding of pipe_in1.cpp, the output DFB borrowed from the output tensor.
+
+#include "pipe_device_operation.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <set>
+#include <stdexcept>
+
+#include <fmt/format.h>
+#include <tt_stl/assert.hpp>
+#if __has_include(<tt-metalium/workload/legacy/program_descriptors.hpp>)  // tt-metal main (the old path warns there)
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#else
+#include <tt-metalium/program_descriptors.hpp>
+#endif
+#include <tt-metalium/experimental/prefetcher_pipe.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
+#include "../../automatmul.hpp"
+#include "../amm_debug.hpp"
+#include "../amm_dram_audit.hpp"
+#include "../amm_hw.hpp"
+#include "../amm_lock_scheme.hpp"
+#include "../arg_tables.hpp"
+#include "ttnn/operations/core/core.hpp"
+
+namespace ttnn::experimental::prim::automatmul::pipe {
+
+using namespace tt::tt_metal;
+namespace metal_exp = tt::tt_metal::experimental;
+
+namespace {
+
+[[noreturn]] void refuse(const std::string& m) { throw std::invalid_argument("automatmul: prefetcher_pipes: " + m); }
+
+void combine(uint64_t& h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); }
+
+Fidelity fid_of(const std::string& f) {
+    if (f == "LoFi") {
+        return Fidelity::LoFi;
+    }
+    if (f == "HiFi2") {
+        return Fidelity::HiFi2;
+    }
+    if (f == "HiFi4") {
+        return Fidelity::HiFi4;
+    }
+    refuse("math_fidelity must be LoFi, HiFi2 or HiFi4, got " + f);
+}
+
+MathFidelity fidelity(Fidelity f) {
+    switch (f) {
+        case Fidelity::LoFi: return MathFidelity::LoFi;
+        case Fidelity::HiFi2: return MathFidelity::HiFi2;
+        case Fidelity::HiFi4: return MathFidelity::HiFi4;
+    }
+    return MathFidelity::LoFi;
+}
+
+bool is_tile32(const Tensor& t) {
+    const auto tile = t.tensor_spec().tile();
+    return t.layout() == Layout::TILE && tile.get_height() == 32 && tile.get_width() == 32;
+}
+
+CBFormatDescriptor cbfmt(uint32_t index, tt::DataFormat f, uint32_t page) {
+    CBFormatDescriptor d;
+    d.buffer_index = static_cast<uint8_t>(index);
+    d.data_format = f;
+    d.page_size = page;
+    return d;
+}
+
+// CB / DFB indices (declaration order) and names
+inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3;
+const char* const kDfbName[4] = {"in0", "in1", "out", "part"};
+inline constexpr uint32_t kKin0 = 0, kKin1 = 1, kKcomp = 2;  // kernel order
+const char* const kKName[3] = {"in0", "in1", "compute"};
+
+CoreRangeSet cores_of(const std::vector<CoreCoord>& v) {
+    std::vector<CoreRange> rr;
+    rr.reserve(v.size());
+    for (const auto& c : v) {
+        rr.emplace_back(c, c);
+    }
+    return CoreRangeSet(rr);
+}
+
+// the relay's tiles: the pipes' ring cut to whole entries (the pipe skips the trailing gap at the wrap)
+uint32_t relay_tiles(const PipeParams& a) {
+    const uint32_t entry = a.shape.KB * a.shape.W * a.shape.w_tb;
+    const uint32_t ring = a.prefetcher_pipes.front()->ring_size();
+    return (ring - ring % entry) / a.shape.w_tb;
+}
+
+// the activation kernel's runtime args of worker i (the activation's address is the call's)
+std::vector<uint32_t> in0_rt(const PipeParams& a, ttnn::MeshDevice* dev, uint32_t i, uint32_t a_addr) {
+    const auto& s = a.shape;
+    std::vector<uint32_t> v;
+    if (s.form == PipeForm::Gather) {  // gcb_in0.cpp: address, ring index, the ring's NoC x / y
+        v = {a_addr, i};
+        for (const auto& c : a.workers) {
+            const auto n = dev->worker_core_from_logical_core(c);
+            v.push_back(uint32_t(n.x));
+            v.push_back(uint32_t(n.y));
+        }
+        return v;
+    }
+    v = {1u, i, a_addr};  // pipe_in0.cpp
+    if (s.in0 == In0Src::Shards) {
+        for (const auto& c : a.owners) {
+            const auto n = dev->worker_core_from_logical_core(c);
+            v.push_back(uint32_t(n.x));
+            v.push_back(uint32_t(n.y));
+        }
+    } else {
+        for (const auto& c : a.workers) {
+            const auto n = dev->worker_core_from_logical_core(c);
+            v.push_back(uint32_t(n.x));
+            v.push_back(uint32_t(n.y));
+        }
+        v.push_back(0u);  // the first page of row 0
+    }
+    return v;
+}
+
+std::vector<uint32_t> in1_rt(const PipeParams& a, uint32_t i, uint32_t o_addr) {
+    const auto& s = a.shape;
+    if (s.out_sharded) {
+        return {1u};
+    }
+    const uint32_t col0 = i * s.W;
+    const uint32_t wreal = s.Nt > col0 ? std::min(s.W, s.Nt - col0) : 0u;
+    return {1u, col0, wreal, o_addr, a.page0};
+}
+
+uint32_t nsem(const PipeParams& a) {
+    return (a.shape.form == PipeForm::Mcast && a.shape.in0 == In0Src::Interleaved) ? (a.shape.R + 31) / 32 : 0u;
+}
+
+// The program as a descriptor (the audit's form; the spec is lowered from it). Buffers are not attached (the output
+// DFB is borrowed from the tensor parameter in the spec).
+ProgramDescriptor build_descriptor(const PipeParams& attrs, ttnn::MeshDevice* dev, uint32_t a_addr, uint32_t o_addr) {
+    const auto& s = attrs.shape;
+    const auto& p = attrs.plan;
+    const CoreRangeSet wk = cores_of(attrs.workers);
+    ProgramDescriptor pd;
+    const auto a_fmt = hw::dt_format(s.epi.idt);
+    const auto o_fmt = hw::dt_format(s.epi.odt);
+    // in0: the activation, resident (NB blocks of [MR][KB])
+    {
+        CBDescriptor d;
+        d.total_size = s.NB * s.MR * s.KB * s.a_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(kIn0, a_fmt, s.a_tb));
+        pd.cbs.push_back(std::move(d));
+    }
+    // in1: the relay over the pipes' rings
+    {
+        CBDescriptor d;
+        d.total_size = relay_tiles(attrs) * s.w_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(kIn1, s.w_fmt, s.w_tb));
+        pd.cbs.push_back(std::move(d));
+    }
+    // out: this core's [MR][W] block (sharded: the output shard itself)
+    {
+        CBDescriptor d;
+        d.total_size = s.MR * s.W * s.o_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(kOut, o_fmt, s.o_tb));
+        pd.cbs.push_back(std::move(d));
+    }
+    const bool d32 = hw::dst_fp32(s.dst32, s.epi.fp32_out());
+    if (p.spill) {
+        CBDescriptor d;
+        const uint32_t ptb = hw::part_tile_bytes(32, d32);
+        d.total_size = s.MR * s.W * ptb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(kPart, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
+        pd.cbs.push_back(std::move(d));
+    }
+    // race / A-B hooks: PIPE_SWAP=1 puts the activation reads on NoC0 and the pipe consumer on NoC1 (each RISC on its
+    // own NoC); PIPE_PLANT=1 plants the race the relay handshake prevents (compute.cpp AMM_PIPE_PLANT: each block handed
+    // back before the unpacker reads it)
+    const bool swap = debug::get("PIPE_SWAP") == std::optional<std::string>("1");
+    const bool plant = debug::get("PIPE_PLANT") == std::optional<std::string>("1");
+
+    KernelDescriptor k0;  // the activation: RISCV_1, NoC1
+    k0.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    k0.core_ranges = wk;
+    if (s.form == PipeForm::Gather) {
+        k0.kernel_source = attrs.kernel_dir + "/gcb_in0.cpp";
+        k0.compile_time_args = {kIn0, s.R, s.MR * s.KB * s.a_tb, s.MR * s.KB};
+        if (s.ring_order) {
+            k0.defines.emplace_back("AMM_IN0_ROT", "1");
+        }
+    } else {
+        k0.kernel_source = attrs.kernel_dir + "/pipe_in0.cpp";
+        k0.compile_time_args = {kIn0,
+                                s.MR,
+                                s.KB,
+                                s.NB,
+                                s.a_tb,
+                                uint32_t(s.in0),
+                                s.R,
+                                0u,
+                                uint32_t(s.in0_dram),
+                                s.in0 == In0Src::Shards ? s.in0_sw : s.NB * s.KB,
+                                std::max(1u, s.in0_shards)};
+    }
+    for (uint32_t i = 0; i < s.R; ++i) {
+        k0.runtime_args.emplace_back(attrs.workers[i], in0_rt(attrs, dev, i, a_addr));
+    }
+    k0.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_1,
+                                             .noc = swap ? NOC::NOC_0 : NOC::NOC_1};
+
+    KernelDescriptor k1;  // the pipe consumer (+ the interleaved output's writer): RISCV_0, NoC0
+    k1.kernel_source = attrs.kernel_dir + "/pipe_in1.cpp";
+    k1.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    k1.core_ranges = wk;
+    k1.compile_time_args = {s.NB, s.KB * s.W, p.win, s.MR * s.W, kIn1, kOut};
+    if (!s.out_sharded) {
+        k1.compile_time_args.insert(k1.compile_time_args.end(), {uint32_t(s.out_dram), s.Nt, s.o_tb, s.W});
+        k1.defines.emplace_back("AMM_PIPE_OUT_IL", "1");
+        if (s.out_dram) {
+            k1.defines.emplace_back("AMM_OUT_POSTED", "1");  // (the audit's record: its DRAM writes are posted + fenced)
+        }
+    }
+    for (uint32_t i = 0; i < s.R; ++i) {
+        k1.runtime_args.emplace_back(attrs.workers[i], in1_rt(attrs, i, o_addr));
+    }
+    k1.config = DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0,
+                                             .noc = swap ? NOC::NOC_1 : NOC::NOC_0};
+
+    KernelDescriptor ck;  // compute.cpp: activation resident (A_RES), weight the relay (W_RES 0), arrival order
+    ck.kernel_source = attrs.kernel_dir + "/compute.cpp";
+    ck.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    ck.core_ranges = wk;
+    const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
+    ck.compile_time_args = {kIn0, kIn1, kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
+                            1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
+    for (uint32_t i = 0; i < s.R; ++i) {
+        ck.runtime_args.emplace_back(attrs.workers[i], std::vector<uint32_t>{1u, 0u, 0u, 0u, s.ring_order ? i : 0u});
+    }
+    ck.defines = hw::fast_mm_defines(32);
+    ck.defines.emplace_back("AMM_PIPE", "1");
+    if (s.KV < s.NB * s.KB) {
+        ck.defines.emplace_back("AMM_KV", std::to_string(s.KV));
+        if (s.ring_order) {
+            ck.defines.emplace_back("AMM_KROT", "1");
+        }
+    }
+    if (plant) {
+        if (p.spill) {
+            refuse("PIPE_PLANT needs an unspilled output block (MR x W <= 8)");
+        }
+        ck.defines.emplace_back("AMM_PIPE_PLANT", "1");
+    }
+    const auto ad = hw::act_defines(s.epi.act, hw::act_half(s.epi.act, s.MR * 32, 32));
+    ck.defines.insert(ck.defines.end(), ad.begin(), ad.end());
+    ComputeConfigDescriptor cc;
+    cc.math_fidelity = fidelity(s.fid);
+    cc.fp32_dest_acc_en = d32;
+    cc.dst_full_sync_en = true;
+    cc.math_approx_mode = false;
+    cc.unpack_to_dest_mode.assign(64, UnpackToDestMode::Default);
+    if (p.spill && s.epi.fp32_out()) {
+        cc.unpack_to_dest_mode[kPart] = UnpackToDestMode::UnpackToDestFp32;
+    }
+    ck.config = cc;
+
+    pd.kernels.push_back(std::move(k0));
+    pd.kernels.push_back(std::move(k1));
+    pd.kernels.push_back(std::move(ck));
+    if (attrs.fabric) {  // FAB (DESIGN.md 2.41 item 4): AMM_RD1 on every NoC1 kernel
+        guard::dram::apply_fabric_bit(pd);
+    }
+    return pd;
+}
+
+std::vector<std::pair<std::string, std::string>> defines_of(const KernelDescriptor& k) {
+    std::vector<std::pair<std::string, std::string>> v;
+    for (const auto& [n, val] : k.defines) {
+        v.emplace_back(n, val);
+    }
+    return v;
+}
+
+ProgramRunArgs run_args_of(const PipeParams& attrs, const ProgramDescriptor& pd, const Tensor& output, bool pipes) {
+    ProgramRunArgs ra;
+    for (uint32_t ki = 0; ki < 3; ++ki) {
+        KernelRunArgs kr{.kernel = KernelSpecName{kKName[ki]}};
+        for (const auto& [core, args] : pd.kernels[ki].runtime_args) {
+            kr.advanced_options.runtime_varargs[core] = std::vector<uint32_t>(args.begin(), args.end());
+        }
+        ra.kernel_run_args.push_back(std::move(kr));
+    }
+    if (attrs.shape.out_sharded) {
+        ra.tensor_args.emplace(TensorParamName{"output"}, std::cref(output.mesh_tensor()));
+    }
+    if (pipes) {
+        for (size_t p = 0; p < attrs.prefetcher_pipes.size(); ++p) {
+            ra.advanced_options.prefetcher_pipe_args.emplace(
+                metal_exp::PrefetcherPipeParamName{fmt::format("in1_pipe_{}", p)},
+                metal_exp::PrefetcherPipeArgument{*attrs.prefetcher_pipes[p]});
+        }
+    }
+    return ra;
+}
+
+// the descriptor lowered into the Metal 2.0 spec (see the file comment)
+ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Tensor& output) {
+    const auto& s = attrs.shape;
+    const CoreRangeSet wk = cores_of(attrs.workers);
+    ProgramSpec spec;
+    spec.name = "automatmul_pipe";
+    Group<metal_exp::PrefetcherPipeParamName> names;
+    const uint32_t entry = s.KB * s.W * s.w_tb;
+    for (size_t p = 0; p < attrs.prefetcher_pipes.size(); ++p) {
+        const metal_exp::PrefetcherPipeParamName n{fmt::format("in1_pipe_{}", p)};
+        names.push_back(n);
+        spec.advanced_options.prefetcher_pipe_parameters.push_back(metal_exp::PrefetcherPipeParameter{
+            .unique_id = n,
+            .receivers = attrs.prefetcher_pipes[p]->receiver_cores(),
+            .ring_size = attrs.prefetcher_pipes[p]->ring_size(),
+            .entry_size = entry,
+        });
+    }
+    if (s.out_sharded) {
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = TensorParamName{"output"}, .spec = output.tensor_spec()});
+    }
+    for (const auto& c : pd.cbs) {
+        const auto& f = c.format_descriptors.front();
+        const uint32_t id = f.buffer_index;
+        DataflowBufferSpec d{
+            .unique_id = DFBSpecName{kDfbName[id]},
+            .entry_size = f.page_size,
+            .num_entries = c.total_size / f.page_size,
+            .data_format_metadata = f.data_format,
+            .tile_format_metadata = Tile({32, 32}),
+        };
+        if (id == kIn1) {
+            d.advanced_options.prefetcher_pipe_relays = names;
+        }
+        if (id == kOut && s.out_sharded) {
+            d.borrowed_from = TensorParamName{"output"};
+        }
+        spec.dataflow_buffers.push_back(std::move(d));
+    }
+    for (uint32_t g = 0; g < nsem(attrs); ++g) {
+        spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{fmt::format("in0_ready{}", g)},
+                                                .target_nodes = wk});
+    }
+    const bool spill = attrs.plan.spill != 0;
+    for (uint32_t ki = 0; ki < 3; ++ki) {
+        const auto& k = pd.kernels[ki];
+        KernelSpec ks;
+        ks.unique_id = KernelSpecName{kKName[ki]};
+        ks.source = std::filesystem::path(k.kernel_source);
+        for (const auto& [n, v] : defines_of(k)) {
+            ks.compiler_options.defines.emplace(n, v);
+        }
+        ks.advanced_options.compile_time_varargs = std::vector<uint32_t>(k.compile_time_args.begin(), k.compile_time_args.end());
+        ks.advanced_options.num_runtime_varargs = static_cast<uint32_t>(k.runtime_args.front().second.size());
+        if (const auto* dm = std::get_if<DataMovementConfigDescriptor>(&k.config)) {
+            ks.hw_config = DataMovementHardwareConfig{
+                .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{.processor = dm->processor, .noc = dm->noc}};
+        }
+        if (ki == kKin0) {
+            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
+                                          .endpoint_type = DFBEndpointType::PRODUCER}};
+            for (uint32_t g = 0; g < nsem(attrs); ++g) {
+                ks.semaphore_bindings.push_back(SemaphoreBinding{
+                    .semaphore_spec_name = SemaphoreSpecName{fmt::format("in0_ready{}", g)},
+                    .accessor_name = fmt::format("in0_ready{}", g)});
+            }
+        } else if (ki == kKin1) {
+            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in1"}, .accessor_name = "in1",
+                                          .endpoint_type = DFBEndpointType::PRODUCER},
+                               DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
+                                          .endpoint_type = DFBEndpointType::CONSUMER}};
+            ks.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in1"}};
+        } else {
+            const auto& cc = std::get<ComputeConfigDescriptor>(k.config);
+            ComputeHardwareConfig hwc;
+            hwc.fpu_math_fidelity = cc.math_fidelity;
+            hwc.sfpu_precision_mode = Precision::Precise;  // math_approx_mode = False
+            hwc.enable_32_bit_dest = cc.fp32_dest_acc_en;
+            hwc.double_buffer_dest = !cc.dst_full_sync_en;
+            // Metal 2.0 wants an unpack mode for every Float32 buffer compute reads with a 32-bit Dst
+            if (cc.fp32_dest_acc_en) {
+                for (const auto& c : pd.cbs) {
+                    const auto& f = c.format_descriptors.front();
+                    if (f.data_format == tt::DataFormat::Float32) {
+                        const bool to_dest = cc.unpack_to_dest_mode[f.buffer_index] == UnpackToDestMode::UnpackToDestFp32;
+                        hwc.unpack_modes.emplace(DFBSpecName{kDfbName[f.buffer_index]},
+                                                 to_dest ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
+                    }
+                }
+            }
+            ks.hw_config = hwc;
+            ks.compiler_options.opt_level = KernelBuildOptLevel::O3;  // (the legacy ComputeConfig's default)
+            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
+                                          .endpoint_type = DFBEndpointType::CONSUMER},
+                               DFBBinding{.dfb_spec_name = DFBSpecName{"in1"}, .accessor_name = "in1",
+                                          .endpoint_type = DFBEndpointType::CONSUMER},
+                               DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
+                                          .endpoint_type = DFBEndpointType::PRODUCER}};
+            if (spill) {
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"part"}, .accessor_name = "part",
+                                                     .endpoint_type = DFBEndpointType::PRODUCER});
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"part"}, .accessor_name = "part",
+                                                     .endpoint_type = DFBEndpointType::CONSUMER});
+            }
+        }
+        spec.kernels.push_back(std::move(ks));
+    }
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "workers",
+        .kernels = {KernelSpecName{kKName[0]}, KernelSpecName{kKName[1]}, KernelSpecName{kKName[2]}},
+        .target_nodes = wk});
+    return spec;
+}
+
+uint32_t a_address(const Tensor& a) { return static_cast<uint32_t>(a.mesh_buffer().address()); }
+uint32_t o_address(const Tensor& o) { return static_cast<uint32_t>(o.mesh_buffer().address()); }
+
+// tt-metal's DRAM-sender delivery check (matmul_multicore_reuse_mcast_1d_program_factory.cpp
+// validate_prefetcher_pipes_deliver_each_worker_its_shard): worker i computes output block i, so the pipes must deliver
+// it the weight shard of block i under the weight's shard distribution
+void check_dram_sender_delivery(const ttnn::PrefetcherPipeList& pipes, const Tensor& w,
+                                const std::vector<CoreCoord>& workers) {
+    const Buffer* wb = w.buffer();
+    const auto& bds = wb->buffer_distribution_spec();
+    if (!bds.has_value()) {
+        refuse("DRAM-sender pipes need a DRAM-sharded weight (a buffer distribution spec), as tt-metal's matmul");
+    }
+    const auto strategy = bds->shard_distribution_strategy();
+    if (strategy != ShardDistributionStrategy::ROUND_ROBIN_1D && strategy != ShardDistributionStrategy::CONTIGUOUS_1D) {
+        refuse("DRAM-sender pipes need a ROUND_ROBIN_1D or CONTIGUOUS_1D weight, as tt-metal's matmul");
+    }
+    std::map<std::pair<uint32_t, uint32_t>, CoreCoord> recv_of;
+    for (const auto& d : metal_exp::GetTensorPrefetcherReceiverShards(ttnn::prefetcher_pipe_refs(pipes))) {
+        recv_of.emplace(std::pair{d.bank, d.bank_local_shard}, d.receiver);
+    }
+    const auto& banks = bds->cores();
+    const bool krow = wb->has_shard_spec() && bds->num_shards() < workers.size();
+    const bool contiguous = krow || strategy == ShardDistributionStrategy::CONTIGUOUS_1D;
+    const size_t per_bank = (krow ? workers.size() : bds->num_shards()) / std::max<size_t>(1, bds->num_cores_with_data());
+    for (size_t i = 0; i < workers.size(); ++i) {
+        const size_t bi = contiguous ? i / per_bank : i % banks.size();
+        const auto local = static_cast<uint32_t>(contiguous ? i % per_bank : i / banks.size());
+        const auto bank = static_cast<uint32_t>(banks[bi].x);
+        const auto it = recv_of.find({bank, local});
+        if (it == recv_of.end() || it->second != workers[i]) {
+            refuse("worker " + workers[i].str() + " computes output block " + std::to_string(i) +
+                   ", whose weight shard (bank " + std::to_string(bank) + ", bank-local shard " + std::to_string(local) +
+                   ") the pipes deliver to " + (it == recv_of.end() ? std::string("no receiver") : it->second.str()) +
+                   " (tt-metal refuses this pairing too)");
+        }
+    }
+}
+
+}  // namespace
+
+void PipeDeviceOperation::validate_on_program_cache_miss(const operation_attributes_t& attrs, const tensor_args_t& t) {
+    TT_FATAL(!attrs.prefetcher_pipes.empty(), "automatmul PIPE: no pipes");
+    TT_FATAL(t.a.is_allocated() && t.output.is_allocated(), "automatmul PIPE: unallocated io tensor");
+    TT_FATAL(t.a.device() == t.output.device(), "automatmul PIPE: io on different devices");
+}
+
+ttnn::device_operation::ProgramArtifacts PipeProgramFactory::create_program_artifacts(
+    const PipeParams& attrs, const PipeInputs& t, Tensor& output) {
+    argtab::refuse_in_capture(t.a.device(), "a new program");  // USE (DESIGN §2.40)
+    auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output));
+    // KRN (DESIGN.md 2.41): the launch check of every built program (its DRAM traffic: the interleaved activation's
+    // reads on NoC1, AMM_RD1-split under the fabric bit; the interleaved output's posted + fenced writes on NoC0)
+    guard::dram::check_program_all_tables(pd, "prefetcher_pipes program", attrs.fabric);
+    ttnn::device_operation::ProgramArtifacts art;
+    art.spec = lower(attrs, pd, output);
+    art.run_params = run_args_of(attrs, pd, output, true);
+    return art;
+}
+
+ProgramRunArgs PipeProgramFactory::override_runtime_arguments(
+    const PipeParams& attrs, const PipeInputs& t, Tensor& output, const std::optional<ttnn::MeshCoordinate>&) {
+    // only the activation's and the output's addresses and the output binding move (the rest is in the key)
+    const auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output));
+    return run_args_of(attrs, pd, output, false);
+}
+
+Tensor pipe_matmul(
+    const Tensor& a,
+    const Tensor& w,
+    const ttnn::PrefetcherPipeList& pipes,
+    const PipeCall& call,
+    const std::optional<std::string>& activation,
+    const std::optional<DataType>& dtype,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output_tensor,
+    const std::string& fidelity_name,
+    bool dst_fp32,
+    bool act_exact,
+    const std::string& kernel_dir,
+    std::optional<SubDeviceId> sub_device_id,
+    PipeInfo* info) {
+    namespace amm = ttnn::experimental::automatmul;
+    auto* dev = a.device();
+    if (dev == nullptr || w.device() != dev) {
+        refuse("the activation and the weight must be on the same device");
+    }
+    if (pipes.empty()) {
+        refuse("no pipes");
+    }
+    for (const auto& p : pipes) {
+        if (p == nullptr) {
+            refuse("a null pipe");
+        }
+        if (p->sender_core_type() != pipes.front()->sender_core_type() ||
+            p->ring_size() != pipes.front()->ring_size()) {
+            refuse("every pipe must have the same sender kind and ring size (as tt-metal's matmul)");
+        }
+    }
+    if (!is_tile32(a) || !is_tile32(w)) {
+        refuse("the activation and the weight must be in 32x32 tiles (tt-metal's 1D program over pipes)");
+    }
+    const auto& as = a.logical_shape();
+    const auto& ws = w.logical_shape();
+    if (ws.rank() < 2 || as.rank() < 2) {
+        refuse("rank < 2");
+    }
+    for (int i = 0; i + 2 < int(ws.rank()); ++i) {
+        if (ws[i] != 1) {
+            refuse("a batched weight (the pipes deliver one [K, N] weight per call)");
+        }
+    }
+    const uint32_t K = as[-1], N = ws[-1];
+    if (ws[-2] != K) {
+        refuse("the activation's K " + std::to_string(K) + " != the weight's " + std::to_string(ws[-2]));
+    }
+    const uint32_t Kt = (a.padded_shape()[-1]) / 32;
+    const uint32_t Nt = w.padded_shape()[-1] / 32;
+    const uint32_t Mpad = a.padded_shape().volume() / a.padded_shape()[-1];
+    PipeParams attrs;
+    PipeShape& s = attrs.shape;
+    s.form = call.gather ? PipeForm::Gather : PipeForm::Mcast;
+    s.dram_sender = pipes.front()->sender_core_type() == metal_exp::SenderCoreType::Dram;
+    s.W = call.per_core_N;
+    if (s.W == 0) {
+        refuse("per_core_N is 0");
+    }
+    const auto& amc = a.memory_config();
+    const auto omc = output_tensor.has_value() ? output_tensor->memory_config() : memory_config.value_or(MemoryConfig{});
+    std::vector<CoreCoord> workers;
+    if (call.gather) {
+        // the activation: tt-metal's gather_in0 ring input: L1 WIDTH_SHARDED, shard i on ring core i (row-major)
+        if (amc.buffer_type() != BufferType::L1 || amc.memory_layout() != TensorMemoryLayout::WIDTH_SHARDED ||
+            !a.shard_spec().has_value()) {
+            refuse("gather_in0 needs an L1 WIDTH_SHARDED activation (tt-metal's ring input)");
+        }
+        const auto& ash = *a.shard_spec();
+        if (ash.orientation != ShardOrientation::ROW_MAJOR) {
+            refuse("gather_in0: the activation's shards must be ROW_MAJOR (ring order = the shard grid's row-major order)");
+        }
+        if (ash.shape[0] != Mpad) {
+            refuse("gather_in0: the activation's shard height " + std::to_string(ash.shape[0]) + " must be its whole M " +
+                   std::to_string(Mpad));
+        }
+        workers = corerange_to_cores(ash.grid, std::nullopt, true);
+        s.R = workers.size();
+        s.KB = ash.shape[1] / 32;
+        s.NB = s.R;
+        s.MR = Mpad / 32;
+        s.KV = (K + 31) / 32;
+        if (s.KB * s.R < s.KV) {
+            refuse("the ring's K (" + std::to_string(s.KB * s.R) + " tiles) is below the weight's K");
+        }
+        s.ring_order = call.stream_in1;
+        if (s.R * s.W < Nt) {
+            refuse("per_core_N (" + std::to_string(s.W) + ") x the " + std::to_string(s.R) +
+                   "-core ring does not cover the weight's " + std::to_string(Nt) + " column tiles (as tt-metal)");
+        }
+        // the output: L1 WIDTH_SHARDED on the ring, shard i on ring core i, [M, per_core_N]
+        if (omc.buffer_type() != BufferType::L1 || omc.memory_layout() != TensorMemoryLayout::WIDTH_SHARDED ||
+            !omc.shard_spec().has_value()) {
+            refuse("gather_in0 needs an L1 WIDTH_SHARDED output on the ring (as tt-metal)");
+        }
+        const auto& osh = *omc.shard_spec();
+        if (corerange_to_cores(osh.grid, std::nullopt, osh.orientation == ShardOrientation::ROW_MAJOR) != workers ||
+            osh.shape[0] != ash.shape[0] || osh.shape[1] != s.W * 32) {
+            refuse("gather_in0: the output must be width-sharded over the activation's ring, in its order, with shards "
+                   "[M, per_core_N x 32] (as tt-metal)");
+        }
+        s.out_sharded = true;
+    } else {
+        // mcast_in0: worker i = the i-th core of the config's grid (row-major from the sub-device's or (0, 0)'s start)
+        CoreCoord start{0, 0};
+        if (sub_device_id.has_value()) {
+            start = dev->worker_cores(HalProgrammableCoreType::TENSIX, *sub_device_id).bounding_box().start_coord;
+        }
+        const uint32_t nw = (Nt + s.W - 1) / s.W;
+        if (nw > call.grid_x * call.grid_y) {
+            refuse("the weight's " + std::to_string(Nt) + " column tiles need " + std::to_string(nw) +
+                   " workers of per_core_N, more than the config's grid");
+        }
+        for (uint32_t i = 0; i < nw; ++i) {
+            workers.emplace_back(start.x + i % call.grid_x, start.y + i / call.grid_x);
+        }
+        s.R = nw;
+        s.MR = Mpad / 32;
+        if (call.per_core_M < s.MR) {
+            refuse("mcast_in0 computes all of M on every worker: per_core_M (" + std::to_string(call.per_core_M) +
+                   ") must cover M's " + std::to_string(s.MR) + " tiles (as tt-metal)");
+        }
+        s.KB = call.in0_block_w;
+        if (s.KB == 0 || Kt % s.KB != 0) {
+            refuse("in0_block_w (" + std::to_string(s.KB) + ") must divide K's " + std::to_string(Kt) +
+                   " tiles: one pipe entry is one K block (as tt-metal)");
+        }
+        s.NB = Kt / s.KB;
+        s.KV = Kt;
+        if (amc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+            s.in0 = In0Src::Interleaved;
+            s.in0_dram = amc.buffer_type() == BufferType::DRAM;
+        } else if (amc.buffer_type() == BufferType::L1 && amc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED &&
+                   a.shard_spec().has_value() && a.shard_spec()->orientation == ShardOrientation::ROW_MAJOR &&
+                   a.shard_spec()->shape[0] == Mpad) {
+            s.in0 = In0Src::Shards;
+            attrs.owners = corerange_to_cores(a.shard_spec()->grid, std::nullopt, true);
+            s.in0_shards = attrs.owners.size();
+            s.in0_sw = a.shard_spec()->shape[1] / 32;
+        } else {
+            refuse("mcast_in0 over pipes takes an interleaved or an L1 WIDTH_SHARDED (ROW_MAJOR, whole-M shards) "
+                   "activation");
+        }
+        s.Nt = Nt;
+        if (omc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+            s.out_sharded = false;
+            s.out_dram = omc.buffer_type() == BufferType::DRAM;
+        } else if (omc.buffer_type() == BufferType::L1 && omc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED &&
+                   omc.shard_spec().has_value() &&
+                   corerange_to_cores(omc.shard_spec()->grid, std::nullopt,
+                                      omc.shard_spec()->orientation == ShardOrientation::ROW_MAJOR) == workers &&
+                   omc.shard_spec()->shape[0] == Mpad && omc.shard_spec()->shape[1] == s.W * 32) {
+            s.out_sharded = true;
+        } else {
+            refuse("mcast_in0 over pipes writes an interleaved output or an L1 WIDTH_SHARDED one with shard i on worker "
+                   "i ([M, per_core_N x 32])");
+        }
+    }
+    // the pipes' receivers must be exactly the workers (tt-metal's make_in1_prefetcher_pipe_relay)
+    {
+        const CoreRangeSet recv = metal_exp::GetPrefetcherPipeReceiverCores(ttnn::prefetcher_pipe_refs(pipes));
+        const CoreRangeSet wk = cores_of(workers);
+        if (recv.num_cores() != wk.num_cores() || !recv.contains(wk)) {
+            refuse("the pipes' receivers " + recv.str() + " must be exactly the " + std::to_string(workers.size()) +
+                   " workers " + wk.str() + " (as tt-metal: " +
+                   (call.gather ? "the activation's ring" : "the config grid's first cores, row-major") + ")");
+        }
+    }
+    if (sub_device_id.has_value()) {
+        const auto wc = dev->worker_cores(HalProgrammableCoreType::TENSIX, *sub_device_id);
+        for (const auto& c : workers) {
+            if (!wc.contains(c)) {
+                refuse("worker " + c.str() + " is outside sub_device_id's worker cores");
+            }
+        }
+    }
+    if (s.dram_sender) {
+        check_dram_sender_delivery(pipes, w, workers);
+    }
+    s.epi.idt = amm::dt_of(a.dtype());
+    s.epi.odt = dtype.has_value() ? amm::dt_of(*dtype) : amm::dt_of(a.dtype());
+    if (output_tensor.has_value()) {
+        s.epi.odt = amm::dt_of(output_tensor->dtype());
+    }
+    const auto wdt = amm::dt_of(w.dtype());
+    s.w_fmt = hw::dt_format(wdt);
+    s.a_tb = hw::dt_tile_bytes(s.epi.idt, 32);
+    s.w_tb = hw::dt_tile_bytes(wdt, 32);
+    s.o_tb = hw::dt_tile_bytes(s.epi.odt, 32);
+    const uint32_t entry = s.KB * s.W * s.w_tb;
+    s.ring_blocks = pipes.front()->ring_size() / entry;
+    if (call.gather && !call.stream_in1 && s.ring_blocks < s.R) {
+        refuse("gather_in0 with stream_in1=False delivers the whole layer in K order: the pipe ring must hold " +
+               std::to_string(s.R) + " K blocks of " + std::to_string(entry) + " B, it holds " +
+               std::to_string(s.ring_blocks) + " (as tt-metal)");
+    }
+    s.fid = fid_of(fidelity_name);
+    s.dst32 = dst_fp32;
+    const auto key = hw::act_key(activation);
+    if (hw::is_pair(key)) {
+        refuse("SwiGLU needs automatmul's paired weight; the pipes deliver tt-metal's");
+    }
+    s.epi.act = hw::act_variant(key, s.epi.odt, act_exact);
+    attrs.plan = plan_pipe(s);
+    attrs.workers = workers;
+    attrs.prefetcher_pipes = pipes;
+    attrs.kernel_dir = kernel_dir;
+    attrs.fabric = amm::fabric_enabled(dev);
+    if (info != nullptr) {
+        info->shape = s;
+        info->plan = attrs.plan;
+    }
+    // the output
+    Tensor out;
+    ttnn::Shape oshape = as;
+    oshape[oshape.rank() - 1] = N;
+    const TensorSpec ospec(
+        oshape,
+        TensorLayout(amm::data_type_of(s.epi.odt), PageConfig(Layout::TILE, Tile({32, 32})), omc));
+    if (output_tensor.has_value()) {
+        if (output_tensor->tensor_spec() != ospec) {
+            refuse("output_tensor's spec differs from the call's output spec");
+        }
+        out = *output_tensor;
+    } else {
+        out = ttnn::create_device_tensor(ospec, dev);
+    }
+    uint64_t h = 0x91FEULL;
+    for (uint64_t v : {uint64_t(s.form), uint64_t(s.R), uint64_t(s.MR), uint64_t(s.KB), uint64_t(s.NB), uint64_t(s.KV),
+                       uint64_t(s.W), uint64_t(s.a_tb), uint64_t(s.w_tb), uint64_t(s.o_tb), uint64_t(s.w_fmt),
+                       uint64_t(s.ring_blocks), uint64_t(s.ring_order), uint64_t(s.dram_sender), uint64_t(s.in0),
+                       uint64_t(s.in0_dram), uint64_t(s.in0_shards), uint64_t(s.in0_sw), uint64_t(s.out_sharded),
+                       uint64_t(s.out_dram), uint64_t(s.Nt), uint64_t(s.fid), uint64_t(s.dst32), uint64_t(s.epi.odt),
+                       uint64_t(s.epi.idt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
+                       uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric)}) {
+        combine(h, v);
+    }
+    for (const auto& c : workers) {
+        combine(h, (uint64_t(c.x) << 32) | c.y);
+    }
+    for (const auto& c : attrs.owners) {
+        combine(h, ((uint64_t(c.x) << 32) | c.y) ^ 0x5A5AULL);
+    }
+    for (const auto& p : pipes) {  // what the program bakes in from a pipe (the adapter rebinds the pipe itself)
+        combine(h, uint64_t(p->sender_core_type()));
+        combine(h, (uint64_t(p->sender_core().x) << 32) | p->sender_core().y);
+        combine(h, std::hash<std::string>{}(p->receiver_cores().str()));
+        combine(h, p->config_address());
+        combine(h, p->buffer_address());
+        combine(h, p->initial_entry_size());
+        combine(h, p->ring_size());
+        combine(h, p->num_credit_lanes());
+    }
+    if (s.epi.act.has_value()) {
+        combine(h, std::hash<std::string>{}(s.epi.act->op));
+        combine(h, s.epi.act->p0);
+        combine(h, s.epi.act->p1);
+        combine(h, s.epi.act->p2);
+    }
+    combine(h, std::hash<std::string>{}(kernel_dir));
+    if (const std::string dk = debug::key(); !dk.empty()) {  // the race hooks change the built program
+        combine(h, std::hash<std::string>{}(dk));
+    }
+    combine(h, ttsl::hash::hash_objects_with_default_seed(a.logical_shape(), a.dtype(), a.memory_config(),
+                                                         out.memory_config(), out.dtype()));
+    attrs.hash = h;
+    return ttnn::device_operation::launch<PipeDeviceOperation>(attrs, PipeInputs{a, out});
+}
+
+}  // namespace ttnn::experimental::prim::automatmul::pipe
