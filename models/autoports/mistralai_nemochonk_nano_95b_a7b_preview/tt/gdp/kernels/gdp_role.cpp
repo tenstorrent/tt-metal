@@ -25,6 +25,9 @@
 #include "gdp_landing.h"
 #endif
 
+#ifndef GDP_WAVES
+#define GDP_WAVES 1  // 2: two landing waves (role.py two_wave, opt-in NEMO_GDP_WAVES=2 in the block builder)
+#endif
 constexpr uint32_t R = get_named_compile_time_arg_val("gdp_R");
 constexpr uint32_t NI = get_named_compile_time_arg_val("gdp_items");
 
@@ -101,6 +104,7 @@ void kernel_main() {
     cb_push_back(cb_sc, NI * state_tiles);
     tr.mark(0x602);
 
+#if GDP_WAVES == 2
     // the projection, wave 1 (q, k, gates): the gates first (the compute's gate stage runs while x is built), then
     // the q / k rows of x (the v rows of this tile are don't-care: the compute selects q / k from its conv)
     noc_semaphore_wait_min(ncf::sem_ptr(land_sem), land_count);
@@ -145,6 +149,36 @@ void kernel_main() {
     for (uint32_t k = 0; k < NI; ++k) {
         tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE, ROWS_W1, ITEM_ROWS);
     }
+#else  // one wave (the verified path; land_sem2 / land_count2 unused)
+    (void)land_sem2;
+    (void)land_count2;
+    // the projection
+    noc_semaphore_wait_min(ncf::sem_ptr(land_sem), land_count);
+    tr.mark(0x603);
+    // gates and z first: the compute runs its gate stage and silu(z) while the item tiles are built
+    cb_reserve_back(cb_z, NI * 2);
+    cb_reserve_back(cb_gt, NI * 3);
+    const uint32_t z_l1 = get_write_ptr(cb_z), gt_l1 = get_write_ptr(cb_gt);
+    for (uint32_t k = 0; k < NI; ++k) {
+        build_item_zg(land, R, users[k] % R, h, z_l1 + k * 2 * BF16_TILE, gt_l1 + k * 3 * BF16_TILE);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_gt, NI * 3);
+    cb_push_back(cb_z, NI * 2);
+    cb_reserve_back(cb_x, NI);
+    const uint32_t x_l1 = get_write_ptr(cb_x);
+    for (uint32_t k = 0; k < NI; ++k) {
+        build_item_x(land, R, users[k] % R, x_l1 + k * BF16_TILE);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_x, NI);
+    tr.mark(0x604);
+
+    // conv history <- [x_{t-2}, x_{t-1}, x_t]
+    for (uint32_t k = 0; k < NI; ++k) {
+        tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE);
+    }
+#endif
     noc_async_read_barrier();
     for (uint32_t k = 0; k < NI; ++k) {
         write_conv_history(conv, slot_tab[users[k]], h, stage0 + k * 4 * STAGE_ROW);
@@ -224,12 +258,18 @@ void kernel_main() {
     tr.mark(0x620);
     // every item's p first; the state updates (off the p path) after them. Two waves: every item's wave-1 part (q, k,
     // gates) before any wave-2 part (v, z)
+#if GDP_WAVES == 2
     for (uint32_t it = 0; it < NI; ++it) {
         gdp::item_wave1(tr, it);
     }
     for (uint32_t it = 0; it < NI; ++it) {
         gdp::item_wave2(tr, it);
     }
+#else
+    for (uint32_t it = 0; it < NI; ++it) {
+        gdp::item_front(tr, it, it);
+    }
+#endif
     for (uint32_t it = 0; it < NI; ++it) {
         gdp::state_update();
         tr.mark(0x644 + 8 * it);

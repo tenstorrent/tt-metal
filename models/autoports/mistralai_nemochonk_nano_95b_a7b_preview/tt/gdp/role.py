@@ -179,8 +179,9 @@ class GdpRole:
 
     # CBS entries (first id) whose pages scale with the items per core (12 rk, 13 n, 18 gb, 25 U4: kept until the deferred
     # state updates)
-    # 19 R, 24 M: kept from an item's wave-1 part until its wave-2 part (every item's wave 1 runs first)
-    PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 12: 2, 13: 1, 18: 4, 19: 2, 24: 2, 25: 2}
+    PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 12: 2, 13: 1, 18: 4, 25: 2}
+    # two waves: also 19 R, 24 M (kept from an item's wave-1 part until its wave-2 part; every item's wave 1 first)
+    PER_ITEM_2W = {**PER_ITEM, 19: 2, 24: 2}
 
     def __init__(self, prog, consts: "gd.GdpDecode", slot_tab, *, batch: int, origin=(0, 0), users_per_core=1,
                  placement: dict | None = None,
@@ -230,7 +231,7 @@ class GdpRole:
         # CBs (ids gdp_cbs.h + cb_base), item-scaled pages for the reader-filled inputs and the state
         resident_cb = {8: self.res.ccb_at, 9: self.res.ccf_at}  # gdp_cbs.h cb_cb, cb_cf: (tensor, offset)
         for ids, dt, pages in gd.CBS:
-            pages = pages * (self.upc if ids[0] in self.PER_ITEM else 1)
+            pages = pages * (self.upc if ids[0] in (self.PER_ITEM_2W if self.two_wave else self.PER_ITEM) else 1)
             cname = f"{name}.cb{ids[0]}"
             if ids[0] in resident_cb:
                 t, off = resident_cb[ids[0]]
@@ -269,7 +270,8 @@ class GdpRole:
             name, KERNEL, {"gdp_R": self.R, "gdp_items": self.upc}, [Variant(self.cores)],
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False,
             unpack_fp32_cbs=tuple(i + cb_base for i in gd.COPY_FP32_CBS),
-            defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK))],
+            defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK)),
+                     ("GDP_WAVES", "2" if self.two_wave else "1")],
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
         prog.add_role(self.role)
