@@ -75,6 +75,7 @@ void kernel_main() {
             // consume one ready (atomic: the peer's next program may already be adding the next one)
             noc_semaphore_inc(get_noc_addr(ready_addr), (uint32_t)-1);
             noc_async_atomic_barrier();
+            STAMP(13);
         }
         const uint32_t src = x_base;  // staging reused by round 2 (workers wait for sem_sf)
         const uint32_t dst = a_base + r * AR_BYTES;

@@ -79,6 +79,7 @@ def show_prof(p, dt):
         10: "peer ready",
         11: "fab sent1",
         12: "fab gather2",
+        13: "ready consumed",
         14: "fab sent2",
     }
     print("    F: " + "  ".join(f"{n} {(int(pf[i]) - int(t0)) / 1350.0:.1f}" for i, n in fn.items()))
