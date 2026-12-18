@@ -313,6 +313,16 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             noc.write_zeros_l1_barrier();
         }
 #endif
+#ifdef INK_MOE_FORWARD
+        // Every peer must reserve its entire receive buffer before
+        // the first sender writes into any row of the new wave.
+#ifdef INK_MOE_PUSH
+        if (rows != 1)
+#endif
+        {
+            barrier(scheduled + 72 * (2 * wave + 1), 3 + 2 * wave);
+        }
+#endif
 #ifdef INK_MOE_TRIM
         const uint32_t live = wave + 1 == waves ? schedule[129] : 8;
         const bool active = worker < 9 * live;
@@ -498,11 +508,15 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
         }
         barrier(scheduled + 72 * (2 * wave + 2), 4 + 2 * wave);
 #elif defined(INK_MOE_ROWCAST) || defined(INK_MOE_ROWSEND)
+        constexpr uint32_t row_bytes = 9 * 2048;
+#ifdef INK_MOE_FORWARD
+        const uint32_t slot = gathered.get_write_ptr() + (worker / 9) * row_bytes;
+#else
         // Attention retired all 24 CB3 tiles before MoE. Two nine-tile
         // rows allow senders to advance a wave while peers pull the
         // preceding row. The next barrier retires every such pull.
-        constexpr uint32_t row_bytes = 9 * 2048;
         const uint32_t slot = DataflowBuffer(3).get_write_ptr() + (wave % 2) * row_bytes;
+#endif
         const uint32_t xc = x0 + column(worker);
         const uint32_t yc = y0 + worker / 9;
         if (active) {
@@ -539,7 +553,42 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             send(x0 + 9, x0 + 10);
 #endif
             noc.async_write_barrier();
+#ifdef INK_MOE_FORWARD
+            // No score messages remain after the schedule. All rows are
+            // live until the last wave. A row can therefore count nine
+            // additional stripes per completed wave, including its own.
+            for (uint32_t j = 0; j < 9; ++j) {
+                stripe_count.up(noc, x0 + column(worker + j), yc, 1);
+            }
+            stripe_count.wait_min((worker < rows ? 4 : 0) + 9 * (wave + 1));
+#endif
         }
+#ifdef INK_MOE_FORWARD
+        mark(7 + wave * 3);
+        if (active) {
+#ifdef INK_MOE_COLUMNSEND
+            for (uint32_t j = 1; j < 8; ++j) {
+                const uint32_t y = y0 + (worker / 9 + j) % 8;
+                noc.async_write(
+                    UnicastEndpoint{},
+                    UnicastEndpoint{},
+                    row_bytes,
+                    {.addr = slot},
+                    {.noc_x = xc, .noc_y = y, .addr = slot});
+            }
+#else
+            noc.async_write_multicast(
+                UnicastEndpoint{},
+                MulticastEndpoint{},
+                row_bytes,
+                7,
+                {.addr = slot},
+                {.noc_x_start = xc, .noc_y_start = sy, .noc_x_end = xc, .noc_y_end = ey, .addr = slot});
+#endif
+            noc.async_write_barrier();
+        }
+        barrier(scheduled + 72 * (2 * wave + 2), 4 + 2 * wave);
+#else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
         for (uint32_t j = 0; j < live; ++j) {
@@ -552,6 +601,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
                 {.offset_bytes = peer * row_bytes});
         }
         noc.async_read_barrier();
+#endif
 #else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
@@ -601,7 +651,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     } else
 #endif
     {
-#ifdef INK_MOE_RELAY
+#if defined(INK_MOE_RELAY) || defined(INK_MOE_FORWARD)
         barrier(scheduled + 72 * (2 * waves + 1), 3 + 2 * waves);
 #else
         barrier(scheduled + 72 * (waves + 1), 3 + waves);

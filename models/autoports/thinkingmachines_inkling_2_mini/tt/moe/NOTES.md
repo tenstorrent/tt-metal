@@ -71,6 +71,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:00 | Split gate and up reads between networks | 0.16 | 0.04 | Native builds passed for one and two rows. Simulated 1452 FIFO interleavings. |
 | 22:05 | Parallel top-eight for paired prefill | 0.13 | 0.04 | Compiled N and EHNY and verified unchanged TMXACD native instructions. Host check compared 8192 buffers to the original selection. |
 | 22:07 | Interleaved gate and up columns | 0.1 | 0.04 | Both O and OW native builds passed. Verified 54288 gate/up sequences and unchanged TMXACD instructions. |
+| 22:09 | Forward complete activation rows directly into CB47 | 0.14 | 0.04 | Native multicast and unicast builds passed. Simulated 1337 waves at 1–32 active positions. |
 
 ### Device results on 8f3296e606b
 
@@ -418,3 +419,11 @@ The expected reduction for 16 fewer serialized rows at 4–5 µs per scan is 64�
 O writes each eight-tile gate burst and matching up burst to alternating pages of CB1. A two-column row MOP then consumes both sets of weights with one traversal of the input. At 98 iterations this avoids rereading 13.78 MiB per core without changing the DRAM or arithmetic floor. The matrix engine still receives 144 tile products per block and each output has the same K order. At 32 bytes per cycle the avoided input reads represent about 335 µs of L1 service.
 
 W under O also releases the last-use weight stripe in 16-tile groups. This allows the next read to begin roughly 6 µs earlier than releasing all 144 pages at once, or up to 72 µs across twelve changes of expert. Host checks simulated producer stalls, isolated and repeated experts and lengths through 116 blocks. The target is a 0.1–0.2 ms improvement at 2048 tokens.
+
+### Row-local forwarding on B16
+
+In the 2c8aaec2bc B16 timing capture, the 199 full waves took 97.82 µs on average from the latest previous gather to the latest current gather. Median final SiTU output times by row were 49.01, 48.94, 48.72, 60.00, 57.50, 51.81, 42.82 and 39.95 µs. The barrier released all rows at 62.46 µs on average and the activation exchange took another 35.36 µs.
+
+Under FORWARD, each worker first reserves all 72 pages of CB47. A barrier confirms all receivers are free before the new wave. Row senders write the nine local stripes in place using ROWCAST or ROWSEND. Semaphore 5 counts the nine acknowledged writes, accounting for preceding score messages. Each row then forwards 18 KiB per column directly into the other seven workers' output slots. COLUMNSEND uses seven unicasts in place of a multicast. The next global barrier confirms every row arrived. A trimmed last wave transmits only live rows. No CB3 staging is needed.
+
+At 32 bytes per cycle and 1350 MHz, one 18 KiB message takes at least 0.43 µs and seven take 2.99 µs, excluding setup and contention. This aims to overlap most of the first six rows' transfer with the last two W13 projections and save 20–25 µs per full wave before considering the other exchange variants. The host simulation randomized row and column deliveries, checked every live destination and confirmed the original native instructions with the options disabled.

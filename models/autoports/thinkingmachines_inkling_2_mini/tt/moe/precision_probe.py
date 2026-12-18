@@ -184,6 +184,11 @@ def main():
         exchanges = {"RELAY", "ROWCAST", "ROWSEND"}
         if len(flags & exchanges) > 1:
             ap.error("Select only one of RELAY, ROWCAST and ROWSEND")
+        if "FORWARD" in flags and not flags.intersection({"ROWCAST", "ROWSEND"}):
+            ap.error("FORWARD requires either ROWCAST or ROWSEND")
+        if "COLUMNSEND" in flags and "FORWARD" not in flags:
+            ap.error("COLUMNSEND requires FORWARD")
+        exchanges.update({"FORWARD", "COLUMNSEND"})
         readers = {"TANDEM", "TWIN"}
         if len(flags & readers) > 1:
             ap.error("Select only one of TANDEM and TWIN")
