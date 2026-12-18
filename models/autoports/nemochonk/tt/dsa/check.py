@@ -70,6 +70,42 @@ def extend(source, rows):
     return x
 
 
+def cache_rows(packed):
+    """Expose per-slot bytes for masked write checks, without rounding any cache bits."""
+    raw = packed.contiguous().view(torch.uint8).reshape(-1, 1088)
+    return torch.cat((raw[:, :64].reshape(-1, 32), raw[:, 64:].reshape(-1, 512)), dim=1)
+
+
+def unpack_rows(rows):
+    exponent = rows[:, :32].int().repeat_interleave(16, dim=1)
+    data = rows[:, 32:]
+    magnitude = torch.ldexp((data & 127).float(), exponent - 133)
+    return torch.where((data & 128) != 0, -magnitude, magnitude)
+
+
+def seed_cache(model, cache, ckpt, folder, rt):
+    """Seed all DSA layers with real short projections followed by noisy rows."""
+    torch.manual_seed(9123)
+    for i, kind in enumerate(model.pattern):
+        if kind != "*":
+            continue
+        kv, ik, _ = cache[i]
+        gold = torch.load(folder / f"layer_{i:02d}.pt", weights_only=True, map_location="cpu", mmap=True)
+        _, data, _, keys, _ = projections(gold["attention_input"], lambda k: ckpt(f"layers.{i}.attention." + k))
+        slots = ik.shape[0]
+        compressed = kv.shape[-1] == 272
+        assert kv.shape[0] * (2 if compressed else 1) == slots
+        host = extend(data, slots)[:slots].bfloat16()
+        rt.put(kv, pack_cache(host) if compressed else host)
+        del host
+        rt.put(ik, extend(keys, slots)[:slots].bfloat16())
+        if compressed:
+            rt.sync()
+            print(f"seeded compressed DSA layer {i} ({slots} rows)", flush=True)
+    rt.sync()
+    print("seeded KV with short reference projections and noisy continuation")
+
+
 def run(
     mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode=None, groups=1
 ):

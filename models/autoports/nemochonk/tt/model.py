@@ -14,6 +14,7 @@ from .batch.dense import bind_dense
 from .batch.mixer import bind_mixer
 from .batch.wide import Boundary
 from .dense import BF16, Dense, Exchange, flat
+from .dsa import cache as dsa_cache
 from .mixer import GDP, Mixer
 from .moe import MoE, MoeExchange
 from .moe.multi import bind_moe
@@ -99,9 +100,13 @@ class Model:
             )
 
         cache = {}
+        slots = pages * block_size
+        compressed = slots > dsa_cache.BF16_SLOTS
+        print(f"DSA cache slots={slots} KV={'BFP8_B' if compressed else 'BF16'} index=BF16")
         for i, kind in enumerate(self.pattern):
             if kind == "*":
-                cache[i] = (allocate(512), allocate(128), block_size)
+                kv = dsa_cache.allocate(self.mesh, pages, block_size) if compressed else allocate(512)
+                cache[i] = (kv, allocate(128), block_size)
             elif kind == "M":
                 stage = self.layers[i].stage
                 if self.capacity != 1:

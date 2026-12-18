@@ -14,12 +14,13 @@ from ...gdp.connection import Exchange
 from ...gdp.mixer import ProjectionPair
 from ...mixer import Mixer
 from ...runtime import Runtime
-from ..check import compare, extend, projections
+from ..cache import allocate as compressed_cache
+from ..check import cache_rows, compare, extend, pack_cache, projections, unpack_rows
 from .check_pair import ranks
 from .stage import allocate
 
 
-def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing):
+def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compressed):
     assert 32 <= capacity <= 256 and table_width >= 16
     rt = Runtime(mesh, sampler=False)
     exchange = Exchange(mesh).reserve(capacity)
@@ -40,7 +41,8 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing):
     pages = 1 + torch.randperm(2 * blocks).reshape(2, blocks)
     slots = (pages[:, :, None] * 32 + torch.arange(32)).flatten(1)
     arena = (2 * blocks + 1) * 32
-    cache = (allocate(mesh, arena, 512), allocate(mesh, arena, 128), 32)
+    kv_buf = compressed_cache(mesh, arena // 32, 32) if compressed else allocate(mesh, arena, 512)
+    cache = (kv_buf, allocate(mesh, arena, 128), 32)
     _, kv, _, ik, _ = projections(gold["attention_input"], lambda key: w("attention." + key))
     prior = [extend(x, prefix)[:prefix].bfloat16().float() for x in (kv, ik)]
     if prefix:
@@ -53,10 +55,15 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing):
         gold = dict(gold, attention_output=update, post_attention=write(gold["input"], update, w, "attention"))
     seeded = []
     for tensor, rows in zip(cache[:2], prior):
-        values = torch.full(tuple(tensor.shape), 0.125)
+        values = torch.full((arena, rows.shape[1]), 0.125)
         values[slots[:, :prefix]] = rows
-        rt.put(tensor, values)
-        seeded.append(values)
+        if tensor.shape[-1] == 272:
+            packed = pack_cache(values)
+            rt.put(tensor, packed)
+            seeded.append(cache_rows(packed))
+        else:
+            rt.put(tensor, values)
+            seeded.append(values)
     rt.put(residual, torch.zeros(3 * capacity, 3072))
     ops = {}
     for n in sorted({32, capacity}):
@@ -66,7 +73,14 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing):
     rt.sync()
 
     def copies():
-        return [torch.stack(ranks(t, arena, t.shape[-1])) for t in cache[:2]]
+        rows = []
+        for tensor in cache[:2]:
+            if tensor.shape[-1] == 272:
+                copies = [cache_rows(ttnn.to_torch(t)) for t in ttnn.get_device_tensors(tensor)]
+            else:
+                copies = ranks(tensor, arena, tensor.shape[-1])
+            rows.append(torch.stack(copies))
+        return rows
 
     before = copies()
     assert all(torch.equal(actual, expected[None].expand_as(actual)) for actual, expected in zip(before, seeded))
@@ -105,7 +119,10 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing):
                 assert torch.equal(old[:, untouched], new[:, untouched]), "cache write outside valid range"
                 assert torch.equal(new, new[:1].expand_as(new))
                 if count:
-                    assert compare(name, new[0, written], expected[live])
+                    got = new[0, written]
+                    if got.dtype == torch.uint8:
+                        got = unpack_rows(got)
+                    assert compare(name, got, expected[live])
             before = after
             if count:
                 for name, tensor, total, key in (
@@ -128,6 +145,7 @@ def main():
     p.add_argument("--table-width", type=int, default=1024)
     p.add_argument("--prefix", type=int, default=0)
     p.add_argument("--share", type=int, nargs=2, metavar=("QUERIES", "SHARDS"))
+    p.add_argument("--compressed", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(71)
@@ -137,7 +155,7 @@ def main():
     try:
         for idx in a.layers:
             gold = torch.load(a.goldens / f"layer_{idx:02d}.pt", weights_only=True, mmap=True)
-            check(mesh, ckpt, gold, idx, a.capacity, a.table_width, a.prefix, a.share)
+            check(mesh, ckpt, gold, idx, a.capacity, a.table_width, a.prefix, a.share, a.compressed)
     finally:
         ttnn.close_mesh_device(mesh)
 

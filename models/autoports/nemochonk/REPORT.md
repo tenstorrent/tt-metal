@@ -1,4 +1,4 @@
-Current item: MoE critical path profiling and HTTP concurrency | Started 2026-12-18T03:04:28Z | Next: GPQA-10 and API suite | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: GPQA-10 and measured stage bounds | Started 2026-12-18T03:08:13Z | Next: API suite and MoE pipeline | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -152,3 +152,9 @@ Plan 0.25 h for optional on-chip timestamps across shortcut routing, both expert
 | 16 | 1.4836 | 51.770 | 19.32 | 256.02 | 254.09 | 0/381 |
 
 B1 FUNCTIONAL. vLLM plugin d398268 enables asynchronous scheduling on min_p with the opt-in full vocabulary sampler. The original filter blocked overlap even though sampling stayed on device. Expect to recover up to 2.5 ms/step. 158 plugin host tests passed. Code active in 7c82de9349 eight-user job, plugin commit completed during server startup before EngineCore import. Retest after the plugin commit for speed and determinism.
+
+7c82de9349 HTTP, 0.0395 h including JIT. Greedy, resumed, staggered and concurrent, host top-k and device min-p passed. 137 decode calls, 22 host, 98 resident, 6 page-only. 64 safe overlaps logged. Unrelated prefix unit check failed because its fixture handed a tensor to a list concatenation. Supply the four rank views.
+
+## GPQA-10 and stage bounds
+
+Estimated 0.55 h for GPQA-10. Run eight simultaneous requests without prefix caching. Allow 65,536 generated tokens plus prompt under a 73,728 maximum with a shared 530,432-token arena. Record any eviction. Use the published sampling settings with Max reasoning. Neither GPQA Diamond nor SWE-bench Verified scores were found in the pinned model card, release or upstream docs. See [sources and recipe differences](eval/notes.md). These short runs test the serving path, especially long generations and potential corruption. Estimate 0.4 h to extend per-stage measurements to B16 with actual device routes while it runs.

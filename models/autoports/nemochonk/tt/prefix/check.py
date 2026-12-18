@@ -17,7 +17,10 @@ def run(mesh):
     for i in range(32):
         h = torch.randn(4, 2, 6, 2112, dtype=torch.bfloat16)
         s = torch.randn(4, 2, 48, 1024, dtype=torch.float32)
-        cache[i] = (dram(mesh, h.flatten(1, 2), ttnn.bfloat16), dram(mesh, s.flatten(1, 2), ttnn.float32))
+        cache[i] = (
+            dram(mesh, h.flatten(1, 2).unbind(0), ttnn.bfloat16),
+            dram(mesh, s.flatten(1, 2).unbind(0), ttnn.float32),
+        )
         expected[i] = (h, s)
     store = StateStore(mesh, 32)
     copy = store.copy

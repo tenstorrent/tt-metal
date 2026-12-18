@@ -3,6 +3,10 @@
 
 import ttnn
 
+# Eight layers use 5.625 GiB at this boundary. Includes space for a
+# 16-user 32K arena with page guards while keeping full-precision cache rows.
+BF16_SLOTS = 576 * 1024
+
 
 def allocate(mesh, pages, block_size):
     """Each pair of slots occupies one raw 1088-byte packer tile."""
