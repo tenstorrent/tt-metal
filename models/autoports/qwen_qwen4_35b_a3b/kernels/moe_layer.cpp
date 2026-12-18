@@ -68,7 +68,7 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
                    SEM_XF = NCT("sem_xf"), SEM_GO = NCT("sem_go"), SEM_XG = NCT("sem_xg"), SEM_WR = NCT("sem_wr"),
                    SEM_G = NCT("sem_g"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
                    SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
-                   SEM_RQ = NCT("sem_rq"), SEM_TK = NCT("sem_tk");
+                   SEM_CHAIN = NCT("sem_chain"), SEM_RQ = NCT("sem_rq"), SEM_TK = NCT("sem_tk");
 constexpr uint32_t KB = NCT("gu_kb");
 constexpr uint32_t GU_NBLK = NCT("gu_nblk");
 constexpr uint32_t GU_DEPTH = NCT("gu_depth");
@@ -743,9 +743,28 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_rt));
         const uint32_t n = moe::n_items(rt[0], r, R);
         const uint32_t a_sgu = CA(A_SGU), a_sd = CA(A_SD), a_egu = CA(A_EGU), a_ed = CA(A_ED);
+        // gu_chain: the items of one bank are issued in item order i = r + t*R, one core at a time (a token to the
+        // next core of the bank once this core's item is issued): fewer interleaved streams per DRAM bank
+        const uint32_t U1 = rt[0] + 1;  // items 0..U
+        uint32_t waits = 0;
         for (uint32_t t = (r == 0 ? 1 : 0); t < n; t++) {
-            const moe::Item it = moe::item_of(r + t * R, rt, a_sgu, a_sd, a_egu, a_ed);
+            const uint32_t i = r + t * R;
+            const moe::Item it = moe::item_of(i, rt, a_sgu, a_sd, a_egu, a_ed);
+            if constexpr (NCT("gu_chain")) {
+                if (i >= 2) {
+                    waits++;
+                    wait_sem(get_semaphore(SEM_CHAIN), waits);
+                }
+            }
             stream_gu(it.gu_base, it.gu_off);
+            if constexpr (NCT("gu_chain")) {
+                if (i + 1 < U1) {
+                    noc_semaphore_inc(
+                        get_noc_addr(
+                            get_arg_val<uint32_t>(NPA), get_arg_val<uint32_t>(NPA + 1), get_semaphore(SEM_CHAIN)),
+                        1);
+                }
+            }
         }
         moe::rp_flush(gp);
         stamp<cb_ts>(25);
