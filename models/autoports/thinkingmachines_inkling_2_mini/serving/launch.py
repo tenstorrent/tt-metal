@@ -1,0 +1,136 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""Launch the pinned vLLM/TT stack against the local Inkling 2 Mini checkpoint."""
+
+import argparse
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+MODEL = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("TT_METAL_HOME", MODEL.parents[2]))
+LOCAL = Path(os.environ.get("INKLING_LOCAL", MODEL / ".local"))
+SNAPSHOT = "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
+CHECKPOINT = ROOT.parent / "hf/hub/models--thinkingmachines--Inkling-2-Mini/snapshots" / SNAPSHOT
+NAME = "thinkingmachines/Inkling-2-Mini"
+ARCH = "Inkling2ForCausalLM"
+TARGET = "models.autoports.thinkingmachines_inkling_2_mini.tt.generator_vllm:" + ARCH
+
+
+def metadata(checkpoint, dest, standin):
+    """Adapt scheduling metadata only. The generator reads the original checkpoint."""
+    source = json.loads((checkpoint / "config.json").read_text())
+    if source["model_type"] != "inkling2_loop":
+        raise ValueError("Expected an Inkling 2 loop checkpoint")
+    text = source["text_config"]
+    loop = text["loop_config"]
+    # vLLM 0.32 knows the original Inkling text config. Its vocab_size
+    # is normalized to unpadded_vocab_size. Describe all logical cache layers.
+    config = dict(
+        text,
+        model_type="inkling_model",
+        architectures=[ARCH],
+        num_hidden_layers=text["num_hidden_layers"]
+        + (loop["core_end"] - loop["core_start"]) * (loop["num_passes"] - 1),
+        max_position_embeddings=text["model_max_length"],
+        eos_token_id=source["eos_token_id"],
+        inkling_checkpoint=str(checkpoint),
+        inkling_standin=standin,
+    )
+    dest.mkdir(exist_ok=True, parents=True)
+    (dest / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+    for filename in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "chat_template.jinja",
+        "generation_config.json",
+    ):
+        path = dest / filename
+        if path.is_symlink() and path.resolve() == (checkpoint / filename).resolve():
+            continue
+        path.symlink_to(checkpoint / filename)
+    return dest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
+    parser.add_argument("--port", type=int, default=8912)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--pool", type=int, help="Total KV tokens before plugin output reservations")
+    parser.add_argument("--chunk", type=int, default=2048)
+    parser.add_argument("--standin", action="store_true", help="Serve random weights under a distinct model name")
+    parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--trace-bytes", type=int, default=256 * 1024**2)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    if not 1 <= args.batch <= 16 or not 1 <= args.context <= 1048576:
+        parser.error("Batch must be in [1,16] and context in [1,1048576]")
+    checkpoint = args.checkpoint.resolve()
+    suffix = "-standin" if args.standin else ""
+    dest = LOCAL / ("vllm" + suffix) / checkpoint.name
+    metadata(checkpoint, dest, args.standin)
+    os.environ.update(
+        MESH_DEVICE="P300x2",
+        TT_METAL_TRACE_ALLOC_TRACKING="1",
+        TT_MODEL_CLASS_OVERRIDES=f"TT{ARCH}={TARGET}",
+        INKLING_KV_TOKENS=str(args.pool if args.pool is not None else args.context),
+        HF_HUB_OFFLINE="1",
+        HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
+        VLLM_PLUGINS="tt,tt_model_registry",
+        VLLM_SERVER_DEV_MODE="1",
+        VLLM_NO_USAGE_STATS="1",
+        OMP_NUM_THREADS=os.environ.get("INKLING_HOST_THREADS", "4"),
+    )
+    tt = dict(
+        trace_mode="none" if args.eager or args.standin else "decode_only",
+        trace_region_size=args.trace_bytes,
+        fabric_config="FABRIC_1D_RING",
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        str(dest),
+        "--served-model-name",
+        NAME + suffix,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(args.port),
+        "--max-model-len",
+        str(args.context),
+        "--max-num-seqs",
+        str(args.batch),
+        "--max-num-batched-tokens",
+        str(args.chunk),
+        "--block-size",
+        "128",
+        "--dtype",
+        "bfloat16",
+        "--no-async-scheduling",
+        "--enable-chunked-prefill",
+        "--enable-prefix-caching",
+        "--enable-prompt-tokens-details",
+        "--chat-template-content-format",
+        "string",
+        "--reasoning-parser",
+        "inkling",
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        "inkling",
+        "--additional-config",
+        json.dumps({"tt": tt}),
+    ]
+    print(shlex.join(cmd), flush=True)
+    if not args.dry_run:
+        os.execv(sys.executable, cmd)
+
+
+if __name__ == "__main__":
+    main()
