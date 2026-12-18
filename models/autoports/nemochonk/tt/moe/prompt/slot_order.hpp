@@ -19,7 +19,7 @@ inline auto offsets(List list) {
 // chain. Each link is a higher index or 'groups'. Zero marks consumed
 // entries. A selection advances exactly one chain. A panel becomes ready
 // once the first unconsumed original record reaches its former watermark.
-template <uint32_t lookahead, uint32_t tail, typename List, typename Scratch>
+template <uint32_t lookahead, uint32_t tail, uint32_t balance, typename List, typename Scratch>
 inline void plan(uint32_t groups, List records, List order, List marks, uint32_t panels, Scratch next, Scratch head) {
     for (uint32_t j = 0; j < 512; ++j) {
         head[j] = groups;
@@ -35,7 +35,10 @@ inline void plan(uint32_t groups, List records, List order, List marks, uint32_t
     for (uint32_t i = 0; i < groups; ++i) {
         // Balance 5 gives 6,5,5 groups on lanes 0,1,2 in every period.
         const uint32_t r = i & 15, lane = r % 3;
-        const uint32_t slot = 2 * lane + (((r / 3) + (lane ? i >> 4 : 0)) & 1);
+        // With equal assignment, the next visit to the same lane and
+        // parity comes exactly six groups later on both weight planes.
+        static_assert(balance == 0 || balance == 5);
+        const uint32_t slot = balance ? 2 * lane + (((r / 3) + (lane ? i >> 4 : 0)) & 1) : i % 6;
         const uint32_t remaining = first < stop ? stop - first : 0;
         const uint32_t window = remaining < lookahead ? remaining : lookahead;
         const uint32_t prev = last[slot];

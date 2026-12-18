@@ -1,4 +1,4 @@
-Current item: Integrate validated standard DSA schedules for cold and cached prompts | Started 2026-12-18T17:06:16Z | Next: Verify long DSA on real 811K inputs | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Test reuse of both expert weight planes with even lane assignments | Started 2026-12-18T17:08:01Z | Next: Validate full-model exactness and qualify 811K attention | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1530,3 +1530,9 @@ Single-stream BFP8_B routed decode with tiles aligned to the original 32-input s
 Also extend direct segmented GDP to 4/8-user width (expected 25–35 ms/55–70 ms saving) with all-state comparisons, estimate 0.13 h. T2048 next-panel GDP study 0.13 h, bound from 5–10 µs W1 handoff per panel, expected 96–160 µs per T4096 layer. CPU simulation 240 schedules/1021440 reads and 563472 segmented states.
 
 17:06 UTC. 1797613424 four slots exact across eight real windows. Last index worker mean 22.26 vs 22.45 µs/token (critical scan 20.57 vs 20.80). 1797613387 with suffix splits but without implicit-first measured 7.513/8.865/11.617/16.583 µs/token. Enable the latter along with the cold prompt changes for standard BF16, leave the 1M selector separate. Project 150 ms on cold T32768 from 1797611215, 1–3 µs per DSA token on cached T2048. Budget 0.07 h for integration and exact split-model validation including VC and partition choices.
+
+17:08 UTC. 1797613498 49205b5464 split experts with B1 physical 1048608 BF16 slots fit with 544262144 bytes free per chip after capture (largest 66593152 bytes per bank). Short, after 128, 32768 and agent KL mean 0.001816/0.001103/0.002937/0.001770, p95 0.005437/0.004095/0.006580/0.007231, agreement 98.76/98.87/98.55/99.02%. This checks 32K in the million-token layout. The full-context fp32 reference is still running.
+
+Estimate 0.08 h to reuse both physical weight planes on T4096 prefill. CPU simulation on all 28 layers, even assignment, 1534.96 groups. Repeated slots 1.32/365.93/408.68 at lookahead 0/128/256 with protected tail 1.5× lookahead. Each saved read is 2 × 8 × 96 × 896 bytes or 2.688 µs of chip bandwidth, up to 1.095 ms for 256. At the single-plane exposure ratio (175 µs / 1.33 ms) expect 144 µs per E layer, about 32 ms at 32768. Both CBs have two slots with equivalent wraparound. Retain all synchronization including the barrier, skip both planes only on a match.
+
+17:08 UTC. CPU slot and deadline checks 28416/28416, preparation 0.016 h. Verify both normal and 64-row panel releases with bitwise layer comparisons.

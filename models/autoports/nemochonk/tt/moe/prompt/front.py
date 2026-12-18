@@ -651,11 +651,20 @@ class Prompt:
                     ) and k.compile_time_args[0] == 32:
                         k.defines = [*k.defines, ("NEMO_ROW_GATHER", str(self.row_gather))]
             if self.slot_reuse:
-                assert self.rows == 4096 and not (l.dual or self.feed or Pipeline.column_reads or Pipeline.pairs)
-                assert Pipeline.balance in (None, 5) and self.slot_reuse in (128, 256)
+                assert self.rows == 4096 and not (self.feed or Pipeline.column_reads or Pipeline.pairs)
+                assert self.slot_reuse in (128, 256)
+                if l.dual:
+                    assert Pipeline.balance == 0 and Pipeline.fast_dual and Pipeline.phases == 2
+                else:
+                    assert Pipeline.balance in (None, 5)
+                slot_balance = 0 if l.dual else 5
                 for k in ks:
                     if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp"}:
-                        k.defines = [*k.defines, ("NEMO_SLOT_REUSE", str(self.slot_reuse))]
+                        k.defines = [
+                            *k.defines,
+                            ("NEMO_SLOT_REUSE", str(self.slot_reuse)),
+                            ("NEMO_SLOT_BALANCE", str(slot_balance)),
+                        ]
             if self.subpanels:
                 assert self.links * self.pull_rows <= 64 and 64 % (self.links * self.pull_rows) == 0
                 for k in ks:

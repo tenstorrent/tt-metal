@@ -156,7 +156,7 @@ void kernel_main() {
         return;
     }
 #ifdef NEMO_SLOT_REUSE
-    static_assert(MOE_BALANCE == 5 && capacity == slot_order::capacity);
+    static_assert(MOE_BALANCE == NEMO_SLOT_BALANCE && capacity == slot_order::capacity);
     constexpr uint32_t map_bytes = 2 * capacity;
 #else
     constexpr uint32_t map_bytes = 0;

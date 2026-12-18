@@ -123,7 +123,7 @@ void kernel_main() {
     }
 #ifdef NEMO_SLOT_REUSE
     static_assert(rows == 4096 && stride == slot_order::stride);
-    slot_order::plan<NEMO_SLOT_REUSE, NEMO_SLOT_REUSE * 3 / 2>(
+    slot_order::plan<NEMO_SLOT_REUSE, NEMO_SLOT_REUSE * 3 / 2, NEMO_SLOT_BALANCE>(
         groups,
         records,
         slot_order::offsets<sum_panels::extra>(records),

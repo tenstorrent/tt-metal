@@ -71,12 +71,24 @@ void kernel_main() {
 #ifdef NEMO_DUAL_EXPERT
     constexpr uint32_t chunk = 2 * MOE_PACKET_TILES;
     static_assert(96 % chunk == 0 && chunk * 576 <= 16384);
+#ifdef NEMO_SLOT_REUSE
+    static_assert(MOE_BALANCE == 0 && NEMO_SLOT_BALANCE == 0 && banks == 1 && stride == slot_order::stride);
+    const auto order = slot_order::offsets<sum_panels::extra>(records);
+    uint32_t last[2] = {512, 512};
+#endif
     static_assert(!MOE_READ_MODE && !MOE_COLUMN_READS && !MOE_PAIRS && MOE_GROUP == 32);
     events::Stalls waits;
     waits.start();
     for (uint32_t i = 0; i < groups; ++i) {
         const uint32_t g = assignment::index(first, i);
+#ifdef NEMO_SLOT_REUSE
+        const uint32_t id = records[order[g]];
+        const bool fetch = last[i & 1] != id;
+        last[i & 1] = id;
+#else
         const uint32_t id = records[(g + 1) * stride];
+        constexpr bool fetch = true;
+#endif
         const uint64_t src =
             get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 896;
         // CB1 has 128 tiles per slot to alias the first 72 BF16 pages
@@ -84,11 +96,13 @@ void kernel_main() {
         cb_reserve_back(1, 128);
         cb_reserve_back(2, 96);
         waits.charge(0);
-        for (uint32_t t = 0; t < 96; t += chunk) {
-            noc_async_read_one_packet(src + t * 576, get_write_ptr(1) + t * 576, chunk * 576);
-        }
-        for (uint32_t t = 0; t < 96; t += chunk) {
-            noc_async_read_one_packet(src + 96 * 576 + t * 320, get_write_ptr(2) + t * 320, chunk * 320);
+        if (fetch) {
+            for (uint32_t t = 0; t < 96; t += chunk) {
+                noc_async_read_one_packet(src + t * 576, get_write_ptr(1) + t * 576, chunk * 576);
+            }
+            for (uint32_t t = 0; t < 96; t += chunk) {
+                noc_async_read_one_packet(src + 96 * 576 + t * 320, get_write_ptr(2) + t * 320, chunk * 320);
+            }
         }
         waits.charge(1);
 #if NEMO_ROW_GATHER == 4
