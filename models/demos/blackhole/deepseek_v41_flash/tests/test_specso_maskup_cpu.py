@@ -22,13 +22,12 @@ ROWS, COLS, U, N, WORDS = 4, 8, 2, 6, 4040
 
 
 class _MD:
+    """(the real MeshDevice has no num_hw_cqs in Python: the decoder probes the queue count with an event on CQ 1)"""
+
     shape = (ROWS, COLS)
 
     def __init__(self, cqs):
         self.cqs = cqs
-
-    def num_hw_cqs(self):
-        return self.cqs
 
 
 def _decoder(monkeypatch, log, cqs=2):
@@ -44,7 +43,17 @@ def _decoder(monkeypatch, log, cqs=2):
         log.append(("copy", dst, cq_id, h[1]))
 
     monkeypatch.setattr(tt, "copy_host_to_device_tensor", copy, raising=False)
-    monkeypatch.setattr(tt, "record_event", lambda md, cq: log.append(("event", cq)) or f"ev{cq}", raising=False)
+
+    def record_event(md, cq):
+        if cq >= md.cqs:
+            raise RuntimeError("no such command queue")
+        if "probed" not in d.__dict__:  # (the one-time queue probe is not part of the write's log)
+            d.probed = True
+            return "probe"
+        log.append(("event", cq))
+        return f"ev{cq}"
+
+    monkeypatch.setattr(tt, "record_event", record_event, raising=False)
     return d
 
 

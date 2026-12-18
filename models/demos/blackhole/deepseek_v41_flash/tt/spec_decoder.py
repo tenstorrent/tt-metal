@@ -479,9 +479,12 @@ class SpecDecoder(SpecVerifier):
         if w != "cq1":
             return None
         if self.__dict__.get("_maskup_cqs") is None:
+            # ttnn has no Python query for the mesh's command-queue count: probe once with an event on CQ 1 (raises on a one-queue device; on a
+            # two-queue device the extra event is a no-op marker)
             try:
-                self._maskup_cqs = int(self.md.num_hw_cqs())
-            except Exception:  # noqa: BLE001  (no query: assume one queue, stay on CQ 0)
+                ttnn.record_event(self.md, 1)
+                self._maskup_cqs = 2
+            except Exception:  # noqa: BLE001  (one queue: stay on CQ 0)
                 self._maskup_cqs = 1
         return 1 if self._maskup_cqs >= 2 else None
 
