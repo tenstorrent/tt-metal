@@ -126,7 +126,9 @@ void kernel_main() {
             for (uint32_t t = 0; t < 8; ++t) {
                 uint32_t at = row + t / 4 * 256 + t % 4 * 4;
                 c[1024 + at] = t <= r / 4 ? rate[t] : 0xc480;
+#ifndef NEMO_REUSE_TAIL
                 c[2048 + at] = rate[t];
+#endif
             }
         }
         c[3072] = w[2880];

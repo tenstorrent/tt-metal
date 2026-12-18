@@ -10,6 +10,24 @@ void kernel_main() {
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
     Markers stamps;
     for (uint32_t i = first; i < blocks; i += groups) {
+#ifdef NEMO_REUSE_TAIL
+        // At token 7, the prefix covers every active time. Rows 28..31
+        // therefore contain the exact source-to-end and prefix-to-end
+        // factors. Repeat row 31 using face offsets 47 and 63.
+        cb_wait_front(57, 2);
+        cb_reserve_back(58, 2);
+        const uint32_t src = get_read_ptr(57), dst = get_write_ptr(58);
+        noc_async_read_one_packet_set_state(get_noc_addr(src), 64);
+        for (uint32_t t = 0; t < 2; ++t) {
+            for (uint32_t row = 0; row < 64; ++row) {
+                const uint32_t source = src + 4096 * t + 64 * (47 + (row & 16));
+                noc_async_read_one_packet_with_state(source, dst + 4096 * t + 64 * row);
+            }
+        }
+        noc_async_read_barrier();
+        cb_pop_front(57, 2);
+        cb_push_back(58, 2);
+#endif
         cb_wait_front(22, 13);
         stamps.mark(i == first ? 7 : i == first + groups ? 15 : 23);
         if (i == 0 && get_arg_val<uint32_t>(6) != 0) {

@@ -617,6 +617,7 @@ class ProjectionPair:
                 round_sources=bool(self.mode & 67108864),
                 cache_weights=streaming and bool(self.mode & 2147483648),
                 overlap_prepare=bool(self.mode & (1 << 32)),
+                reuse_tail=bool(self.mode & (1 << 33)),
                 lane=lane,
                 start=start,
                 metadata=metadata,

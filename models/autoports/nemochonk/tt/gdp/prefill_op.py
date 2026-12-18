@@ -76,6 +76,7 @@ def stage(
     round_sources=False,
     cache_weights=False,
     overlap_prepare=False,
+    reuse_tail=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -121,8 +122,10 @@ def stage(
         cb(pg, [34], 2),
         cb(pg, [40], 1),
         cb(pg, [35], 2),
-        cb(pg, [36], 4),
-        cb(pg, [37], 2),
+        # In the two-tile variant, CB57 lets the writer read the same
+        # values as CB36. It returns the two expanded final rows in CB58.
+        cb(pg, [36, 57], 2) if reuse_tail else cb(pg, [36], 4),
+        cb(pg, [37], 1 if reuse_tail else 2),
         cb(pg, [38], 1),
         cb(pg, [39], 1),
         cb(sg, [22, 23], 8),
@@ -139,6 +142,8 @@ def stage(
         cb(sg, [35], 7),
     ]
 
+    if reuse_tail:
+        cbs.append(cb(pg, [58], 2))
     if cache_weights:
         assert sync is not None and local_gate is not None and len(workers) in (32, 38, 40)
         assert len(preparers) >= (32 if len(workers) == 32 else 24)
@@ -195,6 +200,8 @@ def stage(
             flags.append(("NEMO_L1_GATE", "1"))
         if prepare_detail and name in ("prepare_read", "prepare_write"):
             flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
+        if reuse_tail and is_prep:
+            flags.append(("NEMO_REUSE_TAIL", "1"))
         if overlap_prepare and name in ("prepare", "prepare_read"):
             flags.append(("NEMO_OVERLAP_PREPARE", "1"))
         if round_sources and name == "prepare":
@@ -234,7 +241,12 @@ def stage(
             [packed, history, projected, mask],
             lambda h, g: [h, g, rows, lane, start],
         ),
-        kernel("prepare", compute_config([36]), [], lambda h, g: [(blocks + groups - 1 - g) // groups]),
+        kernel(
+            "prepare",
+            compute_config([36, 58] if reuse_tail else [36]),
+            [],
+            lambda h, g: [(blocks + groups - 1 - g) // groups],
+        ),
         kernel(
             "prepare_write",
             ttnn.WriterConfigDescriptor(),

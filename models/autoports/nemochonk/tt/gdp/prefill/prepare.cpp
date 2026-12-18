@@ -6,6 +6,12 @@ constexpr uint32_t secondary = 40;
 constexpr uint32_t masks = 29, scaler = 30, sq = 31, stat = 32, unit = 33, power = 34, inverse = 35;
 constexpr uint32_t decays = 36, rates = 37, coeff = 38, beta = 39;
 
+#ifdef NEMO_REUSE_TAIL
+constexpr uint32_t rate_tiles = 1, tails = 58, tail_start = 0;
+#else
+constexpr uint32_t rate_tiles = 2, tails = decays, tail_start = 2;
+#endif
+
 ALWI void conv() {
     cb_wait_front(raw, 11);
 #ifndef NEMO_OVERLAP_PREPARE
@@ -52,49 +58,59 @@ ALWI void decay() {
     emit(beta, 1);
     cb_push_back(beta, 1);
 
-    cb_reserve_back(rates, 2);
+    cb_reserve_back(rates, rate_tiles);
     tile_regs_acquire();
     unary_bcast_init<BroadcastType::SCALAR>(control);
     unary_bcast<BroadcastType::SCALAR>(control, 3, 2);
     unary_bcast<BroadcastType::SCALAR>(control, 4, 3);
     copy_init(control);
-    copy_tile(control, 1, 0);
-    copy_tile(control, 2, 1);
+    for (uint32_t i = 0; i < rate_tiles; ++i) {
+        copy_tile(control, 1 + i, i);
+    }
     add_binary_tile_init();
-    add_binary_tile(0, 3, 0);
-    add_binary_tile(1, 3, 1);
+    for (uint32_t i = 0; i < rate_tiles; ++i) {
+        add_binary_tile(i, 3, i);
+    }
     softplus_tile_init();
-    softplus_tile(0, 0x3f800000, 0x3f800000, 0x41a00000);
-    softplus_tile(1, 0x3f800000, 0x3f800000, 0x41a00000);
+    for (uint32_t i = 0; i < rate_tiles; ++i) {
+        softplus_tile(i, 0x3f800000, 0x3f800000, 0x41a00000);
+    }
     exp_tile_init<false>();
     exp_tile<false>(2);
     binop_with_scalar_tile_init();
     mul_unary_tile(2, 0xbf800000);
     mul_binary_tile_init();
-    mul_binary_tile(0, 2, 0);
-    mul_binary_tile(1, 2, 1);
-    emit(rates, 2);
-    cb_push_back(rates, 2);
+    for (uint32_t i = 0; i < rate_tiles; ++i) {
+        mul_binary_tile(i, 2, i);
+    }
+    emit(rates, rate_tiles);
+    cb_push_back(rates, rate_tiles);
     cb_pop_front(control, 5);
-    cb_wait_front(rates, 2);
+    cb_wait_front(rates, rate_tiles);
     // Intervals from source to destination, prefix to destination, source
     // to end, and prefix to end, respectively.
-    cb_reserve_back(decays, 4);
+#ifdef NEMO_REUSE_TAIL
+    cb_reserve_back(57, 2);
+#endif
+    cb_reserve_back(decays, 2 * rate_tiles);
     tile_regs_acquire();
     reconfig_data_format<SrcOrder::Reverse>(rates, masks);
     matmul_init(rates, masks);
-    for (uint32_t j = 0; j < 4; ++j) {
+    for (uint32_t j = 0; j < 2 * rate_tiles; ++j) {
         matmul_tiles(rates, masks, j / 2, 2 + j % 2, j);
     }
     exp_tile_init<false>();
-    for (uint32_t j = 0; j < 4; ++j) {
+    for (uint32_t j = 0; j < 2 * rate_tiles; ++j) {
         exp_tile<false>(j);
     }
     binop_with_scalar_tile_init();
     mul_unary_tile(1, 0xbf800000);
-    emit(decays, 4);
-    cb_push_back(decays, 4);
-    cb_pop_front(rates, 2);
+    emit(decays, 2 * rate_tiles);
+    cb_push_back(decays, 2 * rate_tiles);
+#ifdef NEMO_REUSE_TAIL
+    cb_push_back(57, 2);
+#endif
+    cb_pop_front(rates, rate_tiles);
 }
 
 ALWI void normalize() {
@@ -190,7 +206,7 @@ ALWI void solve() {
 
 // Send W (4), K^T (4), P (2), SiLU(gate) (2), chunk decay (1).
 ALWI void pack_affine() {
-    cb_wait_front(decays, 4);
+    cb_wait_front(decays, 2 * rate_tiles);
     cb_reserve_back(payload, 13);
     for (uint32_t i = 0; i < 4; i += 2) {
         tile_regs_acquire();
@@ -207,6 +223,9 @@ ALWI void pack_affine() {
         emit(payload, 2);
     }
 
+#ifdef NEMO_REUSE_TAIL
+    cb_wait_front(tails, 2);
+#endif
     // Form scaled K^T one pair at a time, clearing every fourth row of A
     // (the queries) by masking the corresponding columns after transposition.
     for (uint32_t i = 0; i < 4; i += 2) {
@@ -215,9 +234,9 @@ ALWI void pack_affine() {
         transpose_init(unit);
         transpose_tile(unit, i, 0);
         transpose_tile(unit, i + 1, 1);
-        reconfig_data_format_srca(decays);
-        copy_init(decays);
-        copy_tile(decays, 2, 2);
+        reconfig_data_format_srca(tails);
+        copy_init(tails);
+        copy_tile(tails, tail_start, 2);
         reconfig_data_format_srca(masks);
         copy_init(masks);
         copy_tile(masks, 4, 3);
@@ -256,11 +275,19 @@ ALWI void pack_affine() {
     cb_pop_front(coeff, 1);
     cb_pop_front(vectors, 8);
     tile_regs_acquire();
-    reconfig_data_format_srca(decays);
-    copy_init(decays);
-    copy_tile(decays, 3, 0);
+    reconfig_data_format_srca(tails);
+    copy_init(tails);
+    copy_tile(tails, tail_start + 1, 0);
+#ifdef NEMO_REUSE_TAIL
+    // The query prefix has the opposite sign from the carry decay.
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0xbf800000);
+#endif
     emit(payload, 1);
-    cb_pop_front(decays, 4);
+#ifdef NEMO_REUSE_TAIL
+    cb_pop_front(tails, 2);
+#endif
+    cb_pop_front(decays, 2 * rate_tiles);
     cb_push_back(payload, 13);
 }
 }  // namespace
