@@ -20,7 +20,7 @@
  * @tparam EN_32BIT_DEST: Set to true to use 32bit destination register mode
  * @tparam math_fidelity: Only works for AVG/SUM pool types,  0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls
  * precision of multiplication
- * @tparam dense_tiles: Set to true to pack the result as a tiny output tile instead of a full tile
+ * @tparam dense_tiles: Set to true to place the result in Dest as a tiny output tile instead of a full tile
  * @param operandA: The input operand Data Flow Buffer identifier
  * @param operandB: The scaler input operand Data Flow Buffer identifier
  *

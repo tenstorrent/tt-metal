@@ -1442,7 +1442,7 @@ class UNPACKER_ENGINE_SEL(TemplateParameter):
 
 @dataclass
 class DENSE_TILES(TemplateParameter):
-    """Column reduce writes its 1-row result in the compact Dest layout of the output tile."""
+    """Reduce writes its result in the compact Dest layout of the tiny output tile."""
 
     dense_tiles: bool = False
 
