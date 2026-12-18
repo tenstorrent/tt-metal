@@ -47,7 +47,12 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(3, 9);
     };
-    for (uint32_t pass = 0; pass < 2; ++pass) {
+#ifdef NEMO_SIDE_SHORTCUT
+    constexpr uint32_t first_pass = 1;
+#else
+    constexpr uint32_t first_pass = 0;
+#endif
+    for (uint32_t pass = first_pass; pass < 2; ++pass) {
         auto gamma = TensorAccessor(a, get_arg_val<uint32_t>(5 + pass), 6144);
         cb_reserve_back(5, 3);
         noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);

@@ -62,7 +62,12 @@ void normalize_latent(uint32_t row) {
 void kernel_main() {
     const auto count = get_arg_val<uint32_t>(9);
     cb_wait_front(scaler, 1);
-    for (uint32_t pass = 0; pass < 2; ++pass) {
+#ifdef NEMO_SIDE_SHORTCUT
+    constexpr uint32_t first_pass = 1;
+#else
+    constexpr uint32_t first_pass = 0;
+#endif
+    for (uint32_t pass = first_pass; pass < 2; ++pass) {
         cb_wait_front(gamma_w, 3);
         for (uint32_t i = 0; i < count; ++i) {
             if (pass == 0) {

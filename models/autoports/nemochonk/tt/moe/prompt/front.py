@@ -24,6 +24,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 class Prompt:
     precise_read = False
+    side_shortcut = False
     projection_ahead = False
     stage_mix = 4  # overlap expanded and residual transfers at readout
     profile_stalls = False
@@ -60,6 +61,9 @@ class Prompt:
         self.links = len(self.senders)
         self.gate = [c for i, c in enumerate(self.up) if i % 4 < 2]
         self.l1 = self.l1_projection and self.panels
+        self.side = self.side_shortcut and self.l1
+        if self.side:
+            assert self.precise_read and not self.share_tiles
         self.tilers = [c for i, c in enumerate(self.up) if i % 4 >= 2]
         names = (
             "x",
@@ -100,13 +104,35 @@ class Prompt:
         for i, c in enumerate(self.shared):
             rd[c.x][c.y] = [*divmod(i, 4), *[0] * 8, self.layer.dense[0].buffer_address()]
             wr[c.x][c.y] = [i, *[0] * 35, *self.io_args(i, 0)]
-            cm[c.x][c.y] = [1]
+            if self.side:
+                router = self.layer.router
+                wr[c.x][c.y] = [
+                    i,
+                    *[0] * 35,
+                    *self.io_args(i, 0),
+                    self.old.buffer_address(),
+                    router.gamma.buffer_address(),
+                    self.mem["shortcut"].buffer_address(),
+                    *coords(self.mesh, self.tilers),
+                ]
+                cm[c.x][c.y] = [1, *router.scalars, ceil((self.rows - i) / 32)]
+            else:
+                cm[c.x][c.y] = [1]
         ct = [0, 0, self.rows, self.h, self.links, *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
         ks = [
             kernel("shared_reader.cpp", grid, ttnn.ReaderConfigDescriptor(), ct, rd),
             kernel("shared_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, wr),
-            kernel("shared_compute.cpp", grid, compute(), ct, cm),
+            kernel("shared_compute.cpp", grid, compute_config([7, 11]) if self.side else compute(), ct, cm),
         ]
+        if self.side:
+            ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
+            # CBs 25–28 hold the shared expert projection. CBs 3–11
+            # implement the same precise shortcut read as on the helpers.
+            sizes = ((3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            return ks, [
+                *buffers(grid, 0),
+                *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
+            ]
         if self.share_tiles and self.panels:
             assert self.l1 or self.fast_projection
             for k in ks:
@@ -242,6 +268,10 @@ class Prompt:
         if self.fast_projection or self.l1:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
+        if self.side:
+            for k in ks:
+                if role(k) in {"exchange.cpp", "wide.cpp", "wide_io.cpp", "shared_io.cpp", "shared_compute.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_SIDE_SHORTCUT", "1")]
         if self.prefetch:
             assert self.l1
             for k in ks:

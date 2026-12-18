@@ -1,4 +1,4 @@
-Current item: Reduce expert gather stalls and check precise reads across profiles | Started 2026-12-18T07:55:07Z | Next: Compare packed and serial HTTP results | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Overlap shortcut normalization on the idle shared expert workers | Started 2026-12-18T07:57:52Z | Next: Retest fp32 accuracy, packed prefill and expert gather latency | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 07:36:26 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 506 completed attempts, including 78 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 07:56:29 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 526 completed attempts, including 82 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$625.3533 API-equivalent · 1,148,385,621 tokens
+$661.7290 API-equivalent · 1,214,889,405 tokens
 
-6.4108 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+6.7452 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1143357304 | 1133602648 | 0 | 2331978 | 1145689282 | 624.7574 | 31.8320 |
+| gpt-6.3-astra | 1209749059 | 1199292046 | 0 | 2444007 | 1212193066 | 661.1332 | 33.5197 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1146034863 | 1136206380 | 0 | 2350758 | 1148385621 | 625.3533 | 6.4108 |
+| Total (elapsed) | 1212426618 | 1201895778 | 0 | 2462787 | 1214889405 | 661.7290 | 6.7452 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 377697506 | 374615890 | 0 | 612498 | 378310004 | 198.9992 | 6.4108 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 249668473 | 247460768 | 0 | 592914 | 250261387 | 140.3625 | 6.3990 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 265822363 | 263383656 | 0 | 588001 | 266410364 | 148.3832 | 6.3783 |
+| main | 400896041 | 397623866 | 0 | 644460 | 401540501 | 211.0053 | 6.7452 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 265252349 | 262832143 | 0 | 621044 | 265873393 | 149.3363 | 6.7238 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 281385287 | 278812162 | 0 | 614771 | 282000058 | 156.7007 | 6.7325 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 250168962 | 248142334 | 0 | 538565 | 250707527 | 137.0126 | 6.2602 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.3837 |
-| Total (elapsed) | 1146034863 | 1136206380 | 0 | 2350758 | 1148385621 | 625.3533 | 6.4108 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 262215382 | 260023875 | 0 | 563732 | 262779114 | 144.0909 | 6.5952 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.7232 |
+| Total (elapsed) | 1212426618 | 1201895778 | 0 | 2462787 | 1214889405 | 661.7290 | 6.7452 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -487,8 +487,14 @@ $625.3533 API-equivalent · 1,148,385,621 tokens
 | Reduce compact rounding work to active rows and measure end-to-end precision | 5409091 | 5374774 | 0 | 10489 | 5419580 | 2.8440 | 0.0266 |
 | Fuse the prompt expert activation into one SFPU pass | 15152486 | 15065136 | 0 | 25022 | 15177508 | 7.7257 | 0.0664 |
 | Compare selected prompt schedules across all 28 expert layers | 4054610 | 4026859 | 0 | 8623 | 4063233 | 2.1777 | 0.0224 |
-| Overlap expert row assembly with first projection math | 7652037 | 7607356 | 0 | 18808 | 7670845 | 4.1527 | 0.0410 |
-| Total (elapsed) | 1146034863 | 1136206380 | 0 | 2350758 | 1148385621 | 625.3533 | 6.4108 |
+| Overlap expert row assembly with first projection math | 7652037 | 7607356 | 0 | 18808 | 7670845 | 4.1527 | 0.0411 |
+| Measure scan stalls and isolate long-context outliers under recurrent rounding | 10258787 | 10175741 | 0 | 16241 | 10275028 | 5.3843 | 0.0467 |
+| Pipeline shortcut gathers for router and latent projection | 5607584 | 5562455 | 0 | 10341 | 5617925 | 2.9997 | 0.0209 |
+| Validate tiled index-cache storage and inactive lanes in cold prompt groups | 7200895 | 7005441 | 0 | 11795 | 7212690 | 4.8376 | 0.0260 |
+| Fix the 128-token layer 61 routing error with the original fp32 check | 30881680 | 30580932 | 0 | 54996 | 30936676 | 16.8382 | 0.1702 |
+| Validate the expert input precision fix and measure W1/W2 read latency | 8760988 | 8704353 | 0 | 13625 | 8774613 | 4.4798 | 0.0477 |
+| Reduce expert gather stalls and check precise reads across profiles | 3681821 | 3660476 | 0 | 5031 | 3686852 | 1.8362 | 0.0228 |
+| Total (elapsed) | 1212426618 | 1201895778 | 0 | 2462787 | 1214889405 | 661.7290 | 6.7452 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -826,3 +832,9 @@ Packed HTTP job 1797580039 on b0e1f845ce failed before sampling. The original T1
 07:54 UTC. 1797580006 double-buffered expert projection input at T2048 took 7451 vs 7487 µs, T513 3451 vs 3434. The extra 192 KiB cannot fit served L1. Do not enable. 1797580335 GDP prep overlap 2371.5 µs, simultaneous batched gate 2484.8, first-block bypass 1797580361 2437.8. Keep the first for retest. 1797580375 full B1 selector with tiled index against natural layout, 0.7 µs faster at 32K but 3.3 and 1.3 µs slower at 131K and 1M. Check prefill before deciding.
 
 Estimate 0.12 h for column-wise gather. At 1797578363 W2 takes 6.29 µs/group for three-column reorder. Each valid row issues six reads. Set the source XY and length once per column, keeping 32-byte face transactions. At 24 rows/group and 12 cycles less per read the ceiling is ~1.28 µs/group, 364 µs per T2048. Sweep independent weight VC assignment too. The same bank is shared between 3 workers per projection. Bounding removal of both weights at ~507 µs in standalone 1797573532, target 50–150 µs from reducing contention. Require identical IDs, scores and output tensors and then check in the complete layer.
+
+07:57 UTC. The smaller M32 layout resolved the packed HTTP startup failure. 1797580439 ea7ea5703b, 128 MB trace allocation (68,853,760 bytes used), same 16-user capacity and 526336 KV tokens. At 128 in/out × 3, B1 TTFT 78.70 ms and 119.56 tok/s. B16 TTFT 752.33 ms and 32.76 tok/s/user, 447.84 aggregate decode, 442.25 including prefill at 4.631 s per run. 0/381 steps host-sampled in each, 0 recomputation and preemption. Each B16 wave split 1+15, using four batches with the last only 3/4 full. Concurrent IDs all match serial for 16 independent users × 128 tokens × greedy and seeded (4096 total). Same-build serial performance control pending. Tracing issue to HTTP confirmation took 0.13 h elapsed after first failure.
+
+Estimate 0.22 h for parallel expert inputs at T2048. On 1797580289 shared workers wait ~1.83 ms for the second readout pass while the 16 row helpers first compute the shortcut and then shared input. Start the shortcut on the 32 idle shared workers and compute the shared input on the existing 16 helpers. Both readouts together require 100.66 MB including writes (197 µs DRAM floor). With no contention that could save 0.97 ms through shared readiness, and ~0.5 ms through the last shortcut. The 16 tilers still have a 728 µs output traffic floor. If only 0.2 ms pays through the critical path, expect ~90 ms improvement at 32768. Require exact tensor agreement and recheck capped live L1.
+
+07:59 UTC. 1797580600 b86eeaae82 direct unpack on [7,11] only, precise MoE readout. Adapter B16 mean KL / p95 / agreement on short 0.002231 / 0.005557 / 99.17%, after 128 tokens 0.002231 / 0.004163 / 98.59%, after 32768 0.001982 / 0.006313 / 98.76%, after 33811 agent 0.002182 / 0.009836 / 98.63%. Cold 32K prefill 6.157 s. All four pass, agent close to p95 limit. Repeat with the 1M arena.

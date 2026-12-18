@@ -8,4 +8,17 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "projection.hpp"
-void kernel_main() { projection::run(); }
+#ifdef NEMO_SIDE_SHORTCUT
+#include "../../terminal/readout.hpp"
+#endif
+void kernel_main() {
+#ifdef NEMO_SIDE_SHORTCUT
+    const auto count = get_arg_val<uint32_t>(4);
+    for (uint32_t r = 0; r < count; ++r) {
+        normalize_residual<1, false, 1, true>();
+    }
+    cb_pop_front(5, 3);
+    cb_pop_front(6, 1);
+#endif
+    projection::run();
+}
