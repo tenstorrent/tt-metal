@@ -43,7 +43,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
 )
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
 from ..wan2_2.common import check_output_sanity
-from .common import GALAXY_MESHES, MESH_4X8_LINE, MESH_4X8_RING, MESH_4X32_RING
+from .common import GALAXY_MESHES, MESH_2X2_LINE, MESH_4X8_LINE, MESH_4X8_RING, MESH_4X32_RING
 from .common_av import (
     CALIBRATED_FOX_PROMPT,
     artifact_dir,
@@ -458,7 +458,9 @@ def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
 
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(("aspect_ratio", "duration_s"), SWEEP)
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"), [*GALAXY_MESHES, MESH_2X2_LINE], indirect=["mesh_device", "device_params"]
+)
 def test_t2va_end_to_end(mesh_device, reset_seeds, aspect_ratio, duration_s):
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
     artifacts = artifact_dir("h3_t2va_artifacts")
