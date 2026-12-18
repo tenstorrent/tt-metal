@@ -51,7 +51,9 @@ class NemoChonkForCausalLM:
             from ..tt.generator import Generator
 
         cache_dir = os.getenv("NEMO_CACHE_DIR") if os.getenv("NEMO_STANDIN") != "1" else None
+        pack = int(os.getenv("NEMO_PACK_PREFILL", "0"))
         generator = Generator(
+            **({"pack_prefill": pack} if pack else {}),
             mesh_device=mesh_device,
             model_path=Path(os.environ["NEMO_MODEL_PATH"]),
             max_batch_size=max_batch_size,
@@ -159,6 +161,7 @@ class NemoChonkForCausalLM:
         prefix = getattr(self.generator, "prefix", None)
         before = (prefix.reused, prefix.saved, prefix.skipped) if prefix else (0, 0, 0)
         extra = {"history": tokens} if prefix else {}
+        groups = getattr(self.generator, "packed_groups", 0)
         logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final, **extra)
         if not any(final) and logits is None:
             logits = torch.zeros((batch, 1, self.vocab_size))
@@ -169,6 +172,9 @@ class NemoChonkForCausalLM:
             counts = dict(
                 reused=prefix.reused - before[0], saved=prefix.saved - before[1], skipped=prefix.skipped - before[2]
             )
+        packed_groups = getattr(self.generator, "packed_groups", 0) - groups
+        if packed_groups:
+            counts["packed_groups"] = packed_groups
         self._record(start, step="prefill", starts=starts, ends=ends, final=final, **counts)
         if self.stats and any(a // 65536 < b // 65536 for a, b in zip(starts, ends)):
             print("Long prefill progress", ends, flush=True)

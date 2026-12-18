@@ -50,6 +50,7 @@ class Generator:
         runtime=None,
         cache_dir=None,
         device_penalties=False,
+        pack_prefill=0,
     ):
         if not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= 1048576:
             raise ValueError("Invalid engine dimensions")
@@ -65,6 +66,11 @@ class Generator:
                 mesh_device, penalty_capacity=(1 << (max_batch_size - 1).bit_length()) if device_penalties else 0
             )
         self.model = model
+        if pack_prefill:
+            if pack_prefill != 4 or max_batch_size < pack_prefill:
+                raise ValueError("Use four packed prefill lanes with a capacity of at least four")
+            self.model.pack_prefill = pack_prefill
+        self.packed_groups = 0
         self.runtime = runtime
         self.capacity = max_batch_size
         self.max_seq_len = max_seq_len
@@ -198,6 +204,8 @@ class Generator:
         # buffer, so take a snapshot before submitting the next final row.
         self.resident = None
         results = []
+        packed = getattr(self.model, "packed", None) if self.prefix is None else None
+        outputs = {}
         for i, (chunk, start, end, lane, sample) in enumerate(zip(chunks, starts, ends, lanes, final)):
             # A partial last KV page cannot be shared. Save at the last
             # complete block, then evaluate the suffix exactly once.
@@ -207,7 +215,16 @@ class Generator:
                 self.prefix.save(lane, history[i, :boundary])
                 chunk = chunk[boundary - start :]
                 start = boundary
-            output = self.model.prefill(kv_cache, [chunk], [start], table[i : i + 1], [lane], [sample])
+            if packed is not None and i not in outputs and i + packed.width <= count:
+                stop = i + packed.width
+                if all(starts[j] == 0 and final[j] and 4 < len(chunks[j]) <= packed.segment for j in range(i, stop)):
+                    projected = packed.run(chunks[i:stop], lanes[i:stop], table[i:stop])
+                    outputs.update(zip(range(i, stop), projected, strict=True))
+                    self.packed_groups += 1
+            if i in outputs:
+                output = outputs.pop(i)
+            else:
+                output = self.model.prefill(kv_cache, [chunk], [start], table[i : i + 1], [lane], [sample])
             if self.prefix is not None and end == boundary:
                 self.prefix.save(lane, history[i, :end])
             self.ends[lane] = end

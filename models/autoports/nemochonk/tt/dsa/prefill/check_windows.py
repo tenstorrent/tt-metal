@@ -63,6 +63,7 @@ def check(mesh, ckpt, args):
             pair.stage.paired = False
             pair.stage.burst = False
             pair.stage.lookahead = False
+            pair.stage.tagged_index = False
             pair.stage.preload_scores = False
             pair.stage.full_stripe = False
             pair.stage.compact = False

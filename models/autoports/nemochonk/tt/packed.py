@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Independent short prompts sharing only the token-local projection programs."""
+
+import torch
+
+from .gdp.mixer import ProjectionPair
+
+
+class Packed:
+    segment = 128
+
+    def __init__(self, model, cache, width):
+        prompt = model.prompt
+        rows = width * self.segment
+        if width != 4 or rows not in prompt.bindings or width > model.capacity:
+            raise ValueError("Packing needs four lanes and an existing 512-row prompt trace")
+        self.width = width
+        self.rt = rt = prompt.rt
+        self.tokens = prompt.tokens
+        self.host = prompt.host_tokens
+        self.trace = None
+        self.metadata = [rt.zeros(1, 32) for _ in range(width)]
+        self.tables = [rt.zeros(*prompt.table.shape) for _ in range(width)]
+        self.final = [rt.zeros(1, 32) for _ in range(width)]
+        self.outputs = []
+        x = prompt.residuals
+        exchange = prompt.exchange
+        base = prompt.bindings[rows].programs
+        ops = [base[0]]
+        self.boundaries = []
+        for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True)):
+            if kind in ("E", "-"):
+                # Original 512-row kernels and weights. No mixing across tokens.
+                ops.append(base[i + 1])
+            else:
+                mode = prompt.gdp_mode
+                if prompt.later_gdp_mode is not None and i >= prompt.ordered_layers:
+                    mode = prompt.later_gdp_mode
+                pair = ProjectionPair(layer, mode=mode if kind == "M" else 0)
+                src, dst = x[i % 3], x[(i + 1) % 3]
+                activation = exchange.scratch("mixer_input", rows, 3072)
+                update = exchange.scratch("mixer_update", rows, 3072)
+                for lane in range(width):
+                    # Physical token rows are disjoint. Recurrent state and
+                    # attention position both start from zero for this user.
+                    op, _, _, _ = pair.bind(
+                        activation,
+                        self.segment,
+                        wide=(exchange, src, update, dst),
+                        metadata=self.metadata[lane],
+                        cache=cache[i],
+                        table=self.tables[lane],
+                        row_offset=lane * self.segment,
+                        start=0,
+                        attention_offset=0,
+                    )
+                    ops.append(op)
+            self.boundaries.append(len(ops))
+        for metadata in self.final:
+            head, logits = model.head.bind(prompt.last, scratch=model.head_scratch, metadata=metadata)
+            ops.append(head)
+            self.outputs.append(logits)
+        self.ops = tuple(ops)
+        self.inputs([[1]] * width, list(range(width)), torch.ones(width, prompt.table.shape[-1], dtype=torch.int32))
+        self.forward()
+        rt.sync()
+
+    def inputs(self, chunks, lanes, table):
+        self.host.zero_()
+        page = torch.zeros(1, 32, dtype=torch.int32)
+        for i, (tokens, lane) in enumerate(zip(chunks, lanes, strict=True)):
+            n = len(tokens)
+            assert 0 < n <= self.segment
+            offset = self.segment * i
+            self.host.view(-1)[offset : offset + n] = torch.as_tensor(tokens, dtype=torch.int32)
+            self.rt.put(self.tables[i], table[i : i + 1])
+            page[0, 1:3] = torch.tensor([lane, n], dtype=torch.int32)
+            self.rt.put(self.metadata[i], page.clone())
+            page[0, 2] = offset + n
+            self.rt.put(self.final[i], page.clone())
+        self.rt.put(self.tokens, self.host)
+
+    def forward(self):
+        for op in self.ops:
+            op()
+
+    def capture(self):
+        if self.trace is None:
+            self.trace = self.rt.capture(self.forward)
+
+    def release(self):
+        if self.trace is not None:
+            self.rt.release(self.trace)
+            self.trace = None
+
+    def run(self, chunks, lanes, table):
+        assert self.trace is not None and len(chunks) == len(lanes) == len(table) == self.width
+        self.inputs(chunks, lanes, table)
+        self.rt.replay(self.trace)
+        return self.outputs

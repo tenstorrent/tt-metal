@@ -124,6 +124,13 @@ def main():
     p.add_argument("--timeout", type=int, default=7200, help="HTTP inactivity limit in seconds")
     p.add_argument("--ready-timeout", type=int, default=1800)
     p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
+    p.add_argument(
+        "--pack-prefill",
+        type=int,
+        choices=(0, 4),
+        default=0,
+        help="Group independent short prompts into a 512-row trace",
+    )
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
     args = p.parse_args()

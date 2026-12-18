@@ -57,8 +57,9 @@ class Prefill:
                     and self.table.shape[-1] * 32 >= 262144
                     and pair.stage.long_shards is None
                 ):
-                    # Keep the same canonical merge order on all suffix
-                    # buckets. Only the 512-row window uses six shards.
+                    # All buckets use native ordering below 32K. In the
+                    # six-shard program switch per query across the boundary.
+                    pair.stage.early_direct = True
                     pair.stage.hybrid, pair.stage.hybrid_native = True, False
                     pair.stage.long_shards = 6
                     pair.stage.split_merge = True

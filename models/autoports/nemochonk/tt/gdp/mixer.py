@@ -445,7 +445,20 @@ class ProjectionPair:
             return self.stage.windowed(rows, piece), x, update
         return windows(rows, piece), x, update
 
-    def bind(self, x, rows, *, lane=0, start=0, wide=None, metadata=None, cache=None, table=None, row_offset=0):
+    def bind(
+        self,
+        x,
+        rows,
+        *,
+        lane=0,
+        start=0,
+        wide=None,
+        metadata=None,
+        cache=None,
+        table=None,
+        row_offset=0,
+        attention_offset=None,
+    ):
         stage = self.stage
 
         def temp(tag, width, pages=1):
@@ -503,7 +516,10 @@ class ProjectionPair:
                 self.fragment(*args, 0, 1, sync, helpers=helpers, norm_helpers=norm if local_norm else None, **extra),
             ]
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
-            body = stage.bind(projected, mixed, rows, metadata=metadata, **extra)
+            # Packed prompts read disjoint residual windows but each has its
+            # own KV table. The normal windowed path retains its logical offset.
+            offset = row_offset if attention_offset is None else attention_offset
+            body = stage.bind(projected, mixed, rows, metadata=metadata, **({"row_offset": offset} if offset else {}))
             parts = [self.fragment(*args, 1, 2, blank)]
             down = exit.bind(parts, [mixed]) if wide is not None else assembled(parts, blank, [mixed, partial])
 

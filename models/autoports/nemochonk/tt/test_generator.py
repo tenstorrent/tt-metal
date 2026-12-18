@@ -274,6 +274,44 @@ class GeneratorTest(unittest.TestCase):
         prefill(model, seq[2:], table[2:], starts=[0], ends=[1], slots=[2])
         self.assertEqual(backend.state[1], int(seq[2, 0]) % 32)
 
+    def test_packed_cold_and_serial_fallback(self):
+        model, gen, runtime, backend = engine(8, 160)
+        slots = [3, 0, 2, 1, 4, 7, 5, 6]
+        table = torch.arange(1, 41).reshape(8, 5)
+        lengths = [5, 128, 17, 74, 3, 129, 31, 48]
+        chunks = [torch.arange(length) + i for i, length in enumerate(lengths)]
+        starts = [0] * 8
+        final = [True] * 8
+        expected = gen.prefill(chunks, starts, table, slots, gen.cache, final)
+        serial_state = list(backend.state)
+        backend.prefills.clear()
+        calls = []
+
+        def run(chunk_list, lanes, pages):
+            calls.append(lanes)
+            rows = []
+            for i, (chunk, lane) in enumerate(zip(chunk_list, lanes)):
+                backend.state[lane] = 0
+                value = backend._consume(lane, chunk, 0, pages[i], gen.cache)
+                row = backend.logits.clone().zero_()
+                row[0, 0, value] = 1
+                rows.append(row)
+            return rows
+
+        backend.packed = SimpleNamespace(width=4, segment=128, run=run)
+        actual = gen.prefill(chunks, starts, table, slots, gen.cache, final)
+        self.assertTrue(torch.equal(expected, actual))
+        self.assertEqual(serial_state, backend.state)
+        self.assertEqual(calls, [slots[:4]])
+        self.assertEqual(len(backend.prefills), 4)
+        self.assertEqual(gen.packed_groups, 1)
+        # Nonfinal rows, cold prompts of 1..4 tokens and requests >128
+        # fall back even when a complete group of four is available.
+        final[2] = False
+        gen.prefill(chunks, starts, table, slots, gen.cache, final)
+        self.assertEqual(gen.packed_groups, 1)
+        self.assertEqual(len(backend.prefills), 12)
+
     def test_serial_prefill_preserves_each_final_row(self):
         model, gen, runtime, backend = engine(4)
         table = torch.arange(1, 13).reshape(4, 3)

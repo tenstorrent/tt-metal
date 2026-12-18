@@ -221,7 +221,7 @@ void kernel_main() {
             // slots and IK_RM holds two sets, including burst mode.
 #if defined(INDEX_BURST)
             constexpr uint32_t delay = 128;
-#elif defined(PAIRED_SCORES)
+#elif defined(PAIRED_SCORES) || defined(TAGGED_INDEX)
             constexpr uint32_t delay = 96;
 #else
             constexpr uint32_t delay = 64;
@@ -253,7 +253,29 @@ void kernel_main() {
                     zero(dst + n * 256, (32 - n) * 256);
                 }
             };
+#ifdef TAGGED_INDEX
+            // Each tag owns one 8 KiB slot. The previous request
+            // also counts against the queue while reserving the next.
+            reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+            const auto key_base = get_write_ptr(IK_RM);
+            uint32_t previous = 0;
+            auto publish = [&]() {
+                noc_async_read_barrier_with_trid(previous);
+                cb_push_back(IK_RM, 4);
+            };
+#endif
             for (uint32_t k = lo; k < hi; k += step) {
+#ifdef TAGGED_INDEX
+                cb_reserve_back(IK_RM, previous ? 8 : 4);
+                const uint32_t page = ((k - lo) / 32) % 4;
+                noc_async_read_set_trid(1 + page);
+                fetch_page(k, key_base + page * 8192);
+                noc_async_read_set_trid(0);
+                if (previous) {
+                    publish();
+                }
+                previous = 1 + page;
+#else
                 const bool second = step == 64 && k + 32 < hi;
                 const auto pages = second ? 8u : 4u;
                 cb_reserve_back(IK_RM, pages);
@@ -262,6 +284,7 @@ void kernel_main() {
                 if (second) {
                     fetch_page(k + 32, dst + 8192);
                 }
+#endif
 #ifdef SPLIT_DIRECT
                 if (both && k >= lo + delay) {
                     for (uint32_t j = 0; j < step; j += 32) {
@@ -280,8 +303,10 @@ void kernel_main() {
                     }
                 }
 #endif
+#ifndef TAGGED_INDEX
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, pages);
+#endif
 #if defined(SPLIT_INDEX) && !defined(PREFETCH_INDEX)
                 if (k >= lo + delay) {
                     for (uint32_t j = 0; j < step; j += 32) {
@@ -291,6 +316,11 @@ void kernel_main() {
                 }
 #endif
             }
+#ifdef TAGGED_INDEX
+            if (previous) {
+                publish();
+            }
+#endif
 #ifdef SPLIT_DIRECT
             if (both) {
                 for (; next < hi; next += 32) {

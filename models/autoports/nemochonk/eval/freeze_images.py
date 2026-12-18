@@ -39,6 +39,7 @@ def accept(root, stage, name, evidence):
         check = check_log.read_text(errors="replace")
         require(f"Successfully tagged {source}" in text and evidence["id"] in text, f"No successful build for {source}")
         require(evidence["id"] in check and check.rstrip().endswith("inspection exit 0"), f"Unverified {source}")
+        require("No broken requirements found." in check, f"Dependency check did not pass for {source}")
         evidence["inspection_sha"] = digest(check_log)
     script = "setup_env.sh" if stage == "env" else "setup_repo.sh"
     return {

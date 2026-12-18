@@ -30,6 +30,7 @@ def main():
         "paired",
         "burst",
         "lookahead",
+        "tagged_index",
         "preload_scores",
         "full_stripe",
         "compact",

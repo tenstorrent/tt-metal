@@ -40,6 +40,7 @@ def bind(
     paired=False,
     burst=False,
     lookahead=False,
+    tagged_index=False,
     full_stripe=False,
     direct=False,
     short_direct=False,
@@ -137,7 +138,7 @@ def bind(
     reuse = {}
     if n // shards * cluster >= tokens:
         reuse = {3: 20, 5: 10, 6: 12, 7: 21, 11: 20}
-        if burst:
+        if burst or tagged_index:
             reuse.update({5: 12, 6: 10})
         if not paired:
             reuse[23] = 18
@@ -239,7 +240,10 @@ def bind(
     if burst:
         assert own_queries
         cache_options.append(("INDEX_BURST", "1"))
-    if lookahead:
+    if tagged_index:
+        assert not burst and not paired
+        cache_options.append(("TAGGED_INDEX", "1"))
+    if lookahead or tagged_index:
         assert (split_direct or (split_index and prefetch_index)) and own_queries
         cache_options.append(("INDEX_LOOKAHEAD", "1"))
     if paired:

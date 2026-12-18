@@ -67,6 +67,8 @@ class Model:
             self.layers.append(layer)
         self.prefill_trace = None
         self.prompt = None
+        self.packed = None
+        self.pack_prefill = 0
         self.bucket = 1 << (capacity - 1).bit_length()
         self.boundary = Boundary(mesh, self.bucket, wide_fp32=self.wide_fp32) if self.bucket > 1 else None
         self.head_scratch = self.boundary.projection if self.boundary else flat(mesh, 3)
@@ -234,6 +236,10 @@ class Model:
         """All persistent allocations precede capture. One-token suffixes reuse decode programs."""
         self.prompt = Prefill(self, cache)
         self.prompt.warmup()
+        if self.pack_prefill:
+            from .packed import Packed
+
+            self.packed = Packed(self, cache, self.pack_prefill)
         rt = self.prefill_runtime = Runtime(self.mesh, sampler=False)
         self.prefill_tokens = rt.zeros(1, 32, unsigned=True)
         self.prefill_pos = rt.zeros(1, 32)
@@ -250,12 +256,16 @@ class Model:
     def capture_prefill(self):
         # All decode and sampler bindings must be allocated and warmed first.
         self.prompt.capture()
+        if self.packed is not None:
+            self.packed.capture()
         if self.prefill_trace is None:
             self.prefill_trace = self.prefill_runtime.capture(self.prefill_step)
 
     def release_prefill(self):
         if self.prompt is not None:
             self.prompt.release()
+        if self.packed is not None:
+            self.packed.release()
         if self.prefill_trace is not None:
             self.prefill_runtime.release(self.prefill_trace)
             self.prefill_trace = None

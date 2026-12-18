@@ -28,6 +28,13 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--chunk", type=int, default=128)
     ring_option(parser)
     parser.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
+    parser.add_argument(
+        "--pack-prefill",
+        type=int,
+        choices=(0, 4),
+        default=0,
+        help="Group independent short prompts into a 512-row trace",
+    )
     parser.add_argument("--ready-timeout", type=int, default=1800)
 
 
@@ -37,6 +44,8 @@ def flags(args):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])
+    if getattr(args, "pack_prefill", 0):
+        result.extend(["--pack-prefill", str(args.pack_prefill)])
     return result
 
 

@@ -38,6 +38,13 @@ def options(argv=None):
     prefix_features(parser)
     parser.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     parser.add_argument(
+        "--pack-prefill",
+        type=int,
+        choices=(0, 4),
+        default=0,
+        help="Group independent short prompts into a 512-row trace",
+    )
+    parser.add_argument(
         "--prefix-slots", type=int, choices=range(33), default=0, help="Enable vLLM APC and this many GDP snapshots"
     )
     parser.add_argument("--stats", type=Path, help="append JSON counters to this file")
@@ -49,6 +56,8 @@ def options(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
         parser.error("users must be in [1,16] and context in [32,1048576]")
+    if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
+        parser.error("Packed prefill needs four or more users with prefix caching and the stand-in disabled")
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
     if args.kv_tokens is None:
@@ -91,6 +100,7 @@ def command(args, directory):
         "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
+        "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_PREFIX_TAIL": str(int(args.prefix_tail)),
         "NEMO_PREFIX_GENERATED": str(int(args.prefix_generated)),

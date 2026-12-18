@@ -44,6 +44,7 @@ class DSA:
     paired = False
     burst = False
     lookahead = False
+    tagged_index = False
     preload_scores = False
     full_stripe = False
     direct = False
@@ -165,6 +166,9 @@ class DSA:
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 384, 512),
                 burst=self.burst and owned,
+                tagged_index=self.tagged_index
+                and owned
+                and (options.get("split_index") or (self.split_direct and (direct or parallel))),
                 lookahead=self.lookahead
                 and owned
                 and (options.get("split_index") or (self.split_direct and (direct or parallel))),

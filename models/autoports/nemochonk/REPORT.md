@@ -1,4 +1,4 @@
-Current item: Pipeline prompt residual reads and start shared projections on the first panel | Started 2026-12-18T07:22:48Z | Next: Measure remaining expert latency and attention ordering with rounded recurrence | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Qualify native early attention with long tables and four-user cold prompt packing | Started 2026-12-18T07:24:39Z | Next: Validate all expert layers and measure fused schedules | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -753,3 +753,7 @@ Next estimate 0.18 h. 1797577250 at T128 averages 234 distinct experts per layer
 07:22 UTC. 1797578402 exact per-layer M8/16/32 times in µs, L5. T128 2417/2197/2360, T256 3817/2836/2782, T512 4093/3936/3555. M8 only in T128/256, T512 control uses legacy M16. 1797578382 adjacent GDP mode 354369531 exact, 2493.4 µs. 1797578438 1M early-direct recovers native 32K KL 0.002784/0.006634, top1 98.96% in 6.762 s. Time saved 0.524 s.
 
 1797578363 T2048 at L5 first routed panel available ~3.4 ms, first receive after shared projection ~4.96 ms. The shared pass starts at ~1.87 ms after waiting for every row. First 128-row panel should arrive by 1.04 ms. Overlap on the same 32 workers, up to ~0.83 ms latency gain if routing keeps up. Also stage the next 18 KB input in parallel with normalization. Two passes of ~0.90 ms each currently block behind transfers of 100.7 MB total across 16 workers, transfer floor 197 µs, expected savings ~200 µs. Estimate 0.16 h, test all combinations with bitwise controls.
+
+07:24 UTC. 1797578438 short 0.002787/0.004817/98.76%, after 128 0.001188/0.003410/98.87%, agent 0.002050/0.008139/98.83% on the same 1M table as 32K above. 1797578565 all five prefixes from 0 through 131072 including 31744 exact updates, residuals and caches vs sixteen 128-row controls. Enable native early attention at all capacities. This clears the 32K mean defect. 1797578602 measured 39.05 µs per token at a synthetic 1048064 prefix with 25.54 score, 6.18 ID and refinement, 5.06 attention. Probe score prefetch tags and fast refinement, aiming for 2–4 µs savings (0.25 h).
+
+B16 T128 adapter admission serialized 1.188 seconds with the full cold launch in 5.11 s. Estimate 0.7–1.2 agent h for [four-slot packing](tt/packed.md) to save 0.27–0.47 s while preserving caches, recurrence and logits. Add strict dependency checks to local verifier image preparation, no change to grading.
