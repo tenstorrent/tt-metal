@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Whole-model decode step timing (all 40 layers + LM head with device sampling), traced, at one batch and context.
 
-The caches are zero (timing only; accuracy lives in tests/acc_decode.py). Every user sits at position CTX-1, so QSA
+K/V caches are zero, compressed indexer keys random so QSA selects its real top-512 (timing only; accuracy in
+tests/acc_decode.py). ZEROCACHE=1 keeps them zero: every score ties and every block is selected (inflated). Every user sits at position CTX-1, so QSA
 layers read their full KV / indexer span (sparse top-512 path above 2048 tokens). Two traces per step as served
 (trace A = layer 0, then the PLE upload, then trace B); the PLE upload itself is left out here.
 Env: B (users, default 1), CTX (default 4096), N (timed steps, default 20), PROG=1 (per-program traced time),
@@ -56,6 +57,14 @@ def main():
         state = Qwen4State(md, L.cfg, num_blocks=mbu * nu, max_blocks_per_user=mbu)
         for u in range(32):
             state.page_table[u, :] = [(u % nu) * mbu + j for j in range(mbu)]
+        if os.environ.get("ZEROCACHE", "0") != "1":
+            # random compressed indexer keys: with zero caches every indexer score ties and QSA selects every block
+            # (not its top 512), which inflates its time several-fold
+            for li, t in state.idx_comp.items():
+                x = (torch.randn(*list(t.shape)) * 0.5).bfloat16()
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(x, dtype=t.dtype, layout=t.layout, mesh_mapper=ttnn.ReplicateTensorToMesh(md)), t
+                )
         t0 = time.time()
         routes = os.environ.get("ROUTES", "")  # "text": MoE routes forced to fp32 routes of B random acc_text positions
         dec = Qwen4Decoder(md, L, state, B=B, forced=bool(routes))
