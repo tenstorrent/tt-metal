@@ -136,6 +136,7 @@ def build_program(md, t, B, forced, R, KB, NBLK, DEPTH):
         ("tok", "bf16", 1, hub_c),
         ("tok2", "bf16", 1, hub_c),
         ("ido", "bf16", 1, hub_c),
+        ("tk", "bf16", 2, hub_c),
         ("gu", "bfp8", NBLK * 2 * KB, ex_c),
         ("dn", "bfp8", 3 * 64, ex_c),
         ("h", "bf16", 2, ex_c),
@@ -210,12 +211,21 @@ def build_program(md, t, B, forced, R, KB, NBLK, DEPTH):
             q = phys(core(b_ + 8 * m))
             hct += [q.x, q.y]
         xr = [0] * 20
-        if y == 0 and x in exp_cols:  # xm column leader: all 64 tiles down the expert column
-            p0, p1 = phys(ttnn.CoreCoord(x, 1)), phys(ttnn.CoreCoord(x, 9))
-            xr[:8] = [1, 0, 64, p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
-        if y == 0 and 2 <= x <= 5:  # router column q = x - 2: K quarter q
-            p0, p1 = phys(ttnn.CoreCoord(x, 1)), phys(ttnn.CoreCoord(x, 8))
-            xr[:8] = [1, 16 * (x - 2), 16, p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
+        col = None
+        if x in exp_cols:  # expert column: rows 0..7 read 8 xm tiles each, loopback-multicast down rows 0..9
+            col, nt, t0, last = (0, 9), 8, 8 * y, 7
+        elif 2 <= x <= 5:  # router column q = x - 2: rows 0..7 read 2 tiles of K quarter q each, rows 0..8
+            col, nt, t0, last = (0, 8), 2, 16 * (x - 2) + 2 * y, 7
+        if col and y <= col[1]:
+            xr[0] = last + 1
+            if y <= last:
+                xr[1], xr[2] = t0, nt
+            p0, p1 = phys(ttnn.CoreCoord(x, col[0])), phys(ttnn.CoreCoord(x, col[1]))
+            xr[3:8] = [p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
+            for k_, (ya, yb) in enumerate([(col[0], y - 1), (y + 1, col[1])]):
+                if ya <= yb:
+                    p0, p1 = phys(ttnn.CoreCoord(x, ya)), phys(ttnn.CoreCoord(x, yb))
+                    xr[8 + 5 * k_ : 13 + 5 * k_] = [p0.x, p0.y, p1.x, p1.y, ncores_in(p0, p1)]
         ridx = inv_rt.get((x, y), 0)
         dm_rt.append((c, [i, i if i < 64 else 0, ridx, b_, r_] + peers + hct + xr))
         tr_rt.append((c, [ridx, r_]))
@@ -401,6 +411,18 @@ def main():
                 f"first-run wall {dt*1e3:.1f} ms"
             )
             ok &= p >= 0.999 and same_chips and (forced or int((~match & ~tie).sum()) == 0)
+        sweep = os.environ.get("SWEEP")
+        if sweep:  # timing only: "R:KB:NBLK:DEPTH,..."
+            for cfg_s in sweep.split(","):
+                R, KB, NBLK, DEPTH = map(int, cfg_s.split(":"))
+                out, ids, lg, roles, dt = run(False, NREP)
+                full = out[0, :B] + out[1, :B]
+                lines, d = report_ts(ts_read(t["ts"], md), roles, 0, B)
+                print(f"SWEEP R={R} KB={KB} NBLK={NBLK} DEPTH={DEPTH}: pcc {pcc(full, ref):.5f} | {lines[0]}")
+            R = int(os.environ.get("R", "3"))
+            KB = int(os.environ.get("KB", "16"))
+            NBLK = int(os.environ.get("GU_NBLK", "8"))
+            DEPTH = int(os.environ.get("GU_DEPTH", "3"))
         # timing (device routing)
         out, ids, lg, roles, dt = run(False, NREP)
         ts = ts_read(t["ts"], md)

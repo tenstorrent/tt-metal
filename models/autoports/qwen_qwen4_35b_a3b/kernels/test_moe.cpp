@@ -20,8 +20,8 @@ struct C {
                               cb_rq = NCT("cb_rq"), cb_wr = NCT("cb_wr"), cb_rpo = NCT("cb_rpo"), cb_lg = NCT("cb_lg"),
                               cb_sel = NCT("cb_sel"), cb_ws = NCT("cb_ws"), cb_p = NCT("cb_p"), cb_s = NCT("cb_s"),
                               cb_fid = NCT("cb_fid"), cb_tok = NCT("cb_tok"), cb_tok2 = NCT("cb_tok2"),
-                              cb_ido = NCT("cb_ido"), cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"), cb_h = NCT("cb_h"),
-                              cb_hx = NCT("cb_hx"), cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
+                              cb_ido = NCT("cb_ido"), cb_tk = NCT("cb_tk"), cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"),
+                              cb_h = NCT("cb_h"), cb_hx = NCT("cb_hx"), cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
 };
 constexpr uint32_t SEM_XM = NCT("sem_xm"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
                    SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
@@ -63,7 +63,6 @@ void kernel_main() {
     }
     const uint32_t s_xm = get_semaphore(SEM_XM), s_rp = get_semaphore(SEM_RP), s_rl = get_semaphore(SEM_RL),
                    s_rw = get_semaphore(SEM_RW), s_po = get_semaphore(SEM_PO), s_rq = get_semaphore(SEM_RQ);
-    // xm role: xrect = [leader, first tile, ntiles, x0, y0, x1, y1, n]
     stamp<C::cb_ts>(0);
 #endif
 
@@ -98,17 +97,19 @@ void kernel_main() {
     }
     // ------------------------------------------------------------------ xm arrival
     if constexpr (Role::router || Role::exp) {
-        if (xrect[0]) {
+        // xrect = [readers in my column, my first tile, my ntiles, column rect (5, incl. me), above (5), below (5)]
+        if (xrect[2]) {
             const uint32_t a = get_write_ptr(C::cb_xm) + xrect[1] * 2048;
             read_pages(a_xm, C::cb_xm, xrect[1], xrect[1], xrect[2], 1);
             noc_async_read_barrier();
-            moe::mcast_rects(xrect + 3, 1, a, xrect[2] * 2048);
+            noc_async_write_multicast_loopback_src(
+                a, mc_addr(xrect[3], xrect[4], xrect[5], xrect[6], a), xrect[2] * 2048, xrect[7]);
             noc_async_write_barrier();
-            moe::mcast_sem_rects(xrect + 3, 1, s_xm);
+            moe::mcast_sem_rects(xrect + 8, 2, s_xm);
+            moe::sem_inc_self(s_xm);
             noc_async_atomic_barrier();
-        } else {
-            wait_sem(s_xm, 1);
         }
+        wait_sem(s_xm, xrect[0]);
         cb_reserve_back(C::cb_xm, moe::KT);
         cb_push_back(C::cb_xm, moe::KT);
         stamp<C::cb_ts>(1);
@@ -127,21 +128,10 @@ void kernel_main() {
         cb_reserve_back(C::cb_lg, 9);
         cb_push_back(C::cb_lg, 9);
         stamp<C::cb_ts>(2);
-        // routing of odd rows (BRISC does the even rows)
-        cb_wait_front(C::cb_sel, 1);
-        if (forced) {
-            cb_wait_front(C::cb_fid, 1);
+        // routing: top-8 of logit columns 128..255 (BRISC scans 0..127 and merges)
+        if (!forced) {
+            moe::topk_half(1, B, get_read_ptr(C::cb_lg), get_write_ptr(C::cb_tk));
         }
-        moe::route_rows(
-            1,
-            2,
-            B,
-            forced,
-            get_read_ptr(C::cb_lg),
-            get_read_ptr(C::cb_sel),
-            get_read_ptr(C::cb_fid),
-            get_write_ptr(C::cb_ido),
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_ido) + 264 * 4));
         cb_reserve_back(C::cb_tok2, 1);
         cb_push_back(C::cb_tok2, 1);
         stamp<C::cb_ts>(6);
@@ -236,27 +226,23 @@ void kernel_main() {
         moe::mcast_rects(exp_rects, 2, a_c, 32 * 2048);
         cb_wait_front(C::cb_lg, 9);
         stamp<C::cb_ts>(3);
-        cb_wait_front(C::cb_sel, 1);
-        if (forced) {
+        const uint32_t a_ido = get_write_ptr(C::cb_ido);
+        if (!forced) {
+            moe::topk_half(0, B, get_read_ptr(C::cb_lg), get_write_ptr(C::cb_tk));
+        } else {
             cb_wait_front(C::cb_fid, 1);
         }
-        const uint32_t a_ido = get_write_ptr(C::cb_ido);
-        moe::route_rows(
-            0,
-            2,
+        cb_wait_front(C::cb_sel, 1);
+        cb_wait_front(C::cb_tok2, 1);
+        moe::route_merge(
             B,
             forced,
             get_read_ptr(C::cb_lg),
+            get_write_ptr(C::cb_tk),
             get_read_ptr(C::cb_sel),
             get_read_ptr(C::cb_fid),
             a_ido,
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
-        cb_wait_front(C::cb_tok2, 1);
-        invalidate_l1_cache();
-        moe::union_list(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)));
+            get_read_ptr(C::cb_rt));
         cb_reserve_back(C::cb_tok, 1);
         cb_push_back(C::cb_tok, 1);
         stamp<C::cb_ts>(4);

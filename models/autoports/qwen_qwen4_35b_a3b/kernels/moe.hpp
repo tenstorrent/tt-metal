@@ -89,68 +89,95 @@ FORCE_INLINE uint32_t f32_off(uint32_t b, uint32_t c) {
     return (((b >> 4) << 1) + (c >> 4)) * 256 + (b & 15) * 16 + (c & 15);
 }
 
-// Top-8 of row b over 256 logits (8 fp32 tiles at lg). ids sorted by descending logit; ties keep the lower id.
-FORCE_INLINE void topk_row(const uint32_t* lg, uint32_t b, uint32_t* ids, uint32_t* vals) {
-    uint32_t kk[TOPK];
+// Top-8 keys of row b over logit columns [c0, c0 + nc) (fp32 tiles at lg) -> kk/ids sorted by descending key;
+// ties keep the lower id. Keys: fp32 bits mapped to an unsigned order-preserving key.
+FORCE_INLINE void topk_scan(const uint32_t* lg, uint32_t b, uint32_t c0, uint32_t nc, uint32_t* kk, uint32_t* ids) {
     for (uint32_t i = 0; i < TOPK; i++) {
         kk[i] = 0;
         ids[i] = 0;
     }
     uint32_t thr = 0;
     const uint32_t fr = (b >> 4) << 1, rr = (b & 15) * 16;
-    for (uint32_t t = 0; t < 8; t++) {
-        for (uint32_t h = 0; h < 2; h++) {
-            const uint32_t* p = lg + t * 1024 + (fr + h) * 256 + rr;
-            const uint32_t c0 = t * 32 + h * 16;
-#pragma GCC unroll 16
-            for (uint32_t c = 0; c < 16; c++) {
-                const uint32_t k = fkey(p[c]);
-                if (k > thr) {
-                    uint32_t j = TOPK - 1;
-                    while (j > 0 && kk[j - 1] < k) {
-                        kk[j] = kk[j - 1];
-                        ids[j] = ids[j - 1];
-                        j--;
-                    }
-                    kk[j] = k;
-                    ids[j] = c0 + c;
-                    thr = kk[TOPK - 1];
+    for (uint32_t c = c0; c < c0 + nc; c += 16) {
+        const uint32_t* p = lg + (c >> 5) * 1024 + (fr + ((c >> 4) & 1)) * 256 + rr;
+        for (uint32_t i = 0; i < 16; i++) {
+            const uint32_t u = p[i];
+            const uint32_t k = u ^ ((uint32_t)((int32_t)u >> 31) | 0x80000000u);
+            if (k > thr) {
+                uint32_t j = TOPK - 1;
+                while (j > 0 && kk[j - 1] < k) {
+                    kk[j] = kk[j - 1];
+                    ids[j] = ids[j - 1];
+                    j--;
                 }
+                kk[j] = k;
+                ids[j] = c + i;
+                thr = kk[TOPK - 1];
             }
         }
     }
-    for (uint32_t i = 0; i < TOPK; i++) {
-        vals[i] = lg[(ids[i] >> 5) * 1024 + f32_off(b, ids[i] & 31)];
+}
+FORCE_INLINE uint32_t unkey(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k; }
+
+// Half h of the routing scan (h = 0: BRISC, columns 0..127; h = 1: NCRISC, columns 128..255) for rows b < B:
+// scratch tk[(h * 32 + b) * 16 + 0..7] = keys, [+ 8..15] = ids.
+FORCE_INLINE void topk_half(uint32_t h, uint32_t B, uint32_t a_lg_l1, uint32_t a_tk_l1) {
+    invalidate_l1_cache();
+    const uint32_t* lg = reinterpret_cast<const uint32_t*>(a_lg_l1);
+    volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_tk_l1);
+    uint32_t kk[TOPK], ids[TOPK];
+    for (uint32_t b = 0; b < B; b++) {
+        topk_scan(lg, b, h * 128, 128, kk, ids);
+        volatile tt_l1_ptr uint32_t* o = tk + (h * 32 + b) * 16;
+        for (uint32_t i = 0; i < TOPK; i++) {
+            o[i] = kk[i];
+            o[8 + i] = ids[i];
+        }
     }
 }
 
-// Routing of rows b = b0, b0 + step, ... < B: selected logits -> sel tile row b (cols 0..7), ids -> ido[b*8 + i],
-// union bitmap (8 words) -> bm.
-FORCE_INLINE void route_rows(
-    uint32_t b0,
-    uint32_t step,
+// Routing of rows b < B (BRISC, after both halves): merge the two top-8 lists (or take the forced ids), write the
+// selected logits into the sel tile (row b, cols 0..7), the ids into ido[b*8 + i], and the union list into rt
+// (rt[0] = U, rt[1..U] ascending ids).
+FORCE_INLINE void route_merge(
     uint32_t B,
     bool forced,
     uint32_t a_lg_l1,
+    uint32_t a_tk_l1,
     uint32_t a_sel_l1,
     uint32_t a_fid_l1,
     uint32_t a_ido_l1,
-    volatile tt_l1_ptr uint32_t* bm_out) {
+    uint32_t a_rt_l1) {
     invalidate_l1_cache();
-    const uint32_t* lg = reinterpret_cast<const uint32_t*>(a_lg_l1);
+    const volatile tt_l1_ptr uint32_t* lg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_lg_l1);
+    const volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_tk_l1);
     volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_sel_l1);
     const volatile tt_l1_ptr uint32_t* fid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_fid_l1);
     volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido_l1);
+    volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_rt_l1);
     uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint32_t ids[TOPK], vals[TOPK];
-    for (uint32_t b = b0; b < B; b += step) {
+    for (uint32_t b = 0; b < B; b++) {
+        uint32_t ids[TOPK], vals[TOPK];
         if (forced) {
             for (uint32_t i = 0; i < TOPK; i++) {
                 ids[i] = fid[b * TOPK + i] & 255;
                 vals[i] = lg[(ids[i] >> 5) * 1024 + f32_off(b, ids[i] & 31)];
             }
         } else {
-            topk_row(lg, b, ids, vals);
+            const volatile tt_l1_ptr uint32_t* x = tk + b * 16;
+            const volatile tt_l1_ptr uint32_t* y = tk + (32 + b) * 16;
+            uint32_t i0 = 0, i1 = 0;
+            for (uint32_t i = 0; i < TOPK; i++) {
+                if (x[i0] >= y[i1]) {  // equal keys: half 0 has the lower id
+                    vals[i] = unkey(x[i0]);
+                    ids[i] = x[8 + i0];
+                    i0++;
+                } else {
+                    vals[i] = unkey(y[i1]);
+                    ids[i] = y[8 + i1];
+                    i1++;
+                }
+            }
         }
         for (uint32_t i = 0; i < TOPK; i++) {
             const uint32_t e = ids[i];
@@ -159,17 +186,9 @@ FORCE_INLINE void route_rows(
             bm[e >> 5] |= 1u << (e & 31);
         }
     }
-    for (uint32_t w = 0; w < 8; w++) {
-        bm_out[w] = bm[w];
-    }
-}
-
-// union of two bitmaps -> rt (rt[0] = U, rt[1..U] ascending ids)
-FORCE_INLINE void union_list(
-    const volatile tt_l1_ptr uint32_t* bm0, const volatile tt_l1_ptr uint32_t* bm1, volatile tt_l1_ptr uint32_t* rt) {
     uint32_t U = 0;
     for (uint32_t w = 0; w < 8; w++) {
-        uint32_t m = bm0[w] | bm1[w];
+        uint32_t m = bm[w];
         while (m) {
             const uint32_t bit = __builtin_ctz(m);
             m &= m - 1;
