@@ -215,6 +215,9 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 20:5xZ b16bisect: same code, same load, same speed (7d6ee11 with 4 prompts 17.178 ms vs c37053a 17.212 ms); 16
+  distinct prompts 21.191 ms. Not a regression. Open: served 16 users 25.1 ms/token vs generator 21.2 ms/step
+  (~4 ms: sampler at B=16, host, longer contexts) - to be profiled on the served path.
 - 20:41Z served_b16 (9edcbb3, MAX_NUM_SEQS=16, interim MQA at B=16): server up in 130 s, no hang, host share 0.0.
   | batch | prompt | TTFT mean / max | ms/token | tok/s/user | total tok/s |
   | 1 | 128 | 99 / 100 ms | 14.63 | 68.3 | 65.4 |
