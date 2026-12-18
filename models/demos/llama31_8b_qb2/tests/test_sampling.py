@@ -17,7 +17,7 @@ def make_generator(batch=1):
     generator.mesh_device = None
     generator.max_batch_size = batch
     generator.model = SimpleNamespace(supported_context=131072)
-    generator.sampler = SimpleNamespace(reset_params=Mock(), seeds_tt_tensor=object())
+    generator.sampler = SimpleNamespace(reset_params=Mock(), seeds_tt_tensor=object(), ttnn_sampler=None)
     generator._copy = Mock()
     return generator
 
@@ -106,7 +106,6 @@ def test_sampler_limit_tracks_the_installed_sampler(monkeypatch):
         generator = make_generator(batch=32)
         generator.model.vocab_size = 128256
         generator.model.padded_vocab_size = 131072
-        generator.sampler.ttnn_sampler = None
         generator.sampling_mode = "split"
         return generator
 
