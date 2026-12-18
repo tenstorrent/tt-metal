@@ -22,6 +22,8 @@ from helpers.llk_params import (
     Transpose,
 )
 
+from .sfpu import Typecast
+
 if TYPE_CHECKING:
     from .arch import ArchProfile
     from .golden import Golden
@@ -56,7 +58,8 @@ class DataCopySpec:
     `unpack_to_dest` is the harness's flag, when the test sets it itself.
     `broadcast` is the kernel's ``BROADCAST_TYPE``. `acc_to_dest` copies two
     operands into one Dest, the second overwriting the first or, with True,
-    adding onto it. None copies one operand.
+    adding onto it. None copies one operand. `sfpu` runs that SFPU op on each
+    tile in Dest before the pack.
     """
 
     data_copy_type: Optional[DataCopyType] = None
@@ -67,6 +70,7 @@ class DataCopySpec:
     unpack_to_dest: Optional[bool] = None
     broadcast: BroadcastType = BroadcastType.None_
     acc_to_dest: Optional[bool] = None
+    sfpu: Optional[Typecast] = None
     OP: ClassVar[Op] = Op.DataCopy
 
     def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
@@ -80,6 +84,7 @@ class DataCopySpec:
             unpack_to_dest=self.unpack_to_dest,
             broadcast=self.broadcast,
             acc_to_dest=self.acc_to_dest,
+            sfpu=self.sfpu,
         )
 
 
