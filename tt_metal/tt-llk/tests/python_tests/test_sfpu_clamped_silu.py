@@ -24,10 +24,10 @@ provides an init.
 
 import torch
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM, round_to_dest_width
-from helpers.llk_params import DestAccumulation, format_dict
+from helpers.llk_params import format_dict
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
@@ -63,13 +63,6 @@ BETAS = [1.0, 2.0]
 # Zeros are avoided for SiTU because of the way tanh is computed.
 CLAMP_RANGES = [(-10.0, 10.0), (-3.0, 3.0), (-0.5, 0.5)]
 SITU_RANGES = [(-8.0, 8.0), (-2.0, 2.0)]
-
-
-def _valid_dest_acc(formats):
-    # A Float32 input unpacks to Dest here, which needs a 32-bit Dest.
-    if formats.input.is_32_bit():
-        return [DestAccumulation.Yes]
-    return get_valid_dest_accumulation_modes(formats)
 
 
 def _op_ranges(op):
@@ -186,7 +179,7 @@ def _run(
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=_valid_dest_acc,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     op=ALL_OPS,
     scalars=lambda op: _op_scalars(op),
     input_range=lambda op: _op_ranges(op),

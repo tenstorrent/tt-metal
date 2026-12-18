@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import torch
 from conftest import skip_for_quasar, skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TILE_DIM, truncate_to_bfloat16
 from helpers.llk_params import DestAccumulation
@@ -58,13 +58,6 @@ SATURATED_ABS = 6.0
 CAPS = [30.0, 1.0, 0.5]
 
 
-def _valid_dest_acc(formats):
-    # A Float32 input unpacks to Dest here, which needs a 32-bit Dest.
-    if formats.input.is_32_bit():
-        return [DestAccumulation.Yes]
-    return get_valid_dest_accumulation_modes(formats)
-
-
 def _logit_softcap_golden(input_tensor, cap: float, dest_acc):
     y = cap * torch.tanh(input_tensor.to(torch.float32))
     if dest_acc == DestAccumulation.Yes:
@@ -90,7 +83,7 @@ def _assert_matches(golden, res, output_format, flat: bool, context: str) -> Non
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=_valid_dest_acc,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     input_range=INPUT_RANGES,
     cap=CAPS,
 )

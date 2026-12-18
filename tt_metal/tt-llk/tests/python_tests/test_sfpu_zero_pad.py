@@ -13,10 +13,10 @@ VALID_ROWS and TOTAL_ROWS have to be even.
 
 import torch
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import ELEMENTS_PER_TILE
-from helpers.llk_params import DestAccumulation, format_dict
+from helpers.llk_params import format_dict
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
@@ -27,13 +27,6 @@ FORMATS = input_output_formats([DataFormat.Float16_b, DataFormat.Float32])
 
 SFPU_ROW_ELEMENTS = 32
 SFPU_ROWS_PER_TILE = ELEMENTS_PER_TILE // SFPU_ROW_ELEMENTS
-
-
-def _valid_dest_acc(formats):
-    # A Float32 input unpacks to Dest here, which needs a 32-bit Dest.
-    if formats.input.is_32_bit():
-        return [DestAccumulation.Yes]
-    return get_valid_dest_accumulation_modes(formats)
 
 
 def _zero_pad_golden(tile, valid_rows: int, total_rows: int):
@@ -131,7 +124,7 @@ def _run(
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=_valid_dest_acc,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     row_range=ROW_RANGES,
 )
 def test_sfpu_zero_pad(

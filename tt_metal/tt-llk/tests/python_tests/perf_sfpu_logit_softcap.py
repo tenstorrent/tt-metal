@@ -3,6 +3,7 @@
 
 import pytest
 from conftest import skip_for_wormhole
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import DestAccumulation
 from helpers.param_config import parametrize
@@ -11,7 +12,6 @@ from test_sfpu_logit_softcap import (
     CAPS,
     FORMATS,
     INPUT_RANGES,
-    _valid_dest_acc,
 )
 from test_sfpu_logit_softcap import test_sfpu_logit_softcap as _test_sfpu_logit_softcap
 
@@ -20,7 +20,7 @@ from test_sfpu_logit_softcap import test_sfpu_logit_softcap as _test_sfpu_logit_
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=_valid_dest_acc,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     # input_range is stimulus-only; value_bits already records cap.
     input_range=[INPUT_RANGES[0]],
     cap=CAPS,

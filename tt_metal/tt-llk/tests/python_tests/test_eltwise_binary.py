@@ -309,7 +309,7 @@ def _accumulated_output_dimensions(
 
 
 def _fp32_dest_pair(formats):
-    """32-bit DEST when either operand format or the output is Float32."""
+    """Pairs the dest_acc=Yes sweep keeps: Float32 on either side."""
     return (
         formats.input_format == DataFormat.Float32
         or formats.output_format == DataFormat.Float32

@@ -77,6 +77,14 @@ def get_valid_dest_accumulation_modes(formats):
     return [DestAccumulation.No, DestAccumulation.Yes]
 
 
+def get_valid_dest_accumulation_modes_unpack_to_dest(formats):
+    """:func:`get_valid_dest_accumulation_modes` for a test that unpacks a 32-bit input
+    straight to Dest: that path needs a 32-bit Dest, so dest_acc=Yes."""
+    if formats.input_format.is_32_bit():
+        return [DestAccumulation.Yes]
+    return get_valid_dest_accumulation_modes(formats)
+
+
 def distinct_dest_accumulation_modes(formats, modes):
     """Drop dest_acc modes that TestConfig normalizes onto another requested mode.
 
