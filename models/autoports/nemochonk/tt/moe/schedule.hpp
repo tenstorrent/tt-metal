@@ -30,3 +30,7 @@ constexpr uint32_t expert_packet = (NEMO_MOE_SCHEDULE & (1 << 20) ? 8 : 4) * 108
 // per bank (2), or one W1 leader for the entire bank (3).
 constexpr uint32_t decision_tree = (NEMO_MOE_SCHEDULE >> 25) & 3;
 static_assert(!decision_tree || !(early_weights || split_decision));
+
+// Bit i of the mask starts shared projection i on every bank in
+// parallel with the gate. All other readers wait for gate completion.
+constexpr uint32_t eager_shared = (NEMO_MOE_SCHEDULE >> 27) & 15;

@@ -112,18 +112,21 @@ class Group:
         columns = 192 if correction else 96
 
         credits = layer.credits[0 if up else 1] if rows == 16 else 3
-        alias = rows == 16 and layer.cache_level >= 3 and role in (GATE, LATENT)
+        cache_level = layer.cache_level
+        if cache_level is None:
+            cache_level = 4 if striped and reuse else 2
+        alias = rows == 16 and cache_level >= 3 and role in (GATE, LATENT)
         if alias:
             assert striped and reuse
         if reuse and role != SHARED:
             assert 2 <= credits <= 12
             depth = 17 if up else 13
-            if rows == 16 and layer.cache_level:
+            if rows == 16 and cache_level:
                 # The gate also owns two 96-tile activation streams. Only
                 # the dedicated W1 columns have room for 22 entries.
-                depth = (22 if role == EXPERT and layer.cache_level >= 2 else 18) if up else 16
+                depth = (22 if role == EXPERT and cache_level >= 2 else 18) if up else 16
                 if alias:
-                    depth = (22 if up else 18) if layer.cache_level == 3 else (24 if up else 19)
+                    depth = (22 if up else 18) if cache_level == 3 else (24 if up else 19)
 
         def kernel(name, config, values):
             return ttnn.KernelDescriptor(

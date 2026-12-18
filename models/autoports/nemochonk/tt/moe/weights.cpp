@@ -35,11 +35,16 @@ void kernel_main() {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
         }
         if constexpr (role == shared && gate_before_shared) {
-            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
+            if (!(eager_shared & (1u << offset))) {
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
+            }
         }
         pull<1, 96, 2048>(src);
         if constexpr (role == gate && gate_before_shared) {
             for (uint32_t j = 0; j < 2; ++j) {
+                if (eager_shared & (1u << (2 * offset + j))) {
+                    continue;
+                }
                 const auto xy = get_arg_val<uint32_t>(7 + j);
                 noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(5)), 1);
             }

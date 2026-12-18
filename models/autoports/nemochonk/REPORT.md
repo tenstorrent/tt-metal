@@ -1,4 +1,4 @@
-Current item: Attribute scatter completion to the last of all routed lanes and rebalance after W2 overlap | Started 2026-12-18T12:28:24Z | Next: Qualify served latency, cache integrity and expert schedule | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Adopt larger B16 stripe cache and vary the B1 shared projection release | Started 2026-12-18T12:30:23Z | Next: Verify 4096 tracing and mixed host sampling by default | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -8,7 +8,7 @@ Validation is in progress on all four chips. These checkpoints span different co
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 7.739/7.986 ms (68.53/67.85%) at 03f0c61f7a. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
+| Sampled decode on seeded KV | B1 4096/32768 took 7.739/7.986 ms (68.53/67.85%) at 03f0c61f7a. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 23.860/25.017 ms (64.85/64.95%) at 07338bcae5. | Close residual gaps, particularly long attention. |
 | Cold prompt through adapter | a447febe31 T128/4096/32768 in 0.06074/0.63959/5.50049 s (4.00/12.36/11.67% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
@@ -703,3 +703,7 @@ Sixteen short prompts per physical 2048 trace. Of fourteen bursts, ten split 1+1
 Run SWE short together with eight-user solver geometry 131072 context, 524288 requested KV, 16 recurrent snapshots, 2048 chunks. Native stock images as in the earlier two individual checks. Neither raw task nor prompt token policy is modified. Estimate 0.20 h device time plus 0.08 h CPU verification. Compare generated token throughput, cache restoration, response validity, verifier result and host sampling. The first run of each individual problem already passed. This also exercises the global resume and mixed sampling policies, with concurrent tool feedback.
 
 12:28 UTC. Correction to 12:18 timing attribution. The 1475 µs gap on L5 in 1797596074 is from the representative lane 0. The 24 bank and lane timestamps put lane 1 at 10564 and lane 2 at 10650 vs sum at 10720. Only ~70 µs exposed in the sum, not 1475. In 1797596626 T4096 balance 5, lane 0 trails start by 9836 vs 10350 for lane 2. Since shared readout formerly hid the effect of rebalancing and the split schedule allows this to surface, remeasure with split shared on. Estimate 0.08 h. Perfectly balancing the unsplit 9049/10339/10400 finish times could recover ~470 µs. Measure median over chips of latest scatter from all 24 channels and their individual stall attribution.
+
+12:30 UTC. 1797596915 07338bcae5 B16 cache level 4 all 716800 IDs match 1797590741. Feedback 4096/32768 23.8602/25.0173 ms 64.847/64.946%, gains 0.295/0.279 ms vs 0.37 expected. Forward on repeated seeded rows 19.526/20.418 ms. Adopt the larger cache on striped B16 reuse schedules. HTTP probes next.
+
+B1 gate priority estimate 0.09 h. The original 1797593620 timeline showed gate weights ending 25.3 µs, latent 30.0, shared projection 53.7 vs 15.36 µs gate+latent and 49.15 µs total initial DRAM. Launch one or two of four shared reads per bank with the gate to recover up to 4.6 µs at the likely cost of later routing. Test every singleton, paired release and full competition against baseline. Reject if expert stalls dominate.

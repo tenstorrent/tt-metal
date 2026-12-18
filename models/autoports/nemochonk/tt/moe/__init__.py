@@ -282,7 +282,7 @@ class MoE:
     tail_tiles = True
     striped = True
     reuse = None
-    cache_level = 2
+    cache_level = None  # use spare projection storage in the striped 16-row layout
     evict = False
     credits = (3, 3)
 
