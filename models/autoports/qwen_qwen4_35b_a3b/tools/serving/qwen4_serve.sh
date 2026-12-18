@@ -28,12 +28,17 @@ TT_ADDITIONAL_CONFIG=${TT_ADDITIONAL_CONFIG:-$DEF_TT}
 [ -f "$CFG/config.json" ] || python "$M/tools/serving/make_served_config.py" "$SNAP" "$CFG"
 echo "[serve] $(date -u +%FT%TZ) backend=$QWEN4_DECODE_BACKEND port=$PORT max_model_len=$MAX_MODEL_LEN tt=$TT_ADDITIONAL_CONFIG"
 
+# --enable-prompt-embeds: the only switch that makes vLLM 0.32's chat path call apply_chat_template(tokenize=True),
+# i.e. the reference encoding_qwen4 ids; without it vLLM renders text and re-tokenizes it (control-token strings in
+# content become control tokens, segment boundaries merge): SERVING_NOTES 7.5. The TT platform still rejects
+# actual prompt_embeds inputs.
 python -m vllm.entrypoints.openai.api_server --model "$SNAP" --hf-config-path "$CFG" \
   --served-model-name Qwen/Qwen4-35B-A3B --tokenizer "$SNAP" --trust-remote-code \
   --chat-template "$SNAP/tokenizer-compat/chat_template.jinja" --host 127.0.0.1 --port "$PORT" \
   --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 32 --block-size 64 --max-num-batched-tokens 8192 \
   --async-scheduling --enable-prefix-caching --enable-prompt-tokens-details \
   --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --enable-prompt-embeds \
   --additional-config "$TT_ADDITIONAL_CONFIG" ${EXTRA_ARGS:-} &
 SPID=$!
 
