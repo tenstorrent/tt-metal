@@ -199,6 +199,106 @@ FORCE_INLINE void route_merge(
     rt[0] = U;
 }
 
+// ---- distributed top-k: router q=0 core of logit tile n (n < 8) computes per-row top-8 of its 32 columns and
+// sends (keys[8], ids[8]) per row to the hub's cb_tk at [(n * 32 + b) * 16]; the hub merges the 8 sorted lists.
+FORCE_INLINE void topk_tile_row(const uint32_t* t, uint32_t n, uint32_t b, volatile tt_l1_ptr uint32_t* o) {
+    uint32_t kk[TOPK], ids[TOPK];
+    for (uint32_t i = 0; i < TOPK; i++) {
+        kk[i] = 0;
+        ids[i] = 0;
+    }
+    uint32_t thr = 0;
+    const uint32_t fr = (b >> 4) << 1, rr = (b & 15) * 16;
+    for (uint32_t h = 0; h < 2; h++) {
+        const uint32_t* p = t + (fr + h) * 256 + rr;
+        for (uint32_t i = 0; i < 16; i++) {
+            const uint32_t u = p[i];
+            const uint32_t k = u ^ ((uint32_t)((int32_t)u >> 31) | 0x80000000u);
+            if (k > thr) {
+                uint32_t j = TOPK - 1;
+                while (j > 0 && kk[j - 1] < k) {
+                    kk[j] = kk[j - 1];
+                    ids[j] = ids[j - 1];
+                    j--;
+                }
+                kk[j] = k;
+                ids[j] = n * 32 + h * 16 + i;
+                thr = kk[TOPK - 1];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < TOPK; i++) {
+        o[i] = kk[i];
+        o[8 + i] = ids[i];
+    }
+}
+// rows b = b0, b0 + 2, ... < B of logit tile n (at a_t) -> hub cb_tk (address a_tk there), then one increment of sem
+FORCE_INLINE void topk_tile_send(
+    uint32_t a_t,
+    uint32_t n,
+    uint32_t b0,
+    uint32_t B,
+    uint32_t a_scr,
+    uint32_t hx,
+    uint32_t hy,
+    uint32_t a_tk,
+    uint32_t sem) {
+    invalidate_l1_cache();
+    const uint32_t* t = reinterpret_cast<const uint32_t*>(a_t);
+    volatile tt_l1_ptr uint32_t* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_scr);
+    for (uint32_t b = b0; b < B; b += 2) {
+        topk_tile_row(t, n, b, scr + b * 16);
+        noc_async_write(a_scr + b * 64, get_noc_addr(hx, hy, a_tk + (n * 32 + b) * 64), 64);
+    }
+    noc_async_write_barrier();
+    noc_semaphore_inc(get_noc_addr(hx, hy, sem), 1);
+    noc_async_atomic_barrier();
+}
+// hub: merge the 8 candidate lists of rows b = b0, b0 + 2, ... < B -> sel row b (selected logits), ido, bitmap
+FORCE_INLINE void topk_merge_rows(
+    uint32_t b0, uint32_t B, uint32_t a_tk, uint32_t a_sel, uint32_t a_ido, volatile tt_l1_ptr uint32_t* bm_out) {
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr uint32_t* tk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_tk);
+    volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_sel);
+    volatile tt_l1_ptr uint32_t* ido = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido);
+    uint32_t bm[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t b = b0; b < B; b += 2) {
+        uint32_t pos[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < TOPK; i++) {
+            uint32_t best = 0, bk = 0;
+            for (uint32_t n = 0; n < 8; n++) {  // equal keys: the lower n (lower ids) wins
+                const uint32_t k = pos[n] < TOPK ? tk[(n * 32 + b) * 16 + pos[n]] : 0;
+                if (k > bk) {
+                    bk = k;
+                    best = n;
+                }
+            }
+            const uint32_t e = tk[(best * 32 + b) * 16 + 8 + pos[best]];
+            pos[best]++;
+            ido[b * TOPK + i] = e;
+            sel[f32_off(b, i)] = unkey(bk);
+            bm[e >> 5] |= 1u << (e & 31);
+        }
+    }
+    for (uint32_t w = 0; w < 8; w++) {
+        bm_out[w] = bm[w];
+    }
+}
+FORCE_INLINE void union_list(
+    const volatile tt_l1_ptr uint32_t* bm0, const volatile tt_l1_ptr uint32_t* bm1, volatile tt_l1_ptr uint32_t* rt) {
+    uint32_t U = 0;
+    for (uint32_t w = 0; w < 8; w++) {
+        uint32_t m = bm0[w] | bm1[w];
+        while (m) {
+            const uint32_t bit = __builtin_ctz(m);
+            m &= m - 1;
+            rt[1 + U] = w * 32 + bit;
+            U++;
+        }
+    }
+    rt[0] = U;
+}
+
 // dense W[b, ids[b][i]] = ws[b, i] (W pre-zeroed by TRISC)
 FORCE_INLINE void scatter_weights(uint32_t B, uint32_t a_ws_l1, uint32_t a_ido_l1, uint32_t a_W_l1) {
     invalidate_l1_cache();
@@ -273,6 +373,19 @@ template <MathFidelity F>
 ALWI void mm_f(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst) {
     UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
     MATH((llk_math_matmul<F, MM_THROTTLE>(dst)));
+}
+
+// block variant: in1 tiles i1 .. i1 + ct - 1 -> DEST dst .. dst + ct - 1 (srcB = in0 tile loaded once)
+template <MathFidelity F>
+ALWI void mmb_init_f(uint32_t in0, uint32_t in1, uint32_t ct) {
+    state_configure(in1, in0, __builtin_LINE());
+    UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0, ct, 1, 1)));
+    MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, 0, ct, 1)));
+}
+template <MathFidelity F>
+ALWI void mmb_f(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t dst, uint32_t ct) {
+    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1, ct, 1, 1)));
+    MATH((llk_math_matmul<F, MM_THROTTLE>(dst, ct, 1)));
 }
 
 // ---- router core: partial logits over K tiles [16q, 16q+16) for one N tile. The q = 0 core adds the 3 other
@@ -395,12 +508,11 @@ ALWI void gu_item(uint32_t wt, uint32_t ws) {
     constexpr uint32_t BT = 2 * KB;
     tile_regs_acquire();
     cfg_mm(C::cb_xm, C::cb_gu, C::cb_h);
-    mm_init_f<MathFidelity::HiFi2>(C::cb_xm, C::cb_gu);
+    mmb_init_f<MathFidelity::HiFi2>(C::cb_xm, C::cb_gu, 2);
     for (uint32_t k0 = 0; k0 < KT; k0 += KB) {
         cb_wait_front(C::cb_gu, BT);
         for (uint32_t kk = 0; kk < KB; kk++) {
-            mm_f<MathFidelity::HiFi2>(C::cb_xm, C::cb_gu, k0 + kk, 2 * kk, 0);
-            mm_f<MathFidelity::HiFi2>(C::cb_xm, C::cb_gu, k0 + kk, 2 * kk + 1, 1);
+            mmb_f<MathFidelity::HiFi2>(C::cb_xm, C::cb_gu, k0 + kk, 2 * kk, 0, 2);  // gate -> 0, up -> 1
         }
         cb_pop_front(C::cb_gu, BT);
     }
@@ -444,11 +556,9 @@ ALWI void dn_item(bool first, bool last) {
             }
         }
         cfg_mm(C::cb_hx, C::cb_dn, out);
-        mm_init_f<MathFidelity::HiFi2>(C::cb_hx, C::cb_dn);
+        mmb_init_f<MathFidelity::HiFi2>(C::cb_hx, C::cb_dn, 4);
         for (uint32_t k = 0; k < 8; k++) {
-            for (uint32_t i = 0; i < 4; i++) {
-                mm_f<MathFidelity::HiFi2>(C::cb_hx, C::cb_dn, k, k * 8 + 4 * p + i, i);
-            }
+            mmb_f<MathFidelity::HiFi2>(C::cb_hx, C::cb_dn, k, k * 8 + 4 * p, 0, 4);
         }
         tile_regs_commit();
         tile_regs_wait();

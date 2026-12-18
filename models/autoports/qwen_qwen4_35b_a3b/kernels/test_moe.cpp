@@ -20,12 +20,13 @@ struct C {
                               cb_rq = NCT("cb_rq"), cb_wr = NCT("cb_wr"), cb_rpo = NCT("cb_rpo"), cb_lg = NCT("cb_lg"),
                               cb_sel = NCT("cb_sel"), cb_ws = NCT("cb_ws"), cb_p = NCT("cb_p"), cb_s = NCT("cb_s"),
                               cb_fid = NCT("cb_fid"), cb_tok = NCT("cb_tok"), cb_tok2 = NCT("cb_tok2"),
-                              cb_ido = NCT("cb_ido"), cb_tk = NCT("cb_tk"), cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"),
-                              cb_h = NCT("cb_h"), cb_hx = NCT("cb_hx"), cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
+                              cb_ido = NCT("cb_ido"), cb_tk = NCT("cb_tk"), cb_tks = NCT("cb_tks"),
+                              cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"), cb_h = NCT("cb_h"), cb_hx = NCT("cb_hx"),
+                              cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
 };
 constexpr uint32_t SEM_XM = NCT("sem_xm"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
                    SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
-                   SEM_RQ = NCT("sem_rq");
+                   SEM_RQ = NCT("sem_rq"), SEM_TK = NCT("sem_tk");
 constexpr uint32_t KB = NCT("gu_kb");           // k-steps per gate/up block (block = 2*KB tiles)
 constexpr uint32_t GU_NBLK = NCT("gu_nblk");    // gate/up ring blocks
 constexpr uint32_t GU_DEPTH = NCT("gu_depth");  // gate/up blocks in flight
@@ -62,7 +63,8 @@ void kernel_main() {
         xrect[i] = get_arg_val<uint32_t>(pi++);
     }
     const uint32_t s_xm = get_semaphore(SEM_XM), s_rp = get_semaphore(SEM_RP), s_rl = get_semaphore(SEM_RL),
-                   s_rw = get_semaphore(SEM_RW), s_po = get_semaphore(SEM_PO), s_rq = get_semaphore(SEM_RQ);
+                   s_rw = get_semaphore(SEM_RW), s_po = get_semaphore(SEM_PO), s_rq = get_semaphore(SEM_RQ),
+                   s_tk = get_semaphore(SEM_TK);
     stamp<C::cb_ts>(0);
 #endif
 
@@ -121,6 +123,19 @@ void kernel_main() {
             wait_sem(s_rq, 3);
             cb_reserve_back(C::cb_rq, 3);
             cb_push_back(C::cb_rq, 3);
+            if (!forced && ridx / 4 < 8) {  // odd rows of the distributed top-k
+                cb_wait_front(C::cb_rpo, 1);
+                moe::topk_tile_send(
+                    get_read_ptr(C::cb_rpo),
+                    ridx / 4,
+                    1,
+                    B,
+                    get_write_ptr(C::cb_tks),
+                    hub_x,
+                    hub_y,
+                    get_write_ptr(C::cb_tk),
+                    s_tk);
+            }
         }
     }
     if constexpr (Role::hub) {
@@ -128,9 +143,20 @@ void kernel_main() {
         cb_reserve_back(C::cb_lg, 9);
         cb_push_back(C::cb_lg, 9);
         stamp<C::cb_ts>(2);
-        // routing: top-8 of logit columns 128..255 (BRISC scans 0..127 and merges)
-        if (!forced) {
-            moe::topk_half(1, B, get_read_ptr(C::cb_lg), get_write_ptr(C::cb_tk));
+        // routing: merge of the candidate lists for odd rows (BRISC: even rows, or all rows when forced)
+        {
+            volatile tt_l1_ptr uint32_t* bm =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(C::cb_ido) + 264 * 4);
+            if (!forced) {
+                wait_sem(s_tk, 16);
+                cb_wait_front(C::cb_sel, 1);
+                moe::topk_merge_rows(
+                    1, B, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm);
+            } else {
+                for (uint32_t w = 0; w < 8; w++) {
+                    bm[w] = 0;
+                }
+            }
         }
         cb_reserve_back(C::cb_tok2, 1);
         cb_push_back(C::cb_tok2, 1);
@@ -214,6 +240,18 @@ void kernel_main() {
         cb_wait_front(C::cb_rpo, 1);
         if (ridx % 4 == 0) {
             send_tiles(C::cb_rpo, 0, 1, hub_x, hub_y, C::cb_lg, ridx / 4, s_rp);
+            if (!forced && ridx / 4 < 8) {  // even rows of the distributed top-k
+                moe::topk_tile_send(
+                    get_read_ptr(C::cb_rpo),
+                    ridx / 4,
+                    0,
+                    B,
+                    get_write_ptr(C::cb_tks),
+                    hub_x,
+                    hub_y,
+                    get_write_ptr(C::cb_tk),
+                    s_tk);
+            }
         } else {
             send_tiles(C::cb_rpo, 0, 1, peer[0], peer[1], C::cb_rq, ridx % 4 - 1, s_rq);
         }
@@ -227,22 +265,34 @@ void kernel_main() {
         cb_wait_front(C::cb_lg, 9);
         stamp<C::cb_ts>(3);
         const uint32_t a_ido = get_write_ptr(C::cb_ido);
+        cb_wait_front(C::cb_sel, 1);
         if (!forced) {
-            moe::topk_half(0, B, get_read_ptr(C::cb_lg), get_write_ptr(C::cb_tk));
+            wait_sem(s_tk, 16);
+            moe::topk_merge_rows(
+                0,
+                B,
+                get_write_ptr(C::cb_tk),
+                get_read_ptr(C::cb_sel),
+                a_ido,
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4));
+            cb_wait_front(C::cb_tok2, 1);
+            moe::union_list(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 256 * 4),
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a_ido + 264 * 4),
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(C::cb_rt)));
         } else {
             cb_wait_front(C::cb_fid, 1);
+            cb_wait_front(C::cb_tok2, 1);
+            moe::route_merge(
+                B,
+                true,
+                get_read_ptr(C::cb_lg),
+                get_write_ptr(C::cb_tk),
+                get_read_ptr(C::cb_sel),
+                get_read_ptr(C::cb_fid),
+                a_ido,
+                get_read_ptr(C::cb_rt));
         }
-        cb_wait_front(C::cb_sel, 1);
-        cb_wait_front(C::cb_tok2, 1);
-        moe::route_merge(
-            B,
-            forced,
-            get_read_ptr(C::cb_lg),
-            get_write_ptr(C::cb_tk),
-            get_read_ptr(C::cb_sel),
-            get_read_ptr(C::cb_fid),
-            a_ido,
-            get_read_ptr(C::cb_rt));
         cb_reserve_back(C::cb_tok, 1);
         cb_push_back(C::cb_tok, 1);
         stamp<C::cb_ts>(4);
@@ -291,8 +341,15 @@ void kernel_main() {
         moe::rp_flush(gp);
         stamp<C::cb_ts>(7);
         cb_wait_front(C::cb_po, 8);
-        for (uint32_t m = 0; m < 8; m++) {
-            send_tiles(C::cb_po, m, 1, hct[2 * m], hct[2 * m + 1], C::cb_pin, r, s_po);
+        {  // 8 partial tiles -> HC cores j = b + 8m, slot r; one write barrier, then the 8 increments
+            const uint32_t src = get_read_ptr(C::cb_po), dst = get_write_ptr(C::cb_pin) + r * 4096;
+            for (uint32_t m = 0; m < 8; m++) {
+                noc_async_write(src + m * 4096, get_noc_addr(hct[2 * m], hct[2 * m + 1], dst), 4096);
+            }
+            noc_async_write_barrier();
+            for (uint32_t m = 0; m < 8; m++) {
+                noc_semaphore_inc(get_noc_addr(hct[2 * m], hct[2 * m + 1], s_po), 1);
+            }
         }
         noc_async_atomic_barrier();
         stamp<C::cb_ts>(8);

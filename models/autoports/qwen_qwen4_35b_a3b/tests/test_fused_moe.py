@@ -137,7 +137,8 @@ def build_program(md, t, B, forced, R, KB, NBLK, DEPTH):
         ("tok", "bf16", 1, hub_c),
         ("tok2", "bf16", 1, hub_c),
         ("ido", "bf16", 1, hub_c),
-        ("tk", "bf16", 2, hub_c),
+        ("tk", "bf16", 8, rh_c),
+        ("tks", "bf16", 1, rt_c),
         ("gu", "bfp8", NBLK * 2 * KB, ex_c),
         ("dn", "bfp8", 3 * 64, ex_c),
         ("h", "bf16", 2, ex_c),
@@ -172,8 +173,9 @@ def build_program(md, t, B, forced, R, KB, NBLK, DEPTH):
         "sem_cnt0": 5,
         "sem_crd0": 9,
         "sem_rq": 13,
+        "sem_tk": 14,
     }
-    n_sems = 14
+    n_sems = 15
     hubp = phys(ttnn.CoreCoord(*HUB))
     common = [
         t["xm"].buffer_address(),
