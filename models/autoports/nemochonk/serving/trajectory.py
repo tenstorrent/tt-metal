@@ -10,7 +10,7 @@ from .analyze import lines
 from .scan import scan
 
 
-def install_token_log(cls, path):
+def install_token_log(cls, path=None, *, timings=None):
     """Observe final engine output before vLLM splits reasoning and tool calls."""
     original = cls.chat_completion_full_generator
     if getattr(original, "_nemo_token_log", False):
@@ -21,13 +21,29 @@ def install_token_log(cls, path):
         async def observe():
             async for result in result_generator:
                 if result.finished:
-                    record = dict(
-                        id=request_id,
-                        prompt=list(map(int, result.prompt_token_ids)),
-                        outputs=[list(map(int, r.token_ids)) for r in result.outputs],
-                    )
-                    with path.open("a") as f:
-                        f.write(json.dumps(record, separators=(",", ":")) + "\n")
+                    stats = getattr(result, "metrics", None)
+                    if timings is not None and stats is not None:
+                        # first_token_latency uses the frontend clock.
+                        # Subtract monotonic core timestamps only in pairs.
+                        timing = dict(
+                            id=request_id,
+                            ttft_s=stats.first_token_latency,
+                            queue_s=stats.scheduled_ts - stats.queued_ts,
+                            prefill_s=stats.first_token_ts - stats.scheduled_ts,
+                            decode_s=stats.last_token_ts - stats.first_token_ts,
+                            preemptions=stats.num_preemptions,
+                            corrupted=stats.is_corrupted,
+                        )
+                        with timings.open("a") as f:
+                            f.write(json.dumps(timing) + "\n")
+                    if path is not None:
+                        record = dict(
+                            id=request_id,
+                            prompt=list(map(int, result.prompt_token_ids)),
+                            outputs=[list(map(int, r.token_ids)) for r in result.outputs],
+                        )
+                        with path.open("a") as f:
+                            f.write(json.dumps(record, separators=(",", ":")) + "\n")
                 yield result
 
         return await original(self, request, observe(), request_id, *args, **kwargs)

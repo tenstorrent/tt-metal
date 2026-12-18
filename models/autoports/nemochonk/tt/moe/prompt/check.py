@@ -121,6 +121,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                     g[12:24].reshape(3, 4).tolist(),
                     flush=True,
                 )
+            assert (ticks[:, 4, 11] >= ticks[:, 4, 10] + 8192).all(), "shared output overlaps timestamp buffer"
+            assert (ticks[:, 4, 15:24:4] == 0).all(), "shared timestamp guard modified"
         times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
         for i, (name, count) in enumerate(
             [("wide", 8 if Prompt.parallel else 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]

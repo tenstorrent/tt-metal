@@ -176,10 +176,14 @@ if __name__ == "__main__":
             from .chat import install
 
             install()
-            if opt.log_token_ids:
+            if opt.log_token_ids or opt.log_replies:
                 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 
                 from .trajectory import install_token_log
 
-                install_token_log(OpenAIServingChat, Path("token-ids.jsonl"))
+                install_token_log(
+                    OpenAIServingChat,
+                    Path("token-ids.jsonl") if opt.log_token_ids else None,
+                    timings=Path("request-metrics.jsonl") if opt.log_replies else None,
+                )
             main()

@@ -439,3 +439,78 @@ api-evidence.json and replies/ under the job.
   matching baseline when both fields are considered. The tests compare
   only visible text. The original suite result cannot establish diversity
   over replies that ended before the visible answer.
+
+### Controlled penalty probes
+
+Job 1797568590-75907d4f36, server exit 0, saved penalties.json. Starting
+from cmpl-aef7e85b69eda263, restrict greedy decoding to 29180 and 3794.
+The first token stayed 29180. Binary search placed the second-token bias
+transition between 13.7265625 and 13.78125. Every unpenalized control
+at 14.18125 repeated 29180. The following show the effects of changing
+one field on that same prompt.
+
+| Penalty | Value | Second at 14.18125 | Response ID suffix | Second at 15.38125 |
+| --- | ---: | ---: | --- | ---: |
+| Presence | 1.2 | 3794 | 9426ca304bdb122b | 29180 |
+| Frequency | 1.2 | 3794 | bab1930b30fc1d58 | 29180 |
+| Repetition | 1.5 | 3794 | 98abe1929493b000 | untested |
+
+This isolates a visible penalty effect for all three request fields. It
+does not change the result of the pinned upstream API suite.
+
+## SWE task and turn review
+
+From the repository root, run the CPU utility on a completed job.
+
+```sh
+python -B -m models.autoports.nemochonk.serving.review "$JOB" > "$JOB/review.json"
+python -B -m models.autoports.nemochonk.serving.review "$JOB" --task psf__requests-1142 --turn 1
+```
+
+Omit `--turn` for all replies to a task. Use `--chars 0` for complete
+reasoning, visible content, tool output and patch. Commands are always
+complete. The one-based index includes capped turns dropped from agent
+trajectories. Inspect retrieval candidates against their tool status,
+output and final patch. Review flags are leads, never automatic verdicts.
+The report preserves raw and audited score fields from the harness.
+Per-task summaries count HTTP calls and elapsed wall time from the first
+request to the last response. Gaps outside calls exclude startup and
+verification. Concurrent task spans overlap and must not be added.
+
+For non-streaming chat, `--log-replies` writes one request-metrics.jsonl
+entry per final output with available vLLM metrics. TTFT is the vLLM
+frontend latency. Weighted decode tokens/s divides all output tokens
+after each first token by summed engine first-to-last intervals.
+Per-task HTTP throughput includes first-token delay. The server summary
+retains agent wall time and aggregate throughput. Missing timings stay
+unknown. For jobs without the metrics sidecar, the separate estimated_http
+group measures request start to the first decode submission. This requires
+one matching final prefill and adjacent single-row decode, a unique
+request with that prompt length in flight, and HTTP timing bounds.
+
+The CPU replay of 1797567445-59d6729848 joined 15 replies. The legacy
+mean TTFT estimate was 2.258 s versus the recorded vLLM mean 2.158 s.
+Weighted decode was 101.03 tokens/s estimated. HTTP calls totaled
+204.68 s at 84.38 tokens/s. The entire agent run took 284.42 s at
+60.73 tokens/s. Non-final enqueue and scheduling occupied 48 ms, with
+165 ms between the final prefill calls returning and the first decode
+submissions. All prefill calls together occupied 30.09 s, including the
+final synchronization. The CPU tests check ambiguous overlaps, missing
+tasks, capped replies, exact tool joins and unchanged output forwarding.
+Estimated 0.16 agent hours, actual 0.09 through CPU tests. Validate
+the vLLM metrics sidecar against the next server job.
+
+### Image preparation
+
+The first ten long tasks share a primary stock image queue. Its
+matplotlib solver 7037e8 was still active at 83 minutes. A background
+worker fills cached environments from indices 50–99. A separate
+single-worker queue in eval/_local/advance.py handles 13 distinct
+missing environments from indices 10–49. It byte-compares setup scripts,
+Dockerfiles, base image keys and platforms before warming isolated
+output tags. The stock builder creates official tags from cached layers.
+It stops admitting work when the primary queue resumes and checks
+the active container, existing tags, available RAM, CPU load and disk.
+No scoring launch, daemon settings or pre-existing image changes.
+Estimated 0.10 agent hours, actual 0.04 through planning and startup.
+Background solve time remains open.

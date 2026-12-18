@@ -206,7 +206,11 @@ class Prompt:
                 if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
         if timeline is not None:
-            cbs.append(raw(grid, 29, 128 + 8192 if self.guard_projection else 128))
+            # A union across different CB layouts can allocate inside the
+            # shared workers' last output CB. Match each producer's range.
+            for cores in (self.up, self.down, self.helpers, [self.plan]):
+                cbs.append(raw(ranges(cores), 29, 128))
+            cbs.append(raw(ranges(self.shared), 29, 128 + 8192 if self.guard_projection else 128))
             for k in ks:
                 if Path(k.kernel_source).name in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]

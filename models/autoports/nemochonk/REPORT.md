@@ -1,4 +1,4 @@
-Current item: Verify all-layer sparse prefill ownership and short SWE hard readiness | Started 2026-12-18T04:39:13Z | Next: Measure full candidate speed, host share and teacher accuracy | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Verify CB29 repair, audit fused programs and run hard SWE | Started 2026-12-18T04:42:14Z | Next: Compare precision and combined prefill | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -408,3 +408,5 @@ Estimate 0.4 h for a decode-layer experiment, then 0.8 h for integration and cro
 75907d4f36 / 1797568590 controlled greedy penalty results. Baseline switched to repeat token 29180 at a relative bias between 13.7265625 and 13.78125. At upper endpoint +0.4, applying presence 1.2, frequency 1.2 or repetition 1.5 moved the output to 3794 in each case. Raising bias to upper endpoint +1.6 restored 29180 under both additive penalties. All seven named upstream failures are visible-content assumptions with a reasoning model. See [API request IDs and evidence](serving/validation.md). No parameter disabled. The ten failed verdicts stand.
 
 Estimate 0.15 h to verify the sparse projections and full window output when a query belongs to one rank for all four heads, against four independently computed heads on the same KV. T512 isolated result at 32K 12.629 vs 18.910 µs/token suggests up to 1.65 s saved for eight layers across 32K, likely smaller for a growing cache. Also prepare the hard SWE task with the same prefix policy and recipe as the easy task, allowing 1 h for agent and verification.
+
+04:42 UTC. Estimated 0.2 agent-hour for correctness audit and 0.3 for hard SWE including review. The 512-row profile guard in 1797568744 found 5440 bytes of CB29 overlap with shared CB28 when allocating across merged core ranges. The profile marker is absent during inference. Split by the five exact ranges, keep the address and overwrite assertions, then check the other allocations. Hard SWE uses the same recipe as the easy case.
