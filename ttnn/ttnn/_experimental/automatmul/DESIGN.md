@@ -14098,6 +14098,37 @@ hotfixes; device results: DEVICE_TINY2 below).
   flat T_LAUNCH_CYC with an empty-program floor; the per-core runtime-argument dispatch of a many-core program is not in
   a BANDS price). Not fixed in this round.
 
+- **TINY4 pricing round (2026-12-18; the joint tree's Galaxy regressions, 293441).** Measured, then priced by mechanism:
+  - (b) Power per busy cycle of th-row tiles (clk::duty_k_th, clock.cpp). New calibrate role "mm:<th>:<sh>x<sw>" (the
+    contour probe on th-row activation tiles with another subblock, same pairs per pass): Galaxy 294411 (a09u20 chips 0 /
+    17, 75 W) reads k 0.49-0.54 for 8-row bf16 HiFi4 pairs at d 0.58-0.65 (1x1 0.53, wide 0.54, tall 0.49), 0.76-0.78 for
+    16 rows, 0.96 for the 32-row control (= DUTY_K_IL); bf8 HiFi2 8 rows 0.43 (1x1, d 0.44) / 0.52-0.56 (d 0.63). The
+    32-row table extrapolated with its end slope (1.65 per unit d) read 0.61-0.69 there and made 1x1 look cheaper than 4x1
+    (the 1.03-1.16 slower 1x1 picks). So th < 32 reads its own measured points by subblock class (1x1 / wide / tall),
+    linear between points, the end value beyond (no extrapolation); the 2D bound takes the least class. QB2 points: 294927.
+  - (a) The 1D / 2D programs' matmul_block call below 32 rows: hw::C_TINY_MMB_CALL 7.2 cycles per call (one per K tile per
+    subblock), spread over the call's pairs (cost2d pair_cycles). Stamped from the same probe (1x1 vs 1x4 / 2x2 / 4x1 per
+    pair: 7.2 at bf16 HiFi4, 7.1 at bf8 HiFi2 where the 1x1 is unpack-bound, 5.9 at 16 rows); in situ (Galaxy 294411, 1D
+    M 64-128 x 8 rows, AMM_1D_SUB variants) 1x1 / 4x1 = 1.13-1.17 at ibw 4 and 8 alike: a per-call cost, not per Dst
+    acquire (no ibw dependence). The BANDS loop (full-sync Dst; TINY2's probe 292943) shows <= 1 cycle per call: unchanged.
+    With (a) and (b) the c_m64 / m96 / m128 K 2048 N 8192 picks go back to 4x1 (the old tree's shape, 1.13-1.16 faster).
+  - (d) BANDS link_load priced 0 for a weight on NoC1 (the swapped variant): now its NoC1 doors' routes (noc::EP_NOC1,
+    y first). It does not move t8_m1_k5120_n512_bf4 (compute-bound in the model); 294411's zones show the swapped variant's
+    partial exchange (P_SEND / P_RECV) and weight reads 5-15 % longer, span +11 %: open (§4 TINY4-d).
+  - Open (§4): TINY4-i8: ibw 8 priced cheaper than ibw 4 (fewer K blocks) but measured slower at M 128 K 2048 (+13 %) and
+    at K 1024 (+5-10 %, 4 K blocks) on Galaxy; zones queued (QB2 293440 z_c128_4x1i4 / i8). TINY4-c: BANDS k-split
+    launches (90 cores vs 8: t8_m33_k256 k2 priced 5.06 vs measured 5.47, k1 exact) beyond launch_floor's core-count fit.
+    Galaxy absolute level ~10 % over on a09u20: its contour (1.19 GHz at 32 cores, 0.91 at 55) is above the default.
+- **R10 diagnosis (TINY4, in progress).** Hypothesis: the packer's exponent section for an 8-row block-float tile differs
+  from the host's (ttnn's tilize: one exponent per 16-datum face row, 16 B for 8x32 bf8) or the packer writes past the
+  tile's raw size (272 / 144 B), so a reader at the host's layout sees shifted mantissas (deterministic PCC ~0, as
+  BANDS bf4 and tt-metal's own); the 2D's 0.65 run-to-run read would then be its writer reading the 64 B slot while
+  the packer's extra bytes land (a race between the pack's tail and the writer, not the hardware). Probe pk8
+  (scratchpad/tiny2/job/t4/pk8.py, one core: copy known bf16 th-row tiles into Dst, pack_tile to a bf8 / bf4 th-row CB
+  of page 272 / 320 (bf4 144 / 192), sentinel-filled; dump the region next to the host-packed pages; decode under
+  exponent sections of 16 / 32 / 64 B; th 16 / 32 controls) runs in QB2 294927 / 293440 (Galaxy 294411's copy failed to
+  build: a missing include). Until then R10 stays refused; no retry before pk8 names the layout.
+
 ### 2.78 Tiny tiles' TDP duty: 8 MVMULs per fidelity phase per pair (NAT14, 2026-12-18; lands with TINY2 §2.77)
 
 **Mechanism.** The clock's fixed point weights a plan's busy cycles by `clk::duty_k` at the FPU duty d = MVMUL cycles /
