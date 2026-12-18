@@ -71,3 +71,14 @@
 - Gate: pcc 0.99998, rel vs CPU 0.0057 (limit 0.0109), worst row 0.0087, bias -0.0002, auto_margin_min 1.92. The
   second inputs (layer4 / mixed / small / big) are at rel 0.0057-0.0072. 10 ttnn ops, host FLOPs 0, deterministic.
 - Re-run: `bfw job check --task C.linear_dense.mlp --gate-only`.
+
+## Reference re-check after render-tests (2026-12-18)
+
+- render-tests failed all 70 frozen tests with the CPU reference as the module. Each one failed with
+  `FileNotFoundError: golden not generated: .../goldens/nemochonk_flash_422b_a24b_preview/e6f023c762a438d9/s10240_c5120`.
+  The cause: overseer commit c2a1850c (the indexer writes `ctx.extra['index_scores']`) changed `reference/model.py`.
+  That changed `reference_sha256`, which moved the golden key from 620edd79bcef2f48 to e6f023c762a438d9. Only
+  `key.json` was ever written under the new key, so no goldens exist for it.
+- The reference itself was not wrong, so the code is unchanged. R.1 / R.2 / R.3 pass. The G.s5120 / G.s10240 /
+  G.s56320 goldens have to be regenerated under the new key before render-tests runs again.
+- Re-run: `bfw tasks run R.1 R.2 R.3`.
