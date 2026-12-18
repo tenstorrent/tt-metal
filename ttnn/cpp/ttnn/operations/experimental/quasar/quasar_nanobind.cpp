@@ -42,7 +42,6 @@
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_block_mix/attn_res_block_mix_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/combine/combine_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/combine_fabric2d/combine_fabric2d_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/compressor_state_exchange/compressor_state_exchange_nanobind.hpp"
@@ -66,7 +65,6 @@
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/per_token_cast_to_fp8/per_token_cast_to_fp8_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/post_combine_reduce/post_combine_reduce_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/routed_expert_ffn/routed_expert_ffn_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/unified_routed_expert_ffn/unified_routed_expert_ffn_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/update_padded_kv_cache/update_padded_kv_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/zero_padded_kv_cache/zero_padded_kv_cache_nanobind.hpp"
@@ -184,7 +182,6 @@ void bind_quasar(nb::module_& mod) {
     deepseek_prefill::attn_res_block_mix::detail::bind_attn_res_block_mix(m_quasar);
     deepseek_prefill::attn_res_block_stats::detail::bind_attn_res_block_stats(m_quasar);
     deepseek_prefill::attn_res_gather_softmax::detail::bind_attn_res_gather_softmax(m_quasar);
-    deepseek_prefill::attn_res_weighted_reduce_nc::detail::bind_attn_res_weighted_reduce_nc(m_quasar);
     deepseek_prefill::pack_scaled_fp8_kv_cache::detail::bind_pack_scaled_fp8_kv_cache(m_quasar);
     deepseek_prefill::per_token_cast_to_fp8::detail::bind_experimental_per_token_cast_to_fp8_operation(m_quasar);
     deepseek_prefill::per_token_cast_back::detail::bind_experimental_per_token_cast_back_operation(m_quasar);
@@ -196,7 +193,6 @@ void bind_quasar(nb::module_& mod) {
     deepseek_prefill::detail::bind_csa_compressor(m_quasar);
     deepseek_prefill::detail::bind_dispatch(m_quasar);
     deepseek_prefill::detail::bind_combine(m_quasar);
-    deepseek_prefill::detail::bind_routed_expert_ffn(m_quasar);
     deepseek_prefill::detail::bind_unified_routed_expert_ffn(m_quasar);
     deepseek_prefill::detail::bind_moe_fused_swiglu(m_quasar);
     deepseek_prefill::detail::bind_hybrid_routed_expert_ffn(m_quasar);

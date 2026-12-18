@@ -54,7 +54,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     deepseek_prefill/attn_res_block_mix/attn_res_block_mix.hpp
     deepseek_prefill/attn_res_block_stats/attn_res_block_stats.hpp
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax.hpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc.hpp
     deepseek_prefill/combine/combine.hpp
     deepseek_prefill/combine_fabric2d/combine_fabric2d.hpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange.hpp
@@ -319,9 +318,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax.cpp
     deepseek_prefill/attn_res_gather_softmax/device/attn_res_gather_softmax_device_operation.cpp
     deepseek_prefill/attn_res_gather_softmax/device/attn_res_gather_softmax_program_factory.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/device/attn_res_weighted_reduce_nc_device_operation.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/device/attn_res_weighted_reduce_nc_program_factory.cpp
     deepseek_prefill/combine/combine.cpp
     deepseek_prefill/combine/device/combine_device_operation.cpp
     deepseek_prefill/combine/device/combine_program_factory.cpp
@@ -399,9 +395,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/post_combine_reduce/post_combine_reduce.cpp
     deepseek_prefill/rotary_embedding_indexed/device/rotary_embedding_indexed_device_operation.cpp
     deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_bh.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_common.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_wh.cpp
     deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_device_operation.cpp
     deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_program_factory.cpp
     deepseek_prefill/unified_routed_expert_ffn/unified_routed_expert_ffn.cpp
@@ -519,7 +512,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/attn_res_block_mix/attn_res_block_mix_nanobind.cpp
     deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.cpp
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.cpp
-    deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc_nanobind.cpp
     deepseek_prefill/combine/combine_nanobind.cpp
     deepseek_prefill/combine_fabric2d/combine_fabric2d_nanobind.cpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange_nanobind.cpp
@@ -543,7 +535,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/per_token_cast_to_fp8/per_token_cast_to_fp8_nanobind.cpp
     deepseek_prefill/post_combine_reduce/post_combine_reduce_nanobind.cpp
     deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed_nanobind.cpp
-    deepseek_prefill/routed_expert_ffn/routed_expert_ffn_nanobind.cpp
     deepseek_prefill/unified_routed_expert_ffn/unified_routed_expert_ffn_nanobind.cpp
     deepseek_prefill/update_padded_kv_cache/update_padded_kv_cache_nanobind.cpp
     deepseek_prefill/zero_padded_kv_cache/zero_padded_kv_cache_nanobind.cpp

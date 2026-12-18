@@ -3,7 +3,6 @@
 add_subdirectory(attn_res_block_mix)
 add_subdirectory(attn_res_block_stats)
 add_subdirectory(attn_res_gather_softmax)
-add_subdirectory(attn_res_weighted_reduce_nc)
 add_subdirectory(combine)
 add_subdirectory(combine_fabric2d)
 add_subdirectory(compressor_state_exchange)
@@ -42,7 +41,6 @@ target_link_libraries(
         TTNN::Ops::Experimental::DeepSeekPrefill::AttnResBlockMix
         TTNN::Ops::Experimental::DeepSeekPrefill::AttnResBlockStats
         TTNN::Ops::Experimental::DeepSeekPrefill::AttnResGatherSoftmax
-        TTNN::Ops::Experimental::DeepSeekPrefill::AttnResWeightedReduceNc
         TTNN::Ops::Experimental::DeepSeekPrefill::Combine
         TTNN::Ops::Experimental::DeepSeekPrefill::CombineFabric2d
         TTNN::Ops::Experimental::DeepSeekPrefill::CompressorStateExchange
@@ -88,7 +86,6 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::AttnResBlockMix>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::AttnResBlockStats>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::AttnResGatherSoftmax>
-        $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::AttnResWeightedReduceNc>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::Combine>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::CombineFabric2d>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeekPrefill::CompressorStateExchange>

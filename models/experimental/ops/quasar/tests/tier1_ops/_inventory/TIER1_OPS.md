@@ -457,7 +457,7 @@
 - `ttnn.experimental.conv3d` (tt_dit_vae): 1
 - `ttnn.experimental.deepseek_moe_fast_reduce_nc / ttnn.experimental.deepseek_moe_reduce_scatter` (deepseek): 1
 - `ttnn.experimental.deepseek_moe_post_combine_tilize + ttnn.multiply` (deepseek): 1
-- `ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe / moe_fused_swiglu / extract / routed_expert_ffn / insert` (minimax_m3): 1
+- `ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe / moe_fused_swiglu` (minimax_m3): 1
 - `ttnn.experimental.dit_fused_distributed_rmsnorm (bad_x width E-128)` (deepseek): 1
 - `ttnn.experimental.dit_fused_distributed_rmsnorm_create_stats_buffer / ttnn.empty / ttnn.create_global_semaphore` (deepseek): 1
 - `ttnn.experimental.dit_rmsnorm_create_stats_buffer / allocate_tensor_on_device` (tt_dit_rest): 1

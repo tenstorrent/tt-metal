@@ -14,7 +14,7 @@ but owns the orchestration so it fits MiniMax-M3:
   - NO expert groups (host gate; n_group=1 -> plain top-4)
   - emb=6144, hidden=3072, 128 experts / top-4 -> 4 experts/chip on 32 chips
 
-The EP machinery (deepseek_prefill.{dispatch,routed_expert_ffn,combine,...}) is reused
+The EP machinery (deepseek_prefill.{dispatch,unified_routed_expert_moe,combine,...}) is reused
 verbatim, with the fused unified_routed_expert_ffn kernel selected for M3's clamped
 swigluoai activation; only the shared-expert step of DeepSeek's TtMoe.forward is dropped.
 

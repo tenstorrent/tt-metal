@@ -1294,11 +1294,7 @@ class TtMoe(LightweightModule):
         # Routed expert expects (experts_per_chip, max_tokens, emb_dim)
         # Squeeze the first two dimensions
 
-        # TtRoutedExpert.forward owns the per-arch layout/dtype prep: Blackhole
-        # consumes the ROW_MAJOR bf16 buffer and returns a fresh output; Wormhole
-        # tiles it internally for the extract loop. Either way the ROW_MAJOR input
-        # is independent of the result and can be freed here, unless the PCC check
-        # needs it to compare against the bfloat16 torch reference.
+        # The routed experts allocate a fresh output for ROW_MAJOR input. Keep the input only for PCC.
         squeezed_dispatch = ttnn.squeeze(ttnn.squeeze(dispatched_buffer, dim=0), dim=0)
         # Overlapped traced and eager alike: eager, the overlapped program now costs less host time than the routed
         # expert then combine, so the device time it saves is not spent again on the host.
