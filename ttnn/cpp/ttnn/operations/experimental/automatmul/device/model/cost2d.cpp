@@ -6440,7 +6440,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                         ch.cfg.sp_res = res != 0;
                         ch.cfg.sp_s1 = uint32_t(s1);
                         ch.cfg.sp_mc = mc != 0;
-                        ch.cfg.sp_vc = spf.vc > 0 && !kw.l1b && !kw.bpb;  // SPM4: forced only (a DRAM-interleaved weight)
+                        ch.cfg.sp_vc = (!kw.l1b && !kw.bpb && spf.vc > 0) ? uint32_t(std::min<int64_t>(spf.vc, 2)) : 0u;  // SPM4: forced only
                         ch.cfg.sp_frd = frd_on && !kw.l1b && !kw.bpb;    // SPM4: hook SP_FASTRD=1 (A / B until measured)
                         ch.Mt = Mt;
                         ch.Nt = Nt;

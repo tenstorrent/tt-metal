@@ -63,7 +63,7 @@ struct AutomatmulSparse {
     bool res = false;         // SPM: the resident activation (the in0 CB holds the row block; same-row items replay)
     uint32_t in1_slots = 0;   // SPM2: the weight's read-ahead slots (plan_sparse; 0: sparse_in1_slots' default)
     bool mc = false;          // SPM2: the activation multicast along each group's row segment (one reader per group)
-    bool vc = false;          // SPM4: a DRAM-interleaved weight's reads on static VC bank & 3 (else every bank on VC 1)
+    uint32_t vc = 0;          // SPM4: a DRAM-interleaved weight's read VCs: 0 VC 1, 1 bank & 3, 2 crossing-free per door
     bool frd = false;         // SPM4: a DRAM-interleaved weight's reads grouped by bank, stateful (AMM_SP_FASTRD)
 
     static constexpr auto attribute_names = std::forward_as_tuple(

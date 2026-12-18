@@ -16,6 +16,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
+#include "../model/cost_bands.hpp"  // SPM4: door_vcs (the sparse reader's crossing-free request VCs)
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
 
@@ -502,11 +503,33 @@ static Mm2dProgram build_sparse_program(
             k.defines.emplace_back("AMM_SP_FASTRD", std::to_string(in1_tb));
         }
         if (sp.vc && w.l1_banks == 0 && w.bpb == 0) {
-            // SPM4: a DRAM-interleaved weight's reads (page t in bank t % 8) on static request VC bank & 3, as the strips
-            // (mode1d strip_vcmap): requests queued for one door no longer hold the other doors' requests on one VC
+            // SPM4: a DRAM-interleaved weight's reads (page t in bank t % 8) on static request VCs per bank: vc 1 bank & 3,
+            // as the strips (mode1d strip_vcmap); vc 2 crossing-free over this program's own (core, bank) request routes
+            // on NoC0 (cost_bands door_vcs = noc::assign_vcs, as R2D's 2D_I1VC): requests queued for one door no longer
+            // hold the other doors' requests on one VC
             uint32_t vcmap = 0;
+            std::map<uint32_t, uint32_t> dv;
+            if (sp.vc >= 2) {
+                std::vector<std::pair<Core, uint32_t>> rd;
+                for (uint32_t i = 0; i < s * G; ++i) {
+                    const uint32_t x = i % s;
+                    bool seen[8] = {false, false, false, false, false, false, false, false};
+                    for (uint32_t kk = 0; kk < 8 && kk < Kt; ++kk) {
+                        for (uint32_t ww = 0; ww < pcn; ++ww) {
+                            seen[(kk * w.Nt + x * pcn + ww) % 8] = true;
+                        }
+                    }
+                    for (uint32_t b = 0; b < 8; ++b) {
+                        if (seen[b]) {
+                            rd.emplace_back(cores[i], b);
+                        }
+                    }
+                }
+                dv = cost::door_vcs(w, rd, 0);
+            }
             for (uint32_t b = 0; b < 8; ++b) {
-                vcmap += (b & 3) << (2 * b);
+                const auto it = dv.find(b);
+                vcmap += (sp.vc >= 2 ? (it != dv.end() ? it->second : 1u) : (b & 3)) << (2 * b);
             }
             k.defines.emplace_back("AMM_SP_VCMAP", std::to_string(vcmap));
         }
