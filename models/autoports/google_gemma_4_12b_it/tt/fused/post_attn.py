@@ -20,6 +20,11 @@ Ordering facts the kernels rely on (all CB/semaphore state is program-local and 
   was gathered, which happens after their O stage completed.
 - the peer chip writes into this chip's F cb_a only after this F incremented the peer's global ready semaphore,
   which happens after F's multicast from cb_a completed.
+- ALIGN (GEMMA4_P4_ALIGN): the hub releases the workers' O stage (sem_in0) only once the peer's ready arrived, i.e.
+  both chips started this P4. The chips then reach both all-reduces together. Unaligned, the start offset between the
+  chips (~12 us, set at the step start) persists through every layer: each all-reduce lands while the peer is
+  still in an earlier stage, and its transfer slows (~10 us instead of ~2.5). One chip waits ~20 us at AR1, the
+  other at AR2. The leading chip's readers keep filling the weight ring while it waits.
 """
 import os
 import struct
@@ -27,6 +32,8 @@ import struct
 import torch
 
 import ttnn
+
+ALIGN = os.environ.get("GEMMA4_P4_ALIGN", "1") == "1"
 
 from .smm import TILE_BYTES, bank_workers, crs
 
@@ -391,8 +398,9 @@ def build_program(
     hub_ct += ta(prof) if prof is not None else []
     hub_rt = ttnn.RuntimeArgs()
     hub_rt[F_CORE[0]][F_CORE[1]] = [attn.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect] + (
-        [prof.buffer_address(), NW] if prof is not None else []
+        [prof.buffer_address(), NW] if prof is not None else [0, 0]
     )
+    hub_rt[F_CORE[0]][F_CORE[1]] += [int(ttnn.get_global_semaphore_address(ready_sem)) if ALIGN else 0]
     fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF, SEM_SF]
     g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG, th, 0, SEM_GH]
     g_ct += ta(prof) if prof is not None else []

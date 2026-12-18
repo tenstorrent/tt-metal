@@ -6,7 +6,8 @@
 //
 // Compile-time args: cb_a, KTO, sem_in0, sem_rd, sem_rem, sem_go, NPK (packets per all-reduce), NROUNDS,
 //                    then TensorAccessor args of the attention tensor
-// Runtime args: attn_addr, mx0, my0, mx1, my1, n_rect
+// Runtime args: attn_addr, mx0, my0, mx1, my1, n_rect, prof_addr, prof_row (0, 0 without P4_PROF), ready_addr
+// (global ready semaphore, 0: no chip alignment)
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
@@ -64,6 +65,16 @@ void kernel_main() {
     noc_async_read_barrier();
     STAMP(1);
     noc_async_write_multicast(a_base, mcast_addr(mx0, my0, mx1, my1, a_base), KTO * T16, n_rect);
+    const uint32_t ready_addr = get_arg_val<uint32_t>(8);
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go_id));
+    if (ready_addr != 0) {
+        // align the chips: cb_a is free once the multicast left, let the fabric RISC announce readiness, and release
+        // the workers' O stage only when the peer's readiness arrived (both chips are in this program)
+        noc_async_write_barrier();
+        *go = 1;
+        volatile tt_l1_ptr uint32_t* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
+        noc_semaphore_wait_min(ready, 1);
+    }
     const uint32_t sem_in0 = get_semaphore(sem_in0_id);
     volatile tt_l1_ptr uint32_t* sem_in0_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_in0);
     *sem_in0_ptr = 1;
@@ -71,7 +82,6 @@ void kernel_main() {
     noc_async_write_barrier();
     STAMP(2);
     // cb_a is free now: let the fabric RISC announce readiness
-    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_go_id));
     *go = 1;
 
     volatile tt_l1_ptr uint32_t* rd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rd_id));
