@@ -18,9 +18,13 @@ from ..tt.kv_layout import standalone_layout
 from ..tt.prefill import contiguous_page_tables
 
 G = "/home/ttuser/bringup-gemma4-12b-p150/work/goldens/short"
+TEXTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reference", "texts")
 # bounds (accuracy skill: decode per position against fp32): mean KL and top-1 on all positions
-KL_MEAN_MAX = 0.05
-TOP1_MIN = 0.93
+# Ports with uncompressed weights measure KL p95 0.01-0.03 and top-1 97-99% on short reasoning text (accuracy skill);
+# the CPU bit-exact simulation of this port's best affordable precision gives reasoning p95 0.014, top-1 97.5%.
+KL_MEAN_MAX = 0.03
+KL_P95_MAX = 0.05
+TOP1_MIN = 0.97
 
 
 def main():
@@ -95,8 +99,14 @@ def main():
             pos = torch.arange(first, first + n)
             tt = torch.stack([x.float() for x in lps[r]])
             rf = ref[pos].float()
-            kl = (rf.exp() * (rf - tt)).sum(-1)
-            top1 = (tt.argmax(-1) == rf.argmax(-1)).float()
+            kl_all = (rf.exp() * (rf - tt)).sum(-1)
+            top1_all = (tt.argmax(-1) == rf.argmax(-1)).float()
+            # accuracy skill: score system/user/model-written next tokens only (not tool output, headers, bos)
+            spec = json.load(open(os.path.join(TEXTS, f"{t}.json")))
+            sc = {p for a, b in spec["scoreable_ranges"] for p in range(a, b)}
+            m = torch.tensor([int(p) in sc for p in pos])
+            kl, top1 = kl_all[m], top1_all[m]
+            n = int(m.sum())
             res = dict(
                 n=n,
                 kl_mean=kl.mean().item(),
@@ -106,7 +116,7 @@ def main():
                 kl_second_half=kl[n // 2 :].mean().item(),
             )
             summary[t] = res
-            good = res["kl_mean"] <= KL_MEAN_MAX and res["top1"] >= TOP1_MIN
+            good = res["kl_mean"] <= KL_MEAN_MAX and res["kl_p95"] <= KL_P95_MAX and res["top1"] >= TOP1_MIN
             ok &= good
             print(
                 f"{t}: "
@@ -114,7 +124,9 @@ def main():
                 + (" ok" if good else " OUT OF BOUNDS"),
                 flush=True,
             )
-            torch.save({"positions": pos, "kl": kl, "top1": top1}, f"{args.out}/kl_{t}_p{p0}.pt")
+            torch.save(
+                {"positions": pos, "kl": kl_all, "top1": top1_all, "scoreable": m}, f"{args.out}/kl_{t}_p{p0}.pt"
+            )
         json.dump(summary, open(f"{args.out}/summary_p{p0}.json", "w"), indent=1)
         print("PASS" if ok else "FAIL", flush=True)
     finally:
