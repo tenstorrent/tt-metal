@@ -397,10 +397,11 @@ def build_program(
     hub_ct = [CB_A, kto, SEM_IN0, SEM_RD, SEM_REM, SEM_GO, npk, nrounds_ar, CB_PROF, th] + ta(attn)
     hub_ct += ta(prof) if prof is not None else []
     hub_rt = ttnn.RuntimeArgs()
-    hub_rt[F_CORE[0]][F_CORE[1]] = [attn.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect] + (
-        [prof.buffer_address(), NW] if prof is not None else [0, 0]
+    hub_rt[F_CORE[0]][F_CORE[1]] = (
+        [attn.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
+        + ([prof.buffer_address(), NW] if prof is not None else [0, 0])
+        + [int(ttnn.get_global_semaphore_address(ready_sem)) if ALIGN else 0]
     )
-    hub_rt[F_CORE[0]][F_CORE[1]] += [int(ttnn.get_global_semaphore_address(ready_sem)) if ALIGN else 0]
     fab_ct = [CB_X, CB_A, ar_bytes, max_payload, SEM_FG, SEM_RD, SEM_GO, NW, nrounds_ar, CB_PROF, SEM_SF]
     g_ct = [CB_A, CB_X, SEM_XG, SEM_HG, SEM_X, SEM_H, NW, CB_PROF, SEM_RG, th, 0, SEM_GH]
     g_ct += ta(prof) if prof is not None else []
