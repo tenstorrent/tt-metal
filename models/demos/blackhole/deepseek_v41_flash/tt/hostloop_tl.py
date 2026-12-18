@@ -87,6 +87,8 @@ def _report():
     recs = _S["recs"]
     if recs:
         gaps = [1e3 * r["gap"] for r in recs]
+        # host work = the gap minus the wait for the drafter's read-back (_resolve_tail: B2 still running when the host gets there)
+        host = [1e3 * (r["gap"] - r.get("a._resolve_tail", 0.0)) for r in recs]
         names = sorted({k for r in recs for k in r if k not in ("gap", "pf", "unch")})
         parts = []
         for nm in names:
@@ -94,7 +96,7 @@ def _report():
             parts.append(f"{nm} {sum(xs) / len(xs):.3f}/{_pct(xs, 0.5):.3f}")
         _S["log"](
             f"HOSTLOOP_TL over {_S['all']} gaps ({len(recs)} without prefill): gap mean {sum(gaps) / len(gaps):.3f} p50 {_pct(gaps, 0.5):.3f} "
-            f"p90 {_pct(gaps, 0.9):.3f} ms; batch unchanged {100.0 * _S['unch'] / max(1, _S['all']):.1f} %; inclusive mean/p50 ms: "
+            f"p90 {_pct(gaps, 0.9):.3f} ms; host work (gap - drafter wait) mean {sum(host) / len(host):.3f} p50 {_pct(host, 0.5):.3f} ms; batch unchanged {100.0 * _S['unch'] / max(1, _S['all']):.1f} %; inclusive mean/p50 ms: "
             + ", ".join(parts)
         )
     _S.update(recs=[], unch=0, all=0)
