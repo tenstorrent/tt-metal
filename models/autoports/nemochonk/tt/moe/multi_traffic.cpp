@@ -262,10 +262,19 @@ void kernel_main() {
                 noc_async_write(get_read_ptr(17), row(u, acts + e * 2048 + slot * 64), 64);
                 noc_async_write_barrier();
                 cb_pop_front(17, 1);
+#if NEMO_HALF_ROW
+                if (e == 4 || e == 9) {
+                    uint32_t group = u * 2 + e / 5;
+                    noc_semaphore_inc(
+                        addr(get_arg_val<uint32_t>(peer_arg), get_semaphore(1 + group / 5)), 1u << (6 * (group % 5)));
+                }
+#endif
             }
             tape.mark(4 + u / 2);
 #if NEMO_MOE_PIPELINE
+#if !NEMO_HALF_ROW
             noc_semaphore_inc(addr(get_arg_val<uint32_t>(peer_arg), get_semaphore(3 + u / 4)), 1u << (8 * (u % 4)));
+#endif
 #else
             signal(get_arg_val<uint32_t>(peer_arg), 5);
             noc_async_atomic_barrier();
@@ -275,11 +284,19 @@ void kernel_main() {
     }
     if constexpr (role == latent) {
         for (uint32_t u = 0; u < batch; ++u) {
-            wait(5, u + 1);
-            cb_reserve_back(2, 320);
-            noc_async_read(row(u, acts), get_write_ptr(2), 20480);
-            noc_async_read_barrier();
-            cb_push_back(2, 320);
+#if NEMO_HALF_ROW
+            constexpr uint32_t parts = 2;
+#else
+            constexpr uint32_t parts = 1;
+#endif
+            for (uint32_t i = 0; i < parts; ++i) {
+                constexpr uint32_t tiles = 320 / parts;
+                wait(5, u * parts + i + 1);
+                cb_reserve_back(2, tiles);
+                noc_async_read(row(u, acts + i * tiles * 64), get_write_ptr(2), tiles * 64);
+                noc_async_read_barrier();
+                cb_push_back(2, tiles);
+            }
             tape.mark(4 + u / 2);
         }
         scatter<17>(output + 6144 + slot * 64);

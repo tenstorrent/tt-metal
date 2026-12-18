@@ -59,6 +59,7 @@ def main():
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--reuse", nargs="+", type=int, default=[0])
     p.add_argument("--striped", nargs="+", type=int, choices=(0, 1), default=[0])
+    p.add_argument("--half-row", nargs="+", type=int, choices=(0, 1), default=[int(MoE.half_row)])
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
@@ -89,9 +90,11 @@ def main():
                 args = (old, res, b.residuals[1], batch)
                 baseline = {}
                 for depth in a.depth:
-                    for pipeline, reuse, striped, tail, activation, parallel in product(
-                        a.pipeline, a.reuse, a.striped, a.tail_tiles, a.row_activation, a.parallel_shortcut
+                    for pipeline, reuse, striped, tail, activation, parallel, half in product(
+                        a.pipeline, a.reuse, a.striped, a.tail_tiles, a.row_activation, a.parallel_shortcut, a.half_row
                     ):
+                        MoE.half_row = bool(half)
+                        print("half_row", half, flush=True)
                         MoE.parallel_shortcut = bool(parallel)
                         print("parallel_shortcut", parallel, flush=True)
                         MoE.row_activation = bool(activation)

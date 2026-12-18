@@ -36,6 +36,7 @@ def main():
     p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
     p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument("--half-row", action=argparse.BooleanOptionalAction, default=MoE.half_row)
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
@@ -99,6 +100,7 @@ def main():
     Model.wide_fp32 = a.wide_fp32
     MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
     Model.overlap_gdp = a.overlap_gdp
+    MoE.half_row = a.half_row
     MoE.input_groups = a.input_groups
     MoE.pipeline = a.pipeline
     MoE.parallel_shortcut = a.parallel_shortcut

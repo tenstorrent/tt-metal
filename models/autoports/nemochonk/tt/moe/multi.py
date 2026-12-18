@@ -298,6 +298,8 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
             add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped))
         if profile or pipeline:
             defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]
+            if pipeline and parallel and layer.half_row:
+                defines.append(("NEMO_HALF_ROW", "1"))
             if profile:
                 defines.append(("NEMO_MOE_PROFILE", str(storage[2].buffer_address())))
                 for index in (28, 29):

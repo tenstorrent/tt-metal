@@ -239,6 +239,7 @@ class MoE:
     pipeline = True
     parallel_shortcut = True
     row_activation = True
+    half_row = False
     tail_tiles = True
     striped = True
     reuse = 64

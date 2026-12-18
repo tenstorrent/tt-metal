@@ -86,6 +86,15 @@ void kernel_main() {
         noc_async_write_barrier();
     }
 #endif
+#if NEMO_HALF_ROW
+    // Shortcut, projection and top-k counters have reached their final
+    // values on this coordinator. Clear before waking any W1 sender.
+    static_assert(routers == 1 && batch <= 16);
+    for (uint32_t i = 1; i <= 7; ++i) {
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(i)), 0);
+    }
+    asm volatile("fence" ::: "memory");
+#endif
     for (uint32_t i = 0; i < 56; ++i) {
         notify(i, 3);
         if (i >= 24) {
@@ -99,8 +108,23 @@ void kernel_main() {
 #if !NEMO_MOE_PIPELINE
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
 #endif
-        for (uint32_t u = 0; u < batch; ++u) {
+        constexpr uint32_t parts =
+#if NEMO_HALF_ROW
+            2;
+#else
+            1;
+#endif
+        for (uint32_t u = 0; u < batch * parts; ++u) {
 #if NEMO_MOE_PIPELINE
+#if NEMO_HALF_ROW
+            // Each group receives exactly 32 increments in its six bits.
+            // Five groups fit per word, with seven words for up to 32.
+            auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1 + u / 5));
+            const uint32_t shift = 6 * (u % 5);
+            while (((*counter >> shift) & 0x3f) != 32) {
+                invalidate_l1_cache();
+            }
+#else
             // A producer may finish the high half first with respect to
             // another producer. Each 8-bit field has exactly 32 arrivals.
             auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 + u / 4));
@@ -108,6 +132,7 @@ void kernel_main() {
             while (((*counter >> shift) & 0xff) != 32) {
                 invalidate_l1_cache();
             }
+#endif
             for (uint32_t i = 0; i < 24; ++i) {
                 notify(i, 5);
             }
@@ -119,7 +144,7 @@ void kernel_main() {
             }
 #endif
             noc_async_atomic_barrier();
-            tape.mark(7 + u / 2);
+            tape.mark(7 + u / (2 * parts));
         }
     }
     tape.mark(15);
