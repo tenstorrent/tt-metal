@@ -15,6 +15,7 @@ void kernel_main() {
     const auto gated = TensorAccessor(d, get_arg_val<uint32_t>(6));
     ink::attn::Grid grid{worker, 7, 0};
     ink::attn::prologue_write(grid, batch, raw, kv);
+#ifndef INKLING_TIMING
     if (worker < 22) {
         auto addr = DataflowBuffer(ink::attn::result_cb).get_read_ptr();
         for (unsigned i = 0; i < batch; ++i) {
@@ -22,14 +23,17 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+#endif
 #ifdef INKLING_SDPA
     ink::attn::sdpa_write(grid);
     DataflowBuffer cb(3);
     cb.wait_front(24);
+#ifndef INKLING_TIMING
     for (unsigned i = 0; i < 24; ++i) {
         noc_async_write(cb.get_read_ptr() + i * 2048, gated.get_noc_addr(worker * 24 + i), 2048);
     }
     noc_async_write_barrier();
+#endif
     cb.pop_front(24);
 #else
     ink::attn::release_prologue(worker);

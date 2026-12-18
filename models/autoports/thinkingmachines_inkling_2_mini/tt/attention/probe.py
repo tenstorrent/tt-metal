@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-step attention diagnostic from FP32 layer inputs, with a populated history ring."""
 
+import argparse
 import os
 from pathlib import Path
 
@@ -11,21 +12,12 @@ import ttnn
 
 from ...reference.weights import Checkpoint
 from ..layer import buffer, kernel, workers
+from ..platform_probe import traced_us
+from .buffers import attention_buffers
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 
 
-def attention_buffers(cores):
-    return (
-        [
-            buffer(cores, i, ttnn.bfloat16, n)
-            for i, n in ((18, 5), (21, 32), (22, 32), (23, 8), (25, 4), (26, 5), (31, 4))
-        ]
-        + [buffer(cores, i, ttnn.float32, n) for i, n in ((19, 6), (24, 8), (27, 4), (28, 1), (30, 7))]
-        + [buffer(cores, 20, ttnn.uint32, 9)]
-    )
-
-
-def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated, sdpa):
+def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated, sdpa, timing=False):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
     xy = [p.x | (p.y << 8) for p in physical]
@@ -43,7 +35,7 @@ def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated
             tensors,
             cfg,
             runtime,
-            defines=[("INKLING_SDPA", "1")] if sdpa else [],
+            defines=([("INKLING_SDPA", "1")] if sdpa else []) + ([("INKLING_TIMING", "1")] if timing else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -61,7 +53,26 @@ def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated
     )
 
 
-def check(mesh, checkpoint, directory, visit, tokens, sdpa):
+def stretch(g, w, p, full):
+    """Repeat the short KV data to isolate attention at an absolute position p."""
+    period = len(g["q"])
+    ids = (torch.arange(p + 1) - p + 31) % period
+    for name in ("k", "v", "k_raw", "v_raw", "q_input", "k_input", "v_input", "q", "rel", "context", "gate"):
+        g[name] = g[name][ids]
+    tau = 1 + 0.1 * torch.tensor((p + 1) / 8192).clamp_min(1).log() if full else 1.0
+    g["q"][-1] *= tau
+    g["rel"][-1] *= tau
+    n = p + 1 if full else min(p + 1, 1024)
+    k = g["k"][-n:].repeat_interleave(3, 1)
+    v = g["v"][-n:].repeat_interleave(3, 1)
+    score = (k * g["q"][-1]).sum(-1) * 128**-0.5
+    bias = g["rel"][-1] @ w["attn.rel_logits_proj.proj"]
+    score[-min(n, 1024) :] += bias[:, :n].flip(-1).T
+    prob = torch.cat((score, g["sink"][31:32])).softmax(0)[:-1]
+    g["context"][-1] = (v * prob[..., None]).sum(0)
+
+
+def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
     full = "attn.k_sconv.static_w" in w
@@ -69,8 +80,17 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa):
     print("probe", visit, "positions", tokens, flush=True)
     positions = torch.full((1, 16), -1, dtype=torch.int32)
     positions[0, :batch] = torch.tensor(tokens)
-    n_pages = batch * 8
-    pages = torch.arange(n_pages, dtype=torch.int32).flip(0).view(batch, 8)
+    if timing:
+        stretch(g, w, tokens[0], full)
+    width = (max(tokens) // 128 // 8 + 1) * 8
+    # Identical benchmark sequences may share the immutable prefix. Keep their last pages distinct.
+    if timing:
+        pages = torch.arange(width, dtype=torch.int32).expand(batch, -1).clone()
+        pages[:, tokens[0] // 128] = torch.arange(batch) + width
+        n_pages = width + batch
+    else:
+        n_pages = batch * width
+        pages = torch.arange(n_pages, dtype=torch.int32).flip(0).view(batch, width)
 
     def upload(values, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT):
         if isinstance(values, list):
@@ -103,16 +123,6 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa):
     values = host(out).view(4, 22, batch, 128)
     cached = host(kv).view(4, n_pages, 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
-    mask = cached.abs().sum((0, 2, 4)) > 0
-    locations = mask.nonzero().tolist()
-    print("cache pages and rows", locations[: batch + 1], flush=True)
-    print(
-        "raw history norms",
-        updated[0, int(pages[0, 0]), 0].norm(dim=-1),
-        rings[0].view(n_pages, 4, 3, 128)[int(pages[0, 0]), 0].float().norm(dim=-1),
-        flush=True,
-    )
-    print("qkv0", values[0, 12, 0, :8], g["k"][tokens[0], 0, :8], flush=True)
     for name, start, count, width in [
         ("q", 0, 6, 128),
         ("rel", 6, 6, 16),
@@ -143,14 +153,21 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa):
         gain = ((result * expected).sum() / expected.square().sum()).item()
         print("gated context", relative, gain, flush=True)
         assert relative < 0.04 and abs(gain - 1) < 0.015
+    if timing:
+        # The current position is the first on its page. Replays always read the previous page's ring.
+        assert tokens[0] % 128 == 0
+        timed = build(mesh, batch, full, *tensors, sdpa, timing=True)
+        us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
+        floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
+        print("timing", visit, batch, tokens[0], us, "us", floor, "us useful KV floor", flush=True)
 
 
 def main():
-    import argparse
-
     p = argparse.ArgumentParser()
     p.add_argument("--sdpa", action="store_true")
-    sdpa = p.parse_args().sdpa
+    p.add_argument("--timing", action="store_true")
+    args = p.parse_args()
+    sdpa = args.sdpa
     torch.set_num_threads(2)
     root = Path(os.environ["TT_METAL_HOME"])
     checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -158,6 +175,11 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
+        if args.timing:
+            for visit in (0, 5):
+                for batch in (1, 16):
+                    check(mesh, checkpoint, directory, visit, [32768] * batch, True, timing=True)
+            return
         for visit in (0, 5, 18, 23, 47):
             check(mesh, checkpoint, directory, visit, [31], sdpa)
             check(
