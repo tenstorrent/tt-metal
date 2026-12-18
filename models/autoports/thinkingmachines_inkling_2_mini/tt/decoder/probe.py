@@ -56,6 +56,12 @@ def stripe_timeline(stats, visit, batch, blocks, variant):
             latest.append(active.max().item())
         times = dict(zip(indices[1:], (round(b - a, 3) for a, b in zip(latest, latest[1:]))))
         print("stripe phases", visit, batch, "mlp" if mlp else "front", round(latest[-1] - latest[0], 3), times)
+        if "INK_STRIPE_CLOCK" in variant and ctrl:
+            pack = marks[:, 708 + 16 * mlp : 722 + 16 * mlp].reshape(3, 24, 14)[:groups]
+            elapsed = ((pack - ticks[0, 0, 0] + 2**31) % 2**32 - 2**31).float() / 1350
+            latest = elapsed.amax(dim=(0, 1))
+            times = [round(t, 3) for t in latest.diff().tolist()]
+            print("stripe pack", visit, batch, "mlp" if mlp else "front", times)
 
 
 def check(fabric, weights, golden, visit, variant=(), *, stripe_profile=False):

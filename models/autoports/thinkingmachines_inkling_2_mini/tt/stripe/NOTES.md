@@ -276,3 +276,60 @@ The 24 distinct indices must appear once per consumer. Apply at B16 only to
 shared fronts and MLP branches, using CB0 and CB7, unchanged DRAM and L1.
 Aim to cut 12–15 µs from the current 24 µs in each of 48 MLP and 20 shared
 QKV branches, saving 0.82–1.02 ms per step.
+
+Rotation at 788b61c1b85 passed offline PACK, reader and writer checks, with
+no whole-vector PACK spills. Host checks covered all four combinations of
+direction and shared or separate inputs. Agent time 0.045 h, device time
+0.0168 h. Log 788b61c1b8-1797626210, 18/18 exact at visits 18/23/41/0/5/47.
+Forward, reverse and split reads increased median full times on 18/23/41 by
+7.82/17.83/44.52 µs and on 0/5/47 by 12.67/7.61/52.15 µs. Controlled distribution
+including both barriers took 24.60/27.50 µs front/MLP for forward pulls,
+versus 27.59/26.59 µs originally and the 14.93 µs directed link floor. Reject
+the direct pull schedules for deployment.
+
+306095c5d15 passed the two-direction host checks plus offline PACK, writer and
+reader builds with no whole-vector PACK spills. Agent time 0.052 h, device
+time 0.0161 h. Log 306095c5d1-1797626534, 18/18 exact at the same B16 visits.
+The unicast column relay won. Median controlled MLP delivery including row
+exchange and both barriers fell from 26.55 to 11.98 µs vs 7.39 µs of link
+time. The cast and fan variants took 12.81 and 16.90 µs. Unicast MLP times
+fell from 79.92 to 65.42 µs on controlled visits and 42.57 to 28.36 µs on
+plain visits. Median full-visit savings were 16.29 and 8.44 µs respectively.
+The six full-time differences varied from −4.56 to 24.25 µs. The extrapolated
+0.98 ms on 68 shared stages requires confirmation with a full decode replay.
+
+## B16 state fetch, row products and separate projection transport
+
+Estimate 0.16 agent h and 0.025 device h. Target the 25.5+17.6 µs median fetch
+and product interval at e384a88e3e5 and the 25.0 µs separate QKV delivery.
+INK_STRIPE_FETCH_ROWS reads each B16 controlled state once, with Q, K and V
+workers taking every third row. Exchange 2688 bytes per row within the three
+matching workers before pushing the first eight rows and again before the last
+eight. Keep the three sets of branch parameters private. With seven active
+states the DRAM floor including parameters falls from 6.21 to 2.18 µs.
+The added NoC exchanges each have a 27-packet peak link at 2688 bytes per
+packet, 1.68 µs. Target 4–7 µs through less DRAM contention and fewer small
+read requests. INK_STRIPE_PRODUCT_ROWS shares each 64-byte query load between
+two input rows without changing the accumulator order. At B16 with seven
+states this saves 336 vector loads (21,504 bytes per worker), a quarter of
+the load traffic for the products. Target 2–4 µs, plus a smaller MLP saving.
+
+INK_STRIPE_QUERY_CAST issues one 6144-byte transfer per translated rectangle
+to deliver Q, K and V directly. The measured grid has two rectangles per
+projection, with 24 source stripes per rectangle. INK_STRIPE_QUERY_ROWS
+first replicates each Q stripe along its column to six workers in CB2. Send
+each of the two or three local stripes to the Q targets in that row during
+K and V distribution. CB2 is available until CB47 is used for the experts.
+A receiver takes 24 packets (3.41 µs at peak), with an extra three vertical
+Q packets (0.43 µs) at the busiest receiver for the two-stage variant.
+INK_STRIPE_KV_SEND can use direct unicast to the 9 K and 11 V workers, with
+a 51-packet (7.25 µs) peak directed link. Target 8–12 µs saved per separate
+QKV branch, no additional L1 or DRAM. A host model checked every projected
+destination and all stripes on six physical layouts with column and row gaps.
+
+INK_STRIPE_CLOCK with --stripe-profile adds PACK marks at CB42 words 708–721
+and 724–737. Report adjacent differences for remaining products, first exchange,
+coefficient broadcast, weighted sums, mixed norm exchange, normalization, down
+and partial delivery, partial reduction, first and second up halves, gate
+application, output norm exchange and final normalization. The ordinary replay
+and timed builds have no additional marks.

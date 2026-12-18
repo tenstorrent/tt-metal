@@ -76,6 +76,37 @@ static __attribute__((noinline)) void products(
     __riscv_vse32_v_f32m4(row + 8, dots, 8);
 #endif
 }
+#if defined(INK_STRIPE_PRODUCT_ROWS) && defined(INK_NARROW_COMPUTE) && defined(INK_SHARED_COEFF) && \
+    defined(INK_STRIPE_REUSE)
+#define INK_PAIRED_PRODUCTS
+// Two independent RMS and query products. Read each query vector once
+// and keep the original order within each 96-channel reduction.
+static __attribute__((noinline)) void paired_products(
+    uint32_t addr, uint32_t temp, unsigned blocks, bool controlled, unsigned base) {
+    auto src = reinterpret_cast<const float*>(addr);
+    auto row = reinterpret_cast<float*>(temp);
+    for (unsigned j = 0; j < blocks + (controlled ? 2 : 0); ++j) {
+        unsigned idx = j < blocks ? j : 5 + j - blocks;
+        auto a = src + idx * width;
+        auto b = reinterpret_cast<const float*>(base) + (j < blocks ? 7 : 8) * width;
+        auto xx = splat(0), xy = splat(0), yy = splat(0), yq = splat(0);
+#pragma GCC unroll 1
+        for (unsigned k = 0; k < width; k += lanes) {
+            auto v = read(a + k);
+            auto q = read(b + k);
+            auto w = read(a + k + 10 * width);
+            xx = madd(v, v, xx);
+            xy = madd(v, q, xy);
+            yy = madd(w, w, yy);
+            yq = madd(w, q, yq);
+        }
+        store_sum(row + idx, xx);
+        store_sum(row + idx + 8, xy);
+        store_sum(row + idx + 16, yy);
+        store_sum(row + idx + 24, yq);
+    }
+}
+#endif
 static inline Vec combine(uint32_t addr, unsigned count) {
     auto src = reinterpret_cast<const float*>(addr);
     auto a = splat(0), b = splat(0);
@@ -318,6 +349,15 @@ static __attribute__((noinline)) void linear_input() {
 }
 #endif
 
+inline void pack_mark(unsigned index) {
+#if defined(INK_NARROW_COMPUTE) && defined(INK_STRIPE_PROFILE) && defined(INK_STRIPE_CLOCK) && defined(TRISC_PACK)
+    // The writer sets word 671 before releasing CB6. Keep 16 more words
+    // per stage in the reserved range between the decoder and router marks.
+    auto ticks = reinterpret_cast<volatile uint32_t*>(DataflowBuffer(42).get_write_ptr() << 4);
+    ticks[ticks[671] + 36 + index] = get_timestamp_32b();
+#endif
+}
+
 inline void compute(
     unsigned local,
     unsigned blocks,
@@ -339,9 +379,15 @@ inline void compute(
         auto base = in.get_tile_address(0);
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
+#ifdef INK_PAIRED_PRODUCTS
+        for (unsigned r = 0; r < early; r += 2) {
+            paired_products(base + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, base);
+        }
+#else
         for (unsigned r = 0; r < early; ++r) {
             products(base + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, base);
         }
+#endif
 #endif
     }
 #else
@@ -349,6 +395,7 @@ inline void compute(
 #endif
     in.wait_front(11);
     auto input = in.get_tile_address(0) + first_row * 3840;
+    pack_mark(0);
     if (!early) {
         scratch.reserve_back(1);
     }
@@ -358,13 +405,23 @@ inline void compute(
         first_rows(input, scratch.get_write_ptr() << 4, count);
     } else
 #endif
-        for (unsigned r = early; r < count; ++r) {
-            products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
+    {
+        unsigned r = early;
+#ifdef INK_PAIRED_PRODUCTS
+        for (; r + 1 < count; r += 2) {
+            paired_products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
         }
 #endif
+        for (; r < count; ++r) {
+            products(input + r * 3840, (scratch.get_write_ptr() << 4) + r * 64, blocks, controlled, input);
+        }
+    }
+#endif
+    pack_mark(1);
     scratch.push_back(1);
     gather.wait_front(8);
     auto rows = gather.get_tile_address(0);
+    pack_mark(2);
     if (blocks > 1) {
 #ifdef INK_STRIPE_VECTOR
         if (count > 1) {
@@ -380,6 +437,7 @@ inline void compute(
             rows = gather.get_tile_address(0);
         }
 #endif
+        pack_mark(3);
         scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_VECTOR
@@ -396,6 +454,7 @@ inline void compute(
                     count);
             }
 #endif
+        pack_mark(4);
         scratch.push_back(1);
         gather.pop_front(8);
         norms.wait_front(6);
@@ -410,6 +469,7 @@ inline void compute(
         constexpr unsigned pages = 1;
         DataflowBuffer& pair = scratch;
 #endif
+        pack_mark(5);
         pair.reserve_back(pages);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_TILED_PAIR
@@ -433,6 +493,7 @@ inline void compute(
                     pair_tile);
             }
 #endif
+        pack_mark(6);
         pair.push_back(pages);
         norms.pop_front(6);
         if (local < 8) {
@@ -467,12 +528,14 @@ inline void compute(
 #endif
         gather.wait_front(8);
         auto parts = gather.get_tile_address(0);
+        pack_mark(7);
         low.reserve_back(2);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         for (unsigned r = 0; r < count; ++r) {
             reduce_low(parts + r * 64, (low.get_write_ptr() << 4) + r * 32);
         }
 #endif
+        pack_mark(8);
         low.push_back(2);
         gather.pop_front(8);
         low.wait_front(2);
@@ -511,6 +574,7 @@ inline void compute(
             }
             tile_regs_release();
             up.push_back(3);
+            pack_mark(9 + half);
         }
         low.pop_front(2);
         weights.pop_front(12);
@@ -527,10 +591,12 @@ inline void compute(
         }
 #endif
         scratch.push_back(1);
+        pack_mark(11);
         up.pop_front(6);
         norms.wait_front(6);
         rows = norms.get_tile_address(0);
     }
+    pack_mark(12);
     result.reserve_back(3);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INK_STRIPE_VECTOR
@@ -555,6 +621,7 @@ inline void compute(
                 low_x);
         }
 #endif
+    pack_mark(13);
     result.push_back(3);
     if (blocks > 1) {
         norms.pop_front(6);

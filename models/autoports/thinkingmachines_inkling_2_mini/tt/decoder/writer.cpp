@@ -13,6 +13,9 @@
 #ifdef INK_STRIPE
 #define INK_NARROW_WRITER
 #include "../stripe/dm.hpp"
+#ifdef INK_STRIPE_QUERY_CAST
+#include "../stripe/query_dm.hpp"
+#endif
 #endif
 
 namespace ink::decoder {
@@ -328,6 +331,12 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
 #ifdef INK_STRIPE_ROWS
         if (part.split) {
             share_rows(part, local, result, split_input(mlp));
+        }
+#endif
+#ifdef INK_STRIPE_QUERY_CAST
+        if (groups == 3 && p.rows == 16 && split_input(mlp)) {
+            query_stripes(p.worker, grid, result, landing);
+            return;
         }
 #endif
 #ifdef INK_STRIPE_COLUMNS

@@ -103,6 +103,37 @@ inline void distribute(control::Group group, unsigned local, unsigned count, Dat
     gather.push_back(8);
 }
 #endif
+#if defined(INK_STRIPE_FETCH_ROWS) && defined(INK_NARROW_WRITER)
+#ifndef INK_STRIPE_ROWS
+#error "QKV state sharing needs disjoint MLP groups"
+#endif
+// Each QKV branch reads every third row. On each half the three producers
+// write different rows into CB6 before the matching push to PACK. Stripe slots
+// 7..9 are branch parameters and do not take part in the exchange.
+inline void relay_rows(
+    unsigned local, unsigned branch, unsigned group_arg, unsigned base, unsigned first, unsigned end) {
+    const Noc noc;
+    control::Group all{group_arg - branch * 24};
+    const auto left = all.coord(((branch + 1) % 3) * 24 + local);
+    const auto right = all.coord(((branch + 2) % 3) * 24 + local);
+    for (unsigned r = first; r < end; ++r) {
+        if (r % 3 != branch) {
+            continue;
+        }
+        const auto addr = base + r * 3840;
+        noc_async_write<2688>(addr, get_noc_addr(left & 255, left >> 8, addr), 2688);
+        noc_async_write<2688>(addr, get_noc_addr(right & 255, right >> 8, addr), 2688);
+    }
+    // Semaphores 1 and 2 retire before QKV distribution and attention.
+    const unsigned sem = first == 0 ? 1 : 2;
+    noc.async_write_barrier();
+    Semaphore<>(sem).up(noc, left & 255, left >> 8, 1);
+    Semaphore<>(sem).up(noc, right & 255, right >> 8, 1);
+    noc.async_atomic_barrier();
+    all.await(sem, 2);
+}
+#endif
+
 template <bool Separate = false, typename States, typename Params>
 inline void fetch(
     unsigned local,
@@ -122,6 +153,11 @@ inline void fetch(
 #else
     constexpr bool pipe = false;
 #endif
+#if defined(INK_STRIPE_FETCH_ROWS) && defined(INK_NARROW_WRITER)
+    const bool relay = count == 16 && controlled && !retain;
+#else
+    constexpr bool relay = false;
+#endif
     in.reserve_back(pipe ? 5 : 11);
     auto base = in.get_write_ptr();
 #if defined(INK_STRIPE_SHARE) && defined(INK_NARROW_WRITER)
@@ -136,10 +172,16 @@ inline void fetch(
             // First eight rows are now ready for local dot products.
             // The full 5+6-page bank still retires in one pop.
             noc.async_read_barrier();
+#if defined(INK_STRIPE_FETCH_ROWS) && defined(INK_NARROW_WRITER)
+            if (relay) {
+                relay_rows(local, branch, group_arg, base, 0, 8);
+            }
+#endif
             in.push_back(5);
             in.reserve_back(6);
         }
-        for (unsigned b = share ? branch : 0; b < blocks + (controlled ? 2u : 0u); b += share ? 3 : 1) {
+        const unsigned limit = relay && r % 3 != branch ? 0 : blocks + (controlled ? 2u : 0u);
+        for (unsigned b = share ? branch : 0; b < limit; b += share ? 3 : 1) {
 #ifdef INK_KEEP_STRIPES
             // The narrow front uses a single 11-page bank. It reads
             // states 0..4 and prior states 5..6 without modifying them.
@@ -186,6 +228,11 @@ inline void fetch(
         Semaphore<>(1).up(noc, right & 255, right >> 8, 1);
         noc.async_atomic_barrier();
         all.await(1, 2);
+    }
+#endif
+#if defined(INK_STRIPE_FETCH_ROWS) && defined(INK_NARROW_WRITER)
+    if (relay) {
+        relay_rows(local, branch, group_arg, base, pipe ? 8 : 0, 16);
     }
 #endif
     in.push_back(pipe ? 6 : 11);
