@@ -14,8 +14,8 @@ What it "generates" (greedy, temperature 0), per request, decided when the final
 Distribution: the scripted token has logit STUB_GAP above 31 pseudo-random distractors (set STUB_GAP=40 for a
 near-deterministic stream at temperature 1; the default 7 gives ~93% on the script so sampling tests vary).
 Sampling on device is emulated on the CPU exactly as tt/generator.py + TTSampling do it (emulate_device_sample):
-vLLM grammar bitmask applied to the full logits (-inf), top-32 candidates, min_p on the candidates relative to their
-max (after temperature), top-k <= 32, temperature, top-p, per-request seed + position. The device-grammar contract is
+vLLM grammar bitmask applied to the full logits (-inf), the best BOUND (64) candidates, min_p on the candidates relative
+to their max (after temperature), top-k (explicit <= 32; unset = all BOUND candidates), temperature, top-p, per-request seed + position. The device-grammar contract is
 implemented like the real adapter (deferred decode and deferred final-prefill sampling). Anything else (penalties,
 top_k > 32 or unset with temperature > 0, logit_bias, ...) arrives as host sampling and the stub returns logits.
 Counters of host- vs device-sampled decode and prefill steps are logged every 20 steps and written to
@@ -73,7 +73,10 @@ def unpack_bitmask_row(words: torch.Tensor, vocab: int) -> torch.Tensor:
     return bits.reshape(-1)[:vocab].bool()
 
 
-def device_candidates(logits, temp, top_k, top_p, min_p=0.0, allowed=None, bound=32):
+BOUND = int(os.environ.get("STUB_SAMPLER_CANDIDATES", "64"))  # tt/generator.py SAMPLER_CANDIDATES
+
+
+def device_candidates(logits, temp, top_k, top_p, min_p=0.0, allowed=None, bound=None):
     """The device sampler's distribution for one row (tt/generator.py set_sampling + TTSampling): returns
     (candidate token ids, probabilities). Greedy (temp 0 / top_k 1) -> one candidate."""
     x = logits.float().clone()
@@ -81,6 +84,7 @@ def device_candidates(logits, temp, top_k, top_p, min_p=0.0, allowed=None, bound
         x = x.masked_fill(~allowed, float("-inf"))
     if temp is None or temp == 0 or (top_k is not None and int(top_k) == 1):
         return x.argmax().reshape(1), torch.ones(1)
+    bound = BOUND if bound is None else bound
     k = max(1, min(int(top_k), bound)) if top_k and top_k > 0 else bound
     vals, idx = torch.topk(x, bound)  # the candidate set the sampler sees
     if min_p and min_p > 0:  # TTSampling._apply_min_p: logit - max >= T ln(min_p)
@@ -178,7 +182,7 @@ class NemoChonkStubForCausalLM:
         self.n_prefill_grammar = 0
         self.n_grammar = 0
         self.n_minp_watch = 0  # device-sampled draws with min_p > 0 and unbounded top-k (TTSampling bound watch)
-        self.n_minp_bite = 0  # ... of which >= 32 tokens passed min_p (the 32-candidate bound may truncate)
+        self.n_minp_bite = 0  # ... of which >= BOUND tokens passed min_p (the candidate bound may truncate)
         self._pending = None
         self._failed = None
         self.device_grammar_enabled = False
@@ -253,10 +257,10 @@ class NemoChonkStubForCausalLM:
     def _sample_row(self, logits: torch.Tensor, temp, top_k, top_p, seed, position, min_p=0.0, allowed=None) -> int:
         idx, probs = device_candidates(logits, temp, top_k, top_p, min_p, allowed)
         if position >= 0 and temp and min_p and min_p > 0 and not (top_k and 0 < int(top_k) <= 32):
-            # TTSampling bound watch: >= 32 of the gathered candidates pass the cut <=> >= 32 tokens pass overall
+            # TTSampling bound watch: >= BOUND gathered candidates pass the cut <=> >= BOUND tokens pass overall
             x = logits.float() if allowed is None else logits.float().masked_fill(~allowed, float("-inf"))
             self.n_minp_watch += 1
-            self.n_minp_bite += int(int((x - x.max() >= float(temp) * math.log(min_p)).sum()) >= 32)
+            self.n_minp_bite += int(int((x - x.max() >= float(temp) * math.log(min_p)).sum()) >= BOUND)
         if idx.numel() == 1:
             return int(idx[0])
         g = torch.Generator()

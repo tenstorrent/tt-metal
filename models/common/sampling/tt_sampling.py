@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
+import os
 import sys
 
 import numpy as np
@@ -306,6 +307,12 @@ class TTSampling(LightweightModule):
         raw_batch = getattr(args, "max_batch_size", 32)
         self.max_batch_size = max(32, ((raw_batch + 31) // 32) * 32)
         self.max_top_k = getattr(args, "max_top_k", 32)
+        if self.max_top_k > 32:
+            # ttnn.sampling compiles a 32-candidate walk unless its 64-candidate variant is enabled (an opt-in read when
+            # the program is built, process-wide; sampling_program_factory.cpp). Set it before any sampling program.
+            if self.max_top_k != 64:
+                raise ValueError(f"max_top_k must be <= 32 or 64, got {self.max_top_k}")
+            os.environ["TTNN_NANBEIGE_SAMPLING_TOP64"] = "1"
         self.cluster_shape = args.cluster_shape
 
         self.sampling_all_gather_axis = getattr(args, "sampling_all_gather_axis", 0)

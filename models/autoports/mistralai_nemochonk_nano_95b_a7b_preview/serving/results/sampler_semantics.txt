@@ -1,16 +1,16 @@
 cases that must match (greedy or top_k<=32, no boundary tie): 531, worst total variation 8.20e-08 (tol 2e-06)
-ties among the top-(k+1) candidates (bf16 logits; vLLM keeps all tokens tied with the k-th, device exactly k; top-p tie order): n=149 mean TV 1.659e-02 max 5.000e-01
+ties among the top-(k+1) candidates (bf16 logits; vLLM keeps all tokens tied with the k-th, device exactly k; top-p tie order): n=149 mean TV 1.708e-02 max 5.000e-01
 unset top_k (host: whole vocab, device: top-32 candidates); total variation = host mass the device cannot draw:
-  logits=flat   min_p=0.0    n= 12 mean 1.521e-01 max 4.696e-01
-  logits=flat   min_p=0.005  n= 10 mean 1.283e-01 max 3.403e-01
-  logits=flat   min_p=0.05   n=  9 mean 3.207e-02 max 2.886e-01
+  logits=flat   min_p=0.0    n= 12 mean 8.906e-02 max 2.838e-01
+  logits=flat   min_p=0.005  n= 10 mean 4.026e-02 max 1.564e-01
+  logits=flat   min_p=0.05   n=  9 mean 1.044e-02 max 6.125e-02
   logits=flat   min_p=0.2    n=  9 mean 1.656e-08 max 4.470e-08
-  logits=peaked min_p=0.0    n= 12 mean 4.334e-01 max 8.937e-01
-  logits=peaked min_p=0.005  n= 10 mean 8.433e-02 max 7.169e-01
+  logits=peaked min_p=0.0    n= 12 mean 4.030e-01 max 8.854e-01
+  logits=peaked min_p=0.005  n= 10 mean 6.425e-02 max 6.158e-01
   logits=peaked min_p=0.05   n=  9 mean 8.071e-09 max 5.215e-08
   logits=peaked min_p=0.2    n=  9 mean 1.449e-09 max 1.304e-08
-  logits=plain  min_p=0.0    n= 12 mean 7.536e-01 max 9.850e-01
-  logits=plain  min_p=0.005  n= 10 mean 6.235e-01 max 9.776e-01
-  logits=plain  min_p=0.05   n=  9 mean 5.145e-01 max 8.309e-01
-  logits=plain  min_p=0.2    n=  9 mean 1.119e-01 max 7.072e-01
+  logits=plain  min_p=0.0    n= 12 mean 7.067e-01 max 9.758e-01
+  logits=plain  min_p=0.005  n= 10 mean 5.508e-01 max 9.661e-01
+  logits=plain  min_p=0.05   n=  9 mean 4.126e-01 max 7.418e-01
+  logits=plain  min_p=0.2    n=  9 mean 6.134e-02 max 5.140e-01
 PASS

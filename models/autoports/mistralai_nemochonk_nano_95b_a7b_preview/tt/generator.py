@@ -34,6 +34,9 @@ VOCAB = ckpt.VOCAB
 INTERIM = os.environ.get("NEMOCHONK_INTERIM_DECODE") == "1"
 SAMPLE_ROWS = 32
 DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
+# Sampler candidates per vocab shard (TTSampling max_top_k, 32 or 64). Explicit top_k requests stay <= 32 (the adapter's
+# max_device_top_k); rows with top_k unset + min_p draw from the min_p survivors among the best SAMPLER_CANDIDATES tokens.
+SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "64"))
 
 
 class QB2Sampling(TTSampling):
@@ -85,7 +88,7 @@ class NemoGenerator:
         self.token_read_range = ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(0, 0))
         self.ccl = TT_CCL(mesh)
         args = SimpleNamespace(
-            vocab_size=VOCAB, padded_vocab_size=VOCAB, max_batch_size=SAMPLE_ROWS, max_top_k=32,
+            vocab_size=VOCAB, padded_vocab_size=VOCAB, max_batch_size=SAMPLE_ROWS, max_top_k=SAMPLER_CANDIDATES,
             cluster_shape=tuple(mesh.shape), pad_logits_to_power_of_2=True,
             model_config={"SAMPLING_AG_CONFIG": {"allow_force_argmax": False, "num_links": 2,
                                                  "topology": ttnn.Topology.Ring}},
@@ -173,7 +176,9 @@ class NemoGenerator:
         k = rows(top_k, torch.int64, 1)
         p = rows(top_p, torch.float32, 1.0)
         temp = rows(temperature, torch.float32, 1.0)
-        k = torch.where(temp == 0, 1, k).clamp(1, 32)
+        bound = self.sampler.max_top_k  # unset top_k (vocab size, or < 1) -> every candidate the sampler keeps
+        k = torch.where(k < 1, bound, k).clamp(max=bound)
+        k = torch.where(temp == 0, 1, k)
         p = torch.where(temp == 0, 0.0, p)
         temp = torch.where(temp == 0, 1.0, temp)
         mp = rows(min_p, torch.float32, 0.0)

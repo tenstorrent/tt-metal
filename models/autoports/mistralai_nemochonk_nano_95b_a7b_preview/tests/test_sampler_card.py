@@ -17,6 +17,7 @@ Exit 1 on any failure.
 from __future__ import annotations
 
 import math
+import os
 import sys
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ from ..tt.generator import QB2Sampling
 
 V = 262144
 ROWS = 32
+CAND = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "64"))  # sampler candidates per shard (tt/generator.py)
 FAIL = []
 
 
@@ -64,13 +66,13 @@ def host_dist(row, temp, k, p, min_p, allowed):
 
 
 class Harness:
-    def __init__(self, mesh, min_p=True):
+    def __init__(self, mesh, min_p=True, cand=None, batch=ROWS):
         self.mesh = mesh
         self.ccl = TT_CCL(mesh) if not isinstance(mesh, Harness) else mesh.ccl
         if isinstance(mesh, Harness):
             self.mesh = mesh = mesh.mesh
         args = SimpleNamespace(
-            vocab_size=V, padded_vocab_size=V, max_batch_size=ROWS, max_top_k=32, cluster_shape=tuple(mesh.shape),
+            vocab_size=V, padded_vocab_size=V, max_batch_size=batch, max_top_k=cand or CAND, cluster_shape=tuple(mesh.shape),
             pad_logits_to_power_of_2=True,
             model_config={"SAMPLING_AG_CONFIG": {"allow_force_argmax": False, "num_links": 2,
                                                  "topology": ttnn.Topology.Ring}})
@@ -192,6 +194,44 @@ def scenario(h, traced, label):
     check(got3 <= b3, f"{label} mask + min_p: {sorted(got3)} within {sorted(b3)}")
 
 
+def wide_min_p(h, label, traced=False):
+    """top_k unset + min_p with 33..63 survivors (the card recipe in the rare unsure step): with 64 candidates per shard
+    the device must draw from all of them with vLLM's min_p distribution; an explicit top_k=32 row keeps 32."""
+    x = torch.full((ROWS, V), -30.0)
+    spread = lambda n: torch.arange(n) * (V // n) + 11  # noqa: E731
+    # (survivor indices, temp, k, p): graded logits 0 .. -5 (all pass min_p 0.005 at T=1: >= -5.298)
+    kinds = [(spread(48), 1.0, V, 1.0), (torch.arange(48) * 5 + 3, 1.0, V, 1.0), (spread(60), 1.0, V, 1.0),
+             (spread(48), 1.0, 32, 1.0), (spread(48), 1.0, V, 0.9), (spread(48), 1.2, V, 1.0),
+             (torch.arange(60) * 3 + 2, 1.0, V, 1.0), (spread(20), 1.0, V, 1.0)]
+    for r in range(ROWS):
+        idx = kinds[r // 4][0]
+        x[r, idx] = torch.linspace(0.0, -5.0, idx.numel())
+    h.set_logits(x)
+    xb = x.to(torch.bfloat16).float()
+    h.s.update_grammar_bitmask(pack(torch.ones(ROWS, V, dtype=torch.bool)))
+    h.set_params([kinds[r // 4][2] for r in range(ROWS)], [kinds[r // 4][3] for r in range(ROWS)],
+                 [kinds[r // 4][1] for r in range(ROWS)], [0.005] * ROWS, [777 + 13 * r for r in range(ROWS)])
+    draws = [[] for _ in range(ROWS)]
+    for _ in range(96):
+        t = h.sample(grammar=True, traced=traced)
+        for r in range(ROWS):
+            draws[r].append(int(t[r]))
+    for g, (idx, temp, k, p) in enumerate(kinds):
+        dist = host_dist(xb[g * 4], temp, V if k == V else min(k, CAND), p, 0.005, None)
+        got = [d for r in range(g * 4, g * 4 + 4) for d in draws[r]]
+        extra = set(got) - set(dist)
+        n = len(got)
+        worst = max(abs(sum(1 for d in got if d == tok) - n * q) / math.sqrt(max(n * q * (1 - q), 1e-9))
+                    for tok, q in dist.items())
+        rank = {int(t): i for i, t in enumerate(idx)}
+        deep = sum(1 for d in got if rank.get(d, 0) >= 32)
+        exp_deep = n * sum(q for tok, q in dist.items() if rank.get(tok, 0) >= 32)
+        check(not extra and worst < 5.0, f"{label} min_p wide: {idx.numel()} survivors T={temp} "
+                                         f"k={'unset' if k == V else k} p={p}: support ok={not extra}, worst "
+                                         f"{worst:.2f} sigma (n={n}); draws ranked >= 33: {deep} "
+                                         f"(expected {exp_deep:.1f})")
+
+
 def single_allowed(h, label, min_p=True, traced=False):
     """The grammar allows one token (7) whose logit is far below the others: every row must draw it, whatever its
     logit (+20 .. -90), k, temperature and min_p."""
@@ -227,10 +267,11 @@ def bound_watch(h, traced, label):
     allowed = torch.ones(ROWS, V, dtype=torch.bool)
     spread = lambda n: torch.arange(n) * (V // n) + 11  # n survivors over all four shards  # noqa: E731
     # (n survivors, indices, temp, min_p, watch, mask to 5 survivors, expected bite)
-    kinds = [(10, spread(10), 1.0, 0.005, 1, False, False), (31, spread(31), 1.0, 0.005, 1, False, False),
-             (32, spread(32), 1.0, 0.005, 1, False, True), (40, torch.arange(40) * 7 + 5, 1.0, 0.005, 1, False, True),
-             (100, spread(100), 1.0, 0.005, 1, False, True), (40, spread(40), 1.0, 0.005, 1, True, False),
-             (40, spread(40), 1.0, 0.005, 0, False, False), (40, spread(40), 0.0, 0.005, 1, False, False)]
+    C, O = CAND, CAND + 8
+    kinds = [(10, spread(10), 1.0, 0.005, 1, False, False), (C - 1, spread(C - 1), 1.0, 0.005, 1, False, False),
+             (C, spread(C), 1.0, 0.005, 1, False, True), (O, torch.arange(O) * 7 + 5, 1.0, 0.005, 1, False, True),
+             (150, spread(150), 1.0, 0.005, 1, False, True), (O, spread(O), 1.0, 0.005, 1, True, False),
+             (O, spread(O), 1.0, 0.005, 0, False, False), (O, spread(O), 0.0, 0.005, 1, False, False)]
     cfg = []
     for r in range(ROWS):
         n, idx, temp, mp, w, m, bite = kinds[r // 4]
@@ -242,7 +283,7 @@ def bound_watch(h, traced, label):
         cfg.append((temp, mp, w, bite and w and temp > 0, w and temp > 0 and mp > 0))
     h.set_logits(x)
     h.s.update_grammar_bitmask(pack(allowed))
-    h.set_params([32] * ROWS, [1.0] * ROWS, [c[0] for c in cfg], [c[1] for c in cfg],
+    h.set_params([V] * ROWS, [1.0] * ROWS, [c[0] for c in cfg], [c[1] for c in cfg],  # top_k unset
                  [17 + r for r in range(ROWS)], watch=[c[2] for c in cfg])
     if traced and h.trace is None:
         h.sample(grammar=True, traced=True)  # compile + capture (the compile step is a real, counted draw)
@@ -287,6 +328,10 @@ def main():
         e = h.sample(grammar=True, traced=False)
         wrong = {r: int(e[r]) for r in range(ROWS) if int(e[r]) != 7}
         check(not wrong, f"eager, only token 7, bound-watch parameters: wrong rows {wrong}")
+        ttnn.release_trace(mesh, h.trace)
+        h.trace = None
+        wide_min_p(h, "eager")
+        wide_min_p(h, "traced", traced=True)
         ttnn.release_trace(mesh, h.trace)
         h.trace = None
         single_allowed(h, "eager (min_p enabled)")
