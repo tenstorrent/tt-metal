@@ -9,8 +9,16 @@ Each is bit-exact (same values on the device, same tokens) and default off.
     DSV41_HOSTLOOP_TABLE=1     the host page table is kept between uploads; a user's row is rebuilt only when its page list changed
     DSV41_HOSTLOOP_FILL=1      the drafts go into the verify block with one indexed copy per draft count instead of one per row
     DSV41_HOSTLOOP_PARSE=1     the drafter's read-back (drafts | confidences of every mesh row) is unpacked with numpy views instead of torch ops
+    DSV41_HOSTLOOP_PREFEED=1   the next block's ctrl is written before the host waits for B2 (every k the lazy offer can choose, the drafts
+                               copied on the device from B2's pack), and part 0 is enqueued right after the k choice (DESIGN 6.3 a)
+    DSV41_HOSTLOOP_KLAG=1      (with PREFEED) k chosen at decode_forward entry from the last confidences already read: one block, part 0
+                               enqueued before the wait; changes the k sequence (DESIGN 6.3 b)
     DSV41_HOSTLOOP_VPRE=1      the verify block's rows (tokens, positions, force, spec2 counts) are written with one indexed copy each instead
                                of one torch op per row, the lazy valid counts trimmed inline, and the drafts go in as with FILL
+    DSV41_HOSTLOOP_PREFEED_KS=last|all   feed only the k chosen last round (default; another choice takes the stock path) or every k
+    DSV41_HOSTLOOP_PREFEED_CHECK=N       every N-th fed round, read the device's block back and compare it with the host's (log line)
+    DSV41_HOSTLOOP_SWITCH_SET=a,b        the switch file below drives only these flags (the others keep their env value)
+    DSV41_HOSTLOOP_SWITCH_M=f            the switch file of the model's flags only (the plugin reads DSV41_HOSTLOOP_SWITCH alone)
     DSV41_HOSTLOOP_SWITCH=f    a file whose first byte switches all of them at run time ('1' on, else off; re-read at most every 0.5 s; the
                                env values while it is missing): an in-boot served A/B on one server
 """
@@ -18,13 +26,23 @@ Each is bit-exact (same values on the device, same tokens) and default off.
 import os
 import time
 
-_ENV = {k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1" for k in ("PREWAIT", "TABLE", "FILL", "PARSE", "VPRE")}
+_ENV = {
+    k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1"
+    for k in ("PREWAIT", "TABLE", "FILL", "PARSE", "VPRE", "PREFEED", "KLAG")
+}
 _SW = {"t": -1.0, "v": None}
 
 
+def switch_file():
+    return os.environ.get("DSV41_HOSTLOOP_SWITCH_M") or os.environ.get("DSV41_HOSTLOOP_SWITCH")
+
+
 def on(name):
-    sw = os.environ.get("DSV41_HOSTLOOP_SWITCH")
-    if sw:
+    sw = switch_file()
+    sset = os.environ.get("DSV41_HOSTLOOP_SWITCH_SET")
+    if sset and name not in sset.split(","):
+        sw = None
+    if sw and name != "KLAG":  # (KLAG changes the k sequence: env only, never switched on by the A/B file)
         t = time.monotonic()
         if t - _SW["t"] > 0.5:
             _SW["t"] = t

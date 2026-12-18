@@ -58,7 +58,10 @@ class FakeRunner:
 
     def __init__(self, B, k, rows=VS.MESH_ROWS):
         self.B, self.k, self.n, self.rows, self.U = B, k, k + 1, rows, B // rows
-        self.dec = SimpleNamespace(cap=object(), keff=None)
+        self.dec = SimpleNamespace(cap=object(), keff=None, ctrl=object())
+        self.dev_ctrl = None  # (what the device ctrl holds after a prefeed: [B * n, 2] token, position)
+        self.pf_params = object()
+        self.pf = []  # prefeed events
         self.samp, self.s2, self.split_tail, self.phys, self.conf = object(), object(), True, None, None
         self.sample_cfg = self.grammar_packed = self.spec2_nv = self.accept_cap = None
         self.calls = []
@@ -69,7 +72,43 @@ class FakeRunner:
 
     finish_tail = SM.SpecRunner.finish_tail  # (the real parse; callers stub ttnn.event_synchronize)
 
+    # ---- the prefeed side of a SpecRunner (DSV41_HOSTLOOP_PREFEED): the device ctrl is simulated with hostloop.prefeed_ref ----
+    def pf_ready(self):
+        return True
+
+    def pf_upload(self, X, base, params, src_pack, U_src):
+        from models.demos.blackhole.deepseek_v41_flash.tt import hostloop as HLP
+
+        n, U = self.n, self.U
+        pos = (base.reshape(self.B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
+        rows = []
+        for r in range(self.rows):
+            c = torch.zeros(U * n, 32, dtype=torch.int32)
+            c[:, 0] = X[r * U : (r + 1) * U].reshape(-1).to(torch.int32)
+            c[:, 1] = pos[r * U * n : (r + 1) * U * n].to(torch.int32)
+            rows.append(HLP.prefeed_ref(c, src_pack[r], params[r * U : (r + 1) * U], n, U_src)[:, :2])
+        self.dev_ctrl = torch.cat(rows)
+        self.pf.append(("upload", int(n)))
+
+    def pf_start(self, base, sampled, allow_tail=False):
+        self.pf.append(("start", bool(sampled), bool(allow_tail)))
+        self._started = True
+        self._part0_done = True
+        return True
+
     def _round(self, X, base, force=None, lazy_tail=False):
+        prefed = self.__dict__.pop("_prefed", False)
+        started = self.__dict__.pop("_started", False)
+        p0 = self.__dict__.pop("_part0_done", False)
+        dev_match = None
+        if prefed:
+            pos = (base.reshape(self.B, 1) + torch.arange(self.n).reshape(1, self.n)).reshape(-1).to(torch.int32)
+            dev_match = (
+                self.dev_ctrl is not None
+                and torch.equal(self.dev_ctrl[:, 0], X.reshape(-1).to(torch.int32))
+                and torch.equal(self.dev_ctrl[:, 1], pos)
+            )
+        self.dev_ctrl = None
         c = self.sample_cfg
         cfg = None
         if c is not None:
@@ -90,6 +129,10 @@ class FakeRunner:
                 cap=None if self.accept_cap is None else self.accept_cap.clone(),
                 nv=None if self.spec2_nv is None else self.spec2_nv.clone(),
                 gp=self.grammar_packed,
+                prefed=prefed,
+                started=started,
+                p0=p0,
+                dev_match=dev_match,
             )
         )
         g = torch.Generator().manual_seed(int(X.sum()) % 100003)
@@ -101,7 +144,8 @@ class FakeRunner:
         dd = d.reshape(self.rows, self.U, BLOCK).permute(0, 2, 1).reshape(self.rows, -1)
         qq = q.reshape(self.rows, self.U, BLOCK).permute(0, 2, 1).reshape(self.rows, -1)
         pk = torch.cat([dd, qq], dim=1).to(torch.int32)
-        self._tail = ([_H(pk[r : r + 1].clone()) for r in range(self.rows)], object())
+        self._tail_pack = [pk[r : r + 1].clone() for r in range(self.rows)]
+        self._tail = ([_H(x) for x in self._tail_pack], object())
         return a, mm, None
 
 
@@ -121,7 +165,6 @@ class FakeAdapt:
 
     def runner_for(self, nv_max):
         k = next((q for q in self.ks if q >= nv_max), self.ks[-1]) if nv_max > 0 else self.ks[0]
-        self.k_hist[k] = self.k_hist.get(k, 0) + 1
         return k, self.runners[k]
 
     def choose(self, conf, active, max_pos=None, bucket=None):

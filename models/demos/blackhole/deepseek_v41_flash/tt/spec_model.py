@@ -421,12 +421,125 @@ class SpecRunner:
         self.dec.set_packed_inputs(X.reshape(-1), rows_d, pos)
 
     # ---- DSV41_HOST1_SPLIT_A: the feed in pieces, interleaved with the parts of trace A -------------------------------------------------------
-    def _feed_ctrl(self, X, base):
-        """Tokens + positions only (ahead of the first part); the n-gram hash and the rows follow in ``_feed_layer``."""
-        B, n = self.B, self.n
-        pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
-        self.dec.upload_ctrl(X.reshape(-1), pos)
+    def _feed_ctrl(self, X, base, upload=True):
+        """Tokens + positions only (ahead of the first part); the n-gram hash and the rows follow in ``_feed_layer``. ``upload`` False: the
+        prefeed wrote this block's ctrl already (DSV41_HOSTLOOP_PREFEED)."""
+        if upload:
+            B, n = self.B, self.n
+            pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
+            self.dec.upload_ctrl(X.reshape(-1), pos)
         self._pend = [X, base, None]
+
+    # ---- DSV41_HOSTLOOP_PREFEED: this round's ctrl written before the drafter's event, part 0 enqueued right after the k choice ----------
+    def pf_alloc(self):
+        """The prefeed's per-mesh-row params buffer [rows * U, 2] int32, allocated with the runner's inputs (before any trace exists)."""
+        if getattr(self, "pf_params", None) is None:
+            mp = ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols))
+            self.pf_params = ttnn.from_torch(
+                torch.zeros(self.rows * self.U, 2, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.md,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=mp,
+            )
+
+    def pf_ready(self):
+        """True where the prefeed can feed this runner: its params buffer exists, its ctrl is the plain [T, 32] block, split tail."""
+        c = getattr(self.dec, "ctrl", None)
+        return (
+            getattr(self, "pf_params", None) is not None
+            and c is not None
+            and self.split_tail
+            and int(c.shape[-1]) == 32
+            and int(c.shape[0]) in (self.B * self.n, self.U * self.n)
+        )
+
+    def pf_upload(self, X, base, params, src_pack, U_src):
+        """Before the drafter's event, on CQ 0 behind it: this runner's ctrl (block without drafts, positions), the params, then the
+        device copy of the drafts from the drafter's pack ``src_pack`` (hostloop.prefeed_copy). Host tensors of their own, kept: a write
+        may still read them after this returns (the next call is a round later)."""
+        B, n = self.B, self.n
+        hc = self.__dict__.setdefault("_pf_host", {})
+        if B * n not in hc:
+            mp = ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols))
+            c = torch.zeros(B * n, 32, dtype=torch.int32)
+            q = torch.zeros(self.rows * self.U, 2, dtype=torch.int32)
+            hc[B * n] = (
+                c,
+                ttnn.from_torch(c, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mp),
+                q,
+                ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mp),
+            )
+        c, c_h, q, q_h = hc[B * n]
+        c[:, 0] = X.reshape(-1).to(torch.int32)
+        c[:, 1] = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1).to(torch.int32)
+        ttnn.copy_host_to_device_tensor(c_h, self.dec.ctrl)
+        if getattr(self, "_pf_q_dev", None) is not q or not torch.equal(q, params):
+            # (the params change only with the batch: an unchanged batch skips this write; the buffer holds the last one written)
+            q.copy_(params)
+            ttnn.copy_host_to_device_tensor(q_h, self.pf_params)
+            self._pf_q_dev = q
+        HLP.prefeed_copy(self.dec.ctrl, src_pack, self.pf_params, self.U, n, U_src)
+
+    def pf_start(self, base, sampled, allow_tail=False):
+        """``_round``'s start up to part 0 enqueued, for a block the prefeed wrote: -> True when part 0 is enqueued (then ``_round`` runs
+        with ``started``); False leaves the whole start to ``_round``. ``allow_tail`` (KLAG, before the wait): this runner's own drafter tail
+        may still be pending; its read-back is collected by ``_resolve_tail`` before ``_round`` (CQ 0 keeps part 0 behind it).
+        """
+        if (self._tail is not None and not allow_tail) or (sampled and not self.sampled):
+            return False
+        self._round_start(base)
+        if not self._parts:
+            self._started = True
+            return False
+        tids = self.tid_a if sampled else self.tid
+        if HTL.ON:
+            HTL.mark("p0")
+        ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
+        if HTL.ON:
+            HTL.mark("p0x")
+        self._started = True
+        self._part0_done = True
+        every = int(os.environ.get("DSV41_HOSTLOOP_PREFEED_CHECK", "0"))
+        st = self.__dict__.setdefault("pf_st", {"n": 0, "checked": 0, "bad": 0})
+        st["n"] += 1
+        if every > 0 and st["n"] % every == 0:
+            # (the block part 0 read, back to the host behind part 0: compared after the round's own wait)
+            devs = ttnn.get_device_tensors(self.dec.ctrl)
+            self._pf_chk = [ttnn.from_device(devs[r * self.cols], blocking=False) for r in range(self.rows)]
+        return True
+
+    def _pf_check(self, X, base):
+        """DSV41_HOSTLOOP_PREFEED_CHECK: the device block of a fed round (read behind part 0) against the host's X / positions."""
+        hs = self.__dict__.pop("_pf_chk", None)
+        if hs is None:
+            return
+        B, n = self.B, self.n
+        dev = torch.cat([h.to_torch().reshape(-1, 32)[: self.U * n, :2] for h in hs]).to(torch.int32)
+        pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1).to(torch.int32)
+        ok = torch.equal(dev[:, 0], X.reshape(-1).to(torch.int32)) and torch.equal(dev[:, 1], pos)
+        st = self.pf_st
+        st["checked"] += 1
+        st["bad"] += int(not ok)
+        if not ok or st["checked"] % 64 == 0:
+            self.log(
+                f"HOSTLOOP prefeed check (k={self.k}, U={self.U}): {st['checked']} fed rounds read back, {st['bad']} differ from the host block"
+                f"{'' if ok else ' (this one differs)'}; {st['n']} fed rounds"
+            )
+
+    def _round_start(self, base):
+        if HTL.ON:
+            HTL.mark("r0")
+        if host1.GC.active:
+            host1.GC.round_begin()
+        hostopt.round_hook(self)
+        if hostopt.ACTIVE["WARM"]:
+            hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
+        self._ensure(base)
+        self._use(base)
+        if HTL.ON:
+            HTL.mark("eu")
 
     def _parts_ok(self):
         """DSV41_HOST1_SPLIT_A applies: host Engram rows, the unchunked v2 path, no feed prefetch (it predicts the packed feed)."""
@@ -481,13 +594,15 @@ class SpecRunner:
     def _replay_parts(self, tids):
         """The parts of trace A (or of the mono round) with the rows of each Engram layer uploaded right in front of the part that reads them
         (CQ 0 is in order: an upload enqueued after part i runs after it on the device, while the host already computes the next layer's rows).
+        Part 0 is skipped when ``pf_start`` enqueued it already.
         """
         t0 = time.perf_counter()
-        if HTL.ON:
-            HTL.mark("p0")
-        ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
-        if HTL.ON:
-            HTL.mark("p0x")
+        if not self.__dict__.pop("_part0_done", False):
+            if HTL.ON:
+                HTL.mark("p0")
+            ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
+            if HTL.ON:
+                HTL.mark("p0x")
         t1 = time.perf_counter()
         t2 = None
         for lid, tid in zip(self.cut_ids, tids[1:]):
@@ -726,17 +841,9 @@ class SpecRunner:
     def _round(self, X, base, force=None, lazy_tail=False):
         if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
             self.finish_tail()
-        if HTL.ON:
-            HTL.mark("r0")
-        if host1.GC.active:
-            host1.GC.round_begin()
-        hostopt.round_hook(self)
-        if hostopt.ACTIVE["WARM"]:
-            hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
-        self._ensure(base)
-        self._use(base)
-        if HTL.ON:
-            HTL.mark("eu")
+        prefed = self.__dict__.pop("_prefed", False)
+        if not self.__dict__.pop("_started", False):
+            self._round_start(base)
         # DSV41_SPLIT_LATE_PARAMS=1 (default off, same bits): a split sampled round sets the inputs that only trace S (sampler params, grammar
         # mask) and trace B1 (force, cap) read AFTER enqueuing trace A, so their host work runs under A instead of with the device idle; the
         # uploads queue on CQ 0 behind A and ahead of S / B1.
@@ -753,7 +860,7 @@ class SpecRunner:
             self.dec.set_force(-1 if force is None else force)
             self.dec.set_cap(self.accept_cap)  # (no-op without DSV41_STRUCTURED_SPEC)
         if self._parts:
-            self._feed_ctrl(X, base)
+            self._feed_ctrl(X, base, upload=not prefed)
         else:
             self._feed(X, base)
         gp = self.grammar_packed
@@ -828,7 +935,8 @@ class SpecRunner:
                 ev1 = ttnn.record_event(self.md, 0)
                 b2m = gp is not None and self.tid_b2m is not None
                 ttnn.execute_trace(self.md, self.tid_b2m if b2m else self.tid_b2, cq_id=0, blocking=False)
-                hs2 = self._rb_issue(self.pack_b2m if b2m else self.pack_b2)
+                self._tail_pack = self.pack_b2m if b2m else self.pack_b2
+                hs2 = self._rb_issue(self._tail_pack)
                 ev2 = ttnn.record_event(self.md, 0)
                 if host1.GC.active:
                     host1.GC.safe_point()
@@ -836,6 +944,8 @@ class SpecRunner:
                 if rtl:
                     r6 = time.perf_counter()
                 ttnn.event_synchronize(ev1)  # (GIL-free wait for B1 and its reads only; B2 keeps running)
+                if "_pf_chk" in self.__dict__:
+                    self._pf_check(X, base)
                 if rtl:
                     _rtl_add(self, r0, r1, r2, r3, r4, r5, r6, time.perf_counter(), mev is not None)
                 if tok is not None:
@@ -1085,6 +1195,17 @@ class SpecRunner:
             finally:
                 dec.split_a = False
             self._parts_ready = True
+        if self.split_tail and (HLP.on("PREFEED") or HLP.switch_file()):
+            # (the prefeed's params buffer and a compile of its copy program, before any trace: m = 0 everywhere writes nothing)
+            self.pf_alloc()
+            pk = getattr(dec, "pack2", None)
+            if (
+                pk is not None
+                and self.pf_ready()
+                and HLP.prefeed_ok(dec.ctrl, pk, self.pf_params, self.U, self.n, self.U)
+            ):
+                HLP.prefeed_copy(dec.ctrl, pk, self.pf_params, self.U, self.n, self.U)
+                ttnn.synchronize_device(self.md)
         self.set_bucket(None)
 
     def bucket_list(self):

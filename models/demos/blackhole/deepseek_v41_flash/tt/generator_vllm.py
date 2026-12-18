@@ -1983,7 +1983,40 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         ):
             # (B2 still runs: the verify's page growth goes here instead of after the wait below)
             HLP.prewait_ensure(self, tokens, start_pos)
+        plan = None
+        if (
+            getattr(self, "_tail_pending", None) is not None
+            and not args
+            and kwargs.get("num_valid_drafts") is not None
+            and kwargs.get("slot_remap") is None
+            and self.spec is not None
+            and HLP.on("PREFEED")
+        ):
+            HLP.prewait_ensure(self, tokens, start_pos)  # (PREFEED writes positions before the wait: their pages first)
+            ks, klag = None, False
+            if HLP.on("KLAG") and getattr(self, "_lazy_offer", None) is not None and self.spec_adapt is not None:
+                ks, klag = [self._klag_choose()], True
+            elif (
+                os.environ.get("DSV41_HOSTLOOP_PREFEED_KS", "last") == "last"
+                and getattr(self, "_pf_last_k", None) is not None
+            ):
+                ks = [
+                    self._pf_last_k
+                ]  # (the k of the last choice: the rule's hysteresis keeps it most rounds; another k -> stock path)
+            plan = self._prefeed_plan(tokens, start_pos, kwargs, ks=ks)
+            if plan is not None and klag and not self.m.__dict__.get("_kx_pending"):
+                # KLAG: k is known, so part 0 goes now, behind the drafter (no key hand-off pending that must precede it)
+                blk = plan[ks[0]]
+                blk["started"] = blk["runner"].pf_start(blk["base"], blk["cfg"] is not None, allow_tail=True)
         self._resolve_tail()
+        if getattr(self, "_lazy_kk", None) is not None:
+            self._pf_last_k = self._lazy_kk
+        if plan is not None:
+            blk = plan.get(getattr(self, "_lazy_kk", None))
+            if blk is not None:
+                self._pf_ready = blk
+            else:
+                self.spec_stats["prefeed_miss"] = self.spec_stats.get("prefeed_miss", 0) + 1
         self._flush_keys(
             "decode"
         )  # the key hand-off of the prompts that finished (recorded by Model.prefill_interleaved, lazily) runs before the first step that reads the decode key slab
@@ -2456,184 +2489,228 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             raise ValueError(f"DSV4.1 verifies in argmax_ids mode only, got {spec_mode!r}")
         if slot_remap is not None:
             self.slots.apply_remap(slot_remap)
-        W, n = int(tokens.shape[0]), int(tokens.shape[1])
-        K = self.spec.k
-        if n != K + 1:
-            raise ValueError(f"verify block width {n} != 1 + K ({1 + K})")
-        vpre = HLP.on("VPRE")
-        nv_l = num_valid_drafts.reshape(-1).tolist()
-        sp_l = start_pos.reshape(W, -1)[:, 0].tolist()
-        lz_users, self._lazy_users = getattr(self, "_lazy_users", set()), set()
-        lazy_kk, self._lazy_kk = getattr(self, "_lazy_kk", None), None
-        if lz_users:
-            if lazy_kk is None:
-                lazy_kk = self.spec.k
-            # (the scheduler counted K placeholder drafts for these users; the round verifies the k chosen at entry)
-            if vpre:  # (LZ.effective_nv inline)
-                kk_, ph_ = int(lazy_kk), self.slots.phys
-                nv_l = [
-                    (min(int(x), kk_) if int(x) > 0 else 0) if ph_[i] in lz_users else x for i, x in enumerate(nv_l)
-                ]
-            else:
-                nv_l = [
-                    LZ.effective_nv([x], lazy_kk)[0] if self.slots.phys[i] in lz_users else x
-                    for i, x in enumerate(nv_l)
-                ]
-        else:
-            lazy_kk = None
-        base_runner = self.spec
-        kv = K  # drafts verified by this round
-        if self.spec_adapt is not None:
-            # adaptive verification length: the block the plugin built is [W, 1 + K] (K = the largest candidate), the offered rows carry the k that ``propose_draft_tokens`` chose (batch-uniform); the
-            # runner of k verifies the first k + 1 columns and the plugin walks its accept trimmed to the width answered (argmax_ids of width k + 1)
-            kv, base_runner = self.spec.runner_for(max([nv for nv, pos in zip(nv_l, sp_l) if pos >= 0] or [0]))
-            n = kv + 1
-            tokens = tokens[:, :n]
-        runner, Ub = base_runner, self.U
-        if self.spec_buckets:
-            need = VS.pick_bucket(self.slots.users_needed(self.U), sorted(self.spec_buckets) + [self.U])
-            if need < self.U:
-                runner, Ub = self.spec_buckets[need], need
-        elif self.spec_bucket_sets:
-            need = self._load_bucket()
-            if need is not None:
-                rs_ = self.spec_bucket_sets[need]
-                from models.demos.blackhole.deepseek_v41_flash.tt.spec_adapt import bucket_route
-
-                kb = bucket_route(rs_, kv)
-                if kb is None:
-                    # the block was offered at a k the bucket does not hold (propose_draft_tokens ran on the full trace with more users live; the live set has shrunk into the bucket since): this round runs on the
-                    # full trace, which has every k. The offered drafts are intact (no truncation, no engine error).
-                    if not getattr(self, "_bucket_reroute_logged", False):
-                        self._bucket_reroute_logged = True
-                        logger.warning(
-                            f"DSV4.1 load traces: block k={kv} is longer than the runners of bucket B'={VS.MESH_ROWS * need} (k in {sorted(rs_)}): the round runs on the full trace (logged once)"
-                        )
-                    self.bucket_reroutes = getattr(self, "bucket_reroutes", 0) + 1
-                else:
-                    if (
-                        kb != kv
-                    ):  # a shorter block: padded up to the bucket's runner (a pad draft is only accepted when it equals the target's own token)
-                        kv = kb
-                        n = kv + 1
-                        tokens = (
-                            tokens[:, :n]
-                            if tokens.shape[1] >= n
-                            else torch.nn.functional.pad(tokens, (0, n - tokens.shape[1]))
-                        )
-                    runner, Ub = rs_[kv], need
-        B = VS.MESH_ROWS * Ub if runner is not base_runner else self.B
-        row_of = None if runner is base_runner else {int(q): r for r, q in enumerate(runner.phys.tolist())}
-        X = torch.zeros(B, n, dtype=torch.long)
-        base = torch.zeros(B, dtype=torch.long)
-        force = torch.zeros(B)  # idle users: commit nothing beyond the (dummy) first token
-        rows = []
-        tok0 = tokens[:, 0].tolist()
-        for i in range(W):
-            pos = sp_l[i]
-            if pos < 0:
-                continue
-            p = self.slots.phys[i]
-            if p not in self.slots.live:
-                raise RuntimeError(f"verify of logical slot {i} (user {p}) that was never prefilled")
-            nv = int(nv_l[i])
-            if self.spec_adapt is None:
-                if nv not in (0, K):
-                    raise ValueError(
-                        f"row {i}: {nv} valid drafts of {K}: the device round verifies all K or forces 0 accepted"
-                    )
-            elif nv > kv:
-                raise ValueError(f"row {i}: {nv} valid drafts of a block verified at k={kv}")
-            rows.append((i, p, pos, p if row_of is None else row_of[p], nv))
-        rt_ = None
-        if rows and vpre:  # (one index tensor: logical row, runner row, position, valid drafts)
-            rt_ = torch.tensor([(x[0], x[3], x[2], x[4]) for x in rows], dtype=torch.long)
-            X[rt_[:, 1]] = tokens[rt_[:, 0]].long().clamp(min=0)
-            base[rt_[:, 1]] = rt_[:, 2]
-            force[rt_[:, 1]] = torch.where(rt_[:, 3] > 0, -1.0, 0.0)
-        elif rows:
-            ii, rr = torch.tensor([x[0] for x in rows]), torch.tensor([x[3] for x in rows])
-            X[rr] = tokens[ii].long().clamp(min=0)
-            base[rr] = torch.tensor([x[2] for x in rows])
-            force[rr] = torch.tensor([-1.0 if x[4] > 0 else 0.0 for x in rows])
-        if _prebind_park_on():
-            parked = self.inprog.parked() if _idle_park_on() and getattr(self, "inprog", None) is not None else {}
-            parked = {**parked, **prebound_parked(getattr(self, "pp", None))}
-            if parked:
-                park_idle_rows(base, [x[3] for x in rows], parked, row_of)
-        elif _idle_park_on() and getattr(self, "inprog", None) is not None:
-            park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
-        if lazy_kk is not None:
-            (HLP.fill_block if vpre or HLP.on("FILL") else LZ.fill_block)(
-                X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n
-            )
-        trimmed = [
-            (x[1], x[4]) for x in rows if 0 < x[4] < kv
-        ]  # (user, valid drafts): a row whose offer the scheduler cut (context room): natural accept, X beyond nv is the plugin's filler
-        if (
-            getattr(runner, "s2", None) is not None
-        ):  # spec2 Stage B: the drafts each runner row really carries (the rest is filler)
-            nvr = torch.zeros(B, dtype=torch.long)
-            if rt_ is not None:
-                nvr[rt_[:, 1]] = rt_[:, 3]
-            else:
-                for x in rows:
-                    nvr[x[3]] = int(x[4])
-            runner.spec2_nv = nvr
-        rows = [x[:4] for x in rows]
-        ok_l, has_l = self.spec_ok.tolist(), self.spec_has.tolist()
-        need_ = {p: int(tok0[i]) for i, p, pos, _ in rows if ok_l[p] and not has_l[p]}
-        if AS.TL:
-            AS.tl_mark("sv_enter", t_enter)
-        if need_:
-            self._spec_seed_active(
-                [(p, pos, int(tok0[i])) for i, p, pos, _ in rows], need_, draft=False
-            )  # (safety net: propose_draft_tokens seeds before a request's first verify; the round below drafts, so from the taps only the ring rows are written)
-            if AS.TL:
-                AS.tl_mark("sv_seeded")
-        cfg = None
-        sp = sampling_params
-        if sp is not None:
-            samp = VS.row_sampling(sp, W)
-            hot = [(i, p, r) for i, p, pos, r in rows if not VS.row_is_greedy(samp[0][i], samp[1][i])]
-            if hot:
-                if runner.samp is None:
-                    raise ValueError(
-                        "temperature > 0 needs the in-trace sampler (DSV41_INTRACE_SAMPLE=1, the default); max_device_top_k=1 selects host sampling otherwise"
-                    )
-                # per runner row (n block rows per user: SpecRunner repeats the entry, every block row draws its own uniform): the request's parameters and generator; idle rows are greedy
-                temps, ks, ps, gens = [0.0] * B, [0] * B, [1.0] * B, [self.rng] * B
-                for i, p, r in hot:
-                    temps[r], ks[r], ps[r], gens[r] = samp[0][i], samp[1][i], samp[2][i], self._gen_for(p)
-                cfg = dict(temperature=temps, top_k=ks, top_p=ps, gens=gens)
-                self.spec_stats["sampled_rows"] = self.spec_stats.get("sampled_rows", 0) + len(hot)
-        if os.environ.get("DSV41_VLLM_SPEC_LOG_ROUNDS") == "1":
-            logger.info(
-                f"SPECROUND k={kv} n={n} bucket={runner.bucket_for(int(base.max()) + n + 1) if hasattr(runner, 'bucket_for') else None} "
-                f"rows(logical,user,pos,runner_row,nv)={[(i, p, pos, r, nv_l[i]) for i, p, pos, r in [x[:4] for x in rows]]} force={force.tolist()} base={base.tolist()} X={X.tolist()}"
-            )
-        if (
-            os.environ.get("DSV41_VLLM_SPEC_ABCOMPARE") == "1"
-            and self.spec_adapt is not None
-            and rows
-            and not getattr(self, "_ab_done", False)
-            and int(base.max()) >= int(os.environ.get("DSV41_VLLM_SPEC_ABCOMPARE_MINPOS", "60000"))
+        pf = self.__dict__.pop("_pf_ready", None)
+        if pf is not None and not (
+            pf["tokens"] is tokens and pf["start_pos"] is start_pos and slot_remap is None and grammar_bitmask is None
         ):
-            self._ab_done = True
-            self._ab_compare(tokens, base, rows)
-        gpk = None
-        so_prov = grammar_bitmask if SO.is_provider(grammar_bitmask) else None
-        so_pre = None
-        if so_prov is not None:
-            gpk, so_pre = self._specso_plan(so_prov, runner, rows, X, nv_l, B, n)
-        elif grammar_bitmask is not None:
-            t_gm = time.perf_counter()
-            gpk = self._grammar_for_runner(grammar_bitmask, runner, rows, nv_l, B, n)
-            if gpk is not None:
-                self.spec_stats["masked_rounds"] = self.spec_stats.get("masked_rounds", 0) + 1
-                self.spec_stats["perm_ms"] = self.spec_stats.get("perm_ms", 0.0) + 1e3 * (time.perf_counter() - t_gm)
-        if host1.GC.active:
-            host1.GC.pre_round()  # (a one-time GC freeze outside the timed round: the adaptive-k table must not see it)
+            pf = None  # (not the call the prefeed was built for: the stock path below; its upload rewrites the prefed ctrl)
+        if pf is not None:
+            # DSV41_HOSTLOOP_PREFEED: the block of the chosen k was built before the drafter's event and its ctrl is on the device (drafts copied
+            # there by the device); part 0 goes first, the host's own copy of the block (drafts from the read-back) follows under it
+            W, n, K, kv, B, Ub = pf["W"], pf["n"], self.spec.k, pf["kv"], pf["B"], pf["Ub"]
+            runner, base_runner, row_of = pf["runner"], pf["base_runner"], pf["row_of"]
+            X, base, force, rows, nv_l, trimmed, cfg = (
+                pf["X"],
+                pf["base"],
+                pf["force"],
+                pf["rows"],
+                pf["nv_l"],
+                pf["trimmed"],
+                pf["cfg"],
+            )
+            tokens, lz_users, lazy_kk = pf["tokens_n"], pf["lz_users"], pf["lazy_kk"]
+            self._lazy_users, self._lazy_kk = set(), None
+            so_prov = so_pre = None  # (a structured round never takes the prefeed)
+            if host1.GC.active:
+                host1.GC.pre_round()
+            started = pf["started"] if "started" in pf else runner.pf_start(base, cfg is not None)
+            if lazy_kk is not None:
+                HLP.fill_block(X, [x for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n)
+            if pf["nvr"] is not None:
+                runner.spec2_nv = pf["nvr"]
+            if pf["hot"]:
+                self.spec_stats["sampled_rows"] = self.spec_stats.get("sampled_rows", 0) + pf["hot"]
+            gpk = None
+            runner._prefed = True
+            self.spec_stats["prefeed"] = self.spec_stats.get("prefeed", 0) + 1
+            self.spec_stats["prefeed_part0"] = self.spec_stats.get("prefeed_part0", 0) + int(started)
+            if self.spec_stats["prefeed"] % 1024 == 0:
+                ss_ = self.spec_stats
+                logger.info(
+                    f"DSV4.1 prefeed (cumulative): {ss_['prefeed']} fed rounds, part 0 enqueued early in {ss_.get('prefeed_part0', 0)}, "
+                    f"k moved off the fed one {ss_.get('prefeed_miss', 0)} times, KLAG choices {ss_.get('klag', 0)}"
+                )
+        else:
+            W, n = int(tokens.shape[0]), int(tokens.shape[1])
+            K = self.spec.k
+            if n != K + 1:
+                raise ValueError(f"verify block width {n} != 1 + K ({1 + K})")
+            vpre = HLP.on("VPRE")
+            nv_l = num_valid_drafts.reshape(-1).tolist()
+            sp_l = start_pos.reshape(W, -1)[:, 0].tolist()
+            lz_users, self._lazy_users = getattr(self, "_lazy_users", set()), set()
+            lazy_kk, self._lazy_kk = getattr(self, "_lazy_kk", None), None
+            if lz_users:
+                if lazy_kk is None:
+                    lazy_kk = self.spec.k
+                # (the scheduler counted K placeholder drafts for these users; the round verifies the k chosen at entry)
+                if vpre:  # (LZ.effective_nv inline)
+                    kk_, ph_ = int(lazy_kk), self.slots.phys
+                    nv_l = [
+                        (min(int(x), kk_) if int(x) > 0 else 0) if ph_[i] in lz_users else x for i, x in enumerate(nv_l)
+                    ]
+                else:
+                    nv_l = [
+                        LZ.effective_nv([x], lazy_kk)[0] if self.slots.phys[i] in lz_users else x
+                        for i, x in enumerate(nv_l)
+                    ]
+            else:
+                lazy_kk = None
+            base_runner = self.spec
+            kv = K  # drafts verified by this round
+            if self.spec_adapt is not None:
+                # adaptive verification length: the block the plugin built is [W, 1 + K] (K = the largest candidate), the offered rows carry the k that ``propose_draft_tokens`` chose (batch-uniform); the
+                # runner of k verifies the first k + 1 columns and the plugin walks its accept trimmed to the width answered (argmax_ids of width k + 1)
+                kv, base_runner = self.spec.runner_for(max([nv for nv, pos in zip(nv_l, sp_l) if pos >= 0] or [0]))
+                n = kv + 1
+                tokens = tokens[:, :n]
+            runner, Ub = base_runner, self.U
+            if self.spec_buckets:
+                need = VS.pick_bucket(self.slots.users_needed(self.U), sorted(self.spec_buckets) + [self.U])
+                if need < self.U:
+                    runner, Ub = self.spec_buckets[need], need
+            elif self.spec_bucket_sets:
+                need = self._load_bucket()
+                if need is not None:
+                    rs_ = self.spec_bucket_sets[need]
+                    from models.demos.blackhole.deepseek_v41_flash.tt.spec_adapt import bucket_route
+
+                    kb = bucket_route(rs_, kv)
+                    if kb is None:
+                        # the block was offered at a k the bucket does not hold (propose_draft_tokens ran on the full trace with more users live; the live set has shrunk into the bucket since): this round runs on the
+                        # full trace, which has every k. The offered drafts are intact (no truncation, no engine error).
+                        if not getattr(self, "_bucket_reroute_logged", False):
+                            self._bucket_reroute_logged = True
+                            logger.warning(
+                                f"DSV4.1 load traces: block k={kv} is longer than the runners of bucket B'={VS.MESH_ROWS * need} (k in {sorted(rs_)}): the round runs on the full trace (logged once)"
+                            )
+                        self.bucket_reroutes = getattr(self, "bucket_reroutes", 0) + 1
+                    else:
+                        if (
+                            kb != kv
+                        ):  # a shorter block: padded up to the bucket's runner (a pad draft is only accepted when it equals the target's own token)
+                            kv = kb
+                            n = kv + 1
+                            tokens = (
+                                tokens[:, :n]
+                                if tokens.shape[1] >= n
+                                else torch.nn.functional.pad(tokens, (0, n - tokens.shape[1]))
+                            )
+                        runner, Ub = rs_[kv], need
+            B = VS.MESH_ROWS * Ub if runner is not base_runner else self.B
+            row_of = None if runner is base_runner else {int(q): r for r, q in enumerate(runner.phys.tolist())}
+            X = torch.zeros(B, n, dtype=torch.long)
+            base = torch.zeros(B, dtype=torch.long)
+            force = torch.zeros(B)  # idle users: commit nothing beyond the (dummy) first token
+            rows = []
+            tok0 = tokens[:, 0].tolist()
+            for i in range(W):
+                pos = sp_l[i]
+                if pos < 0:
+                    continue
+                p = self.slots.phys[i]
+                if p not in self.slots.live:
+                    raise RuntimeError(f"verify of logical slot {i} (user {p}) that was never prefilled")
+                nv = int(nv_l[i])
+                if self.spec_adapt is None:
+                    if nv not in (0, K):
+                        raise ValueError(
+                            f"row {i}: {nv} valid drafts of {K}: the device round verifies all K or forces 0 accepted"
+                        )
+                elif nv > kv:
+                    raise ValueError(f"row {i}: {nv} valid drafts of a block verified at k={kv}")
+                rows.append((i, p, pos, p if row_of is None else row_of[p], nv))
+            rt_ = None
+            if rows and vpre:  # (one index tensor: logical row, runner row, position, valid drafts)
+                rt_ = torch.tensor([(x[0], x[3], x[2], x[4]) for x in rows], dtype=torch.long)
+                X[rt_[:, 1]] = tokens[rt_[:, 0]].long().clamp(min=0)
+                base[rt_[:, 1]] = rt_[:, 2]
+                force[rt_[:, 1]] = torch.where(rt_[:, 3] > 0, -1.0, 0.0)
+            elif rows:
+                ii, rr = torch.tensor([x[0] for x in rows]), torch.tensor([x[3] for x in rows])
+                X[rr] = tokens[ii].long().clamp(min=0)
+                base[rr] = torch.tensor([x[2] for x in rows])
+                force[rr] = torch.tensor([-1.0 if x[4] > 0 else 0.0 for x in rows])
+            if _prebind_park_on():
+                parked = self.inprog.parked() if _idle_park_on() and getattr(self, "inprog", None) is not None else {}
+                parked = {**parked, **prebound_parked(getattr(self, "pp", None))}
+                if parked:
+                    park_idle_rows(base, [x[3] for x in rows], parked, row_of)
+            elif _idle_park_on() and getattr(self, "inprog", None) is not None:
+                park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
+            if lazy_kk is not None:
+                (HLP.fill_block if vpre or HLP.on("FILL") else LZ.fill_block)(
+                    X, [x[:4] for x in rows if x[1] in lz_users], self.spec_drafts, nv_l, n
+                )
+            trimmed = [
+                (x[1], x[4]) for x in rows if 0 < x[4] < kv
+            ]  # (user, valid drafts): a row whose offer the scheduler cut (context room): natural accept, X beyond nv is the plugin's filler
+            if (
+                getattr(runner, "s2", None) is not None
+            ):  # spec2 Stage B: the drafts each runner row really carries (the rest is filler)
+                nvr = torch.zeros(B, dtype=torch.long)
+                if rt_ is not None:
+                    nvr[rt_[:, 1]] = rt_[:, 3]
+                else:
+                    for x in rows:
+                        nvr[x[3]] = int(x[4])
+                runner.spec2_nv = nvr
+            rows = [x[:4] for x in rows]
+            ok_l, has_l = self.spec_ok.tolist(), self.spec_has.tolist()
+            need_ = {p: int(tok0[i]) for i, p, pos, _ in rows if ok_l[p] and not has_l[p]}
+            if AS.TL:
+                AS.tl_mark("sv_enter", t_enter)
+            if need_:
+                self._spec_seed_active(
+                    [(p, pos, int(tok0[i])) for i, p, pos, _ in rows], need_, draft=False
+                )  # (safety net: propose_draft_tokens seeds before a request's first verify; the round below drafts, so from the taps only the ring rows are written)
+                if AS.TL:
+                    AS.tl_mark("sv_seeded")
+            cfg = None
+            sp = sampling_params
+            if sp is not None:
+                samp = VS.row_sampling(sp, W)
+                hot = [(i, p, r) for i, p, pos, r in rows if not VS.row_is_greedy(samp[0][i], samp[1][i])]
+                if hot:
+                    if runner.samp is None:
+                        raise ValueError(
+                            "temperature > 0 needs the in-trace sampler (DSV41_INTRACE_SAMPLE=1, the default); max_device_top_k=1 selects host sampling otherwise"
+                        )
+                    # per runner row (n block rows per user: SpecRunner repeats the entry, every block row draws its own uniform): the request's parameters and generator; idle rows are greedy
+                    temps, ks, ps, gens = [0.0] * B, [0] * B, [1.0] * B, [self.rng] * B
+                    for i, p, r in hot:
+                        temps[r], ks[r], ps[r], gens[r] = samp[0][i], samp[1][i], samp[2][i], self._gen_for(p)
+                    cfg = dict(temperature=temps, top_k=ks, top_p=ps, gens=gens)
+                    self.spec_stats["sampled_rows"] = self.spec_stats.get("sampled_rows", 0) + len(hot)
+            if os.environ.get("DSV41_VLLM_SPEC_LOG_ROUNDS") == "1":
+                logger.info(
+                    f"SPECROUND k={kv} n={n} bucket={runner.bucket_for(int(base.max()) + n + 1) if hasattr(runner, 'bucket_for') else None} "
+                    f"rows(logical,user,pos,runner_row,nv)={[(i, p, pos, r, nv_l[i]) for i, p, pos, r in [x[:4] for x in rows]]} force={force.tolist()} base={base.tolist()} X={X.tolist()}"
+                )
+            if (
+                os.environ.get("DSV41_VLLM_SPEC_ABCOMPARE") == "1"
+                and self.spec_adapt is not None
+                and rows
+                and not getattr(self, "_ab_done", False)
+                and int(base.max()) >= int(os.environ.get("DSV41_VLLM_SPEC_ABCOMPARE_MINPOS", "60000"))
+            ):
+                self._ab_done = True
+                self._ab_compare(tokens, base, rows)
+            gpk = None
+            so_prov = grammar_bitmask if SO.is_provider(grammar_bitmask) else None
+            so_pre = None
+            if so_prov is not None:
+                gpk, so_pre = self._specso_plan(so_prov, runner, rows, X, nv_l, B, n)
+            elif grammar_bitmask is not None:
+                t_gm = time.perf_counter()
+                gpk = self._grammar_for_runner(grammar_bitmask, runner, rows, nv_l, B, n)
+                if gpk is not None:
+                    self.spec_stats["masked_rounds"] = self.spec_stats.get("masked_rounds", 0) + 1
+                    self.spec_stats["perm_ms"] = self.spec_stats.get("perm_ms", 0.0) + 1e3 * (
+                        time.perf_counter() - t_gm
+                    )
+            if host1.GC.active:
+                host1.GC.pre_round()  # (a one-time GC freeze outside the timed round: the adaptive-k table must not see it)
         t0 = time.perf_counter()
         runner.sample_cfg = cfg  # None = greedy rows (the traced sampler then holds / gets greedy parameters)
         if (
@@ -2770,6 +2847,186 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         if so_prov is not None:
             ids_out = SO.attach_caps(ids_out, so_prov.caps)
         return VerifyOutput(spec_mode="argmax_ids", argmax_ids=ids_out)
+
+    def _verify_block(self, tokens, start_pos, num_valid_drafts, sampling_params, lz_users, lazy_kk):
+        """DSV41_HOSTLOOP_PREFEED: the block ``_spec_verify`` builds for ``lazy_kk`` (its pre, VPRE form), without its side effects and with the
+        draft columns as the plugin sent them (the drafts come later: from the device for the ctrl, from the read-back for the host copy).
+        -> dict, or None where the stock path must run (a row the verify rejects, a row that needs seeding, a bucket reroute, no lazy k).
+        """
+        W, n = int(tokens.shape[0]), int(tokens.shape[1])
+        K = self.spec.k
+        if n != K + 1 or not lz_users or lazy_kk is None:
+            return None
+        nv_l = num_valid_drafts.reshape(-1).tolist()
+        sp_l = start_pos.reshape(W, -1)[:, 0].tolist()
+        kk_, ph_ = int(lazy_kk), self.slots.phys
+        nv_l = [(min(int(x), kk_) if int(x) > 0 else 0) if ph_[i] in lz_users else x for i, x in enumerate(nv_l)]
+        base_runner = self.spec
+        kv = K
+        if self.spec_adapt is not None:
+            kv, base_runner = self.spec.runner_for(max([nv for nv, pos in zip(nv_l, sp_l) if pos >= 0] or [0]))
+            n = kv + 1
+            tokens = tokens[:, :n]
+        runner, Ub = base_runner, self.U
+        if self.spec_buckets:
+            need = VS.pick_bucket(self.slots.users_needed(self.U), sorted(self.spec_buckets) + [self.U])
+            if need < self.U:
+                runner, Ub = self.spec_buckets[need], need
+        elif self.spec_bucket_sets:
+            need = self._load_bucket()
+            if need is not None:
+                from models.demos.blackhole.deepseek_v41_flash.tt.spec_adapt import bucket_route
+
+                rs_ = self.spec_bucket_sets[need]
+                kb = bucket_route(rs_, kv)
+                if kb is None:
+                    return None
+                if kb != kv:
+                    kv = kb
+                    n = kv + 1
+                    tokens = (
+                        tokens[:, :n]
+                        if tokens.shape[1] >= n
+                        else torch.nn.functional.pad(tokens, (0, n - tokens.shape[1]))
+                    )
+                runner, Ub = rs_[kv], need
+        B = VS.MESH_ROWS * Ub if runner is not base_runner else self.B
+        row_of = None if runner is base_runner else {int(q): r for r, q in enumerate(runner.phys.tolist())}
+        X = torch.zeros(B, n, dtype=torch.long)
+        base = torch.zeros(B, dtype=torch.long)
+        force = torch.zeros(B)
+        rows = []
+        live = self.slots.live
+        for i in range(W):
+            pos = sp_l[i]
+            if pos < 0:
+                continue
+            p = ph_[i]
+            if p not in live:
+                return None
+            nv = int(nv_l[i])
+            if self.spec_adapt is None:
+                if nv not in (0, K):
+                    return None
+            elif nv > kv:
+                return None
+            rows.append((i, p, pos, p if row_of is None else row_of[p], nv))
+        nvr = None
+        if rows:
+            rt_ = torch.tensor([(x[0], x[3], x[2], x[4]) for x in rows], dtype=torch.long)
+            X[rt_[:, 1]] = tokens[rt_[:, 0]].long().clamp(min=0)
+            base[rt_[:, 1]] = rt_[:, 2]
+            force[rt_[:, 1]] = torch.where(rt_[:, 3] > 0, -1.0, 0.0)
+        if _prebind_park_on():
+            parked = self.inprog.parked() if _idle_park_on() and getattr(self, "inprog", None) is not None else {}
+            parked = {**parked, **prebound_parked(getattr(self, "pp", None))}
+            if parked:
+                park_idle_rows(base, [x[3] for x in rows], parked, row_of)
+        elif _idle_park_on() and getattr(self, "inprog", None) is not None:
+            park_idle_rows(base, [x[3] for x in rows], self.inprog.parked(), row_of)
+        trimmed = [(x[1], x[4]) for x in rows if 0 < x[4] < kv]
+        if getattr(runner, "s2", None) is not None:
+            nvr = torch.zeros(B, dtype=torch.long)
+            if rows:
+                nvr[rt_[:, 1]] = rt_[:, 3]
+        rows4 = [x[:4] for x in rows]
+        ok_l, has_l = self.spec_ok.tolist(), self.spec_has.tolist()
+        if any(ok_l[p] and not has_l[p] for _i, p, _pos, _r in rows4):
+            return None  # (seeding before the round: device work of its own)
+        cfg, hot_n = None, 0
+        sp = sampling_params
+        if sp is not None:
+            samp = VS.row_sampling(sp, W)
+            hot = [(i, p, r) for i, p, pos, r in rows4 if not VS.row_is_greedy(samp[0][i], samp[1][i])]
+            if hot:
+                if runner.samp is None:
+                    return None
+                temps, ks, ps, gens = [0.0] * B, [0] * B, [1.0] * B, [self.rng] * B
+                for i, p, r in hot:
+                    temps[r], ks[r], ps[r], gens[r] = samp[0][i], samp[1][i], samp[2][i], self._gen_for(p)
+                cfg = dict(temperature=temps, top_k=ks, top_p=ps, gens=gens)
+                hot_n = len(hot)
+        return dict(
+            W=W, n=n, kv=kv, B=B, Ub=Ub, runner=runner, base_runner=base_runner, row_of=row_of, X=X, base=base, force=force,
+            rows=rows4, nv_l=nv_l, trimmed=trimmed, nvr=nvr, cfg=cfg, hot=hot_n, tokens_n=tokens, lz_users=lz_users, lazy_kk=lazy_kk,
+        )  # fmt: skip
+
+    def _klag_choose(self):
+        """DSV41_HOSTLOOP_KLAG: the lazy offer's k chosen before the drafter's read-back, from the confidences already read (one round
+        older than ``_resolve_tail``'s choice; same rule, same round-time table). Clears the offer so ``_resolve_tail`` keeps this k.
+        """
+        lo, self._lazy_offer = self._lazy_offer, None
+        op = torch.tensor(lo)
+        K = self.spec.k
+        kk = self.spec.choose(
+            self.spec_conf[op],
+            torch.ones(len(lo), dtype=torch.bool),
+            max_pos=int(self.book.n[op].max()) + K + 1,
+            bucket=self._load_bucket(),
+        )
+        self.choose_hist[kk] = self.choose_hist.get(kk, 0) + 1
+        self._lazy_kk = kk
+        self.spec_stats["klag"] = self.spec_stats.get("klag", 0) + 1
+        return kk
+
+    def _prefeed_plan(self, tokens, start_pos, kwargs, ks=None):
+        """DSV41_HOSTLOOP_PREFEED, before the drafter's event: the block of every k the lazy offer can choose, each runner's ctrl uploaded
+        with the plugin's tokens and the drafts copied on the device from the pack the drafter writes (hostloop.prefeed_copy). -> {k: block}
+        (the one ``_resolve_tail`` chooses is used by ``_spec_verify``), or None (stock path)."""
+        pend = getattr(self, "_tail_pending", None)
+        lo = getattr(self, "_lazy_offer", None)
+        if (
+            pend is None
+            or (lo is None and ks is None)
+            or kwargs.get("grammar_bitmask") is not None
+            or self.spec_adapt is None
+        ):
+            return None
+        src = pend["runner"]
+        pack = getattr(src, "_tail_pack", None)
+        if pack is None or pend["pp"] is None:
+            return None
+        lz = set(getattr(self, "_lazy_users", set()))
+        src_row = dict(zip(pend["pp"].tolist(), pend["rr"].tolist()))
+        plan, done = {}, {}
+        for k in ks or self.spec.ks:
+            blk = self._verify_block(
+                tokens, start_pos, kwargs.get("num_valid_drafts"), kwargs.get("sampling_params"), lz, k
+            )
+            if blk is None:
+                return None
+            r = blk["runner"]
+            if not getattr(r, "pf_ready", lambda: False)() or not HLP.prefeed_ok(
+                r.dec.ctrl, pack, r.pf_params, r.U, blk["n"], src.U
+            ):
+                return None
+            # (rows of every mesh row: source = the user's row in the drafter's runner, copy = its valid drafts when it is a lazy row)
+            U_src, U_dst, n = src.U, r.U, blk["n"]
+            params = torch.zeros(r.rows * U_dst, 2, dtype=torch.int32)
+            for _i, p, _pos, rr in blk["rows"]:
+                m = min(int(blk["nv_l"][_i]), n - 1) if p in lz else 0
+                if m <= 0:
+                    continue
+                s = src_row.get(p)
+                if s is None or s // U_src != rr // U_dst:
+                    return None
+                params[rr] = torch.tensor([s % U_src, m], dtype=torch.int32)
+            key = id(r)
+            if key in done:  # (two k's on one runner: a bucket that holds one k only)
+                if not (torch.equal(done[key][0], blk["X"]) and torch.equal(done[key][1], blk["base"])):
+                    return None
+                plan[k] = blk
+                continue
+            done[key] = (blk["X"], blk["base"])
+            plan[k] = (blk, r, params, pack, U_src)
+        for k, v in list(plan.items()):
+            if isinstance(v, tuple):
+                blk, r, params, pack_, U_src = v
+                r.pf_upload(blk["X"], blk["base"], params, pack_, U_src)
+                plan[k] = blk
+        for blk in plan.values():
+            blk["tokens"], blk["start_pos"] = tokens, start_pos
+        return plan
 
     def _specso_plan(self, prov, runner, rows, X, nv_l, B, n):
         """DSV41_SPECSO: (deferred mask or None, caps before the round) of a verify whose plugin sent a mask provider. Masked round iff a live structured row
