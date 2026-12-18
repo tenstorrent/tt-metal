@@ -260,7 +260,51 @@ void kernel_main() {
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
-#if (MOE_READ_MODE & 1) && defined(MOE_PAYLOAD)
+#ifdef NEMO_ROW_GATHER
+        static_assert(k == 32 && readers == 3 && MOE_GROUP == 32 && !MOE_ASSEMBLE_UP);
+        constexpr bool local = NEMO_ROW_GATHER == 2;
+        const uint32_t dst_base = x_base + (g % slots_x) * 3 * bytes;
+#if NEMO_ROW_GATHER == 3
+        uint32_t source[32];
+        for (uint32_t i = 0; i < n; ++i) {
+            source[i] = column_address(entry[2 + i] / 10);
+        }
+#endif
+        for (uint32_t j = 0; j < 3; ++j) {
+            if (local && j == lane) {
+                continue;
+            }
+            noc_async_read_one_packet_set_state(remote(get_arg_val<uint32_t>(12 + j), column), 32);
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < n; ++i) {
+#if NEMO_ROW_GATHER == 3
+                const uint32_t src = source[i];
+#else
+                const uint32_t src = column_address(entry[2 + i] / 10);
+#endif
+                const uint32_t dst = dst_base + j * bytes + row_offset(i);
+                noc_async_read_one_packet_with_state<false>(src, dst);
+                noc_async_read_one_packet_with_state<false>(src + 32, dst + 512);
+            }
+        }
+        // Every remote row is exactly two 32-byte face reads. Account
+        // for the entire group before the next barrier, including n=0.
+        noc_async_read_inc_num_issued(n * (local ? 4 : 6));
+        if constexpr (local) {
+            // The caller's lane owns the matching immutable column.
+            // Its two faces can be filled while remote reads are pending.
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(column_address(entry[2 + i] / 10));
+                auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_base + lane * bytes + row_offset(i));
+#pragma GCC unroll 8
+                for (uint32_t j = 0; j < 8; ++j) {
+                    dst[j] = src[j];
+                    dst[128 + j] = src[8 + j];
+                }
+            }
+            asm volatile("fence" ::: "memory");
+        }
+#elif (MOE_READ_MODE & 1) && defined(MOE_PAYLOAD)
         // Every row for a column is on the same peer. Set the header
         // once for all face reads, then vary only the two L1 addresses.
         const uint32_t dst_base = x_base + (g % slots_x) * 3 * bytes;
@@ -321,6 +365,9 @@ void kernel_main() {
         }
         noc_async_read_barrier();
 #ifdef MOE_PAYLOAD
+#if NEMO_ROW_GATHER == 2
+        invalidate_l1_cache();
+#endif
         // Columns are immutable until every group finishes. The three
         // pipelines only synchronize here and in the routing preamble.
         for (uint32_t j = 0; j < 3; ++j) {

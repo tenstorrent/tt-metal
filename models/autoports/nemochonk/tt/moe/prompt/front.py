@@ -53,6 +53,7 @@ class Prompt:
     sum_ahead = 0
     subpanels = False
     slot_reuse = 0
+    row_gather = 0
     half_sum = None  # choose the panel length from the physical prompt bucket
     stream_tail = True
     stream_plan = True
@@ -640,6 +641,11 @@ class Prompt:
             assert window == 128 and not self.pair_tail and self.stage_mix == 4 and self.l1
             assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
             assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
+            if self.row_gather:
+                assert self.row_gather in (1, 2, 3) and not (self.feed or Pipeline.read_mode)
+                for k in ks:
+                    if role(k) == "exchange.cpp" and k.compile_time_args[0] == 32:
+                        k.defines = [*k.defines, ("NEMO_ROW_GATHER", str(self.row_gather))]
             if self.slot_reuse:
                 assert self.rows == 4096 and not (l.dual or self.feed or Pipeline.column_reads or Pipeline.pairs)
                 assert Pipeline.balance in (None, 5) and self.slot_reuse in (128, 256)
