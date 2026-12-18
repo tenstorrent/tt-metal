@@ -150,3 +150,27 @@ load. Production ordering, token striping, ragged tail handling,
 trace sizes and helper count below 2049 rows remain unchanged.
 
 11:10 UTC. Endpoint preparation used 0.04 active agent h. The three CPU suites on dispatch and sweep passed 18 tests, including independent activation of the 4096 physical trace and scheduler chunk. The existing check_prompt_dense uses wraparound FP32 fixtures phased by 17 positions on each repeat, an ordered 512-row control, exact normalized inputs, updates and residuals on all ranks and exact replay.
+
+## Two-link embedding at 13:20 UTC
+
+Estimate 0.12 agent h. The single connection pair costs 30.9 ms
+across 32K rows in 1797598608. Eight launches process 4096 rows
+each. Each rank sends 6 MiB of payload each direction and writes
+72 MiB of DRAM per launch. The DRAM floor for the writes is
+147.456 µs at 512 GB/s. Two lookup cores using independent links
+and symmetric half-row ranges have a projected transfer time of
+1.93 ms per launch if fully parallel. The target saving is 13–15 ms
+over 32K. Reuse the same global semaphore address on two distinct
+cores, the existing 48 writers and the existing embedding weights.
+No persistent or DRAM allocation changes. Peak static CB per core
+drops from 564 to 556 KiB at T4096.
+
+At 13:22 UTC implementation used 0.04 agent h. A CPU descriptor mock
+checked one and two senders on every rank for 18 sizes from 1 through
+4096 including ragged and aligned tails. All 144 cases covered each
+physical output row exactly once, with the expected token-page origin
+and sender, no shared worker and at most 564 KiB per core. The second
+connection remains opt-in through `tt.terminal.check_prompt --part
+embedding --links 2 --rows 128 512 1024 2048 4096`. This compares
+against the single connection using identical timed token IDs and
+checks all output elements and padding for both executions.

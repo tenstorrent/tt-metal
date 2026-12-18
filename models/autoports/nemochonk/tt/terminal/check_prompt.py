@@ -18,7 +18,7 @@ from .check import compare
 from .prompt import bind_embedding
 
 
-def embedding_rows(mesh, ckpt, rows):
+def embedding_rows(mesh, ckpt, rows, links):
     emb = Embedding(mesh, ckpt)
     table = ckpt.raw("tok_embeddings.weight")
     rt = Runtime(mesh, sampler=False)
@@ -28,7 +28,8 @@ def embedding_rows(mesh, ckpt, rows):
     res = upload(mesh, torch.zeros(3 * (capacity + 1), HIDDEN))
     for n in rows:
         print("prompt embedding", n, flush=True)
-        op = bind_embedding(emb, tokens, res, n)
+        op = bind_embedding(emb, tokens, res, n, links=links)
+        control = bind_embedding(emb, tokens, res, n, links=1) if links == 2 else None
         slots = torch.zeros(tuple(tokens.shape), dtype=torch.int32)
         ids = torch.arange(n)
         boundary = (ids % 16) * 16384 + ((ids // 16) % 2) * 16383
@@ -41,7 +42,7 @@ def embedding_rows(mesh, ckpt, rows):
             for t in ttnn.get_device_tensors(res):
                 actual = ttnn.to_torch(t)
                 torch.testing.assert_close(actual[: 3 * n], expected, rtol=0, atol=0)
-                assert not torch.count_nonzero(actual[3 * capacity :])
+                assert not torch.count_nonzero(actual[3 * n :])
 
         check()
         slots.flatten()[:n] = (ids * 71691 + 7329) % 262144
@@ -49,6 +50,18 @@ def embedding_rows(mesh, ckpt, rows):
         us = traced_us(mesh, op, group=4)
         check()
         print(f"embedding {n} eager and replay exact, {us:.3f} us", flush=True)
+        if control:
+            slots.flatten()[:n] = (ids * 93791 + 9201) % 262144
+            rt.put(tokens, slots)
+            control()
+            check()
+            slots.flatten()[:n] = (ids * 71691 + 7329) % 262144
+            rt.put(tokens, slots)
+            serial = traced_us(mesh, control, group=4)
+            check()
+            print(
+                f"embedding {n} one link {serial:.3f} us, candidate {us:.3f} us, saved {serial-us:.3f} us", flush=True
+            )
 
 
 def check_head(mesh, ckpt, goldens, positions):
@@ -107,6 +120,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("goldens", type=Path)
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 7, 31, 32, 33, 127, 128])
+    parser.add_argument("--links", type=int, choices=[1, 2], default=1)
     parser.add_argument("--positions", type=int, nargs="+", default=[0, 17, 127, 511])
     parser.add_argument("--part", choices=["embedding", "head", "both"], default="both")
     args = parser.parse_args()
@@ -116,7 +130,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
         if args.part != "head":
-            embedding_rows(mesh, ckpt, args.rows)
+            embedding_rows(mesh, ckpt, sorted(args.rows), args.links)
         if args.part != "embedding":
             check_head(mesh, ckpt, args.goldens, args.positions)
     finally:

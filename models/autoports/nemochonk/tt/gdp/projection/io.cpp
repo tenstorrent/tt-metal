@@ -62,6 +62,9 @@ void kernel_main() {
 #ifdef NEMO_AHEAD_X
     static_assert(NEMO_NEIGHBOR_X == 2 && first == 0 && stop == 1);
 #ifndef NEMO_OVERLAP_X
+#ifdef NEMO_JOINT_X
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+#endif
     bool prefetched = false;
     const auto entry_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(sync)));
 #endif
@@ -161,7 +164,7 @@ void kernel_main() {
                 // every helper's X ring. Its full-panel push wraps to base.
                 constexpr uint32_t slices = 16;
                 const auto cache_base = get_write_ptr(52);
-                auto fetch_x = [&](uint32_t row, uint32_t block, uint32_t dst) {
+                auto fetch_x = [&](uint32_t row, uint32_t block, uint32_t dst, bool wait = true) {
                     for (uint32_t r = 0; r < slices; ++r) {
                         const uint32_t i = (index + r) % slices;
                         const uint32_t page = row / 32 + i / 4;
@@ -173,7 +176,9 @@ void kernel_main() {
                         auto addr = get_noc_addr(xy >> 16, xy & 65535, cache_base + (page % 16) * 6144);
                         noc_async_read(addr, dst + i * 6144, 6144);
                     }
-                    noc_async_read_barrier();
+                    if (wait) {
+                        noc_async_read_barrier();
+                    }
                 };
 #ifdef NEMO_NEIGHBOR_X
                 const auto cache_tail = get_write_ptr(18);
@@ -226,14 +231,56 @@ void kernel_main() {
 #ifdef NEMO_NEIGHBOR_X
                         const bool from_peer = col || NEMO_NEIGHBOR_X == 2 || (NEMO_NEIGHBOR_X == 3 && block);
                         if (cb == 2 && from_peer) {
-                            if (!col) {
-                                W1_TIMER(
-                                    2,
-                                    noc_semaphore_wait_min(
-                                        peer_ready, start / 128 * notifications + (block / 2 + 1) * posted));
-                            }
                             constexpr uint32_t bytes = slices * 6144;
                             uint32_t offset = block < 2 ? cache_base : cache_tail + (block / 2 - 1) * bytes;
+                            const uint32_t threshold = start / 128 * notifications + (block / 2 + 1) * posted;
+#ifdef NEMO_JOINT_X
+                            if (!col && step < 7) {
+                                // Steps 1, 3 and 5 always feed CB2. The next locally
+                                // owned slice can fill CB18 independently. Retire the
+                                // tagged transfer first to release its consumer early.
+                                const uint32_t owned = (step + 1) ^ (index % 2);
+                                W1_TIMER(0, cb_reserve_back(18, 3 * slices));
+                                auto helper_read = [&]() {
+                                    W1_TIMER(1, fetch_x(start, owned, get_write_ptr(18), false));
+                                };
+                                auto partner_read = [&]() {
+                                    W1_TIMER(2, noc_semaphore_wait_min(peer_ready, threshold));
+                                    W1_TIMER(
+                                        3, noc_async_read(get_noc_addr(peer >> 16, peer & 65535, offset), dst, bytes));
+                                };
+                                auto helper_done = [&]() {
+                                    cb_push_back(18, 3 * slices);
+                                    W1_TIMER(4, {
+                                        noc_semaphore_inc(notify, posted);
+                                        noc_async_atomic_barrier();
+                                    });
+                                };
+                                noc_async_read_set_trid(1);
+                                if (NEMO_JOINT_X == 2 || (NEMO_JOINT_X == 3 && !(index % 2))) {
+                                    helper_read();
+                                    noc_async_read_set_trid(0);
+                                    partner_read();
+                                    W1_TIMER(1, noc_async_read_barrier_with_trid(1));
+                                    helper_done();
+                                    W1_TIMER(3, noc_async_read_barrier());
+                                    cb_push_back(2, 3 * slices);
+                                } else {
+                                    partner_read();
+                                    noc_async_read_set_trid(0);
+                                    helper_read();
+                                    W1_TIMER(3, noc_async_read_barrier_with_trid(1));
+                                    cb_push_back(2, 3 * slices);
+                                    W1_TIMER(1, noc_async_read_barrier());
+                                    helper_done();
+                                }
+                                ++step;
+                                continue;
+                            }
+#endif
+                            if (!col) {
+                                W1_TIMER(2, noc_semaphore_wait_min(peer_ready, threshold));
+                            }
                             W1_TIMER(3, {
                                 noc_async_read(get_noc_addr(peer >> 16, peer & 65535, offset), dst, bytes);
                                 noc_async_read_barrier();

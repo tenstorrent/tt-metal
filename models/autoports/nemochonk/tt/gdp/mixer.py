@@ -233,7 +233,8 @@ class ProjectionPair:
         if ahead:
             assert share == 2 and not rotate and not sync.counters
         directed = (self.mode >> 52) & 3 if share else 0
-        if directed:
+        joint = (self.mode >> 54) & 3 if share else 0
+        if directed or joint:
             assert share == 2 and ahead and not self.mode & (1 << 42)
         if share:
             assert self.mode & 524288 and not self.mode & 33554432
@@ -423,6 +424,7 @@ class ProjectionPair:
                 + ([("NEMO_W1_REMOTE", "1")] if cache_xy and name == "block_read" else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_DIRECTED_X", "1")] if directed and name == "io" else [])
+                + ([("NEMO_JOINT_X", str(joint))] if joint and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + ([("NEMO_AHEAD_X", "1")] if ahead and name in ("io", "ordered") else [])
                 + ([("NEMO_OVERLAP_X", "1")] if ahead and self.mode & (1 << 42) and name in ("io", "ordered") else [])
