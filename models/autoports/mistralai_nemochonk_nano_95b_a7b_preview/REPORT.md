@@ -138,6 +138,28 @@ KL 6.8e-4, top-1 match; 17.448 ms/step = 57.3 tok/s/user, 917 tok/s total. DRAM 
 | (served_fused2, 13:50Z) | 11 | 11 | all failures: empty content (model always reasons) |
 | probe, reasoning_effort low injected (served_fused3, 15:02Z) | 14 | 8 | stop[seq0], non_uniform_seeding, 6 penalties: still empty content; being probed (stop string 'Stop' can match inside the reasoning; seeding has max_tokens 50 < the reasoning; penalties: finish_reason / reasoning length check pending) |
 
+Classification of the 8 failures that remain with reasoning effort low (evidence: serving/reasoning_probe.py, job
+served_probe1 at 5ce3f695519, runs/nemochonk-claude/reasonprobe_1637.json; the exact test payloads, low and default
+effort). All are **"the test asks more than the API promises"** for a model that always reasons (reasoning_effort
+accepts only low/high/max): the parameter works, but the reply's content is empty because the test's token budget
+ends inside the reasoning, or the stop string occurs inside it. None is a defect of the port:
+- test_stop[stop_seq0] (stop ["Stop"]): the reasoning quotes the prompt ("... then say 'StopIt'") and generation
+  stops right before "Stop" inside the reasoning (reasoning 'I'll respond to user "Count to 5 and then say \'',
+  content None, finish_reason stop). vLLM applies stop strings to the whole generation, reasoning included. Without
+  the stop the same request answers '1, 2, 3, 4, 5\nStopIt'. stop works.
+- test_non_uniform_seeding (max_tokens 50): 49 reasoning tokens use the budget (finish length, content empty). With
+  max_tokens 1024 the same seed gives the same reasoning prefix and a 10-colour list; seeds work (the lone-request
+  seed test passes).
+- test_penalties (6, max_tokens 1024, temperature 0.1): the stories ("Write a very repetitive story", "...dragon named
+  Blaze") are drafted inside the reasoning and 1024 tokens end before the reasoning closes, for some seeds with the
+  penalty and some without (the test needs every seed's baseline and penalized reply non-empty). Probe at low
+  effort: baseline content in 2/3 and 3/3 seeds of the two prompts' short-story cases, presence_penalty changes the
+  text (content non-empty in 4/6), repetition_penalty 1.5 turns the reasoning into lists of unrepeated words
+  ("... bowl plate dish fork knife teaspoon ...") and never closes it (6/6) — the expected effect of a 1.5
+  repetition penalty, which also penalises the prompt's tokens; penalties are applied by vLLM's host sampler on
+  the device logits (those steps are host-sampled). The repetitive-story baseline that loops ("The door did not
+  open." ×50) does what the prompt asks.
+
 ## Fused MQA decode, whole step (job decode_mqaf32k2 at f6dccd5; B=1, ctx 32768)
 KL 5.06e-4 vs the 1-token prefill reference, top-1 match, greedy 4/4; 6.216 ms/step = 160.9 tok/s/user, DRAM util
 0.631 (floor 3.925 ms). Interim MQA at the same context: 7.98 ms, KL 3.7e-4. Fused becomes the default wherever the
