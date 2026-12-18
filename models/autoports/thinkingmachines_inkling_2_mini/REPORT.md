@@ -1,4 +1,4 @@
-Current item: stress partial-page padding with nonfinite KV and ring contents | started 2026-12-18 21:37:08 UTC | next: confirm the packed prefill and resumed decode match solo after clearing padding | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: overlap the TP sum with convolution by adding the last pair in vector registers | started 2026-12-18 21:39:03 UTC | next: measure split K issue and priority in the decoder | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1827,3 +1827,15 @@ d57a57593b2 reached commit after an end-of-file correction and 0.054 h of implem
 ### Partial-page stress
 
 Review of 601ca0035c2 exposed a read hazard. The packed writer correctly skips padded KV, but the reader cleared invalid rows only beyond the combined input. A stale NaN in one of those rows could contaminate a product even with zero attention probability. Clear invalid rows in the local attention staging buffers for each page (b348f5bdaa1). Test this with every KV, raw and convolution ring prefilled with NaNs as well as testing the original fixtures. Check invalid rows and ring slots retain their NaN bit patterns in storage. Estimate 0.025 h implementation and 0.05 device h. This option remains disabled in the serving generator.
+
+### QKV splitting on long histories
+
+b6aaf234010 (0.0359 device h) completed the 32K prefill in 21.929 s. Teacher-forced, cold and resumed suffix checks passed exactly. At 436 long positions the eight-plane first-six projection had KL mean 0.018512, p95 0.063784 and 94.72% top-1, a 2.99-point loss against its matched short test. At the first full long bucket, mean 0.044835, p95 0.128803 and 87.50% top-1. Compared with the 20.837 s cee31193e94 baseline, slower by 1.09 s (vs ≥0.867 s expected extra reads), with worse KL and lower top-1. Drop the extra planes. Improving the matrix products in isolation did not clear the long-context defect.
+
+### Coalesced acknowledgements in the fused reduction
+
+65fc4748e51 passed all 39 convolution cases and three metadata replays, with 168 bitwise-equal comparisons to the decoder on four ranks. 0.0094 device h. Dynamic 128/2048 µs at 4/8/16 tiles per group were 76.36/812.45, 75.49/810.93 and 75.25/914.60. Static 512/1024/2048 at group 4 took 212.56/384.89/747.80 µs vs 235.16/458.24/814.62 at group 8. Prefer four when mixing projection and reduction. Group 4 saved 189.5 µs in the original dynamic 2048 trace vs 42d30a1583f, less than the 534 µs reduction in standalone sum time.
+
+At group 8 the 2048-row reduction alone took 450.43 µs, 360.5 µs less than with convolution. A worker currently copies both partials to DST, adds, packs back to CB17 then reads for convolution. Read both immutable partials directly in the vector loop and add in rank order. This removes 64 SFPU tile adds, 128 tile copies and 64 pack rounds per stripe. Additional vector work is 65,536 adds, at least 12.1 µs at four lanes per cycle. Aim for 50–120 µs saved per call, ~5–12 ms per 2048 rows. Estimate 0.055 h implementation plus 0.02 device h. Keep first-stage publication unchanged.
+
+52b308ed35a (0.022 h including test design and hook) adds the nonfinite guard test. The extra vector-sum comparison uses the original SFPU path as an independent device control on every output element and rank, including updated dynamic metadata, and retains all CPU, decoder and history tests.

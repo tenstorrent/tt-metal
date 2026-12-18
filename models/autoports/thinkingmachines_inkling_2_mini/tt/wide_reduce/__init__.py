@@ -21,12 +21,14 @@ from .projected import all_cores, producers
 class WideReduce:
     """Keep the object alive across trace capture and replays, including the associated fabric semaphores."""
 
-    def __init__(self, mesh, *, group=0, coalesce=False, block=False, share=False, packed=False):
+    def __init__(self, mesh, *, group=0, coalesce=False, block=False, share=False, packed=False, vector=False):
         if group not in (0, 4, 8, 16, 32):
             raise ValueError("Use 4, 8, 16 or 32 tiles per group, or 0 for whole stripes")
         self.group = group
         self.block, self.share = block, share
         self.flags = [("INK_SUM_GROUP", str(group))] if group else []
+        if vector:
+            self.flags.append(("INK_SUM_VECTOR", "1"))
         if packed:
             self.flags.append(("INK_PACK_PROMPTS", "1"))
         if coalesce:

@@ -25,6 +25,16 @@ using namespace ckernel;
 
 template <uint32_t Local, uint32_t Other, uint32_t Dest>
 inline void pair_sum(uint32_t n, uint32_t reverse, [[maybe_unused]] uint32_t first = 0) {
+#if defined(INK_WIDE_CONV) && defined(INK_SUM_VECTOR)
+    if constexpr (Dest == 17) {
+        // CB16 and CB2 are immutable for this program. PACK can
+        // combine them with the FIR loop without another DST copy.
+        for (uint32_t i = 0; i < n; ++i) {
+            ink::wide::convolve(first + i);
+        }
+        return;
+    }
+#endif
     DataflowBuffer local(Local), other(Other), out(Dest);
     local.wait_front(n);
     other.wait_front(n);

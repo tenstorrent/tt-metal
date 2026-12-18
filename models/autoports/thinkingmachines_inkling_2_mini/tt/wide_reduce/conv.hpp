@@ -24,7 +24,14 @@ static_assert(sizeof(Window) <= 4096 && sizeof(Result) == 8192);
 
 #ifdef COMPILE_FOR_TRISC
 inline void convolve(uint32_t block) {
-    DataflowBuffer tile(17), inputs(19), meta(20), result(21);
+#ifdef INK_SUM_VECTOR
+    DataflowBuffer tile(16), other(2);
+    other.wait_front(1);
+    [[maybe_unused]] const auto second = other.get_tile_address(0);
+#else
+    DataflowBuffer tile(17);
+#endif
+    DataflowBuffer inputs(19), meta(20), result(21);
     tile.wait_front(1);
     inputs.wait_front(1);
     if (block == 0) {
@@ -41,6 +48,11 @@ inline void convolve(uint32_t block) {
     const uint32_t start = a->control[14], valid = a->control[15];
     auto* y = reinterpret_cast<Result*>(result.get_write_ptr() << 4);
     const auto* raw = reinterpret_cast<const float*>(src);
+#ifdef INK_SUM_VECTOR
+    const auto* peer = reinterpret_cast<const float*>(second);
+    const auto* left = get_arg_val<uint32_t>(0) < 2 ? raw : peer;
+    const auto* right = get_arg_val<uint32_t>(0) < 2 ? peer : raw;
+#endif
 #ifdef INK_PACK_PROMPTS
     const unsigned base_pos = segments::base(a->control[12], block * 32);
 #else
@@ -58,7 +70,12 @@ inline void convolve(uint32_t block) {
                 continue;
             }
             const uint32_t pos = start + token - base_pos;
-            auto v = read(raw + (i / 16) * 512 + (i % 16) * 16 + j * 16);
+            const auto face = (i / 16) * 512 + (i % 16) * 16 + j * 16;
+#ifdef INK_SUM_VECTOR
+            auto v = add(read(left + face), read(right + face));
+#else
+            auto v = read(raw + face);
+#endif
             auto c = mul(v, read(a->taps[0] + j));
             if (pos >= 1) {
                 c = madd(p1, read(a->taps[1] + j), c);
@@ -86,6 +103,9 @@ inline void convolve(uint32_t block) {
 #endif
     result.push_back(2);
     tile.pop_front(1);
+#ifdef INK_SUM_VECTOR
+    other.pop_front(1);
+#endif
     inputs.pop_front(1);
 }
 #else

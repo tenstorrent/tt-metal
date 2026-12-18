@@ -56,7 +56,7 @@ def check_decode(mesh, start, valid, base, before, raw, aux, wide):
         torch.testing.assert_close(grouped, decoded, atol=0, rtol=0)
 
 
-def check(mesh, reduction, start, valid, add, dynamic=False):
+def check(mesh, reduction, start, valid, add, dynamic=False, *, control=None):
     rows = (valid + 31) // 32 * 32
     rng = torch.Generator().manual_seed(5876 + start)
 
@@ -115,10 +115,22 @@ def check(mesh, reduction, start, valid, add, dynamic=False):
         add_base=add,
     )
 
+    def baseline():
+        if control is None:
+            return None
+        exact = put(mesh, torch.full_like(base, float("nan")))
+        params = dict(aux, history=put(mesh, before))
+        control.run(x, exact, **params)
+        return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(exact)]
+
+    original = baseline()
+
     def verify():
         for r, (y, ring) in enumerate(zip(ttnn.get_device_tensors(out), ttnn.get_device_tensors(cache))):
             actual = ttnn.to_torch(y)
             after = ttnn.to_torch(ring)
+            if original is not None:
+                torch.testing.assert_close(actual, original[r], rtol=0, atol=0)
             if not torch.equal(after, history):
                 print("ring", table[0, first:end].tolist(), "unchanged", (after == before).all(1).tolist())
                 pool = torch.cat([raw, before])
@@ -168,6 +180,7 @@ def check(mesh, reduction, start, valid, add, dynamic=False):
                     table, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
                 )
                 ttnn.copy_host_to_device_tensor(host, aux["pages"])
+                original = baseline()
                 ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
                 print("changed metadata", start, valid)
                 verify()
@@ -179,6 +192,7 @@ def check(mesh, reduction, start, valid, add, dynamic=False):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--coalesce", action="store_true")
+    p.add_argument("--vector", action="store_true")
     p.add_argument("--groups", type=int, nargs="+", default=[0])
     opts = p.parse_args()
     torch.set_num_threads(4)
@@ -189,7 +203,8 @@ def main():
     try:
         for group in opts.groups:
             print("group", group, flush=True)
-            reduction = WideReduce(mesh, group=group, coalesce=opts.coalesce)
+            reduction = WideReduce(mesh, group=group, coalesce=opts.coalesce, vector=opts.vector)
+            control = WideReduce(mesh, group=group, coalesce=opts.coalesce) if opts.vector else None
             for args in (
                 (0, 128, True, True),
                 (2047, 579, True, True),
@@ -205,7 +220,7 @@ def main():
                 (32768, 1024, True),
                 (32768, 2048, True),
             ):
-                check(mesh, reduction, *args)
+                check(mesh, reduction, *args, control=control)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
