@@ -89,10 +89,20 @@ class NemoChonkForCausalLM:
             raise ValueError("NemoChonk requires one 1x4 mesh")
         if not 1 <= max_batch_size <= 16 or not 1 <= max_seq_len <= hf_config.max_position_embeddings:
             raise ValueError("Invalid serving dimensions")
+        use_shadow = os.getenv("NEMO_SHADOW_V") == "1"
         if os.getenv("NEMO_STANDIN") == "1":
+            if use_shadow:
+                raise ValueError("--shadow-v requires the real model")
             from .standin import Generator
         else:
             from ..tt.generator import Generator
+
+            if use_shadow:
+                from ..tt.mixer import GDP
+                from ..tt.prefill import Prefill
+                from . import shadow
+
+                shadow.configure(GDP, Prefill)
 
             if os.getenv("NEMO_DUAL") == "1":
                 from ..tt.model import Model
@@ -113,6 +123,12 @@ class NemoChonkForCausalLM:
             **({"device_penalties": True} if cls.model_capabilities["supports_device_penalties"] else {}),
             **({"cache_dir": Path(cache_dir)} if cache_dir else {}),
         )
+        if use_shadow:
+            shadow.verify(generator.model, Prefill)
+            print(
+                f"Verified GDP mode {shadow.MODE}, BFP8_B columns {shadow.columns()} decode, {shadow.columns(512)} wide prompt",
+                flush=True,
+            )
         result = cls(generator, max_batch_size, hf_config.vocab_size)
         result.prefix_slots = int(os.getenv("NEMO_PREFIX_SLOTS", "0"))
         return result

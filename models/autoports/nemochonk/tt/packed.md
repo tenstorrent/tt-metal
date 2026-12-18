@@ -313,8 +313,8 @@ and expert work. Each GDP sublayer still ran sixteen separate times.
 In 1797607711 and 1797608622 the T128 synchronized GDP totals were
 16.43 and 16.17 ms per user. Subtracting the mean synchronized excess
 of 76–96 µs per program gives a rough 209–224 ms on this part of the
-packed path. Reading 986 MB of GDP weights per user at 400 GB/s takes
-39.4 ms for all users, and useful FPU work takes 13.3 ms. T4096 GDP
+packed path. Reading 986 MB of GDP weights per user at 512 GB/s takes
+30.8 ms for all users, and useful FPU work takes 13.3 ms. T4096 GDP
 costs 128–137 ms. Allowing for smaller streams suggests 68–76 ms
 at T2048, a potential 135 ms gain at full occupancy.
 

@@ -138,7 +138,10 @@ def main():
     p.add_argument("--retain", type=int, nargs="+", choices=(0, 1, 2, 3, 5), default=[None])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
+    p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
     a = p.parse_args()
+    if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
+        p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
         p.error("Reducing phases requires split expert operands")
     if any(a.fast_dual) and not MoE.dual:
@@ -167,15 +170,25 @@ def main():
                 verify_expert_storage(layer, ckpt, index)
             baseline = {}
             for schedule, activation, readers, retain, fast_dual, phases, weight_vc in product(
-                a.schedules, a.row_activation, a.single_readers, a.retain, a.fast_dual, a.dual_phases, a.weight_vc
+                a.schedules,
+                a.row_activation,
+                a.single_readers,
+                a.retain,
+                a.fast_dual,
+                ([4, 2] if a.compare_input_passes else a.dual_phases),
+                a.weight_vc,
             ):
                 if retain is not None:
                     layer.wide.moe_retain_mode = retain
                 print("MoE retain", layer.wide.moe_retain_mode, flush=True)
                 layer.weight_vc = weight_vc
                 print("weight vc", weight_vc, flush=True)
-                layer.dual_phases = phases
-                print("dual phases", phases, flush=True)
+                if a.compare_input_passes:
+                    layer.input_phases = phases
+                    print("input phases", phases, flush=True)
+                else:
+                    layer.dual_phases = phases
+                    print("dual phases", phases, flush=True)
                 layer.fast_dual = bool(fast_dual)
                 print("fast_dual", fast_dual, flush=True)
                 layer.assign_readers(readers)
@@ -185,7 +198,7 @@ def main():
                     suffix += f"_vc{weight_vc}"
                 if len(a.fast_dual) > 1:
                     suffix += f"_d{fast_dual}"
-                if len(a.dual_phases) > 1:
+                if len(a.dual_phases) > 1 or a.compare_input_passes:
                     suffix += f"_p{phases}"
                 if len(a.retain) > 1:
                     suffix += f"_t{retain}"

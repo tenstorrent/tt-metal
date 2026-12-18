@@ -10,6 +10,7 @@ import torch
 
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
 from ..tt.dispatch import ring_option, service_options
+from . import shadow
 from .check_server import server
 from .launch import SPEC, interleave_options, options, sampling_options
 from .sweep import enable_routing, finish_routing, flags, run
@@ -18,7 +19,7 @@ OUTPUTS = 128
 LIMIT = 1048576
 
 
-def plan(profile, *, dual=False, bf16_million=False):
+def plan(profile, *, dual=False, bf16_million=False, shadow_v=False):
     if bf16_million and not dual:
         raise ValueError("--bf16-million requires split experts")
     short = [n for n in SPEC["decode_contexts"] if n < LIMIT]
@@ -57,6 +58,9 @@ def plan(profile, *, dual=False, bf16_million=False):
         users=users,
         context=context,
         dual=dual,
+        shadow_v=shadow_v,
+        gdp_mode=shadow.MODE if shadow_v else None,
+        bfp8_gdp_columns=shadow.columns() if shadow_v else 0,
         bf16_million=bf16_million,
         expert_tile_bytes=896 if dual else 1088,
         kv_tokens=arena.requested,
@@ -136,7 +140,9 @@ def main():
     ring_option(p)
     args = p.parse_args()
     try:
-        profile = plan(args.profile, dual=bool(args.dual), bf16_million=bool(args.bf16_million))
+        profile = plan(
+            args.profile, dual=bool(args.dual), bf16_million=bool(args.bf16_million), shadow_v=bool(args.shadow_v)
+        )
     except ValueError as exc:
         p.error(str(exc))
     args.users = profile["users"]

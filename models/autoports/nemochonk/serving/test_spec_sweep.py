@@ -61,6 +61,49 @@ class SpecSweep(unittest.TestCase):
         with self.assertRaises(ValueError):
             split_experts(model, moe, pipe, prompt, bf16_million=False)
 
+    def test_shadow_launch(self):
+        from . import launch, shadow, spec_sweep
+
+        args = ["--dual", "--shadow-v", "--pack-prefill", "16", "--pack-gdp", "--pack-mixed"]
+        with (
+            patch.object(sys, "argv", ["spec_sweep", "unused", "--dry-run", *args]),
+            redirect_stdout(io.StringIO()) as stream,
+        ):
+            spec_sweep.main()
+        profile = json.loads(stream.getvalue())
+        self.assertEqual((profile["gdp_mode"], profile["bfp8_gdp_columns"]), (5658840892669947, 104284))
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as model:
+            for name in ("params.json", "tekken.json"):
+                (Path(model) / name).touch()
+            for extra, enabled in (([], "1"), (["--no-shadow-v"], "0")):
+                options = launch.options(["--path", model, *profile["flags"], *extra])
+                view = Path(tmp) / enabled
+                view.mkdir()
+                env, _ = launch.command(options, view)
+                self.assertEqual(env["NEMO_SHADOW_V"], enabled)
+                self.assertEqual((env["NEMO_PACK_GDP"], env["NEMO_PACK_MIXED"]), ("1", "1"))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            launch.options(["--shadow-v", "--standin"])
+
+        gdp = SimpleNamespace(head_waves=False)
+        p = SimpleNamespace(gdp_mode=0, later_gdp_mode=None)
+        shadow.configure(gdp, p)
+        self.assertTrue(gdp.pace_output and gdp.shadow_v and gdp.protect_v)
+        self.assertEqual(gdp.bfp8_from, 1)
+        first = SimpleNamespace(bfp8=False, protect_v=False, shadow_v=False, projection_weights=[0])
+        later = SimpleNamespace(bfp8=True, protect_v=True, shadow_v=True, projection_weights=[0, 1, 2])
+        model = SimpleNamespace(pattern="M-" + "M" * 31, layers=[first, None] + [later] * 31)
+        shadow.verify(model, p)
+        p.later_gdp_mode = 81915
+        with self.assertRaises(ValueError):
+            shadow.configure(gdp, p)
+        with self.assertRaises(ValueError):
+            shadow.verify(model, p)
+        p.later_gdp_mode = None
+        later.shadow_v = False
+        with self.assertRaises(ValueError):
+            shadow.verify(model, p)
+
     def test_split_launch(self):
         from . import launch, spec_sweep
 

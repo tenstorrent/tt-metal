@@ -1178,3 +1178,30 @@ full model and no APC. Smaller or disabled packing retains the original
 scheduler. Explicit zero survives launch, evaluation and sweep wrappers.
 The resolved option is recorded even when zero. Estimated 0.04 agent h,
 actual 0.04 for the default and replay checks.
+
+### Ordered GDP inputs on the serving path
+
+Budget 0.10 agent hours, actual 0.10 through the CPU checks. The optional
+`--shadow-v` sets ordered GDP mode 5658840892669947 for every GDP layer.
+Layer zero stays BF16. Each later GDP layer keeps one BF16 value stripe
+per bank, carries a BF16 copy of three rounded tiles for wide prompt reads
+and paces its output. The worker checks all 32 GDP layer layouts. This
+setting composes with `--dual`, the `--bf16-million` KV
+override for split weights and packing. Ordinary T128 and serial GDP
+inside a packed prompt use 32 readers. Segmented `--pack-gdp` uses the
+2048-row path with 38 readers. HTTP checks for mixed lengths require
+evidence that the packed step spans one or more longer requests.
+
+The useful BFP8_B input columns across 31 layers are 104,284 at decode
+and T128, 81,840 for ordered four-tile panels. Against BF16 these save
+586.60 and 460.35 microseconds respectively at 512 GB/s per chip. The
+one-read prompt floor adds back 126.25 microseconds when the wider
+physical bucket is selected. The grade thresholds retain their own
+specified bandwidth convention. The suffix probe reads actual KV tensor
+width so a million-token BF16 arena and a compact arena account correctly
+even at identical logical capacity.
+
+104 CPU tests passed including opt-in, opt-out, packed mode, malformed
+layout and the T128/129 boundary. Separate isolated checks of the suffix
+calculation covered both tensor widths, the ordinary and directed modes,
+and a later-layer mode override. Device qualification remains separate.

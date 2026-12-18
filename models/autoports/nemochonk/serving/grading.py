@@ -13,6 +13,7 @@ import torch
 from .. import floors
 from ..reference.fp32 import Checkpoint
 from ..tt.cache_size import CacheSize
+from . import shadow
 from .launch import DEFAULT_PATH
 
 
@@ -77,7 +78,18 @@ def unique_experts(routes, length):
     return sum(layer.unique().numel() for layer in routes.unbind(1))
 
 
-def roofline(length, hits=None, *, context=None, compact=False, head_precision="bf16", bfp8_w1=False, dual=False):
+def roofline(
+    length,
+    hits=None,
+    *,
+    context=None,
+    compact=False,
+    head_precision="bf16",
+    bfp8_w1=False,
+    dual=False,
+    shadow_v=False,
+    chunk=None,
+):
     # B1 uses exactly ten experts per layer, independent of their IDs.
     ids = torch.arange(10).view(1, 1, 1, 10).expand(1, floors.MOE, 1, 10)
     # The device page table rounds up to 1024 tokens. Match tt.bench
@@ -92,6 +104,7 @@ def roofline(length, hits=None, *, context=None, compact=False, head_precision="
         length,
         expert_bytes=expert_bytes,
         bfp8_vocab=vocab,
+        bfp8_gdp_columns=shadow.columns() if shadow_v else 0,
         cache_bytes=17 / 16 if compact else 2,
         index_shards=decode_shards,
     )
@@ -105,6 +118,9 @@ def roofline(length, hits=None, *, context=None, compact=False, head_precision="
         n for name, n in parts.items() if name not in {"routed FFN", "GDP state", "DSA KV", "indexer keys", "embedding"}
     )
     fixed += 2 * floors.H * length // floors.TP
+    if shadow_v:
+        # The 38-reader prompt path serves some columns from BF16 shadows.
+        fixed += (shadow.columns() - shadow.columns(min(length, chunk or length))) * floors.H * (2 - 17 / 16)
     per_expert = floors.EXPERT * expert_bytes
     minimum = floors.MOE * 10
     maximum = floors.MOE * min(length * 10, 512)
@@ -154,6 +170,8 @@ def report(row, limits, hits=None):
         head_precision=row.get("head_precision", "bf16"),
         bfp8_w1=row.get("bfp8_w1", False),
         dual=row.get("dual", False),
+        shadow_v=row.get("shadow_v", False),
+        chunk=row.get("chunk"),
     )
     result.update(floor=roof, decode_share=roof["decode_ms"] / row["mean_step_ms"])
     for key in ("ttft_s", "ttft_lower_s", "ttft_max_union_s"):

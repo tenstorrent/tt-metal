@@ -262,6 +262,16 @@ class MoE:
     dual = False
     fast_dual = False
     dual_phases = 4
+    input_phases = 4
+
+    @property
+    def expert_phases(self):
+        if self.dual:
+            assert self.input_phases == 4
+            return self.dual_phases
+        assert self.input_phases == 4 or (self.input_groups and self.input_phases == 2 and not self.half_row)
+        return self.input_phases
+
     emulate_shared = None
     test_w1 = False
     bfp8_w1 = BFP8_W1
@@ -450,8 +460,8 @@ class MoE:
                     kernel.defines = [*kernel.defines, ("NEMO_SPLIT_EXPERT", "1")]
                 if self.dual and self.fast_dual and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_FAST_DUAL", "1")]
-                if self.dual and self.dual_phases != 4 and Path(kernel.kernel_source).name == "worker.cpp":
-                    kernel.defines = [*kernel.defines, ("NEMO_EXPERT_PHASES", str(self.dual_phases))]
+                if self.expert_phases != 4 and Path(kernel.kernel_source).name == "worker.cpp":
+                    kernel.defines = [*kernel.defines, ("NEMO_EXPERT_PHASES", str(self.expert_phases))]
                 if self.input_groups and Path(kernel.kernel_source).name == "worker.cpp":
                     kernel.defines = [*kernel.defines, ("NEMO_INPUT_GROUPS", "1")]
                 if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":

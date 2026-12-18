@@ -121,7 +121,10 @@ def main():
     p.add_argument("--steady-up", nargs="+", type=int, choices=(0, 1, 2), default=[MoE.steady_up])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
     p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
+    p.add_argument("--compare-input-passes", action="store_true", help="Exact input-group BFP8_B: four vs two phases")
     a = p.parse_args()
+    if a.compare_input_passes and (MoE.dual or not MoE.input_groups or MoE.half_row or a.dual_phases != [4]):
+        p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
         p.error("Reducing phases requires split expert operands")
     if any(a.plane_reads) and not MoE.dual:
@@ -193,7 +196,7 @@ def main():
                         a.credits,
                         a.routing,
                         a.fast_dual,
-                        a.dual_phases,
+                        ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
                         a.steady_up,
                         (False, True) if a.compare_native_w1 else (False,),
@@ -204,8 +207,12 @@ def main():
                         print("plane reads", plane_reads, flush=True)
                         model.steady_up = steady_up
                         print("steady up", steady_up, flush=True)
-                        model.dual_phases = phases
-                        print("dual phases", phases, flush=True)
+                        if a.compare_input_passes:
+                            model.input_phases = phases
+                            print("input phases", phases, flush=True)
+                        else:
+                            model.dual_phases = phases
+                            print("dual phases", phases, flush=True)
                         model.fast_dual = bool(fast_dual)
                         print("fast_dual", fast_dual, flush=True)
                         MoE.batch_routing = routing

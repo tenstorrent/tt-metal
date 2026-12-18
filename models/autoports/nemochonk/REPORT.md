@@ -1,4 +1,4 @@
-Current item: Select B16 state traffic and B1 protected weight depth | Started 2026-12-18T16:54:25Z | Next: Benchmark combined prefill and verify short-context accuracy | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Test exact two-pass decode on BFP8_B input groups | Started 2026-12-18T16:56:13Z | Next: Select short prompt mode after integrated timing | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1506,3 +1506,7 @@ W2 local column overlap estimate 0.21 h. In 1797612064 T4096 layer 5, W2 lane ze
 Estimate 0.09 h for BF16 row histogram overlap, P32384 ~26 cycles/key. Offload part of the bit transform to the otherwise idle SFPU for predicted 13–20 ms at 32768 (see DSA notes). 0.04 h for nearer BF16 GDP reader control. 1797611822 slowest bank ~5 µs behind bank one, reducing that by half would save 78 µs per B1 step.
 
 16:54 UTC. Enable probability reads only on automatic B1 all_digits schedules. 1797612743 state VC reset at B16 yielded 128.495/128.801 µs inherited depth 4 and 147.517/147.053 depth 6. Explicit VC assignment 5 gave 127.204/124.743. 1797612816 depth 6/8/10/12 gave 125.546/129.830/131.569/139.708 µs on assignment 5, with all snapshots exact. Budget 0.07 h for full 32-layer comparison, projected 65–105 µs per step. Also test 4/5/8/10 buffers on the B1 protected stream (0.07 h, ~2 µs in contention). CPU checks 153 + 7 passed.
+
+16:56 UTC. 1797612839 c8f5cfe4b2 native shared W1 across batches matches solo on all 1920 concurrent teacher rows. Service support for protected GDP uses physical shadow-panel width for T512+ fixed-weight TTFT floor (2640 useful columns ×31 vs 3364 in decode, difference 126.25 µs). Suffix reads actual KV width. Budget 0.16 h HTTP.
+
+Single-stream BFP8_B routed decode with tiles aligned to the original 32-input scale groups, estimate 0.12 h. In 1797608546 the same arithmetic saved 46/71 µs at T4096 prefill with exact outputs. For B1 the 32-tile W2 chain costs 10 ×32×64/1350 = 15.17 µs in four phases before overlap, B16 costs 242.7 µs. Halving these dot costs changes no DRAM traffic. The input-group layout has an exact W1/W2 representation on sampled experts (1797581899). Expect 0–2 µs per B1 layer and 0–15 µs at B16 under the memory stream. Require full bitwise snapshots before any end-to-end test.

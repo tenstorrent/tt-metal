@@ -11,7 +11,6 @@ import torch
 from ..floors import BANDWIDTH, DSA, decode, expert_tile_size, prefill
 from ..reference.value_columns import reduced_columns
 from ..serving.routes import selected_ids
-from .cache_size import BF16_SLOTS
 from .prefix.state import StateStore
 
 
@@ -21,16 +20,27 @@ def floors(model, start, routes):
     g = model.generator
     m = g.model
     n = len(routes)
-    compressed = g.pages * 32 > BF16_SLOTS
+    width = model.cache[m.pattern.index("*")][0].shape[-1]
+    assert width in (272, 512)
+    compressed = width == 272
+    p = m.prompt
+    columns = 0
+    for i, (kind, layer) in enumerate(zip(m.pattern, m.layers, strict=True)):
+        if kind != "M" or not layer.bfp8:
+            continue
+        mode = p.gdp_mode
+        if p.later_gdp_mode is not None and i >= p.ordered_layers:
+            mode = p.later_gdp_mode
+        columns += reduced_columns(
+            layer.protect_v, shadow_panel_width=bool(layer.shadow_v and n >= 512 and mode & (1 << 21))
+        )
     cache_bytes = 17 / 16 if compressed else 2
     parts = decode(
         routes.transpose(0, 1)[None],
         start,
         cache_bytes=cache_bytes,
         expert_bytes=expert_tile_size(m) / 1024,
-        bfp8_gdp_columns=sum(
-            reduced_columns(layer.protect_v) for kind, layer in zip(m.pattern, m.layers) if kind == "M" and layer.bfp8
-        ),
+        bfp8_gdp_columns=columns,
         bfp8_vocab=8 * 32 * sum(s.columns for s in m.head.stripes if s.bfp8),
     )
     parts["GDP state"] /= n
@@ -52,6 +62,7 @@ def floors(model, start, routes):
         bytes_per_chip=parts,
         expert_tile_bytes=expert_tile_size(m),
         compressed=compressed,
+        bfp8_gdp_columns=columns,
     )
 
 

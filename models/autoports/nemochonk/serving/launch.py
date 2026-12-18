@@ -24,6 +24,11 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 def interleave_options(parser):
     parser.add_argument(
+        "--shadow-v",
+        action=argparse.BooleanOptionalAction,
+        help="Use ordered mixed GDP inputs with BF16 value stripes from layer 1",
+    )
+    parser.add_argument(
         "--dual", action=argparse.BooleanOptionalAction, help="Split routed expert tiles into BFP4_B and BFP2_B"
     )
     parser.add_argument(
@@ -130,6 +135,8 @@ def options(argv=None):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
         )
+    if args.shadow_v and args.standin:
+        parser.error("--shadow-v requires the real model")
     if args.dual and args.standin:
         parser.error("--dual requires the real model")
     if args.bf16_million and not args.dual:
@@ -222,6 +229,7 @@ def command(args, directory):
         "NEMO_REPLAY_GENERATED": str(int(not args.no_replay_generated)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
+        "NEMO_SHADOW_V": str(int(bool(args.shadow_v))),
         "NEMO_DUAL": str(int(bool(args.dual))),
         "NEMO_BF16_MILLION": str(int(bool(args.bf16_million))),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),

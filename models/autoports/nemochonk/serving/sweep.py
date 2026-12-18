@@ -17,6 +17,7 @@ import torch
 
 from ..eval.common import collect_metrics, counter_delta
 from ..tt.dispatch import BATCH_BFP8_W1, BFP8_W1, HEAD_PRECISION, ring_option, service_options
+from . import shadow
 from .check_server import server
 from .launch import NAME, interleave_options, options, sampling_options
 
@@ -62,7 +63,7 @@ def flags(args):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])
-    for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million"):
+    for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v"):
         value = getattr(args, key, None)
         if value is not None:
             result.append(("--" if value else "--no-") + key.replace("_", "-"))
@@ -269,9 +270,13 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
-            for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million"):
+            for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v"):
                 if getattr(args, key, None) is not None:
                     info[key] = getattr(args, key)
+            if getattr(args, "shadow_v", False):
+                info.update(gdp_mode=shadow.MODE, bfp8_gdp_columns=shadow.columns(), chunk=args.chunk)
+                if users == 1:
+                    info["prompt_bfp8_gdp_columns"] = shadow.columns(min(length, args.chunk))
             if getattr(args, "coalesce_ms", None) is not None:
                 info["coalesce_ms"] = args.coalesce_ms
             if getattr(args, "prefill_1024", False):

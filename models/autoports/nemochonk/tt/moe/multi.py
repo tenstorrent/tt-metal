@@ -177,8 +177,8 @@ class Group:
                     else []
                 )
                 + (
-                    [("NEMO_EXPERT_PHASES", str(layer.dual_phases))]
-                    if dual and name == "compute" and layer.dual_phases != 4
+                    [("NEMO_EXPERT_PHASES", str(layer.expert_phases))]
+                    if role != SHARED and name == "compute" and layer.expert_phases != 4
                     else []
                 )
                 + ([("NEMO_FAST_DUAL", "1")] if dual and layer.fast_dual else [])

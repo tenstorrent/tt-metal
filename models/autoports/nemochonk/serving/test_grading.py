@@ -43,6 +43,21 @@ class TestGrading(unittest.TestCase):
         for length in (4096, 8192, 32768):
             self.assertEqual(roofline(length)["ttft_lower_s"], roofline(length)["ttft_max_union_s"])
 
+    def test_gdp_physical_reader_width(self):
+        from . import shadow
+
+        self.assertEqual([shadow.columns(n) for n in (0, 1, 128, 129, 512, 4096)], [104284] * 3 + [81840] * 3)
+        for length in (128, 129, 512):
+            point = dict(users=1, length=length, outputs=128, mean_step_ms=8, mean_ttft_s=0.07)
+            control = report(point, self.limits)["floor"]
+            mixed = report(dict(point, shadow_v=True), self.limits)["floor"]
+            self.assertEqual(mixed["fpu_s"], control["fpu_s"])
+            self.assertAlmostEqual(control["decode_ms"] - mixed["decode_ms"], 0.5865975)
+            narrow = roofline(length, shadow_v=True, chunk=128)
+            self.assertAlmostEqual(
+                mixed["ttft_max_union_s"] - narrow["ttft_max_union_s"], 0 if length <= 128 else 0.0001262475
+            )
+
     def test_vocabulary_read_cost(self):
         point = dict(users=1, length=128, outputs=128, mean_step_ms=8, mean_ttft_s=0.07)
         control = report(point, self.limits)["floor"]
