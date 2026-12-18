@@ -13,7 +13,33 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from common import SAMPLING, TASKS, anomaly_flags, collect_metrics, counter_delta, dump, score, snapshot, token_counts
+if __package__:
+    from .common import (
+        SAMPLING,
+        TASKS,
+        anomaly_flags,
+        collect_metrics,
+        counter_delta,
+        dump,
+        score,
+        snapshot,
+        token_counts,
+    )
+else:
+    from common import (
+        SAMPLING,
+        TASKS,
+        anomaly_flags,
+        collect_metrics,
+        counter_delta,
+        dump,
+        score,
+        snapshot,
+        token_counts,
+    )
+
+GENERATION_CAP = 65536
+OPTION_SEED = 20261202
 
 LEVELS = ("Easy undergraduate level", "Hard undergraduate level", "Hard graduate level", "Post-graduate level")
 LETTERS = "ABCD"
@@ -140,9 +166,9 @@ def main():
     parser.add_argument("--api-base", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--model", default="mistralai/NemoChonk-Nano-95B-A7B-Preview")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--max-tokens", type=int, default=65536)
+    parser.add_argument("--max-tokens", type=int, default=GENERATION_CAP)
     parser.add_argument("--timeout", type=float, default=120, help="Socket inactivity timeout in seconds")
-    parser.add_argument("--option-seed", type=int, default=20261202)
+    parser.add_argument("--option-seed", type=int, default=OPTION_SEED)
     parser.add_argument("--server-config", type=Path, help="Server flags/commit manifest to preserve")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()

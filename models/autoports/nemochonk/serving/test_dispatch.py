@@ -314,6 +314,7 @@ class TestDispatch(unittest.TestCase):
             return options(call.call_args.args[0])
 
         with (
+            patch.object(evaluate, "gpqa_prompt_lengths", return_value=[78, 263]),
             patch.object(check_model.torch, "set_num_threads"),
             patch.object(check_api.subprocess, "check_output", return_value=check_api.SUITE),
             patch.object(check_long, "load_turns", return_value=[{}, {}]),
@@ -355,6 +356,34 @@ class TestDispatch(unittest.TestCase):
                     self.assertEqual(args.prefix_slots, slots)
                     self.assertTrue(args.prefix_prompt_only)
 
+    def test_gpqa_context_budget(self):
+        from . import evaluate
+
+        class Captured(Exception):
+            pass
+
+        for task, longest in (("gpqa10", 263), ("gpqa198", 2831)):
+            minimum = 65536 + longest
+            with (
+                self.subTest(task=task),
+                patch.object(evaluate, "gpqa_prompt_lengths", return_value=[78, longest]),
+                patch.object(evaluate, "server", side_effect=Captured) as call,
+            ):
+                with (
+                    patch("sys.argv", ["evaluate", task, "--context", str(minimum - 1)]),
+                    patch("sys.stderr"),
+                    self.assertRaises(SystemExit) as rejected,
+                ):
+                    evaluate.main()
+                self.assertEqual(rejected.exception.code, 2)
+                call.assert_not_called()
+                with (
+                    patch("sys.argv", ["evaluate", task, "--context", str(minimum)]),
+                    self.assertRaises(Captured),
+                ):
+                    evaluate.main()
+                call.assert_called_once()
+
     def test_long_launch_flags(self):
         from . import evaluate
 
@@ -389,6 +418,7 @@ class TestDispatch(unittest.TestCase):
             with (
                 self.subTest(flags=args, chunk=chunk),
                 patch("sys.argv", ["evaluate", *args, "--chunk", str(chunk)]),
+                patch.object(evaluate, "gpqa_prompt_lengths", return_value=[78, 2831]),
                 patch.object(evaluate, "server", side_effect=Captured) as call,
                 self.assertRaises(Captured),
             ):

@@ -37,8 +37,8 @@ class Prompt:
     gate_panels = True
     planner = None
     feed = 0
-    packed_shared = False
-    w1_pieces = 0
+    packed_shared = None
+    w1_pieces = None
     split_shared = False
     stage_shared = None
     gate_readers = None
@@ -140,6 +140,22 @@ class Prompt:
             self.stage_shared = overlap
         if self.pipeline_input is None:
             self.pipeline_input = overlap
+        # With two staged columns, free the input in 24-tile chunks
+        # and feed W2 directly from the three-row packer. Explicit
+        # controls keep the reference schedule available independently.
+        pieces = (
+            overlap
+            and self.stage_shared
+            and self.pipeline_input
+            and rows in (2048, 4096)
+            and Pipeline.prompt_activation
+            and self.packed_shared is None
+            and self.w1_pieces is None
+        )
+        if self.packed_shared is None:
+            self.packed_shared = pieces
+        if self.w1_pieces is None:
+            self.w1_pieces = 4 if pieces else 0
         if self.packed_shared:
             assert self.l1 and self.paired_shared and not self.share_tiles and not Pipeline.shared_network
         if self.split_shared == 2:

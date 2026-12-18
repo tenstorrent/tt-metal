@@ -293,3 +293,13 @@ This option remains outside automatic launch settings.
 | 7 × 128 | 284.79 | 246.64 |
 | 6 × 128 | 267.78 | 246.69 |
 | 6 ragged | 259.00 | 248.47 |
+
+The width-eight HTTP check 1797602621 used a B16-capable server
+with the T2048 physical maximum, a 2048-token scheduler slice and
+128 MB reserved for traces. The packed cold kernel itself covers
+8 × 128 = 1024 rows. Captured traces used 107454464 bytes per chip.
+Both greedy and seeded requests arrived in groups of one and seven.
+All generated IDs matched solo. Mean cold TTFT was 286.8 ms with
+eight users and 567.2 ms with sixteen users. This was a T2048 run.
+The independent width-sixteen HTTP check 1797600512 used T4096.
+Width eight stays opt-in.

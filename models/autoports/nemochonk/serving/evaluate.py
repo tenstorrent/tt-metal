@@ -11,7 +11,9 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from ..eval.common import SAMPLING, dump
+from ..eval import gpqa
+from ..eval.common import SAMPLING, dump, snapshot
+from ..reference.fp32 import snapshot_path
 from ..tt.cache_size import CacheSize, default_tokens, feature_flags, prefix_features
 from .check_server import server
 from .launch import NAME
@@ -19,6 +21,26 @@ from .launch import options as launch_options
 from .sweep import flags, settings, step_counts
 
 EVAL = Path(__file__).resolve().parents[1] / "eval"
+
+
+def gpqa_prompt_lengths(task):
+    """Use the native tokenizer, exact option shuffle, and same chat request as the client."""
+    from mistral_common.protocol.instruct.messages import UserMessage
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
+    cases = gpqa.selection(snapshot("gpqa", "Idavidrein/gpqa", "gpqa_diamond.csv"), task, gpqa.OPTION_SEED)
+    tokenizer = MistralTokenizer.from_file(str(snapshot_path() / "tekken.json"))
+    return [
+        len(
+            tokenizer.encode_chat_completion(
+                ChatCompletionRequest(
+                    messages=[UserMessage(content=r["prompt"])], reasoning_effort=SAMPLING["reasoning_effort"]
+                )
+            ).tokens
+        )
+        for r in cases
+    ]
 
 
 def probe(base, directory):
@@ -185,7 +207,7 @@ def main():
         p.error("--swe-images applies only to SWE tasks")
     if args.task.startswith("swe") and not args.swe_python:
         p.error("Select the dedicated SWE interpreter with --swe-python")
-    if args.task.startswith("gpqa") and args.context <= 65536:
+    if args.task.startswith("gpqa") and args.context <= gpqa.GENERATION_CAP:
         p.error("GPQA needs input room plus the configured 65,536 output tokens")
     if args.kv_tokens is None:
         args.kv_tokens = default_tokens(args.users, args.context)
@@ -210,8 +232,27 @@ def main():
         options.extend(["--pack-prefill", str(resolved.pack_prefill)])
     if args.trace_bytes is None:
         options.extend(["--trace-bytes", str(resolved.trace_bytes)])
+    budget = {}
+    if args.task.startswith("gpqa"):
+        # vLLM shortens max_tokens to fit the remaining context. Never
+        # start a fixed workload unable to serve its requested output cap.
+        lengths = gpqa_prompt_lengths(args.task)
+        required = max(lengths) + gpqa.GENERATION_CAP
+        if args.context < required:
+            p.error(
+                f"{args.task} needs --context >= {required} for {max(lengths)} input and {gpqa.GENERATION_CAP} output tokens"
+            )
+        budget["gpqa_budget"] = dict(
+            prompts=len(lengths),
+            minimum_prompt=min(lengths),
+            maximum_prompt=max(lengths),
+            max_tokens=gpqa.GENERATION_CAP,
+            minimum_context=required,
+            option_seed=gpqa.OPTION_SEED,
+        )
+        print("GPQA token budget", budget["gpqa_budget"], flush=True)
     with server(options, ready_timeout=args.ready_timeout, stats=notices) as base:
-        dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING))
+        dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING, **budget))
         probe(base, Path("replies"))
         print("max effort chat", step_counts(notices), flush=True)
         if args.task == "probe":

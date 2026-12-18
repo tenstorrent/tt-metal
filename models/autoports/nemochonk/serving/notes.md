@@ -1011,3 +1011,40 @@ line crossing a read boundary, ongoing and completed tool requests,
 absent legacy active counts and a missing timing record. Full-window
 summaries reproduced the available adapter prefill and host counts
 in 1797563443, 1797567445, 1797592235 and 1797597639.
+
+### Long-run launch budget
+
+Estimate 0.08 agent h. For a fixed GPQA selection, check the entire
+native input plus requested output fits before reserving server
+memory. The previous lower bound left room for only a single input
+token and allowed vLLM to shorten generations silently.
+
+At 14:11 UTC, implementation and host validation took 0.05 agent h.
+Both the direct-script and package imports share the same GPQA
+selection and seed 20261202. The prelaunch guard tokenizes these prompts
+using the pinned native chat template at max effort, records only the
+budget in server.json and rejects insufficient context before server
+startup. Both CPU dry-run selections were byte-identical and the
+prompts and manifests agreed with the prior evaluator after excluding
+the output directory. All question lengths matched both 10-task
+request logs. 80 CPU tests passed, including one token below and
+exactly at the required context.
+
+| Task set | Prompts | Minimum | Maximum | Total input | Required context |
+|---|---:|---:|---:|---:|---:|
+| GPQA-10 | 10 | 131 | 263 | 1916 | 65799 |
+| GPQA-198 | 198 | 78 | 2831 | 47796 | 68367 |
+
+For the 16-worker GPQA command, context 73728 leaves 5361 unused
+positions even on the longest question with a full answer. Request
+589312 KV tokens. The extra 16 pages make 589824 physical slots at
+the BF16 threshold. This is a shared pool, so sixteen simultaneous
+maximum-length answers can trigger preemption. At the 4096 scheduler
+slice the ordinary BF16 profile includes width-sixteen packing in a
+192 MB trace reserve. At 2048 the reserve is 160 MB. The SWE command
+above uses 524544 physical slots with the extra eight pages. Prompt-only
+reuse keeps the serial T2048 path and a 64 MB trace reserve, or 80 MB
+with the extra T1024 graph. Neither benchmark should inherit the job
+runner's 600 s timeout. Select a supervised timeout covering projected
+service wall time plus warmup and variation. The watchdog and normal
+server shutdown remain active. Verify SWE separately after the agent.
