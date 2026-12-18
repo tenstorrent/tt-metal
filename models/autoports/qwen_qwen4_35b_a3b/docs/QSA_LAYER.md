@@ -396,7 +396,7 @@ wait, off the critical path); QSA_GQZERO=2, the default. B=32 4K went from about
   - At B=32 32K: 16390 blocks × 32 requests per chip, and the measured chunk loop is about 880 µs. That is about 1.7 ns per request chip-wide, 67 MB in total.
   - Bytes alone take about 290 µs at 231 GB/s.
   - The compute floor of the loop is about 284 µs, from the "no reads" experiment at B=32 4K.
-- **Token-contiguous K/V copy for decode.** One 2 KB read per block for K and one for V:
+- **Token-contiguous K/V copy for decode: not done (decided against for now).** About -580 µs per layer at B=32 32K, but it costs about +10 GB per chip and about a day of work: the copy, the prefill writer and the decode gather. The KV pool limits concurrency: only about 12 users fit at 32K, so the real step gain would be about 2 ms. One 2 KB read per block for K and one for V:
   - 33k requests, about 55 µs of issue cost.
   - The loop becomes bound by bytes and compute, about 300 µs instead of 880 µs: about -580 µs per layer, -5.8 ms per step at B=32 32K.
   - Costs:
