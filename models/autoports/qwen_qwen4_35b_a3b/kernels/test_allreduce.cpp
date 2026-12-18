@@ -67,6 +67,17 @@ FORCE_INLINE uint32_t GR_ADDR() {
 }
 #endif
 
+constexpr uint32_t GSEM = NCT("gsem");
+#if defined(DM)
+FORCE_INLINE uint32_t RR_SEM() {
+    if constexpr (GSEM) {
+        return get_common_arg_val<uint32_t>(141);
+    } else {
+        return get_semaphore(SEM_RR);
+    }
+}
+#endif
+
 void kernel_main() {
 #if defined(DM)
     const uint32_t a_in = get_common_arg_val<uint32_t>(0), a_out = get_common_arg_val<uint32_t>(1),
@@ -107,7 +118,7 @@ void kernel_main() {
                 NLINK,
                 gb,
                 gb + get_common_arg_val<uint32_t>(142) * 4096,
-                get_common_arg_val<uint32_t>(141),
+                RR_SEM(),
                 sx,
                 sy,
                 2);
@@ -144,7 +155,7 @@ void kernel_main() {
                     2,
                     gb,
                     gb + get_common_arg_val<uint32_t>(142) * 4096,
-                    get_common_arg_val<uint32_t>(141),
+                    RR_SEM(),
                     sx,
                     sy,
                     2);
@@ -155,7 +166,7 @@ void kernel_main() {
         }
         if constexpr (COMPACT) {
             // persistent (global) semaphore: the other chip may increment it before this program launches
-            const uint32_t s_rr = get_common_arg_val<uint32_t>(141);
+            const uint32_t s_rr = RR_SEM();
             wait_sem(s_rr, 2 * get_common_arg_val<uint32_t>(7));
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(s_rr), 0);
             stamp<cb_ts>(3);
