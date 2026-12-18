@@ -7,6 +7,8 @@ python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_d
 - All rows (NEMO_ACC_ROWS=1, default): every row's decode logits at every step vs a prefill-path reference of
   the same prefix (the decode-chosen tokens, teacher-forced) in a reference slot of its own: KL(ref || dec) and
   top-1 agreement per row and step, mean / max over rows and steps. Each row has its own prompt (different lengths).
+- Inactive rows (NEMO_INACTIVE=1, default): a step with every row at -1 (the generator's warm-up), a step with the
+  odd rows at -1 (B > 1), then every row active again, each active row vs its reference (RES inactive PASS/FAIL).
 - Speed: trace of DecodeStep (+ position advance), replay N times: ms/step; DRAM free after build.
 NEMO_CTX=<tokens> pads row 0's prompt with filler text to that context first (speed at a context).
 """
@@ -125,14 +127,17 @@ def main():
         acc = []  # (step, row, KL, top1 equal)
         accseq = [list(sq) for sq in seqs]
 
-        def acc_record(k, rows):
-            """Every row's decode logits at step k vs its prefill-path reference on the same prefix; then append the
-            row's decode token (fed at the next step)."""
+        def acc_record(k, rows, active=None, out=None):
+            """Every (active) row's decode logits at step k vs its prefill-path reference on the same prefix; then
+            append the row's decode token (fed at the next step)."""
+            out = acc if out is None else out
             for r in range(B):
+                if active is not None and not active[r]:
+                    continue
                 slot = B + 1 + r
                 lr = m.logits_host(m.prefill_row(torch.tensor(accseq[r]), len(accseq[r]) - 1, slot, tables[slot]))
                 pr, qr = torch.log_softmax(lr.float(), -1), torch.log_softmax(rows[r].float(), -1)
-                acc.append((k, r, float((pr.exp() * (pr - qr)).sum()), int(lr.argmax()) == int(rows[r].argmax())))
+                out.append((k, r, float((pr.exp() * (pr - qr)).sum()), int(lr.argmax()) == int(rows[r].argmax())))
                 accseq[r].append(int(rows[r].argmax()))
 
         if acc_rows:  # reference prefixes (positions [0, len - 1)) of every row
@@ -155,6 +160,7 @@ def main():
         # greedy continuation by decode (host argmax over the device logits, fed back) vs prefill path
         dec_toks, ref_toks = [int(lg_dec.argmax())], [int(lg_ref.argmax())]
         refseq = seqs[0] + [ref_toks[0]]
+        rows_now = lg_all
         for k in range(K - 1):
             row = full()
             for r in range(B):
@@ -187,6 +193,50 @@ def main():
                 tr = sum(a[3] for a in acc if a[1] == r)
                 print(f"RES acc row {r} len {lens[r]}: KL mean {sum(kr) / len(kr):.3g} max {max(kr):.3g} top1 {tr}/{len(kr)}",
                       flush=True)
+        if os.environ.get("NEMO_INACTIVE", "1") == "1":
+            # inactive rows (the served states: generator warm-up with every row at -1, partial batches): one step with
+            # every row inactive, one with the odd rows inactive (even rows checked), then every row active again,
+            # checked against its reference: the inactive steps must not touch a paused row's state or caches
+            def run(pos_in):
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(tokv, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                                mesh_mapper=rep), tok_d)
+                ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos_in, dtype=ttnn.int32,
+                                                                layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), pos_d)
+                step(tok_d, pos_d, pt_d, logits)
+                ttnn.synchronize_device(mesh)
+                return full()
+
+            for r in range(B):
+                tokv[0, 0, 0, r] = int(rows_now[r].argmax())
+            nxt = posv + 1  # every row's pending position (its token in tokv)
+            t0 = time.time()
+            run(torch.full((B,), -1, dtype=torch.int32))
+            print(f"RES inactive all {B} rows: step done ({time.time() - t0:.1f} s)", flush=True)
+            acc_in = []
+            act = [r % 2 == 0 for r in range(B)] if B > 1 else None
+            if act is not None:
+                t0 = time.time()
+                rows_h = run(torch.tensor([int(nxt[r]) if act[r] else -1 for r in range(B)], dtype=torch.int32))
+                print(f"RES inactive half (odd rows -1): step done ({time.time() - t0:.1f} s)", flush=True)
+                if acc_rows:
+                    acc_record(K + 1, rows_h, active=act, out=acc_in)
+                for r in range(B):
+                    if act[r]:
+                        tokv[0, 0, 0, r] = int(rows_h[r].argmax())
+                        nxt[r] += 1
+            rows_r = run(nxt.clone())
+            print("RES inactive resume (all rows active): step done", flush=True)
+            if acc_rows:
+                acc_record(K + 2, rows_r, out=acc_in)
+            posv = nxt.clone()  # positions of the last step (the speed trace below reruns them)
+            if acc_in:
+                kls = [a[2] for a in acc_in]
+                worst = max(acc_in, key=lambda a: a[2])
+                ok = all(k == k for k in kls) and worst[2] < 0.05
+                print(f"RES inactive acc: half step rows {sum(1 for a in acc_in if a[0] == K + 1)}, resume rows "
+                      f"{sum(1 for a in acc_in if a[0] == K + 2)}: KL mean {sum(kls) / len(kls):.3g} max {worst[2]:.3g} "
+                      f"(row {worst[1]} step {worst[0]}); top1 {sum(a[3] for a in acc_in)}/{len(acc_in)}", flush=True)
+                print(f"RES inactive {'PASS' if ok else 'FAIL'} (KL max < 0.05)", flush=True)
         # speed: trace the step with on-device position advance (plus_one compiled before the capture, then the
         # positions restored: a program first seen during capture fails "not yet in program cache")
         ttnn.plus_one(pos_d, skip_negative_entries=True)
