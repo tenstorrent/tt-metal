@@ -113,19 +113,22 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
                 input_tile.get_transpose_of_faces() == tile.get_transpose_of_faces(),
             "Tiled interleaved slice_write requires matching tile shapes and transpose flags");
         TT_FATAL(
-            output_padded_shape.rank() >= 2,
-            "Tiled interleaved slice_write requires rank >= 2, got {}",
+            output_padded_shape.rank() >= 2 && output_padded_shape.rank() <= ttnn::MAX_NUM_DIMENSIONS,
+            "Tiled interleaved slice_write requires rank in [2, {}], got {}",
+            ttnn::MAX_NUM_DIMENSIONS,
             output_padded_shape.rank());
         TT_FATAL(
             args.slice_start[-2] % tile_h == 0 && args.slice_start[-1] % tile_w == 0,
-            "Tiled interleaved slice_write requires tile-aligned start on last two dims, got ({}, {}) for tile ({}, {})",
+            "Tiled interleaved slice_write requires tile-aligned start on last two dims, got ({}, {}) for tile "
+            "({}, {})",
             args.slice_start[-2],
             args.slice_start[-1],
             tile_h,
             tile_w);
         TT_FATAL(
             args.slice_end[-2] % tile_h == 0 && args.slice_end[-1] % tile_w == 0,
-            "Tiled interleaved slice_write requires tile-aligned padded end on last two dims, got ({}, {}) for tile ({}, {})",
+            "Tiled interleaved slice_write requires tile-aligned padded end on last two dims, got ({}, {}) for tile "
+            "({}, {})",
             args.slice_end[-2],
             args.slice_end[-1],
             tile_h,
