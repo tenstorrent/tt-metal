@@ -4550,7 +4550,8 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     const double A_b = double(nobw * Mt * Kt) * b.atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     const bool din = io.din, dout = io.dout;
-    b.busy_lo = double(nob) * double(cores) * g * clk::in0_k(b.atb / 1024.0) +
+    const double gk = g * clk::in0_k(b.atb / 1024.0);  // CAL2 (own statement: the sum below keeps its form)
+    b.busy_lo = double(nob) * double(cores) * gk +
                 clk::k_dram_b() * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
                 clk::k_noc_b() * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                     (dout ? 0.0 : O_b) + (kw.l1b ? W_b : 0.0));

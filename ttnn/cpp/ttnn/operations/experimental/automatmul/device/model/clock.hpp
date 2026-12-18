@@ -167,14 +167,15 @@ double in0_k(double act_bpd);
 // whose contour points 22 cores apart read the local slope. DESIGN §2.69.
 inline constexpr double K_DRAM_B = 0.0178;
 inline constexpr double K_NOC_B = 0.0147;
-// the form before CAL2 (MEAS_cp s3: AICLK -1.2 % per 100 GB/s of paced DRAM reads on the bf8 LoFi contour), for the
-// debug hook CAL2=0 only
+// the form before CAL2 (MEAS_cp s3: AICLK -1.2 % per 100 GB/s of paced DRAM reads on the bf8 LoFi contour): the default
+// while the hook CAL2 is off
 inline constexpr double K_DRAM_B_CPS3 = 0.022, K_NOC_B_CPS3 = 0.011;
-// debug hook CAL2 (_debug.py; A / B only): "0" prices the TDP activity as before CAL2 (in0_k = 1, the CP s3 per-byte
-// constants); default on
+// debug hook CAL2 (_debug.py): "1" prices the TDP activity with the role terms (in0_k, K_DRAM_B, K_NOC_B); default off
+// (held: two of its five device-checked pick moves measured slower on QB2, DESIGN §2.69 "Device"): in0_k = 1 and the
+// CP s3 per-byte constants
 bool cal2_roles();
-double k_dram_b();  // K_DRAM_B (CAL2=0: K_DRAM_B_CPS3)
-double k_noc_b();   // K_NOC_B (CAL2=0: K_NOC_B_CPS3)
+double k_dram_b();  // CAL2=1: K_DRAM_B, else K_DRAM_B_CPS3
+double k_noc_b();   // CAL2=1: K_NOC_B, else K_NOC_B_CPS3
 // PSF: the duties at which u * duty_k(c / u) (busy cycles at u core cycles) can change slope: the table's points and
 // where a segment crosses the 0.5 floor (a lower bound of busy over u >= u0 is its least at u0 and these knots)
 std::vector<double> duty_k_knots(const std::string& dtype, const std::string& fid, bool il = false);

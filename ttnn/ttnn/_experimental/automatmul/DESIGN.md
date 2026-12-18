@@ -13318,7 +13318,7 @@ censored f, or bandwidth-starved (u < 0.97, or f above the stock point: the read
   well-conditioned read. Same silicon, firmware and TDP measurement, and CLK's ratios are die-independent (§2.10): one
   constant. The activation ratios agree across platforms within their spread (they sit mid-contour on both).
 
-**Landed (clock.hpp / clock.cpp; cost1d / cost2d / cost_bands / cost_rows; ccl_model through cost2d).**
+**The terms (clock.hpp / clock.cpp; cost1d / cost2d / cost_bands / cost_rows; ccl_model through cost2d; behind CAL2=1).**
 - `clk::in0_k(act bytes per datum)`: compute busy cycles x in0_k of the call's activation format: fp32 1.055, bf16 1,
   bf8 0.924, bf4 0.80 (the means over both platforms' points, 9 / 4 / 4). On kernel_busy (2D; its bound busy_lo the same), busy_1d (1D), BANDS'
   det.busy_cyc and the bound's activity, ROWS' busy. Mechanism: the multiplier array's switching power follows the
@@ -13329,7 +13329,9 @@ censored f, or bandwidth-starved (u < 0.97, or f above the stock point: the read
   own feed RISC inside the K loop, the plans' pattern. The NoC term is the far read (~11 hops), the path of a row /
   column multicast, which carries most NoC-only bytes; L1 shard reads and output writes nearer than that are
   over-counted (safe side; the hop-resolved form is open, below).
-- Debug hook `CAL2=0` (A / B only): the form before (in0_k 1, 0.022 / 0.011). Device A / B arms use it on one tree.
+- Debug hook `CAL2=1` turns the terms on; **default off (held)**: two of the five device-checked moves measured slower
+  (below). Off, every price is the head's (4 BANDS prices differ in the last bit), so the hook is the A / B and the joint
+  landing's switch.
 
 **Not landed.**
 - **L1-sharded I/O (CAL-1's "15 % less than counted")**: no probe term explains it. With the landed terms, the bs / ws
@@ -13382,7 +13384,32 @@ censored f, or bandwidth-starved (u < 0.97, or f above the stock point: the read
 - Case 5 (R2D5, added 2026-12-18): QB2 dt_dn_bf16_bf8_m1024 3/7 ibw 16 vs 8: the cycle order is right (112.9 vs
   114.3 us) but the clock gap is not priced (0.928 vs 0.923 GHz; device 0.931 vs 0.876): not a CAL2 term, §4 CAL2-5.
 
-**Device.** DEVICE_PENDING
+**Device (template v2, reset first and last; tree 27ca4754f77 / 91339909a08 = this code with CAL2 on by default then;
+arms on one tree: old = `AMM_DEBUG=CAL2=0`, new = default, or forced configs; cmp4r sustained, ABBA).**
+- Galaxy 291889 (bh-glx-110-a09u20, chip 0): test_use_calibrate_roles + test_use_calibrate 2 passed (every role incl.
+  blk:4 / blk:16). q27_o_p512 prep 12 x 8 -> 10 x 8: 52.47 -> 50.88 us (0.970; 0.80 -> 0.933 GHz), tt 62.81.
+  bs_cm_m256 / bs_rm_m256 prep: on the device both arms run the same native 2D (the harness's GATHER move does not
+  occur with cmp4r's shard configs): 0.9998 / 0.9999, tt 67.95 / 38.75.
+- QB2 291890 (qb2-120-p03t06, dies 0 / 1): tests 2 passed (at 32 cores the QB2 runs at F_MAX: the roles read 1.347
+  there). dt_dn_fp32_bf16_m1024 11 x 10 -> 11 x 8 (forced arms): d0 0.973 / 0.973 (in place / prep), d1 0.998 / 1.003;
+  tt 137.2. **dt_dn_bf8_bf8_m1024 11 x 8 4/6 1x3 pad -> 11 x 10 tr 3/7 1x4: d0 1.035 / 1.018, d1 1.039 / 1.024 (slower)**:
+  the device runs the 88-core arm at 1.078 GHz, priced 1.045 (head 1.013); the 110-core arm 0.961, priced 0.969: the
+  88-core plan draws ~7 % less than counted (busy / T 86.2 against the contour's 80.5) while the 110-core one is within
+  1.4 %; the 1x3-pad subblock's padded MACs (zero weight operands) are a candidate (the in0_k mechanism on the weight
+  side; not measured, §4 CAL2-6). tt 115.2. **q27_qkvg_p2k prep one chunk -> two chunks: d0 1.000, d1 1.049** (d1 runs
+  the two-chunk plan at 0.935 GHz vs 0.979). tt 308.
+- By term (offline subsets): the DRAM / NoC constants alone move q27_o_p512 (pass), bs_*_m256 (no device move) and
+  q27_qkvg_p2k (d1 fails); in0_k alone moves dt_dn_bf8_bf8 (fails) and dt_dn_fp32 (d0 passes, d1 within noise).
+- blk:<ibw> (CAL2-5; same 2048 pairs per pass, ibw 2 / 4 / 8 / 16): every K block boundary adds ~530 cycles in the probe.
+  Galaxy (32 cores, bf8 HiFi2): they draw 0.97 of an FPU cycle each (power per cycle flat across nb, where duty_k would
+  move -3 / +2 %). QB2 (55 / 88 cores): 0.3-0.85 (scattered single points). Neither gives ibw 8 the extra draw R2D5's
+  pair shows (ibw 8 would draw the same or less per cycle): the pair's ~6 % is not per-block power. A variant counting
+  block cycles at the pair-only duty moves the pair's priced gap 0.5 % -> 0.9 % only. Not landed.
+- Activation format through the C++ role (QB2 291890, 88 cores, every weight precision): bf4 0.80-0.84, bf8
+  0.91-0.93, fp32 1.05-1.10 (bf16 HiFi4 at the ends): the landed in0_k within the spread.
+- **Decision:** CAL2's terms land behind `CAL2=1` (default off) with the probe API (role=, blk:<ibw>) and DESIGN; the
+  joint landing (R2D5 il_starve, FIT4 BLKMAX, OWL1) re-checks them, together with CAL2-6 (padded subblocks) for the
+  dt_dn_bf8 loss. Coordinator's call whether to accept the two QB2 losses for the residual gain instead.
 
 ## 3. Rejected or removed: do not retry
 
@@ -15265,8 +15292,8 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   16-core knee: the low-activity end of the contour and the light call's busy count); bs_cm_m256 prep ibw 8 vs 16
   (R2D2 290919 / 290920: solved 0.887 / 0.964 GHz vs measured 0.932 / 0.980, the solved clocks flip a correct cycle
   order).
-  **Landed in part (CAL2, §2.69):** the activation format (in0_k) and the DRAM / NoC per-byte terms from the role
-  probes; the L1-sharded gap, hop-resolved NoC, SFPU and case 1 stay open (CAL2-1..4).
+  **CAL2 (§2.69):** the activation format (in0_k) and the DRAM / NoC per-byte terms from the role probes, held
+  behind CAL2=1 (two QB2 moves measured slower); the L1-sharded gap, hop-resolved NoC, SFPU and case 1 stay open (CAL2-1..4).
 - **CAL2-1 (2026-12-18, §2.69): L1-sharded inputs read 7-10 % below the measured clock after CAL2.** Not a traffic
   term (zeroing them would need a negative NoC cost): the compute busy count of bs / ws plans is above what they draw
   (Galaxy 0.85-0.92 x, QB2 lower near F_MAX). Candidates: the FPU duty while shard reads / output links stall
@@ -15279,6 +15306,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   291533); the activation epilogue's cycles count zero in the busy count today. Small (a few % of a plan's cycles).
 - **CAL2-4: case 1 on the default Galaxy record** (q27_o_p512 prep 10 x 8 ra vs 12 x 8): wrong order on a08u02's
   contour, right on a09u20's; the die and the 10 x 8 cycle price, no measured role term.
+- **CAL2-6: padded subblocks' power (QB2 dt_dn_bf8_bf8_m1024 4/6 1x3 pad, 291890).** The 88-core 1x3-pad arm runs
+  at 1.078 GHz, priced 1.045 with CAL2 (busy / T 86.2 vs 80.5 at its clock) while the 1x4 110-core arm prices within
+  1.4 %. The pad column's MACs multiply zero weights: a role probe with a zero-padded weight column (the in0_k
+  mechanism on the in1 side) would price it.
 - **CAL2-5: per-K-block activity (R2D5's QB2 pair, dt_dn_bf16_bf8_m1024 3/7 1x4 amm ibw 16 vs 8, exabox 291749).**
   Device 0.931-0.940 vs 0.874-0.876 GHz; priced 0.928 vs 0.923 before and after CAL2 (same activation format and
   bytes). Model busy / measured period: ibw 16 97.5 vs the contour's 97.0 at its clock; ibw 8 96.9 vs 102.7: twice the

@@ -69,8 +69,8 @@ ones this package applies (the ops' arguments):
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
                       x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
-  CAL2=0              C++: the TDP activity before CAL2 (DESIGN.md 2.69): every activation format at the bf16
-                      contour kernel's power and the CP s3 per-byte constants (A / B only)
+  CAL2=1              C++: the TDP activity with CAL2's role terms (DESIGN.md 2.69): compute busy x in0_k of the
+                      activation's format, the role probes' DRAM / NoC per-byte constants; default off (held, A / B)
   1D_SDOY=0           C++: a sub-device view's 1D response routes and near hops on die row y + 2 instead of
                       y + 2 + oy (the view's origin row; DESIGN.md 2.68 HANG1-1; A / B only)
   2D_CBLK=1|old       C++: FASTBLK's per-block cost and the remainder switch: 1 = FIT2c's stamped 95 / 97 / 79 / 80 and 0;

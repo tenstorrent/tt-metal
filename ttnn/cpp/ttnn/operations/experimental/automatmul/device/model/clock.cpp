@@ -507,7 +507,7 @@ bool cal2_roles() {
     thread_local bool on = true;
     if (const uint64_t g = debug::generation(); g != gen) {
         gen = g;
-        on = debug::get_or("CAL2", "1") != "0";
+        on = debug::get_or("CAL2", "0") == "1";
     }
     return on;
 }

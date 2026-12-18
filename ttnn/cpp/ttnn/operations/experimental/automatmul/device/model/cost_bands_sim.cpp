@@ -2589,7 +2589,8 @@ double lower_bound(const WeightLayout& w, const CostEpi& epi, const Plan& pl) {
     for (const auto& g : pl.agroups) {
         noc_b += double(int64_t(g.rects.size()) * NB * m_r * kb * pl.act_tb);
     }
-    const double act = busy * in0_k_of(epi) + clk::k_dram_b() * dram_b + clk::k_noc_b() * noc_b;
+    const double busy_k = busy * in0_k_of(epi);  // (its own statement: no contraction with the sum below)
+    const double act = busy_k + clk::k_dram_b() * dram_b + clk::k_noc_b() * noc_b;
     const bool d16 = !hw::dst_fp32(w.dst_fp32, epi.fp32_out());  // ISR-7: a bf16 Dst's own contour
     const std::string wdt = dtype_name(w), fid = fid_name(w.fidelity);
     // PSF step 4 (DESIGN.md 2.36): the clock's fixed point in closed form (the bound is a max of a + b / f terms)
