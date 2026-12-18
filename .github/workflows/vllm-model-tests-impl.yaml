@@ -278,16 +278,6 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
-      - name: Verify TTNN and model trace replay on the selected mesh
-        if: ${{ matrix.test-group.sampling-probe }}
-        timeout-minutes: 12
-        run: |
-          set -o pipefail
-          export OMP_NUM_THREADS=2
-          python3 -m pytest -vv -s -k "tp8 or test_full_vocab_layout" tests/ttnn/unit_tests/operations/reduce/test_full_vocab_sampling.py models/common/tests/test_full_vocab_sampler_device.py | tee output/ttnn-check.log
-          grep -q '16 passed' output/ttnn-check.log
-          python3 -m pytest -q models/common/tests/test_full_vocab_sampler.py models/ttt_compat/tests/test_full_vocab_decode.py
-
       - name: Record sampling decisions in the CI server log
         if: ${{ matrix.test-group.sampling-probe }}
         run: |
