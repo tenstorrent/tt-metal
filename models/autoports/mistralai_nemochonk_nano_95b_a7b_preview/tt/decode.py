@@ -27,6 +27,9 @@ from .fused.resident import Landings
 from .fused.streamer import dram_bank_cores
 
 
+L1_RESERVE = 320 * 1024  # L1 contract: decode residents in the top 320 KB of each core (doc/DESIGN.md)
+
+
 def _rects(grid, n):
     shapes = sorted(((w, n // w) for w in range(1, n + 1) if n % w == 0 and w <= grid.x and n // w <= grid.y),
                     key=lambda s: (abs(s[0] - s[1]), -s[0]))
@@ -205,6 +208,7 @@ class DecodeStep:
                 sa, sb = getattr(a, "streamers", None), getattr(b, "streamers", None)
                 if sa is not None and sb is not None and sa.ring_tensor is not None and sb.ring_tensor is not None:
                     sa.prefetch_into(sb, self.prefetch)
+        self._check_l1(progs)
         self.steps = []
         for q in progs:
             if isinstance(q, (MqaMixer, MqaMixerFused)):
@@ -213,6 +217,58 @@ class DecodeStep:
                 fp = q.prog if hasattr(q, "prog") else q
                 d = fp.descriptor()
                 self.steps.append(lambda fp=fp, d=d: fp.run(descriptor=d))
+
+    def _check_l1(self, progs):
+        """L1 contract (doc/DESIGN.md): every decode resident (hub state, landings, shared staging, prefetch rings,
+        per-program L1 tensors, global semaphores) lies in the top L1_RESERVE bytes of each core; prefill programs'
+        static CBs end below that."""
+        from .fused import ccl as fccl
+        from .fused import gdp_block as fgdp
+
+        from ttnn._ttnn import reports
+
+        info = reports.get_device_info(self.mesh)
+        top = int(info.address_at_first_l1_bank) + int(info.l1_bank_size)
+        seen, lows = set(), []
+
+        def visit(o, depth):
+            if id(o) in seen or depth > 3:
+                return
+            seen.add(id(o))
+            if isinstance(o, ttnn.Tensor):
+                try:
+                    if o.is_allocated() and o.memory_config().buffer_type == ttnn.BufferType.L1:
+                        lows.append(int(o.buffer_address()))
+                except RuntimeError:
+                    pass
+                return
+            if type(o).__name__ == "GlobalSemaphore":
+                lows.append(int(ttnn.get_global_semaphore_address(o)))
+                return
+            if isinstance(o, dict):
+                for v in o.values():
+                    visit(v, depth + 1)
+            elif isinstance(o, (list, tuple)):
+                for v in o:
+                    visit(v, depth + 1)
+            elif hasattr(o, "__dict__") and not isinstance(o, type) and type(o).__module__.startswith(
+                    ("models.", "__main__")):
+                for v in vars(o).values():
+                    visit(v, depth + 1)
+
+        for o in [self.state, self.land, self._keep, fccl._STAGING, fgdp._GATHER, progs]:
+            visit(o, 0)
+        low = min(lows)
+        self.l1_reserved = top - low
+        allb = [int(b.address) for b in reports.get_buffers(self.mesh) if "L1" in str(b.buffer_type)
+                and "SMALL" not in str(b.buffer_type)]
+        if allb:
+            print(f"[decode] all L1 buffers in the process: lowest {min(allb)} ({(top - min(allb)) / 1024:.1f} KB "
+                  f"below the top)", flush=True)
+        print(f"[decode] L1 residents: lowest {low} (top {top}): {self.l1_reserved / 1024:.1f} KB of "
+              f"{L1_RESERVE // 1024} KB", flush=True)
+        assert low >= top - L1_RESERVE, (
+            f"decode L1 residents take {self.l1_reserved} B below the L1 top, over the {L1_RESERVE} B contract")
 
     def _mqa_io(self, pos, page_table):
         """The MQA stage's persistent io tensors (shared by the 8 MQA blocks): pos as [1, 32] (the slot role pads

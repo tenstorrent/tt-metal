@@ -80,6 +80,7 @@ def main():
     ap.add_argument("--block", type=int, default=0)
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--per-bank", type=int, default=4)
+    ap.add_argument("--ring-blocks", type=int, default=0)
     a = ap.parse_args()
     B, upc = a.batch, a.upc
     block = ckpt.blocks()[a.block]
@@ -113,6 +114,8 @@ def main():
         kw = dict(gamma=conn["gamma"], read_logits=conn["read"].tolist(), write_logits=conn["write"].tolist(),
                   retention_logits=conn["ret"].tolist(), placement=placement, ccl_core=ccl, relay_core=relay,
                   users_per_core=upc)
+        if a.ring_blocks:
+            kw["ring_blocks"] = a.ring_blocks
         m0 = GdpMixer(mesh, state, land, res, consts, stab, w, parity=0, **kw)
         m1 = GdpMixer(mesh, state, land, res, consts, stab, w, parity=1, weight_tensor=m0.weights, **kw)
         wb = m0.floor_bytes
