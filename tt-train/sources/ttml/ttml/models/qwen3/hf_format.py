@@ -90,17 +90,23 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
             hf_config[key] = value
     if hf_config.get("attention_bias", False) != config.attention_bias:
         hf_config["attention_bias"] = config.attention_bias
-    if isinstance(hf_config.get("layer_types"), list) and len(hf_config["layer_types"]) != config.num_hidden_layers:
+    if "hidden_act" in hf_config and hf_config["hidden_act"] != "silu":
+        hf_config["hidden_act"] = "silu"
+    if hf_config.get("use_sliding_window"):
+        hf_config["use_sliding_window"] = False
+    if isinstance(hf_config.get("layer_types"), list) and (
+        len(hf_config["layer_types"]) != config.num_hidden_layers or "sliding_attention" in hf_config["layer_types"]
+    ):
         del hf_config["layer_types"]
     if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
         hf_config["rms_norm_eps"] = config.rms_norm_eps
-    # Qwen3's default rope_theta differs between transformers v4 (1_000_000.0) and v5 (10_000.0), so write it
-    # explicitly whenever the legacy schema (absent rope_parameters or dict rope_scaling) is used.
+    sync_rope_config(config, hf_config)
+    # transformers' Qwen3Config defaults rope_theta to 10_000.0 (both v4 and v5), whereas TTML's Qwen3Config defaults
+    # to 1_000_000.0 (matching released checkpoints); write rope_theta explicitly under the legacy schema.
     if (
         not isinstance(hf_config.get("rope_parameters"), dict) or isinstance(hf_config.get("rope_scaling"), dict)
     ) and hf_config.get("rope_theta") != config.rope_theta:
         hf_config["rope_theta"] = config.rope_theta
-    sync_rope_config(config, hf_config)
 
 
 def _build_hf_spec(

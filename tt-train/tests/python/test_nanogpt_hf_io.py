@@ -24,9 +24,18 @@ import ttml.distributed_checkpointing as dcp
 import ttnn
 from bf16_ulp import assert_within_bf16_ulp
 from hf_io_test_helpers import (
+    GPT2_EMBD as EMBD,
+    GPT2_HEADS as HEADS,
+    GPT2_LAYERS as LAYERS,
+    GPT2_LOGITS_MAX_ULP as LOGITS_MAX_ULP,
+    GPT2_LOGITS_P99_ULP as LOGITS_P99_ULP,
+    GPT2_POSITIONS as POSITIONS,
+    GPT2_VOCAB as VOCAB,
     assert_hf_reloaded_matches,
     assert_hf_spec_root_contract,
+    hf_gpt2,
     ttml_causal_logits,
+    ttml_nanogpt_config as nanogpt_config,
 )
 from llama_safetensors_helpers import assert_same_tensors, read_safetensors_dir
 from ttml.formats import WeightRule, hf
@@ -44,60 +53,6 @@ from ttml.models.nanogpt.hf_format import _build_rules
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
-
-EMBD = 64
-HEADS = 2
-LAYERS = 2
-VOCAB = 120  # not a multiple of 32: an untied embedding is padded to 128 rows
-POSITIONS = 64
-
-# BF16 logit parity bounds against transformers float32 reference (a wrong Conv1D transpose exceeds hundreds of ULP).
-LOGITS_MAX_ULP = 32.0
-LOGITS_P99_ULP = 8.0
-
-
-def hf_gpt2(directory, tied: bool = True) -> tuple[np.ndarray, np.ndarray]:
-    """Save a small random ``GPT2LMHeadModel`` into *directory* in bf16; return a prompt and HF's float32 logits."""
-    config = transformers.GPT2Config(
-        n_embd=EMBD,
-        n_head=HEADS,
-        n_layer=LAYERS,
-        vocab_size=VOCAB,
-        n_positions=POSITIONS,
-        tie_word_embeddings=tied,
-        resid_pdrop=0.0,
-        embd_pdrop=0.0,
-        attn_pdrop=0.0,
-    )
-    torch.manual_seed(0)
-    model = transformers.GPT2LMHeadModel(config).eval()
-    with torch.no_grad():
-        for param in model.parameters():
-            param.copy_(torch.randn_like(param) * 0.1)
-    model.to(torch.bfloat16).save_pretrained(directory)
-    model.float()
-    ids = np.random.default_rng(7).integers(0, VOCAB, (1, POSITIONS))
-    with torch.no_grad():
-        return ids, model(torch.from_numpy(ids)).logits[0].numpy()
-
-
-def nanogpt_config(
-    tied: bool = True,
-    block_size: int = POSITIONS,
-    bias: bool = True,
-    positional_embedding_type: str = "trainable",
-) -> NanoGPTConfig:
-    return NanoGPTConfig(
-        vocab_size=VOCAB,
-        block_size=block_size,
-        n_embd=EMBD,
-        n_layer=LAYERS,
-        n_head=HEADS,
-        dropout=0.0,
-        bias=bias,
-        positional_embedding_type=positional_embedding_type,
-        weight_tying=WeightTyingType.Enabled if tied else WeightTyingType.Disabled,
-    )
 
 
 def saved_weights(tensors: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -218,7 +173,7 @@ def test_patch_hf_config_branches(tmp_path, expect_error):
         "tie_word_embeddings": False,
         "n_positions": 128,
         "n_ctx": 128,
-        "vocab_size": 100,
+        "vocab_size": VOCAB + 16,
         "n_embd": 128,
         "n_layer": 4,
         "n_head": 4,
@@ -234,6 +189,10 @@ def test_patch_hf_config_branches(tmp_path, expect_error):
     assert hf_config["n_head"] == HEADS
     assert hf_config["n_inner"] == 4 * EMBD
 
+    # Bumping vocab_size above source config.json is refused so zero-padded LM-head rows are not exported as real tokens.
+    with expect_error(ValueError, "zero-padded LM-head rows"):
+        patch_hf_config(nanogpt_config(tied=True), {"vocab_size": VOCAB - 8})
+
     # Stale n_ctx is updated even when n_positions already matches block_size;
     # omitted n_positions matching HF's 1024 default is not injected.
     stale_ctx = {"n_positions": 32, "n_ctx": 128}
@@ -243,8 +202,7 @@ def test_patch_hf_config_branches(tmp_path, expect_error):
     patch_hf_config(nanogpt_config(block_size=1024), default_pos)
     assert "n_positions" not in default_pos
 
-    # Fixed positional embeddings are refused on export (both patch_hf_config and hf.write) because HF GPT-2 has no
-    # fixed sinusoidal mode, while loading remains supported.
+    # Fixed positional embeddings and bias=False are refused on export (both patch_hf_config and hf.write).
     fixed_cfg = nanogpt_config(block_size=32, positional_embedding_type="fixed")
     with expect_error(ValueError, "no fixed sinusoidal positional embedding mode"):
         patch_hf_config(fixed_cfg, {"n_positions": 512, "n_ctx": 512})
@@ -252,6 +210,14 @@ def test_patch_hf_config_branches(tmp_path, expect_error):
     with expect_error(ValueError, "no fixed sinusoidal positional embedding mode"):
         hf.write([], NanoGPT.hf_spec(fixed_cfg), fixed_out, dtype=np.float32)
     assert not fixed_out.exists()
+
+    no_bias_cfg = nanogpt_config(bias=False)
+    with expect_error(ValueError, "requires LayerNorm biases"):
+        patch_hf_config(no_bias_cfg, {})
+    no_bias_out = tmp_path / "no_bias_write"
+    with expect_error(ValueError, "requires LayerNorm biases"):
+        hf.write([], NanoGPT.hf_spec(no_bias_cfg), no_bias_out, dtype=np.float32)
+    assert not no_bias_out.exists()
     assert NanoGPT.hf_spec(nanogpt_config()).ignored_key_suffixes == (".attn.bias", ".attn.masked_bias")
 
 
@@ -331,22 +297,33 @@ def test_logits_match_transformers(tmp_path, tied):
 
 
 @pytest.mark.requires_device
-def test_bias_false_model_loads_and_exports(tmp_path):
+def test_bias_false_model_refuses_ln_biases_on_load_and_refuses_export(tmp_path, expect_error):
+    """Loading a GPT-2 checkpoint with LN biases into bias=False is refused; bias-free checkpoints load, and
+    exporting bias=False to HF GPT-2 is refused."""
     source = tmp_path / "source"
     hf_gpt2(source)
     model = NanoGPT(nanogpt_config(bias=False))
-    result = load_gpt2_from_safetensors(model, source, model.config)
-    assert result.left_at_init == (), result
-    out = hf.export(model, tmp_path / "export", hf_source_dir=source)
-    exported = read_safetensors_dir(out)
-    assert "transformer.ln_f.bias" not in exported
-    assert "transformer.h.0.attn.c_attn.bias" in exported
-    expected = {
+    before = {k: p.to_numpy(ttnn.DataType.FLOAT32) for k, p in model.parameters().items()}
+    with expect_error(RuntimeError, "LayerNorm bias tensor"):
+        load_gpt2_from_safetensors(model, source, model.config)
+    for k, arr in before.items():
+        assert np.array_equal(model.parameters()[k].to_numpy(ttnn.DataType.FLOAT32), arr), k
+
+    # A checkpoint without LN biases loads cleanly into bias=False, while HF export is refused.
+    no_ln_bias_dir = tmp_path / "no_ln_bias"
+    no_ln_bias_dir.mkdir()
+    stripped = {
         k: v
         for k, v in saved_weights(read_safetensors_dir(source)).items()
         if not k.endswith((".ln_f.bias", ".ln_1.bias", ".ln_2.bias"))
     }
-    assert_same_tensors(exported, expected)
+    safetensors_numpy.save_file(stripped, str(no_ln_bias_dir / "model.safetensors"))
+    result = load_gpt2_from_safetensors(model, no_ln_bias_dir, model.config)
+    assert result.left_at_init == () and result.unused == ()
+    for out, src_arg in ((tmp_path / "export_with_src", source), (tmp_path / "export_no_src", None)):
+        with expect_error(ValueError, "requires LayerNorm biases"):
+            hf.export(model, out, hf_source_dir=src_arg)
+        assert not out.exists()
 
 
 @pytest.mark.requires_device
@@ -382,8 +359,9 @@ def test_a_shorter_block_size_keeps_the_first_positions_and_updates_config(tmp_p
 
 @pytest.mark.requires_device
 @pytest.mark.parametrize("tied", [True, False], ids=["tied", "untied"])
-def test_padded_vocab_export_updates_config_and_reloads(tmp_path, tied):
-    """Loading a smaller-vocab GPT-2 checkpoint (like 50257 -> 50304) and exporting updates vocab_size in config.json."""
+def test_padded_vocab_loads_with_zero_rows_and_refuses_bumping_source_vocab_on_export(tmp_path, expect_error, tied):
+    """Loading a smaller-vocab GPT-2 checkpoint (like 50257 -> 50304) zero-pads trailing rows, while exporting over
+    the smaller source config.json is refused so padded zero LM-head rows are not exported as real tokens."""
     source = tmp_path / "source"
     hf_gpt2(source, tied=True)
     padded_cfg = NanoGPTConfig(
@@ -398,19 +376,19 @@ def test_padded_vocab_export_updates_config_and_reloads(tmp_path, tied):
     model = NanoGPT(padded_cfg)
     result = model.load_from_safetensors(source)
     assert isinstance(result, LoadResult) and result.left_at_init == ()
-    out = hf.export(model, tmp_path / "export", hf_source_dir=source)
-    assert json.loads((out / "config.json").read_text())["vocab_size"] == VOCAB + 8
-    reloaded = transformers.GPT2LMHeadModel.from_pretrained(out, dtype=torch.bfloat16)
-    original = transformers.GPT2LMHeadModel.from_pretrained(source, dtype=torch.bfloat16)
-    wte = reloaded.transformer.wte.weight
-    assert tuple(wte.shape) == (VOCAB + 8, EMBD)
-    assert torch.equal(wte[:VOCAB], original.transformer.wte.weight)
-    assert not wte[VOCAB:].any(), "vocab padding rows must be zeros"
+    src_wte = read_safetensors_dir(source)["transformer.wte.weight"].astype(np.float32)
+    fc_w = model.parameters()["NanoGPT/fc/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(VOCAB + 8, EMBD)
+    assert np.array_equal(fc_w[:VOCAB], src_wte)
+    assert not fc_w[VOCAB:].any(), "head padding rows must be zeros"
     if not tied:
-        head = reloaded.lm_head.weight
-        assert tuple(head.shape) == (VOCAB + 8, EMBD)
-        assert torch.equal(head[:VOCAB], original.transformer.wte.weight)
-        assert not head[VOCAB:].any(), "head padding rows must be zeros"
+        emb_w = model.parameters()["NanoGPT/tok_emb/weight"].to_numpy(ttnn.DataType.FLOAT32).reshape(-1, EMBD)
+        assert np.array_equal(emb_w[:VOCAB], src_wte)
+        assert not emb_w[VOCAB:].any(), "embedding padding rows must be zeros"
+
+    export_dir = tmp_path / "export"
+    with expect_error(ValueError, "zero-padded LM-head rows"):
+        hf.export(model, export_dir, hf_source_dir=source)
+    assert not export_dir.exists()
 
 
 @pytest.mark.requires_device
@@ -465,8 +443,8 @@ def test_f16_multishard_checkpoint_loads(tmp_path):
 
 
 @pytest.mark.requires_device
-def test_logits_check_catches_untransposed_conv1d(tmp_path, expect_error):
-    """Negative control: leaving square c_proj weights untransposed fails the ULP bound."""
+def test_logits_check_catches_untransposed_conv1d_and_qk_swap(tmp_path, expect_error):
+    """Negative controls: untransposed c_proj weights and swapped Q/K thirds of c_attn both trip the ULP bound."""
     ids, expected = hf_gpt2(tmp_path, tied=True)
     model = NanoGPT(nanogpt_config(tied=True))
     spec = NanoGPT.hf_spec(model.config, model.parameters())
@@ -480,9 +458,28 @@ def test_logits_check_catches_untransposed_conv1d(tmp_path, expect_error):
     )
     hf.load(model, tmp_path, spec=HfSpec(rules=broken_rules))
     got = ttml_causal_logits(model, ids, POSITIONS, VOCAB)
-    with expect_error(AssertionError, "untransposed c_proj"):
+    with expect_error(AssertionError, "untransposed c_proj: ulp="):
         assert_within_bf16_ulp(
             got, expected, "untransposed c_proj", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0
+        )
+
+    # Swap Q and K columns in every c_attn.weight / c_attn.bias.
+    swapped = {k: v.copy() for k, v in saved_weights(read_safetensors_dir(tmp_path)).items()}
+    for i in range(LAYERS):
+        w_key = f"transformer.h.{i}.attn.c_attn.weight"
+        b_key = f"transformer.h.{i}.attn.c_attn.bias"
+        q_w, k_w, v_w = np.split(swapped[w_key], 3, axis=1)
+        swapped[w_key] = np.concatenate([k_w, q_w, v_w], axis=1)
+        q_b, k_b, v_b = np.split(swapped[b_key], 3, axis=0)
+        swapped[b_key] = np.concatenate([k_b, q_b, v_b], axis=0)
+    swapped_dir = tmp_path / "qk_swapped"
+    swapped_dir.mkdir()
+    safetensors_numpy.save_file(swapped, str(swapped_dir / "model.safetensors"))
+    load_gpt2_from_safetensors(model, swapped_dir, model.config)
+    got_swapped = ttml_causal_logits(model, ids, POSITIONS, VOCAB)
+    with expect_error(AssertionError, "swapped Q/K: ulp="):
+        assert_within_bf16_ulp(
+            got_swapped, expected, "swapped Q/K", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0
         )
 
 
@@ -531,14 +528,28 @@ def test_nanogpt_load_error_paths(tmp_path, expect_error):
     source = tmp_path / "source"
     hf_gpt2(source)
     model = NanoGPT(nanogpt_config())
+    before = {k: p.to_numpy(ttnn.DataType.FLOAT32) for k, p in model.parameters().items()}
 
-    # Untied checkpoint refused for a tied model.
+    # Missing HF tensor refused atomically.
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    partial_tensors = saved_weights(read_safetensors_dir(source))
+    del partial_tensors["transformer.h.0.mlp.c_proj.weight"]
+    safetensors_numpy.save_file(partial_tensors, str(incomplete / "model.safetensors"))
+    with expect_error(RuntimeError, "the checkpoint lacks tensors the model needs"):
+        load_gpt2_from_safetensors(model, incomplete, model.config)
+    for k, arr in before.items():
+        assert np.array_equal(model.parameters()[k].to_numpy(ttnn.DataType.FLOAT32), arr), k
+
+    # Untied checkpoint refused atomically for a tied model.
     untied_source = tmp_path / "untied"
     hf_gpt2(untied_source, tied=False)
     with expect_error(RuntimeError, "weight_tying=Disabled"):
         load_gpt2_from_safetensors(model, untied_source, model.config)
+    for k, arr in before.items():
+        assert np.array_equal(model.parameters()[k].to_numpy(ttnn.DataType.FLOAT32), arr), k
 
-    # Checkpoint vocab larger than config.vocab_size refused.
+    # Checkpoint vocab larger than config.vocab_size refused atomically.
     small_vocab_cfg = NanoGPTConfig(
         vocab_size=VOCAB - 8,
         block_size=POSITIONS,
@@ -548,11 +559,18 @@ def test_nanogpt_load_error_paths(tmp_path, expect_error):
         dropout=0.0,
         weight_tying=WeightTyingType.Enabled,
     )
+    small_model = NanoGPT(small_vocab_cfg)
+    small_before = {k: p.to_numpy(ttnn.DataType.FLOAT32) for k, p in small_model.parameters().items()}
     with expect_error(RuntimeError, "does not fit the model's vocab_size"):
-        load_gpt2_from_safetensors(NanoGPT(small_vocab_cfg), source, small_vocab_cfg)
+        load_gpt2_from_safetensors(small_model, source, small_vocab_cfg)
+    for k, arr in small_before.items():
+        assert np.array_equal(small_model.parameters()[k].to_numpy(ttnn.DataType.FLOAT32), arr), k
 
-    # Fewer positions than block_size refused.
+    # Fewer positions than block_size refused atomically.
+    long_cfg = nanogpt_config(block_size=POSITIONS * 2)
+    long_model = NanoGPT(long_cfg)
+    long_before = {k: p.to_numpy(ttnn.DataType.FLOAT32) for k, p in long_model.parameters().items()}
     with expect_error(RuntimeError, "fewer than the model's block_size"):
-        load_gpt2_from_safetensors(
-            NanoGPT(nanogpt_config(block_size=POSITIONS * 2)), source, nanogpt_config(block_size=POSITIONS * 2)
-        )
+        load_gpt2_from_safetensors(long_model, source, long_cfg)
+    for k, arr in long_before.items():
+        assert np.array_equal(long_model.parameters()[k].to_numpy(ttnn.DataType.FLOAT32), arr), k

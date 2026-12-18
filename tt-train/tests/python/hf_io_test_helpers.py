@@ -15,7 +15,13 @@ import ttnn
 from ttml.common.utils import build_causal_mask
 from ttml.models import WeightTyingType
 from ttml.models.deepseek import DeepSeekConfig
+from ttml.models.nanogpt import NanoGPTConfig
 from ttml.models.qwen3 import Qwen3Config
+
+# Shared BF16 logit parity bounds against transformers float32 reference (a broken RoPE/Conv1D/QK-norm/KV mapping
+# exceeds hundreds of ULP; DeepSeek uses 2x for MLA + sigmoid top-k MoE routing sensitivity).
+LOGITS_MAX_ULP = 32.0
+LOGITS_P99_ULP = 8.0
 
 # ---------------------------------------------------------------------------
 # Qwen3 test dimensions & fixtures
@@ -31,9 +37,8 @@ QWEN3_VOCAB = 120  # not a multiple of 32: the untied embedding is padded to 128
 QWEN3_SEQ = 32
 QWEN3_ROPE_THETA = 1_000_000.0
 
-# BF16 logit parity bounds against transformers float32 reference (a broken RoPE/QK-norm/KV mapping exceeds hundreds of ULP).
-QWEN3_LOGITS_MAX_ULP = 32.0
-QWEN3_LOGITS_P99_ULP = 8.0
+QWEN3_LOGITS_MAX_ULP = LOGITS_MAX_ULP
+QWEN3_LOGITS_P99_ULP = LOGITS_P99_ULP
 
 
 def hf_qwen3(directory, tied: bool, bias: bool = False):
@@ -86,6 +91,74 @@ def ttml_qwen3_config(tied: bool, bias: bool = False) -> Qwen3Config:
 
 
 # ---------------------------------------------------------------------------
+# NanoGPT / GPT-2 test dimensions & fixtures
+# ---------------------------------------------------------------------------
+
+GPT2_EMBD = 64
+GPT2_HEADS = 2
+GPT2_LAYERS = 2
+GPT2_VOCAB = 120  # not a multiple of 32: an untied embedding is padded to 128 rows
+GPT2_POSITIONS = 64
+
+GPT2_LOGITS_MAX_ULP = LOGITS_MAX_ULP
+GPT2_LOGITS_P99_ULP = LOGITS_P99_ULP
+
+
+def hf_gpt2(directory, tied: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """Save a small random ``GPT2LMHeadModel`` into *directory* in bf16; return a prompt and HF's float32 logits.
+
+    Uses Llama-style init (norm gains in [0.5, 1.5], weights scaled by ``GPT2_EMBD**-0.5``) so Q/K swaps and Conv1D
+    transpose errors both stand out sharply above the BF16 ULP bound.
+    """
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    config = transformers.GPT2Config(
+        n_embd=GPT2_EMBD,
+        n_head=GPT2_HEADS,
+        n_layer=GPT2_LAYERS,
+        vocab_size=GPT2_VOCAB,
+        n_positions=GPT2_POSITIONS,
+        tie_word_embeddings=tied,
+        resid_pdrop=0.0,
+        embd_pdrop=0.0,
+        attn_pdrop=0.0,
+    )
+    torch.manual_seed(0)
+    model = transformers.GPT2LMHeadModel(config).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith((".ln_1.weight", ".ln_2.weight", ".ln_f.weight")):
+                param.copy_(torch.rand_like(param) + 0.5)
+            else:
+                param.copy_(torch.randn_like(param) * GPT2_EMBD**-0.5)
+    model.to(torch.bfloat16).save_pretrained(directory)
+    model.float()
+    ids = np.random.default_rng(7).integers(0, GPT2_VOCAB, (1, GPT2_POSITIONS))
+    with torch.no_grad():
+        return ids, model(torch.from_numpy(ids)).logits[0].numpy()
+
+
+def ttml_nanogpt_config(
+    tied: bool = True,
+    block_size: int = GPT2_POSITIONS,
+    bias: bool = True,
+    positional_embedding_type: str = "trainable",
+) -> NanoGPTConfig:
+    return NanoGPTConfig(
+        vocab_size=GPT2_VOCAB,
+        block_size=block_size,
+        n_embd=GPT2_EMBD,
+        n_layer=GPT2_LAYERS,
+        n_head=GPT2_HEADS,
+        dropout=0.0,
+        bias=bias,
+        positional_embedding_type=positional_embedding_type,
+        weight_tying=WeightTyingType.Enabled if tied else WeightTyingType.Disabled,
+    )
+
+
+# ---------------------------------------------------------------------------
 # DeepSeek-V3 test dimensions & fixtures
 # ---------------------------------------------------------------------------
 
@@ -110,13 +183,17 @@ DEEPSEEK_ROPE_THETA = 10000.0
 DEEPSEEK_ROUTE_SCALE = 2.5
 
 # BF16 logit parity bounds against transformers float32 reference. Set to 2x the dense-model bound (32/8) for MLA +
-# sigmoid top-k MoE routing sensitivity; zeroing e_score_correction_bias or swapping experts exceeds 90 peak / 50 p99 ULP.
-DEEPSEEK_LOGITS_MAX_ULP = 64.0
-DEEPSEEK_LOGITS_P99_ULP = 16.0
+# sigmoid top-k MoE routing sensitivity; zeroing e_score_correction_bias or swapping experts exceeds the bound.
+DEEPSEEK_LOGITS_MAX_ULP = 2.0 * LOGITS_MAX_ULP
+DEEPSEEK_LOGITS_P99_ULP = 2.0 * LOGITS_P99_ULP
 
 
-def hf_deepseek(directory, *, q_lora_rank: int = 32):
-    """Save a small random ``DeepseekV3ForCausalLM`` into *directory* in bf16; return a prompt and HF's fp32 logits."""
+def hf_deepseek(directory, *, q_lora_rank: int = 32, expert_bias_f32: bool = False):
+    """Save a small random ``DeepseekV3ForCausalLM`` into *directory* in bf16; return a prompt and HF's fp32 logits.
+
+    When *expert_bias_f32* is True, keeps ``e_score_correction_bias`` as float32 on disk (matching HF's
+    ``_keep_in_fp32_modules_strict`` re-save behavior).
+    """
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
 
@@ -164,11 +241,43 @@ def hf_deepseek(directory, *, q_lora_rank: int = 32):
             if name.endswith("e_score_correction_bias"):
                 # Non-zero distinct biases large enough to flip top-k routing if omitted or misordered.
                 buf.copy_(torch.linspace(0.15, -0.15, buf.numel()))
-    model.to(torch.bfloat16).save_pretrained(directory)
+    model.to(torch.bfloat16)
+    if expert_bias_f32:
+        with torch.no_grad():
+            for name, buf in model.named_buffers():
+                if name.endswith("e_score_correction_bias"):
+                    # Keep in float32 with values that exercise F32 -> BF16 rounding on load.
+                    buf.data = torch.linspace(0.1501, -0.1499, buf.numel(), dtype=torch.float32)
+    model.save_pretrained(directory)
     model.float()
     ids = np.random.default_rng(7).integers(0, DEEPSEEK_VOCAB, (1, DEEPSEEK_SEQ))
-    with torch.no_grad():
-        return ids, model(torch.from_numpy(ids)).logits[0].numpy()
+
+    # Pin the >= 0.08 group-routing margin so any future transformers init change fails loudly here.
+    min_margins: list[float] = []
+
+    def _check_margin(gate_mod, inputs, _output):
+        x = inputs[0].reshape(-1, gate_mod.weight.shape[1]).float()
+        scores = torch.sigmoid(x @ gate_mod.weight.float().T) + gate_mod.e_score_correction_bias.float()
+        per_group = scores.view(-1, DEEPSEEK_EXPERT_GROUPS, DEEPSEEK_ROUTED_EXPERTS // DEEPSEEK_EXPERT_GROUPS)
+        group_scores = per_group.topk(min(2, per_group.shape[-1]), dim=-1).values.sum(dim=-1)
+        sorted_groups = group_scores.sort(dim=-1, descending=True).values
+        margin = float((sorted_groups[:, 0] - sorted_groups[:, 1]).min().item())
+        min_margins.append(margin)
+
+    handles = [
+        layer.mlp.gate.register_forward_hook(_check_margin) for layer in model.model.layers[DEEPSEEK_DENSE_LAYERS:]
+    ]
+    try:
+        with torch.no_grad():
+            logits = model(torch.from_numpy(ids)).logits[0].numpy()
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert min_margins and min(min_margins) >= 0.08, (
+        f"hf_deepseek MoE group-routing margin {min_margins} fell below 0.08; "
+        "adjust seed or gate scale so BF16 rounding cannot flip top-k group selection"
+    )
+    return ids, logits
 
 
 def ttml_deepseek_config(

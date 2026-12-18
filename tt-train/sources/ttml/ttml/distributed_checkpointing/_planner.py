@@ -23,7 +23,7 @@ key, after which a shard's reads cannot overlap and only their total volume is l
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import product
 from math import prod
@@ -40,7 +40,7 @@ from ._errors import (
     TopologyError,
 )
 from ._index import FORMAT, VERSION, ChunkRecord, Entry, Index, _gc_paused
-from ._layouts import Identity, Pad, Transform
+from ._layouts import Transform
 from ._safetensors import ITEMSIZE, build_header
 from ._topology import (
     Chunk,
@@ -359,52 +359,6 @@ class _Layout:
     fills: tuple[tuple[Box, tuple[int, ...]], ...]  # (dst, group)
 
 
-def _legacy_pad_transform(entry: Entry, info: TensorInfo) -> Pad | None:
-    """Compatibility transform for checkpoints saved before a model declared ``logical_extent``:
-    an ``Identity`` entry whose dim-*d* extent equals the tile-padded size ``round_up(logical, 32 * k)``
-    of the destination's ``Pad`` transform (covering both parameters and their optimizer state), where ``k`` is
-    ``entry.tp_split[d]`` for a TP-sharded tensor or a replicated axis size of ``entry.label`` for a replicated
-    tensor (such as DeepSeek's replicated ``tok_emb`` padded to ``32 * tp_size``)."""
-    if not isinstance(entry.transform, Identity) or not isinstance(info.transform, Pad):
-        return None
-    dim = info.transform.dim
-    dest_canonical = info.transform.canonical_shape(info.global_shape)
-    saved = tuple(entry.canonical_shape)
-    if len(saved) != len(dest_canonical) or len(entry.tp_split) != len(saved):
-        return None
-    if any(saved[i] != dest_canonical[i] for i in range(len(saved)) if i != dim):
-        return None
-    if saved[dim] <= info.transform.logical:
-        return None
-    tp_shards = entry.tp_split[dim]
-    if tp_shards <= 0:
-        return None
-    if tp_shards > 1:
-        candidate_tp: tuple[int, ...] = (tp_shards,)
-    elif len(entry.label.dist_shape) == 1:
-        if entry.label.placements[0].kind == "replicate":
-            rep = entry.label.dist_shape[0]
-            candidate_tp = tuple(k for k in range(1, rep + 1) if rep % k == 0)
-        else:
-            candidate_tp = (1,)
-    else:
-        candidate_tp = tuple(
-            sorted(
-                {
-                    1,
-                    *(
-                        n
-                        for p, n in zip(entry.label.placements, entry.label.dist_shape)
-                        if p.kind == "replicate" and n > 0
-                    ),
-                }
-            )
-        )
-    if not any(saved[dim] == ((info.transform.logical + 32 * k - 1) // (32 * k)) * (32 * k) for k in candidate_tp):
-        return None
-    return Pad(dim, info.transform.logical, saved[dim])
-
-
 def _plan_layout(
     entry: Entry, info: TensorInfo, boxes: Mapping[tuple[int, ...], Box], same_layout: bool, dest_global
 ) -> _Layout:
@@ -467,18 +421,13 @@ def plan_key(
         raise DtypeMismatchError(f"{info.key}: checkpoint holds {entry.dtype} but the live tensor is {info.dtype}")
     dest_global = info.global_shape
     dest_canonical = info.transform.canonical_shape(dest_global)
-    legacy_pad = _legacy_pad_transform(entry, info)
-    effective_entry = replace(entry, transform=legacy_pad) if legacy_pad is not None else entry
-    src_canonical = effective_entry.transform.canonical_shape(entry.global_shape)
-    if tuple(src_canonical) != tuple(dest_canonical):
+    if tuple(entry.canonical_shape) != tuple(dest_canonical):
         raise ShapeMismatchError(
             f"{info.key}: canonical shape {list(entry.canonical_shape)} in the checkpoint vs {list(dest_canonical)} in the "
             f"model (global {list(dest_global)} through {info.transform.to_json()}); a different model configuration, "
             f"or a missing layout declaration"
         )
-    same_layout = (
-        legacy_pad is None and entry.transform == info.transform and tuple(entry.global_shape) == tuple(dest_global)
-    )
+    same_layout = entry.transform == info.transform and tuple(entry.global_shape) == tuple(dest_global)
     groups = _checked_groups(info)
     if local_coords is not None:
         groups = {g: cs for g, cs in groups.items() if any(c.mesh_coord in local_coords for c in cs)}
@@ -491,16 +440,15 @@ def plan_key(
     layout_key = (
         tuple(c.box for c in entry.chunks),
         tuple(entry.global_shape),
-        effective_entry.transform,
+        entry.transform,
         info.transform,
-        same_layout,
         info.label,
         tuple(info.local_shape),
         tuple(boxes),
     )
     layout = layouts.get(layout_key) if layouts is not None else None
     if layout is None:
-        layout = _plan_layout(effective_entry, info, boxes, same_layout, dest_global)
+        layout = _plan_layout(entry, info, boxes, same_layout, dest_global)
         if layouts is not None:
             layouts[layout_key] = layout
     chunks = entry.chunks

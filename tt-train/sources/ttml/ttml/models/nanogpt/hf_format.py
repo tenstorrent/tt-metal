@@ -132,13 +132,29 @@ def _reject_fixed_pos_export() -> None:
     )
 
 
+def _reject_bias_false_export() -> None:
+    raise ValueError("HF GPT2LMHeadModel requires LayerNorm biases; cannot export NanoGPT with bias=False")
+
+
+def _check_export_compat(config: NanoGPTConfig) -> None:
+    if _validate_pos_type(config) == "fixed":
+        _reject_fixed_pos_export()
+    if not config.bias:
+        _reject_bias_false_export()
+
+
 def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied GPT-2 ``config.json`` consistent with the exported NanoGPT weights."""
     from ttml.formats.hf import sync_tie_word_embeddings
 
-    pos_type = _validate_pos_type(config)
-    if pos_type == "fixed":
-        _reject_fixed_pos_export()
+    _check_export_compat(config)
+    src_vocab = hf_config.get("vocab_size")
+    if isinstance(src_vocab, int) and not isinstance(src_vocab, bool) and src_vocab < config.vocab_size:
+        raise ValueError(
+            f"cannot export NanoGPT with vocab_size={config.vocab_size} over a source checkpoint of "
+            f"vocab_size={src_vocab}: zero-padded LM-head rows would be exported as real tokens with logit 0; "
+            f"build NanoGPT with vocab_size={src_vocab} instead"
+        )
     # GPT-2 defaults tie_word_embeddings=True when omitted.
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config, default=True)
     if hf_config.get("n_positions", 1024) != config.block_size:
@@ -185,6 +201,15 @@ def _prepare_load(
         raise RuntimeError(f"wte.weight: expected a positive vocab size, got shape {list(wte_shape)}")
     if vocab > config.vocab_size:
         raise RuntimeError(f"the checkpoint's vocab of {vocab} does not fit the model's vocab_size {config.vocab_size}")
+    if not config.bias:
+        shipped_ln_biases = sorted(
+            name for name in checkpoint.names if name.endswith((".ln_f.bias", ".ln_1.bias", ".ln_2.bias"))
+        )
+        if shipped_ln_biases:
+            raise RuntimeError(
+                f"NanoGPT has bias=False (no LayerNorm betas), but the checkpoint ships {len(shipped_ln_biases)} "
+                f"LayerNorm bias tensor(s) (e.g. {shipped_ln_biases[0]}); set bias=True to load it."
+            )
 
     resolved_rules = _build_rules_for_root(config, resolved_root, resolved_names, vocab_size=vocab)
     check_parameter_coverage(parameter_names, resolved_rules, model_name="NanoGPT")
@@ -225,6 +250,7 @@ def _build_hf_spec(
 
     wte_name = f"{_PREFIX}wte.weight"
     pos_type = _validate_pos_type(config)
+    check_export = partial(_check_export_compat, config) if (pos_type == "fixed" or not config.bias) else None
     return HfSpec(
         rules=_build_rules(config, parameter_names, root=root),
         patch_hf_config=partial(patch_hf_config, config),
@@ -233,7 +259,7 @@ def _build_hf_spec(
         aliases={"lm_head.weight": wte_name},
         tied_embeddings=(wte_name, "lm_head.weight"),
         prepare_load=partial(_prepare_load, config, root),
-        check_export=_reject_fixed_pos_export if pos_type == "fixed" else None,
+        check_export=check_export,
     )
 
 

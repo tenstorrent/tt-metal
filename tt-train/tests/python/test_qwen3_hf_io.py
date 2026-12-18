@@ -16,6 +16,7 @@ import importlib
 import sys
 from types import SimpleNamespace
 
+import ml_dtypes
 import numpy as np
 import pytest
 
@@ -89,17 +90,30 @@ def test_create_qwen3_config_from_hf_and_patch_hf_config(expect_error):
     assert hf_cfg["rope_parameters"]["rope_theta"] == ROPE_THETA
     assert transformers.Qwen3Config(**hf_cfg).num_hidden_layers == LAYERS
 
-    # Dual-key rope_parameters + default rope_scaling clears rope_scaling so transformers v5 keeps updated rope_theta.
+    # Dual-key rope_parameters + default rope_scaling clears rope_scaling and does not inject top-level rope_theta.
     dual_q3 = {
         "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
         "rope_scaling": {"rope_type": "default"},
     }
     patch_hf_config(dataclasses.replace(cfg, rope_theta=500000.0), dual_q3)
     assert dual_q3["rope_scaling"] is None
+    assert "rope_theta" not in dual_q3
     assert transformers.Qwen3Config(**dual_q3).rope_parameters["rope_theta"] == 500000.0
 
-    # Omitted attention_bias matching HF's False default is not injected; rope_theta is always written explicitly
-    # for legacy/dual-key configs because transformers v4 (1_000_000) and v5 (10_000) disagree on its default.
+    # Sliding-window attention and non-silu hidden_act are cleared/synced to match TTML Qwen3's full-attention SwiGLU.
+    sw_cfg = {
+        "use_sliding_window": True,
+        "layer_types": ["full_attention", "sliding_attention"],
+        "hidden_act": "gelu",
+    }
+    patch_hf_config(cfg, sw_cfg)
+    assert sw_cfg["use_sliding_window"] is False
+    assert "layer_types" not in sw_cfg
+    assert sw_cfg["hidden_act"] == "silu"
+
+    # Omitted attention_bias matching HF's False default is not injected; transformers' Qwen3Config defaults
+    # rope_theta to 10_000.0 (both v4 and v5) while TTML's Qwen3Config defaults to 1_000_000.0, so write rope_theta
+    # explicitly under the legacy schema.
     minimal_cfg: dict = {}
     scaled = dataclasses.replace(
         cfg,
@@ -265,6 +279,32 @@ def test_create_qwen3_config_from_hf_and_patch_hf_config(expect_error):
         create_qwen3_config_from_hf(
             SimpleNamespace(**{**v4_default.__dict__, "rope_parameters": {"rope_type": ""}}), SEQ
         )
+    # Dual-key rope_scaling takes precedence over rope_parameters (matching transformers v5); non-mapping raises TypeError.
+    with expect_error(ValueError, "rope type 'yarn' is not supported"):
+        create_qwen3_config_from_hf(
+            SimpleNamespace(
+                **{
+                    **v4_default.__dict__,
+                    "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+                    "rope_scaling": {"rope_type": "yarn", "factor": 4.0},
+                }
+            ),
+            SEQ,
+        )
+    with expect_error(TypeError, "rope_parameters must be a mapping or None"):
+        create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, "rope_parameters": "yarn"}), SEQ)
+    with expect_error(ValueError, "sliding-window attention is not supported"):
+        create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, "use_sliding_window": True}), SEQ)
+    with expect_error(ValueError, "sliding-window attention is not supported"):
+        create_qwen3_config_from_hf(
+            SimpleNamespace(**{**v4_default.__dict__, "layer_types": ["full_attention", "sliding_attention"]}), SEQ
+        )
+    with expect_error(ValueError, "hidden_act 'gelu' is not supported"):
+        create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, "hidden_act": "gelu"}), SEQ)
+    assert (
+        create_qwen3_config_from_hf(SimpleNamespace(**{**v4_default.__dict__, "head_dim": None}), SEQ).head_dim
+        == HIDDEN // HEADS
+    )
 
 
 def test_qwen3_shim_ranks_wrapper_dispatch_and_checkpoint_guards(tmp_path, monkeypatch, expect_error):
@@ -283,9 +323,15 @@ def test_qwen3_shim_ranks_wrapper_dispatch_and_checkpoint_guards(tmp_path, monke
     with pytest.warns(DeprecationWarning, match="export_hf_model is deprecated"):
         ret = shim.export_hf_model(fake_wrapper, cfg, tmp_path / "shim_out", hf_source_dir=tmp_path)
     assert ret == str(tmp_path / "shim_out")
-    assert len(captured_export) == 1 and captured_export[0][2]["hf_source_dir"] == tmp_path
+    assert len(captured_export) == 1
+    assert captured_export[0][2]["hf_source_dir"] == tmp_path
+    assert captured_export[0][2]["dtype"] == ml_dtypes.bfloat16
     export_spec = captured_export[0][2]["spec"](["Wrapper/ln_fc/weight"])
     assert "Wrapper/ln_fc/weight" in export_spec.ttml_names
+    with pytest.warns(DeprecationWarning, match="export_hf_model is deprecated"):
+        shim.export_hf_model(fake_wrapper, cfg, tmp_path / "shim_out2", hf_source_dir=tmp_path / "missing_src")
+    assert captured_export[1][2]["hf_source_dir"] is None
+    assert captured_export[1][2]["dtype"] == ml_dtypes.bfloat16
 
     load_calls: list[tuple] = []
     monkeypatch.setattr(hf, "load", lambda m, p, **kw: load_calls.append((m, p, kw)) or "ok")
@@ -464,5 +510,5 @@ def test_logits_check_catches_unpermuted_rope(tmp_path, monkeypatch, expect_erro
     model = Qwen3(ttml_config(tied=False))
     load_from_safetensors(model, tmp_path, model.config)
     got = ttml_causal_logits(model, ids, SEQ, VOCAB)
-    with expect_error(AssertionError, "unpermuted RoPE"):
+    with expect_error(AssertionError, "unpermuted RoPE: ulp="):
         assert_within_bf16_ulp(got, expected, "unpermuted RoPE", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0)
