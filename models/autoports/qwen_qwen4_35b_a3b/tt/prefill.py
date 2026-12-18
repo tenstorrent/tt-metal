@@ -208,6 +208,7 @@ class Qwen4Prefill:
         # and runtime argument while set (None: untraced)
         self._tin = None
         self._req_masks = {}
+        self._fresh = False  # the current chunk starts at p0 = 0 (its constants are cached; see _mask_from_keys)
         self._slot_f = [self.up(torch.full((1, 1, 1, 1), float(s)), BF16) for s in range(self.S.page_table.shape[0])]
         # prefill starts that are not a multiple of BLOCK take the old QSA path, which compiles per start offset;
         # counted here (and logged) so a served run can show it never happens
@@ -574,8 +575,8 @@ class Qwen4Prefill:
 
     def cos_sin(self, pos):
         pos = np.asarray(pos)
-        if len(pos) and pos[0] == 0:  # fresh chunks (and their compressed keys): constant per length, cached
-            key = ("cos_sin", len(pos), int(pos[1] - pos[0]) if len(pos) > 1 else 1)
+        if self._fresh:  # fresh chunks (and their compressed keys): constant per Tp bucket, cached (warmup_shapes)
+            key = ("cos_sin", int(pos[0]), len(pos), int(pos[1] - pos[0]) if len(pos) > 1 else 1)
             if key not in self._consts:
                 self._consts[key] = self._cos_sin(pos)
             return self._consts[key]
@@ -877,10 +878,14 @@ class Qwen4Prefill:
         c = self.cfg
         R = c.idx_ratio
         iqb = ttnn.typecast(iq, BF16)
+        # fresh chunks (p0 = 0: Sq = Tp bucket, Lv = context bucket, all created by warmup_shapes) keep their
+        # constants; other chunks' live with the request (an allocation that outlives a request after a trace
+        # capture would be overwritten by the replay)
+        memo = self._consts if self._fresh else ctx
         key = ("idx_w", Sq)
-        if key not in self._consts:
-            self._consts[key] = self.up(torch.full((1, 1, Sq, c.idx_heads), 1.0 / math.sqrt(c.idx_dim)), BF16)
-        wts = self._consts[key]
+        if key not in memo:
+            memo[key] = self.up(torch.full((1, 1, Sq, c.idx_heads), 1.0 / math.sqrt(c.idx_dim)), BF16)
+        wts = memo[key]
         kblk = ttnn.to_layout(allc, TILE)
         # seq_shard_axes=[0] (the size-1 mesh axis): every chip uses chunk_start_idx as-is. Unset, the op treats the
         # mesh as a sequence-parallel ring and chip r masks as if its queries started at a0 + r * Sq: chip 1 then
@@ -913,8 +918,8 @@ class Qwen4Prefill:
         else:
             sel = sel2
         ik = ("iota", Lv)
-        if ik not in self._consts:
-            self._consts[ik] = self.up(torch.arange(Lv, dtype=torch.float32).reshape(1, 1, 1, Lv), FP32)
+        if ik not in memo:
+            memo[ik] = self.up(torch.arange(Lv, dtype=torch.float32).reshape(1, 1, 1, Lv), FP32)
         p = torch.arange(a0, a0 + Sq, dtype=torch.float64)
         ts = (torch.floor((p + 1) / R) * R).float()
         if a0 == 0:  # fresh chunks: constant per Sq (cached; traced prefill uploads nothing here)
@@ -924,7 +929,7 @@ class Qwen4Prefill:
             ts_d = self._consts[tk]
         else:
             ts_d = self.up(ts.reshape(1, 1, Sq, 1), FP32)
-        tail = ttnn.ge(self._consts[ik], ts_d)
+        tail = ttnn.ge(memo[ik], ts_d)
         allowed = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel, FP32), tail), FP32)
         if os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
             al2 = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel2, FP32), tail), FP32)
@@ -1288,6 +1293,7 @@ class Qwen4Prefill:
             ch = tokens[s : s + self.max_chunk]
             out.append(self._chunk(ch, slot, p0 + s, all_logits or s + self.max_chunk >= len(tokens), all_logits, ctx))
         self._req_masks = {}  # freed with the request (a traced prefill may replay over them)
+        self._fresh = False
         self.T.stop()
         if all_logits:
             return torch.cat(out, 0)
@@ -1317,6 +1323,7 @@ class Qwen4Prefill:
         fresh = p0 == 0
         ctx.update(T=T, Tp=Tp, slot=slot, p0=p0, fresh=fresh, pt_row=self.S.page_table[slot])
         self._req_masks = {}
+        self._fresh = fresh
         self.T("embed_host")
         tok_t = torch.tensor(tokens, dtype=torch.long)
         pad_tok = torch.cat([tok_t, tok_t[-1:].repeat(Tp - T)])
