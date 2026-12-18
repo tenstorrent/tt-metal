@@ -53,6 +53,8 @@ void append_geometry(std::vector<std::int64_t>& key, const cg::Geometry& g) {
         g.taps_regime,
         g.spans_regime,
         g.in_untilize,
+        g.native_out_rows,
+        g.native_out_cores,
         static_cast<std::int64_t>(g.in_shard_cores.size())};
     key.insert(key.end(), fields.begin(), fields.end());
     for (const auto& [x, y] : g.in_shard_cores) {

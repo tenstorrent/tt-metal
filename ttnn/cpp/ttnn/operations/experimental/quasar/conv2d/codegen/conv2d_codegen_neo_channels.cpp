@@ -92,7 +92,8 @@ static_assert(
 
 // The plan's writer harts: the factory's count for the kernel spec and the kernel's `writer_threads`.
 i64 neo_channels_writers(const cg::Plan& plan) {
-    if (plan.g_n > 1) {
+    // (the regime's own writer: several N groups, or the output sent to the native op's shards)
+    if (plan.g_n > 1 || plan.out_through_writer()) {
         return kNeoChannelsGroupWriters;
     }
     // A cluster that runs its tile-rows as one pass (Plan::dest_whole) pushes every block at the pass's end, one
@@ -272,7 +273,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         input.dtype(),
         band_in_place ? std::optional<TensorParamName>(TensorParamName{"input"}) : std::nullopt));
     dfbs.push_back(neo_channels_ring("cb_weight", plan.weight_entries(), weight.dtype()));
-    dfbs.push_back(neo_channels_ring("cb_out_tiles", plan.out_entries(), output.dtype(), TensorParamName{"output"}));
+    // The output's ring: the output's own shard, borrowed; or, through the writer (Plan::out_through_writer: the
+    // output lies in the native op's shards, which the plan's clusters do not pack), a ring of the program of the same
+    // size on every cluster, from which the writer sends every block to the output's pages.
+    const bool out_native = plan.out_through_writer();
+    dfbs.push_back(neo_channels_ring(
+        "cb_out_tiles",
+        plan.out_entries(),
+        output.dtype(),
+        out_native ? std::nullopt : std::optional<TensorParamName>(TensorParamName{"output"})));
     if (has_bias) {
         dfbs.push_back(neo_channels_ring("cb_bias", plan.bias_entries(), inputs.bias->dtype()));
     }
@@ -482,7 +491,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     // The output ring's block. One N group: a NEO's channel tiles of a tile-row, pushed when the tile-row's last pass
     // is packed. Several N groups: the N_sub channel tiles a pass packs of a tile-row, which a cluster that does not
     // hold the output's shard hands to its writer pass by pass (conv2d_neo_channels_writer.cpp).
-    const bool groups = plan.g_n > 1;
+    // Through the writer every cluster packs block by block for its writer, as the clusters of a second N group do,
+    // whatever the count of N groups: the kernels are built as for several N groups.
+    const bool groups = plan.g_n > 1 || out_native;
     const i64 out_block = groups ? plan.n_sub() : plan.n_neo();
     TT_FATAL(
         static_cast<i64>(cores.size()) == plan.clusters() && geo.n_t() == plan.g_n * C * plan.n_neo(),
@@ -515,6 +526,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         if (groups) {
             defines["CONV2D_NEO_CHANNELS_GROUPS"] = "1";
         }
+        if (out_native) {
+            defines["CONV2D_NEO_CHANNELS_OUT_NATIVE"] = "1";
+        }
         compute.compiler_options.defines = defines;
     }
     compute.dfb_bindings.push_back(tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_band"}, "cb_band"));
@@ -546,7 +560,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     // blocks of its NEOs in order, one a NEO and tile-row, and moves no byte.
     // With several N groups the regime's own writer (conv2d_neo_channels_writer.cpp), one hart: on a cluster of N
     // group 0, which holds the shard, it returns the credits likewise; on any other it sends every block to the shard
-    // of its tile-rows.
+    // of its tile-rows. Through the writer (out_native) that kernel on every cluster, whatever the count of N groups:
+    // it sends every block to the output's pages, in the native op's shards (CONV2D_NEO_CHANNELS_OUT_NATIVE).
     const i64 writers = neo_channels_writers(plan);
     KernelSpec writer{
         .unique_id = KernelSpecName{"writer"},
@@ -560,6 +575,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         defines["CONV2D_OUT_BLOCKED"] = "1";
         defines["CONV2D_OUT_DIRECT"] = "1";
         writer.compiler_options.defines = defines;
+    } else if (out_native) {
+        writer.compiler_options.defines = {{"CONV2D_NEO_CHANNELS_OUT_NATIVE", "1"}};
     }
     writer.dfb_bindings.push_back(
         tt::tt_metal::BlockedConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", neo_channels_u32(out_block)));
@@ -573,6 +590,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
              {"n_neo_tiles", plan.n_neo()},
              {"n_subblock_tiles", plan.n_sub()},
              {"out_block_tiles", out_block}});
+        if (out_native) {
+            // The most tiles of one write to the output's shards.
+            neo_channels_set_args(writer.compile_time_args, {{"out_write_tiles", cg::kOutWriteMostTiles}});
+        }
     } else {
         neo_channels_set_args(
             writer.compile_time_args,

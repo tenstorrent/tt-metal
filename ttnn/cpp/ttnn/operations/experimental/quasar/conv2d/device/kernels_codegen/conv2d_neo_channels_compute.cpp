@@ -60,6 +60,9 @@
 // N group 0's cluster, which packs in place as above (a tile-row of the shard is n_tiles wide). Any other cluster has
 // the ring at the same address of its own L1 and packs there what its writer sends to the shard
 // (conv2d_neo_channels_writer.cpp). A block is N_sub tiles: what one pass packs of one tile-row.
+// Through the writer (CONV2D_NEO_CHANNELS_OUT_NATIVE with the above, the host's Plan::out_through_writer; one N group
+// too): the output lies in the native op's shards, which no cluster of the plan packs. cb_out_tiles is then a ring of
+// the program on every cluster, and every cluster packs block by block what its writer sends to the output's pages.
 //
 // The product runs on the experimental compute API matmul_tilize_in0.h, as the op's fused units: the unpacker
 // tilizes the matmul's in0 straight from the band (one resident ring shared by the cluster's NEOs) at any row, and
@@ -272,7 +275,11 @@ void kernel_main() {
     constexpr uint32_t out_block = get_arg(args::out_block_tiles);  // a block of cb_out_tiles (the host's binding)
 #ifdef CONV2D_NEO_CHANNELS_GROUPS
     constexpr uint32_t n_tiles = get_arg(args::n_tiles);  // the output's channel tiles: a tile-row of its shard
+#ifdef CONV2D_NEO_CHANNELS_OUT_NATIVE
+    static_assert(n_tiles % N_b == 0, "the output's channel tiles are whole N groups");
+#else
     static_assert(n_tiles % N_b == 0 && n_tiles > N_b, "the output's channel tiles are several N groups");
+#endif
     static_assert(out_block == N_sub, "with several N groups a block is what a pass packs of one tile-row");
 #else
     static_assert(out_block == N_neo, "a block is a NEO's channel tiles of one tile-row");
@@ -297,8 +304,13 @@ void kernel_main() {
 #endif
 #ifdef CONV2D_NEO_CHANNELS_GROUPS
     // The cluster's N group: its first channel tile. N group 0's clusters hold the output's shard.
-    const uint32_t col_start = get_arg(args::col_start);
+    [[maybe_unused]] const uint32_t col_start = get_arg(args::col_start);
+#ifdef CONV2D_NEO_CHANNELS_OUT_NATIVE
+    // Through the writer no cluster holds the output's shard in its ring: each packs its blocks for its writer.
+    constexpr bool holds_shard = false;
+#else
     const bool holds_shard = col_start == 0;
+#endif
     uint32_t pushed = 0;  // the blocks this NEO has pushed: its cursor is that many blocks of every NEO on
 #endif
     const uint32_t neo = get_my_thread_id();

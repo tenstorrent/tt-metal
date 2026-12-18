@@ -14,10 +14,13 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/observability/memory_reporter.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt_stl/assert.hpp>
 #include <fmt/format.h>
+#include <tt-logger/tt-logger.hpp>
 
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/core/to_dtype/to_dtype_op.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_device_operation.hpp"
@@ -26,6 +29,21 @@
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_planes.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+
+namespace ttnn::operations::conv {
+// Defined in conv2d_utils.cpp without a declaration in its header: the shards the native op gives the call's input
+// (the input's own where it keeps them).
+std::tuple<ttnn::Shape, ttnn::MemoryConfig, bool> get_conv_padded_input_shape_and_mem_config(
+    tt::tt_metal::distributed::MeshDevice* device,
+    const ttnn::Tensor& input_tensor_,
+    const Conv2dConfig& conv_config,
+    std::uint32_t batch_size,
+    std::uint32_t height,
+    std::uint32_t width,
+    std::uint32_t in_channels,
+    std::uint32_t out_channels,
+    bool is_mm_conv);
+}  // namespace ttnn::operations::conv
 
 namespace ttnn::operations::experimental::quasar::conv2d_codegen {
 
@@ -195,12 +213,175 @@ Geometry geometry_of(const Conv2dCall& c, HostUpload host_upload, bool fp32_dest
     return host_shards_for(geo, geo.m());
 }
 
-// The L1 budget of the op, and of a plan that puts the op's copy of a host input in L1.
+// The L1 budget of the op, and of a plan that puts the op's copy of a host input in L1: what a core's L1 has for a
+// call's tensors and for the program below them, less the reserve. That is the allocator's bank where it is less than
+// the unreserved region: the run holds a plan against what the allocator has left (fits_below_l1_tensors), so a budget
+// above the bank would give a call a plan that its own run then leaves.
 std::pair<i64, i64> l1_budgets(tt::tt_metal::distributed::MeshDevice* device) {
     const auto properties = tt::tt_metal::experimental::get_device_properties(*device);
-    const i64 budget = static_cast<i64>(properties.max_worker_node_local_mem_unreserved_size()) - kL1ReserveBytes;
+    const i64 unreserved = static_cast<i64>(properties.max_worker_node_local_mem_unreserved_size());
     const i64 bank = static_cast<i64>(tt::tt_metal::detail::GetMemoryView(device, BufferType::L1).total_bytes_per_bank);
-    return {budget, std::min(budget, bank - kL1ReserveBytes)};
+    const i64 budget = std::min(unreserved, bank) - kL1ReserveBytes;
+    return {budget, budget};
+}
+
+// The cores of a shard grid, in the shards' order.
+std::vector<tt::tt_metal::CoreCoord> shard_cores(const tt::tt_metal::ShardSpec& spec) {
+    return tt::tt_metal::corerange_to_cores(
+        spec.grid, std::nullopt, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+}
+
+// Whether two memory configs put the same shards of a tensor of `rows` rows on the same cores in the same order.
+// They may still differ as objects: a core set can be written as other ranges, and a grid may go on past the shards
+// that hold rows (a trailing shard without rows is on no core's way: nothing is packed into it and nothing read).
+bool same_shards(const tt::tt_metal::MemoryConfig& a, const tt::tt_metal::MemoryConfig& b, i64 rows) {
+    if (a.memory_layout() != b.memory_layout() || a.buffer_type() != b.buffer_type() || !a.shard_spec().has_value() ||
+        !b.shard_spec().has_value()) {
+        return false;
+    }
+    const auto& x = *a.shard_spec();
+    const auto& y = *b.shard_spec();
+    if (x.shape != y.shape || x.orientation != y.orientation || x.shape[0] == 0) {
+        return false;
+    }
+    const auto x_cores = shard_cores(x);
+    const auto y_cores = shard_cores(y);
+    if (a.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+        return x_cores == y_cores;
+    }
+    const auto with_rows = static_cast<std::size_t>(route_ceil_div(rows, static_cast<i64>(x.shape[0])));
+    return x_cores.size() >= with_rows && y_cores.size() >= with_rows &&
+           std::equal(x_cores.begin(), x_cores.begin() + with_rows, y_cores.begin());
+}
+
+// The rows of the call's output as a tensor in tile layout holds them: whole tiles.
+i64 output_rows(const Conv2dCall& c) {
+    const auto [h_out, w_out] = output_hw(c);
+    return route_ceil32(static_cast<i64>(c.batch_size) * h_out * w_out);
+}
+
+// The memory config of the shards that the plan's clusters pack the output into.
+tt::tt_metal::MemoryConfig plan_output_memory_config(const Plan& plan, const tt::tt_metal::CoreCoord& grid) {
+    switch (plan.kind) {
+        case PlanKind::Pad: return padgrid_output_memory_config(plan, grid);
+        case PlanKind::Ksplit: return ksplit_output_memory_config(plan);
+        case PlanKind::Base:
+        case PlanKind::NeoChannels:
+        case PlanKind::Planes: break;
+    }
+    return output_memory_config(plan, grid);
+}
+
+// The memory config the native op returns the call's output in, where both paths shard the output in L1: the input is
+// height-sharded in L1, or the call is one matrix product from outside L1 that asks for height shards or for block
+// shards. It is conv2d_L1's computation, by the helpers conv2d_L1 calls: the input's grid (or, with
+// reshard_if_not_optimal, the grid of the output's tile-rows), and shards of ceil(tile-rows / shards) tile-rows; for
+// a block request, the grid conv2d_L1 shards the input over, which the product's output keeps. A matrix product on an
+// input height-sharded in L1 has its output on the first cores of that grid that its rows need: the native op runs it
+// as a matmul, which sizes its output's grid from its rows and the shard height, so a trailing shard of the input's
+// grid that holds no rows has none in the output. nullopt for every other output, for a window that is its own
+// stride, which the native op folds into the channels first, and for a call the native op refuses for its block
+// height (act_block_h_override not whole tiles), which this path does not read.
+std::optional<tt::tt_metal::MemoryConfig> native_output_memory_config_of(const Conv2dCall& c) {
+    namespace conv = ttnn::operations::conv;
+    using ttnn::operations::sliding_window::ParallelConfig;
+    if (c.kernel == c.stride && c.stride[0] > 1) {
+        return std::nullopt;
+    }
+    const ttnn::prim::Conv2dConfig config = c.conv_config.value_or(ttnn::prim::Conv2dConfig{});
+    if (config.act_block_h_override % kTile != 0) {
+        return std::nullopt;
+    }
+    const bool height_asked = config.shard_layout == TensorMemoryLayout::HEIGHT_SHARDED;
+    const bool block_asked = config.shard_layout == TensorMemoryLayout::BLOCK_SHARDED;
+    auto* device = call_device(c);
+    const auto grid = device->compute_with_storage_grid_size();
+    const bool matmul = conv::use_matmul_for_1x1_conv(c.kernel, c.stride, c.padding, c.dilation, c.groups, config);
+    const auto [h_out, w_out] = output_hw(c);
+    const auto out_height = static_cast<std::uint32_t>(h_out);
+    const auto out_width = static_cast<std::uint32_t>(w_out);
+    ParallelConfig parallel;
+    const bool shards_in_l1 =
+        !on_host(c.input) && c.input.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+    if (shards_in_l1) {
+        if (config.reshard_if_not_optimal && !height_asked) {
+            return std::nullopt;
+        }
+        const tt::tt_metal::MemoryConfig memory = std::get<1>(conv::get_conv_padded_input_shape_and_mem_config(
+            device, c.input, config, c.batch_size, out_height, out_width, c.in_channels, c.out_channels, matmul));
+        if (memory.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED || !memory.shard_spec().has_value()) {
+            return std::nullopt;
+        }
+        parallel = ParallelConfig{
+            .grid = memory.shard_spec()->grid,
+            .shard_scheme = memory.memory_layout(),
+            .shard_orientation = memory.shard_spec()->orientation};
+    } else if (matmul && height_asked && !input_in_l1(c)) {
+        // The channels' alignment is not read for height shards.
+        parallel = conv::determine_parallel_config(
+            TensorMemoryLayout::HEIGHT_SHARDED,
+            c.batch_size,
+            c.in_channels,
+            out_height,
+            out_width,
+            c.out_channels,
+            static_cast<std::uint32_t>(kTile),
+            grid,
+            tt::tt_metal::ShardOrientation::ROW_MAJOR,
+            false,
+            true,
+            true,
+            config.act_block_h_override);
+    } else if (matmul && block_asked && !input_in_l1(c)) {
+        // conv2d_L1 shards such an input in blocks over the grid this helper gives it, and the product keeps the grid.
+        const tt::tt_metal::MemoryConfig memory = std::get<1>(conv::get_conv_padded_input_shape_and_mem_config(
+            device, c.input, config, c.batch_size, out_height, out_width, c.in_channels, c.out_channels, matmul));
+        if (memory.memory_layout() != TensorMemoryLayout::BLOCK_SHARDED || !memory.shard_spec().has_value()) {
+            return std::nullopt;
+        }
+        parallel = ParallelConfig{
+            .grid = memory.shard_spec()->grid,
+            .shard_scheme = memory.memory_layout(),
+            .shard_orientation = memory.shard_spec()->orientation};
+    } else {
+        return std::nullopt;
+    }
+    const ParallelConfig output_parallel = conv::determine_output_parallel_config(
+        parallel,
+        conv::get_output_compute_grid_size(grid, config, parallel),
+        c.out_channels,
+        parallel.shard_orientation,
+        matmul);
+    const tt::tt_metal::MemoryConfig memory = conv::create_sharded_memory_config_from_parallel_config(
+        ttnn::Shape(
+            {1, 1, c.batch_size * out_height * out_width, static_cast<std::uint32_t>(route_ceil32(c.out_channels))}),
+        output_parallel,
+        static_cast<std::uint32_t>(kTile));
+    if (!matmul || !shards_in_l1 || !memory.shard_spec().has_value()) {
+        return memory;
+    }
+    // The matmul's output (MatmulMultiCoreReuseMultiCast1DProgramConfig: compute_output_specs): as many shards of
+    // the conv's shard height as the tile-rows of its first operand need, on the first cores, row by row, of the
+    // bounding box of the conv's grid. The operand is the input as the native op flattens it to [1, 1, rows, C], with
+    // its padded rows: a tensor that is flat already keeps them (a conv2d output can hold more than its rows need),
+    // and one that keeps the image's shape in tile layout with a W that is not whole tiles is laid out again, in the
+    // tile-rows its N H W rows need.
+    const auto& shard = *memory.shard_spec();
+    const auto& logical = c.input.logical_shape();
+    const auto& padded = c.input.padded_shape();
+    const bool image_rows_padded =
+        logical.rank() == 4 && (logical[0] != 1 || logical[1] != 1) && padded[-2] != logical[-2];
+    const i64 tile_rows = image_rows_padded ? output_rows(c) / kTile
+                                            : route_ceil_div(static_cast<i64>(padded.volume() / padded[-1]), kTile);
+    const i64 shard_tile_rows = route_ceil_div(static_cast<i64>(shard.shape[0]), kTile);
+    const auto cores = static_cast<std::uint32_t>(route_ceil_div(tile_rows, shard_tile_rows));
+    return tt::tt_metal::MemoryConfig{
+        memory.memory_layout(),
+        memory.buffer_type(),
+        tt::tt_metal::ShardSpec(
+            tt::tt_metal::num_cores_to_corerangeset(cores, shard.grid.bounding_box().grid_size(), true),
+            shard.shape,
+            tt::tt_metal::ShardOrientation::ROW_MAJOR)};
 }
 
 // A host weight's or bias's values in bfloat16: its own, or a float32 tensor's converted as the native op converts
@@ -505,7 +686,11 @@ DeviceComputeKernelConfig resolved_compute_config(const Conv2dCall& call) {
         call_device(call), call.input.dtype(), weight_dtype_of(call));
 }
 
-PlanChoice plan_of_call(const Conv2dCall& c) {
+namespace {
+
+// What the rule needs of the call: the geometries of the places its input may be in, the output's place and the
+// route's L1 budgets (l1_budgets).
+PlanInputs plan_inputs_of(const Conv2dCall& c) {
     auto* device = call_device(c);
     const bool fp32 = resolved_compute_config(c).fp32_dest_acc_en;
     PlanInputs inputs;
@@ -539,8 +724,82 @@ PlanChoice plan_of_call(const Conv2dCall& c) {
         static_cast<i64>(tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment());
     // What PADGRID's row pass asks: the call gives its input up.
     inputs.input_freed = c.conv_config && c.conv_config->deallocate_activation && input_in_l1(c);
-    return plan_of(inputs);
+    const std::optional<tt::tt_metal::MemoryConfig> native = native_output_memory_config_of(c);
+    const bool native_shards = native.has_value() && native->shard_spec().has_value();
+    // The native op's shards as every geometry of the call states them (Geometry::native_out_rows): height shards of
+    // whole tile-rows in L1 on the grid's first cores, row by row.
+    if (native_shards && native->memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
+        native->buffer_type() == BufferType::L1) {
+        const auto& shard = *native->shard_spec();
+        const auto cores = shard_cores(shard);
+        bool row_walk = shard.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR && shard.shape[0] % kTile == 0;
+        for (std::size_t i = 0; i < cores.size() && row_walk; ++i) {
+            row_walk = cores[i] == tt::tt_metal::CoreCoord(i % grid.x, i / grid.x);
+        }
+        if (row_walk) {
+            for (auto& geo : inputs.geos) {
+                geo.native_out_rows = static_cast<i64>(shard.shape[0]) / kTile;
+                geo.native_out_cores = static_cast<i64>(cores.size());
+            }
+        }
+    }
+    return inputs;
 }
+
+// The L1 between the start of the unreserved region, where tt-metal lays a program's rings and scratchpads, and the
+// lowest tensor that L1 holds now.
+i64 l1_below_tensors(tt::tt_metal::distributed::MeshDevice* device) {
+    return static_cast<i64>(ttnn::operations::core::available_program_l1_capacity(device));
+}
+
+// Whether the plan's program fits below the tensors that L1 holds now. tt-metal refuses a program whose rings reach a
+// tensor when it lays the program out.
+bool fits_below_l1_tensors(const Plan& plan, tt::tt_metal::distributed::MeshDevice* device) {
+    return plan.static_bytes() <= l1_below_tensors(device);
+}
+
+// Why a plan does not run in L1 as it is now, for the log and for a message: its program against the L1 below the
+// tensors.
+std::string no_room_below_l1_tensors(const Plan& plan, tt::tt_metal::distributed::MeshDevice* device) {
+    return fmt::format(
+        "its program takes {} B of L1 below the tensors, where {} B are free",
+        plan.static_bytes(),
+        l1_below_tensors(device));
+}
+
+// A plan is the call's only where its clusters pack the output into the shards the native op returns it in (the
+// same shards on the same cores in the same order: same_shards), or the native op returns it in no shards of L1. A
+// plan that packs other shards is no plan of the call: the choice then has none, and its refusal says why. The call
+// is the native op's.
+constexpr const char* kOutputNotNative = "the plan's output shards are not the native op's";
+PlanChoice with_the_native_output(const Conv2dCall& c, PlanChoice choice) {
+    if (!choice.plan.has_value()) {
+        return choice;
+    }
+    const std::optional<tt::tt_metal::MemoryConfig> native = native_output_memory_config_of(c);
+    const auto grid = call_device(c)->compute_with_storage_grid_size();
+    if (native.has_value() && !same_shards(plan_output_memory_config(*choice.plan, grid), *native, output_rows(c))) {
+        return {std::nullopt, kOutputNotNative};
+    }
+    return choice;
+}
+
+// The plan the rule gives the call for the L1 that is free below the tensors L1 holds now, before the op puts its own
+// there, among the plans of a smaller footprint than `route_plan`: the rule's footprint counts the op's own tensors,
+// so such a plan's program ends below them wherever the allocator puts them.
+PlanChoice plan_below_l1_tensors(const Conv2dCall& c, const Plan& route_plan) {
+    PlanInputs inputs = plan_inputs_of(c);
+    // The footprint counts the shard of an input that is in L1 already, which is one of the tensors above the free L1.
+    const i64 input_bytes = inputs.host ? 0 : inputs.geos.front().in_shard_bytes;
+    const i64 budget = std::min(l1_below_tensors(call_device(c)) + input_bytes, route_plan.footprint_bytes() - 1);
+    inputs.l1_budget = std::min(inputs.l1_budget, budget);
+    inputs.host_l1_budget = std::min(inputs.host_l1_budget, budget);
+    return with_the_native_output(c, plan_of(inputs));
+}
+
+}  // namespace
+
+PlanChoice plan_of_call(const Conv2dCall& c) { return with_the_native_output(c, plan_of(plan_inputs_of(c))); }
 
 bool supported_by_codegen(const Conv2dCall& call) {
     if (!scope_refusal(call).empty()) {
@@ -556,6 +815,10 @@ PadRegimes pad_regimes_of_call(const Conv2dCall& call, const Plan& plan) {
 }
 
 bool is_demoted(const Conv2dCall& /*call*/) { return false; }
+
+std::optional<tt::tt_metal::MemoryConfig> native_output_memory_config(const Conv2dCall& c) {
+    return native_output_memory_config_of(c);
+}
 
 bool weight_in_codegen_layout_only(const Conv2dCall& c) {
     if (on_host(c.weight) || c.weight.layout() != Layout::TILE || !tiles_32x32(c.weight) ||
@@ -583,13 +846,12 @@ bool routes_to_codegen(const Conv2dCall& call) {
            !is_demoted(call);
 }
 
-Conv2dCodegenResult run(const Conv2dCall& c) {
-    const std::string refusal = scope_refusal(c);
-    TT_FATAL(refusal.empty(), "conv2d: the codegen path does not take this call: {}", refusal);
-    const PlanChoice choice = plan_of_call(c);
-    TT_FATAL(choice.plan.has_value(), "conv2d: the codegen path has no plan for this call: {}", choice.refusal);
-    const Plan& plan = *choice.plan;
-    const bool padgrid = plan.kind == PlanKind::Pad;  // split PADGRID: an input on the device
+namespace {
+
+// The call with `plan`: the output, the op's copy of a host input, the prepared weight and bias and one dispatch.
+// nullopt, with nothing of the op's left allocated and the reason in `no_room`, where the plan's program does not fit
+// below the tensors in L1 once the op's own are there, or where L1 has no room for the store of a plan that has one.
+std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& plan, std::string& no_room) {
     // regime PLANES: a host input uploaded as tap planes
     const bool planes = plan.kind == PlanKind::Planes;
     // regime KSPLIT: a host input and the output block-sharded over the plan's g_m x g_k clusters
@@ -599,6 +861,18 @@ Conv2dCodegenResult run(const Conv2dCall& c) {
     const auto grid = device->compute_with_storage_grid_size();
     const bool host = on_host(c.input);
     const auto [h_out, w_out] = output_hw(c);
+    // The plan's clusters pack the output into the plan's shards, which are the native op's wherever the native op
+    // returns the output in shards of L1 (the same shards on the same cores in the same order: the route gives a call
+    // no other plan, plan_of_call). The output then takes the native op's memory config, which may write the core set
+    // as other ranges, or have a grid that stops, or goes on, where the shards with rows end.
+    const std::optional<tt::tt_metal::MemoryConfig> native_memory = native_output_memory_config_of(c);
+    tt::tt_metal::MemoryConfig out_memory = plan_output_memory_config(plan, grid);
+    if (native_memory.has_value()) {
+        TT_FATAL(
+            same_shards(out_memory, *native_memory, output_rows(c)),
+            "conv2d codegen: the plan packs the output into other shards than the native op returns it in");
+        out_memory = *native_memory;
+    }
     // The output before the op's own copy of a host input: it lies in L1 where it would without that copy, which is
     // freed after the dispatch and leaves no hole under it.
     const tt::tt_metal::TensorSpec out_spec(
@@ -607,13 +881,15 @@ Conv2dCodegenResult run(const Conv2dCall& c) {
              1,
              static_cast<std::uint32_t>(static_cast<i64>(c.batch_size) * h_out * w_out),
              static_cast<std::uint32_t>(c.out_channels)}),
-        tt::tt_metal::TensorLayout(
-            c.input.dtype(),
-            tt::tt_metal::PageConfig(Layout::TILE),
-            padgrid  ? padgrid_output_memory_config(plan, grid)
-            : ksplit ? ksplit_output_memory_config(plan)
-                     : output_memory_config(plan, grid)));
+        tt::tt_metal::TensorLayout(c.input.dtype(), tt::tt_metal::PageConfig(Layout::TILE), out_memory));
     Tensor output = ttnn::create_device_tensor(out_spec, device);
+    // The plan's program must end below the lowest tensor in L1 as L1 is at the dispatch: with the output there, and
+    // then with the op's copy of a host input.
+    if (!fits_below_l1_tensors(plan, device)) {
+        no_room = no_room_below_l1_tensors(plan, device);
+        output.deallocate(true);
+        return std::nullopt;
+    }
 
     // A host input goes where the plan's host_upload says: height-sharded into the L1 of the plan's own clusters, or
     // interleaved in DRAM; for a PlanesPlan, as the plan's tap planes into its clusters' L1; for a KsplitPlan,
@@ -632,6 +908,12 @@ Conv2dCodegenResult run(const Conv2dCall& c) {
                 "conv2d: the input's L1 pages are {} B apart, the plan was sized for {} B",
                 pitch,
                 plan.geo.in_pitch);
+        }
+        if (!fits_below_l1_tensors(plan, device)) {
+            no_room = no_room_below_l1_tensors(plan, device);
+            staged->deallocate(true);
+            output.deallocate(true);
+            return std::nullopt;
         }
     }
     const Tensor weight =
@@ -658,12 +940,48 @@ Conv2dCodegenResult run(const Conv2dCall& c) {
         Tensor given = c.input;
         given.deallocate(true);
     }
-    return {
+    return Conv2dCodegenResult{
         output,
         static_cast<std::uint32_t>(h_out),
         static_cast<std::uint32_t>(w_out),
         weight,
         std::optional<Tensor>(bias)};
+}
+
+}  // namespace
+
+std::optional<Conv2dCodegenResult> run(const Conv2dCall& c, std::string* no_room) {
+    const std::string refusal = scope_refusal(c);
+    TT_FATAL(refusal.empty(), "conv2d: the codegen path does not take this call: {}", refusal);
+    const PlanChoice choice = plan_of_call(c);
+    TT_FATAL(choice.plan.has_value(), "conv2d: the codegen path has no plan for this call: {}", choice.refusal);
+    std::string why;
+    if (auto result = run_plan(c, *choice.plan, why)) {
+        return result;
+    }
+    // L1 holds tensors that the route's plan would reach (the route's budget is that of an L1 holding the call's
+    // tensors alone): the plan the rule gives for the L1 below them, if it has one.
+    const PlanChoice below = plan_below_l1_tensors(c, *choice.plan);
+    std::string why_below = "the rule has none";
+    if (below.plan.has_value()) {
+        if (auto result = run_plan(c, *below.plan, why_below)) {
+            log_debug(
+                tt::LogOp,
+                "conv2d codegen: the route's plan does not run in L1 as it is ({}): the call ran the plan that the "
+                "rule gives for the L1 below the tensors",
+                why);
+            return result;
+        }
+    }
+    // No plan of this path runs in L1 as it is: the call is its caller's again (the op's entry gives it to the native
+    // op).
+    const std::string text =
+        fmt::format("the route's plan: {}; the plan for the L1 below the tensors: {}", why, why_below);
+    log_debug(tt::LogOp, "conv2d codegen: no plan runs in L1 as it is ({}): the call leaves the codegen path", text);
+    if (no_room != nullptr) {
+        *no_room = text;
+    }
+    return std::nullopt;
 }
 
 }  // namespace ttnn::operations::experimental::quasar::conv2d_codegen

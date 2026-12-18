@@ -37,6 +37,9 @@ inline constexpr i64 kRingCap = 1'048'560;
 inline constexpr i64 kRingBlockTiles = 1023;
 // L1 kept back from the unreserved region for the runtime's own use.
 inline constexpr i64 kL1ReserveBytes = 65536;
+// An output sent to the native op's shards by the writers (Plan::out_through_writer): the most tiles of one write. A
+// cluster's writer issues a block's writes as the block comes and waits for all of them at its end.
+inline constexpr i64 kOutWriteMostTiles = 16;
 
 // The thread plan: 4 gather readers (thread t feeds NEO t), 1 weight reader, 4 NEOs, 1 writer.
 inline constexpr i64 kReaders = 4;
@@ -62,6 +65,9 @@ inline constexpr i64 kBandReadBytes = 4096;
 // before the next step, and the writer hart pushes a step once every thread's rows have landed: few rounds, so that a
 // NEO's first units find their rows while the rest of the band is on its way.
 inline constexpr i64 kBandPushRounds = 2;
+// TAPS with spans: the bytes of the word in which the writer hart hands the gather reader the L1 address of the band's
+// ring (a scratchpad of the program).
+inline constexpr i64 kBandBaseBytes = sizeof(std::uint32_t);
 inline constexpr i64 kBandChunkMinStagedBytes = 2560 * 1024;
 inline constexpr i64 kGatherInflight = 8192;
 inline constexpr i64 kGatherInflightMin = 8;
@@ -129,6 +135,11 @@ struct Geometry {
     bool in_untilize = false;
     // The cores (x, y) of a height-sharded input's shards, in shard order.
     std::vector<std::pair<i64, i64>> in_shard_cores;
+    // The shards in which the native op returns the call's output, where those are height shards in L1 on the grid's
+    // first cores row by row: a shard's tile-rows, and the cores of their grid (a trailing core may hold no shard).
+    // 0: the native op's output is not that. A plan that packs exactly these shards returns the native op's output,
+    // and so does one whose writers send what its clusters pack there (Plan::out_through_writer); a plan that does
+    // neither is not the call's (the route leaves the call to the native op).
     i64 native_out_rows = 0, native_out_cores = 0;
     bool in_shards_by_plan = false;
     bool taps_regime = false;
@@ -275,6 +286,14 @@ struct Plan {
     i64 out_entries() const;
     bool out_in_place() const;
     bool out_shadow() const;
+    // A base plan whose shards are not the native op's, of a call that has native shards (Geometry::native_out_rows):
+    // its clusters pack as they do in place, into a ring of the program laid out as the plan's shard (out_in_place,
+    // out_shadow) or block by block into the writer's ring, and the writer sends every block to the pages of the
+    // output, which is allocated in the native op's shards (conv2d_writer.cpp, CONV2D_OUT_NATIVE). The call then
+    // returns the native op's output from one program. A NeoChannelsPlan of such a call likewise: every cluster packs
+    // block by block into a ring of the program, as the clusters of a second N group do, and its writer sends each
+    // block (conv2d_neo_channels_writer.cpp, CONV2D_NEO_CHANNELS_OUT_NATIVE)
+    bool out_through_writer() const;
     i64 out_shard_rows() const;
     // PADGRID with the row pass: the cores of the output's shards where the output follows the input as the native
     // op's does (the input's shard cores are the grid's first ones row by row: the output goes on the same cores in
@@ -296,6 +315,9 @@ struct Plan {
     bool band_chunked() const;
     i64 ring_bytes() const;
     i64 footprint_bytes() const;
+    // The L1 the plan's program takes in a cluster from the start of the unreserved region up, below every tensor: its
+    // rings that are not a tensor's own shard, the band's scratchpad and the word that names the band's ring.
+    i64 static_bytes() const;
     bool rounds_rotated() const;
     i64 round_rot(i64 n, i64 rounds) const;
     bool gather_own_shard() const;
@@ -332,6 +354,24 @@ struct Plan {
     // another N group stages its band over the NoC. A term of the rank of a plan with several N groups, and what
     // such a plan must cut against one N group to be listed
     double intake() const;
+    // A base plan or a NeoChannelsPlan: whether its clusters pack the output into the native op's shards
+    // (Geometry::native_out_rows tile-rows each, on the grid's first cores row by row), as far as the plan alone
+    // tells: such a call returns what its clusters packed. And the weight of the output's way into those shards for
+    // any other plan of a call that has them: through the plan's own writers (out_through_writer) its tiles cross
+    // the NoC once, inside the plan's program, and what holds them is the interface of a core that takes a native
+    // shard in while it sends its own cluster's tiles out; a plan that cannot send them so does not return the
+    // native op's output, the route does not run it, and it weighs a fixed part and a part a tile of the output (0
+    // where nothing crosses). A term of the rank by which NEO_CHANNELS takes its cut and is set against the base
+    // design's plan, so that a cut the native op has is taken over another one that is ahead of it by less than its
+    // output's way weighs
+    bool packs_native_shards() const;
+    double move() const;
+    // NEO_CHANNELS, one N group, on an input in L1 shards of the device, its shards of the native op's height: the
+    // band a cluster stages is larger than the output it packs, and does not lie on the native op's cores already.
+    // Such a plan keeps its clusters beside their bands (shard_local_cores) and sends the output to the native op's
+    // shards through its writers; any other takes the native op's cores, packs in place and reads its bands from the
+    // cores that hold them. The smaller of the two crosses the NoC
+    bool band_outweighs_output() const;
     std::pair<double, double> rank() const;
     // The weight ring's slots pass-major (CONV2D_WSLOT) where a NEO's channel tiles take several passes: a K tile of
     // one pass group is every NEO's N_sub channel tiles (a run of N_sub, runs N_neo columns apart)

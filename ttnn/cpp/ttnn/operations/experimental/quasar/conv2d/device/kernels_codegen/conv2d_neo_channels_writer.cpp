@@ -17,6 +17,14 @@
 // of the shard. This hart sends each block there with one NoC write, as soon as it is pushed; a block of a tile-row
 // past the output's last is not sent. No slot of the ring is used twice, so the writes stay in flight and are waited
 // for once, at the end. Every transfer with the user id 0.
+//
+// Through the writer (CONV2D_NEO_CHANNELS_OUT_NATIVE, the host's Plan::out_through_writer; one N group too): the
+// output is cut into other shards than the plan's M groups, the native op's, and cb_out_tiles is a ring of the program
+// on every cluster. Every cluster packs block by block as the clusters of the other N groups do above, and this hart
+// sends each block to its pages of the output, whose place the accessor resolves block by block (a block is
+// consecutive pages of one tile-row, which lie in one shard), in writes of up to out_write_tiles tiles. As above the
+// writes stay in flight and are waited for once, at the end: the output is whole when the writers have returned,
+// and nothing in the program reads it.
 
 #include <cstdint>
 
@@ -44,6 +52,37 @@ void kernel_main() {
 
     DataflowBuffer out(dfb::cb_out_tiles);
     Noc noc;
+#ifdef CONV2D_NEO_CHANNELS_OUT_NATIVE
+    {
+        const auto acc_out = TensorAccessor(tensor::output);
+        constexpr NocOptVals user_txn = {.trid = 0};
+        constexpr uint32_t write_tiles = get_arg(args::out_write_tiles);  // the most tiles of one write
+        static_assert(write_tiles >= 1, "a write holds a tile");
+        const uint32_t page_bytes = out.get_entry_size();
+        for (uint32_t p = 0; p < num_pass; ++p) {
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t t = 0; t < C; ++t) {
+                    out.wait_front(N_sub);
+                    if (row_start + r < m_tiles) {
+                        const uint32_t page = (row_start + r) * n_tiles + col_start + t * N_neo + p * N_sub;
+                        for (uint32_t d = 0; d < N_sub; d += write_tiles) {
+                            const uint32_t part = N_sub - d < write_tiles ? N_sub - d : write_tiles;
+                            noc.async_write<NocOptions::TXN_ID>(
+                                UnicastEndpoint{},
+                                PrecomposedUnicastEndpoint{},
+                                part * page_bytes,
+                                {.addr = out.get_read_ptr() + d * page_bytes},
+                                {.noc_addr = acc_out.get_noc_addr(page + d)},
+                                user_txn);
+                        }
+                    }
+                    out.pop_front(N_sub);
+                }
+            }
+        }
+        noc.async_write_barrier<NocOptions::TXN_ID>(user_txn);
+    }
+#else
     if (col_start == 0) {
         for (uint32_t b = 0; b < rows * C; ++b) {
             out.wait_front(N_sub);
@@ -73,6 +112,7 @@ void kernel_main() {
         }
         noc.async_write_barrier<NocOptions::TXN_ID>(user_txn);
     }
+#endif
     // Hand the hart back with id 0 in its tag register.
     noc_async_write_set_trid(0, noc.get_noc_id());
 }

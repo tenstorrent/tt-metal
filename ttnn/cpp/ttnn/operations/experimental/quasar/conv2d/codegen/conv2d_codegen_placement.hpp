@@ -35,7 +35,10 @@ bool compact_placement(const Plan& plan, const CoreCoord& grid);
 // The shard-local placement of a plan that stages its clusters' bands from the input's L1 shards on the device
 // (Plan::band_from_shards, one N group): cluster m on the core of the shard holding most of M group m's band, the
 // wave's injector cores kept free where the placement keeps its injectors idle; nullopt where it makes no placement
-// (two clusters on one core, or a wave group that does not close into one rectangle).
+// (two clusters on one core, or a wave group that does not close into one rectangle). A plan whose shards have the
+// native op's height (Geometry::native_out_rows) gets the native op's cores instead, the grid's first ones row by row:
+// its output is then the native op's where the clusters pack it. Unless its band outweighs its output
+// (Plan::band_outweighs_output): that plan keeps the cores beside its bands and its writers send the output.
 std::optional<std::vector<CoreCoord>> shard_local_cores(const Plan& plan);
 
 // The plan's clusters, cluster (m, n) at index n * g_m + m: shard-local, compact or row-major.

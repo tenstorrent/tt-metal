@@ -15,6 +15,7 @@
 #include <tt-metalium/data_formats/data_format.hpp>  // tt::tile_size (DFB ring-extent cap for no-spill conv)
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <fmt/format.h>
 
 #include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
@@ -2242,7 +2243,10 @@ Conv2dResultWithOptions conv2d_force_codegen(
     TT_FATAL(refusal.empty(), "conv2d: the codegen path does not take this call: {}", refusal);
     const auto choice = conv2d_codegen::plan_of_call(call);
     TT_FATAL(choice.plan.has_value(), "conv2d: the codegen path has no plan for this call: {}", choice.refusal);
-    return result_to_result_with_options(conv2d_codegen::run(call), return_output_dim, return_weights_and_bias);
+    std::string no_room;
+    const auto result = conv2d_codegen::run(call, &no_room);
+    TT_FATAL(result.has_value(), "conv2d: no plan of the codegen path fits L1 as it is at this call ({})", no_room);
+    return result_to_result_with_options(*result, return_output_dim, return_weights_and_bias);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::detail
@@ -2291,14 +2295,22 @@ Conv2dResultWithOptions conv2d(
         compute_config_,
         memory_config,
         slice_config_);
+    // Where the route took the call and none of its plans ran: what they take of L1 and what L1 had for them.
+    std::string no_room;
     if (conv2d_codegen::routes_to_codegen(call)) {
-        return detail::result_to_result_with_options(
-            conv2d_codegen::run(call), return_output_dim, return_weights_and_bias);
+        // The codegen path runs the call unless L1 holds tensors that leave none of its plans room (run): the native
+        // op then takes it, as it takes a call the route refuses.
+        if (const auto result = conv2d_codegen::run(call, &no_room)) {
+            return detail::result_to_result_with_options(*result, return_output_dim, return_weights_and_bias);
+        }
     }
+    // The native op cannot take a weight that only the codegen path reads: the one call that does not fall back.
     TT_FATAL(
         !conv2d_codegen::weight_in_codegen_layout_only(call),
         "conv2d: the weight was prepared by the codegen path, in a layout the native op does not read, and this call "
-        "runs on the native op; pass the host weight instead");
+        "runs on the native op{}; pass the host weight instead{}",
+        no_room.empty() ? std::string() : fmt::format(": no plan of the codegen path fits L1 as it is ({})", no_room),
+        no_room.empty() ? "" : ", or free L1 below its tensors");
     return detail::conv2d_native(
         input_tensor,
         weight_tensor,
