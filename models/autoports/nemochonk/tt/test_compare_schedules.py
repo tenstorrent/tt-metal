@@ -29,7 +29,9 @@ class Compare(unittest.TestCase):
                 for _ in range(8)
             ]
             experts = [
-                SimpleNamespace(dual=True, stripe_unpack=0, batch_unpack=None, batch_networks=0, ahead=None)
+                SimpleNamespace(
+                    dual=True, stripe_unpack=0, batch_unpack=None, batch_networks=0, cache_level=None, ahead=None
+                )
                 for _ in range(28)
             ]
             mixers = [
@@ -63,6 +65,15 @@ class Compare(unittest.TestCase):
                         self.assertTrue(all(getattr(x, field) == original[id(x)][field] for x in by_kind[symbol]))
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
+
+    def test_batched_storage(self):
+        cases = schedules.plan("networks", 16, [4096, 32768])
+        self.assertEqual(cases[0], ("control", {}))
+        self.assertEqual(len(dict(cases)), 9)
+        self.assertEqual(
+            {(c["E.batch_unpack"], c["E.batch_networks"], c["E.cache_level"]) for _, c in cases[1:]},
+            {(u, n, d) for u in (2, 3) for n in (0, 14) for d in (4, 6)},
+        )
 
     def test_instrumentation(self):
         seen = []

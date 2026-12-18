@@ -31,9 +31,16 @@ def plan(mode, batch, contexts):
             ("control", {}),
             *(
                 (
-                    f"unpack{mask}_network{net}",
-                    {"E.batch_unpack": mask, "E.batch_networks": net, "*.histogram": 1, "*.batch_digits": 1},
+                    f"unpack{mask}_network{net}" + ("_deep" if depth == 6 else ""),
+                    {
+                        "E.batch_unpack": mask,
+                        "E.batch_networks": net,
+                        "E.cache_level": depth,
+                        "*.histogram": 1,
+                        "*.batch_digits": 1,
+                    },
                 )
+                for depth in (4, 6)
                 for mask in (2, 3)
                 for net in (0, 14)
             ),
