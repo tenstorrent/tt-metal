@@ -130,29 +130,31 @@ def test_kft_fpf(mesh_device):
 
             ttnn.deallocate(part)
             part = moe_tail(tin["combine"], tin["scores"], tin["indices"], tin["mapping"], col, fold=tin["fold"])
-        bufs = {a: mhc_stream_pool.get(md, T, D, "kft", a) for a in ("stock", "fpf")}
+        arms = ("stock", "fpf", "fpf1")  # fpf1: DSV41_KF_TAIL_PF_FIRST (the prefetch before the expand's x reads)
+        bufs = {a: mhc_stream_pool.get(md, T, D, "kft", a) for a in arms}
 
         def pair(arm):
-            pf = [kft_fpf.front_job(m, T)] if arm == "fpf" else None
+            os.environ["DSV41_KF_TAIL_PF_FIRST"] = "1" if arm == "fpf1" else "0"
+            pf = [kft_fpf.front_job(m, T)] if arm != "stock" else None
             ar.call_post(part, x, cmix, post, bufs[arm], tail=tail, pf=pf)
             o = m.mixes_collapse(bufs[arm], pre_in, w, 1e-20, emit_rm=True, defer=CD.enabled(T))
             CD.flush(md)
             return o
 
         outs = {}
-        for a in ("stock", "fpf"):
+        for a in arms:
             o = pair(a)
             ttnn.synchronize_device(md)
             outs[a] = [_host(bufs[a])] + [_host(t) for t in (o[0][0], o[0][1], o[0][2], o[1], o[2])]
         names = ("x_new", "pre", "post", "comb", "h", "rm")
-        bits = {n: _same(a, b) for n, a, b in zip(names, outs["stock"], outs["fpf"])}
+        bits = {a: {n: _same(x_, y_) for n, x_, y_ in zip(names, outs["stock"], outs[a])} for a in arms[1:]}
         r = dict(T=T, tar=tar, bits=bits)
-        ok &= all(bits.values())
+        ok &= all(all(b.values()) for b in bits.values())
         if os.environ.get("KFT_PROF") == "1":
             # device profiler: each arm's pair captured as a trace and replayed 3 times back to back (zones of the last replay are the
             # digest's); stock first, then fpf (kft_tail drivers/zones_pair.py)
             ttnn.ReadDeviceProfiler(md)
-            for a in ("stock", "fpf"):
+            for a in arms:
                 pair(a)
                 ttnn.synchronize_device(md)
                 tid = ttnn.begin_trace_capture(md, cq_id=0)
@@ -167,12 +169,13 @@ def test_kft_fpf(mesh_device):
             print("KFTFPF " + json.dumps(r), flush=True)
             ttnn.deallocate(part)
             continue
-        walls = {"stock": [], "fpf": []}
+        walls = {a: [] for a in arms}
         for _ in range(ALT):
             for a in walls:
                 walls[a].append(_wall(md, lambda: pair(a)))
         r.update({f"{a}_us": round(statistics.median(v), 2) for a, v in walls.items()})
         r["saving_us"] = round(r["stock_us"] - r["fpf_us"], 2)
+        r["saving1_us"] = round(r["stock_us"] - r["fpf1_us"], 2)
         r["walls"] = {a: [round(v, 2) for v in w_] for a, w_ in walls.items()}
         res[f"T{T}"] = r
         print("KFTFPF " + json.dumps(r), flush=True)

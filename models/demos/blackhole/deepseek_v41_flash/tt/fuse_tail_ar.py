@@ -521,6 +521,10 @@ class FuseTailAR:
             r_ct += jct
             r_cm += jcm
             r_def += [("KFT_PF", str(len(pf))), ("KFT_PF_TRID", str(kft_fpf.TRID))]
+            if (
+                os.environ.get("DSV41_KF_TAIL_PF_FIRST", "0") == "1"
+            ):  # call time: prefetch before the expand's own x reads
+                r_def += [("KFT_PF_FIRST", "1")]
             mc_set = set(mcores)
             rest = sorted({c for job in pf for c in job["bases"] if c not in mc_set}, key=lambda c: (c[1], c[0]))
             if rest:  # job cores with no expand kernel (T <= 4: 40 expand cores; router cores outside the expand grid)

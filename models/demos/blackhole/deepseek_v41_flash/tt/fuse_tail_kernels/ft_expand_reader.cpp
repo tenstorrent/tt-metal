@@ -83,6 +83,51 @@ void kernel_main() {
         const uint32_t tb_p = TG * (g0 + NGRP * p);
         return tb_p >= T ? 0 : ((T - tb_p) < TG ? (T - tb_p) : TG);
     };
+#ifdef KFT_PF
+    auto kft_pf = [&]() {
+        // DSV41_KF_TAIL_FPF / _RPF: weight blocks of the NEXT programs (the mHC front's projection block, the router's
+        // K slice) stream into L1 buffers while this program waits for the all-reduce. Job j: count pages of `page`
+        // bytes at page ids base + n * stride (base per core, 0xFFFFFFFF = none) into the buffer at dst. Transaction id
+        // KFT_PF_TRID keeps the y read below independent of them.
+        {
+            DeviceZoneScopedN("ER_PF");
+            noc_async_read_set_trid(KFT_PF_TRID);
+            constexpr uint32_t J0 = kft_args::X_END;
+            constexpr auto a0 = TensorAccessorArgs<J0 + 3>();
+            const uint32_t b0 = get_arg_val<uint32_t>(5);
+            if (b0 != 0xFFFFFFFFu) {
+                constexpr uint32_t N0 = get_compile_time_arg_val(J0), P0 = get_compile_time_arg_val(J0 + 1),
+                                   S0 = get_compile_time_arg_val(J0 + 2);
+                const auto acc0 = TensorAccessor(a0, get_common_arg_val<uint32_t>(3), P0);
+                const uint32_t d0 = get_common_arg_val<uint32_t>(4);
+                for (uint32_t n = 0; n < N0; ++n) {
+                    noc_async_read(acc0.get_noc_addr(b0 + n * S0), d0 + n * P0, P0);
+                }
+            }
+#if KFT_PF > 1
+            constexpr uint32_t J1 = a0.next_compile_time_args_offset();
+            constexpr auto a1 = TensorAccessorArgs<J1 + 3>();
+            const uint32_t b1 = get_arg_val<uint32_t>(6);
+            if (b1 != 0xFFFFFFFFu) {
+                constexpr uint32_t N1 = get_compile_time_arg_val(J1), P1 = get_compile_time_arg_val(J1 + 1),
+                                   S1 = get_compile_time_arg_val(J1 + 2);
+                const auto acc1 = TensorAccessor(a1, get_common_arg_val<uint32_t>(5), P1);
+                const uint32_t d1 = get_common_arg_val<uint32_t>(6);
+                for (uint32_t n = 0; n < N1; ++n) {
+                    noc_async_read(acc1.get_noc_addr(b1 + n * S1), d1 + n * P1, P1);
+                }
+            }
+#endif
+            noc_async_read_set_trid(0);
+        }
+    };
+#endif
+#ifdef KFT_PF_FIRST
+    // DSV41_KF_TAIL_PF_FIRST: the prefetch is issued before this program's own x reads (they still land long before the
+    // all-reduce does); the x reads then wait on their own transaction id, not on the prefetch
+    kft_pf();
+    noc_async_read_set_trid(KFT_PF_TRID + 2);
+#endif
     for (uint32_t gi = 0; gi < NG; ++gi) {
         const uint32_t j = j0 + gi;
         for (uint32_t p = 0; p < P; ++p) {
@@ -99,43 +144,14 @@ void kernel_main() {
             }
         }
     }
+#if defined(KFT_PF_FIRST)
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier_with_trid(KFT_PF_TRID + 2);
+#else
     noc.async_read_barrier();
-#ifdef KFT_PF
-    // DSV41_KF_TAIL_FPF / _RPF: weight blocks of the NEXT programs (the mHC front's projection block, the router's K
-    // slice) stream into L1 buffers while this program waits for the all-reduce. Job j: count pages of `page` bytes at
-    // page ids base + n * stride (base per core, 0xFFFFFFFF = none) into the buffer at dst. Transaction id KFT_PF_TRID
-    // keeps the y read below independent of them.
-    {
-        DeviceZoneScopedN("ER_PF");
-        noc_async_read_set_trid(KFT_PF_TRID);
-        constexpr uint32_t J0 = kft_args::X_END;
-        constexpr auto a0 = TensorAccessorArgs<J0 + 3>();
-        const uint32_t b0 = get_arg_val<uint32_t>(5);
-        if (b0 != 0xFFFFFFFFu) {
-            constexpr uint32_t N0 = get_compile_time_arg_val(J0), P0 = get_compile_time_arg_val(J0 + 1),
-                               S0 = get_compile_time_arg_val(J0 + 2);
-            const auto acc0 = TensorAccessor(a0, get_common_arg_val<uint32_t>(3), P0);
-            const uint32_t d0 = get_common_arg_val<uint32_t>(4);
-            for (uint32_t n = 0; n < N0; ++n) {
-                noc_async_read(acc0.get_noc_addr(b0 + n * S0), d0 + n * P0, P0);
-            }
-        }
-#if KFT_PF > 1
-        constexpr uint32_t J1 = a0.next_compile_time_args_offset();
-        constexpr auto a1 = TensorAccessorArgs<J1 + 3>();
-        const uint32_t b1 = get_arg_val<uint32_t>(6);
-        if (b1 != 0xFFFFFFFFu) {
-            constexpr uint32_t N1 = get_compile_time_arg_val(J1), P1 = get_compile_time_arg_val(J1 + 1),
-                               S1 = get_compile_time_arg_val(J1 + 2);
-            const auto acc1 = TensorAccessor(a1, get_common_arg_val<uint32_t>(5), P1);
-            const uint32_t d1 = get_common_arg_val<uint32_t>(6);
-            for (uint32_t n = 0; n < N1; ++n) {
-                noc_async_read(acc1.get_noc_addr(b1 + n * S1), d1 + n * P1, P1);
-            }
-        }
 #endif
-        noc_async_read_set_trid(0);
-    }
+#if defined(KFT_PF) && !defined(KFT_PF_FIRST)
+    kft_pf();
 #endif
 
     // y from the all-reduce
