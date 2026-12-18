@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+// A core runs a fixed role for the program. Shared workers reuse the FPU for
+// the expansion from the reduced latent. Latent input workers also accumulate
+// ten expert down projections. Gate outputs stay in fp32 through selection.
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/relu.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+
+#include "multi.hpp"
+
+void activate() {
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x3d800000);
+    tanh_tile_init();
+    tanh_tile(0);
+    relu_tile_init();
+    relu_tile(0);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 0, 0);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0x43800000);
+}
+
+template <uint32_t x, uint32_t w, uint32_t kt>
+void dot() {
+    cb_wait_front(w, kt);
+    for (uint32_t k = 0; k < kt; ++k) {
+        matmul_tiles(x, w, k, k, 0);
+    }
+    cb_pop_front(w, kt);
+}
+
+template <uint32_t out>
+void emit() {
+    tile_regs_commit();
+    cb_reserve_back(out, 1);
+    tile_regs_wait();
+    pack_tile(0, out);
+    tile_regs_release();
+    cb_push_back(out, 1);
+}
+
+template <uint32_t x, uint32_t w, uint32_t kt, uint32_t out, bool transpose = false>
+void reused() {
+    cb_wait_front(w, kt);
+    for (uint32_t u = 0; u < batch; ++u) {
+        matmul_init(x, w);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < kt; ++k) {
+            matmul_tiles(x, w, transpose ? k * batch + u : u * kt + k, k, 0);
+        }
+        if constexpr (role == shared && x == 0) {
+            activate();
+        }
+        if constexpr (role == gate && x == 0) {
+            sigmoid_tile_init();
+            sigmoid_tile(0);
+        }
+        emit<out>();
+    }
+    cb_pop_front(w, kt);
+}
+
+void kernel_main() {
+    if constexpr (role != expert) {
+        compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+        cb_wait_front(0, batch * 96);
+        reused<0, 1, 96, 16>();
+        cb_pop_front(0, batch * 96);
+    }
+    if constexpr (role == shared) {
+        cb_wait_front(2, batch * 32);
+        for (uint32_t c = 0; c < 3; ++c) {
+            reused<2, 3, 32, 17, true>();
+        }
+        cb_pop_front(2, batch * 32);
+        cb_wait_front(4, batch * 24);
+        for (uint32_t c = 0; c < 3; ++c) {
+            reused<4, 5, 24, 18>();
+        }
+        cb_pop_front(4, batch * 24);
+    } else {
+        compute_kernel_hw_startup<SrcOrder::Reverse>(2, 3, 17);
+        pack_reconfig_data_format(17);
+        if constexpr (routed) {
+            for (uint32_t u = 0; u < batch; ++u) {
+                cb_wait_front(2, 24);
+                for (uint32_t e = 0; e < 10; ++e) {
+                    matmul_init(2, 3);
+                    tile_regs_acquire();
+                    dot<2, 3, 24>();
+                    activate();
+                    uint32_t score = 0;
+                    MATH(score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+                    binop_with_scalar_tile_init();
+                    mul_unary_tile(0, score);
+                    emit<17>();
+                }
+                cb_pop_front(2, 24);
+            }
+        } else {
+            matmul_init(2, 3);
+            for (uint32_t u = 0; u < batch; ++u) {
+                tile_regs_acquire();
+                for (uint32_t e = 0; e < 10; ++e) {
+                    cb_wait_front(2, 32);
+                    dot<2, 3, 32>();
+                    cb_pop_front(2, 32);
+                }
+                emit<17>();
+            }
+        }
+    }
+}

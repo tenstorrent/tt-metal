@@ -1,0 +1,225 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Batch-parallel shortcut readers and shared/expert workers in one TP4 program."""
+
+import ttnn
+
+from ..dense import BF16, coords, ring, stream
+from ..terminal.head import compute
+from . import EXPERT, GATE, HERE, LATENT, SHARED, layout, ranges
+
+
+def placement(b, routers):
+    mesh = b.mesh_device
+    size = mesh.compute_with_storage_grid_size()
+    free = {(x, y) for y in range(size.y) for x in range(size.x)} - set(b.exclude)
+    banks = stream.bank_workers(mesh)
+    groups = [[] for _ in range(4)]
+    for role in (LATENT, GATE, EXPERT, SHARED):
+        for i, bank in enumerate(banks):
+            for j in range([4, 2, 3, 2][role]):
+                xy = min(free, key=lambda p: (2 * abs(p[1] - bank.y) + abs(p[0] - bank.x), p))
+                free.remove(xy)
+                groups[role].append((ttnn.CoreCoord(*xy), i, j + (2 if role == EXPERT else 0)))
+    assert len(free) >= routers
+    return groups, [ttnn.CoreCoord(*xy) for xy in sorted(free)[:routers]]
+
+
+class Group:
+    _cb = stream._BankStreamOp._cb
+
+    def __init__(self, mesh, role, workers):
+        self.role = role
+        self.workers = workers
+        self.cores = ranges([w[0] for w in workers])
+        self.peers = coords(mesh, [w[0] for w in workers])
+
+    def fragment(self, layer, b, rows, routers, storage):
+        role = self.role
+        n = len(routers)
+        shortcut, scores, selected, latent, acts = storage
+        up = role in (GATE, EXPERT)
+        rt, wt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        row_xy = b.rows[:rows]
+        peers = self.peers if role == SHARED else routers
+        extra = layer.up if up else layer.down if role == LATENT else []
+        for core, bank, r in self.workers:
+            stride = 264 if role == SHARED else 96
+            main = layer.dense[role].buffer_address() if role != EXPERT else 0
+            rt[core.x][core.y] = [
+                bank,
+                r,
+                r * stride,
+                main,
+                selected.buffer_address(),
+                *row_xy,
+                *[t.buffer_address() for t in extra],
+            ]
+            wt[core.x][core.y] = [
+                bank * (3 if role == LATENT else 4) + r,
+                (b.x if role == SHARED else shortcut).buffer_address(),
+                b.partial.buffer_address(),
+                scores.buffer_address(),
+                selected.buffer_address(),
+                (b.normed if role == SHARED else latent).buffer_address(),
+                acts.buffer_address(),
+                b.routed.buffer_address(),
+                *row_xy,
+                *peers,
+            ]
+
+        def kernel(name, config, values):
+            return ttnn.KernelDescriptor(
+                kernel_source=str(HERE / ("multi_" + name + ".cpp")),
+                core_ranges=self.cores,
+                compile_time_args=[role, rows, n],
+                runtime_args=values,
+                config=config,
+            )
+
+        kernels = [
+            kernel("weight", ttnn.ReaderConfigDescriptor(), rt),
+            kernel("traffic", ttnn.WriterConfigDescriptor(), wt),
+            kernel("compute", compute(), []),
+        ]
+        cb = self._cb
+
+        def vec(index, count):
+            return cb(index, BF16, 64, count, tiny=True)
+
+        cbs = []
+        if role != EXPERT:
+            cbs.extend(
+                [
+                    vec(0, rows * 96),
+                    cb(1, BF16, 2048, 96),
+                    cb(16, ttnn.float32, 128, rows, tiny=True) if role == GATE else vec(16, rows),
+                ]
+            )
+        if role == SHARED:
+            cbs.extend(
+                [
+                    vec(2, rows * 32),
+                    cb(3, BF16, 2048, 32),
+                    vec(4, rows * 24),
+                    cb(5, BF16, 2048, 24),
+                    vec(17, rows),
+                    vec(18, rows),
+                ]
+            )
+        else:
+            cbs.extend(
+                [
+                    vec(2, rows * 24 if up else 320),
+                    cb(3, layout.BFP, 1088, 4 * (24 if up else 32)),
+                    vec(17, 1 if up else rows),
+                    cb(6, BF16, 2048, 1),
+                ]
+            )
+            if up:
+                cbs.append(cb(7, BF16, 2048, 1))
+        return cbs, kernels
+
+
+class Routes:
+    _cb = ring.DecodeBoundary._cb
+
+    def __init__(self, b, cores):
+        self.workers = cores
+        self.cores = ranges(cores)
+        self.peers = coords(b.mesh_device, cores)
+
+    def fragment(self, layer, b, batch, old, storage, workers):
+        r = layer.router
+        n = len(self.workers)
+        rows = batch // n
+        cb = self._cb
+        cbs = [
+            cb(3, rows * 18432),
+            cb(5, 6144),
+            cb(6, 2048),
+            cb(7, 6144),
+            cb(8, 4096, ttnn.float32),
+            cb(9, 4096, ttnn.float32),
+            cb(10, 6144),
+            cb(11, 12288, ttnn.float32),
+            cb(14, 6144),
+        ]
+        rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(self.workers):
+            rd[c.x][c.y] = [
+                i,
+                old.buffer_address(),
+                *[s.buffer_address() for s in storage[:3]],
+                r.gamma.buffer_address(),
+                r.bias.buffer_address(),
+                *b.rows[:batch],
+                *workers,
+            ]
+            cm[c.x][c.y] = r.scalars
+        read = ttnn.KernelDescriptor(
+            kernel_source=str(HERE / "multi_route.cpp"),
+            core_ranges=self.cores,
+            compile_time_args=[batch, n]
+            + ttnn.TensorAccessorArgs(r.gamma).get_compile_time_args()
+            + ttnn.TensorAccessorArgs(r.bias).get_compile_time_args(),
+            runtime_args=rd,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+        mix = ttnn.KernelDescriptor(
+            kernel_source=str(HERE.parent / "terminal/readout.cpp"),
+            core_ranges=self.cores,
+            compile_time_args=[rows],
+            runtime_args=cm,
+            config=compute(),
+        )
+        return cbs, [read, mix]
+
+
+def bind_moe(layer, b, site, old, res, out, batch):
+    assignments, routers = placement(b, min(batch, 4))
+    groups = [Group(layer.mesh, i, cores) for i, cores in enumerate(assignments)]
+    shared, gate, down, up = groups
+    router = Routes(b, routers)
+    producers = shared.cores.merge(down.cores)
+    involved = producers.merge(gate.cores).merge(up.cores).merge(router.cores).merge(b.cores)
+    storage = [b.scratch(k, p) for k, p in zip(("shortcut", "scores", "selection", "latent", "acts"), (3, 1, 1, 1, 10))]
+
+    def build():
+        cbs, kernels = b.program(layer.wide, site, shared.peers, res, out, batch, gamma=layer.gamma)
+
+        def add(part):
+            cbs.extend(part[0])
+            kernels.extend(part[1])
+
+        add(router.fragment(layer, b, batch, old, storage, down.peers + gate.peers + up.peers))
+        for group in groups:
+            add(group.fragment(layer, b, batch, router.peers, storage))
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 8)]
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+
+    plan = b.sending_program(build, site, producers, batch, moe=True)
+    tensors = [
+        old,
+        res,
+        layer.wide.gamma,
+        layer.router.gamma,
+        layer.router.bias,
+        layer.gamma,
+        *layer.dense,
+        *layer.up,
+        *layer.down,
+        *storage,
+        *b.tensors(site, moe=True),
+        out,
+    ]
+    return lambda: ttnn.generic_op(tensors, plan), dict(
+        shortcut=storage[0],
+        scores=storage[1],
+        selected=storage[2],
+        latent=storage[3],
+        normalized=b.normed,
+        routed_output=b.routed,
+        ffn_input=b.x,
+        ffn_output=b.update,
+        output=out,
+    )

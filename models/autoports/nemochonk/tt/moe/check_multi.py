@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check one batched shortcut MoE including per-row routing and synchronized replay."""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.fp32 import Checkpoint, snapshot_path
+from ..batch.wide import Boundary
+from ..check_dense import check
+from ..dense import ring
+from ..probe import traced_us
+from . import MoE
+from .multi import bind_moe
+
+
+def unpack(tensor, count):
+    return ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(tensor)[0]), 1024 * count).reshape(count, 1024)
+
+
+def validate(batch, view, gold, pos, bias):
+    good = True
+    selected = unpack(view["selected"], batch)
+    ids = selected.view(torch.int32)[:, :10].long()
+    weights = selected.view(torch.float32)[:, 16:26]
+    probs = unpack(view["scores"], batch).view(torch.float32)
+    expected = gold["expert_ids"][pos]
+    print("routes", ids[0].tolist(), ids[-1].tolist(), "fp32", expected[0].tolist(), expected[-1].tolist())
+    print("weights", weights[0].tolist())
+    same = ids.sort(-1).values == expected.sort(-1).values
+    print("exact sets", same.all(-1).sum().item(), "/", batch)
+    good &= torch.equal(ids.sort().values, (probs + bias).topk(10).indices.sort().values)
+    if good:
+        raw = probs.gather(-1, ids)
+        good &= torch.allclose(weights, raw / raw.sum(-1, keepdim=True) * 3.16, rtol=0.0005, atol=0.0001)
+    for name in ("shortcut", "ffn_input", "routed_output", "ffn_output", "output"):
+        good &= bool(check(name, view[name], gold[name][pos]))
+    return good
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("folder", type=Path)
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--layers", nargs="+", type=int, default=[5])
+    p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
+    a = p.parse_args()
+    torch.set_num_threads(4)
+    ckpt = Checkpoint(snapshot_path())
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        b = Boundary(mesh)
+        for index in a.layers:
+            print("layer", index)
+            model = MoE(mesh, ckpt, index, a.cache)
+            bias = ckpt(f"layers.{index}.router_biases")
+            gold = torch.load(a.folder / f"layer_{index:02d}.pt", weights_only=True, mmap=True)
+            pos = torch.tensor([0, 17, 235, 511, *range(119, 131)])
+            old = b.alloc(9, gold["input"][pos])
+            res = b.alloc(9, gold["post_attention"][pos])
+            for batch in a.batches:
+                print("binding", batch)
+                args = (old, res, b.residuals[1], batch)
+                op, view = bind_moe(model, b, 0, *args)
+                print("launch", batch)
+                op()
+                assert validate(batch, view, gold, pos[:batch], bias)
+                other, _ = bind_moe(model, b, 1, *args)
+                us = traced_us(mesh, lambda: (op(), other()), group=2) / 2
+                print(f"layer {index} B{batch} {us:.3f} us")
+                assert validate(batch, view, gold, pos[:batch], bias)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+#include "ckernel.h"
+#include "ckernel_defs.h"
+#include "multi.hpp"
+constexpr uint32_t row_arg = 8;
+constexpr uint32_t peer_arg = 8 + batch;
+uint64_t addr(uint32_t xy, uint32_t address) { return get_noc_addr(xy >> 16, xy & 65535, address); }
+uint64_t row(uint32_t u, uint32_t offset) { return addr(get_arg_val<uint32_t>(row_arg + u), offset); }
+void wait(uint32_t id, uint32_t n) {
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)), n);
+}
+void signal(uint32_t xy, uint32_t sem) { noc_semaphore_inc(addr(xy, get_semaphore(sem)), 1); }
+template <uint32_t cb, uint32_t kt>
+void gather(uint32_t src) {
+    cb_reserve_back(cb, kt * batch);
+    for (uint32_t u = 0; u < batch; ++u) {
+        noc_async_read(row(u, src), get_write_ptr(cb) + kt * 64 * u, kt * 64);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb, kt * batch);
+}
+template <uint32_t cb, uint32_t size = 64>
+void scatter(uint32_t dst) {
+    cb_wait_front(cb, batch);
+    for (uint32_t u = 0; u < batch; ++u) {
+        noc_async_write(get_read_ptr(cb) + u * size, row(u, dst), size);
+    }
+    noc_async_write_barrier();
+    cb_pop_front(cb, batch);
+}
+
+void kernel_main() {
+    uint32_t slot = get_arg_val<uint32_t>(0);
+    uint32_t src = get_arg_val<uint32_t>(1);
+    uint32_t output = get_arg_val<uint32_t>(2);
+    uint32_t scores = get_arg_val<uint32_t>(3);
+    uint32_t selected = get_arg_val<uint32_t>(4);
+    uint32_t latent_addr = get_arg_val<uint32_t>(5);
+    uint32_t acts = get_arg_val<uint32_t>(6);
+    uint32_t target = get_arg_val<uint32_t>(7);
+    uint32_t leader = get_arg_val<uint32_t>(row_arg);
+    if constexpr (role != expert) {
+        wait(1, role == shared ? 1 : routers);
+        gather<0, 96>(src);
+    }
+    if constexpr (role == shared) {
+        cb_reserve_back(2, 32 * batch);
+        cb_wait_front(16, batch);
+        for (uint32_t i = 0; i < 32; ++i) {
+            auto dst = addr(get_arg_val<uint32_t>(peer_arg + i), get_write_ptr(2) + slot * 64 * batch);
+            noc_async_write(get_read_ptr(16), dst, 64 * batch);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(16, batch);
+        for (uint32_t i = 0; i < 32; ++i) {
+            signal(get_arg_val<uint32_t>(peer_arg + i), 2);
+        }
+        noc_async_atomic_barrier();
+        wait(2, 32);
+        cb_push_back(2, 32 * batch);
+        for (uint32_t i = 0; i < 3; ++i) {
+            scatter<17>(output + slot * 192 + i * 64);
+        }
+        signal(leader, 0);
+        noc_async_atomic_barrier();
+        wait(6, 1);
+        gather<4, 24>(latent_addr);
+        for (uint32_t i = 0; i < 3; ++i) {
+            scatter<18>(target + slot * 192 + i * 64);
+        }
+        signal(leader, 7);
+    }
+    if constexpr (role == latent || role == gate) {
+        if constexpr (role == latent) {
+            scatter<16>(latent_addr + slot * 64);
+        } else {
+            scatter<16, 128>(scores + (slot / 4 * 2 + slot % 4) * 128);
+        }
+        for (uint32_t r = 0; r < routers; ++r) {
+            signal(get_arg_val<uint32_t>(peer_arg + r), 2);
+        }
+        noc_async_atomic_barrier();
+    }
+    if constexpr (routed) {
+        wait(4, routers);
+        gather<2, 24>(latent_addr);
+        cb_reserve_back(7, 1);
+        for (uint32_t u = 0; u < batch; ++u) {
+            noc_async_read(row(u, selected + 64), get_write_ptr(7) + u * 64, 64);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        auto weights = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(7));
+        for (uint32_t u = 0; u < batch; ++u) {
+            for (uint32_t e = 0; e < 10; ++e) {
+                ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, weights[u * 16 + e]);
+                cb_wait_front(17, 1);
+                noc_async_write(get_read_ptr(17), row(u, acts + e * 2048 + slot * 64), 64);
+                noc_async_write_barrier();
+                cb_pop_front(17, 1);
+            }
+            signal(get_arg_val<uint32_t>(peer_arg), 5);
+            noc_async_atomic_barrier();
+            wait(5, u + 1);
+        }
+    }
+    if constexpr (role == latent) {
+        for (uint32_t u = 0; u < batch; ++u) {
+            wait(5, u + 1);
+            cb_reserve_back(2, 320);
+            noc_async_read(row(u, acts), get_write_ptr(2), 20480);
+            noc_async_read_barrier();
+            cb_push_back(2, 320);
+        }
+        scatter<17>(output + 6144 + slot * 64);
+        signal(leader, 0);
+    }
+    noc_async_atomic_barrier();
+}
