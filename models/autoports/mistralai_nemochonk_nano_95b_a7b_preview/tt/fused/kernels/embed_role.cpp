@@ -18,6 +18,7 @@ namespace {
 constexpr uint32_t cb_e = get_named_compile_time_arg_val("emb_cb_e");
 constexpr uint32_t cb_x = get_named_compile_time_arg_val("emb_cb_x");
 constexpr uint32_t cb_tok = get_named_compile_time_arg_val("emb_cb_tok");
+constexpr uint32_t cb_row = get_named_compile_time_arg_val("emb_cb_row");
 constexpr uint32_t R = get_named_compile_time_arg_val("emb_R");
 constexpr uint32_t RT = get_named_compile_time_arg_val("emb_RT");
 constexpr uint32_t F = get_named_compile_time_arg_val("emb_F");
@@ -53,18 +54,24 @@ void kernel_main() {
     volatile tt_l1_ptr int32_t* toks = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scratch);
     const InterleavedAddrGen<true> emb_gen = {.bank_base_address = emb_addr, .page_size = emb_row};
     tr.mark(0x701);
+    // DRAM reads keep the source's 64 B alignment, so read each user's contiguous slice into a staging row, then
+    // scatter its 32 B runs locally (L1 to L1 needs 16 B alignment only)
+    const uint32_t stage = get_write_ptr(cb_row);
+    const uint64_t me = get_noc_addr(my_x[noc_index], my_y[noc_index], 0);
     for (uint32_t b = 0; b < B; ++b) {
         int32_t t = toks[b];
         if (t < 0) {
             t = 0;  // inactive row: any valid row (its results are never used)
         }
         const uint32_t rt = b / R, r = b % R;
-        const uint64_t row = get_noc_addr((uint32_t)t, emb_gen);
+        noc_async_read(get_noc_addr((uint32_t)t, emb_gen) + d0 * 2, stage, nd * 2);
+        noc_async_read_barrier();
         for (uint32_t k = 0; k < nd; k += 16) {
             const uint32_t d = d0 + k;
             const uint32_t off = (d >> 5) * 32 * R + ((d >> 4) & 1) * 16 * R + r * 16 - h_off + rt * F * 1024;
-            noc_async_read(row + d * 2, base + off * 2, 32);
+            noc_async_write(stage + k * 2, me | (base + off * 2), 32);
         }
+        noc_async_write_barrier();
     }
     noc_async_read_barrier();
     tr.mark(0x702);

@@ -114,15 +114,16 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 //   0 kind (0 unicast, 1 multicast rectangle incl. or excl. this core, see 7), 1 x0, 2 y0, 3 x1, 4 y1 (virtual,
 //   NOC0 order; unicast uses x0,y0), 5 data address (resolve_addr; already offset to this producer's slice),
 //   6 semaphore on the destination(s) (resolve_sem), 7 number of destinations (multicast) | (loopback << 16), 8 first tile (of this
-//   producer's output) the entry covers, 9 tile count, 10 row-tile stride on the destination in bytes.
+//   producer's output) the entry covers, 9 tile count, 10 row-tile stride on the destination in bytes,
+//   11 row-tile mask (bit rt: the entry takes row tile rt; 0 = all row tiles).
 // Kind 2 (KIND_DRAM_TILES, streamer only): the output goes to a DRAM-interleaved TILE tensor of 32x32 tiles
 // (fp32/bf16 as the producer's out CB): addr = the tensor's base, x0 = the global tile index of the entry's first tile,
 // y0 = number of DRAM banks, x1 = page (tile) bytes; batch row rt*R + r lands on row rt*R + r of the 32x32 tile
 // (B <= 16); no semaphore (the consumer is a later program).
-constexpr uint32_t DEST_WORDS = 11;
+constexpr uint32_t DEST_WORDS = 12;
 constexpr uint32_t KIND_DRAM_TILES = 2;
 struct Dest {
-    uint32_t kind, x0, y0, x1, y1, addr, sem, ndest, first, count, row_stride;
+    uint32_t kind, x0, y0, x1, y1, addr, sem, ndest, first, count, row_stride, rt_mask;
     FORCE_INLINE void load(ArgCursor& c) {
         kind = c.next();
         x0 = c.next();
@@ -138,7 +139,9 @@ struct Dest {
         first = c.next();
         count = c.next();
         row_stride = c.next();
+        rt_mask = c.next();
     }
+    FORCE_INLINE bool takes_rt(uint32_t rt) const { return rt_mask == 0 || ((rt_mask >> rt) & 1); }
     FORCE_INLINE bool loopback() const { return (ndest >> 16) != 0; }
     FORCE_INLINE uint32_t num() const { return ndest & 0xFFFF; }
     // Write `bytes` from local L1 `src` to offset `off` of the destination buffer (no completion wait).

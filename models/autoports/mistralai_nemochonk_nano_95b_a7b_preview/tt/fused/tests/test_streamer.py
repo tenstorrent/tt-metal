@@ -114,7 +114,7 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
                      96 * tb_out)]
 
     if experts is None:
-        st.add_job(Job("w1", w1, act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU | EPI_ROUND, True, ct, dests1))
+        st.add_job(Job("w1", w1, act1, s_act1, 1, out1, w1_epi(), True, ct, dests1))
     else:
         # routed-expert path: the reader takes the expert number from an L1 word on each streamer core
         idx = torch.full((S, 8), e_sel, dtype=torch.int32)
@@ -124,7 +124,7 @@ def build(mesh, B, per_bank, w1, w2, x, trace=True, experts=None, e_sel=0):
                                 mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         prog.io_tensors.append(idx_t)
         s_idx = prog.sem("idx", scores, initial=1)
-        st.add_job(Job("w1", experts[0], act1, s_act1, 1, out1, EPI_CLAMPED_SQ_RELU | EPI_ROUND, True, ct, dests1,
+        st.add_job(Job("w1", experts[0], act1, s_act1, 1, out1, w1_epi(), True, ct, dests1,
                        experts=len(experts), expert_weight=lambda chip, e: experts[e], index_sem=s_idx,
                        index_addr=idx_t.buffer_address()))
     st.add_job(Job("w2", w2, act2, s_act2, 1, out2, EPI_NONE, True, ct, dests2))
@@ -166,7 +166,18 @@ def keep_bits(w, k):
     return (torch.round(g / q) * q).reshape(o, i).float()
 
 
+def w1_epi():
+    """NCF_EPI=none: the w1 job only rounds (isolates the matvec from the SFPU activation)."""
+    import os
+
+    return EPI_ROUND if os.environ.get("NCF_EPI") == "none" else EPI_CLAMPED_SQ_RELU | EPI_ROUND
+
+
 def csr(x):
+    import os
+
+    if os.environ.get("NCF_EPI") == "none":
+        return x
     return torch.relu(16 * torch.tanh(x / 16)) ** 2
 
 
@@ -278,7 +289,7 @@ def main():
         if os.environ.get("NCF_W2_EYE"):  # y[:, :N1] = round(csr(x w1)): per-matvec gain = sqrt(gain of csr)
             hq = csr(xd @ w1d.T)
             gh = gain(y[:, :N1], hq)
-            print(f"RES w1 matvec gain {gh ** 0.5:.5f} (csr output gain {gh:.5f})", flush=True)
+            print(f"RES w1 out gain {gh:.5f} (matvec gain {gh if os.environ.get('NCF_EPI') == 'none' else gh ** 0.5:.5f})", flush=True)
         g, gf = gain(y, yq), gain(y, yf)
         ok = abs(g - 1) <= GAIN_TOL and abs(gf - 1) <= GAIN_TOL
         print(f"RES gain(ls) vs fp64 golden={g:.5f} vs fp64 model={gf:.5f} tol {GAIN_TOL} -> {'PASS' if ok else 'FAIL'}",

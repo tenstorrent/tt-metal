@@ -260,6 +260,9 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
         cb_wait_front(C::sq, C::NA);
         cb_wait_front(C::j, 1);
         cb_reserve_back(C::part, C::RT);
+        // compute-kernel inits do not reconfigure unpacker formats here (no sentinel): switch srcA/srcB from the
+        // unpack-to-dest fp32 operands to the matmul operands explicitly, and back before the next copies
+        reconfig_data_format(C::j, C::sq);
         matmul_init(C::sq, C::j);
         for (uint32_t r = 0; r < C::RT; ++r) {
             tile_regs_acquire();
@@ -280,6 +283,7 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
         cb_wait_front(C::p, 1);
         cb_reserve_back(C::rs, C::RT);
         for (uint32_t r = 0; r < C::RT; ++r) {
+            reconfig_data_format(C::parts, C::p);
             matmul_init(C::p, C::parts);  // again per row tile: the rsqrt SFPU init below changes math state
             tile_regs_acquire();
             for (uint32_t h = 0; h < C::H; ++h) {
@@ -303,6 +307,7 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
         }
         tr.mark(0x33);
         // normalize
+        reconfig_data_format_srca(C::a);
         cb_wait_front(C::a, C::NA);
         cb_wait_front(C::rs, C::RT);
         cb_wait_front(C::gamma, C::NA);
@@ -318,8 +323,10 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
                 copy_init(C::gamma);
                 copy_tile(C::gamma, i, 2);
                 if constexpr (C::debug >= 5) {
+                    reconfig_data_format_srca(C::parts);
                     copy_init(C::parts);
                     copy_tile(C::parts, (C::debug - 5) * C::RT + r, 1);
+                    reconfig_data_format_srca(C::a);
                 }
                 if constexpr (C::debug == 0) {
                     MATH(({

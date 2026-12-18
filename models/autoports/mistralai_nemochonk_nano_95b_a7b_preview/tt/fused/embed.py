@@ -33,6 +33,7 @@ class Embed:
         self.cb_e = prog.cb("emb.e", hc, ttnn.bfloat16, p.RT * p.F)
         self.tok_bytes = max(32, p.B * 4)
         self.cb_tok = prog.cb("emb.tok", hc, ttnn.uint32, 1, page=self.tok_bytes)
+        self.cb_row = prog.cb("emb.row", hc, ttnn.bfloat16, 1, page=D // p.H * 2)
 
     def role(self):
         p = self.plan
@@ -47,7 +48,7 @@ class Embed:
         return self.prog.add_role(Role(
             name="embed",
             source=f"{KERNEL_DIR}/embed_role.cpp",
-            named=dict(emb_cb_e=self.cb_e, emb_cb_x=self.cb_x, emb_cb_tok=self.cb_tok, emb_R=p.R, emb_RT=p.RT,
+            named=dict(emb_cb_e=self.cb_e, emb_cb_x=self.cb_x, emb_cb_tok=self.cb_tok, emb_cb_row=self.cb_row, emb_R=p.R, emb_RT=p.RT,
                        emb_F=p.F),
             variants=[Variant(cores=p.cores)],
             fp32_dest=True,

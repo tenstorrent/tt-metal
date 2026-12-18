@@ -55,15 +55,17 @@ class Dest:
     first: int = 0
     count: int = 0
     row_stride: int = 0
+    rt_mask: int = 0  # bit rt: this entry takes row tile rt (0 = all)
 
     def words(self):
         w = [self.kind, self.x0, self.y0, self.x1, self.y1, self.addr, self.sem,
-             self.ndest | (self.loopback << 16), self.first, self.count, self.row_stride]
+             self.ndest | (self.loopback << 16), self.first, self.count, self.row_stride, self.rt_mask]
         assert len(w) == DEST_WORDS
         return w
 
 
 KIND_DRAM_TILES = 2
+MAX_DESTS = 8  # kernels/streamer.hpp
 
 
 def dram_tiles_dest(tensor, first_global_tile, first, count, mesh):
@@ -95,6 +97,8 @@ class Job:
     # expert_weight(chip, e) -> [N, K]; `weight` is then only the shape reference.
     experts: int = 0
     expert_weight: object = None
+    # output tiles per streamer core (default: equal split); lets N tile counts that do not divide evenly stream
+    split: object = None
     index_sem: int = NO_SEM
     index_addr: int = 0
 
@@ -162,22 +166,30 @@ class Streamers:
         self.jobs.append(job)
         return job
 
-    def nt(self, job):
+    def nts(self, job):
+        """Output tiles of each streamer core."""
         n = self._chip_weight(job, 0).shape[0] // 32
+        if job.split is not None:
+            if len(job.split) != len(self.cores) or sum(job.split) != n:
+                raise ValueError(f"{job.name}: split {job.split} does not cover {n} tiles on {len(self.cores)} cores")
+            return list(job.split)
         if n % len(self.cores):
             raise ValueError(f"{job.name}: {n} N tiles do not split over {len(self.cores)} streamer cores")
-        return n // len(self.cores)
+        return [n // len(self.cores)] * len(self.cores)
+
+    def n0(self, job, ci):
+        return sum(self.nts(job)[:ci])
 
     @staticmethod
     def _chip_weight(job, chip):
         return job.weight[chip] if isinstance(job.weight, (list, tuple)) else job.weight
 
-    def _job_shape(self, job):
+    def _job_shape(self, job, ci=0):
         w = self._chip_weight(job, 0)
         N, K = w.shape
-        kt, nt = K // 32, self.nt(job)
-        if nt % job.ct:
-            raise ValueError(f"{job.name}: ct {job.ct} does not divide nt {nt}")
+        kt, nt = K // 32, self.nts(job)[ci]
+        if any(n % job.ct for n in self.nts(job)):
+            raise ValueError(f"{job.name}: ct {job.ct} does not divide every core's tiles {self.nts(job)}")
         if self.block_tiles % job.ct:
             raise ValueError(f"{job.name}: ct {job.ct} does not divide block {self.block_tiles}")
         kb = self.block_tiles // job.ct
@@ -188,8 +200,8 @@ class Streamers:
         return kt, nt, job.ct, kb
 
     # ------------------------------------------------------------------ weights
-    def _job_tiles(self, job):
-        kt, nt, _, _ = self._job_shape(job)
+    def _job_tiles(self, job, ci=0):
+        kt, nt, _, _ = self._job_shape(job, ci)
         return kt * nt * max(1, job.experts)
 
     def _core_stream(self, job, chip, ci):
@@ -199,8 +211,8 @@ class Streamers:
         return self._core_stream_w(job, self._chip_weight(job, chip), ci)
 
     def _core_stream_w(self, job, w, ci):
-        kt, nt, ct, kb = self._job_shape(job)
-        n0 = ci * nt
+        kt, nt, ct, kb = self._job_shape(job, ci)
+        n0 = self.n0(job, ci)
         wc = w[n0 * 32:(n0 + nt) * 32].float()
         # [G, ct, 32 rows, KB, kb, 32 cols] -> [G, KB, kb, ct, 32, 32]: for group g, for K block, kb x ct tiles [k][c]
         t = wc.reshape(nt // ct, ct, 32, kt // kb, kb, 32).permute(0, 3, 4, 1, 2, 5)
@@ -214,10 +226,9 @@ class Streamers:
         chips = len(self.prog.chips)
         self.core_offset = {}  # core index -> tile offset in its bank
         bank_tiles = [0] * nbanks
-        cnt = sum(self._job_tiles(j) for j in self.jobs)  # tiles per core (same for every core and chip)
         for ci, (b, c) in enumerate(self.placement):
             self.core_offset[ci] = bank_tiles[b]
-            bank_tiles[b] += cnt
+            bank_tiles[b] += sum(self._job_tiles(j, ci) for j in self.jobs)
         T = max(bank_tiles)
         self.bank_tiles = T
         full = torch.zeros(chips, nbanks, T * 32, 32, dtype=torch.float32)
@@ -254,34 +265,34 @@ class Streamers:
         job = next(j for j in self.jobs if j.name == job_name)
         if job.experts:
             raise ValueError("expert jobs are addressed by expert index")
-        kt, nt, ct, kb = self._job_shape(job)
-        out = torch.zeros(nt * len(self.cores), kt, 2, dtype=torch.int64)
+        out = torch.zeros(sum(self.nts(job)), self._job_shape(job)[0], 2, dtype=torch.int64)
         for ci, (b, c) in enumerate(self.placement):
+            kt, nt, ct, kb = self._job_shape(job, ci)
+            n0 = self.n0(job, ci)
             base = self.core_offset[ci]
             for j in self.jobs:
                 if j is job:
                     break
-                base += self._job_tiles(j)
+                base += self._job_tiles(j, ci)
             i = base
             for g in range(nt // ct):
                 for kblk in range(kt // kb):
                     for kk in range(kb):
                         for cc in range(ct):
-                            out[ci * nt + g * ct + cc, kblk * kb + kk] = torch.tensor([b, i])
+                            out[n0 + g * ct + cc, kblk * kb + kk] = torch.tensor([b, i])
                             i += 1
         return out
 
     def weight_bytes_per_chip(self):
         """Bytes each chip streams per program (one expert per expert job)."""
-        return sum(self._job_shape(j)[0] * self._job_shape(j)[1] for j in self.jobs) * len(self.cores) * tile_bytes(
-            self.wdtype
-        )
+        return sum(self._job_shape(j, ci)[0] * self._job_shape(j, ci)[1]
+                   for j in self.jobs for ci in range(len(self.cores))) * tile_bytes(self.wdtype)
 
     # ------------------------------------------------------------------ runtime args
-    def _job_table(self):
+    def _job_table(self, ci):
         words = [len(self.jobs)]
         for j in self.jobs:
-            kt, nt, ct, kb = self._job_shape(j)
+            kt, nt, ct, kb = self._job_shape(j, ci)
             words += [kt, nt, ct, kb, j.act_cb, j.act_sem, j.act_count, j.out_cb, j.epi,
                       FLAG_POP_ACT if j.pop_act else 0]
         assert len(words) == 1 + JOB_WORDS * len(self.jobs)
@@ -295,7 +306,7 @@ class Streamers:
         segs = []
         off = self.core_offset[ci]
         for j in self.jobs:
-            kt, nt, _, _ = self._job_shape(j)
+            kt, nt, _, _ = self._job_shape(j, ci)
             blocks = kt * nt // self.block_tiles
             addr = self.weight_tensor.buffer_address() + off * tb
             if j.experts:
@@ -304,7 +315,7 @@ class Streamers:
                 segs[-1][2] += blocks
             else:
                 segs.append([addr, b, blocks, NO_SEM, 0, 0])
-            off += self._job_tiles(j)
+            off += self._job_tiles(j, ci)
         words = [len(segs)]
         for sg in segs:
             words += sg
@@ -315,8 +326,8 @@ class Streamers:
         words = []
         for j in self.jobs:
             ds = j.dests(chip, ci, core) if j.dests is not None else []
-            if len(ds) > 4:
-                raise ValueError("at most 4 destinations per job")
+            if len(ds) > MAX_DESTS:
+                raise ValueError(f"at most {MAX_DESTS} destinations per job and core")
             words.append(len(ds))
             for d in ds:
                 words += d.words()
@@ -335,7 +346,12 @@ class Streamers:
             variants.append(Variant(cores=v0, ncrisc_noc=ttnn.NOC.NOC_0))
         if v1:
             variants.append(Variant(cores=v1, ncrisc_noc=ttnn.NOC.NOC_1))
-        table = self._job_table()
+        def table(chip, core):
+            return self._job_table(self._cidx[(core.x, core.y)])
+
+        def brisc(chip, core):
+            return table(chip, core) + self._dests(chip, core)
+
         role = Role(
             name=self.name,
             source=f"{KERNEL_DIR}/streamer_role.cpp",
@@ -343,7 +359,6 @@ class Streamers:
             variants=variants,
             fidelity=ttnn.MathFidelity.LoFi,
             fp32_dest=True,
-            common={"brisc": table, "trisc": table},
-            per_core={"ncrisc": self._segments, "brisc": self._dests},
+            per_core={"ncrisc": self._segments, "brisc": brisc, "trisc": table},
         )
         return self.prog.add_role(role)

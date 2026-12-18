@@ -67,6 +67,7 @@ struct Job {
 //   0 DRAM address (offset in the bank), 1 bank id, 2 blocks, 3 index-ready semaphore (resolve_sem; NO_SEM =
 //   static segment), 4 index L1 address (uint32 expert id), 5 bytes per index step (address += id * step)
 constexpr uint32_t SEG_WORDS = 6;
+constexpr uint32_t MAX_DESTS = 8;  // destinations per job and core
 
 #if defined(COMPILE_FOR_NCRISC)
 template <uint32_t w_cb, uint32_t block_tiles, uint32_t max_inflight, uint32_t vc>
@@ -127,7 +128,7 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
 #endif
 
 // ---------------------------------------------------------------- BRISC: activation hand-off and output sends
-// Per-core runtime args at the cursor: per job, num_dests then DEST_WORDS per destination (fused_common.hpp Dest).
+// Per-core runtime args: the job table, then per job num_dests (<= MAX_DESTS) and DEST_WORDS per destination.
 // Destinations cover tile ranges of this core's nt output tiles aligned to the job's ct groups.
 #if defined(COMPILE_FOR_BRISC)
 template <uint32_t RT>
@@ -144,7 +145,7 @@ FORCE_INLINE void writer(ArgCursor jobs, ArgCursor pc, Tracer& tr) {
             tr.mark(0x200 + j);
         }
         const uint32_t ndest = pc.next();
-        Dest dests[4];
+        Dest dests[MAX_DESTS];
         for (uint32_t d = 0; d < ndest; ++d) {
             dests[d].load(pc);
         }
@@ -167,6 +168,9 @@ FORCE_INLINE void writer(ArgCursor jobs, ArgCursor pc, Tracer& tr) {
                         const uint32_t n = e.x0 + (t0 - e.first) + c;
                         const uint32_t a = e.addr + (n / e.y0) * e.x1;
                         for (uint32_t rt = 0; rt < RT; ++rt) {
+                            if (!e.takes_rt(rt)) {
+                                continue;
+                            }
                             const uint32_t s0 = src + (rt * job.ct + c) * out_tile_bytes;
                             const uint32_t roff = rt * run;  // rows rt*R.. of the 32x32 tile (16 elements per row)
                             noc_async_write(s0, get_noc_addr_from_bank_id<true>(n % e.y0, a + roff), run);
@@ -178,7 +182,9 @@ FORCE_INLINE void writer(ArgCursor jobs, ArgCursor pc, Tracer& tr) {
                 }
                 const uint32_t off = (t0 - e.first) * out_tile_bytes;
                 for (uint32_t rt = 0; rt < RT; ++rt) {
-                    e.write(src + rt * job.ct * out_tile_bytes, off + rt * e.row_stride, job.ct * out_tile_bytes);
+                    if (e.takes_rt(rt)) {
+                        e.write(src + rt * job.ct * out_tile_bytes, off + rt * e.row_stride, job.ct * out_tile_bytes);
+                    }
                 }
                 if (t0 + job.ct == e.first + e.count) {
                     e.signal();
