@@ -9,15 +9,15 @@ import torch.nn.functional as F
 
 import ttnn
 
-from ....reference.fp32 import Checkpoint, rms, snapshot_path
+from ....reference.fp32 import Checkpoint, rms, snapshot_path, unpack
 from ...gdp.check_connection import upload
 from ...probe import traced_us
 from ...runtime import Runtime
-from .. import MoE
+from .. import MoE, layout
 from .grouped import bind_experts
 
 
-def run(mesh, layer, gold, w, rows):
+def run(mesh, layer, gold, w, rows, raw):
     rt = Runtime(mesh, sampler=False)
     ids = gold["expert_ids"][:rows]
     data = torch.zeros(rows, 32, dtype=torch.int32)
@@ -67,6 +67,32 @@ def run(mesh, layer, gold, w, rows):
         expected[0, :4].tolist(),
         flush=True,
     )
+    if relative >= 0.02:
+        print("by row", ((actual - expected).norm(dim=1) / expected.norm(dim=1)).tolist())
+        print("maxabs", d[:, :768].abs().amax(1).tolist()[:160])
+        torch.save(dict(out=d, parts=parts), "diagnose.pt")
+        lib = layout.native()
+        for expert in ids.flatten().unique():
+            ix = (ids.flatten() == expert).nonzero().flatten()
+            if len(ix) < 2:
+                continue
+
+            def get_matrix(n):
+                key = f"experts.{expert.item()}.w{n}.weight"
+                return unpack(raw(key), raw(key + "_scale"), lib)
+
+            z = F.linear(x[ix // 10], get_matrix(1)[:1024])
+            act = (z / 16).tanh().relu().square() * 256
+            exp = F.linear(act, get_matrix(2)[:, :1024])
+            print(
+                "id",
+                expert.item(),
+                ix.tolist(),
+                "up",
+                (d[ix, 800:832].float() - act[:, :32]).norm(dim=1).tolist(),
+                "down",
+                ((parts[0, ix] - exp).norm(dim=1) / exp.norm(dim=1)).tolist(),
+            )
     assert relative < 0.02
     elapsed = traced_us(mesh, op, group=3)
     assert torch.equal(parts, get())
@@ -99,7 +125,7 @@ def main():
     try:
         layer = MoE(mesh, ckpt, a.layer, a.cache)
         for rows in a.rows:
-            run(mesh, layer, gold, w, rows)
+            run(mesh, layer, gold, w, rows, lambda name: ckpt.raw(f"layers.{a.layer}." + name))
     finally:
         ttnn.close_mesh_device(mesh)
 
