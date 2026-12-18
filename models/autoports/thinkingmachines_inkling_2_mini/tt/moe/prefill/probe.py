@@ -20,7 +20,7 @@ from ..program import pack
 from .program import program
 
 
-def check(mesh, root, visit, sizes, failures):
+def check(mesh, root, visit, sizes, failures, exact):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -68,7 +68,7 @@ def check(mesh, root, visit, sizes, failures):
         records = ttnn.allocate_tensor_on_device(
             ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        desc = program(inputs, weights, out, rows, records=records)
+        desc = program(inputs, weights, out, rows, records=records, exact=exact)
         counts = ids[select].flatten().bincount(minlength=128)
         waves = int((((counts + 31) // 32).sum() + 7) // 8)
         floor = ((counts > 0).sum().item() * 3 * 288 * 2304 + 128 * 2304) * 2 / 512000
@@ -79,6 +79,8 @@ def check(mesh, root, visit, sizes, failures):
         delta = device[:, :n] - decoder[:, :n]
         print("decoder delta", float(delta.abs().max()), "rank rel", stats(device[:, :n], decoder[:, :n])[0])
         assert stats(device[:, :n], decoder[:, :n])[0] < 1e-4
+        if exact:
+            torch.testing.assert_close(device[:, :n], decoder[:, :n], rtol=0, atol=0)
         routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
         actual = routes.reshape(4, -1, 2, 16, 2, 16).transpose(3, 4).reshape(4, -1, 64, 16)[:, :, :32]
         actual = actual.reshape(4, -1, 16)[:, :rows]
@@ -140,6 +142,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0])
     ap.add_argument("--rows", nargs="+", type=int, default=[32, 128, 512, 579, 2048])
+    ap.add_argument("--exact", action="store_true")
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -151,7 +154,7 @@ def main():
         validate_grid(mesh, root)
         failures = []
         for visit in args.visits:
-            check(mesh, root, visit, args.rows, failures)
+            check(mesh, root, visit, args.rows, failures, args.exact)
         assert not failures, failures
     finally:
         ttnn.close_mesh_device(mesh)

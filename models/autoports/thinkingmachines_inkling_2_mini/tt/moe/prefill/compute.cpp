@@ -26,6 +26,22 @@ inline void tilize_rows() {
 }
 
 #ifdef TRISC_PACK
+#ifdef INK_MOE_EXACT
+template <bool Restore>
+inline void copy_partial(const volatile Plan* plan, uint32_t block, float* tile, float* dense) {
+    const uint32_t length = plan->length[block];
+    for (uint32_t i = 0; i < length; ++i) {
+        const uint32_t pos = plan->items[block][i].token;
+        auto* slot = tile + (i / 16) * 512 + (i % 16) * 16;
+        auto* row = dense + (pos / 16) * 512 + (pos % 16) * 16;
+        for (uint32_t f = 0; f < 2; ++f) {
+            auto* src = (Restore ? row : slot) + f * 256;
+            auto* dst = (Restore ? slot : row) + f * 256;
+            __riscv_vse32_v_f32m4(dst, __riscv_vle32_v_f32m4(src, 16), 16);
+        }
+    }
+}
+#else
 inline void scatter_add(const volatile Plan* plan, const float* partial, float* output, uint32_t wave) {
     // A slot holds a 32x32 tile for one expert. Token order is compact
     // within each slot, but the dense output uses original token positions.
@@ -44,6 +60,7 @@ inline void scatter_add(const volatile Plan* plan, const float* partial, float* 
         }
     }
 }
+#endif
 #endif
 }  // namespace ink::moe::prefill
 
@@ -91,18 +108,46 @@ void kernel_main() {
         x.pop_front(72);
 
         activation.wait_front(72);
+#ifndef INK_MOE_EXACT
         reconfig_data_format<SrcOrder::Reverse>(47, 48);
         matmul_block_init(47, 48);
+#endif
         for (uint32_t slot = 0; slot < 8; ++slot) {
+#ifdef INK_MOE_EXACT
+            // Restore each token's accumulator before its first dot product
+            // for this expert. This preserves the decoder's FP32 sum order.
+            DataflowBuffer prior(51);
+            prior.reserve_back(1);
+#ifdef TRISC_PACK
+            auto* dense = reinterpret_cast<float*>(result.get_write_ptr() << 4);
+            auto* plan = reinterpret_cast<const volatile Plan*>(plan_addr);
+            copy_partial<true>(plan, wave * 8 + slot, reinterpret_cast<float*>(prior.get_write_ptr() << 4), dense);
+#endif
+            prior.push_back(1);
+#endif
             tile_regs_acquire();
+#ifdef INK_MOE_EXACT
+            load_scalar_tile<51>(0);
+            reconfig_data_format<SrcOrder::Reverse>(47, 48);
+            matmul_block_init(47, 48);
+#endif
             weights.wait_front(9);
             for (uint32_t j = 0; j < 9; ++j) {
                 matmul_block(47, 48, slot * 9 + j, j, 0, 0, 1, 1, 1);
             }
             weights.pop_front(9);
             store_tiles<49>();
+#ifdef INK_MOE_EXACT
+            partial.wait_front(1);
+            [[maybe_unused]] const auto ptr = partial.get_tile_address(0);
+#ifdef TRISC_PACK
+            copy_partial<false>(plan, wave * 8 + slot, reinterpret_cast<float*>(ptr), dense);
+#endif
+            partial.pop_front(1);
+#endif
         }
         activation.pop_front(72);
+#ifndef INK_MOE_EXACT
         // UNPACK waits for all eight packs to retire before sending the
         // address to PACK. Only PACK reuses this memory on the next wave.
         partial.wait_front(8);
@@ -115,6 +160,7 @@ void kernel_main() {
             wave);
 #endif
         partial.pop_front(8);
+#endif
     }
     meta.pop_front(plan_pages);
     result.push_back(tiles);

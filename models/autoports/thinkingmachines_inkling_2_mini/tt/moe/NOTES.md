@@ -17,7 +17,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 16:10 | Confirm baseline exchange at 1368 KiB | 0.05 | 0.07 | 1f5c9e068cd measured 2.116–2.119, 3.423–3.428 and 10.369–10.379 ms for visits 0 and 5 at 128, 512 and 2048 positions. Shared prefixes matched exactly. Visit 23 exceeded the strict check, see below. |
 | 16:16 | Router accumulation | 0.10 | 0.07 | Three 24-tile dot products with an FP32 SFPU sum reproduced both near ties at visits 18 and 23. Removed the experiment and retained all acceptance checks. |
 | 16:20 | Attribute numerical differences | 0.10 | 0.04 | 75c913454f9 added a rank comparison using the on-device expert choices in the packed CPU model. Awaiting device. |
-| 16:40 | Profile and split DRAM readers | 0.22 | active | Alternate test only. Route gate and up streams for selected worker rows via writer NoC. |
+| 16:40 | Profile and split DRAM readers | 0.22 | 0.15 | f02957a74d6, opt-in only. Gate and up reads on the writer for 2–4 worker rows reduced median worker time from 97.8 to 91.5–93.0 µs at B1. At B16, two rows reduced visits 0 and 5 from 686.62/582.22 to 623.00/532.52 µs. Outputs identical across all tested variants. |
+| 16:50 | Match decoder expert sums | 0.16 | active | Gather current FP32 partial before each expert contribution and scatter updated values. |
 
 ### Device results on 8f3296e606b
 

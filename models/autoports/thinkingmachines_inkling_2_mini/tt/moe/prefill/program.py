@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def program(x, weights, out, rows, *, records=None):
+def program(x, weights, out, rows, *, records=None, exact=False):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
     if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
@@ -20,7 +20,9 @@ def program(x, weights, out, rows, *, records=None):
         raise ValueError("Expected tiled FP32 rank output")
     coords, cores = workers(72)
     compute = fp32_compute_config(
-        math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        unpack_to_dest_fp32=FP32_COPIES + ((51,) if exact else ()),
+        math_approx_mode=False,
     )
     compute.enable_trisc2_rvv = True
     addresses = [w.buffer_address() for w in weights]
@@ -43,7 +45,14 @@ def program(x, weights, out, rows, *, records=None):
                 [(c, [x.buffer_address(), out.buffer_address(), i, rows, *extra]) for i, c in enumerate(coords)],
                 [("INK_MOE_RECORDS", "1")] if debug else [],
             ),
-            kernel("../moe/prefill/compute.cpp", cores, [], compute, [(c, [i, rows]) for i, c in enumerate(coords)]),
+            kernel(
+                "../moe/prefill/compute.cpp",
+                cores,
+                [],
+                compute,
+                [(c, [i, rows]) for i, c in enumerate(coords)],
+                [("INK_MOE_EXACT", "1")] if exact else [],
+            ),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
@@ -58,7 +67,8 @@ def program(x, weights, out, rows, *, records=None):
             buffer(cores, 46, ttnn.bfloat16, 2),
             buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
             buffer(cores, 48, ttnn.bfloat16, 18),
-            buffer(cores, 49, ttnn.float32, 8),
+            buffer(cores, 49, ttnn.float32, 1 if exact else 8),
+            *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (6, 7)],
