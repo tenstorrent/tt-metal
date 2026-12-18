@@ -31,6 +31,7 @@ from .model_config import Gemma4Config
 
 CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"
 ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k chunk sizes and of the sliding block)
+MM1D_MAX_M = int(os.environ.get("GEMMA4_PREFILL_MM1D_MAX_M", "256"))  # chunks up to this use _cfg_1d
 BUCKETS = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
 
 
@@ -288,8 +289,44 @@ class PrefillModel:
         return x if x.dtype == self.res_dt else ttnn.typecast(x, self.res_dt)
 
     def _mm(self, x, w, act=None):
+        M, K, N = x.shape[-2], x.shape[-1], w.shape[-1]
+        if M <= MM1D_MAX_M:
+            return ttnn.matmul(
+                x,
+                w,
+                program_config=self._cfg_1d(M, K, N, act),
+                compute_kernel_config=self.mm_ck,
+                dtype=ttnn.bfloat16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
         return ttnn.experimental.minimal_matmul(
             x, w, fused_activation=act, compute_kernel_config=self.mm_ck, dtype=ttnn.bfloat16
+        )
+
+    def _cfg_1d(self, M, K, N, act):
+        """1D in0-multicast matmul for short chunks: each core reads its own weight columns once (probe_prefill_mm:
+        at M=256 gate 126 vs 191 µs, down 166 vs 203, qkv 95 vs 115, o 60 vs 66 for minimal_matmul; slower from
+        M=512)."""
+        grid = self.mesh.compute_with_storage_grid_size()
+        Mt, Kt, Nt = M // 32, K // 32, N // 32
+        pn = -(-Nt // (grid.x * grid.y))
+        while Nt % pn:
+            pn += 1
+        sw = max(w for w in range(1, 5) if pn % w == 0)
+        sh = max(h for h in range(1, 5) if Mt % h == 0 and h * sw <= 4)
+        bw = max(b for b in (8, 4, 2, 1) if Kt % b == 0)
+        return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=(grid.x, grid.y),
+            in0_block_w=bw,
+            out_subblock_h=sh,
+            out_subblock_w=sw,
+            out_block_h=Mt,
+            out_block_w=pn,
+            per_core_M=Mt,
+            per_core_N=pn,
+            fuse_batch=True,
+            fused_activation=act,
+            mcast_in0=True,
         )
 
     def _allreduce(self, x):
