@@ -103,6 +103,21 @@ ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
     matmul_init(in0, in1, transpose);
 }
+// matmul at a fixed fidelity (the kernel's MATH_FIDELITY is HiFi4): the lo parts of hi + lo operands are 2^-11 of the
+// hi parts, so their products need far fewer multiplier passes (GC_LO_FID, chunked.py LO_FIDELITY)
+#ifndef GC_LO_FID
+#define GC_LO_FID 4
+#endif
+constexpr auto LO_FID = static_cast<ckernel::MathFidelity>(GC_LO_FID);
+ALWI void mm_init_lo(uint32_t in0, uint32_t in1) {
+    reconfig_data_format<SrcOrder::Reverse>(in0, in1);
+    MATH((llk_math_matmul_init<LO_FID, MM_THROTTLE>(in0, in1, 0)));
+    UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0)));
+}
+ALWI void matmul_lo(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t d) {
+    UNPACK((llk_unpack_AB_matmul(in0, in1, i0, i1)));
+    MATH((llk_math_matmul<LO_FID, MM_THROTTLE>(d)));
+}
 ALWI void emul_init(uint32_t a, uint32_t b) {
     reconfig_data_format(a, b);
     mul_init(a, b, false);

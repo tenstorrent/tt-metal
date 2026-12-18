@@ -63,10 +63,10 @@ void kernel_main() {
                 matmul_tiles(cb_ain, cb_hi, m * 4 + k, k, m);
             }
         }
-        mm_init(cb_ain, cb_lo);
+        mm_init_lo(cb_ain, cb_lo);
         for (uint32_t m = 0; m < 4; ++m) {
             for (uint32_t k = 0; k < 4; ++k) {
-                matmul_tiles(cb_ain, cb_lo, m * 4 + k, k, m);
+                matmul_lo(cb_ain, cb_lo, m * 4 + k, k, m);
             }
         }
         cb_pop_front(cb_ain, 16);

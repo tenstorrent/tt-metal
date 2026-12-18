@@ -93,11 +93,11 @@ void kernel_main() {
                     matmul_tiles(cb_w, cb_hi8, r * 4 + kt, kt * 2 + vt, i);
                 }
             }
-            mm_init(cb_w, cb_lo8);
+            mm_init_lo(cb_w, cb_lo8);
             for (uint32_t i = 0; i < 3; ++i) {
                 const uint32_t r = (i0 + i) / 2, vt = (i0 + i) % 2;
                 for (uint32_t kt = 0; kt < 4; ++kt) {
-                    matmul_tiles(cb_w, cb_lo8, r * 4 + kt, kt * 2 + vt, i);
+                    matmul_lo(cb_w, cb_lo8, r * 4 + kt, kt * 2 + vt, i);
                 }
             }
             for (uint32_t i = 0; i < 3; ++i) {
@@ -139,10 +139,10 @@ void kernel_main() {
                 matmul_tiles(cb_q, cb_hi8, kt, kt * 2 + vt, vt);
             }
         }
-        mm_init(cb_q, cb_lo8);
+        mm_init_lo(cb_q, cb_lo8);
         for (uint32_t vt = 0; vt < 2; ++vt) {
             for (uint32_t kt = 0; kt < 4; ++kt) {
-                matmul_tiles(cb_q, cb_lo8, kt, kt * 2 + vt, vt);
+                matmul_lo(cb_q, cb_lo8, kt, kt * 2 + vt, vt);
             }
         }
         rmul(cb_g, 0, 0);

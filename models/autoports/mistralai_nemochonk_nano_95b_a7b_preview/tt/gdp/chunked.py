@@ -100,10 +100,14 @@ def _compute_cfg(fp32_cbs=(), full_sync=False):
     return cc
 
 
+# fidelity of the matmuls with the lo (tf32 remainder) parts of the state: chunk_compute.h GC_LO_FID
+LO_FIDELITY = int(os.environ.get("NEMO_GDP_LO_FID", "4"))
+
+
 def _kd(name, cores, rt, config, defines=()):
     return ttnn.KernelDescriptor(kernel_source=str(KDIR / name), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                                  core_ranges=crs(cores), compile_time_args=[], runtime_args=rt, config=config,
-                                 defines=list(defines))
+                                 defines=list(defines) + [("GC_LO_FID", str(LO_FIDELITY))])
 
 
 def _split(items, cores):
