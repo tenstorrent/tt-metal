@@ -30,13 +30,10 @@ void kernel_main() {
         if constexpr (WR) {
             for (uint32_t ch = 0; ch < NCH; ++ch) {
                 cb_wait_front(CB_XO, 3 * B);
-                uint32_t src = get_read_ptr(CB_XO);
-                for (uint32_t b = 0; b < B; ++b) {
-                    const uint32_t o = base + ch * B + b;
-                    for (uint32_t s = 0; s < 3; ++s) {
-                        noc_async_write(src, get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), FB);
-                        src += FB;
-                    }
+                const uint32_t src = get_read_ptr(CB_XO);
+                const uint32_t o = base + ch * B;
+                for (uint32_t s = 0; s < 3; ++s) {
+                    noc_async_write(src + s * B * FB, get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), B * FB);
                 }
                 noc_async_writes_flushed();
                 cb_pop_front(CB_XO, 3 * B);
@@ -63,12 +60,8 @@ void kernel_main() {
             for (uint32_t q = 0; q < NR; ++q) {
                 for (uint32_t ch = 0; ch < NCH; ++ch) {
                     cb_wait_front(CB_H, B);
-                    uint32_t hs = get_read_ptr(CB_H);
-                    for (uint32_t b = 0; b < B; ++b) {
-                        const uint32_t o = base + ch * B + b;
-                        noc_async_write(hs, get_noc_addr_from_bank_id<true>(k, ah[q] + o * HB), HB);
-                        hs += HB;
-                    }
+                    const uint32_t o = base + ch * B;
+                    noc_async_write(get_read_ptr(CB_H), get_noc_addr_from_bank_id<true>(k, ah[q] + o * HB), B * HB);
                     noc_async_writes_flushed();
                     cb_pop_front(CB_H, B);
                 }

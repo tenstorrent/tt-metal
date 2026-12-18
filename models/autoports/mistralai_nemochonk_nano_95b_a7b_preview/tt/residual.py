@@ -67,9 +67,10 @@ def placement(mesh, per_bank: int):
 
 class ResidualKernels:
     """Builds and launches the fused residual programs. per_bank: cores per DRAM bank (= number of groups);
-    chunk: column tiles per CB push; nbuf: chunks of buffering in the X / u / X' / h CBs."""
+    chunk: column tiles per CB push; nbuf: chunks of buffering in the X / u / X' / h CBs; read_noc: NoC of the
+    readers (NCRISC; the writers take the other): "0", "1", or "mix" (odd groups on NOC1)."""
 
-    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3):
+    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3, read_noc: str | None = None):
         self.mesh = mesh
         self.G = mesh.dram_grid_size().x
         nopt = len(mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0))
@@ -81,6 +82,7 @@ class ResidualKernels:
         self.NG = per_bank
         self.B = chunk
         self.nbuf = nbuf
+        self.read_noc = read_noc or os.environ.get("NEMO_RESID_NOC", "0")
         assert self.ncol % chunk == 0
         self.slots = placement(mesh, per_bank)
         self.cores = [self.slots[k][m] for m in range(per_bank) for k in range(self.G)]
@@ -118,16 +120,17 @@ class ResidualKernels:
             cb(CB_H, BF, B * nb)
             fp32_cbs += [CB_A, CB_SQ, CB_TMP, CB_LAND, CB_RS, CB_G]
             sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rs, initial_value=0) for i in range(2)]
-        rd, wr, cp = [], [], []
+        rd, wr, cp = {0: [], 1: []}, {0: [], 1: []}, []
         for m in range(self.NG):
+            n1 = int(self.read_noc == "1" or (self.read_noc == "mix" and m % 2 == 1))
             peers = []
             for k in range(G):
                 v = self.noc[(self.slots[k][m].x, self.slots[k][m].y)]
                 peers += [v.x, v.y]
             for k in range(G):
                 c = self.slots[k][m]
-                rd.append((c, [k, m]))
-                wr.append((c, [k, m] + peers))
+                rd[n1].append((c, [k, m]))
+                wr[n1].append((c, [k, m] + peers))
                 cp.append((c, [k, m]))
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True,
                                           math_approx_mode=False, dst_full_sync_en=True)
@@ -138,14 +141,19 @@ class ResidualKernels:
 
         def kd(name, rt, ncommon, config):
             return ttnn.KernelDescriptor(kernel_source=str(KDIR / name),
-                                         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=rs,
-                                         compile_time_args=[], named_compile_time_args=named, defines=[],
-                                         runtime_args=rt, common_runtime_args=[0] * ncommon, config=config)
+                                         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                                         core_ranges=crs([c for c, _ in rt]), compile_time_args=[],
+                                         named_compile_time_args=named, defines=[], runtime_args=rt,
+                                         common_runtime_args=[0] * ncommon, config=config)
 
-        ks = (kd("reader.cpp", rd, 8, ttnn.ReaderConfigDescriptor()),
-              kd("writer.cpp", wr, 7, ttnn.WriterConfigDescriptor()),
-              kd("compute.cpp", cp, 2 + 14, cc))
-        return ks, cbs, sems
+        def dm(proc, noc):
+            return ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)
+
+        N0, N1 = ttnn.NOC.NOC_0, ttnn.NOC.NOC_1
+        R0, R1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
+        krs = [kd("reader.cpp", rd[n], 8, dm(R1, N1 if n else N0)) for n in (0, 1) if rd[n]]
+        kws = [kd("writer.cpp", wr[n], 7, dm(R0, N0 if n else N1)) for n in (0, 1) if wr[n]]
+        return (krs, kws, kd("compute.cpp", cp, 2 + 14, cc)), cbs, sems
 
     # ------------------------------------------------------------------ launch
     def __call__(self, xs, u=None, w=None, reads=()):
@@ -168,20 +176,22 @@ class ResidualKernels:
         key = (nr, u is not None, ufp32)
         if key not in self._desc:
             self._desc[key] = self._build(*key)
-        (kr, kw, kc), cbs, sems = self._desc[key]
+        (krs, kws, kc), cbs, sems = self._desc[key]
         outs = [ttnn.allocate_tensor_on_device(x0.shape, BF, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
                 for _ in range(nr)]
         R = Rp // 32
         A = lambda t: t.buffer_address() if t is not None else 0  # noqa: E731
         g = [A(n.tiles) for _, n in reads] + [0] * (2 - nr)
-        kr.common_runtime_args = [R, self.NG, A(xs[0]), A(xs[1]), A(xs[2]), A(u)] + g
-        kw.common_runtime_args = [R, self.NG, A(xs[0]), A(xs[1]), A(xs[2])] + [A(o) for o in outs] + [0] * (2 - nr)
+        for kr in krs:
+            kr.common_runtime_args = [R, self.NG, A(xs[0]), A(xs[1]), A(xs[2]), A(u)] + g
+        for kw in kws:
+            kw.common_runtime_args = [R, self.NG, A(xs[0]), A(xs[1]), A(xs[2])] + [A(o) for o in outs] + [0] * (2 - nr)
         ret = list(w.ret) if u is not None else [1.0] * 3
         wrf = list(w.wr) if u is not None else [0.0] * 3
         cs = [list(f) for f, _ in reads] + [[0.0] * 3] * (2 - nr)
         coef = ret + wrf + cs[0] + cs[1] + [1.0 / D, ckpt.EPS]
         kc.common_runtime_args = [R, self.NG] + [f32bits(v) for v in coef]
-        pd = ttnn.ProgramDescriptor(kernels=[kr, kw, kc], semaphores=sems, cbs=cbs)
+        pd = ttnn.ProgramDescriptor(kernels=krs + kws + [kc], semaphores=sems, cbs=cbs)
         io = list(xs) + ([u] if u is not None else []) + [n.tiles for _, n in reads] + outs
         ttnn.generic_op(io, pd)
         return outs

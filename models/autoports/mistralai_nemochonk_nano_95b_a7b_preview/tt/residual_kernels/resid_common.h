@@ -14,9 +14,9 @@
 
 namespace rk {
 
-constexpr uint32_t CB_X = 0;     // X_s tiles of B column tiles, [s] innermost (fp32, unpack-to-dest)
+constexpr uint32_t CB_X = 0;     // X_s tiles of B column tiles, [s][b] (fp32, unpack-to-dest)
 constexpr uint32_t CB_U = 1;     // u (bf16, srcA path; or fp32 unpack-to-dest)
-constexpr uint32_t CB_XO = 2;    // updated X_s (fp32)
+constexpr uint32_t CB_XO = 2;    // updated X_s [s][b] (fp32)
 constexpr uint32_t CB_A = 3;     // a_q of the core's 12 column tiles, [q][c] (fp32, unpack-to-dest)
 constexpr uint32_t CB_SQ = 4;    // a_q^2, [q][c] (fp32, unpack-to-dest)
 constexpr uint32_t CB_TMP = 5;   // partial elementwise sum of squares (fp32, unpack-to-dest)

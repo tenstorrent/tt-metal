@@ -55,7 +55,7 @@ void kernel_main() {
                 tile_regs_acquire();
                 cp_init(CB_X);
                 for (uint32_t s = 0; s < 3; ++s) {
-                    copy_tile(CB_X, 3 * b + s, s);
+                    copy_tile(CB_X, s * B + b, s);
                 }
                 if constexpr (WR) {
                     cp_init(CB_U);
@@ -70,7 +70,7 @@ void kernel_main() {
                 if constexpr (WR) {
                     pack_reconfig_data_format(CB_XO);
                     for (uint32_t s = 0; s < 3; ++s) {
-                        pack_tile<true>(s, CB_XO, 3 * b + s);
+                        pack_tile<true>(s, CB_XO, s * B + b);
                     }
                 }
                 for (uint32_t q = 0; q < NR; ++q) {

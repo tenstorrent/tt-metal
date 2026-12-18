@@ -19,12 +19,9 @@ void kernel_main() {
     // every page this core touches is in bank k: page p = r * WT + k + G c sits at offset (p / G) * page_bytes
     if constexpr (NR > 0) {
         cb_reserve_back(CB_G, NR * NCOL);
-        uint32_t dst = get_write_ptr(CB_G);
-        for (uint32_t q = 0; q < NR; ++q) {
-            for (uint32_t c = 0; c < NCOL; ++c) {  // gamma page j = k + G c -> offset c
-                noc_async_read(get_noc_addr_from_bank_id<true>(k, ag[q] + c * FB), dst, FB);
-                dst += FB;
-            }
+        const uint32_t dst = get_write_ptr(CB_G);
+        for (uint32_t q = 0; q < NR; ++q) {  // gamma pages j = k + G c: offsets c = 0..NCOL-1 of bank k
+            noc_async_read(get_noc_addr_from_bank_id<true>(k, ag[q]), dst + q * NCOL * FB, NCOL * FB);
         }
         noc_async_read_barrier();
         cb_push_back(CB_G, NR * NCOL);
@@ -33,22 +30,19 @@ void kernel_main() {
         const uint32_t base = r * NCOL;  // (r * WT + k) / G
         for (uint32_t ch = 0; ch < NCH; ++ch) {
             cb_reserve_back(CB_X, 3 * B);
-            uint32_t dx = get_write_ptr(CB_X);
+            const uint32_t dx = get_write_ptr(CB_X);
             uint32_t du = 0;
             if constexpr (WR) {
                 cb_reserve_back(CB_U, B);
                 du = get_write_ptr(CB_U);
             }
-            for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t o = base + ch * B + b;
-                for (uint32_t s = 0; s < 3; ++s) {
-                    noc_async_read(get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), dx, FB);
-                    dx += FB;
-                }
-                if constexpr (WR) {
-                    noc_async_read(get_noc_addr_from_bank_id<true>(k, au + o * UB), du, UB);
-                    du += UB;
-                }
+            // a core's column tiles of one row are consecutive pages of its bank: one read of B tiles per tensor
+            const uint32_t o = base + ch * B;
+            for (uint32_t s = 0; s < 3; ++s) {
+                noc_async_read(get_noc_addr_from_bank_id<true>(k, ax[s] + o * FB), dx + s * B * FB, B * FB);
+            }
+            if constexpr (WR) {
+                noc_async_read(get_noc_addr_from_bank_id<true>(k, au + o * UB), du, B * UB);
             }
             noc_async_read_barrier();
             cb_push_back(CB_X, 3 * B);
