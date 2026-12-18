@@ -91,6 +91,18 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # Only for the reviewed Trivy exceptions the publish step reads; nothing
+      # from this checkout goes into the image.
+      - name: Checkout the Trivy exceptions
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+        with:
+          path: tt-metal-trivy
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: .github/trivy
+          sparse-checkout-cone-mode: false
+
       # Both jobs can write packages, and build-kernels runs the tool on a device runner: only
       # tt-inference-server code that is on main runs here, also when no weights are published.
       - name: Require a tt-inference-server commit on main
@@ -253,6 +265,11 @@ jobs:
             */site-packages/*/tests/*
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+          # The image keeps a tt-metal clone (with submodules) at
+          # /home/container_app_user/tt-metal and tt-media-server, Dockerfiles
+          # and all, at tt-metal/server. Reviewed, path-scoped exceptions for
+          # those Dockerfiles only; the image's own configuration is still scanned.
+          trivy-ignorefile: tt-metal-trivy/.github/trivy/source-tree-dockerfiles.trivyignore.yaml
 
   build-kernels:
     needs: build-image

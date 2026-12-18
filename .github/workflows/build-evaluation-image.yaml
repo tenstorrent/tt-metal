@@ -261,3 +261,7 @@ jobs:
             */site-packages/*/tests/*
             # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
             */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+          # COPY . . puts the whole checkout, with every other image's Dockerfile,
+          # at /tt-metal. Reviewed, path-scoped exceptions for those Dockerfiles only;
+          # the image's own configuration is still scanned.
+          trivy-ignorefile: .github/trivy/source-tree-dockerfiles.trivyignore.yaml
