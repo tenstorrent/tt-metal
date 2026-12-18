@@ -1,4 +1,4 @@
-STATUS: current item: served B=16 + API-failure evidence + 2K TTFT anomaly | started 2026-12-18T15:20Z | next: short evals (gpqa10, swe-short) on the served setup, then long evals at B=16 | decode DRAM util (b1, 32K): 0.506 (7.750 ms/step, interim MQA; fused MQA 0.642 pending its KL recheck); served 128/128: 116 tok/s, TTFT 101 ms
+STATUS: current item: prefill compile fix verification (prefill_len2) + served B=16 (served_b16) | started 2026-12-18T19:00Z | next: short evals (gpqa10, swe-short) on a verified commit, then long evals at B=16 | decode DRAM util (b1, 32K): 0.652 (6.023 ms/step, fused MQA, decode_loc); served 128/128: 152 tok/s, TTFT 100 ms
 
 # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on QB2 (4x Blackhole, 1x4 mesh, TP=4)
 
@@ -215,6 +215,14 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 17:37-18:53Z: session lost (the user systemd manager exited): every subagent and every queued or running device
+  job died (decode_mqaf_b16g2 mid-load: unclean, boards reset 18:55Z with tt-smi -r). No commits lost. Agents
+  relaunched 19:00Z from their READMEs with doc/AGENT_RULES.md (the lead's standing rules). ~1.3 h wall lost.
+- 17:33Z: HEAD could not build any MQA decode program from 3da0edaeda7 (16:13Z) to 294e9ad96be ("out of CB ids
+  (32)": a new CB on every path); jobs snapshotted in that window failed at start. Rule added: construct the Python
+  program on the host before committing.
+- 17:00Z: device sampler step 1648 -> 570 us (fused grammar mask) -> 433 us (fused candidate stage), both default
+  after their device checks (gmask, cand).
 - 16:25Z: served-speed defect found (job prefill_len): each new prompt length compiled ~85 programs at request time
   (2048 first 31.5 s, repeat 0.27 s; 2049 13.8 s; 2047 2.3 s). Fixes, all opt-in until checked: prefill rows
   padded to 17 shape buckets compiled at warm-up (model.PREFILL_BUCKETS, NEMOCHONK_PREFILL_BUCKETS; job prefill_len2);
