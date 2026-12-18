@@ -64,7 +64,7 @@ ones this package applies (the ops' arguments):
                       below, capped by the door time of the grid point above (non-increasing in cycles at every
                       clock; held: DESIGN.md 2.54; A / B only)
   1D_STRAD=0          C++: a 1D strip read whose busiest straddled bank (every reader also reads another bank's segment)
-                      priced without its block boundary (L_RD_IN1 per block; DESIGN.md 2.58 PLN3; A / B only)
+                      priced without its block boundary (L_RD_IN1 per block; DESIGN.md 2.60 PLN3; A / B only)
   1D_HMARGIN=0|5|7    C++: a sub-device 1D candidate priced on the column model only (0), or with one west-count variant
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
@@ -140,7 +140,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 """
 import os
 
-KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
+KNOWN = frozenset({"ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",

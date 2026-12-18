@@ -2684,7 +2684,7 @@ namespace {
 // P8 debug hook 1D_SIM=1: the 1D strip estimate by the block loop instead of the closed form (A / B only; read once per
 // debug::set generation, per thread)
 // Debug hook 1D_SIM (_debug.py): "1" selects the block loop; default the closed form (DESIGN §2.39 step a2)
-// PLN3 (DESIGN.md 2.58): the straddled banks' block boundary in the strip read's period. Debug hook 1D_STRAD=0: off
+// PLN3 (DESIGN.md 2.60): the straddled banks' block boundary in the strip read's period. Debug hook 1D_STRAD=0: off
 // (A / B only)
 bool strad_enabled() { return debug::get_or("1D_STRAD", "1") != "0"; }
 
@@ -2778,7 +2778,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
             fk;
         req1 = c2::in1_req_us(f, din ? std::min(r0, double(B0) / (tb_ * 1e3)) : 0.0, double(atb));
     }
-    double rd1x = 0.0;  // PLN3 (DESIGN.md 2.58): the busiest straddled bank's door time (us), 0 if none
+    double rd1x = 0.0;  // PLN3 (DESIGN.md 2.60): the busiest straddled bank's door time (us), 0 if none
     auto [rd1c, rd1ch, nreq1] = in1_block_us(cfg, pcn, n, Nt, ibw, w_tb, segs, f, act_b, req1, false,
                                              strad_enabled() ? &rd1x : nullptr);
     if (has_geo) {  // request head-of-line wait on the slowest reader's path
@@ -3178,7 +3178,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double lk0 = (!ilq && fit3_enabled()) ? l1_resp_link_us(cfg, Nt, ibw, w_tb, f) : 0.0;
         const double lk = (lk0 > 0.0 && lk0 >= rd1ch * (1.0 - 1e-12)) ? lk0 : 0.0;
         const double reiss = lk > 0.0 ? (IL_ISS0 + noc::lat_oneway(double(noc::FENCE_RT_HOPS) / 2.0)) / fk : 0.0;
-        // PLN3 (DESIGN.md 2.58): a straddled bank's door cannot overlap its block boundaries. Each of its readers also
+        // PLN3 (DESIGN.md 2.60): a straddled bank's door cannot overlap its block boundaries. Each of its readers also
         // reads another bank's segment, lands its block at the later of its two doors and issues the next block only
         // then (the strip read without read-ahead: issue k + 1 after k's barrier), so no reader of that door re-issues
         // while the door still serves block k: between its blocks the door waits one strip read's latency from the

@@ -233,10 +233,10 @@ bool trb8_weight(const WeightLayout& w);
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb);
 In1Shape in1_shape(int64_t pcn, int64_t n, int64_t Nt, int64_t ibw, int64_t w_tb, const Segs& segs, bool interleaved,
                    const Cfg* il_cfg = nullptr);
-// strad (PLN3, DESIGN.md 2.58): the busiest straddled bank's door time (us; 0: none), see straddled_banks
+// strad (PLN3, DESIGN.md 2.60): the busiest straddled bank's door time (us; 0: none), see straddled_banks
 double ch_time_us(const Cfg& cfg, int64_t ibw, int64_t w_tb, const Segs& segs, double req_bytes, double occ, double f,
                   double act_b, bool lb, double* strad = nullptr);
-// PLN3 (DESIGN.md 2.58): the banks whose every reader also reads another bank's segment in the same K block (a slice
+// PLN3 (DESIGN.md 2.60): the banks whose every reader also reads another bank's segment in the same K block (a slice
 // that straddles two strips of different banks): from the slices (pcn) and the strip segments only (no die geometry)
 std::array<bool, 8> straddled_banks(int64_t Nt, int64_t pcn, const Segs& segs);
 // (core us, channel us, requests of the busiest core); strad: as ch_time_us
