@@ -305,7 +305,8 @@ class ChunkScalars:
         self.frozen = False  # set by the trace harness after the captures: no new scalar may be allocated
         # DSV41_PFSHORT_SCALAR_CACHE=1 (default off): the value each device scalar / the table last got from the host; a write of the same
         # value is skipped (only begin_chunk / write_words / declare write these tensors, nothing on the device does)
-        self._cache_on = os.environ.get("DSV41_PFSHORT_SCALAR_CACHE", "0") == "1"
+        self._cache_env = os.environ.get("DSV41_PFSHORT_SCALAR_CACHE", "0") == "1"
+        self._cache_on = self._cache_env
         self._last = {}  # id(tensor) -> the value (int, float or the word list) last written
         self.writes = self.skipped = 0
         try:  # kern's indirect values (tt/indirect.py) read this table: register it (no-op where that module is absent)
@@ -413,13 +414,21 @@ class ChunkScalars:
     def address(self) -> int:
         return int(self.table.buffer_address())
 
+    def _cache_switch(self) -> None:
+        """DSV41_PFSHORT_SCALAR_CACHE_FILE: a live 0/1 switch (in-boot A/B), read once per chunk; the last written values are recorded either
+        way, so switching on never skips a write the device has not seen"""
+        f = os.environ.get("DSV41_PFSHORT_SCALAR_CACHE_FILE") if self._cache_env else None
+        if f:
+            try:
+                with open(f) as fh:
+                    self._cache_on = fh.read().strip() != "0"
+            except OSError:
+                self._cache_on = True
+
     def _same(self, t, v) -> bool:
-        """DSV41_PFSHORT_SCALAR_CACHE: ``t`` already holds ``v`` (the last host write); else records ``v`` as written"""
-        if not self._cache_on:
-            self.writes += 1
-            return False
+        """DSV41_PFSHORT_SCALAR_CACHE: ``t`` already holds ``v`` (the last host write) and the cache is on; ``v`` is recorded as written"""
         k = id(t)
-        if k in self._last and self._last[k] == v:
+        if self._cache_on and k in self._last and self._last[k] == v:
             self.skipped += 1
             return True
         self._last[k] = v
@@ -445,6 +454,7 @@ class ChunkScalars:
     def begin_chunk(self, start, chunk, end=None, run_end=None, slot=0, extra=None, store_words=None) -> list:
         """before a P chunk (eager or replay): the table and every declared scalar for this chunk, CQ0-ordered"""
         ctx = ctx_of(start, chunk, end, run_end, slot)
+        self._cache_switch()
         if store_words is None and self._store_fn is not None:
             store_words = self._store_fn(ctx)
         words = words_of(ctx, extra, store_words)

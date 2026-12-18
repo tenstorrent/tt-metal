@@ -203,3 +203,29 @@ def test_scalar_cache_skips_only_unchanged_writes(monkeypatch, cache):
         assert cs.skipped > 0
     else:
         assert n == [4] * len(seq)
+
+
+def test_scalar_cache_live_switch_never_skips_an_unseen_value(monkeypatch, tmp_path):
+    """switched off, values keep being recorded: switched on again, a value changed meanwhile is written"""
+    log = []
+    CS = _scalars_with_fake_ttnn(monkeypatch, log)
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    monkeypatch.setenv("DSV41_PFSHORT_SCALAR_CACHE", "1")
+    sw = tmp_path / "sw"
+    monkeypatch.setenv("DSV41_PFSHORT_SCALAR_CACHE_FILE", str(sw))
+    cs = CS.instance(object())
+    e = cs.declare("end")
+    sw.write_text("1\n")
+    cs.begin_chunk(0, 1024, end=18)
+    sw.write_text("0\n")
+    log.clear()
+    cs.begin_chunk(0, 1024, end=18)
+    assert log.count("h2d") == 2  # (off: the table and the scalar written again)
+    cs.begin_chunk(0, 1024, end=363)
+    sw.write_text("1\n")
+    log.clear()
+    cs.begin_chunk(0, 1024, end=363)
+    assert log.count("h2d") == 0 and e.value == [363]
+    log.clear()
+    cs.begin_chunk(0, 1024, end=18)
+    assert log.count("h2d") == 2 and e.value == [18]
