@@ -72,6 +72,7 @@ def main():
     ap.add_argument("--T", default="128,1024")
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--fidelity", default="hifi2")
+    ap.add_argument("--impl", default="v2", choices=["v1", "v2"])
     a = ap.parse_args()
     torch.manual_seed(0)
     blk = ckpt.blocks()[a.block]
@@ -90,13 +91,15 @@ def main():
                                   mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             g_t = ttnn.from_torch(g.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                   mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            z, dbg = P.moe_prefill(w, g_t, u_t, return_debug=True)
+            fn = P.moe_prefill if a.impl == "v2" else P.moe_prefill_v1
+            z, dbg = fn(w, g_t, u_t, return_debug=True)
             ttnn.synchronize_device(mesh)
             zs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(z))
             routed_dev = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(dbg["routed"]))
             rn_dev = ttnn.to_torch(ttnn.get_device_tensors(dbg["rn"])[0]).float().reshape(T, -1)
-            print(f"RES T={T} plan: npad {dbg['plan'].npad} entries {len(dbg['plan'].entries)} "
-                  f"experts touched {int(torch.unique(dbg['ids']).numel())}", flush=True)
+            print(f"RES T={T} {a.impl} experts touched {int(torch.unique(dbg['ids']).numel())}"
+                  + (f" plan: npad {dbg['plan'].npad} entries {len(dbg['plan'].entries)}" if dbg.get("plan") else ""),
+                  flush=True)
             with heartbeat("golden", every=30):
                 r_ref, (ids_ref, wts_ref) = G.route(u)
                 same = (torch.sort(dbg["ids"], 1).values == torch.sort(ids_ref, 1).values).all(1)
@@ -119,33 +122,37 @@ def main():
                 ttnn.synchronize_device(mesh)
                 t0 = time.perf_counter()
                 for _ in range(n):
-                    ttnn.deallocate(P.moe_prefill(w, g_t, u_t))
+                    ttnn.deallocate(fn(w, g_t, u_t))
                 ttnn.synchronize_device(mesh)
                 tot = (time.perf_counter() - t0) / n * 1e3
-                tm = dict(w.timings)
-                # experts op alone (same plan)
-                plan = dbg["plan"]
-                x_g = ttnn.from_torch(torch.randn(1, 1, plan.npad, L.LATENT), dtype=ttnn.bfloat16,
-                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
-                ys = P.run_experts(w, x_g, plan)
+                touched = int(torch.unique(dbg["ids"]).numel())
+                ebytes = L.expert_stride(w.fmt) * L.BANKS
+                dram_floor = touched * ebytes / 512e9 * 1e3
+                if a.impl == "v1":
+                    plan = dbg["plan"]
+                    x_g = ttnn.from_torch(torch.randn(1, 1, plan.npad, L.LATENT), dtype=ttnn.bfloat16,
+                                          layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
+                    op = lambda: P.run_experts(w, x_g, plan)
+                    rows = plan.npad
+                else:
+                    x_g = ttnn.from_torch(torch.randn(T, L.LATENT), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                          device=mesh, mesh_mapper=rep)
+                    op = lambda: P.routed_v2(w, u_t, x_g, T)
+                    rows = T * L.TOPK
+                ttnn.deallocate(op())
                 ttnn.synchronize_device(mesh)
-                ttnn.deallocate(ys)
                 t0 = time.perf_counter()
                 for _ in range(n):
-                    ttnn.deallocate(P.run_experts(w, x_g, plan))
+                    ttnn.deallocate(op())
                 ttnn.synchronize_device(mesh)
                 te = (time.perf_counter() - t0) / n * 1e3
                 ttnn.deallocate(x_g)
-                touched = int(torch.unique(dbg["ids"]).numel())
-                n_ent = len(plan.entries)
-                ebytes = L.expert_stride(w.fmt) * L.BANKS
-                dram_floor = touched * ebytes / 512e9 * 1e3
-                read_floor = n_ent * ebytes / 512e9 * 1e3
-                flop = plan.npad * L.LATENT * L.HID_CHIP * 2 * 2
-                print(f"RES T={T} time: moe_prefill {tot:.2f} ms (router+read {tm['router_dev_and_read'] * 1e3:.2f} ms,"
-                      f" host routing {tm['routing_host'] * 1e3:.2f} ms); experts op {te:.2f} ms; floors: touched "
-                      f"bytes {dram_floor:.2f} ms, bytes read by this plan {read_floor:.2f} ms; experts op "
-                      f"{flop / te / 1e9:.1f} TFLOP/s per chip ({flop / 1e9:.1f} GFLOP)", flush=True)
+                flop = rows * L.LATENT * L.HID_CHIP * 2 * 2
+                extra = (f" (v1 host: router+read {w.timings['router_dev_and_read'] * 1e3:.2f} ms, plan "
+                         f"{w.timings['routing_host'] * 1e3:.2f} ms)" if a.impl == "v1" else "")
+                print(f"RES T={T} {a.impl} time: moe_prefill {tot:.2f} ms{extra}; routed experts part {te:.2f} ms "
+                      f"(v2: incl. router logits+topk); touched-expert DRAM floor {dram_floor:.2f} ms; "
+                      f"{flop / te / 1e9:.1f} TFLOP/s per chip on {rows} expert rows", flush=True)
             ttnn.deallocate(u_t)
             ttnn.deallocate(g_t)
     finally:

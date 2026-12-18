@@ -53,6 +53,7 @@ class MoEWeights:
     up_t: object  # [1,1,768,3072] bf16, rows split (192 per chip)
     s1_t: object  # [1,1,3072,4096] bfp8, cols split
     s2_t: object  # [1,1,4096,3072] bfp8, rows split
+    bias_t: object = None  # [1,1,32,512] fp32 tile, every row = router_biases (device router)
     fidelity: str = "hifi2"  # routed-expert matmuls
     timings: dict = field(default_factory=dict)
 
@@ -88,8 +89,10 @@ def prepare_moe_weights(mesh, block, fmt="bfp8", fidelity="hifi2") -> MoEWeights
     norm = cached(mesh, f"{tag}_latnorm", lambda: ckpt.vec(pre + "routed_expert_norm.weight").reshape(1, 1, -1, 32),
                   rep, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     bias = ckpt.vec(pre + "router_biases").float()
+    bias_t = cached(mesh, f"{tag}_bias_rows", lambda: bias.reshape(1, 1, 1, -1).expand(1, 1, 32, -1).contiguous(), rep,
+                    ttnn.float32)
     experts = upload_experts(mesh, block.idx, fmt)
-    return MoEWeights(mesh, block, fmt, gate_t, bias, down_t, experts, norm, up_t, s1_t, s2_t, fidelity)
+    return MoEWeights(mesh, block, fmt, gate_t, bias, down_t, experts, norm, up_t, s1_t, s2_t, bias_t, fidelity)
 
 
 # ----------------------------------------------------------------------------------------------- routing (host)
@@ -225,7 +228,7 @@ def _rep(mesh, t, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def moe_prefill(w: MoEWeights, g, u, return_debug=False):
+def moe_prefill_v1(w: MoEWeights, g, u, return_debug=False):
     mesh = w.mesh
     T = u.shape[-2]
     assert T % 32 == 0
@@ -288,3 +291,183 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     ttnn.deallocate(routed)
     ttnn.deallocate(rn)
     return z
+
+
+# ===================================================================================== v2: routing on device, no plan
+MT2 = 6  # row tiles per chunk (192 rows); L1 ~1.1 MB at T = 8192
+
+
+def _tacc(t):
+    return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+
+def _cbd(crs, idx, dt, page, n, tile=None):
+    fd = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page,
+                                 **({"tile": ttnn.TileDescriptor(ttnn.Tile(tile))} if tile else {}))
+    return ttnn.CBDescriptor(total_size=page * n, core_ranges=crs, format_descriptors=[fd])
+
+
+def _rm(mesh, shape, dtype):
+    return ttnn.empty(shape, dtype, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+
+
+def router_layout(T, n_cores):
+    n_tr = T // 32
+    rpc = math.ceil(n_tr / n_cores)
+    n_rc = math.ceil(n_tr / rpc)
+    return rpc, n_rc
+
+
+def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
+    n_tr = T // 32
+    rpc, n_rc = router_layout(T, len(cores))
+    use = cores[:n_rc]
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in use])
+    CB_L, CB_B, CB_P, CB_K, CB_O = 0, 1, 2, 3, 4
+    capr = rpc * 32
+    out_bytes = 32 * 128 + 512 * 4 + G * 64 + 512 * capr * 8
+    cbs = [_cbd(crs, CB_L, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_B, ttnn.float32, 4096, 16, [32, 32]),
+           _cbd(crs, CB_P, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_K, ttnn.float32, 4096, 16, [32, 32]),
+           _cbd(crs, CB_O, ttnn.uint32, out_bytes, 1)]
+    rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for rc, c in enumerate(use):
+        tr0 = rc * rpc
+        n = max(0, min(rpc, n_tr - tr0))
+        rr[c.x][c.y] = [logits.buffer_address(), bias_t.buffer_address(), tr0, n]
+        cr[c.x][c.y] = [n]
+        wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc]
+    u2d = [ttnn.UnpackToDestMode.Default] * 64
+    u2d[CB_L] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    u2d[CB_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_reader.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_L, CB_B] + _tacc(logits) + _tacc(bias_t), runtime_args=rr,
+                              config=ttnn.ReaderConfigDescriptor()),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_compute.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_L, CB_B, CB_P, CB_K], runtime_args=cr,
+                              config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                                  fp32_dest_acc_en=True, unpack_to_dest_mode=u2d)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_router_writer.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_P, CB_K, CB_O, capr, G] + _tacc(route_t) + _tacc(bcnt)
+                              + _tacc(blist), runtime_args=wr, config=ttnn.WriterConfigDescriptor()),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
+    G = len(cores)
+    tb = L.tile_bytes(w.fmt)
+    wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM) = range(10)
+    list_cap = T
+    cbs = [
+        _cbd(crs, CB_LIST, ttnn.uint32, 64 + list_cap * 8, 2),
+        _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
+        _cbd(crs, CB_XRM, ttnn.bfloat16, 32 * 768 * 2, 2, [32, 32]),
+        _cbd(crs, CB_WT, ttnn.float32, 4096, MT2, [32, 32]),
+        _cbd(crs, CB_W1, wdt, tb, 2 * L.K_TILES, [32, 32]),
+        _cbd(crs, CB_W2, wdt, tb, 128, [32, 32]),
+        _cbd(crs, CB_CNT, ttnn.uint32, max(64, n_rc * 64), 1),
+        _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
+        _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
+        _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
+    ]
+    rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for gi, c in enumerate(cores):
+        e_lo, e_hi = gi * L.E // G, (gi + 1) * L.E // G
+        rr[c.x][c.y] = [bcnt.buffer_address(), blist.buffer_address(), x_rm.buffer_address(),
+                        w.experts.buffer_address(), L.expert_stride(w.fmt), n_rc, gi, e_lo, e_hi]
+        cr[c.x][c.y] = []
+        wr[c.x][c.y] = [ys.buffer_address(), T, e_hi - e_lo]
+    fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
+           "hifi4": ttnn.MathFidelity.HiFi4}[w.fidelity]
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_reader.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, tb, MT2, list_cap, G,
+                                                 CB_CNT] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
+                              runtime_args=rr,
+                              config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
+                                                                       noc=ttnn.NOC.NOC_1)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_writer.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_LIST, CB_YRM, MT2] + _tacc(ys), runtime_args=wr,
+                              config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                                       noc=ttnn.NOC.NOC_0)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_compute.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2],
+                              runtime_args=cr,
+                              config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
+    """Device router + bucketing + experts. Returns ys: row-major bf16 [10*T, 768] (weighted, slot-major), this chip's
+    hidden-slice partial."""
+    mesh = w.mesh
+    cores = expert_cores(mesh)
+    G = len(cores)
+    rpc, n_rc = router_layout(T, G)
+    logits = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4"))
+    route_t = _rm(mesh, [T, 32], ttnn.uint32)
+    bcnt = _rm(mesh, [n_rc, G * 16], ttnn.uint32)
+    blist = _rm(mesh, [n_rc * L.E, rpc * 32 * 2], ttnn.uint32)
+    ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist], router_program(logits, w.bias_t, route_t, bcnt, blist,
+                                                                               T, cores, G))
+    if debug is not None:
+        debug["logits"] = ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).float().reshape(T, L.E)
+        rt = ttnn.to_torch(ttnn.get_device_tensors(route_t)[0]).reshape(T, 32)
+        debug["ids"] = rt[:, : L.TOPK].long()
+        debug["wts"] = rt[:, 16 : 16 + L.TOPK].contiguous().view(torch.float32)
+    ttnn.deallocate(logits)
+    ys = _rm(mesh, [L.TOPK * T, L.LATENT], ttnn.bfloat16)
+    ttnn.generic_op([bcnt, blist, x_rm, w.experts, ys], experts_program(w, bcnt, blist, x_rm, ys, T, n_rc, cores))
+    for t in (route_t, bcnt, blist):
+        ttnn.deallocate(t)
+    return ys
+
+
+def moe_prefill(w: MoEWeights, g, u, return_debug=False):
+    mesh = w.mesh
+    T = u.shape[-2]
+    assert T % 32 == 0
+    hi4 = compute_cfg("hifi4")
+    dbg = {} if return_debug else None
+    x = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)  # [1,1,T,768]
+    x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
+    ttnn.deallocate(x)
+    ys = routed_v2(w, u, x_rm, T, dbg)
+    ttnn.deallocate(x_rm)
+    yt = ttnn.to_layout(ttnn.reshape(ys, (1, L.TOPK, T, L.LATENT)), ttnn.TILE_LAYOUT)
+    ttnn.deallocate(ys)
+    y32 = ttnn.typecast(yt, ttnn.float32)
+    ttnn.deallocate(yt)
+    acc = ttnn.sum(y32, dim=1, keepdim=True, compute_kernel_config=hi4)  # [1,1,T,768] fp32 chip partial
+    ttnn.deallocate(y32)
+    acc = all_reduce(acc)
+    rn = ttnn.rms_norm(acc, epsilon=ckpt.EPS, weight=w.norm, compute_kernel_config=hi4)
+    ttnn.deallocate(acc)
+    rn = ttnn.typecast(rn, ttnn.bfloat16) if rn.dtype != ttnn.bfloat16 else rn
+    rn_p = ttnn.mesh_partition(rn, dim=3, cluster_axis=1)  # [1,1,T,192]
+    routed = ttnn.linear(rn_p, w.up_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)
+    ttnn.deallocate(rn_p)
+    z = ttnn.add(routed, shared_expert(w, g))
+    if return_debug:
+        dbg.update(routed=routed, rn=rn, plan=None)
+        return z, dbg
+    ttnn.deallocate(routed)
+    ttnn.deallocate(rn)
+    return z
+
+
+def shared_expert(w: MoEWeights, g):
+    hi2 = compute_cfg("hifi2")
+    h = ttnn.linear(g, w.s1_t, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+    t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
+    ttnn.deallocate(h)
+    t = ttnn.relu(ttnn.multiply(t, 16.0))
+    a = ttnn.multiply(t, t)
+    ttnn.deallocate(t)
+    out = ttnn.linear(a, w.s2_t, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+    ttnn.deallocate(a)
+    return out
