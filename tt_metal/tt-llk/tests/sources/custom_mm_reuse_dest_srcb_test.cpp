@@ -318,7 +318,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 // IDST is a DEST row; the reuse layout uses 16-row tile slots, so tile_index =
                 // IDST / 16.  pack NT tiles to buffer_Res.
-                _llk_pack_block_contiguous_<DST_SYNC, is_fp32_dest_acc_en>(IDST / 16 /* tile_index */, L1_ADDRESS(buffer_Res[0]), REUSE_NT);
+                // The sweep packs Float16_b only, never BFP.
+                _llk_pack_block_contiguous_<DST_SYNC, is_fp32_dest_acc_en, false /* bfp_output */>(
+                    IDST / 16 /* tile_index */, L1_ADDRESS(buffer_Res[0]), REUSE_NT, L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]));
 
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {

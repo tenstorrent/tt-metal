@@ -47,6 +47,7 @@ class TtV4Transformer(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype=None,
         mtp_levels: int = 0,
+        hf_config=None,  # (the runtime passes it; this check does not depend on the per-layer schedules)
     ) -> bool:
         """Always False: V4 attention reads its weights off torch modules and writes no ttnn cache, so a
         model can only be built from source weights."""

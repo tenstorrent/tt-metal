@@ -54,6 +54,8 @@ def _params():
     params = []
     for gate in gate_params():
         mesh, dp, variant, case_name = gate.values
+        if variant == "mistral_large_4":  # (its MLA determinism owner: test_mistral_large_4_indexer, full -> shared)
+            continue
         for scenario in PREFIXES:
             params.append(
                 pytest.param(

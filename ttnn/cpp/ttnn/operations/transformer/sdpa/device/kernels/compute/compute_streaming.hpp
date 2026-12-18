@@ -65,10 +65,6 @@ constexpr bool sliding_local_first = SLIDING_LOCAL_FIRST;
 constexpr bool sliding_local_first = false;
 #endif
 
-static __attribute__((noinline, noclone)) void sdpa_cb_push_back_out_of_line(uint32_t cb_id, uint32_t num_tiles) {
-    CircularBuffer(cb_id).push_back(num_tiles);
-}
-
 // Accumulator half: one side of the ping-pong buffer (sum, max, output CB indices).
 struct AccumulatorHalf {
     uint32_t sum, max, out;
