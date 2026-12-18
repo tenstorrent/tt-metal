@@ -6,8 +6,8 @@ readback) runs untraced after the replay. Every request-dependent value the laye
 input (Qwen4Prefill._tin), so the trace is independent of the token count, the slot and the page table:
   emb [1,1,Tp,2048] bf16, rowmask [1,1,Tp,1] fp32, pe<li> (PLE rows), tail<n> / tr0_<n> (state_tail row index and
   tile-row offset), slot / slot_f (GDN state page offset, state-row mask), pt_fill / pt_attn / cs (QSA pages).
-The first request of a bucket (or capture_all at warm-up, the serving order) compiles and runs untraced on the input
-buffers, then captures (capture does not execute); later requests copy their inputs into the buffers and replay. Results are bit-identical to the untraced
+capture_all (at warm-up, before serving) runs every bucket once untraced on its input buffers, then captures them
+all (capture does not execute); requests copy their inputs into the buffers and replay. Results are bit-identical to the untraced
 prefill (tests/test_prefill_trace.py)."""
 
 from __future__ import annotations
@@ -88,13 +88,14 @@ class PrefillTrace:
         return h
 
     def prefill(self, tokens, slot):
-        """Fresh prompt (p0 = 0) -> last-row logits [1, V] (host), like Qwen4Prefill.prefill(tokens, slot, 0)."""
+        """Fresh prompt (p0 = 0) -> last-row logits [V] (host), like Qwen4Prefill.prefill(tokens, slot, 0).
+        A bucket not captured (capture_all) runs untraced."""
         P = self.P
         T = len(tokens)
         Tp = P.padded_len(T)
-        hi = self.host_inputs(tokens, slot)
         if Tp not in self.tr:
-            return self._capture(Tp, hi, tokens, slot)
+            return P.prefill(tokens, slot, 0)
+        hi = self.host_inputs(tokens, slot)
         tid, bufs, h = self.tr[Tp]
         assert set(hi) == set(bufs), f"trace inputs changed: {sorted(set(hi) ^ set(bufs))}"
         for name, (t, dt, lay) in hi.items():
@@ -105,33 +106,39 @@ class PrefillTrace:
         self.stats["replays"] += 1
         return P.head(h, {"T": T})[-1]
 
-    def _capture(self, Tp, hi, tokens, slot):
+    def capture_all(self, slot, token=0):
+        """Capture every bucket (after Qwen4Prefill.warmup_shapes, before serving; no capture while serving).
+        Phase 1 allocates every bucket's input buffers and runs each bucket once untraced on them (compiles its
+        programs, creates its cached constants); phase 2 captures. So nothing that outlives a request is allocated
+        after the first capture except the traces' own outputs (h of each bucket, read by head right after its
+        replay, acknowledged as corruptible). Writes slot `slot`'s state and its page-table blocks: use an idle slot."""
+        from ttnn.tools import trace_allocation_tracker  # noqa: PLC0415
+
         P = self.P
-        bufs = {name: P.up(t, dt, lay) for name, (t, dt, lay) in hi.items()}
+        todo = [Tp for Tp in self.buckets if Tp not in self.tr]
+        bufs = {}
+        for Tp in todo:
+            toks = [token] * Tp
+            hi = self.host_inputs(toks, slot)
+            bufs[Tp] = {name: P.up(t, dt, lay) for name, (t, dt, lay) in hi.items()}
         try:
-            P._tin = dict(bufs)
-            h = self._layers(tokens, slot, {})  # compiles every program; this request's result
-            lg = P.head(h, {"T": len(tokens)})[-1]
-            ttnn.synchronize_device(P.mesh)
-            P._tin = dict(bufs)  # derived inputs (slot masks) are recomputed inside the trace
-            tid = ttnn.begin_trace_capture(P.mesh, cq_id=0)
-            try:
-                h_t = self._layers(tokens, slot, {})
-            finally:
-                ttnn.end_trace_capture(P.mesh, tid, cq_id=0)
+            for Tp in todo:
+                P._tin = dict(bufs[Tp])
+                h = self._layers([token] * Tp, slot, {})
+                P.head(h, {"T": Tp})
+                ttnn.synchronize_device(P.mesh)
+            for Tp in todo:
+                P._tin = dict(bufs[Tp])  # derived inputs (slot masks) are recomputed inside the trace
+                tid = ttnn.begin_trace_capture(P.mesh, cq_id=0)
+                try:
+                    h_t = self._layers([token] * Tp, slot, {})
+                finally:
+                    ttnn.end_trace_capture(P.mesh, tid, cq_id=0)
+                trace_allocation_tracker.acknowledge_corruptible(h_t)
+                self.tr[Tp] = (tid, bufs[Tp], h_t)
+                self.stats["captures"] += 1
         finally:
             P._tin = None
-        self.tr[Tp] = (tid, bufs, h_t)
-        self.stats["captures"] += 1
-        return lg
-
-    def capture_all(self, slot, token=0):
-        """Capture every bucket now (after Qwen4Prefill.warmup_shapes, before serving): no trace is captured while
-        serving, so no buffer that outlives a request is allocated after a capture by the traced path itself.
-        Writes slot `slot`'s state and the blocks of its page-table row (use an idle slot)."""
-        for Tp in self.buckets:
-            if Tp not in self.tr:
-                self.prefill([token] * Tp, slot)
 
     def release(self):
         for tid, _, _ in self.tr.values():
