@@ -45,7 +45,9 @@ def main():
     md = open_q4_mesh(512 << 20)
     try:
         L = WeightLoader(md)
-        mbu = (CTX + BLOCK - 1) // BLOCK
+        # capacity for every step this script runs (warm-up, capture, timed, PROG): the device advances positions each
+        # step and a position past the allocated pages / rope table reads garbage
+        mbu = (CTX + N + 64 + BLOCK - 1) // BLOCK
         state = Qwen4State(md, L.cfg, num_blocks=mbu * B, max_blocks_per_user=mbu)
         for u in range(32):
             state.page_table[u, :] = [(u % B) * mbu + j for j in range(mbu)]

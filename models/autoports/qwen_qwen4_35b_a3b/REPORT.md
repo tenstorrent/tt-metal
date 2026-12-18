@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: GDN layer re-verification after hang fix, then decoder chain layers 0–2 | started 2026-12-18T10:57Z | next: QSA integration, whole-model decode trace, vLLM adapter (subagent, started 10:59Z) | decode DRAM util @ b1/32K: n/a (no whole-model step yet)
+**Status:** current: whole-model decode: hyper-state blow-up (|h|~1e37 after the timing loop) | started 2026-12-18T12:02Z | next: speed per part (GDN, QSA, prefill agents), accuracy harness (agent), vLLM adapter (agent) | decode DRAM util @ b1/32K: 0.303 (13.63 ms)
 
 (Full report is filled in as the run progresses.)
 
@@ -144,3 +144,13 @@
   the ring; open item (dispatch microbenchmark: launch, CB/RTA setup, two traces per step).
 - PLE active-slot mask done (inactive rows bit-identical, ~0 µs); PLE 104–108 µs at B=32 (2.1–2.2× floor) after
   moving the state-shift writes into the DRAM-idle window.
+- 11:45 first whole-model decode steps (all 40 layers + LM head with device sampling, traced, zero caches, users at
+  pos CTX−1): B=1 4K 12.74 ms (util 0.321), B=1 32K 13.86 ms (0.298), B=32 4K 40.7 ms (0.728, suspect: sampled tokens
+  read 0 and GDN+MoE alone should take ~50 ms; NaN / collapsed-routing check running). Per-program at B=1 4K: GDN 166
+  µs (L0 208), QSA 278, MoE 122, PLE 116, LM head 619; program sum exceeds the step, so switch overhead is hidden.
+- GDN half after HC mix v2 port: 166.8 → 150.4 µs at B=1 (projection now waits on its weights at ~86 µs). Packed
+  all-reduce at B ≤ 16: fabric step 7.3–10.5 → 3–4.6 µs in GDN and MoE halves.
+- 12:01 validity check of the whole-model timings: no NaN, but the hyper state reaches |h| ~1e37 after the timing loop
+  (all configs) → a defect. B=1 times stand (routed bytes fixed at 8 experts): 4K 12.32 ms (0.332), 32K 13.63 ms
+  (0.303). B=32 4K (42.7 ms) is invalid: routing collapsed to ~11 distinct experts per layer vs ~163 expected.
+  Diagnosing per program (tests/time_decoder.py DIAG=1).

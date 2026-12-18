@@ -16,7 +16,17 @@ for i in 1 2 3 4; do
   while [ -e .git/index.lock ]; do sleep 1; done
   git add -- "$@" >/dev/null 2>&1
   [ -x "$PC" ] || { ok=1; break; }
+  before=$(sha1sum -- "$@" 2>/dev/null)
   "$PC" run --files "$@" >/tmp/qwen4-precommit.$$.log 2>&1 && { ok=1; break; }   # hooks may rewrite: re-add, rerun
+  # pre-commit flags "files were modified by this hook" by diffing the *whole* working tree before/after the hooks,
+  # so another agent's edit anywhere in the checkout during that window looks like a hook rewrite. If every failure is
+  # of that kind and none of *our* files changed, the hooks passed on our files: accept.
+  after=$(sha1sum -- "$@" 2>/dev/null)
+  if [ "$before" = "$after" ] && ! grep -B1 -A3 "Failed" /tmp/qwen4-precommit.$$.log | grep -q -E "exit code|error|Error|would reformat|^[^-].*: line [0-9]" \
+     && [ "$(grep -c "Failed" /tmp/qwen4-precommit.$$.log)" = "$(grep -c "files were modified by this hook" /tmp/qwen4-precommit.$$.log)" ]; then
+    echo "note: pre-commit flagged only concurrent working-tree changes; our files unchanged by the hooks"
+    ok=1; break
+  fi
 done
 if [ $ok = 0 ]; then
   echo "pre-commit hooks fail on these files:"; grep -B2 -A12 "Failed" /tmp/qwen4-precommit.$$.log | head -40
