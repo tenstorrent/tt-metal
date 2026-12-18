@@ -1,4 +1,4 @@
-Current item: measure continuation sensitivity to local and global cache history | started 2026-12-18 20:03:10 UTC | next: validate replayed API responses then profile precision and scheduling | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: align prefix diagnostics with served per-batch scheduling | started 2026-12-18 20:05:57 UTC | next: check the HTTP suite and prepare 32K stage comparisons | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1427,3 +1427,5 @@ The precision screen takes 0.07 h implementation and about 0.006 device h. At 0a
 ### Diagnostic prefix substitution
 
 Estimate 0.08 h implementation and 0.05 device h. Earlier FP32 attention measurements showed up to 0.04 relative context error from history propagated through preceding visits. To measure the logit contribution, keep the same TT graph, freshly computed convolution rings, decoder positions and actual 32K prefix, and overwrite only the visible KV from per-visit FP32 captures. Compare local only, global only and all visits. Preserve and score the unaltered boundary logit. Check that restoring the original pages reproduces every original logit. These diagnostic results never count as served accuracy.
+
+At 7f02b770c9f the reversed FP32 expert accumulation preserved every expert set on 32 and 579 tokens, and every top-1 on 32 and 553 scored logits. Mean / p95 KL were 5.26e-13 / 1.51e-12 and 1.63e-12 / 6.20e-12 respectively. CPU times 188 and 245 s at five threads. The 32K control is running. At the substitution checkpoint the host route and cache layout suite passed 5/5 including page boundaries, every head and both high/low planes. Use --scheduled to select the generator’s batch-dependent schedule for B1 and B16 during prefix tests, including resumed suffixes and instrumented replays. Estimate 0.01 h for this extension.

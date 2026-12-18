@@ -16,6 +16,7 @@ from ...reference.metrics import compare
 from ...reference.weights import Checkpoint
 from ...serving.launch import CHECKPOINT
 from ..decoder.graph import Backbone, Plan, cache_pages
+from ..decoder.variants import schedule
 from ..hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, WINDOW, check_pages
 from ..roofline import VISITS, fpu_s, prefill_macs
 from ..tail import LOCAL
@@ -58,9 +59,12 @@ def check(mesh, args, record=None):
         check_pages(t[None], torch.tensor([end - 1]), count, torch.tensor([start]))
         return t
 
-    kw = dict(variant=args.variant, hybrid=True)
+    def options(batch):
+        return dict(variant=schedule(args.variant, batch) if args.scheduled else args.variant, hybrid=True)
+
+    kw = options(16)
     narrow = Plan(net, cache, 16, args.context, chunk=True, profile=record is not None, **kw)
-    one = Plan(net, cache, 1, args.context, **kw)
+    one = Plan(net, cache, 1, args.context, **options(1))
     sequence = Sequence(net, cache, args.context, widths=(128, 256, 512, 2048), **kw)
     out = net.tail.allocate(1, LOCAL)
 
@@ -135,6 +139,9 @@ def check(mesh, args, record=None):
 
 def main(record=None):
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--scheduled", action="store_true", help="Apply the serving row-dependent kernel selection to all three plans"
+    )
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--corpus", choices=("long", "long131k"), default="long")
     parser.add_argument("--variant", nargs="+", required=True)
