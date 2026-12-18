@@ -80,8 +80,9 @@ constexpr uint32_t TK_STEP = TK_SPLIT ? 8 : 2;
 // tk_merge: row b's top-8 merge runs on router b (moe.hpp topk_tile_send_m / topk_merge_send) instead of serially on
 // the hub's two RISCs; the hub only collects the 96 B records (topk_collect)
 constexpr bool TK_MERGE = NCT("tk_merge") != 0;
-// xm_direct: each HC core multicasts its mixed-x tile j straight into cb_xm of cores 0..98 (loopback: the HC cores
-// are inside the rect) and increments SEM_XF there; consumers wait for 64. 1: whole tiles, 2: rows < B only.
+// xm_direct: each HC core multicasts its mixed-x tile j straight into cb_xm of cores 0..98 (the HC cores are inside
+// the rect: multicast to the others, a unicast to self) and increments SEM_XF there; consumers wait for 64.
+// 1: whole tiles, 2: rows < B only.
 // Off: the tiles are gathered at the mix hub, which multicasts them in two halves (consumers wait for 2).
 constexpr uint32_t XM_DIRECT = NCT("xm_direct");
 // h_direct: each reducer multicasts its h tile (or the 4 inject tiles) straight to the HC rect; HC waits SEM_H 9.
@@ -799,17 +800,22 @@ void kernel_main() {
                            sx = get_semaphore(SEM_XF);
             const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
                            nn = CA(A_XFR + 4);
+            // the multicast excludes the sender (no loopback: a loopback multicast here left the expert BRISC's
+            // trid reads on HC x expert cores hanging, job25); the own copy is a unicast write to self
+            const uint32_t mx = my_x[noc_index], my = my_y[noc_index];
             if (XM_DIRECT == 2 && B < 32) {  // bf16 tile: rows r of faces 0, 1 (rows 0..15) and 2, 3 (16..31)
                 const uint32_t r8 = (B + 7) & ~7u, ra = r8 < 16 ? r8 : 16, rb = r8 > 16 ? r8 - 16 : 0;
                 for (uint32_t f = 0; f < 4; f++) {
                     const uint32_t nr = f < 2 ? ra : rb;
                     if (nr) {
-                        noc_async_write_multicast_loopback_src(
-                            src + f * 512, mc_addr(x0, y0, x1, y1, dst + f * 512), nr * 32, nn);
+                        noc_async_write_multicast(
+                            src + f * 512, mc_addr(x0, y0, x1, y1, dst + f * 512), nr * 32, nn - 1);
+                        noc_async_write(src + f * 512, get_noc_addr(mx, my, dst + f * 512), nr * 32);
                     }
                 }
             } else {
-                noc_async_write_multicast_loopback_src(src, mc_addr(x0, y0, x1, y1, dst), 2048, nn);
+                noc_async_write_multicast(src, mc_addr(x0, y0, x1, y1, dst), 2048, nn - 1);
+                noc_async_write(src, get_noc_addr(mx, my, dst), 2048);
             }
             noc_async_write_barrier();
             noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, sx), 1, nn - 1);  // no loopback: self below
