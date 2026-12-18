@@ -40,7 +40,21 @@ class Workspace:
         )
 
     def layer(
-        self, visit, w, states, prior, cache, pages, start, valid, out, *, profile=None, grouped=False, exact=False
+        self,
+        visit,
+        w,
+        states,
+        prior,
+        cache,
+        pages,
+        start,
+        valid,
+        out,
+        *,
+        profile=None,
+        grouped=False,
+        exact=False,
+        dynamic=False,
     ):
         index = VISITS[visit]
         save = index % 6 == 0
@@ -71,6 +85,7 @@ class Workspace:
             self.gated,
             start=start,
             valid_rows=valid,
+            dynamic=dynamic,
             full=index % 6 == 5,
             wide=True,
             grouped=grouped,
@@ -88,6 +103,7 @@ class Workspace:
             pages=pages,
             start=start,
             valid_rows=valid,
+            dynamic=dynamic,
             add_base=not save,
         )
         blocks = states if save else states[:-1]
@@ -98,7 +114,7 @@ class Workspace:
             self.router,
             [w[k] for k in ("router", "bias", "w13", "w2")],
             self.partial,
-            valid,
+            self.rows if dynamic else valid,
             exact=exact,
         )
         timed(
@@ -112,12 +128,14 @@ class Workspace:
             pages=pages,
             start=start,
             valid_rows=valid,
+            dynamic=dynamic,
             add_base=True,
         )
 
 
 class Prompt:
-    def __init__(self, backbone, cache, rows, context):
+    def __init__(self, backbone, cache, rows, context, *, dynamic=False):
+        self.dynamic = dynamic
         self.trace = None
         self.net = backbone
         self.cache = cache
@@ -126,7 +144,7 @@ class Prompt:
         self.states = [self.workspace.allocate() for _ in range(10)]
         self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
         self.pages = backbone.tail.replicate(
-            torch.zeros(1, 16 * ((context + 2047) // 2048), dtype=torch.int32), ttnn.int32
+            torch.zeros(1, 16 * ((context + 2047) // 2048 + int(dynamic)), dtype=torch.int32), ttnn.int32
         )
         self.logits = backbone.tail.allocate(1, LOCAL)
 
@@ -145,6 +163,9 @@ class Prompt:
             values = torch.zeros(1, dest.shape[1], dtype=torch.int32)
             n = min(data.numel(), dest.shape[1])
             values[0, :n] = data.flatten()[:n]
+            if self.dynamic and dest is self.pages:
+                values[0, -2] = start
+                values[0, -1] = valid
             host = ttnn.from_torch(
                 values,
                 dtype=ttnn.int32,
@@ -153,7 +174,9 @@ class Prompt:
             )
             ttnn.copy_host_to_device_tensor(host, dest)
 
-    def run(self, *, project_last=True, profile=None, grouped=False, exact=False):
+    def run(self, *, project_last=True, profile=None, grouped=False, exact=False, observe=None):
+        if self.dynamic and (not exact or grouped):
+            raise ValueError("Dynamic prompts require independent fixed-order attention")
         rows = self.workspace.rows
         x = self.states[0]
         self.net.tail.embed(self.tokens, rows, out=x)
@@ -187,7 +210,10 @@ class Prompt:
                 profile=profile,
                 grouped=grouped,
                 exact=exact,
+                dynamic=self.dynamic,
             )
+            if observe is not None:
+                observe(visit, self.workspace.residual, out)
             if index % 6 == 0:
                 blocks = (*blocks, x)
             x = out
@@ -199,6 +225,9 @@ class Prompt:
     def capture(self, **kwargs):
         if self.trace is not None:
             raise RuntimeError("Already captured")
+        if self.dynamic and kwargs.get("project_last", True):
+            raise ValueError("Dynamic replay uses a separate last-token projection")
+        self.fixed_shape = (self.start, self.valid)
         mesh = self.net.mesh
         ttnn.synchronize_device(mesh)
         handle = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -211,6 +240,8 @@ class Prompt:
     def replay(self):
         if self.trace is None:
             raise RuntimeError("Capture before replay")
+        if not self.dynamic and self.fixed_shape != (self.start, self.valid):
+            raise ValueError("Cannot change captured bounds on a static prompt")
         ttnn.execute_trace(self.net.mesh, self.trace, cq_id=0, blocking=False)
 
     def close(self):
