@@ -1,4 +1,4 @@
-Status: current item: Gemma4Core decode path (M engine done; attention stage in progress by subagent) | started: 2026-12-18T04:45 | next: attention integration, full 48-layer decode vs goldens, traced step | decode DRAM util (b1, 32K): not measured yet
+Status: current item: 48-layer decode with the attention stage vs fp32 goldens (waiting on the attention L1 arena move) | started: 2026-12-18T05:03 | next: decode sweep b1/b16 × 4K/32K/262K, served path on the real core | decode DRAM util (b1, 32K): M-engine-only chain 0.95 (attention not yet in)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -18,3 +18,6 @@ Work in progress. Sections below are filled as items finish.
 | 8 | Activation tile height TH = bucket (2/4/8/16) instead of 16 | gathers ∝ TH | 0.5 | 0.5 | TH 2–16 correct, TH 1 not supported by the compute path; TH 2: 538 µs |
 | 9 | DRAM probe, partners on NOC1 | +15% bank rate | 0.2 | 0.2 | 16 readers: partners NOC0 357–371 GB/s, NOC1 428–459 GB/s |
 | 10 | Half-1 cores read on NOC1 / write on NOC0 | −30 µs/layer | 0.3 | 0.2 | TH 2 device span: sliding 485 µs (floor 465, 0.96), full 526 µs (floor 502, 0.95), attention from DRAM |
+| 11 | Gemma4Core decode chain (48 layer programs + LM head, embedding in layer 0), traced | step near the weight floor | 0.5 | 0.4 | attention from DRAM: b1 26.05 ms traced vs 24.71 ms floor (12.65 GB) = 0.95; b16 27.27 ms |
+| 12 | Math fidelity HiFi2 → HiFi3 | remove gain bias | 0.2 | 0.2 | HiFi2 q/k/v gains 0.992; HiFi3 0.9998 at +4 µs/layer; HiFi4 +80 µs/layer. Default HiFi3 |
+| 13 | Norm scale and residual in fp32 on the SFPU (was FPU eltwise) | remove −0.6% row-scale bias | 0.5 | 0.4 | device row scale was below even bf16-truncated rsqrt; now x_next gain 0.9992–1.0001 (was 0.9936–0.996), +4–8 µs/layer at TH 2 |
