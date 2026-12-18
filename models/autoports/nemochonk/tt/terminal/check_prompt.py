@@ -9,8 +9,8 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
-from ..attention import upload
 from ..dense import HIDDEN, flat
+from ..gdp.check_connection import upload
 from ..probe import traced_us
 from ..runtime import Runtime
 from . import Embedding, Head
@@ -52,10 +52,13 @@ def embedding_rows(mesh, ckpt, rows):
 
 
 def check_head(mesh, ckpt, goldens, positions):
+    print("upload projection", flush=True)
     head = Head(mesh, ckpt)
+    print("loading reference", flush=True)
     last = torch.load(goldens / "layer_70.pt", weights_only=True, mmap=True)["output"]
     teacher = torch.load(goldens / "logits.pt", weights_only=True, mmap=True)
     assert torch.equal(teacher["positions"], torch.arange(len(last)))
+    print("upload prompt residuals", len(last), flush=True)
     prompt = upload(mesh, last.reshape(-1, HIDDEN))
 
     def gather(logits):

@@ -28,4 +28,4 @@ def configure(kv, cores, buffers, tiles):
             buffer_index=index, data_format=ttnn.bfloat8_b if packed else ttnn.bfloat16, page_size=page
         )
         buffers.append(ttnn.CBDescriptor(total_size=count * page, core_ranges=cores, format_descriptors=[fmt]))
-    return [("BFP8_CACHE", "1")]
+    return [("BFP8_CACHE", "1"), ("PRECISE_BFP8", "1")]

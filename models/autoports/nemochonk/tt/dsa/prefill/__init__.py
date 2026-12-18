@@ -129,14 +129,19 @@ def bind(
         )
 
     cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+        bfp8_pack_precise=bool(cache_options),
     )
 
     def build(rank):
-        rt = ttnn.RuntimeArgs()
+        # Runtime args are indexed over each kernel's own bounding box.
+        # A partial worker row can leave one NoC group narrower than the other.
+        rt = [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]
         cr = ttnn.RuntimeArgs()
         for i, c in enumerate(workers):
-            rt[c.x][c.y] = [
+            rt[int((c.x + c.y) % 3 != 0)][c.x][c.y] = [
                 i,
                 *(a.buffer_address() for a in tensors),
                 selected.buffer_address() if selected is not None else 0,
@@ -158,8 +163,8 @@ def bind(
             dm = ttnn.DataMovementConfigDescriptor
             kernels.extend(
                 [
-                    kernel("read.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read), grid),
-                    kernel("write.cpp", rt, dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
+                    kernel("read.cpp", rt[group], dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=read), grid),
+                    kernel("write.cpp", rt[group], dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=write), grid),
                 ]
             )
         return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)

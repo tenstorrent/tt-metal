@@ -40,6 +40,7 @@ def bind(
     output_stride=1024,
     selected=None,
     score_trace=None,
+    index_mode="base",
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -110,6 +111,12 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    assert index_mode in ("base", "packed", "window")
+    if index_mode != "base":
+        assert block_size % 32 == 0
+        cache_options.append(("PACKED_INDEX", "1"))
+    if index_mode == "window":
+        cache_options.append(("WINDOW_INDEX", "1"))
     read_rt, write_rt, compute_rt = (ttnn.RuntimeArgs() for _ in range(3))
     tensors = (pos, table, kv, ik_cache)
     common = [packed(boundary), y, *peers]
@@ -146,6 +153,7 @@ def bind(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest_acc_en=True,
         math_approx_mode=False,
+        bfp8_pack_precise=kv.shape[-1] == 272,
     )
     kernels = [
         kernel("read.cpp", ct, read_rt, ttnn.ReaderConfigDescriptor()),

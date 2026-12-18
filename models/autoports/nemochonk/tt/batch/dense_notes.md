@@ -11,3 +11,16 @@ per bank. Each worker pulls one contiguous 256-byte stripe per row, packs
 tiny tiles once and shares them over NoC. The hidden activation uses the
 same gather arrangement after the clamped ReLU². The 24 workers scatter
 the resulting partials directly to row cores for the fused exchange.
+
+## 02:21 UTC
+
+All 16 cases at df0304bd38 (.work/1797560470-df0304bd38/output.log) passed
+including equality of all four ranks and eager versus traced outputs.
+Minimum PCC and maximum relative L2 were 0.9999955 and 0.003008 on
+normalized inputs, 0.9999942 and 0.003521 on updates, 0.9999914 and
+0.003381 on residuals. Gain ranged from 1.000023 to 1.002286. Median
+traced times across layers 1/3/69/71 were 92.572, 94.456, 98.842 and
+121.014 µs for B2/4/8/16, respectively 79.64%, 78.06%, 74.59% and 60.93%
+of peak weight bandwidth. All include both wide operations and the TP4
+reduction. Elapsed agent time through queue confirmation 0.18 h,
+overlapping endpoint work.

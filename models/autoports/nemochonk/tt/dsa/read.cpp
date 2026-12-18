@@ -127,8 +127,20 @@ void kernel_main() {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
                 const auto n = i + 32 <= count ? 32 : count - i;
-                for (uint32_t j = 0; j < n; ++j) {
-                    noc_async_read(keys.get_noc_addr(physical(i + j)), dst + j * 256, 256);
+#ifdef PACKED_INDEX
+                static_assert(NUM_DRAM_BANKS == 8 && block % 32 == 0);
+                if (n == 32) {
+                    const auto index = physical(i);
+                    for (uint32_t j = 0; j < 8; ++j) {
+                        const auto bank = (id + j) & 7;
+                        noc_async_read(keys.get_noc_addr(index + bank), dst + bank * 1024, 1024);
+                    }
+                } else
+#endif
+                {
+                    for (uint32_t j = 0; j < n; ++j) {
+                        noc_async_read(keys.get_noc_addr(physical(i + j)), dst + j * 256, 256);
+                    }
                 }
                 zero(dst + n * 256, (32 - n) * 256);
                 noc_async_read_barrier();

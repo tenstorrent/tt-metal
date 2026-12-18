@@ -64,7 +64,7 @@ def extend(source, rows):
     return x
 
 
-def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False):
+def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode="base"):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
@@ -144,6 +144,7 @@ def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False,
         batch=batch,
         selected=selected,
         score_trace=trace[0] if dump else None,
+        index_mode=index_mode,
     )
     core = ttnn.CoreCoord(0, 1)
     send = ttnn.KernelDescriptor(
@@ -241,6 +242,7 @@ def main():
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
+    parser.add_argument("--index-mode", choices=("base", "packed", "window"), default="base")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(27)
@@ -256,7 +258,9 @@ def main():
     try:
         cases = [a.positions] if a.batch else [[p] for p in a.positions]
         for case in cases:
-            assert run(mesh, inputs, w, gold, case, a.block, a.timing, a.ties, a.dump_scores, a.compressed)
+            assert run(
+                mesh, inputs, w, gold, case, a.block, a.timing, a.ties, a.dump_scores, a.compressed, a.index_mode
+            )
     finally:
         ttnn.close_mesh_device(mesh)
 

@@ -36,7 +36,6 @@ inline void sum8(uint32_t src, uint32_t dst) {
     for (uint32_t i = 0; i < 8; ++i) {
         auto data = words(src + 4 * i);
         uint32_t total = 0;
-        uint32_t next_column = 0;
 #pragma GCC unroll 8
         for (uint32_t j = 0; j < 8; ++j) {
             total += data[j * 8];
@@ -66,6 +65,19 @@ inline uint32_t ordered(uint32_t bits) {
     return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
 }
 
+// A monotone window into ordered IEEE keys. Interior bins each identify
+// eleven high bits exactly, including the sign. If the cutoff falls in a
+// saturated bin, restart refinement on its survivors at the full width.
+inline uint32_t first_digit(uint32_t key) {
+#ifdef WINDOW_INDEX
+    const auto hi = key >> 21;
+    const auto anchor = (key >> 31) ? 1537u : 479u;
+    const auto low = hi < anchor ? 0 : (hi - anchor > 31 ? 31 : hi - anchor);
+    return ((key >> 31) << 5) | low;
+#else
+    return key >> 26;
+#endif
+}
 inline void clear_histogram(uint32_t buf) {
     for (uint32_t i = 0; i < 64; ++i) {
         words(buf)[i] = 0;
@@ -133,28 +145,40 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user) {
         const auto data = words(get_read_ptr(RANK_SCORE));
         const auto first = start + i * 32;
         constexpr uint32_t pages = get_compile_time_arg_val(2);
-        if constexpr (pages > 0) {
-            const auto debug = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(67), 128);
-            const auto dest = debug.get_noc_addr(user * pages + first / 32);
-            noc_async_write(get_read_ptr(RANK_SCORE), dest, 64);
-            noc_async_write(get_read_ptr(RANK_SCORE) + 1024, dest + 64, 64);
-            noc_async_write_barrier();
-        }
         const uint32_t n = count - first < 32 ? count - first : 32;
         for (uint32_t c = 0; c < n; ++c) {
-            const auto key = ordered(data[(c / 16) * 256 + c % 16]);
-            const uint32_t digit = key >> 26;
+#ifdef PACKED_INDEX
+            const auto j = n == 32 ? (c % 8) * 4 + c / 8 : c;
+#else
+            const auto j = c;
+#endif
+            const auto bits = data[(j / 16) * 256 + j % 16];
+            const auto key = ordered(bits);
+            const auto digit = first_digit(key);
             hist[digit] = hist[digit] + 1;
             pairs[2 * active] = key;
             pairs[2 * active + 1] = first + c;
             ++active;
+            if constexpr (pages > 0) {
+                words(buf + 3584)[c] = bits;
+            }
+        }
+        if constexpr (pages > 0) {
+            const auto debug = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(67), 128);
+            const auto dest = debug.get_noc_addr(user * pages + first / 32);
+            noc_async_write(buf + 3584, dest, 128);
+            noc_async_write_barrier();
         }
         cb_pop_front(RANK_SCORE, 1);
     }
 
     uint32_t wins = 0;
     uint32_t take = TOPK;
+#ifdef WINDOW_INDEX
+    uint32_t shift = 32;
+#else
     uint32_t shift = 26;
+#endif
     while (true) {
         histogram(id, buf, epoch);
         auto totals = words(buf + 768);
@@ -164,13 +188,14 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user) {
             --bin;
         }
         const bool done = shift == 0 || totals[bin] == take;
-        const uint32_t next_shift = shift > 6 ? shift - 6 : 0;
+        const auto bucket = bin & 31;
+        const uint32_t next_shift = shift == 32 ? (bucket == 0 || bucket == 31 ? 26 : 15) : (shift > 6 ? shift - 6 : 0);
         clear_histogram(buf);
         uint32_t keep = 0;
         for (uint32_t i = 0; i < active; ++i) {
             const auto key = pairs[2 * i];
             const auto index = pairs[2 * i + 1];
-            const auto digit = (key >> shift) & 63;
+            const auto digit = shift == 32 ? first_digit(key) : (key >> shift) & 63;
             if (digit > bin) {
                 out[wins++] = index;
             } else if (digit == bin) {

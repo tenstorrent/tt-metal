@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check dense FFN prefill on contiguous slices and partial final panels."""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.fp32 import Checkpoint, snapshot_path
+from ..dense import HIDDEN, Dense
+from ..gdp.check import verify
+from ..gdp.check_connection import upload
+from ..gdp.connection import Exchange
+from ..gdp.mixer import allocate
+from ..probe import traced_us
+from .prompt_dense import bind_dense
+
+
+def check(mesh, dense, exchange, ref, rows, start):
+    print("checking", rows, "prompt rows starting at", start, flush=True)
+    sl = slice(start, start + rows)
+    assert start + rows <= len(ref["post_attention"])
+    res = upload(mesh, ref["post_attention"][sl].reshape(-1, HIDDEN))
+    out = allocate(mesh, 3 * rows, HIDDEN)
+    op, x, update = bind_dense(dense, exchange, res, out, rows)
+    op()
+    eager = []
+    for name, t, limit in [("ffn_input", x, 0.01), ("ffn_output", update, 0.04), ("output", out, 0.02)]:
+        assert verify(name, t, [ref[name][sl]] * 4, limit)
+        ranks = [ttnn.to_torch(a) for a in ttnn.get_device_tensors(t)]
+        assert len(ranks) == 4 and all(torch.equal(a, ranks[0]) for a in ranks[1:])
+        eager.append(ranks[0].clone())
+    us = traced_us(mesh, op, group=2)
+    for t, data in zip((x, update, out), eager):
+        for a in ttnn.get_device_tensors(t):
+            assert torch.equal(ttnn.to_torch(a), data)
+    print(f"dense prefill {rows} rows {us:.3f} us, {us/rows:.3f} us/token, replay identical", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("goldens", type=Path)
+    p.add_argument("--rows", type=int, nargs="+", default=[128, 7, 33, 64, 127])
+    p.add_argument("--layers", type=int, nargs="+", default=[1, 3, 69, 71])
+    p.add_argument("--start", type=int, default=0)
+    p.add_argument("--readers", type=int, default=3)
+    p.add_argument("--links", type=int, default=2)
+    args = p.parse_args()
+    torch.set_num_threads(4)
+    ckpt = Checkpoint(snapshot_path())
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        exchange = Exchange(mesh, links=args.links)
+        for index in args.layers:
+            print("loading dense", index, flush=True)
+            layer = Dense(mesh, ckpt, index, args.readers)
+            ref = torch.load(args.goldens / f"layer_{index-1:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
+            for n in args.rows:
+                check(mesh, layer, exchange, ref, n, args.start)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()
