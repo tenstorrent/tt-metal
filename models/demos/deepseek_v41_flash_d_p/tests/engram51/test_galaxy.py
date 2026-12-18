@@ -99,11 +99,12 @@ def test_galaxy(mesh_device, monkeypatch):
 
         instrument(mesh, monkeypatch)
     if os.getenv("ENGRAM51_STALLS"):
-        from .stalls import MODES, configure
+        from .stalls import FOLLOW, MODES, configure
 
         assert os.getenv("ENGRAM51_PROBE") and os.getenv("ENGRAM51_TRACE")
         modes = os.environ["ENGRAM51_STALLS"]
-        for mode in MODES if modes == "forward" else MODES[::-1] if modes == "reverse" else modes.split(","):
+        sequence = {"forward": MODES, "reverse": MODES[::-1], "follow": FOLLOW, "back": FOLLOW[::-1]}
+        for mode in sequence.get(modes, modes.split(",")):
             with monkeypatch.context() as patch:
                 configure(mode, patch)
                 emit("mode", mode=mode)

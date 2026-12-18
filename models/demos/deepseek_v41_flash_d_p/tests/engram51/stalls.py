@@ -23,6 +23,7 @@ MODES = (
     "both",
     "real",
 )
+FOLLOW = ("sender", "tiny_sender", "merged", "redirect", "reader", "scalar", "bulk", "reader", "tiny_sender", "sender")
 TICK = "auto ticks = []() -> uint32_t {return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);};"
 
 
@@ -119,7 +120,7 @@ def measure_waits(r, s):
 
 
 def configure(mode, patch):
-    assert mode in MODES
+    assert mode in MODES + FOLLOW
     if mode == "real":
         return
     r, s = ed._READER, ed._SEND
@@ -157,6 +158,50 @@ def configure(mode, patch):
             )
         mode = {"sender_pack": "sender", "loop_pack": "loop_send"}.get(mode, mode)
         read = "noc_async_read<STAGE_BYTES>(src, head + 64 + j * STAGE_BYTES, STAGE_BYTES);"
+        if mode in ("scalar", "bulk"):
+            # Same contiguous byte ranges for each pair, using the page
+            # of the first real row in each 13-row group. Never cross a page.
+            start = r.index("for (uint32_t j = 0; j < count;")
+            end = r.index("if (g & 1) {", start)
+            copy = """for (uint32_t j=0; j<count; j+=13) {
+                static_assert(13 * STAGE_BYTES <= ROW_PAGE);
+                const uint32_t n=count-j<13?count-j:13;
+                const uint32_t a=list[1+j+(wave?prefix:0)];
+                const uint64_t src=bases[g/2][a&63u]+((a&~63u)/ROW_PAGE)*ROW_PAGE;
+                const uint32_t dst=head+64+j*STAGE_BYTES;
+            """
+            if mode == "bulk":
+                copy += "noc_async_read<13 * STAGE_BYTES>(src, dst, n*STAGE_BYTES);"
+            else:
+                copy += "for(uint32_t k=0;k<n;++k) {noc_async_read<STAGE_BYTES>(src+k*STAGE_BYTES,dst+k*STAGE_BYTES,STAGE_BYTES);}"
+            r = r[:start] + copy + "}\n" + r[end:]
+        if mode == "redirect":
+            # Payloads stay on-chip, using disjoint per-peer inbox regions.
+            # Requests (page zero) and completion packets (last page) remain remote.
+            s = patch_once(
+                s,
+                "const uint32_t page = my_q * REGION + META_P + ((g - 1)",
+                "const uint32_t page = cur * REGION + META_P + ((g - 1)",
+            )
+            s = patch_once(
+                s,
+                "if constexpr (FABRIC) {\n                        const uint32_t index",
+                "if constexpr (false) {\n                        const uint32_t index",
+            )
+            s = patch_once(
+                s,
+                "    if constexpr (FABRIC) {\n        conn.close();",
+                "    noc_async_write_barrier();\n    if constexpr (FABRIC) {\n        conn.close();",
+            )
+            mode = "sender"
+        if mode == "merged":
+            # Consolidate all the 64 B remote packets of one group and wave
+            # into a single packet. Keep local copies identical.
+            s = patch_once(s, "j < previous; j += RPP", "j < previous; j += (FABRIC ? previous : RPP)")
+            mode = "tiny_sender"
+            small = "(64 * ((previous+RPP-1)/RPP))"
+        else:
+            small = "64"
         if mode in ("empty", "sender", "tiny_sender", "cheap"):
             r = patch_once(r, read, "(void)src;")
             if mode in ("sender", "tiny_sender"):
@@ -186,7 +231,7 @@ def configure(mode, patch):
                 "NocUnicastCommandHeader{IB.get_noc_addr(page)}, ",
                 "conn.send_current_slot_non_blocking(src, ",
             ):
-                s = patch_once(s, prefix + "n * STAGE_BYTES", prefix + "64")
+                s = patch_once(s, prefix + "n * STAGE_BYTES", prefix + small)
         elif mode not in ("both", "sender", "loop_send"):
             s = patch_once(
                 s, "for (uint32_t j = 0; j < previous;", "if constexpr (false) for (uint32_t j = 0; j < previous;"
