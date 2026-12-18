@@ -1,4 +1,4 @@
-Current item: Prefetch B16 historical index keys during projection | Started 2026-12-18T17:44:51Z | Next: Qualify compact long prefill and compare accelerated expert schedules | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Qualify long-context attention defaults and earlier dense panel release | Started 2026-12-18T17:47:39Z | Next: Measure full BF16 million-token trace headroom and admission | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -427,27 +427,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 17:27:48 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1057 completed attempts, including 115 nonzero exits. See entries [1–800](device_jobs.csv), 801–1057 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 17:47:39 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1069 completed attempts, including 116 nonzero exits. See entries [1–800](device_jobs.csv), 801–1069 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,544.6342 API-equivalent · 2,877,656,113 tokens
+$1,575.5908 API-equivalent · 2,935,230,354 tokens
 
-16.2671 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+16.5980 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 2869656610 | 2845439619 | 0 | 5303164 | 2874959774 | 1544.0383 | 81.1190 |
+| gpt-6.3-astra | 2927126064 | 2902412054 | 0 | 5407951 | 2932534015 | 1574.9949 | 82.7475 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 2872334169 | 2848043351 | 0 | 5321944 | 2877656113 | 1544.6342 | 16.2671 |
+| Total (elapsed) | 2929803623 | 2905015786 | 0 | 5426731 | 2935230354 | 1575.5908 | 16.5980 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1073028012 | 1064491985 | 0 | 1626297 | 1074654309 | 559.1369 | 16.2671 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 485536700 | 481111820 | 0 | 997720 | 486534420 | 267.7526 | 16.2490 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 638318599 | 632949120 | 0 | 1279165 | 639597764 | 347.3021 | 16.2548 |
+| main | 1095400172 | 1086647393 | 0 | 1662908 | 1097063080 | 571.1975 | 16.5980 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 489819503 | 485378343 | 0 | 1002262 | 490821765 | 269.7711 | 16.5469 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 659231413 | 653663042 | 0 | 1316846 | 660548259 | 358.6860 | 16.5865 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 672773299 | 666886694 | 0 | 1399982 | 674173281 | 369.8468 | 16.1098 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 16.2381 |
-| Total (elapsed) | 2872334169 | 2848043351 | 0 | 5321944 | 2877656113 | 1544.6342 | 16.2671 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 682674976 | 676723276 | 0 | 1425935 | 684100911 | 375.3403 | 16.4468 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 16.5693 |
+| Total (elapsed) | 2929803623 | 2905015786 | 0 | 5426731 | 2935230354 | 1575.5908 | 16.5980 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -914,8 +914,16 @@ $1,544.6342 API-equivalent · 2,877,656,113 tokens
 | Localize agent-text KL regression from combined reductions | 11403152 | 11316107 | 0 | 16157 | 11419309 | 5.8691 | 0.0509 |
 | Apply directed GDP and explicit expert VC to compatible prompt layouts | 8361337 | 8303899 | 0 | 14468 | 8375805 | 4.3598 | 0.0301 |
 | Ensure paired HiFi4 and inherited-channel controls run before every new split diagnostic | 7751112 | 7701506 | 0 | 12644 | 7763756 | 3.9832 | 0.0263 |
-| Select the validated six-buffer schedule for 16-row BF16 recurrence | 4605052 | 4575338 | 0 | 9011 | 4614063 | 2.4283 | 0.0204 |
-| Total (elapsed) | 2872334169 | 2848043351 | 0 | 5321944 | 2877656113 | 1544.6342 | 16.2671 |
+| Select the validated six-buffer schedule for 16-row BF16 recurrence | 10800889 | 10737374 | 0 | 20993 | 10821882 | 5.6428 | 0.0393 |
+| Bound first expert projection stalls and test high-precision alternatives for the activation | 17407668 | 17316816 | 0 | 29278 | 17436946 | 8.8247 | 0.0797 |
+| Re-test shared W2 lookahead under even split routing and compare long decode NoC maps | 7381477 | 7303839 | 0 | 15565 | 7397042 | 4.1652 | 0.0545 |
+| Isolate cached and host-staged split weight uploads after watchdog | 2732344 | 2710648 | 0 | 5976 | 2738320 | 1.4969 | 0.0138 |
+| Test striped DSA key distribution on eight recorded layers and boundary windows | 6299039 | 6244823 | 0 | 8025 | 6307064 | 3.2527 | 0.0307 |
+| Qualify a 256-row prompt bucket for 118 GPQA questions | 1002147 | 990238 | 0 | 1851 | 1003998 | 0.5654 | 0.0189 |
+| Start shared W1 during 4096-row input normalization | 7718465 | 7570086 | 0 | 15769 | 7734234 | 4.8458 | 0.0676 |
+| Prefetch B16 historical index keys during projection | 8564054 | 8506511 | 0 | 15228 | 8579282 | 4.4721 | 0.0468 |
+| Qualify long-context attention defaults and earlier dense panel release | 168423 | 167438 | 0 | 1113 | 169536 | 0.1194 | -0.0000 |
+| Total (elapsed) | 2929803623 | 2905015786 | 0 | 5426731 | 2935230354 | 1575.5908 | 16.5980 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1613,3 +1621,9 @@ DSA striped tail estimate 0.4 h development, 0.05 h replay. Seven staggered sour
 B16 attention, estimate 0.11 h. At C32768 in 1797584476 L5 cost 312.65 µs. Median index scan 89.5 µs, projections + table 62.6 µs. Four users per rank ×32768×256 bytes takes at least 65.54 µs at 512 GB/s, projection weights ≈27 µs. Use DSA cores before all projections arrive to prefetch 4–16 full 32-token index pages per worker. 16 pages ×8192 bytes ×64 workers at 512 GB/s takes 16.38 µs. Compute and scalar ranking may hide these reads already. Predict 4–10 µs/layer for partial overlap, test exact active outputs, all cache slots and inactive lanes.
 
 The scheduled multi-layout diagnostic had a Python name collision between index_pages() and a local tensor binding. Renamed the tensor before the first non-random layout call. The paired test still runs all six page layouts with identical random states. 17:45 UTC, 0.017 h through implementation.
+
+17:47 UTC. 1797615847 fdf90a97ff even split phases=2 VC1 with weight-slot reuse. On layer 5 the sum completed earlier (9062→8889 µs) with 256 lookahead, but shared receive 9224→9234 µs and total 9632→9604. Layer 27, 9670→9580 with 256 and 9566 with 128. Last three shared intervals ~220 µs. Off pending earlier normalization.
+
+1797615934 fdf90a97ff. BF16 table, six shards with cutoff pilot and carry, early stream and block QK. Exact normalized inputs, residuals, updates and caches at 0/30720/490496/811008/1044480, valid lengths 0/1/513/4089/4096. Time per query 2.947/6.275/20.397/26.911/31.569 µs. Use for BF16 long-table T512+ windows. Use the 1797611722 compact schedule for the compressed equivalent. The measured gain of about 7 µs per token at 811008 across eight layers would save ~59 s at that prefix for 1M queries. Estimate 0.09 h for the full precision and trace capacity check. BF16 1048608 slots, target 96 MB of traces, previous capture 35.92 MB for three physical prompt shapes. At short lengths this affects only the long-context serving profile.
+
+Dense prefill estimate 0.14 h. Existing projection waits on SFPU and 32-row output before issuing the next 12 activation tiles. With room for 16 W1 outputs and two W2 outputs the panel can defer that wait. Try moving release to the weight reader, aiming for 8–22 ms less at 32K, based on 1.7 µs overlap per 32-row group and no new storage. See tt/terminal/prompt_notes.md.

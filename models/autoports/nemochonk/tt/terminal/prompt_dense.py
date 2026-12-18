@@ -206,13 +206,23 @@ def bind_blocked(dense, exchange, res, out, rows, offset, x, update, partial, re
 def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     """Pipeline three consecutive columns on each of two disjoint grids."""
     mesh = dense.mesh_device
-    assert 1 <= m <= 8 and rows >= 64 and rows % 64 == 0
+    assert 1 <= m <= 11 and rows >= 64 and rows % 64 == 0
+    # Pipeline 9 fetches a whole 64-row panel before waiting on
+    # either half. Modes 10/11 dedicate one RISC to each direction
+    # after the weight load, trying both possible NoC assignments.
+    split = m in (10, 11)
+    read_activations = m == 10
+    panel = m == 9
+    if panel or split:
+        m = 1
     dual = m >= 5
     groups = 2 if m in (3, 4) else 1
     tiles = 6 if m in (7, 8) else 12
     m = 1 + (m - 1) % 2
     chunk = tiles // m
     variant = [("NEMO_DENSE_DUAL", "1")] if dual else []
+    if panel:
+        variant.append(("NEMO_DENSE_PANEL", "1"))
     assert dense.readers in (3, 4)
     used = {(0, 1), (0, 2)}
     shape = mesh.compute_with_storage_grid_size()
@@ -239,7 +249,7 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     edge.rowwise = edge.panels = edge.blocks = True
     sync.pipeline("entry", edge.helpers, "up")
     sync.pipeline("down", down, "publish")
-    rt = [ttnn.RuntimeArgs() for _ in range(groups)]
+    rt = [ttnn.RuntimeArgs() for _ in range(2 if split else groups)]
     wt = [[ttnn.RuntimeArgs() for _ in range(groups)] for _ in range(2)]
 
     sources = [coords(mesh, edge.helpers), coords(mesh, up)]
@@ -255,12 +265,13 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
         read = [dense.weights.buffer_address(), bank, vc, *offsets]
         if dual:
             read.extend([phase, 4 * bank + worker, *sources[phase], *wait[:2]])
-        rt[which][c.x][c.y] = read
-        wt[phase][which][c.x][c.y] = [partial.buffer_address(), 4 * bank + worker, *sources[phase], *wait]
+        io = [partial.buffer_address(), 4 * bank + worker, *sources[phase], *wait]
+        rt[phase if split else which][c.x][c.y] = read + io if split else read
+        wt[phase][which][c.x][c.y] = io
     kernels = []
     noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
     dm = ttnn.DataMovementConfigDescriptor
-    for which in range(groups):
+    for which in range(0 if split else groups):
         grid = layout.cores if groups == 1 else core_set(up[which::groups] + down[which::groups])
         config = (
             ttnn.ReaderConfigDescriptor()
@@ -286,6 +297,18 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
                 defs.append(("NEMO_HELPER_DOWN", "1"))
         args = [m, phase, rows, chunk]
         grid = core_set(cores)
+        if split:
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "prompt_dense_pipeline_io.cpp"),
+                    core_ranges=grid,
+                    compile_time_args=[*args, *ttnn.TensorAccessorArgs(partial).get_compile_time_args()],
+                    runtime_args=rt[phase],
+                    defines=[*defs, ("NEMO_DENSE_WEIGHTS", "1"), ("NEMO_DENSE_FETCH", str(int(read_activations)))],
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            )
+            defs.append(("NEMO_DENSE_FETCH", str(int(not read_activations))))
         for which in range(groups):
             config = (
                 ttnn.WriterConfigDescriptor()

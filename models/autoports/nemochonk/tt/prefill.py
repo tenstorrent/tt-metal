@@ -122,6 +122,25 @@ class Prefill:
                     pair.stage.overlap_loader = True
                     pair.stage.adaptive_compact = True
                     pair.stage.screen_bands = True
+                    # Split over the same six ordered shards. Reuse the
+                    # initial cutoff sample while refining sparse winners.
+                    pair.stage.third_direct = True
+                    pair.stage.dual_sender = True
+                    pair.stage.prefetch_panels = True
+                    pair.stage.paired_counts = 1
+                    pair.stage.sample_threshold = 4
+                    pair.stage.fast_cutoff = True
+                    pair.stage.blend_and_screen = True
+                    pair.stage.pilot_carry = True
+                    pair.stage.pilot_tail = 81920
+                    if cache[i][0].shape[-1] == 272:
+                        pair.stage.resident_compact = True
+                        pair.stage.fast_compact = True
+                        pair.stage.kv_pairs = True
+                    else:
+                        assert cache[i][0].shape[-1] == 512
+                        pair.stage.block_qk = True
+                        pair.stage.early_stream = True
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )

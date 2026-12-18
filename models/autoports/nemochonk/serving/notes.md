@@ -1261,3 +1261,30 @@ planner for a reordered pair of requests with seed 7 and min_p 0.005,
 checking that top-k restrictions exclude the second request and that
 a partial prompt excludes the first. It disables plugin discovery and
 blocks device imports. The launcher never calls it automatically.
+
+## Optional 256-row prefill
+
+Estimate 0.09 agent h, actual 0.09 through the CPU checks. Of the
+first 198 GPQA prompts, 118 fit 129–256 rows, including nine of the
+ten smoke prompts. A direct physical 256-row program avoids padding
+these lengths to 512, including the suffix of a longer prompt.
+The useful FPU floor is about 5 ms at 256 rows. At 25–38 ms saved
+per qualifying prompt the initial wave would save about 3–4 s over
+the full set. These are estimates pending device timings.
+
+Use `--prefill-256` for the experimental physical trace. Service and
+evaluation defaults remain unchanged. Budget 16 MB on top of other
+traces (208 MB for the 16-user GPQA configuration and 96 MB for the
+8-user prefix-enabled SWE configuration). Select `--swe-256` for
+the CPU suffix projection. The serving CPU run passed 112 tests,
+including all eight prompt trace combinations and size guards.
+
+Dense uses four panels. The 32-reader GDP program and the embedding
+link count are as at 128 rows. MoE stays on 32-row partitioned expert
+groups and the inherited read channels, with space for 576 groups.
+At standard BF16 context above 32K the DSA stage chooses one window
+of 256 rows and two query groups with two shards across 64 workers.
+The split suffix supports this layout explicitly. Historical layer
+check 1797576745 passed the smaller DSA program against two 128-row
+pieces including a 32K prefix. Rerun the full model against 512-row
+padding, since the DSA schedule and surrounding layers have changed.

@@ -235,3 +235,33 @@ floor, excluding other model operations.
 | 6 | 5159.208 |
 | 7 | 4244.582 |
 | 8 | 4543.240 |
+
+## Dense output overlap at 17:44 UTC
+
+Estimate 0.11 agent h, actual 0.06 for the prototype and CPU checks.
+Mode 1 took 3983.74 µs per T4096 call in 1797602587 versus 1747.6 µs
+of HiFi4 work on each set of 32 workers. The last K block before
+each output accounts for 36 tiles at 64 cycles or 1.71 µs. Across 128
+outputs this exposes about 219 µs plus activation, packing and scatter
+waits if all input prefetching stops until publication. A 250–690 µs
+improvement over 32 calls would save 8–22 ms on T32768.
+
+Mode 9 requests both halves before draining a whole 64-row panel at
+once. CB16 holds six tiles and begins each panel at slot zero. Modes
+10 and 11 load weights once and then use one processor per direction.
+In 10 the weight reader takes over activation reads. In 11 it handles
+output and publication. Only the fetch side waits on input panels.
+The opposite side waits on compute results before signaling the next
+stage. All 32 workers must publish before a panel can be consumed and
+the connection keeps at most eight unretired panels in the ring.
+No change to allocation, arithmetic, accumulation order or defaults.
+
+A CPU mock compared 154 descriptors across both decode layouts, seven
+row counts and all modes. The original eight mode descriptors matched,
+and 9–11 kept the same buffers, addresses and arithmetic. Twelve C++
+mock builds verified the T4096 order of reads, output offsets including
+ring wraps, and synchronization calls across 32 workers. Check the
+actual NoC scheduling with `tt.terminal.check_prompt_dense` on the
+short reference and `--rows 128 256 512 4096 --layers 1 --pipeline
+1 9 10 11`. The checker compares all three tensors with the ordered
+control, verifies all ranks match and checks trace replay against eager.
