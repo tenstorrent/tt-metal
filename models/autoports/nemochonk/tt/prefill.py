@@ -45,6 +45,7 @@ class Prefill:
     gdp_mode = 2899390185467
     dense_pipeline = 1
     long_layout = True
+    standard_dsa = True
     later_gdp_mode = None
     ordered_layers = 0
 
@@ -85,6 +86,17 @@ class Prefill:
                     pair.stage.fast_scatter = True
                     pair.stage.prefetch_panels = True
                     pair.stage.local_kv = cache[i][0].shape[-1] == 512
+                    if self.standard_dsa and pair.stage.local_kv:
+                        # BF16 keys fit in the local gather layout. Keep projection
+                        # and index workers busy across the 512-row windows.
+                        pair.stage.overlap_projections = True
+                        pair.stage.interleave_rows = True
+                        pair.stage.local_index = 4
+                        pair.stage.pull_rows = 8
+                        pair.stage.split_suffix = True
+                        pair.stage.split_pair_suffix = True
+                        pair.stage.split_small_suffix = True
+                        pair.stage.implicit_first = True
                 if (
                     self.long_layout
                     and kind == "*"

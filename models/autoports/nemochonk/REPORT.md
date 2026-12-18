@@ -1,4 +1,4 @@
-Current item: Measure bit-exact split weight upload and segmented prompt variants | Started 2026-12-18T17:03:16Z | Next: Qualify long DSA changes on real 811K inputs | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
+Current item: Integrate validated standard DSA schedules for cold and cached prompts | Started 2026-12-18T17:06:16Z | Next: Verify long DSA on real 811K inputs | B1 32768 decode DRAM utilization: 70.381% forward, 70.037% sampled (BF16 W1, DSA probability reads, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1528,3 +1528,5 @@ Single-stream BFP8_B routed decode with tiles aligned to the original 32-input s
 17:03 UTC. 1797613215 9dc2b800cc split experts with two passes, source-only switches, directed GDP, inherited channels. T128/4096/32768 cold 0.057518/0.532079/4.612109 s, FPU 4.22/14.85/13.92%. Split model load 108.46 s. Across 1797611548, 1797610407 and 1797609298 it took 96.42–106.49 s, vs 30.96 s at 1797612308 with the existing serialized single-plane cache. Estimate 0.08 h for a host upload comparison. Transfer 448 × 176160768 bytes. With the same aggregate bandwidth as the cached format, expect ≲31 s for the model and a potential 65–77 s less startup per run. Require exact readback of every word on every device. No effect expected on steady-state tokens/s.
 
 Also extend direct segmented GDP to 4/8-user width (expected 25–35 ms/55–70 ms saving) with all-state comparisons, estimate 0.13 h. T2048 next-panel GDP study 0.13 h, bound from 5–10 µs W1 handoff per panel, expected 96–160 µs per T4096 layer. CPU simulation 240 schedules/1021440 reads and 563472 segmented states.
+
+17:06 UTC. 1797613424 four slots exact across eight real windows. Last index worker mean 22.26 vs 22.45 µs/token (critical scan 20.57 vs 20.80). 1797613387 with suffix splits but without implicit-first measured 7.513/8.865/11.617/16.583 µs/token. Enable the latter along with the cold prompt changes for standard BF16, leave the 1M selector separate. Project 150 ms on cold T32768 from 1797611215, 1–3 µs per DSA token on cached T2048. Budget 0.07 h for integration and exact split-model validation including VC and partition choices.

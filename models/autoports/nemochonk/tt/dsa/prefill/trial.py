@@ -6,6 +6,7 @@ import runpy
 import sys
 
 from ...gdp.mixer import ProjectionPair
+from ...prefill import Prefill
 from .. import cache
 from .stage import DSA, norm_strip
 
@@ -132,6 +133,8 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    # Use exactly the optional schedules selected by this diagnostic.
+    Prefill.standard_dsa = False
     cache.TIES_EVEN = a.kv_ties_even
     cache.TILED_INDEX = a.tiled_index_cache or a.tiled_scan
     if a.qnorm_workers:
