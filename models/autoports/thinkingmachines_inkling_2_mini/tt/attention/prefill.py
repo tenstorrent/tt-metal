@@ -28,6 +28,7 @@ def run(
     profile=False,
     fixed=False,
     dynamic=False,
+    poly_exp=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -74,6 +75,7 @@ def run(
             profile,
             fixed,
             dynamic,
+            poly_exp,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -97,7 +99,8 @@ def run(
             tensors,
             config,
             runtime,
-            defines=[("INKLING_FIXED_SPLITS", "1")] if fixed else [],
+            defines=([("INKLING_FIXED_SPLITS", "1")] if fixed else [])
+            + ([("INKLING_POLY_EXP", "1")] if poly_exp else []),
         )
 
     desc = ttnn.ProgramDescriptor(

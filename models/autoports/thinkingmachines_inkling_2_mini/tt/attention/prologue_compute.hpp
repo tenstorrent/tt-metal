@@ -8,8 +8,31 @@ namespace ink::attn {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
 
+inline Vec attention_exp(Vec x) {
+#ifdef INKLING_POLY_EXP
+    // For x in [-80,0] the FP32 spacing around 1.5 * 2^23 is one.
+    // RNE produces the nearest integral log2 exponent in the low bits.
+    x = __riscv_vfmax_vv_f32m4(x, splat(-80.f), lanes);
+    auto shift = splat(12582912.f);
+    auto rounded = madd(x, splat(1.44269504089f), shift);
+    auto r = madd(sub(rounded, shift), splat(-0.69314718056f), x);
+    auto exponent = __riscv_vsll_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(rounded), 23, lanes);
+    // Degree-five Chebyshev interpolant on [-ln(2)/2,ln(2)/2], with
+    // constant and linear terms fixed to one to make exp(0) exact.
+    Vec p = madd(r, splat(0.00836915f), splat(0.04191751f));
+    p = madd(p, r, splat(0.16666505f));
+    p = madd(p, r, splat(0.49998869f));
+    p = madd(p, r, splat(1.f));
+    p = madd(p, r, splat(1.f));
+    return __riscv_vreinterpret_v_u32m4_f32m4(
+        __riscv_vadd_vv_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(p), exponent, lanes));
+#else
+    return exp_negative(x);
+#endif
+}
+
 inline Vec gate(Vec x) {
-    auto z = exp_negative(__riscv_vfneg_v_f32m4(__riscv_vfabs_v_f32m4(x, lanes), lanes));
+    auto z = attention_exp(__riscv_vfneg_v_f32m4(__riscv_vfabs_v_f32m4(x, lanes), lanes));
     auto numerator = __riscv_vmerge_vvm_f32m4(splat(1), z, __riscv_vmflt_vv_f32m4_b8(x, splat(0), lanes), lanes);
     return mul(numerator, reciprocal(add(splat(1), z)));
 }

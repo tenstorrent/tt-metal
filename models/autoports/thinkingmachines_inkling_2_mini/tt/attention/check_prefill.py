@@ -47,6 +47,7 @@ def check(
     repeats=8,
     fixed=False,
     dynamic=False,
+    poly_exp=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -96,6 +97,7 @@ def check(
             start=0 if dynamic else start,
             valid_rows=rows if dynamic else valid,
             dynamic=dynamic,
+            poly_exp=poly_exp,
             full=full,
             wide=wide,
             audit=audit,
@@ -214,6 +216,7 @@ def main():
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--fixed", action="store_true")
     parser.add_argument("--dynamic", action="store_true")
+    parser.add_argument("--poly-exp", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
@@ -244,13 +247,14 @@ def main():
                     repeats=args.repeats,
                     fixed=args.fixed,
                     dynamic=args.dynamic,
+                    poly_exp=args.poly_exp,
                 )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.compare:
                     grouped = check(mesh, ckpt, g, visit, start, valid, grouped=True, **opts)
                     torch.testing.assert_close(grouped, result, atol=0, rtol=0)
                 if args.orders:
-                    serial = check(mesh, ckpt, g, visit, start, valid, fixed=args.fixed)
+                    serial = check(mesh, ckpt, g, visit, start, valid, fixed=args.fixed, poly_exp=args.poly_exp)
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(
                         "16-row vs 32-row mean/max",

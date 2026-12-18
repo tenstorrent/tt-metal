@@ -77,14 +77,18 @@ inline void probabilities_ordered(
             top = maximum(top, score);
         }
         auto m = row_max(top);
-        auto scale = exp_negative(sub(previous, m));
+#ifdef INKLING_POLY_EXP
+        auto scale = distance < 32 ? splat(0) : attention_exp(sub(previous, m));
+#else
+        auto scale = attention_exp(sub(previous, m));
+#endif
         state.scale[i] = scalar_bits(scale);
         state.peak[i][s] = scalar_bits(m);
         auto den = splat(0);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(i, j);
-            auto pr = exp_negative(sub(read(logits + idx), m));
+            auto pr = attention_exp(sub(read(logits + idx), m));
             bf16_store(prob + idx, pr);
             den = add(den, pr);
         }
@@ -122,12 +126,27 @@ inline void combine_ordered(
         for (unsigned s = 0; s < splits; ++s) {
             top = maximum(top, expand_bits(state.peak[i][s]));
         }
-        auto den = exp_negative(sub(sink, top));
+        auto den = attention_exp(sub(sink, top));
+#ifdef INKLING_POLY_EXP
+        // Compute all stripe correction factors in at most two vectors.
+        for (unsigned s = splits; s % lanes; ++s) {
+            state.peak[i][s] = scalar_bits(top);
+        }
+        for (unsigned s = 0; s < splits; s += lanes) {
+            auto values = __riscv_vle32_v_u32m4(state.peak[i] + s, lanes);
+            auto f = attention_exp(sub(__riscv_vreinterpret_v_u32m4_f32m4(values), top));
+            __riscv_vse32_v_u32m4(state.peak[i] + s, __riscv_vreinterpret_v_f32m4_u32m4(f), lanes);
+        }
         for (unsigned s = 0; s < splits; ++s) {
-            auto f = exp_negative(sub(expand_bits(state.peak[i][s]), top));
+            den = madd(expand_bits(state.mass[i][s]), expand_bits(state.peak[i][s]), den);
+        }
+#else
+        for (unsigned s = 0; s < splits; ++s) {
+            auto f = attention_exp(sub(expand_bits(state.peak[i][s]), top));
             den = madd(expand_bits(state.mass[i][s]), f, den);
             state.peak[i][s] = scalar_bits(f);
         }
+#endif
         auto inv = reciprocal(den);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {

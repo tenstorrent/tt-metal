@@ -25,6 +25,7 @@ def launch(
     profile=False,
     fixed=False,
     dynamic=False,
+    poly_exp=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -62,6 +63,8 @@ def launch(
         flags = [("INKLING_ROW_STATS", "1")] if audit else []
         if fixed:
             flags.append(("INKLING_FIXED_SPLITS", "1"))
+        if poly_exp:
+            flags.append(("INKLING_POLY_EXP", "1"))
         if dynamic:
             flags.append(("INKLING_DYNAMIC", "1"))
         if profile:

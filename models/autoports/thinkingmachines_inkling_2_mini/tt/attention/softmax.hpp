@@ -49,13 +49,13 @@ inline void probabilities(
             max_score = maximum(max_score, score);
         }
         auto m = row_max(max_score);
-        save(state.rescale[h], exp_negative(sub(read(row.maximum), m)));
+        save(state.rescale[h], attention_exp(sub(read(row.maximum), m)));
         save(row.maximum, m);
         Vec den = splat(0);
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(h, j);
-            auto p = exp_negative(sub(read(logits + idx), m));
+            auto p = attention_exp(sub(read(logits + idx), m));
             bf16_store(prob + idx, p);
             den = add(den, p);
         }
@@ -100,7 +100,7 @@ inline void combine(
             m = maximum(m, read(rows[i].maximum));
         }
         // The sink has unit mass before exponentiation and a zero value. Count it once.
-        auto denominator = exp_negative(sub(sink, m));
+        auto denominator = attention_exp(sub(sink, m));
 #if defined(INKLING_FAST_DECODE) && defined(INKLING_FIXED_SPLITS)
         // Vectorize expensive exponentials across stripes but retain each
         // ordered FMA in the denominator and output reductions.
@@ -111,7 +111,7 @@ inline void combine(
             input.levels[i] = 0;
         }
         for (unsigned i = 0; i < splits; i += lanes) {
-            save(input.levels + i, exp_negative(sub(read(input.levels + i), m)));
+            save(input.levels + i, attention_exp(sub(read(input.levels + i), m)));
         }
         for (unsigned j = 0; j < splits; ++j) {
             uint32_t bits = __builtin_bit_cast(uint32_t, input.levels[j]);
@@ -121,7 +121,7 @@ inline void combine(
         }
 #else
         for (unsigned i = 0; i < splits; ++i) {
-            auto factor = exp_negative(sub(read(rows[i].maximum), m));
+            auto factor = attention_exp(sub(read(rows[i].maximum), m));
             denominator = madd(read(rows[i].denominator), factor, denominator);
             save(rows[i].maximum, factor);
         }
