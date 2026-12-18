@@ -1,4 +1,4 @@
-Current item: locate where controlled FP32 hidden replacements change subsequent routing and KL | started 2026-12-18 21:07:50 UTC | next: compare first-visit and prefix-history corrections | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: attribute complete dynamic prefill traces to stages at every requested length | started 2026-12-18 21:10:08 UTC | next: verify clocks and exact cross-rank routes against uninstrumented prompts | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1727,3 +1727,9 @@ For WO over 2048 rows in the direct-to-reducer program, each of 36 producers ori
 At a9cbdee90ef the three WO compute RISCs and both dataflow kernels compiled offline. Independently built the balanced and measured distribution writers. Implementation through hook ~0.035 h. No serving changes. The 8a98e57bd17 replay has covered the first 22 turns and 14,268 model tokens.
 
 For six precision variants the earliest short error in the eight-expert set occurred between visits 0 and 2. Median residual relative error at visit 5 ranged from 0.00033 to 0.00049, rising to 0.00186–0.00746 at visit 11. To distinguish propagated errors from the final projection, replace the output of each visit below a cutoff with the CPU golden state. Use the unchanged earlier device history, and measure the exact same short positions plus the same long extension. Require the complete unmodified 32K continuation to agree with single-token decode and both unmodified runs to reproduce logits and routes. Verify each injected state on all chips. Compare propagation after the first six visits individually, then at each group boundary. Do not treat injected results as model scores. Estimate 0.045 h implementation plus 0.07 device h.
+
+### Complete prefill stage accounting
+
+6e137bead04 passed the 48-visit and mask checks on both CPU fixtures, with 608 and 480 padded rows. Implementation including hook correction took 0.035 h. Waiting for the serialized board window.
+
+A clock on worker (0,0) of each chip can measure 336 stage boundaries in a second dynamic trace per 2048 rows. Use independent timestamps modulo 2³², requiring every individual interval to be under three seconds. A first pair of adjacent marks measures marker cost. Report raw observed stage sums with their instrumentation overhead, separate from uninstrumented elapsed time. Measure all 512 chunks rather than extrapolating the increasing global attention cost. Reuse the same physical tables and workspace, require a page-aligned prompt, identical last logits and agreement across all four copies of the expert IDs. Compare with the stage-specific FPU and useful read floors, including the unique expert union from each visit. Estimates 0.06 h implementation and 0.04 device h first check. At 1M the extra replay adds about 0.4–0.6 device h. The clock is an observation between programs, only in this diagnostic.

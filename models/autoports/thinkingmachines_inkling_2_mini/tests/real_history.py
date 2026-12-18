@@ -24,6 +24,7 @@ from ..tt.roofline import GBPS, VISITS, fpu_s, prefill_macs, suffix_bytes
 from ..tt.tail import LOCAL
 from ..tt.wide.routes import allocate_records, read_records
 from ..tt.wide.sequence import Sequence
+from .chunk_trace import ChunkTrace
 from .history import History
 
 CONTEXT = 1048576
@@ -207,6 +208,7 @@ def run(mesh, options):
     seq = Sequence(net, cache, CONTEXT, variant(16), hybrid=True, widths=(128, 2048))
     out = net.tail.allocate(1, LOCAL)
     records = allocate_records(mesh, CHUNK)
+    observers = {n: ChunkTrace(p, plans[1][0]) for n, p in seq.prompts.items()} if options.chunk_trace else {}
 
     def prompt(start, n):
         # Longest prefill explicitly cycles the fixed text stream.
@@ -218,6 +220,8 @@ def run(mesh, options):
         elapsed = perf_counter() - t
         assert torch.isfinite(result).all()
         print("prefix", start, start + n, elapsed, flush=True)
+        if n in observers:
+            observers[n].check(result, elapsed)
         if start in (4096, 32768, CONTEXT - CHUNK):
             suffix(seq.prompts[n], start, elapsed, result, plans[1][0], records)
         return elapsed
@@ -269,6 +273,8 @@ def run(mesh, options):
                 p.update(text[:b], torch.zeros(b, dtype=torch.int32), fork(0)[:b])
                 p.eager()
         seq.warm(POOL)
+        for observer in observers.values():
+            observer.run()
         if options.last_row:
             copy_pages(store, pages(0, 1)[0, :, 0], private)
         # Recording routes adds a separate MoE program-cache entry.
@@ -280,6 +286,8 @@ def run(mesh, options):
             for p in pair:
                 p.capture()
         seq.capture()
+        for observer in observers.values():
+            observer.capture()
         point(128, prompt(0, 128))
         elapsed = 0
         for start in range(0, options.length, CHUNK):
@@ -289,6 +297,8 @@ def run(mesh, options):
         if options.length < CONTEXT:
             prompt(options.length, CHUNK)
     finally:
+        for observer in observers.values():
+            observer.close()
         seq.close()
         for pair in plans.values():
             for p in pair:
@@ -298,6 +308,7 @@ def run(mesh, options):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--last-row", action="store_true")
+    parser.add_argument("--chunk-trace", action="store_true")
     parser.add_argument("--length", type=int, choices=(4096, 32768, CONTEXT), default=32768)
     parser.add_argument("--variant", nargs="+", choices=(*VARIANTS, "INK_WIDE_FAST"), required=True)
     args = parser.parse_args()

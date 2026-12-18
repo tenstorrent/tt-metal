@@ -83,6 +83,7 @@ class Workspace:
         grouped=False,
         exact=False,
         dynamic=False,
+        on_stage=None,
     ):
         index = VISITS[visit]
         save = index % 6 == 0
@@ -101,6 +102,8 @@ class Workspace:
                 return
             if profile is None:
                 fn(*args, **kw)
+                if on_stage is not None:
+                    on_stage(visit, name)
                 return
             t0 = perf_counter()
             fn(*args, **kw)
@@ -287,12 +290,18 @@ class Prompt:
             )
             ttnn.copy_host_to_device_tensor(host, dest)
 
-    def run(self, *, project_last=True, profile=None, grouped=False, exact=False, observe=None, records=None):
+    def run(
+        self, *, project_last=True, profile=None, grouped=False, exact=False, observe=None, records=None, on_stage=None
+    ):
         if self.dynamic and (not exact or grouped):
             raise ValueError("Dynamic prompts require independent fixed-order attention")
         rows = self.workspace.rows
+        if on_stage is not None and profile is not None:
+            raise ValueError("Choose one stage attribution method")
         x = self.states[0]
         self.net.tail.embed(self.tokens, rows, out=x)
+        if on_stage is not None:
+            on_stage(-1, "other")
         if profile is not None and not isinstance(profile, str):
             ttnn.synchronize_device(self.net.mesh)
         blocks = prior = ()
@@ -325,6 +334,7 @@ class Prompt:
                 grouped=grouped,
                 exact=exact,
                 dynamic=self.dynamic,
+                on_stage=on_stage,
             )
             if observe is not None:
                 observe(visit, self.workspace.residual, out)
