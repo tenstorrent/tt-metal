@@ -96,7 +96,8 @@ def run(
         and dense
         and not direct
         and ("cast" not in float_options or "exp8" in float_options)
-        and set(float_options).issubset({"cache", "aligned", "exp8", "store", "cast"})
+        and ("cache" in float_options or not set(float_options).intersection({"ahead", "rel"}))
+        and set(float_options).issubset({"cache", "aligned", "exp8", "store", "cast", "rel", "mop", "ahead", "double"})
     ):
         raise ValueError(
             "Wide control variants require the paired precision path, dense pages and ordinary matrix products"

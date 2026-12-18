@@ -3,7 +3,19 @@
 """Count actual tiled work and per-shard KV traffic of the 96-worker wide attention kernel."""
 
 
-def costs(start, valid_rows, full, grouped=False):
+def costs(
+    start,
+    valid_rows,
+    full,
+    grouped=False,
+    *,
+    paired=False,
+    float_attn=False,
+    low_wo=False,
+    float_ring=False,
+    dynamic=False,
+    profile=False,
+):
     """Return HiFi4 chip cycles at ideal balance, plus the 512 GB/s traffic floor in microseconds."""
     if start < 0 or valid_rows < 1 or start + valid_rows > 1048576:
         raise ValueError((start, valid_rows))
@@ -16,20 +28,28 @@ def costs(start, valid_rows, full, grouped=False):
     q_blocks = 6 * ((valid_rows + 31) // 32)
     # Per 128 keys, QK and PV are both four-by-four tile matmuls with a single row block.
     # The additional 32 matmuls project the 16 relative channels to 1024 positions.
-    matmuls = 32 * (kv_pages + q_blocks)
-    kv_bytes = kv_pages * 2 * 128 * 128 * 2 // (3 if grouped else 1)
+    # The paired control accumulates eight high planes, three
+    # cross-products and an eight-plane relative projection. Keep the
+    # useful MAC count independent of representation and padding.
+    if float_attn and not paired:
+        raise ValueError("The high precision control requires paired operands")
+    terms = 11 if float_attn else 3 if paired else 1
+    matmuls = 32 * (kv_pages * terms + q_blocks * (8 if float_attn else 1))
+    kv_bytes = kv_pages * (2 if paired else 1) * 2 * 128 * 128 * 2 // (3 if grouped else 1)
     # One task reads Q, gate, relative and sink, plus 32 transposed relative profiles.
-    # It also loads two coefficient sticks and writes four gated output tiles.
-    query_bytes = q_blocks * (10 * 4096 + 32 * 2048 + 2 * 256 + 4 * 2048)
+    # It also loads two coefficient sticks and writes four gated tiles per output tensor.
+    query_bytes = q_blocks * (10 * 4096 + 32 * 2048 + 2 * 256 + (4 * (1 + low_wo) + profile) * 2048)
     groups = (valid_rows + 7) // 8
     projected = valid_rows + (groups - 1) * 3
     # Four cache heads per rank. Groups read three extra raw rows after the first.
-    cache_bytes = 4 * (groups * 4 * 256 + projected * (512 + 64 * full) + valid_rows * 256)
+    cache_bytes = 4 * (groups * 4 * 256 + projected * (512 + 64 * full) + valid_rows * (512 if paired else 256))
     # One write per surviving history slot. Include prefix reads and all page-table loads.
     stop = start + valid_rows
     ring_rows = sum(min(3, min(stop, page + 128) - max(start, page)) for page in range(start // 128 * 128, stop, 128))
-    cache_bytes += 4 * 256 * (ring_rows + min(start, 3))
+    cache_bytes += 4 * (512 if float_ring else 256) * (ring_rows + min(start, 3))
     cache_bytes += 96 * ((stop + 1023) // 1024) * 32
+    if dynamic:
+        cache_bytes += 96 * 32
     # Align the logical floor with tt.roofline.prefill_macs before tile padding and worker assignment.
     pairs = sum(min(pos + 1, 1048576 if full else 1024) for pos in range(start, stop))
     useful = 2 * 768 * pairs + 96 * 1024 * valid_rows

@@ -316,7 +316,22 @@ def check(
     assert rel.max() < 0.04 and abs(gain - 1) < 0.015
     if start % 128 == 0:
         if wide:
-            print("wide costs", costs(measured_start, valid, full, grouped or shared_pages), flush=True)
+            print(
+                "wide costs",
+                costs(
+                    measured_start,
+                    valid,
+                    full,
+                    grouped or shared_pages,
+                    paired=paired,
+                    float_attn=float_attn,
+                    low_wo=low_wo,
+                    float_ring=float_ring,
+                    dynamic=dynamic,
+                    profile=profile,
+                ),
+                flush=True,
+            )
         print(
             "traced prefill", visit, measured_start, valid, traced_us(mesh, launch, repeats=repeats), "us", flush=True
         )
@@ -363,7 +378,12 @@ def main():
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--low-rel", action="store_true")
     parser.add_argument("--precise-tau", action="store_true")
-    parser.add_argument("--float-options", nargs="+", choices=("cache", "aligned", "exp8", "store", "cast"), default=())
+    parser.add_argument(
+        "--float-options",
+        nargs="+",
+        choices=("cache", "aligned", "exp8", "store", "cast", "rel", "mop", "ahead", "double"),
+        default=(),
+    )
     parser.add_argument("--float-attn", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--precise-history", action="store_true")

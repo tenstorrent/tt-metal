@@ -102,9 +102,15 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     pack_reconfig_data_format(bias);
 #if defined(INK_FLOAT_ATTN) && !defined(INK_UNSPLIT_QK)
     r.wait_front(1);
+#ifdef INK_CACHE_REL
+    cache_query_planes<rel_query, 1>();
+#endif
     for (unsigned j = 0; j < 8; ++j) {
         matmul_four<rel_query, profiles, bias, 1, true>();
     }
+#ifdef INK_CACHE_REL
+    DataflowBuffer(58).pop_front(cache_tiles);
+#endif
 #else
     matmul_blocks(rel_query, profiles, bias, 1, 32, 1, 1, 8, 1, 1, 4, true);
 #endif
@@ -381,7 +387,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     storage.pop_front(ordered_pages);
     projected.pop_front(32);
 #ifdef INK_CACHE_PLANES
-    DataflowBuffer(58).pop_front(32);
+    DataflowBuffer(58).pop_front(cache_tiles);
 #endif
     q.pop_front(vector_tiles);
 #else

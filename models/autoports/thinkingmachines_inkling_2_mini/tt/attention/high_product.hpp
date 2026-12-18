@@ -36,28 +36,45 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
 #ifdef INK_CACHE_PLANES
 // Every visible page uses the same four query tiles. Expand their high
 // terms once per query block before the first QK and retire them together.
+#ifdef INK_AHEAD_KV
+// CB58 shares the disused KV input storage. Its other four tiles
+// serve as padding so each reservation wraps exactly once per block.
+constexpr unsigned cache_tiles = 36;
+#else
+constexpr unsigned cache_tiles = 32;
+#endif
+template <unsigned Input = 4, unsigned Tiles = 4>
 inline void cache_query_planes() {
-    DataflowBuffer q(4), cached(58);
-    q.wait_front(8);
-    cached.reserve_back(32);
+    DataflowBuffer q(Input), cached(58);
+    q.wait_front(Tiles);
+    cached.reserve_back(cache_tiles);
     [[maybe_unused]] auto address = q.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     auto src = reinterpret_cast<const uint32_t*>(address);
     auto dst = reinterpret_cast<uint32_t*>(cached.get_write_ptr() << 4);
-    for (unsigned j = 0; j < 4; ++j) {
+    for (unsigned j = 0; j < Tiles; ++j) {
         split_high(src + j * 512, dst + j * 4096);
     }
 #endif
-    cached.push_back(32);
-    cached.wait_front(32);
+    cached.push_back(cache_tiles);
+    cached.wait_front(cache_tiles);
 }
 #endif
 
+#ifdef INK_TYPED_PLANES
+constexpr bool plane_mop = true;
+#else
+constexpr bool plane_mop = false;
+#endif
 template <unsigned A, unsigned B, bool Transpose, unsigned Columns = 4>
 inline void high_product(unsigned activation, unsigned weights) {
 #ifdef INK_CACHE_PLANES
+#ifdef INK_CACHE_REL
+    if constexpr ((A == 4 || A == 5) && Transpose) {
+#else
     if constexpr (A == 4 && Transpose) {
-        matmul_block_k(58, B, activation * 8, weights, 0, Transpose, Columns, 1, 8, 8, 0);
+#endif
+        matmul_block_k<plane_mop>(58, B, activation * 8, weights, 0, Transpose, Columns, 1, 8, 8, 0);
         return;
     }
 #endif
@@ -69,7 +86,7 @@ inline void high_product(unsigned activation, unsigned weights) {
 #endif
     planes.push_back(8);
     planes.wait_front(8);
-    matmul_block_k(59, B, 0, weights, 0, Transpose, Columns, 1, 8, 8, 0);
+    matmul_block_k<plane_mop>(59, B, 0, weights, 0, Transpose, Columns, 1, 8, 8, 0);
     planes.pop_front(8);
 }
 }  // namespace ink::attn

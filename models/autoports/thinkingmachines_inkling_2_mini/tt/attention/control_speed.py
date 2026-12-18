@@ -56,23 +56,29 @@ def tau_compare(mesh, checkpoint, data):
             assert torch.isfinite(err).all() and err.max() < 0.04 and gain.abs() < 0.015
 
 
-def compare(mesh, checkpoint, data, visit, start, failures):
+def compare(mesh, checkpoint, data, visit, start, failures, pipeline):
     # One full wave of 96 workers. Long and local windows see the
     # same queries, with 257–260 pages and 8–9 pages respectively.
     args = mesh, checkpoint, data, visit, start, 512
-    common = dict(**CONTROL, profile=True, repeats=5, precise_tau=True)
+    common = dict(**CONTROL, profile=True, repeats=8, precise_tau=True)
     print("control timing", visit, start, "original", flush=True)
     base = check(*args, **common)
     merged = ("cache", "store", "aligned")
-    for modes in (
-        ("cache",),
-        ("store",),
-        ("aligned",),
-        ("exp8",),
-        merged,
-        (*merged, "exp8"),
-        (*merged, "exp8", "cast"),
-    ):
+    if pipeline is not None:
+        merged = (*merged, *pipeline)
+        cases = (
+            merged,
+            (*merged, "mop"),
+            (*merged, "double"),
+            (*merged, "rel"),
+            (*merged, "ahead"),
+            (*merged, "mop", "double", "rel", "ahead"),
+        )
+    else:
+        cases = (("cache",), ("store",), ("aligned",), ("exp8",), merged, (*merged, "exp8"), (*merged, "exp8", "cast"))
+        full = ("mop", "double", "rel", "ahead")
+        cases += ((*merged, *full), (*merged, "exp8", "cast", *full))
+    for modes in cases:
         print("control timing", visit, start, modes, flush=True)
         try:
             result = check(*args, **common, float_options=modes)
@@ -86,6 +92,7 @@ def compare(mesh, checkpoint, data, visit, start, failures):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--short", action="store_true")
+    parser.add_argument("--pipeline", nargs="*", choices=("exp8", "cast"))
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -99,9 +106,9 @@ def main():
     try:
         for visit in (5, 0):
             data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
-            if visit == 5 and not args.short:
+            if visit == 5 and not args.short and args.pipeline is None:
                 tau_compare(mesh, ckpt, data)
-            compare(mesh, ckpt, data, visit, 0 if args.short else 32768, failures)
+            compare(mesh, ckpt, data, visit, 0 if args.short else 32768, failures, args.pipeline)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

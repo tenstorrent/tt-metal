@@ -420,3 +420,14 @@ Run `tt.attention.control_speed` through the job runner for paired comparisons o
 | cast | Requires exp8. Store two signed probability words per FP32 slot and reduce mass on SFPU in the original order. |
 
 The host cast check agreed on all 243,269,633 FP32 words from 2^-29 to 1 inclusive. Offline compute builds for separate and combined options cleared the RVV spill check. Estimate .15 h, actual .09 h for the wide variants, plus .08 h estimated and .03 h actual for the paired casts.
+
+Use `tt.attention.control_speed --pipeline` to compare pipeline options individually with cached, aligned, directly packed activations. Add `exp8 cast` after `--pipeline` for SFPU probabilities. Traced comparisons use eight replays per measurement. The initial five-replay setting in 9133f0bb0e7 is incompatible with the trace helper. Use the updated script. Estimate .08 h, actual .05 h for the pipeline controls and traffic accounting.
+
+| Option | Change |
+|---|---|
+| mop | Issue grouped K steps with a row MOP for both high planes and cross-products. |
+| double | Pipeline the TRISC2 generation of PV planes with the previous matrix product. Costs 16 KiB. |
+| rel | Cache the eight relative-query planes while projecting the relative bank, before caching Q. Requires cache. |
+| ahead | Reuse KV input storage for cached planes and allocate another two-term V page. The reader may request both terms of the next page as soon as QK consumes K. Requires cache. |
+
+The `work.costs` model now counts the requested representation. For 512 queries after 32768 tokens, the paired control requires 8,759,808 tile matmuls on the global visit (4.326 ms on 96 workers at 1.35 GHz) and 3,252,682,752 bytes of KV reads (6.382 ms at 512 GB/s including remaining traffic and profiling). The same 512 local queries have a 162 µs tiled FPU floor and 250 µs traffic floor. These idealized floors exclude overlap loss, pack, softmax and final reduction.

@@ -148,6 +148,12 @@ def launch(
             flags.append(("INK_PRECISE_TAU", "1"))
         if "cache" in float_options:
             flags.append(("INK_CACHE_PLANES", "1"))
+        if "rel" in float_options:
+            flags.append(("INK_CACHE_REL", "1"))
+        if "mop" in float_options:
+            flags.append(("INK_TYPED_PLANES", "1"))
+        if "ahead" in float_options:
+            flags.append(("INK_AHEAD_KV", "1"))
         if "aligned" in float_options:
             flags.extend((("INK_HALF_RNE", "1"), ("INK_ALIGNED_HALF_RNE", "1")))
         if "exp8" in float_options:
@@ -230,6 +236,10 @@ def launch(
             buffers[19] = (f32, 5)
         if low_wo is not None:
             buffers[21] = (b16, 8)
+    if "ahead" in float_options:
+        # K slots become available at QK. With two V slots the reader can
+        # load both terms of the next KV page before PV releases this one.
+        buffers[11] = (b16, 64)
     if audit or profile:
         buffers.append((b16, 2))
     if profile:
@@ -246,10 +256,22 @@ def launch(
         cbs.append(buffer(cores, 24, f32, 131))
     if dynamic:
         cbs.append(buffer(cores, 25, ttnn.uint32, 1))
-    if "cache" in float_options:
+    if "ahead" in float_options:
+        # Cache construction finishes before attention reads the first
+        # query. Reuse the 72 KiB projection input for query planes.
+        assert buffers[1] == (f32, 18)
+        cbs[1] = ttnn.CBDescriptor(
+            total_size=18 * 4096,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=1, data_format=f32, page_size=4096),
+                ttnn.CBFormatDescriptor(buffer_index=58, data_format=b16, page_size=2048),
+            ],
+        )
+    elif "cache" in float_options:
         cbs.append(buffer(cores, 58, b16, 32))
     if float_attn:
-        cbs.append(buffer(cores, 59, b16, 8))
+        cbs.append(buffer(cores, 59, b16, 16 if "double" in float_options else 8))
     if capture is not None:
         cbs.append(buffer(cores, 26, f32, 4))
     desc = ttnn.ProgramDescriptor(
