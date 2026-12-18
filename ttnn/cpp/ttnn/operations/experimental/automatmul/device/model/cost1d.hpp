@@ -127,6 +127,9 @@ struct Cfg {
     // the box on NoC1 (RISCV_1); no compute, no weight columns, no output (mode1d_program.cpp, kernels in0d_rd.cpp /
     // in0d_mc.cpp)
     bool ded = false;
+    // NAT8 (DESIGN §2.73): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: 8 MVMULs and half the
+    // SrcA datums per pair, [32, 16] output / partials tiles; cost2d's mm_pair_cycles tw)
+    uint32_t tw = 32;
 };
 
 struct Terms {
@@ -165,6 +168,7 @@ struct CandKw {
     std::optional<Segs> segs;
     bool dst16 = false;  // ISR-7
     bool ded = false;    // FAB: offer the dedicated in0 sender (Cfg::ded): the fabric bit with a DRAM activation
+    uint32_t tw = 32;    // NAT8: WeightLayout::tw (Cfg::tw)
 };
 
 // ---- geometry
