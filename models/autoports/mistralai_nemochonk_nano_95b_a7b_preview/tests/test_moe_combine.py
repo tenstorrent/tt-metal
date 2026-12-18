@@ -4,6 +4,7 @@ chip partials, routed_expert_norm RMSNorm -> bf16, vs fp32 torch on real norm we
 python tests/test_moe_combine.py [--parts 32] [--block 3]
 """
 import argparse
+import os
 from pathlib import Path
 
 import torch
@@ -58,7 +59,7 @@ def main():
     a = ap.parse_args()
     pre = ckpt.sub(ckpt.blocks()[a.block], "ffn")
     g = ckpt.vec(pre + "routed_expert_norm.weight")
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*[int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x")]))
     ok = True
     try:
         rep = ttnn.ReplicateTensorToMesh(mesh)

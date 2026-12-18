@@ -3,6 +3,7 @@
 python tests/test_moe_expert_stage.py [--fmt bfp8] [--block 3] [--time]
 """
 import argparse
+import os
 import time
 
 import torch
@@ -17,7 +18,7 @@ from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.moe import lay
 def upload_experts(mesh, block_idx, fmt):
     t0 = time.time()
     with heartbeat(f"upload experts b{block_idx}", every=30):
-        rows = torch.cat([L.load_chip_rows(block_idx, c, fmt) for c in range(L.TP)], dim=0)  # [4*4096, stride/4]
+        rows = torch.cat([L.load_chip_rows(block_idx, c, fmt) for c in range(mesh.get_num_devices())], dim=0)
         t = ttnn.from_torch(rows.view(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                             mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
         t = ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -62,7 +63,7 @@ def main():
     route[0, :10] = ids.int()
     route[0, 16:26] = wts.float().view(torch.int32)
 
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*[int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x")]))
     try:
         w = upload_experts(mesh, a.block, a.fmt)
         rep = ttnn.ReplicateTensorToMesh(mesh)
@@ -115,17 +116,18 @@ def main():
                 print(f"RES time {a.fmt} {key}: {us:.2f} us/op, {nbytes / 1e6:.2f} MB/chip -> {nbytes / us / 1e3:.1f} GB/s "
                       f"(floor {nbytes / 512e3:.1f} us)", flush=True)
     finally:
+        n_chips = mesh.get_num_devices()
         ttnn.close_mesh_device(mesh)
 
     w1s = [ckpt.mxfp4(f"{pre}experts.{int(e)}.w1") for e in ids]
     w2s = [ckpt.mxfp4(f"{pre}experts.{int(e)}.w2") for e in ids]
     full = 0
     with heartbeat("golden", every=30):
-        gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(L.TP)]
+        gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(n_chips)]
     for noc, (outs, per_bank) in results.items():
         tot_g, tot_t = 0, 0
         nw = L.BANKS * per_bank
-        for chip in range(L.TP):
+        for chip in range(n_chips):
             g = gold[chip].reshape(nw, -1, L.LATENT).sum(1)  # hidden tiles -> workers
             t = outs[chip][:nw]
             tot_g, tot_t = tot_g + g.sum(0), tot_t + t.sum(0)

@@ -113,9 +113,9 @@ The routed-latent all-reduce happens inside `moe_prefill`. Steps:
 
 ## Tools
 
-`kcheck.py` compile-checks a kernel offline with the JIT's compiler command (compute: 3 TRISCs; ncrisc/brisc), no
-device: `python tt/moe/kcheck.py compute K.cpp --ct 0,1,2`. A TensorAccessorArgs of an interleaved DRAM tensor is
-`2,PAGE_BYTES`. A kernel compile error on device is a TT_THROW, which makes devjob.sh reset the boards.
+Offline kernel compile check (no device, seconds; a device-side compile error is a TT_THROW that makes devjob.sh reset
+the boards): `python $M/tt/moe/kcheck.py {compute|ncrisc|brisc} KERNEL.cpp --ct CT,ARGS [--define NAME=VAL]`
+(an interleaved-DRAM TensorAccessorArgs is the two words `2,PAGE_BYTES`; compute checks all 3 TRISCs).
 
 ## Results
 

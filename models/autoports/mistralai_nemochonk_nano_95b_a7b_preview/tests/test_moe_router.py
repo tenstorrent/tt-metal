@@ -4,6 +4,7 @@ sigmoid + bias on the SFPU, two-level top-10 (4 x 128 -> 40 -> 10) and one-level
 python tests/test_moe_router.py [--block 3] [--n 16]
 """
 import argparse
+import os
 from pathlib import Path
 
 import torch
@@ -70,7 +71,7 @@ def main():
     wg = ckpt.linear(pre + "gate")  # [512, 3072]
     bias = ckpt.vec(pre + "router_biases")
     nw = ckpt.vec(pre + "shortcut_moe_pre_norm.weight")
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4))
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*[int(v) for v in os.environ.get("NEMOCHONK_MESH", "1x4").split("x")]))
     fails = 0
     try:
         rep = ttnn.ReplicateTensorToMesh(mesh)
