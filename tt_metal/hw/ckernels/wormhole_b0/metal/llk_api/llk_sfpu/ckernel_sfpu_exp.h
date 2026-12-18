@@ -313,6 +313,10 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_base2_(sfpi::vFloat x) {
 // Dest offset of row B, the SFPU row after row A, in the two-row _sfpu_exp_21f_bf16_tti_ body.
 constexpr std::uint32_t EXP_21F_TTI_ROW_B_DEST_OFFSET = 2;
 
+// The SFPSTOREs of _sfpu_exp_21f_bf16_tti_ select ADDR_MOD_2, which the SFPU addr-mod base maps to
+// ADDR_MOD_6 = {dest.incr = SFP_DESTREG_STRIDE} (the invariant set by _llk_math_hw_configure_;
+// loads keep ADDR_MOD_7), so each store advances the destination by one SFPU row.
+
 // First part of a row pair of _sfpu_exp_21f_bf16_tti_, issued inline: loads, scale, range
 // reduction and both clamps. Row A lives in LREG0-2, row B in LREG4/5/7.
 template <bool SCALE_EN, bool CLAMP_NEGATIVE, bool BASE_TWO>
@@ -399,7 +403,7 @@ sfpi_inline void _sfpu_exp_21f_bf16_tti_pair_body_() {
     TTI_SFPSETEXP(0, p_sfpu::LREG5, p_sfpu::LREG4, SFPSETEXP_MOD1_ARG_EXPONENT);
 }
 
-// Last part of a row pair, issued inline: bf16 rounding, stores and the dest advance.
+// Last part of a row pair, issued inline: bf16 rounding and stores (which also advance the dest).
 template <bool is_fp32_dest_acc_en>
 sfpi_inline void _sfpu_exp_21f_bf16_tti_pair_tail_() {
     if constexpr (!is_fp32_dest_acc_en) {
@@ -421,10 +425,10 @@ sfpi_inline void _sfpu_exp_21f_bf16_tti_pair_tail_() {
             sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
     }
 
-    // sfpi::dst_reg[0] = y_A; sfpi::dst_reg[1] = y_B; sfpi::dst_reg += 2;
-    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
-    TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_3, EXP_21F_TTI_ROW_B_DEST_OFFSET);
-    TTI_INCRWC(0, 2 * EXP_21F_TTI_ROW_B_DEST_OFFSET, 0, 0);
+    // sfpi::dst_reg[0] = y_A; sfpi::dst_reg++; sfpi::dst_reg[0] = y_B; sfpi::dst_reg++.
+    // Each store advances the destination by one SFPU row, so row B's store uses offset 0.
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
+    TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
 }
 
 // One row on its own, for the last row of an odd ITERATIONS: row A's registers and the constants
@@ -468,8 +472,7 @@ sfpi_inline void _sfpu_exp_21f_bf16_tti_row_(const std::uint16_t exp_base_scale_
             p_sfpu::LREG0,
             sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
     }
-    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
-    TTI_INCRWC(0, EXP_21F_TTI_ROW_B_DEST_OFFSET, 0, 0);
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
 }
 
 /*
@@ -484,13 +487,15 @@ sfpi_inline void _sfpu_exp_21f_bf16_tti_row_(const std::uint16_t exp_base_scale_
  * instructions as _sfpu_exp_21f_bf16_tti_row_, so the results are bit-identical
  * to it. An SFPSWAP still costs two cycles: on Wormhole the cycle after an SFPSWAP
  * only accepts SFPNOP, and any other instruction is stalled for one cycle. A row
- * pair takes 31 cycles (29 instructions and 2 SFPSWAP stalls), or 35 (31 + 4)
+ * pair takes 30 cycles (28 instructions and 2 SFPSWAP stalls), or 34 (30 + 4)
  * with CLAMP_NEGATIVE.
  *
  * Requires exp_init (or exp2_init) to have been called to configure
  *   - LREG12 = 1/ln2 (sfpi::vConstFloatPrgm0)
  *   - LREG13 = c2    (sfpi::vConstFloatPrgm1)  — poly coeff 4.791750e-15f
  *   - LREG14 = c1    (sfpi::vConstFloatPrgm2)  — poly coeff 7.839635e-08f
+ *   - ADDR_MOD_6 = {dest.incr = SFP_DESTREG_STRIDE}, each row's SFPSTORE advancing the destination
+ *     by one SFPU row (the invariant set by _llk_math_hw_configure_)
  *
  * exp2 runs the same body (exp2_init programs LREG12-14) with BASE_TWO set, which
  * multiplies by LCONST_1 (x * 1 + 127 == x + 127 exactly) and takes the upper-clamp
@@ -528,13 +533,12 @@ inline void _sfpu_exp_21f_bf16_tti_(const std::uint16_t exp_base_scale_factor) {
     }
 
     // A row pair is _sfpu_exp_21f_bf16_tti_pair_head_ (8 instructions, + 2 for SCALE_EN, + 2 for
-    // CLAMP_NEGATIVE, - 2 for BASE_TWO), _pair_body_ (16) and _pair_tail_ (3, + 2 for the bf16 rounding). Only the
-    // body is recorded, into replay buffer slots [0, 16): cmath_common.h gives [16, 32)
-    // (ckernel::math::replay_buf_offset on) to the FPU, whose matmul records its MVMUL sequence
-    // there in its init and replays it per tile, so a longer record would corrupt a kernel that
-    // runs exp between two matmul calls. Head and tail are issued inline around each replay; the
-    // Replay Expander queues them in its FIFO while it emits the body, so the SFPU sees the same
-    // instruction stream as from a whole-pair record.
+    // CLAMP_NEGATIVE, - 2 for BASE_TWO), _pair_body_ (16) and _pair_tail_ (2, + 2 for the bf16 rounding). Only the
+    // body is recorded, into replay buffer slots [0, 16): cmath_common.h gives [16, 32) (ckernel::math::replay_buf_offset on) to the
+    // FPU, whose matmul records its MVMUL sequence there in its init and replays it per tile, so a
+    // longer record would corrupt a kernel that runs exp between two matmul calls. Head and tail
+    // are issued inline around each replay; the Replay Expander queues them in its FIFO while it
+    // emits the body, so the SFPU sees the same instruction stream as from a whole-pair record.
     static_assert(
         EXP_21F_TTI_PAIR_BODY_LEN <= ckernel::math::replay_buf_offset, "the record must fit the SFPU replay slots");
 
