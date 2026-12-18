@@ -86,6 +86,7 @@ def bucket_engine(monkeypatch):
 
     model.verify_traced = verify_traced
     eng = spec_engine.MTPBlockEngine(model, B, K)
+    eng.verify_bucket_hold = 0  # the tests here watch the bucket of each step; the hold has its own test
     eng.captured, eng.nb, eng.block_size, eng._scratch_block = True, 16, 64, 10**6
     eng._last_hidden = [f"h{u}" for u in range(B)]
     eng._mtp_pt_rows = [f"pt{u}" for u in range(B)]
@@ -133,6 +134,19 @@ def test_each_step_takes_the_bucket_of_its_own_rows_up_and_down_at_once(bucket_e
         inactive = calls[-1]["inactive"]
         assert all(inactive[(want or eng.B) :]), "a live row past the bucket"
     assert eng.verify_bucket_steps == {1: 2, 2: 2, 4: 2, 8: 2}
+
+
+def test_a_larger_bucket_is_held_for_hold_steps_and_its_padded_rows_stay_inactive(bucket_engine):
+    eng, calls = bucket_engine
+    eng.verify_bucket_hold = 3
+    eng._active = set(range(eng.B))
+    _step(eng, [100, 100, 100, None, None, None, None, None])  # wants 4
+    assert calls[-1]["bucket"] == 4
+    for _ in range(2):  # wants 1 or 2: held at 4
+        _step(eng, [100, None, None, None, None, None, None, None])
+        assert calls[-1]["bucket"] == 4 and all(calls[-1]["inactive"][1:])
+    _step(eng, [100, None, None, None, None, None, None, None])  # third step: drops
+    assert calls[-1]["bucket"] == 1
 
 
 def test_a_step_that_reads_logits_replays_the_full_width_trace(bucket_engine):
