@@ -135,7 +135,7 @@ class MQADecode:
             setattr(self, k, v)
         self.dbg = self.dbgk = None
         ngroups_max = -(-npt // G)  # local key groups (one per block) per core
-        self.keycap = ngroups_max * 32
+        self.keycap = -(-ngroups_max // 32) * 1024  # keys in score-tile face order
         if debug:
             self.dbgk = _rm(mesh, (batch * G, self.keycap // 2), ttnn.uint32,
                             data=torch.zeros(batch * G, self.keycap // 2, dtype=torch.int32))
@@ -357,8 +357,10 @@ class MQADecode:
             pos, val = [], []
             for g in range(self.G):
                 row = k[u * self.G + g]
-                n = torch.arange(row.shape[0])
-                pos.append(self.local_to_pos((g + (n // 32) * self.G) * 32 + n % 32, chip))
+                n = torch.arange(row.shape[0])  # face order (mqa_decode_role.cpp key_code)
+                b, f, r, c = n // 1024, (n // 256) % 4, (n // 16) % 16, n % 16
+                i = b * 32 + (f // 2) * 16 + r
+                pos.append(self.local_to_pos((g + i * self.G) * 32 + (f % 2) * 16 + c, chip))
                 val.append(row)
             res.append((torch.cat(pos), torch.cat(val)))
         return res

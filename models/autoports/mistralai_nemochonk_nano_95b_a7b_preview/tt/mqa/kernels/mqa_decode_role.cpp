@@ -175,6 +175,14 @@ FORCE_INLINE void group_put(uint32_t src, uint32_t dst, uint32_t bytes, uint32_t
     noc_async_write_barrier();
     group_inc(sem);
 }
+FORCE_INLINE void cbarrier() { asm volatile("" ::: "memory"); }
+// keys are kept in score-tile face order: key n -> score tile b = n / 1024, face f, row r, column c of the face;
+// tile row R = (f / 2) * 16 + r holds owned group i = 32 b + R (local group j = g + i G), column (f % 2) * 16 + c
+FORCE_INLINE uint32_t key_code(uint32_t n, uint32_t g) {
+    const uint32_t b = n >> 10, f = (n >> 8) & 3, r = (n >> 4) & 15, c = n & 15;
+    const uint32_t i = b * 32 + (f >> 1) * 16 + r;
+    return (g + i * G) * 32 + (f & 1) * 16 + c;
+}
 FORCE_INLINE uint32_t okey(uint32_t v) { return (v & 0x80000000u) ? ~v : (v | 0x80000000u); }
 FORCE_INLINE uint32_t okey_inv(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7FFFFFFFu) : ~k; }
 constexpr uint32_t NEG_INF = 0xFF800000u;
@@ -401,9 +409,6 @@ void kernel_main() {
     if (g == 0) {  // leader: landing of the chips' partials; zero the rows no chip writes
         cb_reserve_back(cb_land, LPAGES);
         land = get_write_ptr(cb_land);
-        for (uint32_t i = 4 * ND * LROW / 4; i < 32 * LROW / 4; ++i) {
-            L1W(land)[i] = 0;
-        }
         if (ND > 1 && dense) {  // dense users skip the histogram rounds; keep the CCL phases moving
             noc_semaphore_inc(ccl_addr(get_semaphore(s_ch0)), 1);
             noc_semaphore_inc(ccl_addr(get_semaphore(s_ch1)), 1);
@@ -447,35 +452,40 @@ void kernel_main() {
             }
         }
     } else {
-        // ---- keys + round-1 histogram as the score tiles arrive
-        volatile tt_l1_ptr uint32_t* H = X + X_HIST;
+        // ---- keys + round-1 histogram as the score tiles arrive (plain loads: data are stable after the waits)
+        uint32_t* H = reinterpret_cast<uint32_t*>(xb + 4 * X_HIST);
         for (uint32_t b = 0; b < NBINS; ++b) {
             H[b] = 0;
         }
-        volatile tt_l1_ptr uint16_t* keys = L1H(dm(o_keys));
+        uint16_t* keys = reinterpret_cast<uint16_t*>(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
         for (uint32_t b = 0; b < ntiles; ++b) {
             cb_wait_front(cb_scores, 1);
-            const uint32_t sb = get_read_ptr(cb_scores);
-            for (uint32_t R = 0; R < 32; ++R) {
-                const uint32_t i = b * 32 + R;
-                volatile tt_l1_ptr uint16_t* kr = keys + i * 32;
-                if (i >= ngroups) {
-                    for (uint32_t c = 0; c < 32; ++c) kr[c] = 0;
-                    continue;
-                }
-                const uint32_t j = g + i * G;
-                const uint32_t lim = (j == jlast) ? lim_last : 32;
-                for (uint32_t c = 0; c < 32; ++c) {
-                    uint32_t k16 = 0;
-                    if (c < lim) {
-                        k16 = okey(L1W(sb + tofs(R, c, 4))[0]) >> 16;
-                        if (k16 == 0) k16 = 1;
-                        H[k16 >> 8]++;
+            cbarrier();
+            const uint32_t* sp = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_scores));
+            for (uint32_t f = 0; f < 4; ++f) {
+                for (uint32_t r = 0; r < 16; ++r) {
+                    const uint32_t i = b * 32 + (f >> 1) * 16 + r;
+                    uint16_t* kr = keys + b * 1024 + f * 256 + r * 16;
+                    const uint32_t* src = sp + f * 256 + r * 16;
+                    uint32_t nv = 0;
+                    if (i < ngroups) {
+                        const uint32_t lim = (g + i * G == jlast) ? lim_last : 32;
+                        const uint32_t c0 = (f & 1) * 16;
+                        nv = lim <= c0 ? 0 : (lim - c0 < 16 ? lim - c0 : 16);
                     }
-                    kr[c] = (uint16_t)k16;
+                    for (uint32_t c = 0; c < nv; ++c) {
+                        uint32_t k16 = okey(src[c]) >> 16;
+                        k16 += (k16 == 0);
+                        H[k16 >> 8]++;
+                        kr[c] = (uint16_t)k16;
+                    }
+                    for (uint32_t c = nv; c < 16; ++c) {
+                        kr[c] = 0;  // not a key
+                    }
                 }
             }
+            cbarrier();
             cb_pop_front(cb_scores, 1);
         }
         if (carg(A_DBGK)) {
@@ -483,7 +493,8 @@ void kernel_main() {
             noc_async_write(dm(o_keys), dk.get_noc_addr(u * G + g), KEYCAP * 2);
             noc_async_write_barrier();
         }
-        const uint32_t nkeys = ngroups * 32;
+        const uint32_t nkeys = ntiles * 1024;  // face order, 0 = not a key
+        const uint32_t* keys32 = reinterpret_cast<const uint32_t*>(keys);
         // ---- one radix round: slices of the local histograms merged over the NoC (core s sums bins
         //      [s*SS, s*SS+SS) of every core), merged slices to the leader, chip histograms over the fabric,
         //      the leader sums the mesh histogram and multicasts the round's result
@@ -561,9 +572,11 @@ void kernel_main() {
         tr.mark(4);
         // ---- round 2: low byte inside bucket b1
         for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
-        for (uint32_t n = 0; n < nkeys; ++n) {
-            const uint32_t k16 = keys[n];
-            if ((k16 >> 8) == b1) H[k16 & 0xFF]++;
+        for (uint32_t n = 0; n < nkeys / 2; ++n) {
+            const uint32_t w = keys32[n];
+            const uint32_t k0 = w & 0xFFFF, k1 = w >> 16;
+            if (k0 && (k0 >> 8) == b1) H[k0 & 0xFF]++;
+            if (k1 && (k1 >> 8) == b1) H[k1 & 0xFF]++;
         }
         xround(1);
         const uint32_t b2 = X[X_RES2];
@@ -587,17 +600,29 @@ void kernel_main() {
         dinfo[2] = X[X_RES2 + 2];
         dinfo[3] = quota;
         // ---- compaction (local position codes j*32 + r)
-        for (uint32_t n = 0; n < nkeys && nsel < SELCAP; ++n) {
-            const uint32_t k16 = keys[n];
-            if (k16 > tau || (k16 == tau && quota > 0)) {
-                if (k16 == tau) --quota;
-                sel[nsel++] = (g + (n >> 5) * G) * 32 + (n & 31);
+        uint32_t* selw = reinterpret_cast<uint32_t*>(dm(o_sel)) + 16;
+        for (uint32_t n2 = 0; n2 < nkeys / 2; ++n2) {
+            const uint32_t w = keys32[n2];
+            if ((w & 0xFFFF) < tau && (w >> 16) < tau) continue;  // fast path: neither selected
+            for (uint32_t e = 0; e < 2; ++e) {
+                const uint32_t k16 = e ? (w >> 16) : (w & 0xFFFF);
+                if (k16 && (k16 > tau || (k16 == tau && quota > 0)) && nsel < SELCAP) {
+                    if (k16 == tau) --quota;
+                    selw[nsel++] = key_code(2 * n2 + e, g);
+                }
             }
         }
     }
     selbuf[0] = nsel;
     *L1W(get_semaphore(s_sel)) = 1;
     tr.mark(5);
+    const uint32_t zero_tile = base_of(cb_const) + K_ZERO * 2048;  // landed before NCRISC wrote the meta
+    if (g == 0 && ND < 8) {  // zero the landing rows no chip writes (rows >= 4 ND), off the critical path
+        for (uint32_t off = 4 * ND * LROW; off < 32 * LROW; off += 2048) {
+            const uint32_t n = 32 * LROW - off < 2048 ? 32 * LROW - off : 2048;
+            l1copy(land + off, zero_tile, n);
+        }
+    }
     const uint32_t nchunk = (nsel + 31) / 32;
     const uint32_t lastvalid = nsel - (nchunk ? (nchunk - 1) * 32 : 0);
     {
@@ -677,10 +702,12 @@ void kernel_main() {
             cb_pop_front(cb_ofin, 2);
         } else {
             const uint32_t sb = xb + 4 * (X_SEND + k * 512);
-            volatile tt_l1_ptr uint32_t* sw = L1W(sb);
-            for (uint32_t i = 0; i < NH * 32; ++i) sw[i] = 0;
-            for (uint32_t h = 0; h < NH; ++h) sw[h * 32 + 16] = L_EMPTY;
-            noc_async_write(sb, peer_addr(k % G, dst), NH * 128);
+            if (k == 0) {  // one staging block: zeros, l = 1e-30
+                l1copy(sb, zero_tile, NH * 128);
+                noc_async_read_barrier();
+                for (uint32_t h = 0; h < NH; ++h) L1W(sb)[h * 32 + 16] = L_EMPTY;
+            }
+            noc_async_write(xb + 4 * X_SEND, peer_addr(k % G, dst), NH * 128);
         }
     }
     noc_async_write_barrier();
@@ -756,7 +783,7 @@ void kernel_main() {
             }
         }
         noc_async_write_barrier();
-        noc_async_read_barrier();
+        noc_async_read_barrier();  // also the landing zero copies
         if (ND > 1) {
             noc_semaphore_inc(ccl_addr(get_semaphore(s_cp)), 1);
             noc_async_atomic_barrier();
