@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <vector>
 
 #include <hostdevcommon/fabric_common.h>
@@ -78,7 +80,7 @@ uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 // A failed precondition throws std::runtime_error without modifying the port.
 // Both routers must finish initialization before either host calls. The application supplies the same nonzero
 // connection_id on both ends of the link, fresh for every attempt including retries and relaunches.
-// An existing drain wave requires all markers and recorded drop counts. Repeat cleanup for the recorded peer
+// A drain wave needs a domain-wide target, all markers and recorded drops. Repeat cleanup for the recorded peer
 // if the router has since dropped more packets from workers, forwarding channels or the cable.
 // Before connecting, wait for all sends on the port's chip to finish. A worker may stay open if it has
 // recovered every credit and cannot publish again until both hosts confirm success. Packets published
@@ -114,9 +116,8 @@ void connect_inter_domain(
 // Stop producers before a graceful disconnect.
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Use the root mesh device of all of this process's chips: port discovery covers the fabric context and the marker
-// target counts the mesh device's chips.
-// A submesh (a mesh device with a parent, unit meshes included) throws std::runtime_error before any port changes.
+// Use a root mesh device whose local chips cover the entire fabric domain. A submesh or incomplete membership
+// throws std::runtime_error before any port changes. For a domain split across host ranks, use InterDomainPeerDrain.
 // Serialize commands on the affected ports. Cleanup returns the ports that required a forced disconnect or drain
 // confirmation for `peer_domain_id`. It disables splitting onto affected auxiliary routers. The drain excludes
 // packets already in the owner's receive relay.
@@ -147,6 +148,8 @@ struct InterDomainDrainMarker {
     tt::tt_metal::CoreCoord router_core;   // the port's router on that chip, virtual NoC coordinates
     uint32_t payload_addr = 0;             // 16 bytes of scratch, first word replaced with the count before increment
     uint32_t count_addr = 0;               // then this 32-bit counter is incremented by 1 over the NoC
+
+    bool operator==(const InterDomainDrainMarker&) const = default;
 };
 
 // The marker of `port`. A chip other than `exit_node` posts it as one fused 16-byte write and flushed increment by 1,
@@ -157,6 +160,59 @@ struct InterDomainDrainMarker {
 // earlier data and doorbell writes to the port have committed. The port can still be consuming those slots.
 // Reads no device memory. Throws std::runtime_error when inter-domain fabric is off or the port has no router.
 InterDomainDrainMarker get_inter_domain_drain_marker(const InterDomainPort& port);
+
+// The routing preset and marker destination for one exit in a coordinated drain. Generation identifies a wave for
+// that exit for the lifetime of the fabric. It is host bookkeeping and does not go in the marker packet.
+struct InterDomainDrainWave {
+    InterDomainDrainMarker marker;
+    chan_id_t eth_chan;
+    uint32_t plane;
+    RoutingDirection direction;
+    uint32_t generation;
+    uint32_t peer_domain_id;
+
+    bool operator==(const InterDomainDrainWave&) const = default;
+};
+
+// One drain for a peer. Create one per healthy-domain rank and keep it through confirmation retries. The root mesh
+// and its fabric must stay open. Serialize all drain and connection changes for these ports on their owners.
+// Ranks must enter the same collectives in order. Timeouts bound router and marker waits, not host collectives.
+class InterDomainPeerDrain {
+public:
+    // Borrows this rank's root mesh for the drain's lifetime. Construction does not access devices or communicate.
+    InterDomainPeerDrain(const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t peer_domain_id);
+    InterDomainPeerDrain(const InterDomainPeerDrain&) = delete;
+    InterDomainPeerDrain& operator=(const InterDomainPeerDrain&) = delete;
+
+    // Collective across the healthy fabric domain. All ranks must stop new submissions before calling. Validate
+    // the union of local mesh chips, then force and initialize each affected port on its owner. Returns the same
+    // wave list on all ranks. A repeat before confirmation returns that list without authorizing new markers.
+    // Timeout units and bounds match force_disconnect_inter_domain_peer; each router gets a separate timeout.
+    // A fresh drain throws on an unfinished wave whose marker claims cannot be recovered.
+    const std::vector<InterDomainDrainWave>& begin(std::chrono::milliseconds timeout = std::chrono::seconds(30));
+
+    // Claim this rank's one marker for a local non-exit chip, after begin. Returns false if already claimed;
+    // throws on a foreign source or stale wave. Claim before publishing through the original routing path. Retain
+    // the claim on an ambiguous submission failure. Call serially on each rank. A claim alone proves no delivery.
+    bool claim_marker(const InterDomainDrainWave& wave, FabricNodeId source);
+
+    // Collective across the healthy fabric domain. Wait for all affected waves and record drops on their owners.
+    // Returns locally confirmed ports only after every rank succeeds. A missing marker throws on every rank after
+    // the shared per-rank timeout, retaining wave and claim state for retry. Timeout is in 1..2^32-1 ms.
+    std::vector<InterDomainPort> confirm(std::chrono::milliseconds timeout = std::chrono::seconds(30));
+
+private:
+    enum class State { Initial, Prepared, Begun, Confirmed };
+    const tt::tt_metal::distributed::MeshDevice& mesh_device_;
+    uint32_t peer_domain_id_;
+    uint32_t target_ = 0;
+    State state_ = State::Initial;
+    std::vector<FabricNodeId> local_chips_;
+    std::vector<InterDomainPort> local_ports_;
+    std::vector<InterDomainDrainWave> local_waves_;
+    std::vector<InterDomainDrainWave> waves_;
+    std::set<std::tuple<FabricNodeId, chan_id_t, FabricNodeId>> marker_claims_;
+};
 
 // Read on device with WorkerToFabricEdmSender::build_from_args.
 void append_inter_domain_connection_rt_args(

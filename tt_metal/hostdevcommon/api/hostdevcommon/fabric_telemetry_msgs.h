@@ -157,7 +157,8 @@ struct InterDomainRouterControl {
     // Host-only, no firmware access: 1 once the host has recorded the current wave's drop counters in the
     // confirmed words, else 0.
     uint32_t wave_drops_recorded;
-    uint32_t padding0;
+    // Host-only. Monotonic for this router's lifetime, including across successful connects.
+    uint32_t wave_generation;
     uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
     // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
     uint32_t oversized_drops;

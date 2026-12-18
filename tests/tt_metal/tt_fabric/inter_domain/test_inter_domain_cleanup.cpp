@@ -851,6 +851,46 @@ TEST_F(InterDomainCleanup, CleanupIdle) {
     d.step("both-clean");
     d.connect_all(cables, d.protocol.begin_attempt());
     d.step("reconnected");
+
+    InterDomainPeerDrain drain(*d.mesh, d.peer);
+    const auto& waves = drain.begin();
+    ASSERT_EQ(waves.size(), cables.size());
+    const auto initialized = d.controls();
+    for (size_t i : cables) {
+        EXPECT_EQ(initialized[i].marker_count, 1u);
+        EXPECT_EQ(initialized[i].marker_target, d.node_of.size());
+    }
+    for (const auto& wave : waves) {
+        ASSERT_NE(wave.generation, 0u);
+        EXPECT_THROW(drain.claim_marker(wave, wave.marker.exit_node), std::runtime_error);
+        const MeshId foreign{*wave.marker.exit_node.mesh_id == 0 ? 1u : 0u};
+        EXPECT_THROW(drain.claim_marker(wave, FabricNodeId{foreign, 0}), std::runtime_error);
+        auto stale = wave;
+        --stale.generation;
+        for (const auto& [_, node] : d.node_of) {
+            if (node != wave.marker.exit_node) {
+                EXPECT_THROW(drain.claim_marker(stale, node), std::runtime_error);
+                ASSERT_TRUE(drain.claim_marker(wave, node));
+            }
+        }
+    }
+    if (d.node_of.size() > 1) {
+        EXPECT_THROW(drain.confirm(std::chrono::milliseconds(50)), std::runtime_error);
+        EXPECT_THROW(InterDomainPeerDrain(*d.mesh, d.peer).begin(), std::runtime_error);
+        for (const auto& wave : drain.begin()) {
+            for (const auto& [_, node] : d.node_of) {
+                if (node != wave.marker.exit_node) {
+                    EXPECT_FALSE(drain.claim_marker(wave, node));
+                }
+            }
+        }
+    }
+    expect_unchanged(d, initialized);
+    d.post_markers(cables);
+    EXPECT_EQ(keys(drain.confirm()), keys(d, cables));
+    d.step("confirmed");
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("reused");
     d.done(cables);
 }
 
