@@ -34,8 +34,8 @@ def pc2d(gx, gy, T, n_tiles, in0_block_w=4, sub_h=None, sub_w=None):
     m_tiles = T // 32
     pm = (m_tiles + gy - 1) // gy
     pn = (n_tiles + gx - 1) // gx
-    sw = sub_w or max(d for d in range(1, 9) if pn % d == 0)
-    sh = sub_h or max(d for d in range(1, 9) if pm % d == 0 and d * sw <= 8)
+    sw = sub_w or max(d for d in range(1, 5) if pn % d == 0)  # fp32 DST: subblock h * w <= 4
+    sh = sub_h or max(d for d in range(1, 5) if pm % d == 0 and d * sw <= 4)
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=(gx, gy), in0_block_w=in0_block_w, out_subblock_h=sh, out_subblock_w=sw,
         per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None)
@@ -58,10 +58,13 @@ def main():
             xt = ttnn.from_torch(x.view(1, 1, T, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                  mesh_mapper=rep)
             flops = 2 * T * K * N
-            for wname, wdt in (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b)):
+            wsets = (("bf16", ttnn.bfloat16),) if os.environ.get("BENCH_BF16_ONLY") else (
+                ("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b))
+            fids = (ttnn.MathFidelity.HiFi3,) if os.environ.get("BENCH_BF16_ONLY") else (
+                ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi)
+            for wname, wdt in wsets:
                 wt = ttnn.from_torch(w, dtype=wdt, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
-                for fid in (ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi2,
-                            ttnn.MathFidelity.LoFi):
+                for fid in fids:
                     out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16,
                                                               compute_kernel_config=cfg(fid)))
                     y = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).double().view(T, N)
@@ -70,7 +73,8 @@ def main():
                           f"({flops / t / 1e9:6.1f} TFLOP/s) relerr {err:.3e}", flush=True)
                     ttnn.deallocate(out)
                 # explicit 2D configs at HiFi2 / HiFi4: N padded to gx * per_core_N tiles
-                for gx, gy, bw in ((g.x, g.y, 4), (g.x, g.y, 8), (10, g.y, 4), (10, g.y, 8)):
+                for gx, gy, bw in ((g.x, g.y, 2), (g.x, g.y, 4), (g.x, g.y, 8), (10, g.y, 4), (10, g.y, 8),
+                                   (g.x, 8, 4), (10, 8, 4)):
                     pn = (N // 32 + gx - 1) // gx
                     npad = gx * pn * 32
                     key = (wname, npad)
@@ -79,7 +83,7 @@ def main():
                         wp[:, :N] = w
                         wpad[key] = ttnn.from_torch(wp, dtype=wdt, layout=ttnn.TILE_LAYOUT, device=mesh,
                                                     mesh_mapper=rep)
-                    for fid in (ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi2):
+                    for fid in fids:
                         try:
                             pc = pc2d(gx, gy, T, npad // 32, bw)
                             out, t = timeit(mesh, lambda: ttnn.linear(xt, wpad[key], dtype=ttnn.bfloat16,
