@@ -97,12 +97,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest)
         {
             // Service math's direct-unpack handshake without moving data.
-            for (std::uint32_t tile = 0; tile < LOOP_FACTOR * TILE_CNT; ++tile)
-            {
-                (void)mailbox_read(ThreadId::MathThreadId);
-                wait_for_dest_available();
-                t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-            }
+            _perf_unpack_to_dest_handshakes(LOOP_FACTOR * TILE_CNT);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
