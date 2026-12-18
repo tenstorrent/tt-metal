@@ -18,14 +18,27 @@ def pack(weights, rank):
     return router, bias, pair.view(-1, 2304, 32).bfloat16(), down.view(-1, 288, 32).bfloat16()
 
 
-def buffers(cores):
+def buffers(cores, *, gate_scratch=False):
     import ttnn
 
     from ..layer import buffer
 
+    # The router retires before any expert partial is issued.
+    # Keep independent counters for the DM and PACK producers.
+    bias = (
+        ttnn.CBDescriptor(
+            total_size=4096,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.float32, page_size=4096) for i in (43, 4)
+            ],
+        )
+        if gate_scratch
+        else buffer(cores, 43, ttnn.float32, 1)
+    )
     return [
         buffer(cores, 42, ttnn.float32, 6),  # routing scratch and broadcast schedule
-        buffer(cores, 43, ttnn.float32, 1),  # router bias
+        bias,
         buffer(cores, 44, ttnn.float32, 2),  # sigmoid and biased scores
         buffer(cores, 45, ttnn.float32, 1),  # expert's routing weights per row
         buffer(cores, 46, ttnn.bfloat16, 2),  # ping-pong activation source

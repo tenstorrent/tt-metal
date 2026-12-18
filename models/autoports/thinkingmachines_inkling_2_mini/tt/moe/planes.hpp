@@ -2,9 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#ifdef INK_MOE_SUM
-#include "api/compute/eltwise_unary/fill.h"
-#endif
 #ifdef TRISC_PACK
 #include <riscv_vector.h>
 #endif
@@ -121,11 +118,118 @@ __attribute__((noinline)) void masked_input(const uint32_t* __restrict__ src, ui
 }
 #endif
 
+#ifdef INK_MOE_SUM
+static_assert(INK_MOE_SUM >= 1 && INK_MOE_SUM <= 3);
+
+// Every matmul in an acquired destination half precedes every SFPU
+// operation. A new matmul after a sum always gets freshly acquired DEST.
+template <uint32_t Id, uint32_t Tiles = 1>
+inline void keep_sum() {
+    DataflowBuffer scratch(Id);
+    tile_regs_commit();
+    scratch.reserve_back(Tiles);
+    tile_regs_wait();
+    pack_reconfig_data_format(Id);
+    for (uint32_t i = 0; i < Tiles; ++i) {
+        pack_tile(i, Id);
+    }
+    tile_regs_release();
+    scratch.push_back(Tiles);
+    tile_regs_acquire();
+}
+
+template <uint32_t Id, uint32_t Tiles = 1>
+inline void restore_sum(uint32_t dst) {
+    DataflowBuffer scratch(Id);
+    scratch.wait_front(Tiles);
+    reconfig_data_format_srca(Id);
+    copy_init(Id);
+    for (uint32_t i = 0; i < Tiles; ++i) {
+        copy_tile(Id, i, dst + i);
+    }
+    scratch.pop_front(Tiles);
+}
+
+template <uint32_t X, uint32_t Columns>
+inline uint32_t partial_dst(uint32_t x, uint32_t dst) {
+    if constexpr (X == 0) {
+        if constexpr (INK_MOE_SUM == 1) {
+            return dst + 2 * (x / 36);
+        }
+        if constexpr (Columns == 1) {
+            return x / 18;
+        }
+        return 2 * ((x / 18) % 2);
+    }
+    // With SUM=3 leave W2 on the original matrix accumulator.
+    return INK_MOE_SUM == 3 ? dst : dst + 2;
+}
+
+template <uint32_t X, uint32_t W, uint32_t Columns>
+inline void close_partial(uint32_t x, uint32_t dst) {
+    if constexpr (X == 0) {
+        if constexpr (INK_MOE_SUM == 1) {
+            if (x == 71 && dst + Columns == 2) {
+                add_binary_tile_init();
+                add_binary_tile(0, 2, 0);
+                add_binary_tile(1, 3, 1);
+            }
+        } else if constexpr (Columns == 1) {
+            if (x == 71) {
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                add_binary_tile(2, 3, 2);
+                add_binary_tile(0, 2, dst);
+                if (dst == 0) {
+                    keep_sum<4>();
+                    matmul_block_init<true>(60, W, 0, 1, 1, 8);
+                } else {
+                    restore_sum<4>(0);
+                }
+            }
+        } else if (x == 35 || x == 71) {
+            add_binary_tile_init();
+            add_binary_tile(0, 2, 0);
+            add_binary_tile(1, 3, 1);
+            if (x == 35) {
+                keep_sum<4, 2>();
+                matmul_block_init<true>(60, W, 0, 2, 1, 8);
+            } else {
+                restore_sum<4, 2>(2);
+                add_binary_tile_init();
+                add_binary_tile(2, 0, 0);
+                add_binary_tile(3, 1, 1);
+            }
+        }
+    } else if constexpr (INK_MOE_SUM != 3) {
+        if (x % 9 == 8) {
+            // The input visits experts in increasing ID order. Merge
+            // exactly one expert per tile so absent routes add only zero.
+            add_binary_tile_init();
+            add_binary_tile(0, 2, 0);
+            if constexpr (Columns == 2) {
+                add_binary_tile(1, 3, 1);
+            }
+        }
+    }
+}
+#endif
+
 // UNPACK hands the source address to PACK only after all producer
 // credits for this tile are visible. CB60 is private to this projection.
 template <uint32_t X, uint32_t W, uint32_t Columns = 1>
 inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
     DataflowBuffer split(60);
+#if defined(INK_MOE_SUM) && INK_MOE_SUM != 3
+    if constexpr (X == 47) {
+        if (x && x % 9 == 0) {
+            keep_sum<49>();
+            restore_sum<49>(0);
+            reconfig_data_format<SrcOrder::Reverse>(60, W);
+            matmul_block_init<true>(60, W, 0, 1, 1, 8);
+        }
+    }
+#endif
 #ifdef INK_MOE_AHEAD
     // Gate/up inputs are published in multiples of eight tiles.
     // Down inputs are published by nine-tile expert stripe. Relay
@@ -155,26 +259,9 @@ inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
     split.push_back(8);
     split.wait_front(8);
 #ifdef INK_MOE_SUM
-    // Accumulate a short interval into tiles 2 and 3. Merge the FP32
-    // high and low faces separately into tiles 0 and 1. Boundaries of W2
-    // groups are relative to an expert, independent of batch composition.
-    static_assert(INK_MOE_SUM >= 1 && INK_MOE_SUM <= 3);
-    constexpr uint32_t gate = INK_MOE_SUM == 1 ? 8 : INK_MOE_SUM == 2 ? 4 : 1;
-    constexpr uint32_t down = INK_MOE_SUM == 1 ? 9 : INK_MOE_SUM == 2 ? 3 : 1;
-    constexpr uint32_t span = X == 0 ? gate : down;
-    matmul_block_k<true>(60, W, 0, w, dst + 2, 0, Columns, 1, 8, 8, 0);
+    matmul_block_k<true>(60, W, 0, w, partial_dst<X, Columns>(x, dst), 0, Columns, 1, 8, 8, 0);
     split.pop_front(8);
-    if ((x + 1) % span == 0) {
-        add_binary_tile_init();
-        for (unsigned c = 0; c < Columns; ++c) {
-            add_binary_tile(dst + c, dst + 2 + c, dst + c);
-        }
-        fill_tile_init();
-        for (unsigned c = 0; c < Columns; ++c) {
-            fill_tile(dst + 2 + c, 0.0f);
-        }
-        matmul_block_init<true>(60, W, 0, Columns, 1, 8);
-    }
+    close_partial<X, W, Columns>(x, dst);
 #else
     matmul_block_k<true>(60, W, 0, w, dst, 0, Columns, 1, 8, 8, 0);
     split.pop_front(8);

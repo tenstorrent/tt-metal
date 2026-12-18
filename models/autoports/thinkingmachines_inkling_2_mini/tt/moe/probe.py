@@ -146,7 +146,7 @@ def program(
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 16),
             buffer(cores, 16, ttnn.float32, 1),
-            *buffers(cores),
+            *buffers(cores, gate_scratch=expert_sum >= 2),
             *scratch,
         ],
         semaphores=semaphores(cores),

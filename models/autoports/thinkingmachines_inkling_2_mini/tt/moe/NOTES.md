@@ -91,6 +91,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:01 | Joint eight-plane decoder and team prefill | 0.04 | 0.019 | f7b2cd6828 passed 60 bitwise comparisons. 2048 tokens fell from 56.47 to 25.54 ms on average. |
 | 23:03 | Screen wider RVV masks offline | 0.06 | 0.04 | e32m4 spilled a live vector. e16m4 in two groups of four avoided spills, but required a second pass over the input. No device or source changes. |
 | 23:07 | First dot measurement | 0.02 | 0.002 | b7f509c53d stopped before launch. Switched the probe to the required eight replays per trace. |
+| 23:14 | Narrow short sums with corrected router | 0.05 | 0.006 | 55e2fca951 matched both ungrouped variants. The first short-sum result failed the accuracy assertion. |
+| 23:15 | Separate the lifetime of partial dots from the sums | 0.14 | 0.05 | Native builds with temporary CB4 and ordered W2 retention passed. Awaiting board confirmation. |
 
 ### Device results on 8f3296e606b
 
@@ -536,7 +538,7 @@ The device returns the high and low FP32 accumulators separately. Compare each w
 
 For one through four groups, independent FP32 sums stay in DEST for the full projection and use up to three SFPU adds per tile at completion. Additional groups reload the previous sum from CB49 every three partials. The 27.31 µs matrix floor per worker is unchanged at 72 × 8 tiles of HiFi4 at 1350 MHz. The extra SFPU floor for four groups is at least 3 × 32 instructions or 71 ns per projection.
 
-### Merging short sums in expert projections
+### Initial expert sums, rejected after 55e2fca951
 
 INK_MOE_SUM requires INK_MOE_PLANES=8. Equivalent probe arguments are --expert-sum 1, 2 or 3 and --planes 8. The prefill launcher accepts expert_sum, mask_cache, mask_ahead and paired_gate. The latter three select the 8, 9 and O scheduling options independently. Use --route-sum with --route-planes 8 to enable the separate router control.
 
@@ -562,3 +564,11 @@ Each cell lists visit 0 / visit 5. Times are µs per trace with records. The dir
 | 2048 | 56166 / 56766 | 42660 / 43091 | 28026 / 28289 | 25400 / 25688 | 5.68 / 3.36 |
 
 At 2048 rows, TMXACDO89 averaged 1.70 ms for routing, 0.30 for the schedule, 14.18 for gate/up through the activation fence and 9.23 for W2. The matrix floor is 8.2 ms. The unoptimized control took slightly longer than the initial 25–55 ms estimate. Pipelining and reuse brought it near the low end. These measurements use the wide program, including for a single row.
+
+### Isolating the SFPU merge
+
+The initial short-sum control resumed matrix accumulation in destinations that had seen SFPU fills. It failed on visit 0, row zero with gain 62.66. The ungrouped selection and projection probes passed within this same job. Corrected router sums with ungrouped experts gave relative errors of 2.07 ppm at B1 and 6.05 ppm at B16. The combined ROUTE, SINGLE, BLOCK, PUSH, CACHE and AHEAD variant matched the ungrouped baseline on every rank. The combined stage measured 138 µs at B1 and 3.26 ms at B16.
+
+The replacement releases the destination before issuing any further matmul after a sum. Mode 1 sums two W13 halves, plus the contribution from each individual W2 expert. Mode 2 sums four W13 quarters, plus each W2 contribution. Mode 3 keeps the four W13 quarters and the original ungrouped W2 dot. The latter separates the W13 and W2 effects. All preserve the original worker partition and activation transport.
+
+Mode 1 keeps the gate and up halves in four FP32 tiles until both are complete. Mode 2 and 3 use CB4 to retain one gate sum in decode or the two first-half projections in paired prefill. Configure buffers(gate_scratch=True) for those decode tests to alias independent CB4 counters over retired CB43. Prefill reserves 8 KiB on each worker. Both modes add six FP32 SFPU adds for the gate/up pair, or 0.14 µs at a minimum of 32 lane groups per tile. Ordered W2 uses an additional add per expert plus seven FP32 pack/reload pairs per full decoder wave, or 56 KiB of extra L1 traffic.

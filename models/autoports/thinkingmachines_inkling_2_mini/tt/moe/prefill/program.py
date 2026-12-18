@@ -288,6 +288,7 @@ def program(
         cbs=(
             resident_buffers(cores, times, team, transfer, router_pair, dual_route)
             + ([buffer(cores, 60, ttnn.bfloat16, 16)] if planes == 8 else [])
+            + ([buffer(cores, 4, ttnn.float32, 2)] if expert_sum >= 2 else [])
             if resident
             else [
                 buffer(cores, 0, ttnn.bfloat16, 72),
