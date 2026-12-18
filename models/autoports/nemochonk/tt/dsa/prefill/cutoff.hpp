@@ -240,6 +240,12 @@ inline void share_cutoff(
     if (processed % 2048 || rows != 8 || total <= SHARDS * (processed + 32)) {
         return;
     }
+#ifdef SAMPLE_THRESHOLD
+    // The first pair of semaphore digits was used by the sample.
+    if (processed == TOP && sample_keys(total, rows)) {
+        return;
+    }
+#endif
     const uint32_t round = processed == 2048            ? 1
                            : processed == SECOND_CUTOFF ? 2
                            : processed == THIRD_CUTOFF  ? 3

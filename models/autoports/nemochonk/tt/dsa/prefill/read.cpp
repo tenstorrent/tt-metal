@@ -11,6 +11,9 @@
 #endif
 #ifdef SHARED_CUTOFF
 #include "cutoff.hpp"
+#ifdef SAMPLE_THRESHOLD
+#include "pilot.hpp"
+#endif
 #endif
 #endif
 #include "../cache_io.hpp"
@@ -429,6 +432,9 @@ void kernel_main() {
                 }
 #endif
             };
+#ifdef SAMPLE_THRESHOLD
+            pilot_bound<1>(id, end, nr, threshold, fetch_page);
+#endif
 #ifdef PEER_INDEX
             // Adjacent groups usually score the same 32-key pages. Keep
             // each original shard (and its partial pages) unchanged, but

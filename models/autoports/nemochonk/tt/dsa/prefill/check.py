@@ -115,6 +115,7 @@ def run(
     multicast_quarters,
     align_cutoff,
     global_cutoff,
+    sample_threshold,
     fast_cutoff,
     fifth_cutoff,
     spaced_cutoff,
@@ -293,6 +294,7 @@ def run(
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
         third_direct=third_direct,
+        sample_threshold=sample_threshold,
         fast_cutoff=fast_cutoff,
         fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
@@ -629,7 +631,7 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
-    if a.fast_compact or a.third_direct or (a.paired and a.screen_rows):
+    if a.sample_threshold or a.fast_compact or a.third_direct or (a.paired and a.screen_rows):
         a.check_transport = True
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4
@@ -720,6 +722,7 @@ def check_case(mesh, args, ckpt, path):
                 a.multicast_quarters,
                 a.align_cutoff,
                 global_cutoff,
+                a.sample_threshold,
                 fast_cutoff and global_cutoff,
                 a.fifth_cutoff and global_cutoff,
                 spaced_cutoff,
@@ -766,6 +769,7 @@ def main():
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
     parser.add_argument("--global-cutoff", action="store_true")
+    parser.add_argument("--sample-threshold", action="store_true")
     parser.add_argument("--fast-cutoff", action="store_true")
     parser.add_argument("--fifth-cutoff", action="store_true")
     parser.add_argument("--spaced-cutoff", action="store_true")

@@ -1048,3 +1048,29 @@ with the extra T1024 graph. Neither benchmark should inherit the job
 runner's 600 s timeout. Select a supervised timeout covering projected
 service wall time plus warmup and variation. The watchdog and normal
 server shutdown remain active. Verify SWE separately after the agent.
+
+### Intermediate prompt measurements
+
+At 14:23 UTC 1797603646 used 8 lanes, context 131072, 524288
+requested BF16 KV tokens and physical sizes 128, 512, 1024 and 2048.
+The standard 149 KiB dispatch ring passed the static CB checks.
+The traces used 58359808 bytes per chip. With 112 MB reserved for
+traces and no serving snapshots the allocator reported 1617856512
+bytes free. The two trials and eager route recording agreed exactly
+on final logits for every extension below. This checks repeatability
+at each size. The different sizes process different numbers of tokens.
+
+| Prefix | T128 ms | T512 ms | T1024 ms | T2048 ms |
+|---:|---:|---:|---:|---:|
+| 4096 | 65.309 | 122.098 | 188.189 | 316.892 |
+| 32768 | 78.900 | 163.519 | 269.514 | 479.277 |
+| 65536 | 86.160 | 181.300 | 308.024 | 551.663 |
+
+Replay the 1797597639 SWE-short pair using
+`serving.project_eval --swe "$short" --users 8 --slots 32
+--swe-pressure --swe-prompt-scale 1 1.25 1.5 --swe-profile "$suffix"`
+with job 1797603646. Adding `--swe-1024` reduced the seed-zero
+projection from 6883.11 to 6794.46 s. At 1.25 times prompt length
+the projected benefit was 82.31 s. At 1.50 times length both workloads
+exceeded the physical pool, so their 18.68 s difference excludes
+actual preemption and replay. CPU review took 0.01 agent h.

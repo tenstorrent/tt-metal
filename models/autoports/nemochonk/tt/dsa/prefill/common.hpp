@@ -54,6 +54,12 @@ static_assert(SHARDS == 1 || RANKS == 4);
 static_assert(SHARDS != 6 || (QUERIES == 8 && ALL_HEADS));
 constexpr uint32_t EPOCH = WORKERS / SHARDS * QUERIES * RANKS;
 constexpr uint32_t CHUNK = get_compile_time_arg_val(2), TOP = 2048;
+#ifdef SAMPLE_THRESHOLD
+constexpr uint32_t sample_keys(uint32_t total, uint32_t nr) {
+    static_assert(QUERIES == 8 && SHARDS == 6 && TOP == 2048 && SPLIT_INDEX_ROWS);
+    return nr == QUERIES && total >= 196608 ? TOP : 0;
+}
+#endif
 constexpr uint32_t INFO = 0, TEMP = 1, IQ_RM = 2, IQ = 3, WEIGHTS = 4, IK_RM = 5, IK = 6, LOGITS = 7;
 constexpr uint32_t SORT = 8, IDS = 9, Q_RM = 10, Q = 11, DATA = 12, TILES = 13, ONES = 14, MASK = 15;
 constexpr uint32_t SCORES = 16, MAXIMUM = 17, PROBS = 18, INV = 19, SUMS = 20, OUT = 21, FLAT = 22, K_T = 23,

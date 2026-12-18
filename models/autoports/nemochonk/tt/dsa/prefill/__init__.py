@@ -104,6 +104,7 @@ def bind(
     multicast_quarters=False,
     align_cutoff=False,
     global_cutoff=False,
+    sample_threshold=False,
     fast_cutoff=False,
     fifth_cutoff=False,
     spaced_cutoff=False,
@@ -461,6 +462,11 @@ def bind(
     if global_cutoff:
         assert screen_rows and fine_cutoff and shards == 6
         cache_options.append(("GLOBAL_CUTOFF", "1"))
+    if sample_threshold:
+        assert global_cutoff and align_cutoff and split_index and adaptive_compact
+        assert not (multicast_tiles or fifth_cutoff or peer_index or burst or tagged_index)
+        assert queries == 8 and shards == 6 and not cache.TILED_INDEX
+        cache_options.append(("SAMPLE_THRESHOLD", "1"))
     if fast_cutoff:
         assert global_cutoff and fine_cutoff
         cache_options.append(("FAST_CUTOFF", "1"))

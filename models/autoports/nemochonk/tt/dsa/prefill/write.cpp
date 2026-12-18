@@ -5,6 +5,9 @@
 #endif
 #ifdef SHARED_CUTOFF
 #include "cutoff.hpp"
+#ifdef SAMPLE_THRESHOLD
+#include "pilot.hpp"
+#endif
 #endif
 #include "merge.hpp"
 #ifdef OWN_QUERIES
@@ -294,6 +297,9 @@ inline void index(
 #endif
         const auto begin = stamp();
         const auto previous = perf.selection;
+#ifdef SAMPLE_THRESHOLD
+        pilot_bound<0>(id, origin + first + nr, nr, threshold, [](uint32_t, uint32_t) {});
+#endif
         for (uint32_t k = 0; k < end; k += 32) {
             cb_wait_front(LOGITS, 1);
             invalidate_l1_cache();

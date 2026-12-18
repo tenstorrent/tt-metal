@@ -517,7 +517,11 @@ void kernel_main() {
             const auto hi = shared_end(start, live, id % SHARDS);
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count), lo - s.lo, hi - s.lo);
 #else
+#ifdef SAMPLE_THRESHOLD
+            rank_scores(s.hi - s.lo + sample_keys(end, s.count), true);
+#else
             rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count));
+#endif
 #endif
         }
         for (uint32_t r = 0; r < nr; ++r) {
