@@ -209,3 +209,13 @@
   process fine; read-before-write suspect) — bisect on frozen snapshots; (b) B=32: QSA layer 3 wrong for 10 fixed
   users {2,4,7,8,11,12,16,20,22,24} (5e-2 rel from step 1, inputs identical across slots) — with the QSA owner.
   Not yet covered: positions > 2048 (QSA sparse path), traced decode.
+- 14:00 adapter on the fused decoder (offline adapter test, 1 user, 128-token prompt): TTFT 515 ms, decode
+  11.51 ms/step (86.9 tok/s; = the decoder's own step, no serving gap), host work 0.28 ms PLE ids+gather + 0.08 ms
+  upload + 0.44 ms token-read wait per step, 0 of 39 steps host-sampled, page table uploaded only on reload.
+  Provisional tier FUNCTIONAL (decode 51 % of the 169.6 tok/s ceiling; TTFT 8.2× its 62.5 ms ceiling). KV pool with
+  both decoders loaded: 6176 blocks (393216 tokens), 25.89/31.58 GiB per chip. **Blockers to serving:** (1) the fused
+  decode hangs in the served loop (cross-chip all-reduce waits: hc_recv_packed in GDN/QSA, one MoE core) — a sync
+  per step helps offline but the server still hung after 3 steps; time_decoder's back-to-back loop never hangs —
+  reproducing it in time_decoder HOST=n; (2) the plugin's trace-allocation tracker refuses replay: prefill programs
+  compiled after capture (routing-dependent SparseMatmul nnz, new slice/embed shapes) → routing-independent prefill
+  shapes + warm-up (prefill agent). Tracker stays on.
