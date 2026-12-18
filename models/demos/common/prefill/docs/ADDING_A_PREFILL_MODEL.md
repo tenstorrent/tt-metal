@@ -57,7 +57,7 @@ class MyModelAdapter(PrefillModelAdapter):
     l1_small_size: int = 0     # L1_SMALL carve-out at mesh-open (only if an op routes semaphores there)
     supports_dflash: bool = False  # may PREFILL_DFLASH=1 attach the DFlash drafter to this model? The
                                # drafter is a separate checkpoint targeting ONE architecture (today only
-                               # Kimi-K2.7), so leave it False unless a matching drafter exists.
+                               # Kimi-K3 with DSpark), so leave it False unless a matching drafter exists.
     supports_packed_forward: bool = False  # does the runtime implement prefill_forward (section 2.1)? Without
                                # it, a forward of several chunks runs prefill_chunk once per chunk.
     passes_indexer_indices: bool = False  # can a pipeline split hand indexer indices between ranks? Unless
@@ -313,8 +313,12 @@ keyword only when there are refs, and the D2D, D2H and indices records keep thei
 Positions are absolute positions in the chunk's slot, and a ref names the whole item even when only part of it falls
 in the chunk. The runtime replaces the token embeddings at the ref's positions inside the chunk with the item's
 rows; then set `supports_media = True`. The runner refuses `PREFILL_MEDIA_MAX_REFS > 0` without it, together with
-`PREFILL_USE_TRACE=1` or `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. The model-independent
-parts are `media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
+`PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs an
+adapter that sets `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1` (Kimi-K3.1, packed or one chunk per forward).
+For traced single-chunk Kimi calls with refs, pass the host `slot_id`, `actual_start` and `actual_end` from the
+same record as `metadata_msg`: the bounds place the media rows, and a failed fetch is reported against that slot.
+Text-only replays can read all three from device metadata. The model-independent parts are
+`media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
 `media/splice.py` (the per-chip image table and the `embedding` + `where` splice); MiniMax-M3's
 `tt/tt_prefill_runtime.py` wires them in.
 
@@ -328,13 +332,12 @@ lazily, so the common module never imports your model at load):
 
 ```python
 ADAPTER_PATHS = {
-    "deepseek_v3_d_p": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v3:DeepSeekV3Adapter",
-    "kimi_k2_7": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k2_7:KimiK27Adapter",
+    "kimi_k3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3:KimiK3Adapter",
     "my_model": "models.demos.my_model.tt.runners.adapters.my_model:MyModelAdapter",
 }
 ```
 
-`PREFILL_MODEL` selects it (default `deepseek_v3_d_p`). Under `tt-run` (which does not
+Set `PREFILL_MODEL` explicitly or through a manifest. Under `tt-run` (which does not
 propagate shell `PREFILL_*`), set it in the binding YAML's `global_env`. The same
 registry feeds the pytest `variant` fixture (`tests/conftest.py`), so the adapter is
 the single source of truth for both the runner and the tests.

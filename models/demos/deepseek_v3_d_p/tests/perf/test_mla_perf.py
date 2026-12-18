@@ -13,10 +13,9 @@ from models.demos.deepseek_v3_d_p.utils.perf_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
 
-# Kimi K2.7 chunked prefill: 50k cache + one 5k chunk. The 50k prefix is preloaded before the
+# Chunked prefill: 50k cache + one 5k chunk. The 50k prefix is preloaded before the
 # MLA_START signpost, so only the single forward is timed.
 _CHUNKED_TEST_PATH = "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill"
-_CMD_CHUNKED_8X4 = f"pytest {_CHUNKED_TEST_PATH} -k 'deep-50k+5k and k2_7 and func and torus-xy-8x4 and sp_only'"
 
 
 _IGNORE_POWER = os.environ.get("DS_PERF_IGNORE_POWER") == "1"
@@ -32,23 +31,12 @@ def _require_certified_torus_xy():
         pytest.fail("TorusXY perf requires a certified Galaxy and explicit mesh graph descriptor")
 
 
-# Kimi K3 (NoPE + output gate, 96 heads): same scenario/mesh as the K2.7 command above. 'k3' not
-# 'k2_7' in the -k -- the ids are disjoint so the two selectors cannot cross-match.
-#
-# 'scalar' is load-bearing, not cosmetic: run_device_perf profiles the whole -k selection into one
-# CSV and the signpost filter keeps every MLA_START/MLA_END region, so a selector matching both the
-# scalar and metadata cases sums TWO forwards. Measured 2026-08-04: K2.6 reads 13_947_233 unpinned
-# vs 6_984_119 pinned, ratio 1.997. K3 skips metadata anyway (no runtime), so this is one forward.
-#
-# Pre-existing, not from the K3 work: test_kimi_mla_chunked_perf_galaxy above is FAILING for exactly
-# this reason (13_947_233 vs a 7_118_649 baseline that matches one forward within 2%). The metadata
-# axis came in with 3d3c65f985b (#51624), predating both K3 commits. Fix is to pin 'and scalar'
-# there too and keep 7_118_649; left alone here so this change doesn't touch another CI baseline.
+# Select the scalar path so the signpost filter measures a single forward.
 _CMD_K3_CHUNKED_8X4 = (
     f"pytest {_CHUNKED_TEST_PATH} " "-k 'deep-50k+5k and k3 and func and torus-xy-8x4 and scalar and sp_only'"
 )
 
-# Same 50k+5k scenario and mesh as the two Kimi rows, so the three are comparable per forward.
+# Same 50k+5k scenario and mesh as the K3 row, so both are comparable per forward.
 # RingJointSDPA is the only op in a Mistral4 layer that grows with KV depth, so it is the lever for
 # long context.
 #
@@ -99,44 +87,9 @@ def test_mistral4_mla_chunked_perf_loudbox():
 
 @_REQUIRE_HIGH_POWER
 @pytest.mark.timeout(0)
-def test_kimi_mla_chunked_perf_galaxy():
-    """Kimi K2.7 chunked-prefill MLA perf on the 8x4 Galaxy: 50k KV-cache prefix + one fresh 5k chunk
-    (640 tokens/chip). Functional (no reference), so the single timed forward exercises the chunked
-    640 matmul/SDPA configs end to end. Ground-truth 8x4 measurement (no 2x4 approximation)."""
-    if not _is_galaxy_env():
-        pytest.skip("This test requires 8x4 mesh - galaxy. (set MESH_DEVICE=TG)")
-    _require_certified_torus_xy()
-
-    margin = adjust_margin_for_ddr_speed(0.03)
-
-    run_model_device_perf_test_with_merge(
-        command=_CMD_CHUNKED_8X4,
-        # Historical baseline: measured with unwrapped FABRIC_2D, not TorusXY.
-        expected_device_perf_ns_per_iteration=7_118_649,
-        subdir="deepseek_v3_mla",
-        model_name="kimi_mla_chunked_glx_8x4",
-        num_iterations=1,
-        batch_size=1,
-        margin=margin,
-        # Time only the forward: ops between the MLA_START/MLA_END signposts, excluding one-time
-        # weight-load tilize/typecast at construction (dispatched before MLA_START).
-        between_signposts=("MLA_START", "MLA_END"),
-        comments="kimi_chunked_50k+5k_glx_8x4_ground_truth",
-    )
-
-
-@_REQUIRE_HIGH_POWER
-@pytest.mark.timeout(0)
 def test_kimi_k3_mla_chunked_perf_galaxy():
     """Kimi-K3 chunked-prefill MLA perf on the 8x4 Galaxy: 50k KV-cache prefix + one fresh 5k chunk
-    (640 tokens/chip, H_loc=24). Same scenario/mesh as test_kimi_mla_chunked_perf_galaxy, but the two
-    BASELINES are not comparable -- that one sums two forwards, this is one (see _CMD_K3_CHUNKED_8X4).
-
-    Per forward, 2026-08-04: K3 11_562_468 vs K2.6 6_984_119 (+65.5%). That delta is NOT mostly the
-    gate: RingJointSDPA accounts for +4_044_046 of the +4_576_289, with g_proj and its TP all-gather
-    only ~10%. SDPA is 86% of the forward, and its utilisation drops 67.1% -> 59.6% going H_loc
-    16 -> 24 (ideal work scales exactly 1.5x, measured 1.689x) -- 12.6% efficiency lost at identical
-    shapes/grid/fidelity. Worth a targeted look before treating this baseline as the floor.
+    (640 tokens/chip, H_loc=24).
 
     This stays a ground-truth 8x4 measurement; a local 2x4 extrapolation would ignore g_proj and its
     all-gather and read optimistic.
@@ -166,7 +119,7 @@ def test_kimi_k3_mla_chunked_perf_galaxy():
 @pytest.mark.timeout(0)
 def test_mistral4_mla_chunked_perf_galaxy():
     """Mistral Small 4 chunked-prefill MLA perf on the 8x4 Galaxy: 50k KV-cache prefix + one fresh 5k
-    chunk. Same scenario and mesh as the two Kimi rows, so the three are comparable per forward.
+    chunk. Same scenario and mesh as the K3 row, so both are comparable per forward.
 
     RECORD-ONLY: the baseline is uncalibrated (see _MISTRAL4_MLA_CHUNKED_NS_UNCALIBRATED) and the
     margin admits any measurement, so this row publishes a number without gating on it. It exists to
