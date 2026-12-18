@@ -767,3 +767,7 @@ B16 T128 adapter admission serialized 1.188 seconds with the full cold launch in
 Estimate 0.12 h to combine W1 scaling, tanh, clamp, square and final scale in the same SFPU register pass, retaining FP32 and operation order on grouped and shared experts. 1797573532 and related standalone probes bound the W1 activation contribution around 260 µs. Target half or ~130 µs, 58 ms across 448 routed sublayers. Require exact tensor checks.
 
 07:29 UTC. Estimate 0.22 h for index page sharing. Pair adjacent 8-query groups on each shard and pull alternating 8 KiB index pages over NoC. At a million tokens the measured 25.54 µs score phase has a 16.384 µs DRAM read minimum. Sharing would halve that to 8.192 µs if local traffic is hidden. Compare to ordered index reconstruction.
+
+07:30 UTC. 1797578885, four prompts packed, [128,128,128,128] median adapter latency 299.88→188.09 ms, [127,5,33,83] 282.37→174.35 ms. Exact after reverse-prompt poisoning, including logits, all cache values and sampled first/last expert activations. Requires 61.04 MB trace with B4 and no room for B8 or B16 in the 64 MB arena. Validate through HTTP with a larger trace.
+
+Estimate 0.06 h to rotate GDP W1 release duties, reducing panel barrier stalls worth 45–120 µs per T2048. Per-pair acknowledgements guard source reuse.

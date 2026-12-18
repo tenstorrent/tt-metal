@@ -33,6 +33,30 @@ inline void signal_next(uint32_t idx, uint32_t amount = 1, uint32_t offset = 0) 
 // and may observe multiple completed panels before starting.
 inline uint32_t peer_args(uint32_t idx) { return idx + 4 + get_arg_val<uint32_t>(idx + 3); }
 
+#ifdef NEMO_ROTATE_W1
+// Panel p owns semaphore 6 on worker p. It receives one arrival per
+// other writer, plus one predecessor release except on the first panel.
+// Writers outside this chain can proceed without waiting for the leader.
+inline void publish_rotating(uint32_t idx, uint32_t me, uint32_t panel, uint32_t units, bool more) {
+    const uint32_t peers = peer_args(idx);
+    const uint32_t addr = get_semaphore(6);
+    if (me != panel) {
+        const uint32_t xy = get_arg_val<uint32_t>(peers + 2 + panel);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
+        noc_async_atomic_barrier();
+        return;
+    }
+    const uint32_t count = get_arg_val<uint32_t>(peers + 1);
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), count - 1 + (panel != 0));
+    signal_next(idx, units);
+    if (more) {
+        const uint32_t xy = get_arg_val<uint32_t>(peers + 3 + panel);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
+        noc_async_atomic_barrier();
+    }
+}
+#endif
+
 // For the streaming W1 writer, panel is the final completed
 // 64-row interval and units may count two intervals in one release.
 inline void publish_panel(uint32_t idx, uint32_t panel, uint32_t prior = 0, uint32_t units = 1) {

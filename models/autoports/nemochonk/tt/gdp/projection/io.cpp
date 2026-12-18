@@ -39,6 +39,11 @@ void kernel_main() {
     const uint32_t arrival = get_semaphore(1);
     auto peer_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival);
     const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
+#ifdef NEMO_ROTATE_W1
+    constexpr uint32_t notifications = 5;  // four X blocks and a final read acknowledgment
+#else
+    [[maybe_unused]] constexpr uint32_t notifications = 4;
+#endif
 #endif
     for (uint32_t pass = first; pass < stop; ++pass) {
 #ifdef NEMO_GDP_K_BLOCK
@@ -126,6 +131,11 @@ void kernel_main() {
                 const auto cache_base = get_write_ptr(52);
 #ifdef NEMO_NEIGHBOR_X
                 const auto cache_tail = get_write_ptr(18);
+#ifdef NEMO_ROTATE_W1
+                if (start) {
+                    noc_semaphore_wait_min(peer_ready, start / 128 * notifications);
+                }
+#endif
 #endif
                 for (uint32_t col = 0; col < up; col += columns_per_slice) {
 #if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X == 1
@@ -150,7 +160,7 @@ void kernel_main() {
 #ifdef NEMO_NEIGHBOR_X
                         if (cb == 2 && (col || NEMO_NEIGHBOR_X == 2)) {
                             if (!col) {
-                                noc_semaphore_wait_min(peer_ready, start / 32 + block / 2 + 1);
+                                noc_semaphore_wait_min(peer_ready, start / 128 * notifications + block / 2 + 1);
                             }
                             constexpr uint32_t bytes = slices * 6144;
                             uint32_t offset = block < 2 ? cache_base : cache_tail + (block / 2 - 1) * bytes;
@@ -206,6 +216,14 @@ void kernel_main() {
 #endif
                     }
                 }
+#ifdef NEMO_ROTATE_W1
+                if (start + 128 < rows) {
+                    // Our partner may recycle its cache as soon as its local
+                    // computation completes and this acknowledgment arrives.
+                    noc_semaphore_inc(notify, 1);
+                    noc_async_atomic_barrier();
+                }
+#endif
 #else
 #ifdef NEMO_ORDERED_K
                 cb_reserve_back(2, 192);
@@ -363,7 +381,11 @@ void kernel_main() {
 #endif
 #ifdef NEMO_PAIR_PUBLISH
             const uint32_t units = start + 64 < rows ? 2 : 1;
+#ifdef NEMO_ROTATE_W1
+            publish_rotating(sync, index, start / 128, units, start + 128 < rows);
+#else
             publish_panel(sync, units + start / 64, 0, units);
+#endif
 #else
             publish_panel(sync, 1 + start / 64, pass * ((rows + 63) / 64));
 #ifdef NEMO_GDP_K_BLOCK

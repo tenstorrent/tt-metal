@@ -188,6 +188,10 @@ class ProjectionPair:
         assert up_layout is None or cached
         paired = bool(cached and self.mode & 1048576)
         share = (self.mode >> 27) & 3 if sync.streaming and paired else 0
+        rotate = bool(share and self.mode & 536870912 and math.ceil(rows / 128) <= len(layout.assignments))
+        if rotate:
+            assert share == 2 and self.mode & 16777216
+            assert all(i == b * layout.readers + r for i, (_, b, r, _) in enumerate(layout.assignments))
         if share:
             assert share <= 2 and self.mode & 524288 and not self.mode & 33554432
             assert not pair.head_waves
@@ -351,6 +355,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
+                + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + (
                     [("NEMO_PAIR_PUBLISH", "1")]
                     if name == "io" and cached and sync.streaming and self.mode & 16777216
