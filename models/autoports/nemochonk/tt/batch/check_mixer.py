@@ -46,6 +46,7 @@ def run(
     inactive=False,
     state_vc=-1,
     reset_vc=False,
+    release=0,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
@@ -146,6 +147,7 @@ def run(
             layer.stage.batch_schedule = schedule
             layer.stage.state_vc = state_vc
             layer.stage.reset_vc = reset_vc
+            layer.stage.direct_release = release
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         if inactive:
@@ -244,11 +246,19 @@ def main():
         default=[-1],
         help="B16 recurrent VC, -1 inherited, 0–3 fixed, 4 by worker, 5 by row pair and head",
     )
+    p.add_argument(
+        "--release",
+        type=int,
+        choices=range(3),
+        nargs="+",
+        default=[0],
+        help="B16 W2 output. 0 baseline, 1 direct to receive, 2 also retain all waves",
+    )
     p.add_argument("--reset-vc", action="store_true", help="Restore default VC 1 at the end of each GDP reader")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
-    if a.state_vc != [-1] or a.reset_vc:
+    if a.state_vc != [-1] or a.reset_vc or any(a.release):
         assert a.batches == [16] and a.control and not a.head_waves
         a.overlap = True
     if any(g >= 8 for g in a.gather):
@@ -295,12 +305,15 @@ def main():
         for i in a.layers:
             paired = a.paired_conv or any(s & 32 for s in a.schedule)
             guard = (False, True) if paired and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
-            for depth, gather, mode, schedule, state_vc, inactive in itertools.product(
-                a.depth, a.gather, a.gdp_readout, a.schedule, a.state_vc, guard
+            for depth, gather, mode, schedule, state_vc, release, inactive in itertools.product(
+                a.depth, a.gather, a.gdp_readout, a.schedule, a.state_vc, a.release, guard
             ):
                 if a.state_vc != [-1] or a.reset_vc:
                     assert ckpt.config["hybrid_layer_pattern"][i] == "M"
                     print("state VC", state_vc, "reset", a.reset_vc, flush=True)
+                if any(a.release):
+                    assert ckpt.config["hybrid_layer_pattern"][i] == "M"
+                    print("release", release, flush=True)
                 if any(a.schedule):
                     assert ckpt.config["hybrid_layer_pattern"][i] == "M"
                     print("schedule", schedule, flush=True)
@@ -335,6 +348,7 @@ def main():
                     inactive,
                     state_vc,
                     a.reset_vc,
+                    release,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

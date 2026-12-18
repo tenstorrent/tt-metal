@@ -32,6 +32,32 @@ class PairedPrefill(Prefill):
     """In-process control with identical expert programs, allocations and weights."""
 
     paired_mode = None
+    vc_readback = False
+
+    def bind(self, model, cache, rows):
+        if self.vc_readback and rows == self.sizes[-1] and not hasattr(self.exchange, "vc_readback"):
+            self.exchange.vc_readback = self.rt.zeros(1, 48 * 8)
+        return super().bind(model, cache, rows)
+
+    def log_channels(self, mode, layer, previous, phase):
+        # Bank-major lanes 0..2, 24 up workers then 24 down workers.
+        dst = self.exchange.vc_readback
+        ticks = torch.stack([ttnn.to_torch(t).view(torch.int32).reshape(48, 8) for t in ttnn.get_device_tensors(dst)])
+        assert (ticks[:, :, 0] == 0x51500000 + torch.arange(48)).all()
+        fields = ("entry", "before", "active", "restored")
+        vcs = (ticks[:, :, 1:5] >> 13) & 3
+        expected = ticks[:, :, 5]
+        if (expected != 4).any():
+            assert torch.equal(vcs[:, :, 2], expected)
+            assert torch.equal(ticks[:, :, 2], ticks[:, :, 4])
+        result = {}
+        for name, values in zip(fields, vcs.unbind(2), strict=True):
+            ranks = ["".join(map(str, rank)) for rank in values.tolist()]
+            result[name] = ranks[0] if len(set(ranks)) == 1 else ranks
+        print("expert channels", mode, layer, previous, phase, json.dumps(result), flush=True)
+        # Reject missing writes on the next pass, including isolated repeats.
+        self.rt.put(dst, torch.zeros(1, 48 * 8, dtype=torch.int32))
+        self.rt.sync()
 
     def __init__(self, model, cache, sizes=None):
         super().__init__(model, cache, sizes)
@@ -98,6 +124,9 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
                 elapsed = time.perf_counter() - begin
                 times[kind] += elapsed
                 if isinstance(p, PairedPrefill) and kind == "E":
+                    mode = p.paired_mode if alternate else p.gdp_mode
+                    if p.vc_readback:
+                        p.log_channels(mode, idx - 1, m.pattern[idx - 2], "first")
                     # Each E reads two residuals and writes a distinct third.
                     # It does not advance KV or recurrent state.
                     begin = time.perf_counter()
@@ -106,12 +135,14 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alter
                     rt.sync()
                     print(
                         "isolated E",
-                        p.paired_mode if alternate else p.gdp_mode,
+                        mode,
                         idx - 1,
                         round(1e6 * elapsed, 2),
                         round(1e6 * (time.perf_counter() - begin) / repeats, 2),
                         flush=True,
                     )
+                    if p.vc_readback:
+                        p.log_channels(mode, idx - 1, m.pattern[idx - 2], "repeat")
             if end % progress == 0:
                 print("profiled", end, times, flush=True)
         h, _ = rt.read(p.logits, tokens=False, asynchronous=False)
@@ -200,6 +231,9 @@ def main():
     p.add_argument("--sizes", type=int, nargs="+", default=Prefill.buckets)
     p.add_argument("--chunk", type=int, default=2048)
     p.add_argument("--mode", type=int, default=Prefill.gdp_mode)
+    p.add_argument(
+        "--vc-readback", action="store_true", help="Inspect incoming and active expert read channels in paired runs"
+    )
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--trials", type=int, default=3)
@@ -215,11 +249,14 @@ def main():
         p.error("Choose --parts and physical suffix sizes at one or more measured lengths")
     Prefill.buckets = tuple(sorted(a.sizes))
     Prefill.gdp_mode = a.mode
+    if a.vc_readback and (a.paired_mode is None or max(a.sizes) < 512):
+        p.error("--vc-readback requires --paired-mode and at least 512 rows")
     if a.paired_mode is not None:
         from . import model as model_module
 
         assert a.parts and a.lengths == [max(a.sizes)] and not a.suffix and a.mode != a.paired_mode
         PairedPrefill.paired_mode = a.paired_mode
+        PairedPrefill.vc_readback = a.vc_readback
         model_module.Prefill = PairedPrefill
     a.context = a.context or max(a.lengths)
     tokens = load(a.folder, "tokens")["input_ids"]

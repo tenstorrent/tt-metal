@@ -171,8 +171,9 @@ class Boundary:
         )
         return cbs, [reader, mix]
 
-    def sending_program(self, build, site, producers, batch, moe=False):
+    def sending_program(self, build, site, producers, batch, moe=False, *, release=0):
         """Complete a worker program with a two-link all-gather. Alternate sites across all branches."""
+        assert not release or (batch == 16 and not moe and self.links == 2)
         payload = 8192 if moe else 6144
         packet = min(payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // PAGE * PAGE)
         if packet < PAGE:
@@ -182,22 +183,24 @@ class Boundary:
         mesh_program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
             coord = ttnn.MeshCoordinate(0, rank)
-            program = build()
+            target = recv.buffer_address() + rank * payload
+            partial = target if release else self.partial.buffer_address()
+            program = build(partial) if release else build()
             program.semaphores = [
                 *program.semaphores,
                 ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, producers.merge(self.cores), 0),
             ]
-            # Each link stages at most two row payloads while forwarding the previous one.
+            # With a single final barrier each row retains a payload and 1 KiB for packet headers.
             staging = ttnn.CBDescriptor(
-                total_size=2 * payload,
+                total_size=(batch // self.links) * (payload + 1024) if release >= 2 else 2 * payload,
                 core_ranges=ranges(sources),
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=19, data_format=BF16, page_size=PAGE)],
             )
             program.cbs = [*program.cbs, staging]
             for link, worker in enumerate(sources):
                 params = [
-                    self.partial.buffer_address(),
-                    recv.buffer_address() + rank * payload,
+                    partial,
+                    target,
                     ttnn.get_global_semaphore_address(sem),
                     *self.rows[:batch],
                 ]
@@ -206,6 +209,7 @@ class Boundary:
                     core_ranges=ranges([worker]),
                     compile_time_args=[batch, payload, packet, producers.num_cores(), link, self.links],
                     runtime_args=args(worker, params),
+                    defines=[("NEMO_DIRECT_TP", str(release))] if release else [],
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
                     ),

@@ -7,6 +7,10 @@
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
+#ifndef NEMO_DIRECT_TP
+#define NEMO_DIRECT_TP 0
+#endif
+
 void kernel_main() {
     constexpr uint32_t batch = get_compile_time_arg_val(0);
     constexpr uint32_t payload = get_compile_time_arg_val(1);
@@ -25,6 +29,18 @@ void kernel_main() {
     auto fabric = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg_idx);
     PacketHeaderPool::reset();
+#if NEMO_DIRECT_TP >= 2
+    constexpr uint32_t waves = batch / links;
+    static_assert(batch == 16 && links == 2 && payload == 6144);
+    static_assert(sizeof(PACKET_HEADER_TYPE) <= 160 && 2 * packets * 160 <= 1024);
+    cb_reserve_back(19, waves * (payload + 1024) / 2048);
+    const uint32_t stage = get_write_ptr(19);
+    auto buffer = [=](uint32_t wave) { return stage + wave * payload; };
+    auto packet_header = [=](uint32_t wave, uint32_t offset) {
+        return reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(
+            stage + waves * payload + wave * 1024 + offset * 160);
+    };
+#else
     volatile PACKET_HEADER_TYPE* headers[2 * packets];
     for (uint32_t i = 0; i < 2 * packets; ++i) {
         headers[i] = PacketHeaderPool::allocate_header();
@@ -32,6 +48,33 @@ void kernel_main() {
     cb_reserve_back(19, 2 * payload / 2048);
     const uint32_t stage = get_write_ptr(19);
     auto buffer = [=](uint32_t wave) { return stage + (wave % 2) * payload; };
+    auto packet_header = [&](uint32_t, uint32_t offset) { return headers[offset]; };
+#endif
+    auto setup = [&](uint32_t wave, uint32_t xy) {
+        const auto dst = safe_get_noc_addr(xy >> 16, xy & 65535, output, 0);
+        const auto target = safe_get_noc_addr(xy >> 16, xy & 65535, sem, 0);
+        // Alternate which direction carries the opposite rank across row pairs.
+        for (uint32_t p = 0; p < packets; ++p) {
+            const auto bytes = p + 1 == packets ? payload - p * chunk : chunk;
+            for (uint32_t dir = 0; dir < 2; ++dir) {
+                auto* header = packet_header(wave, 2 * p + dir);
+                const uint8_t hops = (wave % 2 == dir) ? 2 : 1;
+                header->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
+                if (p + 1 == packets) {
+                    header->to_noc_fused_unicast_write_atomic_inc(
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst + p * chunk, target, 1, true}, bytes);
+                } else {
+                    header->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst + p * chunk}, bytes);
+                }
+            }
+        }
+    };
+#if NEMO_DIRECT_TP >= 2
+    // Build distinct headers during W1. No staged buffer is reused until the final barrier.
+    for (uint32_t wave = 0; wave < waves; ++wave) {
+        setup(wave, core(wave * links + link));
+    }
+#endif
     fabric.open_finish();
     auto start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
     if constexpr (link == 0) {
@@ -46,43 +89,39 @@ void kernel_main() {
     for (uint32_t wave = 0; wave < batch / links; ++wave) {
         const auto row = wave * links + link;
         const auto xy = core(row);
-        const auto dst = safe_get_noc_addr(xy >> 16, xy & 65535, output, 0);
-        const auto target = safe_get_noc_addr(xy >> 16, xy & 65535, sem, 0);
-        // Alternate which direction carries the opposite rank across row pairs.
-        for (uint32_t p = 0; p < packets; ++p) {
-            const auto bytes = p + 1 == packets ? payload - p * chunk : chunk;
-            for (uint32_t dir = 0; dir < 2; ++dir) {
-                auto* header = headers[2 * p + dir];
-                const uint8_t hops = (wave % 2 == dir) ? 2 : 1;
-                header->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops});
-                if (p + 1 == packets) {
-                    header->to_noc_fused_unicast_write_atomic_inc(
-                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst + p * chunk, target, 1, true}, bytes);
-                } else {
-                    header->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst + p * chunk}, bytes);
-                }
-            }
-        }
+#if NEMO_DIRECT_TP < 2
+        setup(wave, xy);
+#endif
         noc_async_read_barrier();
         if (row + links < batch) {
             noc_async_read(addr(core(row + links), partial), buffer(wave + 1), payload);
         }
+#if !NEMO_DIRECT_TP
         noc_async_write(buffer(wave), addr(xy, output), payload);
+#endif
         for (uint32_t p = 0; p < packets; ++p) {
             const uint32_t bytes = p + 1 == packets ? payload - p * chunk : chunk;
             const auto src = buffer(wave) + p * chunk;
             auto& fwd = fabric.get_forward_connection();
             fwd.wait_for_empty_write_slot();
             fwd.send_payload_without_header_non_blocking_from_address(src, bytes);
-            fwd.send_payload_flush_non_blocking_from_address((uint32_t)headers[2 * p], sizeof(PACKET_HEADER_TYPE));
+            fwd.send_payload_flush_non_blocking_from_address(
+                (uint32_t)packet_header(wave, 2 * p), sizeof(PACKET_HEADER_TYPE));
             auto& bwd = fabric.get_backward_connection();
             bwd.wait_for_empty_write_slot();
             bwd.send_payload_without_header_non_blocking_from_address(src, bytes);
-            bwd.send_payload_flush_non_blocking_from_address((uint32_t)headers[2 * p + 1], sizeof(PACKET_HEADER_TYPE));
+            bwd.send_payload_flush_non_blocking_from_address(
+                (uint32_t)packet_header(wave, 2 * p + 1), sizeof(PACKET_HEADER_TYPE));
         }
+#if NEMO_DIRECT_TP < 2
         noc_async_write_barrier();
+#endif
+        // For direct delivery, producers have already drained their W2 writes before notifying link 0.
         noc_semaphore_inc(addr(xy, sem), 1);
     }
+#if NEMO_DIRECT_TP >= 2
+    noc_async_write_barrier();
+#endif
     fabric.close();
     noc_async_atomic_barrier();
 }

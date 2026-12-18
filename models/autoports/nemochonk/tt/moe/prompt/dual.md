@@ -310,3 +310,18 @@ configuration. Compare the winning control with paired GDP modes via
 `tt.moe.trial --expert-vc gdp4 tt.bench_prompt`. The measured 21.2 ms
 difference per 4096 rows bounds the loss recoverable by returning to
 the original E schedule, about 170 ms at 32K before any further gains.
+
+### Paired readback
+
+Estimate 0.07 agent-hours, actual 0.05 including CPU mocks. The
+diagnostic `tt.bench_prompt --parts --paired-mode ... --vc-readback`
+records each expert worker's read command at kernel entry, after the
+projection and route setup, at the end of the expert payload and after
+restoration. It checks all 48 markers on every rank, clears the 1536 B
+page per rank after reading, and verifies assignment and full register
+restoration when `--expert-vc` is active. Each field in `expert channels`
+is 24 W1 digits then 24 W2 digits in bank-major, lane-minor order.
+Identical ranks share one string. The first and final isolated replay
+are logged separately. Use an uninstrumented run for timing. CPU
+mocks passed W1/W2 with BFP8 and split payloads and checked inherited
+and explicit maps plus missing-write, assignment and restoration errors.

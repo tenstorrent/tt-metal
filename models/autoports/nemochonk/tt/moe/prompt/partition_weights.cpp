@@ -17,6 +17,9 @@ void kernel_main() {
 #endif
     const auto bank = get_arg_val<uint32_t>(0);
     const auto lane = get_arg_val<uint32_t>(1);
+#ifdef NEMO_EXPERT_VC_LOG
+    const auto at_entry = NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL);
+#endif
 #ifdef MOE_PAYLOAD
     read_projection();
 #ifdef NEMO_GATE_READERS
@@ -38,7 +41,7 @@ void kernel_main() {
     constexpr uint32_t banks = assignment::banks;
     const uint32_t first = (bank % banks) * MOE_LANES + lane;
     const uint32_t groups = assignment::size(first, count);
-#if defined(NEMO_EXPERT_VC) || defined(NEMO_WEIGHT_STALLS)
+#if defined(NEMO_EXPERT_VC) || defined(NEMO_WEIGHT_STALLS) || defined(NEMO_EXPERT_VC_LOG)
     static_assert(noc_mode == DM_DEDICATED_NOC);
     auto read_control = []() { return NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL); };
     const auto incoming = read_control();
@@ -153,7 +156,7 @@ void kernel_main() {
         }
     }
 #endif
-#ifdef NEMO_WEIGHT_STALLS
+#if defined(NEMO_WEIGHT_STALLS) || defined(NEMO_EXPERT_VC_LOG)
     const auto active = read_control();
 #endif
 #ifdef NEMO_EXPERT_VC
@@ -163,7 +166,26 @@ void kernel_main() {
     }
     NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL, incoming);
 #endif
-#ifdef NEMO_WEIGHT_STALLS
+#ifdef NEMO_EXPERT_VC_LOG
+    static_assert(banks == 1 && MOE_LANES == 3);
+    const auto line = (get_compile_time_arg_val(0) == 24 ? 0 : 24) + bank * 3 + lane;
+    auto audit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29));
+    audit[0] = 0x51500000 + line;
+    audit[1] = at_entry;
+    audit[2] = incoming;
+    audit[3] = active;
+    audit[4] = read_control();
+#ifdef NEMO_EXPERT_VC
+    audit[5] = channel;
+#else
+    audit[5] = 4;
+#endif
+    audit[6] = get_compile_time_arg_val(0);
+    audit[7] = noc_index;
+    const auto dst = get_noc_addr_from_bank_id<true>(0, NEMO_EXPERT_VC_LOG);
+    noc_async_write_one_packet(get_write_ptr(29), dst + 32 * line, 32);
+    noc_async_write_barrier();
+#elif defined(NEMO_WEIGHT_STALLS)
     auto audit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29) + 128);
     audit[20] = incoming;
     audit[21] = active;

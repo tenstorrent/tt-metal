@@ -78,6 +78,9 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
     vc_mode = Pipeline.expert_vc
+    readback = getattr(full.b, "vc_readback", None) if full is not None else None
+    if readback is not None:
+        assert rows >= 512 and m == 32 and not (full.profile_stalls or Pipeline.pairs)
     configure_vc = vc_mode != "inherit" and full is not None and rows >= 512
     previous = None
     if configure_vc:
@@ -346,6 +349,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     ),
                 ]
             )
+            if readback is not None:
+                kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC_LOG", str(readback.buffer_address()))]
             if configure_vc:
                 kernels[-2].defines = [*kernels[-2].defines, ("NEMO_EXPERT_VC", "1")]
             if layer.dual:
@@ -382,5 +387,8 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             kernels[-1].defines = [*kernels[-1].defines, ("NEMO_DUAL_EXPERT", "1")]
             if Pipeline.fast_dual:
                 kernels[-1].defines = [*kernels[-1].defines, ("NEMO_FAST_DUAL", "1")]
+    if readback is not None:
+        for cores in (up, down):
+            cbs.append(raw(ranges(cores), 29, 32))
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 5]]
     return kernels, cbs, sems, [ids, latent, *layer.up, *layer.down, out]

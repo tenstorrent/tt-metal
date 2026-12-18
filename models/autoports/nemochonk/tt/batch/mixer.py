@@ -47,6 +47,7 @@ def bind_mixer(layer, b, site, res, out, batch):
         paired = tiled and rows == 8 and not scatter and not getattr(stage, "local_input", False)
         schedule = 33 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
     probe_vc = overlap and batch == 16
+    release = getattr(stage, "direct_release", 0) if overlap and batch == 16 else 0
     state_vc = getattr(stage, "state_vc", -1) if probe_vc else -1
     reset_vc = [("NEMO_RESET_VC", "1")] if probe_vc and getattr(stage, "reset_vc", False) else []
     defer_w2 = bool(schedule & 1 and rebalance)
@@ -196,43 +197,48 @@ def bind_mixer(layer, b, site, res, out, batch):
     down = 12 // layer.readers
     dk = stage.out_k
     chunk = math.gcd(dk, 96)
-    wt = ttnn.RuntimeArgs()
-    for c, bank, r, vc in workers.assignments:
-        idx = layer.logical_stripe(bank * layer.readers + r)
-        src = normalized if sparse and 16 <= idx < 22 else b.x
-        gates = []
-        if waves:
-            # Only notify the users of one or two affected heads.
-            first_column = (idx % 16) * 5 + (3 if idx >= 16 else 0)
-            last_column = first_column + (1 if idx >= 16 else 2)
-            targets = [
-                xy
-                for i, xy in enumerate(ready)
-                if first_column * 32 < (i % 3 + 1) * 784 and (last_column + 1) * 32 > (i % 3) * 784
-            ]
-            gates = [len(targets), *targets]
-        if overlap:
-            column, recipients = early.get(idx, (0, ()))
-            gates = [column, len(recipients), *recipients]
-            if rebalance:
-                gates.append(input_columns(bank, r, False, True))
-                gates.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * up, (idx + 1) * up))
-        wt[c.x][c.y] = [
-            idx,
-            src.buffer_address(),
-            projected.buffer_address(),
-            mixed.buffer_address(),
-            b.partial.buffer_address(),
-            *(stage.xy if sparse else (0, 0)),
-            *b.rows[:batch],
-            *(peers if striped or gather else []),
-            *(ready if local else []),
-            *(norm_peers[:batch] if sparse and norm_peers and idx == 0 else []),
-            *(norm_peers[batch:] if sparse and norm_peers and idx >= 22 else []),
-            *gates,
-        ]
 
-    def build():
+    def writer_args(partial):
+        wt = ttnn.RuntimeArgs()
+        for c, bank, r, vc in workers.assignments:
+            idx = layer.logical_stripe(bank * layer.readers + r)
+            src = normalized if sparse and 16 <= idx < 22 else b.x
+            gates = []
+            if waves:
+                # Only notify the users of one or two affected heads.
+                first_column = (idx % 16) * 5 + (3 if idx >= 16 else 0)
+                last_column = first_column + (1 if idx >= 16 else 2)
+                targets = [
+                    xy
+                    for i, xy in enumerate(ready)
+                    if first_column * 32 < (i % 3 + 1) * 784 and (last_column + 1) * 32 > (i % 3) * 784
+                ]
+                gates = [len(targets), *targets]
+            if overlap:
+                column, recipients = early.get(idx, (0, ()))
+                gates = [column, len(recipients), *recipients]
+                if rebalance:
+                    gates.append(input_columns(bank, r, False, True))
+                    gates.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * up, (idx + 1) * up))
+            wt[c.x][c.y] = [
+                idx,
+                src.buffer_address(),
+                projected.buffer_address(),
+                mixed.buffer_address(),
+                partial,
+                *(stage.xy if sparse else (0, 0)),
+                *b.rows[:batch],
+                *(peers if striped or gather else []),
+                *(ready if local else []),
+                *(norm_peers[:batch] if sparse and norm_peers and idx == 0 else []),
+                *(norm_peers[batch:] if sparse and norm_peers and idx >= 22 else []),
+                *gates,
+            ]
+        return wt
+
+    wt = None if release else writer_args(b.partial.buffer_address())
+
+    def build(partial=None):
         def activation(index, count):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
@@ -271,7 +277,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, rows, batch, stage.in_width]
             + (ttnn.TensorAccessorArgs(profile).get_compile_time_args() if timing else []),
-            runtime_args=wt,
+            runtime_args=writer_args(partial) if release else wt,
             defines=(
                 [("INDEXER", "1")]
                 + timing
@@ -316,7 +322,7 @@ def bind_mixer(layer, b, site, res, out, batch):
         # Reserve the second link for the index-owner exchange.
         boundary = copy.copy(b)
         boundary.links = 1
-    plan = boundary.sending_program(build, site, workers.cores, batch)
+    plan = boundary.sending_program(build, site, workers.cores, batch, release=release)
     if exchange is not None:
         plan = exchange.program(existing=plan)
     tensors = [res, *layer.projection_weights, layer.wide.gamma, *b.tensors(site), *state, mixed]
