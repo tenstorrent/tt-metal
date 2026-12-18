@@ -38,6 +38,12 @@ void kernel_main() {
     DataflowBuffer staging(5 + stage);
     const uint32_t source = DataflowBuffer(src).get_read_ptr();
     const uint32_t destination = DataflowBuffer(dst).get_write_ptr();
+    volatile PACKET_HEADER_TYPE* headers[burst];
+    for (uint32_t j = 0; j < burst; ++j) {
+        headers[j] = PacketHeaderPool::allocate_header();
+    }
+    // Each burst has private headers. Reuse them only after all payload
+    // and header reads have drained from this RISC's write queue.
     for (uint32_t s = 0; s < stripes; ++s) {
         const uint32_t xy = get_arg_val<uint32_t>(3 + s);
         const uint32_t x = xy & 255, y = xy >> 8;
@@ -45,18 +51,29 @@ void kernel_main() {
             auto* marker = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(markers.get_write_ptr() + s * 16);
             noc_semaphore_wait_min(marker, 1);
         }
+        auto bank = [](uint32_t i) { return (i & burst) * 4096; };
+        auto length = [&](uint32_t i) { return blocks - i < burst ? blocks - i : burst; };
+        auto fetch = [&](uint32_t i) {
+            noc.async_read(
+                UnicastEndpoint{},
+                staging,
+                length(i) * 4096,
+                {.noc_x = x, .noc_y = y, .addr = source + i * 4096},
+                {.offset_bytes = bank(i)});
+        };
+        fetch(0);
         for (uint32_t i = 0; i < blocks; i += burst) {
-            const uint32_t bytes = (blocks - i < burst ? blocks - i : burst) * 4096;
-            noc.async_read(UnicastEndpoint{}, staging, bytes, {.noc_x = x, .noc_y = y, .addr = source + i * 4096}, {});
             noc.async_read_barrier();
-            for (uint32_t offset = 0; offset < bytes; offset += 2048) {
-                const uint32_t addr = destination + i * 4096 + offset;
-                noc.async_writes_flushed();
+            if (i + burst < blocks) {
+                fetch(i + burst);
+            }
+            for (uint32_t j = 0; j < length(i); ++j) {
+                const uint32_t addr = destination + (i + j) * 4096;
                 fabric_multicast_noc_fused_unicast_with_atomic_inc(
                     &line.connection,
-                    line.header,
-                    staging.get_write_ptr() + offset,
-                    2048,
+                    headers[j],
+                    staging.get_write_ptr() + bank(i) + j * 4096,
+                    4096,
                     tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                         safe_get_noc_addr(x, y, addr, 0), safe_get_noc_addr(x, y, counter_addr, 0), 1, true},
                     1,

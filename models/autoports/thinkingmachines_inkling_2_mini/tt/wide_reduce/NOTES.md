@@ -6,4 +6,5 @@ Keep WideReduce alive through the last replay of its captured programs. Each exc
 
 | Start UTC on 18 December 2026 | Estimated hours | Actual hours | Outcome |
 |---|---:|---:|---|
-| 16:08 | 0.35 | active | Verify every FP32 element across all four devices with multiple changed-input trace replays. |
+| 16:08 | 0.35 | 0.17 | 1a416048a3d was exact for all elements on all four devices on first launch, after timing and on four fresh-input trace replays. Latencies 117.01, 451.15, 902.13 and 1800.67 µs for 128, 512, 1024 and 2048 rows. |
+| 16:18 | 0.13 | active | Increase useful payload from 2048 to 4096, reuse eight headers and overlap the next worker read with transmission. |

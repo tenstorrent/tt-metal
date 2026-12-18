@@ -77,7 +77,7 @@ void kernel_main() {
     Semaphore<>(0).up(noc, px, py, 1);
     auto receive = [&](uint32_t arg) {
         auto* count = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(arg));
-        noc_semaphore_wait_min(count, blocks * 2);
+        noc_semaphore_wait_min(count, blocks);
         noc_semaphore_set(count, 0);
     };
     receive(6);

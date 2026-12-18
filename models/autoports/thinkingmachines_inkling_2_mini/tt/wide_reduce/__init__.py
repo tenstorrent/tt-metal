@@ -21,6 +21,8 @@ class WideReduce:
     """Keep the object alive across trace capture and replays, including the associated fabric semaphores."""
 
     def __init__(self, mesh):
+        if ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
+            raise ValueError("The 1D fabric must support FP32 tiles in a single 4096-byte packet")
         self.fabric = Fabric(mesh, valid_rows=32, phases=1)
         self.counters = [ttnn.create_global_semaphore(mesh, WORKER_SET, 0) for _ in range(2)]
         self.counter_addrs = [int(ttnn.get_global_semaphore_address(s)) for s in self.counters]
@@ -74,7 +76,7 @@ class WideReduce:
         # Transport cores address the same slots on the source and target workers.
         # Give them the same CB map, so every offset is identical.
         cbs = [fp32_cb(i, blocks, PARTICIPANTS) for i in (0, 1, 2, 16)]
-        cbs += [fp32_cb(i, n, PARTICIPANTS) for i, n in ((3, 1), (5, 8), (6, 8), (17, 2), (18, 1))]
+        cbs += [fp32_cb(i, n, PARTICIPANTS) for i, n in ((3, 1), (5, 16), (6, 16), (17, 2), (18, 1))]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, PARTICIPANTS, 0) for i in (0, 1)]
         program = ttnn.MeshProgramDescriptor()
         f = self.fabric
