@@ -1,0 +1,82 @@
+"""MQA prefill on device vs the fp32 golden (tt/mqa/golden.py) with real block weights and synthetic normed inputs.
+
+Cases: fresh chunk below 2048 positions, fresh chunk crossing 2048 (selection active), and a chunked continuation
+from cached positions. Checks the output (PCC, relative error) and the cache contents written.
+Run: python tests/test_mqa_prefill.py  (through tools/devjob.sh)
+"""
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import common as CM
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import prefill as P
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def chip_sum(t):
+    return sum(ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(t))
+
+
+def main():
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    W = G.load_weights(blk)
+    mesh = CM.open_mesh()
+    fails = []
+    try:
+        t0 = time.time()
+        w = P.prepare_mqa_weights(mesh, blk)
+        print(f"weights ready {time.time()-t0:.1f}s", flush=True)
+        B = 64
+        nb = 128
+        caches = C.allocate(mesh, nb, B)
+        g = torch.Generator().manual_seed(1)
+        perm = torch.randperm(nb, generator=g)
+        cases = [("fresh256", [(0, 256)]), ("fresh2560", [(0, 2560)]), ("chunked1536+1024", [(0, 1536), (1536, 1024)])]
+        for name, chunks in cases:
+            total = sum(n for _, n in chunks)
+            h_all = G.synthetic_h(W, total, seed=7).bfloat16().float()
+            ref_cache = G.Cache()
+            pt_row = perm[: (total + B - 1) // B].tolist()
+            for p0, n in chunks:
+                hd = ttnn.from_torch(h_all[p0:p0 + n].reshape(1, 1, n, 3072), dtype=ttnn.bfloat16,
+                                     layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+                t0 = time.time()
+                y = P.mqa_prefill(w, hd, caches, pt_row, p0)
+                yt = chip_sum(y).reshape(n, 3072)
+                dt = time.time() - t0
+                yr, Pr = G.mqa_forward(W, h_all[p0:p0 + n], ref_cache, keep=True)
+                p_, r_ = pcc(yt, yr), rel(yt, yr)
+                print(f"RES {name} chunk p0={p0} n={n}: y pcc={p_:.5f} rel={r_:.4f} ({dt:.1f}s incl. compile)", flush=True)
+                if p_ < 0.99:
+                    fails.append(f"{name} p0={p0} pcc {p_}")
+            # cache contents
+            ptt = C.page_table_tensor(mesh, pt_row)
+            kv = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, total))[0]).float()
+            ntile = (total + 31) // 32 * 32
+            kI = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, caches, ptt, ntile))[0]).float()[0, 0, :total]
+            pk, pv, pi = pcc(kv[:, :256], ref_cache.K), pcc(kv[:, 256:], ref_cache.V), pcc(kI, ref_cache.kI)
+            print(f"RES {name} cache: K pcc={pk:.5f} V pcc={pv:.5f} kI pcc={pi:.5f} kI rel={rel(kI, ref_cache.kI):.4f}",
+                  flush=True)
+            if min(pk, pv, pi) < 0.999:
+                fails.append(f"{name} cache {pk} {pv} {pi}")
+    finally:
+        CM.close_mesh(mesh)
+    print("FAILS", fails, flush=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
