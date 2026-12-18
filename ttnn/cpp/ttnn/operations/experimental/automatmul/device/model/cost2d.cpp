@@ -1599,6 +1599,11 @@ double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370
 // (59 cycles, the copy-out pack of bias_sub_cycles) bounds the unpack-with-transpose and the datacopy it overlaps;
 // per block the two reconfigurations and the matmul re-init (C_TR_BLK). [A] until tra_probe measures them.
 // (C_TR_BLK 120: PROVENANCE UNKNOWN beyond DESIGN §2.24's "[A]"; C_TR_TILE 59 = the copy-out pack.)
+double rm_tail_cycles(uint32_t pcm, uint32_t pcn, bool out_fp32) {
+    constexpr double C_ISS_ROW = 30.0;  // the writer's issue per request (cost1d C_ISS1_REQ, K: DM s10B zones)
+    return internal::reload_cycles(int64_t(pcm) * pcn, !out_fp32) + double(pcm) * 32.0 * C_ISS_ROW;
+}
+
 double tra_pass_cycles(double n) {
     constexpr double C_TR_TILE = 59.0, C_TR_BLK = 120.0;
     return n * C_TR_TILE + C_TR_BLK;
@@ -3763,6 +3768,9 @@ std::pair<double, Terms> estimate(
         const BlkPre pre = blk_pre(Mt, Kt, Nt, w_tb, fid, cfg, io, dtype);
         auto run = [&](double f) {
             auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc);
+            if (cfg.rm) {  // NAT12b: the untilize pass and the row writes after the last block
+                span += rm_tail_cycles(cfg.pcm, cfg.pcn, cfg.osc() > 1.0) / (f * 1e3);
+            }
             return std::make_pair(std::max(period(span, tm.cores, f), bin / (f * 1e3)), tm);
         };
         if (f_at) {
@@ -4387,6 +4395,7 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     c.l1shr = kw.l1shr;
                     c.l1shc = kw.l1shc;
                     c.tra = kw.tra;
+                    c.rm = kw.rm;  // NAT12b
                     c.bias_tb = kw.bias_tb;
                     c.rem = rw;
                     c.tr = tr;

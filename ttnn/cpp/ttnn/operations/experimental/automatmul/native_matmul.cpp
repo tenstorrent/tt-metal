@@ -423,7 +423,7 @@ Tensor launch(
     const std::optional<std::string>& activation_in, prim::Dt odt, const tt::tt_metal::MemoryConfig& omc,
     const std::optional<Tensor>& output, const std::string& kernel_dir, bool arg_tables, uint32_t th,
     const std::optional<std::string>& force, const std::optional<Tensor>& bias_in, bool tra = false, uint32_t koff = 0,
-    uint32_t ktf = 0) {
+    uint32_t ktf = 0, bool rm = false) {
     const auto bt = omc.buffer_type();
     // NAT: BANDS / GATHER / 2D / 1D fuse a bias (before the activation); any other mode runs without both
     // and the caller adds them after (matmul_io)
@@ -519,13 +519,15 @@ Tensor launch(
         return yi;
     }
     const auto& p = e.call.plan;
+    // NAT12b: a row-major output is planned on 1D / 2D only (CostEpi::rm)
+    TT_FATAL(!rm || p.mode == "2D" || (p.mode == "1D" && p.cfg1d), "automatmul: a row-major output planned as {}", p.mode);
     if (p.mode == "BANDS") {
         return automatmul_bands(a, w, layout, bands_cfg(p.P, p.cs, p.ks, p.tile_h, *p.variant), activation, odt,
                                 bt, e.cb_room, kernel_dir, output, arg_tables, bias, koff, ktf);
     }
     if (p.mode == "2D") {
         return automatmul_2d(a, w, layout, chunks_of(p), activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables,
-                             bias, tra, koff, ktf);
+                             bias, tra, koff, ktf, rm);
     }
     if (p.mode == "1D" && p.cfg1d) {
         const auto& c = *p.cfg1d;
@@ -554,7 +556,7 @@ Tensor launch(
             }
         }
         return automatmul_1d(a, w, layout, k, activation, odt, bt, e.cb_room, kernel_dir, output, arg_tables, bias, tra,
-                             koff, ktf);
+                             koff, ktf, rm);
     }
     if (p.mode == "ROWS") {
         return automatmul_rows(a, w, layout, prim::AutomatmulRowsProgramConfig{}, activation, odt, bt, e.cb_room,
@@ -581,7 +583,8 @@ Tensor matmul(
     bool arg_tables,
     const std::optional<Tensor>& bias,
     bool tra,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    bool rm) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
@@ -667,8 +670,11 @@ Tensor matmul(
         }
         const auto ot = output->tensor_spec().tile();
         const auto want_dt = data_type_of(odt);
-        if (!ok || output->dtype() != want_dt || output->layout() != tt::tt_metal::Layout::TILE ||
-            ot.get_height() != th || ot.get_width() != 32) {
+        // (NAT12b: a row-major output_tensor for a row-major call)
+        const bool lay_ok = rm ? output->layout() == tt::tt_metal::Layout::ROW_MAJOR
+                               : (output->layout() == tt::tt_metal::Layout::TILE && ot.get_height() == th &&
+                                  ot.get_width() == 32);
+        if (!ok || output->dtype() != want_dt || !lay_ok) {
             refuse("output_tensor must be [..., " + std::to_string(M) + ", " + std::to_string(out_N) + "] " +
                    prim::hw::dt_name(odt) + " in TILE layout with [" + std::to_string(th) + ", 32] tiles");
         }
@@ -685,6 +691,7 @@ Tensor matmul(
     epi.bdt = bias.has_value() ? dt_of(bias->dtype()) : prim::Dt::BF16;
     epi.tra = tra;  // NAT-4
     epi.coff = ktf != 0;  // NAT5
+    epi.rm = rm;          // NAT12b
     // ISR-5 (_l1s.matmul w.out_geo): the planner prices an L1-sharded output's writes on their routes to its shard
     // cores, so the geometry the output will have is part of the plan and its key
     std::string og_sig;
@@ -717,7 +724,7 @@ Tensor matmul(
     const auto pin = prim::clk::pin();
     const Key key{Mp, th, tile.get_width(), in_l1, out_l1, in_sh, out_sh, activation.value_or(""), uint8_t(odt),
                   force.value_or(""), out_sig, uint8_t(idt), bias.has_value(), uint8_t(epi.bdt), og_sig, tra, fab,
-                  pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf};
+                  pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf | (uint64_t(rm) << 63)};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
         auto en = std::make_shared<const Entry>(
@@ -778,7 +785,7 @@ Tensor matmul(
     // NAT: the call, and whether its bias was fused (recorded on the weight's last call for matmul_io)
     auto launch_rec = [&](const Entry& en) {
         Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
-                          koff, ktf);
+                          koff, ktf, rm);
         // (NAT6: the L1S conversion route's interleaved call recorded its own fusion as the last call: kept)
         const bool l1s_route = en.l1s && !en.l1s_choice.gather && !en.l1s_choice.native2d;
         if (bias.has_value() && !l1s_route) {

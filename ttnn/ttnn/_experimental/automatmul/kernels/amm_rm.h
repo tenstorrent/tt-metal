@@ -66,21 +66,26 @@ namespace amm_rm {
 // the block's rows (rows_t tile rows of W tiles; its first output tile tile0, NF output tiles per row) from rm_cb.
 // opage(p): the writer's page remap (output tile p -> the tile it lands on); wr(src, row, byte_off, bytes): one write
 // of row page `row` at byte_off. Pops every tile row (rows past AMM_RM_M are popped unwritten).
+// valid: the block lies inside the output (a padded block of the grid is popped unwritten); its columns past the
+// output's last tile column are not written either.
 template <typename OPage, typename Wr>
-FORCE_INLINE void block(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_t W, uint32_t NF, OPage opage, Wr wr) {
+FORCE_INLINE void block(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_t W, uint32_t NF, bool valid,
+                        OPage opage, Wr wr) {
     constexpr uint32_t E = AMM_RM_E;
     const uint32_t m0 = tile0 / NF;  // the block's first tile row
+    const uint32_t n0 = tile0 % NF;  // its first tile column (before the page remap)
+    const uint32_t WV = valid ? (n0 + W <= NF ? W : NF - n0) : 0;
     for (uint32_t r = 0; r < rows_t; ++r) {
         cb_wait_front(rm_cb, W);
         const uint32_t l1 = get_read_ptr(rm_cb);
         const uint32_t row0 = (m0 + r) * 32;
-        for (uint32_t d = 0; d < 32 && row0 + d < AMM_RM_M; ++d) {
+        for (uint32_t d = 0; d < 32 && WV > 0 && row0 + d < AMM_RM_M; ++d) {
             const uint32_t src = l1 + d * W * 32 * E;
             uint32_t w = 0;
-            while (w < W) {
+            while (w < WV) {
                 const uint32_t col = opage(tile0 + r * NF + w) % NF;  // the output tile column of tile w
                 uint32_t n = 1;
-                while (w + n < W && opage(tile0 + r * NF + w + n) % NF == col + n) {
+                while (w + n < WV && opage(tile0 + r * NF + w + n) % NF == col + n) {
                     ++n;
                 }
                 const uint32_t c0 = col * 32;
@@ -93,6 +98,23 @@ FORCE_INLINE void block(uint32_t rm_cb, uint32_t tile0, uint32_t rows_t, uint32_
         }
         cb_pop_front(rm_cb, W);
     }
+}
+
+// one row segment: page `row` of the row-major output at base `addr` (interleaved over the banks, AMM_RM_ROWB bytes per
+// page), byte_off into it; DRAM (AMM_RM_DRAM 1) posted through the writer's fence (AMM_OUT_POSTED) on the page's static
+// VC (vc_of(row)), else a plain write
+template <typename Fence, typename Vc>
+FORCE_INLINE void write_row(Fence* fence, uint32_t addr, uint32_t src, uint32_t row, uint32_t off, uint32_t bytes,
+                            Vc vc_of) {
+    constexpr uint32_t NB = AMM_RM_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+    const uint32_t bank = row % NB;
+    const uint64_t dst = get_noc_addr_from_bank_id<AMM_RM_DRAM == 1>(bank, addr + (row / NB) * AMM_RM_ROWB + off);
+#ifdef AMM_OUT_POSTED
+    fence->write_rm(src, dst, bytes, bank, vc_of(row));
+#else
+    (void)fence;
+    noc_async_write(src, dst, bytes, noc_index, AMM_RM_DRAM ? vc_of(row) : NOC_UNICAST_WRITE_VC);
+#endif
 }
 }  // namespace amm_rm
 #endif

@@ -46,6 +46,9 @@
 // same VC, so it has left this NIU before the read leaves, and the read's response arrives later still. The caller
 // guarantees that nothing writes those source bytes, or sends from them, until close() returns (1D: the out CB holds
 // the core's whole block and is never refilled in a run; BANDS / ROWS: the out CB is popped after close()).
+#if defined(AMM_OUT_RM) && defined(AMM_FENCE_EARLY)
+#error "AMM_OUT_RM: the row segments have no fence-early landing"
+#endif
 struct AmmOwFence {
     uint64_t last[8];  // per bank: the NoC address of the last 64 B of this core's last write to it
 #ifdef AMM_FENCE_EARLY
@@ -72,6 +75,14 @@ struct AmmOwFence {
     FORCE_INLINE void write_keep_land(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
         last[bank] = dst + bytes - 64;
+        vc[bank] = static_cast<uint8_t>(v);
+        mask |= 1u << bank;
+    }
+    // NAT12b: a row page's segment (amm_rm.h): any length; the fence reads the 64 B block holding its last byte (the
+    // row pages are 64 B aligned, so it lies inside the segment's page). No fence-early landing (AMM_OUT_RM excludes it)
+    FORCE_INLINE void write_rm(uint32_t src, uint64_t dst, uint32_t bytes, uint32_t bank, uint32_t v) {
+        noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(src, dst, bytes, noc_index, v);
+        last[bank] = (dst + bytes - 1) & ~uint64_t(63);
         vc[bank] = static_cast<uint8_t>(v);
         mask |= 1u << bank;
     }

@@ -64,6 +64,7 @@ struct Cfg {
     uint32_t l1b = 0;   // NAT-4: the weight in L1: the L1 banks its pages rotate over (0: DRAM; WeightLayout::l1_banks)
     uint32_t l1shr = 0, l1shc = 0;  // NAT-4: an L1-sharded weight's shard in tiles (0: interleaved)
     bool tra = false;   // NAT-4: transpose_a: the in0 tiles transposed in compute before the matmul (tt sender only)
+    bool rm = false;    // NAT12b: a row-major output (the untilize pass after the K loop, row-page writes)
     bool mmb = false;   // NWT R2: transposed-tile storage: matmul_block priced (no row loop)
     uint32_t bl1 = 0;         // NWT-3: the batched mode's L1 variant flags (mm2d_program.hpp BL1_*)
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
@@ -168,6 +169,11 @@ double out_write_cycles(
     const std::vector<int>& phys_x, double page_bytes);  // PWR: pages of page_bytes (noc::wr_door_cyc / wr_flits)
 // NAT-4: transpose_a's in0 transpose pass in mm2d_compute (tt-metal's transpose_tile_block): cycles for n in0 tiles
 double tra_pass_cycles(double n);
+// NAT12b: a row-major output's extra tail, AICLK cycles of one core's pcm x pcn block (mm2d_compute's untilize pass:
+// each tile copied back into Dst and packed untilized, the unpack / math side as the last K block's reload of the same
+// tiles, internal::reload_cycles, with bf16 tiles as the bf16 partials' reload; plus the writer's one request per row
+// segment, pcm 32 rows, C_ISS1_REQ each, on top of the tile writes the span already holds)
+double rm_tail_cycles(uint32_t pcm, uint32_t pcn, bool out_fp32);
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,

@@ -100,7 +100,8 @@ tt::tt_metal::TensorSpec bands_output_spec(
     const ttnn::experimental::prim::automatmul::WeightLayout& w,
     const ttnn::experimental::prim::automatmul::Epilogue& epi,
     uint32_t plan_tile_h,
-    tt::tt_metal::BufferType out_buffer) {
+    tt::tt_metal::BufferType out_buffer,
+    bool rm) {
     namespace hw = ttnn::experimental::prim::automatmul::hw;
     ttnn::Shape shape = a.logical_shape();
     shape[shape.rank() - 1] = hw::is_pair(epi.act) ? w.n_half : w.N;
@@ -110,7 +111,7 @@ tt::tt_metal::TensorSpec bands_output_spec(
         shape,
         TensorLayout(
             data_type_of(epi.odt),
-            PageConfig(Layout::TILE, Tile({th, 32})),
+            rm ? PageConfig(Layout::ROW_MAJOR) : PageConfig(Layout::TILE, Tile({th, 32})),
             MemoryConfig(TensorMemoryLayout::INTERLEAVED, out_buffer)));
 }
 
@@ -184,7 +185,8 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     TT_FATAL(!chunks.empty(), "automatmul 2D: no chunks");
     prim::NativeLaunch L;
@@ -198,6 +200,7 @@ Tensor automatmul_2d(
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
+    L.epi.rm = rm;  // NAT12b
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -205,7 +208,7 @@ Tensor automatmul_2d(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
-                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer),
+                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm),
                                                   a.device());
     for (const auto& ch : chunks) {  // consecutive programs into one output (as the Python op runs them)
         L.config = ch;
@@ -270,7 +273,8 @@ Tensor automatmul_1d(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     uint32_t koff,
-    uint32_t ktf) {
+    uint32_t ktf,
+    bool rm) {
     namespace prim = ttnn::experimental::prim::automatmul;
     prim::NativeLaunch L;
     L.config = config;
@@ -284,6 +288,7 @@ Tensor automatmul_1d(
     L.epi.tra = transpose_a;  // NAT-4
     L.epi.koff = koff;        // NAT5: in0_column_offset
     L.epi.ktf = ktf;
+    L.epi.rm = rm;  // NAT12b
     L.cb_room = cb_room;
     L.kernel_dir = kernel_dir;
     L.arg_tables = arg_tables;
@@ -291,7 +296,7 @@ Tensor automatmul_1d(
     Tensor out = output.has_value()
                      ? *output
                      : ttnn::create_device_tensor(transpose_a ? tra_output_spec(a, *layout, L.epi, out_buffer)
-                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer),
+                                                              : bands_output_spec(a, *layout, L.epi, 32, out_buffer, rm),
                                                   a.device());
     return ttnn::prim::automatmul_native_launch(a, w, out, L, std::nullopt, std::nullopt, bias);
 }

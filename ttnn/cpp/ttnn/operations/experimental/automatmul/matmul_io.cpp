@@ -224,7 +224,8 @@ Tensor io_impl(
     bool arg_tables,
     std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
     bool allow_tiny,
-    std::optional<uint32_t> coff = std::nullopt) {  // NAT5: in0_column_offset (read in place)
+    std::optional<uint32_t> coff = std::nullopt,  // NAT5: in0_column_offset (read in place)
+    bool untilize_out = false) {                  // NAT12b: program_config.untilize_out (a row-major output)
     std::vector<Tensor> temps;    // converted copies, freed after the call
     auto keep = [&](const Tensor& t) {
         if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)
@@ -484,7 +485,7 @@ Tensor io_impl(
                 }
                 io.push_back("in0: 16x32 tiles with a bias added after the call -> 32x32 (to_layout x2)");
                 Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, bias, false, force,
-                                   kernel_dir, arg_tables, io, false, coff);
+                                   kernel_dir, arg_tables, io, false, coff, untilize_out);
                 a32.deallocate(true);
                 return r;
             }
@@ -535,7 +536,20 @@ Tensor io_impl(
         out_inplace = (!bias.has_value() || bias_try) && output->layout() == Layout::TILE && output->dtype() == core_dt &&
                       ot.get_height() == th && ot.get_width() == 32 && mc_native && out_dt == output->dtype();
     }
-    const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace);
+    // NAT12b (DESIGN.md "Row-major output"): program_config.untilize_out, or a ROW_MAJOR output_tensor, written row-major
+    // by the 1D / 2D programs (compute's untilize pass, row-page writers) on interleaved I/O in 32x32 tiles, one weight
+    // matrix, bf16 / fp32 out, every batch's rows whole tiles; elsewhere the tiled result is converted after (to_layout,
+    // recorded; tt-metal's own untilize_out is wrong on BH, SUPPORT_MATRIX tt defects)
+    const bool want_rm = (untilize_out && !output.has_value()) ||
+                         (output.has_value() && output->layout() == Layout::ROW_MAJOR);
+    const bool rm = want_rm && !sharded(want_mc) && !sharded(a.memory_config()) && th == 32 && layout->batch == 1 &&
+                    !pair && !transpose_a && (out_dt == DataType::BFLOAT16 || out_dt == DataType::FLOAT32) &&
+                    core_dt == out_dt && (!bias.has_value() || bias_try) && (!fold || M % 32 == 0) &&
+                    (!output.has_value() || output->dtype() == out_dt);
+    if (rm && output.has_value()) {
+        out_inplace = true;
+    }
+    const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace) || (want_rm && !rm);
     // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested
     // buffer type (DRAM for a DRAM-sharded request)
     const MemoryConfig core_mc = mc_native ? want_mc : interleaved(want_mc.buffer_type());
@@ -560,7 +574,7 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt, tra_native, coff);
+                    bias_try ? bias : std::nullopt, tra_native, coff, rm);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -585,7 +599,7 @@ Tensor io_impl(
             io.push_back("bias: " + std::to_string(th) + "x32 tiles -> 32x32 (to_layout x2, with the input)");
         }
         Tensor r = io_impl(a32, w, layout, activation, out_dt, memory_config, output, b32 ? b32 : bias, false, force,
-                           kernel_dir, arg_tables, io, false, coff);
+                           kernel_dir, arg_tables, io, false, coff, untilize_out);
         a32.deallocate(true);
         if (b32) {
             b32->deallocate(true);
@@ -595,6 +609,7 @@ Tensor io_impl(
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
+    TT_FATAL(!rm || !bias_after, "automatmul: a row-major output's plan did not fuse its bias");
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {
@@ -667,6 +682,13 @@ Tensor io_impl(
         y.deallocate(true);
         io.push_back(std::string("out: ") + dt_name(core_dt) + " -> " + dt_name(out_dt) + " (typecast)");
     }
+    if (want_rm && !rm && !output.has_value()) {  // NAT12b: a row-major result the programs do not write (above)
+        Tensor r = ttnn::to_layout(out, Layout::ROW_MAJOR);
+        out.deallocate(true);
+        out = r;
+        io.push_back("out: untilize_out -> row-major (to_layout; native only for interleaved 32x32-tile I/O, one "
+                     "weight matrix, bf16 / fp32 out)");
+    }
     set_last_io(*layout, io);
     return out;
 }
@@ -687,14 +709,16 @@ Tensor matmul_io(
     const std::string& kernel_dir,
     bool arg_tables,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    bool untilize_out) {
     auto lay = layout;
     if (sub_device_id.has_value()) {  // NAT-4: plan and run on the sub-device's worker rectangle
         const auto cores = a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
         lay = io_detail::sub_view(layout, cores);
     }
     Tensor y = io_detail::io_impl(a, w, lay, activation, dtype, memory_config, output, bias, transpose_a, force,
-                                  kernel_dir, arg_tables, {}, true, in0_column_offset);
+                                  kernel_dir, arg_tables, {}, true, in0_column_offset,
+                                  untilize_out);
     if (lay != layout) {
         share_last(*lay, *layout);
     }

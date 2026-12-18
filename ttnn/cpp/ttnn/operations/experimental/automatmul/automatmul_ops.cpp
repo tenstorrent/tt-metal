@@ -87,9 +87,10 @@ Tensor automatmul_matmul(
     const std::optional<Tensor>& bias,
     bool transpose_a,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    bool untilize_out) {
     return amm::matmul_io(a, w, layout, activation, dtype, memory_config, output_tensor, bias, transpose_a, plan,
-                          kernel_dir, arg_tables, sub_device_id, in0_column_offset);
+                          kernel_dir, arg_tables, sub_device_id, in0_column_offset, untilize_out);
 }
 
 Tensor automatmul_sparse_matmul(

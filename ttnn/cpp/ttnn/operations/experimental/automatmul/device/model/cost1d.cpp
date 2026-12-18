@@ -1330,6 +1330,7 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
                                 c.kt = uint32_t(Kt);
                                 c.trb8 = trb8_q(kw.trb8, uint32_t(ibw), uint32_t(sw), uint32_t(w_tb));
                                 c.tra = kw.tra;
+                                c.rm = kw.rm;  // NAT12b
                                 c.l1b = kw.l1b;
                                 c.l1shr = kw.l1shr;
                                 c.l1shc = kw.l1shc;
@@ -3613,6 +3614,9 @@ std::pair<double, Terms> estimate(int64_t Mt, int64_t Kt, int64_t Nt, const std:
                                   const Cfg& cfg, Io io, int64_t w_tb, const Segs& segs, double f_lo, double act_cyc) {
     auto run = [&](double f) {
         auto [span, tm] = simulate(Mt, Kt, Nt, w_tb, fid, cfg, io, f, dtype, segs, act_cyc);
+        if (cfg.rm) {  // NAT12b: the untilize pass and the row writes after the last block
+            span += cost2d::rm_tail_cycles(uint32_t(Mt), uint32_t(cfg.pcn), cfg.osc() > 1.0) / (f * 1e3);
+        }
         tm.disp = dispatch_terms(cfg, Nt, w_tb, segs, f);
         const double per = cost2d::period(span, tm.cores, f), d = tm.disp ? tm.disp->disp_bin : 0.0;  // FLR
         return std::make_pair(d > per ? d : per, tm);
@@ -4143,6 +4147,7 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
     kw.mmb = w.ttr && w.tr_tiles();  // NWT R2: transposed-tile storage: matmul_block priced
     kw.trb8 = trb8_weight(w);  // BLK (DESIGN.md 2.46)
     kw.tra = epi.tra;        // NAT-4
+    kw.rm = epi.rm;          // NAT12b
     kw.l1b = w.l1_banks;     // NAT-4
     kw.l1shr = w.l1_shr;
     kw.l1shc = w.l1_shc;

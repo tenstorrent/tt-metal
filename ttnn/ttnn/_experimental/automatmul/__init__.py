@@ -896,10 +896,9 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                  f"interleaved TILE input of width >= offset + K ({coff} + {w.K}) and no transpose_a "
                                  "(as ttnn.linear)")
         out_mm = output_tensor
+        # NAT12b: program_config.untilize_out -> a row-major output written by the programs (C++: 1D / 2D; elsewhere
+        # converted after, recorded in last_info io); tt-metal's own untilize_out is wrong on BH
         untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
-        if untilize:  # NAT6 (P3): recorded and logged as every other route
-            py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
-                         "is wrong on BH, PCC 0.07)")
         w._py_last = w0._py_last = {"io": py_io} if py_io else None
         if py_io:
             _log_io(py_io)
@@ -907,17 +906,13 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                     output_tensor=out_mm, plan=None if plan is None else str(plan),
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
                                     transpose_a=bool(transpose_a), sub_device_id=sub_device_id,
-                                    in0_column_offset=coff)
+                                    in0_column_offset=coff, untilize_out=untilize)
     finally:
         if raw:
             w.W = w0.W = None  # the cache does not keep the caller's tensor alive
             _note_raw(t_raw, w)  # (NAT5: the weight that ran: a numerics copy has its own plans and last call)
     if output_tensor is not None:
         return output_tensor
-    if untilize:  # tt-metal's 1D config with a row-major output (NAT6 P3: in last_info()["io"], logged)
-        r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(y)
-        return r
     return y
 
 

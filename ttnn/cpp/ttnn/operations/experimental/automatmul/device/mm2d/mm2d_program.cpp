@@ -894,6 +894,21 @@ Mm2dProgram build_mm2d_program(
     if (posted) {
         perm_def.emplace_back("AMM_OUT_POSTED", "1");
     }
+    // NAT12b: a row-major output: compute's untilize pass into CB 11, the writers' row pages (amm_rm.h)
+    const bool rm = epi.rm;
+    TT_FATAL(!rm || (nobt == 1 && !pair && !rem && !io.out_sharded && io.out_rowb != 0),
+             "automatmul 2D: a row-major output needs one interleaved output block per core, whole subblocks");
+    constexpr uint32_t CB_RM = 11;
+    if (rm) {
+        perm_def.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));
+        perm_def.emplace_back("AMM_RM_M", std::to_string(io.M) + "u");
+        perm_def.emplace_back("AMM_RM_N", std::to_string(io.out_n) + "u");
+        perm_def.emplace_back("AMM_RM_E", epi.odt == Dt::FP32 ? "4u" : "2u");
+        perm_def.emplace_back("AMM_RM_ROWB", std::to_string(io.out_rowb) + "u");
+        perm_def.emplace_back("AMM_RM_DRAM", io.out_l1 ? "0" : "1");
+        perm_def.emplace_back("AMM_RM_ROWS", std::to_string(pcm) + "u");
+        perm_def.emplace_back("AMM_RM_W", std::to_string(pcno_cb) + "u");
+    }
     in1_s_def.insert(in1_s_def.end(), perm_def.begin(), perm_def.end());
     if (nslot1 > 2 && !il) {  // AMM_2D_IN1_EARLY default: block k + 1 issued before block k's barrier when its slot is free
         in1_s_def.emplace_back("AMM_IN1_EARLY", "1");
@@ -901,7 +916,7 @@ Mm2dProgram build_mm2d_program(
     const std::string kdir = io.kernel_dir;
     // (KRN: posted writes need the automatmul copy; tt-metal's stays byte-identical to upstream)
     std::string in1_r_src =
-        kdir + (((w.out_perm && !natw) || posted) ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
+        kdir + (((w.out_perm && !natw) || posted || rm) ? "/mm2d_in1_receiver_writer.cpp" : "/tt_mm2d_in1_receiver_writer.cpp");
     hw::Defines nob_def;
     if (nobt > 1) {  // interleaved writers (amm_ob_wr.h)
         const uint32_t nsub = (pcm / sh) * nsw;
@@ -1138,6 +1153,9 @@ Mm2dProgram build_mm2d_program(
         const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
+        if (rm) {
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b: the untilize pass
+        }
         if (rem) {
             k.defines.emplace_back("AMM_REM_W", std::to_string(rem));
         }
@@ -1158,6 +1176,9 @@ Mm2dProgram build_mm2d_program(
         pd.cbs.push_back(cb(pcm * ibw * in0_tb, all_cores, 10, hw::dt_format(epi.idt), in0_tb));
     }
     pd.cbs.push_back(cb(pcm * pcn * int_tb, all_cores, 5, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
+    if (rm) {  // NAT12b: two tile rows of the row-major block (the untilize pass fills one while the writer drains one)
+        pd.cbs.push_back(cb(2 * pcno_cb * out_tb, all_cores, CB_RM, out_fmt, out_tb));
+    }
     if (bias) {
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
         pd.cbs.push_back(cb(pcn * btb, all_cores, CB_BIAS, hw::dt_format(epi.bdt), btb));

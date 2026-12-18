@@ -75,7 +75,8 @@ tt::tt_metal::TensorSpec bands_output_spec(
     const ttnn::experimental::prim::automatmul::WeightLayout& w,
     const ttnn::experimental::prim::automatmul::Epilogue& epi,
     uint32_t plan_tile_h,
-    tt::tt_metal::BufferType out_buffer);
+    tt::tt_metal::BufferType out_buffer,
+    bool rm = false);
 
 Tensor automatmul_bands(
     const Tensor& a,
@@ -109,7 +110,8 @@ Tensor automatmul_2d(
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
     bool transpose_a = false,   // NAT-4: a is [..., K, M] (the output [..., M, N])
     uint32_t koff = 0,          // NAT5: in0_column_offset in tiles, of an activation ktf tiles wide (0: none)
-    uint32_t ktf = 0);
+    uint32_t ktf = 0,
+    bool rm = false);           // NAT12b: a row-major output (untilize pass + row-page writers)
 
 // A ROWS call built by the C++ factory.
 Tensor automatmul_rows(
@@ -160,7 +162,8 @@ Tensor automatmul_1d(
     const std::optional<Tensor>& bias = std::nullopt,  // NAT: a fused bias (io 3)
     bool transpose_a = false,   // NAT-4: a is [..., K, M] (the output [..., M, N])
     uint32_t koff = 0,          // NAT5: in0_column_offset in tiles, of an activation ktf tiles wide (0: none)
-    uint32_t ktf = 0);
+    uint32_t ktf = 0,
+    bool rm = false);           // NAT12b: a row-major output (untilize pass + row-page writers)
 
 // The fused decode MLP (gate / up with SwiGLU, then down; _mlp._run_fused) built by the C++ factory: one program, the
 // hidden activation in L1 for the call only.

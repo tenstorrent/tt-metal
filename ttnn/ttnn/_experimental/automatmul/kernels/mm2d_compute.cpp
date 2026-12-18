@@ -68,6 +68,14 @@
 // activation; then the matmul's own init again for the next subblock (the SFPU init reprograms ADDR_MOD_6 for some ops,
 // which the row MOP uses). Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU (amm_epi.h #error).
 #include "amm_epi.h"
+// AMM_OUT_RM (NAT12b, = the row-major CB's index; amm_rm.h): after the K loop the block in cb_out is untilized into the
+// row-major CB tile row by tile row (the writers write row pages); one output block per core
+#ifdef AMM_OUT_RM
+#include "amm_rm.h"
+#if defined(AMM_SWIGLU) || defined(AMM_NOB) || defined(AMM_SPARSE) || defined(XRS_NPH) || defined(AMM_RESID)
+#error "AMM_OUT_RM: one output block per core, no SwiGLU fold"
+#endif
+#endif
 // AMM_IN0_TR (NAT-4, transpose_a): the activation tensor is [K, M]; the in0 reader swaps its tile strides and each K
 // block's in0 tiles (cb_in0, as read) are transposed into cb_in0_transposed before the block's matmul (tt-metal's
 // transpose_tile_block, 4 tiles per Dst acquire), which then reads them as in0
@@ -483,5 +491,10 @@ void kernel_main() {
 #endif
 #ifdef AMM_PACK_RELU
     pack_relu_config(ReluConfig::none());
+#endif
+#ifdef AMM_OUT_RM
+    static_assert(AMM_REM_W == 0, "AMM_OUT_RM: whole subblocks");
+    amm_rm::untilize_block<out_subblock_w, out_subblock_h, in1_num_subblocks * out_subblock_w>(out_cb, AMM_OUT_RM,
+                                                                                            in0_num_subblocks);
 #endif
 }

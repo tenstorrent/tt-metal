@@ -448,10 +448,27 @@ Mode1DProgram build_1d_program(
         }
         if (out_posted()) {  // KRN (DESIGN.md 2.41): posted output pages, the writer's own fence (amm_ow_fence.h)
             ow_def.emplace_back("AMM_OUT_POSTED", "1");
-            if (cfg.fence_early) {  // KRN7: the planner's per-program pick (DESIGN.md 2.41)
+            if (cfg.fence_early && !epi.rm) {  // KRN7: the planner's per-program pick (DESIGN.md 2.41; NAT12b: not rm)
                 ow_def.emplace_back("AMM_FENCE_EARLY", "1");
             }
         }
+    }
+
+    // NAT12b: a row-major output: compute's untilize pass into CB 11, the writer's row pages (amm_rm.h): the in0 RISC's
+    // NoC1 writer (DRAM) or the in1 RISC's (L1)
+    constexpr uint32_t CB_RM = 11;
+    if (epi.rm) {
+        TT_FATAL(io.out_rowb != 0 && !io.out_sharded && !hw::is_pair(epi.act),
+                 "automatmul 1D: a row-major output needs an interleaved output, no SwiGLU");
+        const hw::Defines rm_def{{"AMM_OUT_RM", std::to_string(CB_RM)},
+                                 {"AMM_RM_M", std::to_string(io.M) + "u"},
+                                 {"AMM_RM_N", std::to_string(io.out_n) + "u"},
+                                 {"AMM_RM_E", epi.odt == Dt::FP32 ? "4u" : "2u"},
+                                 {"AMM_RM_ROWB", std::to_string(io.out_rowb) + "u"},
+                                 {"AMM_RM_DRAM", io.out_l1 ? "0" : "1"},
+                                 {"AMM_RM_ROWS", std::to_string(Mt) + "u"},
+                                 {"AMM_RM_W", std::to_string(pcno) + "u"}};
+        (wr_r1 ? ow_def : in1_def).insert((wr_r1 ? ow_def : in1_def).end(), rm_def.begin(), rm_def.end());
     }
 
     // ILNOC1 (DESIGN.md 2.33 round 12; default on since INT4, device A/Bs 272080 QB2 / 272081 Galaxy; debug hook
@@ -701,6 +718,9 @@ Mode1DProgram build_1d_program(
         }
         const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
+        if (epi.rm) {
+            k.defines.emplace_back("AMM_OUT_RM", std::to_string(CB_RM));  // NAT12b: the untilize pass
+        }
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
         k.config = cc;
@@ -711,6 +731,9 @@ Mode1DProgram build_1d_program(
     pd.cbs.push_back(cb(Mt * ibw * nslot0 * in0_tb, box, 0, hw::dt_format(epi.idt), in0_tb));
     pd.cbs.push_back(cb(pcn * ibw * nslot1 * w.tb, box, 1, weight_format(w.wdtype), w.tb));
     pd.cbs.push_back(cb(Mt * pcno * otb, box, 4, out_fmt, otb));
+    if (epi.rm) {  // NAT12b: two tile rows of the row-major block
+        pd.cbs.push_back(cb(2 * pcno * otb, box, CB_RM, out_fmt, otb));
+    }
     // ISR-7: the partials in the Dst's format; INT: a fused bias's scratch (NAT) too (a bf16 Dst packs bf16 tiles)
     const bool d32 = hw::dst_fp32(w.dst_fp32, epi.fp32_out());
     const uint32_t ptb = hw::part_tile_bytes(32, d32);

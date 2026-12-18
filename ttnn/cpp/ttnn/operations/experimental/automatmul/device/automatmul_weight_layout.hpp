@@ -192,6 +192,8 @@ struct CallIo {
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live
     bool fabric = false;  // FAB (DESIGN.md 2.41 item 4): the fabric bit (NativeLaunch::fabric)
+    // NAT12b: a row-major output's logical columns and its row pages' aligned bytes (0: a tiled output)
+    uint32_t out_n = 0, out_rowb = 0;
 };
 
 }  // namespace ttnn::experimental::prim::automatmul

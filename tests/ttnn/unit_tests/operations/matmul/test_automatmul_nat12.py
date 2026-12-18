@@ -293,3 +293,80 @@ def test_unary_cycles(device):
         assert 0 < tile < 20000, (name, tile)
         n_ok += 1
     assert n_ok >= len(TRAIL)
+
+
+# ---- NAT12b: a row-major output (program_config.untilize_out, a ROW_MAJOR output_tensor) written by the programs
+def _pc1d_untilize(device, M, N, K):
+    g = device.compute_with_storage_grid_size()
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(g.x, g.y), in0_block_w=2, out_subblock_h=1, out_subblock_w=1, out_block_h=1,
+        out_block_w=1, per_core_M=-(-M // 32), per_core_N=max(1, -(-N // 32) // (g.x * g.y)), fuse_batch=True,
+        mcast_in0=True, untilize_out=True)
+
+
+RM_CASES = {  # (M, K, N, plan, weight in place (raw ttnn tensor: permuted output columns on strips))
+    "2d": (256, 2048, 2048, "2D", False),
+    "2d_ragged": (200, 1024, 1000, "2D", False),
+    "1d": (128, 2048, 4096, "1D", False),
+    "1d_ragged": (100, 1024, 1000, "1D", False),
+    "default_m32": (32, 2048, 2048, None, False),
+    "default_m1024": (1024, 2048, 2048, None, False),
+    "2d_raw": (256, 2048, 4160, "2D", True),
+}
+
+
+@pytest.mark.parametrize("out", ["dram", "l1"])
+@pytest.mark.parametrize("odt", ["bf16", "fp32"])
+@pytest.mark.parametrize("case", list(RM_CASES))
+def test_rm_untilize_out(device, case, odt, out):
+    M, K, N, plan, raw = RM_CASES[case]
+    torch.manual_seed(4)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = (ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device) if raw else
+         amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2"))
+    mc = ttnn.DRAM_MEMORY_CONFIG if out == "dram" else ttnn.L1_MEMORY_CONFIG
+    y = amm.linear(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc, plan=plan)
+    assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+    info = amm.last_info(w) or {}
+    assert not any("to_layout" in s for s in (info.get("io") or [])), info.get("io")  # written row-major
+    ref = a_t.float() @ ttnn.to_torch(w if raw else ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b,
+                                                                     layout=ttnn.TILE_LAYOUT)).float()
+    p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
+    assert p >= 0.999, (case, odt, out, p, info.get("mode"))
+
+
+@pytest.mark.parametrize("case", ["2d", "1d_ragged", "default_m32"])
+def test_rm_output_tensor(device, case):
+    """a ROW_MAJOR output_tensor written in place (+ bias + an activation)"""
+    M, K, N, plan, _ = RM_CASES[case]
+    torch.manual_seed(5)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    b_t = torch.randn(1, 1, 1, N) * 0.2
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat16, math_fidelity="HiFi4")
+    out = ttnn.from_torch(torch.zeros(1, 1, M, N), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    y = amm.linear(a, w, bias=b, activation="exp", optional_output_tensor=out, plan=plan)
+    info = amm.last_info(w) or {}
+    assert not any("copy" in s or "to_layout" in s for s in (info.get("io") or [])), info.get("io")
+    p = pcc(ttnn.to_torch(out).float(), torch.exp(a_t.float() @ w_t.float() + b_t.float()))
+    assert p >= 0.999, (case, p)
+
+
+def test_rm_tt_untilize_defect(device):
+    """tt-metal's own untilize_out (its 1D config) on BH, for SUPPORT_MATRIX's tt defects table (printed, not gated)"""
+    M, K, N = 32, 1024, 2048
+    torch.manual_seed(6)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    a_t = torch.randn(1, 1, M, K) * 0.5
+    a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    try:
+        y = ttnn.linear(a, w, program_config=_pc1d_untilize(device, M, N, K))
+        print(f"TT_UNTILIZE_PCC {pcc(ttnn.to_torch(y).float().reshape(1, 1, M, N), a_t.float() @ w_t.float()):.5f} "
+              f"layout {y.layout}")
+    except Exception as e:  # noqa: BLE001
+        print(f"TT_UNTILIZE_REFUSED {str(e).splitlines()[0][:160]}")
