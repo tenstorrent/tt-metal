@@ -224,10 +224,6 @@
       # tt_run.py does NOT propagate the test binary's exit code (an mpirun SIGABRT
       # from a TT_THROW returns 0), so assert test_tt_fabric's own success marker
       # rather than trusting the shell exit status.
-      # The meshes have different fabric configs, so their routers take different
-      # times to come up, and a mesh can wait on peers in a slower mesh for longer
-      # than the default router sync timeout. tt-run passes TT_* variables to every rank.
-      export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=30000
       ttrun_fabric "${mgd}" "${bin}" --test_config "${cfg}" --filter 'name.HeterogeneousFabric*' 2>&1 | tee "${log}"
       if grep -qiE "Boundary exceeded|exited on signal|caught signal|signal 6|Aborted|terminate called|what\(\):|\bFATAL\b" "${log}"; then
         echo "::error::per-mesh heterogeneous run crashed/aborted"; return 1
@@ -258,11 +254,11 @@
     }
 
     run_section --timeout 20 "Per-mesh heterogeneous-config sanity" heterogeneous_sanity
-    run_section --timeout 15 "MPI teardown tests" mpi_teardown
+    run_section --timeout 12 "MPI teardown tests" mpi_teardown
     finish_sections
   skus:
     bh_sc4:
-      timeout: 35  # 2 sections: 20 + 15 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
+      timeout: 32  # 2 sections: 20 + 12 (teardown: 6 cross-host cases, ~2 min of work plus SC4 setup/network overhead)
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar (heterogeneous); teardown: U08RRAU5E15 Ridvan Song
   team: scaleout
   budget_type: e2e

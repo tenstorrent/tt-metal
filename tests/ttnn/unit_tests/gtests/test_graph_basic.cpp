@@ -1127,28 +1127,23 @@ TEST_F(TestScopedGraphCapture, ProgramFactoryTypeOnDeviceOp) {
 }
 
 TEST_F(TestScopedGraphCapture, ProgramFactoryIndexDiffersAcrossPadVariants) {
-    const auto tile_spec = tt::tt_metal::TensorSpec(
-        ttnn::Shape(ttnn::Array4D{1, 1, 32, 32}),
-        tt::tt_metal::TensorLayout(
-            tt::tt_metal::DataType::BFLOAT16,
-            tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
-            ttnn::L1_MEMORY_CONFIG));
+    // Both pads must reach the same device operation: a tiled pad goes through pad_codegen, whose factory indices
+    // are unrelated to PadDeviceOperation's.
     const auto rm_spec = tt::tt_metal::TensorSpec(
         ttnn::Shape(ttnn::Array4D{1, 1, 32, 32}),
         tt::tt_metal::TensorLayout(
             tt::tt_metal::DataType::BFLOAT16,
             tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
             ttnn::L1_MEMORY_CONFIG));
-    const auto tile_input = ttnn::create_device_tensor(tile_spec, device_);
     const auto rm_input = ttnn::create_device_tensor(rm_spec, device_);
 
     nlohmann::json trace;
     {
         auto capture = ttnn::graph::ScopedGraphCapture(IGraphProcessor::RunMode::NO_DISPATCH);
-        [[maybe_unused]] const auto tiled =
-            ttnn::pad(tile_input, ttnn::Array4D{1, 1, 64, 64}, ttnn::Array4D{0, 0, 0, 0}, 0.0f, true);
-        [[maybe_unused]] const auto row_major =
+        [[maybe_unused]] const auto multi_core =
             ttnn::pad(rm_input, ttnn::Array4D{1, 1, 32, 40}, ttnn::Array4D{0, 0, 0, 0}, 0.0f, true);
+        [[maybe_unused]] const auto single_core =
+            ttnn::pad(rm_input, ttnn::Array4D{1, 1, 32, 40}, ttnn::Array4D{0, 0, 0, 0}, 0.0f, false);
         trace = capture.end_graph_capture();
     }
 

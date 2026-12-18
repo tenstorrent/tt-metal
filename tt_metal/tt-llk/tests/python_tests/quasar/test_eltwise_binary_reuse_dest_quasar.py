@@ -392,15 +392,18 @@ def test_eltwise_binary_reuse_dest_float32_quasar(
     input_dimensions,
     output_dimensions,
 ):
-    test_eltwise_binary_reuse_dest_quasar(
-        formats,
-        mathop,
-        reuse_dest_type,
-        math_fidelity,
-        dest_sync,
-        tile_dimensions,
-        input_dimensions,
-        output_dimensions,
-        [PerfRunType.L1_TO_L1],
-        2,
-    )
+    # The ids carry no loop_factor, so one id runs the one-pass form and the two-pass form that
+    # runs both SyncHalf sections.
+    for loop_factor in (1, 2):
+        test_eltwise_binary_reuse_dest_quasar(
+            formats,
+            mathop,
+            reuse_dest_type,
+            math_fidelity,
+            dest_sync,
+            tile_dimensions,
+            input_dimensions,
+            output_dimensions,
+            [PerfRunType.L1_TO_L1],
+            loop_factor,
+        )
