@@ -94,7 +94,11 @@ struct QueryTask {
 // updates one physical slot. Undo the rotation at final reduction.
 inline unsigned stripe_shift(
     [[maybe_unused]] const Parameters& p, [[maybe_unused]] const QueryTask& t, [[maybe_unused]] unsigned i) {
-#ifdef INK_RESIDENT_ATTN
+#ifdef INK_CROSS_PAGES
+    // Crossing tiles include a leading all-masked page on their older
+    // rows. Reserve its stripe and exclude it from the final reduction.
+    return t.last - (p.start + t.offset + i) / 128;
+#elif defined(INK_RESIDENT_ATTN)
     if (p.full && t.last >= 33) {
         return t.last - (p.start + t.offset + i) / 128;
     }

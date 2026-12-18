@@ -113,26 +113,45 @@ namespace ink::attn::wide {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 __attribute__((noinline)) inline void bias_tiles(
     const Parameters& p, const QueryTask& t, Ordered& state, const float* projected) {
-    float* scratch = state.y[22];
-    auto row = scratch + 128;
-    for (unsigned j = 0; j < 128; j += lanes) {
+#ifdef INK_CROSS_PAGES
+    // Straddled tiles need ten pages at most, including the leading page
+    // on which all keys are in the future for the first one to 31 rows.
+    constexpr unsigned guard = 160;
+    constexpr unsigned first_slot = 22;
+#else
+    constexpr unsigned guard = 128;
+    constexpr unsigned first_slot = 23;
+#endif
+    float* scratch = state.y[first_slot - 1];
+    auto row = scratch + guard;
+    for (unsigned j = 0; j < guard; j += lanes) {
         save(scratch + j, splat(p.full ? 0.f : -1.e30f));
         save(row + 1024 + j, splat(-1.e30f));
     }
     unsigned stop = t.last - t.first;
+#ifdef INK_CROSS_PAGES
+    unsigned pos = p.start + t.offset;
+    unsigned last_bias = 8 + (t.last != pos / 128);
+    if (stop > last_bias) {
+        stop = last_bias;
+    }
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned delta = 1023 + 128 * t.last - (pos + i);
+#else
     if (stop > 8) {
         stop = 8;
     }
     unsigned offset0 = (p.start + t.offset) % 128;
     for (unsigned i = 0; i < 32; ++i) {
         unsigned delta = 1023 - (offset0 + i);
+#endif
         unsigned first = delta < stop * 128 ? 0 : (delta - stop * 128) & ~15u;
         for (unsigned j = first; j < 1024; j += lanes) {
             save(row + j, read(projected + offset(i, j)));
         }
         for (unsigned s = 0; s <= stop; ++s) {
             auto source = row + delta - 128 * s;
-            auto target = state.y[23 + s] + tile_offset(i, 0);
+            auto target = state.y[first_slot + s] + tile_offset(i, 0);
 #pragma GCC unroll 8
             for (unsigned j = 0; j < 8; ++j) {
                 save(target + face(j), read(source + j * lanes));

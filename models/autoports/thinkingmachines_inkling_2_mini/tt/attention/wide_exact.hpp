@@ -357,7 +357,21 @@ inline void combine_ordered(
         unsigned splits = active_splits(p.start + t.offset + i, p.full);
 #endif
         unsigned shift = stripe_shift(p, t, i);
-#ifdef INK_RESIDENT_ATTN
+#ifdef INK_CROSS_PAGES
+        if (shift) {
+            // Older rows start at stripe one. Read only their live stripes.
+            auto peak = state.peak[i][0];
+            auto mass = state.mass[i][0];
+            for (unsigned s = 0; s + 1 < 32 && s < splits; ++s) {
+                state.peak[i][s] = state.peak[i][s + 1];
+                state.mass[i][s] = state.mass[i][s + 1];
+            }
+            if (splits == 32) {
+                state.peak[i][31] = peak;
+                state.mass[i][31] = mass;
+            }
+        }
+#elif defined(INK_RESIDENT_ATTN)
         if (shift) {
             // Every stripe has a valid value because t.last >= 33.
             auto peak = state.peak[i][0];

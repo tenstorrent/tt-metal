@@ -156,6 +156,8 @@ def launch(
             flags.extend((("INK_TILE_FLOAT", "1"), ("INK_TWIN_PV", "1")))
         if "bias" in float_options:
             flags.append(("INK_BIAS_TILES", "1"))
+        if "cross" in float_options:
+            flags.append(("INK_CROSS_PAGES", "1"))
         if "fold" in float_options:
             flags.append(("INK_WIDE_FOUR", "1"))
         if "cache" in float_options:

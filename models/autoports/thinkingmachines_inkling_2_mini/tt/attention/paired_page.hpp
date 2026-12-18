@@ -7,7 +7,8 @@
 namespace ink::attn::wide {
 // A whole 32-row query block is aligned within a page. All rows
 // agree on the destination stripe and whether it needs rescaling.
-inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned address) {
+inline void paired_probabilities(
+    unsigned step, [[maybe_unused]] unsigned address, [[maybe_unused]] unsigned crossing = 0) {
     const unsigned stripe = step % 32;
     const bool fresh = step < 32;
     DataflowBuffer scales(max_a), pr(masks), totals(acc_b);
@@ -26,6 +27,14 @@ inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned addres
             auto prev = state.peak[i][stripe];
             state.prev[i] = prev;
             state.old_mass[i] = state.mass[i][stripe];
+#ifdef INK_CROSS_PAGES
+            // For the older rows the 33rd physical page is only their
+            // 32nd live one. Discard both statistics of the dummy page.
+            if (step == 32 && i < crossing) {
+                state.prev[i] = prev = __builtin_bit_cast(unsigned, -1.e30f);
+                state.old_mass[i] = 0;
+            }
+#endif
             column[tile_offset(i, 0)] = prev;
             column[tile_offset(i, 1)] = prev;
         }
@@ -36,9 +45,16 @@ inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned addres
         scales.pop_front(1);
     }
 #ifdef INK_BIAS_TILES
-    else if (step < 9) {
+#ifdef INK_CROSS_PAGES
+    constexpr unsigned first_slot = 22;
+    const bool learned = step < 9 || (step == 9 && crossing);
+#else
+    constexpr unsigned first_slot = 23;
+    const bool learned = step < 9;
+#endif
+    if (learned) {
         for (unsigned j = 0; j < 4; ++j) {
-            sdpa_load_fp32(24, (23 + step) * 4 + j, j + 4);
+            sdpa_load_fp32(24, (first_slot + step) * 4 + j, j + 4);
         }
     }
 #endif
@@ -47,7 +63,7 @@ inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned addres
         mul_unary_tile(j, __builtin_bit_cast(uint32_t, 0.08838834764831845f / (1u << 18)));
     }
 #ifdef INK_BIAS_TILES
-    if (step < 9) {
+    if (learned) {
         add_binary_tile_init();
         for (unsigned j = 0; j < 4; ++j) {
             add_binary_tile(j, j + 4, j);
@@ -112,6 +128,13 @@ inline void paired_probabilities(unsigned step, [[maybe_unused]] unsigned addres
     }
     if (!fresh) {
         rescale_dense(state, stripe);
+#ifdef INK_CROSS_PAGES
+        if (step == 32) {
+            for (unsigned i = 0; i < crossing; ++i) {
+                state.scale[i] = 0;
+            }
+        }
+#endif
     }
 #endif
     pr.push_back(vector_tiles);

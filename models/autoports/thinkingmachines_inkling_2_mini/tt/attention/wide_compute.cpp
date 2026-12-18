@@ -171,7 +171,14 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
 #endif
 #ifdef INK_TILE_FLOAT
+#ifdef INK_CROSS_PAGES
+    constexpr bool same_page = true;
+    unsigned start = p.start + t.offset;
+    unsigned crossing = start < t.last * 128 ? t.last * 128 - start : 0;
+#else
     const bool same_page = t.rows == 32 && (p.start + t.offset) % 128 <= 96;
+    constexpr unsigned crossing = 0;
+#endif
 #ifdef INK_BIAS_TILES
     constexpr bool initial_pages = true;
     if (same_page) {
@@ -188,7 +195,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #ifdef INK_TILE_FLOAT
         if (same_page && (initial_pages || step >= 9)) {
             q.wait_front(vector_tiles);
-            paired_probabilities(step, storage.get_write_ptr() << 4);
+            paired_probabilities(step, storage.get_write_ptr() << 4, crossing);
             meter.lap(6);
             paired_values(step, storage.get_write_ptr() << 4);
             meter.lap(7);

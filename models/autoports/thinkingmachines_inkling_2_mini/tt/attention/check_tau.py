@@ -94,10 +94,15 @@ def isolate(mesh, checkpoint, gold, failures):
             print("failed isolate", pages, mode, str(exc), flush=True)
 
 
-def resumed(mesh, checkpoint, gold, visit, options):
+def resumed(mesh, checkpoint, gold, visit, options, corners=False):
     # Padded tails, straddled stripes, and a second wave of queries
     # exercise both the aligned and fallback implementations.
-    for start, valid in ((32765, 2039), (32768, 2048)):
+    cases = ((32765, 2039), (32768, 2048))
+    if corners:
+        # Include one invalid leading query page for 1..31 older rows,
+        # the local window edge and the first wrap of the global stripes.
+        cases = cases + ((0, 1), (97, 32), (127, 2), (1151, 31), (3967, 32), (4095, 32), (4193, 32))
+    for start, valid in cases:
         args = mesh, checkpoint, gold, visit, start, valid
         base = check(*args, **CONTROL, precise_tau=True)
         result = check(*args, **CONTROL, precise_tau=True, float_options=options)
@@ -111,7 +116,10 @@ def main():
     parser.add_argument("--tiles", nargs="+", choices=("cast", "double", "mop", "rel", "ahead"))
     parser.add_argument("--resumed", action="store_true")
     parser.add_argument("--isolate", action="store_true")
+    parser.add_argument("--corners", action="store_true")
     args = parser.parse_args()
+    if args.corners and not args.resumed:
+        parser.error("--corners requires --resumed")
     if args.resumed and not args.float_options:
         parser.error("--resumed requires --float-options")
     torch.set_num_threads(1)
@@ -141,7 +149,7 @@ def main():
                     compare_speed(mesh, checkpoint, data, visit, 32768, failures, None, args.tiles)
                 if args.resumed:
                     try:
-                        resumed(mesh, checkpoint, data, visit, args.float_options)
+                        resumed(mesh, checkpoint, data, visit, args.float_options, args.corners)
                     except AssertionError as exc:
                         print("failed resumed", visit, str(exc), flush=True)
                         failures.append(("resumed", visit, str(exc)))
