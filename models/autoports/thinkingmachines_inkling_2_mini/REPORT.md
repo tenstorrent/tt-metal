@@ -1,4 +1,4 @@
-Current item: capture FP32 controller and attention data on the same continuation after 32K | started 2026-12-18 18:30:10 UTC | next: measure layer drift on the hybrid adapter | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
+Current item: match each 32K continuation row against instrumented narrow replay | started 2026-12-18 18:31:33 UTC | next: compare router selection and visible keys and values with FP32 | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -950,3 +950,5 @@ The two scaled FP16 32K tests ran the same 436 scored positions, 461 decode step
 QOG loses 3.19 points against its 553-position short result and is rejected. QOGXA loses only 0.25 points but its short-context precision is poorer than with the improved history. In addition to the complete short comparison, align the 436 scored continuation positions exactly by verifying the next-token IDs and masks. On these rows QOG scored 0.00389 / 0.01694 / 98.85% short, QOGXA 0.00500 / 0.01937 / 96.79%. Even for QOGXA the long mean KL is 2.9 times higher than on the same tail at short context.
 
 Estimate 0.06 h implementation plus 0.34 h CPU. Collect the continuation's FP32 per-visit tensors and all visible keys and values, keeping the original 8-thread reduction order and verifying exact final states and logits against the saved teacher. Compare growth in attention and router errors by visit. This preserves all short scores and held-out tool masks.
+
+The corresponding device capture is estimated at 0.06 h plus 0.03 device h. Record visible KV in physical visit order and instrument the 16-row plan after the teacher, cold and split replays. Require bitwise equality between every live diagnostic logit and single-row decode. At 32K the first query sees about 1.16 GiB of FP16 history across TP4. Dump it separately from all timed paths.

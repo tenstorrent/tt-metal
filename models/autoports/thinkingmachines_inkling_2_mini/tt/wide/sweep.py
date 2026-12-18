@@ -24,7 +24,7 @@ from .sequence import Sequence
 CHUNK = 2048
 
 
-def check(mesh, args):
+def check(mesh, args, record=None):
     root = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts" / args.corpus
 
     def read(k):
@@ -53,7 +53,7 @@ def check(mesh, args):
         return t
 
     kw = dict(variant=args.variant, hybrid=True)
-    narrow = Plan(net, cache, 16, args.context, chunk=True, **kw)
+    narrow = Plan(net, cache, 16, args.context, chunk=True, profile=record is not None, **kw)
     one = Plan(net, cache, 1, args.context, **kw)
     sequence = Sequence(net, cache, args.context, widths=(128, 256, 512, 2048), **kw)
     out = net.tail.allocate(1, LOCAL)
@@ -69,12 +69,12 @@ def check(mesh, args):
     try:
         for p in (one, narrow):
             p.update(ids[:1], torch.tensor([0]), table(0, 1)[None])
-            p.eager(project=p is one)
+            p.eager(project=p is one or record is not None)
         sequence.warm(count)
         net.tail.project(narrow.final, 1, out=out, last_indices=[0])
         ttnn.synchronize_device(mesh)
         one.capture()
-        narrow.capture(project=False)
+        narrow.capture(project=record is not None)
         sequence.capture()
         print("captured", flush=True)
 
@@ -119,13 +119,15 @@ def check(mesh, args):
         resumed, _ = prompt(length + 17, len(ids))
         torch.testing.assert_close(resumed, cold, atol=0, rtol=0)
         print("teacher-forced and resumed suffix exact", flush=True)
+        if record is not None:
+            record(narrow, store, table, ids, length, got, args)
     finally:
         sequence.close()
         narrow.close()
         one.close()
 
 
-if __name__ == "__main__":
+def main(record=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--corpus", choices=("long", "long131k"), default="long")
@@ -138,7 +140,11 @@ if __name__ == "__main__":
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
     )
     try:
-        check(mesh, args)
+        check(mesh, args, record)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+if __name__ == "__main__":
+    main()
