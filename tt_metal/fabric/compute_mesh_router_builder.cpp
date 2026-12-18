@@ -586,7 +586,8 @@ std::unique_ptr<ComputeMeshRouterBuilder> ComputeMeshRouterBuilder::build(
         actual_receiver_channels_per_vc,
         channel_trimming_overrides_for_router,
         local_vc0_fast_path_info,
-        graph_inputs ? &*graph_inputs : nullptr));
+        graph_inputs ? &*graph_inputs : nullptr,
+        vc_shape.host_rdma_channel));
 
     if (cluster.arch() == tt::ARCH::BLACKHOLE && fabric_context.get_rtoptions().get_enable_2_erisc_mode()) {
         // Enable updates at a fixed interval for link stability and link status updates

@@ -37,7 +37,7 @@ Category 6: ops with multiple or special parameters
 | 6  | ttnn.unary_chain      | ops_chain (list of UnaryWithParam)                  |
 | 7  | ttnn.clamp            | min, max (scalar or Tensor)                         |
 | 8  | ttnn.clip             | min, max (scalar or Tensor)                         |
-| 9  | ttnn.selu             | scale (1.0507), alpha (1.67326)                     |
+| 9  | ttnn.selu             | scale (1.050700987), alpha (1.673263242)            |
 | 10 | ttnn.hardtanh         | min_val (-1.0), max_val (1.0)                       |
 | 11 | ttnn.threshold        | threshold, value                                    |
 | 12 | ttnn.tril             | diagonal (0)                                        |
@@ -422,6 +422,26 @@ def test_selu(device, scale, alpha, ulp_threshold):
     result = ttnn.to_torch(ttnn.selu(tt_in, scale=scale, alpha=alpha))
 
     assert_ftz_then_ulp(golden, result, ulp_threshold, allow_nonfinite=True)
+
+
+def test_selu_default_scale_alpha(device):
+    """selu(x) with scale and alpha omitted matches torch's selu, which uses the exact SELU constants.
+
+    | Input range     | Check     | Reason                                       |
+    |-----------------|-----------|----------------------------------------------|
+    | reference < SNB | exactly 0 | FTZ                                          |
+    | elsewhere       | ULP ≤ 3   | scale and alpha each add a rounding; default |
+    |                 |           | constants rounded to 5-6 digits put results  |
+    |                 |           | up to ~50 ULP off                            |
+    """
+    input_tensor = generate_float32_bits()
+
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+    golden = torch.nn.functional.selu(input_tensor.double()).float()
+
+    result = ttnn.to_torch(ttnn.selu(tt_in))
+
+    assert_ftz_then_ulp(golden, result, 3, allow_nonfinite=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
