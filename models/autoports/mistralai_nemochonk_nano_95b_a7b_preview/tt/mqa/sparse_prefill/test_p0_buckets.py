@@ -8,6 +8,9 @@ the same buckets (chunk rows, key bucket, shift family) runs with the flag on; t
       bounds); y (per-chip partials summed) vs the fp32 reference (golden): PCC no lower than the flag-off call's
       - 1e-4, |gain - 1| <= max(1e-3, the flag-off call's); the PCC between the two calls is printed;
   timing: the flag-on call (warm) vs the flag-off call run twice (first = compile, second = warm), per layer.
+Mode "pad:N:T0a,T0b,..." (in the default run: pad:1100:1120,1280,2048): fresh prefill of N rows padded to each T0,
+default and stable path, with auto and forced-equal (32, 32) SDPA chunks, each vs fp32; padded must be no worse vs
+fp32 than the first (least padded) T0.
 Run: python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_p0_buckets
      [cases...]  (LANE=card snapjob; default cases are the lead's served-turn list plus unaligned ones)
 """
@@ -87,7 +90,10 @@ def warm_start(p0, n, nd):
 def main():
     cases = sys.argv[1:] or ["1024+128", "2048+128", "3072+300", "5120+640", "6144+2000", "9000+700", "3037+263",
                              "32768+1000", "49152+2000"]
-    cases = [tuple(int(x) for x in c.split("+")) for c in cases]
+    pads = [(int(c.split(":")[1]), [int(x) for x in c.split(":")[2].split(",")]) for c in cases if c.startswith("pad:")]
+    cases = [tuple(int(x) for x in c.split("+")) for c in cases if not c.startswith("pad:")]
+    if not sys.argv[1:]:
+        pads = [(1100, [1120, 1280, 2048])]
     blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
     W = G.load_weights(blk)
     mesh = CM.open_mesh()
@@ -96,7 +102,7 @@ def main():
     fails = []
     try:
         w = P.prepare_mqa_weights(mesh, blk)
-        total = max(p + n for p, n in cases)
+        total = max([p + n for p, n in cases] + [n for n, _ in pads])
         B = C.block_size_for(nd)
         nb = (total + B - 1) // B + 8
         caches = C.allocate(mesh, nb)
@@ -105,9 +111,9 @@ def main():
         with torch.no_grad():
             Pr = G.projections(W, h_all.float())  # fp32 reference inputs of every position
 
-        def run(p0, n, flag):
+        def run(p0, n, flag, T0=None):
             os.environ[FLAG] = flag
-            T0 = t0_bucket(n)
+            T0 = T0 or t0_bucket(n)
             hp = torch.zeros(T0, 3072, dtype=torch.bfloat16)
             hp[:n] = h_all[p0:p0 + n]
             hd = ttnn.from_torch(hp.reshape(1, 1, T0, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
@@ -129,6 +135,40 @@ def main():
             kv = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, n_rows))[0]).float()
             ki = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, caches, ptt, n32))[0]).float()[0, 0, :n_rows]
             return kv, ki
+
+        def rowrel(y, yr):
+            return float(((y - yr).norm(dim=-1) / yr.norm(dim=-1).clamp(min=1e-12)).max())
+
+        # lead's padding question (pad_diff: b3.mqa rel 1e-2 between Tp 1120 and 2048): fresh prefill of n rows padded
+        # to each T0, default and stable path, each vs fp32; plus SDPA chunks forced equal (reduction-order A/B)
+        for n, T0s in pads:
+            yr = ref_y(W, Pr, 0, n)
+            ys = {}
+            for T0 in T0s:
+                for flag in ("0", "1"):
+                    for forced in (None, "32,32"):
+                        if forced:
+                            os.environ["NEMOCHONK_MQA_SDPA_CHUNKS"] = forced
+                        y, _ = run(0, n, flag, T0)
+                        os.environ.pop("NEMOCHONK_MQA_SDPA_CHUNKS", None)
+                        ys[(T0, flag, forced)] = y
+                        print(f"PAD n {n} T0 {T0} {'stable' if flag == '1' else 'default'} sdpa "
+                              f"{forced or 'auto'}: vs fp32 pcc {pcc(y, yr):.6f} gain {gain(y, yr):.5f} rel "
+                              f"{float((y - yr).norm() / yr.norm()):.3e} worst row {rowrel(y, yr):.3e}", flush=True)
+            base = ys[(T0s[0], "0", None)]
+            for k, y in ys.items():
+                print(f"PADDIFF n {n} {k} vs {(T0s[0], '0', None)}: rel {float((y - base).norm() / base.norm()):.3e} "
+                      f"worst row {rowrel(y, base):.3e} identical {bool(torch.equal(y, base))}", flush=True)
+            bf = ys[(T0s[0], "0", "32,32")]
+            for T0 in T0s[1:]:
+                y = ys[(T0, "0", "32,32")]
+                print(f"PADDIFF n {n} forced 32,32: T0 {T0} vs {T0s[0]}: rel {float((y - bf).norm() / bf.norm()):.3e} "
+                      f"identical {bool(torch.equal(y, bf))}", flush=True)
+            acc = {k: (pcc(y, yr), gain(y, yr)) for k, y in ys.items()}
+            a0 = acc[(T0s[0], "0", None)]
+            for k, (pc, g) in acc.items():
+                if pc < a0[0] - 1e-4 or abs(g - 1) > max(1e-3, abs(a0[1] - 1)):
+                    fails.append(f"pad {n} {k} vs fp32 pcc {pc:.6f} gain {g:.5f} (T0 {T0s[0]}: {a0[0]:.6f} {a0[1]:.5f})")
 
         filled = 0
         for p0, n in sorted(cases):

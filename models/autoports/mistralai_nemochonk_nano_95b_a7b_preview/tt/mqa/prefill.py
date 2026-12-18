@@ -106,6 +106,11 @@ def _sdpa_cfg(mesh, q_rows, L):
     g = mesh.compute_with_storage_grid_size()
     qc = 64 if q_rows % 64 == 0 else 32
     kc = 256 if L % 256 == 0 else (128 if L % 128 == 0 else 32)  # 512 x d=256 chunks overflow L1 with the mask
+    # debug (padding A/B): force the chunk sizes, e.g. NEMOCHONK_MQA_SDPA_CHUNKS=32,32
+    force = os.environ.get("NEMOCHONK_MQA_SDPA_CHUNKS")
+    if force:
+        qc, kc = (int(x) for x in force.split(","))
+        assert q_rows % qc == 0 and L % kc == 0, (q_rows, qc, L, kc)
     return ttnn.SDPAProgramConfig(compute_with_storage_grid_size=g, q_chunk_size=qc, k_chunk_size=kc,
                                   exp_approx_mode=False)
 
