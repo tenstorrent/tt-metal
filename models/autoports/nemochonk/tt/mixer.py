@@ -27,7 +27,22 @@ def packed_layouts(up, down, readers):
         yield wt.reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
 
 
+# 147 of the original 160 columns carry data. Give bank seven
+# replicas of the last column of 12 unrotated, unprotected workers.
+# Keep the last padding column unused so every bank skips at least one read.
+SPARE_COLUMNS = (9, 14, 39, 54, 59, 64, 79, 84, 89, 114, 129, 134, 159)
+
+
+def input_columns(bank, slot, split, rebalance):
+    if split and slot == 4:
+        return 2
+    if split and slot == VALUE_SLOTS[bank]:
+        return 3
+    return 4 if rebalance and 5 * (4 * bank + slot) + 4 in SPARE_COLUMNS else 5
+
+
 class GDP:
+    rebalance = False
     bfp8_from = None
     protect_v = False
     early_gate = False
@@ -87,6 +102,12 @@ class Mixer(stream._BankStreamOp):
         assert 96 % workers == 0
         up = torch.nn.functional.pad(up, (0, 0, 0, self.padded - self.stage.in_width))
 
+        self.rebalance = stage is GDP and GDP.rebalance
+        if self.rebalance:
+            assert readers == 4 and self.cols == 5
+            blocks = up.view(4, 160, 32, 3072)
+            blocks[:, 147:] = blocks[:, list(SPARE_COLUMNS)]
+
         def upload(a, b, dtype, slots=readers):
             weights = list(packed_layouts(a, b, slots))
             return stream.as_stream_tensor(mesh, weights, len(weights[0]), dtype, None)
@@ -122,17 +143,18 @@ class Mixer(stream._BankStreamOp):
     def projection_defines(self):
         return ([("NEMO_BFP_UP", "1")] if self.bfp8 else []) + ([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
 
-    def projection_args(self, workers, split=False):
-        if not self.protect_v:
+    def projection_args(self, workers, split=False, rebalance=False):
+        if not (self.protect_v or rebalance):
             return []
         args = ttnn.RuntimeArgs()
         for c, bank, slot, _ in workers.assignments:
             aux = slot == self.readers
             high = slot == VALUE_SLOTS[bank] or aux
-            args[c.x][c.y] = [int(high), *([2 if aux else 3 if high else self.cols, int(not aux)] if split else [])]
+            extra = [input_columns(bank, slot, split, rebalance), int(not aux)] if split or rebalance else []
+            args[c.x][c.y] = [int(high), *extra]
         return args
 
-    def weight_reader(self, workers, depth, panels=1, early=None, split=False, pace=False):
+    def weight_reader(self, workers, depth, panels=1, early=None, split=False, pace=False, rebalance=False):
         """Share decode weights and bank-local reads across both decode and prefill."""
         up_tiles = 96 * self.cols
         down_tiles = self.stage.out_k * (12 // self.readers)
@@ -174,6 +196,8 @@ class Mixer(stream._BankStreamOp):
                     tail = [r, base, r, 0]
                 column = early.get(bank * self.readers + slot, (0, 0))[0]
                 tail.append(96 * ((column + 3) % self.cols if aux else column))
+                if rebalance:
+                    tail.append(96 * input_columns(bank, r, split, rebalance))
                 if pace and high:
                     tail.extend(low_cores[bank])
             rt[c.x][c.y] = [base, bank, vc, *tail]
@@ -185,6 +209,7 @@ class Mixer(stream._BankStreamOp):
                 runtime_args=rt,
                 defines=([("NEMO_PROTECT_V", "1")] if self.protect_v else [])
                 + ([("NEMO_EARLY_GATE", "1")] if early is not None else [])
+                + ([("NEMO_REBALANCE", "1")] if rebalance else [])
                 + ([("NEMO_SPLIT_VALUE", "1")] if split else [])
                 + ([("NEMO_PACE_OUTPUT", "2" if split else "1")] if pace else [])
                 + (
@@ -220,6 +245,7 @@ class Mixer(stream._BankStreamOp):
                 # and decay therefore fit within one 32-wide column.
                 owner, column = divmod((h * 784 + 704) // 32, self.cols)
                 early[owner] = (column, xy)
+        rebalance = self.rebalance and early is not None
         split = self.protect_v and early is not None and self.stage.split_values
         pace = self.protect_v and early is not None and self.stage.pace_output
         layout = (
@@ -241,7 +267,7 @@ class Mixer(stream._BankStreamOp):
             layout.assignments = remap
         targets = coords(self.mesh_device, [a[0] for a in layout.assignments]) if split else self.peers
         bank_profile = early is not None and self.stage.bank_profile
-        divide = [("NEMO_SPLIT_VALUE", "1")] if split else []
+        divide = ([("NEMO_SPLIT_VALUE", "1")] if split else []) + ([("NEMO_REBALANCE", "1")] if rebalance else [])
         for core, bank, r, vc in layout.assignments:
             aux = split and r == self.readers
             slot = VALUE_SLOTS[bank] if aux else r
@@ -250,17 +276,19 @@ class Mixer(stream._BankStreamOp):
             if early is not None:
                 column, peer = early.get(idx, (0, 0))
                 gate = [(column + 3) % self.cols, 0] if aux else [column, peer]
-                if split:
-                    gate.extend([2 if aux else 3 if slot == VALUE_SLOTS[bank] else self.cols, int(not aux)])
+                timer = self.wide.substep + 64 * (1 + bank * layout.readers + r) if bank_profile else 0
+                gate.extend([input_columns(bank, r, split, rebalance), int(not aux), timer])
+                if rebalance:
+                    # Real output coordinates of this worker's five logical columns.
+                    gate.extend(c if c < 147 else SPARE_COLUMNS[c - 147] for c in range(idx * 5, idx * 5 + 5))
             wt[core.x][core.y] = [
                 *b.noc_xy,
                 self.stage.normalized.buffer_address() if indexer and 16 <= idx < 22 else x.buffer_address(),
-                projected.buffer_address() + 64 * self.cols * idx,
+                projected.buffer_address() + (0 if rebalance else 64 * self.cols * idx),
                 mixed.buffer_address(),
                 partial.buffer_address() + 64 * down_cols * idx,
                 *([idx, *self.stage.xy] if indexer else []),
                 *gate,
-                *([self.wide.substep + 64 * (1 + bank * layout.readers + r)] if bank_profile else []),
             ]
         peers = layout.cores.merge(b.cores)
         extra_args = (x, self.peers) if indexer else ()
@@ -278,7 +306,7 @@ class Mixer(stream._BankStreamOp):
 
         def build():
             cb = layout._cb
-            reader, wcbs = self.weight_reader(layout, depth, early=early, split=split, pace=pace)
+            reader, wcbs = self.weight_reader(layout, depth, early=early, split=split, pace=pace, rebalance=rebalance)
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
                 *wcbs,
@@ -305,7 +333,7 @@ class Mixer(stream._BankStreamOp):
                 core_ranges=layout.cores,
                 compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
                 defines=self.projection_defines + divide + ([("NEMO_FLUSH_COLS", "1")] if early is not None else []),
-                runtime_args=self.projection_args(layout, split=split),
+                runtime_args=self.projection_args(layout, split=split, rebalance=rebalance),
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
                 ),

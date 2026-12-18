@@ -32,7 +32,10 @@ void stream() {
 #ifndef NEMO_SHARED_WEIGHT_CB
     const auto down = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(4));
 #endif
-#ifdef NEMO_SPLIT_VALUE
+#ifdef NEMO_REBALANCE
+    const uint32_t active_up = get_arg_val<uint32_t>(8);
+    const uint32_t input_tiles = active_up + stride - up_tiles;
+#elif defined(NEMO_SPLIT_VALUE)
     const uint32_t input_tiles = protect ? 96 * (aux ? 2 : 3) : up_tiles;
 #else
     constexpr uint32_t input_tiles = stride;
@@ -66,7 +69,14 @@ void stream() {
             noc_async_read_set_trid(next);
             uint32_t position = tile;
 #ifdef NEMO_EARLY_GATE
-            if (tile < up_tiles) {
+#ifdef NEMO_REBALANCE
+            // Skip the last column of each donor, keeping the W2 base
+            // unchanged in a shared BF16 weight stream.
+            if (tile >= active_up) {
+                position += up_tiles - active_up;
+            } else
+#endif
+                if (tile < up_tiles) {
                 position += get_arg_val<uint32_t>(7);
                 if (position >= up_tiles) {
                     position -= up_tiles;
@@ -106,7 +116,12 @@ void stream() {
         // All protected input reads on this core have retired. Release the
         // three lower-precision readers on this bank to fetch W2.
         for (uint32_t i = 0; i < 3; ++i) {
-            const uint32_t xy = get_arg_val<uint32_t>(8 + i);
+#ifdef NEMO_REBALANCE
+            constexpr uint32_t peers = 9;
+#else
+            constexpr uint32_t peers = 8;
+#endif
+            const uint32_t xy = get_arg_val<uint32_t>(peers + i);
             noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(6)), 1);
         }
         noc_async_atomic_barrier();

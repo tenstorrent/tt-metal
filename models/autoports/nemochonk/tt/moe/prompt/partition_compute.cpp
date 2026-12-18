@@ -8,10 +8,23 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 
+#ifdef MOE_PAYLOAD
+#include "projection.hpp"
+#endif
+
 void kernel_main() {
+#ifdef MOE_PAYLOAD
+    projection::run();
+    if (get_arg_val<uint32_t>(1)) {
+        return;
+    }
+#endif
     constexpr uint32_t k = get_compile_time_arg_val(0);
     constexpr uint32_t y = k == 24 ? 16 : 17, cols = 96 / k;
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, y);
+#ifdef MOE_PAYLOAD
+    pack_reconfig_data_format(y);
+#endif
     uint32_t count;
     UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
     MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));

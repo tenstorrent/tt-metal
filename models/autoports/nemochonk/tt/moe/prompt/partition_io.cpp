@@ -6,30 +6,51 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
+#include "events.hpp"
+#ifdef MOE_PAYLOAD
+#include "projection_io.hpp"
+#endif
 constexpr uint32_t k = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
 constexpr uint32_t rows = get_compile_time_arg_val(2);
-constexpr uint32_t lead = MOE_AHEAD, ring = 2 * lead;
+constexpr uint32_t lead = MOE_AHEAD;
+#ifdef MOE_PAYLOAD
+constexpr uint32_t ring = 196608 / (4 * MOE_GROUP * 64), readers = 96 / k;
+#else
+constexpr uint32_t ring = 2 * lead, readers = 3;
+#endif
+static_assert(lead < ring);
 constexpr uint32_t bytes = MOE_GROUP * 64, stride = (MOE_GROUP + 17) / 16 * 16;
 constexpr uint32_t row_offset(uint32_t i) { return i / 16 * 1024 + (i % 16) * 32; }
 auto count(uint32_t bank) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(24) + bank * 16); }
 uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy & 65535, offset); }
 
 void kernel_main() {
-    const uint32_t bank = get_arg_val<uint32_t>(0), lane = get_arg_val<uint32_t>(1), planner = get_arg_val<uint32_t>(2);
+    events::stamp(0);
+#ifdef MOE_PAYLOAD
+    projection::run();
+#endif
+    events::stamp(1);
+    const uint32_t slot = get_arg_val<uint32_t>(0);
+    const uint32_t bank = slot / readers, lane = slot % readers, planner = get_arg_val<uint32_t>(1);
     const uint32_t list = get_write_ptr(20), tiles = get_write_ptr(16);
-    constexpr auto a = TensorAccessorArgs<3>();
-    const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(3), 1536);
-    const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 2048);
+    constexpr auto a = TensorAccessorArgs<5>();
+    const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
+    const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
     for (uint32_t i = 0; i < 8; ++i) {
         noc_semaphore_set(count(i), 0);
     }
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+    events::stamp(2);
+    if (lane == 3) {
+        return;
+    }
     noc_async_read(remote(planner, list), list, 2 * stride * (capacity + 1));
     noc_async_read_barrier();
     invalidate_l1_cache();
+    events::stamp(3);
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
     const uint32_t groups = (records[0] + 2 - lane) / 3;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
@@ -39,7 +60,7 @@ void kernel_main() {
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
     auto publish = [&]() {
         for (uint32_t c = 0; c < 8; ++c) {
-            noc_semaphore_inc(remote(get_arg_val<uint32_t>(5 + c), get_write_ptr(24) + 16 * bank), 1);
+            noc_semaphore_inc(remote(get_arg_val<uint32_t>(4 + c), get_write_ptr(24) + 16 * bank), 1);
         }
         noc_async_atomic_barrier();
     };
@@ -48,11 +69,16 @@ void kernel_main() {
         auto entry = record(g);
         const uint32_t n = entry[1];
         for (uint32_t i = 0; i < n; ++i) {
-            auto src = get_noc_addr(column + 192 * (entry[2 + i] / 10));
+            const uint32_t row = entry[2 + i] / 10;
             const uint32_t dst = tiles + (g % ring) * 3 * bytes + row_offset(i);
             for (uint32_t j = 0; j < 3; ++j) {
-                noc_async_read_one_packet(src + j * 64, dst + j * bytes, 32);
-                noc_async_read_one_packet(src + j * 64 + 32, dst + j * bytes + 512, 32);
+#ifdef MOE_PAYLOAD
+                auto src = remote(get_arg_val<uint32_t>(12 + j), column + 64 * row);
+#else
+                auto src = get_noc_addr(column + 192 * row + 64 * j);
+#endif
+                noc_async_read_one_packet(src, dst + j * bytes, 32);
+                noc_async_read_one_packet(src + 32, dst + j * bytes + 512, 32);
             }
         }
         noc_async_read_barrier();
@@ -60,14 +86,44 @@ void kernel_main() {
     };
     if constexpr (k == 32) {
         for (uint32_t r = 0; r < rows; ++r) {
+#ifdef MOE_PAYLOAD
+            noc_async_read_one_packet(latent.get_noc_addr(r) + (3 * bank + lane) * 64, column + r * 64, 64);
+#else
             noc_async_read_one_packet(latent.get_noc_addr(r) + 192 * bank, column + r * 192, 192);
+#endif
         }
         noc_async_read_barrier();
+#ifdef MOE_PAYLOAD
+        // Columns are immutable until every group finishes. The three
+        // pipelines only synchronize here and in the routing preamble.
+        for (uint32_t j = 0; j < 3; ++j) {
+            noc_semaphore_inc(remote(get_arg_val<uint32_t>(12 + j), get_semaphore(3)), 1);
+        }
+        noc_async_atomic_barrier();
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 3);
+#endif
         for (uint32_t g = 0; g < lead && g < groups; ++g) {
             reorder(g);
         }
     }
+#ifdef NEMO_STREAM_TAIL
+    uint32_t panel = 0;
+    constexpr uint32_t panels = (rows + 127) / 128;
+    auto ready = [&](uint32_t next) {
+        while (panel < panels && records[1 + panel] <= next) {
+            projection::signal(projection::workers, projection::helpers, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
+            ++panel;
+        }
+    };
+#endif
+    events::stamp(4);
     for (uint32_t g = 0; g < groups; ++g) {
+        if (g == groups / 4) {
+            events::stamp(5);
+        }
+        if (g == groups / 2) {
+            events::stamp(6);
+        }
         cb_reserve_back(0, k);
         constexpr uint32_t cols = k / 8;
         uint32_t dst = get_write_ptr(0);
@@ -75,7 +131,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 8; ++j) {
             uint32_t c = (j + bank) % 8;
             noc_semaphore_wait_min(count(c), g + 1);
-            noc_async_read(remote(get_arg_val<uint32_t>(5 + c), base), dst + c * cols * bytes, cols * bytes);
+            noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
         }
         noc_async_read_barrier();
         cb_push_back(0, k);
@@ -100,6 +156,23 @@ void kernel_main() {
             }
             noc_async_write_barrier();
             cb_pop_front(17, 3);
+#ifdef NEMO_STREAM_TAIL
+            // No group this lane will still scatter is below this ID.
+            ready(3 * (g + 1) + lane);
+#endif
         }
     }
+    events::stamp(7);
+    if (slot == 0) {
+        events::flush(k == 24 ? 2 : 3);
+    }
+#ifdef MOE_PAYLOAD
+    if constexpr (k == 32) {
+#ifdef NEMO_STREAM_TAIL
+        ready(records[0]);
+#else
+        projection::signal(projection::workers, projection::helpers, 6);
+#endif
+    }
+#endif
 }

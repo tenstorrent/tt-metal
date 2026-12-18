@@ -11,14 +11,14 @@ from ...gdp.connection import Port
 from ...gdp.prefill_op import cb
 from ...terminal.head import compute
 from .. import ranges
-from .grouped import expert_parts, kernel, placement, raw
+from .grouped import Pipeline, expert_parts, kernel, placement, raw
 
 
-def buffers(grid, k):
+def buffers(grid, k, partition=False):
     return [
         cb(grid, [i], n, ttnn.float32 if i == 28 and k == 24 else BF16)
         for i, n in ((25, 32), (26, 96), (27, 192), (28, 4 if k == 0 else 2))
-        if not k or i != 27
+        if (not k or i != 27) and not (partition and i == 26)
     ]
 
 
@@ -181,12 +181,20 @@ class Prompt:
         return ks, cbs
 
     def bind(self, timeline=None):
+        def role(k):
+            name = Path(k.kernel_source).name
+            return {
+                "partition_io.cpp": "exchange.cpp",
+                "partition_compute.cpp": "experts.cpp",
+                "partition_weights.cpp": "weights.cpp",
+            }.get(name, name)
+
         b = self.b
         v = self.mem
         l = self.layer
         ks, cbs, _, _ = expert_parts(l, self.rows, v["selected"], v["latent"], v["products"], self)
         for grid, k in [(self.up, 24), (self.down, 32)]:
-            cbs.extend(buffers(ranges(grid), k))
+            cbs.extend(buffers(ranges(grid), k, Pipeline.partition and self.rows > 512))
         for f in (self.shared_kernels, self.wide_kernels):
             extra, buf = f()
             ks.extend(extra)
@@ -196,35 +204,35 @@ class Prompt:
         window = self.window if self.rows > 256 else 256
         assert window in (64, 128, 256)
         for k in ks:
-            if Path(k.kernel_source).name in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
+            if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
         if self.fast_projection or self.l1:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
         if self.l1:
             for k in ks:
-                if Path(k.kernel_source).name in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
+                if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:
                     k.defines = [*k.defines, ("NEMO_L1_PROJECTION", "1")]
         panels = (self.panel_projection or self.l1) and self.rows > 256
         if panels:
             for k in ks:
-                if Path(k.kernel_source).name in {"wide_io.cpp", "exchange.cpp"}:
+                if role(k) in {"wide_io.cpp", "exchange.cpp"}:
                     k.defines = [*k.defines, ("NEMO_SHORTCUT_PANELS", "1")]
         if self.parallel:
             for k in ks:
-                if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
+                if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
         early = self.stream_plan and self.rows > 256
         if early:
             assert self.parallel and panels
             for k in ks:
-                if Path(k.kernel_source).name in {"weights.cpp", "plan.cpp"}:
+                if role(k) in {"weights.cpp", "plan.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_PLAN", "1")]
         tail = self.stream_tail and self.rows > 256
         if tail:
             assert window == 128 and panels and self.parallel
             for k in ks:
-                if Path(k.kernel_source).name in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
+                if role(k) in {"exchange.cpp", "plan.cpp", "wide_io.cpp", "wide.cpp", "pull.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STREAM_TAIL", "1")]
         if timeline is not None:
             # A union across different CB layouts can allocate inside the
@@ -233,9 +241,9 @@ class Prompt:
                 cbs.append(raw(ranges(cores), 29, 128))
             cbs.append(raw(ranges(self.shared), 29, 128 + 8192 if self.guard_projection else 128))
             for k in ks:
-                if Path(k.kernel_source).name in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
+                if role(k) in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
-                    if self.guard_projection and Path(k.kernel_source).name == "shared_io.cpp":
+                    if self.guard_projection and role(k) == "shared_io.cpp":
                         k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:

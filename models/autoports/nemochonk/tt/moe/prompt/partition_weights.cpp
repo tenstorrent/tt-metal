@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "api/dataflow/dataflow_api.h"
+#include "route_rows.hpp"
 
 void kernel_main() {
     constexpr uint32_t stride = (MOE_GROUP + 17) / 16 * 16;
     const auto bank = get_arg_val<uint32_t>(0);
     const auto lane = get_arg_val<uint32_t>(1);
+#ifdef MOE_PAYLOAD
+    read_projection();
+    route_rows();
+    if (lane == 3) {
+        return;
+    }
+#endif
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
     invalidate_l1_cache();
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));

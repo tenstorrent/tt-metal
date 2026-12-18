@@ -15,7 +15,7 @@ void kernel_main() {
         uint32_t input = pass ? 2 : 0;
         uint32_t output = pass ? 17 : 16;
         uint32_t k = pass ? down_k : 96;
-#ifdef NEMO_SPLIT_VALUE
+#if defined(NEMO_SPLIT_VALUE) || defined(NEMO_REBALANCE)
         // The auxiliary worker owns the last two rotated input columns.
         // Its output-projection stripe remains with the original worker.
         if (pass && !get_arg_val<uint32_t>(9)) {
@@ -35,11 +35,15 @@ void kernel_main() {
         noc_async_read(src, get_write_ptr(input), k * 64);
         noc_async_read_barrier();
         cb_push_back(input, k);
-#ifdef NEMO_SPLIT_VALUE
+#if defined(NEMO_SPLIT_VALUE) || defined(NEMO_REBALANCE)
         if (!pass) {
             for (uint32_t i = 0; i < cols; ++i) {
                 cb_wait_front(output, i + 1);
-                noc_async_write_one_packet(get_read_ptr(output) + 64 * i, dst + 64 * ((first + i) % up), 64);
+                uint32_t col = (first + i) % up;
+#ifdef NEMO_REBALANCE
+                col = get_arg_val<uint32_t>(11 + col);
+#endif
+                noc_async_write_one_packet(get_read_ptr(output) + 64 * i, dst + 64 * col, 64);
                 if (!i && peer) {
                     noc_async_write_barrier();
                     noc_semaphore_inc(get_noc_addr(peer >> 16, peer & 65535, get_semaphore(5)), 1);
@@ -68,11 +72,7 @@ void kernel_main() {
 #ifdef NEMO_BANK_TIMER
         if (!pass) {
             const uint32_t stamp = *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
-#ifdef NEMO_SPLIT_VALUE
             constexpr uint32_t index = 10;
-#else
-            constexpr uint32_t index = 8;
-#endif
             noc_inline_dw_write(get_noc_addr(x, y, get_arg_val<uint32_t>(index)), stamp);
             noc_async_write_barrier();
         }

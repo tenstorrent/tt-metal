@@ -8,12 +8,15 @@ from .. import ranges
 from .grouped import Pipeline, kernel, placement, raw
 
 
-def parts(layer, rows, ids, latent, out, m):
+def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32)
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
     up, down, _, other = placement(mesh)
-    up = [c for i, c in enumerate(up) if i % 4 < 3]
+    if full:
+        assert full.l1 and full.parallel
+    else:
+        up = [c for i, c in enumerate(up) if i % 4 < 3]
     planner = other[0]
     plan = ranges([planner])
     workers = ranges(up + down)
@@ -27,49 +30,111 @@ def parts(layer, rows, ids, latent, out, m):
     common.cores = workers
     cb = common._cb
     # CB16 has the same address on every producer and consumer. W2 uses
-    # it as a latent staging area. W1 wraps after 2*lead output groups.
+    # it as a latent staging area. In the fused layer the ring is sized
+    # to the tiler. CB1 overwrites projection weights only after routing.
     cbs = [
         raw(grid, 20, size),
         raw(plan, 22, 128 * rows + 2048),
         raw(workers, 24, 8 * 16),
-        cb(16, BF16, page, 8 * lead, tiny=True, rows=m),
-        cb(1, ttnn.bfloat8_b, 1088, 2 * 96),
     ]
+    if full:
+        cbs.append(raw(workers, 22, 4224))
+        for index, other_index, fmt, tile, nbytes, width in [
+            (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), 196608, page),
+            (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
+        ]:
+            cbs.append(
+                ttnn.CBDescriptor(
+                    total_size=nbytes,
+                    core_ranges=workers,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(buffer_index=index, data_format=fmt, page_size=width, tile=tile),
+                        ttnn.CBFormatDescriptor(buffer_index=other_index, data_format=BF16, page_size=2048),
+                    ],
+                )
+            )
+    else:
+        cbs.extend([cb(16, BF16, page, 8 * lead, tiny=True, rows=m), cb(1, ttnn.bfloat8_b, 1088, 2 * 96)])
     kplan = kernel(
         "plan.cpp",
         plan,
         ttnn.ReaderConfigDescriptor(),
-        [rows, 0, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
+        [rows, 56 if full else 0, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
         args(planner, [ids.buffer_address(), *coords(mesh, up + down)]),
         group_rows=m,
     )
-    kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", "48")]
+    kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", "56" if full else "48")]
     kernels = [kplan]
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
         common.cores = active = ranges(cores)
         cbs.append(cb(0, BF16, page, 2 * k, tiny=True, rows=m))
         if k == 32:
-            cbs.extend([raw(active, 23, rows * 192), cb(17, BF16, page, 6, tiny=True, rows=m)])
+            cbs.extend([raw(active, 23, rows * (64 if full else 192)), cb(17, BF16, page, 6, tiny=True, rows=m)])
         rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        endpoints = coords(mesh, peers)
+        endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
+        sources = coords(mesh, down)
+        cm = ttnn.RuntimeArgs()
         for i, c in enumerate(cores):
-            bank, lane = divmod(i, 3)
-            rd[c.x][c.y] = [bank, lane, *[w.buffer_address() for w in weights]]
-            wr[c.x][c.y] = [bank, lane, address, latent.buffer_address(), out.buffer_address(), *endpoints[lane::3]]
-        ct = [k, capacity, rows]
+            bank, lane = divmod(i, 96 // k if full else 3)
+            rd[c.x][c.y] = [
+                bank,
+                lane,
+                *[w.buffer_address() for w in weights],
+                *(
+                    [
+                        layer.dense[1 if k == 24 else 2].buffer_address(),
+                        i if k == 24 else i + 32,
+                        address,
+                        layer.router.bias.buffer_address(),
+                        full.mem["scores"].buffer_address(),
+                        ids.buffer_address(),
+                    ]
+                    if full
+                    else []
+                ),
+            ]
+            dest = endpoints[lane::3] if lane < 3 else [0] * 8
+            wr[c.x][c.y] = [
+                i,
+                address,
+                latent.buffer_address(),
+                out.buffer_address(),
+                *dest,
+                *sources[bank * 3 : bank * 3 + 3],
+                *([0] * 21 + full.io_args(i, k) if full else []),
+            ]
+            cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3)]
+        ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         kernels.extend(
             [
-                kernel("partition_weights.cpp", active, ttnn.ReaderConfigDescriptor(), ct, rd, group_rows=m),
+                kernel(
+                    "partition_weights.cpp",
+                    active,
+                    ttnn.ReaderConfigDescriptor(),
+                    [*ct, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
+                    rd,
+                    moe=full is not None,
+                    group_rows=m,
+                ),
                 kernel(
                     "partition_io.cpp",
                     active,
                     ttnn.WriterConfigDescriptor(),
                     [*ct, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
                     wr,
+                    moe=full is not None,
                     group_rows=m,
                 ),
-                kernel("partition_compute.cpp", active, compute(), ct, [], group_rows=m),
+                kernel(
+                    "partition_compute.cpp",
+                    active,
+                    compute(),
+                    ct,
+                    cm if full else [],
+                    moe=full is not None,
+                    group_rows=m,
+                ),
             ]
         )
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 5]]

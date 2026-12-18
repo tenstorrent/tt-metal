@@ -20,7 +20,7 @@ void kernel_main() {
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0;
         const uint32_t y = pass ? 17 : 16;
-#ifdef NEMO_SPLIT_VALUE
+#if defined(NEMO_SPLIT_VALUE) || defined(NEMO_REBALANCE)
         if (pass && !get_arg_val<uint32_t>(2)) {
             break;
         }
