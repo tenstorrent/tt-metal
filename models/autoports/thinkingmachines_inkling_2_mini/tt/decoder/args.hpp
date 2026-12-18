@@ -13,6 +13,15 @@ struct Plan {
     bool chunk = get_arg_val<uint32_t>(6);
     unsigned groups() const { return full || control ? 3 : 1; }
 };
+// Readers of the first stripe can be on distant workers. Give the MLP
+// a disjoint destination in the same CB until the program has retired.
+inline unsigned stripe_offset(unsigned rows, bool mlp) {
+#ifdef INK_PULL_STRIPES
+    return rows == 1 && mlp ? 4096 : 0;
+#else
+    return 0;
+#endif
+}
 inline bool split_input(bool mlp) {
 #ifdef INK_LOW_QKV
     if (!mlp) {

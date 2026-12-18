@@ -187,7 +187,13 @@ static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_
 #endif
 
 inline void compute(
-    unsigned local, unsigned blocks, bool controlled, unsigned count, bool tile = false, bool low_x = false) {
+    unsigned local,
+    unsigned blocks,
+    bool controlled,
+    unsigned count,
+    bool tile = false,
+    bool low_x = false,
+    unsigned result_offset = 0) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
     in.wait_front(11);
     auto input = in.get_tile_address(0);
@@ -341,18 +347,18 @@ inline void compute(
 #ifdef INK_STRIPE_VECTOR
 #ifdef INK_STRIPE_REUSE
     if (blocks == 1 && !controlled) {
-        finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile, low_x, true);
+        finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x, true);
     } else
 #endif
         if (count > 1 && blocks > 1) {
-        finish_rows(input, rows, result.get_write_ptr() << 4, false, count, tile, low_x);
+        finish_rows(input, rows, (result.get_write_ptr() << 4) + result_offset, false, count, tile, low_x);
     } else
 #endif
         for (unsigned r = 0; r < count; ++r) {
             normalize(
                 input + r * 3840,
                 rows + r * 64,
-                (result.get_write_ptr() << 4) + r * (tile ? 32 : stripe_bytes(low_x, 1)),
+                ((result.get_write_ptr() << 4) + result_offset) + r * (tile ? 32 : stripe_bytes(low_x, 1)),
                 false,
                 blocks == 1,
                 count,

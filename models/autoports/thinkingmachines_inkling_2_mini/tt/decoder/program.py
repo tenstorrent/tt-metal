@@ -153,6 +153,11 @@ def descriptor(
     elif any(flag in variant for flag in ("INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_OUTER")):
         raise ValueError("Two-term MoE variants require separately scaled expert weights")
     read_args = [t.buffer_address() for t in r]
+    if "INK_PULL_STRIPES" in variant:
+        if not {"INK_DIRECT", "INK_STRIPE"}.issubset(variant) or {"INK_FACECAST", "INK_HALF_FACES"}.intersection(
+            variant
+        ):
+            raise ValueError("The pull path needs contiguous producer stripes")
     if "INK_LOW_QKV" in variant and not {"INK_DIRECT", "INK_RESIDENT", "INK_STRIPE"}.issubset(variant):
         raise ValueError("QKV correction requires resident direct stripes")
     if "INK_STRIPE_REUSE" in variant and "INK_STRIPE_VECTOR" not in variant:

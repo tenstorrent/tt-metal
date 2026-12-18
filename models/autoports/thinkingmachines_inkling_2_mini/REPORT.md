@@ -1,4 +1,4 @@
-Current item: compare corrected attention alone with corrected experts at 32K | started 2026-12-18 18:25:16 UTC | next: reduce the cost of moving a single normalized activation to all output workers | latest B1 32768 DRAM utilization: 43.60% at 7a86141f3e4 QOGXA
+Current item: pull normalized stripes from producer L1 in one-row decode | started 2026-12-18 18:26:45 UTC | next: compare end-to-end history precision at short and long positions | latest B1 32768 DRAM utilization: 43.40% at b808f171748 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -904,3 +904,7 @@ QOGXA with FP16 attention, repeated-page benchmark. Stage cells in µs give meas
 | 1 | 32,768 | 3742 / 1157 / 2585 | 2924 / 948 / 1976 | 1075 / 6 / 1069 | 4378 / 3041 / 1336 | 730 / 450 / 280 |
 | 16 | 128 | 14792 / 1157 / 13635 | 3708 / 539 / 3169 | 4718 / 88 / 4631 | 23754 / 13733 / 10021 | 916 / 450 / 465 |
 | 16 | 32,768 | 14806 / 1157 / 13649 | 17763 / 10040 / 7723 | 4550 / 88 / 4462 | 23662 / 13695 / 9968 | 986 / 450 / 535 |
+
+### One-row remote reads
+
+Estimate 0.065 h and 0.01 device h. Where all 72 projection cores need the same input, the 24 producers issue 72 writes each per plane, up to 144 writes. Change to 24 reads per consumer per plane. Source data stays in separate QKV and MLP regions of the existing CB7 through program retirement. With 72 × 192 B at 32 B/cycle, the producer injection floor falls from 0.32 to 0.11 µs per plane before command overhead. The observed B1 plain-MLP span of 15.5 µs includes ~8 µs of stripe arithmetic and exchanges in isolation. Two front phases × 48 visits bound the potential gain near 0.7 ms per step. Test alongside the single-row packing and ready signal specialization.

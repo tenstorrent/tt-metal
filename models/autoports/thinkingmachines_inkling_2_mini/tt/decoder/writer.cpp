@@ -103,50 +103,79 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
             p.rows,
             mlp);
         result.wait_front(3);
+#ifdef INK_PULL_STRIPES
+        if (p.rows != 1) {
+#endif
 #ifdef INK_DIRECT
 #ifdef INK_FACECAST
-        const unsigned group = groups == 1 ? 0 : branch + 1;
-        scatter_faces(
-            grid.first + get_arg_val<uint32_t>(grid.first + group),
-            result.get_read_ptr(),
-            landing.get_write_ptr() + local * 6144,
-            p.rows,
-            split_input(mlp));
+            const unsigned group = groups == 1 ? 0 : branch + 1;
+            scatter_faces(
+                grid.first + get_arg_val<uint32_t>(grid.first + group),
+                result.get_read_ptr(),
+                landing.get_write_ptr() + local * 6144,
+                p.rows,
+                split_input(mlp));
 #else
-        const unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
-        const unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
-        control::Group all{peers};
-        unsigned peer = begin + local % (end - begin);
-        for (unsigned i = begin; i < end; ++i) {
-            if (p.rows == 1) {
-                all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
+            const unsigned begin = groups == 1 || !branch ? 0 : branch == 1 ? 52 : 61;
+            const unsigned end = groups == 1 || branch == 2 ? 72 : branch == 1 ? 61 : 52;
+            control::Group all{peers};
+            unsigned peer = begin + local % (end - begin);
+            for (unsigned i = begin; i < end; ++i) {
+                if (p.rows == 1) {
+                    all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
 #if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
-                if (split_input(mlp)) {
-                    all.send(result, 192, peer, landing.get_write_ptr() + 4608 + local * 192, 192);
+                    if (split_input(mlp)) {
+                        all.send(result, 192, peer, landing.get_write_ptr() + 4608 + local * 192, 192);
+                    }
+#endif
+                } else {
+                    for (unsigned t = 0; t < 3; ++t) {
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
+                        const unsigned bytes = split_input(mlp) ? 2048 : 1024;
+#else
+                        constexpr unsigned bytes = 1024;
+#endif
+                        all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, bytes);
+                    }
                 }
-#endif
-            } else {
-                for (unsigned t = 0; t < 3; ++t) {
-#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
-                    const unsigned bytes = split_input(mlp) ? 2048 : 1024;
-#else
-                    constexpr unsigned bytes = 1024;
-#endif
-                    all.send(result, t * 2048, peer, landing.get_write_ptr() + (local * 3 + t) * 2048, bytes);
+                if (++peer == end) {
+                    peer = begin;
                 }
             }
-            if (++peer == end) {
-                peer = begin;
-            }
-        }
 #endif
 #else
         for (unsigned r = 0; r < p.rows; ++r) {
             grid.send(result.get_read_ptr() + r * 192, r, groups == 1 ? 0 : branch + 1, local * 192, 192);
         }
 #endif
+#ifdef INK_PULL_STRIPES
+        }
+#endif
     }
     grid.finish(p.worker, branch < groups, groups * 24);
+#ifdef INK_PULL_STRIPES
+    if (p.rows == 1) {
+        // All 24 partial activations for this projection are now in L1.
+        // Rotate the source order to distribute the simultaneous requests.
+        const unsigned source = groups == 1 || p.worker < 52 ? 0 : p.worker < 61 ? 24 : 48;
+        const control::Group senders{peers + source};
+        const auto src = result.get_read_ptr() + stripe_offset(p.rows, mlp);
+        const auto dst = landing.get_write_ptr();
+        unsigned block = local;
+        for (unsigned j = 0; j < 24; ++j) {
+            const unsigned xy = senders.coord(block);
+            const auto base = get_noc_addr(xy & 255, xy >> 8, src);
+            noc_async_read<192>(base, dst + block * 192, 192);
+            if (split_input(mlp)) {
+                noc_async_read<192>(base + 192, dst + 4608 + block * 192, 192);
+            }
+            if (++block == 24) {
+                block = 0;
+            }
+        }
+        noc_async_read_barrier();
+    }
+#endif
     if (branch < groups) {
         result.pop_front(3);
     }
