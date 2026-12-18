@@ -20,7 +20,11 @@ from tests.ttnn.utils.docstring_support import (
     docstring_sharded_params,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.conv.conv_test_utils import docstring_sharded_input_config
+from tests.ttnn.unit_tests.operations.conv.conv_test_utils import (
+    check_docstring_says,
+    docstring_sharded_input_config,
+    placement,
+)
 
 
 def run_conv(
@@ -1187,12 +1191,16 @@ def _docstring_conv1d(
     output_dtype=ttnn.bfloat16,
     output_layout=ttnn.TILE_LAYOUT,
     prepared=None,
+    kernel_size=3,
+    shard_layout=None,
+    slice_config=None,
+    memory_config=None,
 ):
-    """Runs a size-3 ttnn.conv1d with a bias, given on the host or as `prepared` device tensors, and returns the weights
-    and bias it prepared."""
+    """Runs a ttnn.conv1d with a bias, given on the host or as `prepared` device tensors, and padding that keeps the
+    length, and returns its output and the weights and bias it prepared."""
     torch.manual_seed(0)
     x = torch.randn(_DOC_BATCH, in_channels, _DOC_LENGTH)
-    w = torch.randn(_DOC_OUT_CHANNELS, in_channels, 3)
+    w = torch.randn(_DOC_OUT_CHANNELS, in_channels, kernel_size)
     b = torch.randn(_DOC_OUT_CHANNELS)
     nlc = x.permute(0, 2, 1)
     if input_memory_config.is_sharded():
@@ -1213,10 +1221,14 @@ def _docstring_conv1d(
         out_channels=_DOC_OUT_CHANNELS,
         batch_size=_DOC_BATCH,
         input_length=_DOC_LENGTH,
-        kernel_size=3,
-        padding=1,
+        kernel_size=kernel_size,
+        padding=kernel_size // 2,
         dtype=output_dtype,
-        conv_config=ttnn.Conv1dConfig(weights_dtype=weights_dtype, output_layout=output_layout),
+        conv_config=ttnn.Conv1dConfig(
+            weights_dtype=weights_dtype, output_layout=output_layout, shard_layout=shard_layout
+        ),
+        memory_config=memory_config,
+        slice_config=slice_config,
         return_output_dim=True,
         return_weights_and_bias=True,
     )
@@ -1224,14 +1236,14 @@ def _docstring_conv1d(
     assert output.dtype == output_dtype
     assert output.layout == output_layout
     result = ttnn.to_torch(output).float().reshape(_DOC_BATCH, output_length, _DOC_OUT_CHANNELS)
-    expected, actual = torch.nn.functional.conv1d(x, w, b, padding=1), result.permute(0, 2, 1)
+    expected, actual = torch.nn.functional.conv1d(x, w, b, padding=kernel_size // 2), result.permute(0, 2, 1)
     # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
     # largest error by a fraction of the largest output.
     pcc, tolerance = (0.995, 0.1) if ttnn.bfloat8_b in (input_dtype, weights_dtype, output_dtype) else (0.999, 0.04)
     for channel in range(expected.shape[1]):
         assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
     assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
-    return weights, bias
+    return output, (weights, bias)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
@@ -1276,7 +1288,7 @@ def test_conv1d_docstring_host_weights(device, dtype, layout):
     """Passes host weights and a host bias in every dtype and layout the ttnn.conv1d docstring lists. Without
     conv_config.weights_dtype, they are prepared in their own dtype."""
     check_readable(dtype, layout)
-    weights, bias = _docstring_conv1d(device, host_weights_dtype=dtype, host_weights_layout=layout)
+    _, (weights, bias) = _docstring_conv1d(device, host_weights_dtype=dtype, host_weights_layout=layout)
     assert weights.dtype == dtype
     assert bias.dtype == dtype
 
@@ -1288,8 +1300,70 @@ def test_conv1d_docstring_host_weights(device, dtype, layout):
 def test_conv1d_docstring_prepared_weights(device, dtype, layout):
     """Prepares the weights and bias in every conv_config.weights_dtype the ttnn.conv1d docstring lists."""
     check_readable(dtype, layout)
-    weights, bias = _docstring_conv1d(device, weights_dtype=dtype)
+    _, (weights, bias) = _docstring_conv1d(device, weights_dtype=dtype)
     assert (weights.dtype, weights.layout) == (dtype, layout)
     assert (bias.dtype, bias.layout) == (dtype, layout)
     # The prepared weights and bias work as inputs to a later call with the same arguments.
     _docstring_conv1d(device, weights_dtype=dtype, prepared=(weights, bias))
+
+
+# Where the output goes on each path, as the ttnn.conv1d docstring describes it. Each case names the docstring sentence
+# it checks, so it fails once that sentence changes. A kernel of size 1 with no padding runs as a matmul.
+_RUNS_IN_L1 = (
+    "With `slice_config` ``ttnn.Conv2dL1FullSliceConfig``, or with no `slice_config` and an input in L1, the "
+    "convolution runs in L1"
+)
+_MATMUL = "runs as a matmul instead, whatever the slice config, unless `conv_config.shard_layout` is WIDTH_SHARDED"
+_OUTPUT = "L1 sharded when the convolution runs in L1, and DRAM interleaved when it slices through DRAM"
+_MATMUL_OUTPUT = (
+    "As a matmul, L1 sharded when the input is sharded or `conv_config.shard_layout` is set, and DRAM interleaved "
+    "otherwise"
+)
+_MEMORY_CONFIG = "`memory_config` sets it when the convolution runs in L1 or as a matmul"
+_HS, _WS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.TensorMemoryLayout.WIDTH_SHARDED
+_DOC_PLACEMENT_CASES = {
+    # case: (docstring sentence, input placement, kernel size, other arguments, expected output placement)
+    "l1_input": (_OUTPUT, "L1", 3, {}, "L1 sharded"),
+    "dram_input": (_OUTPUT, "DRAM", 3, {}, "DRAM interleaved"),
+    "dram_input_l1_full": (_RUNS_IN_L1, "DRAM", 3, dict(slice_config=ttnn.Conv2dL1FullSliceConfig), "L1 sharded"),
+    "matmul_dram_input": (_MATMUL_OUTPUT, "DRAM", 1, {}, "DRAM interleaved"),
+    "matmul_l1_input": (_MATMUL_OUTPUT, "L1", 1, {}, "DRAM interleaved"),
+    "matmul_sharded_input": (_MATMUL_OUTPUT, "HEIGHT_SHARDED", 1, {}, "L1 sharded"),
+    "matmul_shard_layout": (_MATMUL_OUTPUT, "DRAM", 1, dict(shard_layout=_HS), "L1 sharded"),
+    # A matmul, so the L1 slice config doesn't give an L1 sharded output.
+    "matmul_l1_full": (_MATMUL, "DRAM", 1, dict(slice_config=ttnn.Conv2dL1FullSliceConfig), "DRAM interleaved"),
+    # Not a matmul, so the DRAM input slices through DRAM instead of giving an L1 sharded output.
+    "width_sharded_not_matmul": (_MATMUL, "DRAM", 1, dict(shard_layout=_WS), "DRAM interleaved"),
+    "l1_memory_config": (_MEMORY_CONFIG, "L1", 3, dict(memory_config=ttnn.DRAM_MEMORY_CONFIG), "DRAM interleaved"),
+    "matmul_memory_config": (_MEMORY_CONFIG, "DRAM", 1, dict(memory_config=ttnn.L1_MEMORY_CONFIG), "L1 interleaved"),
+}
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "sentence, input_placement, kernel_size, arguments, expected",
+    list(_DOC_PLACEMENT_CASES.values()),
+    ids=list(_DOC_PLACEMENT_CASES),
+)
+def test_conv1d_docstring_output_placement(device, sentence, input_placement, kernel_size, arguments, expected):
+    """Runs each path the ttnn.conv1d docstring describes and checks where the output goes."""
+    check_docstring_says(ttnn.conv1d, sentence)
+    if input_placement == "HEIGHT_SHARDED":
+        input_memory_config = docstring_sharded_input_config(_HS, ttnn.BufferType.L1, _DOC_BATCH * _DOC_LENGTH, 32)
+    else:
+        input_memory_config = interleaved_memory_config(getattr(ttnn.BufferType, input_placement))
+    output, _ = _docstring_conv1d(device, input_memory_config=input_memory_config, kernel_size=kernel_size, **arguments)
+    assert placement(output) == expected
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv1d_docstring_row_major_output_in_dram_slices(device):
+    """A ROW_MAJOR output from a convolution that slices through DRAM in two slices. The supported outputs test covers
+    the L1 path."""
+    check_docstring_says(
+        ttnn.conv1d,
+        "A ROW_MAJOR output needs the convolution not to run as a matmul, and to run in L1 or in two or more DRAM slices",
+    )
+    slice_config = ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceWidth, num_slices=2)
+    output, _ = _docstring_conv1d(device, output_layout=ttnn.ROW_MAJOR_LAYOUT, slice_config=slice_config)
+    assert placement(output) == "DRAM interleaved"
