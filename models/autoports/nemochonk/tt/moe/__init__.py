@@ -275,6 +275,9 @@ class MoE:
     emulate_shared = None
     test_w1 = False
     bfp8_w1 = BFP8_W1
+    # Highest isolated shared W1 residual errors on fixed short inputs.
+    sensitive_w1 = frozenset((45, 32, 36, 41))
+    protect_shared = False
     batch_native_w1 = BATCH_BFP8_W1
 
     def __init__(self, mesh, ckpt, index, cache=None):
@@ -286,6 +289,11 @@ class MoE:
         def w(k):
             return ckpt(prefix + k)
 
+        if self.protect_shared and index in self.sensitive_w1:
+            assert self.bfp8_w1 and not self.emulate_shared and not self.test_w1
+            self.bfp8_w1 = self.batch_native_w1 = False
+            self.schedule = 129040391 | (1 << 31)
+            print("Keeping shared W1 in BF16 at", index, flush=True)
         if self.bfp8_w1:
             assert not self.emulate_shared and not self.test_w1
             self.emulate_shared = "w1"
