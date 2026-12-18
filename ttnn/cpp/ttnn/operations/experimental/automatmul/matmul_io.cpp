@@ -608,7 +608,7 @@ Tensor io_impl(
                          (output.has_value() && output->layout() == Layout::ROW_MAJOR);
     // NAT17 (head merge with NAT8): a weight in 32x16 tiles has its output in [32, 16] tiles: the row-major pass and
     // writers take 32x32 tiles, and ttnn's untilize of [32, 16] tiles is wrong on Blackhole (NAT8, DESIGN 2.73), so no
-    // route converts it either (tt-metal's untilize_out is wrong on BH in every case it takes, NAT12B_TNUM)
+    // route converts it either (tt-metal's untilize_out is wrong on BH in every case it takes, T-10)
     if (want_rm && layout->tw != 32) {
         refuse("a row-major output (untilize_out / a ROW_MAJOR output_tensor) with a weight in 32x16 tiles is not "
                "supported (DESIGN 2.73); use 32x32 weight tiles or a TILE output");

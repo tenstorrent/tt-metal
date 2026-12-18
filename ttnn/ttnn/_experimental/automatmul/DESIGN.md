@@ -14028,7 +14028,7 @@ the same subblock-size assumption as ACT_LM_TILES_PER_CALL). Table source (NAT13
 **The gap.** `program_config.untilize_out` (ttnn.matmul; ttnn.linear builds its MatmulParams with untilize_out false
 and ignores it, and so does amm.linear) and a ROW_MAJOR `output_tensor` ran as the tiled call plus ttnn.to_layout
 (inventory P3 / P3o). tt-metal's own untilize_out (its 1D program, pack_untilize per subblock) returns wrong data on BH
-(SUPPORT_MATRIX tt defect NAT12B_TNUM: NAT12B_TT_DEFECT), so its correct reference is its interleaved output plus to_layout.
+(SUPPORT_MATRIX tt defect T-10: NAT12B_TT_DEFECT), so its correct reference is its interleaved output plus to_layout.
 
 **Change (NAT12b).** The 1D and 2D programs write it: after the K loop mm2d_compute packs the final tiles in subblock
 order, then an untilize pass (amm_rm.h: copy_tile back, pack_untilize_dest into CB 11, the BH math Dst remap restored
