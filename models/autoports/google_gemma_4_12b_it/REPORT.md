@@ -265,12 +265,12 @@ to repair it was denied by the permission system and was not retried. The SDPA u
 alone and `_ttnncpp.so` relinked from the existing objects (original kept in the session scratchpad).
 
 ## Hours and API-equivalent cost (bringup/run_cost.py; running total, updated at checkpoints)
-At 13:58Z on 12-18: **$252 over 11.8 h** (3453 model calls; output 3.6M tokens, cache read 702M, input + cache write
-8.3M). opus $246, sonnet $6. By agent: attention-stage subagent 84.5, main 56.5, prefill (ttnn ops) 42.1, prefill
-tracing 24.5, vLLM stand-in 15.1, SDPA chains 14.2, KL-spike debugging 9.3, eval harness 3.1, fp32 reference 2.5.
-By status-line item: setup 25.6 (0.6 h), fused decode layer v1 58.6 (2.1 h), decode core 8.6 (0.3 h), 48-layer
-decode vs goldens 4.7 (0.2 h), accuracy spikes + b1 37.9 (1.8 h), bf16 KV + served path 58.1 (3.3 h), bf16 layers
-33.1 (1.7 h), precision choice 25.1 (1.8 h).
+At 19:45Z on 12-18: **$282 over 17.6 h** (3874 model calls; output 3.8M tokens, cache read 800M, input + cache
+write 9.1M). opus $277, sonnet $6. By agent: attention-stage subagent 98.8, main 68.7, prefill (ttnn ops) 42.1,
+prefill tracing 25.0, vLLM stand-in 15.1, SDPA chains 14.2, KL-spike debugging 12.9, eval harness 3.1, fp32
+reference 2.5. By status-line item: setup 25.6 (0.6 h), fused decode layer v1 58.6 (2.1 h), decode core 8.6 (0.3 h),
+48-layer decode vs goldens 4.7 (0.2 h), accuracy spikes + b1 37.9 (1.8 h), bf16 KV + served path 58.1 (3.3 h),
+bf16 layers 33.1 (1.7 h), precision choice + GPQA-198 52.1 (5.5 h wall, 2.9 active), tau2 3.4 (2.1 h so far).
 
 ## Versions
 Claude Code 2.1.352, model claude-opus-5-5 (subagents: opus; one sonnet helper). tt-metal bringup-base 59554af9 +
