@@ -109,7 +109,7 @@ L1sChoice l1s_choice(
         }
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
-    // GCL5 (C9, DESIGN.md 2.73): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
+    // GCL5 (C9, DESIGN.md 2.75): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
     if (epi.tern) {
         auto pn = native2d();
         if (!pn || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {
@@ -167,6 +167,9 @@ L1sChoice l1s_choice(
             }
         }
     }
+    // NAT15 (DESIGN.md 2.75): block-float outputs in th < 32 tiles run GATHER again: l1s_astream.cpp reads each tile
+    // from its 64 B CB slot (AMM_OUT_DSTRIDE) since tcheda/automatmul-nat15h (exabox 293725 QB2: right on 4 dies, race
+    // clean); the conversion route the head hotfix sent them to fails in ttnn's copy (16x32 sharded -> interleaved)
     if (!p || p->mode != "BANDS") {
         out.gather = false;
         out.interleaved = p;

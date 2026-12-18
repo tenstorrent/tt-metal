@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// GCL5 (C9, DESIGN.md 2.73): tt-metal's ring strided reduce-scatter program with its fused addcmul (rs_tern.hpp). The
+// GCL5 (C9, DESIGN.md 2.75): tt-metal's ring strided reduce-scatter program with its fused addcmul (rs_tern.hpp). The
 // factory is tt-metal's standalone strided_reduce_scatter_async factory (strided_reduce_scatter_async_program.cpp
 // RingStridedReduceScatterMeshWorkloadFactory) with the ternary passed through, as its fused MMRS program passes it.
 

@@ -75,12 +75,15 @@ struct Cfg {
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;
     uint32_t bq = 0, bg = 1;  // NAT round 3: the batched mode (bq batches per core, bg batch groups; 0: not batched)  // NAT: the fused bias's tile bytes (its dtype)
-    // GCL5 (C9, DESIGN.md 2.73): the fused addcmul (0 none; 1 b [M, N]; 2 b one row [1, N]): its operands' CBs, the in0
+    // NAT8 (DESIGN §2.73): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: the in1 32x16 MOP's
+    // 8 MVMULs and half the SrcA datums per pair, [32, 16] output and partials tiles)
+    uint32_t tw = 32;
+    // GCL5 (C9, DESIGN.md 2.75): the fused addcmul (0 none; 1 b [M, N]; 2 b one row [1, N]): its operands' CBs, the in0
     // RISCs' reads (each core's a block and b block / row, in pieces after K blocks 0 .. nb - 2) and the last block's
     // pass; ta_tb / tbb the operands' tile bytes; tern_s1: s = 1 (no SFPU multiply)
     uint32_t tern = 0, ta_tb = 2048, tbb = 2048;
     bool tern_s1 = true;
-    // GCL5 (C9, DESIGN.md 2.73, the streamed operands): tern_st: a (and a full b) in subblock rows through two-row
+    // GCL5 (C9, DESIGN.md 2.75, the streamed operands): tern_st: a (and a full b) in subblock rows through two-row
     // CBs (the first two rows read with the K blocks, the rest during the last block's passes, each after the row two
     // before it is consumed); offered only where the whole block's CBs do not fit (grid_cfgs)
     bool tern_st = false;
@@ -161,6 +164,7 @@ struct CandKw {
     // GCL3 (DESIGN.md 2.55): one chunk only (no M / N chunking, no uneven split): the fused all-gather prices a
     // one-program plan against the chunked one (a later chunk's program starts only after the whole gather)
     bool one_chunk = false;
+    uint32_t tw = 32;  // NAT8: WeightLayout::tw (Cfg::tw)
     // GCL5 (C9): the fused addcmul (Cfg::tern): automatmul's in0 sender, one output block per core
     uint32_t tern = 0, ta_tb = 2048, tbb = 2048;
     bool tern_s1 = true;

@@ -26,7 +26,7 @@
 
 namespace ttnn::experimental::automatmul {
 
-// GCL5 (C9, DESIGN.md 2.73): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
+// GCL5 (C9, DESIGN.md 2.75): tt-metal's fused addcmul after the matmul and its bias, out = a + s (x W + bias) b: a
 // [..., M, N] (the output's shape), b [..., M, N] or one row [1, N] (every leading dim 1); TILE 32x32, bf16 / bf8_b /
 // bf4_b / fp32. Only the 2D plans apply it (in their kernels); with one the planners offer 2D plans only (never a
 // ttnn.addcmul after the call)

@@ -82,6 +82,10 @@ struct WeightLayout {
     // HEIGHT / BLOCK_SHARDED, a WIDTH_SHARDED layout other than tt-metal's 8 in-order banks, [N, K]): read through its
     // TensorAccessor only (no K-strip read: AMM_IN1_TRB8 assumes interleaved pages); priced as interleaved (DESIGN §4)
     bool dsh = false;
+    // NAT8 (NAT6-2, DESIGN §2.73): the weight's tile width: 32, or 16 for a weight in 32x16 tiles (ttnn.Tile((32, 16)),
+    // as tt-metal's matmul takes it): Nt = N / 16 pages of 32x16 tiles (tb their bytes, DRAM-aligned), read tile by
+    // tile (il) by the 1D / 2D programs only; the output comes out in [th, 16] tiles (tt-metal's get_output_tile)
+    uint32_t tw = 32;
     // NAT-4: a weight in L1 (interleaved or sharded; il, read tile by tile through its TensorAccessor): the number of
     // L1 banks its interleaved pages rotate over (the planner prices their serving instead of the DRAM channels);
     // 0: in DRAM
@@ -171,7 +175,7 @@ struct Epilogue {
     // NAT: a fused bias (one bf16 tile row [N], added to the fp32 result before the activation; BANDS / GATHER)
     bool bias = false;
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB format and tile bytes)
-    // GCL5 (C9, DESIGN.md 2.73): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
+    // GCL5 (C9, DESIGN.md 2.75): tt-metal's fused addcmul after the bias, out = a + s (y + bias) b: a [M, N] (the
     // output's shape), b [M, N] or one row [1, N] (tern_brow); their dtypes (CB formats); s as fp32 bits. 2D only.
     bool tern = false, tern_brow = false;
     Dt tadt = Dt::BF16, tbdt = Dt::BF16;

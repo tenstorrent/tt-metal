@@ -134,6 +134,7 @@ struct AgIo {
     bool nat = false;    // GCL2: natural G and a natural-K weight (XAG_NAT, AMM_KMAP)
     uint32_t bias = 0;   // GCL2: the fused bias's address (Epilogue::bias; CclEnv::bias_accessor_ct)
     bool out_l1 = false; // GCL2: an L1 interleaved output
+    bool out_sharded = false;  // GCL4 (C3): an L1-sharded output (2D shard spec), written through its accessor
     // GCL5 (C9): the fused addcmul's a / b (Epilogue::tern): addresses (patched per call: io kIoTern / + 1) and accessors
     uint32_t tern_a = 0, tern_b = 0;
     std::vector<uint32_t> tern_a_ct, tern_b_ct;

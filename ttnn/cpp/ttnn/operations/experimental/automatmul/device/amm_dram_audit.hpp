@@ -336,7 +336,7 @@ inline void sp_rows(const KCtx& c, const Acc& a, const std::string& what) {
     c.read(cmd, ALL_BANKS, what);
 }
 
-// GCL5 (C9, DESIGN.md 2.73): amm_tern.h's reads of the fused addcmul's a and b (AMM_TERN: mm2d_in0_sender.cpp,
+// GCL5 (C9, DESIGN.md 2.75): amm_tern.h's reads of the fused addcmul's a and b (AMM_TERN: mm2d_in0_sender.cpp,
 // xfu_in0_sender.cpp, amm_in0_rcv.cpp): one tile per read through each operand's TensorAccessor (compile-time args at
 // AMM_TERN_CT, b's after a's), built for the kernel's NoC (addr_noc = the issuing NoC), DRAM through amm_dram_read
 // (amm_tern.h rd: <= 1 KiB per command on NoC1, whole on NoC0); the CB pages of cb_ta (14) / cb_tb (15)

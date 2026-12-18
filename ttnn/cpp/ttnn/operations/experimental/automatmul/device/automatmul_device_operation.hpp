@@ -48,6 +48,7 @@ Tensor automatmul_launch(
     const Tensor& w,
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::LaunchSpec& spec,
+    const std::vector<Tensor>& outs = {},                 // GCL4 (C8): output chunks 1.. (io_of_chunk(1)..)
     const std::optional<Tensor>& tern_a = std::nullopt,   // GCL5 (C9): the fused addcmul's a / b (io kIoTern / + 1)
     const std::optional<Tensor>& tern_b = std::nullopt);
 // Per-die planned programs (one per mesh coordinate range) into a preallocated output.
@@ -56,6 +57,7 @@ Tensor automatmul_mesh_launch(
     const Tensor& w,
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec,
+    const std::vector<Tensor>& outs = {},                 // GCL4 (C8): output chunks 1..
     const std::optional<Tensor>& tern_a = std::nullopt,   // GCL5 (C9): the fused addcmul's a / b (io kIoTern / + 1)
     const std::optional<Tensor>& tern_b = std::nullopt);
 // One program built by a C++ factory (BANDS or a 2D chunk) into a preallocated output.

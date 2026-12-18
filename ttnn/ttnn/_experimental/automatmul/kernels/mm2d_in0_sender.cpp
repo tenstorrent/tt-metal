@@ -28,7 +28,7 @@
 #else
 #define AMM_IN0_RD(src, dst, n) noc_async_read(src, dst, n)
 #endif
-// GCL5 (C9, DESIGN.md 2.73): AMM_TERN: the fused addcmul's a / b block of this core (amm_tern.h), read in pieces after
+// GCL5 (C9, DESIGN.md 2.75): AMM_TERN: the fused addcmul's a / b block of this core (amm_tern.h), read in pieces after
 // each K block's flag (outside the linked multicast), completed after the last block
 #ifdef AMM_TERN
 #include "amm_tern.h"

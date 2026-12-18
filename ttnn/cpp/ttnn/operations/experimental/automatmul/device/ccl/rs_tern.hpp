@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// GCL5 (C9, DESIGN.md 2.73): the reduce-scatter with tt-metal's fused addcmul, out = a + s RS(p) b, where tt-metal's
+// GCL5 (C9, DESIGN.md 2.75): the reduce-scatter with tt-metal's fused addcmul, out = a + s RS(p) b, where tt-metal's
 // minimal_matmul_strided_reduce_scatter_async applies it: its ring strided reduce-scatter program
 // (build_ring_strided_reduce_scatter_async_program_artifacts with fused_ternary_scalar / addcmul_input_tensor1 / 2: the
 // FUSE_RS_ADDCMUL reduction step and the reader's a / b reads), here as a standalone device operation on automatmul's

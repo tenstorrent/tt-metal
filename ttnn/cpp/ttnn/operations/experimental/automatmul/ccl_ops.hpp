@@ -82,7 +82,7 @@ struct CclOpts {
     std::optional<Tensor> output;  // persistent output: written in place (its dtype, TILE, interleaved)
     std::optional<Tensor> gather_buffer;  // AG: the gathered x (tt-metal's persistent_output_buffer)
     std::optional<Tensor> w_tensor;       // a natural weight's tensor for this call (wrap_*_weight)
-    // GCL5 (C9, DESIGN.md 2.73): AG: tt-metal's fused addcmul, y = a + s (x W + bias) b per die: a [..., S, N'] (the
+    // GCL5 (C9, DESIGN.md 2.75): AG: tt-metal's fused addcmul, y = a + s (x W + bias) b per die: a [..., S, N'] (the
     // output's shape), b that or one row [..., 1, N'] (every other dim 1); the 2D programs apply it in their kernels
     std::optional<Tensor> tern_a, tern_b;
     float tern_s = 1.0f;
@@ -103,7 +103,7 @@ Tensor matmul_reduce_scatter(
 // GCL2: tt-metal's reduce_scatter_minimal_async of a matmul output p [..., S, N] over the weight's groups
 // GCL5 (C9): with addcmul a / b (and s) the RS output is a + s RS(p) b, applied in the reduce-scatter's last step
 // (rs_tern: tt-metal's ring strided reduce-scatter program, as tt-metal's MMRS applies it); off a closed ring (beyond
-// tt-metal's Ring-only MMRS), or operands not in p's dtype (DESIGN.md 2.73), one ttnn.addcmul after the RS (in the
+// tt-metal's Ring-only MMRS), or operands not in p's dtype (DESIGN.md 2.75), one ttnn.addcmul after the RS (in the
 // weight's last_info()["io"])
 Tensor ccl_tt_rs(const Tensor& p, CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
                  const std::optional<Tensor>& output, const std::optional<Tensor>& tern_a = std::nullopt,

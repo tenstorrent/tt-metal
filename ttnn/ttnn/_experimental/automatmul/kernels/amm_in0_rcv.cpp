@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// GCL5 (C9, DESIGN.md 2.73): the 2D path's in0 receiver with the fused addcmul's operand reads. The handshake of
+// GCL5 (C9, DESIGN.md 2.75): the 2D path's in0 receiver with the fused addcmul's operand reads. The handshake of
 // tt-metal's reader_bmm_tile_layout_in0_receiver.cpp (one batch, one output block per core: reserve the K block, raise
 // the sender's counter, wait for its VALID flag, push), as xrs_in0_receiver.cpp; after each K block's push this core's
 // pieces of a / b (amm_tern.h), completed after the last block. Used only with AMM_TERN (program_2d keeps tt-metal's

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// GCL5 (C9, DESIGN.md 2.73): tt-metal's fused addcmul, out = a + s * (a @ W + bias) * b, on the 2D program. The in0
+// GCL5 (C9, DESIGN.md 2.75): tt-metal's fused addcmul, out = a + s * (a @ W + bias) * b, on the 2D program. The in0
 // RISC of every core (mm2d_in0_sender.cpp, xfu_in0_sender.cpp, amm_in0_rcv.cpp) reads its output block of the
 // operands: a ([M, N], the output's shape) into cb_ta, b ([M, N], or one row [1, N]: AMM_TERN == 2) into cb_tb, in
 // natural row-major order inside the block (tile (h, w) at h PCN + w; the row: w). mm2d_compute.cpp (AMM_TERN) applies

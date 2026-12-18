@@ -96,6 +96,9 @@ uint64_t WeightLayout::content_hash() const {
                        uint64_t(subdev), uint64_t(ttr), uint64_t(l1_bps), uint64_t(dsh)}) {
         combine(h, v);
     }
+    if (tw != 32) {  // NAT8: a 32x16-tile weight (32: the hash as before)
+        combine(h, 0x7716000000000000ULL | tw);
+    }
     for (const auto& [x, y] : l1_shard_cores) {  // NWT-3: the in-place batched program runs on the shard cores
         combine(h, (uint64_t(x) << 32) | y);
     }
@@ -337,12 +340,17 @@ Tensor automatmul_launch(
     const Tensor& w,
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::LaunchSpec& spec,
+    const std::vector<Tensor>& outs,
     const std::optional<Tensor>& tern_a,
     const std::optional<Tensor>& tern_b) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
+    args.tern_a = tern_a;  // GCL5 (C9)
+    args.tern_b = tern_b;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = &spec, .mesh_spec = nullptr, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, tern_a, tern_b});
+        args);
 }
 
 Tensor automatmul_native_launch(
@@ -372,12 +380,17 @@ Tensor automatmul_mesh_launch(
     const Tensor& w,
     const Tensor& output,
     const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec,
+    const std::vector<Tensor>& outs,
     const std::optional<Tensor>& tern_a,
     const std::optional<Tensor>& tern_b) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
+    args.tern_a = tern_a;  // GCL5 (C9)
+    args.tern_b = tern_b;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = nullptr, .mesh_spec = &spec, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, {}, tern_a, tern_b});
+        args);
 }
 
 }  // namespace ttnn::prim

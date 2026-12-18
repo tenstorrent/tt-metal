@@ -229,3 +229,71 @@ def test_rs_split_native_output(mesh_device, device_params, axis, opt):
     floor = 1.0 / math.sqrt(1.0 + (n + 1) * 0.03) if want_dt == ttnn.bfloat4_b else (
         0.995 if want_dt == ttnn.bfloat8_b else 0.998)
     check(y, lambda d: rs_ref(axis, xs, Wr, d, bias_r), floor, f"rs {opt}")
+
+
+# ------------------------------------------------------------------------------------------------ F21 / L1 weight (GCL4)
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("act", ["relu", "silu"])
+def test_mmrs_signature_fused_activation(mesh_device, device_params, axis, act):
+    """tt-metal's minimal_matmul_strided_reduce_scatter_async fused_activation: applied to the matmul's output (bias
+    included) before the reduction (tt-metal does the same: Galaxy 291832 probe rs_relu)"""
+    n = ngroups(axis)[1]
+    S, Kr, N = 256, 1024, 4096
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, Kr)
+    b, bias_r = _bias(mesh_device, axis, n, N)
+    op = {"relu": ttnn.UnaryOpType.RELU, "silu": ttnn.UnaryOpType.SILU}[act]
+    mm, rs = amm().minimal_matmul_strided_reduce_scatter_async(
+        x, wt, 3, None, ttnn.CoreCoord(0, 8), cluster_axis=axis, bias=b, fused_activation=ttnn.UnaryWithParam(op))
+    f = ACTS[act]
+    check(mm, lambda d: f(xs[d].reshape(S, Kr) @ Wr[rank_of(axis, d)] + bias_r[rank_of(axis, d)]), 0.998, f"mm {act}")
+    Nb = N // n
+
+    def ref(d):
+        tot = sum(f(xs[e].reshape(S, Kr) @ Wr[rank_of(axis, e)] + bias_r[rank_of(axis, e)])
+                  for e in range(R * C) if (e // C if axis == 1 else e % C) == (d // C if axis == 1 else d % C))
+        r = rank_of(axis, d)
+        return tot[:, r * Nb:(r + 1) * Nb]
+
+    check(rs, ref, 0.998, f"rs {act}")
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+def test_ag_weight_in_l1_refused(mesh_device, device_params, axis):
+    """an all-gather weight in L1: refused (tt-metal's fused AG takes it, Galaxy 291832 probe ag_w_l1, but automatmul's
+    split path ran 1.07-1.12 x tt there, QB2 293572; served when the fused AG reads it)"""
+    n = ngroups(axis)[1]
+    S, K, Nn = 256, 2048, 512
+    torch.manual_seed(0)
+    Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
+    wt = mesh_per_die(mesh_device, [Ws[rank_of(axis, d)] for d in range(R * C)], ttnn.bfloat8_b,
+                      memory_config=ttnn.L1_MEMORY_CONFIG)
+    x, _ = group_x(mesh_device, axis, S, K // n)
+    with pytest.raises(ValueError):
+        amm().all_gather_matmul(x, wt, cluster_axis=axis)
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+def test_ag_swiglu_bias_refused(mesh_device, device_params, axis):
+    """F22 held (the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572): refused"""
+    n = ngroups(axis)[1]
+    S, K, h = 256, 5120, 1088
+    torch.manual_seed(0)
+    Wp = [torch.randn(K, 2 * h) / math.sqrt(K) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Wp, "bf8")
+    x, _ = group_x(mesh_device, axis, S, K // n)
+    b, _ = _bias(mesh_device, axis, n, 2 * h)
+    with pytest.raises(ValueError):
+        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
