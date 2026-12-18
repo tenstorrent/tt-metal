@@ -127,7 +127,7 @@ def main():
             pt = ttnn.to_device(ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
                                                 mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)), mesh)
             desc = dev.program(pt, stab, B)
-            io = [pt, dev.conv, dev.state, dev.hcb, dev.hcf, dev.ccb, dev.ccf, stab, dev.out]
+            io = dev.io(pt, stab)
             for _ in range(3):
                 ttnn.generic_op(io, desc)
             ttnn.synchronize_device(mesh)

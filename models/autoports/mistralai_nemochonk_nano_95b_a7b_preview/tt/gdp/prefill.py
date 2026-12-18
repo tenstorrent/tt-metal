@@ -29,13 +29,7 @@ def _cfg(fid=ttnn.MathFidelity.HiFi4):
     )
 
 
-class GdpState:
-    """Per-layer decode/prefill state on the mesh (both stages read and write it in place)."""
-
-    def __init__(self, mesh, slots):
-        self.mesh, self.slots = mesh, slots
-        self.conv = gd._shard0(mesh, [torch.zeros(slots, 3, gd.QKV_W)] * gd.TP, gd.BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
-        self.rec = gd._shard0(mesh, [torch.zeros(slots, H6, K, V)] * gd.TP, gd.FP32)
+GdpState = gd.GdpState
 
 
 class GdpPrefillWeights:

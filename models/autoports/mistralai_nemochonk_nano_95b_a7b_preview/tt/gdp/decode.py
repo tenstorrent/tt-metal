@@ -196,18 +196,27 @@ def _accessor(t):
     return list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
 
-class GdpDecode:
-    """Device tensors and the standalone program for one GDP block (weights of `w`) on a 1x4 mesh."""
+class GdpState:
+    """One layer's per-sequence state on the mesh, shared by decode and prefill (both update it in place):
+    conv [slots, 3, 4224] bf16 ROW_MAJOR, rec [slots, 6, 128, 64] fp32 TILE (S^T per head)."""
 
-    def __init__(self, mesh, w: GdpWeights, slots: int):
+    def __init__(self, mesh, slots):
         self.mesh, self.slots = mesh, slots
+        self.conv = _shard0(mesh, [torch.zeros(slots, 3, QKV_W)] * TP, BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.rec = _shard0(mesh, [torch.zeros(slots, H_LOCAL, K, V)] * TP, FP32)
+
+
+class GdpDecode:
+    """Device constants and the standalone program for one GDP block (weights of `w`) on a 1x4 mesh."""
+
+    def __init__(self, mesh, w: GdpWeights, slots: int | None = None, state: GdpState | None = None):
+        state = state or GdpState(mesh, slots)
+        self.mesh, self.slots, self.st = mesh, state.slots, state
         hb, hf = zip(*(head_consts(w, c) for c in range(TP)))
         self.hcb = _shard0(mesh, list(hb), BF16)
         self.hcf = _shard0(mesh, list(hf), FP32)
         self.ccb = _shard0(mesh, [const_tiles_bf16()] * TP, BF16)
         self.ccf = _shard0(mesh, [const_tiles_fp32()] * TP, FP32)
-        self.conv = _shard0(mesh, [torch.zeros(slots, 3, QKV_W)] * TP, BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
-        self.state = _shard0(mesh, [torch.zeros(slots * H_LOCAL * K, V)] * TP, FP32)
         self.out = ttnn.from_torch(
             torch.zeros(1, 1, 32, H_LOCAL * V), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh,
             memory_config=ttnn.L1_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
@@ -217,8 +226,8 @@ class GdpDecode:
     # host <-> device state (ARCH layouts) for tests and the prefill hand-off
     def set_state(self, slot, S, conv_hist):
         """S [24, 64, 128] fp32, conv_hist [3, 16896] (raw qkv rows, oldest first) of one sequence -> slot."""
-        st = ttnn.to_torch(self.state, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        cv = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        st = ttnn.to_torch(self.st.rec, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        cv = ttnn.to_torch(self.st.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         st = st.view(TP, self.slots, H_LOCAL, K, V)
         cv = cv.view(TP, self.slots, 3, QKV_W)
         for c in range(TP):
@@ -226,12 +235,12 @@ class GdpDecode:
                 H = c * H_LOCAL + h
                 st[c, slot, h] = S[H].T
                 cv[c, slot, :, proj_cols_of_head(h)] = conv_hist[:, local_channels(H)]
-        self.state = _shard0(self.mesh, [st[c].reshape(-1, V) for c in range(TP)], FP32)
-        self.conv = _shard0(self.mesh, [cv[c] for c in range(TP)], BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        self.st.rec = _shard0(self.mesh, [st[c] for c in range(TP)], FP32)
+        self.st.conv = _shard0(self.mesh, [cv[c] for c in range(TP)], BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     def get_state(self, slot):
-        st = ttnn.to_torch(self.state, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
-        cv = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        st = ttnn.to_torch(self.st.rec, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        cv = ttnn.to_torch(self.st.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         st = st.view(TP, self.slots, H_LOCAL, K, V)
         cv = cv.view(TP, self.slots, 3, QKV_W)
         S = torch.zeros(H_ALL, V, K)
@@ -267,10 +276,10 @@ class GdpDecode:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_PRJ, data_format=BF16, page_size=PRJ_BYTES)],
             )
         )
-        rd_t = [proj, self.conv, self.state, self.hcb, self.hcf, self.ccb, self.ccf, slot_tab]
+        rd_t = [proj, self.st.conv, self.st.rec, self.hcb, self.hcf, self.ccb, self.ccf, slot_tab]
         rd_cta = sum((_accessor(t) for t in rd_t), [])
         rd_addr = [t.buffer_address() for t in rd_t]
-        wr_t = [self.out, self.state, slot_tab]
+        wr_t = [self.out, self.st.rec, slot_tab]
         wr_cta = sum((_accessor(t) for t in wr_t), [])
         wr_addr = [t.buffer_address() for t in wr_t]
         reader = ttnn.KernelDescriptor(
@@ -302,10 +311,13 @@ class GdpDecode:
         )
         return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
 
+    def io(self, proj, slot_tab):
+        return [proj, self.st.conv, self.st.rec, self.hcb, self.hcf, self.ccb, self.ccf, slot_tab, self.out]
+
     def __call__(self, proj, slot_tab, batch):
         """proj: device [1,1,32,4640] bf16 (per chip), slot_tab: device [1,32] uint32. Returns self.out."""
         desc = self.program(proj, slot_tab, batch)
-        ttnn.generic_op([proj, self.conv, self.state, self.hcb, self.hcf, self.ccb, self.ccf, slot_tab, self.out], desc)
+        ttnn.generic_op(self.io(proj, slot_tab), desc)
         return self.out
 
 
