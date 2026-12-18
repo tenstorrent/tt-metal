@@ -13396,7 +13396,41 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   reads were done, and with a 2-3 entry ring each late block stalls the producer. Now every worker reads from block 0
   (MODE 0) and owners 0, 1, ... (MODE 1).
 
-**Validation** (to be filled from the device jobs).
+- **transpose_a natively (PIPE-3).** tt-metal accepts transpose_a over pipes (mcast_in0, interleaved [K, M] activation;
+  QB2 292977 PCC 0.999996) and refuses in0_column_offset (it needs tt's 2D config). pipe_in0.cpp TR reads (t, k) from
+  page k MR + t into the slot MODE 1 uses; compute.cpp AMM_IN0_TR transposes each block's MR x KB tiles from the raw
+  DFB `in0r` (resident, or a ring when streamed) into the in0 ring before its matmul (4 tiles per Dst acquire, L1
+  accumulation off for them, then the matmul's configuration back), the output block spilled (SPILL 1), as
+  mm2d_compute.cpp. Refused: gather_in0 (ring shards), a sharded or batched transposed activation.
+- **tt-metal's acceptance over pipes** (QB2 292977, ttacc.py; one subprocess per call, ttnn.linear unless noted):
+  untilize_out: ttnn.linear ignores it (its linear passes untilize_out=false; the output is TILE), so amm.linear does
+  too and amm.matmul honors it (round 2 checks ttnn.matmul's); activations: tt-metal refuses any activation string with
+  a sharded operand (matmul.cpp:312; the pipe weight is DRAM-sharded) and a fused_activation outside its KernelActivation
+  set (TT_THROW): automatmul's fused unary ops are beyond tt; PIPE-2 (mcast_in0, fuse_batch=False, batched): refused by
+  tt-metal (matmul_device_operation.cpp:2298, fuse_batch or batch 1): beyond tt, refusal kept; PIPE-4 DRAM
+  width-sharded activation: refused by tt-metal (a Metal 2.0 DFB needs an L1 tensor): beyond tt; height / block-sharded
+  and large M: the first probe's configs broke tt-metal's out_block_h = per_core_M rule, round 2 re-runs them.
+
+**Validation** (GCB4, 2026-12-18; open items at the end).
+- Offline (head 5b552453350 vs ed8c0d36464): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
+  accuracy stamped -0.009 / 0.064 (unchanged), krn audit 0 / 830 exposed fabric off and FABRIC_BIT=1, krn diff 0. Mock
+  JIT (mock P150) 30 / 30 pipe variants at ec4f5c1fe2b (unary ops incl. parameterized and pc.fused_activation, untilize
+  sharded / DRAM / L1 + bias, spilled gather untilize, streamed DRAM / shards / fabric bit / untilize, transpose_a plain
+  / streamed + untilize / fabric + abs).
+- Galaxy 292361 (a09u08, 689b50dd39e): test_pipe 50+ passed until tp_mix (the hang above), test_gcb 27 / 27, test_use
+  1 / 1. ABBA (trace of 200, tt / amm / amm / tt x 2): Llama-8B ring 64 o_proj 0.969, qkv 0.998, ff1 0.995; Llama-70B
+  TG ring 24 qkv 0.979, ff1 0.9995 (ff2: the harness's unpadded K was refused by tt-metal; K 3840 in the next round);
+  ring32_stream 1.010, mcast_pcn2 1.010, wk_mcast_r2 1.116 (the K-order fix); PCC = tt's everywhere. Race 100k: 0 bad
+  wk_gather / wk_gather swap / wk_mcast / wk_mcast swap / tp_stream.
+- QB2 292977 (p01t01, ed8c0d36464): test_pipe 61 / 63 (the 2 failures: sin, ill-conditioned at |x| ~ 30-100, replaced);
+  native abs / mish / square, untilize sharded / DRAM / L1, streamed DRAM / shards (+ untilize) all PCC 0.99999.
+  ABBA (one round): mcast_pcn2 0.871 (was 1.010), ring32_stream 1.005, wk_mcast_r2 1.061 (open, below). Race 100k 0 bad:
+  wk_mcast, wk_mcast swap, tp_mcast. Profiler zones (20 traced calls, both consumers) of the three cells kept in
+  out_292977/zones_*.csv.gz.
+- Open: wk_mcast_r2 (1.06 QB2): zones show tt's 16 workers all ending at ~29.2 k cycles, automatmul's ending from 19 k
+  to 31.5 k, each worker's pipe_in1 still running ~7-10 k cycles after its compute ended (before its output writes);
+  not yet attributed. ring32_stream 1.005-1.010 not attributed. GCB-1 (probe data from QB2 part B 292978). Part B /
+  Galaxy 292979 results.
 
 
 ## 3. Rejected or removed: do not retry
