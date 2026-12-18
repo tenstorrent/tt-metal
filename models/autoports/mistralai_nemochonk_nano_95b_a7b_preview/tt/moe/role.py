@@ -88,7 +88,7 @@ class MoEResident:
         self.LT = self.EPC // 32
         self.tb32, self.tb16 = tile_bytes(ttnn.float32, self.R), tile_bytes(ttnn.bfloat16, self.R)
         R, RT, TP, B = self.R, self.RT, self.TP, batch
-        sizes = {"logits": RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * NSUB_MAX * REC,
+        sizes = {"logits": 2 * RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * NSUB_MAX * REC,
                  "routes": B * ROUTE, "acc": TP * RT * self.S * self.tb32, "stats": TP * RT * self.tb32}
         self.sizes = sizes
         self.cores = grid_cores(mesh)
@@ -235,7 +235,7 @@ class MoEDecode:
     """
 
     def __init__(self, prog, res: MoEResident, w: MoEDecodeWeights, *, router_cores, expert_cores, combine_cores,
-                 logits_count, x_count, up_act_dest, pos_addr=0, link=0, name="moe", hifi=False):
+                 logits_count, x_count, up_act_dest, pos_addr=0, link=0, name="moe", hifi=False, gate_parts=1):
         mesh = prog.mesh
         self.prog, self.res, self.w = prog, res, w
         R, RT, B, TP, S, EPC, LT = res.R, res.RT, res.B, res.TP, res.S, res.EPC, res.LT
@@ -275,7 +275,11 @@ class MoEDecode:
         f32, bf16, u32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
         T = (R, 32)
         self._addr, land_cb = {}, {}
-        lspec = {"logits": (rt_c, f32, RT * LT, T, None), "x": (ex, bf16, RT * 24, T, None),
+        GP = self.gate_parts = gate_parts  # J_gate partial planes (K-split), summed by the routers
+        assert GP in (1, 2, 4) and (not res.resident or GP <= 2)
+        self.logits_plane = RT * LT * tb32  # bytes between partial planes: partial p of tile n, row tile rt at
+        # addr("logits") + res.logits_off(n, rt) + p * logits_plane; logits_count must count every partial
+        lspec = {"logits": (rt_c, f32, GP * RT * LT, T, None), "x": (ex, bf16, RT * 24, T, None),
                  "cand": ((), u32, TP * B * NSUB, (32, 32), REC), "routes": ((), u32, B, (32, 32), ROUTE),
                  "acc": ([red], f32, TP * RT * S, T, None), "stats": ([red], f32, TP * RT, T, None)}
         for k, (cons, dt, pages, tl, page) in lspec.items():
@@ -332,7 +336,7 @@ class MoEDecode:
 
         prog.add_role(Role(
             f"{n}.router", f"{KDIR}/moe_router_role.cpp",
-            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_NSUB": NSUB,
+            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_NSUB": NSUB, "moe_GP": GP,
              "moe_cb_logit": cb_logit,
              "moe_cb_bias": cb_bias, "moe_cb_p": cb_p, "moe_cb_key": cb_key, "moe_cb_scr": cb_rscr},
             [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True, defines=list(SFPU_DEFINES),

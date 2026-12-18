@@ -33,6 +33,9 @@ constexpr uint32_t TP = get_named_compile_time_arg_val("moe_TP");
 constexpr uint32_t LT = get_named_compile_time_arg_val("moe_LT");  // logit tiles per row tile (EPC / 32)
 constexpr uint32_t NSUB = get_named_compile_time_arg_val("moe_NSUB");  // sub-routers per token
 constexpr uint32_t LTS = LT / NSUB;                                    // logit tiles per sub-router
+// gate partial planes (J_gate K-split over GP cores): plane p of the logits landing at p * RT * LT tiles; summed here
+constexpr uint32_t GP = get_named_compile_time_arg_val("moe_GP");
+constexpr uint32_t PASS = 4 / GP;  // logit tiles per DEST pass (partials of tile q in q + PASS * p)
 constexpr uint32_t cb_logit = get_named_compile_time_arg_val("moe_cb_logit");
 constexpr uint32_t cb_bias = get_named_compile_time_arg_val("moe_cb_bias");
 constexpr uint32_t cb_p = get_named_compile_time_arg_val("moe_cb_p");
@@ -62,24 +65,35 @@ void kernel_main() {
     tr.mark(0x101);
     noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_logit)), n_logit);
     tr.mark(0x102);
-    cb_reserve_back(cb_logit, RT * LT);
-    cb_push_back(cb_logit, RT * LT);
+    cb_reserve_back(cb_logit, GP * RT * LT);
+    cb_push_back(cb_logit, GP * RT * LT);
 #elif defined(COMPILE_FOR_TRISC)
     const uint32_t rt = get_arg_val<uint32_t>(0);
     const uint32_t sub = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup(cb_logit, cb_bias, cb_p);
     cb_wait_front(cb_bias, LT);
-    cb_wait_front(cb_logit, RT * LT);
+    cb_wait_front(cb_logit, GP * RT * LT);
     tr.mark(0x301);
     cb_reserve_back(cb_p, LTS);
     cb_reserve_back(cb_key, LTS);
-    // full-sync DEST: up to 4 logit tiles in 0..3, their bias tiles in 4..7 -> p in 0..3, key = p + bias in 4..7
-    for (uint32_t j0 = 0; j0 < LTS; j0 += 4) {
-        const uint32_t nj = LTS - j0 < 4 ? LTS - j0 : 4;
+    // full-sync DEST: up to PASS logit tiles in 0..PASS-1 (their other gate partials in q + PASS * p, summed into q),
+    // bias tiles in 4.. -> p in 0.., key = p + bias in 4..
+    for (uint32_t j0 = 0; j0 < LTS; j0 += PASS) {
+        const uint32_t nj = LTS - j0 < PASS ? LTS - j0 : PASS;
         tile_regs_acquire();
         copy_init(cb_logit);
-        for (uint32_t q = 0; q < nj; ++q) {
-            copy_tile(cb_logit, rt * LT + sub * LTS + j0 + q, q);
+        for (uint32_t gp = 0; gp < GP; ++gp) {
+            for (uint32_t q = 0; q < nj; ++q) {
+                copy_tile(cb_logit, gp * RT * LT + rt * LT + sub * LTS + j0 + q, q + PASS * gp);
+            }
+        }
+        if constexpr (GP > 1) {
+            MATH(moe_sfpu::init());
+            for (uint32_t gp = 1; gp < GP; ++gp) {
+                for (uint32_t q = 0; q < nj; ++q) {
+                    MATH(moe_sfpu::add_to<moe_sfpu::it_for<R>>(q + PASS * gp, q));
+                }
+            }
         }
         copy_init(cb_bias);
         for (uint32_t q = 0; q < nj; ++q) {
