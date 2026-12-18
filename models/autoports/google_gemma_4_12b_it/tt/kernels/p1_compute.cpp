@@ -22,6 +22,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/debug/kernel_profiler.hpp"
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
 constexpr uint32_t cb_w = get_compile_time_arg_val(1);
@@ -76,25 +77,31 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_y);
 
     // ---- projection: 2 tiles per unit, K = 120
-    cb_wait_front(cb_x, KTX);
-    reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
-    pack_reconfig_data_format(cb_y);
-    matmul_init(cb_x, cb_w);
-    for (uint32_t t = 0; t < NT; ++t) {
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < KTX; ++k) {
-            matmul_tiles(cb_x, cb_w, k, wtile(), 0);
+    {
+        DeviceZoneScopedN("P1-WX");
+        cb_wait_front(cb_x, KTX);
+    }
+    {
+        DeviceZoneScopedN("P1-MM");
+        reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
+        pack_reconfig_data_format(cb_y);
+        matmul_init(cb_x, cb_w);
+        for (uint32_t t = 0; t < NT; ++t) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < KTX; ++k) {
+                matmul_tiles(cb_x, cb_w, k, wtile(), 0);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_one(0, cb_y);
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_one(0, cb_y);
-        tile_regs_release();
+        if (have && ri == BT) {
+            cb_pop_front(cb_w, BT);
+            have = false;
+        }
+        cb_pop_front(cb_x, KTX);
     }
-    if (have && ri == BT) {
-        cb_pop_front(cb_w, BT);
-        have = false;
-    }
-    cb_pop_front(cb_x, KTX);
 
     // ---- squares and per-head partial sums of squares
     cb_wait_front(cb_y, NT);
@@ -131,7 +138,11 @@ void kernel_main() {
     cb_pop_front(cb_sq, NT);
 
     // ---- normalize, gamma, rope
-    cb_wait_front(cb_rinv, NH);
+    {
+        DeviceZoneScopedN("P1-WRINV");
+        cb_wait_front(cb_rinv, NH);
+    }
+    DeviceZoneScopedN("P1-ROPE");
     cb_wait_front(cb_gam, NT);
     cb_wait_front(cb_cos, U);
     cb_wait_front(cb_sin, U);

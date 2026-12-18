@@ -22,6 +22,7 @@
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/geglu_tanh.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/debug/kernel_profiler.hpp"
 
 constexpr uint32_t cb_a = get_compile_time_arg_val(0);
 constexpr uint32_t cb_w = get_compile_time_arg_val(1);
@@ -166,15 +167,24 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a, cb_w, cb_out);
 
     // ---- O projection
-    mm_cols(cb_a, KTO);
+    {
+        DeviceZoneScopedN("P4-O");
+        mm_cols(cb_a, KTO);
+    }
     cb_pop_front(cb_a, KTO);
     cb_wait_front(cb_a, KTH - KTO);  // filler: realign cb_a to its base for the down stage
     cb_pop_front(cb_a, KTH - KTO);
 
     // ---- all-reduce 1, post-attn norm, residual
-    ar_add_sumsq();
+    {
+        DeviceZoneScopedN("P4-AR1");
+        ar_add_sumsq();
+    }
     sumsq_from_sq();
-    cb_wait_front(cb_rinv, 1);
+    {
+        DeviceZoneScopedN("P4-RINV1");
+        cb_wait_front(cb_rinv, 1);
+    }
     cb_wait_front(cb_xres, NC);
     cb_wait_front(cb_gam, 2 * NC);
     for (uint32_t i = 0; i < NC; ++i) {
@@ -215,57 +225,76 @@ void kernel_main() {
     sumsq_from_sq();
 
     // ---- gate/up + gelu
-    cb_wait_front(cb_x, KTX);
-    for (uint32_t p = 0; p < NP; ++p) {
-        reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
-        pack_reconfig_data_format(cb_gu);
-        matmul_init(cb_x, cb_w);
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < KTX; ++k) {
-            matmul_tiles(cb_x, cb_w, k, wtile(), 0);
-        }
-        for (uint32_t k = 0; k < KTX; ++k) {
-            matmul_tiles(cb_x, cb_w, k, wtile(), 1);
-        }
-        tile_regs_commit();
-        cb_reserve_back(cb_gu, 2);
-        tile_regs_wait();
-        pack_tile(0, cb_gu);
-        pack_tile(1, cb_gu);
-        tile_regs_release();
-        cb_push_back(cb_gu, 2);
-        if (p == 0) {
-            cb_wait_front(cb_rinv, 1);
-        }
-        cb_wait_front(cb_gu, 2);
-        tile_regs_acquire();
-        reconfig_data_format(cb_gu, cb_rinv);
-        mul_init(cb_gu, cb_rinv);
-        mul_tiles(cb_gu, cb_rinv, 0, 0, 0);
-        mul_tiles(cb_gu, cb_rinv, 1, 0, 1);
-        geglu_tanh_tile_init<true>();
-        geglu_tanh_tile<true>(0, 1, 2);
-        tile_regs_commit();
-        pack_reconfig_data_format(cb_h);
-        cb_reserve_back(cb_h, 1);
-        tile_regs_wait();
-        pack_tile(2, cb_h);
-        tile_regs_release();
-        cb_push_back(cb_h, 1);
-        cb_pop_front(cb_gu, 2);
+    {
+        DeviceZoneScopedN("P4-WX");
+        cb_wait_front(cb_x, KTX);
     }
-    ring_flush();
-    cb_pop_front(cb_rinv, 1);
-    cb_pop_front(cb_x, KTX);
+    {
+        DeviceZoneScopedN("P4-GU");
+        for (uint32_t p = 0; p < NP; ++p) {
+            reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
+            pack_reconfig_data_format(cb_gu);
+            matmul_init(cb_x, cb_w);
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < KTX; ++k) {
+                matmul_tiles(cb_x, cb_w, k, wtile(), 0);
+            }
+            for (uint32_t k = 0; k < KTX; ++k) {
+                matmul_tiles(cb_x, cb_w, k, wtile(), 1);
+            }
+            tile_regs_commit();
+            cb_reserve_back(cb_gu, 2);
+            tile_regs_wait();
+            pack_tile(0, cb_gu);
+            pack_tile(1, cb_gu);
+            tile_regs_release();
+            cb_push_back(cb_gu, 2);
+            if (p == 0) {
+                cb_wait_front(cb_rinv, 1);
+            }
+            cb_wait_front(cb_gu, 2);
+            tile_regs_acquire();
+            reconfig_data_format(cb_gu, cb_rinv);
+            mul_init(cb_gu, cb_rinv);
+            mul_tiles(cb_gu, cb_rinv, 0, 0, 0);
+            mul_tiles(cb_gu, cb_rinv, 1, 0, 1);
+            geglu_tanh_tile_init<true>();
+            geglu_tanh_tile<true>(0, 1, 2);
+            tile_regs_commit();
+            pack_reconfig_data_format(cb_h);
+            cb_reserve_back(cb_h, 1);
+            tile_regs_wait();
+            pack_tile(2, cb_h);
+            tile_regs_release();
+            cb_push_back(cb_h, 1);
+            cb_pop_front(cb_gu, 2);
+        }
+        ring_flush();
+        cb_pop_front(cb_rinv, 1);
+        cb_pop_front(cb_x, KTX);
+    }
 
     // ---- down
-    mm_cols(cb_a, KTH);
+    {
+        DeviceZoneScopedN("P4-WH");
+        cb_wait_front(cb_a, 1);
+    }
+    {
+        DeviceZoneScopedN("P4-D");
+        mm_cols(cb_a, KTH);
+    }
     cb_pop_front(cb_a, KTH);
 
     // ---- all-reduce 2, post-ff norm, residual, layer scalar
-    ar_add_sumsq();
+    {
+        DeviceZoneScopedN("P4-AR2");
+        ar_add_sumsq();
+    }
     sumsq_from_sq();
-    cb_wait_front(cb_rinv, 1);
+    {
+        DeviceZoneScopedN("P4-RINV2");
+        cb_wait_front(cb_rinv, 1);
+    }
     cb_wait_front(cb_x1s, NC);
     for (uint32_t i = 0; i < NC; ++i) {
         tile_regs_acquire();
