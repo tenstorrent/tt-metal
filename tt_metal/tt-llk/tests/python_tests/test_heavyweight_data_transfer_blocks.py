@@ -39,6 +39,15 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.storage import (
     to_dest_storage,
     truncate_mantissa,
 )
+from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import (
+    AbsMod1,
+    CastMod1,
+    EnccMod1,
+    GtMod1,
+    Mod0,
+    RoundingMode,
+    StochRndMod1,
+)
 from helpers.llk_params import (
     DestAccumulation,
     MathFidelity,
@@ -46,6 +55,7 @@ from helpers.llk_params import (
     PackerReluType,
     StochasticRounding,
     Transpose,
+    format_dict,
 )
 from helpers.tilize_untilize import untilize_block
 
@@ -1256,67 +1266,166 @@ def test_only_quasar_schedules_phases_by_format(blocks):
 # ----------------------------------------------------------------------
 
 
-def test_an_sfpu_store_to_float16_b_keeps_the_top_16_bits():
-    """1 + 2^-7 + 2^-8 + 2^-20 is above the tie, so rounding would go up. The
-    store truncates and keeps 1 + 2^-7."""
-    lreg = torch.tensor([1.0 + 2**-7 + 2**-8 + 2**-20], dtype=torch.float32)
-    stored = QUASAR.sfpu_store(lreg, DataFormat.Float16_b)
-    assert stored.dtype == torch.bfloat16
-    assert stored.float().item() == 1.0 + 2**-7
+def _vector_unit(passes=1):
+    """A reset Vector Unit on an empty Dst."""
+    dst = QUASAR.sfpu_dst()
+    return dst, QUASAR.sfpu_vector_unit(dst, passes)
 
 
-def test_an_sfpu_store_refuses_an_integer_its_format_cannot_hold():
-    with pytest.raises(  # allow-pytest.raises: host-only test
-        ValueError, match="round"
-    ):  # allow-pytest.raises: host-only test
-        QUASAR.sfpu_store(torch.tensor([128]), DataFormat.Int8)
+def _fp32_bits(value):
+    return int(torch.tensor(value, dtype=torch.float32).view(torch.int32)) & 0xFFFFFFFF
+
+
+def _lane0(vu, vd=0):
+    return int(vu.lreg[vd][0, 0])
 
 
 @pytest.mark.parametrize(
-    "value, target, expected",
+    "dest_format, values",
     [
-        (0.5, DataFormat.UInt16, 0),
-        (3.5, DataFormat.UInt16, 4),
-        (100.5, DataFormat.UInt16, 100),
-        (2.503, DataFormat.UInt16, 3),
-        (65535.5, DataFormat.UInt16, 65535),
-        (float("inf"), DataFormat.UInt16, 65535),
-        (-200.0, DataFormat.Int8, -127),
-        (-2.5, DataFormat.Int16, -2),
-        (32767.5, DataFormat.Int32, 32768),
+        (DataFormat.Float32, [1.0, -2.5, 3.0e-38, float("inf")]),
+        (DataFormat.Float16_b, [1.0, -2.5, 0.0078125, -0.0]),
+        (DataFormat.Int32, [0, -1, 2**31 - 1, -(2**31)]),
+        (DataFormat.Int16, [0, -1, 32767, -32767]),
+        (DataFormat.UInt16, [0, 1, 65535, 40000]),
+        (DataFormat.Int8, [0, -1, 127, -127]),
+        (DataFormat.UInt8, [0, 1, 255, 128]),
     ],
 )
-def test_an_sfpu_round_from_float_goes_to_nearest_even_and_saturates(
-    value, target, expected
+def test_dst_cells_read_back_the_values_written(dest_format, values):
+    dst = QUASAR.sfpu_dst()
+    tile = torch.tensor(values * 4, dtype=format_dict[dest_format])
+    dst.write_values(tile, dest_format)
+    assert torch.equal(dst.read_values(dest_format, 16), tile)
+
+
+def test_dst_keeps_an_fp32_as_an_encoded_high_cell_and_a_low_cell_256_rows_on():
+    """1 + 2**-23 is 0x3F800001. The high half 0x3F80 sits as Sign,Man,Exp."""
+    dst = QUASAR.sfpu_dst()
+    dst.write_values(torch.tensor([1.0 + 2**-23] * 16), DataFormat.Float32)
+    assert int(dst.bits[0, 0]) == 0x007F
+    assert int(dst.bits[256, 0]) == 0x0001
+
+
+def test_dst_reads_an_int32_word_as_sign_magnitude_when_asked():
+    dst = QUASAR.sfpu_dst()
+    dst.write_values(torch.tensor([-(2**31) + 5] * 16), DataFormat.Int32)
+    assert dst.read_values(DataFormat.Int32, 16, sign_magnitude=True)[0] == -5
+
+
+def test_sfpload_reads_four_rows_of_alternate_columns():
+    """Lane L reads row L // 8 and column 2 * (L % 8), plus one at address 2."""
+    dst, vu = _vector_unit(passes=2)
+    dst.write_values(torch.arange(64, dtype=torch.int32), DataFormat.Int32)
+    vu.sfpload(0, Mod0.INT32, torch.tensor([0, 2]))
+    lanes = torch.arange(32)
+    even = (lanes // 8) * 16 + (lanes % 8) * 2
+    assert vu.lreg[0][0].tolist() == even.tolist()
+    assert vu.lreg[0][1].tolist() == (even + 1).tolist()
+
+
+def test_sfpstore_of_bf16_truncates():
+    """1 + 2**-7 + 2**-8 + 2**-20 is above the tie, so rounding would go up. The
+    store keeps the top 16 bits, 1 + 2**-7."""
+    dst, vu = _vector_unit()
+    vu.lreg[0] = _fp32_bits(1.0 + 2**-7 + 2**-8 + 2**-20)
+    vu.sfpstore(0, Mod0.BF16, torch.tensor([0]))
+    assert dst.read_values(DataFormat.Float16_b, 16)[0].item() == 1.0 + 2**-7
+
+
+def test_sfpstore_of_int16_wraps_rather_than_saturating():
+    dst, vu = _vector_unit()
+    vu.lreg[0] = 70000
+    vu.sfpstore(0, Mod0.UINT16, torch.tensor([0]))
+    assert dst.read_values(DataFormat.UInt16, 16)[0] == 70000 - 65536
+
+
+@pytest.mark.parametrize(
+    "value, mode, expected",
+    [
+        (0.5, StochRndMod1.FP32_TO_UINT16, 0),
+        (3.5, StochRndMod1.FP32_TO_UINT16, 4),
+        (2.503, StochRndMod1.FP32_TO_UINT16, 3),
+        (65535.5, StochRndMod1.FP32_TO_UINT16, 65535),
+        (float("inf"), StochRndMod1.FP32_TO_UINT16, 65535),
+        (float("nan"), StochRndMod1.FP32_TO_UINT16, 0),
+        (-200.0, StochRndMod1.FP32_TO_INT8, 0x8000007F),
+        (-2.5, StochRndMod1.FP32_TO_INT16, 0x80000002),
+        (-0.3, StochRndMod1.FP32_TO_INT8, 0x80000000),
+        (-7.0, StochRndMod1.FP32_TO_UINT8, 7),
+    ],
+)
+def test_sfpstochrnd_float_to_int_rounds_to_nearest_even_and_saturates(
+    value, mode, expected
 ):
-    """The ties and saturations the Quasar edge-case tests pin on the device,
-    with Int8 sign-magnitude, so -127 and not -128."""
-    lreg = QUASAR.sfpu_load(torch.tensor([value], dtype=torch.float32))
-    assert QUASAR.sfpu_round(lreg, target).tolist() == [expected]
+    """Sign-magnitude results, so Int8 stops at -127 and a negative zero keeps
+    its sign. An unsigned result drops the sign, which is why the kernel takes
+    a ReLU first."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = _fp32_bits(value)
+    vu.sfpstochrnd(RoundingMode.NEAREST, 0, 9, 0, 1, mode)
+    assert _lane0(vu, 1) == expected
 
 
-def test_an_sfpu_round_narrows_an_integer_only_to_8_bits():
-    lreg = QUASAR.sfpu_load(torch.tensor([200, -200], dtype=torch.int32))
-    assert QUASAR.sfpu_round(lreg, DataFormat.Int8).tolist() == [127, -127]
+def test_sfpstochrnd_to_fp16b_rounds_ties_to_even():
+    """257 and 259 are bf16 ties, which go to 256 and 260."""
+    _, vu = _vector_unit(passes=2)
+    vu.lreg[0][0] = _fp32_bits(257.0)
+    vu.lreg[0][1] = _fp32_bits(259.0)
+    vu.sfpstochrnd(RoundingMode.NEAREST, 0, 9, 0, 0, StochRndMod1.FP32_TO_FP16B)
+    assert vu.lreg[0][:, 0].tolist() == [_fp32_bits(256.0), _fp32_bits(260.0)]
+
+
+@pytest.mark.parametrize(
+    "value, mode, expected",
+    [
+        (2**24 + 1, CastMod1.SM32_TO_FP32_RNE, _fp32_bits(2.0**24)),
+        (2**24 + 3, CastMod1.SM32_TO_FP32_RNE, _fp32_bits(2.0**24 + 4)),
+        (0x80000005, CastMod1.SM32_TO_FP32_RNE, _fp32_bits(-5.0)),
+        (0x80000005, CastMod1.SM32_TO_INT32, (-5) & 0xFFFFFFFF),
+        (0x80000000, CastMod1.SM32_TO_INT32, 0),
+        (0x80000000, CastMod1.INT32_TO_SM32, 0xFFFFFFFF),
+        ((-5) & 0xFFFFFFFF, CastMod1.INT32_TO_SM32, 0x80000005),
+        (_fp32_bits(32767.5), CastMod1.FP32_TO_SM32_RNE, 32768),
+        (_fp32_bits(-1.0e10), CastMod1.FP32_TO_SM32_RNE, 0xFFFFFFFF),
+    ],
+)
+def test_sfpcast_converts_as_quasar_does(value, mode, expected):
+    _, vu = _vector_unit()
+    vu.lreg[0] = value
+    vu.sfpcast(0, 1, mode)
+    assert _lane0(vu, 1) == expected
+
+
+def test_sfpabs_saturates_the_most_negative_integer_and_keeps_a_negative_nan():
+    _, vu = _vector_unit(passes=2)
+    vu.lreg[0][0] = 0x80000000
+    vu.lreg[0][1] = 0xFFC00000
+    vu.sfpabs(0, 1, AbsMod1.INT)
+    vu.sfpabs(0, 2, AbsMod1.FLOAT)
+    assert int(vu.lreg[1][0, 0]) == 0x7FFFFFFF
+    assert int(vu.lreg[2][1, 0]) == 0xFFC00000
+
+
+def test_lanes_follow_their_flags_once_enabled():
+    """The kernel's v_if(value < 0) { value = 0 }: SFPGT sets the flags, the
+    SFPMOV writes only flagged lanes, and SFPENCC sets every flag again."""
+    _, vu = _vector_unit()
+    vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
+    vu.lreg[0] = torch.where(torch.arange(32) % 2 == 0, -3, 4) & 0xFFFFFFFF
+    vu.sfpgt(False, 0, 9, GtMod1.SET_CC)
+    vu.sfpmov(9, 0, 0)
+    vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
+    assert vu.lreg[0][0, :4].tolist() == [0, 4, 0, 4]
+    assert bool(vu.lane_enabled().all())
+
+
+def test_sfpu_rounding_with_the_prng_is_refused():
+    _, vu = _vector_unit()
     with pytest.raises(  # allow-pytest.raises: host-only test
-        ValueError, match="8-bit"
+        ValueError, match="PRNG"
     ):  # allow-pytest.raises: host-only test
-        QUASAR.sfpu_round(lreg, DataFormat.Int16)
-
-
-def test_an_sfpu_round_to_float16_b_goes_to_nearest_even():
-    """257 and 259 are ties in bf16 and go to the even neighbours 256 and 260."""
-    lreg = QUASAR.sfpu_cast_int_to_float(
-        QUASAR.sfpu_load(torch.tensor([257, 259, -257], dtype=torch.int32))
-    )
-    rounded = QUASAR.sfpu_round(lreg, DataFormat.Float16_b)
-    assert rounded.tolist() == [256.0, 260.0, -256.0]
-
-
-def test_an_sfpu_cast_of_a_wide_integer_rounds_to_nearest_even():
-    """2^24 + 1 is a tie in fp32 and goes to 2^24. 2^24 + 3 goes up to 2^24 + 4."""
-    lreg = QUASAR.sfpu_load(torch.tensor([2**24 + 1, 2**24 + 3], dtype=torch.int32))
-    assert QUASAR.sfpu_cast_int_to_float(lreg).tolist() == [2.0**24, 2.0**24 + 4]
+        vu.sfpstochrnd(RoundingMode.STOCH, 0, 9, 0, 0, StochRndMod1.FP32_TO_INT8)
 
 
 @pytest.mark.parametrize("blocks", [WORMHOLE, BLACKHOLE], ids=_arch_id)
@@ -1324,4 +1433,4 @@ def test_only_quasar_models_the_sfpu(blocks):
     with pytest.raises(  # allow-pytest.raises: host-only test
         ValueError, match="SFPU is not modelled"
     ):  # allow-pytest.raises: host-only test
-        blocks.sfpu_load(torch.zeros(1))
+        blocks.sfpu_dst()
