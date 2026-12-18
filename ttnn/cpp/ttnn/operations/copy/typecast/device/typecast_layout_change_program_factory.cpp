@@ -133,11 +133,13 @@ bool can_fuse_typecast_layout_change(const Tensor& input, const TensorSpec& outp
             shape[-1] * layout_change::element_size(row_major_spec.data_type())) {
         return false;
     }
+    const auto* device = input.device();
+    TT_FATAL(device != nullptr, "Typecast input must be allocated on device");
     const auto geometry = layout_change::block_geometry(
         shape,
         row_major_spec.data_type(),
         row_major_spec.memory_config(),
-        experimental::get_device_properties(*input.device()));
+        experimental::get_device_properties(*device));
     return geometry.block_width_tiles != 0;
 }
 

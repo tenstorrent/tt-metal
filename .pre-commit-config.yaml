@@ -63,7 +63,7 @@ repos:
       files: ^ttnn/cpp/ttnn/operations/.*\.(cpp|hpp)$
       # hal:: reads the default context, which can be another arch than a device opened from its own MetalEnv.
       # Override on the same line:  hal::get_l1_alignment();  // hal-allow: <why>
-      entry: '^(?!\s*//).*hal::get_(l1|dram)_alignment\(\)(?!.*hal-allow)'
+      entry: '^(?:(?!//).)*hal::get_(l1|dram)_alignment\b(?!.*hal-allow)'
 - repo: local
   hooks:
     # models/tt_transformers moved to models/ttt_compat. Its import path is aliased
