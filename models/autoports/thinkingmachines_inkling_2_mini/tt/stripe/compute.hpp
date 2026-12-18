@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "../controller/compute.hpp"
+#ifdef INK_CTRL_PLANES
+#include "../controller/split.hpp"
+#endif
 #if defined(INK_STRIPE_PLANES) && defined(INK_WIDE_PIPE) && defined(INK_SHARED_COEFF) && defined(INK_STRIPE_REUSE) && \
     defined(INK_STRIPE_VECTOR)
 #define INK_TILED_PRODUCTS
@@ -629,11 +632,19 @@ inline void compute(
 #ifdef INK_TINY_DOWN
             reconfig_full_operand<SrcOrder::Reverse>(9, 15);
             pack_reconfig_data_format<true>(52);
+#ifdef INK_CTRL_PLANES
+            control::split_project<9, 15, 52, 36, 6, INK_CTRL_PLANES>();
+#else
             project<9, 15, 52, 36, 6>();
+#endif
 #elif defined(INK_TILED_PAIR)
             reconfig_data_format<SrcOrder::Reverse>(9, 15);
             pack_reconfig_data_format(16);
+#ifdef INK_CTRL_PLANES
+            control::split_project<9, 15, 16, 36, 6, INK_CTRL_PLANES>();
+#else
             project<9, 15, 16, 36, 6>();
+#endif
 #else
             x.wait_front(36);
             tiled.reserve_back(36);
@@ -698,7 +709,9 @@ inline void compute(
         low.push_back(2);
         gather.pop_front(8);
         low.wait_front(2);
+#ifndef INK_CTRL_PLANES
         weights.wait_front(12);
+#endif
 #ifdef INK_TINY_DOWN
         reconfig_full_operand<SrcOrder::Reverse>(14, 15);
         pack_reconfig_data_format<true>(11);
@@ -710,11 +723,25 @@ inline void compute(
         for (unsigned half = 0; half < 2; ++half) {
             up.reserve_back(3);
             tile_regs_acquire();
+#ifdef INK_CTRL_PLANES
+            // Six tiles per pass fit the same weight ring as the down
+            // stream. Keep all three output columns live until activation.
+            for (unsigned pass = 0; pass < INK_CTRL_PLANES; ++pass) {
+                weights.wait_front(6);
+                for (unsigned t = 0; t < 3; ++t) {
+                    for (unsigned k = 0; k < 2; ++k) {
+                        matmul_block(14, 15, k, t * 2 + k, t, 0, 1, 1, 1);
+                    }
+                }
+                weights.pop_front(6);
+            }
+#else
             for (unsigned t = 0; t < 3; ++t) {
                 for (unsigned k = 0; k < 2; ++k) {
                     matmul_block(14, 15, k, half * 6 + t * 2 + k, t, 0, 1, 1, 1);
                 }
             }
+#endif
 #ifdef INK_CTRL_SFPU
             binop_with_scalar_tile_init();
             for (unsigned t = 0; t < 3; ++t) {
@@ -736,7 +763,9 @@ inline void compute(
             pack_mark(9 + half);
         }
         low.pop_front(2);
+#ifndef INK_CTRL_PLANES
         weights.pop_front(12);
+#endif
         up.wait_front(6);
         scratch.reserve_back(1);
         auto gates = up.get_tile_address(0);

@@ -7,9 +7,13 @@ import ttnn
 from ..layer import buffer, kernel, workers
 
 
-def project(mesh, x, w, out, *, low=None):
+def project(mesh, x, w, out, *, low=None, planes=1):
     extra = [] if low is None else [low]
     flags = [("INKLING_LOW_WO", "1")] if extra else []
+    if planes != 1:
+        if planes not in (2, 4, 8) or not extra:
+            raise ValueError("Expected corrected WO inputs for two, four or eight planes")
+        flags.append(("INK_WO_PLANES", str(planes)))
     rows = x.shape[0]
     assert rows % 32 == 0 and 32 <= rows <= 2048
     assert x.shape[1] == 768 and tuple(out.shape) == (rows, 2304)
@@ -51,8 +55,9 @@ def project(mesh, x, w, out, *, low=None):
             kernel(name, cores, [], cfg, [(c, [b]) for c in coords], flags),
         ],
         cbs=[
-            buffer(cores, 0, ttnn.bfloat16, 384),
-            buffer(cores, 1, ttnn.bfloat16, 24),
+            # With eight passes keep one full 24x8 activation wave.
+            buffer(cores, 0, ttnn.bfloat16, 192 if planes == 8 else 384),
+            buffer(cores, 1, ttnn.bfloat16, 24 * planes),
             buffer(cores, 2, ttnn.bfloat16, 8),
             buffer(cores, 16, ttnn.float32, 16),
             *([buffer(cores, 17, ttnn.float32, 8)] if extra else []),

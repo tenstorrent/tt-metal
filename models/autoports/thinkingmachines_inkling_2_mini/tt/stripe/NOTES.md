@@ -546,3 +546,44 @@ with the rest of the model fixed at 18ecf1a5448 checked builds without
 the new diagnostic flags. All 25 sets of native instruction words matched
 across B1 tiny, B16, wide QKV, wide MLP and distributed kernels. This
 check used the five offline RISC builds per configuration.
+
+## Diagnostic dense projection precision
+
+Start 22:22 UTC. Estimate 0.18 agent h and 0.045 device h for the joint
+prefill and decode path. The lane-separated QKV and top-eight experiments
+motivate checking the attention output matrix and both controller matrices.
+Use tt.controller.planes.configure(net, checkpoint, n) with 2, 4 or 8
+passes on a diagnostic backbone before preparing any traces. A value of 1
+leaves the original weights intact. No serving defaults change. In the
+isolated decoder probe the option is --dense-planes.
+
+For n=8 each within-cycle sum sees a single nonzero contraction lane. Both
+the upper BF16 term and the BF16 residual multiply the same masked weights.
+Keep both FP32 accumulators live across all passes. Decoder WO uses 8-tile
+bursts on CB1, and wide WO retains the 192-tile matrix through the prompt.
+At n=8 reduce wide CB0 to one complete 24×8 tile wave. The four controller
+banks stay in branch order with 8 down shard streams and 24 pairs of up
+streams per branch. Stream six tiles per pass chunk via CB15. The two up
+halves accumulate all passes before the gate activation. Expanded banks
+select the ordinary striped front, separate WO projection and TP reduction.
+Disable early controller reads on these banks since blocking on CB15
+before TP release would stall the consumers waiting on the residual.
+
+Per rank, 24 WO banks of 3.54 MB plus 12 controller banks of 4.72 MB
+add 990.9 MB at eight passes. For a 48-visit decode, the extra read payload
+is 1.982 GB at B1 with one MLP group and 2.378 GB at B16 with three groups.
+At 512 GB/s that adds 3.87 and 4.64 ms to the DRAM floors. These figures
+exclude QKV, router and expert expansions. At 2048 prompt rows, the
+replicated controller path adds 7 × 128 × 24 × 4.72 MB of reads and
+the stationary WO adds 7 × 48 × 3.54 MB. The extra DRAM floor is 200 ms.
+The busiest WO worker adds 7 × 64 × 2 × 24 tile products at each of 48
+visits. The busiest down and up worker adds 7 × 128 × 48 products at each
+of 24 visits. At 64 cycles per product and 1350 MHz these add 49 ms each
+to the compute floors. Actual overlap and latency require measurements.
+
+CPU checks with the checkpoint at physical layers 0, 6, 11, 17 and 23
+covered each WO rank, all active down and up shards, and 2/4/8 passes.
+Each contraction lane appears once, and summing the packed masks exactly
+restores the BF16 source. The offline five-RISC builds cover 16-row and
+tiny decode, wide QKV and MLP, and the separate wide WO projection. About
+0.08 agent h through implementation and offline checks. Hardware pending.

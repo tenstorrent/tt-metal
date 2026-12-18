@@ -131,7 +131,7 @@ class Workspace:
                 or (bool(prior) and not mlp and "qkv_planes" not in w)
                 or (mlp and self.rows >= 512 and len(inputs) >= 3)
             )
-            if share:
+            if share and not (prior and "ctrl_planes" in w):
                 variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
                 if plain and "INK_ROW_PULL" not in variant:
                     variant = (*variant, "INK_ROW_PULL")
@@ -176,10 +176,19 @@ class Workspace:
             **({"float_attn": True} if "INK_FLOAT_ATTN" in self.variant else {}),
         )
         projection = None
-        if "INK_WO_SUM" in self.variant and self.rows % 128 == 0:
+        if "INK_WO_SUM" in self.variant and self.rows % 128 == 0 and "wo_planes" not in w:
             projection = (w["o"], self.gated, self.low_wo)
         else:
-            timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)
+            timed(
+                "project",
+                project,
+                mesh,
+                self.gated,
+                w["o"],
+                self.partial,
+                low=self.low_wo,
+                planes=w.get("wo_planes", 1),
+            )
         timed(
             "project_tp_conv" if projection else "attn_tp_conv",
             self.reduce.run,

@@ -204,6 +204,21 @@ def descriptor(
     if expert_planes and {"INK_MOE_ROWSEND", "INK_MOE_ROWCAST"}.intersection(variant):
         raise ValueError("The row exchange and expert planes need the same workspace")
     compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
+    if "wo_planes" in w:
+        n = w["wo_planes"]
+        if "INKLING_LOW_WO" not in variant or n not in (2, 4, 8):
+            raise ValueError("WO planes require corrected projection inputs")
+        compute_flags.append(("INK_WO_PLANES", str(n)))
+    if ctrl and "ctrl_planes" in w:
+        from ..controller.planes import controller_flag
+
+        if not {"INK_STRIPE", "INK_RESIDENT"}.issubset(variant):
+            raise ValueError("Controller planes require resident striped projection buffers")
+        # An expanded stream has to be consumed before it fits. Starting
+        # it ahead of TP release would prevent the residual from arriving.
+        early = {"INK_CTRL_STAGE", "INK_CTRL_BALANCE", "INK_CTRL_PRIORITY", "INK_CTRL_AHEAD"}
+        compute_flags = [(k, v) for k, v in compute_flags if k not in early]
+        compute_flags.append(controller_flag(w, variant))
     if "qkv_planes" in w:
         n = validate_qkv(w, visit, "INK_LOW_QKV" in variant)
         compute_flags.append(("INK_QKV_PLANES", str(n)))

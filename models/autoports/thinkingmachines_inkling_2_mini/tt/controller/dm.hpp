@@ -8,11 +8,16 @@
 namespace ink::control {
 template <typename Weights>
 inline void reader(unsigned local, unsigned branch, const Weights& weights) {
-    const unsigned base = branch * 576;
+#ifdef INK_CTRL_PLANES
+    constexpr unsigned planes = INK_CTRL_PLANES;
+#else
+    constexpr unsigned planes = 1;
+#endif
+    const unsigned base = branch * 576 * planes;
     if (local < 8) {
-        ink::stream<15, 36, 6>(weights, base + local * 36);
+        ink::stream<15, 36 * planes, 6>(weights, base + local * 36 * planes);
     }
-    ink::stream<15, 12, 6>(weights, base + 288 + local * 12);
+    ink::stream<15, 12 * planes, 6>(weights, base + (288 + local * 12) * planes);
 }
 
 struct Group {

@@ -73,6 +73,10 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
     flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
     if not share:
         flags = [f for f in flags if f[0] != "INK_WIDE_SHARE_W"]
+    if controlled and "ctrl_planes" in w:
+        from ..controller.planes import controller_flag
+
+        flags.append(controller_flag(w, variant))
     if "qkv_planes" in w and not mlp:
         flags.append(("INK_QKV_PLANES", str(validate_qkv(w, visit, split))))
     desc = ttnn.ProgramDescriptor(

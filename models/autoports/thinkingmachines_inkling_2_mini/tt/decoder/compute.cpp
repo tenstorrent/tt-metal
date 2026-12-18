@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../kernels/front.hpp"
 #include "../controller/compute.hpp"
+#ifdef INK_WO_PLANES
+#include "../controller/split.hpp"
+#endif
 #include "../attention/sdpa_compute.hpp"
 #include "../conv/compute.hpp"
 #include "../kernels/fabric_worker.h"
@@ -136,7 +139,11 @@ void kernel_main() {
     reconfig_data_format<SrcOrder::Reverse>(3, 1);
 #ifdef INKLING_LOW_WO
     pack_reconfig_data_format(17);
+#ifdef INK_WO_PLANES
+    control::split_project<3, 1, 17, 24, 8, INK_WO_PLANES>();
+#else
     project<3, 1, 17, 24, 8>();
+#endif
     decoder::combine_faces(p.rows);
 #else
     pack_reconfig_data_format(16);

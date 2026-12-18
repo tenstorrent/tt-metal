@@ -138,7 +138,11 @@ void kernel_main() {
         attn::prologue_read(grid, p.rows, p.full, coeff, raw, pos, pages, p.chunk);
         attn::sdpa_read(grid, p.rows, p.full, pos, pages, kv, profiles, p.chunk);
     }
+#ifdef INK_WO_PLANES
+    stream<1, 24 * INK_WO_PLANES, 8>(o, p.worker * 24 * INK_WO_PLANES);
+#else
     stream<1, 24, 8>(o, p.worker * 24);
+#endif
 #ifndef INK_CTRL_AHEAD
     fabric_reader(link, 0);
 #endif

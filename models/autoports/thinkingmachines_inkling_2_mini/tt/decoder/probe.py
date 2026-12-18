@@ -173,6 +173,7 @@ if __name__ == "__main__":
     )
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
+    ap.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
     args = ap.parse_args()
     torch.set_num_threads(8)
@@ -195,6 +196,10 @@ if __name__ == "__main__":
             weights = load(
                 mesh, ckpt, VISITS[visit], scaled="INK_MOE_OUTER" in args.variant, paired="INK_LOW_REL" in args.variant
             )
+            if args.dense_planes != 1:
+                from ..controller.planes import configure_layer
+
+                configure_layer(mesh, ckpt, VISITS[visit], weights, args.dense_planes)
             ttnn.synchronize_device(mesh)
             print("loaded", visit)
             samples = [

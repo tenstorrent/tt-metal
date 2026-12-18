@@ -9,6 +9,11 @@
 #include "../controller/dm.hpp"
 #endif
 
+#ifdef INK_WO_PLANES
+constexpr unsigned weight_tiles = 24 * INK_WO_PLANES;
+#else
+constexpr unsigned weight_tiles = 24;
+#endif
 #ifdef INKLING_LOW_WO
 constexpr unsigned wave = 4, pitch = 2 * wave;
 #else
@@ -39,7 +44,7 @@ void kernel_main() {
     pack_reconfig_data_format(17);
 #endif
     matmul_block_init(0, 1);
-    w.wait_front(24);
+    w.wait_front(weight_tiles);
     for (unsigned start = 0; start < blocks; start += wave) {
         x.wait_front(pitch * 24);
         out.reserve_back(wave);
@@ -47,11 +52,21 @@ void kernel_main() {
         pair.reserve_back(pitch);
         for (unsigned z = 0; z < 2; ++z) {
             tile_regs_acquire();
+#ifdef INK_WO_PLANES
+            for (unsigned pass = 0; pass < INK_WO_PLANES; ++pass) {
+                for (unsigned k = 0; k < 24; ++k) {
+                    for (unsigned j = 0; j < wave; ++j) {
+                        matmul_block(0, 1, k * pitch + z * wave + j, pass * 24 + k, j, 0, 1, 1, 1);
+                    }
+                }
+            }
+#else
             for (unsigned k = 0; k < 24; ++k) {
                 for (unsigned j = 0; j < wave; ++j) {
                     matmul_block(0, 1, k * pitch + z * wave + j, k, j, 0, 1, 1, 1);
                 }
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (unsigned j = 0; j < wave; ++j) {
@@ -81,7 +96,7 @@ void kernel_main() {
         x.pop_front(pitch * 24);
         out.push_back(wave);
     }
-    w.pop_front(24);
+    w.pop_front(weight_tiles);
 #else
     constexpr auto a = TensorAccessorArgs<0>();
     auto worker = get_arg_val<uint32_t>(1);
@@ -91,7 +106,7 @@ void kernel_main() {
     const ink::control::Group group{4};
     const auto local = worker % 24;
     DataflowBuffer x(0), temp(2);
-    ink::stream<1, 24, 8>(w, worker * 24);
+    ink::stream<1, weight_tiles, 8>(w, worker * weight_tiles);
     for (unsigned start = 0; start < blocks; start += wave) {
         unsigned n = blocks - start < wave ? blocks - start : wave;
 #ifdef INKLING_LOW_WO
