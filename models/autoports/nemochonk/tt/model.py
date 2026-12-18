@@ -51,7 +51,7 @@ class Model:
         for i, kind in enumerate(self.pattern):
             print(f"loading {i:02d} {kind} after {time.monotonic()-start:.2f}s", flush=True)
             if kind == "M":
-                full = GDP.bfp8_from is None or i < GDP.bfp8_from
+                full = not GDP.uses_bfp8(i)
                 overlap = self.overlap_gdp and not GDP.head_waves
                 layer = Mixer(mesh, ckpt, i, GDP, 4, rebalance=overlap and full)
                 layer.stage.compact = True

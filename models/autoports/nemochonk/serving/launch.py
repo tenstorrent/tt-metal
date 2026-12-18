@@ -27,6 +27,11 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 def interleave_options(parser):
     parser.add_argument(
+        "--protect-gdp",
+        choices=("half", "wide", "full"),
+        help="Restore full input precision by GDP layer using isolated residual error",
+    )
+    parser.add_argument(
         "--shadow-v",
         action=argparse.BooleanOptionalAction,
         help="Use ordered mixed GDP inputs with BF16 value stripes from layer 1",
@@ -209,6 +214,8 @@ def options(argv=None):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
         )
+    if args.protect_gdp and not args.shadow_v:
+        parser.error("--protect-gdp requires --shadow-v")
     if args.shadow_v and args.standin:
         parser.error("--shadow-v requires the real model")
     if args.dual and args.standin:
@@ -322,6 +329,7 @@ def options(argv=None):
 def weight_environment(args):
     return dict(
         **shared_environment(args),
+        NEMO_PROTECT_GDP=getattr(args, "protect_gdp", None) or "",
         NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
         NEMO_DUAL=str(int(bool(args.dual))),
         NEMO_ROLLING_GDP=str(int(bool(getattr(args, "rolling_gdp", False)))),

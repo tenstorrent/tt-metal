@@ -20,7 +20,7 @@ OUTPUTS = 128
 LIMIT = 1048576
 
 
-def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, release_pool=False):
+def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, protect_gdp=None, release_pool=False):
     if bf16_million and not dual:
         raise ValueError("--bf16-million requires split experts")
     short = [n for n in SPEC["decode_contexts"] if n < LIMIT]
@@ -72,7 +72,8 @@ def plan(profile, *, dual=False, bf16_million=False, shadow_v=False, release_poo
         dual=dual,
         shadow_v=shadow_v,
         gdp_mode=shadow.MODE if shadow_v else None,
-        bfp8_gdp_columns=shadow.columns() if shadow_v else 0,
+        protect_gdp=protect_gdp,
+        bfp8_gdp_columns=shadow.columns(protection=protect_gdp) if shadow_v else 0,
         bf16_million=bf16_million,
         expert_tile_bytes=896 if dual else 1088,
         kv_tokens=arena.requested,
@@ -158,6 +159,7 @@ def main():
             dual=bool(args.dual),
             bf16_million=bool(args.bf16_million),
             shadow_v=bool(args.shadow_v),
+            protect_gdp=args.protect_gdp,
             release_pool=args.release_pool,
         )
     except ValueError as exc:

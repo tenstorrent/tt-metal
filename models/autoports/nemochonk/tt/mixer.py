@@ -57,6 +57,12 @@ class GDP:
     batch_gather = None
     tiled_readout = True
     bfp8_from = None
+    retain = frozenset()
+
+    @classmethod
+    def uses_bfp8(cls, index):
+        return cls.bfp8_from is not None and index >= cls.bfp8_from and index not in cls.retain
+
     protect_v = False
     shadow_v = False
     early_gate = False
@@ -137,7 +143,7 @@ class Mixer(stream._BankStreamOp):
             weights = list(packed_layouts(a, b, slots))
             return stream.as_stream_tensor(mesh, weights, len(weights[0]), dtype, None)
 
-        self.bfp8 = stage is GDP and GDP.bfp8_from is not None and index >= GDP.bfp8_from
+        self.bfp8 = stage is GDP and GDP.uses_bfp8(index)
         self.head_waves = stage is GDP and GDP.head_waves and not self.bfp8
         if self.head_waves:
             assert not self.rebalance and readers == 4 and self.cols == 5

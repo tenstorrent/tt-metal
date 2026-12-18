@@ -83,7 +83,7 @@ def configure_weights():
         from ..tt.prefill import Prefill
         from . import shadow
 
-        shadow.configure(GDP, Prefill)
+        shadow.configure(GDP, Prefill, os.getenv("NEMO_PROTECT_GDP"))
         if os.getenv("NEMO_SHORT_PROJECTION") == "1":
             from ..tt.gdp.mixer import ProjectionPair
 
@@ -144,9 +144,13 @@ def verify_weights(model):
         from ..tt.prefill import Prefill
         from . import shadow
 
-        shadow.verify(model, Prefill)
+        protection = os.getenv("NEMO_PROTECT_GDP")
+        if protection:
+            shadow.verify(model, Prefill, protection)
+        else:
+            shadow.verify(model, Prefill)
         print(
-            f"Verified GDP mode {shadow.MODE}, BFP8_B columns {shadow.columns()} decode, {shadow.columns(512)} wide prompt",
+            f"Verified GDP mode {shadow.MODE}, BFP8_B columns {shadow.columns(protection=protection)} decode, {shadow.columns(512, protection=protection)} wide prompt",
             flush=True,
         )
 

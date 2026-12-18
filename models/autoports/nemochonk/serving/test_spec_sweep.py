@@ -122,6 +122,38 @@ class SpecSweep(unittest.TestCase):
         with self.assertRaises(ValueError):
             shadow.verify(model, p)
 
+    def test_gdp_protection(self):
+        from . import launch, shadow, sweep
+
+        indices = {0, *shadow.RANKED}
+        self.assertEqual(len(indices), 32)
+        pattern = "".join("M" if i in indices else "-" for i in range(72))
+        prefill = SimpleNamespace(gdp_mode=shadow.MODE, later_gdp_mode=None)
+        for name, count in (("half", 5), ("wide", 12), ("full", 31)):
+            self.assertEqual(len(shadow.retained(name)), count)
+            for rows in (0, 128, 4096):
+                self.assertEqual(shadow.columns(rows, protection=name) * 31, shadow.columns(rows) * (31 - count))
+            opt = launch.options(["--shadow-v", "--protect-gdp", name])
+            self.assertEqual(launch.options(sweep.flags(opt)).protect_gdp, name)
+            self.assertEqual(launch.weight_environment(opt)["NEMO_PROTECT_GDP"], name)
+            layers = []
+            for i in range(72):
+                mixed = i in indices and i and i not in shadow.RANKED[:count]
+                layers.append(
+                    SimpleNamespace(
+                        bfp8=mixed, protect_v=mixed, shadow_v=mixed, projection_weights=[0] * (3 if mixed else 1)
+                    )
+                )
+            model = SimpleNamespace(pattern=pattern, layers=layers)
+            shadow.verify(model, prefill, name)
+            with self.assertRaises(ValueError):
+                shadow.verify(model, prefill)
+            layers[34].shadow_v = True
+            with self.assertRaises(ValueError):
+                shadow.verify(model, prefill, name)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            launch.options(["--no-shadow-v", "--protect-gdp", "half"])
+
     def test_split_launch(self):
         from . import launch, spec_sweep
 

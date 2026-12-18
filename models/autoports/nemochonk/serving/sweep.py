@@ -73,6 +73,8 @@ def flags(args):
         result.extend(["--coalesce-ms", str(args.coalesce_ms)])
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
+    if getattr(args, "protect_gdp", None):
+        result.extend(["--protect-gdp", args.protect_gdp])
     if getattr(args, "expert_read", None):
         result.extend(["--expert-read", args.expert_read])
     if getattr(args, "batch_route", None):
@@ -327,6 +329,7 @@ def run(base, args, stats, ids):
                 "pack_head",
                 "rolling_gdp",
                 "local_plans",
+                "protect_gdp",
                 "expert_read",
                 "batch_unpack",
                 "short_fourth",
@@ -342,7 +345,10 @@ def run(base, args, stats, ids):
                 if getattr(args, key, None) is not None:
                     info[key] = getattr(args, key)
             if getattr(args, "shadow_v", False):
-                info.update(gdp_mode=shadow.MODE, bfp8_gdp_columns=shadow.columns(), chunk=args.chunk)
+                protection = getattr(args, "protect_gdp", None)
+                info.update(
+                    gdp_mode=shadow.MODE, bfp8_gdp_columns=shadow.columns(protection=protection), chunk=args.chunk
+                )
                 if getattr(args, "rolling_gdp", False):
                     from ..tt.dispatch import prompt_gdp_mode
 
@@ -350,6 +356,7 @@ def run(base, args, stats, ids):
                 if users == 1:
                     info["prompt_bfp8_gdp_columns"] = shadow.columns(
                         min(length, args.chunk),
+                        protection=protection,
                         prefill_256=getattr(args, "prefill_256", False),
                         short_projection=getattr(args, "short_projection", False),
                     )

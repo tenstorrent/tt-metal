@@ -1,4 +1,4 @@
-Current item: Recover single-user GDP projection time with explicit read channels | Started 2026-12-18T23:08:31Z | Next: Check million-token carry and isolate the agent divergence | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
+Current item: Validate five BF16 GDP layers on the million profile | Started 2026-12-18T23:12:59Z | Next: Check all served speed points and B16 schedule gains | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1468,3 +1468,38 @@ serving.release combines all prescribed measurements and evaluations with three 
 At 1797634904 a B1 mixed GDP input projection completes 5.65 µs later than 1797626619. M kernels unchanged, but switched shared weights in MoE and projection channels in DSA. On Blackhole the dedicated fast reads for state can inherit channels across launches. Test all four fixed channels, head-based rotation, placement, separate W1 assignment, and a combined variant with register-based solve. Target 32 × 5 µs = 160 µs, estimate 0.09 h for implementation and 0.04 h for tests.
 
 23:09 UTC. B1 GDP analysis and implementation 0.09 h, harness 0.017 h, host simulation passed 2808 configurations. All nine control layouts equal the original. Test inherited channels first since an explicitly set channel can persist into later programs.
+
+23:09 UTC. Output projection sensitivity estimate 0.07 h. A full BF16 vocabulary adds 188.74 MB per rank (368.64 µs floor), a 40-tile BF16 stripe adds 29.49 MB (57.60 µs). The controller currently uses BFP8_B, real full projection increment about 370 µs in earlier paired sweeps. Fit the final hidden inputs to uniformly spaced FP32 output rows and estimate the effect of weight rounding at fixed hidden state. Measure reconstruction error on held-out output rows before relying on estimates. This is a CPU diagnostic, never a substitution for new device logits. No prompts or vocabulary IDs selected using validation results.
+
+23:10 UTC. Head diagnostic 0.016 h engineering, 0.005 h CPU. 1797635158 agent, RMS on 8192 held-out columns is 8.03e-7 fp32, .00100 from fitted device inputs, relative .000296. Head rounding alone p95 .0001504. Estimated p95 after correction .010087 using fp32 inputs or .010188 using fitted inputs. Mixed head .010007. Do not pay the extra bandwidth for these estimates. Try restoring BF16 on GDP inputs ranked by the isolated residual relative errors. Score only the fixed 4096-row and 512-row fp32 layers, independent of predictions. Additional DRAM floor about 19 µs per restored layer. Protect up to the smallest set covering 50% or 80% of squared residual error. Estimate 0.07 h for sensitivity and 0.12 h for an optional setting if concentrated.
+
+23:13 UTC. Sensitivity diagnostic 0.015 h engineering, 0.019 h CPU. L0 control error under 1.1e-7 in update, state and residual. On both fixed CPU traces the three highest squared residual errors are L34, L32 and L36. On the 4096-row trace, protecting these and L66 and L29 covers 51.90% of the squared relative errors. The first twelve cover 82.62%. The two incremental DRAM floors are 94.61 and 227.07 µs. Worker flag, layout verification and floor accounting 0.025 h through 245+7 CPU tests. The initial worker mock detected a third argument on the plain verification call. Preserved the original two-argument check on that path. Require all corpus gates and a new long check on any selected configuration.
+
+1797635264 at 9540e8c21d, ring, BF16 KV, full shared W1 and mixed GDP. Prefill through 1048064 took 236.742 s, 269 s board wall. Aggregate accuracy passes. The first 128-position bucket has elevated KL, then KL declines. No cumulative increase in state error across the checkpoints. This run does not clear the separate agent-text defect on 1797635158.
+
+### 1797635264-9540e8c21d
+
+| Corpus | Position bucket | Scored | KL mean | KL p95 | Top 1 | Gate |
+|---|---|---:|---:|---:|---:|---|
+| long_1048064 | all from 1048064 | 482 | 0.0019123 | 0.0067483 | 99.17% | pass |
+| long_1048064 | 1048064–1048191 | 128 | 0.0038057 | 0.0131620 | 100.00% |  |
+| long_1048064 | 1048192–1048319 | 98 | 0.0025568 | 0.0091930 | 100.00% |  |
+| long_1048064 | 1048320–1048447 | 128 | 0.0008576 | 0.0039624 | 98.44% |  |
+| long_1048064 | 1048448–1048575 | 128 | 0.0005801 | 0.0026706 | 98.44% |  |
+
+### GDP teacher carry · 1797635264-9540e8c21d
+
+Errors are relative L2 against FP32, after consuming the given number of tokens. Head numbers start at zero.
+
+| Layer | Tokens | State | History | Worst head | Its error |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 32768 | 0.003212 | 0.002164 | 1 | 0.005055 |
+| 0 | 262144 | 0.002822 | 0.001988 | 10 | 0.004996 |
+| 0 | 524288 | 0.002867 | 0.002032 | 14 | 0.004533 |
+| 0 | 1048064 | 0.003070 | 0.001898 | 19 | 0.007292 |
+| 0 | 1048576 | 0.002525 | 0.001911 | 2 | 0.004697 |
+| 23 | 32768 | 0.014963 | 0.016687 | 23 | 0.046793 |
+| 23 | 262144 | 0.013121 | 0.007355 | 22 | 0.023841 |
+| 23 | 524288 | 0.018407 | 0.016241 | 12 | 0.039283 |
+| 23 | 1048064 | 0.014182 | 0.007691 | 23 | 0.023171 |
+| 23 | 1048576 | 0.016508 | 0.006331 | 19 | 0.021407 |

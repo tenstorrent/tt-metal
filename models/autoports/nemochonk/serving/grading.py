@@ -89,6 +89,7 @@ def roofline(
     bfp8_shared_layers=None,
     dual=False,
     shadow_v=False,
+    protect_gdp=None,
     chunk=None,
     prefill_256=False,
     short_projection=False,
@@ -110,7 +111,7 @@ def roofline(
         expert_bytes=expert_bytes,
         bfp8_vocab=vocab,
         bfp8_shared_layers=bfp8_shared_layers,
-        bfp8_gdp_columns=shadow.columns() if shadow_v else 0,
+        bfp8_gdp_columns=shadow.columns(protection=protect_gdp) if shadow_v else 0,
         cache_bytes=17 / 16 if compact else 2,
         index_shards=decode_shards,
     )
@@ -127,9 +128,12 @@ def roofline(
         # The 38-reader prompt path serves some columns from BF16 shadows.
         fixed += (
             (
-                shadow.columns()
+                shadow.columns(protection=protect_gdp)
                 - shadow.columns(
-                    min(length, chunk or length), prefill_256=prefill_256, short_projection=short_projection
+                    min(length, chunk or length),
+                    protection=protect_gdp,
+                    prefill_256=prefill_256,
+                    short_projection=short_projection,
                 )
             )
             * floors.H
@@ -186,6 +190,7 @@ def report(row, limits, hits=None):
         bfp8_shared_layers=row.get("bfp8_shared_layers"),
         dual=row.get("dual", False),
         shadow_v=row.get("shadow_v", False),
+        protect_gdp=row.get("protect_gdp"),
         chunk=row.get("chunk"),
         prefill_256=row.get("prefill_256", False),
         short_projection=row.get("short_projection", False),
