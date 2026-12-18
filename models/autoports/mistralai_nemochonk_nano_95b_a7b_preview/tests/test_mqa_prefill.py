@@ -2,7 +2,9 @@
 
 Cases: fresh chunk below 2048 positions, fresh chunk crossing 2048 (selection active), and a chunked continuation
 from cached positions. Checks the output (PCC, relative error) and the cache contents written.
-Run: python tests/test_mqa_prefill.py  (through tools/devjob.sh)
+Mode "long": one fresh 32K prefill (selection over 30K+ positions per row) checked on sampled rows against the fp32
+golden restricted to those rows, then prefill times at 128, 4096 and 32768 tokens (fresh, one call each).
+Run: python tests/test_mqa_prefill.py [long]  (through tools/devjob.sh)
 """
 import sys
 import time
@@ -106,5 +108,65 @@ def main():
     return 0  # numeric failures: the FAILS line (exit 0 so devjob.sh does not reset the boards for them)
 
 
+def golden_rows(W, h, rows):
+    """fp32 golden output y of a fresh prefill of h [T, 3072], for the given rows only."""
+    Pr = G.projections(W, h)
+    rows = torch.as_tensor(rows)
+    sc = G.index_scores(Pr["qI"][rows], Pr["wI"][rows], Pr["kI"])
+    m = G.select(sc, rows)
+    out = G.attend(Pr["Q"][rows], Pr["K"], Pr["V"], m)
+    return out.reshape(len(rows), -1) @ W["wo"].T
+
+
+def main_long():
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    W = G.load_weights(blk)
+    mesh = CM.open_mesh()
+    fails = []
+    nd = int(mesh.shape[1])
+    try:
+        w = P.prepare_mqa_weights(mesh, blk)
+        T = 32768
+        caches = C.allocate(mesh, T // C.block_size_for(nd) + 8)
+        B = caches.block_size
+        pt_row = torch.randperm(caches.num_blocks, generator=torch.Generator().manual_seed(3))[: T // B].tolist()
+        with CM.heartbeat("32K golden inputs"):
+            h = G.synthetic_h(W, T, seed=11).bfloat16().float()
+        hd = ttnn.from_torch(h.reshape(1, 1, T, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        with CM.heartbeat("32K prefill"):
+            y = P.mqa_prefill(w, hd, caches, pt_row, 0, T)
+            ttnn.synchronize_device(mesh)
+            yt = chip_sum(y).reshape(T, 3072)
+        rows = [0, 1, 2047, 2048, 2049, 5000, 12345, 20000, 30000, T - 2, T - 1]
+        with CM.heartbeat("32K golden rows"):
+            yr = golden_rows(W, h, rows)
+        for i, r in enumerate(rows):
+            p_, r_ = pcc(yt[r], yr[i]), rel(yt[r], yr[i])
+            print(f"RES long32K row {r}: y pcc={p_:.5f} rel={r_:.4f}", flush=True)
+            if p_ < 0.99:
+                fails.append(f"long32K row {r} pcc {p_}")
+        ttnn.deallocate(y)
+        # timings: fresh prefill of n tokens, 1 warm-up + 3 timed calls (synchronized)
+        for n in (128, 4096, 32768):
+            hn = ttnn.from_torch(h[:n].reshape(1, 1, n, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                 device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            ys = P.mqa_prefill(w, hn, caches, pt_row, 0, n)
+            ttnn.synchronize_device(mesh)
+            ttnn.deallocate(ys)
+            reps = 3
+            t0 = time.time()
+            for _ in range(reps):
+                ys = P.mqa_prefill(w, hn, caches, pt_row, 0, n)
+                ttnn.synchronize_device(mesh)
+                ttnn.deallocate(ys)
+            ms = (time.time() - t0) / reps * 1e3
+            print(f"TIME prefill n={n}: {ms:.2f} ms per layer (host-dispatched ops)", flush=True)
+    finally:
+        CM.close_mesh(mesh)
+    print("FAILS", fails, flush=True)
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main_long() if len(sys.argv) > 1 and sys.argv[1] == "long" else main())
