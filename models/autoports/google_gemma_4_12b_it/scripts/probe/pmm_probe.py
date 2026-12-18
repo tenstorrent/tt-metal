@@ -30,7 +30,6 @@ SHAPES = [
 if len(sys.argv) > 1:
     SHAPES = [tuple(int(v) for v in s.split("x")) for s in sys.argv[1:]]
 pmm = PrefillMatmul(dev)
-print("pmm mode", pmm.mode, flush=True)
 
 
 def timeit(fn, reps=20):
