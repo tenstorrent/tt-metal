@@ -315,9 +315,20 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     const auto out_page_bytes = static_cast<uint32_t>(output.buffer()->page_size());
     const uint32_t vc_last = plan.vc_last != 0 ? plan.vc_last : map_period;
 
+    // Sharded RM, partial residency: the chunks a full shard holds. The shard-backed dfb::input_rm / output_rm span
+    // the whole shard, so a shorter core steps them over the rows past its data before pass 2 wraps to the head.
+    const uint32_t shard_chunks = (sharded && is_rm && !plan.ops_path) ? plan.B_max : 0;
+    if (shard_chunks != 0) {
+        TT_FATAL(
+            shard_total(input) == shard_chunks * T * in_tile && shard_total(output) == shard_chunks * T * in_tile,
+            "group_norm: a streamed ROW_MAJOR shard must hold whole chunks ({} chunks of {} pages)",
+            shard_chunks,
+            T);
+    }
     KernelSpec::CompileTimeArgs reader_ct = {
         {"w", W},
         {"chunk_ht", h},
+        {"shard_chunks", shard_chunks},
         {"is_rm", is_rm ? 1u : 0u},
         {"has_gamma", plan.gamma_one ? args::GAMMA_ONES : hg},
         {"has_beta", hb},
@@ -344,6 +355,7 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     const KernelSpec::CompileTimeArgs compute_ct = {
         {"w", W},
         {"chunk_ht", h},
+        {"shard_chunks", shard_chunks},
         {"is_rm", is_rm ? 1u : 0u},
         {"has_gamma", hg},
         {"has_beta", hb},
@@ -364,6 +376,7 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     const KernelSpec::CompileTimeArgs writer_ct = {
         {"w", W},
         {"chunk_ht", h},
+        {"shard_chunks", shard_chunks},
         {"r", R},
         {"wt_total", plan.Wt},
         {"ht", plan.Ht},

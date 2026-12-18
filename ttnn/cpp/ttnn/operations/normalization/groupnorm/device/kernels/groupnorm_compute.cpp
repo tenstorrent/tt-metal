@@ -123,6 +123,9 @@ constexpr bool HAS_STAGE = get_arg(args::has_stage) != 0;
 // Sharded, fully resident: the core's shard is walked as op words (RM core ops / TILE segments), one
 // statistic set per image segment.
 constexpr bool OPS = get_arg(args::ops_path) != 0;
+// Sharded RM, partial residency: the chunks a full shard holds. dfb::input_rm / output_rm span the whole shard, so a
+// shorter core steps both over the rows past its data before the pass-2 re-reads wrap to the shard's head.
+constexpr uint32_t SHARD_CHUNKS = get_arg(args::shard_chunks);
 // Interleaved: column slices per image; the last one holds VC_LAST valid channels (P when aligned).
 constexpr uint32_t GX = get_arg(args::gx);
 constexpr uint32_t VC_LAST = get_arg(args::vc_last);
@@ -2008,6 +2011,13 @@ void kernel_main() {
         bool pretilized = false;
         if constexpr (IS_RM) {
             if (first_resident > 0) {
+                if constexpr (SHARDED) {
+                    DataflowBuffer rm_dfb(dfb::input_rm);
+                    for (uint32_t j = num_chunks; j < SHARD_CHUNKS; ++j) {
+                        rm_dfb.wait_front(T);
+                        rm_dfb.pop_front(T);
+                    }
+                }
                 tilize_chunk(rows_valid_of(0));
                 pretilized = true;
             }
@@ -2064,6 +2074,9 @@ void kernel_main() {
                 }
             }
             if constexpr (UNTILIZE_OUT) {
+                if (jj == K) {
+                    push_pad(dfb::output_rm, (SHARD_CHUNKS - num_chunks) * T);  // first re-read: wrap to the head
+                }
                 normalize_untilize_chunk(rows_valid, centred);
             } else {
                 normalize_chunk(rows_valid, jj, centred);
