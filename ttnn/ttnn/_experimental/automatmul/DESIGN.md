@@ -7923,7 +7923,7 @@ program config keeps NWT-3's `bl1` and R1's `sparse`; `Planner::cand_kw` takes H
 | core_grid | refused together with the program config sparse_matmul requires (matmul_device_operation.cpp "Cannot use both user core grid/coordinates and a program config") | refused (user decision, 2026-12-17) |
 | global_cb | accepted (validated against prefetcher_pipes: at most one), never read by its program factory | accepted and ignored, logged once (SPM2, GCB's inventory) |
 | prefetcher_pipes | accepted | refused (ValueError) until agent GCB's prefetcher support (all of automatmul); `fallback=True` runs ttnn.sparse_matmul. Model calls: Quasar gpt-oss only |
-| indexed bias with tiles below 32 rows | accepted | refused (ValueError; mm2d_compute's bias pass adds a 32-row bias tile row). No model call |
+| indexed bias with tiles below 32 rows | accepted | native (SPM4, F18: the bias pass's fp32 scratch in th x 32 tiles; add_tiles_bcast_rows broadcasts the 32-row bias tile's row 0 over th rows). No model call |
 
 *Model call sites (origin/main 2e81da46e58, survey):* gpt-oss (decode gate / up b-sparse M 1, down a-sparse; prefill
 grouped [1, G, 32, H] and down M <= 1024, bf4), Quasar gpt-oss (prefetcher_pipes: fallback), qwen36 (BH P150x4: gate|up
@@ -8094,6 +8094,112 @@ over 2 outer batches, a and b); compact output; dtypes (bf8 / fp32 / bf4 activat
 mask, output and weight; 1024 items; a dense 512-row chunk; the indexed per-group bias (b, a and b); the fallback
 (core_grid: ValueError, and with fallback=True ttnn.sparse_matmul's result). Each against torch on the quantized operands (PCC) and against
 ttnn.sparse_matmul (PCC), every inactive slot exactly zero.
+
+*SPM4 (2026-12-18): status, decisions and the tt-metal defects.*
+- **Landing spm3 (coordinator, 2026-12-18 ~01:40Z).** The head before spm3 (the landed code, res 0 picks) was over
+  ttnn.sparse_matmul on five cells: Galaxy 289675 g4q_idx_gu 1.505, g4_gu_dec 1.310, kol_idx_gu 1.370, q36_gu_b8 1.132,
+  g4_gu_pd512 1.016; QB2 289656 1.419 / 1.227 / 1.295. spm3 (ad649a821ee) takes that to one: the Galaxy indexed gate_up
+  at 1.024 (291165). It lands as a priority item. **Coordinator-accepted regression (temporary):** glm_gu (glm53 _block
+  gate_up) runs 475.4 -> 561.8 us on Galaxy (0.657 -> 0.779 of tt's 723) and 482.7 -> 563.4 on QB2 (0.670 -> 0.779):
+  the pick moved from pcn 2, G 3, ibw 8, res 1, mc 0 (priced 391.2 us) to the multicast candidate pcn 2, G 3, ibw 16, res 1,
+  mc 1 (priced 378.9), a 3 % price gain measured 18 % slower; still <= tt. SPM4 owns the fix (below).
+- **ttnn.sparse_matmul defects on BH (automatmul is correct in each; not filed upstream, the user decides):**
+  1. indexed mode with more than one outer batch of a (a [1, 2, 32, K], 3 ids) hangs: its in0 sender multicasts
+     batchA x k batches, its compute consumes k (exabox 289366; write-up scratchpad spm/tt_sparse_hang.md);
+  2. transposed-tile experts (ttnn.Tile((32, 32), transpose_tile=True), bf8 / bf4, b-sparse, a-sparse and indexed):
+     PCC 0.03-0.04 against torch (289656; the ABBA cell gpt_gate_ttr: tt PCC 0.042);
+  3. block-float 16 x 32 outputs (bf8 activation in 16 x 32 tiles, or a bf8 output): some inactive slots not zero; a
+     bf4 16 x 32 output fails in the zero fill's host copy ("Host tensor has different page config", tensor_apis.cpp).
+  SUPPORT_MATRIX "ttnn.sparse_matmul defects" lists them; the tests compare with ttnn.sparse_matmul only where it
+  matches torch.
+- **F18 (native-I/O bar): the indexed per-group bias with input tiles below 32 rows** is native: the refusals
+  (sparse_matmul.cpp, build_sparse_program's TT_FATAL) are gone; the bias pass's fp32 scratch (CB 9) is in th x 32
+  tiles, the bias tiles stay 32 x 32 and add_tiles_bcast_rows broadcasts their row 0 over the th rows, as tt-metal's
+  sparse factory does (its partials CB in the output's th-row tiles). plan_sparse's CB room takes the th-row scratch.
+  Test: test_sparse_indexed_bias over th 32 / 16 / 8 / 4 / 1 against torch (tt as a second reference where it matches
+  torch).
+- **F19: output_tile.** tt-metal's get_output_tile (matmul_utilities.cpp:311-358) takes an override whose height is a's
+  tile height and whose width is a multiple of in1's (32), wider than 32 only for a sharded output with th <= 16
+  (anything else TT_FATAL). automatmul writes {th, 32} tiles: output_tile = [th, 32] runs, any other is a ValueError
+  (fallback=True runs ttnn.sparse_matmul). test_sparse_output_tile. The wider sharded tiles are unreachable: ttnn.Tile([16,
+  64]) raises "Tile size is not valid for our hardware" (QB2 exabox 291827), so F19 is closed at [th, 32] (both ops
+  PCC 1.0 there).
+- **F20 prefetcher_pipes:** ttnn.sparse_matmul over the tensor prefetcher's pipes is right on BH (its own
+  test_tensor_prefetcher_sparse_matmul_pipes* 27 / 27, QB2 291827; mask mode, b-sparse, interleaved in0 and output,
+  MultiCast1D mcast_in0 only). So it is on the native bar: automatmul keeps the refusal (+ fallback) until agent GCB3's
+  pipe consumer (pipe_in1.cpp, the pipe lowering, compute's AMM_PIPE) lands, then serves it on that (coordinator,
+  2026-12-18). Open.
+- **Static request VC per bank (AutomatmulSparse::vc, AMM_SP_VCMAP):** the in1 reader-writer's weight reads (a
+  DRAM-interleaved weight, page t in bank t % 8) on static VC bank & 3 as the strips (mode1d strip_vcmap), instead of
+  the one default read VC every door shares (agent GDDR's request-side head-of-line lead). A plan field forced by
+  SP_FORCE's 7th field only, until measured; DRAM rules unchanged (static VCs, the same doors; reads only).
+- **The per-(core, door) read term (hook SP_DOOR=1; off by default, an A / B arm until the sparse sweeps validate it).**
+  Agent GDDR's exabox 291501 refuted request-VC head-of-line as the loss in its synthetic case (VC 1 and bank & 3
+  deliver the same) and its 186-cycle lone-reader point is the probe's own issue loop, not hardware; its law for the
+  sparse reader (scratchpad gddr HANDOFF) composes, per candidate: the reader's own loop, measured on this kernel (SPM2
+  zones: 73 cycles a tile, 361 a block) plus the request head-of-line wait per K block from noc::hol_waits (N9 / N10, as
+  cost1d's strip_hol_cyc) over the program's (core, bank) flows at the builder's placement (hw::model_columns), VC 1
+  (bank & 3 under vc), each flow's outstanding reads ((s1 - 1) x its tiles of the bank per block) and the doors'
+  door_read_cycles(B, f, 4); Little's law per door (busiest-bank tiles x a lone read's round trip / reads in flight); and
+  the busiest bank's pages at door_read_cycles. Ties within TIE (the bank plateau) go, as the 1D il tie rule, to the
+  smaller per-(core, door) depth ((s1 - 1) x busiest-bank tiles per block), then more readers: a decision rule pending
+  GDDR's loaded-door factor (291878), not a priced mechanism. Offline, against SPM2's sweeps (290514 / 290861), the
+  best-priced of the swept configs is within 0-9 % of the measured best on the four decode cells; over the whole
+  candidate space q36_gu_b8 still picks 1:3:16 (the bank term's plateau is ~25 % under the measured loaded-door rate).
+  Planning with the hook: 0.07-0.66 s per shape (hol_waits per (pcn, G, ibw, s1, mc, vc)), over the 100 ms bar: it does
+  not ship as is. The default path is unchanged (830 picks identical, max warm plan 72 ms).
+
+*SPM4 device round (Galaxy exabox 291826 bh-glx-110-a09u14, QB2 291827 qb2-120-p03t06 die 0; tree baea7a66d3e = spm3's
+sparse code + the hook-only options; reset first, both completed).* ABBA (tt a, amm a, spm3's picks forced, SP_DOOR's
+picks, and b in reverse): spm4's default picks are spm3's (ratio 1.000 +- 0.001 on all 18 cells). Galaxy: every cell <= tt
+except g4q_idx_gu 1.022 (102.14 vs 99.96 us); QB2: every cell <= tt (g4q 0.957). The SP_FORCE sweep (pcn x explicit G x
+ibw x mc, vc 0 / 1 on four cells; 750 configs a platform):
+- VC = bank & 3 is neutral on the real kernel: vc1 / vc0 median 1.000 (Galaxy 1.000-1.001), range 0.92-1.09, over 39-115
+  config pairs a cell. The option stays forced-only; vc 2 (crossing-free per door, R2D6's map) is in round 5.
+- glm_gu: the regression is the multicast, not ibw. QB2 2:3:8 mc 0 / 1 = 483.7 / 568.0 us, 2:3:16 474.7 / 563.3; Galaxy
+  422.9 / 571.8, 427.4 / 561.7. But at pcn 4 the multicast helps on Galaxy (4:3:16 415.0 / 400.5, the best). Decision rule
+  (coordinator item 1): plan_sparse does not generate the multicast with a resident activation read once per core
+  (min(q, in0 rows) = 1: it then saves one read per group; its row-segment placement is unpriced). glm's pick becomes 2:7:8
+  res 0 mc 1 (round 5 measures it).
+- g4q_idx_gu: the one-column pick 1:1:4 (102.1 Galaxy) is not the class: 2:4:2 86.5, 2:2:2 86.7, 2:4:4 86.7, 4:8:4 87.2
+  (0.866-0.873 of tt); 1:2:2 93.8, 1:2:4 95.0, 1:1:8 116.3. QB2 the same order (2:2:2 90.9 ... 1:1:4 97.3). The default
+  price puts all of them on the DRAM bound within 0.3 % (only the last block's tail differs). At equal tiles per K block
+  and equal blocks per core (2:2:2 vs 1:1:4: 4 tiles, 176 blocks, 44 cores) the measured gap is the block's busiest bank
+  (1 tile vs 2): the door-side cost of a reader's per-block burst to one bank, not priced (GDDR's per-(source, door) law,
+  probe 291878). Decision rule (as the 1D il tie rule, DESIGN 2.33), plan_sparse: when the pick is DRAM-bound at every
+  active count, the candidates DRAM-bound at the same bound (within TIE) with the pick's tiles per K block go to the
+  smallest busiest-bank tiles per block, then more readers. Offline it moves g4q to 2:5:2, g4_gu_dec to 1:2:4 (measured
+  96.8 vs 102.4 Galaxy), kol to 1:3:5 (40.0 vs 43.1), and q36_dn_b1, g4q_idx_dn, glm_dn (unmeasured): round 5 ABBAs all
+  18 cells against tt and spm3's picks. Regular picks unchanged (830 / 830).
+- **The DRAM-plateau tie rule is a decision rule standing in for unpriced physics** (as the 1D il tie rule, DESIGN
+  2.33), not a price. What it stands in for: the door-side cost of a reader's per-K-block burst to one DRAM bank (the
+  measured gap between configs the price ties on the DRAM bound, up to 18 %). Evidence: Galaxy 291826 / QB2 291827
+  sweeps above (equal loop work, the busiest bank's 1 vs 2 tiles per block: 86.7 vs 102.1 us Galaxy); the rule's picks
+  measured in round 5 (below). Open item it replaces: agent GDDR's per-(source, door) service law (probes 291501, 291878;
+  scratchpad gddr HANDOFF), priced in plan_sparse's per-block reader term (the SP_DOOR hook's slot: sp_door_pattern
+  already supplies the busiest-bank tiles per block, the reads in flight per door and the readers per door). When that
+  law prices the gap, the rule goes.
+- **Round 5 (Galaxy exabox 292386 bh-glx-110-a09u08, tree 23789f4f11a = both rules; ABBA in fresh processes, tt best of a /
+  b; spm3's picks forced in the same job):** g4q_idx_gu 93.43 us = 0.913 of tt (spm3's pick 102.07 = 0.997), g4_gu_dec
+  0.824 (0.872), kol_idx_gu 0.854 (0.921), q36_dn_b1 0.664 (0.773), glm_gu 522.6 us = 0.723 (564.5 = 0.780; the
+  coordinator-accepted regression is gone), glm_dn 0.669 (0.694), g4q_idx_dn 0.838 (0.831: +0.9 %, the one move that did
+  not gain); the other 11 cells unchanged (0.999-1.001). Every cell <= tt (0.355-0.913). SP_FASTRD: no gain (within
+  +-1 % on decode, +3 % on the prefill chunks; -11 % on q36 b8's one-column 1:3:4 only): it stays a hook.
+  QB2 exabox 292387 (qb2-120-p03t06, same tree, same arms): g4q_idx_gu 91.59 us = 0.903 of tt (spm3's pick 97.27 =
+  0.959), g4_gu_dec 0.807 (0.830), kol_idx_gu 0.885 (0.926), glm_gu 0.722 (0.779), q36_dn_b1 0.629 (0.731), glm_dn
+  0.674 (0.698), g4q_idx_dn 0.868 (0.849: +2.3 %); every cell <= tt. **The rule is scoped to a resident activation**
+  (pick and candidates res 1), where every sweep row behind it is: the one res 0 move that lost (g4q_idx_dn, +0.9 % /
+  +2.3 %) and the two that gained (q36_dn_b1, glm_dn) go back to their earlier picks. Final moves, each measured on both
+  platforms in 292386 / 292387: g4q_idx_gu 1:1:4 -> 2:5:2, g4_gu_dec 1:1:4 -> 1:2:4, kol_idx_gu 1:2:5 -> 1:3:5 (the tie
+  rule), glm_gu 2:3:16 mc 1 -> 2:7:8 res 0 mc 1 (the multicast rule); every other cell's pick is spm3's.
+- SP_DOOR (GDDR's hol_waits composition, hook): g4q 0.951 of tt on Galaxy, kol 0.784, but g4_gu_dec 1.032, g4_dn_dec 1.037,
+  gpt_down 1.011 (it moves them to ibw 11): over-favours deep ibw; not shippable; planning 0.07-0.66 s.
+- Gates: QB2 sparse tests 85 / 87 (the 2 failures: the F19 test built ttnn.Tile([th, 64]), which ttnn refuses; fixed),
+  also with VC forced 85 / 87; race clean on both NoCs (default and VC forced, planted check counted); io 624 passed.
+  ttnn.sparse_matmul over prefetcher_pipes: its tests 27 / 27 on QB2 (F20).
+- **SP_FASTRD (round 5):** amm_sp_in1rw reads a DRAM-interleaved weight's block grouped by bank with stateful issue (one
+  state per bank and column, then three register writes a tile; the same bank-id address and NoC0 door as the accessor's
+  get_noc_addr). Hook until measured.
 
 #### R3 (first part): the raw-weight cache keyed on the spec, not the address
 

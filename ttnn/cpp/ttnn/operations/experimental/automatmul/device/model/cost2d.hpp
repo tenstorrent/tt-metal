@@ -69,6 +69,8 @@ struct Cfg {
     bool sp_res = false;      // SPM: sparse_matmul's resident activation (AutomatmulSparse::res)
     uint32_t sp_s1 = 0;       // SPM2: sparse_matmul's weight read-ahead slots (AutomatmulSparse::in1_slots)
     bool sp_mc = false;       // SPM2: sparse_matmul's activation multicast (AutomatmulSparse::mc)
+    uint32_t sp_vc = 0;       // SPM4: sparse_matmul's weight read VCs: 0 VC 1, 1 bank & 3, 2 crossing-free (AutomatmulSparse::vc)
+    bool sp_frd = false;      // SPM4: sparse_matmul's grouped stateful weight reads (AutomatmulSparse::frd)
     // R2D (DESIGN 2.49): an in-place interleaved weight read in natural column order (il read, out_perm 0); planned
     // only behind 2D_NATW for an L1-sharded output (Planner::plan2d_kw), carried to Automatmul2DChunk::natw
     bool natw = false;

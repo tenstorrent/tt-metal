@@ -16,7 +16,7 @@
 #include "../amm_debug.hpp"
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
-#include "../model/cost_bands.hpp"
+#include "../model/cost_bands.hpp"  // SPM4: door_vcs (the sparse reader's crossing-free request VCs)
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
 
@@ -351,7 +351,6 @@ static Mm2dProgram build_sparse_program(
     // the readers / writer then move whole aligned pages (AMM_IN0_TB / AMM_OUT_TB)
     const uint32_t th = io.in_tile_h;
     TT_FATAL(th == 1 || th == 2 || th == 4 || th == 8 || th == 16 || th == 32, "automatmul sparse: tile height {}", th);
-    TT_FATAL(th == 32 || !epi.bias, "automatmul sparse: the per-group bias needs 32-row tiles");
     const uint32_t in0_raw = hw::dt_tile_bytes(epi.idt, th), out_raw = hw::out_tile_bytes(th, epi.odt);
     const uint32_t in0_tb = (in0_raw + 63) / 64 * 64, out_tb = (out_raw + 63) / 64 * 64, in1_tb = w.tb;
     const uint32_t part_tb = th * 32 * 4;
@@ -500,6 +499,41 @@ static Mm2dProgram build_sparse_program(
         if (out_tb != out_raw) {  // SPM2: block-float tiny output tiles: whole 64 B-aligned pages
             k.defines.emplace_back("AMM_OUT_TB", std::to_string(out_tb));
         }
+        if (sp.frd && w.l1_banks == 0 && w.bpb == 0 && in1_tb % 64 == 0) {
+            // SPM4: grouped stateful weight reads (amm_sp_in1rw read_blk): the interleaved pages' bank stride
+            k.defines.emplace_back("AMM_SP_FASTRD", std::to_string(in1_tb));
+        }
+        if (sp.vc && w.l1_banks == 0 && w.bpb == 0) {
+            // SPM4: a DRAM-interleaved weight's reads (page t in bank t % 8) on static request VCs per bank: vc 1 bank & 3,
+            // as the strips (mode1d strip_vcmap); vc 2 crossing-free over this program's own (core, bank) request routes
+            // on NoC0 (cost_bands door_vcs = noc::assign_vcs, as R2D's 2D_I1VC): requests queued for one door no longer
+            // hold the other doors' requests on one VC
+            uint32_t vcmap = 0;
+            std::map<uint32_t, uint32_t> dv;
+            if (sp.vc >= 2) {
+                std::vector<std::pair<Core, uint32_t>> rd;
+                for (uint32_t i = 0; i < s * G; ++i) {
+                    const uint32_t x = i % s;
+                    bool seen[8] = {false, false, false, false, false, false, false, false};
+                    for (uint32_t kk = 0; kk < 8 && kk < Kt; ++kk) {
+                        for (uint32_t ww = 0; ww < pcn; ++ww) {
+                            seen[(kk * w.Nt + x * pcn + ww) % 8] = true;
+                        }
+                    }
+                    for (uint32_t b = 0; b < 8; ++b) {
+                        if (seen[b]) {
+                            rd.emplace_back(cores[i], b);
+                        }
+                    }
+                }
+                dv = cost::door_vcs(w, rd, 0);
+            }
+            for (uint32_t b = 0; b < 8; ++b) {
+                const auto it = dv.find(b);
+                vcmap += (sp.vc >= 2 ? (it != dv.end() ? it->second : 1u) : (b & 3)) << (2 * b);
+            }
+            k.defines.emplace_back("AMM_SP_VCMAP", std::to_string(vcmap));
+        }
         k.named_compile_time_args = {{"Kt", Kt},          {"NF", NF},           {"Mt", Mt},
                                      {"ibw", ibw},        {"pcn", pcn},         {"sh", sh},
                                      {"sw", sw},          {"in1_nslot", dbuf1},  {"w_experts", w.batch},
@@ -580,7 +614,9 @@ static Mm2dProgram build_sparse_program(
     if (bias) {  // SPM: two items' bias rows (the next item's read while this one's is in use), the pass's fp32 scratch
         const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);
         pd.cbs.push_back(cb(2 * pcn * btb, all, 3, hw::dt_format(epi.bdt), btb));
-        pd.cbs.push_back(cb(sh * sw * 4096, all, 9, tt::DataFormat::Float32, 4096));
+        // (SPM4, F18: the bias pass's fp32 scratch in the partials' th x 32 tiles; the bias tiles stay 32 x 32 and
+        // add_tiles_bcast_rows broadcasts their row 0 over the th rows, as tt-metal's sparse factory does)
+        pd.cbs.push_back(cb(sh * sw * part_tb, all, 9, tt::DataFormat::Float32, part_tb, tdesc));
     }
     for (const auto& c2 : pd.cbs) {
         out.cb_bytes += c2.total_size;
