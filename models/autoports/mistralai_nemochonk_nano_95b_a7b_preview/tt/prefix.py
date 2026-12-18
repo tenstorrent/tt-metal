@@ -34,6 +34,7 @@ class PrefixCache:
 
     def prepare_rows(self, tokens, starts, ends, origs, slots, page_table):
         """Restore hit state, run the snapshot-split pieces of final chunks; returns the new starts."""
+        self.gen.release_traces_if_needed()
         new_starts = list(starts)
         for i, slot in enumerate(slots):
             st, en = starts[i], ends[i]
