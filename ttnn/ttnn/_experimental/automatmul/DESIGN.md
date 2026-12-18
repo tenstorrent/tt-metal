@@ -12014,13 +12014,34 @@ Galaxy and QB2 bs_cm_m256 prep -> GATHER, Galaxy and QB2 bs_rm_m1024 -> 4/6/16 1
 16 (measured 0.966, passes), ws_p512 in place -> natw (passes) and prep 1x3 pad -> 1x2 (QB2, a tie). With 2D_RXLAW:
 Galaxy bs_cm_m256 and bs_rm_m256 prep -> GATHER, nothing else (the w32 and tra_m128 moves of §2.56 are gone since FIT2).
 - **GATHER is under-priced in cycles, not only by the clock.** At its own measured clock (exabox 290919, Galaxy 1.078
-  GHz) GATHER bs_cm_m256 prep is priced 24.38 us against 32.79 measured (26.3 k vs 35.3 k cycles, -26 %); the solved
-  clock (0.88) hides part of it (29.98 us). §2.7 says it: GATHER is priced by the interleaved BANDS model with L1 input,
-  and "the model does not cover the shard reads" (the activation senders read contiguous runs from the input's 32 shard
-  cores, not pages spread over 110). The 2D ibw 8 plan it displaces is priced right in cycles with OWL1 (QB2 27.49 k
-  vs 27.9-28.1 k measured; Galaxy 26.8 k vs 27.5 k), but at 1.21 / 0.87 GHz against 1.33 / 0.93 measured (the clock
-  solve, CAL's domain, R2D2-3). Both errors push toward GATHER; the GATHER one is a missing mechanism (the shard reads,
-  §4 R2D3-2). Every move to GATHER here measured 11 % slower (Galaxy 32.79 vs 29.54, QB2 23.43 vs 21.14).
+  GHz, P 2 c 1 k 1) GATHER bs_cm_m256 prep is priced 25.36 us against 32.79 measured (kernel span 34.4 k cycles); the
+  solved clock (0.88-0.91) hides part of it (29.98 us). QB2 (290920, P 3) 20.77 us at 1.344 against 23.43. The 2D ibw 8
+  plan it displaces is priced right in cycles with OWL1 (QB2 27.49 k vs 27.9-28.1 k measured; Galaxy 26.8 k vs 27.5 k).
+  Every move to GATHER measured 11 % slower (Galaxy 32.79 vs 29.54, QB2 23.43 vs 21.14).
+  - **Mechanism 1 (exact): the senders.** GATHER is priced by the interleaved-L1 BANDS model, which splits each band's
+    chunks over four senders at P <= 2, NB >= 8 (astream_out, program5). The GATHER program (bands_program.cpp
+    program_gather, l1s_astream.cpp) does that only for bank-major strips over a long K (`w.kt8 > 0`, never with K read
+    in natural order, §2.7): one sender per band at P <= 2 with 32-row tiles. Debug hook **`BANDS_GSND=1`** prices a
+    BANDS plan over an L1-sharded input (Planner::in_sg set: BuildArgs::gather_in) with the program's rule.
+  - **Mechanism 2: the lone sender's landing and multicast in turn.** Its chunks come from the band's shard cores,
+    inside the rectangles its multicast covers on the same NoC, so a chunk's pages land on links the multicast holds:
+    the period is at least the multicast plus the landing (cost_bands_sim period(), S = 1). Priced 2967 cycles a chunk
+    (multicast 1267 + landing 1699) against the zones' chunk arrivals every 2.7-3.2 k (3.0 k mean; compute's C_W0 on
+    every member, 290919 prof_s16_a).
+  - With the hook: Galaxy bs_cm_m256 P 2 at 1.078 GHz 25.36 -> 26.37 us; the first chunk still arrives ~3 k cycles
+    later than priced (zones: ~7 k vs A0 4.1 k: the four chunks issued at once share the sender's ejection port and
+    land interleaved) and the kernel ends 34.4 k against 28.4 k priced: open (§4 R2D3-2).
+  - **Held (default off)**: on the 830 runs it moves nothing (the GATHER moves under OWL1 / RXLAW vanish with it), but on
+    756 synthetic L1-sharded calls (the 830's K / N / dtypes at M 32 / 64 / 128, ws / bs / bscm in and out) it moves
+    127 picks, 123 of them GATHER variants (onerect -> aside, cs / ks) and 4 GATHER -> 2D, none measured. Those are the
+    L1-sharded decode calls the release sets do not cover; they need their own ABBA before the hook goes on.
+- **What holds 2D_OWL1 and 2D_RXLAW once GATHER is priced (BANDS_GSND=1).** OWL1's moves: Galaxy bs_cm_m256 prep ibw 8
+  -> 16 (measured 1.012, the 75 W clock solve: cycles ordered right, R2D2-3, CAL's), Galaxy and QB2 bs_rm_m1024 ->
+  untransposed 4/6/16 (Galaxy measured 85.9 vs 81.2 us: R2D-1, below), QB2 bs_cm_m1024 prep ibw 8 -> 16 (0.966, passes;
+  today's 4/6/8 pick is 1.6 % slower than the transposed 3/7/16 and 3.4 % slower than 4/6/16: its column-major output's
+  writes, rows y 6-9 6-8 k cycles past compute, the scatter OWL1 prices), ws_p512 -> natw / 1x2 (pass / tie). RXLAW's:
+  Galaxy bs_cm_m256 and bs_rm_m256 prep ibw 8 -> 16 (1.012 / 1.017, the clock), tra_m128_k4096 prep 1x3 pad -> 1x1
+  (1.011, since FIT2 piece 13). Both stay off.
 - **bs_rm_m1024's untransposed losses (R2D-1) are still unpriced.** OWL1 prices the transposed plan's write phase
   right (Galaxy 3/7/16 prep 64.2 k priced with OWL1 against 64.9 k measured; without it 60.9 k), so with OWL1 on the
   untransposed 4/6/16 (priced 63.7 k, measured 68.8 k) wins on both platforms; Galaxy measured 85.9 us against 81.2
@@ -14086,11 +14107,11 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   writer scatter: the writers of rows y 6-9 take about twice the busiest NoC1 -x link's flits (16.8 k vs 8448), east
   writers first; a wormhole / ejection hold over the whole shard row ring is the candidate. Priced alike in place and
   prepared today. Both are needed before 2D_OWL1 (it moves bs_rm_m1024 to the untransposed 4/6/16 on both platforms).
-- **R2D3-2 (§2.57): GATHER's shard reads are unpriced (§2.7).** GATHER bs_cm_m256 prep is priced 26.3 k cycles at its
-  measured clock against 35.3 k measured (Galaxy 290919, -26 %); QB2 23.43 us measured. With 2D_OWL1 or 2D_RXLAW on,
-  bs_cm_m256 (both platforms) and bs_rm_m256 (Galaxy) prep move to GATHER and measure 11 % slower. Price the activation
-  senders' contiguous shard-run reads (32 shard cores' ports and links, not 110 interleaved pages) in the BANDS L1 input
-  path; then re-check those moves. The 2D clock (R2D2-3) is a second, smaller error in the same direction.
+- **R2D3-2 (§2.57): GATHER's price.** Held hook BANDS_GSND prices the GATHER program's senders (one per band at P <= 2)
+  and the lone sender's landing serial with its multicast (chunk period right on Galaxy bs_cm_m256: 2.97 vs 3.0 k).
+  Still open: the first chunk (~7 k vs 4.1 k priced: the chunks issued at once share the sender's ejection port) and
+  QB2's P 3 plan (four senders, 20.77 vs 23.43 us at 1.344 GHz); then an ABBA of the hook's 127 moves on L1-sharded
+  decode calls (GATHER variants) before it goes on.
 
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
