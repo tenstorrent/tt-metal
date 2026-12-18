@@ -1,4 +1,4 @@
-Current item: check long-context adapter agreement and eval readiness | started 2026-12-18 22:00:55 UTC | next: evaluate transfer timings and projection ownership | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: pipeline the prompt controller into independent QKV projection workers | started 2026-12-18 22:10:11 UTC | next: measure SWE fp32 visit sensitivity and check cached prefix replacements | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1945,3 +1945,34 @@ The priority-halves implementation and both native builds took 0.018 h including
 ### Available evaluation set
 
 All 100 SWE packages and the nine-task Terminal-Bench subset have locally available task descriptions. Review of the four SWE security-related matches found URL field validation, middleware async return type handling, invalidation on an account email change and file upload permission defaults, all ordinary software maintenance. The full Terminal-Bench list includes security tasks outside the permitted scope. Use the named nine-task subset, per the run spec's subset-first policy, and never present its score as a full-suite result.
+
+### 131,072-token adapter checkpoint
+
+76c122ccd66 on the first serving selection. Prefill through the TT adapter took 167.899 s for 131072 inputs. Scoring a single boundary distribution plus the continuation with tool replies masked leaves 436 logits and exact correspondence with the short and 32768-token suffixes. Times include repeated CPU-to-device history table preparation. The measured global FP32 visit in the independent 512K reference took ~8836 s, projected ~24–26 h total.
+
+| Position | n | Mean KL | p95 KL | Top-1 |
+|---|---:|---:|---:|---:|
+| 131071 | 1 | .017831 | .017831 | 100% |
+| 131072–131199 | 128 | .029543 | .161804 | 93.75% |
+| 131200–131327 | 128 | .004485 | .015369 | 98.44% |
+| 131328–131455 | 127 | .010158 | .040015 | 96.85% |
+| 131456–131583 | 52 | .004449 | .018622 | 98.08% |
+| All | 436 | .013520 | .062057 | 96.56% |
+
+Margin analysis estimate .015 h, actual .010 h. On the matched positions, disagreements at short, 32768 and 131072 were 11/17/15. Of these 9/14/13 occurred when the first two FP32 logits were within .25. No disagreement at any of these lengths had a margin ≥1. The first complete bucket is still outside the KL and agreement targets. Keep all disagreements, with the original mask and bounds. The two long-context p95s are similar to one another (.06314 and .06206), well above short (.01852).
+
+Offline planning for SWE-100 took .009 h. The resolved recipe contains all 100 task IDs at temperature 1, top_p 1, top_k 0, min_p 0, high reasoning, response cap 8192. Use four simultaneous tasks as the baseline estimate until candidate sweep measurements are available.
+
+### Trace counts on agent requests
+
+Estimate .02 h. At most six short launches follow a sequence of full 2048-row chunks today. They each cost about 69 ms of fixed overhead at negligible past length. Bound the potential gain by counting launches on the 139 real requests using only fresh length after cache hits, with unchanged ≤31 row padding and a fixed 2048-token scheduler budget.
+
+Using only the 170490 uncached tokens in 139 replies gives 419 launches with the current seven widths. All five extra widths (96,192,384,768,1536) together yield 314, an estimated 7.25 s off 1465 s. The best single addition is 384 with 42 fewer launches (2.90 s). Even every multiple of 32, 64 traces, yields 168 calls worth 17.3 s of fixed overhead. Skip for now in favor of the larger projection and attention gaps. Analysis .01 h.
+
+At 76c122ccd66 (0.1415 device h) the 131K teacher, cold and resumed last logits agreed bitwise. The same checks passed on the two SWE prompts. A newly measured **defect** within the first SWE prompt needs isolation. Scoring 1066 system/user/model positions gave mean KL .377669, p95 1.992150 and 85.65% top-1. At 768–895, .897557 / 5.974349 / 81.25%. At 1024–1065, .000034 / .000115 / 100%. The 512 model tokens after the 10371-token prompt scored .001117 / .006091 / 99.41%. The first HTTP reply's generated-only result also looks good, but excludes the initial prompt. Keep all system and user rows in the main comparison.
+
+Compare independent CPU FP32 expert sum orders, initial and corrected TT arithmetic and per-layer golden state and expert sets. Estimate .13 h for CPU generation and diagnostics, .04 device h for a matched probe. The sharp recovery at the assistant boundary means final-token or response-only checks could mask large internal drift.
+
+The first SWE request has 153 top-1 disagreements over positions 0–998 and none in positions 999–1065. In the worst bucket the largest margin on a disagreement reached 9.14, with relative logit L2 .183. Unlike the short reasoning control these differences extend well beyond near ties. Run tests.agent_drift with the entire 1066-token transcript and check all 213 million logits against the independent TT adapter replay. The fp32 run saves per-visit expert sets and hidden states, reproduces logits with no tolerances and then reverses only the order of the expert sum. The corrected-visit trial restores the original TT cache and routes after the interventions.
+
+At 291e6041a6e (0.0156 board h) sharing, early loads and both together gave identical activations. Respectively 1695/1627/1646 vs 1748 µs on 2048 rows in visit 0, 5871/5948/5852 vs 5996 on visit 5, 12069/12190/12053 vs 12373 on visit 18, 12551/12529/12483 vs 12576 on 23, 7251/7091/7143 vs 7118 on 47. Hiding the load helps the replicated single-input front. Keep the distributed route for controlled visits.
