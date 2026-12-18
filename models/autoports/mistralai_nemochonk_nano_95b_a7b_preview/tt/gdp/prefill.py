@@ -62,6 +62,32 @@ def proj_program_config(mesh, T: int):
         per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, out_block_h=obh, out_block_w=obw)
 
 
+# output projection [T, 384] x [384, 3072] per chip: HiFi3 (bf16 x bf16 products exact: relerr 1.7e-3 against fp64,
+# the bf16 output rounding; HiFi2 4.4e-3, 0.374 vs 0.352 ms auto at 8192, bench_gdp_proj BENCH_SHAPE=384,3072)
+WO_FIDELITY = ttnn.MathFidelity.HiFi3
+
+
+def wo_program_config(mesh, T: int):
+    """None (auto) below PROJ_2D_MIN_T; else 2D multicast, M over the grid rows, N (96 tiles) over the columns, all of
+    K (12 tiles) in one block; per_core_M > 7 rounded up to a multiple of 4 with 4-row output blocks (HiFi2, reserved
+    L1: 0.115 -> 0.092 ms at 2048, 0.194 -> 0.167 at 4096, 0.352 -> 0.284 at 8192)."""
+    if T < PROJ_2D_MIN_T:
+        return None
+    g = mesh.compute_with_storage_grid_size()
+    gx, gy = g.x, g.y
+    pm = -(-(-(-T // 32)) // gy)
+    pn = -(-(3072 // 32) // gx)
+    kw = {}
+    if pm > 7:
+        pm += (-pm) % 4
+        kw = dict(out_block_h=4, out_block_w=pn)
+    sw = max(d for d in range(1, 5) if pn % d == 0)
+    sh = max(d for d in range(1, 5) if (kw.get("out_block_h", pm)) % d == 0 and d * sw <= 4)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(gx, gy), in0_block_w=12, out_subblock_h=sh, out_subblock_w=sw,
+        per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, **kw)
+
+
 GdpState = gd.GdpState
 
 
@@ -244,7 +270,8 @@ def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None, normed=False):
         rs = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / V), 1e-5))
         p = ttnn.typecast(ttnn.multiply(ttnn.multiply(p, rs), w.onorm), ttnn.bfloat16)
         mark("gate-norm")
-    y = ttnn.linear(p, w.wo, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(ttnn.MathFidelity.HiFi2))
+    y = ttnn.linear(p, w.wo, dtype=ttnn.bfloat16, compute_kernel_config=_cfg(WO_FIDELITY),
+                    program_config=wo_program_config(w.mesh, p.shape[-2]))
     mark("wo")
     # state hand-off (in place, decode layouts)
     ttnn.experimental.slice_write(new_hist, state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W), (1, 1, 1))
