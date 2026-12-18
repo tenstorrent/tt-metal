@@ -1042,8 +1042,10 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_WR)), 1);
         wait_sem(get_semaphore(SEM_GO), 1);
         MixPoll mp;
-        cb_reserve_back(cb_wp, nt * 64);
-        read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(4), nt * 64);
+        if constexpr (Role::proj) {
+            cb_reserve_back(cb_wp, nt * 64);
+            read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(4), nt * 64);
+        }
         cb_reserve_back(cb_wo, 64);
         read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(5), 64);
         while (!mp.done()) {
