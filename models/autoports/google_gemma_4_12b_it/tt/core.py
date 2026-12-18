@@ -85,11 +85,23 @@ class Gemma4Core:
 
     # ---- prefill -----------------------------------------------------------------------------------------------
     def prefill(self, tokens, starts, ends, page_tables, kv):
-        return self.prefill_engine.forward(tokens, starts, ends, page_tables, kv, self.layout)
+        # Decode keeps ~620 KB of L1 per core between its programs; prefill's ttnn ops need that L1 for their CBs.
+        # Release it for the prefill and re-allocate at the same addresses (checked) for the decode traces.
+        self.bufs.release()
+        try:
+            return self.prefill_engine.forward(tokens, starts, ends, page_tables, kv, self.layout)
+        finally:
+            self.bufs.restore(self.dev)
+            self.programs.clear()  # cached descriptors hold the old buffer objects; traces keep the (same) addresses
 
     def warmup_prefill(self, kv):
         if hasattr(self.prefill_engine, "warmup"):
-            self.prefill_engine.warmup(kv, self.layout)
+            self.bufs.release()
+            try:
+                self.prefill_engine.warmup(kv, self.layout)
+            finally:
+                self.bufs.restore(self.dev)
+                self.programs.clear()
 
     # ---- decode ------------------------------------------------------------------------------------------------
     def decode_inputs(self, max_batch):

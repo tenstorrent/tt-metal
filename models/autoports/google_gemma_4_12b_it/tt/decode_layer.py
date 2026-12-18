@@ -90,6 +90,27 @@ class MBuffers:
             x=l1_sharded(dev, cores, (TH, NSL * 32)),
         )
 
+    def addresses(self):
+        return [self.xn.buffer_address(), self.big.buffer_address(), self.x.buffer_address()]
+
+    def release(self):
+        """Free the persistent L1 (prefill's ttnn ops need the whole L1 for their circular buffers)."""
+        self._addr = self.addresses()
+        self._spec = [(t.shape, t.dtype, t.layout, t.memory_config(), t.tile) for t in (self.xn, self.big, self.x)]
+        for t in (self.xn, self.big, self.x):
+            ttnn.deallocate(t)
+
+    def restore(self, dev):
+        """Re-allocate (no data written) in the same order; the allocator returns the same addresses as long as nothing
+        else holds L1 meanwhile. Decode programs and traces have those addresses baked in, so a move is fatal."""
+        ts = [
+            ttnn.allocate_tensor_on_device(ttnn.TensorSpec(sh, dt, ly, memory_config=mc, tile=tl), dev)
+            for sh, dt, ly, mc, tl in self._spec
+        ]
+        self.xn, self.big, self.x = ts
+        if self.addresses() != self._addr:
+            raise RuntimeError(f"decode L1 buffers moved after prefill: {self._addr} -> {self.addresses()}")
+
 
 def cbd(idx, cores_crs, ntiles, dtype=ttnn.bfloat16, tile=ACT_TILE, tensor=None, page=None):
     page = page or (
