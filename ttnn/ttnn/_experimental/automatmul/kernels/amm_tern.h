@@ -78,11 +78,15 @@ struct Reader {
                 w = 0;
             }
             const uint32_t page = (BROW && i >= na ? 0 : (row0 + h) * NF) + ocol(col0 + w);
+#ifndef AMM_TERN_NORD  // (GCL5-FB diagnosis hook TERN_NORD: no read; the CBs pushed as they are)
             if (i < na) {
                 rd(sa, page, base_a + (h * PCN + w) * tba, tba);
             } else {
                 rd(sb, page, base_b + (BROW ? w : h * PCN + w) * tbb, tbb);
             }
+#else
+            (void)page;
+#endif
             if (++w == vc) {
                 w = 0;
                 ++h;

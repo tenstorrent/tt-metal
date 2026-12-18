@@ -1149,6 +1149,9 @@ Mm2dProgram build_mm2d_program(
         if (w.out_perm && !natw) {  // the writers' AMM_OUT_PERM_WB column map
             k.defines.emplace_back("AMM_TERN_PERM", std::to_string(w.out_perm));
         }
+        if (debug::get_or("TERN_NORD", "") == "1") {  // GCL5-FB diagnosis: the operand reads skipped (wrong result)
+            k.defines.emplace_back("AMM_TERN_NORD", "1");
+        }
     };
     auto& pd = out.program;
     {
@@ -1303,7 +1306,8 @@ Mm2dProgram build_mm2d_program(
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }
-        if (tern) {  // GCL5 (C9): the addcmul pass (its scratch: the bias pass's CB)
+        // GCL5-FB diagnosis hook TERN_NOPASS: the compute without the addcmul pass (the operands still read; wrong result)
+        if (tern && debug::get_or("TERN_NOPASS", "") != "1") {  // GCL5 (C9): the addcmul pass (its scratch: the bias pass's CB)
             char sc[16];
             std::snprintf(sc, sizeof(sc), "0x%08xu", epi.tern_sc);
             k.defines.insert(k.defines.end(), {{"AMM_TERN", epi.tern_brow ? "2" : "1"},
