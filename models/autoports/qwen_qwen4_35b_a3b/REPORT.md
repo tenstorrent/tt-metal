@@ -219,3 +219,16 @@
   reproducing it in time_decoder HOST=n; (2) the plugin's trace-allocation tracker refuses replay: prefill programs
   compiled after capture (routing-dependent SparseMatmul nnz, new slice/embed shapes) → routing-independent prefill
   shapes + warm-up (prefill agent). Tracker stays on.
+- 14:40 served-loop hang: root cause found (MoE agent, fb557422f10). A data-movement RISC that exits with a NOC ack
+  still in flight (GDN's final semaphore inc to the hub) desynchronizes the dynamic-NOC ack counters of the next
+  program on that core (the firmware copies HW counters at program start); that program's atomic barrier then spins
+  forever (MoE expert core, noc_async_atomic_barrier) and the other chip waits in the all-reduce. Rare and timing
+  dependent (~1 in several hundred steps; the served loop's host gaps change the timing). Fix: full barrier on both
+  NOCs before every DM RISC exits (GDN, MoE; PLE and LM head 3f4b190848b; QSA pending). Served loop (token read +
+  PLE upload between traces, 300 steps): B=1 12.66–12.73 ms/step, B=32 41.6 ms/step — no hang.
+  Side incident: 14:02–14:20Z the shared kernel cache held ELFs built from bisect snapshots (cache key = path +
+  defines, not source content); purged, affected runs rerun; snapshots now use their own TT_METAL_CACHE and pack
+  cache. Packed-weight cache keys now include a hash of the packer source (cb1a50f1ca2).
+- MoE (agent): HC weights over both NOCs (HC weights-in 20.4 → 15.4 µs; B=1 MoE end ~100.6 µs), top-k over 4
+  router cores (B=32 routing list 97.7 → 80.3 µs; B=32 MoE 676–682 µs). Routed stream stays ~49 GB/s/bank (no gain
+  from gate/up split, deeper pipes, read chains, 4 experts/bank) — DRAM microbenchmark next.
