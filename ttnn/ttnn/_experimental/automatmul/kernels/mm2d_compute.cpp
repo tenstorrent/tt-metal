@@ -31,6 +31,11 @@
 // sender after the K loop, tt-metal's FUSE_BIAS data movement). In the last K block each subblock's fp32 result is
 // packed to the scratch CB, added to the bias row (add_tiles_bcast_rows, row 0 broadcast) back into Dst, then the
 // epilogue and the pack; the matmul configuration is restored for the next subblock.
+// AMM_TERN (= 1: b [M, N], 2: b one row [1, N]; GCL5 C9, DESIGN.md 2.76): tt-metal's fused addcmul, out = a + s (y +
+// bias) b (tt-metal's add_bias_and_addcmul_block order). The in0 RISC reads this core's block of a (cb_ta) and b (cb_tb)
+// (amm_tern.h). In the last K block each subblock's result is packed to the scratch CB AMM_TERN_TMP (+ the bias row and
+// packed again with AMM_BIAS), then Dst = scratch x b (bcast rows / eltwise), x s (SFPU, AMM_TERN_SC = the fp32 bits),
+// + a (dest reuse: Dst -> SrcA), packed to the output; the matmul's configuration is restored for the next subblock.
 // AMM_RESID (X2, the fused matmul + reduce-scatter's steps 2-4): out = a @ W + R, R (bf16, cb_resid, the whole output
 // block in subblock order) packed onto the fp32 partials with L1 accumulation at the end of block nb - 2.
 #include <cstdint>
@@ -41,8 +46,12 @@
 #include "api/compute/pack.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "mm_fast.h"
-#ifdef AMM_BIAS
+#if defined(AMM_BIAS) || defined(AMM_TERN)
 #include "api/compute/bcast.h"
+#endif
+#ifdef AMM_TERN
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #endif
 // AMM_IN1_TR (NAT): the weight is stored [N, K] (transpose_b read in place): each in1 tile is transposed in the unpacker
 // (matmul_block's transpose argument, tt-metal's transpose_b); the row loop (AMM_FAST_MM) does not transpose
@@ -62,12 +71,28 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+// AMM_MATH_ACT (NAT12, DESIGN.md "Native epilogue"): any other ttnn unary op by tt-metal's own SFPU defines on the math
+// thread (amm_epi.h, GCB4's shared code): AMM_MATH_EPI(n) = the op's init, then SFPU_OP_FUNC_ACTIVATION over the final
+// subblock's Dst tiles right before its commit (after the fused bias), as tt-metal's bmm_large_block_zm_fused_bias_
+// activation; then the matmul's own init again for the next subblock (the SFPU init reprograms ADDR_MOD_6 for some ops,
+// which the row MOP uses). Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU (amm_epi.h #error).
+#include "amm_epi.h"
 // AMM_IN0_TR (NAT-4, transpose_a): the activation tensor is [K, M]; the in0 reader swaps its tile strides and each K
 // block's in0 tiles (cb_in0, as read) are transposed into cb_in0_transposed before the block's matmul (tt-metal's
 // transpose_tile_block, 4 tiles per Dst acquire), which then reads them as in0
 #ifdef AMM_IN0_TR
 #include "api/compute/transpose.h"
 #define AMM_IN0_TR_ON 1
+// NAT15 (DESIGN.md 2.75, §4 NAT8-3): AMM_TR_TDIM (host: a weight in 32x16 tiles) switches the packer between the 4-face
+// in0 tiles of the transpose pass and the 2-face [32, 16] partials / output tiles with its tile-dimension reconfig
+// (pack_reconfig_data_format<true>: llk_pack_init reprograms the pack MOP for the CB's face count). The plain reconfig
+// sets formats and the face-count registers but keeps the MOP that mm_block_init built for 2-face tiles, so the pass
+// packed half of each transposed in0 tile (exabox 292611 QB2: transpose_a PCC -0.005)
+#ifdef AMM_TR_TDIM
+#define AMM_TR_PRC(cb) pack_reconfig_data_format<true>(cb)
+#else
+#define AMM_TR_PRC(cb) pack_reconfig_data_format(cb)
+#endif
 #else
 #define AMM_IN0_TR_ON 0
 #endif
@@ -138,6 +163,7 @@ void kernel_main() {
     amm_act::init();  // before the hw startup, as tt-metal's bmm
 #endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb, in1_cb, part_cb);
+    AMM_MATH_EPI_INIT();  // (AMM_MATH_ACT only)
 #ifdef AMM_SWIGLU
     amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
     constexpr uint32_t out_sub_tiles = out_subblock_num_tiles / 2;  // one output tile per gate / up pair
@@ -193,7 +219,7 @@ void kernel_main() {
             DeviceZoneScopedN("C_TR0");
             reconfig_data_format_srca(in1_cb, in0_raw_cb);
             transpose_init(in0_raw_cb);
-            pack_reconfig_data_format(in0_cb);
+            AMM_TR_PRC(in0_cb);
 #ifdef PACKER_L1_ACC
             pack_reconfig_l1_acc(0);
 #endif
@@ -204,7 +230,7 @@ void kernel_main() {
                 MATH((amm::row_mop_init<MATH_FIDELITY, true>(out_subblock_w)));
             }
             cur_w = out_subblock_w;
-            pack_reconfig_data_format(part_cb);
+            AMM_TR_PRC(part_cb);
         }
 #endif
         {
@@ -282,9 +308,116 @@ void kernel_main() {
 #endif
                 }
 #endif
+#if defined(AMM_MATH_ACT) && !defined(AMM_BIAS)
+                if (last_out) {  // NAT12: the activation on the final Dst tiles (with a bias: after it, below)
+                    AMM_MATH_EPI(nt_);  // (its init first: amm_epi.h)
+                    // the SFPU init's address modes (ADDR_MOD_7, and 6 for some ops: the row MOP's) -> the matmul's
+                    // configuration back for the next subblock, as the bias pass does
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
+                    }
+                    cur_w = sw_;
+                }
+#endif
                 tile_regs_commit();
                 DeviceZoneScopedN("C_PACK");
+#ifdef AMM_TERN
+                if (last_out) {
+                    // GCL5 (C9): out = a + s (y + bias) b on this subblock
+                    constexpr uint32_t ttmp_cb = AMM_TERN_TMP;
+                    constexpr uint32_t ta_cb = get_named_compile_time_arg_val("cb_ta");
+                    constexpr uint32_t tb_cb = get_named_compile_time_arg_val("cb_tb");
+                    constexpr uint32_t TPCN = AMM_TERN_PCN;
+                    // the subblock's sum -> the scratch CB (the Dst's format)
+                    cb_reserve_back(ttmp_cb, nt_);
+                    tile_regs_wait();
+                    pack_reconfig_data_format(ttmp_cb);
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        pack_tile(i, ttmp_cb);
+                    }
+                    tile_regs_release();
+                    cb_push_back(ttmp_cb, nt_);
+                    if (sbr == 0 && sbc == 0) {
+                        cb_wait_front(ta_cb, AMM_TERN_PCM * TPCN);
+                        cb_wait_front(tb_cb, AMM_TERN == 2 ? TPCN : AMM_TERN_PCM * TPCN);
+                    }
 #ifdef AMM_BIAS
+                    constexpr uint32_t bias_cb = get_named_compile_time_arg_val("cb_bias");
+                    // + the bias row of each column, packed back to the scratch CB
+                    if (sbr == 0 && sbc == 0) {
+                        cb_wait_front(bias_cb, in1_block_w);
+                    }
+                    reconfig_data_format(in1_cb, ttmp_cb, in0_cb, bias_cb);
+                    add_bcast_rows_init(ttmp_cb, bias_cb);
+                    cb_wait_front(ttmp_cb, nt_);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        add_tiles_bcast_rows(ttmp_cb, bias_cb, i, in1_off + i % sw_, i);
+                    }
+                    tile_regs_commit();
+                    cb_pop_front(ttmp_cb, nt_);
+                    cb_reserve_back(ttmp_cb, nt_);
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        pack_tile(i, ttmp_cb);
+                    }
+                    tile_regs_release();
+                    cb_push_back(ttmp_cb, nt_);
+                    reconfig_data_format_srcb(bias_cb, tb_cb);
+#else
+                    reconfig_data_format(in1_cb, ttmp_cb, in0_cb, tb_cb);
+#endif
+                    // x b
+#if AMM_TERN == 2
+                    mul_bcast_rows_init(ttmp_cb, tb_cb);
+#else
+                    mul_init(ttmp_cb, tb_cb);
+#endif
+                    cb_wait_front(ttmp_cb, nt_);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < nt_; ++i) {
+#if AMM_TERN == 2
+                        mul_tiles_bcast_rows(ttmp_cb, tb_cb, i, in1_off + i % sw_, i);
+#else
+                        mul_tiles(ttmp_cb, tb_cb, i, (sbr * out_subblock_h + i / sw_) * TPCN + in1_off + i % sw_, i);
+#endif
+                    }
+                    // x s (SFPU, in Dst; nothing for s = 1)
+                    if constexpr (uint32_t(AMM_TERN_SC) != 0x3f800000u) {
+                        binop_with_scalar_tile_init();
+                        for (uint32_t i = 0; i < nt_; ++i) {
+                            mul_unary_tile(i, AMM_TERN_SC);
+                        }
+                    }
+                    // + a (Dst -> SrcA, a -> SrcB)
+                    reconfig_data_format_srcb(tb_cb, ta_cb);
+                    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(ta_cb);
+                    for (uint32_t i = 0; i < nt_; ++i) {
+                        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                            ta_cb, (sbr * out_subblock_h + i / sw_) * TPCN + in1_off + i % sw_, i);
+                    }
+                    tile_regs_commit();
+                    cb_pop_front(ttmp_cb, nt_);
+                    cb_reserve_back(out_cb, out_sub_tiles);
+                    pack_reconfig_data_format(ttmp_cb, out_cb);
+                    tile_regs_wait();
+                    pack_block(0, out_cb, nt_);
+                    tile_regs_release();
+                    cb_push_back(out_cb, out_sub_tiles);
+                    // the matmul's configuration for the next subblock
+                    reconfig_data_format(ttmp_cb, in1_cb, ta_cb, in0_cb);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
+                    if constexpr (FAST) {
+                        MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
+                    }
+                    cur_w = sw_;
+                } else
+#endif
+#if defined(AMM_BIAS) && !defined(AMM_TERN)
                 if (last_out) {
                     constexpr uint32_t bias_cb = get_named_compile_time_arg_val("cb_bias");
                     constexpr uint32_t btmp_cb = AMM_BIAS;
@@ -314,6 +447,7 @@ void kernel_main() {
                     for (uint32_t i = 0; i < nt_; ++i) {
                         add_tiles_bcast_rows(btmp_cb, bias_cb, i, in1_off + i % sw_, i);
                     }
+                    AMM_MATH_EPI(nt_);  // NAT12 (AMM_MATH_ACT; its init first: amm_epi.h)
                     tile_regs_commit();
                     cb_pop_front(btmp_cb, nt_);
                     cb_reserve_back(out_cb, out_sub_tiles);
@@ -323,6 +457,9 @@ void kernel_main() {
 #endif
 #if defined(AMM_SFPU_ACT)
                     amm_act::epi_pack<1>(nt_, out_cb);
+#elif defined(AMM_SWIGLU)
+                    // GCL4 (F22): the bias, then each gate / up pair folded (tt-metal's fused SwiGLU adds the bias first)
+                    amm_act::epi_pack<2>(nt_, out_cb);
 #else
                     tile_regs_wait();
                     pack_block(0, out_cb, nt_);
@@ -460,6 +597,10 @@ void kernel_main() {
     }  // phases
 #if defined(AMM_BIAS) && !defined(AMM_BIAS_PH)
     cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);
+#endif
+#ifdef AMM_TERN
+    cb_pop_front(get_named_compile_time_arg_val("cb_ta"), AMM_TERN_PCM * AMM_TERN_PCN);
+    cb_pop_front(get_named_compile_time_arg_val("cb_tb"), AMM_TERN == 2 ? AMM_TERN_PCN : AMM_TERN_PCM * AMM_TERN_PCN);
 #endif
 #ifdef AMM_PACK_RELU
     pack_relu_config(ReluConfig::none());

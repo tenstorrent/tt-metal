@@ -31,6 +31,7 @@
 
 #include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
@@ -38,6 +39,7 @@
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace ttnn::experimental::automatmul {
@@ -132,6 +134,13 @@ operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     };
     const auto k = prim::hw::act_key(act);  // (throws std::invalid_argument for an unknown activation)
     const std::string& op = k->op;
+    if (op == "UNARY") {  // NAT12: any ttnn unary op (its key: op | parameter count << 16, the parameters' fp32 bits)
+        const auto t = static_cast<UnaryOpType>(prim::hw::unary_op_of(*k));
+        const uint32_t np = prim::hw::unary_nparams_of(*k);
+        if (np == 0) return U(t);
+        if (np == 1) return U(t, bits(k->p1));
+        return U(t, bits(k->p1), bits(k->p2));
+    }
     if (op == "RELU") return U(UnaryOpType::RELU);
     if (op == "SILU") return U(UnaryOpType::SILU);
     if (op == "GELU") return U(UnaryOpType::GELU, static_cast<float>(k->p0));
@@ -225,7 +234,8 @@ Tensor io_impl(
     bool arg_tables,
     std::vector<std::string> io,  // the conversions this call ran (last_info()["io"])
     bool allow_tiny,
-    std::optional<uint32_t> coff = std::nullopt) {  // NAT5: in0_column_offset (read in place)
+    std::optional<uint32_t> coff = std::nullopt,  // NAT5: in0_column_offset (read in place)
+    const std::optional<Tern>& tern = std::nullopt) {  // GCL5 (C9): the fused addcmul
     std::vector<Tensor> temps;    // converted copies, freed after the call
     auto keep = [&](const Tensor& t) {
         if (t.buffer() != a_in.buffer()) {  // (an op that returned its input as it was owns nothing new)
@@ -251,17 +261,35 @@ Tensor io_impl(
     if (a_in.logical_shape().rank() < 2) {
         refuse("input must be [..., M, K] (rank >= 2), got rank " + std::to_string(a_in.logical_shape().rank()));
     }
+    // GCL5 (C9): tt-metal's fused addcmul: no activation with it (as tt-metal's ops), its operands on the device
+    if (tern.has_value()) {
+        if (activation.has_value()) {
+            refuse("a fused activation together with the addcmul ternary is not supported (as tt-metal)");
+        }
+        for (const Tensor* t : {&tern->a, &tern->b}) {
+            if (!t->is_allocated() || t->storage_type() != StorageType::DEVICE || t->device() != a_in.device()) {
+                refuse("addcmul_input_tensor1 / 2 must be tensors allocated on the input's device");
+            }
+        }
+    }
     if (!is_float(a_in.dtype())) {
         refuse(std::string("input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got ") + dt_name(a_in.dtype()));
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
-    if (bias.has_value() && pair) {
-        refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+    // GCL4 F22: a row bias of the paired width [g0, u0, g1, u1, ...] (tt-metal's fuse_swiglu order) fused by the 2D
+    // program before the gate / up fold, on a paired weight read in place in natural order (wrap_ag_weight swiglu: the
+    // bias's columns are the weight's; a prepared paired weight's strip order has no user-visible bias order). Debug
+    // hook SWIGLU_BIAS=0: refused (A / B). (The NaN at N' 4352 was the pairs read as permuted strips: e1510366536.)
+    const bool f22 = bias.has_value() && pair && layout->pairs && layout->il && !layout->trb &&
+                     prim::debug::get_or("SWIGLU_BIAS", "") != "0";
+    if (bias.has_value() && pair && !f22) {
+        refuse("a bias with activation='swiglu' is served on tt-metal's fuse_swiglu weight read in place by the "
+               "collectives (all_gather_matmul swiglu=True) only (the bias precedes the pair's fold)");
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
     std::vector<operations::unary::EltwiseUnaryWithParam> post_acts;
-    if (bias.has_value() && activation.has_value()) {
+    if (bias.has_value() && activation.has_value() && !pair) {  // (GCL4 F22: SwiGLU's bias is fused before the fold)
         post_acts.push_back(unary_of(*activation));
     }
     if (coff.has_value() && (transpose_a || sharded(a_in.memory_config()) || a_in.layout() != Layout::TILE)) {
@@ -278,17 +306,8 @@ Tensor io_impl(
     // around it (ttnn's untilize of 32x16 tiles is wrong on Blackhole, NAT round 3)
     if (layout->tw != 32) {
         const auto t = a_in.tensor_spec().tile();
-        // exabox 292611 (QB2): transpose_a (its in0 transpose pass) and a float32 activation with a bfloat4_b output came
-        // out wrong with 32x16 weight tiles (PCC -0.005 / 0.009; every other combination right): refused (DESIGN 2.73)
-        if (transpose_a) {
-            refuse("transpose_a with a weight in 32x16 tiles is not supported (DESIGN 2.73)");
-        }
-        // exabox 292436 (Galaxy): bfloat8_b / bfloat4_b outputs in [32, 16] tiles (544 / 288 B pages) came out wrong
-        // or different from die to die on some calls (right on others, and on QB2): refused (DESIGN 2.73, §4 NAT8-2)
-        if (out_dt == DataType::BFLOAT8_B || out_dt == DataType::BFLOAT4_B) {
-            refuse("a bfloat8_b / bfloat4_b output with a weight in 32x16 tiles is not supported (DESIGN 2.73); use "
-                   "bfloat16 / float32");
-        }
+        // NAT15 (DESIGN.md 2.75): transpose_a (the in0 transpose pass's packer MOP, AMM_TR_TDIM) and bfloat8_b /
+        // bfloat4_b outputs in [32, 16] tiles (the fence's 64 B-aligned reads, AMM_OW_A64) are served (refused in 2.73)
         const MemoryConfig wmc =
             output.has_value() ? output->memory_config() : memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
         if (bias.has_value()) {
@@ -508,7 +527,7 @@ Tensor io_impl(
         const auto bt = bias->tensor_spec().tile();
         // NAT6 (R9b): with th-row input tiles (th < 32) the bias in the same th x 32 tiles is fused too (the tiny-tile
         // BANDS plans' bias CB in the input's tiles), as tt-metal fuses it (get_post_process_bias: padded[-2] == th)
-        bias_try = !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+        bias_try = (!pair || f22) && lead == 1 && layout->batch == 1 && bs[-1] == layout->N &&
                    bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == layout->tw &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
@@ -541,9 +560,30 @@ Tensor io_impl(
                    "same way); pass the bias in 32x32 tiles or row-major");
         }
     }
+    // GCL5 (C9): an addcmul the 2D plan applies (else refused: no ttnn.addcmul after the call): 32x32 tiles, no
+    // batched weight, interleaved input, the bias fused too when there is one (tt's order: the bias before the
+    // ternary), operands in 32x32 tiles of a float dtype; a [.., M, N] as the output, b that or one row [1, N] (every
+    // leading dim 1)
+    bool tern_try = false;
+    if (tern.has_value()) {
+        auto ok_op = [&](const Tensor& t, bool row_ok) {
+            const auto& sh = t.logical_shape();
+            const auto tt_ = t.tensor_spec().tile();
+            const uint64_t rows = sh[-1] ? sh.volume() / sh[-1] : 0;
+            return t.layout() == Layout::TILE && tt_.get_height() == 32 && tt_.get_width() == 32 && is_float(t.dtype()) &&
+                   sh[-1] == out_N && (rows == uint64_t(B) * M || (row_ok && rows == 1));
+        };
+        tern_try = th == 32 && !pair && layout->batch == 1 && (!bias.has_value() || bias_try) && !tra_native &&
+                   !sharded(a.memory_config()) && ok_op(tern->a, false) && ok_op(tern->b, true);
+        if (!tern_try) {  // (the native bar: no ttnn.addcmul after the call; none of these is a tt-metal-accepted call)
+            refuse("the fused addcmul is applied by the 2D program only: 32x32-tile interleaved input, no batched "
+                   "weight or transpose_a, a fused bias, operands [..., M, N] (b: or [1, N]) in 32x32 tiles");
+        }
+    }
     // (NAT-4: a block-float output in 16-row tiles is packed by the tiny-tile plans in 64 B-aligned CB slots; 8-row
     // block-float outputs stay bf16 + typecast)
-    const DataType core_dt = (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
+    const DataType core_dt =
+        (bfp_out && (th == 8 || (bias.has_value() && !bias_try))) ? DataType::BFLOAT16 : out_dt;
     const bool dt_native = out_dt == core_dt;
     // NAT11 (DESIGN 2.59, SUPPORT_MATRIX tt-metal defects): a dtype conversion of a tiny-tile result (ttnn::typecast,
     // or the dtype change inside to_memory_config / copy) is never run: ttnn's typecast of th x 32 tiles allocates its
@@ -614,8 +654,11 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
-        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt, tra_native, coff);
+        const auto force_c = f22 ? std::optional<std::string>(force.value_or("2D")) : force;  // (F22: on 2D)
+        const ActAfterScope act_after_scope;    // NAT13: a UNARY activation priced cheaper after the call (below)
+        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
+                    bias_try ? bias : std::nullopt, tra_native, coff, nullptr,
+                    tern_try ? tern : std::nullopt);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -631,8 +674,19 @@ Tensor io_impl(
         refuse_retile16(M);
     }
     Tensor y = *yc;
+    // NAT13 (DESIGN.md "Native epilogue: two routes"): the plan priced cheaper with its UNARY activation run after the
+    // call by one ttnn.unary_chain over the grid (an expensive op on few output tiles per core): applied here, in place
+    if (core_act.has_value() && last_act_after(*layout)) {
+        const auto u = unary_of(*core_act);
+        ttnn::unary_chain(y, {u}, y.memory_config(), y);
+        io.push_back("activation " + *core_act + " after the call by ttnn.unary_chain (priced cheaper than fused)");
+    }
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
+    // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)
+    TT_FATAL(!(pair && bias_after), "automatmul: internal: a bias with SwiGLU was not fused by the 2D plan");
+    // GCL5 (C9): the kernels applied the addcmul (the planners offer only the 2D plans that do; checked)
+    TT_FATAL(!tern.has_value() || last_tern_fused(*layout), "automatmul: internal: the fused addcmul was not applied");
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {
@@ -725,14 +779,15 @@ Tensor matmul_io(
     const std::string& kernel_dir,
     bool arg_tables,
     std::optional<tt::tt_metal::SubDeviceId> sub_device_id,
-    std::optional<uint32_t> in0_column_offset) {
+    std::optional<uint32_t> in0_column_offset,
+    const std::optional<Tern>& tern) {
     auto lay = layout;
     if (sub_device_id.has_value()) {  // NAT-4: plan and run on the sub-device's worker rectangle
         const auto cores = a.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
         lay = io_detail::sub_view(layout, cores);
     }
     Tensor y = io_detail::io_impl(a, w, lay, activation, dtype, memory_config, output, bias, transpose_a, force,
-                                  kernel_dir, arg_tables, {}, true, in0_column_offset);
+                                  kernel_dir, arg_tables, {}, true, in0_column_offset, tern);
     if (lay != layout) {
         share_last(*lay, *layout);
     }

@@ -20,6 +20,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
@@ -167,7 +168,8 @@ bool act_fastable(const ActKey& k) {
 }
 
 std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt, bool exact) {
-    if (!key.has_value() || key->op == "RELU") {
+    // NAT12 (UNARY: tt-metal's own SFPU op, p2 holds its second parameter): no implementation bits
+    if (!key.has_value() || key->op == "RELU" || key->op == "UNARY") {
         return key;
     }
     // debug hooks ACT_FAST (default ACT_FAST_FORM) / ACT_ROWS != "0" (amm_debug)
@@ -187,7 +189,7 @@ std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt, bool
 
 bool is_pair(const std::optional<ActKey>& key) { return key.has_value() && key->op == "SWIGLU"; }
 
-uint32_t act_fast(const ActKey& k) { return (k.p2 & 3) | ((k.p2 & 8) ? 4 : 0); }
+uint32_t act_fast(const ActKey& k) { return k.op == "UNARY" ? 0 : (k.p2 & 3) | ((k.p2 & 8) ? 4 : 0); }
 
 uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th) {
     if (!key.has_value() || !(th <= 16 || M <= 16) || !act_fast(*key) || !act_fastable(*key)) {
@@ -199,12 +201,23 @@ uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th) {
     return 16;
 }
 
-Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
+UnaryDefinesFn& unary_defines_fn() {
+    static UnaryDefinesFn f = nullptr;
+    return f;
+}
+
+Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt) {
     if (!key.has_value()) {
         return {};
     }
     if (key->op == "RELU") {
         return {{"AMM_PACK_RELU", "1"}};
+    }
+    if (key->op == "UNARY") {  // NAT12: tt-metal's SFPU defines (amm_unary.cpp registers the builder: it needs ttnn)
+        if (unary_defines_fn() == nullptr) {
+            throw std::invalid_argument("automatmul: no UNARY activation defines in this build (amm_unary.cpp)");
+        }
+        return unary_defines_fn()(*key, odt);
     }
     Defines impl;
     if (act_fast(*key)) {
@@ -437,6 +450,10 @@ const std::map<std::string, std::pair<double, double>>& act_lm() {
 // Whole tiles run one call's n tiles as one stream; priced at the probe's n = 8 (a tile costs 32 P + O / 8): the
 // probe's batch, an assumption about the kernel's call size. DESIGN §2.15.
 constexpr uint32_t ACT_LM_TILES_PER_CALL = 8;
+// NAT12: a UNARY op's per-application cycles (its init + the matmul re-init) spread over 8 tiles, the same assumption
+// about the final subblock's size as ACT_LM_TILES_PER_CALL (subblocks hold up to 8 Dst tiles). DESIGN.md "Native
+// epilogue: price".
+constexpr double ACT_MATH_TILES_PER_CALL = 8.0;
 
 double act_lm_cycles(const std::string& op, uint32_t r) {
     const auto [P, O] = act_lm().at(op);
@@ -463,6 +480,10 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     if (!key.has_value() || key->op == "RELU") {
         return 0.0;
     }
+    if (key->op == "UNARY") {  // NAT12: per tile + the application's init spread over ACT_MATH_TILES_PER_CALL tiles
+        const auto c = unary_cycles(*key);
+        return c.tile + c.call / ACT_MATH_TILES_PER_CALL;
+    }
     const uint32_t r = half == 0 ? 32 : 4 * ((half + 3) / 4);
     std::string name = act_name(*key);
     if (name.size() > 4 && name.ends_with("_BF4")) {
@@ -474,6 +495,189 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     const auto it = act_ab().find(name);
     const auto [a, b] = it != act_ab().end() ? it->second : ACT_AB_DEFAULT;
     return a + b * r;
+}
+
+double act_cyc_arg(const std::optional<ActKey>& key, uint32_t half) {
+    if (key.has_value() && key->op == "UNARY") {
+        return -act_cycles(key, 0);
+    }
+    return act_cycles(key, half);
+}
+
+// NAT12 (DESIGN.md "Native epilogue: price"): math-thread AICLK cycles of tt-metal's SFPU op for a UNARY key (the
+// get_defines SFPU_OP_INIT / FUNC_ACTIVATION pair, fp32 Dst, math_approx_mode false as every automatmul program and
+// tt-metal's unary program) per 32x32 tile and per application (the op's init + mm2d_compute's matmul_block_init +
+// row_mop_init after it), keyed by the key's (p0, p1, p2) = (UnaryOpType value | parameter count << 16, the parameters'
+// fp32 bits) in this tree (the op's name is checked against ttnn's enum where the program's defines are built:
+// amm_unary.cpp priced_unary_defines). Source: act_probe.cpp's AMM_MATH_ACT mode (one core, 8 and 2 tiles per application,
+// R = 8 / 264 passes differenced: tile = (c8 - c2) / 6, call = c2 - 2 tile): one measured hardware constant per op and
+// parameter set, DESIGN.md "Native epilogue: price" (job, node, values). Parameters the table does not hold for a
+// measured op: the dearest of that op's measured parameter sets (its code for other parameter values is one of them).
+const std::map<std::tuple<uint32_t, uint32_t, uint32_t>, UnaryCycles>& unary_table() {
+    static const std::map<std::tuple<uint32_t, uint32_t, uint32_t>, UnaryCycles> m{
+        // UNARY_TABLE_BEGIN (gen_unary_table.py from the probe's UNARY_CYC lines: {p0, p1, p2}, {name, tile, call})
+        // QB2 exabox jobs 293302 / 293390 (qb2-120-p01t01) and 292986 (qb2-120-p03t06), 2026-12-18, act_probe AMM_MATH_ACT: the dearer of each term over the runs
+        {{16u, 0u, 0u}, {"ABS", 146.0, 93.0}},
+        {{17u, 0u, 0u}, {"ABS_INT32", 146.0, 93.0}},
+        {{37u, 0u, 0u}, {"ACOS", 1967.0, 141.0}},
+        {{38u, 0u, 0u}, {"ACOSH", 3247.0, 142.9}},
+        {{65598u, 1069547520u, 0u}, {"ADD_UNARY_SFPU", 146.0, 93.0}},
+        {{92u, 0u, 0u}, {"ALT_COMPLEX_ROTATE90", 114.2, 97.5}},
+        {{36u, 0u, 0u}, {"ASIN", 1871.0, 136.1}},
+        {{42u, 0u, 0u}, {"ASINH", 4495.0, 142.0}},
+        {{41u, 0u, 0u}, {"ATAN", 1327.0, 136.2}},
+        {{43u, 0u, 0u}, {"ATANH", 2447.0, 143.9}},
+        {{74u, 0u, 0u}, {"BITCAST", 0.0, 120.5}},
+        {{76u, 0u, 0u}, {"BITWISE_NOT", 258.0, 148.9}},
+        {{111u, 0u, 0u}, {"CBRT", 991.0, 124.9}},
+        {{81u, 0u, 0u}, {"CEIL", 478.0, 149.1}},
+        {{65643u, 1065353216u, 0u}, {"CELU", 1318.0, 122.9}},
+        {{131180u, 3212836864u, 1065353216u}, {"CLAMP_TSS", 399.1, 126.3}},
+        {{13u, 0u, 0u}, {"COS", 1007.0, 132.3}},
+        {{14u, 0u, 0u}, {"COSH", 1455.0, 139.1}},
+        {{116u, 0u, 0u}, {"DIGAMMA", 3234.0, 156.1}},
+        {{65601u, 1069547520u, 0u}, {"DIV_UNARY_SFPU", 154.0, 106.0}},
+        {{65567u, 1065353216u, 0u}, {"ELU", 1295.0, 122.0}},
+        {{20u, 0u, 0u}, {"EQZ", 222.0, 152.2}},
+        {{44u, 0u, 0u}, {"ERF", 1314.0, 150.1}},
+        {{65580u, 1065353216u, 0u}, {"ERF", 1314.0, 150.0}},
+        {{45u, 0u, 0u}, {"ERFC", 2594.0, 150.1}},
+        {{52u, 0u, 0u}, {"ERFINV", 2767.0, 129.1}},
+        {{0u, 0u, 0u}, {"EXP", 1011.0, 122.2}},
+        {{65536u, 0u, 0u}, {"EXP", 1011.0, 122.2}},
+        {{65536u, 1065353216u, 0u}, {"EXP", 126.0, 177.1}},
+        {{32u, 0u, 0u}, {"EXP2", 1026.0, 159.0}},
+        {{34u, 0u, 0u}, {"EXPM1", 1826.0, 159.2}},
+        {{65625u, 1069547520u, 0u}, {"FILL", 85.7, 111.4}},
+        {{80u, 0u, 0u}, {"FLOOR", 478.0, 149.1}},
+        {{65623u, 1069547520u, 0u}, {"FMOD", 2263.0, 115.0}},
+        {{83u, 0u, 0u}, {"FRAC", 403.7, 116.0}},
+        {{2u, 0u, 0u}, {"GELU", 210.0, 105.0}},
+        {{3u, 0u, 0u}, {"GELU_TANH", 1874.0, 135.3}},
+        {{24u, 0u, 0u}, {"GEZ", 354.0, 157.6}},
+        {{22u, 0u, 0u}, {"GTZ", 290.1, 151.8}},
+        {{94u, 0u, 0u}, {"HARDMISH", 370.0, 76.0}},
+        {{65636u, 1056964608u, 0u}, {"HARDSHRINK", 214.0, 91.0}},
+        {{102u, 0u, 0u}, {"HARDSIGMOID", 274.0, 90.0}},
+        {{103u, 0u, 0u}, {"HARDSWISH", 338.0, 84.0}},
+        {{65569u, 1056964608u, 0u}, {"HEAVISIDE", 486.0, 149.0}},
+        {{53u, 0u, 0u}, {"I0", 1250.0, 149.0}},
+        {{54u, 0u, 0u}, {"I1", 3631.0, 128.8}},
+        {{60u, 0u, 0u}, {"IDENTITY", 0.0, 120.4}},
+        {{51u, 0u, 0u}, {"ISFINITE", 274.0, 85.1}},
+        {{46u, 0u, 0u}, {"ISINF", 338.0, 78.9}},
+        {{49u, 0u, 0u}, {"ISNAN", 338.0, 85.9}},
+        {{48u, 0u, 0u}, {"ISNEGINF", 402.5, 76.0}},
+        {{47u, 0u, 0u}, {"ISPOSINF", 402.0, 76.0}},
+        {{65566u, 1036831949u, 0u}, {"LEAKY_RELU", 218.0, 95.1}},
+        {{25u, 0u, 0u}, {"LEZ", 376.0, 152.1}},
+        {{7u, 0u, 0u}, {"LOG", 1091.0, 124.0}},
+        {{65543u, 0u, 0u}, {"LOG", 1091.0, 124.1}},
+        {{65543u, 1065353216u, 0u}, {"LOG", 1091.0, 124.1}},
+        {{11u, 0u, 0u}, {"LOG10", 1330.0, 125.2}},
+        {{65547u, 1065353216u, 0u}, {"LOG10", 1330.0, 125.0}},
+        {{8u, 0u, 0u}, {"LOG1P", 1362.0, 125.0}},
+        {{65544u, 1065353216u, 0u}, {"LOG1P", 1362.0, 125.0}},
+        {{10u, 0u, 0u}, {"LOG2", 1394.0, 124.0}},
+        {{65546u, 1065353216u, 0u}, {"LOG2", 1394.0, 124.0}},
+        {{50u, 0u, 0u}, {"LOGICAL_NOT_UNARY", 386.0, 149.3}},
+        {{113u, 0u, 0u}, {"LOGIT", 1647.8, 128.4}},
+        {{65649u, 981668463u, 0u}, {"LOGIT", 2051.9, 128.4}},
+        {{112u, 0u, 0u}, {"LOGSIGMOID", 1146.8, 91.8}},
+        {{23u, 0u, 0u}, {"LTZ", 290.0, 151.9}},
+        {{131177u, 1069547520u, 1048576000u}, {"MAC_TSS", 301.8, 90.4}},
+        {{65631u, 1056964608u, 0u}, {"MAXIMUM", 110.0, 161.1}},
+        {{65632u, 1056964608u, 0u}, {"MINIMUM", 110.0, 161.2}},
+        {{65629u, 0u, 0u}, {"MISH", 2327.0, 126.2}},
+        {{65629u, 1065353216u, 0u}, {"MISH", 1483.0, 116.2}},
+        {{65600u, 1069547520u, 0u}, {"MUL_UNARY_SFPU", 146.0, 93.0}},
+        {{61u, 0u, 0u}, {"NEG", 146.0, 93.1}},
+        {{21u, 0u, 0u}, {"NEZ", 222.0, 152.1}},
+        {{131189u, 1065353216u, 1065353216u}, {"POLYGAMMA", 3378.0, 125.9}},
+        {{65564u, 1075838976u, 0u}, {"POWER", 4538.0, 130.8}},
+        {{65565u, 1077936128u, 0u}, {"POWER_ITERATIVE", 210.0, 90.0}},
+        {{65626u, 1048576000u, 0u}, {"PRELU_SFPU", 322.0, 149.0}},
+        {{119u, 0u, 0u}, {"QUICK_GELU", 1074.0, 120.0}},
+        {{131129u, 1073741824u, 0u}, {"RDIV", 434.0, 77.0}},
+        {{1u, 0u, 0u}, {"RECIP", 211.0, 140.1}},
+        {{4u, 0u, 0u}, {"RELU", 178.0, 98.0}},
+        {{40u, 0u, 0u}, {"RELU6", 218.0, 90.1}},
+        {{65562u, 1065353216u, 0u}, {"RELU_MAX", 218.0, 90.2}},
+        {{65563u, 1056964608u, 0u}, {"RELU_MIN", 182.0, 98.0}},
+        {{65622u, 1069547520u, 0u}, {"REMAINDER", 2583.0, 115.1}},
+        {{65620u, 1073741824u, 0u}, {"ROUND", 442.0, 114.0}},
+        {{65646u, 1073741824u, 0u}, {"RPOW", 4921.5, 150.1}},
+        {{39u, 0u, 0u}, {"RSQRT", 1042.0, 126.0}},
+        {{65575u, 0u, 0u}, {"RSQRT", 1042.0, 126.0}},
+        {{65592u, 1065353216u, 0u}, {"RSUB", 146.0, 93.2}},
+        {{6u, 0u, 0u}, {"SIGMOID", 1543.0, 130.4}},
+        {{18u, 0u, 0u}, {"SIGN", 274.0, 85.0}},
+        {{35u, 0u, 0u}, {"SIGNBIT", 74.0, 162.0}},
+        {{58u, 0u, 0u}, {"SILU", 1599.0, 131.1}},
+        {{12u, 0u, 0u}, {"SIN", 879.0, 134.1}},
+        {{15u, 0u, 0u}, {"SINH", 1775.0, 139.0}},
+        {{65654u, 1106247680u, 0u}, {"SOFTCAP", 823.7, 136.1}},
+        {{65635u, 1056964608u, 0u}, {"SOFTSHRINK", 502.0, 113.1}},
+        {{106u, 0u, 0u}, {"SOFTSIGN", 610.0, 152.2}},
+        {{5u, 0u, 0u}, {"SQRT", 978.0, 116.1}},
+        {{65541u, 0u, 0u}, {"SQRT", 978.0, 115.9}},
+        {{19u, 0u, 0u}, {"SQUARE", 114.0, 106.1}},
+        {{65599u, 1069547520u, 0u}, {"SUB_UNARY_SFPU", 146.0, 93.3}},
+        {{55u, 0u, 0u}, {"TAN", 1871.0, 133.1}},
+        {{9u, 0u, 0u}, {"TANH", 1506.0, 159.0}},
+        {{65545u, 1065353216u, 0u}, {"TANH", 146.0, 106.0}},
+        {{97u, 0u, 0u}, {"TANHSHRINK", 2706.0, 132.2}},
+        {{131170u, 1056964608u, 0u}, {"THRESHOLD", 182.0, 94.0}},
+        {{72u, 0u, 0u}, {"TILED_PROD", 139.9, 85.2}},
+        {{82u, 0u, 0u}, {"TRUNC", 382.0, 149.2}},
+        {{131145u, 1065353216u, 0u}, {"TYPECAST", 354.1, 161.9}},
+        {{65603u, 1056964608u, 0u}, {"UNARY_EQ", 310.0, 82.0}},
+        {{65606u, 1056964608u, 0u}, {"UNARY_GE", 278.0, 85.0}},
+        {{65604u, 1056964608u, 0u}, {"UNARY_GT", 278.0, 85.1}},
+        {{65607u, 1056964608u, 0u}, {"UNARY_LE", 278.0, 85.0}},
+        {{65605u, 1056964608u, 0u}, {"UNARY_LT", 278.0, 85.1}},
+        {{65602u, 1056964608u, 0u}, {"UNARY_NE", 310.0, 82.0}},
+        {{131176u, 1073741824u, 3212836864u}, {"WHERE_TSS", 580.8, 90.3}},
+        {{131186u, 1061997773u, 1061997773u}, {"XIELU", 3327.0, 136.0}},
+        // UNARY_TABLE_END
+    };
+    return m;
+}
+
+UnaryCycles unary_cycles(const ActKey& key) {
+    const auto& t = unary_table();
+    const auto it = t.find({key.p0, key.p1, key.p2});
+    if (it != t.end()) {
+        return it->second;
+    }
+    std::optional<UnaryCycles> worst;
+    for (const auto& [k, c] : t) {
+        if ((std::get<0>(k) & 0xFFFFu) == (key.p0 & 0xFFFFu) &&
+            (!worst || c.tile + c.call / 8.0 > worst->tile + worst->call / 8.0)) {
+            worst = c;
+        }
+    }
+    if (worst) {
+        return *worst;
+    }
+    // Debug hook UNARY_BOUND (_debug.py): an unmeasured op priced at an upper bound (the dearest stock fp32 SFPU
+    // epilogue, accurate erf GELU: 2830.98 per tile, act_ab; 200 per application) for the job that measures the
+    // table; off, such an op is refused (no price without its measurement)
+    if (debug::get_or("UNARY_BOUND", "") == "1") {
+        return UnaryCycles{"", 2830.98, 200.0};
+    }
+    throw std::invalid_argument("automatmul: activation UnaryOpType " + std::to_string(key.p0 & 0xFFFFu) +
+                                " has no measured epilogue cycles (hw::unary_table); it cannot be priced");
+}
+
+uint32_t act_half_t16(const std::optional<ActKey>& key) {
+    if (!key.has_value()) {
+        return 0;
+    }
+    if (const uint32_t h = act_half(key, 16, 16); h != 0) {
+        return h;
+    }
+    return key->op == "SILU" && act_fast(*key) == 0 ? 16 : 0;  // (priced at act_ab's measured 16-row SILU stamp)
 }
 
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th) {

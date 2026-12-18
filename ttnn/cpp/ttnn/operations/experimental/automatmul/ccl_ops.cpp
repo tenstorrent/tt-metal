@@ -4,6 +4,7 @@
 
 #include "ccl_ops.hpp"
 
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
@@ -31,6 +32,7 @@
 #include "device/arg_tables.hpp"
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
+#include "device/ccl/rs_tern.hpp"
 #include "device/model/clock.hpp"
 #include "device/model/call_path.hpp"  // GCL2: cb_room_from_allocator
 #include "device/model/planner.hpp"
@@ -41,6 +43,7 @@
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"  // GCL4 (C8): the chunks route
 #include "ttnn/operations/data_movement/copy/copy.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary.hpp"  // GCL5 (C9): the RS addcmul off a ring
 #include "ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/reduce_scatter_minimal_async.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "weight_prep.hpp"
@@ -396,6 +399,25 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     // cached launch). fabric: the routers' acked NoC1 DRAM writes count, so every NoC1 DRAM read must be <= 1 KiB
     for (const auto& pd : ln.dies) {
         prim::guard::dram::check_program_all_tables(pd, "collective program", /*fabric=*/true);  // FAB: both door tables
+        ccl::check_no_vc_map(pd);  // no R2D6 in1 VC map in a collective (Mm2dExtra::collective)
+    }
+    // GCL4 (C8): the output chunks' slots hold their chunk's address before the conversion (it derives each fixup's
+    // offset from the arg's value; mm2d wrote the output's address there: native_create does the same)
+    for (const auto& s : ln.slots) {
+        if (s.io < prim::kIoChunk1 || s.io >= prim::kIoAfterChunks) {  // (the chunk slots only, as native_create)
+            continue;
+        }
+        TT_FATAL(s.io < addrs.size(), "automatmul CCL: io slot {} without an address", s.io);
+        for (auto& pd : ln.dies) {
+            if (s.kernel >= pd.kernels.size()) {
+                continue;
+            }
+            for (auto& [c, v] : pd.kernels[s.kernel].runtime_args) {
+                if (c.x == s.core.first && c.y == s.core.second && s.index < v.size()) {
+                    v[s.index] = addrs[s.io] + s.offset;
+                }
+            }
+        }
     }
     std::vector<prim::argtab::AddrSlot> slots;
     for (const auto& s : ln.slots) {
@@ -430,11 +452,12 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     return out;
 }
 
-void run(const Launch& L, const Tensor& a, const Tensor& w, const Tensor& out) {
+void run(const Launch& L, const Tensor& a, const Tensor& w, const Tensor& out, const std::vector<Tensor>& outs = {},
+         const std::optional<Tensor>& ta = std::nullopt, const std::optional<Tensor>& tb = std::nullopt) {
     if (L.spmd) {
-        ttnn::prim::automatmul_launch(a, w, out, *L.spmd);
+        ttnn::prim::automatmul_launch(a, w, out, *L.spmd, outs, ta, tb);  // (GCL5: the addcmul operands at io kIoTern / + 1)
     } else {
-        ttnn::prim::automatmul_mesh_launch(a, w, out, *L.mesh);
+        ttnn::prim::automatmul_mesh_launch(a, w, out, *L.mesh, outs, ta, tb);
     }
 }
 
@@ -853,6 +876,17 @@ OutPlace out_place(const CclOpts& o) {
     }
     return p;
 }
+// GCL4 (C3): a 2D shard spec in the call key (its grid, shape and orientation: the accessor's compile-time args)
+std::string shard_sig(const MemoryConfig& mc) {
+    const auto& ss = *mc.shard_spec();
+    std::string r = std::to_string(ss.shape[0]) + "x" + std::to_string(ss.shape[1]) + "o" +
+                    std::to_string(int(ss.orientation));
+    for (const auto& cr : ss.grid.ranges()) {
+        r += ":" + std::to_string(cr.start_coord.x) + "," + std::to_string(cr.start_coord.y) + "-" +
+             std::to_string(cr.end_coord.x) + "," + std::to_string(cr.end_coord.y);
+    }
+    return r;
+}
 std::string mc_sig(const MemoryConfig& mc) {
     return std::to_string(int(mc.buffer_type())) + "/" + std::to_string(int(mc.memory_layout()));
 }
@@ -896,6 +930,33 @@ void check_bias(const Tensor& b, uint32_t N) {
     }
 }
 
+// GCL5 (C9, DESIGN.md 2.76): an addcmul operand per die: [..., M, N] (row_ok: or [..., 1, N] with every other dim 1),
+// TILE 32x32, bf16 / bf8_b / bf4_b / fp32, any placement (the kernels read it through its TensorAccessor); returned as
+// the call's flat [1, 1, M, N] view (a row as it is: ttnn.addcmul broadcasts it); *row: it is one row
+Tensor check_tern(const Tensor& t, uint32_t M, uint32_t N, bool row_ok, const char* name, bool* row = nullptr) {
+    const auto& s = t.logical_shape();
+    uint64_t rows = 1;
+    for (size_t i = 0; i + 1 < s.rank(); ++i) {
+        rows *= s[i];
+    }
+    const auto dt = t.dtype();
+    const bool is_row = row_ok && rows == 1 && s.rank() >= 1;
+    if (s.rank() < 2 || s[-1] != N || !(rows == M || is_row) || !tile32(t) ||
+        !(dt == DataType::BFLOAT16 || dt == DataType::BFLOAT8_B || dt == DataType::BFLOAT4_B ||
+          dt == DataType::FLOAT32) ||
+        t.storage_type() != StorageType::DEVICE || !t.is_allocated()) {
+        throw std::invalid_argument(std::string("automatmul: ") + name + " must be [..., " + std::to_string(M) + ", " +
+                                    std::to_string(N) + "]" + (row_ok ? " or [..., 1, " + std::to_string(N) + "]" : "") +
+                                    " per die (the output's rows), bfloat16 / bfloat8_b / bfloat4_b / float32 in TILE "
+                                    "32x32 on the mesh");
+    }
+    if (row != nullptr) {
+        *row = is_row;
+    }
+    const bool flat = s.rank() == 4 && s[0] == 1 && s[1] == 1;
+    return (is_row || flat) ? t : ttnn::experimental::view(t, ttnn::Shape({1, 1, M, N}));
+}
+
 // the gather buffer a caller passes (tt-metal's persistent_output_buffer): [..., >= M rows, n K'] in x's dtype, TILE,
 // DRAM interleaved (the gather writes DRAM bank pages)
 void check_gbuf(const Tensor& g, uint32_t M, uint32_t width, DataType dt) {
@@ -929,12 +990,19 @@ CollectiveWeightPtr wrap_ag_weight(const Tensor& t, prim::Fidelity fid, uint32_t
             }
         }
     }
-    auto base = wrap_weight(t, fid, false);
+    // GCL4 (F22): a SwiGLU weight read in place keeps its gate / up tile pairs adjacent: natural column order (an
+    // interleaved weight at Nt % 8 == 0 was read as bank-major strips, computed column b Wb + j = weight column
+    // b + 8 j, so the pair fold took two gates or two ups: wrong output, NaN at N' 4352, 294213)
+    auto base = wrap_weight(t, fid, false, false, swiglu);
     if (base->tw != 32) {  // NAT8 (DESIGN §2.73): the fused collectives' programs take 32x32 weight tiles
         throw std::invalid_argument("automatmul: a fused collective's weight must be in 32x32 tiles (32x16: DESIGN 2.73)");
     }
-    if (base->batch > 1 || base->l1_banks || base->trb) {
-        throw std::invalid_argument("automatmul: an all-gather weight is a DRAM [K, N'] matrix per die");
+    // GCL4 (L1 weight, (b)): an L1-interleaved weight is read in place by the fused AG's 2D in1 sender (tile by tile
+    // through its accessor, as the 2D matmul reads one; tt-metal's fused AG takes it, Galaxy 291832 probe ag_w_l1);
+    // an L1-sharded one stays refused
+    if (base->batch > 1 || (base->l1_banks && t.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) ||
+        base->trb) {
+        throw std::invalid_argument("automatmul: an all-gather weight is a [K, N'] matrix per die, DRAM or L1 interleaved");
     }
     auto lay = std::make_shared<prim::WeightLayout>(*base);
     lay->cached_hash_ = 0;
@@ -1027,12 +1095,32 @@ Tensor all_gather_matmul(
                                     std::to_string(outN) + " into tile-aligned parts (at most " +
                                     std::to_string(prim::kMaxOutChunks) + ", no persistent output)");
     }
+    // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
+    // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
+    // (debug hook SWIGLU_BIAS=0: refused, A / B)
+    const bool pair_bias = pair && o.bias.has_value() && prim::debug::get_or("SWIGLU_BIAS", "") != "0";
     if (o.bias) {
-        if (pair) {
+        if (pair && !pair_bias) {
             throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "
                                         "fuses a bias before a plain activation only)");
         }
         check_bias(*o.bias, L.N);
+    }
+    // GCL5 (C9, DESIGN.md 2.76): tt-metal's fused addcmul (no activation with it, as tt-metal's op): the 2D programs
+    // (FusedAG, the split path's 2D plan) apply it in their kernels; with one the split path's planner offers 2D only
+    if (o.tern_a.has_value() != o.tern_b.has_value()) {
+        throw std::invalid_argument("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together");
+    }
+    std::optional<Tern> tern;
+    bool tern_row = false;
+    if (o.tern_a) {
+        if (activation.has_value()) {
+            throw std::invalid_argument("automatmul: a fused activation (or SwiGLU) together with the addcmul ternary is "
+                                        "not supported (as tt-metal's all_gather_minimal_matmul_async)");
+        }
+        tern = Tern{check_tern(*o.tern_a, S, outN, false, "addcmul_input_tensor1"),
+                                       check_tern(*o.tern_b, S, outN, true, "addcmul_input_tensor2", &tern_row),
+                                       o.tern_s};
     }
     // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
     // then automatmul's matmul (DESIGN.md 2.52). GCL3 (DESIGN.md 2.55): a float32 x is gathered by automatmul's gather
@@ -1045,6 +1133,9 @@ Tensor all_gather_matmul(
                                     " is gathered by ttnn.all_gather in natural K order: pass the weight as a ttnn "
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
+    if (pair_bias && path && *path == "fused") {
+        throw std::invalid_argument("automatmul: a bias with SwiGLU runs the split path only");
+    }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
     }
@@ -1053,9 +1144,33 @@ Tensor all_gather_matmul(
         check_gbuf(*o.gather_buffer, S, gw, x.dtype());
     }
     const auto place = out_place(o);
-    const bool out_l1 = place.mc.buffer_type() == BufferType::L1;
-    const auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(),
-                                  o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
+    // GCL4 (C3): an L1 output sharded by a 2D shard spec (x not folded) is written by the fused program's writers
+    // through its TensorAccessor (as the split path's matmul writes it), not converted after
+    uint64_t lead = 1;
+    for (auto v : f.lead) {
+        lead *= v;
+    }
+    const bool sh_out = place.convert_to && place.convert_to->buffer_type() == BufferType::L1 &&
+                        place.convert_to->shard_spec().has_value() && lead == 1 && !o.output && nch == 1;
+    const MemoryConfig out_mc = sh_out ? *place.convert_to : place.mc;
+    const bool out_l1 = out_mc.buffer_type() == BufferType::L1;
+    auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(), o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
+    if (tern) {  // GCL5 (C9): priced in both paths (the 2D programs' pass and operand reads)
+        epi.tern = tern_row ? 2 : 1;
+        epi.tadt = dt_of(tern->a.dtype());
+        epi.tbdt = dt_of(tern->b.dtype());
+        epi.tern_s1 = tern->s == 1.0f;
+    }
+    // GCL4 (C8): output chunks written natively by the fused program too (CCL_OCHUNK=1 while it is checked; the split
+    // path's native chunks below share the hook): the plans (fused and split prices) under the chunk constraint. Not
+    // with SwiGLU, an L1-sharded output, a permuted in-place weight (its output columns scatter over every chunk)
+    // (the fused program's chunk writes: their own hook CCL_OCHUNK_FUSED=1, checked apart from the split path's)
+    // (not with GCL5's fused addcmul: the combination is unchecked; such a call slices the one output)
+    const bool fused_och = nch > 1 && prim::debug::get("CCL_OCHUNK_FUSED") == std::optional<std::string>("1") && !pair &&
+                           !sh_out && !L.out_perm && !o.output && !tern;
+    if (fused_och) {
+        epi.ochunk = (outN / 32) / nch;
+    }
     uint32_t out_pb = 0;  // an L1 interleaved output about to be allocated lowers every bank
     if (out_l1 && !o.output) {
         const uint32_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
@@ -1066,16 +1181,24 @@ Tensor all_gather_matmul(
     // the call key: shape, forced path, hooks, x placement, then GCL2's dtypes, bias, output placement and the
     // caller's gather buffer (its address is baked into the fused programs)
     const auto key = call_key("ag", S, activation, path, x) + ":" + std::to_string(int(x.dtype())) + "/" +
-                     std::to_string(int(odt_t)) + "/" + mc_sig(place.mc) + "/" +
+                     std::to_string(int(odt_t)) + "/" + mc_sig(out_mc) + "/" +
+                     (sh_out ? shard_sig(out_mc) + "/" : std::string()) +
                      (o.bias ? std::to_string(addr_of(*o.bias)) + "." + std::to_string(int(o.bias->dtype())) : "-") +
-                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room);
+                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room) +
+                     (fused_och ? "/oc" + std::to_string(nch) : std::string()) +
+                     // GCL5 (C9): the addcmul's form, scalar and operand placements (their accessors are compiled in;
+                     // their addresses are io slots, patched per call)
+                     (tern ? "/t" + std::to_string(epi.tern) + "." + std::to_string(int(tern->a.dtype())) + "." +
+                                 std::to_string(int(tern->b.dtype())) + "." + std::to_string(tern->s) + "." +
+                                 mc_sig(tern->a.memory_config()) + "." + mc_sig(tern->b.memory_config())
+                           : std::string());
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
         ent = it->second;
     } else {  // planned into a local entry: a refused plan (forced path that cannot run) leaves no entry behind
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
-        if (x32) {
+        if (x32 || pair_bias) {  // (GCL4: an L1 weight is priced as any other: the fused AG reads it in place)
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
@@ -1086,7 +1209,7 @@ Tensor all_gather_matmul(
         ent->path = kind;
         ent->out_spec = tt::tt_metal::TensorSpec(
             ttnn::Shape({1, 1, S, outN}),
-            tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), place.mc));
+            tt::tt_metal::TensorLayout(odt_t, tt::tt_metal::PageConfig(Layout::TILE), out_mc));
         if (kind == "fused") {
             ent->program = "FusedAG";
             ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv);
@@ -1126,7 +1249,7 @@ Tensor all_gather_matmul(
         if (nch > 1) {
             return slice_chunks(y);
         }
-        if (place.convert_to) {
+        if (place.convert_to && !sh_out) {
             Tensor z = ttnn::to_memory_config(y, *place.convert_to);
             y.deallocate(true);
             y = z;
@@ -1135,10 +1258,31 @@ Tensor all_gather_matmul(
     };
     if (ent->path == "fused") {
         const Tensor G = o.gather_buffer ? *o.gather_buffer : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
-        Tensor out = user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh);
-        const std::vector<uint32_t> addrs{addr_of(xd), addr_of(W), addr_of(out)};
+        // GCL4 (C8): with output chunks, chunk 0 is the program's output (io 2) and chunks 1.. ride io_of_chunk(c)
+        std::vector<Tensor> chunks;
+        if (fused_och) {
+            ttnn::Shape cs({1, 1, S, outN / nch});
+            const tt::tt_metal::TensorSpec cspec(cs, ent->out_spec.tensor_layout());
+            for (uint32_t c = 0; c < nch; ++c) {
+                chunks.push_back(ttnn::create_device_tensor(cspec, mesh));
+            }
+        }
+        Tensor out = fused_och ? chunks[0] : (user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh));
+        std::vector<uint32_t> addrs{addr_of(xd), addr_of(W), addr_of(out)};
+        if (fused_och) {
+            addrs.resize(prim::kIoAfterChunks, 0u);
+            for (uint32_t c = 1; c < nch; ++c) {
+                addrs[prim::io_of_chunk(c)] = addr_of(chunks[c]);
+            }
+        }
+        if (tern) {  // GCL5 (C9): the operands at io kIoTern / + 1 (io_addresses' order)
+            addrs.resize(prim::kIoTern, 0u);
+            addrs.push_back(addr_of(tern->a));
+            addrs.push_back(addr_of(tern->b));
+        }
         if (ent->launches.empty()) {
             prim::Epilogue e;
+            e.ochunk = epi.ochunk;  // GCL4 (C8)
             e.act = epi.act;
             e.odt = odt;
             e.idt = idt;  // GCL2: the gathered pages' dtype (the in0 CB)
@@ -1149,6 +1293,18 @@ Tensor all_gather_matmul(
             io.nat = w.natural;
             io.bias = o.bias ? addr_of(*o.bias) : 0;
             io.out_l1 = out_l1;
+            io.out_sharded = sh_out;  // GCL4 (C3)
+            if (tern) {  // GCL5 (C9)
+                e.tern = true;
+                e.tern_brow = tern_row;
+                e.tadt = epi.tadt;
+                e.tbdt = epi.tbdt;
+                std::memcpy(&e.tern_sc, &tern->s, sizeof(e.tern_sc));
+                io.tern_a = addr_of(tern->a);
+                io.tern_b = addr_of(tern->b);
+                io.tern_a_ct = accessor_ct(tern->a);
+                io.tern_b_ct = accessor_ct(tern->b);
+            }
             const auto ls = per_group(
                 mesh, ring, kernel_dir, G, out, W,
                 [&](const ccl::CclEnv& env) { return ccl::build_fused_ag(L, e, w.Ktl, w.kbw, w.ilv, S, *ent->ag, env, io); },
@@ -1157,8 +1313,18 @@ Tensor all_gather_matmul(
                 ent->launches.push_back(convert(mesh, ln, addrs, kernel_dir));
             }
         }
+        const std::vector<Tensor> rest = fused_och ? std::vector<Tensor>(chunks.begin() + 1, chunks.end())
+                                                   : std::vector<Tensor>{};
         for (const auto& ln : ent->launches) {
-            run(ln, xd, W, out);
+            run(ln, xd, W, out, rest, tern ? std::optional<Tensor>(tern->a) : std::nullopt,
+                tern ? std::optional<Tensor>(tern->b) : std::nullopt);
+        }
+        if (fused_och) {
+            o.chunk_outs->clear();
+            for (auto& t : chunks) {
+                o.chunk_outs->push_back(unfold(t, f));
+            }
+            return o.chunk_outs->front();
         }
         return finish(out);
     }
@@ -1195,14 +1361,15 @@ Tensor all_gather_matmul(
     // GCL4 hotfix (2026-12-18): the 2D program's chunk writes returned wrong data on QB2 (291947: chunk 0 PCC 0.28-0.76,
     // its bench process killed twice): off until fixed; chunked calls slice the one output (as before C8). Debug hook
     // CCL_OCHUNK=1 runs the native chunk writes (diagnosis only)
-    if (nch > 1 && !place.convert_to && !pair && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1")) {
+    if (nch > 1 && !place.convert_to && !pair && !tern && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1")) {
+        // (not with GCL5's fused addcmul: chunks + addcmul unchecked; the matmul_io route below slices)
         // GCL4 (C8): the chunks written by the 2D program itself (each core's block into its chunk tensors)
         OutChunks oc;
         oc.n = nch;
         try {
             const auto mc = o.memory_config;
             Tensor y0 = matmul(G, W, w.layout, activation, odt, mc, std::nullopt, split_mm_plan(), kernel_dir, true,
-                               o.bias, false, std::nullopt, &oc);
+                               o.bias, false, std::nullopt, &oc, tern);  // (GCL5: the addcmul in the same program)
             (void)y0;
             if (own_g) {
                 G.deallocate(true);
@@ -1216,7 +1383,7 @@ Tensor all_gather_matmul(
         }
     }
     Tensor y = matmul_io(G, W, w.layout, activation, odt_t, o.memory_config, user_out, o.bias, false, split_mm_plan(),
-                         kernel_dir, true);
+                         kernel_dir, true, std::nullopt, std::nullopt, tern);  // (GCL5: the addcmul, C9)
     if (own_g) {
         G.deallocate(true);
     }
@@ -1460,7 +1627,8 @@ Tensor matmul_reduce_scatter(
 // GCL2: tt-metal's reduce-scatter (reduce_scatter_minimal_async, the split path's) of a matmul output p [..., S, N] over
 // the weight's groups: the tt-metal fused RS signatures' second half (automatmul's matmul is the first)
 Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-                 const std::optional<Tensor>& output) {
+                 const std::optional<Tensor>& output, const std::optional<Tensor>& tern_a,
+                 const std::optional<Tensor>& tern_b, float tern_s) {
     if (w.kind != "rs") {
         throw std::invalid_argument("automatmul: ccl_tt_rs needs a reduce-scatter weight");
     }
@@ -1476,6 +1644,82 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
     o.output = output;
     const auto place = out_place(o);
     const auto user_out = out_view(o, f.M, f.K / ring.n, p_in.dtype());
+    if (tern_a.has_value() != tern_b.has_value()) {
+        throw std::invalid_argument("automatmul: addcmul_input_tensor1 and addcmul_input_tensor2 go together");
+    }
+    if (tern_a) {
+        // GCL5 (C9, DESIGN.md 2.76): out = a + s RS(p) b. a [.., S, N / n], b that or one row, in p's dtype (the RS's
+        // scratch CBs are p's format), TILE 32x32
+        const uint32_t Nr = f.K / ring.n;
+        bool row = false;
+        const Tensor ta = check_tern(*tern_a, f.M, Nr, false, "addcmul_input_tensor1");
+        const Tensor tb = check_tern(*tern_b, f.M, Nr, true, "addcmul_input_tensor2", &row);
+        // native: the ring strided RS with its fused addcmul (rs_tern, tt-metal's MMRS RS step) on a closed ring with
+        // the operands in p's dtype, into an interleaved output (DRAM / L1, as asked). A sharded memory_config: written
+        // interleaved, then one to_memory_config (beyond tt-metal: its strided RS writer does not build with a sharded
+        // output, defect T-8). Off a closed ring (tt-metal's MMRS: Ring only) the RS as below, then one ttnn.addcmul
+        // (beyond tt-metal). Operands in another dtype: the same (tt-metal returns wrong data there, T-9; DESIGN.md 2.76)
+        const bool conv = place.convert_to.has_value() && !user_out;
+        const auto omc = place.mc;
+        if (ring.geo.ring && ta.dtype() == f.x.dtype() && tb.dtype() == f.x.dtype()) {
+            auto& st = g_rs_sems[mesh->id()];
+            if (st.rs.empty()) {
+                const auto g = mesh->compute_with_storage_grid_size();
+                const CoreRangeSet crs(CoreRange(CoreCoord{0, 0}, CoreCoord{g.x - 1, g.y - 1}));
+                for (int s = 0; s < 2; ++s) {
+                    std::vector<GlobalSemaphore> v;
+                    for (int i = 0; i < 3; ++i) {
+                        v.push_back(ttnn::global_semaphore::create_global_semaphore(mesh, crs, 0));
+                    }
+                    st.rs.push_back(v);
+                    st.bar.push_back(ttnn::global_semaphore::create_global_semaphore(mesh, crs, 0));
+                }
+            }
+            const uint32_t si = st.i;
+            st.i ^= 1;
+            // the strided order's unit block (tt-metal's MMRS passes its matmul's M / N blocks): up to 8 x 8 tiles,
+            // N a divisor of the slice's tile columns
+            const uint32_t Mt = f.M / 32, Nrt = Nr / 32;
+            uint32_t bw = 1;
+            for (uint32_t d = 1; d <= 8; ++d) {
+                if (Nrt % d == 0) {
+                    bw = d;
+                }
+            }
+            const auto r = prim::rs_tern::launch(f.x, user_out, std::max<uint32_t>(ring.geo.L, 1), ring.n, omc,
+                                                 st.rs[si], st.bar[si], ring.axis, std::min<uint32_t>(8, Mt), bw, ta, tb,
+                                                 tern_s);
+            Tensor inter = r.at(0);
+            inter.deallocate(true);
+            if (user_out) {
+                return *output;
+            }
+            if (conv) {
+                Tensor y = r.at(1);
+                Tensor z = ttnn::to_memory_config(y, *place.convert_to);
+                y.deallocate(true);
+                add_io(*w.layout, "rs addcmul out: sharded placement by one to_memory_config (tt-metal's strided RS "
+                                  "writer does not build with a sharded output: beyond tt-metal)");
+                return unfold(z, f);
+            }
+            return unfold(r.at(1), f);
+        }
+        Tensor y0 = ccl_tt_rs(p_in, w, memory_config, std::nullopt);
+        const auto& ys = y0.logical_shape();
+        const Tensor yv = (ys.rank() == 4 && ys[0] == 1 && ys[1] == 1)
+                              ? y0
+                              : ttnn::experimental::view(y0, ttnn::Shape({1, 1, f.M, Nr}));
+        Tensor z = ttnn::addcmul(ta, yv, tb, tern_s, yv.memory_config(), user_out);
+        y0.deallocate(true);
+        add_io(*w.layout, "rs addcmul: ttnn.addcmul after the reduce-scatter (" +
+                              std::string(!ring.geo.ring ? "not a closed ring: beyond tt-metal's Ring-only MMRS"
+                                                         : "operands not in p's dtype") +
+                              ")");
+        if (user_out) {
+            return *output;
+        }
+        return unfold(z, f);
+    }
     // GCL4: the placement (C6) and the persistent output (C7) written by the RS itself
     Tensor y;
     try {

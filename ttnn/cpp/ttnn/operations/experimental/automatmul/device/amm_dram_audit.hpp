@@ -336,6 +336,25 @@ inline void sp_rows(const KCtx& c, const Acc& a, const std::string& what) {
     c.read(cmd, ALL_BANKS, what);
 }
 
+// GCL5 (C9, DESIGN.md 2.76): amm_tern.h's reads of the fused addcmul's a and b (AMM_TERN: mm2d_in0_sender.cpp,
+// xfu_in0_sender.cpp, amm_in0_rcv.cpp): one tile per read through each operand's TensorAccessor (compile-time args at
+// AMM_TERN_CT, b's after a's), built for the kernel's NoC (addr_noc = the issuing NoC), DRAM through amm_dram_read
+// (amm_tern.h rd: <= 1 KiB per command on NoC1, whole on NoC0); the CB pages of cb_ta (14) / cb_tb (15)
+inline void x_tern(const KCtx& c) {
+    if (!has_def(c.k, "AMM_TERN")) {
+        return;
+    }
+    const size_t off = def_u(c.k, "AMM_TERN_CT", 0);
+    const Acc aa = acc_at(c.k, off);
+    const Acc ab = acc_at(c.k, off + aa.len);
+    if (aa.dram) {
+        c.read(rd1(c.noc, cb_page(c.pd, 14)), ALL_BANKS, "addcmul a tiles (amm_tern.h rd, amm_dram_read)");
+    }
+    if (ab.dram) {
+        c.read(rd1(c.noc, cb_page(c.pd, 15)), ALL_BANKS, "addcmul b tiles (amm_tern.h rd, amm_dram_read)");
+    }
+}
+
 inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_wr.cpp)
     // read_pages (lines 95-120): one tile (CB 0 page) per read, bank id or the accessor (AMM_IN0_ACC, ct 29)
     const uint32_t tb = cb_page(c.pd, named_ct(c.k, "cb_in0").value_or(0));
@@ -349,6 +368,7 @@ inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_
     if (has_def(c.k, "AMM_SPARSE")) {  // NWT R1: the mask / index rows (amm_sparse.h read_rows, accessor at AMM_SP_ACC_OFF)
         sp_rows(c, acc_at(c.k, def_u(c.k, "AMM_SP_ACC_OFF", 0)), "sparsity rows (amm_sparse.h read_page)");
     }
+    x_tern(c);  // GCL5 (C9)
     out_r1(c);
 }
 
@@ -556,6 +576,7 @@ inline void k_xfu_in0_sender(const KCtx& c) {  // xfu_in0_sender.cpp
         c.read(rd1(c.noc, cb_page(c.pd, 0)), ALL_BANKS, "in0 tiles (line 231, amm_dram_read)");
     }
     x_resid(c);
+    x_tern(c);  // GCL5 (C9)
 }
 inline void k_xrd_rd(const KCtx& c) {  // xrd_rd.cpp
     // per packet a bank's PKT = 2 TB (ct 15) of P and of R (lines 115 / 122, amm_dram_read)
@@ -638,12 +659,35 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             k_xfu_in0_sender(c);
         } else if (b == "xrs_in0_receiver.cpp") {
             x_resid(c);  // its stash writes go to L1 (line 49)
+        } else if (b == "amm_in0_rcv.cpp") {
+            x_tern(c);  // GCL5 (C9): the in0 handshake (semaphores only) and the addcmul operands' reads
         } else if (b == "xrd_rd.cpp") {
             k_xrd_rd(c);
         } else if (b == "xrd_wr.cpp") {
             k_xrd_out(c, "xrd_wr.cpp:137, the last stage");
         } else if (b == "xrd_fin.cpp") {
             k_xrd_out(c, "xrd_fin.cpp:34");
+        } else if (b == "pipe_in0.cpp") {
+            // GCB3 (DESIGN.md 2.74): MODE (ct 5) 1 with IN0_DRAM (ct 8): phase 1's activation tiles (its own blocks and block 0, GCB5) of ct 4 bytes by
+            // bank id built for its NoC (amm_read under AMM_RD1); MODE 0 and phase 2 read L1 only
+            if (ct_at(k, 5) == 1 && ct_at(k, 8) == 1) {
+                c.read(rd1_if(k, *noc, ct_at(k, 4)), ALL_BANKS, "activation tiles (pipe_in0.cpp phase 1)");
+            }
+        } else if (b == "pipe_in1.cpp") {
+            // GCB3 (DESIGN.md 2.74): the pipe's credits are atomics to the sender's L1; AMM_PIPE_OUT_IL with OUT_DRAM
+            // (ct 6): one posted write of ct 8 bytes per output tile through amm_ow_fence.h (its 64 B fence reads)
+            if (has_def(k, "AMM_PIPE_OUT_IL") && ct_at(k, 6) == 1) {
+                if (has_def(k, "AMM_OUT_RM")) {  // GCB4 untilize_out: one write per row, W x 32 datums (<= W tiles' bytes / 32)
+                    c.write(ct_at(k, 9) * ct_at(k, 8) / 32, ALL_BANKS, has_def(k, "AMM_OUT_POSTED"),
+                            "output rows (pipe_in1.cpp P_OUT AMM_OUT_RM)");
+                } else {
+                    c.write(ct_at(k, 8), ALL_BANKS, has_def(k, "AMM_OUT_POSTED"), "output tiles (pipe_in1.cpp P_OUT)");
+                }
+            }
+            // AMM_PIPE_BIAS with BIAS_DRAM (ct 11): the bias tiles (ct 12 bytes each) by bank id, before the stream
+            if (has_def(k, "AMM_PIPE_BIAS") && ct_at(k, 11) == 1) {
+                c.read(rd1_if(k, *noc, ct_at(k, 12)), ALL_BANKS, "bias tiles (pipe_in1.cpp AMM_PIPE_BIAS)");
+            }
         } else if (!no_dram().contains(b)) {
             throw std::runtime_error("automatmul DRAM audit: kernel " + b +
                                      " is not in the audit's table (amm_dram_audit.hpp program_ops)");

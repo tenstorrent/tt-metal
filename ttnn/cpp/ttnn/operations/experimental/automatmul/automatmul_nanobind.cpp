@@ -38,10 +38,13 @@
 #include "weight_prep.hpp"
 #include "device/model/call_path.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/arg_tables.hpp"
 #include <nanobind/stl/map.h>
 #include "device/automatmul_program_factory.hpp"
 #include "device/gcb/gcb_device_operation.hpp"
+#include "device/pipe/pipe_device_operation.hpp"
+#include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -744,8 +747,12 @@ void bind_automatmul(nb::module_& mod) {
     mod.def(
         "automatmul_ccl_tt_rs",
         [](const Tensor& p, amm::CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-           const std::optional<Tensor>& output_tensor) { return amm::ccl_tt_rs(p, w, memory_config, output_tensor); },
+           const std::optional<Tensor>& output_tensor, const std::optional<Tensor>& addcmul_a,
+           const std::optional<Tensor>& addcmul_b, std::optional<float> scalar) {
+            return amm::ccl_tt_rs(p, w, memory_config, output_tensor, addcmul_a, addcmul_b, scalar.value_or(1.0f));
+        },
         nb::arg("p"), nb::arg("w"), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        nb::arg("addcmul_a") = nb::none(), nb::arg("addcmul_b") = nb::none(), nb::arg("scalar") = nb::none(),
         R"doc(GCL2: tt-metal's reduce-scatter of a matmul output over the weight's groups (the split path's second half).)doc");
     mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
     mod.def(
@@ -920,9 +927,19 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("th"),
         R"doc(Rows of every output tile the epilogue covers when it may run on part of a tile, else 0 (hw::act_half).)doc");
     mod.def(
+        "automatmul_unary_name",
+        [](const std::string& activation) {
+            const auto k = prim::hw::act_key(activation);
+            return prim::hw::is_unary_key(k) ? prim::hw::unary_op_name(*k) : std::string();
+        },
+        nb::arg("activation"),
+        R"doc(NAT12: a KEY:UNARY:... activation's ttnn UnaryOpType name (hw::unary_op_name; "" for any other key).)doc");
+    mod.def(
         "automatmul_act_defines",
         [](const std::optional<std::string>& activation, uint32_t half) {
-            return prim::hw::act_defines(prim::hw::act_key(activation), half);
+            const auto k = prim::hw::act_key(activation);  // (NAT12: a UNARY key's tt-metal defines, unpriced too)
+            return prim::hw::is_unary_key(k) ? prim::hw::unary_act_defines(*k, prim::Dt::BF16)
+                                             : prim::hw::act_defines(k, half);
         },
         nb::arg("activation"),
         nb::arg("half") = 0,
@@ -1031,21 +1048,25 @@ void bind_automatmul(nb::module_& mod) {
         mod, R"doc(y_r = act(gather(x) @ W_r) on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4; ring or line); x bf16 TILE [1, 1, S, K / n], S % 32 == 0; path: None (priced), "fused" or "split".)doc",
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
         nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
-        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
+        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none(),
+        nb::arg("addcmul_a") = nb::none(), nb::arg("addcmul_b") = nb::none(), nb::arg("scalar") = nb::none());
     mod.def(
         "automatmul_all_gather_matmul_chunks",
         [](const Tensor& x, const ops::AutomatmulCollectiveWeight& w, uint32_t chunks,
            const std::optional<std::string>& activation, const std::optional<std::string>& path,
            const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype,
            const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& bias,
-           const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+           const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor,
+           const std::optional<Tensor>& addcmul_a, const std::optional<Tensor>& addcmul_b, std::optional<float> scalar) {
             return ops::automatmul_all_gather_matmul_chunks(x, w, chunks, activation, path, kernel_dir, dtype,
-                                                           memory_config, bias, gather_buffer, w_tensor);
+                                                           memory_config, bias, gather_buffer, w_tensor, addcmul_a,
+                                                           addcmul_b, scalar);
         },
         nb::arg("x"), nb::arg("w"), nb::arg("chunks"), nb::arg("activation") = nb::none(), nb::arg("path") = nb::none(),
         nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(),
         nb::arg("bias") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none(),
-        R"doc(GCL4 (C8): all_gather_matmul whose output is `chunks` equal column chunks, each its own tensor (tt-metal's chunks): written by the split path's 2D program, else sliced (last_info io).)doc");
+        nb::arg("addcmul_a") = nb::none(), nb::arg("addcmul_b") = nb::none(), nb::arg("scalar") = nb::none(),
+        R"doc(GCL4 (C8): all_gather_matmul whose output is `chunks` equal column chunks, each its own tensor (tt-metal's chunks): written by the split path's 2D program, else sliced (last_info io). GCL5 (C9): with tt-metal's fused addcmul (addcmul_a / addcmul_b / scalar) applied in the 2D programs.)doc");
     ttnn::bind_function<"automatmul_wrap_ag_weight", "ttnn.experimental.">(
         mod, R"doc(GCL2: all_gather_matmul's weight read in place: a ttnn mesh tensor [K, N'] per die (natural K order).)doc",
         &ops::automatmul_wrap_ag_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("kbw") = 0,
@@ -1195,6 +1216,78 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
         cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
         width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.64).)doc");
+    // PIPE (GCB3, DESIGN.md 2.74): tt-metal's matmul with prefetcher_pipes (gather_in0 or mcast_in0), automatmul's program
+    mod.def(
+        "automatmul_pipe_matmul",
+        [](const Tensor& a, const Tensor& w, const ttnn::PrefetcherPipeList& prefetcher_pipes, bool gather,
+           bool stream_in1, uint32_t in0_block_w, uint32_t per_core_M, uint32_t per_core_N, uint32_t grid_x,
+           uint32_t grid_y, const std::optional<std::string>& activation, const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& output_tensor,
+           const std::optional<Tensor>& bias, const std::string& fidelity, bool dst_fp32, bool act_exact,
+           const std::string& kernel_dir, std::optional<tt::tt_metal::SubDeviceId> sub_device_id, bool untilize_out,
+           bool transpose_a) {
+            namespace pp = ttnn::experimental::prim::automatmul::pipe;
+            pp::PipeCall call{.gather = gather,
+                              .stream_in1 = stream_in1,
+                              .in0_block_w = in0_block_w,
+                              .per_core_M = per_core_M,
+                              .per_core_N = per_core_N,
+                              .grid_x = grid_x,
+                              .grid_y = grid_y,
+                              .transpose_a = transpose_a,
+                              .untilize_out = untilize_out};
+            pp::PipeInfo info;
+            Tensor y = pp::pipe_matmul(a, w, prefetcher_pipes, call, activation, dtype, memory_config, output_tensor,
+                                       bias, fidelity, dst_fp32, act_exact, kernel_dir, sub_device_id, &info);
+            nb::dict d;
+            d["mode"] = "PIPE";
+            d["form"] = info.shape.form == pp::PipeForm::Gather ? "gather_in0" : "mcast_in0";
+            d["R"] = info.shape.R;
+            d["MR"] = info.shape.MR;
+            d["KB"] = info.shape.KB;
+            d["NB"] = info.shape.NB;
+            d["KV"] = info.shape.KV;
+            d["W"] = info.shape.W;
+            d["ring_blocks"] = info.shape.ring_blocks;
+            d["ring_order"] = info.shape.ring_order;
+            d["dram_sender"] = info.shape.dram_sender;
+            d["in0"] = info.shape.form == pp::PipeForm::Gather ? "ring shards"
+                       : info.shape.in0 == pp::In0Src::Shards  ? "L1 width shards"
+                       : info.shape.in0_dram                    ? "DRAM interleaved"
+                                                                : "L1 interleaved";
+            d["bias"] = info.shape.bias;
+            d["untilize"] = info.shape.untilize;
+            d["in0_stream"] = info.shape.in0_stream;
+            d["out"] = info.shape.out_sharded ? "L1 width shards" : (info.shape.out_dram ? "DRAM interleaved" : "L1 interleaved");
+            d["spill"] = info.plan.spill;
+            d["sbh"] = info.plan.sbh;
+            d["sbw"] = info.plan.sbw;
+            d["win"] = info.plan.win;
+            d["rpb"] = info.shape.rpb;
+            d["turn_cyc"] = info.plan.turn_cyc;
+            d["period_cyc"] = info.plan.period_cyc;
+            d["in0_direct"] = info.plan.in0_direct;
+            d["in0_win"] = info.plan.in0_win;
+            d["n_rects"] = info.shape.n_rects;
+            d["t_disp_us"] = info.plan.t_disp_us;
+            d["f_ghz"] = info.plan.f_ghz;
+            d["t_in0_us"] = info.plan.t_in0_us;
+            d["t_compute_us"] = info.plan.t_compute_us;
+            d["t_resident_us"] = info.plan.t_resident_us;
+            d["t_stream_us"] = info.plan.t_stream_us;
+            d["t_out_us"] = info.plan.t_out_us;
+            d["t_us"] = info.plan.price_us;
+            return nb::make_tuple(y, d);
+        },
+        nb::arg("a"), nb::arg("w"), nb::arg("prefetcher_pipes"), nb::arg("gather"), nb::arg("stream_in1") = false,
+        nb::arg("in0_block_w") = 1, nb::arg("per_core_M") = 1, nb::arg("per_core_N") = 1, nb::arg("grid_x") = 1,
+        nb::arg("grid_y") = 1, nb::arg("activation") = nb::none(), nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("bias") = nb::none(),
+        nb::arg("fidelity") = "HiFi2", nb::arg("dst_fp32") = true, nb::arg("act_exact") = false,
+        nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(), nb::arg("untilize_out") = false, nb::arg("transpose_a") = false,
+        R"doc(y = act(a @ W + bias) for tt-metal's matmul / linear with prefetcher_pipes: the weight's K blocks delivered over the pipes
+        (gather_in0: the activation's ring; mcast_in0: the config grid's first workers), automatmul's Metal 2.0 program.
+        -> (y, info): the plan and its price (DESIGN.md 2.74).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

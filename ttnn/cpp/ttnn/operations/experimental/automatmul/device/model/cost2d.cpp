@@ -1616,6 +1616,14 @@ double in0_shard_cap(double r0, const Io& io, int64_t pcm, int64_t ibw, int64_t 
 // an accumulating pack (43.3), a copy pass (59) and one more unpack (16), per pass 370 [A: BANDS-measured, the 2D
 // kernel's pass not measured; DESIGN §2.24 NAT]
 double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370.0; }
+// GCL5 (C9, DESIGN.md 2.76): one subblock's addcmul pass in mm2d_compute (AMM_TERN), from the same pieces: per tile the
+// pack of the sum to the scratch CB (43.3), the x b pass (a copy pass 59 with its second operand's unpack 16), a's
+// unpack in the dest-reuse add (16), with s != 1 one SFPU pass over the tile (HARDTANH's 210 [M]: a one-op SFPU pass,
+// load / op / store per row, act_ab), per pass the configuration switches and the matmul re-init (370) [A: BANDS-
+// measured pieces, the 2D kernel's pass not measured; DESIGN 2.61]
+double tern_sub_cycles(double tiles, bool scalar) {
+    return tiles * (43.3 + 59.0 + 16.0 + 16.0 + (scalar ? 210.0 : 0.0)) + 370.0;
+}
 // NAT-4: transpose_a's pass (tt-metal's transpose_tile_block, 4 tiles per Dst acquire): per tile the packer's tile pack
 // (59 cycles, the copy-out pack of bias_sub_cycles) bounds the unpack-with-transpose and the datacopy it overlaps;
 // per block the two reconfigurations and the matmul re-init (C_TR_BLK). [A] until tra_probe measures them.
@@ -1664,6 +1672,9 @@ struct Blk {
     double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
     double bias_lat = 0;  // PLN2 (PLN-2): the in1 sender's bias read, credits, multicast and flag after its K loop (us)
     int64_t tw = 32;  // NAT8: the weight tile's width (Cfg::tw)
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul's reads in in0 pages (atb bytes): the row's per piece (after each K
+    // block but the last) and one core's last piece; the pass's cycles per subblock; the operands' DRAM bytes
+    double tern_pg = 0, tern_core_pg = 0, tern_cyc = 0, tern_bytes = 0;
 };
 
 // P6: blk_consts split into its AICLK-independent part (BlkPre: the shapes, the cycle counts, the in1 strip shape and
@@ -1721,7 +1732,7 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -1734,6 +1745,18 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     b.dtype = dtype;
     const bool tr = cfg.tr;
     b.tr = tr;
+    // GCL5 (C9, DESIGN.md 2.76): every core's in0 RISC reads its block of a and b (or b's row) in nb - 1 pieces (one
+    // after each K block but the last; all after the only one when nb = 1) into the DRAM channels the in0 rows read
+    // from: per piece the row's bytes are more of the row's stream (in in0 pages, priced at the stream's page time);
+    // one core's last piece is read before the last block's passes. The pass itself per subblock (tern_sub_cycles).
+    if (cfg.tern) {
+        const double core_b = double(pcm * pcn) * cfg.ta_tb + double(cfg.tern == 2 ? pcn : pcm * pcn) * cfg.tbb;
+        const double pieces = double(std::max<int64_t>(1, nb - 1));
+        b.tern_pg = double(nbx) * core_b / pieces / double(cfg.atbv());
+        b.tern_core_pg = core_b / pieces / double(cfg.atbv());
+        b.tern_cyc = tern_sub_cycles(double(sh * sw), !cfg.tern_s1);
+        b.tern_bytes = core_b * double(cores);
+    }
     // PLN (DESIGN §2.50; FAB's open item, §2.41 item 4): the fused bias read under the fabric bit. The in1 sender reads
     // its pcn bias tiles after the K loop (mm2d_in1_sender_writer FUSE_BIAS: once per program, or once per output block
     // with more than one output block in N) and holds its RISC on their read barrier before multicasting them. The
@@ -3161,11 +3184,12 @@ std::pair<double, Terms> simulate(
     }
     const double t_first = std::max(A0, B0_);
     const double last_start = C_end.back() - t_blk - reload;
-    const double per_sub = (t_blk + reload) / double(nsub);
+    // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub)
+    const double per_sub = (t_blk + reload) / double(nsub) + tiles * hw::act_math_part(act_cyc) / fk;
     const double b_rdy = cfg.bias ? risc1 + bk.bias_lat : -std::numeric_limits<double>::infinity();  // PLN2 (PLN-2)
     double wr = std::max({risc1, b_rdy, last_start});
-    const double p_act = tiles * act_cyc / fk;
-    const double p_bias = cfg.bias ? bias_sub_cycles(tiles) / fk : 0.0;  // NAT: each subblock's bias pass
+    const double p_act = tiles * hw::act_pack_part(act_cyc) / fk;
+    const double p_bias = (cfg.bias ? bias_sub_cycles(tiles) / fk : 0.0) + bk.tern_cyc / fk;  // (+ GCL5's pass)
     double avail = last_start;
     for (int64_t j = 0; j < nsub; ++j) {
         avail = std::max({avail, last_start + double(j + 1) * per_sub, j == 0 ? b_rdy : avail}) + p_act + p_bias;
@@ -3180,7 +3204,7 @@ std::pair<double, Terms> simulate(
     double busy = double(nob) * kernel_busy(dtype, fid, sh, sw, pcm, pcn, Kt, nb, cyc, rl_cyc, cores, atb, cfg.tw);
     const double A_bytes = double(nobw * Mt * Kt) * atb, W_bytes = double(nobm * Kt * Nt * w_tb);
     const double O_bytes = double(Mt * Nt * 2048) * osc;
-    const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0);
+    const double dram_bytes = W_bytes + (din ? A_bytes : 0.0) + (dout ? O_bytes : 0.0) + bk.tern_bytes;  // (GCL5)
     const double noc_bytes = (nbx > 1 ? A_bytes : 0.0) + (nby > 1 ? W_bytes : 0.0) + (din ? 0.0 : A_bytes) +
                              (dout ? 0.0 : O_bytes);
     busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
@@ -3251,8 +3275,9 @@ std::pair<double, Terms> sched(
     const double ce_last = s.ce[0];
     const double t_first = std::max(s.A0, s.B0);
     const double last_start = ce_last - b.t_blk - b.reload;
-    const double per_sub = (b.t_blk + b.reload) / double(b.nsub);
-    const double p_act = b.tiles * act_cyc / b.fk;
+    // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub)
+    const double per_sub = (b.t_blk + b.reload) / double(b.nsub) + b.tiles * hw::act_math_part(act_cyc) / b.fk;
+    const double p_act = b.tiles * hw::act_pack_part(act_cyc) / b.fk;
     const double p_bias = cfg.bias ? bias_sub_cycles(b.tiles) / b.fk : 0.0;  // NAT: each subblock's bias pass
     const double pa = p_act + p_bias, ns = double(b.nsub);
     // PLN2 (PLN-2): the bias tiles reach the receivers bias_lat after the in1 sender's last block (s.risc1)
@@ -3396,7 +3421,8 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         // slowest sets the period). Within a loop the terms are SUMMED: they run in turn on one RISC or one stream.
         // A two-block path (k's barrier -> k + 2's read) counts once per two blocks: x 0.5. A slot loop of nslot
         // slots covers nslot blocks: / nslot. DESIGN §2.37 lists the same terms.
-        up(n * tp, 1);  // the read stream (the rows' DRAM share or the shard's port)
+        up((n + (last ? 0.0 : b.tern_pg)) * tp, 1);  // the read stream (the rows' DRAM share or the shard's port; GCL5:
+                                                     // + the row's addcmul piece, every block but the last)
         if (pf_) {
             const double iss_all = (ciss + npre * ipg) + (nrest > 0 ? ciss + nrest * ipg : 0.0);
             up(iss_all + dz + loop0, 2);                                 // the RISC: issue the next block, multicast
@@ -3583,8 +3609,11 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // in order, so it ends at the latest of: all from the last block's start, all from subblock 0, the last one alone.
     // The routed output (ISR-7) ends at its door / link phase from the first packed subblock.
     const double last_start = c_last - tb - b.reload;
-    const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns;
-    const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
+    // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0) holds the math thread per final subblock (per_sub)
+    const double mth = b.tiles * hw::act_math_part(act_cyc) / fk;
+    const double ns = double(b.nsub), per_sub = (tb + b.reload) / ns + mth;
+    const double pa = b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0) +
+                      b.tern_cyc / fk;
     // PLN2 (DESIGN.md 2.54, PLN-2): the bias tiles reach the cores bias_lat (blk_at) after the in1 sender's last block:
     // that block's delivery on the in1 chain, or after its slot frees (block nbt - 1 - nslot1 computed: at most
     // last_start - (nslot1 - 1) t_blk) and one read, multicast and flag; not after the last block's compute starts
@@ -3594,6 +3623,12 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         const double gated = last_start - (double(b.nslot1) - 1.0) * tb + b.sem + x_m + x_w1 + b.fl1;
         b_rdy = std::min(last_start, std::max(chain1, gated)) + b.bias_lat;
     }
+    // GCL5 (C9): the addcmul operands land before the first pass: one core's last piece, issued after block nbt - 2's
+    // hand-off (at the latest the last block's start less one block), or after block 0's when it is the only one
+    if (b.tern_cyc > 0.0) {
+        const double t0 = nbt > 1 ? last_start - tb : fill;
+        b_rdy = std::max(b_rdy, t0 + L0 + b.tern_core_pg * tp);
+    }
     auto avail = [&](double j) {
         return std::max(last_start + std::max((j + 1) * per_sub + pa, per_sub + (j + 1) * pa), b_rdy + (j + 1) * pa);
     };
@@ -3602,7 +3637,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     wr = std::max(wr, avail(ns - 1) + b.w);
     double span = std::max({wr, c_last, avail(ns - 1)});
     if (b.out_door > 0.0) {
-        span = std::max(span, last_start + per_sub + b.tiles * act_cyc / fk + b.out_door);
+        span = std::max(span, last_start + per_sub + b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door);
     }
     span += b.fence;  // KRN: the posted writes' fence after the last page
     // the in0 read duty (IN0_CONC): the rows' stream busy time over the stream's span
@@ -3659,11 +3694,14 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
         }
         c_last = std::max(c_last, t + rl);
     }
-    const double ns = double(b.nsub), per_sub = (tb + rl) / ns;
-    const double pa = b.tiles * act_cyc / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
-    double tail = std::max(pa + b.w, per_sub + pa + ns * b.w - tb - rl);
+    // NAT12: a math-thread epilogue (hw::act_cyc_arg < 0): mth per final subblock on the math thread (after c_last's
+    // matmul share: the last subblock's pass ends ns mth after it)
+    const double mth = b.tiles * hw::act_math_part(act_cyc) / fk;
+    const double ns = double(b.nsub), per_sub = (tb + rl) / ns + mth;
+    const double pa = b.tiles * hw::act_pack_part(act_cyc) / fk + (cfg.bias ? bias_sub_cycles(b.tiles) / fk : 0.0);
+    double tail = std::max(ns * mth + pa + b.w, per_sub + pa + ns * b.w - tb - rl);
     if (b.out_door > 0.0) {
-        tail = std::max(tail, per_sub + b.tiles * act_cyc / fk + b.out_door - tb - rl);
+        tail = std::max(tail, per_sub + b.tiles * hw::act_pack_part(act_cyc) / fk + b.out_door - tb - rl);
     }
     return c_last + std::max(0.0, tail) + b.fence;  // KRN: the fence, as the prices add it
 }
@@ -3691,7 +3729,7 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
     double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb, b.tw);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
-    const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0);
+    const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0) + b.tern_bytes;  // (GCL5)
     const double noc_bytes = (b.nbx > 1 ? A_bytes : 0.0) + (b.nby > 1 ? W_bytes : 0.0) + (b.din ? 0.0 : A_bytes) +
                              (b.dout ? 0.0 : O_bytes);
     busy += clk::k_dram_b() * dram_bytes + clk::k_noc_b() * noc_bytes;
@@ -4053,7 +4091,7 @@ LbCfg lb_cfg(LbGrid& G, const Cfg& cfg) {
     int64_t nslot0 = cfg.in0_amm ? in1_slots(nb) : dbuf;
     if (nslot0 > dbuf && double(pcm * ibw * nslot0 * cfg.atbv() + pcn * ibw * nslot1 * G.w_tb) + double(pcm * pcn) * out_l1(cfg.ocbv(), cfg.tw) +
                              double(pcm * (cdiv(pcn, cfg.sw) * cfg.sw - pcn) * cfg.ocbv()) +
-                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) >
+                             (cfg.bias ? double(pcn * cfg.bias_tb + cfg.sh * cfg.sw * 4096 * cfg.tw / 32) : 0.0) + cfg.tern_cb() >
                              double(cfg.budget)) {  // + the output CB's padded slots (program_2d pcno_cb; VOC) + NAT bias CBs
         nslot0 = dbuf;
     }
@@ -4345,8 +4383,11 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
     if (kw.tt_only || kw.tra) {  // (NAT-4: transpose_a reads in0 with the tt sender's swapped strides)
         in0s = {false};
     }
-    if (nob * nobw > 1 || kw.amm_only) {
+    if (nob * nobw > 1 || kw.amm_only || kw.tern) {  // (GCL5 C9: the addcmul reads ride automatmul's in0 sender)
         in0s = kw.tt_only ? std::vector<bool>{} : std::vector<bool>{true};
+    }
+    if (kw.tern && (nob * nobw > 1 || kw.tra)) {  // GCL5 (C9): one output block per core (mm2d_program)
+        return;
     }
     const auto all = grid_subs(pcm, pcn, Nt, fid, kw);
     const int64_t cap = grid_cap(pcm, pcn, Kt);
@@ -4371,7 +4412,12 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     // the output CB keeps one full sw-wide slot per subblock (program_2d pcno_cb, VOC)
                     const int64_t pcn_o = cdiv(pcn, sw_) * sw_;
                     const double bias_b = (kw.bias ? double(pcn * kw.bias_tb + sh_ * sw_ * 4096 * kw.tw / 32) : 0.0) +
-                                          (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0);  // NAT-4
+                                          (kw.tra ? double(pcm * ibw * 2 * kw.atb) : 0.0) +  // NAT-4
+                                          // GCL5 (C9): the addcmul operands' CBs (Cfg::tern_cb)
+                                          (kw.tern ? double(pcm * pcn) * kw.ta_tb +
+                                                         double(kw.tern == 2 ? pcn : pcm * pcn) * kw.tbb +
+                                                         (kw.bias ? 0.0 : double(sh_ * sw_ * 4096))
+                                                   : 0.0);
                     if (double(pcm * ibw * 2 * kw.atb + s1 * pcn * ibw * w_tb) + double(pcm * pcn) * out_l1(kw.ocb, kw.tw) +
                             double(pcm * (pcn_o - pcn) * kw.ocb) + bias_b >
                         double(budget)) {
@@ -4412,6 +4458,10 @@ void grid_cfgs(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& fid, int64
                     c.tra = kw.tra;
                     c.bias_tb = kw.bias_tb;
                     c.tw = kw.tw;  // NAT8
+                    c.tern = kw.tern;  // GCL5 (C9)
+                    c.ta_tb = kw.ta_tb;
+                    c.tbb = kw.tbb;
+                    c.tern_s1 = kw.tern_s1;
                     c.rem = rw;
                     c.tr = tr;
                     c.nob = nob;
@@ -6038,7 +6088,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // its matmul (mm2d_compute; the measured reload, internal::reload_cycles: 379 cycles at 4 tiles;
                         // exabox 288959 P V 4:8:2 N0, the unpacker idles 725-870 cycles before the last block)
                         const double rl = nb >= 2 ? internal::reload_cycles(Mt * pcn, kw.dst16) : 0.0;
-                        const double tail = comp + rl + double(Mt * pcn) * act_cyc + out;
+                        const double tail = comp + rl + double(Mt * pcn) * std::abs(act_cyc) + out;
                         // PV: the core's q nb blocks are one pipeline (both readers one block ahead, the next batch's
                         // first block included): the first block's read, then each further block at the slowest of its
                         // read and the previous block's compute, then the last block's compute and the output. (The
@@ -6186,7 +6236,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb);  // CMO
                         const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                         const double blk = std::max({in1_us, in0_us, comp_us});
-                        const double act_us = double(Mt * pcn) * act_cyc / fk;
+                        const double act_us = double(Mt * pcn) * std::abs(act_cyc) / fk;
                         const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
                         // per batch: its blocks, then the last block's compute, the activation and the output write (the
                         // in1 RISC writes it; the next batch's first block is already in flight); once per core the first
@@ -6584,7 +6634,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double blk = std::max({in1_us, in0_us, comp_us});
                     const double blk_rep = std::max(in1_us, comp_us);  // a replayed activation block: no read
-                    const double act_us = double(Mt * pcn) * act_cyc / fk;
+                    const double act_us = double(Mt * pcn) * std::abs(act_cyc) / fk;
                     const double out_us = double(Mt * pcn) * ocb / (C::LINK_B_CLK * fk);
                     // SPM: the indexed bias: each item's bias row read (pcn tiles: their issue, one barrier's latency)
                     // and the last block's bias pass per subblock (mm2d_compute AMM_BIAS, bias_sub_cycles)

@@ -158,7 +158,11 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     }
     kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
     kw.tt_only = tt_only;
-    kw.bias = epi_.bias && !hw::is_pair(epi_.act);  // NAT: 2D fuses a bias
+    kw.bias = epi_.bias && (!hw::is_pair(epi_.act) || debug::get_or("SWIGLU_BIAS", "") != "0");
+    // (GCL4 debug hook 2D_TR=0: no transposed grid, the F22 A / B)
+    if (debug::get("2D_TR") == std::optional<std::string>("0")) {
+        kw.tr = false;
+    }
     kw.bias_tb = hw::dt_tile_bytes(epi_.bdt, 32) * w_.tw / 32;  // (NAT8: a bias in the output's [32, tw] tiles)
     kw.il = w_.il;    // NAT: the weight read tile by tile (tt-metal's in1 read)
     kw.trb = w_.trb;  // NAT: [N, K]: transposed tiles (matmul_block, no row loop)
@@ -179,6 +183,12 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
     kw.ochunk = epi_.ochunk;  // GCL4 (C8)
+    if (epi_.tern) {       // GCL5 (C9): 2D applies the fused addcmul in its kernels (no activation with it, as tt-metal)
+        kw.tern = epi_.tern;
+        kw.ta_tb = hw::dt_tile_bytes(epi_.tadt, 32);
+        kw.tbb = hw::dt_tile_bytes(epi_.tbdt, 32);
+        kw.tern_s1 = epi_.tern_s1;
+    }
     return kw;
 }
 
@@ -196,7 +206,7 @@ std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape&
     const uint32_t budget = cb_room_ ? std::min(L1_CB_BUDGET_2D, *cb_room_) : L1_CB_BUDGET_2D;
     const auto b = cost2d::plan_sparse(Mt, w_.Kt, w_.Nt, sp, dtype_name(w_), fid_name(w_.fidelity),
                                        cost2d::Io{!in_l1, !out_l1, 0, 0}, {w_.gx, w_.gy}, budget, w_.tb,
-                                       hw::act_cycles(epi_.act, 0), kw);
+                                       hw::act_cyc_arg(epi_.act), kw);
     if (!b) {
         return std::nullopt;
     }
@@ -251,7 +261,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         if (w_.batch > 1) {  // NAT round 3: a batched weight [B, K, N]: the batched mode (every core its own sender)
             const auto b = cost2d::plan_batched(Mt, w_.Kt, w_.Nt, w_.batch, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
-                                                {w_.gx, w_.gy}, budget, w_.tb, hw::act_cycles(epi_.act, 0), kw);
+                                                {w_.gx, w_.gy}, budget, w_.tb, hw::act_cyc_arg(epi_.act), kw);
             if (!b) {
                 return std::nullopt;
             }
@@ -268,9 +278,9 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         // NAT8 (DESIGN §2.73): a [32, 16] output tile's epilogue covers Dst faces 0-1 (act_half's 16-row form; the
         // program's act_defines, mm2d_program.cpp); N counted in the weight's tiles (w_.Nt of 32 x tw)
-        const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half(epi_.act, 16, 16);
+        const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half_t16(epi_.act);
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
-                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cycles(epi_.act, ahalf), 1, kw);
+                              {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cyc_arg(epi_.act, ahalf), 1, kw);
         // R2D (DESIGN 2.49; default on since R2D3, 2.60; 2D_NATW=0: off): an in-place interleaved weight (out_perm)
         // with an L1-sharded output is also planned read in natural column order (the il read: one request per tile
         // over the 8 banks, no permutation, so a writer's columns are consecutive output columns on one or two shard
@@ -281,7 +291,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             kn.out_perm = 0;
             auto rn = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid,
                                    cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg}, {w_.gx, w_.gy}, budget, w_.tb,
-                                   bound, hw::act_cycles(epi_.act, 0), 1, kn);
+                                   bound, hw::act_cyc_arg(epi_.act), 1, kn);
             if (rn && (!r || rn->first < r->first * (1.0 - TIE))) {
                 for (auto& ch : rn->second) {
                     ch.cfg.natw = true;
@@ -434,6 +444,19 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     if (tiles_only && th && *th != 32) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul is applied by the 2D program's kernels only, and the native bar
+    // allows no ttnn.addcmul after another family's call: with one, the 2D plan is the only candidate (priced as
+    // usual); no 2D plan (or another family forced) refuses the call
+    if (epi_.tern) {
+        if (!(fnone || (fs && *fs == "2D"))) {
+            throw std::invalid_argument("the fused addcmul runs in the 2D plans only (another plan family was forced)");
+        }
+        auto p = (th && *th != 32) ? std::nullopt : plan2d(M, in_l1, out_l1, std::nullopt);
+        if (!p) {
+            throw std::invalid_argument("no 2D plan fits this call with the fused addcmul (its operands' CBs)");
+        }
+        return {*p, {*p}};
+    }
     if (fs && *fs == "1D") {
         auto p = plan1d(M, in_l1, out_l1, std::nullopt);
         if (!p || (th && *th != 32)) {
@@ -570,7 +593,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         if (j.lb >= best * (1 + TIE)) {
             break;
         }
-        const auto [t, det] = estimate_plan(w_, epi_, j.pl);
+        auto [t, det] = estimate_plan(w_, epi_, j.pl);
         // PRV-1 (DESIGN §2.42): the walk's stop is exact only if no bound exceeds its estimate (debug builds)
         TT_ASSERT(j.lb <= t * (1 + 1e-9), "BANDS lower_bound {} above its estimate {}", j.lb, t);
         const auto key = std::make_tuple(j.P, j.cs, j.ks);

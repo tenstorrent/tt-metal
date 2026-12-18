@@ -299,6 +299,19 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
         combine(h, ttsl::hash::hash_objects_with_default_seed(t.sparsity->logical_shape(), t.sparsity->dtype(),
                                                                t.sparsity->memory_config()));
     }
+    // GCL5 (C9): the fused addcmul (only when set: every other program's key stays as it was): its form, scalar and
+    // the operands' specs (their accessors' compile-time args)
+    if (L.epi.tern) {
+        combine(h, 0xC9C9ULL + (uint64_t(L.epi.tern_brow) << 8) + (uint64_t(L.epi.tadt) << 16) +
+                       (uint64_t(L.epi.tbdt) << 24) + (uint64_t(L.epi.tern_sc) << 32));
+        for (const auto* x : {&t.tern_a, &t.tern_b}) {
+            if (x->has_value()) {
+                combine(h, ttsl::hash::hash_objects_with_default_seed((*x)->logical_shape(), (*x)->dtype(),
+                                                                       (*x)->tensor_spec().tile(),
+                                                                       (*x)->memory_config()));
+            }
+        }
+    }
     // the debug hooks (IN0_PFWAIT, 1D_ILNOC1, ...) change the built program (defines, kernels) but not the launch: a
     // forced call must not hit the unforced call's cached program (job 272221: _debug.force(IN0_PFWAIT) in one process
     // reran A's program). An empty table adds nothing, so the default key is unchanged.
@@ -323,11 +336,18 @@ Tensor automatmul_launch(
     const Tensor& a,
     const Tensor& w,
     const Tensor& output,
-    const ttnn::experimental::prim::automatmul::LaunchSpec& spec) {
+    const ttnn::experimental::prim::automatmul::LaunchSpec& spec,
+    const std::vector<Tensor>& outs,
+    const std::optional<Tensor>& tern_a,
+    const std::optional<Tensor>& tern_b) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
+    args.tern_a = tern_a;  // GCL5 (C9)
+    args.tern_b = tern_b;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = &spec, .mesh_spec = nullptr, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output});
+        args);
 }
 
 Tensor automatmul_native_launch(
@@ -339,9 +359,11 @@ Tensor automatmul_native_launch(
     const std::optional<Tensor>& hidden,
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& sparsity,
-    const std::vector<Tensor>& outs) {
+    const std::vector<Tensor>& outs,
+    const std::optional<Tensor>& tern_a,
+    const std::optional<Tensor>& tern_b) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
-    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs};
+    Op::tensor_args_t args{a, w, output, w2, hidden, bias, sparsity, outs, tern_a, tern_b};
     Op::operation_attributes_t attrs{
         .spec = nullptr,
         .mesh_spec = nullptr,
@@ -354,11 +376,18 @@ Tensor automatmul_mesh_launch(
     const Tensor& a,
     const Tensor& w,
     const Tensor& output,
-    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec) {
+    const ttnn::experimental::prim::automatmul::MeshLaunchSpec& spec,
+    const std::vector<Tensor>& outs,
+    const std::optional<Tensor>& tern_a,
+    const std::optional<Tensor>& tern_b) {
     using Op = ttnn::experimental::prim::automatmul::AutomatmulDeviceOperation;
+    Op::tensor_args_t args{a, w, output};
+    args.outs = outs;
+    args.tern_a = tern_a;  // GCL5 (C9)
+    args.tern_b = tern_b;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.spec = nullptr, .mesh_spec = &spec, .native = std::nullopt, .hash = spec.hash},
-        Op::tensor_args_t{a, w, output});
+        args);
 }
 
 }  // namespace ttnn::prim

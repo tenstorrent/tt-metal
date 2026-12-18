@@ -39,6 +39,7 @@
 
 #include "../amm_hw.hpp"
 #include "../bands/bands_geometry.hpp"
+#include "cost_bands_internal.hpp"
 
 namespace ttnn::experimental::prim::automatmul::cost {
 
@@ -70,6 +71,43 @@ std::optional<uint32_t> call_cb_room(uint32_t room) {
 CallPlan plan_call(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1) {
+    if (epi.act && epi.act->op == "UNARY" && th == 32 && w.tw == 32 && !epi.tern &&
+        std::holds_alternative<std::monostate>(force)) {  // (NAT17: not with GCL5's fused addcmul, applied after the op)
+        // (ttnn's unary takes 32x32 tiles: not tiny-tile inputs, nor a weight in 32x16 tiles, whose output is in
+        // [32, 16] tiles (NAT8, exabox 292041): fused only)
+        // NAT13: the fused plan against the plan without the op plus ttnn.unary_chain after it (the head's route for
+        // these ops); the cheaper runs, a tie keeps the fused one (no op after the call)
+        CostEpi eu = epi;
+        eu.act.reset();
+        const CallPlan fused = plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
+        std::optional<CallPlan> unf;
+        try {
+            unf = plan_call_one(w, eu, cb_room, M, th, force, in_l1, out_l1);
+        } catch (const std::invalid_argument&) {
+        }
+        const uint32_t out_N = w.N;
+        if (unf && unf->plan.t_us + unary_after_us(*epi.act, M, out_N, epi.odt, w.gx * w.gy) < fused.plan.t_us) {
+            unf->act_after = true;
+            return *unf;
+        }
+        return fused;
+    }
+    return plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
+}
+
+double unary_after_us(const ActKey& key, uint32_t M, uint32_t out_N, Dt odt, uint32_t cores) {
+    const auto c = hw::unary_cycles(key);
+    const double tiles = std::ceil(double(M) / 32.0) * std::ceil(double(out_N) / 32.0);
+    const double per_core = std::ceil(tiles / double(std::max<uint32_t>(1, cores)));
+    const double comp_us = (per_core * (c.tile + C::C_COPY + C::C_PACK_BF16) + c.call) / (C::F_MAX * 1e3);
+    const double ob = double(hw::dt_tile_bytes(odt, 32)) / 1024.0;
+    const double bytes_us = 2.0 * double(M) * double(out_N) * ob / (CONV_GBPS * 1e3);
+    return CONV_FIXED_US + std::max(comp_us, bytes_us);
+}
+
+CallPlan plan_call_one(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1) {
     CostEpi e = epi;
     e.half32 = false;
     Planner pl(w, e, cb_room);
@@ -78,7 +116,7 @@ CallPlan plan_call(
     // only; a block-float tile keeps its exponents apart from its mantissas)
     // (a fused bias needs 32-row tiles: its bias CB holds 32-row bf16 tiles)
     const bool half_ok = epi.idt == Dt::BF16 && (epi.odt == Dt::BF16 || epi.odt == Dt::FP32) && !epi.bias && !w.il &&
-                         !epi.tra && !epi.coff && !w.subdev;  // (NAT-4: 1D / 2D only)
+                         !epi.tra && !epi.coff && !w.subdev && !epi.tern;  // (NAT-4: 1D / 2D only; GCL5: 2D's addcmul)
     if (std::holds_alternative<std::monostate>(force) && th == 32 && M <= 16 && half_ok) {
         CostEpi e16 = epi;
         e16.half32 = true;
@@ -109,6 +147,17 @@ L1sChoice l1s_choice(
         }
         return in_sharded ? pl.plan2d_sharded(M, out_l1, in_mh, in_kw) : pl.plan2d(M, in_l1, out_l1, std::nullopt);
     };
+    // GCL5 (C9, DESIGN.md 2.76): the fused addcmul: the native 2D plan only (no GATHER, no conversion route)
+    if (epi.tern) {
+        auto pn = native2d();
+        if (!pn || in_sharded || (force.has_value() && *force != "2D") || !ov.empty()) {
+            throw std::invalid_argument("the fused addcmul runs in the native 2D plan only (interleaved input, "
+                                        "32-row tiles; no other plan forced)");
+        }
+        out.interleaved = pn;
+        out.native2d = true;
+        return out;
+    }
     if (force_2d) {
         if (auto pn = native2d()) {
             out.interleaved = pn;
@@ -156,6 +205,9 @@ L1sChoice l1s_choice(
             }
         }
     }
+    // NAT15 (DESIGN.md 2.75): block-float outputs in th < 32 tiles run GATHER again: l1s_astream.cpp reads each tile
+    // from its 64 B CB slot (AMM_OUT_DSTRIDE) since tcheda/automatmul-nat15h (exabox 293725 QB2: right on 4 dies, race
+    // clean); the conversion route the head hotfix sent them to fails in ttnn's copy (16x32 sharded -> interleaved)
     if (!p || p->mode != "BANDS") {
         out.gather = false;
         out.interleaved = p;
@@ -189,6 +241,23 @@ L1sChoice l1s_choice(
     }
     auto pv = pl.bands().estimate5(M, out.P, th, out.cs, out.ks, true, out_sharded);
     out.variant = pv ? pv->v : BandsVariant{false, "onerect", false, std::nullopt};
+    // R2D6 (DESIGN.md 2.67): a forced gather plan ("gather:P=..,cs=..,ks=..") whose shape cannot be built is refused
+    // here, at planning (ValueError), not by the BANDS builder's TT_FATAL at program build (Galaxy 292363: gather:P=2
+    // on 2880 x 4096 M 128 bs). The builder's own two conditions on the same shape5 call: a shape exists, and with
+    // ks = 1 no band starts past the last row
+    if (!ov.empty()) {
+        Epilogue be;
+        be.act = epi.act;
+        be.odt = epi.odt;
+        be.idt = epi.idt;
+        be.bias = epi.bias;
+        be.bdt = epi.bdt;
+        const auto sh = bands::shape5(w, be, M, out.P, th, out.cs, out.ks, out.variant.l1b, cb_room);
+        if (!sh || (out.ks == 1 && out.P > 1 && (out.P - 1) * sh->m_r > sh->Mt)) {
+            throw std::invalid_argument("gather plan P=" + std::to_string(out.P) + ",cs=" + std::to_string(out.cs) +
+                                        ",ks=" + std::to_string(out.ks) + " does not fit at M=" + std::to_string(M));
+        }
+    }
     // R2D5 (DESIGN.md 2.66): a GATHER variant priced with its senders forced runs with them (s_force)
     if (!out.s_force && out.variant.snd) {
         out.s_force = out.variant.snd;
