@@ -117,8 +117,8 @@ def noc_xy(mesh, core):
 
 def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0, skip: int = 0):
     """`per_bank` worker cores per DRAM bank, starting from the optimal core of each bank and growing to the right
-    along its row (QB2 Blackhole, 11x10 grid: optimal cores at logical x 0 and 6; x 7.. sit right of the second DRAM
-    column, so both groups grow right without meeting). `skip`: leave the first `skip` cores of each bank to another
+    along its row, then left of it when the row ends (QB2 Blackhole, 11x10 grid: optimal cores at logical x 0 and 7;
+    the right group has 4 cores to the edge, a 5th at x 6). `skip`: leave the first `skip` cores of each bank to another
     role (the MoE expert workers take 2). Returns [(bank, core)], banks interleaved."""
     if skip:
         return [(b, c) for i, (b, c) in enumerate(dram_bank_cores(mesh, per_bank + skip, noc))
@@ -135,6 +135,9 @@ def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0, skip: int = 0):
         while len(cores) < per_bank:
             x += step
             if not (0 <= x < grid.x):
+                if step == 1:  # the row ends: continue left of the bank's optimal core
+                    step, x = -1, c.x
+                    continue
                 raise RuntimeError(f"cannot place {per_bank} cores for bank {b} on row {c.y}")
             if (x, c.y) in taken:
                 continue
