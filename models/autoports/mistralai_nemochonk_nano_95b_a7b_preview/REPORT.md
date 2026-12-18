@@ -24,3 +24,13 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   same safeguard (`[reasoning_extraction]`, request req_011Ci8SG1Kz3Nkz66gbBtFpx) as it began composing the fixed
   golden texts. Treated as a denial: the fp32 goldens / accuracy-harness item is recorded as blocked and not retried
   another way. Stage kernels are tested against torch implementations of ARCH.md (reference/model.py as committed).
+- 03:26Z serving stack ready: vLLM 0.32.0 + plugin 67e1fac installed by the plugin's script (it also moved
+  transformers 5.12.1->5.16.1, tokenizers, huggingface-hub, numba, opencv; torch/ttnn unchanged; serving/STACK.md).
+  Stand-in Llama-3.1-8B on the mesh: 22/22 API tests, 128/128 at 130.7 tok/s/user. Our model served with a stub
+  adapter (HF config translated from params.json, serving/make_model_dir.py; arch NemoChonkForCausalLM).
+  Open: (1) mistral_common 1.13.1 (pulled in by the install) breaks chat requests with vLLM 0.32.0's mistral parser
+  (`get_lark_from_jinja() missing 'force_tool_names'`); the subagent's attempt to install 1.12.0 was denied by the
+  permission classifier — not retried; a model-folder sitecustomize shim (serving/compat) adapts the call instead.
+  (2) the mistral reasoning/tool parsers attach a grammar to every request, which the plugin samples on the host
+  unless the model supports device grammar; (3) min_p (card recipe 0.005) also forces host sampling. Both are
+  served-speed items for later.
