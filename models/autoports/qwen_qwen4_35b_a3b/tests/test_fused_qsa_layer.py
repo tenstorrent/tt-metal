@@ -560,7 +560,7 @@ def main():
                 return 2 * (nreq * RQ + nbytes * BY)  # K and V
 
             cur = runs = best = 0.0
-            nrun = nblk = 0
+            nrun = npart = 0
             for (c, u), sel in dsel_all.items():
                 if c:
                     continue
@@ -574,7 +574,7 @@ def main():
                         runs += cost(8, 8 * 2048)
                         best += cost(8, 8 * 2048)
                         continue
-                    nblk += len(bl)
+                    npart += len(bl)
                     cur += cost(16 * len(bl), 16 * 128 * len(bl))
                     nr = sum(1 for k, b in enumerate(bl) if k == 0 or b != bl[k - 1] + 1 or b % 4 == 0)
                     nrun += nr
@@ -583,7 +583,7 @@ def main():
                     best += min(rc, cost(8, 8 * 2048))
             print(
                 f"K/V read bound (chip 0, model 3 ns/request + 4.3 us/MB): row reads {cur:.0f} us, face-run coalesced "
-                f"{runs:.0f} us ({nblk} partial blocks in {nrun} runs), + whole tiles where cheaper {best:.0f} us"
+                f"{runs:.0f} us ({npart} partial blocks in {nrun} runs), + whole tiles where cheaper {best:.0f} us"
             )
         print(f"selection: {nmis} non-tie differences, {nties} near-tie differences (both chips)")
         # second pass rule: attention over the device's own selection (what is left is compute error; the
