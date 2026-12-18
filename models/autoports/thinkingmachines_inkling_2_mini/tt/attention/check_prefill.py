@@ -75,6 +75,7 @@ def check(
     fresh=False,
     bias_tiles=False,
     last_position=False,
+    edge_pages=edge.PAGES,
     tail=False,
     physical_kv=False,
     float_attn=False,
@@ -86,9 +87,11 @@ def check(
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
+    if edge_pages != edge.PAGES and not last_position:
+        raise ValueError("Shorter aliased prefixes require the final-row fixture")
     if last_position:
         assert dynamic and start == edge.ROW and valid == 1
-        g = edge.reference(g, w, full)
+        g = edge.reference(g, w, full, pages=edge_pages)
     length = start + valid
     ids = torch.arange(length) % len(g["q"])
     if length > len(g["q"]):
@@ -97,7 +100,7 @@ def check(
         g = {}
         self_attention(inputs, w, SimpleNamespace(**checkpoint.config), not full, g)
 
-    measured_start = edge.POSITION if last_position else start
+    measured_start = edge_pages * 128 - 1 if last_position else start
     if tail:
         assert dynamic and full and start == 128 and not last_position
         measured_start = edge.PAGES * 128 - valid
@@ -124,7 +127,7 @@ def check(
     )
     controls = page_ids
     if dynamic:
-        logical = edge.page_table(page_ids) if last_position else page_ids
+        logical = edge.page_table(page_ids, pages=edge_pages) if last_position else page_ids
         if tail:
             logical = edge.page_table(page_ids, valid // 128)
         if physical_kv:

@@ -156,6 +156,7 @@ def check(
     extra=(),
     clocks=False,
     last_position=False,
+    edge_pages=edge.PAGES,
     final_page_start=False,
     physical_kv=False,
     float_attn=False,
@@ -178,6 +179,8 @@ def check(
     active = len(rows)
     synthetic = timing or max(padded) >= len(g["q"])
     measured_position = tokens[0] if tokens else 0
+    if edge_pages != edge.PAGES and not last_position:
+        raise ValueError("Shorter aliased prefixes require the final-row fixture")
     if final_page_start:
         assert timing and tokens == [128] and full and not last_position and not contiguous
         measured_position = (edge.PAGES - 1) * 128
@@ -211,9 +214,9 @@ def check(
 
     if last_position:
         assert not synthetic and not contiguous and tokens == [edge.ROW] * batch
-        g = edge.reference(g, w, full)
-        positions[0, :batch] = edge.POSITION
-        print("physical row", edge.ROW, "at", edge.POSITION, flush=True)
+        g = edge.reference(g, w, full, pages=edge_pages)
+        positions[0, :batch] = edge_pages * 128 - 1
+        print("physical row", edge.ROW, "at", edge_pages * 128 - 1, flush=True)
     projection_rows = [tokens[0]] * 16 if repeated else padded
 
     def projection(rank):
@@ -232,7 +235,7 @@ def check(
     rings = [history(g, r, prefix, pages, n_pages, precise_history, float_ring) for r in range(4)]
     raw = upload(rings, ttnn.float32 if float_ring else ttnn.bfloat16)
     pos = upload(positions, ttnn.int32)
-    logical = edge.page_table(pages) if last_position or final_page_start else pages
+    logical = edge.page_table(pages, pages=edge_pages) if last_position or final_page_start else pages
     if physical_kv:
         assert final_page_start and batch == 1 and not paired
         logical, total = edge.physical_table(pages, n_pages)

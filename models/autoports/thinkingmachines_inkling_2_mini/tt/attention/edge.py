@@ -11,12 +11,14 @@ POSITION = PAGES * 128 - 1
 ROW = 255
 
 
-def page_table(ids, tail_pages=1):
+def page_table(ids, tail_pages=1, *, pages=PAGES):
     """Keep the first physical page read-only and reserve unique final pages."""
-    table = ids[:, :1].expand(-1, PAGES).clone()
+    if not 10 <= pages <= PAGES or pages <= tail_pages:
+        raise ValueError((pages, tail_pages))
+    table = ids[:, :1].expand(-1, (pages + 7) // 8 * 8).clone()
     if not 1 <= tail_pages < ids.shape[-1]:
         raise ValueError(tail_pages)
-    table[:, -tail_pages:] = ids[:, 1 : 1 + tail_pages]
+    table[:, pages - tail_pages : pages] = ids[:, 1 : 1 + tail_pages]
     return table
 
 
