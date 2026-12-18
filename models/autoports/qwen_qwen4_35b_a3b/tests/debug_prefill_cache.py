@@ -131,7 +131,7 @@ def main():
             os.environ.get("TT_METAL_TRACE_ALLOC_TRACKING") == "1"
         ), "--trace-check needs TT_METAL_TRACE_ALLOC_TRACKING=1"
     toks = torch.load(GOLD)["tokens"].tolist()
-    toks = toks * 20
+    toks = toks * 60  # long enough for starts near max_ctx 122880
     cases = [tuple(int(x) for x in c.split(":")) for c in a.cases.split(",")]
     mesh = open_q4_mesh(trace_region_size=(16 << 20) if a.trace_check else 0)
     fails = 0
