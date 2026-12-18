@@ -56,6 +56,7 @@ def bind(
     key_wave=1,
     log_key_vc=False,
     kv_pipeline=0,
+    batch_digits=0,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -260,6 +261,10 @@ def bind(
         cache_options.append(("LOCAL_RANGES", "1"))
     if filtered or batch_filter or local_filter:
         cache_options.append(("FILTER_INDEX", "1"))
+    if batch_digits:
+        assert requested_index_mode == "heads_bins" and batch_digits in (1, 2)
+        assert heads and batch == 16 and groups == 4 and not cache.TILED_INDEX
+        cache_options.extend([("NEMO_BATCH_DIGITS", str(batch_digits)), ("DIGIT_LOOKUP", "1")])
     if bins and histogram:
         assert requested_index_mode == "heads_bins" and histogram in range(1, 5)
         assert heads and batch == 16 and groups == 4 and table.shape[-1] * block_size <= 131072

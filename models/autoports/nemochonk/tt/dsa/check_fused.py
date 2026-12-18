@@ -150,6 +150,7 @@ def run(mesh, args, order=None):
             pv,
             wave,
             pipeline,
+            batch_digits,
         ) in product(
             args.modes,
             indices,
@@ -164,7 +165,11 @@ def run(mesh, args, order=None):
             args.projection_vc,
             args.key_waves,
             args.kv_pipeline,
+            args.batch_digits,
         ):
+            layer.stage.batch_digits = batch_digits
+            if any(args.batch_digits):
+                print("batch digits", batch_digits, flush=True)
             layer.stage.kv_pipeline = pipeline
             if any(args.kv_pipeline):
                 print("KV pipeline", pipeline, flush=True)
@@ -365,6 +370,7 @@ def main():
     )
     parser.add_argument("--histogram", nargs="+", type=int, choices=range(5), default=[Attention.histogram])
     parser.add_argument("--probability", type=int, nargs="+", choices=range(4), default=[Attention.probability])
+    parser.add_argument("--batch-digits", type=int, nargs="+", choices=range(3), default=[0])
     parser.add_argument("--kv-pipeline", type=int, nargs="+", choices=range(8), default=[0])
     parser.add_argument("--key-waves", type=int, nargs="+", choices=(1, 2, 4), default=[1])
     parser.add_argument("--key-bursts", type=int, nargs="+", choices=key_bursts.WIDTHS, default=[1])
@@ -410,6 +416,10 @@ def main():
         and (args.histogram[0] or args.modes != ["heads_bins"] or args.batch != 16 or not args.check_cache)
     ):
         parser.error("Use --histogram 0 N with --check-cache --modes heads_bins --batch 16")
+    if any(args.batch_digits) and (
+        args.batch_digits[0] or args.modes != ["heads_bins"] or args.batch != 16 or not args.check_cache
+    ):
+        parser.error("Use --batch-digits 0 N with --check-cache --modes heads_bins --batch 16")
     if args.batch == 1 and 4 in args.histogram:
         parser.error("Histogram schedule 4 requires batch 16")
     if any(args.ahead_pages) and (

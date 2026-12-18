@@ -37,7 +37,7 @@ def initialize(mesh, capacity, context, cache_dir, pool=None):
     pool = pool or blocks
     assert pool >= blocks and pool >= capacity
     cache = model.allocate_kv_cache((1 + pool, 1, 32, 256), torch.bfloat16, 8)
-    model.warmup_model_prefill(cache, False, False)
+    model.warmup_model_prefill(cache, model.model_capabilities["device_prefill_min_p"], False)
     for capture in (False, True):
         print("decode warmup", model.buckets, "capture", capture, flush=True)
         model.warmup_model_decode(cache, capacity, blocks, True, capture)

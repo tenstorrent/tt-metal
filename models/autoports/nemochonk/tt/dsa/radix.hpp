@@ -132,7 +132,7 @@ inline uint32_t key_bits(uint32_t bits) {
     return key + (key == 0x7fffffffu);
 }
 
-inline void ingest_keys(uint32_t buf, uint32_t score, uint32_t output) {
+inline void ingest_keys(uint32_t buf, uint32_t score, uint32_t output, [[maybe_unused]] uint32_t base) {
     const auto addresses = words(buf + 4096);
     const auto data = words(score);
     auto pairs = words(output);
@@ -155,7 +155,11 @@ inline void ingest_keys(uint32_t buf, uint32_t score, uint32_t output) {
 #ifdef TILED_DIGITS
                 pairs[(face * 16 + offset * 4 + i) * 2] = key[i];
 #else
-                pairs[(offset * 8 + face * 4 + i) * 2] = key[i];
+                const auto slot = offset * 8 + face * 4 + i;
+                pairs[slot * 2] = key[i];
+#if NEMO_BATCH_DIGITS == 1
+                pairs[slot * 2 + 1] = base + slot;
+#endif
 #endif
             }
 #pragma GCC unroll 4
@@ -481,6 +485,16 @@ inline void refine(
     auto pairs = words(buf + 24576);
 #ifdef DSA_BIN_RANGES
     auto out = words(get_read_ptr(PV));
+#if NEMO_BATCH_DIGITS == 2
+    const auto tiles = (count + 31) / 32;
+    const auto cut = [&](uint32_t lane) { return (tiles * (id * 4 + lane) / 64) * 32; };
+    const auto start = stripe_start(count, id), x = cut(1), y = cut(2), z = cut(3);
+    const auto packed_position = [&](uint32_t i) {
+        const auto first = start + i;
+        const auto lane = static_cast<uint32_t>((first >= x) + (first >= y) + (first >= z));
+        return (lane << 30) | (origin + first);
+    };
+#endif
 #else
     auto out = words(buf + 4096);
 #endif
@@ -525,7 +539,11 @@ inline void refine(
 #endif
         uint32_t keep = 0;
         auto accept = [&](uint32_t i, uint32_t key, uint32_t digit) {
-#ifdef DIGIT_LOOKUP
+#if NEMO_BATCH_DIGITS == 2
+            // Even a short final page occupies consecutive positions. Lane
+            // boundaries are multiples of 32 so all scores on a page agree.
+            const auto index = shift == 32 ? packed_position(i) : pairs[2 * i + 1];
+#elif defined(DIGIT_LOOKUP) && !defined(NEMO_BATCH_DIGITS)
             const auto index =
                 shift == 32 && origin != 0xffffffffu ? origin + stripe_start(count, id) + i : pairs[2 * i + 1];
 #else
@@ -648,7 +666,7 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
 #ifdef DIGIT_LOOKUP
         if constexpr (pages == 0) {
             if (n == 32) {
-                ingest_keys(buf, get_read_ptr(RANK_SCORE), buf + 24576 + active * 8);
+                ingest_keys(buf, get_read_ptr(RANK_SCORE), buf + 24576 + active * 8, tag | (origin + first));
                 active += 32;
                 cb_pop_front(RANK_SCORE, 1);
                 continue;

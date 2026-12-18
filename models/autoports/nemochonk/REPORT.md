@@ -1,4 +1,4 @@
-Current item: Hide B16 histogram barriers and combine key lookahead with the KV pipeline | Started 2026-12-18T19:48:42Z | Next: Validate 4x4 tagged selection and compare full B16 decode | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Align offline warmup with the launch sampler and retry the million-token prompt | Started 2026-12-18T19:53:27Z | Next: Measure B16 digit ingestion and KV overlap | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1976,3 +1976,11 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 1797623200 direct multicast consumption 29.418 µs/query on the eight replayed 811008 prefixes. At 6.792 µs before the shared interval and 14.694 µs through the shared interval, behind striped and early-stream. Keep off.
 
 19:51 UTC. B16 phase tags implemented in 0.05 h. The initial CPU proof loop failed to reset the test tag between seeds. Restarting each matrix at its round's own tag verified all 264 count arrays, including 131072 identical digits and the post-round clear. 189 host and 7 image tests pass. Keep disabled pending exact replay.
+
+1797623321 both row MOPs verified against the 512-row control, 2.277/2.805/2.805/3.548/4.667 µs/query at prefixes 0/2027/2048/12288/28672. 1797623260 share-startup exact. Saves 0.32 µs/query startup but costs ~0.82 on the whole operation. Leave off. 1797623365 verified BF16 4096-row striped-tail including 1044480. Measured 2.949/12.334/14.118/14.131/23.613 µs at P0/196608/261923/262144/811008. 1797623515 has started uninterrupted million prefill.
+
+19:52 UTC. B16 ordered score ingestion estimate 0.19 h development and 0.05 h device. In 1797623099 89.46 µs in score ingestion at C32768 vs a 32.77 µs chip floor for four 128-wide BF16 index streams. 2048 scores per worker × 12 saved integer instructions / 1350 MHz is 18.2 µs, partially overlapped by compute and key transfer. Try the B1 ordered digit table on B16 with explicit two-bit lane and absolute position, then reconstruct those two fields only on first-pass survivors. Expect 0–10 µs exposed. The initial table needs 2048 stores in unused space. Prepare before Q/K production finishes.
+
+19:53 UTC. Both lookup modes tested with ASan and UBSan on 524288 random and signed-zero scores each, all ordered keys, bins and explicit positions exact. Both endpoints of every worker lane at all counts 2049–131072 reconstructed, elapsed 0.021 h. 1797623496 dual split L61 output relative error 0.00130, exact route, final routed output relative error 0.00506. 1797623365 P1044480 27.258 µs/query.
+
+1797623515 failed in 0.018 h during adapter initialization before prompt dispatch. The launch plan requests on-device first-token sampling. The offline helper hardcoded its warmup capability to false even when the adapter advertised true. Use the advertised capability for warmup, as the plugin does. Preserve the sampler assertion, return full logits to the offline measurement without passing sampling parameters. Estimated 0.04 h fix, actual 0.005 h, 0.27 h device retry.

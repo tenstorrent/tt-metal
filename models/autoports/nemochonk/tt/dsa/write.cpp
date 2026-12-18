@@ -33,7 +33,11 @@ void kernel_main() {
     cb_reserve_back(TP_BUFFER, 1);
 #endif
 #ifdef DIGIT_LOOKUP
+#ifdef NEMO_BATCH_DIGITS
+    static_assert(batch == 16 && HEADS == 16 && GROUPS == 4 && rounds(batch) == 1);
+#else
     static_assert(batch == 1 && GROUPS == 1);
+#endif
     prepare_digits(get_write_ptr(RADIX));
 #endif
     static_assert(batch % GROUPS == 0);
