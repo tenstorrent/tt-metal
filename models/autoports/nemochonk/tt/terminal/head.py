@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Mix and RMS-normalize the last wide residual, then stream the TP4 output matrix."""
 
+from copy import copy
 from pathlib import Path
 
 import torch
@@ -8,13 +9,14 @@ import torch
 import ttnn
 
 from ..dense import BF16, HIDDEN, args, coords, flat, ring, stream
+from .plan import plan
 
 HERE = Path(__file__).resolve().parent
 
 
-def layout(shard, reader, readers):
+def layout(shard, stripe):
     """Place a [65536,3072] vocabulary slice in contiguous 32-token columns per DRAM bank."""
-    columns = shard.reshape(8, readers, 256 // readers, 32, HIDDEN)[:, reader]
+    columns = shard.reshape(8, 256, 32, HIDDEN)[:, stripe.start : stripe.start + stripe.columns]
     return columns.transpose(-1, -2).reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
 
 
@@ -86,20 +88,21 @@ class _Readout:
 
 
 class Head(stream._BankStreamOp):
-    def __init__(self, mesh, ckpt, readers=4):
-        if tuple(mesh.shape) != (1, 4) or readers not in (1, 2, 4, 8):
-            raise ValueError("Expected TP4 ring and a power of two up to eight readers per bank")
+    def __init__(self, mesh, ckpt, readers=4, *, precision="bf16"):
+        if tuple(mesh.shape) != (1, 4):
+            raise ValueError("Expected TP4 ring")
+        self.stripes = plan(precision, readers)
         super().__init__(mesh, readers, exclude=(ring.BOUNDARY_CORE,))
         self.readout = _Readout(mesh, ckpt)
         self.peers = coords(mesh, [a[0] for a in self.assignments])
         w = ckpt.raw("output.weight")
         # A separate tensor for each reader ordinal bounds the largest host transfer.
         self.weights = []
-        memory = stream.stream_weight_memory_config(mesh, (256 // readers) * HIDDEN)
-        for r in range(readers):
+        for stripe in self.stripes:
+            memory = stream.stream_weight_memory_config(mesh, stripe.columns * HIDDEN)
             host = ttnn.from_torch(
-                torch.stack([layout(shard, r, readers) for shard in w.chunk(4)]).unsqueeze(0),
-                dtype=BF16,
+                torch.stack([layout(shard, stripe) for shard in w.chunk(4)]).unsqueeze(0),
+                dtype=ttnn.bfloat8_b if stripe.bfp8 else BF16,
                 layout=ttnn.TILE_LAYOUT,
                 mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh.shape, dims=(None, 1)),
             )
@@ -151,7 +154,6 @@ class Head(stream._BankStreamOp):
             raise ValueError("Use a contiguous flat residual with 9 pages per row and a power-of-two batch <= 16")
         rows = min(batch, 8)
         groups = batch // rows
-        cols = 256 // self.readers
         # Alternate buckets never run concurrently on CQ0. They may share a
         # single upper-capacity flat buffer for the normalized activations.
         x = flat(self.mesh_device, 3 * batch) if scratch is None else scratch
@@ -164,6 +166,23 @@ class Head(stream._BankStreamOp):
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        cbs, readout = self.readout.program(res, x, self.peers, batch, rows, offset, metadata, boundary)
+        # Each precision has its own disjoint CB formats and compile-time
+        # block counts. Preserve the global placement and virtual channels.
+        kernels = []
+        groups_by_format = dict.fromkeys((s.columns, s.bfp8) for s in self.stripes)
+        for cols, bfp8 in groups_by_format:
+            group = copy(self)
+            group._keep(lambda _, r: (self.stripes[r].columns, self.stripes[r].bfp8) == (cols, bfp8))
+            buffers, workers = group._projection(x, logits, rows, groups, cols, bfp8)
+            cbs.extend(buffers)
+            kernels.extend(workers)
+        sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, self.cores.merge(self.readout.cores), 0)
+        program = ttnn.ProgramDescriptor(kernels=[*kernels, *readout], semaphores=[sem], cbs=cbs)
+        tensors = [res, *self.weights, self.readout.gamma, x, *([] if metadata is None else [metadata]), logits]
+        return lambda: ttnn.generic_op(tensors, program), logits, x
+
+    def _projection(self, x, logits, rows, groups, cols, bfp8):
         read_rt = ttnn.RuntimeArgs()
         write_rt = ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
@@ -172,21 +191,29 @@ class Head(stream._BankStreamOp):
                 logits.buffer_address(),
                 x.buffer_address(),
                 *self.readout.xy,
-                (bank * self.readers + r) * cols,
+                bank * 256 + self.stripes[r].start,
             ]
 
-        cbs, kernels = self.readout.program(res, x, self.peers, batch, rows, offset, metadata, boundary)
         # Four 32-tile windows leave room for the persistent batched residuals.
         chunk, depth = 32, 4
-        cbs += [
+        dtype = ttnn.bfloat8_b if bfp8 else BF16
+        tile_bytes = stream.TILE_BYTES[dtype]
+        cbs = [
             self._cb(0, BF16, 64 * rows, 96 * groups, tiny=True, rows=rows),
-            self._cb(1, BF16, 2048, chunk * depth),
+            self._cb(1, dtype, tile_bytes, chunk * depth),
             self._cb(16, ttnn.float32, 128 * rows, 4 * groups, tiny=True, rows=rows),
         ]
         reader = ttnn.KernelDescriptor(
             kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
             core_ranges=self.cores,
-            compile_time_args=[1, chunk, cols * (96 // chunk), 2048, stream._page_bytes(chunk, 2048), depth],
+            compile_time_args=[
+                1,
+                chunk,
+                cols * (96 // chunk),
+                tile_bytes,
+                stream._page_bytes(chunk, tile_bytes),
+                depth,
+            ],
             runtime_args=read_rt,
             config=ttnn.ReaderConfigDescriptor(),
         )
@@ -204,7 +231,4 @@ class Head(stream._BankStreamOp):
             runtime_args=[],
             config=compute(),
         )
-        sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, self.cores.merge(self.readout.cores), 0)
-        program = ttnn.ProgramDescriptor(kernels=[reader, writer, project, *kernels], semaphores=[sem], cbs=cbs)
-        tensors = [res, *self.weights, self.readout.gamma, x, *([] if metadata is None else [metadata]), logits]
-        return lambda: ttnn.generic_op(tensors, program), logits, x
+        return cbs, [reader, writer, project]

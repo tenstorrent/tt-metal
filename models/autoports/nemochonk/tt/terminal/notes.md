@@ -112,3 +112,38 @@ core writes all three streams onto the row core. The head reads each
 has a 6.83 µs lower bound at 1350 MHz, versus the 786.432 µs weight-read
 floor. Keep the same program count and arithmetic. Verify the full
 vocabulary and all three embedded streams against contiguous decode.
+
+## Output precision experiment, 03:45–03:51 UTC
+
+Estimated 0.20 agent hours, actual 0.10 before queued checks. The 384 MiB
+BF16 output matrix per chip has a 786.432 µs floor at 512 GB/s. A
+measured 897 µs leaves about 111 µs of non-overlapped work. Changing
+weight storage has more potential than reducing that overhead.
+
+The mixed pilot keeps the first 1,280 entries of each 8,192-token bank
+in BF16. One reader takes those 40 columns and three take 72 columns
+each in BFP8_B. The sizes per K tile are 81,920 and 78,336 bytes.
+This saves 151.875 MiB per chip. All-BFP8_B saves 180 MiB. Both keep
+the final residual, normalization, FP32 accumulator, output order and
+FP32 sampler inputs unchanged. The BF16 default uses equal widths.
+
+The CPU experiment used 482 scored short positions, BF16-rounded layer
+70 residuals and readout, and FP32 matrix multiplication. Its BFP8_B
+estimate groups 16 adjacent output tokens at fixed hidden channel, as
+in the transposed tiles. The following metrics compare to FP32 teacher
+logits. This estimate omits device rounding and kernel arithmetic.
+
+| Storage | Floor µs | Mean KL | p95 KL | Max KL | Correct top token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 786.432 | .00000443 | .0000180 | .000211 | 482/482 |
+| Mixed | 475.392 | .00004960 | .0002165 | .000358 | 482/482 |
+| BFP8_B | 417.792 | .00007342 | .0002947 | .000811 | 481/482 |
+
+Reproduce the approximation from the checkout with
+`python -B -m models.autoports.nemochonk.serving.head_precision "$short"`.
+The host layout test inverted every reader and bank of all nine supported
+reader and precision combinations with unique entries and verified
+BF16 was unchanged. Queue `tt.terminal.check "$short" --part head
+--head-precision mixed --batches 1 4 16` and repeat with bfp8. These
+use the original isolated head thresholds. Check short and long teacher
+KL and the served path before considering any default change.

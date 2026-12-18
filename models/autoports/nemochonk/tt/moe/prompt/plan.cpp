@@ -2,8 +2,10 @@
 // Build a compact list of tiles. Each tile holds at most MOE_GROUP destinations
 // (token * 10 + route within token) for one of the 512 experts.
 #include "api/dataflow/dataflow_api.h"
+#include "events.hpp"
 
 void kernel_main() {
+    events::stamp(0);
     constexpr uint32_t rows = get_compile_time_arg_val(0);
     constexpr uint32_t helpers = get_compile_time_arg_val(1);
     if constexpr (helpers) {
@@ -13,6 +15,7 @@ void kernel_main() {
     // No ready count may arrive before all column counters are cleared.
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 56);
 #endif
+    events::stamp(1);
     constexpr uint32_t stride = ((MOE_GROUP + 17) / 16) * 16;
     constexpr auto a = TensorAccessorArgs<2>();
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
@@ -27,6 +30,7 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
+    events::stamp(2);
     auto slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp);
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
     uint32_t groups = 0;
@@ -44,6 +48,7 @@ void kernel_main() {
             table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
         }
     }
+    events::stamp(3);
     records[0] = groups;
     asm volatile("fence" ::: "memory");
     for (uint32_t i = 0; i < 56; ++i) {
@@ -51,4 +56,5 @@ void kernel_main() {
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), 1);
     }
     noc_async_atomic_barrier();
+    events::flush(1);
 }

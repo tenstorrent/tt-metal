@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "events.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "../topk.hpp"
@@ -27,6 +28,7 @@ void wait(uint32_t sem, uint32_t n) {
 }  // namespace
 
 void kernel_main() {
+    events::stamp(0);
     uint32_t first = get_arg_val<uint32_t>(0);
     notify(senders, links, 5);
     cb_reserve_back(6, 1);
@@ -58,6 +60,7 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(10, 3);
         }
+        events::stamp(1 + pass);
         if (pass == 0) {
             notify(gated, 40, 0);
         } else {
@@ -84,6 +87,7 @@ void kernel_main() {
         record[j] = 0;
     }
     wait(4, 40);
+    events::stamp(3);
     for (uint32_t row = first; row < rows; row += helpers) {
         noc_async_read(scores.get_noc_addr(row), scratch + 2048, 2048);
         noc_async_read_barrier();
@@ -91,6 +95,7 @@ void kernel_main() {
         noc_async_write(scratch + 4096, selected.get_noc_addr(row), 128);
         noc_async_write_barrier();
     }
+    events::stamp(4);
     notify(plan, 1, 4);
     // Expert scatter writes the first 768 values in each 1024-value page.
     // Install zero tails once; each row reuses this same ten-page CB.
@@ -101,6 +106,7 @@ void kernel_main() {
         }
     }
     wait(6, 24);
+    events::stamp(5);
     for (uint32_t row = first; row < rows; row += helpers) {
         cb_reserve_back(18, 10);
         noc_async_read(selected.get_noc_addr(row), scratch, 128);
@@ -119,12 +125,16 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(19, 1);
     }
+    events::stamp(6);
     notify(senders, links, 6);
     for (uint32_t base = 0; base < rows; base += 256) {
         const uint32_t end = base + 256 < rows ? base + 256 : rows;
         const uint32_t completed = (end + helpers - 1 - first) / helpers;
         const uint32_t window = completed - base / helpers;
         wait(5, completed * (1 + 3 * packets));
+        if (base == 0) {
+            events::stamp(7);
+        }
         if (window) {
             cb_reserve_back(4, window * 16);
             cb_push_back(4, window * 16);
@@ -136,6 +146,9 @@ void kernel_main() {
             cb_pop_front(15, 1);
         }
         notify(shared, 32, 6);
+        if (base == 0) {
+            events::stamp(8);
+        }
         wait(7, 32 * (1 + base / 256));
         for (uint32_t row = base + first; row < end; row += helpers) {
             cb_reserve_back(14, 3);
@@ -153,5 +166,9 @@ void kernel_main() {
         if (end < rows) {
             notify(senders, links, 5);
         }
+    }
+    events::stamp(9);
+    if (first == 0) {
+        events::flush(0);
     }
 }

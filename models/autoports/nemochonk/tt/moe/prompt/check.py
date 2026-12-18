@@ -28,7 +28,7 @@ def host(t):
     return values[0]
 
 
-def run(mesh, layer, b, gold, bias, n, w):
+def run(mesh, layer, b, gold, bias, n, w, profile):
     if n > len(gold["input"]):
         # Replay real rows to exercise rolling windows beyond the short teacher.
         take = torch.arange(n) % len(gold["input"])
@@ -39,7 +39,8 @@ def run(mesh, layer, b, gold, bias, n, w):
     old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
-    op, view = bind_prompt(layer, b, old, res, out, n)
+    timeline = allocate(mesh, 8, 512) if profile else None
+    op, view = bind_prompt(layer, b, old, res, out, n, timeline)
     # Seed inactive rows on every rank and check that the program leaves them alone.
     rt = Runtime(mesh, sampler=False)
     for t in view.values():
@@ -105,6 +106,13 @@ def run(mesh, layer, b, gold, bias, n, w):
             old_out = pred
     assert good
     us = traced_us(mesh, op, group=2)
+    if profile:
+        ticks = torch.stack(
+            [ttnn.to_torch(t)[0].view(torch.int32).reshape(8, 32) for t in ttnn.get_device_tensors(timeline)]
+        )
+        times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
+        for i, (name, count) in enumerate([("wide", 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]):
+            print("events", n, name, " ".join(f"{x:.2f}" for x in times[i, :count]), flush=True)
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
 
@@ -115,6 +123,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--profile", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -126,7 +135,16 @@ def main():
             gold = torch.load(a.folder / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
-                run(mesh, layer, b, gold, ckpt(f"layers.{i}.router_biases"), n, lambda key: ckpt(f"layers.{i}." + key))
+                run(
+                    mesh,
+                    layer,
+                    b,
+                    gold,
+                    ckpt(f"layers.{i}.router_biases"),
+                    n,
+                    lambda key: ckpt(f"layers.{i}." + key),
+                    a.profile,
+                )
     finally:
         ttnn.close_mesh_device(mesh)
 

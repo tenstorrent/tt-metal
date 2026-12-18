@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/dataflow/dataflow_api.h"
+#include "events.hpp"
 namespace projection {
 constexpr uint32_t role = get_compile_time_arg_val(0);
 constexpr uint32_t batch = get_compile_time_arg_val(2);
@@ -19,6 +20,9 @@ void signal(uint32_t first, uint32_t n, uint32_t sem) {
     noc_async_atomic_barrier();
 }
 void run() {
+    if constexpr (role == 0) {
+        events::stamp(0);
+    }
     uint32_t index = get_arg_val<uint32_t>(0);
     if constexpr (role == 24) {
         if (index % 4 >= 2) {
@@ -43,6 +47,11 @@ void run() {
             if (pass == 2 && start % 256 == 0) {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), (1 + start / 256) * helpers);
+            }
+            if constexpr (role == 0) {
+                if (start == 0) {
+                    events::stamp(1 + pass * 2);
+                }
             }
             for (uint32_t b = 0; b < blocks; ++b) {
                 for (uint32_t s = 0; s < stripes; ++s) {
@@ -72,12 +81,20 @@ void run() {
                 signal(workers, helpers, 7);
             }
         }
+        if constexpr (role == 0) {
+            events::stamp(2 + pass * 2);
+        }
         if constexpr (role != 0) {
             signal(workers, helpers, 4);
         } else if (pass == 0) {
             signal(shared, 32, 4);
         } else if (pass == 1) {
             signal(fabric, links, 6);
+        }
+    }
+    if constexpr (role == 0) {
+        if (index == 0) {
+            events::flush(4);
         }
     }
 }

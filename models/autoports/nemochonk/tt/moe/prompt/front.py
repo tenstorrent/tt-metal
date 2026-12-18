@@ -2,6 +2,7 @@
 """Projection, routing and rank reduction within the grouped prompt program."""
 
 from math import ceil
+from pathlib import Path
 
 import ttnn
 
@@ -10,7 +11,7 @@ from ...gdp.connection import Port
 from ...gdp.prefill_op import cb
 from ...terminal.head import compute
 from .. import ranges
-from .grouped import expert_parts, kernel, placement
+from .grouped import expert_parts, kernel, placement, raw
 
 
 def buffers(grid, k):
@@ -154,7 +155,7 @@ class Prompt:
         cbs.append(cb(senders, [15], 16, BF16))
         return ks, cbs
 
-    def bind(self):
+    def bind(self, timeline=None):
         b = self.b
         v = self.mem
         l = self.layer
@@ -166,6 +167,11 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
+        if timeline is not None:
+            cbs.append(raw(grid, 29, 128))
+            for k in ks:
+                if Path(k.kernel_source).name in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         program = ttnn.MeshProgramDescriptor()
         for rank in range(4):
@@ -208,6 +214,9 @@ class Prompt:
             self.out,
         ]
 
+        if timeline is not None:
+            tensors.append(timeline)
+
         def run():
             if b.barrier is not None:
                 ttnn.generic_op(tensors, program)
@@ -225,5 +234,5 @@ class Prompt:
         )
 
 
-def bind_prompt(layer, exchange, old, res, out, rows):
-    return Prompt(layer, exchange, old, res, out, rows).bind()
+def bind_prompt(layer, exchange, old, res, out, rows, timeline=None):
+    return Prompt(layer, exchange, old, res, out, rows).bind(timeline)

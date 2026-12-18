@@ -55,12 +55,15 @@ class Runtime:
             self.mesh.set_program_cache_misses_allowed(True)
 
     def trace_budget(self, batch):
+        dram = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
         view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.TRACE)
         print(
             f"Trace arena after B{batch} capture, per chip"
             f" allocated={view.total_bytes_allocated_per_bank * view.num_banks}"
             f" free={view.total_bytes_free_per_bank * view.num_banks}"
-            f" total={view.total_bytes_per_bank * view.num_banks} bytes",
+            f" total={view.total_bytes_per_bank * view.num_banks} bytes"
+            f" DRAM free={dram.total_bytes_free_per_bank * dram.num_banks}"
+            f" largest_per_bank={dram.largest_contiguous_bytes_free_per_bank} bytes",
             flush=True,
         )
 

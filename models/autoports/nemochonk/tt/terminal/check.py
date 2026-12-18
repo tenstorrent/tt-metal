@@ -13,6 +13,7 @@ from ...reference.fp32 import Checkpoint, read, snapshot_path
 from ..dense import HIDDEN, flat, ring
 from ..probe import traced_us
 from . import Embedding, Head
+from .plan import PRECISIONS, floor_us
 
 
 def flat_ranks(tensor, elements):
@@ -81,7 +82,7 @@ def check_head(mesh, head, ckpt, pos, last, logits, *, benchmark):
     if benchmark:
         us = traced_us(mesh, op, group=4)
         assert torch.equal(gather(), actual)
-        print(f"head B{batch} {us:.3f} us, weights {786.432/us:.2%} DRAM, replay identical", flush=True)
+        print(f"head B{batch} {us:.3f} us, weights {floor_us(head.stripes)/us:.2%} DRAM, replay identical", flush=True)
     return actual
 
 
@@ -91,6 +92,7 @@ def main():
     p.add_argument("--positions", type=int, nargs="+", default=[0, 17, 235, 511])
     p.add_argument("--batches", type=int, nargs="+", default=[1, 16])
     p.add_argument("--readers", type=int, default=4)
+    p.add_argument("--head-precision", choices=PRECISIONS, default="bf16")
     p.add_argument("--feedback", action="store_true")
     p.add_argument("--part", choices=["embedding", "head", "both"], default="both")
     a = p.parse_args()
@@ -124,7 +126,8 @@ def main():
                 del embed
         if a.part != "embedding":
             print("upload head", flush=True)
-            head = Head(mesh, ckpt, a.readers)
+            head = Head(mesh, ckpt, a.readers, precision=a.head_precision)
+            print(f"Head {a.head_precision}, DRAM floor {floor_us(head.stripes):.3f} us", flush=True)
             first = None
             for batch in a.batches:
                 tests = [[i] for i in a.positions] if batch == 1 else [list(range(batch))]

@@ -1,4 +1,4 @@
-Current item: Validate 133 KiB dispatch capacity and larger prompt windows | Started 2026-12-18T03:48:40Z | Next: Server prefix and API tests, short SWE | B1 32768 decode DRAM utilization: 57.935% forward, 57.684% with sampling (seeded KV)
+Current item: Profile expert stages and compare output head layouts | Started 2026-12-18T03:52:21Z | Next: Prefix reuse and served-path verification | B1 32768 decode DRAM utilization: 57.935% forward, 57.684% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -241,3 +241,7 @@ e5a57cea66 first upstream API suite failed all 22 tests before inference. All 79
 
 a722c222dd mode 2043 GDP 2048 rows 3.986 ms, down 1.994 ms. f7207c321f 1797565749 MoE T128/256/512/513/1024/2048 2.476/3.970/7.106/7.730/11.825/20.956 ms. All guards and residual checks passed including the 513 partial window. 502/512 exact routes, 512 to 2048 repeated teacher data. Saving 10.8 ms measured vs 11.79 ms weight-only estimate at T2048. Next instrument stages before reworking the limiting step (0.2 h).
 a722c222dd 1797565719 B16 DSA ownership exact. 32768 1326.494 to 843.230 µs, 4096 801.271 to 701.112 µs, 511 599.162 to 631.305 µs. Enable at B16 for 4096..262144 capacity and bypass dense sequences. Recheck both including timing, budget 0.08 h.
+
+bab05844a4 long-table B1, 1797565822. Seeded 1048576 forward 13.5212 ms (6.6889 ms floor with TP4 key reads, 49.469%), feedback 13.5868 ms (49.231%). Measured 7.8352 ms forward saving incl 7.364 ms DSA (forecast 6.485) and 0.387 ms expert. Components GDP 3.698, DSA 4.747, dense 0.366, experts 3.782 ms. Confirm on true prompt separately.
+
+Head pilot estimate 0.2 h. BF16 one-pass floor 786 µs, observed 897 µs. First 1280 token rows per bank in BF16, three BFP8_B readers for remaining 6912 per bank give 475 µs floor. Entire BFP8_B gives 418 µs floor. Short host isolated reference KL on teacher hidden states BF16 4.43e-6, mixed 4.96e-5, BFP8_B 7.34e-5. Check actual devices and end-to-end KL before deciding. 1797565786 dense prompt sublayer T128/513/2048 553/2077/7743 µs. GDP BF8 checks at 1797565800 pass with fixed tilize.

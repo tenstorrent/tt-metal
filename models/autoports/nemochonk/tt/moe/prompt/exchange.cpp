@@ -4,6 +4,7 @@
 // burst n+1 before all up producers publish n. Up cannot publish n+1 until
 // all down consumers finish n. Two bursts suffice to protect remote reads.
 #include "api/dataflow/dataflow_api.h"
+#include "events.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 constexpr uint32_t k = get_compile_time_arg_val(0);
@@ -32,9 +33,11 @@ void publish() {
 #include "projection_io.hpp"
 #endif
 void kernel_main() {
+    events::stamp(0);
 #ifdef MOE_PAYLOAD
     projection::run();
 #endif
+    events::stamp(1);
     uint32_t slot = get_arg_val<uint32_t>(0);
     uint32_t planner = get_arg_val<uint32_t>(1);
     if constexpr (rolling) {
@@ -48,12 +51,14 @@ void kernel_main() {
     const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+    events::stamp(2);
     uint32_t list = get_write_ptr(20);
     noc_async_read(remote(planner, list), list, 2 * stride * (1 + capacity));
     noc_async_read_barrier();
     invalidate_l1_cache();
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
     const uint32_t groups = records[0];
+    events::stamp(3);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
@@ -100,7 +105,14 @@ void kernel_main() {
     } else if constexpr (!rolling) {
         noc_semaphore_wait(ready, 24);
     }
+    events::stamp(4);
     for (uint32_t start = 0; start < groups; start += burst) {
+        if (start == burst) {
+            events::stamp(5);
+        }
+        if (start == groups / burst / 2 * burst) {
+            events::stamp(6);
+        }
         const uint32_t count = groups - start < burst ? groups - start : burst;
         if constexpr (rolling && k == 32) {
             reorder(start, count);
@@ -163,6 +175,10 @@ void kernel_main() {
                 cb_pop_front(17, 1);
             }
         }
+    }
+    events::stamp(7);
+    if (slot == 0) {
+        events::flush(k == 24 ? 2 : 3);
     }
 #ifdef MOE_PAYLOAD
     if constexpr (k == 32) {
