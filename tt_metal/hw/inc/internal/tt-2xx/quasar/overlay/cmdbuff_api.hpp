@@ -102,9 +102,14 @@ enum class NocVcs : uint8_t {
 
 /* Packet tags (PACKET_TAGS register / fast-issue flags) */
 struct PacketTags {
-    /* Destination NIU snoops its cache. Must stay false (watcher ASSERT): a dirty L2 eviction can overwrite a
-     * snooped write when the tile's snoop TL master has inline writes disabled (AIHWE-4616), and a snooped write
-     * whose byte strobe does not start on a 16 B boundary gets the wrong TileLink size (AIHWE-6502). */
+    /* Destination NIU snoops its cache. Two rules for a snooped write:
+     *  - It must start on a 16 B boundary: otherwise its byte strobe has leading zeros and the snoop gets the wrong
+     *    TileLink size (AIHWE-6502). The fast-issue functions check this with a watcher ASSERT; a tag set with
+     *    setup_packet_tags_cmdbuf / setup_packet_tags_reg_cmdbuf is not checked, the caller must keep to it.
+     *  - It must not target a cache line that the destination's DM cores write through the cached L1 alias, on a
+     *    tile whose snoop TL master has inline writes disabled (NOC_SNOOP_TL_MASTER_CFG.DISABLE_INLINE_WRITES, the
+     *    dispatch tile default): the later eviction of the dirty line overwrites the snooped write (AIHWE-4616).
+     *    Nothing checks this; the sender cannot see the destination's cache. */
     bool snoop = false;
     /* Destination NIU commits all parts of a flit before committing the next packet */
     bool flush = false;
@@ -206,9 +211,11 @@ inline __attribute__((always_inline)) TT_ROCC_CMD_BUF_MISC_reg_u noc_transfer_mi
     return misc;
 }
 
-/* Flag bits [63:60] of the rs2 operand of the fast-issue (read2/write2/inline-addr) instructions */
-inline __attribute__((always_inline)) uint64_t fast_issue_flags(bool has_xy, bool posted, PacketTags tags) {
-    ASSERT(!tags.snoop);  // AIHWE-4616, AIHWE-6502: see PacketTags::snoop
+/* Flag bits [63:60] of the rs2 operand of the fast-issue (read2/write2/inline-addr) instructions. write_addr is the
+ * L1 address the transfer writes to. */
+inline __attribute__((always_inline)) uint64_t
+fast_issue_flags(bool has_xy, bool posted, PacketTags tags, uint64_t write_addr) {
+    ASSERT(!tags.snoop || (write_addr & 0xF) == 0);  // AIHWE-6502: see PacketTags::snoop
     return (static_cast<uint64_t>(has_xy) << 60) | (static_cast<uint64_t>(posted) << 61) |
            (static_cast<uint64_t>(tags.snoop) << 62) | (static_cast<uint64_t>(tags.flush) << 63);
 }
@@ -544,7 +551,6 @@ inline __attribute__((always_inline)) void setup_max_bytes_in_packet_cmdbuf(uint
  */
 template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void setup_packet_tags_cmdbuf(PacketTags tags) {
-    ASSERT(!tags.snoop);  // AIHWE-4616, AIHWE-6502: see PacketTags::snoop
     TT_ROCC_CMD_BUF_PACKET_TAGS_reg_u packet_tags;
     packet_tags.val = TT_ROCC_CMD_BUF_PACKET_TAGS_REG_DEFAULT;
 
@@ -784,7 +790,7 @@ inline __attribute__((always_inline)) void issue_write_inline_len_cmdbuf(
     bool has_xy = true,
     bool posted = true,
     PacketTags tags = {}) {
-    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_cmdbuf_issue_inline_addr_trans(CMDBUF, data, rs2);
 }
 
@@ -1395,7 +1401,7 @@ template <CmdBuf CMDBUF>
 inline __attribute__((always_inline)) void noc_fast_read_cmdbuf(
     uint64_t src_addr, uint32_t dest_addr, uint64_t len_bytes, bool has_xy = true, PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | dest_addr;
-    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags);
+    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags, dest_addr);
     __builtin_riscv_ttrocc_cmdbuf_issue_read2_trans(CMDBUF, rs1, rs2);
 }
 
@@ -1421,7 +1427,7 @@ inline __attribute__((always_inline)) void noc_fast_write_cmdbuf(
     bool posted = true,
     PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | src_addr;
-    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_cmdbuf_issue_write2_trans(CMDBUF, rs1, rs2);
 }
 
@@ -2655,7 +2661,6 @@ inline __attribute__((always_inline)) uint32_t swap_trid_reg_cmdbuf(uint32_t new
 }
 
 inline __attribute__((always_inline)) void setup_packet_tags_reg_cmdbuf(PacketTags tags) {
-    ASSERT(!tags.snoop);  // AIHWE-4616, AIHWE-6502: see PacketTags::snoop
     TT_ROCC_CMD_BUF_PACKET_TAGS_reg_u packet_tags;
     packet_tags.val = TT_ROCC_CMD_BUF_PACKET_TAGS_REG_DEFAULT;
 
@@ -2711,7 +2716,7 @@ inline __attribute__((always_inline)) void issue_write_inline_len_reg_cmdbuf(
     bool has_xy = true,
     bool posted = true,
     PacketTags tags = {}) {
-    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | ((len_bytes - 1) << 57) | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_scmdbuf_issue_inline_addr_trans(data, rs2);
 }
 
@@ -2744,7 +2749,7 @@ inline __attribute__((always_inline)) void interrupt_clear_reg_cmdbuf(uint32_t i
 inline __attribute__((always_inline)) void noc_fast_read_reg_cmdbuf(
     uint64_t src_addr, uint32_t dest_addr, uint64_t len_bytes, bool has_xy = true, PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | dest_addr;
-    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags);
+    uint64_t rs2 = src_addr | detail::fast_issue_flags(has_xy, /*posted=*/false, tags, dest_addr);
     __builtin_riscv_ttrocc_scmdbuf_issue_read2_trans(rs1, rs2);
 }
 
@@ -2776,7 +2781,7 @@ inline __attribute__((always_inline)) void noc_fast_write_reg_cmdbuf(
     bool posted = true,
     PacketTags tags = {}) {
     uint64_t rs1 = (len_bytes << 32) | src_addr;
-    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags);
+    uint64_t rs2 = dest_addr | detail::fast_issue_flags(has_xy, posted, tags, dest_addr);
     __builtin_riscv_ttrocc_scmdbuf_issue_write2_trans(rs1, rs2);
 }
 

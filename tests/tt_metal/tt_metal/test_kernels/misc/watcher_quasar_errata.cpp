@@ -20,9 +20,11 @@ void kernel_main() {
 #if defined(ERRATA_AIHWE_6388_INLINE_WRITE_BYTE_ENABLE)
     noc_inline_dw_write(get_noc_addr(scratch), 0xA5A5A5A5, trip ? 0x3 : 0xF);
     noc_async_write_barrier();
-#elif defined(ERRATA_AIHWE_4616_6502_SNOOP_TAG)
-    overlay::setup_packet_tags_cmdbuf<overlay::CMDBUF_0>({.snoop = trip != 0});
-    overlay::setup_packet_tags_cmdbuf<overlay::CMDBUF_0>({});
+#elif defined(ERRATA_AIHWE_6502_SNOOP_ALIGNMENT)
+    // Builds the fast-issue flags of a snooped write without issuing it: to a 16 B boundary, then 4 B past one.
+    volatile uint64_t flags = overlay::detail::fast_issue_flags(
+        /*has_xy=*/true, /*posted=*/true, {.snoop = true}, (scratch & ~0xFu) + (trip ? 4 : 0));
+    (void)flags;
 #elif defined(ERRATA_AIHWE_6064_ADDRGEN_REG_RANGE)
     const uint32_t offset = trip ? TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_REG_FILE_SIZE
                                  : TT_ROCC_ACCEL_TT_ROCC_CPU0_ADDRESS_GEN_R_MISC_REG_OFFSET;
