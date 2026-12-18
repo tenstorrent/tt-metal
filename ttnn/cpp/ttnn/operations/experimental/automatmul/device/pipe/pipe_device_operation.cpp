@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.69).
+// automatmul PIPE device operation, program and host entry (pipe_device_operation.hpp; DESIGN.md 2.73).
 //
 // The program is first written as a ProgramDescriptor (the form the DRAM audit, guard::dram, reads: kernels, NoCs,
 // compile-time and runtime args, defines, CBs), checked like every native program, and then lowered one to one into a
@@ -337,7 +337,7 @@ ProgramDescriptor build_descriptor(
         ck.defines.emplace_back("AMM_PIPE_PLANT", "1");
     }
     if (hw::is_unary_key(s.epi.act)) {
-        // GCB4 (DESIGN.md 2.69 "Native epilogue"): any other ttnn unary op (tt-metal runs it as a separate
+        // GCB4 (DESIGN.md 2.73 "Native epilogue"): any other ttnn unary op (tt-metal runs it as a separate
         // ttnn.unary_chain after its matmul): tt-metal's own SFPU defines, applied on the math thread to the final Dst
         // tiles before they are packed (compute.cpp AMM_MATH_ACT, as minimal_matmul's fused activation)
         hw::Defines ud;

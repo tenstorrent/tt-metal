@@ -415,6 +415,34 @@ def test_use_mesh_independent_plans(mesh_device):
         amm.set_clock(s1, None)
 
 
+def test_use_calibrate_roles(device, monkeypatch, tmp_path):
+    """CAL-1 (DESIGN.md §2.57 item 5): amm.calibrate(device, role=...) runs each role-pure probe on the contour probe's
+    program factory (DRAM tile / strip reads, NoC L1 reads near / far, a starved FPU, the SFPU epilogue, the activation
+    in fp32 / bf8 / bf4, CAL2: the K block 4 / 16 wide) at one core count: a clock between the floor and the cap, the cycles per pair the role implies,
+    and nothing written or installed."""
+    monkeypatch.setenv("AMM_CACHE_DIR", str(tmp_path))
+    c0 = amm.clock(device)
+    prec = [("bf8", "LoFi")]
+    base = amm.calibrate(device, precisions=prec, cores=[32], write=False, install=False)["points"]["bf8|LoFi"][0]
+    out = {}
+    for role in ("dram_tile:16384", "dram_strip:16384", "noc_near:16384", "noc_far:8192", "duty:10340", "sfpu_last",
+                 "sfpu_all", "in0:fp32", "in0:bf8", "in0:bf4", "blk:4", "blk:16"):
+        rec = amm.calibrate(device, precisions=prec, cores=[32], role=role)
+        assert rec["role"] == role, rec
+        n, f, cyc = rec["points"]["bf8|LoFi"][0]
+        out[role] = (f, cyc)
+        assert n == 32 and 0.78 <= f <= 1.37, (role, rec["points"])
+        if role.startswith("blk"):  # CAL2: the same tile pairs per pass in 16 / 4 K blocks: within the block costs
+            assert base[2] * 0.85 <= cyc <= base[2] * 1.3, (role, cyc, base)
+        if role.startswith(("dram", "noc", "in0:bf")):  # the extra traffic fits in a block: the compute not stalled
+            assert cyc <= base[2] * 1.1, (role, cyc, base)
+        if role.startswith("duty"):  # 2 x the block's compute: the FPU busy about half the time
+            assert cyc >= base[2] * 1.5, (role, cyc, base)
+    print(f"CAL1 roles at 32 cores (f GHz, cycles per pair): base {base[1:]} {out}")
+    assert not list(tmp_path.iterdir()), list(tmp_path.iterdir())  # nothing written
+    assert amm.clock(device)["contour_id"] == c0["contour_id"]  # nothing installed
+
+
 def test_use_calibrate(device, monkeypatch, tmp_path):
     """CAL (DESIGN.md §2.57): amm.calibrate(device) measures the contour with the C++ probe (one precision, two core
     counts here), writes the cache record under AMM_CACHE_DIR and installs it for the device (its plans re-derive);

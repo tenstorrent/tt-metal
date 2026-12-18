@@ -709,7 +709,7 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_calibrate",
         [](tt::tt_metal::distributed::MeshDevice* device, const std::string& kernel_dir,
            const std::vector<std::pair<std::string, std::string>>& precisions, const std::vector<int>& cores, bool write,
-           bool merge, bool install, double warm_s, bool verbose) {
+           bool merge, bool install, double warm_s, bool verbose, const std::string& role) {
             amm::CalibrateOptions o;
             o.precisions = precisions;
             o.cores = cores;
@@ -719,12 +719,15 @@ void bind_automatmul(nb::module_& mod) {
             o.warm_s = warm_s;
             o.verbose = verbose;
             o.kernel_dir = kernel_dir;
+            o.role = role;
             return amm::calibrate(device, o);
         },
         nb::arg("device"), nb::arg("kernel_dir"), nb::arg("precisions") = std::vector<std::pair<std::string, std::string>>{},
         nb::arg("cores") = std::vector<int>{}, nb::arg("write") = true, nb::arg("merge") = true, nb::arg("install") = true,
-        nb::arg("warm_s") = 2.0, nb::arg("verbose") = false, nb::call_guard<nb::gil_scoped_release>(),
-        R"doc(CAL: measure the device's TDP contour (amm.calibrate); -> the cache record as JSON text.)doc");
+        nb::arg("warm_s") = 2.0, nb::arg("verbose") = false, nb::arg("role") = std::string(),
+        nb::call_guard<nb::gil_scoped_release>(),
+        R"doc(CAL: measure the device's TDP contour (amm.calibrate); -> the cache record as JSON text. role (CAL-1): a role
+        probe instead (calibrate.hpp CalibrateOptions::role), nothing written or installed.)doc");
     mod.def(
         "automatmul_reload_contour",
         [](tt::tt_metal::distributed::MeshDevice* device) { amm::reload_contour(device); }, nb::arg("device"),
@@ -1030,6 +1033,20 @@ void bind_automatmul(nb::module_& mod) {
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
         nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
         nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
+    mod.def(
+        "automatmul_all_gather_matmul_chunks",
+        [](const Tensor& x, const ops::AutomatmulCollectiveWeight& w, uint32_t chunks,
+           const std::optional<std::string>& activation, const std::optional<std::string>& path,
+           const std::string& kernel_dir, const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& bias,
+           const std::optional<Tensor>& gather_buffer, const std::optional<Tensor>& w_tensor) {
+            return ops::automatmul_all_gather_matmul_chunks(x, w, chunks, activation, path, kernel_dir, dtype,
+                                                           memory_config, bias, gather_buffer, w_tensor);
+        },
+        nb::arg("x"), nb::arg("w"), nb::arg("chunks"), nb::arg("activation") = nb::none(), nb::arg("path") = nb::none(),
+        nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(),
+        nb::arg("bias") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none(),
+        R"doc(GCL4 (C8): all_gather_matmul whose output is `chunks` equal column chunks, each its own tensor (tt-metal's chunks): written by the split path's 2D program, else sliced (last_info io).)doc");
     ttnn::bind_function<"automatmul_wrap_ag_weight", "ttnn.experimental.">(
         mod, R"doc(GCL2: all_gather_matmul's weight read in place: a ttnn mesh tensor [K, N'] per die (natural K order).)doc",
         &ops::automatmul_wrap_ag_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("kbw") = 0,
@@ -1179,7 +1196,7 @@ void bind_automatmul(nb::module_& mod) {
         R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
         cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
         width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.64).)doc");
-    // PIPE (GCB3, DESIGN.md 2.69): tt-metal's matmul with prefetcher_pipes (gather_in0 or mcast_in0), automatmul's program
+    // PIPE (GCB3, DESIGN.md 2.73): tt-metal's matmul with prefetcher_pipes (gather_in0 or mcast_in0), automatmul's program
     mod.def(
         "automatmul_pipe_matmul",
         [](const Tensor& a, const Tensor& w, const ttnn::PrefetcherPipeList& prefetcher_pipes, bool gather,
@@ -1243,7 +1260,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(), nb::arg("untilize_out") = false, nb::arg("transpose_a") = false,
         R"doc(y = act(a @ W + bias) for tt-metal's matmul / linear with prefetcher_pipes: the weight's K blocks delivered over the pipes
         (gather_in0: the activation's ring; mcast_in0: the config grid's first workers), automatmul's Metal 2.0 program.
-        -> (y, info): the plan and its price (DESIGN.md 2.69).)doc");
+        -> (y, info): the plan and its price (DESIGN.md 2.73).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

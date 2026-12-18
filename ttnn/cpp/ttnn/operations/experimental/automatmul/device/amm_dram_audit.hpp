@@ -645,13 +645,13 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
         } else if (b == "xrd_fin.cpp") {
             k_xrd_out(c, "xrd_fin.cpp:34");
         } else if (b == "pipe_in0.cpp") {
-            // GCB3 (DESIGN.md 2.69): MODE (ct 5) 1 with IN0_DRAM (ct 8): phase 1's activation tiles of ct 4 bytes by
+            // GCB3 (DESIGN.md 2.73): MODE (ct 5) 1 with IN0_DRAM (ct 8): phase 1's activation tiles of ct 4 bytes by
             // bank id built for its NoC (amm_read under AMM_RD1); MODE 0 and phase 2 read L1 only
             if (ct_at(k, 5) == 1 && ct_at(k, 8) == 1) {
                 c.read(rd1_if(k, *noc, ct_at(k, 4)), ALL_BANKS, "activation tiles (pipe_in0.cpp phase 1)");
             }
         } else if (b == "pipe_in1.cpp") {
-            // GCB3 (DESIGN.md 2.69): the pipe's credits are atomics to the sender's L1; AMM_PIPE_OUT_IL with OUT_DRAM
+            // GCB3 (DESIGN.md 2.73): the pipe's credits are atomics to the sender's L1; AMM_PIPE_OUT_IL with OUT_DRAM
             // (ct 6): one posted write of ct 8 bytes per output tile through amm_ow_fence.h (its 64 B fence reads)
             if (has_def(k, "AMM_PIPE_OUT_IL") && ct_at(k, 6) == 1) {
                 if (has_def(k, "AMM_OUT_RM")) {  // GCB4 untilize_out: one write per row, W x 32 datums (<= W tiles' bytes / 32)
