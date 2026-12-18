@@ -199,7 +199,7 @@ def prepare_conv_transpose2d_bias(
         output_dtype (ttnn.DataType, optional): the data type of the convolution's output. Defaults to `None`, which uses `input_dtype`.
         conv_config (ttnn.Conv2dConfig): the convolution's config, with `weights_dtype` set to the data type of the prepared weights.
         compute_config (ttnn.DeviceComputeKernelConfig, optional): the convolution's compute kernel configuration. Defaults to `None`.
-        dram_slice_config (ttnn.Conv2dSliceConfig, optional): the convolution's DRAM slice config. Defaults to `None`.
+        dram_slice_config (ttnn.Conv2dSliceConfig, optional): the convolution's DRAM slice config, accepted for symmetry with ``ttnn.prepare_conv_transpose2d_weights``; the prepared bias is the same for every slice config. Defaults to `None`.
 
     Returns:
         ttnn.Tensor: the prepared bias, on the device in TILE layout, in `conv_config.weights_dtype`.
