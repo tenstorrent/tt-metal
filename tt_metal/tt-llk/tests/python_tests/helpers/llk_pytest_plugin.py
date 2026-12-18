@@ -28,6 +28,7 @@ copies. ``TestConfig`` also accepts an absolute path as ``test_name`` for a C++
 driver that lives outside ``tests/sources/``.
 """
 
+import ast
 import atexit
 import collections
 import contextlib
@@ -40,6 +41,7 @@ import re
 import signal
 import sys
 import time
+import zlib
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn, Optional
@@ -510,6 +512,12 @@ def _verify_chip_architecture() -> None:
 
 def pytest_configure(config):
     _ensure_suite_pythonpath(config)
+    config.addinivalue_line(
+        "markers",
+        "llk_sweep: study sweep, left out of default and perf runs; LLK_SWEEP_ALL=1 runs all of it, LLK_SWEEP_STRIDE=n one id in n, "
+        "and a test id named on the command line or in --node-list runs",
+    )
+    config.stash[_SWEEP_STRIDE] = _sweep_stride()
 
     # Configure loguru log level from CLI option or environment variable.
     log_level = config.getoption("--logging-level", default=None)
@@ -790,7 +798,93 @@ def pytest_ignore_collect(collection_path, config):
         and "quasar" in collection_path.parts
     ):
         return True
+    if (
+        _skips_sweep_modules(config)
+        and _is_sweep_module(collection_path)
+        and not _in_node_list(config, collection_path)
+    ):
+        return True
     return None
+
+
+_SWEEP_STRIDE = pytest.StashKey[int]()
+
+
+def _sweep_stride() -> int:
+    """LLK_SWEEP_STRIDE as an integer, 0 when it is unset or blank."""
+    raw = os.environ.get("LLK_SWEEP_STRIDE", "").strip()
+    if not raw:
+        return 0
+    try:
+        stride = int(raw)
+    except ValueError:
+        stride = -1
+    if stride < 0:
+        raise pytest.UsageError(
+            f"LLK_SWEEP_STRIDE={raw!r}: expected a non-negative integer (n runs one id in n; unset, blank or 0 thins nothing by stride)"
+        )
+    return stride
+
+
+# A directory run (the CI jobs) leaves the study modules out; a module named on the command line or in --node-list is still collected,
+# and so is every module when LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n asks for the sweeps.
+def _skips_sweep_modules(config) -> bool:
+    return os.environ.get("LLK_SWEEP_ALL") != "1" and not config.stash[_SWEEP_STRIDE]
+
+
+def _listed_node_ids(config) -> set:
+    path = config.getoption("--node-list")
+    if not path:
+        return set()
+    return {
+        line.strip() for line in Path(path).read_text().splitlines() if line.strip()
+    }
+
+
+def _in_node_list(config, path) -> bool:
+    """Whether a node id of --node-list names this file (an id spells its file relative to the rootdir or to the collected directory)."""
+    where = path.as_posix()
+    return any(
+        where == file or where.endswith("/" + file)
+        for file in {node_id.split("::", 1)[0] for node_id in _listed_node_ids(config)}
+    )
+
+
+def _is_sweep_module(path) -> bool:
+    """Whether the file's top-level pytestmark, as finally bound, carries llk_sweep, directly or through a name bound to it.
+
+    The file is parsed, not imported: the sweep modules' parametrization alone costs GBs per xdist worker. A docstring or a comment
+    that spells the assignment does not count, a list such as `pytestmark = [skip_for_wormhole, pytest.mark.llk_sweep]` does.
+    """
+    if path.suffix != ".py" or not path.is_file():
+        return False
+    try:
+        source = path.read_text()
+        if "llk_sweep" not in source:
+            return False
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+    def carries(value, marked):
+        return any(
+            (isinstance(node, ast.Attribute) and node.attr == "llk_sweep")
+            or (isinstance(node, ast.Name) and node.id in marked)
+            for node in ast.walk(value)
+        )
+
+    # The final binding decides, as it does when pytest imports the module: a plain assignment that does not carry the mark replaces
+    # (clears) what the name held, an augmented one only adds to it.
+    marked = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and node.value:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = {t.id for t in targets if isinstance(t, ast.Name)}
+            if carries(node.value, marked):
+                marked |= names
+            elif not isinstance(node, ast.AugAssign):
+                marked -= names
+    return "pytestmark" in marked
 
 
 def _statically_skipped(definition) -> bool:
@@ -934,6 +1028,53 @@ def _select_node_list(config, items):
         items=[item for item in items if item.nodeid not in wanted]
     )
     items[:] = selected
+
+
+def _thin_sweep(config, items):
+    """Tests marked llk_sweep (study sweeps) run only with LLK_SWEEP_ALL=1, with LLK_SWEEP_STRIDE=n (one id in n, chosen by a hash of
+    the node id), or when named: a test id on the command line or in --node-list, or a plain file argument for a module that sets
+    pytestmark = pytest.mark.llk_sweep. The perf CI runner (--perf-splits) leaves them out, named or not.
+    """
+    if os.environ.get("LLK_SWEEP_ALL") == "1":
+        return
+    perf_run = config.getoption("--perf-splits") is not None
+    stride = config.stash[_SWEEP_STRIDE]
+    listed = _listed_node_ids(config)
+    named = {
+        (Path(arg.split("::", 1)[0]).name, arg.split("::", 1)[1])
+        for arg in config.args
+        if "::" in arg
+    }
+
+    def thinned(item):
+        if item.get_closest_marker("llk_sweep") is None:
+            return False
+        if perf_run:
+            return True
+        selector = item.nodeid.split("::", 1)[-1]
+        if (
+            item.nodeid in listed
+            or (item.path.name, selector) in named
+            or (item.path.name, selector.split("[", 1)[0]) in named
+        ):
+            return False
+        module = item.getparent(pytest.Module)
+        marked_module = module is not None and any(
+            mark.name == "llk_sweep" for mark in module.own_markers
+        )
+        return not (marked_module and item.session.isinitpath(item.path))
+
+    kept, dropped = [], []
+    for item in items:
+        if not thinned(item) or (
+            stride and zlib.crc32(item.nodeid.encode()) % stride == 0
+        ):
+            kept.append(item)
+        else:
+            dropped.append(item)
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = kept
 
 
 def _split_by_cost(config, items):
@@ -1097,6 +1238,7 @@ def pytest_collection_modifyitems(config, items):
     result = yield
     _select_tests_by_op(config, items)
     _select_node_list(config, items)
+    _thin_sweep(config, items)
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
