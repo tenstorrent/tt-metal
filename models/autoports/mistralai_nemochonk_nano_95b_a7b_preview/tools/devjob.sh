@@ -22,13 +22,14 @@ mkdir -p "$LOGDIR"
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 LOG=$LOGDIR/$NAME.$TS.log
 COMMIT=$(git -C /home/ttuser/bringup-nemochonk-claude/tt-metal rev-parse --short HEAD 2>/dev/null)
-exec 7>"$LOCK"; exec 8>"$LOCKA"; exec 9>"$LOCKB"
+exec 6>"$RUNDIR/devjob.gate.lock"; exec 7>"$LOCK"; exec 8>"$LOCKA"; exec 9>"$LOCKB"
+# gate: an "all" job holds the gate while it waits for the exclusive whole-board lock, so card jobs cannot starve it
 echo "[devjob] waiting for device lock ($NAME, lane $LANE)" >&2
 case $LANE in
-  all) flock 7; flock 8; flock 9; DEVS="0 1 2 3";;
-  a) flock -s 7; flock 8; DEVS="0 1";;
-  b) flock -s 7; flock 9; DEVS="2 3";;
-  card) flock -s 7; while :; do
+  all) flock 6; flock 7; flock 8; flock 9; flock -u 6; DEVS="0 1 2 3";;
+  a) flock 6; flock -s 7; flock -u 6; flock 8; DEVS="0 1";;
+  b) flock 6; flock -s 7; flock -u 6; flock 9; DEVS="2 3";;
+  card) flock 6; flock -s 7; flock -u 6; while :; do
           if flock -n 8; then LANE=a; DEVS="0 1"; break; fi
           if flock -n 9; then LANE=b; DEVS="2 3"; break; fi
           sleep 5
