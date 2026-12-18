@@ -94,12 +94,12 @@ class PrefillModel:
         self.res_dt = ttnn.float32 if residual_fp32 else ttnn.bfloat16
         self.mm_ck = _ck(mm_fidelity, fp32=True, l1acc=True)
         self.norm_ck = _ck(ttnn.MathFidelity.HiFi4, fp32=True)
-        # fp32_dest_acc_en=False selects the streaming SDPA kernel (K-range narrowed to the window, larger chunks fit):
-        # sliding 4096-token chunk 0.57 ms vs 2.4-3.4 ms with fp32 dest (tests/probe_prefill_ops.py sdpa3/sdpa4)
-        acc = sdpa_fp32_acc or {"sliding": False, "global": False}
+        # fp32_dest_acc_en=False would select the streaming SDPA kernel (K range narrowed to the window, 4x faster on
+        # sliding layers) but it doubled the logits KL vs fp32 on selfref_2000 (doc/PREFILL.md): keep fp32 dest.
+        acc = sdpa_fp32_acc or {"sliding": True, "global": True}
         self.sdpa_ck = {k: _ck(ttnn.MathFidelity.HiFi2, fp32=v) for k, v in acc.items()}
         grid = mesh.compute_with_storage_grid_size()
-        sc = sdpa_chunks or {"sliding": (256, 256), "global": (128, 128)}
+        sc = sdpa_chunks or {"sliding": (128, 256), "global": (128, 128)}
         self.sdpa_pc = {
             k: ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=grid, q_chunk_size=q, k_chunk_size=kk, exp_approx_mode=False
