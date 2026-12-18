@@ -138,6 +138,22 @@ to the host program P (names prefixed "mqa."); `extra` lists the tensors the pro
   handshake"): the leaders signal the CCL core at kernel start, each CCL RISC announces to its direction, the waiter
   RISC consumes nd - 1 entries before the first send.
 
+### Opt-in paths (NEMO_MQA_EXP, comma list; kernel EXP_*) and checks
+
+A path lands opt-in and becomes the default after its device check (doc/AGENT_RULES.md). Before every commit:
+`python tests/host_mqa_decode.py` (host-only construct of every path: CB / semaphore ids, runtime args, CB bytes vs
+L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
+
+| flag | what | expected (b1/32K) | status |
+|---|---|---|---|
+| (lscale) | core partials O x bf16(l)/l: one consistent l in the combiners' ratio | accuracy | default since 6b39e9c0b2d (`nolscale`: old path) |
+| mask | attention mask tile by 32 stores + doubling NoC copies (was 1024 single L1 stores, 12.6K ticks) | -9..-15 us | accuracy check = default (61ac8c03d41); timing queued |
+| ksplit | qI multicast alone; the new key normalized by its owner core | -4 us | queued |
+| spec | speculative round 2: previous step's round-1 bucket histogrammed in pass 1, one exchange on a hit; leader computes the tie quotas | -14 us on a hit | queued (MQA_RUN2=1: hit path) |
+| outw | stateful one-packet NoC writes (combiner head rows, output rows), leader fm tiles by stores, combiner W rounded once | -3..-4 us | queued |
+| fasth | pass 1 with 4 score loads in flight | -2..-3 us | queued |
+| mcomb | mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles); landing mode: min(G, 8) output increments per user (`MQADecode.out_incs`, caller's `land['out_incs']`) | -5..-6 us | queued |
+
 ### Timings (1x4 mesh, standalone program, trace replay of 10 x 5 steps)
 
 Floor = bytes each chip must read per step / 512 GB/s: indexer keys of its (t+1)/4 positions (136 B each) + K|V rows of
