@@ -1536,6 +1536,7 @@ void kernel_main() {
         }
         tilize_uninit(cb_kvrm, cb_kv);
         NL_cb_wait_front(cb_kv, 16 * n);
+        tr.mark(0x50);
         // S_i = Qa K_i^T (+ mask) x 1/16, as hi = tf32(S_i) (tile 2i: the max reduce reads it exactly) and
         // lo = S_i - hi (tile 2i + 1): the FPU's tf32 operands then lose nothing of S. (pack_tile packs in order:
         // its tile index is ignored unless out_of_order_output.)
@@ -1577,6 +1578,7 @@ void kernel_main() {
         }
         NL_cb_push_back(cb_s, 2 * n);
         NL_cb_wait_front(cb_s, 2 * n);
+        tr.mark(0x51);
         // cm = rowmax(S)
         NL_reconfig_data_format(cb_s, cb_const);
         NL_pack_reconfig_data_format(cb_cm);
@@ -1635,6 +1637,7 @@ void kernel_main() {
         }
         NL_cb_pop_front(cb_cm, 1);
         NL_cb_wait_front(cb_m, 1);
+        tr.mark(0x52);
         // P = exp((hi - m) + lo): hi - m exact on the FPU (both tf32), lo added on the SFPU. (S - m from a plain fp32 S
         // truncated S to tf32 first: a per-key error of |S| 2^-10 in the exponent, visible as a 1e-3 gain scatter when
         // few keys carry the weight.)
@@ -1660,6 +1663,7 @@ void kernel_main() {
         NL_cb_push_back(cb_p, n);
         NL_cb_pop_front(cb_s, 2 * n);
         NL_cb_wait_front(cb_p, n);
+        tr.mark(0x53);
         // l = l * corr + P x ONES: the same P operand (srcB) as in P V, so numerator and denominator see identical
         // probabilities; l comes out replicated over the 32 columns
         NL_reconfig_data_format(cb_const, cb_p);
@@ -1684,6 +1688,7 @@ void kernel_main() {
         if (!first) {
             NL_cb_pop_front(cb_l, 1);
         }
+        tr.mark(0x54);
         // O = O * corr + P V
         NL_reconfig_data_format(cb_kv, cb_p);
         NL_pack_reconfig_data_format(cb_o);
@@ -1717,6 +1722,7 @@ void kernel_main() {
         NL_cb_pop_front(cb_kv, 16 * n);
         NL_cb_wait_front(cb_o, 8);
         NL_cb_wait_front(cb_l, 1);
+        tr.mark(0x55);
     }
     tr.mark(4);
     if (nchunk) {
