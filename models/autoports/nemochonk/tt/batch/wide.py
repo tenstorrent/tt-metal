@@ -8,7 +8,6 @@ import torch
 import ttnn
 
 from ..dense import BF16, KERNELS, args, coords, flat, ring
-from ..terminal.head import compute
 
 HERE = Path(__file__).resolve().parent
 PAGE = 2048
@@ -167,7 +166,7 @@ class Boundary:
             core_ranges=active,
             compile_time_args=[],
             runtime_args=cm,
-            config=compute(),
+            config=wide.compute(res, moe=moe),
             defines=([("MOE", "1")] if moe else []) + wide.formats(res, out),
         )
         return cbs, [reader, mix]

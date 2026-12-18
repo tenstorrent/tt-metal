@@ -58,6 +58,29 @@ class Wide:
     precise = False
     accum_update = False
 
+    direct_unpack = False
+
+    @classmethod
+    def compute(cls, res, *, moe=False, precise=None, correction=False):
+        if not cls.direct_unpack:
+            return ttnn.ComputeConfigDescriptor(
+                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+            )
+        from .gdp.prefill_op import compute_config
+
+        # Copy-only inputs may unpack directly to DST. Leave CB9 on the
+        # broadcast source path and the latent FPU reduction on default CB8.
+        exact = [3] if res.dtype == ttnn.float32 else []
+        if precise is None:
+            precise = cls.precise
+        if precise:
+            exact.extend([7, 11])
+            if not moe:
+                exact.append(8)
+            if correction:
+                exact.append(13)
+        return compute_config(exact)
+
     def formats(self, res, out):
         flags = {
             "NEMO_FP32_IN": res.dtype == ttnn.float32,
@@ -132,9 +155,7 @@ class Wide:
             compile_time_args=[],
             runtime_args=args(b.core, self.scalars),
             defines=self.formats(res, out) + ([("MOE", "1")] if moe else []),
-            config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
-            ),
+            config=self.compute(res, moe=bool(moe)),
         )
         return cbs, [reader, compute]
 

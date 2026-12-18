@@ -195,7 +195,7 @@ class Router:
             compile_time_args=[1],
             defines=wide + ([("EXACT_MIX", "1")] if precise else []),
             runtime_args=args(self.core, self.scalars),
-            config=compute(),
+            config=Wide.compute(old, precise=precise, correction=correction),
         )
         return cbs, [rd, mix]
 

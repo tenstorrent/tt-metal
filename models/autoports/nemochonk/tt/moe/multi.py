@@ -201,7 +201,7 @@ class Routes:
             compile_time_args=[rows],
             defines=wide + ([("EXACT_MIX", "1")] if layer.precise else []),
             runtime_args=cm,
-            config=compute(),
+            config=layer.wide.compute(old, precise=layer.precise, correction=layer.correction),
         )
         return cbs, [read, mix]
 
