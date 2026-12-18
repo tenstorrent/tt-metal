@@ -33,6 +33,17 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   (SWE) resend a growing conversation every turn; without it every turn re-prefills the whole context (32K at
   ~4K tok/s = 8 s TTFT per turn). A prefill row with start > 0 that is neither a continuation of the slot's own
   chunked prefill nor a snapshotted hit raises (no silent wrong state). Off switch: NEMOCHONK_PREFIX_CACHING=0.
+- **Sampling on device under the card setup** (both mistral parsers on, so every chat request carries a grammar):
+  the plugin's device-grammar contract, extended to the final prefill chunk (plugin capability
+  `supports_device_grammar_prefill`), and min_p on device (`supports_device_min_p`; the fp32 cut
+  logit - max >= T ln(min_p) on the 32 gathered candidates, vLLM's rule). Why: before it, 100% of served steps were
+  host-sampled with a full-logits readback. Evidence: device vs vLLM's own host sampling functions, 531 cases, total
+  variation 8e-8; real model (job sampling_real, interim decode): temp0 / top_k / card+k32 all device-sampled, greedy
+  repeats identical. On 295 real rows at T=1, at most 26 tokens passed min_p 0.005 (median 3): the top-32 bound
+  lost no min_p mass. Not chosen: DEVICE_TOP_K=32 as a server default (it would truncate every top_k-unset request
+  without min_p: mean 4.4e-4, max 7.1e-2 of mass beyond rank 32); instead top_k-unset rows with min_p go to the
+  device with an on-device count of rows where the bound could bite (in progress); top_k-unset rows without min_p
+  stay on the host. Known difference: on top-k ties vLLM keeps all tied tokens, ttnn.sampling exactly k.
 - **Inactive decode rows** write their GDP update into a dummy state slot (max_slots), chosen per step on device
   from pos < 0, so paused sequences keep their state (framework agent's option (a): one extra slot, one tiny op).
 
