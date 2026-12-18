@@ -113,8 +113,9 @@ ones this package applies (the ops' arguments):
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
                       before R2D3 (default on: also planned read in natural column order, the il read with no output
                       permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
-  TINY2D=all          C++ (NAT7): the 1D / 2D programs on tiny tiles priced beside BANDS / GATHER (default: only where
-                      those have no plan)
+  TINY2D=all          C++ (NAT7): the 1D / 2D programs on tiny tiles priced beside GATHER too (default: beside BANDS
+                      always, NAT10; beside GATHER only where it has no plan)
+  TINY2D=bands        C++ (NAT10): the 1D / 2D programs on tiny tiles only where BANDS has no plan (before NAT10)
   TINY12D=1           C++ (NAT7): bf16 16x32 inputs at any row count passed to the planner as they are (no retile in
                       matmul_io), for device checks of the 1D / 2D tiny-tile programs (fp32 16x32: always, NAT9 R3)
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
