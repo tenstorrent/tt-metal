@@ -311,25 +311,26 @@ BandsProgram build_bands_program(
     };
     uint32_t gather_cap = S_MAX;
     if (gather && !gather->s_force && guard::enabled()) {
-        const auto geo = cost::geometry(w);
-        std::vector<guard::Mcast> mcs;
-        for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
-            const auto& br = lay.rects[bi];
-            for (const auto& s : gather_senders(sorted_members(br), br.rects, S_MAX)) {
-                for (const auto& r : br.rects) {
-                    const bool in = std::find(r.cores.begin(), r.cores.end(), s) != r.cores.end();
-                    if (r.cores.size() - (in ? 1 : 0) == 0) {
-                        continue;
+        for (const auto& geo : *cost::guard_geometries(w)) {  // HRV2: the column model and every die (DESIGN.md 2.53)
+            std::vector<guard::Mcast> mcs;
+            for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
+                const auto& br = lay.rects[bi];
+                for (const auto& s : gather_senders(sorted_members(br), br.rects, S_MAX)) {
+                    for (const auto& r : br.rects) {
+                        const bool in = std::find(r.cores.begin(), r.cores.end(), s) != r.cores.end();
+                        if (r.cores.size() - (in ? 1 : 0) == 0) {
+                            continue;
+                        }
+                        guard::Mcast m;
+                        m.noc = noc1_a ? 1 : 0, m.src = guard::phys_of(geo, s), m.chain = "g/" + std::to_string(bi);
+                        m.rect = guard::rect_phys(geo, {int(r.noc0[0]), int(r.noc0[1]), int(r.noc0[2]), int(r.noc0[3])});
+                        mcs.push_back(std::move(m));
                     }
-                    guard::Mcast m;
-                    m.noc = noc1_a ? 1 : 0, m.src = guard::phys_of(geo, s), m.chain = "g/" + std::to_string(bi);
-                    m.rect = guard::rect_phys(geo, {int(r.noc0[0]), int(r.noc0[1]), int(r.noc0[2]), int(r.noc0[3])});
-                    mcs.push_back(std::move(m));
                 }
             }
-        }
-        if (!guard::mcast_violations(mcs, guard::receivers(geo)).empty()) {
-            gather_cap = 1;
+            if (!guard::mcast_violations(mcs, guard::receivers(geo)).empty()) {
+                gather_cap = 1;
+            }
         }
     }
     for (uint32_t bi = 0; bi < lay.rects.size(); ++bi) {
@@ -507,7 +508,10 @@ BandsProgram build_bands_program(
         a_ct.insert(a_ct.end(), itab.begin(), itab.end());
         a_ct.insert(a_ct.end(), otab.begin(), otab.end());
     } else {
-        a_ct = {cb_in0, cb_out, w.Kt, out_Nt, Da, SEM_AV0, SEM_AC, act_skip, no_out, in_dram, w.kt8, w.kr};
+        // NAT5 in0_column_offset: Kt_in (compile arg 2) is the wider activation's width, AMM_IN_KOFF the window's start
+        TT_FATAL(!epi.ktf || (w.kt8 == 0 && th == 32 && !io.in_sharded),
+                 "automatmul BANDS: in0_column_offset needs natural K order, 32-row tiles, an interleaved input");
+        a_ct = {cb_in0, cb_out, epi.ktf ? epi.ktf : w.Kt, out_Nt, Da, SEM_AV0, SEM_AC, act_skip, no_out, in_dram, w.kt8, w.kr};
         a_ct.insert(a_ct.end(), io.a_accessor_ct.begin(), io.a_accessor_ct.end());
         a_ct.insert(a_ct.end(), io.out_accessor_ct.begin(), io.out_accessor_ct.end());
         a_ct.insert(a_ct.end(), {cb_part, cb_recv, SEM_AV0 + S_MAX});
@@ -531,6 +535,9 @@ BandsProgram build_bands_program(
     }
     if (epi.bias) {
         ak.defines.emplace_back("AMM_BIAS", std::to_string(cb_bias));
+    }
+    if (epi.ktf && !gather) {
+        ak.defines.emplace_back("AMM_IN_KOFF", std::to_string(epi.koff));  // NAT5
     }
     if (otb != otb_raw) {
         ak.defines.emplace_back("AMM_OUT_DSTRIDE", std::to_string(otb));

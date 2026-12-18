@@ -31,6 +31,8 @@ struct MatmulStats {
     // USE (DESIGN §2.40): host time spent planning new call signatures (sum and largest, ns), and plan-cache entries
     // dropped by the per-weight LRU bound (PLAN_CACHE_MAX)
     uint64_t plan_ns = 0, plan_max_ns = 0, evicted = 0;
+    // USE2 (DESIGN §2.51): call signatures served by a plan read with import_plans (not planned)
+    uint64_t imported = 0;
 };
 // USE (DESIGN §2.40): call signatures kept per weight layout (least recently used dropped past it; a dropped one is
 // planned again on its next call: host time only, the same plan)
@@ -60,7 +62,8 @@ Tensor matmul(
     const std::string& kernel_dir,
     bool arg_tables = true,
     const std::optional<Tensor>& bias = std::nullopt,
-    bool transpose_a = false);  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
+    std::optional<uint32_t> in0_column_offset = std::nullopt);  // NAT5: a's K columns from this one (read in place)
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);
@@ -78,8 +81,8 @@ void share_last(const ttnn::experimental::prim::automatmul::WeightLayout& from,
 //      tiles); block-float in tiny tiles or with a bias: bf16, then typecast.
 //   memory_config / output: as matmul(); DRAM-sharded or L1 shard specs the writers do not address are converted from
 //      an interleaved result; a preallocated output of another dtype / placement / layout is filled by a copy.
-//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), else added after the
-//      call by ttnn::add with the activation after it (ROWS, SwiGLU, a full [M, N] bias).
+//   bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D, ROWS; NAT / NAT5), else added
+//      after the call by ttnn::add with the activation after it (SwiGLU, a full [M, N] bias).
 //   transpose_a: NAT-4: read in place (1D / 2D) for an interleaved [K, M] input in 32x32 tiles of one batch with an
 //      interleaved output; otherwise a's last two dims are transposed first (ttnn::transpose).
 //   sub_device_id: NAT-4: planned and run on that sub-device's worker rectangle (1D / 2D plans; a view of the weight
@@ -97,7 +100,8 @@ Tensor matmul_io(
     const std::optional<std::string>& force,
     const std::string& kernel_dir,
     bool arg_tables = true,
-    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt);
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,
+    std::optional<uint32_t> in0_column_offset = std::nullopt);  // NAT5: read in place
 
 // records the conversions matmul_io ran on the weight's last call (last_info().io)
 void set_last_io(
@@ -117,7 +121,41 @@ Tensor mlp(
     const std::string& kernel_dir,
     bool arg_tables = true);
 
+// NWT R1 (DESIGN.md §2.43 R1): ttnn.sparse_matmul's semantics, native. b: [..., E, K, N] (layout: its batched wrap,
+// batch E). Modes as ttnn: b-sparse (a [..., M, K] batches x E experts, sparsity [..., E] per a batch), a-sparse
+// (a [..., E, M, K], sparsity over its batches), both (a [1, E, M, K], sparsity [E]), indexed (indices: one UINT16
+// stick of k expert ids; a one batch, or k batches with is_input_a_sparse). Output: the expanded shape as ttnn (the
+// inactive slots zero, written by the program itself), the indexed shape, or a caller's compact [1, nnz, M, N] (with
+// nnz). nnz: the active count when known (priced exactly; None: priced at every item). Throws std::invalid_argument
+// for what it does not take.
+Tensor sparse_matmul(
+    const Tensor& a,
+    const Tensor& b,
+    const std::shared_ptr<const ttnn::experimental::prim::automatmul::WeightLayout>& layout,
+    const std::optional<Tensor>& sparsity,
+    const std::optional<Tensor>& indices,
+    std::optional<uint32_t> nnz,
+    bool is_input_a_sparse,
+    bool is_input_b_sparse,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::string& kernel_dir,
+    bool arg_tables = true,
+    std::optional<tt::tt_metal::SubDeviceId> sub_device_id = std::nullopt,  // SPM: the sub-device's rectangle
+    const std::optional<Tensor>& bias = std::nullopt);                      // SPM: the indexed mode's per-group bias
+
 MatmulStats matmul_stats();
+
+// USE2 (DESIGN §2.51): every call signature planned in this generation (and every plan imported and not used yet) as
+// JSON text: {"format": "automatmul-plans", "version", "identity" (tree, firmware, grid, Galaxy settings, clock-contour
+// fingerprint, debug hooks, AMM_* switches: of this process with `device`), "plans": [{"layout" (the weight layout's
+// fingerprint), "key" (the call key), "cb_room", "l1s", "call", "l1s_choice"}]}.
+std::string export_plans(tt::tt_metal::distributed::MeshDevice* device);
+// reads a file export_plans wrote; std::invalid_argument when its format version or any identity field differs from
+// this process's on `device` (nothing is read then). The plans serve their signatures' first calls in this generation
+// (a debug hook, a new die or a pinned clock afterwards: planned again). -> the number of plans read.
+size_t import_plans(tt::tt_metal::distributed::MeshDevice* device, const std::string& text);
 void clear_plans();  // drops every cached call plan (new contour, debug switch): a new generation
 
 // What the last call on a weight ran (the Python op's w.last_info): the mode and its configuration.
@@ -130,6 +168,9 @@ struct CallInfo {
     std::optional<std::string> fence;  // KRN7: 1D DRAM output's fence, "early" | "flush" (the planner's pick)
     std::optional<std::pair<uint32_t, uint32_t>> sub;
     std::vector<std::string> io;  // the conversions matmul_io ran around the call (empty: all native)
+    // USE2 (DESIGN §2.51): the plan's price terms as its model reports them (cost::PlanC::terms; empty for GATHER, the
+    // fused MLP and a conversion route's outer call)
+    std::vector<std::pair<std::string, double>> terms;
 };
 std::optional<CallInfo> last_info(const ttnn::experimental::prim::automatmul::WeightLayout& w);
 

@@ -21,11 +21,24 @@
 // 6 number of strips NS, 7 cb holding the count words (NB x 16 B), 8 RA. Runtime args: 0 sender (1) or receiver (0),
 // 1 side, 2..5 my rectangle (x0, y0, x1, y1, NoC order), 6 its other cores, then 7 + 5 j per strip j: bank, address of
 // its first stored row, width w, first column c0, bytes between rows.
+// AMM_BIAS (host define, = cb_bias; NAT5 2026-12-17): a fused row bias. After the NB blocks the sender reads the bias's
+// NT tiles (pages through AMM_OCOL: the in-place weight's output permutation) into cb_bias (the same L1 address on every
+// core) and multicasts them with the count word NB + 1 (cb_cnt holds NB + 1 words), as one more block; every core
+// pushes cb_bias once its side's count reaches NB + 1 (the compute adds it after all of K). The bias's reads are issued
+// only after the last block's linked run has left (noc_async_writes_flushed: no reads inside an open linked run, K2).
+// Compile args 9..: the bias's TensorAccessor args; runtime arg 7 + 5 NS: the bias address (the sender's).
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #ifdef AMM_RD1
 #include "amm_rd1.h"  // FAB: amm_read, NoC1 DRAM reads <= 1 KiB per command under AMM_RD1
+#endif
+#ifdef AMM_BIAS
+#ifdef AMM_OUT_PERM_WB
+#define AMM_OCOL(c) ((((c) % AMM_OUT_PERM_WB) << 3) + (c) / AMM_OUT_PERM_WB)
+#else
+#define AMM_OCOL(c) (c)
+#endif
 #endif
 
 void kernel_main() {
@@ -105,6 +118,31 @@ void kernel_main() {
         if constexpr (RA > 0) {
             noc_async_read_set_trid(0);
         }
+#ifdef AMM_BIAS
+        {  // NAT5: the bias as one more block (count NB + 1)
+            constexpr uint32_t cb_bias = AMM_BIAS;
+            constexpr auto bias_args = TensorAccessorArgs<9>();
+            const auto s_bias = TensorAccessor(bias_args, get_arg_val<uint32_t>(7 + 5 * NS));
+            const uint32_t btb = get_tile_size(cb_bias);
+            const uint32_t l1b = get_write_ptr(cb_bias);
+            noc_async_writes_flushed();  // the last block's linked run has left: no linked run is open
+            for (uint32_t c = 0; c < NT; ++c) {
+#ifdef AMM_RD1
+                amm_read_page(AMM_OCOL(c), s_bias, l1b + c * btb);  // FAB
+#else
+                noc_async_read_page(AMM_OCOL(c), s_bias, l1b + c * btb);
+#endif
+            }
+            noc_async_read_barrier();
+            const uint32_t cnt = cnt0 + NB * 16;
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt) = NB + 1;
+            if (n) {
+                noc_async_write_multicast(l1b, get_noc_multicast_addr(x0, y0, x1, y1, l1b), NT * btb, n, true);
+                noc_async_write_multicast(cnt, mc_sem, 4, n, false);
+            }
+            cb_push_back(cb_bias, NT);
+        }
+#endif
     } else {
         DeviceZoneScopedN("W_RECV");
         volatile tt_l1_ptr uint32_t* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr);
@@ -112,6 +150,10 @@ void kernel_main() {
             noc_semaphore_wait_min(cnt, b + 1);
             cb_push_back(cb_in1, blk_tiles);
         }
+#ifdef AMM_BIAS
+        noc_semaphore_wait_min(cnt, NB + 1);  // NAT5: the bias block
+        cb_push_back(AMM_BIAS, NT);
+#endif
     }
     noc_async_write_barrier();
 }

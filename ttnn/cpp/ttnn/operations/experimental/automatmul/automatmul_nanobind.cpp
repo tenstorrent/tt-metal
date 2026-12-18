@@ -4,6 +4,7 @@
 
 #include "automatmul_nanobind.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,6 +33,7 @@
 #include "native_matmul.hpp"
 #include "ccl_ops.hpp"
 #include "die_contour.hpp"
+#include "calibrate.hpp"
 #include "device/model/planner.hpp"
 #include "weight_prep.hpp"
 #include "device/model/call_path.hpp"
@@ -39,6 +41,9 @@
 #include "device/arg_tables.hpp"
 #include <nanobind/stl/map.h>
 #include "device/automatmul_program_factory.hpp"
+#include "device/gcb/gcb_device_operation.hpp"
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <nanobind/stl/pair.h>
 
@@ -319,7 +324,8 @@ void bind_automatmul(nb::module_& mod) {
         .def_ro("gx", &prim::WeightLayout::gx)
         .def_ro("gy", &prim::WeightLayout::gy)
         .def_ro("readers", &prim::WeightLayout::readers)
-        .def_ro("phys_x", &prim::WeightLayout::phys_x)  // HRV: the probed die's physical column per logical x
+        .def_ro("phys_x", &prim::WeightLayout::phys_x)  // HRV2: the column model's NoC0 column per logical x
+        .def_ro("die_phys_x", &prim::WeightLayout::die_phys_x)  // HRV2: the probed die's columns (diagnostic)
         .def_prop_ro(
             "co",
             [](const prim::WeightLayout& w) {
@@ -649,6 +655,8 @@ void bind_automatmul(nb::module_& mod) {
     mod.def(
         "automatmul_input_tile_height",
         [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M) {
+            // CAL (DESIGN §2.57): the weight's device's clock model
+            const prim::clk::ModelScope clk_scope(layout->clock ? layout->clock->get() : nullptr);
             prim::cost::Planner pl(*layout, prim::cost::CostEpi{}, std::nullopt);
             return pl.plan(M, std::nullopt, prim::cost::Force{}, false, false).first.tile_h;
         },
@@ -657,6 +665,11 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_new_device",
         [](tt::tt_metal::distributed::MeshDevice* device) { return amm::new_device(device); }, nb::arg("device"),
         R"doc(Per-device setup (the dies' clock contour, the table store): -> (contour key, measured contour in use).)doc");
+    mod.def(
+        "automatmul_contour_cache_path",
+        [](const std::vector<uint64_t>& chip_ids) { return prim::clk::cache_path(prim::clk::key_of(chip_ids)); },
+        nb::arg("chip_ids"),
+        R"doc(CALFIX: the contour cache file of a mesh with these chip ids (a long key is hashed into the name).)doc");
     mod.def(
         "automatmul_set_clock",
         [](tt::tt_metal::distributed::MeshDevice* device, std::optional<double> mhz) { amm::set_clock(device, mhz); },
@@ -667,23 +680,68 @@ void bind_automatmul(nb::module_& mod) {
         "automatmul_clock",
         [](tt::tt_metal::distributed::MeshDevice* device) -> std::map<std::string, nb::object> {
             std::map<std::string, nb::object> out;
-            const auto p = amm::clock_pin(device);
-            out["pin_mhz"] = p ? nb::cast(p->first) : nb::none();
-            out["source"] = nb::cast(p ? p->second : std::string("contour"));
-            const auto g = prim::clk::pin();
-            out["model_pin_mhz"] = g ? nb::cast(g->f * 1e3) : nb::none();
-            out["model_all_pinned"] = nb::cast(g ? g->all : false);
+            const auto c = amm::clock_info(device);
+            out["pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
+            out["source"] = nb::cast(c.source);
+            // CAL (DESIGN §2.57): the device's own model (no process model any more): its pin covers every die
+            out["model_pin_mhz"] = c.pin_mhz ? nb::cast(*c.pin_mhz) : nb::none();
+            out["model_all_pinned"] = nb::cast(c.pin_mhz.has_value());
+            out["contour"] = nb::cast(c.contour);
+            out["measured"] = nb::cast(c.measured);
+            out["tdp_w"] = c.tdp_w ? nb::cast(*c.tdp_w) : nb::none();
+            nb::list tdps;
+            for (const auto& v : c.tdps_w) {
+                tdps.append(v ? nb::cast(*v) : nb::none());
+            }
+            out["tdps_w"] = tdps;
+            out["key"] = c.key ? nb::cast(*c.key) : nb::none();
+            out["contour_id"] = nb::cast(c.contour_id);
             return out;
         },
         nb::arg("device"),
-        R"doc(CLK: the device's pin (pin_mhz, source) and the process model's (model_pin_mhz: the lowest pin;
-        model_all_pinned: every seen device pinned, else the pin caps the contour).)doc");
+        R"doc(CLK / CAL: the device's clock model: pin_mhz and source ("amm.set_clock" | "AMM_AICLK_MHZ" | "contour"),
+        contour (where it came from), measured, tdp_w (the lowest chip TDP cap over the dies) and tdps_w (every die's),
+        key (the cache key), contour_id; model_pin_mhz / model_all_pinned as pin_mhz (the model is per device).)doc");
+    mod.def(
+        "automatmul_calibrate",
+        [](tt::tt_metal::distributed::MeshDevice* device, const std::string& kernel_dir,
+           const std::vector<std::pair<std::string, std::string>>& precisions, const std::vector<int>& cores, bool write,
+           bool merge, bool install, double warm_s, bool verbose) {
+            amm::CalibrateOptions o;
+            o.precisions = precisions;
+            o.cores = cores;
+            o.write = write;
+            o.merge = merge;
+            o.install = install;
+            o.warm_s = warm_s;
+            o.verbose = verbose;
+            o.kernel_dir = kernel_dir;
+            return amm::calibrate(device, o);
+        },
+        nb::arg("device"), nb::arg("kernel_dir"), nb::arg("precisions") = std::vector<std::pair<std::string, std::string>>{},
+        nb::arg("cores") = std::vector<int>{}, nb::arg("write") = true, nb::arg("merge") = true, nb::arg("install") = true,
+        nb::arg("warm_s") = 2.0, nb::arg("verbose") = false, nb::call_guard<nb::gil_scoped_release>(),
+        R"doc(CAL: measure the device's TDP contour (amm.calibrate); -> the cache record as JSON text.)doc");
+    mod.def(
+        "automatmul_reload_contour",
+        [](tt::tt_metal::distributed::MeshDevice* device) { amm::reload_contour(device); }, nb::arg("device"),
+        R"doc(CAL: re-read the device's contour from its sources (AMM_DIE_CONTOUR, the cache, the TDP record).)doc");
+    mod.def(
+        "automatmul_check_dies", [](tt::tt_metal::distributed::MeshDevice* device) { amm::check_dies(device); },
+        nb::arg("device"),
+        R"doc(CAL: ValueError unless every die has die 0's grid, translated worker map and DRAM bank table.)doc");
     mod.def(
         "automatmul_ccl_prices",
         [](amm::CollectiveWeight& w, uint32_t S, const std::optional<std::string>& activation) {
             return amm::ccl_prices(w, S, activation);
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    mod.def(
+        "automatmul_ccl_tt_rs",
+        [](const Tensor& p, amm::CollectiveWeight& w, const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+           const std::optional<Tensor>& output_tensor) { return amm::ccl_tt_rs(p, w, memory_config, output_tensor); },
+        nb::arg("p"), nb::arg("w"), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        R"doc(GCL2: tt-metal's reduce-scatter of a matmul output over the weight's groups (the split path's second half).)doc");
     mod.def("automatmul_ccl_path", &amm::ccl_path, nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
     mod.def(
         "automatmul_ccl_topology",
@@ -698,8 +756,22 @@ void bind_automatmul(nb::module_& mod) {
             return std::map<std::string, uint64_t>{{"calls", s.calls},          {"planned", s.planned},
                                                    {"replanned", s.replanned},  {"plan_ns", s.plan_ns},
                                                    {"plan_max_ns", s.plan_max_ns}, {"evicted", s.evicted},
+                                                   {"imported", s.imported},
                                                    {"plan_cache_max", uint64_t(amm::plan_cache_max())}};
         });
+    mod.def(
+        "automatmul_export_plans",
+        [](tt::tt_metal::distributed::MeshDevice* device) { return amm::export_plans(device); }, nb::arg("device"),
+        R"doc(USE2: every call signature planned in this generation as JSON text, with the planning identity of this
+        process on `device` (amm.export_plans writes it to a file).)doc");
+    mod.def(
+        "automatmul_import_plans",
+        [](tt::tt_metal::distributed::MeshDevice* device, const std::string& text) {
+            return amm::import_plans(device, text);
+        },
+        nb::arg("device"), nb::arg("text"),
+        R"doc(USE2: read plans export_plans wrote (ValueError when the format version or the planning identity differs);
+        their call signatures then skip planning on their first calls. -> the number of plans read.)doc");
     mod.def("automatmul_clear_plans", &amm::clear_plans);
     mod.def(
         "automatmul_plan_cache_limit",
@@ -756,6 +828,10 @@ void bind_automatmul(nb::module_& mod) {
                 {"refused_full", s.refused_full()},
                 {"writes", s.writes()},
                 {"write_ns", s.write_ns()},
+                // USE2: the store's L1 on the whole device: bytes per core x worker cores x dies
+                {"l1_bytes_total", uint64_t(s.bytes_per_core()) * device->compute_with_storage_grid_size().x *
+                                       device->compute_with_storage_grid_size().y *
+                                       std::max<uint64_t>(1, device->num_devices())},
                 {"release_epoch", prim::argtab::release_epoch()}};
         },
         nb::arg("device"),
@@ -866,8 +942,9 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("fidelity") = "LoFi", nb::arg("pairs") = false, nb::arg("n_half") = 0);
     ttnn::bind_function<"automatmul_wrap_weight", "ttnn.experimental.">(
         mod,
-        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; README "Inputs and outputs").)doc",
-        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false);
+        R"doc(The layout of a ttnn weight read in place (DRAM interleaved or WIDTH_SHARDED, [N, K] with transposed=True, transposed 32x32 tiles, L1 interleaved / WIDTH / BLOCK_SHARDED, fp32, batched DRAM or L1-interleaved; sparse=True: sparse_matmul's experts [1, E, K, N], also L1-sharded in any layout; README "Inputs and outputs").)doc",
+        &ops::automatmul_wrap_weight, nb::arg("weight"), nb::arg("fidelity") = "HiFi2", nb::arg("transposed") = false,
+        nb::arg("sparse") = false);
     mod.def(
         "automatmul_layout_dst",
         [](const std::shared_ptr<const prim::WeightLayout>& layout, bool dst_fp32) {
@@ -904,17 +981,30 @@ void bind_automatmul(nb::module_& mod) {
         "KEY:op:p0:p1:p2"; dtype: None / bfloat16 / float32 / bfloat8_b / bfloat4_b; plan: None, "2D", "BANDS", "1D", "ROWS",
         "P<P>c<cs>k<ks>", a band count, or "gather[:P=..,cs=..,ks=..,S=..]". Inputs and outputs the kernels do not read or
         write as given are converted (one ttnn op each) or refused: SUPPORT_MATRIX.md. dtype None = the input's dtype;
-        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D; NAT), added by one ttnn
-        op after the call otherwise (ROWS, SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
+        bias: act(a @ W + bias) as ttnn.linear, fused into the kernels (BANDS, GATHER, 2D, 1D, ROWS; NAT / NAT5), added by
+        one ttnn op after the call otherwise (SwiGLU, a full [M, N] bias); transpose_a: read in place (1D / 2D) for an
         interleaved 32x32-tile input of one batch with an interleaved output, else transposed first; sub_device_id: the
-        plan and programs on that sub-device's worker rectangle (NAT-4). A call signature first seen inside a trace
+        plan and programs on that sub-device's worker rectangle (NAT-4); in0_column_offset: a's K columns start at this
+        tile-aligned column of a wider interleaved TILE a (ttnn.linear's argument), read in place (NAT5). A call signature first seen inside a trace
         capture raises ValueError (warm it up first: tt-metal cannot load a new program while capturing; USE). The
         plan is cached per weight on whole input tiles (M 33 and M 64 share one), at most PLAN_CACHE_MAX signatures
         per weight (least recently used dropped).)doc",
         &ops::automatmul_matmul, nb::arg("a"), nb::arg("w"), nb::arg("layout"), nb::arg("activation") = nb::none(),
         nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
         nb::arg("plan") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("arg_tables") = true,
-        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none());
+        nb::arg("bias") = nb::none(), nb::arg("transpose_a") = false, nb::arg("sub_device_id") = nb::none(),
+        nb::arg("in0_column_offset") = nb::none());
+    ttnn::bind_function<"automatmul_sparse_matmul", "ttnn.experimental.">(
+        mod,
+        R"doc(NWT R1 / SPM: ttnn.sparse_matmul's semantics, native (b-sparse, a-sparse, both, indexed; the expanded
+        output's inactive slots written as zeros by the program; a compact [1, nnz, M, N] output_tensor with nnz). b is
+        read in place through its batched layout (automatmul_wrap_weight of a [1, E, K, N] weight). sub_device_id:
+        planned and run on that sub-device's worker rectangle; bias: the indexed mode's per-group bias [E, 32, N].)doc",
+        &ops::automatmul_sparse_matmul, nb::arg("a"), nb::arg("b"), nb::arg("layout"),
+        nb::arg("sparsity") = nb::none(), nb::arg("indices") = nb::none(), nb::arg("nnz") = nb::none(),
+        nb::arg("is_input_a_sparse") = false, nb::arg("is_input_b_sparse") = true, nb::arg("dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("kernel_dir") = "",
+        nb::arg("arg_tables") = true, nb::arg("sub_device_id") = nb::none(), nb::arg("bias") = nb::none());
     ttnn::bind_function<"automatmul_mlp_call", "ttnn.experimental.">(
         mod, R"doc(The decode MLP: the fused program with plan="fused", else the split pair (SwiGLU into L1, then down).)doc",
         &ops::automatmul_mlp_call, nb::arg("a"), nb::arg("w_gu"), nb::arg("layout_gu"), nb::arg("w_dn"),
@@ -935,12 +1025,21 @@ void bind_automatmul(nb::module_& mod) {
     ttnn::bind_function<"automatmul_all_gather_matmul", "ttnn.experimental.">(
         mod, R"doc(y_r = act(gather(x) @ W_r) on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4; ring or line); x bf16 TILE [1, 1, S, K / n], S % 32 == 0; path: None (priced), "fused" or "split".)doc",
         &ops::automatmul_all_gather_matmul, nb::arg("x"), nb::arg("w"), nb::arg("activation") = nb::none(),
-        nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "");
+        nb::arg("path") = nb::none(), nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
+        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
+    ttnn::bind_function<"automatmul_wrap_ag_weight", "ttnn.experimental.">(
+        mod, R"doc(GCL2: all_gather_matmul's weight read in place: a ttnn mesh tensor [K, N'] per die (natural K order).)doc",
+        &ops::automatmul_wrap_ag_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("kbw") = 0,
+        nb::arg("cluster_axis") = nb::none(), nb::arg("swiglu") = false);
+    ttnn::bind_function<"automatmul_wrap_rs_weight", "ttnn.experimental.">(
+        mod, R"doc(GCL2: matmul_reduce_scatter's weight read in place: a ttnn mesh tensor [K_r, N] per die.)doc",
+        &ops::automatmul_wrap_rs_weight, nb::arg("w"), nb::arg("fidelity") = "HiFi2", nb::arg("cluster_axis") = nb::none());
     ttnn::bind_function<"automatmul_matmul_reduce_scatter", "ttnn.experimental.">(
         mod,
         R"doc(out_r = columns r of sum_q x_q @ W_q on every group of the weight's mesh axis (QB2 (1, 4), or either axis of a Galaxy 8 x 4); x bf16 TILE [1, 1, S, K_r], S % 32 == 0; path: None (priced), "decoupled", "fused" or "split".)doc",
         &ops::automatmul_matmul_reduce_scatter, nb::arg("x"), nb::arg("w"), nb::arg("path") = nb::none(),
-        nb::arg("kernel_dir") = "");
+        nb::arg("kernel_dir") = "", nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("bias") = nb::none(),
+        nb::arg("output_tensor") = nb::none(), nb::arg("gather_buffer") = nb::none(), nb::arg("w_tensor") = nb::none());
 
     // ---- introspection and experiment hooks (the package's weight objects, _debug, _ccl)
     mod.def(
@@ -992,6 +1091,11 @@ void bind_automatmul(nb::module_& mod) {
                 d["sub"] = nb::make_tuple(ci->sub->first, ci->sub->second);
             }
             d["io"] = ci->io;
+            nb::dict terms;  // USE2: the price's terms (DESIGN §2.51; README "Logging, stats and last_info")
+            for (const auto& [n, v] : ci->terms) {
+                terms[n.c_str()] = v;
+            }
+            d["terms"] = terms;
             return d;
         },
         nb::arg("layout"), R"doc(What the last call on this weight ran (mode and configuration), or None.)doc");
@@ -1031,6 +1135,47 @@ void bind_automatmul(nb::module_& mod) {
             return amm::ccl_choose(w, S, activation);
         },
         nb::arg("w"), nb::arg("S"), nb::arg("activation") = nb::none());
+    // GCB (DESIGN.md 2.64): tt-metal's gather_in0 + global_cb call (the DRAM prefetcher's weight), automatmul's program
+    mod.def(
+        "automatmul_gcb_matmul",
+        [](const Tensor& a, const Tensor& w, const tt::tt_metal::experimental::GlobalCircularBuffer& global_cb,
+           const std::optional<std::string>& activation, const std::optional<tt::tt_metal::DataType>& dtype,
+           const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& output_tensor,
+           const std::string& fidelity, bool dst_fp32, bool act_exact, const std::string& kernel_dir,
+           std::optional<tt::tt_metal::SubDeviceId> sub_device_id) {
+            namespace g = ttnn::experimental::prim::automatmul::gcb;
+            g::GcbInfo info;
+            Tensor y = g::gcb_matmul(a, w, global_cb, activation, dtype, memory_config, output_tensor, fidelity,
+                                     dst_fp32, act_exact, kernel_dir, sub_device_id, &info);
+            nb::dict d;
+            d["mode"] = "GCB";
+            d["R"] = info.shape.R;
+            d["MR"] = info.shape.MR;
+            d["KB"] = info.shape.KB;
+            d["KV"] = info.shape.KV;
+            d["W"] = info.shape.W;
+            d["gcb_pages"] = info.shape.gcb_pages;
+            d["rpb"] = info.shape.rpb;
+            d["spill"] = info.plan.spill;
+            d["sbh"] = info.plan.sbh;
+            d["sbw"] = info.plan.sbw;
+            d["kcb"] = info.plan.kcb;
+            d["ahead"] = info.plan.ahead;
+            d["f_ghz"] = info.plan.f_ghz;
+            d["t_gather_us"] = info.plan.t_gather_us;
+            d["t_compute_us"] = info.plan.t_compute_us;
+            d["t_resident_us"] = info.plan.t_resident_us;
+            d["t_stream_us"] = info.plan.t_stream_us;
+            d["t_us"] = info.plan.price_us;
+            return nb::make_tuple(y, d);
+        },
+        nb::arg("a"), nb::arg("w"), nb::arg("global_cb"), nb::arg("activation") = nb::none(),
+        nb::arg("dtype") = nb::none(), nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(),
+        nb::arg("fidelity") = "HiFi2", nb::arg("dst_fp32") = true, nb::arg("act_exact") = false,
+        nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(),
+        R"doc(y = act(a @ W) for tt-metal's gather_in0 + global_cb call: the activation L1 width-sharded on the ring
+        cores (the global CB's receivers), the weight delivered into the global CB by ttnn.dram_prefetcher, the output L1
+        width-sharded on the ring. -> (y, info): the plan and its price (DESIGN.md 2.64).)doc");
     mod.def("automatmul_ccl_bufs", &amm::ccl_bufs, R"doc([(mesh, name, shape, tensor)]: the collectives' buffers.)doc");
     mod.def("automatmul_ccl_drop_buf", &amm::ccl_drop_buf, nb::arg("mesh"), nb::arg("name"), nb::arg("shape"));
 }

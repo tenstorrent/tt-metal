@@ -167,10 +167,18 @@ std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DP
     }
     Placement out;
     if (cfg.place == Placement1D::Rows) {
+        // HANG1 (DESIGN.md §4 FIT2-5, exabox 290810): each bank's die row taken in the view's rows (a sub-device view's
+        // local row y is die row y + oy), clamped into the view, with one cursor per (row, side): two banks whose rows
+        // clamp to the same view row share that row's cores instead of both taking its first ones. The earlier code
+        // clamped the die row (no oy) and started every bank at its row's first core: on [2,2]-[9,7] banks 0 / 2 (west)
+        // and 4 / 6 (east) all landed in view row 5, 8 of the 32 slices sat on a core another slice held (runtime args
+        // overwritten, banks 0 / 4 never read) and the in0 sender waited for 31 receiver credits from 23 cores: a
+        // deterministic hang. On a full die (gy 10, oy 0) each bank's row is its own on its side: unchanged.
         out.holder.assign(n, Core{UINT32_MAX, UINT32_MAX});
+        std::map<std::pair<uint32_t, bool>, size_t> used;  // (view row, west) -> cores taken
         for (uint32_t b = 0; b < 8; ++b) {
             const auto [ex, ey] = bands::EP_NOC0[b];
-            const uint32_t row = std::min<int>(std::max(ey - 2, 0), gyg - 1);
+            const uint32_t row = uint32_t(std::clamp<int>(ey - 2 - int(w.oy), 0, int(gyg) - 1));
             std::vector<Core> cores;
             for (uint32_t x = 0; x < gxg; ++x) {
                 if ((phys({x, row}).first < 9) == (ex == 0)) {
@@ -185,12 +193,14 @@ std::optional<Placement> place_slices(const WeightLayout& w, const Automatmul1DP
                     mine.push_back(i);
                 }
             }
-            if (mine.size() > cores.size()) {
+            size_t& k0 = used[{row, ex == 0}];
+            if (k0 + mine.size() > cores.size()) {
                 return std::nullopt;
             }
             for (size_t k = 0; k < mine.size(); ++k) {
-                out.holder[mine[k]] = cores[k];
+                out.holder[mine[k]] = cores[k0 + k];
             }
+            k0 += mine.size();
         }
         uint32_t mx = 0, my = 0;
         for (const auto& c : out.holder) {
@@ -276,6 +286,11 @@ Mode1DProgram build_1d_program(
     const auto plc = place_slices(w, cfg);
     TT_FATAL(plc.has_value(), "automatmul 1D: the slices do not fit the placement");
     const auto& holder = plc->holder;
+    // HANG1 (DESIGN.md §4 FIT2-5): one slice per core, every slice core inside the view: a core holding two slices keeps
+    // only the last one's runtime args and the in0 sender waits for credits from cores that do not exist (290810)
+    TT_FATAL(std::set<Core>(holder.begin(), holder.end()).size() == n &&
+                 std::all_of(holder.begin(), holder.end(), [&](const Core& c) { return c.first < w.gx && c.second < w.gy; }),
+             "automatmul 1D: the placement puts two slices on one core or a slice outside the grid");
     const Core snd = plc->sender;
     const uint32_t gx = plc->bx, gy = plc->by;
     // FAB (DESIGN.md 2.41 item 4): the dedicated in0 sender: one core one row below the box's SE corner (outside the
@@ -329,6 +344,16 @@ Mode1DProgram build_1d_program(
         in0_s_ct[1] = 1;
         in0_s_ct[2] = ibw * Mt;
         in0_s_ct[3] = Mt;
+    }
+    // NAT5 in0_column_offset: a is [.., M, ktf tiles]: tile (m, k) is page m ktf + koff + k (every in0 sender's /
+    // reader's row stride, compile arg 1: tt_mm2d_in0_sender, mm2d_in0_sender, in0d_rd; the tt sender's next row block /
+    // batch stride; start tile koff)
+    const uint32_t koff = epi.ktf ? epi.koff : 0;
+    TT_FATAL(!epi.ktf || (!tra && koff + Kt <= epi.ktf), "automatmul 1D: in0_column_offset outside the input");
+    if (epi.ktf) {
+        in0_s_ct[1] = epi.ktf;
+        in0_s_ct[3] = Mt * epi.ktf;
+        in0_s_ct[19] = Mt * epi.ktf;
     }
     const std::vector<uint32_t> in0_r_ct{ibw * Mt, nb, 1, 1, SEM_IN0_S, SEM_IN0_R, 1, 0};
     std::vector<uint32_t> in1_ct{1,      NF,      ibw * NF, pcn,      pcn,       ibw, pcn * ibw, nb,       1,  1,
@@ -437,9 +462,17 @@ Mode1DProgram build_1d_program(
     // BLK (DESIGN.md 2.46): an [N, K] weight with TRB8's K strips reads its cross bank's strips on NoC1 as well
     if (il && (!w.trb || trb8) && w.batch == 1 && debug::get_or("1D_ILNOC1", "1") != "0") {
         std::map<uint32_t, uint32_t> row_of;
-        for (const auto& r : w.readers) {
-            if (r[3] == 0) {
-                row_of[r[2]] = r[1];
+        if (std::all_of(w.bank_row.begin(), w.bank_row.end(), [](int32_t r) { return r >= 0; })) {
+            // HRV2 (DESIGN.md 2.53): the die's bank rows, also on a sub-device view (whose readers are the
+            // rectangle's only): the row-11 pair's crossing links are the die's whatever cores read them
+            for (uint32_t b = 0; b < w.bank_row.size(); ++b) {
+                row_of[b] = uint32_t(w.bank_row[b]);
+            }
+        } else {
+            for (const auto& r : w.readers) {
+                if (r[3] == 0) {
+                    row_of[r[2]] = r[1];
+                }
             }
         }
         std::vector<std::pair<uint32_t, uint32_t>> pairs;
@@ -475,7 +508,7 @@ Mode1DProgram build_1d_program(
     std::map<Core, std::vector<uint32_t>> rt_s, rt_r, rt_1;
     const auto st = noc0({gx - 1, gy - 1}), en = noc0({0, 0});
     const Core msnd = ded ? dsnd : snd;  // the multicasting core
-    rt_s[msnd] = {ded ? 0u : io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+    rt_s[msnd] = {ded ? 0u : io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
     if (!ded) {
         out.io_slots.push_back({0, snd, 0, 0, 0});
     }
@@ -518,7 +551,7 @@ Mode1DProgram build_1d_program(
                                            wpad[5],     wpad[6],  wpad[7], wpad[8]};
             if (!ded && c == snd) {
                 auto& r = rt_s[c];
-                r = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+                r = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
                 r.insert(r.end(), wa.begin(), wa.end());
                 out.io_slots.push_back({0, c, 8, 2, 0});
             } else {
@@ -695,7 +728,7 @@ Mode1DProgram build_1d_program(
         k.compile_time_args = in0_s_ct;
         k.compile_time_args.push_back(1);  // IN0_DRAM (ct 28)
         std::map<Core, std::vector<uint32_t>> rt_d;
-        rt_d[dsnd] = {io.a_addr, 0, st[0], st[1], en[0], en[1], Mt, 0};
+        rt_d[dsnd] = {io.a_addr, koff, st[0], st[1], en[0], en[1], Mt, 0};
         k.runtime_args = to_rt(rt_d);
         k.defines = {{"IN0_NSLOT", std::to_string(nslot0)}, {"AMM_DED_SEM", std::to_string(ded_sem)}};
         k.named_compile_time_args = {{"cb_in0", 0}};

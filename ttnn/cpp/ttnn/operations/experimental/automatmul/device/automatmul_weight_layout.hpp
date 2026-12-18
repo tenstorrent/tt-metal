@@ -38,6 +38,9 @@ enum class WeightDtype : uint8_t { BF16, BF8, BF4, FP32 };  // NAT-4: FP32 (4096
 enum class Fidelity : uint8_t { LoFi, HiFi2, HiFi4 };
 
 struct CallCache;  // native_matmul.cpp
+namespace clk {
+class ModelSlot;  // device/model/clock.hpp
+}  // namespace clk
 
 struct WeightLayout {
     uint32_t K = 0, N = 0, Kt = 0, Nt = 0;
@@ -94,13 +97,23 @@ struct WeightLayout {
     uint32_t ox = 0, oy = 0;
     bool subdev = false;  // NAT-4: a sub-device view (1D / 2D plans only: BANDS / ROWS / GATHER place by bank anchors)
     std::map<Core, std::array<uint32_t, 4>> co;   // logical -> (noc0 x, noc0 y, noc1 x, noc1 y)
-    std::vector<std::array<uint32_t, 4>> readers;  // (x, y, bank, j): tt-metal's per-bank anchor + the next cores east
-    // HRV: the die's true physical NoC0 column of each logical column x (Blackhole harvests whole Tensix columns, so a
-    // logical core (x, y) sits at physical (phys_x[x], y + 2)), probed from the opened device (probe_geometry: tt-metal's
-    // harvest-aware NoC hop distances). The translated coordinates in co hide the harvest. Empty: not probed (an offline
-    // record): the model then infers the columns from the east DRAM anchor (cost::phys_columns). A sub-device view
-    // carries its rectangle's columns.
+    // (x, y, bank, j): bank's reader j. y: tt-metal's per-bank anchor row; x: the anchor's side on the column model
+    // (HRV2: west banks from x 0, east banks from hw::model_east_anchor), + j
+    std::vector<std::array<uint32_t, 4>> readers;
+    // HRV2: the die row (logical) of each bank's tt-metal anchor, i.e. the die's DRAM view (-1: unknown). Unlike readers a
+    // sub-device view keeps it whole: ILNOC1's row-sharing bank pair (mode1d_program.cpp) is the die's, not the
+    // rectangle's
+    std::array<int32_t, 8> bank_row{-1, -1, -1, -1, -1, -1, -1, -1};
+    // HRV2 (DESIGN.md 2.53): the NoC0 column of each logical column x every plan is priced and placed on (a logical
+    // core (x, y) at (phys_x[x], y + 2)): the column model hw::model_columns, the same on every die (planning does not
+    // depend on the harvest). Empty (an offline record): cost::phys_columns' anchor rule. A sub-device view carries its
+    // rectangle's columns.
     std::vector<int> phys_x;
+    // HRV2: the true physical columns of the mesh's dies (probe_geometry: tt-metal's harvest-aware NoC hop distances),
+    // one entry per distinct harvest, the first device's first; empty when not probed. Not in the content hash and read
+    // by no plan, price or placement: the K5 / K6 / K7 broadcast guard checks each (cost::guard_geometries; hang safety
+    // is per die), and it is a diagnostic. A sub-device view carries its rectangle's columns.
+    std::vector<std::vector<int>> die_phys_x;
     std::vector<Strip> strips;                     // 8 banks x 4, bank-major
 
     std::vector<Strip> live() const {  // the computed strips (AutoMatmulWeight.G)
@@ -117,6 +130,9 @@ struct WeightLayout {
     mutable uint64_t cached_hash_ = 0;
     // the C++ call path's per-weight state (planned call signatures, the last call): native_matmul.cpp; not content
     mutable std::shared_ptr<CallCache> call_cache;
+    // CAL (DESIGN §2.57): the clock model of the device the weight is on (die_contour.cpp model_slot, set with the
+    // geometry: probe_geometry); its plans are priced under it. Null: an offline layout (the default model). Not content
+    std::shared_ptr<clk::ModelSlot> clock;
 };
 
 // NWT R2: hw::mm_pair_cycles' `fast` argument for this weight: transposed in1 tiles run matmul_block (no row loop),
@@ -146,6 +162,9 @@ struct Epilogue {
     // NAT-4: transpose_a: the activation tensor is [K, M]; the 1D / 2D in0 reads swap the tile strides and compute
     // transposes each in0 tile (tt-metal's transpose_tile_block) before the matmul
     bool tra = false;
+    // NAT5: in0_column_offset (ttnn.linear's wider-input read): the activation is [.., M, ktf tiles] and its K columns
+    // start at tile koff (the 1D / 2D tt in0 sender's row stride ktf, start tile + koff); ktf 0: a is [.., M, K]
+    uint32_t koff = 0, ktf = 0;
     bool fp32_out() const { return odt == Dt::FP32; }
 };
 
@@ -160,6 +179,8 @@ struct CallIo {
     std::vector<uint32_t> a_accessor_ct, out_accessor_ct;  // TensorAccessorArgs(...).get_compile_time_args()
     uint32_t bias_addr = 0;                                 // NAT: the fused bias (io index 3)
     std::vector<uint32_t> bias_accessor_ct;
+    uint32_t sp_addr = 0;                                   // NWT R1: the sparsity mask / index row (io index 4)
+    std::vector<uint32_t> sp_accessor_ct;
     std::optional<uint32_t> cb_room;                       // L1 left for CBs (None: the full budgets)
     tt::tt_metal::Buffer* w_buffer = nullptr;              // NWT-3: the weight's buffer (an in-place in1 CB)
     std::string kernel_dir;                                // where automatmul's kernels live

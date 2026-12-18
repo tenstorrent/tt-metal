@@ -61,6 +61,14 @@ double in_scale(Dt idt);
 const char* dt_name(Dt d);
 tt::DataFormat dt_format(Dt d);  // Float16_b / Float32 / Bfp8_b / Bfp4_b
 
+// FIT2c (DESIGN §2.48): the matmul's per-subblock call, AICLK cycles: Dst acquire, the commit's math-idle stall, the
+// Dst flip and address, spread over the subblock's pairs (mm_pair_cycles). K (stamped): CMO 267377 / 267397, one core,
+// math per subblock = pairs x max(unpack, MVMUL) + 14-18 for every row-loop shape (1 x 1-8, 2 x 2-4, kd 1-16; full
+// kernel median 16, math alone 14). C_MMB_PAIR: tt-metal's matmul_block (one MOP and a Dst offset write per tile) over
+// the row MOP, per pair. K (stamped): mm_fast.h's one-core probe (HiFi2 34.3-34.9 vs 32.1-32.6, HiFi4 66.3 vs 64.1);
+// CMO's 2 x 1 / 4 x 1 matmul_block subblocks 2.25-2.5 per pair.
+inline constexpr double C_SUB_CALL = 16.0, C_MMB_PAIR = 2.2;
+
 // Compute cycles per (activation tile x 32x32 weight tile) step (_hw.mm_pair_cycles); fast: nullopt = fast_mm(th) and
 // sw >= sh.
 // = max(unpack, MVMUL) + a per-call cost: the unpacker and the FPU overlap, so the slower binds (amm_hw.cpp).
@@ -79,6 +87,16 @@ uint32_t out_tile_bytes(uint32_t th, Dt odt);
 inline bool dst_fp32(bool w_dst_fp32, bool fp32_out) { return w_dst_fp32 || fp32_out; }
 inline uint32_t part_tile_bytes(uint32_t th, bool dst32) { return th * 32 * (dst32 ? 4 : 2); }
 
+
+// HRV2 (DESIGN.md 2.53): the column model every plan is priced and placed on, the same on every die (planning does not
+// depend on the die's harvest; user, 2026-12-17). Logical column x sits at NoC0 column model_columns(gx)[x]: 1-6 west of
+// the DRAM column (x 9), then 10, 11, ... (a die with 6 west columns: column 7 and the easternmost harvested). The west
+// column count is what moves the prices; 6 is the minimax choice over the known dies (5-7 on p300c, 6-7 on Galaxy:
+// DESIGN.md 2.53). A die's true column of logical x is the model's or up to 2 Tensix columns away.
+std::vector<int> model_columns(uint32_t gx);
+// the first logical column of banks 4-7's readers (WeightLayout::readers): 7, east of the DRAM column on every die (a
+// die has at most 7 west columns); the column model prices them there
+uint32_t model_east_anchor(uint32_t gx);
 
 // all logical cores of the bounding box of `cores`, y-major (bbox_cores)
 std::vector<Core> bbox_cores(const std::vector<Core>& cores);

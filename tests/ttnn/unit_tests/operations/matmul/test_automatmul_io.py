@@ -317,8 +317,8 @@ def test_io_k_padded(device, K, N, wmc):
 @pytest.mark.parametrize("M", [32, 256])
 def test_io_bias(device, bshape, activation, M):
     """act(a W + b), as ttnn.linear. NAT: a row bias ([N], [1, N], [1, 1, 1, N], bf16) is fused by BANDS / GATHER / 2D /
-    1D (added to the fp32 result in the kernels, before the activation); a full [M, N] bias, or a ROWS plan, adds it
-    after the call (ttnn::add, the activation as its post-op)."""
+    1D / ROWS (NAT5) (added to the fp32 result in the kernels, before the activation); a full [M, N] bias adds it after
+    the call (ttnn::add, the activation as its post-op)."""
     w_t, w = weight(device, K0, N0)
     a, a_q = act(device, (1, 1, M, K0))
     torch.manual_seed(5)
@@ -328,7 +328,7 @@ def test_io_bias(device, bshape, activation, M):
     y = amm.linear(a, w, bias=b, activation=activation)
     f = {None: lambda x: x, "silu": torch.nn.functional.silu, "gelu": torch.nn.functional.gelu}[activation]
     ref = f(a_q @ w_t + ttnn.to_torch(b).float().reshape(shp))
-    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D")
+    fused = bshape != "1x1xMxN" and w.last_info["mode"] in ("BANDS", "L1S_GATHER", "2D", "1D", "ROWS")
     assert any(s.startswith("bias:") for s in w.last_info["io"]) == (not fused), (w.last_info["mode"], w.last_info["io"])
     if bshape != "1x1xMxN" and M == 32:
         assert fused, w.last_info  # decode: BANDS, the fused bias
@@ -986,18 +986,26 @@ def test_io_batched_dram_sharded_io(device, B, M, K, N):
 
 
 def test_io_die_columns(device):
-    """HRV: a weight wrapped on a live die carries the die's probed physical columns (WeightLayout.phys_x, from tt-metal's
-    harvest-aware NoC hop distances): one per logical column, ascending, all Tensix columns (1-7, 10-16), and as many west
-    of the DRAM column (x < 9) as tt-metal's east DRAM anchor says. An empty list is the silent fallback to the anchor
-    rule: a failure on a live device."""
+    """HRV2 (DESIGN.md 2.53): planning does not depend on the die's harvest. A weight wrapped on a live die is planned on
+    the column model (WeightLayout.phys_x: Tensix columns 1-6, 10, 11, ..., the same on every die), its east banks'
+    readers start at column 7 (east of the DRAM column on every die) and their rows are tt-metal's anchors'. The die's
+    own columns (die_phys_x[0], from tt-metal's harvest-aware NoC hop distances; the broadcast guard's) are one per
+    logical column, ascending, all Tensix columns (1-7, 10-16) and as many west of the DRAM column (x < 9) as tt-metal's
+    east DRAM anchor says."""
     W = ttnn.from_torch(torch.randn(K0, N0), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     lay = amm._raw_weight(W, "HiFi2").layout
-    px = list(lay.phys_x)
+    west = max(6, lay.gx - 7)
+    model = (list(range(1, west + 1)) + list(range(10, 17)))[: lay.gx]
+    assert list(lay.phys_x) == model, list(lay.phys_x)
+    anchors = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    for x, y, b, j in lay.readers:
+        assert y == anchors[b].y and x == (0 if anchors[b].x == 0 else 7) + j, (x, y, b, j, anchors[b])
+    assert len(lay.die_phys_x) >= 1, lay.die_phys_x
+    px = list(lay.die_phys_x[0])
     assert len(px) == lay.gx, px
     assert all(a < b for a, b in zip(px, px[1:])), px
     assert all(1 <= c <= 7 or 10 <= c <= 16 for c in px), px
-    east = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)[4].x
-    assert sum(1 for c in px if c < 9) == east, (px, east)
+    assert sum(1 for c in px if c < 9) == anchors[4].x, (px, anchors[4].x)
 
 
 # ---------------------------------------------------------------------------------------------- refusals
@@ -1188,3 +1196,49 @@ def test_io_mesh(mesh_device):
     p = pcc(got, ref)
     assert p >= 0.997
     log_cell("mesh:1x4 bf8 batched+bias+bf8 out", w, p)
+
+
+@pytest.mark.parametrize("rect, K, N, pcn", [((2, 2, 9, 7), 2048, 2048, 8), ((2, 2, 9, 7), 2048, 1024, 4),
+                                             ((0, 0, 7, 5), 2048, 1024, 8), ((1, 1, 10, 8), 2048, 2048, 2)])
+@pytest.mark.parametrize("M", [32, 128])
+def test_io_sub_device_rows(device, monkeypatch, rect, K, N, pcn, M):
+    """HANG1 (DESIGN.md §4 FIT2-5): the 1D rows placement on a sub-device. Each bank's slices go to its die row taken
+    in the view (- the origin row), clamped into it, banks sharing a clamped row sharing its cores (one slice per core).
+    exabox 290810 hung on [2,2]-[9,7] with two banks' slices on the same cores (31 in0 credits awaited from 23 cores);
+    [2,2]-[9,7] pcn 8 puts banks 0 and 2 in view row 5 (the shared-row path)."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", str(pcn))
+    w_t, w = weight(device, K, N)
+    a, a_q = act(device, (1, 1, M, K))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(*rect)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        y = amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert li.get("mode") == "1D" and str(li.get("place")) == "rows" and int(li.get("pcn")) == pcn, li
+        check(f"sub_device_rows:{rect}:{K}x{N}:pcn{pcn}:M{M}", w, y, a_q.reshape(M, K) @ w_t, shape=[1, 1, M, N])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)
+
+
+def test_io_sub_device_rows_refused(device, monkeypatch):
+    """HANG1: 290810's forced plan (sub86o prep, [2,2]-[9,7], 1D rows pcn 2) has no rows layout once a core holds one
+    slice (banks 0 / 2 share view row 5's 4 west cores with 8 slices): the forced 1D plan is refused, the unforced
+    call plans something else."""
+    monkeypatch.setenv("AMM_1D_PLACE", "rows")
+    monkeypatch.setenv("AMM_1D_PCN", "2")
+    w_t, w = weight(device, 2048, 2048)
+    a, a_q = act(device, (1, 1, 32, 2048))
+    mgr = device.create_sub_device_manager([ttnn.SubDevice([crs(2, 2, 9, 7)])], 0)
+    device.load_sub_device_manager(mgr)
+    try:
+        with pytest.raises(Exception):
+            amm.matmul(a, w, plan="1D", sub_device_id=ttnn.SubDeviceId(0))
+        y = amm.matmul(a, w, sub_device_id=ttnn.SubDeviceId(0))
+        li = w.last_info
+        assert not (li.get("mode") == "1D" and str(li.get("place")) == "rows"), li
+        check("sub_device_rows_refused", w, y, a_q.reshape(32, 2048) @ w_t, shape=[1, 1, 32, 2048])
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(mgr)

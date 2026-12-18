@@ -57,8 +57,8 @@ struct Geometry {
     std::map<Core, XY> phys;
     std::map<XY, Core> inv;  // translated NoC0 (x, y) -> logical core
 
-    // phys_x: the die's true physical column of each logical column (WeightLayout::phys_x, probed); empty: inferred
-    // from east_anchor (phys_columns), as offline records without the field are
+    // phys_x: the NoC0 column of each logical column (WeightLayout::phys_x: the column model; a die's for the guard);
+    // empty: inferred from east_anchor (phys_columns), as offline records without the field are
     Geometry(int east_anchor, int gx, int gy, const std::map<Core, std::array<uint32_t, 4>>& co,
              const std::vector<int>& phys_x = {});
     XY ph(const Core& c) const { return phys.at(c); }
@@ -71,6 +71,11 @@ std::vector<int> phys_columns(int east_anchor, int gx, const std::map<Core, std:
 int east_anchor_of(const WeightLayout& w);
 Geometry geometry(const WeightLayout& w);
 const Geometry& geometry_ref(const WeightLayout& w);  // P7: per-thread memo of geometry(w)
+// HRV2 (DESIGN.md 2.53): the geometries the K5 / K6 / K7 broadcast guard checks (amm_guard.hpp: the planner's BANDS
+// filter and every launch check). A broadcast tree's links and hops are physical, so hang safety is checked per die like
+// the DRAM door tables: the column model's geometry (geometry(w), the plan's own) and each probed die's
+// (WeightLayout::die_phys_x) that differs from it. Per-thread memo
+std::shared_ptr<const std::vector<Geometry>> guard_geometries(const WeightLayout& w);
 // ISR: the static request VC of each bank's weight readers for one program (_cost_bands.door_vcs): noc::assign_vcs
 // over the program's (logical reader core, bank) request routes on noc_w. -> bank -> vc
 std::map<uint32_t, uint32_t> door_vcs(const WeightLayout& w, const std::vector<std::pair<Core, uint32_t>>& readers,
@@ -93,6 +98,7 @@ struct CostEpi {
     bool bias = false;  // NAT: a fused bias (BANDS / GATHER native; other modes add it after: bias_add_us)
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
+    bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };
@@ -120,6 +126,7 @@ struct AGroup {
 struct McRes {
     std::map<std::pair<int, int>, int> res;
     std::set<std::pair<int, int>> soft, xc;
+    std::map<int, std::set<int>> soft_x;  // FIT2b: group -> the groups whose routes cross its soft rectangles
 };
 
 struct PlanRates;  // P8: channel_rates' clock-free parts, cached on the plan (cost_bands.cpp)
@@ -139,6 +146,9 @@ struct Plan {
     std::vector<AGroup> agroups;
     uint32_t Ga = 1, nchunk = 1, ks = 1, P = 1, cs = 1, th = 32, m_r = 1, kb = 1, NB = 1, Da = 1, act_tb = 0, M = 0;
     bool in_l1 = false, out_l1 = false, spill = false, compact = false;
+    bool gather_in = false;  // R2D3: BuildArgs::gather_in (the GATHER program over an L1-sharded input)
+    bool s_forced = false;   // R2D5: the GATHER program with its senders forced (BuildArgs::s_force)
+    uint32_t g_ikw = 0;      // R2D5: GATHER's input shard width in tiles (one read per run of a shard row); 0: per tile
     std::string act = "onerect";
     std::vector<Core> bbox;
     // carried between clock iterations
@@ -151,6 +161,10 @@ struct Plan {
     // ISR-5: an L1-sharded output's geometry (build: epi.out_geo when out_l1) and its writes' NoC0 links (out_l1_links)
     std::optional<OutGeo> out_geo;
     std::optional<std::map<Core, std::map<noc::Link, double>>> ol_links;
+    // FIT2b: an L1 input's page landing per sender (l1_page_cyc) and an L1-interleaved output's busiest write link, bytes
+    // (both clock-independent; cached)
+    std::optional<std::map<Core, double>> l1pg;
+    std::optional<double> owl1_mx;
     mutable std::shared_ptr<PlanRates> rates;
 };
 
@@ -171,9 +185,18 @@ struct BuildArgs {
     std::string act = "onerect";
     bool compact = false;
     std::optional<uint32_t> l1b_kb, cb_room;
+    // R2D3 (DESIGN.md 2.62): an L1-sharded input, i.e. the GATHER program (bands_program's gather variant,
+    // l1s_astream.cpp): its own sender rule (no four-sender L1 split outside bank-major strips)
+    bool gather_in = false;
+    // R2D5 (DESIGN.md 2.66): GATHER's senders per band forced (s_force, plan="gather:S=n"); 0: the program's rule
+    uint32_t s_force = 0;
+    // R2D5 (DESIGN.md 2.66): the L1-sharded input's shard width in tiles (Planner::in_sg; GATHER's read runs)
+    uint32_t in_kw = 0;
 };
 
 std::optional<Plan> build(const WeightLayout& w, const CostEpi& epi, const BuildArgs& a);
+// R2D5 (DESIGN.md 2.66): debug hook BANDS_GPROG ("1": GATHER priced as program_gather runs it; default off)
+bool gather_prog_enabled();
 
 struct Detail {
     double t_bank = 0, t_link = 0, act_end = 0, w_end = 0, comp_end = 0, t_w = 0, end = 0, wr_delay = 0, busy_cyc = 0;
@@ -212,7 +235,10 @@ std::optional<std::pair<double, RowsDetail>> rows_estimate(
     const WeightLayout& w, const CostEpi& epi, uint32_t M, bool in_l1, bool out_l1, std::optional<uint32_t> cb_room,
     uint32_t n1_rows = 2);
 
-double xch_cycles(double nbytes, bool loaded = true);
+// FIT2b (DESIGN.md 2.48): the K-split partial exchange, idle (MEAS_dm s9C's 205 + 33 per 2 KB) or with its data at
+// share_bclk (the exchange flow's link share under the weight readers' responses), then the semaphore increment at
+// band 0's core `hops` away
+double xch_cycles(double nbytes, double hops, double share_bclk = 1e9);
 double xchg_cycles(
     double nw = 32, double hops = 10, double tile_bytes = 2048, double chunk_bytes = 16384, double H_mc = 10,
     double dests = 100, bool spread = true, double ahead_chunks = 1);
