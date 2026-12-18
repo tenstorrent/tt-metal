@@ -100,7 +100,7 @@ def main():
     md = open_q4_mesh()
     try:
         t_ts = ts_tensor(md)
-        io = [t_ts]
+        io = [t_ts, t_ts]
         for name in os.environ.get("CASES", ",".join(CASES)).split(","):
             g, p, c, r = CASES[name]
             a = build(md, t_ts, g, p, c, r, 0)
