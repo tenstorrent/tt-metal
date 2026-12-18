@@ -1,0 +1,2 @@
+tt-metal commit: 942454e4fe6  suite commit: 560d03fc50f80b6ddbe7870872edc37c89c18bbf  model: google/gemma-4-12B-it  port: 8011  pytest rc: 0
+22 passed in 608.88s (0:10:08)

@@ -1,0 +1,202 @@
+{
+  "endpoint_url": "http://127.0.0.1:8011/v1/chat/completions",
+  "model_name": "google/gemma-4-12B-it",
+  "model_impl": "unknown-impl",
+  "task_name": "vllm_chat_completions",
+  "results": {
+    "test_n": [
+      {
+        "test_start_ts": "2026-12-18T05:16:11.422107",
+        "test_end_ts": "2026-12-18T05:16:11.890151",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_n[2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_n[2]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:16:11.890551",
+        "test_end_ts": "2026-12-18T05:16:12.451584",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_n[3]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_n[3]"
+      }
+    ],
+    "test_max_tokens": [
+      {
+        "test_start_ts": "2026-12-18T05:16:12.451947",
+        "test_end_ts": "2026-12-18T05:16:12.634817",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_max_tokens[5]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_max_tokens[5]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:16:12.635154",
+        "test_end_ts": "2026-12-18T05:16:12.900547",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_max_tokens[10]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_max_tokens[10]"
+      }
+    ],
+    "test_stop": [
+      {
+        "test_start_ts": "2026-12-18T05:16:12.900883",
+        "test_end_ts": "2026-12-18T05:16:13.257954",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_stop[stop_seq0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_stop[stop_seq0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:16:13.258315",
+        "test_end_ts": "2026-12-18T05:16:13.682466",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_stop[stop_seq1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_stop[stop_seq1]"
+      }
+    ],
+    "test_seed_reproducibility": [
+      {
+        "test_start_ts": "2026-12-18T05:16:13.682819",
+        "test_end_ts": "2026-12-18T05:16:13.938062",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_seed_reproducibility",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_seed_reproducibility"
+      }
+    ],
+    "test_coherence_verbatim_echo": [
+      {
+        "test_start_ts": "2026-12-18T05:16:13.938427",
+        "test_end_ts": "2026-12-18T05:16:14.233906",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_coherence_verbatim_echo",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_coherence_verbatim_echo"
+      }
+    ],
+    "test_non_uniform_seeding": [
+      {
+        "test_start_ts": "2026-12-18T05:16:14.234287",
+        "test_end_ts": "2026-12-18T05:16:19.177020",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_non_uniform_seeding",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_non_uniform_seeding"
+      }
+    ],
+    "test_logprobs": [
+      {
+        "test_start_ts": "2026-12-18T05:16:19.177425",
+        "test_end_ts": "2026-12-18T05:16:20.122160",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_logprobs",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_logprobs"
+      }
+    ],
+    "test_determinism_parameters": [
+      {
+        "test_start_ts": "2026-12-18T05:16:20.122564",
+        "test_end_ts": "2026-12-18T05:16:20.407641",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[temperature-0.0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[temperature-0.0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:16:20.407992",
+        "test_end_ts": "2026-12-18T05:16:20.665724",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[top_k-1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[top_k-1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:16:20.666058",
+        "test_end_ts": "2026-12-18T05:16:20.924050",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_determinism_parameters[top_p-0.01]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_determinism_parameters[top_p-0.01]"
+      }
+    ],
+    "test_penalties": [
+      {
+        "test_start_ts": "2026-12-18T05:16:20.924396",
+        "test_end_ts": "2026-12-18T05:17:01.791653",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-repeat_trap-messages0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[presence_penalty-1.2-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:17:01.792002",
+        "test_end_ts": "2026-12-18T05:17:11.017590",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-natural_repetition-messages1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[presence_penalty-1.2-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:17:11.017987",
+        "test_end_ts": "2026-12-18T05:18:47.744320",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[presence_penalty-1.2-semantic_repetition-messages2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[presence_penalty-1.2-semantic_repetition-messages2]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:18:47.744644",
+        "test_end_ts": "2026-12-18T05:19:44.880955",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-repeat_trap-messages0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:19:44.881298",
+        "test_end_ts": "2026-12-18T05:19:53.629494",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-natural_repetition-messages1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:19:53.629931",
+        "test_end_ts": "2026-12-18T05:22:02.159878",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:22:02.160447",
+        "test_end_ts": "2026-12-18T05:23:54.342194",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-repeat_trap-messages0]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-repeat_trap-messages0]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:23:54.343515",
+        "test_end_ts": "2026-12-18T05:24:06.048855",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-natural_repetition-messages1]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-natural_repetition-messages1]"
+      },
+      {
+        "test_start_ts": "2026-12-18T05:24:06.049225",
+        "test_end_ts": "2026-12-18T05:26:20.294697",
+        "test_id": "llm_module/test_vllm_chat_completions.py::test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]",
+        "status": "passed",
+        "message": "",
+        "test_node_name": "test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]"
+      }
+    ]
+  }
+}

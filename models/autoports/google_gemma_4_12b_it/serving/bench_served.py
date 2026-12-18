@@ -71,7 +71,7 @@ def run_point(a, batch, plen, olen, warm, rng):
             "model": a.model,
             "prompt": ids,
             "max_tokens": olen,
-            "min_tokens": olen,
+            # no min_tokens: it makes vLLM sample on the host (EOS masking); ignore_eos already fixes the length
             "temperature": 0,
             "stream": True,
             "stream_options": {"include_usage": True, "continuous_usage_stats": False},
@@ -116,8 +116,13 @@ def main():
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--vocab", type=int, default=30000, help="max random token id (stay inside the vocab)")
-    ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument(
+        "--seed", type=int, default=None
+    )  # default: random per run (a fixed seed repeats prompts: prefix-cache hits on a live server)
     a = ap.parse_args()
+    if a.seed is None:
+        a.seed = random.SystemRandom().randrange(1 << 30)
+    print(f"seed {a.seed}", flush=True)
     rng = random.Random(a.seed)
     res = {"url": a.url, "model": a.model, "time": time.strftime("%FT%TZ", time.gmtime()), "points": {}}
     for _ in range(a.warmup):  # warm traces / buckets

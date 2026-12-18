@@ -9,6 +9,7 @@ separate multi-core flash-decode; both are v1 stand-ins to be fused into the lay
 Activations between programs: residual x fp32 and its bf16 copy, [TH, 3840] in [TH, 32] tiles (TH = tile height
 of the batch bucket), ping-pong buffers in DRAM.
 """
+import os
 from dataclasses import dataclass
 
 import torch
@@ -79,6 +80,16 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
     return Bucket(B, th, xf, xb, qkv, attn, pos)
 
 
+def sdpa_cores_per_head(glob):
+    """Cores per (user, kv head) cap of stock SDPA decode. Its split of a user's keys (and so its reduction order)
+    follows min(grid, cap * B * kv_heads) / B: with the default cap 16 it changes with the bucket size B, so a user's
+    result depends on how many others are in the batch. GEMMA4_BATCH_INVARIANT=1 fixes the split at what B=16 gets
+    (sliding 4 kv heads/chip: 1 core; global 1 kv head: 6 cores of 100) for every bucket."""
+    if os.environ.get("GEMMA4_BATCH_INVARIANT", "0") == "1":
+        return 6 if glob else 1
+    return 16
+
+
 def concat_out_tensor(mesh, B, nh, hd, start=0):
     """Output of nlp_concat_heads_decode (sub-grid path), as the op lays it out: [1, 1, 32, nh*hd] width-sharded,
     one head per core, row-major from the first user core. Allocated once so the P4 program can name its address."""
@@ -147,6 +158,7 @@ class DecodeLayer:
                 q_chunk_size=32,
                 k_chunk_size=256 if self.glob else 128,
                 exp_approx_mode=False,
+                max_cores_per_head_batch=sdpa_cores_per_head(self.glob),
             ),
             compute_kernel_config=sdpa_ck(),
             memory_config=ttnn.L1_MEMORY_CONFIG,  # GQA decode SDPA has no sharded output

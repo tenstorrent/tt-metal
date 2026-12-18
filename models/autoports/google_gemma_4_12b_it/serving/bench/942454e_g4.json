@@ -1,0 +1,287 @@
+{
+ "url": "http://127.0.0.1:8011",
+ "model": "google/gemma-4-12B-it",
+ "time": "2026-12-18T05:26:29Z",
+ "points": {
+  "1x128x128:warm": {
+   "ttft_s": 0.13712550598817566,
+   "ms_per_tok": 56.56530136692282,
+   "tok_s_per_user": 17.6805080012789,
+   "total_tok_s": 17.487172994608006,
+   "delta_metrics": {
+    "vllm:prefix_cache_queries_total": 384.0,
+    "vllm:prefix_cache_hits_total": 0.0,
+    "vllm:num_preemptions_total": 0.0,
+    "vllm:prompt_tokens_total": 384.0,
+    "vllm:generation_tokens_total": 384.0
+   },
+   "runs": [
+    {
+     "ttft_s": 0.10720286006107926,
+     "ms_per_tok": 55.76944989738913,
+     "tok_s_per_user": 17.93096402851224,
+     "total_tok_s": 17.802118584558162,
+     "wall_s": 7.190155452117324,
+     "tokens": 128,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 0.1955777700059116,
+     "ms_per_tok": 57.09560677101175,
+     "tok_s_per_user": 17.514482401607722,
+     "total_tok_s": 17.188325928984366,
+     "wall_s": 7.446914872853085,
+     "tokens": 128,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 0.10859588789753616,
+     "ms_per_tok": 56.83084743236756,
+     "tok_s_per_user": 17.596077573716734,
+     "total_tok_s": 17.471074470281486,
+     "wall_s": 7.326395421056077,
+     "tokens": 128,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    }
+   ]
+  },
+  "1x2048x64:cold": {
+   "ttft_s": 0.36243771901354194,
+   "ms_per_tok": 69.95370959735239,
+   "tok_s_per_user": 14.296391391221908,
+   "total_tok_s": 13.253828841581559,
+   "delta_metrics": {
+    "vllm:prefix_cache_queries_total": 6144.0,
+    "vllm:prefix_cache_hits_total": 0.0,
+    "vllm:num_preemptions_total": 0.0,
+    "vllm:prompt_tokens_total": 6144.0,
+    "vllm:generation_tokens_total": 192.0
+   },
+   "runs": [
+    {
+     "ttft_s": 0.3492338149808347,
+     "ms_per_tok": 69.30573308290761,
+     "tok_s_per_user": 14.428820755762601,
+     "total_tok_s": 13.544330081840812,
+     "wall_s": 4.5775612101424485,
+     "tokens": 62,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 0.35708633507601917,
+     "ms_per_tok": 70.84016125309208,
+     "tok_s_per_user": 14.11628633124196,
+     "total_tok_s": 13.271612048183734,
+     "wall_s": 4.822322997963056,
+     "tokens": 64,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 0.3809930069837719,
+     "ms_per_tok": 69.71523445605746,
+     "tok_s_per_user": 14.344067086661163,
+     "total_tok_s": 12.945544394720132,
+     "wall_s": 3.630592779023573,
+     "tokens": 47,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    }
+   ]
+  },
+  "1x8192x64:cold": {
+   "ttft_s": 1.429013316674779,
+   "ms_per_tok": 40.368684497292314,
+   "tok_s_per_user": 24.78536074791447,
+   "total_tok_s": 16.104664434851898,
+   "delta_metrics": {
+    "vllm:prefix_cache_queries_total": 24576.0,
+    "vllm:prefix_cache_hits_total": 0.0,
+    "vllm:num_preemptions_total": 0.0,
+    "vllm:prompt_tokens_total": 24576.0,
+    "vllm:generation_tokens_total": 192.0
+   },
+   "runs": [
+    {
+     "ttft_s": 1.4027850001584738,
+     "ms_per_tok": 41.53369299860464,
+     "tok_s_per_user": 24.076838051304417,
+     "total_tok_s": 15.913417810692733,
+     "wall_s": 4.021763317054138,
+     "tokens": 64,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 1.4284553020261228,
+     "ms_per_tok": 39.21032128559928,
+     "tok_s_per_user": 25.503489061367844,
+     "total_tok_s": 16.408614972408795,
+     "wall_s": 3.900390136986971,
+     "tokens": 64,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 1.45579964783974,
+     "ms_per_tok": 40.36203920767303,
+     "tok_s_per_user": 24.77575513107115,
+     "total_tok_s": 15.991960521454162,
+     "wall_s": 4.002010880038142,
+     "tokens": 64,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    }
+   ]
+  },
+  "1x32768x64:cold": {
+   "ttft_s": 6.7251901122896625,
+   "ms_per_tok": 44.475627851587255,
+   "tok_s_per_user": 22.934634029543485,
+   "total_tok_s": 6.557233573181358,
+   "delta_metrics": {
+    "vllm:prefix_cache_queries_total": 98304.0,
+    "vllm:prefix_cache_hits_total": 0.0,
+    "vllm:num_preemptions_total": 0.0,
+    "vllm:prompt_tokens_total": 98304.0,
+    "vllm:generation_tokens_total": 192.0
+   },
+   "runs": [
+    {
+     "ttft_s": 6.698741640895605,
+     "ms_per_tok": 41.72897290392611,
+     "tok_s_per_user": 23.96416519290639,
+     "total_tok_s": 6.7019603566032115,
+     "wall_s": 9.251024581026286,
+     "tokens": 62,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 6.633375951088965,
+     "ms_per_tok": 53.40621920687885,
+     "tok_s_per_user": 18.724411030226936,
+     "total_tok_s": 6.059550711653516,
+     "wall_s": 9.736695475876331,
+     "tokens": 59,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 6.8434527448844165,
+     "ms_per_tok": 38.2916914439568,
+     "tok_s_per_user": 26.115325865497127,
+     "total_tok_s": 6.910189651287344,
+     "wall_s": 9.261685023084283,
+     "tokens": 64,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      }
+     ]
+    }
+   ]
+  },
+  "16x128x128:cold": {
+   "ttft_s": 1.322892699817506,
+   "ms_per_tok": 49.9314323304481,
+   "tok_s_per_user": 20.063390926529543,
+   "total_tok_s": 266.67266220237053,
+   "delta_metrics": {
+    "vllm:prefix_cache_queries_total": 6144.0,
+    "vllm:prefix_cache_hits_total": 0.0,
+    "vllm:num_preemptions_total": 0.0,
+    "vllm:prompt_tokens_total": 6144.0,
+    "vllm:generation_tokens_total": 6144.0
+   },
+   "runs": [
+    {
+     "ttft_s": 1.3195395818183897,
+     "ms_per_tok": 50.163930050115944,
+     "tok_s_per_user": 19.93464226189927,
+     "total_tok_s": 266.0665176382747,
+     "wall_s": 7.546984933782369,
+     "tokens": 2008,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      },
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 1.333349605105468,
+     "ms_per_tok": 52.38499918291496,
+     "tok_s_per_user": 19.089434296033048,
+     "total_tok_s": 254.0988551563566,
+     "wall_s": 7.457727422006428,
+     "tokens": 1895,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      },
+      {
+       "cached_tokens": 0
+      }
+     ]
+    },
+    {
+     "ttft_s": 1.3157889125286601,
+     "ms_per_tok": 47.245367758313385,
+     "tok_s_per_user": 21.166096221656314,
+     "total_tok_s": 279.8526138124803,
+     "wall_s": 7.318137830123305,
+     "tokens": 2048,
+     "cached_tokens": [
+      {
+       "cached_tokens": 0
+      },
+      {
+       "cached_tokens": 0
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "host_sampled_share": null
+}
