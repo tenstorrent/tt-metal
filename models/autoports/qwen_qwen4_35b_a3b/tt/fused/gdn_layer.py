@@ -99,6 +99,20 @@ def link_resident(progs):
     return n
 
 
+def link_decoder(dec):
+    """Link the resident HC blob along each trace of a tt.fused.decoder.Qwen4Decoder (call before capture). The
+    program list entries are (name, callable); a layer program's callable is `lambda p=p: p.run(..)` or a bound
+    p.run. Programs without resident-blob support (PLE, LM head, ...) cut the chain. Returns links per trace."""
+
+    def obj(f):
+        o = getattr(f, "__self__", None)
+        if o is None and getattr(f, "__defaults__", None):
+            o = f.__defaults__[0]
+        return o if hasattr(o, "res_tag") else None
+
+    return [link_resident([obj(f) for _, f in seq]) for seq in (dec.prog_a, dec.prog_b, dec.prog_bl) if seq]
+
+
 def dev(t, md, fmt=ttnn.bfloat16, shard=False, layout=ttnn.TILE_LAYOUT):
     mapper = ttnn.ShardTensorToMesh(md, dim=0) if shard else ttnn.ReplicateTensorToMesh(md)
     x = ttnn.from_torch(t, dtype=fmt, layout=layout, mesh_mapper=mapper)
