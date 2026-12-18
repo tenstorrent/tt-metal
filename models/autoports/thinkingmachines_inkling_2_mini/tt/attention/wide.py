@@ -43,6 +43,8 @@ def launch(
     fused_exp=False,
     native_pack=False,
     stable_pv=False,
+    row_softmax=False,
+    twin_pv=False,
 ):
     grouped = grouped or shared_pages
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
@@ -94,6 +96,10 @@ def launch(
             flags.append(("INK_NATIVE_PACK", "1"))
         if stable_pv:
             flags.append(("INK_STABLE_PV", "1"))
+        if row_softmax:
+            flags.append(("INK_ROW_SOFTMAX", "1"))
+        if twin_pv:
+            flags.append(("INK_TWIN_PV", "1"))
         if resident:
             flags.append(("INK_RESIDENT_ATTN", "1"))
         if shared_pages:

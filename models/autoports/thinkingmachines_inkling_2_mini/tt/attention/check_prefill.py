@@ -67,6 +67,8 @@ def check(
     fused_exp=False,
     native_pack=False,
     stable_pv=False,
+    row_softmax=False,
+    twin_pv=False,
     last_position=False,
     tail=False,
 ):
@@ -162,6 +164,8 @@ def check(
             fused_exp=fused_exp,
             native_pack=native_pack,
             stable_pv=stable_pv,
+            row_softmax=row_softmax,
+            twin_pv=twin_pv,
             full=full,
             wide=wide,
             audit=audit,
@@ -332,6 +336,8 @@ def main():
     parser.add_argument("--fused-exp", action="store_true")
     parser.add_argument("--native-pack", action="store_true")
     parser.add_argument("--stable-pv", action="store_true")
+    parser.add_argument("--row-softmax", action="store_true")
+    parser.add_argument("--twin-pv", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--tail", action="store_true")
@@ -404,11 +410,15 @@ def main():
                     fused_exp=args.fused_exp,
                     native_pack=args.native_pack,
                     stable_pv=args.stable_pv,
+                    row_softmax=args.row_softmax,
+                    twin_pv=args.twin_pv,
                     **opts,
                 )
                 if (
                     args.tail
                     or args.stable_pv
+                    or args.row_softmax
+                    or args.twin_pv
                     or args.native_pack
                     or args.shared_pages
                     or args.sfpu_masked

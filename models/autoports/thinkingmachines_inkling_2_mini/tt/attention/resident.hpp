@@ -15,7 +15,11 @@ namespace ckernel::sfpu {
 template <unsigned Bands>
 inline void ink_row_peak() {
     using namespace sfpi;
+#ifdef INK_ROW_SOFTMAX
+#pragma GCC unroll 1
+#else
 #pragma GCC unroll 4
+#endif
     for (unsigned band = 0; band < Bands; ++band) {
         vFloat a = dst_reg[0];
         vFloat b = dst_reg[1];
@@ -43,10 +47,39 @@ inline void ink_row_peak() {
         // back to pack in its otherwise-unused adjacent face.
         dst_reg[136] = peak;
         dst_reg[137] = peak;
+#ifdef INK_ROW_SOFTMAX
+        // Hoist three constants into LRegs in the native conversion
+        // path. Explicit RNE needs one of them for its low bit.
+        auto scale = sfpi::abs(vFloat(-0.08838834764831845f / (1u << 18)));
+        auto c2 = sfpi::abs(vFloat(-0.16666505f));
+#ifdef INK_NATIVE_PACK
+        auto c3 = sfpi::abs(vFloat(-0.49998869f));
+#else
+        constexpr float c3 = 0.49998869f;
+#endif
+        // One register holds eight even or odd columns for four rows.
+        // The two parities fold independently in the same 16-lane order
+        // as the original RVV denominator. Keep the peak and running sum
+        // in SFPU registers until the last face.
+#pragma GCC unroll 2
+        for (unsigned parity = 0; parity < 2; ++parity) {
+            vFloat mass = 0.f;
+#pragma GCC unroll 8
+            for (unsigned face = 0; face < 8; ++face) {
+                unsigned delta = face / 2 * 32 + face % 2 * 8 + parity;
+                vFloat qk = dst_reg[delta];
+                vFloat p = ink_exp_probability(qk, peak, scale, c2, c3);
+                mass = mass + p;
+                dst_reg[delta] = ink_probability_word(p);
+            }
+            dst_reg[128 + parity] = mass;
+        }
+#else
         dst_reg[160] = peak;
         dst_reg[161] = peak;
         dst_reg[168] = peak;
         dst_reg[169] = peak;
+#endif
         dst_reg++;
         dst_reg++;
     }
@@ -91,6 +124,10 @@ inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned stat
     peaks.wait_front(1);
     sdpa_load_fp32<BroadcastType::COL>(max_a, 0, 5);
     peaks.pop_front(1);
+#ifdef INK_ROW_SOFTMAX
+    ink_scaled_exp_init();
+    ink_row_peak_tile();
+#else
     binop_with_scalar_tile_init();
 #ifdef INK_FUSED_EXP
     ink_row_peak_tile();
@@ -113,6 +150,7 @@ inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned stat
     ink_accumulate_probability_tile<1>();
     ink_accumulate_probability_tile<2>();
     ink_accumulate_probability_tile<3>();
+#endif
     tile_regs_commit();
     pr.reserve_back(4);
     totals.reserve_back(1);

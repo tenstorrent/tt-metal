@@ -46,6 +46,8 @@ def run(
     fused_exp=False,
     native_pack=False,
     stable_pv=False,
+    row_softmax=False,
+    twin_pv=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -85,6 +87,10 @@ def run(
         raise ValueError("Native rounding requires probability casting")
     if stable_pv and not sfpu_accum:
         raise ValueError("Stable PV requires SFPU stripe accumulation")
+    if twin_pv and not sfpu_accum:
+        raise ValueError("Dual PV updates require SFPU stripe accumulation")
+    if row_softmax and not fused_exp:
+        raise ValueError("The row softmax requires fused exponential")
     if resident and not (sfpu_accum and sfpu_cast and sfpu_shift):
         raise ValueError("Resident scores require SFPU accumulation, shifting and casting")
     if shared_pages and not (wide and fixed and dynamic and not paired and not grouped):
@@ -156,6 +162,8 @@ def run(
             fused_exp,
             native_pack,
             stable_pv,
+            row_softmax,
+            twin_pv,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

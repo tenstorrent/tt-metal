@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Isolate wide attention experiments against the original fixed schedule."""
 
+import argparse
 import os
 from pathlib import Path
 
@@ -55,7 +56,61 @@ def compare(mesh, checkpoint, data, visit, failures):
             failures.append((visit, label, str(failure)))
 
 
+def timing(mesh, checkpoint, data, failures):
+    # One wave of 96 workers on a real 256-page physical prefix. Compare
+    # every optional change with the ordinary fixed schedule.
+    args = mesh, checkpoint, data, 5, 32768, 512
+    common = dict(
+        wide=True,
+        fixed=True,
+        dynamic=True,
+        poly_exp=True,
+        low_wo=True,
+        low_gate=True,
+        low_rel=True,
+        precise_history=True,
+        fp16_kv=True,
+        profile=True,
+    )
+    base = dict(
+        dense=True,
+        sfpu_exp=True,
+        sfpu_cast=True,
+        sfpu_shift=True,
+        sfpu_accum=True,
+        sfpu_masked=True,
+        resident=True,
+        shared_pages=True,
+    )
+    rows = dict(fused_exp=True, row_softmax=True)
+    cases = {
+        "resident": {},
+        "independent": dict(shared_pages=False),
+        "fused": dict(fused_exp=True),
+        "native": dict(native_pack=True),
+        "twin": dict(twin_pv=True),
+        "stable": dict(stable_pv=True),
+        "row": rows,
+        "row twin": dict(**rows, twin_pv=True),
+        "row twin native": dict(**rows, twin_pv=True, native_pack=True),
+    }
+    print("timing baseline", flush=True)
+    baseline = check(*args, **common)
+    for label, changes in cases.items():
+        print("timing", label, flush=True)
+        try:
+            output = check(*args, **common, **(base | changes))
+            torch.testing.assert_close(output, baseline, atol=0, rtol=0)
+            print("exact", label, flush=True)
+        except AssertionError as failure:
+            print("failed", label, str(failure), flush=True)
+            failures.append((label, str(failure)))
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--timing", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -66,9 +121,12 @@ def main():
     )
     failures = []
     try:
-        for visit in (0, 5):
+        for visit in (5,) if args.timing else (0, 5):
             data = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, mmap=True)
-            compare(mesh, ckpt, data, visit, failures)
+            if args.timing:
+                timing(mesh, ckpt, data, failures)
+            else:
+                compare(mesh, ckpt, data, visit, failures)
     finally:
         ttnn.close_mesh_device(mesh)
     if failures:

@@ -5,7 +5,11 @@
 namespace ckernel::sfpu {
 template <unsigned Tile>
 inline void ink_rescale_pv() {
+#ifdef INK_TWIN_PV
+    constexpr unsigned prior = (4 - Tile) * 32;
+#else
     constexpr unsigned prior = (6 - Tile) * 32;
+#endif
     constexpr unsigned gain = (7 - Tile) * 32;
 #pragma GCC unroll 8
     for (unsigned i = 0; i < 8; ++i) {
@@ -13,6 +17,11 @@ inline void ink_rescale_pv() {
         sfpi::vFloat g = sfpi::dst_reg[gain];
         sfpi::vFloat value = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = p * g + value;
+#ifdef INK_TWIN_PV
+        sfpi::vFloat p1 = sfpi::dst_reg[prior + 32];
+        sfpi::vFloat value1 = sfpi::dst_reg[32];
+        sfpi::dst_reg[32] = p1 * g + value1;
+#endif
         sfpi::dst_reg++;
     }
 }
@@ -31,7 +40,22 @@ namespace ink::attn::wide {
 // The previous visit to this stripe precedes 31 other PV writes.
 template <unsigned Tile>
 inline void update_stripe(unsigned start) {
+#ifdef INK_TWIN_PV
+    // The four new PV tiles occupy DST 0..3, with row factors in 7.
+    // Stage two previous tiles per unary copy setup in DST 4..5.
+    static_assert(Tile == 0 || Tile == 2);
+    using Operand = ckernel::experimental::LLKOperand<DataFormat::Float32, ckernel::DEFAULT_TENSOR_SHAPE>;
+    const auto& cb = get_local_cb_interface(24);
+    const auto src = cb.fifo_rd_ptr - 1 + cb.fifo_page_size * (start + Tile);
+    const Operand first(src);
+    ckernel::experimental::reconfig_data_format_srca(first);
+    ckernel::experimental::unary_bcast_init<BroadcastType::NONE>(first);
+    ckernel::experimental::unary_bcast_tile<BroadcastType::NONE>(first, 4);
+    ckernel::experimental::unary_bcast_tile<BroadcastType::NONE>(Operand(src + cb.fifo_page_size), 5);
+    reconfig_data_format_srca(24);
+#else
     sdpa_load_fp32(24, start + Tile, 6);
+#endif
     binop_with_scalar_tile_init();
     ink_rescale_pv_tile<Tile>();
 }
@@ -61,9 +85,13 @@ inline void ordered_pv(unsigned distance) {
         prior.pop_front(1);
         if (!stable) {
             update_stripe<0>(start);
+#ifndef INK_TWIN_PV
             update_stripe<1>(start);
+#endif
             update_stripe<2>(start);
+#ifndef INK_TWIN_PV
             update_stripe<3>(start);
+#endif
         }
     }
     tile_regs_commit();

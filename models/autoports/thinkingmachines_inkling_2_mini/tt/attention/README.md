@@ -294,3 +294,14 @@ INK_LOW_REL INK_PRECISE_HISTORY INKLING_LOW_WO INKLING_LOW_GATE
 Resident scores need SFPU casting, shifting and accumulation. Shared reads need dynamic metadata. Static graph validation keeps the existing read schedule. Paired visits skip both options. The measured run used E6M9 history, unpaired FP16-A cache and two-term gate, relative profile and context. The graph integration estimate was .04 h and actual .02 h.
 
 The b98140b7419 solo local probe took .013 device h against .02 h estimated. At 128 tokens the baseline, prefetch and prefetch plus `INK_HALF_RNE` timings were 37.25, 38.31 and 35.99 µs. At 32768 they were 41.74, 40.26 and 39.24 µs. Position 0 differed in one of 8960 prologue values. A CPU replay found exactly one halfway tie among Q values, rank 3 column 277, with FP32 bits 0x3e2f9000. The explicit conversion produced 87.75 after scaling, while the difference observed on hardware corresponds to 87.8125 despite `csrwi vxrm,1` in the disassembly. Keep this optional narrowing experiment out of the exact path.
+
+### Fewer SFPU passes on old global pages
+
+Two standalone options target the 17.2 thousand cycles per 128-key page implied by the measured 4096 to 32768 slope. `--row-softmax` requires `--fused-exp`. The SFPU keeps one peak for each four-row group and sums eight faces in the original order as each set of probabilities is encoded. Even and odd columns stay separate until the existing RVV horizontal sum. The `--twin-pv` option requires `--sfpu-accum`. It stages two prior FP32 tiles at a time, sharing a broadcast correction and an unpack setup across both. Neither option adds L1 buffers.
+
+The `tt.attention.stages --timing` diagnostic uses one 512-row wave with 32768 preceding tokens from the long visit-5 fixture. It compares each change separately against the original fixed schedule, reports all exact differences and raises if any failed. Test `--tail` independently with the winning settings to measure the 8192-page loop. Repeated pages strongly favor `--stable-pv`, so omit that option from the tail timing.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Fused row softmax | 0.12 | 0.04 | Holding three extra constants overflowed LRegs with explicit RNE. Holding two passed all offline builds. The native conversion still fits three. |
+| Two-tile PV updates and isolated timing | 0.10 | 0.04 | Offline unpack, math, RVV pack and DMA builds passed with both probability encodings. Device checks pending. |
