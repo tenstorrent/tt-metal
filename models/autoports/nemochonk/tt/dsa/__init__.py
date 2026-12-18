@@ -19,6 +19,7 @@ class Fragment:
     kernels: list
     semaphores: list
     exchange: object | None = None
+    norm_peers: list | None = None
 
 
 def bind(
@@ -45,6 +46,7 @@ def bind(
     groups=1,
     chronological=False,
     timing=None,
+    norm=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -173,6 +175,22 @@ def bind(
     if index_mode in ("window", "dual", "tp"):
         cache_options.append(("WINDOW_INDEX", "1"))
 
+    norm_args = [[] for _ in workers]
+    if norm is not None:
+        assert batch == 16 and groups == 4
+        params, rows, src, dst, readers = norm
+        assert len(rows) == 16 and len(readers) == 6
+        for i in range(32):
+            norm_args[i] = [params.buffer_address()]
+            if i < 16:
+                norm_args[i] += [rows[i], src, dst, *readers]
+        lane_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers[:32]])
+        join_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers[:33]])
+        for i, n in enumerate((1, 3, 3, 3, 1, 3, 3, 1, 3), start=50):
+            cbs.append(cb(i, n, fp if 54 <= i <= 57 else ttnn.bfloat16, lane_grid))
+        semaphores.append(ttnn.SemaphoreDescriptor(15, ttnn.CoreType.WORKER, join_grid, 0))
+        cache_options.append(("DSA_BATCH_NORM", "1"))
+
     def group(core):
         return int(dual and (core.x + core.y) % 3 != 0)
 
@@ -196,6 +214,7 @@ def bind(
             *(a.buffer_address() for a in tensors),
             selected.buffer_address() if selected is not None else 0,
             exchange.xy if exchange else 0,
+            *norm_args[i],
         ]
         write_rt[group(core)][core.x][core.y] = [
             i,
@@ -208,6 +227,9 @@ def bind(
     ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]
     for tensor in tensors:
         ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
+
+    if norm is not None:
+        ct.extend(ttnn.TensorAccessorArgs(params).get_compile_time_args())
 
     def kernel(name, compile_args, runtime_args, config, grid=cores):
         return ttnn.KernelDescriptor(
@@ -251,4 +273,4 @@ def bind(
                 kernel("write.cpp", write_ct, write_rt[which], writer, grid),
             ]
         )
-    return Fragment(peers[::per_group], cbs, kernels, semaphores, exchange)
+    return Fragment(peers[::per_group], cbs, kernels, semaphores, exchange, peers[:32] if norm is not None else None)

@@ -22,6 +22,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
     striped = not sparse and stage.striped
+    gather = sparse and batch == 16 and stage.batch_mode >= 1
     waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
     local = striped and batch == 16 and getattr(stage, "local_input", False)
@@ -49,6 +50,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     mixed = b.mixed
     if sparse:
         fragment, mem, signals, state = stage.fragment_batch(involved, projected, mixed, b, peers, batch)
+        norm_peers = stage.norm_peers
         ready = stage.ready
         done = stage.done
         involved = involved.merge(stage.grid)
@@ -130,8 +132,10 @@ def bind_mixer(layer, b, site, res, out, batch):
             b.partial.buffer_address(),
             *(stage.xy if sparse else (0, 0)),
             *b.rows[:batch],
-            *(peers if striped else []),
+            *(peers if striped or gather else []),
             *(ready if local else []),
+            *(norm_peers[:16] if sparse and norm_peers and idx == 0 else []),
+            *(norm_peers[16:] if sparse and norm_peers and idx >= 22 else []),
             *gates,
         ]
 
@@ -161,7 +165,10 @@ def bind_mixer(layer, b, site, res, out, batch):
             + (ttnn.TensorAccessorArgs(profile).get_compile_time_args() if timing else []),
             runtime_args=wt,
             defines=(
-                [("INDEXER", "1")] + timing
+                [("INDEXER", "1")]
+                + timing
+                + ([("DSA_GATHER", "1")] if gather else [])
+                + ([("DSA_BATCH_NORM", "1")] if norm_peers else [])
                 if sparse
                 else flush
                 + timing

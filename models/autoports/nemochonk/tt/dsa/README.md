@@ -396,3 +396,16 @@ Across eight layers the up and down paths take 1.905 and 1.776 ms around
 38.45 µs weights, 65.54 µs index keys under four-way ownership and 65.54 µs KV.
 Target 380–500 µs/layer by sharing the gather across projection cores, doing
 norm concurrently across users and reducing serialized attention waves.
+
+B16 schedule 1 gathers each raw or normalized input stripe on one core before
+broadcasting packed tiny tiles to peers by ordinary NoC writes. Requests to
+the boundary fall from 73,728 to 6,144 for input and from 24,576 to 1,024
+for output projection. Same arithmetic, 2.78 MiB of extra NoC forwarding.
+Keep schedule 0 as an exact output control.
+
+In schedule 2, DSA workers 0–15 and 16–31 normalize one query and one
+key each before reading the page tables. Worker 32 notifies the boundary
+after receiving all 16 key completions. The norm uses the existing three-tile
+reduction over the same repeated values as the serial version. Additional
+scratch per helper is 58 KiB. This removes a serial dependency spanning 16
+rows without changing storage precision or the order of accumulation.

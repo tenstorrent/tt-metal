@@ -15,6 +15,7 @@ from ...reference.fp32 import Checkpoint, snapshot_path
 from ..attention import Attention, upload
 from ..check_dense import check
 from ..dense import Exchange, flat, ring
+from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..mixer import Mixer
 from ..probe import traced_us
 from . import cache as kv_format
@@ -96,7 +97,8 @@ def run(mesh, args):
             return bind_mixer(layer, boundary, site, res, out, args.batch)
 
         reference = None
-        for mode, tiled in product(args.modes, indices):
+        for mode, tiled, schedule in product(args.modes, indices, args.schedules):
+            layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
             layer.stage.cache = (pos, table, cache, indices[tiled], 32)
             with patch.object(kv_format, "TILED_INDEX", tiled):
@@ -104,7 +106,7 @@ def run(mesh, args):
                 other, _, _ = bind(1)
             us = traced_us(mesh, lambda: (op(), other()), group=2 if p > 131072 else 8) / 2
             print(
-                f"DSA layer={i} B{args.batch} pos={p} mode={mode} compressed={args.compressed} tiled={tiled} us={us:.3f}"
+                f"DSA layer={i} B{args.batch} pos={p} mode={mode} schedule={schedule} compressed={args.compressed} tiled={tiled} us={us:.3f}"
             )
             if args.profile:
                 marks = torch.stack(
@@ -174,6 +176,7 @@ def main():
         default=["window", "dual"],
     )
     parser.add_argument("--batch", type=int, choices=(1, 16), default=1)
+    parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
@@ -190,7 +193,12 @@ def main():
     }
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=64000000,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
+    )
     try:
         run(mesh, args)
     finally:

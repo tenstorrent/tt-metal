@@ -2,6 +2,9 @@
 #include "noc.hpp"
 #include "index_cache.hpp"
 #include "cache_io.hpp"
+#ifdef DSA_BATCH_NORM
+#include "norm_io.hpp"
+#endif
 
 #ifdef SHARE_TABLE
 namespace dsa {
@@ -42,6 +45,9 @@ void kernel_main() {
     constexpr auto ta = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
     constexpr auto ka = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
     constexpr auto ia = TensorAccessorArgs<ka.next_compile_time_args_offset()>();
+#ifdef DSA_BATCH_NORM
+    normalize_index(TensorAccessorArgs<ia.next_compile_time_args_offset()>(), stride);
+#endif
     const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(73), pos_bytes);
     const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(74), table_bytes);
     const auto cache = TensorAccessor(ka, get_arg_val<uint32_t>(75), packed_kv::bytes);

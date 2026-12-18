@@ -5,6 +5,18 @@
 
 uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); }
 
+#ifdef INDEXER
+void begin_norm([[maybe_unused]] uint32_t which) {
+#ifdef DSA_BATCH_NORM
+    for (uint32_t u = 0; u < 16; ++u) {
+        noc_semaphore_inc(remote(get_arg_val<uint32_t>(7 + 16 + 24 + u), get_semaphore(15)), 1);
+    }
+#else
+    noc_semaphore_inc(remote(get_arg_val<uint32_t>(5 + which), get_semaphore(2)), 1);
+#endif
+}
+#endif
+
 void kernel_main() {
     Markers stamps;
     stamps.mark(0);
@@ -29,14 +41,60 @@ void kernel_main() {
         stamps.mark(1 + 5 * pass);
 #ifdef INDEXER
         if (!pass && !slot) {
-            noc_semaphore_inc(remote(get_arg_val<uint32_t>(5), get_semaphore(2)), 1);
+            begin_norm(0);
             noc_async_atomic_barrier();
         }
         if (!pass && slot >= 16 && slot < 22) {
-            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+#ifdef DSA_BATCH_NORM
+            constexpr uint32_t n = 16;
+#else
+            constexpr uint32_t n = 1;
+#endif
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), n);
         }
 #endif
         stamps.mark(2 + 5 * pass);
+#ifdef DSA_GATHER
+        // Raw x and normalized x have disjoint consumer groups. All workers
+        // consume the down input. Only 16 readers touch the leader on down.
+        static_assert(users == 16 && dk == 32 && down == 4 && rows == 8);
+        constexpr uint32_t workers = 24, peers = 7 + users;
+        const bool normalized = slot >= 16 && slot < 22;
+        const uint32_t tiles = pass ? 2 : normalized ? 16 : 6;
+        const uint32_t stripe = pass || !normalized ? slot : slot - 16;
+        const uint32_t begin = stripe * tiles;
+        if (begin < kt) {
+            for (uint32_t u = 0; u < users; ++u) {
+                const auto xy = get_arg_val<uint32_t>(7 + u);
+                const auto base = pass ? remote(leader, src + u * kt * 64) : remote(xy, src);
+                const auto tile = get_write_ptr(x) + (u / rows) * kt * rows * 64 + (u % rows) * 32;
+                for (uint32_t f = 2 * begin; f < (begin + tiles) * 2; ++f) {
+                    noc_async_read_one_packet(base + f * 32, tile + f * rows * 32, 32);
+                }
+            }
+            noc_async_read_barrier();
+            auto target = [=](uint32_t i) { return pass || (i >= 16 && i < 22) == normalized; };
+            for (uint32_t g = 0; g < groups; ++g) {
+                const auto p = get_write_ptr(x) + (g * kt + begin) * rows * 64;
+                for (uint32_t d = 1; d < workers; ++d) {
+                    const auto i = (slot + d) % workers;
+                    if (target(i)) {
+                        noc_async_write(p, remote(get_arg_val<uint32_t>(peers + i), p), tiles * rows * 64);
+                    }
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t i = 0; i < workers; ++i) {
+                if (target(i)) {
+                    noc_semaphore_inc(remote(get_arg_val<uint32_t>(peers + i), get_semaphore(0)), 1);
+                }
+            }
+            noc_async_atomic_barrier();
+        }
+        // Sem 0 on a projection worker counts completed stripes cumulatively.
+        auto done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+        noc_semaphore_wait_min(done, (normalized ? 6 : 16) + 16 * pass);
+#else
         for (uint32_t u = 0; u < users; ++u) {
             const auto xy = get_arg_val<uint32_t>(7 + u);
             uint64_t base = pass ? remote(leader, src + u * kt * 64) : remote(xy, src);
@@ -46,6 +104,7 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
+#endif
         cb_push_back(x, kt * groups);
         stamps.mark(3 + 5 * pass);
         cb_wait_front(y, cols * groups);
@@ -69,7 +128,7 @@ void kernel_main() {
         stamps.mark(5 + 5 * pass);
 #ifdef INDEXER
         if (!pass && slot >= 22) {
-            noc_semaphore_inc(remote(get_arg_val<uint32_t>(6), get_semaphore(2)), 1);
+            begin_norm(1);
         } else
 #endif
         {
