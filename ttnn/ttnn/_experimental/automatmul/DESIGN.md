@@ -13207,6 +13207,31 @@ scratchpad/gcb/scripts_gcb, jobs scratchpad/gcb/jobs.txt).
   - Price vs measured: priced t_us (9.6 us QB2 [2048, 2048] ring 16) is far under the measured per-call time (57-60 us
     on QB2 at any size up to 8.9 MB): the prefetcher's own per-layer cost (its DRAM reader at ~110 GB/s and the
     end-of-layer barrier) is not in plan_gcb. Open (GCB-1); no pick depends on it (one program shape, no alternative).
+  - **GCB-1 priced (GCB5, 2026-12-18; QB2 293806, gcb1_probe.py: tt-metal's dram_prefetcher kernels with zones on every
+    8th block, 12 Llama shapes, rpb 8, ring 64, one-slice GCB, performance mode).** Per block, medians in cycles:
+    | mechanism | zone | KB 1 | KB 2 | KB 4 (W 1 / 2) |
+    |---|---|---|---|---|
+    | writer: wait for the staged block | PF_W_WAIT | 32 | 33 | 32 |
+    | writer: reserve every receiver's slot (one poll of each receiver's acked count) | PF_W_RES | 202 | 202 | 201 |
+    | writer: per receiver its target, its KB row writes, its credit atomic | PF_W_WR | 1253 | 1528 | 1936 / 2066 |
+    | writer: flush | PF_W_FL | 43 | 44 | 45 |
+    | reader: issue a block's reads | PF_R_ISS | 97-236 | 236-455 | 236 / 470 |
+    | reader: wait for the previous block's reads | PF_R_BAR | 49 | 49 | 49 |
+    | reader: wait for two free staging slots (of 3) | PF_R_RES | 1022-1170 | 1105-1295 | 1710 / 1634 |
+    | writer period (consecutive zoned blocks / 8) | | 1497-1498 | 1771-1829 | 2180 / 2310 |
+    W does not move PF_W_WR (1, 2, 4 tiles: 1253-1254 at KB 1): the writes are issue-bound, not NIU-bound. PF_W_WR =
+    rpb (128 + 28.5 KB): a receiver costs its NoC target state and its credit atomic (128), a row write its issue (28.5);
+    PF_W_RES = rpb x 25.3. The reader waits for the writer every block (PF_R_RES ~ the period less its own ~300), so the
+    3-slot staging and the DRAM channel (rpb x the slice per block, 8.7-17 KB, 185-370 cycles at CH_GBPS) are not the
+    pace. The end-of-layer barrier (PF_W_LBAR) in this eager probe is the host's gap to the next call (220-290 k
+    cycles), not a device term; traced, it is the last block's compute and one ack after the last arrival.
+    plan_gcb's t_stream: R x max(writer period, channel, NIU) + the last block's compute + the pack + a round trip, the
+    writer period = 75 + rpb (25.3 + 128 + 28.5 KB) (the measured constants as named terms: PF_BLK, PF_RES_RCV,
+    PF_WR_RCV, PF_WR_ROW). Priced vs the probe's periods: 1530 / 1757 / 2211 against 1498 / 1771-1829 / 2180-2310
+    (-4..+2 %). Open (GCB5-2): the traced ABBA per-call times (QB2 290141: 1B_QKV 57.18 us = 1206 cycles per block at
+    1.35 GHz; 70B_FF1_8d 101.40 us = 2139) are 7-20 % under the profiled periods: the profiler build slows the writer's
+    loop (the zones run on 1 block in 8 only); the price follows the profiled loop until a zone-free measure of it
+    (e.g. a stamp per layer) splits that. No pick depends on it.
 - Race (gcb_race.py: two weights alternating in the prefetcher's address list, one-slice GCB, posted prefetcher, a
   trace of 500 calls each copied out, replayed after each push): Galaxy 100k calls as built 0 bad, 100k with GCB_SWAP
   (consumer NoC1, gather NoC0) 0 bad; GCB_PLANT 4990 / 5000 bad, its bad calls' K blocks fitted to the other weight's
