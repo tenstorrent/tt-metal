@@ -56,6 +56,16 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--standin", action="store_true")
     parser.add_argument("--speed", action="store_true")
+    parser.add_argument("--speed-buckets", action="store_true", help="Measure 2, 4 and 8 users at 4096 tokens.")
+    parser.add_argument(
+        "--extra-point",
+        type=int,
+        nargs=2,
+        action="append",
+        metavar=("USERS", "LENGTH"),
+        default=[],
+        help="An additional cold TTFT and 128-token decode measurement. Repeatable.",
+    )
     parser.add_argument("--cold-lengths", action="store_true", help="Also measure one user at 2K, 8K and 32K")
     parser.add_argument("--speed-long", action="store_true", help="Include 32K and B16 at 4K and 32K.")
     parser.add_argument("--controls", type=Path, help="Directory of offline generator controls.")
@@ -70,7 +80,10 @@ def main():
     args, extra = parser.parse_known_args()
     if args.accepted and not args.controls:
         parser.error("Use --accepted with --controls")
-    if args.standin and (args.evaluation or args.controls or args.speed or args.speed_long or args.cold_lengths):
+    sweep = args.speed or args.speed_long or args.cold_lengths or args.speed_buckets or args.extra_point
+    if any(not (1 <= users <= 16 and 1 <= length <= 1048576 - 128) for users, length in args.extra_point):
+        parser.error("Extra points must fit the TP4 model with 128 output tokens")
+    if args.standin and (args.evaluation or args.controls or sweep):
         parser.error("Only run measurement and evaluation on the checkpoint")
     tti = args.tti.resolve()
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tti / "tt-inference-server", text=True).strip()
@@ -104,16 +117,21 @@ def main():
             rc = run_tests(tti, name, url, output)
             previous = read_counts(counts)
             print("TTI sampling", previous, flush=True)
-            if args.speed or args.speed_long or args.cold_lengths:
-                from .speed import measure
+            if sweep:
+                from .speed import measure, metrics, report_delta
 
                 points = [(1, 128, 3), (16, 128, 1), (1, 4096, 1)]
                 if args.speed_long or args.cold_lengths:
                     points.extend([(1, 2048, 1), (1, 8192, 1), (1, 32768, 1)])
                 if args.speed_long:
                     points.extend([(16, 4096, 1), (16, 32768, 1)])
+                if args.speed_buckets:
+                    points.extend((n, 4096, 1) for n in (2, 4, 8))
+                points.extend((batch, length, 1) for batch, length in args.extra_point)
                 for batch, length, trials in points:
-                    measure(url, batch, length, 128, trials)
+                    before = metrics(url)
+                    result = measure(url, batch, length, 128, trials)
+                    report_delta(before, metrics(url), result, trials)
                     current = read_counts(counts)
                     print("speed sampling", batch, length, {k: v - previous[k] for k, v in current.items()}, flush=True)
                     previous = current

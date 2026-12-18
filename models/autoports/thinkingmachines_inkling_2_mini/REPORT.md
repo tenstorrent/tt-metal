@@ -1,4 +1,4 @@
-Current item: measure intermediate batch sizes and the largest cold requests through vLLM | started 2026-12-18 21:29:10 UTC | next: estimate SWE concurrency under the 3000 s task limit | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: estimate evaluation throughput under the SWE-bench task deadline | started 2026-12-18 21:30:39 UTC | next: select concurrency from intermediate served rates | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 21:12:48 UTC
+## Run cost at 2026-12-18 21:30:39 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$526.1171 API-equivalent · 985,130,362 tokens
+$535.9818 API-equivalent · 1,002,808,728 tokens
 
-5.8383 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+6.1356 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 976935350 | 969160743 | 0 | 1874839 | 978810189 | 524.8547 | 26.7924 |
+| gpt-6.3-astra | 994577977 | 986622043 | 0 | 1910578 | 996488555 | 534.7194 | 27.7158 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 983219216 | 975302036 | 0 | 1911146 | 985130362 | 526.1171 | 5.8383 |
+| Total (elapsed) | 1000861843 | 992763336 | 0 | 1946885 | 1002808728 | 535.9818 | 6.1356 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 393846441 | 390581563 | 0 | 707907 | 394554348 | 210.6679 | 5.8383 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 231242880 | 229398734 | 0 | 457713 | 231700593 | 124.8212 | 5.8063 |
+| main | 409605412 | 406161104 | 0 | 742880 | 410348292 | 219.7341 | 6.1356 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 233126536 | 231280493 | 0 | 458479 | 233585015 | 125.6197 | 6.0306 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
 | 01a289ca-11b7-7012-896e-48a6b72368d1 | 190983007 | 189575353 | 0 | 401535 | 191384542 | 103.1528 | 5.2434 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
 | 01a28aa4-54ba-7a53-99c7-be1f012b404c | 47019157 | 46607884 | 0 | 116228 | 47135385 | 26.5825 | 1.3143 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.6213 |
-| Total (elapsed) | 983219216 | 975302036 | 0 | 1911146 | 985130362 | 526.1171 | 5.8383 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.0230 |
+| Total (elapsed) | 1000861843 | 992763336 | 0 | 1946885 | 1002808728 | 535.9818 | 6.1356 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -182,8 +182,16 @@ $526.1171 API-equivalent · 985,130,362 tokens
 | profile both reductions inside the full decoder including read, compute and store overlap | 1704932 | 1695183 | 0 | 4127 | 1709059 | 0.9211 | 0.0268 |
 | reduce repeated WO activation reads and group four projected rows per FPU instruction sequence | 4654798 | 4630567 | 0 | 7699 | 4662497 | 2.3540 | 0.0551 |
 | locate where controlled FP32 hidden replacements change subsequent routing and KL | 1832526 | 1823197 | 0 | 4728 | 1837254 | 0.9930 | 0.0412 |
-| attribute complete dynamic prefill traces to stages at every requested length | 4019054 | 4007303 | 0 | 7172 | 4026226 | 1.9838 | 0.0417 |
-| Total (elapsed) | 983219216 | 975302036 | 0 | 1911146 | 985130362 | 526.1171 | 5.8383 |
+| attribute complete dynamic prefill traces to stages at every requested length | 4019054 | 4007303 | 0 | 7172 | 4026226 | 1.9838 | 0.0452 |
+| cross-check cumulative stage bounds, suffix windows and marker costs | 440498 | 438532 | 0 | 1595 | 442093 | 0.2549 | 0.0091 |
+| measure router sensitivity on identical FP32 inputs across the 48 visits | 2923103 | 2915471 | 0 | 2590 | 2925693 | 1.3308 | 0.0247 |
+| balance the two fabric directions for prompt activation exchange | 1871018 | 1863357 | 0 | 4561 | 1875579 | 0.9891 | 0.0385 |
+| validate model-written outputs at 10K against independent FP32 scores | 1756624 | 1750552 | 0 | 2150 | 1758774 | 0.8348 | 0.0149 |
+| share stationary QKV weight reads among four prompt groups and overlap setup | 3243599 | 3157488 | 0 | 6713 | 3250312 | 2.2204 | 0.0807 |
+| locate which visits propagate FP32 prefix errors into the 32K continuation | 2269812 | 2240662 | 0 | 4827 | 2274639 | 1.3225 | 0.0336 |
+| batch independent fresh prompts in a single fused prefill trace | 3459013 | 3424392 | 0 | 9999 | 3469012 | 2.0467 | 0.0683 |
+| measure intermediate batch sizes and the largest cold requests through vLLM | 1678960 | 1670846 | 0 | 3304 | 1682264 | 0.8654 | 0.0241 |
+| Total (elapsed) | 1000861843 | 992763336 | 0 | 1946885 | 1002808728 | 535.9818 | 6.1356 |
 
 <!-- /measured-costs -->
 
@@ -1774,3 +1782,5 @@ TT plugin submit_prefill forwards whole token batches, prompt lengths, start pos
 An opt-in dynamic control field uses a 16-bit request-start mask and a byte of padding per page. Current kernels receive only cold prompts of at most 2048 rows in this mode. Reset both short convolution rings and attention's three raw lags on these boundaries. Subtract the request base when counting reduction stripes, and keep physical addresses in the combined table. Skip writes to the padded suffix of each physical page. The diagnostic compares every live cache word at all visits on all ranks, every last-row logit and three decode steps against serial prefill on independent shuffled pages. The 512 independent single-page layouts and the mixed 16-page case passed host checks. The reader, writer, attention and convolution PACK builds passed. No change to serving selection.
 
 Plan a cold serving check at 2, 4 and 8 users on 4K prompts to budget concurrent evaluation (0.03 h harness, ~0.05 device h). Also measure the context boundary separately. With 128 outputs, 1,048,448 input tokens are the largest request at context 1,048,576. The initial 9232-block pool on 8a98e57bd17 cannot serve 16 such requests. Sixteen independent 65,408-token prompts plus 128 outputs need 8192 global pages, 5 × 16 × 9 active local pages and space for chunk allocation and the null block. Only attempt this point with sufficient headroom for a full 2048-row chunk and the hybrid allocator.
+
+601ca0035c2 (0.085 h to commit with one formatter correction) queues the integrated packed cache and logits checks. db6db974623 (0.031 h through hooks) queues the historical extent test, with three CPU tests passed. For the cold HTTP suite add an independent engine-histogram measurement and preemption counts. Require exactly one time-to-first-token observation and 127 inter-token observations per completion, while continuing to measure streamed response times. Isolate cold prompts using distinct cache salts and still require zero cached tokens. The histogram unit test rejects extra TTFT or inter-token observations. The archived SWE run has matching 139 and 58,013 counts.
