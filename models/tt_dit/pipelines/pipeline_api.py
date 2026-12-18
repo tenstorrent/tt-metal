@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _R_co = TypeVar("_R_co", covariant=True)
 
-# Every key the mesh_device fixture and ttnn.open_mesh_device take, at ttnn's default.
+# Every key a mesh is opened with (fabric settings and ttnn.open_mesh_device kwargs), at ttnn's default.
 BASE_DEVICE_PARAMS = {
     "l1_small_size": 0,
     "trace_region_size": 0,  # dynamic trace allocation
@@ -89,7 +89,9 @@ class _Pipeline(Protocol[_R_co]):
 class PipelineAPIMixin:
     @classmethod
     def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """Kwargs for ttnn.open_mesh_device so that create_pipeline(mesh_device) works on this shape.
+        """The settings to open this shape's mesh with, so that create_pipeline(mesh_device) works on it.
+
+        Fabric settings and ttnn.open_mesh_device kwargs; the mesh_device fixture consumes them.
 
         Three layers:
         1. `base_device_params()`: every key at ttnn's default, plus what all pipelines share.
