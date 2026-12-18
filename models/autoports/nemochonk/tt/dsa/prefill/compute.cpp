@@ -144,6 +144,28 @@ inline void score_maxima() {
 #endif
 #endif
 
+// Input Q and IQ share the first sixteen rows of each full tile
+// through CB53. CB54 provides the same view of PROBS. A full tile
+// advances the half-height descriptor by two pages. Only srcB changes
+// shape. Destination addresses, K traversal and pack formats stay full.
+template <uint32_t Input, bool Half>
+struct LeftOperand {
+    static constexpr uint32_t view = Half ? (Input == PROBS ? 54 : 53) : Input;
+    static constexpr uint32_t step = Half ? 2 : 1;
+
+    static ALWI void init(uint32_t right, uint32_t transpose = 0) {
+        if constexpr (Half) {
+            reconfig_tile_shape_srcb(view);
+        }
+        matmul_init(view, right, transpose);
+    }
+    static ALWI void restore() {
+        if constexpr (Half) {
+            reconfig_tile_shape_srcb(Input);
+        }
+    }
+};
+
 ALWI void rank_scores(
     uint32_t count, bool both, [[maybe_unused]] uint32_t shared_lo = 0, [[maybe_unused]] uint32_t shared_hi = 0) {
     tilize_rows<IQ_RM, IQ, 4>();
@@ -201,10 +223,17 @@ ALWI void rank_scores(
             cb_reserve_back(SECOND_LOGITS, 1);
         }
         tile_regs_acquire();
-        matmul_init(IQ, source, 1);
+#ifdef HALF_INDEX
+        static_assert(QUERIES == 4 && TOKENS == EPOCH);
+        using Left = LeftOperand<IQ, true>;
+#else
+        using Left = LeftOperand<IQ, false>;
+#endif
+        Left::init(source, 1);
         for (uint32_t d = 0; d < 4; ++d) {
-            matmul_tiles(IQ, source, d, d, 0);
+            matmul_tiles(Left::view, source, d * Left::step, d, 0);
         }
+        Left::restore();
         copy_init(WEIGHTS);
         copy_tile(WEIGHTS, 0, 1);
         binop_with_scalar_tile_init();
@@ -223,7 +252,9 @@ ALWI void rank_scores(
     cb_pop_front(IQ, 4);
 }
 
+template <bool Half = false>
 ALWI void qk(uint32_t n) {
+    using Left = LeftOperand<Q, Half>;
     tilize_rows<Q_RM, Q, 8>();
     cb_wait_front(MASK, 1);
     cb_reserve_back(SCORES, 64);
@@ -236,12 +267,13 @@ ALWI void qk(uint32_t n) {
         tilize_rows<DATA, block, 8, 4>();
         configure(block, Q, SCORES);
         tile_regs_acquire();
-        matmul_init(Q, block, 1);
+        Left::init(block, 1);
         for (uint32_t j = 0; j < 4; ++j) {
             for (uint32_t k = 0; k < 8; ++k) {
-                matmul_tiles(Q, block, k, 8 * j + k, j);
+                matmul_tiles(Left::view, block, k * Left::step, 8 * j + k, j);
             }
         }
+        Left::restore();
         if (i + 4 == n) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK);
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK, 0, 3);
@@ -258,10 +290,11 @@ ALWI void qk(uint32_t n) {
         tilize_rows<DATA, K_T, 8>();
         configure(K_T, Q, SCORES);
         tile_regs_acquire();
-        matmul_init(Q, K_T, 1);
+        Left::init(K_T, 1);
         for (uint32_t k = 0; k < 8; ++k) {
-            matmul_tiles(Q, K_T, k, k, 0);
+            matmul_tiles(Left::view, K_T, k * Left::step, k, 0);
         }
+        Left::restore();
         if (i + 1 == n) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK);
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK, 0, 0);
@@ -338,7 +371,9 @@ ALWI void softmax(uint32_t n) {
     cb_push_back(INV, 1);
 }
 
+template <bool Half = false>
 ALWI void pv(uint32_t n) {
+    using Left = LeftOperand<PROBS, Half>;
     for (uint32_t base = 0; base < n; base += 8) {
         tilize_rows<DATA, TILES, 8, 8>();
         const auto active = base + 8 <= n ? 8 : n - base;
@@ -356,12 +391,13 @@ ALWI void pv(uint32_t n) {
                 }
             }
             configure(TILES, PROBS, SUMS);
-            matmul_init(PROBS, TILES);
+            Left::init(TILES);
             for (uint32_t j = 0; j < active; ++j) {
                 for (uint32_t d = 0; d < 4; ++d) {
-                    matmul_tiles(PROBS, TILES, base + j, 8 * j + col + d, d);
+                    matmul_tiles(Left::view, TILES, (base + j) * Left::step, 8 * j + col + d, d);
                 }
             }
+            Left::restore();
             pack_result<SUMS, 4>();
         }
         if (base) {
@@ -436,9 +472,24 @@ void kernel_main() {
         for (uint32_t r = 0; r < nr; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);
             const auto n = index_tiles(length(start + row + 1));
+#ifdef HALF_ATTENTION
+            static_assert(ALL_HEADS && HEADS == 16 && LOCAL_ROWS == 1 && TOKENS == EPOCH);
+            if (dense) {
+                qk(n);
+            } else {
+                qk<true>(n);
+            }
+            softmax(n);
+            if (dense) {
+                pv(n);
+            } else {
+                pv<true>(n);
+            }
+#else
             qk(n);
             softmax(n);
             pv(n);
+#endif
         }
     }
 }

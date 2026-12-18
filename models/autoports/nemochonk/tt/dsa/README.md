@@ -1068,3 +1068,27 @@ table and attention gather checked 1200 partial and full launches,
 9,753,253 staged rows, 9,587,582 reads of K or V from peer scratch
 and 1,986,304 direct reads. All addresses matched the logical rows
 of the original 11,573,886 direct reads.
+
+### Use sixteen-row matrix operands for sparse attention
+
+Estimate 0.14 h for opt-in --half-index and --half-attention. The
+384-row Q4/S4 short path uses sixteen of 32 rows in every IQ tile
+and in sparse Q and probability tiles. With 256 cycles per full
+HiFi4 tile product, a 32K scan of four 128-channel Q rows costs
+at least 1024 × 256 / 1350 = 194.2 µs per worker. QK and PV together
+need another 1024 products. The Blackhole 16×32 input kernel runs
+eight recorded matrix instructions per fidelity instead of sixteen.
+Time saved is bounded by 97.1 µs per phase, or 0.253 µs/token for
+a 384-row window, less any savings hidden behind DRAM, tilization
+or selection. Try this together with local KV. Fully packed dense
+groups still need 32 rows. Preserve the same K traversal, full
+destination tile stride and unmodified softmax.
+
+Implementation and CPU verification took 0.03 h. Each of the two
+half-height views advances by two tiles per full page. Source geometry
+is restored after each product. A host mock ran 4,243,968 tile
+products for each of the grouped and individual QK loops. It verified
+all activation offsets, dimensions and output slots for all QK/PV
+row counts through 2048 and each shard length through 8192. The same
+DRAM and L1 buffers are used. Only a device run can verify the LLK's
+arithmetic and unpack reconfiguration.

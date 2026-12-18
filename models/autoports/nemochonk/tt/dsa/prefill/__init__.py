@@ -108,6 +108,8 @@ def bind(
     fast_scatter=False,
     share_short=False,
     local_kv=False,
+    half_index=False,
+    half_attention=False,
     row_max=False,
     multicast_halves=False,
     multicast_tiles=False,
@@ -300,6 +302,17 @@ def bind(
                     page_size=4096 if wide else 2048,
                 )
             )
+        # A single epoch starts both IQ and Q at the base of CB20.
+        # Their independent BF16 tile descriptors share the same alias.
+        if (index == 20 and (half_index or half_attention)) or (index == 18 and half_attention):
+            formats.append(
+                ttnn.CBFormatDescriptor(
+                    buffer_index=53 if index == 20 else 54,
+                    data_format=ttnn.bfloat16,
+                    page_size=1024,
+                    tile=ttnn.TileDescriptor(ttnn.Tile([16, 32])),
+                )
+            )
         target = shared if index == 9 else staging if index in (0, 1, 20) else cores
         if multicast_tiles and index in (39, 40):
             target = loader_cores
@@ -343,6 +356,13 @@ def bind(
         cache_options.append(("SPLIT_DIRECT", "1"))
     if split_kv:
         cache_options.append(("SPLIT_KV", "1"))
+    if half_index or half_attention:
+        assert short_direct and queries == shards == 4 and n == 96 and tokens == 384 and not paired
+        assert reuse[3] == reuse[11] == 20
+        if half_index:
+            cache_options.append(("HALF_INDEX", "1"))
+        if half_attention:
+            cache_options.append(("HALF_ATTENTION", "1"))
     if local_kv:
         assert split_kv and short_direct and queries == shards == 4 and n == 96 and tokens == 384
         assert not paired and kv.shape[-1] == 512 and pt_bytes <= 32768

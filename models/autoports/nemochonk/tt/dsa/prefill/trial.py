@@ -42,6 +42,8 @@ def main():
         "fast_scatter",
         "share_short",
         "local_kv",
+        "half_index",
+        "half_attention",
         "shared_strips",
         "down128",
         "prefetch_panels",

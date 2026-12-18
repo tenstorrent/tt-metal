@@ -74,6 +74,8 @@ def check(mesh, ckpt, args):
             pair.stage.prefetch_panels = False
             pair.stage.share_short = False
             pair.stage.local_kv = False
+            pair.stage.half_index = False
+            pair.stage.half_attention = False
             pair.stage.row_max = False
             pair.stage.multicast_halves = False
             pair.stage.multicast_tiles = False
