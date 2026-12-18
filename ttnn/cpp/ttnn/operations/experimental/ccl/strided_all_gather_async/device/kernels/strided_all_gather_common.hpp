@@ -35,6 +35,13 @@ FORCE_INLINE void advance_subchunk(
     tensor_row = subchunk_start_row + (new_subchunk_rows - 1);
 }
 
+// With TRANSPOSED_INPUT the input is [K / n, N] and the output [N, K]: the input's tile (k, n) is read as tile (n, k).
+#ifdef TRANSPOSED_INPUT
+constexpr bool transposed_input = true;
+#else
+constexpr bool transposed_input = false;
+#endif
+
 FORCE_INLINE int32_t get_chunk_tile(
     uint32_t& tensor_row,
     uint32_t& tensor_col,
@@ -46,11 +53,12 @@ FORCE_INLINE int32_t get_chunk_tile(
     uint32_t chunk_end_col,
     uint32_t chunk_width,
     uint32_t tensor_Wt,
-    uint32_t tensor_Ht) {
+    uint32_t tensor_Ht,
+    bool transposed = false) {
     // Compute the returned tile index
     uint32_t tile_index = -1;
     if (tensor_row < tensor_Ht) {
-        tile_index = tensor_row * tensor_Wt + tensor_col;
+        tile_index = transposed ? tensor_col * tensor_Ht + tensor_row : tensor_row * tensor_Wt + tensor_col;
     }
 
     // Update the next tensor row and col
@@ -182,7 +190,8 @@ FORCE_INLINE uint32_t read_chunk(
                     chunk_end_col,
                     chunk_width,
                     read_output ? output_tensor_Wt : input_tensor_Wt,
-                    input_tensor_Ht);
+                    input_tensor_Ht,
+                    !read_output && transposed_input);
                 if (tile_id >= 0) {
                     // Device 2.0 migration: legacy primitive retained, precomposed uint64_t address
                     uint64_t noc_read_addr =

@@ -31,7 +31,7 @@ from loguru import logger
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoTokenizer
 
-from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
+from models.demos.common.prefill.adapter import ADAPTER_PATHS, get_adapter
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     load_and_compute_layer_by_layer,
     tokenize_prompt_to_isl,
@@ -172,7 +172,7 @@ def write_trace_dir(
     if ref_snapshots is not None:
         # ref_snapshots is [embed, layer_0..layer_{n-1}, norm, lm_head]; layer i is at 1 + i.
         # fp32 like the kv rows above: the snapshots are fp32 and a bf16 golden would put its own
-        # rounding into every PCC (visible on the near-1.0 early layers). Costs ~3 GB at 36L/isl 5120.
+        # rounding into every PCC (visible on the near-1.0 early layers). Costs ~3 GB at 36L for a one-chunk isl.
         n = num_layers if num_layers is not None else len(ref_snapshots) - 3
         (out_dir / "hidden_states").mkdir(parents=True, exist_ok=True)
         for i in range(n):
@@ -252,7 +252,12 @@ def generate(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", default=os.environ.get("PREFILL_MODEL", DEFAULT_MODEL))
+    p.add_argument(
+        "--model",
+        choices=sorted(ADAPTER_PATHS),
+        default=os.environ.get("PREFILL_MODEL"),
+        required=not os.environ.get("PREFILL_MODEL"),
+    )
     p.add_argument("--prompt", default=None, help="raw prompt text")
     p.add_argument("--prompt-file", default=None, help='JSON prompt file ([{"prompt": ...}] or {"prompts": [...]})')
     p.add_argument("--isl", type=int, default=int(os.environ.get("PREFILL_MAX_SEQ_LEN", "1024")))

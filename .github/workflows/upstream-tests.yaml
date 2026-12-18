@@ -43,6 +43,9 @@ on:
   schedule:
     - cron: "0 12 * * *"
 
+permissions:
+  contents: read
+
 # any reason to bake the test script in as entrypoint??? WHY NOT ONE IMAGE
 # well, that's because of the two builds...
 env:
@@ -139,7 +142,6 @@ jobs:
   build-images:
     needs:
       - build-artifact
-      - build-artifact
       - get-image-tags
     permissions:
       packages: write
@@ -196,7 +198,7 @@ jobs:
             techdebt-install-ttt-reqs: true
     runs-on: tt-ubuntu-2204-large-stable
     steps:
-      - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@8146c9d2746a20109da97143663494805274ce8c # cachew checkout
+      - uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
         timeout-minutes: 20
       - name: Download artifacts from metal
         id: download-artifacts
@@ -217,9 +219,28 @@ jobs:
           echo "📂 In directory: $(pwd)"
           echo "📄 Files:"
           ls -la .
-      # Do not set up docker buildx because of https://github.com/docker/setup-buildx-action/issues/57
+      # docker-publish needs a buildx builder with attestation support (not the plain
+      # docker driver). The self-hosted runners have no direct egress: the daemon has
+      # a proxy but BuildKit runs as its own container and inherits none of it. Emits
+      # nothing on runners that need no proxy.
+      - name: Proxy settings for BuildKit
+        id: buildkit
+        run: |
+          set -euo pipefail
+          {
+            echo 'driver-opts<<DRIVEROPTS'
+            if [ -n "${http_proxy:-}" ]; then
+              echo "env.http_proxy=${http_proxy}"
+              echo "env.https_proxy=${https_proxy:-${http_proxy}}"
+            fi
+            echo DRIVEROPTS
+          } >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -231,23 +252,38 @@ jobs:
           sudo apt install -y gettext
           export TEST_COMMAND=${{ matrix.image-config.test-command }}
           export HW_TOPOLOGY=${{ matrix.image-config.hw-topology }}
-          export TT_METAL_DEV_VERSION=latest
+          export TT_METAL_DEV_IMAGE=${{ needs.build-artifact.outputs.dev-docker-image }}
           export TT_METAL_COMMIT_SHA=${{ github.sha }}
           envsubst < dockerfile/upstream_test_images/Dockerfile.template \
             > dockerfile/upstream_test_images/Dockerfile-generated
           cat dockerfile/upstream_test_images/Dockerfile-generated
+      # Gates the image (OCI labels, Trivy) before anything is pushed, then attaches
+      # the SBOM. The image holds a full tt-metal clone, so the ignorefile scopes out the
+      # Dockerfiles in that tree.
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
         with:
           file: dockerfile/upstream_test_images/Dockerfile-generated
           platforms: linux/amd64
-          pull: true
+          pull: "true"
           tags: ${{ matrix.image-config.image-tag }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           context: ${{ github.workspace }}
           build-args: |
             TECHDEBT_INSTALL_TTT_REQS=${{ matrix.image-config.techdebt-install-ttt-reqs && 'true' || 'false' }}
-          outputs: |
-            type=registry,push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
+          image-output-options: compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
+          # Signing needs id-token/attestations permissions on this job. Off until granted.
+          attest-sbom: "false"
+          trivy-ignorefile: .github/trivy/source-tree-dockerfiles.trivyignore.yaml
+          # CPython's test suite (lib/python3.X/test/) and Python packages
+          # (future, tornado, ...) ship TLS test fixtures that the crypto scan
+          # reports as private keys. The first glob covers both, since * also
+          # matches /. Keys anywhere else still fail the gate.
+          trivy-allowed-private-keys: |
+            */lib/python3*/test/*
+            */site-packages/*/tests/*
+            # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
+            */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
   build-cabling-generator-image:
     needs:
       - build-artifact
@@ -257,7 +293,7 @@ jobs:
       contents: read
     runs-on: tt-ubuntu-2204-large-stable
     steps:
-      - uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@8146c9d2746a20109da97143663494805274ce8c # cachew checkout
+      - uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
         timeout-minutes: 20
       - name: Download artifacts from metal
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -269,11 +305,31 @@ jobs:
           tar --zstd -xf ttm_any.tar.zst -C _tt-metal/
           ls -hal _tt-metal/build/tools/scaleout/run_cabling_generator
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # docker-publish needs a buildx builder with attestation support (not the plain
+      # docker driver). The self-hosted runners have no direct egress: the daemon has
+      # a proxy but BuildKit runs as its own container and inherits none of it. Emits
+      # nothing on runners that need no proxy.
+      - name: Proxy settings for BuildKit
+        id: buildkit
+        run: |
+          set -euo pipefail
+          {
+            echo 'driver-opts<<DRIVEROPTS'
+            if [ -n "${http_proxy:-}" ]; then
+              echo "env.http_proxy=${http_proxy}"
+              echo "env.https_proxy=${https_proxy:-${http_proxy}}"
+            fi
+            echo DRIVEROPTS
+          } >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
       - name: Compute tags and Ubuntu version
         id: tags
         run: |
@@ -295,17 +351,19 @@ jobs:
           platform="${{ inputs.platform || 'Ubuntu 22.04' }}"
           echo "ubuntu-version=${platform#Ubuntu }" >> "$GITHUB_OUTPUT"
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
         with:
           file: dockerfile/scaleout_cabling_generator/Dockerfile
           platforms: linux/amd64
-          pull: true
+          pull: "true"
           tags: ${{ steps.tags.outputs.tags }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           context: ${{ github.workspace }}
           build-args: |
             UBUNTU_VERSION=${{ steps.tags.outputs.ubuntu-version }}
-          outputs: |
-            type=registry,push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
+          image-output-options: compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
+          # Signing needs id-token/attestations permissions on this job. Off until granted.
+          attest-sbom: "false"
   test-wh-6u-image:
     needs:
       - get-image-tags
@@ -414,11 +472,6 @@ jobs:
     runs-on:
       - ${{ matrix.bh-card }}
       - in-service
-      - cloud-virtual-machine
-      # Targeting cloud machines with pipeline-functional per now per
-      # https://github.com/tenstorrent/tt-metal/issues/21738#issuecomment-2925788342
-      # Run P100 on baremetal to try and workaround https://github.com/tenstorrent/tt-umd/issues/1582
-      - ${{ matrix.bh-card == 'P100' && 'pipeline-perf' || 'pipeline-functional' }}
     steps:
       - name: Run image
         timeout-minutes: 40
@@ -464,6 +517,8 @@ jobs:
       - name: Calculate images to publish
         id: calculate-images
         shell: bash
+        env:
+          REQUEST_INPUT: ${{ inputs.request-force-publish || 'passing-only' }}
         run: |
           set -euo pipefail
 
@@ -501,9 +556,7 @@ jobs:
           # Initialize array for images to push (optimized approach)
           images_to_push_array=()
 
-          # Parse the request-force-publish input
-          # Single-quotes because of the doubles in this string for JSON
-          request_input='${{ inputs.request-force-publish || 'passing-only' }}'
+          request_input="$REQUEST_INPUT"
 
           echo "Processing request: $request_input"
 
@@ -516,7 +569,7 @@ jobs:
 
             # Get image outputs for this hw_topology from config
             local image_outputs
-            image_outputs=($(jq -r ".hw_topologies[\"$hw_topology\"].image_outputs[]" "$config_file"))
+            image_outputs=($(jq -r --arg t "$hw_topology" '.hw_topologies[$t].image_outputs[]' "$config_file"))
 
             # Add each image to our array
             for image_output in "${image_outputs[@]}"; do
@@ -536,7 +589,7 @@ jobs:
 
             # Check each hw_topology's test job result
             for hw_topology in "${hw_topologies[@]}"; do
-              test_job=$(jq -r ".hw_topologies[\"$hw_topology\"].test_job" "$config_file")
+              test_job=$(jq -r --arg t "$hw_topology" '.hw_topologies[$t].test_job' "$config_file")
               test_result="${test_job_results[$test_job]}"
 
               echo "Checking $hw_topology (test job: $test_job, result: $test_result)"
@@ -560,7 +613,7 @@ jobs:
             echo "Mode: Publishing specific hw_topology list"
 
             # Validate it's a JSON array
-            if [[ $(echo ${request_input} | jq 'type') != '"array"' ]]; then
+            if [[ $(jq 'type' <<< "$request_input") != '"array"' ]]; then
               echo "ERROR: When providing specific hw_topology values," \
                 "input must be a JSON array like [\"wh-6u\", \"bh\"]" >&2
               exit 1
@@ -576,13 +629,13 @@ jobs:
               echo "Processing requested hw_topology: $requested_hw_topology"
 
               # Validate requested_hw_topology exists in config
-              if ! jq -e ".hw_topologies[\"$requested_hw_topology\"]" "$config_file" >/dev/null; then
+              if ! jq -e --arg t "$requested_hw_topology" '.hw_topologies[$t]' "$config_file" >/dev/null; then
                 echo "ERROR: Unknown hw_topology '$requested_hw_topology'. Valid values are: $valid_topologies" >&2
                 exit 1
               fi
 
               add_images_for_topology "$requested_hw_topology" "forced specific"
-            done < <(echo ${request_input} | jq -r '.[]')
+            done < <(jq -r '.[]' <<< "$request_input")
           fi
 
           # Convert bash array to JSON (optimized single conversion)
