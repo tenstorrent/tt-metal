@@ -75,7 +75,8 @@ golden (denied, see log).
 | 4096 | 0.478 | 8578 | 0.057 | 0.12 | 1.020 |
 | 32768 | 4.064 | 8064 | 0.478 | 0.12 | 8.373 |
 | 1048576 | not run yet (waits for sparse MQA prefill attention) | | 35.7 | | |
-8192 breakdown (synchronized): MoE 0.318 s, GDP 0.244, residual write+read (fused) 0.190, MQA 0.112, all-reduces
+8192 breakdown (synchronized): MoE 0.318 s, GDP 0.244, residual write+read (fused) 0.190 (ttnn op path 0.776 s at the same commit;
+the fused kernels run at the ~310 GB/s mixed read/write ceiling, tt/RESIDUAL.md), MQA 0.112, all-reduces
 0.062, dense 0.034; total 0.969 s (was 1.977). At 32K the 8K chunks grow 1.08 -> 1.42 s with position: the MQA
 prefill is still dense masked SDPA (L^2); its sparse (top-2048) attention kernel is the MQA agent's next prefill item.
 
@@ -105,6 +106,10 @@ restored from the snapshot at 1152); the same turn with another cache_salt (cold
 compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on the speed runs.)
 
 ## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
+- DRAM writes per chip (tests/probe_dram.py, job probe_dramw): NOC1 ~220 GB/s whatever the burst/in-flight/
+  posted/writer count; NOC0 298 GB/s; both NoCs 353 GB/s (best). Reads alone 418-425 GB/s (2-4 readers/bank).
+  Reads + writes together ~308 GB/s total in every configuration (DRAM read/write turnaround): floors of
+  read-modify-write kernels use bytes / ~310 GB/s, not / 480.
 - Kernel trace timestamps (risc wall clock) count AICLK cycles at 1.35 GHz, not ns (GDP agent, 09:00Z): earlier
   stage readings that took them as ns were 1.35x too high.
 - Large fused programs in a trace: host-measured time per program exceeds the device span by 16-19 us (GDP mixer
