@@ -81,6 +81,7 @@ class Workers:
         reverse=False,
         correction=False,
         bias_words=None,
+        delegates=None,
     ):
         role = self.role
         rt = ttnn.RuntimeArgs()
@@ -96,6 +97,7 @@ class Workers:
                 selected.buffer_address(),
                 *[w.buffer_address() for w in expert_weights],
                 *releases[2 * slot : 2 * slot + 2],
+                *(delegates[bank] if delegates and r == 0 else []),
             ]
             wt[c.x][c.y] = [
                 *b.noc_xy,
@@ -321,6 +323,16 @@ class MoE:
                     self.correction,
                 )
             )
+            tree = (self.schedule >> 25) & 3
+            relays = {}
+            if tree >= 2:
+                assert len(self.up) == len(self.down) == 8
+                relays[expert] = [
+                    expert.peers[4 * i + 1 : 4 * i + 4] + (latent.peers[3 * i : 3 * i + 3] if tree == 3 else [])
+                    for i in range(8)
+                ]
+                if tree == 2:
+                    relays[latent] = [latent.peers[3 * i + 1 : 3 * i + 3] for i in range(8)]
             for worker, wt, extra, src, dst in zip(
                 self.workers,
                 [*self.dense, None],
@@ -344,6 +356,7 @@ class MoE:
                         self.schedule & (64 << worker.role),
                         self.correction,
                         self.router.bias_words if worker is gate and self.schedule & 12288 else None,
+                        relays.get(worker),
                     )
                 )
             defines = [("NEMO_MOE_SCHEDULE", str(self.schedule))]

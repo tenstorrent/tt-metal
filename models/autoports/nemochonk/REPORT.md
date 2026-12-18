@@ -1,4 +1,4 @@
-Current item: Adopt the exact B1 route and sparse scan schedule | Started 2026-12-18T11:33:33Z | Next: Check prompt and multi-row speed changes | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Reduce fused MoE decision broadcast latency | Started 2026-12-18T11:37:22Z | Next: Check preemption, prompt feed and server throughput | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -557,3 +557,7 @@ $995.6679 API-equivalent · 1,842,710,485 tokens
 11:32 UTC. 1797593454 at 5d75060ba8, B1 L5, selected indices, heads, residuals and cache checks pass. Window vs dual prefix times at 2047/2048/32768/65535/73727/131071 were 117.48/136.79/172.72/215.87/225.02/287.09 and 97.35/113.76/145.01/185.09/192.87/250.96 µs. Aim for 257 µs saving at a 73728-token limit. Use the concurrent full-stack comparison before selecting the default. Checked host scheduling and allocated 0.04 h to organizing the evidence. Split the long experiment and board records by date and job number. The cost table still covers the whole session.
 
 11:33 UTC. 1797593478 on 5d75060ba8. Adopt 3211271, prefix filtering at table capacities 2048 through 131072 and page multiples of 32. All 44800 recorded expert IDs identical to 1797591487. At 4096, 7.8031 and 7.8349 ms (67.966% forward, 67.689% feedback). At 32768, 8.0572 and 8.0756 ms (67.246%, 67.092%). Measured savings 139.6/218.4 µs with sampling. At 32768 the expert portion saved 104.2 µs vs 188 predicted, DSA saved 107.1 vs 112 predicted. The larger tier still uses four-way distributed search.
+
+11:37 UTC. 1797593596 half-index and half-attention exact on captured probes. At 8192/16384/32384 keys score medians 170/322/620 µs vs 169/322/620 control, attention 571/568/621 vs 565/576/623. No gain. 1797593639 B16 credits exact 27/27. Keep W1/W2 3/3 at 577.775 µs vs 3/2 579, 3/4 581, 3/6 592, 3/8 599, 3/10 611, 2/3 582, 2/6 594, 4/4 584.
+
+1797593620 B1 critical path L5/L27/L61 at 17, schedule 7 → 3211271 125.10 → 119.30 µs. Rank-max averages after router start in µs. Shortcut ready 22.2, all gates 35.7, selection 50.5, activation pairs 71.2/77.2/84.1/87.1/89.4. W2 notified 51.8, read IDs 53.1, weights 91.2. W1 notified 55.2, read IDs 58.1, weights 87.5. W2 output ready 93.7, normalized 99.5, expanded 102.8 then residual and program boundary. Estimate 0.15 h to reduce up to 4.7 µs of broadcast delay by sharing semaphores and delegating notification, expected 2.5 µs/layer or 70 µs B1.

@@ -67,6 +67,16 @@ void kernel_main() {
             get_noc_addr(get_arg_val<uint32_t>(4), get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6)),
             get_write_ptr(6),
             split_decision ? 64 : 128);
+        if constexpr (decision_tree == 2 || (decision_tree == 3 && role == expert)) {
+            if (offset == 0) {
+                constexpr uint32_t peers = decision_tree == 3 ? 6 : (role == expert ? 3 : 2);
+                for (uint32_t i = 0; i < peers; ++i) {
+                    auto xy = get_arg_val<uint32_t>(15 + i);
+                    noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(3)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+        }
         noc_async_read_barrier();
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));

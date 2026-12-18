@@ -143,7 +143,7 @@ void kernel_main() {
         signal((bx << 16) | by, 0);
     }
     if constexpr (role == expert) {
-        wait_for(4, 1);
+        wait_for(decision_tree ? 3 : 4, 1);
         tape.mark(1);
         get<0, 24>(input);
         tape.mark(2);

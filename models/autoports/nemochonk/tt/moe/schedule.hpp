@@ -25,3 +25,8 @@ constexpr uint32_t gate_input = (NEMO_MOE_SCHEDULE >> 14) & 3;
 constexpr uint32_t up_ahead = (NEMO_MOE_SCHEDULE >> 16) & 3;
 constexpr uint32_t down_ahead = (NEMO_MOE_SCHEDULE >> 18) & 3;
 constexpr uint32_t expert_packet = (NEMO_MOE_SCHEDULE & (1 << 20) ? 8 : 4) * 1088;
+
+// Publish once to both RISCs (1), via a local leader per projection
+// per bank (2), or one W1 leader for the entire bank (3).
+constexpr uint32_t decision_tree = (NEMO_MOE_SCHEDULE >> 25) & 3;
+static_assert(!decision_tree || !(early_weights || split_decision));

@@ -106,12 +106,21 @@ void kernel_main() {
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(4)), 24);
         tape.mark(5);
     }
-    for (uint32_t i = 0; i < 72; ++i) {
-        if (!early_weights && !split_decision && (i < 24 || i >= 40)) {
-            notify(i, 3);
+    if constexpr (decision_tree >= 2) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            notify(40 + 4 * i, 3);
+            if constexpr (decision_tree == 2) {
+                notify(3 * i, 3);
+            }
         }
-        if (i >= 40) {
-            notify(i, 4);
+    } else {
+        for (uint32_t i = 0; i < 72; ++i) {
+            if (!early_weights && !split_decision && (i < 24 || i >= 40)) {
+                notify(i, 3);
+            }
+            if (!decision_tree && i >= 40) {
+                notify(i, 4);
+            }
         }
     }
     noc_async_atomic_barrier();
