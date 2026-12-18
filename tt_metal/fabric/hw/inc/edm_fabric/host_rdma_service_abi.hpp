@@ -43,8 +43,10 @@ static_assert(sizeof(Request) == 64);
 struct Header {
     uint32_t terminate;
     uint32_t heartbeat;
-    uint32_t staging_addr;  // WINDOW slots of staging_stride bytes
-    uint32_t staging_stride;
+    // The staging buffer: every direction's packets, header and payload, staged in one byte ring and released in the
+    // order they were sent. It is the core's L1 the control blocks leave.
+    uint32_t staging_addr;
+    uint32_t staging_bytes;
     // DRAM core only: where the service keeps its copy of the chip's routing table, and a Tensix core to copy it from.
     uint32_t routing_table_addr;
     uint32_t routing_table_src_x;

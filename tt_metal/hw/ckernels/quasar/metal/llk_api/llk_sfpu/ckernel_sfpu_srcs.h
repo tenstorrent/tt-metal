@@ -61,7 +61,19 @@ struct SrcsLayout {
                                                                                : p_sfpu::sfpmem::FP16B;
 };
 
-/** @brief CRTP base of a SrcS op: unpack L1_INPUTS (1/2) inputs from L1 into SrcS, run the op, pack to L1. */
+/**
+ * @brief CRTP base of a SrcS op: the SFPU-thread pipeline that unpacks L1_INPUTS inputs from L1 into SrcS, runs the
+ *        op and packs the result to L1. Op supplies Layout and either calculate() or, with split_release = true,
+ *        load() and op_store(); it may supply init_op() and hw_clears_valids.
+ *
+ * A split op (see SfpuSrcsOpCommon) must set hw_clears_valids; run() calls load(), then issues the unpack of slice g+2,
+ * then calls op_store(). The bank-release rule it relies on is stated once, at split_release in ckernel_sfpu_add.h.
+ *
+ * @tparam Op: The op type deriving from this base.
+ * @tparam L1_INPUTS: Number of inputs unpacked from L1, values = <1/2>
+ * @note The functions are defined in llk_sfpu_srcs_api.h; include it to use them. Call init() once, then unpack()
+ *       and pack() to set the L1 buffers and run() for the tiles in them.
+ */
 template <typename Op, int L1_INPUTS>
 struct SfpuSrcsOpBase {
     static_assert(L1_INPUTS == 1 || L1_INPUTS == 2, "SrcS has no pipeline for an SFPU op with this many L1 inputs");
@@ -70,8 +82,12 @@ struct SfpuSrcsOpBase {
 /** @brief What every SrcS pipeline shares. */
 template <typename Op>
 struct SfpuSrcsOpCommon {
-    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO).
+    // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD done bit and the
+    // srcs_wr_done SFPNOP).
     static constexpr bool hw_clears_valids = false;
+    // True when the op has load() / op_store() phases instead of calculate(), so the unpack of slice g+2 can be issued
+    // between the two phases of slice g. The bank-release rule is in ckernel_sfpu_add.h (split_release).
+    static constexpr bool split_release = false;
 
     static void init_op() {}
 
@@ -118,7 +134,17 @@ struct SfpuSrcsOpBase<Op, 2> : SfpuSrcsOpCommon<Op> {
     static void run(const std::uint32_t num_tiles = 1, const Params... params);
 };
 
-/** @brief SrcS op type: out = MATH(inputs...) over one slice; specialize it next to the math for LoadMacro. */
+/**
+ * @brief SrcS op type: out = MATH(inputs...) over one slice, for any math policy. An op specializes this type next
+ *        to its math for a LoadMacro version and declares it with @ref srcs_has_loadmacro (or for a Tti version,
+ *        declared with @ref srcs_default_impl).
+ *
+ * @tparam MATH: Math policy; MATH::value_type is the vector type its inputs load into.
+ * @tparam LAYOUT: SFPLOAD format of the input slices.
+ * @tparam IMPL: Sfpi, LoadMacro or Tti, see @ref resolve_sfpu_impl.
+ * @tparam OUT_LAYOUT: SFPSTORE format of the result slice.
+ * @note Call init() once before the first tile.
+ */
 template <typename MATH, sfpi::DataLayout LAYOUT, SfpuImpl IMPL = SfpuImpl::Sfpi, sfpi::DataLayout OUT_LAYOUT = LAYOUT>
 struct SfpuSrcsOp {
     static_assert(sizeof(MATH) == 0, "This SFPU op has no SrcS implementation for the requested SfpuImpl");
@@ -159,6 +185,10 @@ private:
 template <typename MATH>
 inline constexpr bool srcs_has_loadmacro = false;
 
+/** @brief SrcS implementation an op gets by default: Sfpi, or Tti where a raw TTI version is set next to its math. */
+template <typename MATH>
+inline constexpr SfpuImpl srcs_default_impl = SfpuImpl::Sfpi;
+
 /** @brief Layout the math of a SrcS op is picked on: Int32 slices hold sign-magnitude values (SM32 math). */
 template <sfpi::DataLayout LAYOUT>
 inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
@@ -178,11 +208,18 @@ struct srcs_out_layout_of {
 template <typename OP, sfpi::DataLayout MATH_LAYOUT>
 inline constexpr sfpi::DataLayout srcs_out_layout = srcs_out_layout_of<OP, MATH_LAYOUT>::value;
 
-/** @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout. */
+/**
+ * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
+ *
+ * @tparam OP: Op tag (ckernel::op).
+ * @tparam LAYOUT: SFPLOAD format of the input slices, see @ref srcs_layout.
+ * @tparam IMPL: Sfpi, LoadMacro or Tti, see @ref resolve_sfpu_impl; defaults to @ref srcs_default_impl.
+ * @tparam OUT_LAYOUT: SFPSTORE format of the result slice; defaults to @ref srcs_out_layout.
+ */
 template <
     typename OP,
     sfpi::DataLayout LAYOUT,
-    SfpuImpl IMPL = SfpuImpl::Sfpi,
+    SfpuImpl IMPL = srcs_default_impl<math_for_t<OP, srcs_math_layout<LAYOUT>>>,
     sfpi::DataLayout OUT_LAYOUT = srcs_out_layout<OP, srcs_math_layout<LAYOUT>>>
 using srcs_op_t = SfpuSrcsOp<
     math_for_t<OP, srcs_math_layout<LAYOUT>>,

@@ -3,7 +3,7 @@
 
 // [wk | weights_proj] senders (rotating, indexer_fused_injector.hpp): per row block the kb_a x 4 K-blocks of wk, then
 // the kb_a x Hw K-blocks of weights_proj (the A cells hold one block's rows, so the weights go out once per block);
-// rope_hadamard: the rotation (16 tiles) and trans_matrix (1 tile) right after block 0's. Every sender reads its
+// optional rotation (16 tiles) and RoPE transform (1 tile) after block 0. Every sender reads its
 // rounds at the start and multicasts each in its turn to the A cells.
 #include <cstdint>
 
@@ -49,7 +49,7 @@ void kernel_main() {
     constexpr uint32_t wk_tile_bytes = get_compile_time_arg_val(ct::WK_TILE_BYTES);
     constexpr uint32_t wp_tile_bytes = get_compile_time_arg_val(ct::WP_TILE_BYTES);
     constexpr uint32_t depth_wk = get_compile_time_arg_val(ct::DEPTH_WK);
-    constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
+    constexpr uint32_t const_rounds = get_compile_time_arg_val(ct::CONST_ROUNDS);
     constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
     constexpr uint32_t cb_trans = get_compile_time_arg_val(ct::CB_TRANS);
     constexpr uint32_t rope_tile_bytes = get_compile_time_arg_val(ct::ROPE_TILE_BYTES);
@@ -79,7 +79,7 @@ void kernel_main() {
         };
     };
     auto wk_blocks = indexer_fused::round_class(
-        indexer_fused::KwRounds<num_k_blocks, rope, 0>{},
+        indexer_fused::KwRounds<num_k_blocks, const_rounds, 0>{},
         row_blocks * num_k_blocks,
         cb_wk_block,
         depth_wk,
@@ -87,14 +87,14 @@ void kernel_main() {
         wk_tile_bytes,
         weight_read(wk, kb_a * indexer_fused::kTileRowTiles, wk_tile_bytes));
     auto wp_blocks = indexer_fused::round_class(
-        indexer_fused::KwRounds<num_k_blocks, rope, num_k_blocks>{},
+        indexer_fused::KwRounds<num_k_blocks, const_rounds, num_k_blocks>{},
         row_blocks * num_k_blocks,
         cb_wp_block,
         depth_wp,
         kb_a * Hw,
         wp_tile_bytes,
         weight_read(wp, kb_a * Hw, wp_tile_bytes));
-    if constexpr (!rope) {
+    if constexpr (const_rounds == 0) {
         wk_blocks.prefetch(mc);
         wp_blocks.prefetch(mc, depth_wk);
         for (uint32_t b = 0; b < row_blocks; ++b) {
@@ -102,7 +102,6 @@ void kernel_main() {
         }
     } else {
         const auto rot = TensorAccessor(rot_args, get_common_arg_val<uint32_t>(ca::ROT_ADDR), rope_tile_bytes);
-        const auto trans = TensorAccessor(trans_args, get_common_arg_val<uint32_t>(ca::TRANS_ADDR), rope_tile_bytes);
         auto rot_round = indexer_fused::round_class(
             indexer_fused::Consecutive{2 * num_k_blocks},
             1,
@@ -115,21 +114,28 @@ void kernel_main() {
                     noc_async_read_tile(t, rot, dst + t * rope_tile_bytes);
                 }
             });
-        auto trans_round = indexer_fused::round_class(
-            indexer_fused::Consecutive{2 * num_k_blocks + 1},
-            1,
-            cb_trans,
-            1,
-            1,
-            rope_tile_bytes,
-            [&](uint32_t, uint32_t dst) { noc_async_read_tile(0, trans, dst); });
         wk_blocks.prefetch(mc);
         wp_blocks.prefetch(mc, depth_wk);
         rot_round.prefetch(mc);
-        trans_round.prefetch(mc);
-        send_block<num_k_blocks>(mc, pipe, wk_blocks, wp_blocks, 0);
-        rot_round.send(mc, pipe);
-        trans_round.send(mc, pipe);
+        if constexpr (const_rounds == 2) {
+            const auto trans =
+                TensorAccessor(trans_args, get_common_arg_val<uint32_t>(ca::TRANS_ADDR), rope_tile_bytes);
+            auto trans_round = indexer_fused::round_class(
+                indexer_fused::Consecutive{2 * num_k_blocks + 1},
+                1,
+                cb_trans,
+                1,
+                1,
+                rope_tile_bytes,
+                [&](uint32_t, uint32_t dst) { noc_async_read_tile(0, trans, dst); });
+            trans_round.prefetch(mc);
+            send_block<num_k_blocks>(mc, pipe, wk_blocks, wp_blocks, 0);
+            rot_round.send(mc, pipe);
+            trans_round.send(mc, pipe);
+        } else {
+            send_block<num_k_blocks>(mc, pipe, wk_blocks, wp_blocks, 0);
+            rot_round.send(mc, pipe);
+        }
         for (uint32_t b = 1; b < row_blocks; ++b) {
             send_block<num_k_blocks>(mc, pipe, wk_blocks, wp_blocks, b);
         }

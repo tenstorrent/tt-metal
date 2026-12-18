@@ -4,6 +4,7 @@
 """Host-only: the runner's request loop over packed forwards, with the socket and runtime faked."""
 
 import os
+import runpy
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -26,6 +27,18 @@ from models.demos.common.prefill.runners.layer_completion_ring_reader import Lay
 from models.demos.common.prefill.runners.stage_layout import StageLayout
 
 C, SP, F = 1024, 8, 4
+
+
+@pytest.mark.parametrize("transport", ["PREFILL_ENABLE_MIGRATION", "PREFILL_MIGRATION_EXPORT_TO_FILE"])
+def test_glm53_bfp4_migration_startup(monkeypatch, transport):
+    # The runner resolves the adapter and cache dtype once at startup. Leave the shared module untouched.
+    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
+    monkeypatch.setenv("PREFILL_MODEL", "glm_5_3")
+    monkeypatch.setenv("PREFILL_ENABLE_MIGRATION", "0")
+    monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "0")
+    monkeypatch.setenv(transport, "1")
+    monkeypatch.setenv("PREFILL_INDEXER_CACHE_DTYPE", "bfloat4_b")
+    assert runpy.run_path(runner.__file__)["INDEXER_CACHE_DTYPE"] == runner.ttnn.bfloat4_b
 
 
 class _Tensor:
