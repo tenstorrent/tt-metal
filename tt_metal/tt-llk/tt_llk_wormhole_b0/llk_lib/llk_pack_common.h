@@ -348,13 +348,16 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
     // puts face 1's rows after face 0's in the row table, so ROW and SCALAR leave them on the all-zero mask.
     const bool single_packer_faces = pack_mode == PackMode::Default && dim != ReduceDim::REDUCE_COL && tensor_shape.face_r_dim < FACE_R_DIM &&
                                      tensor_shape.num_faces_c_dim == 2 && llk_pack_internal::configured_partial_face_bfp;
-    const std::uint32_t reads_per_xy_plane = single_packer_faces ? 2 * tensor_shape.face_r_dim : tensor_shape.face_r_dim;
-    if (single_packer_faces && dim == ReduceDim::REDUCE_ROW)
-    {
-        row_set_mapping_1 &= (1u << (2 * tensor_shape.face_r_dim)) - 1;
-    }
+    const std::uint32_t reads_per_xy_plane =
+        single_packer_faces ? tensor_shape.num_faces_c_dim * tensor_shape.face_r_dim : tensor_shape.face_r_dim;
     if constexpr (pack_mode == PackMode::Default && dim == ReduceDim::REDUCE_ROW)
     {
+        if (single_packer_faces)
+        {
+            // Each row takes a ROW_SET_MAPPING_BITS-wide entry in TILE_ROW_SET_MAPPING; keep only face 0's rows.
+            constexpr std::uint32_t ROW_SET_MAPPING_BITS = 2;
+            row_set_mapping_1 &= (1u << (ROW_SET_MAPPING_BITS * tensor_shape.face_r_dim)) - 1;
+        }
         TT_SETDMAREG(0, LOWER_HALFWORD(row_set_mapping_1), 0, LO_16(p_gpr_pack::TMP1));
         TT_SETDMAREG(0, UPPER_HALFWORD(row_set_mapping_1), 0, HI_16(p_gpr_pack::TMP1));
     }
