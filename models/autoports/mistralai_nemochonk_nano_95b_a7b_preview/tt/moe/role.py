@@ -51,8 +51,10 @@ NSUB_MAX = 4  # sub-routers per token (router K-split; moe_router_role.cpp)
 SFPU_DEFINES = [("MOE_SFPU_ROWS", "1")] if os.environ.get("NEMO_MOE_SFPU_ROWS", "1") == "1" else []
 # Tail as ONE all-gather (B = 1 only): every chip multicasts its whole 24-tile partial; each RED core sums the TP
 # planes for all 24 tiles (3 SFPU passes over [8,32] views of the [1,32] tiles), takes the row sum of squares itself
-# and norms its slice: no reduce-scatter + stats all-gather (two fabric rounds -> one). Opt-in until verified.
-TAIL_AG = os.environ.get("NEMO_MOE_TAIL_AG") == "1"
+# and norms its slice: no reduce-scatter + stats all-gather (two fabric rounds -> one). Default on after jobs
+# moe_tailag (bf2f649: test_moe_ffn B=1 PASS, z identical, 93.1 -> 90.5 us/program), moe_rows2 (with SFPU rows 87.9) and
+# moe_stepab (b404fa1: test_decode_step B=1 accuracy identical, 5.469 -> 5.309 ms/step). NEMO_MOE_TAIL_AG=0 turns it off.
+TAIL_AG = os.environ.get("NEMO_MOE_TAIL_AG", "1") == "1"
 
 
 def tail_ag(R, RT, TP):
