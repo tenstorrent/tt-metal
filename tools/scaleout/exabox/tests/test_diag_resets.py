@@ -141,11 +141,30 @@ class TestResetLoop(unittest.TestCase):
         self.assertEqual(check.status, PASS)
         self.assertIn("rescan failed", check.details)
         self.assertIn("0000:40:01.1", check.details)
-        with mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied")):
+        denied = mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied"))
+        with denied, mock.patch.object(resets, "root_cmd", side_effect=lambda c: (None if c[0] == "tee" else c, "")):
             (check,) = self._loop(("-glx_reset",)).checks
         self.assertEqual(check.status, PASS)
         self.assertIn("(root-port rescan needs root (32 port(s) skipped))", check.details)
         self.assertNotIn("Permission denied", check.details)
+
+    def test_without_root_the_rescan_goes_through_sudo_tee_and_stops_after_a_sudo_timeout(self):
+        denied = mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied"))
+        sudo = mock.patch.object(
+            resets, "root_cmd", side_effect=lambda c: (["sudo", "-n", *c] if c[0] == "tee" else c, "")
+        )
+        for rc, note, calls in ((0, None, 32), (124, "(32 port(s) skipped, sudo -n tee timed out)", 1)):
+            with denied, sudo, mock.patch.object(
+                resets, "run_with_timeout", return_value=(rc, "", "", rc == 124)
+            ) as tee:
+                (check,) = self._loop(("-glx_reset",)).checks
+            self.assertEqual(tee.call_count, calls)
+            self.assertEqual(tee.call_args.args[0][:3], ["sudo", "-n", "tee"])
+            self.assertEqual(tee.call_args.kwargs, {"input": "1"})
+            if note:
+                self.assertIn(note, check.details)
+            else:
+                self.assertNotIn("rescan", check.details)
 
     def test_a_known_dropped_tray_is_not_counted_missing(self):
         drop_tray(self.root, "c")

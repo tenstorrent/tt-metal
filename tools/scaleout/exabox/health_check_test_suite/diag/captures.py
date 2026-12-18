@@ -830,13 +830,15 @@ def _removed(d: Path) -> set[str]:  # chips the guard took off PCIe: gone on pur
 
 def _remove(bdf: str, d: Path, args) -> str:
     """Save the hung chip's and its upstream port's config space, then take the chip off PCIe, so nothing reads its BAR:
-    an MMIO read of a hung chip stalls the CPU into a machine check. Only with --hang-guard, and as root."""
+    an MMIO read of a hung chip stalls the CPU into a machine check. Only with --hang-guard, as root or through sudo -n tee.
+    """
     if not args.hang_guard:
         return "not removed (--no-hang-guard)"
     if os.environ.get("HOLD_ACTIVE") == "1":
         return "not removed (hold mode: the chip stays reachable for debugging)"
-    if os.geteuid() != 0:
-        return "not removed: needs root"
+    cmd, why = root_cmd(["tee", str(PCI / bdf / "remove")])
+    if not cmd:
+        return f"not removed: needs root ({why})"
     time.sleep(HANG_CONFIRM_S)  # a chip mid-reset reads all ones for a moment: only one that still does is hung
     if not hung(bdf):
         return "not removed: answers again"
@@ -848,7 +850,12 @@ def _remove(bdf: str, d: Path, args) -> str:
             with suppress(OSError):
                 f.write(f"{name} {p.name} config space:\n{(p / 'config').read_bytes()[:256].hex(' ', 4)}\n")
     try:
-        (PCI / bdf / "remove").write_text("1")
+        if cmd[0] == "sudo":
+            rc, _, err, _ = run_with_timeout(cmd, 30, input="1")
+            if rc:
+                return f"not removed: sudo -n tee: {err.strip() or f'rc {rc}'}"
+        else:
+            (PCI / bdf / "remove").write_text("1")
         with open(d / "removed.txt", "a") as f:
             f.write(bdf + "\n")
         return f"state in hung_{bdf}.txt, removed from PCIe"
