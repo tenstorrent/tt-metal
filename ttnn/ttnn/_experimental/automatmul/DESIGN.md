@@ -16042,6 +16042,15 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   - Next: the per-block zones were lost to the profiler buffer (block 1-2 stamps of 64 requests per core fill it before
     block 1's I1_BAR); rerun with 16 stamped requests per core and blocks 0-3 zoned only, then price the rows' share of
     the doors with the credit window as the slot count (a closed form in the window, not a queue test).
+  **FIT4 (2026-12-18): the zones are in (exabox 291729, qb2-120-p03t06 d0 at 1.35 GHz, tree 8c47acd3797, FIT2's
+  fit2_zones.py: 16 stamped requests of block 1 per core and every block's I1_* / X_* zones, 20 / 10 blocks complete; out
+  /data/tcheda/ibwx/out_291729 prof_h8on / h8off / h16on / h16off, an/fz_an.py).** il_head_m32 in place pcn 20 1 x 4
+  blind, 97 readers. ILNOC1 on, ibw 8: kernel end 1.164 / 1.177 M cycles (BRISC / NCRISC; 862 / 872 us), steady block
+  period 56.6-59.4 k from block 6, each block's landings spread over ~0.1 M (about two blocks) between the first and the
+  last reader, block 0's own 9 k .. 162 k; ibw 16: 1.220 / 1.237 M, period 122-130 k. ILNOC1 off: blocks land in pairs
+  (a 10-11 k step then a 70-150 k step: the readers run two blocks ahead in turns), 1.215 / 1.229 M (ibw 8), 1.225 /
+  1.240 M (ibw 16). The head prices on 925.1 / 928.4 us (ibw 8 / 16; +6 / +3 % over the zoned NCRISC end) and off
+  1106.8 / 1107.2 us (+23 / +21 %): DBK-1's tail is the larger miss with ILNOC1 off (not the default).
 - **FIT2-2 (2026-12-17, §2.48 FIT2 piece 5): C_REM_SWITCH -> 0 and C_BLK_FB from 289682.** Measured; 48 + 66 and 33 +
   39 pick moves offline: land with their own device ABBA.
 - **FIT2-3 (CLOSED 2026-12-18, FIT4): the harvest margin on the Galaxy is right, not an over-price.** About half the
