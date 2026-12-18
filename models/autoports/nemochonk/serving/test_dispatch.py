@@ -21,7 +21,7 @@ class TestDispatch(unittest.TestCase):
         settings(parser, users=4, context=8192)
         for physical in (False, True):
             for chunk in (2048, 4096):
-                control = ["--prefill-4096"] if physical else []
+                control = ["--prefill-4096" if physical else "--no-prefill-4096"]
                 args = options(flags(parser.parse_args([*control, "--chunk", str(chunk)])))
                 with TemporaryDirectory() as temp:
                     env, argv = command(args, temp)
@@ -40,7 +40,7 @@ class TestDispatch(unittest.TestCase):
                 options(flags + ["--trace-bytes", str(reserve - 1)])
             self.assertIn(f"--trace-bytes >= {reserve}", str(err.write.call_args_list))
         for flags, width, reserve in (
-            ([], 4, 128000000),
+            ([], 16, 192000000),
             (["--prefix-slots", "16"], 0, 96000000),
             (["--users", "1"], 0, 96000000),
             (["--trace-bytes", "96000000"], 0, 96000000),
@@ -53,23 +53,22 @@ class TestDispatch(unittest.TestCase):
 
     def test_release_defaults_and_overrides(self):
         with patch.dict(os.environ, VLLM_SERVER_DEV_MODE="1"):
-            for flags, dev, budget in (
-                ([], "0", 524288),
-                (["--users", "4", "--context", "4096"], "0", 16384),
-                (["--users", "16", "--context", "131072"], "0", 524288),
-                (["--users", "1", "--context", "1048576"], "0", 1048576),
-                (["--prefix-slots", "16"], "0", 524288),
-                (["--dev-mode", "--kv-tokens", "32800"], "1", 32800),
+            for flags, dev, budget, pack, trace in (
+                ([], "0", 524288, 16, 192000000),
+                (["--users", "4", "--context", "4096"], "0", 16384, 4, 128000000),
+                (["--users", "16", "--context", "131072"], "0", 524288, 16, 192000000),
+                (["--users", "1", "--context", "1048576"], "0", 1048576, 0, 64000000),
+                (["--prefix-slots", "16"], "0", 524288, 0, 64000000),
+                (["--dev-mode", "--kv-tokens", "32800"], "1", 32800, 16, 192000000),
             ):
                 args = options(flags)
                 with TemporaryDirectory() as temp:
                     env, argv = command(args, temp)
                 self.assertEqual(env["VLLM_SERVER_DEV_MODE"], dev)
                 self.assertEqual(int(env["NEMO_KV_TOKENS"]), budget)
-                pack = 4 if args.users >= 4 and not args.prefix_slots else 0
                 self.assertEqual(env["NEMO_PACK_PREFILL"], str(pack))
                 self.assertEqual(env["NEMO_PREFIX_PROMPT_ONLY"], str(int(bool(args.prefix_slots))))
-                self.assertEqual(args.trace_bytes, 96000000 if pack else 64000000)
+                self.assertEqual(args.trace_bytes, trace)
                 tt = json.loads(argv[argv.index("--additional-config") + 1])["tt"]
                 self.assertEqual(tt["trace_region_size"], args.trace_bytes)
                 self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
@@ -83,6 +82,81 @@ class TestDispatch(unittest.TestCase):
                         ),
                         budget,
                     )
+
+    def test_service_matrix(self):
+        # Admission and physical traces are independent under explicit controls.
+        for extra, chunk, physical, width, mb in (
+            ([], 4096, True, 16, 192),
+            (["--users", "1"], 4096, True, 0, 96),
+            (["--users", "8"], 4096, True, 4, 128),
+            (["--users", "15"], 4096, True, 4, 128),
+            (["--standin"], 2048, False, 0, 64),
+            (["--device-penalties"], 2048, False, 4, 96),
+            (["--prefix-slots", "2"], 2048, False, 0, 64),
+            (["--context", "4095"], 2048, False, 16, 160),
+            (["--context", "131073"], 2048, False, 16, 160),
+            (["--kv-tokens", "589312"], 4096, True, 16, 192),
+            (["--kv-tokens", "589313"], 2048, False, 4, 96),
+            (["--chunk", "1791"], 1791, False, 4, 96),
+            (["--chunk", "1792"], 1792, False, 16, 160),
+            (["--chunk", "2048"], 2048, False, 16, 160),
+            (["--chunk", "4096", "--no-prefill-4096"], 4096, False, 16, 160),
+            (["--chunk", "2048", "--prefill-4096"], 2048, True, 16, 192),
+            (["--pack-prefill", "8"], 4096, True, 8, 160),
+            (["--pack-prefill", "4"], 4096, True, 4, 128),
+            (["--pack-prefill", "0"], 4096, True, 0, 96),
+            (["--trace-bytes", "64000000"], 2048, False, 0, 64),
+            (["--trace-bytes", "96000000"], 2048, False, 4, 96),
+            (["--trace-bytes", "128000000"], 4096, True, 4, 128),
+            (["--trace-bytes", "160000000"], 4096, True, 4, 160),
+            (["--trace-bytes", "192000000"], 4096, True, 16, 192),
+            (["--pack-prefill", "16", "--trace-bytes", "160000000"], 2048, False, 16, 160),
+        ):
+            with self.subTest(flags=extra), TemporaryDirectory() as temp:
+                low = options(extra)
+                env, cmd = command(low, temp)
+                self.assertEqual(
+                    (low.chunk, low.prefill_4096, low.pack_prefill, low.trace_bytes),
+                    (chunk, physical, width, mb * 1000000),
+                )
+                self.assertEqual(env.get("NEMO_PREFILL_CHUNK"), "4096" if physical else None)
+                self.assertEqual(env["NEMO_PACK_PREFILL"], str(width))
+                self.assertEqual(cmd[cmd.index("--max-num-batched-tokens") + 1], str(chunk))
+
+    def test_combined_packed_geometry(self):
+        from . import check_packed
+
+        with (
+            patch(
+                "sys.argv",
+                ["check_packed", "goldens", "--dry-run", "--prefill-4096", "--chunk", "4096", "--pack-prefill", "16"],
+            ),
+            patch("builtins.print") as out,
+        ):
+            check_packed.main()
+            low = options(json.loads(out.call_args.args[0])["flags"])
+            self.assertEqual(
+                (low.chunk, low.prefill_4096, low.pack_prefill, low.trace_bytes), (4096, True, 16, 192000000)
+            )
+
+    def test_spec_sweep_profile_matrix(self):
+        from . import spec_sweep
+
+        for extra, chunk, width, mb in (
+            ([], 4096, 16, 192),
+            (["--profile", "million"], 2048, 0, 64),
+            (["--no-prefill-4096", "--chunk", "2048", "--pack-prefill", "4"], 2048, 4, 96),
+        ):
+            with (
+                self.subTest(flags=extra),
+                patch("sys.argv", ["spec_sweep", "goldens", "--dry-run", *extra]),
+                patch("builtins.print") as out,
+            ):
+                spec_sweep.main()
+                argv = json.loads(out.call_args.args[0])["flags"]
+                self.assertIn("--prefill-4096" if chunk == 4096 else "--no-prefill-4096", argv)
+                for key, value in (("--chunk", chunk), ("--pack-prefill", width), ("--trace-bytes", mb * 1000000)):
+                    self.assertEqual(argv[argv.index(key) + 1], str(value))
 
     def test_parser_cache_switch(self):
         parser = argparse.ArgumentParser()

@@ -10,10 +10,10 @@ from threading import Barrier
 import torch
 
 from ..tt.cache_size import CacheSize
-from ..tt.dispatch import WIDE_TRACE_BYTES, ring_option
+from ..tt.dispatch import WIDE_TRACE_BYTES, ring_option, service_options
 from .check_model import GREEDY, complete
 from .check_server import server
-from .launch import interleave_options, sampling_options
+from .launch import interleave_options, options, sampling_options
 from .spec_sweep import intervals, memory, plan
 from .sweep import flags, make_prompt, run, step_counts
 
@@ -82,8 +82,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
     p.add_argument("--cache", type=Path)
-    p.add_argument("--pack-prefill", type=int, choices=(0, 4, 8, 16), default=4)
-    p.add_argument("--trace-bytes", type=int)
+    service_options(p)
+    p.set_defaults(pack_prefill=4)
+    p.add_argument("--chunk", type=int, default=2048)
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--ready-timeout", type=int, default=1800)
     p.add_argument("--dry-run", action="store_true")
@@ -91,7 +92,7 @@ def main():
     sampling_options(p)
     interleave_options(p)
     args = p.parse_args()
-    if args.trace_bytes is None:
+    if args.trace_bytes is None and not args.prefill_4096 and args.chunk < 4096:
         args.trace_bytes = WIDE_TRACE_BYTES if args.pack_prefill == 16 else 128000000
     profile = plan("standard")
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]
@@ -111,9 +112,11 @@ def main():
     args.users = profile["users"]
     args.context = profile["context"]
     args.kv_tokens = profile["kv_tokens"]
-    args.chunk = 2048
     args.generate = 128
     args.lengths = [128]
+    resolved = options(flags(args))
+    args.prefill_4096 = resolved.prefill_4096
+    args.trace_bytes = resolved.trace_bytes
     profile["flags"] = flags(args)
     print(json.dumps(profile), flush=True)
     if args.dry_run:

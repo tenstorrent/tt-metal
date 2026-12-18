@@ -254,3 +254,29 @@ At 12:47 UTC this took 0.03 agent h through 56 CPU checks.
 Use `--pack-prefill 8` with `tt.check_packed`, then
 `serving.check_packed`. The HTTP probe keeps the full sixteen-user
 memory budget and adds B8 between B1 and B16.
+
+## Default geometry for BF16 service
+
+Estimate 0.06 agent h to gate wider packing and 4096-row traces by
+actual KV precision, context, admission and trace budget. The target
+budget with both traces is 192 MB per chip. Job 1797598608 left
+548,235,264 bytes of DRAM with the largest BF16 pool, 4096-row traces,
+no packing and a 144 MB arena. Increasing the arena by 48 MB and
+adding ~5 MB of private logits for packing still leaves ~495 MB there.
+
+HTTP 1797598935 exercised B1 and B16 on the 526,336-token pool with
+T2048 and a 160 MB arena. Three independent B16 timing waves split
+into groups of 1 and 15. All 4096 generated token IDs for concurrent
+greedy and seeded requests matched serial controls. Trace usage was
+137,994,240 of 160,038,912 bytes, with 1,488,971,776 bytes of DRAM
+free per chip. B1 mean TTFT was 64.83 ms. B16 measured 511.06 ms
+and 591.1 t/s wall, versus 618.03 ms and 574.2 t/s on the prior
+width-four HTTP run 1797598201. These ran on separate revisions.
+
+At 13:08 UTC launcher and probe updates took ~0.06 agent h through
+62 CPU checks. To check the combined geometry run
+`serving.check_packed` with `--pack-prefill 16 --prefill-4096 --chunk 4096`.
+The standard `serving.spec_sweep` selects these settings automatically.
+Pass `--pack-prefill 4 --no-prefill-4096 --chunk 2048` for the earlier
+four-lane configuration. The 1M profile continues with no packing,
+a 64 MB trace arena and 2,048-token scheduler slices.

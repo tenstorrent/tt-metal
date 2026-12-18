@@ -18,7 +18,7 @@ import torch
 from ..eval.common import collect_metrics, counter_delta
 from ..tt.dispatch import HEAD_PRECISION, ring_option, service_options
 from .check_server import server
-from .launch import NAME, interleave_options, sampling_options
+from .launch import NAME, interleave_options, options, sampling_options
 
 
 def settings(parser, *, users=1, context=None):
@@ -41,8 +41,8 @@ def flags(args):
     result = []
     if getattr(args, "no_parser_cache", False):
         result.append("--no-parser-cache")
-    if getattr(args, "prefill_4096", False):
-        result.append("--prefill-4096")
+    if getattr(args, "prefill_4096", None) is not None:
+        result.append("--prefill-4096" if args.prefill_4096 else "--no-prefill-4096")
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
     if getattr(args, "device_prefill", None) is not None:
@@ -293,6 +293,8 @@ def main():
     ids = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].tolist()
     stats = Path("steps.jsonl")
     enable_routing(args)
+    resolved = options(flags(args))
+    args.prefill_4096 = resolved.prefill_4096
     with server(flags(args), ready_timeout=args.ready_timeout, stats=stats) as base:
         run(base, args, stats, ids)
         finish_routing(base, args, ids)

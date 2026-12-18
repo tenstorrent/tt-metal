@@ -77,7 +77,7 @@ configuration](serving/text/config.json).
 
 ```bash
 python -m models.autoports.nemochonk.serving.launch \
-  --cache "$CACHE" --users 16 --context 32768 --chunk 2048 --port 8187
+  --cache "$CACHE" --users 16 --context 32768 --port 8187
 ```
 
 Once the server is ready, use a second shell on the same host.
@@ -127,19 +127,38 @@ only when the server can reuse a prefix with the matching recurrent state.
 | `--users` | 16 | Concurrent slots, from 1 to 16 |
 | `--context` | 32,768 | Per-request prompt plus generation limit, up to 1,048,576 |
 | `--kv-tokens` | automatic | Shared KV pool before rounding and output guards |
-| `--chunk` | 2,048 | Scheduler token budget per iteration |
-| `--trace-bytes` | automatic | 96,000,000 bytes per chip with packing, otherwise 64,000,000 |
-| `--pack-prefill` | automatic | Select four lanes or use 0 to force serial prefill |
+| `--chunk` | automatic | Scheduler budget per iteration, normally 4,096 or 2,048 |
+| `--prefill-4096` | automatic | Force the 4,096-row trace, or disable with `--no-prefill-4096` |
+| `--trace-bytes` | automatic | Per-chip trace reserve, 64–192 MB |
+| `--pack-prefill` | automatic | Select 4, 8 (experimental) or 16 lanes, or 0 for serial prefill |
 | `--ring-kib` | 149 | Kernel configuration ring size |
 | `--prefix-slots` | 0 | Optional recurrent-state snapshots, up to 32 |
 
-With four or more users and prefix caching off, the server can share
-feed-forward work for groups of three or four cold prompts containing
-5–128 tokens each. Each request keeps its own recurrent state, physical
-pages and attention history. Longer inputs and partial prompts take
-the serial path. Setting a trace budget below 96,000,000 bytes turns
-off automatic packing. Prefix-enabled sessions use the serial path
-to retain every requested snapshot.
+The standard 16-user server uses a 4,096-row prompt trace and
+16-lane packing. Automatic 4,096-row traces require a BF16 KV pool,
+context of 4,096–131,072 tokens, the full model, prefix caching and
+device penalties off, and sufficient trace space. A smaller explicit
+`--chunk` selects the usual 2,048-row maximum trace instead.
+The scheduler budget defaults to the largest physical trace size.
+Set `--chunk 2048 --no-prefill-4096 --pack-prefill 4` for a controlled
+comparison with four lanes and 2,048-row prompts.
+
+The server shares feed-forward work for complete cold prompts of
+5–128 tokens each. With 16 users, BF16 KV, device penalties off and
+a scheduler budget of at least 1,792, groups of 14–16 can run together.
+Smaller groups use a four-lane trace for three or four requests when
+available. Each request has distinct state, page table and attention
+history. Long prompts, partial prompts and prefix-enabled sessions
+take the serial path. No request waits for a group to fill.
+
+| Maximum physical rows | Serial | Four lanes | Eight lanes | Sixteen lanes |
+| --- | ---: | ---: | ---: | ---: |
+| 2,048 | 64 MB | 96 MB | 128 MB | 160 MB |
+| 4,096 | 96 MB | 128 MB | 160 MB | 192 MB |
+
+Trace sizes use decimal MB. An explicit `--trace-bytes` limits automatic
+selection. The server first reserves room for the physical traces and
+four lanes where applicable, then enables 16 lanes if space permits.
 
 Automatic KV sizing uses `max(context, min(users * context, 524288))`.
 The plugin rounds up to 32-token pages and reserves an additional page per

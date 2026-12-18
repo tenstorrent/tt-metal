@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ..tt.cache_size import CacheSize, default_tokens, prefix_features
+from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import resolve_service, ring_option, service_options, worker_l1_size
 
 BASE = Path(__file__).resolve().parent
@@ -70,7 +70,7 @@ def options(argv=None):
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--users", type=int, default=16)
     parser.add_argument("--kv-tokens", type=int, help="shared token budget before plugin output reservation")
-    parser.add_argument("--chunk", type=int, default=2048)
+    parser.add_argument("--chunk", type=int, help="Scheduler token budget, defaults to the largest prefill trace")
     ring_option(parser)
     sampling_options(parser)
     parser.add_argument(
@@ -107,8 +107,6 @@ def options(argv=None):
         )
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
-    if args.kv_tokens is None:
-        args.kv_tokens = default_tokens(args.users, args.context)
     if args.kv_tokens < args.context:
         parser.error("KV pool must fit at least one complete sequence")
     if args.prefix_prompt_only and args.prefix_generated:

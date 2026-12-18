@@ -23,15 +23,16 @@ recurrent storage, and prefill execution. All three share one 1×4 ring on CQ0.
   1-D CPU integer token tensors, absolute start positions, physical state lanes
   and end-of-prompt flags. The generator processes the scheduler batch in
   request order. With four or more server lanes and snapshots off, it
-  can send three or four consecutive complete cold prompts of 5–128
-  tokens through one [packed trace](packed.md). The four logical
-  segments share only token-local work. Each has its own state ID,
-  page table, final-row metadata and logits. The inactive fourth lane
-  receives a zero valid count. Otherwise the generator uses singleton
-  prefill calls. Each output row is copied before reuse of the head
-  storage. The launcher reserves 96 MB per chip with packing, 64 MB
-  otherwise. Use `--pack-prefill 0` to disable. An explicit budget below
-  96 MB also disables automatic packing.
+  can group consecutive complete cold prompts of 5–128 tokens using
+  [packed traces](packed.md). Groups of 3–4 use four segments.
+  Groups of 14–16 can use sixteen. An explicit eight-lane option
+  admits groups of 6–8. Every segment has its own state ID, page table,
+  final-row metadata and logits. Inactive segments receive zero
+  valid rows. Other requests use singleton prefill calls. Each output
+  row is copied before the head reuses storage. The launcher selects
+  the physical prompt length, scheduler budget and packing width
+  according to the [server memory policy](../README.md#memory-and-request-state).
+  Use `--pack-prefill 0` to disable all packing.
   `page_table` is a CPU int32 matrix,
   padded with page 0 to the decode width. Row i represents only
   `[starts[i], starts[i] + len(chunks[i]))`. For a zero start the model must

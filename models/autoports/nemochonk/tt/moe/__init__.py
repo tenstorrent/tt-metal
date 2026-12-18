@@ -284,7 +284,7 @@ class MoE:
     striped = True
     reuse = None
     cache_level = None  # use spare projection storage in the striped 16-row layout
-    evict = False
+    evict = True  # B16 evicts the stripe whose next use is farthest away
     credits = (3, 3)
 
     def reuse_window(self, batch):

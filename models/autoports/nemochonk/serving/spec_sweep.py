@@ -11,7 +11,7 @@ import torch
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
 from ..tt.dispatch import ring_option, service_options
 from .check_server import server
-from .launch import SPEC, interleave_options, sampling_options
+from .launch import SPEC, interleave_options, options, sampling_options
 from .sweep import enable_routing, finish_routing, flags, run
 
 OUTPUTS = 128
@@ -120,7 +120,7 @@ def main():
     p.add_argument("goldens", type=Path)
     p.add_argument("--cache", type=Path)
     p.add_argument("--profile", choices=("standard", "million"), default="standard")
-    p.add_argument("--chunk", type=int, default=2048)
+    p.add_argument("--chunk", type=int)
     p.add_argument("--timeout", type=int, default=7200, help="HTTP inactivity limit in seconds")
     p.add_argument("--ready-timeout", type=int, default=1800)
     sampling_options(p)
@@ -135,6 +135,9 @@ def main():
     args.context = profile["context"]
     args.kv_tokens = profile["kv_tokens"]
     args.generate = OUTPUTS
+    resolved = options(flags(args))
+    for key in ("chunk", "prefill_4096", "trace_bytes", "pack_prefill"):
+        setattr(args, key, getattr(resolved, key))
     if args.chunk < args.users or args.chunk % BLOCK or min(args.timeout, args.ready_timeout) <= 0:
         p.error("Use a whole-page chunk covering all slots and positive timeouts")
     launch = flags(args)

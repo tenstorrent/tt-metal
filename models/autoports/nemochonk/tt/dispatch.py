@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """QB2 Tensix kernel configuration ring and worker L1 budget, shared with vLLM."""
 
+import argparse
+
+from .cache_size import CacheSize, default_tokens
+
 # Blackhole get_max_worker_l1_unreserved_size(), before the config ring.
 # Keep this available to the launch process without hardware discovery.
 UNRESERVED = 1_530_976
@@ -15,19 +19,35 @@ TRACE_BYTES_4096 = {0: 96_000_000, 4: 128_000_000, 8: 160_000_000, 16: 192_000_0
 def service_options(parser):
     parser.add_argument(
         "--prefill-4096",
-        action="store_true",
-        help="Warm a 4096-row physical prefill trace. Set --chunk separately for admission.",
+        action=argparse.BooleanOptionalAction,
+        help="Force or disable the 4096-row prefill trace. Set --chunk separately for admission.",
     )
     parser.add_argument("--trace-bytes", type=int, help="Per-chip trace reserve, selected automatically by default")
     parser.add_argument(
         "--pack-prefill",
         type=int,
         choices=(0, 4, 8, 16),
-        help="Short cold prompt packing. 8 or 16 adds an experimental large trace, 0 disables",
+        help="Short cold prompt packing. 0 disables, 8 is experimental, 16 includes a four-lane fallback",
     )
 
 
 def resolve_service(args):
+    if args.kv_tokens is None:
+        args.kv_tokens = default_tokens(args.users, args.context)
+    normal = not (args.standin or args.prefix_slots or args.device_penalties)
+    bf16 = not CacheSize(args.kv_tokens, args.users).compact
+
+    def fits(size):
+        return args.trace_bytes is None or args.trace_bytes >= size
+
+    # Keep the existing four-lane fallback within explicit small budgets.
+    # Smaller scheduler slices do not need the larger physical trace.
+    standard = normal and bf16 and 4096 <= args.context <= 131072
+    if args.prefill_4096 is None:
+        width = args.pack_prefill if args.pack_prefill is not None else (4 if args.users >= 4 else 0)
+        args.prefill_4096 = standard and (args.chunk is None or args.chunk >= 4096) and fits(TRACE_BYTES_4096[width])
+    if args.chunk is None:
+        args.chunk = 4096 if args.prefill_4096 else 2048
     reserves = (
         TRACE_BYTES_4096
         if args.prefill_4096
@@ -36,9 +56,11 @@ def resolve_service(args):
     # A caller reserving the smaller historical arena can retain that
     # memory budget without also needing to disable packing explicitly.
     if args.pack_prefill is None:
-        room = args.trace_bytes is None or args.trace_bytes >= reserves[4]
         eligible = args.users >= 4 and not args.prefix_slots and not args.standin
-        args.pack_prefill = 4 if eligible and room else 0
+        if normal and bf16 and args.users == 16 and args.chunk >= 14 * 128 and fits(reserves[16]):
+            args.pack_prefill = 16
+        else:
+            args.pack_prefill = 4 if eligible and fits(reserves[4]) else 0
     reserve = reserves[args.pack_prefill]
     if args.trace_bytes is None:
         args.trace_bytes = reserve
