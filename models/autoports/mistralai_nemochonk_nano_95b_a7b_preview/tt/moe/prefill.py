@@ -512,7 +512,7 @@ def slot_sum(w: MoEWeights, ys, T):
 
 def router_logits(w: MoEWeights, u):
     """fp32 router logits [1,1,T,512], replicated: each chip its 128 experts, then all-gather."""
-    lc = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4"))
+    lc = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
     out = all_gather(lc, dim=3)
     ttnn.deallocate(lc)
     return out
@@ -520,7 +520,7 @@ def router_logits(w: MoEWeights, u):
 
 def latent_x(w: MoEWeights, u):
     """latent x = W_down u [1,1,T,768] bf16, replicated: each chip its 192 columns, then all-gather."""
-    xc = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=compute_cfg("hifi4"))
+    xc = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
     out = all_gather(xc, dim=3)
     ttnn.deallocate(xc)
     return out
@@ -548,7 +548,7 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     ttnn.deallocate(acc)
     rn = ttnn.typecast(rn, ttnn.bfloat16) if rn.dtype != ttnn.bfloat16 else rn
     rn_p = ttnn.mesh_partition(rn, dim=3, cluster_axis=1)  # [1,1,T,192]
-    routed = ttnn.linear(rn_p, w.up_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)
+    routed = ttnn.linear(rn_p, w.up_t, dtype=ttnn.bfloat16, compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
     ttnn.deallocate(rn_p)
     _mark(mesh, "norm_up")
     sh = shared_expert(w, g)
@@ -567,7 +567,7 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
 def shared_expert(w: MoEWeights, g, fidelity="hifi4", s1=None, s2=None, cfg=None):
     # HiFi4: HiFi2 truncates the activations and biases the output by -0.65% (gain 0.9935 vs fp32; HiFi4 1.0016),
     # and no norm follows the shared expert
-    hi2 = compute_cfg(fidelity) if cfg is None else cfg
+    hi2 = compute_cfg(fidelity, packer_l1_acc=True) if cfg is None else cfg
     h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
     t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
     ttnn.deallocate(h)

@@ -117,10 +117,8 @@ def main():
                 print(f"RES T={T} z tokens-with-same-ids {stats(zs[same], z_ref[same])}", flush=True)
             # shared expert alone: precision / speed variants of the matmul config (bfp8 weights)
             sh_ref = G.shared(g)
-            for name, cfg in [("hifi4 fp32acc (default)", None),
-                              ("hifi3 fp32acc", P.compute_cfg("hifi3")),
-                              ("hifi4 fp32acc l1acc", P.compute_cfg("hifi4", packer_l1_acc=True)),
-                              ("hifi4 bf16acc l1acc", P.compute_cfg("hifi4", fp32_acc=False, packer_l1_acc=True))]:
+            for name, cfg in [("hifi4 fp32acc l1acc (default)", None),
+                              ("hifi4 fp32acc, no l1acc", P.compute_cfg("hifi4"))]:
                 sh = P.shared_expert(w, g_t, cfg=cfg)
                 shs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(sh))
                 ttnn.deallocate(sh)
