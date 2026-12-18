@@ -10,6 +10,10 @@
 //   DEST  src rows row_bytes n [Dest] x n        NoC write of `rows` rows (row r at src + r*row_bytes, to Dest offset
 //                              r*row_stride, rows filtered by the Dest's rt mask), then the Dest's semaphore
 //   PUSH  cb n / WAITCB cb n   CB push (tensor-backed landings) / wait front
+//   ANNOUNCE range entry_sem   entry handshake (tt/fused/README.md): one line-multicast atomic increment into the
+//                              entry semaphore of the RED core of the `range` chips of this RISC's direction
+//   ENTRY entry_sem npeers     wait for the peers' announcements (>= npeers), then consume them (atomic decrement)
+//   SIGNAL sem                 + 1 on a program semaphore of this core (releases the other RISC after ENTRY)
 //   CONST dram off             (NCRISC) gamma tiles (S x [R,32] fp32, host-expanded) at consts+off -> cb_gamma;
 //                              J (ones) -> cb_j
 // Per-core arg header: index of the fabric connection args (0 = none), red x, red y.
@@ -19,6 +23,7 @@
 // DMs); after cb_go (all chips' stats landed): rs = rsqrt(sum_q stats[q] / 768 + eps); rn = round(s * rs * gamma)
 // -> cb_rn bf16 (this chip's 24/TP latent tiles, the J_up input).
 #include "../../fused/kernels/fused_common.hpp"
+#include "../../fused/kernels/ccl.hpp"
 
 #if NC_DM
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
@@ -55,7 +60,7 @@ constexpr uint32_t cb_rn = get_named_compile_time_arg_val("moe_cb_rn");
 constexpr uint32_t cb_go = get_named_compile_time_arg_val("moe_cb_go");
 constexpr uint32_t cb_scr = get_named_compile_time_arg_val("moe_cb_scr");
 constexpr uint32_t OP_END = 0, OP_WAIT = 1, OP_GWAIT = 2, OP_SEND = 3, OP_DEST = 4, OP_PUSH = 5, OP_WAITCB = 6,
-                   OP_CONST = 7;
+                   OP_CONST = 7, OP_ANNOUNCE = 8, OP_ENTRY = 9, OP_SIGNAL = 10;
 }  // namespace
 
 #if NC_DM
@@ -115,6 +120,18 @@ FORCE_INLINE void run_ops(ncf::ArgCursor& a, ncf::Tracer& tr, uint32_t rx, uint3
                 }
                 d.signal();
             }
+        } else if (op == OP_ANNOUNCE) {
+            const uint32_t range = a.next();
+            const uint32_t esem = a.next();
+            ncf::ccl::entry_announce(*conn, hdr, range, rx, ry, esem);
+        } else if (op == OP_ENTRY) {
+            const uint32_t esem = a.next();
+            const uint32_t npeers = a.next();
+            ncf::ccl::entry_wait(esem, npeers);
+        } else if (op == OP_SIGNAL) {
+            const uint32_t sem = a.next();
+            noc_semaphore_inc(get_noc_addr(ncf::resolve_sem(sem)), 1);
+            noc_async_atomic_barrier();
         } else if (op == OP_PUSH) {
             const uint32_t cb = a.next();
             const uint32_t n = a.next();

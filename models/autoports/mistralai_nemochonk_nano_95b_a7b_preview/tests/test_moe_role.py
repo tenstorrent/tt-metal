@@ -120,7 +120,7 @@ def main():
             used = taken | {(c.x, c.y) for c in rcores}
             rest = [c for c in free if (c.x, c.y) not in used]
             ccores, red = rest[:a.nc], rest[a.nc]
-            res = MR.MoEResident(mesh, B, red)
+            res = MR.MoEResident(mesh, B, red, mode="resident")  # host-written logits and x landings
             R, RT, S, EPC = res.R, res.RT, res.S, res.EPC
             u = u_all[:B].float()
             active = torch.ones(B, dtype=torch.bool)

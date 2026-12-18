@@ -17,9 +17,13 @@ S = 24/TP latent tiles per chip):
        line all-gather of the stats tiles -> rn = round(s * rsqrt(sum stats / 768 + eps) * gamma) -> J_up input
        landing (the framework's Dest)
 
-Landings that other cores or chips write are model-lifetime grid L1 tensors (MoEResident; README tt/fused
-resident.py); only MoE programs write them, and an all-reducing program always runs between two MoE programs, so
-there is one copy (no parity). Cross-chip arrivals count on global semaphores on the RED core (reset by it).
+Landings (logits, x, cand, routes, acc, stats) are program landings (static CBs of the MoE FFN program, FusedProgram.
+landing; L1 contract), or with NCF_LANDINGS=resident / MoEResident(mode="resident") model-lifetime grid L1 tensors
+(host-written in the standalone test). Cross-chip writes (cand, x, acc, stats: all by the RED cores) follow the
+entry handshake (tt/fused/README.md): each RED core announces at its start to the peers' RED cores (BRISC forward,
+NCRISC backward, entry_sem on the RED core); the RED NCRISC waits for the TP-1 announcements before the first send
+and releases the BRISC by a local semaphore. Cross-chip arrivals count on global semaphores on the RED core (reset
+by it).
 """
 from __future__ import annotations
 
@@ -58,8 +62,11 @@ class MoEResident:
 
     NAMES = ("logits", "x", "cand", "routes", "acc", "stats")
 
-    def __init__(self, mesh, batch, red_core):
+    def __init__(self, mesh, batch, red_core, mode=None):
+        from ..fused.resident import LANDING_MODE
+
         self.mesh, self.B, self.red = mesh, batch, red_core
+        self.resident = (mode or LANDING_MODE) == "resident"
         self.R, self.RT = rows_for(batch)
         self.TP = int(mesh.shape[1])
         self.EPC, self.S = L.E // self.TP, 24 // self.TP
@@ -68,9 +75,10 @@ class MoEResident:
         R, RT, TP, B = self.R, self.RT, self.TP, batch
         sizes = {"logits": RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * REC,
                  "routes": B * ROUTE, "acc": TP * RT * self.S * self.tb32, "stats": TP * RT * self.tb32}
+        self.sizes = sizes
         self.cores = grid_cores(mesh)
         self.t, self.rows = {}, {}
-        for n in self.NAMES:
+        for n in (self.NAMES if self.resident else ()):
             rows = (sizes[n] + 127) // 128
             shard = ttnn.ShardSpec(crs(self.cores), [rows, 32], ttnn.ShardOrientation.ROW_MAJOR)
             mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
@@ -79,8 +87,13 @@ class MoEResident:
             self.rows[n] = rows
         self.gsem_h = {n: ttnn.create_global_semaphore(mesh, crs([red_core]), 0) for n in ("cand", "x", "acc", "stats")}
         self.gsem = {n: int(ttnn.get_global_semaphore_address(s)) for n, s in self.gsem_h.items()}
+        if not self.resident:  # entry handshake semaphore on the RED core (the only cross-chip writer)
+            from ..fused.resident import entry_sem
+
+            self.entry = entry_sem(mesh, [red_core])
 
     def addr(self, name):
+        assert self.resident, "program landings: use MoEDecode.addr"
         return self.t[name].buffer_address()
 
     # ---- producer geometry for the framework's Dests
@@ -191,7 +204,7 @@ def bbox_dest(mesh, cores, addr, sem, src):
     return Dest(1, ax, ay, bx, by, addr, sem, len(box), 1 if inside else 0)
 
 
-OP_END, OP_WAIT, OP_GWAIT, OP_SEND, OP_DEST, OP_PUSH, OP_WAITCB, OP_CONST = range(8)
+OP_END, OP_WAIT, OP_GWAIT, OP_SEND, OP_DEST, OP_PUSH, OP_WAITCB, OP_CONST, OP_ANNOUNCE, OP_ENTRY, OP_SIGNAL = range(11)
 
 
 class MoEDecode:
@@ -238,17 +251,29 @@ class MoEDecode:
         s_rlead = prog.sem(f"{n}.rlead", cc[:1])  # + 1 per router route record on the lead combine core
         s_acc_local = prog.sem(f"{n}.acc_local", [red])
         s_accout = prog.sem(f"{n}.accout", [red])
+        s_entry = prog.sem(f"{n}.entry", [red])  # RED NCRISC -> BRISC: peers entered (entry handshake)
 
-        # ---- CBs
+        # ---- landings: program landings (static CBs at host-known addresses) or the resident tensors
         f32, bf16, u32 = ttnn.float32, ttnn.bfloat16, ttnn.uint32
         T = (R, 32)
-        cb_logit = prog.cb(f"{n}.logit", rt_c, f32, RT * LT, tile=T, tensor=res.t["logits"])
+        self._addr, land_cb = {}, {}
+        lspec = {"logits": (rt_c, f32, RT * LT, T, None), "x": (ex, bf16, RT * 24, T, None),
+                 "cand": ((), u32, TP * B, (32, 32), REC), "routes": ((), u32, B, (32, 32), ROUTE),
+                 "acc": ([red], f32, TP * RT * S, T, None), "stats": ([red], f32, TP * RT, T, None)}
+        for k, (cons, dt, pages, tl, page) in lspec.items():
+            if res.resident:
+                self._addr[k] = res.addr(k)
+                if cons:
+                    land_cb[k] = prog.cb(f"{n}.{k}", cons, dt, pages, tile=tl, tensor=res.t[k])
+            else:
+                land_cb[k], self._addr[k] = prog.landing(f"{n}.{k}", dt, pages, tile=tl, page=page, consumers=cons)
+        cb_logit = land_cb["logits"]
         cb_bias = prog.cb(f"{n}.bias", rt_c, f32, LT, tile=T)
         cb_p = prog.cb(f"{n}.p", rt_c, f32, LT, tile=T)
         cb_key = prog.cb(f"{n}.key", rt_c, f32, LT, tile=T)
         cb_rscr = prog.cb(f"{n}.rscr", rt_c, u32, 1, page=4096)
         cb_part = prog.cb(f"{n}.part", ex + cc, f32, NWc * RT * CT, tile=T)
-        cb_x = prog.cb(f"{n}.x", ex, bf16, RT * 24, tile=T, tensor=res.t["x"])
+        cb_x = land_cb["x"]
         cb_w = prog.cb(f"{n}.w", ex, ttnn.bfloat8_b, W_RING)
         cb_wt = prog.cb(f"{n}.wt", ex, f32, 4 * RT)  # WT_SLOTS (moe_expert_role.cpp) experts
         cb_a = prog.cb(f"{n}.a", ex, bf16, 2 * 2 * RT, tile=T)
@@ -257,8 +282,7 @@ class MoEDecode:
         cb_escr = prog.cb(f"{n}.escr", ex, u32, 1, page=8192)
         cb_out = prog.cb(f"{n}.cout", cc, f32, RT * CT, tile=T)
         cb_accout = prog.cb(f"{n}.accout", [red] + cc, f32, TP * RT * S, tile=T)
-        cb_acc = prog.cb(f"{n}.acc", [red], f32, TP * RT * S, tile=T, tensor=res.t["acc"])
-        cb_stats = prog.cb(f"{n}.stats", [red], f32, TP * RT, tile=T, tensor=res.t["stats"])
+        cb_acc, cb_stats = land_cb["acc"], land_cb["stats"]
         cb_gamma = prog.cb(f"{n}.gamma", [red], f32, S, tile=T)
         cb_j = prog.cb(f"{n}.j", [red], bf16, 1)
         cb_s = prog.cb(f"{n}.s", [red], f32, RT * S, tile=T)
@@ -271,7 +295,7 @@ class MoEDecode:
         prog.io_tensors += [w.experts, cw]
 
         consts = cw.buffer_address()
-        routes = res.addr("routes")
+        routes = self.addr("routes")
 
         # ---- ROUTER
         def r_ncrisc(chip, core):
@@ -281,7 +305,7 @@ class MoEDecode:
             t = self._tok(core)
             rank = chip[1]
             lx, ly = noc_xy(mesh, cc[0])
-            return [t, pos_addr, rank * EPC, res.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0,
+            return [t, pos_addr, rank * EPC, self.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0,
                     lx, ly, s_rlead]
 
         prog.add_role(Role(
@@ -335,7 +359,7 @@ class MoEDecode:
             rank = chip[1]
             owner, off = (CT * k) // S, (CT * k) % S
             if owner == rank:
-                dst, sem = res.addr("acc") + ((rank * RT) * S + off) * tb32, s_acc_local
+                dst, sem = self.addr("acc") + ((rank * RT) * S + off) * tb32, s_acc_local
             else:
                 dst, sem = cb_addr(cb_accout, ((owner * RT) * S + off) * tb32), s_accout
             lead = []
@@ -381,32 +405,39 @@ class MoEDecode:
             rng = (TP - 1 - rank) if fwd else rank
             peers = list(range(rank + 1, TP)) if fwd else list(range(0, rank))
             mc = lambda c: 0  # noqa: E731  (line multicast)
-            cand = [(s, nb, d, None) for s, nb, d in chunks(res.addr("cand") + rank * cand_b,
-                                                            res.addr("cand") + rank * cand_b, cand_b)]
+            cand = [(s, nb, d, None) for s, nb, d in chunks(self.addr("cand") + rank * cand_b,
+                                                            self.addr("cand") + rank * cand_b, cand_b)]
             xs = []
             for rt in range(RT):
-                o = res.addr("x") + (rt * 24 + rank * S) * tb16
+                o = self.addr("x") + (rt * 24 + rank * S) * tb16
                 xs += [(s, nb, d, None) for s, nb, d in chunks(o, o, x_b)]
             accs = []
             for c in peers:
                 for rt in range(RT):
                     src = cb_addr(cb_accout, ((c * RT + rt) * S) * tb32)
-                    dst = res.addr("acc") + ((rank * RT + rt) * S) * tb32
+                    dst = self.addr("acc") + ((rank * RT + rt) * S) * tb32
                     accs += [(s, nb, d, c) for s, nb, d in chunks(src, dst, acc_b)]
-            so = res.addr("stats") + rank * RT * tb32
+            so = self.addr("stats") + rank * RT * tb32
             sts = [(s, nb, d, None) for s, nb, d in chunks(so, so, st_b)]
             hop = lambda c: abs(c - rank)  # noqa: E731
             ops = []
+            hs = not res.resident and TP > 1  # entry handshake (program landings receive the peers' writes)
+            if hs and rng:
+                ops += [OP_ANNOUNCE, rng, res.entry]
             if not fwd:
                 ops += [OP_CONST, consts, w.gamma_off(R)]
             ops += [OP_WAIT, s_cand_red, B]
+            if hs and not fwd:
+                ops += [OP_ENTRY, res.entry, TP - 1, OP_SIGNAL, s_entry]
+            elif hs and rng:
+                ops += [OP_WAIT, s_entry, 1]
             if rng:
                 ops += send_op(cand, g["cand"], mc, rng)
             if not fwd:
                 if TP > 1:
                     ops += [OP_GWAIT, g["cand"], (TP - 1) * n_cand]
-                ds = rect_dests(mesh, rt_c, res.addr("cand"), s_cand)
-                ops += [OP_DEST, res.addr("cand"), 1, TP * cand_b, len(ds)]
+                ds = rect_dests(mesh, rt_c, self.addr("cand"), s_cand)
+                ops += [OP_DEST, self.addr("cand"), 1, TP * cand_b, len(ds)]
                 for d in ds:
                     ops += d.words()
             ops += [OP_WAIT, s_x_red, x_count(chip, red)]
@@ -415,8 +446,8 @@ class MoEDecode:
             if not fwd:
                 if TP > 1:
                     ops += [OP_GWAIT, g["x"], (TP - 1) * n_x]
-                ds = [bbox_dest(mesh, ex, res.addr("x"), s_x, red)]
-                ops += [OP_DEST, res.addr("x"), 1, RT * 24 * tb16, len(ds)]
+                ds = [bbox_dest(mesh, ex, self.addr("x"), s_x, red)]
+                ops += [OP_DEST, self.addr("x"), 1, RT * 24 * tb16, len(ds)]
                 for d in ds:
                     ops += d.words()
             if TP > 1:
@@ -471,8 +502,12 @@ class MoEDecode:
                       "brisc": lambda chip, core: red_ops(chip, "brisc"),
                       "trisc": lambda chip, core: [chip[1], f32_bits(1.0 / L.LATENT), f32_bits(ckpt.EPS)]},
             fabric=fabric))
-        for k in ("logits", "x", "cand", "routes", "acc", "stats"):
+        for k in res.t:
             prog.io_tensors.append(res.t[k])
+
+    def addr(self, name):
+        """L1 address of landing `name` (logits, x, cand, routes, acc, stats) in this program (same on every core)."""
+        return self._addr[name]
 
     def _tok(self, core):
         for t, c in enumerate(self.router_cores):

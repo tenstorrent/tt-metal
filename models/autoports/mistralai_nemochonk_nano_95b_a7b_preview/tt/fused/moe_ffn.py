@@ -178,7 +178,7 @@ class MoEFFN:
         def d_gate(chip, ci, core):
             if not split_g[ci]:
                 return []
-            addr = res.addr("logits") + res.logits_off(st.n0(jg, ci), 0)
+            addr = moe.addr("logits") + res.logits_off(st.n0(jg, ci), 0)
             out = []
             for d in MR.rect_dests(mesh, routers, addr, moe.sem_logits):
                 d.first, d.count, d.row_stride = 0, 1, res.LT * tb32
@@ -191,7 +191,7 @@ class MoEFFN:
             if not split_d[ci]:
                 return []
             n = st.n0(jd, ci)
-            return [Dest(0, rx, ry, rx, ry, res.addr("x") + res.x_off(chip[1], n, 0), moe.sem_x, 1, 0, 0, 1,
+            return [Dest(0, rx, ry, rx, ry, moe.addr("x") + res.x_off(chip[1], n, 0), moe.sem_x, 1, 0, 0, 1,
                          24 * tb)]
 
         lx, ly = noc_xy(mesh, relay)

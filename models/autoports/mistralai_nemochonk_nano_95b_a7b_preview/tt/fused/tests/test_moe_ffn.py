@@ -164,11 +164,16 @@ def main():
             return ex_cache[e]
 
         # routes: device record vs host routing of the device model's logits and the fp32 model's top-k
-        rec = res.read("routes", m1.moe.expert_cores[0])[0].view(torch.int32)[: B * 32].reshape(B, 32)
-        ids_d, wts_d = rec[:, :10].long(), rec[:, 16:26].contiguous().view(torch.float32).double()
         logit_q = uq @ gate_q.T
         pq = torch.sigmoid(logit_q)
         ids_q = torch.topk(pq + bias.double(), 10, dim=-1).indices
+        if res.resident:
+            rec = res.read("routes", m1.moe.expert_cores[0])[0].view(torch.int32)[: B * 32].reshape(B, 32)
+            ids_d, wts_d = rec[:, :10].long(), rec[:, 16:26].contiguous().view(torch.float32).double()
+        else:  # program landings (routes not readable after the run): host routing of the device model's logits
+            ids_d = ids_q
+            wq = pq.gather(1, ids_q)
+            wts_d = wq / wq.sum(-1, keepdim=True) * 3.16
         nact = int(active.sum())
         same_q = sum(set(ids_d[t].tolist()) == set(ids_q[t].tolist()) for t in range(B) if active[t])
         same_c = sum(len(set(ids_d[t].tolist()) & set(ids_cap[t].tolist())) for t in range(B) if active[t])
