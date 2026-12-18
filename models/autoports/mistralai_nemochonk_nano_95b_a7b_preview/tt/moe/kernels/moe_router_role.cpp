@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// MoE decode, ROUTER role (tt/moe/role.py): one core per token t (row r = t % R of row tile rt = t / R).
+// MoE decode, ROUTER role (tt/moe/role.py): NSUB cores per token t (row r = t % R of row tile rt = t / R); sub-router
+// s of token t takes the chip's logit tiles [s*LTS, (s+1)*LTS) (LTS = LT / NSUB) and sends its own candidate record
+// (slot [rank][t][s] of the cand landing); sub-router 0 merges the TP*NSUB records of its token. NSUB > 1 shortens
+// the sigmoid and the top-k scan at small B (they are on the MoE head's critical path).
 //
 //   NCRISC  router bias (this chip's EPC experts, DRAM consts page) -> cb_bias [R,32] fp32 tiles (rows equal);
 //           waits the J_gate logits (program semaphore, count from the block builder) -> pushes cb_logit
@@ -28,6 +31,8 @@ constexpr uint32_t RT = get_named_compile_time_arg_val("moe_RT");
 constexpr uint32_t B = get_named_compile_time_arg_val("moe_B");
 constexpr uint32_t TP = get_named_compile_time_arg_val("moe_TP");
 constexpr uint32_t LT = get_named_compile_time_arg_val("moe_LT");  // logit tiles per row tile (EPC / 32)
+constexpr uint32_t NSUB = get_named_compile_time_arg_val("moe_NSUB");  // sub-routers per token
+constexpr uint32_t LTS = LT / NSUB;                                    // logit tiles per sub-router
 constexpr uint32_t cb_logit = get_named_compile_time_arg_val("moe_cb_logit");
 constexpr uint32_t cb_bias = get_named_compile_time_arg_val("moe_cb_bias");
 constexpr uint32_t cb_p = get_named_compile_time_arg_val("moe_cb_p");
@@ -61,23 +66,24 @@ void kernel_main() {
     cb_push_back(cb_logit, RT * LT);
 #elif defined(COMPILE_FOR_TRISC)
     const uint32_t rt = get_arg_val<uint32_t>(0);
+    const uint32_t sub = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup(cb_logit, cb_bias, cb_p);
     cb_wait_front(cb_bias, LT);
     cb_wait_front(cb_logit, RT * LT);
     tr.mark(0x301);
-    cb_reserve_back(cb_p, LT);
-    cb_reserve_back(cb_key, LT);
+    cb_reserve_back(cb_p, LTS);
+    cb_reserve_back(cb_key, LTS);
     // full-sync DEST: up to 4 logit tiles in 0..3, their bias tiles in 4..7 -> p in 0..3, key = p + bias in 4..7
-    for (uint32_t j0 = 0; j0 < LT; j0 += 4) {
-        const uint32_t nj = LT - j0 < 4 ? LT - j0 : 4;
+    for (uint32_t j0 = 0; j0 < LTS; j0 += 4) {
+        const uint32_t nj = LTS - j0 < 4 ? LTS - j0 : 4;
         tile_regs_acquire();
         copy_init(cb_logit);
         for (uint32_t q = 0; q < nj; ++q) {
-            copy_tile(cb_logit, rt * LT + j0 + q, q);
+            copy_tile(cb_logit, rt * LT + sub * LTS + j0 + q, q);
         }
         copy_init(cb_bias);
         for (uint32_t q = 0; q < nj; ++q) {
-            copy_tile(cb_bias, j0 + q, 4 + q);
+            copy_tile(cb_bias, sub * LTS + j0 + q, 4 + q);
         }
         sigmoid_tile_init<false>();
         for (uint32_t q = 0; q < nj; ++q) {
@@ -95,12 +101,13 @@ void kernel_main() {
         }
         tile_regs_release();
     }
-    cb_push_back(cb_p, LT);
-    cb_push_back(cb_key, LT);
+    cb_push_back(cb_p, LTS);
+    cb_push_back(cb_key, LTS);
     tr.mark(0x302);
 #elif defined(COMPILE_FOR_BRISC)
     ncf::ArgCursor a{0, false};
     const uint32_t t = a.next();
+    const uint32_t sub = a.next();
     const uint32_t pos_addr = a.next();  // DRAM int32 [B] (one page), 0 = all tokens active
     const uint32_t id_base = a.next();   // rank * EPC
     const uint32_t cand_base = a.next();  // cand landing (same address on the red core and here)
@@ -124,8 +131,8 @@ void kernel_main() {
         noc_async_read_barrier();
         active = pos[t] >= 0;
     }
-    cb_wait_front(cb_key, LT);
-    cb_wait_front(cb_p, LT);
+    cb_wait_front(cb_key, LTS);
+    cb_wait_front(cb_p, LTS);
     tr.mark(0x201);
     {
         nemo_moe::TopK tk;
@@ -133,10 +140,10 @@ void kernel_main() {
             const uint32_t* keys = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_key));
             const uint32_t* p = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_p));
             asm volatile("" ::: "memory");
-            for (uint32_t j = 0; j < LT; ++j) {
+            for (uint32_t j = 0; j < LTS; ++j) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t off = j * R * 32 + f * R * 16 + r * 16;
-                    tk.scan(keys + off, p + off, 16, id_base + j * 32 + f * 16);
+                    tk.scan(keys + off, p + off, 16, id_base + (sub * LTS + j) * 32 + f * 16);
                 }
             }
         }
@@ -148,28 +155,36 @@ void kernel_main() {
         }
     }
     tr.mark(0x202);
-    noc_async_write(scr, get_noc_addr(red_x, red_y, cand_base + (rank * B + t) * REC_BYTES), REC_BYTES);
+    noc_async_write(scr, get_noc_addr(red_x, red_y, cand_base + ((rank * B + t) * NSUB + sub) * REC_BYTES), REC_BYTES);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(red_x, red_y, ncf::resolve_sem(s_cand_red)), 1);
     noc_async_atomic_barrier();
+    if (sub != 0) {  // sub-router 0 merges the token's records
+        tr.mark(0x205);
+        return;
+    }
     // all chips' records (relayed by the red core)
     noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(s_cand)), 1);
     invalidate_l1_cache();
     tr.mark(0x203);
     {
-        // k-way merge of the TP records of token t (each sorted best first, zero-terminated)
-        volatile tt_l1_ptr uint32_t* base = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cand_base + t * REC_BYTES);
-        constexpr uint32_t STRIDE = B * nemo_moe::CAND_WORDS;
-        uint32_t head[TP], ho[TP], hi[TP];
-        for (uint32_t q = 0; q < TP; ++q) {
+        // k-way merge of the TP * NSUB records of token t (each sorted best first, zero-terminated); record h = (chip
+        // q, sub s) at slot (q * B + t) * NSUB + s
+        constexpr uint32_t NH = TP * NSUB;
+        volatile tt_l1_ptr uint32_t* base =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cand_base + t * NSUB * REC_BYTES);
+        constexpr uint32_t QSTRIDE = B * NSUB * nemo_moe::CAND_WORDS;
+        auto rec = [&](uint32_t h) { return base + (h / NSUB) * QSTRIDE + (h % NSUB) * nemo_moe::CAND_WORDS; };
+        uint32_t head[NH], ho[NH], hi[NH];
+        for (uint32_t q = 0; q < NH; ++q) {
             head[q] = 0;
-            ho[q] = base[q * STRIDE];
-            hi[q] = base[q * STRIDE + 16];
+            ho[q] = rec(q)[0];
+            hi[q] = rec(q)[16];
         }
         nemo_moe::TopK tk;
         for (uint32_t k = 0; k < nemo_moe::TOPK; ++k) {
-            uint32_t best = TP, bo = 0, bi = 0;
-            for (uint32_t q = 0; q < TP; ++q) {
+            uint32_t best = NH, bo = 0, bi = 0;
+            for (uint32_t q = 0; q < NH; ++q) {
                 const uint32_t o = ho[q];
                 if (o != 0 && (o > bo || (o == bo && hi[q] < bi))) {
                     best = q;
@@ -177,10 +192,10 @@ void kernel_main() {
                     bi = hi[q];
                 }
             }
-            if (best == TP) {
+            if (best == NH) {
                 break;
             }
-            volatile tt_l1_ptr uint32_t* c = base + best * STRIDE;
+            volatile tt_l1_ptr uint32_t* c = rec(best);
             tk.ord[k] = bo;
             tk.id[k] = bi;
             tk.pb[k] = c[32 + head[best]];

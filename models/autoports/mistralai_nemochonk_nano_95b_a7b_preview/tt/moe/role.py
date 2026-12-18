@@ -41,6 +41,18 @@ from . import layout as L
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 REC = 192  # candidate record bytes (router_stage.hpp CAND_WORDS * 4)
+NSUB_MAX = 4  # sub-routers per token (router K-split; moe_router_role.cpp)
+
+
+def router_split(B, TP=4):
+    """Sub-routers per token: the chip's EPC/32 logit tiles split over NSUB cores at small B (the sigmoid and the
+    top-k scan are on the MoE head's critical path); NEMO_MOE_RSPLIT overrides."""
+    env = os.environ.get("NEMO_MOE_RSPLIT")
+    lt = L.E // TP // 32
+    n = int(env) if env else (4 if B <= 2 else 2 if B <= 4 else 1)
+    while lt % n:
+        n -= 1
+    return n
 ROUTE = 128  # route record bytes
 NW = 16  # default expert workers (2 per DRAM bank; 4 per bank = 32 workers also supported)
 NC = 8  # default number of combine cores (24 / NC latent tiles each; any divisor of 24 with S % (24 / NC) == 0)
@@ -73,7 +85,7 @@ class MoEResident:
         self.LT = self.EPC // 32
         self.tb32, self.tb16 = tile_bytes(ttnn.float32, self.R), tile_bytes(ttnn.bfloat16, self.R)
         R, RT, TP, B = self.R, self.RT, self.TP, batch
-        sizes = {"logits": RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * REC,
+        sizes = {"logits": RT * self.LT * self.tb32, "x": RT * 24 * self.tb16, "cand": TP * B * NSUB_MAX * REC,
                  "routes": B * ROUTE, "acc": TP * RT * self.S * self.tb32, "stats": TP * RT * self.tb32}
         self.sizes = sizes
         self.cores = grid_cores(mesh)
@@ -210,7 +222,8 @@ OP_END, OP_WAIT, OP_GWAIT, OP_SEND, OP_DEST, OP_PUSH, OP_WAITCB, OP_CONST, OP_AN
 class MoEDecode:
     """The MoE decode stage of one block on its cores (adds its roles to `prog`).
 
-    router_cores: B cores (core t <-> token t; best as one rectangle); expert_cores: [(bank, core)] x 16 (2 per bank,
+    router_cores: B * NSUB cores (core k <-> token k // NSUB, sub-router k % NSUB; best as one rectangle);
+    expert_cores: [(bank, core)] x 16 (2 per bank,
     tt/fused/streamer.py dram_bank_cores(mesh, 2)); combine_cores: 8; red core: res.red.
     logits_count(chip, core) / x_count(chip, core): semaphore increments the framework's J_gate / J_down Dests make
     on a router core / the red core. up_act_dest(chip) -> Dest: the J_up input landing (rn slice [RT][S] bf16, written
@@ -227,7 +240,9 @@ class MoEDecode:
         NCc = len(combine_cores)
         CT = 24 // NCc
         NWc = len(expert_cores)
-        assert len(router_cores) == B and NWc in (16, 32) and 24 % NCc == 0 and S % CT == 0, \
+        NSUB = self.NSUB = len(router_cores) // B
+        assert len(router_cores) == B * NSUB and LT % NSUB == 0 and NWc in (16, 32) and 24 % NCc == 0 \
+            and S % CT == 0, \
             "combine cores: a divisor of 24 whose tiles per core do not straddle a chip slice"
         self.NC, self.CT = NCc, CT
         red = res.red
@@ -258,7 +273,7 @@ class MoEDecode:
         T = (R, 32)
         self._addr, land_cb = {}, {}
         lspec = {"logits": (rt_c, f32, RT * LT, T, None), "x": (ex, bf16, RT * 24, T, None),
-                 "cand": ((), u32, TP * B, (32, 32), REC), "routes": ((), u32, B, (32, 32), ROUTE),
+                 "cand": ((), u32, TP * B * NSUB, (32, 32), REC), "routes": ((), u32, B, (32, 32), ROUTE),
                  "acc": ([red], f32, TP * RT * S, T, None), "stats": ([red], f32, TP * RT, T, None)}
         for k, (cons, dt, pages, tl, page) in lspec.items():
             if res.resident:
@@ -302,18 +317,20 @@ class MoEDecode:
             return [s_logits, logits_count(chip, core), consts]
 
         def r_brisc(chip, core):
-            t = self._tok(core)
+            t, sub = divmod(self._tok(core), NSUB)
             rank = chip[1]
             lx, ly = noc_xy(mesh, cc[0])
-            return [t, pos_addr, rank * EPC, self.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0,
+            return [t, sub, pos_addr, rank * EPC, self.addr("cand"), rank, rx, ry, s_cand_red, s_cand, routes, 0,
                     lx, ly, s_rlead]
 
         prog.add_role(Role(
             f"{n}.router", f"{KDIR}/moe_router_role.cpp",
-            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_cb_logit": cb_logit,
+            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_TP": TP, "moe_LT": LT, "moe_NSUB": NSUB,
+             "moe_cb_logit": cb_logit,
              "moe_cb_bias": cb_bias, "moe_cb_p": cb_p, "moe_cb_key": cb_key, "moe_cb_scr": cb_rscr},
             [Variant(rt_c)], unpack_fp32_cbs=(cb_logit, cb_bias), dst_full_sync=True,
-            per_core={"ncrisc": r_ncrisc, "brisc": r_brisc, "trisc": lambda chip, core: [self._tok(core) // R]}))
+            per_core={"ncrisc": r_ncrisc, "brisc": r_brisc,
+                      "trisc": lambda chip, core: [self._tok(core) // NSUB // R, self._tok(core) % NSUB]}))
 
         # ---- EXPERT workers
         per_bank = {}
@@ -390,7 +407,7 @@ class MoEDecode:
                 a += [src, nb, dst, sem, hops_fn(c), rng]
             return a
 
-        cand_b = B * REC
+        cand_b = B * NSUB * REC
         n_cand = len(chunks(0, 0, cand_b))
         x_b = S * tb16
         n_x = RT * len(chunks(0, 0, x_b))
@@ -426,7 +443,7 @@ class MoEDecode:
                 ops += [OP_ANNOUNCE, rng, res.entry]
             if not fwd:
                 ops += [OP_CONST, consts, w.gamma_off(R)]
-            ops += [OP_WAIT, s_cand_red, B]
+            ops += [OP_WAIT, s_cand_red, B * NSUB]
             if hs and not fwd:
                 ops += [OP_ENTRY, res.entry, TP - 1, OP_SIGNAL, s_entry]
             elif hs and rng:

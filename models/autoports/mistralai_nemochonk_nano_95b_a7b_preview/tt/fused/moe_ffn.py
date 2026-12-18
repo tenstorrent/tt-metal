@@ -80,10 +80,11 @@ def moe_layout(mesh, B, hub_cores, per_bank=3, nc=24, epb=None):
     experts, streamers = moe_bank_cores(mesh, per_bank, epb)
     taken = {(c.x, c.y) for _, c in experts + streamers} | {(c.x, c.y) for c in hub_cores}
     free = {(x, y) for y in range(grid.y) for x in range(grid.x)} - taken
-    run = rect_of(free, B, grid)
+    nr = B * MR.router_split(B, int(mesh.shape[1]))  # router cores: NSUB sub-routers per token
+    run = rect_of(free, nr, grid)
     if run is None:  # several rectangles (J_gate multicasts one per rectangle: rect_dests)
         cols = sorted(free, key=lambda p: (p[0], p[1]))
-        run = cols[:B]
+        run = cols[:nr]
     free -= set(run)
     order = sorted(free, key=lambda p: (p[1], p[0]))
     red, ccl, relay = order[:3]
