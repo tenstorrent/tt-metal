@@ -197,6 +197,9 @@ def main():
         ids_f = torch.topk(pf + bias.double(), 10, dim=-1).indices
         wf = pf.gather(1, ids_f)
         wf = wf / wf.sum(-1, keepdim=True) * 3.16
+        same_f = sum(len(set(ids_d[t].tolist()) & set(ids_f[t].tolist())) for t in range(B) if active[t])
+        print(f"RES routes vs fp32 gate on the same u (bfp8 gate + rounded u effect): overlap {same_f}/{10 * nact}",
+              flush=True)
         acc_f = routed(ids_f, wf, u @ w.down.double().T)
         rn_f = norm(acc_f, gamma_r)
         rn_f[~active] = 0

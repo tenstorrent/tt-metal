@@ -14,6 +14,8 @@ buffers persistent: the programs run inside ttnn trace capture.
 | `hub.py`, `kernels/hub.hpp`, `kernels/sfpu_hub.h`, `kernels/hub_role.cpp` | HUB: wide residual (read+RMSNorm, write), persistent fp32 streams |
 | `ccl.py`, `kernels/ccl.hpp`, `kernels/ccl_role.cpp` | CCL: line all-gather of partial sums over the fabric (reduced by the hub) |
 | `dense_ffn.py` | the dense-FFN sublayer program (first complete block) |
+| `moe_ffn.py` | the MoE FFN sublayer program (hub pre-read u + head write + read g; J_gate / J_down / shared w1 / [W2s, 0, W_up] streamer jobs around the tt/moe roles) |
+| `../decode.py` | DecodeStep: embed -> sublayer programs (head-write chain, alternating parity) -> LM head |
 | `gdp_block.py` | the GDP mixer sublayer program (hub -> projection streamers -> GDP role (tt/gdp/role.py) -> relay -> wo streamers -> CCL -> hub) and its core layout search |
 | `lm_head.py`, `embed.py` | final readout+norm + LM head (bf16 logits [32, V/TP] per chip in DRAM); token embedding into the residual |
 | `resident.py` | model-lifetime grid-wide L1 landings (`Landings`): the same address on every core, for multicasts over cores whose CB ids are all taken |
@@ -150,6 +152,7 @@ kernels from the files on disk at run time, and an edit made while a job is queu
 | streamer w1+w2 (20 MB/chip) | 1 / 16 | 42.6 / 49.5 | 39.2 | 1.09 / 1.26 | gain 1.00001 / 1.00006 (HiFi2) |
 | dense FFN sublayer (40 MB/chip at TP=2) | 1 / 16 | 86.1 / 114.6 | 78.3 | 1.10 / 1.46 | update PCC 0.999994, gain(fp32) 1.0001 / 1.0003 (was 1.001: the unpacker truncates the fp32 sum-of-squares operands to TF32; now rounded to TF32 first, norm gain 1.0005 -> 1.00015) |
 | GDP mixer sublayer (16.4 MB/chip) | 1 / 16 (upc 2) | 71.9 / 187 | 32.0 | 2.24 / 5.8 | update PCC 0.999998+, gain 1.0000 +- 1e-4 over 3 steps |
+| MoE FFN sublayer (17.6 MB/chip streamed + routed experts) | 1 / 16 | 101.8 / 446.9 | 66.9 / 435.7 | 1.52 / 1.026 | z PCC 1.000000 / 0.99999 vs device model, gain 1.00003 / 1.00016; routes = device model's 16/16 |
 | LM head (65536 vocab/chip, bfp8) | 1 | 456.7 | 418 | 1.09 | PCC 0.999996, gain 1.0004 |
 | LM head (4096 vocab/chip) | 16 | 42.3 | 26.1 | 1.62 | |
 
@@ -157,3 +160,12 @@ Gaps: the GDP mixer is serial (hub ~7 us, projection, GDP role ~17 us at B=1 / ~
 ~5 us); at B=16 the projection outputs reach the GDP cores as ~1000 small multicasts. Per-sublayer programs leave the
 DRAM idle during the hub, GDP and tail phases: the fix is one program per block (mixer + FFN) with the streamers'
 rings deep enough to keep loading the next job's weights through those phases.
+
+## Write chain (decode)
+
+Every decode program writes the PREVIOUS sublayer's update at its hub's head (head write, fused with its read) and
+leaves its own update in z[parity] for the next program: no program waits at its tail for the all-reduce. MoE blocks
+need it: the shortcut u reads the block-start X, which is X before the mixer's write; the MoE FFN program's hub reads
+u (pre-read), then writes the mixer's update, then reads g. The first program after the embedding writes nothing
+(head="first"); the LM head writes the last sublayer's update. Safety: a chip can run at most one program ahead of a
+peer (each head waits for every chip's previous partials), so a partial never lands in a z slot still being read.

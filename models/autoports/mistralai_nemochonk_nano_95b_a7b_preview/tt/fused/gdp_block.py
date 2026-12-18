@@ -125,7 +125,7 @@ class GdpMixer:
         head: None = this program writes its own update at its tail (tail_write). Or (prev_write_logits,
         prev_retention_logits, zcount_prev): the hub writes the previous sublayer's update at its head and this
         program's update is left in z[parity] for the next program's head (zcount_out: its entry count per hub core;
-        zcount_prev None = 0, host-written)."""
+        zcount_prev None = 0, host-written). "first": no write at all (the first program after the embedding)."""
         from ..gdp import decode as gd
         from ..gdp import role as gr
 
@@ -200,6 +200,9 @@ class GdpMixer:
         if head is None:
             hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=write_logits,
                       retention_logits=retention_logits, parity=parity, head_write=False, tail_write=True)
+        elif head == "first":  # the first program after the embedding: nothing to write
+            hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, parity=parity, head_write=False,
+                      tail_write=False)
         else:
             hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=list(head[0]),
                       retention_logits=list(head[1]), parity=parity, head_write=True, tail_write=False)
@@ -251,6 +254,8 @@ class GdpMixer:
         self.zcount_out = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
         if head is None:
             hub.zcount = self.zcount_out
+        elif head == "first":
+            hub.zcount = [0] * p.H
         else:
             hub.zcount = list(head[2]) if head[2] is not None else [0] * p.H
         cc.ready_count = ccl_entries

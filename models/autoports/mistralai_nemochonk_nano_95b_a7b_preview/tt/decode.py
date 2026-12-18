@@ -1,0 +1,171 @@
+"""Decode step: one fused program per sublayer (tt/fused), run back to back on the device; trace-capturable.
+
+    embed (X <- table[tok], hub cores) -> per block: mixer program [-> FFN program] -> LM head (readout, norm, vocab
+    slice) -> logits [32, V/TP] bf16 per chip.
+
+Every sublayer program leaves its update (the four chips' partials) in the hub's z landing of its parity; the next
+program's hub writes it into X at its head, fused with its own read (head write). Parities alternate along the
+sequence. The first program after the embedding has no write at its head; the LM head writes the last sublayer.
+
+All layouts share the hub cores (they hold X): decode_layout() picks a hub rectangle that leaves room for every
+program's roles. Landings (resident.py) and the MoE / GDP resident tensors are allocated once, before any program.
+"""
+from __future__ import annotations
+
+import ttnn
+
+from . import ckpt
+from .fused.dense_ffn import FF, DenseFFN
+from .fused.embed import Embed
+from .fused.gdp_block import GdpMixer, gdp_placement
+from .fused.hub import HubPlan, ResidualState, rows_for
+from .fused.lm_head import LMHead
+from .fused.moe_ffn import MoEFFN, MoEWeights, moe_layout
+from .fused.program import FusedProgram
+from .fused.resident import Landings
+from .fused.streamer import dram_bank_cores
+
+
+def _rects(grid, n):
+    shapes = sorted(((w, n // w) for w in range(1, n + 1) if n % w == 0 and w <= grid.x and n // w <= grid.y),
+                    key=lambda s: (abs(s[0] - s[1]), -s[0]))
+    for w, h in shapes:
+        for y0 in range(grid.y - h + 1):
+            for x0 in range(grid.x - w + 1):
+                yield [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
+
+
+def decode_layout(mesh, B, *, upc, per_bank=4, moe_per_bank=3, hubs=None):
+    """Hub cores and every program's layout: {"hub", "stream" (dense/GDP/LM head streamers), "ccl", "relay",
+    "gdp_map", "moe"}."""
+    grid = mesh.compute_with_storage_grid_size()
+    H = hubs or (3 if B <= 8 else 12)
+    stream = dram_bank_cores(mesh, per_bank)
+    st_taken = {(c.x, c.y) for _, c in stream}
+    moe_taken = {(c.x, c.y) for _, c in dram_bank_cores(mesh, 2 + moe_per_bank)}
+    cc = lambda p: ttnn.CoreCoord(*p)  # noqa: E731
+    for run in _rects(grid, H):
+        if any(p in st_taken or p in moe_taken for p in run):
+            continue
+        hub = [cc(p) for p in run]
+        taken = st_taken | set(run)
+        free = [(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
+        ccl, relay = free[0], free[1]
+        try:
+            gmap = gdp_placement(mesh, B, upc, taken | {ccl, relay})
+            moe = moe_layout(mesh, B, hub, moe_per_bank)
+        except RuntimeError:
+            continue
+        if len(moe["combine"]) < 8:
+            continue
+        return dict(hub=hub, stream=stream, ccl=cc(ccl), relay=cc(relay), gdp_map=gmap, moe=moe)
+    raise RuntimeError(f"no decode layout for B={B}")
+
+
+def _conn(prefix, which):
+    """(write logits, retention logits) of a sublayer's connection: which in {'attention', 'ffn'}."""
+    c = f"{prefix}{which}_connection.writer."
+    return ckpt.vec(c + "write_logit").tolist(), ckpt.vec(c + "discount.retention_logit").tolist()
+
+
+class DecodeStep:
+    def __init__(self, mesh, model, caches, batch, *, page_table_width=None, upc=None):
+        """model: tt/model.py NemoChonk (blocks, prefill weights: the routed experts are shared); caches: its
+        allocate_caches() result (GDP states, MQA caches). Programs are built at the first call, against the
+        persistent input / output tensors it receives."""
+        self.mesh, self.model, self.caches, self.B = mesh, model, caches, batch
+        self.W = page_table_width
+        self.TP = int(mesh.shape[1])
+        R, RT = rows_for(batch)
+        self.upc = upc or (1 if batch <= 8 else 2)
+        self.lay = decode_layout(mesh, batch, upc=self.upc)
+        self.state = ResidualState(HubPlan(mesh, batch, self.lay["hub"]))
+        self.land = Landings(mesh, batch)
+        self._built_for = None
+        self.programs = []
+
+    # ------------------------------------------------------------------ build
+    def _build(self, tok, pos, page_table, logits):
+        from .gdp import decode as gd
+        from .gdp import role as gr
+        from .moe import role as MR
+
+        mesh, B, lay, st = self.mesh, self.B, self.lay, self.state
+        progs = []
+        # embedding: its own small program on the hub cores
+        ep = FusedProgram(mesh, "embed")
+        emb = Embed(ep, st, self.model.embed.w, tok)
+        emb.role()
+        ep.enable_trace()
+        progs.append(ep)
+        gres = None
+        mres = MR.MoEResident(mesh, B, lay["moe"]["red"])
+        slot_tab = gd.slot_table(mesh, list(range(B)))
+        self._keep = [slot_tab]
+        parity = 0
+        head = "first"
+        for i, b in enumerate(self.model.blocks):
+            mp = ckpt.sub(b, "mixer")
+            # ---- mixer
+            if b.mixer == "gdp":
+                if gres is None:
+                    gres = gr.GdpResident(mesh, B, users_per_core=self.upc, placement_map=lay["gdp_map"])
+                w = gd.GdpWeights(b)
+                consts = gd.GdpDecode(mesh, w, state=self.caches["gdp"][b.idx])
+                prog = GdpMixer(mesh, st, self.land, gres, consts, slot_tab, w,
+                                gamma=ckpt.vec(mp + "attention_norm.weight"),
+                                read_logits=ckpt.vec(mp + "attention_connection.reader.read_logit").tolist(),
+                                write_logits=None, retention_logits=None, placement=lay["stream"],
+                                ccl_core=lay["ccl"], relay_core=lay["relay"], users_per_core=self.upc, parity=parity,
+                                head=head)
+                self._keep.append(consts)
+            else:
+                raise NotImplementedError("MQA mixer program: not wired yet")
+            progs.append(prog)
+            wl, rl = _conn(mp, "attention")
+            head = (wl, rl, prog.zcount_out)
+            parity ^= 1
+            # ---- FFN
+            if b.ffn == "dense":
+                fp = ckpt.sub(b, "ffn")
+                w1 = ckpt.linear(fp + "ffn.w1").float()
+                w2 = ckpt.linear(fp + "ffn.w2").float()
+                prog = DenseFFN(mesh, st, w1, w2, gamma=ckpt.vec(fp + "ffn_norm.weight"),
+                                read_logits=ckpt.vec(fp + "ffn_connection.reader.read_logit").tolist(),
+                                write_logits=None, retention_logits=None, placement=lay["stream"],
+                                ccl_core=lay["ccl"], relay_core=lay["relay"], parity=parity, head=head)
+            elif b.ffn == "moe":
+                mw = MR.MoEDecodeWeights(mesh, b, experts=self.model.ffn_w[i].experts)
+                prog = MoEFFN(mesh, st, self.land, mres, mw, MoEWeights(b), lay["moe"], prev_write_logits=head[0],
+                              prev_retention_logits=head[1], zcount_prev=head[2], parity=parity, pos_addr=pos.buffer_address())
+            else:
+                continue
+            progs.append(prog)
+            fp = ckpt.sub(b, "ffn")
+            wl, rl = _conn(fp, "ffn")
+            head = (wl, rl, prog.zcount_out)
+            parity ^= 1
+        # ---- LM head
+        TP = self.TP
+        V = ckpt.VOCAB // TP
+        out_w = ckpt.raw("output.weight")
+        slices = [out_w[c * V:(c + 1) * V].float() for c in range(TP)]
+        lm = LMHead(mesh, st, slices, gamma=ckpt.vec("norm.weight"),
+                    readout_logits=ckpt.vec("wide_residual_readout.read_logit").tolist(), placement=lay["stream"],
+                    logits=logits, trace=True, head=head, parity=parity)
+        progs.append(lm)
+        self.programs = progs
+        self.descs = [(p.prog if hasattr(p, "prog") else p) for p in progs]
+        self.descs = [(q, q.descriptor()) for q in self.descs]
+
+    # ------------------------------------------------------------------ run
+    def __call__(self, tok, pos, page_table, logits):
+        key = tuple(t.buffer_address() for t in (tok, pos, page_table, logits))
+        if self._built_for is None:
+            self._build(tok, pos, page_table, logits)
+            self._built_for = key
+        elif key != self._built_for:
+            raise RuntimeError("DecodeStep inputs moved: the programs hold their addresses")
+        for q, d in self.descs:
+            q.run(descriptor=d)
+        return logits
