@@ -142,6 +142,32 @@ class GdpMixer:
         grid = grid_cores(mesh)
         scores = [c for _, c in placement]
         S = len(scores)
+        # two waves (GDP agent): wave 1 = q, k, gate (the recurrence's K4 and R steps start on it), wave 2 = v, z;
+        # one streamer job each (every core streams its wave-1 tiles first), each wave on its own landing semaphore
+        import inspect
+        import os
+
+        two = (os.environ.get("NEMO_GDP_WAVES", "1") == "2"  # default 1 until gdp_waves passes on device
+               and "land_count2" in inspect.signature(gr.GdpRole.__init__).parameters)
+        # wave 1 has 97 tiles: on S = 32 streamers one core would stream 4 (+1 tile time, ~6.5 us at B=1, on its
+        # head's GDP core). A 33rd reader (a free core next to a bank) takes the gate tile: that bank reads 13 tiles
+        # instead of 12 (NEMO_GDP_EXTRA_READER=0: off)
+        extra = None
+        if two and ring_tensor is None and gdp_resident is not None and 97 % S == 1 \
+                and os.environ.get("NEMO_GDP_EXTRA_READER", "1") == "1":
+            from .streamer import dram_bank_cores
+
+            taken = ({(c.x, c.y) for c in scores} | {(c.x, c.y) for c in p.cores}
+                     | {(c.x, c.y) for c in gdp_resident.cores} | {(ccl_core.x, ccl_core.y), (relay_core.x, relay_core.y)})
+            try:
+                extra = next(((b, c) for b, c in dram_bank_cores(mesh, 5) if (c.x, c.y) not in taken), None)
+            except RuntimeError:
+                extra = None
+        self.extra_reader = extra
+        if extra is not None:
+            placement = list(placement) + [extra]
+            scores = scores + [extra[1]]
+        SC = len(scores)
         tb_act = tile_bytes(ttnn.bfloat16, R)
         tb_out = tile_bytes(ttnn.float32, R)
         gx0, gy0 = noc_xy(mesh, grid[0])
@@ -158,13 +184,6 @@ class GdpMixer:
         # GDP role: p of every item unicast into the relay's copy of the gdp_wo landing
         rx, ry = noc_xy(mesh, relay_core)
         wo_dest = Dest(0, rx, ry, rx, ry, a_wo, s_relay, 1)
-        # two waves (GDP agent): wave 1 = q, k, gate (the recurrence's K4 and R steps start on it), wave 2 = v, z;
-        # one streamer job each (every core streams its wave-1 tiles first), each wave on its own landing semaphore
-        import inspect
-        import os
-
-        two = (os.environ.get("NEMO_GDP_WAVES", "1") == "2"  # default 1 until gdp_waves passes on device
-               and "land_count2" in inspect.signature(gr.GdpRole.__init__).parameters)
         land_counts = [{}, {}]
         kw = dict(land_count2=lambda chip, core: land_counts[1].get((core.x, core.y), 0)) if two else {}
         self.gdp = role = gr.GdpRole(prog, consts, slot_tab, batch=B, users_per_core=users_per_core,
@@ -187,7 +206,12 @@ class GdpMixer:
             sp = [base + (1 if i < extra else 0) for i in range(S)]
             return sp, [sum(sp[:i]) for i in range(S)]
 
-        splits = [split_of(len(wt)) for wt in waves]
+        if extra is not None:  # the extra reader streams the gate tile (the last of wave 1) and nothing else
+            sp0 = split_of(len(waves[0]) - 1)[0] + [1]
+            sp1 = split_of(len(waves[1]))[0] + [0]
+            splits = [(sp, [sum(sp[:i]) for i in range(S + 1)]) for sp in (sp0, sp1)]
+        else:
+            splits = [split_of(len(wt)) for wt in waves]
         w_full = [gd.projection_weight(weights, c).T.contiguous() for c in range(TP)]  # [4640, 3072]
         w_waves = [[torch.cat([w_full[c][T * 32:(T + 1) * 32] for T in wt]) for c in range(TP)] for wt in waves]
 
@@ -242,7 +266,7 @@ class GdpMixer:
 
         gathered = [0] * len(waves)
         for w in range(len(waves)):
-            for ci in range(S):
+            for ci in range(SC):
                 for _, cores in proj_entries(w, ci):
                     gathered[w] += 1
                     for c in cores:
@@ -284,8 +308,8 @@ class GdpMixer:
         # wo: [3072, 384] per chip, 96 output tiles
         nw = D // 32
         base, extra = divmod(nw, S)
-        split_w = [base + (1 if i < extra else 0) for i in range(S)]
-        n0w = [sum(split_w[:i]) for i in range(S)]
+        split_w = [base + (1 if i < extra else 0) for i in range(S)] + [0] * (SC - S)
+        n0w = [sum(split_w[:i]) for i in range(SC)]
         w_o = [weights.wo[:, c * WO_K:(c + 1) * WO_K].contiguous() for c in range(TP)]
 
         if head is None:
