@@ -286,7 +286,7 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
     # dp_noc (dynamic NOC mode only): NOC of the HC down-partial sends, 0 own, 1 other (default), 2 by direction.
     # B=32: the 64 x 9 dp tiles into the row-9 reducers take 23 us on NOC0, 7 us on NOC1 (docs/HC_MIX.md)
     DP_NOC = int(os.environ.get("MOE_DP_NOC", "1"))
-    TK_MERGE = os.environ.get("MOE_TK_MERGE", "0") == "1" and os.environ.get("MOE_TK_SPLIT", "1") == "1"
+    TK_MERGE = os.environ.get("MOE_TK_MERGE", "1") == "1" and os.environ.get("MOE_TK_SPLIT", "1") == "1"
     assert DP_NOC == 0 or os.environ.get("MOE_DYN_NOC", "1") == "1"
     named = (
         la.named_args()
