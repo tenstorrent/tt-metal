@@ -37,22 +37,11 @@ ITERS_ID="${ITERS_ID:-iters20}"
 # The use_trace axis, on both models' tests: "notrace" replays nothing, "traced" captures the chunk
 # forward once and replays it per chunk.
 TRACE_ID="${TRACE_ID:-notrace}"
-# Kimi only: the perf test's perf_margin axis. The single param is None — "take the band from the
-# mode" (TRACED_PERF_MARGIN / UNTRACED_PERF_MARGIN, resolved by kimi_chunked_perf_gate) — so its id
-# is "margin_auto". It was "margin5pct" while the param was the DEFAULT_PERF_MARGIN literal; keep
-# this in step with the ids= on the test's perf_margin parametrize, or the node id stops collecting.
-MARGIN_ID="${MARGIN_ID:-margin_auto}"
-
 # Per-model: test function, node-id variant token(s), num_layers id, node-id suffix, env vars.
 # ENV_VARS must set the model's TTNN cache var: the weight_cache_path fixture (tests/conftest.py)
 # reads variant.ttnn_cache_env and, when it is unset, silently builds a fresh cache under the HF model
 # dir instead of failing — so it must be set here per MODEL rather than exported once in your shell.
 case "${MODEL:-}" in
-  KIMI_K2_7)
-    TEST_FUNC="test_kimi_prefill_transformer_chunked_perf"
-    VARIANT_ID="kimi_k2_7"; LAYERS_ID="L61"; NODE_SUFFIX="-$MARGIN_ID-$TRACE_ID"
-    ENV_VARS='KIMI_K2_7_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K2.7-Code-dequantized TT_KIMI_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/moonshotai/Kimi-K2_7-Code-Cache/Kimi-K2_7-Code-Cache-prefill PREFILL_TRACE_DIR=/mnt/weka/model-cache/stable/deepseek-prefill-cache/golden/structured_traces/vllm-kimi-k27-codedebug-56320'
-    ;;
   GLM5_3)
     TEST_FUNC="test_glm_prefill_transformer_chunked_no_pcc"
     # The GLM test has no perf_margin param, so its node id has no margin token.
@@ -60,8 +49,8 @@ case "${MODEL:-}" in
     ENV_VARS='GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4 TT_GLM53_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k'
     ;;
   *)
-    echo "ERROR: set MODEL to one of: KIMI_K2_7 | GLM5_3  (got '${MODEL:-<unset>}')" >&2
-    echo "  e.g.  export MODEL=KIMI_K2_7" >&2
+    echo "ERROR: set MODEL to one of: GLM5_3  (got '${MODEL:-<unset>}')" >&2
+    echo "  e.g.  export MODEL=GLM5_3" >&2
     # Sourced, so return; the || exit covers the case where this file is executed directly.
     return 1 2>/dev/null || exit 1
     ;;
