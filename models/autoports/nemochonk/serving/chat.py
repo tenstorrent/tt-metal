@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+"""NemoChonk-local bridge for vLLM 0.32.0 and the installed mistral-common."""
+
+import inspect
+from functools import wraps
+
+
+def patch_parser(parser, chat_request, factory):
+    """Keep Mistral extraction for unconstrained chats without forcing a grammar sampler."""
+    if getattr(parser.adjust_request, "_nemochonk", False):
+        return
+    adjust = parser.adjust_request
+    render = factory.get_lark_from_jinja
+    force = inspect.signature(render).parameters.get("force_tool_names")
+    if force and force.default is inspect.Parameter.empty:
+
+        @wraps(render)
+        def with_names(
+            self, template, mode, tools, json_schema, parallel_tool_calls, json_only, force_tool_names=False
+        ):
+            # New mistral-common moved named choices into its higher-level
+            # request helper. Resolve the same one-tool list here.
+            if hasattr(mode, "function"):
+                tools = [t for t in tools or () if t.function.name == mode.function.name]
+                if not tools:
+                    raise ValueError("Named tool choice is missing from the request")
+                mode, force_tool_names = "required", True
+            return render(self, template, mode, tools, json_schema, parallel_tool_calls, json_only, force_tool_names)
+
+        factory.get_lark_from_jinja = with_names
+
+    @wraps(adjust)
+    def adjusted(self, request):
+        if isinstance(request, chat_request) and unconstrained(request):
+            if request.tools and request.tool_choice != "none":
+                request.skip_special_tokens = False
+            return request
+        return adjust(self, request)
+
+    adjusted._nemochonk = True
+    parser.adjust_request = adjusted
+
+
+def unconstrained(request):
+    return (
+        request.structured_outputs is None
+        and (request.response_format is None or request.response_format.type == "text")
+        and request.tool_choice in (None, "none", "auto")
+        and not any(getattr(t.function, "strict", False) for t in request.tools or ())
+        and not (request.tools and (not request.parallel_tool_calls or request.tool_choice == "none"))
+    )
+
+
+def install():
+    # Only this launcher process changes. No on-disk package edits.
+    from mistral_common.guidance.grammar_factory import GrammarFactory
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.parser.mistral import MistralParser
+
+    patch_parser(MistralParser, ChatCompletionRequest, GrammarFactory)

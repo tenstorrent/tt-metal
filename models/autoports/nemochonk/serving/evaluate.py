@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -76,6 +77,64 @@ def probe(base, directory):
     print("probe", record["id"], record["finish"], record["usage"], len(times), "chunks", flush=True)
 
 
+def extra_probes(base):
+    """Exercise Mistral text, automatic tool extraction and explicit output constraints."""
+
+    def request(case, content, **params):
+        body = dict(
+            model=NAME,
+            messages=[dict(role="user", content=content)],
+            max_tokens=128,
+            temperature=0,
+            min_p=0,
+            reasoning_effort="none",
+            **params,
+        )
+        req = Request(base + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urlopen(req, timeout=180) as response:
+                result = json.load(response)
+        except HTTPError as exc:
+            raise RuntimeError(exc.read().decode(errors="replace")) from exc
+        dump(Path(f"probe-{case}.json"), dict(request=body, response=result))
+        choice = result["choices"][0]
+        print(case, result["id"], choice["finish_reason"], choice["message"], flush=True)
+        return choice
+
+    plain = request("plain", "Reply with just the word lemon.")
+    assert "lemon" in (plain["message"]["content"] or "").lower()
+    tool = dict(
+        type="function",
+        function=dict(
+            name="bash",
+            description="Run a shell command.",
+            parameters=dict(type="object", properties=dict(command=dict(type="string")), required=["command"]),
+        ),
+    )
+    choice = request(
+        "tool",
+        "Call the bash tool with command pwd. Do not answer with text.",
+        tools=[tool],
+        tool_choice="auto",
+        parallel_tool_calls=True,
+    )
+    assert choice["finish_reason"] == "tool_calls"
+    call = choice["message"]["tool_calls"][0]["function"]
+    assert call["name"] == "bash" and json.loads(call["arguments"])["command"].strip() == "pwd"
+    schema = dict(
+        type="object",
+        properties=dict(code=dict(type="string", enum=["lemon"])),
+        required=["code"],
+        additionalProperties=False,
+    )
+    result = request(
+        "json",
+        "Give a JSON object with code lemon.",
+        response_format=dict(type="json_schema", json_schema=dict(name="fruit", strict=True, schema=schema)),
+    )
+    assert json.loads(result["message"]["content"]) == {"code": "lemon"}
+
+
 def harness(args, base):
     output = Path(args.task).resolve()
     opts = [
@@ -97,7 +156,14 @@ def harness(args, base):
         # Verification and fetched-fix auditing are separate CPU stages.
         command = [str(args.swe_python), str(EVAL / "swe.py")]
         subprocess.run([*command, "prepare", args.task, *opts], check=True)
-        subprocess.run([*command, "execute", "agent", "--out", str(output)], check=True)
+        env = dict(
+            os.environ,
+            MSWEA_GLOBAL_CONFIG_DIR=str(output / "settings"),
+            HF_DATASETS_CACHE=str(output / "dataset-cache"),
+            HF_HUB_OFFLINE="1",
+            LITELLM_LOCAL_MODEL_COST_MAP="True",
+        )
+        subprocess.run([*command, "execute", "agent", "--out", str(output)], check=True, env=env)
 
 
 def main():
@@ -118,7 +184,10 @@ def main():
     with server(options, ready_timeout=args.ready_timeout, stats=notices) as base:
         dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING))
         probe(base, Path("replies"))
+        print("max effort chat", step_counts(notices), flush=True)
         if args.task == "probe":
+            extra_probes(base)
+            print("all probes", step_counts(notices), flush=True)
             return
         offset = notices.stat().st_size
         try:

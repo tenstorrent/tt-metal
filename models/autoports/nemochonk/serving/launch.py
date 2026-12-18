@@ -146,4 +146,7 @@ if __name__ == "__main__":
             sys.argv = arguments[2:]
             from vllm.entrypoints.launchers.api_server.entry import main
 
+            from .chat import install
+
+            install()
             main()
