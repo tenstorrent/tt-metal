@@ -81,3 +81,14 @@ the decode layout.
   `allocate_mqa_caches(mesh, mqa_blocks, num_kv_blocks, block_size) -> {block_idx: caches}`; the per-block object
   is what `gdp_prefill` / `mqa_prefill` and the decode stages receive. Prefill gets `n_valid` (rows beyond it are
   padding and must not touch state or caches).
+
+## DRAM budget per chip (34.26 GB) and the KV layout (decided 05:30Z)
+- Weights: routed experts bfp8 23.96 GB (one copy, shared by prefill and decode), other MoE 0.44 GB, GDP/MQA/dense/
+  LM head ~2.5 GB, embedding (bf16, replicated for on-device lookup) 1.6 GB: ~28.5 GB.
+- MQA KV + DSA indexer keys are sharded by SEQUENCE: vLLM block_size 128, chip c holds positions [32c, 32c+32) of
+  every block (one 32-row tile per block per chip). 2.3 KB/token/chip -> ~1.3M tokens in ~3 GB, so the 1M context
+  fits at batch 1. Replicated caches (9.3 KB/token/chip) would cap the pool at ~0.5M tokens.
+  Decode: per-chip indexer scores over own positions, global top-2048 merge, per-chip partial attention over the
+  selected positions it holds, flash-decoding combine across chips inside the fused program.
+- MoE gate (router) and latent down projection: output-column split per chip + in-program all-gather (decode reads
+  ~2 MB instead of 7.9 MB per MoE block).

@@ -21,7 +21,7 @@ PY
 )}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-1048576}        # the checkpoint's max_position_embeddings; lower it if free DRAM after load says so
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-16}               # run_spec batch_sizes upper bound; the largest size that runs well is the lead's call
-BLOCK_SIZE=${BLOCK_SIZE:-64}                   # KV page size in tokens (the adapter must accept it; tile multiple)
+BLOCK_SIZE=${BLOCK_SIZE:-128}                   # KV page size in tokens (the adapter must accept it; tile multiple)
 MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-8192} # chunked-prefill budget per step (plugin default for `vllm serve` is 2048)
 PREFIX_CACHING=${PREFIX_CACHING:-1}            # needs model_capabilities supports_prefix_caching (+ model-owned GDP state snapshots)
 TRACE_REGION=${TRACE_REGION:-268435456}

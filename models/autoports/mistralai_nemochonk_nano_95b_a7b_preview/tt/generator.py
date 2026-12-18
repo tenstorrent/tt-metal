@@ -53,7 +53,7 @@ class QB2Sampling(TTSampling):
 
 
 class NemoGenerator:
-    def __init__(self, mesh, *, max_batch: int, max_seq_len: int, block_size: int = 64, layers=None):
+    def __init__(self, mesh, *, max_batch: int, max_seq_len: int, block_size: int = 128, layers=None):
         if max_batch > SAMPLE_ROWS:
             raise ValueError("at most 32 decode rows (one sampler tile)")
         self.mesh = mesh

@@ -60,7 +60,7 @@ class NemoChonkForCausalLM:
         torch.set_num_threads(8)
         max_seq_len = int(max_seq_len or 1048576)
         gen = NemoGenerator(mesh_device, max_batch=max_batch_size, max_seq_len=max_seq_len,
-                            block_size=int(os.environ.get("NEMOCHONK_BLOCK_SIZE", "64")))
+                            block_size=int(os.environ.get("NEMOCHONK_BLOCK_SIZE", "128")))
         return cls(gen)
 
     @classmethod
