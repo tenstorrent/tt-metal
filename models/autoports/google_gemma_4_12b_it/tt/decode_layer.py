@@ -229,7 +229,9 @@ def l1_floor(dev, known_addr):
 
 def carry_tiles():
     """Tiles of the next layer's weights a layer's reader prefetches into the ring during its tail (0: off)."""
-    return int(os.environ.get("GEMMA4_CARRY", "448"))
+    return int(
+        os.environ.get("GEMMA4_CARRY", "1024")
+    )  # capped at the ring; sweep 0/256/448/640/1024: b1 4K 29.55/29.24/29.00/28.70/28.62 ms
 
 
 def seg(kind, a, b, nt, kt, j0, ncols, ct):
