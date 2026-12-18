@@ -49,7 +49,9 @@ def main():
         ad.allocate_kv_cache((1024, 1, 64, 256), None, 40)
         ad.warmup_model_prefill(enable_trace=False)
         ad.warmup_model_decode(enable_trace=False)
-        ad.warmup_model_decode(enable_trace=True)
+        late = os.environ.get("CAPTURE_AFTER_PREFILL", "0") == "1"  # probe: no buffer allocated after capture
+        if not late:
+            ad.warmup_model_decode(enable_trace=True)
         from weights import dram_used_per_chip
 
         used, tot = dram_used_per_chip(mesh)
@@ -62,6 +64,8 @@ def main():
         ttft = time.perf_counter() - t
         nxt = int(lg[0, 0].argmax())
         gen = [nxt]
+        if late:
+            ad.warmup_model_decode(enable_trace=True)  # mutates slot 0 state (probe for hangs only)
         print(f"[stage] prefill done ({1e3 * ttft:.1f} ms), first token {nxt}", flush=True)
         # decode: step 0 reloads, then steady steps; read N after submitting N+1 (async pattern)
         steps, outs = [], []
