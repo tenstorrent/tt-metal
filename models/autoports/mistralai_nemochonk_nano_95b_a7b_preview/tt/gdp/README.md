@@ -150,3 +150,27 @@ Chunked prefill [0,37)[37,38)[38,40)[40,200) vs one prefill: y 2.9e-3, state 1.7
 FPU floor (proj + wo at HiFi4, 152 TFLOP/s at 1.35 GHz; recurrence negligible): 0.42 ms at 2048, 1.7 ms at 8192.
 The recurrence (in-tree op, 3T serial expanded steps = 96 serial chunks per 1024 tokens) and the TILE re-layouts
 of the 3x expansion are most of the gap.
+
+## Chunked recurrence kernel (prefill): floor and design (planned; probe in `tests/probe_gdp_chunk_mm.py`)
+Today prefill runs the delta product as 3T expanded delta-rule steps through `chunk_gated_delta_rule`, with TILE
+re-layouts around it: at T=8192 k/v expand 1.12 + q expand 1.47 + recurrence 5.36 + o select 0.52 = **8.5 ms of the
+12.45 ms layer**. A dedicated kernel works on the token layout the conv op produces (`q [T,768]`, `k [T,2304]`,
+`v [T,1152]`, j-major) and has no expansion or selection.
+
+Math per head, chunk c of C tokens = L = 3C sub-steps (rows i = 3t+j; decay only on j = 0; Gamma_i = cumulative decay
+inside the chunk), in the decode orientation S^T [128 k, 64 v]:
+- parallel over chunks (no state): Gram K K^T (L x L), T = (I + strict_tril(diag(b) Gamma_i/Gamma_l K K^T))^-1,
+  W = T diag(b Gamma) K, U = T diag(b) V, K~ = K * Gamma_L/Gamma_i, and the chunk's transfer pair
+  **A_c = Gamma_L I - K~^T W [128 x 128], B_c = K~^T U [128 x 64]**, so that S^T_{c+1} = A_c S^T_c + B_c.
+- serial scan (the only state dependency): S^T_{c+1} = A_c S^T_c + B_c: 4 x 2 output tiles x 4 inner = 32 tile
+  matmuls per chunk **independent of the chunk length**; S kept exact in fp32 as hi + lo tf32 parts (x2); the two
+  v tiles of S^T are independent columns, so 2 cores per head (12 per chip) each run 4 x 1 x 4 x 2 = 32 tile-mm.
+- parallel again (needs S_c): Vn = U - W S^T_c, O = Gamma (Q S^T_c) + (Q K^T * Gamma_ij * causal) Vn on the C query
+  rows only (rows 3t+2 of the reference), then the gate / norm / wo as today.
+
+FLOPs per chunk per head at C = 32 (L = 96): Gram 2.4 M, inverse 0.6 M, W 2.4 M, U 1.2 M, A_c 3.1 M, B_c 1.6 M,
+Vn 1.6 M, O 1.7 M = 14.5 MFLOP = 0.45 MFLOP per head-token. T = 8192, 6 heads per chip: 22 GFLOP = **0.15 ms at
+the HiFi4 peak (152 TFLOP/s)**, ~0.5 ms at 30% matmul-engine efficiency on these small shapes. Serial scan: 256
+chunks x 32 tile-mm per core (v-split). The probe measures the tile-mm cost of each shape on one core; the floor of
+the scan is 256 x (32 tile-mm) at that cost. Expected: recurrence + layout 8.5 -> ~1.5-2 ms at 8192 (and
+1.9 -> ~0.5 ms at 2048), i.e. the layer 12.45 -> ~6 ms and 3.07 -> ~1.7 ms.
