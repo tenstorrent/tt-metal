@@ -151,18 +151,40 @@ FORCE_INLINE void route_weights(const TopK& t, volatile tt_l1_ptr uint32_t* rout
     }
 }
 
-// cands: n_rec candidate records back to back (CAND_WORDS each). Writes the route record
-// {uint32 ids[16], fp32 wts[16]} (entries >= TOPK zero).
+// cands: n_rec (<= MAX_REC) candidate records back to back (CAND_WORDS each), each sorted best first (ord desc, id
+// asc) and zero-padded, as router_local_topk writes them. k-way merge of the record heads (TOPK steps x n_rec
+// compares, no insertion shifts). Writes the route record {uint32 ids[16], fp32 wts[16]} (entries >= TOPK zero).
+constexpr uint32_t MAX_REC = 16;
 FORCE_INLINE void router_finalize(
     volatile tt_l1_ptr uint32_t* cands, uint32_t n_rec, volatile tt_l1_ptr uint32_t* route) {
-    TopK t;
+    uint32_t head[MAX_REC], ho[MAX_REC], hi[MAX_REC];
     for (uint32_t r = 0; r < n_rec; ++r) {
-        volatile tt_l1_ptr uint32_t* c = cands + r * CAND_WORDS;
-        for (uint32_t j = 0; j < TOPK; ++j) {
-            if (c[j] != 0) {
-                t.offer(c[j], c[16 + j], c[32 + j]);
+        head[r] = 0;
+        ho[r] = cands[r * CAND_WORDS];
+        hi[r] = cands[r * CAND_WORDS + 16];
+    }
+    TopK t;
+    for (uint32_t k = 0; k < TOPK; ++k) {
+        uint32_t best = MAX_REC, bo = 0, bi = 0;
+        for (uint32_t r = 0; r < n_rec; ++r) {
+            const uint32_t o = ho[r];
+            if (o != 0 && (o > bo || (o == bo && hi[r] < bi))) {
+                best = r;
+                bo = o;
+                bi = hi[r];
             }
         }
+        if (best == MAX_REC) {
+            break;
+        }
+        volatile tt_l1_ptr uint32_t* c = cands + best * CAND_WORDS;
+        t.ord[k] = bo;
+        t.id[k] = bi;
+        t.pb[k] = c[32 + head[best]];
+        t.cnt = k + 1;
+        const uint32_t h = ++head[best];
+        ho[best] = h < TOPK ? c[h] : 0;
+        hi[best] = h < TOPK ? c[16 + h] : 0;
     }
     route_weights(t, route);
 }
