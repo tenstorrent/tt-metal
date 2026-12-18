@@ -1,0 +1,75 @@
+{
+ "summary": {
+  "mode": "card_k32",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005,
+   "top_k": 32
+  },
+  "seconds": 17.8,
+  "stats_delta": {
+   "decode_steps": 27,
+   "host_sampled": 0,
+   "device_sampled": 27,
+   "device_grammar_steps": 27,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to simple question: Name three primary colors. Should consider additive vs subtractive. Usually red, yellow",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I'll respond to user \"Repeat exactly: the quick brown fox\". I'll output exactly the phrase likely \"the",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond with 17 times 23. Should be brief. Compute 17*23 = 391?",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris. Should use tool get_weather city Paris. Should think? I have",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user based tool. Should infer output concise current weather Paris temp 18\u00b0C. Perhaps \"It",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". Should interpret. User wants repeat exactly the phrase,"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need to respond to user asking \"Summarise:\" followed by enormous placeholder repetitive tokens word0..word96",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  }
+ }
+}

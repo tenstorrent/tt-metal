@@ -229,10 +229,12 @@ measured. Greedy uses the lowest-index tie-break on both sides.
 * Product (traced) decode: re-run `smoke_real.sh sampling` without `NEMOCHONK_INTERIM_DECODE` once DecodeStep serves. This exercises
   the grammar-on sample trace, the min_p ops and the bound watch inside the trace on the real model (so far: the eager sampler on the real
   model, and the traced sampler in `test_sampler_card.py`) (0.3 h, waits for the lead's ping).
-* Top-k ties at the cut (ttnn.sampling keeps exactly k): measure on real logits; a fix needs a sampling-kernel change (2-4 h).
+* **Known limit, not planned: top-k ties at the cut** (ttnn.sampling keeps exactly k; vLLM keeps every token tied with the k-th). Only
+  requests with an explicit top_k are affected. The eval recipe (top_k unset + min_p) does not apply a top-k cut on the host, and on the
+  device its k is the candidate bound. A fix needs a sampling-kernel change (2-4 h).
 * The card recipe with unset top_k differs from vLLM in the rare draws where more than 32 tokens pass min_p (GPQA-style: 0.1-0.3% of draws,
-  below). Exact fix if ever needed: route those rows to the host per step (a host read of the flag before the draw; costs a sync), or
-  raise the candidate bound to 64 (two topk(32) per shard; about 0.5 h plus a sampler measurement).
+  below). The 64-candidate bound is correct and ready (`NEMOCHONK_SAMPLER_CANDIDATES=64`) but costs 35 us per step (see "64 candidates"
+  below). Turn it on if the measured rate matters more than 35 us per step.
 * Penalties remain host-only (`supports_device_penalties: False`); logprobs are host-only (plugin contract), so `prefix_check.py` itself
   (logprobs) is host-sampled; `prefix_grammar_check.py` is its device-sampled counterpart.
 * Incident: at 07:26 a host-side check imported vLLM with the TT plugin enabled, which imported the real `ttnn` (no device opened, nothing
@@ -285,10 +287,54 @@ ranked 33 and below, at most 2.7% of the min_p probability mass in the measured 
 adapter, stub, device test) 1.0 h / 0.5 h; prefix + grammar on the real model 0.2 h / 0.3 h (incl. the salt fix); GPQA-style probe 0.3 h / 0.2 h;
 two counter fixes and the test-bug diagnosis (not estimated) 0.5 h; device-lock queueing about 1.3 h of the wall time (four jobs).
 
+### 64 candidates for the top_k-unset + min_p rows (lead request 10:55): correct, but rejected on cost
+Built behind `NEMOCHONK_SAMPLER_CANDIDATES=64` (commit `bcad671f5b9`; stub `STUB_SAMPLER_CANDIDATES`). `TTSampling(max_top_k=64)` runs
+topk(64) per vocab shard, gathers 256 candidates, and enables ttnn.sampling's existing 64-candidate variant (the process-wide opt-in
+`TTNN_NANBEIGE_SAMPLING_TOP64`, added for another model). Unset top_k then clamps to 64. Explicit top_k stays at most 32 (the adapter's
+`max_device_top_k` is unchanged), and the bound watch condition becomes "at least 64 candidates pass".
+Job `bound64` (11:17Z, log `runs/nemochonk-claude/joblogs/bound64.20261218T104758Z.log`, evidence `results/sampling/bound64/`):
+
+| | 32 candidates | 64 candidates |
+|---|---|---|
+| traced sampler step, max_batch_size 1 (grammar on, min_p + watch, 32 sampler rows) | 1650.7 us | 1685.8 us (**+35.1 us**) |
+| traced sampler step, max_batch_size 16 | 1651.8 us | 1685.9 us (+34.1 us) |
+| DRAM allocated per bank after capture / trace region | +119 KB / 64 KB | +70 KB / 64 KB (the 256-wide gather is 16 KB of values + 32 KB of indices per chip) |
+| L1 allocator (per bank) | 2304 B allocated, 1.43 MB largest free | unchanged (the sampler's buffers are DRAM; CBs are program-local) |
+| `test_sampler_card.py`, incl. wide min_p rows (20-60 survivors, spread over shards and in one shard), after the two fixes below | 62/62 PASS (job `sampler_card6`) | 62/62 PASS (same job); ranks 33+ drawn as expected (e.g. 24 vs 23.3, 16 vs 17.3) |
+| real model, GPQA-style card recipe | 2 of 2132 watched draws past the bound (`minp_watch3`) | 0 of 2385 (host probe on the same run: at most 52 survivors, 15 rows with 32 or more) |
+
+**Decision: the default stays at 32** (commit `7628591d77b`). 64 costs 35 us per sampler step, 7x the agreed ceiling of about 5 us; it
+stays an opt-in. The sampler step itself is about 1.65 ms of device time at either bound, and the batch size does not change it (the
+sampler always runs 32 rows). That is a large share of a decode step and worth a profile: the grammar mask expands the packed bitmask
+over the full 65536-token shard on every step.
+
+**Shipped configuration on the real model** (job `final32`, commit `0088d6e5be3`, 14:44Z, interim decode, both parsers,
+`results/sampling/real_1444/`):
+* `test_sampler_card` 62/62 PASS.
+* All device: temp0 54 decode / 11 prefill steps, topk 27/6, card_k32 27/6, card (top_k unset + min_p) 51/6.
+* nominp stays all host (50/5).
+* GPQA-style card recipe: 452 decode + 3 prefill steps, host 0; **1 of 2067 watched draws past the 32 bound (0.05%)**. The host probe
+  on the same prompts: 4 of 2066 rows with 32 or more survivors, max 39; min_p mass beyond rank 32 at most 2.2%.
+
+**Two findings on the way (the first is a real sampling bug, fixed):**
+* **top_p = 1.0 dropped the k-th candidate.** ttnn.sampling's nucleus cut is "cumulative bf16 probability > p". The bf16 probabilities
+  can sum past 1.0 before the last kept candidate, so with p = 1.0 the k-th candidate was never drawn. `diag_sampler_rng.py` (job
+  `diag_rng2`): k=32, 48 finite candidates, rank 32 drawn 0 times out of 6400 (24.7 expected). This affected every device row with
+  top_p = 1.0 (the card recipe included) whenever the k-th candidate had non-negligible mass. Fix (commit `53733f9ce0c`,
+  `generator.set_sampling`): top_p >= 1 is sent as 2.0, i.e. no nucleus cut, as in vLLM. After it, rank 32 is drawn 25 times
+  (24.7 expected); chi2 25.3 on 31 dof (job `topp_fix`). Other users of TTSampling with top_p = 1.0 have the same exposure;
+  the fix belongs in `TTSampling.reset_params` too (not changed here: shared code).
+* My first wide-min_p test (and the first 64 verdict, "inexact") was wrong. Its four rows per configuration had overlapping seed ranges
+  (777 + 13 r, advancing by 1 per draw), so they repeated each other's draws. With fresh seeds, min_p 0, min_p 0.005 and unset k give
+  identical draws and chi2 25.3 (`diag_rng3`). With non-overlapping seeds the test passes at 32 and at 64.
+  Sequential seeds within one row (seed + position, as served) show a mild excess: chi2 44.3 vs 25.3 on 31 dof (p about 0.06). Not
+  significant, noted.
+
 ### Changes outside the model folder (for the REPORT)
 | repo | commit | what |
 |---|---|---|
 | vllm-tt-plugin (branch bringup, local) | `8b578be` | `TTSamplingParams.min_p`; capability `supports_device_min_p` (an active min_p is device-eligible); deferred structured prefill (`supports_device_grammar_prefill`, `sample_deferred_prefill`); 15 tests; DEVICE_GRAMMAR_CONTRACT.md section 4b, MODEL_CAPABILITIES.md |
 | vllm-tt-plugin | `dde6333` | capability `supports_device_min_p_unset_top_k` (unset top_k + min_p > 0 rows stay on the device); routing tests; MODEL_CAPABILITIES.md |
 | tt-metal `models/common/sampling/tt_sampling.py` | `5a7f4920cf5` | `enable_min_p()`, `reset_params(min_p=)`, `_apply_min_p` (fp32 cut on the gathered candidates, persistent per-row offsets) |
+| tt-metal `models/common/sampling/tt_sampling.py` | `bcad671f5b9` | `max_top_k=64` enables ttnn.sampling's 64-candidate variant (opt-in env, set when such a sampler is built); not used by default (cost) |
 | tt-metal `models/common/sampling/tt_sampling.py` | `cde5f67830e` | min_p bound watch: per-row watch flag, persistent counters updated in the sampler step, `min_p_bound_counts()`, `reset_params(min_p_watch=)` |

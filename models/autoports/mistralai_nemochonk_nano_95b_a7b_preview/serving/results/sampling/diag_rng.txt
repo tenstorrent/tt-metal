@@ -1,0 +1,3 @@
+RESULT sequential: n=6400 chi2=75.9 (31 dof: mean 31, p=0.001 at 61.1) worst z=4.98; P(next draw == this draw)=0.0554 (iid 0.0568)
+RESULT random: n=6400 chi2=48.0 (31 dof: mean 31, p=0.001 at 61.1) worst z=4.98; P(next draw == this draw)=0.0534 (iid 0.0568)
+RESULT sequential: n=6400 chi2=75.9 (31 dof: mean 31, p=0.001 at 61.1) worst z=4.98; P(next draw == this draw)=0.0554 (iid 0.0568)

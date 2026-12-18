@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "nominp",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 36.2,
+  "stats_delta": {
+   "decode_steps": 50,
+   "host_sampled": 50,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_sampled_steps": 5,
+   "prefill_host": 5,
+   "prefill_device": 0,
+   "prefill_device_grammar": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 1.0,
+  "prefill_host_share": 1.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user: Name three primary colors. Should determine expected red yellow blue traditional vs red green blue additive. Simple response can say Red, yellow, and blue (traditional pigment primaries). Could mention additive? User only",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": "the quick brown fox",
+   "reasoning": "I should respond with the exact repeat \"the quick brown fox\". Should have no punctuation quotes.",
+   "tool_calls": [],
+   "finish": "stop",
+   "usage": 26
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need answer user straightforward arithmetic 17*23 = 391. Should be brief. I should just respond perhaps \"391\". Make sure no extra. I have huge token budget but simple. I'll compute: 23*10",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user Weather in Paris? I have tool get_weather city string. I'll call. Then respond based on result. Should consider current date? Tool returns current weather. I'll call Paris.",
+   "tool_calls": [
+    [
+     "get_",
+     "{}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 48
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris? Tool returned temp_c 18 only. I'll respond concise. \"It's currently 18\u00b0C in Paris.\" Perhaps mention only temp available? I should not overdo. Should have no",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". Should interpret likely wants output exactly \"streaming works fine\". I'll produce exactly that, no quotes perhaps. Make sure nothing else. I have done. Respond exact."
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user asking \"Summarise:\" followed by enormous repetitive placeholder words word0...word96 repeated many times, ends \"word44\". Should summarize. Should analyze content: repetitive",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

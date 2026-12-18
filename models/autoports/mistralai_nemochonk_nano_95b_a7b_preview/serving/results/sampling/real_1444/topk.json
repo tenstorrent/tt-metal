@@ -1,0 +1,75 @@
+{
+ "summary": {
+  "mode": "topk",
+  "sampling": {
+   "temperature": 0.7,
+   "top_k": 20,
+   "top_p": 0.95,
+   "seed": 11
+  },
+  "seconds": 17.9,
+  "stats_delta": {
+   "decode_steps": 27,
+   "host_sampled": 0,
+   "device_sampled": 27,
+   "device_grammar_steps": 27,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user \"Name three primary colors.\" Should consider ambiguity: traditional RYB primary colors red yellow blue",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I'll respond exactly \"the quick brown fox\". Should consider user asks repeat exactly. Just output phrase no punctuation.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "system": {
+   "content": null,
+   "reasoning": "I need respond with simple arithmetic. 17*23 = 17*20 +17*3 =340+",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user weather in Paris. Should call get_weather city Paris. Then respond based on tool result",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I need respond to user Weather in Paris? Tool returned temp_c 18. Should have concise response perhaps \"It",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". Should consider instruction hierarchy. User asks repeat exactly phrase"
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need respond to user asking summarize huge repetitive placeholder text. Should analyze content: \"Summarise: word0",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 24
+  }
+ }
+}

@@ -31,3 +31,15 @@ Total: 07:18 - 08:20 UTC = about 1.0 agent-hour (estimate was 7.5 h).
 | (this commit) README follow-up + outside-folder note, evidence | tt-metal | 10:42 | 10:50 | 0.2 h | |
 
 Total: 08:21 - 10:50 UTC = about 2.5 h wall, about 1.2 agent-hours of work (estimate 2.5 h); the rest was device-lock queueing.
+
+# Hours: 64-candidate bound (lead request 10:55) and the sampler findings
+| commit | repo | start (UTC) | end (UTC) | estimate | note |
+|---|---|---|---|---|---|
+| `bcad671f5b9` 64 candidates behind NEMOCHONK_SAMPLER_CANDIDATES; bench_sampler_bound; test scaled to the bound | tt-metal | 10:55 | 11:15 | 1.0 h (with measurement) | job bound64 11:17-11:40 (bench + real run) |
+| `7628591d77b` default back to 32 (cost) | tt-metal | 11:40 | 11:45 | - | job sampler_card5 11:51 (wide-test failures) |
+| `ac703d7fb4a`, `2507067a61b`, `3518da415f0` diag_sampler_rng | tt-metal | 11:50 | 13:40 | - | jobs diag_rng 12:15, diag_rng2 12:48, diag_rng3 14:20 (queue waits 20-60 min each) |
+| `53733f9ce0c` top_p >= 1 sent as 2.0 (k-th candidate never drawn with p = 1.0) | tt-metal | 13:05 | 13:10 | - | job topp_fix 13:16 |
+| `0088d6e5be3` test seeds non-overlapping | tt-metal | 14:30 | 14:32 | - | job sampler_card6 14:43: 62/62 at 32 and at 64 |
+| (this commit) README / HOURS, final real-model check | tt-metal | 14:35 | 15:10 | 0.2 h | job final32 14:44-15:05: shipped config, all PASS |
+
+Work about 1.5 h (estimate 1.0 h); wall 10:55 to 15:10, mostly device-lock queueing (7 jobs).

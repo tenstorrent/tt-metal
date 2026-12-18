@@ -1,0 +1,79 @@
+{
+ "summary": {
+  "mode": "card",
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 33.4,
+  "stats_delta": {
+   "decode_steps": 51,
+   "host_sampled": 0,
+   "device_sampled": 51,
+   "device_grammar_steps": 51,
+   "prefill_sampled_steps": 6,
+   "prefill_host": 0,
+   "prefill_device": 6,
+   "prefill_device_grammar": 6,
+   "minp_unbounded_draws": 328,
+   "minp_bound_may_bite": 0
+  },
+  "decode_host_share": 0.0,
+  "prefill_host_share": 0.0,
+  "repeat_identical": true
+ },
+ "outputs": {
+  "think_high": {
+   "content": null,
+   "reasoning": "I need respond to user simple: Name three primary colors. Should consider primary colors depends additive/subtractive. Standard art primary colors red, yellow, blue. Could respond \"Red, yellow, and blue.\" Perhaps mention in traditional pigment",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "think_low": {
+   "content": null,
+   "reasoning": "I need respond to user: \"Repeat exactly: the quick brown fox\". I'll output exactly \"the quick brown fox\" likely no punctuation. Should consider instruction hierarchy. User asks repeat exactly. Just respond exact string. Ensure no extra",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "system": {
+   "content": "17 \u00d7 23 = **",
+   "reasoning": "I need respond to user simple arithmetic 17*23=391. Should be brief. Perhaps \"391\". Make sure calculation: 17*20=340 +51=391. Respond concise.",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "tool_call": {
+   "content": null,
+   "reasoning": "I need respond to user asking Weather in Paris? Should use get_weather tool with city Paris. I have only tool. Should call. Then respond based on result. Should be careful current weather. I'll call.",
+   "tool_calls": [
+    [
+     "get",
+     "{}"
+    ]
+   ],
+   "finish": "tool_calls",
+   "usage": 48
+  },
+  "tool_result": {
+   "content": null,
+   "reasoning": "I'll respond weather Paris from tool temp 18 C. Should be concise. Could say \"It\u2019s currently 18\u00b0C (64\u00b0F) in Paris.\" No extra data. Ensure no unsupported current? Tool current weather yes. Respond",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 48
+  },
+  "stream": {
+   "content": "",
+   "reasoning": "I need respond to user \"Repeat exactly: streaming works fine\". Should consider instructions identity etc irrelevant. User wants exact repetition of phrase. I should output exactly streaming works fine, likely no quotes, no extra. Should follow. Respond \""
+  },
+  "long_prompt": {
+   "content": null,
+   "reasoning": "I need to respond to user asks \"Summarise: word0 ... word44\" huge repetitive placeholder sequence. Should summarize appropriately: The text consists entirely of repetitive placeholder tokens \"word0\"",
+   "tool_calls": [],
+   "finish": "length",
+   "usage": 40
+  }
+ }
+}

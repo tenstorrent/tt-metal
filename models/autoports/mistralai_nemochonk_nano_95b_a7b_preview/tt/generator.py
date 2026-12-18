@@ -48,8 +48,8 @@ SAMPLE_ROWS = 32
 DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
 # Sampler candidates per vocab shard (TTSampling max_top_k). Explicit top_k requests stay <= 32 (the adapter's
 # max_device_top_k); rows with top_k unset + min_p draw from the min_p survivors among the best SAMPLER_CANDIDATES tokens.
-# 64 (ttnn.sampling's 64-candidate variant) is experimental and NOT used: +35 us per sampler step, and its draws beyond
-# rank 32 do not match the host distribution (job bound64, serving/README.md "64 candidates").
+# 64 (ttnn.sampling's 64-candidate variant) passes tests/test_sampler_card.py but costs +35 us per sampler step, so it is
+# opt-in (serving/README.md "64 candidates").
 SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
 
 

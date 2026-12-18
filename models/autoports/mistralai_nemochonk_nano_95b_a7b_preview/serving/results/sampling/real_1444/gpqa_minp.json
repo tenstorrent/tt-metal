@@ -1,0 +1,115 @@
+{
+ "device_card": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.005
+  },
+  "seconds": 203.5,
+  "stats_delta": {
+   "decode_steps": 452,
+   "host_sampled": 0,
+   "device_sampled": 452,
+   "device_grammar_steps": 451,
+   "prefill_host": 0,
+   "prefill_device": 3,
+   "minp_unbounded_draws": 2067,
+   "minp_bound_may_bite": 1
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 402,
+    "content": "e:\n- \\(\\langle S_z\\rangle\\) remains constant (initially zero),\n- \\(\\langle S_z^2\\rangle=\\hbar^2/4\\) is constant,\n- the total energy is conserved because the Hamiltonian is time-independent.\n\nAnswer: B"
+   },
+   {
+    "finish": "stop",
+    "tokens": 355,
+    "content": "1. **NH\u2082OH** converts cyclohexanone into **cyclohexanone oxime**.\n2. **H\u2082SO\u2084** promotes a **Beckmann rearrangement** of the oxime, causing ring expansion and formation of **\u03b5-caprolactam**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 451,
+    "content": "A + Aa}} = \\frac{0.32}{0.96} = \\frac{1}{3}$$\n\n(Note: 0.32 is the carrier frequency in the *whole* population, but the question restricts to phenotypically dominant individuals, giving 1/3.)\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 295,
+    "content": "ne strength increase.\n- Above ~10,000\u201315,000 K, increasing ionization reduces the number of neutral hydrogen atoms, weakening the lines.\n\nThus, Balmer lines are strongest near **10,000 K**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 227,
+    "content": "o transition state** is stabilized by secondary orbital interactions between the maleic anhydride carbonyl groups and the cyclopentadiene \u03c0 system, making the endo adduct the major product.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 331,
+    "content": ". Thus, entropy remains constant.\n3. The gas does work during expansion, so its internal energy and temperature decrease. For an ideal gas, enthalpy \\(H=nC_pT\\) therefore decreases as well.\n\nAnswer: A"
+   }
+  ]
+ },
+ "host_probe": {
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "min_p": 0.0
+  },
+  "seconds": 238.1,
+  "stats_delta": {
+   "decode_steps": 507,
+   "host_sampled": 507,
+   "device_sampled": 0,
+   "device_grammar_steps": 0,
+   "prefill_host": 3,
+   "prefill_device": 0,
+   "minp_unbounded_draws": 0,
+   "minp_bound_may_bite": 0
+  },
+  "outputs": [
+   {
+    "finish": "stop",
+    "tokens": 507,
+    "content": " t),\n\\]\nwhile \\(\\langle S_y\\rangle\\) also oscillates and \\(\\langle S_z\\rangle\\) remains zero.\n\nAlso, \\(S_z^2=\\hbar^2/4\\) for a spin-\\(\\tfrac12\\) particle, and the total energy is conserved.\n\nAnswer: B"
+   },
+   {
+    "finish": "stop",
+    "tokens": 323,
+    "content": " converts cyclohexanone into **cyclohexanone oxime**.\n2. **H\u2082SO\u2084** promotes the **Beckmann rearrangement**, inserting a nitrogen atom into the ring and expanding it to form **caprolactam**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 429,
+    "content": " individuals who are carriers.**\nCarriers are the Aa individuals:\n\n$$\n\\frac{2pq}{p^2 + 2pq} = \\frac{0.32}{0.96} = \\frac{1}{3}\n$$\n\nSo 1/3 of phenotypically dominant individuals are carriers.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 245,
+    "content": "ratures (e.g., 30,000 K), much of the hydrogen is ionized, weakening the lines again.\n4. Balmer lines are strongest in **A-type stars**, with effective temperatures of roughly **10,000 K**.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 313,
+    "content": "nder **kinetic control**.\n3. The **endo adduct** is kinetically favored, partly due to secondary orbital interactions, even though the exo adduct is generally more thermodynamically stable.\n\nAnswer: A"
+   },
+   {
+    "finish": "stop",
+    "tokens": 243,
+    "content": "[\n\\Delta S=\\int \\frac{\\delta Q_{\\mathrm{rev}}}{T}=0.\n\\]\nThus, the process is isentropic. During expansion, the gas does work, so its temperature, internal energy, and enthalpy all decrease.\n\nAnswer: A"
+   }
+  ],
+  "probe": {
+   "rows": 2066,
+   "survivors_gt32": 2,
+   "survivors_ge32": 4,
+   "survivors_median": 1,
+   "survivors_p99": 20,
+   "survivors_max": 39,
+   "minp_mass_beyond32_mean": 1.2363755934856407e-05,
+   "minp_mass_beyond32_max": 0.02173704467713833,
+   "full_mass_beyond32_mean": 0.0004725546532305854,
+   "full_mass_beyond32_p99": 0.011798389256000519,
+   "full_mass_beyond32_max": 0.0658922865986824
+  }
+ }
+}
