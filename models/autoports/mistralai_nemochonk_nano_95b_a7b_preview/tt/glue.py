@@ -1,7 +1,8 @@
 """Model-level glue on ttnn ops (prefill path): embedding, 3-stream wide residual, RMSNorms, dense FFN, readout,
 LM head. TP=4: activations replicated, FFN weights split, partials all-reduced. Math: ARCH.md §1, §4.
 
-Residual streams are kept fp32 (the reference keeps fp32; the GPU deployment keeps bf16).
+Residual streams are kept fp32 (the reference keeps fp32; the GPU deployment keeps bf16). The residual reads and
+writes run as fused kernels (residual.py, RESIDUAL.md); NEMO_RESID=ttnn selects the op-by-op path.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import ttnn
 
 from . import ckpt
 from .common import TP, all_reduce, cached, compute_cfg, replicate, shard
+from .residual import Norm, Streams  # noqa: F401  (Streams: the 3-stream wide residual, fused kernels)
 
 D = ckpt.D
 
@@ -48,9 +50,9 @@ def write_factors(prefix: str) -> Write:
     return Write(tuple(float(v) for v in ret), tuple(float(v) for v in wr))
 
 
-def norm_weight(mesh, name: str):
-    w = ckpt.vec(name).reshape(1, 1, -1, 32)  # rms_norm takes a ROW_MAJOR [1,1,D/32,32] gamma
-    return replicate(mesh, w, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+def norm_weight(mesh, name: str) -> Norm:
+    """The RMSNorm weight in both layouts: .rm (ttnn.rms_norm ROW_MAJOR [1,1,D/32,32] bf16), .tiles (fused kernels)."""
+    return Norm(mesh, name)
 
 
 def clamped_relu2(x):
@@ -58,35 +60,6 @@ def clamped_relu2(x):
     t = ttnn.tanh(ttnn.multiply(x, 1.0 / 16.0), fast_and_approximate_mode=False)
     t = ttnn.relu(ttnn.multiply(t, 16.0))
     return ttnn.multiply(t, t)
-
-
-class Streams:
-    """The 3 residual streams of a [T, D] activation, fp32, replicated on every chip."""
-
-    def __init__(self, xs):
-        self.xs = list(xs)
-
-    @classmethod
-    def from_embedding(cls, emb):
-        e = ttnn.typecast(emb, ttnn.float32)
-        return cls([e, ttnn.clone(e), ttnn.clone(e)])
-
-    def read(self, f, norm_w, out_dtype=ttnn.bfloat16):
-        a = ttnn.multiply(self.xs[0], f[0])
-        a = ttnn.add(a, ttnn.multiply(self.xs[1], f[1]))
-        a = ttnn.add(a, ttnn.multiply(self.xs[2], f[2]))
-        h = ttnn.rms_norm(a, epsilon=ckpt.EPS, weight=norm_w, compute_kernel_config=compute_cfg("hifi4"))
-        ttnn.deallocate(a)
-        return ttnn.typecast(h, out_dtype) if h.dtype != out_dtype else h
-
-    def write(self, w: Write, u):
-        u32 = ttnn.typecast(u, ttnn.float32) if u.dtype != ttnn.float32 else u
-        new = []
-        for s in range(3):
-            x = ttnn.add(ttnn.multiply(self.xs[s], w.ret[s]), ttnn.multiply(u32, w.wr[s]))
-            ttnn.deallocate(self.xs[s])
-            new.append(x)
-        self.xs = new
 
 
 class DenseFFN:

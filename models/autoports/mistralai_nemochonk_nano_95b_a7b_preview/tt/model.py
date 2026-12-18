@@ -114,10 +114,19 @@ class NemoChonk:
             t_last[0] = now
 
         mark("embed", self.blocks[0])
-        for b, gl, mw, fw in zip(self.blocks, self.glue, self.mixer_w, self.ffn_w):
-            h = X.read(gl.mix_read, gl.mix_norm)
-            u = X.read(gl.sc_read, gl.sc_norm) if b.ffn == "moe" else None
-            mark("reads", b)
+
+        def block_reads(gl, b):
+            """The reads at a block's start (same X): mixer input h, and the MoE shortcut u for MoE blocks."""
+            return [(gl.mix_read, gl.mix_norm)] + ([(gl.sc_read, gl.sc_norm)] if b.ffn == "moe" else [])
+
+        # the wide residual runs fused (residual.py): every write is one pass with the reads that follow it
+        pend = X.reads(block_reads(self.glue[0], self.blocks[0]))
+        mark("reads", self.blocks[0])
+        nb = len(self.blocks)
+        for i, (b, gl, mw, fw) in enumerate(zip(self.blocks, self.glue, self.mixer_w, self.ffn_w)):
+            h = pend[0]
+            u = pend[1] if b.ffn == "moe" else None
+            nxt = block_reads(self.glue[i + 1], self.blocks[i + 1]) if i + 1 < nb else []
             if b.mixer == "gdp":
                 y = self.gdp.gdp_prefill(mw, h, gstate[b.idx], slot, start, T)
             else:
@@ -126,22 +135,24 @@ class NemoChonk:
             mark(b.mixer, b)
             y = all_reduce(y)
             mark("all_reduce", b)
-            X.write(gl.mix_write, y)
-            mark("writes", b)
+            if b.ffn == "none":
+                pend = X.write_read(gl.mix_write, y, nxt)
+                mark("write_read" if nxt else "writes", b)
+                ttnn.deallocate(y)
+                continue
+            (g,) = X.write_read(gl.mix_write, y, [(gl.ffn_read, gl.ffn_norm)])
+            mark("write_read", b)
             ttnn.deallocate(y)
-            if b.ffn != "none":
-                g = X.read(gl.ffn_read, gl.ffn_norm)
-                mark("reads", b)
-                z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u)
-                mark(b.ffn, b)
-                z = all_reduce(z)
-                mark("all_reduce", b)
-                X.write(gl.ffn_write, z)
-                mark("writes", b)
-                ttnn.deallocate(z)
-                ttnn.deallocate(g)
-                if u is not None:
-                    ttnn.deallocate(u)
+            z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u)
+            mark(b.ffn, b)
+            z = all_reduce(z)
+            mark("all_reduce", b)
+            pend = X.write_read(gl.ffn_write, z, nxt)
+            mark("write_read" if nxt else "writes", b)
+            ttnn.deallocate(z)
+            ttnn.deallocate(g)
+            if u is not None:
+                ttnn.deallocate(u)
         if not want_hidden:
             for x in X.xs:
                 ttnn.deallocate(x)
