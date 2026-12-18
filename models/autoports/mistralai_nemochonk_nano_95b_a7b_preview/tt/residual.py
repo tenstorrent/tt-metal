@@ -69,7 +69,7 @@ class ResidualKernels:
     """Builds and launches the fused residual programs. per_bank: cores per DRAM bank (= number of groups);
     chunk: column tiles per CB push; nbuf: chunks of buffering in the X / u / X' / h CBs."""
 
-    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3):
+    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3, sq_bits: int | None = None):
         self.mesh = mesh
         self.G = mesh.dram_grid_size().x
         nopt = len(mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0))
@@ -81,6 +81,7 @@ class ResidualKernels:
         self.NG = per_bank
         self.B = chunk
         self.nbuf = nbuf
+        self.sq_bits = sq_bits if sq_bits is not None else int(os.environ.get("NEMO_RESID_SQBITS", "10"))
         assert self.ncol % chunk == 0
         self.slots = placement(mesh, per_bank)
         self.cores = [self.slots[k][m] for m in range(per_bank) for k in range(self.G)]
@@ -92,7 +93,7 @@ class ResidualKernels:
         G, B, nb, ncol = self.G, self.B, self.nbuf, self.ncol
         rs = crs(self.cores)
         named = [("nreads", nr), ("write", int(write)), ("ncol", ncol), ("chunk", B), ("group", G), ("wt", WT),
-                 ("u_bytes", 4096 if ufp32 else 2048)]
+                 ("u_bytes", 4096 if ufp32 else 2048), ("sq_bits", self.sq_bits)]
         cbs = []
 
         def cb(i, dt, pages):

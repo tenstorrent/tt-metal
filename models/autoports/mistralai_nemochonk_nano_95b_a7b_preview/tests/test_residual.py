@@ -103,6 +103,24 @@ def main():
         N = {k: Norm(mesh, n) for k, n in (("mix", m + "attention_norm.weight"), ("sc", m + "shortcut_moe_pre_norm.weight"),
                                             ("ffn", m + "ffn_norm.weight"), ("nmix", nxt + "attention_norm.weight"),
                                             ("nsc", nxt + "shortcut_moe_pre_norm.weight"))}
+        if "--sweep" in sys.argv:  # precision of the sum-of-squares matmul operand (mantissa bits of sq)
+            from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.residual import ResidualKernels
+
+            T = 2048
+            gen = torch.Generator().manual_seed(1)
+            X = [torch.randn(T, D, generator=gen) * sc for sc in (1.0, 4.0, 0.25)]
+            X[1][:, ::7] *= 30.0
+            xs = [replicate(mesh, x.reshape(1, 1, T, D), dtype=ttnn.float32) for x in X]
+            gold = golden_read([x.double() for x in X], f_mix, g["mix"])
+            for sqb in (10, 9, 8, 7, 6):
+                kk = ResidualKernels(mesh, sq_bits=sqb)
+                (o,) = kk(xs, reads=[(f_mix, N["mix"])])
+                h = chips(o)[0].reshape(-1, D)[:T].double()
+                ratio = (h.norm(dim=-1) / gold.norm(dim=-1)).double()
+                print(f"SWEEP sq_bits {sqb}: gain-1 {float((h * gold).sum() / (gold * gold).sum()) - 1:+.3e} "
+                      f"row-norm ratio mean-1 {float(ratio.mean()) - 1:+.3e} std {float(ratio.std()):.2e} "
+                      f"pcc {pcc(h, gold):.7f}", flush=True)
+            return
         K = kernels(mesh)
         print(f"kernels: {len(K.cores)} cores, {K.NG} groups x {K.G} banks, {K.ncol} column tiles per core, "
               f"chunk {K.B} x {K.nbuf}", flush=True)

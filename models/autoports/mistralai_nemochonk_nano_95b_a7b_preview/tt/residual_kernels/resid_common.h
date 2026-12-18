@@ -33,6 +33,7 @@ constexpr uint32_t B = get_named_compile_time_arg_val("chunk");          // colu
 constexpr uint32_t G = get_named_compile_time_arg_val("group");          // cores per group = DRAM banks (8)
 constexpr uint32_t WT = get_named_compile_time_arg_val("wt");            // column tiles per row (96)
 constexpr uint32_t UB = get_named_compile_time_arg_val("u_bytes");       // u tile bytes (2048 bf16, 4096 fp32)
+constexpr uint32_t SQB = get_named_compile_time_arg_val("sq_bits");  // mantissa bits of sq
 constexpr uint32_t FB = 4096;
 constexpr uint32_t HB = 2048;
 constexpr uint32_t NCH = NCOL / B;

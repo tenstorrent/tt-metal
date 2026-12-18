@@ -15,11 +15,13 @@ constexpr uint32_t T = 32;  // DEST tile stride in sfpi rows
 
 FORCE_INLINE sfpi::vFloat bits(uint32_t b) { return sfpi::vFloat(ckernel::sfpu::Converter::as_float(b)); }
 
-// nearest tf32 (ties away): the unpacker truncates fp32 matmul operands to tf32, so the truncation is then exact
-FORCE_INLINE sfpi::vFloat round_tf32(sfpi::vFloat v) {
+// nearest value with SQB explicit mantissa bits (ties away): the matmul operand of the row sums of squares. The
+// unpacker truncates fp32 to tf32 (SQB <= 10 makes that exact); SQB < 10 is a precision sweep (RESIDUAL.md)
+template <uint32_t SQB>
+FORCE_INLINE sfpi::vFloat round_mant(sfpi::vFloat v) {
     sfpi::vInt u = sfpi::as<sfpi::vInt>(v);
-    u = u + 0x1000;
-    u = u & sfpi::vInt(0xFFFFE000u);
+    u = u + (int)(1u << (22 - SQB));
+    u = u & sfpi::vInt(~((1u << (23 - SQB)) - 1u));
     return sfpi::as<sfpi::vFloat>(u);
 }
 
@@ -49,7 +51,7 @@ inline void pass1_face(const rk::Coef* k) {
             a = a + sfpi::dst_reg[1 * T] * bits(k->c[q][1]);
             a = a + sfpi::dst_reg[2 * T] * bits(k->c[q][2]);
             sfpi::dst_reg[(4 + q) * T] = a;
-            sfpi::dst_reg[(6 + q) * T] = round_tf32(a * a);
+            sfpi::dst_reg[(6 + q) * T] = round_mant<rk::SQB>(a * a);
         }
         sfpi::dst_reg++;
     }
