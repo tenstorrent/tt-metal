@@ -280,7 +280,8 @@ class LTXPipeline(PipelineAPIMixin):
             ring = preset["topology"] == ttnn.Topology.Ring
             params["fabric_config"] = ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D
             params["l1_small_size"] = _L1_SMALL_SIZE
-            if ring and not ttnn.device.is_blackhole():
+            fabric = overrides.get("fabric_config", params["fabric_config"])
+            if fabric == ttnn.FabricConfig.FABRIC_1D_RING and not ttnn.device.is_blackhole():
                 params["worker_l1_size"] = _WH_RING_WORKER_L1_SIZE
         return finish_device_params(params, overrides)
 
