@@ -4,7 +4,8 @@
 // as candidates: values [32, 2048] fp32 and labels (chip-local vocab ids) [32, 2048] uint32 per chip, this worker
 // owning columns [64*w, 64*w + 64). The logits tensor has 32x32 fp32 tiles; a [TH, 32] tile (faces 0, 1) is its
 // first TH*128 bytes for TH = 16 or 32.
-// Compile-time args: cb_x, cb_ones, cb_lg, TH, KTX, sem_in, B, cb_heap, then TensorAccessor args of logits,
+// Compile-time args: cb_x, cb_ones, cb_lg, TH, KTX, sem_in, B, cb_heap, cb_mx (per-row max of each logits tile, from
+//                    the compute), then TensorAccessor args of logits,
 //                    candidate values, candidate labels
 // Runtime args: NT, tile0 (first vocab column tile), lg_addr, cv_addr, ci_addr, w (candidate slot)
 #include <stdint.h>
@@ -19,6 +20,7 @@ constexpr uint32_t KTX = get_compile_time_arg_val(4);
 constexpr uint32_t sem_in_id = get_compile_time_arg_val(5);
 constexpr uint32_t B = get_compile_time_arg_val(6);
 constexpr uint32_t cb_heap = get_compile_time_arg_val(7);
+constexpr uint32_t cb_mx = get_compile_time_arg_val(8);
 constexpr uint32_t T32 = TH * 128;
 constexpr uint32_t K = 64;
 
@@ -52,7 +54,7 @@ void kernel_main() {
     const uint32_t cv_addr = get_arg_val<uint32_t>(3);
     const uint32_t ci_addr = get_arg_val<uint32_t>(4);
     const uint32_t wslot = get_arg_val<uint32_t>(5);
-    constexpr auto lg_args = TensorAccessorArgs<8>();
+    constexpr auto lg_args = TensorAccessorArgs<9>();
     constexpr auto cv_args = TensorAccessorArgs<lg_args.next_compile_time_args_offset()>();
     constexpr auto ci_args = TensorAccessorArgs<cv_args.next_compile_time_args_offset()>();
     const auto lg = TensorAccessor(lg_args, lg_addr, 4096);
@@ -83,7 +85,9 @@ void kernel_main() {
     cb_push_back(cb_x, KTX);
     for (uint32_t n = 0; n < NT; ++n) {
         cb_wait_front(cb_lg, 1);
+        cb_wait_front(cb_mx, 1);
         const uint32_t src = get_read_ptr(cb_lg);
+        const uint32_t* mx = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_mx));  // row b's max at [b * 16]
         noc_async_write(src, lg.get_noc_addr(tile0 + n), T32);
         invalidate_l1_cache();
         const uint32_t* t = reinterpret_cast<const uint32_t*>(src);
@@ -92,22 +96,17 @@ void kernel_main() {
             uint32_t* key = hkey + b * K;
             uint32_t* id = hid + b * K;
             uint32_t thr = key[0];
+            if (thr & 0x80000000u) {
+                // positive threshold (fp32 bits tf). mx is this row's max at tf32 precision (within 1 << 13 of the
+                // true max's bits): a negative mx, or mx + 2 tf32 ulps <= tf, means no value of the row exceeds thr
+                const uint32_t tf = thr & 0x7fffffffu;
+                const uint32_t m = mx[b * 16];
+                if ((m & 0x80000000u) || m + (1u << 14) <= tf) {
+                    continue;
+                }
+            }
             for (uint32_t face = 0; face < 2; ++face) {
                 const uint32_t* row = t + face * TH * 16 + b * 16;
-                if (thr & 0x80000000u) {
-                    // positive threshold (fp32 bits tf): only a positive v (sign bit 0) can exceed it, and then
-                    // v > thr exactly when tf - v < 0 (no overflow: both in [0, 2^31)); OR the sign bits of
-                    // (tf - v) & ~v over the 16 values branch-free, and run the exact loop only if one is set
-                    const uint32_t tf = thr & 0x7fffffffu;
-                    uint32_t acc = 0;
-                    for (uint32_t c = 0; c < 16; ++c) {
-                        const uint32_t v = row[c];
-                        acc |= (tf - v) & ~v;
-                    }
-                    if (!(acc & 0x80000000u)) {
-                        continue;
-                    }
-                }
                 for (uint32_t c = 0; c < 16; ++c) {
                     const uint32_t k = key_of(row[c]);
                     if (k > thr) {
@@ -119,6 +118,7 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_lg, 1);
+        cb_pop_front(cb_mx, 1);
     }
     // candidates: two 32x32 tiles per tensor; element (row b, col j) of a tile at face (b/16)*2 + j/16
     for (uint32_t q = 0; q < 2; ++q) {

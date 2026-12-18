@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // LM head worker compute: rinv = rsqrt(mean(x^2) + eps) of the final hidden rows (every worker holds all of x),
 // then per owned vocab column tile: logits = (x @ W'[:, tile]) * rinv (final-norm gamma folded into W'),
-// softcapped: 30 * tanh(logits / 30), packed fp32.
+// softcapped: 30 * tanh(logits / 30), packed fp32; and each tile's per-row max (FPU reduce, tf32 precision) into
+// cb_mx for the writer's top-64 filter.
 // Compile-time args: cb_x, cb_w, cb_sq, cb_ones, cb_rinv, cb_lg, BT, KTX, INV_H_BITS, EPS_BITS, INV_CAP_BITS, CAP_BITS,
-//                    cb_part
+//                    cb_part, cb_lgi (compute-internal copy of the logits tile), cb_mx
 // Runtime args: NT (column tiles)
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -16,6 +17,7 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/reduce.h"
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
 constexpr uint32_t cb_w = get_compile_time_arg_val(1);
@@ -30,6 +32,8 @@ constexpr uint32_t EPS_BITS = get_compile_time_arg_val(9);
 constexpr uint32_t INV_CAP_BITS = get_compile_time_arg_val(10);
 constexpr uint32_t CAP_BITS = get_compile_time_arg_val(11);
 constexpr uint32_t cb_part = get_compile_time_arg_val(12);
+constexpr uint32_t cb_lgi = get_compile_time_arg_val(13);
+constexpr uint32_t cb_mx = get_compile_time_arg_val(14);
 
 void kernel_main() {
     const uint32_t NT = get_arg_val<uint32_t>(0);
@@ -128,9 +132,26 @@ void kernel_main() {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_lg, 1);
+        cb_reserve_back(cb_lgi, 1);
         pack_tile(0, cb_lg);
+        pack_tile(0, cb_lgi);
         cb_push_back(cb_lg, 1);
+        cb_push_back(cb_lgi, 1);
         tile_regs_release();
+        // per-row max (column 0 of the output tile) for the writer: it then reads one value per user per tile and
+        // scans a row's 32 logits only when they can enter that user's top-64
+        cb_wait_front(cb_lgi, 1);
+        reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_lgi, cb_ones, cb_mx);
+        tile_regs_acquire();
+        reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_lgi, cb_ones, 0, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        cb_reserve_back(cb_mx, 1);
+        pack_tile(0, cb_mx);
+        cb_push_back(cb_mx, 1);
+        tile_regs_release();
+        reduce_uninit();
+        cb_pop_front(cb_lgi, 1);
     }
     if (have) {
         cb_pop_front(cb_w, BT);

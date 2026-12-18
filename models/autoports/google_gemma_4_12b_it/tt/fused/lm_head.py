@@ -185,7 +185,7 @@ def build_lm_program(
     m0, m1 = v((rx0, ry0)), v((rx1, ry1))
     T16, T32 = th * 64, th * 128
     tt = ttnn.TileDescriptor(th, 32, False)
-    CB_X, CB_W, CB_SQ, CB_ONES, CB_RINV, CB_LG, CB_PART, CB_HEAP = range(8)
+    CB_X, CB_W, CB_SQ, CB_ONES, CB_RINV, CB_LG, CB_PART, CB_HEAP, CB_LGI, CB_MX = range(10)
     B = cand[2]
     CH = 8
     cbs = [
@@ -197,6 +197,8 @@ def build_lm_program(
         _cbd(CB_LG, ttnn.float32, T32, 8, wk, tt),
         _cbd(CB_HEAP, ttnn.float32, B * 64 * 8 + 2 * 4096, 1, wk),
         _cbd(CB_PART, ttnn.float32, T32, KTX // CH, wk, tt),
+        _cbd(CB_LGI, ttnn.float32, T32, 1, wk, tt),
+        _cbd(CB_MX, ttnn.float32, T32, 8, wk, tt),
     ]
     SEM_IN = 0
     sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=rect_f, initial_value=0)]
@@ -224,7 +226,7 @@ def build_lm_program(
             kernel_source=f"{KDIR}/lm_writer.cpp",
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=wk,
-            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN, B, CB_HEAP]
+            compile_time_args=[CB_X, CB_ONES, CB_LG, th, KTX, SEM_IN, B, CB_HEAP, CB_MX]
             + _ta(logits)
             + _ta(cand[0])
             + _ta(cand[1]),
@@ -251,6 +253,8 @@ def build_lm_program(
                 f32_bits(1.0 / cfg.final_softcap),
                 f32_bits(cfg.final_softcap),
                 CB_PART,
+                CB_LGI,
+                CB_MX,
             ],
             runtime_args=cp_rt,
             config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True),
