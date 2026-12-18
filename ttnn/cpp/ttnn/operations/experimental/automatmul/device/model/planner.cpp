@@ -415,7 +415,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // NAT7: the 2D program on tt-metal's tiny tiles (8 / 16 rows): planned where BANDS has no plan (M above the band
     // caps, a weight read tile by tile, nothing fits) or when forced ("2D"), and beside BANDS by default (TINY2D=0: not)
     const bool tiny = th.has_value() && *th != 32;
-    const bool tiny2d = tiny && tiny2d_ok(*th) && (fnone || (fs && *fs == "2D"));
+    const bool tiny2d = tiny && tiny2d_ok(*th) && (fnone || (fs && (*fs == "2D" || *fs == "1D")));  // (NAT7: 1D too)
     if (tiles_only && tiny && !tiny2d) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }

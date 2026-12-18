@@ -13330,8 +13330,13 @@ priced lower than it runs, so the plan is over-priced, never under). Limits (`Pl
 activation and output (block-float tiny pages are not 64 B multiples: aligned CB slots needed, later), th 8 with a
 bf16 / fp32 weight only (tt-metal's 2D / 1D: no block-float weight below 16 rows), no fused bias (added after, priced
 as ROWS's), no SwiGLU, no transpose_a, one weight matrix. Offered where BANDS / GATHER has no plan (a weight read tile
-by tile, M above the band caps, no fit) and for plan="2D" / "1D" (1D also at one th-row tile there); the debug hook
-TINY2D=all prices them beside BANDS / GATHER (not by default until measured against them). Interleaved, this replaces
+by tile, M above the band caps, no fit) and for plan="2D" / "1D" (1D also at one th-row tile there), and priced beside
+BANDS / GATHER at every M (default since 2026-12-18, coordinator: NAT10's QB2 292623 measured BANDS at 1.80 of tt on
+bf16 16x32 M 256 (49.9 vs 27.8 us, K = N = 2048 bf8) and the tiny 2D at 0.885 (24.6), its price within 3 % at M 256 /
+1024); the debug hook TINY2D=0 keeps the earlier gate (only where BANDS / GATHER has none) for A / B. Offline: the
+interleaved pick moves BANDS -> 2D from M 96 (K = N = 2048 bf8 prepared, bf16 and fp32 alike: M 256 2D 25.8 vs BANDS
+45.4 us priced); 0 / 830 release-set picks move; in the 1176-call l1s sweep 51 16x32 calls at M 64 / 128 / 256 move
+GATHER -> tiny 2D (37) / 1D (14). Device: NAT10's crossover cells (nat10_cmp7.py xo_* / mech_*) in NAT7's gates. Interleaved, this replaces
 R13's retile for bf16 16x32 / 8x32 inputs; R2 / R3 (16x32 above 256 rows, bf16 / fp32) reach them behind TINY12D=1
 until TINY / NAT5 wire matmul_io (fp32 16x32 pages are 2048 B: taken as they are, Float32 CB, tf32 in SrcB).
 
@@ -13463,9 +13468,9 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   outputs whose call has no BANDS plan (a weight read tile by tile): the 1D / 2D tiny-tile programs need 64 B-aligned CB
   slots for 544 / 272 B pages (BANDS's AMM_IN_DSTRIDE / AMM_OUT_DSTRIDE pattern); 8x32 activations with a block-float
   weight (tt-metal's 2D / 1D refuse those too). Sweep (1176 sharded calls): 70 such calls, refused as by the head.
-- **NAT7-2: the tiny-tile 1D / 2D against BANDS / GATHER below the band caps (open).** Offered only where BANDS / GATHER
-  has none until measured beside them (hook TINY2D=all); [A] terms kept: the 32-row pack bound per tile and the 32-row
-  FPU duty in the clock fixed point (both over-price the tiny programs).
+- **NAT7-2: the tiny-tile 1D / 2D programs' [A] terms (open).** The 32-row pack bound per tile and the 32-row FPU duty
+  in the clock fixed point are kept (both over-price the tiny programs); Galaxy fp32 16x32 2D at M >= 1024 measured
+  1.20-1.28 of tt (NAT10 292063) while QB2 matched its price within 3 %: the Galaxy mech cells decide.
 - **HANG1-1 (2026-12-17, §2.58): the 1D placement's routes ignore a sub-device view's origin row. CLOSED (§2.68, 2026-12-18:
   y + 2 + oy; device ABBA new <= old and <= tt on 4 QB2 dies and 2 Galaxy chips).** cost1d layout_impl's
   `phys` (the response-link paths: link_max, shared) and the near placement's hops (layout_impl and place_slices
