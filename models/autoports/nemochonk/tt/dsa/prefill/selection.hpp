@@ -272,11 +272,11 @@ inline bool compact(uint32_t scores, uint32_t positions, uint32_t hist, uint32_t
 #endif
 
 #ifdef TRIM_MERGE
-// The second local ID slot remains unused until its list lengths have
-// been read. The Q packets start after the second slot.
+// Use the private metadata page above its three consumed words, so
+// neither processor can overwrite the other's list lengths with IDs.
 inline uint32_t lengths(uint32_t shard) {
     static_assert(QUERIES == 8 && (SHARDS == 4 || SHARDS == 6));
-    return get_read_ptr(IDS) + 12288 + shard * 32;
+    return get_read_ptr(INFO) + 512 + shard * 32;
 }
 #endif
 #ifdef PRUNE_INDEX

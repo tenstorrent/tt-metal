@@ -3,9 +3,7 @@
 #ifdef SHARED_CUTOFF
 #include "cutoff.hpp"
 #endif
-#ifdef REFINE_INDEX
-#include "refine.hpp"
-#endif
+#include "merge.hpp"
 #ifdef OWN_QUERIES
 #include "owner.hpp"
 #endif
@@ -260,10 +258,7 @@ inline void index(
 // Publish every local candidate list to the other shards in this cluster.
 // A shard's earliest 2048 winners suffice, including when all scores tie.
 inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
-    constexpr uint32_t page = TOP * 4;
     const auto start = id - id % SHARDS;
-    const auto end = first + nr;
-    const auto storage = get_write_ptr(SORT);
     const auto sem = get_semaphore(5);
     auto peer = [&](uint32_t j, uint32_t addr) {
         const auto xy = get_arg_val<uint32_t>(9 + start + j);
@@ -287,54 +282,15 @@ inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
 #ifdef TRIM_MERGE
     invalidate_l1_cache();
 #endif
-    // The global fabric barrier after this merge protects every list from
-    // being reused by softmax until its last remote read has completed.
-    const auto scores = get_write_ptr(CUTOFF);
-    const auto ids = scores + page * SHARDS;
-    const auto hist = ids + page * SHARDS;
-    const auto scratch = hist + 8192;
-    static_assert((3 * SHARDS + 2) * page + 8192 <= 64 * 4096);
-    for (uint32_t i = 0; i < LOCAL_ROWS; ++i) {
-        const auto r = (id % SHARDS) * LOCAL_ROWS + i;
-        if (r >= nr || first + r < TOP) {
-            continue;
-        }
-        uint32_t count = 0;
-        for (uint32_t j = 0; j < SHARDS; ++j) {
-            const auto lo = boundary(end, j);
-            const auto hi = boundary(end, j + 1);
-            auto rows = length((hi > first + r + 1 ? first + r + 1 : hi) - lo);
-#ifdef TRIM_MERGE
-            const auto available = words(lengths(j))[r];
-            rows = rows < available ? rows : available;
-            if (!rows) {
-                continue;
-            }
+#ifdef SPLIT_MERGE
+    cb_reserve_back(MERGE_READY, 1);
+    cb_push_back(MERGE_READY, 1);
 #endif
-            const auto src = peer(j, storage + 2 * page * r);
-            noc_async_read(src, scores + 4 * count, rows * 4);
-            noc_async_read(src + page, ids + 4 * count, rows * 4);
-            count += rows;
-        }
-        noc_async_read_barrier();
-        invalidate_l1_cache();
-        clear(hist);
-        for (uint32_t k = 0; k < count; ++k) {
-            add(hist, words(scores)[k]);
-        }
-#ifdef REFINE_INDEX
-        if (first + r >= 262144) {
-            // Keep the lists intact while locating the provisional cutoff.
-            select<true>(scores, local + page * i, scratch, count, 0, hist, true);
-            refine::cutoff(r, scores, ids, count, local + page * i);
-            clear(hist);
-            for (uint32_t k = 0; k < count; ++k) {
-                add(hist, words(scores)[k]);
-            }
-        }
+    merge_rows(id, first, nr, local);
+#ifdef SPLIT_MERGE
+    cb_wait_front(MERGE_DONE, 1);
+    invalidate_l1_cache();
 #endif
-        select(scores, local + page * i, scratch, count, 0, hist, true, ids);
-    }
 }
 
 inline void share(uint32_t id, uint32_t ids) {

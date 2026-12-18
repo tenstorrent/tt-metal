@@ -106,7 +106,7 @@ inline void cutoff(uint32_t row, uint32_t scores, uint32_t ids, uint32_t n, uint
     const auto q = get_read_ptr(IQ_RM) + 256 * row;
     const auto w = get_read_ptr(WEIGHTS) + 32 * row;
     // The reader cannot start assembling Q until IDS is published.
-    const auto key = get_read_ptr(Q_RM);
+    const auto key = get_read_ptr(Q_RM) + (row % 2) * 256;
     for (uint32_t i = 0; i < n; ++i) {
         if (close(i, gap)) {
             const auto token = words(ids)[i];

@@ -42,6 +42,7 @@ def bind(
     share_cutoff=False,
     fine_cutoff=False,
     trim_merge=False,
+    split_merge=False,
     dense_groups=False,
     block_qk=False,
     split_kv=False,
@@ -114,6 +115,9 @@ def bind(
         aliases[18].append(35)
     if split_index:
         assert queries == 8 and compact and not paired and n // shards * cluster >= tokens
+    if split_merge:
+        assert trim_merge and split_index
+        aliases[0] = [37, 38]
     if split_direct:
         assert direct and not paired and not split_index
     if split_index or split_direct:
@@ -191,6 +195,8 @@ def bind(
     if prefetch_index:
         assert split_index
         cache_options.append(("PREFETCH_INDEX", "1"))
+    if split_merge:
+        cache_options.append(("SPLIT_MERGE", "1"))
     if trim_merge:
         assert share_cutoff
         cache_options.append(("TRIM_MERGE", "1"))

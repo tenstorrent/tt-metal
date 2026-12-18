@@ -16,6 +16,7 @@ constexpr bool split_direct(uint32_t count, uint32_t rows) {
     return false;
 #endif
 }
+constexpr uint32_t MERGE_READY = 37, MERGE_DONE = 38;
 constexpr uint32_t SECOND_LOGITS = 34, K_BLOCK = 35, SECOND_DATA = 36;
 constexpr uint32_t PITCH = QUERIES == 8 ? 8 : 4;
 constexpr uint32_t mix_offset(uint32_t row) { return (row / 16) * 256 + (row % 16) * 8; }

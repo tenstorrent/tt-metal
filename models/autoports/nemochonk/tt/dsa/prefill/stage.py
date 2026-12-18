@@ -45,6 +45,7 @@ class DSA:
     split_kv = False
     split_direct = False
     long_shards = None
+    split_merge = False
     refine = None
 
     def __init__(self, mesh, w):
@@ -99,7 +100,12 @@ class DSA:
                 assert self.hybrid and not self.paired and self.long_shards in (4, 6)
                 sharing = (8, self.long_shards)
                 options.update(
-                    split_index=True, share_cutoff=True, fine_cutoff=True, trim_merge=True, prefetch_index=True
+                    split_index=True,
+                    share_cutoff=True,
+                    fine_cutoff=True,
+                    trim_merge=True,
+                    prefetch_index=True,
+                    split_merge=self.split_merge,
                 )
         if sharing is not None:
             queries, shards = sharing

@@ -46,6 +46,7 @@ def run(
     share_cutoff,
     fine_cutoff,
     trim_merge,
+    split_merge,
     dense_groups,
     block_qk,
     split_kv,
@@ -130,6 +131,7 @@ def run(
         share_cutoff=share_cutoff,
         fine_cutoff=fine_cutoff,
         trim_merge=trim_merge,
+        split_merge=split_merge,
         dense_groups=dense_groups,
         block_qk=block_qk,
         split_kv=split_kv,
@@ -296,6 +298,7 @@ def main():
     parser.add_argument("--share-cutoff", action="store_true")
     parser.add_argument("--fine-cutoff", action="store_true")
     parser.add_argument("--trim-merge", action="store_true")
+    parser.add_argument("--split-merge", action="store_true")
     parser.add_argument("--dense-groups", action="store_true")
     parser.add_argument("--block-qk", action="store_true")
     parser.add_argument("--split-kv", action="store_true")
@@ -358,6 +361,7 @@ def main():
                 a.share_cutoff,
                 a.fine_cutoff,
                 a.trim_merge,
+                a.split_merge,
                 a.dense_groups,
                 a.block_qk,
                 a.split_kv,

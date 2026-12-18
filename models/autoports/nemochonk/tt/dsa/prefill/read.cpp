@@ -2,6 +2,9 @@
 #include "io.hpp"
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
 #include "selection.hpp"
+#ifdef SPLIT_MERGE
+#include "merge.hpp"
+#endif
 #ifdef SHARED_CUTOFF
 #include "cutoff.hpp"
 #endif
@@ -254,6 +257,13 @@ void kernel_main() {
 #ifdef SPLIT_INDEX
             ingest(lo + 32 * (index_tiles(hi - lo) - 1));
             noc_semaphore_set(words(get_semaphore(4)), 1);
+#ifdef SPLIT_MERGE
+            cb_wait_front(MERGE_READY, 1);
+            invalidate_l1_cache();
+            merge_rows<1>(id, start + i, nr, get_read_ptr(IDS));
+            cb_reserve_back(MERGE_DONE, 1);
+            cb_push_back(MERGE_DONE, 1);
+#endif
 #endif
         }
         if (sparse) {

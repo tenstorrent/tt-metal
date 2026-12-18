@@ -29,6 +29,7 @@ def main():
         "block_qk",
         "split_kv",
         "split_direct",
+        "split_merge",
         "refine",
     )
     for name in options:
@@ -51,6 +52,8 @@ def main():
     a = p.parse_args()
     if a.qnorm_workers:
         DSA.norm_cores = norm_strip(a.qnorm_workers)
+    if a.split_merge and not a.long_shards:
+        p.error("--split-merge requires --long-shards")
     if a.long_shards:
         if not a.hybrid or a.paired:
             p.error("--long-shards requires --hybrid and excludes --paired")
