@@ -25,17 +25,19 @@ def tables_for(mesh, B, ctx, cfg, share=False):
     timing only); returns (num_blocks, {group: tensor})."""
     ns = (ctx + kvc.SLIDING_BLOCK - 1) // kvc.SLIDING_BLOCK
     ng = (ctx + kvc.GLOBAL_BLOCK - 1) // kvc.GLOBAL_BLOCK
+    # timing (share): sliding groups get real blocks only for the window's last slots, the rest the null block 0
+    # (as vLLM frees blocks that left the window); a 262144 context then needs ~1.1K blocks instead of ~21K
+    live = cfg.window // kvc.SLIDING_BLOCK + 4 if share else ns
     nxt = 1
     host = {}
     for g in range(6):
         n = ng if g == 5 else ns
+        k = n if g == 5 else min(n, live)
         t = torch.zeros(B, n, dtype=torch.int32)
         for b in range(B):
-            t[b] = torch.arange(nxt, nxt + n)
+            t[b, n - k :] = torch.arange(nxt, nxt + k)
             if not share or b == B - 1:
-                nxt += n
-            else:
-                t[b] = torch.arange(nxt, nxt + n)
+                nxt += k
         host[g] = t
     dev = {
         g: ttnn.from_torch(
@@ -63,7 +65,9 @@ def main():
     try:
         t0 = time.time()
         wdt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[os.environ.get("DM_WDTYPE", "bfp8")]
-        M = dm.DecodeModel(mesh, max_pos=32768 + 1024, wdtype=wdt)
+        tspec = os.environ.get("DM_TIME", "1:4096,1:32768,16:4096")
+        maxctx = max([32768] + [int(v.split(":")[1]) for v in tspec.split(",") if v])
+        M = dm.DecodeModel(mesh, max_pos=maxctx + 1024, wdtype=wdt)
         print(f"load {time.time()-t0:.0f}s (layers {M.load_s[0]:.0f}s, rest {M.load_s[1]:.0f}s)", flush=True)
         cfg = M.cfg
         if text:
