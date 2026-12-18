@@ -449,7 +449,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs([core(c) for c in sem_cores[k]]), initial_value=0)
             for k, i in sems.items()
         ]
-        # -Os on every RISC: the attention cores' code (5 RISCs) exceeds the 70 KB kernel config buffer at O2/O3
+        # attention cores' code (5 RISCs) exceeds the 70 KB kernel config buffer at the defaults (DM O2, compute O3):
+        # DM kernels at Os, compute at O2 (LLK does not build at Os: immediates must be compile-time constants)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=k.kernel_source,
@@ -457,10 +458,10 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
                 core_ranges=k.core_ranges,
                 compile_time_args=k.compile_time_args,
                 named_compile_time_args=k.named_compile_time_args,
-                defines=list(k.defines) + [("QSA_OPT_OS", "1")],  # opt_level is not in the JIT hash
+                defines=list(k.defines) + [("QSA_OPT", "2")],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,
-                opt_level=OptLevel.Os,
+                opt_level=OptLevel.O2 if isinstance(k.config, ttnn.ComputeConfigDescriptor) else OptLevel.Os,
                 config=k.config,
             )
             for k in kr.kernels
