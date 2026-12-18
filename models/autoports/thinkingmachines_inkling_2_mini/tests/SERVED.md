@@ -53,3 +53,13 @@ For a separate regression at context 4,096 with 16 slots run the following froze
 ```
 
 This allocates the two layouts on the same backbone, warms both before capture, and compares all unpadded logits exactly at 128-token and 1,024-token boundaries. The continuation forks at a complete prefix into independent suffix pages. The test includes page reuse by another group, comparison against a cold copy, device token feedback through a table-only refresh, inactive slots, reversed batch order and B16 to B1 transitions. It reserves 512 MiB for the two sets of traces.
+
+## HTTP teacher forcing
+
+The dedicated replay server gets its production CLI flags from the same dry run, then registers a test-only logits processor. The pinned plugin selects host sampling when a custom processor is installed. Keep these proportions separate from ordinary serving. Set the following paths to the frozen SWE reply log, the local TTI checkout directory and a new local output directory. Use the same command on a candidate with an additional --accepted pointing to the completed reference. The process starts the server, verifies its name, runs all 22 API cases, replays only the recorded prompts in order and stops the worker. Logit files cost 800,232 bytes per model-written position per run. Capture requires enough free disk for both snapshots.
+
+```bash
+python tools/job.py --idle 360 --timeout 14400 -- python -m models.autoports.thinkingmachines_inkling_2_mini.tests.http_replay --tti "$tti" --replies "$replies" --output "$output"
+```
+
+Each turn supplies an ordinal in vllm_xargs. Only the corresponding local manifest entry is eligible for teacher forcing. Before masking for greedy sampling, the worker writes every logit in FP32. A different prompt, budget, response ID list, HTTP token sequence, context limit or incomplete file fails the check. The reported positions include generated tool calls, excluding the subsequent tool outputs.

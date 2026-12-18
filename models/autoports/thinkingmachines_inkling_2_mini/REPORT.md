@@ -1,4 +1,4 @@
-Current item: combine the two controller gates and output norm in one pass | started 2026-12-18 19:12:13 UTC | next: finish SWE review and validate fused layer timing | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: implement server-side teacher forcing for recorded SWE turns | started 2026-12-18 19:13:45 UTC | next: verify CPU counters, audit both SWE results, and time the fused variants | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1200,3 +1200,7 @@ d6a47dcf13f compiled offline with zero whole-vector saves in both cache configur
 ### Paired gate application
 
 Estimate 0.035 h and 0.01 device h. On the SFPU controller schedule, both gates are ready when PACK reads their tiles. Applying the carry and incoming message together and accumulating the norm eliminates the intermediate L1 write and two reads of six 64-byte vectors per row. At 16 rows, three groups for the front and one for the MLP, with 24 participants each and 24 controlled visits this would save 42.47 MB per 16-token decode across the chip and 5.44 GB at 2048 rows. The bound per critical worker per half-chunk is 18 KiB, with the up-and-gate stage taking 57.62 µs on the older RVV gate implementation. Compare output equality and timing against SFPU alone.
+
+### Replay through the live server
+
+Estimate 0.16 agent h implementation, ~0.25 h per 25,000 generated positions at 40–80 steps/s including prefill, plus API checks. The previous trajectory replay drove the same model adapter offline. Add an independent test using vLLM's custom logits processor on the loopback server. The hook copies the entire vocabulary before selecting the recorded next ID and uses one replay request at a time. Compare the returned IDs with the recording and later builds against the accepted logits at every generated position. The plugin selects host sampling for a custom processor, so these requests measure accuracy only. Do not include this configuration in serving or eval speed. The ordinary async device path retains the concurrent controls above.
