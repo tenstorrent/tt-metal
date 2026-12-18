@@ -102,6 +102,7 @@ VARIANTS = {
     "qkv16": dict(qkv_fp32=False),
     "qkv32": dict(qkv_fp32=True),
     "qsplit0": dict(env={"GEMMA4_PREFILL_SL_QSPLIT": "0"}),
+    "qsplit256": dict(env={"GEMMA4_PREFILL_SL_QSPLIT": "256"}),
     "res16": dict(residual_fp32=False),
     "sdpaacc": dict(sdpa_fp32_acc=True),
     "sdpanoacc": dict(sdpa_fp32_acc=False),
