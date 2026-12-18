@@ -45,6 +45,13 @@ P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 12), (6, FP, 1), (8, FP, 3), (9, FP, 
 P3_FP32 = (28, 29)
 # GDP_FUSE_NORM: + z (bf16), o_norm tiles, p / sum p^2; the output p in bf16
 P3N_CBS = [x for x in P3_CBS if x[0] != 16] + [(3, BF, 4), (5, FP, 4), (16, BF, 4), (19, FP, 3)]
+# NEMO_GDP_P3_DB=1 (opt-in until its device check): P3's per-item inputs S hi (11), S lo (12), W (17), U (18) double
+# buffered (+136 KB with fp32 lo), so the reader fetches item i+1's 136 KB while item i computes (P3 is DRAM-bound:
+# without the S reads 1.04 -> 0.68 ms at 8192; the item median 38 us vs mean 49 us shows the reads not overlapped).
+P3_DB = os.environ.get("NEMO_GDP_P3_DB", "0") == "1"
+if P3_DB:
+    P3_CBS = [(i, dt, 2 * n if i in (11, 12, 17, 18) else n) for i, dt, n in P3_CBS]
+    P3N_CBS = [(i, dt, 2 * n if i in (11, 12, 17, 18) else n) for i, dt, n in P3N_CBS]
 
 
 def const_tiles() -> torch.Tensor:
