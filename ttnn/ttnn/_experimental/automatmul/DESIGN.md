@@ -13951,6 +13951,25 @@ cases, nat15_cmp.py forced-config ABBA and stamp mode, nat15_zsum.py zone summar
   (silu_tile_pack, VectorMode::RC) also on Dst faces 2-3, which hold no output. amm_act.h now runs the same
   calculate_silu with VectorMode::R there (AMM_ACT_HALF, host hw::act_half_t16), priced at act_ab's measured 16-row
   stamp (862.87 vs 1714.06 cycles per tile; NAT13 confirms the table, its UNARY path is separate).
+- **NAT8-4 pricing from zone stamps (exabox 293403 QB2, nat15_zsum.py; the device profiler's C_* zones of
+  mm2d_compute, I0_* / O1_* of the data movers).** (1) A 32x16 tile pair costs a 32x32 pair's cycles: math-thread C_MM
+  per subblock over its pairs 35.2 (2D 1 x 4), 39.3 (1D 4 x 1), 41.5 (1D 1 x 3) cycles at HiFi2 against FIT2c's 34.3-34.9
+  for 32x32 pairs; LoFi 18.2 (the 2D bf4 block period less its in1 wait). The in1 32x16 MOP's 8 MVMULs per phase do
+  not halve the time; mm_pair_cycles prices mv = 16 x phases whatever tw. 1D at M 512 was compute-bound (C_WAIT0 37
+  cycles after block 0; the in0 multicast 5.9 k of the 13.8 k-cycle block), not in0-bound. (2) The FPU duty of a 32x16
+  kernel (8 MVMULs per phase in those cycles, d about 0.46) is below DUTY_K's measured range (d >= 0.80 for bf8 HiFi2):
+  the 2D busy (kernel_busy, busy_lo and its knots) reads DUTY_K_IL's measured low-duty points for tw 16 (the device ran
+  M 512's 2D at 1.251 GHz; DUTY_K's extrapolation solved 1.115). (3) A 32x16 weight's 2D in1 sender reads one request
+  per 288-576 B tile: its chain runs at the il reader's per-request issue IL_ISS (40.5 cycles, measured) instead of the
+  strip request's C_REQ1_ALONE (52.8) plus an activation page's channel residual (bf4 M 256: the block period 9186
+  cycles = 192 x 40.5 + IL_ISS0 + the column multicast). Prices against 293403 (us priced / measured): M 512 2D 191.7 /
+  188.6 (picked; 1D 199.3), bf4 + silu 2D 39.4 / 39.6 (picked; 1D 45.2), M 1024 LoFi 155.2 / 154.6, M 128 2D 25.4 /
+  24.5, M 4096 634 / 625, decode 2D 106.9 / 102.6. 32x32 prices unchanged (0 / 332, 0 / 498).
+- **Decode (M 32) block size, open (§4 NAT15-1).** Each doubling of ibw costs about 3.5 us on device (1D ibw 4 / 8 /
+  16: 64.85 / 68.29 / 72.29 us QB2) and is priced flat (58.3 / 58.3 / 61.5): block 0's wait grows with the block (2.1 k
+  vs 5.3 k cycles, the first block's aggregate bank traffic) and the steady period per K tile 6 % (bank bursts of ibw
+  tiles per column: with Nt % 8 == 0 a core's column lives in one bank). The il starvation model (BLK-1b) tried for
+  32x16 did not reproduce it. Galaxy picks ibw 8 (68.7 vs tt 68.1, 1.009).
 - **Head bug found on the way (GATHER, 16x32 block-float outputs).** l1s_astream.cpp stepped its out CB by
   get_tile_size (the raw 544 / 288 B) while the CB's pages are 64 B-rounded (bands_program otb; the packer steps by
   the page: llk_pack_common_api get_output_tile_address), so every tile after the first was read from the wrong place
@@ -16307,7 +16326,10 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   misalignment on 544 / 288 B pages; fixed (AMM_OW_A64), served.
 - **NAT8-3: transpose_a and float32-in / bfloat4_b-out with 32x16 weight tiles: CLOSED by NAT15 (§2.75).**
   transpose_a: the pack MOP (AMM_TR_TDIM); float32-in / bf4-out was NAT8-2's fence.
-- **NAT8-4: 32x16 prices against the device (QB2 exabox 292611, tree 3d16f62fd0d; ABBA, forced 1D / 2D, us priced /
+- **NAT15-1: decode block size with 32x16 weights (§2.75).** ibw's +3.5 us per doubling is not priced; Galaxy decode
+  M 32 K = N 4096 picks ibw 8 at 1.009 x tt (release blocker).
+- **NAT8-4: 32x16 prices against the device (mostly closed by NAT15, §2.75: the pair cost, the low-duty clock, the il
+  request chain; decode open as NAT15-1) (QB2 exabox 292611, tree 3d16f62fd0d; ABBA, forced 1D / 2D, us priced /
   measured).** decode M 32 K = N = 4096 bf8: 1D 58.3 / 65.0, 2D 133.4 / 102.6; M 128 N 1040 bf16: 1D 20.8 / 21.7,
   2D 27.9 / 24.5; M 512 K = N = 4096 bf8: 1D (4 x 1) 159.5 / 200.0, 2D 186.3 / 188.8; M 1024 K 8192 N 1536 bf8 LoFi:
   2D 169.1 / 154.6; M 4096 K 4096 N 2048: 2D 454.8 / 627.5; M 256 bf4 LoFi + silu (math_approx_mode=False): 1D 54.0 /
