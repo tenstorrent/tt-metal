@@ -367,6 +367,8 @@ class TestLoadCabling(unittest.TestCase):
         self.assertIsNone(cabled)
         self.assertIn("unreadable", note)
         self.assertIsNone(load_cabling(Path("/nonexistent/x.textproto"), "box1")[0])
+        two_blocks = FSD + "eth_connections { connection { endpoint_a { host_id: 1 } endpoint_b { host_id: 1 } } }\n"
+        self.assertIn("unreadable", load_cabling(self.fsd(two_blocks), "box1")[1])  # not a crash: no pair would run
 
     def test_run_links_passes_the_descriptor_to_the_pair_test_where_a_listed_cable_fails(self):
         d = galaxy(cables=[(9, 1, 3)])

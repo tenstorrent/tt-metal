@@ -77,17 +77,17 @@ def load_cabling(path: Path | None, hostname: str | None = None) -> tuple[frozen
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         fsd = mod.parse_textproto(Path(path).read_text())
+        as_list = lambda v: v if isinstance(v, list) else [v] if v else []  # noqa: E731
+        mine = {i for i, h in enumerate(as_list(fsd.get("hosts"))) if str(h.get("hostname", "")).split(".")[0] == name}
+        cabled = set()
+        for c in as_list(fsd.get("eth_connections", {}).get("connection")):
+            ends = [c.get("endpoint_a", {}), c.get("endpoint_b", {})]
+            if all(int(e.get("host_id", 0)) in mine for e in ends):
+                cabled.add(frozenset((int(e.get("tray_id", 0)), int(e.get("asic_location", 0)), int(e.get("chan_id", 0))) for e in ends))
     except Exception as e:  # a descriptor that cannot be read is as good as none: the stage must not die on it
         return None, f"cabling descriptor {Path(path).name} unreadable ({type(e).__name__}): treated as none given"
-    as_list = lambda v: v if isinstance(v, list) else [v] if v else []  # noqa: E731
-    mine = {i for i, h in enumerate(as_list(fsd.get("hosts"))) if str(h.get("hostname", "")).split(".")[0] == name}
     if not mine:
         return None, f"cabling descriptor {Path(path).name} has no host {name}: treated as none given"
-    cabled = set()
-    for c in as_list(fsd.get("eth_connections", {}).get("connection")):
-        ends = [c.get("endpoint_a", {}), c.get("endpoint_b", {})]
-        if all(int(e.get("host_id", 0)) in mine for e in ends):
-            cabled.add(frozenset((int(e.get("tray_id", 0)), int(e.get("asic_location", 0)), int(e.get("chan_id", 0))) for e in ends))
     return frozenset(cabled), f"cabling descriptor {Path(path).name}"
 
 
@@ -403,9 +403,7 @@ def pair_test(
             how = f"reseat, then replace, the QSFP-DD cable {ports}"
         return f"{kind} {f['pair']} (channels {','.join(map(str, f['channels']))}): {f['why']}; fix: {how}"
 
-    cabled_note = NO_DESCRIPTOR if cabled is None else f"not cabled in {source}"
-    if cabled is None and source != NO_DESCRIPTOR:
-        cabled_note = source
+    cabled_note = source if cabled is None else f"not cabled in {source}"
     pair_list = [{"ends": link_ends(disc, a, b, ch), "channels": ch} for r in rounds for a, b, ch in r]
     setup = sorted({f["setup"] for f in failed if "setup" in f})
     failed = [f for f in failed if "setup" not in f]
