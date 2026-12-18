@@ -93,7 +93,7 @@ KV_TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088}  # K/V cache tile (d
 BMAXU = 16  # users per batch (plan tables)
 # most pieces (partial softmaxes) per user and kv group: the split of a user's keys into pieces depends only on its
 # position (batch invariance); a reducer combines a user's pieces in the user's own 32-slot stack blocks
-NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "64"))}
+NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "90"))}
 PSMIN = {False: 1, True: int(os.environ.get("ATTN_PSMIN_FULL", "4"))}  # fewest chunks per piece
 # persistent L1 arena of the chunk cores (byte offsets; the arena is bufs.big's range on the non-column cores).
 # Common to all roles: stamps, the q rows multicast by the hub. Then per role: H cores their head buffers, reducers
