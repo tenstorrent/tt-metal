@@ -20,9 +20,11 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <cmath>
+#include <cstdlib>
 #include "ttnn/operations/nanbeige_opt_in.hpp"
 
 using namespace tt::constants;
@@ -218,9 +220,13 @@ struct WindowedSetup {
     uint32_t q_token_offset = 0;
 };
 
-// Chains need the K chunk counts of every zigzag pair to add up the same.
-bool causal_pairs_uniform(uint32_t q_num_chunks, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t, uint32_t Skt) {
-    auto needed = [&](uint32_t q) { return (std::min((q + 1) * Sq_chunk_t, Skt) + Sk_chunk_t - 1) / Sk_chunk_t; };
+// Chains need the K chunk counts of every zigzag pair to add up the same. q_chunk_offset: a chunked call's first Q
+// chunk in the K sequence (0 otherwise).
+bool causal_pairs_uniform(
+    uint32_t q_num_chunks, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t, uint32_t Skt, uint32_t q_chunk_offset) {
+    auto needed = [&](uint32_t q) {
+        return (std::min((q_chunk_offset + q + 1) * Sq_chunk_t, Skt) + Sk_chunk_t - 1) / Sk_chunk_t;
+    };
     const uint32_t first = needed(0) + needed(q_num_chunks - 1);
     for (uint32_t j = 1; j < q_num_chunks / 2; ++j) {
         if (needed(j) + needed(q_num_chunks - 1 - j) != first) {
@@ -235,6 +241,31 @@ bool causal_chains_pay(uint32_t num_cores, uint32_t DHt, bool bf16_kv, bool fp32
     return num_cores >= 64 || (bf16_kv && !fp32_dest_acc_en && DHt >= 4 && num_cores >= 32);
 }
 
+// Opt-in switches for causal K/V prefix chains on chunked calls whose chunk start is known on the host
+// (chunk_start_idx; not the chunk_start_idx tensor). Read when the program is built and not part of the program hash,
+// so set them before the first call of a shape. Unset: chunked calls are built exactly as before (no chains).
+const char* sdpa_env(const char* name) { return std::getenv(name); }
+// TTNN_SDPA_CHUNKED_KV_CHAINS=1: build the chains.
+bool chunked_kv_chains_enabled() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// TTNN_SDPA_CHUNKED_KV_CHAINS_POOL=1 / 0: always / never pool the Q heads of a KV head into one chain set (unset: the
+// unchunked rule, from kMinQTilesToPool Q tiles per chunk).
+std::optional<bool> chunked_kv_chains_pool() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_POOL");
+    if (v == nullptr || *v == 0) {
+        return std::nullopt;
+    }
+    return std::string_view(v) == "1";
+}
+// TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ=0: forward only the heavy zigzag Q chunks as unchunked calls do (default: every Q
+// chunk, since behind a long prefix the light chunks read about as much K/V as the heavy ones).
+bool chunked_kv_chains_all_q() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ");
+    return v == nullptr || std::string_view(v) != "0";
+}
+
 uint32_t kv_chain_mode_for(
     bool is_causal,
     bool blackhole,
@@ -246,7 +277,8 @@ uint32_t kv_chain_mode_for(
     uint32_t q_num_chunks,
     uint32_t Sq_chunk_t,
     uint32_t Sk_chunk_t,
-    uint32_t Skt) {
+    uint32_t Skt,
+    uint32_t q_chunk_offset) {
     if (!plain_kv_stream) {
         return 0;
     }
@@ -266,7 +298,7 @@ uint32_t kv_chain_mode_for(
     if (fp32_legacy_block_float_kv) {
         return 0;
     }
-    if (!(causal_pairs && causal_pairs_uniform(q_num_chunks, Sq_chunk_t, Sk_chunk_t, Skt))) {
+    if (!(causal_pairs && causal_pairs_uniform(q_num_chunks, Sq_chunk_t, Sk_chunk_t, Skt, q_chunk_offset))) {
         return 0;
     }
     // Measured on Blackhole: reader forwarding wins at 1-2 q tiles, writer at 4; from 8 a chain adds 1 to 5 percent.
@@ -1428,6 +1460,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const bool lw_partial_active = (k_partial_col > 0);
     const uint32_t kv_retain =
         kv_retain_group(use_streaming_compute && !is_chunked && !use_mla, k_num_chunks, NQH, NKH, NVH);
+    // Causal chunked calls with a host-known chunk start take the causal prefix chains when opted in (see
+    // chunked_kv_chains_enabled); the reader then counts each Q chunk's K chunks from the chunk start.
+    const bool chunked_kv_chains = is_chunked_legacy && use_causal_kernel && chunked_kv_chains_enabled();
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
@@ -1435,14 +1470,15 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
-        !is_chunked && !has_sliding_window && !is_windowed,
+        (!is_chunked || chunked_kv_chains) && !has_sliding_window && !is_windowed,
         kv_retain != 0,
         global_q_pair_distribute && !use_provided_mask,
         fp32_dest_acc_en && !use_streaming_compute && block_float_kv,
         q_num_chunks,
         Sq_chunk_t,
         Sk_chunk_t,
-        Skt);
+        Skt,
+        chunked_kv_chains ? chunked_q_chunk_offset : 0u);
     const bool kv_chains_possible = kv_chain_mode != 0;
     const bool remainder_on_last_cores = remainder_goes_to_last_cores(
         use_causal_kernel,
@@ -1738,6 +1774,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const bool batched_chunk_start = flexible_chunked && tensor_args.chunk_start_idx_tensor->logical_shape()[0] > 1;
     if (batched_chunk_start) {
         defines_map["BATCHED_CHUNK_START"] = "1";
+    }
+    if (chunked_kv_chains && kv_chain_mode >= 2 && chunked_kv_chains_all_q()) {
+        defines_map["SDPA_CHAIN_ALL_Q_CHUNKS"] = "1";
     }
     defines_map["STATS_GRANULARITY"] = std::to_string(stats_granularity);
     defines_map["SUB_EXP_GRANULARITY"] = std::to_string(sub_exp_granularity);
@@ -2048,7 +2087,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             k_num_chunks,
             kv_retain != 0,
             use_causal_kernel,
-            Sq_chunk_t >= kMinQTilesToPool,
+            chunked_kv_chains ? chunked_kv_chains_pool().value_or(Sq_chunk_t >= kMinQTilesToPool)
+                              : Sq_chunk_t >= kMinQTilesToPool,
             global_q_range_for_core);
         {
             std::string lengths;
