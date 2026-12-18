@@ -463,12 +463,35 @@ class FusedDecodeBackend(DecodeBackend):
         self.ttnn.synchronize_device(self.ad.mesh)
 
     def remap(self, perm):
-        for d in self.dec.values():
-            d.remap_slots(perm)
+        # remap_slots permutes Qwen4State.idx_rawbuf, shared by every bucket's decoder: once, not once per decoder
+        next(iter(self.dec.values())).remap_slots(perm)
 
     def after_prefill(self, slot, end):
-        for d in self.dec.values():
-            d.load_prefill_slot(slot, end)
+        """Qwen4Decoder.load_prefill_slot, with the idx_raw page read through the prefill page-copy program (runtime
+        page offset) instead of ttnn.slice at the block index: that compiles one program per block id, i.e. after
+        the decode capture (the trace allocation tracker refused the replay, logs/serve_qwen4_fused4.log).
+        idx_rawbuf is a Qwen4State tensor shared by the decoder buckets: filled once."""
+        ttnn, ad = self.ttnn, self.ad
+        st = ad.state
+        g0 = (end // 4) * 4
+        for li, t in getattr(st, "idx_rawbuf", {}).items():
+            x = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).reshape(32, 4, -1)
+            x[slot] = 0
+            D = x.shape[-1]
+            ppb = BLOCK * D // 1024  # TILE pages per block of idx_raw [nb, 1, BLOCK, D]
+            for p in range(g0, end):
+                blk = int(st.page_table[slot, p // BLOCK])
+                page = ad.P.pc.copy(st.idx_raw[li], blk * ppb, [1, 1, BLOCK, D])
+                row = ttnn.to_torch(ttnn.get_device_tensors(page)[0]).reshape(BLOCK, -1)[p % BLOCK]
+                del page
+                x[slot, p % 4] = row.to(x.dtype)
+            host = ttnn.from_torch(
+                x.reshape(32, -1).contiguous(),
+                dtype=t.dtype,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(ad.mesh),
+            )
+            ttnn.copy_host_to_device_tensor(host, t)
 
     def _params(self, sp, start_pos, B):
         from tt.fused.lmhead import make_params
@@ -1004,7 +1027,7 @@ class Qwen4ForCausalLM:
         log.info(
             "stats: %s prefill unaligned %s snapshots %s decode steps %d host-sampled %d%s",
             self.stats,
-            self.P.stats.get("unaligned") if self.P is not None else None,
+            self.P.stats["unaligned"] if self.P is not None else None,
             _STORE.stats,
             self.decode_steps,
             self.host_decode_steps,
