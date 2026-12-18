@@ -84,6 +84,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:44 | Reuse masks for both W13 projections in the team | 0.1 | 0.03 | Compiled paired FINE_A and unpaired two-term variants. The five native streams for the original TMXACD match. |
 | 22:46 | Overlap input masking and consumption | 0.10 | 0.05 | AHEAD compiles for both programs with FINE_A. Masked narrow instructions unchanged with the option off. |
 | 22:48 | First joint masked projections | 0.05 | 0.006 | a92f48f87c failed during JIT. Enabled TRISC2 RVV in the isolated decoder descriptor. |
+| 22:51 | Bound FP32 accumulation order on CPU | 0.08 | 0.02 | Sequential tile-order cumsum raised relative W13 error from 1.95–2.14 to 1.95–2.15 ppm, excluding TT rounding. |
+| 22:52 | Isolate projection gain and orthogonal error | 0.12 | 0.04 | Native DM and three TRISC builds passed. FP64 row-zero reconstruction within 0.37 ppm of W13 after fitting the outer factor and 0.29 ppm of the saved MoE after TP. |
 
 ### Device results on 8f3296e606b
 
@@ -520,3 +522,11 @@ At 2048 tokens, 98 W13 blocks and 410 W2 blocks per worker require 17802 masks. 
 The narrow descriptor in tt.moe.probe.program lacked the RVV setting of the integrated decoder and wide programs. This affected the decoder comparison in both precision probes. No expert kernels ran in a92f48f87c.
 
 AHEAD on the narrow probe, or the suffix 9 in resident prefill diagnostics, transfers one input address per contiguous eight-tile W13 or nine-tile W2 group. PACK can then prepare the next masked tile before UNPACK retires the current one. Credits in CB60 still protect both slots in prefill and all three in decode. The minimum matrix and L1 times stay the same. Perfect overlap can hide 7 of 8 W13 products and 8 of 9 W2 products during masking.
+
+### Isolated partial sums
+
+The module tt.moe.dot_probe projects true checkpoint inputs through a full 2304-wide W13 and W2 in separate programs. Each rank receives one W13 expert and its own 288 channels of the eight selected W2 experts. The W2 matrix uses row zero's selected set in ascending order. Only the first W2 position recreates the corresponding complete routed sum. Other rows measure real activation samples on this fixed matrix.
+
+The device returns the high and low FP32 accumulators separately. Compare each with FP64 products on exactly the same BF16 inputs. For y with reference r the signed gain error is dot(y−r,r)/dot(r,r). Subtracting this times r leaves the orthogonal residual. Report both and the overall relative L2 error in parts per million. The FP32 input measurement includes the additional two-term representation error.
+
+For one through four groups, independent FP32 sums stay in DEST for the full projection and use up to three SFPU adds per tile at completion. Additional groups reload the previous sum from CB49 every three partials. The 27.31 µs matrix floor per worker is unchanged at 72 × 8 tiles of HiFi4 at 1350 MHz. The extra SFPU floor for four groups is at least 3 × 32 instructions or 71 ns per projection.
