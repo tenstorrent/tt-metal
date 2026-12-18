@@ -41,6 +41,21 @@ TABLE = {
         "ENGINEER rule 7: the dense clamped-ReLU^2 MLP's matmuls (tt/mlp.py)",
     ),
     "MLP_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the dense MLP's matmuls"),
+    "INDEXER_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the DSA indexer's projections, norms and per-head score matmuls (tt/indexer.py)",
+    ),
+    "INDEXER_FP32_ACC": Setting(
+        True, (True, False), "ENGINEER rule 7: fp32 accumulation in the DSA indexer (scores summed over heads in fp32)"
+    ),
+    "INDEXER_WEIGHT_DTYPE": Setting(
+        "bfloat16",
+        ("bfloat16", "bfloat8_b"),
+        "C.dsa_moe.indexer 2026-12-18: the indexer's wq_b / wk / weights_proj (13 MB per DSA layer in bf16). Top-2048 "
+        "selection is precision-bound: with bfp8 weights the layer-0-input probe's worst row overlap is 0.913 on device "
+        "(CPU model 0.921, limit 0.925); bf16 weights 0.958 in the CPU model",
+    ),
 }
 
 MAX_PRECISION = {
@@ -50,6 +65,9 @@ MAX_PRECISION = {
     "GDP_FP32_ACC": True,
     "MLP_FIDELITY": "HiFi4",
     "MLP_FP32_ACC": True,
+    "INDEXER_FIDELITY": "HiFi4",
+    "INDEXER_FP32_ACC": True,
+    "INDEXER_WEIGHT_DTYPE": "bfloat16",
 }
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)

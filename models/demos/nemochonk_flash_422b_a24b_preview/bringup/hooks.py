@@ -110,6 +110,29 @@ class _StatefulBoundary:
         return host
 
 
+class _IndexerBoundary:
+    """fn(dctx, x) for the DSA indexer: the reference [T, H] attn_norm full row -> device; the index_key cache as of
+    dctx's prefix (zeros at start 0); the module; its per-chip top-k rows -> [T, topk] int32 in chunk order (-1 pads).
+    The cache after the chunk stays on the module (module.cache)."""
+
+    def __init__(self, mesh, module):
+        self.mesh, self.module = mesh, module
+
+    def __call__(self, dctx, x):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import indexer, layout
+
+        xd = layout.full_row_to_device(self.mesh, x, dctx.start)
+        if dctx.start == 0:
+            self.module.reset()
+        else:
+            self.module.load_state(dctx.extra["state_prefix"], dctx.start)
+        out = self.module(xd, dctx.start)
+        ttnn_free(xd)
+        host = indexer.topk_to_host(self.mesh, out, dctx.start)
+        ttnn_free(out)
+        return host
+
+
 def ttnn_free(t) -> None:
     import ttnn
 
@@ -145,6 +168,29 @@ def device_component(mesh, spec, layer, step):
         p = _sublayer_prefix(ck.config, layer, "ffn") + "ffn.ffn."
         mod = TtDenseMlp(mesh, ck[p + "w1.weight"], ck[p + "w2.weight"], ck.config["activation_tanh_clamp_scale"])
         return _RowBoundary(mesh, mod)
+    if step == "indexer":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.indexer import TtDsaIndexer
+
+        ck = _checkpoint(spec)
+        assert ck.config["layer_types"][layer] != "linear_attention", f"layer {layer}: no DSA indexer"
+        p = _sublayer_prefix(ck.config, layer, "attn") + "attention.indexer."
+        names = (
+            "q_input_norm.weight",
+            "q_input_norm.bias",
+            "wq_b.weight",
+            "wk.weight",
+            "k_norm.weight",
+            "k_norm.bias",
+            "weights_proj.weight",
+        )
+        mod = TtDsaIndexer(
+            mesh,
+            ck.config,
+            {n: ck[p + n] for n in names},
+            int(spec.get("target.chunk")),
+            int(spec.get("target.seq")),
+        )
+        return _IndexerBoundary(mesh, mod)
     if step == "attention":
         ck = _checkpoint(spec)
         if ck.config["layer_types"][layer] == "linear_attention":

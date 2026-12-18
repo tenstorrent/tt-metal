@@ -82,3 +82,34 @@
 - The reference itself was not wrong, so the code is unchanged. R.1 / R.2 / R.3 pass. The G.s5120 / G.s10240 /
   G.s56320 goldens have to be regenerated under the new key before render-tests runs again.
 - Re-run: `bfw tasks run R.1 R.2 R.3`.
+
+## C.dsa_moe.indexer (2026-12-18)
+
+- `tt/indexer.py:TtDsaIndexer`: the NoPE DSA indexer (8 heads x 128, top-2048). Keys: k = layer_norm(x wk^T) (fp32
+  linear + norm, then bf16) for the SP row's 640 rows, identical on the 4 TP chips. They are written by
+  `update_padded_kv_cache` (cluster_axis 0, kv_actual_global = start) into the served index_key cache: bf16 TILE,
+  ND-sharded [1, 1, 32, 128] ROUND_ROBIN_1D, `[slots, 1, 7040, 128]` per chip, TP-replicated. Local row l of SP row r
+  holds position (l / 640) 5120 + 640 r + l % 640.
+- Prefix: the slot's first C x 640 rows (C = ceil(end / 5120)) are sliced to DRAM interleaved, all_gathered over
+  axis 0 and permuted [8, C, 640, 128] -> [C, 8, 640, 128], so key column = absolute position.
+- Queries: mesh_partition (axis 1) gives the chip 160 rows. Then layer_norm, wq_b (bf16 out), and w = x weights_proj^T
+  with the 128^-0.5 8^-0.5 scale folded in (fp32). Scores are 8 per-head matmuls (HiFi4, fp32 acc) + relu + fp32
+  multiply-add. Not `indexer_score_dsa`, which sums heads in bf16.
+- Causal mask: key position > query position -> -inf (`ttnn.gt` of a load-time key position row against per-chip
+  query offsets for the 8 rotations m = (start / 640) % 8, + start; `ttnn.where`). Then bf16, ROW_MAJOR and
+  `topk_large_indices(k=2048)`. -inf columns come out as the 0xFFFFFFFF tail, so rows p < 2048 keep exactly their
+  p + 1 causal keys. Out: [1, 1, 160, 2048] uint32 per chip, in descending score order (not ascending like the
+  reference).
+- `bringup/hooks.py:_IndexerBoundary`: `load_state(state_prefix, start)` uploads index_key [0, start) block-cyclic
+  (reset at start 0). `tt/indexer.py:topk_to_host` concatenates the shards on the host, with no device gather of
+  int32 ROW_MAJOR (known issue). `index_key_to_torch(n)` reads the cache back in natural order.
+- `INDEXER_WEIGHT_DTYPE` = bfloat16 (wq_b / wk / weights_proj). With bfp8 the layer0 probe failed: worst row 0.913 <
+  0.925; a CPU emulation gave 0.921. bfp8 on any one of the three alone gives 0.924-0.933. With bf16 the CPU model
+  gives 0.958 and the device 0.977. Also `INDEXER_FIDELITY` HiFi4 and `INDEXER_FP32_ACC` True. All three are in
+  MAX_PRECISION.
+- Gate: topk_overlap 0.99773, vs CPU 0.99805 (worst row 0.9927), chunk0 0.99931, layer0 0.99784 / worst 0.977,
+  auto_margin_min 3.27, 66 ttnn ops, host FLOPs 0, deterministic.
+- Not done: actual_end (pad keys masked at or past end, zero_padded_kv_cache); slot selection (module.slot = 0);
+  starts not a multiple of 640 (asserted). For starts not a multiple of 5120, update_padded_kv_cache's offset math
+  has not been checked against the gather's layout. The prefix gather reallocates each call (no persistent buffer).
+- Re-run: `bfw job check --task C.dsa_moe.indexer --gate-only`.
