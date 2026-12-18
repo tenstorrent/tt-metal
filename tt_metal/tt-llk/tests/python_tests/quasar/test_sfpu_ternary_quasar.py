@@ -485,7 +485,7 @@ _INT32_EDGE_VALUES = [
 
 def _int32_where_operand(seed: int, num_elements: int) -> torch.Tensor:
     """Random Int32 operand over the full range (INT_MIN excluded: sign-magnitude has no encoding for it),
-    with the edge values placed at the start so every face of the 32x32 tile sees some of them.
+    with the edge values placed at the start so every face of every tile sees some of them.
     """
     generator = torch.Generator().manual_seed(seed)
     values = torch.randint(
