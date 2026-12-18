@@ -82,9 +82,10 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
 
 
 FUSED_ATTN = os.environ.get("GEMMA4_FUSED_ATTN", "1") == "1"  # P2 (fused/attn.py); 0: stock SDPA + concat ops
-# P4 weight ring depth in 20-tile blocks per worker: deep enough to keep DRAM streaming through the all-reduce /
+# P4 weight ring depth in blocks per worker (at most 12: one NoC transaction id each): deep enough to keep DRAM streaming through the all-reduce /
 # all-gather waits between its matmul stages
 P4_NBUF = int(os.environ.get("GEMMA4_P4_NBUF", "12"))
+P4_BLOCK = int(os.environ.get("GEMMA4_P4_BLOCK", "20"))  # tiles per ring block (divides every stage's tiles)
 ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
 
 
@@ -145,7 +146,9 @@ class DecodeLayer:
         io1 = [bk.xb[parity], rope, bk.pos, q, k, v, self.pre.w, self.pre.gam(bk.th)]
         attn = bk.attn[self.kind]
         xres, xo, xob = bk.xf[parity], bk.xf[1 - parity], bk.xb[1 - parity]
-        pr4 = p4.build_program(self.mesh, self.post, attn, xres, xo, xob, bk.B, ready_sem, th=bk.th, num_bufs=P4_NBUF)
+        pr4 = p4.build_program(
+            self.mesh, self.post, attn, xres, xo, xob, bk.B, ready_sem, th=bk.th, num_bufs=P4_NBUF, block_tiles=P4_BLOCK
+        )
         io4 = [attn, xres, xo, xob, self.post.w["o"], self.post.w["gu"], self.post.w["d"], self.post.gam(bk.th)]
         self.progs[key] = (pr1, io1, pr4, io4)
         return self.progs[key]
