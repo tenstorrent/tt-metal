@@ -69,6 +69,7 @@ void bind_conv3d(nb::module_& mod) {
 
         Memory Support:
             - Interleaved: DRAM and L1
+            - Sharded: HEIGHT_SHARDED in L1; HEIGHT_SHARDED in DRAM
             - Output: DRAM interleaved, or `memory_config`
         )doc",
         &ttnn::experimental::conv3d,
