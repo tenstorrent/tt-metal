@@ -128,6 +128,8 @@ def main():
     MoE.reader_mode = a.reader_mode
     Pipeline.reader_mode = a.prompt_readers
     MoE.half_row = a.half_row
+    if a.half_row or not a.pipeline:
+        MoE.skip_inactive = False
     if a.emulate_shared:
         if a.check != "serving.accuracy":
             p.error("Weight emulation is reserved for accuracy runs")
