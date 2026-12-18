@@ -41,7 +41,9 @@
 #error "AMM_OUT_POSTED needs AMM_FENCE_CB (the fence reads' scratch)"
 #endif
 #endif
+#include "amm_icpf.h"  // ICACHE: the kernel-scoped I$ prefetcher experiment (off unless AMM_IC_PREFETCH)
 void kernel_main() {
+    AMM_IC_PREFETCH_SCOPE;
     // READER
     uint32_t rt_args_idx = 0;
     // in1 mcast args
