@@ -611,6 +611,63 @@ def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monk
     assert pipeline("a prompt", **pictures) == stage
 
 
+@pytest.mark.parametrize(
+    "key, pictures, warming, on",
+    [
+        ("0.005", {"image": _PICTURE}, False, True),
+        (None, {"image": _PICTURE}, False, False),  # unset: the request's own rows and schedule
+        ("0", {"image": _PICTURE}, False, False),
+        ("0.005", {"image": _PICTURE}, True, False),  # a warm-up keeps its own schedule
+        ("0.005", {}, False, False),
+        ("0.005", {"image": _PICTURE, "last_image": _PICTURE}, False, False),
+        ("0.005", {"image": _PICTURE, "references": [pm.MiniMaxH3Reference(image=_PICTURE)]}, False, False),
+    ],
+)
+def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_sigma(
+    tmp_path, monkeypatch, expect_error, key, pictures, warming, on
+):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    pipeline.transformer_config, pipeline._warming = FL2VA_CONFIG, warming
+    rows = torch.randn(8, 3, generator=torch.Generator().manual_seed(0))  # 1 picture and 3 latent frames of 2 rows
+    grid = pipeline.contract(pf.FLASH_DEFAULT_FORWARDS).modality_sigmas(VIDEO_SHIFT)
+
+    def to_the_denoise(self, prompt, *, num_inference_steps, **kwargs):
+        """The base call, cut down to what it hands on: the request's rows and the schedule of its 6 forwards."""
+        scheduler = pm.MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
+        scheduler.set_timesteps(sigmas=grid)
+        return self._denoise_and_decode(
+            layout=SimpleNamespace(num_condition_video_rows=2),
+            video_rows=rows.clone(),
+            scheduler=scheduler,
+            latent_height=2,
+            latent_width=4,
+        )
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", to_the_denoise)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_and_decode", lambda self, **kwargs: kwargs)
+    monkeypatch.delenv(pf.FLASH_START_PRIOR_ENV, raising=False)
+    if key is not None:
+        monkeypatch.setenv(pf.FLASH_START_PRIOR_ENV, key)
+    handed = pipeline("a prompt", **pictures)
+    scheduler = handed["scheduler"]
+    if not on:
+        assert torch.equal(handed["video_rows"], rows) and torch.equal(scheduler.sigmas, grid)
+        return
+    # The picture's rows stay; each latent frame is its noise with 0.5 % of them, the sample at sigma 0.995.
+    assert torch.equal(handed["video_rows"][:2], rows[:2])
+    torch.testing.assert_close(handed["video_rows"][2:], 0.995 * rows[2:] + 0.005 * rows[:2].repeat(3, 1))
+    # The first forward starts at that sigma and ends where it did; the others are the grid's.
+    torch.testing.assert_close(scheduler.sigmas, torch.cat([torch.tensor([0.995]), grid[1:]]), rtol=0, atol=0)
+    torch.testing.assert_close(scheduler.timesteps[0], torch.tensor(0.005), rtol=0, atol=1e-7)
+    assert torch.equal(pipeline._step_endpoints(scheduler, scheduler)[0], 1.0 - grid[1:])
+    # A share past the end of the first forward, or below 0, is refused by name.
+    for bad in ("0.02", "-0.005"):
+        monkeypatch.setenv(pf.FLASH_START_PRIOR_ENV, bad)
+        with expect_error(ValueError, pf.FLASH_START_PRIOR_ENV):
+            pipeline("a prompt", **pictures)
+
+
 def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""

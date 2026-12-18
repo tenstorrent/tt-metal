@@ -300,6 +300,8 @@ FLASH_VOICE_OWN_LENGTH_ENV = "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH"
 FLASH_AUDIO_LIMIT_ENV = "MINIMAX_H3_FLASH_AUDIO_LIMIT"
 FLASH_AUDIO_LIMIT_MODES = ("off", "scale")
 FLASH_AUDIO_LEVEL_ENV = "MINIMAX_H3_FLASH_AUDIO_LEVEL"
+# The share of the start picture a start-picture job's video starts with (see `_denoise_and_decode`). Unset or 0: none.
+FLASH_START_PRIOR_ENV = "MINIMAX_H3_FLASH_START_PRIOR"
 FLASH_AUDIO_LEVEL_MIN_DB = -60.0
 
 
@@ -334,6 +336,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
     _c2s_late = False  # mode full: whether the request at hand has its coarse stage, so its late forwards run local
     _c2s_sound_hold = False  # `C2S_SOUND_HOLD_ENV` for the request at hand: its sound waits for the full grid
+    _start_prior = 0.0  # `FLASH_START_PRIOR_ENV` for the request at hand, 0 unless it has a start picture alone
     _c2s_host = None  # mode full: (`local_mask_key`, host mask, host counts) of the latest full-grid stage
     _c2s_held = None  # mode full: buffer shapes -> the mask's and the counts' device buffers, one pair per rung
     _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
@@ -571,7 +574,42 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                 )
                 self._c2s = "off"
         self._c2s_sound_hold = self._c2s != "off" and c2s_sound_hold(os.environ)
+        # A start picture alone: with a last picture or a reference the clip is not meant to stay on the start picture.
+        start_job = kwargs.get("image") is not None and kwargs.get("last_image") is None and not references
+        prior = float(os.environ.get(FLASH_START_PRIOR_ENV) or 0)
+        self._start_prior = prior if start_job and not self._warming else 0.0
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _denoise_and_decode(self, *, layout, video_rows, scheduler, latent_height, latent_width, **kwargs):
+        """With `FLASH_START_PRIOR_ENV` the video of a start-picture job starts as a still clip of the picture at
+        sigma `1 - prior`, not as noise alone: each latent frame's noise takes that share of the picture's condition
+        rows, and the first forward is told the sigma. Started from noise alone, about 1 clip in 10 left the
+        picture's scene or its light within the first second. Unset, the rows and the schedule are the request's."""
+        prior = self._start_prior
+        if prior:
+            limit = 1.0 - float(scheduler.sigmas[1])
+            if not 0.0 < prior < limit:
+                raise ValueError(
+                    f"{FLASH_START_PRIOR_ENV}={prior}: expected above 0 and below {limit:.4f}, where the first of "
+                    f"this request's {scheduler.num_inference_steps} forwards ends"
+                )
+            _, patch_h, patch_w = self.patch_size
+            block = (latent_height // patch_h) * (latent_width // patch_w)  # the rows of one latent frame
+            anchors = layout.num_condition_video_rows
+            still = video_rows[:block].repeat((len(video_rows) - anchors) // block, 1)
+            video_rows = torch.cat([video_rows[:anchors], scheduler.scale_noise(still, prior, video_rows[anchors:])])
+            sigmas = scheduler.sigmas.clone()
+            sigmas[0] = 1.0 - prior
+            scheduler.set_timesteps(sigmas=sigmas)
+            logger.info(f"{FLASH_START_PRIOR_ENV}={prior}: the video starts on sigmas {scheduler.sigmas.tolist()}")
+        return super()._denoise_and_decode(
+            layout=layout,
+            video_rows=video_rows,
+            scheduler=scheduler,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            **kwargs,
+        )
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
         if self._c2s != "off":
