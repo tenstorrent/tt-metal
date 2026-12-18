@@ -324,8 +324,9 @@ over the full 65536-token shard on every step.
   `generator.set_sampling`): top_p >= 1 is sent as 2.0, i.e. no nucleus cut, as in vLLM. After it, rank 32 is drawn 25 times
   (24.7 expected); chi2 25.3 on 31 dof (job `topp_fix`). Other users of TTSampling with top_p = 1.0 have the same exposure.
   The same mapping is now in the shared `TTSampling.reset_params` (lead decision after 15:10; commit `cccbc600de1`). Under the HEAD rule it
-  is opt-in (`TT_SAMPLING_TOP_P_ONE_NO_CUT=1`, commit `8a898443583`) until job `topp_shared` passes (flag off: rank 32 never drawn; flag
-  on: about 25).
+  went in opt-in first (`TT_SAMPLING_TOP_P_ONE_NO_CUT=1`, commit `8a898443583`). Job `topp_shared` then passed: with the flag off,
+  rank 32 was drawn 0 times in 6400 (chi2 48.0). With it on, rank 32 was drawn 28 times (24.7 expected; chi2 25.3 on 31 dof). The
+  mapping is the default since commit `4785088b504` (`results/sampling/topp_shared.txt`).
 * My first wide-min_p test (and the first 64 verdict, "inexact") was wrong. Its four rows per configuration had overlapping seed ranges
   (777 + 13 r, advancing by 1 per draw), so they repeated each other's draws. With fresh seeds, min_p 0, min_p 0.005 and unset k give
   identical draws and chi2 25.3 (`diag_rng3`). With non-overlapping seeds the test passes at 32 and at 64.
@@ -340,7 +341,8 @@ over the full 65536-token shard on every step.
 | tt-metal `models/common/sampling/tt_sampling.py` | `5a7f4920cf5` | `enable_min_p()`, `reset_params(min_p=)`, `_apply_min_p` (fp32 cut on the gathered candidates, persistent per-row offsets) |
 | tt-metal `models/common/sampling/tt_sampling.py` | `bcad671f5b9` | `max_top_k=64` enables ttnn.sampling's 64-candidate variant (opt-in env, set when such a sampler is built); not used by default (cost) |
 | tt-metal `models/common/sampling/tt_sampling.py` | `cde5f67830e` | min_p bound watch: per-row watch flag, persistent counters updated in the sampler step, `min_p_bound_counts()`, `reset_params(min_p_watch=)` |
-| tt-metal `models/common/sampling/tt_sampling.py` | `cccbc600de1`, `8a898443583` | `reset_params`: top_p >= 1 sent to ttnn.sampling as 2.0 (no nucleus cut; with 1.0 the bf16 cumulative sum drops the k-th candidate). Opt-in `TT_SAMPLING_TOP_P_ONE_NO_CUT=1` until job `topp_shared` passes. NemoChonk's generator already does this mapping itself (`53733f9ce0c`) |
+| tt-metal `models/common/sampling/tt_sampling.py` | `cccbc600de1`, `8a898443583`, `4785088b504` | `reset_params`: top_p >= 1 is sent to ttnn.sampling as 2.0, i.e. no nucleus cut (with 1.0, the bf16 cumulative sum drops the k-th candidate). It went in opt-in, then became the default after job `topp_shared`; `TT_SAMPLING_TOP_P_ONE_NO_CUT=0` restores the old behaviour. NemoChonk's generator already does this mapping itself (`53733f9ce0c`) |
+| tt-metal `models/common/sampling/tt_sampling.py` | `61fb9a03bc9` | optional `candidate_stage` hook (default None = unchanged): a model-provided replacement for the global-index ops, `_apply_min_p` and `_adjust_values_for_tiebreak` on the per-shard top-k path, used without logprobs |
 
 ## Sampler step speed (lead request after 15:10; serving-sampling)
 The traced sampler step (`QB2Sampling`: grammar mask, per-chip top-32, gather, min_p, tie-break, draw; 32 rows, 4 x 65536 vocab)
