@@ -617,7 +617,14 @@ SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
 
 ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
     const auto factory = select_program_factory(attrs, tensors);
-    if (attrs.runtime_seq_len) {
+    // The hash runs before validate, and the Q buffer factor divides by the chunk sizes and the
+    // core count. A config with a chunk size of 0 (an unset k_chunk_size is stored as 0) or an
+    // empty grid takes the default hash, so the call fails with an error instead of a crash.
+    const auto& config = attrs.program_config;
+    const bool config_usable = !config.has_value() || (config->q_chunk_size > 0 && config->k_chunk_size > 0 &&
+                                                       config->compute_with_storage_grid_size.x > 0 &&
+                                                       config->compute_with_storage_grid_size.y > 0);
+    if (attrs.runtime_seq_len && config_usable) {
         using ttnn::operations::common::hash_spec_without_rows;
         return tt::tt_metal::operation::hash_operation<SDPAOperation>(
             attrs,
