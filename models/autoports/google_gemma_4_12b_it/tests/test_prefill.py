@@ -222,9 +222,9 @@ def run_model(args):
     t0 = time.time()
     w = Gemma4Weights(dev, cfg)
     log(f"weights loaded {time.time() - t0:.1f}s")
-    pre = Gemma4Prefill(dev, w, cfg)
     summary = {}
-    for text in args.texts.split(","):
+    for var, text in [(v, t) for v in args.variants.split(",") for t in args.texts.split(",")]:
+        pre = Gemma4Prefill(dev, w, cfg, **VARIANTS[var])
         ids = load_gold(text, "ids.pt")
         n = ids.shape[0]
         P = -(-n // 128) * 128
@@ -234,7 +234,7 @@ def run_model(args):
             layout2, tables2, kv2, bufs2 = make_kv(
                 dev, cfg, cfg.n_layers, max(P, 2048), ring=cfg.window + args.chunk + 256
             )
-            pre_c = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+            pre_c = Gemma4Prefill(dev, w, cfg, chunk=args.chunk, **VARIANTS[var])
             lgc = ttnn.to_torch(pre_c.forward(tokens, [0], [n], tables2, kv2, layout2)).float()[0, 0, 0]
             del kv2
             for b in bufs2.values():
@@ -279,17 +279,21 @@ def run_model(args):
             else float((lr_last.exp() * (lr_last - torch.log_softmax(lgc, -1))).sum()),
             layers={i: dict(pcc=p, gain=g) for i, (p, g) in lay.items()},
         )
-        summary[text] = s
+        top = torch.topk(kl, 5)
+        s["worst_positions"] = [(int(p_), round(float(k_), 3), int(ids[p_])) for k_, p_ in zip(top.values, top.indices)]
+        summary[f"{var}/{text}"] = s
         worst = min(lay.items(), key=lambda kv_: kv_[1][0])
         log(
-            f"{text}: n={n} KL mean {s['kl_mean']:.5f} p95 {s['kl_p95']:.5f} max {s['kl_max']:.4f} "
+            f"[{var}] {text}: n={n} KL mean {s['kl_mean']:.5f} p95 {s['kl_p95']:.5f} max {s['kl_max']:.4f} "
             f"top1 {s['top1']:.4f} | last-token KL {kl_last:.5f} top1 match {s['last_top1_match']} "
             f"| worst layer {worst[0]} pcc {worst[1][0]:.5f} gain {worst[1][1]:.4f} | final layer pcc "
             f"{lay[cfg.n_layers - 1][0]:.5f} gain {lay[cfg.n_layers - 1][1]:.4f} | chunked({args.chunk}) "
             f"last KL vs fp32 {s['chunked_last_kl']} max|d| vs one-pass {s['chunked_last_maxdiff']}"
         )
-        for i in sorted(lay):
-            log(f"   layer {i:2d} pcc {lay[i][0]:.6f} gain {lay[i][1]:.5f}")
+        log(f"   worst positions (pos, KL, token): {s['worst_positions']}")
+        if args.verbose:
+            for i in sorted(lay):
+                log(f"   layer {i:2d} pcc {lay[i][0]:.6f} gain {lay[i][1]:.5f}")
         del kv
         for b in bufs.values():
             for t in b:
@@ -509,6 +513,7 @@ def main():
     ap.add_argument("--ops", action="store_true")
     ap.add_argument("--tag", default="")
     ap.add_argument("--variants", default="base")
+    ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--precision", default="", help='weights precision override, e.g. {"wg":"bf16"}')
     args = ap.parse_args()
     if args.mode == "layers" and not args.n and not args.layers:
