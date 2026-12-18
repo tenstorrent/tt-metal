@@ -59,7 +59,7 @@ inline void gdp_bcast_first() {
 // stages and frequent helpers out of line: the role kernel's binaries must fit the kernel-config ring twice (two
 // back-to-back programs; 69 KB), inlining them cost ~1.5x the code for no measurable speed
 #ifndef GDP_STAGE
-#define GDP_STAGE __attribute__((noinline))
+#define GDP_STAGE __attribute__((noinline, noclone))
 #endif
 namespace gdp {
 

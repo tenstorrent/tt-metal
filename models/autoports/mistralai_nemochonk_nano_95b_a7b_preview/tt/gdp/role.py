@@ -18,6 +18,7 @@ Output: p of (u, h) = row u % R of tiles 2h, 2h+1 of row tile u // R of the wo a
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import ttnn
@@ -27,6 +28,8 @@ from ..fused.program import CB, Role, Variant, crs
 from . import decode as gd
 
 KERNEL = gd._rel("gdp_role.cpp")
+# TRISCs built at Os (bit 0 unpack, 1 math, 2 pack; gdp_role.cpp): kernel-config ring size vs speed
+OS_MASK = int(os.environ.get("NEMO_GDP_OS", "7"))
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 ROW_TILE_TILES = gd.H_LOCAL * gd.V // 32  # 12 tiles of the wo activation per row tile
 
@@ -211,7 +214,7 @@ class GdpRole:
             name, KERNEL, {"gdp_R": self.R, "gdp_items": self.upc}, [Variant(self.cores)],
             fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, approx=False,
             unpack_fp32_cbs=tuple(i + cb_base for i in gd.COPY_FP32_CBS),
-            defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB"],
+            defines=[("GDP_CB_BASE", str(cb_base)), "GDP_ROUND_SRCB", ("GDP_OS", str(OS_MASK))],
             per_core={"ncrisc": ncrisc, "brisc": brisc},
         )
         prog.add_role(self.role)

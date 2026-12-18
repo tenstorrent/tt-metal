@@ -11,8 +11,11 @@
 //                  users[gdp_items]
 // BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
 // TRISC: none.
-#if defined(COMPILE_FOR_TRISC)
-#pragma GCC optimize("Os")  // binary size: two back-to-back programs must fit the 69 KB kernel-config ring
+// Binary size: two back-to-back programs' kernels must fit the 69 KB kernel-config ring of a core. GDP_OS (bit 0
+// unpack, 1 math, 2 pack) builds those TRISCs at Os (role.py OS_MASK).
+#if defined(GDP_OS) && ((defined(TRISC_UNPACK) && (GDP_OS & 1)) || (defined(TRISC_MATH) && (GDP_OS & 2)) || \
+                        (defined(TRISC_PACK) && (GDP_OS & 4)))
+#pragma GCC optimize("Os")
 #endif
 #include "../../fused/kernels/fused_common.hpp"
 #if defined(COMPILE_FOR_TRISC)
