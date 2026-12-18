@@ -27,11 +27,17 @@ def pcc(a, b):
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
+REF_ALL = []
+
+
 def ref_steps(ref, NL, toks):
-    """toks [B, STEPS] -> list over steps of [B, 8192] hyper state after layer NL-1 (fp32 reference)."""
+    """toks [B, STEPS] -> list over steps of [B, 8192] hyper state after layer NL-1 (fp32 reference).
+    Also fills REF_ALL[t][li] = [B, 8192] after each layer (for SAVE)."""
     c = ref.cfg
     B, T = toks.shape
     outs = [torch.zeros(B, 8192) for _ in range(T)]
+    REF_ALL.clear()
+    REF_ALL.extend([[torch.zeros(B, 8192) for _ in range(NL)] for _ in range(T)])
     for b in range(B):
         st = ref.new_state()
         for t in range(T):
@@ -47,6 +53,7 @@ def ref_steps(ref, NL, toks):
                     h = ref.hc_combine(h, ya, inj)
                     xm, inj = ref.hc_mix(f"layers.{li}.mlp_hyper_connection.", h)
                     h = ref.hc_combine(h, ref.moe(li, xm), inj)
+                    REF_ALL[t][li][b] = h[0]
             outs[t][b] = h[0]
     return outs
 
@@ -73,6 +80,7 @@ def main():
         for s in range(32):
             ph.fresh(s)
         ok = True
+        dev_all = []
         for t in range(T):
             tk = torch.zeros(32, dtype=torch.long)
             tk[:B] = toks[:, t]
@@ -85,10 +93,13 @@ def main():
             dec.run_a()
             dec.run_b()
             h = dec.hyper()
+            dev_all.append(h[:B].clone())
             p = [pcc(h[b], gold[t][b]) for b in range(B)]
             err = (h[:B] - gold[t]).abs().max().item()
             print(f"step {t}: hyper after L{NL-1}: pcc min {min(p):.6f} mean {sum(p)/len(p):.6f} maxabs {err:.4f}")
             ok &= min(p) > 0.999
+        if os.environ.get("SAVE"):
+            torch.save(dict(dev=dev_all, ref=REF_ALL, toks=toks), os.environ["SAVE"])
         if os.environ.get("TRACE", "0") == "1":
             dec.capture()
             n = 10
