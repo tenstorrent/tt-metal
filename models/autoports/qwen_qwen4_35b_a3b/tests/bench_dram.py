@@ -26,7 +26,7 @@ from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (  # noqa: E40
 KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/bench_dram.cpp"
 GU_BLK, GU_PKT, DN = 32 * 1088, 8 * 1088, 64 * 1088
 RING = 8 * GU_BLK
-BANK_BYTES = 8 << 20
+BANK_BYTES = 18 << 20
 GHZ = 1.35
 
 
@@ -63,6 +63,11 @@ SCEN = {
     "b1_like": S(3, st(B1_GU), st(B1_DN, blk=DN, noc=0, mode=1)),
     "b1_gu_only": S(3, st(B1_GU)),
     "b1_r1_d4": S(1, st(3 * B1_GU, depth=4)),
+    "r1_noc0_d4": S(1, st(MB2, depth=4, noc=0)),
+    "r1_big_d4": S(1, st(MB2 // 65536 * 65536, blk=65536, pkt=16384, depth=4)),
+    "r1_big_d2": S(1, st(MB2 // 65536 * 65536, blk=65536, pkt=16384, depth=2)),
+    "r1_m1_big": S(1, st(MB2 // 65536 * 65536, blk=65536, pkt=65536, mode=1)),
+    "r1_both_d4": S(1, st(MB2, depth=4, noc=1), st(MB2, depth=4, noc=0)),
 }
 
 
