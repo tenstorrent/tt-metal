@@ -250,7 +250,9 @@ def test_gcb_stream(device, kind, rpb, shapes, wdts, layers, gcb_tensors, who):
     "shapes, gcb_tensors",
     [
         ([(1024, 4096)], 9 / 8),  # one tensor, 9 pages of 8 per call: the pointer starts odd on call 2, a page pair would wrap
-        ([(1024, 4096), (512, 1024)], 2.0),  # mixed pages: the spilling tensor's start follows the other's resize
+        # mixed pages: tensor 1 (8 pages of 16) then tensor 2 (8 pages of a quarter size) leaves tensor 1's pointer on
+        # page 9 of 16 (the GCB stays under tt-metal's 1 MiB remote-CB limit: 65535 16-byte units)
+        ([(512, 4096), (256, 1024)], 2.0),
     ],
     ids=["odd_pages", "mixed_pages"],
 )
