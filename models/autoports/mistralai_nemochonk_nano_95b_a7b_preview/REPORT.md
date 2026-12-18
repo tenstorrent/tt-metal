@@ -215,6 +215,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 21:1xZ p0b_card3 (MQA block 3 vs fp32): padding is rounding, not a leak - with equal SDPA chunks padded output is
+  bit-identical across 1120/1280/2048 rows; every variant PCC 0.99993, same vs fp32. Buckets and P0 buckets safe on
+  accuracy; flip after the warm-up time (p0_warm). New defect (pre-existing, both paths): MQA prefill output gain vs
+  fp32 0.978-0.989 (bound |gain-1| < 1e-3), PCC 0.9999 fresh / 0.994-0.998 beyond 2K keys; suspect HiFi2 operands
+  (A/B mqa_fid). Fix to be default. GDP conv rows default (8b620de): -38 us/step B=1, -190 us/step B=16.
 - 21:0xZ B=16 real-route floor (decode_routes at 65b03d0; routes runs/nemochonk-claude/routes_b16_{21,32768}.npy):
   116.0 distinct experts per MoE layer (97-134) over 16 distinct prompts; floor 13.83 ms vs measured 21.19 ms at ctx
   21 -> DRAM util 0.65 at B=16. Row 0 at 32K: 22.92 ms. Gaps: interim MQA 4.4 vs ~0.7 ms (fused MQA at B=16 pending),
