@@ -130,7 +130,7 @@ def run_layers(args):
                         xin[0, 0, : ee - a] = ref_in[i][a:ee]
                         x = ttnn.from_torch(
                             xin,
-                            dtype=ttnn.bfloat16,
+                            dtype=pm.res_dt,
                             layout=ttnn.TILE_LAYOUT,
                             device=mesh,
                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
@@ -184,7 +184,7 @@ def run_chain(args):
             cid = torch.zeros(Sp, dtype=torch.int64)
             cid[:S] = ids
             ctx = pm._chunk_ctx(cache, row_tables, 0, 0, Sp)
-            x = pm.embed(cid)
+            x = pm._res(pm.embed(cid))
             for i in range(48):
                 xn = pm.layer_forward(i, x, ctx)
                 ttnn.deallocate(x)
@@ -215,6 +215,7 @@ def run_chain(args):
 
 def pm_kwargs(args):
     kw = dict(chunk=args.chunk, mm_fidelity=FID[args.fid], weight_dtype=WDT[args.wdtype])
+    kw["residual_fp32"] = not args.res_bf16
     if args.sdpa_acc:
         kw["sdpa_fp32_acc"] = {k: bool(int(v)) for k, v in (x.split("=") for x in args.sdpa_acc.split(","))}
     if args.sdpa_chunks:  # sliding=256x256,global=128x128
@@ -423,6 +424,7 @@ if __name__ == "__main__":
     ap.add_argument("--wdtype", default="bfp8")
     ap.add_argument("--kvdtypes", default="bfp8")
     ap.add_argument("--sdpa-acc", default="")
+    ap.add_argument("--res-bf16", action="store_true")
     ap.add_argument("--sdpa-chunks", default="")
     ap.add_argument("--len", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")

@@ -81,6 +81,7 @@ class PrefillModel:
         sdpa_chunks=None,
         weight_dtype=ttnn.bfloat8_b,
         sdpa_fp32_acc=None,
+        residual_fp32=True,
     ):
         self.mesh = mesh
         self.cfg = cfg = cfg or Gemma4Config()
@@ -90,6 +91,7 @@ class PrefillModel:
         self.max_pos = max_pos
         self.cache_root = cache_root
         self.wdt = weight_dtype
+        self.res_dt = ttnn.float32 if residual_fp32 else ttnn.bfloat16
         self.mm_ck = _ck(mm_fidelity, fp32=True, l1acc=True)
         self.norm_ck = _ck(ttnn.MathFidelity.HiFi4, fp32=True)
         # fp32_dest_acc_en=False selects the streaming SDPA kernel (K-range narrowed to the window, larger chunks fit):
@@ -240,6 +242,12 @@ class PrefillModel:
         x = ttnn.embedding(t, self.emb, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         return ttnn.reshape(x, (1, 1, ids.numel(), self.cfg.hidden))
 
+    def _bf(self, x):
+        return x if x.dtype == ttnn.bfloat16 else ttnn.typecast(x, ttnn.bfloat16)
+
+    def _res(self, x):
+        return x if x.dtype == self.res_dt else ttnn.typecast(x, self.res_dt)
+
     def _mm(self, x, w, act=None):
         return ttnn.experimental.minimal_matmul(
             x, w, fused_activation=act, compute_kernel_config=self.mm_ck, dtype=ttnn.bfloat16
@@ -262,7 +270,7 @@ class PrefillModel:
         nh = cfg.q_heads_per_chip()
         S = x.shape[-2]
         T.start()
-        qkv = self._mm(x, w["wqkv"])
+        qkv = self._mm(self._bf(x), w["wqkv"])
         T.mark(f"{kind}.qkv_mm")
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv, num_heads=nh, num_kv_heads=nkv, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -303,9 +311,9 @@ class PrefillModel:
         T.mark(f"{kind}.allreduce")
         o2 = self._rms(o, w["post_attn_norm"])
         ttnn.deallocate(o)
-        x2 = ttnn.add(x, o2)
+        x2 = ttnn.add(x, self._res(o2))
         ttnn.deallocate(o2)
-        h = self._rms(x2)
+        h = self._bf(self._rms(x2))
         T.mark(f"{kind}.norms")
         g = self._mm(h, w["wg"], self.gelu_act)
         if self.gelu_act is None:
@@ -324,7 +332,7 @@ class PrefillModel:
         T.mark("mlp.allreduce")
         y2 = self._rms(y, w["post_ff_norm"])
         ttnn.deallocate(y)
-        x3 = ttnn.add(x2, y2)
+        x3 = ttnn.add(x2, self._res(y2))
         ttnn.deallocate(x2)
         ttnn.deallocate(y2)
         out = ttnn.multiply(x3, w["layer_scalar"])
@@ -400,7 +408,7 @@ class PrefillModel:
         S = ids_chunk.numel() if x is None else x.shape[-2]
         ctx = self._chunk_ctx(cache, row_tables, a, s0, S)
         if x is None:
-            x = self.embed(ids_chunk)
+            x = self._res(self.embed(ids_chunk))
         for i in layers if layers is not None else self.layers:
             xn = self.layer_forward(i, x, ctx)
             ttnn.deallocate(x)
@@ -435,7 +443,7 @@ class PrefillModel:
             x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0)
             if e == end:
                 r = e - 1 - a
-                last = ttnn.slice(x, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden))
+                last = self._bf(ttnn.slice(x, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden)))
             ttnn.deallocate(x)
         return last
 
