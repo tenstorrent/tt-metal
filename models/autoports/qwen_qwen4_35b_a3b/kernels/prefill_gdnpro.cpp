@@ -9,6 +9,12 @@
 // 32 rows (row 0 of their [32, 16] fp32 tiles) with RISC copies in L1.
 // prev [32, 32 CT] fp32 TILE: rows 29..31 = the slot's previous 3 input rows (zeros when fresh).
 // Unit = (column tile c, rows r0 .. r1-1), per-core runtime args [n, (c, r0, r1) ...].
+// INP_FLOAT32: the fp32 softplus (degree-8 fit on exp(-a)) that ttnn.softplus compiles for fp32 input. Without
+// it softplus_tile takes its bf16 path (1.1e-4 relative error: g differed from the ttnn chain by 1.3e-4); of the
+// SFPU ops here only softplus reads it.
+#ifndef INP_FLOAT32
+#define INP_FLOAT32 1
+#endif
 #include "common.hpp"
 
 using namespace q4;
