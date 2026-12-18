@@ -388,7 +388,7 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
   - Half sync: 4 tiles, so 1D/2D subblocks need h × w ≤ 4.
   [CAT CMP-11, CMP-12; B line 114, 615; K/compute.cpp line 6; M1 line 270-277]
   - Full sync serializes pack with math. [CP s5; RB s1]
-- **fp32 spill on 8-row tiles gives wrong results** (not root-caused), so th is forced to 16 when spilling. [CAT CMP-20; B shape5 line 603-604]
+- **8-row tiles spill and split K on 8-row tiles** (TINY, §2.57). The old note "fp32 spill on 8-row tiles gives wrong results, so th is forced to 16 when spilling" [CAT CMP-20] is superseded: the forced 16 built a 16-row program over an 8x32-tile input's pages, which was the wrong result.
 - **MVMUL:** 16 / 32 / 64 cycles per 32x32x32 pair at LoFi / HiFi2 / HiFi4 (= rows/8 × 4 faces × phases). [CAT CMP-2; HW line 33]
   - MVMUL works on 8 rows, so M=1 costs what M=8 costs. [CAT CMP-19]
 - **Unpack:** 128 B/cycle for bf16 and bf8, 64 for bf4. The old 64 B/c for bf16/bf8 is refuted. [CP s7; DM s10.7; TT s2]
@@ -11978,6 +11978,49 @@ platforms).**
   while it measures 1.2 % slower. Open.
 - Not priced here: a 2D il_starve (S overtaken by F's newer blocks until the slot window closes, per block in
   max-plus) for the stock and read-ahead in1 senders, and the same for the in0 senders over shards (R2D-1's transient).
+
+### 2.57 Tiny tiles run on their own tile height: 8-row spill and K split native, 8-row tiles to 128 rows (TINY, 2026-12-18)
+
+(Take the next free section number at merge.)
+
+- **The bug (release blocker, NAT5's diag3, QB2 291068).** 8x32-tile activations gave PCC 0.03-0.13 (bf16 too) on
+  forced BANDS plans: P1c1k2 at every M 8..32, K 1024-4096; P1c1k1 at K 4096, M 24 / 32. last_info showed tile_h 16 on
+  those calls.
+- **Root cause.** `bands::shape5` replaced a given 8-row tile height with 16 whenever the shape spilled its Dst
+  (m_r x the widest strip > 8 tiles) or split K. That was a Python-era workaround (§1.6, "fp32 spill on 8-row tiles
+  gives wrong results", CAT CMP-20, never root-caused) from the time the tile height was a view the planner chose
+  (`tile_h_for`), not the input's. Since NAT-4 the tile height passed in is the input's own: the program factory
+  called shape5 with tile_h 8 and built a 16-row program (1 KiB activation pages, 16-row CB tiles and output) over the
+  input's 512 B 8x32 pages. 16-row tiles were never changed. The 16-row half view of a 32-row input (half32) is a
+  real view (faces 0-1 of a 32-row tile are a contiguous 16x32 tile) and is unaffected.
+- **Exposure on the head (offline, the op's own planning entries plus the program's shape5 on the config the op passes;
+  harness scratchpad/tiny/h/tiny_scan.cpp).** The unforced walk (`Planner::plan`, `plan_bands`) skipped shapes whose
+  shape5 tile height differed from the input's, so no unforced pick was wrong: 0 of 41,472 tiny-tile calls (M 1..64,
+  th 8 / 16, K 256..8192, N 256..16384, 8 dtype / fidelity rows, il / prep, QB2 / Galaxy), 0 of the 1,328 calls of
+  the 830 sets, 0 of 1,672 unforced `amm.mlp` calls (the split pair). Wrong: 18,432 forced plan strings (all 8-row,
+  every k > 1 and every spilling k1) and 70 of 836 `amm.mlp(plan="fused")` calls (mlp_price / estimate5, then
+  bands_cfg(th) -> shape5). The same skip left 2,240 8-row calls (and 424 mlp halves) without a plan: refused.
+- **Fix.** shape5 keeps a given tile height (the promotion stays only for the offline call without one). Forced plan
+  strings check the tile height as the unforced walk does. `build_bands_program` refuses (TT_FATAL) a program whose
+  tile height is not the input's, except the 16-row half view of an interleaved 32-row input. No kernel changed: the
+  BANDS compute's spill path (packer L1 accumulation into fp32 partials, out-of-order pack, copy_tile back) and the
+  K-split partial exchange (cb_recv unpacked to Dst) run on 8-row tiles as they are: the BH LLK keeps 16-row face
+  slots in Dst for partial faces in all three (matmul's partial-face dest step, the A2D datacopy's 16 rows per face
+  with SrcA rows past the face zeroed, unpack-to-dest's ch1 Z stride of 16 rows), and the packer reads them back the
+  same way. Debug hook TINY_SPILL=16 rebuilds the old program (the reproduction), TINY_SPILL=refuse drops the
+  spilling 8-row shapes (A / B only).
+- **8-row tiles to 128 rows.** With spill and K split native, 8x32 activations take one BANDS band of up to 16 tile
+  rows (M <= 128, batches folded), as 16x32 tiles do up to 256 rows (planner TINY8_MAX_M, matmul_io's tile check);
+  before, M <= 32 of one batch only, the rest refused (no correct retile: §4 IO-4). Above 128 rows: refused (phase 2:
+  1D / 2D tiny-tile plans, NAT7).
+- **Picks.** The 830 sets do not move (both platforms; determinism and 551 accuracy unchanged; planning max 71 ms;
+  8-row picks <= 12 ms). In the tiny sweep 5,180 of 41,472 calls move, all 8-row: 2,240 formerly refused now native
+  (P1c3k1 1,538, P1c2k1 622, P1c1k1 68, P1c1k2 12), 2,940 to K-split / spill plans priced faster (P1c1k2 1,256,
+  k4 862, k8 528, k6 114, others 180); 16 / 32-row: 0. M 33..128 8-row: newly native.
+- **krn audit.** 830 sets: 0 exposed, fabric off and FABRIC_BIT=1, identical to the head. 384 tiny-tile cases (th 8 /
+  16, M 8..128, unforced and forced k1 / k2 / k4, DRAM / L1, QB2 / Galaxy): 0 exposed on the 288 programs that build
+  (the other 96 are forced strings the planner does not offer).
+- **Device.** DEVICE_RESULTS
 
 ## 3. Rejected or removed: do not retry
 
