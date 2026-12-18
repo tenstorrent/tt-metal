@@ -58,6 +58,10 @@ class Gemma4Core:
     # bfp8 layer weights 40 x 238.1 MB + 8 x 256.9 MB, bfp8 LM head 1.07 GB, bf16 embedding 2.01 GB, attention RoPE
     # tables (fp32 cos|sin rows, 1 KB per position per layer kind at 262144 positions) 0.54 GB, small tensors and
     # decode scratch 0.3 GB.
+    # KV cache dtype: bf16 by default (CPU bit-exact simulation: bfp8 K/V is the largest single source of KL spikes);
+    # GEMMA4_KV_DTYPE=bfp8 for the compressed cache.
+    KV_DTYPE = ttnn.bfloat8_b if os.environ.get("GEMMA4_KV_DTYPE", "bfp8") == "bfp8" else ttnn.bfloat16
+    KV_TILE_BYTES = 1088 if KV_DTYPE == ttnn.bfloat8_b else 2048
     WEIGHT_DRAM_BYTES = int(40 * 238.1e6 + 8 * 256.9e6 + 1.0695e9 + 2.0133e9 + 0.537e9 + 0.3e9)
 
     @classmethod
@@ -77,7 +81,7 @@ class Gemma4Core:
     # ---- KV ----------------------------------------------------------------------------------------------------
     def allocate_kv_cache(self, layout: KVLayout):
         self.layout = layout
-        kv, self._kv_buffers = allocate_shared_kv(self.dev, layout, ttnn.bfloat8_b)
+        kv, self._kv_buffers = allocate_shared_kv(self.dev, layout, self.KV_DTYPE)
         self.kv = kv
         self.attn_stage = None  # rebuilt for the new layout
         self.programs.clear()

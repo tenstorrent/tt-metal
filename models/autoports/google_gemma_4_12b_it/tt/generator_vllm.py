@@ -62,6 +62,11 @@ def _core_class():
     return Gemma4Core
 
 
+def _kv_tile_bytes():
+    """Bytes of one K/V cache tile in the core's cache dtype (bfp8 1088, bf16 2048)."""
+    return getattr(_core_class(), "KV_TILE_BYTES", 1088)
+
+
 def kv_pool_blocks(max_batch: int) -> int:
     """Blocks of the shared KV pool: DRAM left after weights and the measured reserve, or GEMMA4_KV_BLOCKS.
 
@@ -77,7 +82,7 @@ def kv_pool_blocks(max_batch: int) -> int:
     except AttributeError as e:  # the plugin would swallow AttributeError and fall back to a fixed budget
         raise RuntimeError(f"{core.__name__} must declare WEIGHT_DRAM_BYTES or weight_dram_bytes()") from e
     free = DRAM_BYTES - weights - RESERVE_BYTES
-    return max(0, free // kv_bytes_per_block(BLOCK_SIZE))
+    return max(0, free // kv_bytes_per_block(BLOCK_SIZE, _kv_tile_bytes()))
 
 
 class _DecodeOut:
@@ -159,7 +164,7 @@ class Gemma4P150ForCausalLM:
         log.info(
             "Gemma4P150: KV pool %d blocks (%.2f GB) -> max_tokens_all_users %d",
             blocks,
-            blocks * kv_bytes_per_block(BLOCK_SIZE) / 1e9,
+            blocks * kv_bytes_per_block(BLOCK_SIZE, _kv_tile_bytes()) / 1e9,
             tokens,
         )
         return tokens
@@ -189,7 +194,7 @@ class Gemma4P150ForCausalLM:
 
     def allocate_kv_cache_per_layer(self, per_layer_specs):
         layout = layout_from_per_layer_specs(per_layer_specs, self.max_seq_len)
-        need = layout.num_blocks * kv_bytes_per_block(BLOCK_SIZE)
+        need = layout.num_blocks * kv_bytes_per_block(BLOCK_SIZE, _kv_tile_bytes())
         view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.DRAM)
         free = view.total_bytes_free_per_bank * view.num_banks
         log.info(
