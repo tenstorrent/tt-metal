@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=${PORT:-8011}
 SERVED_NAME=${SERVED_NAME:?set SERVED_NAME to the served model name}
 BASE=${APITEST_HOME:-/home/ttuser/bringup-gemma4-12b-p300/apitests}
-COMMIT=$(git -C "$HERE" rev-parse --short HEAD)
+COMMIT=${COMMIT:-$(git -C "$HERE" rev-parse --short HEAD)}  # COMMIT: the build served (e.g. a snapshot)
 OUT=$HERE/api_results/${COMMIT}_$(echo "$SERVED_NAME" | tr '/' '_')_$(date -u +%Y%m%dT%H%M%S)
 mkdir -p "$OUT" "$BASE"
 if [ ! -d "$BASE/tt-inference-server" ]; then git clone --depth 1 https://github.com/tenstorrent/tt-inference-server "$BASE/tt-inference-server"; fi
