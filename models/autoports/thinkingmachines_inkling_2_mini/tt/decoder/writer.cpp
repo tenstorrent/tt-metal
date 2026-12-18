@@ -17,7 +17,12 @@ constexpr bool profile = true;
 #else
 constexpr bool profile = false;
 #endif
+#ifdef INK_MOE_DUAL
+constexpr unsigned pair_arg = args + 27 + profile;
+constexpr unsigned routes = pair_arg + 1;
+#else
 constexpr unsigned routes = args + 27 + profile;
+#endif
 inline void mark(unsigned index) {
     if constexpr (profile) {
         auto records = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_write_ptr());
@@ -184,7 +189,12 @@ void kernel_main() {
     ready.reserve_back(1);
     ready.push_back(1);
     mark(10);
+#ifdef INK_MOE_DUAL
+    // KV and W13 use the same interleaved BF16 tile addressing.
+    moe::writer<profile>(p.worker, p.rows, TensorAccessor(c, get_arg_val<uint32_t>(pair_arg)));
+#else
     moe::writer<profile>(p.worker, p.rows);
+#endif
     mark(11);
     if constexpr (profile) {
         DataflowBuffer(16).wait_front(1);

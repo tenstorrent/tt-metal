@@ -15,7 +15,7 @@ from ..rectangles import front_routes
 from ..roofline import VISITS
 
 
-def buffers(cores, stripe=False, fixed=False):
+def buffers(cores, stripe=False, fixed=False, dual=False):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -28,10 +28,21 @@ def buffers(cores, stripe=False, fixed=False):
             ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (2, 47)
         ],
     )
+    weights = buffer(cores, 1, ttnn.bfloat16, 16)
+    if dual:
+        # All four router projections retire before the schedule is broadcast.
+        # Each worker then uses either CB1 (reader) or CB51 (writer) for W13.
+        weights = ttnn.CBDescriptor(
+            total_size=16 * 2048,
+            core_ranges=cores,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048) for i in (1, 51)
+            ],
+        )
     experts = moe_buffers(cores)
     return [
         buffer(cores, 0, ttnn.bfloat16, 72),
-        buffer(cores, 1, ttnn.bfloat16, 16),
+        weights,
         shared,
         buffer(cores, 3, ttnn.bfloat16, 24),
         *front_buffers(cores),
@@ -106,11 +117,17 @@ def descriptor(
     ]
     assert len(wr) == 27
     read_args = [t.buffer_address() for t in r]
-    flags = [(name, "1") for name in variant]
+    dual = "INK_MOE_DUAL" in variant
+    compute_flags = [(name, "1") for name in variant]
+    if dual:
+        compute_flags.append(("INK_MOE_WRITER_ROWS", "3"))
+    flags = compute_flags.copy()
     if stats is not None:
         flags.append(("INK_PROFILE", "1"))
         write_tensors.append(stats)
         wr.append(stats)
+    if dual:
+        wr.append(w["w13"])
     write_args = [t.buffer_address() for t in wr] + routes
     static = [batch, len(states), int(full), int(ctrl), int(save), int(chunk)]
     cargs = [(c, [i, *static]) for i, c in enumerate(coords)]
@@ -134,13 +151,13 @@ def descriptor(
                 [(c, [*a, *write_args]) for c, a in common],
                 flags,
             ),
-            kernel("../decoder/compute.cpp", cores, [], compute, cargs, [(name, "1") for name in variant]),
+            kernel("../decoder/compute.cpp", cores, [], compute, cargs, compute_flags),
         ]
 
     sem = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(3)]
     program = fabric.program(
         kernels,
-        buffers(cores, "INK_STRIPE" in variant, "INKLING_FIXED_SPLITS" in variant),
+        buffers(cores, "INK_STRIPE" in variant, "INKLING_FIXED_SPLITS" in variant, dual=dual),
         sem,
         extra_semaphores=semaphores(cores),
     )
