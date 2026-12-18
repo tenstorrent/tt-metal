@@ -395,14 +395,14 @@ void kernel_main() {
         MixPoll mp;
         cb_reserve_back(cb_wp, nt * 64);
         read_blob(CA(A_WP), cb_wp, 0, get_arg_val<uint32_t>(6), nt * 64);
-        cb_reserve_back(cb_pcs, 9);
-        cb_reserve_back(cb_pcw, 12);
-        nconv = read_conv_inputs(idx, nt);
         cb_reserve_back(cb_wo, 64);
         read_blob(CA(A_WO), cb_wo, 0, get_arg_val<uint32_t>(7), 64);
         while (!mp.done()) {
             mp.poll();
         }
+        cb_reserve_back(cb_pcs, 9);
+        cb_reserve_back(cb_pcw, 12);
+        nconv = read_conv_inputs(idx, nt);
     } else if constexpr (Role::hub) {
         cb_reserve_back(cb_hcst, 12);
         read_pages(CA(A_CST), cb_hcst, 0, 0, 12, 1);
