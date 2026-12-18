@@ -212,7 +212,9 @@ class LocalTopK:
 
         rd = kd("topk_reader.cpp", [(c, [i * n]) for i, c in enumerate(cores)], 2,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0))
-        wr = kd("topk_writer.cpp", [(c, [i] + merge) for i, c in enumerate(cores)], 5,
+        # NEMOCHONK_SAMPLER_TOPK_WRITER=2: the faster merge (topk_writer2.cpp), opt-in until its device check passes
+        writer = "topk_writer2.cpp" if os.environ.get("NEMOCHONK_SAMPLER_TOPK_WRITER", "1") == "2" else "topk_writer.cpp"
+        wr = kd(writer, [(c, [i] + merge) for i, c in enumerate(cores)], 5,
                 dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1))
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
                                           math_approx_mode=False)

@@ -49,7 +49,11 @@ def main():
         h.set_logits(x)
         base = 1000
         h.set_params(k, p, temp, min_p, [base + 7919 * r for r in range(ROWS)], watch=watch)
-        v, i = ttnn.topk(h.logits, k=s.max_top_k, dim=-1, stable=False)
+        # the sampler's own per-chip top-k (LocalTopK by default): bf16 ties are broken per implementation, and the
+        # TTSampling-level checks below compare against these candidates (prof3: stock ttnn.topk here, LocalTopK in
+        # TTSampling, 40 tie-only mismatches)
+        v, i = s.local_topk(h.logits, s.max_top_k) if s.local_topk else ttnn.topk(h.logits, k=s.max_top_k, dim=-1,
+                                                                                 stable=False)
         axis = s._get_sampling_cluster_axis()
         vg = s._perform_all_gather(v, dim=3, cluster_axis=axis, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                    num_links=s.num_gather_links, buffer_key="SAMPLING_VALUES")
