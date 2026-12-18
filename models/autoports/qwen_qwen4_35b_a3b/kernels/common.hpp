@@ -24,6 +24,8 @@
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/transpose.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #endif
 
 #define NCT(name) get_named_compile_time_arg_val(name)
@@ -107,6 +109,30 @@ FORCE_INLINE void mcast_tiles(
 
 FORCE_INLINE void wait_sem(uint32_t sem_addr, uint32_t count) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr), count);
+}
+
+// Per-core timestamps: a 2-tile bf16 CB (cb_ts) holds 256 uint64 slots per RISC (NCRISC tile 0, BRISC tile 1).
+// stamp(i) records the wall clock; ts_flush writes this RISC's tile to DRAM page 2*core_idx + (BRISC ? 1 : 0).
+template <uint32_t cb_ts>
+FORCE_INLINE void stamp(uint32_t i) {
+#if defined(COMPILE_FOR_NCRISC)
+    constexpr uint32_t half = 0;
+#else
+    constexpr uint32_t half = 1;
+#endif
+    reinterpret_cast<volatile tt_l1_ptr uint64_t*>(get_write_ptr(cb_ts) + half * 2048)[i] = get_timestamp();
+}
+template <uint32_t cb_ts>
+FORCE_INLINE void ts_flush(uint32_t a_ts, uint32_t core_idx) {
+#if defined(COMPILE_FOR_NCRISC)
+    constexpr uint32_t half = 0;
+#else
+    constexpr uint32_t half = 1;
+#endif
+    const InterleavedAddrGenFast<true> g{
+        .bank_base_address = a_ts, .page_size = 2048, .data_format = DataFormat::Float16_b};
+    noc_async_write_tile(2 * core_idx + half, g, get_write_ptr(cb_ts) + half * 2048);
+    noc_async_write_barrier();
 }
 #endif
 

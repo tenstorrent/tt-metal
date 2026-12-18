@@ -105,3 +105,21 @@ def f32_bits(x):
     import struct
 
     return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def ts_tensor(mesh, ncores=110):
+    """ROW_MAJOR bf16 DRAM tensor with one 2048-byte page per (core, RISC): written by kernels' ts_flush."""
+    t = ttnn.from_torch(
+        torch.zeros(mesh.get_num_devices() * 2 * ncores, 1024, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def ts_read(t, mesh, ncores=110):
+    """-> int64 numpy [chip, core, risc(0 NCRISC, 1 BRISC), 256] wall-clock stamps."""
+    x = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).contiguous()
+    return x.view(torch.int64).view(mesh.get_num_devices(), ncores, 2, 256).numpy()

@@ -1,0 +1,117 @@
+{
+ "config": "n_same",
+ "spec": {},
+ "wall_s": 40.6,
+ "stats": {
+  "headline": {
+   "n": 1562,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "b0_255": {
+   "n": 256,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "b256_511": {
+   "n": 256,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "b512p": {
+   "n": 1050,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "assistant": {
+   "n": 1112,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "prompt": {
+   "n": 450,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "tool_output": {
+   "n": 44,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "sec_science": {
+   "n": 802,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "sec_code": {
+   "n": 506,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  },
+  "sec_agentic": {
+   "n": 254,
+   "kl_mean": 0.0,
+   "kl_mean_ci95": [
+    0.0,
+    0.0
+   ],
+   "kl_p95": 0.0,
+   "kl_max": 0.0,
+   "top1": 1.0
+  }
+ }
+}
