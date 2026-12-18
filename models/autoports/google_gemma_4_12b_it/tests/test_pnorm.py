@@ -47,7 +47,10 @@ def main():
     )
     try:
         P = pn.PNorm(mesh, H, eps)
-        print(f"grid {P.gx}x{P.gy}: NG {P.NG} CW {P.CW}", flush=True)
+        print(
+            f"grid {P.gx}x{P.gy}; layouts (RG, NG): " + ", ".join(f"S={S}: {P.layout(S // 32)}" for S in sizes),
+            flush=True,
+        )
         torch.manual_seed(3)
         g = (1.0 + 0.3 * torch.randn(H)).bfloat16()
         ls = 0.37

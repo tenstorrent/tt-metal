@@ -38,24 +38,27 @@ constexpr uint32_t INV_H_BITS = get_compile_time_arg_val(14);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(15);
 constexpr uint32_t S_BITS = get_compile_time_arg_val(16);
 
-// squares of cb_in's CW tiles (fp32) -> cb_sq; row sums of squares (matmul with a ones tile: every column holds the
-// row's sum) -> cb_psum
+// squares of cb_in's CW tiles -> cb_sq (FPU, bf16 x bf16 is exact in fp32 dest; 4 tiles per dest acquire); row sums
+// of squares (matmul with a ones tile: every column holds the row's sum) -> cb_psum
 FORCE_INLINE void partial_sumsq(uint32_t cb_in) {
     cb_wait_front(cb_in, CW);
-    reconfig_data_format_srca(cb_in);
+    reconfig_data_format(cb_in, cb_in);
     pack_reconfig_data_format(cb_sq);
-    copy_init(cb_in);
-    square_tile_init();
-    for (uint32_t i = 0; i < CW; ++i) {
+    mul_init(cb_in, cb_in);
+    for (uint32_t i0 = 0; i0 < CW; i0 += 4) {
+        const uint32_t n = (CW - i0) < 4 ? (CW - i0) : 4;
         tile_regs_acquire();
-        copy_tile(cb_in, i, 0);
-        square_tile(0);
+        for (uint32_t d = 0; d < n; ++d) {
+            mul_tiles(cb_in, cb_in, i0 + d, i0 + d, d);
+        }
         tile_regs_commit();
-        cb_reserve_back(cb_sq, 1);
+        cb_reserve_back(cb_sq, n);
         tile_regs_wait();
-        pack_tile(0, cb_sq);
+        for (uint32_t d = 0; d < n; ++d) {
+            pack_tile(d, cb_sq);
+        }
         tile_regs_release();
-        cb_push_back(cb_sq, 1);
+        cb_push_back(cb_sq, n);
     }
     reconfig_data_format<SrcOrder::Reverse>(cb_sq, cb_ones);
     pack_reconfig_data_format(cb_psum);

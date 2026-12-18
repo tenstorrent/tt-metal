@@ -4,8 +4,8 @@
   post-feedforward (mode "ff"):  out = (x2 + rms(y) * g_pf) * layer_scalar         (rms_norm, add, multiply)
 
 The stock rms_norm on an interleaved [S, 3840] tensor runs one core per 32-row tile (8 cores at S=256: 35-64 us).
-Here core (x, y) of the grid owns row tiles x, x + RG, ... (RG = min(row tiles, grid x)) and hidden column tiles
-[y * CW, (y + 1) * CW) (CW = 120 / grid y): each core squares and row-sums its tiles (matmul with a ones tile), the NG
+Here row group rg (NG consecutive cores of the grid in row-major order; layout() picks RG and NG) owns row tiles
+rg, rg + RG, ..., and its core cg the hidden column tiles [cg * CW, (cg + 1) * CW) (CW = 120 / NG): each core squares and row-sums its tiles (matmul with a ones tile), the NG
 cores of a row group exchange the partials over the NoC and each computes rinv itself, then normalizes its tiles.
 Arithmetic in fp32 (dest), outputs rounded once to bf16 (the stock chain rounds after each op).
 """
@@ -38,10 +38,7 @@ class PNorm:
         self.HT = hidden // 32
         g = mesh.compute_with_storage_grid_size()
         self.gx, self.gy = g.x, g.y
-        self.NG = self.gy
-        while self.HT % self.NG:
-            self.NG -= 1
-        self.CW = self.HT // self.NG
+        self.cores = [(x, y) for y in range(g.y) for x in range(g.x)]  # row-major; a row group = NG consecutive
         self.eps = eps
         self.full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
         self.noc = {}
@@ -50,13 +47,28 @@ class PNorm:
                 c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
                 self.noc[(x, y)] = (c.x, c.y)
 
+    def layout(self, RT):
+        """(row groups, cores per row group): fewest tiles per core (rows per core x CW), then most row groups."""
+        best = None
+        for ng in range(1, self.HT + 1):
+            if self.HT % ng:
+                continue
+            rg = min(RT, len(self.cores) // ng)
+            if rg == 0:
+                continue
+            key = (-(-RT // rg) * (self.HT // ng), -rg)
+            if best is None or key < best[0]:
+                best = (key, rg, ng)
+        return best[1], best[2]
+
     def __call__(self, mode, a, x, gam, out1, out2=None, scalar=1.0):
         """a, x: [1, 1, S, H] bf16 interleaved (DRAM); gam: gamma_tiles() tensor; out1 (and out2 for mode "attn")
         preallocated like a. Returns out1 (mode "ff") or (out1, out2)."""
         S = a.shape[-2]
         RT = S // 32
-        RG = min(RT, self.gx)
-        NG, CW, HT = self.NG, self.CW, self.HT
+        RG, NG = self.layout(RT)
+        HT = self.HT
+        CW = HT // NG
         MODE = 0 if mode == "attn" else 1
         assert a.dtype == x.dtype == gam.dtype == ttnn.bfloat16  # the compute kernel copies them with one setup
         if MODE == 0:
@@ -91,16 +103,18 @@ class PNorm:
         cp_ct += [CW, NG, MODE, f32_bits(1.0 / self.H), f32_bits(self.eps), f32_bits(scalar)]
 
         rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for xx in range(self.gx):
-            n_rows = len(range(xx, RT, RG)) if xx < RG else 0
-            peers = []
-            for p in range(NG):
-                peers += list(self.noc[(xx, p)])
-            for yy in range(self.gy):
-                n = n_rows if yy < NG else 0
-                c0 = yy * CW
-                rd_rt[xx][yy] = [n, xx, RG, c0, a.buffer_address(), x.buffer_address(), gam.buffer_address()]
-                wr_rt[xx][yy] = [n, xx, RG, c0, yy, out1.buffer_address(), o2.buffer_address()] + peers
+        for xx, yy in self.cores[RG * NG :]:
+            rd_rt[xx][yy] = [0]
+            wr_rt[xx][yy] = [0]
+            cp_rt[xx][yy] = [0]
+        for rg in range(RG):
+            grp = self.cores[rg * NG : (rg + 1) * NG]
+            n = len(range(rg, RT, RG))
+            peers = [v for c in grp for v in self.noc[c]]
+            for cg, (xx, yy) in enumerate(grp):
+                c0 = cg * CW
+                rd_rt[xx][yy] = [n, rg, RG, c0, a.buffer_address(), x.buffer_address(), gam.buffer_address()]
+                wr_rt[xx][yy] = [n, rg, RG, c0, cg, out1.buffer_address(), o2.buffer_address()] + peers
                 cp_rt[xx][yy] = [n]
         cp_cfg = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
