@@ -32,7 +32,7 @@ Z_COL0, GATE_COL0 = 4224, 4608
 STATE_TILES = 8
 
 KDIR = Path(__file__).resolve().parent / "kernels"
-REPO = Path(__file__).resolve().parents[6]
+REPO = Path(__file__).resolve().parents[5]
 _rel = lambda f: str((KDIR / f).relative_to(REPO))  # noqa: E731
 
 BF16, FP32 = ttnn.bfloat16, ttnn.float32

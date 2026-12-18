@@ -70,16 +70,20 @@ ALWI void dense_stage() {
     cb_wait_front(cb_h, 3);
     cb_wait_front(cb_hc, 6);
     cb_wait_front(cb_x, 1);
-    // c = silu(sum_i w_i x_i): FPU products accumulate in fp32 DST (bf16 x bf16 products are exact)
+    // c = silu(sum_i w_i x_i): FPU products (bf16 x bf16, exact in fp32 DST), SFPU fp32 sum
     begin();
     reconfig_data_format(cb_h, cb_hc);
-    mul_init(cb_h, cb_hc, true);
+    mul_init(cb_h, cb_hc, false);
     mul_tiles(cb_h, cb_hc, 0, 0, 0);
-    mul_tiles(cb_h, cb_hc, 1, 1, 0);
-    mul_tiles(cb_h, cb_hc, 2, 2, 0);
+    mul_tiles(cb_h, cb_hc, 1, 1, 1);
+    mul_tiles(cb_h, cb_hc, 2, 2, 2);
     reconfig_data_format(cb_x, cb_hc);
-    mul_init(cb_x, cb_hc, true);
-    mul_tiles(cb_x, cb_hc, 0, 3, 0);
+    mul_init(cb_x, cb_hc, false);
+    mul_tiles(cb_x, cb_hc, 0, 3, 3);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    add_binary_tile(2, 3, 2);
+    add_binary_tile(0, 2, 0);
     silu_tile_init();
     silu_tile(0);
     to_pack();
