@@ -115,5 +115,76 @@ def main():
         fmesh.close_mesh(mesh)
 
 
+def pre_main(B, H):
+    """MoE-block hub: pre-read u = norm_sc(read_sc(X)), head write of the partials (z landing 0, parity 1), read
+    g = norm(read(X')); u and g to two sink tensors."""
+    torch.manual_seed(1)
+    X = torch.randn(B, 3, D)
+    gamma, gsc = 1 + 0.3 * torch.randn(D), 1 + 0.3 * torch.randn(D)
+    rl, wl, ql, qs = torch.randn(3), torch.randn(3), torch.randn(3), torch.randn(3)
+    mesh = fmesh.open_mesh()
+    try:
+        hub_cores = [ttnn.CoreCoord(4 + i % 3, i // 3) for i in range(H)]
+        sink = ttnn.CoreCoord(8, 8)
+        p = HubPlan(mesh, B, hub_cores)
+        state = ResidualState(p)
+        state.write_x(X)
+        Z = torch.randn(NCHIP, B, D) * 0.5
+        zl = [to_rtiles(Z[c], p.R, p.RT).reshape(p.RT, p.flat, 1024) for c in range(NCHIP)]
+        shards = [zl[c][:, h * p.F:(h + 1) * p.F].reshape(-1, 1024) for h in range(p.H) for c in range(NCHIP)]
+        host = ttnn.from_torch(torch.cat(shards), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        ttnn.copy_host_to_device_tensor(host, state.z[0])
+        prog = FusedProgram(mesh, "hub_pre_test")
+        hub = Hub(prog, state, gamma=gamma, read_logits=ql.tolist(), write_logits=wl.tolist(),
+                  retention_logits=rl.tolist(), parity=1, head_write=True, tail_write=False,
+                  pre_gamma=gsc, pre_read_logits=qs.tolist())
+        hub.zcount = [0] * p.H
+        tb = tile_bytes(ttnn.bfloat16, p.R)
+        sinks = [l1_tensor(mesh, sink, (p.RT * 96 * p.R, 32), ttnn.bfloat16) for _ in range(2)]
+        prog.io_tensors += sinks
+        s_sink = prog.sem("sink", [sink] + hub_cores)
+        sx, sy = noc_xy(mesh, sink)
+        for lst, t in ((hub.pre_act_dests, sinks[0]), (hub.act_dests, sinks[1])):
+            lst.append(lambda chip, h, core, t=t: [
+                Dest(0, sx, sy, sx, sy, t.buffer_address() + h * p.F * 2048, s_sink, 1, 0, 0, 0, 96 * tb)])
+        hub.role()
+        prog.add_role(Role("sink", f"{KERNEL_DIR}/feeder_role.cpp", {}, [Variant([sink])],
+                           per_core={"brisc": lambda chip, c: [0], "ncrisc": lambda chip, c: [1, s_sink, 2 * p.H]}))
+        prog.enable_trace()
+        prog.run()
+        ttnn.synchronize_device(mesh)
+
+        def norm(a, g):
+            return round_srcb(a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * g)
+
+        u_ref = norm(torch.einsum("s,tsd->td", torch.sigmoid(qs), X), gsc)
+        wr = 2.0 * torch.sigmoid(wl)
+        ret = 1.0 - 0.1 * torch.sigmoid(-rl)
+        Xw = X * ret.view(1, 3, 1) + Z.sum(0).unsqueeze(1) * wr.view(1, 3, 1)
+        g_ref = norm(torch.einsum("s,tsd->td", torch.sigmoid(ql), Xw), gamma)
+        ok = True
+        for name, t, ref in (("u (pre-read)", sinks[0], u_ref), ("g (read after write)", sinks[1], g_ref)):
+            out = ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float().reshape(-1)
+            gd = from_rtiles(out, p.R, p.RT, D, B)
+            gain = float((gd * ref).sum() / (ref * ref).sum())
+            pc = pcc(gd, ref)
+            ok &= pc > 0.9999 and abs(gain - 1) < 1e-3
+            print(f"RES pre B={B} H={H} {name} pcc={pc:.6f} max|err|={float((gd - ref).abs().max()):.4g} "
+                  f"gain={gain:.5f}", flush=True)
+        Xd = state.read_x(0)
+        print(f"RES pre write pcc={pcc(Xd - X, Xw - X):.7f} max|err|={float((Xd - Xw).abs().max()):.4g}", flush=True)
+        print(f"RES hub_pre {'PASS' if ok else 'FAIL'}", flush=True)
+        summarize_trace(prog, None)
+    except Exception:
+        traceback.print_exc()
+        print("RES ERROR", flush=True)
+    finally:
+        fmesh.close_mesh(mesh)
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 3 and sys.argv[3] == "pre":
+        pre_main(int(sys.argv[1]), int(sys.argv[2]))
+    else:
+        main()

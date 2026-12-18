@@ -50,6 +50,9 @@ struct Cfg {
     static constexpr bool head_write = get_named_compile_time_arg_val("hub_head_write") == 1;
     static constexpr bool tail_write = get_named_compile_time_arg_val("hub_tail_write") == 1;
     static constexpr bool do_read = get_named_compile_time_arg_val("hub_read") == 1;
+    // MoE blocks: a first read + norm (the shortcut u) of X before the head write (README "Hub", pre-read)
+    static constexpr bool pre_read = get_named_compile_time_arg_val("hub_pre_read") == 1;
+    static constexpr uint32_t NCOEF = pre_read ? 14 : 11;
     // test only: 0 normal; the activation carries 1 a, 2 rs, 3 gamma, 4 rs without the rsqrt (sum of squares),
     // 5 + h the parts tile of hub h
     static constexpr uint32_t debug = get_named_compile_time_arg_val("hub_debug");
@@ -83,6 +86,7 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
     const uint32_t gaddr = pc.next();
     const uint32_t nbanks = pc.next();
     const uint32_t gpage = pc.next();
+    const uint32_t gaddr_sc = pc.next();  // pre-read gamma (same page layout); 0 without pre-read
     // persistent X: hand it to compute
     cb_reserve_back(C::x, C::NX);
     cb_push_back(C::x, C::NX);
@@ -91,16 +95,27 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
         cb_push_back(C::j, 1);
         cb_reserve_back(C::p, 1);
         cb_push_back(C::p, 1);
-        cb_reserve_back(C::gamma, C::NA);
-        uint32_t dst = get_write_ptr(C::gamma);
-        for (uint32_t q = 0; q < C::NA; ++q) {
-            const uint32_t page = gpage + q;
-            noc_async_read(get_noc_addr_from_bank_id<true>(page % nbanks, gaddr + (page / nbanks) * 4096), dst, 4096);
-            dst += 4096;
+        // gamma CB holds 2 NA with pre-read: the pre-read's gamma first
+        for (uint32_t g = 0; g < (C::pre_read ? 2u : 1u); ++g) {
+            const uint32_t ga = (C::pre_read && g == 0) ? gaddr_sc : gaddr;
+            cb_reserve_back(C::gamma, C::NA);
+            uint32_t dst = get_write_ptr(C::gamma);
+            for (uint32_t q = 0; q < C::NA; ++q) {
+                const uint32_t page = gpage + q;
+                noc_async_read(get_noc_addr_from_bank_id<true>(page % nbanks, ga + (page / nbanks) * 4096), dst, 4096);
+                dst += 4096;
+            }
+            noc_async_read_barrier();
+            cb_push_back(C::gamma, C::NA);
         }
-        noc_async_read_barrier();
-        cb_push_back(C::gamma, C::NA);
         tr.mark(0x13);
+    }
+    if constexpr (C::pre_read) {
+        // parts landing round 0 (slots [0, H)); round 1 lands in slots [H, 2H): no race between the rounds
+        cb_reserve_back(C::parts, C::H * C::RT);
+        noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::H);
+        cb_push_back(C::parts, C::H * C::RT);
+        tr.mark(0x14);
     }
     if constexpr (C::head_write) {
         cb_reserve_back(C::z, C::NZ);
@@ -111,7 +126,7 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
     }
     if constexpr (C::do_read) {
         cb_reserve_back(C::parts, C::H * C::RT);
-        noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::H);
+        noc_semaphore_wait_min(sem_ptr(resolve_sem(psem)), C::pre_read ? 2 * C::H : C::H);
         cb_push_back(C::parts, C::H * C::RT);
         tr.mark(0x11);
     }
@@ -132,7 +147,8 @@ FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
 #if defined(COMPILE_FOR_BRISC)
 FORCE_INLINE void writer(ArgCursor pc, Tracer& tr) {
     using C = Cfg;
-    if constexpr (C::do_read) {
+    // per read round (pre-read first): the parts Dests, then the activation Dests
+    for (uint32_t round = 0; round < (C::pre_read ? 2u : 1u) && C::do_read; ++round) {
         // the partial to every hub core's parts landing (unicasts: H multicasts serialised at ~4 us each at B=16)
         const uint32_t npd = pc.next();
         cb_wait_front(C::part, C::RT);
@@ -143,7 +159,7 @@ FORCE_INLINE void writer(ArgCursor pc, Tracer& tr) {
             pd.signal();
         }
         cb_pop_front(C::part, C::RT);
-        tr.mark(0x20);
+        tr.mark(0x20 + 2 * round);
         const uint32_t nd = pc.next();
         cb_wait_front(C::act, C::NA);
         const uint32_t src = get_read_ptr(C::act);
@@ -156,7 +172,7 @@ FORCE_INLINE void writer(ArgCursor pc, Tracer& tr) {
             e.signal();
         }
         cb_pop_front(C::act, C::NA);
-        tr.mark(0x21);
+        tr.mark(0x21 + 2 * round);
     }
 }
 #endif
@@ -165,7 +181,7 @@ FORCE_INLINE void writer(ArgCursor pc, Tracer& tr) {
 // Common runtime args: alpha[3], beta[3], c[3] (fp32 bits), 1/D, eps.
 #if defined(COMPILE_FOR_TRISC)
 FORCE_INLINE void load_coeffs(ArgCursor& c, uint32_t* w) {
-    for (uint32_t i = 0; i < 11; ++i) {
+    for (uint32_t i = 0; i < Cfg::NCOEF; ++i) {
         w[i] = c.next();
     }
 }
@@ -224,144 +240,162 @@ FORCE_INLINE void write_pass(const uint32_t* w, bool fused_read) {
     }
 }
 
+// read: a = sum_s c_s X_s, sq = round(a^2) (X stays in its CB)
+FORCE_INLINE void read_pass(const uint32_t* c) {
+    using C = Cfg;
+    cb_reserve_back(C::a, C::NA);
+    cb_reserve_back(C::sq, C::NA);
+    for (uint32_t i = 0; i < C::NA; ++i) {
+        tile_regs_acquire();
+        copy_init(C::x);
+        for (uint32_t s = 0; s < 3; ++s) {
+            copy_tile(C::x, s * C::NA + i, s);
+        }
+        MATH(({
+            ncf_sfpu::Coeffs k;
+            for (uint32_t q = 0; q < 3; ++q) {
+                k.c[q] = c[q];
+            }
+            ncf_sfpu::hub_sfpu_init();
+            ncf_sfpu::read(k);
+        }));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(C::a);
+        pack_tile<true>(3, C::a, i);
+        pack_reconfig_data_format(C::sq);
+        pack_tile<true>(4, C::sq, i);
+        tile_regs_release();
+    }
+    cb_push_back(C::a, C::NA);
+    cb_push_back(C::sq, C::NA);
+}
+
+// stats over the hub cores, rsqrt, normalize with the next gamma -> act (w: the coefficients, w[9] 1/D, w[10] eps;
+// mk: trace mark offset of the round)
+FORCE_INLINE void stats_norm(const uint32_t* w, Tracer& tr, uint32_t mk) {
+    using C = Cfg;
+    // stats: per row tile, the row sums of this core's squares
+    cb_wait_front(C::sq, C::NA);
+    cb_wait_front(C::j, 1);
+    cb_reserve_back(C::part, C::RT);
+    // compute-kernel inits do not reconfigure unpacker formats here (no sentinel): switch srcA/srcB from the
+    // unpack-to-dest fp32 operands to the matmul operands explicitly, and back before the next copies
+    reconfig_data_format(C::j, C::sq);
+    for (uint32_t r = 0; r < C::RT; ++r) {
+        matmul_init(C::sq, C::j);  // per row tile: the rounding below changes math state
+        tile_regs_acquire();
+        for (uint32_t f = 0; f < C::F; ++f) {
+            matmul_tiles(C::sq, C::j, r * C::F + f, 0, 0);
+        }
+        // the partial feeds the totals matmul, which unpacks TF32: round (truncation biased the norm)
+        MATH(({
+            ncf_sfpu::hub_sfpu_init();
+            ncf_sfpu::round_tf32_tile(0);
+        }));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(C::part);
+        pack_tile<true>(0, C::part, r);
+        tile_regs_release();
+    }
+    cb_push_back(C::part, C::RT);
+    cb_pop_front(C::sq, C::NA);
+    tr.mark(0x32 + mk);
+    // totals over the hub cores, rsqrt
+    cb_wait_front(C::parts, C::H * C::RT);
+    cb_wait_front(C::p, 1);
+    cb_reserve_back(C::rs, C::RT);
+    for (uint32_t r = 0; r < C::RT; ++r) {
+        reconfig_data_format(C::parts, C::p);
+        matmul_init(C::p, C::parts);  // again per row tile: the rsqrt SFPU init below changes math state
+        tile_regs_acquire();
+        for (uint32_t h = 0; h < C::H; ++h) {
+            matmul_tiles(C::p, C::parts, 0, h * C::RT + r, 0);
+        }
+        if constexpr (C::debug != 4) {
+            MATH(({
+                ncf_sfpu::rms_init();
+                ncf_sfpu::rms(w[9], w[10]);
+            }));
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(C::rs);
+        pack_tile<true>(0, C::rs, r);
+        tile_regs_release();
+    }
+    cb_push_back(C::rs, C::RT);
+    if constexpr (C::debug < 5) {
+        cb_pop_front(C::parts, C::H * C::RT);
+    }
+    tr.mark(0x33 + mk);
+    // normalize
+    reconfig_data_format_srca(C::a);
+    cb_wait_front(C::a, C::NA);
+    cb_wait_front(C::rs, C::RT);
+    cb_wait_front(C::gamma, C::NA);
+    cb_reserve_back(C::act, C::NA);
+    for (uint32_t r = 0; r < C::RT; ++r) {
+        for (uint32_t f = 0; f < C::F; ++f) {
+            const uint32_t i = r * C::F + f;
+            tile_regs_acquire();
+            copy_init(C::a);
+            copy_tile(C::a, i, 0);
+            copy_init(C::rs);
+            copy_tile(C::rs, r, 1);
+            copy_init(C::gamma);
+            copy_tile(C::gamma, i, 2);
+            if constexpr (C::debug >= 5) {
+                reconfig_data_format_srca(C::parts);
+                copy_init(C::parts);
+                copy_tile(C::parts, (C::debug - 5) * C::RT + r, 1);
+                reconfig_data_format_srca(C::a);
+            }
+            if constexpr (C::debug == 0) {
+                MATH(({
+                    ncf_sfpu::hub_sfpu_init();
+                    ncf_sfpu::scale2();
+                }));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(C::act);
+            constexpr uint32_t src = C::debug == 0 ? 0 : (C::debug >= 4 ? 1 : C::debug - 1);
+            pack_tile<true>(src, C::act, i);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(C::act, C::NA);
+    cb_pop_front(C::a, C::NA);
+    cb_pop_front(C::rs, C::RT);
+    cb_pop_front(C::gamma, C::NA);
+    if constexpr (C::debug >= 5) {
+        cb_pop_front(C::parts, C::H * C::RT);
+    }
+    tr.mark(0x34 + mk);
+}
+
 FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
     using C = Cfg;
-    uint32_t w[11];
+    uint32_t w[C::NCOEF];
     load_coeffs(cc, w);
     compute_kernel_hw_startup(C::x, C::x, C::a);
     cb_wait_front(C::x, C::NX);
     tr.mark(0x30);
+    if constexpr (C::pre_read) {
+        read_pass(&w[11]);
+        tr.mark(0x36);
+        stats_norm(w, tr, 0x10);  // marks 0x42..0x44
+    }
     if constexpr (C::do_read) {
         if constexpr (C::head_write) {
             write_pass(w, true);
         } else {
-            cb_reserve_back(C::a, C::NA);
-            cb_reserve_back(C::sq, C::NA);
-            for (uint32_t i = 0; i < C::NA; ++i) {
-                tile_regs_acquire();
-                copy_init(C::x);
-                for (uint32_t s = 0; s < 3; ++s) {
-                    copy_tile(C::x, s * C::NA + i, s);
-                }
-                MATH(({
-                    ncf_sfpu::Coeffs k;
-                    for (uint32_t q = 0; q < 3; ++q) {
-                        k.c[q] = w[6 + q];
-                    }
-                    ncf_sfpu::hub_sfpu_init();
-                    ncf_sfpu::read(k);
-                }));
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_reconfig_data_format(C::a);
-                pack_tile<true>(3, C::a, i);
-                pack_reconfig_data_format(C::sq);
-                pack_tile<true>(4, C::sq, i);
-                tile_regs_release();
-            }
-            cb_push_back(C::a, C::NA);
-            cb_push_back(C::sq, C::NA);
+            read_pass(&w[6]);
         }
         tr.mark(0x31);
-        // stats: per row tile, the row sums of this core's squares
-        cb_wait_front(C::sq, C::NA);
-        cb_wait_front(C::j, 1);
-        cb_reserve_back(C::part, C::RT);
-        // compute-kernel inits do not reconfigure unpacker formats here (no sentinel): switch srcA/srcB from the
-        // unpack-to-dest fp32 operands to the matmul operands explicitly, and back before the next copies
-        reconfig_data_format(C::j, C::sq);
-        for (uint32_t r = 0; r < C::RT; ++r) {
-            matmul_init(C::sq, C::j);  // per row tile: the rounding below changes math state
-            tile_regs_acquire();
-            for (uint32_t f = 0; f < C::F; ++f) {
-                matmul_tiles(C::sq, C::j, r * C::F + f, 0, 0);
-            }
-            // the partial feeds the totals matmul, which unpacks TF32: round (truncation biased the norm)
-            MATH(({
-                ncf_sfpu::hub_sfpu_init();
-                ncf_sfpu::round_tf32_tile(0);
-            }));
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_reconfig_data_format(C::part);
-            pack_tile<true>(0, C::part, r);
-            tile_regs_release();
-        }
-        cb_push_back(C::part, C::RT);
-        cb_pop_front(C::sq, C::NA);
-        tr.mark(0x32);
-        // totals over the hub cores, rsqrt
-        cb_wait_front(C::parts, C::H * C::RT);
-        cb_wait_front(C::p, 1);
-        cb_reserve_back(C::rs, C::RT);
-        for (uint32_t r = 0; r < C::RT; ++r) {
-            reconfig_data_format(C::parts, C::p);
-            matmul_init(C::p, C::parts);  // again per row tile: the rsqrt SFPU init below changes math state
-            tile_regs_acquire();
-            for (uint32_t h = 0; h < C::H; ++h) {
-                matmul_tiles(C::p, C::parts, 0, h * C::RT + r, 0);
-            }
-            if constexpr (C::debug != 4) {
-                MATH(({
-                    ncf_sfpu::rms_init();
-                    ncf_sfpu::rms(w[9], w[10]);
-                }));
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_reconfig_data_format(C::rs);
-            pack_tile<true>(0, C::rs, r);
-            tile_regs_release();
-        }
-        cb_push_back(C::rs, C::RT);
-        if constexpr (C::debug < 5) {
-            cb_pop_front(C::parts, C::H * C::RT);
-        }
-        tr.mark(0x33);
-        // normalize
-        reconfig_data_format_srca(C::a);
-        cb_wait_front(C::a, C::NA);
-        cb_wait_front(C::rs, C::RT);
-        cb_wait_front(C::gamma, C::NA);
-        cb_reserve_back(C::act, C::NA);
-        for (uint32_t r = 0; r < C::RT; ++r) {
-            for (uint32_t f = 0; f < C::F; ++f) {
-                const uint32_t i = r * C::F + f;
-                tile_regs_acquire();
-                copy_init(C::a);
-                copy_tile(C::a, i, 0);
-                copy_init(C::rs);
-                copy_tile(C::rs, r, 1);
-                copy_init(C::gamma);
-                copy_tile(C::gamma, i, 2);
-                if constexpr (C::debug >= 5) {
-                    reconfig_data_format_srca(C::parts);
-                    copy_init(C::parts);
-                    copy_tile(C::parts, (C::debug - 5) * C::RT + r, 1);
-                    reconfig_data_format_srca(C::a);
-                }
-                if constexpr (C::debug == 0) {
-                    MATH(({
-                        ncf_sfpu::hub_sfpu_init();
-                        ncf_sfpu::scale2();
-                    }));
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_reconfig_data_format(C::act);
-                constexpr uint32_t src = C::debug == 0 ? 0 : (C::debug >= 4 ? 1 : C::debug - 1);
-                pack_tile<true>(src, C::act, i);
-                tile_regs_release();
-            }
-        }
-        cb_push_back(C::act, C::NA);
-        cb_pop_front(C::a, C::NA);
-        cb_pop_front(C::rs, C::RT);
-        cb_pop_front(C::gamma, C::NA);
-        if constexpr (C::debug >= 5) {
-            cb_pop_front(C::parts, C::H * C::RT);
-        }
-        tr.mark(0x34);
+        stats_norm(w, tr, 0);
     }
     if constexpr (C::tail_write) {
         write_pass(w, false);

@@ -169,11 +169,14 @@ class Hub:
     """The HUB role of one sublayer program."""
 
     def __init__(self, prog, state: ResidualState, *, gamma=None, read_logits=None, write_logits=None,
-                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5, debug=0, dump=False):
+                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5, debug=0, dump=False,
+                 pre_gamma=None, pre_read_logits=None):
         """parity: this sublayer's; its partials land in z[parity] (z_slot_addr, zsem). The write consumes
         z[parity] (tail_write: this sublayer's update, at the end of this program) or z[1 - parity] (head_write:
         the previous sublayer's update, deferred to the head of this program and fused with the read; then
-        write_logits / retention_logits are the previous sublayer's)."""
+        write_logits / retention_logits are the previous sublayer's).
+        pre_gamma / pre_read_logits (MoE blocks): a first read + norm of X before the head write (the block-start
+        shortcut u); its activation goes to `pre_act_dests` (pre_via_relay), the main read's to `act_dests`."""
         assert not (head_write and tail_write)
         self.prog = prog
         self.state = state
@@ -184,12 +187,15 @@ class Hub:
         self.debug = debug
         self.head_write, self.tail_write = head_write, tail_write
         self.do_read = gamma is not None
+        self.pre_read = pre_gamma is not None
+        assert not self.pre_read or self.do_read
+        nr = 2 if self.pre_read else 1
         hc = p.cores
         c = prog.cb
         self.cb_x = c("hub.x", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_xo = c("hub.xo", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
         self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[self.zin])
-        self.cb_gamma = c("hub.gamma", hc, ttnn.float32, p.RT * p.F)
+        self.cb_gamma = c("hub.gamma", hc, ttnn.float32, nr * p.RT * p.F)
         self.cb_a = c("hub.a", hc, ttnn.float32, p.RT * p.F)
         # dump (tests): the statistics CBs sit on L1 tensors that the host reads after the run (self.dumps)
         self.dumps = {}
@@ -206,7 +212,7 @@ class Hub:
 
         self.cb_sq = dc("sq", p.RT * p.F)
         self.cb_part = dc("part", p.RT)
-        self.cb_parts = dc("parts", p.H * p.RT)
+        self.cb_parts = dc("parts", nr * p.H * p.RT)
         self.cb_j = c("hub.j", hc, ttnn.float32, 1, tensor=state.consts["j"])
         self.cb_p = c("hub.p", hc, ttnn.float32, 1, tensor=state.consts["p"])
         if dump:
@@ -217,13 +223,19 @@ class Hub:
         self.gamma_t = gamma_tensor(mesh, p, gamma) if self.do_read else None
         if self.gamma_t is not None:
             prog.io_tensors.append(self.gamma_t)
+        self.pre_gamma_t = gamma_tensor(mesh, p, pre_gamma) if self.pre_read else None
+        if self.pre_read:
+            prog.io_tensors.append(self.pre_gamma_t)
         rc = read_coeffs(read_logits) if read_logits is not None else [0.0] * 3
         if write_logits is not None:
             al, be = write_coeffs(write_logits, retention_logits)
         else:
             al, be = [1.0] * 3, [0.0] * 3
         self.coeff_words = [f32_bits(v) for v in al + be + rc] + [f32_bits(1.0 / D), f32_bits(eps)]
+        if self.pre_read:
+            self.coeff_words += [f32_bits(v) for v in read_coeffs(pre_read_logits)]
         self.act_dests = []  # callables(chip, h, core) -> list[Dest]
+        self.pre_act_dests = []
         self.zcount = None  # per hub core index -> count
 
     def z_slot_addr(self, chip_rank, rt=0, f=0):
@@ -231,7 +243,7 @@ class Hub:
         p = self.plan
         return self.state.z[self.parity].buffer_address() + (chip_rank * p.RT * p.F + rt * p.F + f) * 4096
 
-    def act_via_relay(self, relay_core, land_addr, relay_sem):
+    def act_via_relay(self, relay_core, land_addr, relay_sem, pre=False):
         """Route the activation through `relay_core`: every hub core unicasts its slice into the relay's copy of the
         landing (land_addr(byte offset) -> address, same layout as the consumers'), one `relay_sem` increment each;
         the relay then multicasts the whole landing once (relay_stage). Several hub multicasts to a large rectangle
@@ -239,8 +251,9 @@ class Hub:
         p = self.plan
         rx, ry = noc_xy(self.prog.mesh, relay_core)
         tb = 64 * p.R  # bf16 [R, 32] tile
-        self.act_dests.append(lambda chip, h, core: [Dest(0, rx, ry, rx, ry, land_addr(h * p.F * 2048), relay_sem, 1,
-                                                          0, 0, 0, (D // 32) * tb)])
+        (self.pre_act_dests if pre else self.act_dests).append(
+            lambda chip, h, core: [Dest(0, rx, ry, rx, ry, land_addr(h * p.F * 2048), relay_sem, 1, 0, 0, 0,
+                                        (D // 32) * tb)])
         return [relay_sem, p.H]
 
     @property
@@ -257,7 +270,8 @@ class Hub:
                      hub_cb_a=self.cb_a, hub_cb_sq=self.cb_sq, hub_cb_part=self.cb_part, hub_cb_parts=self.cb_parts,
                      hub_cb_j=self.cb_j, hub_cb_p=self.cb_p, hub_cb_rs=self.cb_rs, hub_cb_act=self.cb_act,
                      hub_rt=p.RT, hub_f=p.F, hub_h=p.H, hub_r=p.R, hub_head_write=int(self.head_write),
-                     hub_tail_write=int(self.tail_write), hub_read=int(self.do_read), hub_debug=self.debug)
+                     hub_tail_write=int(self.tail_write), hub_read=int(self.do_read), hub_debug=self.debug,
+                     hub_pre_read=int(self.pre_read))
         nbanks = mesh.dram_grid_size().x
         cidx = {(c.x, c.y): i for i, c in enumerate(p.cores)}
 
@@ -265,19 +279,24 @@ class Hub:
             h = cidx[(core.x, core.y)]
             zc = self.zcount[h] if self.zcount is not None else 0
             gaddr = self.gamma_t.buffer_address() if self.gamma_t is not None else 0
-            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F]
+            gsc = self.pre_gamma_t.buffer_address() if self.pre_read else 0
+            return [self.state.zsem[self.zin], zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F, gsc]
 
         def brisc(chip, core):
             h = cidx[(core.x, core.y)]
             if not self.do_read:
                 return []
-            words = [p.H]
-            for k in range(p.H):
-                words += Dest(0, *hx[k], *hx[k], cb_addr(self.cb_parts, h * p.RT * 4096), self.s_parts).words()
-            ds = [d for fn in self.act_dests for d in fn(chip, h, core)]
-            words.append(len(ds))
-            for d in ds:
-                words += d.words()
+            words = []
+            rounds = [self.pre_act_dests, self.act_dests] if self.pre_read else [self.act_dests]
+            for rnd, dests in enumerate(rounds):
+                words.append(p.H)
+                slot = (rnd * p.H + h) * p.RT * 4096
+                for k in range(p.H):
+                    words += Dest(0, *hx[k], *hx[k], cb_addr(self.cb_parts, slot), self.s_parts).words()
+                ds = [d for fn in dests for d in fn(chip, h, core)]
+                words.append(len(ds))
+                for d in ds:
+                    words += d.words()
             return words
 
         role = Role(
