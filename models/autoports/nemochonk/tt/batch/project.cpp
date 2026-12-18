@@ -34,7 +34,9 @@ void kernel_main() {
         constexpr uint32_t weight = 1;
 #endif
         cb_wait_front(x, kt * groups);
+#ifndef NEMO_FLUSH_COLS
         cb_reserve_back(y, cols * groups);
+#endif
         for (uint32_t c = 0; c < cols; ++c) {
             tile_regs_acquire();
             for (uint32_t i = 0; i < kt; i += chunk) {
@@ -47,13 +49,21 @@ void kernel_main() {
                 cb_pop_front(weight, chunk);
             }
             tile_regs_commit();
+#ifdef NEMO_FLUSH_COLS
+            cb_reserve_back(y, groups);
+#endif
             tile_regs_wait();
             for (uint32_t g = 0; g < groups; ++g) {
                 pack_tile(g, y);
             }
             tile_regs_release();
+#ifdef NEMO_FLUSH_COLS
+            cb_push_back(y, groups);
+#endif
         }
+#ifndef NEMO_FLUSH_COLS
         cb_push_back(y, cols * groups);
+#endif
         cb_pop_front(x, kt * groups);
     }
 }

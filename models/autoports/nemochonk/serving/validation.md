@@ -123,6 +123,17 @@ request model before rendering. Omitted, low, high and max produced
 effort IDs 2358, 2358, 34037 and 5332, preserving the original request.
 The pinned suite, assertions, caps and prompts are unchanged.
 
+At 8d4e26a0c2 the engine reached B16. Seven tests passed before a
+delayed release of a request that had left the active rows invalidated
+the remaining B15 decode. ce6b97fbfb clears residency only if a released
+lane still participates in the live trace, with a regression test for
+release after compaction. The original stop test for "Stop" also failed.
+Its reply chatcmpl-9c582c843028f87a stopped at that string while quoting
+the prompt in reasoning. It reported 15 reasoning tokens, null content,
+finish_reason stop and stop_reason Stop. The test assumes content is
+iterable. --diagnostics now runs paired seeded stop and no-stop probes
+for failed stop checks. Keep their results separate from the suite.
+
 ## SWE smoke
 
 The separate SWE Python 3.12 environment used the pins in
@@ -316,3 +327,14 @@ e5a57cea66 used 26,583,040 trace bytes after capturing through B16 with
 395 MiB before workspace. Check the per-bucket trace and DRAM counters
 and largest contiguous allocation before inferring a supported capacity.
 Prefix snapshots stay disabled for this pool.
+
+The native vLLM parser and plugin admitted 1,048,576 as both maximum
+context and pool target with 16 users, 32-token blocks and 2,048-token
+scheduler chunks. CPU orchestration coverage uses 512 consecutive chunks
+through the adapter, 32,768 randomly assigned pages, then two device-style
+feedback steps with a 64-bit seed. Every cached ID matches and block 0
+stays unused. The next step is rejected for both resident and reloaded
+input. This exercises orchestration with a CPU backend. Device decode at
+that position measured 13.5868 ms with feedback at B1 in job
+1797565822-bab05844a4. It used a seeded cache, so sustained cold prefill
+still requires its own measurement.

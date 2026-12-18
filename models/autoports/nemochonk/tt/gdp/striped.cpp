@@ -58,6 +58,23 @@ void kernel_main() {
         auto complete = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
         noc_semaphore_wait_min(complete, peers + pass * dk);
         cb_push_back(x, kt * groups);
+#ifdef NEMO_FLUSH_COLS
+        // Count the columns cumulatively to keep all in-flight source
+        // tiles resident until the final NoC write barrier.
+        for (uint32_t c = 0; c < cols; ++c) {
+            cb_wait_front(y, (c + 1) * groups);
+            if (!pass && (slot * cols + c) * 32 >= width) {
+                continue;
+            }
+            for (uint32_t u = 0; u < users; ++u) {
+                const uint32_t tile = get_read_ptr(y) + c * users * 64 + (u / rows) * rows * 64 + (u % rows) * 32;
+                const uint32_t off = dst + (slot * cols + c) * 64;
+                const uint64_t base = pass ? remote(7 + u, off) : remote(7, off + 2 * u * width);
+                noc_async_write(tile, base, 32);
+                noc_async_write(tile + 32 * rows, base + 32, 32);
+            }
+        }
+#else
         cb_wait_front(y, cols * groups);
         for (uint32_t u = 0; u < users; ++u) {
             const uint32_t tile = get_read_ptr(y) + (u / rows) * rows * 64 + (u % rows) * 32;
@@ -72,6 +89,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
         noc_async_write_barrier();
         cb_pop_front(y, cols * groups);
         noc_semaphore_inc(remote(7, get_semaphore(pass ? 0 : 2)), 1);

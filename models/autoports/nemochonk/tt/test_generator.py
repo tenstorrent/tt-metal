@@ -86,11 +86,11 @@ class _Model:
         cache.fill_(-1)
 
     def _consume(self, slot, tokens, position, table, cache):
-        for p, token in enumerate(tokens, position):
-            page, offset = int(table[p // 32]), p % 32
-            assert 0 < page < len(cache)
-            cache[page, offset] = int(token)
-            self.state[slot] = (self.state[slot] + int(token) + p) % 32
+        positions = torch.arange(position, position + len(tokens))
+        pages = table[positions // 32]
+        assert (pages > 0).all() and (pages < len(cache)).all()
+        cache[pages, positions % 32] = tokens.long()
+        self.state[slot] = (self.state[slot] + int(tokens.sum()) + int(positions.sum())) % 32
         return self.state[slot]
 
     def prefill(self, cache, chunks, starts, page_table, slots, final):
@@ -222,17 +222,25 @@ class GeneratorTest(unittest.TestCase):
         limit = 1048576
         model, gen, runtime, backend = engine(1, limit)
         self.assertEqual(gen.width, 32768)
-        table = torch.arange(1, 32769).reshape(1, -1)
-        # Resume on the last page without running a million Python updates.
-        gen.ends[0] = limit - 5
-        prompt = torch.ones((1, limit - 2), dtype=torch.int32)
-        first = prefill(model, prompt, table, starts=[limit - 5]).argmax(-1)
+        table = (1 + torch.randperm(32768, generator=torch.Generator().manual_seed(17), dtype=torch.int32))[None]
+        prompt = torch.arange(limit - 2).remainder_(VOCAB)
+        for start in range(0, len(prompt), 2048):
+            end = min(start + 2048, len(prompt))
+            final = end == len(prompt)
+            out = prefill(model, prompt[None, :end], table, starts=[start], final=[final])
+            if not final:
+                self.assertFalse(out.any())
+        self.assertEqual(len(backend.prefills), 512)
+        self.assertEqual(gen.ends, [limit - 2])
+        first = out.argmax(-1)
         second = decode(model, first, [limit - 2], table, temperature=1.0, seed=2**60 + 7, blocking=True)
         decode(model, second, [-1], None, reload=False, blocking=True)
         self.assertEqual(gen.ends, [limit])
         self.assertEqual(gen.positions[0, 0].item(), limit)
         self.assertEqual(runtime.policy[0, :2].tolist(), [7, 2**28])
-        self.assertEqual(model.cache[-1, -1].item(), second.item())
+        expected = torch.cat((prompt, first.flatten(), second.flatten()))
+        self.assertTrue(torch.equal(model.cache[table[0]].flatten(), expected))
+        self.assertTrue((model.cache[0] == -1).all())
         calls = backend.calls
         with self.assertRaisesRegex(ValueError, "configured context"):
             decode(model, second, [-1], None, reload=False, blocking=True)

@@ -21,6 +21,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
     striped = not sparse and stage.striped
+    flush = [("NEMO_FLUSH_COLS", "1")] if striped and getattr(stage, "flush_cols", False) else []
     depth = 4 if sparse else stage.depth
     assert 3 <= depth <= 15
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
@@ -84,7 +85,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, rows, batch, stage.in_width],
             runtime_args=wt,
-            defines=[("INDEXER", "1")] if sparse else [],
+            defines=[("INDEXER", "1")] if sparse else flush,
             config=ttnn.WriterConfigDescriptor(),
         )
         project = ttnn.KernelDescriptor(
@@ -92,7 +93,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
             runtime_args=layer.projection_args(workers),
-            defines=layer.projection_defines,
+            defines=layer.projection_defines + flush,
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)
