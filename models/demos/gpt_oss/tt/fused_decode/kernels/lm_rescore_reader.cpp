@@ -55,22 +55,6 @@ void kernel_main() {
     cb_reserve_back(cb_x, kx + 1);
     const uint32_t xl = get_write_ptr(cb_x);
     constexpr uint32_t x_bytes = kx * row_tile;
-#ifdef RS_ROWS16
-    // DFLASH_B1_LOOK16: x holds 16 rows ([16, 32] row tiles: face f, row r at f 512 + r 32); this program (rows = 8)
-    // takes half h (runtime arg 11): rows 8 h .. 8 h + 7, the [8, 16] face halves at f 512 + h 256
-    static_assert(rows == 8, "RS_ROWS16: two 8-row halves");
-    const uint32_t half = get_arg_val<uint32_t>(11);
-    if (e == 0) {
-        for (uint32_t t = 0; t < kx; ++t) {
-            for (uint32_t f = 0; f < 2; ++f) {
-                const uint32_t b = t * 1024 + f * 512 + half * 256;
-                noc_async_read(s_x.get_noc_addr(b / 2048, b % 2048), xl + t * row_tile + f * 256, 256);
-            }
-        }
-    }
-    constexpr uint32_t l_rows = 16;  // the stage-1 lists' rows per core
-    const uint32_t l_row0 = 8 * half;
-#else
     if (e == 0) {
         for (uint32_t p = 0; p * 2048 < x_bytes; ++p) {
             const uint32_t nb = x_bytes - p * 2048 < 2048 ? x_bytes - p * 2048 : 2048;
@@ -79,7 +63,6 @@ void kernel_main() {
     }
     constexpr uint32_t l_rows = rows;
     constexpr uint32_t l_row0 = 0;
-#endif
     volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(xl + kx * row_tile);
     for (uint32_t i = 0; i < 32 * rows; ++i) {
         ones[i] = (i < 16 * rows && i % 16 < nbias) ? 0x3F80 : 0;  // the bias rows (as the stream writers)

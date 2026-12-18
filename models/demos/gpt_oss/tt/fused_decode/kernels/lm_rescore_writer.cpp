@@ -54,12 +54,7 @@ void kernel_main() {
         // [rows, 32] tile: face (lane / 16) of rows x 16 values, row ri
         int32_t s = static_cast<int32_t>(static_cast<int16_t>(o[(lane / 16) * 16 * rows + ri * 16 + lane % 16]));
         s ^= (s >> 31) & 0x7FFF;
-#ifdef RS_ROWS16
-        // DFLASH_B1_LOOK16: half h's rows (runtime arg 3) of the 16-row stage-2 lists
-        const uint64_t dst = l0 + 8 * (16 * ji + 8 * get_arg_val<uint32_t>(3) + ri);
-#else
         const uint64_t dst = l0 + 8 * (rows * ji + ri);
-#endif
         noc_inline_dw_write(dst, static_cast<uint32_t>(s));
         noc_inline_dw_write(dst + 4, c);
     }

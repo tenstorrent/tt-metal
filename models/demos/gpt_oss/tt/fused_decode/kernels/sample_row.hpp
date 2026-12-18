@@ -197,22 +197,6 @@ inline uint32_t row_tail(uint32_t m, uint32_t inv_t, uint32_t top_p, volatile tt
 }
 
 // the uniform draw for (seed, position): u = hash(seed, position)
-// DFLASH_LEV_QTEMP: the drafter's proposal q at temperature tau times the user's (q's inverse temperature scaled by
-// QS = 65536 / tau, Q16). Speculative sampling stays exact for any q; only the acceptance changes.
-inline uint32_t q_inv(uint32_t inv_t, uint32_t qs) {
-    const uint64_t v = (static_cast<uint64_t>(inv_t) * qs) >> 16;
-    return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
-}
-#ifdef LEV_QSCALE
-#define LEVQ_INV(x) q_inv((x), LEV_QSCALE)
-#else
-#define LEVQ_INV(x) (x)
-#endif
-#ifdef QSCALE_MAIN
-#define MAIN_INV(x) q_inv((x), QSCALE_MAIN)
-#else
-#define MAIN_INV(x) (x)
-#endif
 inline uint32_t draw_u(uint32_t seed, int32_t pos) {
     return mix32(seed ^ mix32(static_cast<uint32_t>(pos) * 0x9E3779B9u + 0x632BE5ABu));
 }

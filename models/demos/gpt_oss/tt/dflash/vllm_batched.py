@@ -482,7 +482,7 @@ def _b2_l1_walk(v2, v1, share):
     """(r1x) the two-user verify's L1 tensors (attribute paths 3 deep) and the batch-1 verify's tensor at the same path;
     share: point v2 at v1's tensor (same shape, dtype, memory config) and free v2's, for scratch tensors only (both
     passes run on one queue, never at once). Per-round inputs / outputs / predictor state stay v2's own."""
-    keep = ("tokens", "pos", "page_table", "swa_page_table", "result", "accept", "pred", "ctx", "cut")
+    keep = ("tokens", "pos", "page_table", "swa_page_table", "result", "accept", "pred", "ctx")
     seen, rows, tot, shared = set(), [], 0, 0
 
     def walk(a, b, path, depth):
@@ -2279,13 +2279,9 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     if cb is not None:
                         cb(u, out[u])
                     continue
-                cc_ = 8
                 for i_ in range(1, K + 1):
-                    if res[i_] == 4294967295:  # (DFLASH_CUT) the drafter's cut row: a token that cannot match
-                        cc_ = i_
+                    if res[i_] == 4294967295:  # (an invalid draft row: a token that cannot match)
                         res[i_] = (res[M + i_ - 1] + 1) % 200000
-                if not look:
-                    self._lstat.setdefault("cut", [0] * 9)[cc_] += 1
                 anchor, pos = pending["rows"][u]
                 assert res[0] == anchor, f"batch-1 DFlash round anchor {res[0]} != {anchor} (row {u})"
                 out[u] = RetainedProposal(anchor, pos, res[1 : K + 1], res[M : M + K + 1])

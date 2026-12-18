@@ -860,7 +860,7 @@ class LinearStream(_BankStreamOp):
         self.prefetch_cols = prefetch_cols
         self.rows = rows
         self.gather_split = gather_split and self.x_pages > 0 and rows > 1 and len(self.assignments) > 1
-        # rows = 16 (DFLASH_B1_LOOK16): two [8, 32] halves per K tile (kernels/stream_linear_writer.cpp ROW_HALVES)
+        # rows = 16: two [8, 32] halves per K tile (kernels/stream_linear_writer.cpp ROW_HALVES)
         assert rows in (1, 2, 4, 8, 16), "custom_mm in0 tiles are [1, 2, 4 or 8] x 32"
         assert out_mode != 6 or rows > 1, "out_mode 6 (per-row argmax) is the multi-row LM head"
         self.weight_dtype = weight_dtype
@@ -949,7 +949,7 @@ class LinearStream(_BankStreamOp):
                 ttnn.bfloat16,
                 64
                 if M == 1
-                else 128 + 64 * M + 128 + 64 * M + (64 if __import__("os").environ.get("DFLASH_CUT") else 0),
+                else 128 + 64 * M + 128 + 64 * M,
                 1,
             ),
         ]

@@ -70,10 +70,6 @@ class _Norm:
         self.tt_weight = tt_weight
 
 
-def verify_model_term(verify):
-    return verify.model.decode_terminal
-
-
 class FusedDraft:
     def __init__(self, draft, verify, dtype=ttnn.bfloat8_b):
         """draft: the DFlashDraft; verify: the FusedVerify it feeds (its boundary, partial buffer,
@@ -138,18 +134,6 @@ class FusedDraft:
         # often; the verify pass rescores its candidates in BF8)
         assert len(verify.lm_head.assignments) == LM_READERS * banks
         self.lm_w, n = verify.lm_weights, verify.lm_n4
-        self.vmap, _vd = None, draft.vd
-        if os.environ.get("DFLASH_DRAFT_VOCAB"):
-            import json as _json
-
-            from .lm_head import pruned_lm_head
-
-            _ids = _json.load(open(os.environ["DFLASH_DRAFT_VOCAB"]))[
-                : int(os.environ.get("DFLASH_DRAFT_VOCAB_N", "32768"))
-            ]
-            self.lm_w, n, _vd, self.vmap = pruned_lm_head(
-                mesh, verify_model_term(verify), LM_READERS, _ids, os.environ.get("DFLASH_DRAFT_VOCAB_CACHE")
-            )
         import os as _os
 
         self.rescore_k = 0
@@ -194,16 +178,13 @@ class FusedDraft:
         )
         from .verify import SAMPLE_LEV, SAMPLE_LEV_N
 
-        _cut = None if getattr(verify, "cut_buf", None) is None else (verify.cut_buf, verify.cut_thr)
-        self.lev = SAMPLE_LEV and self.vmap is None and _cut is None and M <= 8
+        self.lev = SAMPLE_LEV and M <= 8
         self.gather = ArgmaxGather(
             mesh,
             M,
             self.rescore_k or len(self.lm.assignments),
-            _vd,
+            draft.vd,
             kind=0,
-            remap=self.vmap,
-            cut=_cut,
             lev=self.lev,
             lev_n=SAMPLE_LEV_N,
         )
@@ -323,7 +304,7 @@ class FusedDraft:
         self.prep_kv_write2.notify_only = True
         # host-only dry build of the joint attention program (descriptors, nothing enqueued): a Python assert mid-pass
         # after device ops are queued hangs the device (cross-program semaphores), so every check fires here first
-        assert self.gather.kind == 0 and not os.environ.get("DFLASH_DRAFT_KEEP"), "joint draft: kind 0, no DRAFT_KEEP"
+        assert self.gather.kind == 0, "joint draft: kind 0"
         d = self.d
         kc, vc = d.caches[0]
         o_noc = [self.mesh.worker_core_from_logical_core(c) for c, *_ in self.o.assignments]

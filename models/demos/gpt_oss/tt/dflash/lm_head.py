@@ -45,55 +45,6 @@ def _hf_lm_head():
         return f.get_tensor(name)
 
 
-def pruned_lm_head(mesh_device, terminal, readers, ids, cache_dir=None, dtype=ttnn.bfloat4_b):
-    """-> (weights, n, vds, table): the LM head over the kept token ids only (device d holds ids[d::tp], its column j
-    = virtual id d * vds + j); table: [vds * tp / 16, 16] UINT32 virtual id -> token id (DRAM, one 64-byte page per
-    16 ids), padding columns carry the MASK bias."""
-    import hashlib
-
-    banks = mesh_device.dram_grid_size().x
-    hidden, tp = terminal.hidden, terminal.tp
-    step = banks * readers
-    per = [ids[d::tp] for d in range(tp)]
-    vds = max(len(x) for x in per)
-    t_ = -(-vds // TILE)
-    n_tiles = -(-t_ // step) * step
-    n = n_tiles * TILE
-    vds = n
-    rows = linear_stream_rows(mesh_device, hidden, n)
-    tag = hashlib.md5(str(list(ids)).encode()).hexdigest()[:10]
-    cache = (
-        None
-        if cache_dir is None
-        else f"{cache_dir}/dflash_lm_head_pruned_bfp4_{tag}_n{n}_b{banks}" + dense_rounded_tag()
-    )
-    marker = None if cache is None else Path(cache + ".built")
-    layouts = None
-    if marker is None or not marker.exists():
-        w = _hf_lm_head().transpose(0, 1).float()
-        layouts = []
-        for d in range(tp):
-            wd = torch.zeros(hidden, n)
-            wd[:, : len(per[d])] = w[:, per[d]]
-            bias = torch.zeros(n)
-            bias[len(per[d]) :] = MASK
-            layouts.append(stream_linear_layout(wd, bias, banks, None))
-    t = as_stream_tensor(mesh_device, layouts, rows, dtype, cache)
-    mark_cache_built(marker)
-    tab = torch.zeros(tp * vds, dtype=torch.int32)
-    for d in range(tp):
-        tab[d * vds : d * vds + len(per[d])] = torch.tensor(per[d], dtype=torch.int32)
-    table = ttnn.from_torch(
-        tab.reshape(-1, 16),
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=mesh_device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
-    return t, n, vds, table
-
-
 def padded_lm_head(
     mesh_device, terminal, readers, cache_dir=None, dtype=LM_HEAD_DECODE_WEIGHT_DTYPE, round_robin=False
 ):

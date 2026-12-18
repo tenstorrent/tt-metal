@@ -642,17 +642,6 @@ void kernel_main() {
                     volatile tt_l1_ptr uint32_t* keys = wq + rows * q_cols;
                     volatile tt_l1_ptr uint32_t* split =
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MOE_SPLIT_SEM));
-#ifdef MOE_CUT
-                    const uint32_t n_cut = get_arg_val<uint32_t>(6);
-                    const uint32_t cut_l1 = exp_chunks + MOE_CUT;
-                    noc_async_read(
-                        get_noc_addr(
-                            get_arg_val<uint32_t>(9 + 2 * n_cut),
-                            get_arg_val<uint32_t>(10 + 2 * n_cut),
-                            get_arg_val<uint32_t>(11 + 2 * n_cut)),
-                        cut_l1,
-                        16);
-#endif
 #ifdef ROW_HALVES
                     // 16 rows: the logits are two [8, 32] tiles; BRISC takes rows 0-7 (the first), NCRISC rows 8-15
                     router_topk::rows_ids<q_cols, 8>(reinterpret_cast<const uint32_t*>(src), 0, 8, ids, keys);
@@ -661,19 +650,6 @@ void kernel_main() {
 #endif
                     noc_semaphore_wait_min(split, 1);
                     invalidate_l1_cache();
-#ifdef MOE_CUT
-                    noc_async_read_barrier();
-                    invalidate_l1_cache();
-                    {
-                        // rows past the drafter's cut take row 0's experts: they add nothing to the union
-                        const uint32_t c = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cut_l1)[0];
-                        for (uint32_t r = (c >= 1 ? c : rows); r < rows; ++r) {
-                            for (uint32_t j = 0; j < q_cols; ++j) {
-                                ids[r * q_cols + j] = ids[j];
-                            }
-                        }
-                    }
-#endif
                     uint32_t slot[32];
 #ifdef MOE_EXACT_TOP1
                     // exact top-1 expert layers (GPT_OSS_DECODE_SPLIT_RANKS): per row, as one-user decode, the top-1

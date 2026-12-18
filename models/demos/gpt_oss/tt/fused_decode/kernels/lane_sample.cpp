@@ -312,7 +312,7 @@ void kernel_main() {
             const uint32_t seed = prm[u] ^ SEED_SALT;
             uint32_t total = 0;
             const uint32_t keep =
-                row_weights(lst + r * 64, cnt[r], MAIN_INV(prm[u + 1]), prm[u + 2], prm[u + 3], tkey, tid, tw, total, pk);
+                row_weights(lst + r * 64, cnt[r], prm[u + 1], prm[u + 2], prm[u + 3], tkey, tid, tw, total, pk);
             uint32_t tok = keep == 0 ? 0u : tid[0];
 #ifdef LEV
             const uint32_t drow = row + U;
@@ -331,7 +331,7 @@ void kernel_main() {
                 } else if (LT_C1[ts] != 0xFF && dcnt[r] > 0) {
                     uint32_t qtot = 0;
                     const uint32_t qk = row_weights(
-                        dl + r * 64, dcnt[r], LEVQ_INV(prm[u + 1]), prm[u + 2], prm[u + 3], qkey, qid, qw, qtot, pk);
+                        dl + r * 64, dcnt[r], prm[u + 1], prm[u + 2], prm[u + 3], qkey, qid, qw, qtot, pk);
                     const uint32_t c1 = enc[LT_C1[ts] * U + tu] & 0xFFFFFu;
                     tok = LT_C2[ts] == 0xFF ? lev_row(tid, tw, keep, total, qid, qw, qk, qtot, c1, seed, pos[row], qh)
                                             : rrs2x(
@@ -356,7 +356,7 @@ void kernel_main() {
                 if (lev) {
                 uint32_t qtot = 0;
                 const uint32_t qk =
-                    row_weights(dl + r * 64, dcnt[r], LEVQ_INV(prm[u + 1]), prm[u + 2], prm[u + 3], qkey, qid, qw, qtot, pk);
+                    row_weights(dl + r * 64, dcnt[r], prm[u + 1], prm[u + 2], prm[u + 3], qkey, qid, qw, qtot, pk);
                 tok = lev_row(tid, tw, keep, total, qid, qw, qk, qtot, enc[drow] & 0xFFFFFu, seed, pos[row], qh);
             }
 #endif

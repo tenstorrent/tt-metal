@@ -1474,12 +1474,6 @@ class _LaneSample:
             defines += [("TREE_DRAFT", "1"), ("TREE_GATE", f"{int(round(LANE_TREE_GATE * 65536))}ull")]
         elif tree is not None:
             defines.append(("LANE_TREE", "1"))
-        from .argmax import LEV_QSCALE  # (DFLASH_LEV_QTEMP: the drafter's draws and the verify's q, same scale)
-
-        if LEV_QSCALE and salt == self.DRAFT_SALT:
-            defines.append(("QSCALE_MAIN", f"{LEV_QSCALE}u"))
-        if LEV_QSCALE and lev is not None:
-            defines.append(("LEV_QSCALE", f"{LEV_QSCALE}u"))
         cargs = [t.buffer_address() for t in io[:4]] + [tok.buffer_address()] + [t.buffer_address() for t in io[5:]]
         mk_k = lambda cores, ra, proc, noc, cbi: ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "lane_sample.cpp"), core_ranges=cores,

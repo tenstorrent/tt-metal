@@ -32,7 +32,6 @@ from models.demos.gpt_oss.tests.test_lane_sample import (  # noqa: F401
     mesh,
 )
 from models.demos.gpt_oss.tt.dflash import batched as bmod
-from models.demos.gpt_oss.tt.dflash.argmax import lev_qinv
 from models.demos.gpt_oss.tt.dflash.batched import _LaneSample
 
 SIB_SALT, B2_SALT, ACC2_SALT = 0x68E31DA4, 0x1B873593, 0x27D4EB2F
@@ -231,7 +230,7 @@ def test_lane_tree_sampler(mesh, U):
         if tie:
             ties.add(r)
         w = words[4 * (r % U) : 4 * (r % U) + 4]
-        ti, tw = _weights(k, i, lev_qinv(w[1]), w[2], w[3])
+        ti, tw = _weights(k, i, w[1], w[2], w[3])
         e = _draft_row(ti, tw, w[0] ^ _LaneSample.DRAFT_SALT, pos_h[r], r // U)
         exp3.append(e)
         if tie:
@@ -278,7 +277,7 @@ def test_lane_tree_sampler(mesh, U):
                 dr = (DEPTH[s] + 1) * U + u
                 qk, qi, tie2 = _top33(qb[dr - row0])
                 tie = tie or tie2
-                qi_, qw = _weights(qk, qi, lev_qinv(w[1]), w[2], w[3])
+                qi_, qw = _weights(qk, qi, w[1], w[2], w[3])
                 c1 = d[C1[s] * U + u]
                 if C2[s] is None:
                     e = _lev_w(ti, tw, qi_, qw, c1, seed, vp[r])

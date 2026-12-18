@@ -19,7 +19,7 @@ import ttnn
 from models.demos.gpt_oss.tests.test_b1_lev import _dev, _per_dev, _topn
 from models.demos.gpt_oss.tests.test_lane_lev import ACC_SALT, _pick, _u, _weights
 from models.demos.gpt_oss.tests.test_lane_sample import _bf16_key, mesh  # noqa: F401 (the fixture)
-from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather, lev_qinv
+from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather
 
 VD = 50272
 DR, VR, NLD, NLV, LEVN = 8, 4, 36, 12, 8
@@ -97,7 +97,7 @@ class _Setup:
 
 def _q(cd, r, w):
     c = sum((_topn(cd[r][g], LEVN) for g in range(4)), [])
-    return _weights([k for k, _ in c], [i for _, i in c], lev_qinv(w[1]), w[2], w[3])
+    return _weights([k for k, _ in c], [i for _, i in c], w[1], w[2], w[3])
 
 
 def _p(cv, r, w):

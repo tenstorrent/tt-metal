@@ -30,7 +30,7 @@ from models.demos.gpt_oss.tests.test_b1_lev import (
     _topn,
 )
 from models.demos.gpt_oss.tests.test_lane_sample import _draw, mesh  # noqa: F401 (the fixture)
-from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather, lev_qinv
+from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather
 
 UW = 512  # LEV_USER_BYTES / 4
 REC = 4 + 3 * 68  # a 4-row user's stash record: header + 3 draft rows
@@ -102,7 +102,7 @@ def test_b2_joint_lev(mesh, samps):
         for j in range(1, 4):
             r = 4 * u + j
             c = sum((_topn(cd[r][d], LEVN) for d in range(4)), [])
-            exp[r] = _draw([k for k, _ in c], [i for _, i in c], w4[0] ^ LEV_DRAFT_SALT, lev_qinv(w4[1]), w4[2], w4[3],
+            exp[r] = _draw([k for k, _ in c], [i for _, i in c], w4[0] ^ LEV_DRAFT_SALT, w4[1], w4[2], w4[3],
                            starts[u] + j)  # fmt: skip
     print(f"samps {samps}: joint block {blk} expected {exp}")
     assert blk == exp

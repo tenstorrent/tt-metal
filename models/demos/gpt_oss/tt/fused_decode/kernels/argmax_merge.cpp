@@ -35,9 +35,7 @@
 // result and the device acceptance below are unchanged.
 // Parameters: runtime arg SAMPLE_ARG = the L1 address (this core) of [seed, inv_temp Q16, top_k, top_p Q16] per user
 // (two users with ACCEPT_USERS 2: user u's at word 4 u).
-#ifndef CUT_T
 #define SAMPLE_KEY_Q8 1
-#endif
 #endif
 
 // LEV (DFLASH_SAMPLE_LEV, dflash/argmax.py lev): Leviathan speculative sampling with drafter-sampled drafts.
@@ -57,7 +55,7 @@
 #define LEV_REC 272u         // draft record: [keep, total, draft, 0, ids x 32, weights x 32]
 #define LEV_USER_BYTES 2048u
 
-#if defined(CUT_T) || defined(SAMPLE_KEY_Q8)
+#ifdef SAMPLE_KEY_Q8
 // signed order key (16-bit BF16 order key) -> the value in Q8 fixed point (integer only)
 inline int32_t key_q8(int32_t key) {
     const uint32_t b = static_cast<uint32_t>(key < 0 ? (key ^ 0x7FFF) : key) & 0xFFFF;
@@ -175,12 +173,7 @@ void kernel_main() {
     constexpr auto in_args = TensorAccessorArgs<7>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
     constexpr auto src_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
-#ifdef ARGMAX_ROWS16
-    // DFLASH_B1_LOOK16: 16 rows, a 128-byte slot ([key, id] per row); no CUT, no device acceptance
-    static_assert(rows == 16, "ARGMAX_ROWS16: 16 rows");
-#else
     static_assert(2 * rows <= 16, "a 64-byte slot holds [key, id] for 8 rows");
-#endif
 #ifdef SAMPLE
     static_assert(kind == 1, "SAMPLE: the verify merge");
     static_assert(n_lists * ARGMAX_RING <= 64, "SAMPLE: at most 64 candidates per row");
@@ -225,23 +218,7 @@ void kernel_main() {
             take(r, static_cast<int32_t>(l[(c * rows + r) * 2]), voff + l[(c * rows + r) * 2 + 1]);
         }
     }
-#ifdef CUT_T
-    constexpr uint32_t slot_bytes = 128;  // [key, id, second key, 0] per row
-    volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(payload);
-    for (uint32_t r = 0; r < rows; ++r) {
-        int32_t sec = INT32_MIN;
-        for (uint32_t c = 0; c < n_lists; ++c) {
-            const int32_t key = static_cast<int32_t>(l[(c * rows + r) * 2]);
-            if (voff + l[(c * rows + r) * 2 + 1] != best_id[r] && key > sec) {
-                sec = key;
-            }
-        }
-        pl[4 * r] = static_cast<uint32_t>(best_key[r]);
-        pl[4 * r + 1] = best_id[r];
-        pl[4 * r + 2] = static_cast<uint32_t>(sec);
-        pl[4 * r + 3] = 0;
-    }
-#elif defined(SAMPLE)
+#if defined(SAMPLE)
     constexpr uint32_t slot_bytes = rows * n_lists * 8;  // [key, global id] x n_lists per row
     volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(payload);
     for (uint32_t r = 0; r < rows; ++r) {
@@ -289,11 +266,7 @@ void kernel_main() {
         }
     }
 #else
-#ifdef ARGMAX_ROWS16
-    constexpr uint32_t slot_bytes = 128;
-#else
     constexpr uint32_t slot_bytes = 64;
-#endif
     volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(payload);
     for (uint32_t r = 0; r < rows; ++r) {
         pl[2 * r] = static_cast<uint32_t>(best_key[r]);
@@ -309,34 +282,7 @@ void kernel_main() {
     noc_semaphore_wait(recv, ARGMAX_RING);
     noc_semaphore_set(recv, 0);
     invalidate_l1_cache();
-#ifdef CUT_T
-    for (uint32_t r = 0; r < rows; ++r) {
-        best_key[r] = INT32_MIN;
-        best_id[r] = 0xFFFFFFFFu;
-    }
-    for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
-        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes);
-        for (uint32_t r = 0; r < rows; ++r) {
-            take(r, static_cast<int32_t>(t[4 * r]), t[4 * r + 1]);
-        }
-    }
-    uint32_t cut = rows;
-    for (uint32_t r = 1; r < rows && cut == rows; ++r) {
-        int32_t sec = INT32_MIN;
-        for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
-            volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes);
-            const int32_t v = static_cast<int32_t>(t[4 * r + 1] == best_id[r] ? t[4 * r + 2] : t[4 * r]);
-            sec = v > sec ? v : sec;
-        }
-        if (sec != INT32_MIN && key_q8(best_key[r]) - key_q8(sec) < CUT_T) {
-            cut = r;
-        }
-    }
-#ifdef CUT_FIX
-    cut = CUT_FIX;  // (DFLASH_CUT_FIX: a fixed cut: rows >= CUT_FIX leave the MoE union, acceptance stops at CUT_FIX - 1 drafts)
-#endif
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(CUT_ARG))[0] = cut;
-#elif defined(SAMPLE)
+#if defined(SAMPLE)
     {
         // gather each row's ARGMAX_RING * n_lists candidates, read its position, draw
         constexpr uint32_t NC = ARGMAX_RING * n_lists;
@@ -539,7 +485,7 @@ void kernel_main() {
             }
             volatile tt_l1_ptr uint32_t* rr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec + LEV_HDR + (r - 1) * LEV_REC);
             uint32_t total = 0;
-            const uint32_t keep = RW_(cand, NC, LEV_N, LEVQ_INV(prm[1]), prm[2], prm[3], tkey, rr + 4, rr + 36, total, pk);
+            const uint32_t keep = RW_(cand, NC, LEV_N, prm[1], prm[2], prm[3], tkey, rr + 4, rr + 36, total, pk);
             uint32_t d = keep == 0 ? 0u : rr[4];
             if (keep > 1) {
                 d = pick(rr + 4, rr + 36, keep, total, draw_u(seed, dpos[r]));
@@ -625,22 +571,6 @@ void kernel_main() {
     constexpr uint32_t out_off = 0;
 #endif
     if constexpr (kind == 0) {
-#ifdef REMAP
-        {
-            // pruned drafter head: best_id = the kept-column (virtual) id; the table maps it to the token id
-            constexpr auto map_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
-            const auto s_map = TensorAccessor(map_args, get_arg_val<uint32_t>(7), 64);
-            const uint32_t mbuf = (tok + src_page + 127) & ~63u;
-            for (uint32_t r = 1; r < rows; ++r) {
-                noc_async_read(s_map.get_noc_addr(best_id[r] >> 4), mbuf + 64 * r, 64);
-            }
-            noc_async_read_barrier();
-            invalidate_l1_cache();
-            for (uint32_t r = 1; r < rows; ++r) {
-                best_id[r] = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mbuf + 64 * r)[best_id[r] & 15];
-            }
-        }
-#endif
         // ARGMAX_OUT_ROWS (two-user verify): [last, best[1] .. best[OUT_ROWS - 1]] into entries out_off (runtime
         // arg 7) .. of the verify token input (one user's block rows)
         o[0] = src_tok[0];
@@ -650,11 +580,6 @@ void kernel_main() {
 #ifdef ARGMAX_JOINT2
         static_assert(rows == 8, "joint draft: two users of 4 rows");
         o[4] = src_tok[4];  // (DFLASH_B2_JOINT: rows 4 .. 7 are user 1's block [last, 3 drafts])
-#endif
-#ifdef DRAFT_KEEP
-        for (uint32_t r = DRAFT_KEEP + 1; r < rows; ++r) {
-            o[r] = o[DRAFT_KEEP];  // (repeat the last kept draft: fewer distinct tokens, fewer experts in the verify)
-        }
 #endif
     } else {
         uint32_t blk[rows];
@@ -682,18 +607,6 @@ void kernel_main() {
             }
         } else if (tr_bit) {
             o[3] = 0xFFFFFFFFu;
-        }
-#endif
-#ifdef CUT_K1
-        {
-            // the drafter's cut: rows >= c ran on row 0's experts; acceptance (device and host) stops at c - 1 drafts
-            volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(CUT_ARG));
-            invalidate_l1_cache();
-            const uint32_t c = cp[0];
-            if (c >= 1 && c < rows) {
-                o[c] = 0xFFFFFFFFu;
-            }
-            cp[0] = rows;
         }
 #endif
     }

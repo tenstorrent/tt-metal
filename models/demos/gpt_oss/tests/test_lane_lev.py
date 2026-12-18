@@ -30,7 +30,6 @@ from models.demos.gpt_oss.tests.test_lane_sample import (
     _rep,
     _scaled_q8,
 )
-from models.demos.gpt_oss.tt.dflash.argmax import lev_qinv
 from models.demos.gpt_oss.tt.dflash.batched import _LaneSample
 
 ACC_SALT = 0x5BD1E995
@@ -84,7 +83,7 @@ def _lev(pk, pi, qk, qi, w, pos, d, lookup):
     uu = _u(w[0], pos)
     if lookup or qk is None:
         return _pick(ti, tw, uu)
-    qi_, qw = _weights(qk, qi, lev_qinv(w[1]), w[2], w[3])
+    qi_, qw = _weights(qk, qi, w[1], w[2], w[3])
     qd = dict(zip(qi_, qw))
     pd = dict(zip(ti, tw))
     wq, wp = qd.get(d, 0), pd.get(d, 0)
@@ -142,7 +141,7 @@ def test_lane_lev(mesh, U, B):
         if tie:
             continue
         w = words[4 * (r % U) : 4 * (r % U) + 4]
-        exp = _draw(k, i, w[0] ^ _LaneSample.DRAFT_SALT, lev_qinv(w[1]), w[2], w[3], int(pos_h[0, r]))
+        exp = _draw(k, i, w[0] ^ _LaneSample.DRAFT_SALT, w[1], w[2], w[3], int(pos_h[0, r]))
         nchk += 1
         nbad += exp != dr[r]
     assert all(dr[r] == 0 for r in range(row0))

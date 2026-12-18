@@ -57,9 +57,7 @@ BOUNDARY_HELPERS = 4  # the multi-core boundary's helper cores (grid row 2: no s
 BOUNDARY_LINKS = 2  # one fabric sender per link (4093 -> 4067 us verify pass at ISL 256)
 OPROJ_READERS = 3  # o_proj readers per bank (5.020 -> 4.997 ms round at ISL 256 vs 2)
 DOWN_READERS = 3
-BA_SLICES = int(
-    __import__("os").environ.get("BA_SLICES", "26")
-)  # block attention slices per (kv head, tile group), capped by the free cores
+BA_SLICES = 26  # block attention slices per (kv head, tile group), capped by the free cores
 # block attention leaves (1..3, 1) free: leaders whose K / V reads starved for 100+ us in some layers at ISL 128K
 # (block attention 228 -> 340-385 us there; 233 us flat without them, 23 slices instead of 24)
 BA_EXCLUDE = [(1, 1), (2, 1), (3, 1)]
@@ -80,24 +78,12 @@ SAMPLE_LEV_N = int(__import__("os").environ.get("DFLASH_SAMPLE_LEV_N", "8"))
 TREE = SAMPLE_LEV and __import__("os").environ.get("DFLASH_TREE", "0") == "1"
 LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per stage-1 core (argmax.py B1_SAMPLE_PER_DEVICE)
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
-LOOK16_HELPERS = [(0, 2), (1, 2), (2, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2)]  # (DFLASH_B1_LOOK16, see FusedVerify)
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
 
 
 def _ba_perm(cores):
-    """BA_PERM (experiment): reorder the block attention's cores. rev: reversed; colmajor: column-major; seedN: shuffled."""
-    import os
-    import random
-
-    m = os.environ.get("BA_PERM", "colmajor")
-    cores = list(cores)
-    if m == "rev":
-        cores = cores[::-1]
-    elif m == "colmajor":
-        cores = sorted(cores, key=lambda c: (c.x, c.y))
-    elif m.startswith("seed"):
-        random.Random(int(m[4:])).shuffle(cores)
-    return cores
+    """The block attention's cores in column-major order."""
+    return sorted(cores, key=lambda c: (c.x, c.y))
 
 
 def _native_stream(dtype):
@@ -126,21 +112,6 @@ def _split_ranks(dtype):
     return ms.split_spec(dtype)[1]
 
 
-def _lowL(self, mesh, tag):
-    from loguru import logger as _lg
-
-    if os.environ.get("DFLASH_B2_L1LOG", "0") == "1":
-        _lg.info(f"verify L1 (M {getattr(self, 'M', '?')}): {mesh.lowest_occupied_compute_l1_address() or 0} {tag}")
-
-
-def _l1log(mesh, M, what):
-    """(DFLASH_L1LOG, diagnosis) the lowest resident L1 address while a 16-row verify is built."""
-    if M == 16 and os.environ.get("DFLASH_L1LOG", "0") == "1":
-        from loguru import logger as _lg
-
-        _lg.info(f"DFLASH_L1LOG verify16 before {what}: lowest resident L1 {mesh.lowest_occupied_compute_l1_address()}")
-
-
 class FusedVerify:
     def __init__(
         self,
@@ -151,22 +122,14 @@ class FusedVerify:
         capture_layers=(1, 6, 11, 16, 21),
         users=1,
         share=None,
-        boundary_slots=None,
-        partial_pages=None,
         alias=None,
     ):
         """model: the fused-decode gpt-oss Model (one user); page_table: its [1, blocks] INT32 page table (torch);
         kv_cache: per layer [k_cache, v_cache]. users = 2 (rows = 8): two users side by side, rows 0-3 user 0's block
         [last, d1 .. d3] and rows 4-7 user 1's, each with its own positions and page-table rows (set_users).
-        rows = 16 (img_b1k DFLASH_B1_K15, from img_look DFLASH_B1_LOOK16): the batch-1 lookup verify of [anchor, 15
-        lookup tokens]: 8 boundary helpers, block attention Tt = 4, host acceptance (no device accept / cut), the drafter
-        context captured into two 8-row context buffers (set_context_halves). share: another FusedVerify whose weight
-        copies (balanced down streams, LM heads) and boundary partial this one reads (r1x: of the same rows, then its
-        DecodeBoundary too; 16 rows: the 8-row verify, whose partial must hold partial_pages >= 16 rows' pages).
-        boundary_slots: shared boundary receive slots (fused_decode/boundary.py shared_helper_slots); partial_pages: a
-        larger boundary partial (the 8-row verify's, which the 16-row one then shares)."""
+        share: another FusedVerify of the same rows whose weight copies (balanced down streams, LM heads), boundary
+        partial and DecodeBoundary this one reads (r1x)."""
         assert users in (1, 2) and (users == 1 or rows == 8), "two users of 4 rows"
-        assert rows != 16 or not os.environ.get("DFLASH_CUT"), "16 rows: no DFLASH_CUT"
         self.U = users
         self.model = model
         mesh = self.mesh = model.mesh_device
@@ -182,7 +145,6 @@ class FusedVerify:
         q_cols, k_cols = self.nq * self.hd // TILE, self.nkv * self.hd // TILE
         # (r1x) share: another FusedVerify of the same rows whose DecodeBoundary (its ~147 KB of resident L1 per core:
         # fabric / exchange buffers) this one reuses; the two never run at once (one command queue)
-        _l1log(mesh, M, "start")  # (DFLASH_L1LOG)
         self.boundary = (
             share.boundary
             if share is not None and share.M == M
@@ -194,13 +156,9 @@ class FusedVerify:
                 rows=M,
                 links=BOUNDARY_LINKS,
                 ccl="fabric",
-                # (16 rows: 45 pages -> 8 helpers of 6 pages, each helper's slice one fabric packet as at 8 rows), skipping
-                # (3, 2): the 8-row boundary's last helper, whose pad page in the shared receive slots must stay zero
-                helpers=LOOK16_HELPERS if M == 16 else [(x, 2) for x in range(BOUNDARY_HELPERS)],
-                slot_tensors=boundary_slots,
+                helpers=[(x, 2) for x in range(BOUNDARY_HELPERS)],
             )
         )
-        _lowL(self, mesh, "before b = self.boundary")
         b = self.boundary
         self.gamma_in = [b.flat_gamma(L.input_layernorm) for L in self.layers]
         self.gamma_post = [b.flat_gamma(L.post_attention_layernorm) for L in self.layers]
@@ -216,7 +174,6 @@ class FusedVerify:
             heads=(q_cols, k_cols),
             rows=M,
         )
-        _l1log(mesh, M, "qkv")  # (DFLASH_L1LOG)
         self.o_proj = LinearStream(
             mesh,
             self.nq * self.hd // TILE,
@@ -228,10 +185,8 @@ class FusedVerify:
             rows=M,
             gather_split=True,
         )
-        _lowL(self, mesh, "before mlp0 = self.layers[0].mlp")
         mlp0 = self.layers[0].mlp
         self.top_k, self.n_experts = mlp0.router.top_k, mlp0.router.num_experts
-        _l1log(mesh, M, "oproj")  # (DFLASH_L1LOG)
         self.router = LinearStream(
             mesh,
             H // TILE,
@@ -245,7 +200,6 @@ class FusedVerify:
             # off the DRAM bank rows (the MoE's readers take them, dflash/moe_fused.py)
             exclude=[(x, 9) for x in range(mesh.compute_with_storage_grid_size().x)],
         )
-        _lowL(self, mesh, "before ex = mlp0.experts")
         ex = mlp0.experts
         inter_pad = ex.decode_weights.intermediate_padded
         # the QKV program's attention cores: clear of the QKV writers and the boundary cores
@@ -262,7 +216,6 @@ class FusedVerify:
             for x0 in range(grid.x - 7)
             if not any((x0 + i % 8, y0 + i // 8) in taken for i in range(M * self.nkv))
         ]
-        _l1log(mesh, M, "router")  # (DFLASH_L1LOG)
         self.row_attn = RowAttention(
             mesh,
             M,
@@ -272,46 +225,23 @@ class FusedVerify:
             kv_cache[0][0].shape[2],
             max_chunks=-(-window // TILE) + 1,
             cores_start=(0, 5) if (0, 5) in free else (free[0] if free else (0, 0)),
-            # (16 rows: 32 cores; no 8 x 4 block is clear of the QKV writers and the 8 helpers -> any 32 free cores)
             core_list=None if free else free_cores(mesh, taken, M * self.nkv),
             user_rows=M // users,
         )
         # full-attention layers: block attention
-        _lowL(self, mesh, "before full = [i for i, L in enumerat")
         full = [i for i, L in enumerate(self.layers) if not L.self_attn.config.sliding_window]
         ba_taken = taken | set(BA_EXCLUDE)
-        # (img_ba3) DFLASH_B1_BA3=1 (one user, 8 rows): both packed Q tiles on one core (tq2) with the ba3 compute kernel
-        # (needs DFLASH_BA3=1, BA_LMM=1; BA3_G sets its group size), DFLASH_B1_BA3_S slices (default 52 = the same 104
-        # cores as 26 x 4)
-        b1_ba3 = __import__("os").environ.get("DFLASH_B1_BA3", "0") == "1" and users == 1 and M == 8
-        if b1_ba3:
-            assert (
-                __import__("os").environ.get("DFLASH_BA3", "0") == "1"
-                and __import__("os").environ.get("BA_LMM", "0") == "1"
-            ), "DFLASH_B1_BA3: needs DFLASH_BA3=1 and BA_LMM=1"
-        per_slice = BlockAttention.cores_needed(self.nkv, M, 1, b1_ba3)
-        S = min(
-            int(__import__("os").environ.get("DFLASH_B1_BA3_S", "52")) if b1_ba3 else BA_SLICES,
-            (grid.x * grid.y - len(ba_taken)) // per_slice,
-        )
-        # (img_b1att) DFLASH_B1ATT_S: the 4-row verify's (DFLASH_B1_V4) slices (default BA_SLICES = 26: 52 of ~100 free
-        # cores), capped by the free cores
-        if (
-            M == 4
-            and users == 1
-            and (
-                __import__("os").environ.get("DFLASH_B1ATT_S")
-                or __import__("os").environ.get("DFLASH_B1ATT", "0") == "1"
-            )
-        ):
-            S = min(
-                int(__import__("os").environ.get("DFLASH_B1ATT_S", "32")),
-                (grid.x * grid.y - len(ba_taken)) // per_slice,
-            )
+        per_slice = BlockAttention.cores_needed(self.nkv, M, 1, False)
+        S = min(BA_SLICES, (grid.x * grid.y - len(ba_taken)) // per_slice)
+        # (img_b1att) DFLASH_B1ATT=1: the 4-row verify's (DFLASH_B1_V4) block attention on 32 slices, capped by the
+        # free cores
+        b1att = M == 4 and users == 1 and os.environ.get("DFLASH_B1ATT", "0") == "1"
+        if b1att:
+            S = min(32, (grid.x * grid.y - len(ba_taken)) // per_slice)
         from loguru import logger as _lg
 
         _lg.info(
-            f"verify block attention: {S} slices, {len(ba_taken)} cores taken of {grid.x * grid.y}, M {M}, b1_ba3 {b1_ba3}"
+            f"verify block attention: {S} slices, {len(ba_taken)} cores taken of {grid.x * grid.y}, M {M}"
         )
         self.block_attn = BlockAttention(
             mesh,
@@ -320,25 +250,18 @@ class FusedVerify:
             self.nkv,
             self.hd,
             kv_cache[full[0]][0].shape[2],
-            _ba_perm(free_cores(mesh, ba_taken, BlockAttention.cores_needed(self.nkv, M, S, b1_ba3))),
+            _ba_perm(free_cores(mesh, ba_taken, BlockAttention.cores_needed(self.nkv, M, S, False))),
             S,
             tt_users=users == 2,
-            tq2=b1_ba3,
         )
-        if M == 4 and users == 1 and __import__("os").environ.get("DFLASH_B1ATT", "0") == "1":
-            # (img_b1att) DFLASH_B1ATT=1: the 4-row verify's block attention runs the pipelined fixed-reference loop
-            # with G = DFLASH_B1ATT_G (4) chunks per group, DFLASH_B1ATT_CAP (2) groups in flight (with
-            # DFLASH_B1ATT_S, default 32 here, slices): fewer K / V bytes in flight per core spread the DRAM service
-            # over the cores, the pipelined loop hides the exps behind P . V
-            self.block_attn.b1att = dict(
-                G=int(__import__("os").environ.get("DFLASH_B1ATT_G", "4")),
-                cap=int(__import__("os").environ.get("DFLASH_B1ATT_CAP", "2")),
-            )
+        if b1att:
+            # the pipelined fixed-reference loop with G = 4 chunks per group, 2 groups in flight: fewer K / V bytes in
+            # flight per core spread the DRAM service over the cores, the pipelined loop hides the exps behind P . V
+            self.block_attn.b1att = dict(G=4, cap=2)
             _lg.info(f"verify block attention: DFLASH_B1ATT {self.block_attn.b1att}, {S} slices")
         _lg.info(f"verify block attention cores: {[(c.x, c.y) for c in self.block_attn.core_list]}")
         # the MoE's down weights in the balanced layout (experts/weights.py load_decode_down_bal: one more copy per
         # layer, ~57 MB per device)
-        _lowL(self, mesh, "before self.down_bal, bal_plan = {}, ")
         self.down_bal, bal_plan = {}, None
         # per layer, the expert stream layout (the release settings' GPT_OSS_DECODE_EXPERTS_SPLIT):
         #   transposed: the GPTQ-rounded native streams (GPT_OSS_DECODE_SPLIT_NATIVE: plain BFP4 bytes in transposed
@@ -402,7 +325,6 @@ class FusedVerify:
         )
         # LM head, two stages: the BFP4 head keeps each row's LM_PRESCREEN best columns per core; the device's best
         # per row are rescored with the BF8 weights (laid out round-robin over the banks for the rescore's reads)
-        _lowL(self, mesh, "before term = model.decode_terminal")
         term = model.decode_terminal
         self.vd = term.vd
         cache_dir = os.environ.get("TT_CACHE_PATH")
@@ -429,11 +351,9 @@ class FusedVerify:
         )
         self.rescore = LMRescore(mesh, M, LM_PRESCREEN, len(self.lm_head.assignments), H)
 
-        _lowL(self, mesh, "before rep = ttnn.ReplicateTensorToMe")
         rep = ttnn.ReplicateTensorToMesh(mesh)
         dram, l1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
         # [1, M, heads, head_dim] (tile-padded to 32 head rows): the QKV output row attention reads
-        _l1log(mesh, M, "lm_head+rescore")  # (DFLASH_L1LOG)
         self.q = ttnn.from_torch(
             torch.zeros(1, M, self.nq, self.hd),
             dtype=ttnn.bfloat16,
@@ -444,9 +364,7 @@ class FusedVerify:
         )
         self.pages = rowtile_pages(H, M)
         # (r1x share: the residual scratch, 46 KB on the boundary core, the lowest resident buffer there)
-        if share is not None and M == 16:  # (DFLASH_B1_K15: the 8-row verify's partial, 16 rows' pages)
-            assert share.partial_pages >= self.pages, "share: the 8-row verify needs partial_pages"
-        self.partial_pages = max(partial_pages or 0, self.pages)
+        self.partial_pages = self.pages
         self.partial = (
             share.partial
             if share is not None
@@ -479,7 +397,6 @@ class FusedVerify:
         )
         # inputs: token ids (written by the drafter's argmax merge), row positions, the rows' page table (user 0's row
         # repeated)
-        _l1log(mesh, M, "lists")  # (DFLASH_L1LOG)
         self.tokens = ttnn.from_torch(
             torch.zeros(1, M, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -508,39 +425,18 @@ class FusedVerify:
             self.tokens = (
                 alias.tokens
             )  # (the drafter's argmax merge writes [last, 7 drafts] there; rows 0 .. M - 1 read)
-        _l1log(mesh, M, "tokens/pos/pt")  # (DFLASH_L1LOG)
         self.rot = rope_rotation_tiles(mesh)
         self.cos_table, self.sin_table = model.rope_setup.cos_matrix, model.rope_setup.sin_matrix
         # the on-device merge of the rescored lists (dflash/argmax.py): result = [block tokens, 8 target argmaxes]
         # (UINT32 [1, 2 M], read by read_result)
-        self.cut_buf, self.cut_thr = None, None
-        if os.environ.get("DFLASH_CUT"):
-            # dynamic draft cut (dflash/argmax.py, moe_fused.py): one L1 word on core (0, 0), the argmax merges' core
-            self.cut_thr = float(os.environ["DFLASH_CUT"])
-            _cc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
-            self.cut_buf = ttnn.from_torch(
-                torch.full((1, 1, 1, 8), M, dtype=torch.int32),
-                device=mesh,
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                memory_config=ttnn.MemoryConfig(
-                    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-                    ttnn.BufferType.L1,
-                    ttnn.ShardSpec(_cc, (1, 8), ttnn.ShardOrientation.ROW_MAJOR),
-                ),
-            )
-            self.moe_fused.cut_buf = self.cut_buf
-        _l1log(mesh, M, "rot")  # (DFLASH_L1LOG)
         # (DFLASH_TREE) the 4-row batch-1 verify of drafter rounds (an alias of the 8-row one's positions / tokens)
-        self.tree = TREE and M == 4 and users == 1 and alias is not None and self.cut_buf is None
+        self.tree = TREE and M == 4 and users == 1 and alias is not None
         self.argmax_gather = ArgmaxGather(
             mesh,
             M,
             LM_PRESCREEN,
             self.vd,
             kind=1,
-            cut=None if self.cut_buf is None else (self.cut_buf, None),
             sample=SAMPLE and M <= 8,
             lev=SAMPLE_LEV and M <= 8,
             tree=self.tree,
@@ -557,20 +453,12 @@ class FusedVerify:
             mesh_mapper=rep,
         )
         # set by the drafter (dflash/runner.py): its context buffer and its per-round input tensors
-        _l1log(mesh, M, "argmax+result")  # (DFLASH_L1LOG)
         self.ctx_buffer = self.accept = None
-        self.ctx_halves = None  # (16 rows) set_context_halves
 
     def set_context_buffer(self, buf, split):
         """The drafter's per-device row-tile context buffer (FusedDraft.ctx_buf): device d receives global context tiles
         split[d] = [s, e) of the layer-major 5 x hidden features (whole [M, 32] tiles, one L1 copy per layer)."""
         self.ctx_buffer = (buf, split)
-
-    def set_context_halves(self, buf_a, buf_b, split):
-        """(16 rows) the captured layer outputs' rows 0-7 go to buf_a, rows 8-15 to buf_b: two 8-row context buffers in
-        the layout of FusedDraft.ctx_buf (the drafter's 8-row context pass then runs once per half)."""
-        assert self.M == 16
-        self.ctx_halves = (buf_a, buf_b, split)
 
     def set_accept(self, mask_id, inputs, draft_rows=None):
         """inputs = [verify positions, drafter tokens, positions, RoPE rows, attention bound, context positions, context
@@ -612,7 +500,6 @@ class FusedVerify:
         assert (
             getattr(self, "standalone", False)
             or self.U > 1
-            or self.M == 16
             or (self.M == 4 and self.ctx_buffer is not None)
             or (self.ctx_buffer is not None and self.accept is not None)
         ), "set_context_buffer / set_accept"
@@ -686,8 +573,6 @@ class FusedVerify:
             pending.residual.deallocate(True)
             if i - 1 in self.capture_layers and self.ctx_buffer is not None:  # layer i - 1's output = layer i's input
                 self._capture(i - 1, res)
-            if i - 1 in self.capture_layers and self.ctx_halves is not None:
-                self._capture16(i - 1, res)
             # (the attention outputs are persistent: reused by every layer)
             self.o_proj(
                 sdpa,
@@ -769,43 +654,6 @@ class FusedVerify:
         )
         io = [rec, pt_full, pt_swa] + [t for kv in self.kv_cache for t in kv]
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
-
-    def _capture16(self, L, res):
-        """(16 rows) layer L's output rows ([16, 32] row tiles, sharded over the 8 helpers) -> this device's slice of
-        the two 8-row context buffers (rows 0-7 -> buf_a, 8-15 -> buf_b; kernels/l1_copy_halves.cpp on the helpers)."""
-        buf_a, buf_b, split = self.ctx_halves
-        slot = self.capture_layers.index(L)
-        b, kt = self.boundary, self.H // TILE
-        tb, hb = 1024, 512  # a [16, 32] source tile, an [8, 32] destination tile
-        lo, hi = slot * kt, (slot + 1) * kt
-        tiles_per_helper = b.PH * 2048 // tb
-        mesh_program = ttnn.MeshProgramDescriptor()
-        for coord in b.coords:
-            s_, e = split[coord[1]]
-            a, z = max(lo, s_), min(hi, e)
-            rt = ttnn.RuntimeArgs()
-            for h, c in enumerate(b.helpers):  # helper h holds source tiles [h T, (h + 1) T) of the layer output
-                t0, t1 = max(a - lo, h * tiles_per_helper), min(z - lo, (h + 1) * tiles_per_helper)
-                n = max(0, t1 - t0)
-                rt[c.x][c.y] = [
-                    res.buffer_address() + (t0 - h * tiles_per_helper) * tb if n else 0,
-                    buf_a.buffer_address() + (lo + t0 - s_) * hb if n else 0,
-                    buf_b.buffer_address() + (lo + t0 - s_) * hb if n else 0,
-                    n,
-                ]
-            kernel = ttnn.KernelDescriptor(
-                kernel_source=str(KERNEL_DIR / "l1_copy_halves.cpp"),
-                core_ranges=b.helper_cores,
-                compile_time_args=[1 if buf_a.memory_config().buffer_type == ttnn.BufferType.DRAM else 0],
-                runtime_args=rt,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
-                ),
-            )
-            mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
-                kernels=[kernel], semaphores=[], cbs=[]
-            )
-        ttnn.generic_op([res, buf_a, buf_b], mesh_program)
 
     def _capture4(self, L, res):
         """(DFLASH_B1_V4) _capture of a 4-row verify into the drafter's 8-row context tiles: per [4, 32] row tile

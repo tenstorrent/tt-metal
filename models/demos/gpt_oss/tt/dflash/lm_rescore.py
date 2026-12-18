@@ -19,11 +19,6 @@ class LMRescore:
     def __init__(self, mesh_device, rows, K, n1, hidden):
         """n1: stage-1 cores (lists). The BF8 weights are the padded stream of dflash/lm_head.py padded_lm_head with
         round_robin (column tile n on bank n % banks: the random column reads spread over the banks)."""
-        # rows = 16 (DFLASH_B1_LOOK16): a K x rows rectangle does not fit the grid; two 8-row programs on the K x 8
-        # rectangle, one per half of the rows (kernels/lm_rescore_*.cpp RS_ROWS16)
-        self.halves = rows == 16
-        if self.halves:
-            rows = 8
         self.mesh, self.M, self.K, self.n1 = mesh_device, rows, K, n1
         self.kx = hidden // TILE
         self.kt = self.kx + 1
@@ -37,15 +32,7 @@ class LMRescore:
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(K - 1, rows - 1))])
 
     def __call__(self, lists1, x, w8, lists2):
-        if self.halves:
-            for h in (0, 1):
-                self._run(lists1, x, w8, lists2, h)
-        else:
-            self._run(lists1, x, w8, lists2, None)
-
-    def _run(self, lists1, x, w8, lists2, half):
         M, K = self.M, self.K
-        LM = 16 if half is not None else M  # rows of the lists
         cb_x, cb_w, cb_tab, cb_scr, cb_out = 0, 1, 2, 3, 16
         rows_tile = ttnn.TileDescriptor(ttnn.Tile([M, TILE]))
 
@@ -67,7 +54,7 @@ class LMRescore:
         reader_ct = [cb_x, cb_w, cb_tab, cb_scr, self.n1, K, M, self.kx, self.col_bytes, NBIAS]
         for t in (lists1, x):
             reader_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
-        writer_ct = [cb_out, cb_tab, M, K, K * LM * 8] + ttnn.TensorAccessorArgs(lists2).get_compile_time_args()
+        writer_ct = [cb_out, cb_tab, M, K, K * M * 8] + ttnn.TensorAccessorArgs(lists2).get_compile_time_args()
         c0, c1 = self.core_list[0], self.core_list[-1]
         a_, b_ = self.mesh.worker_core_from_logical_core(c0), self.mesh.worker_core_from_logical_core(c1)
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -76,10 +63,6 @@ class LMRescore:
             reader_rt[c.x][c.y] = [lists1.buffer_address(), x.buffer_address(), w8.buffer_address(), r, j]
             reader_rt[c.x][c.y] = list(reader_rt[c.x][c.y]) + [a_.x, a_.y, b_.x, b_.y, a_.x, a_.y]
             writer_rt[c.x][c.y] = [lists2.buffer_address(), r, j]
-            if half is not None:
-                reader_rt[c.x][c.y] = list(reader_rt[c.x][c.y]) + [half]
-                writer_rt[c.x][c.y] = list(writer_rt[c.x][c.y]) + [half]
-        hdef = [("RS_ROWS16", "1")] if half is not None else []
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
@@ -88,14 +71,13 @@ class LMRescore:
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
-                defines=[("RS_RR", str(self.mesh.dram_grid_size().x))] + hdef,
+                defines=[("RS_RR", str(self.mesh.dram_grid_size().x))],
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "lm_rescore_writer.cpp"),
                 core_ranges=self.cores,
                 compile_time_args=writer_ct,
                 runtime_args=writer_rt,
-                defines=hdef,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(

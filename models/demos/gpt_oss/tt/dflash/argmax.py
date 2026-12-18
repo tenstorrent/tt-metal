@@ -19,17 +19,6 @@ from ..fused_decode.boundary import KERNEL_DIR
 CORE = ttnn.CoreCoord(0, 0)
 LEV_USER_BYTES = 2048  # (kernels/argmax_merge.cpp LEV_USER_BYTES: one user's stash record)
 LEV_DRAFT_SALT = 0x2545F491
-# DFLASH_LEV_QTEMP=tau: the drafter's proposal q at tau x the user's temperature (kernels/sample_row.hpp q_inv); exact
-# for any tau, 1 = the drafter's own distribution, -> 0 = its argmax
-_QT = float(__import__("os").environ.get("DFLASH_LEV_QTEMP", "1") or 1)
-LEV_QSCALE = 0 if _QT == 1.0 else max(1, int(round(65536.0 / _QT)))
-
-
-def lev_qinv(inv_t):
-    """(host mirror of q_inv) q's inverse temperature word for the user's inv_t word"""
-    return (
-        inv_t if not LEV_QSCALE else min(0xFFFFFFFF, (inv_t * LEV_QSCALE) >> 16)
-    )  # (as dflash/batched.py _LaneSample.DRAFT_SALT)
 
 
 _LEV_STASH = {}
@@ -90,31 +79,24 @@ class ArgmaxGather:
         n_lists,
         vocab_per_device,
         kind,
-        remap=None,
-        cut=None,
         sample=False,
         lev=False,
         lev_n=8,
         tree=False,
     ):
         self.mesh_device = mesh_device
-        self.remap = remap  # kind 0, pruned drafter head: [*, 16] UINT32 virtual id -> token id (DRAM)
         self.rows, self.n_lists, self.vd, self.kind = rows, n_lists, vocab_per_device, kind
         rep = ttnn.ReplicateTensorToMesh(mesh_device)
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(CORE, CORE)])
         self.coords = [ttnn.MeshCoordinate(0, c) for c in range(mesh_device.shape[1])]
         self.ring = mesh_device.shape[1]
-        self.cut = cut  # DFLASH_CUT: (L1 word on CORE, margin threshold or None)
-        self.slot = 128 if (cut is not None and kind == 0) else 64  # [key, id] x rows (<= 8) (+ second key)
-        if rows == 16:  # DFLASH_B1_LOOK16: [key, id] x 16 rows (kernels/argmax_merge.cpp ARGMAX_ROWS16)
-            assert cut is None and remap is None, "16 rows: no cut, no remap"
-            self.slot = 128
+        self.slot = 64  # [key, id] x rows (<= 8)
         # sample (DFLASH_SAMPLE, kernels/argmax_merge.cpp SAMPLE): every device sends all n_lists candidates per row and
         # the merge draws each row's token (temperature / top-k / top-p) from the gathered candidates; self.params:
         # [seed, inv_temp Q16, top_k, top_p Q16] per user (two users: 8 words), set by the host (set_params)
         self.sample = sample
         if sample:
-            assert kind == 1 and cut is None and remap is None and rows <= 8, "sample: the verify merge, <= 8 rows"
+            assert kind == 1 and rows <= 8, "sample: the verify merge, <= 8 rows"
             self.slot = rows * n_lists * 8
         # lev (DFLASH_SAMPLE_LEV, kernels/argmax_merge.cpp LEV_DRAFT / LEV_VERIFY): kind 0 sends each device's top lev_n
         # candidates per row, draws the drafts from them and stashes q; kind 1 (with sample) verifies them against q
@@ -122,7 +104,7 @@ class ArgmaxGather:
         self.lev_n = min(lev_n, n_lists, 64 // self.ring) if lev else 0
         self.stash = lev_stash(mesh_device) if lev else None
         if lev and kind == 0:
-            assert cut is None and remap is None and rows <= 8, "lev drafter merge: no cut / remap, <= 8 rows"
+            assert rows <= 8, "lev drafter merge: <= 8 rows"
             self.slot = rows * self.lev_n * 8
         if lev and kind == 1:
             assert sample, "lev verify merge: with sample"
@@ -210,27 +192,7 @@ class ArgmaxGather:
         for t in (lists, out, tokens_src):
             ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         io = [lists, tokens_src, out, self.payload_buf, self.slots]
-        if self.remap is not None:
-            ct += ttnn.TensorAccessorArgs(self.remap).get_compile_time_args()
-            io.append(self.remap)
         defines = [("ARGMAX_RING", str(self.ring)), ("ARGMAX_SEND_SEM", str(self.SEND_SEM))]
-        if rows == 16:
-            assert accept is None and out_rows is None, "16 rows: kind 1 with host acceptance"
-            defines.append(("ARGMAX_ROWS16", "1"))
-        import os as _os
-
-        if self.kind == 0 and _os.environ.get("DFLASH_DRAFT_KEEP"):
-            defines.append(("DRAFT_KEEP", _os.environ["DFLASH_DRAFT_KEEP"]))
-        if self.remap is not None:
-            defines.append(("REMAP", "1"))
-        cut_rt = []
-        if self.cut is not None:
-            cut_rt = [self.cut[0].buffer_address()]
-            io.append(self.cut[0])
-            if self.kind == 0:
-                defines += [("CUT_T", str(int(round(self.cut[1] * 256)))), ("CUT_ARG", "7")]
-                if _os.environ.get("DFLASH_CUT_FIX"):  # (fixed cut row, 1..rows-1; needs DFLASH_CUT set)
-                    defines.append(("CUT_FIX", str(int(_os.environ["DFLASH_CUT_FIX"]))))
         acc_addrs = []
         if accept is not None:
             mask_id, ts = accept[0], accept[1]
@@ -247,11 +209,8 @@ class ArgmaxGather:
             elif len(accept) == 3 and accept[2] != rows:  # (img_b1k DFLASH_B1_V4: 4 verify rows, 8 drafter rows)
                 assert accept[2] > rows and accept[2] <= 32
                 defines += [("ACCEPT_DRAFT_ROWS", str(accept[2]))]
-        if self.cut is not None and self.kind == 1:
-            defines += [("CUT_K1", "1"), ("CUT_ARG", str(7 + len(acc_addrs)))]
         if joint:  # (DFLASH_B2_JOINT: two users' 4-row blocks, row 4 = user 1's last token)
             assert self.kind == 0 and rows == 8 and out_rows is None and accept is None
-            assert not _os.environ.get("DFLASH_DRAFT_KEEP"), "joint draft: no DRAFT_KEEP"
             defines.append(("ARGMAX_JOINT2", "1"))
         if out_rows is not None:
             assert self.kind == 0 and (out_off * 4) % 16 == 0
@@ -266,10 +225,9 @@ class ArgmaxGather:
             for t in (t_pos, self.stash):
                 ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
             nc = self.ring * self.lev_n
-            defines += [("LEV_QSCALE", f"{LEV_QSCALE}u")] if LEV_QSCALE else []
             defines += [("SAMPLE_RUNS", "1")] if _RUNS else []
             defines += [("LEV_DRAFT", "1"), ("LEV_N", str(self.lev_n)), ("LEV_DRAFT_SALT", f"{LEV_DRAFT_SALT}u"),
-                        ("SAMPLE_SCR", str(scratch)), ("LEV_ARG", str(7 + len(acc_addrs) + len(cut_rt)))]  # fmt: skip
+                        ("SAMPLE_SCR", str(scratch)), ("LEV_ARG", str(7 + len(acc_addrs)))]  # fmt: skip
             sample_rt = [t_pos.buffer_address(), self.stash.buffer_address(), params.buffer_address()]
             io += [t_pos, self.stash, params]
             scratch += 64 + nc * 8 + 128 + 128 + 128 + LEV_USER_BYTES + 256  # (+ row_weights' packed words)
@@ -286,7 +244,7 @@ class ArgmaxGather:
             nc = self.ring * self.n_lists
             defines += [("SAMPLE_RUNS", "1")] if _RUNS and self.n_lists <= 16 else []
             defines += [("SAMPLE", "1"), ("SAMPLE_SCR", str(scratch)),
-                        ("SAMPLE_ARG", str(7 + len(acc_addrs) + len(cut_rt)))]  # fmt: skip
+                        ("SAMPLE_ARG", str(7 + len(acc_addrs)))]  # fmt: skip
             sample_rt = [self.params.buffer_address()]
             io.append(self.params)
             scratch += 64 + nc * 8 + 384 + 64 + 320  # (+ row_weights' packed words at vpb + 128 (+ stash))
@@ -300,7 +258,7 @@ class ArgmaxGather:
                     assert accept is not None and len(accept[1]) == 7, "tree verify: one user, device acceptance"
                     ct += ttnn.TensorAccessorArgs(self.tree_mv).get_compile_time_args()
                     defines += [("TREE_VERIFY", "1"),
-                                ("TREE_MV_ARG", str(7 + len(acc_addrs) + len(cut_rt) + 2))]  # fmt: skip
+                                ("TREE_MV_ARG", str(7 + len(acc_addrs) + 2))]  # fmt: skip
                     sample_rt.append(self.tree_mv.buffer_address())
                     io.append(self.tree_mv)
         fwd_hops = self.ring // 2
@@ -313,8 +271,6 @@ class ArgmaxGather:
                 [lists.buffer_address(), out.buffer_address(), tokens_src.buffer_address(), d * self.vd]
                 + [self.payload_buf.buffer_address(), self.slots.buffer_address(), sem_addr]
                 + acc_addrs
-                + ([self.remap.buffer_address()] if self.remap is not None else [])
-                + cut_rt
                 + sample_rt,
                 scratch,
                 defines,
