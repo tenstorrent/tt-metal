@@ -18,6 +18,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/debug/kernel_profiler.hpp"
 
 constexpr uint32_t cb_a = get_compile_time_arg_val(0);
 constexpr uint32_t cb_x = get_compile_time_arg_val(1);
@@ -122,10 +123,17 @@ void kernel_main() {
     cb_wait_front(cb_ones, 1);
     cb_wait_front(cb_g, CW);
     for (uint32_t r = 0; r < n_rows; ++r) {
-        partial_sumsq(cb_a);
-        rinv_from_parts();
+        {
+            DeviceZoneScopedN("PN-SQ1");
+            partial_sumsq(cb_a);
+        }
+        {
+            DeviceZoneScopedN("PN-RINV1");
+            rinv_from_parts();
+        }
         cb_wait_front(cb_rinv, 1);
         cb_wait_front(cb_x, CW);
+        DeviceZoneScopedN("PN-NORM");
         // y = x + a * rinv * g  (MODE 1: * s), all fp32 on the SFPU
         for (uint32_t i = 0; i < CW; ++i) {
             tile_regs_acquire();

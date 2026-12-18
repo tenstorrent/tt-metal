@@ -1,7 +1,8 @@
 """Prefill norm + residual block (tt/fused/pnorm.py) vs fp32 torch and vs the stock op chain it replaces
 (rms_norm + add + rms_norm / rms_norm + add + multiply); traced timing of both.
 
-Usage: python tests/test_pnorm.py    env: PN_S ("256,512,1024,4096"), PN_TIME (traced iterations, default 20, 0 = skip)
+Usage: python tests/test_pnorm.py    env: PN_S ("256,512,1024,4096"), PN_TIME (traced iterations, default 20, 0 = skip),
+       PN_PROF=1 (one extra eager call per case for the device profiler: run under python -m tracy)
 """
 import os
 import time
@@ -70,6 +71,12 @@ def main():
                 o2 = alloc() if mode == "attn" else None
                 fused = lambda: P(mode, a_d, x_d, gam, o1, o2, scalar=ls)
                 fused()
+                if os.environ.get("PN_PROF"):
+                    ttnn.synchronize_device(mesh)
+                    ttnn.ReadDeviceProfiler(mesh)
+                    fused()
+                    ttnn.synchronize_device(mesh)
+                    ttnn.ReadDeviceProfiler(mesh)
                 if mode == "attn":
 
                     def stock():

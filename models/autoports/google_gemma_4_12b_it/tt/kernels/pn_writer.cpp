@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/tensor/tensor_accessor.h"
+#include "api/debug/kernel_profiler.hpp"
 
 constexpr uint32_t cb_psum = get_compile_time_arg_val(0);
 constexpr uint32_t cb_parts = get_compile_time_arg_val(1);
@@ -46,7 +47,11 @@ void kernel_main() {
     uint32_t j = 0;
 
     auto exchange = [&]() {
-        cb_wait_front(cb_psum, 1);
+        {
+            DeviceZoneScopedN("PN-WPSUM");
+            cb_wait_front(cb_psum, 1);
+        }
+        DeviceZoneScopedN("PN-EXCH");
         const uint32_t src = get_read_ptr(cb_psum);
         const uint32_t slot = parts_base + ((j & 1) * NG + cg) * pb;
         for (uint32_t p = 0; p < NG; ++p) {
@@ -67,7 +72,11 @@ void kernel_main() {
         cb_push_back(cb_parts, NG);
     };
     auto write_out = [&](uint32_t cb, const auto& acc, uint32_t tb, uint32_t t0) {
-        cb_wait_front(cb, CW);
+        {
+            DeviceZoneScopedN("PN-WOUT");
+            cb_wait_front(cb, CW);
+        }
+        DeviceZoneScopedN("PN-WR");
         uint32_t l1 = get_read_ptr(cb);
         for (uint32_t i = 0; i < CW; ++i, l1 += tb) {
             noc_async_write_tile(t0 + i, acc, l1);
