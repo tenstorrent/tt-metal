@@ -23,7 +23,7 @@
 #include "api/kernel_thread_globals.h"
 #include "internal/tt-2xx/machine_external_interrupts.h"
 #include "internal/quiesce_common.h"
-#include "internal/tt-2xx/quasar/noc_quiesce.h"
+#include "internal/tt-2xx/dm_quiesce.h"
 #include "internal/tt-2xx/worker_go_signalling.h"
 // The TensorAccessor address-generator path (internal/tensor/generated_noc_addr.h) only exists with the ATT backend,
 // and ttsim doesn't model the address generators.
@@ -313,23 +313,13 @@ inline void wait_subordinates_and_finish_dfbs(DfbImplicitSyncTxnMasks pending) {
 
 inline void trigger_sync_register_init() { subordinate_sync->neo0_trisc0 = RUN_SYNC_MSG_INIT_SYNC_REGISTERS; }
 
-inline void init_quiesce_slot() {
-    invalidate_l2_cache_range(MEM_QUIESCE_BASE, MEM_QUIESCE_SIZE);
-    volatile tt_l1_ptr quiesce_msg_t* slot = quiesce_slot();
-    slot->control = QUIESCE_CTRL_NONE;
-    slot->status = QUIESCE_STATUS_RUNNING;
-    asm volatile("fence" ::: "memory");
-}
-
 [[noreturn]] __attribute__((noinline, cold)) void quiesce_and_park_worker_tile() {
     constexpr uint32_t RUN_SYNC_MSG_ALL_PARK = 0x05050505U;
     static_assert(RUN_SYNC_MSG_PARK == 0x05U);
     WAYPOINT("QP");
     // Ensure neo0_trisc0 has finished any pending init_sync_registers() and all harts are idle.
     wait_subordinates();
-    for (int i = 1; i < NUM_DM_CORES; i++) {
-        *((volatile uint8_t*)&(subordinate_sync->dm1) + i - 1) = RUN_SYNC_MSG_PARK;
-    }
+    signal_subordinate_dms_park(subordinate_sync);
     subordinate_sync->allNeo0 = RUN_SYNC_MSG_ALL_PARK;
     subordinate_sync->allNeo1 = RUN_SYNC_MSG_ALL_PARK;
     subordinate_sync->allNeo2 = RUN_SYNC_MSG_ALL_PARK;
@@ -337,15 +327,7 @@ inline void init_quiesce_slot() {
     asm volatile("fence" ::: "memory");
     wait_subordinates();
     quiesce_go_signalling();
-    noc_quiesce_hart_barrier();
-    noc_quiesce_router_drain_delay();
-    WAYPOINT("QD");
-    asm volatile("fence" ::: "memory");
-    quiesce_slot()->status = QUIESCE_STATUS_QUIESCED;
-    asm volatile("fence" ::: "memory");
-    while (true) {
-        asm volatile("nop");
-    }
+    finish_quiesce_and_park_dm0();
 }
 
 // Publishes RUN_MSG_DONE in go_message, the go being completed, and tells the dispatcher. worker_completion_group is
@@ -645,12 +627,7 @@ extern "C" uint32_t _start1() {
                 break;
             }
             if (sync_msg == RUN_SYNC_MSG_PARK) {
-                noc_quiesce_hart_barrier();
-                *((volatile uint8_t*)&(subordinate_sync->dm1) + hartid - 1) = RUN_SYNC_MSG_DONE;
-                asm volatile("fence" ::: "memory");
-                while (true) {
-                    asm volatile("nop");
-                }
+                quiesce_and_park_subordinate_dm(subordinate_sync, hartid);
             }
             asm("nop; nop; nop; nop; nop");
         }

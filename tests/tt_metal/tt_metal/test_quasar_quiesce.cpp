@@ -357,11 +357,11 @@ TEST_F(QuasarDeviceQuiesceFixture, BootInitializesQuiesceSlotRunning) {
 
 TEST_F(QuasarDeviceQuiesceFixture, IdleWorkersQuiesceParkAllSubordinatesAndReinitCleanly) {
     const NodeCoord worker0{0, 0};
-    const NodeCoord worker1{1, 0};
     const uint32_t scratch_addr = MetalContext::instance().hal().get_dev_addr(
         HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
 
-    // Run a warmup op so DM and TRISC harts have executed at least one launch and triggered sync-register init.
+    // Run a warmup op so DM and TRISC harts on worker0 have executed at least one launch and triggered
+    // sync-register init, while the rest of the compute grid remains idle since boot.
     {
         auto wl = make_simple_write_workload(worker0, scratch_addr, 0x11223344U, "warmup");
         distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl, /*blocking=*/true);
@@ -381,31 +381,50 @@ TEST_F(QuasarDeviceQuiesceFixture, IdleWorkersQuiesceParkAllSubordinatesAndReini
         }
     }
 
-    // Phase 2: Request quiesce on workers (0,0) and (1,0) and verify both park with all subordinates DONE (0).
-    write_worker_quiesce_control(worker0, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-    write_worker_quiesce_control(worker1, dev_msgs::QUIESCE_CTRL_NEXT_OP);
-    wait_for_worker_quiesced(worker0);
-    wait_for_worker_quiesced(worker1);
+    // Phase 2: Request quiesce across the full worker grid (covering both the warmed-up worker and idle workers)
+    // and verify every worker parks with all subordinates DONE (0).
+    const CoreCoord grid = this->device().compute_with_storage_grid_size();
+    for (uint32_t y = 0; y < grid.y; ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            write_worker_quiesce_control(CoreCoord{x, y}, dev_msgs::QUIESCE_CTRL_NEXT_OP);
+        }
+    }
+    for (uint32_t y = 0; y < grid.y; ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            wait_for_worker_quiesced(CoreCoord{x, y});
+        }
+    }
 
-    // Verify subordinate_sync map is completely zeroed (all subordinate DMs and Neo TRISCs acked DONE before nop spin).
+    // Verify subordinate_sync map is completely zeroed on every worker (all subordinate DMs and Neo TRISCs acked
+    // DONE before entering their nop spin).
     const auto& hal = MetalContext::instance().hal();
     const auto factory = hal.get_dev_msgs_factory(HalProgrammableCoreType::TENSIX);
     const uint64_t sub_sync_addr =
         hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::MAILBOX) +
         factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::subordinate_sync);
     auto sub_sync = factory.create<dev_msgs::subordinate_sync_msg_t>();
-    MetalContext::instance().get_cluster().read_core(
-        sub_sync.data(),
-        sub_sync.size(),
-        tt_cxy_pair(chip_id(), this->device().worker_core_from_logical_core(worker0)),
-        sub_sync_addr);
-    for (size_t i = 0; i < sub_sync.view().map().size(); ++i) {
-        EXPECT_EQ(sub_sync.view().map()[i], 0U) << "subordinate_sync byte " << i << " not DONE after park";
+    for (uint32_t y = 0; y < grid.y; ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            MetalContext::instance().get_cluster().read_core(
+                sub_sync.data(),
+                sub_sync.size(),
+                tt_cxy_pair(chip_id(), this->device().worker_core_from_logical_core(CoreCoord{x, y})),
+                sub_sync_addr);
+            for (size_t i = 0; i < sub_sync.view().map().size(); ++i) {
+                EXPECT_EQ(sub_sync.view().map()[i], 0U)
+                    << "Worker (" << x << "," << y << ") subordinate_sync byte " << i << " not DONE after park";
+            }
+        }
     }
 
     // Step 4 verification: reset & re-initialize device and confirm Workload 2 runs from a clean state.
     reset_and_reopen_device();
-    EXPECT_EQ(read_worker_quiesce_slot(worker0).view().status(), 0x51551001U);
+    for (uint32_t y = 0; y < grid.y; ++y) {
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            EXPECT_EQ(read_worker_quiesce_slot(CoreCoord{x, y}).view().status(), dev_msgs::QUIESCE_STATUS_RUNNING)
+                << "Worker (" << x << "," << y << ")";
+        }
+    }
 
     auto wl2 = make_simple_write_workload(worker0, scratch_addr, 0x55667788U, "post_reinit");
     distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), wl2, /*blocking=*/true);
