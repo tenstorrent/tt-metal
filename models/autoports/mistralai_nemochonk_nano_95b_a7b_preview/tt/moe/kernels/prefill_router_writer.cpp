@@ -8,7 +8,8 @@
 // CT: cb_p, cb_key, cb_out, CAPR (max tokens of a range), G, TensorAccessorArgs(route, counts, lists), sem_go,
 //     sem_done (the reader takes the second half of each tile row's rows: go = tile row index + 1 when p/key are in,
 //     done = same when its records are in rec).
-// RT: route_addr, counts_addr, lists_addr, tr0, n_tr, rc, r0, r1 (tokens of this range).
+// RT: route_addr, counts_addr, lists_addr, tr0, n_tr, rc, r0, r1 (tokens of this range), dbg_addr, n_valid (tokens
+//     >= n_valid are bucket padding: route records written, but no bucket entries, so no expert work).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "prefill_router_rows.hpp"
@@ -36,6 +37,7 @@ void kernel_main() {
     const uint32_t r0 = get_arg_val<uint32_t>(6);  // this range's tokens [r0, r1) (may cover part of a tile row)
     const uint32_t r1 = get_arg_val<uint32_t>(7);
     const uint32_t dbg_addr = get_arg_val<uint32_t>(8);  // 0: off; else 8 tick words of range rc (tests only)
+    const uint32_t n_valid = get_arg_val<uint32_t>(9);
     auto wall = []() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
     // ticks: 0 wait p/key, 1 own top-k rows, 2 wait reader rows, 3 bucket append + record writes, 4 count page +
     // list writes, 5 total
@@ -80,7 +82,8 @@ void kernel_main() {
         noc_semaphore_wait(done, i + 1);  // the reader's rows are in rec (invalidates the L1 cache while polling)
         tk[2] += wall() - ta;
         ta = wall();
-        for (uint32_t r = a; r < b; ++r) {
+        const uint32_t bv = tr * 32 + b <= n_valid ? b : (n_valid > tr * 32 ? n_valid - tr * 32 : 0);
+        for (uint32_t r = a; r < bv; ++r) {
             const uint32_t t = tr * 32 + r;
             volatile tt_l1_ptr uint32_t* rr = rec + r * 32;
             for (uint32_t k = 0; k < K; ++k) {

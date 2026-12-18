@@ -78,6 +78,9 @@ def main():
     ap.add_argument("--no-reserve", action="store_true", help="skip the decode-resident L1 reservation")
     ap.add_argument("--ug", default="", help="dir of whole-model dumps (prefill.py NEMO_MOE_DUMP): real u, g of the "
                     "block at T (ug_b{block}_T{T}.pt) instead of random")
+    ap.add_argument("--pad", type=int, default=0, help="also run with the last PAD rows as bucket padding "
+                    "(NEMO_MOE_PAD_SKIP path, n_valid = T - PAD): valid rows must equal the unpadded run's, padded "
+                    "routed rows 0")
     a = ap.parse_args()
     torch.manual_seed(0)
     blk = ckpt.blocks()[a.block]
@@ -149,6 +152,36 @@ def main():
                     ttnn.synchronize_device(mesh)
                     ms = (time.perf_counter() - s0) / 3 * 1e3
                 print(f"RES T={T} shared expert {name}: {stats(shs, sh_ref)}; {ms:.3f} ms", flush=True)
+            if a.pad and a.impl == "v2":
+                nv = T - a.pad
+                P.PAD_SKIP = True
+                z2, dbg2 = P.moe_prefill(w, g_t, u_t, return_debug=True, n_valid=nv)
+                P.PAD_SKIP = False
+                zs2 = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(z2))
+                r2 = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(dbg2["routed"]))
+                dv = (r2[:nv] - routed_dev[:nv]).abs().max().item()
+                dz = (zs2[:nv] - zs[:nv]).abs().max().item()
+                pad_r = r2[nv:].abs().max().item()
+                fin = bool(torch.isfinite(zs2).all())
+                ok = dv == 0.0 and dz == 0.0 and pad_r == 0.0 and fin
+                print(f"RES T={T} pad skip n_valid={nv}: valid rows max|routed - unpadded| {dv:.3e}, max|z - unpadded| "
+                      f"{dz:.3e}; padded rows max|routed| {pad_r:.3e}; z finite {fin} {'PASS' if ok else 'FAIL'}",
+                      flush=True)
+                if a.time:
+                    for name, kw, flag in (("all rows", {}, False), ("pad skip", {"n_valid": nv}, True)):
+                        P.PAD_SKIP = flag
+                        ttnn.deallocate(P.moe_prefill(w, g_t, u_t, **kw))
+                        ttnn.synchronize_device(mesh)
+                        t0 = time.perf_counter()
+                        for _ in range(5):
+                            ttnn.deallocate(P.moe_prefill(w, g_t, u_t, **kw))
+                        ttnn.synchronize_device(mesh)
+                        print(f"RES T={T} pad {a.pad} {name}: moe_prefill {(time.perf_counter() - t0) / 5 * 1e3:.2f} ms",
+                              flush=True)
+                    P.PAD_SKIP = False
+                ttnn.deallocate(dbg2["routed"])
+                ttnn.deallocate(dbg2["rn"])
+                ttnn.deallocate(z2)
             ttnn.deallocate(dbg["routed"])
             ttnn.deallocate(dbg["rn"])
             ttnn.deallocate(z)

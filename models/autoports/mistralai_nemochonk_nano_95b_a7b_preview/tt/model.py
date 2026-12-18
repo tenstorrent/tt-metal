@@ -165,7 +165,7 @@ class NemoChonk:
             (g,) = X.write_read(gl.mix_write, y, [(gl.ffn_read, gl.ffn_norm)])
             mark("write_read", b)
             ttnn.deallocate(y)
-            z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u)
+            z = fw(g) if b.ffn == "dense" else self.moe.moe_prefill(fw, g, u, n_valid=T)
             mark(b.ffn, b)
             z = all_reduce(z)
             mark("all_reduce", b)

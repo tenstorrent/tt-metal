@@ -418,7 +418,7 @@ def _cc_u2d(u2d):
     return cc
 
 
-def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G, dbg_addr=0):
+def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G, dbg_addr=0, n_valid=None):
     n_tr = T // 32
     capr, n_rc = router_layout(T, len(cores))
     use = cores[:n_rc]
@@ -438,7 +438,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G, dbg_addr=0
         rr[c.x][c.y] = [logits.buffer_address(), bias_t.buffer_address(), tr0, n, r0, r1]
         cr[c.x][c.y] = [n]
         wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc, r0, r1,
-                        dbg_addr]
+                        dbg_addr, T if n_valid is None else n_valid]
     u2d = [ttnn.UnpackToDestMode.Default] * 64
     u2d[CB_L] = ttnn.UnpackToDestMode.UnpackToDestFp32
     u2d[CB_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -573,9 +573,10 @@ def _mark(mesh, name):
         PROF["_t"] = now
 
 
-def routed_v2(w: MoEWeights, u, x_rm, T, debug=None, logits=None):
+def routed_v2(w: MoEWeights, u, x_rm, T, debug=None, logits=None, n_valid=None):
     """Device router + bucketing + experts. Returns ys: row-major bf16 [10*T, 768] (weighted, slot-major), this chip's
-    hidden-slice partial."""
+    hidden-slice partial. n_valid: tokens [n_valid, T) are bucket padding: no experts (their ys rows stay unwritten;
+    slot_sum zeroes them). A runtime arg: no new compile per value."""
     mesh = w.mesh
     cores = expert_cores(mesh)
     G = len(cores)
@@ -590,7 +591,7 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None, logits=None):
     rdbg = _rm(mesh, [n_rc, 8], ttnn.uint32) if EXPERT_TICKS is not None else None
     ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist] + ([rdbg] if rdbg is not None else []),
                     router_program(logits, w.bias_t, route_t, bcnt, blist, T, cores, G,
-                                   rdbg.buffer_address() if rdbg is not None else 0))
+                                   rdbg.buffer_address() if rdbg is not None else 0, n_valid=n_valid))
     if rdbg is not None:
         ROUTER_TICKS.append(ttnn.to_torch(ttnn.get_device_tensors(rdbg)[0]).reshape(n_rc, 8).long())
         ttnn.deallocate(rdbg)
@@ -615,8 +616,9 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None, logits=None):
     return ys
 
 
-def slotsum_program(ys, acc, T, cores):
-    """acc[t] = sum over the 10 slots of ys rows (s*T + t), fp32 TILE [1,1,T,768]."""
+def slotsum_program(ys, acc, T, cores, n_valid=None):
+    """acc[t] = sum over the 10 slots of ys rows (s*T + t), fp32 TILE [1,1,T,768]; rows t >= n_valid (bucket padding,
+    no experts) are zero."""
     n_tr = T // 32
     rpc, n_c = _tile_split(n_tr, len(cores))
     use = cores[:n_c]
@@ -630,7 +632,7 @@ def slotsum_program(ys, acc, T, cores):
     for i, c in enumerate(use):
         tr0 = i * rpc
         n = max(0, min(rpc, n_tr - tr0))
-        rr[c.x][c.y] = [ys.buffer_address(), T, tr0, n]
+        rr[c.x][c.y] = [ys.buffer_address(), T, tr0, n, T if n_valid is None else n_valid]
         cr[c.x][c.y] = [n]
         wr[c.x][c.y] = [acc.buffer_address(), tr0, n]
     kernels = [
@@ -648,10 +650,10 @@ def slotsum_program(ys, acc, T, cores):
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
-def slot_sum(w: MoEWeights, ys, T):
+def slot_sum(w: MoEWeights, ys, T, n_valid=None):
     acc = ttnn.empty([1, 1, T, L.LATENT], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=w.mesh,
                      memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    ttnn.generic_op([ys, acc], slotsum_program(ys, acc, T, expert_cores(w.mesh)))
+    ttnn.generic_op([ys, acc], slotsum_program(ys, acc, T, expert_cores(w.mesh), n_valid))
     return acc
 
 
@@ -783,10 +785,17 @@ def latent_x(w: MoEWeights, u):
     return out
 
 
-def moe_prefill(w: MoEWeights, g, u, return_debug=False):
+# Bucket-padded prefill chunks (model.prefill_pad): rows [n_valid, T) are padding and get no experts (they cost no
+# expert reads or compute; their routed output is 0). Opt-in until verified on device (test_moe_prefill --pad).
+PAD_SKIP = os.environ.get("NEMO_MOE_PAD_SKIP", "0") == "1"
+
+
+def moe_prefill(w: MoEWeights, g, u, return_debug=False, n_valid=None):
+    """n_valid: real tokens of a padded chunk (the rest is padding; used only with NEMO_MOE_PAD_SKIP=1)."""
     mesh = w.mesh
     T = u.shape[-2]
     assert T % 32 == 0
+    nv = n_valid if (PAD_SKIP and n_valid is not None and n_valid < T) else None
     hi4 = compute_cfg("hifi4")
     dbg = {} if return_debug else None
     dump = os.environ.get("NEMO_MOE_DUMP")  # dir: save u (and g) of the blocks in NEMO_MOE_DUMP_BLOCKS once per T
@@ -810,9 +819,9 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
     ttnn.deallocate(x)
     _mark(mesh, "latent_x")
-    ys = routed_v2(w, u, x_rm, T, dbg, logits=logits)
+    ys = routed_v2(w, u, x_rm, T, dbg, logits=logits, n_valid=nv)
     ttnn.deallocate(x_rm)
-    acc = slot_sum(w, ys, T)  # [1,1,T,768] fp32 chip partial
+    acc = slot_sum(w, ys, T, nv)  # [1,1,T,768] fp32 chip partial
     ttnn.deallocate(ys)
     _mark(mesh, "slot_sum")
     acc = all_reduce(acc)
