@@ -206,7 +206,9 @@ def bind_blocked(dense, exchange, res, out, rows, offset, x, update, partial, re
 def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     """Pipeline three consecutive columns on each of two disjoint grids."""
     mesh = dense.mesh_device
-    assert m in (1, 2) and rows >= 64 and rows % 64 == 0
+    assert 1 <= m <= 4 and rows >= 64 and rows % 64 == 0
+    groups = 1 if m <= 2 else 2
+    m = 1 + (m - 1) % 2
     assert dense.readers in (3, 4)
     used = {(0, 1), (0, 2)}
     shape = mesh.compute_with_storage_grid_size()
@@ -233,7 +235,9 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
     edge.rowwise = edge.panels = edge.blocks = True
     sync.pipeline("entry", edge.helpers, "up")
     sync.pipeline("down", down, "publish")
-    rt, wt = ttnn.RuntimeArgs(), [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]
+    rt = [ttnn.RuntimeArgs() for _ in range(groups)]
+    wt = [[ttnn.RuntimeArgs() for _ in range(groups)] for _ in range(2)]
+
     sources = [coords(mesh, edge.helpers), coords(mesh, up)]
     decode_cols = 12 // dense.readers
     for c, bank, reader, vc in layout.assignments:
@@ -242,21 +246,32 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
         for column in range(3 * worker, 3 * worker + 3):
             group, local = divmod(column, decode_cols)
             offsets.append(((2 * group + phase) * decode_cols + local) * 96 * 2048)
-        rt[c.x][c.y] = [dense.weights.buffer_address(), bank, vc, *offsets]
-        wt[phase][c.x][c.y] = [
+        which = worker % groups
+        rt[which][c.x][c.y] = [dense.weights.buffer_address(), bank, vc, *offsets]
+        wt[phase][which][c.x][c.y] = [
             partial.buffer_address(),
             4 * bank + worker,
             *sources[phase],
             *sync(c, "down" if phase else "up"),
         ]
-    kernels = [
-        ttnn.KernelDescriptor(
-            kernel_source=str(HERE / "prompt_dense_pipeline_read.cpp"),
-            core_ranges=layout.cores,
-            runtime_args=rt,
-            config=ttnn.ReaderConfigDescriptor(),
+    kernels = []
+    noc = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+    dm = ttnn.DataMovementConfigDescriptor
+    for which in range(groups):
+        grid = layout.cores if groups == 1 else core_set(up[which::groups] + down[which::groups])
+        config = (
+            ttnn.ReaderConfigDescriptor()
+            if groups == 1
+            else dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=noc[which])
         )
-    ]
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "prompt_dense_pipeline_read.cpp"),
+                core_ranges=grid,
+                runtime_args=rt[which],
+                config=config,
+            )
+        )
     for phase, cores in enumerate((up, down)):
         defs = [("NEMO_GDP_PANELS", "1")]
         if long:
@@ -266,29 +281,35 @@ def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
                 defs.append(("NEMO_HELPER_DOWN", "1"))
         args = [m, phase, rows]
         grid = core_set(cores)
-        kernels.extend(
-            [
+        for which in range(groups):
+            config = (
+                ttnn.WriterConfigDescriptor()
+                if groups == 1
+                else dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=noc[1 - which])
+            )
+            kernels.append(
                 ttnn.KernelDescriptor(
                     kernel_source=str(HERE / "prompt_dense_pipeline_io.cpp"),
-                    core_ranges=grid,
+                    core_ranges=grid if groups == 1 else core_set(cores[which::groups]),
                     compile_time_args=[*args, *ttnn.TensorAccessorArgs(partial).get_compile_time_args()],
-                    runtime_args=wt[phase],
+                    runtime_args=wt[phase][which],
                     defines=defs,
-                    config=ttnn.WriterConfigDescriptor(),
+                    config=config,
+                )
+            )
+        kernels.append(
+            ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "prompt_dense_pipeline.cpp"),
+                core_ranges=grid,
+                compile_time_args=args,
+                runtime_args=[],
+                config=ttnn.ComputeConfigDescriptor(
+                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                    fp32_dest_acc_en=True,
+                    math_approx_mode=False,
+                    dst_full_sync_en=m == 2,
                 ),
-                ttnn.KernelDescriptor(
-                    kernel_source=str(HERE / "prompt_dense_pipeline.cpp"),
-                    core_ranges=grid,
-                    compile_time_args=args,
-                    runtime_args=[],
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.HiFi4,
-                        fp32_dest_acc_en=True,
-                        math_approx_mode=False,
-                        dst_full_sync_en=m == 2,
-                    ),
-                ),
-            ]
+            )
         )
     cbs = [cb(layout.cores, [1], 288, BF16), cb(layout.cores, [2], 24, BF16), cb(core_set(down), [16], 6, BF16)]
     return edge.bind([(kernels, cbs, [], [dense.weights])], [])

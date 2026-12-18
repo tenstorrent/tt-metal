@@ -30,11 +30,27 @@ void stream() {
     const uint32_t base = get_write_ptr(cb);
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     noc_async_read_one_packet_set_state<true>(src, packet, get_arg_val<uint32_t>(4));
+#ifdef NEMO_W1_PREFETCH
+    // Three in flight and one available to the unpacker.
+    static_assert(depth == 4);
+    uint32_t next = 1, head = 1, held = 0;
+    auto retire = [&]() {
+        noc_async_read_barrier_with_trid(head);
+        cb_push_back(cb, chunk);
+        head = head == depth ? 1 : head + 1;
+        --held;
+    };
+#else
     uint32_t next = 1, previous = 0;
+#endif
     for (uint32_t start = 0; start < rows; start += 32 * NEMO_GDP_K_BLOCK) {
         for (uint32_t k = 0; k < 96; k += chunk) {
             for (uint32_t c = 0; c < up; ++c) {
+#ifdef NEMO_W1_PREFETCH
+                cb_reserve_back(cb, (held + 1) * chunk);
+#else
                 cb_reserve_back(cb, previous ? 2 * chunk : chunk);
+#endif
                 noc_async_read_set_trid(next);
                 uint32_t address;
 #ifdef NEMO_ORDERED_K
@@ -64,17 +80,29 @@ void stream() {
                     const uint32_t dst = base + (next - 1) * chunk * tile + b;
                     noc_async_read_one_packet_with_state_with_trid(src, addr, dst, next);
                 }
+#ifdef NEMO_W1_PREFETCH
+                if (++held == 3) {
+                    retire();
+                }
+#else
                 if (previous) {
                     noc_async_read_barrier_with_trid(previous);
                     cb_push_back(cb, chunk);
                 }
                 previous = next;
+#endif
                 next = next == depth ? 1 : next + 1;
             }
         }
     }
+#ifdef NEMO_W1_PREFETCH
+    while (held) {
+        retire();
+    }
+#else
     noc_async_read_barrier_with_trid(previous);
     cb_push_back(cb, chunk);
+#endif
     noc_async_read_set_trid(0);
     if constexpr (get_compile_time_arg_val(5) == 1) {
         return;

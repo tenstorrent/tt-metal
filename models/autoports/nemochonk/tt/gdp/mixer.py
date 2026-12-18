@@ -128,10 +128,19 @@ class ProjectionPair:
         avoid = getattr(self.stage, "norm_cores", ())
         self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
-        self.four_columns = None
-        if mode & 2097152 and not (self.dsa or decode.bfp8 or decode.head_waves):
+        self.up_layout = None
+        if mode & (2097152 | 4194304) and not (self.dsa or decode.bfp8 or decode.head_waves):
             assert mode & 393216 == 393216 and decode.readers == 4 and decode.cols == 5
-            self.four_columns = stream._BankStreamOp(self.mesh, 5, exclude=((0, 1), (0, 2)))
+            readers = 5 if mode & 2097152 else 4
+            exclude = ((0, 1), (0, 2))
+            placed = None
+            if mode & 4194304:
+                cores = stream.row_placement(self.mesh, readers, exclude=exclude)
+                placed = [(c, b, r) for b in range(8) for r, c in enumerate(cores[b])]
+            self.up_layout = stream._BankStreamOp(self.mesh, readers, exclude=exclude, placed=placed)
+            if placed:
+                # Skip only W1 padding. W2 still has all 32 helpers.
+                self.up_layout._keep(lambda b, r: (20 * b + 20 // readers * r) * 32 < self.stage.in_width)
 
     def fragment(
         self,
@@ -164,7 +173,7 @@ class ProjectionPair:
             chunk = 8 if first else 12
         tiles = 96 * pair.cols + down * k
         layout = up_layout or self.layout
-        up_cols = 4 if up_layout else pair.cols
+        up_cols = 20 // layout.readers if up_layout else pair.cols
         grid = core_set(helper_outputs) if helper_outputs else layout.cores
         blocked = bool(self.mode & 512) and local_gate and rows > 64 and "entry" in sync.peers
         ordered = blocked and bool(self.mode & 131072)
@@ -237,7 +246,7 @@ class ProjectionPair:
         norm_xy = coords(self.mesh, norm_helpers) if norm_helpers else []
         gate_xy = coords(self.mesh, local_gate) if local_gate else []
         for c, b, r, vc in layout.assignments:
-            index = b * 5 + r if up_layout else pair.logical_stripe(b * pair.readers + r)
+            index = pair.logical_stripe(b * layout.readers + r)
             if helper_outputs:
                 c = helper_outputs[index]
             src = x if tiled is None else tiled
@@ -253,7 +262,7 @@ class ProjectionPair:
                 rt[c.x][c.y] = [
                     base,
                     b,
-                    r * up_cols if up_layout else up,
+                    r * up_cols if up_layout and up_cols == 4 else up,
                     rows,
                     vc,
                     pair.projection_weights[int(pair.bfp8)].buffer_address(),
@@ -326,6 +335,7 @@ class ProjectionPair:
                     else []
                 )
                 + ([("NEMO_PAIR_X", "1")] if paired else [])
+                + ([("NEMO_W1_PREFETCH", "1")] if cached and self.mode & 8388608 and name == "block_read" else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
@@ -478,7 +488,7 @@ class ProjectionPair:
             tiled = None
             helpers = None
             helper_outputs = None
-            up_layout = self.four_columns if wide is not None and rows >= 512 else None
+            up_layout = self.up_layout if wide is not None and rows >= 512 else None
             up_workers = self.workers
             if up_layout:
                 grid = up_layout.cores

@@ -89,3 +89,27 @@ output packing 12 KiB. Peak static usage is 732 KiB (749,568 bytes)
 under the 751,488 byte allowance. The two schedules keep either three
 or six FP32 destinations live over all 96 K tiles. Both preserve the
 clamp before rounding the intermediate to BF16.
+
+In 1797576147 at 8e7b63de6e, layer 1 with four decode readers matched
+the existing ordered path on the normalized input, update and residual
+in all six cases. Every rank agreed and trace replay was identical.
+At T2048, the faster pipeline projects to 135.47 ms across four layers
+and sixteen launches, or 41.3% of the two groups' concurrent FPU floor
+as a share of total execution time. Elapsed 0.23 h including queue.
+
+| Tile rows per iteration | T128 µs | T512 µs | T2048 µs |
+| ---: | ---: | ---: | ---: |
+| 1 | 374.252 | 708.235 | 2116.670 |
+| 2 | 380.837 | 701.827 | 2128.411 |
+
+## Alternate NoC placement, 06:37 UTC
+
+Estimate 0.1 agent h plus validation. Even with four simultaneous
+requests staggered by worker, a synchronized wave of 32 consumers
+can target one 6 KiB page on each of four workers. That costs the
+source 196,608 B on one NoC, or 4.55 µs at 32 B/cycle. Math for the
+same slice costs 1.71 µs. A second NoC halves the burst load at the
+same compute and L1 budgets. Modes 3 and 4 split the four projection
+workers per bank equally over both NoCs in the same two schedules.
+The synthetic CPU layout check covered two reader layouts and six
+panel sizes, including the 512-to-1024 switch in synchronization.
