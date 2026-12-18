@@ -81,20 +81,33 @@ def metrics(folder):
                 )
                 if match:
                     d[match[1], match[2]] += float(match[3])
+                sample = re.match(
+                    r"vllm:(time_to_first_token|inter_token_latency)_seconds_(sum|count)\{.*?\}\s+(\S+)", line
+                )
+                if sample:
+                    d[sample[1], sample[2]] += float(sample[3])
         return d
 
     before, after = values("before"), values("after")
     result = {}
-    for metric in sorted({key[0] for key in after}):
+    means = {}
+    for metric in sorted({key[0] for key in after if key in before}):
+        if all((metric, k) in before and (metric, k) in after for k in ("sum", "count")):
+            means[metric] = ratio(
+                after[metric, "sum"] - before[metric, "sum"], after[metric, "count"] - before[metric, "count"]
+            )
         counts = {}
         prev = 0
-        for _, hi in sorted((k for k in after if k[0] == metric), key=lambda k: float(k[1])):
+        for _, hi in sorted(
+            (k for k in after if k[0] == metric and k[1] not in ("sum", "count") and k in before),
+            key=lambda k: float(k[1]),
+        ):
             total = after[metric, hi] - before[metric, hi]
             if total != prev:
                 counts[hi] = int(total - prev)
             prev = total
         result[metric] = counts
-    return result
+    return result, means
 
 
 def client(folder, gpqa):
@@ -347,6 +360,7 @@ def analyze(root, table):
     measured = report["prefill"]["prompt_computed"]
     cached = summary.get("cached_prompt_tokens")
     expected = prompt - cached if cached is not None else None
+    bins, means = metrics(folder)
     report.update(
         complete_metrics=bool(summary),
         task=folder.name,
@@ -356,7 +370,7 @@ def analyze(root, table):
         ttft_s=stats(r["ttft_s"] for r in clients.values()),
         per_user_tokens_s=stats(r["rate"] for r in clients.values()),
         request_s=stats(r["elapsed_s"] for r in clients.values()),
-        server_histogram_upper_s=metrics(folder),
+        server_histogram_upper_s=bins,
         output=output,
         prompt=prompt,
         aggregate_tokens_s=ratio(output, wall),
@@ -367,8 +381,8 @@ def analyze(root, table):
         useful_decode_rows=useful,
         useful_fraction=ratio(useful, slots) if summary else None,
         prefill_call_wall_fraction=ratio(report["prefill"]["call_s"], wall),
-        server_mean_ttft_s=summary.get("mean_ttft_s"),
-        server_mean_itl_s=summary.get("mean_inter_token_latency_s"),
+        server_mean_ttft_s=means.get("time_to_first_token"),
+        server_mean_itl_s=means.get("inter_token_latency"),
     )
     if not gpqa:
         report["verification_s"] = read(folder / "verify_timing.json").get("wall_s")

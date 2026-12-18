@@ -77,3 +77,9 @@ longer ragged prompt before relying on session reuse.
 
 Estimated 0.25 agent h for the store, scheduler and probes and 0.10 h for
 memory budgeting. Actual about 0.18 and 0.07 agent h through CPU checks.
+
+At bf823b16bb the device copy check verified both distinct snapshots bit
+for bit on all four chips across every history and recurrent state tensor.
+Traced save took 55.155 µs and restore 55.720 µs, respectively 50.30% and
+49.79% of the 512 GB/s bound. The complete job took 9 s. This test
+exercises the state buffers independently of scheduler clipping.

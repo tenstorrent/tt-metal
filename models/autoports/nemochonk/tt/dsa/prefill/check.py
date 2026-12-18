@@ -32,6 +32,7 @@ def run(
     pad_to,
     shards,
     prune,
+    compact,
     ties,
 ):
     q, kv, iq, ik, mix = data
@@ -96,6 +97,7 @@ def run(
         fabric=fabric,
         shards=shards,
         prune=prune,
+        compact=compact,
         metadata=state[0] if pad_to else None,
     )
     op()
@@ -179,6 +181,7 @@ def main():
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
     parser.add_argument("--prune", action="store_true")
+    parser.add_argument("--compact", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--compressed", action="store_true")
@@ -214,6 +217,7 @@ def main():
                 a.pad_to,
                 a.shards,
                 a.prune,
+                a.compact,
                 a.ties,
             )
     finally:

@@ -27,10 +27,13 @@ def bind(
     queries=4,
     fabric=False,
     metadata=None,
+    row_offset=0,
     shards=1,
     prune=False,
+    compact=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
+    assert row_offset >= 0
     if metadata is not None:
         assert metadata.shape[-1] >= 3 and metadata.dtype == ttnn.int32
         pos = metadata
@@ -126,8 +129,10 @@ def bind(
     ]
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric else 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
-    if prune:
+    if prune or compact:
         cache_options.append(("PRUNE_INDEX", "1"))
+    if compact:
+        cache_options.append(("COMPACT_INDEX", "1"))
     if metadata is not None:
         cache_options.append(("DYNAMIC_ROWS", "1"))
     ct = [
@@ -178,6 +183,7 @@ def bind(
                 params.buffer_address() if params is not None else 0,
                 rank,
                 exchange.xy if exchange else 0,
+                row_offset,
             ]
             cr[c.x][c.y] = [i, rank]
         kernels = [kernel("compute.cpp", cr, cfg)]

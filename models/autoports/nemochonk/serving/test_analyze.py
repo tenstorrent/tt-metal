@@ -47,7 +47,11 @@ def fixture(root, gpqa):
     if not gpqa:
         (root / "accounting.json").write_text(json.dumps(dict(step_offset=len(first), start_ns=50, end_ns=3 * NS + 50)))
     for label, base in (("before", 1), ("after", 2)):
-        (f / f"metrics.{label}.txt").write_text(f'vllm:time_to_first_token_seconds_bucket{{le="0.1"}} {base}\n')
+        (f / f"metrics.{label}.txt").write_text(
+            f'vllm:time_to_first_token_seconds_bucket{{le="0.1"}} {base}\n'
+            f'vllm:time_to_first_token_seconds_sum{{engine="0"}} {base*0.09}\n'
+            f'vllm:time_to_first_token_seconds_count{{engine="0"}} {base}\n'
+        )
 
 
 class AnalyzeTest(unittest.TestCase):
@@ -70,6 +74,8 @@ class AnalyzeTest(unittest.TestCase):
                 self.assertEqual(report["http"]["wall_without_http_s"], 1.5)
                 self.assertEqual(report["http"]["matched"], 1)
                 self.assertEqual(report["ttft_s"]["n"], int(gpqa))
+                self.assertAlmostEqual(report["server_mean_ttft_s"], 0.09)
+                self.assertIsNone(report["server_mean_itl_s"])
                 self.assertEqual(report["excess_prefill_tokens"], 0)
                 self.assertEqual(report["server_histogram_upper_s"], {"time_to_first_token": {"0.1": 1}})
                 self.assertEqual(report["useful_fraction"], 0.25)

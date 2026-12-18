@@ -45,7 +45,16 @@ void kernel_main() {
     zero(get_write_ptr(ONES), 2048);
     noc_async_read_barrier();
     invalidate_l1_cache();
-    const uint32_t start = words(get_write_ptr(INFO))[0];
+    // The metadata describes the complete outer launch. Only this
+    // worker's private copy is adjusted for a successive scratch window.
+    auto meta = words(get_write_ptr(INFO));
+    const uint32_t row_offset = get_arg_val<uint32_t>(SENDER_ARG + 1);
+    const uint32_t start = meta[0] + row_offset;
+    meta[0] = start;
+#ifdef DYNAMIC_ROWS
+    const uint32_t count = meta[2];
+    meta[2] = count > row_offset ? count - row_offset : 0;
+#endif
     const auto live = valid_rows(get_write_ptr(INFO));
     cb_push_back(INFO, 1);
     const uint32_t needed = live ? (((start + live - 1) / block + 1) * 4 + 63) & ~63u : 0;

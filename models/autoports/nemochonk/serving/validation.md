@@ -217,3 +217,48 @@ python -B -m models.autoports.nemochonk.serving.analyze "$job" --bench "$benchma
 
 Estimated 0.24 agent h for analysis and 0.08 h for B2 capture and
 telemetry. Actual about 0.10 and 0.03 h through the 24 CPU tests.
+
+## GPQA and agent reply checks
+
+Run `python -B -m models.autoports.nemochonk.serving.scan "$job"` on the
+same directory. The scan ignores the arithmetic probe, joins captures by
+ID and flags malformed replies, usage mismatches and missing client or
+trajectory records. A uniquely identifiable task in the first user
+message can recover a dropped turn. Inspect flagged retrieval calls by
+index in the original response and trajectory. A retrieval candidate,
+output cap or repeated passage alone establishes no verdict.
+
+Review repetition when three non-overlapping copies of the same sequence
+of 24 words fall within 512 words. An initial 16-word check flagged a
+correct GPQA response where just 77 of 8,635 16-word sequences repeated.
+The longest recurring phrases were separated by over a thousand words.
+The 24-word local rule and existing repeated-line check avoid treating
+such isolated restatements as a loop. The logged native bash tool response
+passed. Mocked cases exercised a capped, dropped tool turn, a retrieval
+command, a clipped stream, a bad response and anomalous text. Estimated
+0.12 agent h, actual about 0.06 h for the scanner and tests.
+
+At 4dfed3107f the eight-user GPQA-10 regression matched all ten response
+IDs and token counts with zero scan flags. Ten correct, Wilson 95% interval
+72.25–100%. Three easy undergraduate, three hard undergraduate and four
+hard graduate answers all correct. There is no corresponding card score.
+
+The run used 1,916 prompt and 137,028 generated tokens with no excess
+prefill, prefix reuse, preemption or host sampling. The 1,097.23 s client
+wall included 1.861 s in synchronous prefill calls. Mean TTFT measured
+at the client was 2.324 s, including streaming to the first nonempty text
+or reasoning chunk. The corresponding server counter mean was 1.750 s.
+Aggregate throughput was 124.89 tokens/s and mean client throughput after
+the first token was 38.21 tokens/s per user. Of 178,901 physical decode
+slots, 137,018 delivered useful tokens after the first, or 76.59%.
+Server steps spent about 415 s with a single request and 247 s with two.
+This was the run before enabling the two-user bucket.
+
+| Bucket | Decode calls | Steady intervals | Mean interval ms |
+| ---: | ---: | ---: | ---: |
+| 1 | 32,753 | 32,747 | 12.6724 |
+| 4 | 22,173 | 22,163 | 20.9828 |
+| 8 | 7,182 | 7,157 | 29.7025 |
+
+Compare only against compatible feedback traces using the same kernels
+and layout. The initial B1 32K benchmark predates these kernels.

@@ -74,8 +74,13 @@ class TestSweep(unittest.TestCase):
                 for data in (b"partial", b" next", b""):
                     await send({"type": "http.response.body", "body": data})
                     self.assertEqual(received[-1], data)
+                    self.assertFalse(list(Path(temp).glob("*.timing")))
                     (capture,) = list(Path(temp).glob("*.body"))
                     self.assertEqual(capture.read_bytes(), b"".join(received))
 
             scope = dict(type="http", path="/v1/chat/completions")
             asyncio.run(ReplyLog(producer)(scope, client, receiver))
+            (clock,) = Path(temp).glob("*.timing")
+            timing = json.loads(clock.read_text())
+            self.assertEqual(timing["start_ns"], int(clock.name.split("-")[0]))
+            self.assertLessEqual(timing["start_ns"], timing["end_ns"])

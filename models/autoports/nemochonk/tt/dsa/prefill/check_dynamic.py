@@ -21,7 +21,7 @@ from .stage import allocate
 
 
 def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compressed):
-    assert 32 <= capacity <= 256 and table_width >= 16
+    assert 32 <= capacity <= 2048 and table_width >= 16
     rt = Runtime(mesh, sampler=False)
     exchange = Exchange(mesh).reserve(capacity)
     decode = Mixer(mesh, ckpt, layer, Attention, readers=3)
@@ -36,6 +36,14 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
     def w(name):
         return ckpt(f"layers.{layer}." + name)
 
+    # Use a different row order in every added scratch window. Repeating
+    # identical windows would hide a missed offset on a projection input.
+    original = len(gold["input"])
+    extended = 2 * capacity > original
+    if extended:
+        cycles = (2 * capacity - 1) // original
+        order = torch.cat([torch.arange(original)] + [torch.randperm(original) for _ in range(cycles)])[: 2 * capacity]
+        gold = {key: gold[key][order] for key in ("input", "attention_input")}
     length = prefix + len(gold["input"])
     blocks = (length + 31) // 32
     assert table_width >= blocks
@@ -46,7 +54,7 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
     cache = (kv_buf, allocate(mesh, arena, 128), 32)
     _, kv, _, ik, _ = projections(gold["attention_input"], lambda key: w("attention." + key))
     prior = [extend(x, prefix)[:prefix].bfloat16().float() for x in (kv, ik)]
-    if prefix:
+    if prefix or extended:
         carry = Carry(length)
         k, v = prior[0].chunk(2, dim=-1)
         for name, value in (("k", k), ("v", v), ("index", prior[1])):
@@ -94,6 +102,12 @@ def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing, compr
         (32, 1, capacity + 16, 7),
         (capacity, 0, capacity, capacity),
     ]
+    if capacity >= 1024:
+        schedule[5:6] = [
+            (capacity, 1, capacity + 16, 7),
+            (capacity, 0, capacity, 0),
+            (capacity, 0, capacity, 513),
+        ]
     traces = {}
     try:
         for n, (op, _) in ops.items():

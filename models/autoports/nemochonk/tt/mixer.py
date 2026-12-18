@@ -38,7 +38,7 @@ class GDP:
         self.routing = ()
         self.compact = False
         self.depth = 4
-        self.striped = False
+        self.striped = True
         self.ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.WORKERS])
         self.reset()
 

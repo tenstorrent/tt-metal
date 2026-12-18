@@ -1,4 +1,4 @@
-Current item: 256-token fused prompt expert pipeline | Started 2026-12-18T03:29:27Z | Next: evaluate timing variants and prefix correctness | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: profile decode and validate scheduling changes | Started 2026-12-18T03:31:54Z | Next: 256-row prompt check, API and snapshot reuse | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -193,3 +193,20 @@ Measured two active GPQA rows occupy the four-lane trace and sustain about 47.1 
 ## Larger prompt tiles
 
 Plan 0.3 h. T256 observed 558 expert tiles vs 2 × 386 on T128, so a 214 × 1.671 MB / 512 GB/s = 699 µs potential saving per layer on similar routing (bound from layer 5). Projectors read 96 tiles for the gate and latent per 32 rows, and 264 shared plus expansion tiles per 64 rows. Read these once per pass, saving 7 × 7.86 MB + 3 × 17.30 MB at T256, another 209 µs DRAM. Reuse the tilization CB storage for the routed product column after all routing is complete. Cap routing prefetch at two weights per worker to fit the measured L1 allowance. Target 3.8 ms per MoE layer at 256 vs 5 ms for two 128 calls. Require accuracy on real activations and improved integrated service.
+
+## First live GPQA-10
+
+4dfed3107f / plugin d398268, 03:10:43–03:31:26 UTC, 0.345 h including load, probe and shutdown. Eval wall 1097.230 s, 0.305 h, 1916 prompt and 137028 generated tokens. One completion per item. No retries, preemptions, cached or recomputed tokens. No reply scan flags or missing captures. 10 stops, 0 request errors, maximum output 62104. Zero-shot Max reasoning, temperature 1, top-p 1, min-p 0.005, shuffled options with seed 20261202, strict final letter, cap 65536. See [task list](eval/tasks.json) and [setup](eval/notes.md).
+
+| Difficulty | Correct | Score % | 95% Wilson % | Card |
+|---|---:|---:|---:|---|
+| All | 10/10 | 100 | 72.25–100 | unavailable |
+| Easy undergraduate | 3/3 | 100 | 43.85–100 | unavailable |
+| Hard undergraduate | 3/3 | 100 | 43.85–100 | unavailable |
+| Hard graduate | 4/4 | 100 | 51.01–100 | unavailable |
+
+Mean 38.212 tokens/s/user after first token, aggregate including prompt 124.885 tokens/s, mean TTFT 2.324 s. 0/62108 decode steps sampled on host (0%). 62093 resident calls, 4255 page-only events. 9 prefill calls, 1.861 s blocked. Steady 1/4/8-slot decode intervals averaged 12.672/20.983/29.703 ms in 32753/22173/7182 calls counting transitions. Reconstructed 11691 two-user steps on four-slot bucket cost about 245 s. This motivates the two-row capture for the long run. A large fraction of wall time is the last request completing alone. No decision on arithmetic from the short score.
+
+Initial GPQA-198 wall estimate at the same generated token count per task is 198 × 13703 / 200 tokens/s = 3.77 h plus tail. Conservative plan 6 h including tail. Revise after the updated service checkpoint. Wait until measured utilization or budget threshold. Estimate 0.6 h to test queued decode, prompt and server improvements, including cold builds.
+
+bf823b16bb striped activation movement B2/4/8/16 116.688/121.211/135.364/181.782 µs on GDP layer 0, with depth 4. Depth 12 consistently slower. B16 improved by 200.195 µs vs 381.977 baseline, about 6.4 ms projected per step. Recurrent save/restore passed all lanes and ranks in 55.155/55.720 µs. B1 schedule 0 layer 5 measured 159.150 µs. The second variant ran out of fabric semaphore IDs before launch (fabric.cpp:191), forcing reset. 8cfcdb33fe packs the disjoint 32-producer counts as bytes instead, at most 32 arrivals per byte. Reserve the original number of semaphores. Test both B1 and multiuser pipeline variants.

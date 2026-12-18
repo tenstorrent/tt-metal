@@ -116,3 +116,18 @@ CPU address simulation covered lengths 65, 71, 96, 127, 128, 129, 192, 255, 256 
 ### Pack projection results into row-major stripes, estimated 0.2 h starting 03:25
 
 A 128-row input projection worker emits 1280 separate 32-byte writes. In the 128-row blocked design these begin only after all partials have accumulated. At a nominal 40 cycles per issue a processor would need 38 µs per panel to initiate the output writes, well above the 40960 B / 43.2 GB/s payload floor of 0.95 µs. Use the same pack-untilize reblocking strategy as bmm_large_block_zm_fused_bias_activation. Assemble each strip of five tiles into one row-major 320-byte stripe per row. Split across DRAM pages only when a 784-wide head boundary falls inside that stripe. On the down path accumulate all three result columns for 32 rows in DST at a time, packing directly to a full 192-byte stripe. Expect to save 20–35 µs per input panel and 5–10 µs per output panel. Raising output CB16 capacity from eight to fifteen tiles supports both five-tile and three-tile push/pop counts and adds 14 KiB, for a 760 KiB peak at 512 rows.
+
+### Batch decode stripe measurements
+
+At bf823b16bb, layer 0 in a TP4 trace with reversed state slots and mixed positions passed against fp32 for every physical batch. The numbers include both wide operations and TP4 reduction.
+
+| Batch | Direct, µs at 544ad2dd0d | Stripes depth 4, µs | Stripes depth 12, µs |
+|---:|---:|---:|---:|
+| 2 | 166.243 | 116.688 | 118.194 |
+| 4 | | 121.211 | 131.631 |
+| 8 | | 135.364 | 146.791 |
+| 16 | 381.977 | 181.782 | 195.461 |
+
+The B16 improvement of 200.195 µs at depth four exceeds the 180 µs goal. Use stripes and four weight chunks by default for GDP batches 2, 4, 8 and 16. The check module accepts --striped and --depth 4 12 for the same comparison. The direct transport remains for attention, with independent normalized-index reads. Batch one reads contiguous rows and retains its direct path. Elapsed 0.46 h through queued validation, including overlap with GPQA and CPU work.
+
+Committed reference/precision.py reproduced both earlier CPU BFP8_B trials with identical logits.

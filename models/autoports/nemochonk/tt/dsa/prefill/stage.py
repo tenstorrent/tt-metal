@@ -55,7 +55,7 @@ class DSA:
     def allocate(self, rows):
         self.normalized_x = allocate(self.mesh, rows, 3072)
 
-    def bind(self, projected, mixed, rows, metadata=None):
+    def bind(self, projected, mixed, rows, metadata=None, row_offset=0):
         assert self.cache is not None
         options = {}
         sharing = self.sharing
@@ -77,10 +77,19 @@ class DSA:
             queries, shards = sharing
             options = dict(fabric=True, queries=queries, shards=shards)
         return bind(
-            self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params, metadata=metadata, **options
+            self.mesh,
+            projected,
+            mixed,
+            *self.cache,
+            tokens=rows,
+            params=self.params,
+            metadata=metadata,
+            row_offset=row_offset,
+            **options,
         )
 
-    def qnorm(self, x, rows, sync):
+    def qnorm(self, x, rows, sync, row_offset=0):
+        assert row_offset >= 0 and row_offset % 8 == 0 and rows + row_offset <= x.shape[-2]
         cores = [ttnn.CoreCoord(*xy) for xy in self.norm_cores]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         n = len(cores)
@@ -90,7 +99,7 @@ class DSA:
             rt[c.x][c.y] = [
                 i,
                 self.params.buffer_address(),
-                x.buffer_address(),
+                x.buffer_address() + row_offset // 8 * 6144,
                 self.normalized_x.buffer_address(),
                 *extra,
             ]

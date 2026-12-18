@@ -140,6 +140,37 @@ inline void select(
     }
 }
 
+#ifdef COMPACT_INDEX
+// Only the final pass needs an exact top-k set. In earlier passes keep
+// every candidate at or above the crossing bucket, preserving order.
+// If a bucket is too large (including an all-tie row), fall back to the
+// exact selector and its chronological tie resolution.
+inline bool compact(uint32_t scores, uint32_t positions, uint32_t hist, uint32_t& n, uint32_t& threshold) {
+    auto counts = words(hist);
+    uint32_t bin = 2047, kept = 0;
+    while (kept + counts[bin] < TOP) {
+        kept += counts[bin--];
+    }
+    if (kept + counts[bin] + 1024 > n || !bin) {
+        return false;
+    }
+    const auto lo = bin << 21;
+    auto keys = words(scores);
+    auto ids = words(positions);
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto key = keys[i];
+        if (key >= lo) {
+            keys[written] = key;
+            ids[written++] = ids[i];
+        }
+    }
+    n = written;
+    threshold = lo - 1;
+    return true;
+}
+#endif
+
 inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, uint32_t positions, Counters& perf) {
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
     // Place the first half of the score rows in SORT (128 KiB), the
@@ -173,25 +204,45 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
             const auto ids = keys + capacity * 4;
             const auto floor = threshold[r];
             auto size = sizes[r];
-            auto append = [&](uint32_t j, uint32_t ix) {
-                const auto key = ordered(scores[ix]);
+            auto append = [&](uint32_t j, uint32_t ix, bool positive) {
+                const auto bits = scores[ix];
+#ifdef COMPACT_INDEX
+                if (positive) {
+                    if (static_cast<int32_t>(bits) > static_cast<int32_t>(floor ^ 0x80000000u)) {
+                        words(keys)[size] = bits ^ 0x80000000u;
+                        words(ids)[size++] = k + j;
+                    }
+                    return;
+                }
+#endif
+                const auto key = ordered(bits);
                 if (key > floor) {
                     words(keys)[size] = key;
                     words(ids)[size++] = k + j;
                 }
             };
             if (PACKED_KEYS && n == 32) {
-                for (uint32_t row = 0; row < 4; ++row) {
+                auto scan = [&](bool positive) {
+                    for (uint32_t row = 0; row < 4; ++row) {
 #pragma GCC unroll 8
-                    for (uint32_t bank = 0; bank < 8; ++bank) {
-                        const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
-                        append(row * 8 + bank, x);
+                        for (uint32_t bank = 0; bank < 8; ++bank) {
+                            const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                            append(row * 8 + bank, x, positive);
+                        }
                     }
+                };
+#ifdef COMPACT_INDEX
+                if (floor >= 0x80000000u) {
+                    scan(true);
+                } else
+#endif
+                {
+                    scan(false);
                 }
             } else {
                 for (uint32_t j = 0; j < n; ++j) {
                     const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
-                    append(j, (c / 16) * 256 + r * 16 + c % 16);
+                    append(j, (c / 16) * 256 + r * 16 + c % 16, false);
                 }
             }
             const bool last = k + 32 >= end;
@@ -202,6 +253,13 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
                 for (uint32_t j = 0; j < size; ++j) {
                     add(hist, words(keys)[j]);
                 }
+#ifdef COMPACT_INDEX
+                if (!last && compact(keys, ids, hist, size, threshold[r])) {
+                    sizes[r] = size;
+                    perf.selection += stamp() - selection;
+                    continue;
+                }
+#endif
                 select(keys, out, scratch, size, 0, hist, last && SHARDS == 1, ids);
                 if (!last) {
                     noc_async_read(get_noc_addr(out), ids, TOP * 4);

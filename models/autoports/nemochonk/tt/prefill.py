@@ -12,9 +12,12 @@ from .terminal.prompt_dense import bind_dense
 
 
 class Prefill:
-    def __init__(self, model, cache, sizes=(128,)):
+    buckets = (128,)
+    gdp_mode = 27
+
+    def __init__(self, model, cache, sizes=None):
         self.rt = rt = Runtime(model.mesh, sampler=False)
-        self.sizes = tuple(sorted(set(sizes)))
+        self.sizes = tuple(sorted(set(sizes or self.buckets)))
         rows = self.sizes[-1]
         self.tokens = rt.zeros((rows + 31) // 32, 32, unsigned=True)
         self.metadata = rt.zeros(1, 32)
@@ -38,7 +41,7 @@ class Prefill:
             elif kind == "-":
                 op, _, _ = bind_dense(layer, self.exchange, src, dst, rows)
             else:
-                pair = ProjectionPair(layer, mode=27 if kind == "M" else 0)
+                pair = ProjectionPair(layer, mode=self.gdp_mode if kind == "M" else 0)
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )
@@ -48,6 +51,7 @@ class Prefill:
             for op in ops:
                 op()
 
+        run.programs = tuple(ops)
         return run
 
     def inputs(self, tokens, start, lane):
