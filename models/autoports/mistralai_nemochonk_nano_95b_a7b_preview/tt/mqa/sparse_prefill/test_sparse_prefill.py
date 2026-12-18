@@ -9,6 +9,7 @@ Checks per valid query row:
              least-squares gain within 1e-3 (on o and through wo).
 Run (card): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_sparse_prefill
 """
+import os
 import sys
 import time
 
@@ -105,6 +106,8 @@ def run_case(mesh, W, name, L, start, seed):
     dt = time.time() - t0
     o = sum(ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(y)).reshape(Tp, 16, 256)
     sel = records(keep["rec"], keep["cnt"], nd, B, Tp // 32)
+    print(f"DBG {name} indexer {os.environ.get('NEMOCHONK_SP_IDX', 'v2')} v2 fail tiles {keep.get('v2_fail_tiles')}",
+          flush=True)
     for c in range(nd):  # debug: finiteness of the chip partials
         fo, fm, fl = (bool(torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(keep[k])[c]).float()).all())
                       for k in ("o", "m", "l"))

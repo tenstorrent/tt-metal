@@ -18,6 +18,8 @@ KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TOPK = 2048
 UQ = 16  # queries per attention unit
 CAP = UQ * TOPK  # union records per unit (each query selects <= 2048 keys of a chip)
+CAPQ = 6144  # v2: candidates per query row and chip
+SAMP = 16  # v2: sampled key tiles (1 in SAMP) for the candidate threshold
 NEG = -1.0e30
 
 _CONST = {}
@@ -101,7 +103,7 @@ class Indexer:
         self.cores = [self.cores[i] for i in used]
         self.lists = [lists[i] for i in used]
 
-    def _program(self, PASS, qi, wi, hout, hins, rec, cnt):
+    def _program(self, PASS, qi, wi, hout, hins, rec, cnt, stride=1, samp=1, lst=None, h256=None):
         mesh, nd = self.mesh, self.nd
         cores = self.cores
         P = FusedProgram(mesh, f"sp_idx{PASS}")
@@ -111,19 +113,20 @@ class Indexer:
         cb = {}
         for name, dt, pages in (("q", bf, 32), ("w", bf, 8), ("k", b8, 12), ("const", bf, 18), ("relu", f32, 4 * NS),
                                 ("acc", f32, 4), ("hout", f32, 8), ("par", f32, 2), ("cls", bf, 32),
-                                ("bits", f32, 4)):
+                                ("bits", f32, 4), ("sc", bf, 16)):
             cb["cb_" + name] = P.cb(name, cores, dt, pages)
         cb["cb_pt"] = P.cb("pt", cores, u32, 1, page=(pt_bytes + 63) // 64 * 64)
         cb["cb_raw"] = P.cb("raw", cores, u32, 1, page=2048)
-        cb["cb_bs"] = P.cb("bs", cores, u32, 1, page=6144 + nd * 2048 + (3 * 32 + 512) * 4)
-        cb["cb_rec"] = P.cb("rec", cores, u32, 1, page=4096 + 128)
-        named = dict(PASS=PASS, ND=nd, NS=NS, CAP=CAP, **cb)
+        cb["cb_bs"] = P.cb("bs", cores, u32, 1, page=6144 + nd * 2048 + (3 * 32 + 512) * 4 + 32 * 1024)
+        cb["cb_rec"] = P.cb("rec", cores, u32, 1, page=8192 + 128)
+        named = dict(PASS=PASS, ND=nd, NS=NS, CAP=CAP, STRIDE=stride, SAMP=samp, CAPQ=CAPQ, **cb)
         addr = lambda t: t.buffer_address() if t is not None else 0  # noqa: E731
         hin = [addr(h) for h in hins] + [0] * (4 - len(hins))
 
         def common(chip):
             return [addr(self.cache.idx), addr(self.pt), pt_bytes, addr(qi), addr(wi), addr(idx_consts(mesh)),
-                    addr(hout)] + hin + [addr(rec), addr(cnt), self.p0, self.a, self.nv, chip[1], self.nqt]
+                    addr(hout)] + hin + [addr(rec), addr(cnt), self.p0, self.a, self.nv, chip[1], self.nqt,
+                                         addr(lst), addr(h256)]
 
         pc = _per_core_lists(self.lists, cores)
         P.add_role(Role(name="idx", source=f"{KDIR}/idx_pass.cpp", named=named, variants=[Variant(cores)],
@@ -131,7 +134,8 @@ class Indexer:
                         unpack_fp32_cbs=(cb["cb_par"], cb["cb_acc"]),
                         common={"ncrisc": common, "brisc": common, "trisc": common},
                         per_core={"ncrisc": pc, "brisc": pc, "trisc": pc}))
-        extra = [self.cache.idx, self.pt, qi, wi, idx_consts(mesh)] + [t for t in (hout, rec, cnt) if t is not None]
+        extra = [self.cache.idx, self.pt, qi, wi, idx_consts(mesh)] + [t for t in (hout, rec, cnt, lst, h256)
+                                                                       if t is not None]
         return P, extra + list(hins)
 
     def run(self, qi, wi, keep_hists=False):
@@ -160,6 +164,71 @@ class Indexer:
             for h in hins:
                 ttnn.deallocate(h)
         return rec, cnt, hists
+
+
+    def _resolve(self, phase, lst, h256g, l256, flag, rec, cnt):
+        mesh, nd = self.mesh, self.nd
+        cores = self.cores
+        P = FusedProgram(mesh, f"sp_res{phase}")
+        cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=16384 + 16 * 2048 * 4))
+        named = dict(PHASE=phase, ND=nd, CAP=CAP, CAPQ=CAPQ, **cb)
+        addr = lambda t: t.buffer_address() if t is not None else 0  # noqa: E731
+
+        def common(chip):
+            return [addr(lst), addr(h256g), addr(l256), addr(flag), addr(rec), addr(cnt), self.p0, self.a, self.nv,
+                    chip[1], self.Tp]
+
+        pc = _per_core_lists(self.lists, cores)
+        P.add_role(Role(name="res", source=f"{KDIR}/sel_resolve.cpp", named=named, variants=[Variant(cores)],
+                        common={"brisc": common}, per_core={"ncrisc": pc, "brisc": pc, "trisc": pc}))
+        P.run(extra_tensors=[t for t in (lst, h256g, l256, flag, rec, cnt) if t is not None])
+
+    def _gather(self, t):
+        if self.nd == 1:
+            return t
+        g = ttnn.all_gather(t, dim=1, cluster_axis=1, topology=ttnn.Topology.Linear)
+        ttnn.deallocate(t)
+        return g
+
+    def run_v2(self, qi, wi, stats=None):
+        """Sampled threshold (4 histogram passes over 1 in SAMP key tiles), candidates (one full scoring pass),
+        exact selection among the candidates (2 BRISC programs). Falls back to the 5-pass run if a row's candidates
+        do not hold its top-2048 for sure (fewer than 2048, or a list overflow)."""
+        mesh, Tp = self.mesh, self.Tp
+        hins = []
+        for PASS in range(1, 5):
+            hout = _alloc(mesh, [1, 1, Tp, 32], ttnn.float32, ttnn.TILE_LAYOUT)
+            P, ex = self._program(PASS, qi, wi, hout, hins, None, None, stride=SAMP, samp=SAMP)
+            P.run(extra_tensors=ex)
+            hins.append(self._gather(hout))
+        lst = _alloc(mesh, [Tp, 2 * CAPQ], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        h256 = _alloc(mesh, [1, 1, Tp, 256], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        P, ex = self._program(6, qi, wi, None, hins, None, None, stride=1, samp=SAMP, lst=lst, h256=h256)
+        P.run(extra_tensors=ex)
+        for h in hins:
+            ttnn.deallocate(h)
+        h256g = self._gather(h256)
+        l256 = _alloc(mesh, [1, 1, Tp, 256], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        flag = _alloc(mesh, [self.nqt, 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self._resolve(1, lst, h256g, l256, flag, None, None)
+        l256g = self._gather(l256)
+        fl = ttnn.to_torch(ttnn.get_device_tensors(flag)[0]).to(torch.int64)[:, 0]
+        nfail = int((fl != 0).sum())
+        if stats is not None:
+            stats["v2_fail_tiles"] = nfail
+        ttnn.deallocate(flag)
+        if nfail:
+            for t in (lst, h256g, l256g):
+                ttnn.deallocate(t)
+            rec, cnt, _ = self.run(qi, wi)
+            return rec, cnt
+        nu = 2 * self.nqt
+        rec = _alloc(mesh, [nu, 2 * CAP], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        cnt = _alloc(mesh, [nu, 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self._resolve(2, lst, h256g, l256g, None, rec, cnt)
+        for t in (lst, h256g, l256g):
+            ttnn.deallocate(t)
+        return rec, cnt
 
 
 class Attention:
@@ -243,7 +312,14 @@ def sparse_attention(mesh, cache, pt, q, qI, wI, p0: int, a: int, n_valid: int, 
     nd = mesh.shape[1]
     Tp = int(q.shape[2])
     idx = Indexer(mesh, cache, pt, p0, a, n_valid, Tp)
-    rec, cnt, hists = idx.run(qI, wI, keep_hists=keep is not None)
+    if os.environ.get("NEMOCHONK_SP_IDX", "v2") == "v2":
+        st = {}
+        rec, cnt = idx.run_v2(qI, wI, stats=st)
+        hists = []
+        if keep is not None:
+            keep["v2_fail_tiles"] = st.get("v2_fail_tiles")
+    else:
+        rec, cnt, hists = idx.run(qI, wI, keep_hists=keep is not None)
     q16 = ttnn.reshape(ttnn.multiply(q, 1.0 / 16.0), [1, 1, 16 * Tp, 256])
     att = Attention(mesh, cache, pt, Tp)
     o, m, lt = att.run(q16, rec, cnt)

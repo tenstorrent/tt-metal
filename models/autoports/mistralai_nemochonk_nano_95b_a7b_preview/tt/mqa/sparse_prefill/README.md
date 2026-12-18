@@ -29,6 +29,18 @@ threshold key taken in chip, then position order), by radix select, 4 bits per p
 Every pass recomputes the scores (cheaper than storing them: at 8K x 32K a pass is 0.3 ms of FPU vs 256 MB per chip
 of fp32 scores).
 
+### v2 (default, `NEMOCHONK_SP_IDX=v2`): sampled threshold + candidates
+Five full scoring passes cost ~5x the scoring floor at HiFi4 (at 1M: ~0.3 s per layer and 8K chunk). v2 scores every
+key once:
+- passes 1-4 over 1 in 16 key tiles (`STRIDE`): the exact 16-bit key of rank 2 x 2048 x (sample / positions) in the
+  sample (rows with <= 2048 nd positions: every key is a candidate);
+- pass 6: full scoring, keys >= that sampled threshold are candidates: (local key index, 16-bit key) appended per row
+  (<= CAPQ = 6144 per chip), 256-bin histogram of key >> 8 per row (expected ~4096 candidates per row);
+- `sel_resolve.cpp` (BRISC only): phase 1 = high byte from the all-gathered histograms, low-byte histogram of the own
+  candidates in it; phase 2 = threshold key and tie quota per chip, selection, union records (as pass 5).
+- exactness: the candidates hold the mesh top-2048 iff every row has >= 2048 candidates (or all its keys) and no
+  list overflowed; phase 1 flags any other query tile and the host then runs the 5-pass indexer for the chunk.
+
 ## Attention (kernels/attn_unit.cpp)
 Unit = 16 queries x 16 heads = 256 rows (8 row tiles). Per 32 records: K|V rows (1 KB each) read from the paged cache,
 tilized; S = Q K^T + E_rt x Bm (per-query mask: E selects the query of each row, Bm = 0 / -1e30 per query and

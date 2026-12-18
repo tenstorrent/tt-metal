@@ -39,6 +39,11 @@ constexpr uint32_t ND = NAMED("ND");
 constexpr uint32_t BLK = 32 * ND;
 constexpr uint32_t NS = NAMED("NS");  // score tiles per DST round (3 histogram passes, 2 final pass)
 constexpr uint32_t CAP = NAMED("CAP");  // records per unit
+// sampling (v2): the histogram passes may process only the key tiles j % STRIDE == STRIDE - 1; SAMP: the stride of
+// the histograms this program reads (row targets from the sample sizes, see row_need)
+constexpr uint32_t STRIDE = NAMED("STRIDE");
+constexpr uint32_t SAMP = NAMED("SAMP");
+constexpr uint32_t CAPQ = NAMED("CAPQ");  // PASS 6: candidates per query row and chip
 constexpr uint32_t cb_q = NAMED("cb_q");
 constexpr uint32_t cb_w = NAMED("cb_w");
 constexpr uint32_t cb_k = NAMED("cb_k");
@@ -53,6 +58,7 @@ constexpr uint32_t cb_pt = NAMED("cb_pt");
 constexpr uint32_t cb_raw = NAMED("cb_raw");
 constexpr uint32_t cb_bs = NAMED("cb_bs");
 constexpr uint32_t cb_rec = NAMED("cb_rec");
+constexpr uint32_t cb_sc = NAMED("cb_sc");
 
 constexpr uint32_t K_I = 0, K_MASK = 1, K_P0 = 2, N_CONST = 18;
 constexpr uint32_t FLUSH_TILES = 63;  // 6-bit fields
@@ -61,7 +67,7 @@ constexpr uint32_t BF16_TILE = 2048, F32_TILE = 4096, BFP8_TILE = 1088;
 
 enum {
     ARG_IDX = 0, ARG_PT, ARG_PT_BYTES, ARG_QI, ARG_WI, ARG_CONST, ARG_HOUT, ARG_HIN1, ARG_HIN2, ARG_HIN3, ARG_HIN4,
-    ARG_REC, ARG_CNT, ARG_P0, ARG_A, ARG_NV, ARG_CHIP, ARG_NQT
+    ARG_REC, ARG_CNT, ARG_P0, ARG_A, ARG_NV, ARG_CHIP, ARG_NQT, ARG_LIST, ARG_H256
 };
 
 FORCE_INLINE uint32_t carg(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
@@ -69,6 +75,10 @@ FORCE_INLINE uint32_t carg(uint32_t i) { return get_common_arg_val<uint32_t>(i);
 // visible local key tiles of a query tile starting at position qs, on chip c
 FORCE_INLINE uint32_t n_keys(uint32_t qs, uint32_t c) { return qs >= 32 * c ? (qs - 32 * c) / BLK + 1 : 0; }
 FORCE_INLINE bool has_diag(uint32_t qs, uint32_t c) { return (qs % BLK) / 32 == c; }
+// key tiles this program processes: j = STRIDE - 1, 2 STRIDE - 1, .. < nk (all for STRIDE = 1); the k-th is
+// j = k STRIDE + STRIDE - 1; the diagonal tile (j = nk - 1) only when nk % STRIDE == 0
+FORCE_INLINE uint32_t n_proc(uint32_t nk) { return nk / STRIDE; }
+FORCE_INLINE uint32_t proc_j(uint32_t k) { return k * STRIDE + STRIDE - 1; }
 
 // face-ordered 32x32 tile element index
 FORCE_INLINE uint32_t tidx(uint32_t r, uint32_t c) { return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15); }
@@ -144,8 +154,9 @@ void kernel_main() {
             }
         }
         cb_push_back(cb_w, 4);
-        const uint32_t nk = n_keys(qs, chip);
-        for (uint32_t j = 0; j < nk; ++j) {
+        const uint32_t np = n_proc(n_keys(qs, chip));
+        for (uint32_t k = 0; k < np; ++k) {
+            const uint32_t j = proc_j(k);
             cb_reserve_back(cb_k, 4);
             const uint32_t lk = get_write_ptr(cb_k);
             const uint32_t pg0 = pt[j] * 4;
@@ -181,15 +192,31 @@ void kernel_main() {
         const uint32_t qs = p0 + 32 * qt;
         const uint32_t nk = n_keys(qs, chip);
         // ---- row state from the previous passes
-        uint32_t kind[32];  // 0 invalid, 1 all keys (position < 2048), 2 select
+        // 0 invalid, 1 all keys (position < 2048), 2 select, 3 (sampled programs) every key is a candidate
+        uint32_t kind[32];
+        uint32_t samp = 0;  // keys in the sample (SAMP > 1): sampled tiles of every chip
+        if (SAMP > 1) {
+            for (uint32_t c = 0; c < ND; ++c) {
+                samp += n_keys(qs, c) / SAMP * 32;
+            }
+        }
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t row = 32 * qt + r;
             const bool valid = row >= a && row < a + nv;
-            kind[r] = !valid ? 0 : (qs + r + 1 <= 2048 ? 1 : 2);
+            const uint32_t npos = qs + r + 1;
+            kind[r] = !valid ? 0 : (npos <= 2048 ? 1 : 2);
             need[r] = 2048;
+            if (SAMP > 1 && kind[r] == 2) {
+                // candidates: the keys >= the sample's key of rank 2 x 2048 x (sample / positions)
+                if (npos <= 2048 * ND || samp == 0) {
+                    kind[r] = 3;
+                } else {
+                    need[r] = (4096 * samp + npos - 1) / npos;
+                }
+            }
             pref[r] = 0;
         }
-        for (uint32_t p = 1; p < PASS; ++p) {
+        for (uint32_t p = 1; p < PASS && p <= 4; ++p) {
             const InterleavedAddrGen<true> hg{.bank_base_address = hin[p - 1], .page_size = F32_TILE};
             for (uint32_t k = 0; k < 512; ++k) {
                 tot[k] = 0;
@@ -232,8 +259,11 @@ void kernel_main() {
                 } else if (kind[r] == 0) {
                     v = 0x10000;  // nothing above, no ties
                     quota[r] = 0;
-                } else if (kind[r] == 1) {
+                } else if (kind[r] == 1 || kind[r] == 3) {
                     v = 0;  // every key above
+                    quota[r] = 0;
+                } else if (PASS == 6) {
+                    v = pref[r] - 1;  // candidates: u >= the sampled threshold key
                     quota[r] = 0;
                 } else {
                     v = pref[r];
@@ -259,10 +289,11 @@ void kernel_main() {
                 hist[k] = 0;
             }
             // accumulator flushes (as TRISC: after every batch that would overflow the 6-bit fields, and the last)
-            const uint32_t nb = (nk + NS - 1) / NS;
+            const uint32_t np = n_proc(nk);
+            const uint32_t nb = (np + NS - 1) / NS;
             uint32_t nacc = 0;
             for (uint32_t bi = 0; bi < nb; ++bi) {
-                const uint32_t ns = (nk - bi * NS) < NS ? (nk - bi * NS) : NS;
+                const uint32_t ns = (np - bi * NS) < NS ? (np - bi * NS) : NS;
                 nacc += ns;
                 if (bi + 1 == nb || nacc + NS > FLUSH_TILES) {
                     nacc = 0;
@@ -298,6 +329,73 @@ void kernel_main() {
                 }
             }
             noc_async_write(bs, hog.get_noc_addr(qt), F32_TILE);
+            noc_async_write_barrier();
+        } else if constexpr (PASS == 6) {
+            // ---- candidates (u >= the sampled threshold): (local key index, key) per row -> list rows (CAPQ),
+            //      per-row 256-bin histogram of key >> 8 -> h256 rows
+            const InterleavedAddrGen<true> lg{.bank_base_address = carg(ARG_LIST), .page_size = CAPQ * 8};
+            const InterleavedAddrGen<true> h2g{.bank_base_address = carg(ARG_H256), .page_size = 1024};
+            uint32_t* h256 = hist + 512;
+            for (uint32_t k = 0; k < 32 * 256; ++k) {
+                h256[k] = 0;
+            }
+            const uint32_t stg = get_write_ptr(cb_rec);  // 32 rows x 32 entries x 8 B
+            uint32_t ncand[32], nst[32], nfl[32];
+            for (uint32_t r = 0; r < 32; ++r) {
+                ncand[r] = nst[r] = nfl[r] = 0;
+            }
+            const bool dg = has_diag(qs, chip);
+            const uint32_t ngrp = (nk + 15) / 16;
+            for (uint32_t gi = 0; gi < ngrp; ++gi) {
+                const uint32_t ng = (nk - gi * 16) < 16 ? (nk - gi * 16) : 16;
+                cb_wait_front(cb_sc, 16);
+                cb_wait_front(cb_bits, 2);
+                volatile tt_l1_ptr uint32_t* ab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_bits));
+                volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(cb_sc));
+                for (uint32_t t = 0; t < ng; ++t) {
+                    const uint32_t j = gi * 16 + t;
+                    for (uint32_t r = 0; r < 32; ++r) {
+                        uint32_t aw = f2u(ab[tidx(r, 2 * t)]) | (f2u(ab[tidx(r, 2 * t + 1)]) << 16);
+                        if (dg && j + 1 == nk) {
+                            aw &= (r == 31) ? 0xFFFFFFFFu : ((2u << r) - 1);
+                        }
+                        while (aw) {
+                            uint32_t col = 0;
+                            while (((aw >> col) & 1u) == 0) {
+                                ++col;
+                            }
+                            aw &= aw - 1;
+                            const uint32_t b = sc[t * 1024 + tidx(r, col)];
+                            const uint32_t key = (b & 0x8000u) ? (0xFFFFu - b) : (b | 0x8000u);
+                            h256[r * 256 + (key >> 8)]++;
+                            if (ncand[r] < CAPQ) {
+                                volatile tt_l1_ptr uint32_t* e =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stg + r * 256 + nst[r] * 8);
+                                e[0] = j * 32 + col;
+                                e[1] = key;
+                                if (++nst[r] == 32) {
+                                    noc_async_write(stg + r * 256, lg.get_noc_addr(qt * 32 + r, nfl[r] * 8), 256);
+                                    noc_async_write_barrier();
+                                    nfl[r] += 32;
+                                    nst[r] = 0;
+                                }
+                            }
+                            ++ncand[r];
+                        }
+                    }
+                }
+                cb_pop_front(cb_bits, 2);
+                cb_pop_front(cb_sc, 16);
+            }
+            for (uint32_t r = 0; r < 32; ++r) {
+                if (nst[r]) {
+                    noc_async_write(stg + r * 256, lg.get_noc_addr(qt * 32 + r, nfl[r] * 8), (nst[r] * 8 + 63) / 64 * 64);
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t r = 0; r < 32; ++r) {
+                noc_async_write(reinterpret_cast<uint32_t>(h256 + r * 256), h2g.get_noc_addr(qt * 32 + r), 1024);
+            }
             noc_async_write_barrier();
         } else {
             // ---- selection words per row and key tile -> union records of the 2 units (rows 0-15, 16-31)
@@ -397,13 +495,14 @@ void kernel_main() {
         cb_wait_front(cb_q, 16);
         cb_wait_front(cb_w, 4);
         cb_wait_front(cb_par, 1);
-        const uint32_t nb = (nk + NS - 1) / NS;
+        const uint32_t np = n_proc(nk);
+        const uint32_t nb = (np + NS - 1) / NS;
         uint32_t nacc = 0;
         bool fresh = true;
         uint32_t ncls = 0;  // final pass: classified tiles of the current group of 16
         for (uint32_t bi = 0; bi < nb; ++bi) {
             const uint32_t j0 = bi * NS;
-            const uint32_t ns = (nk - j0) < NS ? (nk - j0) : NS;
+            const uint32_t ns = (np - j0) < NS ? (np - j0) : NS;
             // ---- relu(D_h) of the batch's key tiles -> cb_relu (4 per key tile; always 4 NS pushed)
             reconfig_data_format(cb_k, cb_q);
             pack_reconfig_data_format(cb_relu);
@@ -431,7 +530,8 @@ void kernel_main() {
             }
             cb_push_back(cb_relu, 4 * NS);
             cb_wait_front(cb_relu, 4 * NS);
-            const bool diag_in = dg && (j0 + ns == nk);  // the batch holds the diagonal tile (its last)
+            // the batch holds the diagonal tile (its last; with sampling only when it is a processed tile)
+            const bool diag_in = dg && (j0 + ns == np) && (proc_j(np - 1) == nk - 1);
             tile_regs_acquire();
             if constexpr (PASS < 5) {
                 reconfig_data_format_srca(cb_par);
@@ -505,16 +605,27 @@ void kernel_main() {
                 pack_reconfig_data_format(cb_cls);
                 if (ncls == 0) {
                     cb_reserve_back(cb_cls, 32);
+                    if constexpr (PASS == 6) {
+                        cb_reserve_back(cb_sc, 16);
+                    }
                 }
                 tile_regs_wait();
                 for (uint32_t s = 0; s < 2 * ns; ++s) {
                     pack_tile(3 + s, cb_cls);
+                }
+                if constexpr (PASS == 6) {  // the scores, bf16 (= the 16-bit order key's bits) for BRISC
+                    for (uint32_t s = 0; s < ns; ++s) {
+                        pack_tile(s, cb_sc);
+                    }
                 }
                 tile_regs_release();
                 cb_pop_front(cb_relu, 4 * NS);
                 ncls += ns;
                 // a group of 16 key tiles complete (NS = 2 divides 16), or the last: bit-pack
                 if (ncls == 16 || bi + 1 == nb) {
+                    if constexpr (PASS == 6) {
+                        cb_push_back(cb_sc, 16);
+                    }
                     cb_push_back(cb_cls, 32);
                     cb_wait_front(cb_cls, 32);
                     reconfig_data_format(cb_const, cb_cls);
