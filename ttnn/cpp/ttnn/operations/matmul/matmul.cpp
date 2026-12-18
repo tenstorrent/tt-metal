@@ -4,20 +4,27 @@
 
 #include "matmul.hpp"
 
+#include <algorithm>
+#include <functional>
 #include <numeric>
 #include <variant>
 
 #include "device/config/matmul_program_config_types.hpp"
+#include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 
+#include "ttnn/config.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config.hpp"
+#include "ttnn/operations/matmul/device/config/model/matmul_model_hook.hpp"
 #include "ttnn/operations/matmul/device/matmul_device_operation.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
+#include "ttnn/operations/matmul/device/utilities/activation_conflict.hpp"
 #include "ttnn/operations/matmul/device/sparse/sparse_matmul_device_operation.hpp"
 
 namespace ttnn::operations::matmul {
@@ -81,6 +88,162 @@ Tensor handle_zero_volume_matmul(
     }
 
     return output_tensor;
+}
+
+// Sets `reshaped`'s mesh label to `source`'s with each Shard's dim renumbered by `renumber`, which maps a dim as
+// `source` spells it to the dim it becomes in `reshaped` (nullopt: no dim). ttnn::reshape copies its input's label
+// without renumbering (#64322), but the wrapper's own rank-changing reshapes below know where each dim goes. The label
+// is computed from `source`, not from the one reshape gave `reshaped`, so it stays right once reshape renumbers labels
+// itself. When `renumber` declines a Shard, `reshaped` keeps the label reshape gave it. Only called when the rank
+// changes: a reshape to the same shape may return its input, whose label must not change.
+static void relabel_reshaped(
+    Tensor& reshaped, const Tensor& source, const std::function<std::optional<int>(int)>& renumber) {
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+    const auto& topology = source.tensor_topology();
+    auto placements = topology.placements();
+    bool moved = false;
+    for (auto& placement : placements) {
+        auto* shard = std::get_if<Shard>(&placement);
+        if (shard == nullptr) {
+            continue;
+        }
+        const auto dim = renumber(shard->dim);
+        if (!dim.has_value()) {
+            return;
+        }
+        moved = moved || *dim != shard->dim;
+        shard->dim = *dim;
+    }
+    if (!moved) {
+        return;
+    }
+    reshaped.update_tensor_topology(tt::tt_metal::TensorTopology(
+        topology.distribution_shape(), std::move(placements), reshaped.tensor_topology().mesh_coords()));
+}
+
+// Renumbering for a reshape that adds `count` leading dims of size 1 to a tensor of rank `rank`: a dim counted from the
+// front moves up by `count`, one counted from the end stays.
+static std::function<std::optional<int>(int)> after_leading_dims_added(int rank, int count) {
+    return [rank, count](int dim) -> std::optional<int> {
+        if (dim < -rank || dim >= rank) {
+            return std::nullopt;
+        }
+        return dim < 0 ? dim : dim + count;
+    };
+}
+
+// Renumbering for a reshape that appends (`delta` 1) or removes (`delta` -1) a trailing dim of size 1 of a tensor of
+// rank `rank`: a dim counted from the end moves by `delta`, one counted from the front stays. A Shard on the removed
+// dim has no dim to go to.
+static std::function<std::optional<int>(int)> after_trailing_dim_changed(int rank, int delta) {
+    return [rank, delta](int dim) -> std::optional<int> {
+        if (dim < -rank || dim >= rank || (delta < 0 && (dim == -1 || dim == rank - 1))) {
+            return std::nullopt;
+        }
+        return dim < 0 ? dim - delta : dim;
+    };
+}
+
+// Sets `result`'s mesh label after a bias was added to a product: `product` is the product's label taken before the
+// add (of a tensor of rank `product_rank`), `bias` the bias's (rank `bias_rank`). The result's rank is at least both:
+// a bias of higher rank broadcasts the product, adding leading dims. Each mesh axis gets the bias's Shard,
+// right-aligned to the result's dims, else the product's, its dims counted from the front moved up by the dims added,
+// else Replicate.
+//
+// The add's default label, the union of its inputs' labels by dim number, calls a second mesh axis Replicate when its
+// Shard names a dim another axis already names, which drops the placeholder of an axis that splits K (#62347) when N is
+// split on another axis, and keeps the product's dim numbers when the bias adds leading dims. The product's label
+// cannot simply be renumbered either: an axis only the bias shards would lose its Shard. A valid add can shard the
+// product and the bias along one axis only on the same dim; when they name different dims, the product's Shard is the
+// bias's (a fused bias's Shard is in the matmul's default label, numbered as the bias numbers its dims), so the bias's
+// wins. With both sharded and labels of different mesh ranks, `result` keeps the label it has.
+static void relabel_with_bias(
+    Tensor& result,
+    const tt::tt_metal::TensorTopology& product,
+    int product_rank,
+    const tt::tt_metal::TensorTopology& bias,
+    int bias_rank) {
+    using Placement = tt::tt_metal::distributed::MeshMapperConfig::Placement;
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+    using Replicate = tt::tt_metal::distributed::MeshMapperConfig::Replicate;
+    const int result_rank = static_cast<int>(result.logical_shape().rank());
+    auto into_result = [result_rank](int dim, int rank) -> std::optional<int> {
+        if (dim < -rank || dim >= rank || rank > result_rank) {
+            return std::nullopt;
+        }
+        return dim < 0 ? dim : dim + (result_rank - rank);
+    };
+    auto normalized = [result_rank](int dim) { return dim < 0 ? dim + result_rank : dim; };
+    auto sharded = [](const tt::tt_metal::TensorTopology& topology) {
+        return std::ranges::any_of(
+            topology.placements(), [](const Placement& placement) { return std::holds_alternative<Shard>(placement); });
+    };
+    const bool product_sharded = sharded(product);
+    const bool bias_sharded = sharded(bias);
+    if (product_sharded && bias_sharded && product.distribution_shape().dims() != bias.distribution_shape().dims()) {
+        return;
+    }
+    ttsl::SmallVector<uint32_t> extents;
+    const auto& shape_from =
+        bias_sharded && !product_sharded ? bias.distribution_shape() : product.distribution_shape();
+    for (size_t axis = 0; axis < shape_from.dims(); ++axis) {
+        extents.push_back(shape_from[axis]);
+        if (product_sharded && bias_sharded) {
+            extents.back() = std::max(extents.back(), bias.distribution_shape()[axis]);
+        }
+    }
+    ttsl::SmallVector<Placement> placements(extents.size(), Replicate{});
+    for (size_t axis = 0; axis < extents.size(); ++axis) {
+        const auto* product_shard = product_sharded ? std::get_if<Shard>(&product.placements()[axis]) : nullptr;
+        const auto* bias_shard = bias_sharded ? std::get_if<Shard>(&bias.placements()[axis]) : nullptr;
+        // Out of range only when it came from a fused bias of higher rank, whose own Shard then labels the axis.
+        const auto from_product =
+            product_shard != nullptr ? into_result(product_shard->dim, product_rank) : std::nullopt;
+        if (bias_shard != nullptr) {
+            const auto from_bias = into_result(bias_shard->dim, bias_rank);
+            if (!from_bias.has_value()) {
+                return;
+            }
+            // Same dim: keep the product's spelling.
+            const bool same = from_product.has_value() && normalized(*from_product) == normalized(*from_bias);
+            placements[axis] = Shard{same ? *from_product : *from_bias};
+        } else if (product_shard != nullptr) {
+            if (!from_product.has_value()) {
+                return;
+            }
+            placements[axis] = Shard{*from_product};
+        }
+    }
+    result.update_tensor_topology(tt::tt_metal::TensorTopology(
+        tt::tt_metal::distributed::MeshShape(extents), std::move(placements), result.tensor_topology().mesh_coords()));
+}
+
+// Torch-style batch broadcasting with a batched B: gives the lower-rank input leading size-1 dims (a view).
+std::optional<std::pair<Tensor, Tensor>> align_batch_ranks(const Tensor& input_tensor_a, const Tensor& input_tensor_b) {
+    const auto& a_shape = input_tensor_a.logical_shape();
+    const auto& b_shape = input_tensor_b.logical_shape();
+    const bool ranks_differ_with_batched_b =
+        a_shape.rank() >= 2 && b_shape.rank() >= 2 && a_shape.rank() != b_shape.rank() && is_input_batched(b_shape);
+    if (!ranks_differ_with_batched_b) {
+        return std::nullopt;
+    }
+    const auto rank = std::max(a_shape.rank(), b_shape.rank());
+    auto to_rank = [rank](const Tensor& tensor) {
+        auto with_leading_ones = [rank](const ttnn::Shape& shape) {
+            ttsl::SmallVector<uint32_t> dims(rank - shape.rank(), 1);
+            dims.insert(dims.end(), shape.cbegin(), shape.cend());
+            return ttnn::Shape(dims);
+        };
+        const int old_rank = static_cast<int>(tensor.logical_shape().rank());
+        if (old_rank == static_cast<int>(rank)) {
+            return tensor;
+        }
+        auto reshaped =
+            ttnn::reshape(tensor, with_leading_ones(tensor.logical_shape()), with_leading_ones(tensor.padded_shape()));
+        relabel_reshaped(reshaped, tensor, after_leading_dims_added(old_rank, static_cast<int>(rank) - old_rank));
+        return reshaped;
+    };
+    return std::make_pair(to_rank(input_tensor_a), to_rank(input_tensor_b));
 }
 
 }  // namespace detail
@@ -222,17 +385,64 @@ static bool get_post_process_bias(
     return post_process_bias;
 }
 
+// Of the auto-selected program configs, only 2D multicast reads an ND-sharded B, and only from DRAM.
+// With a sharded A, or a batched B and a user core grid, the config lookup itself reads B's 2D shard spec.
+static bool auto_config_reads_nd_dram_b(
+    const ttnn::Tensor& input_tensor_a,
+    const ttnn::Tensor& input_tensor_b,
+    const std::optional<const ttnn::Tensor>& bias,
+    const ttnn::prim::MatmulParams& parameters,
+    const std::optional<ttnn::Tensor>& optional_output_tensor) {
+    if (input_tensor_b.memory_config().buffer_type() != BufferType::DRAM || input_tensor_a.is_sharded() ||
+        (detail::is_input_batched(input_tensor_b.logical_shape()) && parameters.user_core_coord.has_value())) {
+        return false;
+    }
+    auto matmul_struct =
+        ttnn::prim::create_matmul_attributes(input_tensor_a, input_tensor_b, parameters, {optional_output_tensor});
+    const uint32_t bias_single_tile_size =
+        bias.has_value() ? tt::tile_size(datatype_to_dataformat_converter(bias->dtype())) : 0;
+    return std::holds_alternative<MatmulMultiCoreReuseMultiCastProgramConfig>(get_program_config(
+        input_tensor_a,
+        input_tensor_b,
+        parameters.transpose_a,
+        parameters.transpose_b,
+        bias_single_tile_size,
+        matmul_struct));
+}
+
 static ttnn::Tensor bound_matmul(
     const ttnn::Tensor& input_tensor_a,
     const ttnn::Tensor& input_tensor_b,
     const std::optional<const ttnn::Tensor>& bias,
     ttnn::prim::MatmulParams& parameters,
     std::optional<ttnn::Tensor>& optional_output_tensor) {
+    utilities::resolve_activation_conflict(parameters);
+
     if (input_tensor_a.logical_shape().rank() == 0 || input_tensor_b.logical_shape().rank() == 0) [[unlikely]] {
         TT_THROW(
             "ttnn.matmul: Both arguments to matmul need to be at least 1D, but got shapes {} and {}",
             input_tensor_a.logical_shape(),
             input_tensor_b.logical_shape());
+    }
+
+    // Auto-generated program configs read a sharded operand's 2D shard spec, which an ND shard spec
+    // only has when its shards flatten to a height-, width- or block-sharded layout.
+    if (!parameters.program_config.has_value()) {
+        const auto lacks_2d_shard_spec = [](const Tensor& t) { return t.is_sharded() && !t.shard_spec().has_value(); };
+        if (lacks_2d_shard_spec(input_tensor_a) || lacks_2d_shard_spec(input_tensor_b)) {
+            const auto to_dram = [](const Tensor& t) {
+                return ttnn::to_memory_config(t, ttnn::DRAM_MEMORY_CONFIG, std::nullopt);
+            };
+            const bool move_a = lacks_2d_shard_spec(input_tensor_a);
+            const Tensor a = move_a ? to_dram(input_tensor_a) : input_tensor_a;
+            const bool move_b =
+                lacks_2d_shard_spec(input_tensor_b) &&
+                !auto_config_reads_nd_dram_b(a, input_tensor_b, bias, parameters, optional_output_tensor);
+            if (move_a || move_b) {
+                return bound_matmul(
+                    a, move_b ? to_dram(input_tensor_b) : input_tensor_b, bias, parameters, optional_output_tensor);
+            }
+        }
     }
 
     if (input_tensor_a.is_sharded() || input_tensor_b.is_sharded()) {
@@ -253,6 +463,10 @@ static ttnn::Tensor bound_matmul(
             parameters.transpose_a,
             parameters.transpose_b,
             bias);
+    }
+
+    if (auto aligned = detail::align_batch_ranks(input_tensor_a, input_tensor_b)) {
+        return bound_matmul(aligned->first, aligned->second, bias, parameters, optional_output_tensor);
     }
 
     //----------------------------------------------------------------------------------------------
@@ -289,10 +503,15 @@ static ttnn::Tensor bound_matmul(
     ttnn::Tensor input_tensor_b_adjusted = input_tensor_b;
     if (input_tensor_b.logical_shape().rank() == 1) {
         input_tensor_b_adjusted = ttnn::reshape(input_tensor_b, ttnn::Shape({input_tensor_b.logical_shape()[-1], 1}));
+        detail::relabel_reshaped(
+            input_tensor_b_adjusted, input_tensor_b, detail::after_trailing_dim_changed(/*rank=*/1, /*delta=*/1));
     } else if (needs_manual_transpose_b) {
         input_tensor_b_adjusted = ttnn::transpose(input_tensor_b, -1, -2, input_tensor_b.memory_config());
     }
 
+    // The output shape below is computed from the untransposed inputs, so it needs the caller's flags.
+    const bool transpose_a_requested = parameters.transpose_a;
+    const bool transpose_b_requested = parameters.transpose_b;
     // We need to change the transpose_a and transpose_b flags if we manually transposed
     // the input tensors
     if (needs_manual_transpose_a) {
@@ -320,12 +539,29 @@ static ttnn::Tensor bound_matmul(
         }
     }
 
-    // With a user core grid the activation is fused into the kernel, which would apply it before a
-    // post-processed bias. In that case keep it out of the kernel and apply it after the bias instead.
-    std::optional<UnaryWithParam> trailing_activation;
+    // A fused activation runs in the kernel, before a post-processed bias. With a post-processed bias, take
+    // the program config's fused_activation out of the kernel and apply it after the bias, followed by the
+    // activation argument, which a user core grid would also fuse.
+    std::vector<unary::EltwiseUnaryWithParam> trailing_activations;
+    if (post_process_bias && parameters.program_config.has_value()) {
+        MatmulProgramConfig program_config = parameters.program_config.value();
+        std::visit(
+            [&](auto& config) {
+                if constexpr (requires { config.fused_activation; }) {
+                    if (config.fused_activation.has_value()) {
+                        trailing_activations.push_back(
+                            utilities::with_fused_activation_defaults(config.fused_activation.value()));
+                        config.fused_activation = std::nullopt;
+                    }
+                }
+            },
+            program_config);
+        parameters.program_config = program_config;
+    }
     if (parameters.user_fused_activation.has_value() &&
         (!parameters.user_core_coord.has_value() || post_process_bias)) {
-        trailing_activation = parameters.user_fused_activation;
+        trailing_activations.push_back(
+            utilities::with_fused_activation_defaults(parameters.user_fused_activation.value()));
         parameters.user_fused_activation = std::nullopt;
     }
 
@@ -341,6 +577,19 @@ static ttnn::Tensor bound_matmul(
     auto attributes = ttnn::prim::create_matmul_attributes(
         input_tensor_a_adjusted, input_tensor_b_adjusted, parameters, {matmul_output_tensor});
 
+    // Opt-in (ttnn.CONFIG.matmul_model_config): the matmul config model chooses the program config, once per matmul,
+    // for the inputs, bias and attributes the device op gets. The compute kernel config stays the one resolved above
+    // without a program config; nullopt keeps the default selection (prim::matmul's get_program_config). With the
+    // flag off nothing but the flag is read.
+    if (ttnn::CONFIG.get<"matmul_model_config">() && !attributes.program_config.has_value()) {
+        attributes.program_config = model::model_program_config(
+            input_tensor_a_adjusted,
+            input_tensor_b_adjusted,
+            post_process_bias ? std::nullopt : bias,
+            matmul_output_tensor,
+            attributes);
+    }
+
     auto output_tensor = ttnn::prim::matmul(
                              input_tensor_a_adjusted,
                              input_tensor_b_adjusted,
@@ -350,25 +599,65 @@ static ttnn::Tensor bound_matmul(
                              .at(0);
 
     if (input_tensor_b.logical_shape().rank() == 1) [[unlikely]] {
+        const Tensor matmul_result = output_tensor;
         output_tensor = ttnn::reshape(
             output_tensor,
             utilities::compute_matmul_output_shape(
-                input_tensor_a, input_tensor_b, attributes.transpose_a, attributes.transpose_b));
+                input_tensor_a, input_tensor_b, transpose_a_requested, transpose_b_requested));
+        // [..., M, 1] -> [..., M]: an M Shard counted from the end moves from -2 to -1.
+        const int result_rank = static_cast<int>(matmul_result.logical_shape().rank());
+        if (static_cast<int>(output_tensor.logical_shape().rank()) == result_rank - 1) {
+            detail::relabel_reshaped(
+                output_tensor, matmul_result, detail::after_trailing_dim_changed(result_rank, /*delta=*/-1));
+        }
     }
 
     // Apply bias as post-processing if needed
     if (post_process_bias) {
+        // binary_ng broadcasts only up to rank 6, so for an unbatched bias the batch dims are folded into one.
+        auto fold_batch = [](const Tensor& tensor) {
+            const auto& logical = tensor.logical_shape();
+            const auto& padded = tensor.padded_shape();
+            const uint32_t batch = logical.volume() / (logical[-2] * logical[-1]);
+            return ttnn::reshape(
+                tensor, ttnn::Shape({batch, logical[-2], logical[-1]}), ttnn::Shape({batch, padded[-2], padded[-1]}));
+        };
+        const bool fold = output_tensor.logical_shape().rank() > 6 && !detail::is_input_batched(bias->logical_shape());
+        // A copy of the product's label: the add may write into a buffer that shares it.
+        const tt::tt_metal::TensorTopology product_topology = output_tensor.tensor_topology();
+        const int product_rank = static_cast<int>(output_tensor.logical_shape().rank());
+        std::optional<Tensor> add_output_tensor = optional_output_tensor;
+        Tensor add_bias = bias.value();
+        if (fold) {
+            output_tensor = fold_batch(output_tensor);
+            if (add_output_tensor.has_value()) {
+                add_output_tensor = fold_batch(*add_output_tensor);
+            }
+            if (add_bias.logical_shape().rank() > 2) {
+                add_bias = fold_batch(add_bias);
+            }
+        }
         output_tensor = ttnn::add(
             output_tensor,
-            bias.value(),
+            add_bias,
             /*output_dtype=*/std::nullopt,
             optional_output_tensor.has_value() ? optional_output_tensor->memory_config()
                                                : output_tensor.memory_config(),
-            optional_output_tensor);
+            add_output_tensor);
+        // The add's default label renumbers nothing and drops a repeated dim (see relabel_with_bias). The batch dims
+        // folded for a rank above 6 have no per-dim label to merge, so that case keeps it.
+        if (!fold) {
+            detail::relabel_with_bias(
+                output_tensor,
+                product_topology,
+                product_rank,
+                bias->tensor_topology(),
+                static_cast<int>(bias->logical_shape().rank()));
+        }
     }
 
     const auto& matmul_shape = utilities::compute_matmul_output_shape(
-        input_tensor_a, input_tensor_b, attributes.transpose_a, attributes.transpose_b);
+        input_tensor_a, input_tensor_b, transpose_a_requested, transpose_b_requested);
 
     ttnn::Shape result_shape = (bias.has_value()) ? utilities::compute_matmul_with_bias_output_shape(
                                                         matmul_shape, bias.value().logical_shape())
@@ -384,12 +673,27 @@ static ttnn::Tensor bound_matmul(
         output_tensor = ttnn::reshape(output_tensor, desired_shape);
 
     } else if (bias.has_value()) {
+        const Tensor unreshaped = output_tensor;
         output_tensor = ttnn::reshape(output_tensor, result_shape);
+        // A bias of higher rank than the product adds leading dims of size 1. A fused bias's Shards are already in the
+        // product's label, numbered as the bias numbers its dims, so the label is merged from the product's and the
+        // bias's, not shifted (a post-processed bias already left the result at this rank).
+        const auto& before = unreshaped.logical_shape();
+        const int added = static_cast<int>(result_shape.rank()) - static_cast<int>(before.rank());
+        if (added > 0 && std::equal(before.cbegin(), before.cend(), result_shape.cbegin() + added)) {
+            detail::relabel_with_bias(
+                output_tensor,
+                unreshaped.tensor_topology(),
+                static_cast<int>(before.rank()),
+                bias->tensor_topology(),
+                static_cast<int>(bias->logical_shape().rank()));
+        }
     }
 
-    if (trailing_activation.has_value()) {
-        output_tensor = ttnn::unary_chain(
-            output_tensor, {trailing_activation.value()}, output_tensor.memory_config(), optional_output_tensor);
+    // One op each: some activations run in a dedicated kernel and cannot share a unary chain.
+    for (const auto& activation : trailing_activations) {
+        output_tensor =
+            ttnn::unary_chain(output_tensor, {activation}, output_tensor.memory_config(), optional_output_tensor);
     }
 
     return output_tensor;
@@ -632,6 +936,8 @@ Tensor addmm(
 
     return out_tensor;
 }
+
+std::string matmul_model_last_pick() { return model::last_pick(); }
 
 Tensor sparse_matmul(
     const Tensor& input_tensor_a,

@@ -5,8 +5,10 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.utils_for_testing import assert_with_ulp, assert_with_pcc
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
+    assert_ftz_then_ulp,
     generate_bfloat16_bits,
     generate_bfloat16_bits_in_range,
     to_tt_tensor,
@@ -33,7 +35,8 @@ Accuracy criteria
   geglu  : bitwise equality against ttnn.gelu on an A = 1.0 gate, per variant
                           (pins the gate implementation, so ttnn.gelu's own
                           accuracy tests apply)
-  swiglu : PCC ≥ 0.999  (silu = B*sigmoid(B); SFPU FTZ for B < -88 gives
+  swiglu : BH: ULP ≤ 1 against A * silu(B) in float64, exactly 0 below the smallest normal
+           WH, Quasar: PCC ≥ 0.999  (silu = B*sigmoid(B); SFPU FTZ for B < -88 gives
                           device → 0 while CPU returns a tiny non-zero value;
                           ULP cannot distinguish legitimate hardware FTZ)
 """
@@ -103,7 +106,7 @@ def test_glu_family_rejects_non_last_dim(device, ttnn_op, dim, expect_error):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# swiglu — PCC (SFPU FTZ for large negative gate inputs)
+# swiglu — ULP on BH, PCC on WH and Quasar (their SFPU flushes large negative gate inputs)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -111,10 +114,12 @@ def test_glu_family_rejects_non_last_dim(device, ttnn_op, dim, expect_error):
 def test_swiglu_op(device, dim):
     """Exhaustive normal bfloat16 coverage for swiglu.
 
-    PCC ≥ 0.999 is used because SFPU flushes sigmoid subnormals to zero for
-    large negative gate inputs, causing small legitimate differences from the
-    CPU reference.  A uses values in [-1, 1] to prevent A * silu(B) from
-    overflowing to inf for large-magnitude B.
+    BH: the reference is A * silu(B) in float64, rounded to bf16. The device returns exactly 0 where the reference is
+    below the smallest normal and is within 1 ULP elsewhere.
+
+    WH and Quasar: PCC ≥ 0.999 is used because SFPU flushes sigmoid subnormals to zero for large negative gate
+    inputs, causing small legitimate differences from the CPU reference. A uses values in [-1, 1] to prevent
+    A * silu(B) from overflowing to inf for large-magnitude B.
     """
     B = generate_bfloat16_bits(include_spl_values=False)  # (256, 256) — all normal bf16
     A_vals = generate_bfloat16_bits_in_range(-1.0, 1.0).flatten()
@@ -122,13 +127,38 @@ def test_swiglu_op(device, dim):
     input_tensor = _build_glu_input(A, B)
 
     tt_in = to_tt_tensor(input_tensor, device)
-    golden_function = ttnn.get_golden_function(ttnn.swiglu)
-    golden = golden_function(input_tensor, dim=dim, device=device)
 
     tt_result = ttnn.swiglu(tt_in, dim=dim)
     result = ttnn.to_torch(tt_result)
 
-    assert_with_pcc(golden, result, pcc=0.999)
+    if is_blackhole():
+        a64 = A.to(torch.float64).unsqueeze(0).unsqueeze(0)
+        b64 = B.to(torch.float64).unsqueeze(0).unsqueeze(0)
+        reference = a64 * (b64 / (1.0 + torch.exp(-b64)))  # A * silu(B) in float64
+        assert_ftz_then_ulp(reference.to(torch.bfloat16), result, ulp_threshold=1, reference=reference)
+    else:
+        golden_function = ttnn.get_golden_function(ttnn.swiglu)
+        golden = golden_function(input_tensor, dim=dim, device=device)
+        assert_with_pcc(golden, result, pcc=0.999)
+
+
+@pytest.mark.skipif(
+    not is_blackhole(),
+    reason="only the Blackhole silu_glu kernel keeps A * silu(B) below the sigmoid underflow (#68813)",
+)
+def test_swiglu_below_sigmoid_underflow(device):
+    gate = torch.arange(-91.5, -87.4, 0.5).to(torch.bfloat16)
+    B = gate.repeat(32 * 32 // gate.numel() + 1)[: 32 * 32].view(32, 32)
+    input_tensor = _build_glu_input(torch.ones_like(B), B)
+
+    result = ttnn.to_torch(ttnn.swiglu(to_tt_tensor(input_tensor, device), dim=-1))
+
+    x64 = B.to(torch.float64)
+    reference = x64 / (1.0 + torch.exp(-x64))
+    assert (result != 0).all(), "swiglu flushed a normal result to 0 for B in [-91.5, -87.5]"
+    assert_with_ulp(
+        expected_result=reference.to(torch.bfloat16).view(result.shape), actual_result=result, ulp_threshold=1
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -181,3 +211,20 @@ def test_geglu_op(device, dim, variant):
         f"geglu golden with variant={variant!r} differs from explicit variant={expected_variant} "
         f"for {int((golden != golden_explicit).sum().item())} of {golden.numel()} elements"
     )
+
+
+@pytest.mark.parametrize("op", ["glu", "reglu", "geglu", "swiglu"])
+def test_glu_family_logical_width_not_tile_aligned(device, op):
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, 40, 100), dtype=torch.bfloat16)
+    a, b = x.float().chunk(2, dim=-1)
+    gate = {
+        "glu": torch.sigmoid,
+        "reglu": torch.relu,
+        "geglu": torch.nn.functional.gelu,
+        "swiglu": torch.nn.functional.silu,
+    }[op]
+    expected = a * gate(b)
+    output = ttnn.to_torch(getattr(ttnn, op)(ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device), -1))
+    assert list(output.shape) == list(expected.shape)
+    assert_with_pcc(expected, output.float(), 0.999)

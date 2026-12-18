@@ -8,8 +8,8 @@
 #include <cstring>
 #include <memory>
 
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "stockham_host.hpp"
 #include "stockham_program_spec.hpp"
@@ -127,9 +127,9 @@ ttnn::device_operation::ProgramArtifacts FftRadixPassFactory::create_program_art
         .source = "ttnn/cpp/ttnn/operations/experimental/fft/device/kernels/dataflow/radix_pass_writer.cpp",
         .compiler_options = {.defines = writer_defines},
         .dfb_bindings = shared::writer_bindings(is_bf16, apply_pt),
-        .tensor_bindings =
-            {{.tensor_parameter_name = shared::OUT_R, .accessor_name = "out_r"},
-             {.tensor_parameter_name = shared::OUT_I, .accessor_name = "out_i"}},
+        .tensor_bindings = {
+            {.tensor_parameter_name = shared::OUT_R, .accessor_name = "out_r"},
+            {.tensor_parameter_name = shared::OUT_I, .accessor_name = "out_i"}},
         .compile_time_args = {{"sub_n", N}},
         .runtime_arg_schema = {.runtime_arg_names = {"base_tile_idx", "batch_per_core", "output_scale_bits"}},
         .hw_config = ttnn::create_writer_datamovement_config()};
