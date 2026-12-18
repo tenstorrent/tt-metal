@@ -84,6 +84,29 @@ def main():
                 f"(bf16 rounding of the chain's own output: {bfr:.3e}), inj rel err {reli:.3e}",
                 flush=True,
             )
+            # both vs an exact (fp64) mix on the same inputs and the same stored weights
+            c = W.cfg
+            H = c.hidden
+            hh = host(h)[0, 0].double()
+            nw = torch.cat([host(hc.nw_s[k]).reshape(-1)[:H].double() for k in range(c.hc)])
+            hs = hh.view(Tp, c.hc, H)
+            xr = (hs * torch.rsqrt((hs * hs).mean(-1, keepdim=True) + c.eps)).reshape(Tp, -1) * nw
+            dr = xr @ host(hc.Wd)[0, 0].double() if host(hc.Wd).dim() == 4 else xr @ host(hc.Wd).double()
+            wu = host(hc.Wu)
+            wu = (wu[0, 0] if wu.dim() == 4 else wu).double()
+            gr = torch.sigmoid(torch.nn.functional.silu(dr[:, : c.hc_lowrank] / c.hc) @ wu)
+            mr = (gr * xr).view(Tp, c.hc, H).sum(1) / c.hc
+            for nm, mm_ in (("fused", mh), ("chain", mb_)):
+                e = mm_[0, 0].double().reshape(Tp, H) - mr
+                print(
+                    f"[hc-fp64] Tp={Tp} {nm}: rel err vs fp64 mix {(e.norm() / mr.norm()).item():.3e}, "
+                    f"max |err| {e.abs().max().item():.3e} (max |ref| {mr.abs().max().item():.3e})",
+                    flush=True,
+                )
+            ir = 2 * torch.sigmoid(dr[:, 256:260] / c.hc)
+            for nm, ii in (("fused", ih), ("chain", ib)):
+                e = ii[0, 0].double().reshape(Tp, -1) - ir
+                print(f"[hc-fp64] Tp={Tp} {nm} inj: rel err {(e.norm() / ir.norm()).item():.3e}", flush=True)
             mb = Tp * 8192 * 4 / 2**20
             print(
                 f"[hc] Tp={Tp}: fused norm {t_norm:.3f} ms, norm+combine {t_normc:.3f}, Wd' matmul {t_mm:.3f}, "

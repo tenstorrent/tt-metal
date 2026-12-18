@@ -195,6 +195,7 @@ class Qwen4Prefill:
         self.devroute = None
         if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
             self.devroute = PrefillRoute(mesh, self.cfg.n_experts, self.cfg.topk, MOE_NCORES, MOE_MAXI, MOE_MT)
+        self.null_norm = os.environ.get("QWEN4_PF_NULLNORM", "0") == "1"  # accuracy noise-floor probe only
         # GDN conv + silu as one program (tt/prefill_conv.py) with QWEN4_PF_CONVK=1
         c = self.cfg
         self.convk = (
@@ -323,6 +324,18 @@ class Qwen4Prefill:
             x, epsilon=eps or self.cfg.eps, weight=gamma, compute_kernel_config=self.cc_norm, memory_config=DRAM
         )
 
+    def norm_alt(self, x, gamma, eps=None):
+        """Null perturbation for the accuracy noise floor (QWEN4_PF_NULLNORM=1, test only): rms_norm with the sum of
+        squares taken in another order (two halves of the row, each an fp32 SFPU sum, added), then x * rsqrt * gamma;
+        gamma row 0 of a [32, C] gamma."""
+        C = x.shape[-1]
+        x2 = ttnn.multiply(x, x)
+        kw = dict(dim=-1, keepdim=True, compute_kernel_config=self.cc_norm, memory_config=DRAM)
+        ss = ttnn.add(ttnn.sum(self.cols(x2, C // 2, C), **kw), ttnn.sum(self.cols(x2, 0, C // 2), **kw))
+        r = ttnn.rsqrt(ttnn.add(ttnn.multiply(ss, 1.0 / C), eps or self.cfg.eps), fast_and_approximate_mode=False)
+        g = ttnn.slice(gamma, [0, 0], [1, C])
+        return ttnn.multiply(ttnn.multiply(x, r), g)
+
     def allreduce(self, x):
         return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear, memory_config=DRAM)
 
@@ -334,7 +347,8 @@ class Qwen4Prefill:
         c = self.cfg
         H = c.hidden
         self.T("hc_norm")
-        xn = ttnn.concat([self.norm(self.cols(h, s * H, (s + 1) * H), hc.nw_s[s]) for s in range(c.hc)], dim=-1)
+        nf = self.norm_alt if self.null_norm else self.norm
+        xn = ttnn.concat([nf(self.cols(h, s * H, (s + 1) * H), hc.nw_s[s]) for s in range(c.hc)], dim=-1)
         self.T("hc_Wd")
         d = self.mm(ttnn.typecast(xn, BF16), hc.Wd, dtype=FP32)  # [.., 288]
         self.T("hc_Wu")
