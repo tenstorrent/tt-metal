@@ -372,7 +372,9 @@ void kernel_main() {
         // all-reduce receive: remote partial tile lands in rb (persistent L1), global semaphore
         volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CA(A_GSEM));
         noc_semaphore_wait_min(gs, 1);
-        noc_semaphore_set(gs, 0);
+        // decrement (not reset): an increment from the other chip's next all-reduce must not be lost
+        noc_semaphore_inc(get_noc_addr(CA(A_GSEM)), 0xFFFFFFFFu);
+        noc_async_atomic_barrier();
         cb_reserve_back(cb_rr, 1);
         noc_async_read(get_noc_addr(CA(A_RB)), get_write_ptr(cb_rr), get_tile_size(cb_rr));
         noc_async_read_barrier();

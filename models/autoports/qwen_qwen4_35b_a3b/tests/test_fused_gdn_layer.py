@@ -162,7 +162,7 @@ def packed_weights(L, li, md):
     return t, dict(hw=p_hw, wp=p_wp, wo=p_wo)
 
 
-def build(md, L, li, t, B, p0):
+def build(md, L, li, t, B, p0, par=0):
     """Program for both chips. t: dict of device tensors."""
     la = LayoutAlloc()
     hcp = HC + [HUB]
@@ -270,7 +270,7 @@ def build(md, L, li, t, B, p0):
         t["dbgo"],
         t["ts"],
     ]
-    common = [x.buffer_address() for x in common] + [B, t["rb"].buffer_address(), t["gsem_addr"]]
+    common = [x.buffer_address() for x in common] + [B, t["rb"].buffer_address() + 2048 * par, t["gsem_addr"][par]]
     common += [hc0.x, hc0.y, hc1.x, hc1.y, len(HCR), xf0.x, xf0.y, xf1.x, xf1.y, len(XFR), hub.x, hub.y]
     assert len(common) == 31
     for h in range(16):
@@ -419,11 +419,12 @@ def main():
             memory_config=rb_cfg,
             mesh_mapper=ttnn.ReplicateTensorToMesh(md),
         )
-        gsem = ttnn.create_global_semaphore(md, crs([core(j) for j in HC]), 0)
-        t["gsem_addr"] = ttnn.get_global_semaphore_address(gsem)
+        gsems = [ttnn.create_global_semaphore(md, crs([core(j) for j in HC]), 0) for _ in range(2)]
+        t["gsem_addr"] = [ttnn.get_global_semaphore_address(g) for g in gsems]
         pw, p0 = packed_weights(L, li, md)
         t.update(hwd=pw["hw"], hwu=pw["hw"], wp=pw["wp"], wo=pw["wo"])
-        mpd, la = build(md, L, li, t, B, p0)
+        mpd, la = build(md, L, li, t, B, p0, 0)
+        mpd1, _ = build(md, L, li, t, B, p0, 1)
         io = [
             t[k]
             for k in (
@@ -478,8 +479,8 @@ def main():
         if nrep:
             # state is mutated by each run; timing only
             t0 = time.time()
-            for _ in range(nrep):
-                ttnn.generic_op(io, mpd)
+            for i in range(nrep):
+                ttnn.generic_op(io, mpd1 if i % 2 == 0 else mpd)
             ttnn.synchronize_device(md)
             print(f"avg wall {(time.time()-t0)/nrep*1e6:.1f} us (untraced, incl. dispatch)")
             ts = ts_read(t["ts"], md)
