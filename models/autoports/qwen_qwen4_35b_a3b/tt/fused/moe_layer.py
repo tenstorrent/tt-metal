@@ -183,10 +183,13 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
         sem_crd0=12,  # 12, 13
     )
     n_sems = 14
+    # dp_noc (experiment, dynamic NOC mode only): NOC of the HC down-partial sends, 0 own, 1 other, 2 by direction
+    DP_NOC = int(os.environ.get("MOE_DP_NOC", "0"))
+    assert DP_NOC == 0 or os.environ.get("MOE_DYN_NOC", "0") == "1"
     named = (
         la.named_args()
         + list(sems.items())
-        + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("go_late", int(os.environ.get("MOE_GO_LATE", "1")))]
+        + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH), ("dp_noc", DP_NOC)]
     )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])

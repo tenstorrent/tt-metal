@@ -119,16 +119,17 @@ FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y,
 
 // fp32 tiles: write only rows 0..B-1 (rounded up to 8) of each tile: faces 0,1 (rows 0..15), faces 2,3 if B > 16.
 // Rows >= B of the destination keep stale values; every consumer is row-local, so they only reach unused rows.
-FORCE_INLINE void write_rows_f32(uint32_t src, uint32_t x, uint32_t y, uint32_t dst, uint32_t ntiles, uint32_t B) {
+FORCE_INLINE void write_rows_f32(
+    uint32_t src, uint32_t x, uint32_t y, uint32_t dst, uint32_t ntiles, uint32_t B, uint8_t noc = noc_index) {
     const uint32_t r8 = (B + 7) & ~7u;
     const uint32_t ra = r8 < 16 ? r8 : 16, rb = r8 > 16 ? r8 - 16 : 0;
     for (uint32_t t = 0; t < ntiles; t++) {
         const uint32_t o = t * 4096;
-        noc_async_write(src + o, get_noc_addr(x, y, dst + o), ra * 64);
-        noc_async_write(src + o + 1024, get_noc_addr(x, y, dst + o + 1024), ra * 64);
+        noc_async_write(src + o, get_noc_addr(x, y, dst + o, noc), ra * 64, noc);
+        noc_async_write(src + o + 1024, get_noc_addr(x, y, dst + o + 1024, noc), ra * 64, noc);
         if (rb) {
-            noc_async_write(src + o + 2048, get_noc_addr(x, y, dst + o + 2048), rb * 64);
-            noc_async_write(src + o + 3072, get_noc_addr(x, y, dst + o + 3072), rb * 64);
+            noc_async_write(src + o + 2048, get_noc_addr(x, y, dst + o + 2048, noc), rb * 64, noc);
+            noc_async_write(src + o + 3072, get_noc_addr(x, y, dst + o + 3072, noc), rb * 64, noc);
         }
     }
 }
@@ -330,11 +331,9 @@ void kernel_main() {
             get_semaphore(SEM_R));
         stamp<cb_ts>(15);
         // GO (all mix weights in) and the leaders' sums of squares, whichever comes first
-        // go_late: GO only once the down partials are reduced (h gathered here), so the prefetch DRAM traffic does
-        // not share the NOC with the dp incast into the reducers
         bool go = false, ss = false;
         while (!go || !ss) {
-            if (!go && MixPoll::ge(SEM_WR, 64) && (!NCT("go_late") || MixPoll::ge(SEM_DP, hc::NT_D))) {
+            if (!go && MixPoll::ge(SEM_WR, 64)) {
                 noc_semaphore_inc_multicast(
                     mc_addr(CA(A_ALLR), CA(A_ALLR + 1), CA(A_ALLR + 2), CA(A_ALLR + 3), get_semaphore(SEM_GO)),
                     1,
@@ -586,7 +585,7 @@ void kernel_main() {
         reset_noc_trid_barrier_counter();
         const uint32_t depth = r == 0 ? moe::GU_TILES / BT : GU_DEPTH;  // shared: all blocks in flight at once
         moe::rp_init(gp, C::cb_gu, BT, GU_NBLK, depth > GU_DEPTH ? depth : GU_DEPTH);
-        if (r == 0 && !(NCT("go_late") && Role::hc)) {  // go_late: HC cores issue it after their bin send
+        if (r == 0) {
             wait_sem(get_semaphore(SEM_GO), 1);
             for (uint32_t k0 = 0; k0 < moe::GU_TILES; k0 += BT) {
                 moe::rp_issue(gp, b, CA(A_SGU) + k0 * moe::BFP8);
@@ -602,9 +601,17 @@ void kernel_main() {
             const uint32_t src = get_read_ptr(cb_dp), dst = raddr(NCT("off_rdp")) + j * 4096;
             for (uint32_t k = 0; k < hc::NT_D; k++) {  // staggered start: the 64 senders spread over the 9 reducers
                 const uint32_t n = (j + k) % hc::NT_D;
-                write_rows_f32(src + n * 4096, CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), dst, 1, B);
+                // dp_noc (dynamic NOC mode only): 0 own NOC, 1 the other NOC, 2 by direction (west -> NOC1)
+                // (reducer n sits in logical column n, HC core j in logical column j % 11)
+                const uint8_t nc = NCT("dp_noc") == 0   ? noc_index
+                                   : NCT("dp_noc") == 1 ? uint8_t(1 - noc_index)
+                                                        : uint8_t(n < j % 11 ? 1 : 0);
+                write_rows_f32(src + n * 4096, CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), dst, 1, B, nc);
             }
             noc_async_write_barrier();
+            if (NCT("dp_noc") != 0) {
+                noc_async_write_barrier(1 - noc_index);
+            }
             for (uint32_t n = 0; n < hc::NT_D; n++) {
                 noc_semaphore_inc(get_noc_addr(CA(A_RED + 2 * n), CA(A_RED + 2 * n + 1), s_dp), 1);
             }
@@ -614,14 +621,6 @@ void kernel_main() {
         send_to(get_read_ptr(cb_bin), 2048, mhub_x, mhub_y, raddr(NCT("off_xm")) + j * 2048, get_semaphore(SEM_XG));
         write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
         stamp<cb_ts>(1);
-        if constexpr (Role::exp) {
-            if (NCT("go_late") && r == 0) {
-                wait_sem(get_semaphore(SEM_GO), 1);
-                for (uint32_t k0 = 0; k0 < moe::GU_TILES; k0 += BT) {
-                    moe::rp_issue(gp, b, CA(A_SGU) + k0 * moe::BFP8);
-                }
-            }
-        }
     }
     if constexpr (Role::mhub) {
         cb_wait_front(cb_r, 4);
