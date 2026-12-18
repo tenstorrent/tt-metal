@@ -257,6 +257,8 @@ class Attention:
         self.mesh, self.cache, self.pt, self.Tp = mesh, cache, pt, Tp
         self.nu = 2 * (Tp // 32)
         cores = _grid(mesh)
+        nc = int(os.environ.get("NEMOCHONK_SP_ATT_CORES", "0")) or len(cores)  # debug: fewer cores
+        cores = cores[:nc]
         lists = [list(range(k, self.nu, len(cores))) for k in range(len(cores))]
         used = [i for i, lst in enumerate(lists) if lst]
         self.cores = [cores[i] for i in used]
@@ -354,16 +356,24 @@ def sparse_attention(mesh, cache, pt, q, qI, wI, p0: int, a: int, n_valid: int, 
     q16 = ttnn.reshape(ttnn.multiply(q, 1.0 / 16.0), [1, 1, 16 * Tp, 256])
     att = Attention(mesh, cache, pt, Tp)
     o, m, lt = att.run(q16, rec, cnt)
-    ttnn.deallocate(q16)
     if prof is not None:
         ttnn.synchronize_device(mesh)
         t2 = time.time()
         prof["attention"] = prof.get("attention", 0.0) + t2 - t1
     if keep is not None:
         keep.update(rec=rec, cnt=cnt, o=o, m=m, l=lt, hists=hists)
+        if keep.get("dump"):  # debug: Q intact after the attention, and a second run identical
+            keep["q16_after"] = ttnn.to_torch(ttnn.get_device_tensors(q16)[0]).float()
+            o2, m2, l2 = att.run(q16, rec, cnt)
+            keep["rerun_same"] = [bool(torch.equal(ttnn.to_torch(ttnn.get_device_tensors(x)[c]),
+                                                   ttnn.to_torch(ttnn.get_device_tensors(y_)[c])))
+                                  for x, y_ in ((o, o2), (m, m2), (lt, l2)) for c in range(nd)]
+            for t in (o2, m2, l2):
+                ttnn.deallocate(t)
     else:
         ttnn.deallocate(rec)
         ttnn.deallocate(cnt)
+    ttnn.deallocate(q16)
     y = combine(o, m, lt, nd)
     if keep is None:
         ttnn.deallocate(o)

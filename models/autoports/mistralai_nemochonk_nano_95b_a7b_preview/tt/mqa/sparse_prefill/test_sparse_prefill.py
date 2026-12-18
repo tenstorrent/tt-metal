@@ -108,6 +108,10 @@ def run_case(mesh, W, name, L, start, seed):
     sel = records(keep["rec"], keep["cnt"], nd, B, Tp // 32)
     print(f"DBG {name} indexer {os.environ.get('NEMOCHONK_SP_IDX', 'v2')} v2 fail tiles {keep.get('v2_fail_tiles')}",
           flush=True)
+    if "q16_after" in keep:
+        qa = keep["q16_after"].reshape(Tp, 4096)
+        print(f"DBG {name} q16 after attention: max|q16*16 - q| {float((qa * 16 - q).abs().max()):.3g}; "
+              f"rerun identical (o, m, l per chip) {keep['rerun_same']}", flush=True)
     for c in range(nd):  # debug: finiteness of the chip partials
         fo, fm, fl = (bool(torch.isfinite(ttnn.to_torch(ttnn.get_device_tensors(keep[k])[c]).float()).all())
                       for k in ("o", "m", "l"))
