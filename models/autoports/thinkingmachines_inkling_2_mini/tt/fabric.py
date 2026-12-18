@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Two in-program FP32 all-reduces over a QB2 1x4 fabric line.
+"""Two in-program FP32 all-reduces over a QB2 1x4 logical mesh.
 
 Workers own CB16 and CB17 (one FP32 tile each), mapping tile i to logical
 (i % 9, i // 9). Append worker_args to both DM kernel runtime args. Each
@@ -50,16 +50,25 @@ class Fabric:
         self.mesh, self.valid_rows, self.phases = mesh, valid_rows, phases
         self.coords = [ttnn.MeshCoordinate(0, rank) for rank in range(4)]
         self.nodes = [mesh.get_fabric_node_id(c) for c in self.coords]
-        for order in (self.nodes, self.nodes[::-1]):
-            pairs = list(zip(order, order[1:]))
-            directions = {ttnn.get_eth_forwarding_direction(mesh, a, b) for a, b in pairs}
-            if None in directions or len(directions) != 1:
-                raise ValueError(f"Not a TP4 fabric line: {directions}")
-            if min(len(ttnn.get_forwarding_link_indices(mesh, a, b)) for a, b in pairs) < LINKS:
-                raise ValueError("The transport requires two links on every hop")
+        # Auto-discovery embeds the logical mesh as the four corners of a
+        # square, ordered around the perimeter. Validate the complete mapping
+        # before opening any connection. Each hop uses one 1D sender.
+        paths = [(r, r ^ delta) for r in range(4) for delta in (1, 3)]
+        directions = {(a, b): ttnn.get_eth_forwarding_direction(mesh, self.nodes[a], self.nodes[b]) for a, b in paths}
+        if len(set(directions.values())) != 4 or any(
+            directions[a, b] is None
+            or directions[a, b] != directions[b ^ 2, a ^ 2]
+            or directions[a, b] == directions[b, a]
+            for a, b in paths
+        ):
+            raise ValueError(f"Expected two pairs of parallel, bidirectional edges on QB2: {directions}")
+        for a, b in paths:
+            links = ttnn.get_forwarding_link_indices(mesh, self.nodes[a], self.nodes[b])
+            if not set(range(LINKS)).issubset(links):
+                raise ValueError(f"The transport requires links 0,1 on every edge, got {links} for {a}->{b}")
         # Each link uses its local word of the same global semaphore. The
         # program resets every word before exit, including under trace replay.
-        self.handles = [ttnn.create_global_semaphore(mesh, TRANSPORT_SET, 0) for _ in range(2 * phases)]
+        self.handles = [ttnn.create_global_semaphore(mesh, TRANSPORT_SET, 0) for _ in range(3 * phases)]
         self.sems = [int(ttnn.get_global_semaphore_address(s)) for s in self.handles]
         self.ports = [mesh.worker_core_from_logical_core(c) for c in TRANSPORT]
         self.workers = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(i % 9, i // 9)) for i in range(WORKERS)]
@@ -107,12 +116,8 @@ class Fabric:
             # sender per link per direction for the whole program.
             kernels = list(workers)
             for reader, link in paths:
-                neighbour = rank + (-1 if reader else 1)
-                args = []
-                if 0 <= neighbour < 4:
-                    args = ttnn.setup_fabric_connection(
-                        self.mesh, node, self.nodes[neighbour], link, seed, TRANSPORT[link]
-                    )
+                neighbour = rank ^ (3 if reader else 1)
+                args = ttnn.setup_fabric_connection(self.mesh, node, self.nodes[neighbour], link, seed, TRANSPORT[link])
                 kernels.append(self._transport(rank, link, reader, args))
             program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
                 kernels=kernels, cbs=cbs, semaphores=list(seed.semaphores)
