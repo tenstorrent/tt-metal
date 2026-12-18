@@ -1,4 +1,4 @@
-Current item: trace sweep and stage attribution | started 2026-12-18 16:39:37 UTC | next: served-path accuracy and gate validation | latest B1 32768 DRAM utilization: unmeasured
+Current item: pinpoint prefill vs decode divergence | started 2026-12-18 16:42:55 UTC | next: validate fused striped visits | latest B1 32768 DRAM utilization: 23.08% at 6d25cf86a51
 
 # Inkling 2 Mini on QB2
 
@@ -163,3 +163,39 @@ Suite commit 024254b3abed6b4e428c56d08ef9e5f17a483182. See [stand-in startup, ca
 All other cases passed, including the lone seed, temperature zero, logprobs, top-k, top-p and three presence penalties. Direct greedy completion of nine copies of the word red repeated the same token eight times unpenalized. Frequency penalty 1.2 changed the fourth token. Repetition penalty 1.5 changed the first. This verifies a sampling effect and leaves the empty-reply defect open. A strict opt-in visible answer header passed offline rendering, preserving the supplied template for normal and tool prompts. Recheck live on the next serving build.
 
 **Initial served speed.** At 128 in, 128 out, three cold prompts on a warm server, TTFT was 494.32, 485.94, 488.36 ms, mean 489.54 ms. Decode 35.36 tokens/s per user and total, 30.92 including prefill. Host sampled 100%. The 5.00 ms device DRAM floor is 17.7% of the served step. With one full routed weight read per visit the TTFT planning floor is 49.78 + 5.00 = 54.78 ms (11.2%), assuming all experts route. The short matmul floor alone is 1.97 ms. Using the [card](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md) rounded 5.4B effective active and 26.4B physical parameters, the TTI ceilings are 207.41 tokens/s and 23.57 ms. This is 17.05% and 20.77×, below FUNCTIONAL because TTFT exceeds 235.71 ms. COMPLETE needs 103.70 tokens/s and 47.14 ms. The spec asks for 100 ms. Wall time of the first full job including startup and speed 0.311 h.
+
+### Baseline decode and part gaps, 6d25cf86a51
+
+All timings use a 1×4 trace with a repeated immutable prefix page and one writable page per user. This measures the specified amount of device work with synthetic history and real router decisions. It does not demonstrate capacity for 16 independent long prompts. The long context is rounded down to allow the next token. Five timings per point, median of synchronized traces, device token to device logits. The separate profiled replay agreed bit for bit with the timed replay. Estimate 0.12 h, 0.086 h initial profiling work plus 0.024 h stage analysis. Job lasted 0.0194 h, with 43.46 s spent loading.
+
+The second table gives measured / DRAM floor / gap in µs over all 48 applications. A worker's end timestamp is taken after the last producer arrives. Group stages with overlapping reads, particularly O, whose weights stream during attention. The remaining time is the difference between the uninstrumented whole step and the instrumented worker intervals. It includes head, embedding and gaps. The DRAM-only floor for TP and conv excludes the cost of transfers over Ethernet. The original estimates count the padded 201,024-column head. The loaded tail actually uses 200,064, a 2.16 µs correction in the next revision.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 23.2602 | 5.0036 | 21.51% |
+| 1 | 4,096 | 23.5258 | 5.1386 | 21.84% |
+| 1 | 32,768 | 24.2491 | 5.5974 | 23.08% |
+| 1 | 1,048,448 | 52.8066 | 21.8483 | 41.37% |
+| 16 | 128 | 59.9421 | 15.8842 | 26.50% |
+| 16 | 4,096 | 65.0442 | 17.9523 | 27.60% |
+| 16 | 32,768 | 77.7623 | 25.3623 | 32.62% |
+| 16 | 1,048,448 | 528.7010 | 285.3297 | 53.97% |
+
+| Batch | Prefix | Block mixes + gates | QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 12644 / 226 / 12418 | 1090 / 930 / 160 | 2923 / 351 / 2572 | 1364 / 3 / 1362 | 4540 / 3041 / 1498 | 700 / 452 / 248 |
+| 1 | 4,096 | 12648 / 226 / 12422 | 1088 / 930 / 158 | 3148 / 486 / 2661 | 1380 / 3 / 1377 | 4542 / 3041 / 1500 | 721 / 452 / 269 |
+| 1 | 32,768 | 12647 / 226 / 12421 | 1090 / 930 / 159 | 3853 / 945 / 2908 | 1404 / 3 / 1401 | 4528 / 3041 / 1486 | 728 / 452 / 276 |
+| 1 | 1,048,448 | 12645 / 226 / 12419 | 1088 / 930 / 158 | 30437 / 17196 / 13241 | 3166 / 3 / 3163 | 4538 / 3041 / 1496 | 933 / 452 / 481 |
+| 16 | 128 | 20278 / 226 / 20053 | 2725 / 930 / 1795 | 7367 / 536 / 6832 | 5924 / 46 / 5878 | 22604 / 13694 / 8910 | 1043 / 452 / 590 |
+| 16 | 4,096 | 20237 / 226 / 20011 | 2724 / 930 / 1794 | 12311 / 2697 / 9615 | 6220 / 46 / 6174 | 22591 / 13601 / 8990 | 961 / 452 / 509 |
+| 16 | 32,768 | 20348 / 226 / 20122 | 2726 / 930 / 1796 | 24241 / 10037 / 14204 | 6912 / 46 / 6866 | 22604 / 13671 / 8933 | 931 / 452 / 478 |
+| 16 | 1,048,448 | 20188 / 226 / 19962 | 2726 / 930 / 1796 | 450821 / 270051 / 180770 | 31883 / 46 / 31837 | 22407 / 13624 / 8783 | 676 / 452 / 223 |
+
+At B1 with 32,768 cached tokens the message visits account for 9.75 ms in the two block mixes, versus 2.76 ms in plain visits. B16 routed a mean 36.48 distinct experts per visit. For B1, router collection and scheduling averaged 14.47 µs per visit. A wave of eight experts took 67.56 µs from latest gate/up reader start to latest completion, 1.14 µs for the writer barrier, 4.29 µs gathering activations. The down reader interval overlaps earlier reads on other cores, so its isolated 9.42 µs delta does not represent the 20.74 µs whole-chip down read. Combined reads and math are the meaningful comparison in the table. The pressure on attention increases at long context. At B1 and the target prefix, cutting only the mix phases to zero would still leave about 11.73 ms, above the 11.19 ms target.
+
+### Short adapter accuracy and divergence
+
+At 6d25cf86a51 on 553 scored positions, mean KL 0.01808, p95 0.04317 and top-1 96.02%. The first 128 positions had mean 0.05236, p95 0.21132, top-1 92.19%. Final cold and resumed chunk-prefill logits were bit identical. Final chunk vs single-step logits differed by up to 4.46588 on position 578. This is a defect. The initial short check took 0.0204 h on device. Budget 0.2 h to localize. Test adjacent shape transitions on a common prefix and report the first layer that diverges. The attention reduction splits each sequence among 32 cores in B1 and two in B16. Once the third page is present this can change BF16 rounding.
+
+Standalone B1 (790c6958674) and B1/B16 (bf42b9d305d) align all 18 branch cases across batch sizes with bit-exact first rows. Isolated controlled B1 takes 28.6–32.7 µs against the 30–60 µs target. Largest relative error 0.00301 on the single row at visit 41. Integrated speed and final logits remain separate checks.
