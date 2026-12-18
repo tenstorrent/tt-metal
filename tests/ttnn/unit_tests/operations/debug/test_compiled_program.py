@@ -189,7 +189,7 @@ def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
 
 
 @needs_kernel_config_buffer
-def test_shared_program_runs_from_each_kernel_config_buffer(device):
+def test_run_from_kernel_config_buffer_shared_program(device):
     """Compiled programs of one key share a program, but each runs from its own kernel config buffer."""
     compiled_programs = []
     for _ in range(2):
