@@ -18,7 +18,9 @@ from loguru import logger
 from scipy import stats
 
 
-def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, compute_kernel_options=None, p_value=0.5):
+def run_bernoulli(
+    shape, in_dtype, out_dtype, device, is_out_alloc=False, compute_kernel_options=None, p_value=0.5, seed=1408
+):
     """
     Runs the ttnn.bernoulli operation and performs a statistical hypothesis test
     to validate its fairness.
@@ -26,7 +28,6 @@ def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, comput
     # Bernoulli operation is a comparison operation between input and a random generated number.
     # RNG is expected to be from a uniform distribution.
     k = 20  # Number of bernoulli operations to run to gather sufficient data for the test.
-    seed = 0  # Randomize number generation sequence for every bernoulli operation.
     compute_kernel_config = get_compute_kernel_options(compute_kernel_options)
 
     # Set input to a fixed p_value to test the reliability of the bernoulli sampler.
@@ -39,6 +40,7 @@ def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, comput
     total_trials = 0
     total_successes = 0
 
+    # A fixed nonzero seed per call keeps a failure reproducible; seed + i keeps the k calls independent.
     for i in range(k):
         npu_output = None
         if is_out_alloc:
@@ -48,7 +50,7 @@ def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, comput
             )
             ttnn.bernoulli(
                 npu_input,
-                seed,
+                seed + i,
                 output=npu_output,
                 dtype=get_lib_dtype(ttnn, out_dtype),
                 compute_kernel_config=compute_kernel_config,
@@ -56,7 +58,7 @@ def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, comput
         else:
             npu_output = ttnn.bernoulli(
                 npu_input,
-                seed,
+                seed + i,
                 dtype=get_lib_dtype(ttnn, out_dtype),
                 compute_kernel_config=compute_kernel_config,
             )
@@ -81,8 +83,9 @@ def run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=False, comput
     # --- Statistical Hypothesis Test (Binomial Test) ---
     # H₀ (Null Hypothesis): The hardware sampler is fair and produces '1's with the expected probability (p_value).
     # H₁ (Alternative Hypothesis): The sampler is biased and produces '1's with a different probability.
-    # We use a significance level of 0.01, which corresponds to 99% confidence.
-    alpha = 0.01
+    # 0.01 split over the 28 cases in this file. Pinned seeds give the same result on every run, so a failure is
+    # not a flake. A change to the random stream (new seeds, a kernel change) fails a fair sampler at most ~1% of runs.
+    alpha = 0.01 / 28
 
     # The binomial test calculates the probability of observing a result this extreme
     # (or more extreme), assuming the null hypothesis is true.
@@ -124,4 +127,4 @@ def test_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc, p_value):
 @pytest.mark.parametrize("seed", [1408])
 @pytest.mark.parametrize("compute_kernel_options", compute_kernel_options, ids=compute_kernel_ids)
 def test_bernoulli_with_compute_kernel_options(shape, seed, in_dtype, out_dtype, device, compute_kernel_options):
-    run_bernoulli(shape, in_dtype, out_dtype, device, compute_kernel_options=compute_kernel_options)
+    run_bernoulli(shape, in_dtype, out_dtype, device, compute_kernel_options=compute_kernel_options, seed=seed)
