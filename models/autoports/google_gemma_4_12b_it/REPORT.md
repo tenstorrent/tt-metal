@@ -138,7 +138,12 @@ GPQA-198 detail: by level easy 43/52, hard undergraduate 42/62, hard graduate 57
 by domain physics 80/86 (93%), chemistry 54/93 (58%), biology 10/19 (53%). Finish: 197 stop, 1 length (capped at
 65,536). Scan: 10 replies flagged repetition_loop in the reasoning (7 of them wrong; unflagged accuracy 75.0%); 9 are
 re-checking loops (zlib ratio 0.18–0.26) that still end, 1 (rectXfsCM1dj4Kv2c) degenerates into "-re-re-re…" for
-~60K tokens until the cap. fp32 check of that loop's onset: running (reference/loop_check.py). The card's 78.8 lies
+~60K tokens until the cap. **fp32 check** (reference/loop_check.py: the request + the served reasoning teacher-forced
+through the fp32 CPU reference): at the long loop's onset (token 11530) fp32's own top-1 is "re" (p 0.50) and fp32
+then continues "-re" with p 0.98–0.999 at every step; the served tokens before the onset have ordinary fp32
+probabilities for a temperature-1 sample (0.12–0.99). An earlier, short stutter in the same reply (token 4475,
+fp32 p 0.08 for the served "re", then 0.68/0.74) resolved by itself. So the loop is the model's behaviour under the
+card's sampling settings, not a served-path defect. The card's 78.8 lies
 just above our 95% interval; the card's prompt, cap and sample count are unknown (CARD_SETUP.md).
 
 
