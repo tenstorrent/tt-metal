@@ -274,3 +274,7 @@ The split direct selector took 0.04 h. A four-thread C++ simulation of both work
 The two-processor list merge took 0.035 h. Moving list lengths into unused words in the per-worker metadata page makes the two final ID writes independent. The threaded simulation of both shards and local data movers passed 4018 cases, including 1M tokens, ties and both four- and six-shard profiles. The simulation checks ranking before refinement.
 
 47f1076eee. L1 input bypass passed the complete T2048 versus T128 exact windows at 2.603/5.015/9.447 µs/token for prefixes 0/2048/30720. Grouped QK and exponential operations passed every short standalone control but gave negligible change at prefixes 2048/3584. The attention medians were 557.7/558.5 µs per worker per query, versus 555.3/558.0 without grouping. Leave grouping off.
+
+06:17 UTC. Estimate 0.055 h for normalization to L1. With 32 matched helper and normalization workers, leave all 16 rows per worker in CB52 (96 BF16 tiles). Bypass one 6144-byte DRAM read, one write, and the six index-query projection rereads per row. Aggregate saving 25165824 bytes per T512, 0.096 µs/token at 512 GB/s. Pack the normalized values directly to L1 and reuse the current panel barriers.
+
+L1 normalization took 0.013 h. A host mapping check covered all 129312 rows across launch sizes 64 through 512, including partial panels, and matched the packed slot and boundary-reader addresses exactly. The bypass deliberately leaves the internal DRAM normalization scratch unused.

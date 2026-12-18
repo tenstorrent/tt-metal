@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 05:35:48 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 333 completed attempts, including 67 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 06:18:56 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 394 completed attempts, including 73 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$433.0030 API-equivalent · 790,843,053 tokens
+$504.1519 API-equivalent · 922,954,739 tokens
 
-4.4005 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.1192 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 786511187 | 779618866 | 0 | 1635527 | 788146714 | 432.4072 | 21.7653 |
+| gpt-6.3-astra | 918369511 | 910388890 | 0 | 1888889 | 920258400 | 503.5561 | 25.3947 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 789188746 | 782222598 | 0 | 1654307 | 790843053 | 433.0030 | 4.4005 |
+| Total (elapsed) | 921047070 | 912992622 | 0 | 1907669 | 922954739 | 504.1519 | 5.1192 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 260664207 | 258562924 | 0 | 416714 | 261080921 | 136.9040 | 4.4005 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 170698982 | 169195194 | 0 | 419247 | 171118229 | 96.4783 | 4.3572 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 182751512 | 180926507 | 0 | 420907 | 183172419 | 103.8069 | 4.3885 |
+| main | 301098732 | 298668804 | 0 | 480695 | 301579427 | 158.1347 | 5.1192 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 202179430 | 200408893 | 0 | 485023 | 202664453 | 113.7288 | 5.1064 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 214980471 | 212888139 | 0 | 486152 | 215466623 | 121.3400 | 5.1020 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 172396486 | 170934241 | 0 | 378659 | 172775145 | 95.2180 | 4.2500 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.3691 |
-| Total (elapsed) | 789188746 | 782222598 | 0 | 1654307 | 790843053 | 433.0030 | 4.4005 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 200110878 | 198423054 | 0 | 437019 | 200547897 | 110.3526 | 4.9689 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.0981 |
+| Total (elapsed) | 921047070 | 912992622 | 0 | 1907669 | 922954739 | 504.1519 | 5.1192 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -437,8 +437,22 @@ $433.0030 API-equivalent · 790,843,053 tokens
 | Isolate 2048-row replay mismatch at the 4096-token checkpoint | 6898578 | 6810763 | 0 | 12982 | 6911560 | 3.9461 | 0.0328 |
 | Protect all L1 projection panels through their last reader | 6405424 | 6366175 | 0 | 8567 | 6413991 | 3.2031 | 0.0310 |
 | Share gate and expert weight space for B16 | 9903158 | 9842495 | 0 | 21570 | 9924728 | 5.2851 | 0.0562 |
-| Check device penalty sampling and time suffix prefill | 8717246 | 8680468 | 0 | 11414 | 8728660 | 4.2230 | 0.0436 |
-| Total (elapsed) | 789188746 | 782222598 | 0 | 1654307 | 790843053 | 433.0030 | 4.4005 |
+| Check device penalty sampling and time suffix prefill | 8717246 | 8680468 | 0 | 11414 | 8728660 | 4.2230 | 0.0437 |
+| Compare GDP modes and cross-check real suffixes after four thousand tokens | 9771087 | 9732256 | 0 | 11302 | 9782389 | 4.6556 | 0.0568 |
+| Integrate three-way partitioning in the fused prompt expert layer | 8885430 | 8800242 | 0 | 14323 | 8899753 | 4.7745 | 0.0789 |
+| Isolate the GDP precision change and measure full-stack prefill with 2048 physical rows | 7846493 | 7780799 | 0 | 15070 | 7861563 | 4.2407 | 0.0403 |
+| Profile three-way prefill stages and price same-expert weight reuse | 8325465 | 8265177 | 0 | 17555 | 8343020 | 4.4906 | 0.0426 |
+| Check generated versus prompt cache arithmetic, qualify agent accuracy and bound TTFT tail overlap | 2424001 | 2373761 | 0 | 5918 | 2429919 | 1.5881 | 0.0163 |
+| Overlap expert sums and TP4 transfers with residual work on the eight prompt tilers | 7806663 | 7747124 | 0 | 15409 | 7822072 | 4.1915 | 0.0378 |
+| Validate split prompt tails, ordered projection and partition timing | 9172259 | 9113753 | 0 | 19312 | 9191571 | 4.8860 | 0.0487 |
+| Remove L1 overlap with all FP32 decode buckets live in prefill capture | 11910166 | 11776709 | 0 | 23389 | 11933555 | 6.7139 | 0.0679 |
+| Measure full 32K prefill and reduce shared projection traffic | 9834670 | 9746606 | 0 | 21705 | 9856375 | 5.4714 | 0.0583 |
+| Measure the B16 decode bottleneck by suppressing W1 and W2 work independently | 6644948 | 6596602 | 0 | 18408 | 6663356 | 3.7617 | 0.0353 |
+| Qualify high precision defaults and test a second wave of B16 recurrent heads | 17234707 | 17084736 | 0 | 33052 | 17267759 | 9.3557 | 0.0863 |
+| Tile the batched decoder’s post-reduction expert expansion and prefetch all three columns | 9863341 | 9789586 | 0 | 21547 | 9884888 | 5.3678 | 0.0518 |
+| Fuse the exact activation and routing multiplier for a single live decode row | 19878804 | 19728073 | 0 | 31104 | 19909908 | 10.3412 | 0.0852 |
+| Match prompt and decode residual precision across chunk boundaries | 2260290 | 2234600 | 0 | 5268 | 2265558 | 1.3101 | 0.0126 |
+| Total (elapsed) | 921047070 | 912992622 | 0 | 1907669 | 922954739 | 504.1519 | 5.1192 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -585,3 +599,5 @@ Bound the shared projection. Its 32 workers each read 2048 × 6144, 2048 × 2048
 06:15 UTC. Job 1797574407 47f1076eee high-precision B16, 5 × 8 steps at each context on seeded KV. C4096 33.667 ms forward and 37.313 ms sampled (floor 16.263, 43.59%). C32768 34.658 and 38.636 sampled (floor 16.659, 43.12%). Profiled sampled mean layer totals at C32768 GDP 5.659, DSA 6.694, E 22.845, dense 0.477, readout independently 1.114, embedding 0.015 ms. E per layer 815.88 µs incl 62.5 µs between TP4 receipt and final expansion. Expect 30–50 µs savings. DSA proposal 0.12 h. At 1M the measured Q8/S6 selection and refinement ~9.2 µs per token, parallel final selection using both data movers might save ~4 µs per query, under 34 s in an entire 1M prompt. Check against the existing selected IDs and per-query heads.
 
 06:18 UTC. 1797574507 71a34241ab B16 eight-row final projection 777→749, 793→761, 806→770 µs at layers 27, 5 and 14 respectively. All outputs exact across all ranks and passed FP32 checks. ~15 µs gain at B8. 0.12 h through first measurement. 1797574553 ordered-layers pilot stopped in JIT on an unused typedef from the selection change. 858f394eeb guarded the declaration. Estimate 0.18 h to test precision parity before and after prompt layers. The BF16 prompt input diverges from precise decode at normalization, risking first-layer amplified drift. Reuse the exact FP32 path with +6 KiB per helper and estimated 1–4 µs/row per normalization before overlap. Compare windows and cumulative drift to decide.
+
+06:19 UTC. CPU fp32 long_trace at 32K correct down to the last logit vs independent CPU run. Older 1797571979 T2048 trace at suffix offset 31, vs this fp32 reference, relative residual error 0.00394 after layer 0, 0.00799 by 20, 0.0128 at 23. First missing expert at 24, 0.0257. By layer 55 missing 4 and output rel 0.245, final 0.374. Trace current preset on same inputs. DSA 1797574709 splitting KV data mover work at 2048/3584 lowered sparse attention time 555/558 to 426/425 µs per 256 rows with reference checks. 1797574531 split-direct exact, index score + native selection 352+173 and 676+261 µs at 16K and 32K versus score alone 423/814. Estimate 0.12 h to combine with direct L1 qnorm handoff and verify across windows. At 2048 the latter eliminates ~100 MB of projection DRAM reads, bounded by ~200 µs on the critical path.

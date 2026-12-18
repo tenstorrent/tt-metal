@@ -12,11 +12,11 @@
 #include "api/compute/tile_move_copy.h"
 
 namespace index_norm {
-template <uint32_t Base, uint32_t Tiles>
+template <uint32_t Base, uint32_t Tiles, uint32_t Output = Base + 8>
 struct LayerNorm {
     static_assert(Tiles == 1 || Tiles == 3);
     static constexpr uint32_t one = Base, gamma = Base + 1, beta = Base + 2, x = Base + 3;
-    static constexpr uint32_t mean = Base + 4, centered = Base + 5, sq = Base + 6, inv = Base + 7, y = Base + 8;
+    static constexpr uint32_t mean = Base + 4, centered = Base + 5, sq = Base + 6, inv = Base + 7, y = Output;
 
     template <uint32_t A, uint32_t B, uint32_t Out>
     static inline void configure() {

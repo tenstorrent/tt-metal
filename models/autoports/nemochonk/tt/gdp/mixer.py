@@ -144,6 +144,7 @@ class ProjectionPair:
         local_gate=None,
         row_offset=0,
         helper_outputs=None,
+        norm_helpers=None,
     ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
@@ -224,6 +225,7 @@ class ProjectionPair:
             cbs.append(cb(grid, [55 if helper_outputs else 51], 1, BF16))
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         helper_xy = coords(self.mesh, helpers) if helpers else []
+        norm_xy = coords(self.mesh, norm_helpers) if norm_helpers else []
         gate_xy = coords(self.mesh, local_gate) if local_gate else []
         for c, b, r, vc in self.layout.assignments:
             index = pair.logical_stripe(b * pair.readers + r)
@@ -253,8 +255,10 @@ class ProjectionPair:
                 rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
             deps = [len(helper_xy), *helper_xy] if helpers else []
             if fast_dsa and helpers:
-                # Indexer columns still read qnorm's output in DRAM.
+                # LayerNorm has its own row-local ring with 32 workers.
                 deps[0] = int(src is x)
+                if src is not x and norm_xy:
+                    deps = [1, *norm_xy]
             deps.extend(gate_xy)
             for i in range(first, stop):
                 deps.extend(sync(c, ("up", "down")[i]))
@@ -431,7 +435,13 @@ class ProjectionPair:
                 # The same CB52 address on the projection workers holds
                 # one full 32-row tilize input (32 pages of 6144 bytes).
                 entry.depth = 32
-            parts = [stage.qnorm(x, rows, sync, **extra), self.fragment(*args, 0, 1, sync, helpers=helpers, **extra)]
+            local_norm = helpers and self.dsa_mode >= 3 and len(norm) == 32
+            if local_norm:
+                entry.local_x = grid.merge(core_set(norm))
+            parts = [
+                stage.qnorm(x, rows, sync, **extra, **({"helpers": helpers} if local_norm else {})),
+                self.fragment(*args, 0, 1, sync, helpers=helpers, norm_helpers=norm if local_norm else None, **extra),
+            ]
             up = entry.bind(parts, [projected]) if wide is not None else assembled(parts, sync, [x, projected])
             body = stage.bind(projected, mixed, rows, metadata=metadata, **extra)
             parts = [self.fragment(*args, 1, 2, blank)]

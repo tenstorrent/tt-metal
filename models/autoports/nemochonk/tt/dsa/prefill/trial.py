@@ -15,6 +15,7 @@ def main():
     projections = p.add_mutually_exclusive_group()
     projections.add_argument("--fast-projections", action="store_true")
     projections.add_argument("--l1-projections", action="store_true")
+    projections.add_argument("--l1-qnorm", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
     options = (
         "hybrid",
@@ -58,6 +59,8 @@ def main():
         if not a.hybrid or a.paired:
             p.error("--long-shards requires --hybrid and excludes --paired")
         DSA.long_shards = a.long_shards
+    if a.l1_qnorm:
+        ProjectionPair.dsa_mode = 3
     if a.l1_projections:
         ProjectionPair.dsa_mode = 2
     if a.fast_projections:

@@ -6,6 +6,7 @@ import torch
 import ttnn
 
 from ...attention import Attention, upload
+from ...dense import coords
 from . import KERNELS, bind
 
 
@@ -138,24 +139,31 @@ class DSA:
             **options,
         )
 
-    def qnorm(self, x, rows, sync, row_offset=0):
+    def qnorm(self, x, rows, sync, row_offset=0, helpers=None):
         assert row_offset >= 0 and row_offset % 8 == 0 and rows + row_offset <= x.shape[-2]
         cores = [ttnn.CoreCoord(*xy) for xy in self.norm_cores]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         n = len(cores)
+        if helpers is not None:
+            assert len(helpers) == n == 32 and rows <= 512 and "qnorm" in sync.peers
+            sources = coords(self.mesh, helpers)
+        else:
+            sources = [x.buffer_address() + row_offset // 8 * 6144] * n
         rt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for i, c in enumerate(cores):
             extra = sync(c, "qnorm") if sync is not None else []
             rt[c.x][c.y] = [
                 i,
                 self.params.buffer_address(),
-                x.buffer_address() + row_offset // 8 * 6144,
+                sources[i],
                 self.normalized_x.buffer_address(),
                 *extra,
             ]
             ct[c.x][c.y] = [(rows + n - 1 - i) // n]
         cbs = []
         for i, count in enumerate((1, 3, 3, 3, 1, 3, 3, 1, 3), 24):
+            if i == 32 and helpers is not None:
+                continue  # The shared boundary already allocated CB52.
             fp = 28 <= i <= 31
             page = 4096 if fp else 2048
             fmt = ttnn.CBFormatDescriptor(
@@ -166,12 +174,13 @@ class DSA:
         if sync is not None and "qnorm" in sync.peers:
             assert "entry" in sync.peers
             flags.append(("NEMO_GDP_PANELS", "1"))
+        shared = [("NEMO_LOCAL_QNORM", "1")] if helpers is not None else []
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "qnorm_read.cpp"),
             core_ranges=grid,
             compile_time_args=[rows, n] + ttnn.TensorAccessorArgs(x).get_compile_time_args(),
             runtime_args=rt,
-            defines=flags,
+            defines=flags + shared,
             config=ttnn.ReaderConfigDescriptor(),
         )
         compute = ttnn.KernelDescriptor(
@@ -179,6 +188,7 @@ class DSA:
             core_ranges=grid,
             compile_time_args=[],
             runtime_args=ct,
+            defines=shared,
             config=ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
             ),

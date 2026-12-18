@@ -10,8 +10,18 @@ void kernel_main() {
     constexpr auto args = TensorAccessorArgs<2>();
     const auto id = get_arg_val<uint32_t>(0);
     const auto params = TensorAccessor(args, get_arg_val<uint32_t>(1), 6144);
+#ifdef NEMO_LOCAL_QNORM
+    static_assert(workers == 32 && tokens <= 512);
+    // The helper owns raw X and this worker owns the matching normalized
+    // rows. Keep the common base before the first output advances CB52.
+    constexpr uint32_t output = 52;
+    const auto source = get_arg_val<uint32_t>(2);
+    const auto x = get_write_ptr(output);
+#else
+    constexpr uint32_t output = 32;
     const auto x = TensorAccessor(args, get_arg_val<uint32_t>(2), 6144);
     const auto y = TensorAccessor(args, get_arg_val<uint32_t>(3), 6144);
+#endif
     index_norm::load<24, 3>(params, 0);
 #if defined(FUSED_SYNC) && !defined(NEMO_GDP_PANELS)
     await_input(4);
@@ -26,13 +36,20 @@ void kernel_main() {
         const auto end = base + 64 > tokens ? tokens : base + 64;
         for (; i < end; i += workers) {
             cb_reserve_back(27, 3);
-            noc_async_read(x.get_noc_addr(i), get_write_ptr(27), 6144);
+#ifdef NEMO_LOCAL_QNORM
+            const auto addr = get_noc_addr(source >> 16, source & 65535, x + (i / workers) * 6144);
+#else
+            const auto addr = x.get_noc_addr(i);
+#endif
+            noc_async_read(addr, get_write_ptr(27), 6144);
             noc_async_read_barrier();
             cb_push_back(27, 3);
-            cb_wait_front(32, 3);
+            cb_wait_front(output, 3);
+#ifndef NEMO_LOCAL_QNORM
             noc_async_write(get_read_ptr(32), y.get_noc_addr(i), 6144);
             noc_async_write_barrier();
-            cb_pop_front(32, 3);
+#endif
+            cb_pop_front(output, 3);
         }
 #ifdef NEMO_GDP_PANELS
         publish_panel(4, 1 + base / 64);
