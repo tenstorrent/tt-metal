@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Teardown sanity, the launcher: does tt-run address the MPI failure modes?
 
@@ -15,6 +15,7 @@ it, so it turns red (XPASS) when that fix lands.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -36,7 +37,7 @@ from sanity_common import (
     MGD,
     ROOT,
     TTRUN,
-    ULFM_DETECTOR,
+    TT_RUN_RANK,
     clean,
     ended,
     fault_delivered,
@@ -201,7 +202,11 @@ def _ttrun_stop(sig, case, mpi_prefix=None):
             (cwd / d).symlink_to(ROOT / d)
         env["TT_METAL_HOME"] = str(cwd)
         path = os.environ.get("PATH", "").split(os.pathsep)
-        env["PATH"] = os.pathsep.join(d for d in path if not os.access(os.path.join(d, "tt-run-rank"), os.X_OK))
+        env["PATH"] = os.pathsep.join(
+            d
+            for d in path
+            if not any(os.access(os.path.join(d, name), os.X_OK) for name in ("tt-run-rank", "tt-run-guard"))
+        )
     r = run_case(
         f"ttrun_stop_{signal.Signals(sig).name}_{case}",
         env,
@@ -333,7 +338,7 @@ def test_ttrun_hangup_keeps_the_job():
 
 def test_ttrun_killed_stops_the_ranks():
     """tt-run itself is SIGKILLed (or aborts, or crashes) while the job runs: it can do nothing, but its guard
-    (tt-run-rank --guard) sees it gone and stops the job as tt-run would, SIGTERM to every rank through job control.
+    (tt-run-guard) sees it gone and stops the job as tt-run would, SIGTERM to every rank through job control.
     Every rank receives it and the job ends; nothing is left, the guard included. The ranks write to stderr while they
     stop (30 lines over 3 s): with tt-run gone the guard drains the launcher's stderr, or prterun would abort the job
     on SIGPIPE (SIGKILL to every rank) and the stop would not finish."""
@@ -388,10 +393,11 @@ def phase1_tree() -> Path:
         (tree / d).symlink_to(ROOT / d)
     tools = tree / "build" / "tools" / "scaleout"
     tools.mkdir(parents=True)
-    real = ROOT / "build" / "tools" / "scaleout" / "tt-run-rank"
-    if not os.access(real, os.X_OK):
-        pytest.skip("tt-run-rank is not built")
-    (tools / "tt-run-rank").symlink_to(real)
+    for name in ("tt-run-rank", "tt-run-guard"):
+        real = ROOT / "build" / "tools" / "scaleout" / name
+        if not os.access(real, os.X_OK):
+            pytest.skip(f"{name} is not built")
+        (tools / name).symlink_to(real)
     grb = tools / "generate_rank_bindings"
     grb.write_text(f"#!/bin/sh\nexec '{mpi_probe_path()}'\n")
     grb.chmod(0o755)
@@ -597,7 +603,7 @@ def job(name, launcher, env, deadline=DEADLINE_END, wrapper_args=(), ttrun_extra
     return run_case(f"{name}[{launcher}]", env, deadline, cmd=cmd, **kw)
 
 
-def assert_job(r, origin, code, live, follows="stopping the job", reason=""):
+def assert_job(r, origin, code, live, reason=""):
     ended(r)
     clean(r)
     assert live <= marked(r, "close_done"), r.log[-3000:]
@@ -607,7 +613,7 @@ def assert_job(r, origin, code, live, follows="stopping the job", reason=""):
         assert not lines, lines
     else:
         assert lines and {rank for rank, *_ in lines} == {origin}, lines
-        assert lines[0][2:] == (follows, code) and reason in lines[0][1], lines
+        assert lines[0][3] == code and reason in lines[0][1], lines
     assert r.exit == code, f"{r}\n{r.log[-3000:]}"
 
 
@@ -663,7 +669,7 @@ def test_stop_grace(launcher, rank2, grace):
     }
     kw = {}
     if grace and launcher == "tt-run":
-        env["TT_RUN_STOP_GRACE_S"] = grace
+        kw["ttrun_extra"] = ("--stop-grace", grace)
     elif grace:
         kw["wrapper_args"] = ("--stop-grace", grace)
     r = job(f"C_{rank2}_{grace}", launcher, env, DEADLINE_HANG, **kw)
@@ -688,24 +694,91 @@ def test_reason_is_sent_before_the_rank_closes():
 
 
 @pytest.mark.parametrize("exit_kind", ["exit3", "sigkill"])
-@pytest.mark.parametrize("mode", ["stop", "notify"])
+@pytest.mark.parametrize("has_handler", [False, True], ids=["no_handler", "handles_peer_exit"])
 @pytest.mark.parametrize("launcher", LAUNCHERS)
-def test_peer_exit(launcher, mode, exit_kind):
-    """E: the others read "exit 1 <code> <signal> <reason>". stop: then SIGTERM. notify: SIGUSR1, no stop, they finish
-    their work and the job ends with rank 1's code."""
+def test_peer_exit(launcher, has_handler, exit_kind):
+    """A workload that handles peer notification continues. Without a handler the wrappers stop the job."""
     code, sig = {"exit3": (3, 0), "sigkill": (137, 9)}[exit_kind]
-    if launcher == "tt-run":
-        kw = {"ttrun_extra": ("--on-peer-exit", mode)}
-    else:
-        kw = {"wrapper_args": ("--on-peer-exit", mode), "mpi_extra": ULFM_DETECTOR if mode == "notify" else ""}
-    r = job(f"E_{mode}_{exit_kind}", launcher, {"PROBE_ENDING": exit_kind}, **kw)
-    assert marked(r, f"event: exit 1 {code} {sig} ") == {0, 2}, r.log[-3000:]
-    if mode == "stop":
-        assert marked(r, "caught signal 15") == {0, 2}, r.log[-3000:]
-        assert_job(r, 1, code, {0, 2})
-    else:
+    env = {"PROBE_ENDING": exit_kind}
+    if has_handler:
+        env["PROBE_SURVIVOR_ACTION"] = "handle_peer_exit"
+    r = job(f"E_peer_exit_{has_handler}_{exit_kind}", launcher, env)
+    assert_job(r, 1, code, {0, 2})
+    reports = [json.loads(frame) for frame in re.findall(r"\[tt-run-rank\] report (\{[^\n]+\})", r.log)]
+    stop_requests = {report["rank"] for report in reports if report["code"] == 503}
+    if has_handler:
+        assert not stop_requests, stop_requests
+        assert marked(r, f"event: exit 1 {code} {sig} ") == {0, 2}, r.log[-3000:]
         assert not marked(r, "caught signal 15") and marked(r, "work_done") == {0, 2}, r.log[-3000:]
-        assert_job(r, 1, code, {0, 2}, follows="the job goes on")
+    else:
+        assert stop_requests and stop_requests <= {0, 2}, r.log[-3000:]
+        assert marked(r, "caught signal 15") == {0, 2} and not marked(r, "work_done"), r.log[-3000:]
+
+
+def test_program_missing_on_a_host_stops_the_job():
+    """A failed exec on rank 1 stops a live workload on rank 0 and returns the startup error."""
+    if not os.access(TT_RUN_RANK, os.X_OK):
+        pytest.skip("tt-run-rank is not built")
+    cmd = [mpirun_path(), "--allow-run-as-root", "--oversubscribe", "--mca", "mpi_ft_enable", "1"]
+    cmd += ["-np", "1", str(TT_RUN_RANK), "--", "/bin/sleep", "300"]
+    cmd += [":", "-np", "1", str(TT_RUN_RANK), "--", "/no/such/program"]
+    r = run_case("program_missing", {}, DEADLINE_END, cmd=cmd)
+    ended(r)
+    assert r.exit == 127, str(r)
+    assert stop_lines(r) == [
+        (1, "cannot run /no/such/program: No such file or directory", "stopping the job", 127)
+    ], r.log
+    clean(r)
+
+
+def test_notify_preserves_surviving_ranks_worker(tmp_path):
+    """Rank 0 can use its worker after rank 1 fails and the wrapper reaps rank 1's worker."""
+    ready = tmp_path / "ready"
+    worker_pid = tmp_path / "failed-rank-worker.pid"
+    program = """
+import os, signal, subprocess, sys, threading, time
+from pathlib import Path
+
+ready, worker_pid = map(Path, sys.argv[1:])
+if os.environ["OMPI_COMM_WORLD_RANK"] == "1":
+    while not ready.exists():
+        time.sleep(0.02)
+    worker = subprocess.Popen(["sleep", "30"])
+    worker_pid.write_text(str(worker.pid))
+    sys.exit(3)
+
+notified = threading.Event()
+signal.signal(signal.SIGUSR1, lambda *_: notified.set())
+with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+    ready.touch()
+    assert notified.wait(10)
+    orphan = Path("/proc") / worker_pid.read_text()
+    deadline = time.monotonic() + 10
+    while orphan.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not orphan.exists()
+    assert worker.communicate(b"alive", timeout=2)[0] == b"alive"
+    print("surviving worker responded", flush=True)
+"""
+    wrapper = ROOT / "build/tools/scaleout/tt-run-rank"
+    cmd = [
+        mpirun_path(),
+        "--allow-run-as-root",
+        "--oversubscribe",
+        "-np",
+        "2",
+        str(wrapper),
+        "--",
+        sys.executable,
+        "-c",
+        program,
+        str(ready),
+        str(worker_pid),
+    ]
+    r = run_case("notify_preserves_worker", {}, DEADLINE_END, cmd=cmd)
+    ended(r)
+    assert r.exit == 3 and "surviving worker responded" in r.log, str(r)
+    clean(r)
 
 
 def test_32_wrappers_hold_a_tool_connection_each():
