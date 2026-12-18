@@ -43,7 +43,7 @@ class _Readout:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, res, x, peers, batch, rows, offset, metadata, boundary, helpers, stripes):
+    def program(self, res, x, peers, batch, rows, offset, metadata, boundary, helpers, stripes, segments=()):
         cb = self._cb
         mode = 2 if metadata is not None else int(offset is not None)
         source = metadata.buffer_address() if metadata is not None else offset or 0
@@ -51,6 +51,10 @@ class _Readout:
         if boundary is not None:
             mode = 3
             workers = boundary.rows[:batch]
+        if segments:
+            assert helpers and boundary is None and len(segments) == batch
+            mode = 4
+            workers = [page.buffer_address() for page in segments]
         local_batch = 1 if helpers else batch
         cbs = [
             cb(3, local_batch * 9 * 2048, tensor=None if mode else res),
@@ -187,6 +191,28 @@ class Head(stream._BankStreamOp):
             or res.dtype != BF16
         ):
             raise ValueError("Use a contiguous flat residual with 9 pages per row and a power-of-two batch <= 16")
+        return self._batch(res, batch, scratch, offset, metadata, boundary)
+
+    def bind_segments(self, res, segments, scratch):
+        """Select independent final rows and scatter to one logit tensor per sampler."""
+        batch = len(segments)
+        if not self.parallel_readout or batch not in (4, 8, 16):
+            raise ValueError("Segmented readout needs 4, 8 or 16 readout helpers")
+        if (
+            len(res.shape) != 2
+            or res.shape[-1] != HIDDEN
+            or res.shape[0] < 3 * 128 * batch
+            or res.dtype != BF16
+            or res.layout != ttnn.ROW_MAJOR_LAYOUT
+        ):
+            raise ValueError("Expected three interleaved BF16 residuals per physical prompt row")
+        for page in segments:
+            if page.dtype != ttnn.int32 or page.layout != ttnn.ROW_MAJOR_LAYOUT or tuple(page.shape) != (1, 32):
+                raise ValueError("Use one INT32 [1,32] metadata page per prompt")
+        run, logits, _ = self._batch(res, batch, scratch, None, None, None, segments)
+        return run, logits
+
+    def _batch(self, res, batch, scratch, offset, metadata, boundary, segments=()):
         # A 16-row native tile and two 8-row tiles need identical CB
         # bytes. Keep the alternate layout local to sharded readout.
         native = batch == 16 and self.native_16 and self.parallel_readout and boundary is not None
@@ -197,19 +223,26 @@ class Head(stream._BankStreamOp):
         x = flat(self.mesh_device, 3 * batch) if scratch is None else scratch
         if list(x.shape)[:3] != [1, 1, 32] or x.shape[-1] < 96 * batch or x.dtype != BF16:
             raise ValueError("Readout scratch must hold at least 3 flat BF16 pages per row")
-        logits = ttnn.empty(
-            [batch, 64, 1024],
-            dtype=ttnn.float32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh_device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        outputs = [
+            ttnn.empty(
+                [1 if segments else batch, 64, 1024],
+                dtype=ttnn.float32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            for _ in range(batch if segments else 1)
+        ]
+        helpers = (
+            self._helpers(batch) if self.parallel_readout and (boundary is not None or segments) and batch > 1 else []
         )
-        helpers = self._helpers(batch) if self.parallel_readout and boundary is not None and batch > 1 else []
         stripes = coords(self.mesh_device, helpers)
         reader = copy(self.readout)
         if helpers:
             reader.cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in helpers])
-        cbs, readout = reader.program(res, x, self.peers, batch, rows, offset, metadata, boundary, helpers, stripes)
+        cbs, readout = reader.program(
+            res, x, self.peers, batch, rows, offset, metadata, boundary, helpers, stripes, segments
+        )
         participants = self.cores.merge(reader.cores)
         if helpers:
             # One descriptor over the entire program places the stripe at
@@ -224,15 +257,26 @@ class Head(stream._BankStreamOp):
         for cols, bfp8 in groups_by_format:
             group = copy(self)
             group._keep(lambda _, r: (self.stripes[r].columns, self.stripes[r].bfp8) == (cols, bfp8))
-            buffers, workers = group._projection(x, logits, rows, groups, cols, bfp8, stripes)
+            buffers, workers = group._projection(
+                x, outputs[0], rows, groups, cols, bfp8, stripes, outputs if segments else ()
+            )
             cbs.extend(buffers)
             kernels.extend(workers)
         sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, participants, 0)
         program = ttnn.ProgramDescriptor(kernels=[*kernels, *readout], semaphores=[sem], cbs=cbs)
-        tensors = [res, *self.weights, self.readout.gamma, x, *([] if metadata is None else [metadata]), logits]
+        tensors = [
+            res,
+            *self.weights,
+            self.readout.gamma,
+            x,
+            *([] if metadata is None else [metadata]),
+            *segments,
+            *outputs,
+        ]
+        logits = outputs if segments else outputs[0]
         return lambda: ttnn.generic_op(tensors, program), logits, x
 
-    def _projection(self, x, logits, rows, groups, cols, bfp8, stripes):
+    def _projection(self, x, logits, rows, groups, cols, bfp8, stripes, targets=()):
         read_rt = ttnn.RuntimeArgs()
         write_rt = ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
@@ -243,6 +287,7 @@ class Head(stream._BankStreamOp):
                 *self.readout.xy,
                 bank * 256 + self.stripes[r].start,
                 *stripes,
+                *(t.buffer_address() for t in targets),
             ]
 
         # Four 32-tile windows leave room for the persistent batched residuals.
@@ -273,7 +318,8 @@ class Head(stream._BankStreamOp):
             core_ranges=self.cores,
             compile_time_args=[cols, groups, rows, *ttnn.TensorAccessorArgs(logits).get_compile_time_args()],
             runtime_args=write_rt,
-            defines=[("STRIPED_READOUT", "1")] if stripes else [],
+            defines=([("STRIPED_READOUT", "1")] if stripes else [])
+            + ([("NEMO_SEGMENT_LOGITS", "1")] if targets else []),
             config=ttnn.WriterConfigDescriptor(),
         )
         project = ttnn.KernelDescriptor(

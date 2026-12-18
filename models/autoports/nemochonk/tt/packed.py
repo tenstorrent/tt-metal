@@ -9,6 +9,7 @@ import torch
 class Packed:
     segment = 128
     pack_gdp = os.getenv("NEMO_PACK_GDP") == "1"
+    pack_head = False
     pack_dsa = False
     cold = ()
     pack_mixed = os.getenv("NEMO_PACK_MIXED") == "1"
@@ -92,10 +93,14 @@ class Packed:
                     )
                     ops.append(op)
             self.boundaries.append(len(ops))
-        for metadata in self.final:
-            head, logits = model.head.bind(prompt.last, scratch=model.head_scratch, metadata=metadata)
+        if self.pack_head:
+            head, self.outputs = model.head.bind_segments(prompt.last, self.final, model.head_scratch)
             ops.append(head)
-            self.outputs.append(logits)
+        else:
+            for metadata in self.final:
+                head, logits = model.head.bind(prompt.last, scratch=model.head_scratch, metadata=metadata)
+                ops.append(head)
+                self.outputs.append(logits)
         self.ops = tuple(ops)
         warm = torch.zeros(width, prompt.table.shape[-1], dtype=torch.int32)
         warm[:, 0] = torch.arange(1, width + 1)

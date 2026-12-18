@@ -6,7 +6,9 @@ void kernel_main() {
     constexpr uint32_t groups = get_compile_time_arg_val(1);
     constexpr uint32_t rows = get_compile_time_arg_val(2);
     constexpr auto args = TensorAccessorArgs<3>();
+#ifndef NEMO_SEGMENT_LOGITS
     const auto dst = TensorAccessor(args, get_arg_val<uint32_t>(0), 4096);
+#endif
 #ifndef STRIPED_READOUT
     const auto x = get_arg_val<uint32_t>(1);
     const auto bx = get_arg_val<uint32_t>(2);
@@ -31,7 +33,12 @@ void kernel_main() {
         cb_wait_front(16, groups);
         const auto src = get_read_ptr(16);
         for (uint32_t r = 0; r < groups * rows; ++r) {
+#ifdef NEMO_SEGMENT_LOGITS
+            const auto dst = TensorAccessor(args, get_arg_val<uint32_t>(5 + groups * rows + r), 4096);
+            const auto page = dst.get_noc_addr(tile / 32) + (tile % 32) * 128;
+#else
             const auto page = dst.get_noc_addr(r * 64 + tile / 32) + (tile % 32) * 128;
+#endif
             if constexpr (rows == 1) {
                 noc_async_write(src, page, 128);
             } else {

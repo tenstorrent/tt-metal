@@ -85,6 +85,8 @@ def trial(model, data, trials):
     width = group.width
     assert width in (4, 8, 16) and group.segment == 128
     assert group.pack_gdp == (group.gdp is not None)
+    assert len(group.ops) - group.boundaries[-1] == (1 if group.pack_head else width)
+    assert len(group.outputs) == width and len({v.buffer_address() for v in group.outputs}) == width
     if group.pack_gdp:
         assert tuple(group.gdp.shape) == (1, 32) and group.gdp.dtype == ttnn.int32
         # One call per GDP layer spans the complete physical bucket.
@@ -203,6 +205,7 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
     p.add_argument("--pack-prefill", type=int, choices=(4, 8, 16), default=4)
+    p.add_argument("--pack-head", action="store_true", help="Project every final prompt row in one program")
     p.add_argument("--pack-dsa", action="store_true", help="Use groups of four independent cold segments")
     p.add_argument("--pack-gdp", action="store_true", help="Run a segmented GDP program at the selected width")
     p.add_argument("--pack-mixed", action="store_true", help="Test padded groups and mixed long/short requests")
@@ -217,6 +220,7 @@ def main():
     width = args.pack_prefill
     if args.pack_mixed and (not args.pack_gdp or width != 16):
         p.error("The mixed direct probe requires --pack-gdp --pack-prefill 16")
+    Packed.pack_head = args.pack_head
     Packed.pack_dsa = args.pack_dsa
     Packed.pack_gdp = args.pack_gdp
     Packed.pack_mixed = args.pack_mixed
