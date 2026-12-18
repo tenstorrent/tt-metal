@@ -2,6 +2,7 @@
 
 sfpi_repo='https://github.com/tenstorrent/sfpi'
 sfpi_version='8.7.0'
+
 sfpi_base=''
 sfpi_build='1171'
 sfpi_hashtype='sha256'
