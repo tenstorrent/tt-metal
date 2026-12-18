@@ -10,6 +10,7 @@ import torch
 import ttnn
 
 from ..reference.fp32 import Checkpoint, snapshot_path
+from .dispatch import ring_option, worker_l1_size
 from .model import Model
 from .prefill import Prefill
 from .runtime import Runtime
@@ -138,12 +139,18 @@ def main():
     p.add_argument("--sizes", type=int, nargs="+", default=Prefill.buckets)
     p.add_argument("--mode", type=int, default=Prefill.gdp_mode)
     p.add_argument("--profile", type=int, default=0)
+    ring_option(p)
     args = p.parse_args()
     Prefill.buckets = tuple(args.sizes)
     Prefill.gdp_mode = args.mode
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=256000000, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=256000000,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(args.ring_kib),
+    )
     try:
         test(mesh, args)
     finally:

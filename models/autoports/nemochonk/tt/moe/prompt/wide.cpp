@@ -97,17 +97,20 @@ void kernel_main() {
     for (uint32_t i = 0; i < count; ++i) {
         sum_projections();
     }
-    cb_wait_front(received, 16 * count);
     cb_wait_front(gamma_latent, 1);
-    for (uint32_t i = 0; i < count; ++i) {
-        normalize_latent(i);
+    for (uint32_t base = 0; base < count; base += 16) {
+        const uint32_t window = count - base < 16 ? count - base : 16;
+        cb_wait_front(received, 16 * window);
+        for (uint32_t i = 0; i < window; ++i) {
+            normalize_latent(i);
+        }
+        compute_kernel_hw_startup(received, res, out);
+        for (uint32_t i = 0; i < window; ++i) {
+            cb_wait_front(expanded, 3);
+            combine<true>();
+            cb_pop_front(expanded, 3);
+        }
     }
     cb_pop_front(gamma_latent, 1);
     cb_pop_front(scaler, 1);
-    compute_kernel_hw_startup(received, res, out);
-    for (uint32_t i = 0; i < count; ++i) {
-        cb_wait_front(expanded, 3);
-        combine<true>();
-        cb_pop_front(expanded, 3);
-    }
 }

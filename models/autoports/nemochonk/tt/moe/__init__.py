@@ -206,7 +206,7 @@ class MoE:
         ]
         self.up, self.down = layout.experts(mesh, index, raw, cache)
 
-    schedule = 0
+    schedule = 7
     precise = False
 
     def bind(self, b, site, old, res, out, profile=False):

@@ -29,6 +29,13 @@ def host(t):
 
 
 def run(mesh, layer, b, gold, bias, n, w):
+    if n > len(gold["input"]):
+        # Replay real rows to exercise rolling windows beyond the short teacher.
+        take = torch.arange(n) % len(gold["input"])
+        gold = {
+            k: t[take] if isinstance(t, torch.Tensor) and t.ndim and len(t) == len(gold["input"]) else t
+            for k, t in gold.items()
+        }
     old = upload(mesh, gold["input"][:n].reshape(-1, 3072))
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)

@@ -35,9 +35,15 @@ void run() {
         auto x = TensorAccessor(accessor, get_arg_val<uint32_t>(offset), stripes * 2048);
         auto y = TensorAccessor(accessor, get_arg_val<uint32_t>(offset + 1), page);
         const uint32_t sem = pass == 0 ? 0 : (pass == 1 ? 4 : 6);
-        noc_semaphore_wait(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
+        if (pass != 2) {
+            noc_semaphore_wait(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
+        }
         for (uint32_t start = 0; start < batch; start += blocks * 32) {
+            if (pass == 2 && start % 256 == 0) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), (1 + start / 256) * helpers);
+            }
             for (uint32_t b = 0; b < blocks; ++b) {
                 for (uint32_t s = 0; s < stripes; ++s) {
                     cb_reserve_back(25, 32);
@@ -62,6 +68,9 @@ void run() {
                 noc_async_write_barrier();
                 cb_pop_front(28, blocks);
             }
+            if (pass == 2 && ((start + blocks * 32) % 256 == 0 || start + blocks * 32 >= batch)) {
+                signal(workers, helpers, 7);
+            }
         }
         if constexpr (role != 0) {
             signal(workers, helpers, 4);
@@ -69,8 +78,6 @@ void run() {
             signal(shared, 32, 4);
         } else if (pass == 1) {
             signal(fabric, links, 6);
-        } else {
-            signal(workers, helpers, 7);
         }
     }
 }

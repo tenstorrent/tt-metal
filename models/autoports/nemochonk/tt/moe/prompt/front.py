@@ -23,13 +23,16 @@ def buffers(grid, k):
 
 class Prompt:
     def __init__(self, layer, b, old, res, out, rows):
-        assert 1 <= rows <= 256
+        assert 1 <= rows <= 2048
         self.mesh = layer.mesh
         self.layer, self.b, self.rows = layer, b, rows
         self.old, self.res, self.out = old, res, out
         self.up, self.down, self.shared, other = placement(self.mesh)
         self.plan = other[0]
-        self.helpers = other[1 : 1 + rows]
+        # 16 helpers x 16 rows x 32 KiB, with one fabric barrier per
+        # window before a sender may reuse another rank's receive slots.
+        self.helpers = other[1:17] if rows > 256 else other[1 : 1 + rows]
+        assert rows <= 256 or len(self.helpers) == 16
         self.senders = b.senders[:rows]
         self.h = len(self.helpers)
         self.links = len(self.senders)
@@ -112,7 +115,7 @@ class Prompt:
             kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
             kernel("wide.cpp", grid, compute(), ct, cm),
         ]
-        recv = cb(both, [4], ceil(n / self.h) * 16, BF16)
+        recv = cb(both, [4], min(16, ceil(n / self.h)) * 16, BF16)
         sizes = [
             (3, 9),
             (5, 3),

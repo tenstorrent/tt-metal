@@ -36,6 +36,14 @@ void kernel_main() {
         // bursts to 32 local rows. Reset only after all epochs arrived.
         constexpr uint32_t burst = 32;
         if ((i / links) % burst == 0) {
+#ifdef MOE_PAYLOAD
+            // Pair the existing cross-rank heartbeat with local credits.
+            // Every worker has consumed window n before any sender on
+            // any rank may overwrite its 16 receive slots in n+1.
+            if (rows > 256 && i % 256 < links && i >= 256) {
+                noc_semaphore_wait_min(registered, workers * (1 + i / 256));
+            }
+#endif
             for (uint32_t j = 0; j < 2; ++j) {
                 hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
                 hdr[j]->to_noc_unicast_atomic_inc(
@@ -52,7 +60,11 @@ void kernel_main() {
             }
         }
         uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
-        uint32_t slot = base + (i / workers) * 4 * payload_bytes;
+        uint32_t index = i / workers;
+#ifdef MOE_PAYLOAD
+        index %= 16;
+#endif
+        uint32_t slot = base + index * 4 * payload_bytes;
         cb_wait_front(15, payload_pages);
         const uint32_t src = get_read_ptr(15);
         noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);

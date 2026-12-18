@@ -28,7 +28,6 @@ void wait(uint32_t sem, uint32_t n) {
 
 void kernel_main() {
     uint32_t first = get_arg_val<uint32_t>(0);
-    const uint32_t count = (rows + helpers - 1 - first) / helpers;
     notify(senders, links, 5);
     cb_reserve_back(6, 1);
     auto scale = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
@@ -121,28 +120,38 @@ void kernel_main() {
         cb_pop_front(19, 1);
     }
     notify(senders, links, 6);
-    wait(5, count * (1 + 3 * packets));
-    cb_reserve_back(4, count * 16);
-    cb_push_back(4, count * 16);
-    for (uint32_t row = first; row < rows; row += helpers) {
-        cb_wait_front(15, 1);
-        noc_async_write(get_read_ptr(15), normed.get_noc_addr(row), 2048);
-        noc_async_write_barrier();
-        cb_pop_front(15, 1);
-    }
-    notify(shared, 32, 6);
-    wait(7, 32);
-    for (uint32_t row = first; row < rows; row += helpers) {
-        cb_reserve_back(14, 3);
-        noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
-        read_res(get_arg_val<uint32_t>(2), row);
-        cb_push_back(14, 3);
-        cb_wait_front(12, 9);
-        noc_async_write(get_write_ptr(13), update.get_noc_addr(row), 6144);
-        for (uint32_t j = 0; j < 3; ++j) {
-            noc_async_write(get_read_ptr(12) + 6144 * j, out.get_noc_addr(row * 3 + j), 6144);
+    for (uint32_t base = 0; base < rows; base += 256) {
+        const uint32_t end = base + 256 < rows ? base + 256 : rows;
+        const uint32_t completed = (end + helpers - 1 - first) / helpers;
+        const uint32_t window = completed - base / helpers;
+        wait(5, completed * (1 + 3 * packets));
+        if (window) {
+            cb_reserve_back(4, window * 16);
+            cb_push_back(4, window * 16);
         }
-        noc_async_write_barrier();
-        cb_pop_front(12, 9);
+        for (uint32_t row = base + first; row < end; row += helpers) {
+            cb_wait_front(15, 1);
+            noc_async_write(get_read_ptr(15), normed.get_noc_addr(row), 2048);
+            noc_async_write_barrier();
+            cb_pop_front(15, 1);
+        }
+        notify(shared, 32, 6);
+        wait(7, 32 * (1 + base / 256));
+        for (uint32_t row = base + first; row < end; row += helpers) {
+            cb_reserve_back(14, 3);
+            noc_async_read(routed.get_noc_addr(row), get_write_ptr(14), 6144);
+            read_res(get_arg_val<uint32_t>(2), row);
+            cb_push_back(14, 3);
+            cb_wait_front(12, 9);
+            noc_async_write(get_write_ptr(13), update.get_noc_addr(row), 6144);
+            for (uint32_t j = 0; j < 3; ++j) {
+                noc_async_write(get_read_ptr(12) + 6144 * j, out.get_noc_addr(row * 3 + j), 6144);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(12, 9);
+        }
+        if (end < rows) {
+            notify(senders, links, 5);
+        }
     }
 }
