@@ -115,6 +115,19 @@ def main():
                 z_ref = routed_f + G.shared(g)
                 print(f"RES T={T} z (fp32 routing) {stats(zs, z_ref)}", flush=True)
                 print(f"RES T={T} z tokens-with-same-ids {stats(zs[same], z_ref[same])}", flush=True)
+            # shared expert alone: bfp8 weights HiFi2 (default) vs HiFi4 vs bf16 weights (test-only copy)
+            if T == ts[0]:
+                s1b = ttnn.from_torch(G.s1.T.contiguous().reshape(1, 1, ckpt.D, -1), dtype=ttnn.bfloat16,
+                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=3))
+                s2b = ttnn.from_torch(G.s2.T.contiguous().reshape(1, 1, -1, ckpt.D), dtype=ttnn.bfloat16,
+                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
+            sh_ref = G.shared(g)
+            for name, kw in [("bfp8/hifi2", {}), ("bfp8/hifi4", {"fidelity": "hifi4"}),
+                             ("bf16/hifi2", {"s1": s1b, "s2": s2b}), ("bf16/hifi4", {"fidelity": "hifi4", "s1": s1b, "s2": s2b})]:
+                sh = P.shared_expert(w, g_t, **kw)
+                shs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(sh))
+                ttnn.deallocate(sh)
+                print(f"RES T={T} shared expert {name}: {stats(shs, sh_ref)}", flush=True)
             ttnn.deallocate(dbg["routed"])
             ttnn.deallocate(dbg["rn"])
             ttnn.deallocate(z)
@@ -126,6 +139,13 @@ def main():
                     ttnn.deallocate(fn(w, g_t, u_t))
                 ttnn.synchronize_device(mesh)
                 tot = (time.perf_counter() - t0) / n * 1e3
+                P.PROF = {}
+                for _ in range(n):
+                    ttnn.deallocate(fn(w, g_t, u_t))
+                prof = {k: v / n * 1e3 for k, v in P.PROF.items() if not k.startswith("_") and k != "pre"}
+                P.PROF = None
+                print(f"RES T={T} stages (ms, synced): " + ", ".join(f"{k} {v:.3f}" for k, v in prof.items())
+                      + f"; sum {sum(prof.values()):.3f}", flush=True)
                 touched = int(torch.unique(dbg["ids"]).numel())
                 ebytes = L.expert_stride(w.fmt) * L.BANKS
                 dram_floor = touched * ebytes / 512e9 * 1e3

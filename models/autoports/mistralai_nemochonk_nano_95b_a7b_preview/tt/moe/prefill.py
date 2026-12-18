@@ -412,6 +412,18 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
+PROF = None  # set to {} to get per-stage host times (synchronizes between stages; for tests only)
+
+
+def _mark(mesh, name):
+    if PROF is not None:
+        ttnn.synchronize_device(mesh)
+        now = time.perf_counter()
+        last = PROF.get("_t", now)
+        PROF[name] = PROF.get(name, 0.0) + (now - last)
+        PROF["_t"] = now
+
+
 def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     """Device router + bucketing + experts. Returns ys: row-major bf16 [10*T, 768] (weighted, slot-major), this chip's
     hidden-slice partial."""
@@ -419,12 +431,15 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     cores = expert_cores(mesh)
     G = len(cores)
     rpc, n_rc = router_layout(T, G)
+    _mark(mesh, "pre")
     logits = router_logits(w, u)
+    _mark(mesh, "router_logits")
     route_t = _rm(mesh, [T, 32], ttnn.uint32)
     bcnt = _rm(mesh, [n_rc, G * 16], ttnn.uint32)
     blist = _rm(mesh, [n_rc * L.E, rpc * 32 * 2], ttnn.uint32)
     ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist], router_program(logits, w.bias_t, route_t, bcnt, blist,
                                                                                T, cores, G))
+    _mark(mesh, "router_topk_bucket")
     if debug is not None:
         debug["logits"] = ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).float().reshape(T, L.E)
         rt = ttnn.to_torch(ttnn.get_device_tensors(route_t)[0]).reshape(T, 32)
@@ -433,6 +448,7 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     ttnn.deallocate(logits)
     ys = _rm(mesh, [L.TOPK * T, L.LATENT], ttnn.bfloat16)
     ttnn.generic_op([bcnt, blist, x_rm, w.experts, ys], experts_program(w, bcnt, blist, x_rm, ys, T, n_rc, cores))
+    _mark(mesh, "experts")
     for t in (route_t, bcnt, blist):
         ttnn.deallocate(t)
     return ys
@@ -460,9 +476,11 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     assert T % 32 == 0
     hi4 = compute_cfg("hifi4")
     dbg = {} if return_debug else None
+    _mark(mesh, "pre")
     x = latent_x(w, u)  # [1,1,T,768]
     x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
     ttnn.deallocate(x)
+    _mark(mesh, "latent_x")
     ys = routed_v2(w, u, x_rm, T, dbg)
     ttnn.deallocate(x_rm)
     yt = ttnn.to_layout(ttnn.reshape(ys, (1, L.TOPK, T, L.LATENT)), ttnn.TILE_LAYOUT)
@@ -471,14 +489,21 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     ttnn.deallocate(yt)
     acc = ttnn.sum(y32, dim=1, keepdim=True, compute_kernel_config=hi4)  # [1,1,T,768] fp32 chip partial
     ttnn.deallocate(y32)
+    _mark(mesh, "slot_sum")
     acc = all_reduce(acc)
+    _mark(mesh, "all_reduce_latent")
     rn = ttnn.rms_norm(acc, epsilon=ckpt.EPS, weight=w.norm, compute_kernel_config=hi4)
     ttnn.deallocate(acc)
     rn = ttnn.typecast(rn, ttnn.bfloat16) if rn.dtype != ttnn.bfloat16 else rn
     rn_p = ttnn.mesh_partition(rn, dim=3, cluster_axis=1)  # [1,1,T,192]
     routed = ttnn.linear(rn_p, w.up_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)
     ttnn.deallocate(rn_p)
-    z = ttnn.add(routed, shared_expert(w, g))
+    _mark(mesh, "norm_up")
+    sh = shared_expert(w, g)
+    _mark(mesh, "shared")
+    z = ttnn.add(routed, sh)
+    ttnn.deallocate(sh)
+    _mark(mesh, "add")
     if return_debug:
         dbg.update(routed=routed, rn=rn, plan=None)
         return z, dbg
@@ -487,14 +512,14 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     return z
 
 
-def shared_expert(w: MoEWeights, g):
-    hi2 = compute_cfg("hifi2")
-    h = ttnn.linear(g, w.s1_t, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+def shared_expert(w: MoEWeights, g, fidelity="hifi2", s1=None, s2=None):
+    hi2 = compute_cfg(fidelity)
+    h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
     t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
     ttnn.deallocate(h)
     t = ttnn.relu(ttnn.multiply(t, 16.0))
     a = ttnn.multiply(t, t)
     ttnn.deallocate(t)
-    out = ttnn.linear(a, w.s2_t, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+    out = ttnn.linear(a, w.s2_t if s2 is None else s2, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
     ttnn.deallocate(a)
     return out
