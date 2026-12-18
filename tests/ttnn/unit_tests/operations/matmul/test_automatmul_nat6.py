@@ -102,12 +102,13 @@ def test_nat6_bias_l1s_route(device, M, plan, activation):
 
 
 # ----------------------------------------------------------------------------------- R12a: output_tensor + bias
-@pytest.mark.parametrize("plan", [None, "BANDS", "2D", "1D", "ROWS"])
+@pytest.mark.parametrize("plan, M, N", [(None, 32, 1024), ("BANDS", 32, 1024), ("2D", 32, 1024), ("1D", 256, 1024),
+                                        ("ROWS", 2048, 256)])
 @pytest.mark.parametrize("kind", ["dram_i", "l1_ws", "folded"])
 @pytest.mark.parametrize("activation", [None, "silu"])
-def test_nat6_bias_output_tensor(device, plan, kind, activation):
+def test_nat6_bias_output_tensor(device, plan, M, N, kind, activation):
     """a preallocated output with a row bias: written in place, the bias fused (no copy, no add)"""
-    M, K, N = 32, 1024, 1024
+    K = 1024
     if kind == "l1_ws" and plan in ("ROWS", "1D"):
         pytest.skip("a sharded output: BANDS (GATHER) / 2D")
     w_t, w = prepared(device, K, N)
