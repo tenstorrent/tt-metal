@@ -54,7 +54,15 @@ def main():
     max_ctx = max(c for _, c in pts)
     # GEMMA4_CFG_RING_EXTRA=<bytes>: shrink worker L1 by that much, which enlarges the kernel-config ring
     extra = int(os.environ.get("GEMMA4_CFG_RING_EXTRA", "0"))
-    kw = dict(worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE - extra) if extra else {}
+    kw = (
+        dict(  # this binding takes worker_l1_size only with every other keyword given
+            worker_l1_size=int(ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE) - extra,
+            l1_small_size=int(ttnn._ttnn.device.DEFAULT_L1_SMALL_SIZE),
+            dispatch_core_config=ttnn.device.DispatchCoreConfig(),
+        )
+        if extra
+        else {}
+    )
     dev = ttnn.open_device(device_id=0, trace_region_size=96 * 1024 * 1024, **kw)
     results = []
     gap_fail = []
