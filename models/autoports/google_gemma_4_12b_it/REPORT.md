@@ -1,4 +1,4 @@
-STATUS: current item: decode speed b16/b1 (LM top-64 on the pack thread, P1 after rope tiles), prefill 256-row matmul outputs in L1 | started at: 2026-12-18T18:45Z | next item: tau2 (all domains) + swe-short on the faster build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.674
+STATUS: current item: decode speed b16/b1 (LM top-64 on the pack thread, P1 after rope tiles), prefill 256-row matmul outputs in L1 | started at: 2026-12-18T18:45Z | next item: tau2 (all domains) + swe-short on the faster build after ~07:31Z | latest decode DRAM util @ b1/32K: 0.700
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -12,18 +12,19 @@ through `tt/generator_vllm.py` (`serving/serve.sh MODEL=gemma4`).
 Floor = bytes each chip reads per step / 512 GB/s (`scripts/roofline.py`: bfp8 weights 5.80 GB + bfp8 LM head 0.535 GB
 per chip + bfp8 KV at the context; sliding layers read the 1024 window).
 
-Commit 0c011a21318 (rope tiles built once per step in the embedding program; LM head row-max filter). Earlier
-columns: 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring +32 KB), P2 alone (fcb423e4a87) and
-before P2 (stock SDPA decode + reshard + concat, not batch-invariant).
+Commit b40ef74eb4e (P1 head norms reduced by the workers themselves, no reducer core; LM top-64 split between the
+writer and the compute's pack thread; rope tiles built once per step). Earlier columns: 0c011a21318 (rope tiles, LM
+row-max filter), 0de775d7a00 (fused attention P2, batch-invariant; kernel-config ring +32 KB), P2 alone (fcb423e4a87)
+and before P2 (stock SDPA decode + reshard + concat, not batch-invariant).
 
-| batch | context | ms/step | floor ms | DRAM util | tok/s total | 0de775d7a00 | P2 alone | before P2 |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 4096 | 18.88 | 12.61 | 0.668 | 53.0 | 18.85 | 19.48 | 19.39 |
-| 1 | 32768 | 19.44 | 13.10 | 0.674 | 51.4 | 19.40 | 20.04 | 20.19 |
-| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | | | |
-| 4 | 32768 | 21.55 | 15.30 | 0.710 | 185.6 | 22.06 | 22.69 | 23.71 |
-| 16 | 4096 | 24.28 | 16.27 | 0.670 | 658.9 | 26.87 | 27.63 | 28.15 |
-| 16 | 32768 | 32.74 | 24.07 | 0.735 | 488.7 | 35.33 | 35.95 | 38.68 |
+| batch | context | ms/step | floor ms | DRAM util | tok/s total | 0c011a21318 | 0de775d7a00 | P2 alone | before P2 |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 4096 | 18.14 | 12.61 | 0.695 | 55.1 | 18.88 | 18.85 | 19.48 | 19.39 |
+| 1 | 32768 | 18.70 | 13.10 | 0.700 | 53.5 | 19.44 | 19.40 | 20.04 | 20.19 |
+| 1 | 262144 | not run yet (needs the window-only sliding tables in the timing test) | 17.00 | | | | | | |
+| 4 | 32768 | 20.92 | 15.30 | 0.731 | 191.2 | 21.55 | 22.06 | 22.69 | 23.71 |
+| 16 | 4096 | 22.65 | 16.27 | 0.718 | 706.3 | 24.28 | 26.87 | 27.63 | 28.15 |
+| 16 | 32768 | 31.07 | 24.07 | 0.775 | 515.0 | 32.74 | 35.33 | 35.95 | 38.68 |
 
 Kernel-config ring: dispatch writes a program's binaries and runtime args into a ring in each core's L1 (default
 69 KB); when the ring is full the next program waits for the running one to finish before its setup starts. A traced
@@ -306,3 +307,7 @@ tt-inference-server test suite 560d03fc50f8.
 | P1 writer: rope reads after x release (expected ~-1.5 ms at b16) | 0.2 | 0.2 | superseded by the next row (moved the 53 µs of reads onto the rinv wait; P1 103 µs) |
 | rope tiles built once per step (rope_prep.cpp, 24 cores inside the embedding program: [TH,32] cos/sin tiles per layer kind at the users' positions); P1 reads 2 tiles per unit (expected -1.5 to -2 ms at b16, 0 at b1) | 1.0 | 0.8 | kept: b16/4K 25.93 -> 24.35 ms, b16/32K 34.38 -> 32.82, b1 equal; decode KL identical (0.0206), layer test B=16 all users pcc >= 0.9999 |
 | LM head top-64 at b16 (+1.2 ms over b1): (a) branch-free 16-value pre-filter; (b) compute emits each logits tile's per-row max (FPU reduce, bf16 precision, 2-ulp margin) so the writer scans a row only when it can enter; (c) threshold + 128-entry buffer + quickselect instead of the heap (expected -1 ms) | 1.0 | 2.0 | kept (b) with the heap: 2345 -> 2157 µs standalone at B=16, exact; step -0.07 ms. Cycle counters showed the cost is data-dependent BRISC work (~20 cycles per touched value; heap inserts ~450/user/worker; quickselect 12 µs each, (c) slower: 2452 µs); hiding 16 users under the matmul needs SFPU top-k or more scanners (est 2.5-3 h) |
+| LM head top-64: users split between the writer (BRISC) and the compute's pack thread (TRISC2, idle between output tiles; polls the packer's CB counter before reading a tile; shared heap code `lm_topk.hpp`) (expected -0.9 ms at b16) | 0.7 | 0.6 | kept: LM head 2157 -> 1440 µs at B=16 (exact candidates), step b16/4K 24.28 -> 23.41 ms, b1 equal |
+| traced b16 step profile at 24ff4afb80b: kernels of consecutive programs never overlap (each starts after the previous one's last core ends; the early starts seen before were firmware launch only). Sliding layer 429 µs vs 306 floor: P2 95 (K/V reads at ~446 GB/s, near practical), P4 253, P1 63 of which 21 µs waiting for R's serial 16-head reduction, KV updates 15 | 0.3 | 0.3 | next row |
+| P1 head norms without the reducer core: each worker sends its per-head partial sums to every worker sharing the head and reduces its own 1-2 heads, same addition order (expected -15 µs/layer, -0.7 ms/step) | 1.0 | 0.8 | kept: P1 64.7 -> 47.5 µs (B=16 standalone), outputs identical; step b1/4K 18.88 -> 18.14, b16/4K 23.41 -> 22.65 ms; decode KL identical |
+| prefill 1D matmuls (<= 256 rows): outputs in L1, down projection in0 block 24 (expected -3 to -3.5 ms per 256-row chunk) | 0.5 | 0.6 | kept: 256-row chunk 52.22 -> 48.86 ms; logits through 256-row chunks gpqa KL 0.0135 -> 0.0086 (top-1 0.978 -> 0.985), code 0.0031 -> 0.0037 (0.991 -> 0.988): only the down projection's K blocking changes the arithmetic, no systematic loss; adapter test PASS |
