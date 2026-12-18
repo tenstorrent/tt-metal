@@ -469,3 +469,9 @@
   synthetic inputs route narrowly and differently per run (35.0 vs 81.7 distinct experts per layer, against 124.5 on
   real text). time_decoder now takes its floor from the real-route union under ROUTES=text and labels the uniform
   estimate otherwise (cc082df082a); B=32 step times in this report come from ROUTES=text runs only. Re-measure queued.
+- 00:20 decode buckets: 1, 2, 4, 8, 32 (bdd88953531). A sixth decoder instance does not fit: each instance keeps
+  ~12.8 KB of persistent L1 (per-layer global semaphores and all-reduce receive slots) below the CB region, and
+  the sixth overlaps the GDN CBs by 64 B; 9–16 users run on B=32 (inactive slots skip GDN/MoE work). Full-occupancy
+  step per bucket at 4K (synthetic routes, served loop): B=1 12.01, B=2 13.41, B=4 15.38, B=8 18.84, B=16 26.12,
+  B=32 37.89 ms/step. GDN inactive skip + HC blob memo (MoE/GDN agent): B=32 trace with 1 active 28.9 → 18.3 ms, 2
+  active 29.4 → 19.8 ms, active rows bit-identical; a second decoder costs +9 MiB DRAM (was +190).
