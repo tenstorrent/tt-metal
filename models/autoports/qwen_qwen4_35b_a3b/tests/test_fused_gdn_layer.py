@@ -6,6 +6,7 @@ import os
 import sys
 import time
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -258,7 +259,18 @@ def main():
                     f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}, "
                     f"HC wo in (wo_late) {r(st[HC,0,6].max())}, HC xf in {r(st[HC,0,3].max())}, "
                     f"proj-only xf in {r(st[64:93,0,3].max())}"
+                    + "\n    wp ready by group: HC 0-5 %d, HC 6-63 %d (min %d), proj-only 64-91 %d, core 92 %d"
+                    % (
+                        r(st[0:6, 0, 2].max()),
+                        r(st[6:64, 0, 2].max()),
+                        r(st[6:64, 0, 2].min()),
+                        r(st[64:92, 0, 2].max()),
+                        r(st[92, 0, 2]),
+                    )
                 )
+            np.save(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "logs", f"gdn_layer_ts_B{B}.npy"), ts
+            )
             g0 = GDN[0]
             tt_ = ts[0, g0, 1, 100:140].astype("int64")
             base_ = tt_[0]

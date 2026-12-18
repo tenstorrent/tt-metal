@@ -69,6 +69,11 @@ constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("
 // per-core DM args: idx, lead x y, sib x y, p0 hw, p0 wp, p0 wo, then the DRAM read chains (wp, wo): wait, succ x y
 // wo_late: HC cores read wo after wp and push wp first (else the projection waits for wo as well)
 constexpr bool WO_LATE = NCT("wo_late") != 0;
+// xf_direct (as moe_layer xm_direct): each HC core multicasts its mixed-x tile j straight into cb_xf of cores 0..98
+// (to the others; a unicast to self) and increments SEM_XF there; consumers wait for 64. 2: rows < B only.
+// h_direct: each reducer multicasts its h tile (or the 4 inject tiles) to the HC rect; HC waits SEM_H 9.
+constexpr uint32_t XF_DIRECT = NCT("xf_direct");
+constexpr bool H_DIRECT = NCT("h_direct") != 0;
 constexpr uint32_t P_CWP = 8, P_CWO = 11, NPA = 14;
 
 constexpr uint32_t NPROJ = 93;  // projection cores 0..92
@@ -334,7 +339,7 @@ struct MixPoll {
                 stamp<cb_ts>(11);
                 st = 3;
             } else {
-                if (!ge(SEM_H, 1)) {
+                if (!ge(SEM_H, H_DIRECT ? hc::NT_D : 1)) {
                     return;
                 }
                 cb_reserve_back(cb_h, 8);
@@ -737,7 +742,7 @@ void kernel_main() {
         stamp<cb_ts>(2);
         bool xf = false;
         auto try_xf = [&] {
-            if (!xf && MixPoll::ge(SEM_XF, 1)) {
+            if (!xf && MixPoll::ge(SEM_XF, XF_DIRECT ? 64 : 1)) {
                 cb_reserve_back(cb_xf, 64);
                 cb_push_back(cb_xf, 64);
                 stamp<cb_ts>(3);
@@ -921,7 +926,32 @@ void kernel_main() {
         stamp<cb_ts>(11);
         // mixed x tile j -> hub (gathered there, then one multicast to every projection core)
         cb_wait_front(cb_bin, 1);
-        send_to(get_read_ptr(cb_bin), 2048, hub_x, hub_y, raddr(NCT("off_xf")) + j * 2048, get_semaphore(SEM_XG));
+        if constexpr (XF_DIRECT) {
+            const uint32_t src = get_read_ptr(cb_bin), dst = raddr(NCT("off_xf")) + j * 2048;
+            const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
+                           nn = CA(A_XFR + 4);
+            const uint32_t mx = my_x[noc_index], my = my_y[noc_index];
+            if (XF_DIRECT == 2 && B < 32) {  // bf16 tile: rows r of faces 0, 1 (rows 0..15) and 2, 3 (16..31)
+                const uint32_t r8 = (B + 7) & ~7u, ra = r8 < 16 ? r8 : 16, rb = r8 > 16 ? r8 - 16 : 0;
+                for (uint32_t f = 0; f < 4; f++) {
+                    const uint32_t nr = f < 2 ? ra : rb;
+                    if (nr) {
+                        noc_async_write_multicast(
+                            src + f * 512, mc_addr(x0, y0, x1, y1, dst + f * 512), nr * 32, nn - 1);
+                        noc_async_write(src + f * 512, get_noc_addr(mx, my, dst + f * 512), nr * 32);
+                    }
+                }
+            } else {
+                noc_async_write_multicast(src, mc_addr(x0, y0, x1, y1, dst), 2048, nn - 1);
+                noc_async_write(src, get_noc_addr(mx, my, dst), 2048);
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, s_xf), 1, nn - 1);
+            noc_semaphore_inc(get_noc_addr(mx, my, s_xf), 1);
+            noc_async_atomic_barrier();
+        } else {
+            send_to(get_read_ptr(cb_bin), 2048, hub_x, hub_y, raddr(NCT("off_xf")) + j * 2048, get_semaphore(SEM_XG));
+        }
         write_pages(CA(A_DBGX), cb_bin, 0, j, 1, 1);
         stamp<cb_ts>(1);
     }
@@ -929,8 +959,8 @@ void kernel_main() {
         cb_wait_front(cb_r, 4);
         mcast_tiles(cb_r, 0, 4, CA(A_HCR), CA(A_HCR + 1), CA(A_HCR + 2), CA(A_HCR + 3), CA(A_HCR + 4), s_r);
         stamp<cb_ts>(10);
-        wait_sem(s_dp, hc::NT_D);  // h tiles 0..7 and the inject tiles, from the reducers
-        {
+        if constexpr (!H_DIRECT) {
+            wait_sem(s_dp, hc::NT_D);  // h tiles 0..7 and the inject tiles, from the reducers
             const uint32_t th = get_tile_size(cb_h), ti = get_tile_size(cb_inj);
             const uint32_t ah = raddr(NCT("off_h")), ai = raddr(NCT("off_inj"));
             const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
@@ -942,8 +972,8 @@ void kernel_main() {
             noc_async_atomic_barrier();
         }
         stamp<cb_ts>(1);
-        wait_sem(get_semaphore(SEM_XG), 64);
-        {
+        if constexpr (!XF_DIRECT) {
+            wait_sem(get_semaphore(SEM_XG), 64);
             const uint32_t a = raddr(NCT("off_xf"));
             const uint32_t x0 = CA(A_XFR), y0 = CA(A_XFR + 1), x1 = CA(A_XFR + 2), y1 = CA(A_XFR + 3),
                            n = CA(A_XFR + 4);
@@ -1059,7 +1089,15 @@ void kernel_main() {
         const uint32_t n = idx - RED0, nt = n == hc::NT_H ? 4 : 1;
         cb_wait_front(cb_rh, nt);
         const uint32_t dst = n == hc::NT_H ? raddr(NCT("off_inj")) : raddr(NCT("off_h")) + n * 2048;
-        send_to(get_read_ptr(cb_rh), nt * 2048, hub_x, hub_y, dst, s_dp);
+        if constexpr (H_DIRECT) {  // reducers (row 9) sit outside the HC rect (rows 0..5)
+            const uint32_t x0 = CA(A_HCR), y0 = CA(A_HCR + 1), x1 = CA(A_HCR + 2), y1 = CA(A_HCR + 3),
+                           nn = CA(A_HCR + 4);
+            noc_async_write_multicast(get_read_ptr(cb_rh), mc_addr(x0, y0, x1, y1, dst), nt * 2048, nn);
+            noc_async_write_barrier();
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, get_semaphore(SEM_H)), 1, nn);
+        } else {
+            send_to(get_read_ptr(cb_rh), nt * 2048, hub_x, hub_y, dst, s_dp);
+        }
         noc_async_atomic_barrier();
         stamp<cb_ts>(5);
     }
