@@ -22,7 +22,7 @@ void kernel_main() {
         cp_init(cb_gs);
         copy_tile(cb_gs, 0, 0);
         sexp(0);
-        commit();
+        commit(1);
         packn(cb_g, 0, 1);
         rel();
         decay_matrix(cb_gs, cb_c, cb_gt, cb_d);
@@ -65,7 +65,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < 3; ++i) {
                 rsub(cb_u, i0 + i, i);
             }
-            commit();
+            commit(3);
             packn(cb_un, 0, 3);
             rel();
         }
@@ -86,7 +86,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 3; ++j) {
             rmul(cb_d, 0, j);
         }
-        commit();
+        commit(3);
         packn(cb_qk, 0, 3);
         rel();
         cb_pop_front(cb_kt, 12);

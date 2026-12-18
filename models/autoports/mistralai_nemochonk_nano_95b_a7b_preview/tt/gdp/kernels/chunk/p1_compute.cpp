@@ -24,7 +24,7 @@ ALWI void mm33(uint32_t a, uint32_t b, uint32_t cb_init, uint32_t cb_out) {
                 matmul_tiles(a, b, r * 3 + s, s * 3 + c, i);
             }
         }
-        commit();
+        commit(3);
         packn(cb_out, 0, 3);
         rel();
     }
@@ -44,7 +44,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < 3; ++j) {
             matmul_tiles(cb_ga, cb_sel, 1, 1 + j, j);
         }
-        commit();
+        commit(3);
         packn(cb_b, 0, 3);
         rel();
         cb_wait_front(cb_gs, 1);
@@ -62,7 +62,7 @@ void kernel_main() {
         smul(1, F_MINUS1);      // ratn
         sexp(2);
         rmul(cb_c, C_I, 2);     // GLI
-        commit();
+        commit(4);
         cb_reserve_back(cb_g, 4);
         pack1(cb_g, 3);
         pack1(cb_g, 0);
@@ -102,7 +102,7 @@ void kernel_main() {
                 rmul(cb_c, jp < j ? C_TRIL : C_TRIS, i);
                 smul(i, F_MINUS1);
             }
-            commit();
+            commit(3);
             packn(cb_pa, 0, 3);
             rel();
         }
@@ -120,7 +120,7 @@ void kernel_main() {
                     radd(cb_c, C_I, i);
                 }
             }
-            commit();
+            commit(3);
             packn(cb_ta, 0, 3);
             rel();
         }
@@ -162,7 +162,7 @@ void kernel_main() {
                     matmul_tiles(t, cb_kb, r * 3 + j, j * 4 + kt, i);
                 }
             }
-            commit();
+            commit(4);
             packn(cb_w, 0, 4);
             packn(cb_wo, 0, 4);
             rel();
@@ -176,7 +176,7 @@ void kernel_main() {
                     matmul_tiles(t, cb_vb, r * 3 + j, j * 2 + vt, i);
                 }
             }
-            commit();
+            commit(3);
             packn(cb_u, 0, 3);
             packn(cb_uo, 0, 3);
             rel();
@@ -206,7 +206,7 @@ void kernel_main() {
                     matmul_tiles(cb_kt, cb_w, j * 4 + m, j * 4 + k, k);
                 }
             }
-            commit();
+            commit(4);
             packn(cb_a, 0, 4);
             rel();
         }

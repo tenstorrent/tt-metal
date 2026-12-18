@@ -43,10 +43,9 @@ def main():
                    U0=tiles(wy, base + 36, 3, 2))
         o_r, _ = cr.sequential(q[:, h].double(), k[:, :, h].double(), v[:, :, h].double(), glog[:, h].double(),
                                beta[:, :, h].double())
-        msg = " ".join(f"{n} {rel(got[n], ref[n]):.2e}" for n in ("W", "U0", "A", "B"))
-        a_off = got["A"] - ref["A"]
         gain = lambda a, b: ((a * b).sum() / (b * b).sum()).item()  # noqa: E731
-        print(f"[diag] head {h}: {msg} | A-diag err {rel(a_off.diagonal(), ref['A'].diagonal()):.2e} | "
+        msg = " ".join(f"{n} {rel(got[n], ref[n]):.2e}" for n in ("W", "U0", "A", "B"))
+        print(f"[diag] head {h}: {msg} | A-diag err {rel(got['A'].diagonal(), ref['A'].diagonal()):.2e} gain B {gain(got['B'], ref['B']):.5f} | "
               f"gain W {gain(got['W'], ref['W']):.5f} U0 {gain(got['U0'], ref['U0']):.5f} | "
               f"o {rel(od[:, h * 64:(h + 1) * 64], o_r):.2e} gain {gain(od[:, h * 64:(h + 1) * 64], o_r):.5f}",
               flush=True)

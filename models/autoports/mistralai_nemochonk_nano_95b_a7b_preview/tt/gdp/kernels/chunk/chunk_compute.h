@@ -31,6 +31,20 @@ inline void gc_trunc_tf32() {
         sfpi::dst_reg++;
     }
 }
+// x -> x rounded to the nearest tf32 (10 explicit mantissa bits, ties away from zero). The unpacker truncates fp32
+// to tf32 on the way into srcA / srcB; truncation shrinks every value by 2^-11 on average, and the chained passes
+// of the chunked recurrence compounded that into a -0.4 % gain on o. Rounding first makes the truncation exact.
+template <int ITERATIONS>
+inline void gc_round_tf32() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vInt u = sfpi::as<sfpi::vInt>(x);
+        u = (u + sfpi::vInt(0x1000)) & sfpi::vInt(0xFFFFE000u);
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(u);
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -43,7 +57,17 @@ constexpr uint32_t F_QSCALE = 0x3DB504F3;  // 128^-0.5
 constexpr uint32_t C_J = 0, C_TRIL = 1, C_TRIS = 2, C_I = 3, C_R31 = 4, N_CONST = 5;
 
 ALWI void acq() { tile_regs_acquire(); }
-ALWI void commit() {
+// DST tile d rounded to the nearest tf32 (see gc_round_tf32)
+ALWI void rnd(uint32_t d) {
+    MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {})));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gc_round_tf32<8>, d, VectorMode::RC)));
+}
+// hand DST to the packer; nr > 0 first rounds tiles 0 .. nr-1 to tf32 (every tile the next phase reads through
+// srcA / srcB: matmul operands, FPU eltwise operands, copies of non-UnpackToDestFp32 CBs)
+ALWI void commit(uint32_t nr = 0) {
+    for (uint32_t d = 0; d < nr; ++d) {
+        rnd(d);
+    }
     tile_regs_commit();
     tile_regs_wait();
 }
@@ -81,16 +105,19 @@ ALWI void esub_init(uint32_t a, uint32_t b) {
 // DST[d] <- cb[i] * DST[d]  /  cb[i] - DST[d]  /  cb[i] + DST[d]
 ALWI void rmul(uint32_t cb, uint32_t i, uint32_t d) {
     reconfig_data_format(cb, cb);  // srcB carries the fp32 DST tile
+    rnd(d);  // DST goes through srcB
     mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
     mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
 }
 ALWI void rsub(uint32_t cb, uint32_t i, uint32_t d) {
     reconfig_data_format(cb, cb);
+    rnd(d);  // DST goes through srcB
     sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
     sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
 }
 ALWI void radd(uint32_t cb, uint32_t i, uint32_t d) {
     reconfig_data_format(cb, cb);
+    rnd(d);  // DST goes through srcB
     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
     add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
 }
@@ -118,14 +145,14 @@ ALWI void cumulative_decay(uint32_t cb_ga, uint32_t ga_i, uint32_t cb_sel, uint3
     acq();
     mm_init(cb_ga, cb_sel);
     matmul_tiles(cb_ga, cb_sel, ga_i, sel_i, 0);
-    commit();
+    commit(1);
     packn(cb_tmp, 0, 1);
     rel();
     cb_wait_front(cb_tmp, 1);
     acq();
     mm_init(cb_c, cb_tmp);
     matmul_tiles(cb_c, cb_tmp, C_TRIL, 0, 0);
-    commit();
+    commit(1);
     packn(cb_gs, 0, 1);
     rel();
     cb_pop_front(cb_tmp, 1);
@@ -147,7 +174,7 @@ ALWI void decay_matrix(uint32_t cb_gs, uint32_t cb_c, uint32_t cb_gt, uint32_t c
     rmul(cb_c, C_TRIL, 0);
     sexp(0);
     rmul(cb_c, C_TRIL, 0);
-    commit();
+    commit(1);
     packn(cb_d, 0, 1);
     rel();
     cb_pop_front(cb_gt, 1);
@@ -163,7 +190,7 @@ ALWI void l2norm_rows(uint32_t cb_in, uint32_t nblk, uint32_t cb_c, uint32_t cb_
         for (uint32_t kt = 0; kt < 4; ++kt) {
             mul_tiles(cb_in, cb_in, b * 4 + kt, b * 4 + kt, kt);
         }
-        commit();
+        commit(4);
         packn(cb_tmp, 0, 4);
         rel();
         cb_wait_front(cb_tmp, 4);
@@ -178,7 +205,7 @@ ALWI void l2norm_rows(uint32_t cb_in, uint32_t nblk, uint32_t cb_c, uint32_t cb_
         if (scale) {
             smul(0, scale);
         }
-        commit();
+        commit(1);
         packn(cb_rs, 0, 1);
         rel();
         cb_pop_front(cb_tmp, 4);
@@ -188,7 +215,7 @@ ALWI void l2norm_rows(uint32_t cb_in, uint32_t nblk, uint32_t cb_c, uint32_t cb_
         for (uint32_t kt = 0; kt < 4; ++kt) {
             mul_tiles(cb_in, cb_rs, b * 4 + kt, 0, kt);
         }
-        commit();
+        commit(4);
         packn(cb_out, 0, 4);
         rel();
         cb_pop_front(cb_rs, 1);
@@ -220,7 +247,7 @@ ALWI void emul_n(uint32_t cb_a, uint32_t n, uint32_t cb_b, uint32_t b0, uint32_t
         for (uint32_t i = 0; i < m; ++i) {
             mul_tiles(cb_a, cb_b, i0 + i, b0 + (i0 + i) / div, i);
         }
-        commit();
+        commit(m);
         packn(cb_out, 0, m);
         rel();
     }
