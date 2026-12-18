@@ -137,7 +137,9 @@ bool Planner::tiny2d_ok(uint32_t th) const {
     const bool fdt = [](Dt d) { return d == Dt::BF16 || d == Dt::FP32; }(epi_.idt) &&
                      (epi_.odt == Dt::BF16 || epi_.odt == Dt::FP32);
     const bool wok = th == 16 || (th == 8 && (w_.wdtype == WeightDtype::BF16 || w_.wdtype == WeightDtype::FP32));
-    return (th == 8 || th == 16) && fdt && wok && !hw::is_pair(epi_.act) && !epi_.tra && w_.batch == 1;
+    // (no bias: the tiny 1D / 2D programs do not fuse one, and a bias added after the call cannot run on th x 32
+    // output tiles (ttnn::add's binary_ng takes 32x32 tiles only, NAT6 R9b / R9d); TINY2, 2026-12-18)
+    return (th == 8 || th == 16) && fdt && wok && !hw::is_pair(epi_.act) && !epi_.tra && !epi_.bias && w_.batch == 1;
 }
 
 // _mm2d._cand_kw() + AutoMatmulWeight.epi_kw: the 2D families' candidate filters and output pricing for this weight and
