@@ -14,6 +14,7 @@
 #include "../amm_hw.hpp"
 #include "../model/clock.hpp"
 #include "../model/cost_bands_internal.hpp"
+#include "../model/dispatch.hpp"
 #include "../model/noc.hpp"
 
 namespace ttnn::experimental::prim::automatmul::gcb {
@@ -145,7 +146,11 @@ GcbPlan plan_gcb(const GcbShape& s) {
     p.t_compute_us = (comp + pack) / (f * 1e3);
     p.t_resident_us = res_cyc / (f * 1e3);
     p.t_stream_us = stream_cyc / (f * 1e3);
-    p.price_us = std::max(p.t_resident_us, p.t_stream_us);
+    // the launch's dispatch (GCB5; dispatch.hpp): one kernel group per ring rectangle, one more config destination;
+    // a floor of the period (it overlaps the previous program)
+    const int64_t n_kg = std::max<int64_t>(1, s.n_rects);
+    p.t_disp_us = dispatch::terms(n_kg + 1, n_kg, f).disp;
+    p.price_us = std::max({p.t_resident_us, p.t_stream_us, p.t_disp_us});
     return p;
 }
 
@@ -158,7 +163,9 @@ ProgramDescriptor build_gcb_program(const GcbShape& s, const GcbPlan& p, const G
     for (const auto& c : io.ring) {
         rr.emplace_back(c, c);
     }
-    const CoreRangeSet ring(rr);
+    // GCB5 (DESIGN.md 2.73 "Dispatch"): merged into rectangles; one range per core made R kernel groups and config
+    // destinations per launch
+    const CoreRangeSet ring = CoreRangeSet(rr).merge_ranges();
     ProgramDescriptor pd;
     const uint32_t shard_tiles = s.MR * s.KB;
     const uint32_t wblk = s.KB * s.W;

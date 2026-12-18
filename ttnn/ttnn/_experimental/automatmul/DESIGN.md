@@ -14027,6 +14027,16 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   bits) when its last block lands first: R x the activation on the 8 channels + the door latency, against phase 1 +
   the bits + phase 2. wk_mcast_r2 (64 KB activation, R 16): 1 MB on the channels, ~2.9 k cycles: DIRECT. A large M
   (MR 16+) keeps the peer path (R x MBs).
+- **Dispatch (round D; coordinator).** Under the device profiler ring32_stream's kernels span the same cycles for both
+  consumers (52.7 k / 52.8 k), so the traced ~0.3 us per call over tt-metal (ring32_stream, ff1_r64_stream) is outside
+  the kernels. The pipe program declared its kernels on one core range per worker (cores_of: R single-core ranges),
+  i.e. R kernel groups and config destinations per launch (dispatch.hpp: DISP_CFG 640 + DISP_LCH 550 cycles each;
+  ring32: ~40 k cycles of dispatch for a 53 k-cycle call, ff1_r64_stream ~78 k), and every activation kernel carried
+  the R workers' NoC x / y in its own args (2R words per worker). Now the workers are merged into rectangles
+  (merge_ranges), the x / y list is one set of common runtime args (AMM_IN0_COMMON in gcb_in0.cpp / pipe_in0.cpp), and
+  the price takes the launch's dispatch (one kernel group per rectangle, one more config destination) as its floor
+  (t_disp_us). PIPE_IN0W (the gather's reads in flight 8 -> 2 / 1) moved nothing (ring32 1.004-1.009), ruling out
+  the gather's NoC load. GCB's program (gcb_program.cpp) builds its ranges the same way: open (GCB5-3).
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
