@@ -318,6 +318,9 @@ class Qwen36ModelArgs(ModelArgs):
         # K blocks of up to 16 tiles (QWEN36_MLP_DECODE_IBW; 160 K tiles at dim 5120): about 3 us faster per matmul
         # than 8 in the single-chip trace microbench, +1.6% tok/s/user at B=32, same outputs. Larger blocks are slower.
         self.mlp_decode_in0_block_w = int(os.environ.get(MLP_DECODE_IBW_ENV, "16"))
+        if self.mlp_decode_in0_block_w < 1:
+            # tpc._find_largest_divisor would fall back to 1-tile K blocks without an error.
+            raise ValueError(f"{MLP_DECODE_IBW_ENV}={self.mlp_decode_in0_block_w}: expected at least 1 (K tiles)")
         self.mlp_w1_decode_1d_progcfg = tpc.create_matmul_1d_decode_progcfg(
             M,
             self.dim,

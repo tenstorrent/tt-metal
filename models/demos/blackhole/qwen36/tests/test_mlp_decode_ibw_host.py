@@ -4,7 +4,7 @@
 
 * At the Qwen3.8-27B shape (dim 5120, 160 K tiles) the gate (SILU fused) and up programs take 16-tile K blocks; their
   grid, per-core M and N and fused activation are the ones of the 8-tile programs.
-* QWEN36_MLP_DECODE_IBW caps the gate and up K blocks (8 gives the 8-tile programs back).
+* QWEN36_MLP_DECODE_IBW caps the gate and up K blocks (8 gives the 8-tile programs back); a cap below 1 is refused.
 * The down program and the other decode programs keep the 8-tile cap.
 """
 
@@ -46,7 +46,11 @@ def progcfg_fields(monkeypatch):
 
 def _tp_args(tp, grid=(11, 10)):
     args = SimpleNamespace(num_devices=tp, **_QWEN38)
-    mesh = SimpleNamespace(shape=(1, tp), compute_with_storage_grid_size=lambda: SimpleNamespace(x=grid[0], y=grid[1]))
+    mesh = SimpleNamespace(
+        shape=(1, tp),
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=grid[0], y=grid[1]),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+    )
     Qwen36ModelArgs._init_tp_config(args, mesh)
     return args
 
@@ -76,6 +80,13 @@ def test_the_environment_variable_caps_the_gate_and_up_k_blocks(monkeypatch, pro
     args = _tp_args(8)
     assert args.mlp_w1_decode_1d_progcfg.in0_block_w == 8
     assert args.mlp_w3_decode_1d_progcfg.in0_block_w == 8
+
+
+@pytest.mark.parametrize("value", ["0", "-4"])
+def test_a_k_block_cap_below_one_tile_is_refused(monkeypatch, progcfg_fields, expect_error, value):
+    monkeypatch.setenv(MLP_DECODE_IBW_ENV, value)
+    with expect_error(ValueError, f"{MLP_DECODE_IBW_ENV}={value}"):
+        _tp_args(8)
 
 
 def test_the_other_decode_programs_keep_the_8_tile_cap(monkeypatch, progcfg_fields):
