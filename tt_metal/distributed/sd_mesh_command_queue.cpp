@@ -26,6 +26,8 @@
 #include "emule_deferred_mesh_dispatch.hpp"
 #include "emulated_program_runner.hpp"  // emule mesh register/run split
 #endif
+#include <cstring>
+#include <memory>
 #include <utility>
 #include <unordered_set>
 #include <llrt/tt_cluster.hpp>
@@ -151,7 +153,6 @@ bool SDMeshCommandQueue::write_shard_to_device(
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
     const tt::tt_metal::CoreRangeSet* logical_core_filter,
     uint64_t host_page_stride) {
-    TT_FATAL(host_page_stride == 0, "A host page stride needs fast dispatch");
     if (!mesh_device_->impl().is_local(device_coord)) {
         return false;
     }
@@ -171,7 +172,17 @@ bool SDMeshCommandQueue::write_shard_to_device(
         return false;
     }
 
-    auto payload = ttsl::Span<const uint8_t>(static_cast<const uint8_t*>(src) + region_value.offset, region_value.size);
+    const auto* host_data = static_cast<const uint8_t*>(src);
+    std::unique_ptr<uint8_t[]> packed_pages;
+    if (host_page_stride != 0) {
+        const uint64_t page_size = shard_view->page_size();
+        packed_pages = std::make_unique_for_overwrite<uint8_t[]>(region_value.size);
+        for (uint64_t page = 0; page < shard_view->num_pages(); page++) {
+            std::memcpy(packed_pages.get() + (page * page_size), host_data + (page * host_page_stride), page_size);
+        }
+        host_data = packed_pages.get();
+    }
+    auto payload = ttsl::Span<const uint8_t>(host_data, region_value.size);
     // Timed per shard, after wait_for_cores_idle(), so the time is the transfer alone.
     ScopedHostTransfer transfer_stats(
         host_transfer_stats_,
@@ -458,7 +469,6 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
 
 #ifdef TT_METAL_USE_EMULE
     if (this->get_target_device_type() == tt::TargetDevice::Emule) {
-        TT_FATAL(kernel_config_buffer == nullptr, "A kernel config buffer is not supported on emulated devices");
         // Co-schedule every program in this workload in one fiber run so cross-chip sender/receiver
         // programs co-run in one scheduler generation and the teleport's fiber wake reaches the
         // parked receiver. Register all (deferred) sequentially (not the thread pool, to avoid a
@@ -479,7 +489,9 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
         tt::tt_metal::emule::MeshDispatchLock dispatch_lock;
         tt::tt_metal::emule::begin_mesh_dispatch();
         for (auto& [coord_range, program] : range_program_map) {
-            dispatch_program(coord_range, program, /*blocking=*/false);  // register only (defer)
+            // Register only (defer).
+            dispatch_program(
+                coord_range, program, /*blocking=*/false, /*per_device_runtime_args=*/nullptr, kernel_config_buffer);
         }
         if (tt::tt_metal::emule::deferred_mesh_dispatch_enabled() && !blocking) {
             // Leave the programs registered so a peer queue's workload can join this generation;

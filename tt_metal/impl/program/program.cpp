@@ -369,6 +369,7 @@ KernelCompileDescriptor build_kernel_descriptor(
             device->build_id(), core_type, proc_class, kernel->get_kernel_processor_type(i));
         desc.request.targets.push_back(bs.export_target_recipe(kernel.get()));
         desc.expected_elf_paths.push_back(bs.get_target_out_path(kernel->get_full_kernel_name()));
+        desc.expected_elf_is_xip.push_back(bs.is_xip());
     }
 
     // Preprocess-and-ship (TT_METAL_JIT_PREPROCESS=1): run each source through the preprocessor (-E)
@@ -731,8 +732,8 @@ std::shared_ptr<Kernel> detail::ProgramImpl::get_kernel(KernelHandle kernel_id) 
     // this->id);
     //  find coretype based on kernel_id
     for (const auto& kernels : this->kernels_) {
-        if (kernels.contains(kernel_id)) {
-            return kernels.at(kernel_id);
+        if (const auto it = kernels.find(kernel_id); it != kernels.end()) {
+            return it->second;
         }
     }
 
@@ -2229,6 +2230,13 @@ detail::ProgramImpl::PrefetcherPipeBindingKey detail::ProgramImpl::prefetcher_pi
         .num_credit_lanes = prefetcher_pipe.num_credit_lanes()};
 }
 
+bool detail::ProgramImpl::PrefetcherPipeBindingKey::same_geometry(const PrefetcherPipeBindingKey& other) const {
+    PrefetcherPipeBindingKey relocated = other;
+    relocated.config_address = config_address;
+    relocated.buffer_address = buffer_address;
+    return *this == relocated;
+}
+
 bool detail::ProgramImpl::PrefetcherPipeParameterBinding::accepts(const experimental::PrefetcherPipeImpl& pipe) const {
     return !is_bound() || bound_pipe_identity == pipe.identity() || bound_pipe_key == prefetcher_pipe_binding_key(pipe);
 }
@@ -2355,10 +2363,13 @@ void detail::ProgramImpl::update_dynamic_cross_node_dfb_address(uint8_t remote_d
 }
 
 std::shared_ptr<CircularBufferImpl> detail::ProgramImpl::get_circular_buffer(CBHandle cb_id) const {
-    if (!this->circular_buffer_by_id_.contains(cb_id)) {
-        TT_THROW("No circular buffer with id {} exists in Program {}", cb_id, this->id);
-    }
-    return this->circular_buffer_by_id_.at(cb_id);
+    const auto it = this->circular_buffer_by_id_.find(cb_id);
+    TT_FATAL(
+        it != this->circular_buffer_by_id_.end(),
+        "No circular buffer with id {} exists in Program {}",
+        cb_id,
+        this->id);
+    return it->second;
 }
 
 std::vector<std::shared_ptr<CircularBufferImpl>> detail::ProgramImpl::circular_buffers_on_core(
@@ -3922,11 +3933,6 @@ uint32_t kernel_text_footprint(const KernelGroup& kernel_group, const ProgramCon
 
 bool detail::ProgramImpl::is_finalized() const { return this->finalized_; }
 void detail::ProgramImpl::set_finalized() { this->finalized_ = true; }
-
-void detail::ProgramImpl::set_program_binary_status(ChipId device_id, ProgramBinaryStatus status) {
-    Inspector::program_set_binary_status(this, device_id, status);
-    this->binaries_on_device_[device_id] = status;
-}
 
 const ProgramTransferInfo& detail::ProgramImpl::get_program_transfer_info() const noexcept {
     return program_transfer_info;

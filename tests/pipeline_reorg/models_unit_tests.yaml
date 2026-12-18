@@ -231,18 +231,18 @@
   team: models
   budget_type: unit
 
-- name: Qwen3.6 unit tests
+- name: Qwen3.8 unit tests
   cmd: |
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_DISABLE_ETH=1
-    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.6-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.6-27B
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.8-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.8-27B
     # Deselections (-k) drop tests subsumed by stricter ones in this leg or dead under CI; see PR 55548 review notes.
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_attention_tp.py
     pytest --timeout 90 models/demos/blackhole/qwen36/tests/test_gdn_tp.py -k "not test_gdn_tp_prefill"
     pytest --timeout 60 models/demos/blackhole/qwen36/tests/test_mlp_tp.py
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_model_tp.py -k "not test_model_tp_decode_batched and not test_model_tp_long_prefill_traced"
-    # test_all_buckets_fit_trace_region is deselected here and runs last on its own budget (see below);
+    # The two device tests for sampling trace replay and capacity run together at the end of this leg.
     # the tests kept here are host-only (monkeypatched, no device), so 120 s is ample.
-    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucket_warmup_compiles_all_widths_before_capture or test_bucket_trace_teardown_releases_all_stores or test_condense_remaps_gdn_before_decode_in_both_sampling_modes or test_decode_warmup_stages_every_width_before_capture or test_decode_warmup_restages_when_num_blocks_changes or test_prefill_warmup_prepares_eagerly_and_only_records_when_traced or test_prefill_prepare_is_idempotent_and_record_requires_it"
+    pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucket_warmup_compiles_all_widths_before_capture or test_bucket_trace_teardown_releases_all_stores or test_condense_rewrites_the_gdn_page_index_before_decode or test_unsupported_device_sampling_fails_at_startup or test_traced_device_sampling_requires_startup_warmup or test_decode_warmup_stages_every_width_before_capture or test_decode_warmup_restages_when_num_blocks_changes or test_prefill_warmup_prepares_eagerly_and_only_records_when_traced or test_prefill_prepare_is_idempotent_and_record_requires_it"
     TT_METAL_TRACE_ALLOC_TRACKING=1 pytest --timeout 900 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_vllm_warmup_leaves_no_late_allocations"
     # MTP speculative decode, single-user and batched (B <= 8); unit-test coverage, e2e runs plain decode.
     # QWEN36_SPEC_TEST_N_LAYERS=8: lossless/determinism hold on a truncated model, and the 8 layers are
@@ -254,22 +254,22 @@
     pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_mtp_tp.py
     QWEN36_SPEC_TEST_N_LAYERS=8 pytest --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_lossless.py
     QWEN36_SPEC_TEST_N_LAYERS=8 pytest --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_determinism.py -k "not (test_spec_decode_is_deterministic and 128)"
-    # Batched spec decode at B=8, K=3 (all 32 verify rows): lossless vs plain, determinism, traced == eager.
-    QWEN36_SPEC_TEST_N_LAYERS=8 pytest --timeout 600 models/demos/blackhole/qwen36/tests/test_spec_batched.py -k "test_spec_batched_lossless and 8"
+    # No test_spec_batched_lossless here: the 8-layer Qwen3.8 accepts no drafts, so it cannot pass on it; losslessness is covered by test_spec_lossless.
     pytest --timeout 120 models/demos/blackhole/qwen36/tests/test_patch_merger.py
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_vision_block.py
     pytest --timeout 300 models/demos/blackhole/qwen36/tests/test_wrapped_model.py
-    # Last on purpose: this test builds the full 64-layer 27B model from /mnt/MLPerf (the trace-region
+    # Last on purpose: test_all_buckets_fit_trace_region builds all 64 layers from /mnt/MLPerf (the trace-region
     # property it proves needs full depth). Passing CI runs took 58-251 s, and the layer load alone
     # ranges 44 s (warm page cache) to >5 min (cold NAS), so 300 s sat below the median. Give it its
     # own budget so a slow load does not also take out the seven files that used to follow it.
-    pytest --timeout 1800 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_all_buckets_fit_trace_region"
-  model: qwen3.6-27b
+    pytest --timeout 1800 models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_bucketed_on_device_sampling_traces or test_all_buckets_fit_trace_region"
+  model: qwen3.8-27b
   model_family: Qwen
   skus:
     bh_quietbox_2:
-      # Passing runs take 33-39 min; a slow /mnt/MLPerf weight load adds several minutes on top.
-      timeout: 45
+      # Longest recent Qwen3.6 run 44 min, plus about 7 min cold weight conversion (cold TT_CACHE_PATH cache), minus the removed
+      # test_spec_batched_lossless; 57 keeps the bh_quietbox_2 unit_tier1 bucket at its 502-min budget.
+      timeout: 57
       tier: 1
   owner_id: U08HL8X1ECD # Aniruddha Tupe
   team: models
@@ -1974,6 +1974,7 @@
       models/tt_dit/tests/models/minimax_h3/test_length_classes_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_adaln_tilerow_minimax_h3.py \
       models/tt_dit/tests/models/minimax_h3/test_h3_adapter_loader_minimax_h3.py \
+      models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py \
       "$VSA[blackhole-vsa_vs_dense-perf_only-15s-1344x768-4x8sp1tp0nl2_ring_is_fsdp0]" \
       "$VSA[blackhole-vsa_vs_dense-perf_only-ref2va-l-15s-4x8sp1tp0nl2_ring_is_fsdp0]"
     run models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py \
@@ -2072,7 +2073,7 @@
     export TT_METAL_WATCHER=30 TT_METAL_WATCHER_APPEND=1
     export TT_METAL_WATCHER_NOINLINE=1 TT_METAL_WATCHER_DISABLE_ETH=1
     export HF_HUB_OFFLINE=1
-    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=120000
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
     export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
     MGD="${TT_METAL_HOME}/tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto"
