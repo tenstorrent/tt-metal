@@ -19,7 +19,7 @@ from .mixer import bind_mixer
 from .wide import Boundary
 
 
-def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control):
+def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, control, profile):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
     layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
@@ -78,6 +78,14 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
+            if profile and batch == 16:
+                layer.stage.batch_profile = ttnn.empty(
+                    [128, 16],
+                    device=mesh,
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
             layer.stage.batch_waves = True
             layer.stage.batch_overlap = overlap
             layer.stage.reset(history.flip(0), state.flip(0))
@@ -104,6 +112,18 @@ def run(b, ckpt, index, folder, batches, depth, striped, flush_cols, overlap, co
         op2, _, _ = bind_mixer(layer, b, 1, res, out, batch)
         us = traced_us(mesh, lambda: (op(), op2()), group=4) / 2
         print(f"layer {index} B{batch} {us:.3f} us")
+        if profile and batch == 16:
+            for rank, t in enumerate(ttnn.get_device_tensors(layer.stage.batch_profile)):
+                raw = ttnn.to_torch(t).long()
+                events = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
+                events -= events[:, 0].amin()
+                for phase, data in [
+                    ("projection", events[:32, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14]]),
+                    ("reader", events[32:80, 1:7]),
+                    ("writer", events[80:128, 1:5]),
+                ]:
+                    print(f"rank {rank} {phase} max us", (data.amax(0) * 10).round().div(10).tolist())
+            layer.stage.batch_profile = None
 
 
 def main():
@@ -114,11 +134,14 @@ def main():
     p.add_argument("--depth", type=int, nargs="+", default=[4])
     p.add_argument("--striped", action="store_true")
     p.add_argument("--flush-cols", action="store_true")
+    p.add_argument("--profile", action="store_true")
     p.add_argument("--head-waves", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if a.profile:
+        a.striped = a.flush_cols = True
     if a.head_waves:
         a.striped = True
     if a.overlap:
@@ -132,7 +155,7 @@ def main():
         for i in a.layers:
             for depth in a.depth:
                 print("depth", depth, "striped", a.striped, flush=True)
-                run(b, ckpt, i, a.folder, a.batches, depth, a.striped, a.flush_cols, a.overlap, a.control)
+                run(b, ckpt, i, a.folder, a.batches, depth, a.striped, a.flush_cols, a.overlap, a.control, a.profile)
     finally:
         ttnn.close_mesh_device(mesh)
 

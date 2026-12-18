@@ -2,6 +2,7 @@
 """Exercise routing, rank exchange and residual updates on real fp32 trajectories."""
 
 import argparse
+from itertools import product
 from pathlib import Path
 
 import torch
@@ -91,6 +92,7 @@ def main():
     p.add_argument("--precise", action="store_true", default=MoE.precise)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
+    p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     a = p.parse_args()
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     MoE.precise = a.precise
@@ -111,7 +113,9 @@ def main():
             print("loading", index)
             layer = MoE(mesh, ckpt, index, a.cache)
             baseline = {}
-            for schedule in a.schedules:
+            for schedule, activation in product(a.schedules, a.row_activation):
+                layer.row_activation = bool(activation)
+                print("row_activation", activation, flush=True)
                 print("schedule", schedule, flush=True)
                 layer.schedule = schedule
                 for pos in a.positions:

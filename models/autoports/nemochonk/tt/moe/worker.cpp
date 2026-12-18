@@ -15,18 +15,7 @@
 constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
 constexpr uint32_t role = get_compile_time_arg_val(0);
 
-void activate() {
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, 0x3d800000);
-    tanh_tile_init();
-    tanh_tile(0);
-    relu_tile_init();
-    relu_tile(0);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 0, 0);
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, 0x43800000);
-}
+#include "activation.hpp"
 
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
@@ -62,11 +51,7 @@ void kernel_main() {
             matmul_init(0, 1);
             tile_regs_acquire();
             dot<0, 1, 24>();
-            activate();
-            uint32_t score = 0;
-            MATH(score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
-            binop_with_scalar_tile_init();
-            mul_unary_tile(0, score);
+            activate_expert();
             emit<16>();
         }
         cb_pop_front(0, 24);

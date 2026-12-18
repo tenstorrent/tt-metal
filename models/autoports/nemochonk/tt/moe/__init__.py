@@ -233,6 +233,7 @@ class MoE:
     profile_workers = False
     precise = True
     correction = True
+    row_activation = False
     tail_tiles = False
     striped = True
     reuse = 64
@@ -301,6 +302,8 @@ class MoE:
             for kernel in kernels:
                 if Path(kernel.kernel_source).parent == HERE and Path(kernel.kernel_source).name != "worker.cpp":
                     kernel.defines = defines
+                if self.row_activation and Path(kernel.kernel_source).name == "worker.cpp":
+                    kernel.defines = [*kernel.defines, ("NEMO_ROW_ACTIVATION", "1")]
                 if self.correction and Path(kernel.kernel_source).name in {
                     "route.cpp",
                     "readout.cpp",

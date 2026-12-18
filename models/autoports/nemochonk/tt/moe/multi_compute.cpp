@@ -14,18 +14,7 @@
 
 #include "multi.hpp"
 
-void activate() {
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, 0x3d800000);
-    tanh_tile_init();
-    tanh_tile(0);
-    relu_tile_init();
-    relu_tile(0);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 0, 0);
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, 0x43800000);
-}
+#include "activation.hpp"
 
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
@@ -160,13 +149,7 @@ void kernel_main() {
                     matmul_init(2, 3);
                     tile_regs_acquire();
                     dot<2, 3, 24>();
-#ifndef NEMO_SKIP_SFPU_PROBE
-                    activate();
-#endif
-                    uint32_t score = 0;
-                    MATH(score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
-                    binop_with_scalar_tile_init();
-                    mul_unary_tile(0, score);
+                    activate_expert();
                     emit<17>();
                 }
                 cb_pop_front(2, 24);

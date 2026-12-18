@@ -80,6 +80,11 @@ class Group:
                 compile_time_args=[role, rows, n],
                 defines=([("NEMO_REUSE", str(reuse))] if reuse and role != SHARED else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
+                + (
+                    [("NEMO_ROW_ACTIVATION", "1")]
+                    if name == "compute" and layer.row_activation and role != LATENT
+                    else []
+                )
                 + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction else []),
                 runtime_args=values,

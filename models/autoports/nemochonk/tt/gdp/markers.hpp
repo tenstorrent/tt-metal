@@ -10,7 +10,7 @@
 // 32-bit timestamps relative to one worker's first event on the same chip.
 struct Markers {
 #ifdef NEMO_PROFILE
-#ifdef NEMO_HELPER_DOWN
+#if defined(NEMO_HELPER_DOWN) || defined(NEMO_TIMED_READER)
     static constexpr uint32_t slot = 55;
 #else
     static constexpr uint32_t slot = 51;

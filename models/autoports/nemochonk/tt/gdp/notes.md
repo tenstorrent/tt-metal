@@ -328,3 +328,7 @@ At 485ccf55bb job 1797573989 T2048 mode 475131 took 3419.095 µs (1.669 µs/toke
 ### Stagger activation loads for ordered K, estimate 0.08 h starting 06:08 UTC
 
 In mode 475131 the 48 cached and 48 uncached K tiles are consecutive. This bursts four reads of 96 KiB into a two-slot CB then stalls the reader during the next column. Instead cache alternating K groups and invert the parity on odd workers, to balance the 32 helper cores. This preserves both accumulation and 712 KiB static capacity. A stream of 36 MiB per worker at 43.2 GB/s has an 874 µs floor at T2048. Four alternating reads per column now have twice the compute window to hide their 2.276 µs minimum latency. Target 2.7–3.0 ms with mode 999419.
+
+### Time the two B16 waves and reduce synchronization, estimate 0.20 h starting 06:10 UTC
+
+At 57699002e0 job 1797574139 head waves passed all byte checks but B16 took 159.179/160.816 µs on layers 0 and 70, similar to 160.815/159.155 µs without grouping. Elapsed 0.14 h including queue. The first release used 32 producers × 48 workers = 1536 atomic notifications. Only 10, 11 and 11 producers touch each of the first three heads, so restrict notifications to actual consumers, reducing this to 512. Also use the B1 pipelining of second state load and output before final transpose while retaining the standard convolution order. Measure the end of both projections, projected arrival at the recurrence and times when state and readout become available. Aim for 140–150 µs per T16 decode layer.

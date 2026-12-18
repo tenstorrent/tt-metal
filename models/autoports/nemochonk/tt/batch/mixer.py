@@ -10,6 +10,7 @@ import ttnn
 from ..attention import Attention
 from ..dense import BF16, coords, flat, stream
 from ..gdp import op as gdp
+from ..gdp.prefill_op import cb
 from ..terminal.head import compute
 
 HERE = Path(__file__).resolve().parent
@@ -25,6 +26,8 @@ def bind_mixer(layer, b, site, res, out, batch):
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
     flush = [("NEMO_FLUSH_COLS", "1")] if waves or overlap or striped and getattr(stage, "flush_cols", False) else []
     early = None
+    profile = getattr(stage, "batch_profile", None) if batch == 16 else None
+    timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
     depth = 4 if sparse else stage.depth
     assert 3 <= depth <= 15
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
@@ -51,17 +54,24 @@ def bind_mixer(layer, b, site, res, out, batch):
         )
         ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
         done = len(ready)
-        if waves:
-            assert len(ready) == 48
-            for kernel in fragment:
-                kernel.defines = [*kernel.defines, ("NEMO_HEAD_WAVES", "1")]
+        if waves or overlap or timing:
             recurring = ttnn.CoreRangeSet(
                 [
                     ttnn.CoreRange(ttnn.CoreCoord(*xy), ttnn.CoreCoord(*xy))
                     for xy in gdp.worker_coords(mesh, batch, involved)
                 ]
             )
-            signals.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
+            if timing:
+                assert striped and len(ready) == 48
+                fragment[0].defines = [*fragment[0].defines, *timing, ("NEMO_TIMED_READER", "1")]
+                fragment[2].defines = [*fragment[2].defines, *timing]
+                mem.extend([cb(recurring, [55], 1, BF16), cb(recurring, [51], 1, BF16)])
+            if waves or overlap:
+                signals.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
+        if waves:
+            assert len(ready) == 48
+            for kernel in fragment:
+                kernel.defines = [*kernel.defines, ("NEMO_HEAD_WAVES", "1"), ("NEMO_PIPELINED", "1")]
         if overlap:
             early = {}
             for h in range(6):
@@ -69,13 +79,6 @@ def bind_mixer(layer, b, site, res, out, batch):
                 early[owner] = (col, ready[h::6])
             for kernel in fragment:
                 kernel.defines = [*kernel.defines, ("NEMO_EARLY_GATE", "1"), ("NEMO_PIPELINED", "1")]
-            grid = ttnn.CoreRangeSet(
-                [
-                    ttnn.CoreRange(ttnn.CoreCoord(*xy), ttnn.CoreCoord(*xy))
-                    for xy in gdp.worker_coords(mesh, batch, involved)
-                ]
-            )
-            signals.append(ttnn.SemaphoreDescriptor(5, ttnn.CoreType.WORKER, grid.merge(workers.cores), 0))
     rows = min(batch, 8)
     groups = batch // rows
     up = layer.cols
@@ -86,7 +89,17 @@ def bind_mixer(layer, b, site, res, out, batch):
     for c, bank, r, vc in workers.assignments:
         idx = layer.logical_stripe(bank * layer.readers + r)
         src = normalized if sparse and 16 <= idx < 22 else b.x
-        gates = ready if waves else []
+        gates = []
+        if waves:
+            # Only notify the users of one or two affected heads.
+            first_column = (idx % 16) * 5 + (3 if idx >= 16 else 0)
+            last_column = first_column + (1 if idx >= 16 else 2)
+            targets = [
+                xy
+                for i, xy in enumerate(ready)
+                if first_column * 32 < (i % 3 + 1) * 784 and (last_column + 1) * 32 > (i % 3) * 784
+            ]
+            gates = [len(targets), *targets]
         if overlap:
             column, recipients = early.get(idx, (0, ()))
             gates = [column, len(recipients), *recipients]
@@ -116,15 +129,19 @@ def bind_mixer(layer, b, site, res, out, batch):
         ]
         if striped:
             cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
+        if timing:
+            cbs.append(workers._cb(51, BF16, 2048, 1))
         writer = ttnn.KernelDescriptor(
             kernel_source=str(gdp.HERE / "striped.cpp" if striped else HERE / "transport.cpp"),
             core_ranges=workers.cores,
-            compile_time_args=[up, down, dk, rows, batch, stage.in_width],
+            compile_time_args=[up, down, dk, rows, batch, stage.in_width]
+            + (ttnn.TensorAccessorArgs(profile).get_compile_time_args() if timing else []),
             runtime_args=wt,
             defines=(
                 [("INDEXER", "1")]
                 if sparse
                 else flush
+                + timing
                 + ([("NEMO_EARLY_GATE", "1")] if overlap else [])
                 + ([("NEMO_HEAD_WAVES", "1")] if waves else [])
             ),

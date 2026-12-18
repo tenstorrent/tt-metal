@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 #include "lanes.hpp"
+#include "markers.hpp"
 
 namespace {
 void clear_tiles(uint32_t base, uint32_t size) {
@@ -11,6 +12,8 @@ void clear_tiles(uint32_t base, uint32_t size) {
 }  // namespace
 
 void kernel_main() {
+    Markers stamps;
+    stamps.mark(0);
     const uint32_t rows = get_arg_val<uint32_t>(8);
     constexpr auto params_args = TensorAccessorArgs<1>();
     constexpr auto hist_args = TensorAccessorArgs<params_args.next_compile_time_args_offset()>();
@@ -103,18 +106,6 @@ void kernel_main() {
                 }
             }
         }
-#ifndef NEMO_HEAD_WAVES
-        if (!u)
-#endif
-        {
-            sc[2048] = w[2880];
-            sc[3072] = w[2881];
-            // Gamma and gate occupy only the output row, the fourth row of each tile.
-            for (uint32_t i = 0; i < 64; ++i) {
-                uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off) = uint32_t(w[2816 + i]) << 16;
-            }
-        }
         if (lane.position <= 0) {
             clear_tiles(get_write_ptr(27), 8 * 4096);
             clear_tiles(src, 6144);
@@ -135,6 +126,19 @@ void kernel_main() {
             cb_reserve_back(25, 6);
         }
 #endif
+#ifndef NEMO_HEAD_WAVES
+        if (!u)
+#endif
+        {
+            sc[2048] = w[2880];
+            sc[3072] = w[2881];
+            // Gamma and gate occupy only the output row, the fourth row of each tile.
+            for (uint32_t i = 0; i < 64; ++i) {
+                uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off) = uint32_t(w[2816 + i]) << 16;
+            }
+        }
+        stamps.mark(1 + u * 3);
         auto publish_gates = [&]() {
             auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
             // beta[3] = 1 for the query. Fill two BF16 values per store.
@@ -167,7 +171,9 @@ void kernel_main() {
 #endif
 #ifdef NEMO_HEAD_WAVES
         if (!u) {
-            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 32);
+            // Reader groups touching columns [0,24], [24,48], [49,73].
+            const uint32_t producers = item % 6 == 0 ? 10 : 11;
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), producers);
         } else
 #else
         if (!u)
@@ -176,6 +182,7 @@ void kernel_main() {
             noc_semaphore_wait(ready, 1);
             noc_semaphore_set(ready, 0);
         }
+        stamps.mark(2 + u * 3);
         noc_async_read(projected + item * 1568, src + 3 * 2048, 1568);
         noc_async_read_barrier();
 #ifdef NEMO_PIPELINED
@@ -221,5 +228,7 @@ void kernel_main() {
         cb_pop_front(23, 1);
         cb_push_back(24, 10);
         cb_push_back(39, 10);
+        stamps.mark(3 + u * 3);
     }
+    stamps.write(params_args, 32 + get_arg_val<uint32_t>(7) * 3 + head);
 }

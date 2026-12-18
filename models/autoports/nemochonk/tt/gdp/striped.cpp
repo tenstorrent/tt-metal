@@ -2,6 +2,7 @@
 // As in batch/dense_writer.cpp, fetch a stripe and share packed tiny tiles.
 // GDP's second projection instead gathers 12 tiles from the mixer leader.
 #include "api/dataflow/dataflow_api.h"
+#include "markers.hpp"
 
 namespace {
 uint64_t remote(uint32_t arg, uint32_t addr) {
@@ -11,6 +12,8 @@ uint64_t remote(uint32_t arg, uint32_t addr) {
 }  // namespace
 
 void kernel_main() {
+    Markers stamps;
+    stamps.mark(0);
     constexpr uint32_t up = get_compile_time_arg_val(0), down = get_compile_time_arg_val(1);
     constexpr uint32_t dk = get_compile_time_arg_val(2), rows = get_compile_time_arg_val(3);
     constexpr uint32_t users = get_compile_time_arg_val(4), width = get_compile_time_arg_val(5);
@@ -58,11 +61,13 @@ void kernel_main() {
         auto complete = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
         noc_semaphore_wait_min(complete, peers + pass * dk);
         cb_push_back(x, kt * groups);
+        stamps.mark(1 + 7 * pass);
 #ifdef NEMO_FLUSH_COLS
         // Count the columns cumulatively to keep all in-flight source
         // tiles resident until the final NoC write barrier.
         for (uint32_t c = 0; c < cols; ++c) {
             cb_wait_front(y, (c + 1) * groups);
+            stamps.mark(2 + 7 * pass + c);
 #ifdef NEMO_EARLY_GATE
             constexpr uint32_t args = first + peers;
             const uint32_t column = pass ? c : (c + get_arg_val<uint32_t>(args)) % up;
@@ -95,8 +100,8 @@ void kernel_main() {
                 // The first three heads occupy columns 0..73 of each row.
                 // Publish these before the other half of W1 has arrived.
                 noc_async_write_barrier();
-                for (uint32_t i = 0; i < 48; ++i) {
-                    noc_semaphore_inc(remote(first + peers + (i + slot) % 48, get_semaphore(5)), 1);
+                for (uint32_t i = 0; i < get_arg_val<uint32_t>(first + peers); ++i) {
+                    noc_semaphore_inc(remote(first + peers + 1 + i, get_semaphore(5)), 1);
                 }
                 noc_async_atomic_barrier();
             }
@@ -131,7 +136,11 @@ void kernel_main() {
 #endif
         noc_async_write_barrier();
         cb_pop_front(y, cols * groups);
+        stamps.mark(7 + 7 * pass);
         noc_semaphore_inc(remote(7, get_semaphore(pass ? 0 : 2)), 1);
         noc_async_atomic_barrier();
     }
+#ifdef NEMO_PROFILE
+    stamps.write(TensorAccessorArgs<6>(), slot);
+#endif
 }
