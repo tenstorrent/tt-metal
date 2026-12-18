@@ -24,6 +24,8 @@ import sys
 
 import yaml
 
+DEPRECATED_TIER = "deprecated"
+
 
 def parse_csv(s):
     return [t.strip() for t in (s or "").split(",") if t.strip()]
@@ -37,14 +39,17 @@ def model_matches(entry_model, model_filter):
 
 
 def expand(tests):
-    """Flatten to (model, sku, tier) rows — one per SKU under each test entry."""
+    """Flatten to (model, sku, tier) rows — one per SKU under each test entry.
+
+    Deprecated legs never reach the matrix, so they neither match nor show up as valid options.
+    """
     rows = []
     for test in tests:
         skus = test.get("skus")
         if not isinstance(skus, dict):
             continue
         for sku, cfg in skus.items():
-            if not isinstance(cfg, dict):
+            if not isinstance(cfg, dict) or cfg.get("tier") == DEPRECATED_TIER:
                 continue
             rows.append({"model": test.get("model"), "sku": sku, "tier": cfg.get("tier")})
     return rows

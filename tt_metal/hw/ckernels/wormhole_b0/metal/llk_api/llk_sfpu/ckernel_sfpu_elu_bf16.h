@@ -77,8 +77,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0);
     TTI_SFPSTORE(0, 0, 3, 2);
     TTI_SFPLOAD(2, 0, 3, 4);
@@ -118,8 +118,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 4);
     TTI_SFPSTORE(0, 0, 3, 6);
     TTI_SFPLOAD(2, 0, 3, 8);
@@ -159,8 +159,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 8);
     TTI_SFPSTORE(0, 0, 3, 0xa);
     TTI_SFPLOAD(2, 0, 3, 0xc);
@@ -200,8 +200,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0xc);
     TTI_SFPSTORE(0, 0, 3, 0xe);
     TTI_SFPLOAD(2, 0, 3, 0x10);
@@ -241,8 +241,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x10);
     TTI_SFPSTORE(0, 0, 3, 0x12);
     TTI_SFPLOAD(2, 0, 3, 0x14);
@@ -282,8 +282,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x14);
     TTI_SFPSTORE(0, 0, 3, 0x16);
     TTI_SFPLOAD(2, 0, 3, 0x18);
@@ -323,8 +323,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x18);
     TTI_SFPSTORE(0, 0, 3, 0x1a);
     TTI_SFPLOAD(2, 0, 3, 0x1c);
@@ -364,8 +364,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x1c);
     TTI_SFPSTORE(0, 0, 3, 0x1e);
     TTI_SFPLOAD(2, 0, 3, 0x20);
@@ -405,8 +405,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x20);
     TTI_SFPSTORE(0, 0, 3, 0x22);
     TTI_SFPLOAD(2, 0, 3, 0x24);
@@ -446,8 +446,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x24);
     TTI_SFPSTORE(0, 0, 3, 0x26);
     TTI_SFPLOAD(2, 0, 3, 0x28);
@@ -487,8 +487,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x28);
     TTI_SFPSTORE(0, 0, 3, 0x2a);
     TTI_SFPLOAD(2, 0, 3, 0x2c);
@@ -528,8 +528,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x2c);
     TTI_SFPSTORE(0, 0, 3, 0x2e);
     TTI_SFPLOAD(2, 0, 3, 0x30);
@@ -569,8 +569,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x30);
     TTI_SFPSTORE(0, 0, 3, 0x32);
     TTI_SFPLOAD(2, 0, 3, 0x34);
@@ -610,8 +610,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x34);
     TTI_SFPSTORE(0, 0, 3, 0x36);
     TTI_SFPLOAD(2, 0, 3, 0x38);
@@ -651,8 +651,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x38);
     TTI_SFPSTORE(0, 0, 3, 0x3a);
     TTI_SFPLOAD(2, 0, 3, 0x3c);
@@ -692,8 +692,8 @@ inline void calculate_elu_bf16_scheduled() {
     TTI_SFPSETCC(0, 3, 0, 0);
     TTI_SFPMOV(0, 11, 0, 0);
     TTI_SFPENCC(3, 0, 0, 0xa);
-    TTI_SFP_STOCH_RND(0, 0, 0, 2, 2, 1);
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 0, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 2, 2, 1);
+    TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, 0, 0, 1);
     TTI_SFPSTORE(2, 0, 3, 0x3c);
     TTI_SFPSTORE(0, 0, 3, 0x3e);
 }

@@ -79,9 +79,8 @@ inline void _init_swiglu_()
 // The body interleaves independent ops from the gate min-clamp, up clip, and
 // sigmoid identities so each dependent SFPMAD/SFPNONLINEAR has unrelated work
 // between it and its consumer. Same instruction count as the serial form;
-// no semantic change. Sigmoid is inlined (rather than calling
-// `_calculate_sigmoid_regs_`) so the up_plus1 SFPADD can hide in the multi-
-// cycle EXP latency.
+// no semantic change. Sigmoid is inlined (rather than called as a helper)
+// so the up_plus1 SFPADD can hide in the multi-cycle EXP latency.
 //
 // LREG layout (lifetimes split across stages — annotations below trace each):
 //   LREG0     : gate (in)     → gate_clamped → final result (before store)

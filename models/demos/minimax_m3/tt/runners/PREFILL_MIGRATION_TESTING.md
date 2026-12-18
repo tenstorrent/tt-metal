@@ -354,11 +354,12 @@ Configuration notes:
 | sentinel | `/tmp/m3_migration_done.sentinel` | `MIGRATION_DONE_FILE` | `migration.done_file` |
 | queues | `/mig_ep1_*` | `PREFILL_MIGRATION_{CMD,TABLE,RESP}_QUEUE` | `migration.{cmd,table,resp}_queue` |
 | slot count | 4 (0,1 → 2,3) | `PREFILL_NUM_USERS` | `workload.num_users` = 2 src |
-| chunk budget | 4 | `PREFILL_STANDALONE_CHUNKED_NCHUNKS` | `num_users` × `chunks` |
 
-`PREFILL_STANDALONE_CHUNKED_NCHUNKS` is the one worth double-checking: the driver never sends a shutdown
-push, so the runner uses that count to know prefill is done before it polls the sentinel. Too low and it
-exits mid-prefill; too high and it blocks on chunks that never come — no PCC either way.
+There is no chunk-budget row: nothing reads `PREFILL_STANDALONE_CHUNKED_NCHUNKS`, and the runner's request
+loop runs until the stream closes. The driver closes it only with `PREFILL_SEND_SHUTDOWN=1`, sent after its
+read-backs; without it terminal B sits in `recv` until you stop it. See
+[Values that must agree across the three processes](../../../common/prefill/docs/PREFILL_MIGRATION_TESTING.md#values-that-must-agree-across-the-three-processes)
+in the common doc.
 
 ---
 
