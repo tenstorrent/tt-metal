@@ -3,8 +3,8 @@
 
 // The upstream normalization distributes every three K tiles to one of
 // 32 helpers. The intermediate activation stays tiled on its producing
-// worker for the lifetime of this program. Both layouts have one 128-row
-// panel per four pages, each page holding 32 rows.
+// worker for the lifetime of this program. Each page holds 32 rows.
+// Resident weights use two-page panels, streamed weights use four.
 void kernel_main() {
     constexpr uint32_t m = get_compile_time_arg_val(0), cols = get_compile_time_arg_val(1);
     constexpr uint32_t chunk = get_compile_time_arg_val(2), workers = 96 / cols;
@@ -12,17 +12,18 @@ void kernel_main() {
     constexpr auto args = TensorAccessorArgs<3>();
     const uint32_t index = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
     const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(2), 6144);
-    static_assert(m == 4 && chunk == 12 && (cols == 3 || cols == 4));
-    const uint32_t hidden_tiles = (rows + 127) / 128 * m * cols;
+    static_assert((m == 4 && chunk == 12 && (cols == 3 || cols == 4)) || (m == 2 && chunk == 24 && cols == 2));
+    constexpr uint32_t batch = 32 * m;
+    const uint32_t hidden_tiles = (rows + batch - 1) / batch * m * cols;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         if (pass) {
             await_input(down);
         }
         const uint32_t width = pass ? cols : 3;
         const uint32_t parts = chunk / width;
-        for (uint32_t start = 0; start < rows; start += 128) {
+        for (uint32_t start = 0; start < rows; start += batch) {
             if (!pass) {
-                const uint32_t last = start / 64 + 2;
+                const uint32_t last = start / 64 + m / 2;
                 await_panel(up, last * 64 <= rows ? last : (rows + 63) / 64);
             }
             for (uint32_t block = 0; block < 96 / chunk; ++block) {
@@ -56,7 +57,7 @@ void kernel_main() {
                     cb_pop_front(16, cols);
                 }
                 publish_panel(down, 1 + start / 64);
-                if (start + 64 < rows) {
+                if (m == 4 && start + 64 < rows) {
                     publish_panel(down, 2 + start / 64);
                 }
             }
