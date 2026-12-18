@@ -117,7 +117,11 @@ def main():
         agree = sum(a == b for a, b in zip(dec_toks, ref_toks))
         print(f"RES greedy agreement {agree}/{K}; decode text {t.decode(dec_toks)!r}; prefill-path text "
               f"{t.decode(ref_toks)!r}", flush=True)
-        # speed: trace the step with on-device position advance
+        # speed: trace the step with on-device position advance (plus_one compiled before the capture, then the
+        # positions restored: a program first seen during capture fails "not yet in program cache")
+        ttnn.plus_one(pos_d, skip_negative_entries=True)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(posv, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                                        mesh_mapper=rep), pos_d)
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         step(tok_d, pos_d, pt_d, logits)
         ttnn.plus_one(pos_d, skip_negative_entries=True)
