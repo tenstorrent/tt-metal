@@ -44,7 +44,8 @@ if [ "$ADAPTER" = stub ]; then
   TRACE_MODE='"trace_mode":"none",'
   export STUB_STATS_PATH=${STUB_STATS_PATH:-/tmp/nemochonk_stub_stats.json}
 else
-  export PYTHONPATH=$M/serving/compat:$ROOT/tt-metal
+  # inside tools/snapjob.sh the frozen snapshot ($SNAP) is imported, not the live working tree
+  export PYTHONPATH=$M/serving/compat:${SNAP:-$ROOT/tt-metal}
   export TT_MODEL_CLASS_OVERRIDES="NemoChonkForCausalLM=models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.generator_vllm:NemoChonkForCausalLM"
   TRACE_MODE=''
 fi

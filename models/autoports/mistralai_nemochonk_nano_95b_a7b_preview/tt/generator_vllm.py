@@ -339,10 +339,9 @@ class NemoChonkForCausalLM:
         else:
             self.n_host += 1
         n = self.n_dev + self.n_host
-        if n == 1 or n % 20 == 0:
-            self._report()
+        self._report(quiet=not (n == 1 or n % 20 == 0))  # file every step (exact per-run deltas), log every 20
 
-    def _report(self):
+    def _report(self, quiet=False):
         n = self.n_dev + self.n_host
         npf = self.n_prefill_dev + self.n_prefill_host
         rec = dict(decode_steps=n, host_sampled=self.n_host, device_sampled=self.n_dev,
@@ -350,7 +349,8 @@ class NemoChonkForCausalLM:
                    prefill_sampled_steps=npf, prefill_host=self.n_prefill_host, prefill_device=self.n_prefill_dev,
                    prefill_device_grammar=self.n_prefill_grammar,
                    prefill_host_share=self.n_prefill_host / max(npf, 1))
-        _log(f"sampling stats {rec}")
+        if not quiet:
+            _log(f"sampling stats {rec}")
         if self.stats_path:
             Path(self.stats_path).write_text(json.dumps(rec))
 

@@ -13,19 +13,25 @@ What it "generates" (greedy, temperature 0), per request, decided when the final
     else an echo of the last user message (so "repeat this verbatim" style checks pass), then EOS.
 Distribution: the scripted token has logit STUB_GAP above 31 pseudo-random distractors (set STUB_GAP=40 for a
 near-deterministic stream at temperature 1; the default 7 gives ~93% on the script so sampling tests vary).
-Sampling on device is emulated on the CPU (top-k <= 32, top-p, temperature, per-request seed + position); anything
-else (penalties, top_k > 32 or unset with temperature > 0, min_p ...) arrives as host sampling and the stub returns
-logits. Counters of host-sampled vs device-sampled decode steps are logged every 20 steps and written to
-$STUB_STATS_PATH (json) so the "share of decode steps sampled on the host" can be reported.
+Sampling on device is emulated on the CPU exactly as tt/generator.py + TTSampling do it (emulate_device_sample):
+vLLM grammar bitmask applied to the full logits (-inf), top-32 candidates, min_p on the candidates relative to their
+max (after temperature), top-k <= 32, temperature, top-p, per-request seed + position. The device-grammar contract is
+implemented like the real adapter (deferred decode and deferred final-prefill sampling). Anything else (penalties,
+top_k > 32 or unset with temperature > 0, logit_bias, ...) arrives as host sampling and the stub returns logits.
+Counters of host- vs device-sampled decode and prefill steps are logged every 20 steps and written to
+$STUB_STATS_PATH (json) so the "share of steps sampled on the host" can be reported.
 Env: NEMOCHONK_SNAPSHOT (tekken.json location), STUB_GAP, STUB_STATS_PATH, STUB_MAX_TOKENS, STUB_STEP_MS (fake
-per-step latency), STUB_PREFIX_CACHING=1 (declare prefix caching).
+per-step latency), STUB_LEAK=1 (echo scripts try to emit [INST]/[SYSTEM_PROMPT]/<pad> mid-content), STUB_PREFIX_CACHING=1 (declare prefix caching), STUB_DEVICE_GRAMMAR=0 / STUB_DEVICE_MIN_P=0 (declare
+the capability off: the previous host routing, for host-vs-device comparisons).
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -60,6 +66,43 @@ def _load_params() -> dict:
     return json.loads((Path(SNAPSHOT) / "params.json").read_text())
 
 
+def unpack_bitmask_row(words: torch.Tensor, vocab: int) -> torch.Tensor:
+    """vLLM/xgrammar packing: word w bit j (LSB first) allows token 32*w + j. Returns bool [vocab]."""
+    w = torch.as_tensor(words, dtype=torch.int32).to(torch.int64) & 0xFFFFFFFF
+    bits = (w.unsqueeze(-1) >> torch.arange(32, dtype=torch.int64)) & 1
+    return bits.reshape(-1)[:vocab].bool()
+
+
+def device_candidates(logits, temp, top_k, top_p, min_p=0.0, allowed=None, bound=32):
+    """The device sampler's distribution for one row (tt/generator.py set_sampling + TTSampling): returns
+    (candidate token ids, probabilities). Greedy (temp 0 / top_k 1) -> one candidate."""
+    x = logits.float().clone()
+    if allowed is not None:
+        x = x.masked_fill(~allowed, float("-inf"))
+    if temp is None or temp == 0 or (top_k is not None and int(top_k) == 1):
+        return x.argmax().reshape(1), torch.ones(1)
+    k = max(1, min(int(top_k), bound)) if top_k and top_k > 0 else bound
+    vals, idx = torch.topk(x, bound)  # the candidate set the sampler sees
+    if min_p and min_p > 0:  # TTSampling._apply_min_p: logit - max >= T ln(min_p)
+        vals = vals.masked_fill(vals - vals[0] < float(temp) * math.log(min_p), float("-inf"))
+    vals, idx = vals[:k], idx[:k]
+    probs = torch.softmax(vals / float(temp), -1)
+    if top_p is not None and top_p < 1.0:
+        csum = torch.cumsum(probs, -1)
+        probs = probs * ((csum - probs) < top_p)
+        probs = probs / probs.sum()
+    return idx, probs
+
+
+@dataclass
+class _Deferred:
+    kind: str
+    positions: list
+    slots: list = field(default_factory=list)
+    rows: list = field(default_factory=list)
+    consumed: bool = False
+
+
 class NemoChonkStubForCausalLM:
     """Registered as TTNemoChonkForCausalLM through TT_MODEL_CLASS_OVERRIDES."""
 
@@ -72,6 +115,9 @@ class NemoChonkStubForCausalLM:
         "supports_original_prompt_lens": True,
         "supports_prefill_sampling_mask": True,
         "max_device_top_k": 32,
+        "supports_device_grammar": os.environ.get("STUB_DEVICE_GRAMMAR", "1") == "1",
+        "supports_device_grammar_prefill": os.environ.get("STUB_DEVICE_GRAMMAR", "1") == "1",
+        "supports_device_min_p": os.environ.get("STUB_DEVICE_MIN_P", "1") == "1",
         # real model: add "fabric_config" here (FABRIC_1D_RING) -- the stub has no fabric
     }
     decode_input_update_contract = 1
@@ -126,6 +172,13 @@ class NemoChonkStubForCausalLM:
         self.n_host_steps = 0
         self.n_dev_steps = 0
         self.n_prefill = 0
+        self.n_prefill_host = 0
+        self.n_prefill_dev = 0
+        self.n_prefill_grammar = 0
+        self.n_grammar = 0
+        self._pending = None
+        self._failed = None
+        self.device_grammar_enabled = False
         self.last_sampling = None
         self.model_capabilities = dict(type(self).model_capabilities)
         logger.info("NemoChonk stub adapter up: batch=%d max_seq_len=%s vocab=%s", max_batch_size, max_seq_len,
@@ -169,7 +222,12 @@ class NemoChonkStubForCausalLM:
         colon = self._enc(":")[-1]
         if colon in user and user.count(colon) >= 1 and "exactly" in self.tok.decode(user):
             user = user[len(user) - user[::-1].index(colon) :]  # 'repeat exactly: <sentence>' -> the sentence only
-        out += user[:256]
+        user = user[:256]
+        if os.environ.get("STUB_LEAK") == "1" and len(user) > 2:
+            # grammar test: try to emit special tokens inside the content ([INST], [SYSTEM_PROMPT], <pad>); the mistral
+            # grammar must forbid them, identically on the host and the device grammar paths
+            user = user[:2] + [INST, 17, 11] + user[2:]
+        out += user
         return out + [EOS]
 
     def _scripted_token(self, slot: int, k: int) -> tuple[int, bool]:
@@ -189,16 +247,10 @@ class NemoChonkStubForCausalLM:
         row[tok] = self.gap + (10.0 if (tok < 64 or past_end) else 0.0)
         return row
 
-    def _sample_row(self, logits: torch.Tensor, temp, top_k, top_p, seed, position) -> int:
-        if temp is None or temp == 0:
-            return int(logits.argmax())
-        k = max(1, min(int(top_k), 32)) if top_k and top_k > 0 else 32
-        vals, idx = torch.topk(logits.float() / float(temp), k)
-        probs = torch.softmax(vals, -1)
-        if top_p is not None and top_p < 1.0:
-            csum = torch.cumsum(probs, -1)
-            probs = probs * ((csum - probs) < top_p)
-            probs = probs / probs.sum()
+    def _sample_row(self, logits: torch.Tensor, temp, top_k, top_p, seed, position, min_p=0.0, allowed=None) -> int:
+        idx, probs = device_candidates(logits, temp, top_k, top_p, min_p, allowed)
+        if idx.numel() == 1:
+            return int(idx[0])
         g = torch.Generator()
         if seed is not None:
             g.manual_seed((int(seed) % (2**31 - 1)) + int(position))
@@ -206,19 +258,74 @@ class NemoChonkStubForCausalLM:
             g.manual_seed(int(torch.randint(0, 2**31 - 1, ())))
         return int(idx[torch.multinomial(probs, 1, generator=g)])
 
-    def _sample(self, rows_logits, sp, positions):
+    def _sample(self, rows_logits, sp, positions, bitmask=None):
         n = len(rows_logits)
         def pick(name, i, default):
-            v = getattr(sp, name)
+            v = getattr(sp, name, None)
             return v[i] if isinstance(v, list) else default
-        out = [self._sample_row(rows_logits[i], pick("temperature", i, 0.0), pick("top_k", i, 0),
-                                pick("top_p", i, 1.0), pick("seed", i, None), positions[i]) for i in range(n)]
+        out = []
+        for i in range(n):
+            allowed = None
+            if bitmask is not None and i < bitmask.shape[0]:
+                allowed = unpack_bitmask_row(bitmask[i], VOCAB)
+            out.append(self._sample_row(rows_logits[i], pick("temperature", i, 0.0), pick("top_k", i, 0),
+                                        pick("top_p", i, 1.0), pick("seed", i, None), positions[i],
+                                        pick("min_p", i, 0.0) or 0.0, allowed))
         return torch.tensor(out, dtype=torch.int32).reshape(n, 1)
+
+    # --- device grammar contract (same shape as tt/generator_vllm.py) -----------------------------------------------
+    def enable_device_grammar(self):
+        self.device_grammar_enabled = True
+
+    def _validate_deferred(self, payload, kind, sampling_params, grammar_bitmask):
+        if self._failed:
+            raise RuntimeError(f"stub failed during deferred sampling: {self._failed}")
+        if not isinstance(payload, _Deferred) or payload.kind != kind or payload.consumed or payload is not self._pending:
+            raise RuntimeError(f"stale or foreign deferred {kind} payload")
+        lp = getattr(sampling_params, "enable_log_probs", None)
+        if lp is not None and any(bool(x) for x in (lp if isinstance(lp, list) else [lp])):
+            raise ValueError("deferred device sampling does not support logprobs")
+        if grammar_bitmask is not None:
+            gb = grammar_bitmask
+            if not isinstance(gb, torch.Tensor) or gb.dtype != torch.int32 or gb.dim() != 2 or \
+                    gb.shape[1] != (VOCAB + 31) // 32 or gb.shape[0] > 32:
+                raise ValueError(f"bad grammar bitmask {getattr(gb, 'shape', None)} {getattr(gb, 'dtype', None)}")
+            if not bool((gb != 0).any(dim=1).all()):
+                raise ValueError("grammar bitmask has a row with no allowed token")
+
+    def sample_deferred_decode(self, payload, sampling_params=None, *, grammar_bitmask=None):
+        self._validate_deferred(payload, "decode", sampling_params, grammar_bitmask)
+        payload.consumed, self._pending = True, None
+        try:
+            out = self._sample(payload.rows, sampling_params, payload.positions, grammar_bitmask)
+            if grammar_bitmask is not None:
+                self.n_grammar += 1
+            self._count(device=True)
+            return out
+        except Exception as e:
+            self._failed = repr(e)
+            raise
+
+    def sample_deferred_prefill(self, payload, sampling_params=None, *, grammar_bitmask=None):
+        self._validate_deferred(payload, "prefill", sampling_params, grammar_bitmask)
+        payload.consumed, self._pending = True, None
+        try:
+            out = self._sample(payload.rows, sampling_params, payload.positions, grammar_bitmask)
+            self.n_prefill_dev += 1
+            if grammar_bitmask is not None:
+                self.n_prefill_grammar += 1
+            return out
+        except Exception as e:
+            self._failed = repr(e)
+            raise
 
     # --- plugin entry points ----------------------------------------------------------------------------------------
     def prefill_forward(self, tokens, start_pos, prompt_lens, page_table, kv_cache, enable_trace=False,
                         empty_slots=None, sampling_params=None, original_prompt_lens=None,
-                        prefill_sampling_mask=None, page_tables_per_layer=None, **kwargs):
+                        prefill_sampling_mask=None, page_tables_per_layer=None, defer_device_sampling=False,
+                        **kwargs):
+        if self._pending is not None:
+            raise RuntimeError("a deferred forward is still awaiting its sample call")
         B = tokens.shape[0]
         slots = list(range(B)) if empty_slots is None else list(empty_slots)
         starts = [int(x) for x in start_pos]
@@ -237,15 +344,24 @@ class NemoChonkStubForCausalLM:
                 self.prompt_len[slot] = origs[i]
             tok0, past = self._scripted_token(slot, 0) if mask[i] else (EOS, True)
             rows.append(self._logits_row(tok0, ends[i] - 1, past))
+        if defer_device_sampling:
+            self._pending = _Deferred("prefill", [e - 1 for e in ends], slots=slots, rows=rows)
+            return self._pending
         if sampling_params is not None:
+            self.n_prefill_dev += 1
             return self._sample(rows, sampling_params, [e - 1 for e in ends])
+        self.n_prefill_host += 1
         return torch.stack(rows).reshape(B, 1, VOCAB)
 
     def decode_forward(self, tokens, start_pos, page_table, kv_cache, enable_trace=True, read_from_device=True,
                        sampling_params=None, reload_inputs=True, reload_page_table=False,
                        reload_sampling_params=True, reset_sampling_state=True, slot_remap=None,
-                       page_tables_per_layer=None, prompt_tokens=None, output_tokens=None, **kwargs):
-        global HOST_STEPS, DEV_STEPS
+                       page_tables_per_layer=None, prompt_tokens=None, output_tokens=None,
+                       defer_device_sampling=False, **kwargs):
+        if self._failed:
+            raise RuntimeError(f"stub failed during deferred sampling: {self._failed}")
+        if self._pending is not None:
+            raise RuntimeError("a deferred forward is still awaiting its sample call")
         if "reset_batch" in kwargs:
             raise TypeError("decode_input_update_contract=1 requires reload_inputs, not reset_batch")
         if reset_sampling_state and not reload_inputs:
@@ -268,24 +384,38 @@ class NemoChonkStubForCausalLM:
             k = pos[i] - self.prompt_len[i] + 1
             tok_k, past = self._scripted_token(i, k)
             rows.append(self._logits_row(tok_k, pos[i], past))
+        if defer_device_sampling:
+            if sampling_params is not None or read_from_device:
+                raise ValueError("defer_device_sampling: no sampling_params, read_from_device=False")
+            self._pending = _Deferred("decode", pos, rows=rows)
+            return self._pending
         if sampling_params is not None:
+            out = self._sample(rows, sampling_params, pos)
+        else:
+            out = torch.stack(rows).reshape(B, 1, VOCAB)
+        self._count(device=sampling_params is not None)
+        return self.process_decode_output_host(out, is_tokens=sampling_params is not None) if read_from_device else out
+
+    def _count(self, device):
+        global HOST_STEPS, DEV_STEPS
+        if device:
             self.n_dev_steps += 1
             DEV_STEPS += 1
-            out = self._sample(rows, sampling_params, pos)
         else:
             self.n_host_steps += 1
             HOST_STEPS += 1
-            out = torch.stack(rows).reshape(B, 1, VOCAB)
-        n = self.n_dev_steps + self.n_host_steps
-        if n % 20 == 0 or n == 1:
-            self._report()
-        return self.process_decode_output_host(out, is_tokens=sampling_params is not None) if read_from_device else out
+        self._report(quiet=(self.n_dev_steps + self.n_host_steps) % 20 != 0)
 
-    def _report(self):
+    def _report(self, quiet=False):
         n = self.n_dev_steps + self.n_host_steps
+        npf = self.n_prefill_dev + self.n_prefill_host
         rec = dict(decode_steps=n, host_sampled=self.n_host_steps, device_sampled=self.n_dev_steps,
-                   host_share=self.n_host_steps / max(n, 1), prefill_calls=self.n_prefill)
-        logger.info("stub stats %s", rec)
+                   host_share=self.n_host_steps / max(n, 1), device_grammar_steps=self.n_grammar,
+                   prefill_calls=self.n_prefill, prefill_sampled_steps=npf, prefill_host=self.n_prefill_host,
+                   prefill_device=self.n_prefill_dev, prefill_device_grammar=self.n_prefill_grammar,
+                   prefill_host_share=self.n_prefill_host / max(npf, 1))
+        if not quiet:
+            logger.info("stub stats %s", rec)
         if self.stats_path:
             Path(self.stats_path).write_text(json.dumps(rec))
 

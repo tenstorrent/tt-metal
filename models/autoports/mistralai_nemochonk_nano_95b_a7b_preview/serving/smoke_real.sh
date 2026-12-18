@@ -1,11 +1,25 @@
 #!/bin/bash
 # One device job: start the real server, wait until ready, run a few requests (and optionally the API tests), stop it.
-#   LANE=all bash tools/snapjob.sh smoke 2400 900 -- bash serving/smoke_real.sh [api]
+#   LANE=all bash tools/snapjob.sh smoke 2400 900 -- bash serving/smoke_real.sh [api|prefix|sampling]
+# sampling: device sampler test (min_p + grammar, eager + traced) before the server; then chat traffic under the card
+# setup (both mistral parsers) in temp0 / topk / card_k32 modes (every decode and prefill step must be device-sampled)
+# and one host-sampled card-recipe run (top_k unset) that records the min_p mass beyond rank 32 (NEMOCHONK_MINP_PROBE).
 set -u
 ROOT=/home/ttuser/bringup-nemochonk-claude
 M=$ROOT/tt-metal/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview
 PORT=$(python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1])")
 export PORT NEMOCHONK_STATS_PATH=${NEMOCHONK_STATS_PATH:-$ROOT/runs/nemochonk-claude/stats_smoke.json}
+source $ROOT/tt-metal/python_env/bin/activate
+if [ "${1:-}" = sampling ]; then
+  # isolate sampling from prefix caching (separately validated by the prefix mode)
+  export PREFIX_CACHING=${PREFIX_CACHING:-0} NEMOCHONK_PREFIX_CACHING=${NEMOCHONK_PREFIX_CACHING:-0}
+  OUT=$ROOT/runs/nemochonk-claude/sampling/real_$(date -u +%H%M)
+  mkdir -p $OUT
+  export NEMOCHONK_STATS_PATH=$OUT/stats.json NEMOCHONK_MINP_PROBE=$OUT/minp_probe.jsonl
+  echo "[smoke] sampler device test"
+  (cd ${SNAP:-$ROOT/tt-metal} && timeout 900 python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_sampler_card) 2>&1 \
+    | grep -E "^(ok|FAIL|RESULT)" | tee $OUT/sampler_card.txt
+fi
 bash $M/serving/serve.sh &
 SPID=$!
 trap 'kill -INT $SPID 2>/dev/null; sleep 20; kill -KILL $SPID 2>/dev/null' EXIT
@@ -17,7 +31,7 @@ done
 echo "[smoke] server ready on $PORT after $((i*10)) s"
 req() { curl -s -m 900 http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' -d "$1"; echo; }
 t0=$(date +%s.%N)
-req '{"model":"mistralai/NemoChonk-Nano-95B-A7B-Preview","messages":[{"role":"user","content":"What is 17 * 23? Answer with the number only."}],"max_tokens":64,"temperature":0,"reasoning_effort":"none"}' | python3 -c "import json,sys;d=json.load(sys.stdin);print('[smoke] A', repr(d['choices'][0]['message']), d['usage'])" 2>&1
+req '{"model":"mistralai/NemoChonk-Nano-95B-A7B-Preview","messages":[{"role":"user","content":"What is 17 * 23? Answer with the number only."}],"max_tokens":64,"temperature":0,"reasoning_effort":"low"}' | python3 -c "import json,sys;d=json.load(sys.stdin);print('[smoke] A', repr(d['choices'][0]['message']), d['usage'])" 2>&1
 t1=$(date +%s.%N); echo "[smoke] A took $(echo "$t1-$t0"|bc) s"
 req '{"model":"mistralai/NemoChonk-Nano-95B-A7B-Preview","messages":[{"role":"user","content":"Name three primary colors."}],"max_tokens":200,"temperature":0.7,"top_k":20,"seed":7,"reasoning_effort":"low"}' | python3 -c "import json,sys;d=json.load(sys.stdin);m=d['choices'][0]['message'];print('[smoke] B reasoning', repr((m.get('reasoning') or m.get('reasoning_content') or '')[:300]));print('[smoke] B content', repr(m['content'][:300]), d['usage'])" 2>&1
 t2=$(date +%s.%N); echo "[smoke] B took $(echo "$t2-$t1"|bc) s"
@@ -28,4 +42,23 @@ if [ "${1:-}" = prefix ]; then
 fi
 if [ "${1:-}" = api ]; then
   bash $M/tools/api_tests.sh $PORT mistralai/NemoChonk-Nano-95B-A7B-Preview $ROOT/runs/nemochonk-claude/api_$(date +%H%M) 2>&1 | tail -30
+fi
+if [ "${1:-}" = sampling ]; then
+  CHK="python3 $M/serving/card_sampling_check.py --url http://127.0.0.1:$PORT --model mistralai/NemoChonk-Nano-95B-A7B-Preview --stats $NEMOCHONK_STATS_PATH --long-words 1500"
+  $CHK --mode temp0 --repeats 2 --max-tokens 24 --out $OUT/temp0.json 2>&1 | tail -3
+  $CHK --mode topk --repeats 1 --max-tokens 24 --out $OUT/topk.json 2>&1 | tail -3
+  $CHK --mode card_k32 --repeats 1 --max-tokens 24 --out $OUT/card_k32.json 2>&1 | tail -3
+  # top_k unset + min_p: host-sampled by design (no server default top_k); the probe reads the real logits
+  $CHK --mode card --repeats 1 --max-tokens 48 --allow-host --out $OUT/card_host_probe.json 2>&1 | tail -2
+  python3 - $NEMOCHONK_MINP_PROBE <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+if rows:
+    s = sorted(r["minp_mass_beyond"] for r in rows)
+    over = sum(r["survivors"] > 32 for r in rows)
+    print(f"[smoke] min_p=0.005 probe: {len(rows)} rows, survivors>32 in {over}, mass beyond rank 32 of the min_p "
+          f"distribution: mean {sum(s)/len(s):.3e} p99 {s[int(0.99*(len(s)-1))]:.3e} max {s[-1]:.3e}; "
+          f"full-softmax mass beyond 32: mean {sum(r['full_mass_beyond'] for r in rows)/len(rows):.3e}")
+PY
+  cat "$NEMOCHONK_STATS_PATH"; echo
 fi

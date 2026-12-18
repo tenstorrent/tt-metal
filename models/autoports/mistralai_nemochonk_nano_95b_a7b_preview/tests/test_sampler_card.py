@@ -1,0 +1,208 @@
+"""Device test (1x4 ring, device job): the NemoChonk device sampler (tt/generator.py QB2Sampling = TTSampling over 4
+chips, logits bf16 [1,1,32,65536] per chip) with min_p and the vLLM grammar bitmask, eager and traced.
+
+  python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_sampler_card
+Checks:
+  greedy      k=1 rows return the host argmax (with and without a mask)
+  min_p       support of the draws == {tokens with logit - max >= T ln(min_p)} at several T / min_p, boundary tokens
+              included/excluded; empirical frequencies match the host distribution (vLLM order: grammar, temperature,
+              min_p, top-k, top-p) within 5 sigma
+  grammar     draws only from allowed tokens on every chip shard; mask + min_p combined (max over allowed tokens)
+  traced      sampler step captured once (grammar on), replayed with new masks/params: same checks
+Exit 1 on any failure.
+"""
+from __future__ import annotations
+
+import math
+import sys
+from types import SimpleNamespace
+
+import torch
+
+import ttnn
+from models.common.tt_ccl import TT_CCL
+
+from ..tt.common import close_mesh, open_mesh
+from ..tt.generator import QB2Sampling
+
+V = 262144
+ROWS = 32
+FAIL = []
+
+
+def check(cond, msg):
+    print(("ok   " if cond else "FAIL ") + msg, flush=True)
+    if not cond:
+        FAIL.append(msg)
+
+
+def pack(allowed: torch.Tensor) -> torch.Tensor:
+    """bool [rows, V] -> vLLM packed int32 [rows, V/32] (word w bit j = token 32w+j)."""
+    bits = allowed.reshape(allowed.shape[0], -1, 32).to(torch.int64) << torch.arange(32)
+    w = bits.sum(-1)
+    return torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
+
+
+def host_dist(row, temp, k, p, min_p, allowed):
+    x = row.float().clone()
+    if allowed is not None:
+        x[~allowed] = float("-inf")
+    x = x / temp
+    pr = torch.softmax(x, -1)
+    if min_p > 0:
+        x[pr < min_p * pr.max()] = float("-inf")
+    vals, idx = torch.topk(x, k)
+    pr = torch.softmax(vals, -1)
+    if p < 1.0:
+        c = torch.cumsum(pr, -1)
+        pr = pr * ((c - pr) < p)
+        pr = pr / pr.sum()
+    return {int(i): float(q) for i, q in zip(idx, pr) if q > 0}
+
+
+class Harness:
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.ccl = TT_CCL(mesh)
+        args = SimpleNamespace(
+            vocab_size=V, padded_vocab_size=V, max_batch_size=ROWS, max_top_k=32, cluster_shape=tuple(mesh.shape),
+            pad_logits_to_power_of_2=True,
+            model_config={"SAMPLING_AG_CONFIG": {"allow_force_argmax": False, "num_links": 2,
+                                                 "topology": ttnn.Topology.Ring}})
+        self.s = QB2Sampling(mesh, self.ccl, args)
+        self.s.enable_min_p()
+        self.s.enable_device_grammar()
+        self.logits = ttnn.empty((1, 1, ROWS, V // 4), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                 memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.tok = ttnn.from_torch(torch.zeros(1, 1, 1, ROWS, dtype=torch.int32), dtype=ttnn.uint32,
+                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        self.trace = None
+
+    def set_logits(self, x):
+        host = ttnn.from_torch(x.reshape(1, 1, ROWS, V).to(torch.bfloat16), dtype=ttnn.bfloat16,
+                               layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=3))
+        ttnn.copy_host_to_device_tensor(host, self.logits)
+
+    def set_params(self, k, p, temp, min_p, seeds):
+        k = torch.tensor(k, dtype=torch.int64)
+        temp = torch.tensor(temp, dtype=torch.float32)
+        p = torch.tensor(p, dtype=torch.float32)
+        greedy = temp == 0
+        k = torch.where(greedy, 1, k)
+        p = torch.where(greedy, 0.0, p)
+        temp = torch.where(greedy, 1.0, temp)
+        self.s.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=torch.tensor(min_p, dtype=torch.float32))
+        host = ttnn.from_torch(torch.tensor(seeds, dtype=torch.int32), dtype=ttnn.uint32,
+                               layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+        ttnn.copy_host_to_device_tensor(host, self.s.seeds_tt_tensor)
+
+    def _step(self, grammar):
+        self.s(self.logits, tt_out_tok=self.tok, apply_grammar=grammar)
+        ttnn.plus_one(self.s.seeds_tt_tensor)
+
+    def sample(self, grammar, traced=False):
+        if traced:
+            if self.trace is None:
+                self._step(True)  # compile
+                ttnn.synchronize_device(self.mesh)
+                tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                self._step(True)
+                ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
+                self.trace = tid
+            ttnn.execute_trace(self.mesh, self.trace, cq_id=0, blocking=True)
+        else:
+            self._step(grammar)
+        return ttnn.to_torch(ttnn.get_device_tensors(self.tok)[0]).flatten().to(torch.int64)
+
+
+def scenario(h, traced, label):
+    g = torch.Generator().manual_seed(5 if traced else 3)
+    x = torch.randn(ROWS, V, generator=g) * 1.5 - 8.0
+    # ten structured candidates spread over the four vocab shards (65536 per chip)
+    cand = torch.tensor([i * 26111 + 123 for i in range(10)])
+    vals = torch.tensor([10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0])
+    x[:, cand] = vals
+    h.set_logits(x)
+    xb = x.to(torch.bfloat16).float()
+    # per-row configs: (temp, k, p, min_p, masked)
+    cfg = []
+    for r in range(ROWS):
+        grp = r // 4
+        cfg.append([(0.0, 1, 1.0, 0.0, False), (1.0, 32, 1.0, 0.05, False), (2.0, 32, 1.0, 0.05, False),
+                    (1.0, 32, 1.0, 0.005, False), (1.0, 20, 0.9, 0.0, False), (1.0, 32, 1.0, 0.0, True),
+                    (1.0, 32, 1.0, 0.05, True), (0.0, 1, 1.0, 0.0, True)][grp])
+    allowed = torch.ones(ROWS, V, dtype=torch.bool)
+    allow_set = torch.zeros(V, dtype=torch.bool)
+    allow_set[cand[[3, 4, 9]]] = True
+    allow_set[7] = True  # an ordinary token, low logit
+    for r, c in enumerate(cfg):
+        if c[4]:
+            allowed[r] = allow_set
+    use_mask = any(c[4] for c in cfg)
+    h.s.update_grammar_bitmask(pack(allowed))
+    h.set_params([c[1] for c in cfg], [c[2] for c in cfg], [c[0] for c in cfg], [c[3] for c in cfg],
+                 [1000 + 7919 * r for r in range(ROWS)])
+    draws = [[] for _ in range(ROWS)]
+    n_iter = 48
+    for _ in range(n_iter):
+        t = h.sample(grammar=use_mask, traced=traced)
+        for r in range(ROWS):
+            draws[r].append(int(t[r]))
+    for grp in range(8):
+        rows = range(grp * 4, grp * 4 + 4)
+        temp, k, p, mp, masked = cfg[grp * 4]
+        dist = host_dist(xb[grp * 4], temp if temp > 0 else 1.0, 1 if temp == 0 else k, p, mp,
+                         allowed[grp * 4] if masked else None)
+        if temp == 0:
+            exp = max(dist, key=dist.get)
+            got = {d for r in rows for d in draws[r]}
+            check(got == {exp}, f"{label} greedy masked={masked}: draws {sorted(got)} == argmax {exp}")
+            continue
+        support = set(dist)
+        got = [d for r in rows for d in draws[r]]
+        extra = set(got) - support
+        check(not extra, f"{label} T={temp} k={k} p={p} min_p={mp} masked={masked}: draws within host support "
+                         f"({len(support)} tokens){' extra ' + str(sorted(extra)[:5]) if extra else ''}")
+        n = len(got)
+        worst = 0.0
+        for tok, q in dist.items():
+            c = sum(1 for d in got if d == tok)
+            sd = math.sqrt(max(n * q * (1 - q), 1e-9))
+            worst = max(worst, abs(c - n * q) / sd)
+        check(worst < 5.0, f"{label} T={temp} min_p={mp} masked={masked}: frequencies vs host distribution, worst "
+                           f"{worst:.2f} sigma (n={n})")
+    # explicit boundary statements for the min_p rows
+    b1 = {int(cand[i]) for i in range(3)}  # T=1, min_p .05: keep logit >= 10 - 2.996 -> 10, 9, 8 (7 is out)
+    got1 = {d for r in range(4, 8) for d in draws[r]}
+    check(got1 <= b1 and int(cand[3]) not in got1, f"{label} T=1 min_p=0.05 boundary: {sorted(got1)} within {sorted(b1)}")
+    b2 = {int(cand[i]) for i in range(6)}  # T=2: keep >= 10 - 5.99 -> 10..5 (4 is out at -6)
+    got2 = {d for r in range(8, 12) for d in draws[r]}
+    check(got2 <= b2 and int(cand[6]) not in got2, f"{label} T=2 min_p=0.05 boundary: {sorted(got2)} within {sorted(b2)}")
+    b3 = {int(cand[3]), int(cand[4])}  # mask {7,6,1,tok7}, min_p .05 T=1: max 7 -> keep >= 4.004: 7, 6
+    got3 = {d for r in range(24, 28) for d in draws[r]}
+    check(got3 <= b3, f"{label} mask + min_p: {sorted(got3)} within {sorted(b3)}")
+
+
+def main():
+    mesh = open_mesh()
+    try:
+        h = Harness(mesh)
+        scenario(h, traced=False, label="eager")
+        scenario(h, traced=True, label="traced")
+        # traced replay picks up a new mask: allow only token 7 for every row
+        only7 = torch.zeros(ROWS, V, dtype=torch.bool)
+        only7[:, 7] = True
+        h.s.update_grammar_bitmask(pack(only7))
+        t = h.sample(grammar=True, traced=True)
+        check(bool((t == 7).all()), f"traced replay with a new mask (only token 7): {sorted(set(t.tolist()))}")
+        if h.trace is not None:
+            ttnn.release_trace(mesh, h.trace)
+    finally:
+        close_mesh(mesh)
+    print("RESULT", "FAIL" if FAIL else "PASS", f"({len(FAIL)} failures)")
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
