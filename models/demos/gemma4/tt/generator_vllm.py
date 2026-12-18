@@ -7080,10 +7080,8 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         "supports_sample_on_device": True,
         # The spec rails do not implement deferred grammar sampling.
         "supports_device_grammar": False,
-        # This speculative adapter keeps its 32-candidate sampler without
-        # advertising a top-k or penalty bound. The ordinary adapter sets
-        # instance limits separately in _configure_vllm_sampling. _mtp_propose
-        # drafts only rows whose sampling an argmax_ids verify can certify.
+        # The MTP adapter uses the bounded sampler even on ordinary decode.
+        "max_device_top_k": 32,
         # Asynchronous scheduling (contract s.4c). ``supports_async_decode`` is
         # the base's env-gated declaration (GEMMA4_SUPPORTS_ASYNC_DECODE): the
         # ordinary steps of this class are the base's resident traced decode,

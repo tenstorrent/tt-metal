@@ -87,7 +87,9 @@ plus `apply_decode_state(...)`.
 
 ## Param Distribution API
 
-**`SamplingParams`**: Canonical dataclass for sampling parameters (temp, top_k, top_p, penalties, seed, log_probs). Import from `models.common.sampling`. vLLM has its own duck-type-compatible `TTSamplingParams`.
+**`SamplingParams`** carries temperature, `top_k`, `top_p`, `min_p`, penalties, seeds and log probability settings. Import it from `models.common.sampling`. The vLLM plugin supplies compatible `TTSamplingParams` objects.
+
+`format_sampling_params` treats a scalar temperature as one active row. For that row, `min_p=0.05` and `min_p=[0.05]` are equivalent. With multiple temperatures, a scalar threshold applies to every active row and a one-element list applies only to the first row. Use `min_p=[0.05, 0.0]` to filter the first of two requests.
 
 **`broadcast_sampling_params(params, idx, slot_len=32)`**: Expand a single user's params to fill `slot_len` slots. Used during prefill.
 
@@ -286,7 +288,7 @@ On eligible model instances SamplingGenerator.enable_full_vocab_sampling install
 
 The TTNN operation uses two programs. A decode with only greedy or bounded draws through k=64 selects the short program. Other draws use the general program. Shared prefill uses the general program to keep the outer trace stable. The operation reads the active slots and random draw counters from device memory. It does not need a third trace for unfiltered requests.
 
-The TTNN programs need at least 96 compute cores per Blackhole chip or 64 per Wormhole chip. A smaller compute grid, such as 8x7, cannot run these programs. The plugin routes positive `min_p` to the host. The standalone TTNN operation accepts `min_p`, but `FullVocabSampler.prepare` always passes zero. When an API request's positive `top_p` rounds to zero in FP32, `FullVocabSampler.set_params` selects the first maximum.
+The TTNN programs need at least 96 compute cores per Blackhole chip or 64 per Wormhole chip. A smaller compute grid, such as 8x7, cannot run these programs. For ordinary decode, the paired plugin sends a separate `min_p` threshold for each user. For example, `min_p=0.05` removes tokens below 5% of the maximum probability after temperature scaling. `FullVocabSampler.prepare` passes the thresholds to both existing programs. Omitting `min_p` on a parameter reload clears all thresholds. Positive `min_p` keeps prefill and bounded samplers on the CPU. When an API request's positive `top_p` rounds to zero in FP32, `FullVocabSampler.set_params` selects the first maximum.
 
 Each stochastic draw consumes one 32-bit uniform value. The kernel mixes `seed + counter * 0x9e3779b9` modulo 2^32, so adding `0x9e3779b9` to a seed shifts its stream forward by one draw. The counter wraps after 2^32 draws. The kernel uses fixed-point weights and drops weights at or below 2^-46 of the largest weight.
 

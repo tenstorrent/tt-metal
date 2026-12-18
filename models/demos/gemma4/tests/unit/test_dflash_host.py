@@ -101,10 +101,10 @@ def test_declares_the_contract_rail(adapter):
     assert caps["spec_requirements"] == ("device_propose",)
     assert caps["spec_hidden_handoff"] == ("on_device",)
     assert caps["supports_sample_on_device"] is True
-    # Sampling routes as on the plain class (neither host-sampling pin): the runner device-samples a penalised or
-    # wide-top_k request here as the plain entry does, and such a row is never drafted (``_mtp_propose``).
-    for name in ("max_device_top_k", "supports_device_penalties"):
-        assert name not in caps and name not in adapter.Gemma4ForCausalLM.model_capabilities
+    # The MTP adapter keeps the bounded sampler. Ordinary instances select at load.
+    assert caps["max_device_top_k"] == 32
+    assert "max_device_top_k" not in adapter.Gemma4ForCausalLM.model_capabilities
+    assert "supports_device_penalties" not in caps
     # The resident decode is the base's env-driven value; the deferred verify is this class's own (below).
     assert caps["supports_async_decode"] is adapter.Gemma4ForCausalLM.model_capabilities["supports_async_decode"]
     assert caps["supports_async_decode"] is True and caps["supports_async_spec_decode"] is True

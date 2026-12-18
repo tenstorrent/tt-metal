@@ -106,6 +106,29 @@ def test_wide_k_seeds_and_trace_switch_without_reset(monkeypatch, mode):
     gen._refresh.assert_not_called()
 
 
+def test_min_p_pads_unused_rows_and_clears_on_omission(monkeypatch):
+    adapter = make_adapter(monkeypatch, "decode_only")
+    gen = adapter.generator
+    params = SimpleNamespace(
+        top_k=[32, 100],
+        top_p=1.0,
+        temperature=0.75,
+        seed=42,
+        presence_penalty=0,
+        frequency_penalty=0,
+        repetition_penalty=1,
+        enable_log_probs=False,
+        min_p=torch.tensor([0.125, 0.5, 0.75]),
+    )
+    gen.configure_sampling(batch=2, **adapter._sampling(params, 2, [13, 22]))
+    wide = gen.sampler.ttnn_sampler
+    assert wide.state.update.call_args.kwargs["min_p"] == [0.125, 0.5] + [0.0] * 30
+
+    del params.min_p
+    gen.configure_sampling(batch=2, **adapter._sampling(params, 2, [14, 23]))
+    assert wide.state.update.call_args.kwargs["min_p"] == [0.0] * 32
+
+
 def test_sampling_trace_lifecycle(monkeypatch):
     gen = make_adapter(monkeypatch).generator
     gen._upload = Mock()

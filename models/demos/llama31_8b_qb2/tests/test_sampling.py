@@ -99,6 +99,19 @@ def test_direct_generator_seed_leaves_room_for_full_context(seed):
     assert (uploaded.long() + generator.model.supported_context < 2**31 - 1).all()
 
 
+@pytest.mark.parametrize("batch", [1, 4, 32])
+def test_min_p_keeps_padding_neutral_on_reload(batch):
+    generator = make_generator(batch)
+    generator.sampler.ttnn_sampler = Mock()
+    adapter = LlamaForCausalLM(generator)
+    params = sampling_params([42] * batch)
+    params.min_p = [0.125] + [0.0] * (batch - 1)
+    adapter._sampling(params, [127] * batch)
+    assert generator.sampler.reset_params.call_args.kwargs["min_p"] == [0.125] + [0.0] * 31
+    adapter._sampling(sampling_params([42] * batch), [128] * batch)
+    assert generator.sampler.reset_params.call_args.kwargs["min_p"] is None
+
+
 def test_sampler_limit_tracks_the_installed_sampler(monkeypatch):
     from models.demos.llama31_8b_qb2.tt import generator_vllm
 
