@@ -303,6 +303,11 @@ class ChunkScalars:
         self.words = [0] * WORDS
         self.ctx = None  # the context of the last begin_chunk (call sites check their start against it)
         self.frozen = False  # set by the trace harness after the captures: no new scalar may be allocated
+        # DSV41_PFSHORT_SCALAR_CACHE=1 (default off): the value each device scalar / the table last got from the host; a write of the same
+        # value is skipped (only begin_chunk / write_words / declare write these tensors, nothing on the device does)
+        self._cache_on = os.environ.get("DSV41_PFSHORT_SCALAR_CACHE", "0") == "1"
+        self._last = {}  # id(tensor) -> the value (int, float or the word list) last written
+        self.writes = self.skipped = 0
         try:  # kern's indirect values (tt/indirect.py) read this table: register it (no-op where that module is absent)
             from . import indirect as _indirect
 
@@ -337,6 +342,7 @@ class ChunkScalars:
         if self.frozen:
             raise RuntimeError(f"chunk scalar {key!r} declared after the P captures (no allocation may follow them)")
         t = self._dev(torch.zeros(1, 1, dtype=torch.int64))
+        self._last[id(t)] = 0
         self._one[key] = (t, fn)
         if self.ctx is not None:  # (declared mid-request on an eager path: give it the current chunk's value now)
             self._write_one(t, fn(self.ctx))
@@ -363,8 +369,9 @@ class ChunkScalars:
             raise RuntimeError(f"chunk scalar {key!r} declared after the P captures (no allocation may follow them)")
         t = self._ttnn.to_device(self._host_f32(0.0), self.mesh, memory_config=self._ttnn.DRAM_MEMORY_CONFIG)
         self._f32[key] = (t, fn)
+        self._last[id(t)] = 0.0
         if self.ctx is not None:
-            self._ttnn.copy_host_to_device_tensor(self._host_f32(fn(self.ctx)), t)
+            self._write_f32(t, fn(self.ctx))
         return t
 
     def words_for(self, name, count: int, fn) -> int:
@@ -406,13 +413,34 @@ class ChunkScalars:
     def address(self) -> int:
         return int(self.table.buffer_address())
 
+    def _same(self, t, v) -> bool:
+        """DSV41_PFSHORT_SCALAR_CACHE: ``t`` already holds ``v`` (the last host write); else records ``v`` as written"""
+        if not self._cache_on:
+            self.writes += 1
+            return False
+        k = id(t)
+        if k in self._last and self._last[k] == v:
+            self.skipped += 1
+            return True
+        self._last[k] = v
+        self.writes += 1
+        return False
+
     def _write_one(self, t, v: int):
         import torch
 
         v = int(v)
         if not 0 <= v <= U32:
             raise ValueError(f"chunk scalar value {v} is not a uint32")
+        if self._same(t, v):
+            return
         self._ttnn.copy_host_to_device_tensor(self._host(torch.tensor([[v]], dtype=torch.int64)), t)
+
+    def _write_f32(self, t, v):
+        v = float(v)
+        if self._same(t, v):
+            return
+        self._ttnn.copy_host_to_device_tensor(self._host_f32(v), t)
 
     def begin_chunk(self, start, chunk, end=None, run_end=None, slot=0, extra=None, store_words=None) -> list:
         """before a P chunk (eager or replay): the table and every declared scalar for this chunk, CQ0-ordered"""
@@ -434,7 +462,7 @@ class ChunkScalars:
         for t, fn in self._one.values():
             self._write_one(t, fn(ctx))
         for t, fn in self._f32.values():
-            self._ttnn.copy_host_to_device_tensor(self._host_f32(fn(ctx)), t)
+            self._write_f32(t, fn(ctx))
         self.ctx = ctx
         return words
 
@@ -450,7 +478,8 @@ class ChunkScalars:
         if len(words) != WORDS or any(not 0 <= v <= U32 for v in words):
             raise ValueError(f"chunk scalar table: {len(words)} words or a value outside uint32")
         self.words = words
-        self._ttnn.copy_host_to_device_tensor(self._host(torch.tensor([words], dtype=torch.int64)), self.table)
+        if not self._same(self.table, tuple(words)):
+            self._ttnn.copy_host_to_device_tensor(self._host(torch.tensor([words], dtype=torch.int64)), self.table)
         return words
 
 

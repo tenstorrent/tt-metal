@@ -136,3 +136,70 @@ def test_call_profiler_file_trigger(tmp_path, monkeypatch):
     os.utime(tmp_path / "start", ns=(1, 10**18))
     prof.run("short", lambda: calls.append(1))
     assert (tmp_path / "done_traced").exists() and (tmp_path / "pfprof_traced_short.pstats").exists()
+
+
+def _scalars_with_fake_ttnn(monkeypatch, log):
+    """tt/chunk_scalars.py loaded fresh with a fake ttnn that keeps each device tensor's value (allocation included)"""
+    import importlib.util
+    import os
+    import sys
+
+    import torch
+
+    class T:
+        def __init__(self, v):
+            self.value = v
+
+        def buffer_address(self):
+            return id(self)
+
+    m = types.ModuleType("ttnn")
+    m.uint32, m.float32, m.ROW_MAJOR_LAYOUT, m.TILE_LAYOUT, m.DRAM_MEMORY_CONFIG = "u32", "f32", "rm", "tile", "dram"
+    m.PlacementReplicate = lambda: "rep"
+    m.MeshMapperConfig = lambda placements: ("cfg", tuple(placements))
+    m.create_mesh_mapper = lambda mesh, cfg: ("mapper", cfg)
+    m.from_torch = lambda t, dtype, layout, mesh_mapper: ("host", t.to(torch.float64).reshape(-1).tolist())
+
+    def to_device(h, mesh, memory_config):
+        log.append("alloc")
+        return T(h[1])
+
+    def copy_host_to_device_tensor(h, t):
+        log.append("h2d")
+        t.value = h[1]
+
+    m.to_device, m.copy_host_to_device_tensor = to_device, copy_host_to_device_tensor
+    monkeypatch.setitem(sys.modules, "ttnn", m)
+    p = os.path.join(os.path.dirname(__file__), "..", "tt", "chunk_scalars.py")
+    spec = importlib.util.spec_from_file_location("pfshort_chunk_scalars", p)
+    cs_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cs_mod)
+    return cs_mod
+
+
+@pytest.mark.parametrize("cache", ["0", "1"])
+def test_scalar_cache_skips_only_unchanged_writes(monkeypatch, cache):
+    """DSV41_PFSHORT_SCALAR_CACHE=1: a chunk whose scalar / table values equal the last written ones writes nothing for them; every device
+    value after every chunk is what the uncached path leaves"""
+    log = []
+    CS = _scalars_with_fake_ttnn(monkeypatch, log)
+    monkeypatch.setenv("PONE_P_TRACE", "1")
+    monkeypatch.setenv("DSV41_PFSHORT_SCALAR_CACHE", cache)
+    cs = CS.instance(object())
+    a = cs.declare(("ix_start", 2), CS.ix_start_rows(2))
+    e = cs.declare("end")
+    f = cs.declare_f32("valid_f32", lambda c: float(c["end"] - c["start"]))
+    seq = [(0, 1024, 18), (0, 1024, 18), (0, 1024, 363), (0, 1024, 363), (1024, 1024, 2048), (0, 1024, 18)]
+    n = []
+    for start, chunk, end in seq:
+        log.clear()
+        words = cs.begin_chunk(start, chunk, end=end)
+        n.append(log.count("h2d"))
+        assert cs.table.value == [float(w) for w in words]
+        assert a.value == [start // 2] and e.value == [end] and f.value == [float(end - start)]
+    if cache == "1":
+        assert n[1] == 0 and n[3] == 0  # (the same chunk again: nothing written)
+        assert n[2] == 3  # (end changed: the table, the end scalar, the f32 one)
+        assert cs.skipped > 0
+    else:
+        assert n == [4] * len(seq)
