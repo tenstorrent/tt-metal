@@ -88,6 +88,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:52 | Isolate projection gain and orthogonal error | 0.12 | 0.04 | Native DM and three TRISC builds passed. FP64 row-zero reconstruction within 0.37 ppm of W13 after fitting the outer factor and 0.29 ppm of the saved MoE after TP. |
 | 22:55 | Merge short expert sums in SFPU | 0.16 | 0.07 | All three modes compiled for both programs, including a joint build with router sums and FINE_A. |
 | 23:00 | Reuse uploaded weights across the precision sweep | 0.05 | 0.01 | Python compile passed. Added per-visit signed gain and orthogonal residual measurements. |
+| 23:01 | Joint eight-plane decoder and team prefill | 0.04 | 0.019 | f7b2cd6828 passed 60 bitwise comparisons. 2048 tokens fell from 56.47 to 25.54 ms on average. |
+| 23:03 | Screen wider RVV masks offline | 0.06 | 0.04 | e32m4 spilled a live vector. e16m4 in two groups of four avoided spills, but required a second pass over the input. No device or source changes. |
 
 ### Device results on 8f3296e606b
 
@@ -542,3 +544,20 @@ Mode 1 accumulates eight K tiles in W13 or nine in W2. Mode 2 uses four or three
 A decode wave adds and clears 26, 60 or 216 FP32 tiles. With 32 lanes per vector, the additional arithmetic bound is 1.23, 2.84 or 10.24 µs per wave at 1350 MHz, before loads, stores, setup and synchronization. All performance and accuracy claims require device validation.
 
 Use --parts 0 1 2 F0 F1 F2 with tt.moe.precision_probe --planes 8 --modes XA to reuse the same uploaded expert weights across six schedules. Prefix F selects the packed W2 tail. Every schedule retains independent route, rank and batch consistency checks.
+
+### Joint expert and router precision on device
+
+The f7b2cd6828 run used eight expert and eight router planes, two BF16 terms, scaled weights, corrected SiTU and normalization. Both long prefixes at visits 0 and 5 matched all raw FP32 rank outputs, route IDs and route coefficients of the narrow decoder. All padded outputs were zero. None of the 4096 token sets differed from the corresponding CPU selections.
+
+Each cell lists visit 0 / visit 5. Times are µs per trace with records. The direct baseline launch also passed all 12 comparisons.
+
+| Tokens | TMXACD | + mask cache | + paired W13 | + pipelined masks | Relative error, ppm |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 944 / 967 | 769 / 768 | 642 / 610 | 573 / 573 | 9.29 / 9.04 |
+| 17 | 4901 / 4393 | 3829 / 3432 | 2889 / 2660 | 2657 / 2439 | 9.71 / 6.09 |
+| 128 | 11946 / 13484 | 9148 / 10282 | 6100 / 6753 | 5529 / 6115 | 8.19 / 4.87 |
+| 512 | 20523 / 21082 | 15652 / 16044 | 10299 / 10555 | 9350 / 9583 | 6.97 / 3.68 |
+| 1024 | 31797 / 32526 | 24265 / 24769 | 15851 / 16224 | 14397 / 14744 | 6.31 / 3.45 |
+| 2048 | 56166 / 56766 | 42660 / 43091 | 28026 / 28289 | 25400 / 25688 | 5.68 / 3.36 |
+
+At 2048 rows, TMXACDO89 averaged 1.70 ms for routing, 0.30 for the schedule, 14.18 for gate/up through the activation fence and 9.23 for W2. The matrix floor is 8.2 ms. The unoptimized control took slightly longer than the initial 25–55 ms estimate. Pipelining and reuse brought it near the low end. These measurements use the wide program, including for a single row.
