@@ -424,11 +424,31 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
 
 PROF = None  # set to {} to get per-stage host times (synchronizes between stages; for tests only)
 EXPERT_TICKS = None  # set to [] to collect the experts reader's per-core phase ticks ([G, 16] per call; tests only)
+# NEMO_MOE_PROF=sync: per-stage synchronized times of every moe_prefill call; =host: per-stage host (enqueue) times,
+# no synchronization. Both print a summary at exit (mean over the second half of the calls: after the warm-up).
+_PROF_MODE = os.environ.get("NEMO_MOE_PROF", "")
+_CALLS = []
+if _PROF_MODE in ("sync", "host"):
+    import atexit
+
+    PROF = {}
+
+    def _summary():
+        if not _CALLS:
+            return
+        use = _CALLS[len(_CALLS) // 2:]
+        keys = [k for k in use[-1] if not k.startswith("_")]
+        mean = {k: sum(c.get(k, 0.0) for c in use) / len(use) * 1e3 for k in keys}
+        tot = sum(v for k, v in mean.items() if k != "pre")
+        print(f"RES moe_prefill {_PROF_MODE} per call (ms, mean of {len(use)} calls, T={use[-1].get('_T')}): "
+              f"total {tot:.2f} " + " ".join(f"{k} {v:.2f}" for k, v in mean.items() if k != "pre"), flush=True)
+    atexit.register(_summary)
 
 
 def _mark(mesh, name):
     if PROF is not None:
-        ttnn.synchronize_device(mesh)
+        if _PROF_MODE != "host":
+            ttnn.synchronize_device(mesh)
         now = time.perf_counter()
         last = PROF.get("_t", now)
         PROF[name] = PROF.get(name, 0.0) + (now - last)
@@ -532,6 +552,10 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     assert T % 32 == 0
     hi4 = compute_cfg("hifi4")
     dbg = {} if return_debug else None
+    global PROF
+    if _PROF_MODE in ("sync", "host"):
+        PROF = {"_T": T}
+        _CALLS.append(PROF)
     _mark(mesh, "pre")
     x = latent_x(w, u)  # [1,1,T,768]
     x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
