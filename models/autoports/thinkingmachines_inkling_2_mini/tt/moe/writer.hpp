@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "../kernels/stream.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
@@ -59,8 +60,8 @@ inline void route(Words scores, Words record) {
     }
 }
 
-template <bool Profile = false>
-inline void writer(uint32_t worker, uint32_t rows) {
+template <bool Profile = false, typename Pair = uint32_t>
+inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& pair = {}) {
     // QB2 worker columns 7 and 8 are translated past the two non-worker
     // columns. Keep both the send and receive sides within the two
     // rectangles checked on each mesh rank by validate_grid.
@@ -221,6 +222,14 @@ inline void writer(uint32_t worker, uint32_t rows) {
             }
         }
         scales.push_back(1);
+#ifdef INK_MOE_WRITER_ROWS
+        if (worker < 9 * INK_MOE_WRITER_ROWS) {
+            const uint32_t expert = schedule[1 + wave * 8 + worker / 9];
+            mark(64 + 3 * wave);
+            ink::stream<51, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+            mark(65 + 3 * wave);
+        }
+#endif
         // Ping-pong the source so a fast producer can advance one wave
         // while its peers are reading the previous one. The next barrier
         // covers all 72 peers' reads before a slot is reused.

@@ -16,7 +16,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 16:05 | Activation broadcast and prefetch | 0.15 | 0.09 | Reverted the 144-multicast exchange and extra down staging. On visit 5, 2048 rows regressed from 10.38 ms at a54ef04881 to 13.23 ms at 2f6db9947b. The latter ran with 1368 KiB worker memory. Route captures showed identical expert choices on all TP ranks. |
 | 16:10 | Confirm baseline exchange at 1368 KiB | 0.05 | 0.07 | 1f5c9e068cd measured 2.116–2.119, 3.423–3.428 and 10.369–10.379 ms for visits 0 and 5 at 128, 512 and 2048 positions. Shared prefixes matched exactly. Visit 23 exceeded the strict check, see below. |
 | 16:16 | Router accumulation | 0.10 | 0.07 | Three 24-tile dot products with an FP32 SFPU sum reproduced both near ties at visits 18 and 23. Removed the experiment and retained all acceptance checks. |
-| 16:20 | Attribute numerical differences | 0.10 | active | Compute an additional rank comparison by applying the on-device expert choices to the packed CPU model. |
+| 16:20 | Attribute numerical differences | 0.10 | 0.04 | 75c913454f9 added a rank comparison using the on-device expert choices in the packed CPU model. Awaiting device. |
+| 16:40 | Profile and split DRAM readers | 0.22 | active | Alternate test only. Route gate and up streams for selected worker rows via writer NoC. |
 
 ### Device results on 8f3296e606b
 
@@ -42,3 +43,7 @@ At visit 18, 579 rows, the grouped result exceeded the 0.007 rank-relative check
 At visit 23, row 572, all TP ranks picked 82 as the eighth expert, matching FP32. BF16 CPU picked 57 at a margin of 0.0000425. Per-rank relative error against BF16 CPU was 0.009202 and the TP result was 0.008769 against FP32. The assertion stopped the job before visit 47.
 
 The three-way split diagnostic in e036736cf19 completed all five visits and all five chunk sizes. Shared prefixes were bitwise identical in every case. The same two rows exceeded the packed CPU relative-error bound at 579 rows and when repeated at 2048. At visit 47, two further rows (116 and 276) had changes at margins below 0.000031, one of which agreed with FP32. This visit met the rank-relative bound.
+
+### Decoder profile
+
+At 32768 tokens on 6d25cf86a5, the B1 reader took 24.6 µs for the fastest gate/up stripe and 67.56 µs for the slowest. The B16 case had 239 waves and the average gate/up completion skew was 45.13 µs per wave. B16 activation gather took 17.15 µs per wave at the median worker. Splitting gate/up and down across opposite NoCs aims to reduce the gap between the 62.21 µs weight floor per eight-expert wave and the observed roughly 90 µs. This preserves static NoC routes, all attention traffic and the order of the FP32 additions.

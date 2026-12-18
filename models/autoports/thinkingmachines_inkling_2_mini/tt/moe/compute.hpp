@@ -48,6 +48,15 @@ inline void store_tiles() {
     out.push_back(Count);
 }
 
+template <uint32_t Id>
+inline void gate_and_up() {
+    reconfig_data_format<SrcOrder::Reverse>(0, Id);
+    matmul_block_init(0, Id);
+    tile_regs_acquire();
+    project_into<0, Id, 8>(0);
+    project_into<0, Id, 8>(1);
+}
+
 inline void compute(uint32_t worker) {
     DataflowBuffer x(0), count(50), activation(47);
     x.wait_front(72);
@@ -67,11 +76,14 @@ inline void compute(uint32_t worker) {
     const uint32_t waves = count.read_tile_value<uint32_t>(0, 0);
     count.pop_front(1);
     for (uint32_t wave = 0; wave < waves; ++wave) {
-        reconfig_data_format<SrcOrder::Reverse>(0, 1);
-        matmul_block_init(0, 1);
-        tile_regs_acquire();
-        project_into<0, 1, 8>(0);
-        project_into<0, 1, 8>(1);
+#ifdef INK_MOE_WRITER_ROWS
+        if (worker < 9 * INK_MOE_WRITER_ROWS) {
+            gate_and_up<51>();
+        } else
+#endif
+        {
+            gate_and_up<1>();
+        }
         // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
         situ_glu_tile_init();
         situ_glu_tile(0, 1, 0);

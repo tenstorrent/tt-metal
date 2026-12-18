@@ -10,7 +10,11 @@ void kernel_main() {
     const auto out = TensorAccessor(b, get_arg_val<uint32_t>(1));
     const uint32_t worker = get_arg_val<uint32_t>(2);
     ink::stream<0, 72, 8>(x, 0);
+#ifdef INK_MOE_WRITER_ROWS
+    ink::moe::writer<true>(worker, get_arg_val<uint32_t>(3), TensorAccessor(a, get_arg_val<uint32_t>(4)));
+#else
     ink::moe::writer<true>(worker, get_arg_val<uint32_t>(3));
+#endif
     const Noc noc;
     DataflowBuffer result(16);
     result.wait_front(1);

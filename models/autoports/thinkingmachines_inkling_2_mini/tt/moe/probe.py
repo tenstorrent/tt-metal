@@ -3,6 +3,7 @@
 """Isolate routing, weight streaming and the local MoE partial on each TP rank."""
 
 import argparse
+import itertools
 import os
 from pathlib import Path
 
@@ -47,7 +48,7 @@ def validate_grid(mesh, root):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows):
+def program(tensors, rows, writer_rows=0):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -60,6 +61,9 @@ def program(tensors, rows):
         math_fidelity=ttnn.MathFidelity.HiFi4, unpack_to_dest_fp32=FP32_COPIES, math_approx_mode=False
     )
     addresses = [w.buffer_address() for w in weights]
+    flags = [("INK_MOE_WRITER_ROWS", str(writer_rows))] if writer_rows else []
+    extra = [addresses[2]] if writer_rows else []
+    scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -68,21 +72,24 @@ def program(tensors, rows):
                 weights,
                 ttnn.ReaderConfigDescriptor(),
                 [(c, [*addresses, i]) for i, c in enumerate(coords)],
+                flags,
             ),
             kernel(
                 "../moe/probe_writer.cpp",
                 cores,
                 [x, out],
                 ttnn.WriterConfigDescriptor(),
-                [(c, [x.buffer_address(), out.buffer_address(), i, rows]) for i, c in enumerate(coords)],
+                [(c, [x.buffer_address(), out.buffer_address(), i, rows, *extra]) for i, c in enumerate(coords)],
+                flags,
             ),
-            kernel("../moe/probe_compute.cpp", cores, [], compute, [(c, [i]) for i, c in enumerate(coords)]),
+            kernel("../moe/probe_compute.cpp", cores, [], compute, [(c, [i]) for i, c in enumerate(coords)], flags),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 16),
             buffer(cores, 16, ttnn.float32, 1),
             *buffers(cores),
+            *scratch,
         ],
         semaphores=semaphores(cores),
     )
@@ -137,7 +144,7 @@ def report_times(t, waves):
     print()
 
 
-def check(mesh, visit, batches, root):
+def check(mesh, visit, batches, root, variants=(0,)):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -170,8 +177,9 @@ def check(mesh, visit, batches, root):
     )
     tensors.append(out)
     previous = None
-    for rows in batches:
-        desc = program(tensors, rows)
+    for rows, writer_rows in itertools.product(batches, variants):
+        print("writer rows", writer_rows)
+        desc = program(tensors, rows, writer_rows)
         union = ids[:rows].unique().numel()
         floor = (2304 * 128 + 3 * 2304 * 288 * union) * 2 / 512000
         print(f"launch rows {rows} union {union} useful DRAM floor {floor:.2f} us", flush=True)
@@ -204,6 +212,7 @@ def main():
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--visits", nargs="+", type=int, default=[0, 5, 18, 23, 47])
     ap.add_argument("--rows", nargs="+", type=int, default=[1, 16, 32])
+    ap.add_argument("--writer-rows", type=int, choices=range(9), nargs="+", default=[0])
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ.get("TT_METAL_HOME", Path.cwd()))
@@ -214,11 +223,13 @@ def main():
     import ttnn
 
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), worker_l1_size=1368 * 1024, l1_small_size=24576, trace_region_size=33554432
+    )
     try:
         validate_grid(mesh, root)
         for visit in args.visits:
-            check(mesh, visit, args.rows, root)
+            check(mesh, visit, args.rows, root, args.writer_rows)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

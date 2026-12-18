@@ -35,9 +35,14 @@ inline void reader(uint32_t worker, const Router& router, const Bias& bias, cons
     for (uint32_t wave = 0; wave < waves; ++wave) {
         const auto slots = schedule + 1 + wave * 8;
         const uint32_t expert = slots[worker / 9];
-        mark(3 * wave);
-        ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
-        mark(3 * wave + 1);
+#ifdef INK_MOE_WRITER_ROWS
+        if (worker >= 9 * INK_MOE_WRITER_ROWS)
+#endif
+        {
+            mark(3 * wave);
+            ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+            mark(3 * wave + 1);
+        }
         // While the writer gathers the activations the reader can prefetch
         // a whole wave of down weights. Each 9-tile stripe starts on a
         // different bank for adjacent workers.
