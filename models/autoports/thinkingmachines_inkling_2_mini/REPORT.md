@@ -1,4 +1,4 @@
-Current item: separate sensitivity of the long FP32 reference from hardware error | started 2026-12-18 20:55:52 UTC | next: balance distributed QKV ownership and overlap its input reads | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: rebalance projection tiles across 96 workers and prefetch full activation rows | started 2026-12-18 20:56:32 UTC | next: verify the first real HTTP transcript and compare trace timings | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -1699,3 +1699,7 @@ At 7f02b770c9f the long CPU control reversing the order of FP32 expert accumulat
 Twelve of the thirteen changed next tokens occur in the first full bucket. This establishes sensitivity to perturbations on the fixed long transcript. It cannot explain away the remaining deviation from the actual reference. Keep the original scoring, pursue upstream precision and run the independently chosen SWE samples in addition. Setup of the independent HTTP comparison took 0.0139 h through a1837be9f89. Three CPU tests passed, including a deliberate shift of candidate top tokens.
 
 ed3931ed4ec passed the four bound pairs. Dynamic head, unshared precision mapping, and option wiring are queued for the on-device comparison. 73faaf61a39 completed staged receive implementation in 0.015 h through the hook. Issue tests with 12 new inputs for each shape and flag set.
+
+### Balance projection tiles over all workers
+
+At a 1024-row controlled visit each group of 24 workers projects 52 Q/gate columns, 9 K columns and 9 V columns per 32 rows. Four workers each own three active columns in branch zero. The others each receive a different mix. After distribution all 96 workers can read any of the four groups. Partition the 2240 column-major output tiles into 96 intervals, each spanning one or two weight columns. The most loaded worker performs 24 projections, vs up to 32 previously. For 144 HiFi4 tile products at 256 cycles each and 1350 MHz, this can save 218 µs per 1024 rows on compute alone. A second version double-buffers inputs, with two 288 KiB activation banks, shortening each launch to 512 rows to cap the row store at 144 KiB. A full 288 KiB gather per projection takes at least 5.9 µs at 50 GB/s local NoC bandwidth. Expect up to 142 µs additional per 1024 rows if hidden. Weigh against extra launch and fabric initialization. Estimate 0.09 h plus 0.05 device h. Require no changes in rank-local values and verify against FP32 inputs.

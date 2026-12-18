@@ -23,6 +23,20 @@ struct Job {
     bool own(unsigned slot) const { return slot < first() + slots() && task(slot) < tasks(); }
     unsigned branch(unsigned slot) const { return mlp && controlled ? 3 : task(slot) % groups; }
     unsigned row(unsigned slot) const { return start + 32 * (task(slot) / groups); }
+#ifdef INK_ROW_OWNER
+    // Divide a column-major traversal equally across the 96 workers.
+    // Each interval spans at most two adjacent weight columns.
+    unsigned worker() const { return group * 24 + local; }
+    unsigned cut(unsigned i) const { return tiles * 70 * i / 96; }
+    unsigned begin() const { return cut(worker()); }
+    unsigned end() const { return cut(worker() + 1); }
+    unsigned column(unsigned i) const { return i / tiles; }
+    unsigned tile(unsigned i) const { return i % tiles; }
+    unsigned source(unsigned i) const {
+        unsigned col = column(i);
+        return groups * tile(i) + (groups == 1 ? 0 : (col >= 52) + (col >= 61));
+    }
+#endif
     bool projects(unsigned slot, unsigned col) const {
         return col < 70 && (groups == 1 || branch(slot) == static_cast<unsigned>((col >= 52) + (col >= 61)));
     }

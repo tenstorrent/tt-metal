@@ -13,7 +13,7 @@ from ..stripe.program import buffers
 PER_LINK = 48
 
 
-def _banks(cores, participants):
+def _banks(cores, participants, owner=False, prefetch=False):
     def alias(kib, a, b, dtype, size):
         return ttnn.CBDescriptor(
             total_size=kib * 1024,
@@ -27,11 +27,11 @@ def _banks(cores, participants):
     stripes = buffers(cores)
     # Keep two banks of live inputs. Give CB6 five banks so 11-page
     # advances wrap evenly within the projection weight allocation.
-    stripes[0] = alias(440, 1, 6, ttnn.float32, 8192)
-    stripes[-1] = alias(288, 0, 15, ttnn.bfloat16, 2048)
+    stripes[0] = alias(352 if owner else 440, 1, 6, ttnn.float32, 8192)
+    stripes[-1] = alias(576 if prefetch else 288, 0, 15, ttnn.bfloat16, 2048)
     stripes[-3] = buffer(cores, 13, ttnn.bfloat16, 6)
     return [
-        fp32_cb(20, 72, participants),
+        fp32_cb(20, 36 if prefetch else 72, participants),
         *stripes,
         fp32_cb(16, 1, cores),
         fp32_cb(17, 3, cores),
@@ -121,14 +121,25 @@ class RowExchange:
         compute.enable_trisc2_rvv = True
         f = self.fabric
         paths = [(step, link) for step in range(2) for link in range(LINKS)]
-        cbs = _banks(self.cores, self.participants)
+        owner = not mlp and "INK_ROW_OWNER" in variant
+        prefetch = owner and "INK_ROW_PREFETCH" in variant
+        if "INK_ROW_PREFETCH" in variant and "INK_ROW_OWNER" not in variant:
+            raise ValueError("Prefetch requires distributed projection ownership")
+        if owner and (self.multicast or counters is not None):
+            raise ValueError("Global owners require pull layout and uninstrumented output")
+        if owner and "INK_ROW_PULL" not in variant:
+            flags.append(("INK_ROW_PULL", "1"))
+        if mlp:
+            flags = [f for f in flags if f[0] not in ("INK_ROW_OWNER", "INK_ROW_PREFETCH")]
+        chunk = 512 if prefetch else 1024
+        cbs = _banks(self.cores, self.participants, owner, prefetch)
         if clock:
             cbs.append(buffer(self.cores, 39, ttnn.uint32, 1))
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.participants, initial_value=0) for i in range(8)]
         addresses = [t.buffer_address() for t in sources]
         ack = "INK_ROW_ACK" in variant
-        for start in range(0, rows, 1024):
-            tiles = min(rows - start, 1024) // 32
+        for start in range(0, rows, chunk):
+            tiles = min(rows - start, chunk) // 32
             slots = (tiles * groups + 15) // 16
             stream = "INK_ROW_STREAM" in variant and slots > 1
             if stream and slots + 1 > len(sems):
@@ -156,6 +167,7 @@ class RowExchange:
                                 port.y,
                                 *self.addresses,
                                 *self.regions[group],
+                                *(self.xy if owner else []),
                                 *[t.buffer_address() for t in clock],
                             ],
                         )

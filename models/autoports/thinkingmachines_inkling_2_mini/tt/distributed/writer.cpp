@@ -49,6 +49,64 @@ inline void exchange(const Job& p) {
     step(1, 6 * p.slots());
 }
 #endif
+#ifdef INK_ROW_OWNER
+template <typename Tensor>
+inline void project(const Job& p, const Tensor& dst, unsigned base) {
+    auto coord = [](unsigned i) { return get_arg_val<uint32_t>(48 + i); };
+    // During control, semaphore 3 is only targeted at group leaders.
+    // Worker 23 is never a leader. It can collect arrivals from groups
+    // whose final half completed before other groups reached exchange.
+    const Noc noc;
+    auto root = coord(23);
+    Semaphore<>(3).up(noc, root & 255, root >> 8, 1);
+    if (p.worker() == 23) {
+        Semaphore<>(3).wait(96);
+        Semaphore<>(3).set(0);
+        for (unsigned j = 0; j < 96; ++j) {
+            unsigned xy = coord(j);
+            Semaphore<>(4).up(noc, xy & 255, xy >> 8, 1);
+        }
+        noc.async_atomic_barrier();
+    }
+    Semaphore<>(4).wait(1);
+    Semaphore<>(4).set(0);
+    DataflowBuffer raw(0), out(17);
+    auto write = [&](unsigned i) {
+        out.wait_front(1);
+        noc_async_write(out.get_read_ptr(), dst.get_noc_addr((p.start / 32 + p.tile(i)) * 70 + p.column(i)), 4096);
+        noc_async_write_barrier();
+        out.pop_front(1);
+    };
+    for (unsigned i = p.begin(); i < p.end(); ++i) {
+        const unsigned task = p.source(i);
+        raw.reserve_back(144);
+        for (unsigned j = 0; j < 24; ++j) {
+            unsigned peer = (p.local + j) % 24;
+            const unsigned xy = coord(task % 4 * 24 + peer);
+            noc.async_read(
+                UnicastEndpoint{},
+                raw,
+                12288,
+                {.noc_x = xy & 255, .noc_y = xy >> 8, .addr = base + task / 4 * 12288},
+                {.offset_bytes = peer * 12288});
+        }
+        noc.async_read_barrier();
+        raw.push_back(144);
+#ifdef INK_ROW_PREFETCH
+        if (i > p.begin()) {
+            write(i - 1);
+        }
+#else
+        write(i);
+#endif
+    }
+#ifdef INK_ROW_PREFETCH
+    if (p.begin() < p.end()) {
+        write(p.end() - 1);
+    }
+#endif
+}
+#endif
 }  // namespace ink::distributed
 void kernel_main() {
     using namespace ink;
@@ -102,6 +160,12 @@ void kernel_main() {
     }
     distributed::exchange(p);
     stripe::stamp(23);
+#ifdef INK_ROW_OWNER
+    if (!p.mlp) {
+        distributed::project(p, dst, base);
+        return;
+    }
+#endif
 #ifdef INK_ROW_PULL
     // CB20 is now read-only for the entire projection. Each requester
     // manages its own CB0 and no writer ever touches a peer's CB0.

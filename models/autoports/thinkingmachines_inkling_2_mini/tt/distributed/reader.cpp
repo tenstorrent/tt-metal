@@ -49,8 +49,15 @@ void kernel_main() {
         done.pop_front(2);
     }
     if (!p.mlp) {
+#ifdef INK_ROW_OWNER
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned col = p.column(p.begin()) + i;
+            ink::stream<1, 72, 8>(qkv, col < 70 ? col * 72 : 0);
+        }
+#else
         for (unsigned col = p.local; col < 72; col += 24) {
             ink::stream<1, 72, 8>(qkv, col < 70 ? col * 72 : 0);
         }
+#endif
     }
 }

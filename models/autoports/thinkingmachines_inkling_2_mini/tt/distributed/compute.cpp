@@ -16,7 +16,12 @@ void kernel_main() {
         return;
     }
     DataflowBuffer x(0), w(1), out(17), pair(18);
-    w.wait_front(216);
+#ifdef INK_ROW_OWNER
+    constexpr unsigned tiles = 144;
+#else
+    constexpr unsigned tiles = 216;
+#endif
+    w.wait_front(tiles);
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
     pack_reconfig_data_format(18);
 #ifdef INK_ROW_BLOCK
@@ -28,12 +33,19 @@ void kernel_main() {
 #else
     matmul_block_init(0, 1);
 #endif
+#ifdef INK_ROW_OWNER
+    for (unsigned i = p.begin(); i < p.end(); ++i) {
+        x.wait_front(144);
+        {
+            const auto k = p.column(i) - p.column(p.begin());
+#else
     for (unsigned slot = 0; p.task(slot) < p.tasks(); ++slot) {
         x.wait_front(144);
         for (unsigned k = 0; k < 3; ++k) {
             if (!p.projects(slot, p.local + k * 24)) {
                 continue;
             }
+#endif
             out.reserve_back(1);
             tile_regs_acquire();
 #ifdef INK_ROW_BLOCK
@@ -67,5 +79,5 @@ void kernel_main() {
         }
         x.pop_front(144);
     }
-    w.pop_front(216);
+    w.pop_front(tiles);
 }
