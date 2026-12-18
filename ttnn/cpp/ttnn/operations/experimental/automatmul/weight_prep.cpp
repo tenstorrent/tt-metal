@@ -354,7 +354,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
     // NAT-4: a weight in L1 (interleaved or sharded, as tt-metal's matmul takes it) is read in place tile by tile
     const bool in_l1 = mc.buffer_type() == BufferType::L1;
     const auto tl = t.tensor_spec().tile();
-    // NAT8 (NAT6-2, DESIGN §2.69): 32x16 tiles (ttnn.Tile((32, 16))) as tt-metal's matmul takes them (exabox 291640:
+    // NAT8 (NAT6-2, DESIGN §2.73): 32x16 tiles (ttnn.Tile((32, 16))) as tt-metal's matmul takes them (exabox 291640:
     // PCC 0.99997, output in [32, 16] tiles)
     const bool t16 = t.layout() == Layout::TILE && tl.get_height() == 32 && tl.get_width() == 16;
     if (t.layout() != Layout::TILE || tl.get_height() != 32 || (tl.get_width() != 32 && !t16)) {  // FIX-6
@@ -373,11 +373,11 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
         batch *= ls[i];
     }
     if (t16) {
-        // NAT8 (DESIGN §2.69): a weight in 32x16 tiles is Nt = N / 16 pages of 32x16 tiles, read tile by tile through
+        // NAT8 (DESIGN §2.73): a weight in 32x16 tiles is Nt = N / 16 pages of 32x16 tiles, read tile by tile through
         // its TensorAccessor (il; any DRAM layout, L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights) by the
         // 1D / 2D programs, whose in1 / output / partials CBs carry 32x16 tiles (matmul_block: the LLK's in1 32x16 MOP, 8
         // MVMULs per tile pair); the output is in [th, 16] tiles, as tt-metal's get_output_tile. Not taken (DESIGN
-        // §2.69): transposed tiles and transpose_b (the BH LLK has no transposed in1 32x16 MOP: llk_math_matmul.h
+        // §2.73): transposed tiles and transpose_b (the BH LLK has no transposed in1 32x16 MOP: llk_math_matmul.h
         // asserts "Transpose with input 1 dimensions 32x16 not supported"), batched weights and sparse_matmul's experts
         // (the batched / sparse programs' 32x32 tiles)
         if (w->ttr || transposed) {
@@ -522,13 +522,27 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
             } else if (sparse) {
                 // SPM2: sparse_matmul's experts L1-sharded in any layout: read tile by tile through the accessor (the
                 // in1 reader-writer, as tt-metal's); its shard cores serve the tiles (plan_sparse: the busiest one)
-                if (transposed || !mc.shard_spec().has_value()) {
+                if (transposed || (!mc.shard_spec().has_value() && !mc.nd_shard_spec().has_value())) {
                     refuse("sparse_matmul's L1-sharded experts need a shard spec (and no transpose_b)");
                 }
-                const auto& ss = *mc.shard_spec();
-                w->l1_banks = ss.grid.num_cores();
-                w->l1_shr = (ss.shape[0] + 31) / 32;
-                w->l1_shc = (ss.shape[1] + 31) / 32;
+                if (mc.shard_spec().has_value()) {
+                    const auto& ss = *mc.shard_spec();
+                    w->l1_banks = ss.grid.num_cores();
+                    w->l1_shr = (ss.shape[0] + 31) / 32;
+                    w->l1_shc = (ss.shape[1] + 31) / 32;
+                } else {
+                    // SPM4 (F20): an ND shard spec only (no 2D equivalent, e.g. [1, 2, K / 2, N]): the accessor reads it
+                    // tile by tile as any sharded layout; for the price (plan_sparse's busiest shard core) the shard's
+                    // tile rows of one expert (its K extent, or its experts' whole K rows when it spans K) and columns
+                    const auto& nd = *mc.nd_shard_spec();
+                    const auto& sd = nd.shard_shape;
+                    const uint32_t sr = sd.rank();
+                    const uint32_t d_n = sd[-1], d_k = sr >= 2 ? sd[-2] : 1u, d_e = sr >= 3 ? sd[-3] : 1u;
+                    const uint32_t Kt = (ps[-2] + 31) / 32;
+                    w->l1_banks = nd.grid.num_cores();
+                    w->l1_shr = d_k >= ps[-2] ? d_e * Kt : (d_k + 31) / 32;
+                    w->l1_shc = (d_n + 31) / 32;
+                }
             } else {
                 const auto& ss = *mc.shard_spec();
                 if (transposed || ss.shape[1] < Np || ss.shape[0] % K) {

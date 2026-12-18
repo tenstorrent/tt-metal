@@ -278,7 +278,7 @@ Mode1DProgram build_1d_program(
     const uint32_t nslot0 = cfg.nslot0, nslot1 = cfg.nslot1;
     TT_FATAL(!io.in_sharded && !io.out_sharded, "automatmul 1D: interleaved io only (its readers / writers walk banks)");
     TT_FATAL(Kt % ibw == 0 && Mt % sh == 0 && pcn % sw == 0, "automatmul 1D: inconsistent blocking");
-    // NAT8 (DESIGN §2.69): a 32x16-tile weight (w.tw 16): in1 CB pages of 32x16 tiles (DRAM-aligned, w.tb), output and
+    // NAT8 (DESIGN §2.73): a 32x16-tile weight (w.tw 16): in1 CB pages of 32x16 tiles (DRAM-aligned, w.tb), output and
     // partials CBs in [32, 16] tiles; matmul_block (no mm_fast.h row loop); read tile by tile, no bias
     const uint32_t tw = w.tw;
     const std::optional<uint32_t> tile_w = tw == 32 ? std::nullopt : std::optional<uint32_t>(tw);

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""NAT8 (NAT6-2, 2026-12-18; DESIGN.md §2.69): a weight in 32x16 tiles (ttnn.Tile((32, 16))) read natively by the 1D
+"""NAT8 (NAT6-2, 2026-12-18; DESIGN.md §2.73): a weight in 32x16 tiles (ttnn.Tile((32, 16))) read natively by the 1D
 and 2D programs, as tt-metal's matmul takes it: the output in [32, 16] tiles, every call checked against torch (PCC of the
 operands as stored) and, where tt-metal serves the same call, against ttnn.matmul / ttnn.linear's own result.
 
@@ -145,7 +145,7 @@ def test_w16_io_dtypes(device, idt, odt):
     pages at the DRAM-aligned 576 / 320 B stride in the banks, amm_out_r1.h PS; exabox 292041 before: wrong)"""
     w, wq = w16(device, 1024, 1024, "bf16")
     a, aq = act_in(device, (1, 1, 96, 1024), dt=idt)
-    if idt == ttnn.float32 and odt == ttnn.bfloat4_b:  # wrong on device (exabox 292611): refused, DESIGN.md 2.69
+    if idt == ttnn.float32 and odt == ttnn.bfloat4_b:  # wrong on device (exabox 292611): refused, DESIGN.md 2.73
         with pytest.raises(ValueError):
             amm.matmul(a, w, dtype=odt)
         return
@@ -188,7 +188,7 @@ def test_w16_output_tensor_in_place(device):
 
 
 def test_w16_batch_fold_transpose_a_coff(device):
-    """input batches folded into M; in0_column_offset; transpose_a refused (DESIGN.md 2.69)"""
+    """input batches folded into M; in0_column_offset; transpose_a refused (DESIGN.md 2.73)"""
     w, wq = w16(device, 512, 768, "bf16")
     a, aq = act_in(device, (3, 64, 512))
     check16("fold", amm.matmul(a, w), aq @ wq, w, 0.9995)
@@ -266,7 +266,7 @@ def test_w16_bias(device, plan, act, bdt):
 
 
 def test_w16_refusals(device):
-    """configurations not served with 32x16 weight tiles raise ValueError before any device work (DESIGN.md 2.69)"""
+    """configurations not served with 32x16 weight tiles raise ValueError before any device work (DESIGN.md 2.73)"""
     w, _ = w16(device, 512, 512, "bf16")
     a, _ = act_in(device, (1, 1, 64, 512))
     b = ttnn.from_torch(torch.randn(1, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
