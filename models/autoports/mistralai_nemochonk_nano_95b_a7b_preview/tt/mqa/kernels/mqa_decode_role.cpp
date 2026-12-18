@@ -35,6 +35,7 @@
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_unary/relu.h"
 #include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_binary_sfpu.h"
@@ -865,7 +866,7 @@ void kernel_main() {
         const uint32_t mb = get_write_ptr(cb_amask);
         for (uint32_t r = 0; r < 32; ++r) {
             for (uint32_t c = 0; c < 32; ++c) {
-                L1H(mb + tofs(r, c, 2))[0] = (c >= lastvalid) ? 0xFF80 : 0;
+                L1H(mb + tofs(r, c, 2))[0] = (c >= lastvalid) ? 0xF149 : 0;  // -1e30: finite, so lo = S - hi stays 0
             }
         }
         cb_push_back(cb_amask, 1);
@@ -1450,34 +1451,46 @@ void kernel_main() {
         }
         tilize_uninit(cb_kvrm, cb_kv);
         cb_wait_front(cb_kv, 16 * n);
-        // S_i = Qa K_i^T (+ mask) x 1/16
+        // S_i = Qa K_i^T (+ mask) x 1/16, as hi = tf32(S_i) (tiles 0..n-1: the max reduce reads them exactly) and
+        // lo = S_i - hi (tiles n..2n-1): the FPU's tf32 operands then lose nothing of S
         reconfig_data_format(cb_kv, cb_qa);
         pack_reconfig_data_format(cb_s);
-        cb_reserve_back(cb_s, n);
+        cb_reserve_back(cb_s, 2 * n);
         for (uint32_t i = 0; i < n; ++i) {
+            reconfig_data_format(cb_kv, cb_qa);
             matmul_init(cb_qa, cb_kv, 1);
             tile_regs_acquire();
             for (uint32_t k = 0; k < 8; ++k) {
                 matmul_tiles(cb_qa, cb_kv, k, 16 * i + k, 0);
             }
             const bool masked = (c0 + i + 1 == nchunk) && lastvalid < 32;
-            if (masked) {
+            if (masked) {  // + mask (0 / -1e30) on the SFPU: an FPU add would truncate S to tf32 (dest -> srcA)
                 cb_wait_front(cb_amask, 1);
-                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask);
-                add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, 0, 0);
+                reconfig_data_format_srca(cb_amask);
+                copy_init(cb_amask);
+                copy_tile(cb_amask, 0, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
             }
             binop_with_scalar_tile_init();
             mul_unary_tile(0, 0x3D800000u);  // x 1/16 = head_dim^-0.5 (exact)
+            copy_dest_values_init();
+            copy_dest_values<DataFormat::Float32>(0, 1);
+            MATH((ncf_sfpu::round_srcb_init()));
+            MATH((ncf_sfpu::round_tf32_tile(1)));
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_s, i);
+            pack_tile(1, cb_s, i);
+            pack_tile(0, cb_s, n + i);
             tile_regs_release();
             if (masked) {
                 cb_pop_front(cb_amask, 1);
             }
         }
-        cb_push_back(cb_s, n);
-        cb_wait_front(cb_s, n);
+        cb_push_back(cb_s, 2 * n);
+        cb_wait_front(cb_s, 2 * n);
         // cm = rowmax(S)
         reconfig_data_format(cb_s, cb_const);
         pack_reconfig_data_format(cb_cm);
@@ -1536,21 +1549,21 @@ void kernel_main() {
         }
         cb_pop_front(cb_cm, 1);
         cb_wait_front(cb_m, 1);
-        // P = exp(S - m) in fp32 on the SFPU: S unpacked to DST exactly (cb_s unpacks to dest), m (tf32-exact, an FPU
-        // max) replicated over the columns by ONES (x) bcast_cols(m). (S - m on the FPU truncated S to tf32 first: a
-        // per-key error of |S| 2^-10 in the exponent, visible as a 1e-3 gain scatter when few keys carry the weight.)
+        // P = exp((hi - m) + lo): hi - m exact on the FPU (both tf32), lo added on the SFPU. (S - m from a plain fp32 S
+        // truncated S to tf32 first: a per-key error of |S| 2^-10 in the exponent, visible as a 1e-3 gain scatter when
+        // few keys carry the weight.)
         pack_reconfig_data_format(cb_p);
         cb_reserve_back(cb_p, n);
         for (uint32_t i = 0; i < n; ++i) {
             tile_regs_acquire();
-            reconfig_data_format(cb_const, cb_m);
-            mul_bcast_cols_init(cb_const, cb_m);
-            mul_tiles_bcast_cols(cb_const, cb_m, K_ONES, 0, 1);
+            reconfig_data_format(cb_s, cb_m);
+            sub_bcast_cols_init(cb_s, cb_m);
+            sub_tiles_bcast_cols(cb_s, cb_m, i, 0, 0);
             reconfig_data_format_srca(cb_s);
             copy_init(cb_s);
-            copy_tile(cb_s, i, 0);
-            sub_binary_tile_init();
-            sub_binary_tile(0, 1, 0);
+            copy_tile(cb_s, n + i, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
             exp_tile_init();
             exp_tile(0);
             tile_regs_commit();
@@ -1559,7 +1572,7 @@ void kernel_main() {
             tile_regs_release();
         }
         cb_push_back(cb_p, n);
-        cb_pop_front(cb_s, n);
+        cb_pop_front(cb_s, 2 * n);
         cb_wait_front(cb_p, n);
         // l = l * corr + P x ONES: the same P operand (srcB) as in P V, so numerator and denominator see identical
         // probabilities; l comes out replicated over the 32 columns

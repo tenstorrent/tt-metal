@@ -238,9 +238,9 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
             fails.append((batch, u, t, "append"))
         if not valid:
             fails.append((batch, u, t, "select"))
-        if p1 < 0.999 or p2 < 0.99:
+        if not (p1 >= 0.999 and p2 >= 0.99) or not torch.isfinite(o_dev).all():  # NaN fails too
             fails.append((batch, u, t, "out"))
-        if abs(gain - 1) > 1e-3 or abs(gain_y - 1) > 1e-3:
+        if not (abs(gain - 1) <= 1e-3 and abs(gain_y - 1) <= 1e-3):
             fails.append((batch, u, t, f"gain {gain:.5f} wo-gain {gain_y:.5f}"))
     ttnn.deallocate(cache.kv)
     ttnn.deallocate(cache.idx)

@@ -285,7 +285,7 @@ class MQADecode:
             ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("qa", bf, N_QA), ("qsel", bf, 32),
             ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
-            ("s", f32, 2), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
+            ("s", f32, 4), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
             ("x", f32, 5), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # stackrm: the combiners' (O | l) stack tiles, written by the cores as tile faces; stack: the leader's landing
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, LPAGES),
@@ -366,7 +366,7 @@ class MQADecode:
 
         P.add_role(Role(
             name="mqa", source=KERNEL, named=named, variants=[Variant(cores)],
-            fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True, unpack_fp32_cbs=(cb["cb_s"],),
+            fidelity=ttnn.MathFidelity.HiFi4, fp32_dest=True,
             common={"ncrisc": common, "brisc": common, "trisc": common},
             per_core={"ncrisc": per_core, "brisc": per_core, "trisc": per_core},
         ))
