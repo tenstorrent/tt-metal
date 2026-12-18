@@ -32,7 +32,7 @@ if len(sys.argv) > 1:
 pmm = PrefillMatmul(dev)
 
 
-def timeit(fn, reps=8):
+def timeit(fn, reps=20):
     y = fn()
     ttnn.synchronize_device(dev)
     y.deallocate()

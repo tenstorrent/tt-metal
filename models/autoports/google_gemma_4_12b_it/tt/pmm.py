@@ -33,7 +33,10 @@ class PrefillMatmul:
         self.fidelity = fidelity
         self.bw = bw
         self.max_mb = max_mb
-        self.in1_blocks = in1_blocks
+        self.in1_blocks = int(os.environ.get("GEMMA4_PMM_IN1_BLOCKS", in1_blocks))
+        self.in0_slots = int(os.environ.get("GEMMA4_PMM_IN0_SLOTS", 2))
+        # probe only: PMM_ABLATE_W (no weight reads) / PMM_ABLATE_X (no activation multicast); results are garbage
+        self.dm_defines = [(d, "1") for d in os.environ.get("GEMMA4_PMM_ABLATE", "").split(",") if d]
         self.cores = [ttnn.CoreCoord(x, y) for y in range(self.gy) for x in range(self.gx)]
         self.crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.gx - 1, self.gy - 1))])
         self.virt = {(c.x, c.y): dev.worker_core_from_logical_core(c) for c in self.cores}
@@ -96,6 +99,7 @@ class PrefillMatmul:
             core_ranges=crs,
             named_compile_time_args=list(named0.items()),
             runtime_args=rt0,
+            defines=self.dm_defines,
             common_runtime_args=[0, 0],
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0 if self.in1_noc1 else ttnn.NOC.NOC_1
@@ -107,6 +111,7 @@ class PrefillMatmul:
             core_ranges=crs,
             named_compile_time_args=list(named1.items()),
             runtime_args=rt1,
+            defines=self.dm_defines,
             common_runtime_args=[0, 0],
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1 if self.in1_noc1 else ttnn.NOC.NOC_0
@@ -166,9 +171,9 @@ class PrefillMatmul:
             )
 
         cbs = [
-            cb(0, 2 * mb * bw, ttnn.bfloat16, ATB),
+            cb(0, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
             cb(1, self.in1_blocks * bw * pn, ttnn.bfloat8_b, WTB),
-            cb(2, 2 * mb * bw, ttnn.bfloat16, ATB),
+            cb(2, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
             cb(4, mb * pn, ttnn.bfloat16, ATB),
             cb(5, mb * pn, ttnn.float32, FTB),
         ]

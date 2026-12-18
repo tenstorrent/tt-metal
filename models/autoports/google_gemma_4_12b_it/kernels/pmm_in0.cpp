@@ -54,7 +54,15 @@ void kernel_main() {
         for (uint32_t kb = 0; kb < NKB; ++kb) {
             cb_reserve_back(CB_IN0, BLK);
             const uint32_t l1 = get_write_ptr(CB_IN0);
+#ifdef PMM_ABLATE_X
             if (is_sender) {
+                cb_wait_front(CB_XS, BLK);
+                cb_pop_front(CB_XS, BLK);
+            }
+            if (false) {
+#else
+            if (is_sender) {
+#endif
                 cb_wait_front(CB_XS, BLK);
                 const uint32_t src = get_read_ptr(CB_XS);
                 if constexpr (NDESTS > 0) {
@@ -68,7 +76,11 @@ void kernel_main() {
                 }
                 noc_async_write_barrier();
                 cb_pop_front(CB_XS, BLK);
-            } else {
+            } else
+#ifdef PMM_ABLATE_X
+                if (false)
+#endif
+            {
                 noc_semaphore_set(valid, 0);
                 noc_semaphore_inc(sender_ready, 1);
                 noc_semaphore_wait(valid, 1);

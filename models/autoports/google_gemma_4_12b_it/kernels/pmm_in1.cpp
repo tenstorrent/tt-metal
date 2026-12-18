@@ -42,6 +42,7 @@ void kernel_main() {
             }
             cb_reserve_back(CB_IN1, BW * PN);
             uint32_t l1 = get_write_ptr(CB_IN1);
+#ifndef PMM_ABLATE_W
             if (run) {
                 for (uint32_t kk = 0; kk < BW; ++kk) {
                     const uint32_t k = kb * BW + kk;
@@ -50,6 +51,7 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
             }
+#endif
             cb_push_back(CB_IN1, BW * PN);
         }
     }
