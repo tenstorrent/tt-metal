@@ -1287,6 +1287,7 @@ class Qwen4Prefill:
         for s in range(0, len(tokens), self.max_chunk):
             ch = tokens[s : s + self.max_chunk]
             out.append(self._chunk(ch, slot, p0 + s, all_logits or s + self.max_chunk >= len(tokens), all_logits, ctx))
+        self._req_masks = {}  # freed with the request (a traced prefill may replay over them)
         self.T.stop()
         if all_logits:
             return torch.cat(out, 0)
