@@ -47,13 +47,13 @@
 // EMPTY_DESC-NOT: A HAL sequence must not be empty
 // EMPTY_DESC-NOT: __builtin_trap
 // INVALID_CLEAR_DVALID: error: static assertion failed: Counters clear_dvalid must be None, SrcA, SrcB, or Both
-// DEST_INVALID: error: static assertion failed: Counters dest operation or value is invalid
+// DEST_INVALID: error: static assertion failed: Counters dest must be a valid operation with Step in
 // DEST_INVALID-NOT: __builtin_trap
-// SRCA_INVALID: error: static assertion failed: Counters src_a operation or value is invalid
-// SFPU_INVALID: error: static assertion failed: Counters sfpu_sp value must fit in 10 bits (<= 1023)
-// SINGLE_INSTR_ONLY: error: static assertion failed: This MOP slot takes a sequence of exactly 1 instruction
+// SRCA_INVALID: error: static assertion failed: Counters src_a must be a valid operation with Step in
+// SFPU_INVALID: error: static assertion failed: Counters sfpu_sp value must be in [0, 1023]
+// SINGLE_INSTR_ONLY: error: static assertion failed: MOP slot must be a sequence of exactly 1 instruction
 // BAD_CONVERSION: {{error: could not convert|cannot convert}}
-// SRCB_INVALID: error: static assertion failed: Counters src_b operation or value is invalid
+// SRCB_INVALID: error: static assertion failed: Counters src_b must be a valid operation with Step in
 // NONCONST: '{{value|mask}}' is not a constant expression
 // NO_ISSUE: error: no matching function for call to {{.*}}set
 // NO_ENCODE: error: no matching function for call to {{.*}}set(

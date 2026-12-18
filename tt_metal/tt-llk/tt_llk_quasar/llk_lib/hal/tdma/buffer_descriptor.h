@@ -142,20 +142,18 @@ namespace detail
 template <BufferLayout Layout>
 constexpr TileDims checked_dims()
 {
-    static_assert(is_valid_l1_format(Layout.format), "BufferDescriptor format must be a valid Quasar L1 DataFormat");
-    static_assert(is_valid_format_for_tile_size(Layout.format, Layout.tile_size), "BufferDescriptor TileSize::Face1x16 is not valid with MX formats");
+    static_assert(is_valid_l1_format(Layout.format), "BufferDescriptor format must be a valid L1 DataFormat");
+    static_assert(is_valid_format_for_tile_size(Layout.format, Layout.tile_size), "BufferDescriptor with an MX format cannot use TileSize::Face1x16");
     return tile_dims<Layout.tile_size>();
 }
 
 constexpr void validate_addresses(const BufferAddresses &addresses)
 {
-    hal::detail::require(
-        is_valid_l1_addr(addresses.l1_base_addr_16b), "BufferDescriptor l1_base_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
-    hal::detail::require(
-        is_valid_l1_addr(addresses.l1_limit_addr_16b), "BufferDescriptor l1_limit_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
+    hal::detail::require(is_valid_l1_addr(addresses.l1_base_addr_16b), "BufferDescriptor l1_base_addr_16b must be in [0, hal::tdma::L1_ADDR_16B_MAX]");
+    hal::detail::require(is_valid_l1_addr(addresses.l1_limit_addr_16b), "BufferDescriptor l1_limit_addr_16b must be in [0, hal::tdma::L1_ADDR_16B_MAX]");
     hal::detail::require(
         is_valid_limit_range(addresses.l1_base_addr_16b, addresses.l1_limit_addr_16b),
-        "BufferDescriptor non-zero l1_limit_addr_16b must be >= l1_base_addr_16b");
+        "BufferDescriptor l1_limit_addr_16b must be 0 or at least l1_base_addr_16b");
 }
 } // namespace detail
 
@@ -248,8 +246,7 @@ public:
     template <hal::cfg::Access A = hal::cfg::Access::MMIO>
     inline __attribute__((always_inline)) void write_base_addr(const std::uint32_t l1_base_addr_16b) const
     {
-        hal::detail::require(
-            detail::is_valid_l1_addr(l1_base_addr_16b), "BufferDescriptor l1_base_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
+        hal::detail::require(detail::is_valid_l1_addr(l1_base_addr_16b), "BufferDescriptor l1_base_addr_16b must be in [0, hal::tdma::L1_ADDR_16B_MAX]");
 
         constexpr auto bd = hal::cfg::BufferDescriptorTable[Id];
         hal::cfg::write<A, bd.L1BaseAddr>(l1_base_addr_16b);
@@ -266,8 +263,7 @@ public:
     template <hal::cfg::Access A = hal::cfg::Access::MMIO>
     inline __attribute__((always_inline)) void write_limit_addr(const std::uint32_t l1_limit_addr_16b) const
     {
-        hal::detail::require(
-            detail::is_valid_l1_addr(l1_limit_addr_16b), "BufferDescriptor l1_limit_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
+        hal::detail::require(detail::is_valid_l1_addr(l1_limit_addr_16b), "BufferDescriptor l1_limit_addr_16b must be in [0, hal::tdma::L1_ADDR_16B_MAX]");
 
         constexpr auto bd = hal::cfg::BufferDescriptorTable[Id];
         hal::cfg::write<A, bd.L1LimitAddr>(l1_limit_addr_16b);

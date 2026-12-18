@@ -24,8 +24,8 @@ namespace detail
 template <Field F>
 struct FieldTarget
 {
-    static_assert(F.width <= CfgWordBits, "field wider than 32b cannot be assigned through a single value");
-    static_assert(F.shamt + F.width <= CfgWordBits, "field crosses a CFG word boundary");
+    static_assert(F.width <= CfgWordBits, "cfg::set Field must be at most 32 bits wide to take a single value");
+    static_assert(F.shamt + F.width <= CfgWordBits, "cfg::Field must not cross a CFG word boundary");
 
     static constexpr std::uint32_t addr  = F.addr32(); ///< Destination CFG word address.
     static constexpr std::uint32_t shift = F.shamt;    ///< Left shift that positions the field value in the word.
@@ -36,7 +36,7 @@ struct FieldTarget
 template <Field F, std::uint32_t Value>
 struct FixedFieldAssignment : FieldTarget<F>
 {
-    static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
+    static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "cfg::write value must fit in the field width");
     static constexpr bool is_fixed       = true;
     static constexpr std::uint32_t value = Value;
 };
@@ -66,9 +66,9 @@ public:
     static constexpr std::uint32_t words = Size == GprTransferSize::Bits128 ? 4u : 1u; ///< Number of complete destination words.
     static constexpr std::uint32_t addr  = F.addr32() + WordOffset;                    ///< First destination CFG word address.
 
-    static_assert(WordOffset + words <= detail::anchor_word_limit(F), "GPR write extends past its anchor field");
-    static_assert(addr < detail::CfgWordCount, "CFG write destination lies outside Quasar CFG space");
-    static_assert(words <= detail::CfgWordCount - addr, "GPR write crosses the end of Quasar CFG space");
+    static_assert(WordOffset + words <= detail::anchor_word_limit(F), "GPR-backed cfg::write must stay within its anchor field");
+    static_assert(addr < detail::CfgWordCount, "cfg::write destination must lie within CFG space");
+    static_assert(words <= detail::CfgWordCount - addr, "GPR-backed cfg::write must end within CFG space");
 
     hal::Gpr<GprIndex> source; ///< Source GPR identity. Its alignment is checked at emission.
 };

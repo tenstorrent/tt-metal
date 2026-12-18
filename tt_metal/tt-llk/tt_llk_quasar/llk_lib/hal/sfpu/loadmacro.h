@@ -244,7 +244,7 @@ constexpr void check_macro_slot()
 {
     static_assert(
         is_valid(Slot.instruction) && Slot.instruction != MacroInstruction::DefaultStore,
-        "SFPU MacroSequence simple, mad and round instruction must be None, Nop, or Register4..7");
+        "SFPU MacroSequence simple, mad, and round instruction must be None, Nop, or Register4 to Register7");
     static_assert(Slot.delay <= MACRO_DELAY_MAX, "SFPU MacroSequence delay must be in [0, 7]");
     static_assert(
         Slot.instruction != MacroInstruction::None || (Slot.delay == 0u && !Slot.to_staging && !Slot.load_as_source_b),
@@ -259,11 +259,11 @@ constexpr void check_macro_sequence()
     check_macro_slot<Sequence.round>();
     static_assert(
         Sequence.store.instruction == MacroInstruction::DefaultStore || is_programmable(Sequence.store.instruction),
-        "SFPU MacroSequence must store on Quasar A0; set store.instruction to DefaultStore or Register4..7");
+        "SFPU MacroSequence must store on Quasar A0; set store.instruction to DefaultStore or Register4 to Register7");
     static_assert(Sequence.store.delay <= MACRO_DELAY_MAX, "SFPU MacroSequence delay must be in [0, 7]");
     static_assert(
         Sequence.store.instruction != MacroInstruction::DefaultStore || !Sequence.store.add_address,
-        "SFPU MacroSequence add_address needs a programmed store instruction; DefaultStore has no address");
+        "SFPU MacroSequence add_address requires a programmed store instruction; DefaultStore has no address");
 }
 
 /** @brief Validate @p Op as the instruction of register @p Register, when a sequence slot of unit @p Unit selects it. */
@@ -287,7 +287,7 @@ constexpr void check_register_instruction()
     check_slot_instruction<Sequence.store.instruction, MacroUnit::Store, Register, Op>();
     if constexpr (Sequence.simple.instruction == Register && Sequence.simple.to_staging)
     {
-        static_assert(opcode(Op) != OPCODE_SFPSWAP, "SFPU Swap ignores to_staging in a LOADMACRO sequence on Quasar A0");
+        static_assert(opcode(Op) != OPCODE_SFPSWAP, "SFPU Swap in a LOADMACRO sequence must not set to_staging on Quasar A0");
     }
 }
 
@@ -325,7 +325,7 @@ template <MacroInstruction Register, hal::Operation Op>
 constexpr auto checked_program_instruction()
 {
     check_instruction_register<Register>();
-    static_assert(macro_unit(opcode(Op)) != MACRO_UNIT_NONE, "SFPU program_instruction takes a Simple-, MAD-, Round- or Store-unit SFPU instruction");
+    static_assert(macro_unit(opcode(Op)) != MACRO_UNIT_NONE, "SFPU program_instruction requires a Simple-, MAD-, Round-, or Store-unit SFPU instruction");
     return operation::program_register<instruction_register(Register), Op.word>();
 }
 
@@ -370,11 +370,12 @@ namespace operation
  *       `SFPTRANSP`) are captured the same way.
  */
 template <MacroInstruction Register, hal::Operation Op>
-[[nodiscard]] constexpr hal::Operation capture()
+constexpr hal::Operation capture()
 {
     detail::check_instruction_register<Register>();
-    static_assert(detail::opcode(Op) != detail::OPCODE_SFPSTORE, "SFPU capture of a Store hangs instruction issue on Quasar A0; use program_instruction");
-    static_assert(detail::macro_unit(detail::opcode(Op)) != detail::MACRO_UNIT_NONE, "SFPU capture takes a Simple-, MAD- or Round-unit SFPU instruction");
+    static_assert(
+        detail::opcode(Op) != detail::OPCODE_SFPSTORE, "SFPU capture must not mark a Store on Quasar A0 (it hangs instruction issue); use program_instruction");
+    static_assert(detail::macro_unit(detail::opcode(Op)) != detail::MACRO_UNIT_NONE, "SFPU capture requires a Simple-, MAD-, or Round-unit SFPU instruction");
     static_assert(detail::opcode(Op) != detail::OPCODE_SFPLUT, "SFPU capture cannot mark a Lut, which has no destination field; use program_instruction");
     return hal::detail::make_operation(
         (Op.word & ~detail::DEST_FIELD_MASK) |
@@ -383,7 +384,7 @@ template <MacroInstruction Register, hal::Operation Op>
 
 /** @brief Encode a register-file load that starts a LOADMACRO sequence (`SFPLOADMACRO`). */
 template <LoadMacro Descriptor>
-[[nodiscard]] constexpr hal::Operation load_macro()
+constexpr hal::Operation load_macro()
 {
     detail::check_sequence_index<Descriptor.sequence>();
     detail::check_dest<Descriptor.dest>();
@@ -407,7 +408,7 @@ namespace operation
  * @note Overwrites `LREG0` in every enabled lane.
  */
 template <MacroInstruction Register, hal::Operation Op>
-[[nodiscard]] constexpr auto program_instruction()
+constexpr auto program_instruction()
 {
     return detail::checked_program_instruction<Register, Op>();
 }
@@ -432,7 +433,7 @@ namespace operation
  * @note Overwrites `LREG0` in every enabled lane.
  */
 template <std::uint32_t Sequence, std::uint32_t Value>
-[[nodiscard]] constexpr auto program_sequence()
+constexpr auto program_sequence()
 {
     return detail::checked_program_sequence<Sequence, Value>();
 }

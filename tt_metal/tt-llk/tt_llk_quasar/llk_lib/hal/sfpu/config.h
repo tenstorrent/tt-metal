@@ -255,7 +255,7 @@ namespace operation
 
 /** @brief Encode a configuration-register write (`SFPCONFIG`). */
 template <Config Descriptor>
-[[nodiscard]] constexpr hal::Operation config()
+constexpr hal::Operation config()
 {
     static_assert(detail::is_valid(Descriptor.target), "SFPU Config target must be a ConfigRegister enumerator; set it explicitly");
     static_assert(detail::is_valid(Descriptor.source), "SFPU Config source must be LReg0, Immediate, or Default; set it explicitly");
@@ -278,7 +278,7 @@ template <Config Descriptor>
         static_assert(Descriptor.value == 0u, "SFPU Config value is only used by ConfigSource::Immediate; leave it 0");
         static_assert(
             Descriptor.source != ConfigSource::Default || detail::has_default(Descriptor.target),
-            "SFPU Config Default source applies only to ProgrammableConstant2..5");
+            "SFPU Config Default source applies only to ProgrammableConstant2 to ProgrammableConstant5");
     }
     return hal::detail::make_operation(detail::encode(Descriptor));
 }
@@ -297,7 +297,7 @@ namespace operation
  * @note Overwrites `LREG0` in every enabled lane.
  */
 template <ConfigRegister Register, std::uint32_t Value>
-[[nodiscard]] constexpr auto program_register()
+constexpr auto program_register()
 {
     return hal::Sequence<
         operation::load_immediate<LoadImmediate {.dest = LReg::L0, .format = ImmediateFormat::Lo16Only, .value = Value & detail::IMM16_MAX}>(),

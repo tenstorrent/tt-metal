@@ -35,13 +35,13 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/zeroacc-runtime-args.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/zeroacc-half-enum-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 
-// INVALID_SOURCE_MASK: error: static assertion failed: SourceRegister mask must be non-zero and fit in five bits
+// INVALID_SOURCE_MASK: error: static assertion failed: SourceRegister mask must be non-zero and fit in 5 bits
 // SOLO_METADATA: error: static assertion failed: SETDVALID with SrcBMetadata must also include SrcB to keep metadata and SrcB bank pointers aligned
 // CLEAR_METADATA: error: static assertion failed: CLEARDVALID cannot clear SrcBMetadata; use reset_src_dvalid() to realign metadata
 // KEEP_NEEDS_AB: error: static assertion failed: BankSwitch::Keep only applies when clearing SrcA and/or SrcB
 // INVALID_BANK_SWITCH: error: static assertion failed: CLEARDVALID BankSwitch must be Advance or Keep
-// INVALID_PULSE_CLIENT: error: static assertion failed: pulse_dvalid DestClient mask must be non-zero and fit in four bits
-// INVALID_DEST_BITS: error: static assertion failed: dest_dvalid_reset mask must fit in four bits (<= 0xf)
+// INVALID_PULSE_CLIENT: error: static assertion failed: pulse_dvalid DestClient mask must be non-zero and fit in 4 bits
+// INVALID_DEST_BITS: error: static assertion failed: dest_dvalid_reset mask must fit in 4 bits
 // RESET_DEST_EMPTY: error: static assertion failed: reset_dvalid must reset at least one dvalid bit or client bank ID
 // ZEROSRC_ONLY_AB: error: static assertion failed: ZEROSRC only supports SrcA, SrcB, or SrcA | SrcB
 // INVALID_ZEROSRC_BANK: error: static assertion failed: ZEROSRC SrcBank must be Write, Read, or All
@@ -49,8 +49,8 @@
 // INVALID_ADDRMOD: error: static assertion failed: ZEROACC AddrMod must be in [0, 7]
 // INVALID_DEST_MODE: error: static assertion failed: ZEROACC DestMode must be Bit16 or Bit32
 // INVALID_ZF_ACTION: error: static assertion failed: ZEROACC ZeroFlagAction must be SetZero or ClearZero
-// INVALID_ROW: error: static assertion failed: ZEROACC row offset must be < 1024 (Bit16) or < 512 (Bit32)
-// INVALID_FACE: error: static assertion failed: ZEROACC face index must be < 64 (Bit16) or < 32 (Bit32)
+// INVALID_ROW: error: static assertion failed: ZEROACC row offset must be in [0, 1023] (Bit16) or [0, 511] (Bit32)
+// INVALID_FACE: error: static assertion failed: ZEROACC face index must be in [0, 63] (Bit16) or [0, 31] (Bit32)
 // NONCONST-DAG: error: 'row' is not a constant expression
 // NONCONST-DAG: error: 'face' is not a constant expression
 // NONCONST-DAG: error: 'encoded_row' is not a constant expression

@@ -270,8 +270,8 @@ template <DataValid DV, std::uint32_t UnpackType, std::uint32_t RowIndex, std::u
 inline constexpr __attribute__((always_inline)) hal::Operation encode_tile_misc(hal::tdma::BufferDescriptorSlot<Id>, const Tile params)
 {
     static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-    hal::detail::require(params.src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile must fit in 5 bits (<= 31)");
-    hal::detail::require(params.dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile must fit in 2 bits (<= 3)");
+    hal::detail::require(params.src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile must be in [0, 31]");
+    hal::detail::require(params.dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile must be in [0, 3]");
     return hal::detail::make_operation(TT_OP_UNPACR_TILE_MISC(UnpackType, RowIndex, 0u, params.dst_tile, params.src_tile, Id, hal::to_underlying(DV)));
 }
 
@@ -279,8 +279,8 @@ template <DataValid DV, std::uint32_t UnpackType, std::uint32_t RowIndex, Tile I
 constexpr hal::Operation encode_tile_misc_inc(hal::tdma::BufferDescriptorSlot<Id>)
 {
     static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-    static_assert(Inc.src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile increment must fit in 5 bits (<= 31)");
-    static_assert(Inc.dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile increment must fit in 2 bits (<= 3)");
+    static_assert(Inc.src_tile <= MISC_SRC_TILE_MAX, "UNPACR_TILE_MISC src_tile increment must be in [0, 31]");
+    static_assert(Inc.dst_tile <= MISC_DST_TILE_MAX, "UNPACR_TILE_MISC dst_tile increment must be in [0, 3]");
     return hal::detail::make_operation(TT_OP_UNPACR_TILE_MISC(UnpackType, RowIndex, 1u, Inc.dst_tile, Inc.src_tile, Id, hal::to_underlying(DV)));
 }
 
@@ -359,10 +359,10 @@ inline constexpr __attribute__((always_inline)) RvWords encode_rv_common(
 {
     static_assert(R <= Route::Dest, "RV_UNPACR route must be SrcA, SrcB, SrcS, or Dest");
     static_assert(is_valid(DV), "RV_UNPACR DataValid must be Keep or Set");
-    static_assert(!Tilize || R != Route::SrcS, "RV_UNPACR tilize does not support Unpacker2 (SrcS)");
+    static_assert(!Tilize || R != Route::SrcS, "RV_UNPACR tilize only supports Unpacker0 and Unpacker1");
     static_assert(
         is_valid_unpack_conversion(R, Config.src_format, Config.dst_format),
-        "RV_UNPACR (src_format, dst_format) pair is not a legal Quasar unpacker conversion for this route");
+        "RV_UNPACR (src_format, dst_format) pair must be a legal unpacker conversion for this route");
     static_assert(
         Config.tile_size != hal::tdma::TileSize::Face1x16 || !is_2x_format(Config.dst_format), "RV_UNPACR 2x output formats cannot use TileSize::Face1x16");
 
@@ -397,8 +397,8 @@ public:
         constexpr __attribute__((always_inline)) hal::Operation tile(hal::tdma::BufferDescriptorSlot<Id>, const Tile params = {}) const
         {
             static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-            hal::detail::require(params.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile must fit in 8 bits (<= 255)");
-            hal::detail::require(params.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile must fit in 9 bits (<= 511)");
+            hal::detail::require(params.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile must be in [0, 255]");
+            hal::detail::require(params.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile must be in [0, 511]");
 
             constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
 
@@ -425,8 +425,8 @@ public:
         constexpr hal::Operation tile_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
             static_assert(is_valid(DV), "Unpack DataValid must be Keep or Set");
-            static_assert(Inc.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile increment must fit in 8 bits (<= 255)");
-            static_assert(Inc.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile increment must fit in 9 bits (<= 511)");
+            static_assert(Inc.src_tile <= hal::tdma::L1_TILE_IDX_MAX, "UNPACR TILE src_tile increment must be in [0, 255]");
+            static_assert(Inc.dst_tile <= hal::tdma::REG_TILE_IDX_MAX, "UNPACR TILE dst_tile increment must be in [0, 511]");
 
             constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
 
@@ -614,7 +614,7 @@ public:
         template <TilizeConfig Config, std::uint32_t Id>
         constexpr hal::Operation tilize(hal::tdma::BufferDescriptorSlot<Id>) const
         {
-            static_assert(R != Route::SrcS, "UNPACR_TILIZE does not support Unpacker2 (SrcS)");
+            static_assert(R != Route::SrcS, "UNPACR_TILIZE only supports Unpacker0 and Unpacker1");
             static_assert(is_valid(Config.dvalid), "UNPACR_TILIZE DataValid must be Keep or Set");
             static_assert(hal::tdma::detail::is_valid(Config.reset), "UNPACR_TILIZE ZCounterReset must be None, SrcZ, DstZ, or Both");
             static_assert(Config.src_z_inc <= hal::tdma::Z_INC_MAX, "UNPACR_TILIZE src_z_inc must be in [0, 3]");

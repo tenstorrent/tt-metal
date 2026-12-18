@@ -196,8 +196,8 @@ constexpr void check_row_offset()
     {
         static_assert(
             Descriptor.row_offset <= row_max(Descriptor.file, Descriptor.format, IsStore),
-            "SFPU row_offset exceeds the register file: Dest [0, 1020] (16-bit) or [0, 508] (32-bit), SrcS [0, 20] (16-bit) or [0, 8] (32-bit); a "
-            "Hi16 or Lo16 store is 32-bit");
+            "SFPU row_offset must be in [0, 1020] (Dest 16-bit), [0, 508] (Dest 32-bit), [0, 20] (SrcS 16-bit), or [0, 8] (SrcS 32-bit); a Hi16 or Lo16 store "
+            "is 32-bit");
     }
 }
 
@@ -207,7 +207,7 @@ constexpr void check_store_source()
 {
     static_assert(
         is_valid(Src) && Src.index < BACKDOOR_CAPTURE_FIRST,
-        "SFPU Store source must be an LReg or a Constant below Programmable3: indices 12..15 are captured as a LOADMACRO instruction; set it explicitly");
+        "SFPU Store source must be an LReg or a Constant below Programmable3 (indices [12, 15] are captured as a LOADMACRO instruction); set it explicitly");
 }
 
 template <LoadImmediate Descriptor>
@@ -224,7 +224,7 @@ namespace operation
 
 /** @brief Encode a register-file load (`SFPLOAD`). */
 template <Load Descriptor>
-[[nodiscard]] constexpr hal::Operation load()
+constexpr hal::Operation load()
 {
     detail::check_dest<Descriptor.dest>();
     detail::check_access<Descriptor>();
@@ -234,7 +234,7 @@ template <Load Descriptor>
 
 /** @brief Encode a register-file store (`SFPSTORE`). */
 template <Store Descriptor>
-[[nodiscard]] constexpr hal::Operation store()
+constexpr hal::Operation store()
 {
     detail::check_store_source<Descriptor.source>();
     detail::check_access<Descriptor>();
@@ -244,7 +244,7 @@ template <Store Descriptor>
 
 /** @brief Encode an immediate load (`SFPLOADI`). */
 template <LoadImmediate Descriptor>
-[[nodiscard]] constexpr hal::Operation load_immediate()
+constexpr hal::Operation load_immediate()
 {
     detail::check_load_immediate_target<Descriptor>();
     static_assert(Descriptor.value <= detail::IMM16_MAX, "SFPU LoadImmediate value must fit in 16 bits");
@@ -259,10 +259,10 @@ template <LoadImmediate Descriptor>
  * @param value: Raw 16-bit pattern in `[0, 0xffff]`. Leave `Descriptor.value` 0.
  */
 template <LoadImmediate Descriptor>
-[[nodiscard]] inline constexpr __attribute__((always_inline)) hal::Operation load_immediate(const std::uint32_t value)
+inline constexpr __attribute__((always_inline)) hal::Operation load_immediate(const std::uint32_t value)
 {
     detail::check_load_immediate_target<Descriptor>();
-    static_assert(Descriptor.value == 0u, "SFPU LoadImmediate value is given as the function argument; leave the descriptor's value 0");
+    static_assert(Descriptor.value == 0u, "SFPU LoadImmediate descriptor value must be 0 when the value is passed as the function argument");
     hal::detail::require(value <= detail::IMM16_MAX, "SFPU LoadImmediate value must fit in 16 bits");
     hal::detail::require(
         !detail::is_fp16a_special(Descriptor.format, value), "SFPU LoadImmediate cannot load an Fp16a infinity or NaN on Quasar A0; use Fp16b");
@@ -271,7 +271,7 @@ template <LoadImmediate Descriptor>
 
 /** @brief Encode an SFPU bubble that completes register-file banks (`SFPNOP` with done flags). */
 template <Nop Descriptor>
-[[nodiscard]] constexpr hal::Operation nop()
+constexpr hal::Operation nop()
 {
     static_assert(
         Descriptor.srcs_write_done || Descriptor.srcs_read_done || Descriptor.dest_done,
@@ -290,7 +290,7 @@ namespace operation
  * @tparam Value: 32-bit pattern, loaded as its lower then upper half (`Lo16Only`, `Hi16Only`).
  */
 template <LReg Dest, std::uint32_t Value>
-[[nodiscard]] constexpr auto load_constant32()
+constexpr auto load_constant32()
 {
     return hal::Sequence<
         operation::load_immediate<LoadImmediate {.dest = Dest, .format = ImmediateFormat::Lo16Only, .value = Value & detail::IMM16_MAX}>(),

@@ -30,11 +30,11 @@
 // NONCONSTANT: error: 'src' is not a constant expression
 // NONCONSTANT: error: 'dst' is not a constant expression
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
-// CONSTEXPR_SET_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)"))'
+// CONSTEXPR_SET_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA counter SET value must be in [0, 262143] for Tile or [0, 2047] for Face/Row/All"))'
 // CONSTEXPR_SET_OOB: error: '__builtin_trap()' is not a constant expression
-// CONSTEXPR_INC_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA tile counter increment must fit in 18 bits (<= TILE_IDX_MAX)"))'
+// CONSTEXPR_INC_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA tile counter increment must be in [0, 262143]"))'
 // CONSTEXPR_INC_OOB: error: '__builtin_trap()' is not a constant expression
-// CONSTEXPR_DEC_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA tile counter decrement must fit in 18 bits (<= TILE_IDX_MAX)"))'
+// CONSTEXPR_DEC_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"TDMA tile counter decrement must be in [0, 262143]"))'
 // CONSTEXPR_DEC_OOB: error: '__builtin_trap()' is not a constant expression
 // clang-format on
 

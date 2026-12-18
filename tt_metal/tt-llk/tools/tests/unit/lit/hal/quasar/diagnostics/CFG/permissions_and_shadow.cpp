@@ -12,10 +12,10 @@
 // RUN: not %{diagnose} %t/commit-slot-zero.cpp 2>&1 | FileCheck %s --check-prefix=BAD_SLOT_MASK
 // RUN: not %{diagnose} %t/commit-slot-overflow.cpp 2>&1 | FileCheck %s --check-prefix=BAD_SLOT_MASK
 
-// SHADOW_MMIO: error: static assertion failed: partial-word MMIO write to a shadowed CFG word (0..79) can clobber live sibling fields; write all defined fields of the word or use Access::TensixCfgUnit / Access::RvWrcfg
-// COMMIT_NARROW: error: static assertion failed: COMMIT_SHADOW commits full 128-bit (4-word) shadow slots; pass a 4-word-aligned 128-bit Raw anchor
+// SHADOW_MMIO: error: static assertion failed: MMIO cfg::write must write whole words on shadowed CFG words [0, 79], or it clobbers live sibling fields; write all defined fields of the word or use Access::TensixCfgUnit or Access::RvWrcfg
+// COMMIT_NARROW: error: static assertion failed: COMMIT_SHADOW target must be a whole 128-bit (4-word) shadow slot; pass a 4-word-aligned 128-bit Raw anchor
 // COMMIT_NARROW-NOT: lies in unshadowed GLOBAL CFG space
-// NOT_SHADOWED: error: static assertion failed: COMMIT_SHADOW target lies in unshadowed GLOBAL CFG space (words 80..375)
+// NOT_SHADOWED: error: static assertion failed: COMMIT_SHADOW target must lie in shadowed CFG space (words [0, 79])
 // BAD_SLOT_MASK: error: static assertion failed: COMMIT_SHADOW slot mask must be a non-zero 20-bit mask
 // clang-format on
 

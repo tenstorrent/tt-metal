@@ -294,7 +294,7 @@ constexpr std::uint32_t single_semaphore_index(const std::uint8_t bank, const st
 template <std::uint32_t Id>
 class MutexHandle
 {
-    static_assert(Id < detail::MutexCount, "Quasar mutex index must be in [0, 5]");
+    static_assert(Id < detail::MutexCount, "Mutex index must be in [0, 5]");
 
 public:
     /** @brief Encode ATGETM / ATRELM for this mutex without issuing them. */
@@ -360,7 +360,7 @@ inline constexpr MutexHandle<Id> mutex {};
 template <std::uint8_t Bank, std::uint8_t Mask>
 class SemaphoreHandle
 {
-    static_assert(Bank < 4u && Mask != 0u, "Quasar semaphore bank must be in [0, 3] with a non-zero mask");
+    static_assert(Bank < 4u && Mask != 0u, "Semaphore bank must be in [0, 3] with a non-zero mask");
 
 public:
     /** @brief Encode SEMINIT / SEMPOST / SEMGET / SEMWAIT for this semaphore set without issuing them. */
@@ -376,8 +376,8 @@ public:
         template <std::uint32_t Initial, std::uint32_t Maximum>
         constexpr hal::Operation init() const
         {
-            static_assert(Initial <= detail::SemaphoreMaxValue, "SEMINIT initial value must fit in four bits");
-            static_assert(Maximum <= detail::SemaphoreMaxValue, "SEMINIT maximum value must fit in four bits");
+            static_assert(Initial <= detail::SemaphoreMaxValue, "SEMINIT initial value must be in [0, 15]");
+            static_assert(Maximum <= detail::SemaphoreMaxValue, "SEMINIT maximum value must be in [0, 15]");
             static_assert(Initial <= Maximum, "SEMINIT initial value must not exceed the maximum");
             return hal::detail::make_operation(TT_OP_SEMINIT(Maximum, Initial, static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
         }
@@ -399,8 +399,7 @@ public:
         constexpr hal::Operation wait() const
         {
             static_assert(
-                hal::sync::detail::is_valid(Targets),
-                "Quasar SEMWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
+                hal::sync::detail::is_valid(Targets), "SEMWAIT target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)");
             static_assert(hal::sync::detail::is_valid(Conditions), "SEMWAIT requires WhileZero, WhileMaximum, or both");
             return hal::detail::make_operation(
                 TT_OP_SEMWAIT(hal::to_underlying(Targets), hal::to_underlying(Conditions), static_cast<std::uint32_t>(Bank), static_cast<std::uint32_t>(Mask)));
@@ -516,7 +515,7 @@ namespace detail
 template <std::uint32_t Id>
 struct MakeSemaphoreHandle
 {
-    static_assert(Id < SemaphoreCount, "Quasar semaphore index must be in [0, 31]");
+    static_assert(Id < SemaphoreCount, "Semaphore index must be in [0, 31]");
     static constexpr bool Valid        = Id < SemaphoreCount;
     static constexpr std::uint8_t Bank = Valid ? semaphore_bank(Id) : 0u;
     static constexpr std::uint8_t Mask = Valid ? semaphore_bit(Id) : 1u;
@@ -559,9 +558,9 @@ namespace operation
 template <StallTarget Targets, StallCondition First, StallCondition... Others>
 inline constexpr hal::Operation stall()
 {
-    static_assert(detail::is_valid(Targets), "Quasar STALLWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
-    static_assert(sizeof...(Others) <= 2u, "Quasar STALLWAIT accepts at most three wait conditions");
-    static_assert(detail::is_valid(First) && (detail::is_valid(Others) && ...), "Quasar STALLWAIT condition must be an implemented condition");
+    static_assert(detail::is_valid(Targets), "STALLWAIT target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)");
+    static_assert(sizeof...(Others) <= 2u, "STALLWAIT must have at most 3 wait conditions");
+    static_assert(detail::is_valid(First) && (detail::is_valid(Others) && ...), "STALLWAIT condition must be an implemented StallCondition");
     static_assert(
         sizeof...(Others) == 0u || (First != StallCondition::AllTdmaIdle && ((Others != StallCondition::AllTdmaIdle) && ...)),
         "StallCondition::AllTdmaIdle cannot be combined with other conditions");
@@ -683,7 +682,7 @@ template <hal::Thread Peer>
 constexpr std::uint8_t peer_index()
 {
     static_assert(hal::is_valid(Peer), "mailbox peer must be a valid TRISC thread (Unpack, Math, Pack, or Sfpu)");
-    static_assert(Peer != hal::CurrentThread, "mailbox self-loopback is not valid for inter-thread sync");
+    static_assert(Peer != hal::CurrentThread, "mailbox peer must be another TRISC thread");
     return hal::to_underlying(Peer);
 }
 } // namespace detail

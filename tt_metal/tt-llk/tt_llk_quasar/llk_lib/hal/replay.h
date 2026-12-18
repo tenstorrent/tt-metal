@@ -28,14 +28,14 @@ namespace detail
 template <hal::Thread T>
 constexpr bool is_double_banked()
 {
-    static_assert(hal::is_valid(T), "Quasar Thread must be Unpack, Math, Pack, or Sfpu");
+    static_assert(hal::is_valid(T), "Thread must be Unpack, Math, Pack, or Sfpu");
     return ((T6_DEBUG_REGS__CHICKEN_BITS__REPLAY_DISABLE_BANKED_MODE_reset >> hal::to_underlying(T)) & 1u) == 0u;
 }
 
 template <hal::Thread T>
 constexpr std::uint32_t buffer_size()
 {
-    static_assert(hal::is_valid(T), "Quasar Thread must be Unpack, Math, Pack, or Sfpu");
+    static_assert(hal::is_valid(T), "Thread must be Unpack, Math, Pack, or Sfpu");
     return (T == hal::Thread::Pack) ? 16u : 32u;
 }
 
@@ -339,7 +339,7 @@ inline __attribute__((always_inline)) void wait_bank_available()
  */
 inline __attribute__((always_inline)) void write(const std::uint32_t slot, const hal::Operation op)
 {
-    hal::detail::require(slot < BUFFER_SIZE<>, "Replay MMIO slot must be < hal::replay::BUFFER_SIZE<>");
+    hal::detail::require(slot < BUFFER_SIZE<>, "Replay MMIO slot must be in [0, hal::replay::BUFFER_SIZE<> - 1]");
     detail::regs()[slot] = static_cast<std::uint32_t>(op);
 }
 

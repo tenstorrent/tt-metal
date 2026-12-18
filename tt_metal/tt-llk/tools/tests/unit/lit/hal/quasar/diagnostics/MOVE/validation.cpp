@@ -77,21 +77,21 @@
 // BAD_CONVERSION: {{error: cannot convert|error: could not convert}}
 // PRIVATE_CTOR: error: '{{.*}}FaceIndex{{.*}}' is private
 // DEST_ROW_PRIVATE_CTOR: error: '{{.*}}DestRow{{.*}}' is private
-// REL_OOB: error: static assertion failed: counter-relative Dest row offset must fit 10 signed bits (-512..511)
-// BAD_ADDRMOD: error: static assertion failed: move address_modifier must be a valid hal::rwc::AddrModId in [0, 7]
+// REL_OOB: error: static assertion failed: Counter-relative Dest row offset must be in [-512, 511]
+// BAD_ADDRMOD: error: static assertion failed: hal::move address_modifier must be a valid hal::rwc::AddrModId in [0, 7]
 // BAD_ADDRMOD-NOT: __builtin_trap
-// BAD_OPTIONS: error: static assertion failed: move DestAccess or route options contain an invalid enum value
-// BAD_ROWS: error: static assertion failed: move transfer rows must be 1, 4, or 8
-// BAD_ROWS-NOT: move from.row must be aligned
-// BAD_ROWS-NOT: move to.row must be aligned
-// BAD_FROM_RANGE: error: static assertion failed: move from.row exceeds register capacity
-// BAD_TO_RANGE: error: static assertion failed: move to.row exceeds register capacity
-// BAD_FROM_ALIGN: error: static assertion failed: move from.row must be aligned to rows
-// BAD_TO_ALIGN: error: static assertion failed: move to.row must be aligned to rows
+// BAD_OPTIONS: error: static assertion failed: hal::move DestAccess and route options must be valid enumerators
+// BAD_ROWS: error: static assertion failed: hal::move transfer rows must be 1, 4, or 8
+// BAD_ROWS-NOT: hal::move from.row must be aligned
+// BAD_ROWS-NOT: hal::move to.row must be aligned
+// BAD_FROM_RANGE: error: static assertion failed: hal::move from.row must be in [0, 63] (Src)
+// BAD_TO_RANGE: error: static assertion failed: hal::move to.row must be in [0, 63] (Src)
+// BAD_FROM_ALIGN: error: static assertion failed: hal::move from.row must be aligned to rows
+// BAD_TO_ALIGN: error: static assertion failed: hal::move to.row must be aligned to rows
 // PLAN_INVALID: error: static assertion failed: Planned move must specify non-zero rows, valid address modifiers, and valid DestAccess/route options
-// PLAN_INVALID-NOT: Planned move from.row + rows exceeds
-// PLAN_SRC_OVF: error: static assertion failed: Planned move from.row + rows exceeds source register capacity
-// PLAN_DST_OVF: error: static assertion failed: Planned move to.row + rows exceeds destination register capacity
+// PLAN_INVALID-NOT: Planned move from.row + rows must fit
+// PLAN_SRC_OVF: error: static assertion failed: Planned move from.row + rows must fit in the source register
+// PLAN_DST_OVF: error: static assertion failed: Planned move to.row + rows must fit in the destination register
 // PLAN_TRNSP: error: static assertion failed: MOVD2B planned transpose must stay within one 16-row face
 // RETIRED: error: no matching function for call to 'transfer(
 // RETIRED: error: {{.*}}has no member named 'operation'
@@ -111,9 +111,9 @@
 // DYNAMIC: error: {{.*}}'broadcast' is not a constant expression
 // DYNAMIC: error: {{.*}}'width' is not a constant expression
 // DYNAMIC: error: {{.*}}'row' is not a constant expression
-// BAD_FACE-DAG: error: static assertion failed: face count must be in [1, 64]
-// BAD_FACE-DAG: error: static assertion failed: face index must be in [0, 63]
-// BAD_FACE-DAG: error: static assertion failed: row within a face must be in [0, 15]
+// BAD_FACE-DAG: error: static assertion failed: Face count must be in [1, 64]
+// BAD_FACE-DAG: error: static assertion failed: Face index must be in [0, 63]
+// BAD_FACE-DAG: error: static assertion failed: Row within a face must be in [0, 15]
 // clang-format on
 
 //--- standalone-types.cpp

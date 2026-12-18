@@ -82,42 +82,42 @@
 // HANDLE-DAG: error: static assertion failed: Template 0 MOP inline count must be in [1, 128]
 // HANDLE-DAG: error: static assertion failed: Template 0 MOP operation cannot write the high 24 mask bits
 // HANDLE-DAG: error: static assertion failed: MOP bank action must be Keep or Release
-// HANDLE-DAG: error: static assertion failed: Template 1 MOP inner count override must fit in 9 bits
+// HANDLE-DAG: error: static assertion failed: Template 1 MOP inner count override must be in [1, 511]
 // MIXED-DAG: error: no matching function for call to {{.*}}run<
 // MIXED-DAG: error: no matching function for call to {{.*}}operation<
 
-// IF_CLEAR_SHAPE: error: static assertion failed: Template 0 MOP if_clear takes {a0}, {a0, b}, {a0, a1, a2, a3} or {a0, a1, a2, a3, b}
-// B_PAIR: error: static assertion failed: Template 0 MOP issues InsnB and SkipB under one flag
+// IF_CLEAR_SHAPE: error: static assertion failed: Template 0 MOP if_clear must be {a0}, {a0, b}, {a0, a1, a2, a3}, or {a0, a1, a2, a3, b}
+// B_PAIR: error: static assertion failed: Template 0 MOP if_clear must have a b op exactly when otherwise has a skip_b op
 // RAW-DAG: error: no matching function for call to {{.*}}if_clear(
-// RAW-DAG: error: static assertion failed: Template 0 MOP if_clear takes hal::Operation instructions
+// RAW-DAG: error: static assertion failed: Template 0 MOP if_clear must take hal::Operation instructions
 // RAW-DAG: error: no matching function for call to {{.*}}otherwise(
 // RAW-DAG: error: no matching function for call to {{.*}}inner<1>(
 // RAW-DAG: error: no matching function for call to {{.*}}outer<2>(
 // RAW-DAG: error: no matching function for call to {{.*}}outer<3>(
 // RAW-DAG: error: no matching function for call to {{.*}}last_outer(
 // RAW-DAG: error: no matching function for call to {{.*}}last_inner(
-// SEQ_SLOTS-DAG: error: static assertion failed: Template 0 MOP if_clear takes a sequence of 1, 2, 4 or 5 instructions
-// SEQ_SLOTS-DAG: error: static assertion failed: Template 0 MOP otherwise takes a sequence of 1 or 2 instructions
-// SEQ_SLOTS-DAG: error: static assertion failed: Template 1 MOP inner loop takes a sequence of 1 or 2 instructions
-// SEQ_SLOTS-DAG: error: static assertion failed: Template 1 MOP end ops take a sequence of 1 or 2 instructions
-// SEQ_SLOTS-DAG: error: static assertion failed: This MOP slot takes a sequence of exactly 1 instruction
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 0 MOP if_clear must be a sequence of 1, 2, 4, or 5 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 0 MOP otherwise must be a sequence of 1 or 2 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 1 MOP inner loop must be a sequence of 1 or 2 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: Template 1 MOP end ops must be a sequence of 1 or 2 instructions
+// SEQ_SLOTS-DAG: error: static assertion failed: MOP slot must be a sequence of exactly 1 instruction
 // OP_COUNT: error: no matching function for call to {{.*}}inner<
 // OP_COUNT: error: no matching function for call to {{.*}}run(
 
-// SECOND_END: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP second end op is never issued without an end op"))'
+// SECOND_END: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Template 1 MOP second end op requires a first end op"))'
 // SECOND_END: error: '__builtin_trap()' is not a constant expression
 // REG_COUNT_RANGE: error: static assertion failed: Template 1 MOP register loop count must be in [1, 1023]
 // T0_COUNT: error: static assertion failed: Template 0 MOP inline count must be in [1, 128]
 // T0_MASK_HIGH: error: static assertion failed: Template 0 MOP operation cannot write the high 24 mask bits
 // BAD_BANK: error: static assertion failed: MOP bank must be Bank0 or Bank1
 // BAD_ACTION: error: static assertion failed: MOP bank action must be Keep or Release
-// T1_OUTER_OVR: error: static assertion failed: Template 1 MOP outer count override must fit in 10 bits ([1, 1023], 0 keeps LOOP0_LEN)
-// T1_INNER_OVR: error: static assertion failed: Template 1 MOP inner count override must fit in 9 bits ([1, 511], 0 keeps LOOP1_LEN)
-// T0_MASK_UNUSED: error: static assertion failed: Template 0 MOP mask sets a bit at or above Count; no iteration reads it
+// T1_OUTER_OVR: error: static assertion failed: Template 1 MOP outer count override must be in [1, 1023], or 0 to keep LOOP0_LEN
+// T1_INNER_OVR: error: static assertion failed: Template 1 MOP inner count override must be in [1, 511], or 0 to keep LOOP1_LEN
+// T0_MASK_UNUSED: error: static assertion failed: Template 0 MOP mask must not set bits at or above Count; no iteration reads them
 // CFG_PRIVATE: error: {{.*}} is private within this context
-// SLOT_T0_MISMATCH: error: static assertion failed: MOP slot is declared Template0; program it with a configuration built by mop::foreach_mask_bit, not mop::outer
-// SLOT_T1_MISMATCH: error: static assertion failed: MOP slot is declared Template1; program it with a configuration built by mop::outer, not mop::foreach_mask_bit
-// NOT_CFG: error: static assertion failed: MOP program takes a configuration built by mop::foreach_mask_bit or mop::outer
+// SLOT_T0_MISMATCH: error: static assertion failed: MOP Template0 slot must be programmed with a configuration built by mop::foreach_mask_bit, not mop::outer
+// SLOT_T1_MISMATCH: error: static assertion failed: MOP Template1 slot must be programmed with a configuration built by mop::outer, not mop::foreach_mask_bit
+// NOT_CFG: error: static assertion failed: MOP program must take a configuration built by mop::foreach_mask_bit or mop::outer
 // BAD_TEMPLATE: error: static assertion failed: MOP template must be Template0 or Template1
 // clang-format on
 

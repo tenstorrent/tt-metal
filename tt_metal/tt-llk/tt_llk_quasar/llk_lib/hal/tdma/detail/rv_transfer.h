@@ -63,12 +63,13 @@ encode_rv_words(const std::uint32_t l1_base_addr_16b, const std::uint32_t l1_add
 
     if constexpr (!Increment)
     {
-        hal::detail::require(reg_row <= RV_REG_ROW_MAX, "RV transfer register row must fit in 10 bits (<= 1023)");
+        hal::detail::require(reg_row <= RV_REG_ROW_MAX, "RV transfer register row must be in [0, 1023]");
     }
     constexpr std::uint32_t l1_field_limit = Transform ? RV_L1_ROW_OFFSET_MAX : RV_L1_BASE_ADDR_MAX;
-    hal::detail::require(l1_addr_or_row_offset <= l1_field_limit, "RV transfer L1 address / row offset exceeds 18-bit hardware limit");
-    hal::detail::require(l1_base_addr_16b <= RV_L1_BASE_ADDR_MAX, "RV transfer l1_base_addr_16b must fit in 18 bits and lie within Quasar L1");
-    hal::detail::require(stride <= RV_STRIDE_MAX, "RV transfer stride must fit in 16 bits (<= 65535)");
+    hal::detail::require(
+        l1_addr_or_row_offset <= l1_field_limit, "RV transfer L1 row offset must be in [0, 262143], or L1 base address in [0, RV_L1_BASE_ADDR_MAX]");
+    hal::detail::require(l1_base_addr_16b <= RV_L1_BASE_ADDR_MAX, "RV transfer l1_base_addr_16b must be in [0, 262143] and lie within L1");
+    hal::detail::require(stride <= RV_STRIDE_MAX, "RV transfer stride must be in [0, 65535]");
 
     constexpr std::uint32_t formats  = (static_cast<std::uint32_t>(hal::to_underlying(reg_format)) << 8u) | hal::to_underlying(l1_format);
     constexpr std::uint32_t controls = (static_cast<std::uint32_t>(inc_l1) << 26u) | (static_cast<std::uint32_t>(inc_reg) << 25u) |

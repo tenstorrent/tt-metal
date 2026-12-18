@@ -157,7 +157,7 @@ namespace operation
 
 /** @brief Encode a register move (`SFPMOV`). */
 template <Move Descriptor>
-[[nodiscard]] constexpr hal::Operation move()
+constexpr hal::Operation move()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU Move mode must be Copy, Negate, or CopyAllLanes");
     detail::check_dest<Descriptor.dest>();
@@ -167,7 +167,7 @@ template <Move Descriptor>
 
 /** @brief Encode a status-register read (`SFPMOV` from the status view). */
 template <ReadStatus Descriptor>
-[[nodiscard]] constexpr hal::Operation read_status()
+constexpr hal::Operation read_status()
 {
     detail::check_dest<Descriptor.dest>();
     static_assert(detail::is_valid(Descriptor.source), "SFPU ReadStatus source must be a StatusRegister enumerator; set it explicitly");
@@ -176,7 +176,7 @@ template <ReadStatus Descriptor>
 
 /** @brief Encode a Round-unit permute or shift (`SFPSHFT2`). */
 template <Shift2 Descriptor>
-[[nodiscard]] constexpr hal::Operation shift2()
+constexpr hal::Operation shift2()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU Shift2 mode must be a Shift2Mode enumerator; set it explicitly");
     if constexpr (detail::is_valid(Descriptor.mode))
@@ -187,7 +187,7 @@ template <Shift2 Descriptor>
         }
         else
         {
-            static_assert(Descriptor.dest == detail::UNSET_LREG, "SFPU Shift2 local shifts always move L0..L3; leave dest unset");
+            static_assert(Descriptor.dest == detail::UNSET_LREG, "SFPU Shift2 local shifts must leave dest unset (they always move [L0, L3])");
         }
         if constexpr (detail::uses_source(Descriptor.mode))
         {
@@ -215,7 +215,7 @@ template <Shift2 Descriptor>
  * Within each SFPU slice the four rows and `LREG0..3` form a 4x4 grid that is transposed, as do the
  * rows and `LREG4..7`: an enabled lane in row `r` loads `LREG[c]` from `LREG[r]` of row `c`.
  */
-[[nodiscard]] constexpr hal::Operation transpose()
+constexpr hal::Operation transpose()
 {
     return hal::detail::make_operation(TT_OP_SFPTRANSP);
 }

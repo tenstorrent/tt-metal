@@ -42,7 +42,7 @@
 // BAD_WIDTH: error: static assertion failed: Scalar-unit signal width must be Bits32 or Bits128
 // HALF_SIG: error: static assertion failed: 16-bit SETGPR signal capture only supports Signal::Packer0MaxExp; use Bits32 or Bits128 on hal::Gpr
 // WORD_SIG: error: static assertion failed: 32-bit SETGPR signal capture only supports Packer0 signals; use SignalWidth::Bits128 for Packer1
-// ALIGN_128: error: static assertion failed: 128-bit SETGPR signal write destination must be four-word aligned
+// ALIGN_128: error: static assertion failed: 128-bit SETGPR signal write destination must be 4-word aligned
 // TRAP: error: {{.*}}__builtin_trap(){{.*}} is not a constant expression
 // CONST_ERR: error: {{.*}}HAL requirement violated by a compile-time constant
 // clang-format on

@@ -79,49 +79,49 @@ namespace operation
 
 /** @brief Encode a direct row copy between any supported register pair (`MOVA2D`, `MOVB2D`, `MOVD2A`, `MOVD2B`, `MOVB2A`). */
 template <auto From, auto To, RowCount Rows, auto Mods>
-[[nodiscard]] constexpr auto copy_rows()
+constexpr auto copy_rows()
 {
     return detail::plan<detail::copy_span(From, To, Rows, Mods)>();
 }
 
 /** @brief Encode a 16-row face copy between any supported register pair. */
 template <auto From, auto To, auto Mods>
-[[nodiscard]] constexpr auto copy_face()
+constexpr auto copy_face()
 {
     return detail::plan<detail::copy_span(From, To, rows::Face, Mods)>();
 }
 
 /** @brief Encode a `MOVB2D` row broadcast replicating one `SrcB` row onto `Rows` `Dest` rows. */
 template <SrcB From, Dest To, RowCount Rows, auto Mods>
-[[nodiscard]] constexpr auto broadcast_row()
+constexpr auto broadcast_row()
 {
     return detail::plan<detail::broadcast_span(From, To, Rows, Broadcast::Row, Mods)>();
 }
 
 /** @brief Encode a `MOVB2D` column-0 broadcast replicating column 0 of each advancing `SrcB` row across 16 `Dest` columns. */
 template <SrcB From, Dest To, RowCount Rows, auto Mods>
-[[nodiscard]] constexpr auto broadcast_column0()
+constexpr auto broadcast_column0()
 {
     return detail::plan<detail::broadcast_span(From, To, Rows, Broadcast::Column0, Mods)>();
 }
 
 /** @brief Encode a `MOVB2D` scalar broadcast replicating column 0 of one `SrcB` row across all 16 columns of `Rows` `Dest` rows. */
 template <SrcB From, Dest To, RowCount Rows, auto Mods>
-[[nodiscard]] constexpr auto broadcast_scalar()
+constexpr auto broadcast_scalar()
 {
     return detail::plan<detail::broadcast_span(From, To, Rows, Broadcast::Scalar, Mods)>();
 }
 
 /** @brief Encode a `MOVD2B` transpose from `Dest` into `SrcB` across `Rows` (partial face or whole faces). */
 template <Dest From, SrcB To, RowCount Rows, auto Mods>
-[[nodiscard]] constexpr auto transpose_rows()
+constexpr auto transpose_rows()
 {
     return detail::plan<detail::transpose_span(From, To, Rows, Mods)>();
 }
 
 /** @brief Encode a `MOVD2B` single-face (16x16) transpose from `Dest` into `SrcB`. */
 template <Dest From, SrcB To, auto Mods>
-[[nodiscard]] constexpr auto transpose_face()
+constexpr auto transpose_face()
 {
     return detail::plan<detail::transpose_span(From, To, rows::Face, Mods)>();
 }

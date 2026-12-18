@@ -40,10 +40,10 @@
 // BAD_OFFSET: error: static assertion failed: Scalar-unit L1 offset operand must be omitted, hal::scalar::offset(gpr_half), or hal::scalar::auto_inc<Inc>(gpr_half)
 // INC_NONE: error: static assertion failed: auto_inc() requires a non-zero AutoIncrement (Bytes2, Bytes4, or Bytes16); use offset() for no increment
 // BAD_INC: error: static assertion failed: Scalar-unit auto-increment must be None, Bytes2, Bytes4, or Bytes16
-// LOAD_ALIGN: error: static assertion failed: 128-bit LOADIND destination GPR must be four-word aligned
-// STORE_ALIGN: error: static assertion failed: 128-bit STOREIND source GPR must be four-word aligned
+// LOAD_ALIGN: error: static assertion failed: 128-bit LOADIND destination GPR must be 4-word aligned
+// STORE_ALIGN: error: static assertion failed: 128-bit STOREIND source GPR must be 4-word aligned
 // OFF_ZERO: error: static assertion failed: Indirect L1 byte offset cannot use hal::gpr_low<0>()
-// OVERLAP: error: static assertion failed: LOADIND destination GPR overlaps auto-incremented offset GPR
+// OVERLAP: error: static assertion failed: LOADIND destination GPR must not overlap the auto-incremented offset GPR
 // TRAP: error: {{.*}}__builtin_trap(){{.*}} is not a constant expression
 // CONST_ERR: error: {{.*}}HAL requirement violated by a compile-time constant
 // clang-format on

@@ -287,10 +287,11 @@ inline constexpr Plan checked_plan = []
 {
     static_assert(is_valid(Descriptor.clear_dvalid), "Counters clear_dvalid must be None, SrcA, SrcB, or Both");
     static_assert(!Descriptor.empty(), "Counters descriptor must update at least one counter or clear a source bank");
-    static_assert(is_valid(Descriptor.src_a, INCRWC_SRC_MAX), "Counters src_a operation or value is invalid (Step <= 31, Set/AdvanceCr <= 1023)");
-    static_assert(is_valid(Descriptor.src_b, INCRWC_SRC_MAX), "Counters src_b operation or value is invalid (Step <= 31, Set/AdvanceCr <= 1023)");
-    static_assert(is_valid(Descriptor.dest, INCRWC_DEST_MAX), "Counters dest operation or value is invalid (Step <= 255, Set/AdvanceCr/Save <= 1023)");
-    static_assert(is_valid(Descriptor.sfpu_sp), "Counters sfpu_sp value must fit in 10 bits (<= 1023)");
+    static_assert(is_valid(Descriptor.src_a, INCRWC_SRC_MAX), "Counters src_a must be a valid operation with Step in [0, 31] and Set/AdvanceCr in [0, 1023]");
+    static_assert(is_valid(Descriptor.src_b, INCRWC_SRC_MAX), "Counters src_b must be a valid operation with Step in [0, 31] and Set/AdvanceCr in [0, 1023]");
+    static_assert(
+        is_valid(Descriptor.dest, INCRWC_DEST_MAX), "Counters dest must be a valid operation with Step in [0, 255] and Set/AdvanceCr/Save in [0, 1023]");
+    static_assert(is_valid(Descriptor.sfpu_sp), "Counters sfpu_sp value must be in [0, 1023]");
     return plan(Descriptor);
 }();
 
@@ -330,7 +331,7 @@ namespace operation
  *       a single `hal::mop` slot.
  */
 template <Counters Descriptor>
-[[nodiscard]] constexpr auto set()
+constexpr auto set()
 {
     constexpr std::uint32_t count = detail::checked_plan<Descriptor>.total_instructions();
     if constexpr (count != 0u)

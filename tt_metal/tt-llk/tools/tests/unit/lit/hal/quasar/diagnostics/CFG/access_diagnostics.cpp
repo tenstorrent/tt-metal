@@ -31,31 +31,36 @@
 // RUN: not %{diagnose} %t/array-narrow-anchor.cpp 2>&1 | FileCheck %s --check-prefix=ARRAY_NARROW
 // RUN: not %{diagnose} %t/oob-table-index.cpp 2>&1 | FileCheck %s --check-prefix=OOB_TABLE
 // RUN: not %{diagnose} %t/oob-thread-index.cpp 2>&1 | FileCheck %s --check-prefix=OOB_TABLE
+// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/write-value-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/write-set-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/write-indexed-index-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
+// RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/write-indexed-value-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 
-// OVERLAP_FIELDS: error: static assertion failed: overlapping CFG field assignments in one physical word
-// OVERLAP_GPR: error: static assertion failed: overlapping field assignments or GPR destination spans in cfg::write
-// FIXED_WIDTH: error: static assertion failed: value exceeds field width
+// OVERLAP_FIELDS: error: static assertion failed: cfg::write field assignments must not overlap within one CFG word
+// OVERLAP_GPR: error: static assertion failed: cfg::write field assignments and GPR destination spans must not overlap
+// FIXED_WIDTH: error: static assertion failed: cfg::write value must fit in the field width
 // RV_RUNTIME: error: no matching function for call to 'rv_write32
 // RV_RUNTIME: error: no matching function for call to 'rv_write64
 // RV_SUBBYTE: error: static assertion failed: Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32
 // RV_ZERO_MASK: error: static assertion failed: 32-bit RV_WRCFG byte_mask must be in [0x1, 0xf]
 // RV_ODD_64B: error: static assertion failed: 64-bit RV_WRCFG destination word must be even-aligned
 // RV_ANCHOR: error: static assertion failed: RV_WRCFG requires a whole-word anchor starting at bit 0
-// RV_64B_SPAN: error: static assertion failed: 64-bit RV_WRCFG extends past its anchor field
-// READ_OFFSET: error: static assertion failed: CFG word offset extends past its anchor field
+// RV_64B_SPAN: error: static assertion failed: 64-bit RV_WRCFG must stay within its anchor field
+// READ_OFFSET: error: static assertion failed: CFG word offset must stay within its anchor field
 // WRCFG_ANCHOR: error: static assertion failed: GPR-backed CFG writes require a whole-word anchor starting at bit 0
-// WRCFG_SPAN: error: static assertion failed: GPR write extends past its anchor field
-// WRCFG_ALIGN: error: static assertion failed: 128-bit GPR cfg::write destination must be four-word aligned
+// WRCFG_SPAN: error: static assertion failed: GPR-backed cfg::write must stay within its anchor field
+// WRCFG_ALIGN: error: static assertion failed: 128-bit GPR cfg::write destination must be 4-word aligned
 // WRCFG_GPR_OOB: error: static assertion failed: GPR index must be in [0, 63]
-// WRCFG_GPR_ALIGN: error: static assertion failed: 128-bit WRCFG source GPR must be four-word aligned
+// WRCFG_GPR_ALIGN: error: static assertion failed: 128-bit WRCFG source GPR must be 4-word aligned
 // RDCFG_ANCHOR: error: static assertion failed: RDCFG requires a whole-word anchor starting at bit 0
 // SM_ANCHOR: error: static assertion failed: CFGSHIFTMASK requires a whole-word anchor starting at bit 0
 // SM_WIDTH: error: static assertion failed: CFGSHIFTMASK mask width must be in [1, 32]
 // SM_SHIFT: error: static assertion failed: CFGSHIFTMASK circular right shift must be in [0, 31]
-// WI_UNEVEN: error: static assertion failed: write_indexed fields must be evenly spaced, increasing words; branch between write calls otherwise
-// ARRAY_ANCHOR: error: static assertion failed: MMIO array write requires a whole-word anchor starting at bit 0
-// ARRAY_NARROW: error: static assertion failed: multi-word MMIO array write requires a multi-word anchor (e.g. a Raw group)
+// WI_UNEVEN: error: static assertion failed: cfg::write_indexed fields must be evenly spaced, increasing words; branch between cfg::write calls otherwise
+// ARRAY_ANCHOR: error: static assertion failed: cfg::write MMIO array requires a whole-word anchor starting at bit 0
+// ARRAY_NARROW: error: static assertion failed: cfg::write multi-word MMIO array requires a multi-word anchor (e.g. a Raw group)
 // OOB_TABLE: error: '__builtin_trap()' is not a constant expression
+// COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // clang-format on
 
 //--- common.h
@@ -275,3 +280,43 @@ constexpr std::uint32_t bad = cfg::BufferDescriptorTable[32].L1BaseAddr.addr32()
 #include "common.h"
 
 constexpr std::uint32_t bad = cfg::Scratch[4].addr32();
+
+//--- write-value-oob.cpp
+#include "hal/cfg.h"
+
+namespace cfg = hal::cfg;
+
+void test()
+{
+    cfg::write<cfg::Access::MMIO, cfg::AddrModAb[0][0].SrcAIncr>(0xffffffffu);
+}
+
+//--- write-set-oob.cpp
+#include "hal/cfg.h"
+
+namespace cfg = hal::cfg;
+
+void test()
+{
+    cfg::write<cfg::Access::MMIO>(cfg::set<cfg::AddrModAb[0][0].SrcAIncr>(0xffffffffu), cfg::set<cfg::AddrModAb[0][0].SrcBIncr>(0u));
+}
+
+//--- write-indexed-index-oob.cpp
+#include "hal/cfg.h"
+
+namespace cfg = hal::cfg;
+
+void test(const std::uint32_t value)
+{
+    cfg::write_indexed<cfg::Access::MMIO, cfg::AddrModAb[0][0].Raw, cfg::AddrModAb[0][1].Raw>(2u, value);
+}
+
+//--- write-indexed-value-oob.cpp
+#include "hal/cfg.h"
+
+namespace cfg = hal::cfg;
+
+void test(const std::uint32_t index)
+{
+    cfg::write_indexed<cfg::Access::MMIO, cfg::AddrModAb[0][0].SrcAIncr, cfg::AddrModAb[0][1].SrcAIncr>(index, 0xffffffffu);
+}

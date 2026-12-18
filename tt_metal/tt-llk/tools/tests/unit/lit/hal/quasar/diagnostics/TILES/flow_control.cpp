@@ -29,12 +29,12 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/constexpr-wait-tiles-oob.cpp 2>&1 | FileCheck %s --check-prefix=CONSTEXPR_WAIT_TILES_OOB
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/constexpr-counter-oob.cpp 2>&1 | FileCheck %s --check-prefix=CONSTEXPR_COUNTER_OOB
 
-// INVALID_WAIT_TILES_TARGET: error: static assertion failed: Quasar WAIT_TILES target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)
-// INVALID_WAIT_FREE_TARGET: error: static assertion failed: Quasar WAIT_FREE target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)
-// INVALID_PACKER_MASK: error: static assertion failed: PUSH_TILES PackerMask must fit in two bits (Packer0 / Packer1)
-// INVALID_UNPACKER_MASK: error: static assertion failed: POP_TILES UnpackerMask must fit in three bits (Unpacker0 / Unpacker1 / Unpacker2)
+// INVALID_WAIT_TILES_TARGET: error: static assertion failed: WAIT_TILES target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)
+// INVALID_WAIT_FREE_TARGET: error: static assertion failed: WAIT_FREE target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)
+// INVALID_PACKER_MASK: error: static assertion failed: PUSH_TILES PackerMask must fit in 2 bits (Packer0 / Packer1)
+// INVALID_UNPACKER_MASK: error: static assertion failed: POP_TILES UnpackerMask must fit in 3 bits (Unpacker0 / Unpacker1 / Unpacker2)
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
-// CONSTEXPR_WAIT_TILES_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"WAIT_TILES num_tiles must fit in 10 bits (<= INSTRN_TILES_MAX)"{{.*}})'
+// CONSTEXPR_WAIT_TILES_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"WAIT_TILES num_tiles must be in [0, 1023]"{{.*}})'
 // CONSTEXPR_WAIT_TILES_OOB: error: '__builtin_trap()' is not a constant expression
 // CONSTEXPR_COUNTER_OOB: in 'constexpr' expansion of 'hal::detail::require({{.*}}"Tile counter index must be in [0, 31]"{{.*}})'
 // CONSTEXPR_COUNTER_OOB: error: '__builtin_trap()' is not a constant expression

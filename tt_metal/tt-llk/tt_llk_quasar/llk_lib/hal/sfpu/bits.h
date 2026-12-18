@@ -289,7 +289,7 @@ namespace operation
 
 /** @brief Encode a bitwise logic instruction (`SFPAND`, `SFPOR`, `SFPXOR`, or `SFPNOT`). */
 template <Bitwise Descriptor>
-[[nodiscard]] constexpr hal::Operation bitwise()
+constexpr hal::Operation bitwise()
 {
     static_assert(detail::is_valid(Descriptor.operation), "SFPU Bitwise operation must be And, Or, Xor, or Not; set it explicitly");
     detail::check_unary_operands<Descriptor>();
@@ -298,7 +298,7 @@ template <Bitwise Descriptor>
 
 /** @brief Encode a leading-zero count (`SFPLZ`). */
 template <CountLeadingZeros Descriptor>
-[[nodiscard]] constexpr hal::Operation count_leading_zeros()
+constexpr hal::Operation count_leading_zeros()
 {
     static_assert(detail::is_valid(Descriptor.cc), "SFPU CountLeadingZeros cc must be None, SetIfNonZero, or SetIfZero");
     detail::check_unary_operands<Descriptor>();
@@ -307,7 +307,7 @@ template <CountLeadingZeros Descriptor>
 
 /** @brief Encode an FP32 exponent extraction (`SFPEXEXP`). */
 template <ExtractExponent Descriptor>
-[[nodiscard]] constexpr hal::Operation extract_exponent()
+constexpr hal::Operation extract_exponent()
 {
     static_assert(detail::is_valid(Descriptor.form), "SFPU ExtractExponent form must be Unbiased or Biased");
     static_assert(detail::is_valid(Descriptor.cc), "SFPU ExtractExponent cc must be None, SetIfNegative, or SetIfNonNegative");
@@ -317,7 +317,7 @@ template <ExtractExponent Descriptor>
 
 /** @brief Encode an FP32 mantissa extraction (`SFPEXMAN`). */
 template <ExtractMantissa Descriptor>
-[[nodiscard]] constexpr hal::Operation extract_mantissa()
+constexpr hal::Operation extract_mantissa()
 {
     detail::check_unary_operands<Descriptor>();
     return hal::detail::make_operation(detail::encode(Descriptor));
@@ -325,7 +325,7 @@ template <ExtractMantissa Descriptor>
 
 /** @brief Encode an FP32 exponent replacement (`SFPSETEXP`). */
 template <SetExponent Descriptor>
-[[nodiscard]] constexpr hal::Operation set_exponent()
+constexpr hal::Operation set_exponent()
 {
     static_assert(detail::is_valid(Descriptor.from), "SFPU SetExponent from must be DestLow8, Immediate, or DestExponent; set it explicitly");
     detail::check_unary_operands<Descriptor>();
@@ -342,7 +342,7 @@ template <SetExponent Descriptor>
 
 /** @brief Encode an FP32 mantissa replacement (`SFPSETMAN`). */
 template <SetMantissa Descriptor>
-[[nodiscard]] constexpr hal::Operation set_mantissa()
+constexpr hal::Operation set_mantissa()
 {
     static_assert(detail::is_valid(Descriptor.from), "SFPU SetMantissa from must be DestMantissa or Immediate; set it explicitly");
     detail::check_unary_operands<Descriptor>();
@@ -359,7 +359,7 @@ template <SetMantissa Descriptor>
 
 /** @brief Encode a sign replacement (`SFPSETSGN`). */
 template <SetSign Descriptor>
-[[nodiscard]] constexpr hal::Operation set_sign()
+constexpr hal::Operation set_sign()
 {
     static_assert(detail::is_valid(Descriptor.from), "SFPU SetSign from must be DestSign or Immediate; set it explicitly");
     detail::check_unary_operands<Descriptor>();
@@ -369,7 +369,7 @@ template <SetSign Descriptor>
 
 /** @brief Encode an FP32 exponent adjustment (`SFPDIVP2`). */
 template <ScaleExponent Descriptor>
-[[nodiscard]] constexpr hal::Operation scale_exponent()
+constexpr hal::Operation scale_exponent()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU ScaleExponent mode must be Set or Add; set it explicitly");
     detail::check_unary_operands<Descriptor>();

@@ -61,7 +61,7 @@
 // FIFO_CAP: error: static assertion failed: ATINCGETPTR FIFO capacity must be a power of two in [1, 16384] slots
 // FIFO_ALIAS: error: static assertion failed: ATINCGETPTR result GPR must not alias the FIFO control-address GPR
 // FIFO_STATE: error: static assertion failed: FIFO state must be Empty or Full
-// SWAP_ALIGN: error: static assertion failed: ATSWAP data GPR must be four-word aligned
+// SWAP_ALIGN: error: static assertion failed: ATSWAP data GPR must be 4-word aligned
 // RUNTIME-COUNT-2: error: no matching function for call to {{.*}}counter
 // RUNTIME-COUNT-2: error: no matching function for call to {{.*}}lock
 // RUNTIME: error: no matching function for call to {{.*}}fifo_slots

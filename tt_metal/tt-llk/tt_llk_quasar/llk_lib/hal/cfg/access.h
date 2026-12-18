@@ -11,6 +11,7 @@
 #include "../utils/gpr.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
+#include "../utils/validate.h"
 #include "access_types.h"
 #include "ckernel_ops.h"
 #include "detail/register_layout.h"
@@ -61,11 +62,11 @@ template <Access A, auto Anchor, std::uint32_t WordOffset = 0>
 inline __attribute__((always_inline)) std::uint32_t read_word()
 {
     constexpr Field F = detail::word_anchor<Anchor>;
-    static_assert(A == Access::MMIO, "value-returning CFG reads require Access::MMIO");
-    static_assert(WordOffset < detail::anchor_word_limit(F), "CFG word offset extends past its anchor field");
+    static_assert(A == Access::MMIO, "cfg::read returning a value requires Access::MMIO");
+    static_assert(WordOffset < detail::anchor_word_limit(F), "CFG word offset must stay within its anchor field");
 
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
-    static_assert(addr < detail::CfgWordCount, "CFG word offset lies outside Quasar CFG space");
+    static_assert(addr < detail::CfgWordCount, "CFG word offset must lie within CFG space");
 
     return detail::cfg_base()[addr];
 }
@@ -95,9 +96,9 @@ inline __attribute__((always_inline)) void read(hal::Gpr<GprIndex>)
     constexpr Field F = detail::word_anchor<Anchor>;
     static_assert(A == Access::TensixCfgUnit, "RDCFG requires Access::TensixCfgUnit");
     static_assert(detail::is_whole_word_anchor(F), "RDCFG requires a whole-word anchor starting at bit 0");
-    static_assert(WordOffset < detail::anchor_word_limit(F), "RDCFG word offset extends past its anchor field");
+    static_assert(WordOffset < detail::anchor_word_limit(F), "RDCFG word offset must stay within its anchor field");
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
-    static_assert(addr < detail::CfgWordCount, "CFG read source lies outside Quasar CFG space");
+    static_assert(addr < detail::CfgWordCount, "cfg::read source must lie within CFG space");
 
     hal::run(hal::detail::make_operation(TT_OP_RDCFG(GprIndex, static_cast<std::uint32_t>(addr))));
 }
@@ -146,11 +147,11 @@ inline __attribute__((always_inline)) void write(const std::uint32_t value)
 {
     static_assert(
         A == Access::MMIO || A == Access::TensixCfgUnit || A == Access::RvWrcfg,
-        "value-backed cfg::write requires Access::MMIO, Access::TensixCfgUnit, or Access::RvWrcfg");
-    static_assert(F.width <= CfgWordBits, "field wider than 32b cannot be written through a single value");
-    static_assert(F.shamt + F.width <= CfgWordBits, "field crosses a CFG word boundary");
+        "cfg::write with a value requires Access::MMIO, Access::TensixCfgUnit, or Access::RvWrcfg");
+    static_assert(F.width <= CfgWordBits, "cfg::write Field must be at most 32 bits wide to take a single value");
+    static_assert(F.shamt + F.width <= CfgWordBits, "cfg::Field must not cross a CFG word boundary");
 
-    LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
+    hal::detail::require(value <= detail::max_field_value(F.width), "cfg::write value must fit in the field width");
 
     volatile std::uint32_t tt_reg_ptr* cfg = nullptr;
     if constexpr (A == Access::MMIO)
@@ -164,10 +165,10 @@ inline __attribute__((always_inline)) void write(const std::uint32_t value)
 template <Access A, Field F, std::uint32_t Value>
 inline __attribute__((always_inline)) void write()
 {
-    static_assert(A == Access::TensixCfgUnit, "compile-time instruction emission requires Access::TensixCfgUnit");
-    static_assert(F.width <= CfgWordBits, "field wider than 32b cannot be written through a single value");
-    static_assert(F.shamt + F.width <= CfgWordBits, "field crosses a CFG word boundary");
-    static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
+    static_assert(A == Access::TensixCfgUnit, "cfg::write compile-time instruction emission requires Access::TensixCfgUnit");
+    static_assert(F.width <= CfgWordBits, "cfg::write Field must be at most 32 bits wide to take a single value");
+    static_assert(F.shamt + F.width <= CfgWordBits, "cfg::Field must not cross a CFG word boundary");
+    static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "cfg::write value must fit in the field width");
 
     detail::rmw_write_word<F.addr32(), F.shamt, F.mask()>(Value);
 }
@@ -201,7 +202,7 @@ template <Access A, auto Anchor, std::uint32_t Count, std::size_t ArrayCount>
 inline __attribute__((always_inline)) void write(const std::array<std::uint32_t, ArrayCount>& values)
 {
     constexpr Field F = detail::word_anchor<Anchor>;
-    static_assert(A == Access::MMIO, "array writes require Access::MMIO");
+    static_assert(A == Access::MMIO, "cfg::write array form requires Access::MMIO");
     detail::write_array_mmio<F, Count>(detail::cfg_base(), values);
 }
 
@@ -212,25 +213,27 @@ template <Access A, Field... Fields>
 inline __attribute__((always_inline)) void write_indexed(const std::uint32_t index, const std::uint32_t value)
 {
     constexpr std::size_t count = sizeof...(Fields);
-    static_assert(A == Access::MMIO, "write_indexed requires Access::MMIO");
-    static_assert(count >= 2, "write_indexed selects between at least two fields; use write for one");
-    static_assert(((Fields.width <= CfgWordBits) && ...), "field wider than 32b cannot be written through a single value");
-    static_assert(((Fields.shamt + Fields.width <= CfgWordBits) && ...), "field crosses a CFG word boundary");
-    static_assert(((Fields.addr32() < detail::CfgWordCount) && ...), "CFG write destination lies outside Quasar CFG space");
+    static_assert(A == Access::MMIO, "cfg::write_indexed requires Access::MMIO");
+    static_assert(count >= 2, "cfg::write_indexed must select between at least 2 fields; use cfg::write for one");
+    static_assert(((Fields.width <= CfgWordBits) && ...), "cfg::write Field must be at most 32 bits wide to take a single value");
+    static_assert(((Fields.shamt + Fields.width <= CfgWordBits) && ...), "cfg::Field must not cross a CFG word boundary");
+    static_assert(((Fields.addr32() < detail::CfgWordCount) && ...), "cfg::write destination must lie within CFG space");
 
     constexpr std::array<std::uint32_t, count> words {Fields.addr32()...};
     constexpr std::array<std::uint32_t, count> shifts {Fields.shamt...};
     constexpr std::array<std::uint32_t, count> widths {Fields.width...};
     constexpr std::array<std::uint32_t, count> masks {Fields.mask()...};
-    static_assert(detail::all_equal(shifts) && detail::all_equal(widths), "write_indexed fields must have the same width and bit position");
-    static_assert(detail::is_evenly_spaced(words), "write_indexed fields must be evenly spaced, increasing words; branch between write calls otherwise");
+    static_assert(detail::all_equal(shifts) && detail::all_equal(widths), "cfg::write_indexed fields must have the same width and bit position");
+    static_assert(
+        detail::is_evenly_spaced(words), "cfg::write_indexed fields must be evenly spaced, increasing words; branch between cfg::write calls otherwise");
 
     constexpr bool all_cover_word = (detail::covers_defined_word(Fields.addr32(), Fields.mask()) && ...);
-    static_assert(all_cover_word || ((!detail::is_shadowed(Fields.addr32())) && ...), "partial-word write_indexed is disallowed on shadowed CFG words (0..79)");
+    static_assert(
+        all_cover_word || ((!detail::is_shadowed(Fields.addr32())) && ...), "cfg::write_indexed must write whole words on shadowed CFG words [0, 79]");
 
     constexpr std::uint32_t stride = words[1] - words[0];
-    LLK_ASSERT(index < count, "write_indexed index out of range");
-    LLK_ASSERT(value <= detail::max_field_value(widths[0]), "value exceeds field width");
+    hal::detail::require(index < count, "cfg::write_indexed index must be less than the number of fields");
+    hal::detail::require(value <= detail::max_field_value(widths[0]), "cfg::write value must fit in the field width");
 
     volatile std::uint32_t tt_reg_ptr* selected =
         reinterpret_cast<volatile std::uint32_t tt_reg_ptr*>(reinterpret_cast<std::uintptr_t>(detail::cfg_base()) + index * stride * sizeof(std::uint32_t));
@@ -243,7 +246,7 @@ inline __attribute__((always_inline)) void rv_write32(const std::uint32_t word)
 {
     constexpr Field F = detail::word_anchor<Anchor>;
     static_assert(detail::is_whole_word_anchor(F), "RV_WRCFG requires a whole-word anchor starting at bit 0");
-    static_assert(WordOffset < detail::anchor_word_limit(F), "RV_WRCFG word offset extends past its anchor field");
+    static_assert(WordOffset < detail::anchor_word_limit(F), "RV_WRCFG word offset must stay within its anchor field");
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
 
     detail::emit_rv_wrcfg32<addr, ByteMask>(word);
@@ -255,7 +258,7 @@ inline __attribute__((always_inline)) void rv_write64(const std::uint32_t lo, co
 {
     constexpr Field F = detail::word_anchor<Anchor>;
     static_assert(detail::is_whole_word_anchor(F), "64-bit RV_WRCFG requires a whole-word anchor starting at bit 0");
-    static_assert(std::uint64_t {WordOffset} + 2u <= detail::anchor_word_limit(F), "64-bit RV_WRCFG extends past its anchor field");
+    static_assert(std::uint64_t {WordOffset} + 2u <= detail::anchor_word_limit(F), "64-bit RV_WRCFG must stay within its anchor field");
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
 
     detail::emit_rv_wrcfg64<addr, ByteMask>(lo, hi);
@@ -276,9 +279,9 @@ inline constexpr hal::Operation shift_mask()
 {
     constexpr Field F = detail::word_anchor<Anchor>;
     static_assert(detail::is_whole_word_anchor(F), "CFGSHIFTMASK requires a whole-word anchor starting at bit 0");
-    static_assert(WordOffset < detail::anchor_word_limit(F), "CFGSHIFTMASK word offset extends past its anchor field");
+    static_assert(WordOffset < detail::anchor_word_limit(F), "CFGSHIFTMASK word offset must stay within its anchor field");
     constexpr std::uint64_t addr = std::uint64_t {F.addr32()} + WordOffset;
-    static_assert(addr < detail::CfgWordCount, "CFGSHIFTMASK destination lies outside Quasar CFG space");
+    static_assert(addr < detail::CfgWordCount, "CFGSHIFTMASK destination must lie within CFG space");
 
     return detail::encode_shift_mask<static_cast<std::uint32_t>(addr), OldMask, Op, MaskWidth, RightShift, Scratch>();
 }
@@ -369,7 +372,7 @@ inline constexpr hal::Operation commit_shadow()
     constexpr Field F            = detail::word_anchor<Anchor>;
     constexpr std::uint32_t addr = F.addr32();
     constexpr bool aligned_128b  = F.shamt == 0u && (addr & 3u) == 0u && F.width >= 128u && (F.width % 128u) == 0u;
-    static_assert(aligned_128b, "COMMIT_SHADOW commits full 128-bit (4-word) shadow slots; pass a 4-word-aligned 128-bit Raw anchor");
+    static_assert(aligned_128b, "COMMIT_SHADOW target must be a whole 128-bit (4-word) shadow slot; pass a 4-word-aligned 128-bit Raw anchor");
     if constexpr (!aligned_128b)
     {
         return hal::detail::make_operation(0u);
@@ -377,7 +380,7 @@ inline constexpr hal::Operation commit_shadow()
     else
     {
         constexpr std::uint32_t mask = detail::shadow_slot_mask<F>();
-        static_assert(mask != 0u, "COMMIT_SHADOW target lies in unshadowed GLOBAL CFG space (words 80..375)");
+        static_assert(mask != 0u, "COMMIT_SHADOW target must lie in shadowed CFG space (words [0, 79])");
         if constexpr (mask == 0u)
         {
             return hal::detail::make_operation(0u);

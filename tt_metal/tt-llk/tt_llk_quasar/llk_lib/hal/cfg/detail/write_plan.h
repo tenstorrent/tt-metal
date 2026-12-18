@@ -26,7 +26,7 @@ struct WriteOperandMeta
 template <typename Operation>
 inline constexpr WriteOperandMeta write_operand_meta()
 {
-    static_assert(is_write_operation_v<Operation>, "CFG write planning requires set() or from_gpr() operands");
+    static_assert(is_write_operation_v<Operation>, "cfg::write operands must be cfg::set() or cfg::from_gpr()");
 
     if constexpr (is_gpr_write_v<Operation>)
     {
@@ -34,7 +34,7 @@ inline constexpr WriteOperandMeta write_operand_meta()
     }
     else
     {
-        static_assert(Operation::addr < CfgWordCount, "CFG write destination lies outside Quasar CFG space");
+        static_assert(Operation::addr < CfgWordCount, "cfg::write destination must lie within CFG space");
         return {Operation::addr, Operation::mask, 1u, false};
     }
 }

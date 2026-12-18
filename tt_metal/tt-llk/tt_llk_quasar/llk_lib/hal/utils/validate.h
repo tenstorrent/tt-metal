@@ -6,6 +6,9 @@
 
 #include "llk_assert.h"
 
+// Diagnostics read "<Subject> <requirement>[; <remedy>]": the mnemonic or API as spelled in code, a must/requires
+// requirement rather than a symptom, inclusive [lo, hi] bounds, no "Quasar" prefix (only for A0 errata), no trailing period.
+
 namespace hal::detail
 {
 

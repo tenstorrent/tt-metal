@@ -156,9 +156,8 @@ public:
         constexpr __attribute__((always_inline)) hal::Operation wait_tiles(const std::uint32_t num_tiles) const
         {
             static_assert(
-                hal::sync::detail::is_valid(Targets),
-                "Quasar WAIT_TILES target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
-            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "WAIT_TILES num_tiles must fit in 10 bits (<= INSTRN_TILES_MAX)");
+                hal::sync::detail::is_valid(Targets), "WAIT_TILES target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)");
+            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "WAIT_TILES num_tiles must be in [0, 1023]");
             return hal::detail::make_operation(TT_OP_WAIT_TILES(hal::to_underlying(Targets), num_tiles, id_));
         }
 
@@ -167,9 +166,8 @@ public:
         constexpr __attribute__((always_inline)) hal::Operation wait_free(const std::uint32_t num_tiles) const
         {
             static_assert(
-                hal::sync::detail::is_valid(Targets),
-                "Quasar WAIT_FREE target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)");
-            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "WAIT_FREE num_tiles must fit in 10 bits (<= INSTRN_TILES_MAX)");
+                hal::sync::detail::is_valid(Targets), "WAIT_FREE target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)");
+            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "WAIT_FREE num_tiles must be in [0, 1023]");
             return hal::detail::make_operation(TT_OP_WAIT_FREE(hal::to_underlying(Targets), num_tiles, id_));
         }
 
@@ -177,8 +175,8 @@ public:
         template <PackerMask WaitFor>
         constexpr __attribute__((always_inline)) hal::Operation push(const std::uint32_t num_tiles) const
         {
-            static_assert(detail::is_valid(WaitFor), "PUSH_TILES PackerMask must fit in two bits (Packer0 / Packer1)");
-            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "PUSH_TILES num_tiles must fit in 10 bits (<= INSTRN_TILES_MAX)");
+            static_assert(detail::is_valid(WaitFor), "PUSH_TILES PackerMask must fit in 2 bits (Packer0 / Packer1)");
+            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "PUSH_TILES num_tiles must be in [0, 1023]");
             return hal::detail::make_operation(TT_OP_PUSH_TILES(hal::to_underlying(WaitFor), num_tiles, id_));
         }
 
@@ -186,8 +184,8 @@ public:
         template <UnpackerMask WaitFor>
         constexpr __attribute__((always_inline)) hal::Operation pop(const std::uint32_t num_tiles) const
         {
-            static_assert(detail::is_valid(WaitFor), "POP_TILES UnpackerMask must fit in three bits (Unpacker0 / Unpacker1 / Unpacker2)");
-            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "POP_TILES num_tiles must fit in 10 bits (<= INSTRN_TILES_MAX)");
+            static_assert(detail::is_valid(WaitFor), "POP_TILES UnpackerMask must fit in 3 bits (Unpacker0 / Unpacker1 / Unpacker2)");
+            hal::detail::require(num_tiles <= INSTRN_TILES_MAX, "POP_TILES num_tiles must be in [0, 1023]");
             return hal::detail::make_operation(TT_OP_POP_TILES(hal::to_underlying(WaitFor), num_tiles, id_));
         }
 
@@ -228,7 +226,7 @@ public:
          */
         inline __attribute__((always_inline)) void set_capacity(const std::uint32_t tile_capacity) const
         {
-            hal::detail::require(tile_capacity <= MMIO_AVAIL_MAX, "Tile counter capacity must fit in 15 bits (<= MMIO_AVAIL_MAX)");
+            hal::detail::require(tile_capacity <= MMIO_AVAIL_MAX, "Tile counter capacity must be in [0, 32767]");
             regs()[detail::CAPACITY_WORD] = tile_capacity;
         }
 
@@ -245,7 +243,7 @@ public:
          */
         inline __attribute__((always_inline)) void post(const std::uint32_t num_tiles) const
         {
-            hal::detail::require(num_tiles <= MMIO_TILES_MAX, "Tile counter MMIO post count must fit in 16 bits (<= MMIO_TILES_MAX)");
+            hal::detail::require(num_tiles <= MMIO_TILES_MAX, "Tile counter MMIO post count must be in [0, 65535]");
             regs()[detail::POSTED_WORD] = num_tiles;
         }
 
@@ -256,7 +254,7 @@ public:
          */
         inline __attribute__((always_inline)) void ack(const std::uint32_t num_tiles) const
         {
-            hal::detail::require(num_tiles <= MMIO_TILES_MAX, "Tile counter MMIO ack count must fit in 16 bits (<= MMIO_TILES_MAX)");
+            hal::detail::require(num_tiles <= MMIO_TILES_MAX, "Tile counter MMIO ack count must be in [0, 65535]");
             regs()[detail::ACKED_WORD] = num_tiles;
         }
 
@@ -281,7 +279,7 @@ public:
          */
         inline __attribute__((always_inline)) void wait_tiles(const std::uint32_t num_tiles) const
         {
-            hal::detail::require(num_tiles <= MMIO_AVAIL_MAX, "Tile counter MMIO wait_tiles count must fit in 15 bits (<= MMIO_AVAIL_MAX)");
+            hal::detail::require(num_tiles <= MMIO_AVAIL_MAX, "Tile counter MMIO wait_tiles count must be in [0, 32767]");
             volatile std::uint32_t *const reg = &regs()[detail::POSTED_WORD];
             while (static_cast<std::uint16_t>(*reg) < num_tiles)
             {
@@ -296,7 +294,7 @@ public:
          */
         inline __attribute__((always_inline)) void wait_free(const std::uint32_t num_tiles) const
         {
-            hal::detail::require(num_tiles <= MMIO_AVAIL_MAX, "Tile counter MMIO wait_free count must fit in 15 bits (<= MMIO_AVAIL_MAX)");
+            hal::detail::require(num_tiles <= MMIO_AVAIL_MAX, "Tile counter MMIO wait_free count must be in [0, 32767]");
             volatile std::uint32_t *const reg = &regs()[detail::ACKED_WORD];
             while (static_cast<std::uint16_t>(*reg) < num_tiles)
             {

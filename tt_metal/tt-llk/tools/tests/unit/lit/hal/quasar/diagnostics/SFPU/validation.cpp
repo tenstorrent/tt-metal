@@ -190,21 +190,21 @@
 // BAD_DEST: error: static assertion failed: SFPU destination must be an LReg in [L0, L7]; set it explicitly
 // BAD_SOURCE: error: static assertion failed: SFPU source must be an LReg or Constant; set it explicitly
 // WRITABLE_SOURCE: error: static assertion failed: SFPU operand written by this instruction must be an LReg in [L0, L7]; set it explicitly
-// UNUSED_SOURCE: error: static assertion failed: SFPU source is not used by this mode; leave it unset
+// UNUSED_SOURCE: error: static assertion failed: SFPU source must be unset in this mode
 // BAD_FORMAT: error: static assertion failed: SFPU format must be Int32 or Fp32; set it explicitly
 // BAD_MOD: error: static assertion failed: SFPU address_modifier must be a valid hal::rwc::AddrModId in [0, 7]
 // IMM12: error: static assertion failed: SFPU signed immediate must be in [-2048, 2047]
-// UNUSED_IMM: error: static assertion failed: SFPU immediate is not used by this mode; leave it 0
+// UNUSED_IMM: error: static assertion failed: SFPU immediate must be 0 in this mode
 // MEM_FORMAT: error: static assertion failed: SFPU memory format must be a MemoryFormat enumerator (0xC and 0xD are reserved)
 // MEM_FILE: error: static assertion failed: SFPU register file must be Dest or SrcS
 // MEM_COLUMNS: error: static assertion failed: SFPU columns must be Even or Odd
 // ROW_ALIGN: error: static assertion failed: SFPU row_offset must be a multiple of 4 rows
-// ROW_OOB: error: static assertion failed: SFPU row_offset exceeds the register file: Dest [0, 1020] (16-bit) or [0, 508] (32-bit), SrcS [0, 20] (16-bit) or [0, 8] (32-bit)
-// STORE_SOURCE: error: static assertion failed: SFPU Store source must be an LReg or a Constant below Programmable3: indices 12..15 are captured as a LOADMACRO instruction; set it explicitly
+// ROW_OOB: error: static assertion failed: SFPU row_offset must be in [0, 1020] (Dest 16-bit), [0, 508] (Dest 32-bit), [0, 20] (SrcS 16-bit), or [0, 8] (SrcS 32-bit)
+// STORE_SOURCE: error: static assertion failed: SFPU Store source must be an LReg or a Constant below Programmable3 (indices [12, 15] are captured as a LOADMACRO instruction); set it explicitly
 // LOADI_FORMAT: error: static assertion failed: SFPU LoadImmediate format must be Fp16b, Fp16a, Uint16, Int16, Hi16Only, or Lo16Only; set it explicitly
 // LOADI_VALUE: error: static assertion failed: SFPU LoadImmediate value must fit in 16 bits
 // LOADI_FP16A: error: static assertion failed: SFPU LoadImmediate cannot load an Fp16a infinity or NaN on Quasar A0; use Fp16b
-// LOADI_ARGUMENT: error: static assertion failed: SFPU LoadImmediate value is given as the function argument; leave the descriptor's value 0
+// LOADI_ARGUMENT: error: static assertion failed: SFPU LoadImmediate descriptor value must be 0 when the value is passed as the function argument
 // NOP_FLAGS: error: static assertion failed: SFPU Nop must set at least one done flag; use hal::nop::vector() for a pure bubble
 // ENCC_ENABLE: error: static assertion failed: SFPU EnableCc enable must be Keep, Toggle, Disable, or Enable; set it explicitly
 // ENCC_RESULT: error: static assertion failed: SFPU EnableCc result must be Clear or Set
@@ -220,9 +220,9 @@
 // CMP_STACK: error: static assertion failed: SFPU Compare stack must be None, And, or Or
 // CMP_LHS: error: static assertion failed: SFPU Compare lhs must be an LReg in [L0, L7]; set it explicitly
 // CMP_RHS: error: static assertion failed: SFPU Compare rhs must be an LReg or Constant; set it explicitly
-// CMP_NOOP: error: static assertion failed: SFPU Compare has no effect; enable set_cc, stack, or write_mask
+// CMP_NOOP: error: static assertion failed: SFPU Compare must enable set_cc, stack, or write_mask
 // SWAP_MODE: error: static assertion failed: SFPU Swap mode must be a SwapMode enumerator; set it explicitly
-// SWAP_FORMAT: error: static assertion failed: SFPU Swap format is not used by SwapMode::Unconditional; leave it unset
+// SWAP_FORMAT: error: static assertion failed: SFPU Swap format must be unset for SwapMode::Unconditional
 // NONLINEAR_FN: error: static assertion failed: SFPU Nonlinear function must be Reciprocal, ReciprocalIfNegative, Relu, Sqrt, Exp, or Tanh; set it explicitly
 // BITWISE_OP: error: static assertion failed: SFPU Bitwise operation must be And, Or, Xor, or Not; set it explicitly
 // LZ_CC: error: static assertion failed: SFPU CountLeadingZeros cc must be None, SetIfNonZero, or SetIfZero
@@ -239,8 +239,8 @@
 // DIVP2_MODE: error: static assertion failed: SFPU ScaleExponent mode must be Set or Add; set it explicitly
 // DIVP2_SET: error: static assertion failed: SFPU ScaleExponent Set immediate must be in [0, 255]
 // DIVP2_ADD: error: static assertion failed: SFPU ScaleExponent Add immediate must be in [-256, 255]
-// INDIRECT_DEST: error: static assertion failed: SFPU dest is not used when the destination is indirect through LREG7; leave it unset
-// INDIRECT_SOURCE: error: static assertion failed: SFPU operand is not used when it is indirect through LREG7; leave it unset
+// INDIRECT_DEST: error: static assertion failed: SFPU dest must be unset when the destination is indirect through LREG7
+// INDIRECT_SOURCE: error: static assertion failed: SFPU operand must be unset when it is indirect through LREG7
 // FP16B_IMM: error: static assertion failed: SFPU FP16_B immediate value must fit in 16 bits
 // MUL24_HALF: error: static assertion failed: SFPU Mul24 half must be Low or High
 // LUT_TABLE: error: static assertion failed: SFPU LutFp32 table must be Fp32, Fp16SixEntryMode1, Fp16SixEntryMode2, or Fp16ThreeEntry; set it explicitly
@@ -249,12 +249,12 @@
 // ROUND_ROUNDING: error: static assertion failed: SFPU Round rounding must be NearestEven, Stochastic, or TowardZero; set it explicitly
 // ROUND_FP_DESCALE: error: static assertion failed: SFPU Round descale applies only to Smag32 inputs; leave descale 0 and descale_source unset
 // ROUND_DESCALE_RANGE: error: static assertion failed: SFPU Round descale must be in [0, 31]
-// ROUND_DESCALE_BOTH: error: static assertion failed: SFPU Round takes either descale or descale_source, not both
+// ROUND_DESCALE_BOTH: error: static assertion failed: SFPU Round must set descale or descale_source, not both
 // ROUND_DESCALE_SOURCE: error: static assertion failed: SFPU Round descale_source must be an LReg or Constant
 // MOVE_MODE: error: static assertion failed: SFPU Move mode must be Copy, Negate, or CopyAllLanes
 // STATUS_SOURCE: error: static assertion failed: SFPU ReadStatus source must be a StatusRegister enumerator; set it explicitly
 // SHIFT2_MODE: error: static assertion failed: SFPU Shift2 mode must be a Shift2Mode enumerator; set it explicitly
-// SHIFT2_DEST: error: static assertion failed: SFPU Shift2 local shifts always move L0..L3; leave dest unset
+// SHIFT2_DEST: error: static assertion failed: SFPU Shift2 local shifts must leave dest unset (they always move [L0, L3])
 // CFG_TARGET: error: static assertion failed: SFPU Config target must be a ConfigRegister enumerator; set it explicitly
 // CFG_SOURCE: error: static assertion failed: SFPU Config source must be LReg0, Immediate, or Default; set it explicitly
 // CFG_OPERATION: error: static assertion failed: SFPU Config operation must be Assign, Or, And, or Xor
@@ -264,24 +264,24 @@
 // CFG_VALUE_RANGE: error: static assertion failed: SFPU Config immediate value must fit in 16 bits
 // CFG_MASK_IMMEDIATE: error: static assertion failed: SFPU Config column_mask shares the immediate field; it cannot be combined with an Immediate source
 // CFG_VALUE_UNUSED: error: static assertion failed: SFPU Config value is only used by ConfigSource::Immediate; leave it 0
-// CFG_DEFAULT: error: static assertion failed: SFPU Config Default source applies only to ProgrammableConstant2..5
+// CFG_DEFAULT: error: static assertion failed: SFPU Config Default source applies only to ProgrammableConstant2 to ProgrammableConstant5
 // CTRL_ROWS: error: static assertion failed: SFPU ControlRegister row_disable must be a 4-bit row mask
 // CTRL_INDEX: error: static assertion failed: SFPU ControlRegister index_loading requires index_tracking
 // MCTRL_FORMAT: error: static assertion failed: SFPU MacroControlRegister default_store_format must be a MemoryFormat enumerator
 // MCTRL_INHERIT: error: static assertion failed: SFPU MacroControlRegister store_inherits_format must be a 4-bit sequence mask
 // SEQ_INDEX: error: static assertion failed: SFPU macro sequence must be in [0, 3]; set it explicitly
-// SEQ_SLOT: error: static assertion failed: SFPU MacroSequence simple, mad and round instruction must be None, Nop, or Register4..7
+// SEQ_SLOT: error: static assertion failed: SFPU MacroSequence simple, mad, and round instruction must be None, Nop, or Register4 to Register7
 // SEQ_DELAY: error: static assertion failed: SFPU MacroSequence delay must be in [0, 7]
 // SEQ_EMPTY_SLOT: error: static assertion failed: SFPU MacroSequence slot without an instruction must be left default
-// SEQ_NO_STORE: error: static assertion failed: SFPU MacroSequence must store on Quasar A0; set store.instruction to DefaultStore or Register4..7
-// SEQ_ADD_ADDRESS: error: static assertion failed: SFPU MacroSequence add_address needs a programmed store instruction; DefaultStore has no address
+// SEQ_NO_STORE: error: static assertion failed: SFPU MacroSequence must store on Quasar A0; set store.instruction to DefaultStore or Register4 to Register7
+// SEQ_ADD_ADDRESS: error: static assertion failed: SFPU MacroSequence add_address requires a programmed store instruction; DefaultStore has no address
 // SEQ_UNIT: error: static assertion failed: SFPU MacroSequence slot selects an instruction of another unit: Simple, Mad, Round and Store slots each replay only their own instruction class
-// SEQ_SWAP_STAGING: error: static assertion failed: SFPU Swap ignores to_staging in a LOADMACRO sequence on Quasar A0
+// SEQ_SWAP_STAGING: error: static assertion failed: SFPU Swap in a LOADMACRO sequence must not set to_staging on Quasar A0
 // MACRO_REGISTER: error: static assertion failed: SFPU macro instruction register must be Register4, Register5, Register6, or Register7
-// CAPTURE_STORE: error: static assertion failed: SFPU capture of a Store hangs instruction issue on Quasar A0; use program_instruction
-// CAPTURE_CLASS: error: static assertion failed: SFPU capture takes a Simple-, MAD- or Round-unit SFPU instruction
+// CAPTURE_STORE: error: static assertion failed: SFPU capture must not mark a Store on Quasar A0 (it hangs instruction issue); use program_instruction
+// CAPTURE_CLASS: error: static assertion failed: SFPU capture requires a Simple-, MAD-, or Round-unit SFPU instruction
 // CAPTURE_LUT: error: static assertion failed: SFPU capture cannot mark a Lut, which has no destination field; use program_instruction
-// PROGRAM_CLASS: error: static assertion failed: SFPU program_instruction takes a Simple-, MAD-, Round- or Store-unit SFPU instruction
+// PROGRAM_CLASS: error: static assertion failed: SFPU program_instruction requires a Simple-, MAD-, Round-, or Store-unit SFPU instruction
 // TRAP: error: {{.*}}__builtin_trap(){{.*}} is not a constant expression
 //
 // MULTI_LOAD-DAG: error: static assertion failed: SFPU destination must be an LReg in [L0, L7]; set it explicitly
@@ -289,7 +289,7 @@
 // MULTI_LOAD-DAG: error: static assertion failed: SFPU columns must be Even or Odd
 // MULTI_LOAD-DAG: error: static assertion failed: SFPU address_modifier must be a valid hal::rwc::AddrModId in [0, 7]
 // MULTI_LOAD-DAG: error: static assertion failed: SFPU row_offset must be a multiple of 4 rows
-// MULTI_LOAD_NOT-NOT: exceeds the register file
+// MULTI_LOAD_NOT-NOT: SFPU row_offset must be in
 // MULTI_LOAD_NOT-NOT: __builtin_trap
 //
 // DYNAMIC: error: {{.*}}'dest' is not a constant expression

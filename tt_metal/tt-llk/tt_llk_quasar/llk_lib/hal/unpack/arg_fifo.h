@@ -52,7 +52,7 @@ struct IndexOverride
 template <DataFormat Format>
 struct AddressOverride
 {
-    static_assert(hal::tdma::is_valid_l1_format(Format), "ArgFifo AddressOverride format must be a valid Quasar L1 DataFormat");
+    static_assert(hal::tdma::is_valid_l1_format(Format), "ArgFifo AddressOverride format must be a valid L1 DataFormat");
     std::uint32_t l1_addr_16b = 0u; ///< L1 address in 16-byte units (`<= hal::tdma::L1_ADDR_16B_MAX`).
 };
 
@@ -69,8 +69,7 @@ constexpr std::uint32_t encode(const IndexOverride entry)
 template <DataFormat Format>
 constexpr std::uint32_t encode(const AddressOverride<Format> entry)
 {
-    hal::detail::require(
-        entry.l1_addr_16b <= hal::tdma::L1_ADDR_16B_MAX, "ArgFifo AddressOverride l1_addr_16b must lie within Quasar L1 (<= hal::tdma::L1_ADDR_16B_MAX)");
+    hal::detail::require(entry.l1_addr_16b <= hal::tdma::L1_ADDR_16B_MAX, "ArgFifo AddressOverride l1_addr_16b must be in [0, hal::tdma::L1_ADDR_16B_MAX]");
     return (static_cast<std::uint32_t>(hal::to_underlying(Format)) << 20u) | entry.l1_addr_16b;
 }
 

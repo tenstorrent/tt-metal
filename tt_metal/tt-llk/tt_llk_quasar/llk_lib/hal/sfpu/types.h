@@ -283,7 +283,7 @@ constexpr void check_writable_source()
 template <Source Src>
 constexpr void check_unused_source()
 {
-    static_assert(!is_set(Src), "SFPU source is not used by this mode; leave it unset");
+    static_assert(!is_set(Src), "SFPU source must be unset in this mode");
 }
 
 template <NumberFormat Format>
@@ -307,7 +307,7 @@ constexpr void check_signed_imm12()
 template <std::int32_t Value>
 constexpr void check_unused_immediate()
 {
-    static_assert(Value == 0, "SFPU immediate is not used by this mode; leave it 0");
+    static_assert(Value == 0, "SFPU immediate must be 0 in this mode");
 }
 
 } // namespace detail

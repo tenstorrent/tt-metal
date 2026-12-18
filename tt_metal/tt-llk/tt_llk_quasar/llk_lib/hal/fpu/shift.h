@@ -46,7 +46,7 @@ namespace operation
 
 /** @brief Encode a horizontal `SrcB` row shift instruction (`SHIFTXB`). */
 template <ShiftSrcB Descriptor>
-[[nodiscard]] constexpr hal::Operation shift_srcb()
+constexpr hal::Operation shift_srcb()
 {
     static_assert(detail::is_valid(Descriptor.mode), "FPU SHIFTXB mode must be Rotate or ZeroFill");
     detail::check_addr_mod<Descriptor.address_modifier>();

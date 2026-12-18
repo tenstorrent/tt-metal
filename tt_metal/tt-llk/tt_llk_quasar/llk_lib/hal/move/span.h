@@ -38,7 +38,7 @@ namespace detail
 template <typename Source, typename Destination>
 struct Span
 {
-    static_assert(is_valid_route_v<Source, Destination>, "Unsupported hal::move endpoint pair");
+    static_assert(is_valid_route_v<Source, Destination>, "hal::move endpoint pair must be a supported route");
 
     Source from {};
     Destination to {};
@@ -265,8 +265,8 @@ constexpr bool check_plan()
 {
     static_assert(
         Meta.error != PlanError::InvalidDescriptor, "Planned move must specify non-zero rows, valid address modifiers, and valid DestAccess/route options");
-    static_assert(Meta.error != PlanError::SourceOverflow, "Planned move from.row + rows exceeds source register capacity");
-    static_assert(Meta.error != PlanError::DestinationOverflow, "Planned move to.row + rows exceeds destination register capacity");
+    static_assert(Meta.error != PlanError::SourceOverflow, "Planned move from.row + rows must fit in the source register");
+    static_assert(Meta.error != PlanError::DestinationOverflow, "Planned move to.row + rows must fit in the destination register");
     static_assert(
         Meta.error != PlanError::InvalidTransposeRange,
         "MOVD2B planned transpose must stay within one 16-row face (partial) or start face-aligned with a multiple of 16 rows (multi-face)");

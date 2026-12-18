@@ -47,11 +47,11 @@
 // RETIRED: error: no matching function for call to {{.*}}encode(
 // RETIRED: error: {{.*}}has no member named 'write_format'
 // RETIRED: error: {{.*}}has no member named 'write_tile_size'
-// FORMAT: error: static assertion failed: BufferDescriptor format must be a valid Quasar L1 DataFormat
+// FORMAT: error: static assertion failed: BufferDescriptor format must be a valid L1 DataFormat
 // TILE_SIZE: error: static assertion failed: BufferDescriptor tile_size must be a valid hal::tdma::TileSize
-// FACE1X16_MX: error: static assertion failed: BufferDescriptor TileSize::Face1x16 is not valid with MX formats
+// FACE1X16_MX: error: static assertion failed: BufferDescriptor with an MX format cannot use TileSize::Face1x16
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
-// CONSTEXPR_LIMIT: in 'constexpr' expansion of 'hal::detail::require({{.*}}"BufferDescriptor non-zero l1_limit_addr_16b must be >= l1_base_addr_16b"))'
+// CONSTEXPR_LIMIT: in 'constexpr' expansion of 'hal::detail::require({{.*}}"BufferDescriptor l1_limit_addr_16b must be 0 or at least l1_base_addr_16b"))'
 // CONSTEXPR_LIMIT: error: '__builtin_trap()' is not a constant expression
 // RV_PARTIAL_BYTE: error: static assertion failed: Access::RvWrcfg field writes require whole-byte masks; use Access::TensixCfgUnit or rv_write32
 // clang-format on

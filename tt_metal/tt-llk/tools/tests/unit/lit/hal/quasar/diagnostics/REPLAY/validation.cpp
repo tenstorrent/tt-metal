@@ -64,7 +64,7 @@
 // CONSTEXPR_RANGE: error: static assertion failed: Replay range must be nonempty and fit in the active bank
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
 // T0_RELEASE: error: static assertion failed: Replay BankAction::Release and BankAction::ReleaseAndLockForMmio require a double-banked TRISC (Math, Pack, or Sfpu)
-// INVALID_THREAD: error: static assertion failed: Quasar Thread must be Unpack, Math, Pack, or Sfpu
+// INVALID_THREAD: error: static assertion failed: Thread must be Unpack, Math, Pack, or Sfpu
 // INVALID_ACTION: error: static assertion failed: Replay BankAction must be Keep, LockForMmio, Release, or ReleaseAndLockForMmio
 // INT_COUNT: error: 'need_stall' is not a constant expression
 // NEGATIVE_COUNT: error: narrowing conversion
