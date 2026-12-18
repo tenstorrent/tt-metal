@@ -42,6 +42,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_graph_capture_arguments_transpose.cpp
     test_graph_capture_arguments_untilize_with_unpadding.cpp
     test_graph_query_op_constraints.cpp
+    test_op_alignment_mock_device.cpp
     test_graph_query_op_runtime.cpp
     test_launch_operation.cpp
     test_layernorm_stats_selector.cpp
