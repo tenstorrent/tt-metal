@@ -196,14 +196,36 @@ FORCE_INLINE void beta_tiles(uint32_t b_l1, uint32_t h, uint32_t out) {
     }
 }
 // the gate CBs of one item (p1: cb_gx 7 + cb_b 3; p3: cb_gx 4), built by the writer one item ahead of the compute
+// rows nv..31 of a 32x32 fp32 tile <- 0 (padding tokens: decay 1, no update)
+FORCE_INLINE void zero_rows_fp32(uint32_t tile, uint32_t nv) {
+    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
+    for (uint32_t r = nv; r < 32; ++r) {
+        volatile tt_l1_ptr uint32_t* q = p + (r >> 4) * 512 + (r & 15) * 16;
+        for (uint32_t c = 0; c < 16; ++c) {
+            q[c] = 0;
+            q[256 + c] = 0;
+        }
+    }
+}
+// valid rows of chunk c (tokens c * 32 .. c * 32 + 31) for n_valid valid tokens
+FORCE_INLINE uint32_t chunk_valid(uint32_t c, uint32_t n_valid) {
+    const uint32_t r0 = c * 32;
+    return n_valid <= r0 ? 0 : (n_valid - r0 >= 32 ? 32 : n_valid - r0);
+}
 template <bool P1, typename A>
-FORCE_INLINE void push_gates(const A& g, const A& b, uint32_t raw, uint32_t h, uint32_t c) {
+FORCE_INLINE void push_gates(const A& g, const A& b, uint32_t raw, uint32_t h, uint32_t c, uint32_t nv = 32) {
     using namespace gcb;
     noc_async_read_page(c, g, raw);
     if constexpr (P1) {
         noc_async_read_page(c, b, raw + FP);
     }
     noc_async_read_barrier();
+    if (nv < 32) {  // tokens >= n_valid (bucket padding): g = 0, beta = 0 (as gdp_prefill's row mask)
+        zero_rows_fp32(raw, nv);
+        if constexpr (P1) {
+            zero_rows_fp32(raw + FP, nv);
+        }
+    }
     if constexpr (P1) {
         cb_reserve_back(cb_gx, GX_P1);
         gate_tiles_p1(raw, h, get_write_ptr(cb_gx));

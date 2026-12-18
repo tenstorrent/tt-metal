@@ -19,6 +19,7 @@ import ttnn
 
 from .. import ckpt
 from . import decode as gd
+from . import rtcopy
 
 H6, K, V = gd.H_LOCAL, gd.K, gd.V
 QW, KW, VW = H6 * K, 3 * H6 * K, 3 * H6 * V  # 768, 2304, 1152
@@ -149,6 +150,16 @@ class GdpPrefillWeights:
                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                       mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
 
+    def hist_scratch(self):
+        """[1, 3, 4224] bf16 RM, one per mesh (layers run in order): the slot's history for the conv op (RT_HIST)."""
+        if id(self.mesh) not in _HIST_SCRATCH:
+            _HIST_SCRATCH[id(self.mesh)] = gd._shard0(self.mesh, [torch.zeros(1, 3, gd.QKV_W)] * gd.nchips(self.mesh), gd.BF16,
+                                                      layout=ttnn.ROW_MAJOR_LAYOUT)
+        return _HIST_SCRATCH[id(self.mesh)]
+
+
+_HIST_SCRATCH = {}
+
 
 def prepare_gdp_weights(mesh, block: ckpt.Block) -> GdpPrefillWeights:
     return GdpPrefillWeights(mesh, block)
@@ -167,6 +178,14 @@ KX_ROW_MAJOR_FROM = 4096  # T from which k's step expansion goes through ROW_MAJ
 # y relerr 6.0e-3 -> 5.5e-3 (README "Chunked recurrence kernel").
 RECURRENCE = "chunked"
 _CHUNKED = {}
+
+
+# NEMO_GDP_RT_HIST=1 (opt-in until its device check): no program keyed on slot or n_valid (served prompts pad to
+# fixed buckets; continuations land on any slot): the slot's conv history is gathered by a runtime-indexed copy
+# (rtcopy.EntryCopy) into a fixed scratch, the new history is written from proj by rtcopy.ConvTail (slot, n_valid
+# runtime; replaces the tail slice, which also untilized all of proj when n_valid % 32 != 0), and the chunked
+# kernels zero g / beta of tokens >= n_valid themselves (replaces the host-built row mask and its multiplies).
+RT_HIST = os.environ.get("NEMO_GDP_RT_HIST", "0") == "1"
 
 
 def _chunked(mesh):
@@ -190,8 +209,12 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
                        program_config=proj_program_config(mesh, T))
     mark("proj")
     proj3 = ttnn.reshape(proj, (1, T, gd.PROJ_W))
+    chunked = gdr_kwargs is None or gdr_kwargs.get("recurrence", RECURRENCE) == "chunked"
+    rt = RT_HIST and chunked
     if start_pos == 0:
         hist = w.zero_hist
+    elif rt:
+        hist = rtcopy.entry_copy(mesh)(state.conv, slot, w.hist_scratch(), 0)
     else:
         hist = ttnn.slice(state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W))
     q, k, v = ttnn.experimental.kda.qkv_causal_conv1d_silu(
@@ -201,14 +224,17 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     )
     mark("conv")
     # new conv history: the last 3 raw rows of [old history; the n_valid new rows]
-    r0 = max(0, n_valid - 32)
-    tail = ttnn.slice(proj3, (0, r0, 0), (1, r0 + 32, gd.QKV_W))
-    tail = ttnn.to_layout(tail, ttnn.ROW_MAJOR_LAYOUT)
-    if n_valid >= 3:
-        new_hist = ttnn.slice(tail, (0, n_valid - r0 - 3, 0), (1, n_valid - r0, gd.QKV_W))
+    if rt:
+        new_hist = (proj, hist)  # written by rtcopy.ConvTail in _finish
     else:
-        old = ttnn.slice(hist, (0, n_valid, 0), (1, 3, gd.QKV_W))
-        new_hist = ttnn.concat([old, ttnn.slice(tail, (0, 0, 0), (1, n_valid, gd.QKV_W))], dim=1)
+        r0 = max(0, n_valid - 32)
+        tail = ttnn.slice(proj3, (0, r0, 0), (1, r0 + 32, gd.QKV_W))
+        tail = ttnn.to_layout(tail, ttnn.ROW_MAJOR_LAYOUT)
+        if n_valid >= 3:
+            new_hist = ttnn.slice(tail, (0, n_valid - r0 - 3, 0), (1, n_valid - r0, gd.QKV_W))
+        else:
+            old = ttnn.slice(hist, (0, n_valid, 0), (1, 3, gd.QKV_W))
+            new_hist = ttnn.concat([old, ttnn.slice(tail, (0, 0, 0), (1, n_valid, gd.QKV_W))], dim=1)
 
     # gates: g = -exp(A_log) softplus(dlog + dt_bias) (cols 0..5), beta = sigmoid (cols 8..25), fp32
     gates = ttnn.slice(proj, (0, 0, 0, gd.GATE_COL0), (1, 1, T, gd.PROJ_W))
@@ -216,7 +242,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     g = ttnn.add(gates, w.dtb, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SOFTPLUS, 1.0, 20.0)])
     g = ttnn.multiply(g, w.nea)  # cols >= 6 -> 0
     beta = ttnn.sigmoid(gates)
-    if n_valid < T:
+    if n_valid < T and not rt:
         m = _rowmask(mesh, T, n_valid)
         g = ttnn.multiply(g, m)
         beta = ttnn.multiply(beta, m)
@@ -224,8 +250,9 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     if gdr_kwargs.pop("recurrence", RECURRENCE) == "chunked":
         mark("gates")
         # the kernel's output stage also does the gate / RMSNorm (p in bf16, the wo input)
-        p = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark, norm=(proj, w.onorm_t))
-        return _finish(w, proj, p, new_hist, state, slot, T, mark, normed=True)
+        p = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark, norm=(proj, w.onorm_t),
+                           n_valid=n_valid if rt else None)
+        return _finish(w, proj, p, new_hist, state, slot, T, mark, normed=True, n_valid=n_valid)
     g = ttnn.reshape(ttnn.slice(g, (0, 0, 0, 0), (1, 1, T, 18)), (1, 3 * T, H6))
     beta = ttnn.reshape(ttnn.slice(beta, (0, 0, 0, 8), (1, 1, T, 26)), (1, 3 * T, H6))
     mark("gates")
@@ -258,7 +285,7 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     return _finish(w, proj, o, new_hist, state, slot, T, mark, s1)
 
 
-def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None, normed=False):
+def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None, normed=False, n_valid=None):
     """o [1, 1, T, 384] fp32 TILE -> o * silu(z) -> group RMSNorm * o_norm -> wo; state hand-off.
     normed: o is already p (bf16; the chunked kernel's output stage did the gate / norm)."""
     if normed:
@@ -274,7 +301,10 @@ def _finish(w, proj, o, new_hist, state, slot, T, mark, s1=None, normed=False):
                     program_config=wo_program_config(w.mesh, p.shape[-2]))
     mark("wo")
     # state hand-off (in place, decode layouts)
-    ttnn.experimental.slice_write(new_hist, state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W), (1, 1, 1))
+    if isinstance(new_hist, tuple):  # RT_HIST: (proj, old history)
+        rtcopy.conv_tail(w.mesh)(new_hist[0], new_hist[1], state.conv, slot, n_valid)
+    else:
+        ttnn.experimental.slice_write(new_hist, state.conv, (slot, 0, 0), (slot + 1, 3, gd.QKV_W), (1, 1, 1))
     if s1 is not None:  # (the chunked kernel writes the final state in place itself)
         ttnn.experimental.slice_write(s1, state.rec, (slot, 0, 0, 0), (slot + 1, H6, K, V), (1, 1, 1, 1))
     mark("handoff")

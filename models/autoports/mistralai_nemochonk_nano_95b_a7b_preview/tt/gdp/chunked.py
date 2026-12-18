@@ -194,14 +194,15 @@ class ChunkedGdr:
         self._cache[(T, fused)] = d
         return d
 
-    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, scl, o, norm=None):
+    def programs(self, q, k, v, g, beta, rec, slot, start_pos, wy, sc, scl, o, norm=None, n_valid=None):
         A = lambda t: t.buffer_address()  # noqa: E731
         d = self._descs(q.shape[-2], norm is not None)
+        nv = q.shape[-2] if n_valid is None else n_valid  # tokens >= nv: g, beta read as 0 (runtime)
         p3n = [] if norm is None else [A(norm[0]), norm[0].shape[-1] // 32, Z_COL0 // 32, A(norm[1])]
         common = dict(
-            p1=[[A(k), A(v), A(self.cst)], [A(wy), A(g), A(beta)], []],
+            p1=[[A(k), A(v), A(self.cst)], [A(wy), A(g), A(beta), nv], []],
             p2=[[A(wy), A(rec), 0xFFFFFFFF if start_pos == 0 else slot * H6 * 8], [A(sc), A(rec), slot * H6 * 8, A(scl)], []],
-            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc), A(scl)] + p3n, [A(o), A(g)], []],
+            p3=[[A(k), A(q), A(self.cst), A(wy), A(sc), A(scl)] + p3n, [A(o), A(g), nv], []],
         )
         out = []
         for p in ("p1", "p2", "p3"):
@@ -211,9 +212,10 @@ class ChunkedGdr:
             out.append(ttnn.ProgramDescriptor(kernels=kds, semaphores=[], cbs=cbs))
         return out
 
-    def __call__(self, q, k, v, g, beta, state, slot, start_pos, timer=None, norm=None):
+    def __call__(self, q, k, v, g, beta, state, slot, start_pos, timer=None, norm=None, n_valid=None):
         """norm = (proj [1, 1, T, PROJ_W] bf16, o_norm tiles [12 * 32, 32] fp32): the output stage also applies the
-        gate and RMSNorm and returns p [1, 1, T, 384] bf16 (the wo input) instead of o (fp32)."""
+        gate and RMSNorm and returns p [1, 1, T, 384] bf16 (the wo input) instead of o (fp32).
+        n_valid: tokens >= n_valid are padding; the kernels read their g and beta as 0 (a runtime arg)."""
         mark = timer or (lambda name: None)
         # the kernels read DRAM-interleaved tiles: bf16 q, k, v; fp32 gates
         want = ((q, ttnn.bfloat16), (k, ttnn.bfloat16), (v, ttnn.bfloat16), (g, FP), (beta, FP))
@@ -228,7 +230,7 @@ class ChunkedGdr:
         t0 = time.perf_counter()
         if norm is not None:
             norm = (self._dram(norm[0], BF), norm[1])
-        p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, scl, o, norm)
+        p1, p2, p3 = self.programs(q, k, v, g, beta, state.rec, slot, start_pos, wy, sc, scl, o, norm, n_valid)
         t_build = time.perf_counter() - t0
 
         sync = os.environ.get("GDP_CHUNK_SYNC") == "1"
