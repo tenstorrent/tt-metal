@@ -261,6 +261,7 @@ def check(
                     us = traced_us(mesh, run, repeats=8)
                     partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                     torch.testing.assert_close(partials[:, :rows], expected[:, select], rtol=0, atol=0)
+                    assert torch.equal(partials[:, :rows].view(torch.int32), expected[:, select].view(torch.int32))
                     assert not torch.count_nonzero(partials[:, rows:])
                     print(f"fast rows {rows} trace {us:.2f} us delta 0", flush=True)
                 desc = program(
@@ -312,6 +313,7 @@ def check(
                     flush=True,
                 )
                 torch.testing.assert_close(data, expected[:, select], rtol=0, atol=0)
+                assert torch.equal(data.view(torch.int32), expected[:, select].view(torch.int32))
                 assert aligned < 0.015
 
 
