@@ -113,22 +113,6 @@ FORCE_INLINE void load_scaled(uint32_t cb_in, uint32_t i) {
     mul_binary_tile(0, 1, 0);
 }
 
-// dst0 op= cb_in[i] (SFPU, fp32)
-FORCE_INLINE void sfpu_mul_from(uint32_t cb_in, uint32_t i) {
-    reconfig_data_format_srca(cb_in);
-    copy_init(cb_in);
-    copy_tile(cb_in, i, 1);
-    mul_binary_tile_init();
-    mul_binary_tile(0, 1, 0);
-}
-FORCE_INLINE void sfpu_add_from(uint32_t cb_in, uint32_t i) {
-    reconfig_data_format_srca(cb_in);
-    copy_init(cb_in);
-    copy_tile(cb_in, i, 1);
-    add_binary_tile_init();
-    add_binary_tile(0, 1, 0);
-}
-
 void kernel_main() {
     const uint32_t n_rows = get_arg_val<uint32_t>(0);
     if (n_rows == 0) {
@@ -145,9 +129,20 @@ void kernel_main() {
         // y = x + a * rinv * g  (MODE 1: * s), all fp32 on the SFPU
         for (uint32_t i = 0; i < CW; ++i) {
             tile_regs_acquire();
-            load_scaled(cb_a, i);
-            sfpu_mul_from(cb_g, i);
-            sfpu_add_from(cb_x, i);
+            // a, g, x share one format (bf16): one unpacker setup for the three copies
+            reconfig_data_format_srca(cb_a);
+            copy_init(cb_a);
+            copy_tile(cb_a, i, 0);
+            copy_tile(cb_g, i, 2);
+            copy_tile(cb_x, i, 3);
+            reconfig_data_format_srca(cb_rinv);
+            copy_init(cb_rinv);
+            copy_tile(cb_rinv, 0, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
+            mul_binary_tile(0, 2, 0);
+            add_binary_tile_init();
+            add_binary_tile(0, 3, 0);
             if constexpr (MODE == 1) {
                 binop_with_scalar_tile_init();
                 mul_unary_tile(0, S_BITS);

@@ -58,6 +58,7 @@ class PNorm:
         RG = min(RT, self.gx)
         NG, CW, HT = self.NG, self.CW, self.HT
         MODE = 0 if mode == "attn" else 1
+        assert a.dtype == x.dtype == gam.dtype == ttnn.bfloat16  # the compute kernel copies them with one setup
         if MODE == 0:
             assert out2 is not None
         bf, f32 = ttnn.bfloat16, ttnn.float32
