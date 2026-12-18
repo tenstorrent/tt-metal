@@ -1,4 +1,4 @@
-Current item: measure staggered requests and break down slow wide prefill | started 2026-12-18 18:59:58 UTC | next: isolate the controlled front and test paired coefficients | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: measure SiTU and relative precision through the full graph | started 2026-12-18 19:02:36 UTC | next: finish long HTTP checks and inspect trajectory drift | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1146,3 +1146,9 @@ First-token times relative to the supplied targets (128, 4096, 32768): 1.91×, 6
 4935d30d93b and 0f5e99558cc each took ~0.02 h through precommit. The first native build of the paired coefficient helper emitted 22 register saves and restores on the stack. Inlining that helper reduced the number to zero. This addresses the ABI risk before a device launch.
 
 The seven-stage timings above place the controlled front and MLP mix at up to 742 ms per 2048-row chunk, including projection. Estimate 0.10 h plus 0.02 device h. Measure the current controlled and plain branch costs in isolation. Check independent prefetch of the next controller weights and split the work by task before changing the layout.
+
+### More precise SiTU activation
+
+At 3919bfa49f7 the offline SiTU comparison isolates a significant remaining approximation. The standard softcap uses the Sollya tanh polynomial even in the FP32 destination mode. On activations from the 48 visits the relative errors were 0.000615–0.001000 for stock and 1.51e-7–1.83e-7 for the rational replacement. With the same router and first projection on visits 0, 5, 18, 23 and 47, the errors after down projection using the two-term activation were 0.000453–0.000856 and 1.75e-6–2.03e-6. Allow 0.04 h for graph integration, 0.08 h device. Match the wide and narrow implementations, check isolated goldens and the long tail separately and together with the two-term relative query. Check a B1-only specialization using active faces against the entire tile. Expose the previously built expert overlap options to the diagnostic probes. Keep the public generator unchanged pending checks.
+
+The 32,768-token repeat with continuation captures completed at 19:02:47 UTC. All 48 layer snapshots were written. Hidden states and logits reproduced exactly against the initial FP32 goldens. Actual 1,929.51 s (0.536 h), peak RSS 15.87 GiB. Input and sample filters unchanged.

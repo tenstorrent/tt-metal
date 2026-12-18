@@ -150,6 +150,7 @@ class Workspace:
             self.rows if dynamic else valid,
             low_x=self.low_x,
             low_a="INK_MOE_LOW_A" in self.variant,
+            precise_situ="INK_MOE_SITU" in self.variant,
             fast=(
                 3
                 if "INK_WIDE_OVERLAP" in self.variant

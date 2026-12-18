@@ -9,7 +9,7 @@ from ..roofline import VISITS
 from ..stripe.program import buffers
 
 
-def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
+def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, counters=None):
     index = VISITS[visit]
     controlled = 18 <= visit < 42
     groups = 3 if not mlp and (controlled or index % 6 == 5) else 1
@@ -22,6 +22,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
     ctrl = w["controllers"]
     if mlp and ("INK_MOE_LOW_X" in variant) != (low_x is not None):
         raise ValueError("Missing or unexpected low X plane")
+    metrics = [] if counters is None else [counters]
     low = [low_x] if low_x is not None else []
     params = w["message" if controlled else "post" if mlp else "front"]
     participants = min(4, rows // 32 * groups)
@@ -59,6 +60,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
                     *[t.buffer_address() for t in inputs],
                     *[x | (y << 8) for x, y in members],
                     *[t.buffer_address() for t in low],
+                    *(t.buffer_address() for t in metrics),
                 ],
             )
         )
@@ -74,7 +76,14 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
                 a,
                 flags,
             ),
-            kernel("../wide/writer.cpp", cores, [states[0], out], ttnn.WriterConfigDescriptor(), b, flags),
+            kernel(
+                "../wide/writer.cpp",
+                cores,
+                [states[0], out, *metrics],
+                ttnn.WriterConfigDescriptor(),
+                b,
+                flags + ([("INK_STRIPE_COUNTERS", "1")] if metrics else []),
+            ),
             kernel("../wide/compute.cpp", cores, [], compute, cargs, flags),
         ],
         cbs=[
@@ -82,11 +91,12 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
             *([buffer(cores, 18, ttnn.float32, 2)] if split else []),
             buffer(cores, 1, ttnn.bfloat16, 216),
             *strips,
+            *([buffer(cores, 39, ttnn.uint32, 1)] if metrics else []),
             *([buffer(cores, 19, ttnn.bfloat16, 2)] if pipe else []),
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 17, ttnn.float32, 3),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(8)],
     )
-    ttnn.generic_op([qkv, ctrl, *inputs, *low], desc)
+    ttnn.generic_op([qkv, ctrl, *inputs, *low, *metrics], desc)
     return out

@@ -34,6 +34,11 @@ VARIANTS = (
     "INKLING_PIPELINED_QK",
     "INKLING_DUAL_KV",
     "INK_MOE_DUAL",
+    "INK_MOE_SITU",
+    "INK_MOE_SINGLE",
+    "INK_MOE_PUSH",
+    "INK_MOE_SIX",
+    "INK_MOE_SPLIT",
     "INK_MOE_EARLY",
     "INK_MOE_TRIM",
     "INK_STRIPE_VECTOR",
@@ -56,7 +61,9 @@ def schedule(variant, rows):
     """Row-dependent transfers and reductions leave the arithmetic unchanged."""
     skip = set()
     if rows != 1:
-        skip.update(("INK_PULL_STRIPES", "INK_FAST_RELEASE"))
+        skip.update(
+            ("INK_PULL_STRIPES", "INK_FAST_RELEASE", "INK_MOE_SINGLE", "INK_MOE_PUSH", "INK_MOE_SIX", "INK_MOE_SPLIT")
+        )
     if rows < 4:
         skip.update(("INK_STRIPE_REUSE", "INK_SHARED_COEFF", "INK_KEEP_STRIPES"))
         if "INK_CORRECT_CTRL" not in variant:

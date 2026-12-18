@@ -30,6 +30,7 @@ void kernel_main() {
     const control::Group group{17};
     DataflowBuffer raw(0), result(7), out(17);
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
+        stripe::stamp(14);
         if (!p.mlp) {
             raw.reserve_back(wide::inputs);
         }
@@ -38,6 +39,7 @@ void kernel_main() {
             wide::barrier(group, p.local);
             stripe::writer<true>(p.local, p.blocks, p.controlled, p.branch(task), group, wide::Rows{row}, params, 16);
             result.wait_front(3);
+            stripe::stamp(12);
 #ifdef INK_WIDE_PIPE
             DataflowBuffer done(19);
             done.reserve_back(1);
@@ -81,6 +83,7 @@ void kernel_main() {
             }
             noc_async_write_barrier();
             result.pop_front(3);
+            stripe::stamp(13);
         }
         if (p.mlp) {
             continue;
@@ -97,4 +100,17 @@ void kernel_main() {
             out.pop_front(1);
         }
     }
+#ifdef INK_STRIPE_COUNTERS
+    // Keep the final second half and the boundaries of its enclosing task.
+    stripe::stamp(15);
+    constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+#ifdef INK_MOE_LOW_X
+    const unsigned arg = p.mlp ? 42 : 41;
+#else
+    constexpr unsigned arg = 41;
+#endif
+    const auto counters = TensorAccessor(c, get_arg_val<uint32_t>(arg));
+    noc_async_write(DataflowBuffer(39).get_write_ptr(), counters.get_noc_addr(24 * p.first + p.local), 64);
+    noc_async_write_barrier();
+#endif
 }
