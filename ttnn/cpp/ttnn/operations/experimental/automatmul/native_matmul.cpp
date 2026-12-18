@@ -65,6 +65,9 @@ struct Entry {
     bool l1s = false;
     cost::CallPlan call;
     cost::L1sChoice l1s_choice;
+    // NAT13 (DESIGN.md "Row-major output: two routes priced"): a row-major call whose cheaper priced route is the tiled
+    // plan (call) plus ttnn's to_layout after it (cost::conversion_us of the output's bytes): the caller converts
+    bool rm_tiled = false;
 };
 // (M, th, tile width, in L1, out L1, in sharded, out sharded, activation, output dtype, plan, the preallocated output's
 // shape / dtype / tile ("" when allocated by the call): FIX-5; input dtype (NAT); a fused bias and its dtype (NAT);
@@ -367,6 +370,42 @@ Entry plan_entry(
     return e;
 }
 
+// NAT13 (DESIGN.md "Row-major output: two routes priced"; coordinator 2026-12-18: nothing may get slower than the head):
+// a row-major output (epi.rm) has two routes, both priced: the native one (1D / 2D: compute's untilize pass, row-page
+// writers) and the head's (the best tiled plan of any family, then ttnn's to_layout of the output: one conversion op,
+// cost::conversion_us of the bytes it reads and writes). The cheaper runs; a tie keeps the native one (no op after).
+Entry plan_rm_entry(
+    const Tensor& a, const prim::WeightLayout& w, const cost::CostEpi& epi, uint32_t M, uint32_t th, bool in_l1,
+    bool out_l1, bool in_sh, bool out_sh, bool out_given, const std::optional<std::string>& force,
+    const tt::tt_metal::MemoryConfig& omc) {
+    std::optional<Entry> native;
+    try {
+        native = plan_entry(a, w, epi, M, th, in_l1, out_l1, in_sh, out_sh, out_given, force, omc);
+    } catch (const std::invalid_argument&) {  // (a forced family without a row-major writer: the tiled route only)
+    }
+    cost::CostEpi et = epi;
+    et.rm = false;
+    std::optional<Entry> tiled;
+    try {
+        tiled = plan_entry(a, w, et, M, th, in_l1, out_l1, in_sh, out_sh, false, force, omc);
+    } catch (const std::invalid_argument&) {
+        if (!native) {
+            throw;
+        }
+    }
+    if (!tiled) {
+        return *native;
+    }
+    const double ob = double(prim::hw::dt_tile_bytes(epi.odt, 32)) / 1024.0;  // bytes per datum (bf16 2, fp32 4)
+    const uint32_t out_N = prim::hw::is_pair(epi.act) ? w.N / 2 : w.N;
+    const double conv = cost::conversion_us(2.0 * double(M) * double(out_N) * ob, 0.0);
+    if (native && !native->l1s && !tiled->l1s && native->call.plan.t_us <= tiled->call.plan.t_us + conv) {
+        return *native;
+    }
+    tiled->rm_tiled = true;
+    return *tiled;
+}
+
 std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
     std::vector<prim::Automatmul2DChunk> chunks;
     for (const auto& ch : p.chunks) {
@@ -590,7 +629,8 @@ Tensor matmul(
     bool tra,
     std::optional<uint32_t> in0_column_offset,
     OutChunks* out_chunks,
-    bool rm) {
+    bool rm,
+    bool* rm_native_out) {
     const auto& shape = a.logical_shape();
     auto refuse = [](const std::string& m) { throw std::invalid_argument("automatmul: " + m); };
     // CAL (DESIGN §2.57): every price of this call under the weight's device's clock model (its contour and pin only)
@@ -746,8 +786,10 @@ Tensor matmul(
                   pin ? pin->f : 0.0, pin ? pin->all : true, prim::clk::model().cid, (uint64_t(koff) << 32) | ktf | (uint64_t(rm) << 63)};
     auto plan_timed = [&]() {
         const auto t0 = std::chrono::steady_clock::now();
-        auto en = std::make_shared<const Entry>(
-            plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh, output.has_value(), force_c, omc));
+        auto en = std::make_shared<const Entry>(rm ? plan_rm_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh,
+                                                                   output.has_value(), force_c, omc)
+                                                   : plan_entry(a, *layout, epi, Mp, th, in_l1, out_l1, in_sh, out_sh,
+                                                                output.has_value(), force_c, omc));
         const uint64_t ns = uint64_t(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         std::lock_guard<std::mutex> g(g_mu);
@@ -823,8 +865,12 @@ Tensor matmul(
             }
             return y;
         }
-        Tensor y = launch(en, a, w, layout, activation, odt, omc, output, kernel_dir, arg_tables, th, force, bias, tra,
-                          koff, ktf, rm);
+        const bool rm_native = rm && !en.rm_tiled;  // NAT13: else the tiled route (the caller converts)
+        if (rm_native_out) {
+            *rm_native_out = rm_native;
+        }
+        Tensor y = launch(en, a, w, layout, activation, odt, omc, rm && !rm_native ? std::nullopt : output, kernel_dir,
+                          arg_tables, th, force, bias, tra, koff, ktf, rm_native);
         // (NAT6: the L1S conversion route's interleaved call recorded its own fusion as the last call: kept)
         const bool l1s_route = en.l1s && !en.l1s_choice.gather && !en.l1s_choice.native2d;
         if (bias.has_value() && !l1s_route) {
@@ -1183,6 +1229,7 @@ nlohmann::json entry_to_json(uint64_t fp, const Key& key, const Entry& e) {
                           {"key", k},
                           {"cb_room", e.cb_room ? nlohmann::json(*e.cb_room) : nlohmann::json(nullptr)},
                           {"l1s", e.l1s},
+                          {"rm_tiled", e.rm_tiled},
                           {"call", cost::plan_json::encode(e.call)},
                           {"l1s_choice", cost::plan_json::encode(e.l1s_choice)}};
 }
@@ -1289,6 +1336,7 @@ size_t import_plans(tt::tt_metal::distributed::MeshDevice* device, const std::st
             refuse("a plan without l1s / call / l1s_choice");
         }
         e.l1s = p["l1s"].get<bool>();
+        e.rm_tiled = p.contains("rm_tiled") && p["rm_tiled"].is_boolean() && p["rm_tiled"].get<bool>();
         e.call = cost::plan_json::decode_call(p["call"]);
         e.l1s_choice = cost::plan_json::decode_l1s(p["l1s_choice"]);
         const uint64_t fp = std::stoull(p["layout"].get<std::string>(), nullptr, 16);

@@ -74,7 +74,9 @@ Tensor matmul(
     bool transpose_a = false,  // NAT-4: a is [..., K, M], read transposed by the 1D / 2D programs
     std::optional<uint32_t> in0_column_offset = std::nullopt,  // NAT5: a's K columns from this one (read in place)
     OutChunks* out_chunks = nullptr,  // GCL4 (C8)
-    bool rm = false);  // NAT12b: a row-major output (1D / 2D; the untilize pass in compute, row-page writers)
+    bool rm = false,  // NAT12b: a row-major output (1D / 2D; the untilize pass in compute, row-page writers)
+    bool* rm_native_out = nullptr);  // NAT13: set: whether the programs wrote it row-major (else the tiled route ran:
+                                     // the caller converts; plan_rm_entry prices both)
 // NAT: whether the weight's last matmul() fused its bias (BANDS / GATHER: added in the kernels before the activation).
 // false: the call ran without the bias and without the activation; the caller adds both after (matmul_io).
 bool last_bias_fused(const ttnn::experimental::prim::automatmul::WeightLayout& w);

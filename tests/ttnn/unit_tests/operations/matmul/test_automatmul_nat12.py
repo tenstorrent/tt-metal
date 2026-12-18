@@ -427,7 +427,11 @@ def test_rm_untilize_out(device, case, odt, out):
     y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K), dtype=DT[odt], memory_config=mc, plan=plan)
     assert y.layout == ttnn.ROW_MAJOR_LAYOUT
     info = amm.last_info(w) or {}
-    assert not any("to_layout" in s for s in (info.get("io") or [])), info.get("io")  # written row-major
+    io = info.get("io") or []
+    if plan is not None:  # (a forced 1D / 2D plan: written row-major by the program)
+        assert not any("to_layout" in s for s in io), io
+    else:  # NAT13: the cheaper priced route, recorded (the tiled plan + to_layout when that prices lower)
+        assert all("to_layout" not in s or "priced cheaper" in s for s in io), io
     ref = a_t.float() @ ttnn.to_torch(w if raw else ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b,
                                                                      layout=ttnn.TILE_LAYOUT)).float()
     p = pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref)
@@ -446,9 +450,13 @@ def test_rm_output_tensor(device, case):
     b = ttnn.from_torch(b_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     w = amm.prepare_weight(device, w_t, dtype=ttnn.bfloat16, math_fidelity="HiFi4")
     out = ttnn.from_torch(torch.zeros(1, 1, M, N), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-    y = amm.linear(a, w, bias=b, activation="exp", optional_output_tensor=out, plan=plan)
+    amm.linear(a, w, bias=b, activation="exp", optional_output_tensor=out, plan=plan)
     info = amm.last_info(w) or {}
-    assert not any("copy" in s or "to_layout" in s for s in (info.get("io") or [])), info.get("io")
+    io = info.get("io") or []
+    if plan is not None:
+        assert not any("copy" in s or "to_layout" in s for s in io), io
+    else:  # NAT13: the cheaper priced route, recorded
+        assert not any("to_layout" in s for s in io) or any("priced cheaper" in s for s in io), io
     p = pcc(ttnn.to_torch(out).float(), torch.exp(a_t.float() @ w_t.float() + b_t.float()))
     assert p >= 0.999, (case, p)
 
@@ -582,3 +590,23 @@ def test_sin_vs_ttnn_sin(device, rng, odt):
         ttnn.deallocate(z)
     ulp = 2.0 ** -8 if odt == "bf16" else 2.0 ** -20
     assert e["ours"] <= 1.01 * e["tt32"] + ulp, (rng, odt, e)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_rm_routes_priced(device, raw):
+    """NAT13: a row-major output prices both routes (native 1D / 2D row-major; the best tiled plan + ttnn.to_layout) and
+    runs the cheaper: a decode shape whose tiled pick is BANDS (il_head-like, wide N) and a prefill shape (2D), both
+    correct, the route recorded in last_info io"""
+    for M, K, N in ((32, 4096, 16384), (1024, 2048, 2048)):
+        torch.manual_seed(8)
+        w_t = torch.randn(K, N) / math.sqrt(K)
+        a_t = torch.randn(1, 1, M, K) * 0.5
+        a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        w = (ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device) if raw else
+             amm.prepare_weight(device, w_t, dtype=ttnn.bfloat8_b, math_fidelity="HiFi2"))
+        y = amm.matmul(a, w, program_config=_pc1d_untilize(device, M, N, K))
+        assert y.layout == ttnn.ROW_MAJOR_LAYOUT
+        info = amm.last_info(w) or {}
+        print(f"RM_ROUTE M {M} K {K} N {N} raw {raw} mode {info.get('mode')} io {info.get('io')}")
+        ref = a_t.float() @ ttnn.to_torch(ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).float()
+        assert pcc(ttnn.to_torch(y).float().reshape(ref.shape), ref) >= 0.999

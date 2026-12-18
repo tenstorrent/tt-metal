@@ -560,7 +560,7 @@ Tensor io_impl(
     if (rm && output.has_value()) {
         out_inplace = true;
     }
-    const bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace) || (want_rm && !rm);
+    bool post0 = !dt_native || !mc_native || (output.has_value() && !out_inplace) || (want_rm && !rm);
     // matmul()'s own output: the requested placement where it writes that natively, else interleaved in the requested
     // buffer type (DRAM for a DRAM-sharded request)
     const MemoryConfig core_mc = mc_native ? want_mc : interleaved(want_mc.buffer_type());
@@ -583,10 +583,11 @@ Tensor io_impl(
     // act(x W + b): the activation after the bias (a bias matmul() may fuse goes with it; it drops both if it cannot)
     const auto core_act = (bias.has_value() && !bias_try) ? std::nullopt : activation;
     std::optional<Tensor> yc;
+    bool rm_native = rm;  // NAT13: matmul() reports whether its priced route wrote the row-major output
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
         yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
-                    bias_try ? bias : std::nullopt, tra_native, coff, nullptr, rm);
+                    bias_try ? bias : std::nullopt, tra_native, coff, nullptr, rm, &rm_native);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
             throw;
@@ -604,7 +605,15 @@ Tensor io_impl(
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
-    TT_FATAL(!rm || !bias_after, "automatmul: a row-major output's plan did not fuse its bias");
+    TT_FATAL(!rm_native || !bias_after, "automatmul: a row-major output's plan did not fuse its bias");
+    if (rm && !rm_native) {  // NAT13: the tiled route was priced cheaper (plan + to_layout): converted below, recorded
+        io.push_back("out: row-major by the tiled plan + to_layout (priced cheaper than the native 1D / 2D row-major "
+                     "plan)");
+        if (output.has_value()) {
+            out_inplace = false;  // (matmul() wrote its own tiled tensor: copied into output_tensor below)
+        }
+        post0 = true;
+    }
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {
@@ -677,12 +686,14 @@ Tensor io_impl(
         y.deallocate(true);
         io.push_back(std::string("out: ") + dt_name(core_dt) + " -> " + dt_name(out_dt) + " (typecast)");
     }
-    if (want_rm && !rm && !output.has_value()) {  // NAT12b: a row-major result the programs do not write (above)
+    if (want_rm && !rm_native && !output.has_value()) {  // NAT12b: a row-major result the programs do not write
         Tensor r = ttnn::to_layout(out, Layout::ROW_MAJOR);
         out.deallocate(true);
         out = r;
-        io.push_back("out: untilize_out -> row-major (to_layout; native only for interleaved 32x32-tile I/O, one "
-                     "weight matrix, bf16 / fp32 out)");
+        if (!rm) {
+            io.push_back("out: untilize_out -> row-major (to_layout; native only for interleaved 32x32-tile I/O, one "
+                         "weight matrix, bf16 / fp32 out)");
+        }
     }
     set_last_io(*layout, io);
     return out;
