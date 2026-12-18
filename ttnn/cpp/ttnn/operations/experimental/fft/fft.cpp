@@ -447,7 +447,7 @@ bool three_pass_eligible(const ttnn::Tensor& t) {
 // That allows N up to ~128 K (fp32) or ~256 K (bf16) when N is not a
 // multiple of 1024; larger aligned N keeps working unchanged.
 constexpr uint64_t kBluesteinNonAlignedRowCapBytes = 512ull * 1024ull;
-static void ensure_bluestein_row_fits(const ttnn::Tensor& real, const char* op_name) {
+void ensure_bluestein_row_fits(const ttnn::Tensor& real, const char* op_name) {
     const uint32_t N = static_cast<uint32_t>(real.padded_shape()[-1]);
     if ((N % 1024u) == 0u) {
         return;
@@ -1210,7 +1210,7 @@ static void preflight_fft_input(
 // later phase.
 static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_single_pass_large(
     const ttnn::Tensor& input_real,
-    std::optional<ttnn::Tensor> input_imag,
+    const std::optional<ttnn::Tensor>& input_imag,
     FFTPrecision precision,
     bool inverse) {
     TT_FATAL(
