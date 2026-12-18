@@ -85,7 +85,8 @@ OFF_KVP = OFF_QROWS + 32768  # K (16 bfp8 tiles) then V (16)
 OFF_OSTK = OFF_KVP + 36864  # reducer stack: PMAX rows x (hd + 64) bf16
 RB_MAX = 640  # reducer stack row bytes ((HD / RPH + 64) * 2): RPH >= 2 on full layers
 OFF_DBG = OFF_OSTK + PMAX * RB_MAX  # DBG_WORDS uint32
-OFF_QALL = OFF_DBG + 1024  # q rows [B][16][hd] bf16 for B <= QALL_B (hub gather + multicast)
+DBG_SLOTS = 48  # stamps per layer in the chain (ATTN_CHAIN_DBG=1): slot = layer, DBG_WORDS words each
+OFF_QALL = OFF_DBG + DBG_SLOTS * 128  # q rows [B][16][hd] bf16 for B <= QALL_B (hub gather + multicast)
 QALL_B = 2
 OFF_KV = OFF_QALL + QALL_B * 16 * 512 * 2  # K then V chunk buffers (KVD chunks of 32 bfp8 tiles each)
 KV_CHUNK = 32 * 1088
@@ -194,6 +195,7 @@ class AttnStage:
             self.out_cores += f[: self.out_per_col]
         assert len(self.out_cores) <= 8
         self.out_crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.out_cores])
+        AttnStage.last = self  # profiling hook (tests/attn_chain_probe.py)
         self.out_dbg = None  # test-only stamps on the output cores (allocated by build_stage(dbg=True))
         self.xy = [_xy(dev, c) for c in self.cores]
         # persistent L1 arena (same address on every chunk core): bufs.big (sharded over all cores; its range on the
@@ -320,7 +322,9 @@ class AttnStage:
             self._nw[layer],
             self.bufs.big.buffer_address(),
             th=th,
-            dbg=dbg,
+            dbg=dbg or os.environ.get("ATTN_CHAIN_DBG") == "1",
+            dbg_slot=layer,
+            out_dbg=dbg,
         )
         return kernels, cbs, sems, self.qkv_table(full), units
 
@@ -349,7 +353,20 @@ class AttnStage:
         return cw
 
     def build_stage(
-        self, full, B, k_cache, v_cache, positions, page_table, nw, attn_addr, th=16, dbg=True, fidelity=None
+        self,
+        full,
+        B,
+        k_cache,
+        v_cache,
+        positions,
+        page_table,
+        nw,
+        attn_addr,
+        th=16,
+        dbg=True,
+        fidelity=None,
+        dbg_slot=0,
+        out_dbg=None,
     ):
         """Kernels, CBs and semaphores of the attention stage for one layer, plus the SEM_ATTN count per M core.
 
@@ -427,7 +444,7 @@ class AttnStage:
                 rope_page,
                 nwt,
                 self.xy[i],
-                self.dbg if dbg else 0,
+                self.dbg + dbg_slot * 128 if dbg else 0,
                 len(self.rects),
             ]
             a += rect_words
@@ -496,7 +513,8 @@ class AttnStage:
                 ),
             ]
         gy = self.dev.compute_with_storage_grid_size().y
-        if dbg and self.out_dbg is None:
+        out_dbg = dbg if out_dbg is None else out_dbg
+        if out_dbg and self.out_dbg is None:
             self.out_dbg = _l1_rm(self.dev, self.out_cores, (1, DBG_WORDS), dtype=ttnn.uint32)
         # output cores: the first of each column multicasts on NOC0, the second on NOC1 (both use the column links)
         heads_per_out = N_QH // self.out_per_col
@@ -521,7 +539,7 @@ class AttnStage:
                     v1.y,
                     v.y,
                     heads_per_out,
-                    self.out_dbg.buffer_address() if dbg else 0,
+                    self.out_dbg.buffer_address() if out_dbg else 0,
                     heads_per_out * RPH,
                 ]
             kernels.append(
@@ -617,9 +635,9 @@ class AttnStage:
     def _arena_shards(self):
         """{chunk core index: raw bytes (uint8) of its arena shard}, matched by the xy stamp in dbg word 15."""
         t = ttnn.to_torch(self.arena).contiguous()
-        rows = ARENA_SHAPE[0]
-        n = t.shape[0] // rows
-        u8 = t.view(torch.uint8).reshape(n, -1)
+        u8 = t.view(torch.uint8).reshape(-1)
+        n = u8.numel() // (ARENA_SHAPE[0] * ARENA_SHAPE[1] * 2)
+        u8 = u8.reshape(n, -1)
         pos = {xy: i for i, xy in enumerate(self.xy)}
         out = {}
         for k in range(n):
@@ -651,9 +669,10 @@ class AttnStage:
         """Raw bytes (uint8) [off, off + nbytes) of chunk core i's arena."""
         return self._arena_shards()[i][off : off + nbytes]
 
-    def read_dbg(self):
-        sh = self._arena_shards()
+    def read_dbg(self, slot=0, sh=None):
+        sh = sh if sh is not None else self._arena_shards()
         out = torch.zeros(self.N, DBG_WORDS, dtype=torch.int64)
+        o = OFF_DBG + slot * 128
         for i, u in sh.items():
-            out[i] = u[OFF_DBG : OFF_DBG + 4 * DBG_WORDS].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+            out[i] = u[o : o + 4 * DBG_WORDS].view(torch.int32).to(torch.int64) & 0xFFFFFFFF
         return out
