@@ -43,3 +43,6 @@ prefill static CBs stay below. Program landings are program CBs; one-core landin
   speed and accuracy.
 - Hours in your stage's HOURS.md: estimated and actual agent-hours per attempt.
 - Measured facts and results in your stage README. Report to the lead with SendMessage (short, numbers first).
+- Before committing any kernel change: `python3 tools/check_kernels.py tt/<dir>` (host-only; headers for
+  DeviceZone*/DPRINT, balanced brackets, kernels named by the host exist). A sampler build break (e8ee3307138)
+  reached every served commit for an hour.
