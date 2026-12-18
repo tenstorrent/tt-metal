@@ -226,7 +226,9 @@ def main():
         ttnn.close_mesh_device(mesh)
 
 
-if __name__ == "__main__" and (len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4", "split")):
+if __name__ == "__main__" and (
+    len(sys.argv) < 2 or sys.argv[1] not in ("window", "sdpa2", "sdpa3", "sdpa4", "split", "mmsweep")
+):
     main()
 
 
@@ -419,5 +421,57 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "split":
                 f"GATHER runs={len(runs)} blocks={sum(n for _, n in runs)}: {tm(lambda: gather(runs), mesh, 3)*1e3:.2f} ms",
                 flush=True,
             )
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+def probe_mm_sweep(mesh):
+    grid = mesh.compute_with_storage_grid_size()
+    for M, K, N in [(4096, 3840, 7680), (4096, 7680, 3840), (4096, 3840, 4096), (4096, 2048, 3840)]:
+        x = rep(mesh, torch.randn(1, 1, M, K))
+        w = rep(mesh, torch.randn(1, 1, K, N) * 0.02, ttnn.bfloat8_b)
+        tiles = (M // 32) * (K // 32) * (N // 32)
+        floor = tiles * 32 / (110 * 1.35e9)
+        for acc in (True, False):
+            cfgs = [
+                None,
+                (8, 8, 8, 2, 2),
+                (16, 8, 8, 2, 2),
+                (8, 8, 16, 2, 2),
+                (16, 4, 16, 2, 2),
+                (8, 16, 8, 2, 2),
+                (12, 8, 12, 2, 2),
+                (16, 8, 16, 2, 2),
+            ]
+            if not acc:
+                cfgs += [(8, 8, 8, 2, 4), (16, 8, 16, 4, 2), (16, 8, 8, 4, 2), (8, 8, 16, 2, 4)]
+            for c in cfgs:
+                cfg = (
+                    None
+                    if c is None
+                    else ttnn.MinimalMatmulConfig(
+                        M_block_size=c[0],
+                        K_block_size=c[1],
+                        N_block_size=c[2],
+                        subblock_h=c[3],
+                        subblock_w=c[4],
+                        compute_with_storage_grid_size=grid,
+                    )
+                )
+                f = lambda: ttnn.experimental.minimal_matmul(
+                    x, w, config=cfg, compute_kernel_config=ck(ttnn.MathFidelity.HiFi2, acc, True), dtype=ttnn.bfloat16
+                )
+                try:
+                    t = tm(f, mesh, 5)
+                    print(f"MMS {M}x{K}x{N} acc={acc} cfg={c}: {t*1e3:.3f} ms util {floor/t:.2f}", flush=True)
+                except Exception as e:
+                    print(f"MMS {M}x{K}x{N} acc={acc} cfg={c}: FAIL {str(e)[:120]}", flush=True)
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "mmsweep":
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), l1_small_size=24576)
+    try:
+        probe_mm_sweep(mesh)
     finally:
         ttnn.close_mesh_device(mesh)

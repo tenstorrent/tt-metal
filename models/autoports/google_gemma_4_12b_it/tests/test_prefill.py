@@ -215,7 +215,7 @@ def run_chain(args):
 
 def pm_kwargs(args):
     kw = dict(chunk=args.chunk, mm_fidelity=FID[args.fid], weight_dtype=WDT[args.wdtype])
-    kw["residual_fp32"] = not args.res_bf16
+    kw["residual_fp32"] = args.res_fp32
     if args.sdpa_acc:
         kw["sdpa_fp32_acc"] = {k: bool(int(v)) for k, v in (x.split("=") for x in args.sdpa_acc.split(","))}
     if args.sdpa_chunks:  # sliding=256x256,global=128x128
@@ -355,7 +355,7 @@ def run_timing(args):
         from vllm_tables import VllmBlockSim
 
         L = max(lens)
-        nb = L // 256 + 5 * ((1024 + step) // 64 + 2) + 64
+        nb = (L + args.suffix) // 256 + 5 * ((1024 + step) // 64 + 2) + 64
         cache = allocate(mesh, nb)
         print(f"cache blocks {nb} = {cache.bytes_per_device()/2**30:.2f} GiB/device, scheduler step {step}", flush=True)
 
@@ -376,6 +376,18 @@ def run_timing(args):
             ttnn.synchronize_device(mesh)
             dt = time.perf_counter() - t
             th.join()
+            if args.suffix:  # a short continuation at start=L on the cached prefix (served agent turn)
+                ids2 = torch.cat([ids, torch.randint(100, 200000, (args.suffix,))])
+                for rep2 in range(2):
+                    rows = sim.step("r", L + rep2 * args.suffix, args.suffix) if rep2 == 0 else rows
+                    tabs = tables_for(rows, width=max(4096, (L + args.suffix) // 64 + 1))
+                    ttnn.synchronize_device(mesh)
+                    t2 = time.perf_counter()
+                    o = pm.prefill_forward(ids2[None], [L], [L + args.suffix], tabs, cache)
+                    ttnn.synchronize_device(mesh)
+                    d2 = time.perf_counter() - t2
+                    ttnn.deallocate(o)
+                print(f"   suffix {args.suffix} tokens at start {L}: {d2:.3f}s", flush=True)
             return dt, clk.get("c")
 
         for L in lens:
@@ -424,7 +436,7 @@ if __name__ == "__main__":
     ap.add_argument("--wdtype", default="bfp8")
     ap.add_argument("--kvdtypes", default="bfp8")
     ap.add_argument("--sdpa-acc", default="")
-    ap.add_argument("--res-bf16", action="store_true")
+    ap.add_argument("--res-fp32", action="store_true")
     ap.add_argument("--sdpa-chunks", default="")
     ap.add_argument("--len", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")
@@ -432,6 +444,7 @@ if __name__ == "__main__":
     ap.add_argument("--rows", action="store_true")
     ap.add_argument("--parts-max", type=int, default=32768)
     ap.add_argument("--step", type=int, default=8192)
+    ap.add_argument("--suffix", type=int, default=0)
     ap.add_argument("--embed", action="store_true")
     a = ap.parse_args()
     {

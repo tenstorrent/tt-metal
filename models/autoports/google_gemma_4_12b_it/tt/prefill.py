@@ -81,7 +81,7 @@ class PrefillModel:
         sdpa_chunks=None,
         weight_dtype=ttnn.bfloat8_b,
         sdpa_fp32_acc=None,
-        residual_fp32=True,
+        residual_fp32=False,
     ):
         self.mesh = mesh
         self.cfg = cfg = cfg or Gemma4Config()
