@@ -86,3 +86,19 @@ def test_return_shape_and_type(name, comp_pcc):
     assert isinstance(passing, (bool, np.bool_)), f"[{name}] Expected bool for passed, got {type(passing)}"
     assert isinstance(pcc, (float, np.floating)), f"[{name}] Expected float for pcc, got {type(pcc)}"
     assert not isinstance(pcc, np.ma.core.MaskedConstant), f"[{name}] pcc must not be MaskedConstant"
+
+
+@pytest.mark.parametrize("name, comp_pcc", ALL_COMP_PCC)
+def test_zero_vs_constant(name, comp_pcc):
+    """PCC is undefined against an all-zero tensor, so the caller's tolerances decide."""
+    zeros = torch.zeros(16, 16)
+    for value, expected in ((1e-5, (True, 1.0)), (1.0, (False, 0.0))):
+        constant = torch.full((16, 16), value)
+        assert comp_pcc(zeros, constant) == expected, f"[{name}] zeros vs {value}"
+        assert comp_pcc(constant, zeros) == expected, f"[{name}] {value} vs zeros"
+
+
+@pytest.mark.parametrize("name, comp_pcc", ALL_COMP_PCC)
+def test_single_element(name, comp_pcc):
+    assert comp_pcc(torch.tensor([2.0]), torch.tensor([3.0])) == (False, 0.0), name
+    assert comp_pcc(torch.tensor([2.0]), torch.tensor([2.0 + 1e-6])) == (True, 1.0), name
