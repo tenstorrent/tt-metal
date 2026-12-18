@@ -1,6 +1,6 @@
 #!/bin/bash
 # One device job for evals: start the real server, put the reply-log proxy (evals/logproxy.py) in front of it, run the
-# named evals one after another through evals/run_evals.sh (card setup), and record per eval: the server's
+# named evals (or 'api': the 22 API tests, 'bench': served speed points) one after another through evals/run_evals.sh (card setup), and record per eval: the server's
 # sampling/trace stats before and after (host share of decode steps), vLLM /metrics before and after, wall time.
 #   LANE=all MAX_NUM_SEQS=16 bash tools/snapjob.sh evals 36000 3600 -- bash serving/eval_job.sh gpqa10 swe-short
 set -u
@@ -32,7 +32,16 @@ for ev in "$@"; do
   t0=$(date +%s)
   cp $NEMOCHONK_STATS_PATH $TAGDIR/stats_before_$ev.json 2>/dev/null
   curl -s http://127.0.0.1:$PORT/metrics > $TAGDIR/metrics_before_$ev.txt
-  BASE_URL=http://127.0.0.1:$PPORT/v1 MODEL=$MODEL TAG=served bash $M/evals/run_evals.sh $ev 2>&1 | tail -25
+  case $ev in
+    # API parameter tests (tt-inference-server's 22) straight at the server
+    api) bash $M/tools/api_tests.sh $PORT $MODEL $TAGDIR/api 2>&1 | tail -30 ;;
+    # served speed: 128/128 at 1 user, then batch 1 and 16 x prompts 128 and 4096 (the run_spec points)
+    bench) python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model $MODEL --json-out $TAGDIR/point128.json \
+             point128 2>&1 | tail -15
+           python $M/tools/served_bench.py --url http://127.0.0.1:$PORT --model $MODEL --json-out $TAGDIR/sweep.json \
+             sweep --batch 1,16 --prompt 128,4096,32768 --out 128 --repeats 1 2>&1 | tail -15 ;;
+    *) BASE_URL=http://127.0.0.1:$PPORT/v1 MODEL=$MODEL TAG=served bash $M/evals/run_evals.sh $ev 2>&1 | tail -25 ;;
+  esac
   curl -s http://127.0.0.1:$PORT/metrics > $TAGDIR/metrics_after_$ev.txt
   cp $NEMOCHONK_STATS_PATH $TAGDIR/stats_after_$ev.json 2>/dev/null
   echo "[evals] $ev wall $(( $(date +%s) - t0 )) s"
