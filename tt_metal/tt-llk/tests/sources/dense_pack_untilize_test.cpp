@@ -29,7 +29,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -82,6 +81,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         llk_barrier::rendezvous(false /* is_action_thread */);
     }
+    {
+        // L1_TO_L1 times each zone from unpack start to pack end, so every thread opens UNINIT.
+        ZONE_SCOPED("UNINIT")
+        _llk_unpack_A_uninit_<BroadcastType::NONE>();
+    }
 }
 #endif
 
@@ -100,7 +104,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -184,7 +187,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // pack action has explicitly drained before restoring shared remap state.
         llk_barrier::rendezvous(false /* is_action_thread */);
     }
-    _llk_math_reconfig_remap_(false);
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_math_reconfig_remap_(false);
+    }
 }
 
 #endif
@@ -202,7 +208,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -250,7 +255,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // packer. Drain as the barrier action before releasing math's remap restore.
         llk_barrier::rendezvous(true /* is_action_thread */, [] { ckernel::tensix_sync(); });
     }
-    _llk_pack_untilize_uninit_(formats.pack_src);
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_pack_untilize_uninit_(formats.pack_src);
+    }
 }
 
 #endif

@@ -85,8 +85,9 @@ void kernel_main() {
     const auto query_addr_generator = TensorAccessor(query_args, query_addr, tile_bytes);
     const auto key_addr_generator = TensorAccessor(key_args, key_addr, tile_bytes);
     const auto value_addr_generator = TensorAccessor(value_args, value_addr, tile_bytes);
+#ifdef USE_ATTN_MASK
     const auto mask_addr_generator = TensorAccessor(mask_args, mask_addr, tile_bytes);
-
+#endif
 #ifdef COMPUTE_GRAD_QUERY
     const uint32_t interm_tile_bytes = get_tile_size(cb_intermediates);
     const auto intermediates_addr_generator = TensorAccessor(intermediates_args, intermediates_addr, interm_tile_bytes);

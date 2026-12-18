@@ -25,8 +25,8 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import (
     MESH_4X4,
     NUM_STAGES,
     NUM_STAGES_4X4,
-    PP4_MAX_USERS,
-    STAGE0_4X4_MAX_USERS,
+    PP4_USERS,
+    STAGE0_4X4_ESTIMATED_USERS,
 )
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
@@ -134,6 +134,6 @@ def test_kimi_k3_1_manifest_deploys_k31_as_k3_is_deployed(monkeypatch):
 
     # The context must be whole 2560-token chunks.
     assert int(k31["PREFILL_MAX_SEQ_LEN"]) == MAX_SEQ_LEN and MAX_SEQ_LEN % CHUNK_4X4 == 0
-    # The 4x4 slots sit below stage 0's measured maximum, which stages 4-6 of SC4 do not reach (MANIFEST_4X4_USERS).
-    assert int(k31["PREFILL_NUM_USERS"]) == MANIFEST_4X4_USERS < STAGE0_4X4_MAX_USERS
-    assert MANIFEST_4X4_USERS > PP4_MAX_USERS
+    # The 4x4 slots sit below stage 0's estimated capacity, which stages 4-6 of SC4 do not reach (MANIFEST_4X4_USERS).
+    assert int(k31["PREFILL_NUM_USERS"]) == MANIFEST_4X4_USERS < STAGE0_4X4_ESTIMATED_USERS
+    assert MANIFEST_4X4_USERS > PP4_USERS

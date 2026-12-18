@@ -6,6 +6,7 @@
 
 #include <internal/fabric/inter_domain.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
@@ -105,6 +106,10 @@ struct IntermeshVCConfig {
     // interface array (their own VC1 steps are compiled out — see vc1_serviced_for).
     bool vc0_crossover_to_vc1_for(bool is_inter_mesh) const { return is_inter_mesh && requires_vc1_full_mesh; }
 };
+
+// True when some pair of meshes is more than one inter-mesh hop apart. A direct neighbor is one hop, so
+// traffic between those two meshes does not cross a third. Edges are treated as undirected.
+bool intermesh_graph_exceeds_one_hop(const InterMeshConnectivity& connectivity);
 
 /**
  * FabricBuilderContext

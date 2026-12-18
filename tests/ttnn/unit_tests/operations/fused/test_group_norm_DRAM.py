@@ -18,7 +18,7 @@ from loguru import logger
 import ttnn
 import math
 
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.utils_for_testing import assert_numeric_metrics, assert_with_pcc
 from tests.ttnn.unit_tests.base_functionality.test_bh_20_cores_sharding import skip_if_not_blackhole_20_cores
 from tt_py_test_utils_common.utility_functions import (
     is_blackhole,
@@ -240,6 +240,155 @@ def test_group_norm_DRAM_batch_ends_mid_column(device, statistics_mode):
 )
 def test_group_norm_DRAM_sender_only_rectangle(device, statistics_mode, n, c, h, w, groups, grid_y, grid_x):
     run_group_norm_DRAM(device, n, c, h, w, groups, 1, grid_y, grid_x, statistics_mode, use_input_mask=True)
+
+
+# The heuristic num_out_blocks leaves no L1 for a core's whole input here; the auto count is raised until it fits.
+@pytest.mark.requires_grid_size((2, 2))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "n,c,h,w",
+    [
+        pytest.param(1, 128, 128, 128, id="mcast"),
+        pytest.param(2, 64, 128, 128, id="no_mcast"),
+        pytest.param(3, 64, 128, 128, id="no_mcast_uneven_batches"),
+    ],
+)
+def test_group_norm_DRAM_auto_num_out_blocks_fits_l1(device, n, c, h, w):
+    run_group_norm_DRAM(device, n, c, h, w, 32, -1, 2, 2, "two_pass", use_input_mask=True)
+
+
+# Tiles holding several groups fold gamma and beta into one pack per tile when a core has two or more tile
+# columns: every affine combination, plus a one-column core that keeps the separate affine stages.
+@pytest.mark.requires_grid_size((8, 8))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "has_weight, has_bias",
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["weight_and_bias", "weight_only", "bias_only", "no_affine"],
+)
+@pytest.mark.parametrize(
+    "n, c, h, w, num_out_blocks, cores_y, cores_x, use_input_mask",
+    [
+        pytest.param(1, 512, 64, 64, -1, 8, 8, True, id="16_ch_per_group_2_columns_mcast_replay"),
+        pytest.param(2, 256, 64, 64, 2, 1, 4, False, id="8_ch_per_group_2_columns_two_batches_synthesized_mask"),
+        pytest.param(1, 128, 256, 256, 16, 2, 2, True, id="4_ch_per_group_2_columns_streaming"),
+        pytest.param(1, 768, 32, 32, -1, 8, 8, True, id="24_ch_per_group_3_columns_groups_straddle_tiles"),
+        pytest.param(1, 256, 64, 64, -1, 8, 8, True, id="8_ch_per_group_1_column"),
+    ],
+)
+def test_group_norm_DRAM_affine_combinations(
+    device, has_weight, has_bias, n, c, h, w, num_out_blocks, cores_y, cores_x, use_input_mask
+):
+    torch.manual_seed(0)
+    num_groups = 32
+    grid = ttnn.CoreGrid(y=cores_y, x=cores_x)
+    torch_input = torch.rand((n, c, h, w), dtype=torch.bfloat16)
+    torch_weight = torch.rand((c,), dtype=torch.bfloat16) if has_weight else None
+    torch_bias = torch.rand((c,), dtype=torch.bfloat16) if has_bias else None
+    torch_output = torch.nn.functional.group_norm(
+        torch_input, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
+    ).permute(0, 2, 3, 1)
+
+    gamma_t = beta_t = input_mask = None
+    if has_weight:
+        gamma_t = ttnn.dram_group_norm_params_from_torch(
+            torch_weight, c, num_groups, device, core_grid=grid, return_mask=False
+        )
+    if has_bias:
+        beta_t = ttnn.dram_group_norm_params_from_torch(
+            torch_bias, c, num_groups, device, core_grid=grid, return_mask=False
+        )
+    if use_input_mask:
+        num_virtual_cols = ttnn.operations.normalization.dram_group_norm_virtual_columns(grid, c, num_groups)
+        input_mask = ttnn.to_device(
+            ttnn.create_group_norm_input_mask(c, num_groups, num_virtual_cols, ttnn.bfloat16), device
+        )
+
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(n, 1, h * w, c),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_output = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        core_grid=grid,
+        inplace=False,
+        num_out_blocks=num_out_blocks,
+        use_welford=True,
+    )
+    assert_numeric_metrics(
+        torch_output.reshape(n, 1, h * w, c),
+        ttnn.to_torch(tt_output),
+        pcc_threshold=0.999,
+        rtol=0.060,
+        atol=0.043,
+        frobenius_threshold=0.01,
+    )
+
+
+# A streaming input where the row_affine DFB does not fit in L1, so the plan must leave it out. 960 channels in
+# 32 groups on 2 cores give 15 tile columns per core, so row_affine would add 120 KB. Blocks of 67 tile rows
+# leave ~62 KB free without it.
+@run_for_blackhole("row_affine is Blackhole-only")
+@pytest.mark.requires_grid_size((2, 1))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["row_affine_off", "row_affine_on"])
+@pytest.mark.parametrize(
+    "n, c, h, w, num_groups, num_out_blocks",
+    [
+        pytest.param(1, 960, 32, 67, 32, 1, id="one_block_of_67_rows"),
+        pytest.param(1, 960, 64, 67, 32, 2, id="two_blocks_of_67_rows"),
+    ],
+)
+def test_group_norm_DRAM_row_affine_streaming_fits_l1(device, n, c, h, w, num_groups, num_out_blocks, fp32_dest_acc_en):
+    torch.manual_seed(0)
+    grid = ttnn.CoreGrid(y=1, x=2)
+    torch_input = torch.rand((n, c, h, w), dtype=torch.bfloat16)
+    torch_weight = torch.rand((c,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((c,), dtype=torch.bfloat16)
+    torch_output = torch.nn.functional.group_norm(
+        torch_input, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
+    ).permute(0, 2, 3, 1)
+
+    [gamma_t, beta_t], input_mask = ttnn.dram_group_norm_params_from_torch(
+        [torch_weight, torch_bias], c, num_groups, device, core_grid=grid, return_mask=True
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=True,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+        packer_l1_acc=False,
+    )
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(n, 1, h * w, c),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_output = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        core_grid=grid,
+        inplace=False,
+        num_out_blocks=num_out_blocks,
+        use_welford=True,
+        compute_kernel_config=compute_kernel_config,
+    )
+    # The point is that the program allocates; the PCC check only confirms it ran.
+    assert_with_pcc(torch_output.reshape(n, 1, h * w, c), ttnn.to_torch(tt_output), pcc=0.99)
 
 
 # Post-commit smoke coverage for the ROW_MAJOR path; the full sweep over GROUP_NORM_ROW_MAJOR_SHAPES
@@ -956,3 +1105,161 @@ def test_group_norm_interleaved_all_config(
         atol=atol,
         frobenius_threshold=frobenius_threshold,
     )
+
+
+# (N, C, H, W, num_groups, outputs) and the factory each reaches on an 8x8 grid.
+GROUP_NORM_MEAN_RSTD_CASES = [
+    (2, 32, 32, 32, 8, ("mean", "rstd")),  # mcast
+    (1, 256, 64, 64, 32, ("mean", "rstd")),  # mcast, a batch split across cores
+    (1, 2048, 32, 32, 64, ("mean", "rstd")),  # mcast, mean/rstd span two tile columns
+    (8, 256, 32, 32, 32, ("mean", "rstd")),  # no-mcast
+    (9, 256, 32, 32, 32, ("mean", "rstd")),  # no-mcast, uneven second core group
+    (40, 64, 32, 32, 8, ("mean", "rstd")),  # no-mcast, mean/rstd span two tile rows
+    (2, 32, 32, 32, 8, ("mean",)),  # mean only
+    (2, 32, 32, 32, 8, ("rstd",)),  # rstd only
+    (2, 32, 32, 32, 8, ()),  # none passed: return_mean_rstd creates and returns both
+]
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize("N, C, H, W, num_groups, outputs", GROUP_NORM_MEAN_RSTD_CASES)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+def test_group_norm_DRAM_mean_rstd(device, N, C, H, W, num_groups, dtype, outputs):
+    torch.manual_seed(0)
+    x = torch.randn(N, C, H, W).bfloat16().float()
+    grouped = x.reshape(N, num_groups, -1)
+    expected = {"mean": grouped.mean(-1), "rstd": torch.rsqrt(grouped.var(-1, unbiased=False) + 1e-5)}
+
+    # Mean in L1, rstd in DRAM; both start at 7.0 so an unwritten value fails.
+    memory_configs = {"mean": ttnn.L1_MEMORY_CONFIG, "rstd": ttnn.DRAM_MEMORY_CONFIG}
+    stats = {
+        name: ttnn.from_torch(
+            torch.full((1, 1, N, num_groups), 7.0),
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=memory_configs[name],
+        )
+        for name in outputs
+    }
+    tt_input = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).reshape(N, 1, H * W, C), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=num_groups, input_nhw=N * H * W, num_batches=N
+    )
+    result = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        epsilon=1e-5,
+        core_grid=grid,
+        inplace=False,
+        return_mean_rstd=not outputs,
+        **stats,
+    )
+    if not outputs:
+        # Created in the input's memory config (DRAM here).
+        _, stats["mean"], stats["rstd"] = result
+        memory_configs = {"mean": ttnn.DRAM_MEMORY_CONFIG, "rstd": ttnn.DRAM_MEMORY_CONFIG}
+
+    for name, actual in stats.items():
+        assert actual.memory_config() == memory_configs[name]
+        actual_values = ttnn.to_torch(actual).float().reshape(N, num_groups)
+        assert torch.allclose(actual_values, expected[name], rtol=0.05, atol=0.02)
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "N, C, H, W, num_groups", [case[:5] for case in GROUP_NORM_MEAN_RSTD_CASES if case[5] == ("mean", "rstd")]
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+def test_group_norm_DRAM_mean_rstd_output(device, N, C, H, W, num_groups, dtype):
+    # Requesting mean/rstd adds a stat copy between groups in the compute kernel. The normalized output must be
+    # bit-identical to a run without them, and match torch at the interleaved tile-reduction tolerances.
+    torch.manual_seed(0)
+    x = torch.randn(N, C, H, W)  # not rounded to bf16, so the fp32 case gets fp32 inputs
+    expected = torch.nn.functional.group_norm(x, num_groups, eps=1e-5).permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=num_groups, input_nhw=N * H * W, num_batches=N
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+
+    def run(**stats):
+        tt_input = ttnn.from_torch(
+            x.permute(0, 2, 3, 1).reshape(N, 1, H * W, C), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        output = ttnn.group_norm(
+            tt_input,
+            num_groups=num_groups,
+            epsilon=1e-5,
+            core_grid=grid,
+            compute_kernel_config=compute_kernel_config,
+            inplace=False,
+            **stats,
+        )
+        return ttnn.to_torch(output).float()
+
+    stats = {
+        name: ttnn.from_torch(torch.zeros(1, 1, N, num_groups), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        for name in ("mean", "rstd")
+    }
+    with_stats = run(**stats)
+    assert torch.equal(with_stats, run())  # the stat copy must not change the output
+
+    # Same bounds as test_group_norm_interleaved_all_config uses for the tile-reduction path.
+    rtol, atol, frobenius_threshold = (0.01, 0.10, 0.03) if dtype == ttnn.bfloat16 else (0.008, 0.03, 0.01)
+    assert_numeric_metrics(
+        expected, with_stats, pcc_threshold=0.999, rtol=rtol, atol=atol, frobenius_threshold=frobenius_threshold
+    )
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize(
+    "use_welford, mean_dtype, message",
+    [(True, ttnn.bfloat16, "use_welford=False"), (False, ttnn.float32, "in the input dtype")],
+    ids=["welford", "dtype_mismatch"],
+)
+def test_group_norm_mean_rstd_rejected(device, expect_error, use_welford, mean_dtype, message):
+    tt_input = ttnn.from_torch(
+        torch.randn(2, 1, 32 * 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    mean = ttnn.from_torch(torch.zeros(1, 1, 2, 8), dtype=mean_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, message):
+        ttnn.group_norm(tt_input, num_groups=8, epsilon=1e-5, inplace=False, use_welford=use_welford, mean=mean)
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+def test_group_norm_DRAM_mean_rstd_program_cache(device):
+    torch.manual_seed(0)
+    N, C, H, W, num_groups = 2, 32, 32, 32, 8
+    x = torch.randn(N, C, H, W).bfloat16().float()
+    grouped = x.reshape(N, num_groups, -1)
+    rstd = torch.rsqrt(grouped.var(-1, unbiased=False) + 1e-5)
+    # The second call hits the program cache with new mean/rstd tensors; -x negates the mean, keeps the rstd.
+    for sign in (1, -1):
+        stats = {
+            name: ttnn.from_torch(
+                torch.full((1, 1, N, num_groups), 7.0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+            )
+            for name in ("mean", "rstd")
+        }
+        tt_input = ttnn.from_torch(
+            (sign * x).permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+        )
+        ttnn.group_norm(tt_input, num_groups=num_groups, epsilon=1e-5, inplace=False, **stats)
+        if sign == 1:
+            cache_entries = device.num_program_cache_entries()
+        expected = {"mean": sign * grouped.mean(-1), "rstd": rstd}
+        for name, actual in stats.items():
+            actual_values = ttnn.to_torch(actual).float().reshape(N, num_groups)
+            assert torch.allclose(actual_values, expected[name], rtol=0.05, atol=0.02)
+    assert device.num_program_cache_entries() == cache_entries

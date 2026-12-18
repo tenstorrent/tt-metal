@@ -20,13 +20,14 @@ import inspect
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import MediaRef, validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import fetch_media, report_failed
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 
 class TtKimiK3Runtime(TtPrefillRuntime):
@@ -155,10 +156,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
                 "a traced Kimi media splice needs packed forwards (PREFILL_FORWARD_TOKENS_BUDGET over the chunk size)"
             )
         self.model.media_embedding_reader = self.media_embedding_reader
-        traced = self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
-        logger.info(
-            f"Kimi media splice traced: one {traced.height}-row table per chip, staged in place before each replay"
-        )
+        self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
+        logger.info("Kimi media splice traced: one fixed table per chip, staged in place before each replay")
 
     def _arm_media(self, media_refs) -> bool:
         """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False."""
@@ -472,7 +471,11 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             if media_refs:
                 validate_media_refs(media_refs, chunks)
                 media_refs, rows_of, failed = fetch_media(
-                    self.media_embedding_reader, traced_media.hidden, media_refs, sink, failures
+                    self.media_embedding_reader,
+                    media_refs,
+                    image_rows(media_format, traced_media.hidden),
+                    sink,
+                    failures,
                 )
             # Every forward, refs or not: a refless one clears what the previous forward staged. After the chunk
             # and ref checks, so a refused forward leaves the buffers as the last replay read them.

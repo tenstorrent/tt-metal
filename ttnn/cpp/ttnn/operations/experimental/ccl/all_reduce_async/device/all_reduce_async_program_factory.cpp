@@ -383,7 +383,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
             .data_format = in_df,
             .page_size = reduction_cb_page_size,
         }}},
-        .buffer = buffer_tensor.buffer(),
+        .tensor = &buffer_tensor.mesh_tensor(),
     });
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = chunk_tiles * out_page_size,
@@ -393,7 +393,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
             .data_format = out_df,
             .page_size = out_page_size,
         }}},
-        .buffer = output_tensor.buffer(),
+        .tensor = &output_tensor.mesh_tensor(),
     });
     const bool fuse_residual = tensor_args.residual_tensor.has_value();
     if (fuse_residual) {
@@ -407,7 +407,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
                 .data_format = in_df,
                 .page_size = residual_page_size,
             }}},
-            .buffer = residual_tensor.buffer(),
+            .tensor = &residual_tensor.mesh_tensor(),
         });
     }
 
@@ -439,7 +439,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         ag_ready_sem_id,
     };
     // The receiver reads the input shards through this accessor. Its args must come after the args above.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(receiver_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(receiver_desc.compile_time_args);
     receiver_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
         .noc = tt::tt_metal::NOC::NOC_1,
@@ -486,8 +486,8 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         ag_ready_sem_id,
     };
     // The reader reads the input shards and the output shards. The accessor args follow in that order.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_desc.compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(reader_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_desc.compile_time_args);
     reader_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
         .noc = tt::tt_metal::NOC::NOC_1,
@@ -514,7 +514,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         reduction_cb_index,
     };
     // The writer builds the output shard addresses through this accessor. Its args must come after the args above.
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_desc.compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_desc.compile_time_args);
     writer_desc.config = tt::tt_metal::DataMovementConfigDescriptor{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
         .noc = tt::tt_metal::NOC::NOC_0,
@@ -613,11 +613,11 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
     }
 
     const uint32_t semaphore_address = static_cast<uint32_t>(operation_attributes.semaphore.address());
-    desc.kernels[kWorkerReader].emplace_common_runtime_args({input_tensor.buffer(), output_tensor.buffer()});
+    desc.kernels[kWorkerReader].emplace_common_runtime_args({input_tensor.mesh_tensor(), output_tensor.mesh_tensor()});
     // smuggled-rta-ok: caller GlobalSemaphore excluded from the program-cache key; re-applied by
     // override_runtime_arguments (as on the default path).
-    desc.kernels[kWorkerWriter].emplace_common_runtime_args({semaphore_address, output_tensor.buffer()});
-    desc.kernels[kReductionReader].emplace_common_runtime_args({semaphore_address, input_tensor.buffer()});
+    desc.kernels[kWorkerWriter].emplace_common_runtime_args({semaphore_address, output_tensor.mesh_tensor()});
+    desc.kernels[kReductionReader].emplace_common_runtime_args({semaphore_address, input_tensor.mesh_tensor()});
     return desc;
 }
 
@@ -917,7 +917,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
             .data_format = df,
             .page_size = reduction_CB_single_tile_size,
         }}},
-        .buffer = buffer_tensor.buffer(),
+        .tensor = &buffer_tensor.mesh_tensor(),
     });
 
     /* out cb */
@@ -934,7 +934,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
             .data_format = output_df,
             .page_size = out_CB_single_tile_size,
         }}},
-        .buffer = output_tensor.buffer(),  // TODO: Remove once new cb attached for output
+        .tensor = &output_tensor.mesh_tensor(),  // TODO: Remove once new cb attached for output
     });
 
     /* fused residual cb: the residual tensor's own L1 shards (same shard spec as the output), read in place */
@@ -951,7 +951,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
                 .data_format = df,
                 .page_size = residual_CB_single_tile_size,
             }}},
-            .buffer = residual_tensor.buffer(),
+            .tensor = &residual_tensor.mesh_tensor(),
         });
     }
 
@@ -1020,7 +1020,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
         op_config.get_page_size(),  // tensor0_page_size
     };
     // The kernel reads the input shards through this accessor. Its args must come after the args above.
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
     log_trace(tt::LogOp, "Reader Compile Args:");
     tt::tt_metal::KernelDescriptor worker_sender_reader_kernel_desc;
     worker_sender_reader_kernel_desc.kernel_source =
@@ -1185,7 +1185,7 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
             desc.kernels[kReductionReader], output_corerangeset_per_link[link], reduction_reader_rt_args);
     }
 
-    desc.kernels[kWorkerReader].emplace_common_runtime_args({input_tensor.buffer()});
+    desc.kernels[kWorkerReader].emplace_common_runtime_args({input_tensor.mesh_tensor()});
     desc.kernels[kWorkerWriter].emplace_common_runtime_args(
         {static_cast<uint32_t>(semaphore.address())});  // smuggled-rta-ok: caller GlobalSemaphore excluded from the
                                                         // program-cache key; re-applied by override_runtime_arguments
@@ -1223,9 +1223,10 @@ void AllReduceAsyncMeshWorkloadFactory::override_runtime_arguments(
         }
         const auto& indices = cb->buffer_indices();
         if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_1))) {
-            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *tensor_args.buffer_tensor.buffer());
+            tt::tt_metal::UpdateDynamicCircularBufferAddress(
+                program, cb->id(), tensor_args.buffer_tensor.mesh_tensor());
         } else if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_2))) {
-            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), *output_tensor.buffer());
+            tt::tt_metal::UpdateDynamicCircularBufferAddress(program, cb->id(), output_tensor.mesh_tensor());
         } else if (
             indices.contains(static_cast<uint8_t>(tt::CBIndex::c_4)) && tensor_args.residual_tensor.has_value()) {
             tt::tt_metal::UpdateDynamicCircularBufferAddress(

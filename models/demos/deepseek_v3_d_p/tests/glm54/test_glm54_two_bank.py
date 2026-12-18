@@ -25,6 +25,7 @@ schedule bit-identically to eager; ``test_two_bank_index_list`` checks the devic
 
 import functools
 import random
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -124,6 +125,25 @@ def _chunk_rows(slot, layer, loop_pass, start, end) -> torch.Tensor:
 
 
 # --- host-only checks (no device) --------------------------------------------------------------------------------
+
+
+def test_pass2_gather_reserves_the_dispatch_rows():
+    """The pass-2 window enlarges the compact buffer beyond the pass-1 top-k rows."""
+    mla = object.__new__(TtGlm54LoopMLA)
+    mla.config = glm_5_4_hf_config()
+    mla._has_indexer = mla.is_chunked = mla._dispatch_own_layer = True
+    mla.kv_only = False
+    mla.active_seq_len, mla.max_seq_len = CHUNK, 1064960
+    mla.sp_axis, mla.sp_factor, mla.tp_factor = 0, 8, 4
+    mla.sparse_kv_cache_format = WINDOW_FORMATS[mla.config.loop_window_format]
+    mla._dispatch = object()
+    mla._dispatch_geometry = dict(distinct_rows=160 * 2048)
+    mla.tt_ccl = SimpleNamespace(get_layer_shared=lambda key, build: None)
+
+    # Reservation happens in the base constructor, before the two-bank index is built.
+    reserved = mla._sparse_kv_gather_rows()
+    mla._build_two_bank_index()
+    assert reserved == mla._pass2_dispatch_geometry["distinct_rows"] == 160 * (2048 + 128)
 
 
 def test_pass1_index_set_maps_loop_layers_to_groups(expect_error):

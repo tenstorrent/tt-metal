@@ -18,7 +18,7 @@ from ttml.distributed_checkpointing._index import Entry
 from ttml.distributed_checkpointing._layouts import Identity, fused_segments
 from ttml.distributed_checkpointing._planner import TensorInfo
 from ttml.distributed_checkpointing import _save
-from ttml.distributed_checkpointing._save import _logical_bytes, require_shared_staging
+from ttml.distributed_checkpointing._save import require_shared_staging
 from ttml.distributed_checkpointing._state_dict import (
     LiveTensor,
     _cpp_bound_params,
@@ -27,6 +27,7 @@ from ttml.distributed_checkpointing._state_dict import (
     check_member_union,
     check_param_groups,
     check_undeclared_fusion,
+    logical_bytes,
     reshard_fsdp_modules,
 )
 from ttml.distributed_checkpointing._topology import Label, Placement, dist_coords, tp_split
@@ -39,10 +40,10 @@ def _label(placements, dist_shape) -> Label:
 
 def test_host_shards_must_be_exactly_their_logical_size(expect_error):
     view = np.arange(16 * 64, dtype=np.uint16).view(np.uint8)
-    assert _logical_bytes(view, (1, 1, 16, 64), 2) is view
+    assert logical_bytes(view, (1, 1, 16, 64), 2) is view
     padded = np.zeros(32 * 64 * 2, dtype=np.uint8)  # height-padded to 32 rows: refused, not sliced at a guessed stride
     with expect_error(CheckpointError, "is not the 2048 bytes"):
-        _logical_bytes(padded, (1, 1, 16, 64), 2)
+        logical_bytes(padded, (1, 1, 16, 64), 2)
 
 
 class _StubOptimizer:

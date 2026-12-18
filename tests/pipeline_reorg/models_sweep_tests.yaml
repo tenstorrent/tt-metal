@@ -7,7 +7,7 @@
 #   model_family: (optional) Human-facing model family for grouping/reporting (e.g. Llama, Qwen, Gemma). Omit when a test spans multiple families.
 #   skus: A mapping of SKU names to their configuration:
 #     timeout: Job timeout in minutes.
-#     tier: Model tier (1, 2, or 3) used to filter which pipeline runs this test.
+#     tier: Model tier (1, 2, or 3) used to filter which pipeline runs this test, or "deprecated" to never run it in CI.
 #   owner_id: The Slack user ID to notify on failure.
 #   team: The team that owns the test.
 
@@ -110,6 +110,8 @@
     # test_log_probs_returns_none_when_disabled requires FABRIC_1D (TT_FATAL at
     # fabric_firmware_initializer.cpp:317 on 1-chip hosts), so it stays out of this filter.
     pytest --timeout 600 models/common/tests/test_sampling.py -k "(not log_probs and not logprobs) or test_log_probs_calculation_single_device"
+    # Exact full-vocabulary path (opt-in, Gumbel-max): runs on Blackhole only (1x1 cases on one chip), skips elsewhere.
+    pytest --timeout 600 models/common/tests/test_tt_sampling_full_vocab.py models/common/tests/host/test_full_vocab_sampling.py
   model: sampling-common
   skus:
     wh_n150:

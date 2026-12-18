@@ -20,8 +20,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <utility>
+#include <sched.h>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -62,6 +65,7 @@ enum class EnvVarID {
     TT_METAL_MOCK_CLUSTER_DESC_PATH,          // Mock cluster descriptor path
     TT_METAL_CLUSTER_ID,                      // Cluster id to stamp on the discovered cluster descriptor
     TT_METAL_EMULE_MODE,                      // Enable emulated mode (SWEmuleChip with real memory I/O)
+    TT_METAL_EMULE_SOC_DESC_PATH,             // SoC descriptor of the emulated chip
     TT_METAL_VISIBLE_DEVICES,                 // Comma-separated list of visible device IDs
     ARCH_NAME,                                // Architecture name (simulation mode)
     TT_MESH_GRAPH_DESC_PATH,                  // Custom fabric mesh graph descriptor
@@ -87,6 +91,7 @@ enum class EnvVarID {
     // HOST MEMORY
     // ========================================
     TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES,  // Maximum cached pinned host memory
+    TT_METAL_EXECUTOR_THREADS,                 // Host executor thread pool size
 
     // ========================================
     // DEBUG & TESTING
@@ -114,6 +119,7 @@ enum class EnvVarID {
     TT_METAL_FABRIC_TRIMMING_PROFILE,                   // Path to channel trimming profile YAML for import
     TT_METAL_FABRIC_TRIMMING_OVERRIDE,                  // Path to channel trimming global override YAML
     TT_METAL_ENABLE_FABRIC_VC2,                         // Enable fabric VC2 (neighbour exchange)
+    TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS,             // Bypass the Ethernet RX FEC decoder on fabric links
     TT_METAL_ENABLE_FABRIC_HOST_RDMA,                   // Enable the host_rdma sender channel (host-injected traffic)
     TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH,           // Enable experimental VC1 inter-mesh pass-through
     TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
@@ -536,6 +542,31 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
     return options;
 }
 
+size_t RunTimeOptions::get_executor_threads() {
+    // Like the trace allocation options, read before a MetalContext exists (the executor also serves host-only tensor
+    // conversion), so parsed once into a process-wide snapshot. A rejected value throws out of the initializer, which
+    // leaves `threads` (and GetExecutor's `exec`, built from it) uninitialized, so the next call parses it again.
+    static const size_t threads = [] {
+        const char* value = std::getenv("TT_METAL_EXECUTOR_THREADS");
+        if (value == nullptr) {
+            cpu_set_t mask;
+            if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+                return static_cast<size_t>(CPU_COUNT(&mask));
+            }
+            return std::max<size_t>(1, std::thread::hardware_concurrency());
+        }
+        size_t n = 0;
+        const char* end = value + std::strlen(value);
+        const auto [ptr, ec] = std::from_chars(value, end, n);
+        TT_FATAL(
+            ec == std::errc() && ptr == end && n > 0,
+            "TT_METAL_EXECUTOR_THREADS must be a positive integer, got \"{}\"",
+            value);
+        return n;
+    }();
+    return threads;
+}
+
 bool RunTimeOptions::get_trace_allocation_tracking_enabled() { return get_trace_allocation_options().tracking_enabled; }
 
 bool RunTimeOptions::get_trace_allocation_diagnostics_enabled() {
@@ -660,11 +691,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // TT_METAL_EMULE_MODE
         // Enable emulated mode: creates SWEmuleChip (with real memory-backed I/O)
         // instead of MockChip.  Requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set.
-        // Dispatch follows TT_METAL_SLOW_DISPATCH_MODE as on silicon: set, slow dispatch; unset, fast dispatch,
-        // where emulated devices get tt-emule's mesh command queue.
+        // Dispatch follows TT_METAL_SLOW_DISPATCH_MODE as on silicon: set, slow dispatch; unset, fast dispatch, where
+        // emulated devices run metal's fast-dispatch command queues and dispatch kernels.
         // Default: Disabled
+        // Note: If both EMULE_MODE and SIMULATOR are set, SIMULATOR takes precedence (resolved after every variable is
+        // read, so it does not depend on the order of EnvVarID)
         // Usage: export TT_METAL_EMULE_MODE=1
-        case EnvVarID::TT_METAL_EMULE_MODE: this->runtime_target_device_ = tt::TargetDevice::Emule; break;
+        case EnvVarID::TT_METAL_EMULE_MODE: this->emule_mode_requested = true; break;
+
+        // TT_METAL_EMULE_SOC_DESC_PATH
+        // SoC descriptor of the emulated chip, the counterpart of the soc_descriptor.yaml a simulator directory
+        // carries. Requires TT_METAL_EMULE_MODE=1. Default: the architecture's descriptor under
+        // tt_metal/soc_descriptors/ Usage: export TT_METAL_EMULE_SOC_DESC_PATH=/path/to/soc_descriptor.yaml
+        case EnvVarID::TT_METAL_EMULE_SOC_DESC_PATH: this->emule_soc_desc_path = std::string(value); break;
 
         // TT_METAL_VISIBLE_DEVICES
         // Comma-separated list of device IDs to make visible to the runtime.
@@ -758,6 +797,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // ========================================
         // HOST MEMORY
         // ========================================
+
+        // TT_METAL_EXECUTOR_THREADS
+        // Size of one process's host executor thread pool, e.g. for several device processes on one host.
+        // Default: the CPUs in the affinity mask (hardware_concurrency() if sched_getaffinity fails)
+        // Usage: export TT_METAL_EXECUTOR_THREADS=8
+        // Parsed by get_executor_threads() at the executor's first use, a process-wide snapshot; a value that is not
+        // a whole positive integer raises there.
+        case EnvVarID::TT_METAL_EXECUTOR_THREADS: break;
 
         // TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
         // Maximum host memory bytes held by the pinned memory cache.
@@ -951,6 +998,22 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_ENABLE_FABRIC_VC2=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_VC2: this->enable_fabric_vc2 = true; break;
 
+        // TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS
+        // EXPERIMENTAL (Blackhole): while the fabric runs, each router bypasses its Ethernet link's RX FEC decoder
+        // (about 110 ns less per link crossed) and shortens its TX queues' resend timeout so a frame the decoder no
+        // longer corrects is resent after ~3 us instead of ~30 us. The firmware's values are restored at fabric
+        // teardown. Errors are no longer corrected, only detected and resent; use on links known to be clean.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS=1
+        case EnvVarID::TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS:
+            // Exactly 0 or 1: a malformed value must not silently turn off link error correction.
+            TT_FATAL(
+                std::string_view(value) == "0" || std::string_view(value) == "1",
+                "TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS must be 0 or 1, got '{}'",
+                value);
+            this->fabric_eth_fec_decoder_bypass = std::string_view(value) == "1";
+            break;
+
         // TT_METAL_ENABLE_FABRIC_HOST_RDMA
         // Enables host-initiated RDMA over the fabric.
         // Default: false
@@ -963,6 +1026,9 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // boundary. Selects IntermeshVCConfig::full_mesh_with_pass_through() when intermesh VC is active.
         // WARNING: This reuses VC1 for both in-mesh delivery and cross-mesh pass-through and is NOT
         // guaranteed deadlock-free; a fully deadlock-free implementation requires a dedicated VC.
+        // Inter-domain fabrics whose meshes are more than one hop apart select this mode without the
+        // env var. That traffic uses VC1 only on the way to a cable that sinks into the peer's VC2.
+        // Opposing VC1 flows can still cycle; the warning above still applies.
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH: this->enable_fabric_mesh_pass_through = true; break;
@@ -2463,9 +2529,22 @@ void RunTimeOptions::InitializeFromEnvVars() {
         TT_FATAL(this->brisc_firmware_header.empty(), "TT_METAL_FW_HEADER_BRISC requires TT_METAL_FW_SRC_BRISC=blaze");
     }
 
+    // Emulated mode over mock (both read the cluster descriptor); the simulator over both
+    if (this->emule_mode_requested && this->simulator_path.empty()) {
+        this->runtime_target_device_ = tt::TargetDevice::Emule;
+    }
+
     // Validate emulated mode configuration
     if (this->runtime_target_device_ == tt::TargetDevice::Emule && this->mock_cluster_desc_path.empty()) {
         TT_THROW("TT_METAL_EMULE_MODE=1 requires TT_METAL_MOCK_CLUSTER_DESC_PATH to be set");
+    }
+    if (this->runtime_target_device_ != tt::TargetDevice::Emule && !this->emule_soc_desc_path.empty()) {
+        if (this->emule_mode_requested) {
+            TT_THROW(
+                "TT_METAL_EMULE_SOC_DESC_PATH applies to an emulated device, but TT_METAL_SIMULATOR is set and takes "
+                "precedence over TT_METAL_EMULE_MODE");
+        }
+        TT_THROW("TT_METAL_EMULE_SOC_DESC_PATH requires TT_METAL_EMULE_MODE=1");
     }
 
     // On a simulator TT_METAL_SIMULATOR_DRAM_UNCAPPED and the quasar_aether_2x3_uncapped map imply each
@@ -3084,5 +3163,9 @@ void RunTimeOptions::resolve_mesh_coords_to_chip_ids(const tt::tt_metal::distrib
 }
 
 }  // namespace tt::llrt
+
+namespace tt::tt_metal::detail {
+size_t executor_threads() { return llrt::RunTimeOptions::get_executor_threads(); }
+}  // namespace tt::tt_metal::detail
 
 // NOLINTEND(bugprone-branch-clone)
