@@ -1,4 +1,4 @@
-Current item: Enable paired shared columns and filtered per-chip attention at four and eight users | Started 2026-12-18T09:18:27Z | Next: Check a paired GDP exchange in the full model and tune expert lane traffic | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Distribute expert weight reads across both NoCs by lane | Started 2026-12-18T09:21:00Z | Next: Validate full serving speed and sampler coverage | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1087,3 +1087,5 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 09:17 UTC. 1797585318 on ca9759e33a, signed scan and selected B16 schedule, all 716800 IDs matched 1797582989. 4096 sampled 25.4512 ms, 62.353%, 32768 26.4116 ms, 62.553%. Gained 338/348 µs. Forward 20.9691/21.8345 vs 20.9528/21.8404. Keep the faster sampling default. Host-side TTFT audit of 1797576757, 6468.2 ms client vs 6457.3 ms prefill at 32768, under 27 ms host-side ceiling counting step submission. Prioritize device prefill.
 
 09:18 UTC. 1797585401 B8 5 live, exact cache, residuals and updates at 0,1,31,32,2047,2048,4095,32768. At 32768 479.15→257.77 µs. Use filtered 16-head assignment on BF16 B4/8 in the validated range 4096–262144. B8 with full batches at 32768 expected step reduction ~2 ms. Enable the 16-worker paired shared path for physical partitioned prompts after the exact checks in 1797585276. Additional precision and HTTP retests ahead. Estimate 0.07 h for full B16 paired GDP exchange with direct W2 delivery, expected ~4 µs × 32 layers (0.13 ms).
+
+09:22 UTC. Per-lane NoC sweep, estimated 0.08 h. At 852 groups the W1/W2 isolated lower bound is 2.78 ms vs 4.51 measured. Direct one or two of the three streams on each bank to the reverse network, preserving all tensor ownership and barriers. Recovering half of this excess would save ~860 µs isolated. The full program exposes only part of this cost. 1797585619, e8023f1e7d passed all live B8 cache bytes.

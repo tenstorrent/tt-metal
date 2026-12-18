@@ -118,6 +118,7 @@ def main():
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--groups", type=int, nargs="+", default=[8])
     p.add_argument("--assemble-up", type=int, nargs="+", choices=(0, 1), default=[int(Pipeline.assemble_up)])
+    p.add_argument("--lane-networks", nargs="+", type=int, choices=range(8), default=[Pipeline.lane_networks])
     p.add_argument("--networks", nargs="+", type=int, choices=range(4), default=[Pipeline.networks])
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--phases", type=int, nargs="+", choices=(2, 3, 4), default=[Pipeline.phases])
@@ -166,6 +167,7 @@ def main():
                 block,
                 phases,
                 lanes,
+                lane_networks,
             ) in product(
                 a.groups,
                 a.ahead,
@@ -183,9 +185,12 @@ def main():
                 a.block,
                 a.phases,
                 a.lanes,
+                a.lane_networks,
             ):
                 Pipeline.assemble_up = bool(assemble)
                 Pipeline.networks = networks
+                Pipeline.lane_networks = lane_networks
+                print("lane networks", lane_networks, flush=True)
                 Pipeline.block = block
                 Pipeline.phases = phases
                 Pipeline.lanes = lanes

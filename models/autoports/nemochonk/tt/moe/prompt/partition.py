@@ -94,13 +94,22 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             if not full and not Pipeline.assemble_up:
                 cbs.append(raw(active, 23, rows * 192))
             cbs.append(cb(17, BF16, page, 6, tiny=True, rows=m))
-        rd, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        assert not (Pipeline.networks and Pipeline.lane_networks)
+        assert not Pipeline.lane_networks or lanes == 3
+        movers = {}
         endpoints = coords(mesh, [c for i, c in enumerate(peers) if not full or k == 24 or i % 4 < 3])
         assembly = [c for i, c in enumerate(up) if not full or i % 4 < 3] if Pipeline.assemble_up else down
         sources = coords(mesh, assembly)
         cm = ttnn.RuntimeArgs()
         for i, c in enumerate(cores):
             bank, lane = divmod(i, 96 // k if full else lanes)
+            # Each bit moves both corresponding W1 and W2 weight streams.
+            # The fourth W1 worker in full mode only participates in projection.
+            reverse = bool(Pipeline.networks & (1 if k == 24 else 2) or Pipeline.lane_networks & (1 << lane))
+            if reverse not in movers:
+                movers[reverse] = ([], ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
+            group, rd, wr = movers[reverse]
+            group.append(c)
             rd[c.x][c.y] = [
                 bank,
                 lane,
@@ -140,42 +149,49 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
         # Keep each barrier and its requests on the same data mover.
         # Bit 0 moves W1 weights to NoC1. Bit 1 moves W2 weights.
-        if Pipeline.networks & (1 if k == 24 else 2):
-            reader = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
-            writer = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
-        else:
-            reader = ttnn.ReaderConfigDescriptor()
-            writer = ttnn.WriterConfigDescriptor()
-        kernels.extend(
-            [
-                kernel(
-                    "partition_weights.cpp",
-                    active,
-                    reader,
-                    [*ct, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
-                    rd,
-                    moe=full is not None,
-                    group_rows=m,
-                ),
-                kernel(
-                    "partition_io.cpp",
-                    active,
-                    writer,
-                    [*ct, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
-                    wr,
-                    moe=full is not None,
-                    group_rows=m,
-                ),
-                kernel(
-                    "partition_compute.cpp",
-                    active,
-                    compute(),
-                    ct,
-                    cm if full else [],
-                    moe=full is not None,
-                    group_rows=m,
-                ),
-            ]
+        for reverse, (group, rd, wr) in movers.items():
+            if reverse:
+                reader = ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
+                )
+                writer = ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                )
+            else:
+                reader = ttnn.ReaderConfigDescriptor()
+                writer = ttnn.WriterConfigDescriptor()
+            kernels.extend(
+                [
+                    kernel(
+                        "partition_weights.cpp",
+                        ranges(group),
+                        reader,
+                        [*ct, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
+                        rd,
+                        moe=full is not None,
+                        group_rows=m,
+                    ),
+                    kernel(
+                        "partition_io.cpp",
+                        ranges(group),
+                        writer,
+                        [*ct, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
+                        wr,
+                        moe=full is not None,
+                        group_rows=m,
+                    ),
+                ]
+            )
+        kernels.append(
+            kernel(
+                "partition_compute.cpp",
+                active,
+                compute(),
+                ct,
+                cm if full else [],
+                moe=full is not None,
+                group_rows=m,
+            )
         )
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in [1, 2, 5]]
     return kernels, cbs, sems, [ids, latent, *layer.up, *layer.down, out]

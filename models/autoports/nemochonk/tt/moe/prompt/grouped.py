@@ -22,6 +22,7 @@ class Pipeline:
     phases = 4
     assemble_up = False
     networks = 0
+    lane_networks = 0
     block = 0
     stages = 0
     packet_tiles = 4
