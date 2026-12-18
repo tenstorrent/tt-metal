@@ -139,7 +139,7 @@ constexpr uint32_t s_cq = NAMED("s_cq");          // CCL core: q heads staged (N
 constexpr uint32_t s_ch0 = NAMED("s_ch0");        // CCL core: round-1 chip histograms staged (NB)
 constexpr uint32_t s_ch1 = NAMED("s_ch1");        // CCL core: round-2 chip histograms staged (NB)
 constexpr uint32_t s_cp = NAMED("s_cp");          // CCL core: partial rows staged (9 NB)
-// opt-in paths not yet checked on device (decode.py: NEMO_MQA_EXP = comma list of lscale, mask)
+// switchable paths (decode.py NEMO_MQA_EXP): lscale default on (checked), mask opt-in until checked
 constexpr bool EXP_LSCALE = NAMED("EXP_LSCALE") != 0;  // core partials: O scaled by bf16(l) / l
 constexpr bool EXP_MASK = NAMED("EXP_MASK") != 0;      // attention mask by doubling NoC copies
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)

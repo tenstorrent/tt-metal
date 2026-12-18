@@ -347,7 +347,8 @@ class MQADecode:
             lw["out_core"] = ttnn.CoreCoord(*xy)
         vout = virt(lw["out_core"].x, lw["out_core"].y)
         exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))  # opt-in paths (kernel EXP_*)
-        named = dict(EXP_LSCALE=int("lscale" in exp), EXP_MASK=int("mask" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path)
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
