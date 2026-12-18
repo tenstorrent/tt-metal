@@ -1,4 +1,4 @@
-Current item: handle repeated scheduling of one replay request after a passing API suite | started 2026-12-18 20:11:45 UTC | next: rerun all 22 API tests and both recorded trajectories | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: combine exact single-row controller and B16 transfer schedules | started 2026-12-18 20:13:36 UTC | next: check the 50% target and real prefix dependence | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -1445,3 +1445,7 @@ At aa4ffc3bc4c the 2048-row controlled front was 9.20–9.28 ms, before SFPU con
 ### HTTP diagnostic at 32a3c87bc37
 
 The second launch using a TTI-local output directory passed **22/22** unique parameter tests in 590.09 s. No parameter failures. Host 8698/8698, full and filtered device draws both zero, 3464 new prefill positions. The injected diagnostic logits processor forces host sampling. Keep this separate from the measured production server. Immediately afterwards the first replay produced HTTP 500 when the runner called update_state with an active replay turn. Its memory-mapped output contained exactly one completed score vector of 67. The pinned TT runner removes temporarily unscheduled rows and can later add their cached state in _update_states. Implement and check reattachment of the same active stream with exact prefix agreement before continuing. Estimated 0.06 h plus a fresh 22-test run and replay.
+
+### Controller integration into the diagnostic scheduler
+
+At e384a88e3e5 (0.0250 device h) all 60 exact comparisons passed. Relative to the same six shapes of controller experiments, final B1 visit savings at visits 18/23/41 were 17.39 / 25.27 / 22.89 µs. For B16, through the tree distribution, savings were 153.69 / 151.17 / 158.58 µs. Over the 24 controlled visits the means predict ~0.524 ms and 3.71 ms gains respectively. The existing B16 schedule already splits the rows, so its additional saving will be smaller. Select early controller reads, compact down tiles, contiguous remote reads and shared source reads only at B1. Keep the narrow SFPU activation disabled below four rows unless the corrected short schedule is present. This makes no change to serving defaults. Estimated 0.04 h implementation plus 0.05 device h.

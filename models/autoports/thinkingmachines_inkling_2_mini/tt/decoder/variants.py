@@ -99,6 +99,9 @@ def schedule(variant, rows):
             (
                 "INK_PULL_STRIPES",
                 "INK_STRIPE_LINEAR",
+                "INK_CTRL_STAGE",
+                "INK_CTRL_TINY",
+                "INK_STRIPE_SHARE",
                 "INK_FAST_RELEASE",
                 "INK_MOE_SINGLE",
                 "INK_MOE_PUSH",
@@ -107,7 +110,8 @@ def schedule(variant, rows):
             )
         )
     if rows < 4:
-        skip.update(("INK_CTRL_SFPU", "INK_CTRL_STREAM"))
+        if "INK_CTRL_SHORT" not in variant:
+            skip.update(("INK_CTRL_SFPU", "INK_CTRL_STREAM"))
         skip.update(("INK_STRIPE_REUSE", "INK_SHARED_COEFF", "INK_KEEP_STRIPES"))
         if "INK_CORRECT_CTRL" not in variant:
             skip.add("INK_TILED_PAIR")
