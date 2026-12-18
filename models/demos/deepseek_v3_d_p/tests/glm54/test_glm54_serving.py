@@ -54,51 +54,6 @@ def _scheduler(config):
 @pytest.mark.timeout(0)
 @pytest.mark.skipif(not os.getenv("DGEN_PYTHON"), reason="requires TT-DGen device bindings")
 def test_glm54_serving(mesh_device, device_params, monkeypatch) -> None:
-    _run(mesh_device, monkeypatch, _questions, BLOCK)
-
-
-@_mesh
-@pytest.mark.timeout(0)
-@pytest.mark.skipif(not os.getenv("GLM54_SERVER_DIR"), reason="opt-in resident chat worker")
-def test_glm54_chat_server(mesh_device, device_params, monkeypatch) -> None:
-    from models.demos.deepseek_v3_d_p.tests.glm54.chat_worker import requests
-
-    # A longer conversation can rewind past the 128 rows retained in the window.
-    # Disable prefix indexing for arbitrary prompts and replay the complete input.
-    _run(mesh_device, monkeypatch, requests, 0)
-
-
-def _questions(chat):
-    # A 64-token match and a growing tail all fit in 128 rows. Rewinding after the
-    # window wraps would require a snapshot at the matched boundary.
-    background = (
-        "The workshop opens at nine each morning. A wooden shelf by the door holds spare brushes, "
-        "folded cloths, and a roll of masking tape. After each session, everyone rinses the brushes "
-        "and leaves them to dry on a clean rack.\n\n"
-    )
-    questions = [
-        (country, answer, chat.prompt(country, context))
-        for context in ("", background)
-        for country, answer in (("France", "Paris"), ("Italy", "Rome"))
-    ]
-    assert [len(ids) for _, _, ids in questions] == [20, 20, 68, 68]
-    assert questions[2][2][BLOCK:] == questions[3][2][BLOCK:]
-    assert questions[2][2][BLOCK - 1] != questions[3][2][BLOCK - 1]
-
-    for country, answer, prompt in questions:
-        generated = []
-        while len(generated) < 16:
-            expected = BLOCK if generated and len(prompt) > BLOCK else 0
-            token = yield prompt + generated, expected
-            generated.append(token)
-            if chat.complete(generated):
-                break
-        text = chat.tokenizer.decode(generated)
-        print(f"TT-DGen {country} prompt={len(prompt)} answer={text!r}", flush=True)
-        assert [name for name in ("Paris", "Rome") if name in text] == [answer], text
-
-
-def _run(mesh_device, monkeypatch, requests, block):
     service = f"glm54_serve_{os.getpid()}"
     adapter, config, params = _model(mesh_device, monkeypatch)
     for key, value in {
@@ -120,6 +75,22 @@ def _run(mesh_device, monkeypatch, requests, block):
         ttnn.init_distributed_context()
     assert int(ttnn.distributed_context_get_size()) == 1
     chat = GreedyChat(config.rms_norm_eps)
+    # A 64-token match and a growing tail all fit in 128 rows. Rewinding after the
+    # window wraps would require a snapshot at the matched boundary.
+    background = (
+        "The workshop opens at nine each morning. A wooden shelf by the door holds spare brushes, "
+        "folded cloths, and a roll of masking tape. After each session, everyone rinses the brushes "
+        "and leaves them to dry on a clean rack.\n\n"
+    )
+    questions = [
+        (country, answer, chat.prompt(country, context))
+        for context in ("", background)
+        for country, answer in (("France", "Paris"), ("Italy", "Rome"))
+    ]
+    assert [len(ids) for _, _, ids in questions] == [20, 20, 68, 68]
+    assert questions[2][2][BLOCK:] == questions[3][2][BLOCK:]
+    assert questions[2][2][BLOCK - 1] != questions[3][2][BLOCK - 1]
+
     mesh_device.enable_program_cache()
     rt = adapter.build_runtime(mesh_device=mesh_device, hf_config=config, params=params)
     caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=config, params=params)
@@ -132,52 +103,62 @@ def _run(mesh_device, monkeypatch, requests, block):
         acks=runner.scheduler_shm_name(service),
         sp=mesh_device.shape[0],
         chunk=CHUNK,
-        block=block,
+        block=BLOCK,
         slots=params.num_users,
         max_seq=SEQ,
     )
 
     def serve(*args, **kwargs):
         with _scheduler(engine) as (channel, events):
-            prompts = requests(chat)
+            question = 0
+            generated = []
+            answers = []
 
-            def admit(ids, expected):
-                # Submit all tokens. TT-DGen chooses both slot and start.
+            def admit():
+                # The client always submits the entire token sequence. No slot or start is specified.
+                ids = questions[question][2] + generated
                 channel.sendall((json.dumps(ids) + "\n").encode())
                 kind, rid, slot, resident, reused = json.loads(events.readline())
-                assert kind == "ADMITTED" and resident == reused == expected, (kind, rid, slot, resident, reused)
-                return rid, slot, resident, len(ids)
+                assert kind == "ADMITTED"
+                return rid, slot, resident, reused, len(ids)
 
-            pending = admit(*next(prompts))
+            pending = admit()
 
             def step(*a, **kw):
-                nonlocal pending
+                nonlocal pending, question
                 out = forward(*a, **kw)
-                rid, slot, resident, length = pending
+                rid, slot, resident, reused, length = pending
                 observed = (kw["slot_id"], kw["actual_start"], kw["actual_end"])
                 assert observed == (slot, resident, length), (pending, observed)
                 token = chat.next_token(mesh_device, outputs["hidden"], resident, length)
                 done = json.loads(events.readline())
                 assert done[:4] == ["PREFILL_DONE", rid, slot, length], done
-                if block:
-                    print(
-                        f"TT-DGen request={rid} slot={slot} prompt={length} reused={resident} runner=[{resident},{length}) next={token}",
-                        flush=True,
-                    )
-                try:
-                    pending = admit(*prompts.send(token))
-                except StopIteration:
-                    pending = None
+                country, answer, prompt = questions[question]
+                expected = BLOCK if generated and len(prompt) > BLOCK else 0
+                print(
+                    f"TT-DGen request={rid} slot={slot} prompt={length} reused={reused} runner=[{resident},{length}) next={token}",
+                    flush=True,
+                )
+                assert resident == reused == expected, pending
+                generated.append(token)
+                if chat.complete(generated) or len(generated) == 16:
+                    text = chat.tokenizer.decode(generated)
+                    print(f"TT-DGen {country} prompt={len(prompt)} answer={text!r}", flush=True)
+                    answers.append((answer, text))
+                    generated.clear()
+                    question += 1
+                if question == len(questions):
                     runner._shutdown = True
+                else:
+                    pending = admit()
                 return out
 
             monkeypatch.setattr(rt, "prefill_chunk", step)
-            try:
-                result = loop(*args, **kwargs)
-                assert pending is None
-                return result
-            finally:
-                prompts.close()
+            result = loop(*args, **kwargs)
+            assert len(answers) == len(questions)
+            for answer, text in answers:
+                assert [name for name in ("Paris", "Rome") if name in text] == [answer], text
+            return result
 
     monkeypatch.setattr(runner, "run_request_loop", serve)
     monkeypatch.setattr(runner, "_shutdown", False)

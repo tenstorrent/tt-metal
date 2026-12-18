@@ -29,8 +29,8 @@ class GreedyChat:
         ).ids
 
     def next_token(self, mesh, hidden, start: int, end: int) -> int:
-        # A full replay is contiguous across SP shards. Rewound tails stay on the first shard.
-        assert 0 <= start < end <= hidden.shape[-2] * (mesh.shape[0] if start == 0 else 1)
+        # The short prompts and their tails stay within the first SP shard.
+        assert 0 <= start < end <= hidden.shape[-2]
         row = _token_rows(mesh, _raw(hidden))[end - start - 1]
         normed = torch.nn.functional.rms_norm(row, self.norm.shape, self.norm, self.eps)
         logits = self.head @ normed

@@ -1,3 +1,0 @@
-starlette==1.10.0
-tokenizers==0.22.2
-uvicorn==0.58.0
