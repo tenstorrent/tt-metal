@@ -175,3 +175,10 @@
   EOS p 0.81 vs fp32 0.372 on the same prompt. Assigned to the prefill agent ahead of speed work.
 - Decoder serving interface added (write_positions with inactive rows, write_page_table, remap_slots,
   load_prefill_slot, read_logits + logits-variant trace); GDN/QSA active-mask support queued with their owners.
+- 12:45 prefill "length dependence" resolved: **not a causality bug.** Same padded length (Tp) → bit-exact prefix
+  through all 40 layers even with real future tokens in the padding rows; a different Tp changes op rounding
+  (9e-6 rel at L0), bf16 rounding of the HC-mix output amplifies it, top-8 near-ties flip routes, and the difference
+  grows ~1.1×/layer. The fp32 CPU reference behaves the same: 1e-3 (bf16-level) embedding noise moves this prompt's
+  EOS p 0.372 → 0.194 (KL 0.92). So split ≠ unsplit bit-exact is expected; accuracy is judged by aggregate KL on the
+  goldens. Precision lever: fp32 g/xn in the prefill HC mix moved logits KL mean 0.131 → 0.073 (being adopted if
+  cheap). Permanent test: same-Tp prefix bit-exactness + chunked-vs-oneshot bounds (tests/debug_prefill_causal.py).
