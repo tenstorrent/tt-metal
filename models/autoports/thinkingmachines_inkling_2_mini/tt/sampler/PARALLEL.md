@@ -47,3 +47,15 @@ Estimate 0.14 h from 18:07:20 UTC plus queue. The eval recipe uses temperature 1
 The offline screen.py probe substitutes screen.cpp only inside its own sample calls. For each 704-token stripe, draw the same Philox words and approximate -log(u) by linear interpolation between adjacent powers of two. The result q is above -log(u) by at most 0.060 on each octave in real arithmetic. For u at most 0.5, the difference between -log(u) and -log(-log(1-u)) is at most log(2 log 2) = 0.327. Larger u has a wider lower bound because the smallest complement is 2^-33. Test the actual FP32 implementation with [q−0.6,q+0.05] in the low half and [q−4.1,q+0.05] in the high half.
 
 Exhaustively compare the FP32 bounds for every possible random word by compiling screen_bounds.cpp with g++ -std=c++20 -march=native -O3 -ffp-contract=off -fopenmp-simd -fno-math-errno. Explicit fused multiply-adds follow the RVV code. The score's fused multiply-add is monotone for nonnegative temperatures. A 16-lane group may be skipped only if its maximum upper score is strictly below the best lower score anywhere in the stripe. Recompute the original exact scores for every remaining group. Preserve order through exact ties. Retain the original sampler for greedy, inactive and final short stripes, including the six padding columns. Compare all 288 winners per row, both raw score bits and IDs, across all replicas, plus the final IDs and positions. This is an offline timing experiment. Production code has no switch for it.
+
+At ae4f341485e the exhaustive host check ran in 73.9 s with zero violations. The device comparison via tt.sampler.screen --rows 1 2 4 8 16 --repeats 32 ran in 17.51 s. Elapsed 0.20 h including 0.10 h in the device queue. Each of 151,776 per-stripe pairs of score bits and IDs matched on every replica (17 comparisons × 31 rows × 288 stripes). Final token and position tensors matched. Cases included unrestricted draws, greedy decoding, flat logits, mixed controls, inactive slots, oversized padding logits and ties after rounding with temperature 1e-9.
+
+| Rows | Unrestricted baseline µs | Screened µs | Greedy baseline µs | Screened µs | Mixed baseline µs | Screened µs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 70.13 | 46.49 | 28.51 | 28.61 | 69.40 | 47.33 |
+| 2 | 111.48 | 64.39 | 31.05 | 31.11 | 68.91 | 46.81 |
+| 4 | 199.90 | 101.07 | 36.90 | 37.31 | 77.90 | 54.67 |
+| 8 | 377.79 | 175.86 | 52.35 | 52.56 | 216.56 | 114.75 |
+| 16 | 733.90 | 320.04 | 83.03 | 84.13 | 449.06 | 217.96 |
+
+The unrestricted timing uses synthetic Gaussian logits and all rows at temperature 1. The mixed case here uses different controls from the original sampler probe. Saving 413.86 µs at B16 is about 0.82% of a 50.7 ms short-context decode. Real timing depends on how many groups can be excluded. Exact ties with tiny nonzero temperatures can require reevaluating every group. Keep this change isolated until a serving release can verify end-to-end behavior. Only the compact full-distribution exchange can use screen.cpp. The wide raw and parallel filtered exchanges retain their original kernels.
