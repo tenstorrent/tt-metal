@@ -161,7 +161,36 @@ Accuracy (layer 3, real weights, synthetic context through the layer's own k/v/i
 with the decode-step weights in the device formats (GQ=1: bfp8 projection / o_proj, bf16 mixed x); cache contents
 as stored):
 
-ACCURACY
+| case | golden | attn-out PCC chip0 / chip1 | hyper delta PCC | selection (non-tie / near-tie diffs, both chips) |
+|---|---|---|---|---|
+| B=1 4K | fp32 weights | 0.99961 / 0.99779 | 0.99907 | 12 / 4 |
+| B=1 4K | GQ | 0.99979 / 0.99842 | 0.99939 | 2-4 / 4-6 |
+| B=1 4K | GQ + device mixed x (XDEV) | 0.99989 / 0.99894 | 0.99961 | 0 / 4 |
+| B=1 32K | GQ | 0.99072 / 0.99574 | 0.99353 | 0 / 16 |
+| B=1 32K | GQ + XDEV | 0.99981 / 0.98857 | 0.99330 | 0 / 4 |
+| B=32 4K | GQ | 0.99936 / 0.99411 | 0.99755 | 92 / 130 |
+| B=32 4K | GQ + XDEV | 0.99892 / 0.99878 (worst users 0.967, 0.981) | 0.99865 | 6 / 72 |
+| B=32 32K | GQ + XDEV | 0.99573 / 0.97591 (worst users 0.86-0.91) | 0.98463 | 0 / 190 |
+
+Near-tie: reference score within 0.5% of the 512th score. Device scores track the reference at PCC 0.99992; the
+differing blocks have score gaps of 0.05-2% (bf16 comp keys and iq; bfp8 index weights in the non-GQ golden).
+Both chips are bit-identical in every run (hyper out, selection, keys). Cache writes (K, V, raw-key slot,
+compressed key) match the golden to bf16 rounding. Position advance on device verified.
+
+**Status against the pass criteria**: B=1 4K passes the hyper-delta criterion (>= 0.999) and the chip-0
+attention-out criterion. Chip 1 is at 0.9984-0.9989: its heads attend more sharply, and an S error of about 0.07
+(from a q error of about 0.7%) moves the output. B=1 32K chip 1 and B=32 (some users) fail. Diagnostics:
+`DBG=1` dumps the CBs of all 43 attention cores. Given the device's q and the device's selection, every core's
+rescaled partial (O, l) matches the fp32 recomputation within bf16 precision (0/43 wrong at B=1 4K and 32K), so
+the flash-decode, chunk plan, max exchange and partial transport are right.
+
+The remaining error sources:
+1. The tf32 truncation of fp32 operands in the FPU norm / RoPE / q.K (an exact SFPU path was tried, see limits).
+2. **An open bug**: the fp32-golden B=1 4K result dropped to 0.93 / 0.89 once, when it ran directly after a B=32
+   32K process in the same job. Standalone it reproduces 0.99961 / 0.99779 exactly. Some buffer is read before it
+   is fully written and depends on leftover L1/DRAM contents. This is the first suspect for the B=32 outlier users.
+   Candidates: rows of partially filled K/V chunk tiles outside the gathered 4-token rows, the scan's comp-key
+   tiles past the last owned page, and the radix mailboxes.
 
 ## Limits and next steps
 
