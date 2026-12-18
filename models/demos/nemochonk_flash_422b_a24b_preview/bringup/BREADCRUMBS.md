@@ -181,3 +181,30 @@
 - Gate (bf16 weight): pcc 0.9999977. vs CPU rel 0.00168 (limit 0.0033), vs golden 0.00213 (limit 0.0053). layer4 /
   mixed / small / big rel 0.0017. auto_margin_min 1.98, 1 ttnn op, host FLOPs 0.
 - Re-run: `bfw job check --task C.dsa_moe.latent_down --gate-only`.
+
+## C.dsa_moe.experts (2026-12-18)
+
+- `tt/experts.py:TtRoutedExperts`: 2D EP on the latent, as the plan says. There are 4 dispatch groups, one per TP
+  column, and the dispatch runs along axis 0. Chip (r, c) holds experts 128 c + 16 r + l. The steps are
+  `masked_bincount` (ids typecast to uint16), then `offset_cumsum` (axis 0, experts_per_chip 16), then `dispatch` (z
+  [1, 640, 1536], Linear, capacity 8 x 640 x min(k, 16) + 32 x 15 = 51680 rows). The dispatched buffer is converted to
+  TILE bf16. Per local expert: `extract` (5120 rows, the worst case), `ttnn.linear` w1 (fp32 out), then the clamp
+  16 tanh(h / 16) in fp32, a cast to bf16, relu and square, then `ttnn.linear` w2 (bf16 out), then `insert` in place.
+  After the loop: `combine` (init_zeros), `post_combine_reduce` (bf16 weights, uint16 ids, the dispatch table), a
+  typecast to fp32 and `ttnn.all_reduce` over axis 1. Out: [1, 1, 640, 1536] fp32, the full latent row on every chip.
+  There are 209 ttnn ops.
+- In: z from latent_down and (ids uint32, weights fp32) [1, 1, 640, 10] TILE, which is exactly the router's output.
+  `experts.routing_to_device` turns the reference's dense [T, 512] weights into that layout, at the boundary only
+  (`bringup/hooks.py:_ExpertsBoundary`).
+- Expert weights are bfp8 in the checkpoint's [out, in] orientation and are read with `transpose_b=True`. A bfp8 block
+  then runs along `in`, inside one MXFP4 scale block, so the dequantized values are stored exactly. Transposing on the
+  host would put 16 output rows with different E8M0 scales into one block. Load time: 512 experts dequantized and
+  converted, 16 x 2 sharded tensors of [8, 4, out, in].
+- Settings: `EXPERTS_FIDELITY` (HiFi4) and `EXPERTS_FP32_ACC` (True), both in MAX_PRECISION. `EXPERTS_MAX_TOKENS` is
+  0, meaning the worst case of 5120 rows per expert. A perf follow-up is the fused expert kernel with a clamped
+  ReLU^2 activation (a fork), or a smaller row bound.
+- Gate: pcc 0.999989. vs CPU: rel 0.0043 (limit 0.0135), worst row 0.011, ratio [0.9934, 1.0098], bias +0.0010. vs
+  golden: rel 0.0049. layer4 / mixed / small / big rel 0.0042-0.0045. auto_margin_min 1.54, host FLOPs 0,
+  deterministic (A,B,A x5 in 3.4 s).
+- Not done: padding_config (actual_end) for dispatch. The full chunk is assumed.
+- Re-run: `bfw job check --task C.dsa_moe.experts --gate-only`.

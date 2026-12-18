@@ -196,6 +196,27 @@ class _RouterBoundary:
         return host
 
 
+class _ExpertsBoundary:
+    """fn(dctx, z, r) for the routed experts: the reference [T, L] latent full row and [T, E] dense routing weights ->
+    device (z per SP row replicated over TP; r as the router's per-chip ids / weights [blk, k]); the module; its
+    [T, L] fp32 full latent row in chunk order."""
+
+    def __init__(self, mesh, module, top_k: int):
+        self.mesh, self.module, self.top_k = mesh, module, top_k
+
+    def __call__(self, dctx, z, r):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import experts, layout
+
+        zd = layout.full_row_to_device(self.mesh, z, dctx.start)
+        ids, wt = experts.routing_to_device(self.mesh, r, dctx.start, self.top_k)
+        out = self.module(zd, ids, wt)
+        for t in (zd, ids, wt):
+            ttnn_free(t)
+        host = layout.full_row_to_host(self.mesh, out, dctx.start)
+        ttnn_free(out)
+        return host
+
+
 def ttnn_free(t) -> None:
     import ttnn
 
@@ -314,6 +335,13 @@ def device_component(mesh, spec, layer, step):
         p = _sublayer_prefix(ck.config, layer, "attn")
         mod = TtLatentDown(mesh, ck[p + "routed_expert_down_proj.weight"])
         return _FullRowBoundary(mesh, mod)
+    if step == "experts":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.experts import TtRoutedExperts
+
+        ck = _checkpoint(spec)
+        assert ck.config["ffn_layer_types"][layer] == "moe", f"layer {layer}: no routed experts"
+        mod = TtRoutedExperts(mesh, ck, _sublayer_prefix(ck.config, layer, "attn"))
+        return _ExpertsBoundary(mesh, mod, ck.config["num_experts_per_tok"])
     raise NotImplementedError(f"implement stage: no device module for {step} yet")
 
 

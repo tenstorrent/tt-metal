@@ -96,6 +96,18 @@ TABLE = {
         "bf16). bfp8 gives rel 0.0052 vs the fp32 step on the layer-3 golden (worst column 0.024); bf16 is the "
         "precision the component gate models for an op step",
     ),
+    "EXPERTS_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the routed experts' w1 / w2 matmuls (tt/experts.py)",
+    ),
+    "EXPERTS_FP32_ACC": Setting(True, (True, False), "ENGINEER rule 7: fp32 accumulation in the routed experts"),
+    "EXPERTS_MAX_TOKENS": Setting(
+        0,
+        None,
+        "rows each local expert's extract / FFN runs over (a multiple of 32); 0: the worst case SP x the SP row's "
+        "tokens (5120 at chunk 5120), never drops a token. Smaller is faster and drops an expert's rows past it",
+    ),
 }
 
 MAX_PRECISION = {
@@ -116,6 +128,8 @@ MAX_PRECISION = {
     "LATENT_FIDELITY": "HiFi4",
     "LATENT_FP32_ACC": True,
     "LATENT_WEIGHT_DTYPE": "bfloat16",
+    "EXPERTS_FIDELITY": "HiFi4",
+    "EXPERTS_FP32_ACC": True,
 }
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)
