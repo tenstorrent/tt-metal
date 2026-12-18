@@ -1,0 +1,360 @@
+"""Fused pre-attention decode program (P1): QKV projection + per-head q/k/v RMSNorm + rope, one program per chip.
+
+Input: x [TH, 3840] bf16 ([TH, 32] tiles, the previous layer's residual copy; the input RMSNorm gamma is folded
+into Wqkv and its 1/rms cancels in the per-head norms). Outputs (per user b < B, head-transposed): q [1, B, 8, hd],
+k [1, B, nkv, hd], v [1, B, nkv, hd], bf16, height-sharded one user per core as the stock paged cache update and
+SDPA decode ops expect.
+
+Work split: the per-chip projection's output column tiles are grouped in rope pairs (tile j, j + hd/64 of one
+head) = units; units are dealt to 24 workers (3 per DRAM bank, same cores as P4), each streaming its weight
+columns from its own bank. Per-head sums of squares are reduced on R (fp32) and multicast back as rinv tiles.
+"""
+import struct
+
+import torch
+
+import ttnn
+
+from .post_attn import F_CORE, NW, R_CORE, RECT, bank_stack, ring_geometry, upload_bank_stacked, workers
+from .smm import crs
+
+KDIR = "models/autoports/google_gemma_4_12b_it/tt/kernels"
+KTX = 120
+MAXU = 4
+(CB_X, CB_W, CB_Y, CB_SQ, CB_ONES, CB_PSUM, CB_RINV, CB_GAM, CB_COS, CB_SIN, CB_Z, CB_OUT, CB_SLOT, CB_POS) = range(14)
+SEM_IN, SEM_RP, SEM_RINV = range(3)
+KIND_Q, KIND_K, KIND_V, KIND_KV = range(4)
+
+
+def f32_bits(v):
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def plan(glob, hd, nq=8, nkv=4):
+    """Units (kind, head-in-tensor, pair, rinv index) dealt to workers bank by bank.
+    sliding: rinv heads q0..7, k0..3, v0..3 (16); global: q0..7, kv (9)."""
+    half = hd // 64
+    heads = [(KIND_Q, h) for h in range(nq)]
+    if glob:
+        heads.append((KIND_KV, 0))
+    else:
+        heads += [(KIND_K, h) for h in range(nkv)] + [(KIND_V, h) for h in range(nkv)]
+    units = [(kind, h, p, ri) for ri, (kind, h) in enumerate(heads) for p in range(half)]
+    ws, banks = workers()
+    per_bank = len(units) // 8
+    assert per_bank * 8 == len(units)
+    assign = [[] for _ in range(NW)]
+    for b in range(8):
+        bw = [i for i in range(NW) if banks[i] == b]
+        bu = units[b * per_bank : (b + 1) * per_bank]
+        sizes = [len(bu) // len(bw) + (1 if i < len(bu) % len(bw) else 0) for i in range(len(bw))]
+        o = 0
+        for i, n in zip(bw, sizes):
+            assign[i] = bu[o : o + n]
+            o += n
+    assert max(len(a) for a in assign) <= MAXU
+    # slots: one per (worker, touched head)
+    slots, head_slots = [], {}
+    for w in range(NW):
+        touched = []
+        for u in assign[w]:
+            if u[3] not in touched:
+                touched.append(u[3])
+        assert len(touched) <= 2
+        sl = []
+        for ri in touched:
+            head_slots.setdefault(ri, []).append(len(slots) + len(sl))
+            sl.append(len(slots) + len(sl))
+        slots.extend(sl)
+        assign[w] = (assign[w], touched, sl)
+    # each head's slots must be contiguous for the reducer
+    order = []
+    for ri in range(len(heads)):
+        order += head_slots[ri]
+    remap = {old: new for new, old in enumerate(order)}
+    out = []
+    for w in range(NW):
+        us, touched, sl = assign[w]
+        out.append((us, touched, [remap[s] for s in sl]))
+    red = []
+    o = 0
+    for ri in range(len(heads)):
+        red.append((o, len(head_slots[ri])))
+        o += len(head_slots[ri])
+    return out, red, len(heads), len(slots)
+
+
+def column_index(kind, h, j, glob, hd, nq=8, nkv=4):
+    tph = hd // 32
+    if kind == KIND_Q:
+        return h * tph + j
+    if kind in (KIND_K, KIND_KV):
+        return nq * tph + h * tph + j
+    return (nq + nkv) * tph + h * tph + j
+
+
+class PreAttnWeights:
+    """Device weights of one layer's pre-attention part, both chips, plus its norm gammas."""
+
+    def __init__(self, mesh, lw_per_chip, cfg, layer, wdtype=ttnn.bfloat8_b):
+        self.glob = cfg.is_global(layer)
+        self.hd = cfg.head_dim(layer)
+        self.wdtype = wdtype
+        self.plan, self.red, self.nh, self.nslot = plan(self.glob, self.hd)
+        half = self.hd // 64
+        _, banks = workers()
+        stacks = []
+        offs = tpb = None
+        for lw in lw_per_chip:
+            w = torch.cat([lw["wq"], lw["wk"]] + ([] if self.glob else [lw["wv"]]), dim=1)
+            seqs = []
+            for us, _, _ in self.plan:
+                cols = []
+                for kind, h, p, _ in us:
+                    for j in (p, p + half):
+                        c = column_index(kind, h, j, self.glob, self.hd)
+                        cols.append(w[:, c * 32 : (c + 1) * 32])
+                seqs.append(torch.cat(cols) if cols else torch.zeros(0, 32))
+            st, offs, tpb = bank_stack(seqs, banks)
+            stacks.append(st)
+        self.offs, self.tpb = offs, tpb
+        self.w = upload_bank_stacked(mesh, stacks, wdtype, tpb)
+        self._mesh = mesh
+        self._g = torch.cat([lw_per_chip[0]["q_norm"], lw_per_chip[0]["k_norm"]])
+        self._gam = {}
+
+    def gam(self, th):
+        """[th, 2*hd] rows replicated: q_norm | k_norm, [th, 32] tiles."""
+        if th not in self._gam:
+            self._gam[th] = ttnn.from_torch(
+                self._g[None].expand(th, -1).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                tile=ttnn.Tile([th, 32]),
+                device=self._mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self._mesh),
+            )
+        return self._gam[th]
+
+
+def rope_table(mesh, cos, sin):
+    """Per-position rows [cos(hd/2) | sin(hd/2)] fp32 (both halves of the HF tables are equal), ROW_MAJOR DRAM."""
+    hd = cos.shape[1]
+    t = torch.cat([cos[:, : hd // 2], sin[:, : hd // 2]], dim=1).contiguous()
+    return ttnn.from_torch(
+        t,
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+def user_cores(mesh, batch):
+    """Cores of the height-sharded q/k/v (one user per core, row-major prefix of the grid, as SDPA decode)."""
+    grid = mesh.compute_with_storage_grid_size()
+    return ttnn.num_cores_to_corerangeset(batch, grid, row_wise=True), [(i % grid.x, i // grid.x) for i in range(batch)]
+
+
+def qkv_out_tensors(mesh, batch, nq, nkv, hd):
+    shard_grid, _ = user_cores(mesh, batch)
+    mem = ttnn.create_sharded_memory_config(
+        (32, hd), shard_grid, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+    )
+
+    def mk(nh):
+        return ttnn.from_torch(
+            torch.zeros(1, batch, nh, hd),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=mem,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    return mk(nq), mk(nkv), mk(nkv)
+
+
+def build_program(
+    mesh,
+    W: PreAttnWeights,
+    x,
+    rope,
+    pos,
+    q,
+    k,
+    v,
+    batch,
+    th,
+    block_tiles=20,
+    num_bufs=12,
+    fidelity=ttnn.MathFidelity.HiFi2,
+):
+    assert th in (1, 2, 4, 8, 16, 32) and 1 <= batch <= min(th, 16)
+    ws, banks = workers()
+    hd = W.hd
+    t16, t32 = th * 64, th * 128
+    gam = W.gam(th)
+    tb, bt, nbuf, page_bytes, pages = ring_geometry(W.wdtype, block_tiles, num_bufs)
+
+    (rx0, ry0), (rx1, ry1) = RECT
+    rect = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(rx0, ry0), ttnn.CoreCoord(rx1, ry1))})
+    n_rect = (rx1 - rx0 + 1) * (ry1 - ry0 + 1)
+    wcrs = crs(ws)
+    fcrs, rcrs = crs([F_CORE]), crs([R_CORE])
+    v_ = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
+    m0, m1 = v_((rx0, ry0)), v_((rx1, ry1))
+    rv = v_(R_CORE)
+    _, ucores = user_cores(mesh, batch)
+    uv = [v_(c) for c in ucores]
+    tdesc = ttnn.TileDescriptor(th, 32)
+
+    def cbd(cb_id, dtype, page, n, cores, tiny=True):
+        fmt = (
+            ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page, tile=tdesc)
+            if tiny
+            else ttnn.CBFormatDescriptor(buffer_index=cb_id, data_format=dtype, page_size=page)
+        )
+        return ttnn.CBDescriptor(total_size=page * n, core_ranges=cores, format_descriptors=[fmt])
+
+    bf, f32 = ttnn.bfloat16, ttnn.float32
+    nt = 2 * MAXU
+    cbs = [
+        cbd(CB_X, bf, t16, KTX, rect.merge(fcrs)),
+        cbd(CB_W, W.wdtype, tb, bt * nbuf, wcrs, tiny=False),
+        cbd(CB_Y, f32, t32, nt, wcrs),
+        cbd(CB_SQ, f32, t32, nt, wcrs),
+        cbd(CB_ONES, bf, 2048, 1, wcrs, tiny=False),
+        cbd(CB_PSUM, f32, t32, 2, wcrs),
+        cbd(CB_RINV, f32, t32, W.nh, rect.merge(rcrs)),
+        cbd(CB_GAM, bf, t16, nt, wcrs),
+        cbd(CB_COS, f32, t32, MAXU, wcrs),
+        cbd(CB_SIN, f32, t32, MAXU, wcrs),
+        cbd(CB_Z, f32, t32, 2, wcrs),
+        cbd(CB_OUT, bf, t16, 4, wcrs),
+        cbd(CB_SLOT, f32, t32, W.nslot, rect.merge(rcrs)),
+        cbd(CB_POS, ttnn.uint32, 64, 1, wcrs, tiny=False),
+    ]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rect.merge(fcrs).merge(rcrs), initial_value=0) for i in range(3)]
+    ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
+
+    rd_rt, wr_rt, cp_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    ucoords = []
+    for c in uv:
+        ucoords += [c.x, c.y]
+    for i, c in enumerate(ws):
+        us, touched, sl = W.plan[i]
+        ntiles = 2 * KTX * len(us)
+        assert ntiles % bt == 0
+        rd_rt[c[0]][c[1]] = [banks[i], (banks[i] + i) & 3, 1, W.w.buffer_address() + W.offs[i] * tb, ntiles // bt]
+        wr = [len(us), rv.x, rv.y, gam.buffer_address(), rope.buffer_address(), pos.buffer_address()]
+        wr += [q.buffer_address(), k.buffer_address(), v.buffer_address(), len(touched)] + sl
+        for kind, h, p, _ in us:
+            wr += [kind, h, p]
+        wr_rt[c[0]][c[1]] = wr + ucoords
+        cp = [len(us), len(touched)]
+        for kind, h, p, ri in us:
+            cp += [kind, ri, touched.index(ri)]
+        cp_rt[c[0]][c[1]] = cp
+
+    wr_ct = [CB_X, CB_ONES, CB_GAM, CB_COS, CB_SIN, CB_PSUM, CB_RINV, CB_OUT, CB_SLOT, CB_POS]
+    wr_ct += [th, batch, W.nh, hd, SEM_IN, SEM_RP, SEM_RINV, KTX] + ta(gam) + ta(rope) + ta(pos)
+    cp_ct = [CB_X, CB_W, CB_Y, CB_SQ, CB_ONES, CB_PSUM, CB_RINV, CB_GAM, CB_COS, CB_SIN, CB_Z, CB_OUT, bt, W.nh, KTX]
+    hub_ct = [CB_X, KTX, SEM_IN, th] + ta(x)
+    hub_rt = ttnn.RuntimeArgs()
+    hub_rt[F_CORE[0]][F_CORE[1]] = [x.buffer_address(), m0.x, m0.y, m1.x, m1.y, n_rect]
+    red_ct = [CB_SLOT, CB_RINV, SEM_RP, SEM_RINV, W.nslot, W.nh, th]
+    red_rt = ttnn.RuntimeArgs()
+    red_rt[R_CORE[0]][R_CORE[1]] = [m0.x, m0.y, m1.x, m1.y, n_rect]
+    redc_ct = [CB_SLOT, CB_RINV, W.nslot, W.nh, f32_bits(1.0 / hd), f32_bits(1e-6)]
+    redc_rt = ttnn.RuntimeArgs()
+    redc_rt[R_CORE[0]][R_CORE[1]] = [x for pr in W.red for x in pr]
+
+    DM = ttnn.DataMovementConfigDescriptor
+    P0, P1 = ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1
+    N0, N1 = ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default
+    FILE = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    cfg_c = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True, math_approx_mode=False)
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p4_reader.cpp",
+            source_type=FILE,
+            core_ranges=wcrs,
+            compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_POS],
+            runtime_args=rd_rt,
+            config=DM(processor=P1, noc=N0),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p1_writer.cpp",
+            source_type=FILE,
+            core_ranges=wcrs,
+            compile_time_args=wr_ct,
+            runtime_args=wr_rt,
+            config=DM(processor=P0, noc=N1),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p1_compute.cpp",
+            source_type=FILE,
+            core_ranges=wcrs,
+            compile_time_args=cp_ct,
+            runtime_args=cp_rt,
+            config=cfg_c,
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p1_hub.cpp",
+            source_type=FILE,
+            core_ranges=fcrs,
+            compile_time_args=hub_ct,
+            runtime_args=hub_rt,
+            config=DM(processor=P0, noc=N1),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p1_red_dm.cpp",
+            source_type=FILE,
+            core_ranges=rcrs,
+            compile_time_args=red_ct,
+            runtime_args=red_rt,
+            config=DM(processor=P0, noc=N1),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=f"{KDIR}/p1_red_compute.cpp",
+            source_type=FILE,
+            core_ranges=rcrs,
+            compile_time_args=redc_ct,
+            runtime_args=redc_rt,
+            config=cfg_c,
+        ),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+
+
+def reference(x, lw, cfg, layer, pos, eps=1e-6):
+    """fp32 reference of one chip's q, k, v [B, nh, hd] for hidden rows x [B, 3840] at positions pos [B]
+    (includes the input norm's 1/rms that the device drops; gammas are folded in lw)."""
+    from ..weights import rope_tables
+
+    glob = cfg.is_global(layer)
+    hd = cfg.head_dim(layer)
+    r = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    xn = x * r
+    B = x.shape[0]
+
+    def rms(t, w=None):
+        y = t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + eps)
+        return y if w is None else y * w
+
+    cos, sin = rope_tables(cfg, "global" if glob else "sliding", int(pos.max()) + 1)
+    c, s = cos[pos][:, None], sin[pos][:, None]
+
+    def rope(t):
+        h = t.shape[-1] // 2
+        return t * c + torch.cat([-t[..., h:], t[..., :h]], -1) * s
+
+    q = rope(rms((xn @ lw["wq"]).view(B, -1, hd), lw["q_norm"]))
+    kp = (xn @ lw["wk"]).view(B, -1, hd)
+    vp = kp if glob else (xn @ lw["wv"]).view(B, -1, hd)
+    k = rope(rms(kp, lw["k_norm"]))
+    v = rms(vp)
+    return q, k, v
