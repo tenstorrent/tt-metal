@@ -160,10 +160,19 @@ def gdp_prefill(w: GdpPrefillWeights, h, state: GdpState, slot: int, start_pos: 
     gdr_kwargs = dict(gdr_kwargs or {})
     if gdr_kwargs.pop("recurrence", RECURRENCE) == "chunked":
         mark("gates")
-        if os.environ.get("GDP_CHUNK_SYNC") == "1":
-            for nm, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
-                print(f"[chunked] in {nm} {tuple(t.shape)} {t.dtype} {t.layout} {t.memory_config()}", flush=True)
+        dump = os.environ.get("GDP_CHUNK_DUMP")  # debug: inputs, chunked and op outputs of chip 0 -> torch file
+        if dump:
+            d0 = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).float()  # noqa: E731
+            rec = {nm: d0(t) for nm, t in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta))}
+            rec["s0"] = d0(state.rec)[slot] if start_pos else None
+            rec["T"], rec["start_pos"] = T, start_pos
         o = _chunked(mesh)(q, k, v, g, beta, state, slot, start_pos, timer=mark)
+        if dump:
+            rec["o"] = d0(o)
+            rec["s1"] = d0(state.rec)[slot]
+            n = len([f for f in os.listdir(dump) if f.endswith(".pt")])
+            torch.save(rec, os.path.join(dump, f"call{n:02d}.pt"))
+            print(f"[chunked] dumped call{n:02d} T={T} start {start_pos}", flush=True)
         return _finish(w, proj, o, new_hist, state, slot, T, mark)
     g = ttnn.reshape(ttnn.slice(g, (0, 0, 0, 0), (1, 1, T, 18)), (1, 3 * T, H6))
     beta = ttnn.reshape(ttnn.slice(beta, (0, 0, 0, 8), (1, 1, T, 26)), (1, 3 * T, H6))
