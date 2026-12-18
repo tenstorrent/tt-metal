@@ -1074,3 +1074,44 @@ projection from 6883.11 to 6794.46 s. At 1.25 times prompt length
 the projected benefit was 82.31 s. At 1.50 times length both workloads
 exceeded the physical pool, so their 18.68 s difference excludes
 actual preemption and replay. CPU review took 0.01 agent h.
+
+### Served T1024 suffix check
+
+Job 1797605333 used `serving.check_turns --load-log` on 1797570113,
+with `--prefill-1024`, the 2048-token scheduler slice, 149 KiB
+dispatch ring, 32 snapshots, eight users, 131072 context and 524288 KV.
+After B8 capture 58359808 of 80019456 trace bytes were occupied per
+chip, with 1422538752 DRAM bytes free. All 40 warm requests matched the
+40 cold requests and both sets matched job 1797599075 by prompt SHA256
+and all 820 generated tokens. The warm passes restored 144640 tokens,
+computed 98844 and saved 83 snapshots without skips. Peak decode was
+eight. The server sampled all 80 first tokens and all 912 decode
+steps on device.
+
+The warm client interval fell from 26.275 to 24.675 s and the cold
+interval from 49.779 to 47.611 s. Summed host intervals for warm
+prefill calls fell from 18.529 to 16.176 s. These are whole-run
+comparisons across revisions and slightly different batch schedules,
+including 16 vs 17 warm suffixes of 513–1024 tokens. Use the isolated
+extension timings above for the T1024 effect. CPU comparison and review
+took 0.02 agent h.
+
+### Evaluator profiles
+
+Estimated 0.06 agent h. Implementation and 81 CPU checks took 0.04 agent h.
+Only `serving.evaluate` applies these defaults. The public launcher,
+API checks and probe geometry are unchanged.
+
+| Tasks | Users | Context | Requested KV | Chunk | Snapshots | Prompt traces | Trace MB |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| SWE easy, hard, short, 10 and 100 | 8 | 131072 | 524288 | 2048 | 32 | 128, 512, 1024, 2048 | 80 |
+| GPQA 10 and 198 | 16 | 73728 | 589312 | 4096 | 0 | through 4096 with 16-way packing | 192 |
+
+Explicit options win. For the SWE control use `--no-prefill-1024`. A
+smaller explicit trace budget or scheduler slice of 512 tokens or less
+also suppresses the automatic intermediate trace. Explicit cold packing,
+a KV pool beyond the snapshot budget or a scheduler slice shorter than
+one page disables automatic snapshots. Select `--prefix-slots 0` for a
+cold control. Explicit incompatible options still fail launch checks.
+The tests resolve each task's recorded flags through the server CLI
+without starting a server, including old profiles and the 64 MB control.

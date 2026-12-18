@@ -136,19 +136,27 @@ inline void ingest_keys(uint32_t buf, uint32_t score, uint32_t output) {
     const auto addresses = words(buf + 4096);
     const auto data = words(score);
     auto pairs = words(output);
-    // One read from each of the eight DRAM banks yielded four
-    // successive 256-byte vectors. Restore the original token order.
+    // A row-major page arrives as eight banks of four vectors.
+    // A tiled page already has chronological columns within each face.
     for (uint32_t offset = 0; offset < 4; ++offset) {
         for (uint32_t face = 0; face < 2; ++face) {
             uint32_t key[4], bin[4];
 #pragma GCC unroll 4
             for (uint32_t i = 0; i < 4; ++i) {
+#ifdef TILED_DIGITS
+                key[i] = key_bits(data[face * 256 + offset * 4 + i]);
+#else
                 key[i] = key_bits(data[face * 256 + i * 4 + offset]);
+#endif
             }
 #pragma GCC unroll 4
             for (uint32_t i = 0; i < 4; ++i) {
                 bin[i] = addresses[key[i] >> 21];
+#ifdef TILED_DIGITS
+                pairs[(face * 16 + offset * 4 + i) * 2] = key[i];
+#else
                 pairs[(offset * 8 + face * 4 + i) * 2] = key[i];
+#endif
             }
 #pragma GCC unroll 4
             for (uint32_t i = 0; i < 4; ++i) {

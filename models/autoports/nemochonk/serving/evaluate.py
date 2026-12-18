@@ -14,7 +14,8 @@ from urllib.request import Request, urlopen
 from ..eval import gpqa
 from ..eval.common import SAMPLING, dump, snapshot
 from ..reference.fp32 import snapshot_path
-from ..tt.cache_size import CacheSize, default_tokens, feature_flags, prefix_features
+from ..tt.cache_size import BLOCK, CacheSize, default_tokens, feature_flags, prefix_features
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, TRACE_BYTES_4096
 from .check_server import server
 from .launch import NAME
 from .launch import options as launch_options
@@ -192,25 +193,56 @@ def harness(args, base):
         subprocess.run([*command, "execute", "agent", "--out", str(output)], check=True, env=env)
 
 
+def task_defaults(args):
+    """Apply task-specific settings only to omitted CLI options."""
+    swe, science = args.task.startswith("swe"), args.task.startswith("gpqa")
+    if args.users is None:
+        args.users = 8 if swe else 16 if science else 4
+    if args.context is None:
+        args.context = 131072 if swe else 73728
+    if args.chunk is None:
+        args.chunk = 2048 if swe else 4096 if science else 128
+    if args.kv_tokens is None:
+        if science and not args.prefix_slots:
+            # Leave one guard page per user within the 589824-slot BF16 limit.
+            args.kv_tokens = max(args.context, min(args.users * args.context, 589312))
+        else:
+            args.kv_tokens = default_tokens(args.users, args.context)
+    if args.prefix_slots is None:
+        # Explicit cold packing or a larger pool can exclude snapshots.
+        fit = CacheSize(args.kv_tokens, args.users).prefix_allowed
+        args.prefix_slots = 32 if swe and fit and args.chunk >= BLOCK and not args.pack_prefill else 0
+    if args.prefill_1024 is None:
+        # Preserve explicit trace budgets sized for the older APC control.
+        base = TRACE_BYTES_4096[0] if args.prefill_4096 else DEFAULT_TRACE_BYTES
+        fits = args.trace_bytes is None or args.trace_bytes >= base + 16_000_000
+        args.prefill_1024 = bool(swe and args.prefix_slots and args.chunk > 512 and fits)
+
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    settings(p, users=4, context=73728)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="SWE defaults to B8, context 131072, 32 snapshots and 2048-token chunks with a 1024-row trace. "
+        "GPQA defaults to B16, context 73728, 589312 KV tokens and 4096-token chunks.",
+    )
+    settings(p, users=None)
     p.add_argument(
         "task", choices=["probe", "gpqa10", "gpqa198", "swe-easy", "swe-hard", "swe-short", "swe10", "swe100"]
     )
     prefix_features(p, served=True)
-    p.add_argument("--prefix-slots", type=int, choices=range(33), default=0, help="Opt into model-owned GDP snapshots")
+    p.add_argument("--prefix-slots", type=int, choices=range(33), help="Model-owned GDP snapshots, 0 disables reuse")
+    p.add_argument("--no-prefill-1024", action="store_false", dest="prefill_1024", help="Skip the SWE 1024-row trace")
+    p.set_defaults(chunk=None, prefill_1024=None)
     p.add_argument("--swe-images", type=Path, help="Use the qualified SWE image manifest, with digest checks")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
     args = p.parse_args()
+    task_defaults(args)
     if args.swe_images and not args.task.startswith("swe"):
         p.error("--swe-images applies only to SWE tasks")
     if args.task.startswith("swe") and not args.swe_python:
         p.error("Select the dedicated SWE interpreter with --swe-python")
     if args.task.startswith("gpqa") and args.context <= gpqa.GENERATION_CAP:
         p.error("GPQA needs input room plus the configured 65,536 output tokens")
-    if args.kv_tokens is None:
-        args.kv_tokens = default_tokens(args.users, args.context)
     notices = Path("steps.jsonl")
     if feature_flags(args) and not args.prefix_slots:
         p.error("Select --prefix-slots to enable model snapshots")

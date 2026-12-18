@@ -1823,3 +1823,13 @@ aligned reads and a 32-byte skip for odd positions. Host tests passed
 4096 shuffled refinement batches and 100000 band-screened pages,
 including tails, signed zero and negative scores. The device probe
 checks all selected positions and outputs against row-major keys.
+
+Tiled tp_digits decode compatibility, estimate 0.06 h, actual 0.02 h.
+At 1M an index worker processes 128 pages with a 24.27 µs math floor,
+and a TP4 shard requires 131.07 µs DRAM time. The 1199→637 cycle
+microprobe difference applied to every page would amount to 53.29 µs
+per worker, but it used eight queries and earlier tiled decode showed
+little improvement. The aim here is to preserve the decode selector
+when testing tiled prefill. The 64-thread-per-rank host harness
+matched all 2048 selected positions in order on 9668605 scores,
+including ties, partial pages and the transition at 65536 tokens.

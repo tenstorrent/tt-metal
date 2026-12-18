@@ -251,3 +251,11 @@ Run `tt.audit tt.terminal.check_sharded --parallel-readout
 The check measures both sharded variants against the serial reference
 and keeps the contiguous embedding control. The native path remains
 disabled in the serving model until device comparison.
+
+Job 1797605638 passed eager and traced B16 sharded comparisons, including
+the three independent layer-70 residuals. All four ranks matched bitwise
+on BF16 normalization and FP32 logits. The BFP8 head measured 660.354 µs
+serial, 584.443 µs in two groups of eight, and 572.280 µs in one group
+of sixteen. The DRAM floor is 417.792 µs, leaving 154.488 µs. The
+12.163 µs paired saving is 2.1% of head time. The native sixteen-row
+layout stays opt-in pending an end-to-end check. Review took 0.01 agent h.

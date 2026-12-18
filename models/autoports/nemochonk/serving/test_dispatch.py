@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from ..tt.cache_size import CacheSize
 from ..tt.dispatch import ring_option, worker_l1_size
 from .adapter import NemoChonkForCausalLM
 from .launch import command, options
@@ -320,8 +321,8 @@ class TestDispatch(unittest.TestCase):
             patch.object(check_long, "load_turns", return_value=[{}, {}]),
         ):
             for module, argv in (
-                (evaluate, ["gpqa10"]),
-                (evaluate, ["swe100", "--swe-python", "python"]),
+                (evaluate, ["gpqa10", "--chunk", "128", "--kv-tokens", "524288"]),
+                (evaluate, ["swe100", "--swe-python", "python", "--chunk", "128", "--prefix-slots", "0"]),
                 (check_model, ["goldens"]),
                 (check_api, ["home"]),
                 (api_diagnostics, []),
@@ -342,7 +343,7 @@ class TestDispatch(unittest.TestCase):
                         (explicit.kv_tokens, explicit.pack_prefill, explicit.trace_bytes), (526336, 0, 64000000)
                     )
             for module, argv, slots in (
-                (evaluate, ["swe10", "--swe-python", "python", "--prefix-slots", "16"], 16),
+                (evaluate, ["swe10", "--swe-python", "python", "--prefix-slots", "16", "--chunk", "128"], 16),
                 (check_prefix, ["goldens"], 2),
                 (check_long, ["--load-log", "replies", "--replay-only"], 16),
             ):
@@ -384,6 +385,64 @@ class TestDispatch(unittest.TestCase):
                     evaluate.main()
                 call.assert_called_once()
 
+    def test_eval_task_profiles(self):
+        from . import evaluate
+
+        class Captured(Exception):
+            pass
+
+        def capture(task, *extra):
+            argv = ["evaluate", task, *extra]
+            if task.startswith("swe"):
+                argv.extend(["--swe-python", "python"])
+            with (
+                patch("sys.argv", argv),
+                patch.object(evaluate, "gpqa_prompt_lengths", return_value=[78, 2831]),
+                patch.object(evaluate, "server", side_effect=Captured) as server,
+                self.assertRaises(Captured),
+            ):
+                evaluate.main()
+            flags = server.call_args.args[0]
+            for name in ("--users", "--context", "--kv-tokens", "--chunk", "--pack-prefill", "--trace-bytes"):
+                self.assertEqual(flags.count(name), 1)
+            self.assertEqual("--log-token-ids" in flags, task in ("swe-short", "swe-easy", "swe-hard"))
+            return options(flags)
+
+        for task in ("swe-easy", "swe-hard", "swe-short", "swe10", "swe100", "gpqa10", "gpqa198", "probe"):
+            with self.subTest(task=task):
+                cfg = capture(task)
+                profile = (
+                    cfg.users,
+                    cfg.context,
+                    cfg.kv_tokens,
+                    cfg.chunk,
+                    cfg.prefix_slots,
+                    cfg.pack_prefill,
+                    cfg.prefill_1024,
+                    cfg.prefill_4096,
+                    cfg.trace_bytes,
+                )
+                if task.startswith("swe"):
+                    self.assertEqual(profile, (8, 131072, 524288, 2048, 32, 0, True, False, 80000000))
+                    self.assertTrue(cfg.prefix_prompt_only)
+                elif task.startswith("gpqa"):
+                    self.assertEqual(profile, (16, 73728, 589312, 4096, 0, 16, False, True, 192000000))
+                else:
+                    self.assertEqual(profile, (4, 73728, 294912, 128, 0, 4, False, False, 96000000))
+                self.assertTrue(cfg.device_prefill)
+                self.assertFalse(CacheSize(cfg.kv_tokens, cfg.users).compact)
+        for args in (["--trace-bytes", "64000000"], ["--no-prefill-1024"], ["--chunk", "128"]):
+            cfg = capture("swe-short", *args)
+            self.assertEqual((cfg.prefill_1024, cfg.prefix_slots, cfg.trace_bytes), (False, 32, 64000000))
+        self.assertEqual(capture("swe100", "--prefix-slots", "0").prefix_slots, 0)
+        self.assertEqual(capture("swe100", "--chunk", "16").prefix_slots, 0)
+        self.assertEqual(capture("swe100", "--pack-prefill", "4").prefix_slots, 0)
+        self.assertEqual(capture("swe100", "--kv-tokens", "589312").prefix_slots, 0)
+        self.assertEqual(capture("swe-short", "--prefill-4096").trace_bytes, 112000000)
+        self.assertEqual(capture("gpqa10", "--prefix-slots", "16").kv_tokens, 524288)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            capture("swe100", "--trace-bytes", "64000000", "--prefill-1024")
+
     def test_long_launch_flags(self):
         from . import evaluate
 
@@ -410,10 +469,10 @@ class TestDispatch(unittest.TestCase):
             (gpqa, 2048, 16, False, 160),
             (gpqa, 4096, 16, True, 192),
             ([*gpqa, "--pack-prefill", "4", "--no-prefill-4096", "--trace-bytes", "96000000"], 2048, 4, False, 96),
-            (swe, 2048, 0, False, 64),
+            ([*swe, "--no-prefill-1024"], 2048, 0, False, 64),
             ([*swe, "--prefill-1024"], 2048, 0, False, 80),
-            (swe, 4096, 0, False, 64),
-            ([*swe, "--prefill-4096"], 4096, 0, True, 96),
+            ([*swe, "--no-prefill-1024"], 4096, 0, False, 64),
+            ([*swe, "--prefill-4096", "--no-prefill-1024"], 4096, 0, True, 96),
         ):
             with (
                 self.subTest(flags=args, chunk=chunk),

@@ -181,7 +181,9 @@ def bind(
         assert tp_digits and table.shape[-1] * block_size <= 1048576
         cache_options.append(("TP_BITMAP", "1"))
     if digits:
-        assert not cache.TILED_INDEX
+        if cache.TILED_INDEX:
+            assert tp_digits and not (stream or bitmap)
+            cache_options.append(("TILED_DIGITS", "1"))
         cache_options.append(("DIGIT_LOOKUP", "1"))
     if tags:
         assert table.shape[-1] * block_size <= (1048576 if tp_digits else 131072)
