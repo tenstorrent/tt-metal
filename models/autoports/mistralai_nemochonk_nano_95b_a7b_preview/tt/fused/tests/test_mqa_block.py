@@ -114,13 +114,14 @@ def main():
                   wi=rm((B, 32), ttnn.bfloat16), kvnew=rm((B, 512), ttnn.bfloat16), kinew=rm((B, 128), ttnn.bfloat16),
                   pos=rm((1, 32), ttnn.int32, data=pos32), pt=rm((B, npt), ttnn.int32, data=ptm),
                   out=rm((B, 1024 * TP), ttnn.bfloat16, True), const=mqa_const(mesh))
+        # before the build: the interim mixer captures its P2 trace at build time (one run appends the row)
+        kv_before = [ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(cache.kv)]
         t0 = time.time()
         Mx = MqaMixerFused if a.fused else MqaMixer
         args_ = (W, io) if a.fused else (W, pw, io)
         mx = Mx(mesh, state, land, cache, *args_, max_ctx=npt * BS, gamma=gamma, read_logits=rl.tolist(),
                       placement=placement, ccl_core=ccl, relay_core=relay, parity=0, head="first")
         print(f"RES build {time.time() - t0:.1f}s; streamed MB/chip {mx.floor_bytes / 1e6:.2f}", flush=True)
-        kv_before = [ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(cache.kv)]
         state.write_x(X)
         Xin = state.read_x(0).double()
         mx.run()
