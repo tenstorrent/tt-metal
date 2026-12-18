@@ -109,3 +109,44 @@ change (prefix caching keeps states in DRAM anyway); not built.
   `wp` (j-major columns, K-major rows, interleaved tiles) and `wo` tensors: then there is no second copy.
 - Decode constants (`GdpDecode`): 156 KB per block.
 - State: 217 KB per slot per block (rec 192 KB + conv 25 KB) = 6.9 MB per slot for 32 blocks.
+
+## Measured (card lane, 1x2 mesh = heads 0..11; block 0, real text inputs; commit 816b3ba731c)
+**Decode accuracy** (device vs fp64 reference fed the same bf16 projections, 300 teacher-forced steps):
+S relative error per head max 2.8e-3 / median 1.6e-3 at steps 100, 200, 300 (flat: no drift); p relerr median
+1.9e-3, max 1.4e-2 (bf16 output; the max is one small-norm head). Batch 1 and 16 identical. Matches the CPU
+emulation of tf32 FPU operands (bounded ~1.6e-3). Conv state bit-exact.
+
+**Decode time** (device profiler, per launch of the standalone program):
+
+| | batch 1 | batch 16 |
+|---|---|---|
+| device span | 37.2 us | 74 us |
+| host-timed per launch | 41 us | 90 us |
+| compute, x arrival -> p out (critical path in the fused layer) | ~15 us | ~15 us (one item per core) |
+| of which dense (conv, norms, selections) / gates / recurrence (R, G, Winv, U) / output gate+norm | 5.0 / 1.0-2.1 / 4.9 / 4.3 | same |
+| state update after p (off the critical path) | 3.1 us | 3.1 us |
+| standalone reader: state + conv prefetch before x / projection reads + item build | 15.5 / 1.3 + 4.7 us | 21 / 2.2 + 4.7 us |
+
+The standalone span is dominated by its reader (prefetch staging, the stand-in item build from a DRAM projection);
+in the fused block program the prefetch overlaps the projection streaming (~56 us of weights at 512 GB/s) and the
+producers write the item tile, so the stage adds ~15 us per GDP layer after the projection (x 32 layers ~0.5 ms
+per token). Floors: own DRAM traffic (state read+write, conv) 434 KB per chip per layer at batch 1 = 0.85 us,
+13.6 us at batch 16; compute floor of the item math is a few us: the gap is SFPU transcendental work on fp32 tiles
+and pack/unpack round trips (13 per item).
+
+**Prefill accuracy** (vs fp32 reference): y relerr 6.0e-3 (T=128), continuation 5.8e-3, state 8.4e-3 (of which
+7.7e-3 is chunk_gated_delta_rule itself vs exact math on the same bf16 inputs; phased/Horner variants the same;
+exact_state=False 1.0e-2), conv history bf16-exact of the device projection. Projection at HiFi4 (7.5e-4 vs the
+exact bf16 product; HiFi2 4.1e-3). Decode continuing from a prefilled state: p relerr median 2.2e-3.
+Chunked prefill [0,37)[37,38)[38,40)[40,200) vs one prefill: y 2.9e-3, state 1.7e-3, conv identical.
+
+**Prefill time** (ms per GDP layer per chip, synchronized stage marks):
+
+| T | total | proj | conv | gates | k/v expand | q expand | recurrence | o select | gate+norm | wo |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2048 | 3.07 | 0.71 | 0.22 | 0.29 | 0.13 | 0.22 | 1.53 | 0.17 | 0.31 | 0.14 |
+| 8192 | 12.45 | 2.71 | 0.72 | 0.74 | 1.12 | 1.47 | 5.36 | 0.52 | 0.96 | 0.40 |
+
+FPU floor (proj + wo at HiFi4, 152 TFLOP/s at 1.35 GHz; recurrence negligible): 0.42 ms at 2048, 1.7 ms at 8192.
+The recurrence (in-tree op, 3T serial expanded steps = 96 serial chunks per 1024 tokens) and the TILE re-layouts
+of the 3x expansion are most of the gap.
