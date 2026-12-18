@@ -449,7 +449,8 @@ def test_sparse_output_tile(device, th):
     assert list(y.tile.tile_shape) == [th, 32]
     y0 = amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc)
     assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(y0))
-    for bad in ([32 if th != 32 else 16, 32], [th, 64]):
+    # (a wider override, [th, 64], is not even constructible: ttnn.Tile raises "Tile size is not valid", QB2 291827)
+    for bad in ([32 if th != 32 else 16, 32],):
         with pytest.raises(ValueError, match="output_tile"):
             amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc, output_tile=ttnn.Tile(bad))
 
