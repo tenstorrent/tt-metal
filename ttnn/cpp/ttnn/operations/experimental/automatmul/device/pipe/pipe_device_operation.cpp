@@ -35,6 +35,7 @@
 #include "../amm_dram_audit.hpp"
 #include "../amm_hw.hpp"
 #include "../amm_unary.hpp"
+#include "../model/call_path.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "../arg_tables.hpp"
 #include "ttnn/operations/core/core.hpp"
@@ -146,7 +147,9 @@ std::vector<uint32_t> in1_rt(const PipeParams& a, uint32_t i, uint32_t o_addr, u
 }
 
 uint32_t nsem(const PipeParams& a) {
-    return (a.shape.form == PipeForm::Mcast && a.shape.in0 == In0Src::Interleaved) ? (a.shape.R + 31) / 32 : 0u;
+    return (a.shape.form == PipeForm::Mcast && a.shape.in0 == In0Src::Interleaved && !a.shape.in0_stream)
+               ? (a.shape.R + 31) / 32
+               : 0u;
 }
 
 // The program as a descriptor (the audit's form; the spec is lowered from it). Buffers are not attached (the output
@@ -162,7 +165,7 @@ ProgramDescriptor build_descriptor(
     // in0: the activation, resident (NB blocks of [MR][KB])
     {
         CBDescriptor d;
-        d.total_size = s.NB * s.MR * s.KB * s.a_tb;
+        d.total_size = (s.in0_stream ? 2u : s.NB) * s.MR * s.KB * s.a_tb;
         d.core_ranges = wk;
         d.format_descriptors.push_back(cbfmt(kIn0, a_fmt, s.a_tb));
         pd.cbs.push_back(std::move(d));
@@ -233,7 +236,8 @@ ProgramDescriptor build_descriptor(
                                 0u,
                                 uint32_t(s.in0_dram),
                                 s.in0 == In0Src::Shards ? s.in0_sw : s.NB * s.KB,
-                                std::max(1u, s.in0_shards)};
+                                std::max(1u, s.in0_shards),
+                                uint32_t(s.in0_stream)};
     }
     for (uint32_t i = 0; i < s.R; ++i) {
         k0.runtime_args.emplace_back(attrs.workers[i], in0_rt(attrs, dev, i, a_addr));
@@ -272,7 +276,7 @@ ProgramDescriptor build_descriptor(
     ck.core_ranges = wk;
     const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
     ck.compile_time_args = {kIn0, kIn1, s.untilize ? kTl : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
-                            1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
+                            s.in0_stream ? 0u : 1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
         ck.runtime_args.emplace_back(attrs.workers[i], std::vector<uint32_t>{1u, 0u, 0u, 0u, s.ring_order ? i : 0u});
     }
@@ -784,6 +788,34 @@ Tensor pipe_matmul(
     }
     s.fid = fid_of(fidelity_name);
     s.dst32 = dst_fp32;
+    {
+        // GCB4: the L1 the program's CBs take on a worker (the relay aliases the pipes' rings; a sharded output is the
+        // output tensor), against what the caller's L1 tensors leave (cost::cb_room_from_allocator). mcast_in0 whose
+        // resident M x K does not fit streams it (in0_stream); gather_in0's ring needs every shard resident (as
+        // tt-metal's, whose ring holds the shards in L1 too)
+        const bool d32 = hw::dst_fp32(s.dst32, s.epi.fp32_out());
+        const uint64_t blk = uint64_t(s.MR) * s.KB * s.a_tb;
+        const uint64_t outb = uint64_t(s.MR) * s.W * s.o_tb;
+        uint64_t rest = (s.out_sharded ? 0 : outb) + (s.untilize ? outb : 0) +
+                        (s.MR * s.W > 8 || s.bias ? uint64_t(s.MR) * s.W * hw::part_tile_bytes(32, d32) : 0) +
+                        (s.bias ? uint64_t(s.W) * s.b_tb : 0);
+        const uint64_t room = cost::cb_room_from_allocator(dev);
+        if (blk * s.NB + rest > room) {
+            if (s.form == PipeForm::Gather) {
+                refuse("gather_in0: the ring's " + std::to_string(s.NB) + " activation shards (" +
+                       std::to_string(blk * s.NB) + " B) and the program's other buffers do not fit the " +
+                       std::to_string(room) + " B of L1 the device leaves");
+            }
+            if (blk * 2 + rest > room) {
+                refuse("mcast_in0: two activation blocks (" + std::to_string(2 * blk) + " B) and the program's other "
+                       "buffers do not fit the " + std::to_string(room) + " B of L1 the device leaves");
+            }
+            s.in0_stream = true;
+        }
+        if (debug::get("PIPE_STREAM") == std::optional<std::string>("1") && s.form == PipeForm::Mcast) {
+            s.in0_stream = true;  // test hook: the streamed activation at any size
+        }
+    }
     const auto key = hw::act_key(activation);
     if (hw::is_pair(key)) {
         refuse("SwiGLU needs automatmul's paired weight; the pipes deliver tt-metal's");
@@ -842,7 +874,7 @@ Tensor pipe_matmul(
                        uint64_t(s.epi.idt), uint64_t(s.bias), uint64_t(s.bias_dram), uint64_t(s.b_tb),
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
-                       uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows)}) {
+                       uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

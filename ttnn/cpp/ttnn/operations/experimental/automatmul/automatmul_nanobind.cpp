@@ -1218,6 +1218,7 @@ void bind_automatmul(nb::module_& mod) {
                                                                 : "L1 interleaved";
             d["bias"] = info.shape.bias;
             d["untilize"] = info.shape.untilize;
+            d["in0_stream"] = info.shape.in0_stream;
             d["out"] = info.shape.out_sharded ? "L1 width shards" : (info.shape.out_dram ? "DRAM interleaved" : "L1 interleaved");
             d["spill"] = info.plan.spill;
             d["sbh"] = info.plan.sbh;

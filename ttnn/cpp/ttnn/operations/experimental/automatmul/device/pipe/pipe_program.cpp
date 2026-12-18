@@ -103,6 +103,24 @@ PipePlan plan_pipe(const PipeShape& s) {
         in0_cyc = rt + s.R * step;
         res_cyc = s.ring_order ? rt + std::max(step + comp, s.R * step + c_block) + pack
                                : rt + std::max((s.R - 1) * step + comp, s.R * step + c_block) + pack;
+    } else if (s.in0_stream) {
+        // GCB4 streamed activation (M x K over L1): every worker reads all NB blocks itself, one at a time into a
+        // two-block ring, at its NIU's rate (MODE 1: a read per tile; MODE 0: a read per (block, row, shard run));
+        // DRAM: the R workers' reads of R x the activation share the 8 channels. Compute follows block by block (the
+        // ring lets block b + 1 land while b is computed): the slower of the reads and the compute, plus one block of
+        // each and the pack.
+        const double nreads = s.in0 == In0Src::Shards
+                                  ? double(s.NB) * s.MR * (std::ceil(double(s.KB) / std::max(1u, s.in0_sw)) + 1.0)
+                                  : double(s.NB) * s.MR * s.KB;
+        double rd = std::max(nreads * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + nreads);
+        if (s.in0 == In0Src::Interleaved && s.in0_dram) {
+            rd = std::max(rd, double(s.R) * a_bytes / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
+        } else {
+            rd += rt;
+        }
+        in0_cyc = rd;
+        const double blk_rd = rd / std::max(1u, s.NB);
+        res_cyc = std::max(rd + c_block, blk_rd + comp) + pack;
     } else if (s.in0 == In0Src::Shards) {
         // every (block, row) is one read per shard run it crosses; the owners are spread by the rotated start, so the
         // reader's NIU binds

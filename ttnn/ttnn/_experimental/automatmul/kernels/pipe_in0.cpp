@@ -16,6 +16,10 @@
 //   (an atomic increment). Phase 2: for owners w = i + 1, i + 2, ... it waits for w's bit, then reads w's blocks out of
 //   w's L1, one transaction id per owner; blocks are pushed in K order as the prefix lands. The next program on these
 //   cores starts only after all of them finish (dispatch waits for the workers), so the blocks stay put while read.
+// STREAM (ct arg 11, GCB4: the resident M x K does not fit L1 next to the program's other CBs, large-M prefill): the in0
+//   DFB is a ring of two blocks; worker i reads every block itself in K order (MODE 0: the (block, row) runs from the
+//   owners' L1; MODE 1: the tile pages from the banks, as phase 1), one block at a time, and pushes it; compute pops each
+//   block after its tiles (A_RES 0). No semaphores, no peer reads: R x the activation's bytes are read in all.
 // RISCV_1 on NoC1 (the pipe consumer is RISCV_0 on NoC0: K1). L1 reads, plus (MODE 1, DRAM) DRAM reads on NoC1; no DRAM
 // writes. Compile-time varargs: 0 cb_in0 (the in0 DFB's id), 1 MR, 2 KB, 3 NB, 4 tile bytes, 5 MODE, 6 R, 7 the first
 // semaphore id, 8 IN0_DRAM (MODE 1), 9 row pitch in tiles (MODE 0: SW; MODE 1: the tensor's K tiles), 10 S (MODE 0).
@@ -46,6 +50,7 @@ void kernel_main() {
     constexpr uint32_t IN0_DRAM = get_compile_time_arg_val(8);
     constexpr uint32_t PITCH = get_compile_time_arg_val(9);
     constexpr uint32_t S = get_compile_time_arg_val(10);
+    constexpr uint32_t STREAM = get_compile_time_arg_val(11);
     constexpr uint32_t ablk = MR * KB;
     constexpr uint32_t ablk_b = ablk * tb;
     static_assert(IN0_WIN >= 1 && IN0_WIN <= 15, "pipe_in0: transaction ids 1..15");
@@ -55,6 +60,43 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(1);
     const uint32_t a_addr = get_arg_val<uint32_t>(2);
     DeviceZoneScopedN("P_IN0");
+    if constexpr (STREAM) {
+        const uint32_t page0 = MODE == 1 ? get_arg_val<uint32_t>(3 + 2 * R) : 0u;
+        const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+        for (uint32_t b = 0; b < NB; ++b) {
+            cb_reserve_back(cb_in0, ablk);
+            const uint32_t dst0 = get_write_ptr(cb_in0);
+            for (uint32_t t = 0; t < MR; ++t) {
+                if constexpr (MODE == 0) {
+                    uint32_t k = b * KB;
+                    const uint32_t kend = k + KB;
+                    while (k < kend) {
+                        const uint32_t s = k / PITCH, c = k % PITCH;
+                        const uint32_t run = (PITCH - c) < (kend - k) ? (PITCH - c) : (kend - k);
+                        const uint32_t x = get_arg_val<uint32_t>(3 + 2 * s), y = get_arg_val<uint32_t>(4 + 2 * s);
+                        noc_async_read(get_noc_addr(x, y, a_addr + (t * PITCH + c) * tb),
+                                       dst0 + (t * KB + (k - b * KB)) * tb, run * tb);
+                        k += run;
+                    }
+                } else {
+                    for (uint32_t kk = 0; kk < KB; ++kk) {
+                        const uint32_t page = page0 + t * PITCH + b * KB + kk;
+                        const uint32_t dst = dst0 + (t * KB + kk) * tb;
+                        const uint64_t src =
+                            get_noc_addr_from_bank_id<IN0_DRAM == 1>(page % pg, a_addr + (page / pg) * tb);
+#ifdef AMM_RD1
+                        amm_read<IN0_DRAM == 1>(src, dst, tb);
+#else
+                        noc_async_read(src, dst, tb);
+#endif
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_in0, ablk);
+        }
+        return;
+    }
     cb_reserve_back(cb_in0, NB * ablk);
     const uint32_t base = get_write_ptr(cb_in0);
     bool landed[NB];
