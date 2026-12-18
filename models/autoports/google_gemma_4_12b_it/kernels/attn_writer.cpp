@@ -14,6 +14,8 @@ constexpr bool SLIDING = get_compile_time_arg_val(CT_SLIDING) == 1;
 constexpr uint32_t N = get_compile_time_arg_val(CT_N);
 constexpr uint32_t NKVH = get_compile_time_arg_val(CT_NKVH);
 constexpr uint32_t RPH = get_compile_time_arg_val(CT_RPH);
+constexpr uint32_t TH = get_compile_time_arg_val(CT_TH);
+constexpr uint32_t TB = TH * 64;  // bytes of one [TH, 32] bf16 tile (face 0: TH x 16, then face 1: TH x 16)
 constexpr uint32_t HD = HDT * 32;
 constexpr uint32_t HDTR = HDT / RPH;            // output tiles per reducer
 constexpr uint32_t RBR = (HDTR + 2) * 64;       // partial row bytes per reducer: [O part | l (32) | m (32)] bf16
@@ -73,6 +75,21 @@ void kernel_main() {
         // raw head tiles land in CB_HX (2 KB slots, second KB zero) from the M cores
         noc_semaphore_wait_min(sem_qkv, HDT);
         stamp(dbg, DBG_W_HIN);
+        if constexpr (TH < 16) {
+            // [TH, 32] tile at the slot start -> rows 0..TH-1 of a 32x32 tile: face 1 moves to byte 512, its old
+            // place (face 0 rows TH..2TH-1) is zeroed
+            const uint32_t hin = get_arg_val<uint32_t>(RA_HIN);
+            for (uint32_t dt = 0; dt < HDT; ++dt) {
+                const uint32_t slot = hin + dt * BF_TILE;
+                noc_async_read(get_noc_addr(slot + TH * 32), slot + 512, TH * 32);
+            }
+            noc_async_read_barrier();
+            const uint64_t z = get_noc_addr(MEM_ZEROS_BASE);
+            for (uint32_t dt = 0; dt < HDT; ++dt) {
+                noc_async_read(z, hin + dt * BF_TILE + TH * 32, TH * 32);
+            }
+            noc_async_read_barrier();
+        }
         cb_reserve_back(CB_HX, HDT);
         cb_push_back(CB_HX, HDT);
         if (hkind == HK_Q) {
@@ -215,18 +232,19 @@ void kernel_main() {
         cb_wait_front(CB_ROUT, HDTR);
         stamp(dbg, 11);
         const uint32_t rd = get_read_ptr(CB_ROUT);
-        for (uint32_t dt = 0; dt < HDTR; ++dt) {
-            noc_async_read(get_noc_addr(rd + dt * BF_TILE), stg + dt * 1024, 1024);
+        for (uint32_t dt = 0; dt < HDTR; ++dt) {  // rows 0..TH-1 of faces 0 and 1 -> one [TH, 32] tile
+            noc_async_read(get_noc_addr(rd + dt * BF_TILE), stg + dt * TB, TH * 32);
+            noc_async_read(get_noc_addr(rd + dt * BF_TILE + 512), stg + dt * TB + TH * 32, TH * 32);
         }
         noc_async_read_barrier();
         cb_pop_front(CB_ROUT, HDTR);
         const uint32_t per_col = get_arg_val<uint32_t>(RA_NOUT) & 0xFF;
         const uint32_t ncol = get_arg_val<uint32_t>(RA_NOUT) >> 8;
-        const uint32_t dst = attn + (head * HDT + part * HDTR) * 1024;
+        const uint32_t dst = attn + (head * HDT + part * HDTR) * TB;
         const uint32_t oidx = head / (NQH / per_col);
         for (uint32_t c = 0; c < ncol; ++c) {
             const uint32_t oc = get_arg_val<uint32_t>(RA_OUTS + c * per_col + oidx);
-            noc_async_write(stg, get_noc_addr(xy_x(oc), xy_y(oc), dst), HDTR * 1024);
+            noc_async_write(stg, get_noc_addr(xy_x(oc), xy_y(oc), dst), HDTR * TB);
         }
         noc_async_write_barrier();
         stamp(dbg, 12);

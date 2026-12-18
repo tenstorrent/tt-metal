@@ -30,6 +30,7 @@ constexpr uint32_t CT_N = 7;        // chunk cores
 constexpr uint32_t CT_PMAX = 8;     // reducer stack rows
 constexpr uint32_t CT_NKVH = 9;     // kv H cores (k and v H cores signalling the hub)
 constexpr uint32_t CT_RPH = 10;     // reducers per q head (each owns HDT / RPH output tiles)
+constexpr uint32_t CT_TH = 11;      // M activation tile height (2/4/8/16): q/k/v in and attn out are [TH, 32] tiles
 
 // runtime args (per core); common runtime args: virtual xy (x<<16|y) of every chunk core, by chunk index
 constexpr uint32_t RA_C = 0;

@@ -65,6 +65,17 @@ def unface(v512):
     return v512.reshape(2, 16, 16).permute(1, 0, 2).reshape(16, 32)
 
 
+def th_tile(t16x32, th):
+    """[16, 32] -> the M engine's [th, 32] tile (face 0: th x 16, then face 1: th x 16), zero-padded to 512 values."""
+    v = t16x32[:th].reshape(th, 2, 16).permute(1, 0, 2).reshape(-1)
+    return torch.cat([v, torch.zeros(512 - v.numel())])
+
+
+def th_for(B):
+    th = int(os.environ.get("ATTN_TH", "0"))
+    return th or (2 if B <= 2 else 4 if B <= 4 else 8 if B <= 8 else 16)
+
+
 class Harness:
     def __init__(self, dev, cfg, max_pos):
         self.dev = dev
@@ -78,15 +89,17 @@ class Harness:
         self.mdbg = _l1_rm(dev, self.col, (1, 32), dtype=ttnn.uint32)
         self.ck = Checkpoint()
 
-    def attn_tiles(self, n_tiles):
-        """[16 users, n_tiles*32] from the attn buffer of M core 0."""
+    def attn_tiles(self, n_tiles, th, core=0):
+        """[16 users, n_tiles*32] (rows >= th zero) from the attn buffer ([th, 32] tiles) of M core `core`."""
         t = ttnn.to_torch(self.attn).float()  # [20*16, W]
-        # shard of the first column core holding M core 0
-        idx = [i for i, c in enumerate(self.col) if (c.x, c.y) == (self.m[0].x, self.m[0].y)][0]
-        raw = t[idx * 16 : (idx + 1) * 16].reshape(-1)[: n_tiles * 512]
-        return torch.cat([unface(raw[i * 512 : (i + 1) * 512]) for i in range(n_tiles)], dim=1), t
+        m = self.m[core]
+        idx = [i for i, c in enumerate(self.col) if (c.x, c.y) == (m.x, m.y)][0]
+        raw = t[idx * 16 : (idx + 1) * 16].reshape(-1)[: n_tiles * th * 32].reshape(n_tiles, 2, th, 16)
+        out = torch.zeros(16, n_tiles * 32)
+        out[:th] = raw.permute(2, 0, 1, 3).reshape(th, n_tiles * 32)
+        return out, t
 
-    def run(self, full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, delay=0, iters=1):
+    def run(self, full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, delay=0, iters=1, th=16):
         st = self.st
         order = st.qkv_order(full)
         table = st.qkv_table(full)
@@ -96,7 +109,7 @@ class Harness:
         for o in range(16):
             first.append(len(pages))
             for part, n in order[o]:
-                pages.append(face_tile(raw[part][:, n * 32 : (n + 1) * 32]))
+                pages.append(th_tile(raw[part][:, n * 32 : (n + 1) * 32], th))
         src = ttnn.from_torch(
             torch.stack(pages).to(torch.bfloat16),
             dtype=ttnn.bfloat16,
@@ -104,7 +117,9 @@ class Harness:
             device=self.dev,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        kernels, cbs, sems, units = st.build(full, B, kc, vc, pos_dev, pt_dev, nw, self.attn.buffer_address(), dbg=True)
+        kernels, cbs, sems, units = st.build_stage(
+            full, B, kc, vc, pos_dev, pt_dev, nw, self.attn.buffer_address(), th=th, dbg=True
+        )
         margs = ttnn.RuntimeArgs()
         for o, c in enumerate(self.m):
             a = [
@@ -115,6 +130,7 @@ class Harness:
                 units,
                 self.mdbg.buffer_address(),
                 self.mscr.buffer_address(),
+                th * 64,
             ]
             for xy, addr in table[o]:
                 a += [xy, addr]
@@ -272,7 +288,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     hd = cfg.head_dim(li)
     G = cfg.kv_heads(li)
     NQ = 16 // G
-    bs = 128 if full else 32
+    bs = int(os.environ.get("ATTN_BS", "32")) * (4 if full else 1)  # vLLM block size; full layers 4x
     g = torch.Generator().manual_seed(seed)
     ck = H.ck
     qn = ck.get(f"layers.{li}.self_attn.q_norm.weight").float()
@@ -356,8 +372,11 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     # ATTN_DELAY_US: the M stand-ins wait this long before sending (emulates the QKV matmul, so the H prep and the
     # first K/V reads overlap it as in the fused layer)
     delay = int(float(os.environ.get("ATTN_DELAY_US", "0")) * AICLK_MHZ)
-    lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, delay=delay, iters=iters)
-    out, _ = H.attn_tiles(16 * hd // 32)
+    th = th_for(B)
+    lat, times, cd, sent = H.run(full, B, pos, raw, kc, vc, pt_dev, pos_dev, nw, delay=delay, iters=iters, th=th)
+    out, _ = H.attn_tiles(16 * hd // 32, th)
+    out15, _ = H.attn_tiles(16 * hd // 32, th, core=15)
+    assert torch.equal(out, out15), "M cores 0 and 15 got different attention tiles"
     if os.environ.get("ATTN_DETAIL"):
         for line in H.phase_detail(cd, sent):
             log("  ", line)
@@ -389,7 +408,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
     o, r = out[rows], ref[rows]
     res.update(pcc=round(pcc(o, r), 6), gain=round(gain(o, r), 4), maxerr=round((o - r).abs().max().item(), 4))
     res["inactive_zero"] = (
-        bool(out[[b for b in range(16) if b not in hist_k]].abs().max().item() == 0) if len(rows) < 16 else True
+        bool(out[[b for b in range(th) if b not in hist_k]].abs().max().item() == 0) if len(rows) < th else True
     )
     if gold is not None:
         gr = torch.stack([gold[pos[b]] for b in rows])

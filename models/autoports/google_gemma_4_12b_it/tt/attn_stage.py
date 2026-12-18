@@ -7,10 +7,8 @@ reducers per q head combine the partials of HDT / RPH output tiles each and writ
 of the M columns), which multicast them down their column and increment SEM_ATTN there. See kernels/attn_common.hpp for the argument layout and doc/DECODE_DESIGN.md for the contract.
 
 Usage:
-    st = AttnStage(dev, cfg)                       # once: persistent L1 buffers, RoPE tables
-    nw = st.norm_weights(q_norm, k_norm, full)     # once per layer (DRAM)
-    table = st.qkv_table(full)                     # destinations of the M writer (per owner, per tile)
-    kernels, cbs, sems, attn_units = st.build(full, B, k_cache, v_cache, positions, page_table, nw, attn_addr)
+    st = AttnStage(dev, cfg, weights, bufs, layout)  # once, after the KV cache exists: L1 buffers, RoPE tables
+    kernels, cbs, sems, qkv_table, attn_units = st.build(layer, th, kv, inputs)   # per layer and tile height
 """
 import os
 
@@ -136,8 +134,16 @@ def _rects(dev, cores, full_columns=True):
 
 
 class AttnStage:
-    def __init__(self, dev, cfg, max_pos=None, cores_m=None):
+    def __init__(self, dev, cfg, weights=None, bufs=None, layout=None, max_pos=None, cores_m=None):
+        """weights (Gemma4Weights), bufs (MBuffers) and layout (KVLayout) are needed by build(); the test harness
+        passes none of them and calls build_stage() directly."""
         self.dev = dev
+        self.weights = weights
+        self.bufs = bufs
+        self.layout = layout
+        self._nw = {}
+        if max_pos is None and layout is not None:
+            max_pos = layout.max_seq_len
         self.cfg = cfg
         g = dev.compute_with_storage_grid_size()
         self.m = cores_m or m_cores(dev)
@@ -207,7 +213,6 @@ class AttnStage:
             G=G,
             NQ=cfg.n_heads // G,
             KB=2 if full else 4,  # tile rows per chunk (32 K tiles per chunk either way)
-            BST=4 if full else 1,
             NRT=2 if full else 4,
             NKVH=1 if full else 2 * G,
             RPH=self.rph[full],  # reducers per q head
@@ -263,16 +268,46 @@ class AttnStage:
         return dict(q=ttnn.from_torch(rep(q_norm), **kw), k=ttnn.from_torch(rep(k_norm), **kw))
 
     # ---------------- program ----------------
-    def build(self, full, B, k_cache, v_cache, positions, page_table, nw, attn_addr, dbg=True, fidelity=None):
+    def build(self, layer, th, kv, inputs, dbg=False):
+        """The stage for decode layer `layer` at tile height th (B <= th users): (kernels, cbs, sems, qkv_table,
+        attn_units). kv: per-layer (K, V) caches; inputs: dict with positions [32] int32 and page_tables (per KV
+        group), all DRAM. Output tiles [th, 32] go to bufs.big on the M columns."""
+        assert self.weights is not None and self.bufs is not None and self.layout is not None
+        full = self.cfg.is_full(layer)
+        if layer not in self._nw:
+            L = self.weights.layers[layer]
+            self._nw[layer] = self.norm_weights(L["q_norm"], L["k_norm"], full)
+        k_cache, v_cache = kv[layer]
+        pt = inputs["page_tables"][self.layout.layer_group[layer]]
+        kernels, cbs, sems, units = self.build_stage(
+            full,
+            th,
+            k_cache,
+            v_cache,
+            inputs["positions"],
+            pt,
+            self._nw[layer],
+            self.bufs.big.buffer_address(),
+            th=th,
+            dbg=dbg,
+        )
+        return kernels, cbs, sems, self.qkv_table(full), units
+
+    def build_stage(
+        self, full, B, k_cache, v_cache, positions, page_table, nw, attn_addr, th=16, dbg=True, fidelity=None
+    ):
         """Kernels, CBs and semaphores of the attention stage for one layer, plus the SEM_ATTN count per M core.
 
         positions: int32 [32] row-major DRAM (-1 = inactive). page_table: int32 [32, nb] row-major DRAM of the layer's
-        KV group. k_cache/v_cache: bfp8 paged caches (sliding [nb, 8, 32, 256], full [nb, 1, 128, 512]).
+        KV group. k_cache/v_cache: bfp8 paged caches (sliding [nb, 8, bs, 256], full [nb, 1, 4*bs, 512]).
+        th: tile height of the q/k/v tiles in and the attention tiles out ([th, 32] bf16).
         """
         gm = self.geom(full)
-        HDT, G, NQ, KB, BST, NRT, NKVH, RPH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "BST", "NRT", "NKVH", "RPH"))
+        HDT, G, NQ, KB, NRT, NKVH, RPH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "NRT", "NKVH", "RPH"))
         HDTR = HDT // RPH
-        assert 1 <= B <= 16
+        assert th in (2, 4, 8, 16) and 1 <= B <= th
+        assert k_cache.shape[1] == G and k_cache.shape[-1] == gm["hd"] and k_cache.shape[2] % 32 == 0
+        BST = k_cache.shape[2] // 32  # tile rows per KV block
         assert page_table.memory_config().buffer_type == ttnn.BufferType.DRAM
         assert positions.memory_config().buffer_type == ttnn.BufferType.DRAM
         assert k_cache.dtype == ttnn.bfloat8_b and v_cache.dtype == ttnn.bfloat8_b
@@ -338,7 +373,7 @@ class AttnStage:
             a += [self.xy[hub], 1 if i == hub else 0]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
-        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH, RPH]
+        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH, RPH, th]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
         role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
@@ -392,36 +427,41 @@ class AttnStage:
                 ),
             ]
         gy = self.dev.compute_with_storage_grid_size().y
-        oargs = ttnn.RuntimeArgs()
+        # output cores: the first of each column multicasts on NOC0, the second on NOC1 (both use the column links)
         heads_per_out = N_QH // self.out_per_col
-        for k, c in enumerate(self.out_cores):
-            h0 = (k % self.out_per_col) * heads_per_out
-            v = self.dev.worker_core_from_logical_core(c)
-            v0 = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c.x, 0))
-            v1 = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c.x, gy - 1))
-            assert v1.y - v0.y == gy - 1 and v0.x == v.x == v1.x
-            oargs[c.x][c.y] = [
-                attn_addr + h0 * HDT * 1024,
-                heads_per_out * HDT * 1024,
-                v.x,
-                v0.y,
-                v1.y,
-                v.y,
-                heads_per_out,
-                self.out_dbg.buffer_address() if dbg else 0,
-                heads_per_out * RPH,
-            ]
-        kernels.append(
-            ttnn.KernelDescriptor(
-                kernel_source=src("attn_out.cpp"),
-                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-                core_ranges=self.out_crs,
-                runtime_args=oargs,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
-                ),
+        tb = th * 64
+        for sub, noc in ((0, ttnn.NOC.NOC_0), (1, ttnn.NOC.NOC_1)):
+            oargs = ttnn.RuntimeArgs()
+            sel = [c for k, c in enumerate(self.out_cores) if (k % self.out_per_col) % 2 == sub]
+            if not sel:
+                continue
+            for c in sel:
+                k = self.out_cores.index(c)
+                h0 = (k % self.out_per_col) * heads_per_out
+                v = self.dev.worker_core_from_logical_core(c)
+                v0 = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c.x, 0))
+                v1 = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c.x, gy - 1))
+                assert v1.y - v0.y == gy - 1 and v0.x == v.x == v1.x
+                oargs[c.x][c.y] = [
+                    attn_addr + h0 * HDT * tb,
+                    heads_per_out * HDT * tb,
+                    v.x,
+                    v0.y,
+                    v1.y,
+                    v.y,
+                    heads_per_out,
+                    self.out_dbg.buffer_address() if dbg else 0,
+                    heads_per_out * RPH,
+                ]
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=src("attn_out.cpp"),
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in sel]),
+                    runtime_args=oargs,
+                    config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=noc),
+                )
             )
-        )
         bf, f32, b8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
         CT = KB * HDT
         W = HDTR + 2  # reducer stack tiles per 32-slot block

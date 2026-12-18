@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Test stand-in for one M core (tests/test_attn_stage.py): sends its raw q/k/v head tiles ([16,32] bf16, 1 KB, from
-// a DRAM row-major [n, 512] tensor) to the H cores one tile at a time with a SEM_QKV increment each, then waits for
-// SEM_ATTN. Timestamps: dbg[0] start, dbg[1] all tiles sent, dbg[2] SEM_ATTN reached.
+// Test stand-in for one M core (tests/test_attn_stage.py): sends its raw q/k/v head tiles ([TH,32] bf16, TH*64 B, from
+// 1 KB pages of a DRAM row-major [n, 512] tensor) to the H cores one tile at a time with a SEM_QKV increment each, then
+// waits for SEM_ATTN. Timestamps: dbg[0] start, dbg[1] all tiles sent, dbg[2] SEM_ATTN reached.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -12,6 +12,7 @@ void kernel_main() {
     const uint32_t attn_count = get_arg_val<uint32_t>(4);
     const uint32_t dbg = get_arg_val<uint32_t>(5);
     const uint32_t scratch = get_arg_val<uint32_t>(6);
+    const uint32_t tb = get_arg_val<uint32_t>(7);  // bytes per tile sent ([TH, 32] bf16)
     volatile uint32_t* d = reinterpret_cast<volatile uint32_t*>(dbg);
     auto ts = []() { return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L); };
     d[0] = ts();
@@ -27,9 +28,9 @@ void kernel_main() {
     }
     const uint32_t sem_qkv = get_semaphore(8);
     for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t xy = get_arg_val<uint32_t>(7 + 2 * i);
-        const uint32_t addr = get_arg_val<uint32_t>(8 + 2 * i);
-        noc_async_write(scratch + i * 1024, get_noc_addr(xy >> 16, xy & 0xFFFF, addr), 1024);
+        const uint32_t xy = get_arg_val<uint32_t>(8 + 2 * i);
+        const uint32_t addr = get_arg_val<uint32_t>(9 + 2 * i);
+        noc_async_write(scratch + i * 1024, get_noc_addr(xy >> 16, xy & 0xFFFF, addr), tb);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, sem_qkv), 1);
     }

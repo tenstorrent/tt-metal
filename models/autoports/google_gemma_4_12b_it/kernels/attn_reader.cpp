@@ -130,7 +130,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < KB; ++j) {
                 const uint32_t T = (T0 + j) <= t1 ? T0 + j : t1;
                 const uint32_t blk = pt_lookup(b, T / BST);
-                tid[j] = blk * 64 + g * HDT * BST + (T % BST) * HDT;
+                tid[j] = blk * (G * HDT * BST) + g * HDT * BST + (T % BST) * HDT;  // block: [G, BST*32, HD]
             }
             cb_reserve_back(CB_K, CT);
             cb_reserve_back(CB_V, CT);
