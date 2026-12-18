@@ -31,18 +31,17 @@ A missed lifecycle deadline stops the job. MPI may still own the receive buffer,
 or unwind safely.
 
 The host tests run without opening devices. With one rank, the payload, idle-count and link protocol checks run
-and the five MPI exchange tests skip. The link tests cover delayed announcements and credits, cancellation, and a
-handshake sent before the peer initializes its receive buffer.
+and the five MPI exchange tests skip. The link tests cover stale IDs and delayed write completion.
 
 Both hosts pass the same nonzero 32-bit `connection_id` to `connect_inter_domain` for a link. The fixture
 uses the sequence shared by the participating ranks. Allocate a fresh ID on every attempt, including retries
 and router restarts. If the hosts lose that sequence, they must rule out stale traffic before reusing an ID.
 
-The lower-numbered domain advertises the ID and the other replies. Each router waits for the matching
-sender handshake and committed writes before ending the receiver drain. It independently checks the same ID
-and write completion on the credit queue before resetting credits. Both domains must confirm success before
-releasing traffic. A delayed frame with its original ID cannot match a fresh ID. An Ethernet retransmission
-can still reread a changed handshake from L1.
+Exchange port metadata after both routers initialize. Each router sends the ID once on each queue.
+An ID can arrive before the local host calls `connect_inter_domain`, so the router leaves received IDs
+intact when a call starts. It checks the sender queue before ending the receiver drain and the credit
+queue before resetting credits. Each check requires a matching ID and committed writes. Both domains
+must confirm success before releasing traffic. An Ethernet retry can still reread a changed ID from L1.
 
 The commands below exercise every split of two, four and five ranks into two
 nonempty domains, including 1+1, 1+3, 2+2 and 3+2.

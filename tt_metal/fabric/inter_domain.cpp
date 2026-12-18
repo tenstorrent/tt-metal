@@ -154,11 +154,13 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
     const auto& config = router_config(port);
     uint32_t h = 2166136261u;
     for (const size_t v :
-         {config.handshake_addr,
-          config.inter_domain_ctrl_address,
+         {config.inter_domain_ctrl_address,
           config.inter_domain_ctrl_size,
           control_offset(port, ControlBlock::Field::command_ack),
           control_offset(port, ControlBlock::Field::peer_marker),
+          control_offset(port, ControlBlock::Field::peer_connection_id),
+          control_offset(port, ControlBlock::Field::peer_mesh_id),
+          control_offset(port, ControlBlock::Field::peer_device_id),
           control_offset(port, ControlBlock::Field::marker),
           control_offset(port, ControlBlock::Field::refused_packets),
           control_offset(port, ControlBlock::Field::oversized_drops),
@@ -236,10 +238,7 @@ void connect_inter_domain(
     uint32_t connection_id,
     std::chrono::milliseconds timeout) {
     TT_FATAL(
-        connection_id != 0,
-        "inter-domain: {} eth channel {}: connection ID must be nonzero",
-        port.node,
-        port.eth_chan);
+        connection_id != 0, "inter-domain: {} eth channel {}: connection ID must be nonzero", port.node, port.eth_chan);
     TT_FATAL(
         port.has_router,
         "inter-domain: {} eth channel {} has no router ({}), can't connect over it",

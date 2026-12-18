@@ -128,7 +128,9 @@ constexpr uint32_t most_slots_to_send = [] {
 // The peer's TX queue and the corresponding local RX queue share an index.
 FORCE_INLINE bool rx_queue_committed(uint32_t txq) {
 #ifdef ARCH_BLACKHOLE
-    return eth_rxq_reg_read(txq, ETH_RXQ_OUTSTANDING_WR_CNT) == 0;
+    const bool committed = eth_rxq_reg_read(txq, ETH_RXQ_OUTSTANDING_WR_CNT) == 0;
+    router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
+    return committed;
 #else
     static_assert(!is_inter_domain_router, "the connect reads ETH_RXQ_OUTSTANDING_WR_CNT, defined for Blackhole only");
     return true;
@@ -148,38 +150,30 @@ FORCE_INLINE bool wait_until(Done done, Aborted aborted) {
     return true;
 }
 
-// Exchanges the shared connection ID on the credit queue to establish a boundary between credit updates from
-// successive sessions. Returns false if the request is cancelled or the sender mailbox changes.
-template <typename Aborted>
-FORCE_INLINE bool exchange_flags(uint32_t connection_id, Aborted aborted) {
-    using namespace erisc::datamover::handshake;
-    auto* c = inter_domain_control();
-    auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
-    const auto cancelled = [=] { return aborted() || !has_connection_id(info, connection_id); };
-    // The disconnect marker and connect flag share a transmit line but occupy separate words.
-    ckernel::store_blocking(&c->marker[1], connection_id);
-    return !cancelled() &&
-           ReceiverLinkTransport::send_with_context_switch(
-               reinterpret_cast<uint32_t>(&c->marker[0]),
-               reinterpret_cast<uint32_t>(&c->peer_flag_reserved),
-               PACKET_WORD_SIZE_BYTES,
-               cancelled) &&
-           wait_until(
-               [=] {
-                   return flag_landed(
-                       info, &c->peer_flag, connection_id, [] { return rx_queue_committed(receiver_txq_id); });
-               },
-               cancelled);
+// Send once and wait for this queue's matching ID and committed writes. A peer can send before the local
+// CONNECT, so leave the received word intact. Replacing the request or terminating cancels either wait.
+template <typename Transport>
+FORCE_INLINE bool exchange_connection_id(
+    uint32_t request,
+    uint32_t connection_id,
+    volatile tt_l1_ptr uint32_t* destination,
+    volatile tt_l1_ptr uint32_t* received) {
+    const auto aborted = [request] { return terminating() || inter_domain_request() != request; };
+    if (aborted() || !Transport::send_with_context_switch(
+                         reinterpret_cast<uint32_t>(&inter_domain_control()->marker[0]),
+                         reinterpret_cast<uint32_t>(destination),
+                         PACKET_WORD_SIZE_BYTES,
+                         aborted)) {
+        return false;
+    }
+    const auto committed = [] { return rx_queue_committed(Transport::txq_id); };
+    return wait_until([=] { return inter_domain_connection_id_landed(received, connection_id, committed); }, aborted);
 }
-
-FORCE_INLINE bool abandoned(uint32_t request) { return terminating() || inter_domain_request() != request; }
 
 // The receiver keeps draining until the sender queue handshake completes. Returns false if the connection ID or
 // peer layout is invalid, the request is replaced, or the router terminates.
 __attribute__((noinline, cold)) bool meet_peer(uint32_t request, uint32_t connection_id) {
-    using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
-    c->peer_flag = 0;
     c->oversized_drops = 0;
     // every VC sends into the peer's VC2 receiver channel, wherever its layout put it. Its slots may be smaller than
     // this router's (a packet too large for one goes as pieces, as many slots as it takes) or larger.
@@ -196,33 +190,15 @@ __attribute__((noinline, cold)) bool meet_peer(uint32_t request, uint32_t connec
     if (connected) {
         PeerReceiverChannelProgress::set_peer(first, slots, slot_size);
         const auto& rt = l1_routing_table();
-        const auto aborted = [request] { return abandoned(request); };
-        auto* info = init_handshake_info(handshake_addr, rt.my_mesh_id, rt.my_device_id);
-        ckernel::store_blocking(&info->scratch[3], 0u);
-        ckernel::store_blocking(&info->scratch[2], connection_id);
-        const auto send = [info, aborted] {
-            return !aborted() && SenderLinkTransport::send_with_context_switch(
-                                     reinterpret_cast<uint32_t>(&info->scratch[0]),
-                                     reinterpret_cast<uint32_t>(&info->local_value),
-                                     PACKET_WORD_SIZE_BYTES,
-                                     aborted);
-        };
-        uint32_t polls = 0;
-        const bool peer_ready = exchange_connection_id(
-            info,
-            connection_id,
-            c->local_domain_id < c->peer_domain_id,
-            DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-            send,
-            [] { return rx_queue_committed(sender_txq_id); },
-            [&] {
-                run_routing_now_and_then(polls, DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT);
-                invalidate_l1_cache();
-                return !aborted();
-            });
+        ckernel::store_blocking(&c->marker[0], 0u);
+        ckernel::store_blocking(&c->marker[1], connection_id);
+        ckernel::store_blocking(&c->marker[2], static_cast<uint32_t>(rt.my_mesh_id));
+        ckernel::store_blocking(&c->marker[3], static_cast<uint32_t>(rt.my_device_id));
+        const bool peer_ready = exchange_connection_id<SenderLinkTransport>(
+            request, connection_id, &c->peer_marker, &c->peer_connection_id);
         if (peer_ready) {
-            telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
-            telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
+            telemetry_block()->static_info.neighbor_mesh_id = c->peer_mesh_id;
+            telemetry_block()->static_info.neighbor_device_id = c->peer_device_id;
         }
         return peer_ready;
     }
@@ -233,9 +209,8 @@ __attribute__((noinline, cold)) bool meet_peer(uint32_t request, uint32_t connec
 // zero. Acknowledges the request on either outcome. The hosts coordinate the two local outcomes.
 __attribute__((noinline, cold)) bool connect(uint32_t request, uint32_t connection_id) {
     auto* c = inter_domain_control();
-    const auto aborted = [request] { return abandoned(request); };
-    c->peer_marker = 0;
-    const bool connected = connection_id != 0 && !aborted() && exchange_flags(connection_id, aborted);
+    const bool connected = connection_id != 0 && exchange_connection_id<ReceiverLinkTransport>(
+                                                     request, connection_id, &c->peer_flag_reserved, &c->peer_flag);
     if (connected) {
         zero_credit_counters(to_sender_remote_ack_counters_base_address);
         zero_credit_counters(to_sender_remote_completion_counters_base_address);
@@ -280,10 +255,9 @@ __attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
             given_up);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
         if (sent) {
-            wait_until([c] { return c->peer_marker != 0; }, given_up);
+            wait_until([c, connection_id] { return c->peer_marker == connection_id; }, given_up);
         }
     }
-    c->peer_marker = 0;
     c->command_ack = request;
 }
 

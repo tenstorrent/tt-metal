@@ -128,10 +128,13 @@ struct InterDomainRouterControl {
     uint32_t connects;
     uint32_t padding0;
     uint32_t command_ack;  // The teardown master owns acknowledgments.
+    // The sender queue delivers a full marker line. A disconnect also sets the first word to the connection ID.
     uint32_t peer_marker;
-    uint32_t padding1[3];
+    uint32_t peer_connection_id;
+    uint32_t peer_mesh_id;
+    uint32_t peer_device_id;
     uint32_t marker[4];
-    // The peer transmits its entire marker line. Only the second word carries the flag.
+    // The credit queue delivers a separate copy of the marker line.
     uint32_t peer_flag_reserved;  // Reserved for the peer's marker[0].
     // Received connection ID. Zero means no flag.
     uint32_t peer_flag;

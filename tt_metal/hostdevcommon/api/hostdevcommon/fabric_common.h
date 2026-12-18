@@ -1253,6 +1253,12 @@ constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t
     return command != command_ack;
 }
 
+// Checks the live mailbox for the nonzero connection ID before and after committed() checks its RX queue.
+template <typename Mailbox, typename Committed>
+inline bool inter_domain_connection_id_landed(Mailbox* mailbox, std::uint32_t connection_id, Committed committed) {
+    return connection_id != 0 && *mailbox == connection_id && committed() && *mailbox == connection_id;
+}
+
 static_assert(sizeof(InterDomainRouterControl) == 128);
 static_assert(offsetof(InterDomainRouterControl, refused_packets) == 112);
 static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 116);

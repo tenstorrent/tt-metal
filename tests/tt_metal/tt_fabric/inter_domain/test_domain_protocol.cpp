@@ -6,7 +6,6 @@
 
 #include <array>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <optional>
 #include <set>
@@ -15,7 +14,7 @@
 #include <vector>
 
 #include "domain_traffic.hpp"
-#include "tt_metal/fabric/hw/inc/edm_fabric/edm_handshake_types.hpp"
+#include <hostdevcommon/fabric_common.h>
 
 namespace tt::tt_fabric::inter_domain_test {
 namespace {
@@ -121,178 +120,34 @@ TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
     }
 }
 
-namespace handshake = erisc::datamover::handshake;
-
-TEST(InterDomainProtocol, DrainUntilPeerAdvertisesCurrentConnectionId) {
+TEST(InterDomainProtocol, RejectStaleConnectionId) {
     constexpr uint32_t old_id = 1;
     constexpr uint32_t connection_id = 0x10000;
-    constexpr uint32_t old_packet = 0x1234;
-    constexpr uint32_t new_packet = 0x5678;
-    for (bool initiator : {false, true}) {
-        for (bool credit_first : {false, true}) {
-            SCOPED_TRACE(initiator);
-            SCOPED_TRACE(credit_first);
-            struct Frame {
-                uint32_t connection_id;
-                uint32_t packet;
-            };
-            std::deque<Frame> sender{{old_id, 0}, {0, old_packet}, {connection_id, 0}};
-            volatile handshake::handshake_info_t info{};
-            volatile uint32_t flag = old_id;
-            unsigned sends = 0;
-            std::vector<uint32_t> dropped;
-            std::vector<uint32_t> delivered;
-            bool sender_committed = true;
-            bool credits_committed = false;
-            const auto receive = [&](auto& packets) {
-                const auto frame = sender.front();
-                sender.pop_front();
-                if (frame.packet != 0) {
-                    packets.push_back(frame.packet);
-                } else {
-                    info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-                    info.padding[0] = frame.connection_id;
-                }
-            };
-            const auto ready = [&] {
-                return handshake::flag_landed(&info, &flag, connection_id, [&] { return credits_committed; });
-            };
-            const auto send = [&] {
-                ++sends;
-                return true;
-            };
-            bool first_poll = true;
-            const auto poll = [&] {
-                if (std::exchange(first_poll, false)) {
-                    return true;
-                }
-                if (!sender_committed) {
-                    sender_committed = true;
-                    return true;
-                }
-                if (sender.empty()) {
-                    return false;
-                }
-                if (sender.size() == 3) {
-                    EXPECT_EQ(sends, initiator ? 1u : 0u);
-                }
-                if (sender.front().connection_id == connection_id && credit_first) {
-                    flag = connection_id;
-                    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [] { return true; }));
-                }
-                receive(dropped);
-                sender_committed = !sender.empty();
-                return true;
-            };
-            EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [] { return true; }));
-            ASSERT_TRUE(handshake::exchange_connection_id(
-                &info, connection_id, initiator, 100, send, [&] { return sender_committed; }, poll));
-            EXPECT_TRUE(sender_committed);
-            EXPECT_EQ(sends, 1u);
-            EXPECT_EQ(dropped, std::vector{old_packet});
-
-            if (!credit_first) {
-                EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [] { return true; }));
-                flag = connection_id;
-            }
-            EXPECT_FALSE(ready());
-            credits_committed = true;
-            ASSERT_TRUE(ready());
-            sender.push_back({0, new_packet});
-            while (!sender.empty()) {
-                receive(delivered);
-            }
-            EXPECT_EQ(delivered, std::vector{new_packet});
-        }
-    }
+    volatile uint32_t mailbox = old_id;
+    const auto committed = [] { return true; };
+    EXPECT_FALSE(inter_domain_connection_id_landed(&mailbox, connection_id, committed));
+    mailbox = 0;
+    EXPECT_FALSE(inter_domain_connection_id_landed(&mailbox, 0, committed));
 }
 
-TEST(InterDomainProtocol, RetryAdvertisementLostBeforeResponderInitialization) {
+TEST(InterDomainProtocol, AcceptEarlyConnectionIdsOnBothQueues) {
     constexpr uint32_t connection_id = std::numeric_limits<uint32_t>::max();
-    handshake::handshake_info_t initiator{};
-    handshake::handshake_info_t responder{};
-    unsigned advertisements = 0;
-    unsigned replies = 0;
-    unsigned polls = 0;
+    volatile InterDomainRouterControl control{};
+    control.peer_connection_id = connection_id;
+    control.peer_flag = connection_id;
+
     const auto committed = [] { return true; };
-    const auto advertise = [&] {
-        ++advertisements;
-        responder.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-        responder.padding[0] = connection_id;
-        return true;
-    };
-    const auto poll = [&] {
-        ++polls;
-        if (polls == 2) {
-            responder.local_value = 0;
-        } else if (polls == 4) {
-            bool pending = true;
-            const auto reply = [&] {
-                ++replies;
-                initiator.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-                initiator.padding[0] = connection_id;
-                return true;
-            };
-            const auto poll_responder = [&] { return std::exchange(pending, false); };
-            EXPECT_TRUE(handshake::exchange_connection_id(
-                &responder, connection_id, false, 1, reply, committed, poll_responder));
-        }
-        return polls < 5;
-    };
-    ASSERT_TRUE(handshake::exchange_connection_id(&initiator, connection_id, true, 1, advertise, committed, poll));
-    EXPECT_EQ(advertisements, 2u);
-    EXPECT_EQ(replies, 1u);
+    const auto outstanding = [] { return false; };
+    EXPECT_TRUE(inter_domain_connection_id_landed(&control.peer_connection_id, connection_id, committed));
+    EXPECT_FALSE(inter_domain_connection_id_landed(&control.peer_flag, connection_id, outstanding));
+    EXPECT_TRUE(inter_domain_connection_id_landed(&control.peer_flag, connection_id, committed));
 }
 
-TEST(InterDomainProtocol, CancelAndRetrySenderHandshake) {
-    for (bool initiator : {false, true}) {
-        SCOPED_TRACE(initiator);
-        handshake::handshake_info_t info{};
-        info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-        info.padding[0] = 1;
-        bool pending = true;
-        const auto poll = [&] { return std::exchange(pending, false); };
-        const auto committed = [] { return true; };
-        const auto send = [] { return true; };
-        EXPECT_FALSE(handshake::exchange_connection_id(&info, 2, initiator, 0, send, committed, poll));
-
-        if (!initiator) {
-            info.padding[0] = 2;
-        }
-        pending = true;
-        EXPECT_FALSE(handshake::exchange_connection_id(
-            &info, 2, initiator, 0, [] { return false; }, committed, poll));
-        pending = true;
-        EXPECT_FALSE(handshake::exchange_connection_id(&info, 3, initiator, 0, send, committed, poll));
-        info.padding[0] = 3;
-        pending = true;
-        EXPECT_TRUE(handshake::exchange_connection_id(&info, 3, initiator, 0, send, committed, poll));
-    }
-}
-
-TEST(InterDomainProtocol, RecheckMailboxesAfterQueueCommit) {
-    constexpr uint32_t connection_id = 0x10000;
-    constexpr uint32_t stale_id = 1;
-    handshake::handshake_info_t info{};
-    info.padding[0] = connection_id;
-    uint32_t flag = connection_id;
-    const auto committed = [] { return true; };
-    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, committed));
-    info.local_value = handshake::MAGIC_HANDSHAKE_VALUE;
-
-    bool pending = true;
-    const auto replace_handshake = [&] {
-        info.padding[0] = stale_id;
-        return true;
-    };
-    const auto send = [] { return true; };
-    EXPECT_FALSE(handshake::exchange_connection_id(
-        &info, connection_id, false, 0, send, replace_handshake, [&] { return std::exchange(pending, false); }));
-    info.padding[0] = connection_id;
-    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, replace_handshake));
-    info.padding[0] = connection_id;
-    EXPECT_FALSE(handshake::flag_landed(&info, &flag, connection_id, [&] {
-        flag = stale_id;
+TEST(InterDomainProtocol, RecheckConnectionIdAfterQueueCommit) {
+    constexpr uint32_t connection_id = 7;
+    volatile uint32_t mailbox = connection_id;
+    EXPECT_FALSE(inter_domain_connection_id_landed(&mailbox, connection_id, [&] {
+        mailbox = 6;
         return true;
     }));
 }

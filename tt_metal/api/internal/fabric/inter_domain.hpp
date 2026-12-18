@@ -72,8 +72,8 @@ uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 // Both hosts must confirm success before sending. If only one connects, disconnect that end.
 // Requires a live router in DRAIN, a timeout of 1 to 2^32 - 1 ms, matching layout fingerprints and no pending request.
 // A failed precondition throws std::runtime_error without modifying the port.
-// Applications must coordinate the same nonzero connection_id on both ends of the link. Allocate a fresh ID
-// for every attempt, including retries and relaunches.
+// Both routers must finish initialization before either host calls. The application supplies the same nonzero
+// connection_id on both ends of the link, fresh for every attempt including retries and relaunches.
 // On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
 // outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call
 // restores the previous peer ID and throws std::runtime_error: among others, when the peer's receiver has too few
