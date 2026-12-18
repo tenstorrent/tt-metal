@@ -41,7 +41,12 @@ void kernel_main() {
     cb_reserve_back(CB_PLAN, 1);
     volatile uint32_t* pl = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_PLAN));
     pl[PL_NPIECES] = np;
-    pl[PL_NBLK] = red != NONE ? (P.total_pieces(red / RPH / NQ) + 1 + 31) / 32 : 0;
+    if (red != NONE) {
+        const uint32_t pt = P.total_pieces(red / RPH / NQ);
+        pl[PL_NBLK] = pt ? (pt + 31) / 32 : 1;
+    } else {
+        pl[PL_NBLK] = 0;
+    }
     for (uint32_t i = 0; i < np; ++i) {
         const Piece& p = pcs[i];
         pl[PL_PIECES + 3 * i] = p.k1 - p.k0;

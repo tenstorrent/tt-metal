@@ -131,28 +131,30 @@ void h_phase(uint32_t kind) {
         cb_pop_front(CB_RS, 1);
         return;
     }
-    // xn = (x * rs) * w in one pass; tiles that RoPE rotates go to XN, the others straight to the output
+    // xw = x * w ; xn = xw * rs: tiles that RoPE rotates go to XN, the others straight to the output
     const uint32_t out = kind == HK_Q ? CB_QT : CB_KOUT;
     cb_wait_front(CB_NW, HDT);
+    reconfig_data_format(CB_HX, CB_NW);
+    pack_reconfig_data_format(CB_SQ);
+    mul_init(CB_HX, CB_NW, false);
+    cb_reserve_back(CB_SQ, HDT);
+    for (uint32_t dt = 0; dt < HDT; ++dt) {
+        acq();
+        mul_tiles(CB_HX, CB_NW, dt, dt, 0);
+        rel_pack(1, CB_SQ);
+    }
+    cb_push_back(CB_SQ, HDT);
+    cb_wait_front(CB_SQ, HDT);
     cb_reserve_back(CB_XN, HDT);
     cb_reserve_back(out, HDT);
-    constexpr uint32_t G2 = 2;  // tiles per acquire (fp32 dest holds 4: 2 data + 2 weight)
+    reconfig_data_format(CB_SQ, CB_RS);
+    mul_bcast_cols_init(CB_SQ, CB_RS);
+    constexpr uint32_t G2 = 2;  // NRT and HALF are even: a pair of tiles is all rotated or all not
     for (uint32_t d0 = 0; d0 < HDT; d0 += G2) {
-        const bool rot = (d0 % HALF) < NRT;  // NRT and HALF are even: a pair is all rotated or all not
+        const bool rot = (d0 % HALF) < NRT;
         acq();
-        reconfig_data_format(CB_HX, CB_RS);
-        mul_bcast_cols_init(CB_HX, CB_RS);
         for (uint32_t d = 0; d < G2; ++d) {
-            mul_tiles_bcast_cols(CB_HX, CB_RS, d0 + d, 0, d);
-        }
-        reconfig_data_format_srca(CB_NW);
-        copy_init(CB_NW);
-        for (uint32_t d = 0; d < G2; ++d) {
-            copy_tile(CB_NW, d0 + d, G2 + d);
-        }
-        mul_binary_tile_init();
-        for (uint32_t d = 0; d < G2; ++d) {
-            mul_binary_tile(d, G2 + d, d);
+            mul_tiles_bcast_cols(CB_SQ, CB_RS, d0 + d, 0, d);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -162,6 +164,7 @@ void h_phase(uint32_t kind) {
         }
         tile_regs_release();
     }
+    cb_pop_front(CB_SQ, HDT);
     cb_push_back(CB_XN, HDT);
     cb_pop_front(CB_HX, HDT);
     cb_pop_front(CB_RS, 1);
@@ -459,6 +462,8 @@ void red_phase(uint32_t nblk) {
     for (uint32_t k = 0; k < nblk; ++k) {
         matmul_tiles(CB_W, CB_STK, k, k * W + HDTR, 0);
     }
+    binop_with_scalar_tile_init();
+    add_unary_tile(0, 0x0DA24260u);  // + 1e-30: rows without partials have L = 0 (and W = 0, so out = 0)
     recip_tile_init();
     recip_tile(0);
     rel_pack(1, CB_LINV);

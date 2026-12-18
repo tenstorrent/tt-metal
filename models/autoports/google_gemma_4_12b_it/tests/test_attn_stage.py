@@ -190,6 +190,7 @@ class Harness:
             hout=2,
             hmc=7,
             q=3,
+            qrd=13,
             c_q=18,
             c_qk=19,
             c_exp=20,

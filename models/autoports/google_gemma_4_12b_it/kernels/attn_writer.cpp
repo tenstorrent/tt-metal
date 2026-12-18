@@ -140,6 +140,9 @@ void kernel_main() {
                     noc_async_read(get_noc_addr(xy_x(hc), xy_y(hc), qrows + p.b * HD * 2), wq + hl * HD * 2, HD * 2);
                 }
                 noc_async_read_barrier();
+                if (i == 0) {
+                    stamp(dbg, 13);
+                }
                 cb_push_back(CB_QRM, HDT);
             }
             if (i > 0) {
@@ -169,21 +172,21 @@ void kernel_main() {
         const uint32_t head = red / RPH, part = red % RPH;
         const uint32_t g = head / NQ;
         const uint32_t ptot = P.total_pieces(g);
-        const uint32_t nblk = (ptot + 1 + 31) / 32;
+        const uint32_t nblk = ptot ? (ptot + 31) / 32 : 1;
         const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
         volatile uint32_t* sem_part = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_PART));
-        // stack rows past the dummy slot are never written: zero them (L1 holds arbitrary data, and a NaN there
-        // would survive the zero weight in the matmul)
-        if (nblk * 32 > ptot + 1) {
-            zero_l1(ostk + (ptot + 1) * RBR, (nblk * 32 - ptot - 1) * RBR);
+        // stack rows past the last partial are never written: zero them (L1 holds arbitrary data, and a NaN there
+        // would survive the zero weight in the matmul). Users without partials get a zero Sel row: L = 0, out = 0.
+        if (nblk * 32 > ptot) {
+            zero_l1(ostk + ptot * RBR, (nblk * 32 - ptot) * RBR);
         }
-        noc_semaphore_wait_min(sem_part, ptot);
-        stamp(dbg, DBG_W_RIN);
         cb_reserve_back(CB_MREF, nblk);
         cb_reserve_back(CB_SEL, nblk);
         const uint32_t wm = get_write_ptr(CB_MREF), wsel = get_write_ptr(CB_SEL);
         zero_l1(wm, nblk * BF_TILE);
         zero_l1(wsel, nblk * BF_TILE);
+        noc_semaphore_wait_min(sem_part, ptot);
+        stamp(dbg, DBG_W_RIN);
         volatile uint16_t* mref = reinterpret_cast<volatile uint16_t*>(wm);
         volatile uint16_t* sel = reinterpret_cast<volatile uint16_t*>(wsel);
         auto tidx = [](uint32_t r, uint32_t c) -> uint32_t {  // element index in a 32x32 tile
@@ -192,13 +195,11 @@ void kernel_main() {
         auto mptr = [&](uint32_t i) -> volatile uint16_t* {
             return reinterpret_cast<volatile uint16_t*>(ostk + i * RBR + (HDTR + 1) * 64);
         };
-        uint32_t has = 0;
         for (uint32_t b = 0; b < 16; ++b) {
             const uint32_t n = P.npieces(b, g);
             if (n == 0) {
                 continue;
             }
-            has |= 1u << b;
             const uint32_t s0 = P.slot_base(b, g);
             uint16_t best = *mptr(s0);
             for (uint32_t i = s0 + 1; i < s0 + n; ++i) {
@@ -210,14 +211,6 @@ void kernel_main() {
             for (uint32_t i = s0; i < s0 + n; ++i) {
                 mref[(i >> 5) * 1024 + tidx(i & 31, 0)] = best;
                 sel[(i >> 5) * 1024 + tidx(b, i & 31)] = 0x3F80;
-            }
-        }
-        // dummy slot ptot: O = 0, l = 1, m = 0; it stands in for rows without partials
-        zero_l1(ostk + ptot * RBR, RBR);
-        *reinterpret_cast<volatile uint16_t*>(ostk + ptot * RBR + HDTR * 64) = 0x3F80;
-        for (uint32_t r = 0; r < 32; ++r) {
-            if (!(r < 16 && (has >> r) & 1)) {
-                sel[(ptot >> 5) * 1024 + tidx(r, ptot & 31)] = 0x3F80;
             }
         }
         cb_push_back(CB_MREF, nblk);
