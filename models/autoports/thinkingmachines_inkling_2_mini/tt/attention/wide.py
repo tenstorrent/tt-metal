@@ -8,7 +8,7 @@ from ..layer import buffer, kernel
 from ..rectangles import cover
 
 
-def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full):
+def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full, audit=False):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
     xy = [(p.x, p.y) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -26,12 +26,22 @@ def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full):
     )
     cfg.unpack_to_dest_mode = vector(modes) if vector else modes
 
+    if audit and out.shape[-2] < 2 * ((valid + 31) // 32) * 32:
+        raise ValueError("Audit requires double the output rows")
+
     def stage(name, config, tensors):
         args = [t.buffer_address() for t in tensors]
         if name == "writer":
             args.extend(multicast)
         runtime = [(c, [i, start, valid, int(full), *args]) for i, c in enumerate(coords)]
-        return kernel(f"../attention/wide_{name}.cpp", cores, tensors, config, runtime)
+        return kernel(
+            f"../attention/wide_{name}.cpp",
+            cores,
+            tensors,
+            config,
+            runtime,
+            defines=[("INKLING_ROW_STATS", "1")] if audit else [],
+        )
 
     f32 = ttnn.float32
     b16 = ttnn.bfloat16
@@ -59,6 +69,8 @@ def launch(mesh, x, coeff, raw, pages, kv, profiles, out, start, valid, full):
         (f32, 1),
         (b16, 4),
     ]
+    if audit:
+        buffers.append((b16, 2))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),

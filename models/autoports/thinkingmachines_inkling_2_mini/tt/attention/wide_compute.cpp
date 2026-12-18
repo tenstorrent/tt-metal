@@ -8,6 +8,15 @@
 #include "wide_vector.hpp"
 
 namespace ink::attn::wide {
+// The pack RISC reads the received inputs directly in L1. Do not release
+// these slots on unpack until pack has finished the RVV stores.
+inline void finish_vectors() {
+    DataflowBuffer ack(staging);
+    ack.reserve_back(1);
+    ack.push_back(1);
+    ack.wait_front(1);
+    ack.pop_front(1);
+}
 inline void cache(const Parameters& p) {
     DataflowBuffer in(kv_input), out(kv_output);
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
@@ -22,6 +31,7 @@ inline void cache(const Parameters& p) {
             CacheTask(p, task));
 #endif
         out.push_back(5);
+        finish_vectors();
         in.pop_front(6);
     }
 }
@@ -63,6 +73,10 @@ inline void attention(const Parameters& p, const QueryTask& t) {
     projected.pop_front(32);
     unsigned prev_max = max_a, cur_max = max_b, prev_sum = sum_a, cur_sum = sum_b, prev_acc = acc_a, cur_acc = acc_b;
     constexpr uint32_t unit = 0x3f800000;
+#ifdef INKLING_ROW_STATS
+    DataflowBuffer stats(22);
+    stats.reserve_back(2);
+#endif
     for (unsigned page = t.first; page <= t.last; ++page) {
         pack_reconfig_data_format(scores);
         matmul_blocks(query, keys, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
@@ -82,6 +96,26 @@ inline void attention(const Parameters& p, const QueryTask& t) {
             online_mul_add_fp32<1, 1, true, false>(prev_sum, factor, cur_sum);
             online_mul_add_fp32<1, 4, true, true>(prev_acc, factor, cur_acc);
         }
+#ifdef INKLING_ROW_STATS
+        if (page - t.first < 32) {
+            DataflowBuffer hi(cur_max), total(cur_sum);
+            hi.wait_front(1);
+            total.wait_front(1);
+            auto m = hi.get_tile_address(0);
+            auto d = total.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+            auto output = reinterpret_cast<uint16_t*>(stats.get_write_ptr() << 4);
+            for (unsigned i = 0; i < 32; ++i) {
+                unsigned col = page - t.first;
+                unsigned off = tile_offset(i, col / 16) + col % 16;
+                output[off] = reinterpret_cast<uint32_t*>(m)[tile_offset(i, 0)] >> 16;
+                auto den = reinterpret_cast<float*>(d);
+                auto mass = sum(add(read(den + tile_offset(i, 0)), read(den + tile_offset(i, 1))));
+                output[1024 + off] = __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(mass)) >> 16;
+            }
+#endif
+        }
+#endif
         std::swap(prev_max, cur_max);
         std::swap(prev_sum, cur_sum);
         std::swap(prev_acc, cur_acc);
@@ -107,7 +141,11 @@ inline void attention(const Parameters& p, const QueryTask& t) {
         reinterpret_cast<float*>(maxima),
         reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
 #endif
+#ifdef INKLING_ROW_STATS
+    stats.push_back(2);
+#endif
     result.push_back(4);
+    finish_vectors();
     acc.pop_front(4);
     sm.pop_front(1);
     peak.pop_front(1);

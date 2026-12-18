@@ -32,7 +32,7 @@ def host(t):
     return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
 
-def check(mesh, checkpoint, g, visit, start, valid, wide=False):
+def check(mesh, checkpoint, g, visit, start, valid, wide=False, audit=False):
     print("wide prefill", visit, start, valid, flush=True)
     full = visit % 6 == 5
     w = checkpoint.layer(visit, experts=None)
@@ -60,19 +60,59 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False):
     table = upload(mesh, page_ids, ttnn.int32)
     kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
-    out = upload(mesh, torch.zeros(rows, 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+    out = upload(mesh, torch.zeros(rows * (2 if audit else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
 
     def launch():
-        return run(mesh, x, coeff, raw, table, kv, profiles, out, start=start, valid_rows=valid, full=full, wide=wide)
+        return run(
+            mesh,
+            x,
+            coeff,
+            raw,
+            table,
+            kv,
+            profiles,
+            out,
+            start=start,
+            valid_rows=valid,
+            full=full,
+            wide=wide,
+            audit=audit,
+        )
 
     launch()
     ttnn.synchronize_device(mesh)
-    result = host(out).transpose(0, 1).reshape(rows, -1)
+    output = host(out)
+    result = output[:, :rows].transpose(0, 1).reshape(rows, -1)
     ref = g["context"][start:length].flatten(1) * g["gate"][start:length]
     rel = (result[:valid] - ref).norm(dim=-1) / ref.norm(dim=-1)
     gain = (result[:valid] * ref).sum() / ref.square().sum()
     print("relative mean", rel.mean().item(), "max", rel.max().item(), "gain", gain.item(), flush=True)
-    assert rel.max() < 0.04 and abs(gain - 1) < 0.015
+    if audit:
+        stats = output[:, rows:].reshape(4, rows // 32, 32, 6, 4, 32).permute(1, 2, 0, 3, 4, 5).reshape(rows, 24, 4, 32)
+        for row in range(0, valid, 32):
+            print("group", row, "mean", rel[row : row + 32].mean().item(), "max", rel[row : row + 32].max().item())
+        row = int(rel.argmax())
+        head = int((result[row] - ref[row]).reshape(24, 128).norm(dim=-1).argmax())
+        pos = start + row
+        first = 0 if full else max(0, (start + (row // 32) * 32 - 1023) // 128)
+        print("worst", row, head, pos)
+        for page in range(first, min(first + 32, pos // 128 + 1)):
+            idx = torch.arange(max(first * 128, 0 if full else pos - 1023), min(page * 128 + 128, pos + 1))
+            if idx.numel():
+                expected = g["k"][idx, head // 3] @ g["q"][pos, head] * 128**-0.5
+                bias = g["rel"][pos, head] @ w["attn.rel_logits_proj.proj"]
+                valid_bias = pos - idx < 1024
+                expected[valid_bias] += bias[pos - idx[valid_bias]]
+                print(
+                    "page",
+                    page,
+                    "peak/mass",
+                    stats[row, head, :2, page - first].tolist(),
+                    "expected",
+                    expected.max().item(),
+                    (expected - expected.max()).exp().sum().item(),
+                )
+
     assert torch.count_nonzero(result[valid:]) == 0
     cached = host(kv).reshape(4, n_pages, 4, 128, 128)
     ring = host(raw).reshape(4, n_pages, 4, 3, 128)
@@ -86,6 +126,7 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False):
                 v = ring[:, physical, first : first + 2, (pos % 128) % 3].reshape(-1)
                 ideal = g[key + "_raw"][pos].flatten()
                 assert (v - ideal).norm() / ideal.norm() < 0.005
+    assert rel.max() < 0.04 and abs(gain - 1) < 0.015
     if start % 128 == 0:
         print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=8), "us", flush=True)
 
@@ -94,6 +135,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wide", action="store_true")
     parser.add_argument("--long", action="store_true")
+    parser.add_argument("--audit", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -111,7 +153,7 @@ def main():
         for visit in (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
             for start, valid in cases:
-                check(mesh, ckpt, g, visit, start, valid, args.wide)
+                check(mesh, ckpt, g, visit, start, valid, args.wide, args.audit)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

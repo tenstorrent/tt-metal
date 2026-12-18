@@ -50,6 +50,16 @@ void kernel_main() {
             noc_async_write(cb.get_read_ptr() + 2048 * j, out.get_noc_addr(tile), 2048);
         }
         noc_async_write_barrier();
+#ifdef INKLING_ROW_STATS
+        DataflowBuffer stats(22);
+        stats.wait_front(2);
+        for (unsigned k = 0; k < 2; ++k) {
+            unsigned tile = p.q_count() * 4 + t.offset / 32 * 24 + t.head * 4 + k;
+            noc_async_write(stats.get_read_ptr() + k * 2048, out.get_noc_addr(tile), 2048);
+        }
+        noc_async_write_barrier();
+        stats.pop_front(2);
+#endif
         cb.pop_front(4);
     }
     meta.pop_front(9);
