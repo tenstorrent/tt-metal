@@ -390,13 +390,20 @@ void kernel_main() {
         const uint32_t slot = wave * 8 + worker / 9;
         const uint32_t total = plan->length[slot];
         for (uint32_t part = 0; part < input_tiles; ++part) {
+#ifdef INK_MOE_STAGED
+            // Each raw input has a complete 72-page buffer. The previous
+            // activation barrier retires both before the next reuse.
+            DataflowBuffer raw_slab(part ? 55 : 7);
+#else
+            auto& raw_slab = dense;
+#endif
             const uint32_t left = total > (part % row_tiles) * 32 ? total - (part % row_tiles) * 32 : 0;
             const uint32_t length = left < active_rows ? left : active_rows;
-            dense.reserve_back(72);
+            raw_slab.reserve_back(72);
             if (length < active_rows) {
-                noc.async_write_zeros(dense, (active_rows - length) * 4608, {.offset_bytes = length * 4608});
+                noc.async_write_zeros(raw_slab, (active_rows - length) * 4608, {.offset_bytes = length * 4608});
 #if defined(INK_MOE_LOW_X) && !defined(INK_MOE_PAIRED)
-                noc.async_write_zeros(dense, (active_rows - length) * 4608, {.offset_bytes = (16 + length) * 4608});
+                noc.async_write_zeros(raw_slab, (active_rows - length) * 4608, {.offset_bytes = (16 + length) * 4608});
 #endif
                 noc.write_zeros_l1_barrier();
             }
@@ -415,17 +422,17 @@ void kernel_main() {
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A) || defined(INK_MOE_SHARE_INPUT)
                 // The old stripe memory can hold more weight tiles or a second FP32 accumulator.
 #if defined(INK_MOE_LOW_X) && defined(INK_MOE_PAIRED)
-                noc.async_read(part ? low : x, dense, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
+                noc.async_read(part ? low : x, raw_slab, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
 #else
-                noc.async_read(x, dense, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
+                noc.async_read(x, raw_slab, 4608, {.page_id = token}, {.offset_bytes = i * 4608});
 #endif
 #if defined(INK_MOE_LOW_X) && !defined(INK_MOE_PAIRED)
-                noc.async_read(low, dense, 4608, {.page_id = token}, {.offset_bytes = (16 + i) * 4608});
+                noc.async_read(low, raw_slab, 4608, {.page_id = token}, {.offset_bytes = (16 + i) * 4608});
 #endif
 #else
                 noc.async_read(
                     UnicastEndpoint{},
-                    dense,
+                    raw_slab,
                     4608,
                     {.noc_x = x0 + column(token / 32),
                      .noc_y = y0 + token / 288,
@@ -439,7 +446,7 @@ void kernel_main() {
             // tilizing this buffer before it was reused in the present wave.
             Semaphore<> ready(5);
             const uint32_t y = y0 + worker / 9;
-#ifdef INK_MOE_PAIRED
+#if defined(INK_MOE_PAIRED) && !defined(INK_MOE_STAGED)
             if (part) {
                 // A peer may overwrite the first half only once every
                 // worker in this row has tilized it.
@@ -457,7 +464,7 @@ void kernel_main() {
                     const uint32_t local = 4608 * start;
                     auto send = [&](uint32_t left, uint32_t right, uint32_t n) {
                         noc.async_write_multicast(
-                            dense,
+                            raw_slab,
                             MulticastEndpoint{},
                             4608 * (last - first),
                             n,
@@ -466,18 +473,20 @@ void kernel_main() {
                              .noc_y_start = y,
                              .noc_x_end = reverse ? left : right,
                              .noc_y_end = y,
-                             .addr = dense.get_write_ptr() + local});
+                             .addr = raw_slab.get_write_ptr() + local});
                     };
                     send(x0, x0 + 6, col < 7 ? 6 : 7);
                     if (col < 7) {
                         send(x0 + 9, x0 + 10, 2);
                     } else {
                         noc.async_write(
-                            dense,
+                            raw_slab,
                             UnicastEndpoint{},
                             4608 * (last - first),
                             {.offset_bytes = local},
-                            {.noc_x = x0 + (col == 7 ? 10u : 9u), .noc_y = y, .addr = dense.get_write_ptr() + local});
+                            {.noc_x = x0 + (col == 7 ? 10u : 9u),
+                             .noc_y = y,
+                             .addr = raw_slab.get_write_ptr() + local});
                     }
                 };
                 share(first);
@@ -493,7 +502,7 @@ void kernel_main() {
             }
             ready.wait_min(8 * (wave * input_tiles + part + 1));
 #endif
-            dense.push_back(72);
+            raw_slab.push_back(72);
         }
         mark(19 + wave * 7);
         scales.reserve_back(row_tiles);

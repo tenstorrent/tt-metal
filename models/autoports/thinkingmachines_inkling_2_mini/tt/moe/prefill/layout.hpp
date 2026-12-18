@@ -21,7 +21,12 @@ constexpr uint32_t terms = 2;
 #else
 constexpr uint32_t terms = 1;
 #endif
-constexpr uint32_t capacity = 2048 * 8 / group_size + 128;
+#ifdef INK_MOE_STAGED
+constexpr uint32_t max_rows = 1024;
+#else
+constexpr uint32_t max_rows = 2048;
+#endif
+constexpr uint32_t capacity = max_rows * 8 / group_size + 128;
 struct Entry {
     uint32_t token;
     uint32_t weight;
@@ -32,7 +37,7 @@ struct Plan {
     uint32_t length[capacity];
     Entry items[capacity][group_size];
 };
-constexpr uint32_t plan_pages = group_size == 64 ? 49 : 42;
+constexpr uint32_t plan_pages = max_rows == 1024 ? 25 : group_size == 64 ? 49 : 42;
 constexpr uint32_t row_tiles = group_size == 64 ? 2 : 1;
 constexpr uint32_t active_rows = group_size == 16 ? 16 : 32;
 #if defined(INK_MOE_LOW_X) || defined(INK_MOE_LOW_A)

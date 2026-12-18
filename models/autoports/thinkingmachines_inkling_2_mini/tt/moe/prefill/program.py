@@ -27,6 +27,7 @@ def program(
     parallel=False,
     pipeline=False,
     paired=False,
+    staged=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -109,6 +110,10 @@ def program(
             gate_pages, down_pages = (144, 108) if blocks * (2 if low_a else 1) <= 16 else (96, 72)
         else:
             gate_pages, down_pages = (96, 90) if blocks <= 16 else (32, 72)
+    if staged:
+        if not paired or low_x is None or rows > 1024:
+            raise ValueError("Staging separate inputs requires at most 1024 two-term assignments")
+        flags.append(("INK_MOE_STAGED", "1"))
     if paired:
         if (low_a and low_x is None) or not (
             dual
@@ -170,6 +175,7 @@ def program(
             *(
                 [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
             ),  # persistent 32-token row-major X stripe
+            *([buffer(cores, 55, ttnn.bfloat16, 72)] if staged else []),
             buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
             buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
             buffer(cores, 42, ttnn.float32, 1),
@@ -183,7 +189,9 @@ def program(
             *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
             *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
             *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-            buffer(cores, 50, ttnn.float32, 49 if paired and not split else 42),  # expert assignments and valid counts
+            buffer(
+                cores, 50, ttnn.float32, 25 if staged else 49 if paired and not split else 42
+            ),  # expert assignments and valid counts
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],
     )

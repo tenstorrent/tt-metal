@@ -130,7 +130,11 @@ void kernel_main() {
     for (uint32_t wave = 0; wave < waves; ++wave) {
         tilize_rows<7>();
 #ifdef INK_MOE_PAIRED
+#ifdef INK_MOE_STAGED
+        tilize_rows<55>();
+#else
         tilize_rows<7>();
+#endif
         x.wait_front(144);
 #endif
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
