@@ -2285,6 +2285,16 @@ class TestLoad:
         ns_cyc.self_ref = ns_cyc
         assert "cycle" in str(reader_mod._arg_sig(ns_cyc))
 
+        # operator.itemgetter / attrgetter / methodcaller distinguish distinct arguments without ASLR addresses.
+        import operator
+
+        assert reader_mod._callable_sig(operator.itemgetter(0)) != reader_mod._callable_sig(operator.itemgetter(1))
+        assert reader_mod._callable_sig(operator.itemgetter(0)) == reader_mod._callable_sig(operator.itemgetter(0))
+        assert reader_mod._callable_sig(operator.attrgetter("a")) != reader_mod._callable_sig(operator.attrgetter("b"))
+        mc_sig = reader_mod._callable_sig(operator.methodcaller("m", _ns_helper, k=1))
+        assert mc_sig != reader_mod._callable_sig(operator.methodcaller("m", _ns_helper, k=2))
+        assert "0x" not in str(mc_sig)
+
         def run_two_custom(group, _fake):
             tls.rank = group.rank
             tls.group = group
