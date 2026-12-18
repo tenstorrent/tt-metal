@@ -713,23 +713,45 @@ ALWI void user_step2(uint32_t b, bool first) {
     for (uint32_t mi = 0; mi < 4; mi++) {
         for (uint32_t n0 = 0; n0 < 4; n0 += 3) {
             const uint32_t nn = (4 - n0 < 3) ? (4 - n0) : 3;
+            const bool st = b == 0 && mi == 1 && n0 == 0;
             tile_regs_acquire();
+            if (st) {
+                Q4_TS(30);
+            }
             cfg_un(cb_S, cb_sn);
             copy_init(cb_S);
+            if (st) {
+                Q4_TS(31);
+            }
             for (uint32_t j = 0; j < nn; j++) {
                 copy_tile(cb_S, mi * 4 + n0 + j, j);
+            }
+            if (st) {
+                Q4_TS(32);
             }
             cfg_un(cb_sc, cb_sn);
             copy_init(cb_sc);
             copy_tile(cb_sc, 0, nn);
+            if (st) {
+                Q4_TS(33);
+            }
             sfpu_mul_bcast_col_init();
             for (uint32_t j = 0; j < nn; j++) {
                 sfpu_mul_bcast_col(j, nn);
             }
+            if (st) {
+                Q4_TS(34);
+            }
             cfg_mm(cb_kc, cb_u, cb_sn);
             matmul_init(cb_kc, cb_u);
+            if (st) {
+                Q4_TS(35);
+            }
             for (uint32_t j = 0; j < nn; j++) {
                 matmul_tiles(cb_kc, cb_u, mi, n0 + j, j);
+            }
+            if (st) {
+                Q4_TS(36);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -737,6 +759,9 @@ ALWI void user_step2(uint32_t b, bool first) {
                 pack_to(j, cb_sn, mi * 4 + n0 + j);
             }
             tile_regs_release();
+            if (st) {
+                Q4_TS(37);
+            }
         }
     }
     cb_push_back(cb_sn, 16);

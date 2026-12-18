@@ -174,11 +174,12 @@ def main():
                     f"core starts min/max {r(st[:,0,0].min())}/{r(st[:,0,0].max())}"
                 )
             g0 = GDN[0]
-            tt_ = ts[0, g0, 1, 100:130].astype("int64")
+            tt_ = ts[0, g0, 1, 100:140].astype("int64")
             base_ = tt_[0]
             names = {0: "start", 1: "conv", 2: "qknorm", 3: "gates", 4: "users", 5: "outnorm"}
             print("GDN core 0 TRISC (ticks from conv start):", {names[i]: int(tt_[i] - base_) for i in range(6)})
             print("  user 0 phases:", [int(tt_[20 + k] - base_) for k in range(1, 10)])
+            print("  S-update batch (unpack-thread stamps):", [int(tt_[31 + k] - tt_[30 + k]) for k in range(7)])
     finally:
         ttnn.close_mesh_device(md)
 
