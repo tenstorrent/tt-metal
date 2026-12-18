@@ -109,8 +109,9 @@ constexpr uint8_t kReduceScatterHoldCb = 6, kReduceScatterFinalBlockCb = 7, kRed
                   kReduceScatterOutputForwardCb = 11, kReduceScatterPassSyncCb = 12, kReduceScatterFinalFreeCb = 20;
 constexpr uint8_t kLatentCb = 13, kDispatchPrepUnitCb = 14, kDispatchPrepOutCb = 15, kLatentReadyCb = 16;
 constexpr uint8_t kRouterXCb = 17, kRouterWCb = 18, kRouterOutCb = 19;
-// the x gather's
-constexpr uint32_t kArrivalIncrementEvery = 8;
+// the x gather's: a fused arrival increment every 32 packets (over 8: GLM-5.3 6 KB carve 10k -1.8%, 64 no better; a
+// relay port waits on them)
+constexpr uint32_t kArrivalIncrementEvery = 32;
 constexpr uint8_t kXGatherCb = 0;
 // the router cores' CB ids
 enum RouterCb : uint8_t {
@@ -162,7 +163,8 @@ inline DataMovementConfigDescriptor data_movement(DataMovementProcessor risc, NO
 
 // A define: only what no named arg can carry - the per-chip values (chip_values turns them into reads of the chip's
 // DRAM table block), the list-valued ROUTE_WORDS_*_INIT, ROUTER_SQRTSOFTPLUS with the LLK's INP_FLOAT32,
-// WATCHER_ROUTING_ARGS_OFFSET (also a per-chip value: it selects the fabric headers the watcher includes)
+// ROUTER_SOFTMAX, WATCHER_ROUTING_ARGS_OFFSET (also a per-chip value: it selects the fabric headers the watcher
+// includes)
 inline void define(KernelDescriptor& kernel_descriptor, const std::string& name, const std::string& value = "") {
     kernel_descriptor.defines.emplace_back(name, value);
 }

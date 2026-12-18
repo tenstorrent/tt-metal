@@ -50,7 +50,7 @@
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"

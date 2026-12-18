@@ -56,9 +56,11 @@ import torch  # noqa: F401
 
 import ttnn
 
-# Generic helpers shared with the other Quasar op suites. The VAD-variant model also ran on a
-# 5x4 grid, so its 20-core memory-config helpers apply unchanged.
+# Generic helpers shared with the other Quasar op suites, including the bfloat8_b stand-in
+# switches (``bf8_dtype``). The VAD-variant model also ran on a 5x4 grid, so its 20-core
+# memory-config helpers apply unchanged.
 from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # noqa: F401
+    BLOCK_FLOAT_DTYPES,
     DTYPES,
     MODEL_GRID_X,
     MODEL_GRID_Y,
@@ -66,6 +68,7 @@ from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # n
     assert_lossless,
     assert_pcc,
     assert_shape_dtype,
+    bf8_dtype,
     comp_pcc,
     from_tt,
     hs20,
@@ -77,9 +80,13 @@ from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # n
     to_tt,
     to_tt_mem,
     torch_rand,
+    uint32_dtype,
     with_default_mesh,
     with_mesh_l1small,
+    xfail_bf16_mx_activation_on_quasar,
+    xfail_bf8_on_quasar,
     xfail_on_quasar,
+    xfail_uint32_on_quasar,
 )
 
 # =============================================================================
@@ -119,60 +126,6 @@ OFT_L1_SMALL_SIZE = 32768
 
 
 # =============================================================================
-# bfloat8_b stand-ins (Quasar has no block-float formats)
-# =============================================================================
-
-# Quasar has no bfloat8_b (``is_supported_quasar`` in tt_backend_api_types.cpp), so a bfloat8_b
-# case is rejected before the op runs. The same three env switches as the gpt_oss / qwen3_vl /
-# panoptic_deeplab suites pick what bfloat8_b is run as instead (set at most one):
-#
-#   * ``TTNN_GRAPH_OPS_BF8_AS_BF16=1``   bfloat8_b -> bfloat16
-#   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8R=1`` bfloat8_b -> MXFP8R (``ttnn.mxfp8_e5m2``, 5-bit exponent)
-#   * ``TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1`` bfloat8_b -> MXFP8P (``ttnn.mxfp8_e4m3``, 4-bit exponent)
-#
-# The switches apply on every architecture, so a stand-in can also be checked on Wormhole /
-# Blackhole. Only the files that call ``bf8_dtype`` honour them.
-
-
-def _env_flag(name: str) -> bool:
-    return os.environ.get(name, "") not in ("", "0", "false", "False")
-
-
-BF8_AS_BF16 = _env_flag("TTNN_GRAPH_OPS_BF8_AS_BF16")
-BF8_AS_MXFP8R = _env_flag("TTNN_GRAPH_OPS_BF8_AS_MXFP8R")
-BF8_AS_MXFP8P = _env_flag("TTNN_GRAPH_OPS_BF8_AS_MXFP8P")
-if BF8_AS_BF16 + BF8_AS_MXFP8R + BF8_AS_MXFP8P > 1:
-    raise ValueError(
-        "set at most one of TTNN_GRAPH_OPS_BF8_AS_BF16, TTNN_GRAPH_OPS_BF8_AS_MXFP8R, TTNN_GRAPH_OPS_BF8_AS_MXFP8P"
-    )
-
-# ttnn dtype that bfloat8_b is replaced with, or None when no switch is set.
-BF8_STAND_IN = (
-    ttnn.bfloat16 if BF8_AS_BF16 else ttnn.mxfp8_e5m2 if BF8_AS_MXFP8R else ttnn.mxfp8_e4m3 if BF8_AS_MXFP8P else None
-)
-
-# Block-float dtypes: values share a per-block exponent, so results get the looser PCC floor.
-BLOCK_FLOAT_DTYPES = (ttnn.bfloat8_b, ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
-
-
-def bf8_dtype(name: str):
-    """The ttnn dtype for ``DTYPES`` key ``name``, with bfloat8_b replaced by the switch's stand-in."""
-    dtype = DTYPES[name]
-    if dtype == ttnn.bfloat8_b and BF8_STAND_IN is not None:
-        return BF8_STAND_IN
-    return dtype
-
-
-def xfail_bf8_on_quasar(*names: str) -> None:
-    """xfail on Quasar when a bfloat8_b case runs with no ``TTNN_GRAPH_OPS_BF8_AS_*`` switch set."""
-    if BF8_STAND_IN is None and "bfp8" in names:
-        xfail_on_quasar(
-            "Quasar has no bfloat8_b format; set TTNN_GRAPH_OPS_BF8_AS_BF16, "
-            "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P to run it as a stand-in"
-        )
-
-
-# =============================================================================
 # Backend selection
 # =============================================================================
 
@@ -184,7 +137,7 @@ def op(name: str, *, experimental: bool = False):
     objects are rejected on Quasar (``tt_metal/impl/kernels/kernel.hpp``); the ports live in
     ``ttnn.experimental.quasar``. Elsewhere the mainline op (``ttnn.<name>``, or
     ``ttnn.experimental.<name>`` for ``experimental=True``) is used. Ops whose mainline
-    factory is already Metal 2.0 (unary, permute, intimg, interleaved<->sharded) and ops with
+    factory is already Metal 2.0 (unary, permute, intimg, typecast, interleaved<->sharded) and ops with
     no port yet are called directly instead.
     """
     if is_quasar():
@@ -195,6 +148,33 @@ def op(name: str, *, experimental: bool = False):
 def xfail_no_quasar_port(op_name: str) -> None:
     """xfail on Quasar for an op whose mainline factory builds legacy kernels and has no port yet."""
     xfail_on_quasar(f"{op_name} has no Quasar port: its mainline factory builds legacy DataMovementKernels")
+
+
+def on_emulator() -> bool:
+    """True when ``TT_METAL_SIMULATOR`` is a directory: the Quasar RTL emulator or a simulation server.
+
+    ttsim run directly is a ``.so`` file instead.
+    """
+    sim = os.environ.get("TT_METAL_SIMULATOR", "")
+    return bool(sim) and os.path.isdir(sim)
+
+
+def xfail_dram_overflow_on_emulator(mesh_device, needed_bytes: int, what: str) -> None:
+    """xfail on the Quasar emulator when ``needed_bytes`` of DRAM cannot be allocated there.
+
+    The emulator models back only 64 MiB of DRAM per channel (``qa_emulator_models.hpp``), against
+    1 GiB on Quasar and on ttsim, so a case whose tensors are small can still run out of DRAM
+    through an op's intermediate buffers. Elsewhere the case runs, so a real out-of-memory still fails.
+    """
+    if not (is_quasar() and on_emulator()):
+        return
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    free_bytes = view.num_banks * view.largest_contiguous_bytes_free_per_bank
+    if needed_bytes > free_bytes:
+        pytest.xfail(
+            f"{what} needs {needed_bytes} B of DRAM; the Quasar emulator has {free_bytes} B free "
+            "(64 MiB per channel, #69848)"
+        )
 
 
 def hs_rows(rows: int, num_cores: int = MODEL_NUM_CORES) -> int:

@@ -136,20 +136,23 @@ def _replay_us(mesh, tid, n=50):
     indirect=True,
 )
 @pytest.mark.parametrize("mesh_device", [pytest.param((1, 8), id="1x8")], indirect=True)
-def test_mlp_tp_decode_ds(mesh_device, reset_seeds, ensure_gc, request):
+def test_mlp_tp_decode_ds(mesh_device, reset_seeds, ensure_gc, request, monkeypatch):
     """The verify's decode MLP on DRAM-sharded matmuls against the 1D matmuls it replaces.
 
-    Arms: gate/up bfloat4_b on the 1D matmuls at LoFi (the replaced path), on the DRAM-sharded matmuls at LoFi (the
-    default) and HiFi4; gate/up bfloat8_b on the 1D matmuls at HiFi2 and on the DRAM-sharded ones at HiFi4. down is
-    bfloat8_b in every arm. Each arm takes the same RES40 input and a zero residual through DecodeResidualAllReduce, so
-    its output is the all-reduced MLP output, compared with an fp32 reference on the checkpoint weights. The default
-    must not be less accurate than the replaced path, and HiFi4 not less accurate than LoFi. Trace replays of every
-    arm compile no program after the eager warm-up runs; their time per MLP (with its all-reduce) is logged."""
+    Arms: gate/up bfloat4_b on the 1D matmuls at LoFi, on the DRAM-sharded matmuls at LoFi and HiFi4 (the models are
+    built with QWEN36_MLP_GATEUP_DTYPE=bfp4); gate/up bfloat8_b on the 1D matmuls at HiFi2 (the replaced path at the
+    default dense MLP precision) and on the DRAM-sharded ones at HiFi2 (the default) and HiFi4. down is bfloat8_b in
+    every arm. Each arm takes the same RES40 input and a zero residual through DecodeResidualAllReduce, so its output is
+    the all-reduced MLP output, compared with an fp32 reference on the checkpoint weights. Each DRAM-sharded arm must
+    not be less accurate than the 1D arm of its dtype and fidelity, and HiFi4 not less accurate than LoFi. Trace
+    replays of every arm compile no program after the eager warm-up runs; their time per MLP (with its all-reduce) is
+    logged."""
     from models.demos.blackhole.qwen36.tt import tp_common as tpc
     from models.demos.blackhole.qwen36.tt.decode_allreduce import get_decode_allreduce
     from models.tt_transformers.tt.ccl import TT_CCL
 
     os.environ.setdefault("HF_MODEL", model_path())
+    monkeypatch.setenv("QWEN36_MLP_GATEUP_DTYPE", "bfp4")  # ds and one_d load bfloat4_b gate/up; the bf8 arms below
     args = Qwen36ModelArgs(mesh_device, max_batch_size=8, max_seq_len=256)
     if not args.mlp_decode_ds:
         pytest.skip("mlp_decode_ds is off on this mesh")
@@ -185,6 +188,7 @@ def test_mlp_tp_decode_ds(mesh_device, reset_seeds, ensure_gc, request):
         "ds bf4 LoFi": (ds, ds.weights, lofi),
         "ds bf4 HiFi4": (ds, ds.weights, hifi4),
         "1d bf8 HiFi2": (one_d, bf8_1d, hifi2),
+        "ds bf8 HiFi2": (ds, bf8_ds, hifi2),
         "ds bf8 HiFi4": (ds, bf8_ds, hifi4),
     }
 
@@ -233,6 +237,7 @@ def test_mlp_tp_decode_ds(mesh_device, reset_seeds, ensure_gc, request):
             same = (outs[arm] == base).float().mean().item()
             logger.info(f"[MLP_DS] rows={rows} {arm}: {same:.1%} of the outputs equal those of 1d bf4 LoFi")
         assert err["ds bf4 LoFi"] <= 1.05 * err["1d bf4 LoFi"], err
+        assert err["ds bf8 HiFi2"] <= 1.05 * err["1d bf8 HiFi2"], err
         assert err["ds bf4 HiFi4"] <= 1.01 * err["ds bf4 LoFi"], err
         ttnn.deallocate(zero)
         if rows != 32:

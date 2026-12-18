@@ -25,7 +25,7 @@ struct MatmulDeviceOperation {
         MatmulMultiCoreProgramFactory,
         MatmulMultiCoreReuseOptimizedProgramFactory,
         MatmulMultiCoreReuseMcast1DProgramFactory,
-        MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory,  // gather_in0 legacy path
+        MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory,  // GlobalCircularBuffer in1
         MatmulMultiCoreReuseMcast2DProgramFactory,
         MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory,
         MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory>;
@@ -40,6 +40,13 @@ struct MatmulDeviceOperation {
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
     static tensor_return_value_t create_output_tensors(
+        const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
+    // The output's mesh label when the default label (the union of the operands' labels, each Shard keeping its dim
+    // number) would be wrong: a transposed operand, whose Shard lands on another output dim than the one it names, or
+    // operands split on their contracted dim K, whose output holds partial sums. Empty otherwise, which leaves
+    // launch() its default label. See the definition for the rules.
+    static std::vector<tt::tt_metal::TensorTopology> compute_output_topologies(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
     // NOTE: intentionally NOT named compute_program_hash so the device-operation framework does

@@ -5,10 +5,11 @@
 * Qwen36ModelArgs._init_tp_config at TP=8 on a grid of 84 or more cores with 8 DRAM banks turns mlp_decode_ds on: one
   packed [gate | up] DRAM-sharded matmul on the RES40 shards (46 cores x 3 output tiles), SiLU(gate) * up into the down
   input shards (34 cores x 2 tiles), DRAM-sharded down (54 cores x 3 tiles), both on the multicore pipeline, at the
-  LoFi of the other dense MLP matmuls. TP=4, a narrow grid, 7 DRAM banks and MLP_DECODE_DS = False keep the 1D MLP.
-* load_mlp_weights: the packed per-device [gate_d | up_d] weight and the DRAM-sharded down load under their own cache
-  keys, w1 and w3 do not load. A layer without the prefill AGMM (the MoE shared expert) or with the short-prefill path
-  (prefill_small_m_max) keeps w1 and w3.
+  math fidelity of the other dense MLP matmuls (args.mlp_math_fidelity, LoFi when None). TP=4, a narrow grid, 7 DRAM
+  banks and MLP_DECODE_DS = False keep the 1D MLP.
+* load_mlp_weights: the packed per-device [gate_d | up_d] weight (in the gate/up dtype) and the DRAM-sharded down load
+  under their own cache keys, w1 and w3 do not load. A layer without the prefill AGMM (the MoE shared expert) or with
+  the short-prefill path (prefill_small_m_max) keeps w1 and w3.
 * Qwen36MLP._forward_tp of at most one tile of rows: the op sequence on a RES40 input (no reshard), on another layout
   (one reshard to RES40) and without the RES40 all-reduce (the partial goes interleaved to tt_all_reduce).
 """
@@ -126,6 +127,12 @@ def test_the_fidelity_constant_sets_both_matmuls(configs, monkeypatch):
     assert _tp_args().mlp_ds_compute_kernel_config.math_fidelity == "HiFi4"
 
 
+def test_the_ds_matmuls_take_the_dense_mlp_fidelity(configs):
+    args = SimpleNamespace(num_devices=8, mlp_math_fidelity="HiFi2", **_QWEN38)
+    Qwen36ModelArgs._init_tp_config(args, _mesh(8))
+    assert args.mlp_ds_compute_kernel_config.math_fidelity == "HiFi2"
+
+
 @pytest.fixture
 def as_tensor(monkeypatch):
     calls = []
@@ -156,6 +163,12 @@ def test_ds_weights_load_under_their_own_cache_keys(configs, as_tensor):
         "mlp.gate_up.weight.ds_packed.tp",
         "mlp.gate_up.weight.swiglu.tp",
     ]
+
+
+def test_the_packed_decode_weight_loads_in_the_gate_up_dtype(configs, as_tensor):
+    w = mlp_mod.load_mlp_weights(_mesh(8), _state(), Path("/cache"), args=_tp_args(), gateup_dtype=ttnn.bfloat8_b)
+    assert w.w_gu_ds.dtype == ttnn.bfloat8_b and w.w_gate_up.dtype == ttnn.bfloat8_b
+    assert w.w2.dtype == ttnn.bfloat8_b
 
 
 def test_the_packed_weight_holds_gate_then_up_per_device(configs, as_tensor):

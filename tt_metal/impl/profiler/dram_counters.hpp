@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <tt-metalium/vocabulary/device_types.hpp>
+
+#include "impl/profiler/host_capture.hpp"
+#include "perf_counters/dram_counters_inventory.h"
+
+// Measured DRAM traffic per slow-dispatch program. Reference: tt-llk docs/performance_counters/dram_counters.md.
+namespace tt::tt_metal::dram_counters {
+
+inline constexpr std::string_view TRAFFIC_LOG = llk::perf::dram::TRAFFIC_LOG;
+inline constexpr std::string_view IDLE_LOG = llk::perf::dram::IDLE_LOG;
+using host_capture::FLAG_NOT_FINISHED;
+using host_capture::FLAG_OVERLAPPED;
+using host_capture::FLAG_SERVICE_ACTIVE;
+using llk::perf::dram::FLAG_DEVICE_PROFILER;
+using llk::perf::dram::FLAG_UNSETTLED;
+using llk::perf::dram::FLAG_WORDS_MAY_HAVE_WRAPPED;
+
+uint32_t launch_flags(bool overlapped, bool settled, uint32_t extra_flags);
+
+// A 32-bit tile counter can have wrapped twice or more in a window this long, which the wrapped delta cannot show.
+bool words_may_have_wrapped(uint64_t elapsed_ns);
+
+struct Reading {
+    std::chrono::steady_clock::time_point time;
+    std::vector<uint32_t> values;      // [tile][noc][captured counter], layout fixed by Plan
+    std::vector<uint32_t> tile_reads;  // register reads issued to the tile of each value, up to and including it
+};
+
+// Which registers are read; no device access, so it can be tested without hardware.
+struct Plan {
+    llk::perf::dram::Arch arch = llk::perf::dram::Arch::BLACKHOLE;
+    uint32_t num_tiles = 0;
+    uint32_t num_nocs = 0;
+    std::vector<llk::perf::noc::NocCounter> counters;  // captured NIU counters, in read order
+    std::vector<uint32_t> regs;                        // their status register indices
+
+    size_t reading_size() const { return size_t(num_tiles) * num_nocs * counters.size(); }
+};
+
+// Per tile and NoC ([tile * num_nocs + noc]): 1 when a host read of a register of the tile counts as one read word.
+using Coupling = std::vector<uint32_t>;
+
+// nullopt when the architecture has no known register map.
+std::optional<Plan> make_plan(llk::perf::dram::Arch arch, uint32_t num_tiles);
+
+bool is_read_counter(llk::perf::noc::NocCounter counter);
+bool is_write_counter(llk::perf::noc::NocCounter counter);
+std::string counter_name(llk::perf::noc::NocCounter counter);
+
+struct Delta {
+    uint32_t tile;
+    int noc;
+    llk::perf::noc::NocCounter counter;
+    uint32_t words;       // wrapped difference minus self_words, never negative
+    uint32_t self_words;  // words the capture's own reads added between the two readings
+};
+
+// Words the capture's own reads added to value i between the two readings.
+uint32_t self_words(const Plan& plan, const Coupling& coupling, const Reading& before, const Reading& after, size_t i);
+
+// Nonzero corrected differences only.
+std::vector<Delta> diff(const Plan& plan, const Coupling& coupling, const Reading& before, const Reading& after);
+
+// Drift of one register while nothing of ours runs: words = per_pair + per_second * window seconds.
+struct IdleFit {
+    double per_pair = 0.0;
+    double per_second = 0.0;
+};
+
+// Line through a back-to-back snapshot pair and a spaced one, clamped to no negative term.
+IdleFit fit_idle(double tight_words, double tight_seconds, double spaced_words, double spaced_seconds);
+
+// The capture as a host_capture family: begin snapshots right before the go signal, end settles the write counters,
+// snapshots again and writes the rows.
+const host_capture::Family& family();
+
+}  // namespace tt::tt_metal::dram_counters
