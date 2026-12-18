@@ -321,11 +321,8 @@ void py_module(nb::module_& m) {
             "Initialize distributed context");
         py_auto_context.def(
             "get_distributed_context",
-            [](AutoContext& self) -> tt::tt_metal::distributed::multihost::DistributedContext* {
-                return self.get_distributed_context().get();
-            },
-            nb::rv_policy::reference,
-            "Get distributed context");
+            &AutoContext::get_distributed_context,
+            "Get the current distributed context (raises if not initialized)");
         py_auto_context.def("get_profiler", &AutoContext::get_profiler, nb::rv_policy::reference, "Get profiler");
         py_auto_context.def("close_profiler", &AutoContext::close_profiler, "Close profiler");
         py_auto_context.def("get_ccl_resources", &AutoContext::get_ccl_resources, "Get CCL resources");
