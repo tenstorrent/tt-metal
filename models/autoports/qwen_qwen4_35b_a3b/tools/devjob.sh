@@ -38,6 +38,14 @@ fi
 if [ $UNCLEAN == 1 ]; then
   echo "[devjob] unclean exit rc=$RC: resetting card ${TT_VISIBLE_DEVICES}" >> "$LOG"
   TT_VISIBLE_DEVICES=0,1 tt-smi -r >> "$LOG" 2>&1; sleep 60
+  # a reset can come back without the chip-to-chip ethernet link (device open then fails with
+  # "connected_eth_cores.size() >= ..."): check by opening the mesh, reset again (at most twice) if it fails
+  HERE_DJ="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  for k in 1 2; do
+    if timeout 180 python -u "$HERE_DJ/open_check.py" >> "$LOG" 2>&1; then break; fi
+    echo "[devjob] post-reset open check failed: resetting card again ($k)" >> "$LOG"
+    TT_VISIBLE_DEVICES=0,1 tt-smi -r >> "$LOG" 2>&1; sleep 60
+  done
 fi
 echo -e "$START\t$END\trc=$RC\treset=$UNCLEAN\t$COMMIT\t$LOG\t$*" >> $JOBLOG
 flock -u 9
