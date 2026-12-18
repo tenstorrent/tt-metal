@@ -90,7 +90,11 @@ def main():
     import ttnn  # opens the devices: only past the reference
 
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
+    kw = {}
+    extra = int(os.environ.get("KCFG_EXTRA_KB", "0"))  # grow the kernel-config ring by shrinking worker L1
+    if extra:
+        kw["worker_l1_size"] = 1460288 - extra * 1024  # BH default unreserved L1 (base 0x1b7c0) minus extra
+    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20, **kw)
     try:
         L = WeightLoader(md)
         state = Qwen4State(md, L.cfg, num_blocks=32, max_blocks_per_user=1)
