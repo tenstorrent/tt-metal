@@ -57,7 +57,15 @@ def project(x, w):
 @pytest.mark.skipif("ENGRAM51_RUN" not in os.environ, reason="Requires locally prepared Flash 1017 fixtures")
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
-    "device_params", [dict(l1_small_size=24576, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)], indirect=True
+    "device_params",
+    [
+        dict(
+            l1_small_size=24576,
+            **({"trace_region_size": 32 << 20} if os.getenv("ENGRAM51_TRACE") else {}),
+            fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+        )
+    ],
+    indirect=True,
 )
 def test_galaxy(mesh_device, monkeypatch):
     mesh = mesh_device
@@ -117,6 +125,11 @@ def exercise(mesh, h, tables, load, method):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+
+    if os.environ.get("ENGRAM51_TRACE"):
+        assert method in ("direct48", "range")
+        compare_trace(mesh, lookup, inputs, load, {i: weight(i) for i in tables}, method)
+        return
 
     if os.environ.get("ENGRAM51_TIMELINE"):
         # Diagnostic only. Keep device-to-host tensor reads out of the
@@ -203,3 +216,93 @@ def exercise(mesh, h, tables, load, method):
         return [project(xs[i], weights[i]) for i in tables]
 
     measure("combined", combined)
+
+
+def compare_trace(mesh, lookup, inputs, load, weights, method: str) -> None:
+    """Replay fixed start=0, valid=5120 using the same buffers with two distinct ID streams."""
+    tokens, history, _, _, tail = inputs[0]
+    streams = {CASES[k][0]: ttnn.from_device(inputs[k][0]) for k in (0, 3)}
+    golden = json.loads(Path(__file__).with_name("results").joinpath("clean1.json").read_text())
+    hashes = golden["clean1"]["methods"][method]["digests"]
+    probe = bool(os.environ.get("ENGRAM51_PROBE"))
+
+    def verify(ys, name):
+        assert not any(map(any, lookup.read_status()))
+        for i in weights:
+            rows = collect(lookup.out[i])
+            assert torch.equal(rows, load(name + str(i))["rows"])
+            assert digest(rows) == hashes[name + str(i)]
+            if ys:
+                key = name + "-projection" + str(i) if name != "first" else "projection" + str(i)
+                value = digest(collect(ys[i]))
+                assert hashes.setdefault(key, value) == value
+        ids = load(name + "1")["ids"].flatten().long()
+        for j, shard in enumerate(read_shards(lookup.emb_ids)):
+            assert torch.equal(shard.flatten().long(), ids.reshape(8, 640)[j // 4])
+        for shard in read_shards(history):
+            assert torch.equal(shard.flatten().long()[:N], ids)
+        assert all(int(t.flatten()[0]) == 0 for t in read_shards(tail))
+        emit("verified_replay", stage=stage, case=name, projections=bool(ys))
+
+    for stage in ("lookup",) if probe else ("lookup", "combined"):
+
+        def eager():
+            xs, _ = lookup(*inputs[0])
+            return {i: project(xs[i], w) for i, w in weights.items()} if stage == "combined" else {}
+
+        for name in ("first", "repeat", "first"):
+            ttnn.copy_host_to_device_tensor(streams[name], tokens)
+            ys = eager()
+            ttnn.synchronize_device(mesh)
+            verify(ys, name)
+            del ys
+
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            outputs = eager()
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+
+        def replay():
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
+            return outputs
+
+        try:
+            for name in ("first", "repeat", "first"):
+                ttnn.copy_host_to_device_tensor(streams[name], tokens)
+                replay()
+                ttnn.synchronize_device(mesh)
+                verify(outputs, name)
+            for batch in (1,) if probe else (1, 16):
+                samples = {"eager": [], "trace": []}
+                modes = [("eager", eager), ("trace", replay)]
+                for n in range(-4, 12 if probe else 30):
+                    for mode, fn in modes[:: (-1 if n % 2 else 1)]:
+                        begin = time.perf_counter_ns()
+                        for _ in range(batch):
+                            result = fn()
+                        ttnn.synchronize_device(mesh)
+                        elapsed = (time.perf_counter_ns() - begin) / (1000 * batch)
+                        del result
+                        if n < 0:
+                            continue
+                        if probe:
+                            clocks = [s.flatten().long().tolist() for s in read_shards(lookup.status)]
+                            assert all(not any(x[:8]) for x in clocks)
+                            samples[mode].append(
+                                [[(b - a) % 2**32 for a, b in zip(x[8:13], x[9:14])] for x in clocks]
+                            )
+                        else:
+                            samples[mode].append(elapsed)
+                emit(
+                    "trace_compare",
+                    method=method,
+                    stage=stage,
+                    batch=batch,
+                    unit="cycles" if probe else "us",
+                    samples=samples,
+                )
+                verify(outputs, "first")
+        finally:
+            ttnn.release_trace(mesh, trace)
+        del outputs
