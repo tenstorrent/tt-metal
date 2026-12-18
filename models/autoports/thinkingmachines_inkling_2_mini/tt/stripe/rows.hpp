@@ -97,12 +97,12 @@ static __attribute__((noinline)) void weighted(
     }
 }
 
-#if (defined(INK_STRIPE_WIDE_RNE) || defined(INK_STRIPE_WIDE_SUM)) && defined(INK_NARROW_COMPUTE) && \
-    defined(INK_RNE_PACK) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+#if (defined(INK_STRIPE_WIDE_RNE) || defined(INK_STRIPE_WIDE_SUM)) && defined(INK_RNE_PACK) && \
+    defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
 #define INK_WIDE_PAIR
 // A pair of faces from one row or two rows from one face. Both use
 // exactly the same rounding steps, with different store addresses.
-template <bool Split>
+template <bool Split, unsigned Residual = 512>
 inline void save_wide_pair(uint16_t* dst, vfloat32m8_t value) {
     auto high = __riscv_vnclipu_wx_u16m4(__riscv_vreinterpret_v_f32m8_u32m8(value), 16, __RISCV_VXRM_RNE, 32);
     const auto rounded =
@@ -118,7 +118,7 @@ inline void save_wide_pair(uint16_t* dst, vfloat32m8_t value) {
         __riscv_vse16_v_u16m2(dst + 768, __riscv_vget_v_u16m4_u16m2(low, 1), 16);
     } else {
         __riscv_vse16_v_u16m4(dst, high, 32);
-        __riscv_vse16_v_u16m4(dst + 512, low, 32);
+        __riscv_vse16_v_u16m4(dst + Residual, low, 32);
     }
 }
 #endif
@@ -139,7 +139,7 @@ static __attribute__((noinline)) void finish_rows(
             auto src = reinterpret_cast<const float*>(input + 3840 * r);
             auto out = reinterpret_cast<uint16_t*>(result + r * (tile ? 32 : stripe_bytes(low, stride)));
 #if defined(INK_WIDE_PAIR) && defined(INK_STRIPE_WIDE_RNE) && defined(INK_SHARED_COEFF)
-            if (tile && (controlled || low)) {
+            if (controlled ? tile : low) {
                 auto one = __riscv_vslidedown_vx_f32m4(inv, r, lanes);
                 auto bits = __riscv_vmv_x_s_u32m4_u32(__riscv_vreinterpret_v_f32m4_u32m4(one));
 #pragma GCC unroll 1
@@ -156,7 +156,12 @@ static __attribute__((noinline)) void finish_rows(
                         auto w = __riscv_vle32_v_f32m8(reinterpret_cast<const float*>(input) + 9 * width + j, 32);
                         y = __riscv_vfmul_vv_f32m8(y, w, 32);
                     }
-                    save_wide_pair<true>(out + z * 3072 + j / 32 * 1024, y);
+                    if (tile) {
+                        save_wide_pair<true>(out + z * 3072 + j / 32 * 1024, y);
+                    } else {
+                        // Wide MLP writes a contiguous stripe per term.
+                        save_wide_pair<false, width>(out + j, y);
+                    }
                 }
                 continue;
             }

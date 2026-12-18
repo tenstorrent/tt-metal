@@ -364,3 +364,39 @@ The CPU check compared exact BF16 high and low encodings, including halfway
 values, plus physical face and tile offsets for 2/3/4/5/6/8/16 active rows
 and odd reduction tails. Agent time 0.078 h through CPU validation. No device
 claims for these options yet.
+
+## Reduce the down projection once per face
+
+Starting 21:36 UTC, estimate 0.15 agent h and 0.024 device h for two variants.
+On 17e95aa29d1 the 32K B16 decoder spent approximately 8.5 ms per step in the
+two residual mixes, gates and QKV projection, versus 1.16 ms of useful DRAM.
+On e384a88e3e5 a controlled 16-row front took 4.27 µs returning partials and
+23.25 µs reducing, projecting and applying the gates. Each of 24 workers read
+32 KiB of FP32 partials and repeated the same 64-channel reduction. Each of the
+eight producers served 96 KiB, a floor of 2.28 µs at 43.2 GB/s.
+
+INK_CTRL_FACES assigns each top face to one of four reducers. Each takes its
+four high and four low fragments in CB10. Preserve (0+1)+(2+3) for both terms
+and decompose the corrected sum with the existing ties-to-even conversion.
+Send each high and low face once to every consumer. INK_CTRL_BANDS splits
+each face at eight rows across two reducers for eight workers. Both use the
+first 8192 bytes of CB10 for the FP32 fragments and the next 4096 bytes for
+the two complete BF16 tiles. PACK still owns CB14 even if the next MLP group
+uses fewer rows. Only 16-row groups change. No added DRAM or allocation.
+
+The first sends are 4 KiB per producer and at most 8 or 4 KiB received per
+reducer. Each reducer sends 24 or 12 KiB and each consumer receives 4 KiB.
+These stages give injection or receive floors of 0.19+0.57 or 0.095+0.28 µs
+before synchronization and copying into CB14. Total NoC payload per group
+falls from 768 to 128 KiB. Aim to save 4–7 µs per controlled front and per
+16-row prompt mix. The 2048-row distributed four-chip path has 24 front
+and eight MLP 16-row groups per worker over a visit. Across 24 controlled
+visits, that predicts 3.1–5.4 ms, larger for replicated prompt mixes.
+
+Also allow the shared row products, 32-lane conversions and paired partial
+sums on wide kernels. The untiled MLP correction starts 96 BF16 entries
+after the high term. Both fragment layouts passed a CPU check against the
+unsplit reductions with all 24 destinations and exactly one write per lane.
+The narrow, wide QKV, wide MLP and distributed variants passed all five
+offline RISC builds with no whole-vector PACK spills. About 0.09 agent h
+through these checks. Device measurements pending.

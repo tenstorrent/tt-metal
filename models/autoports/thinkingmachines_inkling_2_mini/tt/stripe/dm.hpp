@@ -3,6 +3,10 @@
 #pragma once
 #include "../controller/dm.hpp"
 
+#if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+#include "fragments.hpp"
+#endif
+
 namespace ink::stripe {
 inline void stamp(unsigned index) {
 #ifdef INK_STRIPE_COUNTERS
@@ -238,6 +242,61 @@ inline void fetch(
     in.push_back(pipe ? 6 : 11);
 }
 
+#if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+static __attribute__((noinline)) void share_fragments(
+    control::Group group, unsigned local, DataflowBuffer& gather, DataflowBuffer& down, DataflowBuffer& scratch) {
+    // CB10 was reserved on entry. The eight producers send only each
+    // owner's rows of one face instead of all four faces to all workers.
+    if (local < 8) {
+        const auto target = gather.get_write_ptr() + (local / 2) * 2 * fragment::bytes;
+        for (unsigned owner = local & 1; owner < fragment::owners; owner += 2) {
+            const auto offset = (owner >> 1 & 1) * 1024 + (owner >> 2) * fragment::bytes;
+            group.send(down, offset, owner, target, fragment::bytes);
+            group.send(down, 2048 + offset, owner, target + fragment::bytes, fragment::bytes);
+        }
+        noc_async_write_barrier();
+        for (unsigned owner = local & 1; owner < fragment::owners; owner += 2) {
+            const auto xy = group.coord(owner);
+            noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(7)), 1);
+        }
+        noc_async_atomic_barrier();
+        down.pop_front(1);
+    }
+    if (local < fragment::owners) {
+        group.await(7, 4);
+    }
+    gather.push_back(8);
+    gather.reserve_back(8);
+    if (local < fragment::owners) {
+        scratch.wait_front(1);
+        const auto src = scratch.get_read_ptr();
+        const auto dst = gather.get_write_ptr() + fragment::result + fragment::first(local);
+        unsigned peer = local * (24 / fragment::owners);
+        for (unsigned i = 0; i < 24; ++i) {
+            const auto xy = group.coord(peer);
+            noc_async_write_one_packet_set_state(get_noc_addr(xy & 255, xy >> 8, dst), fragment::packed);
+            noc_async_write_one_packet_with_state(src, dst);
+            noc_async_write_one_packet_with_state(src + fragment::packed, dst + 1024);
+            peer = peer == 23 ? 0 : peer + 1;
+        }
+    }
+    // Every owner got four partials, so both halves of the normalized
+    // input have completed the earlier norm exchange on semaphore 6.
+#ifdef INK_STRIPE_TREE
+    ready(group, local, 6, fragment::owners);
+#else
+    if (local < fragment::owners) {
+        group.notify(24, 6);
+    }
+    group.await(6, fragment::owners);
+#endif
+    if (local < fragment::owners) {
+        scratch.pop_front(1);
+    }
+    gather.push_back(8);
+}
+#endif
+
 template <bool Separate = false, typename States, typename Params>
 inline void writer(
     unsigned local,
@@ -364,10 +423,22 @@ inline void writer(
         stamp(7);
         down.wait_front(1);
         stamp(8);
-#ifdef INK_CTRL_PULL
-        // The eight producers publish readiness. The 24 consumers pull
-        // in staggered order, before the next norm exchange retires the tile.
     }
+#if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+    if (count == 16) {
+        share_fragments(group, local, gather, down, scratch);
+        stamp(9);
+#ifdef INK_STRIPE_VECTOR
+        exchange(group, local, 5, norms, 6, 1, 10);
+#else
+        exchange(group, local, 5, norms, 6, count, 10);
+#endif
+        return;
+    }
+#endif
+#ifdef INK_CTRL_PULL
+    // The eight producers publish readiness. The 24 consumers pull
+    // in staggered order, before the next norm exchange retires the tile.
 #ifdef INK_STRIPE_TREE
     ready(group, local, 7, 8);
 #else
@@ -402,6 +473,7 @@ inline void writer(
     }
     noc_async_read_barrier();
 #else
+    if (local < 8) {
         for (unsigned p = 0; p < 24; ++p) {
 #ifdef INK_TINY_DOWN
             group.send(down, 0, p, gather.get_write_ptr() + local * 1024, 1024);

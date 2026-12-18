@@ -6,6 +6,10 @@
 #include "gate_sfpu.hpp"
 #endif
 
+#if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+#include "fragments.hpp"
+#endif
+
 namespace ink::stripe {
 #if defined(INK_CORRECT_CTRL) && !defined(INK_TILED_PAIR)
 #error "Controller corrections require tiled inputs"
@@ -76,8 +80,7 @@ static __attribute__((noinline)) void products(
     __riscv_vse32_v_f32m4(row + 8, dots, 8);
 #endif
 }
-#if defined(INK_STRIPE_PRODUCT_ROWS) && defined(INK_NARROW_COMPUTE) && defined(INK_SHARED_COEFF) && \
-    defined(INK_STRIPE_REUSE)
+#if defined(INK_STRIPE_PRODUCT_ROWS) && defined(INK_SHARED_COEFF) && defined(INK_STRIPE_REUSE)
 #define INK_PAIRED_PRODUCTS
 // Two independent RMS and query products. Read each query vector once
 // and keep the original order within each 96-channel reduction.
@@ -254,6 +257,20 @@ static __attribute__((noinline)) void reduce_two_rows(uint32_t input, uint32_t o
         unsigned k = (j / 2) * 1024 + (j % 2) * 256;
         auto value = __riscv_vfadd_vv_f32m8(sum_rows(src + k), sum_rows(src + k + 512), 32);
         save_wide_pair<false>(dst + k, value);
+    }
+}
+#endif
+#if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+static __attribute__((noinline)) void reduce_fragment(uint32_t input, uint32_t output) {
+    const auto src = reinterpret_cast<const float*>(input);
+    auto dst = reinterpret_cast<uint16_t*>(output);
+    constexpr unsigned size = fragment::rows * lanes;
+    for (unsigned i = 0; i < size; i += lanes) {
+        const auto a = add(read(src + i), read(src + i + 2 * size));
+        const auto b = add(read(src + i + 4 * size), read(src + i + 6 * size));
+        const auto c = add(read(src + i + size), read(src + i + 3 * size));
+        const auto d = add(read(src + i + 5 * size), read(src + i + 7 * size));
+        save_activation(dst + i, add(add(a, b), add(c, d)), true, true, size);
     }
 }
 #endif
@@ -550,8 +567,30 @@ inline void compute(
         auto parts = gather.get_tile_address(0);
         pack_mark(7);
         low.reserve_back(2);
+#if defined(INK_CTRL_FACES) && defined(INK_CORRECT_CTRL) && !defined(INK_TINY_DOWN)
+        if (count == 16) {
+            if (local < fragment::owners) {
+                scratch.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
+                reduce_fragment(parts, scratch.get_write_ptr() << 4);
+#endif
+                scratch.push_back(1);
+            }
+            gather.pop_front(8);
+            gather.wait_front(8);
+            const auto resolved = gather.get_tile_address(0) + fragment::result;
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+            // PACK owns CB14 throughout, even on narrower MLP groups.
+            auto source = reinterpret_cast<const uint16_t*>(resolved);
+            auto dest = reinterpret_cast<uint16_t*>(low.get_write_ptr() << 4);
+            for (unsigned i = 0; i < 2048; i += 32) {
+                __riscv_vse16_v_u16m4(dest + i, __riscv_vle16_v_u16m4(source + i, 32), 32);
+            }
+#endif
+        } else
+#endif
         {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
             unsigned r = 0;
 #ifdef INK_PAIRED_SUM
             for (; r + 1 < count; r += 2) {
@@ -561,8 +600,8 @@ inline void compute(
             for (; r < count; ++r) {
                 reduce_low(parts + r * 64, (low.get_write_ptr() << 4) + r * 32);
             }
-        }
 #endif
+        }
         pack_mark(8);
         low.push_back(2);
         gather.pop_front(8);
