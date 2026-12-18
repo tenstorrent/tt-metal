@@ -46,12 +46,16 @@ void kernel_main() {
     // This diagnostic has more weights than will fit in a stationary bank.
     // Both stripe halves must be fetched before starting a blocking stream.
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
+        for (unsigned half = 0; half < 2; ++half) {
 #ifdef INK_WIDE_PIPE
-        if (task != p.first) {
-            fetch(task, 0);
-        }
-        fetch(task, 1);
+            if (task != p.first || half) {
+                fetch(task, half);
+            }
 #endif
+            if (p.controlled) {
+                ink::control::reader(p.local, p.branch(task), ctrl);
+            }
+        }
         for (unsigned col = p.local; col < 72; col += 24) {
             if (p.owns(task, col)) {
                 ink::stream<1, 72 * INK_QKV_PLANES, 24>(qkv, col * 72 * INK_QKV_PLANES);

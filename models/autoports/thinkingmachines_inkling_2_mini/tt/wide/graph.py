@@ -127,7 +127,9 @@ class Workspace:
                 and "qkv_planes" not in w
             )
             share = self.exchange is not None and (
-                plain or (bool(prior) and not mlp) or (mlp and self.rows >= 512 and len(inputs) >= 3)
+                plain
+                or (bool(prior) and not mlp and "qkv_planes" not in w)
+                or (mlp and self.rows >= 512 and len(inputs) >= 3)
             )
             if share:
                 variant = self.variant if "INK_WIDE_PIPE" in self.variant else (*self.variant, "INK_WIDE_PIPE")
@@ -171,6 +173,7 @@ class Workspace:
             precise_history="INK_PRECISE_HISTORY" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
             **({"paired": True} if paired else {}),
+            **({"float_attn": True} if "INK_FLOAT_ATTN" in self.variant else {}),
         )
         projection = None
         if "INK_WO_SUM" in self.variant and self.rows % 128 == 0:
@@ -214,6 +217,7 @@ class Workspace:
             precise_situ="INK_MOE_SITU" in self.variant,
             precise_norm="INK_MOE_NORM" in self.variant,
             team_mesh=self.mesh,
+            **({"planes": 8} if "INK_MOE_PLANES" in self.variant else {}),
             fast=(
                 5
                 if "INK_WIDE_TEAM" in self.variant

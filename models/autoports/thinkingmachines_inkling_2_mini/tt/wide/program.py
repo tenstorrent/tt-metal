@@ -4,6 +4,7 @@
 
 import ttnn
 
+from ..decoder.planes import validate_qkv
 from ..layer import buffer, kernel
 from ..roofline import VISITS
 from ..stripe.program import buffers
@@ -73,9 +74,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
     if not share:
         flags = [f for f in flags if f[0] != "INK_WIDE_SHARE_W"]
     if "qkv_planes" in w and not mlp:
-        if visit >= 6 or not split or w["qkv_planes"] not in (2, 4, 8):
-            raise ValueError("Expected two-term QKV in the first six visits")
-        flags.append(("INK_QKV_PLANES", str(w["qkv_planes"])))
+        flags.append(("INK_QKV_PLANES", str(validate_qkv(w, visit, split))))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             kernel(

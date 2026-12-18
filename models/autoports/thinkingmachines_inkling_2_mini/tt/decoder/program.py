@@ -13,10 +13,21 @@ from ..moe.program import buffers as moe_buffers
 from ..moe.program import semaphores
 from ..rectangles import front_routes
 from ..roofline import VISITS
+from .planes import validate_qkv
 from .variants import float_history, paired_cache
 
 
-def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired=False, float_ring=False, tiny=False):
+def buffers(
+    cores,
+    stripe=False,
+    fixed=False,
+    dual=False,
+    resident=False,
+    paired=False,
+    float_ring=False,
+    tiny=False,
+    expert_planes=False,
+):
     if stripe:
         from ..stripe.program import buffers as front_buffers
     else:
@@ -66,12 +77,22 @@ def buffers(cores, stripe=False, fixed=False, dual=False, resident=False, paired
             ],
         )
         attention.pop(1)
+    # The attention output retires before the first expert projection.
+    # Its tiles can hold one sparse K class of the active expert.
+    activation = ttnn.CBDescriptor(
+        total_size=24 * 2048,
+        core_ranges=cores,
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=2048)
+            for i in ((3, 60) if expert_planes else (3,))
+        ],
+    )
     experts = moe_buffers(cores)
     return [
         buffer(cores, 0, ttnn.bfloat16, 72),
         weights,
         shared,
-        buffer(cores, 3, ttnn.bfloat16, 24),
+        activation,
         *front,
         buffer(cores, 16, ttnn.float32, 1),
         buffer(cores, 17, ttnn.float32, 1),
@@ -179,11 +200,12 @@ def descriptor(
     if "INK_STRIPE_REUSE" in variant and "INK_STRIPE_VECTOR" not in variant:
         raise ValueError("Stripe reuse requires the row-vector reductions")
     dual = "INK_MOE_DUAL" in variant
-    compute_flags = [(name, "1") for name in variant]
+    expert_planes = "INK_MOE_PLANES" in variant
+    if expert_planes and {"INK_MOE_ROWSEND", "INK_MOE_ROWCAST"}.intersection(variant):
+        raise ValueError("The row exchange and expert planes need the same workspace")
+    compute_flags = [(name, "8" if name == "INK_MOE_PLANES" else "1") for name in variant]
     if "qkv_planes" in w:
-        n = w["qkv_planes"]
-        if n not in (2, 4, 8) or visit >= 6 or "INK_LOW_QKV" not in variant:
-            raise ValueError("Expected two-term QKV in the first six visits")
+        n = validate_qkv(w, visit, "INK_LOW_QKV" in variant)
         compute_flags.append(("INK_QKV_PLANES", str(n)))
     if "route_planes" in w:
         n = w["route_planes"]
@@ -244,6 +266,7 @@ def descriptor(
             paired=paired,
             float_ring=float_ring,
             tiny=tiny,
+            expert_planes=expert_planes,
         ),
         sem,
         extra_semaphores=semaphores(cores),

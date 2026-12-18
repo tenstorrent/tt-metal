@@ -8,6 +8,8 @@ VARIANTS = (
     "INK_PAIR_FIRST",
     "INK_PAIR_TWO",
     "INK_PAIR_ALL",
+    "INK_FLOAT_ATTN",
+    "INK_MOE_PLANES",
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
     "INK_WIDE_SFCAST",

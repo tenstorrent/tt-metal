@@ -79,6 +79,14 @@ def run(mesh, root, opts):
     net = Backbone(
         mesh, Checkpoint(CHECKPOINT), scaled="INK_MOE_OUTER" in variant, direct=True, paired="INK_LOW_REL" in variant
     )
+    if opts.qkv_planes > 1:
+        from ..tt.decoder.planes import split_qkv
+
+        split_qkv(net, Checkpoint(CHECKPOINT), opts.qkv_planes, full_depth=True)
+    if opts.route_planes > 1:
+        from ..tt.moe.planes import configure
+
+        configure(net, Checkpoint(CHECKPOINT), opts.route_planes)
     pages = (n + 127) // 128
     count = 1 + GROUPS * pages
     store = [cache_pages(mesh, count, variant=variant, visit=i * GROUPS) for i in range(BUFFER_COUNT)]
@@ -170,6 +178,8 @@ def main():
     p.add_argument("--control", type=Path)
     p.add_argument("--variant", nargs="+")
     p.add_argument("--output", type=Path)
+    p.add_argument("--qkv-planes", type=int, choices=(1, 2, 4, 8), default=1)
+    p.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
     opts = p.parse_args()
     if opts.mode == "cpu":
         torch.set_num_threads(5)
@@ -177,7 +187,7 @@ def main():
         return
     import ttnn
 
-    if opts.control and opts.variant:
+    if opts.control and (opts.variant or opts.qkv_planes != 1 or opts.route_planes != 1):
         p.error("Compare to adapter only with the corresponding serving flags")
     if opts.output is None:
         opts.output = Path(os.environ["INKLING_LOCAL"]) / "scores" / (Path.cwd().name + "-agent")

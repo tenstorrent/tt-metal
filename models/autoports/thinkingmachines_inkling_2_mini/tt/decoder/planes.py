@@ -19,18 +19,35 @@ def expand_projection(packed, planes):
     return result.flatten(0, 1)
 
 
-def split_qkv(net, checkpoint, planes):
-    """Only the first six visits use these physical weights."""
+def validate_qkv(w, visit, split):
+    """Reject partial layouts outside the subset used by their loader."""
+    from ..roofline import VISITS
+
+    n = w["qkv_planes"]
+    if n not in (2, 4, 8) or not split:
+        raise ValueError("Expected paired inputs and 2, 4 or 8 weight classes")
+    if visit >= 6 and w.get("deep_qkv") != VISITS[visit]:
+        raise ValueError("QKV layer was not prepared for the full-depth schedule")
+    if 18 <= visit < 42 and w["controllers"] is w["qkv"]:
+        raise ValueError("Refinement requires its own controller weights")
+    return n
+
+
+def split_qkv(net, checkpoint, planes, *, full_depth=False):
+    """Expand the first six or all 24 physical matrices, retaining controllers."""
     if planes == 1:
         return
     import ttnn
 
     from .weights import put
 
-    for i, w in enumerate(net.weights[:6]):
+    for i, w in enumerate(net.weights if full_depth else net.weights[:6]):
         params = checkpoint.layer(i, experts=None)
         qkv = [expand_projection(projection(params, r), planes) for r in range(4)]
         w["qkv"] = put(net.mesh, qkv, tile=True)
-        w["controllers"] = w["qkv"]
+        if not 6 <= i < 18:
+            w["controllers"] = w["qkv"]
+        if full_depth:
+            w["deep_qkv"] = i
         w["qkv_planes"] = planes
         ttnn.synchronize_device(net.mesh)
