@@ -35,6 +35,11 @@
 // the init as it is, so input 0's loads follow it with no init, once _llk_unpack_matmul_tilize_in0_bcast_row_done_ has
 // cleared UNP_B's counters. With the tiled buffer on a descriptor other than input 0's, neither is programmed again
 // between the blocks.
+//
+// For the products of a block (_llk_math_matmul_reuse_next_tile_): UNP_A hands a SrcA bank that the math thread
+// released back to it with the tile it holds (_llk_unpack_matmul_tilize_in0_rewrite_in1_init_, _rewrite_in1_), and
+// UNP_B loads the first rows of two tiles into SrcB for the row broadcast into a block's tiles
+// (_llk_unpack_matmul_tilize_in0_load_bcast_rows_, and _load_packed_bcast_rows_ from a tile that holds such rows packed).
 
 /**
  * @brief Configures UNP_B to tilize input 0 from row-major L1 into SrcB and UNP_A to unpack input 1 tiles into SrcA.
@@ -90,6 +95,7 @@ inline void _llk_unpack_matmul_tilize_in0_init_(
 inline void _llk_unpack_matmul_tilize_in0_load_in0_(const ckernel::TensorShape& tensor_shape, const std::uint32_t in0_buf_desc_id, const std::uint32_t in0_row)
 {
     _llk_unpack_tilize_set_src_offset_<ckernel::p_unpacr::UNP_B>(tensor_shape, in0_row);
+    // A product that reads this tile takes no wait on SrcB's valid bit: see llk_math_matmul_reuse.h.
     TT_UNPACR_TILIZE(
         0 /*Reserved*/, 1 /*Cntr_Reset_mask*/, 0 /*Dst_Z_Cntr_inc*/, 0 /*Src_Z_Cntr_inc*/, ckernel::p_unpacr::UNP_B, in0_buf_desc_id, 1 /*SetDatValid*/);
 }
@@ -107,6 +113,53 @@ inline void _llk_unpack_matmul_tilize_in0_load_in1_(const std::uint32_t in1_buf_
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
     TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, in1_tile);
     TT_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, in1_buf_desc_id, 1 /*SetDatValid*/);
+}
+
+/**
+ * @brief Clears UNP_A's tile, face and row counters for the hand-backs of
+ * @ref _llk_unpack_matmul_tilize_in0_rewrite_in1_, which name a row of a tile by the instruction's own indices.
+ *
+ * @note Call it before the first such hand-back; the loads of @ref _llk_unpack_matmul_tilize_in0_load_in1_ leave the
+ *       face and row counters as they are, and the destination tile counter clear.
+ */
+inline void _llk_unpack_matmul_tilize_in0_rewrite_in1_init_()
+{
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+}
+
+/**
+ * @brief Hands the SrcA bank that the math thread released last back to it, with the input 1 tile the bank holds, by
+ * unpacking the first row of that tile into it again.
+ *
+ * SrcA has two banks, and the hand-back relies on a released bank keeping its tile until an unpack or a clear writes
+ * it. Two input 1 tiles that the products take in turn, e.g. the two weight tiles of one K step, are therefore
+ * unpacked once each: a product that releases SrcA moves the math thread to the other bank, and this hand-back makes
+ * the released one valid again for the product after. The row is written over itself and its unpack sets SrcA's
+ * dvalid. The unpacker takes the hand-back as it takes a load, so it queues with the loads around it and reaches the
+ * bank as they do.
+ *
+ * @param in1_buf_desc_id: Buffer descriptor of input 1 (UNP_A), values = 0 - 16
+ * @param in1_tile: Index from the buffer descriptor's base of the tile the released bank holds.
+ * @note Call @ref _llk_unpack_matmul_tilize_in0_rewrite_in1_init_ first: the hand-back sets UNP_A's source tile
+ *       counter alone and takes the others clear. One hand-back for every release whose tile is taken again, in the
+ *       order of the releases, and the next tiles' loads behind the last: the unpacker's bank and the math thread's
+ *       then stay in step. The tile in L1 must be the one that was unpacked into the bank; SrcA's format stays as it
+ *       is.
+ * @note On the math side, pair with @ref _llk_math_matmul_reuse_next_tile_ or @ref _llk_math_matmul_reuse_tile_.
+ */
+inline void _llk_unpack_matmul_tilize_in0_rewrite_in1_(const std::uint32_t in1_buf_desc_id, const std::uint32_t in1_tile)
+{
+    TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, in1_tile);
+    TT_UNPACR0_ROW(
+        0 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        0 /*Dst_Face_Idx*/,
+        0 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        in1_buf_desc_id,
+        1 /*SetDatValid*/);
 }
 
 /**
@@ -142,6 +195,136 @@ inline void _llk_unpack_matmul_tilize_in0_load_bcast_row_(const std::uint32_t bu
     TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, l1_tile_idx);
     TT_UNPACR1_FACE(0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0 /*Dst_Tile_Offset_Idx_Inc*/, 0 /*Src_Tile_Offset_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
     TT_UNPACR1_FACE(1 /*Dst_Face_Idx*/, 1 /*Src_Face_Idx*/, 0 /*Dst_Tile_Offset_Idx_Inc*/, 0 /*Src_Tile_Offset_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+}
+
+/**
+ * @brief Loads the first rows of two tiles of a tiled buffer into SrcB, one under the other, for the row broadcasts
+ * into Dest of @ref _llk_math_matmul_reuse_bcast_rows_tile_.
+ *
+ * Unpacks the first row of each tile's two top faces, which is the tile's first row, into rows 0 (tile l1_tile_idx_0)
+ * and 1 (tile l1_tile_idx_1) of SrcB's faces 0 and 1, and sets SrcB's dvalid once: one load serves every Dest tile the
+ * math copies either row into.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @param buf_desc_id: Buffer descriptor of the tiled buffer (UNP_B), values = 0 - 16
+ * @param l1_tile_idx_0: Index from the buffer descriptor's base of the tile whose first row goes to SrcB row 0.
+ * @param l1_tile_idx_1: The same for SrcB row 1.
+ * @note Call @ref _llk_unpack_matmul_tilize_in0_init_ first. 32x32 tiles only, in the register format of input 0, and
+ *       a 16-bit Dest (the math copies with MOVB2D). Before the next input 0 load, call
+ *       @ref _llk_unpack_matmul_tilize_in0_bcast_row_done_. Input 0's loads name input 0's own buffer descriptor: keep
+ *       the tiled buffer on another one, or program input 0's again.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_unpack_matmul_tilize_in0_load_bcast_rows_(
+    const std::uint32_t buf_desc_id, const std::uint32_t l1_tile_idx_0, const std::uint32_t l1_tile_idx_1)
+{
+    static_assert(!EN_32BIT_DEST, "the row broadcast into a block's tiles copies with MOVB2D: a 16-bit Dest");
+    TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, l1_tile_idx_0);
+    TT_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        0 /*Dst_Face_Idx*/,
+        0 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+    TT_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        1 /*Dst_Face_Idx*/,
+        1 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+    TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, l1_tile_idx_1);
+    TT_UNPACR1_ROW(
+        1 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        0 /*Dst_Face_Idx*/,
+        0 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+    TT_UNPACR1_ROW(
+        1 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        1 /*Dst_Face_Idx*/,
+        1 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        1 /*SetDatValid*/);
+}
+
+/**
+ * @brief Loads the first rows of two tiles into SrcB, one under the other, as
+ * @ref _llk_unpack_matmul_tilize_in0_load_bcast_rows_ does, from ONE tile of a tiled buffer that holds such rows
+ * packed: a tile's first row as two rows of a face, the 16 values of its top-left face and then those of its
+ * top-right face.
+ *
+ * Unpacks rows src_row_idx_0 and src_row_idx_0 + 1 of face src_face_idx of tile l1_tile_idx into row 0 of SrcB's faces
+ * 0 and 1, rows src_row_idx_1 and src_row_idx_1 + 1 into row 1 of them, and sets SrcB's dvalid once.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @param buf_desc_id: Buffer descriptor of the tiled buffer (UNP_B), values = 0 - 16
+ * @param l1_tile_idx: Index from the buffer descriptor's base of the tile that holds the packed rows.
+ * @param src_face_idx: The face of that tile that holds them, values = 0 - 3
+ * @param src_row_idx_0: The face's row with the first half of the row for SrcB row 0, values = 0 - 14
+ * @param src_row_idx_1: The same for SrcB row 1.
+ * @note Call @ref _llk_unpack_matmul_tilize_in0_init_ first. 32x32 tiles only, in the register format of input 0, and
+ *       a 16-bit Dest (the math copies with MOVB2D). Before the next input 0 load, call
+ *       @ref _llk_unpack_matmul_tilize_in0_bcast_row_done_. Input 0's loads name input 0's own buffer descriptor: keep
+ *       the tiled buffer on another one, or program input 0's again.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_unpack_matmul_tilize_in0_load_packed_bcast_rows_(
+    const std::uint32_t buf_desc_id,
+    const std::uint32_t l1_tile_idx,
+    const std::uint32_t src_face_idx,
+    const std::uint32_t src_row_idx_0,
+    const std::uint32_t src_row_idx_1)
+{
+    static_assert(!EN_32BIT_DEST, "the row broadcast into a block's tiles copies with MOVB2D: a 16-bit Dest");
+    TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, l1_tile_idx);
+    TT_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        src_row_idx_0,
+        0 /*Dst_Face_Idx*/,
+        src_face_idx,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+    TT_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        src_row_idx_0 + 1,
+        1 /*Dst_Face_Idx*/,
+        src_face_idx,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+    TT_UNPACR1_ROW(
+        1 /*Dst_Row_Idx*/,
+        src_row_idx_1,
+        0 /*Dst_Face_Idx*/,
+        src_face_idx,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+    TT_UNPACR1_ROW(
+        1 /*Dst_Row_Idx*/,
+        src_row_idx_1 + 1,
+        1 /*Dst_Face_Idx*/,
+        src_face_idx,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        1 /*SetDatValid*/);
 }
 
 /**
