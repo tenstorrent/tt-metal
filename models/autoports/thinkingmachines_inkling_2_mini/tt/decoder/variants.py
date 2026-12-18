@@ -4,6 +4,7 @@
 
 VARIANTS = (
     "INK_STRIPE",
+    "INK_LOW_QKV",
     "INK_TP_CONV",
     "INK_LOCAL_SYNC",
     "INK_MULTICAST",

@@ -69,15 +69,15 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
         for (unsigned i = begin; i < end; ++i) {
             if (p.rows == 1) {
                 all.send(result, 0, peer, landing.get_write_ptr() + local * 192, 192);
-#ifdef INK_MOE_LOW_X
-                if (mlp) {
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
+                if (split_input(mlp)) {
                     all.send(result, 192, peer, landing.get_write_ptr() + 4608 + local * 192, 192);
                 }
 #endif
             } else {
                 for (unsigned t = 0; t < 3; ++t) {
-#ifdef INK_MOE_LOW_X
-                    const unsigned bytes = mlp ? 2048 : 1024;
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
+                    const unsigned bytes = split_input(mlp) ? 2048 : 1024;
 #else
                     constexpr unsigned bytes = 1024;
 #endif

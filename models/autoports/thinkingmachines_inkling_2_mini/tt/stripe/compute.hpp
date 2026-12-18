@@ -41,7 +41,7 @@ static inline Vec combine(uint32_t addr, unsigned count) {
 }
 inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
     bf16_store(ptr, v);
-#ifdef INK_MOE_LOW_X
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
     if (low) {
         // Row zero is contiguous on the single-user path. Put its
         // residual after 96 BF16 values for a second 192-byte DMA.
@@ -50,7 +50,7 @@ inline void save_activation(uint16_t* ptr, Vec v, bool low, bool tile) {
 #endif
 }
 inline unsigned stripe_bytes(bool low, unsigned stride) {
-#ifdef INK_MOE_LOW_X
+#if defined(INK_MOE_LOW_X) || defined(INK_LOW_QKV)
     if (low) {
         return 384;
     }

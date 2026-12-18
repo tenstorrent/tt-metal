@@ -25,10 +25,10 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     constexpr bool tile = false;
 #endif
     if (p.worker < 24 * (mlp ? 1 : p.groups())) {
-        stripe::compute(p.worker % 24, n, p.control, p.rows, tile, mlp);
+        stripe::compute(p.worker % 24, n, p.control, p.rows, tile, split_input(mlp));
     }
     if (!tile) {
-        channel_input(p.worker, p.rows, n, 0, mlp);
+        channel_input(p.worker, p.rows, n, 0, split_input(mlp));
     }
 #else
     if (p.control && (!mlp || p.worker < 24)) {
@@ -37,6 +37,26 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     channel_input(p.worker, p.rows, n, p.control ? 0 : mlp ? 1 : p.groups());
 #endif
 }
+#ifdef INK_LOW_QKV
+inline void combine_qkv(unsigned rows) {
+    DataflowBuffer x(17), y(16);
+    x.wait_front(1);
+    y.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    using namespace rv;
+    auto src = reinterpret_cast<const float*>(x.get_tile_address(0));
+    auto dst = reinterpret_cast<float*>(y.get_write_ptr() << 4);
+    for (unsigned j = 0; j < 2; ++j) {
+        for (unsigned i = 0; i < rows; ++i) {
+            unsigned off = j * 256 + i * 16;
+            save(dst + off, add(read(src + off), read(src + off + 512)));
+        }
+    }
+#endif
+    y.push_back(1);
+    x.pop_front(1);
+}
+#endif
 static __attribute__((noinline)) void finish(const Plan& p, bool mlp) {
 #ifndef INK_TP_CONV
     fabric_reduce();
@@ -52,8 +72,14 @@ void kernel_main() {
     if (p.worker < 70) {
 #ifdef INK_RESIDENT
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
+#ifdef INK_LOW_QKV
+        pack_reconfig_data_format(17);
+        project<0, 48, 17, 72, 24>();
+        decoder::combine_qkv(p.rows);
+#else
         pack_reconfig_data_format(16);
         project<0, 48, 16, 72, 24>();
+#endif
 #else
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
         pack_reconfig_data_format(16);

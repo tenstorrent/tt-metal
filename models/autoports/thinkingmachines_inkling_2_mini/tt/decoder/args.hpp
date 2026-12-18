@@ -13,6 +13,19 @@ struct Plan {
     bool chunk = get_arg_val<uint32_t>(6);
     unsigned groups() const { return full || control ? 3 : 1; }
 };
+inline bool split_input(bool mlp) {
+#ifdef INK_LOW_QKV
+    if (!mlp) {
+        return true;
+    }
+#endif
+#ifdef INK_MOE_LOW_X
+    if (mlp) {
+        return true;
+    }
+#endif
+    return false;
+}
 constexpr unsigned link = 7;
 constexpr unsigned peers = link + 6;
 constexpr unsigned args = peers + 72;

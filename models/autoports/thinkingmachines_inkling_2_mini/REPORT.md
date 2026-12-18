@@ -1,4 +1,4 @@
-Current item: direct TP sum into convolution and local stripe synchronization | started 2026-12-18 17:31:38 UTC | next: isolate QKV staging cost and precision | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
+Current item: test a second BF16 input term for QKV projections | started 2026-12-18 17:33:48 UTC | next: bound 128 and 2048 prefill stages | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
 
 # Inkling 2 Mini on QB2
 
@@ -458,3 +458,7 @@ Same synthetic replay and live expert unions as before. Stage cells contain meas
 ### Reduce live TP rows in the convolution
 
 Estimate 0.075 h. B1 has two valid 16-value vectors in each 32×32 tile. Preserve the paired FP32 reduction order on those vectors and perform the sum in the convolution pack RISC, avoiding full-tile SFPU adds and pack/unpack. At 96 reductions per token a saving of 1 μs per call is 0.096 ms. The first output needs a three-way synchronization per MLP stripe because each 96-channel reader consumes exactly three 32-channel writes, with an upper bound of 0.126 ms from removing the global barrier. Target a combined 0.16 ms B1 gain. Test exact equality over multiple row counts.
+
+### Correct QKV input rounding
+
+Estimate 0.09 h for a decoder trial. All QKV projection workers currently use at most 16 rows. Put the BF16 remainder of the input in rows 16–31 to project in parallel with no additional weight bytes or FPU tile count. Combine both FP32 outputs before the attention prologue. A B1 producer sends at most another 72 × 192 bytes, ~0.32 μs at 32 B/cycle injection and 1350 MHz. The B16 extra payload is 216 KiB, ~5.12 μs per visit per producer. Expect ~0.12–0.3 ms extra B1 latency. Test whether this improves the first 128 positions, which dominate KL.

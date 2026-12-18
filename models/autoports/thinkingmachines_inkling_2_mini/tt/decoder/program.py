@@ -145,6 +145,8 @@ def descriptor(
     elif any(flag in variant for flag in ("INK_MOE_LOW_X", "INK_MOE_LOW_A", "INK_MOE_OUTER")):
         raise ValueError("Two-term MoE variants require separately scaled expert weights")
     read_args = [t.buffer_address() for t in r]
+    if "INK_LOW_QKV" in variant and not {"INK_DIRECT", "INK_RESIDENT", "INK_STRIPE"}.issubset(variant):
+        raise ValueError("QKV correction requires resident direct stripes")
     dual = "INK_MOE_DUAL" in variant
     compute_flags = [(name, "1") for name in variant]
     if scaled and "INK_MOE_OUTER" not in variant:
