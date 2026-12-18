@@ -1,7 +1,9 @@
 // Chunked GDP prefill, phase 1 (parallel over (head, chunk) items): the chunk's WY factors W, U0 and its transfer
 // pair A = Gamma_L I - K~^T W, B = K~^T U0 (tt/gdp/chunked_ref.py chunked_t). Rows are t-major (r = 3t + j), so
 // the sub-step order is the row order and T = (I + N)^-1 is block lower triangular in 32-row tiles: the diagonal
-// tiles are inverted by recursive halving (stable), the others by block forward substitution.
+// tiles are inverted by recursive halving (stable), the others by block forward substitution. K is not normalized
+// as a tensor: Kn = diag(rk) K with rk = 1 / |k_r| from the diagonal of the raw Gram matrix, so rk enters as row /
+// column factors of N, of the W factor diag(b Gamma rk) and of the K~ factor diag(ratn rk).
 // Runtime arg 0: items on this core.
 #include "chunk_compute.h"
 #include "chunk_cbs.h"
@@ -17,14 +19,62 @@ ALWI uint32_t t_ix(uint32_t i, uint32_t s) { return i == s ? i : (i == 1 ? 0 : (
 
 void kernel_main() {
     const uint32_t items = get_arg_val<uint32_t>(0);
-    compute_kernel_hw_startup(cb_k, cb_c, cb_kn);
+    compute_kernel_hw_startup(cb_k, cb_c, cb_tmp);
     cb_wait_front(cb_c, N_CONST);
     for (uint32_t it = 0; it < items; ++it) {
+        {
+            DeviceZoneScopedN("c1-norm");
+            // D_i = (K_i K_i^T) * I (raw bf16 K, exact products); rk by row = rsqrt(D_i J + eps), by column
+            // rsqrt(J D_i + eps) -> cb_rs; b * rk by row -> cb_br
+            cb_wait_front(cb_k, 12);
+            acq();
+            mm_init(cb_k, cb_k, 1);
+            for (uint32_t i = 0; i < 3; ++i) {
+                for (uint32_t kt = 0; kt < 4; ++kt) {
+                    matmul_tiles(cb_k, cb_k, i * 4 + kt, i * 4 + kt, i);
+                }
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                rmul(cb_c, C_I, i);
+            }
+            commit(3);
+            packn(cb_tmp, 0, 3);
+            rel();
+            cb_wait_front(cb_tmp, 3);
+            for (uint32_t side = 0; side < 2; ++side) {
+                acq();
+                if (side == 0) {
+                    mm_init(cb_tmp, cb_c);
+                    for (uint32_t i = 0; i < 3; ++i) {
+                        matmul_tiles(cb_tmp, cb_c, i, C_J, i);
+                    }
+                } else {
+                    mm_init(cb_c, cb_tmp);
+                    for (uint32_t i = 0; i < 3; ++i) {
+                        matmul_tiles(cb_c, cb_tmp, C_J, i, i);
+                    }
+                }
+                for (uint32_t i = 0; i < 3; ++i) {
+                    sadd(i, F_EPS_L2);
+                }
+                rsqrt_tile_init();
+                for (uint32_t i = 0; i < 3; ++i) {
+                    rsqrt_tile(i);
+                }
+                commit(3);
+                packn(cb_rs, 0, 3);
+                rel();
+            }
+            cb_pop_front(cb_tmp, 3);
+            cb_wait_front(cb_rs, 6);
+            cb_wait_front(cb_b, 3);
+            emul_n(cb_b, 3, cb_rs, 0, 1, cb_br);
+        }
         {
             DeviceZoneScopedN("c1-gate");
             // Gamma_i = exp(G), ratn_i = -exp(G_L - G), GLI = exp(G_L) I -> cb_g (7); F per lower tile -> cb_d (6)
             cb_wait_front(cb_gx, GX_P1);
-            cb_wait_front(cb_b, 3);
+            cb_wait_front(cb_br, 3);
             acq();
             cp_init(cb_gx);
             for (uint32_t i = 0; i < 3; ++i) {
@@ -61,36 +111,27 @@ void kernel_main() {
             commit(1);
             packn(cb_g, 0, 1);
             rel();
-            // F_is = b_r * exp(G_r - G_r') * (r' < r): diagonal tiles strictly lower, the others all below
+            // F_is = (b rk)_r rk_r' exp(G_r - G_r') * (r' < r): diagonal tiles strictly lower, the others all below
             for (uint32_t i = 0; i < 3; ++i) {
-                decay_tile(cb_gx, GX_GC + i, GX_GR + i, cb_c, C_TRIS, cb_b, i, cb_d);
+                decay_tile(cb_gx, GX_GC + i, GX_GR + i, cb_c, C_TRIS, cb_br, i, cb_d, cb_rs, 3 + i);
             }
-            decay_tile(cb_gx, GX_GC + 1, GX_GR + 0, cb_c, 0xFF, cb_b, 1, cb_d);  // (1,0)
-            decay_tile(cb_gx, GX_GC + 2, GX_GR + 0, cb_c, 0xFF, cb_b, 2, cb_d);  // (2,0)
-            decay_tile(cb_gx, GX_GC + 2, GX_GR + 1, cb_c, 0xFF, cb_b, 2, cb_d);  // (2,1)
+            decay_tile(cb_gx, GX_GC + 1, GX_GR + 0, cb_c, 0xFF, cb_br, 1, cb_d, cb_rs, 3);  // (1,0)
+            decay_tile(cb_gx, GX_GC + 2, GX_GR + 0, cb_c, 0xFF, cb_br, 2, cb_d, cb_rs, 3);  // (2,0)
+            decay_tile(cb_gx, GX_GC + 2, GX_GR + 1, cb_c, 0xFF, cb_br, 2, cb_d, cb_rs, 4);  // (2,1)
             cb_pop_front(cb_gx, GX_P1);
         }
         {
-            DeviceZoneScopedN("c1-norm");
-            cb_wait_front(cb_k, 12);
-            l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
-            cb_pop_front(cb_k, 12);
-            cb_wait_front(cb_kn, 12);
-            transpose_n(cb_kn, 12, cb_kt);
-        }
-        {
             DeviceZoneScopedN("c1-gram");
-            // N_is = (Kn_i Kn_s^T) * F_is for the 6 lower tiles
-            cb_wait_front(cb_kt, 12);
+            // N_is = (K_i K_s^T) * F_is for the 6 lower tiles (raw K; the norms are in F)
             cb_wait_front(cb_d, 6);
             for (uint32_t g0 = 0; g0 < 6; g0 += 3) {
                 acq();
-                mm_init(cb_kn, cb_kt);
+                mm_init(cb_k, cb_k, 1);
                 for (uint32_t x = 0; x < 3; ++x) {
                     const uint32_t n = g0 + x;  // lower tile index
                     const uint32_t i = n < 3 ? n : (n == 3 ? 1 : 2), s = n < 3 ? n : (n == 5 ? 1 : 0);
                     for (uint32_t kt = 0; kt < 4; ++kt) {
-                        matmul_tiles(cb_kn, cb_kt, i * 4 + kt, s * 4 + kt, x);
+                        matmul_tiles(cb_k, cb_k, i * 4 + kt, s * 4 + kt, x);
                     }
                 }
                 for (uint32_t x = 0; x < 3; ++x) {
@@ -100,7 +141,6 @@ void kernel_main() {
                 packn(cb_n, 0, 3);
                 rel();
             }
-            cb_pop_front(cb_kt, 12);
             cb_pop_front(cb_d, 6);
         }
         {
@@ -199,9 +239,9 @@ void kernel_main() {
             DeviceZoneScopedN("c1-wu");
             // W = T diag(b Gamma) Kn, U0 = T diag(b) V (T lower: row tile i sums s <= i)
             cb_wait_front(cb_g, 7);
-            emul_n(cb_b, 3, cb_g, 0, 1, cb_tmp2);  // b * Gamma per row tile
+            emul_n(cb_br, 3, cb_g, 0, 1, cb_tmp2);  // b * rk * Gamma per row tile
             cb_wait_front(cb_tmp2, 3);
-            emul_n(cb_kn, 12, cb_tmp2, 0, 4, cb_kb);
+            emul_n(cb_k, 12, cb_tmp2, 0, 4, cb_kb);
             cb_pop_front(cb_tmp2, 3);
             cb_wait_front(cb_v, 6);
             emul_n(cb_v, 6, cb_b, 0, 2, cb_vb);
@@ -240,12 +280,17 @@ void kernel_main() {
             cb_pop_front(cb_kb, 12);
             cb_pop_front(cb_vb, 6);
             cb_pop_front(cb_b, 3);
+            cb_pop_front(cb_br, 3);
         }
         {
             DeviceZoneScopedN("c1-ab");
-            // K~neg_i = Kn_i * ratn_i, transposed; A = GLI (diagonal tiles) + K~neg^T W; B = -(K~neg^T U0)
-            emul_n(cb_kn, 12, cb_g, 3, 4, cb_kb);
-            cb_pop_front(cb_kn, 12);
+            // K~neg_i = K_i * (rk ratn)_i, transposed; A = GLI (diagonal tiles) + K~neg^T W; B = -(K~neg^T U0)
+            emul_n(cb_rs, 3, cb_g, 3, 1, cb_tmp2);
+            cb_wait_front(cb_tmp2, 3);
+            emul_n(cb_k, 12, cb_tmp2, 0, 4, cb_kb);
+            cb_pop_front(cb_tmp2, 3);
+            cb_pop_front(cb_k, 12);
+            cb_pop_front(cb_rs, 6);
             cb_wait_front(cb_kb, 12);
             transpose_n(cb_kb, 12, cb_kt);  // tile i*4+m = (K~neg_{i,m})^T
             cb_pop_front(cb_kb, 12);

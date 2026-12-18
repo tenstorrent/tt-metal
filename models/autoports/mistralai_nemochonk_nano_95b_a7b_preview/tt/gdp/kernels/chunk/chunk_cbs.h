@@ -12,7 +12,7 @@ constexpr uint32_t cb_c = 4;      // fp32 12: constants (chunk_compute.h C_*)
 constexpr uint32_t cb_g = 6;      // fp32 7: Gamma_i (0..2), ratn_i = -exp(G_L - G) (3..5), GLI (6) (p3: Gamma_t)
 constexpr uint32_t cb_b = 7;      // fp32 3 (reader, p1): beta by row, tf32-rounded
 constexpr uint32_t cb_d = 8;      // fp32 6: p1 F = b * exp(G_r - G_r') * (r' < r) per lower tile; p3 E_s (3)
-constexpr uint32_t cb_kn = 9;     // fp32 12: normalized K
+constexpr uint32_t cb_kn = 9;     // fp32 12: normalized K (p3)
 constexpr uint32_t cb_kt = 10;    // fp32 12: transposed tiles (Kn^T, then K~^T)
 constexpr uint32_t cb_n = 11;     // fp32 6: N per lower tile (p3: S hi 8)
 constexpr uint32_t cb_inv = 12;   // fp32 6: the diagonal tiles of T = (I + N)^-1 (queue of 2 x 3) (p3: S lo 8)
@@ -29,7 +29,8 @@ constexpr uint32_t cb_tmp2 = 22;  // fp32 4 (p3: Qn)
 constexpr uint32_t cb_xb = 23;    // fp32 3
 constexpr uint32_t cb_wo = 24;    // fp32 12: W (out)
 constexpr uint32_t cb_uo = 25;    // fp32 6: U0 (out)
-constexpr uint32_t cb_rs = 26;    // fp32 1
+constexpr uint32_t cb_rs = 26;    // fp32 1 (p3); p1 6: rk by row (0..2), rk by column (3..5) per row tile
+constexpr uint32_t cb_br = 3;     // fp32 3 (p1): b * rk by row (cb_z is p3 only)
 constexpr uint32_t cb_q = 27;     // bf16 4: Q rows (p3)
 constexpr uint32_t cb_sc = 28;    // fp32 8 UnpackToDestFp32: S^T at the chunk start (p3)
 constexpr uint32_t cb_gx = 29;    // fp32 UnpackToDestFp32 (reader): exact gate tiles (chunk_dm.h gate_tiles_p1 / _p3)

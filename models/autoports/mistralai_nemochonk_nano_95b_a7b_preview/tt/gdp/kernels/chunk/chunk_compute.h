@@ -95,9 +95,10 @@ ALWI void cp_init(uint32_t cb) {
     reconfig_data_format_srca(cb);
     copy_init(cb);
 }
-ALWI void mm_init(uint32_t in0, uint32_t in1) {
+// transpose = 1: in1 tiles are transposed (in0 @ in1^T per tile)
+ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
-    matmul_init(in0, in1);
+    matmul_init(in0, in1, transpose);
 }
 ALWI void emul_init(uint32_t a, uint32_t b) {
     reconfig_data_format(a, b);
@@ -145,9 +146,10 @@ ALWI void trunc_tf32(uint32_t d) {
 
 // exp(GC - GR) on the SFPU in fp32 from the reader's exact gate tiles (cb_gx, UnpackToDestFp32, waited: tile gc
 // G by row, tile gr G by column); mask (cb_c tile, 0xFF = none) applied before the exp (no overflow on the
-// unused side) and after; times cb_b tile bi (0xFF = none) -> pushed to cb_out (tf32-rounded).
+// unused side) and after; times cb_b tile bi (0xFF = none) and cb_col tile ci (ci 0xFF = none; with bi set only)
+// -> pushed to cb_out (tf32-rounded).
 ALWI void decay_tile(uint32_t cb_gx, uint32_t gc, uint32_t gr, uint32_t cb_c, uint32_t mask, uint32_t cb_b,
-                     uint32_t bi, uint32_t cb_out) {
+                     uint32_t bi, uint32_t cb_out, uint32_t cb_col = 0, uint32_t ci = 0xFF) {
     acq();
     cp_init(cb_gx);
     copy_tile(cb_gx, gc, 0);
@@ -168,8 +170,15 @@ ALWI void decay_tile(uint32_t cb_gx, uint32_t gc, uint32_t gr, uint32_t cb_c, ui
     if (bi != 0xFF) {
         cp_init(cb_b);
         copy_tile(cb_b, bi, 2);
+        if (ci != 0xFF) {
+            cp_init(cb_col);
+            copy_tile(cb_col, ci, 3);
+        }
         mul_binary_tile_init();
         mul_binary_tile(0, 2, 0);
+        if (ci != 0xFF) {
+            mul_binary_tile(0, 3, 0);
+        }
     }
     commit(1);
     packn(cb_out, 0, 1);
