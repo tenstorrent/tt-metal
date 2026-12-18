@@ -8,13 +8,13 @@ import ttnn
 
 from ..dense import BF16, HIDDEN, coords, stream
 from ..gdp.mixer import WINDOW, Sync, allocate, row_offset_bytes, windows
-from ..gdp.prefill_op import cb, compute_config
+from ..gdp.prefill_op import cb, compute_config, core_set
 from .head import compute
 
 HERE = Path(__file__).resolve().parent
 
 
-def bind_dense(dense, exchange, res, out, rows, *, blocked=False, resident=False):
+def bind_dense(dense, exchange, res, out, rows, *, blocked=False, resident=False, pipeline=0):
     """Bind a row-major residual pair for a contiguous prefill sequence."""
     mesh = dense.mesh_device
     if exchange.capacity:
@@ -24,6 +24,9 @@ def bind_dense(dense, exchange, res, out, rows, *, blocked=False, resident=False
         update = exchange.scratch("mixer_update", rows, HIDDEN)
     else:
         x, update = [allocate(mesh, rows, HIDDEN) for _ in range(2)]
+    if pipeline and rows % 64 == 0:
+        partial = exchange.scratch("mixer_partial", rows, HIDDEN)
+        return bind_pipeline(dense, exchange, res, out, rows, x, update, partial, pipeline), x, update
     blocked = blocked or resident
     hidden = None
     if not blocked or 0 < rows % WINDOW <= 64:
@@ -197,4 +200,95 @@ def bind_blocked(dense, exchange, res, out, rows, offset, x, update, partial, re
     cbs = [cb(layout.cores, [i], n, BF16) for i, n in sizes]
     if not resident:
         cbs.append(cb(layout.cores, [18], m * cols))
+    return edge.bind([(kernels, cbs, [], [dense.weights])], [])
+
+
+def bind_pipeline(dense, exchange, res, out, rows, x, update, partial, m):
+    """Pipeline three consecutive columns on each of two disjoint grids."""
+    mesh = dense.mesh_device
+    assert m in (1, 2) and rows >= 64 and rows % 64 == 0
+    assert dense.readers in (3, 4)
+    used = {(0, 1), (0, 2)}
+    shape = mesh.compute_with_storage_grid_size()
+    free = {(x, y) for x in range(shape.x) for y in range(shape.y)} - used
+    placed = []
+    for bank, preferred in enumerate(stream.bank_workers(mesh)):
+        for reader in range(8):
+            pos = min(free, key=lambda xy: (2 * abs(xy[1] - preferred.y) + abs(xy[0] - preferred.x), xy))
+            free.remove(pos)
+            placed.append((ttnn.CoreCoord(*pos), bank, reader))
+    layout = stream._BankStreamOp(mesh, 8, placed=placed)
+    up = [c for c, _, r, _ in layout.assignments if r % 2 == 0]
+    down = [c for c, _, r, _ in layout.assignments if r % 2]
+    assert len(up) == len(down) == 32
+    long = rows > WINDOW
+    sync = Sync(mesh, counters=0 if long else math.ceil(rows / 256), streaming=long)
+    sync.link("up", up, "down", down, 1, panels=True)
+    edge = exchange.plan(
+        dense.wide, res, x, partial, update, out, rows, layout.cores, sync, first=("up", up), last=("down", down)
+    )
+    assert len(edge.helpers) == 32
+    edge.local_x = layout.cores
+    edge.lagged_output = long
+    edge.rowwise = edge.panels = edge.blocks = True
+    sync.pipeline("entry", edge.helpers, "up")
+    sync.pipeline("down", down, "publish")
+    rt, wt = ttnn.RuntimeArgs(), [ttnn.RuntimeArgs(), ttnn.RuntimeArgs()]
+    sources = [coords(mesh, edge.helpers), coords(mesh, up)]
+    decode_cols = 12 // dense.readers
+    for c, bank, reader, vc in layout.assignments:
+        worker, phase = divmod(reader, 2)
+        offsets = []
+        for column in range(3 * worker, 3 * worker + 3):
+            group, local = divmod(column, decode_cols)
+            offsets.append(((2 * group + phase) * decode_cols + local) * 96 * 2048)
+        rt[c.x][c.y] = [dense.weights.buffer_address(), bank, vc, *offsets]
+        wt[phase][c.x][c.y] = [
+            partial.buffer_address(),
+            4 * bank + worker,
+            *sources[phase],
+            *sync(c, "down" if phase else "up"),
+        ]
+    kernels = [
+        ttnn.KernelDescriptor(
+            kernel_source=str(HERE / "prompt_dense_pipeline_read.cpp"),
+            core_ranges=layout.cores,
+            runtime_args=rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        )
+    ]
+    for phase, cores in enumerate((up, down)):
+        defs = [("NEMO_GDP_PANELS", "1")]
+        if long:
+            defs.append(("NEMO_GDP_STREAM", "1"))
+            if phase:
+                # Only the down stage uses peer counter 7.
+                defs.append(("NEMO_HELPER_DOWN", "1"))
+        args = [m, phase, rows]
+        grid = core_set(cores)
+        kernels.extend(
+            [
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "prompt_dense_pipeline_io.cpp"),
+                    core_ranges=grid,
+                    compile_time_args=[*args, *ttnn.TensorAccessorArgs(partial).get_compile_time_args()],
+                    runtime_args=wt[phase],
+                    defines=defs,
+                    config=ttnn.WriterConfigDescriptor(),
+                ),
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "prompt_dense_pipeline.cpp"),
+                    core_ranges=grid,
+                    compile_time_args=args,
+                    runtime_args=[],
+                    config=ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        fp32_dest_acc_en=True,
+                        math_approx_mode=False,
+                        dst_full_sync_en=m == 2,
+                    ),
+                ),
+            ]
+        )
+    cbs = [cb(layout.cores, [1], 288, BF16), cb(layout.cores, [2], 24, BF16), cb(core_set(down), [16], 6, BF16)]
     return edge.bind([(kernels, cbs, [], [dense.weights])], [])

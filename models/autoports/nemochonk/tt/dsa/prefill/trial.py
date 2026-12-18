@@ -31,6 +31,7 @@ def main():
         "block_qk",
         "split_kv",
         "split_direct",
+        "short_direct",
         "split_merge",
         "refine",
     )

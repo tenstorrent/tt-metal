@@ -62,3 +62,30 @@ Elapsed through verification 0.10 h, including queue time.
 | 4 | 7.131 | 911.130 |
 | 8 | 9.016 | 949.896 |
 | 16 | 12.941 | 1100.475 |
+
+## Stream both prompt projections, 06:29 UTC
+
+Estimate 0.45 agent hours plus board queue. At 2,048 rows, 64 × 96² tile
+products per projection at HiFi4 on 32 workers and a 1.35 GHz clock
+cost at least 874 µs. Separate groups let up and down run concurrently.
+Across four layers and sixteen 2,048-token chunks that is 55.9 ms of
+compute, before startup, fabric and activation overhead. A theoretical
+108-core shared schedule would cost 33.1 ms. The ordered baseline
+1797565786 took 7,742.666 µs/layer. The 3,986.165 µs blocked trial in
+1797569351 split the K sum, while the ordered resident trial 1797571232
+ran 48 workers sequentially in 4,492.460 µs. Aim for 2,650 µs or better
+while matching the original input, update and residual bitwise.
+
+A fused program starts both weight reads at entry. Each core owns three
+columns, 576 KiB, in decode order. The 36 MiB total costs at least
+73.728 µs at 512 GB/s. A stream of 64-row panels links 32 normalization
+helpers, 32 up cores, 32 down cores, two senders and the same 32 helpers
+for TP4 sum and residual update. Each projection core reads 12 MiB from
+peers per 2,048 rows, at least 291 µs at 32 B/cycle on one NoC. The
+two TP routes send 12 MiB per direction from each rank. The helper
+credits guard reuse of eight panels of normalized and hidden tiles.
+At depth 16 CB52 uses 96 KiB, activation double buffering 48 KiB and
+output packing 12 KiB. Peak static usage is 732 KiB (749,568 bytes)
+under the 751,488 byte allowance. The two schedules keep either three
+or six FP32 destinations live over all 96 K tiles. Both preserve the
+clamp before rounding the intermediate to BF16.

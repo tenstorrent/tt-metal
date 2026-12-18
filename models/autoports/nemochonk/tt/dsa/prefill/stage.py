@@ -46,6 +46,7 @@ class DSA:
     block_qk = False
     split_kv = False
     split_direct = False
+    short_direct = False
     long_shards = None
     split_merge = False
     refine = None
@@ -122,6 +123,7 @@ class DSA:
                 block_qk=self.block_qk and owned,
                 split_kv=self.split_kv and owned,
                 split_direct=self.split_direct and owned and (self.direct or hybrid) and (queries, shards) == (4, 2),
+                short_direct=self.short_direct and owned and queries == 2 and shards in (2, 4),
                 compact=compact,
                 paired=self.paired and rows in (128, 256, 512),
                 burst=self.burst and owned,

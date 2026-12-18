@@ -2,16 +2,16 @@ Current item: Pack W2 prompt outputs as one network packet per routed row and ba
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 05:53 UTC, 18 December
+## Checkpoint at 06:35 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block and each prompt block is one mesh program. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 at 4096, 32768 and 1048576 took 9.3370, 9.6436 and 13.5868 ms (60.75%, 60.01%, 49.23% of nominal DRAM). B16 at 4096 and 32768 took 36.3791 and 37.5471 ms (43.23%, 43.20%). | Close the B16 gap, verify maximum capacity and retime. |
-| Cold prompt through adapter | 128 in 0.0973 s and 4096 in 1.0606 s on 1d2ad334ef, 2.50% and 7.45% FPU. 32768 in 16.1278 s on 649b6c0273, 3.98% FPU. | Stream the expert tail, optimize attention, measure 1M. |
+| Sampled decode on seeded KV | B1 at 4096 and 32768 took 9.582 and 9.899 ms (59.19%, 58.46%) at a1dd76f021. Earlier 1048576 took 13.587 ms (49.23%). B16 with eight-row expansion at 4096 and 32768 took 36.503 and 37.803 ms (44.55%, 44.07%). | Integrate parallel routing and retime. |
+| Cold prompt through adapter | Candidate 25f77a7651 reached 0.08258/0.92356/8.02633 s at 128/4096/32768 (2.94/8.56/8.00% FPU). 1M arena fits with 199 MB free after traces. | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | 0a830ad7c9, 128 in and 128 out at one user, 108.14 tokens/s and TTFT 103.36 ms. Meets Complete. At 16 users 25.28 tokens/s/user and 323.82 aggregate. No host decode sampling in either. | Full sweep and API qualification. |
-| FP32 comparison | a92665ee36 short and 32K mean KL 0.00193 and 0.00270, top-1 agreement 98.13% and 98.76%. Held-out agent after 33811 tokens KL 0.00184, top-1 99.22% on 7b49aa3a34. | Restore ordered accumulation on fast prefill. A later mode missed the 0.003 long mean bound at 0.003021. |
+| FP32 comparison | 57699002e0 short and 32K mean KL 0.00223 and 0.00183, top-1 agreement 99.17% and 98.55%. Agent after 33811 tokens KL 0.00184, top-1 99.22% on 7b49aa3a34. | Check all buckets on release configuration and finish the 1M CPU reference. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](device_jobs.csv) links job IDs below to model commits, command lines, exit status and measured device hours. Time, cost and decisions follow in the experiment record.
@@ -629,3 +629,7 @@ Estimate 0.2 h to qualify integrated bit-preserving decode candidates. GDP 17975
 06:33 UTC. Estimate 0.12 h. T2048 W2 currently scatters 20480 rows × 8 banks × six 32-byte packets per destination. Use the hardware packer to untilize three adjacent columns together on output. This reduces 983040 packets to 163840, same 31.5 MB of data. No additional workspace. Timing mask 32 in 1797573532 bounds the gain at ~548 µs. Expect 250–400 µs at T2048, conditional on no pack stall. Verify bitwise, including padded tiles.
 
 06:34 UTC. d74d475cc7 1797575582 ordered 475131 with FP32 boundary exact to T128 piecewise and 3412.511 µs at T2048, within 0.2% of controls. 1797575601 overlapped shortcut matched all outputs with FP32 layer checks. B8 at 27/5/14 426.69/438.89/440.03→408.85/421.80/423.15 µs, B16 656.93/699.74/725.20→608.11/639.84/667.05 µs. Layer 14 last selection 156.45→79.83 µs. 0.18 h elapsed through tests. Queue full B16 exact route test. In parallel compare 40 up workers for GDP T2048, expected 1.9–2.4 ms at 1.165 ms FPU floor (see tt/gdp/notes.md).
+
+06:35 UTC. 1797575632 on d74d475cc7 replayed all eight sampled 32K logits from 1797574204 exactly. At offset 31 the first different expert vs FP32 moves earlier from layer 24 to 17, but final residual relative error drops from 0.3744 to 0.0918. At offset 12 first differing selection shifts 13→51 and final error 0.3338→0.0246. Largest KL now at offset 0, same top-1, 0.18895 ordered vs 0.16843 split after layer 0. Offset 0 residual error at 0/23/34/71 now 0.0031/0.0045/0.0356/0.1354, first differing selection layer 28. No evidence of a broken selector. Further precision decisions use aggregate and bucket KL, including the agent sample.
+
+Prompt dense pipeline (~0.45 agent h) targets 2650 µs at T2048 from 7740 µs using 32 resident W1 and 32 W2 workers with 0.874 ms per side compute floor. Short DSA direct selection (~0.12 h) targets another 8–10 ms of T128 at 32K by avoiding per-shard selection. Check fused outputs vs control.

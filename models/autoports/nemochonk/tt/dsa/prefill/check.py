@@ -52,6 +52,7 @@ def run(
     block_qk,
     split_kv,
     split_direct,
+    short_direct,
     prefetch_index,
 ):
     q, kv, iq, ik, mix = data
@@ -138,6 +139,7 @@ def run(
         block_qk=block_qk,
         split_kv=split_kv,
         split_direct=split_direct,
+        short_direct=short_direct,
         prefetch_index=prefetch_index,
         refine=refine,
         canonical=canonical,
@@ -305,6 +307,7 @@ def main():
     parser.add_argument("--block-qk", action="store_true")
     parser.add_argument("--split-kv", action="store_true")
     parser.add_argument("--split-direct", action="store_true")
+    parser.add_argument("--short-direct", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")
     parser.add_argument("--split-index", action="store_true")
     parser.add_argument("--refine", action=argparse.BooleanOptionalAction)
@@ -370,6 +373,7 @@ def main():
                 a.block_qk,
                 a.split_kv,
                 a.split_direct,
+                a.short_direct,
                 a.prefetch_index,
             )
     finally:

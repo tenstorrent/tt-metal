@@ -11,7 +11,52 @@
 #include "ckernel_defs.h"
 
 namespace pf {
-#ifdef DIRECT_MERGE
+#ifdef SHORT_DIRECT
+static_assert(ALL_HEADS && (SHARDS == 2 || SHARDS == 4) && QUERIES == 2 && TOKENS == EPOCH);
+inline uint32_t row_base(uint32_t i) { return get_write_ptr(SORT) + i * 65536; }
+
+// The two owners read their full raw rows from the same local slots
+// on every shard. No shard can release these slots before the last read.
+inline void exchange_short(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
+    const auto sem = get_semaphore(5);
+    const auto row = id % SHARDS;
+    auto peer = [&](uint32_t j, uint32_t addr) {
+        const auto xy = get_arg_val<uint32_t>(9 + id - row + j);
+        return get_noc_addr(xy >> 16, xy & 65535, addr);
+    };
+    for (uint32_t j = 0; j < SHARDS; ++j) {
+        noc_semaphore_inc(peer(j, sem), 1);
+    }
+    noc_async_atomic_barrier();
+    noc_semaphore_wait(words(sem), SHARDS);
+    if (row < nr && first + row >= TOP) {
+        const auto hist = get_write_ptr(CUTOFF);
+        const auto scores = hist + 16384;
+        const auto counts = scores + 131072;
+        const auto scratch = counts + SHARDS * 8192;
+        const auto end = first + nr;
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            const auto lo = boundary(end, j);
+            const auto hi = boundary(end, j + 1);
+            const auto last = first + row + 1;
+            const auto n = (last < hi ? last : hi) - lo;
+            noc_async_read(peer(j, row_base(row)), scores + lo * 4, n * 4);
+            noc_async_read(peer(j, hist + row * 8192), counts + j * 8192, 8192);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        for (uint32_t d = 0; d < 2048; ++d) {
+            uint32_t sum = 0;
+            for (uint32_t j = 0; j < SHARDS; ++j) {
+                sum += words(counts + j * 8192)[d];
+            }
+            words(counts)[d] = sum;
+        }
+        select<true, false, uint16_t>(scores, local, scratch, first + row + 1, 0, counts, true);
+    }
+    release_winners(id);
+}
+#elif defined(DIRECT_MERGE)
 // Two rows per worker at four queries, two context shards. Interleave
 // query 0 with 2 and 1 with 3. In each pair, the locally owned row
 // starts at its final offset and its partner occupies the outgoing slot.
@@ -427,7 +472,9 @@ void kernel_main() {
                 const auto lo = boundary(end, id % SHARDS);
                 const auto hi = boundary(end, id % SHARDS + 1);
                 const auto local = ALL_HEADS ? dst_id : dst_id + rank * LOCAL_ROWS * TOP * 4;
-#ifdef DIRECT_MERGE
+#ifdef SHORT_DIRECT
+                const bool direct = end <= 32768;
+#elif defined(DIRECT_MERGE)
                 const bool direct = owned == 4 && end <= 32768;
 #else
                 constexpr bool direct = false;
@@ -439,7 +486,11 @@ void kernel_main() {
                 index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf, direct, dump_row);
 #ifdef DIRECT_MERGE
                 if (direct) {
+#ifdef SHORT_DIRECT
+                    exchange_short(id, start + mine, owned, local);
+#else
                     exchange_scores(id, start + mine, local);
+#endif
                 }
 #endif
                 if (!direct && SHARDS > 1) {

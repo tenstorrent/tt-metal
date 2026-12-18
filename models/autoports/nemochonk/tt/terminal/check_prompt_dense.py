@@ -18,14 +18,19 @@ from ..probe import traced_us
 from .prompt_dense import bind_dense
 
 
-def check(mesh, dense, exchange, ref, rows, start, blocked, resident):
+def check(mesh, dense, exchange, ref, rows, start, blocked, resident, pipeline):
     print("checking", rows, "prompt rows starting at", start, flush=True)
     count = len(ref["post_attention"])
     sl = torch.arange(start, start + rows)
     sl = (sl + 17 * (sl // count)) % count
     res = upload(mesh, ref["post_attention"][sl].reshape(-1, HIDDEN))
     out = allocate(mesh, 3 * rows, HIDDEN)
-    op, x, update = bind_dense(dense, exchange, res, out, rows, blocked=blocked, resident=resident)
+    if pipeline:
+        control = allocate(mesh, 3 * rows, HIDDEN)
+        original, old_x, old_update = bind_dense(dense, exchange, res, control, rows)
+        original()
+        reference = [ttnn.to_torch(ttnn.get_device_tensors(t)[0]).clone() for t in (old_x, old_update, control)]
+    op, x, update = bind_dense(dense, exchange, res, out, rows, blocked=blocked, resident=resident, pipeline=pipeline)
     op()
     eager = []
     for name, t, limit in [("ffn_input", x, 0.01), ("ffn_output", update, 0.04), ("output", out, 0.02)]:
@@ -33,6 +38,11 @@ def check(mesh, dense, exchange, ref, rows, start, blocked, resident):
         ranks = [ttnn.to_torch(a) for a in ttnn.get_device_tensors(t)]
         assert len(ranks) == 4 and all(torch.equal(a, ranks[0]) for a in ranks[1:])
         eager.append(ranks[0].clone())
+    if pipeline:
+        for label, actual, expected in zip(("normalized", "update", "residual"), eager, reference, strict=True):
+            diffs = int((actual != expected).sum().item())
+            print(label, "differences against ordered control", diffs, flush=True)
+            assert torch.equal(actual, expected)
     us = traced_us(mesh, op, group=2)
     for t, data in zip((x, update, out), eager):
         for a in ttnn.get_device_tensors(t):
@@ -50,7 +60,10 @@ def main():
     p.add_argument("--links", type=int, default=2)
     p.add_argument("--blocked", action="store_true")
     p.add_argument("--resident", action="store_true")
+    p.add_argument("--pipeline", type=int, nargs="+", choices=(1, 2))
     args = p.parse_args()
+    if args.pipeline and (args.blocked or args.resident or any(r % 64 for r in args.rows)):
+        p.error("Pipeline comparisons require whole 64-row panels and the ordered control")
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -62,7 +75,9 @@ def main():
             layer = Dense(mesh, ckpt, index, args.readers)
             ref = torch.load(args.goldens / f"layer_{index-1:02d}.pt", weights_only=True, mmap=True, map_location="cpu")
             for n in args.rows:
-                check(mesh, layer, exchange, ref, n, args.start, args.blocked, args.resident)
+                for mode in args.pipeline or [0]:
+                    print("pipeline", mode, flush=True)
+                    check(mesh, layer, exchange, ref, n, args.start, args.blocked, args.resident, mode)
     finally:
         ttnn.close_mesh_device(mesh)
 

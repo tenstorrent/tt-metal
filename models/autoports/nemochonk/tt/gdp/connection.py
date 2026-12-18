@@ -146,7 +146,11 @@ class Boundary:
                 *(coords(self.mesh, self.helpers) if self.blocks else []),
                 *self.sync(c, "entry"),
             ]
-            wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n, *([rows] if self.helper_down else [])]
+            wts[c.x][c.y] = [
+                *self.wide.scalars,
+                (rows + n - 1 - i) // n,
+                *([rows] if self.helper_down or self.streaming else []),
+            ]
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )

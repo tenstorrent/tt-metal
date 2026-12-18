@@ -25,7 +25,7 @@ void kernel_main() {
     }
 #endif
     if constexpr (get_compile_time_arg_val(1)) {
-#ifdef NEMO_HELPER_DOWN
+#if defined(NEMO_HELPER_DOWN) || defined(NEMO_GDP_STREAM)
         const uint32_t rows = get_arg_val<uint32_t>(10);
 #else
         constexpr uint32_t rows = 64;
