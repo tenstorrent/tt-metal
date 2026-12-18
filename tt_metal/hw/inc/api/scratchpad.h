@@ -110,13 +110,7 @@ public:
     // inside the scratchpad.
     template <typename Operand>
     [[nodiscard]] Operand operand() const noexcept {
-        const uint32_t l1_address =
-            (static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_)) >> 4) - 1;
-#if defined(ENABLE_LLK_ASSERT)
-        return Operand{l1_address, size_in_bytes()};
-#else
-        return Operand{l1_address};
-#endif
+        return operand_at<Operand>(/*offset_bytes=*/0);
     }
 #endif
 
@@ -148,6 +142,23 @@ public:
     }
 
 private:
+#if defined(COMPILE_FOR_TRISC)
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the scratchpad's base.
+    // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
+    template <typename Operand>
+    [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
+        const uint32_t base_address = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_));
+        const uint32_t l1_address = ((base_address + offset_bytes) >> 4) - 1;
+#if defined(ENABLE_LLK_ASSERT)
+        // An operand that starts past the end holds no bytes, so LLK ops fail the check on each of its tiles.
+        const uint32_t remaining_bytes = offset_bytes <= size_in_bytes() ? size_in_bytes() - offset_bytes : 0;
+        return Operand{l1_address, remaining_bytes};
+#else
+        return Operand{l1_address};
+#endif
+    }
+#endif
+
     // Create a Scratchpad from an SRAM (L1) base address and size in bytes.
     // This ctor is private because a Scratchpad represents an allocated SRAM (L1) region.
     // A user may NOT construct a Scratchpad from an arbitrary address/size. (Use CoreLocalMem for that use case.)

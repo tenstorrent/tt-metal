@@ -168,13 +168,7 @@ public:
     // In LLK debug mode, the operand carries the region's page layout, so that LLK ops check each tile they touch.
     template <typename Operand>
     [[nodiscard]] Operand operand() const noexcept {
-        const uint32_t l1_address = (static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_)) >> 4) - 1;
-#if defined(ENABLE_LLK_ASSERT)
-        if (checks_pages_) {
-            return Operand{l1_address, page_layout_, aligned_page_size_};
-        }
-#endif
-        return Operand{l1_address};
+        return operand_at<Operand>(/*offset_bytes=*/0);
     }
 #endif
 
@@ -197,6 +191,22 @@ public:
     [[nodiscard]] CoreLocalMem<T> local_mem() const noexcept { return mem_; }
 
 private:
+#if defined(COMPILE_FOR_TRISC)
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base.
+    // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
+    template <typename Operand>
+    [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
+        const uint32_t base_address = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_));
+        const uint32_t l1_address = ((base_address + offset_bytes) >> 4) - 1;
+#if defined(ENABLE_LLK_ASSERT)
+        if (checks_pages_) {
+            return Operand{l1_address, page_layout_, aligned_page_size_, offset_bytes};
+        }
+#endif
+        return Operand{l1_address};
+    }
+#endif
+
 #if defined(ENABLE_LLK_ASSERT)
     // Turns on the page check of the tensor described by `Args`, given the binding token's page check word offset and
     // this node's page check word: its bank index for a sharded tensor, and the number of its local pages that hold

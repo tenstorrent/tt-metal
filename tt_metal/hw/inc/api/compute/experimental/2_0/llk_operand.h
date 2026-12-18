@@ -49,10 +49,12 @@ namespace detail {
 // An operand whose source does not say which of its pages hold data: every tile passes the page check.
 struct UncheckedPages {};
 
-// An operand on the L1 region of a LocalTensorAccessor, whose pages are laid out as `layout`.
+// An operand that starts `base_offset_bytes` bytes into the L1 region of a LocalTensorAccessor, whose pages are laid
+// out as `layout`.
 struct LtaPages {
     tensor_accessor::LtaLayout layout;
     std::uint32_t page_size_bytes;
+    std::uint32_t base_offset_bytes;
 };
 
 // An operand on an L1 region of `size_bytes` bytes from its base, all of which hold data.
@@ -68,7 +70,8 @@ using PageCheck = std::variant<UncheckedPages, LtaPages, RegionBytes>;
 // first byte is in a page that holds data.
 inline std::optional<bool> holds_data_at(const PageCheck& check, std::uint32_t byte_offset, std::uint32_t num_bytes) {
     if (const LtaPages* lta = std::get_if<LtaPages>(&check)) {
-        return tensor_accessor::is_local_page_valid(lta->layout, byte_offset / lta->page_size_bytes);
+        return tensor_accessor::is_local_page_valid(
+            lta->layout, (lta->base_offset_bytes + byte_offset) / lta->page_size_bytes);
     }
     if (const RegionBytes* region = std::get_if<RegionBytes>(&check)) {
         return num_bytes <= region->size_bytes && byte_offset <= region->size_bytes - num_bytes;
@@ -101,10 +104,14 @@ struct LLKOperand {
     // In LLK debug mode: which of the operand's pages hold data, checked for each tile an op touches.
     detail::PageCheck page_check{};
 
-    // Construct an operand on the L1 region of a LocalTensorAccessor, whose pages of `page_size_bytes` bytes are
-    // laid out as `layout`.
-    LLKOperand(std::uint32_t addr, const tensor_accessor::LtaLayout& layout, std::uint32_t page_size_bytes) :
-        l1_address(addr), page_check(detail::LtaPages{layout, page_size_bytes}) {}
+    // Construct an operand that starts `base_offset_bytes` bytes into the L1 region of a LocalTensorAccessor, whose
+    // pages of `page_size_bytes` bytes are laid out as `layout`.
+    LLKOperand(
+        std::uint32_t addr,
+        const tensor_accessor::LtaLayout& layout,
+        std::uint32_t page_size_bytes,
+        std::uint32_t base_offset_bytes) :
+        l1_address(addr), page_check(detail::LtaPages{layout, page_size_bytes, base_offset_bytes}) {}
 
     // Construct an operand on an L1 region of `region_size_bytes` bytes, all of which hold data (e.g. a Scratchpad).
     LLKOperand(std::uint32_t addr, std::uint32_t region_size_bytes) :
