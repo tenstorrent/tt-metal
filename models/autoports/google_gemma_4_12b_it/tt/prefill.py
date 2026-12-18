@@ -52,7 +52,9 @@ GEGLU_MIN_M = int(os.environ.get("GEMMA4_PREFILL_GEGLU_MIN_M", "512"))
 # projection (K = 7680) streams in0 in 24-tile blocks: probe_mm256 at 256 rows, µs DRAM-out -> L1-out: gate 122.6 -> 106,
 # qkv 89.7 -> 82, o 54.5 -> 47.4, down 161 -> 156 (bw24: 147.7)
 MM1D_L1 = os.environ.get("GEMMA4_PREFILL_MM_L1", "1") == "1"
-DOWN_BW = int(os.environ.get("GEMMA4_PREFILL_DOWN_BW", "24"))  # 1D down projection in0 block (with MM1D_L1)
+# 1D down projection in0 block: 24 is ~0.6 ms faster per 256-row chunk but changes the K accumulation order and
+# measured slightly worse served KL on all four texts (gpqa 0.0175 -> 0.0198 mean); 8 keeps the bf16-exact results
+DOWN_BW = int(os.environ.get("GEMMA4_PREFILL_DOWN_BW", "8"))
 
 
 def geglu_interleave(wg, wu):
@@ -356,7 +358,7 @@ class PrefillModel:
         sh = max(h for h in range(1, 5) if Mt % h == 0 and h * sw <= 4)
         bw = max(b for b in (8, 4, 2, 1) if Kt % b == 0)
         if MM1D_L1 and Kt >= 240 and Kt % DOWN_BW == 0:
-            bw = DOWN_BW  # down projection (probe_mm256: 161 -> 147.7 µs at 24)
+            bw = DOWN_BW  # down projection (probe_mm256: 161 -> 147.7 µs at 24, see DOWN_BW)
         return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
             compute_with_storage_grid_size=(grid.x, grid.y),
             in0_block_w=bw,
