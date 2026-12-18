@@ -145,21 +145,24 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
     arg_idx += 2;  // dst_mesh, dst_chip (1D fabric, one hop: unused)
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
     conn.open();
-    auto rid = PacketHeaderPool::allocate_header_n(1);
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
-    fabric_set_unicast_route<false>(hdr, 1);
+    // one header per packet (in the mix hub's idle hub-norm scratch cb_hs, 16 tiles: NCRISC from tile 4, BRISC from
+    // tile 8; 32 x 160 B each), so the packets go out non-blocking instead of one flushed header write per packet
+    constexpr uint32_t HSTRIDE = (sizeof(PACKET_HEADER_TYPE) + 15) & ~15u;
+    const uint32_t hbase = get_write_ptr(cb_hs) + (t0 == 0 ? 4 : 8) * 4096;
     const uint32_t tsz = get_tile_size(cb_gg);
     const uint32_t src0 = get_read_ptr(cb_gg);
     const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
     for (uint32_t j = t0; j < t1; j++) {
         const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
+        const uint32_t ha = hbase + (j - t0) * HSTRIDE;
+        volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ha);
+        fabric_set_unicast_route<false>(hdr, 1);
         hdr->to_noc_fused_unicast_write_atomic_inc(
             tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                 get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
             tsz);
         conn.wait_for_empty_write_slot();
-        conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);
-        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+        conn.send_current_slot_non_blocking(src0 + j * tsz, tsz, ha);
     }
     conn.close();
     noc_async_full_barrier();
@@ -295,24 +298,14 @@ void kernel_main() {
         // fp32 copy of x for the exact combine (separate CB: unpack-to-dest fp32 mode; cb_x feeds the FPU)
         cb_reserve_back(cb_xc, 4);
         noc_async_read(get_noc_addr(get_read_ptr(cb_x)), get_write_ptr(cb_xc), 4 * get_tile_size(cb_x));
-        // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank
-        const uint32_t p0 = get_arg_val<uint32_t>(3);
-        const InterleavedAddrGenFast<true> g{
-            .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
-        cb_reserve_back(cb_wd, 36);
-        noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
-        cb_reserve_back(cb_wu, 32);
-        noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
+        // (the HC weight blob is read by BRISC from program start, in parallel with x)
         // const tiles: multicast by the mix hub (one DRAM read instead of 64 on the same pages); sem_r count 1
         wait_sem(get_semaphore(SEM_R), 1);
         cb_reserve_back(cb_hcst, 12);
         cb_push_back(cb_hcst, 12);
         noc_async_read_barrier();
-        cb_push_back(cb_wd, 36);
-        cb_push_back(cb_wu, 32);
         cb_push_back(cb_xc, 4);
         stamp<cb_ts>(1);
-        noc_semaphore_inc(get_noc_addr(mhub_x, mhub_y, get_semaphore(SEM_WR)), 1);
     }
     if constexpr (Role::mhub) {
         cb_reserve_back(cb_hcst, 12);
@@ -572,6 +565,15 @@ void kernel_main() {
     if constexpr (Role::hc) {
         const uint32_t j = idx;
         const uint32_t lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
+        // packed blob per HC core: wd (36 tiles) then wu (32 tiles), one bank (pack.near_banks: a bank near the core),
+        // issued at program start; NCRISC reads x / nw at the same time on the other NOC
+        const uint32_t p0 = get_arg_val<uint32_t>(3);
+        const InterleavedAddrGenFast<true> g{
+            .bank_base_address = CA(A_HW), .page_size = get_tile_size(cb_wd), .data_format = get_dataformat(cb_wd)};
+        cb_reserve_back(cb_wd, 36);
+        noc_async_read(g.get_noc_addr(p0), get_write_ptr(cb_wd), 36 * get_tile_size(cb_wd));
+        cb_reserve_back(cb_wu, 32);
+        noc_async_read(g.get_noc_addr(p0 + 36 * 8), get_write_ptr(cb_wu), 32 * get_tile_size(cb_wu));
         cb_wait_front(cb_ss, 1);
         send_rows(get_read_ptr(cb_ss), 1, lx, ly, raddr(NCT("off_ssr")) + (j % 8) * 4096, s_ss, B);
         stamp<cb_ts>(10);
@@ -579,6 +581,11 @@ void kernel_main() {
             cb_wait_front(cb_ssl, 1);
             send_rows(get_read_ptr(cb_ssl), 1, mhub_x, mhub_y, raddr(NCT("off_ssr")) + (j / 8) * 4096, s_ss, B);
         }
+        noc_async_read_barrier();
+        cb_push_back(cb_wd, 36);
+        cb_push_back(cb_wu, 32);
+        stamp<cb_ts>(4);
+        noc_semaphore_inc(get_noc_addr(mhub_x, mhub_y, get_semaphore(SEM_WR)), 1);
     }
     // ------------------------------------------------------------------ shared expert gate/up prefetch (r == 0)
     if constexpr (Role::exp) {

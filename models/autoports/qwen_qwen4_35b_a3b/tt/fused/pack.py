@@ -43,3 +43,19 @@ def balanced_banks(sizes, nb=NB):
         banks[i] = b
         load[b] += sizes[i]
     return banks
+
+
+def near_banks(core_xy, bank_xy, nb=NB):
+    """Bank-aware reader assignment for equal-size blobs: each reader gets a bank close to it on the NOC, with an equal
+    number of readers per bank (ceil(n / nb)). core_xy: logical (x, y) per reader; bank_xy: per bank, the logical
+    worker next to the bank (device.get_optimal_dram_bank_to_logical_worker_assignment(noc) of the reading NOC).
+    Greedy over (reader, bank) pairs by Manhattan distance; ties -> lower reader index. Returns the bank per reader."""
+    cap = -(-len(core_xy) // nb)
+    pairs = sorted(
+        (abs(cx - bx) + abs(cy - by), i, b) for i, (cx, cy) in enumerate(core_xy) for b, (bx, by) in enumerate(bank_xy)
+    )
+    banks, load = [None] * len(core_xy), [0] * nb
+    for _, i, b in pairs:
+        if banks[i] is None and load[b] < cap:
+            banks[i], load[b] = b, load[b] + 1
+    return banks

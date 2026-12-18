@@ -11,7 +11,7 @@ import os
 import torch
 from tt.fused.common import LayoutAlloc, core, crs, f32_bits
 from tt.fused.gdn_layer import PACK_CACHE, dev
-from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
+from tt.fused.pack import balanced_banks, near_banks, pack_blobs, tiles_of
 
 import ttnn
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
@@ -59,7 +59,7 @@ def roles(md, R):
     return exp, router
 
 
-def _hc_blob_host(L, li):
+def _hc_blob_host(L, li, banks=None):
     """Per HC core j: wd column tiles (4 streams x 9) then wu row tiles (4 streams x 8), bank-packed (bfp8)."""
     pa = f"layers.{li}.mlp_hyper_connection."
     wdT = torch.zeros(8192, 288)
@@ -72,17 +72,26 @@ def _hc_blob_host(L, li):
         a = [td[s * 64 + j, n] for s in range(4) for n in range(9)]
         b = [tu[k, s * 64 + j] for s in range(4) for k in range(8)]
         hb.append(torch.stack(a + b))
-    return pack_blobs(hb, balanced_banks([x.shape[0] for x in hb]))
+    return pack_blobs(hb, banks if banks is not None else balanced_banks([x.shape[0] for x in hb]))
+
+
+def hc_banks(md):
+    """HC core j reads its blob (BRISC, NOC0) from a bank near it (MOE_HC_NEAR=0: the old balanced assignment)."""
+    if os.environ.get("MOE_HC_NEAR", "1") != "1":
+        return None
+    opt = md.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+    return near_banks([(core(j).x, core(j).y) for j in HC], [(c.x, c.y) for c in opt])
 
 
 def hc_blob(L, li, md):
-    key = f"L{li}.moe_hc.hw"
+    banks = hc_banks(md)
+    key = f"L{li}.moe_hc.hw" + ("" if banks is None else ".near")
     pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")
     if os.path.exists(pt) and os.path.exists(pm):
         host, p0 = ttnn.load_tensor(pt), torch.load(pm)
     else:
         os.makedirs(PACK_CACHE, exist_ok=True)
-        w, p0 = _hc_blob_host(L, li)
+        w, p0 = _hc_blob_host(L, li, banks)
         host = ttnn.from_torch(
             w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
         )
