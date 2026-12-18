@@ -23,10 +23,15 @@ buffer, applies the penalties in float32 to the verify's vocabulary shard of the
 
 A row with neutral penalties (repetition 1, frequency 0, presence 0) is unchanged bit for bit (x * 1 - 0 - 0).
 
-A token the verify's mask excluded (spec_mask, MASK_NEG) is set to EXCLUDED after the penalties: the penalties scale
-and shift a finite MASK_NEG like any logit, so a repetition penalty far from 1 could otherwise lift it above an allowed
-token, or push an allowed token below it. EXCLUDED is below every penalized allowed logit because the staged repetition
-penalty is clamped to [1 / REPETITION_BOUND, REPETITION_BOUND] (a clamp that changes no comparison between real logits).
+A token the verify's mask excluded (spec_mask, MASK_NEG) is set back to MASK_NEG after the penalties, and a penalized
+allowed logit is raised to ALLOWED_FLOOR (MASK_NEG / 2) if it falls below it. The penalties scale and shift a finite
+MASK_NEG like any logit, so a repetition penalty far from 1 could otherwise lift a masked token above an allowed one, or
+push an allowed token below the masked ones or below the sampler's pad columns (spec_sample.PAD_LOGIT, under MASK_NEG),
+whose candidate ids are not the row's tokens. The order PAD_LOGIT < MASK_NEG < ALLOWED_FLOOR <= allowed logit holds for
+every row; a row with neutral penalties and a masked row keep their bits. The floor departs from vLLM only for an
+allowed logit vLLM puts below -2**98 (a repetition penalty above about 1e27 on a typical logit), where only the order
+among such floored tokens is lost. The staged repetition penalty is clamped to [1 / REPETITION_BOUND, REPETITION_BOUND]
+so its inverse stays finite.
 
 Who keeps the counts current:
 
@@ -132,9 +137,8 @@ def reference_penalties(logits, prompt, history, repetition, frequency, presence
     return x.reshape(V)
 
 
-# A masked token's value after the penalties: exact in bfloat16 and float32, and below every allowed logit the
-# penalties can produce while the repetition penalty is within REPETITION_BOUND (|logit| * 2**100 plus count terms).
-EXCLUDED = -(2.0**127)
+# The lowest penalized allowed logit (module doc): exact in bfloat16 and float32, above MASK_NEG and so above PAD_LOGIT.
+ALLOWED_FLOOR = MASK_NEG / 2
 REPETITION_BOUND = 2.0**100
 
 
@@ -345,31 +349,58 @@ class VerifyPenalties:
             kept = ops.multiply(plus, self.keep[i])
             ids = ops.subtract(kept, 1.0)
             owned += [plus, kept, ids]
-            counts = self._one_hot_add(counts, ids, owned)
+            added = self._one_hot_add(counts, ids, owned)
+            self._drop(owned, counts)
+            counts = added
         prompt, params = self.prompt, (self.repetition, self.inverse, self.frequency, self.presence)
         if r < R:
             cut = lambda t: ops.slice(t, (0, 0, 0, 0), (1, 1, r, int(t.shape[3])))  # noqa: E731
+            whole = counts
             counts, prompt = cut(counts), cut(prompt)
             params = tuple(cut(p) for p in params)
             owned += [counts, prompt, *params]
+            if not _aliases(counts, whole):
+                self._drop(owned, whole)
         rep, inv, freq, pres = params
+        # Each full-vocabulary float32 intermediate is freed after its last use, so the trace's buffer pool holds a
+        # few of them at a time, not every one.
         xf = ops.typecast(x, ops.float32)
         present = ops.gt(counts, 0.0)
         in_prompt = ops.typecast(prompt, ops.float32)
         either = ops.add(present, in_prompt)
+        owned += [xf, present, in_prompt, either]
+        self._drop(owned, in_prompt, prompt)
         seen = ops.gt(either, 0.0)
         positive = ops.gt(xf, 0.0)
+        owned += [seen, positive]
+        self._drop(owned, either)
         scale = ops.where(positive, inv, rep)
+        owned.append(scale)
+        self._drop(owned, positive)
         scale_seen = ops.where(seen, scale, 1.0)
+        owned.append(scale_seen)
+        self._drop(owned, seen, scale)
         scaled = ops.multiply(xf, scale_seen)
         freq_term = ops.multiply(counts, freq)
+        owned += [scaled, freq_term]
+        self._drop(owned, scale_seen, counts)
         after_freq = ops.subtract(scaled, freq_term)
         pres_term = ops.multiply(present, pres)
+        owned += [after_freq, pres_term]
+        self._drop(owned, scaled, freq_term, present)
         unmasked = ops.subtract(after_freq, pres_term)
-        excluded = ops.le(xf, MASK_NEG / 2)
-        penalized = ops.where(excluded, EXCLUDED, unmasked)
-        owned += [xf, present, in_prompt, either, seen, positive, scale, scale_seen, scaled, freq_term, after_freq]
-        owned += [pres_term, unmasked, excluded, penalized]
+        owned.append(unmasked)
+        self._drop(owned, after_freq, pres_term)
+        low = ops.le(unmasked, ALLOWED_FLOOR)
+        floored = ops.where(low, ALLOWED_FLOOR, unmasked)
+        owned += [low, floored]
+        self._drop(owned, low, unmasked)
+        excluded = ops.le(xf, ALLOWED_FLOOR)
+        owned.append(excluded)
+        self._drop(owned, xf)
+        penalized = ops.where(excluded, MASK_NEG, floored)
+        owned.append(penalized)
+        self._drop(owned, excluded, floored)
         ids = self.argmax(penalized)
         owned.append(ids)
         self._merge_ids(ids, owned)
@@ -380,6 +411,15 @@ class VerifyPenalties:
 
     def _params(self):
         return (self.repetition, self.inverse, self.frequency, self.presence)
+
+    def _drop(self, owned, *tensors):
+        """Deallocate ``tensors`` now and take them out of ``owned``; the persistent buffers are kept."""
+        persistent = (self.counts, self.prompt, *self._params())
+        for t in tensors:
+            if any(_aliases(t, k) for k in persistent if k is not None):
+                continue
+            self.ops.deallocate(t)
+            owned[:] = [o for o in owned if o is not t]
 
     def _merge_ids(self, ids, owned):
         """ids_out lanes <- ``ids`` lanes where ``greedy`` is 1 (float32, exact below 2**24)."""

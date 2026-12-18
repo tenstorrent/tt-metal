@@ -1483,6 +1483,10 @@ class MTPSpecEngine:
                 "warmup_model_decode(can_sample_on_device=True)"
             )
         penalties = step_penalties(sampling, active)
+        if penalties is not None:
+            self._verify_penalties()
+            if not penalty_history_given(penalties.users, prompt_tokens, output_tokens, penalty_outputs):
+                raise ValueError("a verify with penalties needs each row's prompt_tokens and output_tokens")
         if slot_remap is not None:
             self.remap_slots(slot_remap)
         if penalties is not None:
