@@ -3998,6 +3998,11 @@ class ModelArgs:
 
     def get_dram_sharded_matmul_num_workers(self, tensor_group: TensorGroup, n: int) -> int:
         """Return the validated P150 reader count for a Llama 3.1 8B decode projection."""
+        # Trial only: TT_TRIAL_DS_WORKERS forces the reader count of the decode MLP matmuls on any model and device.
+        forced = int(os.environ.get("TT_TRIAL_DS_WORKERS", "0"))
+        if forced and tensor_group in (TensorGroup.FF1_FF3, TensorGroup.FF2):
+            shard_width_tiles = math.ceil(n / (ttnn.TILE_SIZE * self.dram_grid_size.x))
+            return forced if shard_width_tiles % forced == 0 else 1
         if self.base_model_name != "Llama-3.1-8B" or self.device_name != "P150":
             return 1
 
