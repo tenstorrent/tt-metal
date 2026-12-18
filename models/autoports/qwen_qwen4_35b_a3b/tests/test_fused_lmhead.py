@@ -203,7 +203,7 @@ def bank_rows(md, R, noc):
     opt = best[1]
     rows = {}
     taken = set()
-    for b in sorted(range(len(opt)), key=lambda b: opt[b].x):
+    for b in sorted(range(len(opt)), key=lambda b: opt[b].x, reverse=os.environ.get("ROWSWAP") == "1"):
         y = opt[b].y
         if y in taken:
             for dy in (-1, 1, -2, 2):
@@ -225,6 +225,9 @@ def bank_rows(md, R, noc):
 class Plan:
     def __init__(self, md, R, W, NBUF, rnoc):
         self.R, self.W, self.NBUF, self.rnoc = R, W, NBUF, rnoc
+        self.dfl = int(os.environ.get("DFL", "2"))
+        self.gate = int(os.environ.get("GATE", "0"))
+        self.kc = int(os.environ.get("KC", "16"))
         nbank = md.dram_grid_size().x
         assert NT % nbank == 0
         self.nbank, self.cpb = nbank, NT // nbank
@@ -341,7 +344,9 @@ def build(md, plan, B, ts, tens, dbg_logits, gsems, nlink_sel=0):
             ("cpb", plan.cpb),
             ("rnoc", plan.rnoc),
             ("dbg_logits", int(dbg_logits)),
-            ("gate", int(os.environ.get("GATE", "1"))),
+            ("gate", plan.gate),
+            ("kc", plan.kc),
+            ("dfl", plan.dfl),
         ]
     )
     noc = lambda c: md.worker_core_from_logical_core(cc(c))  # noqa: E731
@@ -693,9 +698,16 @@ def main():
             par = make_params(B, temperature=1.0, top_k=20, top_p=0.95, seeds=[r for r in range(32)])
             cfgs = os.environ.get("CONFIGS", f"{R}:{W}:{NBUF}:{rnoc}").split(",")
             for cfg in cfgs:
-                r_, w_, nb_, rn_ = (int(v) for v in cfg.split(":"))
-                plan = Plan(md, r_, w_, nb_, rn_)
-                print(f"=== config R={r_} W={w_} NBUF={nb_} RNOC={rn_} B={B} ({plan.L} LM cores)")
+                v = [int(x) for x in cfg.split(":")]
+                plan = Plan(md, *v[:4])
+                if len(v) > 4:
+                    plan.dfl, plan.gate, plan.kc = v[4], v[5], v[6]
+                if len(v) > 7:
+                    B = v[7]
+                    par = make_params(B, temperature=1.0, top_k=20, top_p=0.95, seeds=[r for r in range(32)])
+                print(
+                    f"=== config {cfg}: R={v[0]} W={v[1]} NBUF={v[2]} RNOC={v[3]} DFL={plan.dfl} GATE={plan.gate} KC={plan.kc} B={B} ({plan.L} LM cores)"
+                )
                 mpds[:] = build(md, plan, B, ts, tens, dbg_logits, gsems)
                 run(par)
                 ttnn.synchronize_device(md)
@@ -741,6 +753,9 @@ def report_ts(st, plan, B):
         )
         print(
             f"  scan done min/med/max {rel(br[lm,5].min()):.1f}/{rel(np.median(br[lm,5])):.1f}/{rel(br[lm,5].max()):.1f}; lists sent max {rel(br[lm,6].max()):.1f}"
+        )
+        print(
+            f"  merger: lists in {rel(br[mg,10].max()):.1f}, merged {rel(br[mg,11].max()):.1f}, sorted {rel(br[mg,7].max()):.1f}"
         )
         print(
             f"  merge done max {rel(br[mg,7].max()):.1f}; xc gathered {rel(nc[xc,4]):.1f}, fabric sent {rel(nc[xc,5]):.1f}, remote recv {rel(nc[xc,6]):.1f}; tokens sent max {rel(br[mg,9].max()):.1f}; token in DRAM {rel(t_end):.1f}"

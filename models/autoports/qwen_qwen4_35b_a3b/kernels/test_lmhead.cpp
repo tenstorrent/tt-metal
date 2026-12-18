@@ -54,7 +54,14 @@ constexpr uint32_t DBG_LOGITS = NCT("dbg_logits");
 constexpr uint32_t GATE = NCT("gate");
 constexpr uint32_t SORT_B =
     8;  // B <= SORT_B: cores send sorted lists  // LM stream waits until every mixer core has its inputs
-constexpr uint32_t WT_BYTES = 1088;  // bfp8 tile
+constexpr uint32_t WT_BYTES = 1088;   // bfp8 tile
+constexpr uint32_t KC = NCT("kc");    // k-rows per chunk
+constexpr uint32_t CPBLK = KT / KC;   // chunks per block
+constexpr uint32_t CH = KC * W;       // pages per chunk
+constexpr uint32_t BLK = KT * W;      // pages per block
+constexpr uint32_t DFL = NCT("dfl");  // chunks in flight per reader
+static_assert(W <= 4, "one DEST subblock per block");
+static_assert(DFL < NBUF * CPBLK, "ring must hold the chunks in flight + 1");
 
 // common args
 enum CA : uint32_t {
@@ -173,32 +180,33 @@ void kernel_main() {
         const uint64_t base64 = get_noc_addr_from_bank_id<true>(bank, ca(A_LM), RNOC);
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, RNOC);
         const uint32_t ring = get_write_ptr(cb_w);
-        constexpr uint32_t BLK = KT * W;
+        // chunk = KC k-rows x W columns (CH pages, pushed as a unit); at most DFL chunks in flight
         const uint32_t nblk = (ncol + W - 1) / W;
-        uint32_t prev = 0;
-        for (uint32_t b = 0; b < nblk; b++) {
-            const uint32_t w = (ncol - b * W) < W ? (ncol - b * W) : W;
-            cb_reserve_back(cb_w, b ? 2 * BLK : BLK);
-            uint32_t l1 = ring + (b % NBUF) * BLK * WT_BYTES;
-            const uint32_t trid = (b & 7) + 1;
-            noc_async_read_one_packet_set_state(base64, w * WT_BYTES, 0, RNOC);
-            noc_async_read_set_trid(trid, RNOC);
-            uint32_t src = (c0 + b * W) * WT_BYTES;
-            for (uint32_t k = 0; k < KT; k++) {
-                noc_async_read_one_packet_with_state_with_trid(base, src, l1, trid, RNOC);
-                src += CPB * WT_BYTES;
-                l1 += w * WT_BYTES;
+        const uint32_t nch = nblk * CPBLK;
+        for (uint32_t i = 0; i < nch + DFL; i++) {
+            if (i < nch) {
+                const uint32_t b = i / CPBLK, c = i % CPBLK;
+                const uint32_t w = (ncol - b * W) < W ? (ncol - b * W) : W;
+                cb_reserve_back(cb_w, ((i < DFL ? i : DFL) + 1) * CH);
+                uint32_t l1 = ring + ((b % NBUF) * BLK + c * CH) * WT_BYTES;
+                const uint32_t trid = (i & 7) + 1;
+                noc_async_read_one_packet_set_state(base64, w * WT_BYTES, 0, RNOC);
+                noc_async_read_set_trid(trid, RNOC);
+                uint32_t src = ((c * KC) * CPB + c0 + b * W) * WT_BYTES;
+                for (uint32_t k = 0; k < KC; k++) {
+                    noc_async_read_one_packet_with_state_with_trid(base, src, l1, trid, RNOC);
+                    src += CPB * WT_BYTES;
+                    l1 += w * WT_BYTES;
+                }
             }
-            if (b) {
-                noc_async_read_barrier_with_trid(prev, RNOC);
-                cb_push_back(cb_w, BLK);
-            } else {
-                stamp<cb_ts>(2);
+            if (i >= DFL) {
+                noc_async_read_barrier_with_trid(((i - DFL) & 7) + 1, RNOC);
+                cb_push_back(cb_w, CH);
+                if (i == DFL) {
+                    stamp<cb_ts>(2);
+                }
             }
-            prev = trid;
         }
-        noc_async_read_barrier_with_trid(prev, RNOC);
-        cb_push_back(cb_w, BLK);
         stamp<cb_ts>(3);
     }
     // ------------------------------------------------------------------ exchange core: fabric send of the B lists
@@ -378,9 +386,11 @@ void kernel_main() {
             lm::list_init(out);
             wait_sem(s_mrg, L);
             invalidate_l1_cache();
+            stamp<cb_ts>(10);
             for (uint32_t l = 0; l < L; l++) {
                 lm::heap_merge(out, mrg + l * lm::LIST_BYTES, sorted);
             }
+            stamp<cb_ts>(11);
             lm::heap_sort(out);
             stamp<cb_ts>(7);
             asm volatile("" ::: "memory");
@@ -465,32 +475,30 @@ void kernel_main() {
     }
     if constexpr (Role::lm) {
         const uint32_t ncol = get_arg_val<uint32_t>(0);
-        constexpr uint32_t BLK = KT * W;
         cb_wait_front(cb_hs, KT);
         cfg_mm(cb_hs, cb_w, cb_lg);
         matmul_init(cb_hs, cb_w);
         const uint32_t nblk = (ncol + W - 1) / W;
         for (uint32_t b = 0; b < nblk; b++) {
             const uint32_t w = (ncol - b * W) < W ? (ncol - b * W) : W;
-            cb_wait_front(cb_w, BLK);
-            for (uint32_t s0 = 0; s0 < w; s0 += 4) {
-                const uint32_t ns = (w - s0) < 4 ? (w - s0) : 4;
-                tile_regs_acquire();
-                for (uint32_t k = 0; k < KT; k++) {
-                    for (uint32_t q = 0; q < ns; q++) {
-                        matmul_tiles(cb_hs, cb_w, k, k * w + s0 + q, q);
+            tile_regs_acquire();
+            for (uint32_t c = 0; c < CPBLK; c++) {
+                cb_wait_front(cb_w, CH);
+                for (uint32_t k = 0; k < KC; k++) {
+                    for (uint32_t q = 0; q < w; q++) {
+                        matmul_tiles(cb_hs, cb_w, c * KC + k, k * w + q, q);
                     }
                 }
-                tile_regs_commit();
-                cb_reserve_back(cb_lg, ns);
-                tile_regs_wait();
-                for (uint32_t q = 0; q < ns; q++) {
-                    pack_tile<true>(q, cb_lg, q);
-                }
-                tile_regs_release();
-                cb_push_back(cb_lg, ns);
+                cb_pop_front(cb_w, CH);
             }
-            cb_pop_front(cb_w, BLK);
+            tile_regs_commit();
+            cb_reserve_back(cb_lg, w);
+            tile_regs_wait();
+            for (uint32_t q = 0; q < w; q++) {
+                pack_tile<true>(q, cb_lg, q);
+            }
+            tile_regs_release();
+            cb_push_back(cb_lg, w);
         }
     }
 #endif
