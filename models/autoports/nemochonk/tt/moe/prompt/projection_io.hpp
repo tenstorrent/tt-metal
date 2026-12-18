@@ -69,10 +69,14 @@ void run() {
                 cb_wait_front(28, blocks);
                 uint32_t tile = get_read_ptr(28);
                 for (uint32_t r = 0; r < blocks * 32 && start + r < batch; ++r) {
-                    uint32_t src = tile + ((r / 16) * 32 + r % 16) * half;
                     auto dst = y.get_noc_addr(start + r) + (index * cols + c) * 2 * half;
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+                    noc_async_write_one_packet(tile + r * 2 * half, dst, 2 * half);
+#else
+                    uint32_t src = tile + ((r / 16) * 32 + r % 16) * half;
                     noc_async_write_one_packet(src, dst, half);
                     noc_async_write_one_packet(src + 16 * half, dst + half, half);
+#endif
                 }
                 noc_async_write_barrier();
                 cb_pop_front(28, blocks);

@@ -10,7 +10,7 @@
 // attention finishes, reverse those routes to return the four-head results.
 void kernel_main() {
     using namespace pf;
-    static_assert(ALL_HEADS && RANKS == 4 && SHARDS <= QUERIES && EPOCH == TOKENS);
+    static_assert(ALL_HEADS && RANKS == 4 && EPOCH == TOKENS);
     const auto rank = get_arg_val<uint32_t>(0);
     const auto entry = get_arg_val<uint32_t>(1);
     const auto sender = get_arg_val<uint32_t>(2);
@@ -41,12 +41,13 @@ void kernel_main() {
     uint32_t seen = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         if (pass) {
-            noc_semaphore_wait(sem(get_semaphore(READY)), WORKERS);
+            noc_semaphore_wait(sem(get_semaphore(READY)), OWNERS);
         }
         // Also fences the reuse of all Q inboxes for the returned heads.
         barrier(entry, 3);
         noc_semaphore_set(sem(entry), 0);
-        for (uint32_t i = 0; i < WORKERS; ++i) {
+        for (uint32_t j = 0; j < OWNERS; ++j) {
+            const auto i = owner_worker(j);
             const auto xy = get_arg_val<uint32_t>(3 + i);
             const auto ack = safe_get_noc_addr(xy >> 16, xy & 65535, get_semaphore(DELIVERED), 0);
             for (uint32_t r = 0; r < LOCAL_ROWS; ++r) {
@@ -66,7 +67,7 @@ void kernel_main() {
                         conn.send_payload_flush_non_blocking_from_address((uint32_t)hdr, sizeof(PACKET_HEADER_TYPE));
                     };
                     // Split the opposite chip's traffic across both paths.
-                    if (step == 1 || (step == 2 && !(i & 1))) {
+                    if (step == 1 || (step == 2 && !(j & 1))) {
                         send(fabric.get_forward_connection(), fwd, step);
                     } else {
                         send(fabric.get_backward_connection(), bwd, 4 - step);
@@ -74,7 +75,7 @@ void kernel_main() {
                     noc_async_writes_flushed();
                 }
             }
-            if ((i + 1) % (16 / LOCAL_ROWS) == 0 && i + 1 < WORKERS) {
+            if ((j + 1) % (16 / LOCAL_ROWS) == 0 && j + 1 < OWNERS) {
                 seen += 3;
                 barrier(get_semaphore(4), seen);
             }

@@ -1,4 +1,4 @@
-Current item: Isolate score rounding in near-tied routing and replay real API requests | Started 2026-12-18T04:05:28Z | Next: Cold and session accuracy, short SWE | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Reuse repeated expert weights within a decode batch | Started 2026-12-18T04:07:48Z | Next: Speed and KL with mixed projections and concurrent traces | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -265,3 +265,7 @@ Add a full cold prompt test through the adapter with real inputs, unfixed physic
 e4e7736064 mixed output B1/4/16 553.320/588.944/785.588 µs, B1 down 344 µs (311 predicted). Exact replay and 24/24 top-1, isolated max KL 0.000302. Keep experimental until full KL and serving measured.
 
 Experimental shortcut change (0.15 h). Of 14336 layer-positions, BF16 inputs alone change 143 sets, vs 189 adding rounded shortcut, 272 with rounded mixture as well. A scaled dot product near the cutoff has margin 0.0000824 on layer 5 position zero. Test SFPU scalar broadcast in the last norm multiplication before BF16, evaluate whether the exact-set failure moves and compare to the CPU with same rounded inputs. Earlier run changed 27/511 from a miss to a hit but had readout gain bias around 0.1%. No default change. Also check 32K state drift. Maximum isolated error 0.003674 on recurrent state, 0.004118 on updates (BF16), 0.003674/0.004126 with the protected V layout.
+
+### In-batch reuse plan
+
+Estimate 0.3 h for a bounded weight cache in each reader. The B16 32K forward and sampled trajectories in 1797566435 have 67.43 and 112.22 distinct experts per layer out of 160. At 13 down / 17 up weight slots per reader, reserving three exclusively for prefetch and retaining experts used within the next 64 routes, tt.moe.reuse predicts 91.36/79.38 DRAM loads for fixed input, 126.66/123.81 for sampled. Potential savings 6.82/3.18 ms at 512 GB/s. Pass slot offsets to UNPACK, keep accumulation order exact. Verify on all ranks vs existing schedule. Model-wide timing only after startup overhead and cache probes.

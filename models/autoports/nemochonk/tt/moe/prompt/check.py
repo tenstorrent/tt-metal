@@ -127,7 +127,9 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
+    p.add_argument("--fast-projection", action="store_true", default=Prompt.fast_projection)
     a = p.parse_args()
+    Prompt.fast_projection = a.fast_projection
     Prompt.parallel = a.parallel
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())

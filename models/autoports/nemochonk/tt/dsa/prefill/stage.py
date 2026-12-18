@@ -78,8 +78,6 @@ class DSA:
         if sharing is not None:
             queries, shards = sharing
             owned = self.own_queries and rows in (128, 256, 512)
-            if owned and shards > queries:
-                queries, shards = 2, 2
             options = dict(fabric=True, queries=queries, shards=shards, own_queries=owned, compact=self.compact)
         return bind(
             self.mesh,

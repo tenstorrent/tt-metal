@@ -17,6 +17,9 @@ inline void release_winners(uint32_t id) {
 
 template <class Output>
 inline void return_heads(uint32_t id, uint32_t rank, uint32_t live, uint32_t nr, uint32_t base, const Output& out) {
+    if (!owns_heads(id)) {
+        return;
+    }
     if (nr < LOCAL_ROWS) {
         zero(heads(base, nr, 0), (LOCAL_ROWS - nr) * 8192);
         noc_async_read_barrier();

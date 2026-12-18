@@ -59,7 +59,7 @@ def bind(
     n = min(n + (-n % shards), min(worker_limit, grid.x * grid.y - int(fabric)) // shards * shards)
     assert n > 0
     if own_queries:
-        assert fabric and shards <= queries and group_size * n == tokens
+        assert fabric and group_size * n == tokens
         assert tokens <= 512
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
@@ -108,7 +108,7 @@ def bind(
     stripe = {1: 30720, 2: 26624, 4: 14336}[queries]
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
-        cb(9, 4 * (queries + queries // shards if own_queries else max(ranks, group_size))),
+        cb(9, 4 * (queries + max(1, queries // shards) if own_queries else max(ranks, group_size))),
         cb(0, 1),
         cb(1, 4 + (pt_bytes + 2047) // 2048),
         cb(2, 4),

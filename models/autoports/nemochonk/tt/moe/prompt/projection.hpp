@@ -2,6 +2,9 @@
 #pragma once
 #include "api/compute/tilize.h"
 #include "api/compute/reconfig_data_format.h"
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+#include "api/compute/pack_untilize.h"
+#endif
 
 namespace projection {
 constexpr uint32_t kind = get_compile_time_arg_val(0);
@@ -21,26 +24,45 @@ void run() {
         cb_wait_front(weights, 96);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
             pack_reconfig_data_format(tilized);
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+            fast_tilize_init_with_dt<true>(input, 32, tilized);
+#else
             tilize_init<true>(input, 32, tilized);
+#endif
             for (uint32_t i = 0; i < stripes * blocks; ++i) {
                 cb_wait_front(input, 32);
                 cb_reserve_back(tilized, 32);
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+                fast_tilize_block<true>(input, 32, tilized);
+#else
                 tilize_block<true>(input, 32, tilized);
+#endif
                 cb_push_back(tilized, 32);
                 cb_pop_front(input, 32);
             }
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+            fast_tilize_uninit<true>(input, tilized, 32);
+            cb_wait_front(tilized, 32 * stripes * blocks);
+            matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
+            pack_untilize_dest_init<1>(result);
+#else
             tilize_uninit(input, tilized);
             cb_wait_front(tilized, 32 * stripes * blocks);
             matmul_init(tilized, weights);
             pack_reconfig_data_format(result);
+#endif
             for (uint32_t c = 0; c < cols; ++c) {
                 tile_regs_acquire();
                 for (uint32_t off = 0; off < kt; off += 8) {
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+                    matmul_block_k<true>(tilized, weights, off, c * kt + off, 0, 0, 1, blocks, 32 * stripes, 8, 1);
+#else
                     for (uint32_t n = 0; n < 8; ++n) {
                         for (uint32_t i = 0; i < blocks; ++i) {
                             matmul_tiles(tilized, weights, i * 32 * stripes + off + n, c * kt + off + n, i);
                         }
                     }
+#endif
                 }
                 if constexpr (kind == 24) {
                     sigmoid_tile_init();
@@ -65,12 +87,19 @@ void run() {
                 tile_regs_commit();
                 cb_reserve_back(result, blocks);
                 tile_regs_wait();
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+                pack_untilize_dest<1>(result, blocks);
+#else
                 for (uint32_t i = 0; i < blocks; ++i) {
                     pack_tile(i, result);
                 }
+#endif
                 tile_regs_release();
                 cb_push_back(result, blocks);
             }
+#ifdef NEMO_FAST_PROMPT_PROJECTION
+            pack_untilize_uninit(result);
+#endif
             cb_pop_front(tilized, 32 * stripes * blocks);
         }
         cb_pop_front(weights, 96);

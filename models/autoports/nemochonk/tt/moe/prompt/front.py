@@ -24,6 +24,7 @@ def buffers(grid, k):
 
 class Prompt:
     parallel = False
+    fast_projection = False
 
     def __init__(self, layer, b, old, res, out, rows):
         assert 1 <= rows <= 2048
@@ -169,6 +170,9 @@ class Prompt:
             ks.extend(extra)
             cbs.extend(buf)
         grid = ranges(self.up + self.down + self.shared + self.helpers + self.senders + [self.plan])
+        if self.fast_projection:
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
         if self.parallel:
             for k in ks:
                 if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:

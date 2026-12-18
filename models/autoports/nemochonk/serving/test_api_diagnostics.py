@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .api_diagnostics import NAME, cases, penalties, replay
+from .api_diagnostics import NAME, cases, penalties, replay, seed_matrix
 
 
 class TestDiagnostics(unittest.TestCase):
@@ -66,3 +66,29 @@ class TestDiagnostics(unittest.TestCase):
             self.assertEqual(counts["unique_varied"], 2)
             self.assertEqual(counts["unique_zero"], 1)
             self.assertEqual(json.loads((d / "replies" / "0.request").read_text()), queries[0])
+
+    def test_cancelled_seed_matrix(self):
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "replies").mkdir()
+            body = dict(
+                model=NAME, messages=[dict(role="user", content="Colors")], seed=8, max_tokens=50, temperature=0.9
+            )
+            (d / "replies" / "one.request").write_text(json.dumps(body))
+            group = dict(status="failed", group="test_non_uniform_seeding", requests=[dict(file="one.request")])
+            (d / "api-evidence.json").write_text(json.dumps(dict(original=group)))
+
+            def chat(payload):
+                self.assertEqual(payload["temperature"], 0.9)
+                self.assertEqual(payload["messages"], body["messages"])
+                self.assertEqual(payload["max_tokens"], 1024)
+                choice = dict(finish_reason="stop", message=dict(content=str(payload["seed"])))
+                return dict(id="synthetic", choices=[choice])
+
+            result = seed_matrix(d, chat, 1024, "default", d / "fresh.json")
+            self.assertEqual(result["observed_in_suite"], 1)
+            self.assertEqual(len(result["probes"]), 32)
+            self.assertEqual(result["counts"]["zero"]["unique"], 1)
+            self.assertEqual(result["counts"]["varied"]["unique"], 16)
+            self.assertEqual(json.loads((d / "replies" / "one.request").read_text()), body)
+            self.assertEqual(json.loads((d / "api-evidence.json").read_text()), dict(original=group))

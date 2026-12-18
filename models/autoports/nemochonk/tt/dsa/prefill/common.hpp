@@ -17,6 +17,11 @@ constexpr bool ALL_HEADS = true;
 #else
 constexpr bool ALL_HEADS = false;
 #endif
+// When there are two index shards per query, only the first half
+// of each cluster needs to receive Q and return the mixed heads.
+constexpr uint32_t OWNERS = WORKERS / SPLIT;
+constexpr bool owns_heads(uint32_t id) { return id % SHARDS < QUERIES; }
+constexpr uint32_t owner_worker(uint32_t i) { return SPLIT == 2 ? i + i / QUERIES * QUERIES : i; }
 constexpr uint32_t HEADS = ALL_HEADS ? 16 : 4;
 constexpr uint32_t ID_PAGES = 4 * (ALL_HEADS ? QUERIES + LOCAL_ROWS : ID_ROWS);
 constexpr uint32_t heads(uint32_t base, uint32_t row, uint32_t rank) { return base + (4 * row + rank) * 2048; }
@@ -50,7 +55,7 @@ constexpr uint32_t query_row(uint32_t first, uint32_t id, uint32_t r, uint32_t o
 }
 constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live, uint32_t owner) {
     if constexpr (ALL_HEADS) {
-        return rows(query_row(first, id, 0, owner), LOCAL_ROWS, live);
+        return owns_heads(id) ? rows(query_row(first, id, 0, owner), LOCAL_ROWS, live) : 0;
     }
     if constexpr (SHARDS == 1) {
         return rows(first, GROUP, live);

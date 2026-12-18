@@ -109,6 +109,55 @@ def cases(source, cap, effort):
         yield key, case["group"], requests
 
 
+def seed_matrix(source, chat, cap, effort, output):
+    """Repeat the planned 32-way concurrency even if the suite cancelled unsent tasks.
+
+    Construct fresh diagnostic requests from the prompt and sampling
+    distribution. Never add synthetic requests to the suite's evidence.
+    """
+    for _, group, tasks in cases(source, cap, effort):
+        if group != "test_non_uniform_seeding" or not tasks:
+            continue
+        template = {k: v for k, v in tasks[0][1].items() if k != "seed"}
+        if any({k: v for k, v in payload.items() if k != "seed"} != template for _, payload in tasks):
+            raise ValueError("The seed test used different prompts or sampling parameters")
+        seeds = [s for i in range(1, 17) for s in (i, 0)]
+
+        def probe(seed):
+            try:
+                data = chat(dict(template, seed=seed))
+            except (RuntimeError, OSError) as exc:
+                return dict(seed=seed, error=str(exc))
+            choice = data["choices"][0]
+            return dict(
+                seed=seed,
+                id=data["id"],
+                finish=choice["finish_reason"],
+                content=choice["message"].get("content"),
+                reasoning=choice["message"].get("reasoning"),
+                usage=data.get("usage"),
+            )
+
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            results = list(pool.map(probe, seeds))
+        stats = {}
+        for label, zero in (("zero", True), ("varied", False)):
+            rows = [r for r in results if (r["seed"] == 0) == zero]
+            texts = [r["content"].strip() for r in rows if r.get("content")]
+            stats[label] = dict(
+                requests=len(rows),
+                errors=sum("error" in r for r in rows),
+                visible=len(texts),
+                unique=len(set(texts)),
+                unique_reasoning=len({r["reasoning"] for r in rows if r.get("reasoning")}),
+            )
+        result = dict(template=template, observed_in_suite=len(tasks), counts=stats, probes=results)
+        dump(output, result)
+        print("Fresh seed matrix", stats, flush=True)
+        return result
+    return None
+
+
 def replay(source, chat, cap, effort, output):
     def run(row):
         name, payload = row
@@ -182,13 +231,12 @@ def main():
         dump(Path("penalties.json"), result)
         print("Controlled penalties", result["probes"], flush=True)
         if args.source:
-            replay(
-                args.source,
-                lambda body: send(base, "chat/completions", body),
-                args.cap,
-                args.effort,
-                Path("full-cap.json"),
-            )
+
+            def chat(body):
+                return send(base, "chat/completions", body)
+
+            seed_matrix(args.source, chat, args.cap, args.effort, Path("full-seed.json"))
+            replay(args.source, chat, args.cap, args.effort, Path("full-cap.json"))
 
 
 if __name__ == "__main__":
