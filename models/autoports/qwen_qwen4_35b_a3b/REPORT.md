@@ -335,7 +335,7 @@
   GDN state matches fp32, prefill/decode chunking-invariant. Long-context accuracy is being re-measured on a clean,
   eval-like long agentic transcript.
 - 18:40 served TTFT at 128/128: **0.271 s** on a quiet host (3 runs 0.266–0.277; decode 11.97 ms/token = 83.5
-  tok/s/user) → **tier FUNCTIONAL** (TTFT ≤ 10× its 62.5 ms ceiling, decode ≥ ...). The adapter adds ~20 ms (slot
+  tok/s/user) → **tier FUNCTIONAL** (TTFT ≤ 10× its 62.5 ms ceiling; decode 49 % of the 169.6 tok/s ceiling). The adapter adds ~20 ms (slot
   snapshot now skipped below 1024 tokens: −15 ms); the earlier 0.70 s was host CPU contention (prefill dispatch is
   GIL/CPU-bound; a CPU reference job used ~9 of 16 cores) — TTFT is measured with no CPU jobs running. Prefill
   device path T=128 182 ms after device-side MoE routing (prefill agent; MOEK/COMBK/DEVROUTE default, all gates
