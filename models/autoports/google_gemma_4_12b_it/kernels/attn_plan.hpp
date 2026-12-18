@@ -78,7 +78,10 @@ struct Plan {
             nblk += (npc[b] + 31) / 32;
         }
         nbase[BMAX] = ntot;
-        M = ntot < MROUND ? ntot : MROUND;
+        // even split: rounds of N pieces, one per core (a round of 128 gave the same 38 cores 2 pieces every round:
+        // 16 vs 8 chunks per core at b16); weighted split: rounds of MROUND
+        const uint32_t mr = cw_ != nullptr && cw_[N] == 65536 ? MROUND : N;
+        M = ntot < mr ? ntot : mr;
         cw = (cw_ != nullptr && cw_[N] == 65536 && ntot >= WMIN_UNITS * N) ? cw_ : nullptr;
     }
     // first piece of core c within a round
