@@ -62,12 +62,13 @@ def main():
         out_t = ttnn.from_torch(torch.zeros(32, 768), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                 mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         results = {}
-        for noc, per_bank in [(ttnn.NOC.NOC_0, 4), (ttnn.NOC.NOC_1, 4), (ttnn.NOC.NOC_0, 2), (ttnn.NOC.NOC_0, 1),
-                              (ttnn.NOC.NOC_1, 2)]:
+        for noc, per_bank, pb in [(ttnn.NOC.NOC_0, 4, 0), (ttnn.NOC.NOC_1, 4, 0), (ttnn.NOC.NOC_0, 2, 0),
+                                  (ttnn.NOC.NOC_0, 1, 0), (ttnn.NOC.NOC_1, 2, 0), (ttnn.NOC.NOC_0, 4, 1),
+                                  (ttnn.NOC.NOC_1, 4, 1)]:
             cores = X.worker_cores(mesh, noc, per_bank)
             print("RES cores", noc, per_bank, [[(c.x, c.y) for c in row] for row in cores], flush=True)
-            prog = X.build_program(w, route_t, x_t, out_t, cores, fmt=a.fmt, noc=noc)
-            key = f"{noc}/w{per_bank}"
+            prog = X.build_program(w, route_t, x_t, out_t, cores, fmt=a.fmt, noc=noc, pattern_b=bool(pb))
+            key = f"{noc}/w{per_bank}" + ("/patternB" if pb else "")
             ttnn.generic_op([w, route_t, x_t, out_t], prog)
             ttnn.synchronize_device(mesh)
             outs = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out_t)]
@@ -101,6 +102,8 @@ def main():
     full = 0
     gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(L.TP)]
     for noc, (outs, per_bank) in results.items():
+        if "patternB" in noc:
+            continue
         tot_g, tot_t = 0, 0
         nw = L.BANKS * per_bank
         for chip in range(L.TP):
