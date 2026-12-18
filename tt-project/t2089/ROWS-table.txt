@@ -1,0 +1,32 @@
+clip | likeness | pitch Hz | line words | invented words | LUFS | samples at full scale | frames sha
+J-s42 | 0.02 | 280.7 | hedgehog 9/10 (likeness 0.0112), rabbit 13/13 (likeness -0.0031) | 1 outside the two lines | -9.2 | 1 | 3531904d5342147f
+K-s42 | 0.02 | 202.5 | 9/11 | 25 of 34 heard | -11.5 | 1 | b58d33c380e7b7e6
+W1-s42 | 0.31 | 175.8 | 11/11 | 0 of 11 heard | -11.4 | 1 | eaa1ab83a436aec8
+W1-s43 | 0.01 | 181.8 | 10/11 | 29 of 39 heard | -11.9 | 1 | 902c83a97af2adea
+W1-s44 | 0.05 | 197.5 | 6/11 | 2 of 8 heard | -12.4 | 1 | 1b773245e279a961
+W2-s42 | 0.52 | 145.5 | 11/11 | 0 of 11 heard | -13.2 | 1 | d0752765d963b1a4
+W2-s43 | 0.53 | 137.9 | 10/11 | 23 of 33 heard | -13.0 | 1 | 1e0f76f0ee3a39dc
+W2-s44 | 0.54 | 136.8 | 7/11 | 0 of 7 heard | -13.4 | 1 | 7c63f28599b53521
+W3-s42 | 0.48 | 150.9 | 11/11 | 0 of 11 heard | -12.1 | 1 | 908529947e0f8ee2
+W3-s43 | 0.58 | 136.8 | 11/11 | 3 of 14 heard | -13.2 | 1 | ddb7af60c67ed5c1
+W3-s44 | 0.53 | 136.8 | 10/11 | 6 of 16 heard | -12.7 | 1 | 938783e0fa36ff7f
+JW-s42 | 0.24 | 258.1 | hedgehog 10/10 (likeness 0.4927), rabbit 12/13 (likeness 0.0281) | 1 outside the two lines | -9.6 | 1 | 2c69e0dbc535f913
+JW-s43 | 0.21 | 258.1 | hedgehog 10/10 (likeness 0.4739), rabbit 13/13 (likeness 0.0192) | 0 outside the two lines | -10.1 | 1 | c47ccd57aa259483
+JW-s44 | 0.21 | 231.9 | hedgehog 10/10 (likeness 0.3743), rabbit 13/13 (likeness 0.0352) | 0 outside the two lines | -9.4 | 1 | 543068133c01b957
+
+stop check flash-word-J-s42: frames equal (want 3531904d5342147f), likeness 0.02 inside -0.08..0.12: PASS
+stop check flash-word-K-s42: frames equal (want b58d33c380e7b7e6), likeness 0.02 inside -0.08..0.16: PASS
+first pass W1: likeness >= 0.45 on 0 of 3 seeds; pitch 100-135 Hz on all: False; line words kept on all: False; by numbers does not hold
+first pass W2: likeness >= 0.45 on 3 of 3 seeds; pitch 100-135 Hz on all: False; line words kept on all: False; by numbers does not hold
+first pass W3: likeness >= 0.45 on 3 of 3 seeds; pitch 100-135 Hz on all: False; line words kept on all: True; by numbers does not hold
+first pass JW: likeness >= 0.45 on 0 of 3 seeds; pitch 100-135 Hz on all: False; line words kept on all: True; by numbers does not hold
+
+per speaker (J and JW): clip | speaker | line words | likeness | pitch median Hz (p10-p90) | t0-t1 s
+J-s42 | hedgehog | 9/10 | 0.0112 | 290.9 (228.6-432.4) | 0.0-3.92
+J-s42 | rabbit | 13/13 | -0.0031 | 266.7 (195.1-400.0) | 4.54-9.78
+JW-s42 | hedgehog | 10/10 | 0.4927 | 137.3 (97.3-421.1) | 0.0-3.94
+JW-s42 | rabbit | 12/13 | 0.0281 | 271.2 (198.5-388.4) | 4.8-9.82
+JW-s43 | hedgehog | 10/10 | 0.4739 | 136.8 (99.1-421.1) | 0.0-3.62
+JW-s43 | rabbit | 13/13 | 0.0192 | 271.2 (228.6-410.3) | 4.28-9.78
+JW-s44 | hedgehog | 10/10 | 0.3743 | 139.1 (98.8-411.3) | 0.0-3.78
+JW-s44 | rabbit | 13/13 | 0.0352 | 258.1 (188.2-400.0) | 4.5-9.74
