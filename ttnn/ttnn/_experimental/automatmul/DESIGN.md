@@ -13320,6 +13320,37 @@ sparse reader slows with the tiles it reads from one bank per block?
 - One real signal: a 64 KB bank-local stride, where every request lands in one GDDR bank on a new row, loses 10-27 %
   against stride 0 at the same issue rate. That is tRC serialisation, which our strides do not produce.
 
+**Probe 291878 (QB2 qb2-120-p03t06, dies 0 / 1 within 1 %; il_probe mode 10: one source -> one door, lean issue, one
+transaction id per read).** Class H for the quantities each part isolates.
+- **One source -> one door.**
+  - rate = n B / RT while n B / RT is under the source's issue rate.
+  - RT at n = 1 for 64 / 576 / 1088 / 2048 / 4096 B: 500 / 505 / 526 / 550 / 583 cycles. That is noc::lat_read + 13 / 10 / 23 /
+    32 / 33, the same from two positions (29 hops).
+  - From n >= 6 the probe loop's issue floor binds (105 cycles a read at every size; K class of the probe, not hardware).
+- **S sources on one door.** The door delivers min(sum of the sources' rates, B / noc::door_read_cycles(B, f, 1)):
+  46.6-47.1 B/clk at 1088 B, 31.7-32.2 at 576 B. The sources share it equally.
+- **All 8 doors at once, 4 sources per door, each source fixed on one bank (the one-column pick's pattern).**
+  - Every door delivers its demand up to 4 reads in flight per (source, door), i.e. 16 per door.
+  - From 8 reads in flight per (source, door) (32 per door, beyond DOOR_RD 8 + REQ_VC_BUF 16 = 24), at 1088 B:
+    - bank 0's door (0, 11) delivers 0.67 of its demand at either VC scheme (the row-11 coupling, §4 ISR-1);
+    - with one static VC for every bank, the west column's banks 1-3 also lose: n 8 bank 1 0.80; n 15 0.78 / 0.83 / 0.98;
+    - with VC = bank & 3 only bank 0 loses: all doors 301 -> 318 B/clk;
+    - one column busy alone loses nothing;
+    - at 576 B there is no loss (the doors run under their rate).
+  - noc::hol_waits (REQ_DOOR_ACC 6.5) does not reproduce this pattern: it predicts waits from 4 in flight and on the east
+    column. So the ranking it gives SPM2's sweeps above is a correlation, not this law (§4 GDDR-1).
+- **The GDDR bank at the door's rate** (16 sources, 64 B reads, the door's stream advancing S per read):
+  - S <= 8 KB: 15.6-16.8 cycles a read (the door floor);
+  - 16 / 32 / 64 KB: 18.5 / 22 / 34.6;
+  - 128-512 KB: 68 (every read in one bank on a new row: the row cycle as served, 50 ns at 1.35 GHz against the datasheet's
+    tRC 45 ns);
+  - 1 MB: 46.
+  - The bank pattern repeats every 128 KB. The low bits interleave cleanly; bits above partly hash.
+- **Sparse patterns at one saturated door:**
+  - one expert (the door's stream sequential): 46.6-46.9 B/clk at 1088 B, 31.9 at 576 B;
+  - 8 experts at once (484 / 320 pages apart: the 4 x 8 class's groups): 34.1-35.9 (-25 %) / 29.3-30.1 (-7 %).
+  - GDDR aliasing of far streams therefore costs the multi-group configs, not the one-column pick.
+
 **The sparse loss is request-side.**
 - A per-(source, door) Little / door law does not rank SPM2's sweeps (290861 / 290514; Spearman -0.2 to -0.55). Its price
   is max of:
@@ -13337,10 +13368,7 @@ sparse reader slows with the tiles it reads from one bank per block?
 - SPM4 carries it in plan_sparse behind SP_DOOR (§2.43). The per-bank static VC (AMM_SP_VCMAP = bank & 3) takes most of
   the wait away in the model.
 - Open: hol_waits under-prices deep same-door blocks (q36 pcn 1 ibw 16: core term 158 us against 200-217 measured).
-  - The isolated law is probe 291878 (mode 10: one source to one door with a lean issue loop, rate against requests in
-    flight 1-15 and page 64-4096 B; doors shared by 2-16 sources; the bank map and tRC at the door's own rate; the
-    one-column pick's sources fixed on bank c % 8 at depth 2-15 under VC 1 against VC bank & 3).
-  - §4 GDDR-1.
+  - Probe 291878 (above) measured the law. Pricing φ into plan_sparse is SPM4's step (§4 GDDR-1).
 
 ## 3. Rejected or removed: do not retry
 
@@ -13463,16 +13491,19 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
 | Merging kernel-group rectangles (fewer kernel ranges) to cut the replay boundary | ~2.0 k cycles per rectangle per replay: 0.15 us per call in the 10-call contract, nothing in a model's trace unless the dispatcher is the bottleneck; 1D rows' in-replay dispatch (8.2 us) is below every rows plan's period | §2.18 TRC | Not built |
 
 ## 4. Open questions and known gaps
-- **GDDR-1 (2026-12-18, §2.69): the per-(source, door) and cross-door request law, measured in isolation (open).**
-  noc::hol_waits picks the sparse configs within 0-7 % of the measured best, but under-prices deep same-door blocks: q36
-  pcn 1 ibw 16 core term 158 us against 200-217 measured; plateaued DRAM-bound cells then tie. Probe 291878 (QB2,
-  il_probe mode 10) measures:
-  - a source's rate against its requests in flight to one door (1-15) and page (64-4096 B), against max(RT / n, door);
-  - doors shared by 2-16 sources;
-  - each door's delivered fraction with sources fixed on bank c % 8 at depth 2-15, VC 1 against VC bank & 3;
-  - the GDDR bank map and tRC at the door's own rate.
-  From these, φ(depth, sources per door, busy doors, VC) for the bank term. Until then, plan_sparse breaks bank-term ties
-  by the smaller per-(core, door) depth (SPM4, a decision rule).
+- **GDDR-1 (2026-12-18, §2.69): the cross-door request law, measured; pricing open.** Probe 291878 measured the law in
+  isolation:
+  - per source min(n B / RT, B / c_iss), with RT = lat_read + 10-33;
+  - per door min(sum of the sources, B / door_read_cycles), shared equally;
+  - cross-door head-of-line only past 24 reads queued per door (DOOR_RD + REQ_VC_BUF) with both columns busy;
+  - GDDR far-stream aliasing: -25 % at 1088 B for 8 experts at once.
+
+  Open:
+  - a closed form of the cross-door loss per door, from the request links' VC buffers. noc::hol_waits does not
+    reproduce 291878's H pattern.
+  - pricing it and the aliasing term in plan_sparse (SPM4);
+  - whether VC = bank & 3 (AMM_SP_VCMAP) becomes the default (291878: it removes the west column's loss; only bank 0's
+    row-11 loss stays, ISR-1).
 - **HANG1-1 (2026-12-17, §2.58): the 1D placement's routes ignore a sub-device view's origin row. CLOSED (§2.68, 2026-12-18:
   y + 2 + oy; device ABBA new <= old and <= tt on 4 QB2 dies and 2 Galaxy chips).** cost1d layout_impl's
   `phys` (the response-link paths: link_max, shared) and the near placement's hops (layout_impl and place_slices
