@@ -52,3 +52,15 @@ The title is too wide: Flash holds the voice on the man scene in job 432's exact
 - Sound read: detached `sound2086-a1` (run 8505; rc file tt-project/state/runs/8505/sound2086-a1.rc); rows -> /home/smarton/fasth3/data/t2086/sound/a1/ROWS.txt;
   host folder yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735/t2086 (change ledger #11691, expires 2026-12-24).
 - Next: read ROWS.txt -> ROWS note -> `ttp obligation receipt o1133 "<evidence>" --milestone flash-voice-route-rows` -> result.json (message for chat say-8f053ed8).
+
+## 18:32 PST: sound rows read, ROWS note posted, task finished
+- Sound read rc 0 (8 clips, both recognizers): /home/smarton/fasth3/data/t2086/sound/a1/ROWS.txt. Raw wavs in /home/smarton/fasth3/private/t2073-flash-sound/listen/flash-scene-<arm>-s42-raw.wav (8).
+- Likeness / pitch: M 0.63 / 114, HM 0.54 / 114, MK 0.00 / 173, J 0.02 / 281, PM 0.59 / 112, PHM 0.50 / 131, PMK 0.02 / 184, PHK 0.05 / 190.
+- Result: on Flash the prompt's speaker decides (man prompt holds the voice, cartoon prompt loses it), with either pictures and in both forms.
+  HyperFlow 8 holds it on the same cartoon one-speaker prompt (records) through the same request code (Flash overrides no text handling),
+  so the loss is a property of the Flash weights. Not separated: the authors' code on the cartoon prompt (no CPU render allowed);
+  prompt wording against the scene it draws; mixed cells have seed 42 only.
+- ROWS note text: scratch/rows-note.txt (posted 18:30 PST). Obligation o1133: progress and the receipt of milestone flash-voice-route-rows filed.
+- Proposed next (a separate task): wording arms on Flash's cartoon prompt that name the voice ('in the voice of <Audio 1>', 'an adult man's calm low voice'), seeds 42-44.
+- The 18:07 PST update (milestone hf8-prompt-split-rows) belongs to the task that continues task 2087: skipped here.
+- Nothing left to do in this task; no further device job (the one job is used).
