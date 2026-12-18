@@ -25,10 +25,11 @@ KDIR = Path(__file__).resolve().parent / "kernels" / "chunk"
 H6, C = 6, 32
 FP, BF = ttnn.float32, ttnn.bfloat16
 TB = {FP: 4096, BF: 2048}
-# NEMO_GDP_LO_BF16=1 (opt-in until its device check): Sc holds S^T_c per item as its hi part (8 fp32 tiles,
+# NEMO_GDP_LO_BF16 (default 1 after gdp_lobf: o / state relerr identical, 1.960e-3 / 1.422e-3 at T=4096; P3 0.96 ->
+# 0.89 ms at 8192 chunked, 1.15 -> 1.04 in gdp_prefill): Sc holds S^T_c per item as its hi part (8 fp32 tiles,
 # tf32-exact) and Scl its lo part (8 bf16 tiles: lo is ~2^-11 of S, so bf16 keeps S to ~2^-20; P3 is DRAM-bound and S
 # was 64 of its 168 KB per item). Off: Sc holds hi (8 tiles) and lo (8 tiles) in fp32 (GC_LO_BF16 in the kernels).
-LO_BF16 = os.environ.get("NEMO_GDP_LO_BF16", "0") == "1"
+LO_BF16 = os.environ.get("NEMO_GDP_LO_BF16", "1") == "1"
 WY_TILES, SC_TILES = 42, (8 if LO_BF16 else 16)
 
 # (id, dtype, pages) per phase (kernels/chunk/chunk_cbs.h)
