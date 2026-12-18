@@ -9,7 +9,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from .api_evidence import evidence, replay
+from ..report_api import explain
+from .api_evidence import evidence, replay, summary
 
 
 class TestApiEvidence(unittest.TestCase):
@@ -77,3 +78,24 @@ class TestApiEvidence(unittest.TestCase):
             self.assertTrue(row["exact_prefix"])
             self.assertIsNone(row["stopped"]["content"])
             self.assertEqual(groups["test_stop[0]"]["status"], "failed")
+
+    def test_echo_requires_matching_prefix_and_limit(self):
+        key = "test_coherence_verbatim_echo"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "replies").mkdir()
+            path = root / "replies/echo.request"
+            sent = dict(messages=[dict(content="Echo: Two.")], max_tokens=4)
+            path.write_text(json.dumps(sent))
+            choice = dict(finish_reason="length", message=dict(content="Two", reasoning="Plan"))
+            original = dict(id="chatcmpl-echo", choices=[choice], usage=dict(completion_tokens=4))
+            path.with_suffix(".body").write_text(json.dumps(original))
+            group = dict(group=key, requests=[summary(path, sent, original)])
+            for prefix, expected in (("Wrong", "Needs investigation"), ("Plan", "Output cap")):
+                probe = dict(original=path.name, content="Two.", reasoning=prefix, usage=dict(completion_tokens=5))
+                (root / f"diagnostic-{key}.json").write_text(json.dumps(dict(results=[probe])))
+                self.assertEqual(explain(root, key, group, "failure", {})[0], expected)
+            original["id"] = "wrong"
+            path.with_suffix(".body").write_text(json.dumps(original))
+            with self.assertRaises(ValueError):
+                explain(root, key, group, "failure", {})

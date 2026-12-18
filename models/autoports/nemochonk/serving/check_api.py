@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from ..eval.common import dump
+from .api_diagnostics import penalties, send
 from .api_evidence import evidence, replay
 from .check_server import server
 from .launch import NAME
@@ -50,7 +51,7 @@ def main():
     p.add_argument(
         "--diagnostics",
         action="store_true",
-        help="After the suite, probe failed stop checks and replay short echo and seed checks with room for reasoning",
+        help="After the suite, probe penalty and stop behavior and replay short echo and seed checks with room for reasoning",
     )
     args = p.parse_args()
     home = args.home.resolve()
@@ -84,6 +85,11 @@ def main():
         dump(output / "api-evidence.json", groups)
         if args.diagnostics:
             replay(output, base, groups)
+            # Keep the suite request count, accounting and raw verdicts
+            # separate from the repeated-token decision boundary test.
+            result = penalties(lambda body: send(base, "completions", body))
+            dump(output / "penalties.json", result)
+            print("Controlled penalties", result["probes"], flush=True)
     raise SystemExit(status.returncode)
 
 
