@@ -121,12 +121,43 @@ def main():
         )
         finite = bool(torch.isfinite(lgd).all())
         h_id = int(lgd[0, 0].argmax())
-        print(f"[stats] prefill unaligned {ad.P.stats.get('unaligned')}", flush=True)
-        # teacher-forced check in another slot / blocks
+        print(f"[stats] prefill unaligned {ad.P.stats['unaligned']} adapter {ad.stats}", flush=True)
+        # teacher-forced decode (host-sampled logits variant) on slot 0, fed prompt + gen: logits per position, compared
+        # with the prefill logits below (KL, top-1). Re-prefill slot 0 from 0 first.
+        NTF = int(os.environ.get("N_TF", "64"))
         seq = prompt + gen
+        ad.prefill_forward(torch.tensor([prompt]), np.array([0]), np.array([N_IN]), pt, None, empty_slots=[0])
+        tf = []
+        for i in range(NTF):
+            lg_i = ad.decode_forward(
+                torch.tensor([[seq[N_IN + i]]]),
+                torch.tensor([N_IN + i]),
+                pt,
+                None,
+                read_from_device=True,
+                sampling_params=None,
+                reload_inputs=True,
+                reload_page_table=False,
+                reload_sampling_params=False,
+                reset_sampling_state=False,
+            )
+            tf.append(lg_i[0, 0].float().clone())
+        tf = torch.stack(tf)  # tf[i] predicts seq[N_IN + i + 1]
+        # teacher-forced check in another slot / blocks
         pt2 = torch.arange(300, 300 + W, dtype=torch.int32).reshape(1, W)
         ad.set_page_table(5, pt2[0])
         ref = ad.P.prefill(seq[:-1], 5, 0, all_logits=True)[N_IN - 1 :]
+        rf = ref[1 : 1 + NTF].float()
+        lp, lq = torch.log_softmax(rf, -1), torch.log_softmax(tf, -1)
+        kl = (lp.exp() * (lp - lq)).sum(-1)
+        top1 = (rf.argmax(-1) == tf.argmax(-1)).float().mean()
+        print(
+            f"[check] teacher-forced decode vs prefill logits, {NTF} positions from {N_IN + 1}: KL mean "
+            f"{float(kl.mean()):.4f} p95 {float(kl.quantile(0.95)):.4f} max {float(kl.max()):.4f}, top-1 agree "
+            f"{float(top1):.3f}",
+            flush=True,
+        )
+        ok &= float(kl.mean()) <= 0.1
         ref_ids = ref.argmax(-1).tolist()
         div = next((i for i in range(len(gen)) if ref_ids[i] != gen[i]), None)
         top2 = torch.topk(ref.float(), 2, dim=-1).values
