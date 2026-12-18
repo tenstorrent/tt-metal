@@ -60,9 +60,11 @@ def load(mesh, ckpt, index):
             x = experts[name]
             if x.shape != (4 * count, 1024) or x.dtype != torch.bfloat16:
                 raise ValueError(f"Malformed expert cache {path}")
-            # Same 2048-byte pages as TILE_LAYOUT. Already arranged in 16x16 faces.
+            # Give the mesh uploader owned storage. A file-backed mapping can block in the PCIe driver.
+            width = 2304 if name == "w13" else 288
+            columns = x.view(-1, 2, 2, 16, 16).transpose(2, 3).contiguous().view(-1, width, 32)
             mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
-            host = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+            host = ttnn.from_torch(columns, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
             params[name] = ttnn.to_device(host, mesh)
         return params
     for name in ("mlp.experts.w13_weight", "mlp.experts.w2_weight"):
