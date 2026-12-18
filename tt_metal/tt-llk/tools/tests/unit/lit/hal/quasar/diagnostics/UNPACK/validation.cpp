@@ -19,7 +19,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} -O0 -UENABLE_LLK_ASSERT %t/invalid-schedule.cpp 2>&1 | FileCheck %s --check-prefix=SCHEDULE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} -O0 -UENABLE_LLK_ASSERT %t/runtime-config.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME
 //
-// Template static_assert rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-engine.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ENGINE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/forged-dvalid.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_DVALID
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/stride-mask-oob.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_MASK_REG
@@ -41,7 +40,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/rv-srcs-tilize.cpp 2>&1 | FileCheck %s --check-prefix=RV_TILIZE_NO_SRCS
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/rv-srcs-tilize-inc.cpp 2>&1 | FileCheck %s --check-prefix=RV_TILIZE_NO_SRCS
 //
-// Compile-time value-range rejections (with -UENABLE_LLK_ASSERT):
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/tile-src-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/tile-dst-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/stride-row-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE

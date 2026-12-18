@@ -28,13 +28,13 @@ enum class StallTarget : std::uint16_t
 {
     Tdma   = 1u << 0, ///< Superset: stalls Pack, Unpack, Scalar, Xsearch, and TDMA ops.
     Sync   = 1u << 1, ///< Sync unit ops (ATGETM, ATRELM, SEMINIT, SEMPOST, SEMGET).
-    Pack   = 1u << 2, ///< Packer ops.
-    Unpack = 1u << 3, ///< Unpacker ops.
-    Scalar = 1u << 5, ///< Scalar / ThCon ops (GPR ALU, loads/stores, L1 atomics).
-    Fpu    = 1u << 6, ///< Matrix (FPU) and instruction-issue ops.
+    Pack   = 1u << 2,
+    Unpack = 1u << 3,
+    Scalar = 1u << 5, ///< Scalar Unit (ThCon) ops (GPR ALU, loads/stores, L1 atomics).
+    Fpu    = 1u << 6, ///< FPU and instruction-issue ops.
     Cfg    = 1u << 7, ///< Configuration unit ops (RMWCIB, WRCFG, RDCFG, CFGSHIFTMASK).
-    Sfpu   = 1u << 8, ///< Vector (SFPU) ops.
-    All    = 0x1ffu   ///< Full-thread stall.
+    Sfpu   = 1u << 8,
+    All    = 0x1ffu
 };
 
 inline constexpr StallTarget operator|(const StallTarget lhs, const StallTarget rhs)
@@ -146,7 +146,7 @@ inline constexpr Resource operator&(const Resource lhs, const Resource rhs)
  * @brief Bitmask of Tensix execution units reported by CSR tensix_busy_status (0xBC1).
  *
  * Local flags (Replay..Fpu) report this TRISC's queued and executing work; Global* flags report
- * the union across all four TRISCs in the NEO core (assuming default RawBusyStatus == 0).
+ * the union across all four TRISCs in the Tensix core (assuming default RawBusyStatus == 0).
  */
 enum class BusyUnit : std::uint32_t
 {
@@ -283,8 +283,6 @@ constexpr std::uint32_t single_semaphore_index(const std::uint8_t bank, const st
 
 /**
  * @brief Zero-size handle to one of Quasar's six Tensix mutexes (`mutex<0..5>`).
- *
- * @tparam Id: Physical mutex index in `[0, 5]`.
  */
 template <std::uint32_t Id>
 class MutexHandle
@@ -309,7 +307,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for this mutex. */
     constexpr Operations operation() const
     {
         return {};
@@ -337,7 +334,6 @@ public:
     }
 };
 
-/** @brief Mutex handle `mutex<0..5>`. */
 template <std::uint32_t Id>
 inline constexpr MutexHandle<Id> mutex {};
 
@@ -443,7 +439,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for this semaphore set. */
     constexpr Operations operation() const
     {
         return {};
@@ -532,8 +527,7 @@ namespace fence
 /**
  * @brief RISC-V hardware memory fence ordering prior loads/stores before subsequent ones.
  *
- * @note Also invalidates the TRISC L1 read cache. Does not wait for Tensix execution units
- *       (use hal::sync::wait for unit drains).
+ * @note Also invalidates the TRISC L1 read cache.
  */
 inline __attribute__((always_inline)) void memory()
 {
@@ -546,8 +540,7 @@ inline __attribute__((always_inline)) void memory()
  * @brief Tensix wait-gate barriers and RISC-blocking drains.
  *
  * @ref stall returns immediately to the RISC and gates only subsequent Tensix instructions
- * (include @ref StallTarget::Sync to order non-wait Sync ops behind a wait). For SEMWAIT, use
- * `hal::sync::semaphore<0>.wait<Targets, Conditions>()`.
+ * (include @ref StallTarget::Sync to order non-wait Sync ops behind a wait).
  * @ref thread_idle, @ref mop_expander_idle, and @ref unit_idle block the calling RISC itself.
  */
 namespace wait
@@ -589,8 +582,6 @@ inline __attribute__((always_inline)) void stall()
  * @brief Block the issuing TRISC until its Tensix thread has no instruction in flight (PC buffer).
  *
  * @note Call mop_expander_idle() first if ops are queued behind a long MOP with MOP_CFG/SWITCH_BANK.
- *       Does not commit pending shadow words (hal::cfg::commit_pending_shadow()), drain an RDCFG GPR
- *       write (unit_idle<BusyUnit::Cfg>()), or cover CFGSHIFTMASK's second cycle (hal::cfg::Completion::Wait).
  */
 inline __attribute__((always_inline)) void thread_idle()
 {
@@ -653,7 +644,7 @@ inline __attribute__((always_inline)) void set_tracking()
  *
  * @tparam LingerCycles Number of stall-delay cycles after an MMIO access, in [0, 4].
  * @note MOP/REPLAY expansions inherit their parent class. Consumed at the TRISC->TTSync boundary
- *       (no effect inside MOP or replay buffers), so not exposed as a hal::Operation.
+ *       (no effect inside MOP or replay buffers).
  */
 template <InstructionClass Class, Resource Resources, std::uint8_t LingerCycles = 1u>
 inline __attribute__((always_inline)) void declare()
@@ -668,11 +659,10 @@ inline __attribute__((always_inline)) void declare()
 } // namespace ttsync
 
 /**
- * @brief Exchange 32-bit values between the four compute TRISCs (Unpack, Math, Pack, Sfpu) in a NEO core.
+ * @brief Exchange 32-bit values between the four compute TRISCs (Unpack, Math, Pack, SFPU) in a Tensix core.
  *
  * Reads block until a value arrives; writes backpressure while the peer mailbox is full.
- * Peers must be valid threads other than the calling TRISC (self-loopback / hal::CurrentThread
- * is rejected at compile time).
+ * Peers must be threads other than the calling TRISC.
  */
 namespace mailbox
 {

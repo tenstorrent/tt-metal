@@ -15,9 +15,7 @@
 namespace hal::cfg
 {
 
-// ============================================================
 // UNPACK (THCON_UNPACKER0..2, words 12..47, shadowed: shadow slots 3..11)
-// ============================================================
 
 namespace detail
 {

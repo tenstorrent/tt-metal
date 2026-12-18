@@ -18,9 +18,9 @@
  * A planned move lowers a run of rows into consecutive 8-, 4- and 1-row @ref hal::move::Transfer
  * instructions and returns them as one `hal::Sequence`.
  *
- * @note Address-modifier contract (unverifiable from `AddrModId` alone):
+ * @note Address-modifier contract:
  *       - The intermediate modifier applies to every instruction but the last and MUST keep
- *         traversal RWC counters stationary (use @ref hal::move::Transfer for counter-incrementing loops).
+ *         traversal RWC counters stationary.
  *       - The final modifier defaults to the intermediate one when unset and applies once to the
  *         final instruction.
  * @note Effective addressing: see `transfer.h` for alignment, non-wraparound, `SyncHalf` bank

@@ -127,12 +127,12 @@ enum class Columns : std::uint8_t
  *
  * - `Implied`: use the format recorded by the last writer of the bank (or its CFG override).
  * - `Fp16a`, `Fp16b`, `Smag8`, `Uint16`, `Smag16`, `Uint8`: 16-bit containers, converted to/from FP32,
- *   SMAG32 or UINT32 in the LREG.
+ *   SMAG32 or UINT32 in the LReg.
  * - `Fp32`, `Smag32`: 32-bit containers (row pairs); `Dest` row offsets are limited to `[0, 508]`.
- * - `Hi16` / `Lo16`: load a 16-bit container into the upper / lower LREG half and zero the other half.
- *   A store writes all 32 bits and is addressed and bounded as a 32-bit format: `Hi16` stores the LREG
+ * - `Hi16` / `Lo16`: load a 16-bit container into the upper / lower LReg half and zero the other half.
+ *   A store writes all 32 bits and is addressed and bounded as a 32-bit format: `Hi16` stores the LReg
  *   as it is, `Lo16` stores it with its two halves swapped.
- * - `Hi16Only` / `Lo16Only`: move only the upper / lower LREG half through a 16-bit container; a load
+ * - `Hi16Only` / `Lo16Only`: move only the upper / lower LReg half through a 16-bit container; a load
  *   preserves the other half.
  * - `Stack`: SMAG32 addressed by the per-thread SFPU stack pointer instead of the `Dest` RWC (a load
  *   pops, a store pushes, by `hal::cfg::SfpuStack[thread].Incr`).

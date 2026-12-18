@@ -8,7 +8,6 @@
 // Positive standalone include + constexpr bit-level encoding parity across all 4 opcodes, boundary counters, counts, and masks:
 // RUN: %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/positive.cpp
 //
-// Invalid template-parameter masks (static_assert):
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/invalid-stall-zero.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_WAIT_TILES_TARGET
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/invalid-stall-bit4.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_WAIT_FREE_TARGET
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/invalid-stall-wide.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_WAIT_TILES_TARGET
@@ -27,7 +26,6 @@
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/mmio-wait-tiles-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/mmio-wait-free-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 //
-// Constexpr encoder rejection:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/constexpr-wait-tiles-oob.cpp 2>&1 | FileCheck %s --check-prefix=CONSTEXPR_WAIT_TILES_OOB
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/constexpr-counter-oob.cpp 2>&1 | FileCheck %s --check-prefix=CONSTEXPR_COUNTER_OOB
 

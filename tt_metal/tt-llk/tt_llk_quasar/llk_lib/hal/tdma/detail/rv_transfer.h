@@ -16,7 +16,7 @@ namespace hal::tdma
 {
 
 /**
- * @brief Fixed configuration of an RV pack or unpack. The operation selects the transform and addressing mode.
+ * @brief Fixed configuration of an RV_PACR or RV_UNPACR transfer. The operation selects the transform and addressing mode.
  *
  * `inc_src` and `inc_dst` independently advance the respective tile counters after the transfer;
  * neither selects counter-indexed addressing (`_inc`).

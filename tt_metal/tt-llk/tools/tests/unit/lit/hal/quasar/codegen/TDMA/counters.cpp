@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::tdma::counters function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -119,7 +119,6 @@ extern "C" __attribute__((noinline, used)) void reference_loop_tile_indices(cons
     }
 }
 
-// Encoded counter operations compose directly into MOP Template 1 bodies.
 extern "C" __attribute__((noinline, used)) void program_mop_with_counters()
 {
     mop::program(mop::outer<1u>(

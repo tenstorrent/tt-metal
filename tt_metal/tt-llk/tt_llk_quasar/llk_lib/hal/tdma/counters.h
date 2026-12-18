@@ -33,9 +33,8 @@
  *   (incrementing all 5 TDMA engines regardless of @ref Target).
  *
  * @note Pipeline ordering (no ADDRMOD -> UNPACR/PACR interlock): unlike Blackhole's SETADC/INCADC
- *       which commit at issue, Quasar SET/INC_*_TILE_FACE_ROW_IDX execute on the ADDRMOD path
- *       behind a round-robin thread arbiter, while UNPACR and PACR take separate per-engine
- *       instruction pipelines. Hardware stalls an ADDRMOD op behind an older in-flight
+ *       which commit at issue, Quasar SET/INC_*_TILE_FACE_ROW_IDX execute on the ADDRMOD path,
+ *       while UNPACR and PACR take separate per-engine instruction pipelines. Hardware stalls an ADDRMOD op behind an older in-flight
  *       UNPACR/PACR targeting the same engine from the same thread, but does not interlock a
  *       subsequent UNPACR/PACR behind an in-flight ADDRMOD counter update. Direct `set_*` /
  *       `reset*` / `increment_*` / `decrement_*` issued immediately before a raw UNPACR/PACR
@@ -172,7 +171,6 @@ class Handle
     static_assert(detail::is_valid(Tgt), "TDMA counter Target must be in [Unpacker0, All]");
 
 public:
-    /** @brief Return the underlying @ref Target selector for this counter handle. */
     static constexpr Target target()
     {
         return Tgt;
@@ -233,7 +231,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for @p Tgt. */
     constexpr Operations operation() const
     {
         return {};
@@ -252,7 +249,6 @@ public:
         hal::detail::run_immediate<Operations {}.reset_src()>();
     }
 
-    /** @brief Increment the 18-bit Src Tile counter for @p Tgt by @p delta. */
     inline __attribute__((always_inline)) void increment_src(const std::uint32_t delta) const
     {
         hal::run(Operations {}.increment_src(delta));
@@ -277,7 +273,6 @@ public:
         hal::detail::run_immediate<Operations {}.reset_dst()>();
     }
 
-    /** @brief Increment the 18-bit Dst Tile counter for @p Tgt by @p delta. */
     inline __attribute__((always_inline)) void increment_dst(const std::uint32_t delta) const
     {
         hal::run(Operations {}.increment_dst(delta));
@@ -292,8 +287,7 @@ public:
     /**
      * @brief Reset both Src and Dst Tile, Face, and Row counters to 0 for @p Tgt.
      *
-     * Issues `reset_src()` followed by `reset_dst()` (two instructions; not exposed on
-     * @ref Operations since a `hal::Operation` encodes a single instruction).
+     * Issues `reset_src()` followed by `reset_dst()`.
      */
     inline __attribute__((always_inline)) void reset() const
     {
@@ -302,7 +296,6 @@ public:
     }
 };
 
-/** @brief Generic accessor for counter handle @p Tgt. */
 template <Target Tgt>
 inline constexpr Handle<Tgt> handle {};
 

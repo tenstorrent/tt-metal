@@ -5,7 +5,6 @@
 // clang-format off
 // RUN: %split-file %s %t
 //
-// Standalone inclusion of types.h, transfer.h, span.h, and factories.h + bit-exact constexpr parity:
 // RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} %t/standalone-types.cpp
 // RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} %t/standalone-transfer.cpp
 // RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} %t/standalone-span.cpp
@@ -15,7 +14,6 @@
 // RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} -iquote %{tt_llk_root}/tt_llk_quasar/arch/trinity -I %{tt_llk_root}/tt_llk_quasar %t/four-row-variant.cpp
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -iquote %{tt_llk_root}/tt_llk_quasar/arch/trinity -I %{tt_llk_root}/tt_llk_quasar %t/four-row-reject-8.cpp 2>&1 | FileCheck %s --check-prefix=BAD_ROWS
 //
-// Type safety & Layer 1 NTTP static_assert rejections (-fsyntax-only):
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/face-no-implicit-int.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CONVERSION
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/face-private-ctor.cpp 2>&1 | FileCheck %s --check-prefix=PRIVATE_CTOR
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/dest-row-private-ctor.cpp 2>&1 | FileCheck %s --check-prefix=DEST_ROW_PRIVATE_CTOR
@@ -39,7 +37,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/transfer-dest32-norm-oob.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FROM_RANGE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/transfer-count-invalid.cpp 2>&1 | FileCheck %s --check-prefix=BAD_TO_RANGE
 //
-// Layer 2 planned-move PlanError static_assert rejections (issuers and operation:: encoders):
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/span-invalid-desc.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_INVALID
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/span-forged-final-mod.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_INVALID
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/span-forged-final-mod-255.cpp 2>&1 | FileCheck %s --check-prefix=PLAN_INVALID
@@ -64,7 +61,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/dynamic-config.cpp 2>&1 | FileCheck %s --check-prefix=DYNAMIC
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -O0 -UENABLE_LLK_ASSERT %t/invalid-faces.cpp 2>&1 | FileCheck %s --check-prefix=BAD_FACE
 //
-// Semantic factories and sequence composition rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-invalid-route.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-same-endpoint.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/factory-raw-int-mod.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCH

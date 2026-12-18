@@ -22,7 +22,7 @@ constexpr bool is_valid(const hal::unpack::Engine engine)
 }
 } // namespace detail
 
-// A NOP is only meaningful relative to the queue it occupies; one function per pipeline.
+// A NOP is only meaningful relative to the queue it occupies.
 
 namespace operation
 {
@@ -32,7 +32,7 @@ constexpr hal::Operation thread()
     return hal::detail::make_operation(TT_OP_NOP);
 }
 
-/** @brief Encode a ThCon/TDMA queue bubble (DMANOP). */
+/** @brief Encode a Scalar Unit (ThCon) queue bubble (DMANOP). */
 constexpr hal::Operation scalar()
 {
     return hal::detail::make_operation(TT_OP_DMANOP);

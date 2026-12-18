@@ -15,13 +15,13 @@
 namespace hal
 {
 
-/** @brief Number of compute TRISC threads per Quasar Tensix NEO core. */
+/** @brief Number of compute TRISC threads per Quasar Tensix core. */
 inline constexpr std::uint32_t TriscThreadCount = 4u;
 
 static_assert(COMPILE_FOR_TRISC >= 0 && COMPILE_FOR_TRISC < 16, "COMPILE_FOR_TRISC must be a Quasar compute processor id in [0, 15]");
 
 /**
- * @brief Identifies one of the four compute TRISC threads within a Quasar NEO core.
+ * @brief Identifies one of the four compute TRISC threads within a Quasar Tensix core.
  */
 enum class Thread : std::uint8_t
 {
@@ -31,7 +31,7 @@ enum class Thread : std::uint8_t
     Sfpu   = 3
 };
 
-/** @brief NEO-local thread enumerator of the TRISC being compiled. */
+/** @brief Core-local thread enumerator of the TRISC being compiled. */
 inline constexpr Thread CurrentThread = static_cast<Thread>(static_cast<std::uint32_t>(COMPILE_FOR_TRISC) % TriscThreadCount);
 
 /** @brief Return whether @p thread is a valid Thread enumerator (Unpack, Math, Pack, or Sfpu). */

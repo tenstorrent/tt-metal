@@ -15,7 +15,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::rwc AddrModSlot function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -33,7 +33,7 @@ namespace rwc = hal::rwc;
 //--- codegen.cpp
 #include "common.h"
 
-// Math thread (TRISC 1) owns sections 8..15 (8 * 1 + slot).
+// The Math thread (TRISC1) owns sections 8..15 (8 * 1 + slot).
 extern "C" __attribute__((noinline, used)) void write_mmio_constant()
 {
     rwc::addr_mod<0>.write<rwc::AddrMod {

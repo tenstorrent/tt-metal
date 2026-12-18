@@ -45,8 +45,8 @@ extern "C" __attribute__((noinline, used)) void reference_run_constant()
     TTI_INSN(TT_OP_REPLAY(4, 6, 0, 0, 0, 0));
 }
 
-// The four words depend on the runtime start slot, but not on the tile.
-// Even if the raw reference regresses too, the loop must contain only stores and loop control.
+// The four words depend on the runtime start slot but not on the tile, so the loop must contain only stores and
+// loop control.
 // CHECK-LABEL: <run_tiles>:
 // CHECK: <[[LOOP:\.L[0-9]+]]>:
 // CHECK-NEXT: sw

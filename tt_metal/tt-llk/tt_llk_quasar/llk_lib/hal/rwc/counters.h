@@ -11,8 +11,6 @@
 /**
  * @brief Quasar RWC instruction fields for the compile-time counter planner.
  *
- * For compile-time multi-counter instruction fusion, see `hal/rwc/planner.h` (@ref hal::rwc::Counters).
- *
  * @note `SETRWC` and `INCRWC` execute on instruction issue (`INSTISSUE`). `ClearDvalid`
  *       unconditionally clears source data-valid and releases the bank (like `CLEARDVALID`,
  *       overriding per-thread `hal::cfg::ClrDvalid[thread]` disable bits). The 2-bit `Fidelity`

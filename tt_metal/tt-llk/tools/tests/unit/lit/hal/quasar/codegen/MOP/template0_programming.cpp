@@ -8,9 +8,8 @@
 // RUN: %{quasar_compare_codegen} %t.dump
 // clang-format on
 
-// Compare each HAL function with its adjacent reference_ function. Disable
-// identical-code folding so both bodies are emitted independently.
-// Every if_clear shape is programmed across SW Bank0, SW Bank1, and HW queued modes.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 
 #include <cstdint>
 
@@ -20,8 +19,7 @@
 namespace mop = hal::mop;
 
 // Template 0 bank words: 1 = flags (bit 0 InsnB, bit 1 InsnA1-3), 2 = InsnB,
-// 3 = InsnA0, 4-6 = InsnA1-3, 7 = SkipA0, 8 = SkipB. Words of a disabled group
-// are not written.
+// 3 = InsnA0, 4-6 = InsnA1-3, 7 = SkipA0, 8 = SkipB.
 inline volatile mop_config_regs_t *reference_mop_regs()
 {
     return reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
@@ -34,8 +32,6 @@ inline constexpr auto OP_A3     = hal::replay::Range<6, 2> {}.operation();
 inline constexpr auto OP_B      = hal::replay::Range<8, 2> {}.operation();
 inline constexpr auto OP_SKIP_A = hal::replay::Range<10, 2> {}.operation();
 inline constexpr auto OP_SKIP_B = hal::replay::Range<12, 2> {}.operation();
-
-// ---- SW Bank0 (default) ----
 
 extern "C" __attribute__((noinline, used)) void program_a0_bank0()
 {
@@ -177,8 +173,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
     regs->BANK0_LOOP1_LAST_INSTR  = OP_SKIP_B.word;
 }
 
-// ---- SW Bank1 ----
-
 extern "C" __attribute__((noinline, used)) void program_a0_a3_b_otherwise_bank1()
 {
     constexpr auto body = mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B));
@@ -204,8 +198,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
     TTI_MOP(0, 1, 8, 0x45u);
     TTI_MOP(0, 1, 8, 0x45u);
 }
-
-// ---- HW automatic handoff (program_queued) ----
 
 extern "C" __attribute__((noinline, used)) void program_queued_a0()
 {
@@ -243,8 +235,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_a0_a3_b
     regs->BANK0_LOOP1_LAST_INSTR     = OP_SKIP_B.word;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
-
-// ---- Runtime operations ----
 
 extern "C" __attribute__((noinline, used)) void program_runtime_operations(hal::Operation a0, hal::Operation mid, hal::Operation skip_a0)
 {

@@ -24,8 +24,8 @@
 // RUN: %{quasar_objdump} -d %t/asserts_t2.o | FileCheck %s --check-prefix=ASSERT_T2
 // clang-format on
 
-// Compare each HAL function with its adjacent reference_ function. Disable
-// identical-code folding so both bodies are emitted independently.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 // Quasar REPLAY operands are (start_idx, len, last, set_mutex, execute_while_loading, load_mode).
 
 //--- t1_math.cpp
@@ -160,7 +160,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_mop_with_repla
     regs->BANK0_LOOP1_LAST_INSTR  = replay_op;
 }
 
-// Encodes cleanly during constant evaluation.
 extern "C" __attribute__((noinline, used)) std::uint32_t operation_constant_evaluated()
 {
     constexpr std::uint32_t fragment = replay::Range<16, 16> {}.subrange<2, 4>().operation<replay::BankAction::Release>().word;
@@ -283,7 +282,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t2_
 
 namespace replay = hal::replay;
 
-// Sfpu (TRISC3) is double-banked with 32 slots per bank.
+// The SFPU thread (TRISC3) is double-banked with 32 slots per bank.
 extern "C" __attribute__((noinline, used)) void run_t3_full_bank_release_and_lock()
 {
     replay::Range<0, 32> {}.run<replay::BankAction::ReleaseAndLockForMmio>();
@@ -309,7 +308,6 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_operation_t3_
 
 namespace replay = hal::replay;
 
-// Valid constant ranges fold checks away completely.
 extern "C" __attribute__((noinline, used)) void assert_t1_valid_constant_run()
 {
     replay::Range<0, 32> {}.run<replay::BankAction::Release>();
@@ -335,7 +333,6 @@ extern "C" __attribute__((noinline, used)) void assert_t1_valid_release_and_lock
 
 namespace replay = hal::replay;
 
-// On Unpack, LockForMmio folds cleanly with no assertion code.
 extern "C" __attribute__((noinline, used)) void assert_t0_valid_lock_for_mmio()
 {
     replay::Range<0, 4> {}.run<replay::BankAction::LockForMmio>();

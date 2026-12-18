@@ -23,21 +23,15 @@
 namespace hal::cfg
 {
 
-// Public operand factories and Quasar CFG hardware-access entry points.
 // F describes a single CFG field or multi-word Raw anchor (replicated registers are indexed via operator[]).
 
-/*************************************************************************************************
- * Operand factories
- ************************************************************************************************/
-
-/** @brief Construct an assignment of a runtime value to field F. */
 template <Field F>
 inline constexpr FieldAssignment<F> set(const std::uint32_t value)
 {
     return {{}, value};
 }
 
-/** @brief Construct an assignment of a compile-time value to field F, validated against F.width. */
+/** @brief Compile-time value for field F, validated against F.width. */
 template <Field F, std::uint32_t Value>
 inline constexpr detail::FixedFieldAssignment<F, Value> set()
 {
@@ -57,16 +51,11 @@ inline constexpr auto from_gpr(const hal::Gpr<GprIndex> source)
     return GprWrite<F, GprIndex, Size, Comp, WordOffset> {source};
 }
 
-/*************************************************************************************************
- * Read interface
- ************************************************************************************************/
-
 /**
  * @brief Read a complete 32-bit CFG register word through RISC MMIO.
  *
  * @note For shadowed words (0..79), MMIO reads may return the TRISC shadow copy rather than
- *       the live register while shadow state is pending; use @ref read with Access::TensixCfgUnit
- *       (RDCFG) to read live state directly.
+ *       the live register while shadow state is pending.
  */
 template <Access A, auto Anchor, std::uint32_t WordOffset = 0>
 inline __attribute__((always_inline)) std::uint32_t read_word()
@@ -112,10 +101,6 @@ inline __attribute__((always_inline)) void read(hal::Gpr<GprIndex>)
 
     hal::run(hal::detail::make_operation(TT_OP_RDCFG(GprIndex, static_cast<std::uint32_t>(addr))));
 }
-
-/*************************************************************************************************
- * Write interface
- ************************************************************************************************/
 
 namespace detail
 {
@@ -222,8 +207,6 @@ inline __attribute__((always_inline)) void write(const std::array<std::uint32_t,
 
 /**
  * @brief Branchless MMIO write to one of several evenly spaced CFG fields selected at run time.
- *
- * Keeps address computation outside tile loops without branching.
  */
 template <Access A, Field... Fields>
 inline __attribute__((always_inline)) void write_indexed(const std::uint32_t index, const std::uint32_t value)
@@ -254,10 +237,6 @@ inline __attribute__((always_inline)) void write_indexed(const std::uint32_t ind
     detail::write_word<Access::MMIO, words[0], shifts[0], masks[0], all_cover_word>(value, selected);
 }
 
-/*************************************************************************************************
- * Masked RV_WRCFG interface (32-bit and 64-bit)
- ************************************************************************************************/
-
 /** @brief Write 32 bits from a RISC-V register to a compile-time CFG anchor with an explicit 4-bit byte mask (RV_WRCFG). */
 template <auto Anchor, std::uint32_t ByteMask = 0xfu, std::uint32_t WordOffset = 0u>
 inline __attribute__((always_inline)) void rv_write32(const std::uint32_t word)
@@ -281,10 +260,6 @@ inline __attribute__((always_inline)) void rv_write64(const std::uint32_t lo, co
 
     detail::emit_rv_wrcfg64<addr, ByteMask>(lo, hi);
 }
-
-/*************************************************************************************************
- * In-order CFGSHIFTMASK interface (9-bit internal opcode alias selection)
- ************************************************************************************************/
 
 namespace operation
 {
@@ -335,10 +310,6 @@ inline __attribute__((always_inline)) void add_scratch()
     shift_mask<Anchor, ShiftMaskOp::Add, Scratch, OldValueMask::PreserveOld, 32u /*MaskWidth*/, 0u /*RightShift*/, Comp, WordOffset>();
 }
 
-/*************************************************************************************************
- * Shadow-register commit interface (COMMIT_SHADOW)
- ************************************************************************************************/
-
 namespace detail
 {
 template <Field F>
@@ -367,7 +338,7 @@ namespace operation
  *
  * @note Commits only words written to shadow by this thread without touching sibling words (when
  *       CHICKEN_BITS.DISABLE_AUTOMATIC_SHADOW_REG_COMMITTING == 0; if set, hardware skips per-word
- *       valid bits so use commit_shadow / commit_shadow_slots instead).
+ *       valid bits).
  */
 inline constexpr hal::Operation commit_pending_shadow()
 {

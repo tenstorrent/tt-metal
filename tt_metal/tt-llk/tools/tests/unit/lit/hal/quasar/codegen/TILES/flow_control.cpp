@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::tiles function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -35,9 +35,7 @@
 namespace tiles = hal::tiles;
 using Target    = hal::sync::StallTarget;
 
-// -----------------------------------------------------------------------------
-// Compile-time constants: must lower to immediate TTI_* instructions
-// -----------------------------------------------------------------------------
+// Compile-time constants must lower to immediate TTI_* instructions.
 extern "C" __attribute__((noinline, used)) void insn_constants()
 {
     tiles::counter(0u).wait_tiles<Target::Unpack>(4u);
@@ -62,9 +60,7 @@ extern "C" __attribute__((noinline, used)) void reference_insn_constants()
     TTI_WAIT_FREE(0x1ffu, 1u, 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Runtime counter ID and tile counts: must match TT_* instructions (zero zext.b)
-// -----------------------------------------------------------------------------
+// Runtime counter IDs and tile counts must match the TT_* instructions.
 extern "C" __attribute__((noinline, used)) void insn_runtime(const std::uint32_t id, const std::uint32_t num_tiles)
 {
     const tiles::TileCounter tc = tiles::counter(id);
@@ -143,9 +139,6 @@ extern "C" __attribute__((noinline, used)) void reference_dfb_split_pop(const st
     }
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 composition with .operation() encoders
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_tiles()
 {
     hal::mop::program(hal::mop::outer<1u>(
@@ -174,9 +167,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_mop_with_tiles
     regs->BANK0_LOOP1_LAST_INSTR  = pop_op;
 }
 
-// -----------------------------------------------------------------------------
-// MMIO constant-counter reads and writes
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) std::uint32_t mmio_constants()
 {
     const auto mmio = tiles::counter(0u).mmio();
@@ -202,9 +192,6 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_mmio_constant
     return cap + avail + space;
 }
 
-// -----------------------------------------------------------------------------
-// MMIO runtime-counter reads, writes, and poll loops
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) std::uint32_t mmio_runtime(const std::uint32_t id, const std::uint32_t cap, const std::uint32_t n)
 {
     const auto mmio = tiles::counter(id).mmio();

@@ -20,7 +20,6 @@
 // RUN: %{diagnose} %t/standalone.cpp
 // RUN: %{diagnose} -iquote %{tt_llk_root}/tt_llk_quasar/arch/trinity -I %{tt_llk_root}/tt_llk_quasar %t/standalone.cpp
 //
-// One negative case per compile-time check:
 // RUN: not %{diagnose} %t/abs-unset-dest.cpp 2>&1 | FileCheck %s --check-prefix=BAD_DEST
 // RUN: not %{diagnose} %t/move-forged-dest-capture.cpp 2>&1 | FileCheck %s --check-prefix=BAD_DEST
 // RUN: not %{diagnose} %t/load-constant-dest.cpp 2>&1 | FileCheck %s --check-prefix=BAD_DEST
@@ -180,7 +179,6 @@
 // RUN: not %{diagnose} %t/loadi-runtime-value-wide.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
 // RUN: not %{diagnose} %t/loadi-runtime-fp16a-inf.cpp 2>&1 | FileCheck %s --check-prefix=TRAP
 //
-// Multi-invalid-field, sequence, direct-issuer and dynamic-argument rejection:
 // RUN: not %{diagnose} %t/multi-invalid-load.cpp > %t/multi-invalid-load.err 2>&1
 // RUN: FileCheck %s --check-prefix=MULTI_LOAD < %t/multi-invalid-load.err
 // RUN: FileCheck %s --check-prefix=MULTI_LOAD_NOT < %t/multi-invalid-load.err

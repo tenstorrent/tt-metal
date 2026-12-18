@@ -13,7 +13,7 @@
 namespace hal::fpu
 {
 
-/** @brief Maximum supported counter-addressed `Dest` row offset (`0..1023`, 16-bit Dest register geometry). */
+/** @brief Maximum supported counter-addressed `Dest` row offset (`0..1023`, 16-bit Dest geometry). */
 inline constexpr std::uint32_t DEST_ROW_MAX = hal::register_geometry::DEST_ROWS_16B - 1u;
 
 /** @brief Maximum standard source-bank (`SrcA` / `SrcB`) row offset (`0..63`). */

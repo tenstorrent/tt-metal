@@ -61,7 +61,7 @@ enum class CcCondition : std::uint8_t
 };
 
 /**
- * @brief Describe one CC Result update from an LREG test, an immediate, or an inversion (`SFPSETCC`).
+ * @brief Describe one CC Result update from an LReg test, an immediate, or an inversion (`SFPSETCC`).
  *
  * Provide `.condition` explicitly. The register tests need `.source`; `Immediate` and `Invert` do not
  * take one. `format` only affects `Zero` / `NonZero`: `Fp32` ignores the sign bit, so `-0.0` is zero.

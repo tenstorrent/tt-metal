@@ -7,15 +7,13 @@
 // RUN: %{quasar_objdump} -drz %t/codegen.o > %t/codegen.dump
 // RUN: %{quasar_compare_codegen} %t/codegen.dump
 
-// Compare each HAL function with its adjacent reference_ function. Disable
-// identical-code folding so both bodies are emitted independently.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 
 //--- codegen.cpp
 #include "hal/sync.h"
 
 namespace hs = hal::sync;
-
-// Each mutex is acquired and then released, as around a critical section.
 
 extern "C" __attribute__((noinline, used)) void acquire_release_each_mutex()
 {

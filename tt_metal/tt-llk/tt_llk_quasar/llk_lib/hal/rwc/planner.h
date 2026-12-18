@@ -30,8 +30,7 @@
  * @note `Step(0)` normalizes to a no-op during construction (unlike `Rewind {}`, `Save(0)`, and
  *       `Clear {}`, which all have counter side effects): `Step(0)` alongside other updates is
  *       dropped instead of emitting an empty `INCRWC`, while a descriptor whose only entry is
- *       `Step(0)` is rejected as empty. For loop-selected Dest rows, specialize the loop or
- *       select a pre-encoded `operation::set<Descriptor>()` and issue it with `hal::run`.
+ *       `Step(0)` is rejected as empty.
  */
 namespace hal::rwc
 {
@@ -319,17 +318,13 @@ constexpr auto plan_sequence(std::index_sequence<Is...>)
 
 } // namespace detail
 
-/** @brief Encoders that return the planned instructions without issuing them. */
 namespace operation
 {
 
 /**
  * @brief Encode a compile-time @ref Counters update as its ordered `SETRWC` / `INCRWC` sequence.
  *
- * The plan holds at most four instructions and minimizes `(instruction count, SETRWC count)` among
- * direct, unsplit plans (each transition maps to one hardware instruction, `INCRWC` preferred on
- * equal-cost ties, `fidelity`/`clear_dvalid` attached once to `sets[0]`, and `INCRWC` emitted last).
- * `Step(0)` normalizes to a no-op (dropped alongside other updates; rejected alone as empty).
+ * Planning and ordering rules are described at the top of this file.
  *
  * @note The result's `count` is the instruction count after fusion. A one-instruction plan fits
  *       a single `hal::mop` slot.

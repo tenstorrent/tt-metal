@@ -12,7 +12,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::tensix_registers dvalid function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -31,9 +31,7 @@
 
 namespace tr = hal::tensix_registers;
 
-// -----------------------------------------------------------------------------
 // SETDVALID: all 5 composable source/metadata/SrcS handles
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void set_dvalid_ops()
 {
     tr::SrcA.set_dvalid();
@@ -56,9 +54,7 @@ extern "C" __attribute__((noinline, used)) void reference_set_dvalid_ops()
     TTI_SETDVALID(0x1fu);
 }
 
-// -----------------------------------------------------------------------------
 // CLEARDVALID: composable SrcA/SrcB/SrcS clears, reset, and Dest handshakes
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void clear_dvalid_ops()
 {
     tr::SrcA.clear_dvalid();
@@ -101,9 +97,6 @@ extern "C" __attribute__((noinline, used)) void reference_clear_dvalid_ops()
     TTI_CLEARDVALID(0u, 0u, 0x3u, ckernel::p_cleardvalid::FPU | ckernel::p_cleardvalid::PACK, 0u, 0x1u);
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 composition with .operation() encoders (including fused end_op)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_dvalid()
 {
     hal::mop::program(hal::mop::outer<1u>(

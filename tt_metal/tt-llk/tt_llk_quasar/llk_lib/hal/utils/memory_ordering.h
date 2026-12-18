@@ -10,13 +10,10 @@ namespace hal::detail
 {
 
 /**
- * @brief Load a 32-bit word and stall the RISC until the load completes.
+ * @brief Load a 32-bit word and stall the RISC-V core until the load completes.
  *
  * The AND of the loaded value into x0 creates a true data dependency on the load so the
- * RISC pipeline waits for it. The memory clobber prevents compiler reordering across the barrier.
- *
- * @param ptr: Address to read.
- * @return The loaded word.
+ * RISC-V pipeline waits for it. The memory clobber prevents compiler reordering across the barrier.
  */
 inline __attribute__((always_inline)) std::uint32_t load_blocking(volatile std::uint32_t* ptr)
 {
@@ -31,13 +28,10 @@ inline __attribute__((always_inline)) std::uint32_t load_blocking(volatile std::
 }
 
 /**
- * @brief Store a 32-bit word and stall the RISC until the store completes.
+ * @brief Store a 32-bit word and stall the RISC-V core until the store completes.
  *
  * A load from the same address completes after the store, and the AND of its value into x0
  * waits for the load. The memory clobber prevents compiler reordering across the barrier.
- *
- * @param ptr: Address to write.
- * @param value: Word to store.
  */
 inline __attribute__((always_inline)) void store_blocking(volatile std::uint32_t* ptr, std::uint32_t value)
 {

@@ -18,7 +18,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/invalid-schedule.cpp 2>&1 | FileCheck %s --check-prefix=SCHEDULE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} -O0 -UENABLE_LLK_ASSERT %t/runtime-config.cpp 2>&1 | FileCheck %s --check-prefix=RUNTIME
 //
-// Template static_assert rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/forged-engine.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ENGINE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/forged-dvalid.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_DVALID
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/forged-stride-mode.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_STRIDE_MODE
@@ -29,7 +28,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/rv-packer1-untilize.cpp 2>&1 | FileCheck %s --check-prefix=RV_UNTILIZE_PACKER0_ONLY
 // RUN: not %{quasar_tensix_diagnose} %{quasar_pack_thread} %t/rv-packer1-untilize-inc.cpp 2>&1 | FileCheck %s --check-prefix=RV_UNTILIZE_PACKER0_ONLY
 //
-// Compile-time value-range & format-conversion rejections (with -UENABLE_LLK_ASSERT):
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/tile-src-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/tile-dst-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/stride-row-oob.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
@@ -125,7 +123,7 @@ static_assert(std::is_same_v<decltype(pack::Packer1.counters()), tdma::counters:
 static_assert(sizeof(pack::Packer0) == 1u);
 static_assert(sizeof(pack::Packer1) == 1u);
 
-// Exact count check: hardware packer gasket supports exactly 44 (src_format, dst_format) pairs.
+// The packer supports exactly 44 (src_format, dst_format) conversion pairs.
 constexpr std::uint32_t count_legal_pack_conversions()
 {
     std::uint32_t count = 0u;

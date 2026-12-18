@@ -5,7 +5,7 @@
 #pragma once
 
 /**
- * @brief Public umbrella header for Quasar Matrix Unit (FPU) compute instructions (`hal::fpu`):
+ * @brief Public umbrella header for Quasar FPU compute instructions (`hal::fpu`):
  *        elementwise arithmetic (`ELWADD`, `ELWSUB`, `ELWMUL` and `*DI`), matrix multiply
  *        (`MVMUL`, `MVMULDI`), global pooling (`GAPOOL`, `GMPOOL`), and horizontal `SrcB` row
  *        shift (`SHIFTXB`).
@@ -43,12 +43,8 @@
  * const auto image = hal::replay::record<0>(body);
  * @endcode
  *
- * @note Synchronization & format configuration (no waits or ALU CFG writes are emitted by this HAL):
- *       - `clear_dvalid` releases the selected `SrcA`/`SrcB` bank(s) back to the unpackers upon
- *         retirement (subject to per-thread `CLR_DVALID_*_Disable` CFG bits).
- *       - Quasar A0 `SrcB` first-read erratum: after unpacking into `SrcB` (notably small tiles or
- *         random-index unpack), the first FPU read can observe stale unpacker data; issue an
- *         explicit `hal::sync::wait::stall` (e.g. `FpuIdle` + `SrcBValid`) before affected reads.
+ * @note `clear_dvalid` releases the selected `SrcA`/`SrcB` bank(s) back to the unpackers upon
+ *       retirement (subject to per-thread `CLR_DVALID_*_Disable` CFG bits).
  * @note See `fpu/eltwise.h`, `fpu/matmul.h`, `fpu/pool.h`, and `fpu/shift.h` for instruction-specific
  *       hardware contracts.
  */

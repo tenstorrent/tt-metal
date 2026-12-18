@@ -20,8 +20,7 @@ namespace hal::fpu
  * Reads `SrcA`/`SrcB` at active RWC counters and accumulates into `Dest` at
  * `dest_row_offset + RWC_Dest + Dest_Base`. Provide `.address_modifier` explicitly.
  *
- * @note Always accumulates onto `Dest`; zero target rows via `hal::tensix_registers::Dest.zero_*`
- *       for overwrite semantics.
+ * @note Always accumulates onto `Dest`; zero target rows (`ZEROACC`) first for overwrite semantics.
  * @note `MatmulMode::Sparse` requires paired `SrcB` metadata
  *       (`hal::unpack::Unpacker0.to_metadata()`). On mixed dense/sparse workloads, dense `SrcB`
  *       releases clear the paired metadata valid flag; keep metadata aligned with `SrcB` banks or
@@ -29,6 +28,8 @@ namespace hal::fpu
  * @note Immediate `dest_row_offset` is validated against `[0, 1023]` (16-bit Dest geometry); keep
  *       effective addresses within `[0, 511]` in 32-bit Dest mode and within the active half in
  *       `SyncHalf` mode.
+ * @note Quasar A0 erratum: the first FPU read of `SrcB` after an unpack into it can return stale
+ *       data; stall on `FpuIdle` and `SrcBValid` before it.
  */
 struct Matmul
 {

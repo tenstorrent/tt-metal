@@ -25,8 +25,7 @@ inline constexpr std::uint32_t L1_ADDR_16B_MAX = (static_cast<std::uint32_t>(L1_
 /**
  * @brief Identify one of the 32 entries in Quasar's BUFFER_DESCRIPTOR_TABLE_REG0..31 (`0..31`).
  *
- * Distinct from engine IDs (`hal::unpack::Engine`, `hal::pack::Engine`) and dataflow-buffer (operand) IDs so
- * callers cannot accidentally substitute one for another. Hardware allows any TRISC to address
+ * Hardware allows any TRISC to address
  * `0..31`; multi-TRISC kernels must partition IDs across threads because TTSync TRACK_GLOBAL_CFG
  * only orders writes against the issuing TRISC's own TDMA instructions.
  */
@@ -181,8 +180,6 @@ constexpr std::array<std::uint32_t, 3> encode(const BufferAddresses &addresses)
  * hal::tdma::buffer_descriptor<0>.write<layout>({base, limit});
  * hal::tdma::buffer_descriptor<0>.write_base_addr(new_base);
  * @endcode
- *
- * @tparam Id: Buffer descriptor index in `[0, 31]`.
  */
 template <std::uint32_t Id>
 class BufferDescriptorSlot
@@ -190,7 +187,6 @@ class BufferDescriptorSlot
     static_assert(Id < BUFFER_DESCRIPTOR_COUNT, "BufferDescriptor index must be in [0, 31]");
 
 public:
-    /** @brief Return the underlying @ref BufferDescriptorId of this slot. */
     static constexpr BufferDescriptorId id()
     {
         return static_cast<BufferDescriptorId>(Id);
@@ -203,10 +199,6 @@ public:
      * - Access::MMIO (default): 3 direct full-word MMIO stores via @ref encode (no RMW).
      * - Access::RvWrcfg: 1x 64-bit RV_WRCFG (words 0..1) + 1x 32-bit RV_WRCFG (word 2) via @ref encode.
      * - Access::TensixCfgUnit: immediate/register 9-bit RMWCIB writes via @ref hal::cfg::write.
-     *
-     * @tparam Layout: Fixed L1 format and physical tile size.
-     * @tparam A: CFG write access path (defaults to hal::cfg::Access::MMIO).
-     * @param addresses: Live L1 base and optional wraparound limit.
      */
     template <BufferLayout Layout, hal::cfg::Access A = hal::cfg::Access::MMIO>
     inline __attribute__((always_inline)) void write(const BufferAddresses &addresses) const
@@ -300,7 +292,6 @@ public:
     }
 };
 
-/** @brief Buffer descriptor slot handle `buffer_descriptor<0..31>`. */
 template <std::uint32_t Id>
 inline constexpr BufferDescriptorSlot<Id> buffer_descriptor {};
 

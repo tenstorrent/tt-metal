@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::unpack ArgFifo and RV_UNPACR function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -32,9 +32,7 @@
 namespace tdma = hal::tdma;
 namespace unp  = hal::unpack;
 
-// -----------------------------------------------------------------------------
 // ArgFifo MMIO: scalar push (+0x30), vector_write_port<1..4> addresses, is_empty/clear (+0x80)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) bool arg_fifo_ops(const std::uint32_t tile, const std::uint32_t l1_addr)
 {
     unp::Unpacker0.arg_fifo().push(unp::IndexOverride {.tile = tile, .face = 2u, .row = 5u});
@@ -64,9 +62,7 @@ extern "C" __attribute__((noinline, used)) std::uintptr_t reference_arg_fifo_vec
     return (UNPACKER_ARG_MAILBOX_BASE1 + 0x00u) ^ (UNPACKER_ARG_MAILBOX_BASE2 + 0x20u);
 }
 
-// -----------------------------------------------------------------------------
 // RV_UNPACR: direct whole-tile, counter-indexed whole-tile, and tilize transfers
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void rv_unpack_tile(const std::uint32_t tile_addr, const std::uint32_t dst_row)
 {
     constexpr auto config = tdma::RvConfig {.src_format = DataFormat::Float16_b, .dst_format = DataFormat::Float16_b, .tile_size = tdma::TileSize::Tile32x32};

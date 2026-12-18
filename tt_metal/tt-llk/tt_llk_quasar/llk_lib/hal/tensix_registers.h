@@ -47,14 +47,9 @@
  *       (not `StallTarget::Tdma`). Wait for prior Unpack, Pack, or SFPU work with
  *       `hal::sync::wait::stall<hal::sync::StallTarget::Fpu, ...>()` before issuing ZEROSRC,
  *       ZEROACC, `Dest.pulse_dvalid()`, or `Dest.reset_dvalid()`.
- * @note Per-client Dest dvalid wait mask, polarity, toggle mask, and auto bank-ID toggle are
- *       programmed directly through `hal::cfg::UnpackToDestDvalidCtrl`,
- *       `hal::cfg::MathDestDvalidCtrl`, `hal::cfg::SfpuDestDvalidCtrl`, and
- *       `hal::cfg::PackDestDvalidCtrl` (leaving them zero preserves manual semaphore-managed Dest
- *       sync via `hal::sync::semaphore`).
  * @note ZEROACC zero-flag semantics and hazards:
  *       - ZEROACC updates Dest zero-flags rather than overwriting physical Dest SRAM. Flag-honoring
- *         FPU and Packer consumers read flagged rows as 0 (except FPU max-pool ops GMPOOL,
+ *         FPU and packer consumers read flagged rows as 0 (except FPU max-pool ops GMPOOL,
  *         MPOOL3S1, and MPOOL3S2, which read flagged rows as `-inf`).
  *       - Reading a zero-flagged Dest row via SFPLOAD/SFPLOADMACRO or performing a partial-column
  *         SFPSTORE / UNPACR_TO_DEST write to a zero-flagged row produces undefined behavior.
@@ -64,8 +59,6 @@
  *         zero-flag clear (even on disjoint rows for UNPACR_TO_DEST / SFPU); drain Dest writers
  *         before issuing ZEROACC.
  * @note ZEROACC mode and addressing rules:
- *       - Both issue and `.operation()` forms take row offsets and face indices as compile-time
- *         template arguments. `Dest.zero_half` accepts a runtime @ref DestHalf.
  *       - `Dest.zero_row` and `Dest.zero_face` apply `AddrMod` (`0..7`) to advance RWC counters;
  *         `Dest.zero_half` and `Dest.zero_all` ignore `AddrMod` and `DestMode` (clearing both 16-bit
  *         and 32-bit views of the half / entire Dest).
@@ -73,8 +66,6 @@
  *         face index is relative to the Dest half holding the issuing thread's current Dest address
  *         (adding +32 faces in @ref DestMode::Bit16 or +16 faces in @ref DestMode::Bit32 when the
  *         issuing thread addresses the upper half).
- *       - All `Dest.zero_*` encoders keep instruction bits `[23:22]` clear so ZEROACC never
- *         accidentally clears SrcA/SrcB data-valid bits.
  */
 namespace hal::tensix_registers
 {
@@ -157,7 +148,7 @@ enum class DestMode : std::uint8_t
     Bit32 = 1u,
 };
 
-/** @brief Select lower or upper half of Dest for `Dest.zero_half` (32-bit underlying type avoids `zext.b` on runtime calls). */
+/** @brief Select lower or upper half of Dest for `Dest.zero_half`. */
 enum class DestHalf : std::uint32_t
 {
     Lower = 0u,
@@ -267,8 +258,6 @@ constexpr __attribute__((always_inline)) hal::Operation encode_zeroacc(const std
 }
 } // namespace detail
 
-// ---------------- Composable source register handles ----------------
-
 /**
  * @brief Zero-size handle to one or more source register / metadata targets.
  *
@@ -367,7 +356,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for the selected target(s). */
     constexpr Operations operation() const
     {
         return {};
@@ -415,10 +403,8 @@ constexpr SourceRegister<static_cast<std::uint8_t>(Lhs | Rhs)> operator|(SourceR
     return {};
 }
 
-/** @brief Source register A handle. */
 inline constexpr SourceRegister<detail::SRC_A_BIT> SrcA {};
 
-/** @brief Source register B handle. */
 inline constexpr SourceRegister<detail::SRC_B_BIT> SrcB {};
 
 /** @brief Sparse-matmul SrcB metadata handle (combine with @ref SrcB via `SrcB | SrcBMetadata` for SETDVALID). */
@@ -467,10 +453,8 @@ inline __attribute__((always_inline)) void reset_all_dvalid()
     hal::detail::run_immediate<operation::reset_all_dvalid<DvalidBitsMask, BankResetClients>()>();
 }
 
-// ---------------- Destination register handle ----------------
-
 /**
- * @brief Zero-size handle to the Quasar destination register (@ref Dest): ZEROACC and Dest CLEARDVALID.
+ * @brief Zero-size handle to Quasar Dest (@ref Dest): ZEROACC and Dest CLEARDVALID.
  */
 class DestRegister
 {
@@ -548,7 +532,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for Dest. */
     constexpr Operations operation() const
     {
         return {};
@@ -597,7 +580,6 @@ public:
     }
 };
 
-/** @brief The destination register handle. */
 inline constexpr DestRegister Dest {};
 
 } // namespace hal::tensix_registers

@@ -4,8 +4,6 @@
 
 #pragma once
 
-// Write operands, compile-time type checks, and field encoding.
-
 #include <cstdint>
 #include <type_traits>
 
@@ -56,13 +54,8 @@ struct FieldAssignment : detail::FieldTarget<F>
 /**
  * @brief One destination-bound whole-word GPR transfer (WRCFG).
  *
- * Use @ref from_gpr to construct one. Unlike a field assignment, this operation
- * replaces one or four complete CFG words and gets its own entry in the write plan.
- *
- * @tparam F: CFG field identifying the first destination word; must start at bit zero.
- * @tparam GprIndex: Compile-time GPR index.
- * @tparam Size: GprTransferSize::Bits32 or GprTransferSize::Bits128.
- * @tparam Comp: Explicit Completion::Deferred or Completion::Wait ordering policy.
+ * Unlike a field assignment, this operation replaces one or four complete CFG words and gets
+ * its own entry in the write plan.
  */
 template <Field F, std::uint32_t GprIndex, GprTransferSize Size, Completion Comp, std::uint32_t WordOffset = 0u>
 class GprWrite
@@ -85,7 +78,6 @@ public:
 namespace hal::cfg::detail
 {
 
-/** @brief Recognize field-assignment operands. */
 template <typename T>
 inline constexpr bool is_field_assignment_v = false;
 
@@ -95,14 +87,12 @@ inline constexpr bool is_field_assignment_v<FieldAssignment<F>> = true;
 template <Field F, std::uint32_t Value>
 inline constexpr bool is_field_assignment_v<FixedFieldAssignment<F, Value>> = true;
 
-/** @brief Recognize GPR-to-CFG transfer operands. */
 template <typename T>
 inline constexpr bool is_gpr_write_v = false;
 
 template <Field F, std::uint32_t GprIndex, GprTransferSize Size, Completion Comp, std::uint32_t WordOffset>
 inline constexpr bool is_gpr_write_v<GprWrite<F, GprIndex, Size, Comp, WordOffset>> = true;
 
-/** @brief Accept field assignments and GPR transfers as operands of a grouped CFG write. */
 template <typename T>
 inline constexpr bool is_write_operation_v = is_field_assignment_v<T> || is_gpr_write_v<T>;
 
@@ -110,9 +100,6 @@ inline constexpr bool is_write_operation_v = is_field_assignment_v<T> || is_gpr_
  * @brief Position a field value and mask it when it could affect a higher field in the same group.
  *
  * @tparam GroupMask: Union of destination bits for the field's group.
- * @tparam Assignment: FieldAssignment type.
- * @param assignment: Operand carrying the unshifted field value.
- * @return Positioned value, masked to Assignment::mask when the group contains higher bits.
  */
 template <std::uint32_t GroupMask, typename Assignment>
 inline constexpr std::uint32_t encode(const Assignment& assignment)

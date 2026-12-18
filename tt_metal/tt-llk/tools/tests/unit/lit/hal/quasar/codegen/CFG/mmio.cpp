@@ -46,7 +46,7 @@ extern "C" __attribute__((noinline, used)) void write_single_and_grouped_mmio(co
 {
     // Full 32-bit word: direct store.
     cfg::write<cfg::Access::MMIO, cfg::Scratch[hal::CurrentThread]>(base);
-    // All defined fields of BufferDescriptorTable[0] word 0 (bits 0..27, bits 28..31 unused): direct store (no RMW).
+    // All defined fields of BufferDescriptorTable[0] word 0 (bits 0..27, bits 28..31 unused): direct store.
     cfg::write<cfg::Access::MMIO>(cfg::set<cfg::BufferDescriptorTable[0].L1BaseAddr>(base), cfg::set<cfg::BufferDescriptorTable[0].TileFormat, 1u>());
     // Partial update of unshadowed BufferDescriptorTable[1] word 0: RMW preserves TileFormat.
     cfg::write<cfg::Access::MMIO, cfg::BufferDescriptorTable[1].L1BaseAddr>(base);

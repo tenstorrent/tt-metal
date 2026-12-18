@@ -20,14 +20,14 @@
  *        local-register and indirect L1 transfers, arithmetic, bitwise, shift, comparison,
  *        and RISC MMIO GPR access.
  *
- * @note Scalar-unit instructions execute asynchronously from the RISC. In particular, @ref load_local
+ * @note Scalar Unit instructions execute asynchronously from the RISC. In particular, @ref load_local
  *       (LOADREG) and @ref load_l1 (LOADIND) release the instruction queue once the memory request
  *       is issued while the read data returns to the destination GPR later:
  *       - Precede a following scalar instruction consuming a loaded GPR with
  *         @ref hal::sync::wait::stall<StallTarget::Scalar, StallCondition::ScalarIdle>().
  *       - Precede a WRCFG reading a scalar-written GPR (e.g. @ref hal::cfg::write from a GPR) with
  *         @ref hal::sync::wait::stall<StallTarget::Cfg, StallCondition::ScalarIdle>().
- *       - Drain the Scalar unit (e.g. @ref hal::sync::wait::unit_idle<BusyUnit::Scalar>()) before
+ *       - Drain the Scalar Unit (e.g. @ref hal::sync::wait::unit_idle<BusyUnit::Scalar>()) before
  *         reading scalar-written GPRs through RISC MMIO or observing scalar stores from the RISC.
  */
 namespace hal::scalar
@@ -79,13 +79,7 @@ enum class Signal : std::uint8_t
     Packer1MinExp = 3
 };
 
-/**
- * @brief Select the destination width written by word-GPR @ref set_signal (SETGPR Payload_SigSelSize).
- *
- * @note Encoding 0 (16-bit) is selected implicitly by the @ref hal::GprHalf overload of @ref set_signal
- *       (which only accepts @ref Signal::Packer0MaxExp) rather than exposed here, because a 32-bit
- *       @ref hal::Gpr destination cannot name a low or high half-word.
- */
+/** @brief Select the destination width written by word-GPR @ref set_signal (SETGPR Payload_SigSelSize). */
 enum class SignalWidth : std::uint8_t
 {
     Bits32  = 1,
@@ -169,7 +163,7 @@ template <AutoIncrement Inc, std::uint32_t Word, bool High>
     return {};
 }
 
-/** @brief Explicit unsigned immediate RHS operand for binary scalar-unit ALU operations. */
+/** @brief Explicit unsigned immediate RHS operand for binary Scalar Unit ALU operations. */
 struct Immediate
 {
     std::uint32_t value;
@@ -179,12 +173,7 @@ struct Immediate
     }
 };
 
-/**
- * @brief Wrap an unsigned immediate for binary scalar-unit ALU operations.
- *
- * Requiring an explicit wrapper prevents legacy integer GPR indices from compiling silently as
- * immediate values.
- */
+/** @brief Wrap an unsigned immediate for binary Scalar Unit ALU operations. */
 [[nodiscard]] inline constexpr Immediate imm(const std::uint32_t value) noexcept
 {
     return Immediate(value);
@@ -509,12 +498,11 @@ inline constexpr __attribute__((always_inline)) hal::Operation compare(const hal
 /**
  * @brief Encode LOADREG reading a 32-bit local register into a GPR without issuing it.
  *
- * @param destination Destination 32-bit GPR.
  * @param address Word-aligned byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE) (debug/mailbox
  *                regs, PIC, TRISC0..3 LDM, L1 client regs, tile-counter mirror).
  * @note Completes asynchronously after issue; stall on @ref hal::sync::StallCondition::ScalarIdle
  *       before reading @p destination from a subsequent scalar instruction or WRCFG, or drain the
- *       Scalar unit before reading through RISC MMIO.
+ *       Scalar Unit before reading through RISC MMIO.
  */
 template <std::uint32_t Dst>
 inline constexpr __attribute__((always_inline)) hal::Operation load_local(const hal::Gpr<Dst>, const std::uint32_t address)
@@ -527,7 +515,6 @@ inline constexpr __attribute__((always_inline)) hal::Operation load_local(const 
 /**
  * @brief Encode STOREREG writing a GPR to a 32-bit local register without issuing it.
  *
- * @param source Source 32-bit GPR.
  * @param address Word-aligned byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE).
  */
 template <std::uint32_t Src>
@@ -541,7 +528,6 @@ inline constexpr __attribute__((always_inline)) hal::Operation store_local(const
 /**
  * @brief Encode 32-bit zero-offset indirect local-register store (STOREIND, MemSel = 0) without issuing it.
  *
- * @param source Source 32-bit GPR holding the value to store.
  * @param address GPR holding a word-aligned 32-bit byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE).
  * @note Only 32-bit zero-offset indirect writes are supported for the local-register aperture.
  */
@@ -564,7 +550,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation store_local_indir
  *                    @ref auto_inc<Inc>(gpr_half).
  * @note Completes asynchronously after issue; stall on @ref hal::sync::StallCondition::ScalarIdle
  *       before reading @p destination from a subsequent scalar instruction or WRCFG, or drain the
- *       Scalar unit before reading through RISC MMIO.
+ *       Scalar Unit before reading through RISC MMIO.
  */
 template <TransferWidth W, std::uint32_t Dst, std::uint32_t Addr, typename Offset = NoOffset>
 inline constexpr __attribute__((always_inline)) hal::Operation load_l1(const hal::Gpr<Dst>, const hal::Gpr<Addr>, const Offset = {})
@@ -792,7 +778,7 @@ inline __attribute__((always_inline)) void set(const hal::Gpr<Index>, const std:
 /**
  * @brief Read a 32-bit GPR through RISC MMIO.
  *
- * @note TTSync orders instruction issue, not Scalar-unit writeback; drain the Scalar unit (e.g.
+ * @note TTSync orders instruction issue, not Scalar Unit writeback; drain the Scalar Unit (e.g.
  *       @ref hal::sync::wait::unit_idle<BusyUnit::Scalar>() or @ref hal::sync::wait::thread_idle())
  *       before reading a GPR written by a preceding Tensix instruction in every tracking mode.
  */

@@ -14,13 +14,10 @@ namespace hal::cfg::detail
 
 /**
  * @brief Detect whether a field group provides a Field descriptor named Raw for its complete register storage.
- *
- * @tparam T: Candidate field-group type, without reference or cv qualifiers.
  */
 template <typename T, typename = void>
 inline constexpr bool has_raw_anchor_v = false;
 
-/** @brief Check the type of an existing Raw member (static or non-static), ignoring cv/ref qualifiers. */
 template <typename T>
 inline constexpr bool has_raw_anchor_v<T, std::void_t<decltype(std::declval<const T&>().Raw)>> =
     std::is_same_v<std::remove_cv_t<std::remove_reference_t<decltype(std::declval<const T&>().Raw)>>, Field>;

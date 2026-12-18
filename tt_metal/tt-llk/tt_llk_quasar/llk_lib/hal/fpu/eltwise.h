@@ -30,6 +30,8 @@ namespace hal::fpu
  * @note Immediate `dest_row_offset` is validated against `[0, 1023]` (16-bit Dest geometry); keep
  *       effective addresses within `[0, 511]` in 32-bit Dest mode and within the active half in
  *       `SyncHalf` mode.
+ * @note Quasar A0 erratum: the first FPU read of `SrcB` after an unpack into it can return stale
+ *       data; stall on `FpuIdle` and `SrcBValid` before it.
  */
 struct Eltwise
 {

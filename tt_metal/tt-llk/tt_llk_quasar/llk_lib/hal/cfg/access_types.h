@@ -16,9 +16,7 @@ namespace hal::cfg
  *   writes bypass shadow and go straight to live unless TTSync would stall or an earlier
  *   shadow write in the same generation is already pending commit (committed to live by
  *   TTSync or COMMIT_SHADOW), and MMIO reads may return the shadow copy while pending.
- *   Partial-word MMIO writes that do not cover all defined fields of a shadowed word are
- *   rejected at compile time; write all defined fields of the word or use TensixCfgUnit /
- *   RvWrcfg. Words 80..375 are unshadowed live registers.
+ *   Words 80..375 are unshadowed live registers.
  *   @note With TTSync CFG tracking enabled, placing a barrier instruction (STALLWAIT, SEMWAIT,
  *         WAIT_TILES, WAIT_FREE) directly behind STALLWAIT(..., TRISC_CFG) can deadlock against
  *         a pending MMIO CFG write waiting to drain.
@@ -58,7 +56,7 @@ enum class Completion : std::uint8_t
  * @brief Scratch register section consumed by CFGSHIFTMASK (2-bit scratch_sel field).
  *
  * S0/S1/S2 select Scratch[Unpack/Math/Pack] directly. Thread selects Scratch[CurrentThread]
- * (the only way Sfpu can select Scratch[Sfpu]).
+ * (the only way the SFPU thread (TRISC3) can select Scratch[Sfpu]).
  */
 enum class ScratchSec : std::uint8_t
 {

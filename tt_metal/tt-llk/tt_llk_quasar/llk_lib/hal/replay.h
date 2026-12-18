@@ -42,15 +42,11 @@ constexpr std::uint32_t buffer_size()
 } // namespace detail
 
 /**
- * @brief Whether a TRISC's replay unit is double-banked under default reset configuration.
+ * @brief Whether a TRISC's replay buffer is double-banked under default reset configuration.
  *
  * Derived from T6_DEBUG_REGS__CHICKEN_BITS__REPLAY_DISABLE_BANKED_MODE_reset: at reset, Unpack
- * (TRISC0) runs single-banked while Math (TRISC1), Pack (TRISC2), and Sfpu (TRISC3) run
+ * (TRISC0) runs single-banked while Math (TRISC1), Pack (TRISC2), and the SFPU thread (TRISC3) run
  * double-banked.
- *
- * @note Requires the default reset CHICKEN_BITS.replay_disable_banked_mode configuration; bounds
- *       and BankAction checks in this header assume firmware does not override it.
- * @tparam T: Target TRISC thread (defaults to hal::CurrentThread).
  */
 template <hal::Thread T = hal::CurrentThread>
 inline constexpr bool DOUBLE_BANKED = detail::is_double_banked<T>();
@@ -61,12 +57,11 @@ inline constexpr bool DOUBLE_BANKED = detail::is_double_banked<T>();
  * - Unpack (TRISC0): 32 slots (single bank)
  * - Math (TRISC1):   32 slots per bank (2 banks, 64 slots total)
  * - Pack (TRISC2):   16 slots per bank (2 banks, 32 slots total)
- * - Sfpu (TRISC3):   32 slots per bank (2 banks, 64 slots total)
+ * - SFPU (TRISC3):   32 slots per bank (2 banks, 64 slots total)
  *
  * @note Requires the default reset CHICKEN_BITS.replay_disable_banked_mode configuration; if
  *       banked mode is disabled on a double-banked thread, its full depth is exposed as one bank
  *       and these bounds no longer apply.
- * @tparam T: Target TRISC thread (defaults to hal::CurrentThread).
  */
 template <hal::Thread T = hal::CurrentThread>
 inline constexpr std::uint32_t BUFFER_SIZE = detail::buffer_size<T>();
@@ -85,7 +80,7 @@ struct Range;
  * - LockForMmio           (last = 0, set_mutex = 1): stay on the current bank and set its mutex
  *                         to 1 for software MMIO (valid on all threads, including Unpack).
  * - Release               (last = 1, set_mutex = 0): advance to the alternate bank; HW keeps it
- *                         (double-banked threads only: Math, Pack, Sfpu).
+ *                         (double-banked threads only: Math, Pack, SFPU).
  * - ReleaseAndLockForMmio (last = 1, set_mutex = 1): advance to the alternate bank and set the
  *                         finished bank's mutex to 1 for software MMIO (double-banked only).
  */
@@ -176,8 +171,7 @@ struct Range
 /**
  * @brief Record a static program from hal/sequence.h and return its exact playback range.
  *
- * Recording does not execute the body. The range describes slots in the active bank;
- * it neither owns the bank nor changes the caller's bank handoff responsibilities.
+ * Recording does not execute the body.
  */
 template <std::uint32_t Start, BankAction Action = BankAction::Keep, hal::Operation... Ops>
 inline __attribute__((always_inline)) Range<Start, hal::Sequence<Ops...>::count> record(hal::Sequence<Ops...> body)
@@ -194,11 +188,7 @@ inline __attribute__((always_inline)) Range<Start, hal::Sequence<Ops...>::count>
  *
  * @tparam Start: First slot in this TRISC's active bank.
  * @tparam Count: Exact number of instructions emitted by the callback.
- * @tparam Action: Bank-switching and MMIO mutex handoff action when recording finishes.
- * @tparam Callable: Callable that emits exactly Count instructions.
- * @tparam Args: Arguments forwarded to callable.
  * @param callable: Instruction-emitting callable invoked immediately after recording begins.
- * @param args: Arguments forwarded to callable.
  * @note Ensure callable produces exactly Count instructions. Recording starts immediately after
  *       the REPLAY and has no terminator: with fewer instructions, subsequent Tensix instructions are
  *       captured without executing; with more, surplus instructions execute immediately without being
@@ -226,7 +216,7 @@ inline __attribute__((always_inline, flatten)) Range<Start, Count> unchecked_rec
 }
 
 /**
- * @brief Software MMIO bank ownership and staging primitives for the current TRISC's replay unit.
+ * @brief Software MMIO bank ownership and staging primitives for the current TRISC's replay buffer.
  *
  * Pair @ref enter / @ref exit around MMIO-driven replay sessions. Inside a session, wait for a
  * software-owned bank (@ref wait_bank_available), stage encoded instructions (@ref write), and
@@ -265,7 +255,7 @@ inline __attribute__((always_inline)) void enable_ordered_mmio()
 /**
  * @brief Enter an MMIO replay loading session on the current TRISC.
  *
- * Enables ordered MMIO, drains the upstream MOP expander and waits until the replay unit is idle,
+ * Enables ordered MMIO, drains the upstream MOP expander and waits until the replay buffer is idle,
  * aligns the MMIO write bank pointer with the hardware read bank pointer on double-banked threads
  * (without altering REPLAY_READ_ID or overwriting buffer slots), and claims active bank mutex(es)
  * for software so @ref wait_bank_available can guard every subsequent load.
@@ -300,7 +290,7 @@ inline __attribute__((always_inline)) void enter()
 /**
  * @brief Exit an MMIO replay loading session and return bank ownership to hardware.
  *
- * Drains the upstream MOP expander and waits until the replay unit is idle, clears bank mutex(es)
+ * Drains the upstream MOP expander and waits until the replay buffer is idle, clears bank mutex(es)
  * to 0, and (on double-banked threads) realigns the hardware write bank pointer with the hardware
  * read bank pointer so subsequent @ref record calls target the expected bank without extra
  * synchronization.
@@ -309,8 +299,7 @@ inline __attribute__((always_inline)) void enter()
  *       leaves that alignment LDREPLAY in the instruction pipeline; subsequent @ref record / @ref Range::run
  *       instructions are FIFO-ordered behind it and a subsequent @ref enter drains it, but a manual
  *       `unit_idle<BusyUnit::Replay>()` immediately after @ref exit may return before the LDREPLAY
- *       reaches the replay unit.
- * @note Does not restore CSR 0x7c0 bit 0 (write-only CSR).
+ *       reaches the replay buffer.
  */
 inline __attribute__((always_inline)) void exit()
 {
@@ -346,7 +335,6 @@ inline __attribute__((always_inline)) void wait_bank_available()
  * @brief Write one encoded Tensix operation into the active MMIO write bank.
  *
  * @param slot: Slot index within the active bank; must satisfy `slot < BUFFER_SIZE<>`.
- * @param op: Encoded Tensix instruction to store.
  * @note Call @ref wait_bank_available before writing to ensure software owns the target bank.
  */
 inline __attribute__((always_inline)) void write(const std::uint32_t slot, const hal::Operation op)

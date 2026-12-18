@@ -22,8 +22,8 @@
 // 2. The sequence register (@ref program_sequence).
 // 3. The LOADMACRO Control Register (@ref Config with @ref macro_control_value).
 //
-// A replayed instruction has its destination replaced by the LREG the LoadMacro loaded (or the staging
-// register), and one source (`VC`, or `VB` with `load_as_source_b`) replaced by that LREG. Replayed
+// A replayed instruction has its destination replaced by the LReg the LoadMacro loaded (or the staging
+// register), and one source (`VC`, or `VB` with `load_as_source_b`) replaced by that LReg. Replayed
 // instructions bypass the issue-time hazard checks: the delays must space them correctly, and an
 // instruction register must not be reprogrammed on the cycle before a LoadMacro that uses it.
 
@@ -55,8 +55,8 @@ enum class MacroUnit : std::uint8_t
  * @brief Describe the Simple, MAD or Round slot of a @ref MacroSequence.
  *
  * - `delay`: cycles after the LoadMacro at which the instruction runs, in `[0, 7]`; 0 is the next cycle.
- * - `to_staging`: write the result to the staging register instead of the loaded LREG.
- * - `load_as_source_b`: substitute the loaded LREG for `VB` instead of `VC`.
+ * - `to_staging`: write the result to the staging register instead of the loaded LReg.
+ * - `load_as_source_b`: substitute the loaded LReg for `VB` instead of `VC`.
  */
 struct MacroSlot
 {
@@ -70,7 +70,7 @@ struct MacroSlot
  * @brief Describe the Store slot of a @ref MacroSequence.
  *
  * - `delay`: cycles after the LoadMacro at which the store runs, in `[0, 7]`.
- * - `from_staging`: store the staging register instead of the loaded LREG.
+ * - `from_staging`: store the staging register instead of the loaded LReg.
  * - `add_address`: add the address of the store instruction to the LoadMacro address instead of
  *   storing to the LoadMacro address.
  */
@@ -101,10 +101,6 @@ struct MacroSequence
  *
  * Provide `.sequence`, `.dest` and `.address_modifier` explicitly; the access fields are those of @ref Load.
  * The sequence's store reuses this address (plus its own when `add_address` is set) and `done` flag.
- *
- * @note Quasar A0 errata: the deferred `Dest` dvalid completion of a sequence ignores the access
- *       schedule, and a `Hi16`/`Lo16` LoadMacro can read `Dest` at the wrong address when
- *       the address changes at instruction issue.
  */
 struct LoadMacro
 {
@@ -342,11 +338,7 @@ constexpr auto checked_program_sequence()
 
 } // namespace detail
 
-/**
- * @brief Value of a LOADMACRO sequence register for @p Sequence.
- *
- * @tparam Sequence: Slots of the four units.
- */
+/** @brief Value of a LOADMACRO sequence register for @p Sequence. */
 template <MacroSequence Sequence>
 inline constexpr std::uint32_t macro_sequence_value = detail::checked_macro_sequence_value<Sequence>();
 
@@ -355,7 +347,6 @@ inline constexpr std::uint32_t macro_sequence_value = detail::checked_macro_sequ
  *
  * Rejects a slot that selects an instruction of another unit, and a staged @ref Swap.
  *
- * @tparam Sequence: Slots of the four units.
  * @tparam Op4: Instruction programmed into register 4; likewise `Op5`, `Op6`, `Op7`. A register the
  *         sequence does not select is not checked.
  */

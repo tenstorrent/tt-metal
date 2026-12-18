@@ -11,9 +11,8 @@
 // RUN: %{quasar_compare_codegen} %t/codegen.dump
 // clang-format on
 
-// Compare each HAL function in codegen.cpp with its adjacent reference_
-// function. Disable identical-code folding so both bodies are emitted
-// independently.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
 #pragma once

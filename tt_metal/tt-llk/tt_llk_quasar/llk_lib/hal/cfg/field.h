@@ -62,7 +62,7 @@ public:
     }
 };
 
-/** @brief Per-TRISC table of 4 consecutive single-field CFG words (Unpack, Math, Pack, Sfpu) starting at BaseWord. */
+/** @brief Per-TRISC table of 4 consecutive single-field CFG words (Unpack, Math, Pack, SFPU) starting at BaseWord. */
 template <std::uint32_t BaseWord, std::uint32_t Shamt, std::uint32_t Width>
 class ThreadFieldTable
 {
@@ -85,7 +85,7 @@ public:
     }
 };
 
-/** @brief Per-TRISC table of 4 multi-field register entries (Unpack, Math, Pack, Sfpu) built on the fly via Factory. */
+/** @brief Per-TRISC table of 4 multi-field register entries (Unpack, Math, Pack, SFPU) built on the fly via Factory. */
 template <typename Entry, Entry (*Factory)(std::uint32_t)>
 class ThreadEntryTable
 {
@@ -112,10 +112,6 @@ public:
 
 /**
  * @brief Extract field F from a 32-bit CFG register word, shifted down to bit zero.
- *
- * @tparam F: Field descriptor selecting the bits to extract.
- * @param word: Complete 32-bit CFG word.
- * @return Field value shifted down to bit zero.
  */
 template <Field F>
 inline constexpr std::uint32_t extract(const std::uint32_t word)

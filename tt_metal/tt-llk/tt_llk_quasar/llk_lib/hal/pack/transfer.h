@@ -254,8 +254,6 @@ inline constexpr __attribute__((always_inline)) RvWords encode_rv_untilize(const
  * `Packer0` packs `Dest -> L1` (all transfer modes including `untilize` and `rv_untilize`);
  * `Packer1` packs `SrcS -> L1` (`tile`, `face`, `row`, `stride`, and whole-tile `rv_pack`).
  *
- * @tparam Eng: Physical packer engine (@ref Engine::Packer0 or @ref Engine::Packer1).
- *
  * @note Pass `hal::tdma::buffer_descriptor<Id>` to select the hardware slot. Offsets are
  *       relative to the current counters. `tile` takes live offsets; `face` and `row` take
  *       template offsets (default zero), e.g. `face<FaceConfig {.dvalid = DataValid::Keep, .src_face = 1u}>(bd)`.
@@ -263,8 +261,7 @@ inline constexpr __attribute__((always_inline)) RvWords encode_rv_untilize(const
  *       also program independent source and destination tile steps in either mode.
  *       `stride_inc` always advances the L1 tile by at least `StrideTileStep::Step1`.
  * @note Input data format, ReLU, accumulation, `WrapTileDim`, `Packer1` auto-loop, and stride row
- *       mask / offset CFG fields live in `hal::cfg::Packer0` / `hal::cfg::Packer1` so callers can
- *       coalesce sibling fields in the same 32-bit CFG word.
+ *       mask / offset are CFG fields (`hal::cfg::Packer0` / `hal::cfg::Packer1`).
  */
 template <Engine Eng>
 class PackerHandle
@@ -272,7 +269,6 @@ class PackerHandle
     static_assert(detail::is_valid(Eng), "Pack Engine must be Packer0 or Packer1");
 
 public:
-    /** @brief Return the physical @ref Engine represented by this handle. */
     static constexpr Engine engine()
     {
         return Eng;
@@ -496,7 +492,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for @p Eng. */
     constexpr Operations operation() const
     {
         return {};
@@ -598,14 +593,14 @@ public:
     }
 };
 
-/** @brief Generic accessor for packer handle @p Eng (for templated callers). */
+/** @brief Generic accessor for packer handle @p Eng. */
 template <Engine Eng>
 inline constexpr PackerHandle<Eng> packer {};
 
-/** @brief Packer 0 handle (`Dest -> L1`). */
+/** @brief Packer0 handle (`Dest -> L1`). */
 inline constexpr PackerHandle<Engine::Packer0> Packer0 {};
 
-/** @brief Packer 1 handle (`SrcS -> L1`). */
+/** @brief Packer1 handle (`SrcS -> L1`). */
 inline constexpr PackerHandle<Engine::Packer1> Packer1 {};
 
 } // namespace hal::pack

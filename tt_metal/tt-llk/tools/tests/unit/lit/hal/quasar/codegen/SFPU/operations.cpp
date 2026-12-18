@@ -18,7 +18,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::sfpu function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 #include <cstdint>
@@ -40,9 +40,6 @@ namespace rwc  = hal::rwc;
 using sfpu::Constant;
 using sfpu::LReg;
 
-// -----------------------------------------------------------------------------
-// Register-file access (SFPLOAD, SFPSTORE, SFPLOADI, SFPNOP)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void memory_direct()
 {
     sfpu::load<sfpu::Load {.dest = LReg::L0, .address_modifier = rwc::addr_mod<0>}>();
@@ -111,9 +108,6 @@ extern "C" __attribute__((noinline, used)) void reference_memory_direct()
     TTI_SFPNOP(1u, 1u, 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Runtime immediates
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void memory_runtime(const std::uint32_t value)
 {
     sfpu::load_immediate<sfpu::LoadImmediate {.dest = LReg::L4, .format = sfpu::ImmediateFormat::Fp16b}>(value);
@@ -124,9 +118,6 @@ extern "C" __attribute__((noinline, used)) void reference_memory_runtime(const s
     TT_SFPLOADI(4u, 0u, value);
 }
 
-// -----------------------------------------------------------------------------
-// Lane predication (SFPENCC, SFPSETCC, SFPCOMPC, SFPPUSHC, SFPPOPC)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void condition_direct()
 {
     sfpu::enable_cc<sfpu::EnableCc {.enable = sfpu::CcEnable::Enable}>();
@@ -177,9 +168,6 @@ extern "C" __attribute__((noinline, used)) void reference_condition_direct()
     TTI_SFPPOPC(15u);
 }
 
-// -----------------------------------------------------------------------------
-// Integer and compare arithmetic (SFPABS, SFPIADD, SFPSHFT, SFPLE, SFPGT, SFPSWAP, SFPNONLINEAR)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void arithmetic_direct()
 {
     sfpu::abs<sfpu::Abs {.dest = LReg::L1, .source = LReg::L2, .format = sfpu::NumberFormat::Int32}>();
@@ -249,9 +237,6 @@ extern "C" __attribute__((noinline, used)) void reference_arithmetic_direct()
     TTI_SFPNONLINEAR(6u, 7u, 5u);
 }
 
-// -----------------------------------------------------------------------------
-// Bit and FP32 field manipulation
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void bits_direct()
 {
     sfpu::bitwise<sfpu::Bitwise {.operation = sfpu::BitwiseOperation::And, .dest = LReg::L1, .source = LReg::L2}>();
@@ -321,9 +306,6 @@ extern "C" __attribute__((noinline, used)) void reference_bits_direct()
     TTI_SFPDIVP2(255u, 6u, 5u, 1u);
 }
 
-// -----------------------------------------------------------------------------
-// MAD unit (SFPMAD, SFPADD, SFPMUL, SFPADDI, SFPMULI, SFPMUL24, SFPLUT, SFPLUTFP32)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void mad_direct()
 {
     sfpu::mul_add<sfpu::MulAdd {.dest = LReg::L0, .a = LReg::L1, .b = LReg::L2, .c = LReg::L3}>();
@@ -389,9 +371,6 @@ extern "C" __attribute__((noinline, used)) void reference_mad_direct()
     TTI_SFPLUTFP32(0u, 10u);
 }
 
-// -----------------------------------------------------------------------------
-// Conversion (SFPCAST, SFP_STOCH_RND) and moves (SFPMOV, SFPSHFT2, SFPTRANSP)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void convert_and_move_direct()
 {
     sfpu::cast<sfpu::Cast {.mode = sfpu::CastMode::Smag32ToFp32Nearest, .dest = LReg::L1, .source = LReg::L2}>();
@@ -456,9 +435,6 @@ extern "C" __attribute__((noinline, used)) void reference_convert_and_move_direc
     TTI_SFPTRANSP;
 }
 
-// -----------------------------------------------------------------------------
-// Configuration (SFPCONFIG)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void config_direct()
 {
     sfpu::config<sfpu::Config {.target = sfpu::ConfigRegister::Control, .source = sfpu::ConfigSource::Immediate}>();
@@ -503,9 +479,7 @@ extern "C" __attribute__((noinline, used)) void reference_config_direct()
     TTI_SFPCONFIG(0u, 12u, 0u);
 }
 
-// -----------------------------------------------------------------------------
-// LOADMACRO programming and issue (ISA usage example: A + B rounded to FP16_B over SrcS)
-// -----------------------------------------------------------------------------
+// LOADMACRO example from the ISA: A + B rounded to FP16_B over SrcS.
 namespace
 {
 constexpr auto macro_add   = sfpu::operation::add<sfpu::Add {.dest = LReg::L0, .lhs = LReg::L4, .rhs = LReg::L0}>();
@@ -582,9 +556,6 @@ extern "C" __attribute__((noinline, used)) void reference_loadmacro_program_and_
     TTI_SFPLOADMACRO(3u, 3u, 3u, 6u, 1u, (508u | 2u) >> 1u, 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Runtime hal::Operation selection via pre-encoded operation::* words
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void runtime_operation_select(const bool negate, const bool even)
 {
     constexpr auto copy = sfpu::operation::move<sfpu::Move {.dest = LReg::L1, .source = LReg::L2}>();
@@ -607,9 +578,6 @@ extern "C" __attribute__((noinline, used)) void reference_runtime_operation_sele
     TT_INSN(even ? store_even : store_odd);
 }
 
-// -----------------------------------------------------------------------------
-// Sequence composition (SFPU + NOP + RWC) and replay recording
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void sequence_and_replay_composition()
 {
     // dest = x < 0 ? x * 0.5 : sqrt(x), with the Quasar A0 spacing instruction.
@@ -712,9 +680,6 @@ extern "C" __attribute__((noinline, used)) void reference_sequence_and_replay_co
     TTI_REPLAY(0u, 31u, 0u, 0u, 0u, 0u);
 }
 
-// -----------------------------------------------------------------------------
-// MOP programming with hal::sfpu::operation::*
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void mop_sfpu_program()
 {
     constexpr auto load_op  = sfpu::operation::load<sfpu::Load {.dest = LReg::L0, .address_modifier = rwc::addr_mod<7>}>();

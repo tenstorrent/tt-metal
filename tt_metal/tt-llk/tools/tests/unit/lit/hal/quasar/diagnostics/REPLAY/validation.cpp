@@ -37,7 +37,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/t0-constant-operation-release.cpp 2>&1 | FileCheck %s --check-prefix=T0_RELEASE
 // RUN: not %{quasar_tensix_diagnose} %{quasar_unpack_thread} %t/t0-constant-operation-release-and-lock.cpp 2>&1 | FileCheck %s --check-prefix=T0_RELEASE
 //
-// MMIO slot bound checks and deleted overload diagnostics:
 // RUN: not %{quasar_tensix_compile} %{quasar_unpack_thread} -UENABLE_LLK_ASSERT -c %t/mmio-write-past-32.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_math_thread} -UENABLE_LLK_ASSERT -c %t/mmio-write-past-32.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
 // RUN: not %{quasar_tensix_compile} %{quasar_pack_thread} -UENABLE_LLK_ASSERT -c %t/mmio-write-past-16.cpp -o %t/unused.o 2>&1 | FileCheck %s --check-prefix=COMPILE_TIME_REQUIRE
@@ -55,7 +54,6 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/mmio-load-bank-runtime-start.cpp 2>&1 | FileCheck %s --check-prefix=LIVE_START
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/mmio-load-bank-bool-start.cpp 2>&1 | FileCheck %s --check-prefix=BOOL_START
 //
-// Forged enum values, signed narrowing, and missing callable diagnostics:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/forged-thread.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_THREAD
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/forged-action-run.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ACTION
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/forged-action-constexpr.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ACTION

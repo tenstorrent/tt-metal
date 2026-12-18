@@ -9,7 +9,6 @@
 // RUN: %{diagnose} %t/standalone-counters.cpp
 // RUN: %{diagnose} %t/standalone-planner.cpp
 //
-// Counter planner, count and operation validation.
 // RUN: not %{diagnose} %t/empty-nttp.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
 // RUN: not %{diagnose} %t/step-zero-only.cpp 2>&1 | FileCheck %s --check-prefix=EMPTY_DESC
 // RUN: not %{diagnose} %t/forged-clear-dvalid.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_CLEAR_DVALID
@@ -139,7 +138,6 @@ static_assert(
 // Dest AdvanceCr (not Save) CAN share a SETRWC with SfpuSp.
 static_assert(word(rwc::operation::set<rwc::Counters {.dest = rwc::AdvanceCr(8u), .sfpu_sp = rwc::Set(8u)}>()) == TT_OP_SETRWC(0u, 0x4u, 8u, 0x14u));
 
-// Step(0) normalization: emits 1 SETRWC, no empty INCRWC.
 static_assert(word(rwc::operation::set<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>()) == TT_OP_SETRWC(0u, 0u, 8u, 0x04u));
 
 // Layer 2 single-instruction INCRWC (0x38) bit-exact parity (including boundary 31/255).
