@@ -69,7 +69,7 @@ inline void packed_histogram(uint32_t row, uint32_t input, uint32_t n) {
     }
 }
 
-template <typename Peer>
+template <bool Pilot, typename Peer>
 inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
     constexpr uint32_t width = SUMMARY_BYTES;
     const auto inbox = hist + 32768;
@@ -93,7 +93,7 @@ inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
             next[j] = n < TOP ? n : TOP;
             total += next[j];
         }
-        if (total >= TOP + 96) {
+        if (total >= TOP + 96 && (!Pilot || next[0] >= 96)) {
             return true;
         }
 #pragma GCC unroll 6
@@ -117,7 +117,7 @@ inline uint32_t packed_quantile(uint32_t hist, uint32_t shard, Peer peer) {
 // Four 8 KiB histograms and six 4 KiB half-histograms fit in each
 // processor's 64 KiB CUTOFF scratch. During this exchange the keys and
 // their position lists remain live elsewhere, unchanged and in order.
-template <uint32_t Half>
+template <uint32_t Half, bool Pilot = false>
 inline void global_cutoff(
     uint32_t id, uint32_t round, uint32_t hist, uint32_t base, uint32_t inbox_addr, uint32_t* sizes) {
     static_assert(SHARDS == 6 && TOP == 2048);
@@ -172,7 +172,7 @@ inline void global_cutoff(
 #endif
     if (shard < 4) {
 #ifdef FAST_CUTOFF
-        const auto bucket = packed_quantile(hist, shard, peer);
+        const auto bucket = packed_quantile<Pilot>(hist, shard, peer);
 #else
         const auto incoming = hist + 32768;
         auto fetch = [&](uint32_t offset) {
@@ -200,7 +200,10 @@ inline void global_cutoff(
                 eligible += seen[j];
             }
             // Retain replacements even if all 96 re-evaluated keys move.
-            if (eligible >= TOP + 96) {
+            // The pilot takes block zero from the penultimate shard
+            // and five from the last. Clamp the five jointly to TOP:
+            // min(TOP, eligible - seen[0]) + seen[0] >= TOP + 96.
+            if (eligible >= TOP + 96 && (!Pilot || seen[0] >= 96)) {
                 break;
             }
         }

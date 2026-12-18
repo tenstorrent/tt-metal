@@ -55,6 +55,12 @@ def measure(c, row, n):
         "across": scores[:, :, -2048:],
         "tail3": scores[:, -1, -3072:].reshape(n, 6, 512),
     }
+    # Each of the last r pilot readers samples the final true shard.
+    # Only its best 2048 keys count toward the replacement guarantee.
+    for r in (2, 3, 4, 5):
+        tail = scores[:, -1:, -2048 * r :].topk(2048, 2, sorted=False).values
+        for pos, side in (("early", scores[:, : 6 - r, :2048]), ("late", scores[:, 5 - (6 - r) : 5, -2048:])):
+            pilots[f"{pos}{r}"] = torch.cat((side, tail), 1)
     for name, sample in pilots.items():
         # Replace the first quantile pass and discard the pilot scores.
         # All real IDs are collected chronologically, including these keys.
@@ -76,6 +82,19 @@ def measure(c, row, n):
         yield name, torch.stack([counts.sum(1), reads.sum(1), heavy.sum(1), counts.amax(1)], 1)
 
 
+def check_reserve():
+    # Five samples may all belong to one 2048-entry local list.
+    # With 2144 recent high scores and no other winners, the
+    # uncapped count can wrongly discard all 96 replacements.
+    top, reserve = 2048, 96
+    other = torch.arange(top + 1)[:, None]
+    recent = torch.arange(5 * top + 1)[None, :]
+    nominal = other + recent >= top + reserve
+    safe = other + recent.clamp_max(top) >= top + reserve
+    assert nominal[0, 2144] and not safe[0, 2144]
+    assert torch.equal(nominal & (other >= reserve), safe)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("capture", type=Path)
@@ -83,6 +102,7 @@ def main():
     args = p.parse_args()
     assert 8 <= args.rows <= 512 and not args.rows % 8
     torch.set_num_threads(4)
+    check_reserve()
     totals = {}
     for path in sorted(args.capture.glob("capture_*.pt")):
         c = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
@@ -94,7 +114,7 @@ def main():
             value = torch.cat(counters).float().mean(0)
             totals.setdefault(name, []).append(value)
             print(c["layer"], name, value.tolist(), flush=True)
-    assert len(totals) == 6
+    assert len(totals) == 14
     for name, values in totals.items():
         print("mean", name, torch.stack(values).mean(0).tolist())
 

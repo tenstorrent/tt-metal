@@ -1,4 +1,4 @@
-Current item: Validate early residual reduction on complete B1 decode | Started 2026-12-18T14:30:02Z | Next: Check masked experts in paired HTTP traces | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
+Current item: Guarantee replacement candidates under pilot selection | Started 2026-12-18T14:30:35Z | Next: Check masked experts in paired HTTP traces | B1 32768 decode DRAM utilization: 68.927% forward, 68.671% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1139,3 +1139,5 @@ C811008 CPU study completed in 0.037 h including the revised simulator. 128 quer
 14:30 UTC. 1797603972 1d0dfc465d. L5/27/61 with 0/1/3 retention, 116.518/115.986/113.996, 115.934/114.477/114.649 and 115.960/114.934/113.241 µs. Across 12 positions × layer combinations, selected experts, weights and outputs matched the original schedule exactly. Switch B1 MoE residual update to mode 3 (early reduction + retention). Mean saving 2.175 µs/layer would give 60.9 µs end-to-end. Estimate 0.04 h full step check, compare routes against 03f0c61f7a.
 
 Correction to the 14:18 bound. HiFi4 has 64 peak cycles/tile, 256 for all four matmuls in an index page. The raw math floor for 5459 pages/worker is 2.022 µs/token. 8.09 µs/token had counted the four tiles twice. This does not change measured scan time or the value of a cycle saved.
+
+14:31 UTC. Pilot review, 0.06 h estimate, 0.025 h elapsed. 2144 high scores from the same true shard can leave zero replacements when local lists are cut to 2048, even with disjoint pilot blocks. That could affect the fallback after re-scoring close winners. Before running the trial, take one block from the penultimate shard and five from the last. Require at least 96 from that first block in addition to 2144 total in both coarse and fine comparisons. This exactly enforces the per-shard cap, verified over 2049 × 10241 feasible count pairs. At C811008 on 96 rows × 8 layers the corrected pilot estimated 37445 candidates, 8401 groups and 3.21 heavy intervals vs 46002/9839/4.69 control. Using one block from each true shard gave 44707/9876/3.75. Keep this trial opt-in pending validation.

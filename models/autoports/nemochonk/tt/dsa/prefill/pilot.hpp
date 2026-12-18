@@ -16,7 +16,11 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     constexpr uint32_t cb = Half ? SECOND_LOGITS : LOGITS;
     const auto hist = get_read_ptr(CUTOFF) + Half * 65536;
     const auto base = Half ? get_read_ptr(CUTOFF) + 131072 : get_read_ptr(SORT);
-    const auto first = ((total - QUERIES) & ~31u) - (SHARDS - id % SHARDS) * TOP;
+    // The final shard always has at least 32736 keys. Reserving
+    // one block from a different true shard keeps replacements
+    // available if refinement displaces any of its local winners.
+    const auto first = id % SHARDS == 0 ? boundary(total, SHARDS - 1) - TOP
+                                        : ((total - QUERIES) & ~31u) - (SHARDS - id % SHARDS) * TOP;
     // A pair is sufficient to start either score kernel. Replenish one
     // page after consuming each result. The physical ring wraps exactly.
     auto stage = [&](uint32_t offset) {
@@ -52,7 +56,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     }
     uint32_t sizes[4] = {TOP, TOP, TOP, TOP};
     const auto inbox = get_read_ptr(IDS) + Half * 256;
-    global_cutoff<Half>(id, 1, hist, base, inbox, sizes);
+    global_cutoff<Half, true>(id, 1, hist, base, inbox, sizes);
     for (uint32_t r = 0; r < 4; ++r) {
         const auto bound = words(inbox + 32 * r)[0];
         threshold[r] = bound > 8193 ? bound - 8193 : 0;
