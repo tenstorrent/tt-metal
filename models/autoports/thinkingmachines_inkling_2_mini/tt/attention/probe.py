@@ -84,13 +84,17 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
     w = checkpoint.layer(g["layer"], experts=None)
     full = "attn.k_sconv.static_w" in w
     batch = 16 if contiguous else len(tokens)
-    active = len(tokens)
+    supplied = len(tokens)
     print("probe", visit, "positions", tokens, flush=True)
     positions = torch.full((1, 16), -1, dtype=torch.int32)
-    positions[0, :active] = torch.tensor(tokens)
+    positions[0, :supplied] = torch.tensor(tokens)
+    rows = [i for i, pos in enumerate(tokens) if pos >= 0]
+    padded = [max(0, t) for t in tokens]
+    tokens = [tokens[u] for u in rows]
+    active = len(rows)
     if timing:
         stretch(g, w, tokens[0], full)
-    width = (max(tokens) // 128 // 8 + 1) * 8
+    width = (max(padded) // 128 // 8 + 1) * 8
     # Identical benchmark sequences may share the immutable prefix. Keep their last pages distinct.
     if timing:
         pages = torch.arange(width, dtype=torch.int32).expand(batch, -1).clone()
@@ -113,9 +117,9 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
             ttnn.from_torch(values.contiguous(), dtype=dtype, layout=layout, mesh_mapper=mapper), mesh
         )
 
-    x = upload([injected_projections(g, w, r, tokens) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
+    x = upload([injected_projections(g, w, r, padded) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload([coefficients(w, r) for r in range(4)])
-    prefix = tokens[:1] if contiguous else tokens
+    prefix = tokens[:1] if contiguous else padded
     rings = [history(g, r, prefix, pages, n_pages) for r in range(4)]
     raw = upload(rings)
     pos = upload(positions, ttnn.int32)
@@ -135,6 +139,11 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
     values = host(out).view(4, 22, batch, 128)
     cached = host(kv).view(4, n_pages, 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
+    inactive = [i for i in range(batch) if i not in rows]
+    if not contiguous:
+        for u in inactive:
+            assert torch.isnan(cached[:, pages[u].long()]).all()
+            assert torch.count_nonzero(updated[:, pages[u].long()]) == 0
     for name, start, count, width in [
         ("q", 0, 6, 128),
         ("rel", 6, 6, 16),
@@ -142,13 +151,15 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
         ("v", 14, 2, 128),
         ("gate", 16, 6, 128),
     ]:
-        result = values[:, start : start + count, :active, :width].permute(2, 0, 1, 3).reshape(active, -1)
+        if not active:
+            continue
+        result = values[:, start : start + count, rows, :width].permute(2, 0, 1, 3).reshape(active, -1)
         expected = g[name][tokens].reshape(active, -1)
         relative = ((result - expected).norm() / expected.norm()).item()
         gain = ((result * expected).sum() / expected.square().sum()).item()
         print(name, "relative", relative, "gain", gain, flush=True)
         assert relative < 0.015 and abs(gain - 1) < 0.006
-    for u, p in enumerate(tokens):
+    for u, p in zip(rows, tokens, strict=True):
         physical = int(pages[0 if contiguous else u, p // 128])
         torch.testing.assert_close(cached[:, physical, :, p % 128], values[:, 12:16, u], atol=0, rtol=0)
         if contiguous and u + 3 < active and tokens[u + 3] // 128 == p // 128:
@@ -162,7 +173,11 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contig
     if sdpa:
         outputs = host(gated).view(4, 72, 24, 32, 32)
         torch.testing.assert_close(outputs, outputs[:, :1].expand_as(outputs), rtol=0, atol=0)
-        result = outputs[:, 0, :, :active].permute(2, 0, 1, 3).reshape(active, -1)
+        assert torch.count_nonzero(outputs[:, 0, :, inactive]) == 0
+        assert torch.count_nonzero(outputs[:, 0, :, batch:]) == 0
+        if not active:
+            return
+        result = outputs[:, 0, :, rows].permute(2, 0, 1, 3).reshape(active, -1)
         expected = g["context"][tokens].flatten(1) * g["gate"][tokens]
         relative = ((result - expected).norm() / expected.norm()).item()
         gain = ((result * expected).sum() / expected.square().sum()).item()
@@ -182,6 +197,7 @@ def main():
     p.add_argument("--sdpa", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
+    p.add_argument("--coverage", action="store_true")
     args = p.parse_args()
     sdpa = args.sdpa
     torch.set_num_threads(2)
@@ -189,8 +205,19 @@ def main():
     checkpoint = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+    )
     try:
+        if args.coverage:
+            boundaries = [127, 128, 129, 255, 256, 257, 383, 384, 385, 511, 512, 513, 0, 1, 2, 578]
+            for visit in (0, 5):
+                for batch in range(1, 17):
+                    check(mesh, checkpoint, directory, visit, boundaries[:batch], True)
+                for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
+                    tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
+                    check(mesh, checkpoint, directory, visit, tokens, True)
+            return
         if args.chunk:
             for visit in (0, 5, 18, 23, 47):
                 for p, n in ((0, 16), (123, 16), (255, 9), (511, 2)):
