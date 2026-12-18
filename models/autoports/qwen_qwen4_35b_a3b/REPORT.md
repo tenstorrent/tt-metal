@@ -475,3 +475,6 @@
   step per bucket at 4K (synthetic routes, served loop): B=1 12.01, B=2 13.41, B=4 15.38, B=8 18.84, B=16 26.12,
   B=32 37.89 ms/step. GDN inactive skip + HC blob memo (MoE/GDN agent): B=32 trace with 1 active 28.9 → 18.3 ms, 2
   active 29.4 → 19.8 ms, active rows bit-identical; a second decoder costs +9 MiB DRAM (was +190).
+- 00:30 QSA compact block list, valid re-measure (frozen efac9108c01, ROUTES=text 124.5 experts/layer, aliased
+  pages, B=32, interleaved ×2): 32K **49.21 ms** (PLIST=0: 51.93 ms; −2.72 ms = 10 layers × the unit −267 µs), DRAM util
+  0.523; 4K **45.74 ms** (no change), util 0.537. These replace the 23:40 B=32 numbers.
