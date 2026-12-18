@@ -259,17 +259,6 @@ RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run
 EARLY = os.environ.get("DFLASH_EARLY", "0") == "1"
 EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "0") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
-# (lv DRING, with SWR + RELSNAP + SEL) at release, also copy the drafter's ring blocks of the window before the
-# snapshot position x into a pool of drafter caches (DRING_POOL), keyed like the sliding-layer snapshot; a resume at
-# such an x restores them, so the resume is not capped at n - DRAFT_WINDOW - 2 blocks (only the new tokens' target
-# features are computed: the drafter context of [x, n) from them, of [n - window, x) from the snapshot)
-DRING = os.environ.get("DFLASH_DRING", "0") == "1"
-DRING_POOL = int(os.environ.get("DFLASH_DRING_POOL", "32")) if DRING else 0
-# (lv DRING_PF) the snapshot at the end of each prefill instead of at release (a next turn's prompt holds the previous
-# prompt, not its reasoning, so release snapshots past the prompt never match): the prefill writes the drafter context
-# of DRING_EXTRA more positions before the window, so the window before x = n // 256 * 256 is in the ring
-DRING_PF = DRING and os.environ.get("DFLASH_DRING_PF", "0") == "1"
-DRING_EXTRA = int(os.environ.get("DFLASH_DRING_EXTRA", "384")) if DRING_PF else 0
 NPIDX = os.environ.get("DFLASH_NPIDX", "0") == "1"  # prompt-lookup index as a numpy hash array (_KeyIdx)
 if int(os.environ.get("DFLASH_LOOKAHEAD", "0") or 0) > 0:
     try:
@@ -889,17 +878,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._pt = torch.zeros(USERS, self._dflash_pt_width, dtype=torch.int32)
         # (block 0 is vLLM's null block: rows no request owns write their K / V there)
         r = BatchedDFlashRunner(self, model, self._pt.clone(), kv, users=USERS, window=DRAFT_WINDOW, ring=RING,
-                                cache_users=USERS + 1 + DRING_POOL)  # fmt: skip
-        if DRING:
-            import collections as _col
-
-            self._dring = _col.OrderedDict()  # key -> drafter pool cache index j (cache USERS + 1 + j)
-            self._dring_free = list(range(DRING_POOL))
-            self._dring_res = {}  # slot -> resume position restored from a drafter snapshot (this prefill)
-            self._dring_stats = dict(made=0, evict=0, restored=0, dup=0)
-            self._dring_eff = (
-                {}
-            )  # (DRING_PF) slot -> first position whose drafter context this prefill left in the ring
+                                cache_users=USERS + 1)  # fmt: skip
         assert r.block == K + 1 and len(r.lanes) == 1, (r.block, len(r.lanes))
         self._dflash = r
         assert MAX_USERS <= USERS, f"DFLASH_LANES {LANES}: at most {USERS} users"
@@ -948,21 +927,12 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             f.deallocate(True)
         if SEL:  # (the long-prompt context: rows from a start past 0, 1024 or 1088 rows)
             r.draft.use_rope_gather()
-            E_ = DRING_EXTRA
-            for n in (2 * DRAFT_WINDOW + E_, 2 * DRAFT_WINDOW + E_ + 1):
-                f = ttnn.from_torch(torch.zeros(1, 1, DRAFT_WINDOW + bs + E_, r.draft.ctx_in), dtype=ttnn.bfloat16,
+            for n in (2 * DRAFT_WINDOW, 2 * DRAFT_WINDOW + 1):
+                f = ttnn.from_torch(torch.zeros(1, 1, DRAFT_WINDOW + bs, r.draft.ctx_in), dtype=ttnn.bfloat16,
                                     layout=ttnn.TILE_LAYOUT, device=model.mesh_device,
                                     mesh_mapper=ttnn.ReplicateTensorToMesh(model.mesh_device))  # fmt: skip
-                r.draft.add_prompt_context(f, user=self._spare, n=n, start=(n - DRAFT_WINDOW - E_) // bs * bs, extra=E_)
+                r.draft.add_prompt_context(f, user=self._spare, n=n, start=(n - DRAFT_WINDOW) // bs * bs)
                 f.deallocate(True)
-            if DRING:  # (a restored resume: rows from the resume position, 64 .. window + 2 blocks)
-                for k_ in range(1, (DRAFT_WINDOW + 2 * bs) // bs + 1):
-                    x0_ = 4 * DRAFT_WINDOW
-                    f = ttnn.from_torch(torch.zeros(1, 1, DRAFT_WINDOW + bs + E_, r.draft.ctx_in), dtype=ttnn.bfloat16,
-                                        layout=ttnn.TILE_LAYOUT, device=model.mesh_device,
-                                        mesh_mapper=ttnn.ReplicateTensorToMesh(model.mesh_device))  # fmt: skip
-                    r.draft.add_prompt_context(f, user=self._spare, n=x0_ + bs * k_, start=x0_, skip=True, extra=E_)
-                    f.deallocate(True)
         self._seed_round_inputs()
         # one eager round per lane (compiles it, allocates its lazily built buffers) whose outputs stay as the
         # traced round's resident outputs: everything a lane keeps is allocated before any trace is captured
@@ -1443,10 +1413,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if enable_trace and self._dflash is not None:
             if SWR and RELSNAP:  # (compile the release snapshot's copy before any trace is recorded: block 0 to 0)
                 self._swr_copy((0, 0), (0, 0))
-                if DRING:
-                    sp_ = self._spare * RING
-                    nb_ = DRAFT_WINDOW // 64 + 1
-                    self._dring_copy([sp_ + i for i in range(nb_)], [sp_ + i for i in range(nb_)])
                 ttnn.synchronize_device(self._dflash.mesh)
                 logger.info("gpt-oss batched DFlash: release snapshot copy compiled")
             self._seed_round_inputs()
@@ -2693,19 +2659,15 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         prompt_lens = kwargs.get("prompt_lens")
         slots = kwargs.get("empty_slots")
         start_pos = kwargs.get("start_pos")
-        if DRING:
-            self._dring_res = {}
         if start_pos is not None and any(int(s) for s in start_pos):
             if os.environ.get("DFLASH_APC", "0") != "1":
                 raise RuntimeError("gpt-oss batched DFlash: cached prefixes are not supported")
             bs_ = int(self._dflash.draft.block_size)
             al = int(os.environ.get("DFLASH_APC_ALIGN", "1024"))
             new = []
-            slots_ = kwargs.get("empty_slots")
             for i_, (s_, n_) in enumerate(zip(start_pos, prompt_lens)):
                 cap = max(0, int(n_) - DRAFT_WINDOW - 2 * bs_)
-                dring_ = DRING and SWR and SEL and TAP_DEFER and not PFT and slots_ is not None
-                v_ = ((int(s_) if dring_ else min(int(s_), cap)) // al) * al
+                v_ = (min(int(s_), cap) // al) * al
                 top_ = int(os.environ.get("DFLASH_APC_TOP", "131072"))  # (the padded suffix must end inside the table)
                 while v_ > 0 and v_ + (1 << max(7, (int(n_) - v_ - 1).bit_length())) > top_:
                     v_ -= al
@@ -2725,18 +2687,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                         need_ = 256 if b_ < 4096 else 512 if b_ < 16384 else 1024
                         if os.environ.get("DFLASH_RESUME_SDPA"):
                             need_ = max([need_] + [int(x) for x in os.environ["DFLASH_RESUME_SDPA"].split(",")])
-                        # (DFLASH_NOCAP=1, diagnosis: resume past the cap with no drafter restore; the drafter's window
-                        # before x is stale (acceptance only), the target's text must not change)
-                        ok_ = (
-                            x_ <= cap
-                            or (dring_ and keys_.get(x_) in self._dring)
-                            or os.environ.get("DFLASH_NOCAP", "0") == "1"
-                        )
-                        if ok_ and x_ % need_ == 0 and x_ + b_ <= top_ and (not SWR or self._swr.has(keys_, x_)):
+                        if x_ <= cap and x_ % need_ == 0 and x_ + b_ <= top_ and (not SWR or self._swr.has(keys_, x_)):
                             v_ = x_
-                            if x_ > cap and dring_ and keys_.get(x_) in self._dring:
-                                self._dring_restore(int(slots_[i_]), x_, keys_[x_])
-                                self._dring_res[int(slots_[i_])] = x_
                             break
                         x_ -= al
                     if SWR:
@@ -2749,11 +2701,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 f"gpt-oss batched DFlash: prefix cache hit {[int(x) for x in start_pos]} of "
                 f"{[int(x) for x in prompt_lens]} tokens: resuming at {new}"
                 + (f" (sliding-window snapshots {self._swr.stats}, {len(self._swr.snaps)} held)" if SWR else "")
-                + (
-                    f" (drafter snapshots {self._dring_stats}, {len(self._dring)} held, restored here {self._dring_res})"
-                    if DRING
-                    else ""
-                )
             )
             if isinstance(start_pos, torch.Tensor):
                 kwargs["start_pos"] = torch.tensor(new, dtype=start_pos.dtype)
@@ -2830,20 +2777,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     else:
                         self._hist_set(int(s), int(n), [])  # (index the prompt now, in the prefill)
         try:
-            if DRING_PF:
-                self._dring_eff = {}
             out = GptOssForCausalLM.prefill_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
-            if DRING_PF and kwargs.get("tokens") is not None:
-                for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
-                    s_, n_ = int(s_), int(n_)
-                    e_ = self._dring_eff.get(s_)
-                    x_ = n_ // SWR_SNAP * SWR_SNAP
-                    if e_ is None or s_ >= USERS or x_ < DRAFT_WINDOW + 128 or x_ - DRAFT_WINDOW - 64 < e_:
-                        continue
-                    try:
-                        self._dring_snap(s_, x_, _SlidingRings.chain(kwargs["tokens"][i_], x_)[x_])
-                    except Exception as e:  # (never fail a prefill over the optimisation)
-                        logger.warning(f"gpt-oss batched DFlash: drafter snapshot skipped: {e!r}")
         finally:
             left, self._prefill_queue = self._prefill_queue, None
             for s_ in list(self._idx_pending):  # (any prompt whose index was not built behind its prefill)
@@ -3033,11 +2967,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             if L <= P <= DRAFT_WINDOW:
                 specs.append((s, P, 0))
             elif SEL and TAP_DEFER:
-                sel[i] = max(
-                    0, (L - DRAFT_WINDOW - DRING_EXTRA) // bs * bs
-                )  # (add_prompt_context's first ring position)
-                if DRING and s is not None and s in self._dring_res:  # (the window before it restored from a snapshot)
-                    sel[i] = max(sel[i], self._dring_res[s])
+                sel[i] = max(0, (L - DRAFT_WINDOW) // bs * bs)  # (add_prompt_context's first ring position)
                 specs.append((s, L, sel[i]))
             else:
                 specs.append((s, L, max(0, ((L - DRAFT_WINDOW - bs) // bs) * bs)))
@@ -3148,7 +3078,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         hidden = self._dflash.capture.hidden
         mesh = self._dflash.mesh
         ndev = len(ttnn.get_device_tensors(t))
-        R = DRAFT_WINDOW + int(self._dflash.draft.block_size) + DRING_EXTRA
+        R = DRAFT_WINDOW + int(self._dflash.draft.block_size)
         S_d, W = int(t.shape[-2]), int(t.shape[-1])
         if batched:  # (one call: device d holds positions d * S / TP onward of each prompt, stacked by prompt)
             off, S_l = 0, (self._sel_S // ndev if rows_split else self._sel_S)
@@ -3441,16 +3371,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                                   mesh_mapper=ttnn.ReplicateTensorToMesh(r.mesh))  # fmt: skip
         else:
             dev = feats
-        skip_ = DRING and slot is not None and self._dring_res.get(slot) == lo
-        r.draft.add_prompt_context(dev, user=self._spare if slot is None else self._phys[slot], n=L, start=lo,
-                                   skip=skip_, extra=DRING_EXTRA)  # fmt: skip
-        if DRING_PF and slot is not None:  # (the first position whose drafter context the ring now holds)
-            bs_ = int(r.draft.block_size)
-            self._dring_eff[slot] = (
-                (lo - DRAFT_WINDOW - bs_) if skip_ else max(0, (L - DRAFT_WINDOW - DRING_EXTRA) // bs_ * bs_)
-            )
-        if skip_:
-            del self._dring_res[slot]
+        r.draft.add_prompt_context(dev, user=self._spare if slot is None else self._phys[slot], n=L, start=lo)
         dev.deallocate(True)
 
     # -- decode / verify ---------------------------------------------------------------------------------------------
@@ -4151,52 +4072,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 x.deallocate(True)
         pt.deallocate(True)
 
-    def _dring_copy(self, src, dst):
-        """(lv DRING) copy drafter cache blocks src -> dst (lists of physical block ids, same length), every layer's
-        K and V, on device."""
-        mesh = self._dflash.mesh
-        pt = ttnn.from_torch(torch.tensor([list(dst)], dtype=torch.int32), dtype=ttnn.int32, device=mesh,
-                             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-        for kc, vc in self._dflash.draft.caches:
-            for cache in (kc, vc):
-                sh = list(cache.shape)
-                parts = [ttnn.slice(cache, [b, 0, 0, 0], [b + 1, sh[1], sh[2], sh[3]]) for b in src]
-                x = ttnn.concat(parts, dim=2)
-                for t in parts:
-                    t.deallocate(True)
-                ttnn.experimental.paged_fill_cache(cache, x, pt, batch_idx=0)
-                x.deallocate(True)
-        pt.deallocate(True)
-
-    def _dring_blocks(self, x):
-        """Logical drafter blocks of the window before position x (x - window - a block .. x)."""
-        bs = int(self._dflash.draft.block_size)
-        return list(range((x - DRAFT_WINDOW - bs) // bs, x // bs))
-
-    def _dring_snap(self, slot, x, k):
-        if k in self._dring:
-            self._dring.move_to_end(k)
-            self._dring_stats["dup"] += 1
-            return
-        if not self._dring_free:
-            _, j_ = self._dring.popitem(last=False)
-            self._dring_free.append(j_)
-            self._dring_stats["evict"] += 1
-        j = self._dring_free.pop()
-        p, base = self._phys[slot], USERS + 1 + j
-        lbs = self._dring_blocks(x)
-        self._dring_copy([p * RING + b % RING for b in lbs], [base * RING + b % RING for b in lbs])
-        self._dring[k] = j
-        self._dring_stats["made"] += 1
-
-    def _dring_restore(self, slot, x, k):
-        j = self._dring[k]
-        self._dring.move_to_end(k)
-        p, base = self._phys[slot], USERS + 1 + j
-        lbs = self._dring_blocks(x)
-        self._dring_copy([base * RING + b % RING for b in lbs], [p * RING + b % RING for b in lbs])
-        self._dring_stats["restored"] += 1
-
     def _relsnap(self, slot):
         """(lv RELSNAP) the window before the last SNAP-aligned position x of the request's tokens (hist: prompt +
         output; positions below len - 2 hold KV of exactly those tokens) from its ring into the snapshot pool, keyed by
@@ -4206,13 +4081,10 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         sw = self._swr
         if h is None:
             return
-        # (DRING: a few positions further back, so the drafter's context of every position before x is written)
-        x = (len(h) - (2 + 2 * (K + 1) if DRING else 2)) // SWR_SNAP * SWR_SNAP
+        x = (len(h) - 2) // SWR_SNAP * SWR_SNAP
         if x <= self._plen[slot] or x < 2 * sw.bs:
             return
         k = _SlidingRings.chain(h, x)[x]
-        if DRING and not DRING_PF and x >= DRAFT_WINDOW + 2 * sw.bs:
-            self._dring_snap(slot, x, k)
         if k in sw.snaps:
             sw.snaps.move_to_end(k)
             return

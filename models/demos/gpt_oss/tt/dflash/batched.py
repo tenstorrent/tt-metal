@@ -2062,7 +2062,7 @@ class BatchedDraft:
 
         self.small_hidden_norm = tile_weight(self.hidden_norm)
 
-    def add_prompt_context(self, features, user, n, chunk=2048, start=0, skip=False, extra=0):
+    def add_prompt_context(self, features, user, n, chunk=2048, start=0):
         """The prompt's context K / V (prefill-style, paged_fill_cache of block-aligned chunks). features: the target
         features of prompt positions start .. n - 1, [1, 1, >= n - start rows, ctx_in] BF16 on the device
         (TargetCapture.on_device: rows past n, and the chunk's padding up to a block, are past the prompt: the rounds
@@ -2077,9 +2077,7 @@ class BatchedDraft:
         if self.ring:
             # only the positions a round can read (the last `window` before the first block), block aligned, in one
             # chunk (a chunk's blocks must not wrap onto each other)
-            first = max(0, (n - self.window - extra) // self.block_size * self.block_size)
-            if skip:  # (lv DRING: the ring already holds the window's positions before `start`, from a snapshot)
-                first = max(first, start)
+            first = max(0, (n - self.window) // self.block_size * self.block_size)
             chunk = n - first + self.block_size
             assert chunk <= self.ring * self.block_size
         assert start <= first, f"add_prompt_context: features start at {start}, past the first needed position {first}"
