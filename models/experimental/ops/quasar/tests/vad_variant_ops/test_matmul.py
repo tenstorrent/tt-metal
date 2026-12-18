@@ -87,11 +87,12 @@ MC_CASES = [
 @pytest.mark.parametrize("a_shape, b_shape, a_mem, out_mem", MC_CASES)
 def test_matmul_bfp8_weights(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_mem, out_mem):
     mesh = ttnn_mesh_device
+    U.xfail_bf8_on_quasar("bfp8")
     a_torch = U.torch_rand(a_shape)
     b_torch = U.torch_rand(b_shape, std=b_shape[0] ** -0.5)
     a = U.to_tt_mem(a_torch, mesh, a_mem)
-    # Quasar has no block-float DFB formats (its set is MX), so the model's bfloat8_b weights run as bf16 there.
-    b = U.to_tt(b_torch, mesh, dtype=ttnn.bfloat16 if U.is_quasar() else ttnn.bfloat8_b)
+    # The model's bfloat8_b weights, run as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set.
+    b = U.to_tt(b_torch, mesh, dtype=U.bf8_dtype("bfp8"))
     out = U.op("matmul")(
         a,
         b,

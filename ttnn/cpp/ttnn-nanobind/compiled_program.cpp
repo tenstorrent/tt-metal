@@ -27,6 +27,7 @@ void py_module(nb::module_& mod) {
     nb::class_<ttnn::device_operation::CompiledProgram>(mod, "CompiledProgram", R"doc(
             An operation's program, compiled and laid out for one set of arguments, outside the program cache.
             Run it with arguments that have the same program cache key, optionally from a kernel config buffer.
+            Compiled programs of the same program cache key on the same device share one program.
             Made by an op's compile function, such as ttnn.experimental.compile_generic_op, and run by its run
             function, such as ttnn.experimental.run_compiled_program. Experimental API; may change.
         )doc")

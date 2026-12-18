@@ -2237,7 +2237,7 @@ PERF_TEST_SCHEMAS = {
         "column_defaults": {"in1_face_c_dim": 16, "in1_face_r_dim": 16},
     },
     "perf_unpack_tilize": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -2269,9 +2269,11 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "reinit_per_block",
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {"reinit_per_block": False},
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_unpack_tilize": "perf_unpack_tilize"},
     },
@@ -2935,10 +2937,11 @@ PERF_TEST_SCHEMAS_QSR = {
         "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_unary_datacopy_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "copy_block",
             "data_copy_type",
             "dest_acc",
             "dest_sync",
