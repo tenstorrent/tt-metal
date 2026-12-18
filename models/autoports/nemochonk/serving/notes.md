@@ -683,3 +683,12 @@ Sampled IDs and overlapping raw scores matched ordinary greedy top-k.
 Greedy chunk-128 replay passed both 1797595381 trials. In 1797595975 the
 capped collision test matched cold exactly for both workloads twice.
 Each trial resumed from 352 through 545 and rebuilt 162 output IDs.
+
+The paired uncapped 1797596241 deliberately failed its final cold-ID
+assertion. Both solo baselines matched the capped job exactly. In both
+short trials the resumed A incorrectly hit 448 and rebuilt only 97 IDs.
+Both longer trials also evicted B, which rebuilt another 192 IDs after a
+valid 448 hit on its own 449-token prompt. Every A diverged at generated
+index 180 and differed on all 44 remaining positions. All B tokens were
+exact. The individual span and replay assertions passed before the final
+comparison. The HTTP server closed cleanly.

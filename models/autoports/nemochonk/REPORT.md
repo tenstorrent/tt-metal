@@ -1,15 +1,15 @@
-Current item: Fix the shared staging panel name collision and rerun the exact checks | Started 2026-12-18T12:19:35Z | Next: Screen the full timeline of 4096 routing | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Reprice earlier shared expert startup after halving the number of readers | Started 2026-12-18T12:21:05Z | Next: Compare dynamic traces at B1 and B16 | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 12:02 UTC, 18 December
+## Checkpoint at 12:20 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. The standard and million-token profiles have different KV budgets. The final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
 | Sampled decode on seeded KV | B1 4096/32768 took 7.793/8.048 ms (68.06/67.32%) at 589b63e6aa. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
-| Cold prompt through adapter | 3e53171bcc T128/4096/32768 in 0.06131/0.65928/5.62928 s (3.96/11.99/11.40% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
+| Cold prompt through adapter | a447febe31 T128/4096/32768 in 0.06074/0.63959/5.50049 s (4.00/12.36/11.67% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
@@ -207,7 +207,7 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 | Unassigned difference | 0.000000 | -0.004638 | -0.004638 | — |
 | Uninterrupted | 5.303398 | 7.792600 | +2.489202 | 68.06% |
 
-## 1797590650-3e53171bcc
+## 1797596132-a447febe31
 
 FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements.
 
@@ -215,65 +215,65 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.000138 | +0.000138 | — |
-| GDP | 0.000830 | 0.017808 | +0.016977 | 4.66% |
-| DSA | 0.000134 | 0.003273 | +0.003139 | 4.10% |
-| Dense | 0.000127 | 0.001738 | +0.001611 | 7.31% |
-| MoE | 0.001335 | 0.044357 | +0.043023 | 3.01% |
-| Head | 0.000003 | 0.000548 | +0.000546 | 0.48% |
-| Unassigned difference | 0.000000 | -0.006549 | -0.006549 | — |
-| Uninterrupted | 0.002429 | 0.061313 | +0.058884 | 3.96% |
+| Embedding | 0.000000 | 0.000160 | +0.000160 | — |
+| GDP | 0.000830 | 0.016734 | +0.015904 | 4.96% |
+| DSA | 0.000134 | 0.003298 | +0.003163 | 4.07% |
+| Dense | 0.000127 | 0.001753 | +0.001626 | 7.25% |
+| MoE | 0.001335 | 0.044184 | +0.042850 | 3.02% |
+| Head | 0.000003 | 0.000548 | +0.000545 | 0.48% |
+| Unassigned difference | 0.000000 | -0.005936 | -0.005936 | — |
+| Uninterrupted | 0.002429 | 0.060741 | +0.058312 | 4.00% |
 
 ### Cold prompt 4096
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.003911 | +0.003911 | — |
-| GDP | 0.026564 | 0.156890 | +0.130326 | 16.93% |
-| DSA | 0.005683 | 0.100740 | +0.095058 | 5.64% |
-| Dense | 0.004067 | 0.017432 | +0.013365 | 23.33% |
-| MoE | 0.042706 | 0.399261 | +0.356556 | 10.70% |
-| Head | 0.000003 | 0.000576 | +0.000573 | 0.46% |
-| Unassigned difference | 0.000000 | -0.019528 | -0.019528 | — |
-| Uninterrupted | 0.079022 | 0.659283 | +0.580261 | 11.99% |
+| Embedding | 0.000000 | 0.003850 | +0.003850 | — |
+| GDP | 0.026564 | 0.147836 | +0.121272 | 17.97% |
+| DSA | 0.005683 | 0.090718 | +0.085035 | 6.26% |
+| Dense | 0.004067 | 0.017295 | +0.013228 | 23.52% |
+| MoE | 0.042706 | 0.396958 | +0.354253 | 10.76% |
+| Head | 0.000003 | 0.000542 | +0.000539 | 0.49% |
+| Unassigned difference | 0.000000 | -0.017614 | -0.017614 | — |
+| Uninterrupted | 0.079022 | 0.639585 | +0.560563 | 12.36% |
 
 ### Cold prompt 32768
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.031046 | +0.031046 | — |
-| GDP | 0.212511 | 1.283839 | +1.071328 | 16.55% |
-| DSA | 0.055148 | 1.260339 | +1.205192 | 4.38% |
-| Dense | 0.032538 | 0.140739 | +0.108201 | 23.12% |
-| MoE | 0.341645 | 3.187559 | +2.845914 | 10.72% |
-| Head | 0.000003 | 0.000584 | +0.000581 | 0.45% |
-| Unassigned difference | 0.000000 | -0.274827 | -0.274827 | — |
-| Uninterrupted | 0.641845 | 5.629280 | +4.987435 | 11.40% |
+| Embedding | 0.000000 | 0.030692 | +0.030692 | — |
+| GDP | 0.212511 | 1.197933 | +0.985421 | 17.74% |
+| DSA | 0.055148 | 1.126528 | +1.071380 | 4.90% |
+| Dense | 0.032538 | 0.138385 | +0.105848 | 23.51% |
+| MoE | 0.341645 | 3.187774 | +2.846129 | 10.72% |
+| Head | 0.000003 | 0.000594 | +0.000591 | 0.45% |
+| Unassigned difference | 0.000000 | -0.181413 | -0.181413 | — |
+| Uninterrupted | 0.641845 | 5.500492 | +4.858648 | 11.67% |
 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 12:02:38 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 755 completed attempts, including 97 nonzero exits. See entries [1–755](device_jobs.csv). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 12:20:30 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 774 completed attempts, including 100 nonzero exits. See entries [1–774](device_jobs.csv). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,033.5460 API-equivalent · 1,914,219,220 tokens
+$1,052.5111 API-equivalent · 1,952,076,447 tokens
 
-10.8477 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+11.1453 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1907836480 | 1891736540 | 0 | 3686401 | 1911522881 | 1032.9502 | 54.0033 |
+| gpt-6.3-astra | 1945640436 | 1929315150 | 0 | 3739672 | 1949380108 | 1051.9152 | 55.3581 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1910514039 | 1894340272 | 0 | 3705181 | 1914219220 | 1033.5460 | 10.8477 |
+| Total (elapsed) | 1948317995 | 1931918882 | 0 | 3758452 | 1952076447 | 1052.5111 | 11.1453 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 686285385 | 680785531 | 0 | 1063897 | 687349282 | 358.8689 | 10.8477 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 358786705 | 355603704 | 0 | 788387 | 359575092 | 199.2410 | 10.8139 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 438034014 | 434363090 | 0 | 891364 | 438925378 | 238.7672 | 10.8322 |
+| main | 704681164 | 699027071 | 0 | 1097378 | 705778542 | 368.7387 | 11.1453 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 361309610 | 358111857 | 0 | 790987 | 362100597 | 200.4662 | 10.9763 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 445719020 | 442021349 | 0 | 898072 | 446617092 | 242.3128 | 11.1338 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 424730376 | 420984215 | 0 | 942753 | 425673129 | 236.0731 | 10.6867 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 10.8229 |
-| Total (elapsed) | 1910514039 | 1894340272 | 0 | 3705181 | 1914219220 | 1033.5460 | 10.8477 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 433930642 | 430154873 | 0 | 953235 | 434883877 | 240.3975 | 10.9866 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.1160 |
+| Total (elapsed) | 1948317995 | 1931918882 | 0 | 3758452 | 1952076447 | 1052.5111 | 11.1453 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -537,8 +537,21 @@ $1,033.5460 API-equivalent · 1,914,219,220 tokens
 | Fit 4096 fused prompts under the persistent L1 allocation | 5926821 | 5906111 | 0 | 7394 | 5934215 | 2.8239 | 0.0272 |
 | Measure real prompt occupancy and savings from weight reuse | 2292168 | 2278662 | 0 | 3651 | 2295819 | 1.1656 | 0.0286 |
 | Stage the shared expert input once per prompt panel | 6077740 | 6031274 | 0 | 8125 | 6085865 | 3.1092 | 0.0611 |
-| Evaluate lossless MXFP4 orientation against existing precision | 28386 | 27294 | 0 | 363 | 28749 | 0.0342 | 0.0004 |
-| Total (elapsed) | 1910514039 | 1894340272 | 0 | 3705181 | 1914219220 | 1033.5460 | 10.8477 |
+| Evaluate lossless MXFP4 orientation against existing precision | 1200633 | 1162117 | 0 | 3430 | 1204063 | 0.9102 | 0.0302 |
+| Overlap the second shared projection with the first during prefill | 1504952 | 1490514 | 0 | 3770 | 1508722 | 0.8625 | 0.0264 |
+| Repair the 4096-row buffer descriptor and verify L1 placement | 1636980 | 1625157 | 0 | 2039 | 1639019 | 0.8262 | 0.0185 |
+| Integrate local KV reads and release shared rows at 64 | 1367777 | 1353561 | 0 | 2823 | 1370600 | 0.7681 | 0.0258 |
+| Overlap final expert stores with W2 gathers | 5449602 | 5420737 | 0 | 5105 | 5454707 | 2.6034 | 0.0249 |
+| Check GDP mixed precision against corrected fp32 path and bound sparse multicast traffic | 4413010 | 4389431 | 0 | 7391 | 4420401 | 2.2400 | 0.0362 |
+| Check the inactive route shortcut at 5, 8, 9, 12 and 16 served users | 5217591 | 5193789 | 0 | 6539 | 5224130 | 2.5295 | 0.0220 |
+| Validate a larger expert cache against all B16 routes | 1681710 | 1672770 | 0 | 1951 | 1683661 | 0.8187 | 0.0081 |
+| Screen eight consecutive sparse attention candidates and measure cache admission room | 5088807 | 5066013 | 0 | 8744 | 5097551 | 2.5585 | 0.0248 |
+| Validate 4096-row fused prompt through all layers | 905659 | 901915 | 0 | 2043 | 907702 | 0.4724 | 0.0222 |
+| Reuse all retired stripes and evict the farthest next use | 3317906 | 3304287 | 0 | 5116 | 3323022 | 1.6353 | 0.0323 |
+| Pipeline routed expert sums using alternate input and result slots | 1623576 | 1617956 | 0 | 1436 | 1625012 | 0.7496 | 0.0118 |
+| Fix the shared staging panel name collision and rerun the exact checks | 4249283 | 4234024 | 0 | 3072 | 4252355 | 1.9386 | 0.0147 |
+| Refresh per-stage prompt floors, numeric evidence and cost ledger | 174856 | 173633 | 0 | 175 | 175031 | 0.0862 | 0.0003 |
+| Total (elapsed) | 1948317995 | 1931918882 | 0 | 3758452 | 1952076447 | 1052.5111 | 11.1453 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -668,3 +681,5 @@ On all 3556 layer-steps of HTTP 1797594523, level 4 W2 (19) cache at horizons 80
 12:18 UTC. 1797596074 T4096 L5 final W2 scatter at 9245 µs, weighted sum completes at 10720. Sixteen weighted rows per worker per 128 rows, >10 µs each at the tail. Overlap the next row of 10×1536 bytes with current sum and retire the previous 2KiB output during the next sum. The 62.9 MB input costs at least 123 µs/chip, amid other traffic, barriers currently serialized. Ceiling ~1475 µs at the sum, ~0.3–0.6 ms at the layer after W2 overlap. Estimate 0.15 h. 1797596217 B8/16 selectors 0,1,9,13 exact. B16 times L5 597/597/595/596, L27 558/557/557/556, L61 578/576/575/576 µs. Only ~50 µs per full step, retest alongside capacity gains.
 
 12:19 UTC. 1797596241 intentionally disabled the resume cap. Single eviction twice, then two evictions twice, same first discrepancy on generated index 180 all four times. Replayed [448,545) on single vs [352,545) with the cap. Keep cap on. 1797596343 failed to compile the optional staged W1 path following a successful baseline. Two panel constants in one scope. Board wrapper initiated its post-unclean-exit reset. Rename only the staging constant and retest, estimate 0.03 h.
+
+12:21 UTC. Reprice the previously slower early-panel and read-ahead mixes after replacing 32 shared readers with 16. In 1797578847 the 32-worker schedule regressed T2048 7632→7712 µs under competing traffic. For 16, W1 input traffic falls by 201 MB. A 128-row release at 55 µs instead of after the last row at 900 µs could hide 845 µs of 1520. 1797596074 first sum at T4096 L5 4833 µs, exchange waits to 7028 for shared W2 and exposed last panel gap down to 684 µs. Test T513 and T2048 before introducing a 4096-row path. Estimate 0.06 h. Guarded CPU test command passed 108 model/serving checks and seven image manifest checks.
