@@ -38,6 +38,7 @@ def run(
     check_baseline,
     canonical,
     ordered_bits,
+    early_direct,
     paired,
     burst,
     lookahead,
@@ -129,6 +130,7 @@ def run(
         compact=compact,
         own_queries=own_queries,
         ordered_bits=ordered_bits,
+        early_direct=early_direct,
         paired=paired,
         burst=burst,
         lookahead=lookahead,
@@ -175,7 +177,11 @@ def run(
     else:
         assert all(torch.equal(ids[0], rank) for rank in ids[1:])
     if canonical:
-        sparse = ids[0][max(0, 2048 - prefix) : tokens]
+        if early_direct:
+            native = ids[0][max(0, 2048 - prefix) : max(0, min(tokens, 32768 - prefix))]
+            assert (native.sort(dim=-1).values.diff(dim=-1) > 0).all()
+        chronological_start = 32768 if early_direct else 2048
+        sparse = ids[0][max(0, chronological_start - prefix) : tokens]
         assert (sparse.diff(dim=-1) > 0).all()
     cache[slots[live]] = kv[live].bfloat16()
     keys[slots[live]] = ik[live].bfloat16()
@@ -280,6 +286,7 @@ def run(
             fabric=fabric,
             shards=2 if shards == 6 else shards // 2 if queries == 8 else shards,
             canonical=canonical,
+            early_direct=early_direct,
             refine=refine,
             metadata=state[0] if pad_to else None,
         )
@@ -326,6 +333,7 @@ def main():
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--ordered-bits", action="store_true")
+    parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
@@ -368,6 +376,7 @@ def main():
                 a.check_baseline,
                 a.canonical,
                 a.ordered_bits,
+                a.early_direct,
                 a.paired,
                 a.burst,
                 a.lookahead,

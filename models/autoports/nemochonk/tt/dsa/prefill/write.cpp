@@ -72,11 +72,11 @@ inline void exchange_short(uint32_t id, uint32_t first, uint32_t nr, uint32_t lo
 // query 0 with 2 and 1 with 3. In each pair, the locally owned row
 // starts at its final offset and its partner occupies the outgoing slot.
 // The lower shard is rounded upwards so both halves fit in either slot.
-static_assert(ALL_HEADS && SHARDS == 2 && QUERIES == 4 && TOKENS == EPOCH);
+static_assert(ALL_HEADS && LOCAL_ROWS == 2 && TOKENS == EPOCH);
 inline uint32_t row_base(uint32_t i) { return i % 2 ? get_write_ptr(CUTOFF) + 128 * 1024 : get_write_ptr(SORT); }
 
-inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
-    const auto mid = boundary(first + 4, 1);
+inline void exchange_scores(uint32_t id, uint32_t first, uint32_t count, uint32_t local) {
+    const auto mid = direct_mid(first + count);
     const auto hist = get_write_ptr(CUTOFF);
     const auto tmp = hist + 32768;
     const auto xy = get_arg_val<uint32_t>(9 + (id ^ 1));
@@ -89,11 +89,19 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
     };
     const auto mine = (id % 2) * 2;
     const auto theirs = 2 - mine;
-    const auto remote_hist = local + 2 * TOP * 4;
 #ifdef SPLIT_DIRECT
+    const auto remote_hist = histogram_base(local);
     const auto gate = words(get_semaphore(4));
     noc_semaphore_wait(gate, 1);
     invalidate_l1_cache();
+#else
+    const auto remote_hist = local + 2 * TOP * 4;
+#endif
+#ifdef EARLY_DIRECT
+    constexpr uint32_t offset = 1;
+    sync(offset);
+#else
+    constexpr uint32_t offset = 0;
 #endif
     // The peer's temporary buffer and upper ID slots stay idle throughout
     // score ingestion. Only receive once its complete row is available.
@@ -102,7 +110,7 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
         const auto outgoing = row_base(i) + (id % 2 ? 0 : mid * 4);
         noc_async_write(outgoing, peer(tmp), mid * 4);
         noc_async_write_barrier();
-        sync(1 + 2 * i);
+        sync(offset + 1 + 2 * i);
         noc_async_read(get_noc_addr(tmp), outgoing, mid * 4);
         auto local_counts = words(hist + (mine + i) * 8192);
         auto counts = words(remote_hist + i * 8192);
@@ -112,13 +120,13 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
         }
         noc_async_read_barrier();
         if (i == 0) {
-            sync(2);
+            sync(offset + 2);
         }
     }
     invalidate_l1_cache();
 #ifdef SPLIT_DIRECT
     noc_semaphore_set(gate, 2);
-    select_direct<0>(id, first, local, hist, get_write_ptr(SORT));
+    select_direct<0>(id, first, count, local, hist, get_write_ptr(SORT));
     noc_semaphore_wait(gate, 3);
     invalidate_l1_cache();
 #else
@@ -172,7 +180,7 @@ inline void index(
 #ifdef SHORT_DIRECT
             return row_base(r);
 #else
-            return row_base(r) + (r / 2) * boundary(origin + first + nr, 1) * 4;
+            return row_base(r) + (r / 2) * direct_mid(origin + first + nr) * 4;
 #endif
         }
 #endif
@@ -233,7 +241,7 @@ inline void index(
     if (direct)
 #endif
     {
-        const uint32_t step = direct && split_direct(origin + end, nr) ? 2 : 1;
+        const uint32_t step = direct && (SPLIT_INDEX_ROWS || split_direct(origin + end, nr)) ? 2 : 1;
         for (uint32_t base = 0; base < end;) {
             const auto begin = stamp();
             for (uint32_t r = 0; r < nr; r += step) {
@@ -474,8 +482,9 @@ void kernel_main() {
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto i = group_start(epoch, id);
         const auto nr = live_rows(i, id, live, rank);
-        const auto mine = i + rank * QUERIES;
-        const auto owned = rows(mine, QUERIES, live);
+        const auto s = scan(id, i + rank * QUERIES, start, live);
+        const auto mine = s.mine;
+        const auto owned = s.count;
         const bool sparse = owned && start + mine + owned > TOP;
         Counters perf;
         perf.entry = stamp();
@@ -483,14 +492,15 @@ void kernel_main() {
             cb_reserve_back(IDS, ID_PAGES);
             const auto dst_id = get_write_ptr(IDS);
             if (sparse) {
-                const auto end = start + mine + owned;
-                const auto lo = boundary(end, id % SHARDS);
-                const auto hi = boundary(end, id % SHARDS + 1);
+                const auto lo = s.lo;
+                const auto hi = s.hi;
                 const auto local = ALL_HEADS ? dst_id : dst_id + rank * LOCAL_ROWS * TOP * 4;
-#ifdef SHORT_DIRECT
-                const bool direct = end <= 32768;
+#ifdef EARLY_DIRECT
+                const bool direct = s.early;
+#elif defined(SHORT_DIRECT)
+                const bool direct = start + mine + owned <= 32768;
 #elif defined(DIRECT_MERGE)
-                const bool direct = owned == 4 && end <= 32768;
+                const bool direct = owned == 4 && start + mine + owned <= 32768;
 #else
                 constexpr bool direct = false;
 #endif
@@ -504,7 +514,7 @@ void kernel_main() {
 #ifdef SHORT_DIRECT
                     exchange_short(id, start + mine, owned, local);
 #else
-                    exchange_scores(id, start + mine, local);
+                    exchange_scores(id, start + mine, owned, local);
 #endif
                 }
 #endif

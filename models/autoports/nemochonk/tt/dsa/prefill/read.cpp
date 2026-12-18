@@ -121,8 +121,9 @@ void kernel_main() {
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
         const auto first = group_start(epoch, id);
-        const auto i = first + rank * QUERIES;
-        const auto nr = rows(i, QUERIES, live);
+        const auto s = scan(id, first + rank * QUERIES, start, live);
+        const auto i = s.mine;
+        const auto nr = s.count;
         const auto end = start + i + nr;
         const bool dense = grouped_dense(start, live);
         const uint32_t packed = rows(id * 8, 8, live);
@@ -153,8 +154,8 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(IQ_RM, 4);
             cb_push_back(WEIGHTS, 1);
-            const auto lo = boundary(end, id % SHARDS);
-            const auto hi = boundary(end, id % SHARDS + 1);
+            const auto lo = s.lo;
+            const auto hi = s.hi;
 #ifdef SPLIT_INDEX
             static_assert(QUERIES == 8 && CHUNK == 6144 && TOKENS <= EPOCH);
             uint32_t sizes[4] = {}, threshold[4] = {};
@@ -188,9 +189,9 @@ void kernel_main() {
             };
 #endif
 #ifdef SPLIT_DIRECT
-            const bool both = split_direct(end, nr);
+            const bool both = SPLIT_INDEX_ROWS ? s.early : split_direct(end, nr);
             const auto hist = get_read_ptr(CUTOFF);
-            uint32_t sizes[2] = {};
+            uint32_t odd_sizes[2] = {};
             if (both) {
                 clear(hist + 8192);
                 clear(hist + 24576);
@@ -199,14 +200,14 @@ void kernel_main() {
                 cb_wait_front(SECOND_LOGITS, 1);
                 invalidate_l1_cache();
                 const auto scores = words(get_read_ptr(SECOND_LOGITS));
-                for (uint32_t j = 0; j < 2; ++j) {
+                for (uint32_t j = 0; 1 + 2 * j < nr; ++j) {
 #ifdef SHORT_DIRECT
                     static_assert(QUERIES == 4 && SHARDS == 4);
                     const auto dst = get_read_ptr(SORT) + (1 + 2 * j) * 32768;
 #else
-                    const auto dst = hist + 131072 + j * boundary(end, 1) * 4;
+                    const auto dst = hist + 131072 + j * direct_mid(end) * 4;
 #endif
-                    add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, dst, hist, sizes[j]);
+                    add_scores(1 + j * 2, start + i - lo, k - lo, hi - lo, scores, dst, hist, odd_sizes[j]);
                 }
                 cb_pop_front(SECOND_LOGITS, 1);
             };
@@ -272,7 +273,7 @@ void kernel_main() {
 #ifdef PREFETCH_INDEX
                 // The preceding tile needs no more keys. Its compaction
                 // can run while the bank requests are in flight.
-                if (k >= lo + delay) {
+                if (!s.early && k >= lo + delay) {
                     for (uint32_t j = 0; j < step; j += 32) {
                         ingest(next);
                         next += 32;
@@ -300,23 +301,25 @@ void kernel_main() {
 #ifndef SHORT_DIRECT
                 noc_semaphore_wait(gate, 2);
                 invalidate_l1_cache();
-                select_direct<1>(id, start + i, get_read_ptr(IDS), hist, get_read_ptr(SORT));
+                select_direct<1>(id, start + i, nr, get_read_ptr(IDS), hist, get_read_ptr(SORT));
                 noc_semaphore_set(gate, 3);
 #endif
             }
 #endif
 #ifdef SPLIT_INDEX
-            for (; next < hi; next += 32) {
-                ingest(next);
-            }
-            noc_semaphore_set(words(get_semaphore(4)), 1);
+            if (!s.early) {
+                for (; next < hi; next += 32) {
+                    ingest(next);
+                }
+                noc_semaphore_set(words(get_semaphore(4)), 1);
 #ifdef SPLIT_MERGE
-            cb_wait_front(MERGE_READY, 1);
-            invalidate_l1_cache();
-            merge_rows<1>(id, start + i, nr, get_read_ptr(IDS));
-            cb_reserve_back(MERGE_DONE, 1);
-            cb_push_back(MERGE_DONE, 1);
+                cb_wait_front(MERGE_READY, 1);
+                invalidate_l1_cache();
+                merge_rows<1>(id, start + i, nr, get_read_ptr(IDS));
+                cb_reserve_back(MERGE_DONE, 1);
+                cb_push_back(MERGE_DONE, 1);
 #endif
+            }
 #endif
         }
         if (sparse) {

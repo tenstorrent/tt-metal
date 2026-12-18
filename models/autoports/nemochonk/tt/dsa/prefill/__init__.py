@@ -35,6 +35,7 @@ def bind(
     own_queries=False,
     canonical=False,
     ordered_bits=False,
+    early_direct=False,
     paired=False,
     burst=False,
     lookahead=False,
@@ -244,6 +245,13 @@ def bind(
     if full_stripe:
         assert not (prune or compact)
         cache_options.append(("FULL_STRIPE", "1"))
+    if early_direct:
+        assert canonical
+        cache_options.append(("EARLY_NATIVE", "1"))
+        if queries == 8:
+            assert own_queries and split_merge and prefetch_index and shards in (4, 6)
+            assert not (short_direct or direct or split_direct or probe)
+            cache_options.extend([("EARLY_DIRECT", "1"), ("DIRECT_MERGE", "1"), ("SPLIT_DIRECT", "1")])
     if ordered_bits:
         assert canonical
         cache_options.append(("ORDERED_BITS", "1"))

@@ -357,12 +357,10 @@ void kernel_main() {
         const bool dense = grouped_dense(start, live);
         const auto packed = rows(id * 8, 8, live);
         const auto nr = dense ? uint32_t(packed != 0) : live_rows(i, id, live, rank);
-        const auto mine = i + rank * QUERIES;
-        const auto end = start + mine + rows(mine, QUERIES, live);
-        if (mine < live && end > TOP) {
-            rank_scores(
-                boundary(end, id % SHARDS + 1) - boundary(end, id % SHARDS),
-                SPLIT_INDEX_ROWS || split_direct(end, rows(mine, QUERIES, live)));
+        const auto s = scan(id, i + rank * QUERIES, start, live);
+        const auto end = start + s.mine + s.count;
+        if (s.count && end > TOP) {
+            rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count));
         }
         for (uint32_t r = 0; r < nr; ++r) {
             const auto row = dense ? id * 8 + packed - 1 : query_row(i, id, r, rank);

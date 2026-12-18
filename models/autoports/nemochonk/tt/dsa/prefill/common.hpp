@@ -90,13 +90,35 @@ constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live, uint32_
     }
     return n;
 }
+constexpr uint32_t direct_mid(uint32_t count) { return (count + 63) / 64 * 32; }
 constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 #ifdef DIRECT_MERGE
     if (QUERIES == 4 && SHARDS == 2 && count <= 32768 && index == 1) {
-        return (count + 63) / 64 * 32;
+        return direct_mid(count);
     }
 #endif
     return index == SHARDS ? count : ((count + 31) / 32) * index / SHARDS * 32;
+}
+// A six-worker group owns four pairs of output rows, in the same
+// order as two consecutive four-query, two-worker groups.
+struct Scan {
+    uint32_t mine, count, lo, hi;
+    bool early;
+};
+constexpr Scan scan(uint32_t id, uint32_t first, uint32_t start, uint32_t live) {
+    const auto n = rows(first, QUERIES, live);
+    const auto end = start + first + n;
+#ifdef EARLY_DIRECT
+    static_assert(ALL_HEADS && QUERIES == 8 && LOCAL_ROWS == 2 && SHARDS % 2 == 0);
+    if (end <= 32768) {
+        const auto sub = first + (id % SHARDS / 2) * 4;
+        const auto count = owns_heads(id) ? rows(sub, 4, first + n) : 0u;
+        const auto last = start + sub + count;
+        const auto mid = direct_mid(last);
+        return {sub, count, id % 2 ? mid : 0u, id % 2 ? last : mid, true};
+    }
+#endif
+    return {first, n, boundary(end, id % SHARDS), boundary(end, id % SHARDS + 1), false};
 }
 constexpr uint32_t RANK_ARG = 10 + WORKERS;
 constexpr uint32_t SENDER_ARG = 11 + WORKERS;

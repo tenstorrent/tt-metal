@@ -67,6 +67,11 @@ inline void digit_pass(uint32_t src, uint32_t dst, uint32_t histogram, uint32_t 
 }
 
 inline void sort_row(uint32_t ids, uint32_t scratch, uint32_t last) {
+#ifdef EARLY_NATIVE
+    if (last < 32768) {
+        return;
+    }
+#endif
 #ifdef ORDERED_BITS
     if (last < 131072) {
         // A winner appears once. Mark its bit, then enumerate set bits
@@ -266,11 +271,23 @@ inline void select(
 #if defined(SPLIT_DIRECT) && !defined(SHORT_DIRECT)
 // The two direct rows have at most 32768 scores apiece. Their
 // candidate positions fit in uint16_t, leaving room for both passes.
+inline uint32_t histogram_base(uint32_t local) {
+#ifdef EARLY_DIRECT
+    // The eight-query layout has only two ID slots. The input IK
+    // aliases are drained by both peers before these writes start.
+    return get_read_ptr(DATA);
+#else
+    return local + 2 * TOP * 4;
+#endif
+}
 template <uint32_t Half>
-inline void select_direct(uint32_t id, uint32_t first, uint32_t local, uint32_t hist, uint32_t data) {
-    static_assert(ALL_HEADS && SHARDS == 2 && QUERIES == 4 && TOKENS == EPOCH);
+inline void select_direct(uint32_t id, uint32_t first, uint32_t count, uint32_t local, uint32_t hist, uint32_t data) {
+    static_assert(ALL_HEADS && LOCAL_ROWS == 2 && TOKENS == EPOCH);
     const auto row = (id % 2) * 2 + Half;
-    const auto counts = local + (2 + Half) * TOP * 4;
+    if (row >= count) {
+        return;
+    }
+    const auto counts = histogram_base(local) + Half * TOP * 4;
     const auto keys = Half ? hist + 128 * 1024 : data;
     select<true, false, uint16_t>(keys, local + Half * TOP * 4, hist + Half * 65536, first + row + 1, 0, counts, true);
 }

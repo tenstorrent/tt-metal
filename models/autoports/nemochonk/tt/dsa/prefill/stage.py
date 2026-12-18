@@ -39,6 +39,7 @@ class DSA:
     compact = False
     canonical = False
     ordered_bits = False
+    early_direct = False
     paired = False
     burst = False
     lookahead = False
@@ -109,7 +110,11 @@ class DSA:
         assert self.cache is not None
         hybrid = self.hybrid or self.hybrid_native
         canonical = self.canonical or self.hybrid
-        options = dict(canonical=canonical, ordered_bits=self.ordered_bits and canonical)
+        options = dict(
+            canonical=canonical,
+            ordered_bits=self.ordered_bits and canonical,
+            early_direct=self.early_direct and canonical,
+        )
         context = self.cache[1].shape[-1] * self.cache[-1]
         sharing = self.sharing
         if sharing == "auto":

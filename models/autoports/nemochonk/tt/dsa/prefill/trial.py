@@ -25,6 +25,7 @@ def main():
         "own_queries",
         "canonical",
         "ordered_bits",
+        "early_direct",
         "paired",
         "burst",
         "lookahead",
