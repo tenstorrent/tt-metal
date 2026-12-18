@@ -1090,5 +1090,46 @@ TEST(CacheLayoutModel, CPU_LayerAliasesRoundTrip) {
     EXPECT_EQ(first_table_difference(to_chunk_map(model), to_chunk_map(imported)), std::nullopt);
 }
 
+// --- Values to_chunk_map rejects instead of looping, dividing by zero or overlapping chunks ---
+TEST(ToChunkMap, CPU_AZeroPositionStepIsRejected) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    model.geometry.position_step = 0;  // what a protobuf model without the field reads as
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_AZeroKChunkSizeIsRejected) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    model.caches.front().policy.k_chunk_size = KChunkSize{0};
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_TheNaturalSchemePagesByItsShardBlock) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    model.caches.front().policy.k_chunk_size = KChunkSize{4 * kTileLocal};  // four positions would share a page
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_AnAliasMustNotBeALayerAnotherStageHolds) {
+    CacheLayoutModel model = aliased_model();
+    second_stage_k_h0(model).layer_aliases = {{1, 4}};  // layer 1 is the first stage's own
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_AShardDimCountedFromTheBackIsTheSameAxis) {
+    const CacheLayoutModel model = m3_prefill_model(kTwoStages);
+    CacheLayoutModel from_the_back = model;
+    for (CacheConfig& cache : from_the_back.caches) {
+        const int rank = static_cast<int>(cache.spec.tensor.logical_shape().rank());
+        auto placements = cache.topology.placements();
+        for (auto& placement : placements) {
+            if (auto* shard = std::get_if<MeshMapperConfig::Shard>(&placement)) {
+                shard->dim -= rank;
+            }
+        }
+        cache.topology = TensorTopology(cache.topology.distribution_shape(), placements, cache.topology.mesh_coords());
+    }
+    EXPECT_EQ(first_table_difference(to_chunk_map(model), to_chunk_map(from_the_back)), std::nullopt);
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation

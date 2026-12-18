@@ -49,6 +49,14 @@ def _export(export, value, path):
     os.replace(tmp, path)
 
 
+def _remove_stale_model(model_path):
+    """Removes a model an earlier run wrote, which does not describe the table published now."""
+    try:
+        os.remove(model_path)
+    except FileNotFoundError:
+        pass
+
+
 def _derived_table(model, hosts):
     table = disaggregation.to_chunk_map(model)
     for fid, host_name in hosts:
@@ -90,6 +98,7 @@ def publish_kv_chunk_table(*, path, walk, layout_model, hosts, enable_env, model
 
     walked = walk()
     if model is None:
+        _remove_stale_model(model_path)
         logger.info(
             f"[migration] {model_name} cache layout model not derived ({not_derivable}); the walked table stands alone"
         )
@@ -104,6 +113,7 @@ def publish_kv_chunk_table(*, path, walk, layout_model, hosts, enable_env, model
                 f"{model_path}"
             )
         else:
+            _remove_stale_model(model_path)
             logger.error(
                 f"[migration] the KV chunk table derived from the {model_name} cache layout model differs from the "
                 f"walked table at {difference}; publishing the walked table without the model"

@@ -97,12 +97,16 @@ Derived derive(const CacheConfig& config) {
         ms.mesh_size());
     for (size_t i = 0; i < placements.size(); ++i) {
         if (const auto* s = std::get_if<MeshMapperConfig::Shard>(&placements[i])) {
-            if (seq.has_value() && static_cast<uint32_t>(s->dim) == *seq) {
+            // A Shard dim may count from the back (-2), as mesh mappers accept it.
+            const int rank = static_cast<int>(shape.rank());
+            const int dim = s->dim < 0 ? s->dim + rank : s->dim;
+            TT_FATAL(dim >= 0 && dim < rank, "TensorTopology shards dim {} of a rank-{} tensor", s->dim, rank);
+            if (seq.has_value() && static_cast<uint32_t>(dim) == *seq) {
                 d.seq_mesh_axes.push_back(static_cast<uint32_t>(i));
                 d.sp_dim *= ms[static_cast<int>(i)];
             } else {
                 d.head_mesh_axis = static_cast<uint32_t>(i);
-                d.head_axis = static_cast<uint32_t>(s->dim);
+                d.head_axis = static_cast<uint32_t>(dim);
             }
         }
     }
@@ -111,6 +115,77 @@ Derived derive(const CacheConfig& config) {
         d.n_heads_per_dev = std::max(1u, d.n_heads / ms[static_cast<int>(*d.head_mesh_axis)]);
     }
     return d;
+}
+
+// Rejects the policy and geometry values locate_one would divide by zero on, or that make chunks overlap.
+void validate(const CacheConfig& config, const Derived& d, const MapGeometry& geom) {
+    const GenerationPolicy& policy = config.policy;
+    const uint32_t kcs = policy.k_chunk_size.get();
+    TT_FATAL(d.num_banks > 0, "to_chunk_map: cache '{}' is on an arch with no DRAM banks", config.name);
+    TT_FATAL(kcs > 0, "to_chunk_map: cache '{}' has a k_chunk_size of 0", config.name);
+    const uint32_t per_dev_seq = geom.max_seq_len / d.sp_dim;
+    TT_FATAL(
+        per_dev_seq > 0,
+        "to_chunk_map: cache '{}' shards a sequence of {} tokens over {} devices",
+        config.name,
+        geom.max_seq_len,
+        d.sp_dim);
+    const uint32_t bph = policy.banks_per_head.get() ? policy.banks_per_head.get() : d.num_banks;
+    switch (policy.bank_scheme) {
+        case BankScheme::Natural:
+            // A page is one shard block: its index counts k_chunk_size tokens, its stride one block's bytes.
+            TT_FATAL(
+                kcs == d.tpc,
+                "to_chunk_map: cache '{}' uses the Natural scheme with a k_chunk_size of {}, which must be its "
+                "shard's {}-token block or its chunks overlap",
+                config.name,
+                kcs,
+                d.tpc);
+            break;
+        case BankScheme::MlaShard: {
+            const uint32_t dcs =
+                policy.device_chunk_size.has_value() ? policy.device_chunk_size->get() : kcs * d.num_banks;
+            TT_FATAL(dcs > 0, "to_chunk_map: cache '{}' has a device_chunk_size of 0", config.name);
+            break;
+        }
+        case BankScheme::BlockCyclic:
+            TT_FATAL(
+                per_dev_seq >= kcs,
+                "to_chunk_map: cache '{}' holds {} tokens a device, less than one k_chunk_size block of {}",
+                config.name,
+                per_dev_seq,
+                kcs);
+            break;
+        case BankScheme::Block: {
+            const uint32_t seq_tiles = config.spec.tensor.logical_shape()[static_cast<int>(d.seq_axis)] / TILE_WIDTH;
+            TT_FATAL(
+                seq_tiles >= bph,
+                "to_chunk_map: cache '{}' splits {} sequence tile rows over {} banks a head",
+                config.name,
+                seq_tiles,
+                bph);
+            break;
+        }
+        case BankScheme::Cyclic:
+            TT_FATAL(
+                kcs >= TILE_WIDTH,
+                "to_chunk_map: cache '{}' has a k_chunk_size of {}, less than one {}-token tile row",
+                config.name,
+                kcs,
+                TILE_WIDTH);
+            break;
+    }
+}
+
+// Entry `index` of the bank permutation; a policy that fans out over more banks than the arch has is an error.
+uint32_t bank_at(const std::vector<uint32_t>& banks, uint32_t index) {
+    TT_FATAL(
+        index < banks.size(),
+        "to_chunk_map: bank index {} is past the {} DRAM banks (check banks_per_head, num_blocks, heads per "
+        "device and the sequence length)",
+        index,
+        banks.size());
+    return banks[index];
 }
 
 // A single resolved chunk: physical bank + per-bank offset + the seq/head shard indices that own it.
@@ -190,7 +265,7 @@ Located locate_one(
         const uint32_t num_banks = std::min(bph, n_blocks_dev);
         const uint32_t blocks_per_bank = n_blocks_dev / num_banks;
         const uint32_t global_block = slot * blocks_per_bank * num_banks + local_position / block;
-        const uint32_t bank_id = banks[global_block % num_banks];
+        const uint32_t bank_id = bank_at(banks, global_block % num_banks);
         const uint32_t local_block = global_block / num_banks;
         const uint32_t tile_row = (local_block * block + (local_position % block)) / TILE_WIDTH;
         const uint64_t off = base + static_cast<uint64_t>(tile_row) * idx_row_bytes;
@@ -218,7 +293,7 @@ Located locate_one(
             bank_slice = tile_row / st_pb;
             within = tile_row % st_pb;
         }
-        const uint32_t bank_id = banks[local_head * bph + bank_slice];
+        const uint32_t bank_id = bank_at(banks, local_head * bph + bank_slice);
         const uint64_t off =
             base + static_cast<uint64_t>(slot) * st_pb * row_bytes + static_cast<uint64_t>(within) * row_bytes;
         return {bank_id, off, 0, h / d.n_heads_per_dev};
@@ -242,7 +317,7 @@ Located locate_one(
     // the OPTIMAL perm here (this branch is the bank_order == Optimal case).
     const uint32_t nblk = policy.num_blocks ? policy.num_blocks : d.num_banks;
     const uint32_t chunk_idx = local_pos / tpc_page;
-    const uint32_t bank_id = banks[chunk_idx % nblk];
+    const uint32_t bank_id = bank_at(banks, chunk_idx % nblk);
     const uint32_t within_bank = chunk_idx / nblk;
     const uint32_t slot_size_b = (per_dev_seq / tpc_page * csb) / nblk;
     const uint32_t eff_slot = geom.num_slots > 1 ? slot : 0;
@@ -298,6 +373,7 @@ KvChunkAddressTable to_chunk_map(
     const MeshShape& mesh_shape,
     const MapGeometry& geometry) {
     TT_FATAL(!configs.empty(), "to_chunk_map requires at least one cache config");
+    TT_FATAL(geometry.position_step > 0, "to_chunk_map: the geometry's position_step is 0");
     const bool named = !configs.front().name.empty();
 
     std::vector<Derived> derived;
@@ -307,6 +383,8 @@ KvChunkAddressTable to_chunk_map(
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> held_layers;
     std::map<std::string, uint32_t> table_config_of_name;
     std::vector<uint32_t> table_config_of(configs.size());
+    // The alias layers each table config publishes, to check against every cache sharing the config.
+    std::vector<std::vector<uint32_t>> alias_layers;
     for (uint32_t cfg = 0; cfg < configs.size(); ++cfg) {
         const CacheConfig& config = configs[cfg];
         TT_FATAL(config.name.empty() != named, "to_chunk_map: cache config names must be all empty or all set");
@@ -354,6 +432,7 @@ KvChunkAddressTable to_chunk_map(
                                                ? published_layers_in(config.layers, config.first_layer, end_layer)
                                                : cache_layers;
         Derived d = derive(config);
+        validate(config, d, geometry);
         const bool layers_folded =
             held_layers_count > 1 && config.spec.tensor.logical_shape()[0] == geometry.num_slots * held_layers_count;
         TT_FATAL(
@@ -401,6 +480,7 @@ KvChunkAddressTable to_chunk_map(
         if (id == table_configs.size()) {
             table_configs.push_back(table_config);
             held_layers.emplace_back();
+            alias_layers.emplace_back();
         }
         for (const auto& [first, end] : held_layers[id]) {
             TT_FATAL(
@@ -411,7 +491,28 @@ KvChunkAddressTable to_chunk_map(
                 std::min(end, end_layer));
         }
         held_layers[id].emplace_back(config.first_layer, end_layer);
+        for (const auto& [alias, source] : config.layer_aliases) {
+            alias_layers[id].push_back(alias);
+        }
         table_config_of[cfg] = id;
+    }
+    // An alias layer must be no other cache's held or alias layer, or one would overwrite the other's rows.
+    for (uint32_t id = 0; id < alias_layers.size(); ++id) {
+        std::sort(alias_layers[id].begin(), alias_layers[id].end());
+        TT_FATAL(
+            std::adjacent_find(alias_layers[id].begin(), alias_layers[id].end()) == alias_layers[id].end(),
+            "to_chunk_map: two caches of one table config alias the same layer");
+        for (uint32_t alias : alias_layers[id]) {
+            for (const auto& [first, end] : held_layers[id]) {
+                TT_FATAL(
+                    alias < first || alias >= end,
+                    "to_chunk_map: layer {} is an alias in one cache and held in [{}, {}) by another of its table "
+                    "config",
+                    alias,
+                    first,
+                    end);
+            }
+        }
     }
 
     std::map<std::string, KvChunkAddressTableConfig> by_name;
@@ -465,6 +566,15 @@ KvChunkAddressTable to_chunk_map(
                             locate_one(spec, policy, d, head, cache_row_layer, pos, slot, config.base_addr, geometry);
                         const DeviceGroupIndex grp =
                             table.add_device_group(device_group(config.topology, d, loc, cache_mesh, mesh_shape));
+                        TT_FATAL(
+                            loc.offset <= 0xFFFFFFFFull,
+                            "to_chunk_map: cache '{}' layer {} slot {} position {} is at offset {:#x}, past a "
+                            "bank's 32-bit local address",
+                            config.name,
+                            layer,
+                            slot,
+                            pos,
+                            loc.offset);
                         const uint64_t noc_addr = (static_cast<uint64_t>(loc.bank_id) << 32) | addr_local(loc.offset);
                         const bool fanned = per_head && !config.head.has_value();
                         const uint32_t map_slot = fanned ? (h * geometry.num_slots + slot) : slot;
