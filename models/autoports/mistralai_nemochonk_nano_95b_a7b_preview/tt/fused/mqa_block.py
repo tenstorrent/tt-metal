@@ -379,7 +379,12 @@ class MqaMixerFused:
         n_idx, n_qkv = entries
 
         # wo: [3072, 1024] per chip -> z[parity] slots + CCL
-        cc = self.ccl = LineAllGather(prog, ccl_core, hub)
+        # the MQA role's own CCL holds a connection on fabric link 0 for the whole program (opened at its start);
+        # two workers on one EDM sender channel deadlocked (card: main CCL on both chips + MQA CCL on one waiting)
+        from .mesh import line
+
+        assert line(mesh).links > 1, "fused MQA mixer: needs a second fabric link for the sublayer all-reduce"
+        cc = self.ccl = LineAllGather(prog, ccl_core, hub, link=1)
         wo_c = [w["wo"][:, c * 1024:(c + 1) * 1024].contiguous() for c in range(TP)]
         nz = D // 32
         base, extra = divmod(nz, S)
