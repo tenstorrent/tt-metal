@@ -217,7 +217,9 @@ void kernel_main() {
             cb_reserve_back(cb_kv, 32);
             for (uint32_t i = 0; i < nc; ++i) {
                 cb_wait_front(cb_kvrm, 16);
-                tilize_block(cb_kvrm, 16, cb_kv);
+                // tilize_block packs out of order at output_tile_index + t: tile 16 i explicitly (the default 0 made
+                // the second key tile of an update overwrite the first, leaving stale L1 in tiles 16..31: job sp_t10)
+                tilize_block(cb_kvrm, 16, cb_kv, 0, 16 * i);
                 cb_pop_front(cb_kvrm, 16);
             }
             cb_push_back(cb_kv, 32);

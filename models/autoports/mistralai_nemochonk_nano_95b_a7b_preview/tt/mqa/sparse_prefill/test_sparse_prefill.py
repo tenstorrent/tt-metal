@@ -184,6 +184,35 @@ def run_case(mesh, W, name, L, start, seed):
         dm = (md - mh).abs()
         print(f"DBG {name} chip {c} unit0: m max|d| {float(dm.max()):.3g} l dev/host {ld[:4].tolist()} {lh[:4].tolist()} "
               f"m {md[:2].tolist()} {mh[:2].tolist()}", flush=True)
+    # debug: per-chip flash partials (unnormalized O_c, l_c) vs host with the device's own m_c, units 0, mid, last
+    nu_ = 2 * (Tp // 32)
+    for c in range(nd):
+        od_ = ttnn.to_torch(ttnn.get_device_tensors(keep["o"])[c]).float()[0, 0]
+        md_ = ttnn.to_torch(ttnn.get_device_tensors(keep["m"])[c]).float()[0, 0, :, 0]
+        ld_ = ttnn.to_torch(ttnn.get_device_tensors(keep["l"])[c]).float()[0, 0, :, 0]
+        for u in sorted({0, nu_ // 2, nu_ - 1}):
+            lr, lh_, orr, oh_ = [], [], [], []
+            for qq in range(16):
+                r = 16 * u + qq
+                if not (a <= r < a + nv):
+                    continue
+                s_ = sel[r]
+                s_ = s_[((s_ % B) // 32) == c]
+                if len(s_) == 0:
+                    continue
+                rows_ = slice(r * 16, r * 16 + 16)
+                att = (q[r].reshape(16, 256) @ kvd[s_, :256].T) / 16.0
+                e = (att - md_[rows_, None]).exp()
+                lh_.append(e.sum(-1))
+                lr.append(ld_[rows_])
+                oh_.append(e @ kvd[s_, 256:])
+                orr.append(od_[rows_])
+            if not lr:
+                continue
+            lr, lh_, orr, oh_ = torch.cat(lr), torch.cat(lh_), torch.cat(orr), torch.cat(oh_)
+            print(f"DBG {name} chip {c} unit {u} partials vs host (device m): l ratio mean {float((lr / lh_).mean()):.5f} "
+                  f"min {float((lr / lh_).min()):.5f} max {float((lr / lh_).max()):.5f}; O gain {gain(orr, oh_):.5f} "
+                  f"pcc {pcc(orr, oh_):.6f}; O/l gain {gain(orr / lr[:, None], oh_ / lh_[:, None]):.5f}", flush=True)
     # debug: device histograms of the passes vs host histograms (fp32 scores from device keys) for a few rows
     chip_of = (torch.arange(L) % B) // 32
     hs = [ttnn.to_torch(ttnn.get_device_tensors(hh)[0]).float() for hh in keep["hists"]]  # [1, nd, Tp, 32]
