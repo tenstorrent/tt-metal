@@ -7,6 +7,7 @@ Prints the first differing position per row.
   python -m models.autoports.google_gemma_4_12b_it.tests.test_decode_rows --texts agentic code --steps 300
 """
 import argparse
+import sys
 import time
 
 import torch
@@ -100,7 +101,8 @@ def main():
     finally:
         ttnn.close_device(dev)
     print("PASS" if ok else "FAIL", flush=True)
+    return ok
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)

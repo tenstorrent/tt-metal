@@ -558,7 +558,7 @@ class AttnStage:
             int(os.environ.get("ATTN_SNAKE", "0") == "1"),
             (2 if os.environ.get("ATTN_DYN_FAKE") == "1" else 1)
             * int(
-                os.environ.get("ATTN_DYN", "0") in ("1", "f" if full else "s")
+                os.environ.get("ATTN_DYN", "1") in ("1", "f" if full else "s")
             ),  # 1 all, s sliding, f full; FAKE: static pieces through the DYN hand-over (test)
         ]
         src = lambda n: os.path.join(KDIR, n)
