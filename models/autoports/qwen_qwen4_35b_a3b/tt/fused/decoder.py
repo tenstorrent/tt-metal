@@ -52,9 +52,14 @@ class Qwen4Decoder:
                     sh, L, li, B, state.gdn_rec[li], state.gdn_conv[li], self.hx[cur], self.hx[1 - cur], **kw
                 )
             else:
-                if qsa_factory is None:
-                    raise NotImplementedError(f"layer {li} is QSA: pass qsa_factory")
-                p = qsa_factory(sh, L, li, B, self.hx[cur], self.hx[1 - cur], state)
+                if qsa_factory is not None:
+                    p = qsa_factory(sh, L, li, B, self.hx[cur], self.hx[1 - cur], state)
+                else:
+                    from tt.fused.qsa_layer import QsaAttnLayer
+
+                    # the last QSA layer of the step advances the device positions (no host write per step)
+                    last_qsa = max(i for i in range(n_layers) if cfg.layer_types[i] != "linear_attention")
+                    p = QsaAttnLayer(sh, L, li, B, self.hx[cur], self.hx[1 - cur], state, advance=li == last_qsa)
             seq.append((f"L{li}.attn", lambda p=p: p.run(0)))
             cur ^= 1
             p = MoeLayer(sh, L, li, B, self.hx[cur], self.hx[1 - cur], forced_ids=torch.zeros(B, 8) if forced else None)
