@@ -301,6 +301,111 @@ def test_quasar_softmax_program_cache_reuse(device):
         _run_softmax(device, (1, 1, 64, 256), numeric_stable=True)
 
 
+# The staged kernel reduces the max a block at a time, and the reduce unpack does not wrap its tile index at the
+# end of the ring. With a padded last dim the masked tile is consumed first, so the blocks behind it must stay
+# aligned to the ring: 383 wide is 12 tiles in blocks of 4 on an 8-tile ring, 319 is 10 in blocks of 2 on 4, 257
+# is 9 in blocks of 3 on 6. A read past the ring's end corrupts the max; with inputs near -100 a wrong max of 0 or
+# more underflows every exp.
+@pytest.mark.parametrize("width", [383, 319, 257])
+@pytest.mark.parametrize("rows", [1, 4])  # one compute unit, and four on strided rings
+def test_quasar_softmax_staged_masked_max_stays_in_ring(device, monkeypatch, width, rows):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    monkeypatch.setenv("TTNN_QSR_SOFTMAX_RESIDENT", "exps")
+    torch.manual_seed(0)
+    for _ in range(2):  # the second row group starts half a ring further on
+        _run_softmax(device, (1, 1, 32 * rows, width), numeric_stable=True, offset=-100.0)
+
+
+# Long rows through the staged kernel: its row sum accumulates in a 32-bit Dest past 64 tiles whatever the config
+# asks for (see test_quasar_softmax_long_row_sum for what a bf16 sum does).
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True])
+@pytest.mark.parametrize("spread", [0.0, 0.1])
+def test_quasar_softmax_staged_long_row_sum(device, monkeypatch, fp32_dest_acc_en, spread):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    monkeypatch.setenv("TTNN_QSR_SOFTMAX_RESIDENT", "exps")
+    torch.manual_seed(0)
+    x = (torch.randn((1, 1, 32, 9600)) * spread).bfloat16()
+    cfg = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=True, fp32_dest_acc_en=fp32_dest_acc_en
+    )
+    tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.experimental.quasar.softmax(tx, dim=-1, numeric_stable=True, compute_kernel_config=cfg)
+    _assert_rows_sum_to_one(ttnn.to_torch(out).float(), 0.01)
+
+
+# ---- L1 budget of the staged kernel's row-sized rings ----
+
+_L1_MARGIN_BYTES = 64 * 1024  # the factory's margin for L1 users that are not rings
+
+
+# Tiles per row (a multiple of 4) for which the rings of a four-compute-unit node that keeps the exps resident
+# take about `ring_bytes` of L1 under the default config. Per compute unit: Nt exps tiles, 18 more bf16 tiles
+# (in 8, scaler 1, max 1, out 8) and five Float32 accumulator tiles.
+def _staged_row_tiles(ring_bytes):
+    per_unit_tiles = ring_bytes // (4 * 2048)
+    return (per_unit_tiles - 18 - 2 * 5) // 4 * 4
+
+
+def _softmax_four_rows(device, tiles, x=None):
+    if x is None:
+        x = torch.randn((1, 1, 128, 32 * tiles), dtype=torch.bfloat16)
+    tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.to_torch(ttnn.experimental.quasar.softmax(tx, dim=-1)).float()
+    torch.testing.assert_close(out, torch.softmax(x.float(), dim=-1), rtol=0.02, atol=0.002)
+    return x
+
+
+# The reserved L1_SMALL region is not L1 the rings may use, whether or not it holds tensors. The row here is
+# sized so that its resident exps fit below the physical end of L1 but not below the L1_SMALL region: the op must
+# fall back to the streamed kernel, i.e. resolve "exps" to the program that "none" asks for.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 262144}], indirect=True)
+def test_quasar_softmax_l1_budget_excludes_l1_small(device, device_params, monkeypatch):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    bank_bytes = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+    tiles = _staged_row_tiles(bank_bytes - _L1_MARGIN_BYTES + device_params["l1_small_size"] // 2)
+    assert tiles > 64
+    entries = device.num_program_cache_entries()
+    monkeypatch.setenv("TTNN_QSR_SOFTMAX_RESIDENT", "exps")
+    x = _softmax_four_rows(device, tiles)
+    monkeypatch.setenv("TTNN_QSR_SOFTMAX_RESIDENT", "none")
+    _softmax_four_rows(device, tiles, x)
+    assert device.num_program_cache_entries() == entries + 1
+
+
+# The residency a call resolves to depends on the L1 that is free when it is made, so it is part of the cache
+# key: once an L1 tensor takes the space the resident exps needed, the same call must build the streamed
+# program instead of reusing the cached rings.
+def test_quasar_softmax_program_cache_follows_l1_pressure(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    bank_bytes = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
+    pressure_bytes = 512 * 1024  # per bank
+    tiles = _staged_row_tiles(bank_bytes - _L1_MARGIN_BYTES - pressure_bytes // 2)
+    assert tiles > 64
+    entries = device.num_program_cache_entries()
+    x = _softmax_four_rows(device, tiles)
+    assert device.num_program_cache_entries() == entries + 1
+    _softmax_four_rows(device, tiles, x)
+    assert device.num_program_cache_entries() == entries + 1  # nothing changed: a cache hit
+
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+    pressure = ttnn.from_torch(
+        torch.zeros((1, 1, 32, 32 * (pressure_bytes * num_banks // 2048)), dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    assert ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_free_per_bank <= bank_bytes - pressure_bytes
+    _softmax_four_rows(device, tiles, x)
+    assert device.num_program_cache_entries() == entries + 2
+    ttnn.deallocate(pressure)
+
+
 # ---- contract rejections (host-side validation, run on every arch) ----
 
 

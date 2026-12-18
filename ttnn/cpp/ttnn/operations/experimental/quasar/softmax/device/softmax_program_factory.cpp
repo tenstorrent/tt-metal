@@ -23,6 +23,7 @@
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 namespace ttnn::prim::qsr {
 
@@ -82,16 +83,61 @@ constexpr const char* KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/quasar
 // rotation. The plan is an op attribute (ThreadPlan, see common/thread_plan.hpp); the host entry reads the
 // TTNN_QSR_SOFTMAX_THREADS override.
 
-}  // namespace CMAKE_UNIQUE_NAMESPACE
-}  // namespace
+// One work unit: the nodes that run one thread plan, and what their compute units keep resident.
+struct UnitPlan {
+    std::string suffix;
+    ThreadPlan threads;
+    std::vector<NodeRows> nodes;
+    SoftmaxResident mode = SoftmaxResident::None;  // resolved: never Auto
+};
 
-ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_artifacts(
-    const SoftmaxParams& operation_attributes, const SoftmaxInputs& tensor_args, Tensor& tensor_return_value) {
-    using namespace CMAKE_UNIQUE_NAMESPACE;
+// Everything the program is built from. It depends on the attributes, the input and, through the residency of
+// each work unit, on the L1 that is free when it is made; so it is made once to key the program cache
+// (SoftmaxProgramFactory::select_residency) and once more to build the program.
+struct SoftmaxPlan {
+    bool stable = true;
+    bool dim_h = false;
+    uint32_t Wt = 0;
+    uint32_t Nt = 0;
+    uint32_t num_pad = 0;
+    bool mask_padded = false;
+    bool math_approx_mode = false;
+    bool fp32_dest_acc_en = false;
+    bool fp32_sfpu_pre_exp = false;
+    bool fp32_sfpu_post_exp = false;
+    uint32_t stream_window = 0;
+    uint32_t block_size = 0;
+    tt::DataFormat in_df = tt::DataFormat::Invalid;
+    tt::DataFormat out_df = tt::DataFormat::Invalid;
+    tt::DataFormat acc_df = tt::DataFormat::Invalid;
+    tt::DataFormat bulk_df = tt::DataFormat::Invalid;
+    tt::DataFormat scaler_df = tt::DataFormat::Invalid;
+    tt::DataFormat mask_df = tt::DataFormat::Invalid;
+    Tile tile;
+    std::vector<UnitPlan> units;
+
+    uint32_t tile_bytes(tt::DataFormat df) const { return tile.get_tile_size(df); }
+    // Per-compute-unit capacity of dfb::in and dfb::exps under a residency mode.
+    uint32_t in_window_of(SoftmaxResident mode) const { return mode == SoftmaxResident::Row ? 2 * Nt : stream_window; }
+    uint32_t exps_entries_of(SoftmaxResident mode) const { return mode == SoftmaxResident::None ? 2 * block_size : Nt; }
+    // L1 bytes of the rings of one node running C compute units under a residency mode.
+    uint64_t l1_bytes_of(SoftmaxResident mode, uint32_t C) const {
+        auto ring_bytes = [&](tt::DataFormat df, uint32_t capacity_per_thread) {
+            return static_cast<uint64_t>(tile_bytes(df)) * capacity_per_thread * C;
+        };
+        uint64_t bytes = ring_bytes(in_df, in_window_of(mode)) + ring_bytes(scaler_df, 1) + ring_bytes(bulk_df, 1) +
+                         ring_bytes(bulk_df, exps_entries_of(mode)) + ring_bytes(acc_df, 2 + 2 + 1) +
+                         ring_bytes(out_df, stream_window);
+        if (mask_padded) {
+            bytes += 2 * ring_bytes(mask_df, 1);
+        }
+        return bytes;
+    }
+};
+
+SoftmaxPlan make_plan(const SoftmaxParams& operation_attributes, const Tensor& input) {
     using namespace tt::constants;
 
-    const Tensor& input = tensor_args.input;
-    const Tensor& output = tensor_return_value;
     auto* device = input.device();
     const ThreadPlan& threads = operation_attributes.threads;
     const bool stable = operation_attributes.numeric_stable;
@@ -148,7 +194,8 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     // fp32_dest_acc_en keeps them in Float32. Intermediates never use an MX format (the unpacker expands MX
     // to Float16_b, the packer converts back only for the MX output ring).
     const tt::DataFormat in_df = datatype_to_dataformat_converter(input.dtype());
-    const tt::DataFormat out_df = datatype_to_dataformat_converter(output.dtype());
+    // The output keeps the input's dtype (compute_output_specs).
+    const tt::DataFormat out_df = in_df;
     // A FLOAT32 input runs on the SFPU in an fp32 Dest (the FPU would read it through TF32 source registers), so
     // all of its rings are Float32. Without fast_and_approximate_mode the steps after exp stay on the SFPU too.
     const bool fp32_sfpu_pre_exp = in_df == tt::DataFormat::Float32;
@@ -161,7 +208,6 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     const tt::DataFormat scaler_df = tt::DataFormat::Float16_b;  // the reader fills a bf16 tile
     const tt::DataFormat mask_df = tt::DataFormat::Float16_b;    // likewise; the masked tile is packed at bf16
     const auto& tile = input.tensor_spec().tile();
-    auto tile_bytes = [&](tt::DataFormat df) { return tile.get_tile_size(df); };
     // Tiles per DST acquire in the exp / normalise blocks: Quasar's SyncHalf DST holds 4 fp32 tiles (8 in
     // 16-bit mode), so 4 is the cap in both modes; the FLOAT32 SFPU path keeps two of the four for the row
     // statistics. A divisor of Nt, so every block is full: a pack batch must never straddle the end of its ring
@@ -209,59 +255,55 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         }
     }
 
-    // ---- ProgramSpec / ProgramRunArgs ----
-    ProgramSpec spec;
-    spec.name = "quasar_softmax";
-    ProgramRunArgs run_args;
+    SoftmaxPlan plan{
+        .stable = stable,
+        .dim_h = dim_h,
+        .Wt = Wt,
+        .Nt = Nt,
+        .num_pad = num_pad,
+        .mask_padded = mask_padded,
+        .math_approx_mode = math_approx_mode,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .fp32_sfpu_pre_exp = fp32_sfpu_pre_exp,
+        .fp32_sfpu_post_exp = fp32_sfpu_post_exp,
+        .stream_window = stream_window,
+        .block_size = block_size,
+        .in_df = in_df,
+        .out_df = out_df,
+        .acc_df = acc_df,
+        .bulk_df = bulk_df,
+        .scaler_df = scaler_df,
+        .mask_df = mask_df,
+        .tile = tile,
+    };
 
-    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
-    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
-
+    // ---- L1 budget ----
+    // The rings must end below the lowest live L1 tensor and inside the ordinary L1 bank: the occupancy query
+    // does not see L1_SMALL, whose reserved region sits at the top of L1 whether or not it holds tensors
+    // (operations/core/program_cache_l1.hpp caps the span at the bank's size). The margin is for the L1 users
+    // that are not rings.
     constexpr uint64_t l1_margin_bytes = 64 * 1024;
-    const uint64_t l1_ceiling = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
-    const uint64_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
-    const uint64_t l1_budget = l1_ceiling > l1_base + l1_margin_bytes ? l1_ceiling - l1_base - l1_margin_bytes : 0;
+    const uint64_t l1_available = ttnn::operations::core::available_program_l1_capacity(device);
+    const uint64_t l1_budget = l1_available > l1_margin_bytes ? l1_available - l1_margin_bytes : 0;
 
-    // NEOs at work in the whole program, each reading its own row (see the L1 plan's Auto rule).
+    // NEOs at work in the whole program, each reading its own row (see the Auto rule below).
     constexpr uint32_t auto_row_min_neos = 32;
     const uint32_t active_neos = static_cast<uint32_t>(main_nodes.size()) * main_plan.compute + leftover_rows;
 
-    // One work unit: its kernels, rings and per-node runtime args.
-    auto add_work_unit = [&](const std::string& suffix, const ThreadPlan& plan, const std::vector<NodeRows>& nodes) {
-        const UnitNames names(suffix);
-        const uint32_t R = plan.reader;
-        const uint32_t C = plan.compute;
-        const uint32_t Wr = plan.writer;
-
-        // ---- L1 plan: what stays resident (SoftmaxResident) ----
-        //   None  streamed kernel (softmax.cpp): small rings; the row is read once per pass (3 passes, 2 without
-        //         numeric_stable) and exp() runs in two of them.
-        //   Exps  staged kernel (softmax_staged.cpp): the row's exps stay in dfb::exps (Nt entries per NEO), so
-        //         exp() runs once per tile; the row is read twice (max, exp), once without numeric_stable.
-        //   Row   as Exps, and the input row stays in dfb::in between the max and the exp stage (window 2 * Nt
-        //         per NEO: the row plus one DM0 ISR credit batch of the same size), so it is read once. The ISR
-        //         releases tiles to the compute in batches of half the window, i.e. a whole row at a time.
-        // A mode that does not fit the L1 budget falls back to the next smaller one.
-        // The staged kernel covers the last dim on the FPU. Softmax over dim -2 (column reductions, row
-        // broadcasts) and FLOAT32 input (every step on the SFPU) are only in the streamed kernel, so those calls
-        // run it whatever residency is asked for.
-        const bool staged_supported = !dim_h && !fp32_sfpu_pre_exp;
-        auto ring_bytes = [&](tt::DataFormat df, uint32_t capacity_per_thread) {
-            return static_cast<uint64_t>(tile_bytes(df)) * capacity_per_thread * C;
-        };
-        auto in_window_of = [&](SoftmaxResident mode) { return mode == SoftmaxResident::Row ? 2 * Nt : stream_window; };
-        auto exps_entries_of = [&](SoftmaxResident mode) {
-            return mode == SoftmaxResident::None ? 2 * block_size : Nt;
-        };
-        auto l1_bytes_of = [&](SoftmaxResident mode) {
-            uint64_t bytes = ring_bytes(in_df, in_window_of(mode)) + ring_bytes(scaler_df, 1) + ring_bytes(bulk_df, 1) +
-                             ring_bytes(bulk_df, exps_entries_of(mode)) + ring_bytes(acc_df, 2 + 2 + 1) +
-                             ring_bytes(out_df, stream_window);
-            if (mask_padded) {
-                bytes += 2 * ring_bytes(mask_df, 1);
-            }
-            return bytes;
-        };
+    // ---- L1 plan: what stays resident (SoftmaxResident) ----
+    //   None  streamed kernel (softmax.cpp): small rings; the row is read once per pass (3 passes, 2 without
+    //         numeric_stable) and exp() runs in two of them.
+    //   Exps  staged kernel (softmax_staged.cpp): the row's exps stay in dfb::exps (Nt entries per NEO), so
+    //         exp() runs once per tile; the row is read twice (max, exp), once without numeric_stable.
+    //   Row   as Exps, and the input row stays in dfb::in between the max and the exp stage (window 2 * Nt
+    //         per NEO: the row plus one DM0 ISR credit batch of the same size), so it is read once. The ISR
+    //         releases tiles to the compute in batches of half the window, i.e. a whole row at a time.
+    // A mode that does not fit the L1 budget falls back to the next smaller one.
+    // The staged kernel covers the last dim on the FPU. Softmax over dim -2 (column reductions, row
+    // broadcasts) and FLOAT32 input (every step on the SFPU) are only in the streamed kernel, so those calls
+    // run it whatever residency is asked for.
+    const bool staged_supported = !dim_h && !fp32_sfpu_pre_exp;
+    auto resolve_mode = [&](uint32_t C) {
         // Auto: Row pays when DRAM is what binds, which is when many NEOs read at once: a second stream of
         // every row then costs its bytes at the part's DRAM rate. With few NEOs the reads are not the bound
         // and the row-sized credit batch only delays the max stage (measured on the timed simulator, 32-tile
@@ -273,14 +315,91 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         if (mode == SoftmaxResident::Auto) {
             mode = active_neos > auto_row_min_neos ? SoftmaxResident::Row : SoftmaxResident::Exps;
         }
-        if (mode == SoftmaxResident::Row && (!stable || l1_bytes_of(mode) > l1_budget)) {
+        if (mode == SoftmaxResident::Row && (!stable || plan.l1_bytes_of(mode, C) > l1_budget)) {
             mode = SoftmaxResident::Exps;  // without the max stage nothing needs the row twice
         }
-        if (mode == SoftmaxResident::Exps && l1_bytes_of(mode) > l1_budget) {
+        if (mode == SoftmaxResident::Exps && plan.l1_bytes_of(mode, C) > l1_budget) {
             mode = SoftmaxResident::None;
         }
+        return mode;
+    };
+
+    if (!main_nodes.empty()) {
+        plan.units.push_back(
+            UnitPlan{.suffix = "", .threads = main_plan, .nodes = main_nodes, .mode = resolve_mode(main_plan.compute)});
+    }
+    for (const auto& node : leftover_nodes) {
+        plan.units.push_back(UnitPlan{
+            .suffix = "_leftover" + std::to_string(node.rows),
+            .threads = ThreadPlan{.reader = node.rows, .compute = node.rows, .writer = node.rows},
+            .nodes = {node},
+            .mode = resolve_mode(node.rows)});
+    }
+    return plan;
+}
+
+}  // namespace CMAKE_UNIQUE_NAMESPACE
+}  // namespace
+
+std::vector<SoftmaxResident> SoftmaxProgramFactory::select_residency(
+    const SoftmaxParams& operation_attributes, const SoftmaxInputs& tensor_args) {
+    const auto plan = CMAKE_UNIQUE_NAMESPACE::make_plan(operation_attributes, tensor_args.input);
+    std::vector<SoftmaxResident> modes;
+    modes.reserve(plan.units.size());
+    for (const auto& unit : plan.units) {
+        modes.push_back(unit.mode);
+    }
+    return modes;
+}
+
+ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_artifacts(
+    const SoftmaxParams& operation_attributes, const SoftmaxInputs& tensor_args, Tensor& tensor_return_value) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+
+    const Tensor& input = tensor_args.input;
+    const Tensor& output = tensor_return_value;
+    const SoftmaxPlan plan = make_plan(operation_attributes, input);
+    const bool stable = plan.stable;
+    const bool dim_h = plan.dim_h;
+    const uint32_t Wt = plan.Wt;
+    const uint32_t Nt = plan.Nt;
+    const uint32_t num_pad = plan.num_pad;
+    const bool mask_padded = plan.mask_padded;
+    const bool math_approx_mode = plan.math_approx_mode;
+    const bool fp32_dest_acc_en = plan.fp32_dest_acc_en;
+    const bool fp32_sfpu_pre_exp = plan.fp32_sfpu_pre_exp;
+    const bool fp32_sfpu_post_exp = plan.fp32_sfpu_post_exp;
+    const uint32_t stream_window = plan.stream_window;
+    const uint32_t block_size = plan.block_size;
+    const tt::DataFormat in_df = plan.in_df;
+    const tt::DataFormat out_df = plan.out_df;
+    const tt::DataFormat acc_df = plan.acc_df;
+    const tt::DataFormat bulk_df = plan.bulk_df;
+    const tt::DataFormat scaler_df = plan.scaler_df;
+    const tt::DataFormat mask_df = plan.mask_df;
+    const auto& tile = plan.tile;
+    auto tile_bytes = [&](tt::DataFormat df) { return plan.tile_bytes(df); };
+
+    // ---- ProgramSpec / ProgramRunArgs ----
+    ProgramSpec spec;
+    spec.name = "quasar_softmax";
+    ProgramRunArgs run_args;
+
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
+
+    // One work unit: its kernels, rings and per-node runtime args.
+    auto add_work_unit = [&](const UnitPlan& unit) {
+        const std::string& suffix = unit.suffix;
+        const std::vector<NodeRows>& nodes = unit.nodes;
+        const SoftmaxResident mode = unit.mode;
+        const UnitNames names(suffix);
+        const uint32_t R = unit.threads.reader;
+        const uint32_t C = unit.threads.compute;
+        const uint32_t Wr = unit.threads.writer;
+
         const bool staged = mode != SoftmaxResident::None;
-        const uint32_t in_window = in_window_of(mode);
+        const uint32_t in_window = plan.in_window_of(mode);
         // Times the reader streams a row: one per stage that consumes the input.
         const uint32_t passes = staged ? ((stable && mode != SoftmaxResident::Row) ? 2u : 1u) : (stable ? 3u : 2u);
 
@@ -302,7 +421,7 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         if (has_rowmax) {
             spec.dataflow_buffers.push_back(dfb(names.rowmax, bulk_df, 1));
         }
-        spec.dataflow_buffers.push_back(dfb(names.exps, bulk_df, exps_entries_of(mode)));
+        spec.dataflow_buffers.push_back(dfb(names.exps, bulk_df, plan.exps_entries_of(mode)));
         if (!staged) {
             spec.dataflow_buffers.push_back(dfb(names.psum, acc_df, 2));
             spec.dataflow_buffers.push_back(dfb(names.rowsum, acc_df, 2));
@@ -470,14 +589,8 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         run_args.kernel_run_args.push_back(std::move(writer_run_args));
     };
 
-    if (!main_nodes.empty()) {
-        add_work_unit("", main_plan, main_nodes);
-    }
-    for (const auto& node : leftover_nodes) {
-        add_work_unit(
-            "_leftover" + std::to_string(node.rows),
-            ThreadPlan{.reader = node.rows, .compute = node.rows, .writer = node.rows},
-            {node});
+    for (const auto& unit : plan.units) {
+        add_work_unit(unit);
     }
 
     run_args.tensor_args.emplace(INPUT, input.mesh_tensor());

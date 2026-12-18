@@ -191,21 +191,32 @@ void kernel_main() {
 #endif
             reconfig_data_format(dfb_in, dfb_scaler);
             reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_in, dfb_scaler, dfb_rowmax);
-            // Blocks of dfb::in after the masked tile: Wt - first_in tiles in all.
-            for (uint32_t p = 0; p < Wt - first_in; p += blk) {
-                const uint32_t nb = (Wt - first_in - p) < blk ? (Wt - first_in - p) : blk;
-                if constexpr (in_resident) {
+            if constexpr (in_resident) {
+                // The row stays in the 2 * Wt window, which it entered at entry 0 or Wt: the Wt - first_in tiles
+                // after the masked one are indexed in place and never reach the ring's end.
+                for (uint32_t p = 0; p < Wt - first_in; p += blk) {
+                    const uint32_t nb = (Wt - first_in - p) < blk ? (Wt - first_in - p) : blk;
                     in.wait_front(static_cast<uint16_t>(p + nb));
                     for (uint32_t i = 0; i < nb; ++i) {
                         reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(
                             dfb_in, dfb_scaler, reduce_entry(p + i), 0, dst0);
                     }
-                } else {
-                    in.wait_front(static_cast<uint16_t>(nb));
-                    for (uint32_t i = 0; i < nb; ++i) {
-                        reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_in, dfb_scaler, reduce_entry(i), 0, dst0);
+                }
+            } else {
+                // Streamed row: blocks are popped as they are reduced, and the reduce unpack does not wrap its
+                // tile index at the end of the ring, so no block may straddle it. Blocks follow the row's block
+                // grid, as in the exp stage: the first one is a tile short when the masked tile was the row's
+                // first, and every block then lies inside one half of the 2 * blk window.
+                for (uint32_t p = 0; p < Wt; p += blk) {
+                    const auto n_in = static_cast<uint16_t>(blk - ((p == 0) ? first_in : 0));
+                    if (n_in > 0) {
+                        in.wait_front(n_in);
+                        for (uint32_t i = 0; i < n_in; ++i) {
+                            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(
+                                dfb_in, dfb_scaler, reduce_entry(i), 0, dst0);
+                        }
+                        in.pop_front(n_in);
                     }
-                    in.pop_front(static_cast<uint16_t>(nb));
                 }
             }
             tile_regs_commit();

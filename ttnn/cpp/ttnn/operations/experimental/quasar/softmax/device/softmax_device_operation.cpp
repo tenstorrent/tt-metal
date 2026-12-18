@@ -100,6 +100,28 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
         a.padded_shape());
 }
 
+ttsl::hash::hash_t SoftmaxDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // Tripwire: a new SoftmaxParams field must be hashed below (or its exclusion explained here).
+    static_assert(
+        reflect::size<operation_attributes_t>() == 8,
+        "SoftmaxParams gained or lost a field: add it to compute_program_hash, then update this count.");
+    // `resident` is a request; the program is built from what the factory resolves it to, which also depends on
+    // the L1 that is free at the time of the call. Hashing the resolved modes keeps a program whose rings no
+    // longer fit from being reused after L1 has filled up, and lets requests that resolve alike share a program.
+    return ttsl::hash::hash_objects_with_default_seed(
+        ttsl::hash::type_hash<SoftmaxDeviceOperation>,
+        operation_attributes.output_mem_config,
+        operation_attributes.dim_h,
+        operation_attributes.compute_kernel_config,
+        operation_attributes.has_explicit_compute_kernel_config,
+        operation_attributes.numeric_stable,
+        operation_attributes.fast_and_approximate_mode,
+        operation_attributes.threads,
+        SoftmaxProgramFactory::select_residency(operation_attributes, tensor_args),
+        tensor_args);
+}
+
 TensorSpec SoftmaxDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     // Keep the input's page config and alignment: the factory schedules the input's physical tiles.
