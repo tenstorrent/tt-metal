@@ -15,6 +15,7 @@
 #include "multi.hpp"
 
 #include "activation.hpp"
+#include "expert_math.hpp"
 #ifdef NEMO_PARALLEL_SHORTCUT
 #include "../terminal/readout.hpp"
 #endif
@@ -34,7 +35,7 @@ void dot() {
     constexpr uint32_t tiles = kt;
 #endif
     for (uint32_t k = 0; k < tiles; ++k) {
-        matmul_tiles(x, w, k, offset + k, 0);
+        expert_tile(x, w, k, offset + k);
     }
 #ifdef NEMO_SPLIT_EXPERT
     // Both tiles unpack to the same exponent family, transpose and geometry.
@@ -42,17 +43,17 @@ void dot() {
     reconfig_data_format_srca_skip_int8(14);
 #else
     reconfig_data_format<SrcOrder::Reverse>(x, 14);
-    matmul_init(x, 14, 1);
+    expert_init(x, 14, 1);
 #endif
     for (uint32_t k = 0; k < tiles; ++k) {
-        matmul_tiles(x, 14, k, offset + k, 0);
+        expert_tile(x, 14, k, offset + k);
     }
 #ifdef NEMO_FAST_DUAL
     reconfig_data_format_srca_skip_int8(w);
 #else
     reconfig_data_format<SrcOrder::Reverse>(x, w);
     if constexpr (!routed) {
-        matmul_init(x, w, 1);
+        expert_init(x, w, 1);
     }
 #endif
 #endif
@@ -60,7 +61,7 @@ void dot() {
 #else
     cb_wait_front(w, kt);
     for (uint32_t k = 0; k < kt; ++k) {
-        matmul_tiles(x, w, k, k, 0);
+        expert_tile(x, w, k, k);
     }
     cb_pop_front(w, kt);
 #endif
@@ -190,7 +191,7 @@ void kernel_main() {
                         continue;
                     }
 #endif
-                    matmul_init(2, 3, NEMO_INPUT_GROUPS);
+                    expert_init(2, 3, NEMO_INPUT_GROUPS);
                     tile_regs_acquire();
                     dot<2, 3, 24>();
                     activate_expert();
@@ -199,7 +200,7 @@ void kernel_main() {
                 cb_pop_front(2, 24);
             }
         } else {
-            matmul_init(2, 3, NEMO_INPUT_GROUPS);
+            expert_init(2, 3, NEMO_INPUT_GROUPS);
             for (uint32_t u = 0; u < batch; ++u) {
                 tile_regs_acquire();
                 for (uint32_t e = 0; e < 10; ++e) {

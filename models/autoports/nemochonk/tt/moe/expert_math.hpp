@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "api/compute/matmul.h"
+
+#ifdef NEMO_EXPERT_PHASES
+#include "prompt/dual_math.hpp"
+static_assert(NEMO_INPUT_GROUPS == 1);
+#endif
+
+// The format-only reconfiguration used between the high and low weights
+// retains the MOP. Every full reinitialization must restore the phase stride.
+inline void expert_init(uint32_t x, uint32_t w, uint32_t transpose) {
+    matmul_init(x, w, transpose);
+#ifdef NEMO_EXPERT_PHASES
+    dual_math::init<NEMO_EXPERT_PHASES>(x, w);
+#endif
+}
+
+inline void expert_tile(uint32_t x, uint32_t w, uint32_t row, uint32_t column) {
+#ifdef NEMO_EXPERT_PHASES
+    dual_math::tile<NEMO_EXPERT_PHASES>(x, w, row, column, 0);
+#else
+    matmul_tiles(x, w, row, column, 0);
+#endif
+}

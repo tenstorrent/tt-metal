@@ -16,12 +16,17 @@ constexpr uint32_t shared = 0, gate = 1, latent = 2, expert = 3;
 constexpr uint32_t role = get_compile_time_arg_val(0);
 
 #include "activation.hpp"
+#include "expert_math.hpp"
 
 template <uint32_t x, uint32_t w, uint32_t kt>
 void dot() {
     cb_wait_front(w, kt);
     for (uint32_t k = 0; k < kt; ++k) {
-        matmul_tiles(x, w, k, k, 0);
+        if constexpr (role == expert || (role == latent && x == 2)) {
+            expert_tile(x, w, k, k);
+        } else {
+            matmul_tiles(x, w, k, k, 0);
+        }
     }
 #ifdef NEMO_GATE_CORRECTION
     if constexpr (role == gate) {
@@ -61,7 +66,7 @@ void kernel_main() {
 #endif
             }
 #endif
-            matmul_init(0, 1, NEMO_INPUT_GROUPS);
+            expert_init(0, 1, NEMO_INPUT_GROUPS);
             tile_regs_acquire();
             dot<0, 1, 24>();
 #ifdef NEMO_SPLIT_EXPERT
@@ -69,7 +74,7 @@ void kernel_main() {
             reconfig_data_format_srca_skip_int8(10);
 #else
             reconfig_data_format<SrcOrder::Reverse>(0, 10);
-            matmul_init(0, 10, 1);
+            expert_init(0, 10, 1);
 #endif
             dot<0, 10, 24>();
 #endif
@@ -119,7 +124,7 @@ void kernel_main() {
         }
         if constexpr (role == latent) {
             reconfig_data_format<SrcOrder::Reverse>(2, 3);
-            matmul_init(2, 3, NEMO_INPUT_GROUPS);
+            expert_init(2, 3, NEMO_INPUT_GROUPS);
             tile_regs_acquire();
             for (uint32_t e = 0; e < 10; ++e) {
                 cb_wait_front(2, 32);
@@ -129,7 +134,7 @@ void kernel_main() {
                     reconfig_data_format_srca_skip_int8(3);
 #else
                     reconfig_data_format<SrcOrder::Reverse>(2, 3);
-                    matmul_init(2, 3, 1);
+                    expert_init(2, 3, 1);
 #endif
                 }
 #endif
@@ -139,7 +144,7 @@ void kernel_main() {
                 reconfig_data_format_srca_skip_int8(10);
 #else
                 reconfig_data_format<SrcOrder::Reverse>(2, 10);
-                matmul_init(2, 10, 1);
+                expert_init(2, 10, 1);
 #endif
                 dot<2, 10, 32>();
 #endif

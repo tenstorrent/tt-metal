@@ -117,7 +117,10 @@ def main():
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
+    p.add_argument("--dual-phases", nargs="+", type=int, choices=(2, 3, 4), default=[MoE.dual_phases])
     a = p.parse_args()
+    if a.dual_phases != [4] and not MoE.dual:
+        p.error("Reducing phases requires split expert operands")
     if any(a.fast_dual) and not MoE.dual:
         p.error("Source-only changes require split expert operands")
     MoE.skip_inactive = a.skip_inactive
@@ -163,6 +166,7 @@ def main():
                         credits,
                         routing,
                         fast_dual,
+                        phases,
                     ) in product(
                         a.pipeline,
                         a.reuse,
@@ -179,7 +183,10 @@ def main():
                         a.credits,
                         a.routing,
                         a.fast_dual,
+                        a.dual_phases,
                     ):
+                        model.dual_phases = phases
+                        print("dual phases", phases, flush=True)
                         model.fast_dual = bool(fast_dual)
                         print("fast_dual", fast_dual, flush=True)
                         MoE.batch_routing = routing
@@ -221,6 +228,9 @@ def main():
                         for rank, t in enumerate(ttnn.get_device_tensors(view["output"])):
                             actual = ttnn.to_torch(t).clone()
                             assert torch.equal(actual, baseline.setdefault(rank, actual))
+                        selected = unpack(view["selected"], batch).view(torch.int32)
+                        for key, value in (("ids", selected[:, :10]), ("weights", selected[:, 16:26])):
+                            assert torch.equal(value, baseline.setdefault(key, value.clone())), key
                         assert validate(batch, view, gold, pos[:batch], bias)
                         other, _ = bind_moe(
                             model, b, 1, *args, depth=depth, pipeline=pipeline, reuse=reuse, striped=striped
