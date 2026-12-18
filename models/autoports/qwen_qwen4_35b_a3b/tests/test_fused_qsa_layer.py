@@ -142,7 +142,7 @@ def rows_of(tiles, nrow):
     return torch.cat([tiles[k, :nrow] for k in range(tiles.shape[0])], 1)
 
 
-def debug_dump(D, gold, B, G, pos):
+def debug_dump(D, gold, B, G, pos, extra=None):
     for c in range(2):
         for u in range(min(B, 2)):
             gi = gold["inter"][u]
@@ -172,6 +172,47 @@ def debug_dump(D, gold, B, G, pos):
             print(f"  m per core (head0) {ms[:6, 0].tolist()} ... M {Ms[:4].tolist()}")
             lsum = torch.stack([dump_core(D[c, u * G + j])["ob"][8][:8, 0] for j in range(G)]).sum(0)
             print(f"  sum of rescaled l (head 0..3) {lsum[:4].tolist()}")
+            if extra is None:
+                continue
+            # per-core expected partials from the device selection and device M
+            Kf, Vf, dsel = extra["K"][u][c], extra["V"][u][c], extra["sel"].get((c, u))
+            nb = (p + 1) // 4
+            allowed = torch.ones(p + 1, dtype=torch.bool)
+            if dsel is not None:
+                allowed[: 4 * nb] = False
+                for b in dsel:
+                    allowed[4 * b : 4 * b + 4] = True
+            S = gi["qn"][c] @ Kf.T  # [8, p+1]
+            Mh = Ms
+            bad = []
+            for j in range(G):
+                dj = dump_core(D[c, u * G + j])
+                own = torch.tensor([((tk // 64) % G) == j for tk in range(p + 1)]) & allowed
+                e = torch.exp(S[:, own] - Mh[:, None])
+                l_ref = e.sum(1)
+                o_ref = e @ Vf[own]  # [8, 256]
+                l_dev = dj["ob"][8][:8, 0]
+                o_dev = rows_of(dj["ob"][:8], 8)
+                err_l = ((l_dev - l_ref).abs() / (l_ref.abs() + 1e-3)).max().item()
+                err_o = (o_dev - o_ref).abs().max().item() / (o_ref.abs().max().item() + 1e-6)
+                nt_own = int(own.sum())
+                if err_l > 0.02 or err_o > 0.02:
+                    bad.append(
+                        (
+                            j,
+                            nt_own,
+                            round(err_l, 3),
+                            round(err_o, 3),
+                            round(l_ref[1].item(), 2),
+                            round(l_dev[1].item(), 2),
+                            dj["ctl"][1][0, :2].tolist(),
+                        )
+                    )
+            print(
+                f"  cores with wrong partials ({len(bad)}/{G}): (j, tokens, rel err l, rel err o, l_ref h1, l_dev h1, ctl1)"
+            )
+            for x in bad[:12]:
+                print("    ", x)
 
 
 def make_context(W, Lc, seed=1):
@@ -750,6 +791,7 @@ def main():
         dbgs = back(t["dbgs"], md).view(2, 32, nbmax).view(torch.int32)
         dbgt = back(t["dbgt"], md).view(2, 32, 16)
         nmis = nties = 0
+        dsel_all = {}
         for u in gold["sel"]:
             p = int(pos[u])
             nb = (p + 1) // 4
@@ -757,6 +799,7 @@ def main():
                 keys = dbgs[c, u, :nb].to(torch.int64) & 0x7FFFFFFF
                 T = int(dbgt[c, u, 0]) & 0xFFFFFFFF
                 dsel = set(torch.nonzero(keys >= T).flatten().tolist())
+                dsel_all[(c, u)] = dsel
                 rsel = set(gold["sel"][u].tolist())
                 diff = dsel ^ rsel
                 sc = gold["scores"][u]
@@ -778,7 +821,12 @@ def main():
         ok &= nmis == 0
         print("PASS" if ok and same == 0 else "FAIL")
         if DBG:
-            debug_dump(back(t["dbga"], md).view(2, NATT, DUMP_N, 1024), gold, B, G, pos)
+            extra = dict(K={}, V={}, sel=dsel_all)
+            for u in range(min(B, 2)):
+                p = int(pos[u])
+                extra["K"][u] = [torch.cat([K[c, :p].float(), gold["kv"][u][c][0][None]]) for c in range(2)]
+                extra["V"][u] = [torch.cat([V[c, :p].float(), gold["kv"][u][c][1][None]]) for c in range(2)]
+            debug_dump(back(t["dbga"], md).view(2, NATT, DUMP_N, 1024), gold, B, G, pos, extra)
 
         if nrep:
             t0 = time.time()
