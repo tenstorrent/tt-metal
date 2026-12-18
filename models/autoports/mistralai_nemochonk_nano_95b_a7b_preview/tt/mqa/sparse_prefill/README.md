@@ -72,6 +72,31 @@ with ~1.1K SFPU cycles per score tile per pass (~12 cycles per score vs ~0.5 at 
 FPU work is the per-unit union, not the per-query 2048 (on random selections the union approaches all local keys
 up to the 16 x 2048 cap); the combine and the (query, head) <-> [T, 4096] reshapes are ttnn ops.
 
+## Shape-stable prefill (`NEMOCHONK_PREFILL_P0_BUCKETS`, stable.py, prefill._mqa_prefill_stable)
+The start position enters only through runtime arguments and the key bucket Lb = key_bucket(p0 + Tp) (4 per octave
+from 2048, <= 25 % key padding): keys gathered over [0, Lb) with zeros past the valid rows (paged_rows.cpp, fixed
+cores, runtime offsets), page-table tensor sized by Lb alone, unaligned starts as runtime row shifts, query rows from
+the pass count (stable_rows). Measured:
+- card p0b_card / p0b_card3: continuations 1024+128 .. 49152+2000 and unaligned 3037+263 add 0 programs after a
+  same-family warm-up; caches bit-identical to the default path; y vs fp32 equal to the default path (PCC equal or
+  higher). Fresh 1100 rows padded to 1120 / 1280 / 2048: bit-identical with equal SDPA chunks; the default path's
+  differences between paddings are SDPA k-chunk reduction order (rel 4.7e-3, no leak of padded keys).
+- whole model p0_model (4 chips): 0 new programs in 9 continuations; logit KL 0 where the SDPA k-chunks agree;
+  continuation TTFT warm 32768+1000 0.248 s vs 0.236 s default, 49152+2000 0.449 vs 0.433 s; the default's first
+  call at a new p0 2.6-8.7 s (compile).
+- warm-up (p0_warm, 4 chips): warm_p0_shapes over 17 chunk buckets x 25 key buckets (to 64K) x 3 alignment
+  families = 958 calls, 3569 programs: 20.6 s with the on-disk kernel cache, 1068 s cold (first JIT build); then 40
+  random continuations: 0 new programs.
+
+## Accuracy found on the way (vs the fp32 golden)
+- Dense prefill y gain 0.978-0.989 on every case (p0b_card3), both paths. mqa_fid (card, fresh 1100): PROJ / SDPA
+  fidelity hifi2/hifi2 gain 0.98465 PCC 0.999929; hifi2/hifi4 0.99329; hifi4/hifi2 0.99136; hifi4/hifi4 1.00034
+  PCC 0.999982 (HiFi2 operand truncation in q / qI / wo and the SDPA). Fresh 8K per layer 23.7 -> 26.0 ms. Past 2048
+  positions a residual remains at hifi4 (5120+640: gain 0.994, PCC 0.9957): the dense path selects on bf16 scores
+  (indexer_score_dsa default HiFi2, topk_large_indices bf16 only); A/B mqa_fid2.
+- Sparse attention: tf32 truncation of the fp32 O / l accumulators in each FPU rescale lost ~3.5e-4 per update
+  (gain 1.002-1.004 at 8192+1024, sp_t11); now rescaled exactly on the SFPU (sp_t12).
+
 ## Files
 - `sparse.py`: `Indexer` (5 programs + all-gathers), `Attention`, `combine`, `sparse_attention` (the entry).
 - `kernels/idx_pass.cpp`, `kernels/sp_sfpu.h`, `kernels/attn_unit.cpp`.
