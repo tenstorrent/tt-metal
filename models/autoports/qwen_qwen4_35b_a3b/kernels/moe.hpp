@@ -346,7 +346,13 @@ FORCE_INLINE void topk_merge_send(
 // Hub: rows' records (staging, 128 B apart) -> ido, sel, bitmap; inactive rows: ids 0..7, logit 0 (as
 // topk_merge_rows)
 FORCE_INLINE void topk_collect(
-    uint32_t B, uint32_t act, uint32_t a_stage, uint32_t a_sel, uint32_t a_ido, volatile tt_l1_ptr uint32_t* bm_out) {
+    uint32_t b0,
+    uint32_t B,
+    uint32_t act,
+    uint32_t a_stage,
+    uint32_t a_sel,
+    uint32_t a_ido,
+    volatile tt_l1_ptr uint32_t* bm_out) {  // rows b0, b0 + 2, ... (the hub's NCRISC and BRISC split the rows)
     // plain (non-volatile) pointers after one invalidate: the loads pipeline (volatile: 7.6 us for 32 rows)
     asm volatile("" ::: "memory");
     invalidate_l1_cache();
@@ -355,7 +361,7 @@ FORCE_INLINE void topk_collect(
     uint32_t* sel = reinterpret_cast<uint32_t*>(a_sel);
     uint32_t* ido = reinterpret_cast<uint32_t*>(a_ido);
     uint32_t bm0 = 0, bm1 = 0, bm2 = 0, bm3 = 0, bm4 = 0, bm5 = 0, bm6 = 0, bm7 = 0;
-    for (uint32_t b = 0; b < B; b++) {
+    for (uint32_t b = b0; b < B; b += 2) {
         uint32_t* io = ido + b * TOPK;
         uint32_t* so = sel + f32_off(b, 0);  // columns 0..7 of row b are contiguous
         if (!((act >> b) & 1)) {

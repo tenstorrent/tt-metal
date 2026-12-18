@@ -623,7 +623,13 @@ void kernel_main() {
                 cb_wait_front(C::cb_sel, 1);
                 moe::topk_merge_rows(
                     1, B, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm, act);
-            } else {  // forced, or tk_merge (the BRISC collects every row)
+            } else if (!forced) {  // tk_merge: the odd rows' records (the BRISC takes the even rows)
+                const uint32_t mrows = act & (B >= 32 ? 0xFFFFFFFFu : ((1u << B) - 1));
+                wait_sem(s_tk, __builtin_popcount(mrows));
+                cb_wait_front(C::cb_sel, 1);
+                moe::topk_collect(
+                    1, B, act, get_write_ptr(C::cb_tk), get_read_ptr(C::cb_sel), get_write_ptr(C::cb_ido), bm);
+            } else {
                 for (uint32_t w = 0; w < 8; w++) {
                     bm[w] = 0;
                 }
@@ -885,6 +891,7 @@ void kernel_main() {
                 wait_sem(s_tk, __builtin_popcount(mrows));
                 stamp<cb_ts>(33);
                 moe::topk_collect(
+                    0,
                     B,
                     act,
                     get_write_ptr(C::cb_tk),
