@@ -39,6 +39,7 @@ from .c2s_minimax_h3 import (
     local_radius,
 )
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
+from .packing import MINIMAX_H3_FPS
 from .pipeline_minimax_h3 import _TRANSFORMER_FILE_ENV, AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .pipeline_minimax_h3_turbo import _TIME_EMBEDDER_KEYS, HYPERFLOW_HOST_PREFIXES
 from .scheduler import MiniMaxH3Scheduler
@@ -390,6 +391,38 @@ def voice_worded(prompt: str, words: str) -> str:
     return f"{head.rstrip().rstrip(':,').rstrip()}, in {words}: {prompt[quote.start():]}"
 
 
+FLASH_QUIET_PROMPT_ENV = "MINIMAX_H3_FLASH_QUIET_PROMPT"
+FLASH_QUIET_PROMPT_HEAD = "One short spoken line, then silence. "
+FLASH_QUIET_PROMPT_TAIL = (
+    " Then a long silent pause until the end: no speech, no voice, no humming, only quiet ambient sound."
+)
+FLASH_QUIET_PROMPT_WORDS_A_SECOND = 1.5
+_QUOTED_LINE = re.compile(r'"([^"]*)"|“([^”]*)”')
+
+
+def quiet_prompt(environ) -> bool:
+    """`FLASH_QUIET_PROMPT_ENV`: unset or 0 leaves every prompt as given; 1 turns `quiet_worded` on."""
+    value = environ.get(FLASH_QUIET_PROMPT_ENV, "").strip() or "0"
+    if value not in ("0", "1"):
+        raise ValueError(f"{FLASH_QUIET_PROMPT_ENV}={value!r} is not 0 or 1")
+    return value == "1"
+
+
+def quiet_worded(prompt: str, seconds: float) -> str:
+    """The prompt of a clip whose one spoken line is much shorter than the clip, told to stay silent after it.
+
+    Flash fills the whole clip with speech: a 10-word line in a 10 s clip came with 9 to 14 made-up words before,
+    between and after it on 8 of 9 seeds. With these two sentences around the prompt the made-up words went to 0 on
+    4 of 4 seeds (one recognizer; the other heard 0 to 2). A prompt with no quoted line, with several, or with
+    `FLASH_QUIET_PROMPT_WORDS_A_SECOND` words a second or more is returned as given.
+    """
+    lines = _QUOTED_LINE.findall(prompt)
+    words = len("".join(lines[0]).split()) if len(lines) == 1 else 0
+    if not words or words >= FLASH_QUIET_PROMPT_WORDS_A_SECOND * seconds:
+        return prompt
+    return FLASH_QUIET_PROMPT_HEAD + prompt + FLASH_QUIET_PROMPT_TAIL
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
@@ -649,6 +682,10 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                     f"{FLASH_VOICE_WORDS_ENV}: voice file at {pitch:.0f} Hz, prompt changed: {worded != prompt}"
                 )
                 prompt = worded
+        if quiet_prompt(os.environ) and not references and not self._warming:
+            quiet = quiet_worded(prompt, (kwargs.get("num_frames") or 124) / MINIMAX_H3_FPS)
+            logger.info(f"{FLASH_QUIET_PROMPT_ENV}: prompt changed: {quiet != prompt}")
+            prompt = quiet
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _denoise_and_decode(self, *, layout, video_rows, scheduler, num_latent_frames, **kwargs):

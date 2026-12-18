@@ -1258,3 +1258,34 @@ def test_flash_voice_words_key_changes_the_prompt_of_a_one_voice_request_only(tm
     assert pipeline(said) == said
     pipeline._warming = True
     assert pipeline(said, references=[voice]) == said
+
+
+def test_flash_quiet_prompt_key_tells_a_clip_with_one_short_line_to_stay_silent_after_it(
+    tmp_path, monkeypatch, expect_error
+):
+    said = 'The hedgehog says: "Welcome to Greenfield! We have the best new garden tools!"'
+    quiet = pf.FLASH_QUIET_PROMPT_HEAD + said + pf.FLASH_QUIET_PROMPT_TAIL
+    assert pf.quiet_worded(said, 10.0) == quiet
+    assert pf.quiet_worded("He says: “Hello there.”", 5.0).startswith(pf.FLASH_QUIET_PROMPT_HEAD)
+    assert pf.quiet_worded(said, 5.0) == said, "10 words fill 5 s"
+    two = 'He says: "Hello." She says: "Hi."'
+    for kept in (two, "No line at all.", 'He holds a sign: "".'):
+        assert pf.quiet_worded(kept, 10.0) == kept
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", lambda self, prompt, **kwargs: prompt)
+    assert pipeline(said, num_frames=243) == said, "off by default"
+    monkeypatch.setenv(pf.FLASH_QUIET_PROMPT_ENV, "1")
+    picture = Image.new("RGB", (64, 64))
+    assert pipeline(said, num_frames=243) == quiet
+    assert pipeline(said, num_frames=243, image=picture, last_image=picture) == quiet
+    assert pipeline(said, num_frames=124) == said
+    assert pipeline(said) == said, "no length given is 124 frames"
+    voice = pm.MiniMaxH3Reference(audio=_voice(186.0), sample_rate=32000)
+    assert pipeline(said, num_frames=243, references=[voice]) == said, "a job with references is left as given"
+    pipeline._warming = True
+    assert pipeline(said, num_frames=243) == said
+    pipeline._warming = False
+    monkeypatch.setenv(pf.FLASH_QUIET_PROMPT_ENV, "yes")
+    with expect_error(ValueError, pf.FLASH_QUIET_PROMPT_ENV):
+        pipeline(said, num_frames=243)
