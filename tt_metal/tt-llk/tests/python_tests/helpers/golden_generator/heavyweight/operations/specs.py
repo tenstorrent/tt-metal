@@ -17,6 +17,8 @@ from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
+    ReduceDimension,
+    ReducePool,
     Transpose,
 )
 
@@ -36,6 +38,7 @@ class Op(Enum):
     EltwiseBinary = auto()
     Matmul = auto()
     EltwiseBinaryReuseDest = auto()
+    Reduce = auto()
 
 
 @dataclass(frozen=True)
@@ -122,10 +125,40 @@ class EltwiseBinaryReuseDestSpec:
         )
 
 
-#: One spec per operation, naming its arguments with their types.
-OP_SPECS = (DataCopySpec, EltwiseBinarySpec, MatmulSpec, EltwiseBinaryReuseDestSpec)
+@dataclass(frozen=True)
+class ReduceSpec:
+    """``Op.Reduce``. `math_fidelity` applies to SUM and AVG, since MAX compares.
+    `tilize_ct_dim` says the data holds whole rows of that many tiles, which
+    the unpacker tilizes."""
 
-OpSpec = Union[DataCopySpec, EltwiseBinarySpec, MatmulSpec, EltwiseBinaryReuseDestSpec]
+    reduce_dim: ReduceDimension
+    pool_type: ReducePool
+    math_fidelity: MathFidelity = MathFidelity.LoFi
+    tilize_ct_dim: Optional[int] = None
+    OP: ClassVar[Op] = Op.Reduce
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(
+            self.reduce_dim,
+            self.pool_type,
+            self.math_fidelity,
+            arch=arch,
+            tilize_ct_dim=self.tilize_ct_dim,
+        )
+
+
+#: One spec per operation, naming its arguments with their types.
+OP_SPECS = (
+    DataCopySpec,
+    EltwiseBinarySpec,
+    MatmulSpec,
+    EltwiseBinaryReuseDestSpec,
+    ReduceSpec,
+)
+
+OpSpec = Union[
+    DataCopySpec, EltwiseBinarySpec, MatmulSpec, EltwiseBinaryReuseDestSpec, ReduceSpec
+]
 
 
 __all__ = [
@@ -136,4 +169,5 @@ __all__ = [
     "MatmulSpec",
     "Op",
     "OpSpec",
+    "ReduceSpec",
 ]
