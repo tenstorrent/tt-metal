@@ -437,6 +437,95 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             continue;
         }
 #endif
+#ifdef INK_MOE_RELAY
+        // Each row first gathers its own nine live stripes in exact
+        // channel order. Then each column receives all participating
+        // rows at the destination offsets expected by W2.
+        barrier(scheduled + 72 * (2 * wave + 1), 3 + 2 * wave);
+        mark(7 + wave * 3);
+#ifdef INK_MOE_TRIM
+        if (active)
+#endif
+        {
+            const uint32_t base_slot = (worker / 9) * 9 * 2048;
+            for (uint32_t k = 0; k < 9; ++k) {
+                const uint32_t peer = (worker + k) % 9;
+                noc.async_read(
+                    UnicastEndpoint{},
+                    gathered,
+                    2048,
+                    {.noc_x = x0 + column(peer), .noc_y = y0 + worker / 9, .addr = source.get_read_ptr()},
+                    {.offset_bytes = base_slot + peer * 2048});
+            }
+            noc.async_read_barrier();
+            const uint32_t xc = x0 + column(worker);
+            const uint32_t addr = gathered.get_write_ptr() + base_slot;
+            noc.async_write_multicast(
+                UnicastEndpoint{},
+                MulticastEndpoint{},
+                9 * 2048,
+                7,
+                {.addr = addr},
+                {.noc_x_start = xc, .noc_y_start = sy, .noc_x_end = xc, .noc_y_end = ey, .addr = addr});
+            noc.async_write_barrier();
+        }
+        barrier(scheduled + 72 * (2 * wave + 2), 4 + 2 * wave);
+#elif defined(INK_MOE_ROWCAST) || defined(INK_MOE_ROWSEND)
+        // Attention retired all 24 CB3 tiles before MoE. Two nine-tile
+        // rows allow senders to advance a wave while peers pull the
+        // preceding row. The next barrier retires every such pull.
+        constexpr uint32_t row_bytes = 9 * 2048;
+        const uint32_t slot = DataflowBuffer(3).get_write_ptr() + (wave % 2) * row_bytes;
+        const uint32_t xc = x0 + column(worker);
+        const uint32_t yc = y0 + worker / 9;
+        if (active) {
+            const uint32_t dst = slot + (worker % 9) * 2048;
+#ifdef INK_MOE_ROWSEND
+            for (uint32_t j = 0; j < 9; ++j) {
+                noc.async_write(
+                    source, UnicastEndpoint{}, 2048, {}, {.noc_x = x0 + column(worker + j), .noc_y = yc, .addr = dst});
+            }
+#else
+            auto send = [&](uint32_t left, uint32_t right) {
+                const uint32_t size = right - left + 1;
+                const uint32_t start = reverse ? right : left;
+                const uint32_t end = reverse ? left : right;
+                if (left <= xc && xc <= right) {
+                    noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                        source,
+                        MulticastEndpoint{},
+                        2048,
+                        size,
+                        {},
+                        {.noc_x_start = start, .noc_y_start = yc, .noc_x_end = end, .noc_y_end = yc, .addr = dst});
+                } else {
+                    noc.async_write_multicast(
+                        source,
+                        MulticastEndpoint{},
+                        2048,
+                        size,
+                        {},
+                        {.noc_x_start = start, .noc_y_start = yc, .noc_x_end = end, .noc_y_end = yc, .addr = dst});
+                }
+            };
+            send(x0, x0 + 6);
+            send(x0 + 9, x0 + 10);
+#endif
+            noc.async_write_barrier();
+        }
+        barrier(scheduled + 72 * (wave + 1), 3 + wave);
+        mark(7 + wave * 3);
+        for (uint32_t j = 0; j < live; ++j) {
+            const uint32_t peer = (worker / 9 + j) % live;
+            noc.async_read(
+                UnicastEndpoint{},
+                gathered,
+                row_bytes,
+                {.noc_x = xc, .noc_y = y0 + peer, .addr = slot},
+                {.offset_bytes = peer * row_bytes});
+        }
+        noc.async_read_barrier();
+#else
         barrier(scheduled + 72 * (wave + 1), 3 + wave);
         mark(7 + wave * 3);
 #ifdef INK_MOE_LOW_A
@@ -469,6 +558,7 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
             }
         }
         noc.async_read_barrier();
+#endif
         gathered.push_back(72);
         mark(8 + wave * 3);
 #ifdef INK_MOE_TRIM
@@ -484,7 +574,11 @@ inline void writer(uint32_t worker, uint32_t rows, [[maybe_unused]] const Pair& 
     } else
 #endif
     {
+#ifdef INK_MOE_RELAY
+        barrier(scheduled + 72 * (2 * waves + 1), 3 + 2 * waves);
+#else
         barrier(scheduled + 72 * (waves + 1), 3 + waves);
+#endif
     }
     noc.async_atomic_barrier();
     mark(54);

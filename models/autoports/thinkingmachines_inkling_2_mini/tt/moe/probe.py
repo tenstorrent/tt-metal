@@ -85,6 +85,11 @@ def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagno
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if {"ROWCAST", "ROWSEND"}.intersection(diagnostic):
+        if not writer_rows:
+            raise ValueError("Row exchange requires trimmed waves")
+        # Match the decoder's CB3 capacity after attention.
+        scratch.append(buffer(cores, 3, ttnn.bfloat16, 24))
     return ttnn.ProgramDescriptor(
         kernels=[
             kernel(

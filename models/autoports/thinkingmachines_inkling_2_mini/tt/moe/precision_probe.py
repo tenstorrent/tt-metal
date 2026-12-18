@@ -52,6 +52,30 @@ def phase_times(timing, flags):
     )
 
 
+def wave_times(timing, selected):
+    # All participating workers use the same timestamp counter per rank.
+    delta = ((timing - timing[:, :1, :1] + 2**31) % 2**32 - 2**31).float() / 1350
+    delta -= delta[:, :, 0].amax(1).view(-1, 1, 1)
+    start = delta[:, :, 5].amax(1)
+    waves = []
+    for i in range((selected + 7) // 8):
+        active = 9 * min(8, selected - 8 * i)
+        gate = delta[:, :active, 65 + 3 * i].amax(1)
+        ready = delta[:, :, 6 + 3 * i].amax(1)
+        barrier = delta[:, :, 7 + 3 * i].amax(1)
+        done = delta[:, :, 8 + 3 * i].amax(1)
+        down = delta[:, :, 66 + 3 * i].amax(1)
+        waves.append(torch.stack((gate - start, ready - gate, barrier - ready, done - barrier, down - start)))
+        start = done
+    mean = torch.stack(waves).mean(0).median(1).values.tolist()
+    result = delta[:, :, 55].amax(1).median().item()
+    print(
+        f"experts {selected} waves {len(waves)} mean us W13 {mean[0]:.2f} SiTU {mean[1]:.2f}"
+        f" barrier {mean[2]:.2f} gather {mean[3]:.2f} W2 from start {mean[4]:.2f} result {result:.2f}",
+        flush=True,
+    )
+
+
 def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_norm=False):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -114,6 +138,8 @@ def check(mesh, root, ckpt, visit, modes, variants, precise_situ=False, precise_
                 assert err < 0.015 and abs(gain - 1) < 0.005 and rank < 0.007
                 if rows == 1:
                     phase_times(timing, flags)
+                else:
+                    wave_times(timing, dev_ids[0].unique().numel())
                 if baseline is None:
                     baseline = (partials, record)
                 else:
@@ -145,7 +171,10 @@ def main():
             ap.error("SIX and SPLIT each require PUSH and are mutually exclusive")
         if "SINGLE" in flags and not args.precise_situ:
             ap.error("SINGLE requires --precise-situ")
-        if flags - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}:
+        exchanges = {"RELAY", "ROWCAST", "ROWSEND"}
+        if len(flags & exchanges) > 1:
+            ap.error("Select only one of RELAY, ROWCAST and ROWSEND")
+        if flags - exchanges - {"PUSH", "SIX", "SPLIT", "ROUTE", "BLOCK", "SINGLE", "W13", "W2"}:
             ap.error(f"Unknown diagnostic {version}")
     root = Path(os.environ["TT_METAL_HOME"])
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/micro_fp32"

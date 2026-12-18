@@ -55,9 +55,14 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 19:39 | Larger gate/up and down transfers | 0.12 | 0.08 | Native compilation and 3872 simulated worker schedules passed. Awaiting device validation. |
 | 19:42 | Resident weights on hardware | 0.08 | 0.01 | 701bd7cad4 passed all ten comparisons across visits 0 and 5. See timing below. |
 | 19:44 | Diagnostic integration | 0.06 | 0.02 | 5a0856a8481 preserved mode 3 through 1024 and on non-XA. Mode 4 uses resident kernels on larger XA. |
-| 19:46 | Packed routing and projection overlap | 0.40 | 0.12 | Native compilation and CPU checks passed, including prefetch safety on 216 schedules. Device checks pending. |
-| 19:54 | Assign expert projections across 108 workers | 0.70 | 0.12 | Native compilation for both unicast and multicast control and 224 host schedules passed. Awaiting device validation. |
-| 20:01 | Contiguous partitions and shared W2 | 0.25 | 0.06 | Compiled all five RISCs offline and checked 448 partition schedules. Awaiting device validation. |
+| 19:46 | Packed routing and projection overlap | 0.40 | 0.12 | Native compilation and CPU checks passed, including prefetch safety on 216 schedules. Device results below. |
+| 19:54 | Assign expert projections across 108 workers | 0.70 | 0.12 | Native compilation for both unicast and multicast control and 224 host schedules passed. Device results below. |
+| 20:01 | Contiguous partitions and shared W2 | 0.25 | 0.06 | Compiled all five RISCs offline and checked 448 partition schedules. Device results below. |
+| 20:12 | Measure 72-worker overlap | 0.08 | 0.02 | 865325bf31 passed 36 cases. |
+| 20:19 | Measure 108-worker overlap | 0.08 | 0.01 | 8a98e57bd1 passed 50 cases. |
+| 20:24 | Measure contiguous partitions and W2 sharing | 0.08 | 0.01 | d2d89cb323 passed 24 cases. |
+| 20:35 | Select opt-in schedule at five widths | 0.12 | 0.08 | d2d89cb323 passed 70 cases. Host tests compared 660 launch calls including all older modes. |
+| 20:38 | Two-stage B16 activation exchange | 0.16 | 0.05 | Six native builds and 3243 simulated waves passed. |
 
 ### Device results on 8f3296e606b
 
@@ -310,3 +315,35 @@ A first-order extrapolation from the measured resident projections at 2048 gives
 Add C to T to group contiguous token tile rows instead of every third tile row. On the two 2048-token CPU prefixes this gives 97 and 98 W13 blocks per worker and 294 and 307 W2 reads per trio. It lowers the direct DRAM bounds to 1.698 and 1.768 ms and the compute bounds to 1.041 and 1.053 ms.
 
 The D option reads each pair of W2 stripes once for every trio that needs it. The global schedule identifies a participating source worker and a destination CB offset in each active partition. Each receiver reserves 18 tiles before posting an arrival to the source. The source uses a separate cumulative arrival count per sending partition, sends the 36 KiB stripe pair unicast to each active peer and releases each receiver after a write barrier. Semaphores 0–2 count requests and 5 counts completions. Hardware allocates all counters at zero. Strict ascending expert order across partitions keeps these waits acyclic. With C and D together the 2048-token DRAM bounds become 1.245 and 1.299 ms. This trades about 232 and 240 MB of DRAM reads for unicast traffic. The CPU check includes the destination byte offset of every remote write under cyclic and contiguous assignment.
+
+### Shape sweep with precise SiTU and route normalization
+
+On 865325bf31, all 30 instrumented 72-worker cases and six direct launches agreed exactly with the decoder on live rank outputs. All padding was zero. The 108-worker NoC coordinates agreed across all four ranks, using three rectangles spanning the two ranges of physical columns 1–7 and 10–13. The indexed token plan reduced 2048-row dispatch after routing from 442 to 284 µs. Splitting W13 reads between both NoCs shortened gate/up processing from 4.03 ms with PM to 2.11 ms with PMX. PMX took 6.499/6.430 ms overall. PMXA took 6.488/6.489 ms, with W2 still taking about 3.55 ms.
+
+On 8a98e57bd1 the 108-worker schedules matched all 50 instrumented cases, including 17 and 579 rows. Multicast distributed the 2048-row schedule in 297 µs versus 438 µs for unicast. Splitting W13 reads and pipelining W2 improved this shape from 7.696/7.276 ms (T) to 5.310/5.351 ms (TMX) and 5.060/5.100 ms (TMXA). Gate/up and down projections took 2.07 and 2.15 ms. The first d2d89cb323 run also matched on all 24 comparisons for TMXA with C, D and CD. The largest gain was at 1024 rows, from 3.292/3.436 ms to 3.009/3.024 ms with CD.
+
+The second d2d89cb323 run used five distinct lengths of the same long-prompt prefixes. Each entry shows visit 0 / visit 5 in ms from eight traced iterations. Mode 4 uses its direct launch without instrumentation. The other measurements include per-token route records and worker timestamps. Every instrumented case checks the rank-local partial, expert IDs and FP32 route weights against B16. All launches check padded outputs too.
+
+| Rows | Mode 4 | PMX | TMX | TMXA | TMXAC | TMXAD | TMXACD |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 1.292/1.359 | 1.549/1.666 | 1.943/2.104 | 1.928/2.108 | 1.957/2.153 | 1.612/1.741 | 1.634/1.775 |
+| 256 | 1.672/1.717 | 1.845/1.929 | 2.407/2.499 | 2.385/2.458 | 2.315/2.395 | 1.896/1.959 | 1.857/1.925 |
+| 512 | 2.549/2.707 | 2.438/2.504 | 2.861/2.888 | 2.791/2.811 | 2.711/2.777 | 2.227/2.250 | 2.194/2.249 |
+| 1024 | 4.674/4.749 | 3.703/3.775 | 3.323/3.327 | 3.318/3.550 | 3.182/3.198 | 3.053/3.058 | 3.025/3.019 |
+| 2048 | 8.624/8.554 | 6.417/6.431 | 5.312/5.326 | 5.030/5.108 | 4.984/5.064 | 5.039/5.107 | 4.963/5.071 |
+
+Mode 5, exposed as INK_WIDE_TEAM, uses TMXACD for scaled XA at 512 rows and above. It follows mode 4 elsewhere. At 2048 the two visits averaged 5.017 ms versus 8.589 ms for mode 4. A linear 48-visit extrapolation saves about 171 ms per 2048 tokens before accounting for the other layers' routing differences. The measured stage is still well above the 1.245–1.299 ms DRAM and 1.041–1.053 ms compute lower bounds. At 512 the corresponding bounds are 0.996–1.087 ms and 0.401–0.412 ms. At 1024 they are 1.085–1.163 ms and 0.601–0.618 ms.
+
+The 2048-token precision discrepancies were unchanged from the resident measurements. The comparison used the original single-plane router. Split router and full graph timings require their own validation. For a direct isolated check use prefill.scaled_probe --fast5 --resident --experiments TMXACD --precise-situ --precise-norm --long --modes XA --visits 0 5 --rows 128 256 512 1024 2048 under tools/job.py.
+
+### Multi-token decoder activation exchange
+
+The 76ebb30aba telemetry at B16 and 32768 cached positions showed 1442 expert loads across 48 visits. Their gate/up/down bytes alone cost at least 11.213 ms at 512 GB/s. Measured MoE was 19.549 ms plus 0.057 ms of final down projection. The route and schedule took 19.85 µs on average per visit. For 158 full waves, the mean latest gate/up read was 57.28 µs after the previous gather, SiTU finished by 60.58 µs, workers reached the gather after 62.57 µs and down reads finished by 65.26 µs. The last of 72 peer reads finished after 98.44 µs, spending 35.87 µs gathering. Reducing the exchange to 10–15 µs would save about 3.3–4.1 ms on full waves alone. There were also 44 trimmed final waves.
+
+The diagnostics leave the W2 K order unchanged. Add one name to the --compare combinations in precision_probe. PUSH still handles B1 where enabled.
+
+- RELAY reads nine active stripes on each worker of a live row after the usual barrier. Each worker then multicasts its complete 18 KiB row to the other seven members of its column. A second barrier protects the down projection until every multicast completes.
+- ROWCAST first transmits each 2 KiB activation to the nine workers of its row, split over two translated NoC rectangles. After the barrier every receiver pulls one 18 KiB block per live row from its own column. Two nine-tile slots in CB3 allow a one-wave skew. In the decoder, attention has pushed all 24 tiles of CB3, the output projection consumed them and all workers finished normalization before this stage. The isolated probe allocates CB3 explicitly.
+- ROWSEND substitutes nine individual writes for the two row multicasts.
+
+All six native BRISC builds with and without PUSH compiled. A host simulation checked 3243 waves over every active count from eight through 128, including each destination tile and wrapped row slot. Device results pending.
