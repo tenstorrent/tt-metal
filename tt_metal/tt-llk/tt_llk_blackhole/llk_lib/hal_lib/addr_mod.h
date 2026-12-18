@@ -168,6 +168,31 @@ inline void set()
 }
 
 /**
+ * @brief Program math ADDR_MOD slot Slot with M, with or without the bias word. WriteBias true is set<Slot, M>(); false
+ *        writes the SrcA|SrcB and Dest|Fidelity words only, so it is only valid while the slot's bias word holds 0.
+ *        Blackhole's ApplyAddrMod does not read the ADDR_MOD_BIAS_SEC fields (the ISA documentation,
+ *        TensixTile/TensixCoprocessor/RWCs.md, reads them on Wormhole only), so the word that is not written does not change
+ *        any address. Math has no bias field and no Blackhole code sets a nonzero bias increment.
+ */
+template <hal::AddressModifier Slot, Math M, bool WriteBias>
+inline void set_with_bias()
+{
+    if constexpr (WriteBias)
+    {
+        set<Slot, M>();
+    }
+    else
+    {
+        namespace cfg                = hal::cfg;
+        constexpr cfg::Sec S         = detail::section<Slot>;
+        constexpr std::uint32_t src  = detail::src_word(S, M);
+        constexpr std::uint32_t dest = detail::dest_word(S, M);
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::SrcA].Incr>(hal::to_underlying(S), src);
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::Dest].Incr>(hal::to_underlying(S), dest);
+    }
+}
+
+/**
  * @brief Program math ADDR_MOD slot Slot with M and a runtime Dest increment, which replaces M.dest.incr: the
  *        Dest|Fidelity word is written at runtime, the other two stay immediate.
  * @param dest_incr: Dest increment in its 10-bit two's-complement encoding.
