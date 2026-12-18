@@ -35,6 +35,7 @@ constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
 constexpr uint32_t CT_KVBF = 16;    // K/V cache dtype: 1 bf16 (2048 B tiles), 0 bfp8_b (1088 B)
 constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
 constexpr uint32_t CT_RBS = 15;     // ring blocks the credit schedule assumes (<= CT_RB; < CT_RB only to test)
+constexpr uint32_t CT_DYN = 20;     // 1: pieces claimed at run time (fetch-add on the hub's SEM_FREE), not dealt
 constexpr uint32_t CT_SNAKE = 19;   // 1: odd dealing rounds run from the last core
 constexpr uint32_t CT_EAGER = 18;   // 1: reducers take every ready block at each piece boundary (tokens in CB_RTOK)
 constexpr uint32_t CT_OF32 = 17;    // 1: partial rows (O, l, m) in fp32 on the reducer stack (ATTN_O_FP32), 0: bf16
@@ -86,7 +87,7 @@ constexpr uint32_t HK_NONE = 0, HK_Q = 1, HK_K = 2, HK_V = 3, HK_KV = 4;
 constexpr uint32_t SEM_QKV = 8;
 constexpr uint32_t SEM_H = 9;     // chunk cores: all H outputs ready (one multicast increment from the hub)
 constexpr uint32_t SEM_HUB = 10;  // hub: H cores done (unicast increments)
-constexpr uint32_t SEM_FREE = 11;  // chunk cores: reducer stack blocks freed (every reducer increments per block)
+constexpr uint32_t SEM_FREE = 11;  // DYN: on the hub, the next piece number to claim (fetch-add by every reader)
 constexpr uint32_t SEM_OUT = 12;  // hub: reducers' output tiles landed on the M cores
 constexpr uint32_t SEM_ATTN = 0;
 
@@ -142,7 +143,11 @@ constexpr uint32_t CB_RSCR = 42;
 constexpr uint32_t CB_OSTG = 43;
 // reader: -max mask tile (rows 0..15)
 constexpr uint32_t CB_NEG = 44;
-constexpr uint32_t CB_RTOK = 45;  // EAGER: writer -> compute, one word per token: 1 = take a reducer block, 0 = done
+constexpr uint32_t CB_RTOK = 45;
+constexpr uint32_t CB_PIECE =
+    46;  // DYN: reader -> compute, per claimed piece [nch, mask_first, mask_last, red blocks]; nch 0 ends
+constexpr uint32_t CB_WPC = 47;  // DYN: reader -> writer, per claimed piece [valid, b, g, i, k0, k1]  // EAGER: writer
+                                 // -> compute, one word per token: 1 = take a reducer block, 0 = done
 
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;

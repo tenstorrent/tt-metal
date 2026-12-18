@@ -284,8 +284,34 @@ void kernel_main() {
     };
 
     // ---------------- chunk role: Q rows in, partials out ----------------
-    const uint32_t np = core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
-    if (np > 0) {
+    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) == 1;
+    const uint32_t np = DYN ? 0 : core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
+    // DYN: pieces arrive from the reader's claims (CB_WPC); pcs is a ring indexed by piece count
+    uint32_t ngot = 0;
+    bool got_all = false;
+    auto have = [&](uint32_t i) -> bool {
+        if constexpr (!DYN) {
+            return i < np;
+        }
+        while (!got_all && ngot <= i) {
+            cb_wait_front(CB_WPC, 1);
+            volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(get_read_ptr(CB_WPC));
+            if (v[0]) {
+                Piece& p = pcs[ngot % MAXP];
+                p.b = v[1];
+                p.g = v[2];
+                p.i = v[3];
+                p.k0 = v[4];
+                p.k1 = v[5];
+                ++ngot;
+            } else {
+                got_all = true;
+            }
+            cb_pop_front(CB_WPC, 1);
+        }
+        return i < ngot;
+    };
+    if (have(0)) {
         volatile uint32_t* sem_h = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_H));
         const uint32_t qrows = get_arg_val<uint32_t>(RA_QROWS);
         const uint32_t qb = get_arg_val<uint32_t>(RA_QB);
@@ -323,9 +349,10 @@ void kernel_main() {
         };
         noc_semaphore_wait_min(sem_h, 1);
         stamp(dbg, DBG_W_Q);
-        for (uint32_t i = 0; i <= np; ++i) {
-            if (i < np) {
-                const Piece& p = pcs[i];
+        for (uint32_t i = 0; i == 0 || have(i - 1); ++i) {
+            const bool cur = have(i);
+            if (cur) {
+                const Piece& p = pcs[i % MAXP];
                 cb_reserve_back(CB_QRM, HDT);
                 const uint32_t wq = get_write_ptr(CB_QRM);
                 if (i == 0) {
@@ -350,7 +377,7 @@ void kernel_main() {
                 cb_push_back(CB_QRM, HDT);
             }
             if (i > 0) {
-                const Piece& p = pcs[i - 1];
+                const Piece& p = pcs[(i - 1) % MAXP];
                 if constexpr (!OF32) {
                     cb_wait_front(CB_ORM, HDT + 2 * RPH);
                 }
@@ -393,12 +420,16 @@ void kernel_main() {
                     cb_pop_front(CB_ORM, HDT + 2 * RPH);
                 }
             }
-            if (i < np && is_red) {  // compute takes these after piece i
-                if (get_compile_time_arg_val(CT_EAGER) == 1 && i + 1 < np) {
-                    push_blocks_eager(P.need(pcs[i].b, pcs[i].i, RBS));
+            if (cur && is_red) {  // compute takes these after piece i
+                const Piece& p = pcs[i % MAXP];
+                if (get_compile_time_arg_val(CT_EAGER) == 1 && have(i + 1)) {
+                    push_blocks_eager(P.need(p.b, p.i, RBS));
                 } else {
-                    push_blocks_before(P.need(pcs[i].b, pcs[i].i, RBS));
+                    push_blocks_before(P.need(p.b, p.i, RBS));
                 }
+            }
+            if (!cur) {
+                break;
             }
         }
         stamp(dbg, DBG_W_PART);

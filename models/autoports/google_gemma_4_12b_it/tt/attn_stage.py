@@ -69,6 +69,8 @@ CB_RSCR = 42
 CB_OSTG = 43
 CB_NEG = 44
 CB_RTOK = 45
+CB_PIECE = 46
+CB_WPC = 47
 RA_COUNT = 54
 N_XY = 90  # common runtime args: xy of the chunk cores, then the plan weights
 # per-core K/V read weights (rows y = 0..9, columns x = 1..6, 8..10): calibrated on full-layer B=16 32K with the
@@ -548,6 +550,7 @@ class AttnStage:
             int(O_FP32),
             int(os.environ.get("ATTN_EAGER", "1") == "1"),
             int(os.environ.get("ATTN_SNAKE", "1") == "1"),
+            int(os.environ.get("ATTN_DYN", "1") == "1"),
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -726,6 +729,8 @@ class AttnStage:
             _cb(CB_OSTG, rcrs, HDTR, page=1024),
             _cb(CB_NEG, crs, 1),
             _cb(CB_RTOK, rcrs, 2, page=1024),
+            _cb(CB_PIECE, crs, 4, page=1024),
+            _cb(CB_WPC, crs, 4, page=1024),
         ] + kvcbs
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)

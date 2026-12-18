@@ -47,19 +47,20 @@ void kernel_main() {
         get_compile_time_arg_val(CT_NPU),
         get_compile_time_arg_val(CT_PSMIN),
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
-    const uint32_t np = core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
+    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) == 1;
+    const uint32_t np = DYN ? 0 : core_pieces(P, C, pcs, MAXP, get_compile_time_arg_val(CT_SNAKE) == 1);
 
     // plan for compute
     cb_reserve_back(CB_PLAN, 1);
     volatile uint32_t* pl = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_PLAN));
-    pl[PL_NPIECES] = np;
+    pl[PL_NPIECES] = DYN ? 0xFFFFFFFFu : np;
     if (red != NONE) {
         pl[PL_NBLK] = P.nblk ? P.nblk : 1;
     } else {
         pl[PL_NBLK] = 0;
     }
     uint32_t next_blk = 0;
-    for (uint32_t i = 0; i < np; ++i) {
+    for (uint32_t i = 0; i < np && !DYN; ++i) {
         const Piece& p = pcs[i];
         pl[PL_PIECES + PL_W * i] = p.k1 - p.k0;
         pl[PL_PIECES + PL_W * i + 1] = (p.k0 == 0 && P.mask_first(p.b)) ? 1 : 0;
@@ -101,14 +102,66 @@ void kernel_main() {
         }
         cb_push_back(CB_HSC, 1);
     }
-    if (dbg) {
-        uint32_t nchk = 0;
-        for (uint32_t i = 0; i < np; ++i) {
-            nchk += pcs[i].k1 - pcs[i].k0;
-        }
-        reinterpret_cast<volatile uint32_t*>(dbg)[27] = nchk;
+    uint32_t nchk = 0;
+    for (uint32_t i = 0; i < np; ++i) {
+        nchk += pcs[i].k1 - pcs[i].k0;
     }
-    if (np == 0) {
+    // DYN: claim piece numbers from the hub's counter (all readers, in claim order); each claim is passed to compute
+    // and the writer, a failed one as the end marker. pcs is then a ring indexed by claim count.
+    uint32_t nclaimed = 0;
+    bool claims_done = false;
+    const uint32_t ret = scr + 192;                              // fetch-add return word
+    const uint32_t hubxy = get_common_arg_val<uint32_t>(N - 1);  // common args 0..N-1: chunk core xy
+    const uint64_t claim_addr = get_noc_addr(xy_x(hubxy), xy_y(hubxy), get_semaphore(SEM_FREE));
+    auto have_piece = [&](uint32_t i) -> bool {  // piece i of this core exists (claims it if needed)
+        if constexpr (!DYN) {
+            return i < np;
+        }
+        while (!claims_done && nclaimed <= i) {
+            uint32_t n = 0xFFFFFFFFu;
+            if (P.ntot) {
+                noc_fast_atomic_increment<noc_mode, true>(
+                    noc_index, write_at_cmd_buf, claim_addr, NOC_UNICAST_WRITE_VC, 1, 31, false, false, ret);
+                noc_async_atomic_barrier();
+                invalidate_l1_cache();
+                n = *reinterpret_cast<volatile uint32_t*>(ret);
+            }
+            const bool ok = n < P.ntot;
+            Piece p{};
+            if (ok) {
+                p = piece_of(P, n);
+                pcs[nclaimed % MAXP] = p;
+                nchk += p.k1 - p.k0;
+            }
+            cb_reserve_back(CB_PIECE, 1);
+            volatile uint32_t* w = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_PIECE));
+            w[0] = ok ? p.k1 - p.k0 : 0;
+            w[1] = ok && p.k0 == 0 && P.mask_first(p.b) ? 1 : 0;
+            w[2] = ok && p.k1 == P.nch[p.b] && P.mask_last(p.b) ? 1 : 0;
+            w[3] =
+                ok && red != NONE ? P.blocks_before(P.need(p.b, p.i, get_compile_time_arg_val(CT_RBS)), next_blk) : 0;
+            cb_push_back(CB_PIECE, 1);
+            cb_reserve_back(CB_WPC, 1);
+            volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(get_write_ptr(CB_WPC));
+            v[0] = ok ? 1 : 0;
+            v[1] = p.b;
+            v[2] = p.g;
+            v[3] = p.i;
+            v[4] = p.k0;
+            v[5] = p.k1;
+            cb_push_back(CB_WPC, 1);
+            if (ok) {
+                ++nclaimed;
+            } else {
+                claims_done = true;
+            }
+        }
+        return i < nclaimed;
+    };
+    if (!have_piece(0)) {
+        if (dbg) {
+            reinterpret_cast<volatile uint32_t*>(dbg)[27] = 0;
+        }
         stamp(dbg, DBG_R_END);
         return;
     }
@@ -277,8 +330,8 @@ void kernel_main() {
     };
 
     uint32_t trid = 1;
-    for (uint32_t i = 0; i < np; ++i) {
-        const Piece& p = pcs[i];
+    for (uint32_t i = 0; have_piece(i); ++i) {
+        const Piece p = pcs[i % MAXP];
         const uint32_t b = p.b, g = p.g;
         const uint32_t t0 = P.t0[b], t1 = t0 + P.nt[b] - 1;
         for (uint32_t k = p.k0; k < p.k1; ++k) {
@@ -320,6 +373,9 @@ void kernel_main() {
     }
     if (have) {
         complete(pend);
+    }
+    if (dbg) {
+        reinterpret_cast<volatile uint32_t*>(dbg)[27] = nchk;
     }
     noc_async_read_set_trid(0);
     noc_async_write_barrier();

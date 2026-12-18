@@ -205,7 +205,29 @@ void h_phase(uint32_t kind) {
 // ---------------- chunk: flash decode over this core's pieces ----------------
 void red_block();
 void chunk_phase(uint32_t np) {
+    constexpr bool DYN = get_compile_time_arg_val(CT_DYN) == 1;
+    uint32_t nr_prev = 0, nch = 0, mfirst = 0, mlast = 0;
     for (uint32_t pi = 0; pi < np; ++pi) {
+        uint32_t nr_use = 0;
+        if constexpr (DYN) {  // the reader's claim: [nch, mask_first, mask_last, red blocks after it]; nch 0 ends
+            cb_wait_front(CB_PIECE, 1);
+            nch = read_tile_value(CB_PIECE, 0, 0);
+            mfirst = read_tile_value(CB_PIECE, 0, 1);
+            mlast = read_tile_value(CB_PIECE, 0, 2);
+            nr_use = nr_prev;
+            nr_prev = read_tile_value(CB_PIECE, 0, 3);
+            cb_pop_front(CB_PIECE, 1);
+            if (nch == 0) {
+                break;
+            }
+        } else {
+            nch = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi);
+            mfirst = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi + 1);
+            mlast = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi + 2);
+            if (pi > 0) {
+                nr_use = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * (pi - 1) + 3);
+            }
+        }
         if (ROLE_R && pi > 0) {  // reducer blocks the plan puts after the previous piece
             if constexpr (get_compile_time_arg_val(CT_EAGER) == 1) {  // as many as the writer found ready
                 while (true) {
@@ -218,15 +240,11 @@ void chunk_phase(uint32_t np) {
                     red_block();
                 }
             } else {
-                const uint32_t nr = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * (pi - 1) + 3);
-                for (uint32_t r = 0; r < nr; ++r) {
+                for (uint32_t r = 0; r < nr_use; ++r) {
                     red_block();
                 }
             }
         }
-        const uint32_t nch = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi);
-        const uint32_t mfirst = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi + 1);
-        const uint32_t mlast = read_tile_value(CB_PLAN, 0, PL_PIECES + PL_W * pi + 2);
         reconfig_data_format_srca(CB_QRM);
         pack_reconfig_data_format(CB_Q);
         compute_kernel_lib::tilize<HDT, CB_QRM, CB_Q>(1);

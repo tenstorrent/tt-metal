@@ -125,6 +125,22 @@ struct Piece {
     uint32_t i;             // piece index within the segment: stack row P.row(b, i)
 };
 
+// Piece number n (all cores' pieces in one order: user, group, index).
+inline Piece piece_of(const Plan& P, uint32_t n) {
+    uint32_t b = 0;
+    while (P.nbase[b + 1] <= n) {
+        ++b;
+    }
+    const uint32_t o = n - P.nbase[b];
+    Piece p;
+    p.b = b;
+    p.g = o / P.npc[b];
+    p.i = o - p.g * P.npc[b];
+    p.k0 = p.i * P.ps[b];
+    p.k1 = p.k0 + P.ps[b] < P.nch[b] ? p.k0 + P.ps[b] : P.nch[b];
+    return p;
+}
+
 // Pieces of core c, in order. Returns count (<= maxp).
 inline uint32_t core_pieces(const Plan& P, uint32_t c, Piece* out, uint32_t maxp, bool snake) {
     if (P.ntot == 0) {
