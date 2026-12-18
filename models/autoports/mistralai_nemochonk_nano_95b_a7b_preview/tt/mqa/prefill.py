@@ -122,6 +122,8 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
     the last partial tile past n_valid are written as zeros (positions no token holds yet). Returns the per-chip partial [1, 1, T, 3072] (chip c holds its
     own query rows, zeros elsewhere; the caller all-reduces), or with reduced=True the replicated output.
     """
+    if sparse_enabled():
+        return _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid, reduced=reduced)
     mesh = h.device()
     T0 = int(h.shape[2])
     n_valid = T0 if n_valid is None else n_valid
@@ -231,5 +233,87 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         y = ttnn.slice(ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT), [0, 0, a, 0], [1, 1, a + T0, 3072])
         y = ttnn.to_layout(y, ttnn.TILE_LAYOUT)
     elif Tp != T0:
+        y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, T0, 3072])
+    return y
+
+
+def sparse_enabled() -> bool:
+    """Sparse prefill (sparse_prefill/README.md): exact per-query top-2048 indexer and attention over the selected
+    keys on the sequence-sharded caches. NEMOCHONK_SPARSE_PREFILL=0 selects the dense path."""
+    return os.environ.get("NEMOCHONK_SPARSE_PREFILL", "0") != "0"
+
+
+def _shift_rows(h, a, T0):
+    """Rows down by a (row-major concat): first a rows zero, padded to a multiple of 32."""
+    mesh = h.device()
+    hr = ttnn.to_layout(h, ttnn.ROW_MAJOR_LAYOUT)
+    tail = (a + T0 + 31) // 32 * 32 - a - T0
+    parts = [ttnn.zeros([1, 1, a, 3072], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh), hr]
+    if tail:
+        parts.append(ttnn.zeros([1, 1, tail, 3072], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh))
+    return ttnn.to_layout(ttnn.concat(parts, dim=2), ttnn.TILE_LAYOUT)
+
+
+def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *, reduced=False):
+    """mqa_prefill on the sparse path (same contract). Every chip runs all rows over its own keys; returns the
+    per-chip partial (the chips' partials sum to the output)."""
+    from .sparse_prefill import sparse as SP
+
+    mesh = h.device()
+    T0 = int(h.shape[2])
+    n_valid = T0 if n_valid is None else n_valid
+    assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
+    pt = C.page_table_tensor(mesh, page_table_row)
+    ck = _hifi("hifi2")
+    a = start_pos % 32
+    p0 = start_pos - a
+    if a:
+        h = _shift_rows(h, a, T0)
+    T = int(h.shape[2])
+    nv = a + n_valid
+    # ---- K, V, indexer keys; caches (as the dense path)
+    kv = ttnn.linear(h, w["wkv"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
+    kI = ttnn.linear(h, w["i_wk"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)
+    kI = ttnn.layer_norm(kI, epsilon=G.I_EPS, weight=w["i_kn_w"], bias=w["i_kn_b"], compute_kernel_config=_hifi("hifi4"))
+    if a:
+        tkv = ttnn.to_layout(ttnn.reshape(C.gather_kv(mesh, caches, pt, 32, start=p0), [1, 1, 32, 512]),
+                             ttnn.TILE_LAYOUT)
+        tki = ttnn.typecast(C.gather_idx(mesh, caches, pt, 32, start=p0), ttnn.bfloat16)
+        if T > 32:
+            tkv = ttnn.pad(tkv, [(0, 0), (0, 0), (0, T - 32), (0, 0)], 0.0)
+            tki = ttnn.pad(tki, [(0, 0), (0, 0), (0, T - 32), (0, 0)], 0.0)
+        kv = ttnn.where(_rows(mesh, T, 0, a, 2 * A_D), tkv, kv)
+        kI = ttnn.where(_rows(mesh, T, 0, a, I_D), tki, kI)
+    if nv < T:
+        kI = ttnn.where(_rows(mesh, T, 0, nv, I_D), kI, 0.0)
+    kI8 = ttnn.typecast(kI, ttnn.bfloat8_b)
+    kv_rm = ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT)
+    C.fill_kv(mesh, caches, kv_rm, pt, p0, nv)
+    C.fill_idx(mesh, caches, kI8, pt, p0, nv)
+    for t in (kv, kI, kI8, kv_rm):
+        ttnn.deallocate(t)
+    # ---- queries of every row (all chips)
+    q = ttnn.linear(h, w["wq"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,T,4096]
+    mu = ttnn.mean(h, dim=-1, keepdim=True)
+    hc = ttnn.subtract(h, mu)
+    var = ttnn.mean(ttnn.multiply(hc, hc), dim=-1, keepdim=True)
+    hn = ttnn.multiply(hc, ttnn.rsqrt(ttnn.add(var, G.I_EPS)))
+    qI = ttnn.linear(hn, w["i_wq"], bias=w["i_wq_b"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,T,512]
+    wI = ttnn.linear(h, w["i_ww"], compute_kernel_config=_hifi("hifi4"), dtype=ttnn.bfloat16)  # [1,1,T,32]
+    for t in (hc, hn):
+        ttnn.deallocate(t)
+    o = SP.sparse_attention(mesh, caches, pt, q, qI, wI, p0, a, n_valid)  # per-chip partial, fp32 [1,1,T,4096]
+    for t in (q, qI, wI):
+        ttnn.deallocate(t)
+    y = ttnn.linear(o, w["wo"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,T,3072] per-chip partial
+    ttnn.deallocate(o)
+    if reduced:
+        from ..common import all_reduce
+
+        y = all_reduce(y)
+    if a:
+        y = ttnn.slice(ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT), [0, 0, a, 0], [1, 1, a + T0, 3072])
+        y = ttnn.to_layout(y, ttnn.TILE_LAYOUT)
+    elif T != T0:
         y = ttnn.slice(y, [0, 0, 0, 0], [1, 1, T0, 3072])
     return y
