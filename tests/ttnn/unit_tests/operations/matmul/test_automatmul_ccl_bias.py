@@ -268,32 +268,58 @@ def test_mmrs_signature_fused_activation(mesh_device, device_params, axis, act):
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
-def test_ag_weight_in_l1_refused(mesh_device, device_params, axis):
-    """an all-gather weight in L1: refused (tt-metal's fused AG takes it, Galaxy 291832 probe ag_w_l1, but automatmul's
-    split path ran 1.07-1.12 x tt there, QB2 293572; served when the fused AG reads it)"""
+@pytest.mark.parametrize("path", ["fused", "split", None])
+@pytest.mark.parametrize("S, K, Nn", [(256, 2048, 512), (2048, 6144, 1280)])
+def test_ag_weight_in_l1(mesh_device, device_params, axis, path, S, K, Nn):
+    """an all-gather weight in L1 interleaved (tt-metal's fused AG takes it, Galaxy 291832 probe ag_w_l1): read in place
+    by the fused AG's 2D in1 sender (GCL4), or by the split path's matmul; the priced pick (None) too. An L1-sharded
+    weight stays refused"""
     n = ngroups(axis)[1]
-    S, K, Nn = 256, 2048, 512
     torch.manual_seed(0)
     Ws = [torch.randn(K, Nn) / math.sqrt(K) for _ in range(n)]
     wt = mesh_per_die(mesh_device, [Ws[rank_of(axis, d)] for d in range(R * C)], ttnn.bfloat8_b,
                       memory_config=ttnn.L1_MEMORY_CONFIG)
-    x, _ = group_x(mesh_device, axis, S, K // n)
-    with pytest.raises(ValueError):
-        amm().all_gather_matmul(x, wt, cluster_axis=axis)
+    Wr = {rank_of(axis, e): t.reshape(K, Nn) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    y = amm().all_gather_matmul(x, wt, cluster_axis=axis, path=path)
+    check(y, lambda d: ag_ref(axis, xs, Wr, d), 0.998, f"ag L1 weight path={path} S {S}")
+    if path is None and S == 256:
+        sh = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                               ttnn.ShardSpec(ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0),
+                                                                                ttnn.CoreCoord(7, 0))]),
+                                              [K, Nn // 8], ttnn.ShardOrientation.ROW_MAJOR))
+        ws = mesh_per_die(mesh_device, [Ws[rank_of(axis, d)] for d in range(R * C)], ttnn.bfloat8_b, memory_config=sh)
+        with pytest.raises(ValueError):
+            amm().all_gather_matmul(x, ws, cluster_axis=axis)
 
 
 @MESH
 @FABRICS
 @AXES
 @pytest.mark.timeout(TIMEOUT)
-def test_ag_swiglu_bias_refused(mesh_device, device_params, axis):
-    """F22 held (the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572): refused"""
+@pytest.mark.parametrize("S, h", [(256, 1088), (1024, 2176), (2048, 1088)])
+def test_ag_swiglu_bias(mesh_device, device_params, axis, S, h):
+    """F22: a bias with SwiGLU on tt-metal's fuse_swiglu weight (per die [g0, u0, g1, u1, ...]): the bias of the paired
+    width added before the gate / up fold (as tt-metal's fused AG, Galaxy 293045 probe), the split path's 2D program;
+    h 2176 (N' 4352, Nt % 8 == 0: the weight read in natural order, the NaN of QB2 294213). The fused path refuses."""
     n = ngroups(axis)[1]
-    S, K, h = 256, 5120, 1088
+    K = 5120
     torch.manual_seed(0)
     Wp = [torch.randn(K, 2 * h) / math.sqrt(K) for _ in range(n)]
     wt = ttnn_weight(mesh_device, axis, Wp, "bf8")
-    x, _ = group_x(mesh_device, axis, S, K // n)
-    b, _ = _bias(mesh_device, axis, n, 2 * h)
+    Wd = {rank_of(axis, e): t.reshape(K, 2 * h) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    b, bias_r = _bias(mesh_device, axis, n, 2 * h)
+    y = amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
+    assert list(y.shape) == [1, 1, S, h]
+    cw, _ = amm()._ccl_weight(wt, "ag", cluster_axis=axis, swiglu=True)  # (the SwiGLU wrap's own entry)
+    mode = (amm()._op().automatmul_last_info(cw.layout) or {}).get("mode")
+
+    def ref(d):
+        z = ag_ref(axis, xs, Wd, d, bias=bias_r).reshape(S, h // 32, 2, 32)
+        return (torch.nn.functional.silu(z[:, :, 0]) * z[:, :, 1]).reshape(S, h)
+
+    check(y, ref, 0.995, f"swiglu+bias S {S} h {h}")
+    assert mode == "2D", mode
     with pytest.raises(ValueError):
-        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
+        amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b, path="fused")

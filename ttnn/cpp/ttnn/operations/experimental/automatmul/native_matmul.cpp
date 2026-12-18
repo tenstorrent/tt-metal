@@ -405,7 +405,9 @@ std::vector<prim::Automatmul2DChunk> chunks_of(const cost::PlanC& p) {
 // interleaved family does); that call records whether it did (l1s_route below)
 bool bias_fusable(const Entry& e, const std::optional<std::string>& activation) {
     if (prim::hw::is_pair(prim::hw::act_key(activation))) {
-        return false;  // SwiGLU: no fused bias (matmul_io refuses it; GCL4 F22 held)
+        // SwiGLU (GCL4 F22): the 2D program's bias before the fold (matmul_io serves it on a natural-order paired weight;
+        // debug hook SWIGLU_BIAS=0: never)
+        return prim::debug::get_or("SWIGLU_BIAS", "") != "0" && !e.l1s && e.call.plan.mode == "2D";
     }
     // Debug hook BIAS_NOFUSE (_debug.py): "1" runs every plan without its bias (and activation), matmul_io adds both
     // after: exercises the unfused paths (NAT6: the in-place add into an output_tensor) on plans that fuse
@@ -738,9 +740,9 @@ Tensor matmul(
     std::optional<std::string> force_c = force;
     if (nch > 1) {
         if (output.has_value() || in_sh || out_sh || th != 32 || layout->batch > 1 || tra || prim::hw::is_pair(epi.act) ||
-            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0) {
+            nch > prim::kMaxOutChunks || layout->Nt % nch || (force && *force != "2D") || ktf != 0 || tern.has_value()) {
             refuse("output chunks are written natively by the 2D program on interleaved 32x32-tile tensors with N in "
-                   "whole tiles per chunk (no preallocated output, SwiGLU or transpose_a)");
+                   "whole tiles per chunk (no preallocated output, SwiGLU, transpose_a or fused addcmul)");
         }
         epi.ochunk = layout->Nt / nch;
         out_sig += ";oc" + std::to_string(nch);

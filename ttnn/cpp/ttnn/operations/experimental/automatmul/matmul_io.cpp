@@ -267,9 +267,15 @@ Tensor io_impl(
         refuse(std::string("input dtype must be bfloat16, bfloat8_b, bfloat4_b or float32, got ") + dt_name(a_in.dtype()));
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
-    if (bias.has_value() && pair) {
-        // (GCL4 F22, held: the 2D program's bias before the SwiGLU fold is wrong on the transposed grid, QB2 293572)
-        refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+    // GCL4 F22: a row bias of the paired width [g0, u0, g1, u1, ...] (tt-metal's fuse_swiglu order) fused by the 2D
+    // program before the gate / up fold, on a paired weight read in place in natural order (wrap_ag_weight swiglu: the
+    // bias's columns are the weight's; a prepared paired weight's strip order has no user-visible bias order). Debug
+    // hook SWIGLU_BIAS=0: refused (A / B). (The NaN at N' 4352 was the pairs read as permuted strips: e1510366536.)
+    const bool f22 = bias.has_value() && pair && layout->pairs && layout->il && !layout->trb &&
+                     prim::debug::get_or("SWIGLU_BIAS", "") != "0";
+    if (bias.has_value() && pair && !f22) {
+        refuse("a bias with activation='swiglu' is served on tt-metal's fuse_swiglu weight read in place by the "
+               "collectives (all_gather_matmul swiglu=True) only (the bias precedes the pair's fold)");
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
@@ -512,7 +518,7 @@ Tensor io_impl(
         const auto bt = bias->tensor_spec().tile();
         // NAT6 (R9b): with th-row input tiles (th < 32) the bias in the same th x 32 tiles is fused too (the tiny-tile
         // BANDS plans' bias CB in the input's tiles), as tt-metal fuses it (get_post_process_bias: padded[-2] == th)
-        bias_try = !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+        bias_try = (!pair || f22) && lead == 1 && layout->batch == 1 && bs[-1] == layout->N &&
                    bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == layout->tw &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
@@ -639,7 +645,8 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
-        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
+        const auto force_c = f22 ? std::optional<std::string>(force.value_or("2D")) : force;  // (F22: on 2D)
+        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff, nullptr,
                     tern_try ? tern : std::nullopt);
     } catch (const std::invalid_argument&) {
