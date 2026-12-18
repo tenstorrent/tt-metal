@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <internal/fabric.hpp>
+#include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
@@ -92,11 +93,14 @@ struct Batches {
 
 // Wide rows on a two-link Galaxy torus. Split packets need early forwarding
 // even on long streams. Keep the larger reader group to feed both packets.
-constexpr Batches wide_batches(uint32_t rows, uint32_t row_bytes, bool split) {
+constexpr Batches wide_batches(uint32_t rows, uint32_t groups_per_piece, bool split) {
     if (split) {
         return {kGroups.back(), rows < kMediumRows ? kDefaultBatch : kMediumBatch};
     }
-    const uint32_t threshold = row_bytes == 10 * 1024 ? kMediumRows : kLongRows;
+    // Blackhole 8x4 torus sweep, two links: the shortest two-piece rows (DS V4.1 Flash)
+    // switch to 32-entry batches at 160 rows/chip. Wider rows keep early forwarding until 320.
+    const uint32_t threshold =
+        groups_per_piece == sparse_dispatch_2d_layout::codec::kMinGroups ? kMediumRows : kLongRows;
     return {4, rows < threshold ? kEarlyBatch : kMediumBatch};
 }
 
@@ -138,18 +142,17 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const auto payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
     const uint32_t raw_packets = row_pieces(row_bytes, payload);
     const bool blackhole_arena = arena_buf && mesh->arch() == tt::ARCH::BLACKHOLE;
-    const bool eligible = blackhole_arena && t.xbuf.dtype() == DataType::BFLOAT16 && args.pack == 1;
-    const auto encoded = eligible ? wire::packet_plan(row_bytes, payload) : wire::PacketPlan{};
+    const auto encoded = wire::packet_plan(row_bytes, payload);
     const uint32_t pieces = encoded.pieces;
     const uint32_t space = arena_buf ? arena_buf->aligned_size_per_bank() : 0;
     // Batch selection depends only on the hashed plan, group cap and tensor specs.
     // Reuse the ring geometry above, and never grow the static CBs or the arena.
     Batches batch{args.group, kDefaultBatch};
     if (blackhole_arena && args.group >= kGroups.back() && payload >= kLongBatch.capacity * lay::kEntryBytes) {
-        const bool wide =
-            topo.R == 8 && topo.C == 4 && topo.wrap_x && topo.wrap_y && plan.num_links == 2 && pieces == 2;
+        const bool wide = topo.R == 8 && topo.C == 4 && topo.wrap_x && topo.wrap_y && plan.num_links == 2 &&
+                          pieces == 2 && args.pack == 1 && t.xbuf.dtype() == DataType::BFLOAT16;
         const auto regular = S >= kLongRows ? kLongBatch : S >= kMediumRows ? kMediumBatch : kDefaultBatch;
-        batch = wide ? wide_batches(S, row_bytes, raw_packets > 1) : Batches{args.group, regular};
+        batch = wide ? wide_batches(S, encoded.groups, raw_packets > 1) : Batches{args.group, regular};
     }
     const auto size_for = [&](const Batches& b) {
         return cb_sizes(ml.total_entries, row_bytes, plan_bytes, b.group, b.manifest.capacity);
@@ -165,33 +168,53 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
     const auto worker_core = [](uint32_t i) {
         return CoreCoord{relay::kOriginX + relay::x(i), relay::kOriginY + relay::y(i)};
     };
-    const auto can_stage = [&] {
+    const auto raw_reason = [&]() -> const char* {
+        if (!arena_buf) {
+            return "no arena";
+        }
+        if (!blackhole_arena) {
+            return "requires Blackhole";
+        }
+        if (args.pack != 1) {
+            return "multiple rows per packet";
+        }
+        if (t.xbuf.dtype() != DataType::BFLOAT16) {
+            return "requires BF16";
+        }
+        if (!pieces) {
+            return wire::packet_plan(row_bytes, ~0u).pieces ? "fabric payload too small" : "unsupported row width";
+        }
         if (!geometry.waves) {
-            return false;
+            return S <= relay::kWorkers ? "too few rows for a wave and prefix" : "insufficient worker scratch";
         }
         const auto& memory = t.arena->memory_config();
         const auto& spec = memory.shard_spec();
-        if (!spec) {
-            return false;
+        if (!spec || !spec->grid.contains(workers)) {
+            return "arena does not cover worker grid";
         }
-        const auto& grid = spec->grid;
-        if (!grid.contains(worker_origin)) {
-            return false;
+        if (port_set.intersects(workers)) {
+            return "port overlaps worker grid";
         }
         const auto origin = virt(worker_origin);
         for (uint32_t i = 0; i < relay::kWorkers; ++i) {
-            const auto core = worker_core(i);
-            if (!grid.contains(core) || port_set.contains(core)) {
-                return false;
-            }
-            auto v = virt(core);
+            const auto v = virt(worker_core(i));
             if (v.x != origin.x + relay::virtual_x_offset(relay::x(i)) || v.y != origin.y + relay::y(i)) {
-                return false;
+                return "unexpected virtual worker coordinates";
             }
         }
-        return true;
-    };
-    const bool codec = can_stage();
+        return nullptr;
+    }();
+    const bool codec = raw_reason == nullptr;
+    log_debug(
+        tt::LogOp,
+        "sparse_dispatch_2d: {} ({}), rows/chip={}, row={} B, payload={} B, arena/core={} B, waves={}",
+        codec ? "codec" : "raw",
+        codec ? "lossless BF16" : raw_reason,
+        S,
+        row_bytes,
+        payload,
+        space,
+        codec ? geometry.waves : 0);
     const auto arena_off = sizes.arena_offsets();
     if (arena_buf != nullptr) {
         TT_FATAL(

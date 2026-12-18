@@ -54,8 +54,15 @@ header before reuse, so each stream needs one buffer.
 
 On Blackhole, 64 non-port workers encode a suffix of complete 64-row waves. The host checks the
 worker grid, virtual coordinates and arena capacity. Ports send a raw prefix while workers encode
-the first wave. All 64 workers publish readiness before the ports start a wave. Without an
-eligible layout the same ports send raw rows throughout.
+the first wave. Each worker increments one shared counter per wave. Every port waits for 64
+arrivals before reading that wave. A shared counter keeps publication at 64 increments per
+wave even on chips with eight ports. Each wave has its own counter so early arrivals for the
+next wave cannot release the current one.
+
+Without an eligible layout the same ports send raw rows throughout. On a program cache miss,
+the Op debug log reports the chosen transport, wave count and any reason for raw transport. To see it,
+build with `TT_METAL_ENABLE_LOGGING=ON` and run with `TT_LOGGER_LEVEL=debug TT_LOGGER_TYPES=Op`.
+This reports the program choice. Individual outlier rows can still go raw at runtime.
 
 Each piece contains five to seven 1 KiB groups. The SFPU packs 16 vectors into 13 by subtracting
 `0x3200` from nonzero BF16 bit patterns with exponent fields 100 through 131. Code zero represents
@@ -103,7 +110,7 @@ port cores and semaphore words are computed once per resources object.
 - Port placement and links come from `MoEBlockResources` (`tt_fabric::get_forwarding_eth_core`). Placement changes
   only performance, never the result.
 - `group` is one of 2, 4, 8 (`kGroups`): at least 2 so the sender can pair rows, and the cap of 8 is an
-  empirical choice. `manifest_batch` defaults to 16 (`kManifestBatch`), with the Blackhole tuning described above.
+  empirical choice. The factory chooses `manifest_batch` internally, starting at 16 (`kManifestBatch`).
 
 ## Tests
 
@@ -116,8 +123,9 @@ port cores and semaphore words are computed once per resources object.
   a row of positive zeros must overwrite a marker in the receiver's encoded page. The 10,240-token split case
   checks that the first of three waves arrives in a 1,280 KiB arena.
 
-On a 4×4 Blackhole ring×ring carve, run
-`scripts/run_safe_pytest.sh models/demos/deepseek_v3_d_p/tests/moe_block/test_dispatch_paths.py`.
-At 10,240 tokens this exercises both worker counter columns, idle links, a single owner with
+Run `scripts/run_safe_pytest.sh models/demos/deepseek_v3_d_p/tests/moe_block/test_dispatch_paths.py`
+on Blackhole ring×ring meshes. The model checks verify an encoded landing with Kimi K3.1 at
+5,120 tokens on 4×4 and GLM 5.3 at 2,560 and 5,120 tokens on 8×4, using each model's arena and
+fabric payload. The 4×4 Kimi test at 10,240 tokens exercises both worker counter columns, idle links, a single owner with
 padded four-hop routes, and dense traffic. Two trace replays must overwrite a poisoned L1 page
 with different encoded values. The test verifies the dispatched BF16 bits without checkpoint data.

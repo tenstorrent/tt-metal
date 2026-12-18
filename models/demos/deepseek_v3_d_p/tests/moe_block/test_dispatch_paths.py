@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Dispatch completion and codec replay on a Blackhole 4×4 ring × ring carve."""
+"""Blackhole MoE dispatch transport selection and replay on ring × ring meshes."""
 
 import pytest
 import torch
@@ -108,3 +108,31 @@ def test_completion(case, mesh_device, device_params):
             assert ((matches & (masks != 0)) | (unchanged & ~required)).all(), (pattern, chip)
         ttnn.deallocate(candidate)
         ttnn.deallocate(route)
+
+
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole codec")
+@bench._parametrize(
+    [
+        bench.BlockCase("kimi_k3_1", "xy4", 5120),
+        bench.BlockCase("glm53", "8x4", 2560),
+        bench.BlockCase("glm53", "8x4", 5120),
+    ]
+)
+def test_model_codec(case, mesh_device, device_params):
+    # Use the model's actual payload, worker grid and arena. A raw dispatch also
+    # produces zeros in DRAM, so check the receiver's encoded L1 page directly.
+    model = bench.MODELS[case.model]
+    ffn = TtMoEBlockFfn(mesh_device, model.cfg, layer_idx=model.layer)
+    block = ffn._block(case.chunk, case.chunk // 2560)
+    arena = ttnn.allocate_tensor_on_device(block.arena_spec, mesh_device)
+    x = ttnn.from_torch(
+        torch.zeros(1, 1, case.chunk, ffn.dims.routed_width, dtype=torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+    )
+    chips = mesh_device.get_num_devices()
+    words = torch.zeros(chips, 1, 1, 1, case.chunk // chips, 1 if chips <= 16 else 2, dtype=torch.int32)
+    words[0, ..., 0] = 1 << 1  # Route chip 0's rows to chip 1.
+    route = _mesh(mesh_device, words.flatten(-2), ttnn.uint32)
+    with check_dispatch_landing(mesh_device, arena, expected_word=0):
+        ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, block.resources, arena=arena)
