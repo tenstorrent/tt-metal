@@ -1,4 +1,4 @@
-Current item: split local attention across otherwise idle decode workers | started 2026-12-18 18:42:32 UTC | next: check hybrid teacher logits and run all 22 parameter tests | latest B1 32768 DRAM utilization: 44.69% at 6b2e9b058ab
+Current item: run all 22 TTI parameter tests on 4def4a1d25f and measure serving | started 2026-12-18 18:46:48 UTC | next: check concurrent generation and session reuse then SWE-short | latest B1 32768 DRAM utilization: 44.69% at 6b2e9b058ab
 
 # Inkling 2 Mini on QB2
 
@@ -13,29 +13,29 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 18:40:30 UTC
+## Run cost at 2026-12-18 18:46:49 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$317.3130 API-equivalent · 595,531,257 tokens
+$326.3811 API-equivalent · 613,441,686 tokens
 
-3.2999 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+3.4050 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 589772168 | 585034789 | 0 | 1111054 | 590883222 | 316.3551 | 15.9468 |
+| gpt-6.3-astra | 607651508 | 602825607 | 0 | 1142143 | 608793651 | 325.4232 | 16.3648 |
 | gpt-6.2-sol | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| Total (elapsed) | 594392323 | 589540688 | 0 | 1138934 | 595531257 | 317.3130 | 3.2999 |
+| Total (elapsed) | 612271663 | 607331506 | 0 | 1170023 | 613441686 | 326.3811 | 3.4050 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 212125195 | 210186025 | 0 | 399704 | 212524899 | 115.5759 | 3.2999 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 142886092 | 141755614 | 0 | 292140 | 143178232 | 77.4317 | 3.2928 |
+| main | 222752096 | 220769570 | 0 | 413454 | 223165550 | 120.7062 | 3.4050 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 148044141 | 146895828 | 0 | 299836 | 148343977 | 79.9383 | 3.3981 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 120917016 | 120095941 | 0 | 227754 | 121144770 | 63.7171 | 3.1052 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.2801 |
-| Total (elapsed) | 594392323 | 589540688 | 0 | 1138934 | 595531257 | 317.3130 | 3.2999 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 123011406 | 122163000 | 0 | 237397 | 123248803 | 65.1483 | 3.2024 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.3905 |
+| Total (elapsed) | 612271663 | 607331506 | 0 | 1170023 | 613441686 | 326.3811 | 3.4050 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -118,8 +118,10 @@ $317.3130 API-equivalent · 595,531,257 tokens
 | test ties-to-even vector narrowing in the stripe projection inputs | 2952523 | 2914478 | 0 | 4774 | 2957297 | 1.6611 | 0.0175 |
 | time one-row remote activation reads and parallel prompt experts on real text | 5436434 | 5389684 | 0 | 13596 | 5450030 | 3.0737 | 0.0337 |
 | separate error in cached keys and values from downstream routing errors | 11274224 | 11225775 | 0 | 14636 | 11288860 | 5.4633 | 0.0537 |
-| validate the hybrid serving candidate on short and 32K fp32 teacher logits | 307969 | 306060 | 0 | 186 | 308155 | 0.1451 | 0.0005 |
-| Total (elapsed) | 594392323 | 589540688 | 0 | 1138934 | 595531257 | 317.3130 | 3.2999 |
+| validate the hybrid serving candidate on short and 32K fp32 teacher logits | 4963445 | 4940444 | 0 | 5879 | 4969324 | 2.3953 | 0.0344 |
+| split local attention across otherwise idle decode workers | 9419300 | 9366473 | 0 | 17835 | 9437135 | 4.8826 | 0.0526 |
+| check adapter accuracy and session reuse on the exact hybrid configuration | 3804564 | 3789961 | 0 | 7561 | 3812125 | 1.9352 | 0.0186 |
+| Total (elapsed) | 612271663 | 607331506 | 0 | 1170023 | 613441686 | 326.3811 | 3.4050 |
 
 <!-- /measured-costs -->
 
@@ -1044,3 +1046,35 @@ Hardware narrowing at a373a2f6a0f passed all 25 layer comparisons across all fou
 Estimate 0.15 h design and implementation plus 0.04 device h. For one user the 1024-token window occupies at most nine physical 128-token pages. The 32 workers per KV group leave at least 23 idle even at maximum history. Assign one head per worker for local pages, preserving the ordered reduction. Per-page probability work falls by two thirds, from 24 to eight 16-lane vectors. Repeated KV reads could add up to 2.36 MB per chip per visit (4.61 µs DRAM), or 0.184 ms across the 40 local visits. The 1.93 ms attention-plus-O span at 128 and 3.01 ms at 32K leave 1.58 and 2.07 ms over floor. Separately remove clearing and rescaling a new partial whose previous mass is zero, and prepare padding while the reducer waits.
 
 Use the full checkpoint, fixed repeated page, real projected rows, alternating baseline and trial builds, and all-logit comparison. Compile the attention variants under separate flags. The first test combines fresh accumulation and early padding. Compare that to adding the extra head workers. Offline TRISC2 and writer compiles passed, with no RVV spill/fill instructions. Shared helper changes preserve the original branch when the flags are absent.
+
+The server build 4def4a1d25f passed the 15 CPU checks and the adapter paging, tokenizer, tool parser and template assertions. With the hybrid adapter and all seven prompt widths warm, the short teacher-forced KL was 0.01103 / 0.02878 and top-1 96.56%. Its final logits reproduced exactly after the cold prompt and the page-boundary fork with a 17-token partial chunk.
+
+### Adapter teacher and resume results for 4def4a1d25f
+
+The four-chip adapter used context 1,048,576 and 9232 physical blocks per shared buffer. Device time 0.044 h. This checks the adapter used by the server with teacher forcing. A separate HTTP check measures generation. Restore from an independent prefix at a full 128-token page, prefill another 17 tokens, then process the remainder. That final vector, a separate cold prefill, and iterative one-token decode agreed bit for bit at both lengths. Both greedy and seeded generator controls ran. The 32K teacher's first prompt pass took 28.799 s.
+
+short
+
+| Positions | Count | Mean KL | p95 KL | Top-1 % |
+|---|---:|---:|---:|---:|
+| All | 553 | 0.011028 | 0.028783 | 96.56 |
+| 0-127 | 128 | 0.033482 | 0.167506 | 92.97 |
+| 128-255 | 128 | 0.005883 | 0.025890 | 98.44 |
+| 256-383 | 128 | 0.002184 | 0.012382 | 97.66 |
+| 384-511 | 117 | 0.005877 | 0.015986 | 97.44 |
+| 512-639 | 52 | 0.001784 | 0.006742 | 96.15 |
+
+long
+
+| Positions | Count | Mean KL | p95 KL | Top-1 % |
+|---|---:|---:|---:|---:|
+| All | 436 | 0.018555 | 0.063143 | 96.10 |
+| 32640-32767 | 1 | 0.004833 | 0.004833 | 100.00 |
+| 32768-32895 | 128 | 0.050203 | 0.143469 | 89.06 |
+| 32896-33023 | 128 | 0.005071 | 0.020625 | 98.44 |
+| 33024-33151 | 127 | 0.005886 | 0.031312 | 100.00 |
+| 33152-33279 | 52 | 0.005048 | 0.017081 | 98.08 |
+
+14 of 17 long top-1 disagreements occur in the first full 128-token bucket. On the identical tail without the 32K insertion the first 32 rows had three disagreements vs nine after insertion. The 97th long logit alone contributed 2.092 of the total KL sum 8.090. None of these rows are dropped. Continue the investigation of accumulated drift.
+
+The API test, speed sweep, greedy and seeded HTTP checks, and two-task SWE smoke have been scheduled against the same frozen snapshot. Each phase measures its own host and device sampling counts. These are development measurements pending the accuracy work.
