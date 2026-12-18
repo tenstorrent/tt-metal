@@ -37,6 +37,8 @@ def test_a1_norm_bench(mesh_device, sp_axis, tp_axis, num_links, device_params, 
         ccl_manager=ccl,
         row_capacity=capacity,
     )
+    # The block folds the static weight into the dynamic one, but the norm still reads its parameter.
+    norm.load_torch_state_dict({"weight": torch.ones(hidden)})
     mapping = {sp_axis: 2, tp_axis: 3}
     x = bf16_tensor_2dshard(torch.randn(1, 1, rows * sp, hidden), device=mesh_device, shard_mapping=mapping)
     wgt = bf16_tensor_2dshard(1 + 0.1 * torch.randn(1, 1, rows * sp, hidden), device=mesh_device, shard_mapping=mapping)
