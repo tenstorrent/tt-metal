@@ -81,6 +81,7 @@ def main():
                 dbg=dbg,
                 x_dbg=True,
                 qkv_cols=qkv_cols,
+                dbg_parts=dbg_parts,
             )
             pd = ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems)
             t0 = time.time()
@@ -123,7 +124,14 @@ def main():
                 flush=True,
             )
             torch.save(
-                {"d": d, "x": x, "attn": attn, "qkv_cols": qkv_cols, "layer": li},
+                {
+                    "parts": ttnn.to_torch(dbg_parts).float(),
+                    "d": d,
+                    "x": x,
+                    "attn": attn,
+                    "qkv_cols": qkv_cols,
+                    "layer": li,
+                },
                 f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/mdump_l{li}.pt",
             )
             if min(res.values()) < 0.999:
