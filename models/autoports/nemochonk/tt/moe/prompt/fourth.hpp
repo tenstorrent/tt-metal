@@ -23,8 +23,16 @@ constexpr uint32_t index(uint32_t lane, uint32_t g) {
     return g < per_lane ? g * 3 + lane : cut + 4 * (g - per_lane) + lane;
 }
 
-constexpr uint32_t max_groups = (10 * 4096 + 31 * 512) / 32;
-constexpr uint32_t plan_bytes = ((max_groups + 1) * 68 + 31) / 32 * 32;
+#ifdef NEMO_FOURTH_128
+// The short planner uses the 48-halfword record format. Its first
+// record includes one readiness watermark for each of two half sums.
+constexpr uint32_t batch = 128, stride = 48, panels = 2;
+#else
+constexpr uint32_t batch = 4096, stride = 34, panels = 32;
+#endif
+constexpr uint32_t max_groups = (10 * batch + 31 * 512) / 32;
+constexpr uint32_t plan_bytes = ((max_groups + 1) * 2 * stride + 31) / 32 * 32;
+static_assert(plan_bytes == (batch == 128 ? 51552 : 120864));
 constexpr uint32_t lead = 4, slots = 8;
 static_assert(lead < slots && slots * 4 * 2048 == 65536);
 }  // namespace fourth

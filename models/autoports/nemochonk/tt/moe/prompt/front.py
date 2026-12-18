@@ -65,6 +65,7 @@ class Prompt:
     sum_triplets = False
     subpanels = False
     fourth_start = 0
+    short_fourth = 0
     slot_reuse = 0
     early_column = False
     dram_reorder = 0
@@ -154,6 +155,15 @@ class Prompt:
             self.expand_rows = (
                 64 if early and rows in (2048, 4096, 8192) and self.window == 128 and not self.pair_tail else 0
             )
+        if rows == 128 and self.short_fourth:
+            assert self.short_fourth in (3, 24, 48, 96) and self.paired_shared == 1
+            assert layer.dual and Pipeline.small_groups == 32 and Pipeline.fast_dual and Pipeline.phases == 2
+            assert self.half_sum and self.window == 64 and self.h == 16 and self.links == 2
+            assert self.parallel and self.stream_plan and self.gate_panels and self.projection_ahead == 4
+            assert not (Pipeline.balance or Pipeline.pairs or self.feed or self.side or self.split_shared)
+            assert not (Pipeline.assemble_up or Pipeline.stages or Pipeline.latent_push or self.profile_stalls)
+            self.fourth_start = self.short_fourth
+            self.paired_shared = 2
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)
@@ -415,7 +425,7 @@ class Prompt:
         peers = coords(self.mesh, [b.core, *self.senders, self.plan, *self.gate, *self.down, *self.shared])
         if self.l1:
             peers.extend(coords(self.mesh, self.tilers))
-            if self.stage_shared:
+            if self.stage_shared or self.fourth_start:
                 peers.extend(coords(self.mesh, self.spares))
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         extra = shortcut and self.fourth_start
@@ -748,6 +758,15 @@ class Prompt:
                 for k in ks:
                     if role(k) in {"plan.cpp", "exchange.cpp", "pull.cpp"}:
                         k.defines = [*k.defines, ("NEMO_HALF_SUM", "1")]
+        if self.rows == 128 and self.fourth_start:
+            assert self.short_fourth == self.fourth_start and self.paired_shared == 2 and len(self.spares) == 16
+            assert not (self.stage_shared or self.early_shared or self.half_credit)
+            assert Pipeline.balance == 0 and Pipeline.prompt_activation == 1 and Pipeline.packed(32)
+            for k in ks:
+                if role(k) in {"exchange.cpp", "weights.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_FOURTH_START", str(self.fourth_start))]
+                if "NEMO_FOURTH_START" in dict(k.defines):
+                    k.defines = [*k.defines, ("NEMO_FOURTH_128", "1")]
         if self.rows > 2048:
             # The 4096-row path uses sixteen 256-row gathers, twenty
             # routing counters, and 32 independently signalled reductions.

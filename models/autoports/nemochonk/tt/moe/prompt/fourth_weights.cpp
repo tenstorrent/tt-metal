@@ -25,7 +25,7 @@ void kernel_main() {
     const auto incoming = NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL);
     noc_async_read_one_packet_set_state<true>(get_noc_addr_from_bank_id<true>(bank, 0), 8 * 576, 1);
     for (uint32_t g = 0; g < groups; ++g) {
-        const uint32_t id = records[34 * (1 + fourth::index(3, g))];
+        const uint32_t id = records[fourth::stride * (1 + fourth::index(3, g))];
         const auto src =
             get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 896;
         cb_reserve_back(1, 96);

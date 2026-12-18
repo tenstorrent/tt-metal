@@ -4,7 +4,7 @@
 
 namespace fourth {
 inline void exchange(uint32_t slot) {
-    static_assert(rows == 4096 && shared_workers == 16);
+    static_assert(rows == batch && shared_workers == 16);
     const uint32_t bank = slot % 8;
     const bool down = slot >= 8;
     constexpr uint32_t tilers = shared + shared_workers, helpers_base = tilers + 16;
@@ -20,7 +20,7 @@ inline void exchange(uint32_t slot) {
     ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
     const uint32_t ring = get_write_ptr(16), counters = get_write_ptr(24);
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(10), 2048);
-    auto entry = [&](uint32_t g) { return records + 34 * (1 + index(3, g)); };
+    auto entry = [&](uint32_t g) { return records + stride * (1 + index(3, g)); };
     auto publish = [&]() {
         for (uint32_t c = 0; c < 8; ++c) {
             noc_semaphore_inc(peer(other + c, counters + 16 * bank), 1);
@@ -30,7 +30,7 @@ inline void exchange(uint32_t slot) {
 
     uint32_t panel = 0;
     auto ready = [&](uint32_t next) {
-        while (panel < 32 && records[1 + panel] <= next) {
+        while (panel < panels && records[1 + panel] <= next) {
             for (uint32_t j = 0; j < 8; ++j) {
                 noc_semaphore_inc(peer(tilers + 2 * j + 1, counters + 16 * (panel / 4)), 1u << (8 * (3 - panel % 4)));
             }

@@ -410,7 +410,20 @@ def main():
     p.add_argument("--panel-projection", action="store_true", default=Prompt.panel_projection)
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
+    p.add_argument(
+        "--short-fourth", action="store_true", help="Compare T128 fourth-lane cuts against the normal three streams"
+    )
     a = p.parse_args()
+    if a.short_fourth and not (
+        a.dual
+        and a.rows == [128]
+        and a.phases == [2]
+        and a.balance == [0]
+        and a.fast_dual == [1]
+        and not a.stalls
+        and not a.compare_prompt
+    ):
+        p.error("--short-fourth needs --dual --rows 128 --phases 2 --balance 0 --fast-dual 1 without stall probes")
     if a.compare_wide and (a.tail_plan != [0] or any(a.dram_reorder) or a.stalls):
         p.error("--compare-wide requires --tail-plan 0 without gather or stall probes")
     if a.tail_plan is not None and (
@@ -784,6 +797,24 @@ def main():
                         if a.dual or a.input_groups:
                             mode = "dual" if a.dual else "input groups"
                             print(mode, "snapshots exact", i, n, fast_dual, phases, flush=True)
+                    if a.short_fourth and phases == 2:
+                        for cut in (3, 24, 48, 96):
+                            with patch.object(Prompt, "short_fourth", cut):
+                                print("T128 fourth lane cut", cut, flush=True)
+                                candidate = run(
+                                    mesh,
+                                    layer,
+                                    b,
+                                    gold,
+                                    ckpt(f"layers.{i}.router_biases"),
+                                    n,
+                                    lambda key: ckpt(f"layers.{i}." + key),
+                                    False,
+                                )
+                                assert control.keys() == candidate.keys()
+                                for key in control:
+                                    assert torch.equal(control[key], candidate[key]), (i, cut, key)
+                                print("short fourth snapshots exact", i, cut, flush=True)
                     if a.compare_wide and tail_plan == 0:
                         assert n == 4096 and len(gold["input"]) == n
                         with patch.object(Prompt, "dram_reorder", 2):
