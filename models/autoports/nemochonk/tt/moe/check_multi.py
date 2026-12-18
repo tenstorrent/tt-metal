@@ -119,6 +119,7 @@ def main():
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--compare-native-w1", action="store_true")
     p.add_argument("--plane-reads", nargs="+", type=int, choices=range(10), default=[MoE.plane_reads])
+    p.add_argument("--publish-activation", type=int, nargs="+", choices=range(8), default=[MoE.publish_activation])
     p.add_argument("--steady-up", nargs="+", type=int, choices=(0, 1, 2), default=[MoE.steady_up])
     p.add_argument("--stripe-unpack", nargs="+", type=int, choices=range(4), default=[MoE.stripe_unpack])
     p.add_argument("--fast-dual", nargs="+", type=int, choices=(0, 1), default=[int(MoE.fast_dual)])
@@ -131,6 +132,18 @@ def main():
         p.error("Reducing phases requires split expert operands")
     if any(a.plane_reads) and not MoE.dual:
         p.error("Plane reads require split expert operands")
+    if any(a.publish_activation) and (
+        a.publish_activation[0]
+        or not MoE.dual
+        or a.fast_dual != [1]
+        or a.dual_phases != [2]
+        or a.stripe_unpack != [3]
+        or a.pipeline != [1]
+        or set(a.batches) - {8, 16}
+    ):
+        p.error(
+            "Use --publish-activation 0 N with split two-phase --stripe-unpack 3 --fast-dual 1 --pipeline 1 and batches 8 or 16"
+        )
     if any(a.fast_dual) and not MoE.dual:
         p.error("Source-only changes require split expert operands")
     if a.compare_native_w1:
@@ -183,6 +196,7 @@ def main():
                         phases,
                         plane_reads,
                         steady_up,
+                        publish,
                         native_w1,
                     ) in product(
                         a.pipeline,
@@ -205,12 +219,16 @@ def main():
                         ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
                         a.steady_up,
+                        a.publish_activation,
                         (False, True) if a.compare_native_w1 else (False,),
                     ):
                         model.batch_native_w1 = native_w1
                         print("native W1", native_w1, flush=True)
                         model.plane_reads = plane_reads
                         print("plane reads", plane_reads, flush=True)
+                        model.publish_activation = publish
+                        if any(a.publish_activation):
+                            print("publish activation", publish, flush=True)
                         model.steady_up = steady_up
                         print("steady up", steady_up, flush=True)
                         if a.compare_input_passes:

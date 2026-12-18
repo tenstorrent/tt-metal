@@ -373,6 +373,7 @@ class MoE:
     padded_route = os.environ.get("NEMO_PADDED_ROUTE", "1") == "1"
     row_activation = True
     steady_up = 0
+    publish_activation = 0
     plane_reads = 0
     tagged_reads = 0
     bank_mode = None

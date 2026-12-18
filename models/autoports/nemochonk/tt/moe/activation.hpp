@@ -4,7 +4,7 @@
 // tanh as tanh_tile, visiting the two top faces and their even and odd
 // register lanes. Keep all multipliers in the same order as the control.
 #ifdef NEMO_ROW_ACTIVATION
-#ifdef TRISC_MATH
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (NEMO_PUBLISH & 2))
 inline void row_activation(uint32_t score) {
     for (uint32_t i = 0; i < 2; ++i) {
         auto x = sfpi::vFloat(sfpi::dst_reg[0]) * 0.0625f;

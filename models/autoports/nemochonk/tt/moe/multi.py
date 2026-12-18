@@ -131,6 +131,11 @@ class Group:
         if stripe_unpack:
             assert layer.input_groups and reuse and layer.expert_phases == 2
             assert not dual or layer.fast_dual
+        publish = layer.publish_activation if up else 0
+        if publish:
+            assert publish in range(1, 8) and stripe_unpack and layer.row_activation
+            assert not (layer.steady_up or layer.first_stripe or layer.half_row)
+            assert dual and layer.fast_dual and pipeline and rows in (8, 16)
         if layer.steady_up:
             assert layer.row_activation and (not dual or layer.fast_dual)
             assert layer.steady_up in (1, 2)
@@ -174,6 +179,7 @@ class Group:
                 )
                 + ([("NEMO_INPUT_GROUPS", "1")] if name == "compute" and layer.input_groups else [])
                 + ([("NEMO_STEADY_UP", str(layer.steady_up))] if up and layer.steady_up and name == "compute" else [])
+                + ([("NEMO_PUBLISH", str(publish))] if publish and name in ("compute", "traffic") else [])
                 + ([("NEMO_SHARED_W1_BFP", "1")] if native else [])
                 + ([("NEMO_SPLIT_EXPERT", "1")] if dual else [])
                 + (

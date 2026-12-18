@@ -179,7 +179,11 @@ void kernel_main() {
         const uint32_t idle = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
 #endif
         if constexpr (routed) {
-#ifdef NEMO_STEADY_UP
+#if NEMO_PUBLISH & 2
+            static_assert(DST_SYNC_MODE == DstSync::SyncHalf && DST_ACCUM_MODE);
+            expert_init(2, 3, NEMO_INPUT_GROUPS);
+            tanh_tile_init_pack();
+#elif defined(NEMO_STEADY_UP)
             // Blackhole tanh operates on ADDR_MOD_7. The row matmul
             // configuration uses only modifiers 0..6 and remains live.
 #if NEMO_STEADY_UP == 2
@@ -198,13 +202,33 @@ void kernel_main() {
                         continue;
                     }
 #endif
-#ifndef NEMO_STEADY_UP
+#if !defined(NEMO_STEADY_UP) && !(NEMO_PUBLISH & 2)
                     expert_init(2, 3, NEMO_INPUT_GROUPS);
 #endif
                     tile_regs_acquire();
                     dot<2, 3, 24>();
+#if NEMO_PUBLISH & 2
+                    tile_regs_commit();
+                    cb_reserve_back(17, 1);
+                    // The mailbox order is idle mask, then one weight per
+                    // active contribution including the first idle term.
+#ifdef TRISC_PACK
+                    uint32_t score = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
+                    TTI_SEMWAIT(
+                        p_stall::STALL_TDMA | p_stall::STALL_CFG,
+                        semaphore::t6_sem(semaphore::MATH_PACK),
+                        p_stall::STALL_ON_ZERO);
+                    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset());
+                    _llk_math_eltwise_unary_sfpu_params_(row_activation, 0, VectorMode::R, score);
+                    TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+#endif
+                    pack_tile(0, 17);
+                    tile_regs_release();
+                    cb_push_back(17, 1);
+#else
                     activate_expert();
                     emit<17>();
+#endif
                 }
                 cb_pop_front(2, 24);
             }

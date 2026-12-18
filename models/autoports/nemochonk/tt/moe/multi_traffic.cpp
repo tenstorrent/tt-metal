@@ -306,10 +306,39 @@ void kernel_main() {
                     continue;
                 }
 #endif
-                ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, weights[u * 16 + e]);
+#if NEMO_PUBLISH & 2
+                constexpr auto target = ckernel::ThreadId::PackThreadId;
+#else
+                constexpr auto target = ckernel::ThreadId::MathThreadId;
+#endif
+#if NEMO_PUBLISH
+#ifdef NEMO_SKIP_INACTIVE
+                const bool last = (idle & (1u << u)) || e == 9;
+#else
+                const bool last = e == 9;
+#endif
+                if (!(NEMO_PUBLISH & 1) || !e) {
+                    ckernel::mailbox_write(target, weights[u * 16 + e]);
+                }
                 cb_wait_front(17, 1);
+                // CB17 proves that the score for this output has been
+                // consumed. Prime the next term before waiting on the NoC.
+                if ((NEMO_PUBLISH & 1) && !last) {
+                    ckernel::mailbox_write(target, weights[u * 16 + e + 1]);
+                }
+#else
+                ckernel::mailbox_write(target, weights[u * 16 + e]);
+                cb_wait_front(17, 1);
+#endif
                 noc_async_write(get_read_ptr(17), row(u, acts + e * 2048 + slot * 64), 64);
-                noc_async_write_barrier();
+#if NEMO_PUBLISH & 4
+                if (!last) {
+                    noc_async_writes_flushed();
+                } else
+#endif
+                {
+                    noc_async_write_barrier();
+                }
                 cb_pop_front(17, 1);
 #if NEMO_HALF_ROW
                 if (e == 4 || e == 9) {
