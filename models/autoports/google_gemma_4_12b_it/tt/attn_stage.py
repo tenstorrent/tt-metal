@@ -550,7 +550,7 @@ class AttnStage:
             int(O_FP32),
             int(os.environ.get("ATTN_EAGER", "0") == "1"),
             int(os.environ.get("ATTN_SNAKE", "0") == "1"),
-            int(os.environ.get("ATTN_DYN", "0") == "1"),
+            int(os.environ.get("ATTN_DYN", "0") in ("1", "f" if full else "s")),  # 1 all, s sliding, f full
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
