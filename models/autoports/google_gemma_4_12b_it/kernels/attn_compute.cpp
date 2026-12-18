@@ -380,6 +380,7 @@ void chunk_phase(uint32_t np) {
                 copy_init(l_cur);
                 acq();
                 copy_tile(l_cur, 0, 0);
+                reconfig_data_format_srca(l_cur, m_cur);  // m may be bf16 (ATTN_M_EXACT)
                 copy_tile(m_cur, 0, 1);
                 tile_regs_commit();
                 tile_regs_wait();
@@ -452,6 +453,7 @@ void chunk_phase(uint32_t np) {
             copy_init(l_prev);
             acq();
             copy_tile(l_prev, 0, 0);
+            reconfig_data_format_srca(l_prev, m_prev);  // m may be bf16 (ATTN_M_EXACT)
             copy_tile(m_prev, 0, 1);
             rel_pack(2, CB_FIN);
         }
