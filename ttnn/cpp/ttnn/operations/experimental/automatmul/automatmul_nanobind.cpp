@@ -1187,7 +1187,8 @@ void bind_automatmul(nb::module_& mod) {
            uint32_t grid_y, const std::optional<std::string>& activation, const std::optional<tt::tt_metal::DataType>& dtype,
            const std::optional<tt::tt_metal::MemoryConfig>& memory_config, const std::optional<Tensor>& output_tensor,
            const std::optional<Tensor>& bias, const std::string& fidelity, bool dst_fp32, bool act_exact,
-           const std::string& kernel_dir, std::optional<tt::tt_metal::SubDeviceId> sub_device_id, bool untilize_out) {
+           const std::string& kernel_dir, std::optional<tt::tt_metal::SubDeviceId> sub_device_id, bool untilize_out,
+           bool transpose_a) {
             namespace pp = ttnn::experimental::prim::automatmul::pipe;
             pp::PipeCall call{.gather = gather,
                               .stream_in1 = stream_in1,
@@ -1196,6 +1197,7 @@ void bind_automatmul(nb::module_& mod) {
                               .per_core_N = per_core_N,
                               .grid_x = grid_x,
                               .grid_y = grid_y,
+                              .transpose_a = transpose_a,
                               .untilize_out = untilize_out};
             pp::PipeInfo info;
             Tensor y = pp::pipe_matmul(a, w, prefetcher_pipes, call, activation, dtype, memory_config, output_tensor,
@@ -1238,7 +1240,7 @@ void bind_automatmul(nb::module_& mod) {
         nb::arg("grid_y") = 1, nb::arg("activation") = nb::none(), nb::arg("dtype") = nb::none(),
         nb::arg("memory_config") = nb::none(), nb::arg("output_tensor") = nb::none(), nb::arg("bias") = nb::none(),
         nb::arg("fidelity") = "HiFi2", nb::arg("dst_fp32") = true, nb::arg("act_exact") = false,
-        nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(), nb::arg("untilize_out") = false,
+        nb::arg("kernel_dir") = "", nb::arg("sub_device_id") = nb::none(), nb::arg("untilize_out") = false, nb::arg("transpose_a") = false,
         R"doc(y = act(a @ W + bias) for tt-metal's matmul / linear with prefetcher_pipes: the weight's K blocks delivered over the pipes
         (gather_in0: the activation's ring; mcast_in0: the config grid's first workers), automatmul's Metal 2.0 program.
         -> (y, info): the plan and its price (DESIGN.md 2.69).)doc");

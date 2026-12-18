@@ -109,6 +109,9 @@ uint32_t tl_id(const PipeParams& a) {
     return part ? (a.shape.bias ? 5u : 4u) : 3u;
 }
 
+// GCB4 transpose_a: the raw (as-stored) activation DFB, declared last
+uint32_t raw_id(const PipeParams& a) { return tl_id(a) + (a.shape.untilize ? 1u : 0u); }
+
 uint32_t relay_tiles(const PipeParams& a) {
     const uint32_t entry = a.shape.KB * a.shape.W * a.shape.w_tb;
     const uint32_t ring = a.prefetcher_pipes.front()->ring_size();
@@ -172,7 +175,7 @@ ProgramDescriptor build_descriptor(
     // in0: the activation, resident (NB blocks of [MR][KB])
     {
         CBDescriptor d;
-        d.total_size = (s.in0_stream ? 2u : s.NB) * s.MR * s.KB * s.a_tb;
+        d.total_size = ((s.in0_stream || s.in0_tr) ? 2u : s.NB) * s.MR * s.KB * s.a_tb;
         d.core_ranges = wk;
         d.format_descriptors.push_back(cbfmt(kIn0, a_fmt, s.a_tb));
         pd.cbs.push_back(std::move(d));
@@ -216,6 +219,13 @@ ProgramDescriptor build_descriptor(
         d.format_descriptors.push_back(cbfmt(tl_id(attrs), o_fmt, s.o_tb));
         pd.cbs.push_back(std::move(d));
     }
+    if (s.in0_tr) {  // GCB4: the activation's blocks as stored (resident, or a two-block ring when streamed)
+        CBDescriptor d;
+        d.total_size = (s.in0_stream ? 2u : s.NB) * s.MR * s.KB * s.a_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(raw_id(attrs), a_fmt, s.a_tb));
+        pd.cbs.push_back(std::move(d));
+    }
     // race / A-B hooks: PIPE_SWAP=1 puts the activation reads on NoC0 and the pipe consumer on NoC1 (each RISC on its
     // own NoC); PIPE_PLANT=1 plants the race the relay handshake prevents (compute.cpp AMM_PIPE_PLANT: each block handed
     // back before the unpacker reads it)
@@ -238,7 +248,7 @@ ProgramDescriptor build_descriptor(
         }
     } else {
         k0.kernel_source = attrs.kernel_dir + "/pipe_in0.cpp";
-        k0.compile_time_args = {kIn0,
+        k0.compile_time_args = {s.in0_tr ? raw_id(attrs) : kIn0,
                                 s.MR,
                                 s.KB,
                                 s.NB,
@@ -249,7 +259,8 @@ ProgramDescriptor build_descriptor(
                                 uint32_t(s.in0_dram),
                                 s.in0 == In0Src::Shards ? s.in0_sw : s.NB * s.KB,
                                 std::max(1u, s.in0_shards),
-                                uint32_t(s.in0_stream)};
+                                uint32_t(s.in0_stream),
+                                uint32_t(s.in0_tr)};
     }
     for (uint32_t i = 0; i < s.R; ++i) {
         k0.runtime_args.emplace_back(attrs.workers[i], in0_rt(attrs, dev, i, a_addr));
@@ -288,7 +299,7 @@ ProgramDescriptor build_descriptor(
     ck.core_ranges = wk;
     const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
     ck.compile_time_args = {kIn0, kIn1, s.untilize ? tl_id(attrs) : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
-                            s.in0_stream ? 0u : 1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
+                            (s.in0_stream || s.in0_tr) ? 0u : 1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
         ck.runtime_args.emplace_back(attrs.workers[i], std::vector<uint32_t>{1u, 0u, 0u, 0u, s.ring_order ? i : 0u});
     }
@@ -296,6 +307,12 @@ ProgramDescriptor build_descriptor(
     ck.defines.emplace_back("AMM_PIPE", "1");
     if (s.bias) {
         ck.defines.emplace_back("AMM_BIAS", std::to_string(kBias));
+    }
+    if (s.in0_tr) {
+        ck.defines.emplace_back("AMM_IN0_TR", std::to_string(raw_id(attrs)));
+        if (s.in0_stream) {
+            ck.defines.emplace_back("AMM_IN0_TR_RING", "1");
+        }
     }
     if (s.untilize) {
         uint32_t ub = 1;
@@ -409,7 +426,9 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         const auto& f = c.format_descriptors.front();
         const uint32_t id = f.buffer_index;
         DataflowBufferSpec d{
-            .unique_id = DFBSpecName{(s.untilize && id == tl_id(attrs)) ? "tl" : kDfbName[id]},
+            .unique_id = DFBSpecName{(s.untilize && id == tl_id(attrs))  ? "tl"
+                                     : (s.in0_tr && id == raw_id(attrs)) ? "in0r"
+                                                                         : kDfbName[id]},
             .entry_size = f.page_size,
             .num_entries = c.total_size / f.page_size,
             .data_format_metadata = f.data_format,
@@ -443,7 +462,7 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
                 .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{.processor = dm->processor, .noc = dm->noc}};
         }
         if (ki == kKin0) {
-            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
+            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{s.in0_tr ? "in0r" : "in0"}, .accessor_name = "in0",
                                           .endpoint_type = DFBEndpointType::PRODUCER}};
             for (uint32_t g = 0; g < nsem(attrs); ++g) {
                 ks.semaphore_bindings.push_back(SemaphoreBinding{
@@ -489,6 +508,12 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
             if (s.bias) {
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"bias"}, .accessor_name = "bias",
                                                      .endpoint_type = DFBEndpointType::CONSUMER});
+            }
+            if (s.in0_tr) {  // GCB4 transpose_a: compute reads the raw blocks and produces / consumes the in0 ring
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"in0r"}, .accessor_name = "in0r",
+                                                     .endpoint_type = DFBEndpointType::CONSUMER});
+                ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
+                                                     .endpoint_type = DFBEndpointType::PRODUCER});
             }
             if (s.untilize) {  // GCB4: compute produces and consumes the tilized staging DFB (the untilize pass)
                 ks.dfb_bindings.push_back(DFBBinding{.dfb_spec_name = DFBSpecName{"tl"}, .accessor_name = "tl",
@@ -628,13 +653,19 @@ Tensor pipe_matmul(
             refuse("a batched weight (the pipes deliver one [K, N] weight per call)");
         }
     }
-    const uint32_t K = as[-1], N = ws[-1];
+    if (call.transpose_a && call.gather) {
+        refuse("gather_in0 with transpose_a (the ring's activation shards are [M, K / R])");
+    }
+    if (call.transpose_a && as.volume() != uint64_t(as[-1]) * as[-2]) {
+        refuse("transpose_a with a batched activation over pipes");
+    }
+    const uint32_t K = call.transpose_a ? as[-2] : as[-1], N = ws[-1];
     if (ws[-2] != K) {
         refuse("the activation's K " + std::to_string(K) + " != the weight's " + std::to_string(ws[-2]));
     }
-    const uint32_t Kt = (a.padded_shape()[-1]) / 32;
+    const uint32_t Kt = (call.transpose_a ? a.padded_shape()[-2] : a.padded_shape()[-1]) / 32;
     const uint32_t Nt = w.padded_shape()[-1] / 32;
-    const uint32_t Mpad = a.padded_shape().volume() / a.padded_shape()[-1];
+    const uint32_t Mpad = call.transpose_a ? a.padded_shape()[-1] : a.padded_shape().volume() / a.padded_shape()[-1];
     PipeParams attrs;
     PipeShape& s = attrs.shape;
     s.form = call.gather ? PipeForm::Gather : PipeForm::Mcast;
@@ -713,6 +744,10 @@ Tensor pipe_matmul(
         }
         s.NB = Kt / s.KB;
         s.KV = Kt;
+        if (call.transpose_a && amc.memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+            refuse("transpose_a over pipes reads an interleaved activation");
+        }
+        s.in0_tr = call.transpose_a;
         if (amc.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
             s.in0 = In0Src::Interleaved;
             s.in0_dram = amc.buffer_type() == BufferType::DRAM;
@@ -814,8 +849,8 @@ Tensor pipe_matmul(
         const bool d32 = hw::dst_fp32(s.dst32, s.epi.fp32_out());
         const uint64_t blk = uint64_t(s.MR) * s.KB * s.a_tb;
         const uint64_t outb = uint64_t(s.MR) * s.W * s.o_tb;
-        uint64_t rest = (s.out_sharded ? 0 : outb) + (s.untilize ? outb : 0) +
-                        (s.MR * s.W > 8 || s.bias ? uint64_t(s.MR) * s.W * hw::part_tile_bytes(32, d32) : 0) +
+        uint64_t rest = (s.out_sharded ? 0 : outb) + (s.untilize ? outb : 0) + (s.in0_tr ? 2 * blk : 0) +
+                        (s.MR * s.W > 8 || s.bias || s.in0_tr ? uint64_t(s.MR) * s.W * hw::part_tile_bytes(32, d32) : 0) +
                         (s.bias ? uint64_t(s.W) * s.b_tb : 0);
         const uint64_t room = cost::cb_room_from_allocator(dev);
         if (blk * s.NB + rest > room) {
@@ -852,6 +887,9 @@ Tensor pipe_matmul(
     // the output
     Tensor out;
     ttnn::Shape oshape = as;
+    if (s.in0_tr) {  // [K, M] -> [M, N]
+        oshape[oshape.rank() - 2] = as[-1];
+    }
     oshape[oshape.rank() - 1] = N;
     const TensorSpec ospec(
         oshape,
@@ -892,7 +930,8 @@ Tensor pipe_matmul(
                        uint64_t(s.epi.idt), uint64_t(s.bias), uint64_t(s.bias_dram), uint64_t(s.b_tb),
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
-                       uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream)}) {
+                       uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
+                       uint64_t(s.in0_tr)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

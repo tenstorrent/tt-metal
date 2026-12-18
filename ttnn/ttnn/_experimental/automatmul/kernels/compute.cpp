@@ -78,7 +78,15 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
-#include "amm_epi.h"  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
+#include "amm_epi.h"
+#ifdef AMM_IN0_TR
+// AMM_IN0_TR (host define = the raw activation DFB's id, GCB4 transpose_a; pipe programs, SPILL 1, KCB 1, A_RES 0):
+// the reader lands each block's tiles as stored ([K, M]: transposed tiles) in the raw DFB (resident; AMM_IN0_TR_RING:
+// a two-block ring); before each block's matmul compute transposes its MR x KB tiles into cb_in0 (a two-block ring,
+// 4 tiles per Dst acquire, packer L1 accumulation off for them), then restores the matmul's configuration, as
+// mm2d_compute.cpp's AMM_IN0_TR (tt-metal's transpose_tile_block)
+#include "api/compute/transpose.h"
+#endif  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
 #if defined(AMM_SWIGLU)
 // the pack thread waits for the math thread's Dst, folds every gate / up pair into its gate tile, packs those
 #define AMM_OUT_STEP 2
@@ -288,6 +296,50 @@ inline void body() {
         cb_reserve_back(cb_part, MR * W);
         for (uint32_t cbk = 0; cbk < NCB; ++cbk) {
             const uint32_t b0 = cbk * KCB;
+#ifdef AMM_IN0_TR
+            {
+                constexpr uint32_t cb_raw = AMM_IN0_TR;
+                static_assert(!A_RES && KCB == 1, "AMM_IN0_TR: a two-block in0 ring, one block per pass");
+#ifdef AMM_IN0_TR_RING
+                constexpr bool RAW_RES = false;
+#else
+                constexpr bool RAW_RES = true;
+#endif
+                cb_wait_front(cb_raw, RAW_RES ? (b0 + 1) * ablk : ablk);
+                const uint32_t r0 = RAW_RES ? b0 * ablk : 0;
+                pack_reconfig_l1_acc(0);
+                reconfig_data_format_srca(cb_in1, cb_raw);
+                pack_reconfig_data_format(cb_part, cb_in0);
+                transpose_init(cb_raw);
+                for (uint32_t t0 = 0; t0 < ablk; t0 += 4) {
+                    const uint32_t n = (t0 + 4 <= ablk) ? 4 : ablk - t0;
+                    cb_reserve_back(cb_in0, n);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        transpose_tile(cb_raw, r0 + t0 + i, i);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        pack_tile(i, cb_in0);
+                    }
+                    tile_regs_release();
+                    cb_push_back(cb_in0, n);
+                }
+                if constexpr (!RAW_RES) {
+                    cb_pop_front(cb_raw, ablk);
+                }
+                reconfig_data_format_srca(cb_raw, cb_in1);
+                pack_reconfig_data_format(cb_in0, cb_part);
+                matmul_block_init(cb_in0, cb_in1, AMM_IN1_TR, SBW, SBH, KB);
+                if constexpr (FAST) {
+                    MATH((amm::row_mop_init<MATH_FIDELITY, true>(SBW)));
+                }
+                if (cbk > 0) {
+                    pack_reconfig_l1_acc(1);
+                }
+            }
+#endif
             cb_wait_front(cb_in1, W_RES ? (b0 + KCB) * wblk : KCB * wslot);
             cb_wait_front(cb_in0, A_RES ? (b0 + KCB) * ablk : KCB * ablk);
             const uint32_t i0 = A_RES ? b0 * ablk : 0;
@@ -381,6 +433,9 @@ inline void body() {
             }
         }
         pack_reconfig_l1_acc(0);
+#if defined(AMM_IN0_TR) && !defined(AMM_IN0_TR_RING)
+        cb_pop_front(AMM_IN0_TR, NB * ablk);  // the raw resident blocks
+#endif
         cb_push_back(cb_part, MR * W);
         if (ks_role == 2) {  // K split, other bands: the writer sends cb_part to band 0
             if constexpr (W_RES) {

@@ -47,7 +47,8 @@ PipePlan plan_pipe(const PipeShape& s) {
     // else SBH x SBW subblocks packed to fp32 partials with L1 accumulation after every block (SPILL 1, KCB 1: two
     // blocks per partials pass would read across the relay's wrap whenever the pipe's durable cursor starts at an odd
     // entry, which the program cannot know)
-    p.spill = s.MR * s.W > 8 ? 1u : 0u;
+    // (transpose_a transposes each block in Dst before its matmul, so the output block cannot stay in Dst across K)
+    p.spill = (s.MR * s.W > 8 || s.in0_tr) ? 1u : 0u;
     if (p.spill) {
         p.sbw = largest_divisor_le(s.W, 8);
         p.sbh = 1;

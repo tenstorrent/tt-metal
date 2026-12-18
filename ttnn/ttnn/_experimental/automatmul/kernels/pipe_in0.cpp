@@ -22,6 +22,9 @@
 //   DFB is a ring of two blocks; worker i reads every block itself in K order (MODE 0: the (block, row) runs from the
 //   owners' L1; MODE 1: the tile pages from the banks, as phase 1), one block at a time, and pushes it; compute pops each
 //   block after its tiles (A_RES 0). No semaphores, no peer reads: R x the activation's bytes are read in all.
+// TR (ct arg 12, GCB4: transpose_a, MODE 1 only): the activation tensor is [K, M] (tile pages row-major over its M
+//   tiles, MR of them); (row t, K tile k) is its page k MR + t, a transposed tile, written to the same in0 slot as
+//   MODE 1 writes (t, k) (compute.cpp AMM_IN0_TR transposes each block's tiles before its matmul).
 // RISCV_1 on NoC1 (the pipe consumer is RISCV_0 on NoC0: K1). L1 reads, plus (MODE 1, DRAM) DRAM reads on NoC1; no DRAM
 // writes. Compile-time varargs: 0 cb_in0 (the in0 DFB's id), 1 MR, 2 KB, 3 NB, 4 tile bytes, 5 MODE, 6 R, 7 the first
 // semaphore id, 8 IN0_DRAM (MODE 1), 9 row pitch in tiles (MODE 0: SW; MODE 1: the tensor's K tiles), 10 S (MODE 0).
@@ -53,6 +56,12 @@ void kernel_main() {
     constexpr uint32_t PITCH = get_compile_time_arg_val(9);
     constexpr uint32_t S = get_compile_time_arg_val(10);
     constexpr uint32_t STREAM = get_compile_time_arg_val(11);
+    constexpr uint32_t TR = get_compile_time_arg_val(12);
+    static_assert(!TR || MODE == 1, "pipe_in0: transpose_a reads an interleaved activation");
+    // the interleaved activation's page of (row tile t, K tile k)
+    auto page_of = [](uint32_t page0, uint32_t t, uint32_t k) -> uint32_t {
+        return TR ? page0 + k * MR + t : page0 + t * PITCH + k;
+    };
     constexpr uint32_t ablk = MR * KB;
     constexpr uint32_t ablk_b = ablk * tb;
     static_assert(IN0_WIN >= 1 && IN0_WIN <= 15, "pipe_in0: transaction ids 1..15");
@@ -82,7 +91,7 @@ void kernel_main() {
                     }
                 } else {
                     for (uint32_t kk = 0; kk < KB; ++kk) {
-                        const uint32_t page = page0 + t * PITCH + b * KB + kk;
+                        const uint32_t page = page_of(page0, t, b * KB + kk);
                         const uint32_t dst = dst0 + (t * KB + kk) * tb;
                         const uint64_t src =
                             get_noc_addr_from_bank_id<IN0_DRAM == 1>(page % pg, a_addr + (page / pg) * tb);
@@ -163,7 +172,7 @@ void kernel_main() {
             for (uint32_t b = me; b < NB; b += R) {
                 for (uint32_t t = 0; t < MR; ++t) {
                     for (uint32_t kk = 0; kk < KB; ++kk) {
-                        const uint32_t page = page0 + t * PITCH + b * KB + kk;
+                        const uint32_t page = page_of(page0, t, b * KB + kk);
                         const uint32_t dst = base + b * ablk_b + (t * KB + kk) * tb;
                         const uint64_t src =
                             get_noc_addr_from_bank_id<IN0_DRAM == 1>(page % pg, a_addr + (page / pg) * tb);

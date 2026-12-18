@@ -780,7 +780,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if kwargs:
             raise TypeError(f"automatmul: unknown argument(s) {sorted(kwargs)} (pass fallback=True to run such a call "
                             "as ttnn.linear / ttnn.matmul)")
-        return _matmul(a, w, plan=plan, **{k: v for k, v in kw.items() if k != "extra"})
+        return _matmul(a, w, plan=plan, linear_call=linear_call, **{k: v for k, v in kw.items() if k != "extra"})
     except (ValueError, TypeError, NotImplementedError) as e:
         if not _fallback_on(fallback) or "trace capture" in str(e):
             raise
@@ -818,7 +818,7 @@ def _check_config_grid(a, program_config, sub_device_id):
 
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
-            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None):
+            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False):
     if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
         raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
@@ -854,7 +854,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                             fidelity=fidelity, dst_fp32=dst_fp32, act_exact=act_exact, dtype=dtype, bias=bias,
                             transpose_a=transpose_a, transpose_b=transpose_b, memory_config=memory_config,
                             output_tensor=output_tensor, sub_device_id=sub_device_id,
-                            in0_column_offset=in0_column_offset, output_tile=output_tile)
+                            in0_column_offset=in0_column_offset, output_tile=output_tile, linear_call=linear_call)
     if global_cb is not None:  # GCB (DESIGN.md 2.64): the weight arrives through tt-metal's prefetcher
         return _gcb_matmul(a, w, global_cb, activation=activation, trail=trail, fidelity=fidelity, dst_fp32=dst_fp32,
                            act_exact=act_exact, dtype=dtype, bias=bias, transpose_a=transpose_a,
@@ -994,7 +994,7 @@ def _unary_key(u):
 
 def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias,
                  transpose_a, transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset,
-                 output_tile):
+                 output_tile, linear_call=False):
     """PIPE (GCB3, DESIGN.md 2.69): tt-metal's matmul / linear with prefetcher_pipes. As tt-metal, the call needs a
     MatmulMultiCoreReuseMultiCast1DProgramConfig with gather_in0 or mcast_in0: the pipe transport fixes its form,
     stream_in1, in0_block_w (mcast_in0: one pipe entry's K depth), per_core_M / per_core_N and the grid (mcast_in0's
@@ -1011,9 +1011,11 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
                          "arrives over the pipes), not a prepared AutoMatmulWeight")
     if not isinstance(w, ttnn.Tensor):
         raise TypeError("w must be a ttnn weight tensor with prefetcher_pipes")
-    if transpose_a or transpose_b or in0_column_offset is not None:
-        raise ValueError("automatmul: prefetcher_pipes with transpose_a, transpose_b or in0_column_offset is not "
-                         "supported (tt-metal refuses transpose_b over pipes: the pipes deliver the weight's K blocks)")
+    if transpose_b or in0_column_offset is not None:
+        # (QB2 292977: tt-metal refuses in0_column_offset without its 2D config; transpose_b: the pipes deliver the
+        # weight's K blocks. transpose_a is taken: mcast_in0 with an interleaved [K, M] activation, GCB4)
+        raise ValueError("automatmul: prefetcher_pipes with transpose_b or in0_column_offset is not supported "
+                         "(tt-metal refuses them over pipes too)")
     if bias is not None and gather:
         raise ValueError("automatmul: prefetcher_pipes: gather_in0 takes no bias (tt-metal's gather_in0 refuses one too)")
     if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
@@ -1041,7 +1043,7 @@ def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, ds
         memory_config=memory_config, output_tensor=out_mm, bias=bias,
         fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
         act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id,
-        untilize_out=bool(getattr(pc, "untilize_out", False)))
+        untilize_out=bool(getattr(pc, "untilize_out", False)) and not linear_call, transpose_a=bool(transpose_a))
     # GCB4: the activation (any ttnn unary op) and untilize_out run inside the program: no op before or after it
     info = dict(info)
     info["io"] = []
