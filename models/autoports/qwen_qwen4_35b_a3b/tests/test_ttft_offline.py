@@ -57,12 +57,18 @@ def main():
             while not stop.is_set():
                 time.sleep(0.0005)
 
-        for name, fn in (("quiet", None), ("busy-thread", busy), ("poll-thread", poll), ("quiet2", None)):
+        for name, fn, si in (
+            ("quiet", None, 0.005),
+            ("busy-thread si=1e-4", busy, 1e-4),
+            ("busy-thread si=2e-5", busy, 2e-5),
+            ("quiet si=2e-5", None, 2e-5),
+        ):
+            sys.setswitchinterval(si)
             stop.clear()
             th = threading.Thread(target=fn, daemon=True) if fn else None
             if th:
                 th.start()
-            ms = [one() for _ in range(5)]
+            ms = [one() for _ in range(3)]
             stop.set()
             if th:
                 th.join()

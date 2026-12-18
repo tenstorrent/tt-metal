@@ -267,6 +267,39 @@ class SlotState:
                 S.ple_ctx[i] = old[int(p)]
 
 
+class _ThreadSampler:
+    """QWEN4_PREFILL_PROFILE=1: while a prefill_forward runs, sample the other threads' Python frames every 2 ms (a
+    sleeping poller costs the prefill nothing, tests/test_ttft_offline.py) to find threads that compete for the GIL:
+    prefill dispatch is GIL-bound (a busy Python thread makes a 128-token prefill 285x slower, same test)."""
+
+    def __init__(self):
+        import collections
+
+        self.c = collections.Counter()
+        self.n = 0
+        self.stop = threading.Event()
+        self.me = threading.get_ident()
+        self.th = threading.Thread(target=self._run, daemon=True)
+        self.th.start()
+
+    def _run(self):
+        names = {t.ident: t.name for t in threading.enumerate()}
+        while not self.stop.wait(0.002):
+            self.n += 1
+            for tid, fr in sys._current_frames().items():
+                if tid in (self.me, threading.get_ident()):
+                    continue
+                co = fr.f_code
+                self.c[
+                    (names.get(tid, str(tid)), f"{os.path.basename(co.co_filename)}:{fr.f_lineno} {co.co_name}")
+                ] += 1
+
+    def report(self):
+        self.stop.set()
+        self.th.join()
+        return self.n, self.c.most_common(12)
+
+
 def host_sample(logits, sp, rows):
     """Host sampling for the rare device-sampling request on a path that only has logits (prefill under
     sample_on_device_mode=all): temperature, top-k (<= 32), top-p, per row; greedy when temperature == 0."""
@@ -729,6 +762,11 @@ class Qwen4ForCausalLM:
             raise ValueError("Qwen4 P300 adapter: tt_data_parallel must be 1")
         if max_batch_size > SLOTS:
             raise ValueError(f"max_num_seqs {max_batch_size} > {SLOTS} state slots")
+        if os.environ.get("QWEN4_SWITCH_INTERVAL"):
+            # GIL handoff interval for this process (default 5 ms): the prefill dispatch thread waits up to this long
+            # for the GIL whenever another thread runs Python (SERVING_NOTES 7.3)
+            sys.setswitchinterval(float(os.environ["QWEN4_SWITCH_INTERVAL"]))
+            log.info("sys.setswitchinterval(%s)", os.environ["QWEN4_SWITCH_INTERVAL"])
         tc = getattr(hf_config, "text_config", hf_config)
         if getattr(tc, "vocab_size", VOCAB) != VOCAB or getattr(tc, "num_hidden_layers", N_LAYERS) != N_LAYERS:
             raise ValueError(f"unexpected hf_config: {tc}")
@@ -840,6 +878,7 @@ class Qwen4ForCausalLM:
             raise ValueError(f"prefill_sampling_mask {mask} does not match {B} rows")
         out = torch.zeros(B, 1, VOCAB, dtype=torch.float32)
         t0, w0 = time.perf_counter(), time.time()
+        prof = _ThreadSampler() if os.environ.get("QWEN4_PREFILL_PROFILE", "0") == "1" else None
         for i in range(B):
             s, e, slot = starts[i], ends[i], slots[i]
             if not 0 <= s < e <= tokens.shape[1]:
@@ -892,6 +931,9 @@ class Qwen4ForCausalLM:
         self.stats["prefill_s"] += time.perf_counter() - t0
         self.tt["n"] += 1
         self.last_prefill_ms = 1e3 * (time.perf_counter() - t0)
+        if prof is not None:
+            n, top = prof.report()
+            log.info("prefill_forward thread samples (%d): %s", n, top)
         if os.environ.get("QWEN4_LOG_PREFILL", "0") == "1":
             self._log_next_decode = True
             log.info(
