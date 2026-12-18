@@ -393,23 +393,24 @@ TEST(QuasarAttAddressAether, WorkerMulticastSpansTheRow) {
 // ---------------------------------------------------------------------------
 
 constexpr std::uint64_t UNCAPPED_DRAM_BASE = 0x1400000000ull;
-constexpr std::uint64_t ONE_GIB = std::uint64_t{1} << 30;
+constexpr std::uint64_t TWO_GIB = std::uint64_t{2} << 30;
 
 TEST(QuasarAttAddressAetherUncapped, DramEncodesThroughTheDramWindow) {
     static_assert(*Address::dram(0, 64ull << 20).encode<UNCAPPED>() == (UNCAPPED_DRAM_BASE | (64ull << 20)));
+    static_assert(*Address::dram(0, 1ull << 30).encode<UNCAPPED>() == (UNCAPPED_DRAM_BASE | (1ull << 30)));
     static_assert(
-        *Address::dram(1, ONE_GIB - 4).encode<UNCAPPED>(4) == (UNCAPPED_DRAM_BASE | (1ull << 30) | (ONE_GIB - 4)));
-    static_assert(!Address::dram(0, ONE_GIB).encode<UNCAPPED>().has_value());
-    static_assert(!Address::dram(1, ONE_GIB - 4).encode<UNCAPPED>(8).has_value());
+        *Address::dram(1, TWO_GIB - 4).encode<UNCAPPED>(4) == (UNCAPPED_DRAM_BASE | (1ull << 31) | (TWO_GIB - 4)));
+    static_assert(!Address::dram(0, TWO_GIB).encode<UNCAPPED>().has_value());
+    static_assert(!Address::dram(1, TWO_GIB - 4).encode<UNCAPPED>(8).has_value());
     static_assert(!Address::dram(2, 0).encode<UNCAPPED>().has_value());
     constexpr ResolvedTile bank1 = noc_att::resolve(UNCAPPED, Address::dram(1, 0));
     static_assert(bank1.valid && bank1.window == WindowClass::Dram && bank1.selector == 1);
     static_assert(
         noc_att::matching_window_class(UNCAPPED, *Address::dram(0, 0x80).encode<UNCAPPED>()) == WindowClass::Dram);
     static_assert(
-        *noc_att::extract_local_address<UNCAPPED>(*Address::dram(1, 0x3FFFFFFC).encode<UNCAPPED>()) == 0x3FFFFFFC);
-    static_assert(noc_att::transfer_supported<UNCAPPED>(*Address::dram(0, ONE_GIB - 4).encode<UNCAPPED>(), 4));
-    static_assert(!noc_att::transfer_supported<UNCAPPED>(*Address::dram(0, ONE_GIB - 4).encode<UNCAPPED>(), 8));
+        *noc_att::extract_local_address<UNCAPPED>(*Address::dram(1, 0x7FFFFFFC).encode<UNCAPPED>()) == 0x7FFFFFFC);
+    static_assert(noc_att::transfer_supported<UNCAPPED>(*Address::dram(0, TWO_GIB - 4).encode<UNCAPPED>(), 4));
+    static_assert(!noc_att::transfer_supported<UNCAPPED>(*Address::dram(0, TWO_GIB - 4).encode<UNCAPPED>(), 8));
     static_assert((*Address::dram(1, 0).encode<UNCAPPED>() | 0x2000) == *Address::dram(1, 0x2000).encode<UNCAPPED>());
 }
 
@@ -541,8 +542,8 @@ TEST(QuasarAttOperandAetherUncapped, DramOperandsClassifyToTheirBankAndTile) {
     static_assert(d0.kind == Kind::Dram && d0.window == WindowClass::Dram);
     static_assert(d0.selector == 0 && d0.bank == 0 && d0.local_address == (64ull << 20));
     static_assert(d0.endpoint_known && d0.endpoint_word == 0x00);
-    constexpr auto d1 = classify_operand(UNCAPPED, *Address::dram(1, ONE_GIB - 4).encode<UNCAPPED>(4));
-    static_assert(d1.kind == Kind::Dram && d1.selector == 1 && d1.bank == 1 && d1.local_address == ONE_GIB - 4);
+    constexpr auto d1 = classify_operand(UNCAPPED, *Address::dram(1, TWO_GIB - 4).encode<UNCAPPED>(4));
+    static_assert(d1.kind == Kind::Dram && d1.selector == 1 && d1.bank == 1 && d1.local_address == TWO_GIB - 4);
     static_assert(d1.endpoint_known && d1.endpoint_word == 0x01);
     constexpr auto w1 = classify_operand(UNCAPPED, *Address::worker(1, 1, 0x80).encode<UNCAPPED>());
     static_assert(w1.kind == Kind::Worker && w1.selector == 1 && w1.endpoint_word == 0x41 && w1.local_address == 0x80);

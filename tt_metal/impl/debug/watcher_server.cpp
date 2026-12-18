@@ -635,11 +635,14 @@ void WatcherServer::Impl::poll_watcher_data() {
                 fprintf(logfile_, "No active devices\n");
             }
 
+            // Read test mode before the dump: a dump that finds an error publishes it first, and the main thread can
+            // see that and turn test mode off (test teardown) before the catch below runs.
+            const bool test_mode = rtoptions.get_test_mode_enabled();
             try {
                 dump();
             } catch (const std::runtime_error& e) {
-                // Depending on whether test mode is enabled, catch and stop server, or re-throw.
-                if (rtoptions.get_test_mode_enabled()) {
+                // Depending on whether test mode was enabled for this dump, catch and stop server, or re-throw.
+                if (test_mode) {
                     server_killed_due_to_error_ = true;
                     break;
                 }
