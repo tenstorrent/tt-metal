@@ -15,6 +15,19 @@ from .sweep import flags, settings
 
 
 class TestDispatch(unittest.TestCase):
+    def test_physical_chunk_independent_of_admission(self):
+        parser = argparse.ArgumentParser()
+        settings(parser, users=4, context=8192)
+        for physical in (False, True):
+            for chunk in (2048, 4096):
+                control = ["--prefill-4096"] if physical else []
+                args = options(flags(parser.parse_args([*control, "--chunk", str(chunk)])))
+                with TemporaryDirectory() as temp:
+                    env, argv = command(args, temp)
+                self.assertEqual(env.get("NEMO_PREFILL_CHUNK"), "4096" if physical else None)
+                self.assertEqual(env["NEMO_PACK_PREFILL"], "4")
+                self.assertEqual(argv[argv.index("--max-num-batched-tokens") + 1], str(chunk))
+
     def test_release_defaults_and_overrides(self):
         with patch.dict(os.environ, VLLM_SERVER_DEV_MODE="1"):
             for flags, dev, budget in (

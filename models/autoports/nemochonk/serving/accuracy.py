@@ -149,7 +149,7 @@ def main():
         p.error("--carry-dir needs a single teacher prompt without --session")
     if a.limit < 1 or a.chunk < 1:
         p.error("Use positive chunk and score lengths")
-    if any(n not in (128, 256, 512, 1024, 2048) for n in a.sizes):
+    if any(n not in (128, 256, 512, 1024, 2048, 4096) for n in a.sizes):
         p.error("Choose supported physical prefill bucket sizes")
     Prefill.buckets = tuple(sorted(set(a.sizes)))
     Prefill.gdp_mode = a.mode

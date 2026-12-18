@@ -11,6 +11,11 @@ PACKED_TRACE_BYTES = 96_000_000
 
 
 def service_options(parser):
+    parser.add_argument(
+        "--prefill-4096",
+        action="store_true",
+        help="Warm a 4096-row physical prefill trace. Set --chunk separately for admission.",
+    )
     parser.add_argument("--trace-bytes", type=int, help="Per-chip trace reserve, selected automatically by default")
     parser.add_argument(
         "--pack-prefill", type=int, choices=(0, 4), help="Use a four-lane trace for short cold prompts or 0 to disable"

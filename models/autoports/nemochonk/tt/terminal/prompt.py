@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 def bind_embedding(embedding, tokens, res, rows):
     """Bind [pages,32] UINT32 token pages and [3*T,3072] BF16 residuals."""
     if (
-        not 1 <= rows <= 2048
+        not 1 <= rows <= 4096
         or len(tokens.shape) != 2
         or tokens.shape[-1] != 32
         or tokens.shape[0] * 32 < rows
@@ -26,12 +26,14 @@ def bind_embedding(embedding, tokens, res, rows):
         or res.dtype != BF16
         or res.layout != ttnn.ROW_MAJOR_LAYOUT
     ):
-        raise ValueError("Expected RM token pages and wide residuals for up to 2048 rows")
+        raise ValueError("Expected RM token pages and wide residuals for up to 4096 rows")
 
     b = embedding
     grid = b.mesh_device.compute_with_storage_grid_size()
     workers = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) != (b.core.x, b.core.y)]
-    workers = workers[: min(32, rows)]
+    # Each helper stores 6144 bytes per assigned row until the four
+    # stripes arrive. At T4096 keep CB4 at 516 KiB on the shared grid.
+    workers = workers[: min(48 if rows > 2048 else 32, rows)]
     count = len(workers)
     helpers = core_set(workers)
     shared = helpers.merge(b.cores)

@@ -134,3 +134,17 @@ interconnect. The burst model above excludes those transfers. The
 T2048 pipeline 1 times span 2086–2136 µs, or 41.4% utilization at
 the mean. Implementation and analysis took about 0.09 agent h. The
 second validation finished at 06:57 UTC, 0.34 h elapsed from design.
+
+## 11:03 UTC
+
+Allow a 4096-row physical trace as an opt-in. Estimate 0.10 active
+agent h to validate endpoint sizes and prepare a full-length dense
+test. At 4096, the original 32 writers need 768 KiB in CB4 plus 16 KiB
+of token IDs and 32 KiB of prefetched BF16 embedding stripes at the
+lookup worker. For rows above 2048, choose 48 writers. CB4 then
+takes at most 86 rows x 6 KiB, for 564 KiB total. Fabric payload per
+rank stays 6 MiB per direction and local DRAM writes are 72 MiB.
+The dense pipeline holds the same eight 64-row streaming panels.
+Its 4096-row HiFi4 floor doubles from 2048 with no extra weight
+load. Production ordering, token striping, ragged tail handling,
+trace sizes and helper count below 2049 rows remain unchanged.

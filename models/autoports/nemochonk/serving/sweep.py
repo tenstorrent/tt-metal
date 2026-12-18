@@ -35,6 +35,8 @@ def settings(parser, *, users=1, context=None):
 
 def flags(args):
     result = []
+    if getattr(args, "prefill_4096", False):
+        result.append("--prefill-4096")
     if getattr(args, "interleave", None) is not None:
         result.extend(["--interleave", *map(str, args.interleave)])
     if getattr(args, "device_prefill", None) is not None:
@@ -230,6 +232,8 @@ def run(base, args, stats, ids):
                 **mean,
                 **step_counts(stats, offset),
             )
+            if getattr(args, "prefill_4096", False):
+                info["prefill_4096"] = True
             if getattr(args, "interleave", None) is not None:
                 info["interleave"] = args.interleave
             info["recomputed_prompt_tokens"] = info["computed_prompt_tokens"] - users * length * args.repeats

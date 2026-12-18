@@ -85,6 +85,8 @@ def options(argv=None):
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
         parser.error("users must be in [1,16] and context in [32,1048576]")
     resolve_service(args)
+    if args.prefill_4096 and args.standin:
+        parser.error("The 4096-row trace needs the real model")
     if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
         parser.error("Packed prefill needs four or more users with prefix caching and the stand-in disabled")
     if args.chunk < args.users:
@@ -160,6 +162,8 @@ def command(args, directory):
         "NEMO_STATS": str(args.stats.resolve()) if args.stats else "",
         "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
     }
+    if args.prefill_4096:
+        env["NEMO_PREFILL_CHUNK"] = "4096"
     tt = {
         "trace_mode": "decode_only",
         "trace_region_size": args.trace_bytes,
@@ -241,6 +245,7 @@ if __name__ == "__main__":
         environment, arguments = command(opt, directory)
         print(shlex.join(["env", *(f"{key}={value}" for key, value in environment.items()), *arguments]), flush=True)
         if not opt.dry_run:
+            os.environ.pop("NEMO_PREFILL_CHUNK", None)
             os.environ.update(environment)
             sys.argv = arguments[2:]
             from vllm.entrypoints.launchers.api_server.entry import main

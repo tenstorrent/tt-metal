@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """One reusable trace for each physical prompt bucket with device-side prefix metadata."""
 
+import os
+
 import torch
 
 from .gdp.connection import Exchange
@@ -13,6 +15,8 @@ from .terminal.prompt_dense import bind_dense
 
 class Prefill:
     buckets = (128, 512, 2048)
+    if os.environ.get("NEMO_PREFILL_CHUNK") == "4096":
+        buckets += (4096,)
     # Ordered K accumulation with 128-row projection reuse. Keep the
     # reduction order fixed through the dynamic 512-row subwindows.
     # Neighboring workers feed alternating K blocks to both readers.
