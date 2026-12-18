@@ -13385,6 +13385,17 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   guarantee: every refusal is raised before anything is enqueued, and no refusal where tt-metal accepts. The tests drain a
   queued layer with the other consumer when one raises (test_automatmul_pipe `_prefetch_and_linear`).
 
+- **A DRAM-sender pipe's consumer is NoC0 only** (Galaxy 292361: race tp_stream with PIPE_SWAP=1 hung at its first
+  call; the same form on NoC0 ran 100k clean, and the worker-sender forms ran 100k clean on both NoCs). tt-metal's in1
+  pipe reader always sits on preferred_noc_for_dram_read (NoC0) and never returns a DRAM sender's credits over NoC1.
+  PIPE_SWAP is refused for DRAM-sender pipes, so the race's "both consumer NoCs" covers worker-sender pipes; for
+  DRAM-sender pipes the transport fixes the consumer's NoC.
+- **mcast_in0 reads the activation in K order** (GCB4, Galaxy 292361: tp_mcast_pcn2 1.010 and wk_mcast_r2 1.116 x tt
+  with GCB3's spread starts): GCB3 started worker i's reads at block i NB / R (MODE 0) and read the owners from i + 1
+  (MODE 1 phase 2). Compute and the weight entries go in K order, so worker 1 waited for its block 0 until all its
+  reads were done, and with a 2-3 entry ring each late block stalls the producer. Now every worker reads from block 0
+  (MODE 0) and owners 0, 1, ... (MODE 1).
+
 **Validation** (to be filled from the device jobs).
 
 

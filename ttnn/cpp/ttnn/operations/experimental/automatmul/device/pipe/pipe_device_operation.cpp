@@ -221,6 +221,11 @@ ProgramDescriptor build_descriptor(
     // back before the unpacker reads it)
     const bool swap = debug::get("PIPE_SWAP") == std::optional<std::string>("1");
     const bool plant = debug::get("PIPE_PLANT") == std::optional<std::string>("1");
+    if (swap && s.dram_sender) {
+        // GCB4 (Galaxy 292361: race tp_stream with PIPE_SWAP hung at its first call): a DRAM-sender pipe's credits go
+        // back from a NoC0 consumer only (tt-metal's in1 pipe reader is on preferred_noc_for_dram_read, NoC0, always)
+        refuse("PIPE_SWAP: a DRAM-sender pipe's consumer stays on NoC0 (its credits never go back over NoC1)");
+    }
 
     KernelDescriptor k0;  // the activation: RISCV_1, NoC1
     k0.source_type = KernelDescriptor::SourceType::FILE_PATH;
