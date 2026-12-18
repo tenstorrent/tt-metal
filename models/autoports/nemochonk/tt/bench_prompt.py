@@ -28,7 +28,35 @@ COMPONENTS = {
 }
 
 
-def parts(model, tokens, table, length, progress, suffix=(), repeats=3):
+class PairedPrefill(Prefill):
+    """In-process control with identical expert programs, allocations and weights."""
+
+    paired_mode = None
+
+    def __init__(self, model, cache, sizes=None):
+        super().__init__(model, cache, sizes)
+        n = self.sizes[-1]
+        for role, value in sorted(self.exchange._scratch.items()):
+            print("workspace", role, hex(value.buffer_address()), flush=True)
+        primary = self.bindings[n].programs
+        self.gdp_mode = self.paired_mode
+        other = self.bind(model, cache, n).programs
+        self.gdp_mode = Prefill.gdp_mode
+        self.alternate = tuple(
+            b if kind == "M" else a for a, b, kind in zip(primary, other, "I" + model.pattern, strict=True)
+        )
+        assert all(
+            a is b for a, b, kind in zip(primary, self.alternate, "I" + model.pattern, strict=True) if kind != "M"
+        )
+
+    def warmup(self):
+        super().warmup()
+        for op in self.alternate:
+            op()
+        self.rt.sync()
+
+
+def parts(model, tokens, table, length, progress, suffix=(), repeats=3, *, alternate=False):
     """Execute one more prompt, with synchronization between individual sublayer traces.
 
     Synchronizations are charged only in the breakdown. A separate uninterrupted
@@ -42,7 +70,8 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3):
     traces = []
     times = defaultdict(float)
     try:
-        for op in (*p.bindings[rows].programs, p.head):
+        ops = p.alternate if alternate else p.bindings[rows].programs
+        for op in (*ops, p.head):
             traces.append(rt.capture(op))
         rt.sync()
         rt.put(p.table, g._table(table, 1, 1))
@@ -60,13 +89,29 @@ def parts(model, tokens, table, length, progress, suffix=(), repeats=3):
             end = min(length, start + rows)
             p.inputs(tokens[start:end], start, 0)
             rt.sync()
-            for kind, trace in zip("I" + m.pattern + "O", traces, strict=True):
+            for idx, (kind, trace) in enumerate(zip("I" + m.pattern + "O", traces, strict=True)):
                 if kind == "O" and end != length:
                     continue
                 begin = time.perf_counter()
                 rt.replay(trace)
                 rt.sync()
-                times[kind] += time.perf_counter() - begin
+                elapsed = time.perf_counter() - begin
+                times[kind] += elapsed
+                if isinstance(p, PairedPrefill) and kind == "E":
+                    # Each E reads two residuals and writes a distinct third.
+                    # It does not advance KV or recurrent state.
+                    begin = time.perf_counter()
+                    for _ in range(repeats):
+                        rt.replay(trace)
+                    rt.sync()
+                    print(
+                        "isolated E",
+                        p.paired_mode if alternate else p.gdp_mode,
+                        idx - 1,
+                        round(1e6 * elapsed, 2),
+                        round(1e6 * (time.perf_counter() - begin) / repeats, 2),
+                        flush=True,
+                    )
             if end % progress == 0:
                 print("profiled", end, times, flush=True)
         h, _ = rt.read(p.logits, tokens=False, asynchronous=False)
@@ -125,6 +170,12 @@ def run(model, args, data):
             suffix = args.suffix if length in args.suffix_at else ()
             row["synchronized_s"], profiled = parts(model, data, table, length, args.progress, suffix, args.trials)
             assert torch.equal(profiled, ref), (length, (profiled - ref).abs().max().item())
+        if args.paired_mode is not None:
+            row["alternate_s"], other = parts(
+                model, data, table, length, args.progress, repeats=args.trials, alternate=True
+            )
+            assert torch.equal(other, ref), (length, (other - ref).abs().max().item())
+            print("paired GDP modes identical logits", args.mode, args.paired_mode, flush=True)
         print("result", json.dumps(row), flush=True)
         Path(f"prompt_{length}.json").write_text(json.dumps(row, indent=2) + "\n")
         torch.save(ref, f"last_{length}.pt")
@@ -149,6 +200,7 @@ def main():
     p.add_argument("--sizes", type=int, nargs="+", default=Prefill.buckets)
     p.add_argument("--chunk", type=int, default=2048)
     p.add_argument("--mode", type=int, default=Prefill.gdp_mode)
+    p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--progress", type=int, default=4096)
@@ -163,6 +215,12 @@ def main():
         p.error("Choose --parts and physical suffix sizes at one or more measured lengths")
     Prefill.buckets = tuple(sorted(a.sizes))
     Prefill.gdp_mode = a.mode
+    if a.paired_mode is not None:
+        from . import model as model_module
+
+        assert a.parts and a.lengths == [max(a.sizes)] and not a.suffix and a.mode != a.paired_mode
+        PairedPrefill.paired_mode = a.paired_mode
+        model_module.Prefill = PairedPrefill
     a.context = a.context or max(a.lengths)
     tokens = load(a.folder, "tokens")["input_ids"]
     assert 4 < min(a.lengths) <= max(a.lengths) <= len(tokens) and max(a.lengths) <= a.context

@@ -1,4 +1,4 @@
-Current item: Overlap shared W2 and expansion reads with the preceding write | Started 2026-12-18T15:47:03Z | Next: Isolate prompt-dependent MoE timing by replay and workspace offsets | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Replay identical expert programs alongside both GDP modes in the same arena | Started 2026-12-18T15:48:06Z | Next: Select an integrated 32K prompt configuration and run byte-exact trials | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1351,3 +1351,5 @@ T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-ro
 15:47 UTC. 1797608622 f11cd49c04 second directed T4096 trial confirmed the regression. T32768 4.91665 s. GDP 1.02954 vs 1.10010 s, MoE 2.77032 vs 2.59706 s. All 11 last logits and suffix tensors bit-identical to 1797607711. Both directed runs used 147456 more DRAM bytes per chip, including 18432 bytes/bank of contiguous space, than either control. Test the same operators with shared workspace and fixed allocation. 1797608730 c3083cee13 B1 projection depth/credit test all exact, C32768 4/0 136.262 µs, 6/4 134.228, 8/0 135.022. Max ~16 µs across eight layers before interacting with the rest of the step.
 
 Shared projection preread estimate 0.13 h. 1797608368 L5 shared W2 took 1836 µs vs 1165 FPU, expansion ~250 µs per 256 tokens vs ~73 FPU. Hide 197–340 µs W2 and 146–255 µs expansion read delay by fetching into CB25 before draining stores. Most of the gain could be hidden until lane 0 gets fewer expert groups. CPU check covered 24 schedules, no storage growth. Probe paired.
+
+15:48 UTC. Estimate 0.14 h paired diagnostics. Isolate the additional ~22 ms of MoE time per 4096, which offsets the ~9 ms saved in GDP. Bind both modes before capture, keep exactly the same other programs including every expert binding. Check final logits and individually replay each layer on identical inputs and resident weights. Repeat with allocation order reversed. Additional isolated E runs are diagnostic only and excluded from the uninterrupted and synchronized step measurements.
