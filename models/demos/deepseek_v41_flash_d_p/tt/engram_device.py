@@ -743,6 +743,12 @@ void kernel_main() {
     const uint32_t meta = (hdrs + B * HDR_SLOT + 63) & ~63u;  // meta words of the current destination: [count, words...]
     volatile tt_l1_ptr uint32_t* mv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     uint32_t cur = 0xFFFFFFFFu, k = 0, nb = 0, fin = 0, half = 0;
+    // Group packets share a destination. Rotate four headers before waiting for reuse.
+    constexpr uint32_t NH = 4;
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* row_headers[NH];
+    if constexpr (PIPELINE && FABRIC) {
+        for (uint32_t h = 0; h < NH; ++h) row_headers[h] = PacketHeaderPool::allocate_header();
+    }
     auto send = [&](uint32_t d, uint32_t page, uint32_t src, uint32_t bytes, bool last, uint64_t signal) {
         const uint64_t dst = IB.get_noc_addr(page);
         if constexpr (FABRIC) {
@@ -842,6 +848,9 @@ void kernel_main() {
             // Keep one group of table reads outstanding while emitting the previous group.
             // The two buffers each hold a full 160-row group, including the all-equal prompt.
             const auto request = mv + m * 4 * 176;
+            if constexpr (FABRIC) {
+                for (uint32_t h = 0; h < NH; ++h) route_to(row_headers[h], get_arg_val<uint32_t>(nodes + cur));
+            }
             uint32_t previous = 0;
             for (uint32_t g = 0; g <= 4; ++g) {
                 const uint32_t total = received && g < 4 && request[g * 176] <= 160 ? request[g * 176] : 0;
@@ -856,10 +865,21 @@ void kernel_main() {
                 for (uint32_t j = 0; j < previous; j += RPP) {
                     const uint32_t n = previous - j < RPP ? previous - j : RPP;
                     const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + (wave ? EARLY_ROWS : 0) + j) / RPP;
-                    send(cur, page, buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES, n * STAGE_BYTES, false, rows_noc);
+                    const uint32_t src = buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES;
+                    if constexpr (FABRIC) {
+                        const uint32_t index = (j / RPP) % NH;
+                        if (j && !index) noc_async_writes_flushed();
+                        auto packet = row_headers[index];
+                        packet->to_noc_unicast_write(NocUnicastCommandHeader{IB.get_noc_addr(page)}, n * STAGE_BYTES);
+                        conn.wait_for_empty_write_slot();
+                        conn.send_current_slot_non_blocking(src, n * STAGE_BYTES, reinterpret_cast<uint32_t>(packet));
+                    } else {
+                        noc_async_write(src, IB.get_noc_addr(page), n * STAGE_BYTES);
+                    }
                 }
-                // Release the previous source before the next iteration reuses it.
-                noc_async_writes_flushed();
+                // Local completion is an atomic following the writes, so await acknowledgement.
+                if constexpr (FABRIC) noc_async_writes_flushed();
+                else noc_async_write_barrier();
                 noc_async_read_barrier();
                 previous = count;
             }
