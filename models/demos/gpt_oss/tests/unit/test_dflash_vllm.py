@@ -178,13 +178,6 @@ def test_single_sampled_row_runs_the_plain_decode(dflash, monkeypatch):
     assert m.calls == ["plain"] and out.tolist() == [99] and m._session is None
 
 
-_AGENTX_GREEDY = pytest.mark.xfail(
-    reason="AgentX batched serving path (lanes, batch-1 / two-user rounds) is greedy-only and keeps its own page-table "
-    "width and draft accounting; the #67200 review fixes for sampled rows are not re-applied to it yet",
-    strict=False,
-)
-
-
 def _batched(dflash, rows_allocated=4):
     _, batched = dflash
     m = batched.GptOssBatchedDFlashForCausalLM()
@@ -195,13 +188,15 @@ def _batched(dflash, rows_allocated=4):
     return m, batched
 
 
-@_AGENTX_GREEDY
-def test_batched_has_no_sampled_ids_capability(dflash):
+def test_batched_has_no_sampled_ids_capability(dflash, monkeypatch):
     _, batched = dflash
     assert not batched.GptOssBatchedDFlashForCausalLM.model_capabilities.get("spec_ids_are_sampled", False)
+    # DFLASH_SAMPLE: the rounds' verify ids are the device's draws
+    monkeypatch.setenv("DFLASH_SAMPLE", "1")
+    sampled = importlib.reload(batched)
+    assert sampled.GptOssBatchedDFlashForCausalLM.model_capabilities["spec_ids_are_sampled"] is True
 
 
-@_AGENTX_GREEDY
 def test_batched_sampled_row_runs_the_plain_decode(dflash, monkeypatch):
     m, batched = _batched(dflash)
     monkeypatch.setattr(m, "_round", lambda rows: pytest.fail("no round on a step with a sampled row"))
@@ -216,7 +211,28 @@ def test_batched_sampled_row_runs_the_plain_decode(dflash, monkeypatch):
     assert int(out.num_valid.sum()) == 0
 
 
-@_AGENTX_GREEDY
+def test_batched_sample_rounds_answer_a_sampled_row(dflash, monkeypatch):
+    """DFLASH_SAMPLE: the rounds draw a temperature row's tokens; a penalty still runs the plain decode."""
+    monkeypatch.setenv("DFLASH_SAMPLE", "1")
+    vllm, batched = dflash
+    batched = importlib.reload(batched)
+    m, _ = _batched((vllm, batched))
+    monkeypatch.setattr(
+        m,
+        "_round",
+        lambda rows: {u: vllm.RetainedProposal(t, p, [0] * K, [t + 1] * (K + 1)) for u, (t, p) in rows.items()},
+    )
+    sampling = types.SimpleNamespace(temperature=[0.0, 0.8], top_k=[1, 32], top_p=[1.0, 0.9], seed=[None, 7])
+    step = dict(reload_inputs=False, reload_sampling_params=False, reset_sampling_state=False)
+    out = m.decode_forward(tokens=torch.tensor([[5], [6]]), start_pos=torch.tensor([10, 20]), sampling_params=sampling,
+                           **step)  # fmt: skip
+    assert out.tolist() == [6, 7] and "plain" not in m.calls
+    sampling.repetition_penalty = [1.0, 1.1]
+    out = m.decode_forward(tokens=torch.tensor([[6], [7]]), start_pos=torch.tensor([11, 21]), sampling_params=sampling,
+                           **step)  # fmt: skip
+    assert m.calls[-1] == "plain" and out.tolist() == [99, 99]
+
+
 def test_batched_greedy_step_keeps_the_sampler_current(dflash, monkeypatch):
     m, batched = _batched(dflash)
     vllm = dflash[0]
@@ -240,24 +256,26 @@ def test_batched_slot_remap_must_be_a_permutation(dflash, expect_error):
         m._note_step({"slot_remap": torch.tensor([1, 1, 2])}, 3)
 
 
-@_AGENTX_GREEDY
 def test_batched_allocated_drafts_uses_vllm_block_size(dflash):
     m, _ = _batched(dflash, rows_allocated=1)
     assert m._allocated_drafts(0, 28) == 3  # vLLM block 32; the drafter's 64 would say K
     assert m._allocated_drafts(0, 32) == -1
 
 
-@_AGENTX_GREEDY
-def test_batched_requires_the_batch_32_model(dflash):
-    """The rounds verify on the batched dense-decode model, which only a batch-32 build has."""
-    _, batched = dflash
-    plan = batched.GptOssBatchedDFlashForCausalLM.spec_plan
-    assert plan(None, batched.USERS, K).accepted
-    for seqs in (1, 2, 8, 31, 64):
-        assert not plan(None, seqs, K).accepted, seqs
+def test_batched_builds_the_batch_32_model(dflash, monkeypatch):
+    """The rounds verify on the batched dense-decode model, which only a batch-32 build has: the class builds it for any
+    --max-num-seqs it serves (2 .. the widest lane; one sequence is GptOssDFlashForCausalLM's)."""
+    vllm, batched = dflash
+    cls = batched.GptOssBatchedDFlashForCausalLM
+    monkeypatch.setattr(vllm.GptOssDFlashForCausalLM, "initialize_vllm_model",
+                        classmethod(lambda c, hf, mesh, max_batch_size, *a, **k: max_batch_size), raising=False)  # fmt: skip
+    for seqs in (2, 8, 16, batched.USERS):
+        assert cls.spec_plan(None, seqs, K).accepted, seqs
+        assert cls.initialize_vllm_model(None, None, seqs) == batched.USERS, seqs
+    for seqs in (1, batched.MAX_USERS + 1, 64):
+        assert not cls.spec_plan(None, seqs, K).accepted, seqs
 
 
-@_AGENTX_GREEDY
 def test_batched_page_table_covers_a_round_at_the_last_position(dflash, expect_error):
     """A round anchored at max_seq_len - 1 runs K positions past it: the target page table has entries (the null block)
     for them, so the KV write reads no entry past the table, and the row offers no draft past max_seq_len."""
@@ -332,7 +350,6 @@ def test_release_request_releases_the_generator_slot(dflash, monkeypatch):
     assert ("release", 3) in b.calls and b._props[3] is None
 
 
-@_AGENTX_GREEDY
 def test_batched_unallocated_anchor_runs_the_plain_decode(dflash, monkeypatch, expect_error):
     """A row without a proposal whose anchor has no KV block gets no bootstrap round (it would write the row into the
     null block): the plain decode answers the step, as column 0 of a verify without drafts."""
