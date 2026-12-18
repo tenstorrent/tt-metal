@@ -85,7 +85,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
-    std::optional<int32_t> row_blocks) {
+    std::optional<int32_t> row_blocks,
+    const std::optional<Tensor>& projected_q) {
     const auto rope = rope_map_of(rope_tensors);
     const nb::gil_scoped_release release;
     return ttnn::experimental::indexer_fused(
@@ -111,7 +112,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         num_links,
         compute_kernel_config,
         output_tensors,
-        row_blocks);
+        row_blocks,
+        projected_q);
 }
 
 }  // namespace
@@ -134,7 +136,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
         Args:
             hidden_states (ttnn.Tensor): (1, 1, S, Hs) bfloat16 TILE, interleaved in DRAM or L1.
             qr (ttnn.Tensor): (1, 1, S / G, Q) bfloat16 TILE, DRAM interleaved.
-            wk (ttnn.Tensor): (Hs, 128) TILE, DRAM interleaved, same dtype as wq_b.
+            wk (ttnn.Tensor): (Hs, 128) TILE, DRAM interleaved, same dtype as wq_b unless projected_q is given.
             k_norm_weight (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
             k_norm_bias (ttnn.Tensor): (128,) bfloat16 TILE, DRAM interleaved.
             wq_b (ttnn.Tensor): (Q, H * 128) TILE, DRAM interleaved, bfloat8_b or bfloat16.
@@ -172,11 +174,17 @@ void bind_indexer_fused_operation(nb::module_& mod) {
                 0, FABRIC_2D_TORUS_XY for both) and the group has 3 or more devices, a line otherwise.
             epsilon (float): LayerNorm epsilon. Defaults to 1e-6.
             rope_tensors (dict, optional): cos_matrix, sin_matrix, trans_matrix (bfloat16 TILE DRAM interleaved).
-            rotation (ttnn.Tensor, optional): (128, 128) rotation, given together with rope_tensors.
+            rotation (ttnn.Tensor, optional): (128, 128) rotation, required with rope_tensors or projected_q.
             num_links (int, optional): fabric links per hop, 1 or 2; the usable links up to 2 when None.
             compute_kernel_config (ttnn.WormholeComputeKernelConfig, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
+            projected_q (ttnn.Tensor, optional): direct queries after TP reduction, (1, 1, S/G, H*128)
+                bfloat16 TILE in interleaved DRAM. In this mode qr supplies [log(position+1), 1] per local
+                row and wq_b supplies [scale, bias] per column (Q=2, both bfloat16, zero-padded to a tile).
+                Computes heads(projected_q * (qr @ wq_b)). Requires rotation for the keys. With rope_tensors
+                the same rotation follows RoPE on both Q and K. Without RoPE, projected_q already includes
+                the rotation folded into the projection weights. wk may still be bfloat8_b.
             row_blocks (int, optional): run the rows in this many passes, each holding a 1 / row_blocks share of the
                 rows in L1 (the weights are multicast once per pass). It must divide S / (32 * G). When None, the
                 fewest passes whose buffers fit the free L1: one up to about 5,120 rows per device (Kimi-K3.1) /
@@ -215,7 +223,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
             nb::arg("output_tensors") = nb::none(),
-            nb::arg("row_blocks") = nb::none()),
+            nb::arg("row_blocks") = nb::none(),
+            nb::arg("projected_q") = nb::none()),
         ttnn::gil_held_overload_t(
             &indexer_fused_any_rope,
             nb::arg("hidden_states"),
@@ -241,7 +250,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
             nb::arg("output_tensors") = nb::none(),
-            nb::arg("row_blocks") = nb::none()));
+            nb::arg("row_blocks") = nb::none(),
+            nb::arg("projected_q") = nb::none()));
 }
 
 }  // namespace ttnn::operations::experimental::indexer_fused

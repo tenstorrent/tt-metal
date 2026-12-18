@@ -53,6 +53,7 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
 # Midpoints between the two-run local baseline and CI run 49600765254 on a 14 kW Galaxy.
 # Traced shared_last for warm and L42-max 512k uses the readings from CI run 49773298944.
+# Traced full L42-max 512k averages CI runs 49773298944 and 49980542065.
 # Each row lists (untraced, traced) ms for warm/long or 64k/512k.
 _TARGETS_MS = {
     "Galaxy": {
@@ -64,7 +65,7 @@ _TARGETS_MS = {
 _REAL_TARGETS_MS = {
     CASE["first_full"]: {"L58-median": (5.654, 1.913, 6.031, 2.291), "L42-max": (5.87, 2.051, 7.341, 3.601)},
     CASE["shared_last"]: {"L58-median": (2.15, 1.072, 2.164, 1.066), "L42-max": (2.165, 1.082, None, 1.139)},
-    CASE["full"]: {"L58-median": (3.104, 1.551, 3.486, 1.932), "L42-max": (3.248, 1.696, 4.777, 3.237)},
+    CASE["full"]: {"L58-median": (3.104, 1.551, 3.486, 1.932), "L42-max": (3.248, 1.696, 4.777, 3.151)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms

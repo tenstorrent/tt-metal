@@ -1,4 +1,5 @@
-FROM ghcr.io/tenstorrent/tt-metal/tt-metalium/ubuntu-22.04-dev-amd64:${TT_METAL_DEV_VERSION} as base
+# The dev image built from the same commit as the build artifact copied in below.
+FROM ${TT_METAL_DEV_IMAGE} as base
 
 ENV DEBIAN_FRONTEND=noninteractive
 
