@@ -12674,6 +12674,14 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   is correct there); test_io_tiles[16x32 M 512] now expects the refusal, test_nat6_tiny_input_bias32 too. The round trip
   per M / K with a sentinel (diag11) records which shapes the retile breaks and whether it also overruns. Native serving
   of these inputs comes back through NAT7's tiny-tile 1D / 2D (R2 / R3), never through to_layout.
+- **fp32 8x32 (NAT9, redone on the head by NAT14, 2026-12-18, on TINY's 8-row fix, section 2.71): native up to 128 rows, no typecast.** QB2 291068's 8x32 failures (forced
+  P1c1k2 at every M, P1c1k1 at K 4096 M 24 / 32: PCC 0.03-0.13) hit bf16 and fp32 alike; TINY traced them to shape5
+  promoting a given 8-row tile height to 16 when the shape spilled or split K. With that fixed, matmul_io's fp32 8x32
+  refusal goes: the 8-row BANDS plans read the 1024 B pages (Float32 CB 0 of 8 x 32 tiles) up to 128 rows, NAT7's 2D /
+  1D where BANDS has none (a bf16 / fp32 weight: tt-metal refuses block-float weights with 8-row tiles, #42927, and so
+  does tiny2d_ok). test_nat9_fp32_8x32: M 8 .. 128 x K 1024 .. 4096 x bf8 / bf4 / bf16 weights x plans None / P1c1k1 /
+  P1c1k2; test_nat14_fp32_8x32_above_128_refused (no retile, fallback=True right). No dtype conversion anywhere on the
+  route (NAT11 hotfix 1: a bf8 / bf4 output from 8x32 tiles stays refused until TINY2's R10 packs it). Device: T8_RESULT.
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
