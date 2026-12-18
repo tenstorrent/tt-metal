@@ -3897,6 +3897,37 @@ class TestRoceTransport:
                 ), "INFO, not a warning"
                 assert self._warned(lambda: m.Transport.resolve("roce")) == (m.RoceTransport(), "")
 
+    def test_auto_launches_as_roce_and_lets_the_ranks_decide_when_this_host_only_launches(self):
+        """A launch host without RDMA (a CI runner, a login node) that runs no rank does not decide for the workers:
+        auto launches as RoCE and the ranks' host checks decide (run_flow backs out to TCP if one fails)."""
+        from ttnn.distributed import ttrun as m
+
+        a, b = self._rdma(m, nic=None, ucx=False)
+        with a, b:
+            t, warned = self._warned(lambda: m.Transport.resolve("auto", this_host_runs_ranks=False))
+            assert (t, warned) == (m.RoceTransport(), "")
+            why = "tt-run-rank was not found, so ranks cannot run the RoCE host checks"
+            t, warned = self._warned(
+                lambda: m.Transport.resolve("auto", preflight_problem=why, this_host_runs_ranks=False)
+            )
+            assert t == m.TcpTransport() and "RoCE is disabled for this job" in warned, warned
+
+    def test_this_host_runs_ranks_reads_the_hosts_mpi_args_names(self, tmp_path):
+        from ttnn.distributed import ttrun as m
+
+        me = m.prrte._host_names()[0]
+        rankfile = tmp_path / "rankfile"
+        rankfile.write_text("rank 0=nodeA slot=0\nrank 1=nodeB slot=0\n")
+        hostfile = tmp_path / "hostfile"
+        hostfile.write_text("# workers\nnodeC slots=1\nnodeD:2\n")
+        assert m.rank_hosts_in_mpi_args([]) is None and m.this_host_runs_ranks([]), "no hosts named: ranks run here"
+        assert m.rank_hosts_in_mpi_args(["--host", "nodeA:1,nodeB.site:1"]) == {"nodeA", "nodeB"}
+        assert m.rank_hosts_in_mpi_args(["--rankfile", str(rankfile)]) == {"nodeA", "nodeB"}
+        assert m.rank_hosts_in_mpi_args(["-hostfile", str(hostfile), "--host=nodeE"]) == {"nodeC", "nodeD", "nodeE"}
+        assert not m.this_host_runs_ranks(["--rankfile", str(rankfile)])
+        assert m.this_host_runs_ranks(["--host", f"{me}:2,nodeB:2"])
+        assert m.rank_hosts_in_mpi_args(["--rankfile", str(tmp_path / "missing")]) == set(), "unreadable: none"
+
     _STOP_LINE = (
         "[1,1]<stderr>: [rank 1] E101 ROCE_NO_RDMA_PORT: no ACTIVE RDMA port with its verbs device (/dev/infiniband) "
         "[mlx5_0/1: DOWN] (on nodeB, pid 42); stopping the job (exit 1)"

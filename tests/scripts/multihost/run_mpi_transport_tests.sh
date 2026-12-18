@@ -12,6 +12,7 @@
 #   tt_metal_roce   tt-run --transport roce (ob1 over the UCT BTL, ULFM on) runs
 #                   mpi_transport_distributed_context_tests, and must stay on RoCE
 #   tt_metal_roce_ucx  the same with --mpi-args "--mca mpi_ft_enable 0": the UCX PML, fault tolerance off
+#   tt_metal_auto   tt-run --transport auto on hosts that carry RoCE: it has to launch as RoCE and stay there
 # On one host, each transport it has is tested: roce only when it has an ACTIVE RDMA port and the Open MPI has the UCX
 # PML. Across hosts roce is required: a host without an RDMA port or one the check cannot reach fails the run, and so
 # does a rank whose own Open MPI has no UCX PML (the launcher's may differ and is not checked). --roce-optional reports
@@ -236,6 +237,11 @@ else
   run_case tt_metal_roce --require "$OB1" --require "$CROSS" --require "mpi_ft_enable" --reject "$TCP_SEND" \
     --reject "runs over TCP instead" "${TTRUN[@]}" \
     --transport roce --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
+
+  # auto on hosts that can carry RoCE: launched as RoCE (ob1 over UCT), the ranks' host checks pass, no TCP rerun.
+  run_case tt_metal_auto --require "$OB1" --require "$CROSS" --require "MPI transport: roce" --reject "$TCP_SEND" \
+    --reject "runs over TCP instead" "${TTRUN[@]}" \
+    --transport auto --rank-binding "$BINDING" --mpi-args "$TTRUN_MPI_ARGS" "$TESTS/mpi_transport_distributed_context_tests"
 
   # fault tolerance off: the UCX PML. Across hosts its sends go over rc; on one host its two ranks share memory
   # (UCX_TLS=rc,sm,self), so only the PML counts.

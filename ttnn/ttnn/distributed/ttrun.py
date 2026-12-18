@@ -22,7 +22,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import click
 import yaml
@@ -1034,6 +1034,48 @@ def extract_rankfile_path_from_mpi_args_list(mpi_args: List[str]) -> Optional[Pa
             continue
         i += 1
     return None
+
+
+def rank_hosts_in_mpi_args(mpi_args: List[str]) -> Optional[Set[str]]:
+    """The bare host names --mpi-args places ranks on (--host csv with optional :slots, a rankfile, a hostfile), or
+    None when it names none (the ranks then run here)."""
+    hosts: Set[str] = set()
+    named = False
+    i = 0
+    while i < len(mpi_args):
+        arg, value = mpi_args[i], None
+        for opt in ("--host", "-host", "--rankfile", "-rankfile", "-rf", "--hostfile", "-hostfile", "--machinefile"):
+            if arg == opt and i + 1 < len(mpi_args):
+                value, i = mpi_args[i + 1], i + 1
+            elif arg.startswith(opt + "="):
+                value = arg.split("=", 1)[1]
+            else:
+                continue
+            named = True
+            if opt in ("--host", "-host"):
+                hosts.update(t.split(":")[0].strip() for t in value.split(",") if t.strip())
+            elif opt in ("--rankfile", "-rankfile", "-rf"):
+                try:
+                    hosts.update(parse_rankfile(Path(value)).values())
+                except (OSError, ValueError):
+                    pass
+            else:
+                try:
+                    for line in Path(value).read_text().splitlines():
+                        if line.split("#")[0].split():
+                            hosts.add(line.split("#")[0].split()[0].split(":")[0])
+                except OSError:
+                    pass
+            break
+        i += 1
+    return {h.split(".")[0] for h in hosts} if named else None
+
+
+def this_host_runs_ranks(mpi_args: List[str]) -> bool:
+    """Whether a rank of this job runs on the launch host: it is among the hosts --mpi-args names, or none are named.
+    A host that only launches (a CI runner, a login node) must not decide the transport for the workers."""
+    hosts = rank_hosts_in_mpi_args(mpi_args)
+    return hosts is None or any(h.split(".")[0] in hosts for h in prrte._host_names())
 
 
 def mpi_args_host_csvs_need_oversubscribe(mpi_args: List[str]) -> bool:
@@ -3656,6 +3698,7 @@ def main(
                 preflight_problem=RoceTransport.preflight_problem(
                     launcher.find_tt_run_rank_executable(), debug_gdbserver
                 ),
+                this_host_runs_ranks=this_host_runs_ranks(list(mpi_args or [])),
             )
         )
     except TransportUnavailable as e:

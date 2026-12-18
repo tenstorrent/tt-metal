@@ -246,7 +246,7 @@ line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it
 | `tcp` | `--mca pml ob1 --mca btl self,tcp` and the TCP interface (`--tcp-interface`, else the site's, else all but `docker0,lo`) | `--mca mpi_ft_enable 1` (wrapped ranks) |
 | `roce` | `--mca pml ob1 --mca btl self,sm,uct`: Open MPI's fault-tolerant PML over UCX's transport layer | `--mca mpi_ft_enable 1`; its own RDMA device as `OMPI_MCA_btl_uct_memory_domains`, set by tt-run-rank |
 | `roce`, fault tolerance off (`--mpi-args "--mca mpi_ft_enable 0"` or `--with-ft no`) | `--mca pml ucx` | `UCX_TLS=rc,sm,self` |
-| `auto` | `roce` when this host can carry it (below); otherwise `tcp`, and the log says why | |
+| `auto` | launched as `roce` whenever tt-run can, and every rank's host check decides (below); otherwise `tcp`, and the log says why | |
 
 RoCE keeps ULFM: it runs ob1 over the UCT BTL, so a ULFM job (the default for wrapped ranks, or an explicit
 `--with-ft ulfm` / `mpi_ft_enable 1`) gets RDMA and fault tolerance together. Only a job that turns fault tolerance
@@ -254,12 +254,15 @@ off runs the UCX PML, which is faster to set up but which ULFM crashes (a segfau
 `pml/ucx` under `--with-ft ulfm`).
 
 `tcp` and `roce` are strict: tt-run runs the job on that transport or stops before launching anything, naming the
-reason. `auto` is the only mode that falls back. The job cannot run RoCE when this host has no ACTIVE RDMA port with
-its verbs device (`/dev/infiniband`), the launcher's Open MPI has no UCT BTL (or UCX PML), `tt-run-rank` is missing or
-built without PMIx (the ranks could not cross-check their host checks, so every multi-rank job would stop with E601),
-or `--debug-gdbserver` takes the wrapper's place. In `auto` each of these means TCP for the whole job: a plain INFO
-line when this host has no RDMA port or the launcher lacks the component (nothing to act on), a WARNING when this host
-could carry RoCE and something on the tt-run side disables it; in `roce` each is an error.
+reason. `auto` is the only mode that falls back, and it decides as late as it can: the job launches as RoCE and each
+rank's tt-run-rank checks its own host before any program starts; if one fails, the whole job runs again over TCP.
+The launch host's own RDMA port and Open MPI component are checked first only when a rank runs on it (the hosts
+`--mpi-args` names with `--host`, a rankfile or a hostfile include it, or none are named), since that launch would
+fail anyway; a host that only launches (a CI runner, a login node) does not decide for the workers. `auto` takes TCP
+without launching when `tt-run-rank` is missing or built without PMIx (the ranks could not cross-check their host
+checks, so every multi-rank job would stop with E601) or `--debug-gdbserver` takes the wrapper's place, with a
+WARNING; a launch host that runs ranks but has no RDMA port or component gets a plain INFO line. In `roce` each of
+these is an error.
 
 `--mpi-args` is the low-level override. A `--mca pml` or `--mca btl` there is the job's own transport choice: `auto`
 leaves it alone, adds nothing (it neither picks RoCE nor reruns anything over TCP) and WARNS that RoCE is disabled for

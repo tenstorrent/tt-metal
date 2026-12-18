@@ -58,13 +58,17 @@ class Transport:
         mpi_args: Optional[List[str]] = None,
         *,
         preflight_problem: Optional[str] = None,
+        this_host_runs_ranks: bool = True,
     ) -> "Transport":
         """--transport auto|roce|tcp.
 
-        auto: RoCE whenever this host and the job can run it, else TCP. Falling back is logged at WARNING when RoCE
-        was within reach (this host has an RDMA port but a pml/btl in --mpi-args, a missing or PMIx-less tt-run-rank or
-        --debug-gdbserver disables it) and at INFO when this host simply has no RDMA port or UCX. A host that fails its
-        rank check later makes the whole job run again over TCP (run_flow). A pml or btl in --mpi-args is left alone.
+        auto: launch as RoCE whenever tt-run can, and let every rank's host check decide: a host that fails it makes
+        the whole job run again over TCP (run_flow). This host's own RDMA port and Open MPI component are checked first
+        only when this host runs ranks too (this_host_runs_ranks: the hosts --mpi-args names include it, or none are
+        named), since that attempt would fail anyway; a launch host that only launches (a CI runner, a login node) does
+        not decide for the workers. Falling back is logged at WARNING when RoCE was within reach (a pml/btl in
+        --mpi-args, a missing or PMIx-less tt-run-rank or --debug-gdbserver disables it) and at INFO when this host
+        runs ranks and simply has no RDMA port or component. A pml or btl in --mpi-args is left alone.
 
         roce and tcp are strict: the job runs on that transport or not at all (TransportUnavailable), and a pml in
         --mpi-args that contradicts the choice is an error, so a line that asks for RoCE never runs over TCP."""
@@ -103,9 +107,9 @@ class Transport:
             )
             return TcpTransport()
         roce = RoceTransport(roce_home, ucx_pml=ucx_pml)
-        problems = [preflight_problem] if preflight_problem else roce.problems(this_host=True)
+        problems = [preflight_problem] if preflight_problem else roce.problems(this_host=this_host_runs_ranks)
         if problems:
-            if roce.detect_nic() is None or not roce.has_component(roce.launcher_path()):
+            if this_host_runs_ranks and (roce.detect_nic() is None or not roce.has_component(roce.launcher_path())):
                 logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (RoCE not available: {'; '.join(problems)})")
             else:  # this host could carry RoCE: something on the tt-run side disables it, which deserves attention
                 logger.warning(
@@ -113,8 +117,10 @@ class Transport:
                     f"{'; '.join(problems)}. Resolve that to run over RoCE."
                 )
             return TcpTransport()
+        port = roce.detect_nic() if this_host_runs_ranks else None
         logger.info(
-            f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; port {roce.detect_nic() or 'checked on each host'}, "
+            f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; "
+            f"{f'port {port}' if port else 'each rank checks its host before any program starts'}, "
             f"{roce_home or 'installed Open MPI'})"
         )
         return roce
