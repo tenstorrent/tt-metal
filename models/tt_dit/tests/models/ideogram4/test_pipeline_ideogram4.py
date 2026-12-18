@@ -19,11 +19,13 @@ from loguru import logger
 
 import ttnn
 
+from ....models.vae.vae_flux2 import Flux2VaeDecoder
 from ....models.vae.vae_ideogram4 import Ideogram4VAEDecoder
-from ....parallel.config import ParallelFactor, VAEParallelConfig
+from ....parallel.config import Flux2VaeParallelConfig, ParallelFactor, VAEParallelConfig
 from ....parallel.manager import CCLManager
 from ....pipelines.ideogram4.pipeline_ideogram4 import (
     Ideogram4DecodeStage,
+    Ideogram4SizeFreeDecodeStage,
     cfg_blend,
     interleave_layer_taps,
     unpatchify_latent,
@@ -33,6 +35,7 @@ from ....reference.ideogram4.latent_norm import get_latent_norm
 from ....utils import tensor
 from ....utils.check import assert_quality
 from ....utils.tensor import bf16_tensor
+from ....utils.test import line_params, ring_params
 
 Z_CHANNELS = 32
 PATCH = 2
@@ -102,6 +105,51 @@ def test_pipeline_decode(*, mesh_device: ttnn.MeshDevice, grid_h: int, grid_w: i
 
     logger.info(f"ideogram4 pipeline decode: {tokens} tokens -> image {grid_h*PATCH*8}x{grid_w*PATCH*8}")
     assert_quality(ref.float(), out.float(), pcc=0.99)
+
+
+@pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [((2, 4), {**line_params, "l1_small_size": 65536}), ((4, 8), {**ring_params, "l1_small_size": 65536})],
+    ids=["2x4", "4x8"],
+    indirect=True,
+)
+def test_pipeline_decode_size_free(*, mesh_device: ttnn.MeshDevice) -> None:
+    """The size-free decode tail (FLUX.2's decoder of the same autoencoder) vs the torch reference,
+    at two sizes in a row, the second building no program."""
+    torch.manual_seed(0)
+    torch_dtype = torch.bfloat16
+    akl = _build_akl(torch_dtype)
+    shape = tuple(mesh_device.shape)
+    h_axis = 1 if shape[1] >= shape[0] else 0
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear)
+    vae = Flux2VaeDecoder(
+        z_channels=Z_CHANNELS,
+        device=mesh_device,
+        parallel_config=Flux2VaeParallelConfig.from_axes(mesh_device, h_axis=h_axis, w_axis=1 - h_axis),
+        ccl_manager=ccl_manager,
+    )
+    bn = PATCH * PATCH * Z_CHANNELS
+    vae.load_torch_state_dict(
+        {**akl.state_dict(), "bn.running_mean": torch.zeros(bn), "bn.running_var": torch.ones(bn)}
+    )
+    stage = Ideogram4SizeFreeDecodeStage(vae, mesh_device=mesh_device, ccl_manager=ccl_manager, patch=PATCH)
+    shift, scale = get_latent_norm()
+
+    entries = []
+    for grid_h, grid_w in [(32, 32), (24, 40)]:
+        tokens = grid_h * grid_w
+        z = torch.randn(1, tokens, PATCH * PATCH * Z_CHANNELS, dtype=torch.float32)
+        z_nchw = unpatchify_latent((z * scale + shift).to(torch_dtype), grid_h=grid_h, grid_w=grid_w, patch=PATCH)
+        with torch.no_grad():
+            ref = akl.decode(z_nchw).sample.clamp(-1, 1)
+
+        out = stage.decode(bf16_tensor(z, device=mesh_device), grid_h=grid_h, grid_w=grid_w)
+        entries.append(mesh_device.num_program_cache_entries())
+
+        logger.info(f"ideogram4 size-free decode: image {grid_h*PATCH*8}x{grid_w*PATCH*8}")
+        assert out.shape == ref.shape
+        assert_quality(ref.float(), out.float(), pcc=0.99)
+    assert entries[1] == entries[0], f"the second size built {entries[1] - entries[0]} programs"
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)

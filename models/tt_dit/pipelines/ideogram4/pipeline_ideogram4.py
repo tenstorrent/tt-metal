@@ -26,11 +26,13 @@ import torch
 
 import ttnn
 
+from ...models.vae.vae_flux2 import Flux2VaeDecoder
 from ...models.vae.vae_ideogram4 import Ideogram4VAEDecoder
+from ...parallel.config import Flux2VaeParallelConfig
 from ...reference.ideogram4.latent_norm import get_latent_norm
 from ...utils import tensor
 from ...utils.padding import get_padded_vision_seq_len
-from ...utils.tensor import bf16_tensor
+from ...utils.tensor import bf16_tensor, fast_device_to_host, float_to_uint8
 from ...utils.tracing import Tracer
 from .sampler import Ideogram4Sampler
 
@@ -89,6 +91,49 @@ class Ideogram4DecodeStage:
         tt_z = bf16_tensor(z_nchw.permute(0, 2, 3, 1), device=self.mesh_device)  # NCHW -> NHWC, replicated
         decoded = self.vae_decoder(tt_z)
         return ttnn.to_torch(ttnn.get_device_tensors(decoded)[0]).permute(0, 3, 1, 2)  # NHWC -> NCHW
+
+
+class Ideogram4SizeFreeDecodeStage:
+    """The decode tail on FLUX.2's VAE decoder, which is the same KL autoencoder and serves every
+    image size with one set of programs (``Flux2VaeDecoder``, with ``runtime_shape``).
+
+    The latent denorm and the unpatch run on the host, about 1 MB at 1024x1024, and the decoded
+    image is assembled on the host from its H and W shards, so no op runs per image size outside the
+    decoder. ``decode`` returns what ``Ideogram4DecodeStage.decode`` does.
+    """
+
+    def __init__(self, vae_decoder: Flux2VaeDecoder, *, mesh_device: ttnn.MeshDevice, ccl_manager, patch: int = 2):
+        self.vae_decoder = vae_decoder
+        self.mesh_device = mesh_device
+        self.ccl_manager = ccl_manager
+        self.patch = patch
+        self.latent_shift, self.latent_scale = (t.float() for t in get_latent_norm())  # each [128]
+        # The latent norm is applied here, in Ideogram's order of the patch features, so the
+        # decoder's own (its bn statistics) is the identity.
+        channels = self.latent_shift.numel()
+        vae_decoder._bn_host = (torch.zeros(channels), torch.ones(channels))
+
+    def decode(self, z: ttnn.Tensor, *, grid_h: int, grid_w: int) -> torch.Tensor:
+        p = self.patch
+        latent = tensor.to_torch(z, mesh_axes=[None, None, None]).float() * self.latent_scale + self.latent_shift
+        # Ideogram orders a token's features (patch row, patch column, channel), FLUX.2 (channel,
+        # patch row, patch column).
+        b, tokens = latent.shape[0], grid_h * grid_w
+        latent = latent.reshape(b, tokens, p, p, -1).permute(0, 1, 4, 2, 3).reshape(b, tokens, -1)
+        height, width = grid_h * p, grid_w * p
+        decoder = self.vae_decoder
+        latents = decoder.preprocess_and_unpatchify(latent, height=height, width=width)
+        masks, ratio = decoder.padding(height=height, width=width)
+        decoded = decoder.forward(latents, masks, ratio)
+        image_hw = decoder.output_hw((latents.shape[1], latents.shape[2]))
+        image = float_to_uint8(decoded, runtime_shape=decoder.runtime_shape)
+        image = ttnn.reshape(image, (image.shape[0], *image_hw, image.shape[-1]))
+        host = fast_device_to_host(image, self.mesh_device, decoder.output_concat_dims(), ccl_manager=self.ccl_manager)
+        assert host is not None
+        # The decoder extends latents that do not split over its devices; crop that back.
+        host = host[:, : height * 8, : width * 8]
+        # [B, H, W, 3] uint8 -> [B, 3, H, W] in [-1, 1], which postprocess maps back to the same uint8.
+        return (host.float() / 127.5 - 1.0).permute(0, 3, 1, 2)
 
 
 def cfg_blend(v_cond: ttnn.Tensor, v_uncond: ttnn.Tensor, guidance_weight) -> ttnn.Tensor:
@@ -366,7 +411,17 @@ class Ideogram4Pipeline(PipelineAPIMixin):
     sequentially, and CFG is blended on-device (cfg_blend) rather than across submeshes.
     """
 
-    def __init__(self, *, device: ttnn.MeshDevice, config: Ideogram4PipelineConfig, run_warmup: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        device: ttnn.MeshDevice,
+        config: Ideogram4PipelineConfig,
+        run_warmup: bool = True,
+        max_tokens: int | None = None,
+    ) -> None:
+        """``max_tokens``, the most image tokens a request may have, serves every image size up to it
+        untraced with the programs and buffers of one: the VAE is FLUX.2's size-free decoder of the
+        same autoencoder. None keeps the programs and buffers per size."""
         if run_warmup and config.resolutions:
             # Before loading the weights, so a server with too small a trace region fails fast.
             _check_trace_region(device, device.shape, config.resolutions)
@@ -496,34 +551,58 @@ class Ideogram4Pipeline(PipelineAPIMixin):
 
         # --- VAE decoder (TP=4) ---
         vae_sd = _load_file(f"{weights_dir}/vae/diffusion_pytorch_model.safetensors")
-        akl = _AutoencoderKL(
-            in_channels=3,
-            out_channels=3,
-            latent_channels=cfg.in_channels // (self.patch * self.patch),
-            down_block_types=("DownEncoderBlock2D",) * 4,
-            up_block_types=("UpDecoderBlock2D",) * 4,
-            block_out_channels=(128, 256, 512, 512),
-            layers_per_block=2,
-            norm_num_groups=32,
-        )
-        # strict=False so the checkpoint-only bn.* keys don't error; but a real key-map drift that
-        # leaves akl params at random init must NOT pass silently -> assert nothing else is missing.
-        incompat = akl.load_state_dict({k: v for k, v in vae_sd.items() if not k.startswith("bn.")}, strict=False)
-        leftover_missing = [k for k in incompat.missing_keys if not k.startswith("bn.")]
-        assert not leftover_missing, f"VAE weights not loaded (key-map drift?): {leftover_missing[:8]}"
-        akl = akl.to(torch.bfloat16).eval()
-        vae = Ideogram4VAEDecoder.from_torch(
-            akl,
-            mesh_device=mesh_device,
-            parallel_config=self._config.vae_parallel_config,
-            ccl_manager=ccl,
-        )
-        self.decode_stage = Ideogram4DecodeStage(vae, mesh_device=mesh_device, patch=self.patch)
-        del akl, vae_sd
+        self._max_tokens = max_tokens
+        if max_tokens is not None:
+            self.decode_stage = self._size_free_decode_stage(vae_sd)
+        else:
+            akl = _AutoencoderKL(
+                in_channels=3,
+                out_channels=3,
+                latent_channels=cfg.in_channels // (self.patch * self.patch),
+                down_block_types=("DownEncoderBlock2D",) * 4,
+                up_block_types=("UpDecoderBlock2D",) * 4,
+                block_out_channels=(128, 256, 512, 512),
+                layers_per_block=2,
+                norm_num_groups=32,
+            )
+            # strict=False so the checkpoint-only bn.* keys don't error; but a real key-map drift that
+            # leaves akl params at random init must NOT pass silently -> assert nothing else is missing.
+            incompat = akl.load_state_dict({k: v for k, v in vae_sd.items() if not k.startswith("bn.")}, strict=False)
+            leftover_missing = [k for k in incompat.missing_keys if not k.startswith("bn.")]
+            assert not leftover_missing, f"VAE weights not loaded (key-map drift?): {leftover_missing[:8]}"
+            akl = akl.to(torch.bfloat16).eval()
+            vae = Ideogram4VAEDecoder.from_torch(
+                akl,
+                mesh_device=mesh_device,
+                parallel_config=self._config.vae_parallel_config,
+                ccl_manager=ccl,
+            )
+            self.decode_stage = Ideogram4DecodeStage(vae, mesh_device=mesh_device, patch=self.patch)
+            del akl
+        del vae_sd
         _gc.collect()
 
         if run_warmup and config.resolutions:
             self.warmup(sizes=config.resolutions)
+
+    def _size_free_decode_stage(self, vae_sd: dict[str, torch.Tensor]) -> Ideogram4SizeFreeDecodeStage:
+        """FLUX.2's VAE decoder on the checkpoint, split over the image's rows on the longer mesh axis
+        and its columns on the other, as FLUX.2 runs it."""
+        shape = tuple(self.mesh_device.shape)
+        h_axis = 1 if shape[1] >= shape[0] else 0
+        parallel = Flux2VaeParallelConfig.from_axes(self.mesh_device, h_axis=h_axis, w_axis=1 - h_axis)
+        ccl = CCLManager(self.mesh_device, num_links=self._config.num_links, topology=ttnn.Topology.Linear)
+        vae = Flux2VaeDecoder(
+            out_channels=3,
+            block_out_channels=[128, 256, 512, 512],
+            layers_per_block=2,
+            z_channels=self.model_config.in_channels // (self.patch * self.patch),
+            device=self.mesh_device,
+            parallel_config=parallel,
+            ccl_manager=ccl,
+        )
+        vae.load_torch_state_dict(dict(vae_sd))
+        return Ideogram4SizeFreeDecodeStage(vae, mesh_device=self.mesh_device, ccl_manager=ccl, patch=self.patch)
 
     @classmethod
     def create_pipeline(
@@ -538,6 +617,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         num_links: int | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
         run_warmup: bool = True,
+        max_tokens: int | None = None,
     ) -> Ideogram4Pipeline:
         """Build the pipeline and, by default, warm it up to serve.
 
@@ -560,7 +640,7 @@ class Ideogram4Pipeline(PipelineAPIMixin):
             topology=topology,
             num_links=num_links,
         )
-        return cls(device=mesh_device, config=config, run_warmup=run_warmup)
+        return cls(device=mesh_device, config=config, run_warmup=run_warmup, max_tokens=max_tokens)
 
     @classmethod
     def from_pretrained(
@@ -821,7 +901,10 @@ class Ideogram4Pipeline(PipelineAPIMixin):
         if height % vae_patch != 0 or width % vae_patch != 0:
             raise ValueError(f"height and width must be multiples of {vae_patch} (patch*ae); got {height}x{width}")
         # Before any device work, rather than after the denoising loop.
-        self.decode_stage.vae_decoder.check_output_size(width, height)
+        if self._max_tokens is None:
+            self.decode_stage.vae_decoder.check_output_size(width, height)
+        elif (tokens := (width // vae_patch) * (height // vae_patch)) > self._max_tokens:
+            raise ValueError(f"{width}x{height} has {tokens} image tokens, above max_tokens={self._max_tokens}")
 
     @property
     def resolutions(self) -> tuple[tuple[int, int], ...]:
