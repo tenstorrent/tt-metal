@@ -75,7 +75,11 @@ class Model:
         self.packed = None
         self.pack_prefill = 0
         self.bucket = 1 << (capacity - 1).bit_length()
-        self.boundary = Boundary(mesh, self.bucket, wide_fp32=self.wide_fp32) if self.bucket > 1 else None
+        self.boundary = None
+        if self.bucket > 1:
+            self.boundary = Boundary(mesh, self.bucket, wide_fp32=self.wide_fp32, early_experts=bool(MoE.ahead))
+            if MoE.ahead:
+                self.early_weights = self.boundary.projection
         self.head_scratch = self.boundary.projection if self.boundary else flat(mesh, 3)
         sites = self.boundary.sites if self.boundary is not None else None
         self.moe_exchange = MoeExchange(mesh, sites)

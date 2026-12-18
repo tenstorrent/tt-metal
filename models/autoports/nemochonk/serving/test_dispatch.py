@@ -85,6 +85,18 @@ class TestDispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             shadow.overlap(gdp, wide, attention)
 
+    def test_prefetch(self):
+        base = "--dual --stripe-decode --overlap-decode --shadow-v --early-experts".split()
+        for users in (1, 16):
+            config = options([*base, "--users", str(users)])
+            self.assertTrue(options(flags(config)).early_experts)
+            with TemporaryDirectory() as tmp:
+                env, _ = command(config, tmp)
+            self.assertEqual(env["NEMO_EARLY_EXPERTS"], "1")
+        for extra in ("--no-dual", "--no-stripe-decode", "--no-overlap-decode", "--no-shadow-v"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options([*base, extra])
+
     def test_batched_launch(self):
         from . import sweep
 

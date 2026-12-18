@@ -50,6 +50,11 @@ def interleave_options(parser):
         help="Reserve a larger BF16 KV pool for 16 concurrent 131072-token sessions with split experts",
     )
     parser.add_argument(
+        "--early-experts",
+        action=argparse.BooleanOptionalAction,
+        help="Prefetch the B1 expert gate and latent projection into spare GDP worker pages",
+    )
+    parser.add_argument(
         "--stripe-decode",
         action=argparse.BooleanOptionalAction,
         help="B1 full expert stripes with four projection VCs or split key reads at BF16 million",
@@ -222,6 +227,8 @@ def options(argv=None):
         parser.error("--dual requires the real model")
     if args.overlap_decode and not args.shadow_v:
         parser.error("--overlap-decode requires --shadow-v")
+    if args.early_experts and not (args.stripe_decode and args.overlap_decode):
+        parser.error("--early-experts requires --stripe-decode and --overlap-decode")
     if args.stripe_decode and not args.dual:
         parser.error("--stripe-decode requires --dual")
     if args.rolling_gdp and not (args.dual and args.shadow_v and args.prefill_4096):
@@ -339,6 +346,7 @@ def weight_environment(args):
         NEMO_SHORT_PROJECTION=str(int(bool(getattr(args, "short_projection", False)))),
         NEMO_BATCH_ROUTE=getattr(args, "batch_route", None) or "",
         NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
+        NEMO_EARLY_EXPERTS=str(int(bool(getattr(args, "early_experts", False)))),
         NEMO_STRIPE_DECODE=str(int(bool(getattr(args, "stripe_decode", False)))),
         NEMO_OVERLAP_DECODE=str(int(bool(args.overlap_decode))),
         NEMO_CONVERSATION_POOL=str(int(bool(getattr(args, "conversation_pool", False)))),

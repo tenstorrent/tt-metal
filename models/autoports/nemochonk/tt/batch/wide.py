@@ -30,7 +30,7 @@ def ranges(workers):
 class Boundary:
     """Shared nonoverlapping CQ0 workspace for B2, B4, B8 and B16."""
 
-    def __init__(self, mesh, capacity=16, links=2, *, wide_fp32=False):
+    def __init__(self, mesh, capacity=16, links=2, *, wide_fp32=False, early_experts=False):
         if tuple(mesh.shape) != (1, 4) or capacity not in (2, 4, 8, 16) or links not in (1, 2):
             raise ValueError("Expected a TP4 mesh, 1 or 2 links and a decode capacity of 2, 4, 8 or 16")
         self.mesh_device = mesh
@@ -56,7 +56,15 @@ class Boundary:
         self._edge = None
         # 4704 projected GDP values per row, rounded up to five pages.
         # CQ0 can use these same pages for the vocabulary head's input.
-        self.projection = flat(mesh, 5 * capacity)
+        if early_experts:
+            # Only the leader owns projection data. Other workers can hold
+            # immutable columns of the immediately following expert layer.
+            from ..moe.ahead import PAGES, workspace
+
+            assert 5 * capacity <= PAGES
+            self.projection = workspace(mesh)
+        else:
+            self.projection = flat(mesh, 5 * capacity)
 
     @property
     def edge(self):

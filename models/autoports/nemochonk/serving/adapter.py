@@ -119,6 +119,10 @@ def configure_weights():
             Attention.compact_bins = True
             MoE.batch_unpack = 2 if route.startswith("down") else 3
             MoE.batch_networks = 14 if route.endswith("14") else 0
+        if os.getenv("NEMO_EARLY_EXPERTS") == "1":
+            from ..tt.moe import LATENT
+
+            MoE.ahead = (72000, 64, LATENT)
         if os.getenv("NEMO_STRIPE_DECODE") == "1":
             from ..tt.attention import Attention
 
