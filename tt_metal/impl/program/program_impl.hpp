@@ -17,6 +17,7 @@
 #include "tt-metalium/workload/legacy/kernel_types.hpp"  // KernelHandle
 #include "tt-metalium/workload/program.hpp"              // KernelGroup
 #include "tt-metalium/workload/mesh_workload.hpp"
+#include "tt-metalium/memory/buffer/mesh_buffer.hpp"  // detail::make_bound_buffer_footprint
 #include "hostdev/remote_dfb_constants.h"  // REMOTE_DFB_OFFSET_NONE
 #include "program_device_map.hpp"          // ProgramTransferInfo
 #include "program_allocation_support.hpp"
@@ -248,9 +249,6 @@ struct BoundTensorFootprint {
     std::vector<PerCoreTensorRange> per_core_ranges;
 };
 
-BoundTensorFootprint make_bound_buffer_footprint(
-    const distributed::MeshBuffer& mesh_buffer,
-    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 BoundTensorFootprint make_bound_tensor_footprint(
     const MeshTensor& tensor, const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 

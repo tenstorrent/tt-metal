@@ -108,11 +108,13 @@ std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> create_on_single_device(
     const tt::tt_metal::distributed::MeshCoordinate& coord);
 }  // namespace tt::tt_metal::experimental::per_core_allocation
 
+// The only declaration of make_bound_buffer_footprint: the friend declaration in MeshBuffer requires it to be declared
+// first. BoundTensorFootprint is defined in impl/program/program_impl.hpp.
 namespace tt::tt_metal::detail {
 struct BoundTensorFootprint;
 BoundTensorFootprint make_bound_buffer_footprint(
     const distributed::MeshBuffer& mesh_buffer,
-    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges);
+    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 }  // namespace tt::tt_metal::detail
 
 namespace tt::tt_metal::distributed {
