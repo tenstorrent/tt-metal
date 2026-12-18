@@ -19,7 +19,6 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from models.demos.blackhole.deepseek_v41_flash.tests import test_host1_cpu as H
 from models.demos.blackhole.deepseek_v41_flash.tt import hostopt as HO
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
 from models.demos.blackhole.deepseek_v41_flash.tt import specso as SO
@@ -27,18 +26,65 @@ from models.demos.blackhole.deepseek_v41_flash.tt import specso as SO
 # ---- SpecRunner._round with a deferred mask -------------------------------------------------------------------------------------------------------------
 
 
+def _blocks(B, n, seed):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(0, 129280, (B, n), generator=g), torch.randint(0, 3000, (B,), generator=g)
+
+
+class _H:
+    def __init__(self, t):
+        self.t = t
+
+    def to_torch(self):
+        return self.t
+
+
 def _masked_runner(monkeypatch, log, B=8, n=6):
-    monkeypatch.setitem(HO.ACTIVE, "ENGRAM", True)
-    monkeypatch.setitem(HO.ACTIVE, "PACK", True)
+    """A SpecRunner with the device calls of 0.28.1's split sampled round recorded in ``log`` (no device, no trace): the masked trace S, late
+    parameters, B1 / B2 and their read-backs. (rel10's copy of this test builds it from tests/test_host1_cpu.py, a rel10 file.)
+    """
+    from models.demos.blackhole.deepseek_v41_flash.tt import spec_model as SM
+
     monkeypatch.setitem(HO.ACTIVE, "WARM", False)
-    monkeypatch.setitem(HO.ACTIVE, "PREFETCH", False)
-    r = H._round_runner(monkeypatch, log, B=B, n=n, parts=False)
+    monkeypatch.setitem(HO.ACTIVE, "READBACK", False)
+    r = object.__new__(SM.SpecRunner)
+    U = B // 4
+    r.B, r.n, r.U = B, n, U
+    r._tail = None
+    r.sample_cfg = dict(temperature=[0.6] * B, top_k=[0] * B, top_p=[0.95] * B, gens=torch.Generator().manual_seed(0))
+    r.grammar_packed = None
+    r.accept_cap = None
+    r.sampled = r.split_tail = True
     r.mask_on = True
-    r.s2_on = False
-    r.tr[None]["tid_sm"] = NS(replay=lambda: log.append(("SM",)))
-    r.tr[None]["tid_b2m"] = None
-    r.dec.set_mask = lambda v: log.append(("mask", v if isinstance(v, str) else "tensor"))
-    r.dec.set_cap = lambda v: log.append(("cap", None if v is None else v.tolist()))
+    r.sample_stats = {"rows": 0}
+    r.md = "md"
+    r.tid_a, r.tid_b1, r.tid_b2, r.pack_b1, r.pack_b2 = "A", "B1", "B2", "p1", "p2"
+    r.tid_s = NS(replay=lambda: log.append(("S",)))
+    r.tid_sm = NS(replay=lambda: log.append(("SM",)))
+    r._ensure = lambda base: log.append(("ensure",))
+    r._use = lambda base: None
+    r._feed = lambda X, base: log.append(("feed",))
+    r._set_sample_params = lambda: log.append(("params",))
+    r.dec = NS(
+        set_force=lambda v: log.append(("force", v)),
+        set_cap=lambda v: log.append(("cap", None if v is None else v.tolist())),
+        set_mask=lambda v: log.append(("mask", v if isinstance(v, str) else "tensor")),
+    )
+    T = U * n
+
+    def rb_issue(pack=None):
+        log.append(("rb", pack))
+        if pack == "p1":
+            return [_H(torch.zeros(1, T + U, dtype=torch.long)) for _ in range(4)]
+        return [_H(torch.zeros(1, 10 * U, dtype=torch.long)) for _ in range(4)]
+
+    r._rb_issue = rb_issue
+    tt = SM.ttnn
+    monkeypatch.setattr(
+        tt, "execute_trace", lambda md, t, cq_id=0, blocking=False: log.append(("exec", t)), raising=False
+    )
+    monkeypatch.setattr(tt, "record_event", lambda md, cq: log.append(("event",)) or object(), raising=False)
+    monkeypatch.setattr(tt, "event_synchronize", lambda ev: log.append(("wait",)), raising=False)
     return r
 
 
@@ -47,7 +93,7 @@ def test_round_builds_a_deferred_mask_under_trace_a(monkeypatch, late):
     monkeypatch.setenv("DSV41_SPLIT_LATE_PARAMS", late)
     log = []
     r = _masked_runner(monkeypatch, log)
-    X, base = H._blocks(8, 6, 7)
+    X, base = _blocks(8, 6, 7)
 
     def thunk():
         log.append(("thunk",))
@@ -78,7 +124,7 @@ def test_round_with_a_tensor_mask_is_unchanged(monkeypatch, late):
     for deferred in (False, True):
         log = []
         r = _masked_runner(monkeypatch, log)
-        X, base = H._blocks(8, 6, 9)
+        X, base = _blocks(8, 6, 9)
         r.accept_cap = torch.tensor([99.0] * 8)
         r.grammar_packed = (lambda: "packed") if deferred else "packed"
         r._round(X, base, None, lazy_tail=True)
