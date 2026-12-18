@@ -32,7 +32,6 @@ from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import (
 from models.demos.deepseek_v3_d_p.reference.tt.moe.moe import TorchMoe
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_xy_device_params,
     torus_y_device_params,
 )
@@ -137,14 +136,8 @@ def run_model(
     gate_up_scale=1.0,
     score_func=None,
     skip_upstream_reference=False,
-    overlap_routed_expert_with_combine=False,
-    moe_transport="direct",
     *,
-    dispatch_fwd_vc_pages,
-    combine_fwd_vc_pages,
     sp_axis=0,
-    # "variant": the variant config's own threshold. None is a real setting (no hybrid split, single-op dispatch).
-    routed_expert_hybrid_token_threshold="variant",
 ):
     """TtMoe PCC body — shared by every per-model test in this file.
 
@@ -168,9 +161,7 @@ def run_model(
     ``gate_up_scale`` multiplies the routed and shared gate/up projections in place so they reach
     the clamp; it is part of the weight-cache key. ``score_func`` is the gate's router affinity,
     None keeping the gate config's default. ``skip_upstream_reference`` drops the vendored-model
-    cross-check. ``overlap_routed_expert_with_combine`` goes straight to TtMoe: off unless the caller passes
-    routed_expert_combine_overlap_arg for a model that opts in (GLM 5.3).
-    ``moe_transport`` and the two channel depths go straight to TtMoe too; every caller passes both.
+    cross-check.
 
     A HASH_HOST / HASH_DEVICE ``gate_fallback_mode`` selects hash routing: the tid2eid table and
     per-token ids are built here and handed to both sides, and the torch reference takes the
@@ -542,15 +533,6 @@ def run_model(
         routed_expert_activations_dtype=ttnn.bfloat8_b,
         routed_expert_weights_dtype=ttnn.bfloat4_b,
         routed_expert_activation=routed_activation,
-        # Straight off the variant's own dimension-constants class, which is where TtPrefillBlock
-        # takes it too, so every variant this file can run is graded on the dispatch it ships -- the
-        # fused-only sentinel for K2.7, 1792 for GLM 5.2, absent (single-op) everywhere else,
-        # K3 included: its crossover is measured but parked until the split is enabled for it.
-        routed_expert_hybrid_token_threshold=(
-            getattr(variant.model_config, "ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD", None)
-            if routed_expert_hybrid_token_threshold == "variant"
-            else routed_expert_hybrid_token_threshold
-        ),
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
         shared_expert_activation=shared_activation,
@@ -572,10 +554,6 @@ def run_model(
         latent_weights=latent_weights,
         latent_use_norm=latent_use_norm,
         rms_norm_eps=rms_norm_eps,
-        overlap_routed_expert_with_combine=overlap_routed_expert_with_combine,
-        moe_transport=moe_transport,
-        dispatch_fwd_vc_pages=dispatch_fwd_vc_pages,
-        combine_fwd_vc_pages=combine_fwd_vc_pages,
         sp_axis=sp_axis,
     )
     ttnn.synchronize_device(mesh_device)
@@ -910,28 +888,28 @@ def _ci_unsupported_param_combos_ds_moe(**params):
         # its non-TP ops on the assumption that this slot is an SP=8 run.
         pytest.param(
             (8, 1),
-            torus_y_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            torus_y_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
             id="torus-y-8x1",
         ),
         pytest.param(
             (4, 2),
-            fabric2d_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            fabric2d_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
             id="fabric2d-mesh-4x2",
         ),
         pytest.param(
             (2, 4),
-            fabric2d_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            fabric2d_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-mesh-2x4",
         ),
         pytest.param(
             (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            torus_xy_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
@@ -976,8 +954,6 @@ def test_ds_moe(
         request,
         is_balanced=is_balanced,
         padded_percent=padded_percent,
-        dispatch_fwd_vc_pages=64,
-        combine_fwd_vc_pages=64,
     )
 
 
@@ -1041,14 +1017,14 @@ def _run_moe_case(
     [
         pytest.param(
             (8, 1),
-            torus_y_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            torus_y_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
             id="torus-y-8x1",
         ),
         pytest.param(
             (4, 2),
-            fabric2d_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            fabric2d_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
             id="fabric2d-mesh-4x2",
@@ -1057,7 +1033,7 @@ def _run_moe_case(
         # row covers the 32-chip fabric and the 4-group combine, not expert density.
         pytest.param(
             (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(DeepSeekV3Config)),
+            torus_xy_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
             2 if is_blackhole() else 1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
@@ -1136,6 +1112,4 @@ def test_dsv4_moe(
         gate_up_scale=11.25,
         score_func=score_func,
         skip_upstream_reference=True,
-        dispatch_fwd_vc_pages=64,
-        combine_fwd_vc_pages=64,
     )

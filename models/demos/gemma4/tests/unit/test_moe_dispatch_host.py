@@ -20,18 +20,7 @@ from models.demos.gemma4.custom_ops.router_topk import RouterTopk
 from models.demos.gemma4.tt.experts import dispatch_prefill as dp
 from models.demos.gemma4.tt.experts import local_routed_prefill as lrp
 from models.demos.gemma4.tt.experts import moe_decode as md
-from models.demos.gemma4.tt.experts.dispatch_prefill import (
-    FABRIC_DEFAULT_PAYLOAD_BYTES,
-    FABRIC_MAX_PAYLOAD_BYTES_BLACKHOLE,
-    RING_FWD_EXTRA_BYTES,
-    Gemma4DispatchExperts,
-    combine_fwd_vc_pages,
-    ring_fabric_payload_bytes,
-    ring_fabric_router_config,
-    ring_payload_required_bytes,
-    ring_token_bytes,
-    ring_transport_reason,
-)
+from models.demos.gemma4.tt.experts.dispatch_prefill import Gemma4DispatchExperts
 from models.demos.gemma4.tt.experts.local_routed_index import index_pipeline, local_routed_golden
 from models.demos.gemma4.tt.experts.moe_decode import kernel_decode_frame, moe_compute_impl, tile_tail_enabled
 from models.demos.gemma4.tt.moe import MoEBlock
@@ -60,7 +49,7 @@ def test_fit_chunk_default_follows_the_dispatch_default():
     # the dispatch experts read the decode copy exactly where its whole-expert partition is the dispatch layout
     reason = lambda shape, **kw: dp.shared_weights_reason(shape, **{**_SHARED_26B, **kw})  # noqa: E731
     assert reason((4, 1)) is None  # the column mesh: one dispatch group = the tp group, chip c owns [32c, 32c+32)
-    assert reason((1, 4), tp_axis=1) is None  # the ring transport's row: the same placement along the columns
+    assert "axis 0" in reason((1, 4), tp_axis=1)
     assert "tp group" in reason((4, 1), tp_axis=1)
     assert "dispatch groups" in reason((2, 4), tp=4, tp_axis=1, ep=2, num_local_experts=16)
     assert "dispatch groups" in reason((8, 4), tp=8, tp_axis=0, ep=4, num_local_experts=4)
@@ -209,33 +198,6 @@ def test_served_shapes_old_pad_overflow_boundary():
         assert (int(zero[0]) > cap) == overflowed, (n, chunk, int(zero[0]), cap)
         sentinel = Gemma4DispatchExperts.chunk_expert_counts(ids, chunk - n, E, "sentinel")
         assert int(sentinel.max()) <= cap
-
-
-# ===== merged from tests/unit/test_dispatch_ring_payload_host.py: Host-only: the ring transport's fabric payload contract (dispatch_fabric2d sends one whole bf16 token page plus
-HIDDEN_26B = 2816  # google/gemma-4-26B-A4B-it text hidden_size
-
-
-def test_26b_token_needs_more_than_the_fabric_default_on_both_trees():
-    assert ring_token_bytes(HIDDEN_26B) == 5632 and RING_FWD_EXTRA_BYTES == 64
-    assert ring_payload_required_bytes(HIDDEN_26B) == 5696
-    assert FABRIC_DEFAULT_PAYLOAD_BYTES == 4352  # the PR base and main: 4 bfp8 tiles, static_assert in the builder
-    reason = ring_transport_reason(HIDDEN_26B, FABRIC_DEFAULT_PAYLOAD_BYTES)
-    assert reason is not None and "5696" in reason and "4352" in reason and "6528" in reason, reason
-
-
-def test_router_config_for_the_26b_is_the_smallest_fitting_unit():
-    assert ring_fabric_payload_bytes(HIDDEN_26B) == 6528  # 6 x 1088 >= 5696
-    assert ring_fabric_payload_bytes(HIDDEN_26B) % 64 == 0  # the fabric's L1 alignment check
-    assert ring_fabric_payload_bytes(HIDDEN_26B) <= FABRIC_MAX_PAYLOAD_BYTES_BLACKHOLE
-    assert ring_transport_reason(HIDDEN_26B, ring_fabric_payload_bytes(HIDDEN_26B)) is None
-    cfg = ring_fabric_router_config(HIDDEN_26B)
-    assert cfg.max_packet_payload_size_bytes == 6528
-
-
-def test_small_tokens_keep_the_default():
-    assert ring_fabric_payload_bytes(1152) == FABRIC_DEFAULT_PAYLOAD_BYTES  # 2304 + 64 fits
-    assert ring_transport_reason(2144, FABRIC_DEFAULT_PAYLOAD_BYTES) is None  # 4288 + 64 = 4352 exactly
-    assert ring_transport_reason(2176, FABRIC_DEFAULT_PAYLOAD_BYTES) is not None  # one tile over
 
 
 # ===== merged from tests/unit/test_local_routed_index_host.py: Host-only checks of the local routed prefill's index algebra (tt/experts/local_routed_index.py): the sorted pair
@@ -387,21 +349,6 @@ def test_fused_decode_falls_back_below_the_tile_multiple(monkeypatch):
     m = _moe(128, 8, monkeypatch=monkeypatch)
     m.router.per_expert_scale = None
     assert not MoEBlock.fused_decode_ok(m) and not MoEBlock.fused_packed_routing_ok(m)
-
-
-def test_ring_combine_fwd_reduction_converts_to_pages_per_vc(monkeypatch):
-    # Ring of 8, 512 rows a chip, top-8, 4 experts a chip, one link. Before channels and credits a stream held
-    # 2 * 4096 (the two nearer destinations) + 4096 / 2 (the farthest, split over both streams) + 6 relay chunks
-    # * 4 experts = 10264 pages; a ring of 8 splits a stream into 6 channels.
-    args = (8, 512, 8, 4, 1)
-    monkeypatch.delenv("GEMMA4_MOE_COMBINE_FWD_REDUCTION", raising=False)
-    assert combine_fwd_vc_pages(*args) == 1711  # 10264 / 6, rounded up
-    monkeypatch.setenv("GEMMA4_MOE_COMBINE_FWD_REDUCTION", "4")
-    assert combine_fwd_vc_pages(*args) == 428  # 10264 / 24, rounded up
-    monkeypatch.setenv("GEMMA4_MOE_COMBINE_FWD_REDUCTION", "3")
-    assert combine_fwd_vc_pages(*args) == 571  # 10264 / 18, rounded up
-    monkeypatch.setenv("GEMMA4_MOE_COMBINE_FWD_REDUCTION", "0")
-    assert combine_fwd_vc_pages(*args) == 1711  # read as 1, as before
 
 
 # ===== merged from tests/unit/test_moe_decode_registry_host.py: The decode MoE module's registry rule (``Gemma4MoEDecode``): one shared module per mesh, built once every layer of

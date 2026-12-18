@@ -22,7 +22,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, moe_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 
 _ITERS = 10
@@ -38,7 +38,7 @@ _ITERS = 10
     [
         pytest.param(
             (2, 4),
-            fabric2d_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
+            fabric2d_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-2x4",
         ),

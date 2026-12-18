@@ -366,9 +366,6 @@ QUASAR_COPY = {
         for name in (
             "masked_bincount",
             "offset_cumsum",
-            "combine_fabric2d",
-            "dispatch_fabric2d",
-            "dispatch_fabric2d_buffers",
             "moe_padding_config",
             "outbound_socket_service_sync",
             "inbound_socket_service_sync",
@@ -387,7 +384,6 @@ QUASAR_COPY = {
             "dispatch",
             "combine",
             "unified_routed_expert_moe",
-            "hybrid_routed_expert_moe",
             "moe_fused_swiglu",
             "extract",
             "insert",

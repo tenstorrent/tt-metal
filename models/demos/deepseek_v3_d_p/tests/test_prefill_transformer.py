@@ -36,11 +36,7 @@ import ttnn
 from conftest import is_galaxy
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    moe_fabric_payload,
-    torus_x_device_params,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     create_balanced_chunk_order,
@@ -835,7 +831,7 @@ def run_model(
     [
         pytest.param(
             (8, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             2,
             0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
@@ -845,7 +841,7 @@ def run_model(
         # on the axis-1 ring.
         pytest.param(
             (4, 4),
-            torus_x_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
+            torus_x_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             2,
             0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
@@ -853,7 +849,7 @@ def run_model(
         ),
         pytest.param(
             (4, 4),
-            torus_xy_device_params(fabric_payload_size=moe_fabric_payload(GLM53Config)),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             2,
             0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),

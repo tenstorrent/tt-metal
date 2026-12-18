@@ -33,7 +33,6 @@ In commit `2a4018443ba` (#66137) the whole `deepseek_prefill` directory was copi
 | deepseek_prefill.update_padded_kv_cache | **NO** | Gen1 KernelDescriptor (`DP update_padded_kv_cache/device/update_padded_kv_cache_device_operation.cpp:751,783`). The QDP copy is also Gen1. |
 | deepseek_prefill.dispatch | **NO** | Gen1, plus fabric (`DP dispatch/device/dispatch_program_factory.cpp:700-934`). |
 | deepseek_prefill.combine | **NO** | Gen1, plus fabric (`DP combine/device/combine_program_factory.cpp:45-1111`). |
-| deepseek_prefill.dispatch_fabric2d | **NO** | Gen1, plus a wrapped fabric ring of ≥4 devices. |
 | experimental.deepseek.moe.deepseek_moe_gate | **Host YES, kernel JIT NO** | Host is Metal 2.0 (`experimental/deepseek/moe/deepseek_moe_gate/device/deepseek_moe_gate_program_descriptor_builder.cpp:123-231`). The compute pulls custom LLKs `#ifdef ARCH_BLACKHOLE … #else wormhole_b0` (`device/kernel_includes/tt_metal/include/compute_kernel_api/deepseek_moe_gate.h:10-18`). With no Quasar variant, a Quasar build includes WH LLK headers. |
 | experimental.deepseek_moe_post_combine_tilize | **YES** | Metal 2.0 KernelSpec/DFB. `fast_tilize_init` has a Quasar branch (`tt_metal/hw/inc/api/compute/tilize.h:272-274`). |
 | experimental.moe_gpt | **NO** | Gen1 (`experimental/ccl/moe_gpt/device/moe_gpt_program_factory.cpp`). The w0 CB is hard-coded **Bfp4_b** (`:94`). It needs one matmul core per DRAM bank, and the weights are packed per bank (`moe_gpt_device_operation.cpp:28-48`). |
@@ -43,7 +42,7 @@ In commit `2a4018443ba` (#66137) the whole `deepseek_prefill` directory was copi
 | manual_seed | **YES** (likely) | All four factories are Metal 2.0 KernelSpec. `api/compute/eltwise_unary/rand.h` has no arch guard, so Quasar rand support is unverified. **Not** `NO_KERNEL`: every factory launches reader + compute kernels that program the per-core PRNG. |
 
 **Unported (cannot build for Quasar):**
-- moe_grouped_topk, unified_routed_expert_moe, update_padded_kv_cache, dispatch, combine, dispatch_fabric2d, moe_gpt, moe_routing_remap;
+- moe_grouped_topk, unified_routed_expert_moe, update_padded_kv_cache, dispatch, combine, moe_gpt, moe_routing_remap;
 - topk_router_gpt (DRAM-bank count);
 - deepseek_moe_gate (kernel LLK);
 - dram_prefetcher in its global_cb form;
@@ -182,9 +181,6 @@ Shrink:
 
 **Expert indices must be < `num_routed_experts'`.**
 
-### dispatch_fabric2d (DP; Gen1)
-Ring/Torus is mandatory (`dispatch_fabric2d.cpp:26-33`). Validate requires the axis extent to be **even and ≥ 4**, `num_routed_experts % 16 == 0`, and a closing link (`device_operation.cpp:140-177`). **Minimum mesh: 4 devices, wrap-wired.** The gemma record is fully `expr`, so its key is UNRESOLVED. Its recorded `Linear` topology would be rejected.
-
 ### deepseek_moe_gate
 One factory, `DeepseekMoeGateProgramFactory` (KernelSpec, `deepseek_moe_gate_program_descriptor_builder.cpp:123-231`). The key also carries `enable_sigmoid`, a named CT (`:231`).
 
@@ -266,7 +262,6 @@ It runs on the whole compute grid, or on `sub_core_grids` (`program_factory.cpp:
 | moe_gpt | 12 DRAM-bank cores + 2 tilize + combine block |
 | topk_router_gpt | ≥ 8 DRAM-bank cores |
 | dispatch / combine | ≥ 2 devices (≥ 3 for line3+, 4 for Ring) unless local_only. Worker cores = links × workers_per_sender + senders (`dispatch_program_factory.cpp:201`) |
-| dispatch_fabric2d | 4 wrap-wired devices |
 | offset_cumsum | 4 devices on galaxy (wrapped all_gather ring), else 2–3 |
 | extract / insert / post_combine_tilize / grouped_topk / mhc / rope / post_combine_reduce / prefetcher / manual_seed / moe_gate | 1–2 cores after shrink; extract/insert run kernels on every grid core, with idle cores exiting |
 
@@ -274,5 +269,5 @@ It runs on the whole compute grid, or on `sub_core_grids` (`program_factory.cpp:
 - **Wrap-wiring per SKU** comes from `ccl._wires`; this is a guess.
 - **`chip_lookup`** (rope / kv cache: whole-mesh program when fabric routing tables exist) depends on the environment, so it is not keyed.
 - **topk_router_gpt.** Its hidden K-split constraints were not read, so shapes are kept.
-- **unified_routed_expert_moe and dispatch_fabric2d.** These are keyed but stay UNRESOLVED for the extracted records.
+- **unified_routed_expert_moe.** This is keyed but stays UNRESOLVED for the extracted records.
 - **Generators must materialize the `expr` index tensors** (start/counts/offsets/dispatch tables/histograms) for the shrunk E and tokens.

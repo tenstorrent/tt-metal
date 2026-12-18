@@ -32,7 +32,6 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_transformer, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
@@ -101,7 +100,7 @@ GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
 def _glm_payload():
     """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
     tt/moe_impl.py: its split row's payload, 6208 B)."""
-    return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+    return moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 
 
 def _k3_device_params():
@@ -110,7 +109,7 @@ def _k3_device_params():
     return moe_block_device_params(
         KimiK3Config,
         fabric2d_device_params(
-            fabric_payload_size=moe_fabric_payload(KimiK3Config),
+            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
             l1_small_size=KimiK3Config.L1_SMALL_SIZE,
             trace_region_size=256 * 1024 * 1024,
             fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,

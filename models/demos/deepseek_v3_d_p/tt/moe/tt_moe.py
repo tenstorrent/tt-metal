@@ -23,21 +23,15 @@ from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
-    MOE_TRANSPORTS,
     ExpertMapping,
-    axis_wired_into_ring,
-    combine_overlap_payload_size,
-    fabric2d_setup_error,
     get_ep_mesh_composer,
     get_ep_mesh_mapper,
     get_sp_mesh_composer,
-    mesh_shard_dims,
 )
-from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombine2dModule, TtCombineModule
-from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatch2dModule, TtDispatchModule
+from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombineModule
+from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_latent_proj import TtLatentMoeProjections
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import (
     GateComputeMode,
@@ -234,8 +228,6 @@ class TtMoe(LightweightModule):
         n_expert_groups: int,
         n_limited_groups: int,
         route_scale: float,
-        dispatch_fwd_vc_pages: int,
-        combine_fwd_vc_pages: int,
         num_links: Union[int, tuple[int, int]] = 1,
         topology: Union[ttnn.Topology, tuple[ttnn.Topology, ttnn.Topology]] = ttnn.Topology.Linear,
         routed_expert_weights: list[dict] = None,
@@ -243,7 +235,6 @@ class TtMoe(LightweightModule):
         routed_expert_activations_dtype=ttnn.bfloat8_b,
         routed_expert_weights_dtype=DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         routed_expert_activation=ttnn.RoutedExpertActivation.Silu,
-        routed_expert_hybrid_token_threshold=None,
         routed_expert_weights_dram_nd_sharded: Optional[bool] = None,
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
@@ -265,8 +256,6 @@ class TtMoe(LightweightModule):
         latent_use_norm: bool = True,
         rms_norm_eps: float = 1e-5,
         max_gate_seq_len_per_chip: Optional[int] = None,
-        overlap_routed_expert_with_combine: Optional[bool] = False,
-        moe_transport: Optional[str] = "direct",
         gate_bias_centered: bool = False,
         sp_axis: int = 0,
     ):
@@ -339,51 +328,11 @@ class TtMoe(LightweightModule):
             routed_expert_activation: GLU activation the fused routed-expert kernel runs.
                 Defaults to SiLU (DeepSeek / GLM). Kimi-K3 passes SituGlu. Routed only --
                 the shared expert takes shared_expert_activation, which is a separate knob.
-            routed_expert_hybrid_token_threshold: split the routed experts across BOTH
-                routed-expert ops by load. None (default) keeps the single-op path. An int T
-                sends experts with <= T active tokens to moe_fused_swiglu and the rest to
-                unified_routed_expert_moe; each op reads the same device-resident counts and
-                drops the experts outside its band, so the split needs no extra tensor and no
-                host sync. The crossover is per model and per shape, not a constant -- measure
-                before choosing T: the two ops' per-shape device times are gated by
-                test_moe_fused_swiglu_perf.py and test_single_routed_expert_perf.py.
             routed_expert_weights_dram_nd_sharded: DRAM placement of the routed-expert weights.
                 None (default) takes TtRoutedExpert's arch default -- ND-sharded on Blackhole, where
                 both routed-expert ops read a per-core weight slice as one NoC transaction per
                 K-row; interleaved elsewhere. Passed straight through; the cache is placement-
                 agnostic, so this never invalidates one.
-            overlap_routed_expert_with_combine: run the routed expert and combine_fabric2d as ONE program
-                (hybrid_routed_expert_moe in overlap mode), combine taking each expert as soon as it is
-                written. Blackhole only. Off by default (False): only models that opt in with
-                ROUTED_EXPERT_COMBINE_OVERLAP (GLM 5.3) pass
-                init_helpers.routed_expert_combine_overlap_arg's None, which means on wherever it is
-                supported AND the mesh's fabric payload fits half a bf16 token plus combine_fabric2d's
-                routing tail -- open the mesh with init_helpers.moe_fabric_payload_size for that; with the
-                model's own EMB_SIZE payload MoE runs the routed expert then combine. True demands it.
-                Also needs a threshold that leaves the unified half some experts. Traced and eager forwards alike
-                overlap. Its three global semaphores and its DRAM forwarding buffer live in the mesh's TT_CCL;
-                everything else it places in L1 is freed when the op returns.
-            moe_transport: Which ops move tokens between chips, one of MOE_TRANSPORTS or None.
-                  "direct" (default): dispatch and combine (TtDispatchModule, TtCombineModule); the
-                    fabric carries each token straight to its destination chip.
-                  "fabric2d": dispatch_fabric2d and combine_fabric2d (TtDispatch2dModule,
-                    TtCombine2dModule); each chip on the way stores the token in DRAM and passes it on.
-                    Raises if the mesh cannot run it.
-                  None: "fabric2d" wherever the mesh can run it, "direct" elsewhere. Only models that opt
-                    in with MOE_FABRIC2D_TRANSPORT (GLM 5.3) pass it, through
-                    init_helpers.moe_transport_arg.
-                The transport selects dispatch, and combine while overlap_routed_expert_with_combine is
-                off; with it on, combine_fabric2d runs inside the overlapped program under either
-                transport. With overlap_shared_expert_with_dispatch on,
-                "fabric2d" gives dispatch two core rows instead of one, which leaves the shared expert
-                one row fewer. "fabric2d" needs a Ring topology on sp_axis, on a 2D fabric that wires
-                sp_axis into a ring, an even SP size of at least 4, metadata_len == 3,
-                num_experts_per_tok <= DISPATCH_FABRIC2D_MAX_TOPK, and a fabric max payload that fits
-                a whole routed_emb_dim bf16 token padded to 64 B plus a 64 B routing tail: open the
-                mesh with init_helpers.moe_fabric_payload_size for a model that opts in.
-            dispatch_fwd_vc_pages: Pages one of dispatch_fabric2d's forwarding channels holds.
-            combine_fwd_vc_pages: Pages one of combine's forwarding channels holds, for combine_fabric2d and
-                for the routed expert overlapped with combine.
             gate_bias_centered: cache and use the gate's correction bias mean-centred (the model config's
                 MOE_GATE_BIAS_CENTERED, see tt_moe_gate_prefill.centre_gate_bias).
             sp_axis: Mesh axis the dispatch groups (SP) run along; TP is the other axis. 0 (default)
@@ -402,8 +351,6 @@ class TtMoe(LightweightModule):
         self.num_routed_experts = num_routed_experts
         self.num_experts_per_tok = num_experts_per_tok
         self.seq_len_per_chip = seq_len_per_chip
-        self.dispatch_fwd_vc_pages = dispatch_fwd_vc_pages
-        self.combine_fwd_vc_pages = combine_fwd_vc_pages
         self.layer_idx = layer_idx  # GLOBAL index; only consumed by the env-gated routing dump
         self.emb_dim = emb_dim
         self.hidden_dim = hidden_dim
@@ -425,26 +372,6 @@ class TtMoe(LightweightModule):
             self.sp_topology, self.tp_topology = topology[self.sp_axis], topology[self.tp_axis]
         else:
             self.sp_topology = self.tp_topology = topology
-
-        if moe_transport is not None and moe_transport not in MOE_TRANSPORTS:
-            raise ValueError(f"TtMoe: moe_transport must be one of {MOE_TRANSPORTS} or None, got {moe_transport!r}")
-        # Settled before the sub-device manager, which a failure in the wrappers' own checks would leave registered.
-        fabric2d_error = None
-        if moe_transport != "direct":
-            if self.sp_topology != ttnn.Topology.Ring:
-                fabric2d_error = (
-                    f"fabric2d runs a ring on the SP axis {self.sp_axis}, but its topology is {self.sp_topology}"
-                )
-            elif metadata_len != 3:
-                fabric2d_error = f"the fabric2d ops write 3 metadata fields per token, got {metadata_len=}"
-            else:
-                fabric2d_error = fabric2d_setup_error(
-                    mesh_device,
-                    cluster_axis=self.sp_axis,
-                    emb_dim=self.routed_emb_dim,
-                    op="dispatch",
-                    num_experts_per_tok=num_experts_per_tok,
-                )
 
         self.overlap_shared_expert_with_dispatch = overlap_shared_expert_with_dispatch
         # Optional SubDeviceTraceController (capture phase): the shared-expert/dispatch overlap's
@@ -517,29 +444,7 @@ class TtMoe(LightweightModule):
         self.tt_expert_dispatch_table = TtDispatchModule.shard_expert_dispatch_table(
             mesh_device, expert_dispatch_table, dispatch_axis=self.sp_axis
         )
-        # The ring wiring needs a device tensor, and this is the first.
-        if (
-            moe_transport != "direct"
-            and fabric2d_error is None
-            and not axis_wired_into_ring(self.tt_expert_dispatch_table, cluster_axis=self.sp_axis)
-        ):
-            fabric2d_error = (
-                f"the fabric {ttnn.get_fabric_config(mesh_device)} came up without a wrap link on axis {self.sp_axis}; "
-                "check the wrap cabling"
-            )
-        if fabric2d_error is not None and moe_transport == "fabric2d":
-            raise ValueError(f"TtMoe: moe_transport 'fabric2d': {fabric2d_error}")
-        if moe_transport is None:
-            moe_transport = "direct" if fabric2d_error is not None else "fabric2d"
-            if fabric2d_error is not None:
-                logger.info(f"TtMoe: running dispatch and combine, not the fabric2d ops: {fabric2d_error}")
-        self.moe_transport = moe_transport
-
-        force_shared_expert_linear = (
-            self.overlap_shared_expert_with_dispatch
-            and self.tp_topology == ttnn.Topology.Ring
-            and moe_transport != "fabric2d"
-        )
+        force_shared_expert_linear = self.overlap_shared_expert_with_dispatch and self.tp_topology == ttnn.Topology.Ring
         self.shared_expert_topology = ttnn.Topology.Linear if force_shared_expert_linear else self.tp_topology
         if force_shared_expert_linear:
             logger.info(
@@ -557,9 +462,7 @@ class TtMoe(LightweightModule):
         # sub-device manager is created.
         # ========================================
         if self.overlap_shared_expert_with_dispatch:
-            # routed_x is TILE, so dispatch_fabric2d untilizes it on row 1, under its senders on row 0
-            # next to the ethernet cores.
-            dispatch_sd_rows = 2 if moe_transport == "fabric2d" else 1
+            dispatch_sd_rows = 1
             grid = mesh_device.compute_with_storage_grid_size()
             grid_x, grid_y = grid.x, grid.y
             assert 0 < dispatch_sd_rows < grid_y, f"dispatch_sd_rows={dispatch_sd_rows} must be in (0, grid_y={grid_y})"
@@ -589,82 +492,35 @@ class TtMoe(LightweightModule):
             logger.debug("Sub-devices disabled: shared expert and dispatch will run sequentially")
 
         # Initialize dispatch module (SP axis)
-        if moe_transport == "fabric2d":
-            self.dispatch_module = TtDispatch2dModule(
-                mesh_device=mesh_device,
-                experts_per_chip=experts_per_chip,
-                num_routed_experts=num_routed_experts,
-                num_experts_per_tok=num_experts_per_tok,
-                max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-                seq_len_per_chip=seq_len_per_chip,
-                emb_dim=self.routed_emb_dim,
-                cluster_axis=self.sp_axis,
-                num_links=self.sp_num_links,
-                subdevice_id=self.dispatch_sd_id,
-                # Fetched here, at init, so the buffers are placed before any forward's tensors, and every layer
-                # shares one pair.
-                buffers=self.tt_ccl.get_dispatch_fabric2d_buffers(
-                    self.routed_emb_dim,
-                    seq_len_per_chip,
-                    self.sp_num_links,
-                    self.dispatch_fwd_vc_pages,
-                    cluster_axis=self.sp_axis,
-                ),
-                fwd_vc_pages=self.dispatch_fwd_vc_pages,
-            )
-        else:
-            self.dispatch_module = TtDispatchModule(
-                mesh_device=mesh_device,
-                dispatch_group_size=dispatch_group_size,
-                experts_per_chip=experts_per_chip,
-                num_routed_experts=num_routed_experts,
-                num_experts_per_tok=num_experts_per_tok,
-                metadata_len=metadata_len,
-                max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-                seq_len_per_chip=seq_len_per_chip,
-                emb_dim=self.routed_emb_dim,
-                cluster_axis=self.sp_axis,
-                num_links=self.sp_num_links,
-                topology=self.sp_topology,
-                subdevice_id=self.dispatch_sd_id,
-            )
+        self.dispatch_module = TtDispatchModule(
+            mesh_device=mesh_device,
+            dispatch_group_size=dispatch_group_size,
+            experts_per_chip=experts_per_chip,
+            num_routed_experts=num_routed_experts,
+            num_experts_per_tok=num_experts_per_tok,
+            metadata_len=metadata_len,
+            max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
+            seq_len_per_chip=seq_len_per_chip,
+            emb_dim=self.routed_emb_dim,
+            cluster_axis=self.sp_axis,
+            num_links=self.sp_num_links,
+            topology=self.sp_topology,
+            subdevice_id=self.dispatch_sd_id,
+        )
 
         # Initialize combine module (SP axis)
-        if moe_transport == "fabric2d":
-            self.combine_module = TtCombine2dModule(
-                mesh_device=mesh_device,
-                experts_per_chip=experts_per_chip,
-                num_experts_per_tok=num_experts_per_tok,
-                seq_len_per_chip=seq_len_per_chip,
-                emb_dim=self.routed_emb_dim,
-                cluster_axis=self.sp_axis,
-                num_links=self.sp_num_links,
-                fwd_vc_pages=self.combine_fwd_vc_pages,
-                # Fetched here, at init, so the buffer is placed before any forward's tensors. The same buffer the
-                # overlap below takes: the two combines size it alike, and only one of them runs in a forward.
-                forwarding_buffer=self.tt_ccl.get_combine_forwarding_buffer(
-                    self.routed_emb_dim,
-                    experts_per_chip,
-                    num_experts_per_tok,
-                    self.seq_len_per_chip,
-                    self.sp_num_links,
-                    fwd_vc_pages=self.combine_fwd_vc_pages,
-                    combine_axis=self.sp_axis,
-                ),
-            )
-        else:
-            self.combine_module = TtCombineModule(
-                mesh_device=mesh_device,
-                dispatch_group_size=dispatch_group_size,
-                num_dispatch_groups=num_dispatch_groups,
-                experts_per_chip=experts_per_chip,
-                num_experts_per_tok=num_experts_per_tok,
-                seq_len_per_chip=seq_len_per_chip,
-                cluster_axis=self.sp_axis,
-                num_links=self.sp_num_links,
-                topology=self.sp_topology,
-                init_zeros=False,
-            )
+        self.combine_module = TtCombineModule(
+            mesh_device=mesh_device,
+            dispatch_group_size=dispatch_group_size,
+            num_dispatch_groups=num_dispatch_groups,
+            experts_per_chip=experts_per_chip,
+            num_experts_per_tok=num_experts_per_tok,
+            seq_len_per_chip=seq_len_per_chip,
+            cluster_axis=self.sp_axis,
+            num_links=self.sp_num_links,
+            topology=self.sp_topology,
+            init_zeros=False,
+        )
 
         # Build (group, chip, local_expert) -> global expert id table, sharded
         # across the EP mesh so each device holds (1, 1, experts_per_chip).
@@ -684,75 +540,6 @@ class TtMoe(LightweightModule):
         global_expert_idx_tt = ttnn.squeeze(global_expert_idx_tt, 0)
         global_expert_idx_tt = ttnn.squeeze(global_expert_idx_tt, 0)
 
-        # An opted-in model (None) overlaps wherever the op can run: only Blackhole has it, combine_fabric2d relays tokens
-        # around a ring so the 2D fabric must wrap along the SP mesh axis, and each token is at most two fabric packets so
-        # the payload must fit half of one. A mesh opened with the model's own payload (EMB_SIZE), or on a fabric that
-        # does not wrap, runs the routed expert then combine instead; moe_fabric_payload_size opens one with room for
-        # the overlap.
-        overlap_payload = combine_overlap_payload_size(self.routed_emb_dim)
-        fabric_payload = ttnn.get_tt_fabric_max_payload_size_bytes() if is_blackhole() else 0
-        # TORUS_Y wraps mesh axis 0, TORUS_X wraps axis 1, TORUS_XY both.
-        ring_axis_wraps = ttnn.get_fabric_config(mesh_device) in (
-            ttnn.FabricConfig.FABRIC_2D_TORUS_Y if self.sp_axis == 0 else ttnn.FabricConfig.FABRIC_2D_TORUS_X,
-            ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
-        )
-        overlap_fits = is_blackhole() and ring_axis_wraps and fabric_payload >= overlap_payload
-        if overlap_routed_expert_with_combine is None:
-            overlap_routed_expert_with_combine = overlap_fits
-        elif overlap_routed_expert_with_combine and not overlap_fits:
-            raise ValueError(
-                f"overlap_routed_expert_with_combine needs Blackhole, a 2D fabric that wraps along mesh axis {self.sp_axis} (got "
-                f"{'a ring' if ring_axis_wraps else 'no ring'}), and a fabric payload of at least {overlap_payload} B "
-                f"for half a bf16 token plus combine_fabric2d's routing tail (got {fabric_payload} B); open the mesh "
-                f"with moe_fabric_payload_size on a torus"
-            )
-        logger.info(
-            f"TtMoe: moe_transport {moe_transport!r}, routed expert overlapped with combine_fabric2d: "
-            f"{overlap_routed_expert_with_combine} (axis {self.sp_axis} {'ring' if ring_axis_wraps else 'linear'}, "
-            f"fabric payload {fabric_payload} B, overlap needs {overlap_payload} B)"
-        )
-        # combine_fabric2d relays tokens between the chips of one ring, so each chip needs its own dispatch
-        # group's rows of the table -- one row per ring chip -- and no other group's. Combine runs on the SP mesh
-        # axis, so a group is a line along it: shard the groups across the TP axis and replicate along SP.
-        self.overlap_routed_expert_with_combine = overlap_routed_expert_with_combine
-        # Fetched here, not in forward: the first call creates them and synchronizes, which a trace cannot capture.
-        self.combine_overlap_semaphores = (
-            self.tt_ccl.get_combine_overlap_semaphores(self.sp_axis) if overlap_routed_expert_with_combine else None
-        )
-        # Fetched at init, before the first forward, so it is not allocated amid one forward's buffers; see
-        # TT_CCL.get_combine_forwarding_buffer.
-        self.combine_forwarding_buffer = (
-            self.tt_ccl.get_combine_forwarding_buffer(
-                self.routed_emb_dim,
-                experts_per_chip,
-                num_experts_per_tok,
-                self.seq_len_per_chip,
-                self.sp_num_links,
-                fwd_vc_pages=self.combine_fwd_vc_pages,
-                combine_axis=self.sp_axis,
-            )
-            if overlap_routed_expert_with_combine
-            else None
-        )
-        self.replicated_global_expert_idx_tt = None
-        if overlap_routed_expert_with_combine:
-            assert (
-                tuple(mesh_device.shape)[self.tp_axis] == num_dispatch_groups
-            ), f"{num_dispatch_groups} dispatch groups on a {tuple(mesh_device.shape)} mesh: expected one per TP index"
-            self.replicated_global_expert_idx_tt = ttnn.from_torch(
-                ExpertMapping.create_global_expert_idx_table(
-                    experts_per_chip=experts_per_chip,
-                    dispatch_group_size=dispatch_group_size,
-                    num_dispatch_groups=num_dispatch_groups,
-                ),
-                mesh_mapper=ttnn.ShardTensor2dMesh(
-                    mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, self.tp_axis)
-                ),
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh_device,
-                dtype=ttnn.uint32,
-            )
-
         # Initialize routed expert
         self.routed_expert = TtRoutedExpert(
             mesh_device=mesh_device,
@@ -767,7 +554,6 @@ class TtMoe(LightweightModule):
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.routed_expert",
             activation=routed_expert_activation,
-            hybrid_token_threshold=routed_expert_hybrid_token_threshold,
             weights_dram_nd_sharded=routed_expert_weights_dram_nd_sharded,
             sp_axis=self.sp_axis,
         )
@@ -846,7 +632,6 @@ class TtMoe(LightweightModule):
 
     _dump_traced_warned = False  # see the traced-path branch below; warn once per process
     _dump_packed_warned = False  # see the packed-forward branch below; warn once per process
-    _overlap_forward_logged = False  # the first overlapped forward logs once per process
 
     def _dump_routing(
         self,
@@ -929,32 +714,6 @@ class TtMoe(LightweightModule):
             )
         except Exception as exc:  # diagnostics must never fail a run
             logger.warning(f"[TtMoe] routing dump for layer {self.layer_idx} failed: {exc}")
-
-    def _routed_expert_and_combine(
-        self, dispatched_buffer, metadata, all_expert_offsets, expert_token_counts, expert_region_offsets
-    ):
-        """Steps 3 and 4 as one program: the routed expert, and combine_fabric2d taking each expert as soon
-        as it is written. Returns combine's output, the same (1, 1, seq_len_per_chip, topk, emb) the separate
-        combine produces.
-
-        `all_expert_offsets` is every origin chip's row of the dispatch offsets, (dispatch_group_size,
-        num_routed_experts) replicated along the dispatch axis: combine walks every origin chip's runs, not
-        just its own. offset_cumsum already builds it from the histograms it gathers, so no all-gather here."""
-        return self.routed_expert.forward_with_combine(
-            dispatched_buffer,
-            expert_token_counts,
-            expert_region_offsets,
-            metadata,
-            all_expert_offsets,
-            self.replicated_global_expert_idx_tt,
-            combine_axis=self.sp_axis,
-            combine_num_links=self.sp_num_links,
-            num_experts_per_tok=self.num_experts_per_tok,
-            seq_len_per_chip=self.seq_len_per_chip,
-            combine_semaphores=self.combine_overlap_semaphores,
-            forwarding_buffer=self.combine_forwarding_buffer,
-            combine_fwd_vc_pages=self.combine_fwd_vc_pages,
-        )
 
     def forward(
         self,
@@ -1111,7 +870,6 @@ class TtMoe(LightweightModule):
             tt_expert_token_counts,
             tt_expert_region_offsets,
             _,
-            tt_all_expert_offsets,
         ) = self.routing_setup(
             ttnn_top_k_experts_indices=indices,
             num_routed_experts=self.num_routed_experts,
@@ -1179,12 +937,6 @@ class TtMoe(LightweightModule):
         if self.use_latent_moe and DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] routed_x (latent) shape: {routed_x.shape}")
 
-        if self.moe_transport == "fabric2d":
-            # dispatch_fabric2d reads indices from DRAM. Copy them here, outside the sub-device window,
-            # so the copy uses the whole grid; the later to_memory_config(indices, DRAM) then returns
-            # the same tensor.
-            indices = ttnn.to_memory_config(indices, ttnn.DRAM_MEMORY_CONFIG)
-
         ttnn.tracy_message("`TT_SIGNPOST: dispatch_and_shared_expert_start`")
         if self.overlap_shared_expert_with_dispatch:
             if self._trace_controller is not None:
@@ -1199,25 +951,14 @@ class TtMoe(LightweightModule):
         # all-gathered latent under LatentMoE (routed_x is x itself when there is no latent space).
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] {routed_x.shape=} {routed_x.memory_config()=}")
-        if self.moe_transport == "fabric2d":
-            dispatched_buffer, metadata = self.dispatch_module(
-                routed_x,
-                indices,
-                expert_dispatch_table=self.tt_expert_dispatch_table,
-                expert_token_counts=tt_expert_token_counts,
-                expert_region_offsets=tt_expert_region_offsets,
-                all_expert_offsets=tt_all_expert_offsets,
-                padding_config=padding_config,
-            )
-        else:
-            dispatched_buffer, metadata = self.dispatch_module(
-                routed_x,
-                scores,
-                indices,
-                tt_expert_offsets,
-                self.tt_expert_dispatch_table,
-                padding_config=padding_config,
-            )
+        dispatched_buffer, metadata = self.dispatch_module(
+            routed_x,
+            scores,
+            indices,
+            tt_expert_offsets,
+            self.tt_expert_dispatch_table,
+            padding_config=padding_config,
+        )
         if DEBUG_LOGGING_ENABLED:
             logger.debug(
                 f"[TtMoe.forward] Dispatch output: buffer={dispatched_buffer.shape}, metadata={metadata.shape}"
@@ -1296,54 +1037,29 @@ class TtMoe(LightweightModule):
 
         # The routed experts allocate a fresh output for ROW_MAJOR input. Keep the input only for PCC.
         squeezed_dispatch = ttnn.squeeze(ttnn.squeeze(dispatched_buffer, dim=0), dim=0)
-        # Overlapped traced and eager alike: eager, the overlapped program now costs less host time than the routed
-        # expert then combine, so the device time it saves is not spent again on the host.
-        overlap_combine = self.overlap_routed_expert_with_combine
-        if overlap_combine and not TtMoe._overlap_forward_logged:
-            TtMoe._overlap_forward_logged = True
-            logger.info("TtMoe: forward runs the routed expert overlapped with combine_fabric2d")
-        if overlap_combine:
-            combined_output = self._routed_expert_and_combine(
-                squeezed_dispatch, metadata, tt_all_expert_offsets, tt_expert_token_counts, tt_expert_region_offsets
-            )
-            # The routed expert's output is internal to the overlapped program.
-            expert_outputs = None
-        else:
-            expert_outputs = self.routed_expert(squeezed_dispatch, tt_expert_token_counts, tt_expert_region_offsets)
+        expert_outputs = self.routed_expert(squeezed_dispatch, tt_expert_token_counts, tt_expert_region_offsets)
         if not return_intermediates:
             dispatched_buffer = ttnn.deallocate(dispatched_buffer)
         if DEBUG_LOGGING_ENABLED and expert_outputs is not None:
             logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape}")
 
-        if not overlap_combine:
-            # Add back the batch dimensions for combine
-            # (experts_per_chip, max_tokens, emb_dim) -> (1, 1, experts_per_chip, max_tokens, emb_dim)
-            expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
-            expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
-            if DEBUG_LOGGING_ENABLED:
-                logger.debug(f"[TtMoe.forward] expert_outputs (unsqueezed) shape: {expert_outputs.shape}")
+        # Add back the batch dimensions for combine
+        # (experts_per_chip, max_tokens, emb_dim) -> (1, 1, experts_per_chip, max_tokens, emb_dim)
+        expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
+        expert_outputs = ttnn.unsqueeze(expert_outputs, dim=0)
+        if DEBUG_LOGGING_ENABLED:
+            logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape} {expert_outputs.dtype=}")
 
-                logger.debug(f"[TtMoe.forward] expert_outputs shape: {expert_outputs.shape} {expert_outputs.dtype=}")
-
-            # ========================================
-            # Step 4: Combine (enabled)
-            # ========================================
-            # Combine expects TILE_LAYOUT input
-            if self.moe_transport == "fabric2d":
-                combined_output = self.combine_module(
-                    expert_outputs,
-                    metadata,
-                    expert_token_counts=tt_expert_token_counts,
-                    expert_region_offsets=tt_expert_region_offsets,
-                    all_expert_offsets=tt_all_expert_offsets,
-                )
-            else:
-                combined_output = self.combine_module(
-                    expert_outputs,
-                    metadata,
-                    tt_expert_token_counts,
-                    tt_expert_region_offsets,
-                )
+        # ========================================
+        # Step 4: Combine (enabled)
+        # ========================================
+        # Combine expects TILE_LAYOUT input
+        combined_output = self.combine_module(
+            expert_outputs,
+            metadata,
+            tt_expert_token_counts,
+            tt_expert_region_offsets,
+        )
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] combined_output shape: {combined_output.shape} {combined_output.dtype=}")
 

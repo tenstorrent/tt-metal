@@ -64,7 +64,6 @@ section_subtorus_small_ops() {
   "$HELPER" --timeout-s 600 $T/op_unit_tests/test_zero_padded_kv_cache.py || return $?
   "$HELPER" --timeout-s 300 $T/op_unit_tests/test_masked_bincount.py || return $?
   "$HELPER" --timeout-s 300 --allow-skip "experts do not divide across" $T/op_unit_tests/test_offset_cumsum.py || return $?
-  "$HELPER" --timeout-s 900 $T/op_unit_tests/test_combine_fabric2d.py || return $?
 }
 
 section_subtorus_dispatch_combine() {

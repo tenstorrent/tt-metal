@@ -360,12 +360,6 @@ class ValidationResult:
     # Set of (dispatch_group, chip) pairs that were actually validated
     validated_cells: set = field(default_factory=set)
 
-    def log_summary(self):
-        """Log match statistics."""
-        pct = 100.0 * self.matches / self.total if self.total > 0 else 0.0
-        status = "✅" if self.passed else "❌"
-        logger.debug(f"{status} {self.name}: {self.matches}/{self.total} ({pct:.2f}%)")
-
     def log_mismatches(self, limit: int = 10):
         """Log first N mismatches."""
         if not self.mismatches:

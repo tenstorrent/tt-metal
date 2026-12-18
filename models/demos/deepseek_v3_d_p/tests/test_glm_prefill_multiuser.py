@@ -62,7 +62,6 @@ from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
@@ -148,7 +147,7 @@ TEST_L1_SMALL_SIZE = GLM53Adapter.l1_small_size + 512
 # GLM-5.3's MoE is the MoE block (tt/moe_impl.py). The test's config class (_TestGLM53Config) is not one the block
 # knows by name, so the models here ask for it, and the meshes open with its fabric payload (one combine row).
 MOE_IMPL = BLOCK
-GLM_FABRIC_PAYLOAD = moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config), MOE_IMPL)
+GLM_FABRIC_PAYLOAD = moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE, MOE_IMPL)
 
 MESH_PARAMS = [
     pytest.param(

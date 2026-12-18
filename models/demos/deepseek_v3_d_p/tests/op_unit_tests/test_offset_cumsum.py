@@ -239,7 +239,7 @@ def test_offset_cumsum(
         # One reference per dispatch group; groups are independent.
         refs = [torch_offset_cumsum(histograms[g], experts_per_chip) for g in range(num_dispatch_groups)]
 
-        tt_offsets, tt_totals, tt_expert_region, tt_all_offsets = ttnn.experimental.deepseek_prefill.offset_cumsum(
+        tt_offsets, tt_totals, tt_expert_region = ttnn.experimental.deepseek_prefill.offset_cumsum(
             shard_per_group(histograms),
             cluster_axis=sp_axis,
             num_links=num_links,
@@ -253,7 +253,6 @@ def test_offset_cumsum(
 
         tag = f"run{run_idx}"
         own_offsets = ttnn.get_device_tensors(tt_offsets)
-        all_tables = ttnn.get_device_tensors(tt_all_offsets)
         dev_totals = ttnn.get_device_tensors(tt_totals)
         dev_regions = ttnn.get_device_tensors(tt_expert_region)
 
@@ -265,31 +264,6 @@ def test_offset_cumsum(
             )
             all_passed &= _check(f"{tag} totals", dev_idx, _to_2d(dev_totals[dev_idx]), ref_totals)
             all_passed &= _check(f"{tag} expert_region", dev_idx, _to_2d(dev_regions[dev_idx]), ref_region)
-            # all_offsets is replicated along the dispatch axis, so every device holds every row of
-            # its OWN group's table -- and none of a neighbouring group's.
-            all_passed &= _check(f"{tag} all_offsets", dev_idx, _to_2d(all_tables[dev_idx]), ref_offsets)
-
-        # Consumer contract: a consumer derives device k's run length from rows k and k+1, and the last
-        # device's from the totals. Assert it from the op's own outputs; the last row is the easy
-        # one to get wrong.
-        for g in range(num_dispatch_groups):
-            dev_idx = next(i for i in range(len(all_tables)) if get_group_idx(i) == g)
-            table = _to_2d(all_tables[dev_idx])
-            region = _to_2d(dev_regions[dev_idx])
-            totals = _to_2d(dev_totals[dev_idx])
-            for k in range(dispatch_group_size):
-                derived = (
-                    table[k + 1 : k + 2, :] - table[k : k + 1, :]
-                    if k + 1 < dispatch_group_size
-                    else totals + region - table[k : k + 1, :]
-                )
-                all_passed &= _check(
-                    f"{tag} group {g} derived count row {k}",
-                    dev_idx,
-                    derived,
-                    histograms[g, k : k + 1, :].to(torch.int32),
-                )
-
     assert all_passed, "offset_cumsum output does not match torch reference on one or more devices"
     logger.info("offset_cumsum matches torch reference!")
 
@@ -351,8 +325,7 @@ def test_offset_cumsum_distinct_groups_cache(mesh_device, cluster_axis, memory_c
             aligned = ((total + 31) // 32 * 32).reshape(-1, experts_per_chip)
             region = (aligned.cumsum(-1) - aligned).reshape(width)
             offset = data[:position].sum(0) + region
-            all_offsets = (data.cumsum(0) - data + region).reshape(-1)
-            references = (offset, total, region, all_offsets)
+            references = (offset, total, region)
             assert len(per_device) == len(references)
             for reference, tensors in zip(references, per_device):
                 actual = ttnn.to_torch(tensors[chip]).reshape(-1).to(torch.int64)

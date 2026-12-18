@@ -43,13 +43,10 @@
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/combine/combine_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/combine_fabric2d/combine_fabric2d_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/compressor_state_exchange/compressor_state_exchange_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/csa_compressor/csa_compressor_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/dispatch/dispatch_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/extract/extract_nanobind.hpp"
-#include "ttnn/operations/experimental/quasar/deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/insert/insert_nanobind.hpp"
 #include "ttnn/operations/experimental/quasar/deepseek_prefill/masked_bincount/masked_bincount_nanobind.hpp"
@@ -170,8 +167,6 @@ void bind_quasar(nb::module_& mod) {
     adaptive_pool::bind_adaptive_max_pool2d_operation(m_quasar);
     deepseek_prefill::masked_bincount::detail::bind_experimental_masked_bincount_operation(m_quasar);
     high_bw_all_gather::detail::bind_experimental_high_bw_all_gather_operation(m_quasar);
-    deepseek_prefill::combine_fabric2d::detail::bind_experimental_combine_fabric2d_operation(m_quasar);
-    deepseek_prefill::dispatch_fabric2d::detail::bind_experimental_dispatch_fabric2d_operation(m_quasar);
     deepseek_prefill::offset_cumsum::detail::bind_experimental_offset_cumsum_operation(m_quasar);
     deepseek_prefill::moe_padding_config::detail::bind_moe_padding_config(m_quasar);
     deepseek_prefill::detail::bind_outbound_socket_service_sync(m_quasar);
@@ -195,7 +190,6 @@ void bind_quasar(nb::module_& mod) {
     deepseek_prefill::detail::bind_combine(m_quasar);
     deepseek_prefill::detail::bind_unified_routed_expert_ffn(m_quasar);
     deepseek_prefill::detail::bind_moe_fused_swiglu(m_quasar);
-    deepseek_prefill::detail::bind_hybrid_routed_expert_ffn(m_quasar);
     deepseek_prefill::detail::bind_extract(m_quasar);
     deepseek_prefill::detail::bind_insert(m_quasar);
     deepseek_prefill::detail::bind_update_padded_kv_cache(m_quasar);

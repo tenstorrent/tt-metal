@@ -55,14 +55,10 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_API_HEADERS
     deepseek_prefill/attn_res_block_stats/attn_res_block_stats.hpp
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax.hpp
     deepseek_prefill/combine/combine.hpp
-    deepseek_prefill/combine_fabric2d/combine_fabric2d.hpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange.hpp
     deepseek_prefill/csa_compressor/csa_compressor.hpp
     deepseek_prefill/dispatch/dispatch.hpp
-    deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d.hpp
     deepseek_prefill/extract/extract.hpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_routed_expert_ffn_types.hpp
-    deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn.hpp
     deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync.hpp
     deepseek_prefill/insert/insert.hpp
     deepseek_prefill/masked_bincount/masked_bincount.hpp
@@ -321,11 +317,6 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/combine/combine.cpp
     deepseek_prefill/combine/device/combine_device_operation.cpp
     deepseek_prefill/combine/device/combine_program_factory.cpp
-    deepseek_prefill/combine_fabric2d/combine_fabric2d.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_assignments.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_device_operation.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_placement.cpp
-    deepseek_prefill/combine_fabric2d/device/combine_fabric2d_program_factory.cpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange.cpp
     deepseek_prefill/compressor_state_exchange/device/compressor_state_select.cpp
     deepseek_prefill/compressor_state_exchange/device/compressor_state_select_program_factory.cpp
@@ -335,22 +326,9 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_CLONED_SRCS
     deepseek_prefill/dispatch/device/dispatch_device_operation.cpp
     deepseek_prefill/dispatch/device/dispatch_program_factory.cpp
     deepseek_prefill/dispatch/dispatch.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_assignments.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_device_operation.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_placement.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_program_factory.cpp
-    deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_untilize.cpp
-    deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d.cpp
     deepseek_prefill/extract/device/extract_device_operation.cpp
     deepseek_prefill/extract/device/extract_program_factory.cpp
     deepseek_prefill/extract/extract.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/combine/combine_fabric2d_collector.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/combine/combine_fabric2d_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_half_merge.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_overlap_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_program_factory.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/device/hybrid_routed_expert_ffn_device_operation.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn.cpp
     deepseek_prefill/inbound_socket_service_sync/device/inbound_socket_service_sync_device_operation.cpp
     deepseek_prefill/inbound_socket_service_sync/device/inbound_socket_service_sync_program_factory.cpp
     deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync.cpp
@@ -513,13 +491,10 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_NANOBIND_SRCS
     deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.cpp
     deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.cpp
     deepseek_prefill/combine/combine_nanobind.cpp
-    deepseek_prefill/combine_fabric2d/combine_fabric2d_nanobind.cpp
     deepseek_prefill/compressor_state_exchange/compressor_state_exchange_nanobind.cpp
     deepseek_prefill/csa_compressor/csa_compressor_nanobind.cpp
     deepseek_prefill/dispatch/dispatch_nanobind.cpp
-    deepseek_prefill/dispatch_fabric2d/dispatch_fabric2d_nanobind.cpp
     deepseek_prefill/extract/extract_nanobind.cpp
-    deepseek_prefill/hybrid_routed_expert_ffn/hybrid_routed_expert_ffn_nanobind.cpp
     deepseek_prefill/inbound_socket_service_sync/inbound_socket_service_sync_nanobind.cpp
     deepseek_prefill/insert/insert_nanobind.cpp
     deepseek_prefill/masked_bincount/masked_bincount_nanobind.cpp

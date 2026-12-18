@@ -73,7 +73,6 @@ if $has_paths; then
 else
   set -- "$@" \
     "$T/op_unit_tests/test_ttnn_dispatch_combine.py::test_ttnn_dispatch_combine" \
-    "$T/op_unit_tests/test_combine_fabric2d.py::test_combine_fabric2d" \
     "$T/pcc/test_rmsnorm.py" \
     "$T/pcc/test_shared_expert.py::test_shared_expert_pcc" \
     "$T/pcc/test_ffn.py::test_ffn_pcc" \

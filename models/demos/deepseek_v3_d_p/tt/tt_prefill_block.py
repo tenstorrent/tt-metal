@@ -20,12 +20,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     PresendStep,
     packed_presend_targets,
 )
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
-    compute_constants,
-    extract_mesh_config,
-    moe_transport_arg,
-    routed_expert_combine_overlap_arg,
-)
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import compute_constants, extract_mesh_config
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, PackedPadding, gate_bias_centered
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import (
@@ -614,22 +609,12 @@ class TtPrefillBlock(LightweightModule):
             hidden_dim=model_cfg.MOE_INTERMEDIATE_SIZE,
             # getattr because every other model config lacks these; None makes TtMoe fall back.
             routed_emb_dim=getattr(model_cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None),
-            # Absent on the models whose routed-expert shape never favours the composite, so
-            # they keep the single-op path rather than paying a second dispatch for nothing.
-            routed_expert_hybrid_token_threshold=getattr(model_cfg, "ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD", None),
             shared_hidden_dim=getattr(model_cfg, "SHARED_EXPERT_INTERMEDIATE_SIZE", None),
             latent_weights=state_dict.get("latent_weights"),  # None if cache exists
             latent_use_norm=getattr(model_cfg, "LATENT_MOE_USE_NORM", True),
             # Same source as the block's attn_norm and ffn_norm, so the three cannot disagree.
             rms_norm_eps=config.rms_norm_eps,
             max_gate_seq_len_per_chip=getattr(model_cfg, "MAX_GATE_SEQ_LEN_PER_CHIP", None),
-            # Only configs that opt in (GLM 5.3) overlap the routed expert with
-            # combine_fabric2d.
-            overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(model_cfg),
-            # Likewise only configs that opt in (GLM 5.3) run dispatch_fabric2d / combine_fabric2d.
-            moe_transport=moe_transport_arg(model_cfg),
-            dispatch_fwd_vc_pages=model_cfg.MOE_FWD_VC_PAGES,
-            combine_fwd_vc_pages=model_cfg.MOE_FWD_VC_PAGES,
             num_links=num_links,
             topology=topology,
             routed_expert_weights=state_dict.get("routed_expert_weights"),  # None if cache exists
