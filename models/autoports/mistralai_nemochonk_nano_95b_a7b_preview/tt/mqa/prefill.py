@@ -548,7 +548,8 @@ def warm_p0_shapes(w: dict, mesh, chunk_lens, max_len: int, max_rows_per_chip: i
 
     from .sparse_prefill import stable
 
-    assert stable.enabled() and not sparse_enabled()
+    if not stable.enabled() or sparse_enabled():  # other paths: nothing start-dependent to warm here
+        return {"calls": 0, "seconds": 0.0, "skipped": "sparse" if sparse_enabled() else "p0 buckets off"}
     nd = mesh.shape[1]
     cache = C.allocate(mesh, 2)
     B = cache.block_size
