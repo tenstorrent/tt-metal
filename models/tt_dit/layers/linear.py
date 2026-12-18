@@ -384,7 +384,8 @@ class ColParallelLinear(Module):
 
         `addcmul_a` / `addcmul_b` fuse a gated residual into the matmul epilogue, returning
         `addcmul_a + addcmul_scalar * matmul_result * addcmul_b`. Both must already be at the
-        per-TP-device output slice, and require `parallel_config`.
+        per-TP-device output slice. Without `parallel_config` (the unfused path) the epilogue runs in
+        `dit_minimal_matmul_addcmul_fused`.
 
         `matmul_config` is a frozen `MinimalMatmulConfig` (its grid is the worker grid) that bypasses every
         shape-keyed table and rule; on the all-gather-matmul path it comes with `num_workers_per_link` and
@@ -396,9 +397,6 @@ class ColParallelLinear(Module):
         if addcmul_a is not None or addcmul_b is not None:
             if (addcmul_a is None) != (addcmul_b is None):
                 msg = "addcmul_a and addcmul_b must be given together"
-                raise ValueError(msg)
-            if parallel_config is None or parallel_config.tensor_parallel.factor <= 1:
-                msg = "fused addcmul needs the all-gather-matmul path; pass parallel_config"
                 raise ValueError(msg)
             if self.chunks is not None and self.chunks > 1:
                 msg = "fused addcmul is not supported alongside chunked output"

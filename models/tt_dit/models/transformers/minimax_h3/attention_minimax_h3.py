@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -259,6 +260,8 @@ class MiniMaxH3Attention(Module):
         self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
         # The unfused path's frozen minimal_matmul blockings, keyed on the layer's per-device (K, N).
         self._unfused_mm_configs: dict[tuple[int, int], ttnn.MinimalMatmulConfig] = {}
+        # MINIMAX_H3_UNFUSED_ADDCMUL=0 applies to_out's gated residual as a separate addcmul on the unfused path.
+        self.fuse_gate_unfused = os.environ.get("MINIMAX_H3_UNFUSED_ADDCMUL", "1") == "1"
         if not self.use_fused_agmm:
             mm_grid = get_matmul_core_grid(mesh_device)
             for kn in ((hidden_size, 3 * self.inner_dim // tp_factor), (self.inner_dim, hidden_size // tp_factor)):
@@ -810,9 +813,9 @@ class MiniMaxH3Attention(Module):
                 use_hyperparams=False,
             )
 
-        # The gated residual rides along in the matmul epilogue on the fused path; on the unfused
-        # path the op has no addcmul, so apply it afterwards.
-        fuse_gate = addcmul_residual is not None and self.use_fused_agmm
+        # The gated residual rides along in the matmul epilogue: the all-gather matmul's on the fused path,
+        # dit_minimal_matmul_addcmul_fused's on the unfused one.
+        fuse_gate = addcmul_residual is not None and (self.use_fused_agmm or self.fuse_gate_unfused)
         out = self.to_out(
             spatial_1BND,
             parallel_config=matmul_parallel_config,
