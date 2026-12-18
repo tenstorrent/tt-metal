@@ -127,6 +127,14 @@ with card sampling (temperature/top_p/top_k 64, seeds) ran 100% on device.
 | 18 | CPU bit-exact bfp8 simulation of the device (subagent, reference/quant_sim.py) | locate KL spikes | 2.5 | 2.6 | spikes reproduced: bfp8 KV cache is the largest source (reasoning p95 0.033 → 0.061), bfp8 weights of layers 12–23 the rest; KV cache → bf16 (decision) |
 | 19 | bf16 weights in layers 12–23 on device (KV still bfp8) | KL down | 0.5 | 0.5 | no gain with bfp8 KV (reasoning mean 0.061 vs 0.059); +0.42 ms per bf16 layer; off until bf16 KV is measured |
 | 20 | Weight ring sized per TH to the L1 floor (728 tiles at TH 2) | −0.3 ms b1 | 0.2 | 0.2 | b1 4K 29.06 → 28.44 ms (with attention changes in between) |
+| 21 | bf16 KV cache by default | KL spikes down | 0.5 | 0.6 | reasoning p95 0.061 → 0.035, code ok; KV bytes ×2 (b16 32K floor 39.2 → 52.0 ms); b1 32K util 0.910 at 29.04 ms |
+| 22 | L1 floor probed at build (largest free block), ring sized below it | fix CB clash with new attention L1 tensors | 0.3 | 0.4 | static CB clash removed; first try via the allocator's block table failed (empty table) |
+| 23 | Cross-layer weight carry (next layer's first groups prefetched in the tail; ghost pushes) | −1 ms b1 | 1.5 | 1.6 | bitwise exact (B=1, 16); carry sweep 0/256/448/640/1024 tiles: 29.55/29.24/29.00/28.70/28.62 ms b1 4K; default 1024 |
+| 24 | Trace allocation tracker: MBuffers.restore inside corruptible_allocation_scope | served replay refused | 0.2 | 0.2 | served HTTP 500s gone; served check ALL PASS (real3) |
+| 25 | Plugin: sliding-window tables not clamped to pool size (vllm-tt-plugin 284d5dc) | 262144 serving with bf16 KV | 0.3 | 0.4 | server start failed (pool 7339 < 8192); a 245760-token request then served |
+| 26 | Page tables compared on the plugin's live rows (skip full 8192-wide rebuild when unchanged) | served b1 −4 ms | 0.2 | 0.2 | generator loop at max_len 262144: b1 33.71 → 29.74 ms, b16 43.56 → 41.65 ms |
+| 27 | Served bench: steady window, no min_tokens (it forced host sampling) | true served number | 0.3 | 0.4 | 128/128 b1 38.3 → 29.9 ms/token; host-sampled share 0% |
+| 28 | Precision study: all-bf16 weights on device (bounds); batch-invariance check | set bounds | 0.5 | 0.6 | device = CPU sim on reasoning (corr 1.00); all-bf16 device run exposed a batch-dependent defect: row ≥ 1 diverges from solo at position 128 (2nd full block) — spikes up to KL 16.7; with the attention agent |
 
 ### Prefill attempts (prefill subagent; ttnn ops, model folder only)
 | # | Attempt | Expected | Est. h | Actual h | Result |
