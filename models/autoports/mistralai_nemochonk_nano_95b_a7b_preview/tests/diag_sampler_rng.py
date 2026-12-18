@@ -18,10 +18,12 @@ from ..tt.common import close_mesh, open_mesh
 from .test_sampler_card import ROWS, V, Harness, host_dist, pack
 
 
-def run(h, mode, steps=200):
+def run(h, mode, steps=200, flat=False):
     x = torch.full((ROWS, V), -30.0)
     idx = torch.arange(48) * (V // 48) + 11
-    x[:, idx] = torch.linspace(0.0, -5.0, 48)
+    x[:, idx] = torch.zeros(48) if flat else torch.linspace(0.0, -5.0, 48)
+    if flat:
+        x[:, idx[32:]] = -30.0  # exactly 32 equal candidates: uniform
     h.set_logits(x)
     h.s.update_grammar_bitmask(pack(torch.ones(ROWS, V, dtype=torch.bool)))
     h.set_params([32] * ROWS, [1.0] * ROWS, [1.0] * ROWS, [0.0] * ROWS, [1000 + 7919 * r for r in range(ROWS)])
@@ -39,14 +41,19 @@ def run(h, mode, steps=200):
     d = torch.stack(draws)  # [steps, rows]
     n = d.numel()
     chi2, worst = 0.0, 0.0
+    rank = {int(t): i for i, t in enumerate(idx)}
+    rows = []
     for tok, q in dist.items():
         c = int((d == tok).sum())
         chi2 += (c - n * q) ** 2 / (n * q)
-        worst = max(worst, abs(c - n * q) / math.sqrt(n * q * (1 - q)))
+        z = (c - n * q) / math.sqrt(n * q * (1 - q))
+        worst = max(worst, abs(z))
+        rows.append((rank[tok], round(n * q, 1), c, round(z, 2)))
+    print(f"TOKENS {mode}{' flat' if flat else ''} (rank, expected, observed, z): {sorted(rows)}", flush=True)
     same_next = float((d[1:] == d[:-1]).float().mean())
     exp_same = sum(q * q for q in dist.values())
     # rows started from different seeds: do two rows repeat each other shifted in time?
-    print(f"RESULT {mode}: n={n} chi2={chi2:.1f} (31 dof: mean 31, p=0.001 at 61.1) worst z={worst:.2f}; "
+    print(f"RESULT {mode}{' flat' if flat else ''}: n={n} chi2={chi2:.1f} (31 dof: mean 31, p=0.001 at 61.1) worst z={worst:.2f}; "
           f"P(next draw == this draw)={same_next:.4f} (iid {exp_same:.4f})", flush=True)
 
 
@@ -56,7 +63,8 @@ def main():
         h = Harness(mesh, cand=32)
         run(h, "sequential")
         run(h, "random")
-        run(h, "sequential")
+        run(h, "random", flat=True)
+        run(h, "sequential", flat=True)
     finally:
         close_mesh(mesh)
 
