@@ -100,6 +100,7 @@ enum class EnvVarID {
     TT_METAL_KERNEL_MAP,                // Enable kernel build mapping
     TT_METAL_DISPATCH_DATA_COLLECTION,  // Enable dispatch debug data collection
     TT_METAL_HOST_TRANSFER_STATS,       // Report host <-> device transfer time and volume at teardown
+    TT_METAL_FABRIC_GENERATE_MANIFEST,  // Generate the fabric manifest
     TT_METAL_GTEST_ETH_DISPATCH,        // Use Ethernet cores for dispatch in tests
     TT_METAL_TENSIX_DISPATCH_CORES,     // Quasar: force interim Tensix dispatch cores from core descriptor YAML
     TT_METAL_DISABLE_FDS,               // Quasar: send dispatch-engine go/done over the NOC instead of FDS
@@ -194,6 +195,7 @@ enum class EnvVarID {
     TT_METAL_NOC_DEBUG_WATERMARK_MARGIN_MS,        // NOC debug dump: mid-run watermark margin (ms)
     TT_METAL_DISPATCH_PROGRESS_UPDATE_MS,          // Dispatch kernel progress update period in milliseconds
     TT_METAL_DISPATCH_TELEMETRY_DISABLE,           // Dispatch telemetry
+    TT_METAL_WORKLOAD_FAN_OUT,                     // Write devices in parallel (workloads, trace replay, event waits)
 
     // ========================================
     // WATCHER SYSTEM
@@ -283,10 +285,10 @@ enum class EnvVarID {
     // ========================================
     // FABRIC CONFIGURATION
     // ========================================
-    TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS,  // Timeout for fabric router sync in milliseconds
-    TT_METAL_FABRIC_OPT_LEVEL,               // Override fabric kernel compiler optimization level
-    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,    // Carry inter-mesh traffic on VC0, with no VC1
-    TT_TOPOLOGY_SOLVER_ENGINE,               // sat|dfs: topology mapping backend (fabric)
+    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS, // Multi-host pre-router-sync barrier timeout in milliseconds
+    TT_METAL_FABRIC_OPT_LEVEL,                          // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,               // Carry inter-mesh traffic on VC0, with no VC1
+    TT_TOPOLOGY_SOLVER_ENGINE,                          // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
     // JIT BUILD CONFIGURATION
@@ -863,6 +865,12 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Usage: export TT_METAL_HOST_TRANSFER_STATS=1
         case EnvVarID::TT_METAL_HOST_TRANSFER_STATS: this->enable_host_transfer_stats = strcmp(value, "0") != 0; break;
 
+        // TT_METAL_FABRIC_GENERATE_MANIFEST
+        // Collects fabric router facts during the fabric build process and writes the fabric manifest.
+        // Default: false
+        // Usage: export TT_METAL_FABRIC_GENERATE_MANIFEST=1
+        case EnvVarID::TT_METAL_FABRIC_GENERATE_MANIFEST: this->generate_fabric_manifest = is_env_enabled(value); break;
+
         // TT_METAL_GTEST_ETH_DISPATCH
         // Use Ethernet cores for dispatch in tests.
         // Default: Worker cores (default dispatch type)
@@ -903,6 +911,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // are rejected by the Quasar HAL when the JIT defines are generated. On a simulator,
         // quasar_aether_2x3 is switched to quasar_aether_2x3_uncapped when
         // TT_METAL_SIMULATOR_DRAM_UNCAPPED=1, and naming quasar_aether_2x3_uncapped sets that option.
+        // MetalEnvImpl also switches it on an emulator model that backs the full 2 GiB DRAM tile.
         // Default: unset
         // Usage: export TT_METAL_NOC_ATT=grendel_qsr1
         case EnvVarID::TT_METAL_NOC_ATT: {
@@ -1864,6 +1873,19 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             this->dispatch_telemetry_disabled = is_env_enabled(value);
             break;
 
+        // TT_METAL_WORKLOAD_FAN_OUT
+        // EnqueueMeshWorkload, trace replay and event waits write all devices in one parallel_for on the dispatch pool.
+        // Costs CPU: the workers poll between back-to-back enqueues.
+        // Accepts exactly 0 or 1.
+        // Default: false (the caller writes each device in turn)
+        // Usage: export TT_METAL_WORKLOAD_FAN_OUT=1
+        case EnvVarID::TT_METAL_WORKLOAD_FAN_OUT: {
+            const std::string_view flag(value);
+            TT_FATAL(flag == "0" || flag == "1", "TT_METAL_WORKLOAD_FAN_OUT must be 0 or 1, got '{}'.", flag);
+            this->workload_fan_out = flag == "1";
+            break;
+        }
+
         // ========================================
         // WATCHER SYSTEM
         // ========================================
@@ -2340,21 +2362,25 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // ========================================
         // FABRIC CONFIGURATION
         // ========================================
-        // TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS
-        // Timeout in milliseconds for fabric router sync
-        // Default: 5000ms
-        // Usage: export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=8000
-        case EnvVarID::TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS:
+        // TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS
+        // Timeout in milliseconds for the multi-host barrier before device fabric router sync (0 disables timeout)
+        // Default: 300000ms (300s)
+        // Usage: export TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS=600000
+        case EnvVarID::TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS:
             try {
-                int parsed_value = std::stoi(value);
-                if (parsed_value < 0) {
-                    TT_THROW("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS must be non-negative: {}", value);
+                std::size_t pos = 0;
+                int parsed_value = std::stoi(value, &pos);
+                if (pos != std::strlen(value)) {
+                    TT_THROW("Invalid TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS: {}", value);
                 }
-                this->fabric_router_sync_timeout_ms = static_cast<uint32_t>(parsed_value);
-            } catch (const std::invalid_argument& ia) {
-                TT_THROW("Invalid TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS: {}", value);
+                if (parsed_value < 0) {
+                    TT_THROW("TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS must be non-negative: {}", value);
+                }
+                this->fabric_pre_router_sync_barrier_timeout_ms = static_cast<uint32_t>(parsed_value);
+            } catch (const std::invalid_argument&) {
+                TT_THROW("Invalid TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS: {}", value);
             } catch (const std::out_of_range&) {
-                TT_THROW("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS value out of range: {}", value);
+                TT_THROW("TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS value out of range: {}", value);
             }
             break;
 
@@ -2549,7 +2575,7 @@ void RunTimeOptions::InitializeFromEnvVars() {
 
     // On a simulator TT_METAL_SIMULATOR_DRAM_UNCAPPED and the quasar_aether_2x3_uncapped map imply each
     // other: the option moves an ATT run of quasar_aether_2x3 to the map whose DRAM window covers the
-    // descriptor's 1 GiB, and naming that map lifts the DRAM clamp.
+    // descriptor's DRAM, and naming that map lifts the DRAM clamp.
     if (this->get_simulator_enabled()) {
         if (this->simulator_dram_uncapped && this->noc_att_map_ == "quasar_aether_2x3") {
             this->noc_att_map_ = "quasar_aether_2x3_uncapped";

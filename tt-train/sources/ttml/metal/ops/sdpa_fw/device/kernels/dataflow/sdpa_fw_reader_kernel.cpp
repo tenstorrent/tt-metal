@@ -32,17 +32,18 @@ void kernel_main() {
 
     constexpr uint32_t qWt = get_compile_time_arg_val(0);      // num tile in inner dim in query/key (d_qk/TILE_W)
     constexpr uint32_t vWt = get_compile_time_arg_val(1);      // num tile in inner dim in value (d_v/TILE_W)
-    constexpr uint32_t Ht = get_compile_time_arg_val(2);       // (S / TILE_H)
+    constexpr uint32_t Ht = get_compile_time_arg_val(2);       // (query S / TILE_H)
     constexpr uint32_t q_heads = get_compile_time_arg_val(3);  // num of heads in query
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // num of heads per group
     constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);       // K/V tiles per inner-loop step
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(6);       // query tile-rows per Q chunk
     constexpr uint32_t heads_per_item = get_compile_time_arg_val(7);   // Q heads stacked in one item
+    constexpr uint32_t Kt = get_compile_time_arg_val(8);               // (key/value S / TILE_H); equals Ht when causal
     constexpr uint32_t q_num_chunks = Ht / Sq_chunk_t;
     constexpr uint32_t k_tiles = Sk_chunk_t * qWt;                             // K tiles of one step
     constexpr uint32_t v_tiles = Sk_chunk_t * vWt;                             // V tiles of one step
     [[maybe_unused]] constexpr uint32_t mask_tiles = Sq_chunk_t * Sk_chunk_t;  // arbitrary mask tiles of one step
-    constexpr auto query_args = TensorAccessorArgs<8>();
+    constexpr auto query_args = TensorAccessorArgs<9>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto mask_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
@@ -91,8 +92,8 @@ void kernel_main() {
         read_stacked_rows(cb_query, query_address_generator, qWt, w);
 
         const uint32_t kv_group_idx = w.head0 / heads_per_group;
-        const uint32_t key_offset = (w.batch * num_of_groups + kv_group_idx) * qWt * Ht;
-        const uint32_t value_offset = (w.batch * num_of_groups + kv_group_idx) * vWt * Ht;
+        const uint32_t key_offset = (w.batch * num_of_groups + kv_group_idx) * qWt * Kt;
+        const uint32_t value_offset = (w.batch * num_of_groups + kv_group_idx) * vWt * Kt;
 
         // Each step pushes K as soon as it lands, so the compute kernel starts QK^T while the step's mask
         // tiles and V are still in flight; those are issued together and waited for once.
@@ -106,11 +107,11 @@ void kernel_main() {
 
 #ifdef USE_ATTN_MASK
             // Arbitrary mask: Sq_chunk_t x Sk_chunk_t tiles of this step, row-major, shared by the stacked
-            // heads; the mask is (1, 1, S, S), so a row's Sk_chunk_t tiles are contiguous.
+            // heads; the mask is (1, 1, Sq, Sk), so a row's Sk_chunk_t tiles are contiguous.
             cb_reserve_back(cb_attn_mask, mask_tiles);
             uint32_t mask_l1_addr = get_write_ptr(cb_attn_mask);
             for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                const uint32_t mask_start_idx = (w.first_row_tile + r) * Ht + h_start;
+                const uint32_t mask_start_idx = (w.first_row_tile + r) * Kt + h_start;
                 for (uint32_t n = 0; n < Sk_chunk_t; ++n) {
                     noc_async_read_page(mask_start_idx + n, mask_address_generator, mask_l1_addr);
                     mask_l1_addr += tile_bytes;
@@ -135,6 +136,6 @@ void kernel_main() {
 
     for_each_work_item(work_list_arg_idx, [&](uint32_t item) {
         const uint32_t first_row_tile = sdpa_items::first_row_tile_of(item, q_num_chunks, Sq_chunk_t);
-        read_q_chunk(item, num_kv_steps_of_chunk<Ht, Sq_chunk_t, Sk_chunk_t>(first_row_tile));
+        read_q_chunk(item, num_kv_steps_of_chunk<Kt, Sq_chunk_t, Sk_chunk_t>(first_row_tile));
     });
 }

@@ -13,6 +13,10 @@
 #include "perf.h"
 #include "profiler.h"
 
+// REINIT_PER_ROW moves each thread's fast-tilize init and uninit from the INIT zone and the kernel
+// tail into TILE_LOOP, around every row of tiles: the init -> row -> uninit cycle that pool2d and
+// modulated_deform_conv2d run per tile row. hw_configure stays in INIT.
+
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
@@ -73,6 +77,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_A          = params.buffer_A;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE;
+    const std::uint32_t unit_dim = BLOCK_CT_DIM == 1 ? 1 : 2;
+    const auto fast_tilize_init  = [&]() { _llk_unpack_fast_tilize_init_(formats.unpack_A_dst, BLOCK_CT_DIM); };
 
     {
         START_PERF_MEASURE("INIT")
@@ -85,7 +94,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             FACE_R_DIM,
             num_faces,
             num_faces /* num_faces */);
-        _llk_unpack_fast_tilize_init_(formats.unpack_A_dst, BLOCK_CT_DIM);
+        if constexpr (!per_row_init)
+        {
+            fast_tilize_init();
+        }
         PROFILER_SYNC();
     }
     {
@@ -111,13 +123,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
                 {
+                    if constexpr (per_row_init)
+                    {
+                        fast_tilize_init();
+                    }
                     std::uint32_t read_offset = i * BLOCK_CT_DIM * TILE_R_DIM;
 
                     std::uint32_t packed_tiles    = 0;
                     std::uint32_t remaining_tiles = BLOCK_CT_DIM;
                     std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
                     std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
-                    std::uint32_t unit_dim        = BLOCK_CT_DIM == 1 ? 1 : 2;
                     std::uint32_t num_units       = dest_size / unit_dim;
 
                     while (packed_tiles < BLOCK_CT_DIM)
@@ -163,13 +178,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             remaining_tiles = 0;
                         }
                     }
+                    if constexpr (per_row_init)
+                    {
+                        _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
         PROFILER_SYNC();
     }
 
-    _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+    if constexpr (!per_row_init)
+    {
+        _llk_unpack_fast_tilize_uninit_<is_fp32_dest_acc_en>();
+    }
 }
 
 #endif
@@ -187,12 +209,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::UNPACK_ISOLATE;
+    const std::uint32_t unit_dim = BLOCK_CT_DIM == 1 ? 1 : 2;
+    const auto fast_tilize_init  = [&]() { _llk_math_fast_tilize_init_(formats.math, unit_dim); };
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_fast_tilize_init_(formats.math, BLOCK_CT_DIM == 1 ? 1 : 2);
+        if constexpr (!per_row_init)
+        {
+            fast_tilize_init();
+        }
         PROFILER_SYNC();
     }
     {
@@ -218,11 +248,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
                 {
+                    if constexpr (per_row_init)
+                    {
+                        fast_tilize_init();
+                    }
                     std::uint32_t packed_tiles    = 0;
                     std::uint32_t remaining_tiles = BLOCK_CT_DIM;
                     std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
                     std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
-                    std::uint32_t unit_dim        = BLOCK_CT_DIM == 1 ? 1 : 2;
                     std::uint32_t num_units       = dest_size / unit_dim;
 
                     while (packed_tiles < BLOCK_CT_DIM)
@@ -275,13 +308,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                         }
                     }
+                    if constexpr (per_row_init)
+                    {
+                        _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+                    }
                 }
             }
         }
         PROFILER_SYNC();
     }
 
-    _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+    if constexpr (!per_row_init)
+    {
+        _llk_math_fast_tilize_uninit_<is_fp32_dest_acc_en>(formats.math);
+    }
 }
 
 #endif
@@ -300,14 +340,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
     const Operand& buffer_Res        = params.buffer_Res;
 #endif
+    // Only a thread that runs the real loop in this run type re-inits per row; a mocked
+    // or idle thread keeps its init in INIT and its uninit at the end.
+    constexpr bool per_row_init = REINIT_PER_ROW && PERF_RUN_TYPE != PerfRunType::UNPACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE;
 
     std::uint32_t use_32bit_dest = formats.unpack_A_dst == ckernel::to_underlying(DataFormat::Tf32);
+    const std::uint32_t unit_dim = BLOCK_CT_DIM == 1 ? 1 : 2;
+    const auto fast_tilize_init  = [&]() { _llk_pack_fast_tilize_init_<DstSync::SyncHalf>(use_32bit_dest, formats.pack_dst, unit_dim, num_faces); };
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>();
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
             formats.pack_src, formats.pack_dst, SCALE_DATUM_SIZE(formats.pack_dst, TILE_C_DIM * TILE_R_DIM));
-        _llk_pack_fast_tilize_init_<DstSync::SyncHalf>(use_32bit_dest, formats.pack_dst, BLOCK_CT_DIM == 1 ? 1 : 2, num_faces);
+        if constexpr (!per_row_init)
+        {
+            fast_tilize_init();
+        }
         PROFILER_SYNC();
     }
     {
@@ -322,13 +370,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t i = 0; i < BLOCK_RT_DIM; i++)
                 {
+                    if constexpr (per_row_init)
+                    {
+                        fast_tilize_init();
+                    }
                     std::uint32_t write_offset = i * BLOCK_CT_DIM;
 
                     std::uint32_t packed_tiles    = 0;
                     std::uint32_t remaining_tiles = BLOCK_CT_DIM;
                     std::uint32_t bank_density    = num_faces == 2 ? 2 : 1; // 16x32 tiny tiles can fit twice as many tiles in a single dest bank
                     std::uint32_t dest_size       = is_fp32_dest_acc_en ? 4 * bank_density : 8 * bank_density;
-                    std::uint32_t unit_dim        = BLOCK_CT_DIM == 1 ? 1 : 2;
                     std::uint32_t num_units       = dest_size / unit_dim;
 
                     while (packed_tiles < BLOCK_CT_DIM)
@@ -377,10 +428,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             remaining_tiles = 0;
                         }
 
-                        if constexpr (sync_with_math)
+                        // PACK_ISOLATE also releases every section, as tile_regs_release does in production.
+                        if constexpr (sync_with_math || PERF_PACK_SECTION_RELEASE)
                         {
                             _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                         }
+                    }
+                    if constexpr (per_row_init)
+                    {
+                        // The Wormhole pack uninit starts with its own STALLWAIT(STALL_CFG, PACK).
+                        _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
                     }
                 }
             }
@@ -388,11 +445,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+    if constexpr (!per_row_init)
     {
-        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+        if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
+        {
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK);
+        }
+        _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
     }
-    _llk_pack_fast_tilize_uninit_<DstSync::SyncHalf, is_fp32_dest_acc_en>(formats.pack_dst, FACE_R_DIM, num_faces);
 }
 
 #endif

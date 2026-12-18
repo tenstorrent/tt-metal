@@ -28,6 +28,8 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     watcher/test_mcast_wrap_around.cpp
     watcher/test_mcast_wrap_around_device.cpp
     watcher/test_noc_sanitize_delays.cpp
+    watcher/test_quasar_errata.cpp
+    watcher/test_quasar_wide_register_access.cpp
     watcher/test_sanitize.cpp
     watcher/test_sanitize_multicast_dataflow_buffer_semaphore.cpp
     watcher/test_sanitize_multicast_node_set.cpp
@@ -42,4 +44,7 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     watcher/test_zero_mode_guard.cpp
 )
 
-set(UNIT_TESTS_INSPECTOR_SRC inspector/test_rpc_startup.cpp)
+set(UNIT_TESTS_INSPECTOR_SRC
+    inspector/test_rpc_startup.cpp
+    inspector/test_session_per_context.cpp
+)
