@@ -18,6 +18,7 @@ OUT = os.environ.get("OUT", "/home/ttuser/bringup-gemma4-12b-p150/work/prefill/c
 TAG = os.environ.get("TAG", "ref")
 REF = os.environ.get("REF", "")
 REPS = int(os.environ.get("REPS", "5"))
+FLEX = os.environ.get("FLEX", "0") == "1"  # chunk start as a [1] device tensor
 NQ, NKV, HD, BS, KC, QMAX = 16, 1, 512, 128, 128, 128
 D = ttnn.DRAM_MEMORY_CONFIG
 os.makedirs(OUT, exist_ok=True)
@@ -65,9 +66,30 @@ for rows, c0 in cases:
     pc = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=grid, q_chunk_size=qc, k_chunk_size=KC, exp_approx_mode=False
     )
-    run = lambda: ttnn.transformer.chunked_scaled_dot_product_attention(
-        q, K, V, pt, c0, scale=1.0, program_config=pc, compute_kernel_config=cfg, memory_config=D
-    )
+    if FLEX:  # start read on the device (traced prefill passes)
+        st = ttnn.from_torch(
+            torch.tensor([c0], dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=D,
+        )
+        run = lambda: ttnn.transformer.chunked_scaled_dot_product_attention(
+            q,
+            K,
+            V,
+            pt,
+            None,
+            chunk_start_idx_tensor=st,
+            scale=1.0,
+            program_config=pc,
+            compute_kernel_config=cfg,
+            memory_config=D,
+        )
+    else:
+        run = lambda: ttnn.transformer.chunked_scaled_dot_product_attention(
+            q, K, V, pt, c0, scale=1.0, program_config=pc, compute_kernel_config=cfg, memory_config=D
+        )
     o = run()
     ttnn.synchronize_device(dev)
     out = ttnn.to_torch(o).to(torch.bfloat16)
