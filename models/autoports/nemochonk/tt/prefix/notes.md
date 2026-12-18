@@ -28,7 +28,7 @@ launch. Replacement prefers the current lane's last unpinned snapshot
 during prompt chunking. Releasing a physical lane leaves its latest
 snapshot available to the next turn on any lane. A reset of vLLM's pages
 removes the KV hit prerequisite, so no model snapshot alone yields a hit.
-There are no per-decode saves. Generated tool actions and observations
+By default, generated tool actions and observations
 between turns still need prefill as part of the next prompt.
 
 ## Per-chip KV pressure
@@ -83,3 +83,70 @@ for bit on all four chips across every history and recurrent state tensor.
 Traced save took 55.155 µs and restore 55.720 µs, respectively 50.30% and
 49.79% of the 512 GB/s bound. The complete job took 9 s. This test
 exercises the state buffers independently of scheduler clipping.
+
+## Opt-in long and generated prefix checkpoints
+
+At 8676e9f323, --prefix-tail moves the last prompt snapshot to the
+preceding page when a prompt of 32,768 tokens or longer ends exactly at
+a page boundary. vLLM requires the last token for next-token logits.
+Without a checkpoint before that token, identical repeats of a 32,768
+token prompt can miss every snapshot. The opt-in restores 32,736 tokens
+in the CPU test. The tradeoff is up to 32 extra tokens of recomputation
+on a true extension plus a short final prompt bucket on an aligned input.
+
+--prefix-generated snapshots device state after each complete page of
+consumed generated inputs. On a reload the supplied input ID is
+authoritative. On a resident step the exact preceding sampler output
+is needed. A private cell per sample receives the ordinary asynchronous
+host readback. No callback uses the current lane mapping. The model
+thread publishes a candidate only after every consumed input is known.
+An incomplete or cancelled snapshot remains invisible and releases its
+slot on retirement. A delayed callback can only update its old cell.
+The generated key never includes an unconsumed final token. Matching
+still requires vLLM's full KV hit, including its page checks.
+
+A lane normally retains the original prompt and a rolling generated state.
+A replacement reuses its unpinned prior slot. If necessary other unpinned
+entries are evicted in LRU order. When every slot is pinned or waiting on
+an ID, saving is skipped. No default flags changed. The CPU coverage
+includes delayed completion after preemption, host-forced overrides, lane
+remapping, full pin pressure, rolling eviction, aligned tails, last-page
+bounds and exact teacher comparisons. Estimated 0.25 agent hours, actual
+0.15 through CPU tests and pressure analysis.
+
+### Measured input overlap and simulated pressure
+
+The unmodified SWE easy job 1797567445-59d6729848 used 15 turns and
+480,282 prompt tokens. It restored 430,944 and computed 49,338 with
+prompt snapshots. Every next prompt retained the preceding consumed
+output exactly. Including generated pages could recover 16,928 more,
+leaving 32,410 computed prompt tokens, a 34.31% reduction in remaining
+prompt work. The 541 generated page copies at the isolated 55.155 µs
+save time would add 29.84 ms before host and scheduling overhead.
+The gain in wall-clock time must be measured separately.
+
+Run from the checkout with the job directory as the first argument to
+`python -B -m models.autoports.nemochonk.serving.prefix_sizing`.
+The CPU replay duplicates the exact turn schedule across simulated users,
+changing just the first token by lane to obtain independent prefixes.
+All requests arrive together and readbacks lag by two steps. It assumes
+the corresponding KV pages remain available. The table shows mean
+restored tokens per user across all turns. This is a slot-pressure
+simulation, independent of the device memory and timing measurements.
+
+| Users | Slots | MiB per chip | Prompt only | With generated pages | Skipped saves with generated pages |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 108.375 | 430,944 | 447,872 | 0 |
+| 4 | 16 | 108.375 | 430,944 | 447,872 | 0 |
+| 8 | 16 | 108.375 | 430,944 | 447,872 | 0 |
+| 12 | 16 | 108.375 | 154,400 | 161,835 | 4,272 |
+| 16 | 16 | 108.375 | 16,128 | 18,816 | 12,240 |
+| 16 | 32 | 216.750 | 430,944 | 447,872 | 0 |
+
+Use at least two slots per simultaneous agent for this pattern, allowing
+one old pin while the next state is saved. The 5 GiB KV pressure gate
+still applies independently. A 16-user server at 819,200 compact slots
+offers a 51,200-token mean live history before preemptions. A 4-user
+server at 524,288 BF16 slots offers 131,072 tokens per user. Check the
+actual distribution, since shared pool pressure can evict needed KV
+blocks even when recurrent states fit.

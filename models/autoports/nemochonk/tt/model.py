@@ -163,7 +163,17 @@ class Model:
             dst = b.residuals[(i + 1) % 3]
             site = i % 2
             if kind == "E":
-                run, _ = bind_moe(layer, b, site, b.residuals[(i - 1) % 3], src, dst, batch)
+                run, _ = bind_moe(
+                    layer,
+                    b,
+                    site,
+                    b.residuals[(i - 1) % 3],
+                    src,
+                    dst,
+                    batch,
+                    reuse=layer.reuse if batch >= 8 else 0,
+                    striped=layer.striped,
+                )
             elif kind == "-":
                 run, _, _ = bind_dense(layer, b, site, src, dst, batch)
             else:

@@ -110,6 +110,17 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
         ticks = torch.stack(
             [ttnn.to_torch(t)[0].view(torch.int32).reshape(8, 32) for t in ttnn.get_device_tensors(timeline)]
         )
+        if Prompt.guard_projection:
+            for rank, g in enumerate(ticks[:, 4]):
+                print(
+                    "projection guard rank",
+                    rank,
+                    "CB25-29",
+                    g[7:12].tolist(),
+                    "first,last,word,count per pass",
+                    g[12:24].reshape(3, 4).tolist(),
+                    flush=True,
+                )
         times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
         for i, (name, count) in enumerate(
             [("wide", 8 if Prompt.parallel else 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]
@@ -126,6 +137,7 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--guard-projection", action="store_true")
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
     p.add_argument("--fast-projection", action="store_true", default=Prompt.fast_projection)
     p.add_argument("--panel-projection", action="store_true", default=Prompt.panel_projection)
@@ -137,6 +149,7 @@ def main():
     Prompt.panel_projection = a.panel_projection
     Prompt.fast_projection = a.fast_projection
     Prompt.parallel = a.parallel
+    Prompt.guard_projection = a.guard_projection
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

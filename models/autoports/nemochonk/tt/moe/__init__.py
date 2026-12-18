@@ -208,6 +208,8 @@ class MoE:
 
     schedule = 7
     precise = False
+    striped = False
+    reuse = 0
 
     def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192

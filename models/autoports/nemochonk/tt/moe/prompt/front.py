@@ -27,6 +27,7 @@ class Prompt:
     parallel = False
     fast_projection = False
     panel_projection = False
+    guard_projection = False
     l1_projection = False
 
     def __init__(self, layer, b, old, res, out, rows):
@@ -205,10 +206,12 @@ class Prompt:
                 if Path(k.kernel_source).name in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
         if timeline is not None:
-            cbs.append(raw(grid, 29, 128))
+            cbs.append(raw(grid, 29, 128 + 8192 if self.guard_projection else 128))
             for k in ks:
                 if Path(k.kernel_source).name in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
+                    if self.guard_projection and Path(k.kernel_source).name == "shared_io.cpp":
+                        k.defines = [*k.defines, ("NEMO_GUARD_PROJECTION", "1")]
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, grid, 0) for i in range(8)]
         if panels:
             participants = ranges(self.up + self.down + self.helpers)

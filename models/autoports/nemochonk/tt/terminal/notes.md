@@ -155,3 +155,10 @@ reference. Maximum KL was 0.0003017. Replays and first-row equality
 were exact. Relative to the earlier B1 BF16 check at df0304bd38 the
 projector saved 327.827 µs. The default remains BF16 pending broader
 accuracy tests.
+
+All-BFP8_B at 1797567374-59d6729848 took 507.713, 538.885 and
+654.510 µs at B1, B4 and B16. B1 reached 82.29% of peak bandwidth.
+Maximum KL was 0.0004077 on the same subset. All 24 top tokens matched
+and replay was identical. The marginal B1 saving over mixed precision
+was 45.607 µs. This isolated subset does not establish the end-to-end
+precision choice.

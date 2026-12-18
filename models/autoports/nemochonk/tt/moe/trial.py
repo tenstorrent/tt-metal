@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Apply candidate MoE schedules to a full benchmark or correctness probe in this process."""
+
+import argparse
+import runpy
+import sys
+
+from . import MoE
+from .prompt.front import Prompt
+from .prompt.grouped import Pipeline
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--reuse", type=int, default=MoE.reuse)
+    p.add_argument("--striped", action=argparse.BooleanOptionalAction, default=MoE.striped)
+    p.add_argument("--precise", action=argparse.BooleanOptionalAction, default=MoE.precise)
+    p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
+    p.add_argument("--ahead", type=int, choices=range(24), default=Pipeline.ahead)
+    p.add_argument("--rotate", type=int, default=Pipeline.rotate)
+    p.add_argument("--issue", type=int, choices=(1, 2), default=Pipeline.issue)
+    p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
+    for option in ("parallel", "fast_projection", "panel_projection", "l1_projection"):
+        p.add_argument(
+            "--" + option.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(Prompt, option)
+        )
+    p.add_argument(
+        "check",
+        choices=(
+            "tt.bench",
+            "tt.bench_prompt",
+            "tt.teacher",
+            "tt.moe.prompt.check",
+            "tt.gdp.precision",
+            "serving.accuracy",
+        ),
+    )
+    p.add_argument("arguments", nargs=argparse.REMAINDER)
+    a = p.parse_args()
+    MoE.reuse, MoE.striped, MoE.precise = a.reuse, a.striped, a.precise
+    Pipeline.group_rows = a.group_rows
+    Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
+    Prompt.parallel, Prompt.fast_projection, Prompt.panel_projection = a.parallel, a.fast_projection, a.panel_projection
+    Prompt.l1_projection, Prompt.window = a.l1_projection, a.window
+    print(a, flush=True)
+    sys.argv = [a.check, *a.arguments]
+    runpy.run_module("models.autoports.nemochonk." + a.check, run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

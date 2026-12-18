@@ -80,6 +80,11 @@ void collect(uint32_t start, uint32_t index) {
 void run() {
     if constexpr (role == 0) {
         events::stamp(0);
+#ifdef NEMO_GUARD_PROJECTION
+        if (get_arg_val<uint32_t>(0) == 0) {
+            events::seed();
+        }
+#endif
     }
     uint32_t index = get_arg_val<uint32_t>(0);
     if constexpr (role == 24) {
@@ -165,6 +170,11 @@ void run() {
         }
         if constexpr (role == 0) {
             events::stamp(2 + pass * 2);
+#ifdef NEMO_GUARD_PROJECTION
+            if (index == 0) {
+                events::check(pass);
+            }
+#endif
         }
 #ifdef NEMO_PARALLEL_ROUTE
         if constexpr (role == 24) {

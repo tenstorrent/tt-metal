@@ -1,4 +1,4 @@
-Current item: Correct shortcut RMS reduction and separate cache effects from baseline route errors | Started 2026-12-18T04:26:46Z | Next: Replay SWE prefixes and continue stage profiling | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
+Current item: Trace full-model time and routing with in-batch expert reuse | Started 2026-12-18T04:27:43Z | Next: Combine prefill overlap experiments and run harder SWE task | B1 32768 decode DRAM utilization: 60.232% forward, 60.006% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -309,3 +309,9 @@ Agent 284.42 s (286.03 s including preparation), verifier 33.46 s. Full serving 
 68c181d3ec unprotected BFP8_B isolated state and update error through 32768 were at most 0.003716 and 0.004129 on 0/2/70. 998ee5ef41, 1797567877 exact expert set check still fails on layer 5 position 0 and layer 27 position 511. Both match CPU top ten given the actual shortcut vector. Margins 0.00008240/0.00008371. The nominal FP32 normalization has a positive gain bias of 0.05–0.19%, including 0.116%/0.138% on those rows. Investigate the scalar reduction. No precision switch adopted.
 
 998ee5ef41 / 1797567940. Cache gap threshold 64, teacher inputs layer 5. B4/8/16 314.56/493.57/841.97 µs vs control 314.51/518.78/949.78 µs. Threshold 96 gave 314.96/488.48/843.18 µs. Exact on all ranks. B16 per-layer saving projects to 3.02 ms across 28 layers versus 3.18 ms expected at sampled 32K. The job failed on the layer 27 control with reuse off, 3 of 4 exact sets, routed relative L2 0.072669. Test FP32 SFPU column then row sums for the RMS statistic, expected gain error under 0.01% if reduce_tile drops mantissa bits. Estimate 0.15 h.
+
+### Full reuse and prompt schedules
+
+Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting any caching. Bound 3.18 ms sampled at 32K. B16 teacher assembly must also stay exact. The 998ee5ef41 fast projection experiment saved 399 µs at T2048 (target 200–400), panels another 426 µs (target 300–500). Total 18.695 ms per layer with both. At 512 a lead of four bursts cuts the isolated M16 block from 4.334 to 2.815 ms. Evaluate the combination with fast projection and overlapping fabric.
+
+8676e9f323 lead sweep at 2048 with the standalone route and debug scatter, M16/1456 blocks vs M32/852. M16 12.892/11.034/7.858/7.829 ms at 0/1/4/8 bursts vs M32 12.281/11.527/9.183/9.031 ms. Bit identical. M16 saves 5.063 ms at 8 vs the 5 ms estimate, try this in the full layer. 649b6c0273 L1 panel path passed 512/513/2048. Planner at 2.679 ms, saving 1.140 vs expected 0.250 ms. Whole layer 17.526. T512 shared-worker profile markers 0–5 invalid on all recent configurations, investigating separately. Do not use those markers.

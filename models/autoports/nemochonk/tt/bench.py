@@ -151,7 +151,12 @@ def run(mesh, args):
                     report_substeps(label, model.pattern, torch.stack(samples))
                 routes = routes_for(context, name == "feedback", read(tokens))
                 if batch > 1:
-                    torch.save(routes, label + "_routes.pt")
+                    filename = label + "_routes.pt"
+                    torch.save(routes, filename)
+                    if args.compare_routes:
+                        previous = torch.load(args.compare_routes / filename, map_location="cpu", weights_only=True)
+                        assert torch.equal(previous, routes), label
+                        print(label, "identical route IDs", routes.numel(), flush=True)
                 capacity = table.shape[-1] * 32
                 partitioned = (batch == 1 and capacity >= 262144 and context >= 65535) or (
                     batch == 16 and 4096 <= capacity <= 262144
@@ -221,6 +226,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
+    p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--batch", type=int, choices=[1, 2, 4, 8, 16], default=1)

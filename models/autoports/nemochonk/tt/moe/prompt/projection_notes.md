@@ -11,3 +11,9 @@ At T2048 gate and latent cores currently wait ~765 µs for all shortcut rows bef
 ## Distribute tiled activations, estimated 0.2 h starting 04:13 UTC
 
 Sixteen idle up workers hold 192 KiB each in CB27 until expert dispatch. Each can tile 192 BF16 elements per row, then serve 40 gate and latent workers from local memory. This takes 503 MB of repeated DRAM reads down to 12.6 MB per T2048 chip. The data distribution floor at 16 × 32 B/cycle and 1.35 GHz is 728 µs versus 983 µs for the baseline DRAM transfers alone. Aim for 250 µs savings versus the panel experiment, before L1/NoC contention. Cyclic source ordering distributes the readers. Use CB27 as a ring of four 128-row panels, and acknowledge each panel from all consumers before reuse. Same CB storage plus semaphore IDs 12–15. Make this path optional for T>256 and check both partial and re-used panels.
+
+## Timings and shared FFN diagnostics
+
+At 59d6729848, with parallel routing, T512/2048 took 6725.533/19519.850 µs. At 998ee5ef41, the fast projection reduced these to 6635.763/19121.188 µs. Adding the panel shortcut reached 6523.546/18695.096 µs, saving 202/825 µs versus the parallel baseline. The latter test also passed T513 in 7137.811 µs. All three runs reported exact replay and passed the numerical checks. First two changes took ~0.11 h together plus board queue, elapsed ~0.34 h through both validations.
+
+At T512 the first six shared-worker timestamps are invalid in the parallel baseline and both fast variants. Slot 6 remains valid. Short, T513 and T2048 profiles do not show this. Add a profile-only sentinel and report which shared projection pass first changes the bytes reserved for those slots. Estimated 0.08 h starting 04:27. No timing from a guarded run should be used for throughput comparisons.

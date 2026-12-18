@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 
 
 class Pipeline:
+    group_rows = 32
     ahead = 0
     rotate = 0
     issue = 1
@@ -65,7 +66,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
 
 def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     assert 1 <= rows <= 2048
-    m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else 32)
+    m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else Pipeline.group_rows)
     assert m in (8, 16, 32)
     page = m * 64
     record = 32 * ((m + 17) // 16)
