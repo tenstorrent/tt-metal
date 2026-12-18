@@ -57,7 +57,7 @@ from .storage import (  # noqa: F401
 )
 from .units.fidelity import PhaseMemo
 from .units.pack_effects import PackEdgeMask
-from .units.sfpu import DstBits, Sfpu, VectorUnit
+from .units.sfpu import Dst, Sfpu, VectorUnit
 from .units.warn import UnmodelledHardwareWarning  # noqa: F401
 
 
@@ -355,11 +355,11 @@ class DataTransferBlocks:
             )
         return self.arch.sfpu
 
-    def sfpu_dst(self) -> DstBits:
-        """A Dst of 16-bit cells for the SFPU to work on, every cell zero."""
+    def sfpu_dst(self) -> Dst:
+        """A Dst for the SFPU to work on, all zeros."""
         return self._sfpu.dst()
 
-    def sfpu_vector_unit(self, dst: DstBits, passes: int) -> VectorUnit:
+    def sfpu_vector_unit(self, dst: Dst, passes: int) -> VectorUnit:
         """The SFPU in its reset state on `dst`, run as `passes` loop trips."""
         return self._sfpu.vector_unit(dst, passes)
 

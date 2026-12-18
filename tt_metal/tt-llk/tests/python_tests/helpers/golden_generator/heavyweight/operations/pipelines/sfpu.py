@@ -5,9 +5,9 @@
 
 Each op is a transcription of a kernel's SFPU instructions. With
 ``SfpuModel.Granular`` it drives the Vector Unit of the data-transfer blocks
-one instruction at a time, over a Dst of 16-bit cells. With
-``SfpuModel.Simplified`` it computes the same result on the Dest values with
-torch, which is faster but checks nothing about the instructions.
+one instruction at a time. With ``SfpuModel.Simplified`` it computes the same
+result on the Dest tile with torch, which is faster but checks nothing about
+the instructions.
 """
 
 from dataclasses import dataclass, replace
@@ -30,7 +30,6 @@ from ...data_transfer_blocks.units.sfpu import (
     ConfigMod1,
     EnccMod1,
     GtMod1,
-    LoadImmMod0,
     Mod0,
     MovMod1,
     NonlinearMod1,
@@ -187,25 +186,20 @@ class Typecast:
         addr = torch.arange(passes) * _SFP_ROWS
         self._loop_body(vu, dest_format in DEST_32_BIT_FORMATS, addr)
         after = self.dest_format_after(dest_format)
-        return dst.read_values(
-            after,
-            dest_values.numel(),
-            # The kernel stores an Int8 into a 32-bit Dest sign-magnitude.
-            sign_magnitude=after == DataFormat.Int32 and self.dst_format in _EIGHT_BIT,
-        )
+        return dst.read_values(after, dest_values.numel())
 
     @staticmethod
     def _init(vu: VectorUnit) -> None:
         """The SFPU config reset, then init_typecast's vConstFloatPrgm0 = 32767.5."""
         vu.sfpconfig(0, 15, ConfigMod1.IMM16_IS_VALUE)
         vu.sfpconfig(0, 11, ConfigMod1.IMM16_IS_VALUE)
-        vu.sfploadi(_L0, LoadImmMod0.USHORT, 0xFF00)
-        vu.sfploadi(_L0, LoadImmMod0.UPPER, 0x46FF)
+        vu.sfploadi(_L0, 32767.5)
         vu.sfpconfig(0, _PRGM0, 0)
 
     @staticmethod
     def _load(vu: VectorUnit, vd: int, fmt: DataFormat, wide: bool, addr) -> None:
-        """_typecast_load_: a float as fp32, an integer as sign-magnitude."""
+        """_typecast_load_: a float as fp32, and an Int32 converted to
+        sign-magnitude, which only saturates -2**31."""
         if wide and fmt == DataFormat.Float16_b:
             vu.sfpload(vd, Mod0.FP32, addr)
             return
@@ -239,7 +233,7 @@ class Typecast:
             vu.sfpcast(_L1, _L0, CastMod1.FP32_TO_SM32_RNE)
             vu.sfpabs(_L1, _L2, AbsMod1.FLOAT)
             vu.sfpmov(_PRGM0, _L3, MovMod1.ALL_LANES_ENABLED)
-            vu.sfpgt(True, _L2, _L3, GtMod1.SET_CC)
+            vu.sfpgt(_L2, _L3, GtMod1.SET_CC)
             vu.sfpstochrnd(nearest, 0, _ZERO, _L1, _L0, StochRndMod1.FP32_TO_INT16)
             vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
             self._store(vu, _L0, dst, wide, addr)
@@ -261,7 +255,7 @@ class Typecast:
         else:
             if dst in _UNSIGNED and src not in _UNSIGNED:
                 # The kernel's v_if(value < 0), which sets those lanes to 0.
-                vu.sfpgt(False, _L0, _ZERO, GtMod1.SET_CC)
+                vu.sfpgt(_L0, _ZERO, GtMod1.SET_CC)
                 vu.sfpmov(_ZERO, _L0, 0)
                 vu.sfpencc(3, EnccMod1.EI | EnccMod1.RI)
             if dst in _EIGHT_BIT:
