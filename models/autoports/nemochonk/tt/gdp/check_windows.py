@@ -165,7 +165,7 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
     us = traced_us(mesh, run, group=2)
     print(f"GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token", flush=True)
     if profile:
-        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 16384))
+        report(tape, len((pair.up_layout or pair.layout).assignments), bool(mode & 32))
 
 
 def main():

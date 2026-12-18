@@ -145,7 +145,7 @@ def stage(
         cbs.extend((cb(combined, [41], 1, BF16), cb(sg, [42], 1, BF16)))
         lane = metadata.buffer_address()
 
-    scan_detail = profile is not None and profile.shape[0] == 416 and rows == 2048 and batch_gate
+    scan_detail = profile is not None and profile.shape[0] == 416 and rows == 2048 and panels
     if scan_detail:
         assert len(workers) <= 40
         cbs.append(cb(sg, [55], 1, BF16))
