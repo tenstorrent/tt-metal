@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
@@ -17,8 +16,7 @@ ttnn::Tensor make_intermediates(const ttnn::Tensor& query, uint32_t seq_len);
 // Intermediates whose logsumexp is -inf: merged as a step that contributes nothing, since exp(-inf) = 0.
 ttnn::Tensor make_no_contrib_intermediates(const ttnn::Tensor& query, uint32_t seq_len);
 
-ttnn::Tensor slice_seq(
-    const ttnn::Tensor& tensor, uint32_t begin, uint32_t end, std::optional<uint32_t> width = std::nullopt);
+ttnn::Tensor slice_seq(const ttnn::Tensor& tensor, uint32_t begin, uint32_t end);
 
 struct SeqHalves {
     ttnn::Tensor first;

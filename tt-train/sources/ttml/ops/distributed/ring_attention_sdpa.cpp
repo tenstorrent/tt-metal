@@ -77,7 +77,8 @@ ForwardAccum forward_step0(
         /*step=*/0U,
         mask_type,
         kRingFwDirection);
-    return {.output = ttnn::typecast(output, kFp32), .lse = slice_seq(intermediates, 0U, query.logical_shape()[2])};
+    // The step-0 intermediates become the running lse, so the caller must not pass this buffer to a later step.
+    return {.output = ttnn::typecast(output, kFp32), .lse = intermediates};
 }
 
 // Step 0 runs over the full local sequence, so it writes every grad row on every device.
@@ -218,10 +219,16 @@ autograd::TensorPtr ring_attention_sdpa_contiguous(
     std::vector<ttnn::Tensor> v_steps(reuse_forward_kv ? ring.ring_size : 0U);
 
     ttnn::Tensor output_tensor = ttnn::empty_like(query_tensor);
-    ttnn::Tensor intermediate_tensor = make_intermediates(query_tensor, seq_len_local);
     const ttnn::Tensor no_contrib_intermediate = make_no_contrib_intermediates(query_tensor, seq_len_local);
-    ForwardAccum accum =
-        forward_step0(query_tensor, k_current, v_current, ring, mask_type, output_tensor, intermediate_tensor);
+    ForwardAccum accum = forward_step0(
+        query_tensor,
+        k_current,
+        v_current,
+        ring,
+        mask_type,
+        output_tensor,
+        make_intermediates(query_tensor, seq_len_local));
+    ttnn::Tensor intermediate_tensor = make_intermediates(query_tensor, seq_len_local);
 
     for (uint32_t step = 1U; step < ring.ring_size; ++step) {
         k_current = ttnn_fixed::distributed::ring_shift(k_current, ring.cp_axis, RingShiftDirection::Backward);

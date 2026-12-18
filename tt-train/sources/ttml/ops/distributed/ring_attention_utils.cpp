@@ -17,11 +17,11 @@
 
 namespace ttml::ops::distributed {
 
-ttnn::Tensor slice_seq(const ttnn::Tensor& tensor, uint32_t begin, uint32_t end, std::optional<uint32_t> width) {
+ttnn::Tensor slice_seq(const ttnn::Tensor& tensor, uint32_t begin, uint32_t end) {
     const auto [batch, heads, seq_len, tensor_width] = tensor.logical_shape().to_array_4D();
     TT_FATAL(begin < end && end <= seq_len, "Invalid sequence slice [{}, {}) of length {}", begin, end, seq_len);
     const ttsl::SmallVector<uint32_t> start = {0U, 0U, begin, 0U};
-    const ttsl::SmallVector<uint32_t> stop = {batch, heads, end, width.value_or(tensor_width)};
+    const ttsl::SmallVector<uint32_t> stop = {batch, heads, end, tensor_width};
     const ttsl::SmallVector<uint32_t> step = {1U, 1U, 1U, 1U};
     return ttnn::slice(tensor, start, stop, step);
 }
