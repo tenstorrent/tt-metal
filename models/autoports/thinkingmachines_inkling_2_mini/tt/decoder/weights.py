@@ -28,7 +28,7 @@ def put(mesh, data, *, tile=False):
     return ttnn.to_device(host, mesh)
 
 
-def load(mesh, ckpt, index, *, scaled=False):
+def load(mesh, ckpt, index, *, scaled=False, direct=False):
     w = ckpt.layer(index, experts=None)
 
     def tile(x):
@@ -67,10 +67,15 @@ def load(mesh, ckpt, index, *, scaled=False):
             if x.shape != (4 * count, 1024) or x.dtype != torch.bfloat16:
                 raise ValueError(f"Malformed expert cache {path}")
             # Give the mesh uploader owned storage. A file-backed mapping can block in the PCIe driver.
-            width = 2304 if name == "w13" else 288
-            columns = x.view(-1, 2, 2, 16, 16).transpose(2, 3).contiguous().view(-1, width, 32)
             mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
-            host = ttnn.from_torch(columns, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
+            if direct:
+                # The expert streams use physical 2048-byte pages. Each
+                # cached row already has exactly the four faces in order.
+                host = ttnn.from_torch(x.clone(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+            else:
+                width = 2304 if name == "w13" else 288
+                columns = x.view(-1, 2, 2, 16, 16).transpose(2, 3).contiguous().view(-1, width, 32)
+                host = ttnn.from_torch(columns, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
             params[name] = ttnn.to_device(host, mesh)
         return params
     if scaled:

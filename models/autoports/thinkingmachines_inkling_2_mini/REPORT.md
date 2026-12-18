@@ -1,4 +1,4 @@
-Current item: verify 2, 4 and 8-row fabric payloads | started 2026-12-18 17:21:40 UTC | next: measure per-user speed with tighter batches | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: measure loading already packed expert tiles from owned memory | started 2026-12-18 17:23:16 UTC | next: verify wide activation correction and alignment | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -394,3 +394,7 @@ On CPU, rounding router inputs alone caused 4,965 changed expert sets, 0.01306 K
 ### Intermediate batch sizes
 
 Estimate 0.10 h. TTI showed sustained periods with three active users at ~19 tokens/s/user in a 16-row trace. The B16 trace at short context attributes 16.59 ms to front and MLP mixing alone. Smaller buckets could remove up to 12 ms there at B4 plus a fraction of the ~5 ms TP overhead and attention time. Aim for >24 tokens/s/user at B4. Add 2, 4 and 8-row fabric transfers using two partial faces, retaining the exact ordering for activations and attention. Check all common rows after each sampled layer. These are additional diagnostic shapes. Current serving still selects between 1 and 16.
+
+### Checkpoint traffic during validation
+
+Estimate 0.06 h. The cached two-step uploader takes 1.7–2.7 seconds per physical layer in recent validation runs. Each layer uploads ~2 GiB, nominal 65 ms at 32 GB/s aggregate or 250 ms at 8 GB/s. Avoid CPU untilize and retilize by sending cached 2048-byte pages in row layout after cloning to owned memory. Expect to save ~1 s per physical layer. Compare layer outputs exactly on both weight formats and both expert quantizations. This probe is isolated from serving and uses the usual watchdog.
