@@ -113,7 +113,7 @@ def test_completion(case, mesh_device, device_params):
 @pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Blackhole codec")
 @bench._parametrize(
     [
-        bench.BlockCase("kimi_k3_1", "xy4", 5120),
+        bench.BlockCase("kimi_k3_1", "xy4", 5120, chunks=((0, 0, 2560), (1, 2560, 5120))),
         bench.BlockCase("glm53", "8x4", 2560),
         bench.BlockCase("glm53", "8x4", 5120),
     ]
@@ -123,15 +123,16 @@ def test_model_codec(case, mesh_device, device_params):
     # produces zeros in DRAM, so check the receiver's encoded L1 page directly.
     model = bench.MODELS[case.model]
     ffn = TtMoEBlockFfn(mesh_device, model.cfg, layer_idx=model.layer)
-    block = ffn._block(case.chunk, case.chunk // 2560)
+    block = ffn._block(case.chunk, len(case.chunks) if case.chunks else 1)
+    slots = block.resources.config.split_tokens  # Includes the head's padding for GLM 2,560 on 8×4.
     arena = ttnn.allocate_tensor_on_device(block.arena_spec, mesh_device)
     x = ttnn.from_torch(
-        torch.zeros(1, 1, case.chunk, ffn.dims.routed_width, dtype=torch.bfloat16),
+        torch.zeros(1, 1, slots, ffn.dims.routed_width, dtype=torch.bfloat16),
         device=mesh_device,
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
     chips = mesh_device.get_num_devices()
-    words = torch.zeros(chips, 1, 1, 1, case.chunk // chips, 1 if chips <= 16 else 2, dtype=torch.int32)
+    words = torch.zeros(chips, 1, 1, 1, slots // chips, 1 if chips <= 16 else 2, dtype=torch.int32)
     words[0, ..., 0] = 1 << 1  # Route chip 0's rows to chip 1.
     route = _mesh(mesh_device, words.flatten(-2), ttnn.uint32)
     with check_dispatch_landing(mesh_device, arena, expected_word=0):
