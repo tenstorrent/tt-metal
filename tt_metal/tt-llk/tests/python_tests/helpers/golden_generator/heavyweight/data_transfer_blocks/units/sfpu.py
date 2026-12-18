@@ -116,6 +116,15 @@ class MovMod1(IntFlag):
     FROM_SPECIAL = 8
 
 
+class MadMod1(IntFlag):
+    """SFPMAD's and SFPMUL's modifiers."""
+
+    NEGATE_VA = 1
+    NEGATE_VC = 2
+    INDIRECT_VA = 4
+    INDIRECT_VD = 8
+
+
 class EnccMod1(IntFlag):
     """SFPENCC's modifiers."""
 
@@ -434,6 +443,27 @@ class VectorUnit:
         if AbsMod1(mod1) == AbsMod1.INT:
             value = value.clamp(max=_INT32_MAX)
         self._write(vd, value, self.lane_enabled())
+
+    def sfpmad(self, va: int, vb: int, vc: int, vd: int, mod1: MadMod1) -> None:
+        """SFPMAD: LReg[VD] = LReg[VA] * LReg[VB] + LReg[VC], rounded once to
+        fp32. A denormal input is zero, a product beyond the fp32 range is
+        infinite before the add, and a result below the normal range is a zero
+        of its sign. SFPMUL is the same instruction with VC 9."""
+        mod1 = MadMod1(mod1)
+        if mod1 & (MadMod1.INDIRECT_VA | MadMod1.INDIRECT_VD):
+            raise ValueError("SFPMAD with an indirect VA or VD is not modelled")
+        a, b, c = (flush_to_zero(self.lreg[v]) for v in (va, vb, vc))
+        if mod1 & MadMod1.NEGATE_VA:
+            a = -a
+        if mod1 & MadMod1.NEGATE_VC:
+            c = -c
+        product = a * b
+        product = torch.where(
+            product.abs() >= 2.0**128, product * float("inf"), product
+        )
+        self._write(vd, flush_to_zero(_to_fp32(product + c)), self.lane_enabled())
+
+    sfpmul = sfpmad
 
     def sfpgt(self, vc: int, vd: int, mod1: GtMod1) -> None:
         """SFPGT: whether LReg[VC] is smaller than LReg[VD]. A NaN is

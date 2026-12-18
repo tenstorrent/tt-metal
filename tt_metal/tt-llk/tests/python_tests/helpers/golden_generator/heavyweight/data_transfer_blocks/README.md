@@ -980,6 +980,7 @@ loads, so one call stands for the pair of SFPLOADIs a 32-bit constant takes.
 | `sfpload`, `sfpstore` | Modes SRCB, BF16, FP32, INT32, INT8, UINT8, INT16, UINT16. 4 rows of 8 lanes, even or odd columns by address bit 1. SRCB takes the format Dest holds, and a load has to read that format. A store leaves Dest in its own format, and keeps what that format keeps (below) |
 | `sfploadi`, `sfpconfig` | A constant into an LReg. SFPCONFIG of LReg[11..14], and the reset of LaneConfig |
 | `sfpencc`, `sfpgt`, `sfpmov`, `sfpabs` | Lane predication without the flag stack. SFPMOV without the special sources |
+| `sfpmad`, `sfpmul` | fp32 `a * b + c`, rounded once. Both negate modifiers, no indirect VA or VD |
 | `sfpcast` | Every deterministic mode |
 | `sfpstochrnd` | All three flavours, to nearest even or toward zero, except to FP16A |
 | `sfpnonlinear` | ReLU only |
@@ -994,6 +995,7 @@ The precision rules:
 | Store to UInt16, UInt8 | The low 16 or 8 bits |
 | fp32 to an integer, SFPCAST or SFPSTOCHRND | Round to nearest even, saturate the magnitude, Int8 at [-127, 127] as the register is sign-magnitude. An unsigned result takes the magnitude |
 | SFPSTOCHRND to FP16B | Round to nearest even, and a result below the normal range is zero |
+| SFPMAD | A denormal input is zero, a product beyond the fp32 range is infinite before the add, and a result below the normal range is a zero of its sign |
 
 Anything else raises: stochastic rounding (it needs the PRNG), the flag stack,
 LoadMacro, LaneConfig other than its reset, and the other load and store modes.
