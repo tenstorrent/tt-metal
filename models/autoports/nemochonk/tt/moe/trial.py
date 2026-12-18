@@ -110,6 +110,7 @@ def main():
             "tt.bench",
             "tt.bench_prompt",
             "tt.check_chunks",
+            "tt.check_packed",
             "tt.teacher",
             "tt.moe.check",
             "tt.moe.check_multi",
@@ -159,11 +160,18 @@ def main():
     if not a.dual and (a.decode_phases != 4 or a.source_only):
         p.error("Decode phase and format trials require split expert operands")
     if a.dual:
-        if a.check not in ("tt.moe.check", "tt.moe.check_multi", "tt.bench", "tt.bench_prompt", "serving.accuracy"):
+        if a.check not in (
+            "tt.moe.check",
+            "tt.moe.check_multi",
+            "tt.bench",
+            "tt.bench_prompt",
+            "tt.check_packed",
+            "serving.accuracy",
+        ):
             p.error("Split expert operands need matching kernels throughout the pipeline")
         if a.half_row or a.bank_mode not in (None, 0, 1):
             p.error("Split experts need full activation rows and conventional bank assignment")
-        if a.check in ("tt.bench_prompt", "serving.accuracy") and not (
+        if a.check in ("tt.bench_prompt", "tt.check_packed", "serving.accuracy") and not (
             a.partition
             and a.small_groups == a.group_rows == 32
             and a.phases in (2, 3, 4)

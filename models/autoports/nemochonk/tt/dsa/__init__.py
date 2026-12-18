@@ -103,7 +103,8 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    padded_bitmap = index_mode == "tp_bitmap_pad"
+    ordinal = index_mode == "tp_ordinal"
+    padded_bitmap = ordinal or index_mode == "tp_bitmap_pad"
     if padded_bitmap:
         assert batch == groups == 1 and block_size == 32 and table.shape[-1] <= 32800
         index_mode = "tp_bitmap"
@@ -199,6 +200,8 @@ def bind(
     if padded_bitmap:
         assert tp_digits and bitmap and not stream
         cache_options.extend([("TP_BITMAP_PAD", "1"), ("TP_BITMAP", "1")])
+        if ordinal:
+            cache_options.append(("TP_ORDINAL", "1"))
     elif bitmap:
         assert tp_digits and table.shape[-1] * block_size <= 1048576
         cache_options.append(("TP_BITMAP", "1"))

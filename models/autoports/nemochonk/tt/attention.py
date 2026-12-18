@@ -43,7 +43,11 @@ class Attention:
         # The 6-buffer ring only benefits the deferred B1 reader. Limit
         # the in-flight reads to four irrespective of the staging depth.
         if self.pull_exchange:
-            assert self.projection_schedule == 2 and self.active_index_mode in ("all_digits", "tp_bitmap_pad")
+            assert self.projection_schedule == 2 and self.active_index_mode in (
+                "all_digits",
+                "tp_bitmap_pad",
+                "tp_ordinal",
+            )
             return 6, 4
         return self.single_depth, self.single_credits
 
@@ -51,7 +55,7 @@ class Attention:
     def projection_schedule(self):
         if self.single_projection is not None:
             return self.single_projection
-        return 2 if self.active_index_mode in ("all_digits", "tp_digits", "tp_bitmap_pad") else 0
+        return 2 if self.active_index_mode in ("all_digits", "tp_digits", "tp_bitmap_pad", "tp_ordinal") else 0
 
     index_groups = 4
     batch_mode = 2

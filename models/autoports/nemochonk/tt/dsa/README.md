@@ -2193,3 +2193,22 @@ aligned pilot tails, streaming, no pilot and detachment passed 49172
 rank/offset schedules per configuration plus all starts through 1M.
 Across eight configurations they checked 9579592 published payloads,
 88588024 completed reads and 153518 departures.
+
+#### Replay recorded K/V values through BF16 storage
+
+The optional `--expand-replay` mode requires a replay capture and excludes
+`--compressed`. It isolates the cost of changing storage. It cannot measure
+the accuracy benefit of full-precision incoming K/V. At T512 each chip
+owns 128 queries. A full BF16 gather of 2048 keys and values per query
+has a DRAM floor of 524.29 µs at 512 GB/s, or 1.024 µs/token. The split
+packed path issues two reads of 256 data bytes plus a 64-byte exponent
+group per row, for a 0.640 µs/token floor before conversion.
+
+This test expands each saved pair into BF16 and verifies that repacking
+recovers the original bytes. It verifies every rank's projected K/V
+against the captured live rows before replacing just those columns with
+the expanded values. All previous comparisons of recorded mixed outputs,
+ordered IDs, references, page writes and full cache contents remain.
+The host check took about 0.04 h including implementation. All eight
+811008-prefix captures and 512-row extensions round-tripped exactly,
+covering 6492160 rows and 3531735040 packed bytes.

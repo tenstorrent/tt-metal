@@ -16,6 +16,9 @@ def main():
     parser.add_argument(
         "--shadow-v", action="store_true", help="Protect V and keep three rounded copies per bank for ordered prompts"
     )
+    parser.add_argument(
+        "--pace-output", action="store_true", help="Delay B1 GDP W2 reads until the protected W1 reader finishes"
+    )
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
     parser.add_argument(
         "--short-compact", action="store_true", help="round only active rows of compact GDP with overlapped input"
@@ -44,6 +47,8 @@ def main():
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.pace_output and not (args.protect_v or args.shadow_v):
+        parser.error("--pace-output requires --protect-v or --shadow-v")
     GDP.short_compact = args.short_compact
     GDP.round_compact = args.round_compact or args.short_compact
     if GDP.round_compact:
@@ -57,6 +62,12 @@ def main():
     GDP.bfp8_from = args.first
     GDP.shadow_v = args.shadow_v
     GDP.protect_v = args.protect_v or args.shadow_v
+    GDP.pace_output = args.pace_output
+    if GDP.pace_output:
+        print("Pace B1 GDP W2 reads after protected W1", flush=True)
+        if args.check == "tt.check_mixer" and "--pace-output" not in args.arguments:
+            # This isolated check also has its own per-layer switch.
+            args.arguments.append("--pace-output")
     if GDP.shadow_v:
         print("Ordered mixed GDP with three BFP8_B shadows per bank", flush=True)
     if GDP.protect_v:

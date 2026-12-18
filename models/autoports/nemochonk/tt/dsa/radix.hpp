@@ -382,8 +382,30 @@ inline void distribute(
 #endif
     {
         if constexpr (GROUPS == 1) {
-            for (uint32_t i = 0; i < n; ++i) {
-                words(src)[i] = winner(i);
+#ifdef TP_ORDINAL
+            // In the final merge the 128 candidates arrived in time order.
+            // Mark winning packet offsets, including the kept prefix of ties.
+            if (origin == 0xffffffffu) {
+                const auto packet = words(get_write_ptr(TP_BUFFER) + 1024);
+                uint32_t bits[4] = {};
+                for (uint32_t i = 0; i < n; ++i) {
+                    const auto pos = winner(i);
+                    bits[pos / 32] |= 1u << (pos % 32);
+                }
+                auto out = words(src);
+                for (uint32_t j = 0; j < 4; ++j) {
+                    for (uint32_t mask = bits[j]; mask; mask &= mask - 1) {
+                        const auto pos = 32 * j + __builtin_ctz(mask);
+                        *out++ = packet[2 * pos + 1];
+                    }
+                }
+                ordered_output = false;
+            } else
+#endif
+            {
+                for (uint32_t i = 0; i < n; ++i) {
+                    words(src)[i] = winner(i);
+                }
             }
         } else {
             // Stable partition by original worker. Within each stripe higher
@@ -680,7 +702,11 @@ inline void merge_ranks(uint32_t id, Epoch& epoch) {
         const auto digit = first_digit(key);
         hist[digit] = hist[digit] + 1;
         pairs[2 * i] = key;
+#ifdef TP_ORDINAL
+        pairs[2 * i + 1] = i;
+#else
         pairs[2 * i + 1] = packet[2 * i + 1];
+#endif
     }
     refine(id, 4 * TOPK, epoch, 128, false, true);
 }

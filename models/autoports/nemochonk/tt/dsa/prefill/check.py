@@ -19,6 +19,17 @@ from ..check import cache_rows, compare, extend, pack_cache, projections, unpack
 from . import bind
 
 
+def expand_recorded_kv(packed, projected, prefix):
+    """Replay identical numerical K/V values using ordinary BF16 cache rows."""
+    assert all(torch.equal(pack_cache(rank[:, 1024:1536]), packed[prefix // 2 :]) for rank in projected)
+    rows = torch.empty((2 * len(packed), 512), dtype=torch.bfloat16)
+    for i, chunk in enumerate(packed.split(8192)):
+        expanded = unpack_rows(cache_rows(chunk)).bfloat16()
+        assert torch.equal(pack_cache(expanded), chunk)
+        rows[i * 16384 : (i + 1) * 16384] = expanded
+    return rows
+
+
 def report_scan(events, full):
     """Per-worker costs in microseconds per input token across a 512-row dispatch."""
     tables = events.reshape(-1, 96, 64).long()
@@ -175,7 +186,8 @@ def run(
             lo, hi = prefix * j // 6, prefix * (j + 1) // 6
             ik[lo:hi] = extend(source, hi - lo)
     if replay is not None:
-        assert prefix >= 2048 and compressed and check_transport and prefix % block == tokens % block == 0
+        assert prefix >= 2048 and check_transport and prefix % block == tokens % block == 0
+        assert compressed != replay["expand_kv"]
         assert replay["kv"].shape == (end // 2, 272) and replay["kv"].dtype == torch.int32
         ik = replay["keys"].reshape(end, 128).bfloat16()
         iq = replay["iq"].reshape(tokens, 4, 128).float()
@@ -185,6 +197,11 @@ def run(
         assert torch.equal(projected[0, :, 2240:2244], mix)
         q = projected[:, :, :1024].transpose(0, 1).reshape(tokens, 16, 256).float()
         sample = torch.arange(tokens)
+        if not compressed:
+            kv = expand_recorded_kv(replay["kv"], projected, prefix)
+            projected = projected.clone()
+            projected[:, :, 1024:1536] = kv[prefix:]
+            print("replayed packed values in a BF16 cache with matching live K/V")
         print("replay prefix", prefix, "tokens", tokens, "block", block)
     else:
         print("prefix", prefix, "tokens", tokens, "block", block, "synthetic after", len(q))
@@ -212,7 +229,7 @@ def run(
     pos[0, 0] = prefix
     pos[0, 2] = tokens
     table = F.pad(permutation, (0, 32768 - n if replay is not None else -n % 16)).int()[None]
-    if replay is None:
+    if replay is None or not compressed:
         cache = torch.full((n * block, 512), torch.nan, dtype=torch.bfloat16)
         cache[slots[:prefix]] = kv[:prefix].bfloat16()
     else:
@@ -415,7 +432,7 @@ def run(
         chronological_start = 32768 if early_direct else 2048
         sparse = ids[0][max(0, chronological_start - prefix) : tokens]
         assert (sparse.diff(dim=-1) > 0).all()
-    if replay is None:
+    if replay is None or not compressed:
         cache[slots[live]] = kv[live].bfloat16()
     else:
         cache[slots[prefix::2] // 2] = replay["kv"][prefix // 2 :]
@@ -637,6 +654,7 @@ def check_case(mesh, args, ckpt, path):
     else:
         replay = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
         assert not a.ties and a.block == 32
+        replay["expand_kv"] = a.expand_replay
         assert a.layer is None or replay["layer"] == a.layer
         assert a.prefix is None or replay["prefix"] in a.prefix
         tokens = len(replay["iq"])
@@ -929,8 +947,11 @@ def main():
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--compressed", action="store_true")
+    parser.add_argument("--expand-replay", action="store_true", help="Store recorded K/V values as BF16")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.expand_replay and (a.compressed or not a.replay):
+        parser.error("--expand-replay requires --replay and a BF16 cache")
     if a.scan_epochs:
         assert a.global_cutoff
         a.scan_profile = True

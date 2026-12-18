@@ -258,6 +258,7 @@ def main():
             "tp_stream",
             "tp_bitmap",
             "tp_bitmap_pad",
+            "tp_ordinal",
             "tp_stream_bitmap",
             "tp_dual",
             "tp_pair",
@@ -317,6 +318,7 @@ def main():
         "tp_stream",
         "tp_bitmap",
         "tp_bitmap_pad",
+        "tp_ordinal",
         "tp_stream_bitmap",
     }
     torch.set_num_threads(4)
