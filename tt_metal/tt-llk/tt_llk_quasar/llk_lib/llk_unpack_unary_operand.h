@@ -338,8 +338,10 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
     // between its two banks face by face and the retag only fixes the bank it runs on, so the first two faces after the init, one per bank, run with a retag in
     // front of the clear. A clear does not change a bank's tag and nothing else writes SrcB between this init and the execute calls that follow it, so the
     // later faces run without it. That leans on the init-before-execute contract: an unpack of another op, which could write SrcB packed, programs its own MOP,
-    // so this op needs its init again before its next execute. A retag on every face would not lean on it and costs one row unpack per face. SrcA needs none
-    // (DEST_TO_SRCA), and a 32-bit Dest keeps the dummy NOP and the move, which rewrites the register.
+    // so this op needs its init again before its next execute. A retag on every face would not lean on it and costs one row unpack per face. The retag
+    // takes the output format that unpacker 1 holds, which this init does not set: after an MxFp4 matmul unpacker 1 has to be back on an unpacked format
+    // (llk_unpack_AB_matmul_uninit in the metal API). SrcA needs none (DEST_TO_SRCA), and a 32-bit Dest keeps the dummy NOP and the move, which rewrites
+    // the register.
     constexpr bool CLEARS_SRCB = !EN_32BIT_DEST && reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB && REUSE_OP == EltwiseBinaryType::ELWADD;
     constexpr bool CLEARS_SRCA = !EN_32BIT_DEST && reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA;
 
