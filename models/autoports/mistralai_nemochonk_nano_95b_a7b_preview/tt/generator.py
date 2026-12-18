@@ -14,6 +14,7 @@ Sampling may be split from the model step (vLLM device-grammar contract: forward
 """
 from __future__ import annotations
 
+import gc
 import math
 import os
 import time
@@ -32,6 +33,17 @@ from .model import NemoChonk
 
 VOCAB = ckpt.VOCAB
 INTERIM = os.environ.get("NEMOCHONK_INTERIM_DECODE") == "1"
+# Trace safety (tech_reports/.../TraceCorrectness.md): any buffer allocated after a capture and alive at replay may be
+# overwritten by the trace's transient buffers. Prefill compiles programs per new shape (program-cache buffers) and the
+# snapshot/slot ops allocate, so the decode traces are re-captured whenever the allocation tracker reports a live
+# post-capture buffer for one of them (cheap: no warm-up, programs are cached). Without the tracker
+# (TT_METAL_TRACE_ALLOC_TRACKING unset) every eager device op after a capture forces a re-capture.
+try:
+    from ttnn._ttnn.operations.trace import get_unsafe_tracked_ids, trace_allocation_tracking_enabled
+
+    TRACKING = bool(trace_allocation_tracking_enabled())
+except ImportError:  # pragma: no cover
+    TRACKING, get_unsafe_tracked_ids = False, None
 SAMPLE_ROWS = 32
 DEVICE_GRAMMAR = os.environ.get("NEMOCHONK_DEVICE_GRAMMAR", "1") == "1"
 # Sampler candidates per vocab shard (TTSampling max_top_k). Explicit top_k requests stay <= 32 (the adapter's
@@ -76,6 +88,7 @@ class NemoGenerator:
         self.vshard = VOCAB // self.tp
         self.model = NemoChonk(mesh, max_slots=max_batch, layers=layers)
         self.stats = Counter()
+        self._eager_since_capture = False
         self.tokens = self._dev(torch.zeros(1, 1, 1, SAMPLE_ROWS, dtype=torch.int32), ttnn.uint32)
         self.prefill_tokens = self._dev(torch.zeros(1, 1, 1, SAMPLE_ROWS, dtype=torch.int32), ttnn.uint32)
         self.positions = self._dev(torch.full((max_batch,), -1, dtype=torch.int32), ttnn.int32)
@@ -199,6 +212,7 @@ class NemoGenerator:
     def prefill(self, tokens, starts, ends, slots, page_table, want_logits):
         """Rows at absolute positions; writes last-position logits of rows with want_logits into self.logits
         (row = slot). Returns the list of slots that produced logits."""
+        self._eager_since_capture = True
         self.release_traces_if_needed()
         rows = {}
         for i, slot in enumerate(slots):
@@ -285,6 +299,35 @@ class NemoGenerator:
         ttnn.deallocate(saved_logits)
         self.stats["trace_captures"] += 1
 
+    def _traces(self):
+        return [t for t in (self.model_trace, self.sample_trace, self.sample_trace_grammar) if t is not None]
+
+    def _traces_unsafe(self):
+        if not TRACKING:
+            return self._eager_since_capture
+        if not any(get_unsafe_tracked_ids(self.mesh, t) for t in self._traces()):
+            return False
+        gc.collect()  # tensors kept only by reference cycles
+        return any(get_unsafe_tracked_ids(self.mesh, t) for t in self._traces())
+
+    def ensure_traces(self):
+        """Capture on first use; re-capture when a buffer allocated after the capture is still alive (see TRACKING)."""
+        if INTERIM:
+            return
+        if self.model_trace is None:
+            self.prepare_traces()
+        elif self._traces_unsafe():
+            t = time.perf_counter()
+            grammar = self.sample_trace_grammar is not None
+            self.release_traces()
+            self.model_trace = self._capture(self._model_step)
+            self.sample_trace = self._capture(self._sample_step)
+            if grammar:
+                self.sample_trace_grammar = self._capture(self._sample_step_grammar)
+            self.stats["trace_recaptures"] += 1
+            self.stats["trace_recapture_ms"] += int(1000 * (time.perf_counter() - t))
+        self._eager_since_capture = False
+
     def release_traces_if_needed(self):
         """Prefill runs eager ttnn ops that may allocate: traces stay valid only if nothing they own moves.
         Traces own no allocations here (all persistent), so they are kept."""
@@ -318,7 +361,7 @@ class NemoGenerator:
         """Model step only: logits of every slot land in self.logits (device); nothing is sampled."""
         if INTERIM:
             return self._forward_interim()
-        self.prepare_traces()
+        self.ensure_traces()
         ttnn.execute_trace(self.mesh, self.model_trace, cq_id=0, blocking=False)
         self.stats["decode_steps"] += 1
 
@@ -331,6 +374,7 @@ class NemoGenerator:
             self._sample_step(grammar=grammar)
             self.h_tokens = self._read0(self.tokens).flatten()[: self.B].clone()
         else:
+            self.ensure_traces()
             trace = self.sample_trace_grammar if grammar else self.sample_trace
             ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
         self.stats["device_sampled_steps"] += 1
@@ -368,10 +412,12 @@ class NemoGenerator:
     def remap_slots(self, remap):
         """vLLM slot_remap: new slot i takes old slot remap[i]'s state (GDP state; sampler seeds/params are reloaded
         by the plugin on layout changes)."""
+        self._eager_since_capture = True
         self.model.remap_slots([int(x) for x in remap])
         self.stats["slot_remaps"] += 1
 
     def move_slots(self, moves):
+        self._eager_since_capture = True
         self.model.move_slots({int(k): int(v) for k, v in moves.items()})
 
     # ------------------------------------------------------------------ standalone use (tests, demo)
