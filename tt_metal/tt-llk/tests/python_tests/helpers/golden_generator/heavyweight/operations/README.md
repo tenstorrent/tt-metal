@@ -456,6 +456,16 @@ asymmetric, because the split is indexed by *register*, so the SrcA penalty
 lands on the wrong operand. Wormhole and Blackhole are that case: they split
 `(4, 6)` and their multiplier reaches only 9 of SrcA's 10 mantissa bits.
 
+### Transposed SrcA
+
+`MatmulSpec(math_fidelity, transpose_srcA=Transpose.Yes)` is the kernel's
+`UNPACK_TRANS_FACES`. `_llk_unpack_matmul_` then unpacks every SrcA tile with
+the unpacker's within-face transpose on and the faces in the order 0, 2, 1, 3,
+which transposes each 32x32 tile. SrcA holds B, so each B tile is transposed
+**where it sits** in the grid. That is not `B.T`, and on a non-square grid it
+is not even the same shape. The chain passes `transpose=Transpose.Yes` to B's unpack
+steps and leaves A's alone, because only SrcA can be transposed.
+
 ### Multi-tile operands
 
 `rt_dim`, `ct_dim` and `kt_dim` are the fields of matmul's `MatmulLayout`. A is
