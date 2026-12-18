@@ -214,7 +214,7 @@ def bind_moe(layer, b, site, old, res, out, batch, *, depth=4, pipeline=False, p
                     str(HERE / name) for name in ("multi_route.cpp", "multi_weight.cpp", "multi_traffic.cpp")
                 }:
                     kernel.defines = defines
-        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 16 if pipeline else 8)]
+        sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in range(1, 8)]
         return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
     plan = b.sending_program(build, site, producers, batch, moe=True)

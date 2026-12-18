@@ -113,7 +113,9 @@ void kernel_main() {
             tape.mark(4 + e);
             if constexpr (pairs) {
                 if (e % 2 == 1) {
-                    signal(shortcut, 8 + e / 2);
+                    noc_semaphore_inc(
+                        get_noc_addr(shortcut >> 16, shortcut & 65535, get_semaphore(5 + e / 8)),
+                        1u << (8 * ((e / 2) % 4)));
                 }
             } else {
                 signal(shortcut, 5);

@@ -272,10 +272,7 @@ class MoE:
                             ],
                         )
                     )
-            sems = [
-                ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0)
-                for i in range(1, 13 if self.schedule & 2 else 8)
-            ]
+            sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(1, 8)]
             return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
         program = b.sending_program(build, partial, site, producers)

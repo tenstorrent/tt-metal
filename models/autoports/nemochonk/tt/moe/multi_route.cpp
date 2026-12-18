@@ -78,10 +78,10 @@ void kernel_main() {
         for (uint32_t u = 0; u < batch; ++u) {
 #if NEMO_MOE_PIPELINE
             // A producer may finish the high half first with respect to
-            // another producer. Each 16-bit field has exactly 32 arrivals.
-            auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + u / 2));
-            const uint32_t shift = 16 * (u % 2);
-            while (((*counter >> shift) & 0xffff) != 32) {
+            // another producer. Each 8-bit field has exactly 32 arrivals.
+            auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 + u / 4));
+            const uint32_t shift = 8 * (u % 4);
+            while (((*counter >> shift) & 0xff) != 32) {
                 invalidate_l1_cache();
             }
             for (uint32_t i = 0; i < 24; ++i) {

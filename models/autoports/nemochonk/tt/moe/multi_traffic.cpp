@@ -114,7 +114,7 @@ void kernel_main() {
             }
             tape.mark(4 + u / 2);
 #if NEMO_MOE_PIPELINE
-            noc_semaphore_inc(addr(get_arg_val<uint32_t>(peer_arg), get_semaphore(8 + u / 2)), 1u << (16 * (u % 2)));
+            noc_semaphore_inc(addr(get_arg_val<uint32_t>(peer_arg), get_semaphore(3 + u / 4)), 1u << (8 * (u % 4)));
 #else
             signal(get_arg_val<uint32_t>(peer_arg), 5);
             noc_async_atomic_barrier();

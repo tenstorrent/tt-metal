@@ -66,8 +66,14 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
     for (uint32_t wave = 0; wave < (pairs ? 5u : 1u); ++wave) {
-        auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(pairs ? 8 + wave : 5));
-        noc_semaphore_wait(counter, pairs ? 32 : 320);
+        auto* counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5 + wave / 4));
+        if constexpr (pairs) {
+            while (((*counter >> (8 * (wave % 4))) & 255) != 32) {
+                invalidate_l1_cache();
+            }
+        } else {
+            noc_semaphore_wait(counter, 320);
+        }
         tape.mark(6 + wave);
         for (uint32_t i = 0; i < 24; ++i) {
             notify(i, 5);
