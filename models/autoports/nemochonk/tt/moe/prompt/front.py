@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    projection_ahead = False
     stage_mix = 0
     profile_stalls = False
     pair_tail = False
@@ -50,6 +51,7 @@ class Prompt:
         # window before a sender may reuse another rank's receive slots.
         self.partitioned = Pipeline.partition and (rows > 512 or (rows >= 128 and bool(Pipeline.small_groups)))
         self.panels = rows > 256 or self.partitioned
+        self.prefetch = self.projection_ahead and self.partitioned
         self.helpers = other[1:17] if self.panels else other[1 : 1 + rows]
         assert not self.panels or len(self.helpers) == 16
         self.senders = b.senders[:rows]
@@ -231,6 +233,11 @@ class Prompt:
         if self.fast_projection or self.l1:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_FAST_PROMPT_PROJECTION", "1")]
+        if self.prefetch:
+            assert self.l1
+            for k in ks:
+                if role(k) == "exchange.cpp":
+                    k.defines = [*k.defines, ("NEMO_PROJECTION_AHEAD", "1")]
         if self.l1:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:

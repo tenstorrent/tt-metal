@@ -144,10 +144,12 @@ void kernel_main() {
                     }
 #endif
                     for (uint32_t step = 0; step < 8; ++step) {
-#if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X == 2
-                        // Reserve our cached half before the uncached half.
+#if defined(NEMO_NEIGHBOR_X) && NEMO_NEIGHBOR_X >= 2
+                        // Mode 3 starts both peers on block 0 directly from
+                        // the helpers. Other pairs cache their own half first.
                         // Each CB still receives its K slices in order.
-                        const uint32_t block = step ^ (index % 2);
+                        const bool direct = NEMO_NEIGHBOR_X == 3 && !col && step < 2;
+                        const uint32_t block = direct ? step : step ^ (index % 2);
 #else
                         const uint32_t block = step;
 #endif
@@ -158,7 +160,8 @@ void kernel_main() {
                         cb_reserve_back(cb, 3 * slices);
                         const auto dst = get_write_ptr(cb);
 #ifdef NEMO_NEIGHBOR_X
-                        if (cb == 2 && (col || NEMO_NEIGHBOR_X == 2)) {
+                        const bool from_peer = col || NEMO_NEIGHBOR_X == 2 || (NEMO_NEIGHBOR_X == 3 && block);
+                        if (cb == 2 && from_peer) {
                             if (!col) {
                                 noc_semaphore_wait_min(peer_ready, start / 128 * notifications + block / 2 + 1);
                             }
@@ -209,7 +212,7 @@ void kernel_main() {
                         noc_async_read_barrier();
                         cb_push_back(cb, 3 * slices);
 #ifdef NEMO_NEIGHBOR_X
-                        if (cb != 2 && (block >= 6 || NEMO_NEIGHBOR_X == 2)) {
+                        if (cb != 2 && (block >= 6 || NEMO_NEIGHBOR_X >= 2)) {
                             noc_semaphore_inc(notify, 1);
                             noc_async_atomic_barrier();
                         }

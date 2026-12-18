@@ -190,10 +190,10 @@ class ProjectionPair:
         share = (self.mode >> 27) & 3 if sync.streaming and paired else 0
         rotate = bool(share and self.mode & 536870912 and math.ceil(rows / 128) <= len(layout.assignments))
         if rotate:
-            assert share == 2 and self.mode & 16777216
+            assert share >= 2 and self.mode & 16777216
             assert all(i == b * layout.readers + r for i, (_, b, r, _) in enumerate(layout.assignments))
         if share:
-            assert share <= 2 and self.mode & 524288 and not self.mode & 33554432
+            assert self.mode & 524288 and not self.mode & 33554432
             assert not pair.head_waves
             # W1 and W2 are on disjoint workers in this schedule.
             peers = {b * layout.readers + r: c for c, b, r, _ in layout.assignments}

@@ -1,4 +1,4 @@
-Current item: Measure scan stalls and isolate long-context outliers under recurrent rounding | Started 2026-12-18T07:36:25Z | Next: Integrate the fastest passing prompt kernels and recheck cold accuracy | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Pipeline shortcut gathers for router and latent projection | Started 2026-12-18T07:39:14Z | Next: Compare the critical route plan end time and fused expert latency | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -790,3 +790,9 @@ W1 workers now wait 11–12 µs for results while W2 workers assemble the next l
 07:36 UTC. 1797579206, compact nearest throughout decode and 354369531 in prefill. Short 0.002523/0.004276/97.93%, after 128 0.001380/0.003215/99.44%. Long 0.003210/0.005955/98.96%, agent 0.001985/0.009295/99.61%. Long mean fails. Reject rounded decode, keep original. Paired per-position KL via reference.outliers on 1797576597/1797578671/1797579206 gives 0.010934/0.174071/0.541646 at 32799 and 0.004420/0.003303/0.122189 at 32797. The single 32799 contributes 0.001124 of total 0.003210 on its own. All positions retained in metrics. Similar near-tie sensitivity to expert routing on previous long traces. Compare using the neighbor projection alone and unchanged ordered rounding.
 
 1797579323 fast refinement at synthetic 32768/131072/1048064 measured 7.394/12.089/38.637 µs per token. Agent h estimate 0.08 to profile recurrent waits per 128 rows and compare residual transfer overlap before redesign. Last W1 at 2.02 ms of 2.39, limiting unoverlapped tail improvement to 0.37 ms.
+
+07:39 UTC. 1797579366 tagged index 7.488/13.000/40.959 µs per token at 32768/131072/1048064, slower. 1797579410 peer exchange exact at four BF16 prefixes but also slower than lookahead (7.018 vs 6.808 at 30720).
+
+1797578363 T2048 shared activation movement finishes at 1258–1320 µs, planner finishes 1488. Tilers broadcast the equivalent of 40×2048×6144 bytes off 16 L1 endpoints, 728 µs minimum. Dot products for each output column cost 64 row blocks × 96 K tiles × 64 cycles / 1350 = 291 µs. Overlap the 96-tile fetch for the next 32 rows with the current dot product and pack. Target 130–240 µs earlier route plan. Estimate 0.12 h, include partial-panel and CB placement checks. Keep the first 96 tiles at the same physical address and adjust the W1 output ring for the enlarged buffer.
+
+07:39 UTC. Also try fetching the initial 96 KiB W1 block directly on odd stripes before they cache the next block. Upper bound 3–6 µs × 16 panels ~48–96 µs. Estimate 0.09 h.

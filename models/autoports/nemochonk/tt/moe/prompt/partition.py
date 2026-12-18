@@ -44,7 +44,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     if full:
         cbs.append(raw(workers, 22, 4224))
         for index, other_index, fmt, tile, nbytes, width in [
-            (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), 196608, page),
+            (16, 27, BF16, ttnn.TileDescriptor(ttnn.Tile([m, 32])), 393216 if full.prefetch else 196608, page),
             (1, 26, ttnn.bfloat8_b, ttnn.TileDescriptor(ttnn.Tile([32, 32])), 192 * 1088, 1088),
         ]:
             cbs.append(

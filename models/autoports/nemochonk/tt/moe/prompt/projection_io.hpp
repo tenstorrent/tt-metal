@@ -70,11 +70,15 @@ void distribute(uint32_t index) {
     await_readers((batch - 1) / 128);
 }
 void collect(uint32_t start, uint32_t index) {
-    // CB27 is allocated jointly on the up and down workers. Every reader
-    // reserves exactly its full capacity, so its write pointer is the base.
+    // CB27 is allocated jointly on the up and down workers. In the
+    // two-slot path its alias CB16 is untouched throughout projection.
     cb_reserve_back(27, 96);
     const uint32_t buf = get_write_ptr(27);
+#ifdef NEMO_PROJECTION_AHEAD
+    const uint32_t src = get_write_ptr(16) + (start / 32 % 32) * 6 * 2048;
+#else
     const uint32_t src = buf + (start / 32 % 16) * 6 * 2048;
+#endif
     for (uint32_t t = 0; t < 16; ++t) {
         uint32_t lane = (t + index) % 16;
         uint32_t xy = get_arg_val<uint32_t>(tilers + lane);
@@ -126,8 +130,22 @@ void run() {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)), pass == 1 ? 32 : helpers);
         }
 #endif
+#ifdef NEMO_PROJECTION_AHEAD
+        static_assert(blocks == 1 && role != 0);
+        auto prefetch = [&](uint32_t next) {
+            if (next % 128 == 0) {
+                await_panel(next, 12, 16);
+            }
+            collect(next, index);
+        };
+        prefetch(0);
+#endif
         for (uint32_t start = 0; start < batch; start += blocks * 32) {
-#ifdef NEMO_SHORTCUT_PANELS
+#ifdef NEMO_PROJECTION_AHEAD
+            if (start + 32 < batch) {
+                prefetch(start + 32);
+            }
+#elif defined(NEMO_SHORTCUT_PANELS)
             static_assert(role != 0 && batch <= 2048);
             if (start % 128 == 0) {
 #ifdef NEMO_L1_PROJECTION
@@ -188,7 +206,9 @@ void run() {
             cb_pop_front(30, 6);
             cb_push_back(27, 32 * width);
 #elif defined(NEMO_L1_PROJECTION)
+#ifndef NEMO_PROJECTION_AHEAD
             collect(start, index);
+#endif
 #else
             for (uint32_t b = 0; b < blocks; ++b) {
                 for (uint32_t s = 0; s < stripes; ++s) {

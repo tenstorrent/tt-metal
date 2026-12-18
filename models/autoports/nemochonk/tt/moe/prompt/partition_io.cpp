@@ -20,7 +20,12 @@ constexpr uint32_t lead = MOE_AHEAD;
 #ifdef MOE_PAYLOAD
 // CB16 shares the projection tiles in CB27. W1 outputs use the whole
 // buffer. After projection W2 keeps one immutable column above its ring.
-constexpr uint32_t ring = 196608 / (4 * MOE_GROUP * 64), readers = 96 / k;
+#ifdef NEMO_PROJECTION_AHEAD
+constexpr uint32_t tile_bytes = 393216;
+#else
+constexpr uint32_t tile_bytes = 196608;
+#endif
+constexpr uint32_t ring = tile_bytes / (4 * MOE_GROUP * 64), readers = 96 / k;
 constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
 static_assert(65536 + rows * 64 <= 196608);
 #else
