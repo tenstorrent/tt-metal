@@ -1375,9 +1375,13 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // same time.
     constexpr uint32_t kMaxChunkedKSplit = 8;
     const uint32_t ksplit_requested = program_config.has_value() ? program_config->k_splits : 1;
+    // The reducer merges whole SALAD row groups of the streaming V-matmul height (streaming_qktv_h: 2 whenever
+    // Sq_chunk_t >= 2 and the subblock solver picked 1), so odd Q chunk heights above one tile keep the unsplit path.
+    const bool ksplit_q_height_ok = Sq_chunk_t == 1 || Sq_chunk_t % 2 == 0;
     const bool ksplit_eligible = ksplit_requested > 1 && is_chunked && use_causal_kernel &&
                                  can_use_streaming_compute(fp32_dest_acc_en) && sliding_window_size.value_or(0) == 0 &&
-                                 !use_provided_mask && !use_mask_block_map && !use_mla && num_cores >= 2;
+                                 !use_provided_mask && !use_mask_block_map && !use_mla && num_cores >= 2 &&
+                                 ksplit_q_height_ok;
     const uint32_t ksplit_count = ksplit_eligible ? std::min({ksplit_requested, kMaxChunkedKSplit, num_cores}) : 1;
     const bool ksplit = ksplit_count > 1;
     log_debug(tt::LogOp, "chunked K split: requested {}, using {}", ksplit_requested, ksplit_count);
