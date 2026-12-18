@@ -250,3 +250,9 @@
   positions, 124.5 experts/layer): traced step 51.18 ms vs floor 24.54 ms at that union → **DRAM util 0.48**.
   B=32 at 32K does not fit the KV pool (32 × 32K = 1M tokens > 393K): timed with aliased pages (ALIAS=1); the
   served maximum at 32K is ~12 users.
+- 15:30 shape-stable prefill (prefill agent; 4652b30d1a4, 3e0357d3473): Tp buckets, MoE block-count ladder
+  (pad blocks have sparsity 0 → bit-identical), QSA context buckets from 512, fixed-shape gathers, scratch KV block
+  for padded rows, `Qwen4Prefill.warmup_shapes`. After warm-up, 9 probe requests (new T, routing, slot,
+  continuations) compile 0 programs (was 25–137 each). Warm-up ctx 4096: 2426 programs, 244 s cold. test_prefill on
+  the new default: KL mean 0.063 / p95 0.290 / top-1 0.948 (base 0.074 / 0.306 / 0.929), same-Tp bit-exact.
+  Cost: T=128 0.268 → 0.290 s, T=4096 2.460 → 2.478 s. Unaligned starts (p0 % 64) take the old path, counted.
