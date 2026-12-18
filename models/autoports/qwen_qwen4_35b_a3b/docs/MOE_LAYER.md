@@ -228,6 +228,10 @@ bank with the ReadPipe pattern (trid per block, `depth` blocks in flight). chip0
 | 1 core, BRISC NOC1 + NCRISC NOC0 | 58-63 | 464 |
 | B=1 shape: 3 cores, gate/up 1.25 MB on NOC1 + down 0.63 MB on NOC0 | 51-56 (37.0 us) | 407 |
 
+**Hardware fact (for hardware.md, which lives in the kit):** reads from one DRAM bank over a single NOC cap at about 42-49 GB/s,
+whatever the depth, packet size (2-16 KB) or number of cores. Over both NOCs they reach about 63 GB/s per bank, about 500 GB/s per chip.
+The ~475 GB/s "one reader per bank" figure holds only if the readers use both NOCs.
+
 **Cause.** A bank's reads over one NOC cap at ~42-49 GB/s whatever the depth, packet size or number of cores.
 Both NOCs together reach the bank's ~63 GB/s. The MoE stream put gate/up (2/3 of the bytes) on BRISC's NOC and down
 (1/3) on NCRISC's NOC. `MOE_GU_SPLIT=1` (alternate blocks) only moved the imbalance to the other NOC
