@@ -250,28 +250,32 @@ void kernel_main() {
     const uint32_t w1_end = w1_base + W1_SLOTS * 24 * tb;
     uint32_t w1_wr = w1_base;
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
-    // private scratch after the counts: aligned bucket landing area (CAPR entries), then the expert's full list
+    // private scratch after the counts: aligned bucket landing area (LB x CAPR entries), then the item's list window
     auto* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
     auto* full = scr + 2 * CAPR * LB;
-    uint32_t last_e = 0xFFFFFFFF, n = 0;
-    // list gather of expert e as a state machine (st 1: counts issued, 2: a bucket batch issued, 3: done), so the next
-    // item's gather can ride on the barriers of the current item's W2 reads; each step assumes the reads it issued
-    // before have completed (a barrier in between)
-    uint32_t g_e = 0xFFFFFFFF, g_st = 0, g_k = 0, g_rc = 0, g_at = 0, g_n = 0, g_nb = 0;
-    uint32_t g_cs[LB];
+    // list gather of entries [g_lo, g_hi) of expert e (bucket order = token order) into full[0, g_hi - g_lo), as a
+    // state machine (st 1: counts issued, 2: a bucket batch issued, 3: done), so the next item's gather can ride on
+    // the barriers of the current item's W2 reads; each step assumes the reads it issued before have completed (a
+    // barrier in between). Buckets wholly outside the window are not read.
+    uint32_t g_st = 0, g_k = 0, g_rc = 0, g_off = 0, g_nb = 0, g_e = 0, g_lo = 0, g_hi = 0, g_n = 0;
+    uint32_t g_cs[LB], g_co[LB];
     auto g_issue_batch = [&]() {
         g_nb = 0;
-        for (; g_rc < n_rc && g_nb < LB; ++g_rc) {
+        for (; g_rc < n_rc && g_nb < LB && g_off < g_hi; ++g_rc) {
             const uint32_t c = cnt[g_rc * 16 + g_k];
-            if (c) {
+            if (c && g_off + c > g_lo) {
                 noc_async_read(blist.get_noc_addr(g_rc * E + g_e), cnt_l1 + n_rc * 64 + g_nb * CAPR * 8, c * 8);
-                g_cs[g_nb++] = c;
+                g_cs[g_nb] = c;
+                g_co[g_nb++] = g_off;
             }
+            g_off += c;
         }
         g_st = 2;
     };
-    auto g_start = [&](uint32_t e) {
+    auto g_start = [&](uint32_t e, uint32_t lo, uint32_t hi) {
         g_e = e;
+        g_lo = lo;
+        g_hi = hi;
         const uint32_t ge = ((e + 1) * G + E - 1) / E - 1;
         g_k = e - ge * E / G;
         for (uint32_t rc = 0; rc < n_rc; ++rc) {
@@ -285,9 +289,10 @@ void kernel_main() {
             for (uint32_t rc = 0; rc < n_rc; ++rc) {
                 tot += cnt[rc * 16 + g_k];
             }
-            g_n = tot < LIST_CAP ? tot : LIST_CAP;  // host sizes LIST_CAP >= T
+            g_hi = g_hi < tot ? g_hi : tot;
+            g_n = g_hi > g_lo ? g_hi - g_lo : 0;  // entries in the window (host sizes the window <= LIST_CAP)
             g_rc = 0;
-            g_at = 0;
+            g_off = 0;
             if (g_n == 0) {
                 g_st = 3;
             } else {
@@ -296,50 +301,52 @@ void kernel_main() {
         } else if (g_st == 2) {
             for (uint32_t b = 0; b < g_nb; ++b) {
                 auto* src = scr + b * 2 * CAPR;
-                for (uint32_t i = 0; i < 2 * g_cs[b]; ++i) {
-                    full[2 * g_at + i] = src[i];
+                const uint32_t o = g_co[b];
+                const uint32_t i0 = g_lo > o ? g_lo - o : 0;
+                const uint32_t i1 = g_hi - o < g_cs[b] ? g_hi - o : g_cs[b];
+                for (uint32_t i = i0; i < i1; ++i) {
+                    full[2 * (o + i - g_lo)] = src[2 * i];
+                    full[2 * (o + i - g_lo) + 1] = src[2 * i + 1];
                 }
-                g_at += g_cs[b];
             }
-            if (g_rc < n_rc && g_at < g_n) {
+            if (g_rc < n_rc && g_off < g_hi) {
                 g_issue_batch();
             } else {
                 g_st = 3;
             }
         }
     };
+    bool have_next = false;  // the next item's gather was started during the previous item's W2 reads
     for (uint32_t q = 0; q < ne; ++q) {
 #if PF_PLAN
         const uint32_t e = myplan[1 + 2 * q] & 0xFFFF;
         const uint32_t i_r0 = myplan[1 + 2 * q] >> 16;
         const uint32_t i_rows = myplan[2 + 2 * q];
-        const uint32_t next_e = q + 1 < ne ? (myplan[3 + 2 * q] & 0xFFFF) : 0xFFFFFFFF;
+        const bool more = q + 1 < ne;
+        const uint32_t next_e = more ? (myplan[3 + 2 * q] & 0xFFFF) : 0;
+        const uint32_t next_r0 = more ? (myplan[3 + 2 * q] >> 16) : 0;
+        const uint32_t next_rows = more ? myplan[4 + 2 * q] : 0;
 #else
         const uint32_t e = mine[q];
-        const uint32_t next_e = 0xFFFFFFFF;
+        const uint32_t i_r0 = 0, i_rows = LIST_CAP;
+        const bool more = false;
+        const uint32_t next_e = 0, next_r0 = 0, next_rows = 0;
 #endif
         t0 = wall();
-        if (e != last_e) {
-        last_e = e;
-        if (g_e != e) {
-            g_start(e);
+        if (!have_next) {
+            g_start(e, i_r0, i_r0 + i_rows);
         }
+        have_next = false;
         while (g_st != 3) {
             noc_async_read_barrier();
             g_step();
         }
-        n = g_n;
-        if (n == 0) {
+        if (g_n == 0) {
             continue;
         }
         tk[10] += 1;
-        }  // list gathered
         tk[1] += wall() - t0;
-#if PF_PLAN
-        const uint32_t c_lo = i_r0, c_hi = i_r0 + i_rows;
-#else
-        const uint32_t c_lo = 0, c_hi = n;
-#endif
+        const uint32_t c_lo = g_lo, c_hi = g_lo + g_n;  // full[] holds entries [g_lo, g_lo + g_n)
         tk[9] += c_hi - c_lo;
         const uint32_t ebase = w_addr + e * expert_stride;
         for (uint32_t r0 = c_lo; r0 < c_hi; r0 += MT_MAX * 32) {
@@ -347,7 +354,7 @@ void kernel_main() {
             const uint32_t rows = (c_hi - r0) < MT_MAX * 32 ? (c_hi - r0) : MT_MAX * 32;
             const uint32_t mt = (rows + 31) / 32;
             tk[8] += 1;
-            auto* ent = full + 2 * r0;
+            auto* ent = full + 2 * (r0 - c_lo);
             cb_reserve_back(cb_list, 1);
             auto* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_list));
             list[0] = rows;
@@ -450,10 +457,11 @@ void kernel_main() {
                                        h >> 2, ebase + (h & 3) * unit_bytes + (24 + 4 * nb) * tb), d, 4 * tb);
 #endif
                 }
-                if (r0 + MT_MAX * 32 >= c_hi && next_e != 0xFFFFFFFF && next_e != e) {
+                if (r0 + MT_MAX * 32 >= c_hi && more) {
                     // the current item's list is consumed (list page, x rows, weights tiles): prefetch the next one
                     if (nb == 0) {
-                        g_start(next_e);
+                        g_start(next_e, next_r0, next_r0 + next_rows);
+                        have_next = true;
                     } else {
                         g_step();
                     }

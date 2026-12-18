@@ -299,7 +299,7 @@ def moe_prefill_v1(w: MoEWeights, g, u, return_debug=False):
 
 
 # ===================================================================================== v2: routing on device, no plan
-MT2 = 6  # row tiles per chunk (192 rows); L1 ~1.1 MB at T = 8192
+MT2 = int(os.environ.get("NEMO_MOE_MT", "6"))  # row tiles per chunk (192 rows at 6)
 PLAN_MAXI = 30  # work items per core at most (prefill_moe_reader.cpp plan)
 PLAN_A = int(os.environ.get("NEMO_MOE_PLAN_A", "6"))  # item cost = max(A, row tiles) + 1: the weight read in row tiles
 
@@ -383,7 +383,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
     crs = merged_crs(cores)
     (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM, CB_PLAN, CB_TK) = range(12)
-    list_cap = T
+    list_cap = MT2 * 32  # the reader gathers one work item's window of an expert's list (<= MT2 row tiles)
     capr = router_layout(T, G)[0]
     # load-balanced plan (prefill_moe_reader.cpp PF_PLAN): [G][16] totals | [G][TE] table | items scratch
     max_items = L.E + math.ceil((L.TOPK * T / 32 + L.E) / MT2) + 1
@@ -396,7 +396,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
         _cbd(crs, CB_WT, ttnn.float32, 4096, 2 * MT2, [32, 32]),  # double-buffered: next chunk's gather overlaps
         _cbd(crs, CB_W1, wdt, tb, 3 * L.K_TILES, [32, 32]),  # 3 units: 2 reads in flight + 1 in compute
         _cbd(crs, CB_W2, wdt, tb, 256, [32, 32]),  # 2 n-blocks: reads overlap the compute
-        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 32 * capr * 8 + list_cap * 8, 1),  # counts, 32 landing slots, list
+        _cbd(crs, CB_CNT, ttnn.uint32, n_rc * 64 + 32 * capr * 8 + list_cap * 8, 1),  # counts, 32 landing slots, window
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
