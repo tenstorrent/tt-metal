@@ -84,7 +84,7 @@ def run(
         )
     else:
         _, history, state, _, _, _ = fixtures(w, gold["attention_input"], pos.tolist())
-        layer.stage.depth = depth
+        layer.stage.batch_depth = depth
         layer.stage.striped = striped
         layer.stage.flush_cols = flush_cols
         layer.stage.routing = (upload(mesh, lanes), upload(mesh, positions))

@@ -79,7 +79,7 @@ def run(mesh, args):
             if args.batch_rebalance:
                 layer.stage.batch_rebalance = True
             if args.gdp_depth is not None:
-                layer.stage.depth = args.gdp_depth
+                layer.stage.batch_depth = args.gdp_depth
             if args.gdp_state_vc is not None:
                 layer.stage.state_vc = args.gdp_state_vc
             if args.gdp_reset_vc is not None:

@@ -1205,3 +1205,41 @@ even at identical logical capacity.
 layout and the T128/129 boundary. Separate isolated checks of the suffix
 calculation covered both tensor widths, the ordinary and directed modes,
 and a later-layer mode override. Device qualification remains separate.
+
+### HTTP timing controls
+
+Budget and actual 0.07 agent hours. This CPU-only check is separate from
+the launcher, grading and device tests. Run the modules from the model
+package with the saved sweep directories. For example,
+
+```sh
+python -m models.autoports.nemochonk.serving.proxy "$M"/.work/1797609147-* \
+    --users 16 --backtest "$M"/.work/1797613888-*
+python -m models.autoports.nemochonk.serving.proxy "$M"/.work/1797613888-* \
+    --users 16 --prefill-ms 326
+```
+
+Each wave must have complete client timings, one cold prompt step, full
+decode occupancy, device sampling, contiguous contexts and matching
+Prometheus counts. The control preserves the baseline client time outside
+the adapter prefill, the difference between each post-first-token interval
+and the adapter submission interval, and the remaining tail of each
+concurrent wave. Supply `--submission-ms` for a projected change to that
+interval. Each estimate assumes these overheads stay fixed. This rules
+out using it to estimate long staggered admissions or an altered
+scheduler. The recorded settings help identify changes to that assumption.
+
+Using the second run's adapter timings alone to predict its HTTP times
+from 1797609147 yielded the following errors against 1797613888. The
+two runs also differed in coalescing delay and expert storage.
+
+| Users | TTFT error (ms) | Post-first step error (ms) | Wall error (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | −0.57 | −0.0084 | −1.61 |
+| 16 | −8.84 | +0.0131 | −7.06 |
+
+The control rejected the fragmented B16 waves of 1797612128. The second
+example is hypothetical. A 326 ms adapter prefill and unchanged B16
+submission rate imply a 354.34 ms client TTFT and 652.44 aggregate
+tokens/s over the wave. Only an actual HTTP run qualifies for reporting.
+109 CPU checks passed including malformed, interrupted and partial waves.

@@ -48,7 +48,10 @@ def bind_mixer(layer, b, site, res, out, batch):
         schedule = 97 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
     probe_vc = overlap and batch == 16
     release = getattr(stage, "direct_release", 0) if overlap and batch == 16 else 0
-    state_vc = getattr(stage, "state_vc", -1) if probe_vc else -1
+    # Full BF16, B16 only. Pair the six-deep weights with state reads
+    # on independent channels. Depth six on inherited channels regresses.
+    six_deep = rebalance and schedule == 97 and batch == 16
+    state_vc = getattr(stage, "state_vc", 5 if six_deep else -1) if probe_vc else -1
     reset_vc = [("NEMO_RESET_VC", "1")] if probe_vc and getattr(stage, "reset_vc", False) else []
     defer_w2 = bool(schedule & 1 and rebalance)
     pace = bool(schedule & 1 and protected)
@@ -87,7 +90,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     early = None
     profile = (stage.index_timing if sparse else getattr(stage, "batch_profile", None)) if batch == 16 else None
     timing = [("NEMO_PROFILE", str(profile.buffer_address()))] if profile is not None else []
-    depth = 4 if sparse else stage.depth
+    depth = 4 if sparse else getattr(stage, "batch_depth", 6 if six_deep else stage.depth)
     assert 3 <= depth <= 15
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
     order = workers.assignments
