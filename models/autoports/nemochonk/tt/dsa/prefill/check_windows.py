@@ -119,6 +119,7 @@ def check(mesh, ckpt, args):
             pair.stage.split_kv = False
             pair.stage.kv_pairs = False
             pair.stage.split_direct = False
+            pair.stage.split_suffix = False
             pair.stage.short_direct = False
             pair.stage.windows384 = False
             pair.stage.long_shards = None

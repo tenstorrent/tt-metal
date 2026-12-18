@@ -1,4 +1,4 @@
-Current item: Enable delayed B16 GDP state writes after 716800 identical route IDs | Started 2026-12-18T15:35:15Z | Next: Verify prompt projection and dual arithmetic replays | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Split short-table attention suffix selection across both movers | Started 2026-12-18T15:37:49Z | Next: Measure weight suppression in full T4096 pipeline | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1317,3 +1317,11 @@ BFP8_B exact layout two-phase arithmetic, estimate 0.07 h. CPU packed test 50,33
 B1 tagged histogram phases in 1797602518 L5 C32768 median 7.24 µs, max 13.39 µs including straggler waits. The minimum for three exchanges of 64 counters at one load per cycle is 0.142 µs per round. Pair the checks to remove half the loop branches, and rotate sends by worker ID to stagger arrivals. All 64 counters still carry independent validity bits. Estimate 0.08 h, target 1–2 µs/layer with unchanged order and exact output.
 
 15:35 UTC. 1797607993 3489edc2b8 at B16, paired state and gather 5/13/21/29 L0 134.747/137.078/135.630/136.505, L70 134.905/137.292/135.568/135.566 µs. Retain 5. 1797608019 on this commit matched 716800/716800 route IDs to 1797598699. Activate schedule 33 on the tiled 8-row overlap layout, no effect on smaller batches. Stage GDP C32768 feedback dropped from 4.2725 to 4.0453 ms. Step time fell from 23.6360 to 23.3569 ms at 4096 and 24.7323 to 24.4512 at 32768. Estimate 0.04 h. At 56c92035c6 CPU tests 137/137 across serving and TT helper code, 7/7 image manifest tests.
+
+15:36 UTC. Estimate 0.10 h to price T4096 repeated expert grouping without delaying ordered sum completion. On L5 at 1797607945 the first and last sum panels started at 3999 and 9799 µs, while projection dispatch began around 1800 and W2 finished at 9573. A 32-row tile over 4096×10 routes gave 1517 groups, 510 distinct. A perfect reschedule could avoid 1007 × 1,671,168 B per chip or 3.29 ms. Need an upper bound including loss of overlap. At T2048 a window sort did not justify its delayed panels in earlier work. Recheck given the new T4096 layout and measured slack by panel.
+
+15:38 UTC. 1797608113 56c92035c6 recent eight-block histograms 36.137 µs/token at 811008 vs 36.483 at four, ~0.35 µs improvement. 1797608165 6402bee29b paired output/input exact with normalized values, residuals and all caches at T4096 and P0/2048/12288/28672. 9948/12320/15850/21233 µs vs 10824/13163/16714/22109 for prior local-index4. Implied saving ~55 ms at 32K. Combine with interleave and local index 4.
+
+CPU group_order.py at 28×4096 rows found 1534.96 groups per layer, mean 1087.11 repeats. Within 128 rows, 115.61 repeats potentially reusable, estimated 69 µs gain at 170 µs sum panel time. Within 256 rows, 236.07 repeats but estimated 28 µs loss after delayed delivery of the first panel. At 512, 405.18 repeats but a 267 µs loss. The full read bandwidth credit would instead allow 377/570/550 µs gains, so remeasure the exposed weight cost at T4096.
+
+At P32768, 1797607711 T4096 suffix ~908 ms vs ~636 ms for the last cold chunk. Split the suffix selector between two movers. A 384-row window reads at least 201 MB/chip at this point, a 393 µs floor. Observed excess 8.24 µs/token/layer. Target 2–4 µs saving above 32K, estimate 0.2 h. CPU comparison 21,382,066 scores. Exercise the 32K transition within and across windows and the final 128K section.

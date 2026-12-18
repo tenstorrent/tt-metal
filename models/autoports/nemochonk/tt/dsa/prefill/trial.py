@@ -92,6 +92,7 @@ def main():
         "split_kv",
         "kv_pairs",
         "split_direct",
+        "split_suffix",
         "short_direct",
         "windows384",
         "split_merge",

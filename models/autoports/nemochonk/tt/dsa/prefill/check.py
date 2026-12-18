@@ -111,6 +111,7 @@ def run(
     split_kv,
     kv_pairs,
     split_direct,
+    split_suffix,
     short_direct,
     prefetch_index,
     scan_profile,
@@ -314,6 +315,7 @@ def run(
         adaptive_compact=adaptive_compact,
         paired_counts=paired_counts,
         parallel_select=parallel_select,
+        split_suffix=split_suffix,
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
         share_short=share_short,
@@ -384,7 +386,7 @@ def run(
             detail = data[:, 7:16] / data[:, 1:2] / 1350
             print("microseconds per core per query, concurrent counters")
             print(
-                "key reserve / issue / barrier / odd wait / consume / release / even wait / consume / return"
+                "key reserve / issue / barrier / NCRISC wait / consume / release / BRISC wait / consume / return"
                 if short_direct
                 else "key reserve / issue / barrier / score wait / consume / cutoff / refine BRISC / refine NCRISC / return"
             )
@@ -651,7 +653,14 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
-    if a.paired_counts or a.sample_threshold or a.fast_compact or a.third_direct or (a.paired and a.screen_rows):
+    if (
+        a.split_suffix
+        or a.paired_counts
+        or a.sample_threshold
+        or a.fast_compact
+        or a.third_direct
+        or (a.paired and a.screen_rows)
+    ):
         a.check_transport = True
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4
@@ -737,6 +746,7 @@ def check_case(mesh, args, ckpt, path):
                 a.split_kv,
                 a.kv_pairs,
                 a.split_direct,
+                a.split_suffix,
                 a.short_direct,
                 a.prefetch_index,
                 a.scan_profile,
@@ -864,6 +874,7 @@ def main():
     parser.add_argument("--block-qk", action="store_true")
     parser.add_argument("--kv-pairs", action="store_true")
     parser.add_argument("--split-kv", action="store_true")
+    parser.add_argument("--split-suffix", action="store_true")
     parser.add_argument("--split-direct", action="store_true")
     parser.add_argument("--short-direct", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")

@@ -101,6 +101,7 @@ def bind(
     split_kv=False,
     kv_pairs=False,
     split_direct=False,
+    split_suffix=False,
     prefetch_index=False,
     scan_profile=False,
     scan_epochs=False,
@@ -568,6 +569,11 @@ def bind(
         row, trace = probe
         assert 0 <= row < tokens and trace.shape[-1] == 128
         cache_options.append(("PROBE_INDEX", str(row)))
+    if split_suffix:
+        assert short_direct and split_direct and parallel_select and compact and own_queries
+        assert tokens == 384 and n == 96 and queries == shards == 4
+        assert not (multicast_index or paired or peer_index or burst or tagged_index or split_index)
+        cache_options.append(("SPLIT_SUFFIX", "1"))
     if short_direct:
         assert own_queries and ((queries == 2 and shards in (2, 4)) or queries == shards == 4) and not direct
         cache_options.extend([("SHORT_DIRECT", "1"), ("DIRECT_MERGE", "1")])

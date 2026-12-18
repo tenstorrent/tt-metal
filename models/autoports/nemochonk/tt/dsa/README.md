@@ -1982,3 +1982,36 @@ ran 96 groups of 12 processors through four checkpoint broadcasts
 with 21318439 keys. Each threshold was shared, conservatively bounded
 and retained survivors in input order. Device tests must additionally
 compare the final selected IDs, attention outputs and integrated caches.
+
+### Split compact suffix scans on 384-row windows
+
+Estimate 0.20 h, through CPU checks 0.08 h. In 1797607711 the
+4096-row chunk ending at 32768 took 0.636 s. The next chunk took
+0.908 s, an increase equivalent to 8.3 µs per token per DSA layer.
+At 32768 keys, scanning 24 groups per chip at 256 bytes per key
+costs at least 393 µs per 384-row window at 512 GB/s. Each worker
+scores 256 pages at 256 cycles of HiFi4 matrix work per page, a
+49 µs floor. Above 32768 a single processor used to compact all
+four rows on its own. Splitting that work could save 2–4 µs per
+token on a 384-row window. These windows cover 1536/2048 and
+3840/4096 rows of the respective chunks.
+
+With `--split-suffix`, after position 32768 BRISC retains rows 0–1
+and NCRISC takes rows 2–3. Each processor consumes the same score
+tile through the existing pair of LOGITS descriptors. Both retain
+the exact per-row pass order, including all tie breaks. BRISC has
+the first 72 KiB of CUTOFF for counts and scratch. NCRISC uses
+80–128 KiB for its own histogram, 2048 selected IDs and up to
+8192 candidate positions. The upper 128 KiB holds score rows 2–3.
+Each row has its original private 8 KiB ID slot. BRISC waits for
+the existing semaphore 4 before packing and merging. No additional
+CB, semaphore or launch is needed. Short windows retain direct
+even/odd selection with one mode branch. Groups with fewer than
+four valid queries retain their original single-processor path.
+
+A concurrent host harness compared 21382066 scores across 1120
+per-shard rows, including partial and full groups, lengths from
+32769 through 262143, signed zero, tied and monotone scores.
+All selected sets matched a stable CPU sort. The hash over both
+scores and ordered IDs was identical for one processor, two
+processors and two with interleaved direct rows enabled.

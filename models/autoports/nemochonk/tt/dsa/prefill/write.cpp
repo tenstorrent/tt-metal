@@ -297,11 +297,28 @@ inline void index(
 #endif
         const auto begin = stamp();
         const auto previous = perf.selection;
+#ifdef SPLIT_SUFFIX
+        // NCRISC owns rows 2 and 3 for each complete compact scan.
+        const auto split = nr == 4;
+        const auto local_rows = split ? 2u : nr;
+#else
+        constexpr bool split = SPLIT_INDEX_ROWS;
+        const auto local_rows = split && nr > 4 ? 4u : nr;
+#endif
 #ifdef SAMPLE_THRESHOLD
         pilot_bound<0>(id, origin + first + nr, nr, threshold, [](uint32_t, uint32_t) {});
 #endif
+#if defined(SPLIT_SUFFIX) && defined(SHORT_SCAN)
+        uint32_t wait = 0;
+#endif
         for (uint32_t k = 0; k < end; k += 32) {
+#if defined(SPLIT_SUFFIX) && defined(SHORT_SCAN)
+            const auto before = stamp();
+#endif
             cb_wait_front(LOGITS, 1);
+#if defined(SPLIT_SUFFIX) && defined(SHORT_SCAN)
+            wait += stamp() - before;
+#endif
             invalidate_l1_cache();
 #ifdef SCREEN_ROWS
             const auto wanted =
@@ -311,7 +328,7 @@ inline void index(
                 k + 32 < end && k + 32 <= first + 1 ? screen<0>(get_read_ptr(LOGITS), threshold)
                                                     : ~0u;
 #endif
-            for (uint32_t r = 0; r < nr && (!SPLIT_INDEX_ROWS || r < 4); ++r) {
+            for (uint32_t r = 0; r < local_rows; ++r) {
 #ifdef SCREEN_ROWS
                 const auto bands = screened_bands(wanted, r);
                 if (!bands) {
@@ -345,7 +362,12 @@ inline void index(
             share_cutoff<0>(get_arg_val<uint32_t>(0), k + 32, origin + first + nr, nr, sizes, threshold);
 #endif
         }
-        if constexpr (SPLIT_INDEX_ROWS) {
+        if (split) {
+#if defined(SPLIT_SUFFIX) && defined(SHORT_SCAN)
+            auto timing = words(get_read_ptr(INFO) + 1024);
+            timing[6] = wait;
+            timing[7] = stamp() - begin - wait;
+#endif
             auto done = words(get_semaphore(4));
             noc_semaphore_wait(done, 1);
             noc_semaphore_set(done, 0);
@@ -768,7 +790,7 @@ void kernel_main() {
 #endif
             for (uint32_t j = 0; j < 8; ++j) {
 #ifdef SHORT_SCAN
-                const bool recorded = sparse && split_direct(start + mine + owned, owned);
+                const bool recorded = sparse && split_scores(start + mine + owned, owned);
 #else
                 const bool recorded = sparse && !s.early;
 #endif

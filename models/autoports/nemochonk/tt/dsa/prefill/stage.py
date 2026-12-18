@@ -104,6 +104,7 @@ class DSA:
     split_kv = True
     kv_pairs = False
     split_direct = True
+    split_suffix = False
     short_direct = True
     windows384 = True
     long_shards = None
@@ -257,6 +258,7 @@ class DSA:
                 split_kv=self.split_kv and owned,
                 kv_pairs=self.kv_pairs and owned and self.cache[2].shape[-1] == 272,
                 split_direct=self.split_direct and (direct or parallel),
+                split_suffix=self.split_suffix and parallel and compact,
                 parallel_select=self.parallel_select and parallel,
                 dual_sender=self.dual_sender and (parallel or (owned and (queries, shards) == (8, 6))),
                 fast_scatter=self.fast_scatter and parallel,

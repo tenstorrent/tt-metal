@@ -367,10 +367,19 @@ void kernel_main() {
             };
 #endif
 #ifdef SPLIT_DIRECT
+#ifdef SPLIT_SUFFIX
+            static_assert(QUERIES == 4 && SHARDS == 4 && ID_SLOTS == 4 && TOKENS == EPOCH && CHUNK == 14336);
+            const bool suffix = end > 32768;
+            const bool both = split_scores(end, nr);
+            uint32_t threshold[2] = {};
+            Counters counters;
+#else
+            constexpr bool suffix = false;
             const bool both = SPLIT_INDEX_ROWS ? s.early : split_direct(end, nr);
+#endif
             const auto hist = get_read_ptr(CUTOFF);
             uint32_t odd_sizes[2] = {};
-            if (both) {
+            if (both && !suffix) {
                 clear(hist + 8192);
                 clear(hist + 24576);
             }
@@ -387,6 +396,37 @@ void kernel_main() {
                 stall += ready - before;
 #endif
                 invalidate_l1_cache();
+#ifdef SPLIT_SUFFIX
+                if (suffix) {
+                    // The first mover uses at most 32+8+32 KiB of
+                    // CUTOFF. Give this selector its own histogram
+                    // and 40 KiB of scratch just before score row 2.
+                    constexpr uint32_t base = 80 * 1024;
+                    static_assert(4 * 8192 + TOP * 4 + 8192 * 4 <= base);
+                    static_assert(base + 8192 + TOP * 4 + 8192 * 4 <= 131072);
+                    for (uint32_t j = 0; j < 2; ++j) {
+                        const auto r = j + 2;
+                        consume(
+                            r,
+                            k - lo,
+                            start + i - lo,
+                            hi - lo,
+                            hist + 131072 + j * 65536,
+                            get_read_ptr(IDS) + r * TOP * 4,
+                            hist + base,
+                            hist + base + 8192,
+                            get_read_ptr(SECOND_LOGITS),
+                            odd_sizes[j],
+                            threshold[j],
+                            counters);
+                    }
+                    cb_pop_front(SECOND_LOGITS, 1);
+#ifdef SHORT_SCAN
+                    consume_time += stamp() - ready;
+#endif
+                    return;
+                }
+#endif
                 const auto scores = words(get_read_ptr(SECOND_LOGITS));
                 const auto odd_row = [&](uint32_t j) {
 #ifdef SHORT_DIRECT
@@ -695,7 +735,7 @@ void kernel_main() {
                 const auto gate = words(get_semaphore(4));
                 noc_semaphore_set(gate, 1);
 #ifdef PARALLEL_SELECT
-                if (start + i + id % SHARDS >= TOP) {
+                if (!suffix && start + i + id % SHARDS >= TOP) {
                     parallel_select<false>(id, start + i, get_read_ptr(IDS));
                 }
 #elif !defined(SHORT_DIRECT)

@@ -16,6 +16,15 @@ constexpr bool split_direct(uint32_t count, uint32_t rows) {
     return false;
 #endif
 }
+constexpr bool split_scores([[maybe_unused]] uint32_t count, uint32_t rows) {
+#ifdef SPLIT_SUFFIX
+    // Short requests use the existing even/odd direct selector.
+    // On longer requests both consumers compact independent rows.
+    return rows == 4;
+#else
+    return SPLIT_INDEX_ROWS || split_direct(count, rows);
+#endif
+}
 constexpr uint32_t MERGE_READY = 37, MERGE_DONE = 38;
 constexpr uint32_t SECOND_LOGITS = 34, K_BLOCK = 35, SECOND_DATA = 36;
 constexpr uint32_t PITCH = QUERIES == 8 ? 8 : 4;

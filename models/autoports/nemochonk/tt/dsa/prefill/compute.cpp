@@ -579,7 +579,7 @@ void kernel_main() {
 #ifdef SAMPLE_THRESHOLD
             rank_scores(s.hi - s.lo + sample_keys(end, s.count), true);
 #else
-            rank_scores(s.hi - s.lo, SPLIT_INDEX_ROWS || split_direct(end, s.count));
+            rank_scores(s.hi - s.lo, split_scores(end, s.count));
 #endif
 #endif
         }
