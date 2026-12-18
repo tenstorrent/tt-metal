@@ -1,6 +1,6 @@
 # Qwen/Qwen4-35B-A3B on p300 (1×2 Blackhole, TP=2)
 
-**Status:** current: decode generator (state, embedding, layer chain, trace) | started 2026-12-18T09:07Z | next: MoE layer half (subagent), QSA layer (subagent), vLLM adapter | decode DRAM util @ b1/32K: n/a
+**Status:** current: GDN layer re-verification after hang fix, then decoder chain layers 0–2 | started 2026-12-18T10:57Z | next: QSA integration, whole-model decode trace, vLLM adapter (subagent, started 10:59Z) | decode DRAM util @ b1/32K: n/a (no whole-model step yet)
 
 (Full report is filled in as the run progresses.)
 
@@ -109,3 +109,7 @@
   table preloaded in RAM (~28 s at start); from mmap cold ~70 ms/step, so serving preloads.
 - LM head module tt/fused/lmhead.py (LmHead class); decoder tt/fused/decoder.py chains all programs (two traces per
   step around the PLE upload).
+- 09:53–10:50 lost to a self-inflicted hang: a scripted global replace (`idx + NPROJ * i` → `proj_n(idx, i)`) also
+  rewrote proj_n's own body into infinite recursion; every RISC overflowed its stack. Bisect runs (b|a path off, L1
+  margin measured at 184 KB, unpack-to-dest off, bf16 hyper state) excluded the other suspects before a diff review
+  found it. Lesson applied: review the full diff of scripted edits before the device run.

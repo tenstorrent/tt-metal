@@ -10,3 +10,6 @@
 | GDN attn half speed: conv to proj cores, builder module, trace test, user step v2 | 08:40 | 09:07 | 1.5 | 0.45 | conv move −31k ticks (exp −34k); v2 step −2k/user (exp −7k: unpack-bound, not pack) |
 | subagent: fused MoE stage | 08:00 | 09:00 | 3.0 | 3.3 (agent clock) | B=1 2.0×, B=32 1.30× floor |
 | subagent: final mixer + LM head + device sampler | 08:00 | 09:00 | 3.0 | 1–2 | B=1 1.15×, B=32 1.34× floor |
+| integration prep: device embedding, b|a bf16 (precision), fp32 hyper state, decoder module, commit.sh fix | 09:10 | 10:50 | 2.0 | 1.7 | ~1 h of it lost to a proj_n self-recursion hang (bisect) |
+| subagent: MoE layer half + fp32 hyper | 09:10 | 10:20 | 3.0 | 2.3 | B=1 2.8×, B=32 1.47× floor |
+| subagent: LmHead module, PLE program, fp32 hyper, PLE split | 09:10 | 10:29 | 3.0 | 2.3 | PLE 2.4×; LmHead B=32 found at 1.7 ms (scan) |
