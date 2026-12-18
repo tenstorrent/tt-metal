@@ -246,3 +246,7 @@
   forced:0 0.0054, forced:128 0.0169 (pre-regression level). QSA speed: B=1 4K 278 → 269 µs (HC mix v2, packed
   all-reduce, radix-round multicast), B=1 32K 341 → 301 µs; B=32 selected-chunk loop is bound by small (128 B) DRAM
   reads (~3 ns/request + 4.3 µs/MB ≈ 36 GB/s) → read coalescing next. QSA active-slot mask in (MASKCHK).
+- B=32 4K with realistic routes (time_decoder ROUTES=text: MoE forced to fp32 routes of 32 random acc_text
+  positions, 124.5 experts/layer): traced step 51.18 ms vs floor 24.54 ms at that union → **DRAM util 0.48**.
+  B=32 at 32K does not fit the KV pool (32 × 32K = 1M tokens > 393K): timed with aliased pages (ALIAS=1); the
+  served maximum at 32K is ~12 users.
