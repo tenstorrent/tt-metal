@@ -22,6 +22,8 @@ void kernel_main() {
     uint32_t head = get_arg_val<uint32_t>(4);
     uint32_t first = get_arg_val<uint32_t>(5);
     uint32_t rows = get_arg_val<uint32_t>(6);
+    const uint32_t slot = get_arg_val<uint32_t>(7) * 6 + head;
+    const bool fresh = get_arg_val<uint32_t>(8) == 0;
     cb_reserve_back(23, 3);
     cb_reserve_back(24, 4);
     cb_reserve_back(29, 10);
@@ -54,7 +56,7 @@ void kernel_main() {
     cb_push_back(24, 4);
     auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(p);
 #ifdef FUSED_PROJ
-    await_input(7);
+    await_input(9);
 #endif
     for (uint32_t start = first * 8; start < rows; start += groups * 8) {
         uint32_t valid = rows - start < 8 ? rows - start : 8;
@@ -69,7 +71,10 @@ void kernel_main() {
             noc_async_read_barrier();
         }
         for (uint32_t i = 0; i < 3; ++i) {
-            auto addr = start ? projected.get_noc_addr((start - 3 + i) * 6 + head) : hist.get_noc_addr(head) + i * 1408;
+            if (fresh && start == 0) {
+                continue;
+            }
+            auto addr = start ? projected.get_noc_addr((start - 3 + i) * 6 + head) : hist.get_noc_addr(slot) + i * 1408;
             noc_async_read(addr, raw + i * 2048, 1408);
         }
         for (uint32_t i = 0; i < valid; ++i) {

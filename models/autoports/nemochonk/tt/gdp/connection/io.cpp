@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../projection/sync.hpp"
+
+void kernel_main() {
+    constexpr uint32_t entry = get_compile_time_arg_val(0), exit = get_compile_time_arg_val(1);
+    constexpr uint32_t workers = get_compile_time_arg_val(2), packets = get_compile_time_arg_val(3);
+    constexpr auto a = TensorAccessorArgs<4>();
+    const auto res = TensorAccessor(a, get_arg_val<uint32_t>(0), 6144);
+    const auto gamma = TensorAccessor(a, get_arg_val<uint32_t>(1), 6144);
+    const auto x = TensorAccessor(a, get_arg_val<uint32_t>(2), 6144);
+    const auto update = TensorAccessor(a, get_arg_val<uint32_t>(3), 6144);
+    const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
+    const uint32_t first = get_arg_val<uint32_t>(5), rows = get_arg_val<uint32_t>(6);
+    auto read_res = [&](uint32_t i) {
+        cb_reserve_back(3, 9);
+        for (uint32_t j = 0; j < 3; ++j) {
+            noc_async_read(res.get_noc_addr(3 * i + j), get_write_ptr(3) + j * 6144, 6144);
+        }
+        noc_async_read_barrier();
+        cb_push_back(3, 9);
+    };
+    if constexpr (entry) {
+        cb_reserve_back(5, 3);
+        noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);
+        cb_reserve_back(6, 1);
+        auto s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(6));
+        for (uint32_t j = 0; j < 512; ++j) {
+            s[j] = j % 128 < 8 ? 0x3f803f80 : 0;
+        }
+        cb_push_back(6, 1);
+        noc_async_read_barrier();
+        cb_push_back(5, 3);
+        for (uint32_t i = first; i < rows; i += workers) {
+            read_res(i);
+            cb_wait_front(10, 3);
+            noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
+            noc_async_write_barrier();
+            cb_pop_front(10, 3);
+        }
+        signal_next(7);
+    }
+    if constexpr (exit) {
+        uint32_t count = (rows + workers - first - 1) / workers;
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
+        noc_semaphore_wait(ready, count * (1 + 3 * packets));
+        for (uint32_t i = first; i < rows; i += workers) {
+            cb_reserve_back(4, 12);
+            cb_push_back(4, 12);
+            read_res(i);
+            cb_wait_front(12, 9);
+            // CB13 is a single three-tile slot. The next combine waits for
+            // this reader to release the next 12-tile rank bundle.
+            noc_async_write(get_write_ptr(13), update.get_noc_addr(i), 6144);
+            for (uint32_t j = 0; j < 3; ++j) {
+                noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(12, 9);
+        }
+    }
+}

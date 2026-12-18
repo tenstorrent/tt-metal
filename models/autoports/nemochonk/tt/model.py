@@ -125,7 +125,11 @@ class Model:
         self.prefill_step()
         self.prefill_head()
         rt.sync()
-        self.prefill_trace = rt.capture(self.prefill_step)
+
+    def capture_prefill(self):
+        # All decode and sampler bindings must be allocated and warmed first.
+        if self.prefill_trace is None:
+            self.prefill_trace = self.prefill_runtime.capture(self.prefill_step)
 
     def release_prefill(self):
         if self.prefill_trace is not None:

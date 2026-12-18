@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// TP4 prefill. Adapted from GPT-OSS boundary_sender.cpp for streamed
+// DRAM rows and disjoint receive workers holding statically allocated CBs.
+#include "api/dataflow/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
+#include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+
+void kernel_main() {
+    constexpr uint32_t workers = get_compile_time_arg_val(0), chunk = get_compile_time_arg_val(1);
+    uint32_t rank = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
+    uint32_t sync = get_arg_val<uint32_t>(2), sx = get_arg_val<uint32_t>(3), sy = get_arg_val<uint32_t>(4);
+    size_t arg = 5 + workers;
+    auto fabric = FabricConnectionManager::build_from_args<
+        FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
+    PacketHeaderPool::reset();
+    volatile PACKET_HEADER_TYPE* hdr[2] = {PacketHeaderPool::allocate_header(), PacketHeaderPool::allocate_header()};
+    auto& fwd = fabric.get_forward_connection();
+    auto& bwd = fabric.get_backward_connection();
+    fabric.open_finish();
+    // The next set of static CBs may overlap the preceding layer's scratch.
+    // Require every rank to have entered this program before writing to it.
+    for (uint32_t j = 0; j < 2; ++j) {
+        hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});
+        hdr[j]->to_noc_unicast_atomic_inc(
+            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{safe_get_noc_addr(sx, sy, sync, 0), 1, true});
+    }
+    fwd.wait_for_empty_write_slot();
+    fwd.send_payload_flush_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
+    bwd.wait_for_empty_write_slot();
+    bwd.send_payload_flush_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
+    auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync);
+    noc_semaphore_wait(ready, 3);
+    noc_semaphore_set(ready, 0);
+
+    const uint32_t base = get_write_ptr(4) + rank * 6144;
+    for (uint32_t i = 0; i < rows; ++i) {
+        uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
+        uint32_t slot = base + (i / workers) * 4 * 6144;
+        cb_wait_front(15, 3);
+        const uint32_t src = get_read_ptr(15);
+        noc_async_write(src, get_noc_addr(x, y, slot), 6144);
+        for (uint32_t offset = 0; offset < 6144; offset += chunk) {
+            uint32_t bytes = 6144 - offset < chunk ? 6144 - offset : chunk;
+            const uint64_t dst = safe_get_noc_addr(x, y, slot + offset, 0);
+            const uint64_t sem = safe_get_noc_addr(x, y, get_semaphore(5), 0);
+            noc_async_writes_flushed();
+            for (uint32_t j = 0; j < 2; ++j) {
+                bool long_route = (i & 1) == j;
+                hdr[j]->to_chip_multicast(
+                    tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(1 + long_route)});
+                hdr[j]->to_noc_fused_unicast_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, sem, 1, true}, bytes);
+            }
+            fwd.wait_for_empty_write_slot();
+            fwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
+            fwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[0], sizeof(PACKET_HEADER_TYPE));
+            bwd.wait_for_empty_write_slot();
+            bwd.send_payload_without_header_non_blocking_from_address(src + offset, bytes);
+            bwd.send_payload_flush_non_blocking_from_address((uint32_t)hdr[1], sizeof(PACKET_HEADER_TYPE));
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(5)), 1);
+        cb_pop_front(15, 3);
+    }
+    noc_async_atomic_barrier();
+    fabric.close();
+}

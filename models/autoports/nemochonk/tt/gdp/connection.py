@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+"""TP4 prompt boundary with one global entry barrier and rank-ordered receives."""
+
+import ttnn
+
+from ..dense import BF16, coords
+from ..dense import ring as fabric
+from .mixer import Sync
+from .op import FP32, HERE
+from .prefill_op import cb, core_set
+
+
+class Exchange:
+    """One instance per mesh. Reuse on sequential launches and within traces."""
+
+    cluster_axis = 1
+    ring = 4
+    fwd_hops = 2
+    bwd_hops = 1
+    _neighbor = fabric.DecodeBoundary._neighbor
+    _add_sender = fabric.DecodeBoundary._add_sender
+
+    def __init__(self, mesh):
+        self.mesh_device = mesh
+        self.core = ttnn.CoreCoord(0, 1)
+        self.cores = core_set([self.core])
+        self.barrier = ttnn.create_global_semaphore(mesh, self.cores, 0)
+        self.chunk = min(6144, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048)
+        assert self.chunk > 0
+
+    def plan(self, wide, res, x, partial, update, out, rows, excluded, sync, *, first=None, last=None, workers=32):
+        """Attach to an optional producer and consumer within the program.
+
+        first=(tag,cores) receives normalized X from wide. last=(tag,cores)
+        publishes locally projected partials to the sender. Cores are lists
+        of logical CoreCoord, excluded a CoreRangeSet. Reserve core (0,1)
+        for the sender if partial is present. Use sync(core,tag) runtime
+        arguments with projection/sync.hpp on the producer and consumer.
+        """
+        return Boundary(self, wide, res, x, partial, update, out, rows, excluded, sync, first, last, workers)
+
+    def entry(self, wide, res, x, rows):
+        return self.plan(wide, res, x, None, None, None, rows, None, Sync(self.mesh_device)).bind([], [])
+
+    def exit(self, wide, res, partial, update, out, rows):
+        return self.plan(wide, res, None, partial, update, out, rows, None, Sync(self.mesh_device)).bind([], [])
+
+
+class Boundary:
+    def __init__(self, b, wide, res, x, partial, update, out, rows, excluded, sync, first, last, n):
+        self.exchange = b
+        self.mesh = b.mesh_device
+        self.wide = wide
+        self.sync = sync
+        self.rows = rows
+        self.entry = x is not None
+        self.exit = partial is not None
+        self.io = (res, wide.gamma, x, update, out)
+        self.partial = partial
+        assert self.entry or self.exit
+        assert 0 < rows <= 1024
+        if excluded is not None and self.exit:
+            assert not excluded.contains(b.core)
+        grid = self.mesh.compute_with_storage_grid_size()
+        free = [ttnn.CoreCoord(i, j) for j in range(grid.y) for i in range(grid.x)]
+        free = [
+            c
+            for c in free
+            if (not self.exit or (c.x, c.y) != (0, 1)) and (excluded is None or not excluded.contains(c))
+        ]
+        self.helpers = free[: min(n, rows)]
+        assert self.helpers
+        self.depth = (rows + len(self.helpers) - 1) // len(self.helpers)
+        assert not self.exit or self.depth <= 40, "Reserve more workers for receiving TP partials"
+        self.grid = core_set(self.helpers)
+        self.reserved = self.grid.merge(b.cores) if self.exit else self.grid
+        if first is not None:
+            sync.link("entry", self.helpers, first[0], first[1], 0)
+        if last is not None:
+            sync.link(last[0], last[1], "publish", [b.core], 2)
+
+    def parts(self):
+        b = self.exchange
+        rows = self.rows
+        n = len(self.helpers)
+        grid = self.grid
+        ct = [int(self.entry), int(self.exit), n, (6144 + b.chunk - 1) // b.chunk]
+        rt, wts = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for i, c in enumerate(self.helpers):
+            rt[c.x][c.y] = [
+                *(t.buffer_address() if t is not None else 0 for t in self.io),
+                i,
+                rows,
+                *self.sync(c, "entry"),
+            ]
+            wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n]
+        config = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "connection" / "io.cpp"),
+                core_ranges=grid,
+                compile_time_args=ct + ttnn.TensorAccessorArgs(self.io[0]).get_compile_time_args(),
+                runtime_args=rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(HERE / "connection" / "wide.cpp"),
+                core_ranges=grid,
+                compile_time_args=ct,
+                runtime_args=wts,
+                config=config,
+            ),
+        ]
+        cbs = [cb(self.reserved, [4], self.depth * 12 if self.exit else 12, BF16)]
+        cbs.extend(
+            cb(grid, [i], size, FP32 if i in (8, 9, 11) else BF16)
+            for i, size in [(3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3), (12, 9), (13, 3)]
+        )
+        sems = []
+        tensors = [t for t in self.io if t is not None]
+        if self.exit:
+            ts = ttnn.RuntimeArgs()
+            ts[b.core.x][b.core.y] = [self.partial.buffer_address(), rows, *self.sync(b.core, "publish")]
+            kernels.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "connection" / "pull.cpp"),
+                    core_ranges=b.cores,
+                    compile_time_args=ttnn.TensorAccessorArgs(self.partial).get_compile_time_args(),
+                    runtime_args=ts,
+                    config=ttnn.ReaderConfigDescriptor(),
+                )
+            )
+            cbs.append(cb(b.cores, [15], 12, BF16))
+            sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
+            tensors.insert(0, self.partial)
+        return kernels, cbs, sems, tensors
+
+    def bind(self, parts, tensors):
+        """Include descriptor fragments of the form kernels, CBs, semaphores, tensors."""
+        b = self.exchange
+        kernels, cbs, sems, io = self.parts()
+        inputs = list(tensors)
+        sems.extend(self.sync.semaphores())
+        for k, c, s, t in parts:
+            kernels.extend(k)
+            cbs.extend(c)
+            sems.extend(s)
+            inputs.extend(t)
+        inputs.extend(io)
+
+        def build():
+            return ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+
+        if self.exit:
+            program = ttnn.MeshProgramDescriptor()
+            sx = self.mesh.worker_core_from_logical_core(b.core)
+            destinations = coords(self.mesh, self.helpers)
+            for rank in range(4):
+                pos = ttnn.MeshCoordinate(0, rank)
+                args = ttnn.RuntimeArgs()
+                args[b.core.x][b.core.y] = [
+                    rank,
+                    self.rows,
+                    ttnn.get_global_semaphore_address(b.barrier),
+                    sx.x,
+                    sx.y,
+                    *destinations,
+                ]
+                kernel = ttnn.KernelDescriptor(
+                    kernel_source=str(HERE / "connection" / "publish.cpp"),
+                    core_ranges=b.cores,
+                    compile_time_args=[len(destinations), b.chunk],
+                    runtime_args=args,
+                    config=ttnn.WriterConfigDescriptor(),
+                )
+                descriptor = build()
+                b._add_sender(pos, descriptor, kernel)
+                program[ttnn.MeshCoordinateRange(pos, pos)] = descriptor
+        else:
+            program = build()
+
+        def run():
+            # Keep the persistent semaphore alive for every launch.
+            if b.barrier is not None:
+                ttnn.generic_op(inputs, program)
+
+        return run

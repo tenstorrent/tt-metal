@@ -11,6 +11,8 @@ void kernel_main() {
     const auto projected = TensorAccessor(xa, get_arg_val<uint32_t>(2), 1568);
     const auto out = TensorAccessor(ya, get_arg_val<uint32_t>(3), 128);
     uint32_t head = get_arg_val<uint32_t>(4), rows = get_arg_val<uint32_t>(5);
+    const uint32_t slot = get_arg_val<uint32_t>(7) * 6 + head;
+    const bool fresh = get_arg_val<uint32_t>(8) == 0;
     if (get_arg_val<uint32_t>(6)) {
         auto dbg = TensorAccessor(sa, get_arg_val<uint32_t>(6), 4096);
         cb_wait_front(35, 7);
@@ -33,22 +35,28 @@ void kernel_main() {
         cb_pop_front(32, 2);
     }
 #ifdef FUSED_PROJ
-    signal_next(7);
+    signal_next(9);
 #endif
     cb_wait_front(26, 8);
     for (uint32_t i = 0; i < 8; ++i) {
-        noc_async_write(get_read_ptr(26) + 4096 * i, state.get_noc_addr(head * 8 + i), 4096);
+        noc_async_write(get_read_ptr(26) + 4096 * i, state.get_noc_addr(slot * 8 + i), 4096);
     }
     // Delay overwriting the old history until all chunks have consumed it.
     cb_reserve_back(34, 3);
     uint32_t temp = get_write_ptr(34);
     for (uint32_t t = 0; t < 3; ++t) {
-        auto src = rows + t < 3 ? hist.get_noc_addr(head) + (rows + t) * 1408
+        if (fresh && rows + t < 3) {
+            for (uint32_t j = 0; j < 1408; j += 64) {
+                noc_async_read(get_noc_addr(MEM_ZEROS_BASE), temp + t * 1408 + j, 64);
+            }
+            continue;
+        }
+        auto src = rows + t < 3 ? hist.get_noc_addr(slot) + (rows + t) * 1408
                                 : projected.get_noc_addr((rows + t - 3) * 6 + head);
         noc_async_read(src, temp + t * 1408, 1408);
     }
     noc_async_read_barrier();
-    noc_async_write(temp, hist.get_noc_addr(head), 4224);
+    noc_async_write(temp, hist.get_noc_addr(slot), 4224);
     noc_async_write_barrier();
     cb_pop_front(26, 8);
 }

@@ -1,4 +1,4 @@
-Current item: B1 decode profile and serving | Started 2026-12-18T02:04:57Z | Next: batched decode | B1 32768 decode DRAM utilization: unmeasured
+Current item: batched decode | Started 2026-12-18T02:10:33Z | Next: accelerated prefill | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -79,3 +79,16 @@ Plan 1.5 agent hours for traced B1 and logits on short trajectories. Expected un
 ### First profile
 
 Plan 0.5 h for full replay and an initial generator vs HTTP check. The layer sum is about 10.5 ms at short contexts, leaving about 1.8 ms to identify. Measure at target context using cache rows extended with seeded noise from real layer vectors while prefill integration is underway. Untimed host initialization, no host sampling. Repeat with real prefill for release. B1 32768 planned floor 5.787 ms, which counts all replicated latent expansion weights (0.194 ms more than the initial sharded assumption).
+
+76460131a3, 0.09 h to initial speed sweep. 896,383,360 B free per bank with 128 MB trace and weights installed. 6.68 GiB free per chip. Bench uses fp32 K, V and indexer projections of the short corpus with noisy continuation, a single TP4 trace, and median of five runs of eight replays. Fixed position includes embedding through logits. Feedback includes min_p sampling on device and advancing positions. Host sampling share 0/80 feedback steps. A B1 request uses ten distinct experts at every layer. Preliminary timings pending end-to-end prefill.
+
+| Context | DRAM floor ms | Forward ms | DRAM | With sampling ms | DRAM |
+|---:|---:|---:|---:|---:|---:|
+| 4096 | 5.6720 | 12.5639 | 45.15% | 12.6122 | 44.97% |
+| 32768 | 5.7867 | 13.1702 | 43.94% | 13.2136 | 43.79% |
+
+0af0159a35 direct B1 generator completed greedy 12-token continuations after 31,32,33,65,129 tokens. The vLLM plugin refused to start with the default alignment 128 and budget 32. Set explicit unaligned support. With --chunk 128, ca10b2e98d started vLLM, then allocation tracking caught four persistent allocations after prefill capture (HTTP 500). Move that capture after decode allocations and repeat with tracking on.
+
+## Batched decode
+
+Plan 3.0 h for projection pairs, dense FFNs and dynamic expert workers. Target tens of ms per B16 step, planning DRAM floor of 17.31 ms at 32768 from fp32 reference routes. Reserve 16 row cores for parallel wide residuals and two fabric senders. Their boundary probes passed at 2/4/8/16 on 76460131a3, B16 25.698/28.128/34.824 µs for dense/mixer/MoE including synthetic traffic. Use the same weight layout across batches, two groups of 8 for batch 16 to avoid extra reads, separate kernels for the two kinds of mixers. Expected projection cost near B1 until FPU throughput or activation movement limits performance.

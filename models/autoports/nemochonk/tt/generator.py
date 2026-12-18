@@ -142,6 +142,8 @@ class Generator:
                     binding.sample()
                 self.model.reset(cache)
             self.runtime.sync()
+            if not capture and hasattr(self.model, "capture_prefill"):
+                self.model.capture_prefill()
         except BaseException:
             self.release_persistent_capture()
             raise

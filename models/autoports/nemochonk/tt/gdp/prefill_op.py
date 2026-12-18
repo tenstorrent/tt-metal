@@ -62,6 +62,8 @@ def stage(
     diagnostic=None,
     sync=None,
     workers=None,
+    lane=0,
+    start=0,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -69,7 +71,7 @@ def stage(
     [rows*6,784] and [rows*6,64]. History, state and packed weights follow
     the single-row decode layout. Use one invocation per contiguous sequence.
     """
-    assert rows > 0 and groups >= 1
+    assert rows > 0 and groups >= 1 and lane >= 0 and start >= 0
     blocks = (rows + 7) // 8
     shape = mesh.compute_with_storage_grid_size()
     slots = [ttnn.CoreCoord(x, y) for y in range(shape.y) for x in range(shape.x)]
@@ -148,7 +150,7 @@ def stage(
         return [p.x, p.y]
 
     def peers(h, group):
-        result = [h, blocks]
+        result = [h, blocks, lane, start]
         for c in preparers[h::6]:
             x, y = xy(c)
             result.append(x << 16 | y)
@@ -156,7 +158,10 @@ def stage(
 
     kernels = [
         kernel(
-            "prepare_read", ttnn.ReaderConfigDescriptor(), [packed, history, projected, mask], lambda h, g: [h, g, rows]
+            "prepare_read",
+            ttnn.ReaderConfigDescriptor(),
+            [packed, history, projected, mask],
+            lambda h, g: [h, g, rows, lane, start],
         ),
         kernel("prepare", compute_config([36]), [], lambda h, g: [(blocks + groups - 1 - g) // groups]),
         kernel(
@@ -171,7 +176,7 @@ def stage(
             "scan_write",
             ttnn.WriterConfigDescriptor(),
             [state, history, projected, result],
-            lambda h, g: [h, rows, diagnostic.buffer_address() if diagnostic is not None else 0],
+            lambda h, g: [h, rows, diagnostic.buffer_address() if diagnostic is not None else 0, lane, start],
         ),
     ]
     return kernels, cbs, sems

@@ -32,7 +32,9 @@ def check(mesh, w, gold, start, rows, groups, timing, dump):
     output = dram(mesh, [torch.zeros(rows * 6, 64)] * 4, BF16)
     mask = constants(mesh)
     debug = dram(mesh, [torch.zeros(120, 1024)] * 4, FP32) if dump else None
-    kernels, cbs, sems = stage(mesh, packed, history, state, projected, output, mask, rows, groups, diagnostic=debug)
+    kernels, cbs, sems = stage(
+        mesh, packed, history, state, projected, output, mask, rows, groups, diagnostic=debug, start=start
+    )
     program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
 
     tensors = [packed, history, state, projected, mask] + ([debug] if dump else []) + [output]

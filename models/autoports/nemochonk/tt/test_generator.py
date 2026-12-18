@@ -65,12 +65,17 @@ class _Model:
         self.state = [0] * capacity
         self.prefills = []
         self.calls = 0
+        self.prefill_captured = False
 
     def allocate_kv_cache(self, pages, block_size):
         return torch.full((pages, block_size), -1)
 
     def warmup_prefill(self, cache):
         self.state[0] = -1
+
+    def capture_prefill(self):
+        assert self.calls > 0
+        self.prefill_captured = True
 
     def reset(self, cache):
         self.state[:] = [0] * len(self.state)
@@ -95,6 +100,7 @@ class _Model:
         return logits if any(final) else None
 
     def bind_decode(self, cache, tokens, positions, table, state_ids, batch):
+        assert not self.prefill_captured
         logits = torch.zeros(batch, 1, VOCAB)
 
         def run():
@@ -120,6 +126,7 @@ def engine(n):
     for capture in (False, True):
         model.warmup_model_decode(cache, n, 3, True, capture)
     runtime.writes.clear()
+    assert backend.prefill_captured
     assert not any(backend.state) and (cache == -1).all()
     return model, gen, runtime, backend
 
