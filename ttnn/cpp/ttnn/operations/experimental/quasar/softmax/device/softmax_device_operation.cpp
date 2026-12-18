@@ -106,6 +106,9 @@ ttsl::hash::hash_t SoftmaxDeviceOperation::compute_program_hash(
     static_assert(
         reflect::size<operation_attributes_t>() == 8,
         "SoftmaxParams gained or lost a field: add it to compute_program_hash, then update this count.");
+    // The hash is taken before validate_on_program_cache_miss runs, and the residency plan is only defined for an
+    // input that passes it (an empty or host tensor has no geometry to plan), so the same checks run here first.
+    validate_on_program_cache_miss(operation_attributes, tensor_args);
     // `resident` is a request; the program is built from what the factory resolves it to, which also depends on
     // the L1 that is free at the time of the call. Hashing the resolved modes keeps a program whose rings no
     // longer fit from being reused after L1 has filled up, and lets requests that resolve alike share a program.
