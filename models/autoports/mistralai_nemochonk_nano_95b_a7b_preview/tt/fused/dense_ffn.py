@@ -1,0 +1,142 @@
+"""The dense-FFN sublayer as one fused program per chip (TP=4):
+
+    hub read+norm -> act1 (all streamers) -> w1 (column slice 3072/chip) + clamped squared ReLU -> act2 (all
+    streamers) -> w2 (row slice) -> partial (fp32) -> local hub slot + CCL core -> fabric -> peers' hub slots ->
+    hub write (sum of the 4 partials, retention, write weights) into the persistent fp32 residual streams.
+
+Weights: nn.Linear layout, W1 [12288, 3072], W2 [3072, 12288], fp32 at deployed values (MXFP8 rounding applied by
+the caller); stored bfp8_b per tile, transposed tiles (K along the shared exponent).
+"""
+from __future__ import annotations
+
+import ttnn
+
+from .ccl import LineAllGather
+from .hub import D, Hub, HubPlan, ResidualState
+from .program import FusedProgram, NO_SEM, cb_addr, tile_bytes
+from .streamer import EPI_CLAMPED_SQ_RELU, Dest, Job, Streamers, dram_bank_cores, noc_xy
+
+TP = 4
+FF = 12288
+
+
+def default_cores(mesh, per_bank, hubs):
+    """Streamers next to the DRAM banks, hub cores and the CCL core from the remaining cores (a rectangle of hubs)."""
+    placement = dram_bank_cores(mesh, per_bank)
+    taken = {(c.x, c.y) for _, c in placement}
+    grid = mesh.compute_with_storage_grid_size()
+    # hubs: a horizontal run on the first row that has `hubs` consecutive free cores in the middle columns
+    for y in range(grid.y):
+        for x0 in range(grid.x - hubs + 1):
+            run = [(x, y) for x in range(x0, x0 + hubs)]
+            if all(p not in taken for p in run):
+                hub = [ttnn.CoreCoord(x, y) for x, y in run]
+                taken |= set(run)
+                for yy in range(grid.y):
+                    for xx in range(grid.x):
+                        if (xx, yy) not in taken:
+                            return placement, hub, ttnn.CoreCoord(xx, yy)
+    raise RuntimeError("no room for the hub")
+
+
+class DenseFFN:
+    def __init__(self, mesh, state: ResidualState, w1, w2, *, gamma, read_logits, write_logits, retention_logits,
+                 placement, ccl_core, parity=0, block_tiles=8, ring_blocks=6, max_inflight=2, noc1_share=0.0,
+                 trace=True, weight_tensor=None):
+        self.mesh = mesh
+        self.state = state
+        p = self.plan = state.plan
+        R, RT = p.R, p.RT
+        self.prog = prog = FusedProgram(mesh, f"dense_ffn.p{parity}")
+        ccl = ccl_core
+        self.ccl_core = ccl
+        scores = [c for _, c in placement]
+        S = len(scores)
+        allc = scores + list(p.cores) + [ccl]
+        xs, ys = [c.x for c in allc], [c.y for c in allc]
+        box = [ttnn.CoreCoord(x, y) for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)]
+        bx0, by0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
+        bx1, by1 = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
+        nbox = len(box)
+        kt1, kt2 = D // 32, (FF // TP) // 32
+        tb_act = tile_bytes(ttnn.bfloat16, R)
+        tb_out2 = tile_bytes(ttnn.float32, R)
+        # landings on the bounding box (multicast rectangles; CB-relative addresses resolve on any core of the box)
+        act1 = prog.cb("act1", box, ttnn.bfloat16, RT * kt1, tile=(R, 32))
+        act2 = prog.cb("act2", box, ttnn.bfloat16, RT * kt2, tile=(R, 32))
+        s_act1 = prog.sem("act1", box)
+        s_act2 = prog.sem("act2", box)
+        out1 = prog.cb("out1", scores, ttnn.bfloat16, 2 * RT * 2, tile=(R, 32))
+        out2 = prog.cb("out2", scores, ttnn.float32, 2 * RT * 2, tile=(R, 32))
+
+        noc1 = [c for i, (_, c) in enumerate(placement) if noc1_share and (i % round(1 / noc1_share) == 0)]
+        st = self.streamers = Streamers(prog, "ffn", placement, rows=R, row_tiles=RT, block_tiles=block_tiles,
+                                        ring_blocks=ring_blocks, max_inflight=max_inflight, noc1_cores=noc1)
+        w1c = [w1[c * (FF // TP):(c + 1) * (FF // TP), :] for c in range(TP)]
+        w2c = [w2[:, c * (FF // TP):(c + 1) * (FF // TP)] for c in range(TP)]
+        nt1 = (FF // TP) // 32 // S
+        nt2 = D // 32 // S
+        ct1 = 2 if (nt1 % 2 == 0 and RT <= 2 and block_tiles % 2 == 0) else 1
+        hub = self.hub = Hub(prog, state, gamma=gamma, read_logits=read_logits, write_logits=write_logits,
+                             retention_logits=retention_logits, parity=parity, head_write=False, tail_write=True)
+        self.ccl = cc = LineAllGather(prog, ccl, hub)
+        P = p.rtiles_per_hub  # [R,32] tiles of a row tile per hub core
+        ct2 = 1
+
+        def d1(chip, ci, core):
+            return [Dest(1, bx0, by0, bx1, by1, cb_addr(act2, ci * nt1 * tb_act), s_act2, nbox, 1, 0, nt1,
+                         kt2 * tb_act)]
+
+        hx = [noc_xy(mesh, c) for c in p.cores]
+        cx = noc_xy(mesh, ccl)
+        local_entries = [0] * p.H
+        ccl_entries = 0
+
+        def split(ci):
+            lo0, hi0 = ci * nt2, (ci + 1) * nt2
+            for h in range(p.H):
+                lo, hi = max(lo0, h * P), min(hi0, (h + 1) * P)
+                if lo < hi:
+                    yield h, lo, hi, lo0
+
+        for ci in range(S):
+            for h, lo, hi, lo0 in split(ci):
+                local_entries[h] += 1
+                ccl_entries += 1
+
+        def d2(chip, ci, core):
+            out = []
+            rank = chip[1]
+            for h, lo, hi, lo0 in split(ci):
+                m = lo - h * P
+                out.append(Dest(0, *hx[h], *hx[h], hub.z_slot_addr(rank) + m * tb_out2, hub.zsem, 1, 0,
+                                lo - lo0, hi - lo, p.F * 4096))
+                out.append(Dest(0, *cx, *cx, cc.buf_addr(h) + m * tb_out2, cc.sem, 1, 0, lo - lo0, hi - lo,
+                                p.F * 4096))
+            return out
+
+        st.add_job(Job("w1", w1c, act1, s_act1, p.H, out1, epi=EPI_CLAMPED_SQ_RELU, ct=ct1, dests=d1))
+        st.add_job(Job("w2", w2c, act2, s_act2, S, out2, ct=ct2, dests=d2))
+        hub.act_dests.append(
+            lambda chip, h, core: [Dest(1, bx0, by0, bx1, by1, cb_addr(act1, h * p.F * 2048), s_act1, nbox, 1, 0, 0,
+                                        96 * tb_act)])
+        hub.zcount = [local_entries[h] + (TP - 1) * cc.packets_per_hub() for h in range(p.H)]
+        cc.ready_count = ccl_entries
+        if weight_tensor is not None:  # (tensor, core_offset) of another parity's program over the same weights
+            st.weight_tensor, st.core_offset = weight_tensor
+            prog.io_tensors.append(st.weight_tensor)
+        else:
+            from ..common import heartbeat
+
+            with heartbeat("dense_ffn weights", every=20):
+                st.build_weights()
+        self.weights = (st.weight_tensor, st.core_offset)
+        st.role()
+        hub.role()
+        cc.role()
+        if trace:
+            prog.enable_trace()
+        self.floor_bytes = st.weight_bytes_per_chip()
+
+    def run(self):
+        return self.prog.run()

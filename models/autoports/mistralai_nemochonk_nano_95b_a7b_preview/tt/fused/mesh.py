@@ -1,38 +1,25 @@
-"""Mesh open/close for the fused decode programs: 1x4 line, FABRIC_1D (fabric on ethernet cores only, all Tensix
-cores free for the programs), and the TP line geometry the in-program all-reduce relies on."""
+"""Mesh open/close for the fused decode programs (the model's FABRIC_1D_RING mesh, fabric on ethernet cores only,
+all Tensix cores free for the programs), and the TP line geometry the in-program all-reduce relies on (the line
+sends use the ring's forward/backward links between neighbours only, never the wrap link)."""
 from __future__ import annotations
 
 import ttnn
 
 TP = 4
 MESH_SHAPE = (1, TP)
-FABRIC_CONFIG = dict(
-    config=ttnn.FabricConfig.FABRIC_1D,
-    reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT,
-    fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED,
-)
 
 
-def open_mesh(trace_region_size: int = 64 << 20, l1_small_size: int = 24576, worker_l1_size: int | None = None):
-    ttnn.set_fabric_config(**FABRIC_CONFIG)
-    kw = {}
-    if worker_l1_size is not None:
-        kw["worker_l1_size"] = worker_l1_size
-    try:
-        mesh = ttnn.open_mesh_device(
-            ttnn.MeshShape(*MESH_SHAPE), l1_small_size=l1_small_size, trace_region_size=trace_region_size, **kw
-        )
-    except BaseException:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
-        raise
-    return mesh
+def open_mesh(trace_region_size: int = 400_000_000, l1_small_size: int = 0, worker_l1_size: int | None = None):
+    """The model's mesh (tt/common.py: FABRIC_1D_RING, 8 KB packets): fused programs share the process with it."""
+    from ..common import open_mesh as _open
+
+    return _open(trace_region_size=trace_region_size, l1_small_size=l1_small_size, worker_l1_size=worker_l1_size)
 
 
 def close_mesh(mesh):
-    try:
-        ttnn.close_mesh_device(mesh)
-    finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    from ..common import close_mesh as _close
+
+    _close(mesh)
 
 
 class Line:

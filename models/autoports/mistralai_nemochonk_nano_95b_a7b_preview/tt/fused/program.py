@@ -1,0 +1,303 @@
+"""Builder of one fused program per block per chip, on ttnn.generic_op + MeshProgramDescriptor.
+
+A *role* is a set of cores running the same kernel source (compiled for NCRISC, BRISC and TRISC); a role may have
+*variants* (core subsets with different compile-time args or NoC assignment, e.g. streamers reading on NOC0 vs NOC1).
+CBs and semaphores are allocated by name from the program's pools; per-core runtime args are tables the stage
+authors fill per chip (TP slices, fabric connections). README.md states the conventions.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+import ttnn
+
+KERNEL_DIR = "models/autoports/mistralai_nemochonk_nano_95b_a7b_preview/tt/fused/kernels"
+MAX_CB = 32  # custom_mm and most compute APIs take CB ids 0..31
+TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.uint32: 4096}
+NO_SEM = 0xFFFFFFFF
+CB_ADDR_FLAG = 0x80000000
+
+
+def cb_addr(cb_id: int, offset: int = 0) -> int:
+    """An address field naming offset `offset` of CB `cb_id` (resolved on the producer core, kernels resolve_addr)."""
+    assert 0 <= cb_id < 64 and 0 <= offset < (1 << 24)
+    return CB_ADDR_FLAG | (cb_id << 24) | offset
+
+
+def tile_bytes(dtype, rows: int = 32) -> int:
+    """Bytes of one [rows, 32] tile (tiny tiles for bf16/fp32 only)."""
+    if rows == 32:
+        return TILE_BYTES[dtype]
+    elem = {ttnn.bfloat16: 2, ttnn.float32: 4}[dtype]
+    return rows * 32 * elem
+
+
+def crs(cores) -> ttnn.CoreRangeSet:
+    return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+
+
+def bbox(cores) -> ttnn.CoreRangeSet:
+    xs = [c.x for c in cores]
+    ys = [c.y for c in cores]
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(min(xs), min(ys)), ttnn.CoreCoord(max(xs), max(ys)))]
+    )
+
+
+@dataclass
+class CB:
+    id: int
+    name: str
+    cores: list
+    page: int
+    pages: int
+    dtype: object
+    tile: tuple
+    tensor: object = None  # tensor-backed CB (address = tensor's)
+
+    def descriptor(self, chip_tensor=None):
+        tile = ttnn.TileDescriptor(self.tile[0], self.tile[1], False)
+        if self.tensor is not None:
+            d = ttnn.cb_descriptor_from_sharded_tensor(self.id, chip_tensor if chip_tensor is not None else self.tensor)
+            d.core_ranges = crs(self.cores)
+            d.total_size = self.page * self.pages
+            d.format_descriptors = [
+                ttnn.CBFormatDescriptor(buffer_index=self.id, data_format=self.dtype, page_size=self.page, tile=tile)
+            ]
+            return d
+        return ttnn.CBDescriptor(
+            total_size=self.page * self.pages,
+            core_ranges=crs(self.cores),
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=self.id, data_format=self.dtype, page_size=self.page, tile=tile)
+            ],
+        )
+
+
+@dataclass
+class Variant:
+    cores: list
+    named: dict = field(default_factory=dict)  # extra named compile-time args (all RISCs)
+    ncrisc_noc: object = None  # NOC of NCRISC (default NOC_0); BRISC gets the other one
+    defines: list = field(default_factory=list)
+
+
+@dataclass
+class Role:
+    name: str
+    source: str
+    named: dict
+    variants: list
+    fidelity: object = ttnn.MathFidelity.LoFi
+    fp32_dest: bool = True
+    approx: bool = False
+    dst_full_sync: bool = False
+    unpack_fp32_cbs: tuple = ()
+    defines: list = field(default_factory=list)
+    # common runtime args per RISC ("ncrisc"/"brisc"/"trisc"): list, or callable(chip) -> list
+    common: dict = field(default_factory=dict)
+    # per-core runtime args per RISC: callable(chip, core) -> list
+    per_core: dict = field(default_factory=dict)
+    # fabric(chip, seed_descriptor) -> {risc: {(x, y): [args]}}: fabric connections (ttnn.setup_fabric_connection
+    # on the seed, which holds the program's semaphores and CBs); the args are appended to the per-core args
+    fabric: Callable | None = None
+
+    @property
+    def cores(self):
+        return [c for v in self.variants for c in v.cores]
+
+
+class FusedProgram:
+    """One program per chip of the mesh. Build with roles/CBs/semaphores, then `descriptor()` / `run()`."""
+
+    def __init__(self, mesh, name: str):
+        self.mesh = mesh
+        self.name = name
+        self.roles: list[Role] = []
+        self.cbs: dict[str, CB] = {}
+        self.sems: dict[str, tuple] = {}  # name -> (id, cores, initial)
+        self.trace_tensor = None
+        self.trace_cores = None
+        self.io_tensors: list = []
+        self._next_cb = 0
+        self._next_sem = 0
+        self.chips = [ttnn.MeshCoordinate(0, c) for c in range(mesh.shape[1])]
+
+    # ------------------------------------------------------------------ resources
+    def cb(self, name, cores, dtype, pages, tile=(32, 32), page=None, tensor=None, cb_id=None) -> int:
+        if name in self.cbs:
+            raise ValueError(f"CB {name} allocated twice")
+        if cb_id is None:
+            cb_id = self._next_cb
+            self._next_cb += 1
+        if cb_id >= MAX_CB:
+            raise ValueError(f"out of CB ids ({MAX_CB}); reuse ids by stage lifetime")
+        page = page if page is not None else tile_bytes(dtype, tile[0])
+        self.cbs[name] = CB(cb_id, name, list(cores), page, pages, dtype, tile, tensor)
+        if tensor is not None:
+            self.io_tensors.append(tensor)
+        return cb_id
+
+    def sem(self, name, cores, initial=0) -> int:
+        if name in self.sems:
+            raise ValueError(f"semaphore {name} allocated twice")
+        sid = self._next_sem
+        self._next_sem += 1
+        self.sems[name] = (sid, list(cores), initial)
+        return sid
+
+    def add_role(self, role: Role) -> Role:
+        mine = {(c.x, c.y) for c in role.cores}
+        for r in self.roles:
+            clash = mine & {(c.x, c.y) for c in r.cores}
+            if clash:
+                raise ValueError(f"roles {role.name} and {r.name} share cores {sorted(clash)}")
+        self.roles.append(role)
+        return role
+
+    def enable_trace(self):
+        """Per-core stage timestamps: an L1 tensor sharded over every core of the program (ncf::Tracer)."""
+        cores = [c for r in self.roles for c in r.cores]
+        self.trace_cores = cores
+        from .kernels_layout import TRACE_WORDS_PER_CORE
+
+        shard = ttnn.ShardSpec(crs(cores), [1, TRACE_WORDS_PER_CORE], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        self.trace_tensor = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([len(cores), TRACE_WORDS_PER_CORE]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mc
+        )
+        self.io_tensors.append(self.trace_tensor)
+
+    # ------------------------------------------------------------------ descriptors
+    def _kernels(self, chip, role: Role, variant: Variant, extra=None):
+        cores = crs(variant.cores)
+        named = dict(role.named)
+        named.update(variant.named)
+        named["trace_addr"] = self.trace_tensor.buffer_address() if self.trace_tensor is not None else 0
+        named_list = [(k, int(v)) for k, v in named.items()]
+        defines = [(d, "1") if isinstance(d, str) else d for d in role.defines + variant.defines]
+        extra = extra or {}
+
+        def rt(risc):
+            fn = role.per_core.get(risc)
+            more = extra.get(risc, {})
+            if fn is None and not more:
+                return []
+            out = []
+            for c in variant.cores:
+                a = [int(v) for v in fn(chip, c)] if fn else []
+                a += [int(v) for v in more.get((c.x, c.y), [])]
+                out.append((c, a))
+            return out
+
+        def common(risc):
+            v = role.common.get(risc, [])
+            v = v(chip) if callable(v) else v
+            return [int(a) for a in v]
+
+        ncrisc_noc = variant.ncrisc_noc or ttnn.NOC.NOC_0
+        brisc_noc = ttnn.NOC.NOC_1 if ncrisc_noc == ttnn.NOC.NOC_0 else ttnn.NOC.NOC_0
+        ks = []
+        for risc, proc, noc in (
+            ("ncrisc", ttnn.DataMovementProcessor.RISCV_1, ncrisc_noc),
+            ("brisc", ttnn.DataMovementProcessor.RISCV_0, brisc_noc),
+        ):
+            ks.append(
+                ttnn.KernelDescriptor(
+                    kernel_source=role.source,
+                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                    core_ranges=cores,
+                    compile_time_args=[],
+                    named_compile_time_args=named_list,
+                    defines=defines,
+                    common_runtime_args=common(risc),
+                    runtime_args=rt(risc),
+                    config=ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc),
+                )
+            )
+        cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=role.fidelity,
+            fp32_dest_acc_en=role.fp32_dest,
+            math_approx_mode=role.approx,
+            dst_full_sync_en=role.dst_full_sync,
+        )
+        if role.unpack_fp32_cbs:
+            modes = [ttnn.UnpackToDestMode.Default] * 64
+            for cbid in role.unpack_fp32_cbs:
+                modes[cbid] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            cfg.unpack_to_dest_mode = modes
+        ks.append(
+            ttnn.KernelDescriptor(
+                kernel_source=role.source,
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=cores,
+                compile_time_args=[],
+                named_compile_time_args=named_list,
+                defines=defines,
+                common_runtime_args=common("trisc"),
+                runtime_args=rt("trisc"),
+                config=cfg,
+            )
+        )
+        return ks
+
+    def chip_descriptor(self, chip) -> ttnn.ProgramDescriptor:
+        cbs = []
+        for cb in self.cbs.values():
+            chip_tensor = None
+            if cb.tensor is not None:
+                chip_tensor = ttnn.get_device_tensors(cb.tensor)[chip[1]]
+            cbs.append(cb.descriptor(chip_tensor))
+        sems = [
+            ttnn.SemaphoreDescriptor(id=sid, core_ranges=crs(cores), initial_value=init)
+            for sid, cores, init in self.sems.values()
+        ]
+        extra = {}
+        if any(r.fabric is not None for r in self.roles):
+            seed = ttnn.ProgramDescriptor(kernels=[], semaphores=sems, cbs=cbs)
+            for role in self.roles:
+                if role.fabric is not None:
+                    extra[role.name] = role.fabric(chip, seed)
+            sems = list(seed.semaphores)
+        kernels = []
+        for role in self.roles:
+            for v in role.variants:
+                kernels += self._kernels(chip, role, v, extra.get(role.name))
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+
+    def descriptor(self) -> ttnn.MeshProgramDescriptor:
+        mpd = ttnn.MeshProgramDescriptor()
+        for chip in self.chips:
+            mpd[ttnn.MeshCoordinateRange(chip, chip)] = self.chip_descriptor(chip)
+        return mpd
+
+    def run(self, extra_tensors=(), descriptor=None):
+        d = descriptor if descriptor is not None else self.descriptor()
+        tensors, seen = [], set()
+        for t in list(self.io_tensors) + list(extra_tensors):
+            if id(t) not in seen:
+                seen.add(id(t))
+                tensors.append(t)
+        return ttnn.generic_op(tensors, d)
+
+    # ------------------------------------------------------------------ trace readback
+    def read_trace(self):
+        """{chip: {(x, y): {risc: [(event, t), ...]}}} from the trace tensor (call after the program ran)."""
+        import torch
+
+        from .kernels_layout import TRACE_WORDS_PER_RISC
+
+        out = {}
+        for ci, t in enumerate(ttnn.get_device_tensors(self.trace_tensor)):
+            a = ttnn.to_torch(t).to(torch.int64) & 0xFFFFFFFF
+            chip = {}
+            for k, c in enumerate(self.trace_cores):
+                rows = {}
+                for r, name in enumerate(("ncrisc", "brisc", "trisc0", "trisc1", "trisc2")):
+                    w = a[k, r * TRACE_WORDS_PER_RISC : (r + 1) * TRACE_WORDS_PER_RISC].tolist()
+                    ev = [(w[2 * i], w[2 * i + 1]) for i in range(len(w) // 2) if w[2 * i] != 0]
+                    rows[name] = ev
+                chip[(c.x, c.y)] = rows
+            out[ci] = chip
+        return out

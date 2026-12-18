@@ -1,0 +1,135 @@
+"""Dense-FFN sublayer, one fused program per chip: hub read+norm -> w1 -> clamped sq ReLU -> w2 -> line all-gather
+-> hub write. Two programs (parities 0 and 1) applied in turn to the persistent fp32 residual streams; compared with
+torch after each, then timed in a trace.
+
+    python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_dense_ffn B per_bank H [ckpt_block]
+"""
+import sys
+import time
+import traceback
+
+import torch
+import ttnn
+
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.dense_ffn import DenseFFN, default_cores, FF
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.tests.test_streamer import (
+    bfp8_roundtrip, pcc, summarize_trace)
+
+MAX_FORGET = 0.1
+
+
+def csr(x):
+    return torch.relu(16 * torch.tanh(x / 16)) ** 2
+
+
+def rmsnorm(x, w, eps=1e-5):
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+
+
+def sublayer(X, W, bf16_act):
+    a = torch.einsum("s,tsd->td", torch.sigmoid(W["read"]), X)
+    g = rmsnorm(a, W["gamma"])
+    if bf16_act:
+        g = g.bfloat16().float()
+    h = csr(g @ W["w1"].T)
+    if bf16_act:
+        h = h.bfloat16().float()
+    u = h @ W["w2"].T
+    wr = 2.0 * torch.sigmoid(W["write"])
+    ret = 1.0 - MAX_FORGET * torch.sigmoid(-W["ret"])
+    return X * ret.view(1, 3, 1) + u.unsqueeze(1) * wr.view(1, 3, 1)
+
+
+def weights(block):
+    if block is None:
+        torch.manual_seed(0)
+        return dict(
+            w1=torch.randn(FF, D) * D ** -0.5 * 2,
+            w2=torch.randn(D, FF) * FF ** -0.5 * 0.2,
+            gamma=1 + 0.3 * torch.randn(D),
+            read=torch.randn(3), write=torch.randn(3), ret=torch.randn(3),
+        )
+    from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+
+    P = f"layers.{block}."
+    return dict(
+        w1=ckpt.linear(P + "ffn.ffn.w1"), w2=ckpt.linear(P + "ffn.ffn.w2"),
+        gamma=ckpt.vec(P + "ffn_norm.weight"),
+        read=ckpt.vec(P + "ffn_connection.reader.read_logit"),
+        write=ckpt.vec(P + "ffn_connection.writer.write_logit"),
+        ret=ckpt.vec(P + "ffn_connection.writer.discount.retention_logit"),
+    )
+
+
+def time_pair(mesh, progs, reps=10, iters=10):
+    ds = [p.descriptor() for p in progs]
+    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        for _ in range(reps):
+            for p, d in zip(progs, ds):
+                p.run(descriptor=d)
+    finally:
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+    ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+    t = time.perf_counter()
+    for _ in range(iters):
+        ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+    ttnn.synchronize_device(mesh)
+    dt = (time.perf_counter() - t) / (reps * iters * len(progs))
+    ttnn.release_trace(mesh, tid)
+    return dt * 1e6
+
+
+def main():
+    B = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    per_bank = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    H = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+    block = int(sys.argv[4]) if len(sys.argv) > 4 else None
+    W = weights(block)
+    torch.manual_seed(1)
+    X0 = torch.randn(B, 3, D)
+    mesh = fmesh.open_mesh()
+    try:
+        placement, hub_cores, ccl = default_cores(mesh, per_bank, H)
+        print("RES cores streamers", [(b, c.x, c.y) for b, c in placement], "hub", [(c.x, c.y) for c in hub_cores],
+              "ccl", (ccl.x, ccl.y), flush=True)
+        plan = HubPlan(mesh, B, hub_cores)
+        state = ResidualState(plan)
+        kw = dict(gamma=W["gamma"], read_logits=W["read"].tolist(), write_logits=W["write"].tolist(),
+                  retention_logits=W["ret"].tolist(), placement=placement, ccl_core=ccl)
+        f0 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=0, **kw)
+        f1 = DenseFFN(mesh, state, W["w1"], W["w2"], parity=1, weight_tensor=f0.weights, **kw)
+        wb = f0.floor_bytes
+        print(f"RES weight MB/chip {wb / 1e6:.2f} floor_us@512 {wb / 512e3:.2f}", flush=True)
+        state.write_x(X0)
+        Wq = dict(W, w1=bfp8_roundtrip(W["w1"]), w2=bfp8_roundtrip(W["w2"]))
+        Xin = state.read_x(0)
+        print(f"RES x roundtrip max err {float((Xin - X0).abs().max()):.3g}", flush=True)
+        for step, f in enumerate((f0, f1)):
+            f.run()
+            ttnn.synchronize_device(mesh)
+            gq = sublayer(Xin, Wq, True)  # device model: bfp8 weights, bf16 activations, fp32 elsewhere
+            gf = sublayer(Xin, W, False)  # fp32
+            for chip in range(4):
+                Y = state.read_x(chip)
+                ud, uq, uf = Y - Xin, gq - Xin, gf - Xin
+                gain = float((ud * uq).sum() / (uq * uq).sum())
+                print(f"RES step{step} chip{chip} update pcc(dev model)={pcc(ud, uq):.6f} pcc(fp32)={pcc(ud, uf):.6f}"
+                      f" max|err| {float((ud - uq).abs().max()):.3g} / max|u| {float(uq.abs().max()):.3g}"
+                      f" gain {gain:.5f} | x pcc(fp32) {pcc(Y, gf):.7f}", flush=True)
+            Xin = state.read_x(0)
+        summarize_trace(f1.prog, None)
+        us = time_pair(mesh, [f0.prog, f1.prog])
+        print(f"RES B={B} time us/program={us:.2f} GB/s={wb / us / 1e3:.1f} floor_ratio={us / (wb / 512e3):.3f}",
+              flush=True)
+    except Exception:
+        traceback.print_exc()
+        print("RES ERROR", flush=True)
+    finally:
+        fmesh.close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()

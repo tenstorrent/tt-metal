@@ -1,0 +1,253 @@
+"""HUB role, host side: the persistent wide-residual state (fp32, in the hub cores' L1) and the per-sublayer hub
+role (read + RMSNorm -> activation multicast; write of the all-reduced update).  Layout: kernels/hub.hpp."""
+from __future__ import annotations
+
+import math
+import struct
+
+import torch
+import ttnn
+
+from .program import Role, Variant, KERNEL_DIR, crs, cb_addr
+from .streamer import Dest, noc_xy
+
+D = 3072
+NSTREAM = 3
+NCHIP = 4
+
+
+def f32_bits(v: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(v)))[0]
+
+
+def rows_for(B):
+    """Activation tiling for batch B: (R rows per [R,32] tile, RT row tiles)."""
+    if B <= 8:
+        R = 1
+        while R < B:
+            R *= 2
+        return R, 1
+    return 8, (B + 7) // 8
+
+
+def to_rtiles(x, R, RT):
+    """[B, K] -> flat element order of RT row tiles x (K/32) [R,32] tiles (per tile: face0 R x 16, face1 R x 16)."""
+    B, K = x.shape
+    xp = torch.zeros(RT * R, K, dtype=x.dtype)
+    xp[:B] = x
+    out = []
+    for rt in range(RT):
+        blk = xp[rt * R:(rt + 1) * R]
+        out.append(blk.reshape(R, K // 32, 2, 16).permute(1, 2, 0, 3).reshape(-1))
+    return torch.cat(out)
+
+
+def from_rtiles(flat, R, RT, K, B):
+    per = flat.reshape(RT, K // 32, 2, R, 16)
+    return torch.cat([per[rt].permute(2, 0, 1, 3).reshape(R, K) for rt in range(RT)])[:B]
+
+
+class HubPlan:
+    """Hub geometry for batch B: H hub cores owning F flat tiles (1024 elements) of each of RT row tiles."""
+
+    def __init__(self, mesh, B, cores):
+        self.mesh = mesh
+        self.B = B
+        self.R, self.RT = rows_for(B)
+        self.flat = 3 * self.R  # flat tiles per row tile (96 [R,32] tiles)
+        self.cores = list(cores)
+        self.H = len(self.cores)
+        if self.flat % self.H:
+            raise ValueError(f"{self.H} hub cores do not split {self.flat} flat tiles")
+        self.F = self.flat // self.H
+        self.row_bytes_bf16 = 96 * self.R * 32 * 2  # one row tile of the bf16 activation
+        self.row_bytes_f32 = 96 * self.R * 32 * 4
+
+    def hub_of_rtile(self, n):
+        """Hub core index owning [R,32] tile n of a row tile, and the tile's index inside that hub's range."""
+        per = self.F * 32 // self.R
+        return n // per, n % per
+
+    @property
+    def rtiles_per_hub(self):
+        return self.F * 32 // self.R
+
+
+class ResidualState:
+    """The 3 residual streams X (fp32) and the partial-update landings Z (one tensor per parity, 4 chip slots each),
+    in the hub cores' L1, plus a global semaphore per parity. Consecutive sublayer programs alternate parities, so a
+    fast chip's partials for the next sublayer never land in a slot the previous one is still reading. Created once per mesh, before any trace capture."""
+
+    def __init__(self, plan: HubPlan):
+        self.plan = plan
+        mesh = plan.mesh
+        p = plan
+        cores = crs(p.cores)
+
+        def l1(rows):
+            shard = ttnn.ShardSpec(cores, [rows, 1024], ttnn.ShardOrientation.ROW_MAJOR)
+            mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape([rows * p.H, 1024]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, mesh, mc)
+
+        self.x = l1(NSTREAM * p.RT * p.F)
+        self.z = [l1(NCHIP * p.RT * p.F) for _ in range(2)]  # per parity
+        grid = mesh.compute_with_storage_grid_size()
+        allc = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+        self.zsem_handles = [ttnn.create_global_semaphore(mesh, allc, 0) for _ in range(2)]
+        self.zsem = [int(ttnn.get_global_semaphore_address(s)) for s in self.zsem_handles]
+
+    # ------------------------------------------------------------------ host access (tests)
+    def x_layout(self, X):
+        """X [B, 3, D] fp32 -> per-hub-core shards [H * 3*RT*F, 1024] in [h][s][rt][f] order."""
+        p = self.plan
+        streams = [to_rtiles(X[:, s, :].float(), p.R, p.RT).reshape(p.RT, p.flat, 1024) for s in range(NSTREAM)]
+        shards = []
+        for h in range(p.H):
+            for s in range(NSTREAM):
+                shards.append(streams[s][:, h * p.F:(h + 1) * p.F].reshape(-1, 1024))
+        return torch.cat(shards)
+
+    def x_from_layout(self, t):
+        p = self.plan
+        t = t.reshape(p.H, NSTREAM, p.RT, p.F, 1024)
+        out = []
+        for s in range(NSTREAM):
+            flat = t[:, s].permute(1, 0, 2, 3).reshape(-1)  # [rt][h][f][1024]
+            out.append(from_rtiles(flat, p.R, p.RT, D, p.B))
+        return torch.stack(out, 1)
+
+    def write_x(self, X):
+        """Write X [B, 3, D] (replicated on every chip)."""
+        host = ttnn.from_torch(self.x_layout(X), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                               mesh_mapper=ttnn.ReplicateTensorToMesh(self.plan.mesh))
+        ttnn.copy_host_to_device_tensor(host, self.x)
+
+    def read_x(self, chip=0):
+        t = ttnn.to_torch(ttnn.get_device_tensors(self.x)[chip]).float()
+        return self.x_from_layout(t)
+
+
+def gamma_tensor(mesh, plan: HubPlan, gamma):
+    """Norm weight [D] -> DRAM interleaved bf16 pages (2048 B = one flat tile) in [h][rt][f] order."""
+    p = plan
+    g = to_rtiles(gamma.float().reshape(1, D).expand(p.R, D).contiguous(), p.R, 1).reshape(p.flat, 1024)
+    pages = []
+    for h in range(p.H):
+        for rt in range(p.RT):
+            pages.append(g[h * p.F:(h + 1) * p.F])
+    t = torch.cat(pages).to(torch.bfloat16)
+    return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+
+def read_coeffs(read_logits):
+    return [torch.sigmoid(torch.tensor(float(r))).item() for r in read_logits]
+
+
+def write_coeffs(write_logits, retention_logits, max_forget=0.1):
+    alpha = [1.0 - max_forget * torch.sigmoid(-torch.tensor(float(r))).item() for r in retention_logits]
+    beta = [2.0 * torch.sigmoid(torch.tensor(float(w))).item() for w in write_logits]
+    return alpha, beta
+
+
+class Hub:
+    """The HUB role of one sublayer program."""
+
+    def __init__(self, prog, state: ResidualState, *, gamma=None, read_logits=None, write_logits=None,
+                 retention_logits=None, parity=0, head_write=False, tail_write=True, eps=1e-5):
+        self.prog = prog
+        self.state = state
+        p = self.plan = state.plan
+        mesh = prog.mesh
+        self.parity = parity
+        self.head_write, self.tail_write = head_write, tail_write
+        self.do_read = gamma is not None
+        hc = p.cores
+        c = prog.cb
+        self.cb_x = c("hub.x", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
+        self.cb_xo = c("hub.xo", hc, ttnn.float32, 3 * p.RT * p.F, tensor=state.x)
+        self.cb_z = c("hub.z", hc, ttnn.float32, 4 * p.RT * p.F, tensor=state.z[parity])
+        self.cb_gamma = c("hub.gamma", hc, ttnn.bfloat16, p.RT * p.F)
+        self.cb_a = c("hub.a", hc, ttnn.float32, p.RT * p.F)
+        self.cb_sq = c("hub.sq", hc, ttnn.float32, p.RT * p.F)
+        self.cb_part = c("hub.part", hc, ttnn.float32, p.RT)
+        self.cb_parts = c("hub.parts", hc, ttnn.float32, p.H * p.RT)
+        self.cb_j = c("hub.j", hc, ttnn.bfloat16, 1)
+        self.cb_p = c("hub.p", hc, ttnn.bfloat16, 1)
+        self.cb_rs = c("hub.rs", hc, ttnn.float32, p.RT)
+        self.cb_act = c("hub.act", hc, ttnn.bfloat16, p.RT * p.F)
+        self.s_parts = prog.sem("hub.parts", hc)
+        self.gamma_t = gamma_tensor(mesh, p, gamma) if self.do_read else None
+        if self.gamma_t is not None:
+            prog.io_tensors.append(self.gamma_t)
+        rc = read_coeffs(read_logits) if read_logits is not None else [0.0] * 3
+        if write_logits is not None:
+            al, be = write_coeffs(write_logits, retention_logits)
+        else:
+            al, be = [1.0] * 3, [0.0] * 3
+        self.coeff_words = [f32_bits(v) for v in al + be + rc] + [f32_bits(1.0 / D), f32_bits(eps)]
+        self.act_dests = []  # callables(chip, h, core) -> list[Dest]
+        self.zcount = None  # per hub core index -> count
+
+    def z_slot_addr(self, chip_rank, rt=0, f=0):
+        """L1 address (on hub cores) of the partials slot of chip `chip_rank`, at row tile rt, flat tile f."""
+        p = self.plan
+        return self.state.z[self.parity].buffer_address() + (chip_rank * p.RT * p.F + rt * p.F + f) * 4096
+
+    @property
+    def zsem(self):
+        return self.state.zsem[self.parity]
+
+    def role(self):
+        p = self.plan
+        mesh = self.prog.mesh
+        hx = [noc_xy(mesh, c) for c in p.cores]
+        xs = [c.x for c in p.cores]
+        ys = [c.y for c in p.cores]
+        rect = (len(set(xs)) * len(set(ys)) == p.H)
+        assert rect, "hub cores must form a rectangle (parts multicast)"
+        x0, y0 = noc_xy(mesh, ttnn.CoreCoord(min(xs), min(ys)))
+        x1, y1 = noc_xy(mesh, ttnn.CoreCoord(max(xs), max(ys)))
+        named = dict(hub_cb_x=self.cb_x, hub_cb_xo=self.cb_xo, hub_cb_z=self.cb_z, hub_cb_gamma=self.cb_gamma,
+                     hub_cb_a=self.cb_a, hub_cb_sq=self.cb_sq, hub_cb_part=self.cb_part, hub_cb_parts=self.cb_parts,
+                     hub_cb_j=self.cb_j, hub_cb_p=self.cb_p, hub_cb_rs=self.cb_rs, hub_cb_act=self.cb_act,
+                     hub_rt=p.RT, hub_f=p.F, hub_h=p.H, hub_r=p.R, hub_head_write=int(self.head_write),
+                     hub_tail_write=int(self.tail_write), hub_read=int(self.do_read))
+        nbanks = mesh.dram_grid_size().x
+        cidx = {(c.x, c.y): i for i, c in enumerate(p.cores)}
+
+        def ncrisc(chip, core):
+            h = cidx[(core.x, core.y)]
+            zc = self.zcount[h] if self.zcount is not None else 0
+            gaddr = self.gamma_t.buffer_address() if self.gamma_t is not None else 0
+            return [self.zsem, zc, self.s_parts, gaddr, nbanks, h * p.RT * p.F]
+
+        def brisc(chip, core):
+            h = cidx[(core.x, core.y)]
+            if not self.do_read:
+                return []
+            if p.H == 1:
+                pd = Dest(0, *hx[0], *hx[0], cb_addr(self.cb_parts, 0), self.s_parts)
+            else:
+                pd = Dest(1, x0, y0, x1, y1, cb_addr(self.cb_parts, h * p.RT * 4096), self.s_parts, p.H, 1)
+            words = pd.words()
+            ds = [d for fn in self.act_dests for d in fn(chip, h, core)]
+            words.append(len(ds))
+            for d in ds:
+                words += d.words()
+            return words
+
+        role = Role(
+            name="hub",
+            source=f"{KERNEL_DIR}/hub_role.cpp",
+            named=named,
+            variants=[Variant(cores=p.cores)],
+            fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest=True,
+            dst_full_sync=True,
+            unpack_fp32_cbs=(self.cb_x, self.cb_z, self.cb_a, self.cb_rs),
+            common={"trisc": self.coeff_words},
+            per_core={"ncrisc": ncrisc, "brisc": brisc},
+        )
+        return self.prog.add_role(role)

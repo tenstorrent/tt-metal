@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+// STREAMER stage: a table-driven matvec worker.  out[B, n_slice] = act[B, K] @ W[K, n_slice] for each job of the
+// table, weights streamed from this core's DRAM region into an L1 ring as far ahead as the ring allows (across job
+// boundaries), bf16 activations x bfp8/bf16 weights with fp32 accumulation (custom_mm, LoFi), output slice NoC-written
+// to the consumer(s) with a semaphore increment.  README.md has the table formats.
+//
+//   NCRISC  streamer_reader   weight blocks DRAM -> ring CB (w_cb), static or indexed (expert) segments
+//   BRISC   streamer_writer   per job: wait the activation semaphore, hand the activation CB to compute; send the
+//                             output groups to the destinations, signal them
+//   TRISC   streamer_compute  per job: matmul blocks from the ring, optional epilogue, pack to the job's out CB
+#pragma once
+
+#include "fused_common.hpp"
+
+#if defined(COMPILE_FOR_TRISC)
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/experimental/custom_mm.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/pack.h"
+#include "api/compute/experimental/pack_block.h"
+#ifdef TRISC_MATH
+#include "sfpu_clamped_sq_relu.h"
+#endif
+#endif
+
+namespace ncf::streamer {
+
+// ---------------------------------------------------------------- job table (common runtime args, all RISCs)
+//   [0] num_jobs, then JOB_WORDS per job:
+constexpr uint32_t JOB_WORDS = 10;
+enum : uint32_t {
+    J_KT = 0,       // K tiles
+    J_NT = 1,       // N tiles on this core (every streamer core of the role has the same count)
+    J_CT = 2,       // output tiles per weight block (ct * kb == block_tiles)
+    J_KB = 3,       // K tiles per weight block
+    J_ACT_CB = 4,   // activation CB ([R,32] tiles, RT row tiles x KT)
+    J_ACT_SEM = 5,  // semaphore (id or L1 address, resolve_sem) to wait on before using the activation;
+                    // NO_SEM = same activation as the previous job (already handed over)
+    J_ACT_COUNT = 6,  // semaphore value meaning "activation complete"
+    J_OUT_CB = 7,     // output CB ([R,32] tiles; data format = output dtype)
+    J_EPI = 8,        // epilogue: 0 none, 1 clamped squared ReLU relu(16 tanh(x/16))^2
+    J_FLAGS = 9,      // bit0: last job using this activation (compute pops it)
+};
+constexpr uint32_t EPI_NONE = 0;
+constexpr uint32_t EPI_CLAMPED_SQ_RELU = 1;
+constexpr uint32_t FLAG_POP_ACT = 1;
+
+struct Job {
+    uint32_t kt, nt, ct, kb, act_cb, act_sem, act_count, out_cb, epi, flags;
+    FORCE_INLINE void load(ArgCursor& c) {
+        kt = c.next();
+        nt = c.next();
+        ct = c.next();
+        kb = c.next();
+        act_cb = c.next();
+        act_sem = c.next();
+        act_count = c.next();
+        out_cb = c.next();
+        epi = c.next();
+        flags = c.next();
+    }
+};
+
+// ---------------------------------------------------------------- NCRISC: weight streaming
+// Per-core runtime args at the cursor: num_segments, then SEG_WORDS per segment:
+//   0 DRAM address (offset in the bank), 1 bank id, 2 blocks, 3 index-ready semaphore (resolve_sem; NO_SEM =
+//   static segment), 4 index L1 address (uint32 expert id), 5 bytes per index step (address += id * step)
+constexpr uint32_t SEG_WORDS = 6;
+
+#if defined(COMPILE_FOR_NCRISC)
+template <uint32_t w_cb, uint32_t block_tiles, uint32_t max_inflight, uint32_t vc>
+FORCE_INLINE void reader(ArgCursor pc, Tracer& tr) {
+    static_assert(max_inflight >= 1 && max_inflight <= 8, "1..8 blocks in flight");
+    const uint32_t tile_bytes = get_tile_size(w_cb);
+    const uint32_t block_bytes = block_tiles * tile_bytes;
+    auto& iface = get_local_cb_interface(w_cb);
+    const uint32_t ring_base = iface.fifo_limit - iface.fifo_size;
+    const uint32_t ring_end = iface.fifo_limit;
+
+    reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+    uint32_t inflight = 0;
+    uint32_t trid_issue = 1, trid_done = 1;
+    auto retire = [&]() {
+        noc_async_read_barrier_with_trid(trid_done);
+        cb_push_back(w_cb, block_tiles);
+        trid_done = trid_done == max_inflight ? 1 : trid_done + 1;
+        --inflight;
+    };
+
+    const uint32_t nseg = pc.next();
+    tr.mark(0x100);
+    for (uint32_t s = 0; s < nseg; ++s) {
+        uint32_t addr = pc.next();
+        const uint32_t bank = pc.next();
+        const uint32_t blocks = pc.next();
+        const uint32_t idx_sem = pc.next();
+        const uint32_t idx_addr = pc.next();
+        const uint32_t idx_step = pc.next();
+        if (idx_sem != NO_SEM) {
+            noc_semaphore_wait_min(sem_ptr(resolve_sem(idx_sem)), 1);
+            addr += *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(idx_addr) * idx_step;
+        }
+        const uint64_t base = get_noc_addr_from_bank_id<true>(bank, 0);
+        noc_async_read_one_packet_set_state<true>(base, block_bytes, vc);
+        for (uint32_t b = 0; b < blocks; ++b) {
+            if (inflight == max_inflight) {
+                retire();
+            }
+            cb_reserve_back(w_cb, (inflight + 1) * block_tiles);
+            uint32_t dst = get_write_ptr(w_cb) + inflight * block_bytes;
+            if (dst >= ring_end) {
+                dst -= ring_end - ring_base;
+            }
+            noc_async_read_set_trid(trid_issue);
+            noc_async_read_one_packet_with_state_with_trid((uint32_t)base, addr, dst, trid_issue);
+            addr += block_bytes;
+            trid_issue = trid_issue == max_inflight ? 1 : trid_issue + 1;
+            ++inflight;
+        }
+    }
+    while (inflight) {
+        retire();
+    }
+    tr.mark(0x1FF);
+}
+#endif
+
+// ---------------------------------------------------------------- BRISC: activation hand-off and output sends
+// Per-core runtime args at the cursor: per job, num_dests then DEST_WORDS per destination (fused_common.hpp Dest).
+// Destinations cover tile ranges of this core's nt output tiles aligned to the job's ct groups.
+#if defined(COMPILE_FOR_BRISC)
+template <uint32_t RT>
+FORCE_INLINE void writer(ArgCursor jobs, ArgCursor pc, Tracer& tr) {
+    const uint32_t njobs = jobs.next();
+    for (uint32_t j = 0; j < njobs; ++j) {
+        Job job;
+        job.load(jobs);
+        if (job.act_sem != NO_SEM) {
+            // landing CB filled by remote producers: wait for all of them, then hand it to compute
+            cb_reserve_back(job.act_cb, RT * job.kt);
+            noc_semaphore_wait_min(sem_ptr(resolve_sem(job.act_sem)), job.act_count);
+            cb_push_back(job.act_cb, RT * job.kt);
+            tr.mark(0x200 + j);
+        }
+        const uint32_t ndest = pc.next();
+        Dest dests[4];
+        for (uint32_t d = 0; d < ndest; ++d) {
+            dests[d].load(pc);
+        }
+        const uint32_t out_tile_bytes = get_tile_size(job.out_cb);
+        const uint32_t groups = job.nt / job.ct;
+        const uint32_t group_tiles = RT * job.ct;
+        for (uint32_t g = 0; g < groups; ++g) {
+            cb_wait_front(job.out_cb, group_tiles);
+            const uint32_t src = get_read_ptr(job.out_cb);
+            const uint32_t t0 = g * job.ct;
+            for (uint32_t d = 0; d < ndest; ++d) {
+                const Dest& e = dests[d];
+                if (t0 < e.first || t0 >= e.first + e.count) {
+                    continue;
+                }
+                const uint32_t off = (t0 - e.first) * out_tile_bytes;
+                for (uint32_t rt = 0; rt < RT; ++rt) {
+                    e.write(src + rt * job.ct * out_tile_bytes, off + rt * e.row_stride, job.ct * out_tile_bytes);
+                }
+                if (t0 + job.ct == e.first + e.count) {
+                    e.signal();
+                }
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(job.out_cb, group_tiles);
+        }
+        tr.mark(0x280 + j);
+    }
+    noc_async_write_barrier();
+}
+#endif
+
+// ---------------------------------------------------------------- TRISC: matmul + epilogue + pack
+#if defined(COMPILE_FOR_TRISC)
+constexpr auto MM_LAYOUT = CustomMmDestLayout::DefaultSplitAcc;
+
+template <uint32_t w_cb, uint32_t block_tiles, uint32_t RT, bool transpose_w>
+FORCE_INLINE void compute(ArgCursor jobs, Tracer& tr) {
+    const uint32_t njobs = jobs.next();
+    bool first = true;
+    uint32_t last_out_cb = 0;
+    for (uint32_t j = 0; j < njobs; ++j) {
+        Job job;
+        job.load(jobs);
+        last_out_cb = job.out_cb;
+        if (first) {
+            custom_mm_block_init<transpose_w, MM_LAYOUT>(job.act_cb, w_cb, job.out_cb, job.ct);
+            first = false;
+        } else {
+            reconfig_full_operand<SrcOrder::Reverse>(job.act_cb, w_cb);
+            pack_reconfig_data_format(job.out_cb);
+            custom_mm_block_init_short<transpose_w, MM_LAYOUT>(job.act_cb, w_cb, job.out_cb, job.ct);
+        }
+        if (job.epi == EPI_CLAMPED_SQ_RELU) {
+            MATH((ncf_sfpu::clamped_sq_relu_init()));
+        }
+        pack_block_contiguous_init(job.out_cb);
+        if (job.act_sem != 0xFFFFFFFF) {
+            cb_wait_front(job.act_cb, RT * job.kt);
+        }
+        tr.mark(0x300 + j);
+        const uint32_t groups = job.nt / job.ct;
+        const uint32_t kblocks = job.kt / job.kb;
+        const uint32_t group_tiles = RT * job.ct;
+        for (uint32_t g = 0; g < groups; ++g) {
+            tile_regs_acquire();
+            for (uint32_t kb = 0; kb < kblocks; ++kb) {
+                cb_wait_front(w_cb, block_tiles);
+                const uint32_t k0 = kb * job.kb;
+                if (kb + 1 < kblocks) {
+                    for (uint32_t rt = 0; rt < RT; ++rt) {
+                        custom_mm_block<MM_LAYOUT, false>(
+                            job.act_cb, w_cb, rt * job.kt + k0, 0, rt * job.ct, job.kb, job.ct);
+                    }
+                } else {
+                    for (uint32_t rt = 0; rt < RT; ++rt) {
+                        custom_mm_block<MM_LAYOUT, true>(
+                            job.act_cb, w_cb, rt * job.kt + k0, 0, rt * job.ct, job.kb, job.ct);
+                    }
+                }
+                cb_pop_front(w_cb, block_tiles);
+            }
+            if (job.epi == EPI_CLAMPED_SQ_RELU) {
+                for (uint32_t t = 0; t < group_tiles; ++t) {
+                    MATH((ncf_sfpu::clamped_sq_relu_tile(t)));
+                }
+            }
+            tile_regs_commit();
+            cb_reserve_back(job.out_cb, group_tiles);
+            tile_regs_wait();
+            pack_block_contiguous(0, job.out_cb, group_tiles);
+            cb_push_back(job.out_cb, group_tiles);
+            tile_regs_release();
+        }
+        if (job.flags & FLAG_POP_ACT) {
+            cb_pop_front(job.act_cb, RT * job.kt);
+        }
+        tr.mark(0x380 + j);
+    }
+    custom_mm_block_uninit<MM_LAYOUT>(last_out_cb);
+}
+#endif
+
+}  // namespace ncf::streamer

@@ -1,0 +1,270 @@
+"""STREAMER role, host side: core placement next to the DRAM banks, per-core weight layout, job tables.
+
+Weight layout (one DRAM HEIGHT_SHARDED tensor per program, one shard per DRAM bank): the bank's shard is the
+concatenation of the streams of the cores reading from that bank; a core's stream is, job after job, its N slice in
+consumption order: for each output group g (ct tiles), for each K block (kb tiles), the kb x ct tiles in [k][c] order.
+Every tile is converted to bfp8_b (or kept bf16) on its own. With `transposed` (the default for checkpoint weights)
+a tile holds W[n-block, k-block] of the nn.Linear weight [N, K] (custom_mm transposes it on unpack), so the bfp8
+shared exponent runs along K, like the MX block scales.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import torch
+import ttnn
+
+from .kernels_layout import DEST_WORDS, JOB_WORDS, SEG_WORDS
+from .program import NO_SEM, Role, Variant, KERNEL_DIR, tile_bytes
+
+EPI_NONE, EPI_CLAMPED_SQ_RELU = 0, 1
+FLAG_POP_ACT = 1
+
+
+@dataclass
+class Dest:
+    """Destination of a producer's output tiles (kernels/fused_common.hpp ncf::Dest)."""
+
+    kind: int  # 0 unicast, 1 multicast
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    addr: int
+    sem: int  # program semaphore id (< 1024) or L1 address
+    ndest: int = 1
+    loopback: int = 0
+    first: int = 0
+    count: int = 0
+    row_stride: int = 0
+
+    def words(self):
+        w = [self.kind, self.x0, self.y0, self.x1, self.y1, self.addr, self.sem,
+             self.ndest | (self.loopback << 16), self.first, self.count, self.row_stride]
+        assert len(w) == DEST_WORDS
+        return w
+
+
+@dataclass
+class Job:
+    """One matvec job of the table: out[B, N] = act[B, K] @ W^T, W the nn.Linear weight [N, K] (this chip's slice)."""
+
+    name: str
+    weight: torch.Tensor  # [N, K] (per chip: list of tensors, see Streamers.add_job)
+    act_cb: int
+    act_sem: int  # NO_SEM: same activation as the previous job
+    act_count: int
+    out_cb: int
+    epi: int = EPI_NONE
+    pop_act: bool = True
+    ct: int = 1
+    # dests(chip, core_index, core) -> list[Dest] (first/count relative to this core's nt tiles)
+    dests: object = None
+
+
+def noc_xy(mesh, core):
+    v = mesh.worker_core_from_logical_core(core)
+    return v.x, v.y
+
+
+def dram_bank_cores(mesh, per_bank: int, noc=ttnn.NOC.NOC_0):
+    """`per_bank` worker cores per DRAM bank, starting from the optimal core of each bank and growing along its row
+    away from the DRAM column. Returns [(bank, core)], banks interleaved."""
+    grid = mesh.compute_with_storage_grid_size()
+    opt = mesh.get_optimal_dram_bank_to_logical_worker_assignment(noc)
+    taken = set()
+    per = []
+    for b, c in enumerate(opt):
+        cores = [c]
+        taken.add((c.x, c.y))
+        step = 1 if c.x < grid.x // 2 else -1
+        x = c.x
+        while len(cores) < per_bank:
+            x += step
+            if not (0 <= x < grid.x):
+                raise RuntimeError(f"cannot place {per_bank} cores for bank {b} on row {c.y}")
+            if (x, c.y) in taken:
+                continue
+            cores.append(ttnn.CoreCoord(x, c.y))
+            taken.add((x, c.y))
+        per.append(cores)
+    out = []
+    for i in range(per_bank):
+        for b in range(len(opt)):
+            out.append((b, per[b][i]))
+    return out
+
+
+class Streamers:
+    """A STREAMER role: cores, ring, job table; builds the weight tensor and runtime args."""
+
+    def __init__(self, prog, name, placement, *, rows, row_tiles=1, block_tiles=8, ring_blocks=6, max_inflight=2,
+                 wdtype=ttnn.bfloat8_b, transposed=True, noc1_cores=None, vc=0):
+        self.prog = prog
+        self.mesh = prog.mesh
+        self.name = name
+        self.placement = placement  # [(bank, core)]
+        self.cores = [c for _, c in placement]
+        self.rows = rows  # R: rows per activation tile (1, 2, 4, 8)
+        self.rt = row_tiles
+        self.block_tiles = block_tiles
+        self.ring_blocks = ring_blocks
+        self.max_inflight = max_inflight
+        self.wdtype = wdtype
+        self.transposed = transposed
+        self.noc1 = set() if noc1_cores is None else {(c.x, c.y) for c in noc1_cores}
+        self.vc = vc
+        self.jobs: list[Job] = []
+        self.w_cb = prog.cb(f"{name}.ring", self.cores, wdtype, block_tiles * ring_blocks)
+        self.weight_tensor = None
+
+    # ------------------------------------------------------------------ jobs
+    def add_job(self, job: Job):
+        self.jobs.append(job)
+        return job
+
+    def nt(self, job):
+        n = self._chip_weight(job, 0).shape[0] // 32
+        if n % len(self.cores):
+            raise ValueError(f"{job.name}: {n} N tiles do not split over {len(self.cores)} streamer cores")
+        return n // len(self.cores)
+
+    @staticmethod
+    def _chip_weight(job, chip):
+        return job.weight[chip] if isinstance(job.weight, (list, tuple)) else job.weight
+
+    def _job_shape(self, job):
+        w = self._chip_weight(job, 0)
+        N, K = w.shape
+        kt, nt = K // 32, self.nt(job)
+        if nt % job.ct:
+            raise ValueError(f"{job.name}: ct {job.ct} does not divide nt {nt}")
+        if self.block_tiles % job.ct:
+            raise ValueError(f"{job.name}: ct {job.ct} does not divide block {self.block_tiles}")
+        kb = self.block_tiles // job.ct
+        if kt % kb:
+            raise ValueError(f"{job.name}: kb {kb} does not divide kt {kt}")
+        if self.rt * job.ct > 4:
+            raise ValueError("fp32 DEST holds 4 custom_mm tiles: rt * ct <= 4")
+        return kt, nt, job.ct, kb
+
+    # ------------------------------------------------------------------ weights
+    def _core_stream(self, job, chip, ci):
+        w = self._chip_weight(job, chip).float()
+        kt, nt, ct, kb = self._job_shape(job)
+        tiles = []
+        n0 = ci * nt
+        for g in range(nt // ct):
+            for kblk in range(kt // kb):
+                for kk in range(kb):
+                    k = kblk * kb + kk
+                    for c in range(ct):
+                        n = n0 + g * ct + c
+                        t = w[n * 32 : (n + 1) * 32, k * 32 : (k + 1) * 32]
+                        tiles.append(t if self.transposed else t.t())
+        return tiles
+
+    def build_weights(self):
+        """One DRAM HEIGHT_SHARDED tensor holding every job's weights for every streamer core (per chip)."""
+        nbanks = self.mesh.dram_grid_size().x
+        chips = len(self.prog.chips)
+        per_chip = []
+        self.core_offset = {}  # core index -> tile offset in its bank
+        bank_tiles = [0] * nbanks
+        # tiles per core (same for every chip)
+        counts = []
+        for ci in range(len(self.cores)):
+            cnt = 0
+            for j in self.jobs:
+                kt, nt, ct, kb = self._job_shape(j)
+                cnt += kt * nt
+            counts.append(cnt)
+        for ci, (b, c) in enumerate(self.placement):
+            self.core_offset[ci] = bank_tiles[b]
+            bank_tiles[b] += counts[ci]
+        T = max(bank_tiles)
+        self.bank_tiles = T
+        for chip in range(chips):
+            banks = [[] for _ in range(nbanks)]
+            for ci, (b, c) in enumerate(self.placement):
+                for j in self.jobs:
+                    banks[b] += self._core_stream(j, chip, ci)
+            rows = []
+            for b in range(nbanks):
+                t = banks[b] + [torch.zeros(32, 32)] * (T - len(banks[b]))
+                rows.append(torch.cat(t, 0))
+            per_chip.append(torch.cat(rows, 0))
+        full = torch.cat(per_chip, 0)  # [chips * nbanks * T * 32, 32]
+        dram = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nbanks - 1, 0))])
+        mc = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.DRAM,
+            ttnn.ShardSpec(dram, [T * 32, 32], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+        host = ttnn.from_torch(
+            full, dtype=self.wdtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        )
+        self.weight_tensor = ttnn.to_device(host, self.mesh, memory_config=mc)
+        self.prog.io_tensors.append(self.weight_tensor)
+        return self.weight_tensor
+
+    def weight_bytes_per_chip(self):
+        return sum(self._job_shape(j)[0] * self._job_shape(j)[1] for j in self.jobs) * len(self.cores) * tile_bytes(
+            self.wdtype
+        )
+
+    # ------------------------------------------------------------------ runtime args
+    def _job_table(self):
+        words = [len(self.jobs)]
+        for j in self.jobs:
+            kt, nt, ct, kb = self._job_shape(j)
+            words += [kt, nt, ct, kb, j.act_cb, j.act_sem, j.act_count, j.out_cb, j.epi,
+                      FLAG_POP_ACT if j.pop_act else 0]
+        assert len(words) == 1 + JOB_WORDS * len(self.jobs)
+        return words
+
+    def _segments(self, chip, core):
+        ci = self._cidx[(core.x, core.y)]
+        b = self.placement[ci][0]
+        tb = tile_bytes(self.wdtype)
+        nblocks = sum(self._job_shape(j)[0] * self._job_shape(j)[1] for j in self.jobs) // self.block_tiles
+        addr = self.weight_tensor.buffer_address() + self.core_offset[ci] * tb
+        return [1, addr, b, nblocks, NO_SEM, 0, 0]
+
+    def _dests(self, chip, core):
+        ci = self._cidx[(core.x, core.y)]
+        words = []
+        for j in self.jobs:
+            ds = j.dests(chip, ci, core) if j.dests is not None else []
+            if len(ds) > 4:
+                raise ValueError("at most 4 destinations per job")
+            words.append(len(ds))
+            for d in ds:
+                words += d.words()
+        return words
+
+    def role(self) -> Role:
+        if self.weight_tensor is None:
+            self.build_weights()
+        self._cidx = {(c.x, c.y): i for i, c in enumerate(self.cores)}
+        named = dict(w_cb=self.w_cb, block_tiles=self.block_tiles, rt=self.rt, max_inflight=self.max_inflight,
+                     vc=self.vc, transpose_w=1 if self.transposed else 0)
+        v0 = [c for c in self.cores if (c.x, c.y) not in self.noc1]
+        v1 = [c for c in self.cores if (c.x, c.y) in self.noc1]
+        variants = []
+        if v0:
+            variants.append(Variant(cores=v0, ncrisc_noc=ttnn.NOC.NOC_0))
+        if v1:
+            variants.append(Variant(cores=v1, ncrisc_noc=ttnn.NOC.NOC_1))
+        table = self._job_table()
+        role = Role(
+            name=self.name,
+            source=f"{KERNEL_DIR}/streamer_role.cpp",
+            named=named,
+            variants=variants,
+            fidelity=ttnn.MathFidelity.LoFi,
+            fp32_dest=True,
+            common={"brisc": table, "trisc": table},
+            per_core={"ncrisc": self._segments, "brisc": self._dests},
+        )
+        return self.prog.add_role(role)

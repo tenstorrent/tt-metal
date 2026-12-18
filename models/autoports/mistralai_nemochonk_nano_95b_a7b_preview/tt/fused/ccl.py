@@ -1,0 +1,97 @@
+"""CCL role, host side: the in-program all-reduce of a sublayer's partial update over the 1x4 line (kernels/ccl.hpp).
+
+All-gather of partials, reduced by the consumer: every chip's partial lands in its own slot of the hub cores' Z
+landing on every chip (local: written by the producers; remote: line-multicast fabric packets from this chip's CCL
+core, one fused write + semaphore increment per packet), and the hub sums the four slots in fp32.
+"""
+from __future__ import annotations
+
+import ttnn
+
+from .mesh import line
+from .program import KERNEL_DIR, Role, Variant, crs
+from .streamer import Dest, noc_xy
+from .kernels_layout import PACKET_WORDS
+
+
+
+class LineAllGather:
+    """One CCL core per chip sending this chip's partial (an L1 buffer on the CCL core, laid out like the hub slots,
+    [h][rt][f] flat fp32 tiles) to the hub cores of the other chips."""
+
+    def __init__(self, prog, core, hub, *, link=0):
+        self.prog = prog
+        self.mesh = prog.mesh
+        self.core = core
+        self.hub = hub
+        self.link = link
+        p = hub.plan
+        self.plan = p
+        self.slot_bytes = p.RT * p.F * 4096  # one hub core's share of the partial
+        shard = ttnn.ShardSpec(crs([core]), [p.H * p.RT * p.F, 1024], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
+        self.buf = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([p.H * p.RT * p.F, 1024]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT, self.mesh, mc)
+        prog.io_tensors.append(self.buf)
+        self.sem = prog.sem("ccl.ready", [core])
+        self.ready_count = None  # set by the block builder: producer signals expected
+        self.tile = 4096
+        self.per_packet = max(1, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // self.tile)
+
+    def buf_addr(self, h, rt=0, byte_off=0):
+        return self.buf.buffer_address() + h * self.slot_bytes + rt * self.plan.F * 4096 + byte_off
+
+    def packets(self, rank):
+        """[(src, bytes, x, y, dst, sem)] for this chip: every hub core's share, chunked by the payload limit."""
+        p = self.plan
+        out = []
+        for h, hc in enumerate(p.cores):
+            x, y = noc_xy(self.mesh, hc)
+            base_src = self.buf_addr(h)
+            base_dst = self.hub.z_slot_addr(rank)
+            nt = p.RT * p.F
+            for t0 in range(0, nt, self.per_packet):
+                n = min(self.per_packet, nt - t0)
+                out.append((base_src + t0 * self.tile, n * self.tile, x, y, base_dst + t0 * self.tile, self.hub.zsem))
+        return out
+
+    def packets_per_hub(self):
+        p = self.plan
+        nt = p.RT * p.F
+        return (nt + self.per_packet - 1) // self.per_packet
+
+    def role(self):
+        geo = line(self.mesh)
+        TP = len(geo.nodes)
+        assert self.ready_count is not None
+
+        def args(chip, core, direction):
+            r = chip[1]
+            rng = (TP - 1 - r) if direction == "fwd" else r
+            pk = self.packets(r)
+            w = [rng, self.sem, self.ready_count, len(pk)]
+            for e in pk:
+                w += list(e)
+            return w
+
+        def fabric(chip, seed):
+            r = chip[1]
+            out = {"ncrisc": {}, "brisc": {}}
+            key = (self.core.x, self.core.y)
+            if r + 1 < TP:
+                out["brisc"][key] = ttnn.setup_fabric_connection(
+                    self.mesh, geo.nodes[r], geo.nodes[r + 1], self.link, seed, self.core)
+            if r > 0:
+                out["ncrisc"][key] = ttnn.setup_fabric_connection(
+                    self.mesh, geo.nodes[r], geo.nodes[r - 1], self.link, seed, self.core)
+            return out
+
+        role = Role(
+            name="ccl",
+            source=f"{KERNEL_DIR}/ccl_role.cpp",
+            named={},
+            variants=[Variant(cores=[self.core])],
+            per_core={"brisc": lambda chip, c: args(chip, c, "fwd"), "ncrisc": lambda chip, c: args(chip, c, "bwd")},
+            fabric=fabric,
+        )
+        return self.prog.add_role(role)
