@@ -243,8 +243,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormShardedProgramFactory::create_
         .is_post_all_gather = is_post_all_gather,
         .use_two_stage_reduce = grid.use_two_stage_reduce,
         .use_welford = use_welford,
-        .skip_write_back = skip_write_back,
-        .rms_norm = rms_norm};
+        .skip_write_back = skip_write_back};
     auto dfb_sizes = dfb_size_params.compute();
 
     // Get kernel paths using helper

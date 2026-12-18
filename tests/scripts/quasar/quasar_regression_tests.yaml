@@ -102,6 +102,13 @@ unit_tests_legacy:
     config: 2x3_DISPATCH
     back2back: true
 
+  # A reduced worker grid leaves Tensix outside the compute grid on the FDS wire.
+  - filter: "*TestSubDeviceReducedGridReadAfterProgram*"
+    config: 2x3_DISPATCH
+    back2back: true
+    env:
+      TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE: "0,1"
+
   # - filter: "*QuasarMultiSemaphorePipeline"
   #   config: 2x3_DISPATCH
   #   back2back: true
@@ -972,13 +979,20 @@ unit_tests_dispatch:
 unit_tests_llk:
   # LLKQuasarMeshDeviceSingleCardFixture:
   # mailboxes, BFD datacopy, MX fp4/fp6/fp8/int typecast, DFB broadcast,
-  # transpose-dest, pack/unpack tilize, reconfig, matmul no-MOP and MxFp4x2,
+  # transpose-dest, pack/unpack tilize, reconfig, matmul MxFp4x2,
   # column reduce MxFp4x2, SFPU reduce, Quasar SFPU relu / unpack-to-dest.
-  - filter: "LLKQuasarMeshDeviceSingleCardFixture*"
+  - filter: "LLKQuasarMeshDeviceSingleCardFixture*:-*ReconfigSrcA"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # Reconfig on a to-dest DFB only fails through LLK_ASSERT, so run it with LLK asserts on.
+  - filter: "*ReconfigSrcA"
+    config: 1x3
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+      TT_METAL_LLK_ASSERTS: 1
 
   # Unary SFPU on LLKMeshDeviceFixture, including approx, 32-bit dest, and
   # the Int32 unary suite. On Quasar none of these ops take the arch skip.
@@ -1009,9 +1023,16 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Typecast pairs that do not hit the in-test skip (UInt8, Int16, or a
-  # non-Float32 input packed to Int32).
-  - filter: "*Float16_b_to_Float32*:*Float16_b_to_MxFp8P*:*Float16_b_to_MxFp8R*:*Float32_to_Float16_b*:*Float32_to_Int32*:*Float32_to_MxFp8P*:*Float32_to_MxFp8R*:*Int32_to_Float16_b*:*Int32_to_Float32*:*Int32_to_MxFp8P*:*Int32_to_MxFp8R*:*MxFp8P_to_Float16_b*:*MxFp8P_to_Float32*:*MxFp8R_to_Float16_b*:*MxFp8R_to_Float32*"
+  # Exact exp on the columns of a Float32 tile unpacked straight into a 32-bit dest.
+  - filter: "LLKMeshDeviceFixture.TensixSfpuExpExactColumnFp32"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # Every typecast pair. The filter avoids the SingleCoreSfpu prefix so the
+  # emulator nightly keeps it out of its SFPU op sweep section.
+  - filter: "*.TensixSfpuTypecast/*"
     config: 1x3
     back2back: true
     env:
@@ -1026,42 +1047,43 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Transpose WH on LLKMeshDeviceFixture. TransposeWHDest skips on Quasar;
-  # the dest variants are QuasarTransposeWHDest* on LLKQuasarMeshDeviceSingleCardFixture.
-  - filter: "LLKMeshDeviceFixture.TensixComputeTransposeWH:LLKMeshDeviceFixture.TensixComputeTransposeWHShortInit"
+  # Transpose WH on LLKMeshDeviceFixture, including transpose in dest after a
+  # datacopy through SrcA. The unpack-to-dest variants are QuasarTransposeWHDest*
+  # on LLKQuasarMeshDeviceSingleCardFixture.
+  - filter: "LLKMeshDeviceFixture.TensixComputeTransposeWH:LLKMeshDeviceFixture.TensixComputeTransposeWHShortInit:LLKMeshDeviceFixture.TensixComputeTransposeWHDest"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Reduce on LLKMeshDeviceSingleCardFixture. Runs on Blackhole and Quasar.
-  # ReduceWTinyTiles skips on Quasar. MxFp4 column reduce is on LLKQuasarMeshDeviceSingleCardFixture.
-  - filter: "LLKMeshDeviceSingleCardFixture.TensixComputeReduceH:LLKMeshDeviceSingleCardFixture.TensixComputeReduceW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHWMathOnly"
+  # Reduce on LLKMeshDeviceSingleCardFixture. Runs on Blackhole and Quasar,
+  # including a row reduce of 16x32 tiles. MxFp4 column reduce is on
+  # LLKQuasarMeshDeviceSingleCardFixture.
+  - filter: "LLKMeshDeviceSingleCardFixture.TensixComputeReduceH:LLKMeshDeviceSingleCardFixture.TensixComputeReduceW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWTinyTiles"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
   # Eltwise binary on LLKMeshDeviceFixtureSlowDispatchOnly. Single-tile,
-  # multi-tile, dest-acc, and with-dest-reuse. Skipped on Quasar: dest-reuse
-  # directions, col broadcast, and tiny-tile row broadcast.
-  - filter: "*TensixBinaryComputeSingleCoreSingleTile*:*TensixBinaryComputeSingleCoreMultiTileAdd*:*TensixBinaryComputeSingleCoreMultiTileSub*:*TensixBinaryComputeSingleCoreMultiTileMul*"
+  # multi-tile, dest-acc, with-dest-reuse, and dest reuse through SrcA and
+  # SrcB. Skipped on Quasar: col broadcast and tiny-tile row broadcast.
+  - filter: "*TensixBinaryComputeSingleCoreSingleTile*:*TensixBinaryComputeSingleCoreMultiTileAdd*:*TensixBinaryComputeSingleCoreMultiTileSub*:*TensixBinaryComputeSingleCoreMultiTileMul*:*TensixBinaryComputeSingleCoreMultiTileDestReuseDirections"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Matmul cases on LLKMeshDeviceFixture that do not skip on Quasar, plus the Quasar int8 matmul suite.
-  # No-MOP and MxFp4x2 are on LLKQuasarMeshDeviceSingleCardFixture. Single-tile and single-block
-  # single-tile matmul skip on Quasar.
-  - filter: "LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockSpillReloadComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockL1AccComputeMatmul:QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture.*"
+  # Matmul cases on LLKMeshDeviceFixture that do not skip on Quasar, plus the Quasar int8 matmul suite
+  # and the tiny-tile matmul suite (every shape through the MOP and no-MOP kernels). MxFp4x2 is on
+  # LLKQuasarMeshDeviceSingleCardFixture. Single-tile and single-block single-tile matmul skip on Quasar.
+  - filter: "LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockSpillReloadComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockL1AccComputeMatmul:QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture.*:Quasar/MatmulTinyTilesFixture.*"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # copy_block / pack_block on LLKMeshDeviceFixture. Quasar returns after the
-  # first sync mode; the test still runs.
+  # copy_block / pack_block on LLKMeshDeviceFixture, every dest mode.
   - filter: "LLKMeshDeviceFixture.TensixComputeCopyBlockMultiple:LLKMeshDeviceFixture.TensixComputeCopyBlockComputeBottleneck:LLKMeshDeviceFixture.TensixComputeCopyPackBlockMultiple:LLKMeshDeviceFixture.TensixComputeCopyPackBlockComputeBottleneck"
     config: 1x3
     back2back: true
@@ -1069,6 +1091,31 @@ unit_tests_llk:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
   - filter: "LLKMeshDeviceFixture.TensixComputeCumsumColumnwise:LLKMeshDeviceFixture.TensixComputeCumsumRowwise"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # Tile copy with pack reconfig, split dest-acc and L1 accumulation.
+  - filter: "LLKMeshDeviceFixture.TensixTileCopyReconfigExplicitSplitDstAcc:LLKMeshDeviceFixture.TensixTileCopyReconfigL1Acc"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # Unpack-to-dest row broadcast into a nonzero dest offset.
+  - filter: "LLKMeshDeviceFixture.TensixUnpackToDestRowBcastNonzeroDstOffset"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
+  # Quasar-only tests on QuasarMeshDeviceSingleCardFixture, which the
+  # LLKQuasarMeshDeviceSingleCardFixture filter does not match: SFPU relu under
+  # pack backpressure and unpack-to-dest. Keep this entry out of a back2back
+  # batch with that filter: the runner joins batched filters with ':', so after
+  # its '-*ReconfigSrcA' this pattern would become an exclusion.
+  - filter: "QuasarMeshDeviceSingleCardFixture.*"
     config: 1x3
     back2back: true
     env:

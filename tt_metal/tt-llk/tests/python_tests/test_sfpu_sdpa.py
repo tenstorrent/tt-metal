@@ -354,29 +354,23 @@ def _correction_stimulus_tiles(torch_format):
     return [tiles[name].to(torch_format) for name in CORRECTION_TILE_NAMES]
 
 
-def _dest_configurations():
-    """Cover both the four-tile FP32 half-sync layout and the five-tile layout."""
-    return [
-        (Precision.Bf16Dest, DestSync.Half),
-        (Precision.Bf16Dest, DestSync.Full),
-        (Precision.Fp32Dest, DestSync.Half),
-        (Precision.Fp32Dest, DestSync.Full),
-        (Precision.Fp32E2E, DestSync.Half),
-        (Precision.Fp32E2E, DestSync.Full),
-    ]
+# Precision x DestSync covers both the four-tile FP32 half-sync layout and the five-tile layout.
+CORRECTION_DEST_SYNCS = (DestSync.Half, DestSync.Full)
 
 
 # The correction body reads no APPROX, so it takes the Variant default rather than sweeping.
 @parametrize(
-    dest_config=_dest_configurations(),
+    precision=list(Precision),
+    dest_sync=list(CORRECTION_DEST_SYNCS),
     scale_bf16=list(CORRECTION_SCALE_BF16_VALUES),
 )
-def test_sfpu_sdpa_correction(dest_config, scale_bf16):
-    _run_sfpu_sdpa_correction(dest_config, scale_bf16)
+def test_sfpu_sdpa_correction(precision, dest_sync, scale_bf16):
+    _run_sfpu_sdpa_correction(precision, dest_sync, scale_bf16)
 
 
 def _run_sfpu_sdpa_correction(
-    dest_config,
+    precision,
+    dest_sync,
     scale_bf16,
     *,
     is_perf=False,
@@ -384,8 +378,6 @@ def _run_sfpu_sdpa_correction(
     run_types=None,
     loop_factor=1,
 ):
-    precision, dest_sync = dest_config
-
     formats = InputOutputFormat(precision.data_format, precision.data_format)
     torch_format = format_dict[formats.input_format]
 
