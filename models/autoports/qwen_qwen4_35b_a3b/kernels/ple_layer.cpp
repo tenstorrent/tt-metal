@@ -123,6 +123,23 @@ FORCE_INLINE void read_state(uint32_t j) {
 
 #if defined(TRISC)
 // out[o0 + i] = a[ia + i] (*) b[ib + i] for i < n, plain multiply
+// Hub per-row scalars live in cols 0..3: SFPU over faces 0 and 2 only (VectorMode::C), half the work of a full tile
+constexpr VectorMode VC = VectorMode::C;
+ALWI void vc_mul(uint32_t a, uint32_t b, uint32_t o) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_sfpu_binary_mul,
+        (APPROX, ckernel::BinaryOp::MUL, 8 /* ITERATIONS */, DST_ACCUM_MODE),
+        a,
+        b,
+        o,
+        VC)));
+}
+ALWI void vc_sqrt(uint32_t i) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sqrt, (APPROX, 8 /*ITERATIONS*/, DST_ACCUM_MODE, false), i, VC));
+}
 ALWI void mul_n(uint32_t a, uint32_t ia, uint32_t b, uint32_t ib, uint32_t n, uint32_t o, uint32_t o0) {
     cfg_bin(a, b, o);
     mul_init(a, b);
@@ -357,48 +374,48 @@ void kernel_main() {
         copy_tile(cb_hx, 0, 0);  // K
         copy_tile(cb_hx, 2, 1);  // Q
         binop_with_scalar_tile_init();
-        mul_unary_tile(0, 0x3a000000u);  // 1/2048
-        add_unary_tile(0, eps_bits);
-        mul_unary_tile(1, 0x3a000000u);
-        add_unary_tile(1, eps_bits);
+        mul_unary_tile(0, 0x3a000000u, VC);  // 1/2048
+        add_unary_tile(0, eps_bits, VC);
+        mul_unary_tile(1, 0x3a000000u, VC);
+        add_unary_tile(1, eps_bits, VC);
         rsqrt_tile_init();
-        rsqrt_tile(0);
-        rsqrt_tile(1);
+        rsqrt_tile(0, VC);
+        rsqrt_tile(1, VC);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);  // rk rq
+        vc_mul(0, 1, 0);  // rk rq
         copy_init(cb_hx);
         copy_tile(cb_hx, 1, 1);  // P
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        vc_mul(0, 1, 0);
         binop_with_scalar_tile_init();
-        mul_unary_tile(0, 0x3cb504f3u);  // 1/sqrt(2048) -> d
+        mul_unary_tile(0, 0x3cb504f3u, VC);  // 1/sqrt(2048) -> d
         // gate = d * |d|^(-1/2), |d| = sqrt(d^2 + 1e-12)
         mul_binary_tile_init();
-        mul_binary_tile(0, 0, 1);
+        vc_mul(0, 0, 1);
         binop_with_scalar_tile_init();
-        add_unary_tile(1, 0x2b8cbccc);  // 1e-12
+        add_unary_tile(1, 0x2b8cbccc, VC);  // 1e-12
         sqrt_tile_init();
-        sqrt_tile(1);
+        vc_sqrt(1);
         rsqrt_tile_init();
-        rsqrt_tile(1);
+        rsqrt_tile(1, VC);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 0);
+        vc_mul(0, 1, 0);
         sigmoid_tile_init();
-        sigmoid_tile(0);  // sg
+        sigmoid_tile<VC>(0);  // sg
         // cs = sg * rsqrt(sg^2 V / 2048 + eps)
         mul_binary_tile_init();
-        mul_binary_tile(0, 0, 1);
+        vc_mul(0, 0, 1);
         copy_init(cb_hx);
         copy_tile(cb_hx, 3, 2);  // V
         mul_binary_tile_init();
-        mul_binary_tile(1, 2, 1);
+        vc_mul(1, 2, 1);
         binop_with_scalar_tile_init();
-        mul_unary_tile(1, 0x3a000000u);
-        add_unary_tile(1, eps_bits);
+        mul_unary_tile(1, 0x3a000000u, VC);
+        add_unary_tile(1, eps_bits, VC);
         rsqrt_tile_init();
-        rsqrt_tile(1);
+        rsqrt_tile(1, VC);
         mul_binary_tile_init();
-        mul_binary_tile(0, 1, 1);
+        vc_mul(0, 1, 1);
         tile_regs_commit();
         tile_regs_wait();
         pack_to(0, cb_hy, 0);
