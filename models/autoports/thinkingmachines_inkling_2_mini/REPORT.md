@@ -1,4 +1,4 @@
-Current item: measure decode on a shared text prefix with independent page leases | started 2026-12-18 18:08:40 UTC | next: check integrated accuracy and launch API suite | latest B1 32768 DRAM utilization: 46.06% at 53bd63a9bd9 G
+Current item: trace high-KL positions through attention residuals and expert selection | started 2026-12-18 18:10:18 UTC | next: check live hybrid adapter and exact cold-reuse behavior | latest B1 32768 DRAM utilization: 43.66% at 53bd63a9bd9 QOGXA
 
 # Inkling 2 Mini on QB2
 
@@ -732,3 +732,54 @@ Estimate 0.13 h plus 0.05 device h for the 32K trial. The immutable repeated-pag
 93034de1063 matched the narrow results on every live activation in 42 tests at seven widths, visits 0/5 and S/X/XA, with zero padding. B128 / B2048 S 1.185–1.311 / 6.707–6.856 ms. X 2.212–2.360 / 12.740–12.750, XA 2.226–2.381 / 13.506–13.629 ms. Use the same ordered expert path when measuring actual prompt and continuation.
 
 989088c185f failed the strict e5m10 identity diagnostic. The Blackhole HiFi4 source path on one operand omits the least significant fraction bit and flushes subnormals, including 1+2⁻¹⁰ becoming 1. Random GEMM relative error ~0.00060 vs BF16 ~0.00237. Preserve the diagnostic. 655c4939468 supplies separately rounded scaled inputs, with the fixed alignment and storage size of BF16. Testing behind a separate flag on both prefill and decode. Estimated 0.08 h integration and 0.1 h device.
+
+### Matched attention gate sweep
+
+53bd63a9bd9, 0.0356 device h. Each comparison covers 579 teacher-forced positions with 553 scored. G supplies a lower gate term on fixed attention. This run also enables grouping and tiled controller inputs. The most precise QOGXA scored 97.29% top-1 with p95 0.03121. Mean KL of 0.01726 is elevated by large divergences on a few early positions.
+
+| Terms | Mean KL | p95 KL | Top-1 % | First 128 mean | First 128 p95 | First 128 top-1 % |
+|---|---:|---:|---:|---:|---:|---:|
+| G | 0.02117 | 0.06008 | 96.38 | 0.07245 | 0.29022 | 92.19 |
+| QOG | 0.01378 | 0.03889 | 97.29 | 0.04212 | 0.13254 | 92.97 |
+| QOGXA | 0.01726 | 0.03121 | 97.29 | 0.05351 | 0.15033 | 92.19 |
+| OG | 0.02488 | 0.04048 | 96.75 | 0.08366 | 0.25351 | 93.75 |
+| OGA | 0.01564 | 0.04468 | 96.20 | 0.04864 | 0.28263 | 92.19 |
+| QOGX | 0.01339 | 0.03261 | 96.38 | 0.04262 | 0.13715 | 92.19 |
+| GXA | 0.01448 | 0.03552 | 96.02 | 0.02327 | 0.14164 | 92.97 |
+| GX | 0.01608 | 0.04577 | 96.38 | 0.05396 | 0.19834 | 90.62 |
+
+Per group, measured / floor / excess in μs. Steps use the same B1/B16 cache geometry as the earlier decode sweep.
+
+G
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.1252 | 5.0086 | 45.02% |
+| 1 | 32,768 | 12.1622 | 5.6024 | 46.06% |
+| 16 | 128 | 40.6787 | 15.9516 | 39.21% |
+| 16 | 32,768 | 54.5679 | 25.3986 | 46.54% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3245 / 1157 / 2088 | 1806 / 354 / 1451 | 1153 / 6 / 1147 | 4222 / 3041 / 1181 | 700 / 450 / 250 |
+| 1 | 32,768 | 3240 / 1157 / 2083 | 2874 / 948 / 1926 | 1142 / 6 / 1137 | 4219 / 3041 / 1177 | 687 / 450 / 237 |
+| 16 | 128 | 12882 / 1157 / 11725 | 3417 / 539 / 2878 | 4130 / 88 / 4042 | 19465 / 13718 / 5747 | 785 / 450 / 335 |
+| 16 | 32,768 | 12886 / 1157 / 11729 | 17372 / 10040 / 7332 | 4053 / 88 / 3965 | 19345 / 13663 / 5682 | 913 / 450 / 462 |
+
+QOGXA
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.7834 | 5.0086 | 42.51% |
+| 1 | 32,768 | 12.8321 | 5.6024 | 43.66% |
+| 16 | 128 | 47.6210 | 15.9282 | 33.45% |
+| 16 | 32,768 | 61.6324 | 25.4763 | 41.34% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3744 / 1157 / 2588 | 1870 / 354 / 1515 | 1069 / 6 / 1063 | 4379 / 3041 / 1337 | 722 / 450 / 272 |
+| 1 | 32,768 | 3751 / 1157 / 2594 | 2915 / 948 / 1967 | 1077 / 6 / 1072 | 4386 / 3041 / 1345 | 703 / 450 / 253 |
+| 16 | 128 | 14797 / 1157 / 13640 | 3496 / 539 / 2957 | 4790 / 88 / 4703 | 23589 / 13695 / 9895 | 949 / 450 / 498 |
+| 16 | 32,768 | 14793 / 1157 / 13636 | 17477 / 10040 / 7437 | 4677 / 88 / 4590 | 23723 / 13741 / 9982 | 962 / 450 / 512 |
+
+The first 128 logits include a high-confidence fp32 prediction at position 79 (top-two margin 6.388 nats, entropy 0.015). Across the first 15 precision variants, its KL ranged from near zero to 6.46. Other recurrent large differences include positions 64, 67, 70, 76, 80 and 94. Trace intermediate activations and selected expert sets across visits at the same positions, before modifying precision again. Estimate 0.10 h.
