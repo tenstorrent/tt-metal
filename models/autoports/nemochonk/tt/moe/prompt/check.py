@@ -157,6 +157,15 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             assert (ticks[:, 4, 11] >= ticks[:, 4, 10] + 8192).all(), "shared output overlaps timestamp buffer"
             assert (ticks[:, 4, 15:24:4] == 0).all(), "shared timestamp guard modified"
         times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
+        if Prompt.profile_stalls:
+            times_us = ticks[:, 1, 24:30].float().median(0).values / 1350
+            print(
+                "planner us first/waits/issue/read/build/clear",
+                times_us.tolist(),
+                "groups",
+                ticks[:, 1, 30].tolist(),
+                flush=True,
+            )
         for i, (name, count) in enumerate(
             [("wide", 8 if Prompt.parallel else 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]
         ):
@@ -231,6 +240,7 @@ def main():
     p.add_argument(
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
+    p.add_argument("--planner", type=int, nargs="+", choices=(0, 1, 2), default=[Prompt.planner])
     p.add_argument("--route-rows", type=int, nargs="+", choices=(224, 168, 112), default=[Prompt.route_rows])
     p.add_argument("--async-notify", type=int, nargs="+", choices=(0, 1, 2, 3, 7), default=[Pipeline.async_notify])
     p.add_argument("--w1-lag", type=int, nargs="+", choices=range(4), default=[Pipeline.w1_lag])
@@ -299,6 +309,7 @@ def main():
                     lag,
                     notify,
                     route_rows,
+                    planner,
                     packet_tiles,
                     mode,
                     side,
@@ -316,6 +327,7 @@ def main():
                     a.w1_lag,
                     a.async_notify,
                     a.route_rows,
+                    a.planner,
                     a.packet_tiles,
                     a.read_mode,
                     a.side_shortcut,
@@ -347,6 +359,8 @@ def main():
                     print("packet tiles", packet_tiles, flush=True)
                     Prompt.projection_ahead = ahead
                     Prompt.route_rows = route_rows
+                    Prompt.planner = planner
+                    print("planner", planner, flush=True)
                     print("route rows", route_rows, flush=True)
                     Pipeline.async_notify = notify
                     print("async notify", notify, flush=True)

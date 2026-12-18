@@ -5,6 +5,9 @@
 #include "route_slice.hpp"
 #include "sum_panels.hpp"
 #include "events.hpp"
+#ifndef NEMO_PLANNER
+#define NEMO_PLANNER 0
+#endif
 #ifndef NEMO_PLAN_WORKERS
 #define NEMO_PLAN_WORKERS 56
 #endif
@@ -40,6 +43,8 @@ void kernel_main() {
 #else
     constexpr uint32_t chunk = rows;
 #endif
+    events::Stalls stalls;
+    stalls.start();
     for (uint32_t base = 0; base < rows; base += chunk) {
         const uint32_t end = base + chunk < rows ? base + chunk : rows;
 #ifdef NEMO_STREAM_PLAN
@@ -50,18 +55,38 @@ void kernel_main() {
             events::stamp(1);
         }
 #endif
+        stalls.charge(base ? 1 : 0);
         for (uint32_t i = base; i < end; ++i) {
             noc_async_read(ids.get_noc_addr(i), tmp + 128 * i, 128);
         }
+        stalls.charge(2);
         noc_async_read_barrier();
         invalidate_l1_cache();
+        stalls.charge(3);
         if (!base) {
             events::stamp(2);
         }
         for (uint32_t i = base; i < end; ++i) {
+#if NEMO_PLANNER
+#pragma GCC unroll 5
+#endif
             for (uint32_t j = 0; j < 10; ++j) {
                 uint32_t e = slots[32 * i + j];
                 uint32_t item = table[e];
+#if NEMO_PLANNER == 2
+                // The low six bits hold the fill count. Preserve the
+                // halfword offset so a nonempty tile needs no multiply.
+                const uint32_t count = item & 63;
+                uint32_t offset = item >> 6;
+                if (count == 0) {
+                    offset = ++groups * stride;
+                    records[offset] = e;
+                    item = offset << 6;
+                }
+                records[offset + 1] = count + 1;
+                records[offset + 2 + count] = 10 * i + j;
+                table[e] = count + 1 == MOE_GROUP ? 0 : item + 1;
+#else
                 uint32_t g = item >> 6, count = item & 63;
                 if (count == 0) {
                     g = ++groups;
@@ -70,6 +95,7 @@ void kernel_main() {
                 records[g * stride + 1] = count + 1;
                 records[g * stride + 2 + count] = 10 * i + j;
                 table[e] = g * 64 + ((count + 1) & (MOE_GROUP - 1));
+#endif
             }
 #ifdef NEMO_STREAM_TAIL
             // Group IDs increase on first use. Each panel needs only
@@ -81,11 +107,14 @@ void kernel_main() {
             }
 #endif
         }
+        stalls.charge(4);
     }
 #ifdef NEMO_STREAM_PLAN
     // Every destination counter must be cleared before we release the plan.
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), NEMO_PLAN_WORKERS);
 #endif
+    stalls.charge(5);
+    stalls.finish(groups);
     events::stamp(3);
     records[0] = groups;
     asm volatile("fence" ::: "memory");

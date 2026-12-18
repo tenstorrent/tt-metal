@@ -1,4 +1,4 @@
-Current item: Enable deeper per-worker expert reuse at B16 and check recurrent state through 1M | Started 2026-12-18T10:29:44Z | Next: Measure prompt planner stalls and compare matched sparse windows | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Separate router stalls from prompt plan construction at 512 and 2048 rows | Started 2026-12-18T10:30:48Z | Next: Review six-shard runs and compare B1 reader timing | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1323,3 +1323,7 @@ Admission trial. Added opt-in --interleave PREFILL DECODE to forward existing pl
 10:28 UTC. 1797589627, e4496b3e09 with parallel selection, two fabric senders and projection prefetch at T4096. All updates and residuals exactly matched. At prefixes 0/2048/12288/28672 cost in µs/token 2.999/3.803/4.734/6.011 vs 3.404/4.330/5.403/6.895 in 1797587408. Enable these three changes for table capacities from 32768 to below 262144. Interpolate over T32768 to estimate 179 ms saved, 13.3 ms at 4096. Compare adapter timing, stage profiles and suffixes at T128/512/2048. Estimated 0.09 h.
 
 10:29 UTC. B16 1797589666 at e4496b3e09, matched all 716800 expert IDs across both contexts and both paths to 1797582989. On BF16 head, GDP readout mode 1 and expert cache level 2 horizon 96, forward 20.3816/21.3496 ms at 4K/32K, sampled 24.5724/25.5042 ms (64.583/64.778%). Savings 780/763 µs from 1797586508 including GDP and expert changes. Enable these larger caches only for 16 slots. Use the prior lookback of 64 at eight slots. Also check six recurrent-state checkpoints for layer 23 after 32768/262144/524288/1046528/1048064/1048576, estimated 0.05 h. CPU reference run for that isolated layer took 1955.71 s.
+
+10:30 UTC. 1797589769 GDP 2048 all exact, modes 1799878557691/2899390185467/3998901813243 at 2369.2/2316.0/2324.0 µs vs about 2397. At T32768, saving 81 µs × 512 = 41.5 ms. Verify gain with other prompt changes. 1797589804 L5 pos32768 unfiltered vs TP-filtered 162.87→156.39 µs. Await single-rank prefix variant and compare below 32K too.
+
+Planner profiling, estimate 0.13 h. L5 T2048 router in 1797589565 receives first 112 ready scores at ~240 µs, finishes plan at ~1360 µs. Last projection ends ~1130 µs, bounding exposed latency by 230 µs if computation and handshakes afterward are unchanged. 20480 IDs, ~74 cycles per ID between these two events. If 10 inner-loop cycles/ID could be removed the planner would save 152 µs. Instrument all six stages, then unroll and encode halfword offsets in the per-expert state table. Verify all published fields bitwise.

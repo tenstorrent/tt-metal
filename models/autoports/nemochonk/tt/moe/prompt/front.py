@@ -33,6 +33,7 @@ class Prompt:
     pair_tail = False
     pull_rows = 8
     gate_panels = True
+    planner = 0
     route_rows = None
     share_tiles = False
     paired_shared = None
@@ -394,6 +395,10 @@ class Prompt:
             for k in ks:
                 if role(k) in {"weights.cpp", "exchange.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PARALLEL_ROUTE", "1")]
+        if self.planner:
+            for k in ks:
+                if role(k) == "plan.cpp":
+                    k.defines = [*k.defines, ("NEMO_PLANNER", str(self.planner))]
         early = self.stream_plan and self.panels
         if early:
             assert self.parallel and panels
@@ -449,7 +454,7 @@ class Prompt:
             for k in ks:
                 if role(k) in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
-                    if self.profile_stalls and Path(k.kernel_source).name == "partition_io.cpp":
+                    if self.profile_stalls and Path(k.kernel_source).name in {"partition_io.cpp", "plan.cpp"}:
                         assert not Pipeline.pairs and timeline.shape[-1] >= 4096
                         k.defines = [*k.defines, ("NEMO_MOE_STALLS", "1")]
                     if self.guard_projection and role(k) == "shared_io.cpp":
