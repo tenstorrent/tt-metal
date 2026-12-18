@@ -1063,11 +1063,6 @@ class Model:
 
             ttnn.synchronize_device(self.mesh_device)
             _opt0 = _tm.perf_counter()
-        _opp = None
-        if S0 > 0 and os.environ.get("DFLASH_OPPROF", "0") == "1":
-            from . import opprof as _opprof
-
-            _opp = _opprof.start(self.mesh_device, seq_len)
         try:
             # Forward through layers and head (shared with decode)
             logits = self._forward_layers_and_head(
@@ -1084,8 +1079,6 @@ class Model:
                 page_tables_per_layer=page_tables_per_layer,
             )
         finally:
-            if _opp is not None:
-                _opprof.stop(_opp)
             _apf_pt = _apf.CHUNK[3] if _apf.CHUNK is not None else None
             _apf.CHUNK = None
             _apf.NOPAD_REAL = None

@@ -470,7 +470,7 @@ AR_RN_WHERE = os.environ.get("DFLASH_AR_RN_WHERE", "both")  # (diagnostic: both 
 def _arrn_knobs():
     """_TPAllReduceResNorm's transport knobs (read per instance, so a test can sweep them in one process). Every knob
     moves bytes only: the 4-device sum keeps its ring order (resnorm_compute.cpp), so outputs are bit-identical to the
-    defaults (tests/test_arrn_tune.py checks). Defaults (unset / empty) = the behavior before these knobs existed.
+    defaults. Defaults (unset / empty) = the behavior before these knobs existed.
       DFLASH_ARRN_LINKS  fabric links (routing planes) used, one sender core each (default min(2, _TPAllReduce.LINKS))
       DFLASH_ARRN_TP     BF8 tiles per fabric packet (default: as many as the max payload holds, capped at NB = 9)
       DFLASH_ARRN_HOPS   21: every core's partial forward multicast over 2 hops + backward 1 hop (default);

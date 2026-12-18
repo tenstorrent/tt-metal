@@ -39,7 +39,7 @@
 //     FPU MOP nor ADDR_MOD_0 .. 3). Same ops: bit-exact.
 //   ARRN_RN_P1 2: phase 1 as two FPU adds, the second accumulating into DST (add_init acc_to_dest): no SFPU add. The
 //     sum order is the same ((p0 + p1) + (p2 + p3)) but the final FP32 add's rounding is the FPU accumulator's, not
-//     the SFPU's: BITS UNVERIFIED (diagnostic until tests/test_arrn_tune.py shows bit-exact).
+//     the SFPU's: BITS UNVERIFIED (diagnostic, not bit-exact checked).
 //   ARRN_RN_F32B: the FP32-residual add (RN_F32) two column tiles per DST round, unpacker reconfigs only on a format
 //     change (was: one tile per round, 3 reconfigs + 5 inits per tile). Same ops per element: bit-exact.
 //   ARRN_RN_LSUM: the router logits' GX-partial sum on core 0 with one copy / SFPU init per 3 partials (was per

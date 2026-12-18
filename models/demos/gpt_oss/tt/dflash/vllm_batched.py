@@ -301,9 +301,6 @@ RELSNAP = os.environ.get("DFLASH_SWR_RELSNAP", "0") == "1"
 # result is read (inputs from the host, as _queue_next would write them), while the other rows' rounds still run
 EARLY = os.environ.get("DFLASH_EARLY", "0") == "1"
 EARLY_B2 = os.environ.get("DFLASH_EARLY_B2", "0") == "1"  # (EARLY) relaunch a finished two-user pair as a pair
-# (b1 diagnosis) DFLASH_B1_OPPROF=P: the first batch-1 drafter round at position >= P runs one eager per-op device-profiled
-# round (b1_devprof.py; needs TT_METAL_DEVICE_PROFILER=1); later output of that server is NOT valid. 0: off
-B1_OPPROF = int(os.environ.get("DFLASH_B1_OPPROF", "0") or 0)
 # (lv DRING, with SWR + RELSNAP + SEL) at release, also copy the drafter's ring blocks of the window before the
 # snapshot position x into a pool of drafter caches (DRING_POOL), keyed like the sliding-layer snapshot; a resume at
 # such an x restores them, so the resume is not capped at n - DRAFT_WINDOW - 2 blocks (only the new tokens' target
@@ -2148,12 +2145,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 from . import batched as _bm
 
                 ttnn.synchronize_device(r.mesh)
-                _opl = os.environ.get("DFLASH_LANE_OPPROF", "0") == "1"  # (per-op device times of the eager round)
-                _bm.LP = None if _opl else {}
-                if _opl:
-                    from .. import opprof as _opprof
-
-                    _opt_ = _opprof.start(r.mesh, 1000000 + 1000 * U + len(rows))
+                _bm.LP = {}
                 t_ = time.perf_counter()
                 try:
                     for t__ in r._round_pass():
@@ -2163,8 +2155,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     lp_ = _bm.LP or {}
                 finally:
                     _bm.LP = None
-                    if _opl:
-                        _opprof.stop(_opt_)
                 r._set_inputs(starts, lasts)
                 mp_ = sum(int(rows[u][1]) for u in rows) // max(1, len(rows))
                 logger.info(
@@ -2765,34 +2755,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._bstats["rounds"] += 1
         self._bstats.setdefault("lane_rounds", {}).setdefault(1, 0)
         self._bstats["lane_rounds"][1] += 1
-        if B1_OPPROF and r.round_trace is not None and int(pos) >= B1_OPPROF:
-            # (every B1_OPPROF_EVERY-th drafter round, B1_OPPROF_N times: this round runs eagerly, profiled per op, and
-            # its result is read as the traced round's would be (same programs, so the text stays valid))
-            self._b1p_k = getattr(self, "_b1p_k", -1) + 1
-            n_ = getattr(self, "_b1p_n", 0)
-            if (
-                n_ < int(os.environ.get("DFLASH_B1_OPPROF_N", "1"))
-                and self._b1p_k % int(os.environ.get("DFLASH_B1_OPPROF_EVERY", "7")) == 0
-            ):
-                self._b1p_n = n_ + 1
-                from .b1_devprof import run as _b1p_run
-
-                if (
-                    os.environ.get("DFLASH_B1_OPPROF_LOOK", "0") == "1"
-                    and (getattr(r, "verify16", None) is not None or getattr(r, "verify4", None) is not None)
-                    and self._hist[u] is not None
-                    and len(self._hist[u]) >= 16
-                ):
-                    # (img_b1k) the 8- and 16-row lookup rounds profiled first (on the row's last 16 tokens), then this
-                    # round's inputs restored from the host
-                    from .b1_devprof import run_look as _b1l_run
-
-                    _b1l_run(r, f"pos{int(pos)}#{n_}", [int(t) for t in self._hist[u][-16:]], int(pos))
-                    r.draft.set_draft_inputs(int(anchor), int(pos))
-                    r.verify.set_positions(int(pos))
-                    self._b1_dev = None
-                _b1p_run(r, f"pos{int(pos)}#{n_}", replay=False)
-                return u, r._read_result(), ttnn.record_event(r.model.mesh_device, 0), self._b1_seq, False
         if r.round_trace is not None:
             t_l = time.perf_counter()
             if getattr(self, "_t_coll", None) is not None:
