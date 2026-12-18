@@ -89,6 +89,15 @@ void kernel_main() {
 #elif defined(OWNER_INDEX)
     static_assert(batch == 16 && GROUPS == 4);
     cb_reserve_back(TP_BUFFER, 1);
+    invalidate_l1_cache();
+    bool sparse_batch = false;
+    for (uint32_t row = 0; row < batch; ++row) {
+        sparse_batch |= static_cast<int32_t>(words(scratch)[row]) >= static_cast<int32_t>(TOPK);
+    }
+    if (!sparse_batch && !id && !group) {
+        noc_semaphore_inc(at(get_arg_val<uint32_t>(78), get_semaphore(TP_READY)), N * GROUPS + 1);
+        noc_async_atomic_barrier();
+    }
 #endif
 #if defined(TP_INDEX) || defined(OWNER_INDEX)
     // The extra fabric worker publishes its rank during projection.
@@ -236,7 +245,7 @@ void kernel_main() {
         }
 #ifdef OWNER_INDEX
         const auto packet = get_write_ptr(TP_BUFFER) + wave * ROWS * 4;
-        if (local) {
+        if (sparse_batch && local) {
             if (count > TOPK) {
                 noc_async_read(get_noc_addr(selected), packet, ROWS * 4);
             } else {
@@ -245,7 +254,7 @@ void kernel_main() {
             noc_async_read_barrier();
             signal(get_arg_val<uint32_t>(78), TP_READY);
             noc_async_atomic_barrier();
-        } else {
+        } else if (sparse_batch) {
             // Drain every inbound packet even for padded lanes, so that
             // no remote writes can outlive their worker's program.
             if (t == 1) {

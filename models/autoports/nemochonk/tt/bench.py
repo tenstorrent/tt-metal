@@ -145,7 +145,11 @@ def run(mesh, args):
                 routes = routes_for(context, name == "feedback", read(tokens))
                 if batch > 1:
                     torch.save(routes, label + "_routes.pt")
-                shards = 4 if batch == 1 and table.shape[-1] * 32 >= 262144 and context >= 65535 else 1
+                capacity = table.shape[-1] * 32
+                partitioned = (batch == 1 and capacity >= 262144 and context >= 65535) or (
+                    batch == 16 and 4096 <= capacity <= 262144
+                )
+                shards = 4 if partitioned else 1
                 parts = decode(routes, context, cache_bytes=17 / 16 if compressed else 2, index_shards=shards)
                 floor = sum(parts.values()) * 1000 / BANDWIDTH
                 print(

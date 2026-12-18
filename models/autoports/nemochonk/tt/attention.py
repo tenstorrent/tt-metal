@@ -81,9 +81,14 @@ class Attention:
         # Long-table B1 uses a four-rank scan. Keep the same chronological
         # reduction order in every bucket to preserve batch invariance.
         mode = self.index_mode
-        long_table = block % 32 == 0 and table.shape[-1] * block >= 262144
-        if mode is None and long_table and batch == 1:
-            mode = "tp_shared"
+        capacity = table.shape[-1] * block
+        long_table = block % 32 == 0 and capacity >= 262144
+        groups = self.index_groups if batch >= 4 and capacity <= 262144 else 1
+        if mode is None:
+            if batch == 1 and long_table:
+                mode = "tp_shared"
+            elif batch == 16 and groups == 4 and block % 32 == 0 and capacity >= 4096:
+                mode = "owners"
         part = dsa.bind(
             self.mesh,
             excluded.merge(self.grid),
@@ -97,7 +102,7 @@ class Attention:
             input_stride=self.in_width,
             index_mode=mode,
             chronological=self.chronological or long_table,
-            groups=self.index_groups if batch >= 4 and table.shape[-1] * block <= 262144 else 1,
+            groups=groups,
             batch=batch,
         )
         self.exchange = part.exchange
