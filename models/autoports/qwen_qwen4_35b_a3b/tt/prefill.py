@@ -53,6 +53,8 @@ BF16, FP32, BFP8 = ttnn.bfloat16, ttnn.float32, ttnn.bfloat8_b
 TILE, RM = ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT
 DRAM = ttnn.DRAM_MEMORY_CONFIG
 BLOCK = 64  # paged KV block size
+MASK_SLICE_BYTES = 256 << 20  # largest fp32 [rows, Lv] temporary of the sparse-mask build (_mask_from_keys)
+MASK_MAX_SLICES = 128
 NEG = -1.0e4  # additive mask value for unselected keys (finite: every row keeps a finite max in its first K chunk)
 
 
@@ -212,6 +214,9 @@ class Qwen4Prefill:
         # runtime-offset page copies/gathers: program shapes independent of T, slot and page table
         self.pc = PrefillPageCopy(mesh)
         self.dc = PrefillDynCopy(mesh)
+        # the sparse mask at long contexts is built in row slices (_mask_from_keys); slice i is written at page
+        # offset i * pages-per-slice, read from these (allocated once here: nothing a request creates outlives it)
+        self._slice_off = [self.dc.offset_tensor(i) for i in range(MASK_MAX_SLICES)]
         # traced prefill (tt/prefill_trace.py): named persistent device inputs replace every request-dependent upload
         # and runtime argument while set (None: untraced)
         self._tin = None
@@ -924,6 +929,54 @@ class Qwen4Prefill:
             iqb = ttnn.to_layout(ttnn.concat(qparts, dim=2), TILE)
         return self._mask_from_keys(iqb, allc, a0, Sq, Lv, ctx)
 
+    @staticmethod
+    def mask_rows(Sq, Lv):
+        """Rows per slice of the sparse-mask build: the largest multiple of 32 dividing Sq whose fp32 [rows, Lv]
+        temporary fits MASK_SLICE_BYTES (Sq itself when it fits: short contexts are built whole)."""
+        lim = max(32, MASK_SLICE_BYTES // (4 * Lv) // 32 * 32)
+        if Sq <= lim:
+            return Sq
+        r = lim
+        while Sq % r:
+            r -= 32
+        assert Sq // r <= MASK_MAX_SLICES, (Sq, Lv, r)
+        return r
+
+    def _mask_sliced(self, sblk, thr, ts_d, iota, Sq, Lv, rows):
+        """The mask of _mask_from_keys (block selection, mask2) built rows at a time with the same element-wise ops
+        (bit-identical), each slice copied into its page range of the bf16 output: at most one slice's fp32
+        temporaries live (at Lv 131072 and Sq 2560 the whole-height ones were 1.3 GB each)."""
+        R = self.cfg.idx_ratio
+        out = ttnn.empty([1, 1, Sq, Lv], dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
+        nbk = sblk.shape[-1]
+        pps = rows // 32 * (Lv // 32)  # pages per slice
+        for i in range(Sq // rows):
+            r0, r1 = i * rows, (i + 1) * rows
+            sb = ttnn.slice(sblk, [0, 0, r0, 0], [1, 1, r1, nbk])
+            th = ttnn.slice(thr, [0, 0, r0, 0], [1, 1, r1, 1])
+            sel = ttnn.repeat_interleave(ttnn.ge(sb, th), R, dim=3)
+            sb.deallocate(True)
+            th.deallocate(True)
+            ts = ttnn.slice(ts_d, [0, 0, r0, 0], [1, 1, r1, 1])
+            tail = ttnn.ge(iota, ts)
+            ts.deallocate(True)
+            self_f = ttnn.typecast(sel, FP32)
+            sel.deallocate(True)
+            lo = ttnn.logical_or(self_f, tail)
+            self_f.deallocate(True)
+            tail.deallocate(True)
+            allowed = ttnn.typecast(lo, FP32)
+            lo.deallocate(True)
+            rs = ttnn.rsub(allowed, 1.0)
+            allowed.deallocate(True)
+            mf = ttnn.multiply(rs, NEG)
+            rs.deallocate(True)
+            m = ttnn.typecast(mf, BF16)
+            mf.deallocate(True)
+            self.dc.copy_to(out, m, self._slice_off[i], pps)
+            m.deallocate(True)
+        return out
+
     def _mask_from_keys(self, iq, allc, a0, Sq, Lv, ctx):
         """Additive mask [1,1,Sq,Lv] from indexer queries iq [1,H,Sq,128] (a0 frame) and the compressed keys of
         groups [0, Lv/4) (allc [1,1,Lv/4,128] bf16 RM)."""
@@ -953,11 +1006,14 @@ class Qwen4Prefill:
         else:  # the k-th largest score = the minimum of the sorted top-k (exact)
             thr = ttnn.min(vals, dim=-1, keepdim=True)  # [1,1,Sq,1]
         mask2 = os.environ.get("QWEN4_PF_MASK2", "1") == "1"  # bit-identical to token-level scores (MASK_CHECK)
-        if mask2 or os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
+        rows = self.mask_rows(Sq, Lv)
+        if rows < Sq:  # long contexts: built in row slices (memory), same values
+            assert mask2 and os.environ.get("QWEN4_PF_MASK_CHECK", "0") != "1"
+        elif mask2 or os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
             # block-level selection expanded to tokens (each complete group's 4 tokens share its score); groups
             # past a query's complete groups are -inf in sblk and covered by the tail term below
             sel2 = ttnn.repeat_interleave(ttnn.ge(sblk, thr), R, dim=3)  # [1,1,Sq,Lv] 1/0
-        if not mask2:
+        if not mask2 and rows == Sq:
             # token-level scores: compressed keys repeated per token, ratio 1 (same dot products per complete group)
             ktok = ttnn.to_layout(ttnn.repeat_interleave(allc, R, dim=2), TILE)  # [1,1,Lv,128]
             stok = ttnn.to_layout(
@@ -967,7 +1023,7 @@ class Qwen4Prefill:
                 TILE,
             )
             sel = ttnn.ge(stok, thr)  # [1,1,Sq,Lv] 1/0
-        else:
+        elif rows == Sq:
             sel = sel2
         ik = ("iota", Lv)
         if ik not in memo:
@@ -981,6 +1037,8 @@ class Qwen4Prefill:
             ts_d = self._consts[tk]
         else:
             ts_d = self.up(ts.reshape(1, 1, Sq, 1), FP32)
+        if rows < Sq:
+            return self._mask_sliced(sblk, thr, ts_d, memo[ik], Sq, Lv, rows)
         tail = ttnn.ge(memo[ik], ts_d)
         allowed = ttnn.typecast(ttnn.logical_or(ttnn.typecast(sel, FP32), tail), FP32)
         if os.environ.get("QWEN4_PF_MASK_CHECK", "0") == "1":
