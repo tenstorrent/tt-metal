@@ -33,6 +33,12 @@ def _hifi(fid="hifi2", fp32=True):
                                             packer_l1_acc=False)
 
 
+def _fid(part: str) -> str:
+    """Math fidelity of the prefill's q / qI / wo projections (PROJ) and of the SDPA (SDPA); env
+    NEMOCHONK_MQA_PF_<part>_FID (accuracy A/B: gain vs fp32), default hifi2."""
+    return os.environ.get(f"NEMOCHONK_MQA_PF_{part}_FID", "hifi2")
+
+
 def _rep(mesh, t, dtype, layout=ttnn.TILE_LAYOUT, cache_name=None):
     kw = {}
     if cache_name is not None:
@@ -139,7 +145,7 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
     n_valid = T0 if n_valid is None else n_valid
     assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
     pt = C.page_table_tensor(mesh, page_table_row)
-    ck = _hifi("hifi2")
+    ck = _hifi(_fid("PROJ"))
     a = start_pos % 32
     p0 = start_pos - a
     if a:  # shift the rows down by a (row-major concat), first a rows: cached positions p0..start_pos-1
@@ -230,7 +236,7 @@ def mqa_prefill(w: dict, h, caches: C.MQACache, page_table_row, start_pos: int, 
         Vq = V if Lq == L else ttnn.slice(V, [0, 0, 0, 0], [1, 1, Lq, A_D])
         o = ttnn.transformer.scaled_dot_product_attention(
             q, Kq, Vq, attn_mask=mask, is_causal=False, scale=A_D**-0.5,
-            program_config=_sdpa_cfg(mesh, R, Lq), compute_kernel_config=_hifi("hifi2"))  # [1,16,R,256]
+            program_config=_sdpa_cfg(mesh, R, Lq), compute_kernel_config=_hifi(_fid("SDPA")))  # [1,16,R,256]
         o = ttnn.reshape(ttnn.permute(o, [0, 2, 1, 3]), [1, 1, R, A_H * A_D])
         y = ttnn.linear(o, w["wo"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,3072]
         if reduced:
@@ -315,7 +321,7 @@ def _mqa_prefill_sparse(w, h, caches, page_table_row, start_pos, n_valid=None, *
     n_valid = T0 if n_valid is None else n_valid
     assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
     st = stable.enabled()
-    ck = _hifi("hifi2")
+    ck = _hifi(_fid("PROJ"))
     a = start_pos % 32
     p0 = start_pos - a
     if a:
@@ -460,7 +466,7 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
     T0 = int(h.shape[2])
     n_valid = T0 if n_valid is None else n_valid
     assert T0 % 32 == 0 and 1 <= n_valid <= T0 and start_pos >= 0
-    ck = _hifi("hifi2")
+    ck = _hifi(_fid("PROJ"))
     a = start_pos % 32
     p0 = start_pos - a
     if a:
@@ -514,7 +520,7 @@ def _mqa_prefill_stable(w, h, caches, page_table_row, start_pos, n_valid=None, *
         mask = ttnn.typecast(ttnn.where(keep, 0.0, NEG_INF), ttnn.bfloat16)
         o = ttnn.transformer.scaled_dot_product_attention(
             q, K, V, attn_mask=mask, is_causal=False, scale=A_D**-0.5,
-            program_config=_sdpa_cfg(mesh, R, Lb), compute_kernel_config=_hifi("hifi2"))  # [1,16,R,256]
+            program_config=_sdpa_cfg(mesh, R, Lb), compute_kernel_config=_hifi(_fid("SDPA")))  # [1,16,R,256]
         o = ttnn.reshape(ttnn.permute(o, [0, 2, 1, 3]), [1, 1, R, A_H * A_D])
         y = ttnn.linear(o, w["wo"], compute_kernel_config=ck, dtype=ttnn.bfloat16)  # [1,1,R,3072]
         if reduced:

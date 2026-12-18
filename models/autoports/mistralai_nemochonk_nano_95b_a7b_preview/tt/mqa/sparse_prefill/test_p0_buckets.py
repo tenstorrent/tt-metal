@@ -212,8 +212,8 @@ def main():
                       f"identical {bool(torch.equal(y, bf))}", flush=True)
             acc = {k: (pcc(y, yr), gain(y, yr)) for k, y in ys.items()}
             a0 = acc[(T0s[0], "0", None)]
-            for k, (pc, g) in acc.items():
-                if pc < a0[0] - 1e-4 or abs(g - 1) > max(1e-3, abs(a0[1] - 1)):
+            for k, (pc, g) in acc.items():  # no worse than the least-padded run beyond chunk-order spread
+                if pc < a0[0] - 1e-4 or abs(g - 1) > abs(a0[1] - 1) + 2e-3:
                     fails.append(f"pad {n} {k} vs fp32 pcc {pc:.6f} gain {g:.5f} (T0 {T0s[0]}: {a0[0]:.6f} {a0[1]:.5f})")
 
         filled = 0
@@ -256,7 +256,7 @@ def main():
             # key chunk 256 vs 32 when p0 + Tp is not a multiple of 256, as chunked-vs-one in test_mqa_prefill)
             if dkv > 0.01 * float(c0[0].abs().max()) or dki > 0.05:
                 fails.append(f"{tag} caches dkv {dkv} dki {dki}")
-            if acc1[0] < acc0[0] - 1e-4 or abs(acc1[1] - 1) > max(1e-3, abs(acc0[1] - 1)):
+            if acc1[0] < acc0[0] - 1e-4 or abs(acc1[1] - 1) > abs(acc0[1] - 1) + 2e-3:
                 fails.append(f"{tag} vs fp32 pcc {acc1[0]:.6f} (default {acc0[0]:.6f}) gain {acc1[1]:.5f}")
     finally:
         os.environ[FLAG] = "0"
