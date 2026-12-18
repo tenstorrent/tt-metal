@@ -120,6 +120,10 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
     if (plan.count) {
         query.wait_front(5);
+#ifdef INKLING_PIPELINED_QK
+        bool prefetched = false;
+        unsigned short_reads = 0;
+#endif
         for (unsigned i = 0; i < plan.count; ++i) {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INKLING_FIXED_SPLITS
@@ -132,6 +136,18 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             auto& state = *states;
 #endif
 #endif
+#ifdef INKLING_PIPELINED_QK
+            if (!prefetched) {
+                matmul_four<18, 21, 24, 4, true>();
+            }
+            if (plan.relative(i)) {
+                matmul_four<18, 23, 24, 1, true>(4);
+                scores.wait_front(8);
+            } else {
+                scores.wait_front(4);
+                ++short_reads;
+            }
+#else
             matmul_four<18, 21, 24, 4, true>();
             if (plan.relative(i)) {
                 matmul_four<18, 23, 24, 1, true>(4);
@@ -141,22 +157,48 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                 scores.push_back(4);
             }
             scores.wait_front(8);
+#endif
             auto score_addr = scores.get_tile_address(0);
             p.reserve_back(4);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
-            unsigned page = plan.page(i) * 128;
-            unsigned begin = page < plan.first ? plan.first - page : 0;
-            unsigned end = (pos - page) < 128 ? (pos - page) + 1 : 128;
-            probabilities(
-                state,
-                reinterpret_cast<float*>(score_addr),
-                reinterpret_cast<uint16_t*>(p.get_write_ptr() << 4),
-                begin,
-                end,
-                plan.relative(i));
+#ifdef INKLING_PIPELINED_QK
+            if (!plan.relative(i)) {
+                // A local page always overlaps the learned relative extent.
+                // Older global pages are complete and have no relative mask.
+                probabilities(
+                    state,
+                    reinterpret_cast<float*>(score_addr),
+                    reinterpret_cast<uint16_t*>(p.get_write_ptr() << 4),
+                    0,
+                    128,
+                    false);
+            } else
+#endif
+            {
+                unsigned page = plan.page(i) * 128;
+                unsigned begin = page < plan.first ? plan.first - page : 0;
+                unsigned end = (pos - page) < 128 ? (pos - page) + 1 : 128;
+                probabilities(
+                    state,
+                    reinterpret_cast<float*>(score_addr),
+                    reinterpret_cast<uint16_t*>(p.get_write_ptr() << 4),
+                    begin,
+                    end,
+                    plan.relative(i));
+            }
 #endif
             p.push_back(4);
+#ifdef INKLING_PIPELINED_QK
+            scores.pop_front(plan.relative(i) ? 8 : 4);
+            // Unpack and math can start QK(i+1) while pack is still
+            // evaluating probabilities for i. The two score slots alternate.
+            prefetched = i + 1 < plan.count && !plan.relative(i + 1);
+            if (prefetched) {
+                matmul_four<18, 21, 24, 4, true>();
+            }
+#else
             scores.pop_front(8);
+#endif
             p.wait_front(4);
             matmul_four<25, 22, 27, 4, false>();
             p.pop_front(4);
@@ -167,6 +209,15 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
             pv.pop_front(4);
         }
+#ifdef INKLING_PIPELINED_QK
+        // Restore contiguous score+bias storage before a subsequent chunk.
+        if (short_reads % 2) {
+            scores.reserve_back(4);
+            scores.push_back(4);
+            scores.wait_front(4);
+            scores.pop_front(4);
+        }
+#endif
         query.pop_front(5);
     }
     partial.push_back(partial_pages);
