@@ -3,9 +3,12 @@
 // Plain:    out = a * rsqrt(mean(a^2) + eps) [* g]
 // Residual: r = (x + a * rsqrt(mean(a^2) + eps) * g) * scalar  (fp32, written out)
 //           out = r * rsqrt(mean(r^2) + eps)                    (if want_n)
-// Element-wise work runs on the SFPU in fp32 (operands unpacked straight to DST), so it is exact fp32 arithmetic.
-// Row sums of squares are a matmul with a ones tile (fp32 accumulation, operands as the FPU reads them), one tile per
-// part; the part tiles are summed left to right on the SFPU.
+// Row sums of squares are a matmul with a ones tile (fp32 accumulation), one tile per part.
+// fpu = 0: element-wise work on the SFPU in fp32 (operands unpacked straight to DST): exact fp32 arithmetic; the part
+//          tiles are summed left to right on the SFPU.
+// fpu = 1: squares, row scaling and gamma on the FPU (fp32 operands read as the FPU does, like ttnn's rms_norm), the
+//          part tiles summed left to right by a matmul with an identity tile; only the residual add (x unpacked to
+//          DST exactly) and the scalar run on the SFPU. Several times fewer SFPU passes per tile.
 #include <cstdint>
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -30,6 +33,7 @@ constexpr uint32_t P = get_named_compile_time_arg_val("p");
 constexpr uint32_t SCALAR = get_named_compile_time_arg_val("scalar_bits");
 constexpr uint32_t INV_W = get_named_compile_time_arg_val("inv_w_bits");
 constexpr uint32_t EPS_B = get_named_compile_time_arg_val("eps_bits");
+constexpr uint32_t FPU = get_named_compile_time_arg_val("fpu");
 constexpr uint32_t NT = K * T;
 constexpr uint32_t CH = 4;            // tiles per DST round
 constexpr uint32_t D_T = 6, D_S = 7;  // DST slots: temporary, row scale
@@ -46,7 +50,24 @@ static void part_sums(uint32_t cb) {
         cb_wait_front(cb, (j + 1) * T);
         pack_reconfig_data_format<true>(CB_SQ);
         cb_reserve_back(CB_SQ, T);
-        for (uint32_t c0 = 0; c0 < T; c0 += CH) {
+        if constexpr (FPU) {
+            reconfig_full_operand(cb, cb);
+            mul_tiles_init(cb, cb);
+            for (uint32_t c0 = 0; c0 < T; c0 += 8) {
+                const uint32_t m = T - c0 < 8 ? T - c0 : 8;
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < m; ++i) {
+                    mul_tiles(cb, cb, j * T + c0 + i, j * T + c0 + i, i);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < m; ++i) {
+                    pack_tile(i, CB_SQ);
+                }
+                tile_regs_release();
+            }
+        }
+        for (uint32_t c0 = 0; c0 < (FPU ? 0 : T); c0 += CH) {
             const uint32_t m = T - c0 < CH ? T - c0 : CH;
             tile_regs_acquire();
             for (uint32_t i = 0; i < m; ++i) {
@@ -87,12 +108,21 @@ static void part_sums(uint32_t cb) {
 static void row_scale(uint32_t parts) {
     cb_wait_front(parts, P);
     pack_reconfig_data_format<true>(CB_S);
-    tile_regs_acquire();
-    copy_in(parts, 0, 0);
-    for (uint32_t i = 1; i < P; ++i) {
-        copy_in(parts, i, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+    if constexpr (FPU) {
+        reconfig_full_operand<SrcOrder::Reverse>(parts, CB_EYE);
+        matmul_block_init(parts, CB_EYE, 0, 1, 1, 1);
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < P; ++i) {
+            matmul_block(parts, CB_EYE, i, 0, 0, false, 1, 1, 1);
+        }
+    } else {
+        tile_regs_acquire();
+        copy_in(parts, 0, 0);
+        for (uint32_t i = 1; i < P; ++i) {
+            copy_in(parts, i, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 0);
+        }
     }
     binop_with_scalar_tile_init();
     mul_unary_tile(0, INV_W);
@@ -108,9 +138,75 @@ static void row_scale(uint32_t parts) {
     cb_pop_front(parts, P);
 }
 
+// FPU form of apply: out[t] = src[t] * s (column broadcast) [* g[t]] [+ x[t] on the SFPU] [* scalar]
+template <bool GAMMA, bool RESID>
+static void apply_fpu(uint32_t src, uint32_t out) {
+    cb_wait_front(CB_S, 1);
+    pack_reconfig_data_format<true>(out);
+    constexpr uint32_t C = RESID ? 4 : 8;  // residual: x of tile i in DST slot C + i
+    for (uint32_t j = 0; j < K; ++j) {
+        if constexpr (GAMMA) {
+            cb_wait_front(CB_G, T);
+        }
+        if constexpr (RESID) {
+            cb_wait_front(CB_X, T);
+        }
+        cb_reserve_back(out, T);
+        for (uint32_t c0 = 0; c0 < T; c0 += C) {
+            const uint32_t m = T - c0 < C ? T - c0 : C;
+            tile_regs_acquire();
+            reconfig_full_operand(src, CB_S);
+            mul_bcast_cols_init(src, CB_S);
+            for (uint32_t i = 0; i < m; ++i) {
+                mul_tiles_bcast_cols(src, CB_S, j * T + c0 + i, 0, i);
+            }
+            if constexpr (GAMMA) {
+                reconfig_full_operand_srcb(CB_G);
+                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_G);
+                for (uint32_t i = 0; i < m; ++i) {
+                    mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_G, c0 + i, i);
+                }
+            }
+            if constexpr (RESID) {
+                for (uint32_t i = 0; i < m; ++i) {
+                    copy_in(CB_X, c0 + i, C + i);
+                }
+                add_binary_tile_init();
+                for (uint32_t i = 0; i < m; ++i) {
+                    add_binary_tile(C + i, i, i);
+                }
+                if constexpr (SCALAR != 0x3F800000u) {
+                    binop_with_scalar_tile_init();
+                    for (uint32_t i = 0; i < m; ++i) {
+                        mul_unary_tile(i, SCALAR);
+                    }
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < m; ++i) {
+                pack_tile(i, out);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(out, T);
+        if constexpr (GAMMA) {
+            cb_pop_front(CB_G, T);
+        }
+        if constexpr (RESID) {
+            cb_pop_front(CB_X, T);
+        }
+    }
+    cb_pop_front(CB_S, 1);
+}
+
 // out[t] = src[t] * s [* g[t]] [+ x[t]] [* scalar], streamed per part into `out` (T tiles per push)
 template <bool GAMMA, bool RESID>
 static void apply(uint32_t src, uint32_t out) {
+    if constexpr (FPU) {
+        apply_fpu<GAMMA, RESID>(src, out);
+        return;
+    }
     cb_wait_front(CB_S, 1);
     pack_reconfig_data_format<true>(out);
     for (uint32_t j = 0; j < K; ++j) {
@@ -166,6 +262,9 @@ void kernel_main() {
     const uint32_t n_units = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_SQ, CB_ONES, CB_PART);
     cb_wait_front(CB_ONES, 1);
+    if constexpr (FPU) {
+        cb_wait_front(CB_EYE, 1);
+    }
     for (uint32_t u = 0; u < n_units; ++u) {
         part_sums(CB_A);
         row_scale(CB_PARTS);

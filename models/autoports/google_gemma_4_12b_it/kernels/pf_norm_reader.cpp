@@ -12,6 +12,7 @@ constexpr uint32_t HAS_G = get_named_compile_time_arg_val("has_g");
 constexpr uint32_t T = get_named_compile_time_arg_val("t");
 constexpr uint32_t K = get_named_compile_time_arg_val("k");
 constexpr uint32_t WT = get_named_compile_time_arg_val("wt");
+constexpr uint32_t FPU = get_named_compile_time_arg_val("fpu");
 constexpr uint32_t NT = K * T;
 
 void kernel_main() {
@@ -31,6 +32,19 @@ void kernel_main() {
         }
     }
     cb_push_back(CB_ONES, 1);
+    if constexpr (FPU) {
+        cb_reserve_back(CB_EYE, 1);
+        volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(CB_EYE));
+        for (uint32_t i = 0; i < BTB / 2; ++i) {
+            p[i] = 0;
+        }
+        // identity: element (r, r) of the 32 x 32 tile; faces 0 (rows/cols 0-15) and 3 (rows/cols 16-31), row-major
+        for (uint32_t r = 0; r < 16; ++r) {
+            p[r * 16 + r] = 0x3F80;
+            p[3 * 256 + r * 16 + r] = 0x3F80;
+        }
+        cb_push_back(CB_EYE, 1);
+    }
 
     const InterleavedAddrGen<true> ag{.bank_base_address = a_addr, .page_size = A_TB};
     const InterleavedAddrGen<true> xg{.bank_base_address = x_addr, .page_size = FTB};

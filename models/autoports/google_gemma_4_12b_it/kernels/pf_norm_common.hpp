@@ -21,6 +21,7 @@ constexpr uint32_t CB_R = 8;       // residual mode: r = (x + norm(a) * g) * sca
 constexpr uint32_t CB_OUT = 9;     // output stream (plain: norm(a) [* g]; residual: norm(r)), bf16 or fp32
 constexpr uint32_t CB_ONES = 10;   // one bf16 tile of ones
 constexpr uint32_t CB_SYNC = 11;   // writer -> compute: r tiles written, CB_R may be reused
+constexpr uint32_t CB_EYE = 12;    // one bf16 identity tile (fpu form: sums the part tiles by matmul)
 
 constexpr uint32_t FTB = 4096;  // fp32 tile bytes
 constexpr uint32_t BTB = 2048;  // bf16 tile bytes

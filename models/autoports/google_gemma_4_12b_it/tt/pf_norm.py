@@ -51,6 +51,8 @@ class PrefillNorm:
         self.cores = [ttnn.CoreCoord(x, y) for x in range(g.x) for y in range(g.y)]
         self.virt = {(c.x, c.y): dev.worker_core_from_logical_core(c) for c in self.cores}
         self.max_g = int(os.environ.get("GEMMA4_PF_NORM_MAX_G", parts))
+        # 1: FPU element-wise form (ttnn-like operand precision, fewer SFPU passes); 0: exact fp32 SFPU form
+        self.fpu = int(os.environ.get("GEMMA4_PF_NORM_FPU", "0"))
         self._progs = {}
 
     def gamma_tile(self, w: torch.Tensor):
@@ -79,7 +81,7 @@ class PrefillNorm:
         return plan, G
 
     def _program(self, R, mode, a_fp32, has_g, want_n, out_fp32, scalar):
-        key = (R, mode, a_fp32, has_g, want_n, out_fp32, scalar)
+        key = (R, mode, a_fp32, has_g, want_n, out_fp32, scalar, self.fpu)
         if key in self._progs:
             return self._progs[key]
         plan, G = self._plan(R)
@@ -113,6 +115,7 @@ class PrefillNorm:
             scalar_bits=_bits(scalar),
             inv_w_bits=_bits(1.0 / (self.wt * TILE)),
             eps_bits=_bits(self.eps),
+            fpu=self.fpu,
         )
 
         def dm(src, rt, ncommon, proc, noc):
@@ -130,7 +133,8 @@ class PrefillNorm:
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, dst_full_sync_en=True
         )
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        fp32_cbs = [1, 5, 6, 7, 8] + ([0] if a_fp32 else [])  # X, PARTS, PARTS2, S, R (and A when fp32)
+        # CBs copied to DST on the SFPU path: X, PARTS, PARTS2, S, R (and A when fp32); the FPU form copies only X
+        fp32_cbs = [1] if self.fpu else [1, 5, 6, 7, 8] + ([0] if a_fp32 else [])
         for i in fp32_cbs:
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         vec = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
@@ -164,6 +168,7 @@ class PrefillNorm:
             _cb(crs, 9, 2 * T, f32 if out_fp32 else b16, out_tb),
             _cb(crs, 10, 1, b16, BTB),
             _cb(crs, 11, 1, f32, SYNC_PAGE),
+            _cb(crs, 12, 1, b16, BTB),
         ]
         if mode == 1:
             cbs.append(_cb(crs, 8, NT, f32, FTB))
