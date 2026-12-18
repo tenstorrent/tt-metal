@@ -261,7 +261,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
             PlanC q;
             q.mode = "2D";
             q.t_us = rn->first;
-            q.tile_h = 32;
+            q.tile_h = th;  // (NAT7)
             q.Mt = Mt;
             q.blocks = rn->second.size();
             q.P = 0;

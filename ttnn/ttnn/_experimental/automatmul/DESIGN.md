@@ -13500,72 +13500,6 @@ die: new <= old (1.2-2.8 % faster) and new <= tt (0.87-0.90). Default on.
 measured old runs (13.10-13.31) by up to -4.8 %. The per-die spread of the new prices for one placement comes from the
 cases' per-die inputs, not examined here; the residuals belong with FIT-3's sub-device read terms.
 
-### 2.69 L1-sharded calls in place at every plan class; transpose_a on sharded and batched inputs; the 1D / 2D programs on tiny tiles (NAT7, 2026-12-18)
-
-Branch `tcheda/automatmul-nat7` (on acc282bc42b, merged with cf6fb500acf, 5bf55b108ed and 5b552453350). Items R8, R5 and the UNKNOWNs R5-tiny / R11b / F14 of REL's audit
-(`scratchpad/rel/conversion_routes_087797f1427.md`; owners `scratchpad/native_bar.md`). Tools `scratchpad/nat7/`:
-`h/` (INT's harness + `pharn_l1s.cpp`, `sweep.sh`: l1s_choice over tile heights x M x weights x shard layouts x CB
-rooms), `job/` (device gates: `nat7_inner.sh`, `p_race.py` NAT7 cases, `nat7_cmp.py` ABBA, `nat7_probe.py` tt-metal
-acceptance).
-
-**R8: the L1S conversion route is the last resort only.** `l1s_choice` takes native plans first: GATHER (a BANDS plan
-reading the shards) and the cheaper of the 2D and the 1D program on the tensors as they are (the tt in0 sender's / the
-writers' TensorAccessor). The 1D program on shards (new): the tt in0 sender only (the amm / dedicated senders walk
-interleaved banks), an L1-sharded output through the in1 writers' accessor; priced by cost1d with the input as L1 (one
-sender reads the shards: its page rate is its own L1 page issue / ejection, the same bound as an L1-interleaved input's
-single reader), the sharded output as L1-interleaved writes (the [A] 2D's NAT already takes). The 1D candidate moves 183
-of the sweep's native 2D picks to 1D (weights read tile by tile / in L1 at M <= 128: e.g. 2560 x 1100 M 32 priced
-18.1 -> 10.2 us) and 15 GATHER picks (2048 x 8192 M 128 / 256, ds 4096 x 3584 M 128): device-checked against the head's
-pick forced and tt (results below).
-Changes: (i) the native 2D plan is also tried where GATHER does not fit at M <= 32 (before: the route); (ii) where no
-native 2D plan exists GATHER wins (before: the interleaved plan + conversion_us could beat GATHER); (iii) above
-BANDS_MAX_M only the native 2D plan; (iv) plan="2D" runs the 2D program on the shards; plan="1D" / "ROWS" (the
-interleaved-only programs) run through the route. The route (coordinator 2026-12-18: no new refusals) stays where no
-native plan fits at all, priced (the interleaved plan + conversion_us, `route()`), recorded in io ("route: ...").
-Offline (1176 sharded calls x full / 150 KB / 80 KB CB room, `h/sweep.sh`): no 32x32-tile call takes the route; the
-only route / no-plan classes left are tiny tiles the 2D program does not take yet (block-float 16x32 activations or
-outputs with a tile-by-tile weight, 8x32 with a block-float weight: tt-metal's 2D / 1D refuse the latter too) and calls
-whose CB room fits no plan at all (the head raised "no feasible plan" there too). Open (§4 NAT7-1): those tiny classes.
-
-**R5: transpose_a read in place on sharded and batched inputs.** The 2D program reads an L1-sharded [K, M] input with
-the tt in0 sender's swapped strides through its TensorAccessor (the accessor maps the page id to the shard, whatever
-the strides) and writes any output placement; l1s_choice plans native 2D for it (no GATHER: BANDS reads no transposed
-input), the shard geometry priced in M / K terms (shard_geom on [K, M], swapped). A batched weight's batches are read
-by the batched mode's own sender with swapped strides (`AMM_IN0_TRA` = the batch's M tiles: tile (h, w) of K block
-blk is page batch0 + (blk ibw + w) Mt + h; one page per read; amm_rd1.h under the fabric bit as the plain path),
-transposed in compute (AMM_IN0_TR, cb 10) and priced per block (`tra_pass_cycles`, cb 10 in the CB budget). Still
-transposed first: leading dims against one weight (no fold view of [B, K, M]) and tiny tiles (tt-metal: see the probe).
-tt-metal itself refuses transpose_a with an L1-sharded input above one tile per batch (matmul_device_operation.cpp:141,
-"supports one tile per batch"; its sharded readers keep the stored tile order): the sharded case is beyond tt, served
-natively here (no tt bar on that I/O); the batched case is tt-native (reuse).
-
-**The 1D / 2D programs on tiny tiles (16x32, 8x32).** The coordinator gave NAT7 the 1D / 2D tiny-tile programs (TINY wires
-R2 / R13 / F1-F3 onto them, NAT5 R3: interface in scratchpad/nat7/HANDOFF.md). Both programs: CBs 0 / 4 / 5 hold th x 32 tiles (TileDescriptor), Mt / pcm / sh count th-row
-tiles, the tt in0 sender reads th-row pages through its TensorAccessor, the writers write th-row output pages (the
-output is th x 32 tiles, as tt-metal's 2D / reuse), the compute runs matmul_block (the mm_fast.h row loop takes 32-row
-tiles only) on whole subblocks. Priced in cost2d / cost1d with `CandKw::th` / `Cfg::th`: activation / output bytes per tile
-th / 32 of a 32-row tile's (atb, ocb, oscale), partials th rows (`out_l1`), the pair `hw::mm_pair_cycles(th, ...)`
-(the weight's SrcA unpack or th / 8 MVMUL row groups: the BANDS / sparse tiny-tile pair). [A] kept from the 32-row
-model: the pack bound per tile (the packer moves th / 32 of the bytes: over-prices pack-bound subblocks only) and the
-FPU duty of the clock fixed point (16 MVMUL cycles x phases per pair; the tiny pair runs th / 32 of them: the clock is
-priced lower than it runs, so the plan is over-priced, never under). Limits (`Planner::tiny2d_ok`): bf16 / fp32
-activation and output (block-float tiny pages are not 64 B multiples: aligned CB slots needed, later), th 8 with a
-bf16 / fp32 weight only (tt-metal's 2D / 1D: no block-float weight below 16 rows), no bias (not fused there, and a bias
-added after the call cannot run: ttnn::add's binary_ng takes 32x32 tiles only, NAT6 R9b / R9d; so a tiny-tile call with
-a bias keeps BANDS / GATHER, or the head's behaviour; open: the fused tiny bias, §4 NAT7-3), no SwiGLU, no transpose_a,
-one weight matrix. Offered where BANDS / GATHER has no plan (a weight read tile
-by tile, M above the band caps, no fit) and for plan="2D" / "1D" (1D also at one th-row tile there), and priced beside
-BANDS / GATHER at every M (default since 2026-12-18, coordinator: NAT10's QB2 292623 measured BANDS at 1.80 of tt on
-bf16 16x32 M 256 (49.9 vs 27.8 us, K = N = 2048 bf8) and the tiny 2D at 0.885 (24.6), its price within 3 % at M 256 /
-1024); the debug hook TINY2D=0 keeps the earlier gate (only where BANDS / GATHER has none) for A / B. Offline: the
-interleaved pick moves BANDS -> 2D from M 96 (K = N = 2048 bf8 prepared, bf16 and fp32 alike: M 256 2D 25.8 vs BANDS
-45.4 us priced); 0 / 830 release-set picks move; in the 1176-call l1s sweep 51 16x32 calls at M 64 / 128 / 256 move
-GATHER -> tiny 2D (37) / 1D (14). Device: NAT10's crossover cells (nat10_cmp7.py xo_* / mech_*) in NAT7's gates. Interleaved, this replaces
-R13's retile for bf16 16x32 / 8x32 inputs; R2 / R3 (16x32 above 256 rows, bf16 / fp32) reach them behind TINY12D=1
-until TINY / NAT5 wire matmul_io (fp32 16x32 pages are 2048 B: taken as they are, Float32 CB, tf32 in SrcB).
-
-**UNKNOWN items on hardware** (tt-metal's own ttnn.matmul / linear, QB2, `job/scripts/nat7_probe.py`): see the
-results paragraph below and SUPPORT_MATRIX ("beyond tt" where tt refuses or is wrong).
 ### 2.69 The collectives' split paths through matmul_io; matmul() never drops a bias (GCL4, 2026-12-18)
 
 (Number: the next free one at the time of writing; renumber at merge.)
@@ -13877,6 +13811,73 @@ arms on one tree: old = `AMM_DEBUG=CAL2=0`, new = default, or forced configs; cm
   joint landing (R2D5 il_starve, FIT4 BLKMAX, OWL1) re-checks them, together with CAL2-6 (padded subblocks) for the
   dt_dn_bf8 loss. Coordinator's call whether to accept the two QB2 losses for the residual gain instead.
 
+### 2.73 L1-sharded calls in place at every plan class; transpose_a on sharded and batched inputs; the 1D / 2D programs on tiny tiles (NAT7, 2026-12-18)
+
+Branch `tcheda/automatmul-nat7` (on acc282bc42b, merged with cf6fb500acf, 5bf55b108ed, 5b552453350 and 513879fecb5). Items R8, R5 and the UNKNOWNs R5-tiny / R11b / F14 of REL's audit
+(`scratchpad/rel/conversion_routes_087797f1427.md`; owners `scratchpad/native_bar.md`). Tools `scratchpad/nat7/`:
+`h/` (INT's harness + `pharn_l1s.cpp`, `sweep.sh`: l1s_choice over tile heights x M x weights x shard layouts x CB
+rooms), `job/` (device gates: `nat7_inner.sh`, `p_race.py` NAT7 cases, `nat7_cmp.py` ABBA, `nat7_probe.py` tt-metal
+acceptance).
+
+**R8: the L1S conversion route is the last resort only.** `l1s_choice` takes native plans first: GATHER (a BANDS plan
+reading the shards) and the cheaper of the 2D and the 1D program on the tensors as they are (the tt in0 sender's / the
+writers' TensorAccessor). The 1D program on shards (new): the tt in0 sender only (the amm / dedicated senders walk
+interleaved banks), an L1-sharded output through the in1 writers' accessor; priced by cost1d with the input as L1 (one
+sender reads the shards: its page rate is its own L1 page issue / ejection, the same bound as an L1-interleaved input's
+single reader), the sharded output as L1-interleaved writes (the [A] 2D's NAT already takes). The 1D candidate moves 183
+of the sweep's native 2D picks to 1D (weights read tile by tile / in L1 at M <= 128: e.g. 2560 x 1100 M 32 priced
+18.1 -> 10.2 us) and 15 GATHER picks (2048 x 8192 M 128 / 256, ds 4096 x 3584 M 128): device-checked against the head's
+pick forced and tt (results below).
+Changes: (i) the native 2D plan is also tried where GATHER does not fit at M <= 32 (before: the route); (ii) where no
+native 2D plan exists GATHER wins (before: the interleaved plan + conversion_us could beat GATHER); (iii) above
+BANDS_MAX_M only the native 2D plan; (iv) plan="2D" runs the 2D program on the shards; plan="1D" / "ROWS" (the
+interleaved-only programs) run through the route. The route (coordinator 2026-12-18: no new refusals) stays where no
+native plan fits at all, priced (the interleaved plan + conversion_us, `route()`), recorded in io ("route: ...").
+Offline (1176 sharded calls x full / 150 KB / 80 KB CB room, `h/sweep.sh`): no 32x32-tile call takes the route; the
+only route / no-plan classes left are tiny tiles the 2D program does not take yet (block-float 16x32 activations or
+outputs with a tile-by-tile weight, 8x32 with a block-float weight: tt-metal's 2D / 1D refuse the latter too) and calls
+whose CB room fits no plan at all (the head raised "no feasible plan" there too). Open (§4 NAT7-1): those tiny classes.
+
+**R5: transpose_a read in place on sharded and batched inputs.** The 2D program reads an L1-sharded [K, M] input with
+the tt in0 sender's swapped strides through its TensorAccessor (the accessor maps the page id to the shard, whatever
+the strides) and writes any output placement; l1s_choice plans native 2D for it (no GATHER: BANDS reads no transposed
+input), the shard geometry priced in M / K terms (shard_geom on [K, M], swapped). A batched weight's batches are read
+by the batched mode's own sender with swapped strides (`AMM_IN0_TRA` = the batch's M tiles: tile (h, w) of K block
+blk is page batch0 + (blk ibw + w) Mt + h; one page per read; amm_rd1.h under the fabric bit as the plain path),
+transposed in compute (AMM_IN0_TR, cb 10) and priced per block (`tra_pass_cycles`, cb 10 in the CB budget). Still
+transposed first: leading dims against one weight (no fold view of [B, K, M]) and tiny tiles (tt-metal: see the probe).
+tt-metal itself refuses transpose_a with an L1-sharded input above one tile per batch (matmul_device_operation.cpp:141,
+"supports one tile per batch"; its sharded readers keep the stored tile order): the sharded case is beyond tt, served
+natively here (no tt bar on that I/O); the batched case is tt-native (reuse).
+
+**The 1D / 2D programs on tiny tiles (16x32, 8x32).** The coordinator gave NAT7 the 1D / 2D tiny-tile programs (TINY wires
+R2 / R13 / F1-F3 onto them, NAT5 R3: interface in scratchpad/nat7/HANDOFF.md). Both programs: CBs 0 / 4 / 5 hold th x 32 tiles (TileDescriptor), Mt / pcm / sh count th-row
+tiles, the tt in0 sender reads th-row pages through its TensorAccessor, the writers write th-row output pages (the
+output is th x 32 tiles, as tt-metal's 2D / reuse), the compute runs matmul_block (the mm_fast.h row loop takes 32-row
+tiles only) on whole subblocks. Priced in cost2d / cost1d with `CandKw::th` / `Cfg::th`: activation / output bytes per tile
+th / 32 of a 32-row tile's (atb, ocb, oscale), partials th rows (`out_l1`), the pair `hw::mm_pair_cycles(th, ...)`
+(the weight's SrcA unpack or th / 8 MVMUL row groups: the BANDS / sparse tiny-tile pair). [A] kept from the 32-row
+model: the pack bound per tile (the packer moves th / 32 of the bytes: over-prices pack-bound subblocks only) and the
+FPU duty of the clock fixed point (16 MVMUL cycles x phases per pair; the tiny pair runs th / 32 of them: the clock is
+priced lower than it runs, so the plan is over-priced, never under). Limits (`Planner::tiny2d_ok`): bf16 / fp32
+activation and output (block-float tiny pages are not 64 B multiples: aligned CB slots needed, later), th 8 with a
+bf16 / fp32 weight only (tt-metal's 2D / 1D: no block-float weight below 16 rows), no bias (not fused there, and a bias
+added after the call cannot run: ttnn::add's binary_ng takes 32x32 tiles only, NAT6 R9b / R9d; so a tiny-tile call with
+a bias keeps BANDS / GATHER, or the head's behaviour; open: the fused tiny bias, §4 NAT7-3), no SwiGLU, no transpose_a,
+one weight matrix. Offered where BANDS / GATHER has no plan (a weight read tile
+by tile, M above the band caps, no fit) and for plan="2D" / "1D" (1D also at one th-row tile there), and priced beside
+BANDS / GATHER at every M (default since 2026-12-18, coordinator: NAT10's QB2 292623 measured BANDS at 1.80 of tt on
+bf16 16x32 M 256 (49.9 vs 27.8 us, K = N = 2048 bf8) and the tiny 2D at 0.885 (24.6), its price within 3 % at M 256 /
+1024); the debug hook TINY2D=0 keeps the earlier gate (only where BANDS / GATHER has none) for A / B. Offline: the
+interleaved pick moves BANDS -> 2D from M 96 (K = N = 2048 bf8 prepared, bf16 and fp32 alike: M 256 2D 25.8 vs BANDS
+45.4 us priced); 0 / 830 release-set picks move; in the 1176-call l1s sweep 51 16x32 calls at M 64 / 128 / 256 move
+GATHER -> tiny 2D (37) / 1D (14). Device: NAT10's crossover cells (nat10_cmp7.py xo_* / mech_*) in NAT7's gates. Interleaved, this replaces
+R13's retile for bf16 16x32 / 8x32 inputs; R2 / R3 (16x32 above 256 rows, bf16 / fp32) reach them behind TINY12D=1
+until TINY / NAT5 wire matmul_io (fp32 16x32 pages are 2048 B: taken as they are, Float32 CB, tf32 in SrcB).
+
+**UNKNOWN items on hardware** (tt-metal's own ttnn.matmul / linear, QB2, `job/scripts/nat7_probe.py`): see the
+results paragraph below and SUPPORT_MATRIX ("beyond tt" where tt refuses or is wrong).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -14005,7 +14006,7 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   cs = 3 reader layout's per-bank channel rate (channel_rates over the c3 strip set), not the tiny-tile pair. The
   right plan is a tie within 2 %; the pricing fix waits for a c3 bank-rate measurement (it did not fall out of the
   K-split work, TINY2-a, §2.70).
-- **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (open; §2.69).** Block-float 16x32 activations or
+- **NAT7-1: tiny-tile classes still without a native 1D / 2D plan (open; §2.73).** Block-float 16x32 activations or
   outputs whose call has no BANDS plan (a weight read tile by tile): the 1D / 2D tiny-tile programs need 64 B-aligned CB
   slots for 544 / 272 B pages (BANDS's AMM_IN_DSTRIDE / AMM_OUT_DSTRIDE pattern); 8x32 activations with a block-float
   weight (tt-metal's 2D / 1D refuse those too). Sweep (1176 sharded calls): 70 such calls, refused as by the head.
