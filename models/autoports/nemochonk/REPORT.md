@@ -1,4 +1,4 @@
-Current item: Repair the 4096-row buffer descriptor and verify L1 placement | Started 2026-12-18T12:06:00Z | Next: Trace shared W2 overlap in routed layers | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Integrate local KV reads and release shared rows at 64 | Started 2026-12-18T12:07:07Z | Next: Measure prompt speed and recheck served teacher accuracy | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -634,3 +634,5 @@ Try an independent use of those workers after shortcut readout, estimate 0.24 h.
 12:04 UTC. Parallel shared W2 estimate 0.22 h. At T2048 in 1797594392 L27 shared W1/W2 completed around 2.42/3.42 ms. The first exchange starts after W2 but has its first weighted sums available near 2.58 ms. With W2 on the 16 former shortcut workers and firing every 128 rows, the whole 0.84 ms could disappear. W2 HiFi4 math ~583 µs per worker, versus W1 interval 1.52 ms. First bound the version that retains one end barrier before the exchange. Target 0.2–0.5 ms per block after DRAM and compute overlap with experts, at most 0.38 s for 32768.
 
 12:06 UTC. 1797595381 chunk 128 greedy preemption passed twice, one eviction each, 130 suffix tokens replayed, host 0/318 and 0/321. 1797595515 failed before launching the T4096 kernel. A buffer index list in the large W2 alias descriptors shadowed the routing ID tensor. Rename locals, repeat unchanged audit and checks. Estimate 0.025 h.
+
+12:07 UTC. 1797595536 4096-row attention accepted exact inactive, partial and full rows, updates, residuals and cache contents. Prefix 0/2048/12288/28672 costs 2.622/3.208/4.082/5.372 µs/token vs 2.995/3.773/4.552/5.721 in 1797591447. Applied to parallel 384-row windows with BF16 KV, table span [32768,262144), expected 0.12 s saved over eight layers at 32768. 1797595573 (94733368ff) earlier release of expanded rows exact all. 0/64/32 release T2048 L5 6268/6229/6226 µs, L27 6019/5984/5990. T513 gains 9–27 µs. Choose 64 on 2048 only, expected another 16 ms saved for T32768. Estimate 0.1 h for integration and validation. Larger gains require overlapping shared W2.

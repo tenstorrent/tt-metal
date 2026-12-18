@@ -31,7 +31,7 @@ class Prompt:
     stage_mix = 4  # overlap expanded and residual transfers at readout
     profile_stalls = False
     pair_tail = False
-    expand_rows = 0
+    expand_rows = None
     pull_rows = 8
     gate_panels = True
     planner = None
@@ -103,6 +103,9 @@ class Prompt:
             # At 128 rows another 16 workers cost more than the first wide pass saves.
             if self.paired_shared and rows >= 512:
                 self.paired_shared = 2
+        if self.expand_rows is None:
+            early = self.paired_shared and self.overlap_sum and self.stream_tail and self.parallel
+            self.expand_rows = 64 if early and rows == 2048 and self.window == 128 and not self.pair_tail else 0
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)

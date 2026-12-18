@@ -61,6 +61,7 @@ class Prefill:
                     pair.stage.dual_sender = True
                     pair.stage.fast_scatter = True
                     pair.stage.prefetch_panels = True
+                    pair.stage.local_kv = cache[i][0].shape[-1] == 512
                 if (
                     self.long_layout
                     and kind == "*"
