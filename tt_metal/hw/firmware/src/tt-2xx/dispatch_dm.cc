@@ -15,6 +15,9 @@
 #include "hostdev/dev_msgs.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "api/kernel_thread_globals.h"
+#include "internal/quiesce_common.h"
+#include "internal/tt-2xx/dm_quiesce.h"
+#include "internal/tt-2xx/quasar/noc_quiesce.h"
 
 #if defined(PROFILE_KERNEL)
 namespace kernel_profiler {
@@ -96,6 +99,15 @@ inline void wait_subordinates() {
     WAYPOINT("NTD");
 }
 
+[[noreturn]] __attribute__((noinline, cold)) void quiesce_and_park_dispatch_tile() {
+    WAYPOINT("QP");
+    wait_subordinates();
+    signal_subordinate_dms_park(subordinate_sync);
+    asm volatile("fence" ::: "memory");
+    wait_subordinates();
+    finish_quiesce_and_park_dm0();
+}
+
 thread_local LocalDFBInterface g_dfb_interface[dfb::NUM_DFBS] __attribute__((used));
 thread_local uintptr_t g_dfb_config_base_addr __attribute__((used));
 volatile TxnDFBDescriptor g_txn_dfb_descriptor[32] __attribute__((used));
@@ -112,6 +124,7 @@ extern "C" uint32_t _start1() {
         // Must precede the ready flag below, which releases the other pushers.
         WATCHER_RING_BUFFER_INIT();
         zero_semaphore_regions();
+        init_quiesce_slot();
         (*GET_MAILBOX_ADDRESS_DEV(fw_shared_globals_ready))[hartid] = SHARED_GLOBALS_READY_GO;
     }
     extern uint32_t __ldm_tdata_init[];
@@ -175,6 +188,8 @@ extern "C" uint32_t _start1() {
                         DEBUG_SANITIZE_NOC_ADDR(noc_index, dispatch_addr, 4);
                         notify_dispatch_core_done(dispatch_addr, noc_index);
                     }
+                } else if (quiesce_requested()) {
+                    quiesce_and_park_dispatch_tile();
                 }
             }
 
@@ -239,9 +254,12 @@ extern "C" uint32_t _start1() {
     while (1) {
         WAYPOINT("W1");
         while (true) {
-            if (*((volatile uint8_t*)&(subordinate_sync->dm1) + hartid - 1) == RUN_SYNC_MSG_GO ||
-                *((volatile uint8_t*)&(subordinate_sync->dm1) + hartid - 1) == RUN_SYNC_MSG_LOAD) {
+            const uint8_t sync_msg = *((volatile uint8_t*)&(subordinate_sync->dm1) + hartid - 1);
+            if (sync_msg == RUN_SYNC_MSG_GO || sync_msg == RUN_SYNC_MSG_LOAD) {
                 break;
+            }
+            if (sync_msg == RUN_SYNC_MSG_PARK) {
+                quiesce_and_park_subordinate_dm(subordinate_sync, hartid);
             }
             asm("nop; nop; nop; nop; nop");
         }
@@ -272,6 +290,7 @@ extern "C" uint32_t _start1() {
         record_stack_usage(stack_free);
         WAYPOINT("D1");
         DEVICE_PRINT_KERNEL_FINISHED();
+        noc_quiesce_hart_barrier();
 
         *((volatile uint8_t*)&(subordinate_sync->dm1) + hartid - 1) = RUN_SYNC_MSG_DONE;
     }

@@ -127,6 +127,10 @@ public:
     // True once ensure_context_registered has created the env-owned context.
     bool has_registered_context() const { return registered_context_id_.has_value(); }
 
+    // Transfer ownership of an already-created MetalContext to this env so subsequent
+    // open_mesh_device/open_unit_mesh calls reuse it and ~MetalEnv() tears it down.
+    void adopt_registered_context(int context_id);
+
     // Destroy the env-owned context created by ensure_context_registered, if any. Must be called from
     // MetalEnv::~MetalEnv() while MetalEnv::impl_ is still valid (MetalContext::teardown() reaches back
     // through *env_ -> impl_), not from ~MetalEnvImpl where impl_ has already been nulled by reset().
