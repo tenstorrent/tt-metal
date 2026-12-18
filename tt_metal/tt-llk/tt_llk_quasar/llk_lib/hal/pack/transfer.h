@@ -225,8 +225,7 @@ inline constexpr __attribute__((always_inline)) RvWords encode_rv_common(
     static_assert(is_valid(Eng), "RV_PACR Engine must be Packer0 or Packer1");
     static_assert(is_valid(DV), "RV_PACR DataValid must be Keep or Clear");
     static_assert(!Untilize || Eng == Engine::Packer0, "RV_PACR untilize only supports Packer0 (Dest -> L1)");
-    static_assert(
-        is_valid_pack_conversion(Config.src_format, Config.dst_format), "RV_PACR (src_format, dst_format) pair is not a legal Quasar packer conversion");
+    static_assert(is_valid_pack_conversion(Config.src_format, Config.dst_format), "RV_PACR (src_format, dst_format) pair must be a legal packer conversion");
 
     return hal::tdma::detail::
         encode_rv_words<hal::tdma::detail::RvDirection::Pack, Config, Untilize, Increment, hal::to_underlying(DV), hal::to_underlying(Eng)>(
@@ -289,8 +288,8 @@ public:
         constexpr __attribute__((always_inline)) hal::Operation tile(hal::tdma::BufferDescriptorSlot<Id>, const Tile params = {}) const
         {
             static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
-            hal::detail::require(params.src_tile <= hal::tdma::REG_TILE_IDX_MAX, "PACR TILE src_tile must fit in 9 bits (<= 511)");
-            hal::detail::require(params.dst_tile <= hal::tdma::L1_TILE_IDX_MAX, "PACR TILE dst_tile must fit in 8 bits (<= 255)");
+            hal::detail::require(params.src_tile <= hal::tdma::REG_TILE_IDX_MAX, "PACR TILE src_tile must be in [0, 511]");
+            hal::detail::require(params.dst_tile <= hal::tdma::L1_TILE_IDX_MAX, "PACR TILE dst_tile must be in [0, 255]");
 
             constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
 
@@ -309,8 +308,8 @@ public:
         constexpr hal::Operation tile_inc(hal::tdma::BufferDescriptorSlot<Id>) const
         {
             static_assert(detail::is_valid(DV), "Pack DataValid must be Keep or Clear");
-            static_assert(Inc.src_tile <= hal::tdma::REG_TILE_IDX_MAX, "PACR TILE src_tile increment must fit in 9 bits (<= 511)");
-            static_assert(Inc.dst_tile <= hal::tdma::L1_TILE_IDX_MAX, "PACR TILE dst_tile increment must fit in 8 bits (<= 255)");
+            static_assert(Inc.src_tile <= hal::tdma::REG_TILE_IDX_MAX, "PACR TILE src_tile increment must be in [0, 511]");
+            static_assert(Inc.dst_tile <= hal::tdma::L1_TILE_IDX_MAX, "PACR TILE dst_tile increment must be in [0, 255]");
 
             constexpr std::uint32_t dv_bits = hal::to_underlying(DV);
 

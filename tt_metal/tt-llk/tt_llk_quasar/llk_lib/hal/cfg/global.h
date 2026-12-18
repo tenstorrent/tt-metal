@@ -352,7 +352,7 @@ public:
 
     constexpr Entry operator[](const std::uint32_t mod) const
     {
-        hal::detail::require(thread < TriscThreadCount && mod < detail::AddrModsPerThread, "AddrMod index out of range");
+        hal::detail::require(thread < TriscThreadCount && mod < detail::AddrModsPerThread, "AddrMod thread index must be in [0, 3] and mod index in [0, 7]");
         return Factory(thread, mod);
     }
 

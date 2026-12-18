@@ -18,7 +18,7 @@ namespace hal
 /** @brief Number of compute TRISC threads per Quasar Tensix core. */
 inline constexpr std::uint32_t TriscThreadCount = 4u;
 
-static_assert(COMPILE_FOR_TRISC >= 0 && COMPILE_FOR_TRISC < 16, "COMPILE_FOR_TRISC must be a Quasar compute processor id in [0, 15]");
+static_assert(COMPILE_FOR_TRISC >= 0 && COMPILE_FOR_TRISC < 16, "COMPILE_FOR_TRISC must be a compute processor id in [0, 15]");
 
 /**
  * @brief Identifies one of the four compute TRISC threads within a Quasar Tensix core.

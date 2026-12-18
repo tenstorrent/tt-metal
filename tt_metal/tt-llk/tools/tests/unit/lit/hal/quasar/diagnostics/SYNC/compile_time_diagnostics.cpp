@@ -10,7 +10,7 @@
 // RUN: not %{diagnose} %t/mutex-release-operation.cpp 2>&1 | FileCheck %s --check-prefix=MUTEX
 
 // Match an actual compiler error, not the echoed static_assert source text.
-// MUTEX: error: static assertion failed: Quasar mutex index must be in [0, 5]
+// MUTEX: error: static assertion failed: Mutex index must be in [0, 5]
 // clang-format on
 
 //--- common.h

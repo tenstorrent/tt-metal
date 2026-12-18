@@ -33,7 +33,7 @@ inline constexpr Field word_anchor = []
     }
     else
     {
-        static_assert(has_raw_anchor_v<CleanType>, "whole-word CFG access requires a Field or a field group with a Raw anchor");
+        static_assert(has_raw_anchor_v<CleanType>, "CFG whole-word access requires a Field or a field group with a Raw anchor");
         return Anchor.Raw;
     }
 }();

@@ -86,7 +86,7 @@ namespace operation
 
 /** @brief Encode a counter-addressed matrix multiply instruction (`MVMUL`). */
 template <Matmul Descriptor>
-[[nodiscard]] constexpr hal::Operation matmul()
+constexpr hal::Operation matmul()
 {
     static_assert(detail::is_valid(Descriptor.mode), "FPU matmul mode must be FullBandwidth, OneFourthBandwidth, or Sparse");
     detail::check_counter_operands<Descriptor>();
@@ -95,7 +95,7 @@ template <Matmul Descriptor>
 
 /** @brief Encode a direct-indexed matrix multiply instruction (`MVMULDI`). */
 template <MatmulDi Descriptor>
-[[nodiscard]] constexpr hal::Operation matmul_di()
+constexpr hal::Operation matmul_di()
 {
     static_assert(detail::is_valid(Descriptor.mode), "FPU matmul mode must be FullBandwidth, OneFourthBandwidth, or Sparse");
     detail::check_di_operands<Descriptor>();

@@ -216,7 +216,7 @@ public:
     template <std::uint32_t P>
     constexpr const PackerEntry<P>& operator[](CompileTimeIndex<P>) const
     {
-        static_assert(P < detail::PackerCount, "Quasar Packer index must be 0 or 1");
+        static_assert(P < detail::PackerCount, "Packer index must be in [0, 1]");
         if constexpr (P == 0)
         {
             return Packer0;
@@ -230,7 +230,7 @@ public:
     /** @brief Index with an integer for fields common to both packers. */
     constexpr PackerCommonEntry operator[](const std::uint32_t packer) const
     {
-        hal::detail::require(packer < detail::PackerCount, "Quasar Packer index must be 0 or 1");
+        hal::detail::require(packer < detail::PackerCount, "Packer index must be in [0, 1]");
         if (packer == 0u)
         {
             return {

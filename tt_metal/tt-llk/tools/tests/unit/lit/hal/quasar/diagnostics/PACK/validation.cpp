@@ -63,7 +63,7 @@
 // INVALID_SRC_STEP: error: static assertion failed: PACR FACE src_step must be a valid
 // INVALID_DST_STEP: error: static assertion failed: PACR FACE dst_step must be a valid
 // INVALID_STRIDE_STEP: error: static assertion failed: PACR_STRIDE tile_step must be a valid
-// SCHEDULE-DAG: error: static assertion failed: PACR TILE src_tile increment must fit
+// SCHEDULE-DAG: error: static assertion failed: PACR TILE src_tile increment must be in
 // SCHEDULE-DAG: error: static assertion failed: PACR FACE dst_face increment must be in [0, 3]
 // SCHEDULE-DAG: error: static assertion failed: PACR ROW src_row increment must be in [0, 15]
 // SCHEDULE-DAG: error: static assertion failed: PACR_STRIDE src_row_inc must be in [0, 63]
@@ -87,7 +87,7 @@
 // INVALID_UNTILIZE_RESET: error: static assertion failed: PACR_UNTILIZE ZCounterReset must be None, SrcZ, DstZ, or Both
 // INVALID_UNTILIZE_SRCZ: error: static assertion failed: PACR_UNTILIZE src_z_inc must be in [0, 3]
 // INVALID_UNTILIZE_DSTZ: error: static assertion failed: PACR_UNTILIZE dst_z_inc must be in [0, 3]
-// RV_CONVERSION: error: static assertion failed: RV_PACR (src_format, dst_format) pair is not a legal Quasar packer conversion
+// RV_CONVERSION: error: static assertion failed: RV_PACR (src_format, dst_format) pair must be a legal packer conversion
 // RV_MX_SIZE: error: static assertion failed: RV transfer MX L1 formats cannot use TileSize::Face1x16
 // RV_SIZE: error: static assertion failed: RV transfer tile_size must be a valid hal::tdma::TileSize
 // RV_TRANSFORM_SIZE: error: static assertion failed: RV tilize and untilize require TileSize::Tile32x32

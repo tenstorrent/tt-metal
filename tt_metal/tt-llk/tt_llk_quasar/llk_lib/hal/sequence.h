@@ -14,7 +14,7 @@ namespace hal
 
 /** @brief A flat, nonempty program. The type carries every encoded word in issue order. */
 template <Operation... Ops>
-struct Sequence
+struct [[nodiscard]] Sequence
 {
     static_assert(sizeof...(Ops) != 0, "A HAL sequence must not be empty");
     static constexpr std::uint32_t count = sizeof...(Ops);

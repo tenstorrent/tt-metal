@@ -29,14 +29,14 @@
 // RUN: not %{diagnose} %t/semwait-cross-bank.cpp 2>&1 | FileCheck %s --check-prefix=CROSS_BANK
 // RUN: not %{diagnose} %t/semwait-sem-oob.cpp 2>&1 | FileCheck %s --check-prefix=SEM_OOB
 
-// STALL_TARGET: error: static assertion failed: Quasar STALLWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)
-// TOO_MANY: error: static assertion failed: Quasar STALLWAIT accepts at most three wait conditions
-// STALL_COND: error: static assertion failed: Quasar STALLWAIT condition must be an implemented condition
+// STALL_TARGET: error: static assertion failed: STALLWAIT target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)
+// TOO_MANY: error: static assertion failed: STALLWAIT must have at most 3 wait conditions
+// STALL_COND: error: static assertion failed: STALLWAIT condition must be an implemented StallCondition
 // ALL_TDMA_MIX: error: static assertion failed: StallCondition::AllTdmaIdle cannot be combined with other conditions
-// SEMWAIT_TARGET: error: static assertion failed: Quasar SEMWAIT target mask must be non-zero and fit in nine bits (bit 4 valid only in StallTarget::All)
+// SEMWAIT_TARGET: error: static assertion failed: SEMWAIT target mask must be non-zero and fit in 9 bits (bit 4 valid only in StallTarget::All)
 // SEM_COND: error: static assertion failed: SEMWAIT requires WhileZero, WhileMaximum, or both
 // CROSS_BANK: error: static assertion failed: Multi-semaphore operations must select semaphores in the same bank of 8
-// SEM_OOB: error: static assertion failed: Quasar semaphore index must be in [0, 31]
+// SEM_OOB: error: static assertion failed: Semaphore index must be in [0, 31]
 // clang-format on
 
 //--- common.h

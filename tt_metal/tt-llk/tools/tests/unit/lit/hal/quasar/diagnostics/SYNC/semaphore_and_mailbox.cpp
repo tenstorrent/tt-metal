@@ -24,16 +24,16 @@
 // RUN: not %{quasar_tensix_diagnose} -DCOMPILE_FOR_TRISC=5 -DLLK_TRISC_MATH %t/mbox-self-t1.cpp 2>&1 | FileCheck %s --check-prefix=MBOX_SELF
 // RUN: not %{quasar_tensix_diagnose} -DCOMPILE_FOR_TRISC=16 %t/mbox-invalid-trisc.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_TRISC
 
-// SEM_OOB: error: static assertion failed: Quasar semaphore index must be in [0, 31]
+// SEM_OOB: error: static assertion failed: Semaphore index must be in [0, 31]
 // MMIO_SINGLE: error: static assertion failed: MMIO semaphore access requires a single semaphore
 // CROSS_BANK: error: static assertion failed: Multi-semaphore operations must select semaphores in the same bank of 8
 // ABOVE_MAX: error: static assertion failed: SEMINIT initial value must not exceed the maximum
-// MAX_OVERFLOW: error: static assertion failed: SEMINIT maximum value must fit in four bits
-// INIT_OVERFLOW: error: static assertion failed: SEMINIT initial value must fit in four bits
+// MAX_OVERFLOW: error: static assertion failed: SEMINIT maximum value must be in [0, 15]
+// INIT_OVERFLOW: error: static assertion failed: SEMINIT initial value must be in [0, 15]
 // RUNTIME-COUNT-4: error: no matching function for call to {{.*}}init(
 // MBOX_PEER: error: static assertion failed: mailbox peer must be a valid TRISC thread (Unpack, Math, Pack, or Sfpu)
-// MBOX_SELF: error: static assertion failed: mailbox self-loopback is not valid for inter-thread sync
-// INVALID_TRISC: error: static assertion failed: COMPILE_FOR_TRISC must be a Quasar compute processor id in [0, 15]
+// MBOX_SELF: error: static assertion failed: mailbox peer must be another TRISC thread
+// INVALID_TRISC: error: static assertion failed: COMPILE_FOR_TRISC must be a compute processor id in [0, 15]
 // clang-format on
 
 //--- common.h

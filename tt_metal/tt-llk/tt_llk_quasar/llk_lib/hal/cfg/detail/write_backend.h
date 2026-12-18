@@ -11,10 +11,10 @@
 
 #include "../../utils/helpers.h"
 #include "../../utils/operation.h"
+#include "../../utils/validate.h"
 #include "../access_types.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
-#include "llk_assert.h"
 #include "register_layout.h"
 #include "word_meta.h"
 #include "write_operands.h"
@@ -67,7 +67,7 @@ inline __attribute__((always_inline)) void emit_rmwcib(const std::uint32_t data_
 template <std::uint32_t Addr, std::uint32_t Shamt, std::uint32_t Mask>
 inline __attribute__((always_inline)) void rmw_write_word(const std::uint32_t value)
 {
-    static_assert(Addr < CfgWordCount, "CFG write destination lies outside Quasar CFG space");
+    static_assert(Addr < CfgWordCount, "cfg::write destination must lie within CFG space");
 
     const auto byte = [value](const std::uint32_t lsb) -> std::uint32_t { return (lsb >= Shamt ? value >> (lsb - Shamt) : value << (Shamt - lsb)) & 0xffu; };
 
@@ -99,7 +99,7 @@ template <std::uint64_t Addr, std::uint32_t ByteMask>
 inline __attribute__((always_inline)) void emit_rv_wrcfg32(const std::uint32_t word)
 {
     static_assert(ByteMask != 0u && ByteMask <= 0xfu, "32-bit RV_WRCFG byte_mask must be in [0x1, 0xf]");
-    static_assert(Addr < CfgWordCount, "RV_WRCFG destination lies outside Quasar CFG space");
+    static_assert(Addr < CfgWordCount, "RV_WRCFG destination must lie within CFG space");
 
     asm volatile("ttrv_wrcfg %0, %1, %2, %3, 0" : : "r"(word), "r"(word), "r"(static_cast<std::uint32_t>(Addr)), "i"(ByteMask));
 }
@@ -110,7 +110,7 @@ inline __attribute__((always_inline)) void emit_rv_wrcfg64(const std::uint32_t l
 {
     static_assert(ByteMask != 0u && ByteMask <= 0xffu, "64-bit RV_WRCFG byte_mask must be in [0x1, 0xff]");
     static_assert((Addr & 1u) == 0u, "64-bit RV_WRCFG destination word must be even-aligned");
-    static_assert(Addr < CfgWordCount - 1u, "64-bit RV_WRCFG destination crosses end of Quasar CFG space");
+    static_assert(Addr < CfgWordCount - 1u, "64-bit RV_WRCFG destination must lie within CFG space");
 
     asm volatile("ttrv_wrcfg %0, %1, %2, %3, 1" : : "r"(lo), "r"(hi), "r"(static_cast<std::uint32_t>(Addr)), "i"(ByteMask));
 }
@@ -119,7 +119,7 @@ inline __attribute__((always_inline)) void emit_rv_wrcfg64(const std::uint32_t l
 template <Access A, std::uint32_t Addr, std::uint32_t Shamt, std::uint32_t Mask, bool AllowFullWordStore = true>
 inline __attribute__((always_inline)) void write_word(const std::uint32_t value, volatile std::uint32_t tt_reg_ptr* cfg)
 {
-    static_assert(Addr < CfgWordCount, "CFG write destination lies outside Quasar CFG space");
+    static_assert(Addr < CfgWordCount, "cfg::write destination must lie within CFG space");
     if constexpr (A == Access::MMIO)
     {
         const std::uint32_t data = (value << Shamt) & Mask;
@@ -131,8 +131,8 @@ inline __attribute__((always_inline)) void write_word(const std::uint32_t value,
         {
             static_assert(
                 !is_shadowed(Addr),
-                "partial-word MMIO write to a shadowed CFG word (0..79) can clobber live sibling fields; write all defined fields of the word or use "
-                "Access::TensixCfgUnit / Access::RvWrcfg");
+                "MMIO cfg::write must write whole words on shadowed CFG words [0, 79], or it clobbers live sibling fields; write all defined fields of the "
+                "word or use Access::TensixCfgUnit or Access::RvWrcfg");
             // Not atomic against other TRISCs sharing the word.
             const std::uint32_t old_value = cfg[Addr];
             cfg[Addr]                     = (old_value & ~Mask) | data;
@@ -145,7 +145,7 @@ inline __attribute__((always_inline)) void write_word(const std::uint32_t value,
     }
     else
     {
-        static_assert(A == Access::TensixCfgUnit, "CFG write requires Access::MMIO, Access::TensixCfgUnit, or Access::RvWrcfg");
+        static_assert(A == Access::TensixCfgUnit, "cfg::write requires Access::MMIO, Access::TensixCfgUnit, or Access::RvWrcfg");
         rmw_write_word<Addr, Shamt, Mask>(value);
     }
 }
@@ -154,14 +154,14 @@ inline __attribute__((always_inline)) void write_word(const std::uint32_t value,
 template <Field F, std::uint32_t Count, std::size_t ArrayCount>
 inline __attribute__((always_inline)) void write_array_mmio(volatile std::uint32_t tt_reg_ptr* cfg, const std::array<std::uint32_t, ArrayCount>& values)
 {
-    static_assert(is_whole_word_anchor(F), "MMIO array write requires a whole-word anchor starting at bit 0");
-    static_assert(Count <= ArrayCount, "CFG word count exceeds source array");
-    static_assert(Count == 1u || F.width > CfgWordBits, "multi-word MMIO array write requires a multi-word anchor (e.g. a Raw group)");
+    static_assert(is_whole_word_anchor(F), "cfg::write MMIO array requires a whole-word anchor starting at bit 0");
+    static_assert(Count <= ArrayCount, "cfg::write word count must not exceed the source array size");
+    static_assert(Count == 1u || F.width > CfgWordBits, "cfg::write multi-word MMIO array requires a multi-word anchor (e.g. a Raw group)");
 
     constexpr std::uint32_t addr = F.addr32();
-    static_assert(addr < CfgWordCount, "CFG array write starts outside Quasar CFG space");
-    static_assert(Count <= CfgWordCount - addr, "CFG array write crosses the end of Quasar CFG space");
-    static_assert(Count <= anchor_word_limit(F), "CFG array write extends past its anchor field");
+    static_assert(addr < CfgWordCount, "cfg::write array must start within CFG space");
+    static_assert(Count <= CfgWordCount - addr, "cfg::write array must end within CFG space");
+    static_assert(Count <= anchor_word_limit(F), "cfg::write array must stay within its anchor field");
 
     for (std::uint32_t i = 0; i < Count; ++i)
     {
@@ -179,8 +179,8 @@ inline __attribute__((always_inline)) void write_gpr(const GprWrite<F, GprIndex,
 
     if constexpr (Size == GprTransferSize::Bits128)
     {
-        static_assert((addr & 0x3u) == 0u, "128-bit GPR cfg::write destination must be four-word aligned");
-        static_assert((GprIndex & 0x3u) == 0u, "128-bit WRCFG source GPR must be four-word aligned");
+        static_assert((addr & 0x3u) == 0u, "128-bit GPR cfg::write destination must be 4-word aligned");
+        static_assert((GprIndex & 0x3u) == 0u, "128-bit WRCFG source GPR must be 4-word aligned");
     }
 
     hal::run(hal::detail::make_operation(TT_OP_WRCFG(GprIndex, wr128b, addr)));
@@ -197,7 +197,7 @@ inline __attribute__((always_inline)) void accumulate_write_data(std::array<std:
     {
         if constexpr (!Operation::is_fixed)
         {
-            LLK_ASSERT(operation.value <= (Operation::mask >> Operation::shift), "value exceeds field width");
+            hal::detail::require(operation.value <= (Operation::mask >> Operation::shift), "cfg::write value must fit in the field width");
         }
         if constexpr (AlwaysAccumulate || Plan.groups[Plan.group_of[Index]].count > 1)
         {
@@ -308,13 +308,13 @@ inline __attribute__((always_inline)) void write_operations(const Operations&...
     {
         static_assert(
             A == Access::MMIO || A == Access::TensixCfgUnit || A == Access::RvWrcfg,
-            "field-assignment CFG writes require Access::MMIO, Access::TensixCfgUnit, or Access::RvWrcfg");
-        static_assert(plan.disjoint, "overlapping CFG field assignments in one physical word");
+            "cfg::write field assignments require Access::MMIO, Access::TensixCfgUnit, or Access::RvWrcfg");
+        static_assert(plan.disjoint, "cfg::write field assignments must not overlap within one CFG word");
     }
     else
     {
-        static_assert(A == Access::TensixCfgUnit, "heterogeneous cfg::write with from_gpr supports Access::TensixCfgUnit only");
-        static_assert(plan.disjoint, "overlapping field assignments or GPR destination spans in cfg::write");
+        static_assert(A == Access::TensixCfgUnit, "cfg::write mixing from_gpr with other operands requires Access::TensixCfgUnit");
+        static_assert(plan.disjoint, "cfg::write field assignments and GPR destination spans must not overlap");
     }
 
     volatile std::uint32_t tt_reg_ptr* cfg = nullptr;
@@ -329,10 +329,10 @@ inline __attribute__((always_inline)) void write_operations(const Operations&...
 template <std::uint32_t Addr, OldValueMask OldMask, ShiftMaskOp Op, std::uint32_t MaskWidth, std::uint32_t RightShift, ScratchSec Scratch>
 inline constexpr hal::Operation encode_shift_mask()
 {
-    static_assert(Addr < CfgWordCount, "CFGSHIFTMASK destination lies outside Quasar CFG space");
+    static_assert(Addr < CfgWordCount, "CFGSHIFTMASK destination must lie within CFG space");
     static_assert(MaskWidth >= 1u && MaskWidth <= 32u, "CFGSHIFTMASK mask width must be in [1, 32]");
     static_assert(RightShift < 32u, "CFGSHIFTMASK circular right shift must be in [0, 31]");
-    static_assert(hal::to_underlying(Op) <= 0x7u, "CFGSHIFTMASK operation must be 3 bits");
+    static_assert(hal::to_underlying(Op) <= 0x7u, "CFGSHIFTMASK operation must fit in 3 bits");
     static_assert(hal::to_underlying(OldMask) <= 0x1u, "CFGSHIFTMASK old-value mask mode must be ClearMasked or PreserveOld");
     static_assert(hal::to_underlying(Scratch) <= 0x3u, "CFGSHIFTMASK scratch selector must be S0, S1, S2, or Thread");
 

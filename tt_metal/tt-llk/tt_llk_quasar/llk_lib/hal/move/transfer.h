@@ -106,7 +106,7 @@ inline constexpr bool is_valid_route_v<SrcB, SrcA> = true;
 template <typename Source, typename Destination>
 struct Transfer
 {
-    static_assert(detail::is_valid_route_v<Source, Destination>, "Unsupported hal::move endpoint pair");
+    static_assert(detail::is_valid_route_v<Source, Destination>, "hal::move endpoint pair must be a supported route");
 
     Source from {};
     Destination to {};
@@ -258,13 +258,13 @@ template <auto Descriptor>
 constexpr bool check_transfer()
 {
     constexpr TransferError err = validate(Descriptor);
-    static_assert(err != TransferError::InvalidAddrMod, "move address_modifier must be a valid hal::rwc::AddrModId in [0, 7]");
-    static_assert(err != TransferError::InvalidOptions, "move DestAccess or route options contain an invalid enum value");
-    static_assert(err != TransferError::InvalidRows, "move transfer rows must be 1, 4, or 8 (<= MATH_ROWS; 4 or 8 for MOVB2D Row/Scalar broadcast)");
-    static_assert(err != TransferError::FromRowOutOfRange, "move from.row exceeds register capacity (0..63 Src, 0..1023 Normal16, 0..511 Normal32/Low32)");
-    static_assert(err != TransferError::ToRowOutOfRange, "move to.row exceeds register capacity (0..63 Src, 0..1023 Normal16, 0..511 Normal32/Low32)");
-    static_assert(err != TransferError::FromRowUnaligned, "move from.row must be aligned to rows (except MOVB2D Row/Scalar broadcast)");
-    static_assert(err != TransferError::ToRowUnaligned, "move to.row must be aligned to rows");
+    static_assert(err != TransferError::InvalidAddrMod, "hal::move address_modifier must be a valid hal::rwc::AddrModId in [0, 7]");
+    static_assert(err != TransferError::InvalidOptions, "hal::move DestAccess and route options must be valid enumerators");
+    static_assert(err != TransferError::InvalidRows, "hal::move transfer rows must be 1, 4, or 8, at most MATH_ROWS (4 or 8 for MOVB2D Row/Scalar broadcast)");
+    static_assert(err != TransferError::FromRowOutOfRange, "hal::move from.row must be in [0, 63] (Src), [0, 1023] (Normal16), or [0, 511] (Normal32/Low32)");
+    static_assert(err != TransferError::ToRowOutOfRange, "hal::move to.row must be in [0, 63] (Src), [0, 1023] (Normal16), or [0, 511] (Normal32/Low32)");
+    static_assert(err != TransferError::FromRowUnaligned, "hal::move from.row must be aligned to rows (except MOVB2D Row/Scalar broadcast)");
+    static_assert(err != TransferError::ToRowUnaligned, "hal::move to.row must be aligned to rows");
     return err == TransferError::None;
 }
 
@@ -362,35 +362,35 @@ namespace operation
 
 /** @brief Encode one `MOVA2D` (`SrcA` to `Dest`) without issuing it. */
 template <Transfer<SrcA, Dest> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor>();
 }
 
 /** @brief Encode one `MOVB2D` (`SrcB` to `Dest`) without issuing it. */
 template <Transfer<SrcB, Dest> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor>();
 }
 
 /** @brief Encode one `MOVD2A` (`Dest` to `SrcA`) without issuing it. */
 template <Transfer<Dest, SrcA> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor>();
 }
 
 /** @brief Encode one `MOVD2B` (`Dest` to `SrcB`) without issuing it. */
 template <Transfer<Dest, SrcB> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor>();
 }
 
 /** @brief Encode one `MOVB2A` (`SrcB` to `SrcA`) without issuing it. */
 template <Transfer<SrcB, SrcA> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor>();
 }
@@ -442,14 +442,14 @@ namespace operation
 
 /** @brief Encode one `MOVDBGA2D` (`SrcA` to `Dest`) without issuing it. */
 template <Transfer<SrcA, Dest> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor, true /*Debug*/>();
 }
 
 /** @brief Encode one `MOVDBGB2D` (`SrcB` to `Dest`) without issuing it. */
 template <Transfer<SrcB, Dest> Descriptor>
-[[nodiscard]] constexpr hal::Operation transfer()
+constexpr hal::Operation transfer()
 {
     return detail::checked_operation<Descriptor, true /*Debug*/>();
 }

@@ -23,10 +23,10 @@
 
 // INVALID_ID: error: static assertion failed: AddrMod index must be in [0, 7]
 // BAD_CONVERSION: {{error: could not convert|cannot convert}}
-// SRCA: error: static assertion failed: AddrMod src_a operation or increment is invalid
-// SRCB: error: static assertion failed: AddrMod src_b operation or increment is invalid
-// DEST: error: static assertion failed: AddrMod dest operation or increment is invalid
-// FIDELITY: error: static assertion failed: AddrMod fidelity operation or increment is invalid
+// SRCA: error: static assertion failed: AddrMod src_a must be a valid operation with increment in
+// SRCB: error: static assertion failed: AddrMod src_b must be a valid operation with increment in
+// DEST: error: static assertion failed: AddrMod dest must be a valid operation with increment in
+// FIDELITY: error: static assertion failed: AddrMod fidelity must be a valid operation with increment in
 // NO_WRITE: error: no matching function for call to {{.*}}write
 // NONCONST: error: 'incr' is not a constant expression
 // clang-format on

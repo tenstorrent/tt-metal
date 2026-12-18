@@ -275,7 +275,7 @@ constexpr void check_indirect_dest()
 {
     if constexpr (Indirect)
     {
-        static_assert(Dest == UNSET_LREG, "SFPU dest is not used when the destination is indirect through LREG7; leave it unset");
+        static_assert(Dest == UNSET_LREG, "SFPU dest must be unset when the destination is indirect through LREG7");
     }
     else
     {
@@ -289,7 +289,7 @@ constexpr void check_indirect_source()
 {
     if constexpr (Indirect)
     {
-        static_assert(!is_set(Src), "SFPU operand is not used when it is indirect through LREG7; leave it unset");
+        static_assert(!is_set(Src), "SFPU operand must be unset when it is indirect through LREG7");
     }
     else
     {
@@ -311,7 +311,7 @@ namespace operation
 
 /** @brief Encode an FP32 multiply-add (`SFPMAD`). */
 template <MulAdd Descriptor>
-[[nodiscard]] constexpr hal::Operation mul_add()
+constexpr hal::Operation mul_add()
 {
     detail::check_indirect_dest<Descriptor.dest, Descriptor.indirect_dest>();
     detail::check_indirect_source<Descriptor.a, Descriptor.indirect_a>();
@@ -322,7 +322,7 @@ template <MulAdd Descriptor>
 
 /** @brief Encode an FP32 add (`SFPADD`). */
 template <Add Descriptor>
-[[nodiscard]] constexpr hal::Operation add()
+constexpr hal::Operation add()
 {
     detail::check_indirect_dest<Descriptor.dest, Descriptor.indirect_dest>();
     detail::check_source<Descriptor.lhs>();
@@ -332,7 +332,7 @@ template <Add Descriptor>
 
 /** @brief Encode an FP32 multiply (`SFPMUL`). */
 template <Mul Descriptor>
-[[nodiscard]] constexpr hal::Operation mul()
+constexpr hal::Operation mul()
 {
     detail::check_indirect_dest<Descriptor.dest, Descriptor.indirect_dest>();
     detail::check_indirect_source<Descriptor.lhs, Descriptor.indirect_lhs>();
@@ -342,7 +342,7 @@ template <Mul Descriptor>
 
 /** @brief Encode an FP32 add of a bfloat16 immediate (`SFPADDI`). */
 template <AddImmediate Descriptor>
-[[nodiscard]] constexpr hal::Operation add_immediate()
+constexpr hal::Operation add_immediate()
 {
     detail::check_immediate_operands<Descriptor>();
     return hal::detail::make_operation(detail::encode(Descriptor));
@@ -350,7 +350,7 @@ template <AddImmediate Descriptor>
 
 /** @brief Encode an FP32 multiply by a bfloat16 immediate (`SFPMULI`). */
 template <MulImmediate Descriptor>
-[[nodiscard]] constexpr hal::Operation mul_immediate()
+constexpr hal::Operation mul_immediate()
 {
     detail::check_immediate_operands<Descriptor>();
     return hal::detail::make_operation(detail::encode(Descriptor));
@@ -358,7 +358,7 @@ template <MulImmediate Descriptor>
 
 /** @brief Encode a 23-bit unsigned integer multiply (`SFPMUL24`). */
 template <Mul24 Descriptor>
-[[nodiscard]] constexpr hal::Operation mul24()
+constexpr hal::Operation mul24()
 {
     static_assert(detail::is_valid(Descriptor.half), "SFPU Mul24 half must be Low or High");
     detail::check_indirect_dest<Descriptor.dest, Descriptor.indirect_dest>();
@@ -369,7 +369,7 @@ template <Mul24 Descriptor>
 
 /** @brief Encode a 3-entry piecewise-linear evaluation (`SFPLUT`). */
 template <Lut Descriptor>
-[[nodiscard]] constexpr hal::Operation lut()
+constexpr hal::Operation lut()
 {
     detail::check_indirect_dest<Descriptor.dest, Descriptor.indirect_dest>();
     return hal::detail::make_operation(detail::encode(Descriptor));
@@ -377,7 +377,7 @@ template <Lut Descriptor>
 
 /** @brief Encode a higher-precision piecewise-linear evaluation (`SFPLUTFP32`). */
 template <LutFp32 Descriptor>
-[[nodiscard]] constexpr hal::Operation lut_fp32()
+constexpr hal::Operation lut_fp32()
 {
     static_assert(
         detail::is_valid(Descriptor.table), "SFPU LutFp32 table must be Fp32, Fp16SixEntryMode1, Fp16SixEntryMode2, or Fp16ThreeEntry; set it explicitly");

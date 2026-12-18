@@ -82,13 +82,13 @@
 // INVALID_DST_STEP: error: static assertion failed: UNPACR FACE dst_step must be a valid
 // INVALID_STRIDE_STEP: error: static assertion failed: UNPACR STRIDE tile_step must be a valid
 // INVALID_DST_ROW: error: static assertion failed: UNPACR STRIDE dst_row_inc must be in [0, 15]
-// SCHEDULE-DAG: error: static assertion failed: UNPACR TILE src_tile increment must fit
+// SCHEDULE-DAG: error: static assertion failed: UNPACR TILE src_tile increment must be in
 // SCHEDULE-DAG: error: static assertion failed: UNPACR FACE dst_face increment must be in [0, 3]
 // SCHEDULE-DAG: error: static assertion failed: UNPACR ROW src_row increment must be in [0, 15]
 // SCHEDULE-DAG: error: static assertion failed: UNPACR_TILE_MISC src_face must be in [0, 3]
 // SCHEDULE-DAG: error: static assertion failed: UNPACR_TILE_MISC src_row must be in [0, 15]
-// SCHEDULE-DAG: error: static assertion failed: UNPACR_TILE_MISC src_tile increment must fit
-// SCHEDULE-DAG: error: static assertion failed: UNPACR_TILE_MISC dst_tile increment must fit
+// SCHEDULE-DAG: error: static assertion failed: UNPACR_TILE_MISC src_tile increment must be in
+// SCHEDULE-DAG: error: static assertion failed: UNPACR_TILE_MISC dst_tile increment must be in
 // RUNTIME-COUNT-4: error: no matching function for call to
 // RUNTIME: error: no matching function for call to {{.*}}face<
 // RUNTIME: error: no matching function for call to {{.*}}row<
@@ -116,7 +116,7 @@
 // INVALID_BANK_WAIT: error: static assertion failed: UNPACR_NOP BankWait must be FpuBank or UnpackerBank
 // INVALID_ARGFIFO_ENGINE: error: static assertion failed: ArgFifo Engine must be Unpacker0, Unpacker1, or Unpacker2
 // INVALID_PORT_COUNT: error: static assertion failed: ArgFifo vector_write_port Count must be in [1, 4]
-// RV_CONVERSION: error: static assertion failed: RV_UNPACR (src_format, dst_format) pair is not a legal Quasar unpacker conversion
+// RV_CONVERSION: error: static assertion failed: RV_UNPACR (src_format, dst_format) pair must be a legal unpacker conversion
 // RV_MX_SIZE: error: static assertion failed: RV transfer MX L1 formats cannot use TileSize::Face1x16
 // RV_TRANSFORM_SIZE: error: static assertion failed: RV tilize and untilize require TileSize::Tile32x32
 // RV_RUNTIME-DAG: error: 'src' is not a constant expression
@@ -131,9 +131,9 @@
 // ARGFIFO_RUNTIME-DAG: error: 'push_format' is not a constant expression
 // ARGFIFO_RUNTIME-DAG: error: 'encode_format' is not a constant expression
 // ARGFIFO_RUNTIME-DAG: error: {{.*}} has no member named 'push_raw'
-// ARGFIFO_FORMAT: error: static assertion failed: ArgFifo AddressOverride format must be a valid Quasar L1 DataFormat
-// RV_TILIZE_NO_SRCS: error: static assertion failed: RV_UNPACR tilize does not support Unpacker2 (SrcS)
-// TILIZE_NO_SRCS: error: static assertion failed: UNPACR_TILIZE does not support Unpacker2 (SrcS)
+// ARGFIFO_FORMAT: error: static assertion failed: ArgFifo AddressOverride format must be a valid L1 DataFormat
+// RV_TILIZE_NO_SRCS: error: static assertion failed: RV_UNPACR tilize only supports Unpacker0 and Unpacker1
+// TILIZE_NO_SRCS: error: static assertion failed: UNPACR_TILIZE only supports Unpacker0 and Unpacker1
 // NOP_ONLY_AB: error: static assertion failed: UNPACR_NOP only supports Unpacker0 and Unpacker1
 // TO_DEST_UNP0_ONLY: error: static assertion failed: Unpack to_dest() is only supported on Unpacker0
 // TO_META_UNP0_ONLY: error: static assertion failed: Unpack to_metadata() is only supported on Unpacker0

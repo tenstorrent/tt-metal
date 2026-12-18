@@ -116,7 +116,7 @@ namespace operation
 
 /** @brief Encode a counter-addressed elementwise instruction (`ELWADD`, `ELWSUB`, or `ELWMUL`). */
 template <Eltwise Descriptor>
-[[nodiscard]] constexpr hal::Operation eltwise()
+constexpr hal::Operation eltwise()
 {
     detail::check_eltwise_options<Descriptor.operation, Descriptor.broadcast, Descriptor.dest_write>();
     detail::check_counter_operands<Descriptor>();
@@ -125,7 +125,7 @@ template <Eltwise Descriptor>
 
 /** @brief Encode a direct-indexed elementwise instruction (`ELWADDDI`, `ELWSUBDI`, or `ELWMULDI`). */
 template <EltwiseDi Descriptor>
-[[nodiscard]] constexpr hal::Operation eltwise_di()
+constexpr hal::Operation eltwise_di()
 {
     detail::check_eltwise_options<Descriptor.operation, Descriptor.broadcast, Descriptor.dest_write>();
     detail::check_di_operands<Descriptor>();

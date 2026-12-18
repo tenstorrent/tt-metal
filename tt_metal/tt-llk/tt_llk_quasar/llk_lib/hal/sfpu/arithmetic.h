@@ -293,7 +293,7 @@ namespace operation
 
 /** @brief Encode an absolute-value instruction (`SFPABS`). */
 template <Abs Descriptor>
-[[nodiscard]] constexpr hal::Operation abs()
+constexpr hal::Operation abs()
 {
     detail::check_dest<Descriptor.dest>();
     detail::check_source<Descriptor.source>();
@@ -303,7 +303,7 @@ template <Abs Descriptor>
 
 /** @brief Encode an integer add or subtract (`SFPIADD`). */
 template <IntAdd Descriptor>
-[[nodiscard]] constexpr hal::Operation int_add()
+constexpr hal::Operation int_add()
 {
     static_assert(detail::is_valid(Descriptor.operation), "SFPU IntAdd operation must be Add, AddImmediate, or Subtract; set it explicitly");
     static_assert(detail::is_valid(Descriptor.cc), "SFPU IntAdd cc must be SetIfNegative, None, or SetIfNonNegative");
@@ -322,7 +322,7 @@ template <IntAdd Descriptor>
 
 /** @brief Encode a per-lane bit shift (`SFPSHFT`). */
 template <Shift Descriptor>
-[[nodiscard]] constexpr hal::Operation shift()
+constexpr hal::Operation shift()
 {
     static_assert(detail::is_valid(Descriptor.operation), "SFPU Shift operation must be ByRegister, ByImmediate, or SourceByImmediate; set it explicitly");
     static_assert(detail::is_valid(Descriptor.fill), "SFPU Shift fill must be Logical or Arithmetic");
@@ -347,7 +347,7 @@ template <Shift Descriptor>
 
 /** @brief Encode a per-lane comparison (`SFPLE` or `SFPGT`). */
 template <Compare Descriptor>
-[[nodiscard]] constexpr hal::Operation compare()
+constexpr hal::Operation compare()
 {
     static_assert(detail::is_valid(Descriptor.comparison), "SFPU Compare comparison must be LessEqual or Greater; set it explicitly");
     static_assert(detail::is_valid(Descriptor.stack), "SFPU Compare stack must be None, And, or Or");
@@ -355,21 +355,20 @@ template <Compare Descriptor>
     static_assert(detail::is_valid(Descriptor.rhs), "SFPU Compare rhs must be an LReg or Constant; set it explicitly");
     detail::check_number_format<Descriptor.format>();
     static_assert(
-        Descriptor.set_cc || Descriptor.write_mask || Descriptor.stack != CompareStack::None,
-        "SFPU Compare has no effect; enable set_cc, stack, or write_mask");
+        Descriptor.set_cc || Descriptor.write_mask || Descriptor.stack != CompareStack::None, "SFPU Compare must enable set_cc, stack, or write_mask");
     return hal::detail::make_operation(detail::encode(Descriptor));
 }
 
 /** @brief Encode a register exchange or min/max sort step (`SFPSWAP`). */
 template <Swap Descriptor>
-[[nodiscard]] constexpr hal::Operation swap()
+constexpr hal::Operation swap()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU Swap mode must be a SwapMode enumerator; set it explicitly");
     detail::check_dest<Descriptor.dest>();
     detail::check_writable_source<Descriptor.source>();
     if constexpr (Descriptor.mode == SwapMode::Unconditional)
     {
-        static_assert(Descriptor.format == detail::UNSET_NUMBER_FORMAT, "SFPU Swap format is not used by SwapMode::Unconditional; leave it unset");
+        static_assert(Descriptor.format == detail::UNSET_NUMBER_FORMAT, "SFPU Swap format must be unset for SwapMode::Unconditional");
     }
     else if constexpr (detail::is_valid(Descriptor.mode))
     {
@@ -380,7 +379,7 @@ template <Swap Descriptor>
 
 /** @brief Encode a nonlinear function estimate (`SFPNONLINEAR`). */
 template <Nonlinear Descriptor>
-[[nodiscard]] constexpr hal::Operation nonlinear()
+constexpr hal::Operation nonlinear()
 {
     static_assert(
         detail::is_valid(Descriptor.function), "SFPU Nonlinear function must be Reciprocal, ReciprocalIfNegative, Relu, Sqrt, Exp, or Tanh; set it explicitly");

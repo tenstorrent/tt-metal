@@ -51,7 +51,7 @@ class IndexedFieldTable
 public:
     constexpr Field operator[](const std::uint32_t index) const
     {
-        hal::detail::require(index < Count, "CFG descriptor index out of range");
+        hal::detail::require(index < Count, "CFG descriptor index must be less than the descriptor count");
         return Field {BaseWord + index, Shamt, Width};
     }
 
@@ -116,8 +116,8 @@ public:
 template <Field F>
 inline constexpr std::uint32_t extract(const std::uint32_t word)
 {
-    static_assert(F.width <= CfgWordBits, "field wider than 32b cannot be extracted from a single value");
-    static_assert(F.shamt + F.width <= CfgWordBits, "field crosses a CFG word boundary");
+    static_assert(F.width <= CfgWordBits, "cfg::read Field must be at most 32 bits wide to return a single value");
+    static_assert(F.shamt + F.width <= CfgWordBits, "cfg::Field must not cross a CFG word boundary");
 
     return (word & F.mask()) >> F.shamt;
 }

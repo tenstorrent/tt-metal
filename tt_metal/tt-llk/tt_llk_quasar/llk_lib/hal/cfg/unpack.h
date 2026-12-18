@@ -201,7 +201,7 @@ public:
     template <std::uint32_t U>
     constexpr const UnpackerEntry<U>& operator[](CompileTimeIndex<U>) const
     {
-        static_assert(U < detail::UnpackerCount, "Quasar Unpacker index must be in [0, 2]");
+        static_assert(U < detail::UnpackerCount, "Unpacker index must be in [0, 2]");
         if constexpr (U == 0)
         {
             return Unpacker0;
@@ -219,7 +219,7 @@ public:
     /** @brief Index with an integer for fields common to all three unpackers. */
     constexpr UnpackerCommonEntry operator[](const std::uint32_t unpacker) const
     {
-        hal::detail::require(unpacker < detail::UnpackerCount, "Quasar Unpacker index must be in [0, 2]");
+        hal::detail::require(unpacker < detail::UnpackerCount, "Unpacker index must be in [0, 2]");
         switch (unpacker)
         {
             case 0u:

@@ -60,7 +60,7 @@ namespace operation
 
 /** @brief Encode a global pooling instruction (`GAPOOL` or `GMPOOL`). */
 template <Pool Descriptor>
-[[nodiscard]] constexpr hal::Operation pool()
+constexpr hal::Operation pool()
 {
     static_assert(detail::is_valid(Descriptor.function), "FPU pool function must be Sum or Maximum");
     static_assert(detail::is_valid(Descriptor.mode), "FPU pool mode must be SingleRow or Face16x16");

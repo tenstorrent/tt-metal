@@ -143,7 +143,7 @@ namespace operation
 
 /** @brief Encode a format conversion between LReg representations (`SFPCAST`). */
 template <Cast Descriptor>
-[[nodiscard]] constexpr hal::Operation cast()
+constexpr hal::Operation cast()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU Cast mode must be a CastMode enumerator; set it explicitly");
     detail::check_dest<Descriptor.dest>();
@@ -153,7 +153,7 @@ template <Cast Descriptor>
 
 /** @brief Encode a precision reduction to a register-file format (`SFP_STOCH_RND`). */
 template <Round Descriptor>
-[[nodiscard]] constexpr hal::Operation round()
+constexpr hal::Operation round()
 {
     static_assert(detail::is_valid(Descriptor.target), "SFPU Round target must be a RoundTarget enumerator; set it explicitly");
     static_assert(detail::is_valid(Descriptor.rounding), "SFPU Round rounding must be NearestEven, Stochastic, or TowardZero; set it explicitly");
@@ -172,7 +172,7 @@ template <Round Descriptor>
     else if constexpr (detail::is_set(Descriptor.descale_source))
     {
         static_assert(detail::is_valid(Descriptor.descale_source), "SFPU Round descale_source must be an LReg or Constant");
-        static_assert(Descriptor.descale == 0u, "SFPU Round takes either descale or descale_source, not both");
+        static_assert(Descriptor.descale == 0u, "SFPU Round must set descale or descale_source, not both");
     }
     else
     {

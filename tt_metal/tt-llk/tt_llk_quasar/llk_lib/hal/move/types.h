@@ -16,7 +16,7 @@ namespace hal::move
 
 /** @brief Maximum rows moved by one FPU `MOV*` instruction (`8` on base Quasar, `4` on 4-row variants). */
 inline constexpr std::uint32_t MAX_TRANSFER_ROWS = hal::register_geometry::FPU_MATH_ROWS;
-static_assert(MAX_TRANSFER_ROWS == 4u || MAX_TRANSFER_ROWS == 8u, "hal::move supports MATH_ROWS of 4 or 8");
+static_assert(MAX_TRANSFER_ROWS == 4u || MAX_TRANSFER_ROWS == 8u, "hal::move requires MATH_ROWS of 4 or 8");
 
 /** @brief Rows per 16x16 register face. */
 inline constexpr std::uint32_t ROWS_PER_FACE = hal::register_geometry::ROWS_PER_FACE;
@@ -74,7 +74,7 @@ inline constexpr RowCount Face {16u};
 template <std::uint32_t Count>
 [[nodiscard]] constexpr RowCount faces()
 {
-    static_assert(Count >= 1u && Count <= DEST_FACES, "face count must be in [1, 64]");
+    static_assert(Count >= 1u && Count <= DEST_FACES, "Face count must be in [1, 64]");
     return RowCount {static_cast<std::uint16_t>(Count * ROWS_PER_FACE)};
 }
 
@@ -94,7 +94,7 @@ public:
     template <std::uint32_t Row>
     [[nodiscard]] constexpr std::uint32_t row() const
     {
-        static_assert(Row < ROWS_PER_FACE, "row within a face must be in [0, 15]");
+        static_assert(Row < ROWS_PER_FACE, "Row within a face must be in [0, 15]");
         return first_row() + Row;
     }
 
@@ -113,7 +113,7 @@ private:
 template <std::uint32_t Index>
 [[nodiscard]] constexpr FaceIndex face()
 {
-    static_assert(Index < DEST_FACES, "face index must be in [0, 63]");
+    static_assert(Index < DEST_FACES, "Face index must be in [0, 63]");
     return FaceIndex {Index};
 }
 
@@ -182,7 +182,7 @@ constexpr DestRow make_relative_dest_row(const std::uint32_t masked_row)
 template <std::int32_t Offset>
 [[nodiscard]] constexpr DestRow relative_row()
 {
-    static_assert(Offset >= -DEST_ROW_OFFSET_LIMIT && Offset < DEST_ROW_OFFSET_LIMIT, "counter-relative Dest row offset must fit 10 signed bits (-512..511)");
+    static_assert(Offset >= -DEST_ROW_OFFSET_LIMIT && Offset < DEST_ROW_OFFSET_LIMIT, "Counter-relative Dest row offset must be in [-512, 511]");
     return detail::make_relative_dest_row(static_cast<std::uint32_t>(Offset) & DEST_RELATIVE_ROW_MASK);
 }
 

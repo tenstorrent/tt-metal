@@ -214,7 +214,7 @@ namespace operation
 
 /** @brief Encode a direct write of the predication state (`SFPENCC`). */
 template <EnableCc Descriptor>
-[[nodiscard]] constexpr hal::Operation enable_cc()
+constexpr hal::Operation enable_cc()
 {
     static_assert(detail::is_valid(Descriptor.enable), "SFPU EnableCc enable must be Keep, Toggle, Disable, or Enable; set it explicitly");
     static_assert(detail::is_valid(Descriptor.result), "SFPU EnableCc result must be Clear or Set");
@@ -223,7 +223,7 @@ template <EnableCc Descriptor>
 
 /** @brief Encode a CC Result update (`SFPSETCC`). */
 template <SetCc Descriptor>
-[[nodiscard]] constexpr hal::Operation set_cc()
+constexpr hal::Operation set_cc()
 {
     static_assert(
         detail::is_valid(Descriptor.condition), "SFPU SetCc condition must be Negative, Immediate, NonZero, NonNegative, Zero, or Invert; set it explicitly");
@@ -250,14 +250,14 @@ template <SetCc Descriptor>
  * clears it on the others, so a nested `else` stays inside its outer condition. A lane whose CC
  * Enable is clear also has its CC Result cleared.
  */
-[[nodiscard]] constexpr hal::Operation complement_cc()
+constexpr hal::Operation complement_cc()
 {
     return hal::detail::make_operation(TT_OP_SFPCOMPC);
 }
 
 /** @brief Encode a CC Stack push or top-of-stack update (`SFPPUSHC`). */
 template <PushCc Descriptor = PushCc {}>
-[[nodiscard]] constexpr hal::Operation push_cc()
+constexpr hal::Operation push_cc()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU PushCc mode must be a CcPushMode enumerator");
     return hal::detail::make_operation(TT_OP_SFPPUSHC(hal::to_underlying(Descriptor.mode)));
@@ -265,7 +265,7 @@ template <PushCc Descriptor = PushCc {}>
 
 /** @brief Encode a CC Stack pop or top-of-stack read (`SFPPOPC`). */
 template <PopCc Descriptor = PopCc {}>
-[[nodiscard]] constexpr hal::Operation pop_cc()
+constexpr hal::Operation pop_cc()
 {
     static_assert(detail::is_valid(Descriptor.mode), "SFPU PopCc mode must be a CcPopMode enumerator");
     return hal::detail::make_operation(TT_OP_SFPPOPC(hal::to_underlying(Descriptor.mode)));

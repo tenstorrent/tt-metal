@@ -187,8 +187,9 @@ template <typename... Instructions>
 constexpr auto if_clear(const Operation a0, const Instructions... rest)
 {
     constexpr std::uint32_t count = 1 + sizeof...(Instructions);
-    static_assert(count == 1 || count == 2 || count == 4 || count == 5, "Template 0 MOP if_clear takes {a0}, {a0, b}, {a0, a1, a2, a3} or {a0, a1, a2, a3, b}");
-    static_assert((std::is_same_v<Instructions, Operation> && ...), "Template 0 MOP if_clear takes hal::Operation instructions");
+    static_assert(
+        count == 1 || count == 2 || count == 4 || count == 5, "Template 0 MOP if_clear must be {a0}, {a0, b}, {a0, a1, a2, a3}, or {a0, a1, a2, a3, b}");
+    static_assert((std::is_same_v<Instructions, Operation> && ...), "Template 0 MOP if_clear must take hal::Operation instructions");
 
     // Initialize the selected shape directly; an intermediate Operation array spills live ops to the stack.
     if constexpr (count <= 2)
@@ -228,7 +229,7 @@ constexpr auto if_clear(Sequence<Ops...>)
 {
     static_assert(
         sizeof...(Ops) == 1 || sizeof...(Ops) == 2 || sizeof...(Ops) == 4 || sizeof...(Ops) == 5,
-        "Template 0 MOP if_clear takes a sequence of 1, 2, 4 or 5 instructions");
+        "Template 0 MOP if_clear must be a sequence of 1, 2, 4, or 5 instructions");
     return if_clear(Ops...);
 }
 
@@ -236,7 +237,7 @@ constexpr auto if_clear(Sequence<Ops...>)
 template <Operation... Ops>
 constexpr auto otherwise(Sequence<Ops...>)
 {
-    static_assert(sizeof...(Ops) <= 2, "Template 0 MOP otherwise takes a sequence of 1 or 2 instructions");
+    static_assert(sizeof...(Ops) <= 2, "Template 0 MOP otherwise must be a sequence of 1 or 2 instructions");
     return otherwise(Ops...);
 }
 
@@ -327,7 +328,7 @@ constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfCle
 template <bool HasA123, bool HasB, bool HasSkipB>
 constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfClear<HasA123, HasB> clear, const Otherwise<HasSkipB> set)
 {
-    static_assert(HasB == HasSkipB, "Template 0 MOP issues InsnB and SkipB under one flag; give if_clear a b op exactly when otherwise has a skip_b op");
+    static_assert(HasB == HasSkipB, "Template 0 MOP if_clear must have a b op exactly when otherwise has a skip_b op (InsnB and SkipB share one flag)");
 
     return cfg<detail::Template0Plan<HasA123, HasB>>(clear, set);
 }
@@ -350,7 +351,7 @@ constexpr cfg<Template1Plan<Outer, Inner, HasEndOp>> make_loop(Operation start_o
 template <Operation... Ops>
 constexpr Operation single(Sequence<Ops...>)
 {
-    static_assert(sizeof...(Ops) == 1, "This MOP slot takes a sequence of exactly 1 instruction");
+    static_assert(sizeof...(Ops) == 1, "MOP slot must be a sequence of exactly 1 instruction");
     constexpr Operation ops[] = {Ops...};
     return ops[0];
 }
@@ -462,7 +463,7 @@ constexpr InnerLoop<Count> inner(const Operation op, const Operation alternate_o
 template <std::uint32_t Count, Operation... Ops>
 constexpr InnerLoop<Count> inner(Sequence<Ops...>)
 {
-    static_assert(sizeof...(Ops) <= 2, "Template 1 MOP inner loop takes a sequence of 1 or 2 instructions");
+    static_assert(sizeof...(Ops) <= 2, "Template 1 MOP inner loop must be a sequence of 1 or 2 instructions");
     return inner<Count>(Ops...);
 }
 
@@ -472,7 +473,7 @@ template <std::uint32_t Outer, bool HasEndOp, std::uint32_t Inner>
 constexpr cfg<Template1Plan<Outer, Inner, HasEndOp>> make_loop(
     const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op)
 {
-    hal::detail::require(!is_nop(end_op) || is_nop(second_end_op), "Template 1 MOP second end op is never issued without an end op");
+    hal::detail::require(!is_nop(end_op) || is_nop(second_end_op), "Template 1 MOP second end op requires a first end op");
 
     // The expander replaces the last op of the body, so repeating it keeps the issued sequence unchanged.
     const Operation last_op = is_nop(inner.alternate_op) ? inner.op : inner.alternate_op;
@@ -528,7 +529,7 @@ constexpr auto outer(const Sequence<Start...> start, const InnerLoop<Inner> inne
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... End>
 constexpr auto outer(const InnerLoop<Inner> inner, Sequence<End...>)
 {
-    static_assert(sizeof...(End) <= 2, "Template 1 MOP end ops take a sequence of 1 or 2 instructions");
+    static_assert(sizeof...(End) <= 2, "Template 1 MOP end ops must be a sequence of 1 or 2 instructions");
     return outer<Outer>(inner, End...);
 }
 
@@ -536,7 +537,7 @@ constexpr auto outer(const InnerLoop<Inner> inner, Sequence<End...>)
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... End>
 constexpr auto outer(const Operation start_op, const InnerLoop<Inner> inner, Sequence<End...>)
 {
-    static_assert(sizeof...(End) <= 2, "Template 1 MOP end ops take a sequence of 1 or 2 instructions");
+    static_assert(sizeof...(End) <= 2, "Template 1 MOP end ops must be a sequence of 1 or 2 instructions");
     return outer<Outer>(start_op, inner, End...);
 }
 
@@ -603,16 +604,16 @@ struct ConfigTraits<cfg<Plan>>
 template <MopTemplate Tmpl, bool Queued, Bank Selected, typename Config>
 inline __attribute__((always_inline)) void program_config(const Config &config)
 {
-    static_assert(ConfigTraits<Config>::is_cfg, "MOP program takes a configuration built by mop::foreach_mask_bit or mop::outer");
+    static_assert(ConfigTraits<Config>::is_cfg, "MOP program must take a configuration built by mop::foreach_mask_bit or mop::outer");
     if constexpr (ConfigTraits<Config>::is_cfg)
     {
         constexpr MopTemplate given = ConfigTraits<Config>::tmpl;
         static_assert(
             Tmpl != MopTemplate::Template0 || given == MopTemplate::Template0,
-            "MOP slot is declared Template0; program it with a configuration built by mop::foreach_mask_bit, not mop::outer");
+            "MOP Template0 slot must be programmed with a configuration built by mop::foreach_mask_bit, not mop::outer");
         static_assert(
             Tmpl != MopTemplate::Template1 || given == MopTemplate::Template1,
-            "MOP slot is declared Template1; program it with a configuration built by mop::outer, not mop::foreach_mask_bit");
+            "MOP Template1 slot must be programmed with a configuration built by mop::outer, not mop::foreach_mask_bit");
         if constexpr (given == Tmpl)
         {
             Committer::commit<Queued, Selected>(config);
@@ -636,7 +637,7 @@ struct Template0Issue
     static constexpr void check_mask()
     {
         static_assert(Count != 0u && Count <= (1u << INLINE_COUNT_WIDTH), "Template 0 MOP inline count must be in [1, 128]");
-        static_assert(Count >= MASK_WIDTH || (Mask >> Count) == 0u, "Template 0 MOP mask sets a bit at or above Count; no iteration reads it");
+        static_assert(Count >= MASK_WIDTH || (Mask >> Count) == 0u, "Template 0 MOP mask must not set bits at or above Count; no iteration reads them");
     }
 
     template <std::uint32_t Count, std::uint32_t Mask, MaskHigh High, auto Selection>
@@ -682,9 +683,9 @@ struct Template1Issue
     static constexpr Operation encode()
     {
         static_assert(
-            fits_in_bits(Counts.outer, INLINE_OUTER_OVERRIDE_WIDTH), "Template 1 MOP outer count override must fit in 10 bits ([1, 1023], 0 keeps LOOP0_LEN)");
+            fits_in_bits(Counts.outer, INLINE_OUTER_OVERRIDE_WIDTH), "Template 1 MOP outer count override must be in [1, 1023], or 0 to keep LOOP0_LEN");
         static_assert(
-            fits_in_bits(Counts.inner, INLINE_INNER_OVERRIDE_WIDTH), "Template 1 MOP inner count override must fit in 9 bits ([1, 511], 0 keeps LOOP1_LEN)");
+            fits_in_bits(Counts.inner, INLINE_INNER_OVERRIDE_WIDTH), "Template 1 MOP inner count override must be in [1, 511], or 0 to keep LOOP1_LEN");
         constexpr auto done = bank_bit<Selection>();
         // outer occupies bits [18:9] and inner bits [8:0] of the MOP word.
         return hal::detail::make_operation(TT_OP_MOP(1 /*mop_type*/, done, 0 /*loop_count*/, (Counts.outer << INLINE_INNER_OVERRIDE_WIDTH) | Counts.inner));

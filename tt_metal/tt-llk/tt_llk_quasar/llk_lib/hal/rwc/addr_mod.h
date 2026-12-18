@@ -160,10 +160,10 @@ public:
     inline __attribute__((always_inline)) void write() const
     {
         using detail::ModOp;
-        static_assert(detail::is_valid(Config.src_a), "AddrMod src_a operation or increment is invalid (<= 127)");
-        static_assert(detail::is_valid(Config.src_b), "AddrMod src_b operation or increment is invalid (<= 127)");
-        static_assert(detail::is_valid(Config.dest), "AddrMod dest operation or increment is invalid (<= 1023)");
-        static_assert(detail::is_valid(Config.fidelity), "AddrMod fidelity operation or increment is invalid (<= 3)");
+        static_assert(detail::is_valid(Config.src_a), "AddrMod src_a must be a valid operation with increment in [0, 127]");
+        static_assert(detail::is_valid(Config.src_b), "AddrMod src_b must be a valid operation with increment in [0, 127]");
+        static_assert(detail::is_valid(Config.dest), "AddrMod dest must be a valid operation with increment in [0, 1023]");
+        static_assert(detail::is_valid(Config.fidelity), "AddrMod fidelity must be a valid operation with increment in [0, 3]");
 
         constexpr auto dest_incr = Config.dest.op == ModOp::StepBack ? (0u - Config.dest.value) & ADDR_MOD_DEST_INCR_MAX : Config.dest.value;
         constexpr auto ab_entry  = hal::cfg::AddrModAb[hal::CurrentThread][SlotId];

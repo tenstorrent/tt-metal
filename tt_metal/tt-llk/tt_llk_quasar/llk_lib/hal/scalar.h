@@ -200,7 +200,7 @@ inline constexpr std::uint32_t LocalRegisterWordShift = 2u;
 inline constexpr std::uint32_t LocalRegisterIndexMask = (1u << 18u) - 1u;
 static_assert(
     ((LocalRegisterEnd - LocalRegisterBase) >> LocalRegisterWordShift) <= (LocalRegisterIndexMask + 1u),
-    "Local-register aperture exceeds the 18-bit LOADREG/STOREREG word-index field");
+    "LOADREG/STOREREG local-register aperture must fit in the 18-bit word-index field");
 
 inline constexpr std::uint32_t StoreIndMemSelLocal = 0u;
 inline constexpr std::uint32_t StoreIndMemSelL1    = 1u;
@@ -351,7 +351,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation binary(const hal:
         const std::uint32_t rhs_value    = RhsTraits<Rhs>::value(rhs);
         if constexpr (RhsTraits<Rhs>::is_immediate)
         {
-            hal::detail::require(rhs_value <= encoding.max_immediate, "Scalar-unit immediate out of range");
+            hal::detail::require(rhs_value <= encoding.max_immediate, "Scalar-unit immediate must fit in the instruction's immediate field");
         }
         constexpr std::uint32_t fixed = encoding.base_word + (TT_OP_ADDGPR(is_const, Dst, 0u, Lhs) - TT_OP_ADDGPR(0u, 0u, 0u, 0u));
         return hal::detail::make_operation(fixed + (rhs_value << 6u));
@@ -419,7 +419,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation set_signal(const 
         "32-bit SETGPR signal capture only supports Packer0 signals; use SignalWidth::Bits128 for Packer1");
     if constexpr (W == SignalWidth::Bits128)
     {
-        static_assert((Dst & 0x3u) == 0u, "128-bit SETGPR signal write destination must be four-word aligned");
+        static_assert((Dst & 0x3u) == 0u, "128-bit SETGPR signal write destination must be 4-word aligned");
     }
     return hal::detail::make_operation(TT_OP_SETGPR(hal::to_underlying(W), hal::to_underlying(S), detail::SetGprSignalMode, Dst * 2u));
 }
@@ -559,14 +559,14 @@ inline constexpr __attribute__((always_inline)) hal::Operation load_l1(const hal
     {
         if constexpr (W == TransferWidth::Bits128)
         {
-            static_assert((Dst & 0x3u) == 0u, "128-bit LOADIND destination GPR must be four-word aligned");
+            static_assert((Dst & 0x3u) == 0u, "128-bit LOADIND destination GPR must be 4-word aligned");
         }
         if constexpr (Offset::inc != AutoIncrement::None)
         {
             constexpr std::uint32_t dst_words = (W == TransferWidth::Bits128) ? 4u : 1u;
             constexpr bool dst_preserves_high = (W == TransferWidth::Bits16 || W == TransferWidth::Bits8);
             constexpr bool overlaps           = (Offset::word >= Dst && Offset::word < Dst + dst_words) && !(dst_preserves_high && Offset::high);
-            static_assert(!overlaps, "LOADIND destination GPR overlaps auto-incremented offset GPR (async load return overwrites the increment)");
+            static_assert(!overlaps, "LOADIND destination GPR must not overlap the auto-incremented offset GPR (async load return overwrites the increment)");
         }
         return hal::detail::make_operation(TT_OP_LOADIND(hal::to_underlying(W), Offset::index, hal::to_underlying(Offset::inc), Dst, Addr));
     }
@@ -594,7 +594,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation store_l1(const ha
     {
         if constexpr (W == TransferWidth::Bits128)
         {
-            static_assert((Src & 0x3u) == 0u, "128-bit STOREIND source GPR must be four-word aligned");
+            static_assert((Src & 0x3u) == 0u, "128-bit STOREIND source GPR must be 4-word aligned");
         }
         return hal::detail::make_operation(
             TT_OP_STOREIND(hal::to_underlying(W), detail::StoreIndMemSelL1, Offset::index, hal::to_underlying(Offset::inc), Src, Addr));

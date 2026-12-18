@@ -269,7 +269,7 @@ constexpr __attribute__((always_inline)) hal::Operation encode_zeroacc(const std
 template <std::uint8_t SetMask>
 class SourceRegister
 {
-    static_assert(SetMask != 0u && SetMask <= detail::SRC_ALL_MASK, "SourceRegister mask must be non-zero and fit in five bits");
+    static_assert(SetMask != 0u && SetMask <= detail::SRC_ALL_MASK, "SourceRegister mask must be non-zero and fit in 5 bits");
 
     static constexpr std::uint32_t src_ab_mask = static_cast<std::uint32_t>(SetMask & (detail::SRC_A_BIT | detail::SRC_B_BIT));
     static constexpr std::uint32_t srcs_clear_mask =
@@ -318,7 +318,7 @@ public:
         constexpr hal::Operation clear_dvalid_and_pulse_dest() const
         {
             static_assert(!has_metadata, "CLEARDVALID cannot clear SrcBMetadata; use reset_src_dvalid() to realign metadata");
-            static_assert(detail::is_valid_nonempty(Clients), "pulse_dvalid DestClient mask must be non-zero and fit in four bits");
+            static_assert(detail::is_valid_nonempty(Clients), "pulse_dvalid DestClient mask must be non-zero and fit in 4 bits");
             static_assert(detail::is_valid(BankAction), "DestBankAction must be Advance or ResetToBank0");
             static_assert(detail::is_valid(Switch), "CLEARDVALID BankSwitch must be Advance or Keep");
             static_assert(Switch != BankSwitch::Keep || src_ab_mask != 0u, "BankSwitch::Keep only applies when clearing SrcA and/or SrcB");
@@ -434,8 +434,8 @@ constexpr __attribute__((always_inline)) hal::Operation reset_src_dvalid()
 template <std::uint8_t DvalidBitsMask = detail::DEST_DVALID_BITS_MAX, DestClient BankResetClients = DestClient::All>
 constexpr __attribute__((always_inline)) hal::Operation reset_all_dvalid()
 {
-    static_assert(DvalidBitsMask <= detail::DEST_DVALID_BITS_MAX, "dest_dvalid_reset mask must fit in four bits (<= 0xf)");
-    static_assert(detail::is_valid(BankResetClients), "DestClient mask must fit in four bits");
+    static_assert(DvalidBitsMask <= detail::DEST_DVALID_BITS_MAX, "dest_dvalid_reset mask must fit in 4 bits");
+    static_assert(detail::is_valid(BankResetClients), "DestClient mask must fit in 4 bits");
     return hal::detail::make_operation(TT_OP_CLEARDVALID(0u, 0u, DvalidBitsMask, hal::to_underlying(BankResetClients), 0u, 0x1u));
 }
 } // namespace operation
@@ -472,7 +472,7 @@ public:
         template <DestMode Mode, hal::rwc::AddrModId AddrMod, std::uint32_t RowOffset, ZeroFlagAction Action = ZeroFlagAction::SetZero>
         constexpr __attribute__((always_inline)) hal::Operation zero_row() const
         {
-            static_assert(RowOffset < detail::max_zeroacc_rows(Mode), "ZEROACC row offset must be < 1024 (Bit16) or < 512 (Bit32)");
+            static_assert(RowOffset < detail::max_zeroacc_rows(Mode), "ZEROACC row offset must be in [0, 1023] (Bit16) or [0, 511] (Bit32)");
             return detail::encode_zeroacc<detail::ZeroAccMode::Row, Mode, AddrMod, Action>(RowOffset);
         }
 
@@ -484,7 +484,7 @@ public:
         template <DestMode Mode, hal::rwc::AddrModId AddrMod, std::uint32_t FaceIndex, ZeroFlagAction Action = ZeroFlagAction::SetZero>
         constexpr __attribute__((always_inline)) hal::Operation zero_face() const
         {
-            static_assert(FaceIndex < detail::max_zeroacc_faces(Mode), "ZEROACC face index must be < 64 (Bit16) or < 32 (Bit32)");
+            static_assert(FaceIndex < detail::max_zeroacc_faces(Mode), "ZEROACC face index must be in [0, 63] (Bit16) or [0, 31] (Bit32)");
             return detail::encode_zeroacc<detail::ZeroAccMode::Face, Mode, AddrMod, Action>(FaceIndex);
         }
 
@@ -509,7 +509,7 @@ public:
         template <DestClient Clients, DestBankAction BankAction = DestBankAction::Advance>
         constexpr hal::Operation pulse_dvalid() const
         {
-            static_assert(detail::is_valid_nonempty(Clients), "pulse_dvalid DestClient mask must be non-zero and fit in four bits");
+            static_assert(detail::is_valid_nonempty(Clients), "pulse_dvalid DestClient mask must be non-zero and fit in 4 bits");
             static_assert(detail::is_valid(BankAction), "DestBankAction must be Advance or ResetToBank0");
             constexpr std::uint32_t client_bits     = hal::to_underlying(Clients);
             constexpr std::uint32_t bank_reset_bits = (BankAction == DestBankAction::ResetToBank0) ? client_bits : 0u;
@@ -525,8 +525,8 @@ public:
         template <std::uint8_t DvalidBitsMask = detail::DEST_DVALID_BITS_MAX, DestClient BankResetClients = DestClient::All>
         constexpr hal::Operation reset_dvalid() const
         {
-            static_assert(DvalidBitsMask <= detail::DEST_DVALID_BITS_MAX, "dest_dvalid_reset mask must fit in four bits (<= 0xf)");
-            static_assert(detail::is_valid(BankResetClients), "DestClient mask must fit in four bits");
+            static_assert(DvalidBitsMask <= detail::DEST_DVALID_BITS_MAX, "dest_dvalid_reset mask must fit in 4 bits");
+            static_assert(detail::is_valid(BankResetClients), "DestClient mask must fit in 4 bits");
             static_assert(DvalidBitsMask != 0u || BankResetClients != DestClient::None, "reset_dvalid must reset at least one dvalid bit or client bank ID");
             return hal::detail::make_operation(TT_OP_CLEARDVALID(0u, 0u, DvalidBitsMask, hal::to_underlying(BankResetClients), 0u, 0u));
         }

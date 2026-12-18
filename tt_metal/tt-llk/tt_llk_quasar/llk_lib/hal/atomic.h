@@ -130,7 +130,7 @@ inline constexpr WordIndex<Index> word {};
 template <std::uint32_t Addr>
 inline __attribute__((always_inline)) void set_address(const hal::Gpr<Addr> address, const std::uint32_t l1_byte_address)
 {
-    hal::detail::require(detail::is_valid_l1_line_address(l1_byte_address), "Atomic L1 byte address must be 16-byte aligned within [0, L1_SIZE_IN_BYTES)");
+    hal::detail::require(detail::is_valid_l1_line_address(l1_byte_address), "Atomic L1 byte address must be 16-byte aligned and in [0, L1_SIZE_IN_BYTES - 1]");
     scalar::set(address, l1_byte_address >> detail::L1LineShift);
 }
 
@@ -403,8 +403,8 @@ struct Lock
          */
         constexpr __attribute__((always_inline)) hal::Operation compare_set(const std::uint8_t compare, const std::uint8_t set) const
         {
-            hal::detail::require(compare < detail::CompareSetValueLimit, "ATCAS compare value must fit in four bits");
-            hal::detail::require(set < detail::CompareSetValueLimit, "ATCAS replacement value must fit in four bits");
+            hal::detail::require(compare < detail::CompareSetValueLimit, "ATCAS compare value must be in [0, 15]");
+            hal::detail::require(set < detail::CompareSetValueLimit, "ATCAS replacement value must be in [0, 15]");
             return hal::detail::make_operation(TT_OP_ATCAS(static_cast<std::uint32_t>(set) & 0xfu, static_cast<std::uint32_t>(compare) & 0xfu, Word, Addr));
         }
     };
@@ -484,7 +484,7 @@ namespace operation
 template <std::uint8_t GranuleMask, std::uint32_t Addr, std::uint32_t Data>
 inline constexpr hal::Operation store_masked(const hal::Gpr<Addr>, const hal::Gpr<Data>)
 {
-    static_assert((Data & (detail::GprsPerQuad - 1u)) == 0u, "ATSWAP data GPR must be four-word aligned");
+    static_assert((Data & (detail::GprsPerQuad - 1u)) == 0u, "ATSWAP data GPR must be 4-word aligned");
     return hal::detail::make_operation(TT_OP_ATSWAP(GranuleMask, Data, Addr));
 }
 } // namespace operation

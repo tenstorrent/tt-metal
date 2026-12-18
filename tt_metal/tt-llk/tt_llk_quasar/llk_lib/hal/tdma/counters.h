@@ -112,7 +112,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation encode_set(const 
 {
     static_assert(is_valid(Tgt), "TDMA counter Target must be in [Unpacker0, All]");
     constexpr std::uint32_t limit = max_set_value<F>();
-    hal::detail::require(value <= limit, "TDMA counter SET value exceeds hardware counter width (18b for Tile, 11b for Face/Row/All)");
+    hal::detail::require(value <= limit, "TDMA counter SET value must be in [0, 262143] for Tile or [0, 2047] for Face/Row/All");
 
     constexpr std::uint32_t field_bits  = hal::to_underlying(F);
     constexpr std::uint32_t engine_bits = hal::to_underlying(Tgt);
@@ -145,14 +145,14 @@ inline constexpr __attribute__((always_inline)) hal::Operation encode_increment(
 template <Channel Ch, Target Tgt>
 inline constexpr __attribute__((always_inline)) hal::Operation encode_checked_increment(const std::uint32_t delta)
 {
-    hal::detail::require(delta <= TILE_IDX_MAX, "TDMA tile counter increment must fit in 18 bits (<= TILE_IDX_MAX)");
+    hal::detail::require(delta <= TILE_IDX_MAX, "TDMA tile counter increment must be in [0, 262143]");
     return encode_increment<Ch, Tgt>(delta);
 }
 
 template <Channel Ch, Target Tgt>
 inline constexpr __attribute__((always_inline)) hal::Operation encode_checked_decrement(const std::uint32_t amount)
 {
-    hal::detail::require(amount <= TILE_IDX_MAX, "TDMA tile counter decrement must fit in 18 bits (<= TILE_IDX_MAX)");
+    hal::detail::require(amount <= TILE_IDX_MAX, "TDMA tile counter decrement must be in [0, 262143]");
     return encode_increment<Ch, Tgt>((0u - amount) & TILE_IDX_MAX);
 }
 
