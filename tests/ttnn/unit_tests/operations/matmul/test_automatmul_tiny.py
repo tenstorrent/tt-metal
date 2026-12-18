@@ -68,7 +68,9 @@ def test_tiny_forced_plans(device, M, th, K, plan):
 @pytest.mark.parametrize("wdt, fid", [("bf8", "HiFi2"), ("bf4", "LoFi"), ("bf16", "HiFi4")])
 def test_tiny8_wide_native(device, M, K, N, wdt, fid):
     info = run(device, M, K, N, 8, wdt=wdt, fid=fid)
-    assert info.get("mode") == "BANDS" and not info.get("io"), info
+    # (TINY3: since NAT7 / TINY2 the tiny 1D is priced beside BANDS and wins some bf16 HiFi4 cells, e.g. M 32 4096 x
+    # 8192 and M 16 2048 x 16384 on Galaxy 293248; both are native on 8-row tiles, no io)
+    assert info.get("mode") in ("BANDS", "1D") and not info.get("io"), info
 
 
 @pytest.mark.parametrize("odt", ["fp32", "bf16"])
