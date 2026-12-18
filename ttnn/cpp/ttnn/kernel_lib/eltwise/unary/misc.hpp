@@ -42,8 +42,8 @@ struct CopyDest;
 
 // Typecast — compile-time in/out dtype encoded as numeric IDs.
 // Int8TwosComplement: Quasar only. An Int8 endpoint is 2's complement bytes in a UInt8 buffer (the ttnn INT8
-// layout) instead of sign-magnitude Int8 in an Int8 buffer; see typecast_tile.
-template <uint32_t InDF, uint32_t OutDF, Dst Slot = Dst::D0, bool Int8TwosComplement = false>
+// layout); false is sign-magnitude Int8 in an Int8 buffer. See typecast_tile.
+template <uint32_t InDF, uint32_t OutDF, Dst Slot = Dst::D0, bool Int8TwosComplement = true>
 struct Typecast;
 
 // Mask / MaskPosInf. The mask_tile LLK is available on BH/WH and, since #58209, on Quasar

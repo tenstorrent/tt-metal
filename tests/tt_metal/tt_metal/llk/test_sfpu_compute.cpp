@@ -4408,15 +4408,17 @@ bool run_sfpu_typecast(
     // 32-bit inputs and narrow integer sources unpack to Dest so the SFPU load sees the L1 bits.
     const bool unpack_to_dest = in_is_32bit || narrow_int_source;
 
-    // typecast_tile_init<IN, OUT>() + typecast_tile<IN, OUT>(0), with the format pair baked into the
-    // template args via the device-side ckernel::DataFormat enum names.
+    // typecast_tile_init<IN, OUT>() + typecast_tile<IN, OUT, DST_ACCUM_MODE, false>(0), with the format pair baked
+    // into the template args via the device-side ckernel::DataFormat enum names. An Int8 endpoint here is
+    // sign-magnitude in an Int8 circular buffer, so the call opts out of the two's complement default.
     std::map<std::string, std::string> defines;
     defines["SFPU_UNARY_OP"] = "1";
     defines["SFPU_OP_TYPECAST_INCLUDE"] = "1";
     const std::string tmpl = "<static_cast<uint32_t>(DataFormat::" + sfpu_util::typecast_device_format_name(in_fmt) +
                              "), static_cast<uint32_t>(DataFormat::" + sfpu_util::typecast_device_format_name(out_fmt) +
-                             ")>";
-    defines["SFPU_OP_CHAIN_0"] = "typecast_tile_init" + tmpl + "(); typecast_tile" + tmpl + "(0);";
+                             ")";
+    defines["SFPU_OP_CHAIN_0"] = "typecast_tile_init" + tmpl + ">(); typecast_tile" + tmpl +
+                                 ", DST_ACCUM_MODE, /*INT8_TWOS_COMPLEMENT=*/false>(0);";
 
     const CoreRange core_range({0, 0}, {0, 0});
     SfpuConfig cfg{
@@ -4435,8 +4437,9 @@ bool run_sfpu_typecast(
 }
 
 /// Typecast between Int8 and `other_fmt` with Int8 in the device INT8 layout: raw two's complement bytes in a UInt8
-/// circular buffer, typecast_tile<..., INT8_TWOS_COMPLEMENT = true>. Dest is 32-bit, as the INT8 typecast op sets it
-/// for every 8-bit integer endpoint. `int8_is_input` picks the direction.
+/// circular buffer. The call is typecast_tile<IN, OUT>(0) with the flag left at its default, the form the ttnn unary
+/// TYPECAST chain and the Quasar binary typecast chain emit. Dest is 32-bit, as the INT8 typecast op sets it for
+/// every 8-bit integer endpoint. `int8_is_input` picks the direction.
 ///
 /// The Int8 input covers all of [-128, 127]. The Int8 output covers values past the range on both sides, and
 /// the Float32 source covers halves, so the golden pins saturation to [-128, 127] and round-to-nearest-even.
@@ -4515,9 +4518,8 @@ bool run_sfpu_typecast_int8_twos_complement(
     defines["SFPU_OP_TYPECAST_INCLUDE"] = "1";
     const std::string tmpl = "<static_cast<uint32_t>(DataFormat::" + sfpu_util::typecast_device_format_name(in_fmt) +
                              "), static_cast<uint32_t>(DataFormat::" + sfpu_util::typecast_device_format_name(out_fmt) +
-                             ")";
-    defines["SFPU_OP_CHAIN_0"] = "typecast_tile_init" + tmpl + ">(); typecast_tile" + tmpl +
-                                 ", DST_ACCUM_MODE, /*INT8_TWOS_COMPLEMENT=*/true>(0);";
+                             ")>";
+    defines["SFPU_OP_CHAIN_0"] = "typecast_tile_init" + tmpl + "(); typecast_tile" + tmpl + "(0);";
 
     // The Int8 side is a UInt8 circular buffer.
     const CoreRange core_range({0, 0}, {0, 0});

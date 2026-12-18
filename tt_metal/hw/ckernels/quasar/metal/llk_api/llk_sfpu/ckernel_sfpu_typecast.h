@@ -161,6 +161,12 @@ inline VTYPE _typecast_load_src_() {
 
 // Store a sign-magnitude int32 as a two's complement Int8 byte for a UInt8 circular buffer: the value
 // saturates to [-128, 127], and the byte is stored like a UInt8 result (a whole 0..255 word in a 32-bit Dest).
+//
+// Both clamps are integer compares inside v_if whose value is discarded. sfpi can lower such a compare to
+// sfpiadd with a destination of L8 or above, whose condition code never commits: the v_if body would then
+// run on every lane and every output would be -128. sfpi 8.5.0, 8.6.0 and 8.7.0 emit SFPGT followed by
+// SFPENCC for each clamp, so the body runs only on the lanes that compare true. That lowering belongs to the
+// toolchain: after an sfpi upgrade, check the disassembly of this function for SFPGT and SFPENCC.
 template <bool EN_32BIT_DEST>
 inline void _typecast_store_int8_twos_complement_(sfpi::vSMag value) {
     sfpi::vInt twos = sfpi::convert<sfpi::vInt>(value);
@@ -291,9 +297,10 @@ inline void _calculate_typecast_arith_sfp_rows_() {
  * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. A bf16 source is then loaded as fp32, and a bf16
  *         result is stored as fp32 and an 8-bit result as a whole 32-bit word.
  * @tparam ITERATIONS: Number of SFPU passes (each covers SFP_ROWS rows) needed to span the tile.
- * @tparam INT8_TWOS_COMPLEMENT: Read and write an Int8 endpoint as two's complement bytes held in a UInt8
- *         circular buffer (the ttnn INT8 layout) instead of as sign-magnitude Int8 in an Int8 buffer. The
- *         result saturates to [-128, 127]. Has no effect when neither endpoint is Int8.
+ * @tparam INT8_TWOS_COMPLEMENT: An Int8 endpoint is two's complement bytes held in a UInt8 circular buffer
+ *         (the ttnn INT8 layout, and the Wormhole/Blackhole one); the result saturates to [-128, 127]. Pass
+ *         false for an Int8 circular buffer, whose bytes are sign-magnitude, the native Int8 Dest format
+ *         with range [-127, 127]. Has no effect when neither endpoint is Int8.
  * @note Call @ref init_typecast first to program the ADDR_MOD_6 every path stores through,
  *       including the dedicated UInt16 → Float32 kernel.
  */
@@ -302,7 +309,7 @@ template <
     DataFormat DST_FMT,
     bool EN_32BIT_DEST,
     int ITERATIONS = SFPU_ITERATIONS,
-    bool INT8_TWOS_COMPLEMENT = false>
+    bool INT8_TWOS_COMPLEMENT = true>
 inline void calculate_typecast() {
     if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
         // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
