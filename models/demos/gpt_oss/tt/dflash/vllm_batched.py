@@ -504,10 +504,6 @@ B1_LOOK16 = "1" in (os.environ.get("DFLASH_B1_LOOK16", "0"), os.environ.get("DFL
 B1_V4 = os.environ.get("DFLASH_B1_V4", "0") == "1"
 B1_V4_T = float(os.environ.get("DFLASH_B1_V4_T", "2.5"))
 B1_V4_FULL = float(os.environ.get("DFLASH_B1_V4_FULL", "5"))
-# DFLASH_B1_V2=1: batch-1 drafter rounds verify 2 rows ([last, d1]) when the row's first-draft acceptance EMA (_a1ema,
-# updated by every drafter round: draft 1 accepted or not) < DFLASH_B1_V2_T (default 0.6); checked before B1_V4
-B1_V2 = os.environ.get("DFLASH_B1_V2", "0") == "1"
-B1_V2_T = float(os.environ.get("DFLASH_B1_V2_T", "0.6"))
 # (img_b1k DFLASH_B1_K15 = DFLASH_B1_LOOK16) which lookup rounds go 16-row: DFLASH_B1_K15_BM (default 0) the shortest
 # backward match, DFLASH_B1_K15_PREV=1 only after a lookup round of the row that accepted every draft (8 or 16 rows),
 # DFLASH_B1_K15_OR=1: either condition (default both). The rest run the 8-row lookup round with the first 7 tokens.
@@ -1084,8 +1080,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             _install_timefn()
         if os.environ.get("DFLASH_SAMPLER"):
             _start_sampler()
-        if os.environ.get("DFLASH_BLOCKBENCH"):  # (diagnosis: traced lane round time vs block rows; then exit)
-            self._blockbench(model, kv, r)
         self._spare = USERS  # the spare drafter cache (rows that hold no request)
         # the runner's TargetCapture records every prefill: off; the taps run only around a request's prefill
         for L in r.draft.target_layer_ids:
@@ -1270,132 +1264,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                            f"{self._l1_fence_low}; prefill l1_end lowered to it (a larger DFLASH_L1_FENCE avoids this)")  # fmt: skip
             self._l1_fence_low = lo_
             hold_prefill_l1(m_)
-
-    def _blockbench(self, model, kv, r):
-        """DFLASH_BLOCKBENCH=POS[,POS2..]: per (block, users) a fresh lane (the drafter shared), traced, its round timed
-        (each round synchronized) at context position POS; logs DFLASH_BLOCKBENCH lines, then raises SystemExit."""
-        import time as _t
-
-        from .batched import BatchedDFlashRunner
-
-        mesh = model.mesh_device
-        poss = [int(x) for x in os.environ["DFLASH_BLOCKBENCH"].split(",")]
-        cases = [(8, 4), (8, 8), (4, 8), (8, 16), (4, 16), (8, 32), (4, 32)]
-        cmp_ = os.environ.get("DFLASH_BLOCKBENCH_CMP", "0") == "1"
-        if cmp_:
-            cases = [(8, 32), (4, 32)]
-        res_ = {}
-        from . import batched as _bmod
-
-        abls_ = [x for x in os.environ.get("DFLASH_BLOCKBENCH_ABL", "").split(",")]  # e.g. ",ar,ba,moe,ar+ba"
-        if os.environ.get("DFLASH_BLOCKBENCH_CASES"):
-            cases = [tuple(int(v) for v in c.split("x")) for c in os.environ["DFLASH_BLOCKBENCH_CASES"].split(",")]
-        cases = [(B, L, ab) for (B, L) in cases for ab in abls_]
-        for B, L, ab_ in cases:
-            _bmod._ABL = set(x for x in ab_.split("+") if x and x not in ("dyn", "tq2", "pipe", "ba3"))
-            # (pseudo ablation "dyn": the block-attention pool split for this case only, on the same KV as the others)
-            os.environ["DFLASH_BA_DYN"] = "1" if "dyn" in ab_.split("+") else "0"
-            # (img_ba3: pseudo ablations for this case only: "pipe" = BA_FIXM + BA_LMM + BA_PIPE; "tq2" = BA_LMM +
-            # DFLASH_BA_TQ2; "ba3" = tq2 + DFLASH_BA3 (ba_compute_ba3.cpp, BA3_G as launched, default 8); none of them:
-            # the serve's block attention (all four off))
-            toks_ = ab_.split("+")
-            on_ = set()
-            if "pipe" in toks_:
-                on_ |= {"BA_FIXM", "BA_LMM", "BA_PIPE"}
-            if "tq2" in toks_ or "ba3" in toks_:
-                on_ |= {"BA_LMM", "DFLASH_BA_TQ2"}
-            if "ba3" in toks_:
-                on_.add("DFLASH_BA3")
-            for k_ in ("BA_FIXM", "BA_LMM", "BA_PIPE", "DFLASH_BA_TQ2", "DFLASH_BA3"):
-                if k_ in on_:
-                    os.environ[k_] = "1"
-                else:
-                    os.environ.pop(k_, None)
-            pt = self._pt[:L].clone()
-            if os.environ.get("DFLASH_BLOCKBENCH_PT", "0") == "1":  # distinct KV pages per user (spread over DRAM)
-                nb = int(kv[0][0].shape[0]) - 1
-                for u in range(L):
-                    pt[u] = 1 + (u * 997 + torch.arange(pt.shape[1])) % nb
-            lane = BatchedDFlashRunner(self, model, pt, kv, users=L, window=DRAFT_WINDOW, block=B,
-                                       share=r)  # fmt: skip
-            for l in lane.lanes:
-                ttnn.copy_host_to_device_tensor(
-                    ttnn.from_torch(torch.full((1, 1, 1, L), 1.0e6), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
-                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), l.limit)  # fmt: skip
-            for P in poss:
-                if os.environ.get("DFLASH_BLOCKBENCH_SPREAD", "0") == "1":  # uneven contexts: 0.4 P .. 1.2 P
-                    ps_ = [int(P * (0.4 + 0.8 * ((u * 5) % L) / max(1, L - 1))) // 8 * 8 + u for u in range(L)]
-                else:
-                    ps_ = [P + 97 * u for u in range(L)]
-                lane._set_inputs(ps_, [1000 + u for u in range(L)])
-                if os.environ.get("DFLASH_BLOCKBENCH_LOOK", "0") == "1":  # varied verify tokens: realistic MoE routing
-                    g = torch.Generator().manual_seed(P + L + B)
-                    lane.set_look(torch.randint(1000, 150000, (1, 1, lane.rows, 1), generator=g).float())
-                lane.capture_traces()
-                for _ in range(3):
-                    ttnn.execute_trace(mesh, lane.traces[0], cq_id=0, blocking=True)
-                ttnn.synchronize_device(mesh)
-                n = 30
-                if (
-                    os.environ.get("DFLASH_BB_PROF", "0") == "1"
-                ):  # (device profile of 2 rounds only: flush the warmup's markers first)
-                    ttnn.ReadDeviceProfiler(mesh)
-                    for _ in range(2):
-                        ttnn.execute_trace(mesh, lane.traces[0], cq_id=0, blocking=True)
-                    ttnn.ReadDeviceProfiler(mesh)
-                    logger.info("DFLASH_BB_PROF read")
-                t = _t.perf_counter()
-                for _ in range(n):
-                    ttnn.execute_trace(mesh, lane.traces[0], cq_id=0, blocking=False)
-                ttnn.synchronize_device(mesh)
-                ms = (_t.perf_counter() - t) / n * 1e3
-                t = _t.perf_counter()
-                for _ in range(n):  # one round at a time, as the server runs them
-                    ttnn.execute_trace(mesh, lane.traces[0], cq_id=0, blocking=False)
-                    ttnn.synchronize_device(mesh)
-                ms1 = (_t.perf_counter() - t) / n * 1e3
-                logger.info(
-                    f"DFLASH_BLOCKBENCH abl {ab_ or 'none'} block {B} users {L} rows {B * L} pos {P}: {ms:.2f} ms/round "
-                    f"(one at a time {ms1:.2f})"
-                )
-                if os.environ.get("DFLASH_BLOCKBENCH_DUMP"):  # the round's drafts and posteriors, for an A/B compare
-                    import json as _json
-
-                    rd_ = [
-                        ttnn.to_torch(ttnn.get_device_tensors(t_)[0]).reshape(-1).long().tolist()
-                        for t_ in lane.lanes[0].round_out[:2]
-                    ]
-                    with open(os.environ["DFLASH_BLOCKBENCH_DUMP"], "a") as f_:
-                        f_.write(_json.dumps(dict(B=B, L=L, P=P, abl=ab_, ms=ms, out=rd_)) + "\n")
-                if cmp_:
-                    rd_ = [
-                        ttnn.to_torch(ttnn.get_device_tensors(t_)[0]).reshape(-1).long().tolist()
-                        for t_ in lane.lanes[0].round_out[:2]
-                    ]
-                    res_[(B, P)] = rd_
-                    if B == 4 and (8, P) in res_:
-                        d8, p8 = res_[(8, P)]
-                        d4, p4 = rd_
-                        n0 = nall = nrow = 0
-                        for u in range(L):
-                            a8 = [p8[i * L + u] for i in range(8)]
-                            a4 = [p4[i * L + u] for i in range(4)]
-                            q8 = [d8[i * L + u] for i in range(8)]
-                            q4 = [d4[i * L + u] for i in range(4)]
-                            n0 += a8[0] == a4[0]
-                            k_ = 1  # rows whose drafts so far agree: the posterior there must agree
-                            while k_ < 4 and q8[k_] == q4[k_]:
-                                k_ += 1
-                            nrow += k_
-                            nall += sum(a8[i] == a4[i] for i in range(k_))
-                            if u < 3:
-                                logger.info(f"DFLASH_BBCMP u{u} drafts8 {q8} drafts4 {q4} post8 {a8} post4 {a4}")
-                        logger.info(
-                            f"DFLASH_BBCMP pos {P}: posterior row 0 equal {n0}/{L}; comparable rows equal {nall}/{nrow}"
-                        )
-                lane.release_traces()
-            del lane
-        raise SystemExit("DFLASH_BLOCKBENCH done")
 
     def _build_b1(self, model, args, kv):
         from ..common import create_tt_model
@@ -2524,20 +2392,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if SAMPLE and self._b1 is not None:
             self._samp_apply(self._b1.verify, [u])
             self._samp_apply(getattr(self._b1, "verify4", None), [u])
-            self._samp_apply(getattr(self._b1, "verify2", None), [u])
-
-    def _a1ema_get(self, u):
-        """(DFLASH_B1_V2) row u's first-draft acceptance EMA (a new row starts at 1: full rounds first)."""
-        e = getattr(self, "_a1ema", None)
-        if e is None:
-            e = self._a1ema = [1.0] * USERS
-        return e[u]
-
-    def _a1ema_set(self, u, ok):
-        e = getattr(self, "_a1ema", None)
-        if e is None:
-            e = self._a1ema = [1.0] * USERS
-        e[u] += 0.1 * ((1.0 if ok else 0.0) - e[u])
 
     def _launch_b1(self, u, anchor, pos):
         """Queue row u's round on the batch-1 runner. Returns (row, host result, event)."""
@@ -2647,14 +2501,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._lstat["crit_d"] = self._lstat.get("crit_d", 0.0) + (t_l - self._t_coll) * 1e3
                     self._lstat["crit_dn"] = self._lstat.get("crit_dn", 0) + 1
                 self._t_coll = None
-            a1_ = self._a1ema_get(u)
-            if B1_V2 and getattr(r, "round2_trace", None) is not None and a1_ < B1_V2_T:
-                if getattr(self, "_v2seq", None) is None:
-                    self._v2seq = set()
-                self._v2seq.add(self._b1_seq)
-                self._lstat["v2"] = self._lstat.get("v2", 0) + 1
-                host, event = r._enqueue_round2()
-            elif B1_V4 and getattr(r, "round4_trace", None) is not None and self._dema[u] < B1_V4_T:
+            if B1_V4 and getattr(r, "round4_trace", None) is not None and self._dema[u] < B1_V4_T:
                 if getattr(self, "_v4seq", None) is None:
                     self._v4seq = set()
                 self._v4seq.add(self._b1_seq)
@@ -2804,26 +2651,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     if seq == self._b1_seq:
                         self._b1_dev = None  # (no device-written next inputs)
                     continue
-                v2s_ = getattr(self, "_v2seq", None)
-                if v2s_ and seq in v2s_:  # (DFLASH_B1_V2) [2 block tokens, 2 target argmaxes]
-                    v2s_.discard(seq)
-                    anchor, pos = pending["rows"][u]
-                    assert res[0] == anchor, f"batch-1 2-row round anchor {res[0]} != {anchor} (row {u})"
-                    out[u] = RetainedProposal(anchor, pos, res[1:2], res[2:4])
-                    a = out[u].accepted() + 1
-                    self._lstat.setdefault("h2", [0] * 3)[min(a, 2)] += 1
-                    self._lstat["dr"] += 1
-                    self._lstat["da"] += a
-                    self._lstat["h"][min(a, 8)] += 1
-                    self._a1ema_set(u, a >= 2)
-                    self._rq[u][2] += 1
-                    self._rq[u][3] += a
-                    self._shseq = None
-                    if seq == self._b1_seq:
-                        self._b1_dev = (u, *(int(x) for x in out[u].device_next()))
-                    if cb is not None:
-                        cb(u, out[u])
-                    continue
                 v4s_ = getattr(self, "_v4seq", None)
                 v4_ = bool(v4s_) and seq in v4s_
                 if v4_:  # (DFLASH_B1_V4) [4 block tokens, 4 target argmaxes]
@@ -2841,7 +2668,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     self._lstat["da"] += a
                     self._lstat["h"][min(a, 8)] += 1
                     self._dema[u] += 0.1 * ((B1_V4_FULL if a >= 4 else a) - self._dema[u])
-                    self._a1ema_set(u, a >= 2)
                     self._rq[u][2] += 1
                     self._rq[u][3] += a
                     self._shseq = None
@@ -2863,8 +2689,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                 a = out[u].accepted() + 1
                 if B1_V4 and not look:
                     self._lstat.setdefault("h8d", [0] * 9)[min(a, 8)] += 1
-                if not look:
-                    self._a1ema_set(u, a >= 2)
                 pr = getattr(self, "_probe", None) if look else None
                 if pr is not None:
                     self._probe = None
@@ -3384,8 +3208,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
             if int(s_) < USERS:
                 self._pe[int(s_)] = [int(n_), None, None, None, int(n_), None]
-                if getattr(self, "_a1ema", None) is not None:  # (DFLASH_B1_V2) a new request starts with full rounds
-                    self._a1ema[int(s_)] = 1.0
                 if SAMPLE:  # (a new request: its own random stream unless it brings a seed)
                     import random as _rnd
 

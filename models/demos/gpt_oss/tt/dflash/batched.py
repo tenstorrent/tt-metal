@@ -235,8 +235,6 @@ class _TPAllReduce:
             inst.calls = 0
 
     def __call__(self, x):
-        if "ar" in _ABL and self.parts == 1:
-            return ttnn.to_memory_config(x, self.memory_config, dtype=ttnn.bfloat16)
         outs = _Parts()
         for i in range(self.parts):
             if self.parts == 1:
@@ -2469,8 +2467,6 @@ class _UserBlockAttention:
         shape = [1, 1, q.shape[2], (q_heads or q.shape[1]) * q.shape[3]]
         out = ttnn.empty(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.mesh,
                          memory_config=ttnn.L1_MEMORY_CONFIG)  # fmt: skip
-        if "ba" in _ABL:
-            return out
         for p0, n, s in self.programs:
             inst = self.inst[(n, s)]
             kernels, cbs, tio = inst.parts(
@@ -2733,7 +2729,7 @@ class BatchedVerify:
             self.grouped.route(logits, li)
             logits.deallocate(True)
             _lp("v_moe_route", self.mesh)
-            down = ttnn.typecast(x8, ttnn.bfloat16) if "moe" in _ABL else self.grouped.from_x8(li, x8)
+            down = self.grouped.from_x8(li, x8)
             x8.deallocate(True)
             _lp("v_moe_experts", self.mesh)
             nxt = model.layers[li + 1].input_layernorm if li + 1 < L else model.norm
@@ -2794,7 +2790,6 @@ def _hostbuf_read(owner, key, t, nbuf=int(os.environ.get("DFLASH_HOSTBUF_N", "32
 
 LP = None
 _LPT = [0.0]
-_ABL = set()  # (diagnosis, DFLASH_BLOCKBENCH_ABL) parts skipped in captured rounds: ar, ba, moe (timing only)
 
 
 def _lp(label, mesh):
