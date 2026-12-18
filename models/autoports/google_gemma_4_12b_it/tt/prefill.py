@@ -44,6 +44,17 @@ PREFILL_PN = os.environ.get("GEMMA4_PREFILL_PN", "1") == "1"
 # q/k/v heads + q/k/v norms + rope as one program (tt/fused/pqkv.py) instead of nlp_create_qkv_heads + 3 rms_norm +
 # 2 rotary_embedding_hf
 PREFILL_PQ = os.environ.get("GEMMA4_PREFILL_PQ", "1") == "1"
+# gate/up/multiply as one minimal_matmul with the GeGLU gate fused (one [K, 2N] tile-pair-interleaved weight) for chunks
+# of at least GEGLU_MIN_M rows (shorter chunks keep the 1D gate and up matmuls, faster there)
+PREFILL_GEGLU = os.environ.get("GEMMA4_PREFILL_GEGLU", "0") == "1"
+GEGLU_MIN_M = int(os.environ.get("GEMMA4_PREFILL_GEGLU_MIN_M", "512"))
+
+
+def geglu_interleave(wg, wu):
+    """[..., K, N] gate and up -> [..., K, 2N]: column tile 2p = gate tile p, 2p+1 = up tile p (minimal_matmul
+    fuse_swiglu layout)."""
+    *b, k, n = wg.shape
+    return torch.stack([wg.reshape(*b, k, n // 32, 32), wu.reshape(*b, k, n // 32, 32)], -2).reshape(*b, k, 2 * n)
 
 
 def _ck(fid, fp32=True, l1acc=False, approx=False):
@@ -206,6 +217,9 @@ class PrefillModel:
                 p + "post_ff_norm", rm("post_ff_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False
             ),
         }
+        if PREFILL_GEGLU:
+            wgu = lambda: geglu_interleave(per_chip("wg")(), per_chip("wu")())
+            d["wgu"] = self._cached(p + "wgu", wgu, self.wdt)
         if PREFILL_PQ:
             wt = lambda key: (lambda: pqkv.weight_tiles(hw()[0][key]))
             d["pq_wq"] = self._cached(p + "pq_wq", wt("q_norm"), ttnn.bfloat16, ttnn.TILE_LAYOUT, False)
@@ -434,16 +448,28 @@ class PrefillModel:
             ttnn.deallocate(o2)
             h = self._bf(self._rms(x2))
         T.mark(f"{kind}.norms")
-        g = self._mm(h, w["wg"], self.gelu_act)
-        if self.gelu_act is None:
-            g = ttnn.gelu(g, variant=ttnn.GeluVariant.Tanh)
-        u = self._mm(h, w["wu"])
-        ttnn.deallocate(h)
-        T.mark("mlp.gate_up_mm")
-        m = ttnn.mul(g, u)
-        ttnn.deallocate(g)
-        ttnn.deallocate(u)
-        T.mark("mlp.mul")
+        if "wgu" in w and self.gelu_act is not None and S >= GEGLU_MIN_M and S > MM1D_MAX_M:
+            m = ttnn.experimental.minimal_matmul(
+                h,
+                w["wgu"],
+                fused_activation=self.gelu_act,
+                fuse_swiglu=True,
+                compute_kernel_config=self.mm_ck,
+                dtype=ttnn.bfloat16,
+            )
+            ttnn.deallocate(h)
+            T.mark("mlp.geglu_mm")
+        else:
+            g = self._mm(h, w["wg"], self.gelu_act)
+            if self.gelu_act is None:
+                g = ttnn.gelu(g, variant=ttnn.GeluVariant.Tanh)
+            u = self._mm(h, w["wu"])
+            ttnn.deallocate(h)
+            T.mark("mlp.gate_up_mm")
+            m = ttnn.mul(g, u)
+            ttnn.deallocate(g)
+            ttnn.deallocate(u)
+            T.mark("mlp.mul")
         y = self._mm(m, w["wd"])
         ttnn.deallocate(m)
         T.mark("mlp.down_mm")
