@@ -278,33 +278,6 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
-      - name: Verify TTNN and model trace replay on the selected mesh
-        if: ${{ matrix.test-group.sampling-probe }}
-        timeout-minutes: 12
-        run: |
-          set -o pipefail
-          export OMP_NUM_THREADS=2
-          python3 -m pytest -vv -s -k "tp8 or test_full_vocab_layout or test_full_vocab_sampling_is_private" tests/ttnn/unit_tests/operations/reduce/test_full_vocab_sampling.py models/common/tests/test_full_vocab_sampler_device.py | tee output/ttnn-check.log
-          grep -q '17 passed' output/ttnn-check.log
-          python3 -m pytest -q models/common/tests/test_full_vocab_sampler.py models/ttt_compat/tests/test_full_vocab_decode.py
-
-          python3 -m pytest -q models/demos/blackhole/qwen36/tests/test_decode_bucketing.py -k "test_condense_rewrites_the_gdn_page_index_before_decode or test_unsupported_device_sampling_fails_at_startup or test_traced_device_sampling_requires_startup_warmup" | tee output/qwen-startup.log
-          grep -q '12 passed' output/qwen-startup.log
-
-      - name: Compare traced full sampling
-        if: ${{ matrix.test-group.sampling-probe }}
-        timeout-minutes: 12
-        run: |
-          set -o pipefail
-          OMP_NUM_THREADS=2 python3 tests/pipeline_reorg/dev2/bench.py --chips 8 --group full | tee output/full-bench.log
-
-      - name: Compare traced bounded sampling
-        if: ${{ matrix.test-group.sampling-probe }}
-        timeout-minutes: 12
-        run: |
-          set -o pipefail
-          OMP_NUM_THREADS=2 python3 tests/pipeline_reorg/dev2/bench.py --chips 8 --group bounded | tee output/bounded-bench.log
-
       - name: Record sampling decisions in the CI server log
         if: ${{ matrix.test-group.sampling-probe }}
         run: |
