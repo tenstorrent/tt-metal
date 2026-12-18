@@ -118,7 +118,7 @@ def get_padded_hidden_dim(hidden_dim: int, num_devices: int, tile_size: int = 32
 
     We pad the global tensor first, then shard evenly so only the last shard has padding.
     """
-    shard_dim = hidden_dim // num_devices
+    shard_dim = (hidden_dim + num_devices - 1) // num_devices
     padded_shard = ((shard_dim + tile_size - 1) // tile_size) * tile_size
     return padded_shard * num_devices
 
