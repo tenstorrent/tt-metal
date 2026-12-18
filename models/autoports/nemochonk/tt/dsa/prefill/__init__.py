@@ -35,6 +35,7 @@ def bind(
     canonical=False,
     paired=False,
     full_stripe=False,
+    direct=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -138,6 +139,9 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if direct:
+        assert own_queries and queries == 4 and shards == 2 and not (prune or compact)
+        cache_options.append(("DIRECT_MERGE", "1"))
     if paired:
         assert group_size * n >= tokens
         cache_options.append(("PAIRED_SCORES", "1"))

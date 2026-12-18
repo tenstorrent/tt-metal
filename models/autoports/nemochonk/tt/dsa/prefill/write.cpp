@@ -91,6 +91,7 @@ inline void add(uint32_t hist, uint32_t key) {
 // Only previous winners have an explicit position. New keys are contiguous in
 // absolute token order. Cutoff candidates stay in input order throughout every
 // pass so ties at the final bit resolve by earliest position across stripes.
+template <bool Direct = false>
 inline void select(
     uint32_t buf,
     uint32_t ids,
@@ -114,9 +115,9 @@ inline void select(
         return;
     }
     auto hist = words(counts);
-    auto selected = words(scratch);
+    auto selected = Direct ? out : words(scratch);
     auto other = words(scratch + TOP * 4);
-    auto candidates = words(scratch + TOP * 8);
+    auto candidates = words(Direct ? scratch : scratch + TOP * 8);
     uint32_t wins = 0;
     int shift = 32;
     while (true) {
@@ -165,6 +166,9 @@ inline void select(
         }
         shift = shift == 32 ? 13 : (shift < 8 ? 0 : shift - 8);
         n = keep;
+    }
+    if constexpr (Direct) {
+        return;
     }
     if (base > 0) {
         for (uint32_t i = 0; i < TOP; ++i) {
@@ -218,7 +222,66 @@ inline bool compact(uint32_t scores, uint32_t positions, uint32_t hist, uint32_t
 }
 #endif
 
-inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, uint32_t positions, Counters& perf) {
+#ifdef DIRECT_MERGE
+// Two rows per worker at four queries, two context shards. Interleave
+// query 0 with 2 and 1 with 3. In each pair, the locally owned row
+// starts at its final offset and its partner occupies the outgoing slot.
+// The lower shard is rounded upwards so both halves fit in either slot.
+static_assert(ALL_HEADS && SHARDS == 2 && QUERIES == 4 && TOKENS == EPOCH);
+inline uint32_t row_base(uint32_t i) { return i % 2 ? get_write_ptr(CUTOFF) + 128 * 1024 : get_write_ptr(SORT); }
+
+inline void exchange_scores(uint32_t id, uint32_t first, uint32_t local) {
+    const auto mid = boundary(first + 4, 1);
+    const auto hist = get_write_ptr(CUTOFF);
+    const auto tmp = hist + 32768;
+    const auto xy = get_arg_val<uint32_t>(9 + (id ^ 1));
+    const auto peer = [&](uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); };
+    const auto sem = get_semaphore(5);
+    const auto sync = [&](uint32_t tick) {
+        noc_semaphore_inc(peer(sem), 1);
+        noc_async_atomic_barrier();
+        noc_semaphore_wait_min(words(sem), tick);
+    };
+    const auto mine = (id % 2) * 2;
+    const auto theirs = 2 - mine;
+    const auto remote_hist = local + 2 * TOP * 4;
+    // The peer's temporary buffer and upper ID slots stay idle throughout
+    // score ingestion. Only receive once its complete row is available.
+    noc_async_write(hist + theirs * 8192, peer(remote_hist), 16384);
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto outgoing = row_base(i) + (id % 2 ? 0 : mid * 4);
+        noc_async_write(outgoing, peer(tmp), mid * 4);
+        noc_async_write_barrier();
+        sync(1 + 2 * i);
+        noc_async_read(get_noc_addr(tmp), outgoing, mid * 4);
+        auto local_counts = words(hist + (mine + i) * 8192);
+        auto counts = words(remote_hist + i * 8192);
+        invalidate_l1_cache();
+        for (uint32_t j = 0; j < 2048; ++j) {
+            counts[j] = counts[j] + local_counts[j];
+        }
+        noc_async_read_barrier();
+        if (i == 0) {
+            sync(2);
+        }
+    }
+    invalidate_l1_cache();
+    // Both merged rows are contiguous. Select straight into their output
+    // slots, leaving 128 KiB for candidates, even in the all-tie case.
+    for (uint32_t i = 0; i < 2; ++i) {
+        select<true>(row_base(i), local + i * TOP * 4, hist, first + mine + i + 1, 0, remote_hist + i * 8192, true);
+    }
+}
+#endif
+
+inline void index(
+    uint32_t origin,
+    uint32_t first,
+    uint32_t end,
+    uint32_t nr,
+    uint32_t positions,
+    Counters& perf,
+    bool direct = false) {
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
     // Place the first half of the score rows in SORT (128 KiB), the
     // second half at the high end of CUTOFF (256 KiB). Histograms, the
@@ -228,7 +291,14 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
     static_assert(QUERIES * 8192 + TOP * 8 + bytes * (1 + QUERIES - half) <= 64 * 4096);
     const auto hist = get_write_ptr(CUTOFF);
     const auto data = get_write_ptr(SORT);
-    auto row_addr = [&](uint32_t r) { return r < half ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes; };
+    auto row_addr = [&](uint32_t r) {
+#ifdef DIRECT_MERGE
+        if (direct) {
+            return row_base(r) + (r / 2) * boundary(origin + first + nr, 1) * 4;
+        }
+#endif
+        return r < half ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes;
+    };
     const auto scratch = hist + QUERIES * 8192;
     uint32_t sizes[QUERIES] = {};
 #ifdef PRUNE_INDEX
@@ -343,7 +413,7 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
 #else
         constexpr auto room = CHUNK;
 #endif
-        const auto high = base + room < end ? base + room : end;
+        const auto high = !direct && base + room < end ? base + room : end;
         for (uint32_t k = base; k < high; k += 32) {
             cb_wait_front(LOGITS, 1);
             invalidate_l1_cache();
@@ -377,6 +447,10 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
             cb_pop_front(LOGITS, 1);
         }
         const auto done = stamp();
+        if (direct) {
+            perf.gather += done - begin;
+            return;
+        }
         for (uint32_t r = 0; r < nr; ++r) {
             select(
                 row_addr(r),
@@ -543,8 +617,18 @@ void kernel_main() {
                 const auto lo = boundary(end, id % SHARDS);
                 const auto hi = boundary(end, id % SHARDS + 1);
                 const auto local = ALL_HEADS ? dst_id : dst_id + rank * LOCAL_ROWS * TOP * 4;
-                index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf);
-                if constexpr (SHARDS > 1) {
+#ifdef DIRECT_MERGE
+                const bool direct = owned == 4 && end <= 32768;
+#else
+                constexpr bool direct = false;
+#endif
+                index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf, direct);
+#ifdef DIRECT_MERGE
+                if (direct) {
+                    exchange_scores(id, start + mine, local);
+                }
+#endif
+                if (!direct && SHARDS > 1) {
                     merge(id, start + mine, owned, local);
 #ifdef OWN_QUERIES
                     release_winners(id);

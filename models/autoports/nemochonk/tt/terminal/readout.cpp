@@ -139,9 +139,19 @@ void kernel_main() {
             DeviceZoneScopedN("BND_C3_RS");
             compute_kernel_hw_startup(cb_sq, cb_scaler, cb_rs);
             tile_regs_acquire();
+#ifdef EXACT_MIX
+            // The scalar FPU reduction narrows its source. Preserve the
+            // statistic in DST through both dimensions of the sum.
+            copy_init(cb_sq);
+            copy_tile(cb_sq, 0, 0);
+            sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+            sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_COL>(0);
+            sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+#else
             reduce_init<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(cb_sq, cb_scaler, cb_rs);
             reduce_tile<PoolType::SUM, ReduceDim::REDUCE_SCALAR>(cb_sq, cb_scaler, 0, 0, 0);
             reduce_uninit(cb_sq);
+#endif
             binop_with_scalar_tile_init();
             scalar_op<MUL_UNARY>(0, inv_n);
             scalar_op<ADD_UNARY>(0, eps);

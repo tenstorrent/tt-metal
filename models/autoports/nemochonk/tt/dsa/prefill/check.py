@@ -39,6 +39,7 @@ def run(
     canonical,
     paired,
     full_stripe,
+    direct,
 ):
     q, kv, iq, ik, mix = data
     if ties:
@@ -106,6 +107,7 @@ def run(
         own_queries=own_queries,
         paired=paired,
         full_stripe=full_stripe,
+        direct=direct,
         canonical=canonical,
         metadata=state[0] if pad_to else None,
     )
@@ -224,6 +226,7 @@ def main():
     parser.add_argument("--prune", action="store_true")
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--own-queries", action="store_true")
+    parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
@@ -270,6 +273,7 @@ def main():
                 a.canonical,
                 a.paired,
                 a.full_stripe,
+                a.direct,
             )
     finally:
         ttnn.close_mesh_device(mesh)
