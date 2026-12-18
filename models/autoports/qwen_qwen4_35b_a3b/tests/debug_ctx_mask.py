@@ -15,6 +15,10 @@ import test_prefill as tp  # noqa: E402
 import ttnn  # noqa: E402
 
 
+def both(t):
+    return torch.stack([ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--layer", type=int, default=3)
@@ -31,9 +35,9 @@ def main():
 
         def hook(iq, allc, a0, Sq, Lv, ctx):
             m = orig(iq, allc, a0, Sq, Lv, ctx)
-            cap["allc"] = tp.host(ttnn.to_layout(allc, ttnn.TILE_LAYOUT), mesh)[0, 0].float()
-            cap["iq"] = tp.host(iq, mesh)[0].float()
-            cap["mask"] = tp.host(m, mesh)[0, 0].float()
+            cap["allc"] = both(ttnn.to_layout(allc, ttnn.TILE_LAYOUT))[:, 0, 0]
+            cap["iq"] = both(iq)[:, 0]
+            cap["mask"] = both(m)[:, 0, 0]
             return m
 
         P._mask_from_keys = hook
@@ -42,8 +46,8 @@ def main():
         def sdpa_hook(q, k, v, pt, **kw):
             cap["sdpa"] = (q, k, v, pt, kw)
             o = sd(q, k, v, pt, **kw)
-            cap["o"] = tp.host(o, mesh)[0].float()
-            cap["qh"] = tp.host(q, mesh)[0].float()
+            cap["o"] = both(o)[:, 0]
+            cap["qh"] = both(q)[:, 0]
             cap["kh"] = tp.host(k, mesh).float()
             return o
 
@@ -68,17 +72,20 @@ def main():
         f, c = res["1"], res["0"]
         T = len(toks)
         G = T // 4
-        print("allc groups [0,G) max diff", (f["allc"][:G] - c["allc"][:G]).abs().max().item())
-        print("iq rows [0,T) max diff", (f["iq"][:, :T] - c["iq"][:, :T]).abs().max().item())
-        L = f["mask"].shape[1]
-        d = f["mask"][:T, :L] != c["mask"][:T, :L]
+        print("allc groups [0,G) max diff", (f["allc"][:, :G] - c["allc"][:, :G]).abs().max().item())
+        print("iq rows [0,T) max diff", (f["iq"][:, :, :T] - c["iq"][:, :, :T]).abs().max().item())
+        L = f["mask"].shape[-1]
+        print("mask chip0 vs chip1 (fine) differing", int((f["mask"][0] != f["mask"][1]).sum()))
+        d = (f["mask"][:, :T, :L] != c["mask"][:, :T, :L]).any(0)
         print(f"mask [0,T)x[0,{L}) differing entries {int(d.sum())}; rows with a difference {int(d.any(1).sum())}")
         causal = torch.arange(L)[None, :] <= torch.arange(T)[:, None]
         print("  of which causal (key <= query)", int((d & causal).sum()))
         rows = torch.nonzero(d.any(1)).flatten()[:5].tolist()
         for r in rows:
             cols = torch.nonzero(d[r]).flatten()[:8].tolist()
-            print(f"  row {r}: cols {cols} fine {f['mask'][r, cols].tolist()} coarse {c['mask'][r, cols].tolist()}")
+            print(
+                f"  row {r}: cols {cols} fine {f['mask'][:, r, cols].tolist()} coarse {c['mask'][:, r, cols].tolist()}"
+            )
         print("y max diff", (f["y"] - c["y"]).abs().max().item())
         ttnn.transformer.chunked_scaled_dot_product_attention_ext = sd
         q, k, v, ptf, kwf = f["sdpa"]
@@ -91,12 +98,15 @@ def main():
 
         print("q fine vs coarse", (f["qh"] - c["qh"]).abs().max().item())
         print("K cache at fine-run time vs coarse-run time", (f["kh"] - c["kh"]).abs().max().item())
-        print("in-run sdpa out fine vs coarse", (f["o"][:, :T] - c["o"][:, :T]).abs().max().item())
+        print("in-run sdpa out fine vs coarse", (f["o"][:, :, :T] - c["o"][:, :, :T]).abs().max().item())
         print(
             "in-run sdpa out: nonfinite fine/coarse",
             int((~torch.isfinite(f["o"])).sum()),
             int((~torch.isfinite(c["o"])).sum()),
         )
+        for ch in range(2):
+            print(f"chip{ch} in-run sdpa fine vs coarse", (f["o"][ch, :, :T] - c["o"][ch, :, :T]).abs().max().item())
+        return
         o_f = run(ptf, kwf, kwf["attn_mask"])
         o_c = run(ptc, kwc, kwc["attn_mask"])
         mf = f["mask"]
