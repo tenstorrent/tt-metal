@@ -46,6 +46,7 @@ def build(
     low_gate=False,
     fp16_kv=False,
     low_rel=False,
+    paired=False,
 ):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
@@ -81,6 +82,7 @@ def build(
             + ([("INKLING_PROLOGUE_GROUPS", "1")] if grouped_prologue and fixed else [])
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
+            + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else []),
         )
 
@@ -93,7 +95,7 @@ def build(
         cbs=[
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 3, ttnn.bfloat16, 24),
-            *attention_buffers(cores, fixed=fixed, low_gate=low_gate),
+            *attention_buffers(cores, fixed=fixed, low_gate=low_gate, paired=paired),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)],
     )
@@ -139,6 +141,7 @@ def check(
     low_gate=False,
     fp16_kv=False,
     low_rel=False,
+    paired=False,
     last_position=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
@@ -202,7 +205,7 @@ def check(
     raw = upload(rings)
     pos = upload(positions, ttnn.int32)
     table = upload(edge.page_table(pages) if last_position else pages, ttnn.int32)
-    kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch, 128, dtype=torch.bfloat16))
@@ -225,6 +228,7 @@ def check(
         low_gate=low_gate,
         fp16_kv=fp16_kv,
         low_rel=low_rel,
+        paired=paired,
     )
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
@@ -233,7 +237,7 @@ def check(
         return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
     values = host(out).view(4, 22, batch, 128)
-    cached = host(kv).view(4, n_pages, 4, 128, 128)
+    cached = host(kv).view(4, n_pages, 8 if paired else 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
     inactive = [i for i in range(batch) if i not in rows]
     if not contiguous:
@@ -250,7 +254,7 @@ def check(
         if not active:
             continue
         result = values[:, start : start + count, rows, :width].permute(2, 0, 1, 3).reshape(active, -1)
-        if fp16_kv and name in ("q", "k", "v"):
+        if fp16_kv and not paired and name in ("q", "k", "v"):
             result = decode_half(result)
         expected = g[name][tokens].reshape(active, -1)
         relative = ((result - expected).norm() / expected.norm()).item()
@@ -268,7 +272,15 @@ def check(
             assert err < 0.0001
     for u, p in zip(rows, tokens, strict=True):
         physical = int(pages[0 if contiguous else u, p // 128])
-        torch.testing.assert_close(cached[:, physical, :, p % 128], values[:, 12:16, u], atol=0, rtol=0)
+        torch.testing.assert_close(cached[:, physical, :4, p % 128], values[:, 12:16, u], atol=0, rtol=0)
+        if paired:
+            high, low = cached[:, physical, :, p % 128].split(4, dim=1)
+            assert (low.abs() <= high.abs() * 2.0**-8).all()
+            assert torch.count_nonzero(low) > 0
+            for h, kind in ((0, "k"), (2, "v")):
+                both = (high + low)[:, h : h + 2].reshape(-1)
+                target = g[kind][p].flatten()
+                assert (both - target).norm() / target.norm() < 0.015
         if contiguous and u + 3 < active and tokens[u + 3] // 128 == p // 128:
             # Validate each resident slot using its final writer.
             continue
@@ -322,6 +334,7 @@ def check(
             low_gate=low_gate,
             fp16_kv=fp16_kv,
             low_rel=low_rel,
+            paired=paired,
         )
         us = traced_us(mesh, lambda: ttnn.generic_op(tensors, timed), repeats=16)
         floor = batch * (tokens[0] if full else min(tokens[0], 1023)) * 1024 / 512000
@@ -351,6 +364,7 @@ def deterministic(
     low_gate,
     fp16_kv,
     low_rel,
+    paired,
 ):
     differences = 0
     for visit in (0, 5):
@@ -377,6 +391,7 @@ def deterministic(
                     low_gate=low_gate,
                     fp16_kv=fp16_kv,
                     low_rel=low_rel,
+                    paired=paired,
                 )
 
             base, solo = test(1, False)
@@ -409,6 +424,7 @@ def main():
     p.add_argument("--low-gate", action="store_true")
     p.add_argument("--fp16-kv", action="store_true")
     p.add_argument("--low-rel", action="store_true")
+    p.add_argument("--paired", action="store_true")
     p.add_argument("--timing", action="store_true")
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
@@ -438,6 +454,7 @@ def main():
                 args.low_gate,
                 args.fp16_kv,
                 args.low_rel,
+                args.paired,
             )
             return
         if args.coverage:
@@ -462,6 +479,7 @@ def main():
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
+                        paired=args.paired,
                     )
                 for mask in ([1, 7, 15], [0, 2, 8, 14], [0], []):
                     tokens = [p if i in mask else -1 for i, p in enumerate(boundaries)]
@@ -483,6 +501,7 @@ def main():
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
+                        paired=args.paired,
                     )
             return
         if args.chunk:
@@ -507,6 +526,7 @@ def main():
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
+                        paired=args.paired,
                     )
             return
         if args.timing:
@@ -531,6 +551,7 @@ def main():
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
+                        paired=args.paired,
                     )
             return
         for visit in (0, 5, 18, 23, 47):
@@ -552,6 +573,7 @@ def main():
                 low_gate=args.low_gate,
                 fp16_kv=args.fp16_kv,
                 low_rel=args.low_rel,
+                paired=args.paired,
             )
             check(
                 mesh,
@@ -571,6 +593,7 @@ def main():
                 low_gate=args.low_gate,
                 fp16_kv=args.fp16_kv,
                 low_rel=args.low_rel,
+                paired=args.paired,
             )
     finally:
         ttnn.close_mesh_device(mesh)

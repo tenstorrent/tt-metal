@@ -168,3 +168,20 @@ The narrow and wide standalone probes both accept `--low-rel`. Upload `relative_
 The CPU diagnostic accepts `rel` and `rel2` for a one- or two-term relative query, `ctrl2` for controller correction, `hist` for nine-bit fractional history with an unfolded first tap, and `halfq`, `halfk`, `halfv`, `halfp` to model half-precision operand rounding. Its projection wrapper preserves the reference's optional cache argument.
 
 With the FP32 input tensors from all 48 visits to the 579-token fixture, their rowwise mean projection error was 0.001331 for a single BF16 relative query and 0.00000196 with the remainder. Recomputing attention with that single perturbation changed the context by 0.000406 and 0.000000619 respectively. Rounding Q, K and V to their scaled half formats together gave 0.000316. These are independent input-cast estimates. They exclude hardware GEMM error and downstream routing changes. Estimated 0.1 h, actual 0.05 h.
+
+### Paired QK and PV experiment
+
+With `INK_PAIRED_ATTN` on both DMA processors and compute, every physical page stores K0, K1, V0 and V1 followed by their four BF16 remainders. Allocate a tiled BF16 cache of shape `[num_pages * 8, 128, 128]` per chip for the participating visits. A regular page costs 128 KiB, and a paired page costs 256 KiB. The table, raw ring and all non-attention activations are unchanged. All users of a physical pool must agree on this format. Use `attention_buffers(..., paired=True)` for narrow programs and `prefill.run(..., paired=True)` for prefill. Keep the fixed and FP16-KV scheduling flags on. The paired program overrides scaled half storage for its own Q, K, V and probabilities. The scaled SFPU shift and cast are incompatible. SFPU exponentiation can still be enabled.
+
+Each of the products keeps an FP32 destination across three BF16 products in order, high by high, low by high and high by low. K and V travel in two 16-tile groups to preserve 32- and 48-page circular buffers. The narrow query, probability and prologue output buffers together grow by 20 KiB per core. For the wide kernel the extra query and probability tiles and two alternating prologue outputs require 24 KiB. The probability numerator is zero outside the live key interval.
+
+The probes accept `--paired` alongside `--fixed --fp16-kv --poly-exp`. Both inspect remainder sizes and the reconstructed K/V values. The CPU attribution experiment used `XA+qo+ctrl2+gate2+hist+halfq+halfk+halfv+halfp` as the common recipe. It took 0.13 h against 0.15 h estimated. Results below represent all visits and exclude hardware GEMM errors. The FP32 cache row is a sensitivity test, so it does not predict the impact of selecting only one or two six-visit groups.
+
+| Terms | KL mean | KL p95 | Top-1 |
+|---|---:|---:|---:|
+| Single relative term alone | .008993 | .028400 | .96564 |
+| Common recipe and single relative | .009587 | .027526 | .96926 |
+| Common recipe and paired relative | .006956 | .020669 | .98192 |
+| Paired relative with FP32 K/V | .002065 | .007806 | .99096 |
+| Paired relative with FP32 history | .007112 | .028063 | .97830 |
+| Paired relative with FP32 probabilities | .008252 | .027185 | .97468 |

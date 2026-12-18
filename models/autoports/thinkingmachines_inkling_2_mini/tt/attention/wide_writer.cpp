@@ -32,7 +32,7 @@ void kernel_main() {
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
         CacheTask t(p, task);
         DataflowBuffer cb(kv_output);
-        cb.wait_front(5);
+        cb.wait_front(result_tiles);
         auto y = reinterpret_cast<volatile tt_l1_ptr Output*>(cb.get_read_ptr());
         for (unsigned i = t.first; i < t.last; ++i) {
             unsigned pos = p.start + t.row(i);
@@ -47,10 +47,16 @@ void kernel_main() {
                     reinterpret_cast<uint32_t>(&y->y[i][j * 16]),
                     kv.get_noc_addr(tile, tile_offset(pos, j % 2) * 2),
                     32);
+#ifdef INK_PAIRED_ATTN
+                noc_async_write(
+                    reinterpret_cast<uint32_t>(&y->low[i][j * 16]),
+                    kv.get_noc_addr(tile + 64, tile_offset(pos, j % 2) * 2),
+                    32);
+#endif
             }
         }
         noc_async_write_barrier();
-        cb.pop_front(5);
+        cb.pop_front(result_tiles);
     }
     rendezvous(p.worker, 2);
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {

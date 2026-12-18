@@ -191,7 +191,7 @@ inline void prologue_write(
         ProloguePlan plan(worker, batch, contiguous);
         worker = plan.role;
         DataflowBuffer out(result_cb);
-        out.wait_front(5);
+        out.wait_front(result_tiles);
         const auto* y = reinterpret_cast<volatile tt_l1_ptr Output*>(out.get_read_ptr());
         if (worker >= 12 && worker < 16) {
             for (unsigned i = plan.first; i < plan.last; ++i) {
@@ -210,6 +210,12 @@ inline void prologue_write(
                 for (unsigned j = 0; j < 8; ++j) {
                     auto dest = kv.get_noc_addr(tile + j / 2, tile_offset(pos, j % 2) * 2);
                     noc_async_write(reinterpret_cast<uint32_t>(&y->y[i][16 * j]), dest, 32);
+#ifdef INK_PAIRED_ATTN
+                    noc_async_write(
+                        reinterpret_cast<uint32_t>(&y->low[i][16 * j]),
+                        kv.get_noc_addr(tile + 64 + j / 2, tile_offset(pos, j % 2) * 2),
+                        32);
+#endif
                 }
             }
             noc_async_write_barrier();
@@ -220,7 +226,7 @@ inline void prologue_write(
 
 inline void release_prologue(unsigned worker) {
     if (worker < ProloguePlan::count) {
-        DataflowBuffer(result_cb).pop_front(5);
+        DataflowBuffer(result_cb).pop_front(result_tiles);
     }
     if (worker < 70) {
         DataflowBuffer(16).pop_front(1);

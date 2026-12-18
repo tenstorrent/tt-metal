@@ -8,7 +8,7 @@
 namespace ink::attn {
 inline void read_query(const Grid& grid, unsigned user, unsigned group, bool single) {
     DataflowBuffer query(18);
-    query.reserve_back(5);
+    query.reserve_back(query_tiles);
     unsigned base = query.get_write_ptr();
     unsigned row = DataflowBuffer(result_cb).get_read_ptr() + user * 256;
     for (unsigned h = 0; h < 3; ++h) {
@@ -18,9 +18,15 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group, bool sin
         unsigned head = group * 3 + h;
         for (unsigned j = 0; j < 8; ++j) {
             noc_async_read(grid.remote(head, row + j * 32), base + (j / 2) * 2048 + tile_offset(h, j % 2) * 2, 32);
+#ifdef INK_PAIRED_ATTN
+            noc_async_read(
+                grid.remote(head, row + __builtin_offsetof(Output, low) + j * 32),
+                base + (4 + j / 2) * 2048 + tile_offset(h, j % 2) * 2,
+                32);
+#endif
         }
         // High and low terms occupy matching rows in two 16-column faces.
-        unsigned r = base + 4 * 2048;
+        unsigned r = base + vector_tiles * 2048;
         noc_async_read(grid.remote(head + 6, row), r + tile_offset(h, 0) * 2, 32);
 #ifdef INK_LOW_REL
         noc_async_read(grid.remote(head + 6, row + 32), r + tile_offset(h, 1) * 2, 32);
@@ -32,7 +38,7 @@ inline void read_query(const Grid& grid, unsigned user, unsigned group, bool sin
 #endif
     }
     noc_async_read_barrier();
-    query.push_back(5);
+    query.push_back(query_tiles);
 }
 
 #ifdef INKLING_FIXED_SPLITS
@@ -122,49 +128,51 @@ template <typename KV>
 inline void read_page_values(
     const KV& kv, unsigned worker, unsigned group, unsigned pos, unsigned absolute_page, unsigned p) {
     DataflowBuffer values(22);
-    values.reserve_back(16);
-    unsigned v = values.get_write_ptr();
-    unsigned first_tile = kv_tile(p, group + 2, 0);
-    unsigned valid = absolute_page == pos / 128 ? (pos % 128) + 1 : 128;
-    unsigned whole_tiles = (valid / 32) * 4;
-    for (unsigned idx = 0; idx < whole_tiles; ++idx) {
+    for (unsigned term = 0; term < kv_terms; ++term) {
+        values.reserve_back(16);
+        unsigned v = values.get_write_ptr();
+        unsigned first_tile = kv_tile(p, group + 2, 0, term);
+        unsigned valid = absolute_page == pos / 128 ? (pos % 128) + 1 : 128;
+        unsigned whole_tiles = (valid / 32) * 4;
+        for (unsigned idx = 0; idx < whole_tiles; ++idx) {
 #ifdef INKLING_DUAL_KV
-        unsigned j = whole_tiles == 16 ? (idx + worker + 4) % 16 : idx;
+            unsigned j = whole_tiles == 16 ? (idx + worker + 4) % 16 : idx;
 #else
-        unsigned j = idx;
+            unsigned j = idx;
 #endif
-        noc_async_read(kv.get_noc_addr(first_tile + j), v + j * 2048, 2048);
-    }
-    if (valid < 128) {
-        // Future values in a partially allocated page may contain NaNs. Even a masked
-        // probability of zero cannot suppress those in the following matrix multiply.
-        const Noc noc;
-        if (valid % 32) {
-            for (unsigned j = whole_tiles; j < whole_tiles + 4; ++j) {
-                for (unsigned half = 0; half < 2; ++half) {
-                    const unsigned rows = valid % 32;
-                    unsigned n = rows <= 16 * half ? 0 : rows >= 16 * (half + 1) ? 16 : rows - 16 * half;
-                    for (unsigned f = 0; f < 2; ++f) {
-                        unsigned offset = 1024 * half + 512 * f;
-                        unsigned dst = v + j * 2048 + offset;
-                        if (n) {
-                            noc_async_read(kv.get_noc_addr(first_tile + j, offset), dst, n * 32);
-                        }
-                        if (n < 16) {
-                            noc.async_write_zeros(CoreLocalMem<uint32_t>(dst + n * 32), (16 - n) * 32);
+            noc_async_read(kv.get_noc_addr(first_tile + j), v + j * 2048, 2048);
+        }
+        if (valid < 128) {
+            // Future values in a partially allocated page may contain NaNs. Even a masked
+            // probability of zero cannot suppress those in the following matrix multiply.
+            const Noc noc;
+            if (valid % 32) {
+                for (unsigned j = whole_tiles; j < whole_tiles + 4; ++j) {
+                    for (unsigned half = 0; half < 2; ++half) {
+                        const unsigned rows = valid % 32;
+                        unsigned n = rows <= 16 * half ? 0 : rows >= 16 * (half + 1) ? 16 : rows - 16 * half;
+                        for (unsigned f = 0; f < 2; ++f) {
+                            unsigned offset = 1024 * half + 512 * f;
+                            unsigned dst = v + j * 2048 + offset;
+                            if (n) {
+                                noc_async_read(kv.get_noc_addr(first_tile + j, offset), dst, n * 32);
+                            }
+                            if (n < 16) {
+                                noc.async_write_zeros(CoreLocalMem<uint32_t>(dst + n * 32), (16 - n) * 32);
+                            }
                         }
                     }
                 }
+                whole_tiles += 4;
             }
-            whole_tiles += 4;
+            if (whole_tiles < 16) {
+                noc.async_write_zeros(CoreLocalMem<uint32_t>(v + whole_tiles * 2048), (16 - whole_tiles) * 2048);
+            }
+            noc.write_zeros_l1_barrier();
         }
-        if (whole_tiles < 16) {
-            noc.async_write_zeros(CoreLocalMem<uint32_t>(v + whole_tiles * 2048), (16 - whole_tiles) * 2048);
-        }
-        noc.write_zeros_l1_barrier();
+        noc_async_read_barrier();
+        values.push_back(16);
     }
-    noc_async_read_barrier();
-    values.push_back(16);
 }
 
 #ifdef INKLING_DUAL_KV
@@ -260,26 +268,28 @@ inline void sdpa_read(
     for (unsigned i = 0; i < plan.count; ++i) {
         unsigned absolute_page = plan.page(i);
         unsigned p = ids[absolute_page];
-        keys.reserve_back(16);
-        unsigned k = keys.get_write_ptr();
-        for (unsigned idx = 0; idx < 16; ++idx) {
+        for (unsigned term = 0; term < kv_terms; ++term) {
+            keys.reserve_back(16);
+            unsigned k = keys.get_write_ptr();
+            for (unsigned idx = 0; idx < 16; ++idx) {
 #ifdef INKLING_DUAL_KV
-            unsigned j = (idx + worker) % 16;
+                unsigned j = (idx + worker) % 16;
 #else
-            unsigned j = idx;
+                unsigned j = idx;
 #endif
-            noc_async_read(kv.get_noc_addr(kv_tile(p, group, 0) + j), k + (j % 4 * 4 + j / 4) * 2048, 2048);
-        }
-        if (plan.relative(i)) {
-            rel.reserve_back(4);
-            for (unsigned j = 0; j < 4; ++j) {
-                int delta = static_cast<int>(pos - absolute_page * 128) - static_cast<int>(32 * j);
-                unsigned profile = (delta < 0 || delta > 1054) ? 1055 : delta;
-                noc_async_read(profiles.get_noc_addr(profile), rel.get_write_ptr() + j * 2048, 2048);
+                noc_async_read(kv.get_noc_addr(kv_tile(p, group, 0, term) + j), k + (j % 4 * 4 + j / 4) * 2048, 2048);
             }
+            if (term + 1 == kv_terms && plan.relative(i)) {
+                rel.reserve_back(4);
+                for (unsigned j = 0; j < 4; ++j) {
+                    int delta = static_cast<int>(pos - absolute_page * 128) - static_cast<int>(32 * j);
+                    unsigned profile = (delta < 0 || delta > 1054) ? 1055 : delta;
+                    noc_async_read(profiles.get_noc_addr(profile), rel.get_write_ptr() + j * 2048, 2048);
+                }
+            }
+            noc_async_read_barrier();
+            keys.push_back(16);
         }
-        noc_async_read_barrier();
-        keys.push_back(16);
         if (plan.relative(i)) {
             rel.push_back(4);
         }

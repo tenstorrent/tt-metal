@@ -38,6 +38,7 @@ def run(
     sfpu_cast=False,
     sfpu_shift=False,
     low_rel=False,
+    paired=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -52,6 +53,10 @@ def run(
     where padded_rows-32 < valid_rows <= padded_rows.
     Optionally pass a distinct tiled BF16 low_wo tensor matching out in fixed
     mode. The second tensor receives the BF16 remainder of the WO input.
+
+    With paired=True, pass a KV tensor with eight [128,128] BF16 matrices
+    per physical page (four high and four low). Each user of this cache
+    must agree on the paired mode. The raw ring and page table are unchanged.
     """
     rows = ((valid_rows + 31) // 32) * 32
     if start < 0 or valid_rows <= 0 or start + valid_rows > 1048576:
@@ -60,6 +65,8 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if paired and (not fixed or not fp16_kv or sfpu_cast or sfpu_shift):
+        raise ValueError("Paired QK/PV requires fixed FP16-KV mode without the scaled SFPU shift and cast")
     if (sfpu_cast or sfpu_shift) and not sfpu_exp:
         raise ValueError("SFPU probability casting and score shifting require SFPU exponentiation")
     if sfpu_exp and not dense:
@@ -115,6 +122,7 @@ def run(
             sfpu_cast,
             sfpu_shift,
             low_rel,
+            paired,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -145,6 +153,7 @@ def run(
             + ([("INKLING_LOW_WO", "1")] if low_wo is not None else [])
             + ([("INKLING_LOW_GATE", "1")] if low_gate else [])
             + ([("INK_LOW_REL", "1")] if low_rel else [])
+            + ([("INK_PAIRED_ATTN", "1")] if paired else [])
             + ([("INKLING_FP16_KV", "1")] if fp16_kv else [])
             + ([("INK_PRECISE_HISTORY", "1")] if precise_history else []),
         )
@@ -155,7 +164,7 @@ def run(
             stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, *output_tensors]),
             stage("compute", cfg, []),
         ],
-        cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores, fixed=fixed)],
+        cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores, fixed=fixed, paired=paired)],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors], desc)

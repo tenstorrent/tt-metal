@@ -35,6 +35,7 @@ def launch(
     sfpu_cast=False,
     sfpu_shift=False,
     low_rel=False,
+    paired=False,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -84,6 +85,8 @@ def launch(
             flags.append(("INKLING_SFPU_SHIFT", "1"))
         if low_rel:
             flags.append(("INK_LOW_REL", "1"))
+        if paired:
+            flags.append(("INK_PAIRED_ATTN", "1"))
         if sfpu_exp:
             flags.append(("INKLING_SFPU_EXP", "1"))
         if dense:
@@ -141,6 +144,10 @@ def launch(
         if audit:
             raise ValueError("Row diagnostics use running softmax statistics from the streaming path")
         buffers[8] = (b16, 4)
+        if paired:
+            buffers[2] = (b16, 14)
+            buffers[4] = (b16, 8)
+            buffers[8] = (b16, 8)
         if sfpu_cast:
             buffers[19] = (f32, 1)
         if low_wo is not None:

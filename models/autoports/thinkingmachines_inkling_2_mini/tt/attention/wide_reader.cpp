@@ -157,57 +157,60 @@ void kernel_main() {
 #endif
             unsigned physical = state->pages[page];
             unsigned head = t.head / 3;
-            k.reserve_back(16);
-            v.reserve_back(16);
+            for (unsigned term = 0; term < kv_terms; ++term) {
+                k.reserve_back(16);
+                v.reserve_back(16);
 #ifdef INKLING_GROUPED
-            ++epoch;
-            if (p.worker % 3) {
-                noc_semaphore_inc(remote(0, flag), 1);
-                noc_semaphore_wait_min(counter, epoch);
-                k.push_back(16);
-                v.push_back(16);
-                continue;
-            }
+                ++epoch;
+                if (p.worker % 3) {
+                    noc_semaphore_inc(remote(0, flag), 1);
+                    noc_semaphore_wait_min(counter, epoch);
+                    k.push_back(16);
+                    v.push_back(16);
+                    continue;
+                }
 #endif
-            for (unsigned j = 0; j < 16; ++j) {
-                noc_async_read(
-                    kv.get_noc_addr(kv_tile(physical, head, 0) + j),
-                    k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
-                    2048);
-                noc_async_read(kv.get_noc_addr(kv_tile(physical, head + 2, 0) + j), v.get_write_ptr() + j * 2048, 2048);
-            }
-            noc_async_read_barrier();
-            // Masking cannot eliminate a NaN already present in a dot product.
-            if (page == end / 128 && end % 128) {
-                for (unsigned j = (end % 128) / 32 * 4; j < 16; ++j) {
-                    for (unsigned half = 0; half < 4; ++half) {
-                        unsigned first = page * 128 + (j / 4) * 32 + (half / 2) * 16;
-                        unsigned n = first >= end ? 0 : end - first;
-                        if (n < 16) {
-                            unsigned offset = half * 512 + n * 32;
-                            noc.async_write_zeros(
-                                CoreLocalMem<uint32_t>(k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
-                                (16 - n) * 32);
-                            noc.async_write_zeros(
-                                CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset), (16 - n) * 32);
+                for (unsigned j = 0; j < 16; ++j) {
+                    noc_async_read(
+                        kv.get_noc_addr(kv_tile(physical, head, 0, term) + j),
+                        k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
+                        2048);
+                    noc_async_read(
+                        kv.get_noc_addr(kv_tile(physical, head + 2, 0, term) + j), v.get_write_ptr() + j * 2048, 2048);
+                }
+                noc_async_read_barrier();
+                // Masking cannot eliminate a NaN already present in a dot product.
+                if (page == end / 128 && end % 128) {
+                    for (unsigned j = (end % 128) / 32 * 4; j < 16; ++j) {
+                        for (unsigned half = 0; half < 4; ++half) {
+                            unsigned first = page * 128 + (j / 4) * 32 + (half / 2) * 16;
+                            unsigned n = first >= end ? 0 : end - first;
+                            if (n < 16) {
+                                unsigned offset = half * 512 + n * 32;
+                                noc.async_write_zeros(
+                                    CoreLocalMem<uint32_t>(k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
+                                    (16 - n) * 32);
+                                noc.async_write_zeros(
+                                    CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset), (16 - n) * 32);
+                            }
                         }
                     }
+                    noc.write_zeros_l1_barrier();
                 }
-                noc.write_zeros_l1_barrier();
-            }
 #ifdef INKLING_GROUPED
-            noc_semaphore_wait_min(counter, 2 * epoch);
-            for (unsigned i = 1; i <= 2; ++i) {
-                noc_async_write(k.get_write_ptr(), remote(i, k.get_write_ptr()), 32768);
-                noc_async_write(v.get_write_ptr(), remote(i, v.get_write_ptr()), 32768);
-            }
-            noc_async_write_barrier();
-            for (unsigned i = 1; i <= 2; ++i) {
-                noc_semaphore_inc(remote(i, flag), 1);
-            }
+                noc_semaphore_wait_min(counter, 2 * epoch);
+                for (unsigned i = 1; i <= 2; ++i) {
+                    noc_async_write(k.get_write_ptr(), remote(i, k.get_write_ptr()), 32768);
+                    noc_async_write(v.get_write_ptr(), remote(i, v.get_write_ptr()), 32768);
+                }
+                noc_async_write_barrier();
+                for (unsigned i = 1; i <= 2; ++i) {
+                    noc_semaphore_inc(remote(i, flag), 1);
+                }
 #endif
-            k.push_back(16);
-            v.push_back(16);
+                k.push_back(16);
+                v.push_back(16);
+            }
         }
     }
 }

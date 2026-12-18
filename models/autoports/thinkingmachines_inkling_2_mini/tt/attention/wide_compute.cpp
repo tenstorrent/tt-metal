@@ -31,7 +31,7 @@ inline void cache(const Parameters& p) {
     DataflowBuffer in(kv_input), out(kv_output);
     for (unsigned task = p.worker; task < p.kv_count(); task += cores) {
         in.wait_front(6);
-        out.reserve_back(5);
+        out.reserve_back(result_tiles);
         auto addr = in.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         cache_rows(
@@ -40,7 +40,7 @@ inline void cache(const Parameters& p) {
             p,
             CacheTask(p, task));
 #endif
-        out.push_back(5);
+        out.push_back(result_tiles);
         finish_vectors();
         in.pop_front(6);
     }
@@ -49,7 +49,7 @@ inline void cache(const Parameters& p) {
 __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t, Meter& meter) {
     DataflowBuffer data(q_input), q(query), r(rel_query), projected(bias), mask(masks), tmp(staging), result(gated);
     data.wait_front(11);
-    q.reserve_back(4);
+    q.reserve_back(vector_tiles);
     r.reserve_back(1);
     auto addr = data.get_tile_address(0);
     meter.lap(1);
@@ -62,7 +62,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         t);
 #endif
     r.push_back(1);
-    q.push_back(4);
+    q.push_back(vector_tiles);
     meter.lap(2);
     pack_reconfig_data_format(bias);
     matmul_blocks(rel_query, profiles, bias, 1, 32, 1, 1, 8, 1, 1, 4, true);
@@ -79,7 +79,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     for (unsigned step = 0; step <= t.last - t.first; ++step) {
         unsigned page = t.last - step;
 #ifdef INKLING_FP16_KV
-        q.wait_front(4);
+        q.wait_front(vector_tiles);
         matmul_four<query, keys, scores, 4, true>();
         score.wait_front(4);
 #else
@@ -89,7 +89,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #endif
         auto scores_address = score.get_tile_address(0);
         meter.lap(5);
-        pr.reserve_back(4);
+        pr.reserve_back(vector_tiles);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         probabilities_ordered(
             p,
@@ -183,17 +183,17 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
             exponents.pop_front(exponent_tiles);
         }
 #endif
-        pr.push_back(4);
+        pr.push_back(vector_tiles);
         meter.lap(6);
         score.pop_front(4);
 #ifdef INKLING_FP16_KV
-        pr.wait_front(4);
+        pr.wait_front(vector_tiles);
         matmul_four<masks, values, acc_a, 4, false>();
 #else
         pack_reconfig_data_format(acc_a);
         matmul_blocks(masks, values, acc_a, 1, 4, 4, 1, 1, 4, 1, 4, false);
 #endif
-        pr.pop_front(4);
+        pr.pop_front(vector_tiles);
         current.wait_front(4);
         auto pv_address = current.get_tile_address(0);
         meter.lap(7);
@@ -212,7 +212,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     storage.wait_front(ordered_pages);
     storage.pop_front(ordered_pages);
     projected.pop_front(32);
-    q.pop_front(4);
+    q.pop_front(vector_tiles);
 #else
     mask.reserve_back(40);
     tmp.reserve_back(1);
@@ -286,7 +286,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     if (t.last - t.masked + 1 < 10) {
         mask.pop_front(40 - 4 * (t.last - t.masked + 1));
     }
-    q.pop_front(4);
+    q.pop_front(vector_tiles);
     DataflowBuffer acc(prev_acc), sm(prev_sum), peak(prev_max);
     acc.wait_front(4);
     sm.wait_front(1);

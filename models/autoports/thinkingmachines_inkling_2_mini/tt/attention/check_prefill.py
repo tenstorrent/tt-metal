@@ -53,6 +53,7 @@ def check(
     low_gate=False,
     fp16_kv=False,
     low_rel=False,
+    paired=False,
     dense=False,
     sfpu_exp=False,
     sfpu_cast=False,
@@ -92,7 +93,9 @@ def check(
         controls = torch.nn.functional.pad(logical, (0, 16))
         controls[0, -2:] = torch.tensor([edge.POSITION if last_position else start, valid])
     table = upload(mesh, controls, ttnn.int32)
-    kv = upload(mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    kv = upload(
+        mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT
+    )
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     out = upload(
         mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
@@ -122,6 +125,7 @@ def check(
             low_gate=low_gate,
             fp16_kv=fp16_kv,
             low_rel=low_rel,
+            paired=paired,
             dense=dense,
             sfpu_exp=sfpu_exp,
             sfpu_cast=sfpu_cast,
@@ -200,13 +204,18 @@ def check(
                 )
 
     assert torch.count_nonzero(result[valid:]) == 0
-    cached = host(kv).reshape(4, n_pages, 4, 128, 128)
+    cached = host(kv).reshape(4, n_pages, 8 if paired else 4, 128, 128)
     ring = host(raw).reshape(4, n_pages, 4, 3, 128)
     for pos in range(start, length):
         physical = int(page_ids[0, pos // 128])
         for first, key in ((0, "k"), (2, "v")):
             v = cached[:, physical, first : first + 2, pos % 128].reshape(-1)
-            if fp16_kv:
+            if paired:
+                low = cached[:, physical, first + 4 : first + 6, pos % 128].reshape(-1)
+                assert (low.abs() <= v.abs() * 2.0**-8).all()
+                assert torch.count_nonzero(low) > 0
+                v = v + low
+            elif fp16_kv:
                 v = decode_half(v)
             ideal = g[key][pos].flatten()
             assert (v - ideal).norm() / ideal.norm() < 0.015
@@ -261,6 +270,7 @@ def main():
     parser.add_argument("--low-gate", action="store_true")
     parser.add_argument("--fp16-kv", action="store_true")
     parser.add_argument("--low-rel", action="store_true")
+    parser.add_argument("--paired", action="store_true")
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--sfpu-exp", action="store_true")
     parser.add_argument("--sfpu-cast", action="store_true")
@@ -306,6 +316,7 @@ def main():
                     low_gate=args.low_gate,
                     fp16_kv=args.fp16_kv,
                     low_rel=args.low_rel,
+                    paired=args.paired,
                 )
                 result = check(
                     mesh,
@@ -344,6 +355,7 @@ def main():
                             low_gate=args.low_gate,
                             fp16_kv=args.fp16_kv,
                             low_rel=args.low_rel,
+                            paired=args.paired,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -365,6 +377,7 @@ def main():
                         low_gate=args.low_gate,
                         fp16_kv=args.fp16_kv,
                         low_rel=args.low_rel,
+                        paired=args.paired,
                     )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(

@@ -11,7 +11,7 @@ template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
 inline void matmul_four(unsigned start = 0) {
     DataflowBuffer b(B), out(Out);
     matmul_block_init(A, B, Transpose, 4, 1, K);
-#ifdef INKLING_FP16_KV
+#if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
     if constexpr (K == 4) {
         half_inputs();
     } else
@@ -26,6 +26,21 @@ inline void matmul_four(unsigned start = 0) {
     for (unsigned k = 0; k < K; ++k) {
         matmul_block(A, B, start + k, k * 4, 0, Transpose, 4, 1, K);
     }
+#ifdef INK_PAIRED_ATTN
+    if constexpr (K == 4) {
+        // BF16 A and B each have a second tile group. Keep the same FP32
+        // destination across high×high, low×high, high×low. Release each
+        // 16-tile group individually for the 48-page resident alias.
+        for (unsigned k = 0; k < 4; ++k) {
+            matmul_block(A, B, 4 + k, k * 4, 0, Transpose, 4, 1, 4);
+        }
+        b.pop_front(16);
+        b.wait_front(16);
+        for (unsigned k = 0; k < 4; ++k) {
+            matmul_block(A, B, k, k * 4, 0, Transpose, 4, 1, 4);
+        }
+    }
+#endif
     tile_regs_commit();
     b.pop_front(K * 4);
     tile_regs_wait();
@@ -66,10 +81,10 @@ inline void reduce_users(unsigned worker, unsigned batch, bool full) {
         // Reuse the probability buffer, whose sole producer is pack.
         // Fence RVV loads before unpack returns the partials to DMA.
         DataflowBuffer consumed(25);
-        consumed.reserve_back(4);
-        consumed.push_back(4);
-        consumed.wait_front(4);
-        consumed.pop_front(4);
+        consumed.reserve_back(vector_tiles);
+        consumed.push_back(vector_tiles);
+        consumed.wait_front(vector_tiles);
+        consumed.pop_front(vector_tiles);
         gathered.pop_front(combination_pages);
     }
     out.push_back(4);
@@ -105,10 +120,10 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                 // CB18 is otherwise unused on reducer cores. Fence direct RVV loads
                 // before unpack permits DMA into the same seven-page input slot.
                 DataflowBuffer consumed(18);
-                consumed.reserve_back(5);
-                consumed.push_back(5);
-                consumed.wait_front(5);
-                consumed.pop_front(5);
+                consumed.reserve_back(query_tiles);
+                consumed.push_back(query_tiles);
+                consumed.wait_front(query_tiles);
+                consumed.pop_front(query_tiles);
 #endif
                 gathered.pop_front(combination_pages);
             }
@@ -136,7 +151,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #endif
 #endif
     if (plan.count) {
-        query.wait_front(5);
+        query.wait_front(query_tiles);
 #ifdef INKLING_PIPELINED_QK
         bool prefetched = false;
         unsigned short_reads = 0;
@@ -165,7 +180,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                 matmul_four<18, 21, 24, 4, true>();
             }
             if (plan.relative(i)) {
-                matmul_four<18, 23, 24, 1, true>(4);
+                matmul_four<18, 23, 24, 1, true>(vector_tiles);
                 scores.wait_front(8);
             } else {
                 scores.wait_front(4);
@@ -174,7 +189,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #else
             matmul_four<18, 21, 24, 4, true>();
             if (plan.relative(i)) {
-                matmul_four<18, 23, 24, 1, true>(4);
+                matmul_four<18, 23, 24, 1, true>(vector_tiles);
             } else {
                 // The score ring always advances by eight tiles, including pages with zero bias.
                 scores.reserve_back(4);
@@ -183,7 +198,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             scores.wait_front(8);
 #endif
             auto score_addr = scores.get_tile_address(0);
-            p.reserve_back(4);
+            p.reserve_back(vector_tiles);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #ifdef INKLING_PIPELINED_QK
             if (!plan.relative(i)) {
@@ -217,7 +232,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
                     fresh);
             }
 #endif
-            p.push_back(4);
+            p.push_back(vector_tiles);
 #ifdef INKLING_PIPELINED_QK
             scores.pop_front(plan.relative(i) ? 8 : 4);
             // Unpack and math can start QK(i+1) while pack is still
@@ -229,9 +244,9 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
 #else
             scores.pop_front(8);
 #endif
-            p.wait_front(4);
+            p.wait_front(vector_tiles);
             matmul_four<25, 22, 27, 4, false>();
-            p.pop_front(4);
+            p.pop_front(vector_tiles);
             pv.wait_front(4);
             auto pv_addr = pv.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
@@ -248,7 +263,7 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             scores.pop_front(4);
         }
 #endif
-        query.pop_front(5);
+        query.pop_front(query_tiles);
     }
 #ifdef INKLING_DUAL_KV
     else {

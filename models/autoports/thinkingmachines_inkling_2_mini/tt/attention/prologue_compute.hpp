@@ -3,14 +3,14 @@
 #pragma once
 #include "../kernels/residual.hpp"
 #include "shape.hpp"
-#ifdef INKLING_FP16_KV
+#if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
 #include "half.hpp"
 #endif
 
 namespace ink::attn {
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 using namespace ink::rv;
-#ifndef INKLING_FP16_KV
+#if !defined(INKLING_FP16_KV) || defined(INK_PAIRED_ATTN)
 constexpr float qk_scale = 0.08838834764831845f;
 #endif
 // The ring carries only three raw projected rows. It never enters
@@ -47,20 +47,47 @@ inline Vec load_history(const uint16_t* src) {
 }
 inline Vec context_inverse(Vec den) {
     auto inv = reciprocal(den);
-#ifdef INKLING_FP16_KV
+#if defined(INKLING_FP16_KV) && !defined(INK_PAIRED_ATTN)
     inv = mul(inv, splat(pv_scale));
 #endif
     return inv;
 }
+#ifdef INK_PAIRED_ATTN
+inline void store_pair(uint16_t* high, uint16_t* low, Vec x) {
+    bf16_store(high, x);
+    bf16_store(low, sub(x, bf16_load(high)));
+}
+#endif
 inline void store_probability(uint16_t* dst, Vec p) {
-#ifdef INKLING_FP16_KV
+#ifdef INK_PAIRED_ATTN
+    store_pair(dst, dst + 4096, p);
+#elif defined(INKLING_FP16_KV)
     half_store<false, true>(dst, p);
 #else
     bf16_store(dst, p);
 #endif
 }
+inline void store_page_probability(
+    uint16_t* dst,
+    Vec p,
+    [[maybe_unused]] unsigned j,
+    [[maybe_unused]] unsigned first,
+    [[maybe_unused]] unsigned last) {
+#ifdef INK_PAIRED_ATTN
+    // The polynomial lower bound at exp(-80) is representable in BF16.
+    // Explicitly zero the numerator outside the live key interval.
+    if (j < first || j + lanes > last) {
+        auto index = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(lanes), j, lanes);
+        auto inside = __riscv_vmsltu_vx_u32m4_b8(__riscv_vsub_vx_u32m4(index, first, lanes), last - first, lanes);
+        p = __riscv_vmerge_vvm_f32m4(splat(0), p, inside, lanes);
+    }
+#endif
+    store_probability(dst, p);
+}
 inline void store_query(uint16_t* dst, Vec q) {
-#ifdef INKLING_FP16_KV
+#ifdef INK_PAIRED_ATTN
+    store_pair(dst, dst + 4096, q);
+#elif defined(INKLING_FP16_KV)
     half_store<false>(dst, q);
 #else
     bf16_store(dst, q);
@@ -159,7 +186,12 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
     }
     for (unsigned j = 0; j < width; j += lanes) {
         auto y = mul(read(a.x[i] + j), gain);
-#ifdef INKLING_FP16_KV
+#ifdef INK_PAIRED_ATTN
+        if (!relative) {
+            store_pair(result.y[i] + j, result.low[i] + j, y);
+            continue;
+        }
+#elif defined(INKLING_FP16_KV)
         if (worker >= 12) {
             half_store<true>(result.y[i] + j, y);
         } else if (!relative) {
@@ -184,7 +216,7 @@ inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool co
     }
     DataflowBuffer src(input_cb), dst(result_cb);
     src.wait_front(6);
-    dst.reserve_back(5);
+    dst.reserve_back(result_tiles);
     uint32_t addr = src.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     auto& a = *reinterpret_cast<Inputs*>(addr);
@@ -202,7 +234,7 @@ inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool co
     }
 #endif
 #endif
-    dst.push_back(5);
+    dst.push_back(result_tiles);
     src.pop_front(6);
 }
 }  // namespace ink::attn

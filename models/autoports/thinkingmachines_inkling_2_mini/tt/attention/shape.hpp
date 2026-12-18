@@ -10,6 +10,14 @@ constexpr uint32_t hidden = 128;
 constexpr uint32_t page_tokens = 128;
 constexpr uint32_t input_cb = 19;
 constexpr uint32_t result_cb = 26;
+#ifdef INK_PAIRED_ATTN
+constexpr unsigned kv_terms = 2;
+#else
+constexpr unsigned kv_terms = 1;
+#endif
+constexpr unsigned vector_tiles = 4 * kv_terms;
+constexpr unsigned query_tiles = vector_tiles + 1;
+constexpr unsigned result_tiles = 3 + 2 * kv_terms;
 
 // Q and relative heads retain a single owner. In decode only, groups of
 // four users can share the K/V and gate work across four owner sets.
@@ -65,14 +73,19 @@ struct alignas(32) Output {
     uint16_t raw[max_users][hidden];
     uint32_t positions[max_users];
     uint32_t pages[max_users];
+#ifdef INK_PAIRED_ATTN
+    uint16_t low[max_users][hidden];
+#endif
 };
-static_assert(sizeof(Output) <= 5 * 2048);
+static_assert(sizeof(Output) <= result_tiles * 2048);
 
 inline uint32_t state_row(uint32_t page, uint32_t head, uint32_t offset) {
     return (page * 4 + head) * 3 + (offset % 128) % 3;
 }
-inline uint32_t kv_tile(uint32_t page, uint32_t head, uint32_t offset) {
-    return (page * 4 + head) * 16 + (offset % 128 / 32) * 4;
+// A paired physical page holds four high matrices followed by the same
+// four low matrices. The page table and the raw ring keep their original IDs.
+inline uint32_t kv_tile(uint32_t page, uint32_t head, uint32_t offset, uint32_t term = 0) {
+    return ((page * kv_terms + term) * 4 + head) * 16 + (offset % 128 / 32) * 4;
 }
 inline uint32_t tile_offset(uint32_t row, uint32_t half) {
     return ((row % 32) / 16 * 2 + half) * 256 + (row % 16) * 16;

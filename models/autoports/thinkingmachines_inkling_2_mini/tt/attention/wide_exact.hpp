@@ -167,6 +167,9 @@ inline void probabilities_ordered(
         if (!selected(p, t, i, page)) {
             for (unsigned j = 0; j < 128; j += lanes) {
                 bf16_store(prob + offset(i, j), splat(0));
+#ifdef INK_PAIRED_ATTN
+                bf16_store(prob + 4096 + offset(i, j), splat(0));
+#endif
             }
             continue;
         }
@@ -218,11 +221,17 @@ inline void probabilities_ordered(
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(i, j);
             auto pr = attention_exp(sub(read(logits + idx), m));
-            store_probability(prob + idx, pr);
+            store_page_probability(prob + idx, pr, j, begin, end);
             den = add(den, pr);
         }
         auto old = distance < 32 ? splat(0) : expand_bits(state.mass[i][s]);
+#ifdef INK_PAIRED_ATTN
+        auto correction = state.scale[i];
+        asm volatile("" : "+r"(correction));
+        state.mass[i][s] = scalar_bits(madd(old, expand_bits(correction), query_sum(den)));
+#else
         state.mass[i][s] = scalar_bits(madd(old, scale, sum(den)));
+#endif
     }
 }
 inline void accumulate_ordered(

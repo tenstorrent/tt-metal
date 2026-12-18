@@ -66,10 +66,17 @@ inline void probabilities(
         for (unsigned j = 0; j < 128; j += lanes) {
             unsigned idx = offset(h, j);
             auto p = attention_exp(sub(read(logits + idx), m));
-            store_probability(prob + idx, p);
+            store_page_probability(prob + idx, p, j, begin, end);
             den = add(den, p);
         }
+#ifdef INK_PAIRED_ATTN
+        unsigned bits = 0;
+        asm volatile("" : "+r"(bits));
+        auto zero = __riscv_vreinterpret_v_u32m1_f32m1(__riscv_vmv_v_x_u32m1(bits, 1));
+        auto mass = broadcast(__riscv_vfredusum_vs_f32m4_f32m1(den, zero, lanes));
+#else
         auto mass = sum(den);
+#endif
         if (!fresh) {
             mass = madd(read(row.denominator), read(state.rescale[h]), mass);
         }
