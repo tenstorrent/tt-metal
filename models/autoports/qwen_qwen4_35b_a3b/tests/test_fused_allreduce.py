@@ -54,7 +54,16 @@ def main():
         cb.add("r", "bf16", 1)
         cb.add("o", "bf16", 1)
         cb.add("ts", "bf16", 2)
-        named = cb.named_args() + [("sem_g", 0), ("sem_r", 1), ("sem_rr", 2), ("nlink", nlink), ("compact", compact)]
+        if int(os.environ.get("CBBUF", "1")):
+            cb.add("gr", "bf16", 64 * 3)  # G rows 0..31 | R0 32..63 | R1 64..95 (4 KB rows = 2 tiles each)
+        named = cb.named_args() + [
+            ("sem_g", 0),
+            ("sem_r", 1),
+            ("sem_rr", 2),
+            ("nlink", nlink),
+            ("compact", compact),
+            ("cbbuf", int(os.environ.get("CBBUF", "1"))),
+        ]
         # gather (rows 0..31) + receive (rows 32..63) buffer: L1 tensor on the AR core, same address on both chips
         l1_cfg = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,

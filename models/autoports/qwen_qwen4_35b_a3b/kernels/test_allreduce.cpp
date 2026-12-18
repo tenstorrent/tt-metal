@@ -22,6 +22,7 @@ constexpr uint32_t cb_p = NCT("cb_p"), cb_g = NCT("cb_g"), cb_r = NCT("cb_r"), c
 constexpr uint32_t SEM_G = NCT("sem_g"), SEM_R = NCT("sem_r");
 constexpr uint32_t NLINK = NCT("nlink");
 constexpr uint32_t COMPACT = NCT("compact");
+constexpr uint32_t CBBUF = NCT("cbbuf");
 constexpr uint32_t SEM_RR = NCT("sem_rr");
 
 #if defined(DM)
@@ -55,6 +56,17 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
 }
 #endif
 
+#if defined(DM)
+// G/R buffer base: a CB declared on every core of the program (same address on both chips), or an L1 tensor.
+FORCE_INLINE uint32_t GR_ADDR() {
+    if constexpr (CBBUF) {
+        return get_write_ptr(NCT("cb_gr"));
+    } else {
+        return get_common_arg_val<uint32_t>(6);
+    }
+}
+#endif
+
 void kernel_main() {
 #if defined(DM)
     const uint32_t a_in = get_common_arg_val<uint32_t>(0), a_out = get_common_arg_val<uint32_t>(1),
@@ -74,13 +86,7 @@ void kernel_main() {
         stamp<cb_ts>(2);
         cb_reserve_back(cb_r, 1);
         if constexpr (COMPACT) {
-            ar::hc_pull_rows(
-                get_write_ptr(cb_r),
-                get_common_arg_val<uint32_t>(7),
-                j,
-                sx,
-                sy,
-                get_common_arg_val<uint32_t>(6) + 32 * 4096);
+            ar::hc_pull_rows(get_write_ptr(cb_r), get_common_arg_val<uint32_t>(7), j, sx, sy, GR_ADDR() + 32 * 4096);
         }
         cb_push_back(cb_r, 1);
     }
@@ -94,7 +100,7 @@ void kernel_main() {
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(1);
         if constexpr (COMPACT) {
-            const uint32_t gb = get_common_arg_val<uint32_t>(6);
+            const uint32_t gb = GR_ADDR();
             ar::ar_send_rows(
                 get_common_arg_val<uint32_t>(7),
                 0,
@@ -116,13 +122,7 @@ void kernel_main() {
         cb_wait_front(cb_p, 1);
         if constexpr (COMPACT) {
             ar::hc_push_rows(
-                get_read_ptr(cb_p),
-                get_common_arg_val<uint32_t>(7),
-                j,
-                sx,
-                sy,
-                get_common_arg_val<uint32_t>(6),
-                get_semaphore(SEM_G));
+                get_read_ptr(cb_p), get_common_arg_val<uint32_t>(7), j, sx, sy, GR_ADDR(), get_semaphore(SEM_G));
         } else {
             send_tiles(cb_p, 0, 1, sx, sy, cb_g, j, get_semaphore(SEM_G));
         }
@@ -137,7 +137,7 @@ void kernel_main() {
             wait_sem(get_semaphore(SEM_G), 64);
             stamp<cb_ts>(1);
             if constexpr (COMPACT) {
-                const uint32_t gb = get_common_arg_val<uint32_t>(6);
+                const uint32_t gb = GR_ADDR();
                 ar::ar_send_rows(
                     get_common_arg_val<uint32_t>(7),
                     1,
