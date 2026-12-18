@@ -478,3 +478,7 @@
 - 00:30 QSA compact block list, valid re-measure (frozen efac9108c01, ROUTES=text 124.5 experts/layer, aliased
   pages, B=32, interleaved ×2): 32K **49.21 ms** (PLIST=0: 51.93 ms; −2.72 ms = 10 layers × the unit −267 µs), DRAM util
   0.523; 4K **45.74 ms** (no change), util 0.537. These replace the 23:40 B=32 numbers.
+- 00:40 not built, with reason: token-contiguous K/V layout (one 2 KB read per 4-token block). Bound before the
+  compact block list was −426 µs per B=32 32K QSA program; measured after it with the exact read pattern (QSA_XREAD2K)
+  −5 µs (B=1 0), because the read-issue stall it targeted is gone and the K/V phase is now compute-bound; it would
+  also add a tilize on the same core and 16–20 h across prefill, decode and tooling (docs/QSA_LAYER.md, r76).
