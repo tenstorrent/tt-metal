@@ -160,6 +160,13 @@ def run_layer(mesh, cfg, layer, batches, full, ready, iters=int(os.environ.get("
             print("    x  [:8]", [round(v, 3) for v in xx[:8].tolist()])
             d1, d2 = o - xx, r - xx
             print(f"    delta pcc {pcc(d1, d2):.4f} ratio {(d1.norm() / d2.norm()).item():.4f}")
+            for ci in range(2):
+                rr = pa.reference([attn[ci].bfloat16().float()], x, [lw[ci]], cfg, full=False)[0]
+                print(f"    only chip{ci} partial: pcc {pcc(o, rr):.4f}")
+            # 2x the local partial (remote replaced by own)
+            for ci in range(2):
+                rr = pa.reference([attn[ci].bfloat16().float()] * 2, x, [lw[ci]] * 2, cfg, full=False)[0]
+                print(f"    2x chip{ci} partial: pcc {pcc(o, rr):.4f}")
             for c in range(0, 3840, 640):
                 print(f"    cols {c}: pcc {pcc(o[c:c+640], r[c:c+640]):.4f}")
         print(
