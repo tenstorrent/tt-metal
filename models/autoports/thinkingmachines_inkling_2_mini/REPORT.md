@@ -1,4 +1,4 @@
-Current item: overlap the TP sum with convolution by adding the last pair in vector registers | started 2026-12-18 21:39:03 UTC | next: measure split K issue and priority in the decoder | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
+Current item: check fused attention output projection and row distribution timelines | started 2026-12-18 21:46:23 UTC | next: compare wide block issue and complete prompt traces | latest B1 32768 DRAM utilization: 43.09% unscheduled precision control, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1839,3 +1839,23 @@ b6aaf234010 (0.0359 device h) completed the 32K prefill in 21.929 s. Teacher-for
 At group 8 the 2048-row reduction alone took 450.43 µs, 360.5 µs less than with convolution. A worker currently copies both partials to DST, adds, packs back to CB17 then reads for convolution. Read both immutable partials directly in the vector loop and add in rank order. This removes 64 SFPU tile adds, 128 tile copies and 64 pack rounds per stripe. Additional vector work is 65,536 adds, at least 12.1 µs at four lanes per cycle. Aim for 50–120 µs saved per call, ~5–12 ms per 2048 rows. Estimate 0.055 h implementation plus 0.02 device h. Keep first-stage publication unchanged.
 
 52b308ed35a (0.022 h including test design and hook) adds the nonfinite guard test. The extra vector-sum comparison uses the original SFPU path as an independent device control on every output element and rank, including updated dynamic metadata, and retains all CPU, decoder and history tests.
+
+### Projection K grouping and stream reduction
+
+At d79d0c75031 the full decoder probe took 0.0227 device h. B1 repeated-page baseline vs K grouping at 128, 4096 and 32768 cached tokens took 10.0177→10.0076, 10.5271→10.5327, 11.1336→11.1192 ms. All B1 logits matched exactly. 50.32→50.38% on this repeated-page diagnostic. The apparent B16 improvement from 54.4953 to 54.1245 ms at 32768 is **invalid**. All 3,200,928 logits differed at the first comparison, maximum absolute difference 7.279, and the measured expert union changed. Reject this option across batches and retain the original check. Isolate the change at five individual visits on the same revision. Estimate 0.025 device h.
+
+The separate distributed prefill at d79d0c75031 took 0.0154 device h and passed 40/40 full-tensor comparisons. With streaming, grouped acknowledgements and two simultaneous rows in the projection, 2048-token visit 18 and 23 front costs were 6730/6864 µs, MLP 1195/1194 µs. The streaming-only baseline at 0531c68f956 took 6822/7054 µs for front and 1358 µs for the visit 18 MLP. A 128-row controlled MLP takes 352 µs distributed vs 270 µs replicated. Keep the small MLP replicated. 4abcee60f26e took 0.026 h through hooks to assemble the vector-sum trial.
+
+### Short-context control for the scheduled precision path
+
+At 17e95aa29d1, 0.0195 device h with unscheduled kernels. Corrected relative queries, controller, QKV inputs, WO, gates, MoE inputs, activations, rational SiTU and normalization. Over all 553 scored tokens mean KL 0.011380, p95 0.022316, top-1 97.65%. At the matched 436 continuation positions KL 0.005972/0.012852 and 98.62%. With these arithmetic choices cee31193e94 had long KL 0.012456/0.055976 and 95.64%, a 2.98-point loss. Long KL and agreement both still need work. The unscheduled 32K repeated-page step took 13.002 ms B1 (43.09%) and 60.562 ms B16.
+
+At c85d5ca9d4f (0.0026 device h) both phases matched exactly for one row before the timing utility rejected my choice of 100 repetitions. It requires a positive multiple of eight. The other queued command with the same argument was retired before taking the lock. Run both comparisons together at 73faaf61a39 with 128 repetitions and the original 12 stress inputs. Allow 0.03 additional device h.
+
+### Local partials on TP workers
+
+Currently each of 36 workers sharing a transport core rereads its own output through that core after both network hops. Retain the local tile in the corresponding rank slot in CB4. This removes 36 × 2048 B per transport core at 16 rows and 36 × 128 B at one row, 1.71 and 0.107 µs respectively at 32 B/cycle, or 164/10 µs across the step. At one row it also removes 72 small read packets per transport port. A full-tile local write takes ≥0.095 µs. Test copying only occupied faces. Estimate 0.034 h implementation and 0.02 device h, with fresh randomized values per phase and validation at all active batch sizes.
+
+### Full paired KV results
+
+04fbf8f5b00 (0.0332 board h) keeps two-term keys and values plus fp32 convolution history across all visits. Teacher, cold and resumed outputs agree exactly. At 32K the 436 scored rows give KL mean .021612, p95 .070253, top-1 95.18%, with .052399/.196701/88.28% on the first 128. Matched short .004853/.018393/98.39%. Prefill 128/4096/32768 takes .12596/2.54425/24.12028 s (2.55% at 32K), up from 20.837 s at 32K. Reject for cost and long-context accuracy.

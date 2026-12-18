@@ -81,6 +81,21 @@ inline void fabric_writer(uint32_t arg, uint32_t phase = 0) {
         noc.async_write(src, UnicastEndpoint{}, bytes, {}, {.noc_x = x, .noc_y = y, .addr = addr});
     }
 #endif
+#ifdef INK_TP_LOCAL
+    // CB4 has exactly four tiles. The producer wraps to the same
+    // address each phase and depends on the preceding convolution.
+    // Complete this local copy before publishing to the transport.
+    const auto saved = DataflowBuffer(4).get_write_ptr() + rank * 4096;
+    auto copy = [&](unsigned offset, unsigned n) {
+        noc_async_write(src.get_read_ptr() + offset, get_noc_addr(saved + offset), n);
+    };
+    if (bytes < 2048) {
+        copy(0, bytes / 2);
+        copy(1024, bytes / 2);
+    } else {
+        copy(0, bytes);
+    }
+#endif
     noc.async_write_barrier();
     src.pop_front(1);
     submit.up(noc, x, y, 1);
@@ -117,6 +132,11 @@ inline void fabric_reader(uint32_t arg, uint32_t phase) {
         const uint32_t rank = local ^ (i ^ (i >> 1));
 #else
     for (uint32_t rank = 0; rank < 4; ++rank) {
+#endif
+#ifdef INK_TP_LOCAL
+        if (rank == get_arg_val<uint32_t>(arg + 3)) {
+            continue;
+        }
 #endif
         const uint32_t addr = scratch + (rank * 36 + slot) * bytes;
         const uint32_t offset = rank * 4096;

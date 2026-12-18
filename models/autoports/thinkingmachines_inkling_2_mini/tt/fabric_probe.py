@@ -26,6 +26,8 @@ def probe(mesh, rows, phases, repeats, stress, variant=()):
     )
     y = ttnn.allocate_tensor_on_device(x.shape, ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
     flags = [("PHASES", str(phases)), *((v, "1") for v in variant)]
+    if rows in (2, 4, 8):
+        flags.append(("INK_HALF_FACES", "1"))
     compute = fp32_compute_config(
         unpack_to_dest_fp32=(0,), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
@@ -59,6 +61,8 @@ def probe(mesh, rows, phases, repeats, stress, variant=()):
         print(f"All {phases} phases across all 4 chips, valid {rows=}, max_abs={error}", flush=True)
         torch.testing.assert_close(actual, golden, rtol=1e-6, atol=1e-6)
         assert torch.equal(actual, actual[0].expand_as(actual))
+        if "INK_TP_LOCAL" in variant:
+            torch.testing.assert_close(actual, golden, rtol=0, atol=0)
 
     print("Launching transport", flush=True)
     launch()
@@ -97,7 +101,10 @@ if __name__ == "__main__":
     p.add_argument("--compare", action="store_true")
     p.add_argument("--handoff", action="store_true")
     p.add_argument("--staged", action="store_true")
+    p.add_argument("--local", action="store_true", help="Retain each worker's own partial in the gather buffer")
     args = p.parse_args()
+    if args.repeats < 8 or args.repeats % 8:
+        p.error("Timing requires a positive multiple of eight replays")
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
@@ -115,6 +122,10 @@ if __name__ == "__main__":
                 for ack in ((), ("INK_TP_ACK",)):
                     base = ("INK_TP_PHASES", "INK_TP_BURST", "INK_TP_FANOUT", *ack)
                     variants.extend([base, (*base, "INK_TP_EARLY"), (*base, "INK_TP_LATE")])
+            if args.local:
+                base = ("INK_TP_PHASES", "INK_TP_BURST")
+                for more in ((), ("INK_TP_ACK", "INK_TP_FANOUT"), ("INK_TP_ACK", "INK_TP_FANOUT", "INK_TP_EARLY")):
+                    variants.extend([(*base, *more), (*base, *more, "INK_TP_LOCAL")])
             for flags in variants:
                 probe(mesh, rows, args.phases, args.repeats, args.stress, flags)
     finally:
