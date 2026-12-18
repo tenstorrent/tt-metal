@@ -99,7 +99,8 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    prefix = index_mode == "dual_prefix"
+    query_group = {"dual_query": 1, "dual_group": 8}.get(index_mode)
+    prefix = query_group is not None or index_mode == "dual_prefix"
     local_filter = prefix or index_mode == "dual_filter"
     if local_filter:
         assert batch == groups == 1 and block_size % 32 == 0
@@ -157,6 +158,8 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
+    if query_group is not None:
+        cache_options.append(("QUERY_GROUP", str(query_group)))
     if prefix:
         semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (12, 13, 14))
         cache_options.append(("ROW_PREFIX", "1"))

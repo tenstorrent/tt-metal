@@ -1292,3 +1292,25 @@ DRAM reader checked 1212 packet source and destination addresses over
 schedules. All 3072 output tiles retained their original addresses.
 Use the fused layer's `--dsa-projection 0 1 2` to compare both schedules
 against the baseline. `--profile` now includes projection checkpoints.
+
+### B1 query fanout and score counters
+
+Estimate 0.10 h. In job 1797593454 all 64 query workers wait on
+one signal source, then read 2048 Q bytes, 1024 IQ bytes and 32
+mix bytes each from a single L1. At 32 B/cycle per NoC and 1350 MHz
+the shared read port floor is 2.30–4.60 µs depending on distribution.
+Use eight groups. Each group leader reads the same query, then
+signals seven peers to read the leader's local copy. The two hops
+on the slowest worker cost a minimum of 1.08 µs at 32 B/cycle, plus
+the leader's notifications. Overlap clearing the 8 KiB IQ buffer
+with projection while keeping all active bytes identical. No extra
+L1 or semaphores. Target 2–4 µs per layer. Measure score wait time,
+histogram, filter, distribution, QK, softmax, PV and reduction too.
+
+The implementation and host checks took 0.03 h. A C++ mock exercised
+the reader for 1088 worker invocations per schedule, including inactive
+queries, 2047/2048 and partially filled final pages. Each consumer
+received exactly one required notification. The Q, IQ, weight bytes
+and zero padding matched in all cases under randomized reader orders.
+Use `dual_prefix`, `dual_query` and `dual_group` to compare the existing
+path, early preparation and grouped query reads respectively.

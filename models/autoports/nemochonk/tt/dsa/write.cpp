@@ -135,12 +135,12 @@ void kernel_main() {
         }
         // The unused rows of P cannot affect the active head rows of PV.
         wait_for(6, HEADS * (t + 1));
-#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+#if (defined(DSA_OWNER_HEADS) || defined(ROW_PREFIX)) && defined(INDEX_TIMING)
         const auto recv = index_clock();
 #endif
         cb_push_back(P, GROUPS);
         cb_wait_front(PV, 8 * GROUPS);
-#if defined(DSA_OWNER_HEADS) && defined(INDEX_TIMING)
+#if (defined(DSA_OWNER_HEADS) || defined(ROW_PREFIX)) && defined(INDEX_TIMING)
         const auto weighted = index_clock();
 #endif
         cb_reserve_back(PARTIALS, 8 * COMBINATIONS);
@@ -224,6 +224,16 @@ void kernel_main() {
             samples[4] = ranked - arrived;
             samples[5] = stop - ranked;
             samples[6] = stop - entry;
+#ifdef ROW_PREFIX
+            samples[7] = epoch.hist_time;
+            samples[8] = epoch.refine_time;
+            samples[9] = epoch.distribute_time;
+            samples[10] = qk - ranked;
+            samples[11] = recv - qk;
+            samples[12] = weighted - recv;
+            samples[13] = stop - weighted;
+            samples[14] = epoch.score_wait;
+#endif
         } else if (!t) {
             samples[0] = start - entry;
             samples[1] = ready - start;

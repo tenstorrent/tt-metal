@@ -94,7 +94,8 @@ void run() {
             // groups. Preserve the original dot order within each tile.
             static_assert(kind == 0 && shared_pairs == 2 && blocks == 1);
             if (pass) {
-                pack_untilize_dest_init<3>(result);
+                constexpr uint32_t triplets = 30;
+                pack_untilize_dest_init<3>(triplets);
                 for (uint32_t c = 0; c < cols; c += 3) {
                     tile_regs_acquire();
                     for (uint32_t j = 0; j < 3; ++j) {
@@ -103,13 +104,13 @@ void run() {
                         }
                     }
                     tile_regs_commit();
-                    cb_reserve_back(result, 3);
+                    cb_reserve_back(triplets, 3);
                     tile_regs_wait();
-                    pack_untilize_dest<3>(result);
+                    pack_untilize_dest<3>(triplets);
                     tile_regs_release();
-                    cb_push_back(result, 3);
+                    cb_push_back(triplets, 3);
                 }
-                pack_untilize_uninit(result);
+                pack_untilize_uninit(triplets);
                 cb_pop_front(tilized, 32);
                 continue;
             }

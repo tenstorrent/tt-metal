@@ -155,6 +155,16 @@ void kernel_main() {
         cb_reserve_back(Q_RM, 8);
         const auto query = get_write_ptr(Q_RM);
         zero(query + HEADS * 512, (32 - HEADS) * 512);
+#ifdef QUERY_GROUP
+        static_assert(HEADS == 4 && N == 64 && batch == 1 && N % QUERY_GROUP == 0);
+        const auto leader = (id / QUERY_GROUP) * QUERY_GROUP;
+        cb_reserve_back(INFO, 1);
+        const auto info = get_write_ptr(INFO);
+        if (count > TOPK) {
+            cb_reserve_back(IQ_RM, 4);
+            zero(get_write_ptr(IQ_RM), 8192);
+        }
+#endif
         noc_async_read_barrier();
 #ifdef SHARE_TABLE
         if (shared) {
@@ -199,7 +209,12 @@ void kernel_main() {
                 packed_kv::store(cache, 0, 0, false);
             }
 #endif
-            for (uint32_t worker = 1; worker < N; ++worker) {
+#ifdef QUERY_GROUP
+            constexpr uint32_t step = QUERY_GROUP;
+#else
+            constexpr uint32_t step = 1;
+#endif
+            for (uint32_t worker = step; worker < N; worker += step) {
                 signal(peer(worker), 4);
             }
             noc_async_atomic_barrier();
@@ -220,6 +235,30 @@ void kernel_main() {
                 publish_cache(user, words(scratch + 192)[page % 16] * block + other % block);
             }
         }
+#elif defined(QUERY_GROUP)
+        // Leaders and readers use identical CB addresses. There is exactly
+        // one round and no reuse of these three buffers after consumption.
+        const auto source = id == leader ? bx : peer(leader);
+        if (active) {
+            noc_async_read(at(source, id == leader ? get_arg_val<uint32_t>(67) : query), query, 2048);
+        } else {
+            zero(query, 2048);
+        }
+        if (count > TOPK) {
+            const auto iq = get_write_ptr(IQ_RM);
+            noc_async_read(at(source, id == leader ? get_arg_val<uint32_t>(72) : info + 64), info + 64, 32);
+            for (uint32_t h = 0; h < 4; ++h) {
+                const auto src = id == leader ? get_arg_val<uint32_t>(70) + h * 256 : iq + h * 1024;
+                noc_async_read(at(source, src), iq + h * 1024, 256);
+            }
+        }
+        noc_async_read_barrier();
+        if (id == leader && QUERY_GROUP > 1) {
+            for (uint32_t i = 1; i < QUERY_GROUP; ++i) {
+                signal(peer(id + i), 4);
+            }
+            noc_async_atomic_barrier();
+        }
 #else
         if (active) {
             noc_async_read(at(bx, get_arg_val<uint32_t>(67) + b * stride), query, 2048);
@@ -227,8 +266,10 @@ void kernel_main() {
             zero(query, 2048);
         }
 #endif
+#ifndef QUERY_GROUP
         cb_reserve_back(INFO, 1);
         const auto info = get_write_ptr(INFO);
+#endif
         words(info)[0] = count;
 #ifdef OWNER_INDEX
         words(info)[3] = b;
@@ -245,6 +286,9 @@ void kernel_main() {
 #endif
         uint32_t selected = 0;
         if (local && count > TOPK) {
+#ifdef QUERY_GROUP
+            cb_push_back(INFO, 1);
+#else
             cb_reserve_back(IQ_RM, 4);
             const auto iq = get_write_ptr(IQ_RM);
             zero(iq, 8192);
@@ -257,6 +301,7 @@ void kernel_main() {
                 noc_async_read(at(bx, get_arg_val<uint32_t>(70) + b * stride + h * 256), iq + h * 1024, 256);
             }
             noc_async_read_barrier();
+#endif
             cb_push_back(IQ_RM, 4);
             const auto begin = origin + stripe_start(span, id);
             const auto end = origin + stripe_start(span, id + 1);

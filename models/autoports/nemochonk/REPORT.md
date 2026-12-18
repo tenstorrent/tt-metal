@@ -1,4 +1,4 @@
-Current item: Overlap residual reads with normalization at full prompt size | Started 2026-12-18T12:36:42Z | Next: Select a shared projection schedule and review packed prefill | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Correct the three-tile experiment at the W1 to W2 transition | Started 2026-12-18T12:39:13Z | Next: Validate packed prefill and grouped attention | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -737,3 +737,7 @@ For opt-in 4096 admission the launcher now budgets 96, 128 or 192 MB without pac
 B1 projection reader trials. Check original vs two reader schedules with identical 1212 packets, profiling at 2047 through 65535. Estimate 0.13 h.
 
 12:36 UTC. 1797597309 stage mix 4→6 L5/27 T513 saved 47/37 µs, T2048 199/203 µs. Shared panels alone slower by 70 µs at T2048. Repurpose the existing two-row CB3 during input mixing in the 4096-row layout too, keeping the output and panel configuration fixed. Estimate 0.08 h. Project 0.25–0.40 ms savings per MoE at 4096 (0.010–0.017 s per prompt). Cross with shared staging to detect contention.
+
+12:39 UTC. 1797597390 exact MXFP4 grouping versus 1797596548 at B1 4K/32K feedback 7.7485/7.9906 vs 7.7391/7.9859 ms. Routes change (45.34% exact ordered entries over 11200 at 32K with feedback), 32K descriptive accuracy on BF16 also worse. Do not enable.
+
+1797597484 and 1797597496, nonfinite shared and routed outputs at 513 with opt-in triple pack. W1 produces 34 tiles, leaving CB28 at page 4 of 6. Reserving three crosses the end of the ring. Dedicate a separate six-page CB30 for triplets. Estimate 0.06 h to fix and recheck. Grouped Q and IQ trial in parallel, 0.12 h. Eight groups of eight reduce source reads by 7/8 at 198 KiB, up to 2–4 µs and fewer atomic operations.

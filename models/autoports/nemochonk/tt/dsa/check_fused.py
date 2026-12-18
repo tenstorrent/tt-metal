@@ -139,6 +139,11 @@ def run(mesh, args):
                         "us per core: projections + table, scores, local select, TP wait, global select, attention, total",
                         marks[:, :64, :7],
                     )
+                    if mode in ("dual_prefix", "dual_query", "dual_group"):
+                        show(
+                            "us per core: histogram, filter, distribute, QK, logits and softmax, PV, reduce, score wait",
+                            marks[:, :64, 7:15],
+                        )
                 else:
                     details = (
                         "select(hist, refine, distribute), AV(logits, softmax, probabilities, PV, transpose, reduce)"
@@ -207,6 +212,8 @@ def main():
             "dual",
             "dual_filter",
             "dual_prefix",
+            "dual_query",
+            "dual_group",
             "tp",
             "shared",
             "tp_shared",
@@ -244,6 +251,8 @@ def main():
     assert args.batch == 1 or not set(args.modes) & {
         "dual_filter",
         "dual_prefix",
+        "dual_query",
+        "dual_group",
         "tp",
         "tp_shared",
         "shared",

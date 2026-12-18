@@ -306,6 +306,8 @@ def main():
             "dual",
             "dual_filter",
             "dual_prefix",
+            "dual_query",
+            "dual_group",
             "tp",
             "shared",
             "tp_shared",

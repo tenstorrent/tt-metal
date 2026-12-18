@@ -211,7 +211,9 @@ class Prompt:
                 cm,
             ),
         ]
-        result_slots = 6 if self.packed_shared else 4
+        # W1 ends after 2 * ceil(rows / 32) single-tile writes. Its
+        # pointer need not be aligned for three-tile W2 transactions.
+        triplets = [cb(grid, [30], 6, BF16)] if self.packed_shared else []
         if self.packed_shared:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_PACK_SHARED", "1")]
@@ -226,12 +228,13 @@ class Prompt:
             # implement the same precise shortcut read as on the helpers.
             sizes = ((3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
             projection = (
-                [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 32), (28, result_slots))]
+                [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 32), (28, 4))]
                 if down
                 else buffers(grid, 0)
             )
             return ks, [
                 *projection,
+                *triplets,
                 *[cb(grid, [i], n, ttnn.float32 if i in (7, 8, 9, 11) else BF16) for i, n in sizes],
             ]
         if (self.share_tiles or Pipeline.shared_network >= 2) and self.panels:
@@ -243,7 +246,7 @@ class Prompt:
                         k.defines = [*k.defines, ("NEMO_SHARED_CAST", "1")]
             return ks, [*buffers(grid, 0, l1=True), cb(grid, [30], 12, BF16)]
         if self.paired_shared:
-            return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, result_slots))]
+            return ks, [cb(grid, [idx], n, BF16) for idx, n in ((25, 32), (26, 192), (27, 96), (28, 4))] + triplets
         return ks, buffers(grid, 0)
 
     def wide_kernels(self, shortcut=False):
