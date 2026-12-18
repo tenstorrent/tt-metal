@@ -300,9 +300,23 @@ FLASH_VOICE_OWN_LENGTH_ENV = "MINIMAX_H3_FLASH_VOICE_OWN_LENGTH"
 FLASH_AUDIO_LIMIT_ENV = "MINIMAX_H3_FLASH_AUDIO_LIMIT"
 FLASH_AUDIO_LIMIT_MODES = ("off", "scale")
 FLASH_AUDIO_LEVEL_ENV = "MINIMAX_H3_FLASH_AUDIO_LEVEL"
-# The share of the start picture a start-picture job's video starts with (see `_denoise_and_decode`). Unset or 0: none.
-FLASH_START_PRIOR_ENV = "MINIMAX_H3_FLASH_START_PRIOR"
 FLASH_AUDIO_LEVEL_MIN_DB = -60.0
+# `MINIMAX_H3_FLASH_START_PRIOR=<share, 0 to 0.006>`: the share of the start picture a start-picture job's video starts
+# with (see `_denoise_and_decode`). Unset or 0: none. The range stops before the first forward's end on every grid
+# (0.0061 on the 8-forward one), so that forward always has a step to take.
+FLASH_START_PRIOR_ENV = "MINIMAX_H3_FLASH_START_PRIOR"
+FLASH_START_PRIOR_MAX = 0.006
+
+
+def start_prior(env) -> float:
+    raw = env.get(FLASH_START_PRIOR_ENV, "").strip()
+    try:
+        share = float(raw or 0)
+    except ValueError:
+        share = float("nan")
+    if not 0.0 <= share <= FLASH_START_PRIOR_MAX:
+        raise ValueError(f"{FLASH_START_PRIOR_ENV} is a share from 0 to {FLASH_START_PRIOR_MAX:g}, got {raw!r}")
+    return share
 
 
 def limit_waveform(waveform: torch.Tensor, mode: str) -> torch.Tensor:
@@ -574,29 +588,23 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                 )
                 self._c2s = "off"
         self._c2s_sound_hold = self._c2s != "off" and c2s_sound_hold(os.environ)
-        # A start picture alone: with a last picture or a reference the clip is not meant to stay on the start picture.
-        start_job = kwargs.get("image") is not None and kwargs.get("last_image") is None and not references
-        prior = float(os.environ.get(FLASH_START_PRIOR_ENV) or 0)
+        # Read for every call, so a worker begun with a bad value never serves. It runs for a start picture alone:
+        # with a last picture the clip is not meant to stay on the start picture.
+        prior = start_prior(os.environ)
+        start_job = kwargs.get("image") is not None and kwargs.get("last_image") is None
         self._start_prior = prior if start_job and not self._warming else 0.0
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
-    def _denoise_and_decode(self, *, layout, video_rows, scheduler, latent_height, latent_width, **kwargs):
+    def _denoise_and_decode(self, *, layout, video_rows, scheduler, num_latent_frames, **kwargs):
         """With `FLASH_START_PRIOR_ENV` the video of a start-picture job starts as a still clip of the picture at
         sigma `1 - prior`, not as noise alone: each latent frame's noise takes that share of the picture's condition
         rows, and the first forward is told the sigma. Started from noise alone, about 1 clip in 10 left the
         picture's scene or its light within the first second. Unset, the rows and the schedule are the request's."""
         prior = self._start_prior
         if prior:
-            limit = 1.0 - float(scheduler.sigmas[1])
-            if not 0.0 < prior < limit:
-                raise ValueError(
-                    f"{FLASH_START_PRIOR_ENV}={prior}: expected above 0 and below {limit:.4f}, where the first of "
-                    f"this request's {scheduler.num_inference_steps} forwards ends"
-                )
-            _, patch_h, patch_w = self.patch_size
-            block = (latent_height // patch_h) * (latent_width // patch_w)  # the rows of one latent frame
             anchors = layout.num_condition_video_rows
-            still = video_rows[:block].repeat((len(video_rows) - anchors) // block, 1)
+            block = (len(video_rows) - anchors) // num_latent_frames  # the rows of one latent frame
+            still = video_rows[:block].repeat(num_latent_frames, 1)
             video_rows = torch.cat([video_rows[:anchors], scheduler.scale_noise(still, prior, video_rows[anchors:])])
             sigmas = scheduler.sigmas.clone()
             sigmas[0] = 1.0 - prior
@@ -606,8 +614,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             layout=layout,
             video_rows=video_rows,
             scheduler=scheduler,
-            latent_height=latent_height,
-            latent_width=latent_width,
+            num_latent_frames=num_latent_frames,
             **kwargs,
         )
 

@@ -620,7 +620,6 @@ def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monk
         ("0.005", {"image": _PICTURE}, True, False),  # a warm-up keeps its own schedule
         ("0.005", {}, False, False),
         ("0.005", {"image": _PICTURE, "last_image": _PICTURE}, False, False),
-        ("0.005", {"image": _PICTURE, "references": [pm.MiniMaxH3Reference(image=_PICTURE)]}, False, False),
     ],
 )
 def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_sigma(
@@ -628,7 +627,7 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
 ):
     pipeline = _built_base_pipeline()
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
-    pipeline.transformer_config, pipeline._warming = FL2VA_CONFIG, warming
+    pipeline._warming = warming
     rows = torch.randn(8, 3, generator=torch.Generator().manual_seed(0))  # 1 picture and 3 latent frames of 2 rows
     grid = pipeline.contract(pf.FLASH_DEFAULT_FORWARDS).modality_sigmas(VIDEO_SHIFT)
 
@@ -640,8 +639,7 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
             layout=SimpleNamespace(num_condition_video_rows=2),
             video_rows=rows.clone(),
             scheduler=scheduler,
-            latent_height=2,
-            latent_width=4,
+            num_latent_frames=3,
         )
 
     monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", to_the_denoise)
@@ -651,6 +649,11 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
         monkeypatch.setenv(pf.FLASH_START_PRIOR_ENV, key)
     handed = pipeline("a prompt", **pictures)
     scheduler = handed["scheduler"]
+    # A value that is no share in the range is refused by name, whatever the request and in a warm-up too.
+    for bad in ("0.02", "-0.005", "half"):
+        monkeypatch.setenv(pf.FLASH_START_PRIOR_ENV, bad)
+        with expect_error(ValueError, pf.FLASH_START_PRIOR_ENV):
+            pipeline("a prompt", **pictures)
     if not on:
         assert torch.equal(handed["video_rows"], rows) and torch.equal(scheduler.sigmas, grid)
         return
@@ -661,11 +664,9 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
     torch.testing.assert_close(scheduler.sigmas, torch.cat([torch.tensor([0.995]), grid[1:]]), rtol=0, atol=0)
     torch.testing.assert_close(scheduler.timesteps[0], torch.tensor(0.005), rtol=0, atol=1e-7)
     assert torch.equal(pipeline._step_endpoints(scheduler, scheduler)[0], 1.0 - grid[1:])
-    # A share past the end of the first forward, or below 0, is refused by name.
-    for bad in ("0.02", "-0.005"):
-        monkeypatch.setenv(pf.FLASH_START_PRIOR_ENV, bad)
-        with expect_error(ValueError, pf.FLASH_START_PRIOR_ENV):
-            pipeline("a prompt", **pictures)
+    # The largest share still leaves the first forward a step on every grid.
+    for forwards in FLASH_SIGMA_GRIDS:
+        assert 1.0 - pf.FLASH_START_PRIOR_MAX > pipeline.contract(forwards).modality_sigmas(VIDEO_SHIFT)[1]
 
 
 def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
