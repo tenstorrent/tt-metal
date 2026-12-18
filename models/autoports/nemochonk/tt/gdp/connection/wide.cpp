@@ -5,6 +5,10 @@
 #include "../projection/down.hpp"
 #endif
 
+#ifndef NEMO_GDP_AHEAD
+#define NEMO_GDP_AHEAD 384
+#endif
+
 void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(9);
 #ifdef NEMO_GDP_STREAM
@@ -41,7 +45,7 @@ void kernel_main() {
         for (uint32_t start = 0; start < rows; start += wave) {
             bool last = start + wave >= rows;
 #ifdef NEMO_GDP_STREAM
-            for (; entered < count && entered < (start + 384 + wave) / 32; ++entered) {
+            for (; entered < count && entered < (start + NEMO_GDP_AHEAD + wave) / 32; ++entered) {
                 mix();
             }
 #endif
@@ -51,7 +55,12 @@ void kernel_main() {
 #endif
             // Consume the previous panels while fabric sends this one.
             // The last iteration also drains the partial final panel.
+#ifdef NEMO_GDP_EXTRA_LAG
+            const uint32_t published = start > NEMO_GDP_EXTRA_LAG ? start - NEMO_GDP_EXTRA_LAG : 0;
+            const uint32_t end = last ? count : published / 32;
+#else
             uint32_t end = last ? count : start / 32;
+#endif
             if (consumed < end) {
                 compute_kernel_hw_startup(received, res, out);
                 for (; consumed < end; ++consumed) {

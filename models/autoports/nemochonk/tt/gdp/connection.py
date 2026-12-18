@@ -101,6 +101,8 @@ class Boundary:
         self.stateful_x = False
         self.wave128 = False
         self.pull_rows = 1
+        self.extra_lag = 0
+        self.entry_ahead = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -167,6 +169,13 @@ class Boundary:
             config = compute_config([7, 8, 11])
             precision = [("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
+        if self.extra_lag or self.entry_ahead:
+            assert self.streaming and self.helper_down and self.lagged_output and not self.wave128
+            assert self.rows > 512 and 0 <= self.extra_lag <= 3
+            if self.extra_lag:
+                stream_flags.append(("NEMO_GDP_EXTRA_LAG", str(64 * self.extra_lag)))
+            if self.entry_ahead:
+                stream_flags.append(("NEMO_GDP_AHEAD", "448"))
         if self.wave128:
             assert self.streaming and self.helper_down and self.lagged_output
             stream_flags.append(("NEMO_WAVE128", "1"))

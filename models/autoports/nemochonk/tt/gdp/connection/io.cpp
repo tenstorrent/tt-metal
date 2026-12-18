@@ -2,6 +2,10 @@
 #include "../projection/sync.hpp"
 #include "../markers.hpp"
 
+#ifndef NEMO_GDP_AHEAD
+#define NEMO_GDP_AHEAD 384
+#endif
+
 void kernel_main() {
     Markers stamps;
     stamps.mark(0);
@@ -191,16 +195,22 @@ void kernel_main() {
         constexpr uint32_t wave = 64;
 #endif
         // The compute kernel consumes entry and reduction rows in this order.
-        for (uint32_t start = 0; start < 384; start += 64) {
+        for (uint32_t start = 0; start < NEMO_GDP_AHEAD; start += 64) {
             emit_panel(start);
         }
         stamps.mark(1);
         uint32_t next = first;
         for (uint32_t start = 0; start < rows; start += wave) {
-            for (uint32_t i = start + 384; i < start + 384 + wave && i < rows; i += 64) {
+            for (uint32_t i = start + NEMO_GDP_AHEAD; i < start + NEMO_GDP_AHEAD + wave && i < rows; i += 64) {
                 emit_panel(i);
             }
+#ifdef NEMO_GDP_EXTRA_LAG
+            // Match wide.cpp exactly, including the terminal drain.
+            const uint32_t published = start > NEMO_GDP_EXTRA_LAG ? start - NEMO_GDP_EXTRA_LAG : 0;
+            const uint32_t end = start + wave >= rows ? rows : published;
+#else
             const uint32_t end = start + wave >= rows ? rows : start;
+#endif
 #ifdef NEMO_COMBINE_PIPELINE
             if (next < end) {
                 load_reduction(next);
