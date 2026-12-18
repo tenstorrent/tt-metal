@@ -19,7 +19,7 @@ void kernel_main() {
     constexpr auto a_slot = TensorAccessorArgs<a_ccf.next_compile_time_args_offset()>();
     uint32_t arg = 0;
     const auto proj = TensorAccessor(a_proj, get_arg_val<uint32_t>(arg++), BF16_TILE);
-    const auto conv = TensorAccessor(a_conv, get_arg_val<uint32_t>(arg++), BF16_TILE);
+    const auto conv = TensorAccessor(a_conv, get_arg_val<uint32_t>(arg++), 4224 * 2);
     const auto state = TensorAccessor(a_state, get_arg_val<uint32_t>(arg++), FP32_TILE);
     const auto hcb = TensorAccessor(a_hcb, get_arg_val<uint32_t>(arg++), BF16_TILE);
     const auto hcf = TensorAccessor(a_hcf, get_arg_val<uint32_t>(arg++), FP32_TILE);
@@ -31,6 +31,7 @@ void kernel_main() {
     // slot table (one 128 B page: uint32 slot per batch row) into the scratch's tail
     const uint32_t prj = get_write_ptr(cb_prj);
     const uint32_t slot_l1 = prj + PROJ_TILES * BF16_TILE;
+    const uint32_t stage = slot_l1 + 256;  // 4 staging rows of 1408 B
     noc_async_read_page(0, slots, slot_l1);
 
     cb_reserve_back(cb_cb, n_const_bf16);
@@ -50,7 +51,8 @@ void kernel_main() {
     for (uint32_t it = 0; it < items; ++it) {
         const uint32_t u = get_arg_val<uint32_t>(arg++);
         const uint32_t h = get_arg_val<uint32_t>(arg++);
-        const uint32_t sh = slot_tab[u] * 6 + h;
+        const uint32_t slot = slot_tab[u];
+        const uint32_t sh = slot * 6 + h;
 
         // activation-independent inputs first
         cb_reserve_back(cb_s, state_tiles);
@@ -61,9 +63,7 @@ void kernel_main() {
         }
         cb_reserve_back(cb_h, 3);
         const uint32_t h_l1 = get_write_ptr(cb_h);
-        for (uint32_t t = 0; t < 3; ++t) {
-            noc_async_read_page(sh * 3 + t, conv, h_l1 + t * BF16_TILE);
-        }
+        read_conv_history(conv, slot, h, stage);
         cb_reserve_back(cb_hc, 6);
         for (uint32_t t = 0; t < 6; ++t) {
             noc_async_read_page(h * 6 + t, hcb, get_write_ptr(cb_hc) + t * BF16_TILE);
@@ -80,6 +80,9 @@ void kernel_main() {
         noc_async_read_page(Z_TILE0 + 2 * h + 1, proj, prj + 23 * BF16_TILE);
         noc_async_read_page(GATE_TILE, proj, prj + HEAD_PROJ_TILES * BF16_TILE);
         noc_async_read_barrier();
+        for (uint32_t t = 0; t < 3; ++t) {
+            stage_to_tile(h_l1 + t * BF16_TILE, stage + t * STAGE_ROW);
+        }
         cb_push_back(cb_h, 3);
         cb_push_back(cb_hc, 6);
         cb_push_back(cb_hf, 2);
@@ -96,9 +99,8 @@ void kernel_main() {
         cb_push_back(cb_sc, state_tiles);
 
         // conv history <- [x_{t-2}, x_{t-1}, x_t]
-        noc_async_write_page(sh * 3 + 0, conv, h_l1 + BF16_TILE);
-        noc_async_write_page(sh * 3 + 1, conv, h_l1 + 2 * BF16_TILE);
-        noc_async_write_page(sh * 3 + 2, conv, x_l1);
+        tile_to_stage(stage + 3 * STAGE_ROW, x_l1);
+        write_conv_history(conv, slot, h, stage);
         noc_async_write_barrier();
     }
 }

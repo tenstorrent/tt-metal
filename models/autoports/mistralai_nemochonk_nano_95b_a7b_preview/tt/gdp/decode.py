@@ -4,7 +4,8 @@ Layouts (README.md has the full interface):
   proj   [1, 1, 32, 4640] bf16 TILE per chip, row = user, "j-major" columns (same layout as prefill):
          q (h, d) 768 | k (j, h, d) 2304 | v (j, h, d) 1152 | z (h, d) 384 | gates 32: col h = decay logit,
          col 8 + 6j + h = beta logit (h, j). (`projection_weight` builds the [3072, 4640] weight.)
-  conv   [slots * 6 * 3 * 32, 32] bf16 TILE: per (slot, head) 3 item tiles x_{t-3}, x_{t-2}, x_{t-1}.
+  conv   [slots, 3, 4224] bf16 ROW_MAJOR: per slot the raw projection rows x_{t-3}, x_{t-2}, x_{t-1} (conv channels,
+         projection column order) = the history layout of ttnn.experimental.kda.qkv_causal_conv1d_silu.
   state  [slots * 6 * 128, 64] fp32 TILE: per (slot, head) S^T [128 k, 64 v] (= ARCH's S[h] transposed).
   slots  [1, 32] uint32 ROW_MAJOR: state slot of each batch row.
   out    [1, 1, 32, 384] bf16 TILE: p of local head h in columns 64h..64h+63, row = user.
@@ -44,7 +45,7 @@ CBS = [
     ((19,), FP32, 2), ((20,), FP32, 1), ((21,), FP32, 1), ((22,), FP32, 1), ((23,), FP32, 1), ((24,), FP32, 2),
     ((25, 26), FP32, 2), ((27,), FP32, 2), ((28,), FP32, 2), ((29,), BF16, 2), ((30,), FP32, 8),
 ]
-CB_PRJ, PRJ_BYTES = 31, 25 * 2048 + 256
+CB_PRJ, PRJ_BYTES = 31, 25 * 2048 + 256 + 4 * 1408
 COPY_FP32_CBS = (3, 7, 9, 10, 18, 20, 26, 27)
 
 
@@ -205,7 +206,7 @@ class GdpDecode:
         self.hcf = _shard0(mesh, list(hf), FP32)
         self.ccb = _shard0(mesh, [const_tiles_bf16()] * TP, BF16)
         self.ccf = _shard0(mesh, [const_tiles_fp32()] * TP, FP32)
-        self.conv = _shard0(mesh, [torch.zeros(slots * H_LOCAL * 3 * 32, 32)] * TP, BF16)
+        self.conv = _shard0(mesh, [torch.zeros(slots, 3, QKV_W)] * TP, BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.state = _shard0(mesh, [torch.zeros(slots * H_LOCAL * K, V)] * TP, FP32)
         self.out = ttnn.from_torch(
             torch.zeros(1, 1, 32, H_LOCAL * V), dtype=BF16, layout=ttnn.TILE_LAYOUT, device=mesh,
@@ -219,27 +220,27 @@ class GdpDecode:
         st = ttnn.to_torch(self.state, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         cv = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         st = st.view(TP, self.slots, H_LOCAL, K, V)
-        cv = cv.view(TP, self.slots, H_LOCAL, 3, 32 * 32)
+        cv = cv.view(TP, self.slots, 3, QKV_W)
         for c in range(TP):
             for h in range(H_LOCAL):
                 H = c * H_LOCAL + h
                 st[c, slot, h] = S[H].T
-                cv[c, slot, h, :, :CH] = conv_hist[:, local_channels(H)]
+                cv[c, slot, :, proj_cols_of_head(h)] = conv_hist[:, local_channels(H)]
         self.state = _shard0(self.mesh, [st[c].reshape(-1, V) for c in range(TP)], FP32)
-        self.conv = _shard0(self.mesh, [cv[c].reshape(-1, 32) for c in range(TP)], BF16)
+        self.conv = _shard0(self.mesh, [cv[c] for c in range(TP)], BF16, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     def get_state(self, slot):
         st = ttnn.to_torch(self.state, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         cv = ttnn.to_torch(self.conv, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         st = st.view(TP, self.slots, H_LOCAL, K, V)
-        cv = cv.view(TP, self.slots, H_LOCAL, 3, 32 * 32)
+        cv = cv.view(TP, self.slots, 3, QKV_W)
         S = torch.zeros(H_ALL, V, K)
         conv = torch.zeros(3, 16896)
         for c in range(TP):
             for h in range(H_LOCAL):
                 H = c * H_LOCAL + h
                 S[H] = st[c, slot, h].T
-                conv[:, local_channels(H)] = cv[c, slot, h, :, :CH]
+                conv[:, local_channels(H)] = cv[c, slot, :, proj_cols_of_head(h)]
         return S, conv
 
     def program(self, proj, slot_tab, batch):

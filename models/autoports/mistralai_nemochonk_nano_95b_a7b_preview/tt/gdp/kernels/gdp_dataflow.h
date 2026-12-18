@@ -14,6 +14,7 @@ namespace gdp {
 constexpr uint32_t BF16_TILE = 2048, FP32_TILE = 4096, FACE_BYTES = 512, HALF_ROW = 32;
 constexpr uint16_t BF16_P60 = 0x4270, BF16_M60 = 0xC270;
 constexpr uint32_t ITEM_ROWS = 22;  // conv-channel rows of the item tile
+constexpr uint32_t CH_BYTES = 704 * 2;  // one head's conv channels, bf16
 constexpr uint32_t HEAD_PROJ_TILES = 24, GATE_TILE = 144, PROJ_TILES = 145;
 
 // byte offset of (row, col 0 or 16) inside a 32x32 bf16 tile
@@ -122,10 +123,66 @@ FORCE_INLINE void build_item_from_projection(uint32_t prj, uint32_t u, uint32_t 
         bf16_at(gtile, u, 20 + h));
 }
 
-// Zeroes cb_x and cb_z (one page each, constant address): call once before the first item.
+// Zeroes cb_x, cb_z and cb_h (constant addresses: one item per CB cycle): call once before the first item.
 FORCE_INLINE void zero_item_buffers() {
     fill_words(get_write_ptr(cb_x), BF16_TILE / 4, 0);
     fill_words(get_write_ptr(cb_z), 2 * BF16_TILE / 4, 0);
+    fill_words(get_write_ptr(cb_h), 3 * BF16_TILE / 4, 0);
+}
+
+// ---- conv state: ROW_MAJOR [slots, 3, 4224] bf16 (page = one 8448 B row, page id slot*3 + i), the projection's
+// column order (= the history layout of ttnn.experimental.kda.qkv_causal_conv1d_silu). A head's 704 channels are
+// 7 runs per row: q 256 B at 256h; k_j 256 B at 1536 + 256(6j+h); v_j 128 B at 6144 + 128(6j+h).
+// Staging (row-major, item order, 1408 B per row): q at 0, k_j at 256 + 256j, v_j at 1024 + 128j.
+constexpr uint32_t STAGE_ROW = CH_BYTES;
+FORCE_INLINE void conv_runs(uint32_t h, uint32_t run, uint32_t& dram_off, uint32_t& stage_off, uint32_t& bytes) {
+    if (run == 0) {
+        dram_off = 256 * h, stage_off = 0, bytes = 256;
+    } else if (run < 4) {
+        const uint32_t j = run - 1;
+        dram_off = 1536 + 256 * (6 * j + h), stage_off = 256 + 256 * j, bytes = 256;
+    } else {
+        const uint32_t j = run - 4;
+        dram_off = 6144 + 128 * (6 * j + h), stage_off = 1024 + 128 * j, bytes = 128;
+    }
+}
+
+// Issues the reads of the 3 history rows of (slot, head h) into staging rows 0..2.
+template <typename Acc>
+FORCE_INLINE void read_conv_history(const Acc& conv, uint32_t slot, uint32_t h, uint32_t stage) {
+    for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t run = 0; run < 7; ++run) {
+            uint32_t d, st, n;
+            conv_runs(h, run, d, st, n);
+            noc_async_read(conv.get_noc_addr(slot * 3 + i, d), stage + i * STAGE_ROW + st, n);
+        }
+    }
+}
+
+// staging row (704 bf16, item order) <-> item tile rows 0..21 (64 B each = two 32 B face-row halves)
+FORCE_INLINE void stage_to_tile(uint32_t tile, uint32_t srow) {
+    for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
+        copy32(tile + row_off(r, 0), srow + r * 64);
+        copy32(tile + row_off(r, 1), srow + r * 64 + 32);
+    }
+}
+FORCE_INLINE void tile_to_stage(uint32_t srow, uint32_t tile) {
+    for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
+        copy32(srow + r * 64, tile + row_off(r, 0));
+        copy32(srow + r * 64 + 32, tile + row_off(r, 1));
+    }
+}
+
+// Writes staging rows 1..3 (x_{t-2}, x_{t-1}, x_t) as the new history rows 0..2 of (slot, head h).
+template <typename Acc>
+FORCE_INLINE void write_conv_history(const Acc& conv, uint32_t slot, uint32_t h, uint32_t stage) {
+    for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t run = 0; run < 7; ++run) {
+            uint32_t d, st, n;
+            conv_runs(h, run, d, st, n);
+            noc_async_write(stage + (i + 1) * STAGE_ROW + st, conv.get_noc_addr(slot * 3 + i, d), n);
+        }
+    }
 }
 
 }  // namespace gdp
