@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/dataflow/dataflow_api.h"
+
+namespace {
+void clear_tiles(uint32_t base, uint32_t size) {
+    for (uint32_t i = 0; i < size; i += MEM_ZEROS_SIZE) {
+        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), base + i, MEM_ZEROS_SIZE);
+    }
+}
+}  // namespace
+
+void kernel_main() {
+    constexpr uint32_t rows = get_arg_val<uint32_t>(8);
+    constexpr auto params_args = TensorAccessorArgs<1>();
+    constexpr auto hist_args = TensorAccessorArgs<params_args.next_compile_time_args_offset()>();
+    constexpr auto state_args = TensorAccessorArgs<hist_args.next_compile_time_args_offset()>();
+    const auto params = TensorAccessor(params_args, get_arg_val<uint32_t>(1), 5984);
+    const auto hist = TensorAccessor(hist_args, get_arg_val<uint32_t>(2), 4224);
+    const auto states = TensorAccessor(state_args, get_arg_val<uint32_t>(3), 4096);
+    uint32_t head = get_arg_val<uint32_t>(0);
+    auto projected = get_noc_addr(get_arg_val<uint32_t>(5), get_arg_val<uint32_t>(6), get_arg_val<uint32_t>(4));
+    cb_reserve_back(20, 3);  // Parameter staging, private to this RISC
+    uint32_t base = get_write_ptr(20);
+    cb_reserve_back(21, 4);
+    uint32_t taps = get_write_ptr(21);
+    cb_reserve_back(36, 1);
+    uint32_t scale = get_write_ptr(36);
+    noc_async_read(params.get_noc_addr(head), base, 5984);
+    clear_tiles(taps, 8192);
+    clear_tiles(scale, 2048);
+    noc_async_read_barrier();
+    for (uint32_t t = 0; t < 4; ++t) {
+        noc_async_read(get_noc_addr(base + 1408 * t), taps + 2048 * t, 1408);
+    }
+    auto ones = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scale);
+    for (uint32_t face = 0; face < 4; ++face) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            ones[face * 128 + i] = 0x3f803f80;
+        }
+    }
+    cb_push_back(36, 1);
+    // Gate has no temporal filtering. Apply its SiLU together with q,k,v.
+    auto gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(taps + 3 * 2048 + 708 * 2);
+    for (uint32_t i = 0; i < 32; ++i) {
+        gate[i] = 0x3f803f80;
+    }
+    noc_async_read_barrier();
+    cb_push_back(21, 4);
+    auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+    auto w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base);
+    for (uint32_t u = 0; u < rows; ++u) {
+        uint32_t item = 6 * (u + get_arg_val<uint32_t>(7)) + head;
+        cb_reserve_back(22, 4);
+        cb_reserve_back(24, 10);
+        cb_reserve_back(39, 10);
+        cb_reserve_back(25, 6);
+        cb_reserve_back(27, 8);
+        uint32_t src = get_write_ptr(22);
+        uint32_t vec = get_write_ptr(24);
+        uint32_t scalar = get_write_ptr(25);
+        if (!u) {
+            clear_tiles(src, 8192);
+            clear_tiles(scalar, 6 * 2048);
+            clear_tiles(vec, 10 * 4096);
+            noc_async_read_barrier();
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+            noc_async_read(states.get_noc_addr(item * 8 + i), get_write_ptr(27) + i * 4096, 4096);
+        }
+        for (uint32_t t = 0; t < 3; ++t) {
+            noc_async_read(hist.get_noc_addr(item) + 1408 * t, src + 2048 * t, 1408);
+        }
+        noc_async_read_barrier();
+        cb_push_back(27, 8);
+        if (!u) {
+            noc_semaphore_wait(ready, 1);
+            noc_semaphore_set(ready, 0);
+        }
+        noc_async_read(projected + item * 1568, src + 3 * 2048, 1568);
+        noc_async_read_barrier();
+        cb_push_back(22, 4);
+        auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
+        // beta[3] = 1 for the query row. The last two tiles hold -tril(1,-1)
+        // and a mask that eliminates the query from the state update.
+        auto sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scalar);
+        for (uint32_t r = 0; r < 4; ++r) {
+            for (uint32_t c = 0; c < 32; ++c) {
+                const uint32_t addr = (c / 16) * 256 + r * 16 + c % 16;
+                sc[addr] = (r == 3 ? 0x42a0 : x[704 + r]);
+                if (!u) {
+                    sc[4 * 1024 + addr] = c < r ? 0xbf80 : 0;
+                    sc[5 * 1024 + addr] = r < 3 ? 0x3f80 : 0;
+                }
+            }
+        }
+        sc[1024] = x[707];
+        sc[2048] = w[2880];
+        sc[3072] = w[2881];
+        cb_push_back(25, 6);
+        for (uint32_t t = 0; t < 3; ++t) {
+            noc_async_write(src + (t + 1) * 2048, hist.get_noc_addr(item) + 1408 * t, 1408);
+        }
+        // Gamma and gate occupy only the output row, the fourth row of each tile.
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t off = (6 + i / 32) * 4096 + 3 * 64 + (i / 16 % 2) * 1024 + (i % 16) * 4;
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(vec + off) = uint32_t(w[2816 + i]) << 16;
+        }
+        noc_async_write_barrier();
+        cb_wait_front(23, 1);
+        uint32_t act = get_read_ptr(23);
+        // [K0; K1; K2; Q] in four tiles, [V0; V1; V2; 0] in two.
+        for (uint32_t i = 0; i < 32; ++i) {
+            uint32_t dest = vec + (i % 8 / 2) * 4096 + (i % 2) * 1024 + ((i / 8 + 3) % 4) * 64;
+            noc_async_read(get_noc_addr(act + i * 64), dest, 64);
+        }
+        for (uint32_t i = 0; i < 12; ++i) {
+            uint32_t dest = vec + (4 + i % 4 / 2) * 4096 + (i % 2) * 1024 + (i / 4) * 64;
+            noc_async_read(get_noc_addr(act + 2048 + i * 64), dest, 64);
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t dest = vec + (8 + i / 2) * 4096 + (i % 2) * 1024 + 3 * 64;
+            noc_async_read(get_noc_addr(act + 708 * 4 + i * 64), dest, 64);
+        }
+        noc_async_read_barrier();
+        cb_pop_front(23, 1);
+        cb_push_back(24, 10);
+        cb_push_back(39, 10);
+    }
+}

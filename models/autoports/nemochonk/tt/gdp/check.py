@@ -12,7 +12,7 @@ import ttnn
 from ...reference.fp32 import Checkpoint, snapshot_path
 from ..probe import traced_us
 from .cases import fixtures, parameters, state_tiles
-from .op import BF16, FP32, HERE, WORKERS, dram, stage
+from .op import BF16, FP32, HERE, dram, stage, worker_coords
 
 
 def l1(mesh, ranks):
@@ -34,16 +34,16 @@ def l1(mesh, ranks):
     )
 
 
-def boundary(mesh):
+def boundary(mesh, workers):
     src = ttnn.CoreCoord(0, 1)
     rt = ttnn.RuntimeArgs()
-    coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(*xy)) for xy in WORKERS]
+    coords = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(*xy)) for xy in workers]
     rt[0][1] = [(c.x << 16) | c.y for c in coords]
     return ttnn.KernelDescriptor(
         kernel_source=str(HERE / "boundary.cpp"),
         core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(src, src)]),
         runtime_args=rt,
-        compile_time_args=[],
+        compile_time_args=[len(workers)],
         config=ttnn.ReaderConfigDescriptor(),
     )
 
@@ -60,7 +60,7 @@ def verify(name, device, refs, limit):
     return bool(diff <= limit and (limit == 0 or (corr > 0.999 and abs(1 - gain) < 0.02)))
 
 
-def check(mesh, w, gold, positions, timing):
+def check(mesh, w, gold, positions, timing, compact, parallel):
     rows = len(positions)
     p, h, s, y, new_h, new_s = fixtures(w, gold["attention_input"], positions)
     packed = dram(mesh, parameters(w).chunk(4), BF16)
@@ -68,8 +68,17 @@ def check(mesh, w, gold, positions, timing):
     state = dram(mesh, [state_tiles(a) for a in s.chunk(4, dim=1)], FP32)
     projected = l1(mesh, p.chunk(4, dim=1))
     output = l1(mesh, torch.zeros_like(y).chunk(4, dim=1))
-    kernels, cbs, sems = stage(mesh, packed, history, state, projected, output, rows)
-    program = ttnn.ProgramDescriptor(kernels=[boundary(mesh), *kernels], cbs=cbs, semaphores=sems)
+    excluded = None
+    if parallel:
+        assert compact
+        # Reserve 33 workers to emulate the two projections plus wide residual.
+        excluded = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 2))])
+    workers = worker_coords(mesh, rows, excluded)
+    print(len(workers), "workers")
+    kernels, cbs, sems = stage(
+        mesh, packed, history, state, projected, output, rows, compact=compact, excluded=excluded
+    )
+    program = ttnn.ProgramDescriptor(kernels=[boundary(mesh, workers), *kernels], cbs=cbs, semaphores=sems)
 
     def run():
         ttnn.generic_op([packed, history, state, projected, output], program)
@@ -93,6 +102,8 @@ def main():
         type=Path,
         default=Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short",
     )
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--parallel", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
@@ -109,7 +120,7 @@ def main():
             groups = [args.positions] if args.batch else [[p] for p in args.positions]
             for i, group in enumerate(groups):
                 print("GDP mixer", index, "positions", group)
-                good &= check(mesh, w, gold, group, i == len(groups) - 1)
+                good &= check(mesh, w, gold, group, i == len(groups) - 1, args.compact, args.parallel)
                 if not good:
                     break
             if not good:

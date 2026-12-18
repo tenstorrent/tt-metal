@@ -29,11 +29,29 @@ def address(tensor):
     return tensor if isinstance(tensor, int) else tensor.buffer_address()
 
 
-def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0, 1)):
+def worker_coords(mesh, rows, excluded=None):
+    if rows == 1 or excluded is None:
+        return WORKERS
+    size = mesh.compute_with_storage_grid_size()
+    free = [(x, y) for y in range(size.y) for x in range(size.x) if not excluded.contains(ttnn.CoreCoord(x, y))]
+    assert len(free) >= 6
+    # Pick the smallest worker count that attains the optimal number of serial waves.
+    max_groups = min(rows, len(free) // 6)
+    waves = (rows + max_groups - 1) // max_groups
+    groups = (rows + waves - 1) // waves
+    return tuple(free[: groups * 6])
+
+
+def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0, 1), *, compact=False, excluded=None):
     """Return (kernels, cbs, semaphores) for merging with a projection program."""
     assert 1 <= rows <= 16
-    workers = [ttnn.CoreCoord(*xy) for xy in WORKERS]
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(workers[0], workers[-1])])
+    workers = [ttnn.CoreCoord(*xy) for xy in worker_coords(mesh, rows, excluded if compact else None)]
+    groups = len(workers) // 6
+    grid = (
+        ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers])
+        if excluded is not None and compact and rows > 1
+        else ttnn.CoreRangeSet([ttnn.CoreRange(workers[0], workers[-1])])
+    )
     source = ttnn.CoreCoord(*source_xy)
     all_cores = grid.merge(ttnn.CoreRangeSet([ttnn.CoreRange(source, source)]))
     sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=all_cores, initial_value=0) for i in (READY, DONE)]
@@ -54,9 +72,9 @@ def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0,
         cb([21], 4, BF16),
         cb([22], 4, BF16),
         cb([23], 1),
-        cb([24, 39], 26),
+        cb([24, 39], 10 if compact else 26),
         cb([25], 6, BF16),
-        cb([26], 4),
+        cb([26], 2 if compact else 4),
         cb([27], 8),
         cb([28, 29, 30], 16),
         cb([31], 4),
@@ -65,7 +83,7 @@ def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0,
         cb([34], 1),
         cb([35], 1),
         cb([36], 1, BF16),
-        cb([37], 2),
+        cb([37], 4 if compact else 2),
         cb([38], 2, BF16),
     ]
 
@@ -74,8 +92,14 @@ def stage(mesh, packed, history, state, projected, result, rows=1, source_xy=(0,
         for tensor in tensors:
             cta.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
         rt = ttnn.RuntimeArgs()
-        for head, c in enumerate(workers):
-            rt[c.x][c.y] = [head, *[address(t) for t in tensors], *extras]
+        for i, c in enumerate(workers):
+            group, head = divmod(i, 6)
+            first = rows * group // groups
+            count = rows * (group + 1) // groups - first
+            values = [head, *[address(t) for t in tensors], *extras]
+            rt[c.x][c.y] = values + ([first, count] if compact else [])
+        if compact:
+            name = "compact_" + name
         return ttnn.KernelDescriptor(
             kernel_source=str(HERE / (name + ".cpp")),
             core_ranges=grid,
