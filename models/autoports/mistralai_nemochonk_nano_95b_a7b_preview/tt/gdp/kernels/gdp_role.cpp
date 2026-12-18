@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+// GDP decode stage as a role of a fused block program (tt/gdp/role.py; conventions tt/fused/README.md).
+// One core per (local head h, group of users): per user one item (gdp_compute.h). Before the projection lands, the
+// reader prefetches every item's fp32 state and conv history (activation independent); then it waits for the
+// landing semaphore, builds the item tiles from the landing rows of its users and writes the new conv history.
+// The writer sends p (rounded for the LoFi wo matvec by the compute) to the wo streamers' activation landing and
+// writes the new state back.
+//
+// Named CT args: gdp_R (rows per activation tile), gdp_items (users on the core, same on every core).
+// NCRISC per-core: conv, state, hcb, hcf, ccb, ccf, slots (DRAM addresses), land_addr, land_sem, land_count, h,
+//                  users[gdp_items]
+// BRISC per-core:  state, slots, h, row_tile_bytes, users[gdp_items], wo Dest (DEST_WORDS; addr = landing base)
+// TRISC: none.
+#include "../../fused/kernels/fused_common.hpp"
+#if defined(COMPILE_FOR_TRISC)
+#include "gdp_compute.h"
+#else
+#include "gdp_landing.h"
+#endif
+
+constexpr uint32_t R = get_named_compile_time_arg_val("gdp_R");
+constexpr uint32_t NI = get_named_compile_time_arg_val("gdp_items");
+
+#if defined(COMPILE_FOR_NCRISC)
+using namespace gdp;
+void kernel_main() {
+    ncf::Tracer tr;
+    tr.init(get_named_compile_time_arg_val("trace_addr"));
+    ncf::ArgCursor a{0, false};
+    const InterleavedAddrGen<true> conv{a.next(), 4224 * 2};
+    const InterleavedAddrGen<true> state{a.next(), FP32_TILE};
+    const InterleavedAddrGen<true> hcb{a.next(), BF16_TILE};
+    const InterleavedAddrGen<true> hcf{a.next(), FP32_TILE};
+    const InterleavedAddrGen<true> ccb{a.next(), BF16_TILE};
+    const InterleavedAddrGen<true> ccf{a.next(), FP32_TILE};
+    const InterleavedAddrGen<true> slots{a.next(), 128};
+    const uint32_t land = a.next();
+    const uint32_t land_sem = ncf::resolve_sem(a.next());
+    const uint32_t land_count = a.next();
+    const uint32_t h = a.next();
+    uint32_t users[NI];
+    for (uint32_t k = 0; k < NI; ++k) {
+        users[k] = a.next();
+    }
+    // scratch: slot table (128 B, reader) | writer's copy (128 B) | staging, 4 rows of STAGE_ROW per item
+    const uint32_t slot_l1 = get_write_ptr(cb_prj);
+    const uint32_t stage0 = slot_l1 + 256;
+    noc_async_read_page(0, slots, slot_l1);
+    cb_reserve_back(cb_cb, n_const_bf16);
+    for (uint32_t i = 0; i < n_const_bf16; ++i) {
+        noc_async_read_page(i, ccb, get_write_ptr(cb_cb) + i * BF16_TILE);
+    }
+    cb_reserve_back(cb_cf, 2);
+    for (uint32_t i = 0; i < 2; ++i) {
+        noc_async_read_page(i, ccf, get_write_ptr(cb_cf) + i * FP32_TILE);
+    }
+    zero_cb(cb_gt, NI * 3 * BF16_TILE);
+    zero_cb(cb_x, NI * BF16_TILE);
+    zero_cb(cb_z, NI * 2 * BF16_TILE);
+    zero_cb(cb_h, NI * 3 * BF16_TILE);
+    noc_async_read_barrier();
+    cb_push_back(cb_cb, n_const_bf16);
+    cb_push_back(cb_cf, 2);
+    volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+    tr.mark(0x601);
+
+    // activation-independent inputs of every item
+    cb_reserve_back(cb_s, NI * state_tiles);
+    cb_reserve_back(cb_sc, NI * state_tiles);
+    cb_reserve_back(cb_h, NI * 3);
+    cb_reserve_back(cb_hc, 6);
+    cb_reserve_back(cb_hf, 2);
+    const uint32_t s_l1 = get_write_ptr(cb_s), h_l1 = get_write_ptr(cb_h);
+    for (uint32_t k = 0; k < NI; ++k) {
+        const uint32_t slot = slot_tab[users[k]];
+        const uint32_t sh = slot * 6 + h;
+        for (uint32_t t = 0; t < state_tiles; ++t) {
+            noc_async_read_page(sh * state_tiles + t, state, s_l1 + (k * state_tiles + t) * FP32_TILE);
+        }
+        read_conv_history(conv, slot, h, stage0 + k * 4 * STAGE_ROW);
+    }
+    for (uint32_t t = 0; t < 6; ++t) {
+        noc_async_read_page(h * 6 + t, hcb, get_write_ptr(cb_hc) + t * BF16_TILE);
+    }
+    for (uint32_t t = 0; t < 2; ++t) {
+        noc_async_read_page(h * 2 + t, hcf, get_write_ptr(cb_hf) + t * FP32_TILE);
+    }
+    noc_async_read_barrier();
+    for (uint32_t k = 0; k < NI; ++k) {
+        for (uint32_t t = 0; t < 3; ++t) {
+            stage_to_tile_noc(h_l1 + (k * 3 + t) * BF16_TILE, stage0 + (k * 4 + t) * STAGE_ROW);
+        }
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_h, NI * 3);
+    cb_push_back(cb_hc, 6);
+    cb_push_back(cb_hf, 2);
+    cb_push_back(cb_s, NI * state_tiles);
+    cb_push_back(cb_sc, NI * state_tiles);
+    tr.mark(0x602);
+
+    // the projection
+    noc_semaphore_wait_min(ncf::sem_ptr(land_sem), land_count);
+    tr.mark(0x603);
+    cb_reserve_back(cb_x, NI);
+    cb_reserve_back(cb_z, NI * 2);
+    cb_reserve_back(cb_gt, NI * 3);
+    const uint32_t x_l1 = get_write_ptr(cb_x), z_l1 = get_write_ptr(cb_z), gt_l1 = get_write_ptr(cb_gt);
+    for (uint32_t k = 0; k < NI; ++k) {
+        build_item_from_landing(
+            land, R, users[k] % R, h, x_l1 + k * BF16_TILE, z_l1 + k * 2 * BF16_TILE, gt_l1 + k * 3 * BF16_TILE);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_x, NI);
+    cb_push_back(cb_z, NI * 2);
+    cb_push_back(cb_gt, NI * 3);
+    tr.mark(0x604);
+
+    // conv history <- [x_{t-2}, x_{t-1}, x_t]
+    for (uint32_t k = 0; k < NI; ++k) {
+        tile_to_stage_noc(stage0 + (k * 4 + 3) * STAGE_ROW, x_l1 + k * BF16_TILE);
+    }
+    noc_async_read_barrier();
+    for (uint32_t k = 0; k < NI; ++k) {
+        write_conv_history(conv, slot_tab[users[k]], h, stage0 + k * 4 * STAGE_ROW);
+    }
+    // the head constants again for the later items (same L1, contents unchanged: one item per CB cycle)
+    for (uint32_t k = 1; k < NI; ++k) {
+        cb_reserve_back(cb_hc, 6);
+        cb_reserve_back(cb_hf, 2);
+        cb_push_back(cb_hc, 6);
+        cb_push_back(cb_hf, 2);
+    }
+    noc_async_write_barrier();
+    tr.mark(0x605);
+}
+
+#elif defined(COMPILE_FOR_BRISC)
+using namespace gdp;
+void kernel_main() {
+    ncf::Tracer tr;
+    tr.init(get_named_compile_time_arg_val("trace_addr"));
+    ncf::ArgCursor a{0, false};
+    const InterleavedAddrGen<true> state{a.next(), FP32_TILE};
+    const InterleavedAddrGen<true> slots{a.next(), 128};
+    const uint32_t h = a.next();
+    const uint32_t row_tile_bytes = a.next();
+    uint32_t users[NI];
+    for (uint32_t k = 0; k < NI; ++k) {
+        users[k] = a.next();
+    }
+    ncf::Dest wo;
+    wo.load(a);
+    const uint32_t slot_l1 = get_write_ptr(cb_prj) + 128;
+    noc_async_read_page(0, slots, slot_l1);
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+
+    for (uint32_t k = 0; k < NI; ++k) {
+        const uint32_t u = users[k];
+        const uint32_t sh = slot_tab[u] * 6 + h;
+        cb_wait_front(cb_out, 2);
+        tr.mark(0x610 + k);
+        const uint32_t o_l1 = get_read_ptr(cb_out);
+        const uint32_t base = (u / R) * row_tile_bytes;
+        for (uint32_t t = 0; t < 2; ++t) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                wo.write(
+                    o_l1 + t * BF16_TILE + row_off(3, f), base + (2 * h + t) * R * 64 + rrow_off(R, u % R, f),
+                    HALF_ROW);
+            }
+        }
+        wo.signal();
+        cb_pop_front(cb_out, 2);
+
+        cb_wait_front(cb_sn, state_tiles);
+        const uint32_t s_l1 = get_read_ptr(cb_sn);
+        for (uint32_t t = 0; t < state_tiles; ++t) {
+            noc_async_write_page(sh * state_tiles + t, state, s_l1 + t * FP32_TILE);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_sn, state_tiles);
+    }
+    tr.mark(0x61F);
+}
+
+#else
+void kernel_main() {
+    compute_kernel_hw_startup(gdp::cb_h, gdp::cb_hc, gdp::cb_c);
+    gdp::wait_constants();
+    for (uint32_t it = 0; it < NI; ++it) {
+        gdp::item();
+    }
+}
+#endif

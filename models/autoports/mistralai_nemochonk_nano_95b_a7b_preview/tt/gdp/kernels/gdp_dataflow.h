@@ -83,6 +83,35 @@ FORCE_INLINE void expand_gates(uint32_t gt, uint16_t dlog, uint16_t b0, uint16_t
     }
 }
 
+// L1 -> L1 copy on this core through the NoC (the RISC's word copies cost ~8 cycles per word); caller barriers.
+FORCE_INLINE void l1_copy(uint32_t dst, uint32_t src, uint32_t bytes) {
+    noc_async_read(get_noc_addr(src), dst, bytes);
+}
+
+// Gate expansion into rows 0..3 of face 0 of the 3 cb_gt tiles (the compute's gate / WY SFPU passes read rows
+// 0..3 only: ITERATIONS = 2). The rest of the tiles stay zero (zeroed once).
+FORCE_INLINE void expand_gates4(uint32_t gt, uint16_t dlog, uint16_t b0, uint16_t b1, uint16_t b2) {
+    const uint32_t dd = uint32_t(dlog) | (uint32_t(dlog) << 16);
+    const uint32_t m60 = uint32_t(BF16_M60) | (uint32_t(BF16_M60) << 16);
+    const uint32_t lo0 = uint32_t(b0) | (uint32_t(b1) << 16), lo1 = uint32_t(b2) | (uint32_t(BF16_P60) << 16);
+    const uint16_t rv[4] = {b0, b1, b2, BF16_P60};
+    volatile tt_l1_ptr uint32_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gt);
+    volatile tt_l1_ptr uint32_t* t1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gt + BF16_TILE);
+    volatile tt_l1_ptr uint32_t* t2 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gt + 2 * BF16_TILE);
+    for (uint32_t r = 0; r < 4; ++r) {
+        const uint32_t v = uint32_t(rv[r]) | (uint32_t(rv[r]) << 16);
+        for (uint32_t i = 0; i < 8; ++i) {
+            t0[r * 8 + i] = dd;
+            t2[r * 8 + i] = v;
+        }
+        t1[r * 8 + 0] = lo0;
+        t1[r * 8 + 1] = lo1;
+        for (uint32_t i = 2; i < 8; ++i) {
+            t1[r * 8 + i] = m60;
+        }
+    }
+}
+
 // Projection tile of item-tile row r (0..21) of local head h in the chip's projection (j-major layout, 145 tiles):
 //   q: tiles 4h+kt | k_j: 24 + (6j+h)*4 + kt | v_j: 96 + (6j+h)*2 + vt | z: 132 + 2h + t | gates: tile 144
 //   (gate tile: col h = decay logit, col 8 + 6j + h = beta logit j).
@@ -102,17 +131,20 @@ constexpr uint32_t Z_TILE0 = 132;
 // Builds cb_x / cb_z / cb_gt for user row `u`, local head `h` from the head's 24 projection tiles (in item-tile
 // row order: rows 0..21, then z tiles 22, 23) and the gate tile (24), bf16 tiles in L1 at `prj` (tile i at
 // prj + i*2048). The caller has reserved cb_x (1), cb_z (2), cb_gt (3); rows of cb_x / cb_z outside the copied ones
-// must be zero.
+// must be zero. Issues NoC copies: the caller barriers before pushing.
 FORCE_INLINE void build_item_from_projection(uint32_t prj, uint32_t u, uint32_t h) {
     const uint32_t x = get_write_ptr(cb_x);
     for (uint32_t r = 0; r < ITEM_ROWS; ++r) {
-        copy_row(x, r, prj + r * BF16_TILE, u);
+        l1_copy(x + row_off(r, 0), prj + r * BF16_TILE + row_off(u, 0), HALF_ROW);
+        l1_copy(x + row_off(r, 1), prj + r * BF16_TILE + row_off(u, 1), HALF_ROW);
     }
     const uint32_t z = get_write_ptr(cb_z);
-    copy_row(z, 3, prj + 22 * BF16_TILE, u);
-    copy_row(z + BF16_TILE, 3, prj + 23 * BF16_TILE, u);
+    for (uint32_t t = 0; t < 2; ++t) {
+        l1_copy(z + t * BF16_TILE + row_off(3, 0), prj + (22 + t) * BF16_TILE + row_off(u, 0), HALF_ROW);
+        l1_copy(z + t * BF16_TILE + row_off(3, 1), prj + (22 + t) * BF16_TILE + row_off(u, 1), HALF_ROW);
+    }
     const uint32_t gtile = prj + 24 * BF16_TILE;
-    expand_gates(
+    expand_gates4(
         get_write_ptr(cb_gt),
         bf16_at(gtile, u, h),
         bf16_at(gtile, u, 8 + h),

@@ -27,6 +27,9 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "gdp_cbs.h"
+#if defined(GDP_ROUND_SRCB) && defined(TRISC_MATH)
+#include "../../fused/kernels/sfpu_round.h"
+#endif
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -454,6 +457,12 @@ ALWI void output_stage() {
     mul_binary_tile_init();
     mul_b<VectorMode::R, 2>(2, 0, 2);
     mul_b<VectorMode::R, 2>(2, 3, 2);
+#ifdef GDP_ROUND_SRCB
+    // p feeds the LoFi wo matvec: round to the 1+6 mantissa bits srcB keeps (tt/fused/kernels/sfpu_round.h)
+    MATH((ncf_sfpu::round_srcb_init()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ncf_sfpu::calculate_round_srcb<2>, 1, VectorMode::R)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ncf_sfpu::calculate_round_srcb<2>, 2, VectorMode::R)));
+#endif
     to_pack();
     cb_reserve_back(cb_out, 2);
     pack_reconfig_data_format(cb_out);

@@ -99,6 +99,7 @@ void kernel_main() {
         {
             DeviceZoneScopedN("gdp-rd-build");
             build_item_from_projection(prj, u, h);
+            noc_async_read_barrier();
         }
         cb_push_back(cb_x, 1);
         cb_push_back(cb_z, 2);
