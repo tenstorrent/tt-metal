@@ -3,6 +3,9 @@
 #include "../../kernels/stream.hpp"
 #include "api/semaphore.h"
 #include "layout.hpp"
+#ifdef INK_MOE_RESIDENT
+#include "long/reader.hpp"
+#endif
 
 #ifdef INK_MOE_REUSE_PAIR
 // If adjacent rows of the worker grid process the same expert, load
@@ -103,6 +106,9 @@ void kernel_main() {
     noc.async_read_barrier();
 #endif
     mark(1);
+#ifdef INK_MOE_RESIDENT
+    ink::moe::prefill::resident::read(worker, pair, down, factors, mark);
+#else
     Semaphore<>(6).wait_min(2);
     const auto plan = reinterpret_cast<volatile tt_l1_ptr ink::moe::prefill::Plan*>(DataflowBuffer(50).get_read_ptr());
     const uint32_t waves = plan->waves;
@@ -176,5 +182,6 @@ void kernel_main() {
     }
 #ifdef INK_MOE_REUSE_PAIR
     noc.async_atomic_barrier();
+#endif
 #endif
 }

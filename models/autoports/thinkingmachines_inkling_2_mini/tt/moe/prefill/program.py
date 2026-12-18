@@ -9,6 +9,32 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
+def resident_buffers(cores, times):
+    """Reuse dead CB storage across router, resident W13 and ordered W2 phases."""
+
+    def shared(kib, *, bf=(), fp=()):
+        descriptions = [
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
+            for ids, dtype, size in ((bf, ttnn.bfloat16, 2048), (fp, ttnn.float32, 4096))
+            for i in ids
+        ]
+        return ttnn.CBDescriptor(total_size=kib * 1024, core_ranges=cores, format_descriptors=descriptions)
+
+    return [
+        shared(144, bf=(0, 56)),  # tilized input, W2 activation
+        shared(288, bf=(1,), fp=(50, 17)),  # router projection, dispatch plan, W13, low accumulator
+        shared(264, bf=(6,), fp=(16,)),  # interleaved input cache, high accumulator
+        shared(144, bf=(7, 48)),  # row-major input, W2 weights
+        buffer(cores, 42, ttnn.float32, 1),
+        shared(16, fp=(43, 45, 49)),  # bias, routing weights, four partials
+        shared(32, bf=(46,), fp=(44, 51)),  # router scores, outgoing activation, four prior partials
+        buffer(cores, 47, ttnn.bfloat16, 144),  # dispatch scratch, distributed activation store
+        buffer(cores, 52, ttnn.float32, 1),
+        *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
+        buffer(cores, 54, ttnn.float32, 12),  # compact schedule
+    ]
+
+
 def program(
     x,
     weights,
@@ -26,6 +52,7 @@ def program(
     exchange="full",
     parallel=False,
     precise_situ=False,
+    resident=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -44,6 +71,13 @@ def program(
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
+    if resident:
+        if not (low_x is not None and low_a and exact and scaled):
+            raise ValueError("The resident expert diagnostic requires exact XA")
+        if dual or share or spread or reuse or exchange != "full":
+            raise ValueError("The resident expert diagnostic has its own exchange protocol")
+        flags.append(("INK_MOE_RESIDENT", "1"))
+        parallel = True
     if precise_situ:
         flags.append(("INK_MOE_SITU", "1"))
     split = low_x is not None or low_a
@@ -132,27 +166,31 @@ def program(
                 flags + ([("INK_MOE_EXACT", "1")] if exact else []),
             ),
         ],
-        cbs=[
-            buffer(cores, 0, ttnn.bfloat16, 72),
-            buffer(cores, 1, ttnn.bfloat16, gate_pages),
-            *(
-                [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
-            ),  # persistent 32-token row-major X stripe
-            buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
-            buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
-            buffer(cores, 42, ttnn.float32, 1),
-            buffer(cores, 43, ttnn.float32, 1),
-            buffer(cores, 44, ttnn.float32, 8),
-            buffer(cores, 45, ttnn.float32, 1),
-            buffer(cores, 46, ttnn.bfloat16, 2),
-            buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
-            buffer(cores, 48, ttnn.bfloat16, down_pages),
-            buffer(cores, 49, ttnn.float32, 1 if exact else 8),
-            *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
-            *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
-            *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
-            buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
-        ],
+        cbs=(
+            resident_buffers(cores, times)
+            if resident
+            else [
+                buffer(cores, 0, ttnn.bfloat16, 72),
+                buffer(cores, 1, ttnn.bfloat16, gate_pages),
+                *(
+                    [] if split or share else [buffer(cores, 6, ttnn.bfloat16, 72)]
+                ),  # persistent 32-token row-major X stripe
+                buffer(cores, 7, ttnn.bfloat16, 72),  # gathered 32 expert inputs
+                buffer(cores, 16, ttnn.float32, blocks * (2 if low_a else 1)),
+                buffer(cores, 42, ttnn.float32, 1),
+                buffer(cores, 43, ttnn.float32, 1),
+                buffer(cores, 44, ttnn.float32, 8),
+                buffer(cores, 45, ttnn.float32, 1),
+                buffer(cores, 46, ttnn.bfloat16, 2),
+                buffer(cores, 47, ttnn.bfloat16, 72),  # router records then activation tiles
+                buffer(cores, 48, ttnn.bfloat16, down_pages),
+                buffer(cores, 49, ttnn.float32, 1 if exact else 8),
+                *([buffer(cores, 51, ttnn.float32, 1)] if exact else []),
+                *([buffer(cores, 52, ttnn.float32, 1)] if scaled else []),
+                *([buffer(cores, 53, ttnn.uint32, 1)] if times else []),
+                buffer(cores, 50, ttnn.float32, 42),  # expert assignments and valid counts
+            ]
+        ),
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in sem_ids],
     )
 

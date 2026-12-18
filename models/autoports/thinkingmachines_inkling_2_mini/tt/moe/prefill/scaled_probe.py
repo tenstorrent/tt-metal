@@ -76,6 +76,34 @@ def report(profile, dual):
     )
 
 
+def resident_times(profile):
+    raw = profile.reshape(4, 72, 2, 16, 2, 16).transpose(3, 4).reshape(4, 72, 1024).long()
+    waves = int(raw[0, 0, 6])
+    assert 1 <= waves <= 144 and (raw[:, :, 6] == waves).all()
+    t = ((raw - raw[:, :1, [2]] + 2**31) % 2**32 - 2**31).float() / 1350
+    last = t.amax(1)
+    elapsed = last - t[:, :, 2].amin(1)[:, None]
+    tags = {
+        3: "routing",
+        4: "schedule",
+        7: "compact",
+        8: "last W13 read",
+        9: "activations",
+        10: "W13 fence",
+        13: "W2 clear",
+        11: "last W2 read",
+        12: "last gather",
+        5: "result",
+    }
+    print(
+        "resident blocks per row",
+        waves,
+        "last arrivals us",
+        {name: round(float(elapsed[:, i].median()), 2) for i, name in tags.items()},
+        flush=True,
+    )
+
+
 def check(
     mesh,
     root,
@@ -92,6 +120,7 @@ def check(
     parallel,
     fast,
     precise_situ=False,
+    resident=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -190,12 +219,16 @@ def check(
                     exchange=exchange,
                     parallel=parallel,
                     precise_situ=precise_situ,
+                    resident=resident,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
                 partials = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
                 routes = torch.stack([ttnn.to_torch(t).view(torch.int32) for t in ttnn.get_device_tensors(records)])
-                report(routes[:, -72:], dual)
+                if resident:
+                    resident_times(routes[:, -72:])
+                else:
+                    report(routes[:, -72:], dual)
                 routes = routes[:, :-72]
                 actual = (
                     routes.reshape(4, -1, 2, 16, 2, 16)
@@ -236,6 +269,7 @@ def main():
     ap.add_argument("--fast2", action="store_true")
     ap.add_argument("--fast3", action="store_true")
     ap.add_argument("--precise-situ", action="store_true")
+    ap.add_argument("--resident", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -264,6 +298,7 @@ def main():
                 args.parallel,
                 3 if args.fast3 else 2 if args.fast2 else args.fast,
                 args.precise_situ,
+                args.resident,
             )
     finally:
         ttnn.close_mesh_device(mesh)

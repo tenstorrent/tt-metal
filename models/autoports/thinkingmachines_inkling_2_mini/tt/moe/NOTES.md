@@ -47,6 +47,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 18:35 | Overlap individual activation sends with late workers | 0.18 | 0.13 | e316d0c9203 matched the original scaled XA variant in all 40 cases, including routes and live output bits. The direct multicast variant was much slower. Removed it after recording the timings below. |
 | 18:43 | Publish a prefix of ordered activations | 0.22 | 0.12 | 1c405430679 supports prefixes of five, six and five plus one. 96 host transfer simulations passed. Pending a device window. |
 | 18:53 | Precise SiTU softcap | 0.25 | 0.14 | Native compile and CPU error attribution below. Pending a device window. |
+| 19:02 | Resident W13 and W2 across token blocks | 0.45 | 0.19 | Offline compilation for all five processors and schedule tests passed. Device tests pending. |
 
 ### Device results on 8f3296e606b
 
@@ -199,3 +200,25 @@ The CPU probe tt.moe.situ compares tanh on a signed logarithmic sweep from 1e-20
 | 47 | 0.0008038 | 1.83e-7 | 0.0006409 | 1.84e-6 |
 
 Offline TRISC1 compilation of the XA decoder, XA grouped prefill and S grouped prefill emitted identical inner function bytes. Each vector iteration uses two SFPU destination loads and one store, with no spills. After expanding the replayed instructions, the loop executes roughly 144 instructions per 32 lanes, versus 97 in stock SiTU. XA needs 16 iterations versus 32 in the original, approximately 2304 versus 3104 instructions excluding setup. The single-token version takes about 310 instructions across both live faces. These counts are static estimates, not cycle measurements. Descriptor comparisons on the CPU checked 200 default cases and 200 enabled cases, with the SiTU flag the sole difference.
+
+
+### Resident weights for long prefill
+
+The opt-in program option resident=True is for exact XA. It reuses the router and parallel dispatch from grouped prefill. The diagnostic is tt.moe.prefill.scaled_probe --resident --precise-situ --long --modes XA --visits 0 5 --rows 128 2048. Existing launch modes do not enable it.
+
+1. Cache high and low inputs striped over 72 workers, with at most 29 full rows per worker. Run the existing high and low router, keep FP32 bias and scores, and build the sorted assignment table. Copy token IDs to a compact 48 KiB schedule on every core. Keep each 9-worker row's route weights only for its own contiguous eighth of the schedule.
+2. After all copies are complete, each of the eight worker rows independently projects its token blocks. Its nine columns each hold both 72-tile matrices for one W13 stripe until the last local use. Even when one expert dominates the prompt, equal-length spans limit the total extra W13 reads to seven whole experts. Each activation goes to the column that produced it and the worker row given by the block number modulo eight. Padding blocks reuse the last expert.
+3. At the global completion barrier, W13 and all remote input reads have retired. Clear both 32-channel output accumulators, including padded token positions. The first activation push orders the first read of those accumulators. Gather 36 activation tiles at a time. Each of the 72 workers retains its nine W2 tiles until the expert changes. At most four 16-token blocks for one expert share a matmul stage. Within one expert each token appears at most once. Load the current high and low FP32 partials before processing these blocks, scatter each result and then continue in ascending expert order. Add the low term once after the last expert.
+
+The four releases count 72, 144, 216 and 288 arrivals. Every program starts both synchronization words at zero. There is no per-wave global barrier. CB1 shares its 288 KiB with the dispatch plan and the low FP32 accumulator. The cached high and low inputs share 264 KiB with the high accumulator. CB0 shares 144 KiB with the final activation gather. CB7 shares another 144 KiB with W2. The distributed activation store uses 288 KiB, shared with router dispatch scratch. All other CBs total 104 KiB, including the 4 KiB timer storage when enabled. The descriptor has 1232 KiB per worker without timers and 1236 KiB with them.
+
+The following estimates use the first 2048 distinct long-prompt IDs in tt.moe.prefill.resident_check --long. Byte counts are per chip. The older path includes a repeated expert 0 for the last four empty assignment slots on visit 0. This adds one expert read to the earlier estimate that counted only live blocks.
+
+| Visit | Unique experts | Prior W13 and W2 reads | Resident W13 reads | Resident W2 reads | W2 sub-batches | Prior weight MB | Resident weight MB |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 119 | 239 | 126 | 119 | 361 | 951.53 | 492.36 |
+| 5 | 126 | 244 | 133 | 126 | 368 | 971.44 | 520.22 |
+
+With 128 router projections, repeated bias tiles, factors, one cached input, one router input and one output, the resident DRAM traffic is 626.65 and 654.52 MB. The resulting 512 GB/s floors are 1.224 and 1.278 ms. The compute floor is 1.420 ms at 1350 MHz, from 576 router tiles, 136 × 144 gate/up tiles and 136 × 8 × 9 down tiles on the busiest worker at 64 cycles per matmul. Each chip additionally moves about 1.36 GB of expert input and 1.44 GB of activation data from L1 over the two compute phases. The initial estimate of 5–7 ms per visit includes exposed tilizing, local gathers, rank accumulation and expert changes. This is a target, not a measurement. The previous 2048-row XA path took 9.60–9.75 ms per visit.
+
+CPU checks covered 192 shapes from the repeated 48 micro visits, eight real long-prompt prefixes and 16 synthetic cases with either all tokens going to eight experts or even distribution over 128. Token IDs were distinct within each sub-batch, the sequence for each token matched its sorted top eight exactly and W2 read counts matched the distinct experts. The launch checks cover 200 unchanged defaults and 20 resident descriptors. All five processors compiled offline, and the corrected SiTU inner body matched the XA decoder byte for byte.

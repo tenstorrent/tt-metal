@@ -71,6 +71,10 @@ inline void scatter_add(const volatile Plan* plan, const float* partial, float* 
 #endif
 }  // namespace ink::moe::prefill
 
+#ifdef INK_MOE_RESIDENT
+#include "long/compute.hpp"
+#endif
+
 void kernel_main() {
     using namespace ink::moe;
     using namespace ink::moe::prefill;
@@ -101,6 +105,9 @@ void kernel_main() {
         }
         DataflowBuffer(router_input).pop_front(72);
     }
+#ifdef INK_MOE_RESIDENT
+    resident::compute((rows + 31) / 32);
+#else
     meta.wait_front(plan_pages);
     const uint32_t waves = meta.read_tile_value<uint32_t>(0, 0);
     [[maybe_unused]] const uint32_t plan_addr = meta.get_tile_address(0);
@@ -233,4 +240,5 @@ void kernel_main() {
     }
 #endif
     result.push_back(terms * tiles);
+#endif
 }

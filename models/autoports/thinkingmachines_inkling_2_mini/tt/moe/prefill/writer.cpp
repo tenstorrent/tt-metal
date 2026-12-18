@@ -3,6 +3,9 @@
 #include "../writer.hpp"
 #include "api/tensor/noc_traits.h"
 #include "layout.hpp"
+#ifdef INK_MOE_RESIDENT
+#include "long/writer.hpp"
+#endif
 
 namespace ink::moe::prefill {
 using Schedule = volatile tt_l1_ptr Plan*;
@@ -121,9 +124,13 @@ void kernel_main() {
     }
 #endif
     DataflowBuffer dispatch(47);
+#ifdef INK_MOE_RESIDENT
+    resident::cache_input(worker, rows, x, low);
+#else
     // The output is written directly by TRISC2 after it sees the schedule.
     noc.async_write_zeros(output, terms * blocks * 4096);
     noc.write_zeros_l1_barrier();
+#endif
     [[maybe_unused]] const auto relay_addr = scores.get_write_ptr();
     meta.reserve_back(plan_pages);
     const auto plan = reinterpret_cast<Schedule>(meta.get_write_ptr());
@@ -373,7 +380,12 @@ void kernel_main() {
     } else {
         epoch.wait_min(2);
     }
-    const uint32_t waves = plan->waves;
+    [[maybe_unused]] const uint32_t waves = plan->waves;
+#ifdef INK_MOE_RESIDENT
+    mark(4);
+    resident::write(worker, blocks, x0, y0, plan, release, mark);
+    constexpr uint32_t out_pages = resident::output_pages;
+#else
     meta.push_back(plan_pages);
     mark(4);
     for (uint32_t wave = 0; wave < waves; ++wave) {
@@ -585,7 +597,9 @@ void kernel_main() {
         mark(22 + wave * 7);
         source.pop_front(activation_tiles);
     }
-    output.wait_front(terms * blocks);
+    const uint32_t out_pages = terms * blocks;
+#endif
+    output.wait_front(out_pages);
     mark(5);
 #ifdef INK_MOE_TIMES
     DataflowBuffer stats(53);
@@ -601,6 +615,6 @@ void kernel_main() {
         noc.async_write(output, out, 4096, {.offset_bytes = i * 4096}, {.page_id = i * 72 + worker});
     }
     noc.async_write_barrier();
-    output.pop_front(terms * blocks);
+    output.pop_front(out_pages);
     noc.async_atomic_barrier();
 }
