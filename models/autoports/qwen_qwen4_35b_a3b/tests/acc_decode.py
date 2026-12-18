@@ -540,13 +540,41 @@ def long_main(a, open_q4_mesh):
     rdir = os.path.dirname(a.long)
     ref = torch.load(os.path.join(rdir, f"{name}_decode_logits_fp32.pt"))
     rs = torch.load(os.path.join(rdir, f"{name}_long.pt"))
-    assert int(ref["positions"][0]) == P or os.environ.get("ACC_LAYER_DUMP") or os.environ.get("ACC_WINDOWS")
+    assert (
+        int(ref["positions"][0]) == P
+        or os.environ.get("ACC_LAYER_DUMP")
+        or os.environ.get("ACC_WINDOWS")
+        or os.environ.get("ACC_PF_CURVE")
+    )
     ref["logits"] = ref["logits"].reshape(len(ref["positions"]), -1)
     steps = min(a.steps or len(ref["positions"]), len(ref["positions"]))
     md = open_q4_mesh((512 if os.environ.get("ACC_TRACE") == "1" else 64) << 20)
     res = {}
     try:
         H = Harness(md, False, None, B=1, nb=(P + steps + 2 * 64) // 64 + 1)
+        if os.environ.get("ACC_PF_CURVE"):  # prefill KL vs fp32 at every sampled position, chunk by chunk (1024)
+            pp = rs["prefill_positions"].tolist()
+            kls = {}
+            for c0 in range(0, P, 1024):
+                lg = H.P.prefill(toks[c0 : c0 + 1024], 0, c0, all_logits=True).float().reshape(-1, 248320)
+                for j, pos in enumerate(pp):
+                    if c0 <= pos < c0 + 1024:
+                        ids, rlp = rs["prefill"]["topk_ids"][j].long(), rs["prefill"]["topk_logprobs"][j].float()
+                        dlp = torch.log_softmax(lg[pos - c0], -1)
+                        kls[pos] = (
+                            float((rlp.exp() * (rlp - dlp[ids])).sum()),
+                            int(lg[pos - c0].argmax()) == int(ids[0]),
+                        )
+                del lg
+                ks = [kls[q][0] for q in kls if c0 <= q < c0 + 1024]
+                ag = [kls[q][1] for q in kls if c0 <= q < c0 + 1024]
+                print(
+                    f"[pf curve] [{c0},{c0 + 1024}) n={len(ks)} KL mean {sum(ks) / len(ks):.4f} median "
+                    f"{sorted(ks)[len(ks) // 2]:.4f} max {max(ks):.3f} top1 {sum(ag) / len(ag):.3f}",
+                    flush=True,
+                )
+            torch.save(kls, os.path.join(OUT, f"pf_curve{a.tag}.pt"))
+            return
         if os.environ.get("ACC_WINDOWS"):  # prefill chunking check at position w - 1 for each w (w % 128 == 0)
             pp = rs["prefill_positions"].tolist()
 
