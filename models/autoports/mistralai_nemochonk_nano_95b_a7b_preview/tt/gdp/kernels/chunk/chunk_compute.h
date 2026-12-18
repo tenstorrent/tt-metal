@@ -1,0 +1,259 @@
+// Chunked GDP prefill recurrence (tt/gdp/README.md "Chunked recurrence kernel", CPU model tt/gdp/chunked_ref.py):
+// compute helpers shared by the three phases (transfer pairs, scan, outputs). All tiles fp32 unless noted; matmul
+// operands are tf32 (fp32 CBs through srcA/srcB), DST fp32 (half sync: 4 tiles).
+#pragma once
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/matmul.h"
+#include "api/compute/transpose.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_unary_sfpu_init.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+namespace ckernel::sfpu {
+// x -> x with the low 13 mantissa bits cleared (exactly representable as a tf32 matmul operand)
+template <int ITERATIONS>
+inline void gc_trunc_tf32() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vInt u = sfpi::as<sfpi::vInt>(x);
+        u = u & sfpi::vInt(0xFFFFE000u);
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(u);
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+namespace gc {
+
+constexpr uint32_t F_EPS_L2 = 0x358637BD;  // 1e-6
+constexpr uint32_t F_MINUS1 = 0xBF800000;  // -1
+constexpr uint32_t F_QSCALE = 0x3DB504F3;  // 128^-0.5
+// constant tiles (cb_c): ones, t' <= t, t' < t, identity, column 31 of every row
+constexpr uint32_t C_J = 0, C_TRIL = 1, C_TRIS = 2, C_I = 3, C_R31 = 4, N_CONST = 5;
+
+ALWI void acq() { tile_regs_acquire(); }
+ALWI void commit() {
+    tile_regs_commit();
+    tile_regs_wait();
+}
+ALWI void rel() { tile_regs_release(); }
+
+ALWI void packn(uint32_t cb, uint32_t d0, uint32_t n) {
+    cb_reserve_back(cb, n);
+    pack_reconfig_data_format(cb);
+    for (uint32_t i = 0; i < n; ++i) {
+        pack_tile(d0 + i, cb);
+    }
+    cb_push_back(cb, n);
+}
+// pack one dst tile (no reserve/push: caller reserves the group)
+ALWI void pack1(uint32_t cb, uint32_t d) {
+    pack_reconfig_data_format(cb);
+    pack_tile(d, cb);
+}
+ALWI void cp_init(uint32_t cb) {
+    reconfig_data_format_srca(cb);
+    copy_init(cb);
+}
+ALWI void mm_init(uint32_t in0, uint32_t in1) {
+    reconfig_data_format<SrcOrder::Reverse>(in0, in1);
+    matmul_init(in0, in1);
+}
+ALWI void emul_init(uint32_t a, uint32_t b) {
+    reconfig_data_format(a, b);
+    mul_init(a, b, false);
+}
+ALWI void esub_init(uint32_t a, uint32_t b) {
+    reconfig_data_format(a, b);
+    sub_init(a, b, false);
+}
+// DST[d] <- cb[i] * DST[d]  /  cb[i] - DST[d]  /  cb[i] + DST[d]
+ALWI void rmul(uint32_t cb, uint32_t i, uint32_t d) {
+    reconfig_data_format_srca(cb);
+    mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
+    mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
+}
+ALWI void rsub(uint32_t cb, uint32_t i, uint32_t d) {
+    reconfig_data_format_srca(cb);
+    sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
+    sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
+}
+ALWI void radd(uint32_t cb, uint32_t i, uint32_t d) {
+    reconfig_data_format_srca(cb);
+    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb);
+    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb, i, d);
+}
+ALWI void smul(uint32_t d, uint32_t bits) {
+    binop_with_scalar_tile_init();
+    mul_unary_tile(d, bits);
+}
+ALWI void sadd(uint32_t d, uint32_t bits) {
+    binop_with_scalar_tile_init();
+    add_unary_tile(d, bits);
+}
+ALWI void sexp(uint32_t d) {
+    exp_tile_init<false>();
+    exp_tile<false>(d);
+}
+ALWI void trunc_tf32(uint32_t d) {
+    MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {})));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gc_trunc_tf32<8>, d, VectorMode::RC)));
+}
+
+// Gates of one (head, chunk): cb_ga tile 0 = log decay at column `col` of each token row; cb_sel tile 0 = the
+// selector of that column. Produces cb_gs (1): G[t, *] = chunk-local cumulative log decay of token t.
+ALWI void cumulative_decay(uint32_t cb_ga, uint32_t ga_i, uint32_t cb_sel, uint32_t sel_i, uint32_t cb_c,
+                           uint32_t cb_tmp, uint32_t cb_gs) {
+    acq();
+    mm_init(cb_ga, cb_sel);
+    matmul_tiles(cb_ga, cb_sel, ga_i, sel_i, 0);
+    commit();
+    packn(cb_tmp, 0, 1);
+    rel();
+    cb_wait_front(cb_tmp, 1);
+    acq();
+    mm_init(cb_c, cb_tmp);
+    matmul_tiles(cb_c, cb_tmp, C_TRIL, 0, 0);
+    commit();
+    packn(cb_gs, 0, 1);
+    rel();
+    cb_pop_front(cb_tmp, 1);
+}
+
+// Dt[t, t'] = exp(G_t - G_t') for t' <= t, else 0 -> cb_d; uses cb_gs (G, waited) and cb_gt (scratch, 1).
+ALWI void decay_matrix(uint32_t cb_gs, uint32_t cb_c, uint32_t cb_gt, uint32_t cb_d) {
+    acq();
+    reconfig_data_format_srca(cb_gs);
+    transpose_init(cb_gs);
+    transpose_tile(cb_gs, 0, 0);
+    commit();
+    packn(cb_gt, 0, 1);
+    rel();
+    cb_wait_front(cb_gt, 1);
+    acq();
+    esub_init(cb_gs, cb_gt);
+    sub_tiles(cb_gs, cb_gt, 0, 0, 0);
+    rmul(cb_c, C_TRIL, 0);
+    sexp(0);
+    rmul(cb_c, C_TRIL, 0);
+    commit();
+    packn(cb_d, 0, 1);
+    rel();
+    cb_pop_front(cb_gt, 1);
+}
+
+// Row l2 normalization of n row blocks of 4 tiles (cb_in, bf16, waited, tiles b*4+kt) -> cb_out (fp32, 4n tiles),
+// times `scale` (fp32 bits, 0 = none). Scratch cb_tmp (4), cb_rs (1).
+ALWI void l2norm_rows(uint32_t cb_in, uint32_t nblk, uint32_t cb_c, uint32_t cb_tmp, uint32_t cb_rs, uint32_t cb_out,
+                      uint32_t scale) {
+    for (uint32_t b = 0; b < nblk; ++b) {
+        acq();
+        emul_init(cb_in, cb_in);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            mul_tiles(cb_in, cb_in, b * 4 + kt, b * 4 + kt, kt);
+        }
+        commit();
+        packn(cb_tmp, 0, 4);
+        rel();
+        cb_wait_front(cb_tmp, 4);
+        acq();
+        mm_init(cb_tmp, cb_c);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            matmul_tiles(cb_tmp, cb_c, kt, C_J, 0);
+        }
+        sadd(0, F_EPS_L2);
+        rsqrt_tile_init();
+        rsqrt_tile(0);
+        if (scale) {
+            smul(0, scale);
+        }
+        commit();
+        packn(cb_rs, 0, 1);
+        rel();
+        cb_pop_front(cb_tmp, 4);
+        cb_wait_front(cb_rs, 1);
+        acq();
+        emul_init(cb_in, cb_rs);
+        for (uint32_t kt = 0; kt < 4; ++kt) {
+            mul_tiles(cb_in, cb_rs, b * 4 + kt, 0, kt);
+        }
+        commit();
+        packn(cb_out, 0, 4);
+        rel();
+        cb_pop_front(cb_rs, 1);
+    }
+}
+
+// n tiles of cb_in (waited) transposed -> cb_out (n)
+ALWI void transpose_n(uint32_t cb_in, uint32_t n, uint32_t cb_out) {
+    for (uint32_t i0 = 0; i0 < n; i0 += 4) {
+        const uint32_t m = n - i0 < 4 ? n - i0 : 4;
+        acq();
+        reconfig_data_format_srca(cb_in);
+        transpose_init(cb_in);
+        for (uint32_t i = 0; i < m; ++i) {
+            transpose_tile(cb_in, i0 + i, i);
+        }
+        commit();
+        packn(cb_out, 0, m);
+        rel();
+    }
+}
+
+// cb_out[i] = cb_a[i] * cb_b[f(i)] for i < n, where f(i) = i / div (row-block broadcast of one tile)
+ALWI void emul_n(uint32_t cb_a, uint32_t n, uint32_t cb_b, uint32_t b0, uint32_t div, uint32_t cb_out) {
+    for (uint32_t i0 = 0; i0 < n; i0 += 4) {
+        const uint32_t m = n - i0 < 4 ? n - i0 : 4;
+        acq();
+        emul_init(cb_a, cb_b);
+        for (uint32_t i = 0; i < m; ++i) {
+            mul_tiles(cb_a, cb_b, i0 + i, b0 + (i0 + i) / div, i);
+        }
+        commit();
+        packn(cb_out, 0, m);
+        rel();
+    }
+}
+
+// Exact fp32 x (cb_x, UnpackToDestFp32, waited, n tiles) -> hi (tf32-exact) to cb_hi, lo = x - hi to cb_lo; with
+// cb_copy != 0xFF also x itself to cb_copy.
+ALWI void split_hi_lo(uint32_t cb_x, uint32_t n, uint32_t cb_hi, uint32_t cb_lo, uint32_t cb_copy) {
+    for (uint32_t i = 0; i < n; ++i) {
+        acq();
+        cp_init(cb_x);
+        copy_tile(cb_x, i, 0);
+        copy_tile(cb_x, i, 1);
+        if (cb_copy != 0xFF) {
+            copy_tile(cb_x, i, 2);
+        }
+        trunc_tf32(1);
+        sub_binary_tile_init();
+        sub_binary_tile(0, 1, 0);
+        commit();
+        cb_reserve_back(cb_hi, 1);
+        pack1(cb_hi, 1);
+        cb_push_back(cb_hi, 1);
+        cb_reserve_back(cb_lo, 1);
+        pack1(cb_lo, 0);
+        cb_push_back(cb_lo, 1);
+        if (cb_copy != 0xFF) {
+            cb_reserve_back(cb_copy, 1);
+            pack1(cb_copy, 2);
+            cb_push_back(cb_copy, 1);
+        }
+        rel();
+    }
+}
+
+}  // namespace gc

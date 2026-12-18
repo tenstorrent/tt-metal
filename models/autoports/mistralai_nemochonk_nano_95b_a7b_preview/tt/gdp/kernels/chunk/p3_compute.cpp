@@ -1,0 +1,130 @@
+// Chunked GDP prefill, phase 3 (parallel over (head, chunk) items): with the chunk-start state S^T_c,
+// U = U0 - W S^T_c, O = Gamma * (Qn S^T_c) + ((Qn Kn^T) * Dt) U  (the outputs at each token's last sub-step).
+// Runtime arg 0: items on this core.
+#include "chunk_compute.h"
+#include "chunk_cbs.h"
+using namespace gc;
+using namespace gcb;
+constexpr uint32_t cb_hi8 = cb_pa, cb_lo8 = cb_pb, cb_un = cb_ta, cb_qk = cb_kb, cb_o = cb_vb, cb_qn = cb_tmp2;
+
+void kernel_main() {
+    const uint32_t items = get_arg_val<uint32_t>(0);
+    compute_kernel_hw_startup(cb_k, cb_c, cb_kn);
+    cb_wait_front(cb_c, N_CONST);
+    for (uint32_t it = 0; it < items; ++it) {
+        cb_wait_front(cb_ga, 1);
+        cb_wait_front(cb_sel, 1);
+        cumulative_decay(cb_ga, 0, cb_sel, 0, cb_c, cb_tmp, cb_gs);
+        cb_pop_front(cb_ga, 1);
+        cb_pop_front(cb_sel, 1);
+        cb_wait_front(cb_gs, 1);
+        acq();
+        cp_init(cb_gs);
+        copy_tile(cb_gs, 0, 0);
+        sexp(0);
+        commit();
+        packn(cb_g, 0, 1);
+        rel();
+        decay_matrix(cb_gs, cb_c, cb_gt, cb_d);
+        cb_pop_front(cb_gs, 1);
+
+        cb_wait_front(cb_k, 12);
+        l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
+        cb_pop_front(cb_k, 12);
+        cb_wait_front(cb_kn, 12);
+        transpose_n(cb_kn, 12, cb_kt);
+        cb_pop_front(cb_kn, 12);
+        cb_wait_front(cb_q, 4);
+        l2norm_rows(cb_q, 1, cb_c, cb_tmp, cb_rs, cb_qn, F_QSCALE);
+        cb_pop_front(cb_q, 4);
+        cb_wait_front(cb_sc, 8);
+        split_hi_lo(cb_sc, 8, cb_hi8, cb_lo8, 0xFF);
+        cb_pop_front(cb_sc, 8);
+
+        // U = U0 - W S
+        cb_wait_front(cb_w, 12);
+        cb_wait_front(cb_u, 6);
+        cb_wait_front(cb_hi8, 8);
+        cb_wait_front(cb_lo8, 8);
+        for (uint32_t i0 = 0; i0 < 6; i0 += 3) {
+            acq();
+            mm_init(cb_w, cb_hi8);
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t r = (i0 + i) / 2, vt = (i0 + i) % 2;
+                for (uint32_t kt = 0; kt < 4; ++kt) {
+                    matmul_tiles(cb_w, cb_hi8, r * 4 + kt, kt * 2 + vt, i);
+                }
+            }
+            mm_init(cb_w, cb_lo8);
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t r = (i0 + i) / 2, vt = (i0 + i) % 2;
+                for (uint32_t kt = 0; kt < 4; ++kt) {
+                    matmul_tiles(cb_w, cb_lo8, r * 4 + kt, kt * 2 + vt, i);
+                }
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                rsub(cb_u, i0 + i, i);
+            }
+            commit();
+            packn(cb_un, 0, 3);
+            rel();
+        }
+        cb_pop_front(cb_w, 12);
+        cb_pop_front(cb_u, 6);
+
+        // QK_j = (Qn Kn_j^T) * Dt
+        cb_wait_front(cb_qn, 4);
+        cb_wait_front(cb_kt, 12);
+        cb_wait_front(cb_d, 1);
+        acq();
+        mm_init(cb_qn, cb_kt);
+        for (uint32_t j = 0; j < 3; ++j) {
+            for (uint32_t kt = 0; kt < 4; ++kt) {
+                matmul_tiles(cb_qn, cb_kt, kt, j * 4 + kt, j);
+            }
+        }
+        for (uint32_t j = 0; j < 3; ++j) {
+            rmul(cb_d, 0, j);
+        }
+        commit();
+        packn(cb_qk, 0, 3);
+        rel();
+        cb_pop_front(cb_kt, 12);
+        cb_pop_front(cb_d, 1);
+
+        // O_vt = Gamma * (Qn S) + sum_j QK_j U_{j, vt}
+        cb_wait_front(cb_qk, 3);
+        cb_wait_front(cb_un, 6);
+        cb_wait_front(cb_g, 1);
+        acq();
+        mm_init(cb_qn, cb_hi8);
+        for (uint32_t vt = 0; vt < 2; ++vt) {
+            for (uint32_t kt = 0; kt < 4; ++kt) {
+                matmul_tiles(cb_qn, cb_hi8, kt, kt * 2 + vt, vt);
+            }
+        }
+        mm_init(cb_qn, cb_lo8);
+        for (uint32_t vt = 0; vt < 2; ++vt) {
+            for (uint32_t kt = 0; kt < 4; ++kt) {
+                matmul_tiles(cb_qn, cb_lo8, kt, kt * 2 + vt, vt);
+            }
+        }
+        rmul(cb_g, 0, 0);
+        rmul(cb_g, 0, 1);
+        mm_init(cb_qk, cb_un);
+        for (uint32_t vt = 0; vt < 2; ++vt) {
+            for (uint32_t j = 0; j < 3; ++j) {
+                matmul_tiles(cb_qk, cb_un, j, j * 2 + vt, vt);
+            }
+        }
+        commit();
+        packn(cb_o, 0, 2);
+        rel();
+        cb_pop_front(cb_qk, 3);
+        cb_pop_front(cb_un, 6);
+        cb_pop_front(cb_g, 1);
+        cb_pop_front(cb_qn, 4);
+        cb_pop_front(cb_hi8, 8);
+        cb_pop_front(cb_lo8, 8);
+    }
+}
