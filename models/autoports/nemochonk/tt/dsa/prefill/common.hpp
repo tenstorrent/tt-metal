@@ -185,6 +185,11 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 #endif
     return index == SHARDS ? count : ((count + 31) / 32) * index / SHARDS * 32;
 }
+#ifdef SAMPLE_THRESHOLD
+constexpr uint32_t pilot_origin(uint32_t total, uint32_t shard, uint32_t n) {
+    return !shard ? boundary(total, SHARDS - 1) - n : ((total - QUERIES) & ~31u) - (SHARDS - shard) * n;
+}
+#endif
 #ifdef MULTICAST_INDEX
 constexpr uint32_t SOURCE_RM = 39, SOURCE_TILES = 40;
 // Credits live on the dedicated loaders. Slot 7 on the disjoint
@@ -256,6 +261,57 @@ constexpr uint32_t shared_end(uint32_t start, uint32_t live, uint32_t shard) {
     const auto hi = boundary(start, shard + 1);
     const bool enabled = QUERIES == 4 ? start >= TOP && start + TOKENS <= 32768 : start >= 32768;
     return live != TOKENS || !enabled || hi <= lo ? lo : lo + (hi - lo) / 64 * 64;
+}
+
+// The loader counts keys in transmission order. Its optional pilot
+// and first scan intervals may refer to the same positions as the
+// regular interval. Keep the offsets distinct through the last ACK.
+struct SharedStream {
+    uint32_t lo, hi;
+#ifdef SHARE_STARTUP
+    uint32_t sample, initial, width;
+#else
+    static constexpr uint32_t width = 0;
+#endif
+    constexpr uint32_t size() const { return 2 * width + hi - lo; }
+    constexpr uint32_t logical(uint32_t offset) const {
+#ifdef SHARE_STARTUP
+        if (offset < width) {
+            return sample + offset;
+        }
+        return offset < 2 * width ? initial + offset - width : lo + offset - 2 * width;
+#else
+        return lo + offset;
+#endif
+    }
+#ifdef SHARE_STARTUP
+    // The caller handles pilot reads separately. An offset equal to
+    // size() requests a private copy, including the ragged edges.
+    constexpr uint32_t scan_offset(uint32_t k) const {
+        if (k - initial < width) {
+            return width + k - initial;
+        }
+        return lo <= k && k < hi ? 2 * width + k - lo : size();
+    }
+#endif
+};
+constexpr SharedStream shared_stream(uint32_t start, uint32_t live, uint32_t shard) {
+    const auto lo = shared_begin(start, shard);
+    const auto hi = shared_end(start, live, shard);
+#ifdef SHARE_STARTUP
+    static_assert(QUERIES == 8 && SHARDS == 6 && READERS == 16 && TOKENS == 512);
+    static_assert(SAMPLE_THRESHOLD == 4 && PAIRS == 3 && MULTICAST_AFTER == 32768);
+    // The 64 possible origins move by at most 512 keys. Share 118
+    // complete pairs and leave at least two private pages at either
+    // edge for lookahead, pilot completion and the 8192-key cutoff.
+    if (start >= 262144 && live == TOKENS && hi > lo) {
+        constexpr uint32_t length = 8192 - TOKENS - 128;
+        return {lo, hi, pilot_origin(start + TOKENS, shard, 8192) + 64, boundary(start + TOKENS, shard) + 64, length};
+    }
+    return {lo, hi, 0, 0, 0};
+#else
+    return {lo, hi};
+#endif
 }
 #endif
 // A six-worker group owns four pairs of output rows, in the same

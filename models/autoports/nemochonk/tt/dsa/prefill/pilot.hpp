@@ -19,8 +19,7 @@ inline void pilot_bound(uint32_t id, uint32_t total, uint32_t nr, uint32_t* thre
     // The final shard always has at least 32736 keys. Reserving
     // one block from a different true shard keeps replacements
     // available if refinement displaces any of its local winners.
-    const auto first =
-        id % SHARDS == 0 ? boundary(total, SHARDS - 1) - n : ((total - QUERIES) & ~31u) - (SHARDS - id % SHARDS) * n;
+    const auto first = pilot_origin(total, id % SHARDS, n);
     // A pair is sufficient to start either score kernel. Replenish one
     // page after consuming each result. The physical ring wraps exactly.
     auto stage = [&](uint32_t offset) {

@@ -51,10 +51,12 @@ void kernel_main() {
         words(meta)[2] = count > offset ? count - offset : 0;
 #endif
         const auto start = words(meta)[0] + offset;
-        const auto lo = shared_begin(start, shard);
-        const auto hi = shared_end(start, valid_rows(meta), shard);
-        if (lo < hi) {
-            const auto bytes = (((hi - 1) / block + 1) * 4 + 63) & ~63u;
+        const auto table_keys = shared_stream(start, valid_rows(meta), shard);
+        if (table_keys.size()) {
+            // The pilot can reference later shards than this loader.
+            // Its shared interior always ends before the current window.
+            const auto limit = table_keys.width ? start : table_keys.hi;
+            const auto bytes = (((limit - 1) / block + 1) * 4 + 63) & ~63u;
             noc_async_read(table.get_noc_addr(0), pt, bytes < TABLE_BYTES ? bytes : TABLE_BYTES);
             noc_async_read_barrier();
         }
@@ -66,9 +68,8 @@ void kernel_main() {
     }
     invalidate_l1_cache();
     const auto start = words(meta)[0] + offset;
-    const auto lo = shared_begin(start, shard);
-    const auto hi = shared_end(start, valid_rows(meta), shard);
-    const auto count_pairs = (hi - lo) / 64;
+    const auto stream_keys = shared_stream(start, valid_rows(meta), shard);
+    const auto count_pairs = stream_keys.size() / 64;
 #ifdef MULTICAST_TILES
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, count_pairs);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, count_pairs);
@@ -104,7 +105,7 @@ void kernel_main() {
         const auto dst = source(pair);
 #endif
         for (uint32_t page = 0; page < 2; ++page) {
-            const auto logical = lo + pair * 64 + page * 32;
+            const auto logical = stream_keys.logical(pair * 64 + page * 32);
             const auto index = words(pt)[logical / block] * block + logical % block;
             for (uint32_t i = 0; i < 8; ++i) {
                 const auto bank = (i + shard) & 7;

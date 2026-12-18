@@ -271,8 +271,9 @@ void kernel_main() {
 #ifdef DETACH_AT
             bool detached = false;
 #endif
-            const auto begin_shared = shared_begin(start, id % SHARDS);
-            const auto end_shared = shared_end(start, live, id % SHARDS);
+            const auto stream = shared_stream(start, live, id % SHARDS);
+            [[maybe_unused]] const auto begin_shared = stream.lo;
+            [[maybe_unused]] const auto end_shared = stream.hi;
             const auto loader = get_arg_val<uint32_t>(SENDER_ARG + 2);
             auto credit = [&](uint32_t sem) {
                 noc_semaphore_inc(get_noc_addr(loader >> 16, loader & 65535, get_semaphore(sem)), 1);
@@ -280,7 +281,7 @@ void kernel_main() {
             };
 #ifdef STRIPED_TAIL
             const bool striped = id % SHARDS == SHARDS - 1;
-            const auto shared_pages = (end_shared - begin_shared) / 32;
+            const auto shared_pages = stream.size() / 32;
             if (striped && shared_pages) {
                 stripe::enter(shared_pages);
             }
@@ -288,9 +289,27 @@ void kernel_main() {
             constexpr bool striped = false;
 #endif
             // Cache insertion and its normalization alias are now drained.
-            if (!striped && begin_shared < end_shared) {
+            if (!striped && stream.size()) {
                 credit(registered(other_stream(id)));
             }
+#ifndef CONSUME_MULTICAST
+            [[maybe_unused]] auto copy_shared = [&](uint32_t delta, uint32_t dst) {
+#ifdef STRIPED_TAIL
+                if (striped) {
+                    stripe::fetch(delta / 32, dst);
+                    return;
+                }
+#endif
+                const auto pair = delta / 64;
+                if (!(delta & 32u)) {
+                    noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), pair + 1);
+                }
+                // A shared IQ allocation occupies the first 8 KiB in
+                // three-slot mode and is separate with four.
+                const auto addr = get_read_ptr(SUMS) + pair_offset(pair % PAIRS) + ((delta & 32u) ? 8192 : 0);
+                noc_async_read(get_noc_addr(addr), dst, 8192);
+            };
+#endif
 #endif
 #ifdef SPLIT_INDEX
             static_assert(QUERIES == 8 && CHUNK == 6144 && TOKENS <= EPOCH);
@@ -542,7 +561,30 @@ void kernel_main() {
 #endif
             };
 #ifdef SAMPLE_THRESHOLD
+#ifdef SHARE_STARTUP
+            // Each replenishment follows the previous read barrier,
+            // including the two initial requests and the binned path.
+            // A private suffix guarantees a call after the last shared
+            // page, so every source gets its credit before the cutoff.
+            auto fetch_sample = [&](uint32_t k, uint32_t dst) {
+                const auto offset = k - stream.sample;
+                if (offset - 32 < stream.width) {
+                    if (striped) {
+                        stripe::leave(offset / 32 - 1, shared_pages);
+                    } else if (!(offset & 32u)) {
+                        credit(credit_base(false) + (offset / 64 - 1) % PAIRS);
+                    }
+                }
+                if (offset < stream.width) {
+                    copy_shared(offset, dst);
+                } else {
+                    fetch_page(k, dst);
+                }
+            };
+            pilot_bound<1>(id, end, nr, threshold, fetch_sample);
+#else
             pilot_bound<1>(id, end, nr, threshold, fetch_page);
+#endif
 #endif
 #ifdef PEER_INDEX
             // Adjacent groups usually score the same 32-key pages. Keep
@@ -654,29 +696,22 @@ void kernel_main() {
                     cb_push_back(SOURCE_RM, pages);
                 } else
 #else
+#ifdef SHARE_STARTUP
+                const auto delta = stream.scan_offset(k);
+                const bool shared = delta < stream.size();
+#else
+                const auto delta = k - begin_shared;
 #ifdef DETACH_AT
                 const bool shared = !detached && begin_shared <= k && k < end_shared;
 #else
                 const bool shared = begin_shared <= k && k < end_shared;
 #endif
-                const auto pair = (k - begin_shared) / 64;
-                const auto slot = pair % PAIRS;
-                const bool odd = ((k - begin_shared) & 32) != 0;
-                if (shared) {
-#ifdef STRIPED_TAIL
-                    if (striped) {
-                        stripe::fetch((k - begin_shared) / 32, dst);
-                    } else
 #endif
-                    {
-                        if (!odd) {
-                            noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), pair + 1);
-                        }
-                        // A shared IQ allocation occupies the first 8 KiB
-                        // in three-slot mode and is separate with four.
-                        const auto addr = get_read_ptr(SUMS) + pair_offset(slot) + (odd ? 8192 : 0);
-                        noc_async_read(get_noc_addr(addr), dst, 8192);
-                    }
+                const auto pair = delta / 64;
+                const auto slot = pair % PAIRS;
+                const bool odd = (delta & 32) != 0;
+                if (shared) {
+                    copy_shared(delta, dst);
                 } else
 #endif
 #endif
@@ -724,12 +759,12 @@ void kernel_main() {
 #if defined(MULTICAST_INDEX) && !defined(CONSUME_MULTICAST)
 #ifdef STRIPED_TAIL
                 if (striped && shared) {
-                    stripe::leave((k - begin_shared) / 32, shared_pages);
+                    stripe::leave(delta / 32, shared_pages);
                 }
 #endif
                 // The source can only wrap after every reader released
                 // both pages. No acknowledgement for the final send.
-                if (!striped && shared && odd && k + 64 * PAIRS < end_shared) {
+                if (!striped && shared && odd && delta + 64 * PAIRS < stream.size()) {
                     credit(credit_base(other_stream(id)) + slot);
 #ifdef DETACH_AT
                     // This pair has been copied and credited. No later

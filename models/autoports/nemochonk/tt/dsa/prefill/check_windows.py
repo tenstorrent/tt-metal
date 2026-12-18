@@ -104,6 +104,7 @@ def check(mesh, ckpt, args):
             pair.stage.overlap_loader = False
             pair.stage.striped_tail = False
             pair.stage.shared_tiles = False
+            pair.stage.share_startup = False
             pair.stage.pilot_bins = False
             pair.stage.handoff_tail = False
             pair.stage.local_pilot = False

@@ -146,6 +146,7 @@ def bind(
     overlap_loader=False,
     striped_tail=False,
     shared_tiles=False,
+    share_startup=False,
     pilot_bins=False,
     handoff_tail=False,
     local_pilot=False,
@@ -211,6 +212,9 @@ def bind(
         assert overlap_loader and align_cutoff and global_cutoff and sample_threshold
         assert not (multicast_quarters or multicast_halves or multicast_tiles or consume_multicast)
         assert not (cache.TILED_INDEX or paired or four_slots or split_loaders or detach_at)
+    if share_startup:
+        assert shared_tiles and striped_tail and early_stream
+        assert sample_threshold == 4 and not (pilot_histogram or detach_at)
     if aligned_loaders:
         assert striped_tail
     if key_masks:
@@ -577,6 +581,8 @@ def bind(
         cbs.append(cb(41, 2))
     if shared_tiles:
         cache_options.append(("SHARED_TILES", "1"))
+    if share_startup:
+        cache_options.append(("SHARE_STARTUP", "1"))
     if striped_tail or shared_tiles:
         cbs.extend([cb(39, 16), cb(40, 3 * 16 * 4)])
     if multicast_tiles:

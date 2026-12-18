@@ -23,9 +23,8 @@ void kernel_main() {
     words(meta)[2] = count > offset ? count - offset : 0;
 #endif
     const auto start = words(meta)[0] + offset;
-    const auto lo = shared_begin(start, SHARDS - 1);
-    const auto hi = shared_end(start, valid_rows(meta), SHARDS - 1);
-    const auto total = (hi - lo) / 32;
+    const auto stream = shared_stream(start, valid_rows(meta), SHARDS - 1);
+    const auto total = stream.size() / 32;
     const auto n = stripe::pages(total, port);
     // TRISC always needs one mailbox message, even on idle, short, or
     // partial windows. No consumer registers if this interval is empty.
@@ -35,7 +34,8 @@ void kernel_main() {
     if (!n) {
         return;
     }
-    const auto bytes = (((hi - 1) / block + 1) * 4 + 63) & ~63u;
+    const auto limit = stream.width ? start : stream.hi;
+    const auto bytes = (((limit - 1) / block + 1) * 4 + 63) & ~63u;
     noc_async_read(table.get_noc_addr(0), pt, bytes < TABLE_BYTES ? bytes : TABLE_BYTES);
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -57,7 +57,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < length; ++i) {
             cb_reserve_back(SOURCE_RM, 4);
             const auto dst = get_write_ptr(SOURCE_RM);
-            const auto logical = lo + 32 * ((first + i) * stripe::PORTS + port);
+            const auto logical = stream.logical(32 * ((first + i) * stripe::PORTS + port));
             const auto index = words(pt)[logical / block] * block + logical % block;
             for (uint32_t j = 0; j < 8; ++j) {
                 const auto bank = (j + port) & 7;

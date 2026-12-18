@@ -17,13 +17,12 @@ void kernel_main() {
     noc_semaphore_wait(words(get_semaphore(METADATA_READY)), 1);
     invalidate_l1_cache();
     const auto start = words(meta)[0] + offset;
-    const auto lo = shared_begin(start, shard);
-    const auto hi = shared_end(start, valid_rows(meta), shard);
-    for (auto pair = lo; pair < hi; pair += 64) {
+    const auto stream = shared_stream(start, valid_rows(meta), shard);
+    for (uint32_t pair = 0; pair < stream.size(); pair += 64) {
         cb_reserve_back(SOURCE_RM, 8);
         const auto dst = get_write_ptr(SOURCE_RM);
         for (uint32_t page = 0; page < 2; ++page) {
-            const auto logical = pair + page * 32;
+            const auto logical = stream.logical(pair + page * 32);
             const auto index = words(pt)[logical / block] * block + logical % block;
             for (uint32_t j = 0; j < 8; ++j) {
                 const auto bank = (j + shard) & 7;

@@ -542,3 +542,54 @@ comparison of the ready signal policy, append `--compare-ready`.
 The budget for this assessment and CPU experiments was 0.30 agent
 hours. Analysis, modeling and documentation took 0.23 h. No new
 device run is included in those hours.
+
+## Sharing the pilot and first scan interval
+
+Add `--share-startup` to the combined replay above. The option requires
+the four-block pilot, early streaming, shared tilization and the striped
+tail. It excludes `--detach-at` and variable pilot lengths. Binned
+histograms, masks, local cutoffs and aligned loaders are independent.
+The scan keeps the original source for partial windows and for starts
+below 262144. No CB, semaphore, worker or persistent allocation changes.
+
+For an active 512-token window, each source prepends two 7552-key
+intervals to its main stream. Both start 64 keys after the latest
+possible first key in their respective phases. The pilot can sample
+later shards, so each source reads its page table through the start
+of the window. All shared keys are older than the window. This lets
+the loaders prefetch before the current cache writes complete.
+
+Readers preserve score order, candidate IDs and cutoff boundaries.
+The TRISCs bypass local tilization only inside the exact three shared
+ranges. A single sequence of offsets indexes slots across phases.
+Even if the pilot and scan use the same key, the two transfers own
+different offsets. Each pilot replenishment releases the previous
+shared page after its read barrier. At least two private pages at
+the end guarantee the last release before the pilot cutoff. The
+first scan interval likewise ends at least two pages before the
+8192-key checkpoint. The main interval retains the usual alignment
+for later cutoffs. On the seven-port stripe a group can span
+phases. Each source publishes the entire group independently of
+reader progress within it. Readers release it only after its last
+page, including a partial final group. The largest range is now
+5678 pages or 51 groups, within the ten-bit generation field.
+
+At 512 GB/s, replacing 96 private reads by six shared reads for
+15104 BF16 index keys saves 1.33 µs/query of DRAM time. Estimated
+exposed gain is 0.3–0.85 µs/query. The engineering estimate was
+0.45–0.8 h. Reusing the feeder and reader mocks reduced host work
+to about 0.10 h, with 0.05 h estimated for replay.
+
+Host checks covered 302186880 active ranges and 20456466 inactive
+or earlier ranges. Cooperative CPU tests under undefined-behavior
+sanitization exercised the actual loader kernels with mocked NoCs
+and tilizers. Across 840 multicast and 1552 striped schedules the
+mocks checked 19493664 ordinary and 56829440 striped page deliveries,
+including both signal policies, credit wrap, phases, partial windows
+and final drains. Comparing 2048 pairs of mocked descriptors found
+only the intended define changed.
+
+In job 1797619924 the Blackhole linker tried to spill SFPU values
+across calls in the binned pilot. Forcing the vector helpers inline
+fixed the isolated link with the blend, mask and bin paths at
+`-Os`, `-O2` and `-O3` with LTO. This separate repair took 0.01 h.

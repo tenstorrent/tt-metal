@@ -85,6 +85,7 @@ def main():
         "overlap_loader",
         "striped_tail",
         "shared_tiles",
+        "share_startup",
         "pilot_bins",
         "handoff_tail",
         "local_pilot",

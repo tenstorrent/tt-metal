@@ -95,6 +95,7 @@ class DSA:
     overlap_loader = False
     striped_tail = False
     shared_tiles = False
+    share_startup = False
     pilot_bins = False
     handoff_tail = False
     local_pilot = False
@@ -261,6 +262,7 @@ class DSA:
                     overlap_loader=self.overlap_loader,
                     striped_tail=self.striped_tail,
                     shared_tiles=self.shared_tiles,
+                    share_startup=self.share_startup,
                     pilot_bins=self.pilot_bins,
                     handoff_tail=self.handoff_tail,
                     local_pilot=self.local_pilot,

@@ -178,6 +178,7 @@ def run(
     overlap_loader,
     striped_tail,
     shared_tiles,
+    share_startup,
     pilot_bins,
     handoff_tail,
     local_pilot,
@@ -386,6 +387,7 @@ def run(
         overlap_loader=overlap_loader,
         striped_tail=striped_tail,
         shared_tiles=shared_tiles,
+        share_startup=share_startup,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
         local_pilot=local_pilot,
@@ -887,6 +889,7 @@ def check_case(mesh, args, ckpt, path):
                 a.overlap_loader,
                 a.striped_tail,
                 a.shared_tiles,
+                a.share_startup,
                 a.pilot_bins,
                 a.handoff_tail,
                 a.local_pilot,
@@ -974,6 +977,7 @@ def main():
     parser.add_argument("--overlap-loader", action="store_true")
     parser.add_argument("--striped-tail", action="store_true")
     parser.add_argument("--shared-tiles", action="store_true")
+    parser.add_argument("--share-startup", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
     parser.add_argument("--local-pilot", action="store_true")
