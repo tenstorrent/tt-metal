@@ -2194,6 +2194,129 @@ targets:
             perf: {}
             accuracy: {}
             note: "TODO gap seeded from run 103674493962; populate measured targets."
+  qwen3.8-27b:
+    # Copied from qwen3.6-27b (same dims); update from the first Qwen3.8 CI run.
+    aliases: ["Qwen3.8-27B", "Qwen/Qwen3.8-27B"]
+    skus:
+      # bh_quietbox_2 normalizes to canonical p300x2 (2x P300 = 4 dies, labeled P150x4).
+      # TTFT (prefill_time_to_first_token) is in ms; decode is batch_size=1 so t/s == t/s/u.
+      bh_quietbox_2:
+        entries:
+          - batch_size: 1
+            seq_len: 128
+            status: active
+            perf:
+              # Measured in CI run 49932562555 (2026-12-17).
+              prefill_time_to_first_token: 119.9
+              decode_t/s: 25.70
+              decode_t/s/u: 25.70
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 4096
+            status: active
+            perf:
+              prefill_time_to_first_token: 2030.0
+              decode_t/s: 18.13
+              decode_t/s/u: 18.13
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 8192
+            status: active
+            perf:
+              prefill_time_to_first_token: 4620.0
+              decode_t/s: 18.01
+              decode_t/s/u: 18.01
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 16384
+            status: active
+            perf:
+              prefill_time_to_first_token: 9470.0
+              decode_t/s: 17.87
+              decode_t/s/u: 17.87
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 32768
+            status: active
+            perf:
+              prefill_time_to_first_token: 19960.0
+              decode_t/s: 17.57
+              decode_t/s/u: 17.57
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 65536
+            status: active
+            perf:
+              prefill_time_to_first_token: 44160.0
+              decode_t/s: 17.1
+              decode_t/s/u: 17.1
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 131072
+            status: active
+            perf:
+              prefill_time_to_first_token: 77610.0
+              decode_t/s: 16.65
+              decode_t/s/u: 16.65
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 262144
+            status: active
+            perf:
+              prefill_time_to_first_token: 286340.0
+              decode_t/s: 14.67
+              decode_t/s/u: 14.67
+              tolerance: 0.2
+            accuracy: {}
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          # accuracy_512 (text_demo.py): Qwen3.8-27B measured 95.90 / 100.00 (TP=8 Galaxy column, 2026-12-16); TP=4 not measured at 512.
+          - batch_size: 1
+            seq_len: 512
+            status: active
+            perf: {}
+            accuracy:
+              top1: 94
+              top5: 99
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          # Qwen3.8-27B measured 95.31 / 100.00 on bh_quietbox_2 (TP=4, CI run 49932562555, 2026-12-17) and 95.90 / 100.00 on a Galaxy column (TP=8).
+          - batch_size: 1
+            seq_len: 1024
+            status: active
+            perf: {}
+            accuracy:
+              top1: 94
+              top5: 99
+            owner_id: U08HL8X1ECD # Aniruddha Tupe
+            team: models
+          - batch_size: 1
+            seq_len: 2770
+            status: TODO
+            perf: {}
+            accuracy: {}
+            note: "TODO gap seeded from run 103674493962; populate measured targets."
   qwq-32b:
     aliases: ["QwQ-32B", "Qwen/QwQ-32B"]
     skus:

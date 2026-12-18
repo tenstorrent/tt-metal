@@ -5,7 +5,7 @@
 
 The two MLA call sites of Kimi K3.1 and GLM-5.3 at production precision, the whole box as a 1x4 ring:
   qstem     forward direction in q-stem mode: the unsplit q_b_proj output (1, 1, S, Hl*(K+R)) per device through the
-            exchange and wkv_b1 (bfloat16) in one call, the caller's resources, prefix in L1 (DRAM above 40 MiB, as
+            exchange and wkv_b1 (bfloat16) in one call, the caller's ready_semaphore, prefix in L1 (DRAM above 40 MiB, as
             the model places it), rope_seq in DRAM.
   converse  the converse direction: sparse_sdpa's output (1, H, T, 512) per device through wkv_b2 (bfloat8_b) and the
             exchange back to heads.
@@ -38,6 +38,7 @@ from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to
     KIMI,
     MESH,
     compute_config,
+    make_ready_semaphore,
     qstem_inputs,
     qstem_reference,
     qstem_to_mesh,
@@ -243,11 +244,11 @@ def test_qstem_perf(mesh_device, case_name, input_buffer, topology):
         qk_rope_head_dim=shape[2],
         topology=TOPOLOGY[topology],
     )
-    resources = ttnn.experimental.all_to_all_matmul_resources(q_tt, w_tt, **kw)
+    sem = make_ready_semaphore(mesh_device)
 
     def run_once():
         return ttnn.experimental.all_to_all_matmul(
-            q_tt, w_tt, resources=resources, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
+            q_tt, w_tt, ready_semaphore=sem, rope_memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw
         )
 
     def check(prefix, rope_seq, tag):
@@ -312,10 +313,10 @@ def test_converse_perf(mesh_device, case_name, input_buffer, topology):
         out_dim=1,
         topology=TOPOLOGY[topology],
     )
-    resources = ttnn.experimental.all_to_all_matmul_resources(attn_tt, w_tt, **kw)
+    sem = make_ready_semaphore(mesh_device)
 
     def run_once():
-        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, resources=resources, **kw)
+        return ttnn.experimental.all_to_all_matmul(attn_tt, w_tt, ready_semaphore=sem, **kw)
 
     def check(out, tag):
         for r, t in enumerate(ttnn.get_device_tensors(out)):

@@ -122,8 +122,8 @@ def _k31_stage(layout, rank, first_layer, count, base_addr):
     }
 
 
-def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda):
-    """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs)."""
+def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=False):
+    """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs) (+ DFlash2)."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
 
@@ -181,6 +181,16 @@ def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda):
         stage_layouts=stage_layouts,
         layer_rows=_K31_MLA_ROWS,
         kda=kda_spec,
+        dflash_spec=kv_chunk_table.dflash_mla_spec(
+            num_layers=5,
+            latent_dim=576,
+            stage_layout=[_k31_stage(layout, 1, 7, 5, 0x5000_0000)],
+            tp_deduped=layout.tp_deduped,
+            sliding_window=1024,
+        )
+        if snapshot
+        else None,
+        dflash_first_layer=7,
         **index_kwargs,
     )
     return ttnn.experimental.disaggregation.import_from_protobuf_file(path)
@@ -196,12 +206,14 @@ def _config_contents(table, config_id):
                 (
                     loc.noc_addr,
                     loc.size_bytes,
-                    tuple(
-                        (repr(fid), table.get_host(fid))
-                        for fid in table.get_device_group(loc.device_group_index).fabric_node_ids
-                    )
-                    if loc.size_bytes
-                    else (),
+                    (
+                        tuple(
+                            (repr(fid), table.get_host(fid))
+                            for fid in table.get_device_group(loc.device_group_index).fabric_node_ids
+                        )
+                        if loc.size_bytes
+                        else ()
+                    ),
                 )
                 for loc in table.lookup_range(layer, 0, cfg.max_sequence_length, slot, config_id)
             ]
@@ -214,6 +226,30 @@ def _config_contents(table, config_id):
         cfg.tensor_type,
     )
     return geometry, rows
+
+
+@pytest.mark.parametrize("layout", _K31_LAYOUTS)
+def test_k31_dflash_snapshot_addresses(tmp_path, monkeypatch, layout):
+    verifier = _k31_table(tmp_path, monkeypatch, layout, "verifier", index=True, kda=True)
+    table = _k31_table(tmp_path, monkeypatch, layout, "dflash", index=True, kda=True, snapshot=True)
+    assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01", "02", "03", "dflash_latent"]
+    for i in range(4):
+        assert _config_contents(table, i) == _config_contents(verifier, i)
+
+    geometry, rows = _config_contents(table, 4)
+    # One 32-token block contains 18 BFP8 tiles (576 / 32).
+    block_bytes = 18 * 1088
+    assert geometry == (12, 1024, 2, 32, block_bytes, ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot)
+    source = ((repr(ttnn.FabricNodeId(ttnn.MeshId(1), 0)), "host-0abc0001"),)
+    for slot in range(2):
+        for layer in range(7, 12):
+            blocks = rows[layer, slot]
+            assert len(blocks) == 32
+            for block, loc in enumerate(blocks):
+                # The ring interleaves pages across 8 banks in slot, layer, block order.
+                page = (slot * 5 + layer - 7) * 32 + block
+                address = ((page % 8) << 32) | (0x5000_0000 + page // 8 * block_bytes)
+                assert loc == (address, block_bytes, source)
 
 
 @pytest.mark.parametrize("layout", _K31_LAYOUTS)
@@ -360,6 +396,75 @@ def test_kimi_k3_kda_slab_must_match_the_geometry(
         re.escape(f"slab holds (24, 128, 128) per layer but the geometry stores ({stored_heads}, 128, 128)"),
     ):
         build(stored_heads=24)
+
+
+def test_dflash_latent_forwards_non_default_chunk_size_global(tmp_path, monkeypatch):
+    """dflash_latent must forward chunk_size_global (e.g. 2560 on 4x4) to the block-cyclic table walk
+    instead of falling back to PREFILL_CHUNK_TOKENS (5120)."""
+    kvpe = SimpleNamespace(shape=(1, 1, 1280, 576), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x10000)
+    fnids = [[ttnn.FabricNodeId(ttnn.MeshId(0), r * 4 + c) for c in range(4)] for r in range(4)]
+    kvpe_layout = [
+        {
+            "rank": 0,
+            "first_layer": 0,
+            "count": 1,
+            "base_addr": 0x10000,
+            "num_banks": 8,
+            "host_tag": 0xABC,
+            "fnids": fnids,
+        }
+    ]
+    dflash_layout = [
+        {
+            "rank": 0,
+            "first_layer": 1,
+            "count": 2,
+            "base_addr": 0x20000,
+            "num_banks": 8,
+            "host_tag": 0xABC,
+            "fnids": fnids,
+        }
+    ]
+    dflash_spec = kv_chunk_table.dflash_mla_spec(
+        num_layers=2, latent_dim=576, stage_layout=dflash_layout, tp_deduped=True
+    )
+
+    seen_calls = []
+    real_populate = kv_chunk_table.populate_kv_chunk_address_table_block_cyclic
+
+    def spy_populate(**kwargs):
+        seen_calls.append(kwargs)
+        return real_populate(**kwargs)
+
+    monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_block_cyclic", spy_populate)
+    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+
+    chunk_size_global = 2560
+    seq_len = 20_480  # 8 x 2560, bank-aligned for 4x4 TP-deduped
+    path = kv_chunk_table._build_and_serialize_merged_kv_chunk_table(
+        mesh_device=None,
+        caches=[("kvpe", kvpe), ("dflash_latent", dflash_spec)],
+        seq_len=seq_len,
+        num_layers=1,
+        mesh_shape=(4, 4),
+        sp_axis=0,
+        tp_axis=1,
+        num_users=1,
+        path=str(tmp_path / "dflash_latent_4x4.pb"),
+        stage_layouts=[kvpe_layout],
+        chunk_size_global=chunk_size_global,
+        dflash_first_layer=1,
+    )
+    assert len(seen_calls) == 2
+    assert all(call["chunk_size_global"] == chunk_size_global for call in seen_calls)
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
+    cfg_id = table.config_id_of(kv_chunk_table.DFLASH_LATENT_CONFIG_NAME)
+    # On 4x4 (SP=4, TP=4, chunk=2560): chunk_local=640, tp_width=160. Token 640 belongs to SP row 1, col 0 -> chip 4.
+    # With the buggy 5120 fallback (chunk_local=1280, tp_width=320), token 640 would have landed on SP row 0, col 2 (chip 2).
+    loc = table.lookup(1, 640, 0, cfg_id)
+    group = table.get_device_group(loc.device_group_index)
+    assert [repr(fid) for fid in group.fabric_node_ids] == [repr(ttnn.FabricNodeId(ttnn.MeshId(0), 4))]
 
 
 @pytest.mark.parametrize(

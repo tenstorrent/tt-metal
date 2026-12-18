@@ -407,6 +407,9 @@ class RunTimeOptions {
     // Enable channel trimming resource usage capture
     bool enable_channel_trimming_capture = false;
 
+    // Fabric routers log each channel's progress to L1
+    bool enable_fabric_channel_progress_log = false;
+
     // Path to channel trimming profile YAML for import-driven router construction
     std::string fabric_trimming_profile_path;
 
@@ -458,6 +461,9 @@ class RunTimeOptions {
     // Disable dispatch telemetry
     bool dispatch_telemetry_disabled = false;
 
+    // TT_METAL_WORKLOAD_FAN_OUT: write all devices in one parallel_for on the dispatch pool
+    bool workload_fan_out = false;
+
     // Using MGD 2.0 syntax for mesh graph descriptor
     bool use_mesh_graph_descriptor_2_0 = false;
 
@@ -488,9 +494,9 @@ class RunTimeOptions {
     // To be used for NUMA node based thread binding
     bool numa_based_affinity = false;
 
-    // Fabric router sync timeout configuration (in milliseconds)
+    // Fabric pre-router-sync barrier timeout configuration (in milliseconds)
     // If not set, fabric code will use its own default
-    std::optional<uint32_t> fabric_router_sync_timeout_ms = std::nullopt;
+    std::optional<uint32_t> fabric_pre_router_sync_barrier_timeout_ms = std::nullopt;
 
     // User override for fabric kernel compiler optimization level
     // If not set, automatic selection is used (O3 when VC1 inactive, Os when VC1 active)
@@ -1076,6 +1082,11 @@ public:
     bool get_enable_channel_trimming_capture() const { return enable_channel_trimming_capture; }
     void set_enable_channel_trimming_capture(bool enable) { enable_channel_trimming_capture = enable; }
 
+    // If true, fabric routers store each channel's progress (slot pointers and counts) into a block in their leftover
+    // L1, for the fabric debug visualizer to read
+    bool get_enable_fabric_channel_progress_log() const { return enable_fabric_channel_progress_log; }
+    void set_enable_fabric_channel_progress_log(bool enable) { enable_fabric_channel_progress_log = enable; }
+
     // Channel trimming profile import path
     bool has_fabric_trimming_profile() const { return !fabric_trimming_profile_path.empty(); }
     const std::string& get_fabric_trimming_profile_path() const { return fabric_trimming_profile_path; }
@@ -1189,6 +1200,7 @@ public:
     uint32_t get_dispatch_progress_update_ms() const { return dispatch_progress_update_ms; }
 
     bool get_dispatch_telemetry_disabled() const { return dispatch_telemetry_disabled; }
+    bool get_workload_fan_out() const { return workload_fan_out; }
 
     // Mesh graph descriptor version accessor
     bool get_use_mesh_graph_descriptor_2_0() const { return use_mesh_graph_descriptor_2_0; }
@@ -1211,7 +1223,9 @@ public:
 
     uint32_t get_quasar_noc_api_version() const { return quasar_noc_api_version; }
 
-    std::optional<uint32_t> get_fabric_router_sync_timeout_ms() const { return fabric_router_sync_timeout_ms; }
+    std::optional<uint32_t> get_fabric_pre_router_sync_barrier_timeout_ms() const {
+        return fabric_pre_router_sync_barrier_timeout_ms;
+    }
 
     std::optional<tt_metal::KernelBuildOptLevel> get_fabric_kernel_opt_level() const { return fabric_kernel_opt_level; }
     void set_fabric_kernel_opt_level(std::optional<tt_metal::KernelBuildOptLevel> opt_level) {
