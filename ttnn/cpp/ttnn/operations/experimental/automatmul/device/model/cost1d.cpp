@@ -398,9 +398,11 @@ bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: No
 //     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
 //     zones) and 775 before.
 bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
-// FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass before the in1 wait (simulate's t_mm). Debug hook 1D_TRAOV: "0" the
-// block from the later of in0 and in1 (A / B only)
-bool traov_enabled() { return debug::get_or("1D_TRAOV", "1") != "0"; }
+// FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass before the in1 wait (simulate's t_mm). HELD: debug hook 1D_TRAOV=1
+// opts in (A / B only). It moves QB2 tra_m32 prep pcn 2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1, measured a tie over the dies
+// (291729: d0 +0.01 %, d1 +0.31 %, d2 -0.15 %, d3 -0.19 %) and it prices pcn 1 5 % under its measured time: pcn 1's
+// late readers (the door's per-reader service order, PLN-4 / PLN3-1) are not priced yet, so the term lands with them
+bool traov_enabled() { return debug::get_or("1D_TRAOV", "0") == "1"; }
 
 // FIT2c (DESIGN.md 2.48): the 1D TDP activity of every plan at its FPU duty (clk::duty_k, the il table). Debug hook 1D_DUTY
 // (_debug.py): "0" prices the form before FIT2c, il at its duty and every other plan at full activity x power_ratio
