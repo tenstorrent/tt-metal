@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/compute/bcast.h"
+#include "api/compute/common.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/eltwise_unary/recip.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reduce.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/tilize.h"
+#include "common.hpp"
+
+namespace pf {
+ALWI void configure(uint32_t a, uint32_t b, uint32_t out) {
+    reconfig_data_format(a, b);
+    pack_reconfig_data_format(out);
+}
+
+template <uint32_t In, uint32_t Out, uint32_t Width, uint32_t Height = 1>
+ALWI void tilize_rows() {
+    configure(In, In, Out);
+    tilize_init(In, Width, Out);
+    cb_reserve_back(Out, Width * Height);
+    for (uint32_t i = 0; i < Height; ++i) {
+        cb_wait_front(In, Width);
+        tilize_block(In, Width, Out, 0, i * Width);
+        cb_pop_front(In, Width);
+    }
+    tilize_uninit(In, Out);
+    cb_push_back(Out, Width * Height);
+    cb_wait_front(Out, Width * Height);
+}
+
+template <uint32_t Out, uint32_t N = 1>
+ALWI void pack_result() {
+    tile_regs_commit();
+    tile_regs_wait();
+    for (uint32_t i = 0; i < N; ++i) {
+        pack_tile(i, Out);
+    }
+    tile_regs_release();
+}
+
+#ifdef TRISC_MATH
+inline void blend() {
+    // Two SFPU registers span four rows of each 16-wide face. Rows
+    // h*4 and h*4+1 hold two adjacent queries for index head h.
+#pragma GCC unroll 2
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[32]);
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[2]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[34]) + v;
+        v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[4]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[36]) + v;
+        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[6]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[38]) + v;
+        sfpi::dst_reg++;
+    }
+}
+#endif
+
+ALWI void rank_scores(uint32_t count) {
+    tilize_rows<IQ_RM, IQ, 4>();
+    cb_wait_front(WEIGHTS, 1);
+    for (uint32_t k = 0; k < count; k += 32) {
+        tilize_rows<IK_RM, IK, 4>();
+        configure(IK, IQ, LOGITS);
+        cb_reserve_back(LOGITS, 1);
+        tile_regs_acquire();
+        matmul_init(IQ, IK, 1);
+        for (uint32_t d = 0; d < 4; ++d) {
+            matmul_tiles(IQ, IK, d, d, 0);
+        }
+        copy_init(WEIGHTS);
+        copy_tile(WEIGHTS, 0, 1);
+        binop_with_scalar_tile_init();
+        MATH((_llk_math_eltwise_unary_sfpu_params_(blend, 0, VectorMode::R)));
+        pack_result<LOGITS>();
+        cb_push_back(LOGITS, 1);
+        cb_pop_front(IK, 4);
+    }
+    cb_pop_front(WEIGHTS, 1);
+    cb_pop_front(IQ, 4);
+}
+
+ALWI void qk(uint32_t n) {
+    tilize_rows<Q_RM, Q, 8>();
+    cb_wait_front(MASK, 1);
+    cb_reserve_back(SCORES, 64);
+    for (uint32_t i = 0; i < n; ++i) {
+        tilize_rows<DATA, K_T, 8>();
+        configure(K_T, Q, SCORES);
+        tile_regs_acquire();
+        matmul_init(Q, K_T, 1);
+        for (uint32_t k = 0; k < 8; ++k) {
+            matmul_tiles(Q, K_T, k, k, 0);
+        }
+        if (i + 1 == n) {
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK);
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(MASK, 0, 0);
+        }
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, 0x3d800000);
+        pack_result<SCORES>();
+        cb_pop_front(K_T, 8);
+    }
+    // A full CB cycle per query. Only n occupied tiles are reduced.
+    cb_push_back(SCORES, 64);
+    cb_pop_front(Q, 8);
+    cb_pop_front(MASK, 1);
+}
+
+ALWI void softmax(uint32_t n) {
+    cb_wait_front(SCORES, 64);
+    configure(SCORES, ONES, MAXIMUM);
+    cb_reserve_back(MAXIMUM, 1);
+    tile_regs_acquire();
+    reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(SCORES, ONES, MAXIMUM);
+    for (uint32_t i = 0; i < n; ++i) {
+        reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(SCORES, ONES, i, 0, 0);
+    }
+    reduce_uninit(SCORES);
+    pack_result<MAXIMUM>();
+    cb_push_back(MAXIMUM, 1);
+
+    cb_wait_front(MAXIMUM, 1);
+    configure(SCORES, MAXIMUM, PROBS);
+    cb_reserve_back(PROBS, 64);
+    sub_bcast_cols_init(SCORES, MAXIMUM);
+    exp_tile_init();
+    for (uint32_t i = 0; i < n; ++i) {
+        tile_regs_acquire();
+        sub_tiles_bcast_cols(SCORES, MAXIMUM, i, 0, 0);
+        exp_tile(0, VectorMode::R);
+        pack_result<PROBS>();
+    }
+    cb_push_back(PROBS, 64);
+    cb_pop_front(SCORES, 64);
+    cb_pop_front(MAXIMUM, 1);
+    cb_wait_front(PROBS, 64);
+    configure(ONES, PROBS, INV);
+    cb_reserve_back(INV, 1);
+    tile_regs_acquire();
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(PROBS, ONES, INV);
+    for (uint32_t i = 0; i < n; ++i) {
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(PROBS, ONES, i, 0, 0);
+    }
+    reduce_uninit(PROBS);
+    recip_tile_init();
+    recip_tile(0);
+    pack_result<INV>();
+    cb_push_back(INV, 1);
+}
+
+ALWI void pv(uint32_t n) {
+    for (uint32_t base = 0; base < n; base += 8) {
+        tilize_rows<DATA, TILES, 8, 8>();
+        const auto active = base + 8 <= n ? 8 : n - base;
+        if (base) {
+            cb_wait_front(SUMS, 8);
+        }
+        cb_reserve_back(SUMS, 8);
+        for (uint32_t col = 0; col < 8; col += 4) {
+            tile_regs_acquire();
+            if (base) {
+                configure(SUMS, SUMS, SUMS);
+                copy_init(SUMS);
+                for (uint32_t d = 0; d < 4; ++d) {
+                    copy_tile(SUMS, col + d, d);
+                }
+            }
+            configure(TILES, PROBS, SUMS);
+            matmul_init(PROBS, TILES);
+            for (uint32_t j = 0; j < active; ++j) {
+                for (uint32_t d = 0; d < 4; ++d) {
+                    matmul_tiles(PROBS, TILES, base + j, 8 * j + col + d, d);
+                }
+            }
+            pack_result<SUMS, 4>();
+        }
+        if (base) {
+            cb_pop_front(SUMS, 8);
+        }
+        cb_push_back(SUMS, 8);
+        cb_pop_front(TILES, 64);
+    }
+    cb_pop_front(PROBS, 64);
+    cb_wait_front(SUMS, 8);
+    cb_wait_front(INV, 1);
+    configure(SUMS, INV, OUT);
+    cb_reserve_back(OUT, 8);
+    mul_bcast_cols_init(SUMS, INV);
+    for (uint32_t col = 0; col < 8; col += 4) {
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < 4; ++d) {
+            mul_tiles_bcast_cols(SUMS, INV, col + d, 0, d);
+        }
+        pack_result<OUT, 4>();
+    }
+    cb_push_back(OUT, 8);
+    cb_pop_front(SUMS, 8);
+    cb_pop_front(INV, 1);
+}
+}  // namespace pf
+
+void kernel_main() {
+    using namespace pf;
+    compute_kernel_hw_startup(Q_RM, Q);
+    uint32_t start = 0;
+    UNPACK(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(start = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    const auto id = get_arg_val<uint32_t>(0);
+    cb_wait_front(ONES, 1);
+    for (uint32_t i = id * 2; i < TOKENS; i += 2 * WORKERS) {
+        const auto nr = rows(i);
+        if (start + i + nr > TOP) {
+            rank_scores(start + i + nr);
+        }
+        for (uint32_t r = 0; r < nr; ++r) {
+            const auto n = index_tiles(length(start + i + r + 1));
+            qk(n);
+            softmax(n);
+            pv(n);
+        }
+    }
+}

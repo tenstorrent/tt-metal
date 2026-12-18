@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Device-only tests invoked through the parent model's committed job runner."""
+
+import argparse
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+from ....reference.fp32 import Checkpoint, snapshot_path
+from ..check import compare, extend, projections
+from . import bind
+
+
+def run(mesh, prefix, tokens, block, data, w, gold, repeats):
+    q, kv, iq, ik, mix = data
+    end = prefix + tokens
+    kv = extend(kv, end)
+    ik = extend(ik, end)
+    live = torch.arange(prefix, end)
+    sample = live % len(q)
+    print("prefix", prefix, "tokens", tokens, "block", block, "synthetic after", len(q))
+    host = torch.cat(
+        [
+            q[sample].reshape(tokens, 4, 1024),
+            torch.cat([kv[live], F.pad(iq[sample].flatten(1), (0, 64)), ik[live], F.pad(mix[sample], (0, 60))], dim=1)[
+                :, None, :
+            ].expand(-1, 4, -1),
+        ],
+        -1,
+    )
+    host = host.transpose(0, 1).reshape(4 * tokens, 2304).contiguous().bfloat16()
+    n = -(-end // block)
+    permutation = torch.randperm(n)
+    slots = (permutation[:, None] * block + torch.arange(block)).flatten()
+    pos = torch.zeros(1, 16, dtype=torch.int32)
+    pos[0, 0] = prefix
+    table = F.pad(permutation, (0, -n % 16)).int()[None]
+    cache = torch.full((n * block, 512), torch.nan, dtype=torch.bfloat16)
+    keys = torch.full((n * block, 128), torch.nan, dtype=torch.bfloat16)
+    cache[slots[:prefix]] = kv[:prefix].bfloat16()
+    keys[slots[:prefix]] = ik[:prefix].bfloat16()
+
+    def upload(x, shard=False):
+        return ttnn.from_torch(
+            x,
+            device=mesh,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16 if x.dtype == torch.bfloat16 else ttnn.int32,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh),
+        )
+
+    inputs = upload(host, True)
+    out = upload(torch.full((tokens, 1024), torch.nan, dtype=torch.bfloat16))
+    state = [upload(x) for x in (pos, table, cache, keys)]
+    selected = upload(torch.full((tokens, 2048), -1, dtype=torch.int32))
+    op = bind(mesh, inputs, out, *state, block, selected=selected)
+    op()
+
+    def read():
+        return torch.cat([ttnn.to_torch(t).float().reshape(tokens, 4, 256) for t in ttnn.get_device_tensors(out)], 1)
+
+    got = read()
+    ids = [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(selected)]
+    assert all(torch.equal(ids[0], rank) for rank in ids[1:])
+    cache[slots[live]] = kv[live].bfloat16()
+    keys[slots[live]] = ik[live].bfloat16()
+    for actual, target in zip(state[2:], (cache, keys)):
+        for t in ttnn.get_device_tensors(actual):
+            torch.testing.assert_close(ttnn.to_torch(t), target, rtol=0, atol=0, equal_nan=True)
+    print("caches match")
+    assert got.isfinite().all()
+    checks = sorted(
+        set(
+            [
+                0,
+                tokens // 2,
+                tokens - 1,
+                *[i for i in (1, 2, 31, 32, 220, 255, 256, 511, 512, 2047 - prefix, 2048 - prefix) if 0 <= i < tokens],
+            ]
+        )
+    )
+    ok = True
+    for i in checks:
+        p = prefix + i
+        row = sample[i]
+        context = kv[: p + 1]
+        if p >= 2048:
+            loc = ids[0][i]
+            assert len(loc.unique()) == 2048 and 0 <= loc.min() and loc.max() <= p
+            scores = (
+                mix[row].bfloat16().float() @ (iq[row].bfloat16().float() @ ik[: p + 1].bfloat16().float().T).relu()
+            )
+            best = scores.argsort(descending=True, stable=True)[:2048]
+            overlap = int(torch.isin(loc, best).sum())
+            print("position", p, "index overlap", overlap, "selected head", loc[:5].tolist())
+            ok &= overlap >= 2044
+            context = kv[best]
+        k, v = context.bfloat16().float().chunk(2, -1)
+        expected = ((q[row].bfloat16().float() @ k.T) / 16).softmax(-1) @ v
+        ok &= compare(f"position {p} heads", got[i], expected)
+        if p < len(q):
+            ok &= compare(
+                f"position {p} projected", F.linear(got[i].flatten(), w("wo.weight")), gold["attention_output"][p]
+            )
+    assert ok
+    if repeats:
+        ttnn.synchronize_device(mesh)
+        before = time.perf_counter()
+        for _ in range(repeats):
+            op()
+        ttnn.synchronize_device(mesh)
+        dt = (time.perf_counter() - before) / repeats
+        print(f"prefill DSA {dt*1e3:.4f} ms, {dt*1e6/tokens:.4f} us/token with index readback enabled")
+        torch.testing.assert_close(read(), got, rtol=0, atol=0)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("goldens", type=Path)
+    parser.add_argument("--layer", type=int, default=5)
+    parser.add_argument("--prefix", type=int, nargs="+", default=[0, 2027, 4096, 32768])
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--block", type=int, default=32)
+    a = parser.parse_args()
+    torch.set_num_threads(4)
+    torch.manual_seed(30)
+    ckpt = Checkpoint(snapshot_path())
+    gold = torch.load(a.goldens / f"layer_{a.layer:02d}.pt", map_location="cpu", weights_only=True)
+
+    def w(k):
+        return ckpt(f"layers.{a.layer}.attention." + k)
+
+    tensors = projections(gold["attention_input"], w)
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        for p in a.prefix:
+            run(mesh, p, a.tokens, a.block, tensors, w, gold, a.repeats)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

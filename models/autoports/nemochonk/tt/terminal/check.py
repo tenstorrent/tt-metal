@@ -90,9 +90,12 @@ def main():
     p.add_argument("--positions", type=int, nargs="+", default=[0, 17, 235, 511])
     p.add_argument("--batches", type=int, nargs="+", default=[1, 16])
     p.add_argument("--readers", type=int, default=4)
+    p.add_argument("--feedback", action="store_true")
     p.add_argument("--tp-embedding", action="store_true")
     p.add_argument("--part", choices=["embedding", "head", "both"], default="both")
     a = p.parse_args()
+    if a.feedback and a.part != "both":
+        p.error("--feedback needs both endpoints")
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
 
@@ -117,7 +120,8 @@ def main():
                     start = torch.arange(16) * 16384
                     check_embedding(mesh, embed, start, table)
                     check_embedding(mesh, embed, (start + 16383).flip(0), table)
-            del embed
+            if not a.feedback:
+                del embed
         if a.part != "embedding":
             print("upload head", flush=True)
             head = Head(mesh, ckpt, a.readers)
@@ -131,6 +135,11 @@ def main():
                             first = actual[0].clone()
                         else:
                             assert torch.equal(first, actual[0]), "batch changed the first row"
+            if a.feedback:
+                from .feedback import validate
+
+                for batch in a.batches:
+                    validate(mesh, head, embed, last, table, batch)
     finally:
         ttnn.close_mesh_device(mesh)
 

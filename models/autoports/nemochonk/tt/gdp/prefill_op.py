@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Chunked GDP for a single causal prefill sequence across four ranks."""
+
+import ttnn
+
+from .op import BF16, FP32, HERE
+from .prefill_cases import masks
+
+
+def constants(mesh):
+    data = masks().reshape(5, 2, 16, 2, 16).transpose(2, 3).reshape(5, 1024)
+    return ttnn.from_torch(
+        data.contiguous(),
+        device=mesh,
+        dtype=BF16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+
+
+def core_set(cores):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+
+
+def cb(grid, ids, n, dtype=FP32):
+    size = 4096 if dtype == FP32 else 2048
+    return ttnn.CBDescriptor(
+        total_size=n * size,
+        core_ranges=grid,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size) for i in ids],
+    )
+
+
+def compute_config(exact):
+    config = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for idx in exact:
+        modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    vector = getattr(ttnn, "VectorUnpackToDestMode", None) or getattr(
+        ttnn._ttnn.program_descriptor, "VectorUnpackToDestMode", None
+    )
+    config.unpack_to_dest_mode = vector(modes) if vector else modes
+    return config
+
+
+def stage(mesh, packed, history, state, projected, result, mask, rows, groups=8, excluded=None):
+    """Return kernels, CBs and semaphores. Projected rows are ready at launch.
+
+    Per rank the row-major BF16 projected/result tensors have shapes
+    [rows*6,784] and [rows*6,64]. History, state and packed weights follow
+    the single-row decode layout. Use one invocation per contiguous sequence.
+    """
+    assert rows > 0 and groups >= 1
+    blocks = (rows + 7) // 8
+    shape = mesh.compute_with_storage_grid_size()
+    slots = [ttnn.CoreCoord(x, y) for y in range(shape.y) for x in range(shape.x)]
+    if excluded is not None:
+        slots = [c for c in slots if not excluded.contains(c)]
+    groups = min(groups, blocks, 12, len(slots) // 6 - 1)
+    assert groups >= 1
+    # Use contiguous heads within each worker group.
+    scans = slots[:6]
+    preparers = slots[6 : 6 + 6 * groups]
+    pg = core_set(preparers)
+    sg = core_set(scans)
+    combined = core_set(scans + preparers)
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=combined, initial_value=0) for i in (3, 4)]
+    cbs = [
+        cb(combined, [20, 21], 26),  # two incoming chunks, common address on every worker
+        cb(pg, [22], 13),
+        cb(pg, [23], 3, BF16),
+        cb(pg, [24], 4, BF16),
+        cb(pg, [25], 11, BF16),
+        cb(pg, [26], 8),
+        cb(pg, [27], 8),
+        cb(pg, [28], 5, BF16),
+        cb(pg, [29], 5, BF16),
+        cb(pg, [30], 1, BF16),
+        cb(pg, [31], 1),
+        cb(pg, [32], 1),
+        cb(pg, [33], 4),
+        cb(pg, [34], 2),
+        cb(pg, [35], 2),
+        cb(pg, [36], 4),
+        cb(pg, [37], 2),
+        cb(pg, [38], 1),
+        cb(pg, [39], 1),
+        cb(sg, [22, 23], 8),
+        cb(sg, [24, 25], 16),
+        cb(sg, [26], 8),
+        cb(sg, [27], 2, BF16),
+        cb(sg, [28], 2),
+        cb(sg, [29], 1),
+        cb(sg, [30], 1, BF16),
+        cb(sg, [31], 1),
+        cb(sg, [32], 4, BF16),
+        cb(sg, [33], 2),
+        cb(sg, [34], 3, BF16),
+    ]
+
+    def kernel(name, config, tensors, extra):
+        is_prep = name.startswith("prepare")
+        cta = [groups]
+        for t in tensors:
+            cta.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+        rt = ttnn.RuntimeArgs()
+        for i, c in enumerate(preparers if is_prep else scans):
+            rt[c.x][c.y] = [*(t.buffer_address() for t in tensors), *extra(i % 6, i // 6)]
+        return ttnn.KernelDescriptor(
+            kernel_source=str(HERE / "prefill" / (name + ".cpp")),
+            core_ranges=pg if is_prep else sg,
+            compile_time_args=cta,
+            runtime_args=rt,
+            config=config,
+        )
+
+    def xy(core):
+        p = mesh.worker_core_from_logical_core(core)
+        return [p.x, p.y]
+
+    def peers(h, group):
+        result = [h, blocks]
+        for c in preparers[h::6]:
+            x, y = xy(c)
+            result.append(x << 16 | y)
+        return result
+
+    kernels = [
+        kernel(
+            "prepare_read", ttnn.ReaderConfigDescriptor(), [packed, history, projected, mask], lambda h, g: [h, g, rows]
+        ),
+        kernel("prepare", compute_config([36]), [], lambda h, g: [(blocks + groups - 1 - g) // groups]),
+        kernel("prepare_write", ttnn.WriterConfigDescriptor(), [], lambda h, g: [g, blocks, *xy(scans[h])]),
+        kernel("scan_read", ttnn.ReaderConfigDescriptor(), [packed, state], peers),
+        kernel("scan", compute_config([21, 23, 25]), [], lambda h, g: [blocks]),
+        kernel(
+            "scan_write", ttnn.WriterConfigDescriptor(), [state, history, projected, result], lambda h, g: [h, rows]
+        ),
+    ]
+    return kernels, cbs, sems

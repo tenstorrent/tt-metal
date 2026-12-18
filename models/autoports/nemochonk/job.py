@@ -58,11 +58,16 @@ def main():
                 if time.monotonic() - start > a.timeout or time.time() - log.stat().st_mtime > a.stall:
                     print(now(), "watchdog", file=jobs)
                     try:
-                        sp.run(
-                            [sys.executable, "tools/tt-triage.py"], timeout=30, stdout=out, stderr=sp.STDOUT, env=env
-                        )
+                        diag = sp.Popen([sys.executable, "tools/tt-triage.py"], stdout=out, stderr=sp.STDOUT, env=env)
+                        diag.wait(timeout=30)
                     except sp.TimeoutExpired:
                         print("triage timed out", file=jobs)
+                        # A power-state ioctl can block until the holder exits.
+                        diag.kill()
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.wait()
+                        diag.wait(timeout=30)
                     break
                 time.sleep(1)
         finally:

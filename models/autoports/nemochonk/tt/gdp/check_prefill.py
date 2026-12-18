@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check an eight-token chunked prefill step and both persistent states."""
+
+import argparse
+import os
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.fp32 import Checkpoint, snapshot_path
+from ..probe import traced_us
+from .cases import fixtures, parameters, state_tiles
+from .check import verify
+from .op import BF16, FP32, dram
+from .prefill_op import constants, stage
+
+
+def check(mesh, w, gold, start, rows, groups, timing):
+    print("start", start, "rows", rows, "groups", groups, flush=True)
+    p, h, s, y, nh, ns = fixtures(w, gold["attention_input"], range(start, start + rows))
+    packed = dram(mesh, parameters(w).chunk(4), BF16)
+    history = dram(mesh, [a.reshape(6, 2112) for a in h[0].chunk(4)], BF16)
+    state = dram(mesh, [state_tiles(a) for a in s[0].chunk(4)], FP32)
+    projected = dram(mesh, [a.reshape(-1, 784) for a in p.chunk(4, 1)], BF16)
+    output = dram(mesh, [torch.zeros(rows * 6, 64)] * 4, BF16)
+    mask = constants(mesh)
+    kernels, cbs, sems = stage(mesh, packed, history, state, projected, output, mask, rows, groups)
+    program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
+
+    def run():
+        ttnn.generic_op([packed, history, state, projected, mask, output], program)
+
+    run()
+    good = verify("history", history, nh[-1].bfloat16().float().chunk(4), 0)
+    good &= verify("state", state, [state_tiles(a) for a in ns[-1].chunk(4)], 0.03)
+    good &= verify("gated", output, y.chunk(4, 1), 0.04)
+    if not good:
+        actual = torch.cat([ttnn.to_torch(t).float().view(rows, 6, 64) for t in ttnn.get_device_tensors(output)], 1)
+        print("relative per row", ((actual - y).flatten(1).norm(dim=-1) / y.flatten(1).norm(dim=-1)).tolist()[:32])
+    if good and timing:
+        us = traced_us(mesh, run, group=2)
+        print(f"prefill GDP {rows} rows {us:.3f} us, {us/rows:.3f} us/token")
+    return good
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--layers", type=int, nargs="+", default=[0, 70])
+    p.add_argument("--rows", type=int, nargs="+", default=[128])
+    p.add_argument("--start", type=int, default=0)
+    p.add_argument("--groups", type=int, nargs="+", default=[8])
+    p.add_argument("--timing", action="store_true")
+    p.add_argument(
+        "--goldens",
+        type=Path,
+        default=Path(os.environ["TT_METAL_HOME"]) / "models/autoports/nemochonk/reference/_local/short",
+    )
+    args = p.parse_args()
+    torch.set_num_threads(2)
+    ckpt = Checkpoint(snapshot_path())
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    good = True
+    try:
+        for i in args.layers:
+            print("GDP mixer", i)
+            gold = torch.load(args.goldens / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
+
+            def w(k):
+                return ckpt(f"layers.{i}.attention." + k)
+
+            for rows in args.rows:
+                for groups in args.groups:
+                    good &= check(mesh, w, gold, args.start, rows, groups, args.timing)
+                    if not good:
+                        break
+                if not good:
+                    break
+            if not good:
+                break
+    finally:
+        ttnn.close_mesh_device(mesh)
+    assert good
+
+
+if __name__ == "__main__":
+    main()

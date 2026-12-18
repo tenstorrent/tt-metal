@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "common.hpp"
+
+namespace {
+constexpr uint32_t input = 20, payload = 21, initial = 22, original = 23, state = 24, exact = 25, final_state = 26;
+constexpr uint32_t gamma_w = 27, corrections = 28, square = 29, scaler = 30, statistic = 31, output = 32, gated = 33;
+
+// U = P + W S, query values have the opposite sign of the readout.
+ALWI void read_state(uint32_t prev) {
+    cb_wait_front(prev, 8);
+    cb_reserve_back(corrections, 2);
+    tile_regs_acquire();
+    reconfig_data_format_srca(payload);
+    copy_init(payload);
+    copy_tile(payload, 8, 0);
+    copy_tile(payload, 9, 1);
+    reconfig_data_format<SrcOrder::Reverse>(input, prev);
+    matmul_init(input, prev);
+    for (uint32_t k = 0; k < 4; ++k) {
+        for (uint32_t v = 0; v < 2; ++v) {
+            matmul_tiles(input, prev, k, 2 * k + v, v);
+        }
+    }
+    emit(corrections, 2);
+    cb_push_back(corrections, 2);
+    cb_pop_front(prev, 8);
+    cb_wait_front(corrections, 2);
+}
+
+// Carry S in fp32 between chunks. Decay and accumulation target full DST.
+ALWI void update_state(uint32_t prev, bool last) {
+    cb_wait_front(prev, 8);
+    uint32_t dest = last ? final_state : state;
+    cb_reserve_back(dest, 8);
+    if (!last) {
+        cb_reserve_back(exact, 8);
+    }
+    for (uint32_t k = 0; k < 4; ++k) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(prev);
+        copy_init(prev);
+        copy_tile(prev, 2 * k, 0);
+        copy_tile(prev, 2 * k + 1, 1);
+        copy_tile(payload, 12, 2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        mul_binary_tile(1, 2, 1);
+        reconfig_data_format<SrcOrder::Reverse>(input, corrections);
+        matmul_init(input, corrections);
+        matmul_tiles(input, corrections, k + 4, 0, 0);
+        matmul_tiles(input, corrections, k + 4, 1, 1);
+        emit(dest, 2);
+    }
+    cb_pop_front(prev, 8);
+    cb_push_back(dest, 8);
+    if (!last) {
+        cb_push_back(exact, 8);
+    }
+}
+
+ALWI void gate_output() {
+    cb_reserve_back(gated, 2);
+    tile_regs_acquire();
+    reconfig_data_format(corrections, input);
+    mul_init(corrections, input);
+    for (uint32_t i = 0; i < 2; ++i) {
+        mul_tiles(corrections, input, i, i + 10, i);
+    }
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0xbdb504f3);
+    mul_unary_tile(1, 0xbdb504f3);
+    emit(gated, 2);
+    cb_push_back(gated, 2);
+    cb_pop_front(corrections, 2);
+    cb_pop_front(input, 13);
+    cb_pop_front(payload, 13);
+    cb_wait_front(gated, 2);
+    inverse_norm<true, square, statistic, scaler>(gated, 0);
+    cb_reserve_back(output, 2);
+    tile_regs_acquire();
+    reconfig_data_format(gated, statistic);
+    mul_bcast_cols_init(gated, statistic);
+    for (uint32_t i = 0; i < 2; ++i) {
+        mul_tiles_bcast_cols(gated, statistic, i, 0, i);
+    }
+    reconfig_data_format_srca(gamma_w);
+    unary_bcast_init<BroadcastType::ROW>(gamma_w);
+    unary_bcast<BroadcastType::ROW>(gamma_w, 0, 2);
+    unary_bcast<BroadcastType::ROW>(gamma_w, 1, 3);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 0);
+    mul_binary_tile(1, 3, 1);
+    emit(output, 2);
+    cb_push_back(output, 2);
+    cb_pop_front(gated, 2);
+    cb_pop_front(statistic, 1);
+}
+}  // namespace
+
+void kernel_main() {
+    compute_kernel_hw_startup(input, initial, corrections);
+    uint32_t chunks = get_arg_val<uint32_t>(0);
+    cb_wait_front(scaler, 1);
+    cb_wait_front(gamma_w, 2);
+    for (uint32_t i = 0; i < chunks; ++i) {
+        cb_wait_front(input, 13);
+        cb_wait_front(payload, 13);
+        read_state(i ? state : initial);
+        update_state(i ? exact : original, i + 1 == chunks);
+        gate_output();
+    }
+    cb_pop_front(scaler, 1);
+    cb_pop_front(gamma_w, 2);
+}

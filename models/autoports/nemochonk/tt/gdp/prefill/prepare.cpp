@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "common.hpp"
+namespace {
+constexpr uint32_t payload = 22, taps = 24, raw = 25, activations = 26, vectors = 27, control = 28;
+constexpr uint32_t masks = 29, scaler = 30, sq = 31, stat = 32, unit = 33, power = 34, inverse = 35;
+constexpr uint32_t decays = 36, rates = 37, coeff = 38, beta = 39;
+
+ALWI void conv() {
+    cb_wait_front(raw, 11);
+    cb_reserve_back(activations, 8);
+    reconfig_data_format(raw, taps);
+    mul_init(raw, taps);
+    for (uint32_t t = 0; t < 8; ++t) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < 4; ++i) {
+            mul_tiles(raw, taps, t + i, i, i);
+        }
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        add_binary_tile(2, 3, 2);
+        add_binary_tile(0, 2, 0);
+        silu_tile_init();
+        silu_tile(0);
+        emit(activations, 1);
+    }
+    cb_push_back(activations, 8);
+    cb_pop_front(raw, 11);
+}
+
+ALWI void decay() {
+    cb_wait_front(control, 5);
+    cb_reserve_back(beta, 1);
+    tile_regs_acquire();
+    reconfig_data_format_srca(control);
+    copy_init(control);
+    copy_tile(control, 0, 0);
+    sigmoid_tile_init<false>();
+    sigmoid_tile<VectorMode::RC, false>(0);
+    emit(beta, 1);
+    cb_push_back(beta, 1);
+
+    cb_reserve_back(rates, 2);
+    tile_regs_acquire();
+    unary_bcast_init<BroadcastType::SCALAR>(control);
+    unary_bcast<BroadcastType::SCALAR>(control, 3, 2);
+    unary_bcast<BroadcastType::SCALAR>(control, 4, 3);
+    copy_init(control);
+    copy_tile(control, 1, 0);
+    copy_tile(control, 2, 1);
+    add_binary_tile_init();
+    add_binary_tile(0, 3, 0);
+    add_binary_tile(1, 3, 1);
+    softplus_tile_init();
+    softplus_tile(0, 0x3f800000, 0x3f800000, 0x41a00000);
+    softplus_tile(1, 0x3f800000, 0x3f800000, 0x41a00000);
+    exp_tile_init<false>();
+    exp_tile<false>(2);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(2, 0xbf800000);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 0);
+    mul_binary_tile(1, 2, 1);
+    emit(rates, 2);
+    cb_push_back(rates, 2);
+    cb_pop_front(control, 5);
+    cb_wait_front(rates, 2);
+    // Intervals from source to destination, prefix to destination, source
+    // to end, and prefix to end, respectively.
+    cb_reserve_back(decays, 4);
+    tile_regs_acquire();
+    reconfig_data_format<SrcOrder::Reverse>(rates, masks);
+    matmul_init(rates, masks);
+    for (uint32_t j = 0; j < 4; ++j) {
+        matmul_tiles(rates, masks, j / 2, 2 + j % 2, j);
+    }
+    exp_tile_init<false>();
+    for (uint32_t j = 0; j < 4; ++j) {
+        exp_tile<false>(j);
+    }
+    binop_with_scalar_tile_init();
+    mul_unary_tile(1, 0xbf800000);
+    emit(decays, 4);
+    cb_push_back(decays, 4);
+    cb_pop_front(rates, 2);
+}
+
+ALWI void normalize() {
+    cb_wait_front(vectors, 8);
+    inverse_norm<false, sq, stat, scaler>(vectors, 0);
+    cb_reserve_back(unit, 4);
+    tile_regs_acquire();
+    reconfig_data_format(vectors, stat);
+    mul_bcast_cols_init(vectors, stat);
+    for (uint32_t i = 0; i < 4; ++i) {
+        mul_tiles_bcast_cols(vectors, stat, i, 0, i);
+    }
+    emit(unit, 4);
+    cb_push_back(unit, 4);
+    cb_pop_front(stat, 1);
+    cb_wait_front(unit, 4);
+}
+
+ALWI void solve() {
+    cb_wait_front(beta, 1);
+    cb_reserve_back(power, 1);
+    cb_reserve_back(inverse, 1);
+    tile_regs_acquire();
+    reconfig_data_format<SrcOrder::Reverse>(unit, unit);
+    matmul_init(unit, unit, 1);
+    for (uint32_t i = 0; i < 4; ++i) {
+        matmul_tiles(unit, unit, i, i, 0);
+    }
+    reconfig_data_format_srca(masks);
+    copy_init(masks);
+    copy_tile(masks, 0, 1);
+    copy_tile(masks, 1, 2);
+    reconfig_data_format_srca(beta);
+    copy_init(beta);
+    copy_tile(beta, 0, 3);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    mul_binary_tile(0, 3, 0);
+    mul_binary_tile(2, 3, 2);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(power);
+    pack_tile(0, power);
+    pack_tile(2, inverse);
+    tile_regs_release();
+    cb_push_back(power, 1);
+    cb_push_back(inverse, 1);
+    cb_pop_front(beta, 1);
+    // C^32=0. Apply (I+C^16)(I+C^8)...(I+C) to diag(beta) in five steps.
+    for (uint32_t i = 0; i < 5; ++i) {
+        cb_wait_front(power, 1);
+        cb_wait_front(inverse, 1);
+        cb_reserve_back(inverse, 1);
+        tile_regs_acquire();
+        reconfig_data_format_srca(inverse);
+        copy_init(inverse);
+        copy_tile(inverse, 0, 0);
+        reconfig_data_format<SrcOrder::Reverse>(power, inverse);
+        matmul_init(power, inverse);
+        matmul_tiles(power, inverse, 0, 0, 0);
+        if (i != 4) {
+            cb_reserve_back(power, 1);
+            matmul_tiles(power, power, 0, 0, 1);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, inverse);
+        if (i != 4) {
+            pack_tile(1, power);
+        }
+        tile_regs_release();
+        cb_pop_front(inverse, 1);
+        cb_push_back(inverse, 1);
+        cb_pop_front(power, 1);
+        if (i != 4) {
+            cb_push_back(power, 1);
+        }
+    }
+    cb_wait_front(inverse, 1);
+}
+
+// Send W (4), K^T (4), P (2), SiLU(gate) (2), chunk decay (1).
+ALWI void pack_affine() {
+    cb_wait_front(decays, 4);
+    cb_reserve_back(payload, 13);
+    for (uint32_t i = 0; i < 4; i += 2) {
+        tile_regs_acquire();
+        reconfig_data_format<SrcOrder::Reverse>(inverse, unit);
+        matmul_init(inverse, unit);
+        matmul_tiles(inverse, unit, 0, i, 0);
+        matmul_tiles(inverse, unit, 0, i + 1, 1);
+        reconfig_data_format_srca(decays);
+        copy_init(decays);
+        copy_tile(decays, 1, 2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        mul_binary_tile(1, 2, 1);
+        emit(payload, 2);
+    }
+
+    // Form scaled K^T one pair at a time, clearing every fourth row of A
+    // (the queries) by masking the corresponding columns after transposition.
+    for (uint32_t i = 0; i < 4; i += 2) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(unit);
+        transpose_init(unit);
+        transpose_tile(unit, i, 0);
+        transpose_tile(unit, i + 1, 1);
+        reconfig_data_format_srca(decays);
+        copy_init(decays);
+        copy_tile(decays, 2, 2);
+        reconfig_data_format_srca(masks);
+        copy_init(masks);
+        copy_tile(masks, 4, 3);
+        mul_binary_tile_init();
+        mul_binary_tile(2, 3, 2);
+        mul_binary_tile(0, 2, 0);
+        mul_binary_tile(1, 2, 1);
+        emit(payload, 2);
+    }
+    cb_pop_front(unit, 4);
+    cb_reserve_back(coeff, 1);
+    tile_regs_acquire();
+    reconfig_data_format_srca(inverse);
+    copy_init(inverse);
+    copy_tile(inverse, 0, 0);
+    reconfig_data_format_srca(decays);
+    copy_init(decays);
+    copy_tile(decays, 0, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    emit(coeff, 1);
+    cb_push_back(coeff, 1);
+    cb_pop_front(inverse, 1);
+    cb_wait_front(coeff, 1);
+    tile_regs_acquire();
+    reconfig_data_format<SrcOrder::Reverse>(coeff, vectors);
+    matmul_init(coeff, vectors);
+    matmul_tiles(coeff, vectors, 0, 4, 0);
+    matmul_tiles(coeff, vectors, 0, 5, 1);
+    reconfig_data_format_srca(vectors);
+    copy_init(vectors);
+    copy_tile(vectors, 6, 2);
+    copy_tile(vectors, 7, 3);
+    emit(payload, 4);
+    cb_pop_front(coeff, 1);
+    cb_pop_front(vectors, 8);
+    tile_regs_acquire();
+    reconfig_data_format_srca(decays);
+    copy_init(decays);
+    copy_tile(decays, 3, 0);
+    emit(payload, 1);
+    cb_pop_front(decays, 4);
+    cb_push_back(payload, 13);
+}
+}  // namespace
+
+void kernel_main() {
+    compute_kernel_hw_startup(raw, taps, activations);
+    cb_wait_front(taps, 4);
+    cb_wait_front(scaler, 1);
+    cb_wait_front(masks, 5);
+    const uint32_t count = get_arg_val<uint32_t>(0);
+    for (uint32_t i = 0; i < count; ++i) {
+        conv();
+        decay();
+        normalize();
+        solve();
+        pack_affine();
+    }
+    cb_pop_front(taps, 4);
+    cb_pop_front(scaler, 1);
+    cb_pop_front(masks, 5);
+}

@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "io.hpp"
+
+namespace pf {
+inline void cache_barrier(uint32_t id) {
+    auto signal = [](uint32_t i, uint32_t sem) {
+        const auto xy = get_arg_val<uint32_t>(8 + i);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1);
+    };
+    signal(0, 0);
+    noc_async_atomic_barrier();
+    if (id == 0) {
+        noc_semaphore_wait(words(get_semaphore(0)), WORKERS);
+        for (uint32_t i = 1; i < WORKERS; ++i) {
+            signal(i, 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        noc_semaphore_wait(words(get_semaphore(1)), 1);
+    }
+}
+}  // namespace pf
+
+void kernel_main() {
+    using namespace pf;
+    constexpr uint32_t block = get_compile_time_arg_val(5);
+    const uint32_t id = get_arg_val<uint32_t>(0);
+    const auto x = TensorAccessor(xa, get_arg_val<uint32_t>(1), 4608);
+    const auto pos = TensorAccessor(pa, get_arg_val<uint32_t>(2), POS_BYTES);
+    const auto table = TensorAccessor(ta, get_arg_val<uint32_t>(3), TABLE_BYTES);
+    const auto kv = TensorAccessor(ka, get_arg_val<uint32_t>(4), 1024);
+    const auto ik = TensorAccessor(ia, get_arg_val<uint32_t>(5), 256);
+
+    cb_reserve_back(INFO, 1);
+    cb_reserve_back(TEMP, 1);
+    cb_reserve_back(ONES, 1);
+    const auto tmp = get_write_ptr(TEMP);
+    const auto pt = tmp + 8192;
+    noc_async_read(pos.get_noc_addr(0), get_write_ptr(INFO), POS_BYTES);
+    zero(get_write_ptr(ONES), 2048);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const uint32_t start = words(get_write_ptr(INFO))[0];
+    cb_push_back(INFO, 1);
+    const uint32_t needed = (((start + TOKENS - 1) / block + 1) * 4 + 63) & ~63u;
+    noc_async_read(table.get_noc_addr(0), pt, needed < TABLE_BYTES ? needed : TABLE_BYTES);
+    for (uint32_t f = 0; f < 4; ++f) {
+        for (uint32_t c = 0; c < 8; ++c) {
+            words(get_write_ptr(ONES))[f * 128 + c] = 0x3f803f80;
+        }
+    }
+    cb_push_back(ONES, 1);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    auto slot = [&](uint32_t i) { return words(pt)[i / block] * block + i % block; };
+
+    // Populate only this chunk's physical slots. Every subsequent read is
+    // bounded by the query's absolute position, including the indexer.
+    for (uint32_t i = id; i < TOKENS; i += WORKERS) {
+        const auto src = x.get_noc_addr(i);
+        const auto dst = slot(start + i);
+        noc_async_read(src + 2048, tmp, 1024);
+        noc_async_read(src + 4224, tmp + 1024, 256);
+        noc_async_read_barrier();
+        noc_async_write(tmp, kv.get_noc_addr(dst), 1024);
+        noc_async_write(tmp + 1024, ik.get_noc_addr(dst), 256);
+        noc_async_write_barrier();
+    }
+    cache_barrier(id);
+    for (uint32_t i = 2 * id; i < TOKENS; i += 2 * WORKERS) {
+        const auto nr = rows(i);
+        const auto end = start + i + nr;
+        const bool sparse = end > TOP;
+        if (sparse) {
+            cb_reserve_back(IQ_RM, 4);
+            cb_reserve_back(WEIGHTS, 1);
+            zero(get_write_ptr(IQ_RM), 8192);
+            zero(get_write_ptr(WEIGHTS), 2048);
+            for (uint32_t r = 0; r < nr; ++r) {
+                noc_async_read(x.get_noc_addr(i + r) + 4480, tmp + r * 64, 64);
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+            for (uint32_t r = 0; r < nr; ++r) {
+                for (uint32_t h = 0; h < 4; ++h) {
+                    const auto row = h * 4 + r;
+                    noc_async_read(x.get_noc_addr(i + r) + 3072 + h * 256, get_write_ptr(IQ_RM) + row * 256, 256);
+                    const uint32_t mix = (words(tmp + 64 * r)[h / 2] >> (16 * (h % 2))) & 65535;
+                    const uint32_t pair = (mix << 16) | mix;
+                    auto p = words(get_write_ptr(WEIGHTS));
+                    for (uint32_t c = 0; c < 8; ++c) {
+                        p[8 * row + c] = pair;
+                        p[128 + 8 * row + c] = pair;
+                    }
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(IQ_RM, 4);
+            cb_push_back(WEIGHTS, 1);
+            for (uint32_t k = 0; k < end; k += 32) {
+                cb_reserve_back(IK_RM, 4);
+                const auto dst = get_write_ptr(IK_RM);
+                const auto n = k + 32 <= end ? 32 : end - k;
+                for (uint32_t j = 0; j < n; ++j) {
+                    noc_async_read(ik.get_noc_addr(slot(k + j)), dst + j * 256, 256);
+                }
+                zero(dst + n * 256, (32 - n) * 256);
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, 4);
+            }
+            cb_wait_front(IDS, 8);
+            invalidate_l1_cache();
+        }
+        for (uint32_t r = 0; r < nr; ++r) {
+            const uint32_t count = start + i + r + 1;
+            const auto valid = length(count);
+            const auto cut = valid % 32;
+            cb_reserve_back(Q_RM, 8);
+            noc_async_read(x.get_noc_addr(i + r), get_write_ptr(Q_RM), 2048);
+            zero(get_write_ptr(Q_RM) + 2048, 7 * 2048);
+            cb_reserve_back(MASK, 1);
+            zero(get_write_ptr(MASK), 2048);
+            noc_async_read_barrier();
+            if (cut) {
+                auto p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(MASK));
+                for (uint32_t c = cut; c < 32; ++c) {
+                    for (uint32_t h = 0; h < 4; ++h) {
+                        p[(c / 16) * 256 + h * 16 + c % 16] = 0xf149;
+                    }
+                }
+            }
+            cb_push_back(Q_RM, 8);
+            cb_push_back(MASK, 1);
+            // Cache the physical gather indices once for both passes.
+            auto physical = words(tmp);
+            for (uint32_t j = 0; j < valid; ++j) {
+                const auto token = count > TOP ? words(get_read_ptr(IDS))[r * TOP + j] : j;
+                physical[j] = slot(token);
+            }
+            for (uint32_t pass = 0; pass < 2; ++pass) {
+                const auto bound = pass == 0 ? index_tiles(valid) * 32 : groups(count) * 256;
+                for (uint32_t k = 0; k < bound; k += 32) {
+                    cb_reserve_back(DATA, 8);
+                    const auto dst = get_write_ptr(DATA);
+                    const auto n = k >= valid ? 0 : (k + 32 <= valid ? 32 : valid - k);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        noc_async_read(kv.get_noc_addr(physical[k + j]) + pass * 512, dst + j * 512, 512);
+                    }
+                    zero(dst + n * 512, (32 - n) * 512);
+                    noc_async_read_barrier();
+                    cb_push_back(DATA, 8);
+                }
+            }
+        }
+        if (sparse) {
+            cb_pop_front(IDS, 8);
+        }
+    }
+}
