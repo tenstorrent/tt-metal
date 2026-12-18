@@ -29,16 +29,54 @@ def cfg(fid):
                                            packer_l1_acc=True)
 
 
-def pc2d(gx, gy, T, n_tiles, in0_block_w=4, sub_h=None, sub_w=None):
-    """2D multicast: M split over gy rows, N over gx columns."""
+def pc2d(gx, gy, T, n_tiles, in0_block_w=4, sub_h=None, sub_w=None, obh=None, obw=None):
+    """2D multicast: M split over gy rows, N over gx columns; out_block_h / _w (obh, obw) block each core's output."""
     m_tiles = T // 32
     pm = (m_tiles + gy - 1) // gy
     pn = (n_tiles + gx - 1) // gx
-    sw = sub_w or max(d for d in range(1, 5) if pn % d == 0)  # fp32 DST: subblock h * w <= 4
-    sh = sub_h or max(d for d in range(1, 5) if pm % d == 0 and d * sw <= 4)
+    bh, bw_ = obh or pm, obw or pn
+    sw = sub_w or max(d for d in range(1, 5) if bw_ % d == 0)  # fp32 DST: subblock h * w <= 4
+    sh = sub_h or max(d for d in range(1, 5) if bh % d == 0 and d * sw <= 4)
+    kw = {} if obh is None and obw is None else dict(out_block_h=bh, out_block_w=bw_)
     return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
         compute_with_storage_grid_size=(gx, gy), in0_block_w=in0_block_w, out_subblock_h=sh, out_subblock_w=sw,
-        per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None)
+        per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, **kw)
+
+
+def blocked(mesh, Ts):
+    """BENCH_BLOCKED=1: 11x10 2D configs with the unpadded weight (N = 145 tiles over 11 columns of 14) and output
+    blocking, at HiFi3."""
+    rep = ttnn.ReplicateTensorToMesh(mesh)
+    torch.manual_seed(0)
+    w = (torch.randn(K, N) * K ** -0.5).bfloat16()
+    wt = ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
+    fid = ttnn.MathFidelity.HiFi3
+    for T in Ts:
+        x = torch.randn(T, K).bfloat16()
+        ref = x.double() @ w.double()
+        xt = ttnn.from_torch(x.view(1, 1, T, K), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                             mesh_mapper=rep)
+        flops = 2 * T * K * N
+        out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16, compute_kernel_config=cfg(fid)))
+        ttnn.deallocate(out)
+        print(f"[proj] T={T} auto {t:6.3f} ms", flush=True)
+        pm = (T // 32 + 9) // 10
+        divs = [d for d in range(1, pm + 1) if pm % d == 0]
+        cands = [(bw, obh, obw) for bw in (4, 8) for obh in [d for d in divs if d <= 8][-2:] + [None]
+                 for obw in (7, None)]
+        for bw, obh, obw in cands:
+            try:
+                pc = pc2d(11, 10, T, N // 32, bw, obh=obh, obw=obw)
+                out, t = timeit(mesh, lambda: ttnn.linear(xt, wt, dtype=ttnn.bfloat16,
+                                                          compute_kernel_config=cfg(fid), program_config=pc))
+                y = ttnn.to_torch(ttnn.get_device_tensors(out)[0]).double().view(T, N)
+                err = ((y - ref).norm() / ref.norm()).item()
+                print(f"[proj] T={T} 2d pm {pm} bw {bw} obh {obh} obw {obw}: {t:6.3f} ms "
+                      f"({flops / t / 1e9:6.1f} TFLOP/s) relerr {err:.3e}", flush=True)
+                ttnn.deallocate(out)
+            except Exception as e:  # noqa: BLE001
+                print(f"[proj] T={T} 2d bw {bw} obh {obh} obw {obw}: {str(e).splitlines()[0][:140]}", flush=True)
+        ttnn.deallocate(xt)
 
 
 def main():
@@ -48,6 +86,12 @@ def main():
     rep = ttnn.ReplicateTensorToMesh(mesh)
     g = mesh.compute_with_storage_grid_size()
     print(f"[proj] grid {g.x}x{g.y}", flush=True)
+    if os.environ.get("BENCH_BLOCKED"):
+        try:
+            blocked(mesh, Ts)
+        finally:
+            ttnn.close_mesh_device(mesh)
+        return
     torch.manual_seed(0)
     w = (torch.randn(K, N) * K ** -0.5).bfloat16()
     wpad = {}
