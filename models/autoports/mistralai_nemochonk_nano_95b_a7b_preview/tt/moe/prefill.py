@@ -381,7 +381,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     tb = L.tile_bytes(w.fmt)
     wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
     crs = merged_crs(cores)
-    (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM, CB_PLAN) = range(11)
+    (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM, CB_PLAN, CB_TK) = range(12)
     list_cap = T
     capr = router_layout(T, G)[0]
     # load-balanced plan (prefill_moe_reader.cpp PF_PLAN): [G][16] totals | [G][TE] table | items scratch
@@ -400,6 +400,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
         _cbd(crs, CB_PLAN, ttnn.uint32, (plan_bytes + 31) // 32 * 32, 1),
+        _cbd(crs, CB_TK, ttnn.uint32, 64, 1),  # compute phase ticks -> writer -> dbg
     ]
     SEM_IN, SEM_PLAN = 0, 1
     xy = [w.mesh.worker_core_from_logical_core(c) for c in cores]
@@ -411,7 +412,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
                         w.experts.buffer_address(), L.expert_stride(w.fmt), n_rc, gi, e_lo, e_hi, dbg_addr,
                         PLAN_A, xy[0].x, xy[0].y, SEM_IN, SEM_PLAN] + (packed if gi == 0 else [])
         cr[c.x][c.y] = []
-        wr[c.x][c.y] = [ys.buffer_address(), T, e_hi - e_lo]
+        wr[c.x][c.y] = [ys.buffer_address(), T, e_hi - e_lo, dbg_addr, gi]
     fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
            "hifi4": ttnn.MathFidelity.HiFi4}[w.fidelity]
     kernels = [
@@ -422,11 +423,11 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
                                                                        noc=ttnn.NOC.NOC_1)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_writer.cpp"), core_ranges=crs,
-                              compile_time_args=[CB_LIST, CB_YRM, MT2] + _tacc(ys), runtime_args=wr,
+                              compile_time_args=[CB_LIST, CB_YRM, MT2] + _tacc(ys) + [CB_TK], runtime_args=wr,
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
                                                                        noc=ttnn.NOC.NOC_0)),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_compute.cpp"), core_ranges=crs,
-                              compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2],
+                              compile_time_args=[CB_CTL, CB_XRM, CB_X2, CB_WT, CB_W1, CB_W2, CB_H2, CB_YRM, MT2, CB_TK],
                               runtime_args=cr,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
     ]
@@ -504,12 +505,12 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
         debug["wts"] = rt[:, 16 : 16 + L.TOPK].contiguous().view(torch.float32)
     ttnn.deallocate(logits)
     ys = _rm(mesh, [L.TOPK * T, L.LATENT], ttnn.bfloat16)
-    dbg_t = _rm(mesh, [G, 16], ttnn.uint32) if EXPERT_TICKS is not None else None
+    dbg_t = _rm(mesh, [G, 32], ttnn.uint32) if EXPERT_TICKS is not None else None
     ttnn.generic_op([bcnt, blist, x_rm, w.experts, ys] + ([dbg_t] if dbg_t is not None else []),
                     experts_program(w, bcnt, blist, x_rm, ys, T, n_rc, cores,
                                     dbg_t.buffer_address() if dbg_t is not None else 0))
     if dbg_t is not None:
-        EXPERT_TICKS.append(ttnn.to_torch(ttnn.get_device_tensors(dbg_t)[0]).reshape(G, 16).long())
+        EXPERT_TICKS.append(ttnn.to_torch(ttnn.get_device_tensors(dbg_t)[0]).reshape(G, 32).long())
         ttnn.deallocate(dbg_t)
     _mark(mesh, "experts")
     for t in (route_t, bcnt, blist):

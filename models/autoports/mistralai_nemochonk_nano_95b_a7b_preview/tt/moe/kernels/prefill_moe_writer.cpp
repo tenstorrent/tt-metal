@@ -12,6 +12,9 @@ void kernel_main() {
     constexpr auto ya = TensorAccessorArgs<3>();
     const auto ys = TensorAccessor(ya, get_arg_val<uint32_t>(0));
     const uint32_t T = get_arg_val<uint32_t>(1);
+    const uint32_t dbg_addr = get_arg_val<uint32_t>(3);  // 0: off; else compute ticks -> dbg row g words 16..23
+    const uint32_t g = get_arg_val<uint32_t>(4);
+    constexpr uint32_t cb_tk = get_compile_time_arg_val(ya.next_compile_time_args_offset());
     // one list page per chunk: word 0 = rows (0 ends), entries (t*16+s, weight bits) from word 16
     while (true) {
         cb_wait_front(cb_list, 1);
@@ -41,4 +44,10 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(cb_list, 1);
     }
+    cb_wait_front(cb_tk, 1);
+    if (dbg_addr) {
+        noc_async_write(get_read_ptr(cb_tk), get_noc_addr_from_bank_id<true>(g % 8, dbg_addr + (g / 8) * 128 + 64), 32);
+        noc_async_write_barrier();
+    }
+    cb_pop_front(cb_tk, 1);
 }

@@ -165,6 +165,10 @@ def main():
                       + ", ".join(f"{nm} {tk[busy, i].max():.0f}/{tk[busy, i].median():.0f}" for i, nm in enumerate(names))
                       + f"; chunks max {int(tk[:, 8].max() * 1350)}, experts/core max {int(tk[:, 10].max() * 1350)}"
                       f" median {float(tk[:, 10].median() * 1350):.0f}", flush=True)
+                cn = ["ctl idle", "tilize", "W1 phase", "W1 wait", "W2 phase", "W2 wait", "total"]
+                print(f"RES T={T} experts compute ticks (us; max / median over cores with work): "
+                      + ", ".join(f"{nm} {tk[busy, 16 + i].max():.0f}/{tk[busy, 16 + i].median():.0f}"
+                                  for i, nm in enumerate(cn)), flush=True)
                 print(f"RES T={T} stages (ms, synced): " + ", ".join(f"{k} {v:.3f}" for k, v in prof.items())
                       + f"; sum {sum(prof.values()):.3f}", flush=True)
                 touched = int(torch.unique(dbg["ids"]).numel())

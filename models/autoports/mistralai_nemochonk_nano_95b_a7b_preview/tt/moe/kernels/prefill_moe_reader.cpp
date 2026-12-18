@@ -441,7 +441,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < 16; ++i) {
             o[i] = tk[i];
         }
-        noc_async_write(cnt_l1, get_noc_addr_from_bank_id<true>(g % 8, dbg_addr + (g / 8) * 64), 64);
+        noc_async_write(cnt_l1, get_noc_addr_from_bank_id<true>(g % 8, dbg_addr + (g / 8) * 128), 64);
         noc_async_write_barrier();
     }
 }

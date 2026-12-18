@@ -38,6 +38,8 @@ inline void calculate_nemo_moe_act_pf2() {
 }  // namespace ckernel::sfpu
 #endif
 
+FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+
 #ifndef PF_BLOCK
 #define PF_BLOCK 1  // block matmuls (matmul_block_k); 0 = per-tile matmul_tiles (v2 original)
 #endif
@@ -52,17 +54,27 @@ void kernel_main() {
     constexpr uint32_t cb_h = get_compile_time_arg_val(6);
     constexpr uint32_t cb_yrm = get_compile_time_arg_val(7);
     constexpr uint32_t MT_MAX = get_compile_time_arg_val(8);
+    constexpr uint32_t cb_tk = get_compile_time_arg_val(9);  // 1 page: unpack-thread phase ticks for the writer
     constexpr uint32_t XCAP = MT_MAX * 24, HCAP = MT_MAX * 32;  // whole-CB pushes keep the pointers aligned
     constexpr uint32_t DB = 4;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w1, cb_h);
+    // ticks (unpack thread): 0 ctl wait (idle between chunks), 1 tilize (incl. x rows wait), 2 W1 phase, 3 of it
+    // waiting for W1 units, 4 W2 phase, 5 of it waiting for W2 blocks, 6 total
+    uint32_t tk[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t tA = 0, tB = 0;
+    UNPACK((tA = wall()));
+    const uint32_t tstart = tA;
     while (true) {
+        UNPACK((tB = wall()));
         cb_wait_front(cb_ctl, 1);
+        UNPACK((tk[0] += wall() - tB));
         const uint32_t mt = read_tile_value(cb_ctl, 0, 0);
         cb_pop_front(cb_ctl, 1);
         if (mt == 0) {
             break;
         }
+        UNPACK((tB = wall()));
         // ---- tilize x rows
         cb_reserve_back(cb_x, XCAP);
         reconfig_data_format_srca(cb_xrm);
@@ -75,6 +87,8 @@ void kernel_main() {
         }
         tilize_uninit(cb_xrm, cb_x);
         cb_push_back(cb_x, XCAP);
+        UNPACK((tk[1] += wall() - tB));
+        UNPACK((tB = wall()));
         // ---- phase 1: H = act(X W1^T)
         cb_wait_front(cb_x, XCAP);
         cb_reserve_back(cb_h, HCAP);
@@ -82,7 +96,9 @@ void kernel_main() {
         pack_reconfig_data_format(cb_h);
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t h = ((i & 7) << 2) | (i >> 3);  // the reader's bank-interleaved unit order
+            UNPACK((tA = wall()));
             cb_wait_front(cb_w1, 24);
+            UNPACK((tk[3] += wall() - tA));
             for (uint32_t m0 = 0; m0 < mt; m0 += DB) {
                 const uint32_t mb = mt - m0 < DB ? mt - m0 : DB;
 #if PF_BLOCK
@@ -115,13 +131,17 @@ void kernel_main() {
         }
         cb_push_back(cb_h, HCAP);
         cb_pop_front(cb_x, XCAP);
+        UNPACK((tk[2] += wall() - tB));
+        UNPACK((tB = wall()));
         // ---- phase 2: Y = (H W2^T) * w_row -> row-major pieces
         cb_wait_front(cb_h, HCAP);
         cb_wait_front(cb_wt, MT_MAX);
         pack_reconfig_data_format(cb_yrm);
         pack_untilize_dest_init<4, 4>(cb_yrm);
         for (uint32_t nb = 0; nb < 6; ++nb) {
+            UNPACK((tA = wall()));
             cb_wait_front(cb_w2, 128);
+            UNPACK((tk[5] += wall() - tA));
             for (uint32_t m = 0; m < mt; ++m) {
                 reconfig_data_format(cb_w2, cb_h);
 #if PF_BLOCK
@@ -155,5 +175,15 @@ void kernel_main() {
         pack_untilize_uninit(cb_yrm);
         cb_pop_front(cb_wt, MT_MAX);
         cb_pop_front(cb_h, HCAP);
+        UNPACK((tk[4] += wall() - tB));
     }
+    UNPACK((tk[6] = wall() - tstart));
+    cb_reserve_back(cb_tk, 1);
+    UNPACK(({
+        auto* o = reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(cb_tk).fifo_wr_ptr << 4);
+        for (uint32_t i = 0; i < 8; ++i) {
+            o[i] = tk[i];
+        }
+    }));
+    cb_push_back(cb_tk, 1);
 }
