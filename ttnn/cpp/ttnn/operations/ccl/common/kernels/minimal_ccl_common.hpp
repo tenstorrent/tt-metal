@@ -233,8 +233,7 @@ void write_for_fabric_write(
     uint32_t payload_size_bytes) {
     pkt_hdr->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{noc0_dest_noc_addr}, payload_size_bytes);
 
-    tt::tt_fabric::fabric_async_write(
-        payload_size_bytes, fabric_mux_connection, pkt_hdr, l1_read_addr, payload_size_bytes);
+    tt::tt_fabric::fabric_async_write(fabric_mux_connection, pkt_hdr, l1_read_addr, payload_size_bytes);
     noc_async_writes_flushed();
     if constexpr (advance) {
         l1_read_addr += payload_size_bytes;

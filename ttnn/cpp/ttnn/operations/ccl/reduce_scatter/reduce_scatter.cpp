@@ -122,7 +122,8 @@ ttnn::Tensor reduce_scatter(
                     subdevice_id,
                     memory_config,
                     intermediate_memory_config,
-                    optional_output_tensor,
+                    // Only the last pass produces the caller's output; each earlier one allocates its own.
+                    i + 1 == mesh_shape.dims() ? optional_output_tensor : std::nullopt,
                     num_links,
                     topology,
                     chunks_per_sync,
