@@ -317,10 +317,15 @@ def _rm(mesh, shape, dtype):
 
 
 def router_layout(T, n_cores):
-    n_tr = T // 32
-    rpc = math.ceil(n_tr / n_cores)
-    n_rc = math.ceil(n_tr / rpc)
-    return rpc, n_rc
+    """Router ranges: (rows per range (multiple of 8), number of ranges <= n_cores). A range may cover part of a
+    tile row; its core then runs the sigmoid on the whole tile row but the top-k only on its rows."""
+    rows = math.ceil(T / n_cores / 8) * 8
+    return rows, math.ceil(T / rows)
+
+
+def _tile_split(n_tr, n_cores):
+    per = math.ceil(n_tr / n_cores)
+    return per, math.ceil(n_tr / per)
 
 
 def _cc_u2d(u2d):
@@ -331,22 +336,22 @@ def _cc_u2d(u2d):
 
 def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
     n_tr = T // 32
-    rpc, n_rc = router_layout(T, len(cores))
+    capr, n_rc = router_layout(T, len(cores))
     use = cores[:n_rc]
     crs = merged_crs(use)
     CB_L, CB_B, CB_P, CB_K, CB_O = 0, 1, 2, 3, 4
-    capr = rpc * 32
     out_bytes = 32 * 128 + 512 * 4 + G * 64 + 64 + 512 * capr * 8
     cbs = [_cbd(crs, CB_L, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_B, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_P, ttnn.float32, 4096, 16, [32, 32]), _cbd(crs, CB_K, ttnn.float32, 4096, 16, [32, 32]),
            _cbd(crs, CB_O, ttnn.uint32, out_bytes, 1)]
     rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for rc, c in enumerate(use):
-        tr0 = rc * rpc
-        n = max(0, min(rpc, n_tr - tr0))
+        r0, r1 = rc * capr, min(T, (rc + 1) * capr)
+        tr0, tr1 = r0 // 32, (r1 + 31) // 32
+        n = tr1 - tr0
         rr[c.x][c.y] = [logits.buffer_address(), bias_t.buffer_address(), tr0, n]
         cr[c.x][c.y] = [n]
-        wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc]
+        wr[c.x][c.y] = [route_t.buffer_address(), bcnt.buffer_address(), blist.buffer_address(), tr0, n, rc, r0, r1]
     u2d = [ttnn.UnpackToDestMode.Default] * 64
     u2d[CB_L] = ttnn.UnpackToDestMode.UnpackToDestFp32
     u2d[CB_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -371,7 +376,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     crs = merged_crs(cores)
     (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM) = range(10)
     list_cap = T
-    capr = router_layout(T, G)[0] * 32
+    capr = router_layout(T, G)[0]
     cbs = [
         _cbd(crs, CB_LIST, ttnn.uint32, 64 + MT2 * 32 * 8, 2),  # one page per chunk
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
@@ -431,13 +436,13 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
     mesh = w.mesh
     cores = expert_cores(mesh)
     G = len(cores)
-    rpc, n_rc = router_layout(T, G)
+    capr, n_rc = router_layout(T, G)
     _mark(mesh, "pre")
     logits = router_logits(w, u)
     _mark(mesh, "router_logits")
     route_t = _rm(mesh, [T, 32], ttnn.uint32)
     bcnt = _rm(mesh, [n_rc, G * 16 + 16], ttnn.uint32)  # group counts + touched bitmap per router range
-    blist = _rm(mesh, [n_rc * L.E, rpc * 32 * 2], ttnn.uint32)
+    blist = _rm(mesh, [n_rc * L.E, capr * 2], ttnn.uint32)
     ttnn.generic_op([logits, w.bias_t, route_t, bcnt, blist], router_program(logits, w.bias_t, route_t, bcnt, blist,
                                                                                T, cores, G))
     _mark(mesh, "router_topk_bucket")
@@ -464,7 +469,7 @@ def routed_v2(w: MoEWeights, u, x_rm, T, debug=None):
 def slotsum_program(ys, acc, T, cores):
     """acc[t] = sum over the 10 slots of ys rows (s*T + t), fp32 TILE [1,1,T,768]."""
     n_tr = T // 32
-    rpc, n_c = router_layout(T, len(cores))
+    rpc, n_c = _tile_split(n_tr, len(cores))
     use = cores[:n_c]
     crs = merged_crs(use)
     CB_RM, CB_T, CB_O = 0, 1, 2

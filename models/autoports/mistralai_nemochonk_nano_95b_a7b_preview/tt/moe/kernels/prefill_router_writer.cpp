@@ -6,7 +6,7 @@
 //   bucket counts page rc (G groups x 16 uint32; group g = experts [b_g, b_g+1), b_g = g*512/G): count of slots of
 //   this range routed to each expert;  bucket list page rc*512+e: (t*16+s, weight bits) pairs, in token order.
 // CT: cb_p, cb_key, cb_out, CAPR (max tokens of a range), G, TensorAccessorArgs(route, counts, lists).
-// RT: route_addr, counts_addr, lists_addr, tr0, n_tr, rc.
+// RT: route_addr, counts_addr, lists_addr, tr0, n_tr, rc, r0, r1 (tokens of this range).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "router_stage.hpp"
@@ -27,6 +27,8 @@ void kernel_main() {
     const uint32_t tr0 = get_arg_val<uint32_t>(3);
     const uint32_t n_tr = get_arg_val<uint32_t>(4);
     const uint32_t rc = get_arg_val<uint32_t>(5);
+    const uint32_t r0 = get_arg_val<uint32_t>(6);  // this range's tokens [r0, r1) (may cover part of a tile row)
+    const uint32_t r1 = get_arg_val<uint32_t>(7);
     if (n_tr == 0) {
         return;
     }
@@ -51,6 +53,9 @@ void kernel_main() {
         const uint32_t* pp = const_cast<const uint32_t*>(p);
         const uint32_t* kk = const_cast<const uint32_t*>(key);
         for (uint32_t r = 0; r < 32; ++r) {
+            if (tr * 32 + r < r0 || tr * 32 + r >= r1) {
+                continue;
+            }
             nemo_moe::TopK tk;
             const uint32_t roff = (r >> 4) * 512 + (r & 15) * 16;  // face row offset (faces 0/1 or 2/3)
             for (uint32_t j = 0; j < NT; ++j) {
@@ -72,7 +77,9 @@ void kernel_main() {
         cb_pop_front(cb_p, NT);
         cb_pop_front(cb_key, NT);
         for (uint32_t r = 0; r < 32; ++r) {
-            noc_async_write(out_l1 + r * 128, route.get_noc_addr(tr * 32 + r), 128);
+            if (tr * 32 + r >= r0 && tr * 32 + r < r1) {
+                noc_async_write(out_l1 + r * 128, route.get_noc_addr(tr * 32 + r), 128);
+            }
         }
     }
     for (uint32_t g = 0; g < G; ++g) {
