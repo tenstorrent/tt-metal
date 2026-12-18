@@ -227,7 +227,10 @@ class GdpMixer:
 
             gb = RT * gd.H_LOCAL * HB
             if LANDING_MODE == "cb":  # intra-program (streamers -> relay core): a program landing
-                g_base = prog.landing_addr(prog.local_landing("gdp.gather", relay_core, gb))
+                from .resident import LOCAL_LANDINGS
+
+                g_base = (prog.landing_addr(prog.local_landing("gdp.gather", relay_core, gb)) if LOCAL_LANDINGS
+                          else prog.landing("gdp.gather", ttnn.uint32, -(-gb // 4096), page=4096)[1])
             else:
                 self.gather_buf = scratch(mesh, gb)
                 prog.io_tensors.append(self.gather_buf)

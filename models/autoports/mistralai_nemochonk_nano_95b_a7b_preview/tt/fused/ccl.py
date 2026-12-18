@@ -12,7 +12,7 @@ from .mesh import line
 from .program import KERNEL_DIR, Role, Variant, crs
 from .streamer import Dest, noc_xy
 from .kernels_layout import PACKET_WORDS
-from .resident import LANDING_MODE
+from .resident import LANDING_MODE, LOCAL_LANDINGS
 
 
 
@@ -60,9 +60,11 @@ class LineAllGather:
         # this chip's partial, on the CCL core: written by this chip's producers, read by the CCL core, inside this
         # program only (remote chips write their partials to the hub Z resident, not here) -> a program landing
         nb = p.H * p.RT * p.F * 4096
-        if LANDING_MODE == "cb":  # one-core landing on the CCL core (resolved at first use: buf_addr)
+        if LANDING_MODE == "cb" and LOCAL_LANDINGS:  # one-core landing on the CCL core (resolved at first use)
             self._local = prog.local_landing(f"ccl.stage.{core.x}.{core.y}", core, nb)
             self._buf_base = None
+        elif LANDING_MODE == "cb":
+            self._local, self._buf_base = None, prog.landing("ccl.stage", ttnn.uint32, nb // 4096, page=4096)[1]
         else:
             self.buf = scratch(self.mesh, nb)
             prog.io_tensors.append(self.buf)

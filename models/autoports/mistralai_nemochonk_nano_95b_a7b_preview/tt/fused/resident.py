@@ -17,6 +17,9 @@ from .program import tile_bytes
 import os
 
 LANDING_MODE = os.environ.get("NCF_LANDINGS", "cb")
+# one-core landings (FusedProgram.local_landing) for the CCL staging and the GDP gather: off by default until verified
+# (locland2, decode_loc); off = program-wide landings on every kernel core
+LOCAL_LANDINGS = os.environ.get("NCF_LOCAL_LANDINGS", "0") == "1"
 
 
 def grid_cores(mesh):
