@@ -6,7 +6,21 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
 
 (sections filled as the run progresses)
 
+## Measured hardware facts (QB2, this host; tools/probe/RESULTS.md, stage READMEs)
+- AICLK 1350 MHz under mesh open and DRAM-streaming decode; ~950 MHz (900-1093) under full-grid compute-bound matmul
+  -> prefill FPU floors use 0.95 GHz, decode 1.35 GHz.
+- ttnn DRAM-sharded matmul (stock op): bf16 up to 471 GB/s (92% of 512); bfp8 <= 348 GB/s, bfp4 <= 329 GB/s
+  (2 readers/bank); small matvecs (<= 3 MB) 8-15 us regardless of size. Our own streaming kernel (MoE expert stage,
+  1 reader per bank, NOC0): 498 GB/s on bfp8 = 97% of 512 -> the fused streamers do not use the stock op.
+- Program-to-program gap in a trace: ~5 us per small ttnn op (kernel-config ring size has no effect).
+- ttnn.all_reduce (linear, 1 link) [1,1,32,3072] bf16: 28.9 us; 9216 wide: 48.7 us -> one stock all-reduce per
+  sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
+
 ## Log of notable events
+- 04:20Z Device queue was the bottleneck (8+ agents, 30-45 min waits). tools/devjob.sh got lanes: LANE=card runs on
+  one free p300c card (TT_VISIBLE_DEVICES + NEMOCHONK_MESH=1x2), two card jobs in parallel; LANE=all takes the QB2
+  (gate lock so it is not starved). Resets only after unclean exits (signal/timeout/TT_THROW), not after a Python
+  test failure with a clean close (device-jobs skill).
 - 02:21Z vLLM 0.32.0 + vllm-tt-plugin were not installed in python_env despite the prep marker (stale
   `.plugin-installed` from 02:01, before the build); the stack agent installs them with the plugin's own
   `docs/install-vllm-tt.sh` (the pinned versions, nothing replaced).
