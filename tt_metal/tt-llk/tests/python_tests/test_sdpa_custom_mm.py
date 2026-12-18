@@ -53,6 +53,7 @@ from helpers.pack import pack_bfp16
 from helpers.param_config import parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     IN_FACE_DIMS,
@@ -544,12 +545,17 @@ def test_sdpa_custom_mm_flushes_denormal_srcb_after_keep_flag(N):
 
 def test_sdpa_custom_mm_after_sdpa_bcast_col_srca_srcb_reuse():
     """Run after a kernel that leaves FPU_SFPU at Max 1; the init must reset it before math posts."""
-    _run_sdpa_bcast_col_srca_srcb_reuse(
-        SDPA_FORMATS[0],
-        MathOperation.Elwsub,
-        MathFidelity.LoFi,
-        1,  # num_tiles: the kernel inits FPU_SFPU with Max 1
-        DestAccumulation.No,
-        False,  # cancellation
-    )
+    try:
+        _run_sdpa_bcast_col_srca_srcb_reuse(
+            SDPA_FORMATS[0],
+            MathOperation.Elwsub,
+            MathFidelity.LoFi,
+            1,  # num_tiles: the kernel inits FPU_SFPU with Max 1
+            DestAccumulation.No,
+            False,  # cancellation
+        )
+    except pytest.skip.Exception as skip:
+        # --compile-producer stops after the first build; go on to build the second kernel.
+        if TestConfig.SKIP_JUST_FOR_COMPILE_MARKER not in str(skip):
+            raise
     _run(2, 64, 64, signal_granularity=1, read_transposed=False, mm_transpose=False)
