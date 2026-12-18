@@ -57,6 +57,8 @@ struct McastMetadata {
     dataflow_kernel_lib::SenderMcastMode sender_mcast_mode = dataflow_kernel_lib::SenderMcastMode::Unknown;
     bool has_remote_receivers = false;
     uint32_t flags = 0;
+    // Rotating Flag sender multicasts its flag from the signal_source semaphore.
+    bool flag_signal_source = false;
 };
 
 constexpr uint32_t ABSENT = 0;

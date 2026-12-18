@@ -459,6 +459,8 @@ void McastImpl::prepare_arguments_() const {
         cfg_.handshake || !rotating || cfg_.data_ready != dataflow_kernel_lib::DataReadySignal::Flag,
         "Mcast: rotating senders with Flag signaling require handshaking");
     layout_.rotating_span = rotating ? groups_.front().num_senders() : 0;
+    layout_.flag_signal_source =
+        rotating && cfg_.data_ready == dataflow_kernel_lib::DataReadySignal::Flag && cfg_.rotating_signal_source;
     layout_.flags = detail::mcast_flags(cfg_);
     std::optional<uint32_t> first_ack, first_remote;
     std::optional<SenderMcastMode> first_sender_mcast_mode;
@@ -603,7 +605,10 @@ CoreRangeSet McastImpl::sender_only_cores() const {
     return participating_.subtract(receivers_);
 }
 uint32_t McastImpl::required_semaphores_() const {
-    return wire::transfer_mode(layout_.flags) == TransferMode::ChainUnicast ? 3u : cfg_.handshake ? 2u : 1u;
+    if (wire::transfer_mode(layout_.flags) == TransferMode::ChainUnicast || layout_.flag_signal_source) {
+        return 3u;
+    }
+    return cfg_.handshake ? 2u : 1u;
 }
 
 }  // namespace ttnn::kernel_lib::host

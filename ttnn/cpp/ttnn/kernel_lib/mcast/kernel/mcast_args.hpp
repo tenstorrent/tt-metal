@@ -208,7 +208,8 @@ struct McastArgsImpl<true, METADATA, Runtime, DataReadyBinding, ConsumerReadyBin
                 signal,
                 rotating,
                 sender_mcast_mode,
-                rectangle_capacity ? rectangle_capacity : 1>>>;
+                rectangle_capacity ? rectangle_capacity : 1,
+                SignalSourceBinding>>>;
     using SenderCoordinates = std::conditional_t<
         METADATA.coordinates.encoding == mcast_wire::SenderCoordinateEncoding::ExplicitPairs,
         decltype(Runtime::coordinates(0)),

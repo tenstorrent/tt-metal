@@ -107,6 +107,7 @@ constexpr uint32_t COORD_ENCODING_SHIFT = 16, COORD_ENCODING_MASK = 3u;
 constexpr uint32_t REMOTE_KNOWN = 1u << 18;
 constexpr uint32_t ROTATING = 1u << 19;
 constexpr uint32_t ACK_SHIFT = 20, ACK_MASK = 3u;
+constexpr uint32_t FLAG_SIGNAL_SOURCE = 1u << 22;
 enum class Ack : uint32_t { None, Constant, RemoteCount, Runtime };
 constexpr Ack ack(uint32_t control) { return Ack((control >> ACK_SHIFT) & ACK_MASK); }
 }  // namespace ct_control
@@ -157,7 +158,7 @@ constexpr uint32_t compile_time_control(ArgumentMetadata input) {
            (metadata.kernel.capabilities << CAPABILITIES_SHIFT) |
            (uint32_t(metadata.coordinates.encoding) << COORD_ENCODING_SHIFT) |
            (mcast.remote_count_known ? REMOTE_KNOWN : 0u) | (mcast.rotating_span ? ROTATING : 0u) |
-           (uint32_t(ack_encoding) << ACK_SHIFT);
+           (uint32_t(ack_encoding) << ACK_SHIFT) | (mcast.flag_signal_source ? FLAG_SIGNAL_SOURCE : 0u);
 }
 
 constexpr ArgumentMetadata compile_time_control_metadata(uint32_t control) {
@@ -168,6 +169,7 @@ constexpr ArgumentMetadata compile_time_control_metadata(uint32_t control) {
     metadata.mcast.sender_mcast_mode = SenderMcastMode((control >> MODE_SHIFT) & MODE_MASK);
     metadata.mcast.rectangle_capacity = (control >> CAPACITY_SHIFT) & CAPACITY_MASK;
     metadata.mcast.remote_count_known = (control & REMOTE_KNOWN) != 0;
+    metadata.mcast.flag_signal_source = (control & FLAG_SIGNAL_SOURCE) != 0;
     metadata.kernel.roles = (control & DYNAMIC) ? DYNAMIC_ROLES : (control >> ROLES_SHIFT) & ROLES_MASK;
     metadata.kernel.capabilities = (control >> CAPABILITIES_SHIFT) & CAPABILITIES_MASK;
     metadata.coordinates.encoding = SenderCoordinateEncoding((control >> COORD_ENCODING_SHIFT) & COORD_ENCODING_MASK);
@@ -184,7 +186,7 @@ constexpr CompileTimeLayout::CompileTimeLayout(uint32_t control, bool semaphore_
         if (metadata.mcast.flags & PRE_HANDSHAKE) {
             consumer_ready = words++;
         }
-        if (transfer_mode(metadata.mcast.flags) == TransferMode::ChainUnicast) {
+        if (transfer_mode(metadata.mcast.flags) == TransferMode::ChainUnicast || metadata.mcast.flag_signal_source) {
             signal_source = words++;
         }
     }

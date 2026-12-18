@@ -132,6 +132,8 @@ def test_current_config_bindings_round_trip():
     assert defaults.handshake_cores is None
     assert defaults.data_ready == ttnn.McastDataReady.Flag
     assert defaults.irregular_receiver_set_mode == ttnn.TransferMode.Multicast
+    assert defaults.rotating_signal_source
+    assert not ttnn.McastConfig(rotating_signal_source=False).rotating_signal_source
 
     handshake_cores = core_set([(0, 0), (1, 0)])
     config = ttnn.McastConfig(
