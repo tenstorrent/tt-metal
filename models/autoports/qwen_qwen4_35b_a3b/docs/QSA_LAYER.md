@@ -367,3 +367,42 @@ wait, off the critical path); QSA_GQZERO=2, the default. B=32 4K went from about
 - **B=32 32K time split (chip 0, r48).** Indexer scan about 154 µs, radix select at G=1 (nb = 8192 per core) about 415 µs, K/V chunk loop about 880 µs.
   - At 32K the selection takes about as much time as the chunk loop, so it is the next lever.
   - The test prints a read-cost bound from the device selection: "K/V read bound". The model behind it (3 ns/request + 4.3 µs/MB) overestimates the measured loop by about 2x at B=32, so use it only to compare options.
+
+## Local select, tie cap and zero caches (r49 to r54)
+
+- **Local select (QSA_LSEL, default 1).** Used when one core serves a user and holds more than 2048 keys (G = 1, roughly B ≥ 22 at long contexts).
+  - A threshold T0 comes from a strided sample of 1024 keys, set so that about 1.5 TOPK keys are expected above it.
+  - One pass collects the keys ≥ T0 together with their indices, and a quickselect over those gives T.
+  - If fewer than TOPK keys were collected, all valid keys are taken instead, so the result is always exact and bit-identical to the radix.
+  - Measured with outputs bit-identical: B=32 32K 1704 → 1439 µs (selection 414 → 160 µs, including the test's debug score dump), B=24 16K 1228 → 1133 µs.
+  - An 11-bit histogram pass was tried first and dropped: it took 209 µs for 8192 keys, because every key does a dependent L1 read-modify-write.
+- **Tie cap (QSA_TIECAP, default 1).** Exactly TOPK blocks are kept even when several keys equal the threshold T. All keys > T are kept, then the keys == T in (core j, block) order up to the remaining count. The other tied keys are set to INVALID_KEY before the K/V plans read the keys.
+  - G = 1: done locally, through the candidate index list.
+  - G > 1: one extra round (tie counts go to the leader, quotas come back to the group), only when ties exist.
+  - Ties do occur on real data: scores are bf16-precision. Examples: B=32 4K user 0 had 513 blocks selected without the cap, 512 with it.
+  - Without ties, outputs are bit-identical to no cap (B=4 32K, B=1 32K).
+  - Cost with ties: about +6 µs at B=1 4K (the extra round). At B=32 32K it measured +33 µs, part of which is the test's debug dump of the keys.
+- **Zero caches.** With zero caches every indexer score ties, and without the cap every block is selected.
+  - B=32 32K: 5227 µs without the cap, 1558 µs with it. The whole model at B=32 32K with zero caches measured 5.43 ms per QSA layer.
+  - B=4 32K: 781 → 638 µs.
+  - time_decoder now fills idx_comp with random values; ZEROCACHE=1 keeps zeros.
+- **Device-selection rule at B=32.** Run B=32 with XDEV=1. Without it, the bf16 error of the HC mix lowers the score PCC, and the rule fails at 0.9996–0.9998 even though selection and attention are correct.
+- **Real prefill-written caches (CTXPT / CTXREF).** Layer 3 at pos 20479 / 24575 / 32767 with K, idx_raw and idx_comp from a 32K prefill passes the device-selection rule (worst 0.99984).
+
+### B=32 K/V read bound (from r48 to r54 measurements)
+
+- Current cost:
+  - Each selected 4-token block needs 16 reads of 128 B for K and 16 for V.
+  - At B=32 32K: 16390 blocks × 32 requests per chip, and the measured chunk loop is about 880 µs. That is about 1.7 ns per request chip-wide, 67 MB in total.
+  - Bytes alone take about 290 µs at 231 GB/s.
+  - The compute floor of the loop is about 284 µs, from the "no reads" experiment at B=32 4K.
+- **Token-contiguous K/V copy for decode.** One 2 KB read per block for K and one for V:
+  - 33k requests, about 55 µs of issue cost.
+  - The loop becomes bound by bytes and compute, about 300 µs instead of 880 µs: about -580 µs per layer, -5.8 ms per step at B=32 32K.
+  - Costs:
+    - a second K/V cache: 32 MB per user per layer per chip, about 10 GB per chip at 32 users × 32K × 10 layers;
+    - an extra fill in prefill;
+    - a tilize of 16 tiles per 32-row chunk on the compute cores.
+  - It changes the cache layout shared with prefill.
+- **Bigger chunks (64 tokens).** No change in the request count. The loop is read-bound (the "no compute" experiment matched as-is), so the gain is about zero at B=32.
+- **Whole tiles where cheaper.** Bound 1862 → 1677 µs in the read model, about -10%. Not built.
