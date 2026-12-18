@@ -100,6 +100,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 23:42 | Sparse row writes on masked expert weights | 0.2 | 0.08 | Native narrow and team builds passed without vector spills. Host checked 9000 single-column and paired ring slots. |
 | 23:46 | HiFi2 with left inner weights on isolated dots | 0.09 | 0.04 | Native orientation build and 24×2 checkpoint samples passed. |
 | 23:50 | 14684e690e, W13 quarters with ordinary and FINE_A tails | 0.04 | 0.031 | 40 exact B1/B16 schedule comparisons passed, W2 grouped accumulation remains unverified. |
+| 23:54 | Batch eight RHS masks, subtract signed W13 quarters | 0.11 | 0.044 | Five-controller native builds passed narrow and wide. FP64 signed controls at 1/8/72 tiles recovered the original outputs exactly. |
 
 ### Device results on 8f3296e606b
 
@@ -628,3 +629,9 @@ Check the identical grouped contractions with transposed inner weights on the le
 | Ordinary | 4 | 141.1/4578 | 4.29/4.85 | 3.72/3.62 | −0.040/0.051 |
 | FINE_A | 1 | 151.9/5799 | 3.99/4.49 | 3.41/3.42 | 0.280/0.433 |
 | FINE_A | 4 | 153.3/5840 | 3.84/4.42 | 3.22/3.30 | 0.125/0.072 |
+
+### Batched sparse masks and signed W13
+
+INK_MOE_MASK_BATCH issues one MATH group for eight consecutive masked RHS products while keeping the activation fixed. Each projection keeps the same matrix order. The number of product dispatches per decoder wave drops from 1728 to 216 on MATH, with the same 81.92 µs matrix floor. Request with MASK_BATCH and WEIGHT_MASK in the narrow comparison or --weight-mask --mask-batch with TMXACDO89 in prefill.
+
+Test a sign correction for additive accumulation bias with --expert-sum 3 --signed-w13. The host negates the second and fourth 576-channel slices within every W13 matrix. Both schedules then subtract the adjacent partials and add those two differences. This preserves the number of SFPU operations and the original unscaled matmul in exact arithmetic. The mean error divided by reference RMS is reported separately from multiplicative gain.

@@ -6,6 +6,24 @@
 #include <riscv_vector.h>
 #endif
 
+#ifdef INK_MOE_MASK_BATCH
+namespace ckernel {
+// matmul_block_k keeps the RHS stationary. Here each group of
+// eight consecutive RHS masks shares a stationary activation tile.
+template <unsigned X, unsigned Cols>
+ALWI void masked_block(unsigned input, unsigned dst, uint32_t call_line = __builtin_LINE()) {
+    LLK_SAN_FUNCTION();
+    state_configure(60, X, call_line);
+    UNPACK(({
+        for (unsigned lane = 0; lane < 8; ++lane) {
+            llk_unpack_AB_matmul(X, 60, input, lane * Cols, Cols, 1, 1);
+        }
+    }));
+    MATH((matmul_block_math_dynamic_throttle<true>(X, 60, dst, 0, Cols, 1, 8)));
+}
+}  // namespace ckernel
+#endif
+
 namespace ink::moe {
 static_assert(INK_MOE_PLANES == 8);
 
@@ -192,9 +210,13 @@ inline void packed_weights(uint32_t x, uint32_t w, uint32_t dst) {
 #endif
     split.push_back(8 * Columns);
     split.wait_front(8 * Columns);
+#ifdef INK_MOE_MASK_BATCH
+    masked_block<X, Columns>(x, dst);
+#else
     for (unsigned k = 0; k < 8; ++k) {
         matmul_block<true>(X, 60, x, k * Columns, dst, 0, Columns, 1, 1);
     }
+#endif
     split.pop_front(8 * Columns);
 }
 #endif
@@ -268,6 +290,20 @@ inline uint32_t partial_dst(uint32_t x, uint32_t dst) {
     return INK_MOE_SUM == 3 ? dst : dst + 2;
 }
 
+// Alternate the sign of W13 quarters on the host. A single
+// subtraction in each adjacent pair restores the original sign.
+template <unsigned Left, unsigned Right>
+inline void merge_quarter() {
+#ifdef INK_MOE_SIGNED_W13
+    static_assert(INK_MOE_SUM == 2 || INK_MOE_SUM == 3);
+    sub_binary_tile_init();
+    sub_binary_tile(Left, Right, Left);
+#else
+    add_binary_tile_init();
+    add_binary_tile(Left, Right, Left);
+#endif
+}
+
 template <uint32_t X, uint32_t W, uint32_t Columns>
 inline void close_partial(uint32_t x, uint32_t dst) {
     if constexpr (X == 0) {
@@ -279,9 +315,9 @@ inline void close_partial(uint32_t x, uint32_t dst) {
             }
         } else if constexpr (Columns == 1) {
             if (x == 71) {
+                merge_quarter<0, 1>();
+                merge_quarter<2, 3>();
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
-                add_binary_tile(2, 3, 2);
                 add_binary_tile(0, 2, dst);
                 if (dst == 0) {
                     keep_sum<4>();
@@ -291,9 +327,8 @@ inline void close_partial(uint32_t x, uint32_t dst) {
                 }
             }
         } else if (x == 35 || x == 71) {
-            add_binary_tile_init();
-            add_binary_tile(0, 2, 0);
-            add_binary_tile(1, 3, 1);
+            merge_quarter<0, 2>();
+            merge_quarter<1, 3>();
             if (x == 35) {
                 keep_sum<4, 2>();
                 init_precise<X, W, 2>();

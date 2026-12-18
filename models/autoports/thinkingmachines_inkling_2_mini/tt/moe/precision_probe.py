@@ -86,6 +86,17 @@ def wave_times(timing, selected, flags):
     )
 
 
+def sign_w13(tiles):
+    """Negate the second and fourth 576-channel quarters before upload."""
+    assert tiles.shape[-2:] == (2304, 32)
+    tiles.view(-1, 4, 576, 32)[:, 1::2].neg_()
+
+
+def offset_ppm(values, reference):
+    diff = values.double() - reference.double()
+    return float(1e6 * diff.mean() / reference.double().square().mean().sqrt())
+
+
 def check(
     mesh,
     root,
@@ -103,6 +114,7 @@ def check(
     expert_sum=0,
     mask_low=False,
     parts=(),
+    signed_w13=False,
 ):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -115,7 +127,10 @@ def check(
         packed_router = expand(router.transpose(-1, -2).reshape(128, 2304), route_planes)
     weights = [upload(mesh, packed_router), upload(mesh, bias)]
     for column in (2, 3):
-        weights.append(upload(mesh, torch.cat([p[column] for p in packed]), shard=True))
+        values = torch.cat([p[column] for p in packed])
+        if signed_w13 and column == 2:
+            sign_w13(values)
+        weights.append(upload(mesh, values, shard=True))
     weights.append(upload(mesh, coeff))
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
@@ -143,6 +158,8 @@ def check(
             baseline = None
             for version in variants:
                 flags = () if version == "base" else tuple(version.split("+"))
+                if signed_w13:
+                    flags = (*flags, "SIGNED_W13")
                 if precise_situ:
                     flags = (*flags, "SITU")
                 if precise_norm:
@@ -187,6 +204,13 @@ def check(
                     )
                     isolated, isolated_gain = stats(partials, matched)
                     print(f"device-route rank {isolated:.7g} gain {isolated_gain:.7g}", flush=True)
+                    print(
+                        "mean/RMS ppm",
+                        offset_ppm(result, g["moe"][:rows]),
+                        "device-route",
+                        offset_ppm(partials, matched),
+                        flush=True,
+                    )
                     print(
                         "ppm relative/gain/orthogonal",
                         describe(result, g["moe"][:rows].double()),
@@ -241,7 +265,10 @@ def main():
         default=[],
         help="Compare + separated diagnostics to the early dual-reader baseline, e.g. PUSH PUSH+ROUTE",
     )
+    ap.add_argument("--signed-w13", action="store_true")
     args = ap.parse_args()
+    if args.signed_w13 and not all(int(v[-1]) in (2, 3) for v in args.parts or (str(args.expert_sum),)):
+        ap.error("--signed-w13 requires W13 quarters in sum mode 2 or 3")
     if args.parts and (args.expert_sum or args.fine_a or args.planes != 8 or args.modes != ["XA"]):
         ap.error("Use --parts with --planes 8 --modes XA and omit --fine-a and --expert-sum")
     for version in args.compare:
@@ -265,6 +292,8 @@ def main():
         exchanges.update({"FORWARD", "COLUMNSEND"})
         if {"AHEAD", "CACHE"}.intersection(flags) and args.planes != 8:
             ap.error("AHEAD and CACHE require --planes 8")
+        if "MASK_BATCH" in flags and "WEIGHT_MASK" not in flags:
+            ap.error("MASK_BATCH requires WEIGHT_MASK")
         if "WEIGHT_MASK" in flags and (
             not args.mask_low
             or args.planes != 8
@@ -280,7 +309,7 @@ def main():
             flags
             - exchanges
             - readers
-            - {"WEIGHT_MASK"}
+            - {"WEIGHT_MASK", "MASK_BATCH"}
             - {
                 "AHEAD",
                 "CACHE",
@@ -326,6 +355,7 @@ def main():
                 args.expert_sum,
                 args.mask_low,
                 args.parts,
+                args.signed_w13,
             )
     finally:
         ttnn.close_mesh_device(mesh)

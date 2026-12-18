@@ -65,6 +65,8 @@ def program(
     expert_sum=0,
     mask_low=False,
     weight_mask=False,
+    mask_batch=False,
+    signed_w13=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -88,6 +90,10 @@ def program(
     modes = {"TMXACD" + x + y for x in ("", "O") for y in ("", "8", "9", "89")}
     if planes == 8 and not (resident and experiment in modes and precise_norm and precise_situ):
         raise ValueError("Eight expert planes require resident TMXACD with corrected SiTU and normalization")
+    if mask_batch and not weight_mask:
+        raise ValueError("Batched masks require weight masks")
+    if signed_w13 and expert_sum not in (2, 3):
+        raise ValueError("Signed W13 requires quarter sums")
     if weight_mask and (planes != 8 or fine_a or not mask_low or experiment != "TMXACDO89"):
         raise ValueError("Weight masks require TMXACDO89, eight planes and ordinary masked BF16 low terms")
     team = "T" in experiment
@@ -127,6 +133,10 @@ def program(
         flags.append(("INK_ROUTE_SUM", "1"))
     if weight_mask:
         flags.append(("INK_MOE_WEIGHT_MASK", "1"))
+    if mask_batch:
+        flags.append(("INK_MOE_MASK_BATCH", "1"))
+    if signed_w13:
+        flags.append(("INK_MOE_SIGNED_W13", "1"))
     if mask_low:
         if planes != 8:
             raise ValueError("Masking low terms requires eight projection planes")
@@ -347,6 +357,8 @@ def launch(
     expert_sum=0,
     mask_low=False,
     weight_mask=False,
+    mask_batch=False,
+    signed_w13=False,
     mask_cache=False,
     mask_ahead=False,
     paired_gate=False,
@@ -402,6 +414,8 @@ def launch(
         expert_sum=expert_sum,
         mask_low=mask_low,
         weight_mask=weight_mask,
+        mask_batch=mask_batch,
+        signed_w13=signed_w13,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

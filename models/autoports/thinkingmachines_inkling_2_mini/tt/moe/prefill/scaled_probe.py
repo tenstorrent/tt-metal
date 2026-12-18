@@ -15,7 +15,7 @@ from ....reference.weights import Checkpoint
 from ...platform_probe import traced_us
 from ...roofline import VISITS
 from ..dot_probe import describe
-from ..precision_probe import scaled_pack
+from ..precision_probe import scaled_pack, sign_w13
 from ..probe import program as decoder_program
 from ..probe import stats, upload, validate_grid
 from ..scaled import factor_tile
@@ -35,6 +35,7 @@ def decode(
     route_sum=False,
     expert_sum=0,
     mask_low=False,
+    signed_w13=False,
 ):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
@@ -49,6 +50,8 @@ def decode(
             packed[16 : 16 + n] = lo[i : i + n]
         tensors = [upload(mesh, packed), *weights, out]
         flags = ("SITU",) if precise_situ else ()
+        if signed_w13:
+            flags = (*flags, "SIGNED_W13")
         if precise_norm:
             flags = (*flags, "NORM")
         ttnn.generic_op(
@@ -210,6 +213,8 @@ def check(
     expert_sum=0,
     mask_low=False,
     weight_mask=False,
+    mask_batch=False,
+    signed_w13=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -224,7 +229,10 @@ def check(
         router = expand(router.transpose(-1, -2).reshape(128, 2304), route_planes)
     weights = [upload(mesh, router), upload(mesh, packed[0][1])]
     for c in (2, 3):
-        weights.append(upload(mesh, torch.cat([p[c] for p in packed]), shard=True))
+        values = torch.cat([p[c] for p in packed])
+        if signed_w13 and c == 2:
+            sign_w13(values)
+        weights.append(upload(mesh, values, shard=True))
     weights.append(upload(mesh, factor_tile(factors)))
     del packed
     x = g["mlp_input"][: max(sizes)]
@@ -234,7 +242,19 @@ def check(
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
         expected, reference = decode(
-            mesh, weights, hi, lo, mode, precise_situ, precise_norm, planes, fine_a, route_sum, expert_sum, mask_low
+            mesh,
+            weights,
+            hi,
+            lo,
+            mode,
+            precise_situ,
+            precise_norm,
+            planes,
+            fine_a,
+            route_sum,
+            expert_sum,
+            mask_low,
+            signed_w13,
         )
         assert torch.equal(reference, reference[0].expand_as(reference))
         variants = [configured]
@@ -302,6 +322,8 @@ def check(
                             expert_sum=expert_sum,
                             mask_low=mask_low,
                             weight_mask=weight_mask,
+                            mask_batch=mask_batch,
+                            signed_w13=signed_w13,
                             mask_cache=planes == 8 and "8" in experiment,
                             mask_ahead=planes == 8 and "9" in experiment,
                             paired_gate=planes == 8 and "O" in experiment,
@@ -341,6 +363,8 @@ def check(
                     expert_sum=expert_sum,
                     mask_low=mask_low,
                     weight_mask=weight_mask,
+                    mask_batch=mask_batch,
+                    signed_w13=signed_w13,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -404,6 +428,8 @@ def main():
     ap.add_argument("--route-sum", action="store_true")
     ap.add_argument("--mask-low", action="store_true")
     ap.add_argument("--weight-mask", action="store_true")
+    ap.add_argument("--mask-batch", action="store_true")
+    ap.add_argument("--signed-w13", action="store_true")
     ap.add_argument("--expert-sum", type=int, choices=(0, 1, 2, 3), default=0)
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
@@ -416,6 +442,8 @@ def main():
         help="Resident P M X A T U C D V G R B I J K E H, or short XA F L Z Q without --resident",
     )
     args = ap.parse_args()
+    if args.signed_w13 and args.expert_sum not in (2, 3):
+        ap.error("--signed-w13 requires W13 quarters")
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
     torch.set_num_threads(4)
@@ -454,6 +482,8 @@ def main():
                 args.expert_sum,
                 args.mask_low,
                 args.weight_mask,
+                args.mask_batch,
+                args.signed_w13,
             )
     finally:
         ttnn.close_mesh_device(mesh)
