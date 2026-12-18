@@ -50,8 +50,9 @@ def check(mesh, ckpt, args):
         pair = ProjectionPair(layer)
         if control:
             pair.stage.canonical |= pair.stage.hybrid
-            pair.stage.refine |= pair.stage.hybrid and table.shape[-1] * 32 >= 262144
+            pair.stage.refine |= (pair.stage.hybrid or pair.stage.hybrid_native) and table.shape[-1] * 32 >= 262144
             pair.stage.hybrid = False
+            pair.stage.hybrid_native = False
             pair.stage.own_queries = False
             pair.stage.paired = False
             pair.stage.full_stripe = False

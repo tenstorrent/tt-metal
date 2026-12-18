@@ -10,7 +10,17 @@ from .stage import DSA
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    options = ("hybrid", "own_queries", "canonical", "paired", "full_stripe", "compact", "direct", "refine")
+    options = (
+        "hybrid",
+        "hybrid_native",
+        "own_queries",
+        "canonical",
+        "paired",
+        "full_stripe",
+        "compact",
+        "direct",
+        "refine",
+    )
     for name in options:
         p.add_argument("--" + name.replace("_", "-"), action=argparse.BooleanOptionalAction, default=getattr(DSA, name))
     p.add_argument(
@@ -28,6 +38,8 @@ def main():
     )
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
+    if a.hybrid_native and (a.hybrid or a.canonical):
+        p.error("--hybrid-native preserves radix order and excludes --hybrid and --canonical")
     for name in options:
         setattr(DSA, name, getattr(a, name))
     print(a, flush=True)

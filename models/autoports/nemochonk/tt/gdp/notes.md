@@ -267,3 +267,17 @@ At f7decc1889 packed gates (32763) passed BF16 tests at T128/256/512 in 447.777,
 ### Balance BF16 and BFP8_B B1 readers, estimated 0.23 h starting 05:05 UTC
 
 A protected B1 projection transfers 20,398,080 bytes at a 39.84 µs minimum versus ~51 µs observed. The BF16 reader on each bank streams 983,040 bytes, while the three BFP8_B readers stream 522,240 each and can start fetching their 73,728-byte output projections early. That overlap can delay the BF16 reader by up to 3.46 µs per bank at 64 GB/s. Test delaying those output reads until all the BF16 input tiles have been retired. Separately, split the BF16 projection into groups of three and two output columns on independent cores and use eight slots for BF16 to maintain enough queued requests. The largest stream per reader drops to 589,824 B, close to the BFP8_B load. No changes to tensor packing, accumulation order or uploaded weights. Aim for ~3 µs from deferred output reads or 4–6 µs from balancing the readers. The tests require exact state and output against the existing compact schedule.
+
+At 6ef4e255c8 the resident dense variant with 3 readers passed at T65/128/256/512/513/2048 with exact replays. T2048 took 4484.414/4489.175 µs at layers 1 and 69, 5% slower than the 24-worker 3-reader blocked schedule, missing the predicted speedup. It reduces DRAM traffic but distributes activation reads to twice as many workers. Elapsed 0.48 h including queue and other experiments.
+
+At 3bb604febe, the 2048-row GDP launch in mode 81915 took 2364.281 µs vs 3212.429 µs with 512-row windows in mode 16379, a reduction of 26.4%. At 32K rows across 32 GDP layers this corresponds to 1.211 s vs 1.645 s. In jobs 1797570837 and 1797570820 both matched history, state and all active residual bits against 128-row mode 2043 for valid counts 2048, 2041, 513, 511 and 0, including a continuation from position 2048. Validation elapsed ~0.34 h including queue and work on decode. The protected B1 pipelined test at the same commit took 79.742/79.635 µs on layers 0 and 70.
+
+### Locate the first difference across prompt chunk sizes, estimated 0.1 h from 05:13 UTC
+
+Run tt.gdp.check_columns for per-rank byte counts at layer 0. Each pair compares a traced large prompt against equivalent smaller calls on a separate recurrent lane. Projected and partial hidden buffers are retained separately per 512-row window for readback instead of allowing the next window to overwrite them. The production scratch reuse is covered separately in tt.gdp.check_windows above.
+
+At ecc86174d4 the 4-reader resident dense variant took 4492.460/4475.253 µs for 2048 rows on layers 1 and 69, with exact replays. The 4-reader blocked result remains faster.
+
+### Place protected readers nearest to DRAM, estimate 0.07 h starting 05:21 UTC
+
+At ecc86174d4 the B1 protected projection with bank timers matched the compact reference in every output and state byte. Layer 70 took 80.313 µs. Across ranks the final protected column on bank 0 arrived at 50.4–51.0 µs. Other banks finished at 45.6–48.2 µs, with the BFP8_B workers at 26.9–41.4 µs. Bank 0 uses slot 3 for the larger BF16 projection, furthest in the placement search. Try assigning each bank's BF16 stripe to the closest available core while keeping each physical core's NoC virtual channel. The measured 5.4 µs imbalance bounds this change. Aim for a 2–4 µs saving without additional traffic.

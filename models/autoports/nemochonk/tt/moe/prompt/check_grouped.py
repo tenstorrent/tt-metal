@@ -103,7 +103,7 @@ def run(mesh, layer, gold, w, rows, raw, group_rows):
     groups = ((counts + group_rows - 1) // group_rows).sum().item()
     floor = distinct * 2 * 768 * 1024 * 17 / 16 / 512000
     print(
-        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, burst {Pipeline.burst}, bulk {Pipeline.combined_writes}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
+        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, partition {Pipeline.partition}, burst {Pipeline.burst}, bulk {Pipeline.combined_writes}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
         flush=True,
     )
 
@@ -117,6 +117,7 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--groups", type=int, nargs="+", default=[8])
+    p.add_argument("--partition", nargs="+", type=int, choices=(0, 1), default=[0])
     p.add_argument("--ahead", nargs="+", type=int, default=[Pipeline.ahead])
     p.add_argument("--rotate", nargs="+", type=int, default=[Pipeline.rotate])
     p.add_argument("--issue", nargs="+", type=int, choices=(1, 2, 4), default=[Pipeline.issue])
@@ -138,9 +139,10 @@ def main():
         layer = MoE(mesh, ckpt, a.layer, a.cache)
         for rows in a.rows:
             prior = None
-            for group, lead, rotation, issue, multicast, burst, writes in product(
-                a.groups, a.ahead, a.rotate, a.issue, a.multicast, a.burst, a.combined_writes
+            for group, lead, rotation, issue, multicast, burst, writes, partition in product(
+                a.groups, a.ahead, a.rotate, a.issue, a.multicast, a.burst, a.combined_writes, a.partition
             ):
+                Pipeline.partition = bool(partition)
                 Pipeline.burst = burst
                 Pipeline.combined_writes = bool(writes)
                 if a.lead_groups is not None:

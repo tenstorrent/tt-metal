@@ -3,6 +3,22 @@
 #include "selection.hpp"
 
 namespace pf {
+#ifdef FINE_CUTOFF
+// Sign plus 32 exponents and five mantissa bits per exponent. Saturate
+// each sign's tails but keep the low edge conservative for every bucket.
+inline uint32_t cutoff_anchor(uint32_t sign) { return sign ? 11872 : 3488; }
+inline uint32_t cutoff_bin(uint32_t key) {
+    const auto sign = key >> 31;
+    const auto high = key >> 18;
+    const auto low = cutoff_anchor(sign);
+    return (sign << 10) + (high < low ? 0 : high - low > 1023 ? 1023 : high - low);
+}
+inline uint32_t cutoff_edge(uint32_t bin) {
+    const auto digit = bin & 1023;
+    const auto sign = bin >> 10;
+    return digit ? (cutoff_anchor(sign) + digit) << 18 : sign << 31;
+}
+#endif
 // If every shard has at least TOP/SHARDS keys in or above a bucket,
 // the global top-k can only use that bucket and higher ones. An earlier
 // cutoff stays safe as additional keys arrive. Each processor handles
@@ -32,14 +48,23 @@ inline void share_cutoff(
         const auto keys = words(base + r * 32768);
         clear(hist);
         for (uint32_t i = 0; i < sizes[r]; ++i) {
+#ifdef FINE_CUTOFF
+            auto& count = words(hist)[cutoff_bin(keys[i])];
+            count = count + 1;
+#else
             add(hist, keys[i]);
+#endif
         }
         uint32_t bucket = 2047, take = TOP / SHARDS;
         while (bucket && words(hist)[bucket] < take) {
             take -= words(hist)[bucket];
             --bucket;
         }
+#ifdef FINE_CUTOFF
+        words(own)[r] = cutoff_edge(bucket);
+#else
         words(own)[r] = bucket << 21;
+#endif
     }
     auto peer = [&](uint32_t j, uint32_t addr) {
         const auto xy = get_arg_val<uint32_t>(9 + id - id % SHARDS + j);

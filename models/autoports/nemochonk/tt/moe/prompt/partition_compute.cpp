@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/relu.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+
+void kernel_main() {
+    constexpr uint32_t k = get_compile_time_arg_val(0);
+    constexpr uint32_t y = k == 24 ? 16 : 17, cols = 96 / k;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, y);
+    uint32_t count;
+    UNPACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    MATH(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    PACK(count = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId));
+    matmul_init(0, 1);
+    for (uint32_t g = 0; g < count; ++g) {
+        cb_wait_front(0, k);
+        cb_wait_front(1, 96);
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < cols; ++j) {
+            for (uint32_t i = 0; i < k; ++i) {
+                matmul_tiles(0, 1, i, j * k + i, j);
+            }
+        }
+        cb_pop_front(0, k);
+        cb_pop_front(1, 96);
+        if constexpr (k == 24) {
+            binop_with_scalar_tile_init();
+            for (uint32_t j = 0; j < cols; ++j) {
+                mul_unary_tile(j, 0x3d800000);
+            }
+            tanh_tile_init();
+            for (uint32_t j = 0; j < cols; ++j) {
+                tanh_tile(j);
+            }
+            relu_tile_init();
+            for (uint32_t j = 0; j < cols; ++j) {
+                relu_tile(j);
+            }
+            mul_binary_tile_init();
+            for (uint32_t j = 0; j < cols; ++j) {
+                mul_binary_tile(j, j, j);
+            }
+            binop_with_scalar_tile_init();
+            for (uint32_t j = 0; j < cols; ++j) {
+                mul_unary_tile(j, 0x43800000);
+            }
+        }
+        tile_regs_commit();
+        cb_reserve_back(y, cols);
+        tile_regs_wait();
+        for (uint32_t j = 0; j < cols; ++j) {
+            pack_tile(j, y);
+        }
+        tile_regs_release();
+        cb_push_back(y, cols);
+        if constexpr (k == 24) {
+            matmul_init(0, 1);
+        }
+    }
+}

@@ -196,9 +196,16 @@ void kernel_main() {
                     }
                     zero(dst + n * 256, (32 - n) * 256);
                 }
+#ifdef PREFETCH_INDEX
+                // The preceding tile needs no more keys. Its compaction
+                // can run while these eight bank requests are in flight.
+                if (k > lo) {
+                    ingest(k - 32);
+                }
+#endif
                 noc_async_read_barrier();
                 cb_push_back(IK_RM, 4);
-#ifdef SPLIT_INDEX
+#if defined(SPLIT_INDEX) && !defined(PREFETCH_INDEX)
                 if (k > lo) {
                     ingest(k - 32);
                 }

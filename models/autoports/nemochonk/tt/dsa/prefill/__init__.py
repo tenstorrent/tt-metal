@@ -40,6 +40,8 @@ def bind(
     refine=False,
     split_index=False,
     share_cutoff=False,
+    fine_cutoff=False,
+    prefetch_index=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     assert row_offset >= 0
@@ -151,6 +153,12 @@ def bind(
     tensors = [projected, pos, table, kv, ik_cache, out]
     if own_queries:
         cache_options.append(("OWN_QUERIES", "1"))
+    if prefetch_index:
+        assert split_index
+        cache_options.append(("PREFETCH_INDEX", "1"))
+    if fine_cutoff:
+        assert share_cutoff
+        cache_options.append(("FINE_CUTOFF", "1"))
     if share_cutoff:
         assert own_queries and split_index and shards == 4
         cache_options.append(("SHARED_CUTOFF", "1"))

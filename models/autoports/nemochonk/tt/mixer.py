@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A flat residual, two bank-local projections and a head-local mixer in one program."""
 
+import copy
 import math
 
 import torch
@@ -34,6 +35,7 @@ class GDP:
     inflight = 2
     pace_output = False
     split_values = False
+    near_values = False
     bank_profile = False
     excluded = gdp.WORKERS
     out_k = 12
@@ -225,6 +227,18 @@ class Mixer(stream._BankStreamOp):
             if split
             else self
         )
+        if self.protect_v and early is not None and self.stage.near_values:
+            # Assign BF16 stripes to the first cores selected by the bank
+            # placement search. Preserve each core's virtual channel.
+            layout = copy.copy(layout)
+            remap = []
+            for core, bank, r, vc in layout.assignments:
+                order = [VALUE_SLOTS[bank]]
+                if split:
+                    order.append(self.readers)
+                order.extend(i for i in range(self.readers) if i != VALUE_SLOTS[bank])
+                remap.append((core, bank, order[r], vc))
+            layout.assignments = remap
         targets = coords(self.mesh_device, [a[0] for a in layout.assignments]) if split else self.peers
         bank_profile = early is not None and self.stage.bank_profile
         divide = [("NEMO_SPLIT_VALUE", "1")] if split else []

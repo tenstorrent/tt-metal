@@ -3,6 +3,9 @@
 // (token * 10 + route within token) for one of the 512 experts.
 #include "api/dataflow/dataflow_api.h"
 #include "events.hpp"
+#ifndef NEMO_PLAN_WORKERS
+#define NEMO_PLAN_WORKERS 56
+#endif
 
 void kernel_main() {
     events::stamp(0);
@@ -14,7 +17,7 @@ void kernel_main() {
     }
 #if MOE_GROUP > 8
     // No ready count may arrive before all column counters are cleared.
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 56);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), NEMO_PLAN_WORKERS);
 #endif
     events::stamp(1);
 #endif
@@ -79,12 +82,12 @@ void kernel_main() {
     }
 #ifdef NEMO_STREAM_PLAN
     // Every destination counter must be cleared before we release the plan.
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 56);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), NEMO_PLAN_WORKERS);
 #endif
     events::stamp(3);
     records[0] = groups;
     asm volatile("fence" ::: "memory");
-    for (uint32_t i = 0; i < 56; ++i) {
+    for (uint32_t i = 0; i < NEMO_PLAN_WORKERS; ++i) {
         uint32_t xy = get_arg_val<uint32_t>(1 + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(1)), 1);
     }

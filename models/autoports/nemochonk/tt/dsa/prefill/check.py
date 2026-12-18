@@ -44,6 +44,8 @@ def run(
     refine,
     split_index,
     share_cutoff,
+    fine_cutoff,
+    prefetch_index,
 ):
     q, kv, iq, ik, mix = data
     if ties:
@@ -119,6 +121,8 @@ def run(
         probe=probe,
         split_index=split_index,
         share_cutoff=share_cutoff,
+        fine_cutoff=fine_cutoff,
+        prefetch_index=prefetch_index,
         refine=refine,
         canonical=canonical,
         metadata=state[0] if pad_to else None,
@@ -278,6 +282,8 @@ def main():
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--own-queries", action="store_true")
     parser.add_argument("--share-cutoff", action="store_true")
+    parser.add_argument("--fine-cutoff", action="store_true")
+    parser.add_argument("--prefetch-index", action="store_true")
     parser.add_argument("--split-index", action="store_true")
     parser.add_argument("--refine", action="store_true")
     parser.add_argument("--dump-row", type=int)
@@ -333,6 +339,8 @@ def main():
                 a.refine,
                 a.split_index,
                 a.share_cutoff,
+                a.fine_cutoff,
+                a.prefetch_index,
             )
     finally:
         ttnn.close_mesh_device(mesh)

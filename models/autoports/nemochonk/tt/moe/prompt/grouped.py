@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 
 
 class Pipeline:
+    partition = False
     group_rows = 32
     multicast = False
     ahead = 0
@@ -82,6 +83,11 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     assert 1 <= rows <= 2048
     m = group_rows or (8 if rows <= 256 else 16 if rows <= 512 else Pipeline.group_rows)
     assert m in (8, 16, 32)
+    if Pipeline.partition:
+        from .partition import parts
+
+        assert full is None
+        return parts(layer, rows, ids, latent, out, m)
     assert Pipeline.burst % Pipeline.issue == 0
     if Pipeline.multicast:
         assert Pipeline.burst == 4
