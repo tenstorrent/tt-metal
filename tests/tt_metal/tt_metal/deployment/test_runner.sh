@@ -415,7 +415,7 @@ if not runs:
     print("  no DIDT status.json")
     sys.exit()
 for s in json.loads(runs[-1].read_text()).get("steps", []):
-    if not s["key"].startswith("nd:noc-integrity"):
+    if not s["key"].startswith("nd:noc-from-"):
         continue
     devs = ", ".join(str(d["dev"]) for d in s.get("devices", []) if "dev" in d)
     print(f"  {s['key']}: {s['status']}" + (f" on chips {devs}" if devs else "") + f" ({s.get('reason', '')})")
