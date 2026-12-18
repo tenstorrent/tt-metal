@@ -1,4 +1,4 @@
-Current item: fix a pack-only mailbox wait in two-plane projection | started 2026-12-18 17:46:49 UTC | next: verify wide and narrow precision sweeps | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: multicast activation completion and specialize one-row packing | started 2026-12-18 17:47:48 UTC | next: verify wide and narrow projection corrections | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -546,3 +546,7 @@ At 086aa7a06df all 25 shapes and visits returned identical outputs with local st
 ### Projection mailbox correction
 
 At 6d8bbd7f48f, the first eager pass stopped after JIT. get_tile_address uses mailbox sends on UNPACK and receives on both MATH and PACK (tt_metal/hw/inc/internal/tt-1xx/dataflow_buffer.inl lines 150–166). I called it inside the PACK-only guard for the new sum. UNPACK never sent the address. The same pattern existed in the wide helper. Withdrawn from the queue before dispatch were ccd84f8f16c, ee0cccf6361 and 392a086c37d. Estimate 0.03 h for a correction shared across both helpers, 0.09 h device for repeat verification. Call the mailbox operation on all three controllers, leaving vector arithmetic on PACK. Retain all equality checks.
+
+### Activation completion
+
+Estimate 0.045 h. The barrier before MLP measured 126.5 μs for 48 fan-outs. Two front releases per step use the same 72 individual NoC increments and are bounded by ~0.25 ms. Keep staggered data delivery. Send only the four-byte ready word by multicast using the translated worker rectangles. At one row remove the dynamic row loop in the contiguous-to-tiled copy (0.13 ms total MLP layout span, including rendezvous). Expect 0.15–0.23 ms saved at B1. Check exactness versus the previous implementation for each of five layers at B1 and B16.

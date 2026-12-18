@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "stream.hpp"
+#ifdef INK_FAST_RELEASE
+#include "../attention/multicast.hpp"
+#endif
 #include "api/core_local_mem.h"
 #include "api/semaphore.h"
 
@@ -47,6 +50,11 @@ struct Group {
             done.wait(rows);
             done.set(0);
             const auto index = first + get_arg_val<uint32_t>(first);
+#ifdef INK_FAST_RELEASE
+            ready.set(1);
+            auto address = get_semaphore(1);
+            attn::broadcast<true>(index, address, address);
+#else
             const auto count = get_arg_val<uint32_t>(index);
             for (uint32_t r = 0; r < count; ++r) {
                 uint32_t rect = get_arg_val<uint32_t>(index + r + 1);
@@ -58,6 +66,7 @@ struct Group {
                 }
             }
             noc.async_atomic_barrier();
+#endif
         }
         ready.wait(1);
         ready.set(0);
