@@ -81,7 +81,7 @@ automatmul: **native** (its kernels read / write it as given), **converted** (on
 | bf16 / fp32 | native | **native** |
 | bf8_b / bf4_b | native | **native** in 32x32 tiles (NAT) and 16x32 tiles (64 B-aligned CB slots, NAT-4); 8x32 tiles: refused (NAT11: the bf16 + typecast route overran typecast's buffer, defect T-1) |
 | dtype=None | the input's dtype | the input's dtype |
-| ROW_MAJOR (untilize_out; a ROW_MAJOR output_tensor) | untilize_out accepted in 1D (ttnn.matmul only; ttnn.linear ignores it) but **wrong on BH** (defect T-10; PCC NAT12B_TT_PCC) [M round 3]; a ROW_MAJOR output_tensor without it: refused (spec mismatch) | **native** (NAT12b / NAT13, DESIGN.md 2.76): the 1D / 2D programs untilize in compute (pack_untilize into CB 11) and write row pages (posted + fenced); planned on both routes, native row-major or the best tiled plan + to_layout, the cheaper runs (last_info io names the second); interleaved 32x32-tile I/O, one weight matrix, bf16 / fp32 out; else converted (to_layout) |
+| ROW_MAJOR (untilize_out; a ROW_MAJOR output_tensor) | untilize_out accepted in 1D (ttnn.matmul only; ttnn.linear ignores it) but **wrong on BH** (defect T-10; PCC NAT12B_TT_PCC) [M round 3]; a ROW_MAJOR output_tensor without it: refused (spec mismatch) | **native** (NAT12b / NAT13 / NAT17, DESIGN.md 2.76): the BANDS, ROWS, 1D and 2D programs untilize in compute (pack_untilize into CB 11) and write row pages (posted + fenced); planned on both routes, native row-major or the best tiled plan + to_layout, the cheaper runs (last_info io names the second); interleaved 32x32-tile I/O, one weight matrix, bf16 / fp32 out; else converted (to_layout) |
 | output_tensor of the call's own spec | native (with a bias: fused, written in place) | **native**, also with a row bias (fused, written in place; NAT6: was a copy) |
 | output_tensor of another spec | refused (must match dtype / memory config) | converted (copy into it; beyond tt) |
 
@@ -191,7 +191,7 @@ Cells where tt-metal's best beats automatmul (in place or strips): GLX trb_m32 (
 | DRAM width-sharded weight with a partial last shard (Llama-70B BH W1W3: 3584 as 8 x 480) | 2 | TT_FATAL | native (in place; ValueError naming prepare_weight where the cut leaves 3 strip widths) |
 | DRAM interleaved weight with ceil(N/32) % 8 != 0 | 6 | refused in matmul | NAT: read in place tile by tile (1D / 2D) |
 | input dtype float32 | 4 | refused | NAT: native (unpacked as tf32, as tt-metal) |
-| untilize_out (row-major output) | 2 | ignored | native (1D / 2D row-major) or the priced-cheaper tiled plan + to_layout (NAT13); tt-metal's untilize_out returns wrong data on BH (T-10) |
+| untilize_out (row-major output) | 2 | ignored | native (BANDS / ROWS / 1D / 2D row-major) or the priced-cheaper tiled plan + to_layout (NAT13, NAT17); tt-metal's untilize_out returns wrong data on BH (T-10) |
 | batched weight (per head / per expert) | ~14 | refused | NAT round 3: native (batched mode); QB2 vs tt on the same I/O: experts 0.55-0.79, DeepSeek wkv_b 0.90-0.91 interleaved, 0.61-0.99 on tt's batched DRAM-sharded I/O (Galaxy re-run owed) |
 | runtime second operand (attention, GDN state, MoE combine) | ~31 | refused (L1), re-planned per address (DRAM) | NWT: wrapped and planned once per tensor spec, not per address; L1 interleaved native (NWT-3); L1-sharded by batch native (PV) |
 | global_cb / sub_device_id (prefetcher) | ~12 | refused | sub_device_id: native (NAT-4); global_cb: native (GCB, DESIGN.md 2.64) |

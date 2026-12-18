@@ -14057,6 +14057,24 @@ writers for BANDS (astream_out) and ROWS (§4 NAT13-2).
 
 **Device.** NAT12B_DEVICE.
 
+**BANDS and ROWS (NAT17, NAT13-2).** The two families the tiled route won on now write row pages too. compute.cpp,
+after the last pack (cb_out holds the core's MR x W tiles row-major, epilogue applied; a K split's other bands have
+returned before), runs amm_rm::untilize_block<W, 1, W> into CB 11 (two tile rows of the core's width); astream_out takes
+it tile row by tile row and writes each datum row as one request per run of consecutive output columns (amm_rm::block
+with astream_out's AMM_OCOL column map; a padded core pops unwritten), posted with the fence read-back on DRAM (finish
+at CB 11's free space), never fence-early. Planner: tiles_only and the ROWS gate no longer exclude a row-major call;
+32-row tiles only (BANDS shapes of 16-row tiles skipped). L1: shape5 / rows::shape count CB 11. Price: rm_tail_cycles
+(the untilize pass as a reload of the core's tiles plus 32 x rows row issues) added in the BANDS tail per output core and
+at each ROWS core's end (ROWS drops its per-tile-page issue term for it); both routes stay priced (plan_call). Offline
+(nat17 vs head 8ea3457c8e3): 0 / 332, 0 / 498, determinism, accuracy 551 identical, krn 857 OK fabric off / on, 0 diff
+(no row-major case in those sets); the row-major door audit (krn rm=1 on every case): 821 programs OK fabric off and on,
+48 refused at build, all configurations matmul_io never sends row-major (40 on 16-row-tile inputs, 8 Galaxy dt_* with a
+bf8 / bf4 output). Over the 332 set with every call row-major (pharn rm=1) the picks move from 1D 88 / BANDS 68 (tiled
+route) to BANDS 124 / 1D 34 native, e.g. qb2 notra_m32 prep 1D -> BANDS (0.90 x), glx l70_wo prep 0.88 x. Planning
+(both walks): serial max 0.089 s (glx q27_inproj_p128 prep; median 9 ms), 0.101 s on one case under 8-way load.
+Mock JIT (P150): every BANDS / ROWS row-major case (forced BANDS, P2, K split, spill, ragged, raw strips, ROWS, bias +
+activation, output_tensor) builds. Device: NAT17_DEVICE.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -16432,7 +16450,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   so it has no one-tile SFPU form; ttnn.linear runs it (as every activation) by unary_chain too, so this is parity, not
   a loss. Native form (coordinator, 2026-12-18): a plan with 1-tile final subblocks, leaving 4 Dst tiles of scratch for
   tt-metal's LLK sequence per output tile (planner flag like tiles_only; priced by the probe on that sequence).
-- **NAT13-2 (2026-12-18, §2.76): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
+- **NAT13-2 (2026-12-18, §2.76; native on tcheda/automatmul-nat17, device check pending): row-major output from BANDS and ROWS.** A row-major call whose best plan is BANDS / ROWS
   runs that plan and ttnn.to_layout (priced cheaper than the 1D / 2D row-major plan): one op after the call. Native:
   row-major page writers in astream_out (BANDS) and the ROWS writer, the untilize pass in compute.cpp (GCB's
   amm_epi::untilize_rows), priced by the same rm tail.
