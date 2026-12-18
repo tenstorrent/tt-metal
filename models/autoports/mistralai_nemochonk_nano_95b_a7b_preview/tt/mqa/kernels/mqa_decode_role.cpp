@@ -73,12 +73,13 @@ constexpr uint32_t cb_ofin = get_named_compile_time_arg_val("cb_ofin");
 constexpr uint32_t cb_stackrm = get_named_compile_time_arg_val("cb_stackrm");
 constexpr uint32_t cb_stack = get_named_compile_time_arg_val("cb_stack");
 constexpr uint32_t cb_cout = get_named_compile_time_arg_val("cb_cout");
-// DM-only buffers
-constexpr uint32_t cb_pt = get_named_compile_time_arg_val("cb_pt");
-constexpr uint32_t cb_xchg = get_named_compile_time_arg_val("cb_xchg");
-constexpr uint32_t cb_keys = get_named_compile_time_arg_val("cb_keys");
-constexpr uint32_t cb_sel = get_named_compile_time_arg_val("cb_sel");
-constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
+// DM-only buffers: one CB (same L1 address on every core), byte offsets
+constexpr uint32_t cb_dm = get_named_compile_time_arg_val("cb_dm");
+constexpr uint32_t o_pt = get_named_compile_time_arg_val("o_pt");
+constexpr uint32_t o_xchg = get_named_compile_time_arg_val("o_xchg");
+constexpr uint32_t o_keys = get_named_compile_time_arg_val("o_keys");
+constexpr uint32_t o_sel = get_named_compile_time_arg_val("o_sel");
+constexpr uint32_t o_stage = get_named_compile_time_arg_val("o_stage");
 // semaphores
 constexpr uint32_t s_const = get_named_compile_time_arg_val("s_const");
 constexpr uint32_t s_in = get_named_compile_time_arg_val("s_in");
@@ -165,16 +166,16 @@ void kernel_main() {
     const uint32_t zero_tile = cbase + K_ZERO * 2048;
 
     // ---- position and page table
-    const uint32_t stage = base_of(cb_stage);
+    const uint32_t stage = (base_of(cb_dm) + o_stage);
     {
         const InterleavedAddrGen<true> pg{.bank_base_address = carg(A_POS), .page_size = 128};
         noc_async_read(pg.get_noc_addr(0), stage, 128);
         const uint32_t ptb = carg(A_PTB);
         const InterleavedAddrGen<true> ptg{.bank_base_address = carg(A_PT), .page_size = ptb};
-        noc_async_read(ptg.get_noc_addr(u), base_of(cb_pt), ptb);
+        noc_async_read(ptg.get_noc_addr(u), (base_of(cb_dm) + o_pt), ptb);
         noc_async_read_barrier();
     }
-    volatile tt_l1_ptr uint32_t* pt = L1W(base_of(cb_pt));
+    volatile tt_l1_ptr uint32_t* pt = L1W((base_of(cb_dm) + o_pt));
     const uint32_t t = L1W(stage)[u];
     const uint32_t jlast = t >> 5;
     const uint32_t dense = (t + 1 <= TOPK) ? 1 : 0;
@@ -184,7 +185,7 @@ void kernel_main() {
     {
         cb_reserve_back(cb_meta, 1);
         volatile tt_l1_ptr uint32_t* mt = L1W(get_write_ptr(cb_meta));
-        volatile tt_l1_ptr uint32_t* mb = L1W(base_of(cb_xchg) + 4 * X_META);
+        volatile tt_l1_ptr uint32_t* mb = L1W((base_of(cb_dm) + o_xchg) + 4 * X_META);
         const uint32_t vals[6] = {ngroups, dense, owner, t, jlast, npush};
         for (uint32_t i = 0; i < 6; ++i) {
             mt[i] = vals[i];
@@ -201,7 +202,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < N_IN; ++i) {
         l1copy(ib + i * 2048, zero_tile, 2048);
     }
-    {
+    {  // (the barrier below also covers the zero copies)
         // stage: q [4 x 256] (2 KB) | qI [4 x 128] (1 KB) | w (64 B) | kI_t (256 B)
         const InterleavedAddrGen<true> qg{.bank_base_address = carg(A_Q), .page_size = 2048};
         const InterleavedAddrGen<true> qig{.bank_base_address = carg(A_QI), .page_size = 1024};
@@ -244,7 +245,6 @@ void kernel_main() {
             }
         }
     }
-    noc_async_read_barrier();  // zero copies landed before the rows? (rows are written after: order below)
     cb_push_back(cb_in, N_IN);
     tr.mark(3);
 
@@ -289,8 +289,8 @@ void kernel_main() {
     // ---- gather K|V rows of the selected keys, 32 rows (32 KB) per chunk
     noc_semaphore_wait(L1W(get_semaphore(s_sel)), 1);
     tr.mark(5);
-    const uint32_t nsel = L1W(base_of(cb_sel))[0];
-    volatile tt_l1_ptr uint32_t* sel = L1W(base_of(cb_sel)) + 16;
+    const uint32_t nsel = L1W((base_of(cb_dm) + o_sel))[0];
+    volatile tt_l1_ptr uint32_t* sel = L1W((base_of(cb_dm) + o_sel)) + 16;
     const InterleavedAddrGen<true> kvg{.bank_base_address = carg(A_KV), .page_size = 1024};
     const uint32_t nchunk = (nsel + 31) / 32;
     for (uint32_t c = 0; c < nchunk; ++c) {
@@ -314,7 +314,7 @@ void kernel_main() {
 #elif defined(COMPILE_FOR_BRISC)
     // =============================================================== BRISC: appends, selection, exchanges, sends
     const uint32_t u = parg(P_U), g = parg(P_G);
-    const uint32_t xb = base_of(cb_xchg);
+    const uint32_t xb = (base_of(cb_dm) + o_xchg);
     volatile tt_l1_ptr uint32_t* X = L1W(xb);
     noc_semaphore_wait(L1W(get_semaphore(s_meta)), 1);
     const uint32_t ngroups = X[X_META + M_NGROUPS], dense = X[X_META + M_DENSE], owner = X[X_META + M_OWNER];
@@ -328,12 +328,11 @@ void kernel_main() {
 
     // ---- owner: appends (K|V row, patched indexer-key tiles)
     if (owner) {
-        cb_wait_front(cb_const, N_CONST);  // page table / zero tile not needed; just ordering is fine
-        const uint32_t stage = base_of(cb_stage) + 4096;
+        const uint32_t stage = (base_of(cb_dm) + o_stage) + 4096;
         const InterleavedAddrGen<true> ng{.bank_base_address = carg(A_KVNEW), .page_size = 1024};
         noc_async_read(ng.get_noc_addr(u), stage, 1024);
         noc_async_read_barrier();
-        volatile tt_l1_ptr uint32_t* pt = L1W(base_of(cb_pt));
+        volatile tt_l1_ptr uint32_t* pt = L1W((base_of(cb_dm) + o_pt));
         const InterleavedAddrGen<true> kvg{.bank_base_address = carg(A_KV), .page_size = 1024};
         noc_async_write(stage, kvg.get_noc_addr(pt[t / BS] * BS + t % BS), 1024);
         cb_wait_front(cb_patched, 4);
@@ -350,7 +349,7 @@ void kernel_main() {
     }
     tr.mark(2);
 
-    volatile tt_l1_ptr uint32_t* selbuf = L1W(base_of(cb_sel));
+    volatile tt_l1_ptr uint32_t* selbuf = L1W((base_of(cb_dm) + o_sel));
     volatile tt_l1_ptr uint32_t* sel = selbuf + 16;
     uint32_t nsel = 0;
     volatile tt_l1_ptr uint32_t* dbg = nullptr;
@@ -370,11 +369,11 @@ void kernel_main() {
         for (uint32_t b = 0; b < NBINS; ++b) {
             H[b] = 0;
         }
-        volatile tt_l1_ptr uint16_t* keys = L1H(base_of(cb_keys));
+        volatile tt_l1_ptr uint16_t* keys = L1H((base_of(cb_dm) + o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
         for (uint32_t b = 0; b < ntiles; ++b) {
-            cb_wait_front(cb_scores, b + 1);
-            const uint32_t sb = get_read_ptr(cb_scores) + b * 4096;
+            cb_wait_front(cb_scores, 1);
+            const uint32_t sb = get_read_ptr(cb_scores);
             for (uint32_t R = 0; R < 32; ++R) {
                 const uint32_t i = b * 32 + R;
                 volatile tt_l1_ptr uint16_t* kr = keys + i * 32;
@@ -396,6 +395,7 @@ void kernel_main() {
                     kr[c] = (uint16_t)k16;
                 }
             }
+            cb_pop_front(cb_scores, 1);
         }
         const uint32_t nkeys = ngroups * 32;
         // ---- slice-merge round: H -> merged (every core gets the group's merged histogram)
@@ -457,11 +457,11 @@ void kernel_main() {
         const uint32_t tau = (b1 << 8) | b2;
         const uint32_t ties_needed = TOPK - above;  // >= 1
         // ---- tie quota round (core order)
-        X[X_TIES + 63] = H[b2];
+        X[X_MYMX] = H[b2];
         {
             const uint32_t ties = xb + 4 * X_TIES;
             if (G > 1) {
-                noc_async_write_multicast_loopback_src(xb + 4 * (X_TIES + 63), rect_mcast(ties + 4 * g), 4, G);
+                noc_async_write_multicast_loopback_src(xb + 4 * X_MYMX, rect_mcast(ties + 16 * g), 16, G);
             } else {
                 X[X_TIES] = H[b2];
             }
@@ -474,7 +474,7 @@ void kernel_main() {
             noc_semaphore_wait_min(L1W(get_semaphore(s_ties)), G);
         }
         uint32_t prefix = 0;
-        for (uint32_t s = 0; s < g; ++s) prefix += X[X_TIES + s];
+        for (uint32_t s = 0; s < g; ++s) prefix += X[X_TIES + 4 * s];
         uint32_t quota = ties_needed > prefix ? ties_needed - prefix : 0;
         // ---- compaction (positions)
         for (uint32_t n = 0; n < nkeys && nsel < SELCAP; ++n) {
@@ -484,11 +484,10 @@ void kernel_main() {
                 sel[nsel++] = (g + (n >> 5) * G) * 32 + (n & 31);
             }
         }
-        cb_pop_front(cb_scores, ntiles);
         dinfo[0] = tau;
         dinfo[1] = above;
         dinfo[2] = ties_needed;
-        dinfo[3] = X[X_TIES + g];
+        dinfo[3] = X[X_TIES + 4 * g];
     }
     selbuf[0] = nsel;
     *L1W(get_semaphore(s_sel)) = 1;
@@ -519,7 +518,7 @@ void kernel_main() {
         selbuf[2] = dinfo[1];
         selbuf[3] = dinfo[2];
         selbuf[4] = dinfo[3];
-        noc_async_write(base_of(cb_sel), dg.get_noc_addr(u * G + g), 4 * (16 + SELCAP));
+        noc_async_write((base_of(cb_dm) + o_sel), dg.get_noc_addr(u * G + g), 4 * (16 + SELCAP));
         noc_async_write_barrier();
     }
 
@@ -553,11 +552,11 @@ void kernel_main() {
     }
     tr.mark(6);
     if (nchunk) {
-        cb_wait_front(cb_const, N_CONST);
         cb_reserve_back(cb_M, 1);
         const uint32_t Mb = get_write_ptr(cb_M);
-        l1copy(Mb, get_read_ptr(cb_const) + K_ZERO * 2048, 4096);  // fp32 tile of zeros (2 zero bf16 tiles)
-        noc_async_read_barrier();
+        for (uint32_t r = 0; r < 32; ++r) {  // column 0 is all that is read (column broadcast)
+            L1W(Mb + tofs(r, 0, 4))[0] = 0;
+        }
         for (uint32_t h = 0; h < 4; ++h) {
             uint32_t best = 0;
             for (uint32_t s = 0; s < G; ++s) {
@@ -666,9 +665,8 @@ void kernel_main() {
             mul_init(cb_kold, cb_in);
             tile_regs_acquire();
             mul_tiles(cb_kold, cb_in, k, I_KEEP, 0);
-            binary_reuse_dest_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, __LINE__);
-            binary_reuse_dest_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
-                cb_in, I_KNEW + k, 0);
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in);
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_in, I_KNEW + k, 0);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_patched, k);
@@ -803,8 +801,8 @@ void kernel_main() {
         const bool masked = (c + 1 == nchunk) && lastvalid < 32;
         if (masked) {
             cb_wait_front(cb_amask, 1);
-            binary_reuse_dest_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, __LINE__);
-            binary_reuse_dest_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, 0, 0);
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask);
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_amask, 0, 0);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -922,8 +920,8 @@ void kernel_main() {
             mul_init(cb_l, cb_corr);
             tile_regs_acquire();
             mul_tiles(cb_l, cb_corr, 0, 0, 0);
-            binary_reuse_dest_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rs, __LINE__);
-            binary_reuse_dest_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rs, 0, 0);
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rs);
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_rs, 0, 0);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -1025,17 +1023,17 @@ void kernel_main() {
     const uint32_t my_ndt = (g < 8) ? ((8 - g + G - 1) / G) : 0;
     if (my_ndt) {
         constexpr uint32_t RT = SROWS / 32;
-        cb_wait_front(cb_stackrm, my_ndt * RT * 2);
         reconfig_data_format_srca(cb_stackrm);
         pack_reconfig_data_format(cb_stack);
         tilize_init(cb_stackrm, 2, cb_stack);
-        cb_reserve_back(cb_stack, my_ndt * RT * 2);
         for (uint32_t i = 0; i < my_ndt * RT; ++i) {
-            tilize_block(cb_stackrm, 2, cb_stack, i * 2, i * 2);
+            cb_wait_front(cb_stackrm, 2);
+            cb_reserve_back(cb_stack, 2);
+            tilize_block(cb_stackrm, 2, cb_stack);
+            cb_push_back(cb_stack, 2);
+            cb_pop_front(cb_stackrm, 2);
         }
         tilize_uninit(cb_stackrm, cb_stack);
-        cb_push_back(cb_stack, my_ndt * RT * 2);
-        cb_pop_front(cb_stackrm, my_ndt * RT * 2);
         cb_wait_front(cb_stack, my_ndt * RT * 2);
         cb_reserve_back(cb_cout, my_ndt);
         for (uint32_t kk = 0; kk < my_ndt; ++kk) {

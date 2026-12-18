@@ -1,0 +1,226 @@
+"""MQA decode stage (tt/mqa/decode.py) vs torch, with real block weights and synthetic normed inputs.
+
+Per case (batch, positions t per user): fill the paged caches with the history 0..t-1 (golden projections), run one
+decode step at position t, then check
+  - appends: cache row t (K|V) and indexer key t,
+  - selection: device set vs exact top-2048 of fp32 scores recomputed from the device-quantized keys (overlap),
+    and that it is a valid top-2048 of the 16-bit order keys (no unselected key above the threshold),
+  - attention output vs fp32 attention over the device's set (stage arithmetic) and over the fp32 set (end-to-end).
+Mode "time": per-step time over context and batch (traced replay), random cache contents.
+Run: python tests/test_mqa_decode.py [correct|time]  (through tools/devjob.sh)
+"""
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import common as CM
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import decode as D
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def rel(a, b):
+    return float((a - b).norm() / b.norm())
+
+
+def bf(x):
+    return x.to(torch.bfloat16).float()
+
+
+def order16(v):
+    """16-bit order key of fp32 values (as the kernel: top 16 bits of the monotone uint32 key, min 1)."""
+    u = v.float().contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    key = torch.where(u >= 0x80000000, (~u) & 0xFFFFFFFF, u | 0x80000000)
+    k16 = key >> 16
+    return torch.clamp(k16, min=1)
+
+
+def attend_set(Q, K, V, sel):
+    """Q [16, 256], K/V [L, 256], sel: index tensor -> [16, 256] fp32."""
+    k, v = K[sel], V[sel]
+    a = (Q @ k.T) / 16.0
+    return a.softmax(-1) @ v
+
+
+def run_case(mesh, W, batch, ts, seed=0):
+    BS = 64
+    need = [(t + 1 + BS - 1) // BS for t in ts]
+    nb = sum(need) + 4
+    cache = C.allocate(mesh, nb, BS)
+    perm = torch.randperm(nb, generator=torch.Generator().manual_seed(seed)).tolist()
+    pts, o = [], 0
+    for n in need:
+        pts.append(perm[o : o + n])
+        o += n
+    max_ctx = max(ts) + 1
+    dec = D.MQADecode(mesh, cache, batch, max_ctx, debug=True)
+    ins = dict(q=[], qi=[], wi=[], kvnew=[], kinew=[])
+    hist = []
+    for u, t in enumerate(ts):
+        h = G.synthetic_h(W, t + 1, seed=seed * 100 + u)
+        P = G.projections(W, h)
+        kv = torch.cat([P["K"], P["V"]], 1)  # [t+1, 512]
+        if t > 0:
+            pt_dev = C.page_table_tensor(mesh, pts[u])
+            kv_dev = ttnn.from_torch(kv[:t].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                     device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            C.fill_kv(mesh, cache, kv_dev, pt_dev, 0, t)
+            tp = (t + 31) // 32 * 32
+            ki = torch.zeros(1, 1, tp, 128)
+            ki[0, 0, :t] = P["kI"][:t]
+            ki_dev = ttnn.from_torch(ki, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                     mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            C.fill_idx(mesh, cache, ki_dev, pt_dev, 0, t)
+        ins["q"].append(P["Q"][t].reshape(-1))
+        ins["qi"].append(P["qI"][t].reshape(-1))
+        ins["wi"].append(P["wI"][t])
+        ins["kvnew"].append(kv[t])
+        ins["kinew"].append(P["kI"][t])
+        hist.append(P)
+    npt = max(len(p) for p in pts)
+    ptm = torch.zeros(batch, npt, dtype=torch.int32)
+    for u in range(batch):
+        ptm[u, : len(pts[u])] = torch.tensor(pts[u])
+    dec.write_inputs(q=torch.stack(ins["q"]), qi=torch.stack(ins["qi"]), wi=torch.stack(ins["wi"]),
+                     kvnew=torch.stack(ins["kvnew"]), kinew=torch.stack(ins["kinew"]), pos=ts, pt=ptm)
+    t0 = time.time()
+    dec.run()
+    ttnn.synchronize_device(mesh)
+    print(f"  first run (incl. compile) {time.time() - t0:.1f}s", flush=True)
+    out = dec.read_out()
+    dbg = dec.read_dbg()
+    fails = []
+    for u, t in enumerate(ts):
+        P = hist[u]
+        pt_dev = C.page_table_tensor(mesh, pts[u])
+        kvd = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, cache, pt_dev, t + 1))[0]).float()
+        tp = (t + 1 + 31) // 32 * 32
+        kid = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, cache, pt_dev, tp))[0]).float()[0, 0, : t + 1]
+        app_kv = float((kvd[t] - bf(ins["kvnew"][u])).abs().max())
+        app_ki = rel(kid[t], P["kI"][t])
+        Kq, Vq = kvd[:, :256], kvd[:, 256:]
+        sc = G.index_scores(bf(P["qI"][t : t + 1]), bf(P["wI"][t : t + 1]), kid)[0]  # [t+1]
+        sel_dev, info = dbg[u]
+        n_dev = len(sel_dev)
+        if t + 1 <= D.TOPK:
+            sel_ref = torch.arange(t + 1)
+        else:
+            sel_ref = torch.sort(torch.topk(sc, D.TOPK).indices).values
+        ov = len(set(sel_dev.tolist()) & set(sel_ref.tolist())) / len(sel_ref)
+        valid = True
+        if t + 1 > D.TOPK:
+            k16 = order16(sc)
+            m = torch.zeros(t + 1, dtype=torch.bool)
+            m[sel_dev] = True
+            lo = int(k16[m].min()) if m.any() else 0
+            hi = int(k16[~m].max()) if (~m).any() else 0
+            valid = (n_dev == D.TOPK) and hi <= lo
+        Qb = bf(P["Q"][t])
+        o_dev = out[u].reshape(16, 256)
+        o_set = attend_set(Qb, Kq, Vq, sel_dev.long()) if n_dev else torch.zeros(16, 256)
+        o_ref = attend_set(P["Q"][t], P["K"][: t + 1], P["V"][: t + 1], sel_ref)
+        p1, r1, p2, r2 = pcc(o_dev, o_set), rel(o_dev, o_set), pcc(o_dev, o_ref), rel(o_dev, o_ref)
+        print(f"RES b{batch} u{u} t={t}: append kv maxdiff={app_kv:.3g} kI rel={app_ki:.4f} | sel n={n_dev} "
+              f"overlap={ov:.4f} valid16={valid} | out vs devset pcc={p1:.5f} rel={r1:.4f} | vs fp32 pcc={p2:.5f} "
+              f"rel={r2:.4f}", flush=True)
+        if t + 1 > D.TOPK:
+            print(f"    info(core0)={info[0]}", flush=True)
+        if app_kv > 0 or app_ki > 0.02:
+            fails.append((batch, u, t, "append"))
+        if not valid or ov < 0.98:
+            fails.append((batch, u, t, "select"))
+        if p1 < 0.999 or p2 < 0.99:
+            fails.append((batch, u, t, "out"))
+    ttnn.deallocate(cache.kv)
+    ttnn.deallocate(cache.idx)
+    return fails
+
+
+def main_correct():
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    W = G.load_weights(blk)
+    mesh = CM.open_mesh()
+    fails = []
+    try:
+        for batch, ts in ((1, [37]), (1, [2047]), (1, [2048]), (1, [5000]), (4, [100, 3000, 70, 9001]),
+                          (16, [i * 613 + 5 for i in range(16)])):
+            print(f"case b{batch} t={ts}", flush=True)
+            fails += run_case(mesh, W, batch, ts)
+    finally:
+        ttnn.close_mesh_device(mesh)
+    print("FAILS", fails, flush=True)
+    sys.exit(1 if fails else 0)
+
+
+def main_time():
+    mesh = CM.open_mesh()
+    rows = []
+    try:
+        for batch, ctx in ((1, 4096), (1, 32768), (16, 4096), (16, 32768), (1, 131072), (4, 131072)):
+            BS = 64
+            per = (ctx + 1 + BS - 1) // BS
+            nb = per * batch + 4
+            g = torch.Generator().manual_seed(0)
+            with CM.heartbeat("random caches"):
+                kv = ttnn.from_torch((torch.randn(nb * BS, 512, generator=g) * 0.7).to(torch.bfloat16),
+                                     dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                     mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+                idx = ttnn.from_torch(torch.randn(nb, 1, BS, 128, generator=g), dtype=ttnn.bfloat8_b,
+                                      layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            cache = C.MQACache(kv=kv, idx=idx, block_size=BS, num_blocks=nb)
+            dec = D.MQADecode(mesh, cache, batch, ctx + 1, trace=True)
+            ptm = torch.arange(nb - 4, dtype=torch.int32).reshape(batch, per)
+            dec.write_inputs(q=torch.randn(batch, 4096) * 0.5, qi=torch.randn(batch, 512), wi=torch.randn(batch, 4) * 0.01,
+                             kvnew=torch.randn(batch, 512), kinew=torch.randn(batch, 128), pos=[ctx] * batch, pt=ptm)
+            dec.run()
+            ttnn.synchronize_device(mesh)
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            for _ in range(10):
+                dec.run()
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            n = 5
+            t0 = time.time()
+            for _ in range(n):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh)
+            us = (time.time() - t0) / (n * 10) * 1e6
+            ttnn.release_trace(mesh, tid)
+            dec.run()
+            ttnn.synchronize_device(mesh)
+            tr = dec.prog.read_trace()[0]
+            # per-RISC event times relative to the earliest NCRISC start, max over cores
+            t_start = min(ev[0][1] for c in tr.values() for ev in [c["ncrisc"]] if ev)
+            stages = {}
+            for c in tr.values():
+                for risc, evs in c.items():
+                    for e, tt in evs:
+                        k = f"{risc}:{e}"
+                        stages[k] = max(stages.get(k, 0), (tt - t_start) & 0xFFFFFFFF)
+            floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136)
+            floor_us = floor_b / 512e3
+            print(f"TIME b{batch} ctx={ctx}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
+                  flush=True)
+            print("  stages (max over cores, cycles from start @1.35GHz-ish):",
+                  " ".join(f"{k}={v}" for k, v in sorted(stages.items())), flush=True)
+            rows.append((batch, ctx, us, floor_us))
+            ttnn.deallocate(kv)
+            ttnn.deallocate(idx)
+    finally:
+        ttnn.close_mesh_device(mesh)
+    for r in rows:
+        print("SUMMARY b=%d ctx=%d step=%.1fus floor=%.1fus util=%.2f" % (r[0], r[1], r[2], r[3], r[3] / r[2]))
+
+
+if __name__ == "__main__":
+    (main_time if len(sys.argv) > 1 and sys.argv[1] == "time" else main_correct)()
