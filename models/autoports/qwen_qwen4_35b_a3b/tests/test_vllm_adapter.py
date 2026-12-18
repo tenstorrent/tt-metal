@@ -58,7 +58,7 @@ def main():
     try:
         t0 = time.time()
         ad = G.Qwen4ForCausalLM.initialize_vllm_model(Cfg(), mesh, 32, max_seq_len=8192)
-        nb = 2048
+        nb = 2048 + 128
         ad.allocate_kv_cache((nb, 1, 64, 256), None, 40)
         ad.warmup_model_prefill(enable_trace=False)
         ad.warmup_model_decode(enable_trace=False)
@@ -115,6 +115,20 @@ def main():
         ref2 = ad.prefill_forward(
             toks_tensor([A2], 306), np.array([0]), np.array([306]), pt_rows(700), None, empty_slots=[11]
         )[0, 0]
+        # control: the same prompt as a 2-chunk continuation (0..256 | 256..306) in a fresh slot
+        ad.prefill_forward(
+            toks_tensor([A2], 306),
+            np.array([0]),
+            np.array([256]),
+            pt_rows(1700),
+            None,
+            empty_slots=[15],
+            prefill_sampling_mask=[False],
+        )
+        o = ad.prefill_forward(
+            toks_tensor([A2], 306), np.array([256]), np.array([306]), pt_rows(1700), None, empty_slots=[15]
+        )
+        check("control: 2-chunk continuation == one-shot", o[0, 0], ref2)
         pt = pt_rows(260)
         pt[0, 4:] = torch.arange(900, 900 + W - 4)
         o = ad.prefill_forward(toks_tensor([A2], 306), np.array([256]), np.array([306]), pt, None, empty_slots=[7])

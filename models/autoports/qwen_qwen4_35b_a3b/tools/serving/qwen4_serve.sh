@@ -1,0 +1,61 @@
+#!/bin/bash
+# Qwen4-35B-A3B vLLM server + client checks + clean stop, as ONE device job:
+#   tools/devjob.sh 3600 900 logs/serve_qwen4.log -- tools/serving/qwen4_serve.sh <port>
+# Env: QWEN4_DECODE_BACKEND (scaffold|fused), MAX_MODEL_LEN, QWEN4_KV_TOKENS, TT_ADDITIONAL_CONFIG, CHECKS (checks
+# script args, e.g. --quick), EXTRA_ARGS. Never unset TT_VISIBLE_DEVICES / TT_MESH_GRAPH_DESC_PATH.
+set -u
+PORT=${1:-8731}
+ROOT=/home/vkovacevic/bringup-qwen4-p300/tt-metal
+M=$ROOT/models/autoports/qwen_qwen4_35b_a3b
+SNAP=/home/vkovacevic/bringup-qwen4-p300/hf/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8
+CFG=$M/serve_config
+cd "$ROOT"
+source python_env/bin/activate
+: "${TT_VISIBLE_DEVICES:?}"; : "${TT_MESH_GRAPH_DESC_PATH:?}"
+export PYTHONPATH=$ROOT
+export HF_HOME=/home/vkovacevic/bringup-qwen4-p300/hf HF_HUB_OFFLINE=1
+export MESH_DEVICE=P300 TT_METAL_TRACE_ALLOC_TRACKING=1
+export QWEN4_DECODE_BACKEND=${QWEN4_DECODE_BACKEND:-scaffold}
+export TT_MODEL_CLASS_OVERRIDES="TTQwen4MoeForConditionalGeneration=models.autoports.qwen_qwen4_35b_a3b.tt.generator_vllm:Qwen4ForCausalLM"
+MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}
+if [ "$QWEN4_DECODE_BACKEND" == "fused" ]; then
+  DEF_TT='{"tt": {"sample_on_device_mode": "decode_only", "trace_mode": "decode_only", "trace_region_size": 268435456}}'
+else
+  DEF_TT='{"tt": {"trace_mode": "none"}}'   # scaffold: untraced, host-sampled
+fi
+TT_ADDITIONAL_CONFIG=${TT_ADDITIONAL_CONFIG:-$DEF_TT}
+[ -f "$CFG/config.json" ] || python "$M/tools/serving/make_served_config.py" "$SNAP" "$CFG"
+echo "[serve] $(date -u +%FT%TZ) backend=$QWEN4_DECODE_BACKEND port=$PORT max_model_len=$MAX_MODEL_LEN tt=$TT_ADDITIONAL_CONFIG"
+
+python -m vllm.entrypoints.openai.api_server --model "$SNAP" --hf-config-path "$CFG" \
+  --served-model-name Qwen/Qwen4-35B-A3B --tokenizer "$SNAP" --trust-remote-code \
+  --chat-template "$SNAP/tokenizer-compat/chat_template.jinja" --host 127.0.0.1 --port "$PORT" \
+  --max-model-len "$MAX_MODEL_LEN" --max-num-seqs 32 --block-size 64 --max-num-batched-tokens 8192 \
+  --async-scheduling --enable-prefix-caching --enable-prompt-tokens-details \
+  --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder \
+  --additional-config "$TT_ADDITIONAL_CONFIG" ${EXTRA_ARGS:-} &
+SPID=$!
+
+ok=0
+for i in $(seq 1 360); do
+  if ! kill -0 $SPID 2>/dev/null; then echo "[serve] server exited early"; break; fi
+  if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then ok=1; break; fi
+  sleep 5
+done
+RC=1
+if [ $ok == 1 ]; then
+  echo "[serve] $(date -u +%FT%TZ) server healthy"
+  curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q "Qwen/Qwen4-35B-A3B" || { echo "[serve] port $PORT does not serve our model"; }
+  python "$M/tools/serving/qwen4_checks.py" --url "http://127.0.0.1:$PORT" --model Qwen/Qwen4-35B-A3B ${CHECKS:-} \
+    2>&1 | sed 's/^/[checks] /'
+  RC=${PIPESTATUS[0]}
+  curl -s "http://127.0.0.1:$PORT/metrics" | grep -E "^vllm:(num_preemptions_total|prompt_tokens_total|generation_tokens_total|prefix_cache_(queries|hits)_total)" | sed 's/^/[metrics] /'
+fi
+echo "[serve] $(date -u +%FT%TZ) stopping server"
+kill -INT $SPID 2>/dev/null
+for i in $(seq 1 60); do kill -0 $SPID 2>/dev/null || break; sleep 2; done
+kill -0 $SPID 2>/dev/null && { echo "[serve] server did not stop, SIGKILL"; kill -KILL $SPID; RC=137; }
+wait $SPID 2>/dev/null
+pgrep -f "EngineCore|vllm.entrypoints" -a | grep -- "--port $PORT" && echo "[serve] WARNING leftover processes"
+echo "[serve] $(date -u +%FT%TZ) done rc=$RC"
+exit $RC

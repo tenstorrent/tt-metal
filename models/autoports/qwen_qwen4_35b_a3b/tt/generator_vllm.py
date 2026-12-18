@@ -196,7 +196,8 @@ class SlotState:
     def snapshot(self, slot):
         P, S = self.P, self.S
         return dict(
-            rec={li: self._slice0(t, slot) for li, t in S.gdn_rec.items()},
+            # clone: never let a snapshot alias the live state buffer
+            rec={li: self.ttnn.clone(self._slice0(t, slot)) for li, t in S.gdn_rec.items()},
             conv={li: P.read_slot_rows(t, slot, False) for li, t in S.gdn_conv.items()},
             ple={li: P.read_slot_rows(t, slot, False) for li, t in S.ple_conv.items()},
             ctx=S.ple_ctx.get(slot).clone() if slot in S.ple_ctx else None,
@@ -210,18 +211,7 @@ class SlotState:
     def restore(self, slot, snap):
         ttnn, P, S = self.ttnn, self.P, self.S
         for li, t in S.gdn_rec.items():
-            parts = []
-            if slot > 0:
-                parts.append(ttnn.slice(t, [0, 0, 0, 0], [slot] + list(t.shape)[1:]))
-            parts.append(snap["rec"][li])
-            if slot < t.shape[0] - 1:
-                parts.append(ttnn.slice(t, [slot + 1, 0, 0, 0], list(t.shape)))
-            new = ttnn.concat(parts, dim=0)
-            ttnn.copy(new, t)
-            ttnn.deallocate(new)
-            for p in parts:
-                if p is not snap["rec"][li]:
-                    ttnn.deallocate(p)
+            ttnn.fill_cache(t, snap["rec"][li], slot)  # the same in-place slot write prefill uses for the GDN state
         for li, t in S.gdn_conv.items():
             P.write_slot_rows(t, snap["conv"][li], slot)
         for li, t in S.ple_conv.items():
@@ -239,16 +229,14 @@ class SlotState:
             parts = [self._slice0(t, int(p)) for p in perm]
             new = ttnn.concat(parts, dim=0)
             ttnn.copy(new, t)
-            for x in parts + [new]:
-                ttnn.deallocate(x)
+            del parts, new  # slices may be views of t: freed by refcount, never ttnn.deallocate
         for t in list(S.gdn_conv.values()) + list(S.ple_conv.values()):
             n, _, _, C = t.shape
             r = ttnn.to_layout(t, RM)
             parts = [ttnn.slice(r, [0, 0, int(p), 0], [n, 1, int(p) + 1, C]) for p in perm]
             new = ttnn.to_layout(ttnn.concat(parts, dim=2), TILE)
             ttnn.copy(new, t)
-            for x in parts + [new, r]:
-                ttnn.deallocate(x)
+            del parts, new, r
         old = dict(S.ple_ctx)
         S.ple_ctx.clear()
         for i, p in enumerate(perm):
