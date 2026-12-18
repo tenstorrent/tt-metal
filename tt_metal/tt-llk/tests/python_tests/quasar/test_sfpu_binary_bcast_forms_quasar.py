@@ -179,6 +179,20 @@ def _mul_bcast_scalar_touched(iterations, vector_mode):
 )
 def test_sfpu_mul_bcast_scalar_quasar(iterations, vector_mode, tile_layout):
     """One sfpu_bcast_scalar_load, then sfpu_mul_bcast_scalar<ITERATIONS>(tile, vector_mode) on two tiles."""
+    _mul_bcast_scalar_case(iterations, vector_mode, tile_layout)
+
+
+@pytest.mark.quasar
+@parametrize(
+    iterations=[3, 7],
+    tile_layout=_FORMS_TILE_LAYOUTS,
+)
+def test_sfpu_mul_bcast_scalar_partial_group_quasar(iterations, tile_layout):
+    """ITERATIONS 3 (one group padded with NOPs) and 7 (a full group plus a group of three)."""
+    _mul_bcast_scalar_case(iterations, VectorMode.RC, tile_layout)
+
+
+def _mul_bcast_scalar_case(iterations, vector_mode, tile_layout):
     gen = torch.Generator().manual_seed(1202)
     data0 = _forms_uniform(gen, -4.0, 4.0)
     data1 = _forms_uniform(gen, -4.0, 4.0)
