@@ -18,6 +18,10 @@ void kernel_main() {
     const uint32_t helpers = get_arg_val<uint32_t>(6);
     sync += 1 + helpers;
 #endif
+#ifdef NEMO_L1_GATE
+    const uint32_t scan_xy = sync;
+    sync += 6;
+#endif
     for (uint32_t pass = first; pass < stop; ++pass) {
         const uint32_t kgroups = pass ? groups : 1;
         const uint32_t ngroups = pass ? 1 : groups;
@@ -57,6 +61,21 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
                 cb_push_back(2, m * 96);
+            } else
+#elif defined(NEMO_L1_GATE)
+            if (pass) {
+                cb_reserve_back(3, m * k_down);
+                for (uint32_t i = 0; i < m && start + i * 32 < rows; ++i) {
+                    for (uint32_t j = 0; j < 6; ++j) {
+                        uint32_t h = (j + index) % 6;
+                        uint32_t xy = get_arg_val<uint32_t>(scan_xy + h);
+                        uint32_t off = get_write_ptr(52) + (start / 32 + i) * 4096;
+                        auto addr = get_noc_addr(xy >> 16, xy & 65535, off);
+                        noc_async_read(addr, get_write_ptr(3) + (i * 6 + h) * 4096, 4096);
+                    }
+                }
+                noc_async_read_barrier();
+                cb_push_back(3, m * k_down);
             } else
 #endif
                 for (uint32_t i = 0; i < m; ++i) {

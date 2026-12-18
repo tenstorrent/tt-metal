@@ -93,7 +93,9 @@ class ProjectionPair:
         self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
 
-    def fragment(self, x, projected, mixed, partial, rows, first, stop, sync, tiled=None, helpers=None):
+    def fragment(
+        self, x, projected, mixed, partial, rows, first, stop, sync, tiled=None, helpers=None, local_gate=None
+    ):
         pair = self.decode
         m = 4 if tiled is not None else 1 if rows <= 32 else 2
         k = self.stage.out_k
@@ -114,7 +116,7 @@ class ProjectionPair:
             ]
         else:
             cbs = [
-                cb(grid, [i], n, BF16)
+                cb(grid, [2, 3] if i == 2 and local_gate else [i], n, BF16)
                 for i, n in [(0, 96), (1, chunk * (4 if tagged else 2)), (2, 96 * m), (16, m * 2)]
             ]
         if self.profile is not None:
@@ -122,6 +124,7 @@ class ProjectionPair:
             cbs.append(cb(grid, [51], 1, BF16))
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         helper_xy = coords(self.mesh, helpers) if helpers else []
+        gate_xy = coords(self.mesh, local_gate) if local_gate else []
         for c, b, r, vc in self.layout.assignments:
             index = b * pair.readers + r
             src = x if tiled is None else tiled
@@ -132,6 +135,7 @@ class ProjectionPair:
                     src = self.stage.normalized_x
             rt[c.x][c.y] = [pair.weights.buffer_address(), b, r * tiles * 2048, rows, vc]
             deps = [len(helper_xy), *helper_xy] if helpers else []
+            deps.extend(gate_xy)
             for i in range(first, stop):
                 deps.extend(sync(c, ("up", "down")[i]))
             wt[c.x][c.y] = [
@@ -164,6 +168,7 @@ class ProjectionPair:
                 )
                 + ([("NEMO_GDP_PANELS", "1")] if sync.peers and name == "io" else [])
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
+                + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
@@ -286,6 +291,7 @@ class ProjectionPair:
                 grid = grid.merge(edge.reserved)
             history, memory = (stage.history, stage.state) if cache is None else cache
             state = [stage.packed, history, memory]
+            local_gate = [] if helpers and len(helpers) == 32 and self.mode & 128 else None
             body = prefill_op.stage(
                 self.mesh,
                 *state,
@@ -302,10 +308,16 @@ class ProjectionPair:
                 metadata=metadata,
                 profile=self.profile,
                 panels=panels,
+                local_gate=local_gate,
             )
             if metadata is not None:
                 state.append(metadata)
-            parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync, tiled=tiled, helpers=helpers)]
+            if local_gate:
+                edge.local_x = edge.local_x.merge(core_set(local_gate))
+            parts = [
+                (*body, [*state, self.mask]),
+                self.fragment(*args, 0, 2, sync, tiled=tiled, helpers=helpers, local_gate=local_gate),
+            ]
             run = (
                 edge.bind(parts, [projected, mixed])
                 if wide is not None

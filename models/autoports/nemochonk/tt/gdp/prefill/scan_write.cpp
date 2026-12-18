@@ -35,7 +35,15 @@ void kernel_main() {
             uint32_t row = t * 4 + 3;
             for (uint32_t j = 0; j < 4; ++j) {
                 uint32_t src = get_read_ptr(32) + (j / 2) * 2048 + (row / 16) * 1024 + (j % 2) * 512 + (row % 16) * 32;
+#ifdef NEMO_L1_GATE
+                // One pair of BF16 tiles for each 32 tokens on the scan worker.
+                uint32_t token = start + t;
+                uint32_t dest = get_write_ptr(52) + (token / 32) * 4096 + (j / 2) * 2048 + (token / 16 % 2) * 1024 +
+                                (j % 2) * 512 + (token % 16) * 32;
+                noc_async_write(src, get_noc_addr(dest), 32);
+#else
                 noc_async_write(src, out.get_noc_addr((start + t) * 6 + head) + 32 * j, 32);
+#endif
             }
         }
         noc_async_write_barrier();

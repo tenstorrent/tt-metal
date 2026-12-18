@@ -78,3 +78,9 @@ At 6250766328 the serialized 128-row layer spends 210/184/71 µs on the three in
 ### Overlap normalization and TP exchange, estimated 0.3 h starting 02:55
 
 At 128/256 rows the 6250766328 profiles spend 38/62 µs in normalization and 90/171 µs exchanging partials. Publishing each 64-row panel to input GEMM and fabric as it completes can hide roughly 12/36 µs of normalization and 35/105 µs of exchange. Reuse the projection cohort's monotonic barrier over both up and down phases. All workers publish an event for a tail even when they have no work left. Restrict to full groups of 32 helper workers. Add no extra CBs.
+
+The preparation rewrite at 151bc28a83 lowered the serial 128/256 recurrence from 184/317 to 157/268 µs. With profiling, mode 27 took 651.300 and 1154.018 µs for the whole layer. Median scan interval is 6.9 µs per eight tokens after the first. Elapsed 0.15 agent h, including overlapped panel design.
+
+### Read gated tiles directly, estimated 0.3 h starting 02:58
+
+At 151bc28a83, each projection worker spends about 18 µs reading activations in a 35 µs output projection panel. These are 384 reads of 128 B each. Instead, extend the existing shared CB52 (the normalized input on entry helpers) to the six scan workers. On scan workers it holds a packed pair of 2048 B activation tiles for each 32 rows, using two thirds of the existing 6144 B per group of 32 rows. Have the 32 projection workers issue 12 reads of 4096 B, directly to tile storage, skipping DRAM and tilization. The six sources each supply 262144 B per panel, a port floor of 6.07 µs each at 32 B per cycle versus 18 µs current median. Aim to save 7–10 µs per panel. No projection or boundary CB growth, only the smaller scan workers gain activation buffers. Retain the row-major gated output in the standalone test and object API. Use the new path only for fused calls whose callers do not use the intermediate.

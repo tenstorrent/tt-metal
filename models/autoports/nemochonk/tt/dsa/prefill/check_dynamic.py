@@ -8,32 +8,55 @@ import torch
 
 import ttnn
 
-from ....reference.fp32 import Checkpoint, snapshot_path
+from ....reference.fp32 import Carry, Checkpoint, snapshot_path, sparse_mqa, write
 from ...attention import Attention
 from ...gdp.connection import Exchange
 from ...gdp.mixer import ProjectionPair
 from ...mixer import Mixer
 from ...runtime import Runtime
-from ..check import compare, projections
+from ..check import compare, extend, projections
 from .check_pair import ranks
 from .stage import allocate
 
 
-def check(mesh, ckpt, gold, layer, capacity, table_width):
+def check(mesh, ckpt, gold, layer, capacity, table_width, prefix, sharing):
     assert 32 <= capacity <= 256 and table_width >= 16
     rt = Runtime(mesh, sampler=False)
     exchange = Exchange(mesh).reserve(capacity)
     decode = Mixer(mesh, ckpt, layer, Attention, readers=3)
     pair = ProjectionPair(decode)
+    pair.stage.sharing = sharing
     residual = allocate(mesh, capacity * 3, 3072)
     out = allocate(mesh, capacity * 3, 3072)
     meta = rt.zeros(1, 32)
     table = rt.zeros(1, table_width)
-    pages = 1 + torch.randperm(32).reshape(2, 16)
+
+    def w(name):
+        return ckpt(f"layers.{layer}." + name)
+
+    length = prefix + len(gold["input"])
+    blocks = (length + 31) // 32
+    assert table_width >= blocks
+    pages = 1 + torch.randperm(2 * blocks).reshape(2, blocks)
     slots = (pages[:, :, None] * 32 + torch.arange(32)).flatten(1)
-    cache = (allocate(mesh, 33 * 32, 512), allocate(mesh, 33 * 32, 128), 32)
-    for tensor in cache[:2]:
-        rt.put(tensor, torch.full(tuple(tensor.shape), 0.125))
+    arena = (2 * blocks + 1) * 32
+    cache = (allocate(mesh, arena, 512), allocate(mesh, arena, 128), 32)
+    _, kv, _, ik, _ = projections(gold["attention_input"], lambda key: w("attention." + key))
+    prior = [extend(x, prefix)[:prefix].bfloat16().float() for x in (kv, ik)]
+    if prefix:
+        carry = Carry(length)
+        k, v = prior[0].chunk(2, dim=-1)
+        for name, value in (("k", k), ("v", v), ("index", prior[1])):
+            carry.append(name, value)
+        carry.offset = prefix
+        update = sparse_mqa(gold["attention_input"], w, {}, carry)
+        gold = dict(gold, attention_output=update, post_attention=write(gold["input"], update, w, "attention"))
+    seeded = []
+    for tensor, rows in zip(cache[:2], prior):
+        values = torch.full(tuple(tensor.shape), 0.125)
+        values[slots[:, :prefix]] = rows
+        rt.put(tensor, values)
+        seeded.append(values)
     rt.put(residual, torch.zeros(3 * capacity, 3072))
     ops = {}
     for n in sorted({32, capacity}):
@@ -43,11 +66,10 @@ def check(mesh, ckpt, gold, layer, capacity, table_width):
     rt.sync()
 
     def copies():
-        return [torch.stack(ranks(t, 33 * 32, t.shape[-1])) for t in cache[:2]]
+        return [torch.stack(ranks(t, arena, t.shape[-1])) for t in cache[:2]]
 
     before = copies()
-    assert all((t == 0.125).all() for t in before)
-    _, kv, _, ik, _ = projections(gold["attention_input"], lambda key: ckpt(f"layers.{layer}.attention." + key))
+    assert all(torch.equal(actual, expected[None].expand_as(actual)) for actual, expected in zip(before, seeded))
     schedule = [
         (capacity, 0, 0, 1),
         (32, 1, 0, 17),
@@ -67,17 +89,17 @@ def check(mesh, ckpt, gold, layer, capacity, table_width):
             live = slice(start, start + count)
             block[:count] = gold["input"][live]
             data = torch.zeros((1, 32), dtype=torch.int32)
-            data[0, :3] = torch.tensor([start, lane, count])
+            data[0, :3] = torch.tensor([prefix + start, lane, count])
             pt = torch.zeros((1, table_width), dtype=torch.int32)
-            pt[0, :16] = pages[lane]
+            pt[0, :blocks] = pages[lane]
             rt.put(table, pt)
             rt.put(meta, data)
             rt.put(residual, block.reshape(-1, 3072))
             rt.replay(traces[n])
             rt.sync()
             after = copies()
-            written = slots[lane, live]
-            untouched = torch.ones(33 * 32, dtype=torch.bool)
+            written = slots[lane, prefix + start : prefix + start + count]
+            untouched = torch.ones(arena, dtype=torch.bool)
             untouched[written] = False
             for name, old, new, expected in zip(("KV", "index key"), before, after, (kv, ik)):
                 assert torch.equal(old[:, untouched], new[:, untouched]), "cache write outside valid range"
@@ -104,6 +126,8 @@ def main():
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--capacity", type=int, default=128)
     p.add_argument("--table-width", type=int, default=1024)
+    p.add_argument("--prefix", type=int, default=0)
+    p.add_argument("--share", type=int, nargs=2, metavar=("QUERIES", "SHARDS"))
     a = p.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(71)
@@ -113,7 +137,7 @@ def main():
     try:
         for idx in a.layers:
             gold = torch.load(a.goldens / f"layer_{idx:02d}.pt", weights_only=True, mmap=True)
-            check(mesh, ckpt, gold, idx, a.capacity, a.table_width)
+            check(mesh, ckpt, gold, idx, a.capacity, a.table_width, a.prefix, a.share)
     finally:
         ttnn.close_mesh_device(mesh)
 

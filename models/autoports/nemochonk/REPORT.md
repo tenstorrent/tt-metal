@@ -1,4 +1,4 @@
-Current item: traced prompt integration | Started 2026-12-18T02:54:00Z | Next: served short accuracy and GPQA-10 | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: adapter accuracy and warm HTTP checkpoint | Started 2026-12-18T02:58:34Z | Next: GPQA-10 and API suite | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -122,3 +122,9 @@ Estimate 1.5 h for expert dispatch and weighted matmuls, 1.0 h for wide, shared,
 ## Traced prompt integration
 
 Estimate 0.5 h, expected 128 rows about 0.11 s. Reuse the device position and row count across all programs. GDP, dense FFN and MoE each run as one program. For DSA prompt rows the sparse search and attention use up to 110 workers with about 800 KiB of static CBs per core. Reserving projection workers through both phases takes away over a quarter of the search grid, and their buffers cannot coexist on the same workers. Use three programs for DSA prefill, fusing normalization and first projections, causal cache insertion and sparse attention, then output projection with TP reduction and residual. Revisit the split by timing. Single-token chunks reuse the decode sublayers.
+
+d087d1c577 seven-sublayer prefill test passed 17, 111, 1, 127 and 128-token continuations with shuffled pages and state slot 15. 151bc28a83 full 72 with B16 bindings, 863680 L1 bytes per bank still free before static CBs. Including the one final vocabulary projection, 128 tokens took 92.533 ms, continued 128 chunks 94.648/93.174/93.906 ms. Two cold 256-token replays (128 physical rows) 185.89 and 184.36 ms for the first and second 256 tokens. 0.066 h elapsed to first full pass. 10/10 top tokens matched fp32, endpoint KL through 0.003318. End-to-end residual relative error up to 0.09862 in these runs. Exact logits at fixed boundaries in multi-trace vs individual launches. Moving the boundaries by 17 tokens changed one or more scores by up to 0.792. This merits an explicit cold vs session test on the serving policy.
+
+## Adapter and HTTP checkpoint
+
+Estimate 0.3 h to compare short and long teacher-forced logits, plus 0.25 h to assess concurrent HTTP throughput and determinism. Serve through the registered model with exactly the traced warmup, masks and sampling flags used in vLLM. Request host logits for teacher scoring. Keep the speed sweep separate using real SSE, async decode and device sampling. For the first checkpoint use a 2048-token scheduler budget and 128-row device chunks so 16 requests can prefill 128 tokens each in the same step.

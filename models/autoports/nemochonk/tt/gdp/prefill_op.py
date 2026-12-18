@@ -70,6 +70,7 @@ def stage(
     metadata=None,
     profile=None,
     panels=False,
+    local_gate=None,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -87,6 +88,9 @@ def stage(
     assert groups >= 1
     # Use contiguous heads within each worker group.
     scans = slots[:6]
+    if local_gate is not None:
+        # Expose the distributed output owners to the downstream GEMM.
+        local_gate.extend(scans)
     preparers = slots[6 : 6 + 6 * groups]
     if sync is not None:
         sync.link("up", workers, "prepare", preparers, 0, panels)
@@ -155,6 +159,8 @@ def stage(
             flags.append(("DYNAMIC_PROMPT", "1"))
         if panels and name in ("prepare_read", "scan_write"):
             flags.append(("NEMO_GDP_PANELS", "1"))
+        if local_gate is not None and name == "scan_write":
+            flags.append(("NEMO_L1_GATE", "1"))
         if profile is not None and name == "scan_write":
             flags.append(("NEMO_PROFILE", str(profile.buffer_address())))
         return ttnn.KernelDescriptor(

@@ -18,6 +18,9 @@ void kernel_main() {
 #ifdef NEMO_TILED_X
             const uint32_t source = pass ? 3 : 2;
             if (pass)
+#elif defined(NEMO_L1_GATE)
+            const uint32_t source = pass ? 3 : 2;
+            if (!pass)
 #else
             constexpr uint32_t source = 2;
 #endif

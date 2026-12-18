@@ -26,6 +26,7 @@ class DSA:
     excluded = ()
     in_width = 2304
     out_k = 32
+    sharing = None
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -56,7 +57,13 @@ class DSA:
 
     def bind(self, projected, mixed, rows, metadata=None):
         assert self.cache is not None
-        return bind(self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params, metadata=metadata)
+        options = {}
+        if self.sharing is not None:
+            queries, shards = self.sharing
+            options = dict(fabric=True, queries=queries, shards=shards)
+        return bind(
+            self.mesh, projected, mixed, *self.cache, tokens=rows, params=self.params, metadata=metadata, **options
+        )
 
     def qnorm(self, x, rows, sync):
         cores = [ttnn.CoreCoord(*xy) for xy in self.norm_cores]
