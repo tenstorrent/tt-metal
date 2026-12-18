@@ -34,7 +34,8 @@ constexpr uint32_t ACT_SL = 30;    // act tiles per owner
 constexpr uint32_t HID_T = 120;    // hidden tiles
 constexpr uint32_t INTER_T = 480;  // intermediate tiles
 
-// Semaphore ids (program-local, all M cores). Attention stage uses 8..23 (SEM_QKV = 8 on A cores).
+// Semaphore ids (program-local, all M cores). A cores (disjoint) use their own ids 0..15; the M writer increments
+// SEM_QKV = 8 on A cores.
 constexpr uint32_t SEM_ATTN = 0;
 constexpr uint32_t SEM_P0 = 1;
 constexpr uint32_t SEM_PO = 2;
@@ -43,8 +44,8 @@ constexpr uint32_t SEM_XN = 4;  // hn gather
 constexpr uint32_t SEM_ACT = 5;
 constexpr uint32_t SEM_PY = 6;
 constexpr uint32_t SEM_PX = 7;
-constexpr uint32_t SEM_XN0 = 24;  // prologue xn gather
-constexpr uint32_t SEM_XN2 = 25;  // next-layer xn gather
+constexpr uint32_t SEM_XN0 = 8;  // prologue xn gather (ids are per core: A cores reuse 0..15 freely)
+constexpr uint32_t SEM_XN2 = 9;  // next-layer xn gather
 
 // Segment descriptor (runtime args, 8 words): kind, addr_a, addr_b, Nt, Kt, j0, ncols, ct
 // kind 0: plain [K, N] weight; kind 1: paired (gate addr_a, up addr_b; block = ct gate cols then ct up cols).

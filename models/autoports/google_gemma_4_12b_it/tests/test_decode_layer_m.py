@@ -40,12 +40,13 @@ def main():
     ap.add_argument("--layers", type=int, nargs="+", default=[0, 5])
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lmhead", action="store_true", help="after the last layer, run the LM head on its xn_next")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     cfg = Gemma4Config.from_snapshot()
     dev = ttnn.open_device(device_id=0)
     try:
-        W = Gemma4Weights(dev, cfg, n_layers=max(args.layers) + 1, load_lm_head=False)
+        W = Gemma4Weights(dev, cfg, n_layers=max(args.layers) + 1, load_lm_head=args.lmhead)
         ck = Checkpoint()
         bufs = MBuffers.create(dev)
         eng = DecodeLayerM(dev, cfg, bufs)
@@ -133,6 +134,35 @@ def main():
                 f"layer {li}: {dt * 1e6:.0f} us/run (untraced), weights {nbytes / 1e6:.1f} MB -> {nbytes / dt / 1e9:.0f} GB/s",
                 flush=True,
             )
+        if args.lmhead:
+            logits = ttnn.from_torch(
+                torch.zeros(TH, 262144), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ACT_TILE, device=dev
+            )
+            kern, cbs, sems = eng.build_lmhead(W.lm_head, logits)
+            pd = ttnn.ProgramDescriptor(kernels=kern, cbs=cbs, semaphores=sems)
+            xin = unpermute_hidden(ttnn.to_torch(bufs.xn).float()[:TH])
+            ttnn.generic_op([logits, logits], pd)
+            ttnn.synchronize_device(dev)
+            emb = ck.get("embed_tokens.weight").float()
+            ref = xin @ (emb * W.final_norm[None, :]).T
+            del emb
+            ref = 30.0 * torch.tanh(ref / 30.0)
+            got = ttnn.to_torch(logits).float()
+            p_ = pcc(got, ref)
+            top_agree = (got.argmax(-1) == ref.argmax(-1)).float().mean().item()
+            print(f"lm_head: pcc={p_:.5f} top1-agree={top_agree:.3f} max|ref|={ref.abs().max():.2f}", flush=True)
+            if p_ < 0.999:
+                ok = False
+            for _ in range(2):
+                ttnn.generic_op([logits, logits], pd)
+            ttnn.synchronize_device(dev)
+            t0 = time.time()
+            for _ in range(args.iters):
+                ttnn.generic_op([logits, logits], pd)
+            ttnn.synchronize_device(dev)
+            dt = (time.time() - t0) / args.iters
+            nb = 262144 * 3840 * 1.0625
+            print(f"lm_head: {dt * 1e6:.0f} us/run (untraced) -> {nb / dt / 1e9:.0f} GB/s", flush=True)
         print("PASS" if ok else "FAIL")
     finally:
         ttnn.close_device(dev)

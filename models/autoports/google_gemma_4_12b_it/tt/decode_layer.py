@@ -29,7 +29,7 @@ WTILE_BYTES = {ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.bfloat16: 2048}
 CB_IN, CB_W, CB_ATTN, CB_ACT, CB_QKV, CB_SL, CB_X, CB_H, CB_SQ, CB_PART = range(10)
 CB_PA, CB_PB = 10, 11
 CB_S, CB_ONES, CB_WV, CB_XS, CB_ACTS, CB_LOG, CB_XIN = range(15, 22)
-SEM_IDS_M = [0, 1, 2, 3, 4, 5, 6, 7, 24, 25]
+SEM_IDS_M = list(range(10))
 
 
 def f32_bits(x):
