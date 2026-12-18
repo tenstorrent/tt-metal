@@ -78,7 +78,7 @@ def main():
             cp(rec, i, prec, j)
             exp_pc[:, j] = exp_c[:, i]
             exp_pr[:, j] = exp_r[:, i]
-        for j, i in ((1, 6), (3, 0)):  # pool -> state
+        for i, j in ((1, 6), (3, 0)):  # pool j -> state i (state has S = 5 entries, the pool P = 7)
             cp(pconv, j, conv, i)
             cp(prec, j, rec, i)
             exp_c[:, i] = exp_pc[:, j]
