@@ -540,13 +540,32 @@ def long_main(a, open_q4_mesh):
     rdir = os.path.dirname(a.long)
     ref = torch.load(os.path.join(rdir, f"{name}_decode_logits_fp32.pt"))
     rs = torch.load(os.path.join(rdir, f"{name}_long.pt"))
-    assert int(ref["positions"][0]) == P or os.environ.get("ACC_LAYER_DUMP"), (ref["positions"][0], P)
+    assert int(ref["positions"][0]) == P or os.environ.get("ACC_LAYER_DUMP") or os.environ.get("ACC_WINDOWS")
     ref["logits"] = ref["logits"].reshape(len(ref["positions"]), -1)
     steps = min(a.steps or len(ref["positions"]), len(ref["positions"]))
     md = open_q4_mesh((512 if os.environ.get("ACC_TRACE") == "1" else 64) << 20)
     res = {}
     try:
         H = Harness(md, False, None, B=1, nb=(P + steps + 2 * 64) // 64 + 1)
+        if os.environ.get("ACC_WINDOWS"):  # prefill chunking check at position w - 1 for each w (w % 128 == 0)
+            pp = rs["prefill_positions"].tolist()
+
+            def topk_kl(lgt, pos):
+                j = pp.index(pos)
+                ids, rlp = rs["prefill"]["topk_ids"][j].long(), rs["prefill"]["topk_logprobs"][j].float()
+                dlp = torch.log_softmax(lgt.float().reshape(-1), -1)
+                return float((rlp.exp() * (rlp - dlp[ids])).sum()), bool(int(lgt.reshape(-1).argmax()) == int(ids[0]))
+
+            for w in [int(x) for x in os.environ["ACC_WINDOWS"].split(",")]:
+                e = dict(w=w)
+                e["aligned_last"] = topk_kl(H.P.prefill(toks[:w], 0, 0), w - 1)  # chunks of 4096 from 0
+                H.P.prefill(toks[: w - 64], 0, 0)
+                pl = H.P.prefill(toks[w - 64 : w + 64], 0, w - 64, all_logits=True).float().reshape(128, -1)
+                e["window_128"] = topk_kl(pl[63], w - 1)  # same position, last of a 128-token chunk at p0 = w - 64
+                H.P.prefill(toks[: w - 1], 0, 0)
+                e["single_tok"] = topk_kl(H.P.prefill(toks[w - 1 : w], 0, w - 1), w - 1)  # 1-token chunk
+                print(f"[windows] {json.dumps(e)}", flush=True)
+            return
         if os.environ.get("ACC_LAYER_DUMP"):  # one decode step at P, hx after every program
             H.run(toks[: P + 2], "free", P, 1)
             return
