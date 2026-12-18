@@ -1238,7 +1238,8 @@ def _packed_sizes(duration_s: float, num_text_tokens: int) -> dict:
     }
 
 
-@GALAXY_RING
+# QuietBox 2 rides along at its own geometry (TP=2 / SP=2 line, FSDP): the test only checks shape and finiteness.
+@GALAXY_RING_AND_QB2
 @pytest.mark.parametrize(
     "duration_s",
     [
