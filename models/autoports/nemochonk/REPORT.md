@@ -1,4 +1,4 @@
-Current item: Measure cutoff alignment in four-reader groups and audit terminal sampling | Started 2026-12-18T09:38:23Z | Next: Validate adopted defaults through FP32, prefix reuse and GPQA10 | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Enable dual sampler with 128-value regions and pair HTTP prefill sampling against host control | Started 2026-12-18T09:39:26Z | Next: Verify prefill and decode bounds before GPQA10 | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1145,3 +1145,5 @@ At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final updat
 09:37 UTC. 1797586508, 9aa3746191 dual sampling with regional maxima compared to 1797585318. B16 4096/32768 25.353/26.267 ms vs 25.451/26.412, saving 98/145 µs. 716800 route IDs identical. Test using 32 cores to compute the pre-mixer residual first, then all 32 for post-mixer. Previously 16 for each, ~960 µs latency for both. Bound ~480 µs earlier first pass completion. Expect less because projections consume panels incrementally and readout competes for DRAM. Estimate 0.15 h, compare including a partial panel at T513.
 
 09:38 UTC. 1797586590 four-reader multicast with local refinement, exact 21.466/34.64 µs per token at 524288/1048064. Fast at the intermediate length, 0.71 µs slower at the longer one than delayed sixteen-way multicast. Slowest worker 6947 µs vs median 4641 µs, of which cutoff 3348 vs 1250. Probe aligned cutoffs for this fanout. Expected gain below 7.64 µs/token. Estimate 0.05 h.
+
+09:39 UTC. 1797586634 at 7538cf2d4d with plugin e57671b passed. Every greedy first token matches FP32 across 16 lengths 31–469. Resumed prompt, host top-k, repeated min-p, concurrent greedy and staggered seeded probes all match controls. Observed 541 decode steps across 1/2/4/8/16 buckets. Trace reserve 96010240 B with 68263936 occupied and 1370302464 free DRAM per chip. Enable dual signed sampler with 128-logit regions on all eligible device steps after standalone, penalty and full-model controls. Compare HTTP prefill with and without on-device first token. Expected 8–12 ms B1 plus a possible gain on 16 users. Estimate 0.09 h.

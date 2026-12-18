@@ -35,8 +35,8 @@ class Sampler:
     """Allocate once before capture. Bind once per bucket, configure only on transitions."""
 
     fast_scan = True
-    dual_scan = False
-    region = 1024
+    dual_scan = True
+    region = 128
 
     def __init__(self, mesh, *, penalty_capacity=0):
         if tuple(mesh.shape) != (1, 4):
