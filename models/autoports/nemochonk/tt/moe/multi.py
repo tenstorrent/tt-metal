@@ -40,7 +40,7 @@ class Group:
         self.cores = ranges([w[0] for w in workers])
         self.peers = coords(mesh, [w[0] for w in workers])
 
-    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped, positions):
+    def fragment(self, layer, b, rows, routers, storage, depth, pipeline, reuse, striped, positions, ahead=None):
         role = self.role
         tile_out = layer.tail_tiles and role == SHARED and rows >= 8
         striped = striped and role in (GATE, LATENT)
@@ -117,6 +117,10 @@ class Group:
                 *route_args,
             ]
 
+        if role not in (GATE, LATENT):
+            ahead = None
+        if ahead is not None:
+            assert striped and layer.dual and reuse
         capture = getattr(layer, "gate_capture", None) if role == GATE else None
         if capture is not None:
             assert striped
@@ -209,6 +213,7 @@ class Group:
                 + ([("NEMO_FAST_DUAL", "1")] if dual and layer.fast_dual else [])
                 + ([("NEMO_MOE_ALIAS_INPUT", "1")] if alias and not dual else [])
                 + ([("NEMO_MOE_STRIPE", "1")] if striped else [])
+                + ([("NEMO_BATCH_AHEAD", str(ahead.pages))] if ahead is not None else [])
                 + (
                     [("NEMO_ROW_ACTIVATION", "1")]
                     if name == "compute" and layer.row_activation and role != LATENT
@@ -253,7 +258,7 @@ class Group:
         def vec(index, count):
             return cb(index, BF16, 64, count, tiny=True)
 
-        cbs = []
+        cbs = [ahead.consumer(self)] if ahead is not None else []
         if striped:
             m = min(rows, 8)
             groups = rows // m
@@ -455,6 +460,7 @@ def bind_moe(
     reuse=0,
     striped=False,
     positions=None,
+    ahead=None,
 ):
     parallel = layer.parallel_shortcut and batch >= 8
     if positions is not None:
@@ -490,7 +496,11 @@ def bind_moe(
             router.fragment(layer, b, batch, old, storage, down.peers + gate.peers + up.peers, up if parallel else None)
         )
         for group in groups:
-            add(group.fragment(layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped, positions))
+            add(
+                group.fragment(
+                    layer, b, batch, router.peers, storage, depth, pipeline, reuse, striped, positions, ahead
+                )
+            )
         if layer.batch_routing:
             for desc in kernels:
                 if desc.kernel_source in (str(HERE / "multi_route.cpp"), str(HERE / "multi_traffic.cpp")):
@@ -540,6 +550,7 @@ def bind_moe(
         *storage,
         *b.tensors(site, moe=True),
         *([positions] if positions is not None else []),
+        *([ahead.buf] if ahead is not None else []),
         *([layer.gate_capture] if getattr(layer, "gate_capture", None) is not None else []),
         out,
     ]

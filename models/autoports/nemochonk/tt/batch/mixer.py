@@ -17,7 +17,7 @@ from ..terminal.head import compute
 HERE = Path(__file__).resolve().parent
 
 
-def bind_mixer(layer, b, site, res, out, batch):
+def bind_mixer(layer, b, site, res, out, batch, *, ahead=None):
     mesh = b.mesh_device
     stage = layer.stage
     sparse = isinstance(stage, Attention)
@@ -136,7 +136,8 @@ def bind_mixer(layer, b, site, res, out, batch):
             routing=stage.routing,
             collectors=peers if scatter else peers[:12] if tiled else (),
         )
-        ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.worker_coords(mesh, batch, involved)])
+        gdp_workers = gdp.worker_coords(mesh, batch, involved)
+        ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp_workers])
         done = len(ready)
         readout_mode = getattr(stage, "batch_readout_mode", None)
         if state_vc >= 0 or reset_vc:
@@ -320,6 +321,11 @@ def bind_mixer(layer, b, site, res, out, batch):
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)
+        if ahead is not None:
+            assert not sparse
+            readers, bufs = ahead.producer(workers, gdp_workers)
+            extra.extend(bufs)
+            kernels.extend(readers)
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, involved, 0) for i in (1, 2)]
         return ttnn.ProgramDescriptor(
             kernels=[reader, writer, project, *fragment, *kernels], semaphores=sems + signals, cbs=cbs + mem + extra
@@ -335,6 +341,9 @@ def bind_mixer(layer, b, site, res, out, batch):
     if exchange is not None:
         plan = exchange.program(existing=plan)
     tensors = [res, *layer.projection_weights, layer.wide.gamma, *b.tensors(site), *state, mixed]
+    if ahead is not None:
+        assert projected is ahead.buf
+        tensors.extend(ahead.weights)
     if projected is not res:
         tensors.append(projected)
     tensors.append(out)

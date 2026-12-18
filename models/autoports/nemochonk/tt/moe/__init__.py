@@ -359,6 +359,7 @@ class MoE:
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
     ahead = None
+    batch_ahead = None
     single_readers = 31
     weight_vc = None
     # Two RISCs each rank 256 expert scores for the standard W1.

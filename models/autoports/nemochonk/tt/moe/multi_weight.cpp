@@ -26,7 +26,13 @@ void kernel_main() {
         uint32_t offset = get_arg_val<uint32_t>(2);
         uint32_t base = get_arg_val<uint32_t>(3);
         auto addr = get_noc_addr_from_bank_id<true>(bank, base) + offset * 2048;
-#ifdef NEMO_SHARED_W1_BFP
+#ifdef NEMO_BATCH_AHEAD
+        static_assert(role == gate || role == latent);
+        constexpr uint32_t prefix = NEMO_BATCH_AHEAD;
+        cb_reserve_back(31, prefix);
+        cb_push_back(31, prefix);
+        pull<1, 96 - prefix, 2048>(addr + prefix * 2048);
+#elif defined(NEMO_SHARED_W1_BFP)
         static_assert(role == shared);
         const auto w1 = get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(5 + batch));
         pull<1, 96, 1088>(w1 + r * 96 * 1088);

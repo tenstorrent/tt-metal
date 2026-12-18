@@ -8,7 +8,19 @@ from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single", "ahead", "late", "networks", "mixer", "joint", "instrumentation")
+MODES = (
+    "keys",
+    "batch",
+    "single",
+    "ahead",
+    "late",
+    "networks",
+    "mixer",
+    "joint",
+    "batched_ahead",
+    "batch_residual",
+    "instrumentation",
+)
 
 
 def plan(mode, batch, contexts):
@@ -60,6 +72,19 @@ def plan(mode, batch, contexts):
             ("digits", {"E.batch_unpack": 3, "*.batch_digits": 1}),
             ("bins", {"E.batch_unpack": 3, "*.histogram": 1}),
             ("compact", {"E.batch_unpack": 3, "*.batch_digits": 1, "*.histogram": 1}),
+        ]
+    if mode == "batch_residual":
+        if batch != 16:
+            raise ValueError("Boundary retention requires B16")
+        return [("control", {}), *((f"retain{m}", {"B.retain_decode": m}) for m in (1, 2, 3))]
+    if mode == "batched_ahead":
+        if batch not in (2, 4, 8, 16) or not 4096 <= max(contexts) <= 73728:
+            raise ValueError("Batched leads require two or more standard users")
+        # Each pair keeps the same placements and cache addressing.
+        times = {2: (58, 66, 74), 4: (63, 72, 81), 8: (69, 80, 91), 16: (84, 94, 104)}[batch]
+        return [
+            ("control", {}),
+            *((f"delay{t}_{p}", {"E.batch_ahead": (t * 1000, p)}) for t in times for p in (48, 80)),
         ]
     if mode == "joint":
         if batch != 1 or max(contexts) > 73728:
@@ -128,6 +153,10 @@ def apply(model, changes):
     try:
         for key, value in changes.items():
             symbol, field = key.split(".")
+            if symbol == "B":
+                old.append((model.boundary, field, getattr(model.boundary, field)))
+                setattr(model.boundary, field, value)
+                continue
             matched = 0
             for kind, layer in zip(model.pattern, model.layers, strict=True):
                 if kind != symbol:

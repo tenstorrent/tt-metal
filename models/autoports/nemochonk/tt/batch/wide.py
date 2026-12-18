@@ -30,6 +30,10 @@ def ranges(workers):
 class Boundary:
     """Shared nonoverlapping CQ0 workspace for B2, B4, B8 and B16."""
 
+    # B16 only. Use the selected single-row retention modes for ordinary
+    # layers (bit 0) and expert layers (bit 1) independently.
+    retain_decode = 0
+
     def __init__(self, mesh, capacity=16, links=2, *, wide_fp32=False, early_experts=False):
         if tuple(mesh.shape) != (1, 4) or capacity not in (2, 4, 8, 16) or links not in (1, 2):
             raise ValueError("Expected a TP4 mesh, 1 or 2 links and a decode capacity of 2, 4, 8 or 16")
@@ -109,6 +113,10 @@ class Boundary:
         recv, sem = self.sites[site]
         active = ranges(self.workers[:batch])
         moe = gamma is not None
+        assert self.retain_decode in range(4)
+        retain = 0
+        if batch == 16 and self.retain_decode & (2 if moe else 1):
+            retain = wide.moe_retain_mode if moe else wide.retain_mode
         incoming = res is self._edge
         outgoing = out is self._edge
 
@@ -137,6 +145,9 @@ class Boundary:
         ]
         if moe:
             cbs.extend([cb(14, 3, self.routed), cb(15, 1, self.normed), cb(16, 1), cb(17, 1)])
+        if retain:
+            assert wide.direct_unpack and wide.accum_update
+            cbs.append(cb(18, 9, dtype=ttnn.float32))
         rd, cm = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for r, core in enumerate(self.workers[:batch]):
             rd[core.x][core.y] = [
@@ -174,8 +185,10 @@ class Boundary:
             core_ranges=active,
             compile_time_args=[],
             runtime_args=cm,
-            config=wide.compute(res, moe=moe),
-            defines=([("MOE", "1")] if moe else []) + wide.formats(res, out),
+            config=wide.compute(res, moe=moe, retain=retain),
+            defines=([("MOE", "1")] if moe else [])
+            + wide.formats(res, out)
+            + ([("NEMO_RETAIN", str(retain))] if retain else []),
         )
         return cbs, [reader, mix]
 

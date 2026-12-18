@@ -240,6 +240,7 @@ class Model:
         b = self.boundary
         res = self.residual_path(batch)
         ops = [self.embedding.bind(tokens, res[0], batch, boundary=b)]
+        ahead = None
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
             src, dst = res[i], res[i + 1]
             site = i % 2
@@ -259,7 +260,9 @@ class Model:
                     else None,
                     striped=layer.striped,
                     pipeline=layer.pipeline and batch >= 8,
+                    ahead=ahead,
                 )
+                ahead = None
             elif kind == "-":
                 run, _, _ = bind_dense(layer, b, site, src, dst, batch)
             else:
@@ -268,7 +271,11 @@ class Model:
                 else:
                     layer.stage.history, layer.stage.state = cache[i]
                     layer.stage.routing = (state_ids, positions)
-                run, _, _ = bind_mixer(layer, b, site, src, dst, batch)
+                    if self.pattern[i : i + 2] == "ME" and self.layers[i + 1].batch_ahead:
+                        from .moe.batch_ahead import BatchAhead
+
+                        ahead = BatchAhead(b, self.early_weights, self.layers[i + 1], batch)
+                run, _, _ = bind_mixer(layer, b, site, src, dst, batch, ahead=ahead)
             ops.append(run)
         project, logits = self.head.bind(res[-1], batch, scratch=self.head_scratch, boundary=b)
         ops.append(project)

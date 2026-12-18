@@ -67,6 +67,48 @@ class Compare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
 
+    def test_batched_options(self):
+        model = SimpleNamespace(
+            boundary=SimpleNamespace(retain_decode=0),
+            pattern="E" * 28,
+            layers=[SimpleNamespace(dual=True, batch_ahead=None) for _ in range(28)],
+        )
+        for name, changes in schedules.plan("batch_residual", 16, [32768]):
+            with schedules.apply(model, changes):
+                self.assertEqual(model.boundary.retain_decode, changes.get("B.retain_decode", 0))
+            self.assertEqual(model.boundary.retain_decode, 0)
+        for n in (2, 4, 8, 16):
+            for name, changes in schedules.plan("batched_ahead", n, [32768]):
+                with schedules.apply(model, changes):
+                    for e in model.layers:
+                        self.assertEqual(e.batch_ahead, changes.get("E.batch_ahead"))
+                self.assertTrue(all(e.batch_ahead is None for e in model.layers))
+
+    def test_batched_relays(self):
+        import random
+
+        from .ahead_layout import batch_streams
+
+        cells = [(x, y) for y in range(10) for x in range(11)]
+        rng = random.Random(12)
+        for free in range(10, 65):
+            rng.shuffle(cells)
+            occupied = set(cells[free:])
+            targets = cells[16:56]
+            lanes = batch_streams((11, 10), occupied, targets)
+            self.assertTrue(occupied.isdisjoint(c for c, *_ in lanes))
+            self.assertEqual(len(set(c for c, *_ in lanes)), len(lanes))
+            self.assertEqual(sorted(i for c, a, b in lanes for i in a + b), list(range(40)))
+            for c, a, b in lanes:
+                self.assertTrue(1 <= len(a) <= 2 and 1 <= len(b) <= 2)
+                for i in a + b:
+                    bank, slot = divmod(i, 2) if i < 16 else divmod(i - 16, 3)
+                    self.assertTrue(0 <= bank < 8)
+                    for p in (48, 64, 80):
+                        self.assertEqual([*range(p), *range(p, 96)], list(range(96)))
+        with self.assertRaises(ValueError):
+            batch_streams((11, 10), set(cells[9:]), cells[:40])
+
     def test_batched_storage(self):
         cases = schedules.plan("networks", 16, [4096, 32768])
         self.assertEqual(cases[0], ("control", {}))

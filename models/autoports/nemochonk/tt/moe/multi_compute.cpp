@@ -117,19 +117,40 @@ void kernel_main() {
         compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
 #if NEMO_MOE_STRIPE
         cb_wait_front(0, activation_offset + groups * reader_tiles);
-        cb_wait_front(1, 96);
+#ifdef NEMO_BATCH_AHEAD
+        constexpr uint32_t prefix = NEMO_BATCH_AHEAD;
+        cb_wait_front(31, prefix);
+#else
+        constexpr uint32_t prefix = 0;
+#endif
+        cb_wait_front(1, 96 - prefix);
         for (uint32_t g = 0; g < groups; ++g) {
             matmul_init(0, 1);
             tile_regs_acquire();
+#ifdef NEMO_BATCH_AHEAD
+            for (uint32_t begin = 0; begin < reader_tiles; begin += 96) {
+                for (uint32_t k = 0; k < prefix; ++k) {
+                    matmul_tiles(0, 31, activation_offset + g * reader_tiles + begin + k, k, gate_dst(begin + k));
+                }
+                for (uint32_t k = prefix; k < 96; ++k) {
+                    matmul_tiles(
+                        0, 1, activation_offset + g * reader_tiles + begin + k, k - prefix, gate_dst(begin + k));
+                }
+            }
+#else
             for (uint32_t k = 0; k < reader_tiles; ++k) {
                 matmul_tiles(0, 1, activation_offset + g * reader_tiles + k, k % 96, gate_dst(k));
             }
+#endif
             if constexpr (role == gate) {
                 gate_sigmoid();
             }
             emit<16>();
         }
-        cb_pop_front(1, 96);
+        cb_pop_front(1, 96 - prefix);
+#ifdef NEMO_BATCH_AHEAD
+        cb_pop_front(31, prefix);
+#endif
         cb_pop_front(0, activation_offset + groups * reader_tiles);
 #else
         cb_wait_front(0, batch * reader_tiles);

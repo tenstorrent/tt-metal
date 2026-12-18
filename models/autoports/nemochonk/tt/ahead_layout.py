@@ -14,3 +14,18 @@ def assign(size, reserved, targets):
             p = min(spare, key=lambda a: (abs(a[0] - x) + abs(a[1] - y), a))
             spare.remove(p)
             yield p
+
+
+def batch_streams(size, reserved, targets):
+    """Split the forty stripes evenly between two NoCs on free GDP cores.
+
+    A physical bank has two gate and three latent readers. Interleave the
+    banks on each stream so that both first and second waves use all banks.
+    """
+    free = [(x, y) for y in range(size[1]) for x in range(size[0]) if (x, y) not in reserved]
+    if len(free) < 10 or len(targets) != 40 or len(set(targets)) != 40:
+        raise ValueError("Need ten spare producer cores and forty distinct destinations")
+    count = min(len(free), 20)
+    # Gate0, gate1, latent0, latent1, latent2 within each bank.
+    permutation = [2 * b + s if s < 2 else 16 + 3 * b + s - 2 for s in range(5) for b in range(8)]
+    return [(free[k], permutation[k :: 2 * count], permutation[count + k :: 2 * count]) for k in range(count)]
