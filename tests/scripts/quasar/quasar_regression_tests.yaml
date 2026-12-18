@@ -1066,9 +1066,10 @@ unit_tests_llk:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
   # Eltwise binary on LLKMeshDeviceFixtureSlowDispatchOnly. Single-tile,
-  # multi-tile, dest-acc, with-dest-reuse, and dest reuse through SrcA and
-  # SrcB. Skipped on Quasar: col broadcast and tiny-tile row broadcast.
-  - filter: "*TensixBinaryComputeSingleCoreSingleTile*:*TensixBinaryComputeSingleCoreMultiTileAdd*:*TensixBinaryComputeSingleCoreMultiTileSub*:*TensixBinaryComputeSingleCoreMultiTileMul*:*TensixBinaryComputeSingleCoreMultiTileDestReuseDirections"
+  # multi-tile, dest-acc, with-dest-reuse, dest reuse through SrcA and SrcB,
+  # and dest reuse with a 32-bit Dest. Skipped on Quasar: col broadcast and
+  # tiny-tile row broadcast.
+  - filter: "*TensixBinaryComputeSingleCoreSingleTile*:*TensixBinaryComputeSingleCoreMultiTileAdd*:*TensixBinaryComputeSingleCoreMultiTileSub*:*TensixBinaryComputeSingleCoreMultiTileMul*:*TensixBinaryComputeSingleCoreMultiTileDestReuseDirections:DestReuseFp32Dest/*"
     config: 1x3
     back2back: true
     env:

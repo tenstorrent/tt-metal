@@ -15,6 +15,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -799,6 +801,58 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
     }
 }
+
+// With 32-bit Dest a reused Float16_b operand reaches its source register as Tf32, and SrcB reuse widens SrcA as well,
+// so every op and fidelity runs on those ALU formats. At HiFi4 the low-mantissa phase runs on the reused operand:
+// phase 1 for SrcA, phase 2 for SrcB.
+class LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse
+    : public LLKMeshDeviceFixtureSlowDispatchOnly,
+      public testing::WithParamInterface<
+          std::tuple<std::string_view, unit_tests::compute::binary::BinaryDestReuseType, MathFidelity>> {
+protected:
+    void SetUp() override {
+        if (detail::detect_arch() != ARCH::QUASAR) {
+            GTEST_SKIP() << "Covers the Quasar ALU format for a reused 32-bit Dest operand";
+        }
+        LLKMeshDeviceFixtureSlowDispatchOnly::SetUp();
+    }
+};
+
+TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse, TensixBinaryComputeSingleCoreMultiTileWithDestReuseFp32Dest) {
+    const auto [op, reuse_type, math_fidelity] = GetParam();
+    unit_tests::compute::binary::SingleCoreBinaryConfig test_config = {
+        .num_tiles = 4,
+        .tile_byte_size = 2 * 32 * 32,
+        .l1_input_data_format = tt::DataFormat::Float16_b,
+        .l1_output_data_format = tt::DataFormat::Float16_b,
+        .core = CoreCoord(0, 0),
+        .binary_op = std::string(op),
+        .math_fidelity = math_fidelity,
+        .dest_reuse_type = reuse_type,
+        .enable_32_bit_dest = true,
+    };
+    ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(this->devices_.front(), test_config));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DestReuseFp32Dest,
+    LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse,
+    testing::Combine(
+        testing::Values("add_with_dest_reuse", "sub_with_dest_reuse", "mul_with_dest_reuse"),
+        testing::Values(
+            unit_tests::compute::binary::BinaryDestReuseType::SrcA,
+            unit_tests::compute::binary::BinaryDestReuseType::SrcB),
+        testing::Values(MathFidelity::LoFi, MathFidelity::HiFi2, MathFidelity::HiFi3, MathFidelity::HiFi4)),
+    [](const testing::TestParamInfo<LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse::ParamType>& info) {
+        // A structured binding would put its commas into the macro arguments, so read the tuple with std::get.
+        const std::string_view op = std::get<0>(info.param);
+        const std::string fidelity = fmt::format("{}", std::get<2>(info.param));
+        return fmt::format(
+            "{}_{}_{}",
+            op.substr(0, op.find('_')),  // add / sub / mul
+            std::get<1>(info.param) == unit_tests::compute::binary::BinaryDestReuseType::SrcA ? "SrcA" : "SrcB",
+            fidelity.substr(fidelity.rfind(':') + 1));
+    });
 
 TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileDestReuseDirections) {
     for (const auto reuse_type :
