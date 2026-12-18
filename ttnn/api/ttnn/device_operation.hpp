@@ -915,7 +915,7 @@ CompiledProgram compile(
             *mesh_device, detail::get_cached_workload<mesh_device_operation_t>(*workload));
         // Recorded only once compiled, so a compile that throws records nothing.
         if (share) {
-            workload = detail::register_compiled_workload(mesh_device->id(), key, std::move(workload));
+            workload = detail::register_compiled_workload(mesh_device->id(), key, workload);
         }
     }
     return CompiledProgram(

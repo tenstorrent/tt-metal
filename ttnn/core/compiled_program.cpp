@@ -35,9 +35,9 @@ public:
     }
 
     std::shared_ptr<CachedProgramFactory> insert(
-        int mesh_device_id, const ProgramCacheKey& key, std::shared_ptr<CachedProgramFactory> workload) {
+        int mesh_device_id, const ProgramCacheKey& key, const std::shared_ptr<CachedProgramFactory>& workload) {
         std::lock_guard lock(mutex_);
-        auto [it, _] = by_device_[mesh_device_id].try_emplace(key, std::move(workload));
+        auto [it, _] = by_device_[mesh_device_id].try_emplace(key, workload);
         return it->second;
     }
 
@@ -70,8 +70,8 @@ std::shared_ptr<CachedProgramFactory> find_compiled_workload(int mesh_device_id,
 }
 
 std::shared_ptr<CachedProgramFactory> register_compiled_workload(
-    int mesh_device_id, const ProgramCacheKey& key, std::shared_ptr<CachedProgramFactory> workload) {
-    return CompiledWorkloads::instance().insert(mesh_device_id, key, std::move(workload));
+    int mesh_device_id, const ProgramCacheKey& key, const std::shared_ptr<CachedProgramFactory>& workload) {
+    return CompiledWorkloads::instance().insert(mesh_device_id, key, workload);
 }
 
 void clear_compiled_workloads(int mesh_device_id) { CompiledWorkloads::instance().clear(mesh_device_id); }

@@ -108,7 +108,7 @@ std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> find_
 std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> register_compiled_workload(
     int mesh_device_id,
     const tt::tt_metal::program_cache::detail::ProgramCacheKey& key,
-    std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> workload);
+    const std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory>& workload);
 
 // Drops all cached compiled workloads for MeshDevice `mesh_device_id`. Any live CompiledProgram keeps its workload
 // alive until destroyed.
