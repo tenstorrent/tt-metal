@@ -1,4 +1,4 @@
-Current item: Distribute B1 attention probabilities using paired row reads | Started 2026-12-18T15:43:54Z | Next: Price W1 issue, score selection and probability fanout together | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
+Current item: Check protected B16 GDP with paired solves and low-reader pacing | Started 2026-12-18T15:44:40Z | Next: Bound earlier release of the final T4096 sum panels | B1 32768 decode DRAM utilization: 69.230% forward, 68.925% with sampling (W1 trial, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1345,3 +1345,5 @@ T4096 exposure, 0.08 h. Use standalone timing-only suppression on actual 4096-ro
 15:43 UTC. In 1797602518 B1 L5 C32768 the softmax and transfer to 64 workers took 9.56 µs. Four head workers issue 128 writes of 32 bytes and 64 atomics each. Injection floor 0.095 µs per head at 43.2 GB/s, but even 18 cycles per request would cost 2.56 µs. Test reads by each consumer, eight packets and four acknowledgements per worker. Head workers 0–3 can safely use the existing reducer counter 7 for acknowledgements because the only reducers at B1 are workers 4–11. Also relay each group of eight arrivals after all four heads publish. Estimate 0.10 h, expected saving 1–2 µs/layer without changing softmax arithmetic. Validate all TP outputs and KV pages.
 
 1797608546 690556a00e BFP8_B input-aligned two-phase T4096 saved 46/71 µs for L5/27 vs the same layout in four phases. Predicted only ~13 ms across a 32K prefill. Leave that branch experimental while timing split weights.
+
+15:45 UTC. 1797608608 f11cd49c04 reverse-NoC reads at queues 4/6/8 exact but 157.617/156.299/152.366 µs. Keep same NoC. Protected B16 estimate 0.13 h. Schedule 32/33 retains paired delayed-state publication with optional W2 pacing and 96/97 adds paired solve. Recover the 6–7 µs observed for each of the independent delayed publication and solve changes before selecting a protected GDP path. Original BFP8_B stripe layout unaffected.

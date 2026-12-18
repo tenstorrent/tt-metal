@@ -4,6 +4,10 @@
 // packet fits under Blackhole's 16384-byte NoC burst limit.
 #include "api/dataflow/dataflow_api.h"
 
+#ifndef NEMO_BANK_SEM
+#define NEMO_BANK_SEM 6
+#endif
+
 template <bool protect>
 void stream() {
     constexpr uint32_t up_tiles = get_compile_time_arg_val(0);
@@ -77,11 +81,7 @@ void stream() {
 #endif
                 // All readers on this bank must finish their W1 columns
                 // before a short reader can use its bandwidth for W2.
-#ifdef NEMO_BANK_SEM
                 const uint32_t sem = get_semaphore(NEMO_BANK_SEM);
-#else
-                const uint32_t sem = get_semaphore(6);
-#endif
 #ifdef NEMO_BANK_PEERS
                 constexpr uint32_t peers = NEMO_BANK_PEERS;
 #else
@@ -171,11 +171,12 @@ void stream() {
             constexpr uint32_t peers = 8;
 #endif
             const uint32_t xy = get_arg_val<uint32_t>(peers + i);
-            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(6)), 1);
+            noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(NEMO_BANK_SEM)), 1);
         }
         noc_async_atomic_barrier();
     } else {
-        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), NEMO_PACE_OUTPUT);
+        noc_semaphore_wait(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(NEMO_BANK_SEM)), NEMO_PACE_OUTPUT);
     }
 #endif
 #ifdef NEMO_SPLIT_VALUE

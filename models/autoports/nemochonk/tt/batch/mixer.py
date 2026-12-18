@@ -34,13 +34,20 @@ def bind_mixer(layer, b, site, res, out, batch):
         batch_gather = 5 if batch == 16 else 0
     tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
     scatter = tiled and getattr(stage, "scatter_readout", False)
-    schedule = getattr(stage, "batch_schedule", 0) if rebalance and batch == 16 else 0
+    # A protected bank has one BF16 and three BFP8_B readers. Explicit
+    # schedules may pace W2 by the slow reader without replica columns.
+    protected = overlap and layer.protect_v and batch == 16
+    schedule = getattr(stage, "batch_schedule", 0) if (rebalance or protected) and batch == 16 else 0
+    if protected:
+        schedule = schedule or 0
+        assert not schedule & 2
     if schedule is None:
         # The last state write overlaps W2 when both gate rows are ready.
         # Diagnostic layouts may consume the same scratch earlier.
         paired = tiled and rows == 8 and not scatter and not getattr(stage, "local_input", False)
         schedule = 33 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
-    defer_w2 = bool(schedule & 1)
+    defer_w2 = bool(schedule & 1 and rebalance)
+    pace = bool(schedule & 1 and protected)
     grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
     prefix = []
     if batch_gather in (37, 45):
@@ -152,7 +159,7 @@ def bind_mixer(layer, b, site, res, out, batch):
                     signals.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
             if defer_state:
                 assert both_gates
-            if defer_w2 or defer_state:
+            if defer_w2 or pace or defer_state:
                 # Distinct semaphore owners on disjoint worker sets.
                 combined = recurring.merge(workers.cores) if defer_state else workers.cores
                 signals.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, combined, 0))
@@ -220,9 +227,9 @@ def bind_mixer(layer, b, site, res, out, batch):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
         reader, wcbs = layer.weight_reader(
-            workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2
+            workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2, pace=pace
         )
-        if defer_w2:
+        if defer_w2 or pace:
             reader.defines = [*reader.defines, ("NEMO_BANK_SEM", "7")]
         down_input = activation(2, dk)
         cbs = [

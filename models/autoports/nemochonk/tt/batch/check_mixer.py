@@ -47,6 +47,8 @@ def run(
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
+    if GDP.bfp8_from is not None and index >= GDP.bfp8_from:
+        rebalance = False
     layer = Mixer(
         mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4, rebalance=rebalance and not sparse
     )
@@ -226,7 +228,7 @@ def main():
         nargs="+",
         choices=[s for s in range(256) if not s & 64 or s & 32],
         default=[0],
-        help="B16 BF16 GDP. Bits 0–5 defer W2, combine 8-row groups, rotate state reads, preload states, "
+        help="B16 GDP. Bits 0–5 defer W2 (pace for protected), combine 8-row groups (BF16), rotate state reads, preload states, "
         "pull readout tiles and defer paired state writes until W2 finishes. Bit 6 combines "
         "two independent triangular solves and requires bit 5. Bit 7 swaps the recurrence NoCs.",
     )
