@@ -30,7 +30,7 @@ namespace sfpu {
 
 // Whether BF16 DEST runs the generated abs kernel as one call over the whole tile.
 inline constexpr bool abs_bf16_whole_tile = true;
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_abs() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
         if (bf16_dest_abs()) {
@@ -48,7 +48,7 @@ inline void calculate_abs() {
 
 // Records the row body into replay slots [0, 3) on every call, so an op that records into those slots at
 // init time must be re-initialised after this one. Needs ADDR_MOD_6 = {dest.incr = 2} from abs_init().
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 inline void calculate_abs_int32() {
     static_assert(ITERATIONS >= 1, "the row body is recorded while executing the first row");
     constexpr std::uint32_t replay_start = 0;

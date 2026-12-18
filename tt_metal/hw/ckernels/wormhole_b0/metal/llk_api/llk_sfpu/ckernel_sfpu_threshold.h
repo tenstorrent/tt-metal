@@ -28,7 +28,7 @@ constexpr bool is_supported_threshold_type_v = std::is_same_v<T, float> || std::
  * @param value: The replacement.
  * @note Call threshold_init first.
  */
-template <bool APPROXIMATION_MODE, int ITERATIONS, typename T>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS, typename T>
 inline void _calculate_threshold_(T threshold, T value) {
     static_assert(is_supported_threshold_type_v<T>, "Type T must be either float or uint32_t");
     static_assert(ITERATIONS % 2 == 0, "_calculate_threshold_ processes dest rows in pairs.");

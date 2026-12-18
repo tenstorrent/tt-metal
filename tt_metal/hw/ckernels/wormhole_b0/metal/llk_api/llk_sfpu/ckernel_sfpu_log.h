@@ -264,7 +264,7 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
  * @param log_base_scale_factor: 1/ln(base) as fp16a bits; read only when HAS_BASE_SCALING.
  * @note Call @ref _init_log_ first.
  */
-template <bool APPROXIMATION_MODE, bool HAS_BASE_SCALING, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, bool HAS_BASE_SCALING, int /*ITERATIONS*/>
 inline void _calculate_log_(const int iterations, std::uint32_t log_base_scale_factor) {
     const sfpi::vFloat c = LogPoly::C;
     const sfpi::vFloat d = LogPoly::D;
@@ -289,7 +289,7 @@ inline void _calculate_log_(const int iterations, std::uint32_t log_base_scale_f
  *
  * @tparam APPROXIMATION_MODE: Unused; the same constants serve both modes.
  */
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void _init_log_() {
     sfpi::vConstFloatPrgm0 = LogPoly::LN2;
     sfpi::vConstFloatPrgm1 = LogPoly::A;
@@ -537,7 +537,7 @@ inline void log_advance_dst() {
  *   must be true (see calculate_log_body)
  */
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     bool FAST_APPROX,
     bool HAS_BASE_SCALING,
     bool is_fp32_dest_acc_en,
@@ -574,7 +574,7 @@ inline void calculate_log(uint log_base_scale_factor) {
  * @tparam FAST_APPROX Ignored (see calculate_log_body)
  * @tparam is_fp32_dest_acc_en If true, program the fp32 polynomial coefficients; otherwise the bf16 ones
  */
-template <bool APPROXIMATION_MODE, bool FAST_APPROX, bool is_fp32_dest_acc_en>
+template <bool /*APPROXIMATION_MODE*/, bool FAST_APPROX, bool is_fp32_dest_acc_en>
 inline void log_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     const float LOG_TWO = 0.693147182f;       // 0x1.62e430p-1

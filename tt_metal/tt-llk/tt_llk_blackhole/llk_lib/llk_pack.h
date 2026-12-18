@@ -581,8 +581,8 @@ inline void _llk_pack_uninit_()
  * Selects the source dest tile, programs the L1 destination address, runs the packer MOP, and resets
  * the Z counters afterward.
  *
- * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam Dst: Unused; kept for API compatibility. Destination sync mode, values = <SyncHalf/SyncFull>
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. True if the destination register accumulates in FP32.
  * @tparam pack_mode: Packing layout, values = <Default/Untilize> (Tilize not supported here)
  * @tparam mutex_ADC: When true, serialize the per-tile SETADC issues against mutex::THREAD2_ADC. Needed
  *         only when another thread borrows the pack thread's ADCs. Exposed upstream as
@@ -594,7 +594,7 @@ inline void _llk_pack_uninit_()
  * @note mutex_ADC has to match the value given to @ref _llk_pack_init_ ; guarding only one of the two
  *       leaves unguarded SETADC issues. Supported for PackMode::Default only, see @ref _llk_pack_init_.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool mutex_ADC = false>
+template <DstSync /*Dst*/, bool /*is_fp32_dest_acc_en*/, PackMode pack_mode = PackMode::Default, bool mutex_ADC = false>
 inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t address)
 {
     static_assert(

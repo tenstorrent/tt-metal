@@ -13,7 +13,7 @@
 
 namespace ckernel::sfpu {
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
     // SFPU microcode
     sfpi::vFloat fill_val = value;
@@ -24,7 +24,7 @@ inline void _calculate_fill_(const float value) {
     }
 }
 
-template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
 inline void _calculate_fill_int_(const std::uint32_t value) {
     // SFPU microcode
     if constexpr (INSTRUCTION_MODE == InstrModLoadStore::INT32) {
@@ -46,7 +46,7 @@ inline void _calculate_fill_int_(const std::uint32_t value) {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
     // SFPU microcode
     sfpi::vFloat fill_val = Converter::as_float(value_bit_mask);
@@ -62,7 +62,7 @@ inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
 // vectors 8f .. 8f + 7, and vector 2b + g of a face holds the face's rows 4b .. 4b + 3 at the columns of parity g,
 // lane 8j + k being (row 4b + j, column 2k + g). A band with all four rows in the range is stored whole; a band the
 // range cuts is stored under a lane predicate on the lane's row, vConstTileId / 16 (tile id = 2 * lane).
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void _calculate_fill_rows_(const std::uint32_t row_begin, const std::uint32_t row_end, const float value) {
     const sfpi::vFloat fill_val = value;
     for (std::uint32_t band = 0; band < 8; band++) {  // tile rows 4 * band .. 4 * band + 3
@@ -122,7 +122,7 @@ sfpi_inline void _fill_rows_band_ct_(const sfpi::vFloat fill_val) {
         }
     }
 }
-template <bool APPROXIMATION_MODE, std::uint32_t ROW_BEGIN, std::uint32_t ROW_END>
+template <bool /*APPROXIMATION_MODE*/, std::uint32_t ROW_BEGIN, std::uint32_t ROW_END>
 inline void _calculate_fill_rows_ct_(const float value) {
     const sfpi::vFloat fill_val = value;
     _fill_rows_band_ct_<ROW_BEGIN, ROW_END, 0>(fill_val);

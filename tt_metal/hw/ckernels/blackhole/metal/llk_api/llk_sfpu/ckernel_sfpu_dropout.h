@@ -15,7 +15,7 @@ namespace sfpu {
 
 // probability should be between 0 - INT_MAX (signed)
 // scale should be binary representation of a float32
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 inline void calculate_dropout(uint probability, uint scale) {
     // SFPU microcode
 
@@ -55,7 +55,7 @@ inline void calculate_dropout(uint probability, uint scale) {
     }
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void dropout_init(const uint seed) {
     math::reset_counters(p_setrwc::SET_ABD_F);
     init_prng_seed(seed);

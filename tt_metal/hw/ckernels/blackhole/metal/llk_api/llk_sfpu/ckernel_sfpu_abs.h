@@ -25,7 +25,7 @@ namespace sfpu {
 
 // Whether BF16 DEST runs the generated abs kernel as one call over the whole tile.
 inline constexpr bool abs_bf16_whole_tile = true;
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_abs() {
     if constexpr (!is_fp32_dest_acc_en && ITERATIONS == 32) {
         if (bf16_dest_abs()) {
@@ -41,7 +41,7 @@ inline void calculate_abs() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 inline void calculate_abs_int32() {
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {

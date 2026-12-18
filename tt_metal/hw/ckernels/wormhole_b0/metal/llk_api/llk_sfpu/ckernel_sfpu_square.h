@@ -28,7 +28,7 @@ sfpi_inline sfpi::vFloat float32_to_bf16_rne_prgm(sfpi::vFloat in) {
     return sfpi::as<sfpi::vFloat>(bits);
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_square() {
     _sfpu_row_pair_enter_();
     static_assert(ITERATIONS % 2 == 0, "calculate_square() processes dest rows in pairs.");

@@ -117,28 +117,28 @@ sfpi_inline void _for_each_row_(Row row) {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 sfpi_inline void _calculate_floor_() {
     _load_trunc_k23_();
     _for_each_row_<ITERATIONS>(
         [](const int i) __attribute__((always_inline)) { sfpi::dst_reg[i] = _floor_body_<false>(sfpi::dst_reg[i]); });
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 sfpi_inline void _calculate_ceil_() {
     _load_trunc_k23_();
     _for_each_row_<ITERATIONS>(
         [](const int i) __attribute__((always_inline)) { sfpi::dst_reg[i] = _ceil_body_<false>(sfpi::dst_reg[i]); });
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 sfpi_inline void _calculate_trunc_() {
     _load_trunc_k23_();
     _for_each_row_<ITERATIONS>(
         [](const int i) __attribute__((always_inline)) { sfpi::dst_reg[i] = _trunc_body_<false>(sfpi::dst_reg[i]); });
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 sfpi_inline void _calculate_frac_() {
     _load_trunc_k23_();
     _for_each_row_<ITERATIONS>([](const int i) __attribute__((always_inline)) {
@@ -165,7 +165,7 @@ sfpi_inline sfpi::vFloat _round_even_(sfpi::vFloat v) {
     return v;
 }
 
-template <bool APPROXIMATE, int ITERATIONS = 8>
+template <bool /*APPROXIMATE*/, int ITERATIONS = 8>
 void _calculate_round_(const int decimals) {
     const auto exp10i = [](int n) {
         if (n > 38)  // 38 is max decimal places float32 can store for positive values
@@ -193,7 +193,7 @@ void _calculate_round_(const int decimals) {
 }
 
 // Performs stochastic rounding of values in DST from fp32 to fp16b format.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS = 8>
 sfpi_inline void _calculate_stochastic_round_() {
 #pragma GCC unroll ITERATIONS
     for (int d = 0; d < ITERATIONS; d++) {

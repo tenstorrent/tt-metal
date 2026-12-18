@@ -21,7 +21,7 @@ namespace sfpu {
 template <typename T>
 constexpr bool is_supported_relu_type_v = std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>;
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void _calculate_lrelu_(const int iterations, std::uint32_t slope) {
     const sfpi::vFloat slope_v = Converter::as_float(slope);
 #pragma GCC unroll 8
@@ -77,7 +77,7 @@ inline void _relu_max_float_impl_(const int iterations, const float threshold) {
 
 // Integer relu_max. No production caller on Blackhole (relu_max_tile_int32 uses the metal
 // relu_clamp_int); kept as it was.
-template <typename VecType, bool APPROXIMATION_MODE, int ITERATIONS>
+template <typename VecType, bool /*APPROXIMATION_MODE*/, int /*ITERATIONS*/>
 inline void _relu_max_impl_(const int iterations, VecType threshold) {
     for (int d = 0; d < iterations; d++) {
         VecType result = sfpi::dst_reg[0];
@@ -131,7 +131,7 @@ inline constexpr ThresholdSign threshold_sign_of(const int scalar) {
     return scalar < 0 ? ThresholdSign::Negative : scalar == 0 ? ThresholdSign::Zero : ThresholdSign::Positive;
 }
 
-template <typename VecType, bool APPROXIMATION_MODE, int ITERATIONS>
+template <typename VecType, bool /*APPROXIMATION_MODE*/, int /*ITERATIONS*/>
 inline void _relu_min_impl_(const int iterations, VecType threshold, const ThresholdSign threshold_sign) {
     if constexpr (std::is_same_v<VecType, sfpi::vInt>) {
         // A plain `a < threshold` is not a safe compare over the full int32 range: the signed
