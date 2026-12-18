@@ -115,12 +115,12 @@ class TestReplay(unittest.TestCase):
             args = SimpleNamespace(controls=False, chunk=2, output=root / "base", accepted=None)
             rows = [dict(task_id="id", response_id="r", prompt_token_ids=[0, 1, 2], token_ids=[2, 0, 1])]
             args.output.mkdir()
-            replay.run(Model(), None, None, args, rows)
+            replay.run(Model(), None, replay.History(32, 2, hybrid=True), args, rows)
             self.assertEqual(calls, [(0, 2), (2, 3), (3, 2), (4, 0)])
             args.accepted = args.output
             args.output = root / "candidate"
             args.output.mkdir()
-            result = replay.run(Model(), None, None, args, rows)
+            result = replay.run(Model(), None, replay.History(32, 2, hybrid=True), args, rows)
             self.assertEqual((result["scored"], result["top1"], result["kl_mean"]), (3, 1.0, 0.0))
             logits = torch.tensor([2.0, 1.0, 0.0])
             changed = replay.score(logits, logits.flip(0))

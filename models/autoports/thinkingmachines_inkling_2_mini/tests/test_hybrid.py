@@ -12,6 +12,7 @@ import torch
 from ..tt import hybrid
 from ..tt.generator_vllm import VOCAB
 from ..tt.hybrid_layout import allocation, check_pages, group_tables, refresh_pages
+from .history import History
 
 
 def tables(rows=2, cols=32):
@@ -84,6 +85,23 @@ class Layout(unittest.TestCase):
         check_pages(data, torch.tensor([1048575]), 9232)
         with self.assertRaises(ValueError):
             check_pages(data, torch.tensor([1048574]), 9232)
+
+    def test_history(self):
+        leases = History(8192, 1024, 2, hybrid=True)
+        # Physical page reuse rotates to a different group after 17 pages.
+        self.assertEqual(leases.pages[0, 1, 0], leases.pages[0, 0, 17])
+        for start in (0, 127, 128, 1023, 2047, 2048, 2176, 4095, 7168):
+            positions = torch.tensor([start + 1023] * 2)
+            data = leases.inputs([start] * 2, [start + 1024] * 2, [0, 1])
+            packed = group_tables(data["page_tables_per_layer"], 2)
+            check_pages(packed, positions, leases.count, starts=torch.tensor([start] * 2))
+            active = packed[packed > 0]
+            self.assertEqual(len(active), len(active.unique()))
+        leases.share(0, 1, 2048)
+        shared = leases.inputs([2048] * 2, [2175] * 2, [1, 0])
+        packed = group_tables(shared["page_tables_per_layer"], 2)
+        self.assertTrue(torch.equal(packed[0, :, :16], packed[1, :, :16]))
+        self.assertFalse((packed[0, :, 16] == packed[1, :, 16]).any())
 
     def test_refresh(self):
         generator = Mock()

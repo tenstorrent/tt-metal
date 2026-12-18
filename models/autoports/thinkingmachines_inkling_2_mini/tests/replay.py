@@ -14,6 +14,8 @@ import torch
 
 from ..serving.launch import CHECKPOINT
 from ..tt.generator_vllm import VOCAB, Inkling2ForCausalLM
+from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
+from .history import History
 from .served import controls
 
 
@@ -62,13 +64,17 @@ def score(reference, candidate):
     return dict(kl=(p.exp() * (p - q)).sum().item(), expected=expected, got=got, top1=expected == got)
 
 
-def run(model, kv, table, args, records):
+def run(model, kv, history, args, records):
     def prefill(prompt):
         ids = torch.tensor(prompt, dtype=torch.int32)
         for start in range(0, len(ids), args.chunk):
             end = min(start + args.chunk, len(ids))
             logits = model.prefill_forward(
-                tokens=ids[None, :end], start_pos=[start], prompt_lens=[end], page_table=table, kv_cache=kv
+                tokens=ids[None, :end],
+                start_pos=[start],
+                prompt_lens=[end],
+                kv_cache=kv,
+                **history.inputs([start], [end]),
             )
             print("Prefilled", end, "of", len(ids), flush=True)
         return logits[0, 0]
@@ -78,11 +84,12 @@ def run(model, kv, table, args, records):
             tokens=torch.tensor([[token]], dtype=torch.int32),
             start_pos=torch.tensor([pos], dtype=torch.int32),
             kv_cache=kv,
-            page_table=table,
+            **history.inputs([pos], [pos + 1]),
             enable_trace=True,
             read_from_device=True,
             sampling_params=params,
             reload_inputs=params is None or initial,
+            reload_page_table=params is not None and not initial and pos % 128 == 0,
             reload_sampling_params=initial,
             reset_sampling_state=initial,
         )[0, 0]
@@ -156,16 +163,17 @@ def execute(args, records):
     )
     try:
         config = SimpleNamespace(inkling_checkpoint=str(CHECKPOINT), vocab_size=VOCAB, inkling_standin=False)
-        model = Inkling2ForCausalLM.initialize_vllm_model(config, mesh, 16, args.context)
+        model = (Hybrid if args.hybrid else Inkling2ForCausalLM).initialize_vllm_model(config, mesh, 16, args.context)
         try:
-            pages = (args.context + 127) // 128
-            kv = model.allocate_kv_cache((pages, 2, 128, 128), ttnn.bfloat16, 48)
+            history = History(args.context, args.chunk, hybrid=args.hybrid)
+            pages = history.count
+            kv = history.allocate(model)
             model.warmup_model_prefill(kv_cache=kv, can_sample_on_device=False, enable_trace=False)
             for trace in (False, True):
                 model.warmup_model_decode(
                     kv_cache=kv, max_batch_size=16, num_blocks=pages, can_sample_on_device=True, enable_trace=trace
                 )
-            return run(model, kv, torch.arange(pages, dtype=torch.int32)[None, :], args, records)
+            return run(model, kv, history, args, records)
         finally:
             model.release_persistent_capture()
     finally:
@@ -178,6 +186,7 @@ def main():
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--controls", action="store_true")
     mode.add_argument("--replies", type=Path)
+    p.add_argument("--hybrid", action="store_true", help="Replay using the grouped KV adapter")
     p.add_argument("--task", action="append")
     p.add_argument("--profile", choices=("smoke", "full"), default="full")
     p.add_argument("--context", type=int, default=32768)
@@ -202,7 +211,7 @@ def main():
         (args.output / "inputs.json").write_text(json.dumps(manifest))
     torch.set_num_threads(4)
     summary = execute(args, records)
-    summary.update(snapshot=Path.cwd().name, context=args.context, chunk=args.chunk)
+    summary.update(snapshot=Path.cwd().name, context=args.context, chunk=args.chunk, hybrid=args.hybrid)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary), flush=True)
 

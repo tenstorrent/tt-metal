@@ -40,3 +40,16 @@ Repeat `--task` to select more tasks, or omit to replay all replies. Increase co
 ## Verification
 
 The initial tooling estimate at 17:00:59 UTC was 0.20 h. The five CPU checks for stream handling, schedule, cache enforcement, capture validation and teacher-forcing alignment passed in 0.12 h including implementation. Run with `"$python" -m unittest "$suite.test_served"`. These tests use synthetic data. The scripts require separate device and endpoint runs to produce model evidence.
+
+## Hybrid checks
+
+Add `--hybrid` to either controls or trajectory replay to use the grouped adapter and the same six logical table inputs as the server. Offline jobs simulate page leases deterministically and rotate expired local block IDs among groups. The exact same model-written token sequence can be scored across uniform and hybrid runs. Keep the accepted IDs file unchanged.
+
+For a separate regression at context 4,096 with 16 slots run the following frozen job after the generator supports both layouts.
+
+```bash
+"$python" "$model/tools/job.py" --timeout 900 --idle 120 -- \
+  "$python" -m "$suite.check_hybrid"
+```
+
+This allocates the two layouts on the same backbone, warms both before capture, and compares all unpadded logits exactly at 128-token and 1,024-token boundaries. The continuation forks at a complete prefix into independent suffix pages. The test includes page reuse by another group, comparison against a cold copy, device token feedback through a table-only refresh, inactive slots, reversed batch order and B16 to B1 transitions. It reserves 512 MiB for the two sets of traces.
