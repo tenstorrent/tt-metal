@@ -57,10 +57,8 @@ def mesh_device():
         fabric_config,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        fabric_router_config,
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+        router_config=fabric_router_config,
     )
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*fwd.MESH), **params)
     try:

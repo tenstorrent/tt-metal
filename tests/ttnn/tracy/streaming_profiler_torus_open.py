@@ -13,10 +13,8 @@ ttnn.set_fabric_config(
     ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
     ttnn.FabricReliabilityMode.STRICT_INIT,
     None,
-    ttnn.FabricTensixConfig.DISABLED,
-    ttnn.FabricUDMMode.DISABLED,
-    ttnn.FabricManagerMode.DEFAULT,
-    router_config,
+    fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+    router_config=router_config,
 )
 mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(4, 2))
 print("TORUS_OPEN_OK", flush=True)

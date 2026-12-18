@@ -64,7 +64,6 @@ _DEVICE_PARAMS = {
     "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
     "fabric_router_config": _fabric_router_config(),
     "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
-    "fabric_tensix_config": ttnn.FabricTensixConfig.DISABLED,
     "trace_region_size": 100_000,
     "require_exact_physical_num_devices": True,
 }

@@ -630,9 +630,7 @@ def open_ring_joint_sdpa_runtime(
             fabric_config,
             ttnn.FabricReliabilityMode.STRICT_INIT,
             None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
-            ttnn.FabricManagerMode.DEFAULT,
+            fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
         )
 
         mesh_shape = ttnn.MeshShape(mesh_config.tp_size, mesh_config.sp_size)
@@ -9709,12 +9707,7 @@ def run_ring_joint_sdpa_cross(
     fabric_config = ttnn.FabricConfig.FABRIC_1D_RING if topology == Topology.Ring else ttnn.FabricConfig.FABRIC_1D
 
     ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
+        fabric_config, ttnn.FabricReliabilityMode.STRICT_INIT, None, fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT
     )
 
     mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(tp_size, sp_size))

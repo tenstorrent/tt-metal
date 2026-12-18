@@ -95,7 +95,6 @@ RING_INDEXER_EXPECTED_FPU_UTIL = {
 _FABRIC_2D_TORUS_DEVICE_PARAMS = {
     "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
     "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
-    "fabric_tensix_config": ttnn.FabricTensixConfig.DISABLED,
     "fabric_router_config": _ring_indexer_fabric_router_config(),
     "require_exact_physical_num_devices": True,
 }

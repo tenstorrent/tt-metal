@@ -80,7 +80,6 @@ def _ring8_partial_router_config():
 _RING8_PARTIAL_DEVICE_PARAMS = {
     "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
     "reliability_mode": ttnn.FabricReliabilityMode.STRICT_INIT,
-    "fabric_tensix_config": ttnn.FabricTensixConfig.DISABLED,
     "fabric_router_config": _ring8_partial_router_config(),
     "require_exact_physical_num_devices": True,
 }

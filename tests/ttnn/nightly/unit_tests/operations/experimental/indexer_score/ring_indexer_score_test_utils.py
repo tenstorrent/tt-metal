@@ -88,9 +88,7 @@ def _open_ring4_ccl(trace_region_size: int = 0):
         ttnn.FabricConfig.FABRIC_2D,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
     )
     parent = None
     try:
@@ -153,12 +151,7 @@ def open_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS
     """Open `mesh_shape` directly (no submesh carve) with the requested fabric, load a worker sub-device and make
     2 CCL semaphores (the two ring directions). Returns (mesh, ccl_semaphores, worker_sub_device_id, stall_group)."""
     ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
+        fabric_config, ttnn.FabricReliabilityMode.STRICT_INIT, None, fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT
     )
     mesh = None
     try:
