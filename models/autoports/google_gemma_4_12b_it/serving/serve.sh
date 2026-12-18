@@ -12,7 +12,7 @@ MAX_NUM_SEQS=${MAX_NUM_SEQS:-16}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-8192}
 BLOCK_SIZE=${BLOCK_SIZE:-64}
 MAX_BATCHED=${MAX_BATCHED:-2048}
-TOPK_DEFAULT=${TOPK_DEFAULT:-32}        # device sampler bound; gemma4 card uses 64 (see PLUGIN_CONTRACT.md)
+TOPK_DEFAULT=${TOPK_DEFAULT:-}         # default: standin 32 (its device sampler bound), gemma4 64 (card; device sampler covers 64)
 TIMEOUT_S=${TIMEOUT_S:-1500}
 HANG_S=${HANG_S:-900}
 LOG=${LOG:-$HERE/logs/server_${MODEL}_$(date -u +%Y%m%dT%H%M%S).log}
@@ -33,12 +33,14 @@ case "$MODEL" in
     MODEL_PATH=${MODEL_PATH:-$SNAP}
     export HF_MODEL=$MODEL_PATH
     SERVED_NAME=${SERVED_NAME:-meta-llama/Llama-3.2-1B-Instruct}
+    TOPK_DEFAULT=${TOPK_DEFAULT:-32}
     TT_CFG='{"tt":{"sample_on_device_mode":"all","trace_mode":"all","trace_region_size":134217728,"l1_small_size":24576}}'
     ;;
   gemma4)
     SNAP=$(ls -d $HF_HOME/hub/models--google--gemma-4-12B-it/snapshots/*/ | head -1)
     MODEL_PATH=${MODEL_PATH:-$SNAP}
     SERVED_NAME=${SERVED_NAME:-google/gemma-4-12B-it}
+    TOPK_DEFAULT=${TOPK_DEFAULT:-64}
     export TT_MODEL_CLASS_OVERRIDES="TTGemma4UnifiedForConditionalGeneration=models.autoports.google_gemma_4_12b_it.tt.generator_vllm:Gemma4ForCausalLM"
     TT_CFG=${TT_CFG:-'{"tt":{"sample_on_device_mode":"all","trace_mode":"all","trace_region_size":268435456,"l1_small_size":24576}}'}
     EXTRA+=(--reasoning-parser gemma4 --enable-auto-tool-choice --tool-call-parser gemma4)
