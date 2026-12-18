@@ -53,6 +53,11 @@ void kernel_main() {
         noc_async_read_barrier();
         invalidate_l1_cache();
         auto ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
+#ifdef NEMO_SKIP_INACTIVE
+        // Non-destructive BRISC view of the immutable 128 B records.
+        // The route observer uses only the first two score words for its header.
+        cb_push_back(6, 1);
+#endif
 #if NEMO_REUSE
         cache_columns<kt, n>(bank, r, ids, tape);
 #else

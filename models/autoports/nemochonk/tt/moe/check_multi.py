@@ -94,6 +94,7 @@ def main():
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
     p.add_argument("--routing", nargs="+", type=int, choices=range(16), default=[MoE.batch_routing])
+    p.add_argument("--skip-inactive", action="store_true")
     p.add_argument("--padded", action="store_true")
     p.add_argument("--profile", action="store_true")
     p.add_argument("--depth", nargs="+", type=int, default=[4])
@@ -116,6 +117,7 @@ def main():
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     a = p.parse_args()
+    MoE.skip_inactive = a.skip_inactive
     MoE.precise, MoE.correction = a.precise, a.correction
     dtype = ttnn.float32 if a.wide_fp32 else ttnn.bfloat16
     torch.set_num_threads(4)

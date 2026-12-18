@@ -266,6 +266,21 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
     }
+#ifdef NEMO_SKIP_INACTIVE
+    cb_wait_front(6, 1);
+    invalidate_l1_cache();
+    const auto ids = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_read_ptr(6));
+    uint32_t idle = 0;
+    // Active ten-way top-k indices are distinct. The masked router
+    // fills both of the first two indices with expert zero.
+    for (uint32_t u = 0; u < batch; ++u) {
+        idle |= uint32_t(ids[32 * u] == ids[32 * u + 1]) << u;
+    }
+    cb_pop_front(6, 1);
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, idle);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, idle);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, idle);
+#endif
     if constexpr (routed) {
         wait(4, routers);
         tape.mark(3);
@@ -279,6 +294,11 @@ void kernel_main() {
         auto weights = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(7));
         for (uint32_t u = 0; u < batch; ++u) {
             for (uint32_t e = 0; e < 10; ++e) {
+#ifdef NEMO_SKIP_INACTIVE
+                if (e && (idle & (1u << u))) {
+                    continue;
+                }
+#endif
                 ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, weights[u * 16 + e]);
                 cb_wait_front(17, 1);
                 noc_async_write(get_read_ptr(17), row(u, acts + e * 2048 + slot * 64), 64);

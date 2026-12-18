@@ -273,6 +273,7 @@ class MoE:
     correction = True
     pipeline = True
     parallel_shortcut = True
+    skip_inactive = os.environ.get("NEMO_SKIP_INACTIVE", "0") == "1"
     padded_route = os.environ.get("NEMO_PADDED_ROUTE", "0") == "1"
     row_activation = True
     tagged_reads = 0

@@ -155,10 +155,21 @@ void kernel_main() {
     } else {
         compute_kernel_hw_startup<SrcOrder::Reverse>(2, 3, 17);
         pack_reconfig_data_format(17);
+#ifdef NEMO_SKIP_INACTIVE
+        const uint32_t idle = ckernel::mailbox_read(ckernel::ThreadId::BriscThreadId);
+#endif
         if constexpr (routed) {
             for (uint32_t u = 0; u < batch; ++u) {
                 cb_wait_front(2, 24);
                 for (uint32_t e = 0; e < 10; ++e) {
+#ifdef NEMO_SKIP_INACTIVE
+                    if (e && (idle & (1u << u))) {
+                        // Preserve the producer's lookahead and slot lifetime.
+                        cb_wait_front(8, 1);
+                        cb_pop_front(8, 1);
+                        continue;
+                    }
+#endif
                     matmul_init(2, 3, NEMO_INPUT_GROUPS);
                     tile_regs_acquire();
                     dot<2, 3, 24>();
@@ -173,7 +184,17 @@ void kernel_main() {
                 tile_regs_acquire();
                 for (uint32_t e = 0; e < 10; ++e) {
                     cb_wait_front(2, 32);
-                    dot<2, 3, 32>();
+#ifdef NEMO_SKIP_INACTIVE
+                    // The first term has a zero gate on idle rows and
+                    // initializes the entire result tile to a finite value.
+                    if (e && (idle & (1u << u))) {
+                        cb_wait_front(8, 1);
+                        cb_pop_front(8, 1);
+                    } else
+#endif
+                    {
+                        dot<2, 3, 32>();
+                    }
                     cb_pop_front(2, 32);
                 }
                 emit<17>();
