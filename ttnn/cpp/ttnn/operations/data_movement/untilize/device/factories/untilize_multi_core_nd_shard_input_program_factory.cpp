@@ -219,42 +219,15 @@ ttnn::device_operation::ProgramArtifacts UntilizeMultiCoreNDShardInputProgramFac
     // reader/writer over shards i, i + num_cores, ... (see the kernels), so the compute kernel must untilize
     // exactly the non-padding blocks of those shards. Count them per shard from the page mapping instead of
     // looking up the launch core among page_mapping.all_cores: for DRAM those are bank coordinates, not workers.
-    const auto& mapped_cores = page_mapping.all_cores;
-    const uint32_t num_mapped_cores = mapped_cores.size();
-    const uint32_t pages_per_shard = num_tiles_per_input_block * num_blocks_per_shard;
-    const bool contiguous_placement =
-        distribution_spec.shard_distribution_strategy() == ShardDistributionStrategy::CONTIGUOUS_1D;
-    // NOTE: the shard -> (core, slot) placement below mirrors iterate_over_shards() in
-    // tt_metal/impl/buffers/buffer_distribution_spec.cpp. Keep the two in sync: if they diverge, the compute kernel
-    // is given the wrong block count and the writer hangs waiting for blocks that are never produced.
-    auto count_blocks_in_shard = [&](uint32_t shard_id) {
-        uint32_t core_idx = 0;
-        uint32_t slot = 0;
-        if (contiguous_placement) {
-            const uint32_t shards_per_core = tt::div_up(num_shards, num_mapped_cores);
-            core_idx = shard_id / shards_per_core;
-            slot = shard_id % shards_per_core;
-        } else {
-            core_idx = shard_id % num_mapped_cores;
-            slot = shard_id / num_mapped_cores;
-        }
-        const auto& host_page_indices = page_mapping.core_host_page_indices[core_idx];
-        uint32_t count = 0;
-        for (uint32_t page = slot * pages_per_shard; page < (slot + 1) * pages_per_shard;
-             page += num_tiles_per_input_block) {
-            if (host_page_indices[page] != UncompressedBufferPageMapping::PADDING) {
-                count++;
-            }
-        }
-        return count;
-    };
-
     uint32_t start_shard_id = 0;
     for (const auto& core : ordered_cores_with_data) {
-        uint32_t num_input_blocks_to_process = 0;
-        for (uint32_t shard_id = start_shard_id; shard_id < num_shards; shard_id += num_compute_cores) {
-            num_input_blocks_to_process += count_blocks_in_shard(shard_id);
-        }
+        const uint32_t num_input_blocks_to_process = operations::data_movement::count_nd_shard_blocks(
+            page_mapping,
+            distribution_spec,
+            num_tiles_per_input_block,
+            num_blocks_per_shard,
+            start_shard_id,
+            num_compute_cores);
 
         AddRuntimeArgsForNode(reader_run.runtime_arg_values, core, {{"start_shard_id", start_shard_id}});
         AddRuntimeArgsForNode(writer_run.runtime_arg_values, core, {{"start_shard_id", start_shard_id}});
