@@ -219,7 +219,9 @@ def main():
                 fails.append(f"step {step}")
         # ---- perf (MASK=1: with a random mask, so the masked state writes are timed)
         if use_mask:
-            write_active(t_act, rng.random(32) < 0.6, md)
+            pm = rng.random(32) < float(os.environ.get("MASKP", "0.6"))
+            print(f"perf with active mask: {int(pm.sum())}/32 active")
+            write_active(t_act, pm, md)
         ttnn.synchronize_device(md)
         t0 = time.time()
         for i in range(nrep):

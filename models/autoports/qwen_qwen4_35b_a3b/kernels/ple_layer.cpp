@@ -106,11 +106,47 @@ FORCE_INLINE uint32_t read_active() {
     return m;
 }
 
-// write_pages for bf16 conv-state tiles, but only the user rows (tile rows) set in `mask`: the bytes of the other
-// rows in DRAM are never written (bit-exact "unchanged"). Row r of a tile = 32 B in face 2*(r/16) and 32 B in face
-// 2*(r/16)+1 at row r%16; runs of consecutive active rows go out as one write per face.
+// Row runs of an active mask: (byte offset in the tile, bytes) per face for each run of consecutive active rows.
+// Row r of a bf16 tile = 32 B in face 2*(r/16) and 32 B in face 2*(r/16)+1 at row r%16.
+struct RowRuns {
+    uint32_t n = 0;
+    uint16_t off[64], len[64];
+};
+FORCE_INLINE void make_runs(uint32_t mask, RowRuns& rr) {
+    rr.n = 0;
+    for (uint32_t h = 0; h < 2; h++) {
+        const uint32_t m = (mask >> (16 * h)) & 0xFFFFu;
+        uint32_t a = 0;
+        while (a < 16) {
+            if (!((m >> a) & 1u)) {
+                a++;
+                continue;
+            }
+            uint32_t b = a + 1;
+            while (b < 16 && ((m >> b) & 1u)) {
+                b++;
+            }
+            for (uint32_t f = 2 * h; f < 2 * h + 2; f++) {
+                rr.off[rr.n] = f * 512 + a * 32;
+                rr.len[rr.n] = (b - a) * 32;
+                rr.n++;
+            }
+            a = b;
+        }
+    }
+}
+
+// write_pages for bf16 conv-state tiles, but only the user rows of the active mask: the bytes of the other rows in
+// DRAM are never written (bit-exact "unchanged").
 FORCE_INLINE void write_pages_masked(
-    uint32_t base, uint32_t cb, uint32_t slot0, uint32_t p0, uint32_t n, uint32_t stride, uint32_t mask) {
+    uint32_t base,
+    uint32_t cb,
+    uint32_t slot0,
+    uint32_t p0,
+    uint32_t n,
+    uint32_t stride,
+    uint32_t mask,
+    const RowRuns& rr) {
     if (mask == 0xFFFFFFFFu) {
         write_pages(base, cb, slot0, p0, n, stride);
         return;
@@ -119,25 +155,9 @@ FORCE_INLINE void write_pages_masked(
         .bank_base_address = base, .page_size = 2048, .data_format = DataFormat::Float16_b};
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t l1 = get_read_ptr(cb) + (slot0 + i) * 2048;
-        const uint32_t page = p0 + i * stride;
-        for (uint32_t h = 0; h < 2; h++) {
-            const uint32_t m = (mask >> (16 * h)) & 0xFFFFu;
-            uint32_t a = 0;
-            while (a < 16) {
-                if (!((m >> a) & 1u)) {
-                    a++;
-                    continue;
-                }
-                uint32_t b = a + 1;
-                while (b < 16 && ((m >> b) & 1u)) {
-                    b++;
-                }
-                for (uint32_t f = 2 * h; f < 2 * h + 2; f++) {
-                    const uint32_t off = f * 512 + a * 32;
-                    noc_async_write(l1 + off, g.get_noc_addr(page, off), (b - a) * 32);
-                }
-                a = b;
-            }
+        const uint64_t dst = g.get_noc_addr(p0 + i * stride);
+        for (uint32_t q = 0; q < rr.n; q++) {
+            noc_async_write_one_packet(l1 + rr.off[q], dst + rr.off[q], rr.len[q]);
         }
     }
 }
@@ -337,6 +357,8 @@ void kernel_main() {
         const uint32_t j = pa(P_J);
         // inactive slots (empty / mid-prefill): their conv-state rows are left exactly as they are (no shift)
         const uint32_t act = read_active();
+        RowRuns rr;
+        make_runs(act, rr);
         wait_sem(get_semaphore(SEM_EMB), 1);
         cb_reserve_back(cb_emb, KT);
         cb_push_back(cb_emb, KT);
@@ -348,7 +370,7 @@ void kernel_main() {
         auto shift_rows = [&]() {
             cb_wait_front(cb_st, 36);
             for (uint32_t r = 0; r < 8; r++) {
-                write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act);
+                write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act, rr);
             }
         };
         if (!late) {
@@ -382,7 +404,7 @@ void kernel_main() {
         stamp<cb_ts>(6);
         // state row 8 <- cin; hout
         cb_wait_front(cb_cinb, 4);
-        write_pages_masked(ca(A_ST), cb_cinb, 0, 8 * 256 + j, 4, 64, act);
+        write_pages_masked(ca(A_ST), cb_cinb, 0, 8 * 256 + j, 4, 64, act, rr);
         cb_wait_front(cb_out, 4);
         write_pages(ca(A_OUT), cb_out, 0, j, 4, 64);
         noc_async_write_barrier();
