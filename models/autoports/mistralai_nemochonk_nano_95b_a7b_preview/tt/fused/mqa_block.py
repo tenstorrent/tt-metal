@@ -430,7 +430,7 @@ class MqaMixerFused:
 
         # ---- the MQA role
         self.stage = MD.MQADecode(
-            mesh, cache, B, max_ctx, rects=rects_u, ccl_core=ttnn.CoreCoord(*mccl), prog=prog,
+            mesh, cache, B, max_ctx, rects=rects_u, ccl_core=tuple(mccl), prog=prog,
             land=dict(act=(a_act, s_act, 1), idx=(a_idx, s_lidx, 1), qkv=(a_qkv, s_lqkv, 1),
                       out=(a_o, s_out, (relay_core.x, relay_core.y))),
             ln=MD.ln_consts(w, wqi=self.wqi_dep), io=io)
