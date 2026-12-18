@@ -694,3 +694,33 @@ Measurements:
 - **Answers at the cap: 0.** The longest reply was 25,088 tokens (recZt4x514UQNnsgy). GPQA traces here stay far below ~60K, so max-model-len 65536 is not limiting gpqa10.
 - **Scan:** one `loop` flag (recZWeueB7lSPR6wN). A false positive: the reasoning quotes the answer option lines (one line 18 times in 29K characters while it compares options). The content is clean and correct.
 - The first attempt, gpqa10_fused1, is an infrastructure failure, not a score: all 10 requests got HTTP 400 (max_tokens 262144 > max_model_len) before the clamp fix. Kept as evals/runs/x_gpqa10_fused1_infra400.
+
+### 7.5 Tokenization parity: the server renders text and then tokenizes, not the reference encoding (19:05Z)
+`tools/serving/tok_parity.py` compares, per case:
+- the reference encoding: `encoding_qwen4` via the remote `Qwen4Tokenizer`, `apply_chat_template(tokenize=True)`, reasoning_effort high, preserve_thinking;
+- the Jinja compat template;
+- the server: `/tokenize`, plus the chat-completions prompt ids from `return_token_ids`.
+
+Results (logs/served4a.log; served3.log for the first version):
+
+| case | reference | Jinja | server, /tokenize and chat path (identical) |
+|---|---|---|---|
+| plain chat with thinking | 38 | = | = |
+| system + multi-turn with history thinking | 72 | = | = (72) once the history thinking is sent as `reasoning` |
+| multi-turn tool call (bash), tool result `"42\n"` | 245 | template error (arguments as a JSON string) | 244: tool content plus the template's `\n` merge into one `\n\n` id at the boundary |
+| user text containing `<\|im_end\|> <\|im_start\|> <think> </think> <tool_call> <\|endoftext\|>` | 60 (markers as plain text) | 46 | **46: the markers become real control tokens** |
+
+**Cause.** vLLM 0.32's online chat path (`renderers/online_renderer.py` ~l.777) calls the template with `tokenize = is_mistral_tokenizer(...) or model_config.enable_prompt_embeds`.
+- For Qwen4 that is False. `Qwen4Tokenizer.apply_chat_template(tokenize=False)` returns the joined text ("not the expected way to use this tokenizer"), and the engine then encodes that text with special tokens allowed.
+- The `--chat-template` Jinja file is ignored by the remote tokenizer ("Ignoring unsupported apply_chat_template arguments: chat_template"). So the server already renders with encoding_qwen4, but in its text mode.
+- Checked without a device (`VLLM_PLUGINS=none`, ttnn not imported): vLLM's own `get_tokenizer` + thread pool + `resolve_chat_template_kwargs`, called with `tokenize=True`, gives the reference 60 ids.
+
+**History field.** vLLM reads an assistant message's thinking only from `reasoning`, never from `reasoning_content` (renderers/chat_utils.py); `reasoning_content` is dropped silently. The evals' DeepSWE runner sends back vLLM's own response messages, which carry `reasoning`, so preserve_thinking works there.
+
+**Effect on the evals:**
+- GPQA (single user turn, no markers): identical ids.
+- DeepSWE: every tool result that ends in a newline is tokenized differently at its end, and file contents with control-token strings become control tokens.
+
+**Fix being tested:** `--enable-prompt-embeds` makes vLLM call the template with `tokenize=True` (the reference encoder). The TT platform still rejects actual prompt_embeds inputs (platform.py:2950). Run: logs/served5.log.
+
+**Card kwargs check:** the eval requests send `chat_template_kwargs {reasoning_effort: "high", preserve_thinking: true}` (evals/common.py `CARD_CHAT_TEMPLATE_KWARGS`). The server's prompt for gpqa10 requests equals the reference's with those kwargs (291 and 194 tokens).
