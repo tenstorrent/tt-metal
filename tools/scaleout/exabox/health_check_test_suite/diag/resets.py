@@ -61,7 +61,7 @@ def rescan_root_ports(ports: set[str], sys_root: Path = Path("/sys")) -> list[st
     ``sudo -n tee`` when sudo allows it. Returns what could not be rescanned, ports
     left unwritten as one line, not one per port."""
     targets = [sys_root / "bus" / "pci" / "devices" / p / "rescan" for p in sorted(ports)]
-    errors, denied, sudo_hung = [], 0, False
+    errors, denied, sudo_err = [], 0, ""
     for target in targets or [sys_root / "bus" / "pci" / "rescan"]:
         try:
             target.write_text("1")
@@ -71,19 +71,19 @@ def rescan_root_ports(ports: set[str], sys_root: Path = Path("/sys")) -> list[st
         except OSError as e:
             errors.append(f"rescan failed: {target}: {e.strerror or e}")
             continue
-        cmd = None if sudo_hung else root_cmd(["tee", str(target)])[0]
-        if cmd and cmd[0] == "sudo":
-            rc, _, err, _ = run_with_timeout(cmd, 30, input="1")
+        cmd = None if sudo_err else root_cmd(["tee", str(target)])[0]
+        if cmd and cmd[0] == "sudo":  # the first sudo failure ends the sudo tries
+            try:
+                rc, _, err, _ = run_with_timeout(cmd, 30, input="1")
+            except OSError as e:
+                rc, err = 1, str(e)
             if rc == 0:
                 continue
-            sudo_hung = rc == 124
-            if not sudo_hung:
-                errors.append(f"rescan failed: {target}: sudo -n tee: {err.strip() or f'rc {rc}'}")
-                continue
+            sudo_err = "timed out" if rc == 124 else (err.strip().splitlines() or [f"rc {rc}"])[-1]
         denied += 1
     if denied:
-        hung = ", sudo -n tee timed out" if sudo_hung else ""
-        errors.insert(0, f"root-port rescan needs root ({denied} port(s) skipped{hung})")
+        why = f", sudo -n tee: {sudo_err}" if sudo_err else ""
+        errors.insert(0, f"root-port rescan needs root ({denied} port(s) skipped{why})")
     return errors
 
 
