@@ -173,7 +173,7 @@ constexpr bool EXP_NSPLIT = NAMED("EXP_NSPLIT") != 0;
 // 0..7 (bf16), out tile 0 face 0 rows 0..3 (bf16)
 constexpr bool EXP_DBGO = NAMED("EXP_DBGO") != 0;
 // mesh-output rounding to 1+6 bits via bf16 with ties to even (mqa_sfpu::round_r7_even); off: ties away straight from
-// fp32 (biased at t < 32). Opt-in during the decode-defaults freeze, the default after its whole-step check
+// fp32 (biased at t < 32). Default since mqa_r7e at 6be4517dda7 (NEMO_MQA_EXP=nor7even: the old rounding)
 constexpr bool EXP_R7EVEN = NAMED("EXP_R7EVEN") != 0;
 // (per user at run time: only from NSP_MIN owned key groups on; below it the split cost more than it saved: b16 G=2
 // 4K (16 groups per core) +7.8 us, 32K (128 groups) -32 us, mqa_times2)
