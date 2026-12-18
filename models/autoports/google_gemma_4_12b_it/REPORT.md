@@ -1,4 +1,4 @@
-Status: current item: served prefill program-cache misses (tau2: 2343 misses, 1025 s of trace recapture) + fp32 check of tau2 retail trajectories | started: 2026-12-18T22:00Z | next item: attention-stage b16 window (EAGER x STOP), then final sweep + served bench + API tests on the final commit | latest decode DRAM util at b1, 32K: 0.909 (91%; 29.05 ms/step) | long evals: GPQA-198 and tau2 done (no long eval running)
+Status: current item: served prefill program-cache misses (tau2: 2343 misses, 1025 s of trace recapture) + fp32 check of tau2 retail trajectories | started: 2026-12-18T22:00Z | next item: attention-stage b16 window (EAGER x STOP), then final sweep + served bench + API tests on the final commit | decode DRAM util at batch 1, context 32768: 0.909 (91% of the DRAM floor; 29.05 ms/step) | long evals: GPQA-198 and tau2 done; a 40-task tau2 retail rerun (served cache-miss check, ~20 min) is running
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
