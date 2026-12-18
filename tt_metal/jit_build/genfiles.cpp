@@ -614,7 +614,7 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     content << "namespace fabric_mux_internal {\n";
     content << "namespace client_state {\n";
     for (const auto& entry : fabric_mux_v1_entries) {
-        content << "inline FabricMuxClientState v1_" << entry.name << "{};\n";
+        content << "inline FabricMuxV1ClientState v1_" << entry.name << "{};\n";
     }
     for (const auto& entry : fabric_mux_v2_entries) {
         content << "inline FabricMuxV2ClientState v2_" << entry.name << "{};\n";

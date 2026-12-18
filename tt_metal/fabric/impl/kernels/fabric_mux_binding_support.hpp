@@ -44,11 +44,11 @@ FORCE_INLINE uint32_t arg(FabricMuxV1BindingToken token, Word word) {
 }
 
 // The state of the mux client of the binding of `token` in this kernel instance.
-FORCE_INLINE FabricMuxClientState& client_state(FabricMuxV1BindingToken token) { return *token.client_state(); }
+FORCE_INLINE FabricMuxV1ClientState& client_state(FabricMuxV1BindingToken token) { return *token.client_state(); }
 
 // Ends the mux client of the binding of `token`.
 FORCE_INLINE void end_client(FabricMuxV1BindingToken token) {
-    client_state(token) = FabricMuxClientState::ENDED;
+    client_state(token).state = FabricMuxClientState::ENDED;
     const uint32_t termination_count_address = get_semaphore(arg(token, TERMINATION_COUNT_SEMAPHORE_ID));
     if (arg(token, IS_TERMINATION_MASTER) == 0) {
         noc_semaphore_inc(

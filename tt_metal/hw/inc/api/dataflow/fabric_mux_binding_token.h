@@ -35,6 +35,13 @@ enum class FabricMuxClientState : uint8_t {
     ENDED = 3,        // the client has ended its lifetime
 };
 
+// The state of the mux client of a binding to a V1 mux, in one kernel instance.
+struct FabricMuxV1ClientState {
+    FabricMuxClientState state = FabricMuxClientState::NOT_STARTED;  // V1: NOT_STARTED or ENDED
+    // Whether the kernel has connected the client and has not disconnected it.
+    bool connected = false;
+};
+
 // The state of the mux client of a binding to a V2 mux, in one kernel instance.
 struct FabricMuxV2ClientState {
     FabricMuxClientState state = FabricMuxClientState::NOT_STARTED;
@@ -50,7 +57,7 @@ class FabricMuxV2Sender;
 namespace runtime_interface::fabric_mux_v1_binding {
 enum Word : uint32_t;
 uint32_t arg(FabricMuxV1BindingToken token, Word word);
-FabricMuxClientState& client_state(FabricMuxV1BindingToken token);
+FabricMuxV1ClientState& client_state(FabricMuxV1BindingToken token);
 }  // namespace runtime_interface::fabric_mux_v1_binding
 }  // namespace tt::tt_fabric
 
@@ -58,7 +65,7 @@ FabricMuxClientState& client_state(FabricMuxV1BindingToken token);
 class FabricMuxV1BindingToken {
 public:
     explicit constexpr FabricMuxV1BindingToken(
-        uint32_t rta_word, uint8_t num_buffers_per_client, FabricMuxClientState* client_state) noexcept :
+        uint32_t rta_word, uint8_t num_buffers_per_client, FabricMuxV1ClientState* client_state) noexcept :
         rta_word_(rta_word), num_buffers_per_client_(num_buffers_per_client), client_state_(client_state) {}
 
     // The FabricMuxSpec's num_buffers_per_client.
@@ -69,16 +76,16 @@ private:
     constexpr uint32_t rta_word() const noexcept { return rta_word_; }
 
     // The state of the binding's mux client in this kernel instance.
-    constexpr FabricMuxClientState* client_state() const noexcept { return client_state_; }
+    constexpr FabricMuxV1ClientState* client_state() const noexcept { return client_state_; }
 
     friend uint32_t tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::arg(
         FabricMuxV1BindingToken token, tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::Word word);
-    friend FabricMuxClientState& tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::client_state(
+    friend FabricMuxV1ClientState& tt::tt_fabric::runtime_interface::fabric_mux_v1_binding::client_state(
         FabricMuxV1BindingToken token);
 
     uint32_t rta_word_;
     uint8_t num_buffers_per_client_;
-    FabricMuxClientState* client_state_;
+    FabricMuxV1ClientState* client_state_;
 };
 
 // The binding of a kernel to a V2 fabric mux.

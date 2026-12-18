@@ -7,6 +7,7 @@
 #include <initializer_list>
 
 #include "api/dataflow/fabric_mux_binding_token.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
 #include "tt_metal/fabric/impl/kernels/fabric_mux_binding_support.hpp"
 
@@ -18,16 +19,23 @@
 namespace tt::tt_fabric::runtime_interface {
 
 // Ends the client of a binding to a V1 mux if the kernel did not end it, and only if the client is the termination
-// master exactly when `termination_master` is true.
+// master exactly when `termination_master` is true. Disconnects the client first if the kernel left it connected.
 // precondition: the kernel has returned from kernel_main().
 // postcondition: when termination_master is false, the call does not wait for other clients.
-FORCE_INLINE void cleanup_binding(FabricMuxV1BindingToken token, bool termination_master) {
+inline void cleanup_binding(FabricMuxV1BindingToken token, bool termination_master) {
     using namespace fabric_mux_v1_binding;
-    if (client_state(token) == FabricMuxClientState::ENDED) {
+    if (client_state(token).state == FabricMuxClientState::ENDED) {
         return;
     }
     if ((arg(token, IS_TERMINATION_MASTER) != 0) != termination_master) {
         return;
+    }
+    if (client_state(token).connected) {
+        // The disconnect waits until the writes of the client to the mux (packets and credits) arrive, so they arrive
+        // before the mux ends. The rebuilt sender does not have the kernel's write cursor, so the disconnect stores a
+        // wrong cursor for the next connection on the channel: there is none, because the mux ends next.
+        auto sender = build_connection_to_program_local_fabric_mux(token);
+        sender.close();
     }
     end_client(token);
 }
