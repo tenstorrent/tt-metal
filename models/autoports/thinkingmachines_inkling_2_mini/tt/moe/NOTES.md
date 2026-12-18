@@ -120,7 +120,7 @@ The first 2048 distinct positions in the long teacher-forced corpus yielded 579 
 
 ### Timings on distinct long-prompt positions
 
-The exact baseline cf298274388 and direct launcher 93034de1063 both match every narrow decoder FP32 rank output on the two saved visits. The fast launch comparisons used the public call without debug records, for 32, 64, 128, 256, 512, 1024 and 2048 positions. All unused rows remained zero. The following traced durations in milliseconds use the median of the last three synchronized batches of eight launches.
+The exact baseline cf298274388 and direct launcher 93034de1063 both match every narrow decoder FP32 rank output on the two saved visits. The fast launch comparisons used the public call without debug records, for 32, 64, 128, 256, 512, 1024 and 2048 positions. All these widths fill whole tiles. The earlier 52fa920d47e tests at 17 and 579 positions exercised partially filled tiles and verified zero padding. The following traced durations in milliseconds use the median of the last three synchronized batches of eight launches.
 
 | Rows | S baseline | S fast | X fast | XA baseline | XA fast |
 |---:|---:|---:|---:|---:|---:|
@@ -132,7 +132,7 @@ At 128 rows, the FP32 reference selected 110 and 121 distinct experts, implying 
 On visit 0 at 128 rows, routing was 204 µs until 9e3f2af4917 distributed the top-eight search over 64 writers. That reduced routing to 50 µs. The run shared by S and XA at ffe2cf50acc verified the corrected repeated-expert multicast address. At 2048 tokens sharing only the XA inputs reduced trace time from 20.28 to 18.29 ms. Sharing the expert weights too reduced it to 13.62 ms. For S, multicasting each activation down its worker column into retired router storage then reading nine contiguous columns reduced the trace time from 8.83 to 6.87 ms. Prefix counts at a4c0e5bba30 reduced it further to 6.24 ms.
 
 
-The second setting fast=2 uses shared input and parallel assignment writes on longer S prompts. X and XA also use column relays and parallel assignment writes. In f101f252744, direct timings in milliseconds were as follows. All 42 comparisons at the same seven widths again preserved all live FP32 elements on all four ranks and zero padding.
+The second setting fast=2 uses shared input and parallel assignment writes on longer S prompts. X and XA also use column relays and parallel assignment writes. In f101f252744, direct timings in milliseconds were as follows. All 42 comparisons at the same seven widths again preserved all live FP32 elements on all four ranks.
 
 | Rows | S fast=2 | X fast=2 | XA fast=2 |
 |---:|---:|---:|---:|
@@ -151,7 +151,7 @@ The paired full-tile attempts 18bf2a02791 and e5b796d5f44 both failed numerical 
 
 ### Third launcher comparison
 
-6eb81381f06 passed all 42 direct-launch checks at visits 0 and 5 on the long prompt. All four TP ranks were identical to narrow decode on live rows. Every padded row was zero. The third mode applies distributed routing and dual weight reads when the low input is present and the prompt has at most 1024 rows. Longer prompts and all S calls take the same path as fast=2. Timings are milliseconds.
+6eb81381f06 passed all 42 direct-launch checks at visits 0 and 5 on the long prompt. All four TP ranks were identical to narrow decode on live rows. These direct checks used the same seven aligned widths. The third mode applies distributed routing and dual weight reads when the low input is present and the prompt has at most 1024 rows. Longer prompts and all S calls take the same path as fast=2. Timings are milliseconds.
 
 | Rows | X fast=3 | XA fast=3 |
 |---:|---:|---:|
