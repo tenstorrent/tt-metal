@@ -110,38 +110,6 @@ def main():
         ho = back(t["hout"], md).view(2, 32, 8192)
         if os.environ.get("DUMP"):  # bit-identity checks across kernel changes
             torch.save(ho, os.environ["DUMP"])
-        if os.environ.get("BATCHDEP", "0") == "1":  # batch invariance: rows kept must give bit-identical outputs
-            g = torch.Generator().manual_seed(1)
-            h2 = h.clone()
-            h2[16:B] = torch.randn(max(B - 16, 0), 8192, generator=g) * torch.linspace(0.2, 3.0, 8192)
-            h3 = torch.zeros_like(h)
-            h3[5] = h[5]
-            for name, hv, rows in (("rows 16.. replaced", h2, list(range(min(16, B)))), ("row 5 alone", h3, [5])):
-                ttnn.copy_host_to_device_tensor(
-                    ttnn.from_torch(
-                        torch.cat([hv, hv]),
-                        dtype=ttnn.float32,
-                        layout=ttnn.TILE_LAYOUT,
-                        mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
-                    ),
-                    hin,
-                )
-                lay.run(par)
-                ttnn.synchronize_device(md)
-                hv_o = back(t["hout"], md).view(2, 32, 8192)
-                nd = int((hv_o[:, rows] != ho[:, rows]).any(-1).sum())
-                print(
-                    f"BATCHDEP {name}: rows differing {nd}/{2 * len(rows)}, max|d| {(hv_o[:, rows] - ho[:, rows]).abs().max():.3g}"
-                )
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(
-                    torch.cat([h, h]),
-                    dtype=ttnn.float32,
-                    layout=ttnn.TILE_LAYOUT,
-                    mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
-                ),
-                hin,
-            )
         dx = back(t["dbgx"], md).view(2, 32, 2048)
         dy = back(t["dbgo"], md).view(2, 32, 2048)
         ids = ttnn.to_torch(t["ids"], mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).view(2, 32, 8)[:, :B].long()
@@ -228,6 +196,41 @@ def main():
         print(f"chips identical hyper out: maxabs diff {same}")
         ok &= same == 0
         print("PASS" if ok else "FAIL")
+        if os.environ.get("BATCHDEP", "0") == "1":  # batch invariance: rows kept must give bit-identical outputs
+            g = torch.Generator().manual_seed(1)
+            h2 = h.clone()
+            h2[16:B] = torch.randn(max(B - 16, 0), 8192, generator=g) * torch.linspace(0.2, 3.0, 8192)
+            h3 = torch.zeros_like(h)
+            h3[5] = h[5]
+            for name, hv, rows in (("rows 16.. replaced", h2, list(range(min(16, B)))), ("row 5 alone", h3, [5])):
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(
+                        torch.cat([hv, hv]),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
+                    ),
+                    hin,
+                )
+                lay.run(par)
+                ttnn.synchronize_device(md)
+                hv_o = back(t["hout"], md).view(2, 32, 8192)
+                nd = int((hv_o[:, rows] != ho[:, rows]).any(-1).sum())
+                other = [r_ for r_ in range(B) if r_ not in rows]
+                nch = int((hv_o[:, other] != ho[:, other]).any(-1).sum())
+                print(f"BATCHDEP {name}: other rows changed {nch}/{2 * len(other)} (input sanity)")
+                print(
+                    f"BATCHDEP {name}: rows differing {nd}/{2 * len(rows)}, max|d| {(hv_o[:, rows] - ho[:, rows]).abs().max():.3g}"
+                )
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    torch.cat([h, h]),
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    mesh_mapper=ttnn.ShardTensorToMesh(md, dim=0),
+                ),
+                hin,
+            )
 
         U = len(torch.unique(ids[0]))
         moe_bytes = 576 * 2048 + (1 + U) * 1536 * 1088
