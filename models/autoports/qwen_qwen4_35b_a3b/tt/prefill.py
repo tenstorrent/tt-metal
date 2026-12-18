@@ -37,6 +37,7 @@ from weights import TP, Qwen4Weights  # noqa: E402
 sys.path.insert(0, os.path.join(HERE, "..", "..", "..", ".."))  # tt-metal root (models.demos helpers)
 from prefill_combine import PrefillCombine  # noqa: E402
 from prefill_conv import PrefillConv  # noqa: E402
+from prefill_convx import PrefillConvX  # noqa: E402
 from prefill_hc import PrefillHC  # noqa: E402
 from prefill_hcx import PrefillHCX  # noqa: E402
 from prefill_moe import MAXI as MOE_MAXI  # noqa: E402
@@ -184,6 +185,8 @@ class Qwen4Prefill:
         self.moek = PrefillMoE(mesh) if os.environ.get("QWEN4_PF_MOEK", "1") == "1" else None
         # HC combine and stream mean as one exact program each (bit-identical to the ttnn chains)
         self.hcx = PrefillHCX(mesh) if os.environ.get("QWEN4_PF_HCX", "1") == "1" else None
+        # causal depthwise conv as one exact program (bit-identical to tconv's ttnn chain)
+        self.convx = PrefillConvX(mesh) if os.environ.get("QWEN4_PF_CONVX", "0") == "1" else None
         # route layout on the device (no routing readback; needs MOEK + COMBK and Tp buckets)
         self.devroute = None
         if os.environ.get("QWEN4_PF_DEVROUTE", "1") == "1" and self.moek is not None and self.combk is not None:
@@ -340,9 +343,16 @@ class Qwen4Prefill:
         return ttnn.concat(parts, dim=-1)
 
     # -- depthwise causal conv over time with a state of the previous rows ---------------------------------------
-    def tconv(self, x, prev_rm, taps, dil):
-        """x [1,1,Tp,C] fp32 TILE; prev_rm [1,1,nstate,C] fp32 RM (oldest first); taps: K x [1, C] fp32.
-        Returns conv [1,1,Tp,C] fp32 TILE (pre-activation); the new state rows come from state_tail."""
+    def tconv(self, x, prev_rm, taps, dil, key=None, fresh=False, C=None):
+        """x [1,1,Tp,>=C] fp32 TILE (channels = columns [0, C), C default: all); prev_rm [1,1,nstate,C] fp32 RM
+        (oldest first); taps: K x [1, C] fp32. Returns conv [1,1,Tp,C] fp32 TILE (pre-activation); the new state
+        rows come from state_tail. With QWEN4_PF_CONVX (and a taps cache key): one exact program."""
+        C = C or x.shape[-1]
+        if self.convx is not None and key is not None and len(taps) == 4:
+            cx = self.convx
+            return cx.run(x, cx.prev_tile(prev_rm, fresh), cx.taps_full(key, taps), C, dil)
+        if C != x.shape[-1]:
+            x = self.cols(x, 0, C)
         Tp = x.shape[2]
         hist = ttnn.concat([prev_rm, ttnn.to_layout(x, RM)], dim=2)  # [1,1,nstate+Tp,C]
         out = None
@@ -424,7 +434,7 @@ class Qwen4Prefill:
         nstate = st.shape[0]
         prev_bf = self.read_slot_rows_bf(st, slot, fresh)
         prev = self.read_slot_rows(st, slot, fresh)
-        conv = self.tconv(cin, prev, p["taps"], c.ngram_size)
+        conv = self.tconv(cin, prev, p["taps"], c.ngram_size, key=("ple", li), fresh=fresh)
         self.write_slot_rows(st, self.state_tail(prev_bf, cin, cin.shape[-1], T, nstate), slot)
         return ttnn.add(ttnn.add(h, gv), ttnn.silu(conv))
 
@@ -458,7 +468,7 @@ class Qwen4Prefill:
             k = ttnn.reshape(k, [1, Tp, kd])
             v = ttnn.reshape(v, [1, Tp, vd])
         else:
-            conv = ttnn.silu(self.tconv(self.cols(y, 0, C), prev, a["taps"], 1))
+            conv = ttnn.silu(self.tconv(y, prev, a["taps"], 1, key=("gdn", li), fresh=fresh, C=C))
             if self.dbg is not None:
                 self.dbg.update(gdn_y=y, gdn_conv=conv, gdn_g=g, gdn_beta=beta)
             q = ttnn.reshape(ttnn.typecast(self.cols(conv, 0, kd), BF16), [1, Tp, kd])

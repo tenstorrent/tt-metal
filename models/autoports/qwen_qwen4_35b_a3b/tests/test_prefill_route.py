@@ -3,6 +3,7 @@
 logits must be bit-identical (one-shot T = 128, 300, 2304 and a 2-chunk continuation); then the T=128 wall time.
   --switch route: device route layout (QWEN4_PF_DEVROUTE, tt/prefill_route.py) vs the host route layout
   --switch hcx:   HC combine / stream mean programs (QWEN4_PF_HCX, tt/prefill_hcx.py) vs the ttnn chains
+  --switch convx: causal conv program (QWEN4_PF_CONVX, tt/prefill_convx.py) vs the ttnn chain
   (--base route,hcx: switches on in both A and B)
 Run through tools/devjob.sh: QWEN4_PF_MOEK=1 QWEN4_PF_COMBK=1 python -u tests/test_prefill_route.py [--switch hcx]"""
 import argparse
@@ -18,7 +19,16 @@ sys.path.insert(0, os.path.join(HERE, "..", "tt"))
 sys.path.insert(0, os.path.join(HERE, "..", "reference"))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
-from prefill import MOE_MAXI, MOE_MT, MOE_NCORES, PrefillHCX, PrefillRoute, Qwen4Prefill, Qwen4State  # noqa: E402
+from prefill import (  # noqa: E402
+    MOE_MAXI,
+    MOE_MT,
+    MOE_NCORES,
+    PrefillConvX,
+    PrefillHCX,
+    PrefillRoute,
+    Qwen4Prefill,
+    Qwen4State,
+)
 from tt.fused.common import open_q4_mesh  # noqa: E402
 from weights import Qwen4Weights  # noqa: E402
 
@@ -29,7 +39,7 @@ GOLD = "/home/vkovacevic/bringup-qwen4-p300/cache/qwen4_goldens/long2304.pt"
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--switch", default="route", choices=["route", "hcx"])
+    ap.add_argument("--switch", default="route", choices=["route", "hcx", "convx"])
     ap.add_argument("--base", default="", help="switches on in both runs")
     a = ap.parse_args()
     assert os.environ.get("QWEN4_PF_MOEK", "1") == "1" and os.environ.get("QWEN4_PF_COMBK", "1") == "1"
@@ -46,6 +56,7 @@ def main():
         objs = dict(
             route=("devroute", PrefillRoute(md, W.cfg.n_experts, W.cfg.topk, MOE_NCORES, MOE_MAXI, MOE_MT)),
             hcx=("hcx", PrefillHCX(md)),
+            convx=("convx", PrefillConvX(md)),
         )
         for b in [x for x in a.base.split(",") if x]:
             setattr(P, *objs[b])
