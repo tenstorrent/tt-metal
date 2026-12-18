@@ -48,7 +48,7 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 
 | | native |
 |---|---|
-| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 also in 16x32 tiles up to 256 rows, bf16 in 8x32 tiles at M <= 32; bf16 16x32 / 8x32 also through the 1D / 2D programs where BANDS has no plan, e.g. a weight read tile by tile); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard; GATHER, or the 2D / 1D program on the shards); leading dims folded into M as a view; `transpose_a` for a 32x32-tile input (interleaved or L1-sharded, any output; one batch, or a batched weight's batches); `in0_column_offset` (a tile-aligned K-column window of a wider interleaved TILE input, ttnn.linear's argument: read in place by every interleaved family, NAT5) |
+| activation `a` | `[..., M, K]` bf16 / bf8 / bf4 / fp32 in 32x32 tiles (bf16 / bf8 / bf4 / fp32 also in 16x32 tiles up to 256 rows, fp32 16x32 at any row count, bf16 in 8x32 tiles at M <= 32; bf16 / fp32 16x32 and bf16 8x32 also through the 1D / 2D programs where BANDS has no plan, e.g. a weight read tile by tile or fp32 above 256 rows); DRAM or L1 interleaved; L1 width / height / block sharded at any M (any grid, ROW_MAJOR or COL_MAJOR, uneven last shard; GATHER, or the 2D / 1D program on the shards); leading dims folded into M as a view; `transpose_a` for a 32x32-tile input (interleaved or L1-sharded, any output; one batch, or a batched weight's batches); `in0_column_offset` (a tile-aligned K-column window of a wider interleaved TILE input, ttnn.linear's argument: read in place by every interleaved family, NAT5) |
 | weight, a ttnn tensor read in place | DRAM interleaved (any N), DRAM WIDTH_SHARDED (a partial last shard too), `[N, K]` with `transpose_b=True`, 32x32 tiles stored transposed (`ttnn.Tile((32, 32), transpose_tile=True)`), L1 interleaved / WIDTH_SHARDED / BLOCK_SHARDED, bf16 / bf8 / bf4 / fp32, K not a multiple of 32 (computed on the zero-padded tile, as tt-metal) |
 | batched second operand `[..., B, K, N]` | DRAM interleaved, DRAM HEIGHT_SHARDED by batch, L1 interleaved (a GDN state, attention's K); a runtime operand re-allocated every call is wrapped and planned once per tensor spec, not per address |
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
@@ -63,8 +63,8 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
 
 ### Converted (one extra op each)
 
-* activation: ROW_MAJOR (tilize; tt-metal refuses it), bf16 / fp32 in 16x32 tiles above 256 rows or with no tiny-tile
-  plan at that M (retile; tt-metal reads them in place: open, NAT5), DRAM sharded (to interleaved; tt-metal refuses it)
+* activation: ROW_MAJOR (tilize; tt-metal refuses it), bf16 in 16x32 tiles above 256 rows or with no tiny-tile
+  plan at that M (retile; tt-metal reads them in place: open, TINY; fp32 16x32 is native at any row count, NAT9), DRAM sharded (to interleaved; tt-metal refuses it)
   or an ND / unusual L1 shard spec (to interleaved; tt-metal moves it to DRAM itself), tiny-tile or leading-dim
   `transpose_a` (ttnn.transpose; tt-metal refuses tiny-tile transpose_a; sharded and batched-weight transpose_a are read
   in place since NAT7);
@@ -93,7 +93,7 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 | `prepare_weight` from torch with a per-device K that is not a multiple of 32 | ValueError: `per-device K = ... must be a multiple of 32` | the ttnn weight read in place (K is padded to whole tiles) |
 | an unknown keyword argument | TypeError: `automatmul: unknown argument(s) [...] (pass fallback=True to run such a call as ttnn.linear / ttnn.matmul)` | |
 | an unknown activation string | ValueError: `activation '...' not supported; one of [...]` | |
-| a float32 activation in 16x32 / 8x32 tiles (NAT5: before it, a typecast to bf16 that is wrong on BH) | ValueError: `a float32 activation in 16x32 tiles is not served yet (open, DESIGN 2.59: ...)` | 32x32 tiles, or `fallback=True` (ttnn.matmul reads them correctly); open |
+| a float32 activation in 8x32 tiles (NAT5: before it, a typecast that is wrong on BH) | ValueError: `a float32 activation in 8x32 tiles is not served yet (open, DESIGN 2.59: ...)` | 32x32 tiles, or `fallback=True` (ttnn.matmul reads them correctly); open |
 | 8x32-tile inputs above M = 32 (or with no 8-row plan); block-float inputs in 8x32 tiles or in 16x32 tiles above 256 rows; tile widths other than 32 | ValueError naming 16x32 or 32x32 tiles (tt-metal refuses block-float 8x32 too; for the others ttnn's retile returns wrong data on BH, NAT-5) | 16x32 or 32x32 tiles |
 | integer dtypes; rank-1 inputs; an `output_tile` other than the input's tile height x 32; L1 height / block-sharded output configs without a shard spec; DRAM block sharding; a bias with `activation="swiglu"`; a preallocated output not `[..., M, N]` | ValueError | |
 | a call signature first seen inside a trace capture | ValueError: `automatmul: trace capture: ...: this call signature was not warmed up before the capture. ...` (never falls back) | one eager call or `amm.warmup(w, Ms, ...)` before `begin_trace_capture` |

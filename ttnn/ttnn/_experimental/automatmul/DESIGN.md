@@ -12429,6 +12429,26 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   on the same plan (AMM_DEBUG=FP32_TINY=native keeps the native read). The io suite missed the bug: its tiny-tile tests
   use bf16 and its dtype tests 32x32 tiles; test_nat5_fp32_tiny_tiles now covers fp32 16x32 / 8x32, K 1024 / 2048.
   Minimal typecast repro: scratchpad/nat5/tt_typecast_tiny_tiles.md (a possible upstream report).
+- **The lift (NAT5 / NAT9, 2026-12-18): fp32 16x32 tiles up to 256 rows native.** The native read was re-measured
+  on de0028b8b32: nat5_diag4 (QB2 291539) found it correct in all 504 cells (weights bf8 / bf4 / bf16 / fp32, M 16 ..
+  256, K 1024 .. 4096, forced plans P1c1k1 / P1c1k2 / P1c2k1, LoFi / HiFi2 / HiFi4, fp32 Dst on / off); the 290011
+  failures (tree 04d922977c1) did not recur. nat5_diag5 replays 290011's call sequence in both orders (round 6: QB2
+  292062 / Galaxy 292063) to rule out a call-order dependence: DIAG5_RESULT. test_nat5_fp32_tiny_tiles: 162 cells
+  (bf8 / bf4 / bf16 weights x M 16 .. 256 x K 1024 .. 4096 x plans None / P1c1k1 / P1c1k2), each against torch and
+  ttnn.matmul. Still refused: 8x32 (the 8-row K-split bug, TINY) and 16x32 above 256 rows (R3: c242c7cc246 replaced the
+  retile, wrong on BH, diag4 PCC 0.05 at M 288, by a refusal; NAT7's tiny-tile 1D / 2D serve them next).
+- **R3 (NAT9, 2026-12-18): fp32 16x32 tiles above 256 rows native on NAT7's tiny-tile 1D / 2D (section 2.62 NAT7).**
+  tt-metal is correct there (diag4, QB2 291539: PCC 0.99999 at M 256 .. 2048), so it is on the bar. matmul_io passes an
+  fp32 16x32 input (no transpose_a) to matmul() as it is at any row count (the condition of NAT7's TINY12D hook, made
+  the default for fp32; bf16 16x32 above 256 rows stays TINY's, R2). The planner (Planner::plan with th 16) keeps BANDS
+  up to 256 rows where it has a plan and takes NAT7's 2D (or 1D, Mt <= 16 th-row tiles) above or where it has none
+  (tiny2d_ok: fp32 activation, bf16 / fp32 output; a block-float output is packed bf16 and converted, as on BANDS's
+  tiny tiles; a bias is added after). The tt in0 sender reads the 2048 B pages through its TensorAccessor into a Float32
+  CB 0 of 16 x 32 tiles, SrcB tf32 as on 32-row fp32; no kernel change beyond NAT7's. Output in 16 x 32 tiles, as
+  tt-metal's 1D / 2D. Still refused: a transposed fp32 16x32 input (tt-metal refuses tiny-tile transpose_a; no correct
+  fp32 retile). Tests: test_nat9_fp32_16x32_above_256_rows (M 288 .. 2048 x K 1024 / 2048 x bf8 / bf4 / bf16 in-place
+  weights, vs torch and ttnn.matmul), test_nat9_fp32_16x32_plans_batches (forced 2D / 1D, fp32 output, batches 2 x 160 /
+  12 x 48 folded). Device: R3_RESULT.
 - **Measured (QB2 qb2-120-p01t01, exabox 289362, tree 5ba104e9667; nat5_cmp.py ABBA, traced, us per call).** ROWS
   bias 4096 x 2560 x 256 bf8 in place: native ROWS 71.59 (priced 71.44) vs the old routes ROWS + ttnn.add 81.86 and
   fused 2D 78.49, tt-metal's best 110.84 (2D ibw 8; default 141.37): 0.646 of tt. fp32 16x32-tile activation, 2048 x
@@ -12444,8 +12464,8 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
 - **Left converted, tt-metal refuses them:** DRAM-sharded activations / outputs, ROW_MAJOR activations, an
   output_tensor of another spec; **tt-metal converts them itself:** an ND / unusual L1 shard spec (bound_matmul moves A
   to DRAM); **tt-metal's own path is wrong on BH:** untilize_out (PCC 0.07, NAT round 3).
-- **Open (tt-metal reads them in place; not native yet):** bf16 / fp32 16x32 tiles above 256 rows (needs the 1D / 2D
-  programs on 16-row tiles: CB tile descriptors, matmul_block on tiny in0 tiles, the writers' page size, pricing),
+- **Open (tt-metal reads them in place; not native yet):** bf16 16x32 tiles above 256 rows (TINY wires them onto NAT7's
+  1D / 2D programs on 16-row tiles; fp32 is native since NAT9, R3 above),
   a batched interleaved transpose_a (the tt sender's batch loop with swapped strides), a full [M, N] bias (tt-metal
   fuses it only with an explicit MatmulMultiCoreReuseProgramConfig; its default program adds it after, as automatmul),
   the L1S conversion route above M = 256 where no native 2D plan fits, and block-float outputs in 8x32 tiles.
