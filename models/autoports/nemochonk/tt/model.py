@@ -202,6 +202,7 @@ class Model:
             src, dst = res[i], res[i + 1]
             site = i % 2
             if kind == "E":
+                reuse = layer.reuse_window(batch)
                 run, _ = bind_moe(
                     layer,
                     b,
@@ -210,8 +211,10 @@ class Model:
                     src,
                     dst,
                     batch,
-                    reuse=layer.reuse_window(batch),
-                    positions=positions if layer.padded_route and batch >= 8 else None,
+                    reuse=reuse,
+                    positions=positions
+                    if layer.padded_route and layer.parallel_shortcut and reuse and batch >= 8
+                    else None,
                     striped=layer.striped,
                     pipeline=layer.pipeline and batch >= 8,
                 )
