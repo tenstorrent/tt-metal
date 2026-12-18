@@ -21,6 +21,7 @@ from ..tt.decoder.variants import VARIANTS, schedule
 from ..tt.hybrid_layout import BLOCK, BUFFER_COUNT, GROUPS, check_pages
 from ..tt.roofline import GBPS, VISITS, fpu_s, prefill_macs, suffix_bytes
 from ..tt.tail import LOCAL
+from ..tt.wide.routes import allocate_records, read_records
 from ..tt.wide.sequence import Sequence
 from .history import History
 
@@ -77,15 +78,7 @@ def suffix(plan, start, elapsed, result, decoder, records):
     assert n == CHUNK and start == plan.start and start % BLOCK == 0
     logits = plan.run(exact=True, records=records)
     torch.testing.assert_close(plan.net.tail.to_host(logits), result, rtol=0, atol=0)
-    # One 32-bit tile per 32 tokens. Restore face order for the
-    # 16-word assignment record of each row (first eight are IDs).
-    data = torch.stack([ttnn.to_torch(ttnn.get_device_tensors(t)[0]).view(torch.int32) for t in records])
-    routes = (
-        data.reshape(len(VISITS), -1, 2, 16, 2, 16)
-        .transpose(3, 4)
-        .reshape(len(VISITS), -1, 64, 16)[:, :, :32, :8]
-        .reshape(len(VISITS), n, 8)
-    )
+    routes = read_records(records, n)
     counts = suffix_bytes(
         routes, start, scaled=plan.net.scaled, paired_visits=decoder.paired_visits, float_ring=decoder.float_ring
     )
@@ -150,12 +143,7 @@ def run(mesh, options):
     }
     seq = Sequence(net, cache, CONTEXT, variant(16), hybrid=True, widths=(128, 2048))
     out = net.tail.allocate(1, LOCAL)
-    records = [
-        ttnn.allocate_tensor_on_device(
-            ttnn.Shape([CHUNK // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-        )
-        for _ in VISITS
-    ]
+    records = allocate_records(mesh, CHUNK)
 
     def prompt(start, n):
         # Longest prefill explicitly cycles the fixed text stream.

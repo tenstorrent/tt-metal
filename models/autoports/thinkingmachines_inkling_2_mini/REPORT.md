@@ -1,4 +1,4 @@
-Current item: check distributed prompt stages on real history and replay served trajectories | started 2026-12-18 19:52:32 UTC | next: separate route error from prefill history error | latest B1 32768 DRAM utilization: 46.84% real text 2643dc0ba64, 47.41% repeated 6ab2e8aa291
+Current item: bound amplification using reversed FP32 expert sums | started 2026-12-18 19:55:28 UTC | next: collect baseline served replay and quantify precision options | latest B1 32768 DRAM utilization: 47.41% at 6ab2e8aa291 scheduled repeated prefix
 
 # Inkling 2 Mini on QB2
 
@@ -1381,3 +1381,7 @@ The second table gives measured / DRAM / difference in µs. Last column includes
 | 16 | 128 | 11655 / 1157 / 10498 | 3640 / 539 / 3101 | 4649 / 88 / 4562 | 22720 / 13244 / 9477 | 1039 / 450 / 589 |
 | 16 | 4,096 | 11654 / 1157 / 10497 | 8401 / 2700 / 5701 | 4887 / 88 / 4799 | 22236 / 13010 / 9225 | 849 / 450 / 398 |
 | 16 | 32,768 | 11654 / 1157 / 10497 | 17573 / 10040 / 7533 | 4823 / 88 / 4736 | 19466 / 11268 / 8198 | 1013 / 450 / 563 |
+
+### Sensitivity to routing
+
+At 6801132df88 long 32K continuation (0.0305 device h), FP32 history gave 0.017702 / 0.05591 / 94.95% after a 22.158 s prefill. The 3.44-point loss and increased KL still fail the long check. Exact raw storage improved first-visit K relative L2 from 0.000363 to 0.000263 and V from 0.000156 to 0.000132. At visit 7 the error returned to 0.01014 / 0.01120 and at visit 47 it was 0.22934 / 0.28806. All 461 captured continuation logits matched their original TT replay. Keep the FP32 ring experimental. Next control reverses the order of eight FP32 expert contributions while retaining the same inputs, checkpoint, router, normalization and attention (0.04 h implementation and 0.6 CPU job h estimated). Score against the same frozen goldens throughout.

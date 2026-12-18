@@ -6,7 +6,9 @@ import unittest
 
 import torch
 
-from ..tt.roofline import FF, VISITS, H, decode, suffix_bytes
+from ..tt.roofline import FF, GBPS, VISITS, H, K, decode, suffix_bytes
+from ..tt.wide.bounds import stage_bounds
+from ..tt.wide.routes import unpack_routes
 
 
 class SuffixTest(unittest.TestCase):
@@ -23,3 +25,31 @@ class SuffixTest(unittest.TestCase):
         routes[1, 0] = 0
         with self.assertRaises(ValueError):
             suffix_bytes(routes, 4096)
+
+    def test_stage_bytes(self):
+        base = stage_bounds(2048, 32768)
+        pair = stage_bounds(2048, 32768, paired_visits=12, float_ring=True, low_x=True, low_wo=True)
+        self.assertEqual([v["fpu"] for v in base.values()], [v["fpu"] for v in pair.values()])
+
+        def extra(key):
+            return round((pair[key]["dram"] - base[key]["dram"]) * GBPS * 1e6)
+
+        self.assertEqual(extra("attention"), (32768 * 2 + 1023 * 10 + 3 * 48) * 2 * K * 2)
+        self.assertEqual(extra("experts"), 2048 * H * 2 * 48)
+        self.assertEqual(extra("project"), 2048 * 768 * 2 * 48)
+        with self.assertRaises(ValueError):
+            stage_bounds(2048, paired_visits=49)
+
+    def test_route_layout(self):
+        reference = torch.arange(48 * 64, dtype=torch.int32).reshape(48, 64, 1)
+        reference = (reference + torch.arange(8)) % 128
+        tile = torch.full((48, 2, 64, 16), -1, dtype=torch.int32)
+        tile[:, :, :32, :8] = reference.reshape(48, 2, 32, 8)
+
+        def pack():
+            return tile.reshape(48, 2, 2, 2, 16, 16).transpose(3, 4).reshape(48, 2, 32, 32)
+
+        self.assertTrue(torch.equal(unpack_routes(pack(), 53), reference[:, :53]))
+        tile[0, 0, 0, 0] = tile[0, 0, 0, 1]
+        with self.assertRaises(ValueError):
+            unpack_routes(pack(), 53)

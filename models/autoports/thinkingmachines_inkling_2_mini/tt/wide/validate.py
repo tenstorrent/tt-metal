@@ -18,10 +18,12 @@ from ...reference.metrics import compare
 from ...reference.weights import Checkpoint
 from ...serving.launch import CHECKPOINT
 from ..decoder.graph import Backbone, cache_pages
-from ..decoder.variants import VARIANTS
+from ..decoder.variants import VARIANTS, float_history, paired_visits
 from ..decoder.weights import put
 from ..roofline import VISITS, fpu_s, prefill_macs
+from .bounds import stage_bounds
 from .graph import Prompt
+from .routes import allocate_records, read_records
 
 DATA = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts"
 
@@ -99,6 +101,24 @@ def point(net, cache, rows, opts):
     torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
     floor = fpu_s(prefill_macs(rows).total(), 1350, 4)
     print("prefill", rows, "seconds", median(times), "FPU", floor / median(times), "trials", times)
+    if opts.parts:
+        records = allocate_records(mesh, rows)
+        plan.run(grouped=opts.grouped, exact=opts.exact, records=records)
+        ttnn.synchronize_device(mesh)
+        torch.testing.assert_close(last, net.tail.to_host(plan.logits), atol=0, rtol=0)
+        routes = read_records(records, rows)
+        unions = [layer.unique().numel() for layer in routes]
+        print("unions", rows, unions)
+        bounds = stage_bounds(
+            rows,
+            unions=unions,
+            scaled=net.scaled,
+            paired_visits=paired_visits(opts.variant),
+            float_ring=float_history(opts.variant),
+            low_wo="INKLING_LOW_WO" in opts.variant,
+            low_x="INK_MOE_LOW_X" in opts.variant,
+        )
+        print("bounds", rows, bounds, flush=True)
     if opts.trace or opts.parts:
         try:
             print("capturing", rows, flush=True)

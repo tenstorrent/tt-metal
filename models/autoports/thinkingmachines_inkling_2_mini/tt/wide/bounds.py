@@ -7,8 +7,12 @@ from collections import Counter
 from ..roofline import GBPS, HEAD_VOCAB, VISITS, H, K, Q, fpu_s, prefill_macs, weights
 
 
-def stage_bounds(length, start=0, unions=None, *, scaled=True, mhz=1350):
+def stage_bounds(
+    length, start=0, unions=None, *, scaled=True, mhz=1350, paired_visits=0, float_ring=False, low_wo=False, low_x=False
+):
     """Return milliseconds by stage. If unions are absent, give the all-expert weight scenario."""
+    if paired_visits not in range(len(VISITS) + 1):
+        raise ValueError("Invalid count of paired KV visits")
     macs = prefill_macs(length, start)
     if unions is None:
         unions = [min(128, length * 8)] * len(VISITS)
@@ -42,10 +46,14 @@ def stage_bounds(length, start=0, unions=None, *, scaled=True, mhz=1350):
         )
         read["mlp_mix"] += post + w["controllers"] // 4 + x * (blocks + save + 2 * ctrl)
         read["attention"] += (
-            w["conv_clip_bias"] - 4 * 4 * 2 * H + length * 2240 * 4 + (start if full else min(start, 1023)) * 2 * K * 2
+            w["conv_clip_bias"]
+            - 4 * 4 * 2 * H
+            + length * 2240 * 4
+            + (start if full else min(start, 1023)) * 2 * K * 2 * (1 + (v < paired_visits))
         )
-        read["project"] += w["output"] + length * Q * 2
-        read["experts"] += w["router"] + w["gate_up"] + w["down"] + int(scaled) * 1024 + length * H * 2
+        read["attention"] += min(start, 3) * 2 * K * (4 if float_ring else 2)
+        read["project"] += w["output"] + length * Q * 2 * (1 + low_wo)
+        read["experts"] += w["router"] + w["gate_up"] + w["down"] + int(scaled) * 1024 + length * H * 2 * (1 + low_x)
         for name, base in (("attn_tp_conv", not save), ("mlp_tp_conv", True)):
             read[name] += x * (1 + base) + 4 * H * (4 + min(3, start))
         blocks += save
