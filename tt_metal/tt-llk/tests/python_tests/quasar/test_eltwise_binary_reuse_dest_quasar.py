@@ -55,6 +55,7 @@ from helpers.test_variant_parameters import (
     NUM_TILES_IN_BLOCK,
     OUTPUT_TILE_CNT,
     REUSE_DEST_AFTER_MXFP4_MATMUL,
+    REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY,
     REUSE_DEST_AFTER_PACKED_SRCB,
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
@@ -196,6 +197,7 @@ def test_eltwise_binary_reuse_dest_quasar(
     dest_acc=DestAccumulation.No,
     packed_srcb_write_first=False,
     mxfp4_matmul_first=False,
+    mxfp4_matmul_srca_only=False,
 ):
 
     tile_rows, tile_cols = tile_dimensions
@@ -367,6 +369,10 @@ def test_eltwise_binary_reuse_dest_quasar(
     if mxfp4_matmul_first:
         test_config_kwargs["templates"].append(
             compile_only(REUSE_DEST_AFTER_MXFP4_MATMUL())
+        )
+    if mxfp4_matmul_srca_only:
+        test_config_kwargs["templates"].append(
+            compile_only(REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY())
         )
 
     configuration = create_test_or_perf_config(
@@ -694,4 +700,48 @@ def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_quasar(
         [PerfRunType.L1_TO_L1],
         1,
         mxfp4_matmul_first=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b),
+    mathop=[MathOperation.Elwadd],
+    math_fidelity=[MathFidelity.LoFi],
+    reuse_dest_type=[EltwiseBinaryReuseDestType.DEST_TO_SRCB],
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
+    input_dimensions=runtime(reuse_dest_input_dimensions),
+    output_dimensions=runtime(valid_output_dimensions),
+)
+def test_eltwise_binary_reuse_dest_after_mxfp4_matmul_srca_only_quasar(
+    formats,
+    mathop,
+    reuse_dest_type,
+    math_fidelity,
+    dest_sync,
+    tile_dimensions,
+    input_dimensions,
+    output_dimensions,
+):
+    """The real 2x MxFp4 matmul, then only SrcA (unpacker 0) is reconfigured and the move-free Elwadd with DEST_TO_SRCB runs.
+
+    Unpacker 1 keeps the MxFp4_2x_B output format of the matmul, so the retag runs with a packed output format. On the emulator it passes with the retag
+    removed as well, so it is not a regression guard for the retag.
+    """
+    if is_4row_arch():
+        pytest.skip("MxFp4_2x_B is an 8-row format")
+    test_eltwise_binary_reuse_dest_quasar(
+        formats,
+        mathop,
+        reuse_dest_type,
+        math_fidelity,
+        dest_sync,
+        tile_dimensions,
+        input_dimensions,
+        output_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        mxfp4_matmul_first=True,
+        mxfp4_matmul_srca_only=True,
     )

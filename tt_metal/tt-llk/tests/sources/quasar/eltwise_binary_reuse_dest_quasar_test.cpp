@@ -94,8 +94,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 #endif
 
+#ifdef REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY
+        // Only unpacker 0 (SrcA) is configured back to the operand format; unpacker 1 keeps the MxFp4_2x_B output format the matmul gave it, so the retag of
+        // the reuse-Dest Elwadd runs with a packed unpacker 1 output format.
+        _llk_unpack_hw_configure_<p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_A_dst));
+#else
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
+#endif
 
         PROFILER_SYNC();
     }

@@ -312,6 +312,17 @@ class REUSE_DEST_AFTER_MXFP4_MATMUL(TemplateParameter):
 
 
 @dataclass
+class REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY(TemplateParameter):
+    """``#define REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY``: with REUSE_DEST_AFTER_MXFP4_MATMUL, only SrcA (unpacker 0) is reconfigured after the matmul.
+
+    Unpacker 1 keeps the MxFp4_2x_B output format of the matmul, so the retag of the reuse-Dest Elwadd runs with a packed output format.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define REUSE_DEST_AFTER_MXFP4_MATMUL_SRCA_ONLY"
+
+
+@dataclass
 class REINIT_LOFI_BETWEEN_RUNS(TemplateParameter):
     """``#define REINIT_LOFI_BETWEEN_RUNS``: the plain eltwise binary kernel runs every tile three times: a HiFi multiply, a LoFi init and a LoFi multiply, the HiFi init again and a HiFi multiply.
 
