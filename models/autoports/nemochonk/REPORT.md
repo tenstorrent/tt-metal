@@ -1,15 +1,15 @@
-Current item: Stress served cache eviction and explicit logprob requests | Started 2026-12-18T10:50:41Z | Next: Check captured long attention and GDP schedules, qualify decode candidates | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Apply globally shared index cutoff and GDP projection schedule, split expert projection traffic | Started 2026-12-18T10:52:49Z | Next: Review B1 router timing and sampled route comparison | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 10:37 UTC, 18 December
+## Checkpoint at 10:52 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. Final release measurements will use one configuration.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 8.345/8.663 ms (67.97/66.80%) at 20b947917f. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.572/25.504 ms (64.58/64.78%) at e4496b3e09. | Close residual gaps, particularly long attention. |
-| Cold prompt through adapter | 0203fa296e T128/4096/32768 in 0.05991/0.67909/5.87085 s (4.05/11.64/10.93% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
+| Sampled decode on seeded KV | B1 4096/32768 took 8.345/8.663 ms (67.97/66.80%) at 20b947917f. B1 at 1048576 took 12.185 ms (54.89%) at 78a7ef7c41. B16 4096/32768 took 24.156/25.296 ms (64.06/64.23%) at 3e53171bcc. | Close residual gaps, particularly long attention. |
+| Cold prompt through adapter | 3e53171bcc T128/4096/32768 in 0.06131/0.65928/5.62928 s (3.96/11.99/11.40% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
@@ -348,27 +348,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 10:37:47 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 686 completed attempts, including 91 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 10:52:49 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 701 completed attempts, including 92 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$901.8036 API-equivalent · 1,666,567,621 tokens
+$926.0317 API-equivalent · 1,712,298,234 tokens
 
-9.4336 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+9.6840 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1660616332 | 1646568537 | 0 | 3254950 | 1663871282 | 901.2078 | 46.9453 |
+| gpt-6.3-astra | 1706264673 | 1691864522 | 0 | 3337222 | 1709601895 | 925.4359 | 48.2019 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1663293891 | 1649172269 | 0 | 3273730 | 1666567621 | 901.8036 | 9.4336 |
+| Total (elapsed) | 1708942232 | 1694468254 | 0 | 3356002 | 1712298234 | 926.0317 | 9.6840 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 584717323 | 580071388 | 0 | 914070 | 585631393 | 305.7588 | 9.4336 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 332695870 | 329752082 | 0 | 737597 | 333433467 | 184.9550 | 9.4108 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 367262910 | 364157446 | 0 | 768179 | 368031089 | 201.2339 | 9.4223 |
+| main | 602241863 | 597436625 | 0 | 938409 | 603180272 | 314.9529 | 9.6840 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 336698622 | 333746048 | 0 | 738829 | 337437451 | 186.6722 | 9.6551 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 383265731 | 380068942 | 0 | 792587 | 384058318 | 209.3054 | 9.6727 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 375940229 | 372587621 | 0 | 835104 | 376775333 | 209.2601 | 9.2830 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.3956 |
-| Total (elapsed) | 1663293891 | 1649172269 | 0 | 3273730 | 1666567621 | 901.8036 | 9.4336 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 384058457 | 380612907 | 0 | 867397 | 384925854 | 214.5054 | 9.5267 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 9.6633 |
+| Total (elapsed) | 1708942232 | 1694468254 | 0 | 3356002 | 1712298234 | 926.0317 | 9.6840 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -589,8 +589,17 @@ $901.8036 API-equivalent · 1,666,567,621 tokens
 | Correct multicast expert bank order after failed exact-output check | 2492029 | 2442214 | 0 | 2783 | 2494812 | 1.4867 | 0.0139 |
 | Validate column-only GDP updates for short and partial windows | 3704704 | 3677437 | 0 | 7345 | 3712049 | 1.9829 | 0.0216 |
 | Overlap GDP projection handoff and quantify router arithmetic cost | 2110340 | 2090059 | 0 | 4463 | 2114803 | 1.1768 | 0.0212 |
-| Compare exact ten-way quotient sharing on B1 expert routes | 5930111 | 5887613 | 0 | 9229 | 5939340 | 3.0642 | 0.0359 |
-| Total (elapsed) | 1663293891 | 1649172269 | 0 | 3273730 | 1666567621 | 901.8036 | 9.4336 |
+| Compare exact ten-way quotient sharing on B1 expert routes | 5930111 | 5887613 | 0 | 9229 | 5939340 | 3.0642 | 0.0360 |
+| Check the production 16-user arena and document program boundaries | 3666764 | 3645521 | 0 | 5164 | 3671928 | 1.8347 | 0.0177 |
+| Drain all expert handoff atomics after a stalled experimental trace | 4969327 | 4945493 | 0 | 8445 | 4977772 | 2.5067 | 0.0296 |
+| Test earlier shared score thresholds with the same recordings | 4815892 | 4791148 | 0 | 5478 | 4821370 | 2.3335 | 0.0244 |
+| Check launch documentation against current defaults and remove unused DRAM accessor | 5647238 | 5613926 | 0 | 9079 | 5656317 | 2.8752 | 0.0225 |
+| Verify the B1 prefix exchange at ties, longer tables and the 2048 boundary | 7487660 | 7419771 | 0 | 14478 | 7502138 | 4.0901 | 0.0460 |
+| Qualify single-user decode combinations and profile expert prefill at 32K | 2492381 | 2464566 | 0 | 5483 | 2497864 | 1.4277 | 0.0171 |
+| Recheck unequal expert assignment with current shared projection, prepare global index compaction | 6137060 | 6064418 | 0 | 14280 | 6151340 | 3.5781 | 0.0380 |
+| Specialize the prompt expert activation for positive finite inputs | 2887540 | 2863915 | 0 | 6609 | 2894149 | 1.5989 | 0.0195 |
+| Stress served cache eviction and explicit logprob requests | 7544479 | 7487227 | 0 | 13256 | 7557735 | 3.9831 | 0.0355 |
+| Total (elapsed) | 1708942232 | 1694468254 | 0 | 3356002 | 1712298234 | 926.0317 | 9.6840 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -1381,3 +1390,7 @@ Earlier global histogram checkpoints, estimate 0.10 h. Move updates at 8192/3276
 10:50 UTC. 1797590902 at 78b6a7eb7c L64 synthetic 131072/524288/1048064 index readback 12.807/31.131/43.045 µs per token. 1797590962 at the same commit corrected the multicast ordering defect (T2048 relative 0.002045). T513 lead 2 pull/unicast/3 multicast placements 2248/2250/3324/2562/2875 µs. T2048 4458/4539/6315/5028/5603. Placement controls without data pushes on the new grids 6314/5074/5552, so layout costs outweigh the savings. Drop all.
 
 Preemption probe estimate 0.12 h, duration 2–5 minutes on the board. Force two staggered admissions into 1024 slots, with recurrent snapshots. Require a genuine preemption, cache restore, deterministic rerun, exact generated token histories and the correct host/device split. Separately check selected-ID scores against ordinary top logprob controls. Selected-ID support in the plugin is uncertain, while the standard probes used only top-N. The independent latter job keeps errors distinct. See serving/notes.md.
+
+10:52 UTC. 1797591047 at 0bc0e55df1 on eight real 262144-key captures retained all IDs, cache and attention output, with index readback on. Global cutoff mean 43.976→19.840 µs/token. Layers 5/12/21/30/39/48/57/64 before 60.26/40.21/36.96/38.72/38.10/52.05/38.91/46.61, after 30.90/17.89/19.46/17.46/19.15/19.05/17.51/17.30. Apply to 262144+ tables, expect −193 µs/token at a 262144 prefix. 1797591029 GDP windows exact at T128/512 incl. partial and empty. Full 512 908.214→889.910 µs. Use 2899390185467 throughout. T2048 1797591097 extra upfront preparation 2324/2320/2361 vs 2316 prior, drop.
+
+Plan 0.20 h. Currently all 40 gate and latent input streams read on NoC1 from 16 tilers (503 MB, 728 µs floor at 43.2 GB/s per source, >1100 µs observed for T2048). Move 16 gate readers to NoC0 after projection weights load, using the other RISC for top-k. Keep the network used for the main expert weights and activations unchanged. Floor becomes 437 µs for the remaining 24 streams, expect 100–200 µs savings including synchronization and gate selection. Each gate slice still has all 16 output writes acknowledged before any consumer uses it.

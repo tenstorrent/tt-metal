@@ -16,7 +16,7 @@ class Prefill:
     # Ordered K accumulation with 128-row projection reuse. Keep the
     # reduction order fixed through the dynamic 512-row subwindows.
     # Neighboring workers feed alternating K blocks to both readers.
-    gdp_mode = 287260667
+    gdp_mode = 2899390185467
     dense_pipeline = 1
     long_layout = True
     later_gdp_mode = None
@@ -75,6 +75,7 @@ class Prefill:
                     pair.stage.screen_rows = True
                     pair.stage.multicast_after = 32768
                     pair.stage.align_cutoff = True
+                    pair.stage.global_cutoff = True
                 op, _, _ = pair.bind_wide(
                     self.exchange, src, dst, rows, metadata=self.metadata, cache=cache[i], table=self.table
                 )
