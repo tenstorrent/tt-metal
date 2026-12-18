@@ -40,7 +40,7 @@ COMMON_HPP = os.path.join(os.path.dirname(__file__), "kernels", "mqa_decode_comm
 TOPK = 2048
 SELCAP = 2048
 MAXR = 3  # rectangles per user group (mqa_decode_role.cpp P_R0)
-N_CONST = 28
+N_CONST = 26
 N_IN = 11
 N_QA = 8
 LROW = 576
@@ -86,8 +86,9 @@ def const_tiles(R: int = 1, ln=None) -> torch.Tensor:
     if ln is not None:
         for k in range(4):
             for h in range(4):
-                t[HP["K_C1"] + k, h] = ln["c1"][128 * h + 32 * k: 128 * h + 32 * k + 32]
-                t[HP["K_C2"] + k, h] = ln["c2"][128 * h + 32 * k: 128 * h + 32 * k + 32]
+                t[HP["K_C1"], 4 * k + h] = ln["c1"][128 * h + 32 * k: 128 * h + 32 * k + 32]
+                t[HP["K_C2"], 4 * k + h] = ln["c2"][128 * h + 32 * k: 128 * h + 32 * k + 32]
+                t[HP["K_PT0"] + k, h, 4 * k + h] = 1
         t[HP["K_KG"], :4] = ln["kg"].reshape(4, 32)
         t[HP["K_KB"], :4] = ln["kb"].reshape(4, 32)
     for m in range(8):
@@ -309,7 +310,7 @@ class MQADecode:
             ("wsel", bf, 4), ("tmp", f32, 2), ("kidx", b8, 64), ("kold", b8, 4), ("patched", b8, 4),
             ("relu", f32, 8), ("scores", f32, 2), ("kvrm", bf, 32), ("kv", bf, 32), ("amask", bf, 2),
             ("s", f32, 4), ("p", f32, 2), ("m", f32, 2), ("l", f32, 2), ("cm", f32, 1), ("corr", f32, 2),
-            ("x", f32, 5), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
+            ("x", f32, 2), ("o", f32, 16), ("mx", f32, 2), ("M", f32, 5), ("ofin", bf, 16), ("qrm", bf, N_QA),
             # stackrm: the combiners' (O | l) stack tiles, written by the cores as tile faces; stack: the leader's landing
             ("stackrm", bf, ndt_max * RT * 2), ("stack", bf, LPAGES),
             ("cout", bf, ndt_max + 8),

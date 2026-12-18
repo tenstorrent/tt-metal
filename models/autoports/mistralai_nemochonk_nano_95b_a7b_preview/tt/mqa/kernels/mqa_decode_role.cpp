@@ -383,22 +383,22 @@ void kernel_main() {
         tr.mark(0x12);
         noc_semaphore_wait_min(L1W(get_semaphore(s_lidx)), c_lidx);
         const uint32_t lidx = carg(A_LIDX) + rt * LIDX_RT + r * 64;  // + n RR 128: face 0 of tile n, + RR 64: face 1
-        // ---- leader: qi_raw (tiles 0..15: head h, d chunk k = tile 4h + k) as rows h of 4 fp32 tiles, ki_raw
-        //      (tiles 16..19) as rows 0..3 of a 5th; TRISC normalizes them and the leader multicasts the result
+        // ---- leader: qi_raw (tiles 0..15: head h, d chunk k = tile 4h + k) as rows 4k + h of one fp32 tile, ki_raw
+        //      (tiles 16..19) as rows 0..3 of a 2nd; TRISC normalizes them and the leader multicasts the result
         if (g == 0) {
-            cb_reserve_back(cb_x, 5);
+            cb_reserve_back(cb_x, 2);
             const uint32_t xt = get_write_ptr(cb_x);
-            for (uint32_t i = 0; i < 10; ++i) {
+            for (uint32_t i = 0; i < 4; ++i) {
                 l1copy(xt + i * 2048, zero_tile, 2048);
             }
             noc_async_read_barrier();
             for (uint32_t n = 0; n < 20; ++n) {
-                const uint32_t dst = (n < 16) ? xt + (n & 3) * 4096 + tofs(n >> 2, 0, 4) : xt + 4 * 4096 + tofs(n - 16, 0, 4);
+                const uint32_t dst = (n < 16) ? xt + tofs(4 * (n & 3) + (n >> 2), 0, 4) : xt + 4096 + tofs(n - 16, 0, 4);
                 l1copy(dst, lidx + n * RR * 128, 64);
                 l1copy(dst + 1024, lidx + n * RR * 128 + RR * 64, 64);  // face 1 = face 0 + 256 fp32
             }
             noc_async_read_barrier();
-            cb_push_back(cb_x, 5);
+            cb_push_back(cb_x, 2);
         }
         tr.mark(2);
         // ---- input tiles: tiles I_QT .. I_KLN come from the leader; zero the others, then place w and the new key
@@ -622,19 +622,24 @@ void kernel_main() {
         //      < NW, written whole by the cores; the leader zeroes the rest), then go to TRISC
         const uint32_t r = u % RR;
         const uint32_t nst = (g < T3) ? (T3 - 1 - g) / G + 1 : 0;
-        if (g == 0) {
+        if (g == 0) {  // rows NW.. of both tiles: NoC copies of the zero tile (L1 stores one word at a time: ~5K ticks)
             cb_reserve_back(cb_M, 2);
             const uint32_t mb = get_write_ptr(cb_M);
+            if (G > 1) {
+                noc_semaphore_wait_min(L1W(get_semaphore(s_const)), N_CONST - ((N_CONST > g) ? (N_CONST - 1 - g) / G + 1 : 0));
+            }
+            const uint32_t zt = base_of(cb_const) + K_ZERO * 2048;
             for (uint32_t tl = 0; tl < 2; ++tl) {
-                for (uint32_t row = NW; row < 32; ++row) {
-                    for (uint32_t f = 0; f < 2; ++f) {
-                        volatile tt_l1_ptr uint32_t* d = L1W(mb + tl * 4096 + tofs(row, 16 * f, 4));
-                        for (uint32_t i = 0; i < 16; ++i) {
-                            d[i] = 0;
+                for (uint32_t half = 0; half < 2; ++half) {
+                    const uint32_t r0 = (NW > 16 * half) ? NW : 16 * half;
+                    if (r0 < 16 * half + 16) {
+                        for (uint32_t f = 0; f < 2; ++f) {
+                            l1copy(mb + tl * 4096 + (2 * half + f) * 1024 + (r0 - 16 * half) * 64, zt, (16 * half + 16 - r0) * 64);
                         }
                     }
                 }
             }
+            noc_async_read_barrier();
         }
         if (nst) {  // my partials (row r of TRISC's tiles, replicated over the columns) -> row g of the leader's
             cb_wait_front(cb_mx, 2);
@@ -1269,41 +1274,57 @@ void kernel_main() {
             NL_cb_wait_front(cb_M, 3);  // the pad pages
             NL_cb_pop_front(cb_M, 3);
             NL_cb_wait_front(cb_corr, 2);
-            NL_cb_wait_front(cb_x, 5);
+            NL_cb_wait_front(cb_x, 2);
             tr.mark(0x12);
-            // ---- qI_k = qi_raw_k rstd - (mu rstd) c1_k + c2_k (rows 0..3 = heads; zero rows stay zero), bf16 nearest
+            // ---- qI = qi_raw rstd - (mu rstd) c1 + c2 on one tile (row 4k + h = head h, d chunk k), bf16 nearest, then
+            //      qI_k = PT_k x qI (rows 4k + h -> rows h; exact) -> cb_cout tiles 0..3
+            NL_pack_reconfig_data_format(cb_p);
+            NL_cb_reserve_back(cb_p, 1);
+            NL_tile_regs_acquire();
+            NL_reconfig_data_format_srca(cb_x);
+            NL_copy_init(cb_x);
+            NL_copy_tile(cb_x, 0, 0);
+            NL_reconfig_data_format_srca(cb_corr);
+            NL_copy_init(cb_corr);
+            NL_copy_tile(cb_corr, 0, 1);
+            NL_copy_tile(cb_corr, 1, 2);
+            NL_reconfig_data_format_srca(cb_const);
+            NL_copy_init(cb_const);
+            NL_copy_tile(cb_const, K_C1, 3);
+            NL_mul_binary_tile_init();
+            NL_mul_binary_tile(0, 1, 0);
+            NL_mul_binary_tile(3, 2, 3);
+            NL_sub_binary_tile_init();
+            NL_sub_binary_tile(0, 3, 0);
+            NL_copy_init(cb_const);
+            NL_copy_tile(cb_const, K_C2, 1);
+            NL_add_binary_tile_init();
+            NL_add_binary_tile(0, 1, 0);
+            NL_round_bf16(0);
+            NL_tile_regs_commit();
+            NL_tile_regs_wait();
+            NL_pack_tile(0, cb_p, 0);
+            NL_tile_regs_release();
+            NL_cb_push_back(cb_p, 1);
+            NL_cb_pop_front(cb_corr, 2);
+            NL_cb_wait_front(cb_p, 1);
             NL_pack_reconfig_data_format(cb_cout);
             NL_cb_reserve_back(cb_cout, COUT_PAGES);  // the whole CB: the combiner phases start at its base again
+            NL_reconfig_data_format(cb_p, cb_const);
+            NL_matmul_init(cb_const, cb_p, 0);
+            NL_tile_regs_acquire();
             for (uint32_t k = 0; k < 4; ++k) {
-                NL_tile_regs_acquire();
-                NL_reconfig_data_format_srca(cb_x);
-                NL_copy_init(cb_x);
-                NL_copy_tile(cb_x, k, 0);
-                NL_reconfig_data_format_srca(cb_corr);
-                NL_copy_init(cb_corr);
-                NL_copy_tile(cb_corr, 0, 1);
-                NL_copy_tile(cb_corr, 1, 2);
-                NL_reconfig_data_format_srca(cb_const);
-                NL_copy_init(cb_const);
-                NL_copy_tile(cb_const, K_C1 + k, 3);
-                NL_mul_binary_tile_init();
-                NL_mul_binary_tile(0, 1, 0);
-                NL_mul_binary_tile(3, 2, 3);
-                NL_sub_binary_tile_init();
-                NL_sub_binary_tile(0, 3, 0);
-                NL_copy_init(cb_const);
-                NL_copy_tile(cb_const, K_C2 + k, 1);
-                NL_add_binary_tile_init();
-                NL_add_binary_tile(0, 1, 0);
-                NL_round_bf16(0);
-                NL_tile_regs_commit();
-                NL_tile_regs_wait();
-                NL_pack_tile(0, cb_cout, k);
-                NL_tile_regs_release();
+                NL_matmul_tiles(cb_const, cb_p, K_PT0 + k, 0, k);
             }
-            NL_cb_pop_front(cb_corr, 2);
+            NL_tile_regs_commit();
+            NL_tile_regs_wait();
+            for (uint32_t k = 0; k < 4; ++k) {
+                NL_pack_tile(k, cb_cout, k);
+            }
+            NL_tile_regs_release();
+            NL_cb_pop_front(cb_p, 1);
             tr.mark(0x13);
-            // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 4)
+            // ---- kI = LN(ki_raw) gamma + beta over the 128 values (rows 0..3 of x tile 1)
             //      T1 = X x ONES, T2 = (X (.) X) x ONES (row sums), ONES x T -> totals in every element
             //      cb_x unpacks to DST in fp32 (exact; srcA / srcB would truncate it to tf32): X and X (.) X on the
             //      SFPU, packed to cb_corr (fp32) for the row-sum matmuls
@@ -1312,7 +1333,7 @@ void kernel_main() {
             NL_tile_regs_acquire();
             NL_reconfig_data_format_srca(cb_x);
             NL_copy_init(cb_x);
-            NL_copy_tile(cb_x, 4, 0);
+            NL_copy_tile(cb_x, 1, 0);
             NL_mul_binary_tile_init();
             NL_mul_binary_tile(0, 0, 1);
             NL_tile_regs_commit();
@@ -1355,7 +1376,7 @@ void kernel_main() {
             rsqrt_tile(1);  // rstd
             NL_reconfig_data_format_srca(cb_x);
             NL_copy_init(cb_x);
-            NL_copy_tile(cb_x, 4, 2);
+            NL_copy_tile(cb_x, 1, 2);
             NL_sub_binary_tile_init();
             NL_sub_binary_tile(2, 0, 2);
             NL_mul_binary_tile_init();
@@ -1375,7 +1396,7 @@ void kernel_main() {
             NL_pack_tile(2, cb_cout, 4);
             NL_tile_regs_release();
             NL_cb_pop_front(cb_p, 2);
-            NL_cb_pop_front(cb_x, 5);
+            NL_cb_pop_front(cb_x, 2);
             NL_cb_push_back(cb_cout, COUT_PAGES);
         }
     }

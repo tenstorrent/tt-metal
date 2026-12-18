@@ -5,7 +5,7 @@
 
 namespace mqa {
 
-// constant tiles (bf16), multicast once per step by each user group's leader, in this order
+// constant tiles (bf16), read once per step by the cores of each user group (tile i by core i mod G) and multicast
 constexpr uint32_t K_P0 = 0;      // P_m, m = 0..7: P_m[4m+h, h] = 1 (h < 4)
 constexpr uint32_t K_PALL = 8;    // sum_m P_m
 constexpr uint32_t K_C0 = 9;      // C_r, r = 0..3: C_r[8r+m, 4m+h] = 1
@@ -15,11 +15,12 @@ constexpr uint32_t K_ONES = 15;   // ones (reduce scaler)
 constexpr uint32_t K_SEL16 = 16;  // Sel16[h, r'] = 1 if r' % 16 == h (h < 16): sums the cores' rows 16g+h
 // landing mode (per layer and batch): q-LayerNorm statistics and the two LayerNorms of the indexer
 constexpr uint32_t K_SELR = 17;   // SelR[i, r'] = 1 if r' % R == i % R: sums the act face rows of user i % R
-constexpr uint32_t K_C1 = 18;     // 4 tiles, row h col c of tile k: c1[128h + 32k + c] = sum_i Wqi[., i] (deployed)
-constexpr uint32_t K_C2 = 22;     // 4 tiles, same layout: c2 = Wq_b beta_q
-constexpr uint32_t K_KG = 26;     // k-norm gamma, row h col c = gamma[32h + c] (h < 4)
-constexpr uint32_t K_KB = 27;     // k-norm beta, same layout
-constexpr uint32_t N_CONST = 28;
+constexpr uint32_t K_C1 = 18;     // row 4k + h col c: c1[128h + 32k + c] = sum_i Wqi[., i] (deployed)
+constexpr uint32_t K_C2 = 19;     // same layout: c2 = Wq_b beta_q
+constexpr uint32_t K_PT0 = 20;    // PT_k, k = 0..3: PT_k[h, 4k + h] = 1 (h < 4): rows 4k + h -> rows h
+constexpr uint32_t K_KG = 24;     // k-norm gamma, row h col c = gamma[32h + c] (h < 4)
+constexpr uint32_t K_KB = 25;     // k-norm beta, same layout
+constexpr uint32_t N_CONST = 26;
 
 // per-step input tiles (bf16) in cb_in, in this order
 constexpr uint32_t I_QT = 0;     // 4 tiles: indexer q, rows 0..3 = heads, d chunk k (landing mode: from the leader)
