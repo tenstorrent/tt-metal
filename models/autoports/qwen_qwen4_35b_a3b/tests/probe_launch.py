@@ -45,6 +45,12 @@ CASES = {
     "gdn_roles": ("gdn", 3072, 60, 1),
     "gdn_roles_rect": ("gdn_rect", 3072, 60, 1),
     "g2_rect_halves": (-2, 0, 1, 1),
+    "moe_roles": ("moe", 2048, 52, 1),
+    "moe_noleader": ("moe_noleader", 2048, 52, 1),
+    "moe_hc_only": ("moe_hc_only", 2048, 52, 1),
+    "exp_only": ("exp_only", 2048, 52, 1),
+    "gdn_noleader": ("gdn_noleader", 3072, 60, 1),
+    "gdn_hc_proj": ("gdn_hc_proj", 3072, 60, 1),
     "fused_rows": (-10, 5600, 60, 1),
     "half_rows": (-10, 2800, 60, 1),
 }
@@ -82,6 +88,32 @@ GDN_ROLES = {
 }
 
 
+ROLE_SETS = {}
+
+
+def fill_role_sets(md):
+    from tt.fused import moe_layer as ml
+
+    exp, router = ml.roles(md, 3)
+    EXP = sorted(ml.lin(*v) for v in exp.values())
+    RT = sorted(ml.lin(*v) for v in router.values())
+    moe = {
+        "is_hc": ml.HC,
+        "is_leader": ml.LEAD,
+        "is_mhub": [ml.MHUB],
+        "is_router": RT,
+        "is_hub": [ml.RHUB],
+        "is_exp": EXP,
+        "is_red": ml.RED,
+    }
+    ROLE_SETS["moe"] = moe
+    ROLE_SETS["moe_noleader"] = {k: v for k, v in moe.items() if k != "is_leader"}
+    ROLE_SETS["moe_hc_only"] = {"is_hc": ml.HC}
+    ROLE_SETS["gdn_noleader"] = {k: v for k, v in GDN_ROLES.items() if k != "is_leader"}
+    ROLE_SETS["gdn_hc_proj"] = {"is_hc": GDN_ROLES["is_hc"], "is_proj": GDN_ROLES["is_proj"]}
+    ROLE_SETS["exp_only"] = {"is_exp": EXP}
+
+
 def build(md, t_ts, groups, padw, ncb, nrta, salt):
     cores = [core(i) for i in range(110)]
     cr = crs(cores)
@@ -93,7 +125,11 @@ def build(md, t_ts, groups, padw, ncb, nrta, salt):
     for i in range(ncb - 1):
         cb.add(f"x{i}", "bf16", 2)
     named = [("cb_ts", 0), ("padw", padw), ("salt", salt)]
-    if groups in ("gdn", "gdn_rect"):
+    if isinstance(groups, str) and groups in ROLE_SETS:
+        grp_d = [
+            UnifiedCompileTimeCoreDescriptor(k, crs([core(i) for i in v]), 1, 0) for k, v in ROLE_SETS[groups].items()
+        ]
+    elif groups in ("gdn", "gdn_rect"):
         mk = rects if groups == "gdn_rect" else (lambda ix: crs([core(i) for i in ix]))
         if groups == "gdn_rect":
             cr = rects(range(110))
@@ -161,6 +197,7 @@ def main():
     md = open_q4_mesh()
     try:
         t_ts = ts_tensor(md)
+        fill_role_sets(md)
         io = [t_ts, t_ts]
         for name in os.environ.get("CASES", ",".join(CASES)).split(","):
             g, p, c, r = CASES[name]
