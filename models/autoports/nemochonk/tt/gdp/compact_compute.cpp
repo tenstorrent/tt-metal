@@ -35,7 +35,7 @@ constexpr VectorMode active_mode = VectorMode::RC;
 #endif
 
 constexpr uint32_t taps = 21, data = 22, activated = 23, vector_exact = 24, logits = 25, factors = 26;
-constexpr uint32_t initial = 27, state = 28, exact = 29, final_state = 30, unit = 31, column = 32, delta = 33;
+constexpr uint32_t initial = 27, unit = 31, column = 32, delta = 33;
 constexpr uint32_t squares = 34, statistic = 35, scaler = 36, gated = 37, output = 38, vectors = 39;
 
 ALWI void emit(uint32_t dest, uint32_t count, uint32_t first = 0) {
@@ -79,22 +79,22 @@ ALWI void conv() {
     cb_pop_front(data, 4);
 }
 
-ALWI void gates() {
-    cb_wait_front(logits, 6);
+ALWI void gates(uint32_t base = 0) {
+    cb_wait_front(logits, base + 6);
     cb_reserve_back(factors, 2);
     reconfig_data_format_srca(logits);
     tile_regs_acquire();
     copy_init(logits);
-    copy_tile(logits, 0, 0);
+    copy_tile(logits, base, 0);
     sigmoid_tile_init<false>();
     sigmoid_tile<active_mode, false, DST_ACCUM_MODE, active_steps>(0);
     round_source<active_steps>(0, true);
     emit(factors, 1);
     tile_regs_acquire();
     unary_bcast_init<BroadcastType::SCALAR>(logits);
-    unary_bcast<BroadcastType::SCALAR>(logits, 1, 0);
-    unary_bcast<BroadcastType::SCALAR>(logits, 2, 1);
-    unary_bcast<BroadcastType::SCALAR>(logits, 3, 2);
+    unary_bcast<BroadcastType::SCALAR>(logits, base + 1, 0);
+    unary_bcast<BroadcastType::SCALAR>(logits, base + 2, 1);
+    unary_bcast<BroadcastType::SCALAR>(logits, base + 3, 2);
     add_binary_tile_init();
     add_binary_tile(0, 2, 0);
     softplus_tile_init();
@@ -205,7 +205,8 @@ ALWI void inverse_norm(uint32_t source, uint32_t first) {
 
 // Ping-pong the eight [K=128,V=64] tiles. Queue 28 is a matmul view, 29 the exact
 // FP32 view. The writer gets the second half of this allocation after the combined update.
-ALWI void decay_state() {
+ALWI void decay_state(uint32_t state = 28, uint32_t index = 0) {
+    const uint32_t exact = state + 1, final_state = state + 2;
     cb_wait_front(initial, 8);
     cb_reserve_back(final_state, 16);
     cb_reserve_back(state, 8);
@@ -217,7 +218,7 @@ ALWI void decay_state() {
         tile_regs_acquire();
         copy_tile(initial, i, 0);
         copy_tile(initial, i + 1, 1);
-        copy_tile(factors, 1, 2);
+        copy_tile(factors, index + 1, 2);
         mul_binary_tile(0, 2, 0);
         mul_binary_tile(1, 2, 1);
         emit(state, 2);
@@ -242,7 +243,7 @@ ALWI void transpose_unit() {
 
 // A = [k0;k1;k2;q], each normalized independently. The triangular correction
 // matrix C is strictly lower triangular, so the solve needs three iterations.
-ALWI void system_matrices() {
+ALWI void system_matrices(uint32_t state) {
     inverse_norm<false>(vectors, 0);
     cb_reserve_back(unit, 4);
     tile_regs_acquire();
@@ -388,7 +389,8 @@ ALWI void solve() {
     cb_push_back(gated, 2);
 }
 
-ALWI void update() {
+ALWI void update(uint32_t state) {
+    const uint32_t exact = state + 1, final_state = state + 2;
     cb_wait_front(exact, 8);
     cb_wait_front(delta, 2);
     cb_reserve_back(state, 8);
@@ -456,7 +458,22 @@ void kernel_main() {
     cb_wait_front(taps, 4);
 #endif
     cb_wait_front(scaler, 1);
+#ifdef NEMO_BOTH_GATES
+    // Both scalar columns arrive on the first projection release. Keep
+    // factors and state ordered by user until each innovation solve.
+    gates();
+    cb_wait_front(factors, 2);
+    decay_state();
+    gates(6);
+    cb_wait_front(factors, 4);
+    decay_state(58, 2);
+#endif
     for (uint32_t u = 0; u < get_arg_val<uint32_t>(2); ++u) {
+#ifdef NEMO_BOTH_GATES
+        const uint32_t state = u ? 58 : 28;
+        conv();
+#else
+        constexpr uint32_t state = 28;
 #ifdef NEMO_EARLY_GATE
         // Only the first wave overlaps with the input projection.
         const bool early = get_compile_time_arg_val(0) == 1 || u == 0;
@@ -478,9 +495,10 @@ void kernel_main() {
         if (early) {
             conv();
         }
+#endif
         cb_wait_front(vectors, 10);
         cb_wait_front(vector_exact, 10);
-        system_matrices();
+        system_matrices(state);
         solve();
         finish();
 #ifdef NEMO_PIPELINED
@@ -489,7 +507,7 @@ void kernel_main() {
         transpose_unit();
         cb_pop_front(unit, 4);
 #endif
-        update();
+        update(state);
         cb_pop_front(vector_exact, 10);
         cb_pop_front(vectors, 10);
         cb_pop_front(factors, 2);

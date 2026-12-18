@@ -80,11 +80,18 @@ void kernel_main() {
 #endif
             cb_reserve_back(24, 10);
             cb_reserve_back(39, 10);
+#ifdef NEMO_BOTH_GATES
+            cb_reserve_back(25, 12);
+            cb_reserve_back(27, 16);
+#else
             cb_reserve_back(25, 6);
+#endif
 #ifdef NEMO_PIPELINED
         }
 #endif
+#ifndef NEMO_BOTH_GATES
         cb_reserve_back(27, 8);
+#endif
         uint32_t src = get_write_ptr(22);
         uint32_t vec = get_write_ptr(24);
         uint32_t scalar = get_write_ptr(25);
@@ -114,24 +121,45 @@ void kernel_main() {
             noc_async_read_barrier();
         }
 #endif
+        auto load_state = [&](Lane owner, uint32_t dest) {
+            if (owner.position <= 0) {
+                clear_tiles(dest, 8 * 4096);
+                return;
+            }
+            for (uint32_t i = 0; i < 8; ++i) {
+                noc_async_read(states.get_noc_addr(owner.id * 8 + i), dest + i * 4096, 4096);
+            }
+        };
+#ifdef NEMO_BOTH_GATES
+        if (!u) {
+            load_state(lane, get_write_ptr(27));
+            load_state(lane_for<40>(item / 6 + 1, head), get_write_ptr(27) + 8 * 4096);
+        }
+#else
+            load_state(lane, get_write_ptr(27));
+#endif
         if (lane.position <= 0) {
-            clear_tiles(get_write_ptr(27), 8 * 4096);
             clear_tiles(src, 6144);
         } else {
-            for (uint32_t i = 0; i < 8; ++i) {
-                noc_async_read(states.get_noc_addr(lane.id * 8 + i), get_write_ptr(27) + i * 4096, 4096);
-            }
             for (uint32_t t = 0; t < 3; ++t) {
                 noc_async_read(hist.get_noc_addr(lane.id) + 1408 * t, src + 2048 * t, 1408);
             }
         }
         noc_async_read_barrier();
+#ifdef NEMO_BOTH_GATES
+        if (!u) {
+            cb_push_back(27, 16);
+        }
+#else
         cb_push_back(27, 8);
+#endif
 #ifdef NEMO_PIPELINED
         if (u) {
             cb_reserve_back(24, 10);
             cb_reserve_back(39, 10);
+#ifndef NEMO_BOTH_GATES
             cb_reserve_back(25, 6);
+#endif
         }
 #endif
 #ifndef NEMO_HEAD_WAVES
@@ -152,18 +180,18 @@ void kernel_main() {
 #else
         const auto input = projected + item * 1568;
 #endif
-        auto publish_gates = [&]() {
-            auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + 3 * 2048);
+        auto publish_gates = [&](uint32_t from, uint32_t to) {
+            auto x = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(from);
             // beta[3] = 1 for the query. Fill two BF16 values per store.
-            auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scalar);
+            auto pair = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(to);
             for (uint32_t r = 0; r < 4; ++r) {
-                const uint32_t value = (r == 3 ? 0x42a0 : x[704 + r]) * 0x10001u;
+                const uint32_t value = (r == 3 ? 0x42a0 : x[r]) * 0x10001u;
                 for (uint32_t i = 0; i < 8; ++i) {
                     pair[r * 8 + i] = value;
                     pair[128 + r * 8 + i] = value;
                 }
             }
-            sc[1024] = x[707];
+            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(to)[1024] = x[3];
             cb_push_back(25, 6);
         };
 #ifdef NEMO_EARLY_GATE
@@ -171,8 +199,17 @@ void kernel_main() {
         if (early) {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5)), 1);
             noc_async_read_one_packet(input + 1408, src + 3 * 2048 + 1408, 32);
+#ifdef NEMO_BOTH_GATES
+            // The 5984-byte parameter payload leaves space at the end of CB20.
+            // Both users share the triangular masks, rate, and bias.
+            noc_async_read_one_packet(input + 6 * 1568 + 1408, base + 6016, 32);
+            noc_async_read(get_noc_addr(scalar), scalar + 6 * 2048, 6 * 2048);
+#endif
             noc_async_read_barrier();
-            publish_gates();
+            publish_gates(src + 3 * 2048 + 1408, scalar);
+#ifdef NEMO_BOTH_GATES
+            publish_gates(base + 6016, scalar + 6 * 2048);
+#endif
         }
 #else
         constexpr bool early = false;
@@ -204,9 +241,11 @@ void kernel_main() {
 #else
         cb_push_back(22, 4);
 #endif
+#ifndef NEMO_BOTH_GATES
         if (!early) {
-            publish_gates();
+            publish_gates(src + 3 * 2048 + 1408, scalar);
         }
+#endif
         auto write_history = [&](uint32_t from, uint32_t id) {
             for (uint32_t t = 0; t < 3; ++t) {
                 if (lane.position >= 0) {

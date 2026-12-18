@@ -66,6 +66,9 @@ def bind_mixer(layer, b, site, res, out, batch):
         normalized = b.scratch("index_norm", 3)
     else:
         state = [stage.packed, stage.history, stage.state, *stage.routing]
+        both_gates = batch == 16 and getattr(stage, "both_gates", False)
+        if both_gates:
+            assert overlap and not local
         fragment, mem, signals = gdp.stage(
             mesh,
             *state[:3],
@@ -74,6 +77,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             rows=batch,
             compact=True,
             head_waves=waves,
+            both_gates=both_gates,
             round_sources=stage.round_compact,
             short_rows=stage.short_compact and overlap,
             excluded=involved,

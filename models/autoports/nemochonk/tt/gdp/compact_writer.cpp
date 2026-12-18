@@ -55,14 +55,19 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(4)), 1);
             noc_async_atomic_barrier();
         }
-        cb_wait_front(30, 16);
+#ifdef NEMO_BOTH_GATES
+        const uint32_t final = u ? 60 : 30;
+#else
+        constexpr uint32_t final = 30;
+#endif
+        cb_wait_front(final, 16);
         for (uint32_t i = 0; i < 8; ++i) {
             if (lane.position >= 0) {
-                noc_async_write(get_read_ptr(30) + (i + 8) * 4096, states.get_noc_addr(lane.id * 8 + i), 4096);
+                noc_async_write(get_read_ptr(final) + (i + 8) * 4096, states.get_noc_addr(lane.id * 8 + i), 4096);
             }
         }
         noc_async_write_barrier();
-        cb_pop_front(30, 16);
+        cb_pop_front(final, 16);
         stamps.mark(2 + u * 2);
     }
     stamps.write(args, 80 + get_arg_val<uint32_t>(5) * 3 + head);

@@ -38,6 +38,7 @@ def run(
     gather=0,
     tiled_readout=False,
     readout_mode=0,
+    both_gates=False,
 ):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
@@ -102,6 +103,7 @@ def run(
                 layer.stage.batch_gather = 0
                 layer.stage.tiled_readout = False
                 layer.stage.batch_readout_mode = 0
+                layer.stage.both_gates = False
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -121,6 +123,7 @@ def run(
             layer.stage.batch_gather = gather
             layer.stage.tiled_readout = tiled_readout
             layer.stage.batch_readout_mode = readout_mode
+            layer.stage.both_gates = both_gates
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         op()
@@ -178,10 +181,11 @@ def main():
     p.add_argument("--rebalance", action="store_true")
     p.add_argument("--gather", type=int, choices=range(8), nargs="+", default=[0])
     p.add_argument("--gdp-readout", type=int, choices=range(4), nargs="+", default=[0])
+    p.add_argument("--both-gates", action="store_true")
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
-    if a.rebalance or any(a.gdp_readout):
+    if a.rebalance or any(a.gdp_readout) or a.both_gates:
         assert not a.head_waves
         a.overlap = True
     if a.tiled_readout:
@@ -225,6 +229,7 @@ def main():
                     gather,
                     a.tiled_readout,
                     mode,
+                    a.both_gates,
                 )
     finally:
         ttnn.close_mesh_device(mesh)

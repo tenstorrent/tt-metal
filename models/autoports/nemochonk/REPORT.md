@@ -1,4 +1,4 @@
-Current item: Run and profile the one-million-token prompt, check filter costs on B1 | Started 2026-12-18T10:08:20Z | Next: Exercise served 128 in/out and run GPQA-10 on the faster head | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
+Current item: Measure layer-dependent DSA scaling and overlap both B16 state gates | Started 2026-12-18T10:10:15Z | Next: Probe direct latent delivery for prompt experts and verify HTTP throughput | B1 32768 decode DRAM utilization: 66.942% forward, 66.799% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1287,3 +1287,5 @@ Estimate 0.09 h to test B16 short GDP rows and late masking (target 6 µs per la
 10:07 UTC. GDP scan estimate 0.12 h. Group two row updates, and apply SFPU reciprocal square root only to the statistic faces that reach the column broadcast. Each 128-row scan interval costs ~123 µs, just above ~121 µs on W1. Up to 50–150 µs improvement if the scan is limiting. Compare each change independently and combined to the same fixed 128-row replays.
 
 10:08 UTC. 1797588378 ae91e3b229 BFP8_B head, device prefill, 16-user HTTP check passed all exact first tokens at 31/32/33/65/129/183/193/240/257/301/330/369/400/411/445/469. Greedy continuation, solo vs batch and seeded repeats passed. Host decode 46/541 (8.50%, parameter probes), resident 465/541. Keep the quicker head subject to latest served timing. The 1M prompt job is now running. B1 DSA 32K compare unfiltered dual vs TP4 filtering with all cache bytes checked, estimate 0.06 h. Previous 161.4 µs with filtering on the much larger compressed table, current standard geometry ~157 µs per layer. Bound indexer memory 16.38 µs for 32768×256 B, 4.10 µs when sharded.
+
+10:10 UTC. Million prefix run 1797588487 through 131072 in 34.037 s. First 16384 tokens 2.907 s, latest interval 5.301 s. Assuming ~135 µs/token non-DSA, the latest interval implies 23.6 µs/token per attention layer, higher than early synthetic tests. Check L48/64, where CPU probes at 32768 keys per shard give some nonpositive cutoffs that prevent early row rejection. Estimate 0.10 h. B16 independent trial of overlapping recurrence gates for two users per worker. Moving 1.57 MB into the W1 interval adds 3.07 µs of DRAM floor, may hide 4–6 µs of decay. Target 2–5 µs per GDP layer, estimated 0.12 h.
