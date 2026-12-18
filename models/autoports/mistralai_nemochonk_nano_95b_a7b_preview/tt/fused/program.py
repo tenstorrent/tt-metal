@@ -33,8 +33,32 @@ def tile_bytes(dtype, rows: int = 32) -> int:
     return rows * 32 * elem
 
 
+def rects(cores):
+    """Cover a core set with few rectangles: runs along each row, then equal runs of consecutive rows merged.
+    The dispatcher writes kernel binaries and common args once per range, so this sets program launch time
+    (measured: 32 streamers as 32 single-core ranges cost ~10 us more per program than 16)."""
+    pts = sorted({(c.x, c.y) for c in cores}, key=lambda p: (p[1], p[0]))
+    runs = []  # (x0, x1, y)
+    for x, y in pts:
+        if runs and runs[-1][2] == y and runs[-1][1] == x - 1:
+            runs[-1] = (runs[-1][0], x, y)
+        else:
+            runs.append((x, x, y))
+    out = []  # [x0, x1, y0, y1]
+    for x0, x1, y in runs:
+        for r in out:
+            if r[0] == x0 and r[1] == x1 and r[3] == y - 1:
+                r[3] = y
+                break
+        else:
+            out.append([x0, x1, y, y])
+    return out
+
+
 def crs(cores) -> ttnn.CoreRangeSet:
-    return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    return ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(x0, y0), ttnn.CoreCoord(x1, y1)) for x0, x1, y0, y1 in rects(cores)]
+    )
 
 
 def bbox(cores) -> ttnn.CoreRangeSet:
