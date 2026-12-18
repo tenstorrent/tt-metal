@@ -150,7 +150,20 @@ class Harness:
 
     def phase_detail(self, cd, sent):
         names = dict(
-            start=0, hin=1, hout=2, hmc=7, q=3, part=4, rin=5, rfirst=11, rfirstsent=12, rout=6, rstart=8, kv=9, rend=10
+            start=0,
+            hin=1,
+            hout=2,
+            hmc=7,
+            q=3,
+            part=4,
+            rin=5,
+            rfirst=11,
+            rsent=12,
+            rout=6,
+            attn=13,
+            rstart=8,
+            kv=9,
+            rend=10,
         )
         lines = []
         for k, w in names.items():

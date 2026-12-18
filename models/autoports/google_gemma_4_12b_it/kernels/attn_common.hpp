@@ -60,16 +60,19 @@ constexpr uint32_t RA_QH = 47;   // 16 q H cores (x<<16|y)
 constexpr uint32_t RA_KH = 63;   // 8 k H cores (full: [0] = kv core)
 constexpr uint32_t RA_VH = 71;   // 8 v H cores (full: [0] = kv core)
 constexpr uint32_t RA_RED = 79;  // 16 reducer cores
-constexpr uint32_t RA_COUNT = 95;
+constexpr uint32_t RA_HUB = 95;  // hub core (x<<16|y): gathers "H done" and "output written" signals
+constexpr uint32_t RA_ISHUB = 96;
+constexpr uint32_t RA_COUNT = 97;
 
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 constexpr uint32_t HK_NONE = 0, HK_Q = 1, HK_K = 2, HK_V = 3, HK_KV = 4;
 
 // semaphores (A cores own ids 8..15; SEM_ATTN lives on the M cores)
 constexpr uint32_t SEM_QKV = 8;
-constexpr uint32_t SEM_Q = 9;
-constexpr uint32_t SEM_KV = 10;
+constexpr uint32_t SEM_H = 9;     // chunk cores: all H outputs ready (one multicast increment from the hub)
+constexpr uint32_t SEM_HUB = 10;  // hub: H cores done (unicast increments)
 constexpr uint32_t SEM_PART = 11;
+constexpr uint32_t SEM_OUT = 12;  // hub: reducers' output tiles landed on the M cores
 constexpr uint32_t SEM_ATTN = 0;
 
 constexpr uint32_t NQH = 16;                // q heads
@@ -122,6 +125,7 @@ constexpr uint32_t CB_W2 = 39;
 constexpr uint32_t CB_ROUT = 40;
 constexpr uint32_t CB_WSCR = 41;
 constexpr uint32_t CB_RSCR = 42;
+constexpr uint32_t CB_OSTG = 43;  // reducer output staging: HDT x 1 KB (rows 0..15 of each output tile)
 
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;

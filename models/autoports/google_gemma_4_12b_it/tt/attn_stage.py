@@ -67,10 +67,11 @@ CB_W2 = 39
 CB_ROUT = 40
 CB_WSCR = 41
 CB_RSCR = 42
-RA_COUNT = 95
+CB_OSTG = 43
+RA_COUNT = 97
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
-SEM_QKV, SEM_Q, SEM_KV, SEM_PART = 8, 9, 10, 11
+SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT = 8, 9, 10, 11, 12
 SEM_ATTN = 0
 KV_TILE = 1088
 VOFF = 16 * KV_TILE
@@ -103,7 +104,10 @@ def _l1_rm(dev, cores, shard_hw, dtype=ttnn.bfloat16):
 def _cb(idx, crs, ntiles, dtype=ttnn.bfloat16, tensor=None, offset=0, page=None):
     page = page or {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: KV_TILE}[dtype]
     fmt = ttnn.CBFormatDescriptor(
-        buffer_index=idx, data_format=dtype, page_size=page, tile=ttnn.TileDescriptor(ttnn.Tile([32, 32]))
+        buffer_index=idx,
+        data_format=dtype,
+        page_size=page,
+        tile=ttnn.TileDescriptor(ttnn.Tile([16 if page == 1024 else 32, 32])),
     )
     if tensor is not None:
         d = ttnn.cb_descriptor_from_sharded_tensor(idx, tensor, address_offset=offset)
@@ -255,6 +259,8 @@ class AttnStage:
         assert k_cache.dtype == ttnn.bfloat8_b and v_cache.dtype == ttnn.bfloat8_b
         pt_page = page_table.shape[-1] * 4
         q, k, v, red = self.roles(full)
+        hub = self.N - 1
+        assert hub not in q + k + v + red
         hkind = [HK_NONE] * self.N
         hhead = [0] * self.N
         rhead = [NONE] * self.N
@@ -315,6 +321,7 @@ class AttnStage:
             a += rect_words
             a += [len(self.mrects)] + mrect_words
             a += qh + kh + vh + rh
+            a += [self.xy[hub], 1 if i == hub else 0]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
         ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, self.N, PMAX, NKVH]
@@ -412,9 +419,11 @@ class AttnStage:
             _cb(CB_ROUT, crs, 2),
             _cb(CB_WSCR, crs, 1),
             _cb(CB_RSCR, crs, 2),
+            _cb(CB_OSTG, crs, HDT, page=1024),
         ]
         sems = [
-            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in (SEM_QKV, SEM_Q, SEM_KV, SEM_PART)
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)
+            for i in (SEM_QKV, SEM_H, SEM_HUB, SEM_PART, SEM_OUT)
         ]
         return kernels, cbs, sems, N_QH
 

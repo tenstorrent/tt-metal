@@ -13,6 +13,7 @@ constexpr uint32_t NRT = get_compile_time_arg_val(CT_NRT);
 constexpr bool SLIDING = get_compile_time_arg_val(CT_SLIDING) == 1;
 constexpr uint32_t N = get_compile_time_arg_val(CT_N);
 constexpr uint32_t PMAX = get_compile_time_arg_val(CT_PMAX);
+constexpr uint32_t NKVH = get_compile_time_arg_val(CT_NKVH);
 constexpr uint32_t HD = HDT * 32;
 constexpr uint32_t RB = (HD + 64) * 2;  // partial row bytes: [O (HD) | l row (32) | m row (32)] bf16
 
@@ -90,7 +91,6 @@ void kernel_main() {
         cb_reserve_back(CB_HX, HDT);
         cb_push_back(CB_HX, HDT);
         // results
-        const uint32_t sem_addr = get_semaphore(hkind == HK_Q ? SEM_Q : SEM_KV);
         if (hkind == HK_Q) {
             cb_wait_front(CB_QROWS, HDT);
         } else {
@@ -102,18 +102,25 @@ void kernel_main() {
             }
         }
         stamp(dbg, DBG_W_HOUT);
-        mcast_inc_rects(sem_addr, nrect, RA_RECTS, my_x, my_y);
+        const uint32_t hub = get_arg_val<uint32_t>(RA_HUB);
+        noc_semaphore_inc(get_noc_addr(xy_x(hub), xy_y(hub), get_semaphore(SEM_HUB)), 1);
+    }
+    const bool is_hub = get_arg_val<uint32_t>(RA_ISHUB) != 0;
+    if (is_hub) {
+        volatile uint32_t* sem_hub = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_HUB));
+        noc_semaphore_wait_min(sem_hub, NQH + NKVH);
+        mcast_inc_rects(get_semaphore(SEM_H), nrect, RA_RECTS, my_x, my_y);
         stamp(dbg, 7);
     }
 
     // ---------------- chunk role: Q rows in, partials out ----------------
     const uint32_t np = core_pieces(P, C, pcs, MAXP);
     if (np > 0) {
-        volatile uint32_t* sem_q = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_Q));
+        volatile uint32_t* sem_q = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_H));
         const uint32_t qrows = get_arg_val<uint32_t>(RA_QROWS);
         const uint32_t ostk = get_arg_val<uint32_t>(RA_OSTK);
         const uint32_t sem_part = get_semaphore(SEM_PART);
-        noc_semaphore_wait_min(sem_q, NQH);
+        noc_semaphore_wait_min(sem_q, 1);
         stamp(dbg, DBG_W_Q);
         for (uint32_t i = 0; i <= np; ++i) {
             if (i < np) {
@@ -208,36 +215,46 @@ void kernel_main() {
         cb_reserve_back(CB_OSTK, nblk * (HDT + 2));
         cb_push_back(CB_OSTK, nblk * (HDT + 2));
 
-        // output tiles: first 1 KB (rows = users 0..15) of each tile to every M core
+        // output tiles: rows 0..15 (first 1 KB) of each tile, staged contiguously, one multicast per M column
         const uint32_t attn = get_arg_val<uint32_t>(RA_ATTN);
         const uint32_t nm = get_arg_val<uint32_t>(RA_NMRECT);
+        cb_reserve_back(CB_OSTG, HDT);
+        const uint32_t stg = get_write_ptr(CB_OSTG);
         for (uint32_t dt = 0; dt < HDT; ++dt) {
             cb_wait_front(CB_ROUT, 1);
             if (dt == 0) {
                 stamp(dbg, 11);
             }
-            const uint32_t rd = get_read_ptr(CB_ROUT);
-            const uint32_t dst = attn + (rhead * HDT + dt) * 1024;
-            for (uint32_t r = 0; r < nm; ++r) {
-                const uint32_t a = RA_MRECTS + 4 * r;
-                const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
-                const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
-                noc_async_write_multicast(rd, mc_addr(x0, y0, x1, y1, dst), 1024, (x1 - x0 + 1) * (y1 - y0 + 1));
-            }
-            noc_async_write_barrier();
-            if (dt == 0) {
-                stamp(dbg, 12);
-            }
+            noc_async_read(get_noc_addr(get_read_ptr(CB_ROUT)), stg + dt * 1024, 1024);
+            noc_async_read_barrier();
             cb_pop_front(CB_ROUT, 1);
         }
+        const uint32_t dst = attn + rhead * HDT * 1024;
+        for (uint32_t r = 0; r < nm; ++r) {
+            const uint32_t a = RA_MRECTS + 4 * r;
+            const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
+            const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
+            noc_async_write_multicast(stg, mc_addr(x0, y0, x1, y1, dst), HDT * 1024, (x1 - x0 + 1) * (y1 - y0 + 1));
+        }
+        noc_async_write_barrier();
+        stamp(dbg, 12);
+        const uint32_t hub = get_arg_val<uint32_t>(RA_HUB);
+        noc_semaphore_inc(get_noc_addr(xy_x(hub), xy_y(hub), get_semaphore(SEM_OUT)), 1);
+        stamp(dbg, DBG_W_ROUT);
+    }
+    if (is_hub) {
+        // all output tiles landed: SEM_ATTN += 16 on every core of the M columns
+        volatile uint32_t* sem_out = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_OUT));
+        noc_semaphore_wait_min(sem_out, NQH);
+        const uint32_t nm = get_arg_val<uint32_t>(RA_NMRECT);
         const uint32_t sem_attn = get_semaphore(SEM_ATTN);
         for (uint32_t r = 0; r < nm; ++r) {
             const uint32_t a = RA_MRECTS + 4 * r;
             const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
             const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
-            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, sem_attn), 1, (x1 - x0 + 1) * (y1 - y0 + 1));
+            noc_semaphore_inc_multicast(mc_addr(x0, y0, x1, y1, sem_attn), NQH, (x1 - x0 + 1) * (y1 - y0 + 1));
         }
-        stamp(dbg, DBG_W_ROUT);
+        stamp(dbg, 13);
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();

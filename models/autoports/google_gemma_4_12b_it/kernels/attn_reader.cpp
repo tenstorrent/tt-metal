@@ -88,7 +88,7 @@ void kernel_main() {
     const uint32_t pt_page = get_arg_val<uint32_t>(RA_PT_PAGE);
     InterleavedAddrGen<true> ptg{.bank_base_address = get_arg_val<uint32_t>(RA_PT), .page_size = pt_page};
     const uint32_t kvp = get_arg_val<uint32_t>(RA_KVP);
-    volatile uint32_t* sem_kv = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_KV));
+    volatile uint32_t* sem_h = reinterpret_cast<volatile uint32_t*>(get_semaphore(SEM_H));
 
     const uint32_t ptw = scr + 256;   // page-table window (64 B aligned)
     const uint32_t pat = scr + 2048;  // patch bytes: per tile 64 B (K) then same for V
@@ -135,7 +135,7 @@ void kernel_main() {
             noc_async_read_barrier();
             if (last) {
                 // patch row pos%32 of tile row t1 with the new K/V row of user b (packed bfp8 on the H cores)
-                noc_semaphore_wait_min(sem_kv, NKVH);
+                noc_semaphore_wait_min(sem_h, 1);
                 stamp(dbg, DBG_R_KV);
                 const uint32_t hk = get_arg_val<uint32_t>(RA_KH + (SLIDING ? g : 0));
                 const uint32_t hv = get_arg_val<uint32_t>(RA_VH + (SLIDING ? g : 0));
