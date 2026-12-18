@@ -68,13 +68,16 @@ else
   wait $PID; RC=$?
 fi
 kill $TAILPID 2>/dev/null
+# unclean = killed (timeout/stall), died on a signal (rc > 128), or a device-side throw/fatal/crash in the log;
+# a plain Python failure (rc 1) after a clean device close needs no reset (device-jobs skill)
 UNCLEAN=0
-[ "$RC" != "0" ] && UNCLEAN=1
+case "$RC" in timeout|stall) UNCLEAN=1;; esac
+[ "$RC" -gt 128 ] 2>/dev/null && UNCLEAN=1
 grep -q "TT_THROW\|TT_FATAL\|Segmentation fault\|core dumped" "$LOG" && UNCLEAN=1
 if [ "$UNCLEAN" = 1 ]; then
   # wait for our processes to release the boards
   for i in $(seq 1 30); do lsof -u "$USER" $NODES >/dev/null 2>&1 || break; sleep 2; done
-  if [ "$RC" != "0" ] || grep -q "TT_THROW\|TT_FATAL" "$LOG"; then
+  if true; then
     echo "[devjob] unclean exit (rc=$RC): tt-smi -r, wait 60 s" | tee -a "$LOG" >&2
     if [ "$LANE" = all ]; then tt-smi -r >> "$LOG" 2>&1; else TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES tt-smi -r >> "$LOG" 2>&1; fi
     sleep 60
