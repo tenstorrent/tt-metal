@@ -91,6 +91,14 @@ class Gemma4ForCausalLM:
         obj.tables = {}  # bucket -> {group: device table [B, W]}
         obj.W = None
         obj.traces = {}
+        obj.ptok = ttnn.from_torch(  # prefill's sampled tokens (same spec as a bucket's tok)
+            torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
         obj._compiled = set()
         obj._prefill_warm = False
         obj._l1_owner = obj.buckets[0]
@@ -354,10 +362,9 @@ class Gemma4ForCausalLM:
                 self.base_seed[slot] = None  # a request (re)starts: draw its seed afresh (or take its given one)
         k, p, t, sd = self._sampling_rows(sampling_params, slots, [e - 1 for e in ends])
         self.dec.sampler.set_params(k, p, t, sd)
-        tok = self.dec.sampler(bk.cand)
-        out = ttnn.to_torch(ttnn.get_device_tensors(tok)[0]).reshape(-1)[:B].long().reshape(-1, 1)
-        ttnn.deallocate(tok)
-        return out
+        # own output tensor (not bk.tok, which resident decode reads next): same program as decode's sampler call
+        tok = self.dec.sampler(bk.cand, out=self.ptok)
+        return ttnn.to_torch(ttnn.get_device_tensors(tok)[0]).reshape(-1)[:B].long().reshape(-1, 1)
 
     # ------------------------------------------------------------------ decode
     def decode_forward(
