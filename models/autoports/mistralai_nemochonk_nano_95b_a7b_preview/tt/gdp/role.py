@@ -40,10 +40,11 @@ OS_MASK = int(os.environ.get("NEMO_GDP_OS", "0" if _RING_EXTRA_KB > 0 else "7"))
 # (wave 1: q / k rows 0..15, wave 2: v rows 16..23; gdp_compute.h conv_sfpu). Results bit-identical to 0; two waves
 # B=1 50.40 -> 49.20, B=16 upc2 112.09 -> 106.15 us/program; one wave 56.76 -> 56.39, 112.7 -> 112.1
 CONV_ROWS = os.environ.get("NEMO_GDP_CONV_ROWS", "1") == "1"
-# NEMO_GDP_ILV=1 (opt-in until its device check; two waves only): a core's items run section by section in turn
-# (gdp_compute.h items_ilv) so one item's math overlaps the other's pack / unpack; expected B=16 upc2 GDP compute
-# 25.3 -> ~18 us. The section-to-section CBs (PER_ITEM_ILV) hold a page set per item.
-ILV = os.environ.get("NEMO_GDP_ILV", "0") == "1"
+# NEMO_GDP_ILV (default 1 after gdp_ilv, 398b329; two waves only): a core's items run section by section in turn
+# (gdp_compute.h items_ilv) so one item's math overlaps the other's pack / unpack. Bit-identical updates; B=16 upc2
+# 105.91 -> 103.57 us/program (GDP compute 25.3 -> 22.6 us: the sections are SFPU bound, not pack / unpack latency
+# bound), B=1 unchanged (one item). The section-to-section CBs (PER_ITEM_ILV) hold a page set per item.
+ILV = os.environ.get("NEMO_GDP_ILV", "1") == "1"
 LAND_SLOTS, LAND_Z, LAND_GATE = 25, 22, 24
 # the two landing waves in projection tiles (gdp_role.cpp): the role runs every item's gate, conv, K4 and the
 # recurrence up to M on wave 1 while wave 2 streams; v enters only at U4 = M1 Vr + M2 R, z at the output
