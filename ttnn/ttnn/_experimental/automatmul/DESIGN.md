@@ -12898,6 +12898,76 @@ scratchpad/gcb/scripts_gcb, jobs scratchpad/gcb/jobs.txt).
 - io: test_automatmul_io 610 passed, 2 skipped on QB2 (290141) and Galaxy (290777).
 
 
+### 2.65 tt-metal's prefetcher_pipes, served natively (GCB3, 2026-12-18)
+
+Requirement (REL F11, GCB-2): tt-metal accepts matmul / linear with a non-empty `prefetcher_pipes` and is correct on BH
+(QB2 291771: its own pipe tests 9 + 25 + 175 passed), so the call is on the release bar. Branch
+`tcheda/automatmul-gcb3` (on GCB, DESIGN 2.64); scratch `scratchpad/gcb3/`.
+
+**What tt-metal accepts (inventory, tree of record).** A PrefetcherPipe is a durable cross-program 1:N ring (sender ->
+receivers, credits in a config page that outlives programs; `tt-metalium/experimental/prefetcher_pipe.hpp`). Producers:
+`ttnn.dram_prefetcher(..., prefetcher_pipes=...)` (worker senders: reader / writer pairs on the prefetcher's sub-device,
+`writer_pipe_metal2.cpp`) and the tensor prefetcher (`queue_tensor_prefetcher_request`; DRAM-core senders). One entry =
+one in1 K block of one receiver's columns. The matmul takes them only with a `MatmulMultiCoreReuseMultiCast1DProgramConfig`
+(matmul_device_operation.cpp validate_matmul_prefetcher_pipes_program_config), never with global_cb, in two forms:
+- gather_in0 (validate_prefetcher_pipes_gather_in0_geometry): ring = the activation's shard grid (row-major), worker i
+  = shard i = output column block i (output L1 width-sharded on the ring, shard width per_core_N); entries one shard wide;
+  `stream_in1=True`: entries arrive in ring order (worker i's own K block first), else K order with the ring holding the
+  whole layer. K may not fill the ring (padded shards). No bias.
+- mcast_in0 (validate_prefetcher_pipes_mcast_in0_geometry): workers = the first ceil(Nt / per_core_N) cores of the
+  config's grid, row-major from the sub-device's start; one output block per worker (all of M); entries in0_block_w deep,
+  K order; the activation interleaved or width-sharded, the output interleaved or width-sharded on the workers; bias
+  fused; no transpose_b.
+- Both: the pipes' receivers are exactly the workers; one sender kind and one ring size; the ring holds >= 2 entries;
+  DRAM-sender pipes must deliver worker i the weight shard of block i (validate_prefetcher_pipes_deliver_each_worker_its_shard).
+- Binding: a Program uses a pipe only through the Metal 2.0 host API (ProgramSpec: a PrefetcherPipeParameter per pipe,
+  a relay DFB aliasing the ring as in1, KernelAdvancedOptions::prefetcher_pipe_bindings, the pipe objects in the run
+  args); the firmware keeps each pipe's durable cursor, the receiver kernel's PrefetcherPipe / bind_relay and the
+  compute kernel's relay DataflowBuffer align to it at launch.
+
+**Decisions.**
+- **Semantics are tt-metal's**: the same arguments (`amm.matmul / linear(a, w, prefetcher_pipes=..., program_config=...,
+  memory_config=..., sub_device_id=..., bias=...)`); w is the weight the producer reads (its shape and dtype). The
+  config's transport fields are taken (form, stream_in1, in0_block_w = the mcast entry depth, per_core_M / per_core_N,
+  the grid for mcast_in0's workers); its tuning fields are ignored as everywhere. Refused as by tt-metal: no 1D config,
+  global_cb with pipes, transpose_b, a bias with gather_in0. Refused beyond tt (open): transpose_a / in0_column_offset
+  over pipes (PIPE-3), mcast_in0 with fuse_batch=False and a batched activation (PIPE-2), an in0 layout other than
+  interleaved / width-sharded (PIPE-4).
+- **The program** (device/pipe; a Metal 2.0 spec factory: the ttnn adapter rebinds the pipes on every cache hit, the
+  override rebinds the output and the activation / output / bias addresses). It is written as a ProgramDescriptor (the
+  DRAM audit's form: guard::dram::check_program_all_tables runs on it, fabric bit included) and lowered one to one:
+  CB i -> DFB i (declaration order is the DFB id: the kernels' CB-index args hold, and every kernel static_asserts it),
+  compile-time / runtime args -> positional varargs (the classic API reads them unchanged), plus the pipe parameters,
+  the relay DFB, the pipe binding and the output DFB borrowed from the output tensor (sharded). On the workers only:
+  - weight (pipe_in1.cpp, RISCV_0 / NoC0): per entry, reserve the relay, wait for the entry, publish it to compute; two
+    entries unacked at most (the published one and the one compute may still drain); each entry handed back (pop_front:
+    waits until compute popped its tiles, then the credit atomic) as soon as compute has drained it, in either order.
+    tt-metal's K-order gather consumer holds the whole layer until the end;
+  - activation: gather_in0 = GCB's direct gather (gcb_in0.cpp: every core reads the R shards from the owners' L1, one
+    owner per step; AMM_IN0_ROT stores them in its read order, so ring-order compute finds block j in slot j);
+    mcast_in0 = pipe_in0.cpp, every worker holds all of M x K resident: MODE 0 (L1 width shards) reads each (block, row)
+    from its owner, workers starting at spread blocks, pushed in K order as the prefix lands; MODE 1 (interleaved) reads
+    its own blocks (b % R == i) from the banks, sets its bit (1 << i % 32) in semaphore i / 32 of every other worker,
+    then reads the others' blocks from their L1 once their bit is up (no multicast, no credit handshake);
+  - compute.cpp (BANDS compute): arrival order, the whole output block in Dst across K when MR x W <= 8 (else packer L1
+    accumulation per block: KCB 1, since two blocks may straddle the relay's wrap from a cursor the program cannot
+    know); AMM_KV skips padded K, AMM_KROT takes it at K block (i + b) % R in ring order; AMM_BIAS for mcast_in0's bias;
+  - output: sharded = the packer writes the output shard in place; interleaved = pipe_in1.cpp writes the real columns
+    (AMM_PIPE_OUT_IL: DRAM pages posted through the NoC0 MRISC door, amm_ow_fence.h's fence; L1 pages plain).
+  - DRAM traffic and the rules: interleaved activation reads on NoC1 (AMM_RD1-split under the fabric bit), bias reads and
+    posted output writes on NoC0, no acked DRAM write anywhere; the pipe credits are L1 atomics. The audit table knows
+    pipe_in0.cpp / pipe_in1.cpp (amm_dram_audit.hpp program_ops).
+- **Price** (plan_pipe, closed form): the activation on one worker (gather: GCB's steps; mcast shards: its reads through
+  its NIU; mcast interleaved: own blocks at the reader's / the channel's rate, the signal round, the peers' blocks),
+  compute as GCB's (per block real K tiles x MR x W x mm_pair_cycles, the pack / spill / epilogue), resident = the
+  activation then the busiest block, or compute from the first block; the stream's consumer side (one entry through the
+  NIU, the last block, the pack); interleaved output writes + the fence. The producer's per-layer cost is GCB-1's.
+- **Race hooks**: PIPE_SWAP=1 (activation reads on NoC0, the pipe consumer on NoC1), PIPE_PLANT=1 (compute.cpp
+  AMM_PIPE_PLANT: every weight block popped, so its entry handed back, before the unpacker reads it).
+
+**Validation** (to be filled from the device jobs).
+
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
