@@ -1,4 +1,4 @@
-Current item: fit FP32 raw history beside paired KV in decoder scratch | started 2026-12-18 19:48:45 UTC | next: compare matmul error and replay both audited trajectories | latest B1 32768 DRAM utilization: 47.41% at 6ab2e8aa291 scheduled repeated prefix
+Current item: check distributed prompt stages on real history and replay served trajectories | started 2026-12-18 19:52:32 UTC | next: separate route error from prefill history error | latest B1 32768 DRAM utilization: 46.84% real text 2643dc0ba64, 47.41% repeated 6ab2e8aa291
 
 # Inkling 2 Mini on QB2
 
@@ -1351,3 +1351,33 @@ At 6a4f0cc23a3 the unpaired graph with row distribution, streamed SFPU gates at 
 | 16 | 128 | 44.5784 | 41.1022 | 41.0372 |
 
 At c2b3edeb509 the combined paired-cache and FP32-history program hit the L1 guard before execution (0.0083 device h). Its static boundary 1,551,360 exceeded the live limit 1,547,904 by 3456 bytes. The watchdog reset the chips after TT_THROW. I retired the queued duplicate before launch. The two-term controller writes six tiles directly, so CB13's 36-tile legacy conversion area can shrink by 60 KiB on this diagnostic path. Require the tiled two-term controller at descriptor construction. Estimate 0.02 h and 0.025 device h.
+
+### Matrix product and full-precision history probes
+
+At 0a0129c2f2b (0.0044 device h) single nonzero K products exactly matched double. BF16 × BF16 over K=2304, with HiFi4 and FP32 accumulation, gave relative L2 0.000194, 0.000214, 0.000183, 0.000221 on visits 0, 5, 18, 47. For visit 0, sequential halves, quarters or eighths recombined in FP32 all gave 0.000194. Splitting by K modulo 2, 4 and 8 instead gave 0.000134, 0.000080 and 0.00000053. This localizes the larger error to combining eight concurrent products. A scalar gain correction would remove only 1.2% of relative error. Sorting by input strength reached 0.000177. Eight complete passes over dense inputs would be expensive even with weight reuse, particularly at wide prefill.
+
+After the guard failure the launcher reset the four chips and the next run initialized all four. At 6801132df88 (0.016 device h) the smaller scratch allocation fit. Keeping the raw convolution ring in FP32 with two paired groups achieved 0.009793 mean and 0.03960 p95 KL with 97.65% top-1 over 553 positions, 0.005207 / 0.021232 / 98.39% on the matched 436. B1 32K measured 13.1602 ms against 5.7542 ms. This has yet to justify the additional storage and execution time.
+
+### Real text and route attribution
+
+2643dc0ba64 (0.024 device h) warmed the recording program before capture. The distributed row variant with precise SiTU, router normalization and SFPU prefill took 0.12489, 2.5011, 21.4236 s for 128, 4096, 32768 tokens at 1.58%, 2.68%, 2.87% useful FPU. All shared first rows matched across batches. The 2048-token extensions at 4096 and 32768 took 1.2710 and 1.4492 s with 4711 and 5776 total distinct visit-expert pairs. The actual read floors were 38.81 and 47.55 ms, FPU floors 34.72 and 44.21 ms. Instrumented replays matched the final logits exactly.
+
+The second table gives measured / DRAM / difference in µs. Last column includes residual time outside the instrumented intervals. Collective costs include on-chip and cross-chip communication which the read bound omits.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 10.8891 | 5.0086 | 46.00% |
+| 1 | 4,096 | 11.3196 | 5.1437 | 45.44% |
+| 1 | 32,768 | 11.9613 | 5.6024 | 46.84% |
+| 16 | 128 | 43.7035 | 15.4772 | 35.41% |
+| 16 | 4,096 | 48.0263 | 17.4053 | 36.24% |
+| 16 | 32,768 | 54.5295 | 23.0036 | 42.19% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3251 / 1157 / 2094 | 1852 / 354 / 1498 | 1117 / 6 / 1112 | 3963 / 3041 / 922 | 706 / 450 / 256 |
+| 1 | 4,096 | 3249 / 1157 / 2092 | 2280 / 490 / 1791 | 1136 / 6 / 1131 | 3965 / 3041 / 923 | 690 / 450 / 239 |
+| 1 | 32,768 | 3252 / 1157 / 2095 | 2917 / 948 / 1969 | 1148 / 6 / 1142 | 3964 / 3041 / 923 | 680 / 450 / 230 |
+| 16 | 128 | 11655 / 1157 / 10498 | 3640 / 539 / 3101 | 4649 / 88 / 4562 | 22720 / 13244 / 9477 | 1039 / 450 / 589 |
+| 16 | 4,096 | 11654 / 1157 / 10497 | 8401 / 2700 / 5701 | 4887 / 88 / 4799 | 22236 / 13010 / 9225 | 849 / 450 / 398 |
+| 16 | 32,768 | 11654 / 1157 / 10497 | 17573 / 10040 / 7533 | 4823 / 88 / 4736 | 19466 / 11268 / 8198 | 1013 / 450 / 563 |
