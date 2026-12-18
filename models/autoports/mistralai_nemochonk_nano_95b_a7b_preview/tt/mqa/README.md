@@ -147,12 +147,12 @@ L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
 | flag | what | expected (b1/32K) | status |
 |---|---|---|---|
 | (lscale) | core partials O x bf16(l)/l: one consistent l in the combiners' ratio | accuracy | default since 6b39e9c0b2d (`nolscale`: old path) |
-| mask | attention mask tile by 32 stores + doubling NoC copies (was 1024 single L1 stores, 12.6K ticks) | -9..-15 us | accuracy check = default (61ac8c03d41); timing queued |
+| mask | attention mask tile by 32 stores + doubling NoC copies (was 1024 single L1 stores, 12.6K ticks) | -9..-15 us | **default** (`nomask` = old path): mqa_flags at 7a1a576e6d0 same fails as the default path (the known small-t / t=6748 gain fails, no new); mqa_times b1/32K land 108.5 -> 102.6 us (-5.9 us) |
 | ksplit | qI multicast alone; the new key normalized by its owner core | -4 us | queued |
 | spec | speculative round 2: previous step's round-1 bucket histogrammed in pass 1, one exchange on a hit; leader computes the tie quotas | -14 us on a hit | queued (MQA_RUN2=1: hit path) |
 | outw | stateful one-packet NoC writes (combiner head rows, output rows), leader fm tiles by stores, combiner W rounded once | -3..-4 us | queued |
 | fasth | pass 1 with 4 score loads in flight | -2..-3 us | queued |
-| mcomb | mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles); landing mode: min(G, 8) output increments per user (`MQADecode.out_incs`, caller's `land['out_incs']`) | -5..-6 us | queued |
+| mcomb | mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles); landing mode: min(G, 8) output increments per user (`MQADecode.out_incs`, caller's `land['out_incs']`) | -5..-6 us | mqa_flags: accuracy = default path (no new fails); mqa_times b1/32K land 108.5 -> 106.4 us (-2.1 us). Not default: the fused block's relay must count `out_incs` first. All six flags together (mask,ksplit,spec,outw,fasth,mcomb) HANG (mqa_flags run2 at b4 [-1,3000,-1,40] G=16: leader waits s_merged, combiners the mcomb go; mqa_times b1/32K land): bisect queued (mqa_hb1..3) |
 | nsplit | (d): pass-1 keys and the round-1 histogram split between BRISC (key columns 0..15 of every group) and NCRISC (16..31); NCRISC reads the score tiles in place between its key-tile pushes, BRISC pops each after NCRISC's count (semaphore s_nsp, only with the flag) and merges NCRISC's histogram (X_SEND); matters at B=16 (4096 keys per core at 32K) | -3 us b1, more at B=16 | queued |
 | dbgo | diagnosis only (debug runs, t < 512): core 0 dumps its partial tiles O~_0, l~ and its combiner output o_0 into the debug page; the test prints per-head gains per stage | - | queued |
 

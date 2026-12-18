@@ -120,7 +120,7 @@ MAX_CB_END = TOP - 320 * 1024  # decode residents in the top 320 KB
 
 
 def main():
-    exps = sys.argv[1:] or ["", "mask", "ksplit", "spec", "outw", "fasth", "nolscale", "mask,ksplit,spec,outw,fasth"]
+    exps = sys.argv[1:] or ["", "nomask", "ksplit", "spec", "outw", "fasth", "nolscale", "mask,ksplit,spec,outw,fasth"]
     import torch  # noqa: F401  (before the stand-in: torch's import walks sys.modules)
 
     _fake_ttnn()
