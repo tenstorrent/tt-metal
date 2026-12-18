@@ -93,9 +93,12 @@ def main():
             u = rmsnorm(c, ckpt.vec(pre + "shortcut_moe_pre_norm.weight")).bfloat16().float()
             g = rmsnorm(torch.randn(T, ckpt.D), 1.0).bfloat16().float()
             if a.ug:
-                d = torch.load(os.path.join(a.ug, f"ug_b{a.block}_T{T}.pt"))
-                u, g = d["u"].float(), d["g"].float()
-                print(f"RES T={T}: real u, g from the whole-model dump", flush=True)
+                f = os.path.join(a.ug, f"ug_b{a.block}_T{T}.pt")
+                if not os.path.exists(f):  # the first T tokens of a longer dump
+                    f = os.path.join(a.ug, f"ug_b{a.block}_T8192.pt")
+                d = torch.load(f)
+                u, g = d["u"][:T].float(), d["g"][:T].float()
+                print(f"RES T={T}: real u, g from the whole-model dump {os.path.basename(f)}", flush=True)
             u_t = ttnn.from_torch(u.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                                   mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             g_t = ttnn.from_torch(g.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
