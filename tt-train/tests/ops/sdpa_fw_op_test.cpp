@@ -2480,6 +2480,64 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
     }
 }
 
+TEST_F(SDPAForwardTest, HighPrecision_LongRows_RisingMax_64Steps_Fp64Reference) {
+    // 64 K/V steps (S = 2048, k_chunk_size = 32) on rows whose max rises by about 2^-9 (scaled) on every step: Q is
+    // all ones and K[j] = j * 2^-14 / sqrt(D) in every feature, so the scores of a row rise linearly along the keys and
+    // alpha = exp(scale * (prev_max - cur_max)) is just below one on every step. high_precision reads alpha exactly in
+    // both rescales; read through SrcB at TF32 it biases the LSE (the sum and the accumulator are rescaled alike, so O
+    // is unaffected). The default mode's numbers are printed for comparison.
+    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
+    using namespace ttml;
+    constexpr std::size_t S = 2048U, D = 128U;
+    constexpr double kMeanRatioTol = 1e-3;
+    constexpr double kLseAbsTol = 5e-3;
+    const std::array<std::size_t, 4> shape{1U, 1U, S, D};
+    const xt::xarray<float> q = xt::ones<float>(shape);
+    xt::xarray<float> k = xt::zeros<float>(shape);
+    const float step = std::ldexp(1.0F, -14) / std::sqrt(static_cast<float>(D));
+    for (std::size_t j = 0; j < S; ++j) {
+        xt::view(k, 0, 0, j, xt::all()) = static_cast<float>(j) * step;
+    }
+    k = round_to_bf16(k);
+    const xt::xarray<float> v = round_to_bf16(test_utils::make_uniform_xarray<float>(shape, 0.0F, 1.0F, 13U));
+    const auto [out_ref, lse_ref] = sdpa_single_head_fp64(q, k, v);
+    auto* device = &autograd::ctx().get_device();
+    const metal::SDPAForwardProgramConfig cfg{.q_chunk_size = 32U, .k_chunk_size = 32U};
+    for (const bool high_precision : {false, true}) {
+        auto result = metal::sdpa_fw(
+            core::from_xtensor(q, device),
+            core::from_xtensor(k, device),
+            core::from_xtensor(v, device),
+            metal::AttentionMaskType::None,
+            std::nullopt,
+            0.0F,
+            /*return_intermediates=*/true,
+            std::nullopt,
+            cfg,
+            high_precision);
+        const xt::xarray<float> out = core::to_xtensor(result[0].value());
+        const xt::xarray<float> interm = core::to_xtensor(result[1].value());
+        ASSERT_TRUE(xt::all(xt::isfinite(interm))) << "non-finite LSE, high_precision=" << high_precision;
+        double ratio_sum = 0.0, lse_diff_max = 0.0;
+        for (std::size_t i = 0; i < S; ++i) {
+            lse_diff_max = std::max(lse_diff_max, std::abs(static_cast<double>(interm(0, 0, i, 0)) - lse_ref[i]));
+            for (std::size_t t = 0; t < D; ++t) {
+                ratio_sum += static_cast<double>(out(0, 0, i, t)) / out_ref(0, 0, i, t);
+            }
+        }
+        const double mean_ratio = ratio_sum / static_cast<double>(S * D);
+        std::printf(
+            "LongRows rising max, high_precision=%d: mean O/O_ref - 1 = %.6g, max |LSE - LSE_ref| = %.6g\n",
+            static_cast<int>(high_precision),
+            mean_ratio - 1.0,
+            lse_diff_max);
+        if (high_precision) {
+            EXPECT_NEAR(mean_ratio, 1.0, kMeanRatioTol) << "mean O / O_ref";
+            EXPECT_LT(lse_diff_max, kLseAbsTol) << "max |LSE - LSE_ref|";
+        }
+    }
+}
+
 TEST_F(SDPAForwardTest, SDPAForwardTest_HoistedExpInit_MultiTilePasses) {
     // apply_exp_inplace_and_find_exp_sum sets the scaled exp's state once per call (Blackhole: the scale in
     // LREG12/13) and reuses it for every exp of a DST pass, across the subtracts and packs that run between the

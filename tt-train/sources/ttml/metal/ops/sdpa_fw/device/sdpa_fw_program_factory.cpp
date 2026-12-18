@@ -372,6 +372,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         if (high_precision) {
             // The scores' FP32 copy: the exp step subtracts the row max from them in FP32.
             mode[kExactScoresCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+            // alpha, so both rescales multiply by it exactly (init_alpha_bcast_col).
+            mode[kExpMaxDiffCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         }
         return mode;
     };

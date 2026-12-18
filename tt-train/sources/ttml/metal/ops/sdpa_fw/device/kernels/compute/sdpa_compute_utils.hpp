@@ -194,6 +194,17 @@ void init_unary_bcast_col(uint32_t cb_col_vec) {
     init_unary_bcast_col_mops(cb_col_vec);
 }
 
+// Init for broadcasting alpha (cb_exp_max_diff) in the two rescales, matmul_qk_by_v and update_cur_exp_sums_inplace.
+// High-precision mode reads alpha exactly: there cb_exp_max_diff is UnpackToDestFp32, so unary_bcast_init unpacks it
+// to DST in FP32 rather than through SrcB at TF32.
+void init_alpha_bcast_col(uint32_t cb_exp_max_diff) {
+#ifdef SDPA_HIGH_PRECISION
+    unary_bcast_init<BroadcastType::COL>(cb_exp_max_diff);
+#else
+    init_unary_bcast_col(cb_exp_max_diff);
+#endif
+}
+
 #ifdef SDPA_HIGH_PRECISION
 // The exp step of high-precision mode (large attention scores): P = exp(scale * (score - max)) with score - max on the
 // SFPU in FP32 and the accurate FP32 exp, written over the score block like apply_exp_inplace_and_find_exp_sum, with
@@ -337,7 +348,7 @@ void matmul_qk_by_v(
                 for (uint32_t j = 0; j < rescale_block; ++j) {
                     copy_tile(cb_prev_mm_out, r * Wt + col0 + j, j);
                 }
-                init_unary_bcast_col(cb_exp_max_diff);
+                init_alpha_bcast_col(cb_exp_max_diff);
                 unary_bcast<BroadcastType::COL>(cb_exp_max_diff, r, rescale_block);
                 mul_binary_tile_init();
                 for (uint32_t j = 0; j < rescale_block; ++j) {
@@ -403,7 +414,7 @@ void update_cur_exp_sums_inplace(
     for (uint32_t i = 0; i < n; ++i) {
         copy_tile(cb_prev_sum_exp, /* tile_idx */ row0 + i, /* register idx */ i);
     }
-    init_unary_bcast_col(cb_exp_max_diff);
+    init_alpha_bcast_col(cb_exp_max_diff);
     for (uint32_t i = 0; i < n; ++i) {
         unary_bcast<BroadcastType::COL>(cb_exp_max_diff, /* tile_idx */ row0 + i, /* register idx */ n + i);
     }
