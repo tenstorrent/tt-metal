@@ -24,6 +24,8 @@
 //
 // SPM2: AMM_OUT_DSH (a DRAM-sharded output: the fence's bank per page from the accessor), AMM_OUT_TB (block-float
 // tiny output tiles: the 64 B-aligned page size).
+// SPM7-T16: AMM_IN1_PS (experts in 32x16 tiles: the in1 CB's page, the tile's DRAM-aligned bytes; each read moves the
+// tile, get_tile_size, into its page-sized slot, as tt-metal's in1 reader's in1_aligned_tile_size_bytes).
 // Compile-time args: TensorAccessorArgs of the weight, then of the mask / index tensor, then of the output (from 0);
 // the rest named. Runtime args: 0 weight address, 1 first weight column (x pcn), 2 output address, 3 first output column
 // (x pcn), 4 mask / index address, 5 group g.
@@ -73,6 +75,13 @@ void kernel_main() {
     const uint32_t tb1 = get_tile_size(cb_in1), tbo = AMM_OUT_TB;
 #else
     const uint32_t tb1 = get_tile_size(cb_in1), tbo = get_tile_size(cb_out);
+#endif
+#ifdef AMM_IN1_PS
+    // SPM7-T16: the in1 slots step by the CB's aligned page (bf8 / bf4 32x16 tiles: 544 / 288 B in 576 / 320 B pages)
+    constexpr uint32_t ps1 = AMM_IN1_PS;
+#define AMM_SP_PS1 ps1
+#else
+#define AMM_SP_PS1 tb1
 #endif
 
     // 1. the item lists (scratch: the rows, then each item's slot and expert, then the inactive slots)
@@ -208,11 +217,11 @@ void kernel_main() {
 #endif
                     noc_async_read_set_trid((gb % 15) + 1);
                     uint32_t src = uint32_t(a0);
-                    uint32_t dst = l1 + (h0 * pcn + w) * tb1;
+                    uint32_t dst = l1 + (h0 * pcn + w) * AMM_SP_PS1;
                     for (uint32_t h = h0; h < ibw; h += P) {
                         noc_async_read_one_packet_with_state(src, dst);
                         src += (STEP_T / NUM_DRAM_BANKS) * PG;
-                        dst += P * pcn * tb1;
+                        dst += P * pcn * AMM_SP_PS1;
                     }
                 }
             }
@@ -229,7 +238,7 @@ void kernel_main() {
 #else
                 noc_async_read(s1.get_noc_addr(t), l1, tb1);
 #endif
-                l1 += tb1;
+                l1 += AMM_SP_PS1;
                 ++t;
             }
             tid += NF;
@@ -264,7 +273,7 @@ void kernel_main() {
     };
 
     const uint32_t base = get_write_ptr(cb_in1);  // fresh program: the write pointer at the CB's base
-    const uint32_t blk_bytes = blk_tiles * tb1;
+    const uint32_t blk_bytes = blk_tiles * AMM_SP_PS1;
     const uint32_t ntot = n * nb;
     static_assert(NSLOT <= 15, "amm_sp_in1rw: at most 15 blocks in flight (transaction ids 1 .. 15)");
     // SPM2: blocks are issued ahead of the one being consumed, up to max(1, NSLOT - 1) in flight, whenever their slots

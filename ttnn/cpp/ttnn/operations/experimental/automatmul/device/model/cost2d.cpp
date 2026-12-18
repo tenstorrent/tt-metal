@@ -6472,7 +6472,10 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
     // SPM2: th-row activation / output tiles (tt-metal's tiny tiles): the caller's atb / ocb are th-row pages, the fp32
     // partials th x 32 x 4 B, and the pair cycles hw::mm_pair_cycles' at th (matmul_block: no row loop below 32 rows)
     const uint32_t th = sp.th ? sp.th : 32;
-    const double ptb = double(th) * 32.0 * 4.0;
+    // SPM7-T16 (DESIGN 2.75): experts in 32x16 tiles (kw.tw 16; 32-row activation tiles only): Nt counts 32x16 pages,
+    // w_tb is the page's DRAM-aligned bytes, the output / partials tiles [32, 16] (kw.ocb carries the half page, as the
+    // dense 2D price), the pair on the in1 32x16 MOP (matmul_block, NAT8's tw-aware pair price)
+    const double ptb = double(th) * double(kw.tw) * 4.0;
     const Fidelity fid_e = fid == "HiFi4" ? Fidelity::HiFi4 : (fid == "HiFi2" ? Fidelity::HiFi2 : Fidelity::LoFi);
     // SPM2: an L1 weight sharded over cores (l1shr x l1shc tiles per shard of the [E K, N] tile matrix): an expert's
     // tiles on one shard core are at most min(Kt, shr) x min(Nt, shc), and one shard holds tiles of at most
@@ -6664,7 +6667,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                             : 0.0;
                     const double in0_us = std::max(in0_rd_us, mc_us);
                     const double cyc =
-                        th == 32 ? internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb)  // CMO
+                        th == 32 ? internal::eff_pair_cycles(dtype, sh, sw, fid, w_tb, ibw, kw.dst16, kw.mmb, kw.tw)  // CMO
                                  : hw::mm_pair_cycles(th, uint32_t(sh), uint32_t(sw), fid_e, w_tb, uint32_t(ibw), false);
                     const double comp_us = (double(Mt * pcn * ibw) * cyc + internal::c_blk(sh * sw, nb, false)) / fk;
                     const double act_us = double(Mt * pcn) * act_cyc / fk;
