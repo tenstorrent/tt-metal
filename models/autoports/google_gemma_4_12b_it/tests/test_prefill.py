@@ -407,9 +407,9 @@ def run_resume(args):
 
 
 # ------------------------------------------------------------------ perf
-def tile_mms(cfg, L, n_layers=None):
-    """Tile matmuls (32x32x32) of a prefill of L tokens from position 0, attention included (causal, sliding window
-    limited), per op kind. LM head for one 32-row tile."""
+def tile_mms(cfg, L, n_layers=None, start=0):
+    """Tile matmuls (32x32x32) of a prefill of L tokens from position `start`, attention included (causal, sliding
+    window limited), per op kind. LM head for one 32-row tile."""
     T = lambda m, k, n: (m / 32) * (k / 32) * (n / 32)
     h, f, nq = cfg.hidden, cfg.inter, cfg.n_heads
     out = {}
@@ -424,7 +424,9 @@ def tile_mms(cfg, L, n_layers=None):
         add("down_mm", T(L, f, h))
         # attention: keys per query = min(p+1, window); QK^T and PV
         if full:
-            keys = L * (L + 1) / 2
+            keys = L * (L + 1) / 2 + L * start
+        elif start:
+            keys = sum(min(p + 1, cfg.window) for p in range(start, start + L))
         else:
             W = cfg.window
             keys = sum(min(p + 1, W) for p in range(0, L, 1)) if L <= 4 * W else W * (W + 1) / 2 + (L - W) * W
@@ -546,9 +548,64 @@ def run_perf(args):
     ttnn.close_device(dev)
 
 
+WEIGHT_BYTES = None
+
+
+def run_short(args):
+    """Short chunks, as served prompts and cached-prefix agent turns look: chunk L at position `start` ("L@start").
+    Wall time (synced, best of reps), host enqueue time (forward returns, before sync), floors: FPU (tile matmuls at
+    HiFi2) and weight read (every weight byte once from DRAM at 512 GB/s)."""
+    dev = open_dev()
+    cfg = Gemma4Config.from_snapshot()
+    nl = args.n or cfg.n_layers
+    w = Gemma4Weights(dev, cfg, n_layers=nl)
+    wbytes = 0
+    for L_ in w.layers:
+        for k, t in L_.items():
+            if hasattr(t, "volume") and k.startswith("w"):
+                wbytes += t.volume() * (1088 / 1024 if t.dtype == ttnn.bfloat8_b else t.element_size())
+    if getattr(w, "lm_head", None) is not None:
+        wbytes += w.lm_head.volume() * 1088 / 1024
+    wfloor = wbytes / 512e9
+    log(f"weight bytes read per pass {wbytes / 1e9:.2f} GB -> floor {wfloor * 1e3:.1f} ms")
+    pre = Gemma4Prefill(dev, w, cfg, chunk=args.chunk)
+    cases = [(int(a), int(b)) for a, b in (c.split("@") for c in args.cases.split(","))]
+    maxlen = max(L + s0 for L, s0 in cases) + 256
+    ring = (cfg.window + pre.chunk + 256) if maxlen > 8192 else 0
+    layout, tables, kv, bufs = make_kv(dev, cfg, nl, maxlen, ring=ring)
+    res = {}
+    for L, s0 in cases:
+        tokens = torch.randint(10, 200000, (1, s0 + L), dtype=torch.int32)
+        walls, hosts = [], []
+        for r in range(args.reps + 1):
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter()
+            lg = pre.forward(tokens, [s0], [s0 + L], tables, kv, layout)
+            t1 = time.perf_counter()
+            ttnn.synchronize_device(dev)
+            t2 = time.perf_counter()
+            ttnn.deallocate(lg)
+            if r:
+                walls.append(t2 - t0)
+                hosts.append(t1 - t0)
+        mm = tile_mms(cfg, L, nl, start=s0)
+        ffl = sum(mm.values()) * 32 / (110 * 1350e6)
+        fl = max(ffl, wfloor)
+        t = min(walls)
+        res[f"{L}@{s0}"] = dict(wall=t, host=min(hosts), fpu_floor=ffl, weight_floor=wfloor, walls=walls)
+        log(
+            f"L={L} start={s0}: {t * 1e3:.1f} ms (host enqueue {min(hosts) * 1e3:.1f} ms) | floors FPU "
+            f"{ffl * 1e3:.1f} ms, weight read {wfloor * 1e3:.1f} ms -> util {fl / t:.3f} | tok/s {L / t:.0f}"
+        )
+    with open(os.path.join(OUT, f"short{args.tag}.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    ttnn.close_device(dev)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["layers", "model", "resume", "perf"])
+    ap.add_argument("mode", choices=["layers", "model", "resume", "perf", "short"])
+    ap.add_argument("--cases", default="128@0,256@0,512@0,512@4096,2048@4096,512@32768,2048@32768")
     ap.add_argument("--n", type=int, default=0)
     ap.add_argument("--layers", default="")
     ap.add_argument("--text", default="agentic")
@@ -565,7 +622,9 @@ def main():
     args = ap.parse_args()
     if args.mode == "layers" and not args.n and not args.layers:
         args.n = 6
-    {"layers": run_layers, "model": run_model, "resume": run_resume, "perf": run_perf}[args.mode](args)
+    {"layers": run_layers, "model": run_model, "resume": run_resume, "perf": run_perf, "short": run_short}[args.mode](
+        args
+    )
 
 
 if __name__ == "__main__":
