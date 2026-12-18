@@ -135,6 +135,13 @@ class Harness:
         sems.append(ttnn.SemaphoreDescriptor(id=0, core_ranges=colcrs, initial_value=0))
         pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         times = []
+        st.reset_dbg()
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                torch.zeros(self.mdbg.shape, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            ),
+            self.mdbg,
+        )
         for it in range(iters):
             t0 = time.time()
             ttnn.generic_op([src, self.attn], pd)
@@ -353,7 +360,14 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
             log("  ", line)
     if os.environ.get("ATTN_DUMP"):
         dump(H, full, raw, qf, new_k, new_v, sorted(hist_k))
-    res = dict(lat_us=round(lat, 1), host_ms=round(min(times) * 1e3, 2), phases=H.phases(cd, sent))
+    kv_bytes = sum((pos[b] + 1 - (0 if full else max(0, pos[b] - 1023))) for b in hist_k) * G * hd * 2 * 1088 / 1024
+    res = dict(
+        lat_us=round(lat, 1),
+        dram_floor_us=round(kv_bytes / 480e3, 1),
+        kv_mb=round(kv_bytes / 1e6, 2),
+        host_ms=round(min(times) * 1e3, 2),
+        phases=H.phases(cd, sent),
+    )
     if not check:
         return res
     # reference on the dequantized cache, new row in fp32

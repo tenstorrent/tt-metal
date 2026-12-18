@@ -470,6 +470,13 @@ class AttnStage:
     def cb_bytes(self, cbs):
         return sum(d.total_size for d in cbs)
 
+    def reset_dbg(self):
+        for t in (self.dbg, self.out_dbg):
+            z = ttnn.from_torch(
+                torch.zeros(t.shape, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            ttnn.copy_host_to_device_tensor(z, t)
+
     def shard_order(self):
         """Chunk-core index of each shard of the persistent tensors (host readback order), from dbg word 15."""
         t = ttnn.to_torch(self.dbg).reshape(self.N, DBG_WORDS).to(torch.int64) & 0xFFFFFFFF
