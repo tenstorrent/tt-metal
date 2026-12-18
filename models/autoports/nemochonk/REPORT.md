@@ -1,4 +1,4 @@
-Current item: Compare the protected server with and without packed attention and split experts | Started 2026-12-18T20:20:45Z | Next: Close the exposed prompt MoE planner and scatter gaps | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
+Current item: Bound the exposed B1 GDP tail and plan its next overlap experiment | Started 2026-12-18T20:22:58Z | Next: Check long BF16 prefill and batched attention timeline | B1 32768 decode DRAM utilization: 66.448% forward, 66.261% sampled (1797624368, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -2052,3 +2052,29 @@ Paired generator comparisons, 0.18 h implementation estimate. C32768 native took
 20:20 UTC. Added four CPU tests to serving/interleave.py including the case where one decode finishes during a burst. All passed. Modeling took 0.017 h. For a simultaneous burst of 16 requests cycling through 128, 512 and 2048 outputs at 32768, 2:1, 1:8, 1:16 and 1:32 give mean completions 84.70/74.93/74.09/75.46 s, TTFT 37.10/42.55/47.49/55.31 s, 17.80/26.15/31.84/42.03 tokens/s/user and maximum gap 1.10/0.55/0.55/0.55 s. At 4096 completions are 23.56/24.08/24.04/24.17 s. At arrival spacing 250 ms 1:16 predicts completion times 72.21 s and 22.16 s. Compare that schedule on control and combined server. Expected gain from stripe unpack at full B16 at most 28 × 68 µs ~1.90 ms, pack projections bound 0.43 s at 16×128. Estimate 0.02 h setup and 0.17 h device, plus queueing.
 
 Reference replay 7337.28 s (~2.04 CPU hours on a single idle thread) against 8 threads for the 33280-token reference check on long_32768. KL mean 0.00001797 and p95 0.00005349, 480/482 first choices equal. Two top-two order changes. See reference/notes.md for method.
+
+20:21 UTC. Interleave dry run, flags and setup 0.007 h, two scheduled HTTP runs. L5 and L27 prompt 4096 at 1797625119, two-phase control 9648/9683 µs, lane-local plans 9929/10032, lag W2 9944/10041, lag both 9808/9873. Exact snapshots. Planner build time rose from 1398/1399 µs to 1870/1871, about 420 cycles per new group. Only 2–19 µs needed for copying 40 KiB locally per worker. Hypothesis: repeated division and modulo to map sorted group to lane costly on the planner. Step offsets by a rolling cursor across three lanes. Combine with planner 4 (810 µs in isolation). Bound removing 472 µs of build could save 280–310 µs per layer after lag overhead, or 63–70 ms/32K. Estimate 0.07 h engineering, 0.04 h device.
+
+20:22 UTC. Implemented incremental per-lane cursor (0.009 h). Original C++ grouping loop compiled with ASan/UBSan, 104 paired plans matched all records in planner modes 2,3,4 with the cursor and standard addressing. Hardware comparison uses both original mode 2 and mode 4 (five IDs and counters per fetch).
+
+HTTP reconstruction estimate 0.02 h plus 0.026 h device replay. 1797625205 (d2677dbf87) verified the six route unions from repeated HTTP prompt hashes under the same weight settings. Baseline for interleave and packing tests follows.
+### HTTP job 1797622135-12c1e392b8
+
+| Users | Input | Output | Runs | TTFT ms | Floor ms | Share | Step ms | DRAM ms | Share | Tokens/s/user | Total decode/s | Output/s incl. TTFT | Host steps | Host first tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 128 | 3 | 66.239 | 29.606 | 44.70% | 6.6476 | 4.5315 | 68.17% | 150.431 | 150.432 | 140.568 | 0/381 | 0/3 |
+| 1 | 2048 | 128 | 3 | 273.877 | 45.930 | 16.77% | 6.7994 | 4.5704 | 67.22% | 147.073 | 147.073 | 112.526 | 0/381 | 0/3 |
+| 1 | 4096 | 128 | 3 | 505.994 | 83.601 | 16.52% | 6.8084 | 4.5786 | 67.25% | 146.877 | 146.878 | 93.377 | 0/381 | 0/3 |
+| 1 | 8192 | 128 | 3 | 1031.324 | 163.342 | 15.84% | 7.1375 | 4.5949 | 64.38% | 140.106 | 140.397 | 66.080 | 0/381 | 0/3 |
+| 1 | 32768 | 128 | 1 | 4308.311 | 646.538 | 15.01% | 7.0358 | 4.6932 | 66.71% | 142.131 | 142.131 | 24.606 | 0/127 | 0/1 |
+| 16 | 128 | 128 | 3 | 431.264 | 19.515 | 4.52% | 22.3588 | 14.0321 | 62.76% | 44.725 | 714.443 | 625.726 | 0/381 | 0/48 |
+| 16 | 4096 | 128 | 1 | 4404.587 | 670.730 | 15.23% | 52.1731 | 13.3930 | 25.67% | 19.167 | 192.722 | 184.645 | 0/134 | 0/16 |
+| 16 | 32768 | 128 | 1 | 37451.882 | 5449.892 | 14.55% | 279.3218 | 12.4637 | 4.46% | 3.580 | 29.460 | 27.902 | 0/187 | 0/16 |
+
+T128 expert unions across layers were 6680, 6449, 6480.
+The 128/128 point meets **COMPLETE**, with 79.98% of the BF16 decode ceiling (188.095 tokens/s) and 0.779× its TTFT ceiling (84.993 ms).
+T2048 expert unions across layers were 11448, 11465, 11542.
+Batched TTFT uses a relaxed FPU bound for mean completion, single-prompt work times (users + 1)/2 less mean arrival skew, with a minimum of one prompt. Batched DRAM time weights measured step floors by active users in 1797622135-12c1e392b8.
+Preemptions 0, recomputed prompt tokens 0.
+
+20:22 UTC. HTTP report 0.006 h, 0/2353 host-sampled timed steps. The larger shared W1 precision trial will use its own route replay. 1797625300 B16 attention histogram 1 vs 0 saved 3.001 µs at 32768 and 2.305 at 4096. Maximum gain across 8 blocks 24.0 µs, about 0.1%. B1 GDP tail design estimate 0.22 h. With split experts and BFP8 W1 protections 1797624368 B1 C32768 GDP 2.2499 ms vs a 1.3560 DRAM floor, exposing 0.894 ms of the 2.308 ms step gap. Focus on the ~26 µs after W1 reaches 43 µs in L70 of 1797619380.

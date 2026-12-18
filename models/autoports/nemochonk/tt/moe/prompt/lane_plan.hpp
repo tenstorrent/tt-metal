@@ -8,6 +8,21 @@ constexpr uint32_t words = ((capacity / lanes + 1) * stride + 31) / 32 * 32;
 static_assert(words * 2 == 40384);
 constexpr uint32_t offset(uint32_t group) { return group % lanes * words + (1 + group / lanes) * stride; }
 
+// Walk lanes 0,1,2 in order, advancing by one record on wrap.
+// The final record on a lane starts strictly below the next header.
+struct Cursor {
+    static_assert(lanes == 3 && capacity / lanes * stride < words);
+    uint32_t next = stride;
+    inline uint32_t take() {
+        const uint32_t prev = next;
+        next += words;
+        if (next >= lanes * words) {
+            next -= lanes * words - stride;
+        }
+        return prev;
+    }
+};
+
 // The same global group count and per-panel watermarks precede each
 // local list. Release begins only once all copies are visible.
 template <typename Records>

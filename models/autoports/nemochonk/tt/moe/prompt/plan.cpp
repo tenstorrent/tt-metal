@@ -49,6 +49,9 @@ void kernel_main() {
     auto slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp);
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
     uint32_t groups = 0;
+#ifdef NEMO_LANE_PLAN
+    lane_plan::Cursor local;
+#endif
 #ifdef NEMO_STREAM_PLAN
     constexpr uint32_t chunk = route_slice::rows;
 #else
@@ -118,7 +121,8 @@ void kernel_main() {
                     if (count == 0) {
 #ifdef NEMO_LANE_PLAN
                         static_assert(stride == lane_plan::stride && rows == 4096 && sum_panels::rows == 128);
-                        offset = lane_plan::offset(groups++);
+                        offset = local.take();
+                        ++groups;
 #else
                         offset = ++groups * stride;
 #endif
