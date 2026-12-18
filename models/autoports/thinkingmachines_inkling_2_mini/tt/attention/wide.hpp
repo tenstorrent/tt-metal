@@ -5,6 +5,11 @@
 
 namespace ink::attn::wide {
 constexpr unsigned cores = 96;
+#ifdef INKLING_LOW_WO
+constexpr unsigned output_tiles = 8;
+#else
+constexpr unsigned output_tiles = 4;
+#endif
 constexpr unsigned kv_height = 8;
 
 // CB IDs are shared by the DMA kernels, TRISCs and wide.py.

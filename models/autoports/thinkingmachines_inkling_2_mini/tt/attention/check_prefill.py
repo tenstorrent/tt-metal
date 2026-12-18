@@ -49,6 +49,7 @@ def check(
     fixed=False,
     dynamic=False,
     poly_exp=False,
+    low_wo=False,
     last_position=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
@@ -90,6 +91,12 @@ def check(
         mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
     )
 
+    low_out = (
+        upload(mesh, torch.full(tuple(out.shape), torch.nan, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
+        if low_wo
+        else None
+    )
+
     def launch():
         return run(
             mesh,
@@ -104,6 +111,7 @@ def check(
             valid_rows=rows if dynamic else valid,
             dynamic=dynamic,
             poly_exp=poly_exp,
+            low_wo=low_out,
             full=full,
             wide=wide,
             audit=audit,
@@ -116,6 +124,12 @@ def check(
     ttnn.synchronize_device(mesh)
     output = host(out)
     result = output[:, :rows].transpose(0, 1).reshape(rows, -1)
+    if low_wo:
+        low = host(low_out)[:, :rows]
+        assert torch.count_nonzero(low[:, valid:]) == 0
+        assert torch.count_nonzero(low[:, :valid]) > 0
+        assert (low.abs() <= output[:, :rows].abs() * (2.0**-8)).all()
+        result = result + low.transpose(0, 1).reshape(rows, -1)
     ref = g["context"][start:length].flatten(1) * g["gate"][start:length]
     rel = (result[:valid] - ref).norm(dim=-1) / ref.norm(dim=-1)
     gain = (result[:valid] * ref).sum() / ref.square().sum()
@@ -206,6 +220,10 @@ def check(
             updated = host(out)
             torch.testing.assert_close(updated[:, :113], output[:, :113], atol=0, rtol=0)
             assert torch.count_nonzero(updated[:, 113:128]) == 0
+            if low_wo:
+                replayed = host(low_out)[:, :rows]
+                torch.testing.assert_close(replayed[:, :113], low[:, :113], atol=0, rtol=0)
+                assert torch.count_nonzero(replayed[:, 113:]) == 0
             print("replayed valid rows 128 -> 113", flush=True)
         finally:
             ttnn.release_trace(mesh, trace)
@@ -223,6 +241,7 @@ def main():
     parser.add_argument("--fixed", action="store_true")
     parser.add_argument("--dynamic", action="store_true")
     parser.add_argument("--poly-exp", action="store_true")
+    parser.add_argument("--low-wo", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
@@ -260,6 +279,7 @@ def main():
                     dynamic=args.dynamic,
                     last_position=args.edge,
                     poly_exp=args.poly_exp,
+                    low_wo=args.low_wo,
                 )
                 result = check(mesh, ckpt, g, visit, start, valid, grouped=args.grouped and not args.compare, **opts)
                 if args.edge:
@@ -275,6 +295,7 @@ def main():
                             True,
                             fixed=True,
                             poly_exp=args.poly_exp,
+                            low_wo=args.low_wo,
                             last_position=True,
                         )
                         torch.testing.assert_close(decoded, result[:1].expand_as(decoded), rtol=0, atol=0)
@@ -283,7 +304,9 @@ def main():
                     grouped = check(mesh, ckpt, g, visit, start, valid, grouped=True, **opts)
                     torch.testing.assert_close(grouped, result, atol=0, rtol=0)
                 if args.orders:
-                    serial = check(mesh, ckpt, g, visit, start, valid, fixed=args.fixed, poly_exp=args.poly_exp)
+                    serial = check(
+                        mesh, ckpt, g, visit, start, valid, fixed=args.fixed, poly_exp=args.poly_exp, low_wo=args.low_wo
+                    )
                     delta = (serial[:valid] - result[:valid]).norm(dim=-1) / serial[:valid].norm(dim=-1)
                     print(
                         "16-row vs 32-row mean/max",

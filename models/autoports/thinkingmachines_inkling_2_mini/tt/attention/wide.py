@@ -26,6 +26,7 @@ def launch(
     fixed=False,
     dynamic=False,
     poly_exp=False,
+    low_wo=None,
 ):
     coords = [ttnn.CoreCoord(i % 11, i // 11) for i in range(96)]
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(coords[0], coords[87]), ttnn.CoreRange(coords[88], coords[95])])
@@ -47,6 +48,8 @@ def launch(
     if (audit or profile) and out.shape[-2] < 2 * ((valid + 31) // 32) * 32:
         raise ValueError("Audit requires double the output rows")
 
+    output_tensors = [out] if low_wo is None else [out, low_wo]
+
     def stage(name, config, tensors):
         args = [t.buffer_address() for t in tensors]
         if dynamic and name == "reader":
@@ -63,6 +66,8 @@ def launch(
         flags = [("INKLING_ROW_STATS", "1")] if audit else []
         if fixed:
             flags.append(("INKLING_FIXED_SPLITS", "1"))
+        if low_wo is not None:
+            flags.append(("INKLING_LOW_WO", "1"))
         if poly_exp:
             flags.append(("INKLING_POLY_EXP", "1"))
         if dynamic:
@@ -110,6 +115,8 @@ def launch(
         if audit:
             raise ValueError("Row diagnostics use running softmax statistics from the streaming path")
         buffers[8] = (b16, 4)
+        if low_wo is not None:
+            buffers[21] = (b16, 8)
     if audit or profile:
         buffers.append((b16, 2))
     if profile:
@@ -126,11 +133,11 @@ def launch(
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),
-            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out]),
+            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, *output_tensors]),
             stage("compute", cfg, []),
         ],
         cbs=cbs,
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if grouped else 2)],
     )
-    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)
+    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors], desc)
     return out

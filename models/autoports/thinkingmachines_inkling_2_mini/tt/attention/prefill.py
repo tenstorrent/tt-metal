@@ -29,6 +29,7 @@ def run(
     fixed=False,
     dynamic=False,
     poly_exp=False,
+    low_wo=None,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -41,6 +42,8 @@ def run(
     and valid_rows=padded_rows for capture. Reserve 16 extra entries after the
     aligned page table. Before replay set pages[0,-2:] to [start, valid_rows],
     where padded_rows-32 < valid_rows <= padded_rows.
+    Optionally pass a distinct tiled BF16 low_wo tensor matching out in fixed
+    mode. The second tensor receives the BF16 remainder of the WO input.
     """
     rows = ((valid_rows + 31) // 32) * 32
     if start < 0 or valid_rows <= 0 or start + valid_rows > 1048576:
@@ -49,6 +52,15 @@ def run(
         raise ValueError((x.shape, out.shape, rows))
     if pages.shape[-1] % 8 or pages.shape[-1] * 128 < start + valid_rows:
         raise ValueError(pages.shape)
+    if low_wo is not None:
+        if (
+            not fixed
+            or tuple(low_wo.shape) != tuple(out.shape)
+            or low_wo.dtype != ttnn.bfloat16
+            or low_wo.layout != ttnn.TILE_LAYOUT
+            or low_wo.buffer_address() == out.buffer_address()
+        ):
+            raise ValueError("The WO residual needs fixed mode and a separate matching BF16 tiled output")
     if dynamic:
         if not wide or not fixed or grouped or pages.shape[-2] != 1 or pages.dtype != ttnn.int32:
             raise ValueError("Dynamic attention requires ungrouped fixed wide mode and one int32 control row")
@@ -76,6 +88,7 @@ def run(
             fixed,
             dynamic,
             poly_exp,
+            low_wo,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]
@@ -83,6 +96,8 @@ def run(
         fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
     cfg.enable_trisc2_rvv = True
+
+    output_tensors = [out] if low_wo is None else [out, low_wo]
 
     def stage(name, config, tensors):
         args = [t.buffer_address() for t in tensors]
@@ -100,17 +115,18 @@ def run(
             config,
             runtime,
             defines=([("INKLING_FIXED_SPLITS", "1")] if fixed else [])
-            + ([("INKLING_POLY_EXP", "1")] if poly_exp else []),
+            + ([("INKLING_POLY_EXP", "1")] if poly_exp else [])
+            + ([("INKLING_LOW_WO", "1")] if low_wo is not None else []),
         )
 
     desc = ttnn.ProgramDescriptor(
         kernels=[
             stage("reader", ttnn.ReaderConfigDescriptor(), [x, coeff, raw, pages, kv, profiles]),
-            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, out]),
+            stage("writer", ttnn.WriterConfigDescriptor(), [raw, kv, *output_tensors]),
             stage("compute", cfg, []),
         ],
         cbs=[buffer(cores, 16, ttnn.float32, 1), *attention_buffers(cores, fixed=fixed)],
         semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in (0, 1)],
     )
-    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, out], desc)
+    ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors], desc)
     return out

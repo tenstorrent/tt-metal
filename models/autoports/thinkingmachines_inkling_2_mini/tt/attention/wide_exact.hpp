@@ -116,7 +116,7 @@ inline void combine_ordered(
     for (unsigned i = 0; i < 32; ++i) {
         if (i >= t.rows) {
             for (unsigned j = 0; j < 128; j += lanes) {
-                bf16_store(out + offset(i, j), splat(0));
+                store_context(out + offset(i, j), splat(0), 4096);
             }
             continue;
         }
@@ -156,7 +156,7 @@ inline void combine_ordered(
             }
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
             bf16_store(state.gates + j, g);
-            bf16_store(out + offset(i, j), mul(mul(acc, inv), bf16_load(state.gates + j)));
+            store_context(out + offset(i, j), mul(mul(acc, inv), bf16_load(state.gates + j)), 4096);
         }
     }
 }

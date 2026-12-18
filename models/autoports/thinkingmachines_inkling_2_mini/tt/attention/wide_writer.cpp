@@ -11,6 +11,10 @@ void kernel_main() {
     const auto raw = TensorAccessor(a, get_arg_val<uint32_t>(4));
     const auto kv = TensorAccessor(b, get_arg_val<uint32_t>(5));
     const auto out = TensorAccessor(c, get_arg_val<uint32_t>(6));
+#ifdef INKLING_LOW_WO
+    constexpr auto low_args = TensorAccessorArgs<c.next_compile_time_args_offset()>();
+    const auto low = TensorAccessor(low_args, get_arg_val<uint32_t>(7));
+#endif
     auto p = params();
     DataflowBuffer meta(metadata);
     meta.wait_front(9);
@@ -52,10 +56,13 @@ void kernel_main() {
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {
         QueryTask t(p, task);
         DataflowBuffer cb(gated);
-        cb.wait_front(4);
+        cb.wait_front(output_tiles);
         for (unsigned j = 0; j < 4; ++j) {
             unsigned tile = (t.offset / 32) * 24 + t.head * 4 + j;
             noc_async_write(cb.get_read_ptr() + 2048 * j, out.get_noc_addr(tile), 2048);
+#ifdef INKLING_LOW_WO
+            noc_async_write(cb.get_read_ptr() + 2048 * (4 + j), low.get_noc_addr(tile), 2048);
+#endif
         }
         noc_async_write_barrier();
 #ifdef INKLING_ROW_STATS
@@ -68,7 +75,7 @@ void kernel_main() {
         noc_async_write_barrier();
         stats.pop_front(2);
 #endif
-        cb.pop_front(4);
+        cb.pop_front(output_tiles);
 #ifdef INKLING_PROFILE
         DataflowBuffer measured(23);
         measured.wait_front(1);

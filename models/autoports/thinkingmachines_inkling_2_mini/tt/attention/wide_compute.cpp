@@ -103,11 +103,11 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
         current.pop_front(4);
         meter.lap(8);
     }
-    result.reserve_back(4);
+    result.reserve_back(output_tiles);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     combine_ordered(p, t, context, src, reinterpret_cast<uint16_t*>(result.get_write_ptr() << 4));
 #endif
-    result.push_back(4);
+    result.push_back(output_tiles);
     storage.push_back(ordered_pages);
     storage.wait_front(ordered_pages);
     storage.pop_front(ordered_pages);
@@ -194,7 +194,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
     auto accumulated = acc.get_tile_address(0);
     auto denominator = sm.get_tile_address(0);
     auto maxima = peak.get_tile_address(0);
-    result.reserve_back(4);
+    result.reserve_back(output_tiles);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     finish(
         src,
@@ -207,7 +207,7 @@ __attribute__((noinline)) void attention(const Parameters& p, const QueryTask& t
 #ifdef INKLING_ROW_STATS
     stats.push_back(2);
 #endif
-    result.push_back(4);
+    result.push_back(output_tiles);
     finish_vectors();
     acc.pop_front(4);
     sm.pop_front(1);
