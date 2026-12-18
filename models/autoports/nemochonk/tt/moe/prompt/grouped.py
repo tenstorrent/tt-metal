@@ -15,7 +15,12 @@ HERE = Path(__file__).resolve().parent
 class Pipeline:
     partition = True
     stages = 0
-    pack_rows = False
+    pack_rows = None  # use packed writes on the 32-row partition only
+
+    @classmethod
+    def packed(cls, m):
+        return cls.partition and m == 32 if cls.pack_rows is None else cls.pack_rows
+
     group_rows = 32
     multicast = False
     ahead = 8
@@ -69,7 +74,7 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
                 ("MOE_AHEAD", str(Pipeline.ahead)),
                 ("MOE_ROTATE", str(Pipeline.rotate)),
                 ("MOE_ISSUE", str(Pipeline.issue)),
-                ("MOE_PACK_ROWS", str(int(Pipeline.pack_rows))),
+                ("MOE_PACK_ROWS", str(int(Pipeline.packed(group_rows)))),
                 ("MOE_STAGES", str(Pipeline.stages)),
                 ("MOE_MCAST", str(int(Pipeline.multicast))),
             ]

@@ -1,4 +1,4 @@
-Current item: Pipeline prompt latent normalization with the next window | Started 2026-12-18T06:46:32Z | Next: Check integrated defaults against fp32 and HTTP | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Measure packed prompt projections and eight-row fabric reads through vLLM | Started 2026-12-18T06:48:52Z | Next: Compare actual fp32 deltas and isolate bottlenecks | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -658,3 +658,5 @@ At 06:44 UTC, 1797576068-2e438dd497 B16 with pipeline, row activation, exact tai
 06:46 UTC. Estimate 0.16 h for two-window prompt tail. At 1797576170 L27 the final twelve 128-row stripes recur at 140 µs, normalization to expansion is ~50 µs, expansion to combine ~70 µs. Pipeline the next normalization during expansion and the next expansion during combine. At most 6 × 50 µs can be hidden on this tail, expect 150 µs per T2048 E with uneven arrivals (~67 ms at T32K). Preserve independent even/odd credits through every stage. No additional receive storage.
 
 1797576269 mixed head, protected V and ordered GDP only at layer 0, 32K prefix 7.1415 s. KL mean/p95 and top-1 short 0.002202/0.004356/98.13%, long 0.002771/0.006810/98.13%, agent 0.002143/0.008375/99.41%. Near mean bound on long and ~50% above best teacher KL, keep separate from schedule defaults until isolated gain. 1797576396 at 6adbf3b054 T2048 gate panels plus row pack 8186/8235/8044 µs at L5/14/27 vs 9105/9143/8908, ~0.40 s T32K if retained.
+
+06:48 UTC. 8fcf20e6c4 1797576493 helper pull bursts 1/4/8/16 gave 8163.0/7765.5/7601.7/7602.5 µs on T2048 L5. Identical tensors incl. T513, choose eight (699392 vs 786432 B max static CB and tied). Savings 561 µs vs ~450 µs prediction, 0.25 s projected 32K. T513 3573–3584 µs. About 0.11 h elapsed including queue. Enable packed writes on partitioned M32 and eight-row reads for T>256, measure HTTP cold latency. 1797576411 6adbf3b054 with prompt FP32 wide boundary short 0.002231/0.005557/99.17%, long 0.002764/0.008810/99.17% at 7.077 s. Testing BF16 prompt boundary on same schedule for comparison.

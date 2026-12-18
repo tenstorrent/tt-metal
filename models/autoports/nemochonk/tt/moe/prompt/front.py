@@ -24,7 +24,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 class Prompt:
     pair_tail = False
-    pull_rows = 1
+    pull_rows = 8
     gate_panels = True
     share_tiles = False
     overlap_sum = True
