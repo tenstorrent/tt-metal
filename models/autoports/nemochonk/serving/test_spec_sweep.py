@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only checks of cold sweep geometry and replay projections."""
 
+import io
 import json
+import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from .prefix_projection import estimate, replay
 from .spec_sweep import intervals, memory, plan
@@ -26,6 +31,64 @@ class SpecSweep(unittest.TestCase):
             for row in profile["points"]:
                 self.assertLessEqual(row["minimum_kv_bytes_per_chip"], profile["kv_bytes_per_chip"])
                 self.assertLessEqual(row["length"] + row["outputs"], profile["context"])
+
+    def test_dual_layout(self):
+        from ..tt.cache_size import CacheSize
+        from .adapter import split_experts, verify_split
+
+        model = SimpleNamespace()
+        moe = SimpleNamespace(half_row=False, bank_mode=None)
+        pipe = SimpleNamespace(partition=True, small_groups=32, group_rows=32, pairs=0, block=0)
+        prompt = SimpleNamespace(projection_ahead=4)
+        split_experts(model, moe, pipe, prompt, bf16_million=True)
+        self.assertTrue(model.bf16_million and moe.dual and moe.fast_dual and pipe.fast_dual)
+        self.assertEqual((moe.dual_phases, pipe.phases), (2, 2))
+        model.pattern = "E" * 28 + "*" * 8
+        model.layers = [SimpleNamespace(dual=True, input_groups=True) for _ in model.pattern]
+        for bf16 in (False, True):
+            arena = CacheSize(1048576, 1, bf16_million=bf16)
+            shape = (arena.slots, 512) if bf16 else (arena.slots // 2, 272)
+            cache = {
+                i: (SimpleNamespace(shape=shape), SimpleNamespace(shape=(arena.slots, 128)), 32) for i in range(28, 36)
+            }
+            verify_split(model, cache, arena, arena.slots)
+            with self.assertRaises(ValueError):
+                verify_split(model, cache, arena, arena.slots - 32)
+            cache[32][0].shape = (1, 2)
+            with self.assertRaises(ValueError):
+                verify_split(model, cache, arena, arena.slots)
+        pipe.group_rows = 16
+        with self.assertRaises(ValueError):
+            split_experts(model, moe, pipe, prompt, bf16_million=False)
+
+    def test_split_launch(self):
+        from . import launch, spec_sweep
+
+        args = ["--dual", "--bf16-million", "--profile", "million"]
+        with (
+            patch.object(sys, "argv", ["spec_sweep", "unused", "--dry-run", *args]),
+            redirect_stdout(io.StringIO()) as stream,
+        ):
+            spec_sweep.main()
+        profile = json.loads(stream.getvalue())
+        self.assertEqual(profile["kv_bytes_per_chip"], 1048608 * 10240)
+        self.assertEqual(profile["points"][0]["minimum_kv_bytes_per_chip"], profile["kv_bytes_per_chip"])
+        self.assertEqual((profile["expert_tile_bytes"], profile["kv_precision"]), (896, "BF16"))
+        self.assertEqual(plan("million", dual=True)["kv_bytes_per_chip"], 1048608 * 6400)
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as model:
+            for name in ("params.json", "tekken.json"):
+                (Path(model) / name).touch()
+            options = launch.options(["--path", model, *profile["flags"]])
+            env, _ = launch.command(options, tmp)
+            self.assertEqual((env["NEMO_DUAL"], env["NEMO_BF16_MILLION"]), ("1", "1"))
+        for bad in (
+            ["--bf16-million"],
+            ["--dual", "--bf16-million"],
+            ["--dual", "--standin"],
+            ["--dual", "--bf16-million", "--users", "1", "--kv-tokens", "1049600"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launch.options(bad)
 
     def test_allocator_and_intervals(self):
         with TemporaryDirectory() as tmp:

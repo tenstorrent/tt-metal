@@ -77,7 +77,7 @@ def unique_experts(routes, length):
     return sum(layer.unique().numel() for layer in routes.unbind(1))
 
 
-def roofline(length, hits=None, *, context=None, compact=False, head_precision="bf16", bfp8_w1=False):
+def roofline(length, hits=None, *, context=None, compact=False, head_precision="bf16", bfp8_w1=False, dual=False):
     # B1 uses exactly ten experts per layer, independent of their IDs.
     ids = torch.arange(10).view(1, 1, 1, 10).expand(1, floors.MOE, 1, 10)
     # The device page table rounds up to 1024 tokens. Match tt.bench
@@ -86,8 +86,14 @@ def roofline(length, hits=None, *, context=None, compact=False, head_precision="
     prefill_shards = 4 if capacity >= 32768 else 1
     decode_shards = 4 if capacity >= 262144 and length >= 65535 else 1
     vocab = {"bf16": 0, "bfp8": 65536, "mixed": 216 * 32 * 8}[head_precision]
+    expert_bytes = (896 if dual else 1088) / 1024
     parts = floors.decode(
-        ids, length, bfp8_vocab=vocab, cache_bytes=17 / 16 if compact else 2, index_shards=decode_shards
+        ids,
+        length,
+        expert_bytes=expert_bytes,
+        bfp8_vocab=vocab,
+        cache_bytes=17 / 16 if compact else 2,
+        index_shards=decode_shards,
     )
     # The prompt reader consumes the BF16 shadow. Only B1 decode
     # transfers native BFP8_B W1. Keep the full fixed prompt cost below.
@@ -99,7 +105,7 @@ def roofline(length, hits=None, *, context=None, compact=False, head_precision="
         n for name, n in parts.items() if name not in {"routed FFN", "GDP state", "DSA KV", "indexer keys", "embedding"}
     )
     fixed += 2 * floors.H * length // floors.TP
-    per_expert = floors.EXPERT * 17 / 16
+    per_expert = floors.EXPERT * expert_bytes
     minimum = floors.MOE * 10
     maximum = floors.MOE * min(length * 10, 512)
     if hits is not None and (not hits or any(not minimum <= n <= maximum for n in hits)):
@@ -136,7 +142,10 @@ def report(row, limits, hits=None):
     }
     if row["users"] != 1:
         return result
-    compact = bool(row.get("kv_tokens")) and CacheSize(row["kv_tokens"], row.get("capacity", 1)).compact
+    compact = (
+        bool(row.get("kv_tokens"))
+        and CacheSize(row["kv_tokens"], row.get("capacity", 1), bf16_million=row.get("bf16_million", False)).compact
+    )
     roof = roofline(
         length,
         hits,
@@ -144,6 +153,7 @@ def report(row, limits, hits=None):
         compact=compact,
         head_precision=row.get("head_precision", "bf16"),
         bfp8_w1=row.get("bfp8_w1", False),
+        dual=row.get("dual", False),
     )
     result.update(floor=roof, decode_share=roof["decode_ms"] / row["mean_step_ms"])
     for key in ("ttft_s", "ttft_lower_s", "ttft_max_union_s"):

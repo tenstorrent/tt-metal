@@ -24,6 +24,14 @@ TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 def interleave_options(parser):
     parser.add_argument(
+        "--dual", action=argparse.BooleanOptionalAction, help="Split routed expert tiles into BFP4_B and BFP2_B"
+    )
+    parser.add_argument(
+        "--bf16-million",
+        action=argparse.BooleanOptionalAction,
+        help="Use BF16 KV for a single million-token sequence with --dual",
+    )
+    parser.add_argument(
         "--pack-gdp",
         action=argparse.BooleanOptionalAction,
         help="Share GDP projections across sixteen independent cold segments",
@@ -122,6 +130,10 @@ def options(argv=None):
         parser.error(
             f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
         )
+    if args.dual and args.standin:
+        parser.error("--dual requires the real model")
+    if args.bf16_million and not args.dual:
+        parser.error("--bf16-million requires --dual")
     if args.pack_gdp and args.pack_prefill != 16:
         parser.error("--pack-gdp needs --pack-prefill 16")
     if args.pack_mixed and not args.pack_prefill:
@@ -177,7 +189,9 @@ def options(argv=None):
     if args.prefix_slots and args.standin:
         parser.error("Prefix snapshots require the full model")
     try:
-        CacheSize(args.kv_tokens, args.users).check_prefix(args.prefix_slots, args.chunk)
+        CacheSize(args.kv_tokens, args.users, bf16_million=bool(args.bf16_million)).check_prefix(
+            args.prefix_slots, args.chunk
+        )
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -208,6 +222,8 @@ def command(args, directory):
         "NEMO_REPLAY_GENERATED": str(int(not args.no_replay_generated)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
+        "NEMO_DUAL": str(int(bool(args.dual))),
+        "NEMO_BF16_MILLION": str(int(bool(args.bf16_million))),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PACK_GDP": str(int(bool(args.pack_gdp))),
         "NEMO_PACK_MIXED": str(int(bool(args.pack_mixed))),

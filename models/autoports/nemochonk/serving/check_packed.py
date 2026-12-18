@@ -94,7 +94,7 @@ def main():
     args = p.parse_args()
     if args.trace_bytes is None and not (args.prefill_1024 or args.prefill_4096) and args.chunk < 4096:
         args.trace_bytes = WIDE_TRACE_BYTES if args.pack_prefill == 16 else 128000000
-    profile = plan("standard")
+    profile = plan("standard", dual=bool(args.dual))
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]
     if args.pack_prefill == 8:
         # Keep the full B16 server, context and KV pool. Add the middle

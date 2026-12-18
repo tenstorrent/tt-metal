@@ -8,7 +8,46 @@ from pathlib import Path
 
 import torch
 
-from ..tt.cache_size import default_tokens
+from ..tt.cache_size import CacheSize, default_tokens
+
+
+def split_experts(model, moe, pipeline, prompt, *, bf16_million):
+    # A server worker owns a single model. Set these before constructing
+    # its layers so prompt, single-user and batched decode agree on layout.
+    if moe.half_row or moe.bank_mode not in (None, 0, 1):
+        raise ValueError("Split experts require the full activation row and conventional bank assignment")
+    if not (
+        pipeline.partition
+        and pipeline.small_groups == pipeline.group_rows == 32
+        and prompt.projection_ahead == 4
+        and not (pipeline.pairs or pipeline.block)
+    ):
+        raise ValueError("Split prefill needs 32-row partition groups and four projection panels")
+    model.bf16_million = bf16_million
+    moe.dual = True
+    moe.dual_phases = pipeline.phases = 2
+    moe.fast_dual = pipeline.fast_dual = True
+
+
+def verify_split(model, cache, arena, slots):
+    """Check the actual data layout, including the plugin's guard pages."""
+    if slots != arena.slots:
+        raise ValueError(f"Expected {arena.slots} KV slots including guards, got {slots}")
+    expected = (slots // 2, 272) if arena.compact else (slots, 512)
+    experts = attention = 0
+    for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True)):
+        if kind == "E":
+            if not (layer.dual and layer.input_groups):
+                raise ValueError(f"Missing split expert storage at layer {i}")
+            experts += 1
+        elif kind == "*":
+            kv, index, _ = cache[i]
+            if tuple(kv.shape) != expected or tuple(index.shape) != (slots, 128):
+                raise ValueError(f"Unexpected attention cache shape at layer {i}")
+            attention += 1
+    if (experts, attention) != (28, 8):
+        raise ValueError("Incomplete split or attention layer coverage")
+    print("Split experts verified, bytes per tile", 896, "KV bytes per chip", arena.kv_bytes, flush=True)
 
 
 class NemoChonkForCausalLM:
@@ -55,6 +94,14 @@ class NemoChonkForCausalLM:
         else:
             from ..tt.generator import Generator
 
+            if os.getenv("NEMO_DUAL") == "1":
+                from ..tt.model import Model
+                from ..tt.moe import MoE
+                from ..tt.moe.prompt.front import Prompt
+                from ..tt.moe.prompt.grouped import Pipeline
+
+                split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+
         cache_dir = os.getenv("NEMO_CACHE_DIR") if os.getenv("NEMO_STANDIN") != "1" else None
         pack = int(os.getenv("NEMO_PACK_PREFILL", "0"))
         generator = Generator(
@@ -98,6 +145,11 @@ class NemoChonkForCausalLM:
             raise ValueError(f"Unexpected KV spec {shape}")
         # The backend allocates only DSA layers and its own recurrent state.
         self.cache = self.generator.allocate_kv_cache(pages, block_size)
+        if os.getenv("NEMO_DUAL") == "1":
+            arena = CacheSize(
+                int(os.environ["NEMO_KV_TOKENS"]), self.capacity, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1"
+            )
+            verify_split(self.generator.model, self.cache, arena, pages * block_size)
         if self.prefix_slots:
             import vllm_tt_plugin
 

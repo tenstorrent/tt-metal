@@ -19,6 +19,11 @@ def default_tokens(users, context):
 class CacheSize:
     requested: int
     users: int
+    bf16_million: bool = False
+
+    def __post_init__(self):
+        if self.bf16_million and not (self.users == 1 and 1048576 <= self.slots <= 1049600):
+            raise ValueError("Million-token BF16 KV needs one user and 1048576–1049600 physical slots")
 
     @property
     def slots(self):
@@ -27,7 +32,7 @@ class CacheSize:
 
     @property
     def compact(self):
-        return self.slots > BF16_SLOTS
+        return self.slots > BF16_SLOTS and not self.bf16_million
 
     @property
     def bytes_per_token(self):

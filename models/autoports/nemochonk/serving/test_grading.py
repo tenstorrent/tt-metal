@@ -57,6 +57,15 @@ class TestGrading(unittest.TestCase):
         self.assertAlmostEqual(control["decode_ms"] - native["decode_ms"], 0.16128)
         self.assertAlmostEqual(control["ttft_lower_s"] - native["ttft_lower_s"], 0.00016128)
 
+    def test_split_expert_bytes(self):
+        from .. import floors
+
+        control, split = (roofline(128, [280], dual=dual) for dual in (False, True))
+        saving = floors.EXPERT * 280 * (1088 - 896) / 1024 / floors.BANDWIDTH
+        self.assertAlmostEqual(control["decode_ms"] - split["decode_ms"], 1000 * saving)
+        self.assertAlmostEqual(control["ttft_lower_s"] - split["ttft_lower_s"], 2 * saving)
+        self.assertEqual(control["fpu_s"], split["fpu_s"])
+
     def test_prompt_routes(self):
         ids = torch.arange(10).view(1, 1, 10).expand(128, 28, 10).clone()
         self.assertEqual(unique_experts(ids, 128), 280)

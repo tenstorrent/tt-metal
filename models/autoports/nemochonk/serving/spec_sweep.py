@@ -18,7 +18,9 @@ OUTPUTS = 128
 LIMIT = 1048576
 
 
-def plan(profile):
+def plan(profile, *, dual=False, bf16_million=False):
+    if bf16_million and not dual:
+        raise ValueError("--bf16-million requires split experts")
     short = [n for n in SPEC["decode_contexts"] if n < LIMIT]
     if profile == "standard":
         lengths = sorted((set(SPEC["prefill_lengths"]) | set(short) | {2048, 8192}) - {LIMIT})
@@ -33,8 +35,8 @@ def plan(profile):
         points = [(1, LIMIT - OUTPUTS, 1)]
     else:
         raise ValueError(profile)
-    arena = CacheSize(users * context, users)
-    if arena.compact != (profile == "million"):
+    arena = CacheSize(users * context, users, bf16_million=bf16_million)
+    if arena.compact != (profile == "million" and not bf16_million):
         raise ValueError("Profile does not fit the intended KV precision")
     cases = []
     for batch, n, repeats in points:
@@ -54,6 +56,9 @@ def plan(profile):
         profile=profile,
         users=users,
         context=context,
+        dual=dual,
+        bf16_million=bf16_million,
+        expert_tile_bytes=896 if dual else 1088,
         kv_tokens=arena.requested,
         physical_slots=arena.slots,
         kv_bytes_per_chip=arena.kv_bytes,
@@ -130,7 +135,10 @@ def main():
     p.add_argument("--dry-run", action="store_true")
     ring_option(p)
     args = p.parse_args()
-    profile = plan(args.profile)
+    try:
+        profile = plan(args.profile, dual=bool(args.dual), bf16_million=bool(args.bf16_million))
+    except ValueError as exc:
+        p.error(str(exc))
     args.users = profile["users"]
     args.context = profile["context"]
     args.kv_tokens = profile["kv_tokens"]
