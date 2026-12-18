@@ -1,4 +1,4 @@
-Current item: reduce decode TP exchange latency with independent phase storage | started 2026-12-18 19:28:24 UTC | next: test distribution exactness and 32K precision | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: check relative queries and SiTU on 32K continuation | started 2026-12-18 19:30:37 UTC | next: time distributed row exchange and isolated controller variants | latest B1 32768 DRAM utilization: 43.21% at 32a3c87bc37 precision probe
 
 # Inkling 2 Mini on QB2
 
@@ -13,30 +13,30 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 19:19:46 UTC
+## Run cost at 2026-12-18 19:30:37 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$372.0540 API-equivalent · 695,898,401 tokens
+$378.3552 API-equivalent · 707,606,818 tokens
 
-3.9543 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+4.1352 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 689206292 | 683609708 | 0 | 1318396 | 690524688 | 370.9524 | 18.5158 |
-| gpt-6.2-sol | 5341715 | 5211477 | 0 | 31998 | 5373713 | 1.1016 | 0.3533 |
-| Total (elapsed) | 694548007 | 688821185 | 0 | 1350394 | 695898401 | 372.0540 | 3.9543 |
+| gpt-6.3-astra | 699943003 | 694236431 | 0 | 1343642 | 701286645 | 377.0928 | 19.2508 |
+| gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
+| Total (elapsed) | 706226869 | 700377724 | 0 | 1379949 | 707606818 | 378.3552 | 4.1352 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 262024435 | 259738057 | 0 | 476687 | 262501122 | 141.2537 | 3.9543 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 167424927 | 166053890 | 0 | 352662 | 167777589 | 91.4963 | 3.9030 |
+| main | 269254892 | 266865130 | 0 | 499745 | 269754637 | 145.8539 | 4.1352 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 169731575 | 168357415 | 0 | 353696 | 170085271 | 92.4841 | 4.1285 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 145913065 | 144820552 | 0 | 297591 | 146210656 | 78.5720 | 3.7598 |
-| 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 721560 | 705578 | 0 | 4118 | 725678 | 0.1437 | 0.1729 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 3.9299 |
-| Total (elapsed) | 694548007 | 688821185 | 0 | 1350394 | 695898401 | 372.0540 | 3.9543 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 147112671 | 146016677 | 0 | 298745 | 147411416 | 79.1244 | 3.9133 |
+| 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.1049 |
+| Total (elapsed) | 706226869 | 700377724 | 0 | 1379949 | 707606818 | 378.3552 | 4.1352 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -136,8 +136,10 @@ $372.0540 API-equivalent · 695,898,401 tokens
 | reuse attention reduction factors and time decode stages | 5313866 | 5274244 | 0 | 12491 | 5326357 | 2.8645 | 0.0300 |
 | combine the two controller gates and output norm in one pass | 5914900 | 5874420 | 0 | 9891 | 5924791 | 3.0264 | 0.0342 |
 | implement server-side teacher forcing for recorded SWE turns | 8896205 | 8749975 | 0 | 25737 | 8921942 | 5.5046 | 0.0916 |
-| time cached suffixes with real expert unions | 90672 | 90196 | 0 | 51 | 90723 | 0.0419 | 0.0000 |
-| Total (elapsed) | 694548007 | 688821185 | 0 | 1350394 | 695898401 | 372.0540 | 3.9543 |
+| time cached suffixes with real expert unions | 2339485 | 2289738 | 0 | 7833 | 2347318 | 1.5335 | 0.0598 |
+| shard prefill residual and controller rows across four chips | 6216084 | 6164023 | 0 | 14457 | 6230541 | 3.3097 | 0.0843 |
+| reduce decode TP exchange latency with independent phase storage | 3213965 | 3192974 | 0 | 7316 | 3221281 | 1.4999 | 0.0368 |
+| Total (elapsed) | 706226869 | 700377724 | 0 | 1379949 | 707606818 | 378.3552 | 4.1352 |
 
 <!-- /measured-costs -->
 
@@ -1234,3 +1236,24 @@ The initial exchange and probe took 0.07 h through offline compilation, includin
 ### Independent decode exchange buffers
 
 aa4ffc3bc4c is the first distributed prefill candidate. The next independent item has a 0.10 h implementation estimate plus 0.04 device h. At e30da49c7d, the two-phase exchange took 21.056 / 64.447 µs at B1 / B16 including read, copy and write. Full decode at 6b2e9b058a used ~21 and ~96 µs per pair of reductions including convolution. Separate the two transport buffers so a late peer cannot overwrite live data and the second cross-chip rendezvous can be removed. This costs another 18 KiB per transport worker at B1, 288 KiB at B16. Try 4 KiB packets with eight independent packet headers. Per link and direction the second change reduces direct and relay packets per phase from 5 to 3 at B1 and 54 to 27 at B16. Saving a microsecond per phase is 96 µs per step. Check changed inputs on trace replay and the complete layer independently.
+
+### Served SWE-bench Verified checkpoint at 4b7a2a12817
+
+The server drained and exited cleanly. Engineering smoke test only. Harbor completed both tasks with no trial errors. **Raw 2/2, audited 2/2 (100%, Wilson 95% interval 34.24–100%)**, compared with [the model card's 79.2%](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/5703cc202c340ac1bfcaa761345d5fd4cfc1d21c/README.md) on the full 500. Each of the two represented difficulty groups had one solve (20.65–100% individually). This sample is too small to establish a difference.
+
+| Task | Difficulty | Reward | Replies | Tool calls | Generated tokens | Largest prompt |
+|---|---|---:|---:|---:|---:|---:|
+| psf__requests-1142 | <15 min | 1 | 64 | 64 | 37,844 | 93,223 |
+| pydata__xarray-3993 | 1–4 h | 1 | 75 | 76 | 20,308 | 68,856 |
+
+The requests trajectory used loopback and example URLs for tests. The xarray trajectory searched local Git history and inspected an earlier two-file diff. Eight subjects contained no target issue ID. The four-file working diff shared one path and only one of its 49 distinct nonempty added lines with that diff. The history lookup is a caveat. No evidence of fetching or copying an upstream fix or installing a solved release on either task. Zero reply scan flags, malformed tool arguments, cap hits, adjacent repeated-line bursts, exactly repeated commands or replacement characters. Both progressed through editing, running tests and submitting. The audit decisions are saved with the private run artifacts.
+
+Pinned Verified revision 2, Harbor 0.29.0, mini-swe-agent 2.4.6, Bash-only agent with network access, temperature 1, top-p 1, top-k 0, min-p 0, high reasoning, 8192 output tokens per call, 250 turns and 3000 s agent time per task. One active trial at a time. These two predetermined tasks, agent version, local template and parser, inference arithmetic, caps and environment are specific to this run. The card specifies bash only and does not establish equivalence of the other details.
+
+Wall time 0.4070 h (1465.22 s), 39.69 output tokens/s aggregate including tests, setup and tool time. The planning estimate was 0.0969 model h. Engine histograms agree with all 139 replies and 58,013 post-first-token intervals. Mean TTFT 1.8611 s, 77.23 output tokens/s per user during decode. The nonstreaming client cannot measure first-byte streaming latency. Of 6,482,810 prompt tokens, 6,312,320 were cache hits (97.37%) and 170,490 were actually processed. Zero preemptions. Per-request prefill time share 24.75%. Worker counters reported **0 host samples out of 58,152 steps**, all full-distribution device samples. The usage and ID lengths match for all 139 replay records. Maximum generated length 3743. The complete server job including parameter tests, controls and timing took 0.6654 h.
+
+### Initial relative and activation precision results
+
+4becb24b9b2 took 0.021 h through compilation and hooks for the two exchange options. Both transport RISCs passed offline compilation.
+
+32a3c87bc37, 0.0135 device h. With all six corrections, two-term relative query and rational SiTU, short mean KL 0.010083, p95 0.023677, 97.65% top-1 on 553 scored positions. The initial 128 still have 0.032876 / 0.112314 / 92.19%. Matched short tail on the 436 positions also used for long measurements 0.005212 / 0.016441 / 99.08%. On synthetic shared history, without the B1-only schedule, B1 at 128 / 32768 took 11.9676 / 12.9651 ms, 41.85 / 43.21% DRAM, B16 took 46.6377 / 60.5710 ms, 34.15 / 42.12%. These timings include the precision changes together. Test the additional early KV precision against the same continuation.
