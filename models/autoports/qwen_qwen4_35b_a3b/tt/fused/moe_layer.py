@@ -359,6 +359,7 @@ class MoeLayer:
     def __init__(self, shared, L, li, B, hin, hout, forced_ids=None, R=3, KB=16, NBLK=8, DEPTH=1):
         from tt.weights import load_hc, load_moe
 
+        R = int(os.environ.get("MOE_R", R))  # expert cores per DRAM bank
         md = shared.md
         self.md = md
         hcw = load_hc(L, f"layers.{li}.mlp_hyper_connection.", f"L{li}.mlp_hc")
