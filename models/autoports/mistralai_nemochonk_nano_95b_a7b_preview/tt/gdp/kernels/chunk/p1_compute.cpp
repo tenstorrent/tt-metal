@@ -37,46 +37,27 @@ void kernel_main() {
     for (uint32_t it = 0; it < items; ++it) {
         {
         DeviceZoneScopedN("c1-gate");
-        // ---- gates: G, Gamma = exp(G), ratn = -exp(G_L - G), GLI = exp(G_L) I; B_j (beta broadcast); Dt
-        cb_wait_front(cb_ga, 2);
-        cb_wait_front(cb_sel, 4);
-        cumulative_decay(cb_ga, 0, cb_sel, 0, cb_c, cb_tmp, cb_gs);
+        // ---- gates (reader: exact G tiles, beta broadcast): G, Gamma = exp(G), ratn = -exp(G_L - G),
+        // GLI = exp(G_L) I -> cb_g; Dt -> cb_d
+        cb_wait_front(cb_gx, 3);
         acq();
-        mm_init(cb_ga, cb_sel);
-        for (uint32_t j = 0; j < 3; ++j) {
-            matmul_tiles(cb_ga, cb_sel, 1, 1 + j, j);
-        }
-        commit(3);
-        packn(cb_b, 0, 3);
-        rel();
-        cb_wait_front(cb_gs, 1);
-        acq();
-        mm_init(cb_c, cb_gs);
-        matmul_tiles(cb_c, cb_gs, C_R31, 0, 1);  // G_L everywhere
-        matmul_tiles(cb_c, cb_gs, C_R31, 0, 2);
-        cp_init(cb_gs);
-        copy_tile(cb_gs, 0, 0);
-        copy_tile(cb_gs, 0, 3);
-        sexp(0);                // Gamma
-        rsub(cb_gs, 0, 1);      // G - G_L
-        smul(1, F_MINUS1);      // G_L - G
-        sexp(1);
-        smul(1, F_MINUS1);      // ratn
+        cp_init(cb_gx);
+        copy_tile(cb_gx, 0, 0);  // G
+        copy_tile(cb_gx, 0, 1);
+        copy_tile(cb_gx, 2, 2);  // G_L
+        copy_tile(cb_gx, 2, 3);
+        sexp(1);                 // Gamma
+        sub_binary_tile_init();
+        sub_binary_tile(2, 0, 2);  // G_L - G
         sexp(2);
-        rmul(cb_c, C_I, 2);     // GLI
+        smul(2, F_MINUS1);       // ratn
+        sexp(3);
+        rmul(cb_c, C_I, 3);      // GLI
         commit(4);
-        cb_reserve_back(cb_g, 4);
-        pack1(cb_g, 3);
-        pack1(cb_g, 0);
-        pack1(cb_g, 1);
-        pack1(cb_g, 2);
-        cb_push_back(cb_g, 4);
+        packn(cb_g, 0, 4);
         rel();
-        decay_matrix(cb_gs, cb_c, cb_gt, cb_d);
-        cb_pop_front(cb_gs, 1);
-        cb_pop_front(cb_ga, 2);
-        cb_pop_front(cb_sel, 4);
-
+        decay_matrix(cb_gx, cb_c, cb_d);
+        cb_pop_front(cb_gx, 3);
         }
         {
         DeviceZoneScopedN("c1-norm");

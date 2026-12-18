@@ -139,46 +139,25 @@ ALWI void trunc_tf32(uint32_t d) {
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gc_trunc_tf32<8>, d, VectorMode::RC)));
 }
 
-// Gates of one (head, chunk): cb_ga tile 0 = log decay at column `col` of each token row; cb_sel tile 0 = the
-// selector of that column. Produces cb_gs (1): G[t, *] = chunk-local cumulative log decay of token t.
-ALWI void cumulative_decay(uint32_t cb_ga, uint32_t ga_i, uint32_t cb_sel, uint32_t sel_i, uint32_t cb_c,
-                           uint32_t cb_tmp, uint32_t cb_gs) {
+// Dt[t, t'] = exp(G_t - G_t') for t' <= t, else 0 -> cb_d (1, tf32-rounded), from the reader's exact gate tiles
+// (cb_gx, UnpackToDestFp32, waited: G by row, G by column); every step on the SFPU in fp32.
+ALWI void decay_matrix(uint32_t cb_gx, uint32_t cb_c, uint32_t cb_d) {
     acq();
-    mm_init(cb_ga, cb_sel);
-    matmul_tiles(cb_ga, cb_sel, ga_i, sel_i, 0);
-    commit(1);
-    packn(cb_tmp, 0, 1);
-    rel();
-    cb_wait_front(cb_tmp, 1);
-    acq();
-    mm_init(cb_c, cb_tmp);
-    matmul_tiles(cb_c, cb_tmp, C_TRIL, 0, 0);
-    commit(1);
-    packn(cb_gs, 0, 1);
-    rel();
-    cb_pop_front(cb_tmp, 1);
-}
-
-// Dt[t, t'] = exp(G_t - G_t') for t' <= t, else 0 -> cb_d; uses cb_gs (G, waited) and cb_gt (scratch, 1).
-ALWI void decay_matrix(uint32_t cb_gs, uint32_t cb_c, uint32_t cb_gt, uint32_t cb_d) {
-    acq();
-    reconfig_data_format_srca(cb_gs);
-    transpose_init(cb_gs);
-    transpose_tile(cb_gs, 0, 0);
-    commit();
-    packn(cb_gt, 0, 1);
-    rel();
-    cb_wait_front(cb_gt, 1);
-    acq();
-    esub_init(cb_gs, cb_gt);
-    sub_tiles(cb_gs, cb_gt, 0, 0, 0);
-    rmul(cb_c, C_TRIL, 0);
+    cp_init(cb_gx);
+    copy_tile(cb_gx, 0, 0);
+    copy_tile(cb_gx, 1, 1);
+    sub_binary_tile_init();
+    sub_binary_tile(0, 1, 0);
+    cp_init(cb_c);
+    copy_tile(cb_c, C_TRIL, 1);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);  // upper triangle -> 0 before the exp (no overflow)
     sexp(0);
-    rmul(cb_c, C_TRIL, 0);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
     commit(1);
     packn(cb_d, 0, 1);
     rel();
-    cb_pop_front(cb_gt, 1);
 }
 
 // Row l2 normalization of n row blocks of 4 tiles (cb_in, bf16, waited, tiles b*4+kt) -> cb_out (fp32, 4n tiles),

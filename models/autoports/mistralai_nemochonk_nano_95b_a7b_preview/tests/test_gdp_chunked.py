@@ -29,6 +29,8 @@ def inputs(T, seed):
     v = (0.5 * torch.randn(T, 3, H6, 64, generator=g)).bfloat16().float()
     rate = torch.tensor([0.002, 0.01, 0.03, 0.08, 0.2, 0.5])  # per head: slow .. fast decay
     glog = -(rate[None, :] * torch.rand(T, H6, generator=g) * 2)
+    # decay spikes as in real layers (log decay down to -4e4: the state is wiped)
+    glog = torch.where(torch.rand(T, H6, generator=g) < 0.02, torch.full_like(glog, -4e4), glog)
     beta = torch.sigmoid(torch.randn(T, 3, H6, generator=g))
     return q, k, v, glog, beta
 

@@ -5,12 +5,12 @@ namespace gcb {
 // phase 1 (transfer pairs) and phase 3 (outputs)
 constexpr uint32_t cb_k = 0;      // bf16 12: K rows of the chunk, tile j*4+kt
 constexpr uint32_t cb_v = 1;      // bf16 6: V, tile j*2+vt
-constexpr uint32_t cb_ga = 2;     // fp32: log-decay tile (p1: + beta tile)
+constexpr uint32_t cb_ga = 2;     // fp32: reader scratch (the raw g and beta tiles)
 constexpr uint32_t cb_sel = 3;    // fp32: column selectors (p1: E_h, E_{8+h}, E_{14+h}, E_{20+h}; p3: E_h)
 constexpr uint32_t cb_c = 4;      // fp32 5: constants (chunk_compute.h C_*)
 constexpr uint32_t cb_gs = 5;     // fp32 1: G
 constexpr uint32_t cb_g = 6;      // fp32 4: G, Gamma, ratn, GLI (p3: Gamma)
-constexpr uint32_t cb_b = 7;      // fp32 3: beta_j broadcast along rows
+constexpr uint32_t cb_b = 7;      // fp32 3 (reader): beta_j broadcast along rows, tf32-rounded
 constexpr uint32_t cb_d = 8;      // fp32 1: Dt
 constexpr uint32_t cb_kn = 9;     // fp32 12: normalized K
 constexpr uint32_t cb_kt = 10;    // fp32 12: transposed tiles
@@ -29,6 +29,7 @@ constexpr uint32_t cb_uo = 25;    // fp32 6: U0 (out)
 constexpr uint32_t cb_rs = 26;    // fp32 1
 constexpr uint32_t cb_q = 27;     // bf16 4: Q rows (p3)
 constexpr uint32_t cb_sc = 28;    // fp32 8 UnpackToDestFp32: S^T at the chunk start (p3)
+constexpr uint32_t cb_gx = 29;    // fp32 3 UnpackToDestFp32 (reader): G_t by row, G_t' by column, G_L (chunk_dm.h)
 // phase 2 (scan)
 constexpr uint32_t cb_s = 0;      // fp32 4 UnpackToDestFp32: S^T column vt (exact)
 constexpr uint32_t cb_ain = 1;    // fp32 16: A

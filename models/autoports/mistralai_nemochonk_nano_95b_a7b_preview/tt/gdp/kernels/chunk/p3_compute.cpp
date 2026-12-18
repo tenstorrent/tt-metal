@@ -12,21 +12,16 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_k, cb_c, cb_kn);
     cb_wait_front(cb_c, N_CONST);
     for (uint32_t it = 0; it < items; ++it) {
-        cb_wait_front(cb_ga, 1);
-        cb_wait_front(cb_sel, 1);
-        cumulative_decay(cb_ga, 0, cb_sel, 0, cb_c, cb_tmp, cb_gs);
-        cb_pop_front(cb_ga, 1);
-        cb_pop_front(cb_sel, 1);
-        cb_wait_front(cb_gs, 1);
+        cb_wait_front(cb_gx, 3);
         acq();
-        cp_init(cb_gs);
-        copy_tile(cb_gs, 0, 0);
+        cp_init(cb_gx);
+        copy_tile(cb_gx, 0, 0);
         sexp(0);
         commit(1);
         packn(cb_g, 0, 1);
         rel();
-        decay_matrix(cb_gs, cb_c, cb_gt, cb_d);
-        cb_pop_front(cb_gs, 1);
+        decay_matrix(cb_gx, cb_c, cb_d);
+        cb_pop_front(cb_gx, 3);
 
         cb_wait_front(cb_k, 12);
         l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);

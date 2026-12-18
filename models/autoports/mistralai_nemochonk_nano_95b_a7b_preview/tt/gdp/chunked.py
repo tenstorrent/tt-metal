@@ -26,16 +26,17 @@ TB = {FP: 4096, BF: 2048}
 WY_TILES, SC_TILES = 42, 8
 
 # (id, dtype, pages, unpack-to-dest fp32)
-P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 4), (3, FP, 8), (4, FP, 5), (5, FP, 1), (6, FP, 4), (7, FP, 3),
+P1_CBS = [(0, BF, 24), (1, BF, 12), (2, FP, 2), (4, FP, 5), (6, FP, 4), (7, FP, 6),
           (8, FP, 1), (9, FP, 12), (10, FP, 12), (11, FP, 9), (12, FP, 9), (13, FP, 9), (14, FP, 9), (15, FP, 12),
-          (16, FP, 6), (17, FP, 12), (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4), (23, FP, 1),
-          (24, FP, 12), (25, FP, 6), (26, FP, 1)]
+          (16, FP, 6), (17, FP, 12), (18, FP, 6), (19, FP, 16), (20, FP, 8), (21, FP, 4), (22, FP, 4),
+          (24, FP, 12), (25, FP, 6), (26, FP, 1), (29, FP, 6)]
+P1_FP32 = (29,)
 P2_CBS = [(0, FP, 4), (1, FP, 32), (2, FP, 8), (3, FP, 4), (4, FP, 4), (5, FP, 4), (6, FP, 4)]
 P2_FP32 = (0, 2, 6)
-P3_CBS = [(0, BF, 24), (2, FP, 2), (3, FP, 2), (4, FP, 5), (5, FP, 1), (6, FP, 1), (8, FP, 1), (9, FP, 12),
+P3_CBS = [(0, BF, 24), (2, FP, 1), (4, FP, 5), (6, FP, 1), (8, FP, 1), (9, FP, 12),
           (10, FP, 12), (11, FP, 8), (12, FP, 8), (13, FP, 6), (15, FP, 3), (16, FP, 2), (17, FP, 12), (18, FP, 6),
-          (21, FP, 4), (22, FP, 4), (23, FP, 1), (26, FP, 1), (27, BF, 8), (28, FP, 8)]
-P3_FP32 = (28,)
+          (21, FP, 4), (22, FP, 4), (26, FP, 1), (27, BF, 8), (28, FP, 8), (29, FP, 6)]
+P3_FP32 = (28, 29)
 
 
 def const_tiles() -> torch.Tensor:
@@ -46,13 +47,6 @@ def const_tiles() -> torch.Tensor:
     t[3] = torch.eye(32)
     t[4, :, 31] = 1.0
     return t.reshape(5 * 32, 32)
-
-
-def selector_tiles() -> torch.Tensor:
-    t = torch.zeros(32, 32, 32)
-    for c in range(32):
-        t[c, c, :] = 1.0
-    return t.reshape(32 * 32, 32)
 
 
 def _cbs(table, cores):
@@ -94,7 +88,6 @@ class ChunkedGdr:
         self.mesh = mesh
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.cst = ttnn.from_torch(const_tiles(), dtype=FP, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
-        self.sel = ttnn.from_torch(selector_tiles(), dtype=FP, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
         g = mesh.compute_with_storage_grid_size()
         self.grid = [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
 
@@ -122,10 +115,10 @@ class ChunkedGdr:
         sp = _split(items, self.grid)
         cores = [c for c, _, _ in sp]
         p1 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p1_reader.cpp", cores, [(c, [A(k), A(v), A(g), A(beta), A(self.sel), A(self.cst), nch, f, n])
+            _kd("p1_reader.cpp", cores, [(c, [A(k), A(v), A(g), A(beta), A(self.cst), nch, f, n])
                                          for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
             _kd("p1_writer.cpp", cores, [(c, [A(wy), f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
-            _kd("p1_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg()),
+            _kd("p1_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P1_FP32)),
         ], semaphores=[], cbs=_cbs(P1_CBS, cores))
         # P2
         cores2 = self.grid[:H6 * 2]
@@ -143,7 +136,7 @@ class ChunkedGdr:
         ], semaphores=[], cbs=_cbs(P2_CBS, cores2))
         # P3
         p3 = ttnn.ProgramDescriptor(kernels=[
-            _kd("p3_reader.cpp", cores, [(c, [A(k), A(q), A(g), A(self.sel), A(self.cst), A(wy), A(sc), nch, f, n])
+            _kd("p3_reader.cpp", cores, [(c, [A(k), A(q), A(g), A(self.cst), A(wy), A(sc), nch, f, n])
                                          for c, f, n in sp], ttnn.ReaderConfigDescriptor()),
             _kd("p3_writer.cpp", cores, [(c, [A(o), nch, f, n]) for c, f, n in sp], ttnn.WriterConfigDescriptor()),
             _kd("p3_compute.cpp", cores, [(c, [n]) for c, _, n in sp], _compute_cfg(P3_FP32)),
@@ -173,11 +166,11 @@ class ChunkedGdr:
                 ttnn.synchronize_device(self.mesh)
                 print(f"[chunked] done {name}", flush=True)
 
-        run(p1, [k, v, g, beta, self.sel, self.cst, wy], "p1")
+        run(p1, [k, v, g, beta, self.cst, wy], "p1")
         mark("rec-p1")
         run(p2, [wy, state.rec, sc], "p2")
         mark("rec-p2")
-        run(p3, [k, q, g, self.sel, self.cst, wy, sc, o], "p3")
+        run(p3, [k, q, g, self.cst, wy, sc, o], "p3")
         mark("rec-p3")
         if getattr(self, "keep", False):  # diagnostics (tests/test_gdp_chunked_diag.py)
             self.kept = (wy, sc)
