@@ -58,6 +58,9 @@ def configure(layer, reader, writer, compute, cbs, sems, fragment):
     reader.kernel_source = str(TT / "gdp" / "projection" / "mixed_read.cpp")
     reader.runtime_args = stream
     reader.compile_time_args = [3 * 96, 4 * 32, 32, depth, 1]
+    if stage.single_credits:
+        assert 2 <= stage.single_credits <= depth and defer
+        defines.append(("NEMO_GDP_INFLIGHT", str(stage.single_credits)))
     reader.defines = defines
     compute.kernel_source = str(TT / "batch" / "project.cpp")
     compute.runtime_args = active

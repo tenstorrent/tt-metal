@@ -105,7 +105,12 @@ def run(mesh, args):
         if args.check_cache:
             # Use the same synthetic extension across every schedule.
             poisoned = [shuffled(data).index_fill_(0, touched, 0) for data in (kv, ik)]
-        for mode, tiled, schedule, projection in product(args.modes, indices, args.schedules, args.dsa_projection):
+        for mode, tiled, schedule, projection, queue in product(
+            args.modes, indices, args.schedules, args.dsa_projection, args.weight_queues
+        ):
+            depth, credits = map(int, queue.split(","))
+            layer.stage.single_depth, layer.stage.single_credits = depth, credits
+            print("weight queue", queue, flush=True)
             layer.stage.single_projection = projection
             layer.stage.batch_mode = schedule
             layer.stage.index_mode = mode
@@ -253,11 +258,19 @@ def main():
     parser.add_argument("--batch", type=int, choices=(1, 2, 4, 8, 16), default=1)
     parser.add_argument("--schedules", nargs="+", type=int, choices=(0, 1, 2), default=[Attention.batch_mode])
     parser.add_argument("--dsa-projection", nargs="+", type=int, choices=(0, 1, 2, 3))
+    parser.add_argument(
+        "--weight-queues",
+        nargs="+",
+        default=[f"{Attention.single_depth},{Attention.single_credits}"],
+        help="Projection depth,credits pairs. Credits 0 uses the original double buffer.",
+    )
     parser.add_argument("--inactive", type=int, default=0)
     parser.add_argument("--check-cache", action="store_true")
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
+    if args.batch != 1 and args.weight_queues != [f"{Attention.single_depth},{Attention.single_credits}"]:
+        parser.error("Explicit projection queues apply to B1")
     if args.dsa_projection is None:
         args.dsa_projection = [Attention.single_projection if args.batch == 1 else 0]
     assert args.batch == 1 or not any(args.dsa_projection)

@@ -30,6 +30,8 @@ class Attention:
     index_mode = None
     index_timing = None
     single_projection = None
+    single_depth = 4
+    single_credits = 0
 
     @property
     def projection_schedule(self):

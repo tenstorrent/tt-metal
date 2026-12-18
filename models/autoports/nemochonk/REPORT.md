@@ -1,4 +1,4 @@
-Current item: Separate batched GDP recurrence and W1 reads across NoCs | Started 2026-12-18T15:29:56Z | Next: Resolve T4096 latency variation and tune B1 DSA | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
+Current item: Balance B1 DSA projection read queues across the eight banks | Started 2026-12-18T15:31:26Z | Next: Measure histogram exchanges with paired counters | B1 32768 decode DRAM utilization: 69.412% forward, 69.110% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1279,4 +1279,6 @@ Index precision screening estimate 0.08 h. At C1048576, 256→136 B per key woul
 
 BFP8_B exact layout two-phase arithmetic, estimate 0.07 h. CPU packed test 50,331,648 weights, analytic result and product test in [split expert report](tt/moe/prompt/dual.md). FPU floor 2.63→1.32 ms vs 5.03 ms for BFP8_B reads. Expect 0–300 µs saving per layer in T4096.
 
-15:30 UTC. Move GDP recurrence state reads to the opposite NoC at B16. Estimate 0.05 h. At queue depth eight the last state page was 50.3 µs later than at depth four in 1797604308. The 3 MiB recurrence state has a 6.14 µs DRAM floor. Seek up to this saving via deeper W1 queues on NoC0. 1797602518 0c2d31765e B1 DSA early release exact but 136.084→142.103 µs at C32768, 240.173→233.272 at C131071. Keep schedule 2 at C32768.
+15:30 UTC. Move GDP recurrence state reads to the opposite NoC at B16. Estimate 0.05 h. At queue depth eight the last state page was 50.3 µs later than at depth four in 1797604308. The 3 MiB recurrence state has a 6.14 µs DRAM floor. Seek up to this saving via deeper W1 queues on NoC0. 1797602518 0c2d317653 B1 DSA early release exact but 136.084→142.103 µs at C32768, 240.173→233.272 at C131071. Keep schedule 2 at C32768.
+
+15:31 UTC. 1797607711 4345b21127 control 4.81208 s T32768, MoE 2.59706 s, GDP 1.10010. Repeat directed mode on current tree to test reproducibility. 1797607816 9316a6443c split B1 with worker instrumentation passed bitwise checks, mean 170.54→169.93 µs with source-only reconfiguration. This profile includes per-worker clock writes. 1797602518 B1 DSA schedule 2 C32768 input projection raw maximum 45.532 µs vs median 29.362 and normalized maximum 33.041. Input DRAM floor 27.65 µs. Early release incurs 11.5 µs more at the slowest normalized worker. Instead vary W1 queue from 4×32 tiles to 6 or 8 with 2–8 outstanding requests. Bound 12.49 µs per attention layer, expect 3–6 µs, estimate 0.06 h. Check exact KV and residuals for every setting.

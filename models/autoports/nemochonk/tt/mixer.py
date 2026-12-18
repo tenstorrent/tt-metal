@@ -275,7 +275,7 @@ class Mixer(stream._BankStreamOp):
         chunk = math.gcd(96, down_k)
         wt = ttnn.RuntimeArgs()
         indexer = isinstance(self.stage, Attention)
-        depth = 4 if indexer else (self.stage.single_depth or self.stage.depth)
+        depth = self.stage.single_depth if indexer else (self.stage.single_depth or self.stage.depth)
         assert 3 <= depth <= 15
         if indexer:
             assert self.readers == 3
