@@ -16,9 +16,11 @@ from urllib.request import Request, urlopen
 
 import torch
 
-from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, service_options, shared_environment
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, service_options
 from .check_server import server
-from .launch import NAME, interleave_options, sampling_options
+from .launch import NAME, interleave_options
+from .launch import options as launch_options
+from .launch import sampling_options, weight_environment
 from .sweep import flags
 
 GREEDY = dict(temperature=0.0, min_p=0.0)
@@ -169,6 +171,7 @@ def main():
     if args.cache:
         args.cache = args.cache.resolve()
     if args.direct:
+        control = launch_options(flags(args))
         args.compare = Path("direct.json")
         subprocess.run(
             [
@@ -191,7 +194,7 @@ def main():
                 *(["--cache", str(args.cache)] if args.cache else []),
             ],
             check=True,
-            env=dict(os.environ, **shared_environment(args)),
+            env=dict(os.environ, **weight_environment(control), NEMO_PAGE_ORDER=control.page_order or ""),
         )
     direct = json.loads(args.compare.read_text()) if args.compare else None
     if args.base:

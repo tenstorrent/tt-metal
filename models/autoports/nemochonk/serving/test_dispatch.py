@@ -2,11 +2,14 @@
 """Check the API, benchmark and direct-run L1 budget on CPU."""
 
 import argparse
+import importlib
 import json
 import os
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ..tt.cache_size import CacheSize
@@ -17,6 +20,81 @@ from .sweep import flags, settings
 
 
 class TestDispatch(unittest.TestCase):
+    def test_worker_import_state(self):
+        from ..tt import dispatch
+        from .launch import weight_environment, worker_environment
+
+        try:
+            with patch.dict(os.environ, VLLM_WORKER_MULTIPROC_METHOD="fork"):
+                for mode in (2, 0, 1):
+                    worker_environment(weight_environment(options(["--shared-w1", str(mode)])))
+                    self.assertEqual(dispatch.W1_MODE, str(mode))
+                    self.assertEqual((dispatch.BFP8_W1, dispatch.BATCH_BFP8_W1), (mode != 0, mode == 2))
+                    self.assertEqual(os.environ["VLLM_WORKER_MULTIPROC_METHOD"], "fork")
+        finally:
+            importlib.reload(dispatch)
+
+    def test_direct_precision(self):
+        from . import check_model
+
+        for extra in (["--shadow-v"], ["--dual"], ["--shadow-v", "--dual"], ["--no-shadow-v", "--no-dual"]):
+            with (
+                patch.dict(os.environ, NEMO_SHADOW_V="1", NEMO_DUAL="1", NEMO_BF16_MILLION="1"),
+                patch(
+                    "sys.argv", ["check_model", "goldens", "--direct", "--shared-w1", "2", "--protect-shared", *extra]
+                ),
+                patch.object(check_model.torch, "set_num_threads"),
+                patch.object(check_model.subprocess, "run", side_effect=StopIteration) as direct,
+                self.assertRaises(StopIteration),
+            ):
+                check_model.main()
+            child = direct.call_args.kwargs["env"]
+            opt = options(["--shared-w1", "2", "--protect-shared", *extra])
+            with TemporaryDirectory() as tmp:
+                env, _ = command(opt, tmp)
+            for key in (
+                "NEMO_SHADOW_V",
+                "NEMO_DUAL",
+                "NEMO_BF16_MILLION",
+                "NEMO_BFP8_W1",
+                "NEMO_PROTECT_SHARED",
+                "NEMO_PAGE_ORDER",
+            ):
+                self.assertEqual(child[key], env[key])
+            self.assertEqual(child["NEMO_SHADOW_V"], str(int("--shadow-v" in extra)))
+            self.assertEqual(child["NEMO_DUAL"], str(int("--dual" in extra)))
+
+    def test_weight_configuration(self):
+        from . import adapter, shadow
+
+        tt = __package__.rsplit(".", 1)[0] + ".tt"
+        gdp = SimpleNamespace(head_waves=0)
+        prefill = SimpleNamespace(later_gdp_mode=None)
+        moe = SimpleNamespace(half_row=False, bank_mode=None)
+        pipe = SimpleNamespace(partition=True, small_groups=32, group_rows=32, pairs=0, block=0)
+        modules = {
+            tt + ".mixer": SimpleNamespace(GDP=gdp),
+            tt + ".prefill": SimpleNamespace(Prefill=prefill),
+            tt + ".model": SimpleNamespace(Model=SimpleNamespace()),
+            tt + ".moe": SimpleNamespace(MoE=moe),
+            tt + ".moe.prompt.front": SimpleNamespace(Prompt=SimpleNamespace(projection_ahead=4)),
+            tt + ".moe.prompt.grouped": SimpleNamespace(Pipeline=pipe),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, NEMO_SHADOW_V="1", NEMO_DUAL="1", NEMO_BFP8_W1="2", NEMO_PROTECT_SHARED="1"),
+            patch.object(shadow, "verify") as verify_shadow,
+            patch.object(adapter, "verify_shared") as verify_shared,
+        ):
+            adapter.configure_weights()
+            self.assertEqual(prefill.gdp_mode, shadow.MODE)
+            self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)
+            self.assertEqual((moe.dual_phases, pipe.phases, pipe.balance), (2, 2, 0))
+            model = object()
+            adapter.verify_weights(model)
+            verify_shadow.assert_called_once_with(model, prefill)
+            verify_shared.assert_called_once_with(model, 2, True)
+
     def test_shared_w1(self):
         from ..tt.dispatch import W1_MODE
         from . import check_model, spec_sweep

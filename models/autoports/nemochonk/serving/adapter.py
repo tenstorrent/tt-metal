@@ -75,6 +75,38 @@ def verify_split(model, cache, arena, slots):
     print("Split experts verified, bytes per tile", 896, "KV bytes per chip", arena.kv_bytes, flush=True)
 
 
+def configure_weights():
+    """Use the same projections in the HTTP worker and standalone generator."""
+    if os.getenv("NEMO_SHADOW_V") == "1":
+        from ..tt.mixer import GDP
+        from ..tt.prefill import Prefill
+        from . import shadow
+
+        shadow.configure(GDP, Prefill)
+
+    if os.getenv("NEMO_DUAL") == "1":
+        from ..tt.model import Model
+        from ..tt.moe import MoE
+        from ..tt.moe.prompt.front import Prompt
+        from ..tt.moe.prompt.grouped import Pipeline
+
+        split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+
+
+def verify_weights(model):
+    if mode := int(os.getenv("NEMO_BFP8_W1", "0")):
+        verify_shared(model, mode, os.getenv("NEMO_PROTECT_SHARED") == "1")
+    if os.getenv("NEMO_SHADOW_V") == "1":
+        from ..tt.prefill import Prefill
+        from . import shadow
+
+        shadow.verify(model, Prefill)
+        print(
+            f"Verified GDP mode {shadow.MODE}, BFP8_B columns {shadow.columns()} decode, {shadow.columns(512)} wide prompt",
+            flush=True,
+        )
+
+
 class NemoChonkForCausalLM:
     decode_input_update_contract = 1
     model_capabilities = {
@@ -122,20 +154,7 @@ class NemoChonkForCausalLM:
         else:
             from ..tt.generator import Generator
 
-            if use_shadow:
-                from ..tt.mixer import GDP
-                from ..tt.prefill import Prefill
-                from . import shadow
-
-                shadow.configure(GDP, Prefill)
-
-            if os.getenv("NEMO_DUAL") == "1":
-                from ..tt.model import Model
-                from ..tt.moe import MoE
-                from ..tt.moe.prompt.front import Prompt
-                from ..tt.moe.prompt.grouped import Pipeline
-
-                split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+            configure_weights()
 
         cache_dir = os.getenv("NEMO_CACHE_DIR") if os.getenv("NEMO_STANDIN") != "1" else None
         pack = int(os.getenv("NEMO_PACK_PREFILL", "0"))
@@ -148,14 +167,8 @@ class NemoChonkForCausalLM:
             **({"device_penalties": True} if cls.model_capabilities["supports_device_penalties"] else {}),
             **({"cache_dir": Path(cache_dir)} if cache_dir else {}),
         )
-        if os.getenv("NEMO_STANDIN") != "1" and (mode := int(os.getenv("NEMO_BFP8_W1", "0"))):
-            verify_shared(generator.model, mode, os.getenv("NEMO_PROTECT_SHARED") == "1")
-        if use_shadow:
-            shadow.verify(generator.model, Prefill)
-            print(
-                f"Verified GDP mode {shadow.MODE}, BFP8_B columns {shadow.columns()} decode, {shadow.columns(512)} wide prompt",
-                flush=True,
-            )
+        if os.getenv("NEMO_STANDIN") != "1":
+            verify_weights(generator.model)
         result = cls(generator, max_batch_size, hf_config.vocab_size)
         result.prefix_slots = int(os.getenv("NEMO_PREFIX_SLOTS", "0"))
         return result

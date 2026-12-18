@@ -2,6 +2,7 @@
 """Launch the pinned vLLM TT plugin. Even --standin opens the QB2 mesh."""
 
 import argparse
+import importlib
 import json
 import os
 import shlex
@@ -9,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ..tt import dispatch
 from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
@@ -211,6 +213,15 @@ def options(argv=None):
     return args
 
 
+def weight_environment(args):
+    return dict(
+        **shared_environment(args),
+        NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
+        NEMO_DUAL=str(int(bool(args.dual))),
+        NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
+    )
+
+
 def command(args, directory):
     model = args.path.resolve()
     for file in ("params.json", "tekken.json"):
@@ -230,7 +241,6 @@ def command(args, directory):
         "HF_HUB_OFFLINE": "1",
         "HF_HOME": str(HF.resolve()),
         "NEMO_MODEL_PATH": str(model),
-        **shared_environment(args),
         "NEMO_PAGE_ORDER": args.page_order or "",
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),
@@ -238,9 +248,7 @@ def command(args, directory):
         "NEMO_REPLAY_GENERATED": str(int(not args.no_replay_generated)),
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
-        "NEMO_SHADOW_V": str(int(bool(args.shadow_v))),
-        "NEMO_DUAL": str(int(bool(args.dual))),
-        "NEMO_BF16_MILLION": str(int(bool(args.bf16_million))),
+        **weight_environment(args),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PACK_GDP": str(int(bool(args.pack_gdp))),
         "NEMO_PACK_MIXED": str(int(bool(args.pack_mixed))),
@@ -344,13 +352,21 @@ def command(args, directory):
     return env, argv
 
 
+def worker_environment(environment):
+    os.environ.pop("NEMO_PREFILL_CHUNK", None)
+    os.environ.update(environment)
+    # The CLI defaults to spawn, but a fork inherits the launcher's
+    # imports. Refresh the CPU-only constants before vLLM imports MoE.
+    if dispatch.W1_MODE != os.environ["NEMO_BFP8_W1"]:
+        importlib.reload(dispatch)
+
+
 def serve(opt):
     with tempfile.TemporaryDirectory(prefix="nemochonk-") as directory:
         environment, arguments = command(opt, directory)
         print(shlex.join(["env", *(f"{key}={value}" for key, value in environment.items()), *arguments]), flush=True)
         if not opt.dry_run:
-            os.environ.pop("NEMO_PREFILL_CHUNK", None)
-            os.environ.update(environment)
+            worker_environment(environment)
             sys.argv = arguments[2:]
             from vllm.entrypoints.launchers.api_server.entry import main
 

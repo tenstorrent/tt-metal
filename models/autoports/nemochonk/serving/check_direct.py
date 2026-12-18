@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,8 +12,10 @@ import torch
 import ttnn
 
 from ..reference.fp32 import snapshot_path
+from ..tt.cache_size import CacheSize
 from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
 from ..tt.generator import Generator
+from .adapter import configure_weights, verify_split, verify_weights
 from .check_model import fixtures
 from .sampler.reference import VOCAB
 
@@ -57,6 +60,7 @@ def main():
     ids, _ = fixtures(args.goldens)
     assert 0 < min(args.lengths) <= max(args.lengths) <= len(ids)
     assert args.generate > 0 and args.generate + max(args.lengths) <= args.context
+    configure_weights()
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 4),
@@ -73,8 +77,12 @@ def main():
             cache_dir=args.cache,
         )
         try:
+            verify_weights(gen.model)
             blocks = (args.context + 31) // 32
             cache = gen.allocate_kv_cache(blocks + 1, 32)
+            if os.getenv("NEMO_DUAL") == "1":
+                arena = CacheSize(args.context, 1, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+                verify_split(gen.model, cache, arena, (blocks + 1) * 32)
             gen.warmup_prefill(cache)
             gen.warmup_decode(cache, (1,), blocks, False)
             gen.warmup_decode(cache, (1,), blocks, True)
