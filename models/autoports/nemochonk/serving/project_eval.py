@@ -19,7 +19,8 @@ import torch
 
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES
 from ..tt.prefix.cache import PrefixCache
-from .analyze import lines, read
+from .analyze import lines, read, stats, windows
+from .scan import scan
 from .trajectory import load_turns, overlap
 
 # HTTP 1797594523 B2–16. Use 8.2 ms at B1 (device 7.7–8.0 ms).
@@ -97,6 +98,78 @@ def single_task(root):
     if not turns or len(gaps) != len(turns) or any(g < 0 for g in gaps):
         raise ValueError("Use a single serial SWE trajectory with one prefill wave per turn")
     return [(gap, array.array("i", r["prompt"]), len(r["output"])) for gap, r in zip(gaps, turns, strict=True)]
+
+
+def recorded_tasks(root):
+    """Match concurrent tool delays to unique HTTP request IDs on each task."""
+    account = read(root / "accounting.json")
+    if account["task"] != "swe-short":
+        return [single_task(root)]
+    spans = {r["id"]: r for r in windows(root, {})}
+    catalog = scan(root)
+    tasks = sorted({r["task"] for r in catalog["rows"] if r["task"]})
+    if len(tasks) != 2 or catalog["missing_tasks"]:
+        raise ValueError("Need both short SWE task trajectories")
+    result = []
+    for task in tasks:
+        previous = account["start_ns"]
+        records = []
+        for turn in load_turns(root, task, 0):
+            span = spans[turn["id"]]
+            if not span["sidecar"] or span["start"] < previous:
+                raise ValueError("Need ordered HTTP sidecars for each agent")
+            records.append(((span["start"] - previous) * 1e-9, array.array("i", turn["prompt"]), len(turn["output"])))
+            previous = span["end"]
+        result.append(records)
+    return result
+
+
+def interruptions(rows):
+    """Use B1/B2 positions to identify continuing requests across prefill gaps.
+
+    Start times are host submissions. They can span asynchronous device work.
+    """
+    previous = None
+    pending = []
+    backlog = 0
+    interrupted = 0
+    gaps = []
+    adjacent = []
+    first = []
+    for item in rows:
+        if item["step"] == "prefill":
+            backlog += 1
+            last_prefill = item["end_ns"]
+            for end, final in zip(item["ends"], item["final"], strict=True):
+                if final:
+                    pending.append((end, item["end_ns"]))
+            continue
+        if item["active"] not in (1, 2):
+            raise ValueError("Only one or two simultaneous SWE-short decode requests are supported")
+        contexts = [item["context_min"], item["context_max"]][: item["active"]]
+        if backlog and previous and any(c + 1 in contexts for c in previous[0]):
+            gaps.append((item["start_ns"] - previous[1]) * 1e-6)
+            interrupted += backlog
+        if pending:
+            for n, end_ns in pending:
+                if n not in contexts:
+                    raise ValueError("Missing first decode position")
+                dt = (item["start_ns"] - end_ns) * 1e-6
+                first.append(dt)
+                if end_ns == last_prefill:
+                    adjacent.append(dt)
+        previous = contexts, item["start_ns"]
+        pending.clear()
+        backlog = 0
+    if pending:
+        raise ValueError("Unfinished final prompt")
+    return dict(
+        interleaved_prefills=interrupted,
+        decode_gaps_ms=stats(gaps),
+        total_gap_ms=sum(gaps),
+        first_decode_ms=stats(first),
+        adjacent_ms=stats(adjacent),
+    )
 
 
 class IDs:
@@ -221,7 +294,7 @@ class Agents:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--gpqa", type=Path, nargs="+")
-    p.add_argument("--swe", type=Path, nargs="+")
+    p.add_argument("--swe", type=Path, nargs="+", help="Serial SWE jobs or a simultaneous swe-short job")
     p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
     p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
     p.add_argument("--seed", type=int, default=0)
@@ -233,7 +306,16 @@ def main():
         for users in args.users or [8, 16]:
             print(json.dumps(sample_gpqa(root, users, args.seed, args.samples)))
     if args.swe:
-        tasks = [single_task(d) for d in args.swe]
+        tasks = []
+        for root in args.swe:
+            tasks.extend(recorded_tasks(root))
+            account = read(root / "accounting.json")
+            if account["task"] == "swe-short":
+                print(
+                    json.dumps(
+                        dict(source=str(root), **interruptions(lines(root / "steps.jsonl", account["step_offset"])))
+                    )
+                )
         for users in args.users or [8]:
             for slots in args.slots:
                 print(json.dumps(Agents(tasks, users, slots, args.seed).run()), flush=True)

@@ -746,3 +746,32 @@ different prompts from the recorded trajectory, including its original
 tool feedback. Submit each prompt again alone and cold. Require exact
 greedy tokens, all 144,640 expected warm tokens restored, more than
 32 saves, resident device sampling and no redundant prefill.
+
+At 12:50 UTC `serving.project_eval --swe "$combined"` also accepts
+the completed simultaneous SWE-short job 1797597639. Allow 0.05 agent h
+for multi-task timing work. Active analysis and implementation took
+0.04 h. Four CPU checks passed. The B8 projection uses the measured
+pause between each agent's HTTP reply and its next request in recorded
+sidecars. It predicts 2.30/2.01/1.92 h at 16/24/32 slots. The last
+includes 1,572 s prefill and 5,318 s decode, with a projected peak of
+378,003 active tokens. A two-task replay recovered the exact 1,024,672
+prompt-token hits and estimated 364 s versus 342 s measured.
+
+Of 67 prefill submissions on the simultaneous tasks, 23 interrupted
+a continuing decode in 15 gaps. At two users both absolute positions
+are observable as minimum and maximum. Count one interruption when
+at least one position continues by one across the gap. The gaps
+totaled 8.769 s (2.57% of agent wall), median 694 ms, maximum 1.065 s.
+For all 37 calls the median gap from final prefill return to first
+decode submission was 4.61 ms. The 35 adjacent submissions averaged
+4.91 ms. Two waited 352 and 371 ms while another prompt was submitted.
+These gaps include asynchronous device work.
+
+Repricing the earlier B16 32K policy comparison at 5.50 s per user
+gives 94.33 s wall and 48.57 s mean TTFT for two prefill steps per
+decode versus 92.77 s and 47.71 s for four. Omitting all interleaving
+would project 91.21 s wall and 46.85 s mean TTFT but withhold an early
+user's next token until every prefill finishes. Larger contiguous
+prefill groups preserve solo TTFT and extend the interruptions in
+concurrent streams. With 4096-row chunks the default two-step
+interleave already schedules 8192 prompt tokens between decode steps.

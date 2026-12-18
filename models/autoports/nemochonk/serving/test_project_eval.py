@@ -5,7 +5,7 @@ import array
 import unittest
 
 from .check_turns import plan, verify
-from .project_eval import Agents, gpqa, prefill, step
+from .project_eval import Agents, gpqa, interruptions, prefill, step
 
 
 class TestReplay(unittest.TestCase):
@@ -43,6 +43,23 @@ class TestReplay(unittest.TestCase):
         tight = Agents(tasks, 4, 2, count=4).run()
         self.assertGreater(tight["lost_hits"], 0)
         self.assertEqual(tight["output"], full["output"])
+
+    def test_interrupted_decode(self):
+        result = interruptions(
+            [
+                dict(step="decode", active=1, context_min=123, context_max=123, start_ns=0),
+                dict(step="prefill", ends=[140], final=[False], end_ns=500000),
+                dict(step="prefill", ends=[141], final=[True], end_ns=1500000),
+                dict(step="decode", active=2, context_min=124, context_max=141, start_ns=2000000),
+                dict(step="prefill", ends=[237], final=[True], end_ns=12500000),
+                dict(step="decode", active=1, context_min=237, context_max=237, start_ns=14000000),
+            ]
+        )
+        self.assertEqual(result["interleaved_prefills"], 2)
+        self.assertEqual(result["total_gap_ms"], 2)
+        self.assertEqual(result["adjacent_ms"]["mean"], 1)
+        with self.assertRaises(ValueError):
+            interruptions([dict(step="prefill", ends=[140], final=[True], end_ns=0)])
 
     def test_continuous_admission(self):
         result = gpqa([(128, 11), (128, 6), (128, 6)], 2)

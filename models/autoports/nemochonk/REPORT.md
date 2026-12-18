@@ -1,8 +1,8 @@
-Current item: Check the eight-prompt trace and attention on captured keys | Started 2026-12-18T12:48:11Z | Next: Audit the SWE verifier results and active decode wall | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Compare active request padding across five served batch sizes | Started 2026-12-18T12:51:52Z | Next: Review remaining sparse-attention probes and time 4096-row serving | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 12:35 UTC, 18 December
+## Checkpoint at 12:51 UTC, 18 December
 
 Validation is in progress on all four chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention uses three programs per window as detailed below. The standard and million-token profiles have different KV budgets. The final checks must use the selected defaults for each profile.
 
@@ -12,7 +12,7 @@ Validation is in progress on all four chips. These checkpoints span different co
 | Cold prompt through adapter | a447febe31 T128/4096/32768 in 0.06074/0.63959/5.50049 s (4.00/12.36/11.67% FPU). | Close the 4K and 32K TTFT gaps and measure 1M. |
 | Served | f98efb14b5, 128 in and 128 out at one user, 127.67 tokens/s and TTFT 69.66 ms (COMPLETE). At 16 users 41.98 tokens/s/user and 574.92 aggregate. Zero host samples. At 9934742435 with host prefill sampling, 4096 and 32768 TTFT 0.688 and 5.848 s. | Complete sweep and API qualification. |
 | FP32 comparison | At ea713c356b in the BF16 KV pool, short and 32K mean KL 0.002324 and 0.001828, top-1 agreement 98.76% for both. Agent after 33811 tokens KL 0.001987, top-1 98.83%. 5651ff8f66 in compressed KV pool passed all three. | L61 fixed and all 196 expert checks passed. Verify sessions and 1M. CPU 1M reference in progress. |
-| Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 2/2 (34.24–100%) on two checkpoints. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
+| Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the [experiment record through 11:29 UTC](EXPERIMENTS_01.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
 
@@ -47,13 +47,21 @@ At 08:38:16–20 I ran the CPU reuse calculation via a module whose package init
 
 ## Served evaluation checkpoints
 
-| Run | Scored | 95% Wilson | Agent or eval wall | Verification | Output | Mean TTFT | Per-user tokens/s | Total tokens/s with prompt and tool time | Host decode steps |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| GPQA10 1797592235, c4e62ee1dc | 10/10 | 72.25–100% | 457.05 s | included | 118873 | 3.021 s | 60.12 | 260.09 | 0/37274 |
-| SWE easy 1797567445, 59d6729848 | 1/1 | 20.65–100% | 284.42 s | 33.46 s | 17272 | 2.158 s | 101.74 | 60.73 | 0/17272 |
-| SWE hard 1797570113, f7decc1889 | 1/1 | 20.65–100% | 355.45 s | 151.26 s | 19320 | 1.701 s | 101.36 | 54.35 | 0/19320 |
+| Run | Raw | Audited | 95% Wilson | Wall (s) | Verifier (s) | Output | TTFT (s) | Tokens/s/user | Total tokens/s | Host steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gpqa10 1797592235-c4e62ee1dc | 10/10 | 10/10 | 72.25%–100.00% | 457.05 | included | 118873 | 3.021 | 60.12 | 260.09 | 0/37274 (0.00%) |
+| swe-short 1797597639-429cfca01f | 1/2 | 1/2 | 9.45%–90.55% | 341.80 | 191.38 | 39169 | 0.830 | 106.84 | 114.60 | 0/33586 (0.00%) |
 
-GPQA uses a client mean per request after the first output. SWE uses server timings on non-streaming tool requests. All GPQA responses joined by ID without scan flags. The SWE tasks passed after checking for fetched fixes. See [evaluation setup](eval/notes.md) and [server metrics and audits](serving/validation.md). At the checkpoint's output length and aggregate rate, 198 tasks extrapolate to 2.51 h before longer completions and the final underfilled wave. Reserve 6 h. SWE currently has 86 stock and 14 compatibility images. The manifest digest is 5740c0708b6cd60c9ba2b7c7c1e54be2522b0ecc75beddc0e6bfb79085114e14. List compatibility and strict results separately.
+Wall includes prompt processing and agent tool calls. SWE verification runs separately. Per-user decode rates exclude the first token. GPQA uses client stream timestamps and SWE uses server request timings.
+
+| Run | Workers | Prompt | Cached | Recomputed beyond misses | Preemptions | Outside HTTP (s) | Reply flags |
+|---|---:|---:|---:|---:|---:|---:|---|
+| gpqa10 1797592235-c4e62ee1dc | 16 | 1916 | 0 | 0 | 0 | 0.02 | None |
+| swe-short 1797597639-429cfca01f | 8 | 1126765 | 1024672 | 0 | 0 | 26.78 | possible_retrieval × 12 |
+
+SWE short used both tasks concurrently at 429cfca01f, 8 available slots, 131072 context, 524288 requested BF16 KV, 16 prefix snapshots and 2048 prompt chunks. 37 full responses matched by ID, 102093 computed prompt tokens, 90.94% cached. All 12 retrieval alerts stemmed from requests tests. Of 54 commands in 22 model turns, the relevant URLs were example.com request preparation or loopback tests. The model inspected local git history, with no external fix fetched. The patch to requests/models.py passed. Both test_integrate variants failed on xarray with an unexpected dim keyword. That patch replaced dim with coord and omitted support for dim. All 2398 pass-to-pass cases passed. The agent inspected local history, including the original 2019 declarations, with no fetch. No cap, loop or garbling flags on either task. Earlier single-task attempts passed both, in 284.42 s at 59d6729848 and 355.45 s at f7decc1889, the latter retaining the dim alias. Do not combine those runs with this one.
+
+See [evaluation setup](eval/notes.md) and [server metrics and audits](serving/validation.md). At the checkpoint's output length and aggregate rate, 198 tasks extrapolate to 2.51 h before longer completions and the final underfilled wave. Reserve 6 h. SWE currently has 86 stock and 14 compatibility images. The manifest digest is 5740c0708b6cd60c9ba2b7c7c1e54be2522b0ecc75beddc0e6bfb79085114e14. List compatibility and strict results separately.
 
 ## API checkpoint
 
@@ -253,27 +261,27 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 12:35:48 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 792 completed attempts, including 101 nonzero exits. See entries [1–792](device_jobs.csv). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 12:51:18 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 799 completed attempts, including 103 nonzero exits. See entries [1–799](device_jobs.csv). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,076.2810 API-equivalent · 1,997,339,005 tokens
+$1,097.4905 API-equivalent · 2,036,366,681 tokens
 
-11.4004 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+11.6588 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1990835307 | 1974117328 | 0 | 3807359 | 1994642666 | 1075.6851 | 56.7839 |
+| gpt-6.3-astra | 2029779590 | 2012759491 | 0 | 3890752 | 2033670342 | 1096.8947 | 58.0356 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1993512866 | 1976721060 | 0 | 3826139 | 1997339005 | 1076.2810 | 11.4004 |
+| Total (elapsed) | 2032457149 | 2015363223 | 0 | 3909532 | 2036366681 | 1097.4905 | 11.6588 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 729677521 | 723921011 | 0 | 1122124 | 730799645 | 380.5054 | 11.4004 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 366567136 | 363362242 | 0 | 792792 | 367359928 | 202.6957 | 11.3709 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 454761487 | 450891192 | 0 | 925904 | 455687391 | 248.3550 | 11.3856 |
+| main | 744467528 | 738550350 | 0 | 1151393 | 745618921 | 388.8133 | 11.6588 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 367294828 | 364085510 | 0 | 793116 | 368087944 | 203.0334 | 11.6301 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 471008119 | 467057233 | 0 | 958837 | 471966956 | 256.7835 | 11.6394 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 439829163 | 435942883 | 0 | 966539 | 440795702 | 244.1290 | 11.2508 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.3763 |
-| Total (elapsed) | 1993512866 | 1976721060 | 0 | 3826139 | 1997339005 | 1076.2810 | 11.4004 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 447009115 | 443066398 | 0 | 987406 | 447996521 | 248.2645 | 11.4837 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 11.6237 |
+| Total (elapsed) | 2032457149 | 2015363223 | 0 | 3909532 | 2036366681 | 1097.4905 | 11.6588 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -562,8 +570,17 @@ $1,076.2810 API-equivalent · 1,997,339,005 tokens
 | Fit the independent 4096-row profiling traces, test parallel vocabulary readout | 3164937 | 3144728 | 0 | 3960 | 3168897 | 1.5780 | 0.0104 |
 | Profile both KV formats with 4096-row prompts and recheck fp32 at the BF16 capacity boundary | 3199342 | 3184949 | 0 | 5087 | 3204429 | 1.5926 | 0.0137 |
 | Validate farthest-use cache eviction on the full B16 route stream | 4862557 | 4793215 | 0 | 9832 | 4872389 | 2.8653 | 0.0392 |
-| Check attention projection overlap and real shared activation staging | 132618 | 128501 | 0 | 954 | 133572 | 0.1225 | 0.0003 |
-| Total (elapsed) | 1993512866 | 1976721060 | 0 | 3826139 | 1997339005 | 1076.2810 | 11.4004 |
+| Check attention projection overlap and real shared activation staging | 1465058 | 1440638 | 0 | 5871 | 1470929 | 1.0065 | 0.0153 |
+| Overlap residual reads with normalization at full prompt size | 5391415 | 5309455 | 0 | 15765 | 5407180 | 3.4101 | 0.0421 |
+| Correct the three-tile experiment at the W1 to W2 transition | 2673006 | 2646511 | 0 | 8043 | 2681049 | 1.5923 | 0.0286 |
+| Measure served sixteen-way prefill and audit SWE short | 3169841 | 3149924 | 0 | 5528 | 3175369 | 1.6404 | 0.0203 |
+| Measure per-bank expert weight starvation across both projections | 5915411 | 5869427 | 0 | 14762 | 5930173 | 3.3061 | 0.0376 |
+| Split a single expert weight stream across the two NoCs | 4285296 | 4255914 | 0 | 7283 | 4292579 | 2.2287 | 0.0199 |
+| Check simultaneous short and long teacher rows across slots | 3193449 | 3170258 | 0 | 9646 | 3203095 | 1.8395 | 0.0244 |
+| Audit the two SWE short task trajectories and patches | 4235335 | 4218298 | 0 | 5489 | 4240824 | 2.0432 | 0.0187 |
+| Check the eight-prompt trace and attention on captured keys | 7273742 | 7241735 | 0 | 8793 | 7282535 | 3.5045 | 0.0409 |
+| Tie scored replies to served time, host sampling and retrieved-fix audits | 1474348 | 1468504 | 0 | 3167 | 1477515 | 0.7608 | 0.0109 |
+| Total (elapsed) | 2032457149 | 2015363223 | 0 | 3909532 | 2036366681 | 1097.4905 | 11.6588 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -757,3 +774,9 @@ SWE replay estimate 0.17 h. CPU measurements from two tasks repeated with indepe
 12:48 UTC. SWE 1797597639 pydata__xarray-3993 submitted after 15 calls. Reviewed commands with corresponding response IDs. Local git history d089df385 and 492303924 matches the two original 2019 blame entries, no fix retrieved. The patch modifies DataArray.integrate in xarray/core/dataarray.py. The requests task is still generating. Prefix-enabled trace arena leaves 1564293120 B per chip free.
 
 Estimate 0.12 h for 8-way prompt trace. Project 235–250 ms vs 287 ms with four at a time. A physical 1024 FFN bucket is internal to packed requests. For sparse attention, 4096 captured queries across eight layers averaged 2.98 digit passes. The busiest worker had 276 winners on average vs 32 with a perfectly uniform split. Estimate 0.11 h for realistic checks against 32768 actual keys.
+
+12:50 UTC. 1797598093 36c63e8f6f higher precision recurrent V in BF16 pool, short KL .002219/.005081 (mean/p95), 98.55% top-1. After 128 .001151/.004028, 98.87%. At 32K .002635/.005228, 98.96%. Agent .002128/.008538, 99.22%. Within bounds. No consistent KL improvement, including regression versus .001828 on 32K. Keep current defaults. Estimate 0.08 h to consolidate only audited evaluation measurements into one table.
+
+12:51 UTC. 1797597639 scored 1/2 audited. Combined agent plus verifier 533.18 s. B1/B2 28003/5583 decode steps. 23 of 67 prompt calls interrupted a continuing decode across 15 gaps totaling 8.769 s or 2.57% of agent wall. Of 37 completions, 35 had an adjacent first decode, mean gap 4.91 ms. No evidence favoring shorter chunks for this workload. The two-request result is too small to make a kernel choice.
+
+1797598201 served padding control, five through sixteen users, 128 tokens in and out. Estimate 0.08 h for active replay and comparison. Removing an inactive lane can save up to ten unnecessary expert IDs or 0.91 ms per step over 28 layers before shared routes. Verify that all response IDs and token sequences are accounted for.
