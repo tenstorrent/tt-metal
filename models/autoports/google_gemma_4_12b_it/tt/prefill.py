@@ -62,7 +62,7 @@ def _mm_blocks(pm, pn, bw):
     return best[1:]
 
 
-def mm_program(M, K, N, gx_max, gy_max, grid=None):
+def mm_program(M, K, N, gx_max, gy_max, grid=None, act=None):
     """Matmul program for activations [M, K] x interleaved weights [K, N], chosen by M alone with the K blocking
     fixed (MM_IN0_BLOCK_W), so a row's result is the same in any pass (resumed prefill equals one pass, bit for bit:
     scripts/probe/prefill_mm_fixed.py).
@@ -86,7 +86,7 @@ def mm_program(M, K, N, gx_max, gy_max, grid=None):
             per_core_M=Mt,
             per_core_N=pn,
             fuse_batch=True,
-            fused_activation=None,
+            fused_activation=act,
             mcast_in0=True,
         )
     grid = grid or MM_GRID.get((K, N)) or (gx_max, gy_max)
@@ -103,7 +103,7 @@ def mm_program(M, K, N, gx_max, gy_max, grid=None):
         per_core_M=pm,
         per_core_N=pn,
         transpose_mcast=False,
-        fused_activation=None,
+        fused_activation=act,
         fuse_batch=False,
     )
 
@@ -183,6 +183,10 @@ class Gemma4Prefill:
         if gelu_approx is None:
             gelu_approx = os.environ.get("GEMMA4_PREFILL_GELU_APPROX", "0") == "1"
         self.gelu_approx = gelu_approx
+        self.gelu_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0 if gelu_approx else 0.0)
+        self.gelu_fused = (
+            os.environ.get("GEMMA4_PREFILL_GELU_FUSED", "1") == "1" and os.environ.get("GEMMA4_PREFILL_MM_AUTO") != "1"
+        )
         if qkv_fp32 is None:
             qkv_fp32 = os.environ.get("GEMMA4_PREFILL_QKV_FP32", "0") == "1"
         # q/k/v projections, heads, norms and RoPE in fp32: K/V then round once, fp32 -> bfp8 (unbiased; bf16-valued
@@ -283,13 +287,14 @@ class Gemma4Prefill:
             )
         return self._sdpa_progs[key]
 
-    def _mm_program(self, M, K, N):
+    def _mm_program(self, M, K, N, act=None):
         if os.environ.get("GEMMA4_PREFILL_MM_AUTO") == "1":
             return None
-        return mm_program(M, K, N, self.grid.x, self.grid.y)
+        return mm_program(M, K, N, self.grid.x, self.grid.y, act=act)
 
-    def _mm(self, a, b, dtype=ttnn.bfloat16):
-        pc = self._mm_program(a.shape[-2], a.shape[-1], b.shape[-1])
+    def _mm(self, a, b, dtype=ttnn.bfloat16, act=None):
+        pc = self._mm_program(a.shape[-2], a.shape[-1], b.shape[-1], act=act)
+        assert act is None or pc is not None, "fused activation needs an explicit program"
         if pc is not None:
             return ttnn.matmul(
                 a, b, memory_config=DRAM, dtype=dtype, compute_kernel_config=self.mm_cfg, program_config=pc
@@ -577,14 +582,15 @@ class Gemma4Prefill:
         if hn.dtype != ttnn.bfloat16:
             hn = ttnn.typecast(hn, ttnn.bfloat16)
         self._t("norm_mid")
-        g = self._mm(hn, L["wg"])
+        # GELU (exact) fused into the gate matmul's packer stage: the multiply after it is a plain product
+        g = self._mm(hn, L["wg"], act=self.gelu_act if self.gelu_fused else None)
         u = self._mm(hn, L["wu"])
         ttnn.deallocate(hn)
         self._t("gate_up_mm")
         a = ttnn.multiply(
             g,
             u,
-            input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0 if self.gelu_approx else 0.0)],
+            input_tensor_a_activations=None if self.gelu_fused else [self.gelu_act],
             memory_config=DRAM,
         )
         ttnn.deallocate(g)
