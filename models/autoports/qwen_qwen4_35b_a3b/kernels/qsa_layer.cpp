@@ -406,6 +406,9 @@ struct Plan {
 };
 
 // chunk gather from a paged K or V cache (TILE [nblk, 1, 64, 256] bf16): full tile-row or one 4-token block
+#ifndef QSA_KV_SPLIT
+#define QSA_KV_SPLIT 0
+#endif
 FORCE_INLINE void gather_full(uint32_t cache, uint32_t pg, uint32_t tr, uint32_t dst) {
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = cache, .page_size = 2048, .data_format = DataFormat::Float16_b};
@@ -428,13 +431,21 @@ FORCE_INLINE void gather_blk(
     const uint32_t so = qsa::row_off16(4 * i), dofs = qsa::row_off16(4 * slot);
     const uint32_t nb = nv * 32;
     for (uint32_t d = 0; d < 8; d++) {
-        const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d);
-        noc_async_read(s + so, dst + d * 2048 + dofs, nb);
-        noc_async_read(s + so + 512, dst + d * 2048 + dofs + 512, nb);
+        // QSA_KV_SPLIT: odd dim tiles on the other NOC (row reads are latency x outstanding-bound per NOC)
+        const uint8_t nc = (QSA_KV_SPLIT && (d & 1)) ? 1 - noc_index : noc_index;
+        const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d, 0, nc);
+        noc_async_read(s + so, dst + d * 2048 + dofs, nb, nc);
+        noc_async_read(s + so + 512, dst + d * 2048 + dofs + 512, nb, nc);
         if (nv < 4) {
             qsa::zero_l1(dst + d * 2048 + dofs + nb, 128 - nb);
             qsa::zero_l1(dst + d * 2048 + dofs + 512 + nb, 128 - nb);
         }
+    }
+}
+FORCE_INLINE void kv_barrier() {
+    noc_async_read_barrier(noc_index);
+    if (QSA_KV_SPLIT) {
+        noc_async_read_barrier(1 - noc_index);
     }
 }
 FORCE_INLINE void zero_slots(uint32_t dst, uint32_t s0) {
@@ -792,7 +803,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
             for (uint32_t s = ns; s < 8; s++) {
                 set_bias(s, 0);
             }
-            noc_async_read_barrier();
+            kv_barrier();
             cb_push_back(cb_k, 8);
             put_bias();
             open = false;
@@ -1089,7 +1100,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 cb_reserve_back(cb_v, 8);
             }
             zero_slots(get_write_ptr(cb_v), ns);
-            noc_async_read_barrier();
+            kv_barrier();
             cb_push_back(cb_v, 8);
             open = false;
         });
