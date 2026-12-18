@@ -11,9 +11,6 @@
 // MODE 1 (prod): out[r, j] = 0.25 * sum_s g[r, s*64+j] * xn[r, s*64+j]   (g, xn bf16; out bf16 [Tp, 2048])
 // MODE 2 (combine only): h_out = h + y * inj_s (exact fp32), no norm.
 #include "common.hpp"
-#if defined(TRISC)
-#include "api/compute/eltwise_unary/sigmoid.h"
-#endif
 
 using namespace q4;
 
