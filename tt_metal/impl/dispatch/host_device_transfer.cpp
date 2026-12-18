@@ -16,6 +16,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 
+#include "impl/buffers/buffer_impl.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/emulation/host_sanitizers.hpp"
@@ -151,8 +152,9 @@ void WriteToDeviceInterleavedContiguous(
     size_t num_pages = buffer.num_pages();
 
     auto* device = buffer.device();
-    size_t num_banks = device->allocator()->get_num_banks(buffer.buffer_type());
-    size_t bank_index = 0;
+    size_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
+    const size_t first_page = page_size == 0 ? 0 : buffer.impl().root_buffer_region().offset / page_size;
+    size_t bank_index = first_page % num_banks;
     size_t data_index = 0;
 
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
@@ -162,7 +164,7 @@ void WriteToDeviceInterleavedContiguous(
     const size_t remainder_bytes = page_size - aligned_bytes;
     TT_ASSERT(buffer.aligned_page_size() >= page_size);  // Check that we don't write to the end of the buffer
     std::set<CoreCoord> written_l1_cores;
-    for (size_t page_index = 0; page_index < num_pages; page_index++) {
+    for (size_t page_index = first_page; page_index < first_page + num_pages; page_index++) {
         const DeviceAddr address = CalculateAddressDeviceInterleavedContiguous(buffer, bank_index, page_index);
         auto write_chunk = [&](size_t offset, size_t size_in_bytes) {
             if (size_in_bytes == 0) {
@@ -228,17 +230,18 @@ void ReadFromDeviceInterleavedContiguous(const Buffer& buffer, uint8_t* host_buf
     size_t num_pages = buffer.num_pages();
 
     auto* device = buffer.device();
-    size_t num_banks = device->allocator()->get_num_banks(buffer.buffer_type());
+    size_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
 
+    const size_t first_page = page_size == 0 ? 0 : buffer.impl().root_buffer_region().offset / page_size;
     size_t host_idx = 0;
-    size_t bank_index = 0;
+    size_t bank_index = first_page % num_banks;
 
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
     const auto& cluster = metal_ctx.get_cluster();
     size_t aligned_page_size = tt::align(page_size, cluster.get_alignment_requirements(device->id(), page_size));
 
     std::vector<uint8_t> page(aligned_page_size);
-    for (size_t page_index = 0; page_index < num_pages; page_index++) {
+    for (size_t page_index = first_page; page_index < first_page + num_pages; page_index++) {
         const DeviceAddr address = CalculateAddressDeviceInterleavedContiguous(buffer, bank_index, page_index);
         switch (buffer.buffer_type()) {
             case BufferType::DRAM:
