@@ -593,7 +593,7 @@ class Ideogram4TransformerBlock(Module):
                 num_links=self.ccl_manager.num_links,
                 cluster_axis=self.sp_axis,
                 mesh_device=self.mesh_device,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(self.sp_axis),
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
             )  # [B, n_local_heads, L/sp, head_dim]

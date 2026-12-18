@@ -389,6 +389,11 @@ bool padding_tiles_precede_data(const ttnn::Tensor& tensor);
 // returned as they are.
 ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor);
 
+// transpose and permute take an INT32 pad value as the int32's bit pattern carried in the float, which is how the
+// INT32 max/min reductions pass their sentinels. Converts a numeric pad value, as a Python caller gives it, to that
+// form; other dtypes pass through.
+float numeric_pad_value_to_op_pad_value(DataType dtype, float value);
+
 template <typename OpOutputType, typename... OpInputTypes>
 struct MassagedOperationParams {
     using OwnedArgsType = std::tuple<std::decay_t<OpInputTypes>...>;
