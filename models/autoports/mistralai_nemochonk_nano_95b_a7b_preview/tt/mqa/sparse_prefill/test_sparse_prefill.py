@@ -1,0 +1,172 @@
+"""Sparse prefill (indexer + attention + combine) on device vs fp32, with real block weights and synthetic inputs.
+
+The caches hold positions 0..L-1 (K|V, indexer keys from the fp32 projections); the chunk = rows from start to L-1.
+Checks per valid query row:
+  selection: n == min(pos + 1, 2048), all keys <= pos, unique; pos < 2048: exactly 0..pos; else the device set is a
+             top-2048 of the fp32 scores (from the device's indexer keys and bf16 qI / wI) up to rounding:
+             max(unselected) - min(selected) <= 1e-3 (the decode test's margin check)
+  attention: combined output vs fp32 attention over the device set (bf16 Q, cache K/V): PCC >= 0.9995 and
+             least-squares gain within 1e-3 (on o and through wo).
+Run (card): python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_sparse_prefill
+"""
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import common as CM
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill import sparse as SP
+
+
+def bf(x):
+    return x.bfloat16().float()
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def gain(d, r):
+    d, r = d.double().flatten(), r.double().flatten()
+    return float((d * r).sum() / (r * r).sum())
+
+
+def rep(mesh, t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
+    return ttnn.from_torch(t.contiguous(), dtype=dtype, layout=layout, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+
+
+def records(rec, cnt, nd, B, nqt):
+    """-> per query row of the chunk: sorted global positions (list of tensors)."""
+    sel = [[] for _ in range(32 * nqt)]
+    for c in range(nd):
+        r = ttnn.to_torch(ttnn.get_device_tensors(rec)[c]).to(torch.int64) & 0xFFFFFFFF
+        n = ttnn.to_torch(ttnn.get_device_tensors(cnt)[c]).to(torch.int64)[:, 0]
+        for u in range(2 * nqt):
+            k = int(n[u])
+            if k == 0:
+                continue
+            L = r[u, 0:2 * k:2]
+            qb = r[u, 1:2 * k:2]
+            pos = (L // 32) * B + 32 * c + (L % 32)
+            for q in range(16):
+                m = ((qb >> q) & 1).bool()
+                if m.any():
+                    sel[16 * u + q].append(pos[m])
+    return [torch.sort(torch.cat(s)).values if s else torch.zeros(0, dtype=torch.int64) for s in sel]
+
+
+def run_case(mesh, W, name, L, start, seed):
+    nd = int(mesh.shape[1])
+    B = C.block_size_for(nd)
+    fails = []
+    h = G.synthetic_h(W, L, seed=seed).bfloat16().float()
+    Pr = G.projections(W, h)
+    nb = (L + B - 1) // B + 2
+    cache = C.allocate(mesh, nb)
+    pt_row = torch.randperm(nb, generator=torch.Generator().manual_seed(seed))[: (L + B - 1) // B].tolist()
+    pt = C.page_table_tensor(mesh, pt_row)
+    L32 = (L + 31) // 32 * 32
+    kv = torch.zeros(L32, 512)
+    kv[:L, :256], kv[:L, 256:] = Pr["K"], Pr["V"]
+    ki = torch.zeros(L32, 128)
+    ki[:L] = Pr["kI"]
+    C.fill_kv(mesh, cache, rep(mesh, kv.reshape(1, 1, L32, 512), layout=ttnn.ROW_MAJOR_LAYOUT), pt, 0, L)
+    C.fill_idx(mesh, cache, rep(mesh, ki.reshape(1, 1, L32, 128), dtype=ttnn.bfloat8_b), pt, 0, L)
+    kid = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, cache, pt, L32))[0]).float()[0, 0, :L]
+    kvd = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, cache, pt, L))[0]).float()
+    a = start % 32
+    p0 = start - a
+    nv = L - start
+    Tp = (a + nv + 31) // 32 * 32
+    rows = torch.arange(p0, p0 + Tp).clamp(max=L - 1)  # rows past L: copies of the last (invalid rows)
+    q = bf(Pr["Q"].reshape(L, 4096)[rows])
+    qI = bf(Pr["qI"].reshape(L, 512)[rows])
+    wI = torch.zeros(Tp, 32)
+    wI[:, :4] = bf(Pr["wI"][rows])
+    keep = {}
+    t0 = time.time()
+    y = SP.sparse_attention(mesh, cache, pt, rep(mesh, q.reshape(1, 1, Tp, 4096)),
+                            rep(mesh, qI.reshape(1, 1, Tp, 512)), rep(mesh, wI.reshape(1, 1, Tp, 32)),
+                            p0, a, nv, keep=keep)
+    ttnn.synchronize_device(mesh)
+    dt = time.time() - t0
+    o = sum(ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(y)).reshape(Tp, 16, 256)
+    sel = records(keep["rec"], keep["cnt"], nd, B, Tp // 32)
+    # ---- selection
+    bad, worst, nzero = [], -1.0, 0
+    vrows = list(range(a, a + nv))
+    for r in vrows:
+        pos = p0 + r
+        s = sel[r]
+        n = len(s)
+        want = min(pos + 1, SP.TOPK)
+        ok = n == want and (n == 0 or int(s.max()) <= pos) and len(torch.unique(s)) == n
+        if ok and pos + 1 <= SP.TOPK:
+            ok = torch.equal(s, torch.arange(pos + 1))
+        elif ok:
+            sc = G.index_scores(qI[r].reshape(1, 4, 128), wI[r, :4].reshape(1, 4), kid[: pos + 1])[0]
+            m = torch.zeros(pos + 1, dtype=torch.bool)
+            m[s] = True
+            margin = float(sc[~m].max() - sc[m].min())
+            worst = max(worst, margin)
+            nzero += int((sc == 0).sum())
+            ok = margin <= 1e-3
+        if not ok:
+            bad.append((pos, n))
+    print(f"RES {name} selection: rows {len(vrows)} bad {len(bad)} {bad[:5]} worst margin {worst:.2e} "
+          f"(exact-zero scores {nzero})", flush=True)
+    if bad:
+        fails.append(f"{name} select {len(bad)}")
+    # ---- attention vs fp32 over the device set
+    Kd, Vd = kvd[:, :256], kvd[:, 256:]
+    od, orf = [], []
+    for r in vrows:
+        s = sel[r]
+        if len(s) == 0:
+            continue
+        att = (q[r].reshape(16, 256) @ Kd[s].T) / 16.0
+        orf.append(att.softmax(-1) @ Vd[s])
+        od.append(o[r])
+    od, orf = torch.stack(od), torch.stack(orf)
+    p_, g_ = pcc(od, orf), gain(od, orf)
+    wo = W["wo"].double()
+    gy = gain(od.reshape(-1, 4096).double() @ wo.T, orf.reshape(-1, 4096).double() @ wo.T)
+    fin = bool(torch.isfinite(od).all())
+    print(f"RES {name} attention: pcc {p_:.6f} gain {g_:.5f} wo-gain {gy:.5f} finite {fin} ({dt:.1f}s incl. compile)",
+          flush=True)
+    if not (p_ >= 0.9995 and abs(g_ - 1) < 1e-3 and abs(gy - 1) < 1e-3 and fin):
+        fails.append(f"{name} attention pcc {p_:.6f} gain {g_:.5f} {gy:.5f}")
+    for t in (keep["rec"], keep["cnt"], keep["o"], keep["m"], keep["l"], cache.kv, cache.idx):
+        ttnn.deallocate(t)
+    return fails
+
+
+def main():
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    W = G.load_weights(blk)
+    mesh = CM.open_mesh()
+    l1_guard = reserve_decode_l1(mesh)  # noqa: F841
+    cases = [("fresh256", 256, 0), ("fresh2560", 2560, 0), ("unaligned3037+263", 3300, 3037),
+             ("cont8192+1024", 9216, 8192)]
+    only = sys.argv[1:]
+    fails = []
+    try:
+        for i, (name, L, start) in enumerate(cases):
+            if only and name not in only:
+                continue
+            fails += run_case(mesh, W, name, L, start, seed=20 + i)
+    finally:
+        CM.close_mesh(mesh)
+    print("FAILS", fails, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
