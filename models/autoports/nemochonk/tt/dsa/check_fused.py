@@ -86,9 +86,7 @@ def main():
     parser.add_argument("goldens", type=Path)
     parser.add_argument("--layer", type=int, default=5)
     parser.add_argument("--positions", nargs="+", type=int, default=[511, 4096, 32768])
-    parser.add_argument(
-        "--modes", nargs="+", choices=("base", "packed", "window", "prefetch"), default=["window", "prefetch"]
-    )
+    parser.add_argument("--modes", nargs="+", choices=("base", "packed", "window", "dual"), default=["window", "dual"])
     parser.add_argument("--compressed", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)

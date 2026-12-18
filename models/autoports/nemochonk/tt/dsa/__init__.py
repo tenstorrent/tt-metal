@@ -84,9 +84,8 @@ def bind(
     # Eight bytes per candidate plus histogram, output and prefix scratch.
     stripe = -(-(table.shape[-1] * block_size) // 2048) * 32
     if index_mode is None:
-        index_mode = "base"
-    assert index_mode in ("base", "packed", "window", "prefetch")
-    prefetch = index_mode == "prefetch"
+        index_mode = "window" if block_size % 32 == 0 else "base"
+    assert index_mode in ("base", "packed", "window", "dual")
     cbs = [
         cb(20, 8),
         cb(21, 16),
@@ -107,7 +106,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, 64 if prefetch else 8),
+        cb(39, 8),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -118,16 +117,19 @@ def bind(
     if index_mode != "base":
         assert block_size % 32 == 0
         cache_options.append(("PACKED_INDEX", "1"))
-    if index_mode in ("window", "prefetch"):
+    if index_mode in ("window", "dual"):
         cache_options.append(("WINDOW_INDEX", "1"))
-    if prefetch:
-        assert batch == 1
-        cache_options.append(("PREFETCH_INDEX", "1"))
-    read_rt, write_rt, compute_rt = (ttnn.RuntimeArgs() for _ in range(3))
+
+    def group(core):
+        return int(index_mode == "dual" and (core.x + core.y) % 3 != 0)
+
+    read_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
+    write_rt = (ttnn.RuntimeArgs(), ttnn.RuntimeArgs())
+    compute_rt = ttnn.RuntimeArgs()
     tensors = (pos, table, kv, ik_cache)
     common = [packed(boundary), y, *peers]
     for i, core in enumerate(workers):
-        read_rt[core.x][core.y] = [
+        read_rt[group(core)][core.x][core.y] = [
             i,
             *common,
             q,
@@ -139,17 +141,21 @@ def bind(
             *(a.buffer_address() for a in tensors),
             selected.buffer_address() if selected is not None else 0,
         ]
-        write_rt[core.x][core.y] = [i, *common, score_trace.buffer_address() if score_trace is not None else 0]
+        write_rt[group(core)][core.x][core.y] = [
+            i,
+            *common,
+            score_trace.buffer_address() if score_trace is not None else 0,
+        ]
         compute_rt[core.x][core.y] = [i]
     ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]
     for tensor in tensors:
         ct.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
 
-    def kernel(name, compile_args, runtime_args, config):
+    def kernel(name, compile_args, runtime_args, config, grid=cores):
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / name),
             defines=cache_options,
-            core_ranges=cores,
+            core_ranges=grid,
             compile_time_args=compile_args,
             runtime_args=runtime_args,
             config=config,
@@ -161,19 +167,30 @@ def bind(
         math_approx_mode=False,
         bfp8_pack_precise=kv.shape[-1] == 272,
     )
-    kernels = [
-        kernel("read.cpp", ct, read_rt, ttnn.ReaderConfigDescriptor()),
-        kernel(
-            "write.cpp",
-            [
-                batch,
-                2 * output_stride,
-                score_trace.shape[-2] if score_trace is not None else 0,
-                *ttnn.TensorAccessorArgs(pos).get_compile_time_args(),
-            ],
-            write_rt,
-            ttnn.WriterConfigDescriptor(),
-        ),
-        kernel("compute.cpp", [batch], compute_rt, cfg),
+    kernels = [kernel("compute.cpp", [batch], compute_rt, cfg)]
+    write_ct = [
+        batch,
+        2 * output_stride,
+        score_trace.shape[-2] if score_trace is not None else 0,
+        *ttnn.TensorAccessorArgs(pos).get_compile_time_args(),
     ]
+    for which in (0, 1):
+        subset = [c for c in workers if group(c) == which]
+        if not subset:
+            continue
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in subset])
+        dm = ttnn.DataMovementConfigDescriptor
+        nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+        if index_mode == "dual":
+            reader = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=nocs[which])
+            writer = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=nocs[1 - which])
+        else:
+            reader = ttnn.ReaderConfigDescriptor()
+            writer = ttnn.WriterConfigDescriptor()
+        kernels.extend(
+            [
+                kernel("read.cpp", ct, read_rt[which], reader, grid),
+                kernel("write.cpp", write_ct, write_rt[which], writer, grid),
+            ]
+        )
     return Fragment(peers[0], cbs, kernels, semaphores)

@@ -70,7 +70,7 @@ def extend(source, rows):
     return x
 
 
-def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode="base"):
+def run(mesh, inputs, w, gold, positions, block, timing, ties=False, dump=False, compressed=False, index_mode=None):
     batch = len(positions)
     q, kv, iq, ik, mix = inputs
     rows = max(positions) + 1
@@ -249,7 +249,7 @@ def main():
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
-    parser.add_argument("--index-mode", choices=("base", "packed", "window", "prefetch"), default="base")
+    parser.add_argument("--index-mode", choices=("base", "packed", "window", "dual"))
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(27)
