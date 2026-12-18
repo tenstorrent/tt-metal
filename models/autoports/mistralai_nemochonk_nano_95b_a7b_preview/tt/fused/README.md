@@ -205,6 +205,22 @@ alternately. Dense FFN pair, B=1, card, us per program by blocks per core: 0: 86
 resident lies in the top 320 KB of each core (asserted in DecodeStep), so the two rings must fit next to the
 landings in that share.
 
+## Decode L1 residents (L1 contract: top 320 KB of each core; DecodeStep._check_l1 prints the map)
+
+L1 top = allocator base (`address_at_first_l1_cb_buffer`) + L1 bank size (1548288 B with the +64 KB kernel-config
+ring and 24 KB L1_SMALL). L1 buffers are allocated in lockstep (a buffer reserves its range on every core), so:
+* data produced and consumed inside one program is a **program landing** (above), not a resident;
+* data that crosses programs stays resident: hub X and Z (per parity), hub constant tiles, MoE buffers that peers
+  write (until their entry handshake), global semaphores;
+* residents of a few cores reuse the range other few-core residents reserve elsewhere: `resident.Shadow` hands out
+  the hub X/Z range (~176 KB at B=16) on non-hub cores. The GDP constant tiles live there (tensor-backed CBs on the
+  Z tensor with `address_offset`, loaded once from DRAM by `load_role.cpp`).
+
+B=16 map at 398140f: 1032 KB (landings 276, unused GdpDecode.out 64, a stale scratch region 150, scratch 192 = MQA
+staging 156 + CCL staging + GDP gather, hub 186, MoE 102, GDP 62.5). Landings, GDP landing/gather, CCL staging,
+GdpDecode.out, GDP constants (shadow) and MQA staging (program landing + entry handshake, e6731abf2a3) leave hub 186 +
+MoE 102 + small; the MoE entry handshake takes it to ~190 KB.
+
 ## Entry handshake (cross-chip writes into a program landing)
 
 A chip can be one program ahead of a peer (it leaves program N as soon as its own inputs are complete). A remote
