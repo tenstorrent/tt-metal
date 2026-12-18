@@ -1788,14 +1788,27 @@ void kernel_main() {
         NL_tile_regs_release();
         NL_cb_push_back(cb_mx, 1);
         NL_cb_pop_front(cb_m, 1);
-        // O_k (8 tiles) and l as bf16 tiles (BRISC sends their head rows as tile faces)
-        NL_reconfig_data_format_srca(cb_o);  // cb_o, cb_l: fp32
+        // O_k (8 tiles) and l as bf16 tiles (BRISC sends their head rows as tile faces). l goes out rounded (l~), and
+        // O is scaled by l~ / l first, so that the combiners' (sum W O) / (sum W l) uses one consistent l: with O and
+        // l rounded independently a core's output was off by l's rounding, up to 2^-8 per head (gain 0.996 when one
+        // core held all keys)
         NL_pack_reconfig_data_format(cb_ofin);
-        NL_copy_init(cb_o);
         NL_cb_reserve_back(cb_ofin, 9);
-        for (uint32_t d0 = 0; d0 < 9; d0 += 4) {  // 4 tiles per DST round (fp32 DST, half sync)
-            const uint32_t nd = (9 - d0) < 4 ? (9 - d0) : 4;
+        for (uint32_t d0 = 0; d0 < 9; d0 += 3) {  // 3 tiles + the factor per DST round (fp32 DST, half sync)
+            const uint32_t nd = (9 - d0) < 3 ? (9 - d0) : 3;
             NL_tile_regs_acquire();
+            // dst 3 = l~ / l (l is replicated over the columns: an elementwise factor per row)
+            NL_reconfig_data_format_srca(cb_l);
+            NL_copy_init(cb_l);
+            NL_copy_tile(cb_l, 0, 3);
+            NL_copy_tile(cb_l, 0, 2);
+            NL_round_bf16_rows16(2);
+            recip_tile_init();
+            recip_tile(3);
+            NL_mul_binary_tile_init();
+            NL_mul_binary_tile(2, 3, 3);
+            NL_reconfig_data_format_srca(cb_o);
+            NL_copy_init(cb_o);
             for (uint32_t j = 0; j < nd; ++j) {
                 const uint32_t d = d0 + j;
                 if (d < 8) {
@@ -1805,6 +1818,14 @@ void kernel_main() {
                     NL_copy_init(cb_l);
                     NL_copy_tile(cb_l, 0, j);
                 }
+            }
+            NL_mul_binary_tile_init();
+            for (uint32_t j = 0; j < nd; ++j) {
+                if (d0 + j < 8) {
+                    NL_mul_binary_tile(j, 3, j);
+                }
+            }
+            for (uint32_t j = 0; j < nd; ++j) {
                 NL_round_bf16_rows16(j);
             }
             NL_tile_regs_commit();
