@@ -38,6 +38,7 @@ def run(
     check_baseline,
     canonical,
     paired,
+    burst,
     full_stripe,
     direct,
     dump_row,
@@ -124,6 +125,7 @@ def run(
         compact=compact,
         own_queries=own_queries,
         paired=paired,
+        burst=burst,
         full_stripe=full_stripe,
         direct=direct,
         probe=probe,
@@ -309,6 +311,7 @@ def main():
     parser.add_argument("--dump-row", type=int)
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--burst", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--check-baseline", action="store_true")
@@ -353,6 +356,7 @@ def main():
                 a.check_baseline,
                 a.canonical,
                 a.paired,
+                a.burst,
                 a.full_stripe,
                 a.direct,
                 a.dump_row,

@@ -23,6 +23,7 @@ def main():
         "own_queries",
         "canonical",
         "paired",
+        "burst",
         "full_stripe",
         "compact",
         "direct",

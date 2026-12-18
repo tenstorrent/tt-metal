@@ -209,16 +209,19 @@ void kernel_main() {
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
             // Paired matmul waits for both keys before either score
             // becomes available. Keep that many reads ahead of consume.
-#ifdef PAIRED_SCORES
+#if defined(PAIRED_SCORES) || defined(INDEX_BURST)
             constexpr uint32_t delay = 64;
 #else
             constexpr uint32_t delay = 32;
 #endif
             uint32_t next = lo;
 #endif
-            for (uint32_t k = lo; k < hi; k += 32) {
-                cb_reserve_back(IK_RM, 4);
-                const auto dst = get_write_ptr(IK_RM);
+#ifdef INDEX_BURST
+            constexpr uint32_t step = 64;
+#else
+            constexpr uint32_t step = 32;
+#endif
+            auto fetch_page = [&](uint32_t k, uint32_t dst) {
                 const auto n = k + 32 <= end ? 32 : end - k;
                 if (PACKED_KEYS && n == 32) {
                     const auto index = slot(k);
@@ -232,26 +235,42 @@ void kernel_main() {
                     }
                     zero(dst + n * 256, (32 - n) * 256);
                 }
+            };
+            for (uint32_t k = lo; k < hi; k += step) {
+                const bool second = step == 64 && k + 32 < hi;
+                const auto pages = second ? 8u : 4u;
+                cb_reserve_back(IK_RM, pages);
+                const auto dst = get_write_ptr(IK_RM);
+                fetch_page(k, dst);
+                if (second) {
+                    fetch_page(k + 32, dst + 8192);
+                }
 #ifdef SPLIT_DIRECT
                 if (both && k >= lo + delay) {
-                    consume_odd(next);
-                    next += 32;
+                    for (uint32_t j = 0; j < step; j += 32) {
+                        consume_odd(next);
+                        next += 32;
+                    }
                 }
 #endif
 #ifdef PREFETCH_INDEX
                 // The preceding tile needs no more keys. Its compaction
-                // can run while these eight bank requests are in flight.
+                // can run while the bank requests are in flight.
                 if (k >= lo + delay) {
-                    ingest(next);
-                    next += 32;
+                    for (uint32_t j = 0; j < step; j += 32) {
+                        ingest(next);
+                        next += 32;
+                    }
                 }
 #endif
                 noc_async_read_barrier();
-                cb_push_back(IK_RM, 4);
+                cb_push_back(IK_RM, pages);
 #if defined(SPLIT_INDEX) && !defined(PREFETCH_INDEX)
                 if (k >= lo + delay) {
-                    ingest(next);
-                    next += 32;
+                    for (uint32_t j = 0; j < step; j += 32) {
+                        ingest(next);
+                        next += 32;
+                    }
                 }
 #endif
             }

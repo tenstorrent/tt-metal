@@ -34,6 +34,7 @@ def bind(
     own_queries=False,
     canonical=False,
     paired=False,
+    burst=False,
     full_stripe=False,
     direct=False,
     probe=None,
@@ -130,6 +131,8 @@ def bind(
     reuse = {}
     if n // shards * cluster >= tokens:
         reuse = {3: 20, 5: 10, 6: 12, 7: 21, 11: 20}
+        if burst:
+            reuse.update({5: 12, 6: 10})
         if not paired:
             reuse[23] = 18
     for earlier, later in reuse.items():
@@ -222,6 +225,9 @@ def bind(
     if direct:
         assert own_queries and queries == 4 and shards == 2
         cache_options.append(("DIRECT_MERGE", "1"))
+    if burst:
+        assert own_queries
+        cache_options.append(("INDEX_BURST", "1"))
     if paired:
         assert n // shards * cluster >= tokens
         cache_options.append(("PAIRED_SCORES", "1"))

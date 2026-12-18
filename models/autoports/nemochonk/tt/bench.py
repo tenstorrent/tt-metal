@@ -42,6 +42,8 @@ def run(mesh, args):
     for kind, layer in zip(model.pattern, model.layers):
         if kind == "M":
             layer.stage.compact = args.compact
+            if not args.compact:
+                layer.stage.early_gate = layer.stage.pipelined = False
     bfp8_gdp_columns = sum(
         reduced_columns(layer.protect_v)
         for kind, layer in zip(model.pattern, model.layers)
@@ -108,10 +110,10 @@ def run(mesh, args):
         return ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])[0, :batch].clone()
 
     def routes_for(p, feedback, expected):
-        if batch == 1:
-            return torch.arange(10).view(1, 1, 1, 10).expand(1, 28, 1, 10)
         prepare(p)
-        selected = model.boundary.scratch("selection", 1)
+        # At B1 ten distinct routes are guaranteed. Record the real IDs
+        # anyway to detect precision differences across probe schedules.
+        selected = model.moe_exchange._buffers[5, 1] if batch == 1 else model.boundary.scratch("selection", 1)
         # Re-run all programs with intervening readbacks only in this untimed
         # pass. The same selection buffer is reused by the next MoE layer.
         result = []
@@ -150,13 +152,14 @@ def run(mesh, args):
                         samples.append(substeps(timeline, len(model.layers)))
                     report_substeps(label, model.pattern, torch.stack(samples))
                 routes = routes_for(context, name == "feedback", read(tokens))
-                if batch > 1:
-                    filename = label + "_routes.pt"
-                    torch.save(routes, filename)
-                    if args.compare_routes:
-                        previous = torch.load(args.compare_routes / filename, map_location="cpu", weights_only=True)
-                        assert torch.equal(previous, routes), label
-                        print(label, "identical route IDs", routes.numel(), flush=True)
+                assert routes.shape == (args.trials * args.steps, 28, batch, 10)
+                assert (routes >= 0).all() and (routes < 512).all() and (routes.sort().values.diff() > 0).all()
+                filename = label + "_routes.pt"
+                torch.save(routes, filename)
+                if args.compare_routes:
+                    previous = torch.load(args.compare_routes / filename, map_location="cpu", weights_only=True)
+                    assert torch.equal(previous, routes), label
+                    print(label, "identical route IDs", routes.numel(), flush=True)
                 capacity = table.shape[-1] * 32
                 partitioned = (batch == 1 and capacity >= 262144 and context >= 65535) or (
                     batch == 16 and 4096 <= capacity <= 262144

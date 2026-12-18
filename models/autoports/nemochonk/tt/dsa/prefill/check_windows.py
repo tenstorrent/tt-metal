@@ -58,6 +58,7 @@ def check(mesh, ckpt, args):
             pair.stage.hybrid_native = False
             pair.stage.own_queries = False
             pair.stage.paired = False
+            pair.stage.burst = False
             pair.stage.full_stripe = False
             pair.stage.compact = False
             pair.stage.direct = False

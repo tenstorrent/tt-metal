@@ -91,7 +91,7 @@ class GDP:
 
 
 class Mixer(stream._BankStreamOp):
-    def __init__(self, mesh, ckpt, index, stage=GDP, readers=4):
+    def __init__(self, mesh, ckpt, index, stage=GDP, readers=4, *, rebalance=False):
         super().__init__(mesh, readers, exclude=(ring.BOUNDARY_CORE, *stage.excluded))
         prefix = f"layers.{index}."
         self.wide = Wide(mesh, lambda k: ckpt(prefix + k), "attention")
@@ -103,7 +103,7 @@ class Mixer(stream._BankStreamOp):
         assert 96 % workers == 0
         up = torch.nn.functional.pad(up, (0, 0, 0, self.padded - self.stage.in_width))
 
-        self.rebalance = stage is GDP and GDP.rebalance
+        self.rebalance = stage is GDP and (GDP.rebalance or rebalance)
         if self.rebalance:
             assert readers == 4 and self.cols == 5
             blocks = up.view(4, 160, 32, 3072)

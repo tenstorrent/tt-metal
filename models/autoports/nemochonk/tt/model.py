@@ -25,6 +25,7 @@ from .terminal import Embedding, Head
 
 
 class Model:
+    overlap_gdp = False
     head_precision = "bf16"
     wide_fp32 = True
 
@@ -46,8 +47,12 @@ class Model:
         for i, kind in enumerate(self.pattern):
             print(f"loading {i:02d} {kind} after {time.monotonic()-start:.2f}s", flush=True)
             if kind == "M":
-                layer = Mixer(mesh, ckpt, i, GDP, 4)
+                full = GDP.bfp8_from is None or i < GDP.bfp8_from
+                overlap = self.overlap_gdp and not GDP.head_waves
+                layer = Mixer(mesh, ckpt, i, GDP, 4, rebalance=overlap and full)
                 layer.stage.compact = True
+                if overlap:
+                    layer.stage.early_gate = layer.stage.pipelined = layer.stage.batch_overlap = True
             elif kind == "*":
                 layer = Mixer(mesh, ckpt, i, Attention, 3)
                 # CQ0 reuses the indexer normalization buffer at every sparse layer.
@@ -203,6 +208,7 @@ class Model:
                     batch,
                     reuse=layer.reuse if batch >= 8 else 0,
                     striped=layer.striped,
+                    pipeline=layer.pipeline and batch >= 8,
                 )
             elif kind == "-":
                 run, _, _ = bind_dense(layer, b, site, src, dst, batch)
