@@ -8,6 +8,12 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
 void kernel_main() {
+#ifdef MOE_PAYLOAD
+    constexpr uint32_t payload_pages = 4;
+#else
+    constexpr uint32_t payload_pages = 3;
+#endif
+    constexpr uint32_t payload_bytes = payload_pages * 2048;
     constexpr uint32_t workers = get_compile_time_arg_val(0), chunk = get_compile_time_arg_val(1);
     uint32_t rank = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1);
     uint32_t sync = get_arg_val<uint32_t>(2), sx = get_arg_val<uint32_t>(3), sy = get_arg_val<uint32_t>(4);
@@ -23,7 +29,7 @@ void kernel_main() {
     noc_semaphore_wait(registered, workers);
     auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync);
     constexpr uint32_t link = get_compile_time_arg_val(2), links = get_compile_time_arg_val(3);
-    const uint32_t base = get_write_ptr(4) + rank * 6144;
+    const uint32_t base = get_write_ptr(4) + rank * payload_bytes;
     for (uint32_t i = link; i < rows; i += links) {
         // Reusing peer static CBs requires every rank to have entered
         // this operation. Further heartbeats bound continuous multicast
@@ -46,12 +52,12 @@ void kernel_main() {
             }
         }
         uint32_t xy = get_arg_val<uint32_t>(5 + i % workers), x = xy >> 16, y = xy & 65535;
-        uint32_t slot = base + (i / workers) * 4 * 6144;
-        cb_wait_front(15, 3);
+        uint32_t slot = base + (i / workers) * 4 * payload_bytes;
+        cb_wait_front(15, payload_pages);
         const uint32_t src = get_read_ptr(15);
-        noc_async_write(src, get_noc_addr(x, y, slot), 6144);
-        for (uint32_t offset = 0; offset < 6144; offset += chunk) {
-            uint32_t bytes = 6144 - offset < chunk ? 6144 - offset : chunk;
+        noc_async_write(src, get_noc_addr(x, y, slot), payload_bytes);
+        for (uint32_t offset = 0; offset < payload_bytes; offset += chunk) {
+            uint32_t bytes = payload_bytes - offset < chunk ? payload_bytes - offset : chunk;
             const uint64_t dst = safe_get_noc_addr(x, y, slot + offset, 0);
             const uint64_t sem = safe_get_noc_addr(x, y, get_semaphore(5), 0);
             noc_async_writes_flushed();
@@ -71,7 +77,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(5)), 1);
-        cb_pop_front(15, 3);
+        cb_pop_front(15, payload_pages);
     }
     noc_async_atomic_barrier();
     fabric.close();

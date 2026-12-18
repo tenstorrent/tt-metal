@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Measure uncached streaming TTFT and per-user and aggregate decode throughput."""
+
+import argparse
+import json
+import statistics
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import torch
+
+from ..eval.common import collect_metrics, counter_delta
+from .check_server import server
+from .launch import NAME
+
+
+def settings(parser, *, users=1, context=None):
+    parser.add_argument("--context", type=int, default=context)
+    parser.add_argument("--users", type=int, default=users)
+    parser.add_argument("--cache", type=Path)
+    parser.add_argument("--kv-tokens", type=int)
+    parser.add_argument("--chunk", type=int, default=128)
+    parser.add_argument("--trace-bytes", type=int, default=256000000)
+    parser.add_argument("--ready-timeout", type=int, default=1800)
+
+
+def flags(args):
+    result = []
+    for key in ("context", "users", "cache", "kv_tokens", "chunk", "trace_bytes"):
+        value = getattr(args, key)
+        if value is not None:
+            result.extend(["--" + key.replace("_", "-"), str(value)])
+    return result
+
+
+def step_counts(path, offset=0):
+    """Return iteration counts, avoiding assumptions about overlapping CQ submissions."""
+    with path.open() as f:
+        f.seek(offset)
+        records = [json.loads(line) for line in f]
+    prefill = [r for r in records if r["step"] == "prefill"]
+    decode = [r for r in records if r["step"] == "decode"]
+    buckets = Counter(r["bucket"] for r in decode)
+    prompt = sum(end - start for r in prefill for start, end in zip(r["starts"], r["ends"]))
+    sampled = sum(r["host"] for r in decode)
+    return dict(
+        decode_steps=len(decode),
+        decode_buckets=dict(buckets),
+        host_steps=sampled,
+        host_fraction=sampled / len(decode) if decode else None,
+        resident_steps=sum(not r["reload"] for r in decode),
+        page_only_steps=sum(r["page_only"] for r in decode),
+        prefill_steps=len(prefill),
+        continued_rows=sum(start > 0 for r in prefill for start in r["starts"]),
+        computed_prompt_tokens=prompt,
+    )
+
+
+def stream(base, prompt, count, seed, barrier, timeout):
+    payload = {
+        "model": NAME,
+        "prompt": prompt,
+        "max_tokens": count,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005,
+        "seed": seed,
+        "ignore_eos": True,
+        "stream": True,
+        # Continuous counts avoid treating an empty text delta as a missing
+        # token. Returning token IDs would echo the entire prompt on event 1.
+        "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+    }
+    req = Request(base + "/v1/completions", json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    barrier.wait()
+    started = time.monotonic()
+    events = []
+    done = False
+    usage = finish = ident = None
+    try:
+        with urlopen(req, timeout=timeout) as response:
+            for line in response:
+                when = time.monotonic()
+                if not line.startswith(b"data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == b"[DONE]":
+                    done = True
+                    break
+                value = json.loads(raw)
+                if "error" in value:
+                    raise RuntimeError(value["error"])
+                ident = value["id"]
+                if value.get("usage"):
+                    usage = value["usage"]
+                    n = usage["completion_tokens"]
+                    if n and (not events or n > events[-1][0]):
+                        events.append((n, when))
+                for choice in value["choices"]:
+                    finish = choice.get("finish_reason") or finish
+    except HTTPError as exc:
+        raise RuntimeError(exc.read().decode(errors="replace")) from exc
+    ended = time.monotonic()
+    if not done or finish != "length" or not usage or usage["prompt_tokens"] != len(prompt):
+        raise RuntimeError((done, finish, usage))
+    if not events or events[0][0] != 1 or events[-1][0] != count:
+        raise RuntimeError(("missing first or final event", events[:2], events[-2:]))
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    if cached:
+        raise RuntimeError(f"Expected a cold prompt, got {cached} cached tokens")
+    return dict(
+        id=ident,
+        seed=seed,
+        start_s=started,
+        first_s=events[0][1],
+        last_s=events[-1][1],
+        end_s=ended,
+        usage=usage,
+        events=events,
+    )
+
+
+def summarize(requests):
+    # In a staggered batch, the individual decode intervals need not overlap.
+    # Report both raw aggregate rates, preserving wall-clock gaps explicitly.
+    n = sum(x["usage"]["completion_tokens"] - 1 for x in requests)
+    first = min(x["first_s"] for x in requests)
+    last = max(x["last_s"] for x in requests)
+    wall = max(x["end_s"] for x in requests) - min(x["start_s"] for x in requests)
+    intervals = sum(x["last_s"] - x["first_s"] for x in requests)
+    return dict(
+        mean_ttft_s=statistics.fmean(x["first_s"] - x["start_s"] for x in requests),
+        mean_step_ms=1000 * intervals / n,
+        user_tokens_per_s=n / intervals,
+        aggregate_decode_tokens_per_s=n / (last - first),
+        aggregate_wall_tokens_per_s=(n + len(requests)) / wall,
+        wall_s=wall,
+    )
+
+
+def run(base, args, stats, ids):
+    def batch(n, length, repeat, output):
+        barrier = Barrier(n, timeout=90)
+
+        def worker(i):
+            offset = (repeat * 13 + i * 37) % len(ids)
+            shifted = ids[offset:] + ids[:offset]
+            prompt = (shifted * ((length + len(ids) - 1) // len(ids)))[:length]
+            return stream(base, prompt, output, 1700 + 31 * repeat + i, barrier, args.timeout)
+
+        with ThreadPoolExecutor(n) as pool:
+            return list(pool.map(worker, range(n)))
+
+    batch(1, min(128, max(args.lengths)), 0, min(8, args.generate))
+    for length in args.lengths:
+        for users in args.batches:
+            group = f"b{users}-p{length}-o{args.generate}"
+            records = []
+            before = collect_metrics(base, Path(group + ".before.txt"))
+            offset = stats.stat().st_size
+            print("starting", group, flush=True)
+            for repeat in range(args.repeats):
+                replies = batch(users, length, repeat + 1, args.generate)
+                records.append(summarize(replies))
+                Path(f"{group}-r{repeat}.json").write_text(json.dumps(replies))
+                print(group, repeat, records[-1], flush=True)
+            after = collect_metrics(base, Path(group + ".after.txt"))
+            mean = {key: statistics.fmean(r[key] for r in records) for key in records[0]}
+            mean["user_tokens_per_s"] = 1000 / mean["mean_step_ms"]
+            info = dict(
+                users=users,
+                length=length,
+                outputs=args.generate,
+                repeats=args.repeats,
+                preemptions=counter_delta(before, after, "vllm:num_preemptions_total"),
+                **mean,
+                **step_counts(stats, offset),
+            )
+            info["recomputed_prompt_tokens"] = info["computed_prompt_tokens"] - users * length * args.repeats
+            print(json.dumps(info), flush=True)
+            with Path("sweep.jsonl").open("a") as log:
+                print(json.dumps(info), file=log)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    settings(p)
+    p.add_argument("goldens", type=Path)
+    p.add_argument("--lengths", type=int, nargs="+", default=[128])
+    p.add_argument("--batches", type=int, nargs="+")
+    p.add_argument("--generate", type=int, default=128)
+    p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--timeout", type=int, default=600)
+    args = p.parse_args()
+    args.batches = args.batches or [args.users]
+    args.users = max(args.users, max(args.batches))
+    args.context = args.context or max(1024, max(args.lengths) + args.generate)
+    args.kv_tokens = args.kv_tokens or args.users * args.context
+    if min(args.lengths) <= 0 or min(args.batches) <= 0 or args.generate < 2 or args.repeats < 1:
+        p.error("Use positive lengths, concurrency and repeats, and at least two generated tokens")
+    if args.context > 1048576 or args.context < max(args.lengths) + args.generate:
+        p.error("Prompt and generated tokens must fit the model context")
+    ids = torch.load(args.goldens / "tokens.pt", weights_only=True)["input_ids"].tolist()
+    stats = Path("steps.jsonl")
+    with server(flags(args), ready_timeout=args.ready_timeout, stats=stats) as base:
+        run(base, args, stats, ids)
+
+
+if __name__ == "__main__":
+    main()

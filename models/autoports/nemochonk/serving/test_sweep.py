@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only timing, count and raw reply capture tests."""
+
+import asyncio
+import json
+import os
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from unittest.mock import patch
+
+from . import sweep
+from .replies import ReplyLog
+
+
+class TestSweep(unittest.TestCase):
+    def test_events(self):
+        # Initial empty text is still a real generated token. The final
+        # usage-only event must not count as a third token.
+        def part(n, final=False):
+            choices = (
+                [] if final else [{"text": "" if n == 1 else "abc", "finish_reason": "length" if n == 2 else None}]
+            )
+            usage = dict(prompt_tokens=3, completion_tokens=n)
+            return b"data: " + json.dumps(dict(id="run", choices=choices, usage=usage)).encode() + b"\n"
+
+        raw = [part(1), part(2), part(2, True), b"data: [DONE]\n"]
+        with patch.object(sweep, "urlopen", return_value=nullcontext(raw)):
+            with patch.object(sweep.time, "monotonic", side_effect=[0, 1, 1.25, 1.5, 1.6, 2]):
+                row = sweep.stream("http://127.0.0.1:8187", [1, 2, 3], 2, 42, Barrier(1), 10)
+        summary = sweep.summarize([row, row])
+        self.assertEqual(summary["mean_ttft_s"], 1)
+        self.assertEqual(summary["mean_step_ms"], 250)
+        self.assertEqual(summary["user_tokens_per_s"], 4)
+        self.assertEqual(summary["aggregate_decode_tokens_per_s"], 8)
+        self.assertEqual(summary["aggregate_wall_tokens_per_s"], 2)
+
+    def test_counts(self):
+        with TemporaryDirectory() as temp:
+            target = Path(temp) / "steps"
+            records = [
+                dict(step="prefill", starts=[0], ends=[12]),
+                dict(step="prefill", starts=[12, 0], ends=[14, 77]),
+                dict(step="decode", host=False, reload=False, page_only=True, bucket=4),
+                dict(step="decode", host=True, reload=True, page_only=False, bucket=1),
+            ]
+            lines = [json.dumps(r) + "\n" for r in records]
+            target.write_text("".join(lines))
+            counts = sweep.step_counts(target, len(lines[0]))
+            self.assertEqual(counts["computed_prompt_tokens"], 79)
+            self.assertEqual(counts["continued_rows"], 1)
+            self.assertEqual(counts["host_fraction"], 0.5)
+            self.assertEqual(counts["page_only_steps"], 1)
+
+    def test_stream_recording(self):
+        with TemporaryDirectory() as temp, patch.dict(os.environ, NEMO_REPLY_DIR=temp):
+            received = []
+
+            async def receiver(message):
+                received.append(message["body"])
+
+            async def producer(scope, receive, send):
+                for data in (b"partial", b" next", b""):
+                    await send({"type": "http.response.body", "body": data})
+                    self.assertEqual(received[-1], data)
+                    (capture,) = list(Path(temp).glob("*.body"))
+                    self.assertEqual(capture.read_bytes(), b"".join(received))
+
+            scope = dict(type="http", path="/v1/chat/completions")
+            asyncio.run(ReplyLog(producer)(scope, None, receiver))

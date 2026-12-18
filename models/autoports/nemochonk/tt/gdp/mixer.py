@@ -82,7 +82,7 @@ class ProjectionPair:
 
     def fragment(self, x, projected, mixed, partial, rows, first, stop, sync):
         pair = self.decode
-        m = 1 if rows <= 32 else 2 if rows <= 64 else 4
+        m = 1 if rows <= 32 else 2
         k = self.stage.out_k
         down = 12 // pair.readers
         chunk = math.gcd(96, k)

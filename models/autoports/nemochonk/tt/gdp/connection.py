@@ -94,6 +94,8 @@ class Boundary:
             for c in free
             if (not self.exit or not self.sender_grid.contains(c)) and (excluded is None or not excluded.contains(c))
         ]
+        if self.exit and n == 32:
+            n = max(n, (rows + 30) // 31)
         self.helpers = free[: min(n, rows)]
         assert self.helpers
         self.depth = (rows + len(self.helpers) - 1) // len(self.helpers)

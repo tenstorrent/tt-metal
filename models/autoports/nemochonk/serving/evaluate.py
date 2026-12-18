@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run the pinned eval client against a private, logged TT server in one queued job."""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from ..eval.common import SAMPLING, dump
+from .check_server import server
+from .launch import NAME
+from .sweep import flags, settings, step_counts
+
+EVAL = Path(__file__).resolve().parents[1] / "eval"
+
+
+def probe(base, directory):
+    """Confirm complete response recording, incremental delivery and token accounting."""
+    old = set(directory.glob("*.body"))
+    body = {
+        "model": NAME,
+        "messages": [{"role": "user", "content": "What is 23 times 37? Explain the arithmetic briefly."}],
+        "max_tokens": 128,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        **SAMPLING,
+    }
+    req = Request(base + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    start = time.monotonic()
+    raw = bytearray()
+    times = []
+    record = {"request": body, "body": "", "reasoning": ""}
+    done = False
+    try:
+        with urlopen(req, timeout=180) as stream:
+            for line in stream:
+                now = time.monotonic()
+                raw.extend(line)
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                    continue
+                chunk = json.loads(data)
+                if "error" in chunk:
+                    raise RuntimeError(chunk["error"])
+                record["id"] = chunk["id"]
+                if chunk.get("usage"):
+                    record["usage"] = chunk["usage"]
+                for choice in chunk["choices"]:
+                    delta = choice.get("delta", {})
+                    text = delta.get("content") or ""
+                    thought = delta.get("reasoning") or delta.get("reasoning_content") or ""
+                    if text or thought:
+                        times.append(now - start)
+                    record["body"] += text
+                    record["reasoning"] += thought
+                    if choice.get("finish_reason"):
+                        record["finish"] = choice["finish_reason"]
+    except HTTPError as exc:
+        raise RuntimeError(exc.read().decode(errors="replace")) from exc
+    captures = list(set(directory.glob("*.body")) - old)
+    record.update(times_s=times, done=done, files=[str(p) for p in captures])
+    dump(Path("probe.json"), record)
+    if len(captures) != 1 or captures[0].read_bytes() != raw:
+        raise RuntimeError("The server reply log does not reproduce the HTTP response")
+    if not done or not record.get("finish") or not record.get("usage", {}).get("completion_tokens"):
+        raise RuntimeError("The stream is incomplete")
+    if len(times) < 2 or times[-1] - times[0] < 0.001:
+        raise RuntimeError("No evidence of incremental delivery")
+    print("probe", record["id"], record["finish"], record["usage"], len(times), "chunks", flush=True)
+
+
+def harness(args, base):
+    output = Path(args.task).resolve()
+    opts = [
+        "--out",
+        str(output),
+        "--workers",
+        str(args.users),
+        "--model",
+        NAME,
+        "--api-base",
+        base + "/v1",
+        "--server-config",
+        str(Path("server.json").resolve()),
+    ]
+    if args.task.startswith("gpqa"):
+        subprocess.run([sys.executable, str(EVAL / "gpqa.py"), args.task, *opts], check=True)
+    else:
+        # Build the pinned images once before acquiring the serving slot.
+        # Verification and fetched-fix auditing are separate CPU stages.
+        command = [str(args.swe_python), str(EVAL / "swe.py")]
+        subprocess.run([*command, "prepare", args.task, *opts], check=True)
+        subprocess.run([*command, "execute", "agent", "--out", str(output)], check=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    settings(p, users=4, context=73728)
+    p.add_argument(
+        "task", choices=["probe", "gpqa10", "gpqa198", "swe-easy", "swe-hard", "swe-short", "swe10", "swe100"]
+    )
+    p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
+    args = p.parse_args()
+    if args.task.startswith("swe") and not args.swe_python:
+        p.error("Select the dedicated SWE interpreter with --swe-python")
+    if args.task.startswith("gpqa") and args.context <= 65536:
+        p.error("GPQA needs input room plus the configured 65,536 output tokens")
+    args.kv_tokens = args.kv_tokens or args.users * args.context
+    notices = Path("steps.jsonl")
+    options = [*flags(args), "--log-replies"]
+    with server(options, ready_timeout=args.ready_timeout, stats=notices) as base:
+        dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING))
+        probe(base, Path("replies"))
+        if args.task == "probe":
+            return
+        offset = notices.stat().st_size
+        try:
+            harness(args, base)
+        finally:
+            counts = step_counts(notices, offset)
+            dump(Path("accounting.json"), counts)
+            print("evaluation step counts", counts, flush=True)
+
+
+if __name__ == "__main__":
+    main()

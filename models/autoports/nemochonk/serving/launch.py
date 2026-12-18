@@ -126,7 +126,13 @@ def command(args, directory):
         json.dumps({"tt": tt}),
     ]
     if args.log_replies:
-        argv += ["--enable-log-requests", "--enable-log-outputs"]
+        env["NEMO_REPLY_DIR"] = str((Path.cwd() / "replies").resolve())
+        argv += [
+            "--enable-log-requests",
+            "--enable-log-outputs",
+            "--middleware",
+            "models.autoports.nemochonk.serving.replies.ReplyLog",
+        ]
     return env, argv
 
 
