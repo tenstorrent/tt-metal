@@ -127,6 +127,16 @@ to the host program P (names prefixed "mqa."); `extra` lists the tensors the pro
   under the selection.
 - Output: the leader writes each head's 8 d tiles as 2 face rows of 32 B into the relay's mqa_o landing
   (tile 8h + k, row u % R), then +1 on the relay semaphore (B per chip).
+- Precision of the indexer q: qi_raw and ki_raw (fp32 landing) unpack to DST in fp32 (`unpack_fp32_cbs`); through
+  srcA they were truncated to tf32 (indexer q 1.3e-3 off, top-2048 margins up to 1.28e-3 vs fp32 on two b16 users).
+  The q-LN runs on one tile (row 4k + h = head h, d chunk k) and four exact 0/1 matmuls (PT_k) place the q tiles.
+- Constants: every core builds its constant tiles in its own L1 (zero / ones tiles and the leader's LayerNorm tiles
+  from DRAM, the 0/1 patterns as zero copies plus single stores). Group traffic for them cost 9.6K ticks (leader
+  reads, multicasts) or ~50K (every core multicasting a share: many sources into one rectangle serialize).
+- Cross-chip: the CCL staging is a program landing (`prog.landing`, no L1 resident; 156 KB at B = 16). The CCL core's
+  fabric writes go into the peers' leader CBs (cb_dm, cb_land) under the entry handshake (fused/README "Entry
+  handshake"): the leaders signal the CCL core at kernel start, each CCL RISC announces to its direction, the waiter
+  RISC consumes nd - 1 entries before the first send.
 
 ### Timings (1x4 mesh, standalone program, trace replay of 10 x 5 steps)
 
