@@ -1,0 +1,184 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Contiguous variable-length prefill. Every stage takes a physical page table or rank-local activation."""
+
+from time import perf_counter
+
+import torch
+
+import ttnn
+
+from ..attention.prefill import run as attention
+from ..moe.prefill.program import launch as experts
+from ..roofline import VISITS
+from ..tail import LOCAL
+from ..wide_reduce import WideReduce
+from .output import project
+from .program import front
+
+
+class Workspace:
+    def __init__(self, mesh, rows):
+        if not 32 <= rows <= 2048 or rows % 32:
+            raise ValueError(rows)
+        self.rows = rows
+        self.mesh = mesh
+        self.reduce = WideReduce(mesh)
+        self.qkv = self.allocate(2240, tile=True)
+        self.gated = self.allocate(768, ttnn.bfloat16, tile=True)
+        self.partial = self.allocate(2304, tile=True)
+        self.router = self.allocate(2304, ttnn.bfloat16)
+        self.residual = self.allocate()
+
+    def allocate(self, width=2304, dtype=ttnn.float32, *, tile=False):
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([self.rows, width]),
+            dtype,
+            ttnn.TILE_LAYOUT if tile else ttnn.ROW_MAJOR_LAYOUT,
+            self.mesh,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    def layer(self, visit, w, states, prior, cache, pages, start, valid, out, *, profile=None, grouped=False):
+        index = VISITS[visit]
+        save = index % 6 == 0
+        raw, kv, ah, mh = cache
+        mesh = self.mesh
+        assert (valid + 31) // 32 * 32 == self.rows
+
+        def timed(name, fn, *args, **kw):
+            if profile is None:
+                fn(*args, **kw)
+                return
+            t0 = perf_counter()
+            fn(*args, **kw)
+            ttnn.synchronize_device(mesh)
+            profile[name] += perf_counter() - t0
+
+        timed("front_qkv", front, mesh, visit, w, states, prior, self.qkv, mlp=False)
+        timed(
+            "attention",
+            attention,
+            mesh,
+            self.qkv,
+            w["coeff"],
+            raw,
+            pages,
+            kv,
+            w["profiles"],
+            self.gated,
+            start=start,
+            valid_rows=valid,
+            full=index % 6 == 5,
+            wide=True,
+            grouped=grouped,
+        )
+        timed("project", project, mesh, self.gated, w["o"], self.partial)
+        timed(
+            "attn_tp_conv",
+            self.reduce.run,
+            self.partial,
+            self.residual,
+            base=states[-1],
+            history=ah,
+            taps=w["attn_taps"],
+            pages=pages,
+            start=start,
+            valid_rows=valid,
+            add_base=not save,
+        )
+        blocks = states if save else states[:-1]
+        timed("mlp_mix", front, mesh, visit, w, (*blocks, self.residual), prior, self.router, mlp=True)
+        timed("experts", experts, self.router, [w[k] for k in ("router", "bias", "w13", "w2")], self.partial, valid)
+        timed(
+            "mlp_tp_conv",
+            self.reduce.run,
+            self.partial,
+            out,
+            base=self.residual,
+            history=mh,
+            taps=w["mlp_taps"],
+            pages=pages,
+            start=start,
+            valid_rows=valid,
+            add_base=True,
+        )
+
+
+class Prompt:
+    def __init__(self, backbone, cache, rows, context):
+        self.net = backbone
+        self.cache = cache
+        self.context = context
+        self.workspace = Workspace(backbone.mesh, rows)
+        self.states = [self.workspace.allocate() for _ in range(10)]
+        self.tokens = backbone.tail.replicate(torch.zeros(1, rows, dtype=torch.int32), ttnn.int32)
+        self.pages = backbone.tail.replicate(
+            torch.zeros(1, 16 * ((context + 2047) // 2048), dtype=torch.int32), ttnn.int32
+        )
+        self.logits = backbone.tail.allocate(1, LOCAL)
+
+    def update(self, ids, start, table):
+        rows = self.workspace.rows
+        valid = ids.numel()
+        if (
+            not rows - 32 < valid <= rows
+            or not 0 <= start < start + valid <= self.context
+            or 128 * table.numel() < start + valid
+        ):
+            raise ValueError((rows, valid, start, self.context, table.shape))
+        self.start = start
+        self.valid = valid
+        for data, dest in ((ids, self.tokens), (table, self.pages)):
+            values = torch.zeros(1, dest.shape[1], dtype=torch.int32)
+            n = min(data.numel(), dest.shape[1])
+            values[0, :n] = data.flatten()[:n]
+            host = ttnn.from_torch(
+                values,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.net.mesh),
+            )
+            ttnn.copy_host_to_device_tensor(host, dest)
+
+    def run(self, *, project_last=True, profile=None, grouped=False):
+        rows = self.workspace.rows
+        x = self.states[0]
+        self.net.tail.embed(self.tokens, rows, out=x)
+        if profile is not None:
+            ttnn.synchronize_device(self.net.mesh)
+        blocks = prior = ()
+        entry = None
+        for visit, index in enumerate(VISITS):
+            if visit == 6:
+                entry = (x, blocks)
+            if visit in (18, 30):
+                prior = (blocks[-1], x)
+                x, blocks = entry
+            if visit == 42:
+                prior = ()
+                entry = None
+            live = {id(a) for a in (*blocks, x, *prior)}
+            if entry is not None:
+                live.add(id(entry[0]))
+            out = next(t for t in self.states if id(t) not in live)
+            self.workspace.layer(
+                visit,
+                self.net.weights[index],
+                (*blocks, x),
+                prior,
+                self.cache[visit],
+                self.pages,
+                self.start,
+                self.valid,
+                out,
+                profile=profile,
+                grouped=grouped,
+            )
+            if index % 6 == 0:
+                blocks = (*blocks, x)
+            x = out
+        self.final = (*blocks, x)
+        if project_last:
+            self.net.tail.project(self.final, 1, out=self.logits, last_indices=[self.valid - 1])
+        return self.logits if project_last else self.final

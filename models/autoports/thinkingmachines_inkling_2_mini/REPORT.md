@@ -1,4 +1,4 @@
-Current item: direct transfers in wide prompt projections | started 2026-12-18 16:47:20 UTC | next: trace first divergence and check fixed-order decoder | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
+Current item: full wide prompt and per-visit checks | started 2026-12-18 16:48:17 UTC | next: verify fixed-order decoder and short KL | latest B1 32768 DRAM utilization: 27.34% at 8b8e978196a
 
 # Inkling 2 Mini on QB2
 
@@ -209,3 +209,9 @@ Output projection (f11be068b10) passed repeated rows and TP4 checks. Visit 5 too
 The attention-only probe at 359f3d108b7 found no B1 vs B16 mismatch through 255, then 16 differences at 256 with the same projected input. Storing a fixed split index per page avoids changing the BF16 probability scale when the scheduler changes the number of active rows. Check all layers.
 
 Wide projection direct delivery estimate 0.08 h. Each 24-worker group can move a 32×2304 BF16 activation in 24×3×2 unicast transfers per sender at 1 KiB each, around 3.4 µs at 32 B/cycle injection per sender, excluding overhead. Target <500 µs per 128 QKV visit without controllers. The same distribution of 8-tile contiguous reads bounds output projection local injection at 73 µs for 2048 rows. Target <300 µs vs 1682 µs.
+
+At dc33f62869f all 256 initial logit vectors agreed. The first mismatch at position 256 arose in visit 1's attention residual (relative L2 3.45e-6), then amplified to 0.00304 at visit 47. 323 positions differed, max absolute logit difference 15.485. This confirms the attention experiment at full-model level. Chunked short KL mean 0.01964, p95 0.04188, top-1 95.48%. Time to reproduce about 0.08 h, including 0.023 h of device time.
+
+### Wide prompt integration
+
+Estimate 0.25 h. Keep residual activations in a bounded set of row buffers across the three loop passes. The 96-worker front, 96-worker attention, 72-worker projection, 72-worker plus transport TP reduction and 72-worker expert plan use different ownership and staging areas. Combining the live QKV and attention scratch sizes exceeds 1368 KiB per worker. Each TP reduction has private transport cores requiring a common CB address map. Check the seven programs per visit and measure the residual cost of separating stages. Following the initial wide timing data the expected prefill time for 128 rows is 0.2–0.4 s vs 0.49 s on narrow chunks. This experiment remains isolated from default serving.
