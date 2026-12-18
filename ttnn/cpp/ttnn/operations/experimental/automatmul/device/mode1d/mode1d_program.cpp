@@ -699,7 +699,7 @@ Mode1DProgram build_1d_program(
         if (bias) {
             k.defines.emplace_back("AMM_BIAS", std::to_string(CB_BTMP));  // the bias pass's fp32 scratch CB
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};

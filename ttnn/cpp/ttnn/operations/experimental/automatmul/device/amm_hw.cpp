@@ -8,6 +8,7 @@
 // register with classes is qwen38-mm-bw/fp_model/CONSTANTS_REGISTER.md §1. DESIGN §1.6, §1.7, §2.8, §2.15.
 
 #include "amm_hw.hpp"
+#include "amm_unary.hpp"
 #include "amm_debug.hpp"
 
 // the cycle-model hooks round as the Python reference: no FMA contraction
@@ -165,7 +166,8 @@ bool act_fastable(const ActKey& k) {
 }
 
 std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt, bool exact) {
-    if (!key.has_value() || key->op == "RELU") {
+    // NAT12 (UNARY: tt-metal's own SFPU op, p2 holds its second parameter): no implementation bits
+    if (!key.has_value() || key->op == "RELU" || key->op == "UNARY") {
         return key;
     }
     // debug hooks ACT_FAST (default ACT_FAST_FORM) / ACT_ROWS != "0" (amm_debug)
@@ -185,7 +187,7 @@ std::optional<ActKey> act_variant(const std::optional<ActKey>& key, Dt odt, bool
 
 bool is_pair(const std::optional<ActKey>& key) { return key.has_value() && key->op == "SWIGLU"; }
 
-uint32_t act_fast(const ActKey& k) { return (k.p2 & 3) | ((k.p2 & 8) ? 4 : 0); }
+uint32_t act_fast(const ActKey& k) { return k.op == "UNARY" ? 0 : (k.p2 & 3) | ((k.p2 & 8) ? 4 : 0); }
 
 uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th) {
     if (!key.has_value() || !(th <= 16 || M <= 16) || !act_fast(*key) || !act_fastable(*key)) {
@@ -197,12 +199,15 @@ uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th) {
     return 16;
 }
 
-Defines act_defines(const std::optional<ActKey>& key, uint32_t half) {
+Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt) {
     if (!key.has_value()) {
         return {};
     }
     if (key->op == "RELU") {
         return {{"AMM_PACK_RELU", "1"}};
+    }
+    if (key->op == "UNARY") {  // NAT12: tt-metal's SFPU defines on the math thread (amm_epi.h AMM_MATH_ACT)
+        return unary_act_defines(*key, odt);
     }
     Defines impl;
     if (act_fast(*key)) {
@@ -435,6 +440,10 @@ const std::map<std::string, std::pair<double, double>>& act_lm() {
 // Whole tiles run one call's n tiles as one stream; priced at the probe's n = 8 (a tile costs 32 P + O / 8): the
 // probe's batch, an assumption about the kernel's call size. DESIGN §2.15.
 constexpr uint32_t ACT_LM_TILES_PER_CALL = 8;
+// NAT12: a UNARY op's per-application cycles (its init + the matmul re-init) spread over 8 tiles, the same assumption
+// about the final subblock's size as ACT_LM_TILES_PER_CALL (subblocks hold up to 8 Dst tiles). DESIGN.md "Native
+// epilogue: price".
+constexpr double ACT_MATH_TILES_PER_CALL = 8.0;
 
 double act_lm_cycles(const std::string& op, uint32_t r) {
     const auto [P, O] = act_lm().at(op);
@@ -461,6 +470,10 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     if (!key.has_value() || key->op == "RELU") {
         return 0.0;
     }
+    if (key->op == "UNARY") {  // NAT12: per tile + the application's init spread over ACT_MATH_TILES_PER_CALL tiles
+        const auto c = unary_cycles(*key);
+        return c.tile + c.call / ACT_MATH_TILES_PER_CALL;
+    }
     const uint32_t r = half == 0 ? 32 : 4 * ((half + 3) / 4);
     std::string name = act_name(*key);
     if (name.size() > 4 && name.ends_with("_BF4")) {
@@ -472,6 +485,11 @@ double act_cycles(const std::optional<ActKey>& key, uint32_t half) {
     const auto it = act_ab().find(name);
     const auto [a, b] = it != act_ab().end() ? it->second : ACT_AB_DEFAULT;
     return a + b * r;
+}
+
+double act_cyc_arg(const std::optional<ActKey>& key) {
+    const double c = act_cycles(key, 0);
+    return is_unary_key(key) ? -c : c;
 }
 
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th) {

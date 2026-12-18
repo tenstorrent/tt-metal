@@ -722,9 +722,10 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        spec, else filled by a copy).
     activation: fused into the kernels: "relu", "silu", "gelu" ("gelu_approx" fast), "gelu_tanh", "tanh", "sigmoid",
        "sigmoid_approx", "relu6", "hardsigmoid", "hardtanh", "selu", "softplus", a ttnn.UnaryOpType /
-       ttnn.UnaryWithParam of those, or "swiglu" (a paired weight). USE: the other ttnn.linear activations (TRAIL_STRINGS:
-       "exp", "sqrt", "mish", ...; or a UnaryOpType / UnaryWithParam of another op) run after the matmul and its bias
-       as one ttnn.unary_chain, as ttnn.linear runs an activation it cannot fuse (last_info io says so).
+       ttnn.UnaryWithParam of those, or "swiglu" (a paired weight). NAT12: every other ttnn.linear activation
+       (TRAIL_STRINGS: "exp", "sqrt", "mish", ...; or any UnaryOpType / UnaryWithParam ttnn's unary ops run) is fused
+       too, by tt-metal's own SFPU op on the final Dst tiles (after the bias): no op after the call (ttnn.linear runs
+       it as a separate ttnn.unary_chain).
        program_config.fused_activation is taken when activation is None.
     bias: act(a W + b), as ttnn.linear: fused into the kernels (BANDS, GATHER, 2D, 1D); added by one ttnn op after the
        call otherwise (ROWS, SwiGLU, a full [M, N] bias).
@@ -875,9 +876,9 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                              'swiglu=True)')
         # (NAT6, F13: a bfloat4_b output is taken, as tt-metal's linear: the matmul writes bf4, unary_chain runs on it;
         # exabox 291640: tt-metal accepts it, its accuracy that of bf4 rounding before the activation)
-        if trail is not None and _is_swiglu(act):
-            raise ValueError(f"activation {trail} is not fused by automatmul and runs after the call (ttnn.unary_chain), "
-                             "which takes no SwiGLU pair")
+        if trail is not None:  # NAT12: fused natively (tt-metal's SFPU op on the final Dst tiles), no unary_chain
+            act = _unary_key(trail)
+            trail = None
         if output_tile is not None:
             th = a.tile.tile_shape[0] if a.layout == ttnn.TILE_LAYOUT else 32
             if list(output_tile.tile_shape) != [th, 32]:
@@ -892,9 +893,7 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                 raise ValueError(f"in0_column_offset={in0_column_offset} needs a tile-aligned offset into an "
                                  f"interleaved TILE input of width >= offset + K ({coff} + {w.K}) and no transpose_a "
                                  "(as ttnn.linear)")
-        out_mm = output_tensor if trail is None else None
-        if trail is not None:
-            py_io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
+        out_mm = output_tensor
         untilize = output_tensor is None and bool(getattr(program_config, "untilize_out", False))
         if untilize:  # NAT6 (P3): recorded and logged as every other route
             py_io.append("out: program_config.untilize_out -> row-major by ttnn.to_layout (tt-metal's 1D untilize_out "
@@ -907,10 +906,6 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
                                     kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0", bias=bias,
                                     transpose_a=bool(transpose_a), sub_device_id=sub_device_id,
                                     in0_column_offset=coff)
-        if trail is not None:
-            z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
-            ttnn.deallocate(y)
-            y = z
     finally:
         if raw:
             w.W = w0.W = None  # the cache does not keep the caller's tensor alive
@@ -947,17 +942,15 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     act = _act_arg(activation)
     if _is_swiglu(act):
         raise ValueError('automatmul: global_cb: activation="swiglu" needs automatmul\'s paired weight')
-    out_mm = output_tensor if trail is None else None
+    if trail is not None:  # NAT12: fused natively (tt-metal's SFPU op on the final Dst tiles), no unary_chain
+        act = _unary_key(trail)
+        trail = None
+    out_mm = output_tensor
     y, info = _op().automatmul_gcb_matmul(
         a, w, global_cb, activation=act, dtype=dtype, memory_config=memory_config, output_tensor=out_mm,
         fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
         act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id)
     io = []
-    if trail is not None:
-        z = ttnn.unary_chain(y, [trail], memory_config=y.memory_config(), output_tensor=output_tensor)
-        ttnn.deallocate(y)
-        y = z
-        io.append(f"activation {trail} after the call by ttnn.unary_chain (not fused, as ttnn.linear)")
     if untilize_out:  # tt-metal's 1D config with a row-major output
         r = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(y)
@@ -969,6 +962,19 @@ def _gcb_matmul(a, w, global_cb, *, activation, trail, fidelity, dst_fp32, act_e
     if output_tensor is not None and trail is None and not untilize_out:
         return output_tensor
     return y
+
+
+def _unary_key(u):
+    """GCB4 (DESIGN.md 2.69 "Native epilogue"): a ttnn.UnaryWithParam automatmul's own epilogue does not implement ->
+    the C++ key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 = the parameters' fp32 bits): the
+    pipe programs run tt-metal's SFPU op for it on the final Dst tiles."""
+    params = [float(x) for x in (getattr(u, "params", ()) or ())]
+    if len(params) > 2:
+        raise ValueError(f"automatmul: activation {u} has more than two parameters")
+    bits = [_f32_bits(x) for x in params] + [0, 0]
+    op = u.op_type
+    op = int(op.value) if hasattr(op, "value") else int(op)  # (a nanobind enum: .value, not int())
+    return "KEY:UNARY:%d:%d:%d" % (op | (len(params) << 16), bits[0], bits[1])
 
 
 def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):

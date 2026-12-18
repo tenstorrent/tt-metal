@@ -31,6 +31,7 @@
 
 #include "device/amm_debug.hpp"
 #include "device/amm_hw.hpp"
+#include "device/amm_unary.hpp"
 #include "device/l1s/l1s_geometry.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/to_layout/to_layout_op.hpp"
@@ -123,6 +124,13 @@ operations::unary::EltwiseUnaryWithParam unary_of(const std::string& act) {
     };
     const auto k = prim::hw::act_key(act);  // (throws std::invalid_argument for an unknown activation)
     const std::string& op = k->op;
+    if (op == "UNARY") {  // NAT12: any ttnn unary op (its key: op | parameter count << 16, the parameters' fp32 bits)
+        const auto t = static_cast<UnaryOpType>(prim::hw::unary_op_of(*k));
+        const uint32_t np = prim::hw::unary_nparams_of(*k);
+        if (np == 0) return U(t);
+        if (np == 1) return U(t, bits(k->p1));
+        return U(t, bits(k->p1), bits(k->p2));
+    }
     if (op == "RELU") return U(UnaryOpType::RELU);
     if (op == "SILU") return U(UnaryOpType::SILU);
     if (op == "GELU") return U(UnaryOpType::GELU, static_cast<float>(k->p0));

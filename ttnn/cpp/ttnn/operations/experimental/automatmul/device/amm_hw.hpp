@@ -51,7 +51,8 @@ bool act_fastable(const ActKey& key);
 // act_half: 0, or the rows every output tile's epilogue covers
 uint32_t act_half(const std::optional<ActKey>& key, uint32_t M, uint32_t th);
 using Defines = std::vector<std::pair<std::string, std::string>>;
-Defines act_defines(const std::optional<ActKey>& key, uint32_t half);
+// odt (NAT12): the output dtype, for a UNARY key's tt-metal defines (get_defines' input dtype)
+Defines act_defines(const std::optional<ActKey>& key, uint32_t half, Dt odt = Dt::BF16);
 Defines fast_mm_defines(uint32_t th);
 double out_scale(const std::optional<ActKey>& key, Dt odt);
 // bytes of one th x 32 tile in dtype d (bf8: th 32 datums + th 2 exponents; bf4: th 16 + th 2)
@@ -79,6 +80,13 @@ uint32_t mvmul_phases(Fidelity fid);
 // Pack-thread cycles per output tile of the epilogue (_hw.act_cycles); half: act_half's rows (0: whole tiles)
 // (SFPU cycles are not counted as TDP activity: SFPU power is far below FPU power. DESIGN §1.7.)
 double act_cycles(const std::optional<ActKey>& key, uint32_t half);
+// NAT12: the epilogue cycles per output tile as the cost models take them (act_cyc): >= 0 a pack-thread epilogue (the
+// pack thread's pass before each final subblock's pack, amm_act.h), < 0 (its magnitude) a math-thread one (a UNARY key:
+// tt-metal's SFPU op before each final subblock's commit, amm_epi.h AMM_MATH_EPI): the models add act_math_part to the
+// math thread's share of each final subblock and act_pack_part to the pack side's
+double act_cyc_arg(const std::optional<ActKey>& key);
+inline double act_pack_part(double act_cyc) { return act_cyc > 0.0 ? act_cyc : 0.0; }
+inline double act_math_part(double act_cyc) { return act_cyc < 0.0 ? -act_cyc : 0.0; }
 // extra cycles on a core that packs `tiles` final output tiles (_hw.act_tail_cycles)
 double act_tail_cycles(const std::optional<ActKey>& key, uint32_t tiles, uint32_t M, uint32_t th);
 uint32_t out_tile_bytes(uint32_t th, Dt odt);

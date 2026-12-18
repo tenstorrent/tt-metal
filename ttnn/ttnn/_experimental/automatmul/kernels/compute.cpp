@@ -57,6 +57,7 @@
 #if defined(AMM_SFPU_ACT) || defined(AMM_SWIGLU)
 #include "amm_act.h"
 #endif
+#include "amm_epi.h"  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
 #if defined(AMM_SWIGLU)
 // the pack thread waits for the math thread's Dst, folds every gate / up pair into its gate tile, packs those
 #define AMM_OUT_STEP 2
@@ -95,6 +96,7 @@ inline void bias_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, 
     reconfig_data_format(srca_cb, cb_part, srcb_cb, cb_bias);
     pack_reconfig_data_format(cb_part, cb_out);
     add_bcast_rows_init(cb_part, cb_bias);
+    AMM_MATH_EPI_INIT();
     cb_reserve_back(cb_out, outn);
     AMM_RELU_ON();
     for (uint32_t t0 = 0; t0 < n_tiles; t0 += 8) {  // (SwiGLU never has a bias: no pair alignment needed)
@@ -103,6 +105,7 @@ inline void bias_copy_out(uint32_t srca_cb, uint32_t srcb_cb, uint32_t cb_part, 
         for (uint32_t i = 0; i < n; ++i) {
             add_tiles_bcast_rows(cb_part, cb_bias, t0 + i, (t0 + i) % W, i);
         }
+        AMM_MATH_EPI(n);
         tile_regs_commit();
         AMM_PACK_OUT(n, cb_out);
         tile_regs_release();
@@ -149,6 +152,9 @@ inline void body() {
     amm_act::init();  // before the hw startup, as tt-metal's bmm kernels
 #endif
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_in0, cb_in1, cb_out);
+#ifdef AMM_MATH_ACT
+    SFPU_OP_INIT_ACTIVATION
+#endif
 #ifdef AMM_SWIGLU
     amm_act::swiglu_init();  // after the hw startup, as minimal_matmul's fused SwiGLU
 #endif
@@ -196,6 +202,9 @@ inline void body() {
                 cb_pop_front(cb_in0, ablk);
             }
         }
+#ifndef AMM_BIAS
+        AMM_MATH_EPI(MR * W);  // (with a bias: after it, in bias_copy_out)
+#endif
         tile_regs_commit();
 #ifdef AMM_BIAS
         // Dst -> the fp32 partials, then partials + bias -> cb_out
@@ -341,6 +350,7 @@ inline void body() {
         reconfig_data_format_srca(srca_cb, cb_part);
         pack_reconfig_data_format(cb_part, cb_out);
         copy_init(cb_part);
+        AMM_MATH_EPI_INIT();
         cb_reserve_back(cb_out, OUTN);
         AMM_RELU_ON();
         // chunks of 8 Dst tiles: with SwiGLU every chunk holds whole pairs (W even, so pairs start at even indices)
@@ -350,6 +360,7 @@ inline void body() {
             for (uint32_t i = 0; i < n; ++i) {
                 copy_tile(cb_part, t0 + i, i);
             }
+            AMM_MATH_EPI(n);
             tile_regs_commit();
             AMM_PACK_OUT(n, cb_out);
             tile_regs_release();
@@ -359,6 +370,9 @@ inline void body() {
         cb_pop_front(cb_part, MR * W);
 #endif
     }
+#ifdef AMM_UNTILIZE
+    amm_epi::untilize_rows<AMM_UNT_B, W>(cb_out, AMM_UNTILIZE, MR);
+#endif
     if constexpr (W_RES) {
         cb_pop_front(cb_in1, NB * wblk);
     }

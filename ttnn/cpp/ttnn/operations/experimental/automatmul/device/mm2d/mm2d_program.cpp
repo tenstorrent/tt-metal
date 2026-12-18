@@ -273,7 +273,7 @@ Mm2dProgram build_batched_program(
         } else {
             k.defines.emplace_back("AMM_FAST_MM", "1");
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.emplace_back("AMM_FASTBLK", "1");
         if (q > 1) {
@@ -535,7 +535,7 @@ static Mm2dProgram build_sparse_program(
         if (l1acc_en) {
             k.defines.emplace_back("PACKER_L1_ACC", "1");
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.named_compile_time_args = {{"cb_in0", 0},       {"cb_in1", 1}, {"cb_bias", 3},         {"cb_out", 4},
                                      {"cb_intermed0", 5}, {"cb_in0_transposed", 10}, {"bias_ntiles", pcn}};
@@ -1135,7 +1135,7 @@ Mm2dProgram build_mm2d_program(
         if (tra) {
             k.defines.emplace_back("AMM_IN0_TR", "1");  // NAT-4: the in0 transpose pass (cb 0 -> cb 10)
         }
-        const auto ad = hw::act_defines(epi.act, 0);
+        const auto ad = hw::act_defines(epi.act, 0, epi.odt);
         k.defines.insert(k.defines.end(), ad.begin(), ad.end());
         k.defines.insert(k.defines.end(), nob_def1.begin(), nob_def1.end());
         if (rem) {
