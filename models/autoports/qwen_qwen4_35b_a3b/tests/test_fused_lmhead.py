@@ -609,12 +609,17 @@ def main():
                     )
                 if not same:
                     fails.append(f"api step {step}: chips differ")
-            ttnn.synchronize_device(md)
-            t0 = time.time()
-            for _ in range(nrep):
-                head.run()
-            ttnn.synchronize_device(md)
-            print(f"api: {nrep} launches, avg wall {(time.time()-t0)/nrep*1e6:.0f} us")
+            for alt in (0, 1):
+                ttnn.synchronize_device(md)
+                t0 = time.time()
+                for i in range(nrep):
+                    head.run(i % 2 if alt else 0)
+                ttnn.synchronize_device(md)
+                print(
+                    f"api: {nrep} launches, parity {'alternating' if alt else 0}, avg wall {(time.time()-t0)/nrep*1e6:.0f} us"
+                )
+            report_ts(ts_read(shared.ts, md), head.plan, B)
+            return
         elif mode == "acc":
             t0 = time.time()
             gl, hs = golden_logits(Lw, h[:B])

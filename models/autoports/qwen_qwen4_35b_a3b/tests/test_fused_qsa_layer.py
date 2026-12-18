@@ -39,12 +39,12 @@ EPS = 1e-6
 HC = list(range(64))
 LEAD = list(range(0, 64, 8))
 HUB = 109
-NPROJ = 82
+NPROJ = 56
 PROJ = list(range(NPROJ))
 ATT0, NATT = 66, 43
 ATT = list(range(ATT0, ATT0 + NATT))
 HCR = list(range(66))  # rectangle (0,0)-(10,5)
-XFR = list(range(88))  # rectangle (0,0)-(10,7)
+XFR = list(range(66))  # rectangle (0,0)-(10,5)
 ATR = list(range(66, 110))  # rectangle (0,6)-(10,9), includes the hub
 BLOCK = 64
 TOPK = 512
@@ -202,7 +202,7 @@ def packed_weights(L, li, W, md):
             0,
         )  # [5248, 2048]
         tp = tiles_of(wch.T.contiguous())  # [64, 164]
-        pb = [torch.cat([tp[:, p], tp[:, p + NPROJ]]) for p in PROJ]
+        pb = [torch.cat([tp[:, n] for n in range(p, 164, NPROJ)]) for p in PROJ]
         if ch == 0:
             bk_p = balanced_banks([x.shape[0] for x in pb])
         wp, p_wp = pack_blobs(pb, bk_p)
@@ -250,12 +250,15 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         ("keys", keys_tiles * 4096),
         ("pt", ptw),
         ("rmw", 8 * 2048),
-        ("mb", G * 1088),
-        ("mg", G * 512),
     ]:
         doff[name] = o
         o += (n + 63) // 64 * 64
     dm_tiles = (o + 2047) // 2048
+    xoff, o = {}, NT * 9 * 2048
+    for name, n in [("mb", G * 1088), ("mg", G * 512)]:
+        xoff[name] = o
+        o += (n + 63) // 64 * 64
+    xo_tiles = (o + 2047) // 2048
     for name, fmt, n, cores in [
         ("xf", "bf16", 64, XFR + [HUB]),
         ("of", "bf16", 64, HCR + [HUB]),
@@ -286,8 +289,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         ("dl", "fp32", 9, LEAD),
         ("hs", "fp32", 16, [HUB]),
         ("gg", "bf16", 64, [HUB]),
-        ("wp", "bfp8", 128, PROJ),
-        ("po", "fp32", 2, PROJ),
+        ("wp", "bfp8", 192, PROJ),
+        ("po", "fp32", 3, PROJ),
         # attention
         ("dm", "bf16", dm_tiles, ATT),
         ("qc", "bf16", 5, ATT),
@@ -318,7 +321,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         ("mloc", "fp32", 1, ATT),
         ("M", "fp32", 1, ATT),
         ("ob", "bf16", 9, ATT),
-        ("xo", "bf16", NT * 9, ATT),
+        ("xo", "bf16", xo_tiles, leaders),
         ("out", "bf16", 8, ATT),
     ]:
         la.add(name, fmt, n, cores)
@@ -343,7 +346,12 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         sem_ftail=1,
         sem_fsel=2,
     )
-    named = la.named_args() + list(sems.items()) + [(f"doff_{k}", v) for k, v in doff.items()]
+    named = (
+        la.named_args()
+        + list(sems.items())
+        + [(f"doff_{k}", v) for k, v in doff.items()]
+        + [(f"xoff_{k}", v) for k, v in xoff.items()]
+    )
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
 
@@ -351,7 +359,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0):
         return md.worker_core_from_logical_core(core(i))
 
     r0, r1 = noc(0), noc(65)
-    x0, x1 = noc(0), noc(87)
+    x0, x1 = noc(0), noc(65)
     a0, a1 = noc(66), noc(109)
     g0, g1 = noc(0), noc(109)
     hub = noc(HUB)

@@ -52,16 +52,19 @@ constexpr uint32_t cb_qc = NCT("cb_qc"), cb_anw = NCT("cb_anw"), cb_cs = NCT("cb
                    cb_xo = NCT("cb_xo"), cb_out = NCT("cb_out");
 #define DMA(n) (get_write_ptr(cb_dm) + NCT("doff_" n))
 #define DMOFF(n) (NCT("off_dm") + NCT("doff_" n))
+// leader-only mailboxes live behind the fold tiles in cb_xo
+#define XOA(n) (get_write_ptr(cb_xo) + NCT("xoff_" n))
+#define XOOFF(n) (NCT("off_xo") + NCT("xoff_" n))
 
 constexpr uint32_t SEM_SS = NCT("sem_ss"), SEM_DP = NCT("sem_dp"), SEM_R = NCT("sem_r"), SEM_H = NCT("sem_h"),
                    SEM_XF = NCT("sem_xf"), SEM_OF = NCT("sem_of"), SEM_G = NCT("sem_g"), SEM_XG = NCT("sem_xg"),
                    SEM_WR = NCT("sem_wr"), SEM_GO = NCT("sem_go"), SEM_PJ = NCT("sem_pj"), SEM_OF2 = NCT("sem_of2"),
                    SEM_PR = NCT("sem_pr"), SEM_LD = NCT("sem_ld"), SEM_CR = NCT("sem_cr");
 
-constexpr uint32_t NPROJ = 82;  // projection cores 0..81, 2 N tiles each (164 = 5248 / 32)
+constexpr uint32_t NPROJ = 56;  // projection cores 0..55: N tiles n = core + 56 i (3 on cores 0..51, 2 on 52..55)
 constexpr uint32_t ATT0 = 66;   // first attention core
 constexpr uint32_t NATT = 43;   // attention cores 66..108
-constexpr uint32_t NT_ITEMS = 2;
+FORCE_INLINE constexpr uint32_t proj_nt(uint32_t i) { return i < 164 - 2 * NPROJ ? 3 : 2; }
 
 // common args (DM)
 enum : uint32_t {
@@ -93,7 +96,7 @@ enum : uint32_t {
     A_DBGT,
     A_DBGSW,
     A_HCR = 27,   // HC rect noc x0 y0 x1 y1, n (cores 0..65)
-    A_XFR = 32,   // XF rect (cores 0..87)
+    A_XFR = 32,   // XF rect (cores 0..65)
     A_HUB = 37,   // hub noc x y
     A_ATR = 39,   // attention rect (cores 66..109, includes the hub)
     A_ALLR = 44,  // whole grid rect
@@ -686,7 +689,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         }
         // radix select of the TOPK-th largest key over the group (4 rounds of 8/8/8/7 bits)
         const uint32_t hist = DMA("hist"), acc = hist + 1024, msg = hist + 2048, rmsg = hist + 4096;
-        const uint32_t mb = raddr(DMOFF("mb")), res = DMA("res");
+        const uint32_t mb = raddr(XOOFF("mb")), res = DMA("res");
         const uint32_t nkeys = c.nown * 16;
         uint32_t prefix = 0, need = TOPK;
         constexpr uint32_t SH[4] = {23, 15, 7, 0}, W[4] = {8, 8, 8, 7};
@@ -821,11 +824,11 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     stamp<cb_ts>(22);
     // max exchange: local m (rows 0..7 of face 0) -> leader slot j; leader computes M and sends it to the group
     cb_wait_front(cb_mloc, 1);
-    send_to(get_read_ptr(cb_mloc), 512, lx, ly, raddr(DMOFF("mg")) + c.j * 512, s_ld);
+    send_to(get_read_ptr(cb_mloc), 512, lx, ly, raddr(XOOFF("mg")) + c.j * 512, s_ld);
     if (c.leader) {
         wait_sem(s_ld, c.G * (rounds + 1));
         invalidate_l1_cache();
-        const uint32_t mg = DMA("mg"), out = DMA("hist");
+        const uint32_t mg = XOA("mg"), out = DMA("hist");
         for (uint32_t h = 0; h < 8; h++) {
             uint32_t best = p32(mg + h * 64)[0];
             for (uint32_t s = 1; s < c.G; s++) {
@@ -1008,7 +1011,7 @@ void kernel_main() {
             p[192 + i] = get_write_ptr(i);
         }
     }
-    constexpr uint32_t nt = NT_ITEMS;
+    const uint32_t nt = proj_nt(idx);
     if constexpr (Role::hc) {
         const uint32_t j = idx;
         cb_reserve_back(cb_hcst, 12);
@@ -1192,7 +1195,7 @@ void kernel_main() {
         stamp<cb_ts>(2);
     }
     if constexpr (Role::proj) {
-        cb_wait_front(cb_po, NT_ITEMS);
+        cb_wait_front(cb_po, proj_nt(idx));
         noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(SEM_PJ)), 1);
         noc_async_atomic_barrier();
         stamp<cb_ts>(2);
@@ -1257,7 +1260,7 @@ void kernel_main() {
         hc::hc_up_gate<cb_h, cb_wu, cb_g, cb_xn, cb_bin>();
     }
     if constexpr (Role::proj) {
-        mm_cols<cb_xf, cb_wp, cb_po>(NT_ITEMS);
+        mm_cols<cb_xf, cb_wp, cb_po>(proj_nt(idx));
     }
     if constexpr (Role::att) {
         att_trisc(eps_bits);

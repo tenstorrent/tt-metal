@@ -159,6 +159,16 @@ def main():
                 f"hyper delta pcc {ph:.6f} maxabs {(hout[c,:B]-gold['hn'][:B]).abs().max():.4f}"
             )
             ok &= px > 0.9999 and po > 0.999 and ps > 0.99999 and ph > 0.999
+        if os.environ.get("SAVE"):
+            torch.save(
+                dict(S=S[:, :B], gS=torch.stack(gold["S"])[:, :B], rec=rec[:, :B], dbgx=dbgx, xa=gold["xa"]),
+                os.environ["SAVE"],
+            )
+            for c in range(2):
+                pu = [round(pcc(S[c, b], gold["S"][c][b]), 7) for b in range(B)]
+                print(f"chip{c} per-user state pcc min {min(pu)} at {pu.index(min(pu))}; worst 4:", sorted(pu)[:4])
+                ph_ = [round(pcc(S[c, :B, hh], gold["S"][c][:B, hh]), 7) for hh in range(16)]
+                print(f"chip{c} per-head state pcc:", ph_)
         same = (hout[0, :B] - hout[1, :B]).abs().max().item()
         print(f"chips identical hyper out: maxabs diff {same}")
         print("PASS" if ok and same == 0 else "FAIL")
