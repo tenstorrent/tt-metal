@@ -177,7 +177,17 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
 
 
 def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
-    result = _expert_parts(layer, rows, ids, latent, out, full, group_rows)
+    if rows > 2048:
+        # The large prompt layout uses compact records, split W2 columns
+        # and 32 independent sum markers. The legacy planner tops out at 16.
+        from .partition import parts
+
+        assert rows <= 4096 and full is not None and full.rows == rows
+        assert Pipeline.partition and full.partitioned and full.overlap_sum
+        assert (group_rows or Pipeline.group_rows) == 32
+        result = parts(layer, rows, ids, latent, out, 32, full)
+    else:
+        result = _expert_parts(layer, rows, ids, latent, out, full, group_rows)
     if Pipeline.phases < 4:
         assert Pipeline.partition and layer.input_groups and not Pipeline.block
         for op in result[0]:

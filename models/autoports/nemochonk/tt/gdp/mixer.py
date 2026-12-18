@@ -632,6 +632,8 @@ class ProjectionPair:
                     edge.combine_pipeline = streaming and bool(self.mode & 1073741824)
                     edge.stateful_x = streaming and bool(self.mode & (1 << 37))
                     edge.wave128 = streaming and bool(self.mode & (1 << 38))
+                    if streaming:
+                        edge.pull_rows = (1, 8, 16, 4)[self.mode >> 45 & 3]
                     edge.lagged_output = bool(self.mode & 8192)
                     sync.link("down", helper_outputs, "publish", edge.senders, 2)
                 edge.row_offset = row_offset

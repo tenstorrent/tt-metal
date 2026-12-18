@@ -1,4 +1,4 @@
-Current item: Qualify gate distribution at physical 4096 and profile expert tails | Started 2026-12-18T11:41:03Z | Next: Compare overlapped reduction and prompt delivery | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
+Current item: Connect 4096-row compact expert planner and baseline it | Started 2026-12-18T11:43:08Z | Next: Pipeline prompt expansion and explicit ID score validation | B1 32768 decode DRAM utilization: 67.246% forward, 67.092% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -569,3 +569,5 @@ $995.6679 API-equivalent · 1,842,710,485 tokens
 11:41 UTC. 1797593957 embedding T4095/T4096 exact 3729/3728 µs. 1797593973 corrected 16-argument offset, L5/27 T128/513/2048 gates 0/8/16 on the weight reader's NoC all exact, CB audit passed. L5 T2048 6471.7/6375.3/6285.3 µs and L27 6248.3/6126.3/6025.9. L5 planner ready 1321→1051 µs. T513 saved 50/52 µs. T128 only 9/4. Enable 16 on T512 and T2048. Estimate 91.6 ms model improvement for 32K. Verify T4096 separately before changing that default. GDP direct W1 best was 2296.79 µs vs 2316, test cached inputs and a two-transfer pipeline (reference/notes.md).
 
 1797593973 last L27 W2 lane at 5544 µs vs earliest 5272, last sum 5617, receive 5773, normalized 5794, expanded 5852, combined 5901, trace 6026. A double buffered weighted sum could hide fetch and write waits but the sum stays mostly below the critical path, 73 µs terminal gap vs ≥8 µs transfer floor. L27 expansion cadence 140 µs, W2 head start consumed by round 13. Bound combining communication with the next expansion first.
+
+11:43 UTC. 1797594026 forced resume at chunk 512 passed both repetitions of greedy, seeded and mixed penalty/logprobs with 1 preemption each, 130 generated tokens replayed and 318 decode steps (0, 0, 223 on host by mode). 1797594145 rejected T4096 before dispatch. The host entered the 16-marker layout which asserts a maximum of 2048. Connect the 32-marker layout directly on large fused prompts with separate mode checks and retain the old assertion. Estimate 0.04 h including unit probe. GDP burst trials in tt/gdp/notes.md.

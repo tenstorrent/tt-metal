@@ -100,6 +100,7 @@ class Boundary:
         self.combine_pipeline = False
         self.stateful_x = False
         self.wave128 = False
+        self.pull_rows = 1
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -232,11 +233,14 @@ class Boundary:
                     core_ranges=self.sender_grid,
                     compile_time_args=ttnn.TensorAccessorArgs(self.partial).get_compile_time_args(),
                     runtime_args=ts,
-                    defines=panel_flags,
+                    defines=panel_flags + ([("NEMO_PULL_ROWS", str(self.pull_rows))] if self.pull_rows > 1 else []),
                     config=ttnn.ReaderConfigDescriptor(),
                 )
             )
-            cbs.append(cb(self.sender_grid, [15], 12, BF16))
+            # Keep two complete bursts on each sender without crossing a
+            # 64-row panel boundary, including when two links split a panel.
+            assert self.pull_rows in (1, 4, 8, 16)
+            cbs.append(cb(self.sender_grid, [15], max(12, 6 * self.pull_rows), BF16))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
         if self.local_x is not None:
