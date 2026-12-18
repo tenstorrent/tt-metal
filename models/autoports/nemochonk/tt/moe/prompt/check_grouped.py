@@ -121,6 +121,7 @@ def main():
     p.add_argument("--networks", nargs="+", type=int, choices=range(4), default=[Pipeline.networks])
     p.add_argument("--input-groups", action=argparse.BooleanOptionalAction, default=MoE.input_groups)
     p.add_argument("--phases", type=int, nargs="+", choices=(2, 3, 4), default=[Pipeline.phases])
+    p.add_argument("--lanes", type=int, nargs="+", choices=range(2, 7), default=[Pipeline.lanes])
     p.add_argument("--block", nargs="+", type=int, choices=range(16), default=[Pipeline.block])
     p.add_argument("--pairs", nargs="+", type=int, choices=range(7), default=[int(Pipeline.pairs)])
     p.add_argument("--pack-rows", nargs="+", type=int, choices=(0, 1), default=[Pipeline.pack_rows])
@@ -164,6 +165,7 @@ def main():
                 networks,
                 block,
                 phases,
+                lanes,
             ) in product(
                 a.groups,
                 a.ahead,
@@ -180,11 +182,14 @@ def main():
                 a.networks,
                 a.block,
                 a.phases,
+                a.lanes,
             ):
                 Pipeline.assemble_up = bool(assemble)
                 Pipeline.networks = networks
                 Pipeline.block = block
                 Pipeline.phases = phases
+                Pipeline.lanes = lanes
+                print("lanes", lanes, flush=True)
                 print("expert phases", phases, flush=True)
                 Pipeline.pairs = pairs
                 Pipeline.pack_rows = None if pack is None else bool(pack)

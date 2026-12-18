@@ -21,7 +21,7 @@ void kernel_main() {
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));
     const uint32_t count = records[0];
     constexpr uint32_t banks = assignment::banks;
-    const uint32_t first = (bank % banks) * 3 + lane;
+    const uint32_t first = (bank % banks) * MOE_LANES + lane;
     const uint32_t groups = assignment::size(first, count);
 #if MOE_READ_MODE >= 2
     static_assert(banks == 1);

@@ -30,7 +30,7 @@ constexpr uint32_t ring = tile_bytes / (4 * MOE_GROUP * 64), readers = 96 / k;
 constexpr uint32_t latent_ring = 65536 / (3 * MOE_GROUP * 64);
 static_assert(65536 + rows * 64 <= 196608);
 #else
-constexpr uint32_t ring = 2 * lead, readers = 3, latent_ring = ring;
+constexpr uint32_t ring = 2 * lead, readers = MOE_LANES, latent_ring = ring;
 #endif
 static_assert(lead < ring && lead < latent_ring);
 constexpr uint32_t bytes = MOE_GROUP * 64, stride = (MOE_GROUP + 17) / 16 * 16;
@@ -68,7 +68,7 @@ void kernel_main() {
     noc_async_atomic_barrier();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
     events::stamp(2);
-    if (lane == 3) {
+    if (lane == MOE_LANES) {
 #ifdef NEMO_OVERLAP_SUM
         auto selected = TensorAccessor(a, get_arg_val<uint32_t>(15), 128);
         auto partial = TensorAccessor(a, get_arg_val<uint32_t>(16), 8192);

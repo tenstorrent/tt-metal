@@ -13,7 +13,7 @@ constexpr uint32_t banks = 1 << (MOE_PAIRS - 3);
 constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
 #endif
 constexpr uint32_t owners = 8 / banks;
-constexpr uint32_t lanes = 3 * banks;
+constexpr uint32_t lanes = MOE_LANES * banks;
 inline uint32_t source(uint32_t bank, uint32_t b) { return bank / banks * banks + (bank + b) % banks; }
 constexpr uint32_t rounds = MOE_BALANCE;
 constexpr uint32_t period = rounds * lanes + 1;

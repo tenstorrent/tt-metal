@@ -16,10 +16,22 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         assert m == 32 and Pipeline.packed(m) and Pipeline.stages == 0 and Pipeline.ahead == 8
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
-    up, down, _, other = placement(mesh)
+    up, down, shared, other = placement(mesh)
+    lanes = Pipeline.lanes
+    if lanes != 3:
+        assert not (full or Pipeline.pairs or Pipeline.assemble_up or Pipeline.balance)
+        assert 2 <= lanes <= 6
+        # Keep the first three pipelines at their production positions.
+        # Lanes four through six borrow the tiler, shared and helper cores.
+        left, right = [], []
+        for b in range(8):
+            more = shared[4 * b : 4 * b + 4]
+            left.extend([*up[4 * b : 4 * b + 4], more[1], more[3]][:lanes])
+            right.extend([*down[3 * b : 3 * b + 3], more[0], more[2], other[1 + b]][:lanes])
+        up, down = left, right
     if full:
         assert full.l1 and full.parallel
-    else:
+    elif lanes == 3:
         up = [c for i, c in enumerate(up) if i % 4 < 3]
     planner = other[0]
     plan = ranges([planner])
@@ -67,7 +79,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         args(planner, [ids.buffer_address(), *coords(mesh, up + down)]),
         group_rows=m,
     )
-    kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", "56" if full else "48")]
+    kplan.defines = [*kplan.defines, ("NEMO_PLAN_WORKERS", str(len(up) + len(down)))]
     kernels = [kplan]
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
@@ -88,7 +100,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
         sources = coords(mesh, assembly)
         cm = ttnn.RuntimeArgs()
         for i, c in enumerate(cores):
-            bank, lane = divmod(i, 96 // k if full else 3)
+            bank, lane = divmod(i, 96 // k if full else lanes)
             rd[c.x][c.y] = [
                 bank,
                 lane,
@@ -106,7 +118,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                     else []
                 ),
             ]
-            dest = endpoints[lane::3] if lane < 3 else [0] * 8
+            dest = endpoints[lane::lanes] if lane < lanes else [0] * 8
             own = sources[lane::3] if Pipeline.assemble_up and lane < 3 else []
             wr[c.x][c.y] = [
                 i,
