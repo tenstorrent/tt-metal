@@ -620,7 +620,6 @@ def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monk
         ("0.005", {"image": _PICTURE}, True, False),  # a warm-up keeps its own schedule
         ("0.005", {}, False, False),
         ("0.005", {"image": _PICTURE, "last_image": _PICTURE}, False, True),  # the still is the start picture's
-        ("0.005", {"image": _PICTURE, "references": [SimpleNamespace(kind="audio", anchor=False)]}, False, False),
     ],
 )
 def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_sigma(

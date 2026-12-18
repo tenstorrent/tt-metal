@@ -350,9 +350,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _c2s = "off"  # the C2S mode (`C2S_ENV`) the request at hand runs, set by `__call__`
     _c2s_late = False  # mode full: whether the request at hand has its coarse stage, so its late forwards run local
     _c2s_sound_hold = False  # `C2S_SOUND_HOLD_ENV` for the request at hand: its sound waits for the full grid
-    _start_prior = (
-        0.0  # `FLASH_START_PRIOR_ENV` for the request at hand, 0 unless it has a start picture and no references
-    )
+    _start_prior = 0.0  # `FLASH_START_PRIOR_ENV` for the request at hand, 0 unless it has a start picture
     _c2s_host = None  # mode full: (`local_mask_key`, host mask, host counts) of the latest full-grid stage
     _c2s_held = None  # mode full: buffer shapes -> the mask's and the counts' device buffers, one pair per rung
     _c2s_bound = False  # mode full: whether the transformer holds a local routing from an earlier stage
@@ -591,10 +589,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
                 self._c2s = "off"
         self._c2s_sound_hold = self._c2s != "off" and c2s_sound_hold(os.environ)
         # Read for every call, so a worker begun with a bad value never serves. It runs for a start picture, alone or
-        # with a last picture (whose own rows still end the clip on it), not with references: those are untested.
+        # with a last picture (whose own rows still end the clip on it).
         prior = start_prior(os.environ)
-        start_job = kwargs.get("image") is not None and kwargs.get("references") is None
-        self._start_prior = prior if start_job and not self._warming else 0.0
+        self._start_prior = prior if kwargs.get("image") is not None and not self._warming else 0.0
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _denoise_and_decode(self, *, layout, video_rows, scheduler, num_latent_frames, **kwargs):
