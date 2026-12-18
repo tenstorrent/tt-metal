@@ -1167,8 +1167,23 @@ Tensor all_gather_matmul(
 
 // ------------------------------------------------------------------------------------------------ matmul_reduce_scatter
 namespace {
+// GCL4: a conversion the collective ran around its programs, appended to the weight's last_info()["io"] (after the
+// split matmul's own entries; REL side finding 3)
+void add_io(const prim::WeightLayout& L, const std::string& e) {
+    auto ci = last_info(L);
+    std::vector<std::string> io = ci ? ci->io : std::vector<std::string>{};
+    io.push_back(e);
+    set_last_io(L, io);
+}
+
+// tt-metal's reduce-scatter of p [1, 1, S, N] over the weight's group. GCL4: out_mc is the output's placement, sharded
+// included (C6: tt-metal's RS writes L1 / DRAM sharded outputs itself), and a persistent output `out` is written in
+// place (C7: reduce_scatter_minimal_async's persistent output buffers: the intermediate the op would allocate itself,
+// then the caller's output). The output dtype is p's (C5: the partials in the output's dtype, as tt-metal's fused RS
+// ops: the matmul's dtype is the reduce-scatter's).
 Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t axis, bool ring,
-                         const tt::tt_metal::MemoryConfig& out_mc = tt::tt_metal::MemoryConfig{}) {
+                         const tt::tt_metal::MemoryConfig& out_mc = tt::tt_metal::MemoryConfig{},
+                         const std::optional<Tensor>& out = std::nullopt) {
     auto& st = g_rs_sems[mesh->id()];
     if (st.rs.empty()) {  // two sets, alternating per call (tt_transformers' TT_CCL); made on the first call
         const auto g = mesh->compute_with_storage_grid_size();
@@ -1185,9 +1200,41 @@ Tensor tt_reduce_scatter(const Tensor& p, MeshDevice* mesh, uint32_t L, uint32_t
     const uint32_t i = st.i;
     st.i ^= 1;
     const tt::tt_metal::MemoryConfig dram{};
-    return ttnn::experimental::reduce_scatter_minimal_async(
-        p, std::nullopt, 3, st.rs[i], st.bar[i], std::max<uint32_t>(L, 1), out_mc, dram, ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear,
-        std::nullopt, axis, 10, 8, 8);
+    const auto topo = ring ? ttnn::ccl::Topology::Ring : ttnn::ccl::Topology::Linear;
+    std::optional<std::vector<Tensor>> bufs;
+    std::vector<Tensor> own;  // the intermediates allocated here for a persistent output (the op's own otherwise)
+    if (out) {
+        // the intermediate(s) the op would allocate itself: the contiguous ring staging pair, else the input-shaped tiled
+        // one (doubled on a line)
+        if (ring) {
+            try {
+                own = ttnn::experimental::reduce_scatter_minimal_async_create_intermediate_buffer(p, 3, topo, axis);
+            } catch (const std::exception&) {  // (the op uses the tiled layout here: below)
+                own.clear();
+            }
+        }
+        if (own.empty()) {
+            auto sh = p.padded_shape();
+            if (!ring) {
+                sh[0] *= 2;
+            }
+            own.push_back(ttnn::create_device_tensor(
+                tt::tt_metal::TensorSpec(sh, tt::tt_metal::TensorLayout(p.dtype(), p.tensor_spec().page_config(), dram)),
+                mesh));
+        }
+        std::vector<Tensor> v{own[0], *out};
+        if (own.size() > 1) {
+            v.push_back(own[1]);
+        }
+        bufs = v;
+    }
+    Tensor y = ttnn::experimental::reduce_scatter_minimal_async(p, bufs, 3, st.rs[i], st.bar[i], std::max<uint32_t>(L, 1),
+                                                                out ? out->memory_config() : out_mc, dram, topo,
+                                                                std::nullopt, axis, 10, 8, 8);
+    for (auto& t : own) {
+        t.deallocate(true);
+    }
+    return out ? *out : y;
 }
 }  // namespace
 
@@ -1226,26 +1273,30 @@ Tensor matmul_reduce_scatter(
                                     " path serves bf16 x and output, DRAM interleaved, a prepared weight and no bias");
     }
     const std::optional<std::string> path = plain ? path_in : std::optional<std::string>("split");
-    if (!plain) {  // split: partials in bf16 (fp32 for an fp32 output), tt-metal's RS, then the output's dtype
-        const prim::Dt pdt = odt_t == DataType::FLOAT32 ? prim::Dt::FP32 : prim::Dt::BF16;
-        // GCL4: through matmul_io (a bias the picked plan cannot fuse is added after; was matmul(): dropped)
-        Tensor p = matmul_io(x, W, w.layout, std::nullopt, pdt == prim::Dt::FP32 ? DataType::FLOAT32 : DataType::BFLOAT16,
-                             std::nullopt, std::nullopt, o.bias, false, split_mm_plan(), kernel_dir, true);
-        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
-        p.deallocate(true);
-        if (y.dtype() != odt_t) {
-            Tensor z = ttnn::typecast(y, odt_t);  // bf8_b / bf4_b outputs: converted (one ttnn op)
-            y.deallocate(true);
-            y = z;
-        }
-        if (place.convert_to) {
+    if (!plain) {
+        // split: automatmul's matmul (through matmul_io), then tt-metal's RS. GCL4: the partials in the output's dtype
+        // (C5: bf8_b / bf4_b reduced as tt-metal's fused RS ops reduce them, no typecast after), the output written in
+        // its placement (C6) and into the persistent output (C7) by the RS itself
+        Tensor p = matmul_io(x, W, w.layout, std::nullopt, odt_t, std::nullopt, std::nullopt, o.bias, false,
+                             split_mm_plan(), kernel_dir, true);
+        const auto out_mc = place.convert_to.value_or(place.mc);
+        Tensor y;
+        try {
+            y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, out_mc, user_out);
+        } catch (const std::exception&) {
+            if (!place.convert_to || user_out) {
+                throw;
+            }
+            // a sharded placement tt-metal's RS refuses (its validation runs before anything): DRAM, then converted
+            y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
             Tensor z = ttnn::to_memory_config(y, *place.convert_to);
             y.deallocate(true);
             y = z;
+            add_io(L, "rs out: interleaved -> " + mc_sig(*place.convert_to) +
+                          " (to_memory_config; tt-metal's reduce-scatter does not write this placement)");
         }
+        p.deallocate(true);
         if (user_out) {
-            ttnn::copy(y, *user_out);
-            y.deallocate(true);
             return *o.output;
         }
         return unfold(y, f);
@@ -1289,11 +1340,10 @@ Tensor matmul_reduce_scatter(
     if (ent->program == "split") {
         Tensor p = matmul_io(x, w.W, w.layout, std::nullopt, DataType::BFLOAT16, std::nullopt, std::nullopt, std::nullopt,
                              false, split_mm_plan(), kernel_dir, true);
-        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring);
+        Tensor y = tt_reduce_scatter(p, mesh, ring.geo.L, ring.axis, ring.geo.ring, tt::tt_metal::MemoryConfig{},
+                                     user_out);  // GCL4 (C7): a persistent output written in place
         p.deallocate(true);
         if (user_out) {
-            ttnn::copy(y, *user_out);
-            y.deallocate(true);
             return *o.output;
         }
         return unfold(y, f);
@@ -1368,15 +1418,21 @@ Tensor ccl_tt_rs(const Tensor& p_in, CollectiveWeight& w, const std::optional<tt
     o.output = output;
     const auto place = out_place(o);
     const auto user_out = out_view(o, f.M, f.K / ring.n, p_in.dtype());
-    Tensor y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
-    if (place.convert_to) {
+    // GCL4: the placement (C6) and the persistent output (C7) written by the RS itself
+    Tensor y;
+    try {
+        y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.convert_to.value_or(place.mc),
+                              user_out);
+    } catch (const std::exception&) {
+        if (!place.convert_to || user_out) {
+            throw;
+        }
+        y = tt_reduce_scatter(f.x, mesh, ring.geo.L, ring.axis, ring.geo.ring, place.mc);
         Tensor z = ttnn::to_memory_config(y, *place.convert_to);
         y.deallocate(true);
         y = z;
     }
     if (user_out) {
-        ttnn::copy(y, *user_out);
-        y.deallocate(true);
         return *output;
     }
     return unfold(y, f);

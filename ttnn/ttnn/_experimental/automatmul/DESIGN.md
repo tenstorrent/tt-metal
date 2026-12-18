@@ -12227,6 +12227,26 @@ output_tensor and a fusable bias (R12a's fused half; the unfused half stays a co
 around its call (it adds the bias after). Any other caller gets a TT_FATAL before anything runs, so a bias and its
 activation can never be dropped silently again. (The plan check runs per launch, so it covers a re-planned call too.)
 
+**The reduce-scatter's output, native (C5, C6, C7).** The RS split path (and `ccl_tt_rs`, the tt-metal RS signatures'
+second half) ran tt-metal's `reduce_scatter_minimal_async` into DRAM interleaved bf16, then up to three ops: `typecast`
+to a bf8_b / bf4_b output, `to_memory_config` to a sharded placement, `copy` into a persistent output. Now:
+- C5: the matmul writes its partials in the output's dtype and the RS reduces them in it, as tt-metal's fused RS ops do
+  (their `dtype` is the matmul's, which the RS reduces); no typecast.
+- C6: the RS writes the requested placement itself (`reduce_scatter_minimal_async` takes L1 / DRAM width-, height-,
+  L1 block- and ND-sharded output configs). A placement it refuses (its validation runs before anything is enqueued)
+  falls back to DRAM + `to_memory_config`, recorded in the weight's `last_info()["io"]` ("rs out: ...").
+- C7: a persistent output is the RS's own output (`persistent_output_buffers` = the intermediate the op would allocate
+  itself, then the caller's tensor; the ring's contiguous staging pair from
+  `reduce_scatter_minimal_async_create_intermediate_buffer`), so nothing is copied.
+
+**C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
+bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
+shape. GCL3's ABBA (exabox 290786 Galaxy 8 x 4 ring, 290788 QB2 (1, 4); `scratchpad/gcl3/exa`, gcl3_an.py), the split
+path against tt's best of tt_mmrs (minimal_matmul_strided_reduce_scatter_async, its H3 config and QB2 placement
+variants), tt_split and tt_split_mm: Galaxy q_down 0.70-0.91, q_wo 0.68-0.78, l70_ff1 0.50-0.73 of tt; QB2 q4_down
+0.57-0.85, q4_wo 0.62-0.85 (S 128-4096). tt's fused op on QB2 places only with the variant offsets (the H3 (0, 8) offset
+fails to place there).
+
 **Test hook.** `CCL_MM_PLAN=ROWS|2D|BANDS|1D` forces the split matmul's plan (through matmul_io's `plan=`), so every
 plan kind is checked with a bias and an activation (`test_automatmul_ccl_bias.py`, QB2 and Galaxy).
 

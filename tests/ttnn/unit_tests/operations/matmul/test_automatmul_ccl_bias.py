@@ -156,3 +156,59 @@ def test_ag_split_bias_persistent_output(mesh_device, device_params, axis, act, 
     if not fused:
         assert any("copy" in e for e in io), io
     check(out, lambda d: ACTS[act](ag_ref(axis, xs, Wr, d, bias=bias_r)), 0.997, f"ag out {plan}/{act} ({mode})")
+
+
+# ------------------------------------------------------------------------------------------------ RS output I/O (C5-C7)
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("opt", ["odt_bf8", "odt_bf4", "out_tensor", "out_tensor_bf8", "l1_width", "l1_height",
+                                 "dram_width"])
+def test_rs_split_native_output(mesh_device, device_params, axis, opt):
+    """GCL4: the split RS path's output dtype (C5: partials in the output dtype, no typecast), placement (C6: sharded
+    written by tt-metal's RS) and persistent output (C7: written in place by the RS) need no op after the RS"""
+    n = ngroups(axis)[1]
+    S, Kr, N = 256, 1024, 4096
+    Nb = N // n
+    torch.manual_seed(0)
+    Ws = [torch.randn(Kr, N) / math.sqrt(Kr * n) for _ in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Ws, "bf8")
+    Wr = {rank_of(axis, e): t.reshape(Kr, N) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, Kr)
+    b, bias_r = _bias(mesh_device, axis, n, N)
+    kw = {"bias": b}
+    want_dt = {"odt_bf8": ttnn.bfloat8_b, "odt_bf4": ttnn.bfloat4_b, "out_tensor_bf8": ttnn.bfloat8_b}.get(opt,
+                                                                                                     ttnn.bfloat16)
+    if want_dt != ttnn.bfloat16:
+        kw["dtype"] = want_dt
+    grid = mesh_device.compute_with_storage_grid_size()
+    if opt == "l1_width":
+        crs = ttnn.num_cores_to_corerangeset(8, grid, True)
+        kw["memory_config"] = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1,
+                                                ttnn.ShardSpec(crs, (S, Nb // 8), ttnn.ShardOrientation.ROW_MAJOR))
+    if opt == "l1_height":
+        crs = ttnn.num_cores_to_corerangeset(8, grid, True)
+        kw["memory_config"] = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                                                ttnn.ShardSpec(crs, (S // 8, Nb), ttnn.ShardOrientation.ROW_MAJOR))
+    if opt == "dram_width":
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+        kw["memory_config"] = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM,
+                                                ttnn.ShardSpec(crs, (S, Nb // 8), ttnn.ShardOrientation.ROW_MAJOR))
+    out = None
+    if opt.startswith("out_tensor"):
+        out = ttnn.from_torch(torch.zeros(1, 1, S, Nb), dtype=want_dt, layout=ttnn.TILE_LAYOUT, device=mesh_device,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
+        kw["output_tensor"] = out
+    y = amm().matmul_reduce_scatter(x, wt, cluster_axis=axis, **kw)
+    mode, io = _split_mode(wt, "rs", axis)
+    print(f"GCL4 rs {opt}: mode {mode} io {io} out {y.memory_config()}")
+    assert y.dtype == want_dt
+    if out is not None:
+        assert y.buffer_address() == out.buffer_address()
+    if "memory_config" in kw:
+        assert y.memory_config().memory_layout == kw["memory_config"].memory_layout
+        assert y.memory_config().buffer_type == kw["memory_config"].buffer_type
+    assert not any(k in e for e in (io or []) for k in ("typecast", "rs out:", "copy")), io
+    floor = {ttnn.bfloat8_b: 0.995, ttnn.bfloat4_b: 0.97}.get(want_dt, 0.998)
+    check(y, lambda d: rs_ref(axis, xs, Wr, d, bias_r), floor, f"rs {opt}")
