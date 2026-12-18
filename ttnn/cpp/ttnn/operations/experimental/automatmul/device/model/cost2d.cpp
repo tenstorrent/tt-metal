@@ -6388,48 +6388,45 @@ std::pair<double, double> sp_row11_shares(int64_t gx, int64_t Kt, int64_t Nt, in
     }
     return {b4 > 0.0 ? b4w / b4 : 0.0, b0 > 0.0 ? b0e / b0 : 0.0};
 }
-// SPM6 (DESIGN 2.73): a door's delivered rate, B/clk, when all 8 doors serve deep reader queues at once on one static
-// request VC (the sparse reader's), from GDDR 291878 case H4 (32 sources, source c -> bank c % 8, both door columns;
-// class H): at n reads in flight per (source, door) and 1088 B,
-// - bank 0's door (0, 11): 29.0 / 27.4 / 27.5 at n 4 / 8 / 15 (the row-11 coupling, ISR-1: there every bank-4 response
-//   passed its router; H2, the west column alone, loses nothing), so with a share p of the other door's responses
-//   passing, the door keeps its own rate minus p of that loss (the link's time share); bank 4's door the same with p0
-//   (the same router arrangement at (9, 11); not measured on its own);
-// - banks 1 / 2 / 3 (the west column's one-VC request head-of-line): 33.2 / 41.2 / 41.2 at n 8, 32.3 / 34.4 / 40.9 at
-//   n 15 (none at n 4);
-// - 576 B pages: no loss at any n (the doors run under their rate); between 576 and 1088 B linear in the bytes.
-// Below the first lossy depth the door's own rate; between the measured depths linear in n; beyond 15 the n 15 value.
-// Returned: the cap on the door's delivered rate (the door's own one-stream rate where nothing binds).
-double sp_door_cap(int bank, double n, double p_pass, double page_bytes, double f_ghz) {
-    const double own = page_bytes / noc::door_read_cycles(page_bytes, f_ghz, 1);
+// SPM6 (DESIGN 2.73): the share of its rate a door delivers when all 8 doors serve deep reader queues at once on one
+// static request VC (the sparse reader's), from GDDR 291878 case H4 (32 sources, source c -> bank c % 8, both door
+// columns; class H): delivered / the sources' demand at n reads in flight per (source, door), 1088 B:
+// - bank 0's door (0, 11): 29.0 / 32.7, 27.4 / 41.2, 27.5 / 41.6 at n 4 / 8 / 15 (the row-11 coupling, ISR-1: there
+//   every bank-4 response passed its router; H2, the west column alone, loses nothing), so with a share p of the other
+//   door's responses passing, the door loses p of that (the link's time share); bank 4's door the same with p0 (the same
+//   router arrangement at (9, 11); not measured on its own);
+// - banks 1 / 2 / 3 (the west column's one-VC request head-of-line, past DOOR_RD + REQ_VC_BUF requests queued a door):
+//   33.2 / 41.2 / 41.2 of 41.2 at n 8, 32.3 / 34.4 / 40.9 of 41.6 at n 15, none at n 4.
+// The loss is the requests' (a queue of request headers, not of bytes): a share of the door's rate at any page size.
+// (H4's 576 B runs show none because their sources never queued: 21.8-22.0 B/clk of demand under the door's 32.)
+// Below the first lossy depth 1; between the measured depths linear in n; beyond 15 the n 15 share.
+double sp_door_share(int bank, double n, double p_pass) {
     struct Pt {
-        double n, r;
+        double n, f;
     };
-    static const std::array<std::array<Pt, 4>, 4> H{{{{{2, 0}, {4, 29.0}, {8, 27.4}, {15, 27.5}}},
-                                                     {{{4, 0}, {8, 33.2}, {15, 32.3}, {15, 32.3}}},
-                                                     {{{8, 0}, {8, 0}, {15, 34.4}, {15, 34.4}}},
-                                                     {{{8, 0}, {8, 0}, {15, 40.9}, {15, 40.9}}}}};
+    static const std::array<std::array<Pt, 4>, 4> H{{{{{2, 1.0}, {4, 29.0 / 32.7}, {8, 27.4 / 41.2}, {15, 27.5 / 41.6}}},
+                                                     {{{4, 1.0}, {8, 33.2 / 41.2}, {15, 32.3 / 41.6}, {15, 32.3 / 41.6}}},
+                                                     {{{8, 1.0}, {8, 1.0}, {15, 34.4 / 41.6}, {15, 34.4 / 41.6}}},
+                                                     {{{8, 1.0}, {8, 1.0}, {15, 40.9 / 41.6}, {15, 40.9 / 41.6}}}}};
     const int row = bank == 4 ? 0 : bank;
     if (row > 3) {
-        return own;
+        return 1.0;
     }
     const auto& h = H[size_t(row)];
-    auto at = [&](double v) { return v > 0.0 ? std::min(v, own) : own; };
-    double r = own;
-    if (n >= h[3].n) {
-        r = at(h[3].r);
-    } else {
+    double f = h[3].f;
+    if (n < h[0].n) {
+        f = 1.0;
+    } else if (n < h[3].n) {
         for (size_t i = 1; i < h.size(); ++i) {
             if (n < h[i].n) {
                 const double a = std::clamp((n - h[i - 1].n) / std::max(1e-9, h[i].n - h[i - 1].n), 0.0, 1.0);
-                r = at(h[i - 1].r) + a * (at(h[i].r) - at(h[i - 1].r));
+                f = h[i - 1].f + a * (h[i].f - h[i - 1].f);
                 break;
             }
         }
     }
     const double share = (bank == 0 || bank == 4) ? std::clamp(p_pass, 0.0, 1.0) : 1.0;
-    const double by_bytes = std::clamp((page_bytes - 576.0) / (1088.0 - 576.0), 0.0, 1.0);
-    return own - share * by_bytes * (own - r);
+    return 1.0 - share * (1.0 - f);
 }
 }  // namespace
 
@@ -6603,7 +6600,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                             r.iss = (C::C_ISS1_BLK + nreq1 * C::C_PG_L1) / fk;
                         } else {
                             const int64_t conc = std::min<int64_t>({G, std::max<int64_t>(1, Av), kw.bpb > 0 ? int64_t(kw.bpb) : G});
-                            // SPM6 (DESIGN 2.73): each door at its page time under the all-doors-busy law (sp_door_cap:
+                            // SPM6 (DESIGN 2.73): each door at its page time under the all-doors-busy law (sp_door_share:
                             // the row-11 coupling at this placement's shares, the west column's request head-of-line),
                             // the reader's period its slowest door's; n = the reader's reads in flight to that door
                             const auto [p4, p0] = kw.bpb > 0 ? std::pair<double, double>{0.0, 0.0}
@@ -6614,8 +6611,7 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                                     continue;
                                 }
                                 const double S = pat.parts[size_t(b)] * double(conc);
-                                const double cap = sp_door_cap(b, ahead * pat.blk[size_t(b)], b == 0 ? p4 : p0, double(w_tb), fk / 1e3);
-                                const double dt = std::max(sp_dt, double(w_tb) / cap);
+                                const double dt = sp_dt / sp_door_share(b, ahead * pat.blk[size_t(b)], b == 0 ? p4 : p0);
                                 iss = std::max(iss, sp_door_period(S, ahead, pat.blk[size_t(b)], dt, sp_rt, loop1));
                                 first = std::max(first, sp_rt + (pat.blk[size_t(b)] - 1.0) * S * dt);
                                 r.dt = std::max(r.dt, dt);
