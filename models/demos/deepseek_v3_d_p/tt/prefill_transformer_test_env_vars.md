@@ -6,11 +6,9 @@ itself, its `conftest.py`, and the helper modules it imports.
 
 ## How env vars get resolved
 
-The test runs the **`DSV3` variant** by default (from `tests/model_variants.py`).
-Several env var *names* are indirected through the variant definition — that's why
-the DSV3 run uses `DEEPSEEK_V3_HF_MODEL`, `TT_DS_PREFILL_TTNN_CACHE`, and
-`TT_DS_PREFILL_HOST_REF_CACHE`. For the Kimi variant the same roles map to
-different names (see the Kimi section).
+Tests select GLM-5.3 or Mistral Small 4 through their parametrized adapter.
+Use `GLM53_HF_MODEL` and `TT_GLM53_PREFILL_TTNN_CACHE` for GLM. Shared dense
+reference helpers still use the `DEEPSEEK_V3_*` and `TT_DS_*` variables below.
 
 The three reference sources for PCC checks are tried in priority order:
 
@@ -187,17 +185,6 @@ Path where the above warning is also appended (CI job summary).
 
 ---
 
-## Kimi variant equivalents (only if you run the `kimi_k2_7` variant)
-
-Same roles as the DSV3 names above:
-
-- `DEEPSEEK_V3_HF_MODEL` → `KIMI_K2_7_HF_MODEL`
-- `TT_DS_PREFILL_TTNN_CACHE` → `TT_KIMI_PREFILL_TTNN_CACHE`
-- `TT_DS_PREFILL_HOST_REF_CACHE` → `TT_KIMI_PREFILL_HOST_REF_CACHE`
-- `DEEPSEEK_V3_MLA_REF_CACHE` → `KIMI_MLA_REF_CACHE`
-
----
-
 ## Mistral variant equivalents (only if you run the `mistral_small_4` variant)
 
 Same roles again:
@@ -227,16 +214,3 @@ so setting them here has no effect. Note the runner uses `PREFILL_TTNN_CACHE` /
 names — don't confuse the two families.
 
 ---
-
-## Minimal working example (DSV3)
-
-```bash
-TT_DS_PREFILL_TTNN_CACHE=/mnt/models/DeepSeek-R1-0528-Cache/DeepSeek-R1-0528-Cache-prefill_secure \
-DEEPSEEK_V3_HF_MODEL=/mnt/models/deepseek-ai/DeepSeek-R1-0528 \
-TT_DS_PREFILL_HOST_REF_CACHE=/mnt/models/deepseek-prefill-cache/golden/ \
-pytest models/demos/deepseek_v3_d_p/tests/test_prefill_transformer.py
-```
-
-The effective working set for this test is: `DEEPSEEK_V3_HF_MODEL`,
-`TT_DS_PREFILL_TTNN_CACHE`, `TT_DS_PREFILL_HOST_REF_CACHE` (+ optionally
-`DEEPSEEK_V3_TRACE_DIR` and `HF_HOME`).
