@@ -15,6 +15,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import parametrize, resolve_quasar_sfpu_variant, runtime
 from helpers.perf.core import create_test_or_perf_config
+from helpers.sfpu_op_types import op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
@@ -181,6 +182,7 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
             TYPECAST_FORMATS(
                 input_format=variant.sfpu_src, output_format=variant.sfpu_dst
             ),
+            *op_types_templates(),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -216,3 +218,12 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# The same tests with the same cases, built with SFPU_OP_TYPES: a pair that has a Dest op type runs through it.
+test_eltwise_unary_typecast_op_types_quasar = op_types_twin(
+    test_eltwise_unary_typecast_quasar
+)
+test_eltwise_unary_typecast_int32_op_types_quasar = op_types_twin(
+    test_eltwise_unary_typecast_int32_quasar
+)

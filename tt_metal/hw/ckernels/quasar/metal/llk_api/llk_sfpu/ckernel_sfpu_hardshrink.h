@@ -17,7 +17,7 @@
 namespace ckernel::sfpu {
 
 /**
- * @brief Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per store.
+ * @brief Programs ADDR_MOD_6 = {dest.incr = 2 * SFP_ROWS}, two sfpi rows per body of @ref calculate_hardshrink.
  *
  * @note ADDR_MOD_6 is shared: call this after any other init that programs it.
  */
@@ -78,30 +78,35 @@ struct math_for<op::Hardshrink, LAYOUT> {
 };
 
 /**
- * @brief hardshrink(x, lambda) = x if |x| > lambda, else 0, over ITERATIONS Dest rows (must be even), in place.
+ * @brief hardshrink(x, lambda) = x if |x| > lambda, else 0, over ITERATIONS Dest rows (must be even).
  *
- * @param param0: lambda as fp32 bits.
  * @note Call @ref hardshrink_init first: the second store of each row pair advances Dest through ADDR_MOD_6.
  */
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS,
-    bool is_fp32_dest_acc_en = true,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void calculate_hardshrink(std::uint32_t param0) {
+template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en = true>
+inline void calculate_hardshrink(uint32_t param0) {
     static_assert(ITERATIONS % 2 == 0, "calculate_hardshrink() processes dest rows in pairs.");
-    using Math = HardshrinkMath<true /*IN_PLACE*/, 2 /*ROWS*/>;
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    // ADDR_MOD_6 (hardshrink_init) advances Dest by the row pair on its last store, in place of a dst_reg += 2.
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
-    const auto setup = math_setup<Math>(param0);
+    // Hardshrink(x, λ) = x if |x| > λ, else 0
+    // Single comparison using abs: setsgn(v, 0) clears sign bit
+    // param0 contains lambda as FP32 bits. For BF16 inputs, the host pre-rounds
+    // lambda to BF16 precision (then re-expands to FP32) so that FP32→FP19b
+    // truncation on SFPU preserves the BF16 value exactly. For FP32 inputs,
+    // lambda is passed as full FP32, so both input and lambda undergo the same
+    // FP32→FP19b truncation, keeping comparisons consistent.
+    sfpi::vFloat lambda = Converter::as_float(param0);
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS; d += 2) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        sfpi::vFloat v0 = sfpi::dst_reg[0];
+        sfpi::vFloat v1 = sfpi::dst_reg[1];
+        sfpi::vFloat abs_v0 = sfpi::setsgn(v0, 0);
+        sfpi::vFloat abs_v1 = sfpi::setsgn(v1, 0);
+        v_if(abs_v0 <= lambda) { sfpi::dst_reg[0] = 0.0f; }
+        v_endif;
+        v_if(abs_v1 <= lambda) { sfpi::dst_reg[1].mode(ADDR_MOD_6) = 0.0f; }
+        v_endif;
     }
 }
 
-/** @brief Dest hardshrink op type: the in-place row-pair ADDR_MOD_6 loop, see @ref calculate_hardshrink. */
+/** @brief Dest hardshrink op type: the in-place row-pair ADDR_MOD_6 loop. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
@@ -114,7 +119,16 @@ struct SfpuDestOp<HardshrinkMath<false /*IN_PLACE*/, 1 /*ROWS*/>, LAYOUT, ITERAT
 
     static void init_op() { hardshrink_init(); }
     static void calculate(const std::uint32_t param0) {
-        calculate_hardshrink<false /*APPROXIMATION_MODE*/, ITERATIONS, true /*is_fp32_dest_acc_en*/, LAYOUT>(param0);
+        static_assert(ITERATIONS % 2 == 0, "the Dest hardshrink loop processes dest rows in pairs.");
+        using Math = HardshrinkMath<true /*IN_PLACE*/, 2 /*ROWS*/>;
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        // ADDR_MOD_6 (hardshrink_init) advances Dest by the row pair on its last store, in place of a dst_reg += 2.
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
+        const auto setup = math_setup<Math>(param0);
+#pragma GCC unroll 4
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        }
     }
 };
 

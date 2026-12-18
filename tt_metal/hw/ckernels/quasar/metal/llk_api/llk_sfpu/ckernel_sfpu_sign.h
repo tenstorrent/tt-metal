@@ -42,19 +42,25 @@ struct math_for<op::Sign, LAYOUT> {
     using type = SignMath;
 };
 
-// Sign of a Dest span in place; the argument is unused. Not unrolled.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void calculate_sign(const std::uint32_t /*exponent_size_8*/) {
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<SignMath>();
+template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+inline void calculate_sign(const uint /*exponent_size_8*/) {
+// All params are in FP16 format
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<SignMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        sfpi::vFloat v = sfpi::dst_reg[0];
+        // copysgn stamps v's sign bit onto 1.0, which is exactly the v < 0 arm. Only the
+        // zero case is left for a branch, so the v_elseif and its predicate-complement
+        // disappear.
+        sfpi::vFloat res = sfpi::copysgn(sfpi::vFloat(1.0f), v);
+        // SFPSETCC is unspecified for -0.0 (VectorUnit.md), so a bare compare can miss it.
+        v_if(sfpi::abs(v) == 0.0F) { res = 0.0f; }
+        v_endif;
+        sfpi::dst_reg[0] = res;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest sign op type: the loop of @ref calculate_sign, not unrolled. */
+/** @brief Dest sign op type: a row loop that is not unrolled. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -63,8 +69,18 @@ struct SfpuDestOp<SignMath, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void calculate() {
-        calculate_sign<false /*APPROXIMATION_MODE*/, ITERATIONS, LAYOUT>(0 /*exponent_size_8, unused*/);
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<SignMath>();
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<SignMath, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
     }
 };
 

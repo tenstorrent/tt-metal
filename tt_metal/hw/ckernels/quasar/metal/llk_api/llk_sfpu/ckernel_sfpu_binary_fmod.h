@@ -46,6 +46,27 @@ struct FmodIntMath {
     }
 };
 
+// FMOD = a - trunc(a / b) * b
+// Implemented using 32-bit integer remainder kernel (see ckernel_sfpu_remainder_int32.h)
+sfpi_inline void calculate_fmod_int32_body(
+    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+    constexpr uint dst_tile_size_sfpi = 32;
+
+    // Read inputs
+    sfpi::vInt a_signed = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+    sfpi::vInt b_signed = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+
+    // Compute unsigned remainder
+    sfpi::vInt r = compute_unsigned_remainder_int32(a_signed, b_signed);
+
+    // FMOD sign handling (result has the same sign as a)
+    v_if(a_signed < 0) { r = -r; }
+    v_endif;
+
+    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
+}
+
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
     // fmod(a, b) = a - trunc(a/b) * b on the magnitudes; the sign of a is applied once at the end.
@@ -84,13 +105,15 @@ sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
     return result;
 }
 
-// Int32 fmod over two Dest tiles into a third, two's complement; call fmod_int32_init first. Forced inline so the
-// scheduled reciprocal callbacks do not make SFPI outline this loop and lose constant tile indices at the caller.
+// Force inlining so the scheduled reciprocal callbacks do not make SFPI outline
+// this loop and lose constant tile indices at the caller.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-sfpi_inline void calculate_fmod_int32(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    SfpuDestOp<FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>, sfpi::DataLayout::I32, ITERATIONS>::calculate(
-        dst_index_in0, dst_index_in1, dst_index_out);
+sfpi_inline void calculate_fmod_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        calculate_fmod_int32_body(dst_index_in0, dst_index_in1, dst_index_out);
+        sfpi::dst_reg++;
+    }
 }
 
 /** @brief Float fmod math policy for two tiles, out = a - trunc(a / b) * b; a 16-bit register rounds to bf16. */
@@ -101,8 +124,43 @@ struct BinaryFmodMath {
     // The Newton-Raphson constant of the reciprocal.
     static void init_op() { _init_reciprocal_<false /*APPROXIMATION_MODE*/>(); }
 
-    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
-        return _sfpu_binary_fmod_<IS_FP32>(in0, in1);
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
+        // fmod(a, b) = a - trunc(a/b) * b on the magnitudes; the sign of a is applied once at the end.
+        sfpi::vFloat a_abs = sfpi::abs(a);
+        sfpi::vFloat b_abs = sfpi::abs(b);
+
+        sfpi::vFloat recip = ckernel::sfpu::_sfpu_reciprocal_<2>(b_abs);
+        // The product first: as an argument beside setup() it would be issued after the constant setup() loads.
+        sfpi::vFloat quotient = a_abs * recip;
+        sfpi::vFloat trunc_div = TruncMath::apply(TruncMath::setup(), quotient);
+        sfpi::vFloat result = a_abs - trunc_div * b_abs;
+
+        // The reciprocal error can leave trunc(a/b) one too low, or up to two too high (quotients above
+        // 2^24), so step the remainder back into [0, |b|).
+        v_if(result >= b_abs) { result = result - b_abs; }
+        v_endif;
+        v_if(result < sfpi::vFloat(0.0f)) { result = result + b_abs; }
+        v_endif;
+        v_if(result < sfpi::vFloat(0.0f)) { result = result + b_abs; }
+        v_endif;
+
+        // Handle special cases using conditional assignment (NOT early return!)
+        // When a == b, fmod(a, b) = 0
+        v_if(a == b) { result = sfpi::vFloat(0.0f); }
+        v_endif;
+
+        // fmod takes the sign of a, a zero remainder included (fmod(-6, 3) = -0, as std::fmod).
+        result = sfpi::copysgn(result, a);
+
+        // Handle division by zero - return NaN
+        v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }
+        v_endif;
+
+        if constexpr (!IS_FP32) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+
+        return result;
     }
 };
 
@@ -115,30 +173,22 @@ struct math_for<op::BinaryFmod, LAYOUT> {
         BinaryFmodMath<LAYOUT == sfpi::DataLayout::F32>>;
 };
 
-// Float fmod over two Dest tiles into a third, with the sign of the dividend; call fmod_binary_init first.
-template <
-    bool APPROXIMATION_MODE,
-    int ITERATIONS,
-    bool is_fp32_dest_acc_en,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void calculate_sfpu_binary_fmod(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
-    constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    using Math = BinaryFmodMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
-    const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
-    const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
-    const auto setup = math_setup<Math>();
-    // Not unrolled, unlike the shared Dest loop.
+template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+inline void calculate_sfpu_binary_fmod(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
+        // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+        constexpr uint dst_tile_size_sfpi = 32;
+        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+
+        sfpi::vFloat result = _sfpu_binary_fmod_<is_fp32_dest_acc_en>(in0, in1);
+
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest float fmod op type: the loop of calculate_sfpu_binary_fmod, which is not unrolled. */
+/** @brief Dest float fmod op type: its row loop is not unrolled. */
 template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS>
 struct SfpuDestOp<BinaryFmodMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
     : SfpuDestOpBase<
@@ -150,20 +200,37 @@ struct SfpuDestOp<BinaryFmodMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileSha
     static void init_op() { BinaryFmodMath<IS_FP32>::init_op(); }
     static void calculate(
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        calculate_sfpu_binary_fmod<false /*APPROXIMATION_MODE*/, ITERATIONS, IS_FP32, LAYOUT>(
-            dst_index_in0, dst_index_in1, dst_index_out);
+        row_loop(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+        constexpr std::uint32_t dst_tile_size_sfpi = 32;
+        using Math = BinaryFmodMath<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+        const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+        const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+        const auto setup = math_setup<Math>();
+        // Not unrolled, unlike the shared Dest loop.
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
+            sfpi::dst_reg++;
+        }
     }
 };
 
 template <bool APPROXIMATION_MODE>
 inline void fmod_int32_init() {
-    FmodIntMath<false /*SIGN_MAGNITUDE_FORMAT*/>::init_op();
+    div_floor_init<APPROXIMATION_MODE>();
 }
 
 template <bool APPROXIMATION_MODE>
 inline void fmod_binary_init() {
-    // The constant does not depend on the register width.
-    BinaryFmodMath<false /*IS_FP32*/>::init_op();
+    _init_reciprocal_<false>();
 }
 
 }  // namespace ckernel::sfpu

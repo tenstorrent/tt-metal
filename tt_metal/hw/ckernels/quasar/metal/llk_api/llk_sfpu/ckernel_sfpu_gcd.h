@@ -144,7 +144,7 @@ inline void _calculate_gcd_sfp_rows_() {
 }
 
 /**
- * @brief Record the gcd replay bodies into replay slots 0-28 of the thread that runs the SFPU.
+ * @brief Record the gcd replay bodies into math-thread replay slots 0-28.
  *
  * @note Re-run after any op that records into those slots.
  */

@@ -50,6 +50,18 @@ xt::xarray<float> generate_attn_mask(const xt::xarray<float>& query) {
     return mask.reshape({1UL, 1UL, S, S});
 }
 
+// A (1, 1, Sq, Sk) mask that keeps about 70 percent of the scores at random. Row i also keeps key i % Sk, so that no
+// row is fully masked.
+xt::xarray<float> make_random_attn_mask(std::size_t Sq, std::size_t Sk, uint32_t seed) {
+    const auto uniform =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, Sq, Sk}, 0.0F, 1.0F, seed);
+    xt::xarray<float> mask = xt::cast<float>(uniform > 0.3F);
+    for (std::size_t i = 0; i < Sq; ++i) {
+        mask(0, 0, i, i % Sk) = 1.0F;
+    }
+    return mask;
+}
+
 // Error analysis utility function
 void print_error_analysis(
     const xt::xarray<float>& result,
@@ -176,11 +188,12 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     const xt::xarray<float>& grad_output,
     const std::optional<xt::xarray<float>>& attn_mask = std::nullopt) {
     const auto shape = Q.shape();
-    const size_t B = shape[0], H = shape[1], S = shape[2], D = shape[3], intermediate_size = 32;
+    const size_t B = shape[0], H = shape[1], Sq = shape[2], D = shape[3], intermediate_size = 32;
     const size_t D_v = V.shape()[3];
 
     const auto kv_shape = K.shape();
-    const size_t G = kv_shape[1];  // number of KV heads (groups)
+    const size_t G = kv_shape[1];   // number of KV heads (groups)
+    const size_t Sk = kv_shape[2];  // key/value sequence length
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(D));
 
@@ -191,11 +204,11 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
 
     // Step 2: Compute attention scores: S = Q_scaled @ K^T using xt::linalg::dot
     const xt::xarray<float> K_expanded = expand_kv_heads(K, H);
-    xt::xarray<float> scores = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> scores = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto q_slice = xt::view(Q_scaled, b, h, xt::all(), xt::all());    // (S, D)
-            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (S, D)
+            auto q_slice = xt::view(Q_scaled, b, h, xt::all(), xt::all());    // (Sq, D)
+            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (Sk, D)
             xt::view(scores, b, h, xt::all(), xt::all()) = xt::linalg::dot(q_slice, xt::transpose(k_slice));
         }
     }
@@ -207,19 +220,19 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     }
 
     // Step 4: Softmax over last dimension and store intermediates (loop-based for correctness)
-    xt::xarray<float> intermediates = xt::zeros<float>({B, H, S, intermediate_size});
-    xt::xarray<float> attention_weights = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> intermediates = xt::zeros<float>({B, H, Sq, intermediate_size});
+    xt::xarray<float> attention_weights = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            for (size_t i = 0; i < S; ++i) {
+            for (size_t i = 0; i < Sq; ++i) {
                 // Find max for numerical stability
                 float max_val = scores(b, h, i, 0);
-                for (size_t j = 1; j < S; ++j) {
+                for (size_t j = 1; j < Sk; ++j) {
                     max_val = std::max(max_val, scores(b, h, i, j));
                 }
                 // Compute exp and sum
                 float sum_exp = 0.0F;
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     float exp_val = std::exp(scores(b, h, i, j) - max_val);
                     attention_weights(b, h, i, j) = exp_val;
                     sum_exp += exp_val;
@@ -227,7 +240,7 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
                 intermediates(b, h, i, 0) = max_val + std::log(sum_exp);
 
                 // Normalize
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     attention_weights(b, h, i, j) /= sum_exp;
                 }
             }
@@ -237,13 +250,13 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     // Float forward output (P @ V_expanded): the bf16-free reference for the
     // kernel's forward attn_output. Composite (bf16) already drifts from this by
     // bf16 ULP, so this is what we should compare the kernel against for training.
-    xt::xarray<float> attn_output_float = xt::zeros<float>({B, H, S, D_v});
+    xt::xarray<float> attn_output_float = xt::zeros<float>({B, H, Sq, D_v});
     {
         const xt::xarray<float> V_expanded_fw = expand_kv_heads(V, H);
         for (size_t b = 0; b < B; ++b) {
             for (size_t h = 0; h < H; ++h) {
-                auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (S, S)
-                auto v_slice = xt::view(V_expanded_fw, b, h, xt::all(), xt::all());      // (S, D_v)
+                auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (Sq, Sk)
+                auto v_slice = xt::view(V_expanded_fw, b, h, xt::all(), xt::all());      // (Sk, D_v)
                 xt::view(attn_output_float, b, h, xt::all(), xt::all()) = xt::linalg::dot(p_slice, v_slice);
             }
         }
@@ -253,11 +266,11 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     const auto& dO = grad_output;
 
     // Step 4: dV = P^T @ dO using xt::linalg::dot, then reduce to groups
-    xt::xarray<float> dV_expanded = xt::zeros<float>({B, H, S, D_v});
+    xt::xarray<float> dV_expanded = xt::zeros<float>({B, H, Sk, D_v});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (S, S)
-            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());                // (S, D)
+            auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (Sq, Sk)
+            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());                // (Sq, D)
             xt::view(dV_expanded, b, h, xt::all(), xt::all()) = xt::linalg::dot(xt::transpose(p_slice), do_slice);
         }
     }
@@ -265,27 +278,27 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
 
     // Step 5: dP = dO @ V^T using xt::linalg::dot
     const xt::xarray<float> V_expanded = expand_kv_heads(V, H);
-    xt::xarray<float> dP = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> dP = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());         // (S, D)
-            auto v_slice = xt::view(V_expanded, b, h, xt::all(), xt::all());  // (S, D)
+            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());         // (Sq, D)
+            auto v_slice = xt::view(V_expanded, b, h, xt::all(), xt::all());  // (Sk, D)
             xt::view(dP, b, h, xt::all(), xt::all()) = xt::linalg::dot(do_slice, xt::transpose(v_slice));
         }
     }
 
     // Step 6: Softmax backward (LOOP-BASED for correctness): dS = P * (dP - sum(P * dP))
-    xt::xarray<float> dS = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> dS = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            for (size_t i = 0; i < S; ++i) {
+            for (size_t i = 0; i < Sq; ++i) {
                 // Compute sum(P * dP) for this row
                 float sum_p_dp = 0.0F;
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     sum_p_dp += attention_weights(b, h, i, j) * dP(b, h, i, j);
                 }
                 // Compute dS = P * (dP - sum_p_dp)
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     dS(b, h, i, j) = attention_weights(b, h, i, j) * (dP(b, h, i, j) - sum_p_dp);
                 }
             }
@@ -296,21 +309,21 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     dS = dS * scale;
 
     // Step 7: dQ = dS @ K using xt::linalg::dot
-    xt::xarray<float> dQ = xt::zeros<float>({B, H, S, D});
+    xt::xarray<float> dQ = xt::zeros<float>({B, H, Sq, D});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());         // (S, S)
-            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (S, D)
+            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());         // (Sq, Sk)
+            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (Sk, D)
             xt::view(dQ, b, h, xt::all(), xt::all()) = xt::linalg::dot(ds_slice, k_slice);
         }
     }
 
     // Step 8: dK = dS^T @ Q using xt::linalg::dot, then reduce to groups
-    xt::xarray<float> dK_expanded = xt::zeros<float>({B, H, S, D});
+    xt::xarray<float> dK_expanded = xt::zeros<float>({B, H, Sk, D});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());  // (S, S)
-            auto q_slice = xt::view(Q, b, h, xt::all(), xt::all());    // (S, D) - UNSCALED!
+            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());  // (Sq, Sk)
+            auto q_slice = xt::view(Q, b, h, xt::all(), xt::all());    // (Sq, D) - UNSCALED!
             xt::view(dK_expanded, b, h, xt::all(), xt::all()) = xt::linalg::dot(xt::transpose(ds_slice), q_slice);
         }
     }
@@ -500,6 +513,7 @@ std::vector<ttnn::Tensor> composite_sdpa(
 struct SDPABackwardTestConfig {
     uint32_t batch_size;
     uint32_t sequence_length;
+    uint32_t key_sequence_length = 0U;  // 0 means same as sequence_length (the query length)
     uint32_t query_dim;
     uint32_t key_value_dim;
     uint32_t value_dim = 0U;  // 0 means same as key_value_dim; total V dim = num_kv_heads * head_dim_v
@@ -542,6 +556,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     const uint32_t qNH = config.num_query_heads;
     const uint32_t kvNH = config.num_kv_heads;
     const uint32_t S = config.sequence_length;
+    const uint32_t Sk = config.key_sequence_length > 0U ? config.key_sequence_length : S;
     const uint32_t qD = config.query_dim;
     const uint32_t kvD = config.key_value_dim;
     const uint32_t vD = config.value_dim > 0 ? config.value_dim / config.num_kv_heads : config.key_value_dim;
@@ -560,21 +575,27 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
 
     // Generate input tensors
     const std::array<std::size_t, 4> query_shape{B, qNH, S, qD};
-    const std::array<std::size_t, 4> kv_shape{B, kvNH, S, kvD};
+    const std::array<std::size_t, 4> kv_shape{B, kvNH, Sk, kvD};
 
     xt::xarray<float> query_tensor = ttml::test_utils::make_uniform_xarray<float>(query_shape, -1.0F, 1.0F, seed);
 
     xt::xarray<float> key_tensor = ttml::test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed);
 
-    const std::array<std::size_t, 4> value_shape{B, kvNH, S, vD};
+    const std::array<std::size_t, 4> value_shape{B, kvNH, Sk, vD};
     xt::xarray<float> value_tensor = ttml::test_utils::make_uniform_xarray<float>(value_shape, -1.0F, 1.0F, seed);
 
-    // Create attention mask in kernel-expected format (1, 1, S, S) - broadcasted across batches/heads
+    // Create attention mask in kernel-expected format (1, 1, S, Sk) - broadcasted across batches/heads
     // For AttentionMaskType::None the kernel attends everywhere, so the float and composite
-    // references must see an all-ones mask. Causal and Arbitrary both use the lower-triangular mask.
-    xt::xarray<float> attn_mask_tensor = generate_attn_mask(query_tensor);
+    // references must see an all-ones mask. With equal lengths Causal and Arbitrary both use the
+    // lower-triangular mask; with unequal lengths (Arbitrary only) the mask is random, so every K tile
+    // is attended and no two rows share a mask.
+    xt::xarray<float> attn_mask_tensor;
     if (config.mask_type == ttml::metal::AttentionMaskType::None) {
-        attn_mask_tensor = xt::ones_like(attn_mask_tensor);
+        attn_mask_tensor = xt::ones<float>({std::size_t{1}, std::size_t{1}, std::size_t{S}, std::size_t{Sk}});
+    } else if (Sk == S) {
+        attn_mask_tensor = generate_attn_mask(query_tensor);
+    } else {
+        attn_mask_tensor = make_random_attn_mask(S, Sk, seed + 2U);
     }
 
     const std::array<std::size_t, 4> grad_output_shape{B, qNH, S, vD};
@@ -2053,4 +2074,203 @@ TEST_F(SDPABackwardTest, Validation_CompositeRejectsMissingMask) {
     EXPECT_THROW(ops::scaled_dot_product_attention_composite(query, key, value, std::nullopt), std::invalid_argument);
     EXPECT_THROW(
         ops::scaled_dot_product_attention_composite(query, key, value, autograd::TensorPtr{}), std::invalid_argument);
+}
+
+// Unequal query and key lengths (Sq != Sk): queries attend a key/value sequence of another length under a
+// (1, 1, Sq, Sk) mask, or under no mask. Each row runs metal::sdpa_fw and metal::sdpa_bw and checks the output, the
+// LSE and dQ, dK, dV against the fp32 reference. The arbitrary rows take a random mask (run_sdpa_backward_test).
+TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_QueryShorter) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 64U,
+        .key_sequence_length = 128U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_Arbitrary_QueryShorter (B=2, Sq=64, Sk=128, D=64, qH=4, kvH=2)"});
+}
+
+TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_QueryLonger) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 128U,
+        .key_sequence_length = 64U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_Arbitrary_QueryLonger (B=2, Sq=128, Sk=64, D=64, qH=4, kvH=2)"});
+}
+
+// Odd tile counts on both axes (3 query tiles, 5 key tiles): the forward chunks drop to one tile each, and a K/V or
+// mask tile taken modulo the wrong length would land on another row.
+TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_OddTiles) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 96U,
+        .key_sequence_length = 160U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_Arbitrary_OddTiles (B=2, Sq=96, Sk=160, D=64, qH=4, kvH=2)"});
+}
+
+// AttentionMaskType::None with Sq != Sk: every query row attends every key, against an all-ones mask reference.
+TEST_F(SDPABackwardTest, UnequalSeqLen_NoMask) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 64U,
+        .key_sequence_length = 160U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_NoMask (B=2, Sq=64, Sk=160, D=64, qH=4, kvH=2)",
+        .mask_type = ttml::metal::AttentionMaskType::None});
+}
+
+// A cross-context shape (a long shared context plus the queries' own rows): 288 K/V tile rows and 256 query tile rows
+// give both backward ops two core groups on any grid, and the forward picks a four-tile K/V step (D=128).
+TEST_F(SDPABackwardTest, NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 512U,
+        .key_sequence_length = 4608U,
+        .query_dim = 128U,
+        .key_value_dim = 128U,
+        .num_query_heads = 8U,
+        .num_kv_heads = 1U,
+        .test_name = "NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext (B=2, Sq=512, Sk=4608, D=128, qH=8, kvH=1)"});
+}
+
+// A second launch at the same shapes, on fresh inputs with a new mask and with every tensor of the first launch still
+// alive, must hit the program cache for sdpa_fw and sdpa_bw and match the fp32 reference of its own inputs: a hit that
+// kept the first launch's K/V, mask or LSE address would read the first launch's data.
+TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
+    using namespace ttml;
+    using ttml::test_utils::CacheExpectation;
+    constexpr uint32_t B = 2U, qH = 4U, kvH = 2U, D = 64U;
+    constexpr auto mask_type = metal::AttentionMaskType::Arbitrary;
+    constexpr float atol = 3e-2F, rtol = 3e-2F;
+
+    struct HostInputs {
+        xt::xarray<float> query, key, value, grad_output, mask;
+    };
+    struct DeviceInputs {
+        ttnn::Tensor query, key, value, grad_output, mask;
+    };
+
+    for (const auto& lengths : {std::pair{64U, 128U}, std::pair{128U, 64U}}) {
+        const uint32_t Sq = lengths.first;
+        const uint32_t Sk = lengths.second;
+        const std::string label = fmt::format("Sq={} Sk={}", Sq, Sk);
+        SCOPED_TRACE(label);
+        auto& device = ttml::test_utils::device_with_empty_program_cache();
+
+        const auto make_host = [&](uint32_t seed) {
+            const auto uniform = [&](std::size_t heads, std::size_t seq, uint32_t tensor_seed) {
+                return ttml::test_utils::make_uniform_xarray<float>(
+                    std::array<std::size_t, 4>{B, heads, seq, D}, -1.0F, 1.0F, tensor_seed);
+            };
+            return HostInputs{
+                .query = uniform(qH, Sq, seed),
+                .key = uniform(kvH, Sk, seed + 1U),
+                .value = uniform(kvH, Sk, seed + 2U),
+                .grad_output = uniform(qH, Sq, seed + 3U),
+                .mask = make_random_attn_mask(Sq, Sk, seed + 4U)};
+        };
+        const auto upload = [&](const HostInputs& host) {
+            return DeviceInputs{
+                .query = core::from_xtensor(host.query, &device),
+                .key = core::from_xtensor(host.key, &device),
+                .value = core::from_xtensor(host.value, &device),
+                .grad_output = core::from_xtensor(host.grad_output, &device),
+                .mask = core::from_xtensor(host.mask, &device)};
+        };
+        const HostInputs first_host = make_host(11U);
+        const HostInputs second_host = make_host(21U);
+        ASSERT_FALSE(xt::all(xt::equal(first_host.mask, second_host.mask))) << "the second launch needs a new mask";
+        const DeviceInputs first = upload(first_host);
+        const DeviceInputs second = upload(second_host);
+
+        const auto run = [&](const DeviceInputs& in, CacheExpectation expectation, const std::string& launch) {
+            auto entries = device.num_program_cache_entries();
+            auto fw =
+                metal::sdpa_fw(in.query, in.key, in.value, mask_type, in.mask, 0.0F, /*return_intermediates=*/true);
+            ttml::test_utils::expect_cache(entries, expectation, label + ": " + launch + " sdpa_fw");
+            const ttnn::Tensor output = fw[0].value();
+            const ttnn::Tensor lse = fw[1].value();
+            entries = device.num_program_cache_entries();
+            const auto [dQ, dK, dV, dG] =
+                metal::sdpa_bw(in.grad_output, output, in.query, in.key, in.value, lse, mask_type, in.mask);
+            ttml::test_utils::expect_cache(entries, expectation, label + ": " + launch + " sdpa_bw");
+            return std::array{output, lse, dQ.value(), dK.value(), dV.value()};
+        };
+        const auto first_out = run(first, CacheExpectation::Miss, "first launch");
+        const auto second_out = run(second, CacheExpectation::Hit, "launch on fresh tensors");
+        ttml::test_utils::expect_new_buffers(
+            {first.query, first.key, first.value, first.mask, first_out[0], first_out[1]},
+            {second.query, second.key, second.value, second.mask, second_out[0], second_out[1]},
+            label);
+
+        // {dQ, dK, dV, LSE, output} from the reference; the kernels return {output, LSE, dQ, dK, dV}.
+        const auto ref = float_sdpa_backward(
+            second_host.query, second_host.key, second_host.value, second_host.grad_output, second_host.mask);
+        const std::array<std::pair<const char*, const xt::xarray<float>*>, 5> expected{
+            {{"output", &ref[4]}, {"LSE", &ref[3]}, {"dQ", ref.data()}, {"dK", &ref[1]}, {"dV", &ref[2]}}};
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(second_out[i]), *expected[i].second, rtol, atol))
+                << label << ": " << expected[i].first << " of the launch on fresh tensors";
+        }
+    }
+}
+
+TEST_F(SDPABackwardTest, Validation_UnequalSeqLenRejectsCausalAndMismatchedMask) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    constexpr std::size_t B = 1U, H = 2U, Sq = 32U, Sk = 64U, D = 64U;
+    constexpr std::size_t kIntermediateWidth = 32U;  // one logsumexp tile per query row
+
+    const auto make_bf16 = [&](const std::array<std::size_t, 4>& shape, uint32_t seed) {
+        return core::from_xtensor(ttml::test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed), device);
+    };
+    const auto q = make_bf16({B, H, Sq, D}, 1U);
+    const auto k = make_bf16({B, H, Sk, D}, 2U);
+    const auto v = make_bf16({B, H, Sk, D}, 3U);
+    const auto grad_output = make_bf16({B, H, Sq, D}, 4U);
+    const auto attn_output = make_bf16({B, H, Sq, D}, 5U);
+    const auto lse = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+        ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{B, H, Sq, kIntermediateWidth}, -1.0F, 1.0F, 6U),
+        device);
+    // A (1, 1, Sq, Sq) mask: the shape of an equal-length mask, which no longer matches the keys.
+    const auto sq_by_sq_mask =
+        core::from_xtensor(xt::xarray<float>(xt::ones<float>(std::array<std::size_t, 4>{1U, 1U, Sq, Sq})), device);
+
+    const auto rejects_causal =
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("A causal mask needs equal query and key"));
+    const auto rejects_mask_shape = ::testing::ThrowsMessage<std::runtime_error>(
+        ::testing::HasSubstr("Attention mask must be (1, 1, query length, key length)"));
+
+    EXPECT_THAT([&] { static_cast<void>(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Causal)); }, rejects_causal)
+        << "sdpa_fw should reject a causal mask with Sq != Sk";
+    EXPECT_THAT(
+        [&] { static_cast<void>(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Arbitrary, sq_by_sq_mask)); },
+        rejects_mask_shape)
+        << "sdpa_fw should reject a mask that is not (1, 1, Sq, Sk)";
+    EXPECT_THAT(
+        [&] {
+            static_cast<void>(metal::sdpa_bw(grad_output, attn_output, q, k, v, lse, metal::AttentionMaskType::Causal));
+        },
+        rejects_causal)
+        << "sdpa_bw should reject a causal mask with Sq != Sk";
+    EXPECT_THAT(
+        [&] {
+            static_cast<void>(metal::sdpa_bw(
+                grad_output, attn_output, q, k, v, lse, metal::AttentionMaskType::Arbitrary, sq_by_sq_mask));
+        },
+        rejects_mask_shape)
+        << "sdpa_bw should reject a mask that is not (1, 1, Sq, Sk)";
 }

@@ -74,18 +74,19 @@ struct math_for<op::Erfinv, LAYOUT> {
     using type = ErfinvMath;
 };
 
-// Erfinv of a Dest span in place, 8 SFPU passes; call erfinv_init first. Own loop: not unrolled, unlike the shared one.
-template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE>
 inline void calculate_erfinv() {
     constexpr int ITERATIONS = 8;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<ErfinvMath, 1 /*ITERATIONS*/>(math_setup<ErfinvMath>(), Operand{}, Operand{});
+        sfpi::vFloat in = sfpi::dst_reg[0];
+        sfpi::vFloat result = calculate_erfinv_body<false>(in);
+        in = sfpi::dst_reg[0];  // reload due to register pressure
+        sfpi::dst_reg[0] = sfpi::copysgn(result, in);
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest erfinv op type for 8 rows: the loop of @ref calculate_erfinv, which is not unrolled. */
+/** @brief Dest erfinv op type for 8 rows: its own row loop, which is not unrolled. */
 template <sfpi::DataLayout LAYOUT, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<ErfinvMath, LAYOUT, 8 /*ITERATIONS*/, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<ErfinvMath, LAYOUT, 8 /*ITERATIONS*/, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -95,14 +96,24 @@ struct SfpuDestOp<ErfinvMath, LAYOUT, 8 /*ITERATIONS*/, TILE_SHAPE>
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void init_op() { ErfinvMath::init_op(); }
-    static void calculate() { calculate_erfinv<false /*APPROXIMATION_MODE*/, LAYOUT>(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        constexpr int ITERATIONS = 8;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<ErfinvMath, 1 /*ITERATIONS*/>(math_setup<ErfinvMath>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
 };
 
-// Reset the counters and program the constants of log.
 template <bool APPROXIMATION_MODE>
 void erfinv_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    ErfinvMath::init_op();
+    log_init<false, false, false>();
 }
 
 }  // namespace sfpu

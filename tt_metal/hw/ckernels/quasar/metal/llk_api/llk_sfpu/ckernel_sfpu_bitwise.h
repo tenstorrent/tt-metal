@@ -31,7 +31,8 @@ inline Vec compute_unary_bitwise(Vec v, Vec scalar) {
     }
 }
 
-// ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_unary_bitwise walks Dest through it.
+// ADDR_MOD_6 advances Dest by one SFPU pass; the store in calculate_sfpu_unary_bitwise walks Dest
+// through it. Run by the bare unary init for bitwise_and / or / xor (bitwise_*_tile_init).
 inline void bitwise_init() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -91,32 +92,39 @@ struct math_for<op::UnaryBitwise<BITWISE_OP>, LAYOUT> {
         std::conditional_t<LAYOUT == sfpi::DataLayout::U16, UnaryBitwiseMath<BITWISE_OP, sfpi::vUInt>, NoMath>>;
 };
 
-// x BITWISE_OP value of a Dest span in place, Int32 or UInt16; call bitwise_init first.
 template <
     bool APPROXIMATION_MODE,
     UnaryBitwiseOp BITWISE_OP,
     DataFormat DATA_FORMAT = DataFormat::Int32,
     int ITERATIONS = 8>
-inline void calculate_sfpu_unary_bitwise(const std::uint32_t value) {
+inline void calculate_sfpu_unary_bitwise(const uint value) {
     // Quasar has no UInt32 data format, so only Int32 and UInt16 remain.
     static_assert(
         DATA_FORMAT == DataFormat::Int32 || DATA_FORMAT == DataFormat::UInt16,
         "Unsupported data format for bitwise operation. Supported data formats are: Int32, UInt16");
-    constexpr sfpi::DataLayout layout =
-        (DATA_FORMAT == DataFormat::UInt16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
-    using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
-    using Math = UnaryBitwiseMath<BITWISE_OP, vType>;
-    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
-    // The store advances Dest to the next pass through ADDR_MOD_6 (bitwise_init).
-    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType, ADDR_MOD_6>>;
-    const auto setup = math_setup<Math>(value);
+    if constexpr (DATA_FORMAT == DataFormat::UInt16) {
+        // Bitwise op is per-lane (v & scalar), so `scalar` must be a vector broadcast of `value`
+        // whose type matches the loaded `v` (vUInt for the U16 layout).
+        const sfpi::vUInt scalar = static_cast<unsigned>(value);
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vUInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>();
+            // The store advances Dest to the next pass through ADDR_MOD_6 (bitwise_init).
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::U16>(ADDR_MOD_6) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
+        }
+    } else {
+        // I32 layout loads vInt, so `scalar` must be vInt to match `v`.
+        const sfpi::vInt scalar = static_cast<int>(value);
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vInt v = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
+            // As above: the store advances Dest through ADDR_MOD_6.
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = compute_unary_bitwise<BITWISE_OP>(v, scalar);
+        }
     }
 }
 
-/** @brief Dest bitwise-with-scalar op type for two's-complement Int32 and UInt16: the ADDR_MOD_6 loop above. */
+/** @brief Dest bitwise-with-scalar op type for two's-complement Int32 and UInt16: an ADDR_MOD_6 store walks Dest. */
 template <
     UnaryBitwiseOp BITWISE_OP,
     typename VALUE,
@@ -136,11 +144,19 @@ struct SfpuDestOp<UnaryBitwiseMath<BITWISE_OP, VALUE, false /*SIGN_MAGNITUDE_FOR
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
     static void init_op() { bitwise_init(); }
     static void calculate(const std::uint32_t value) {
-        calculate_sfpu_unary_bitwise<
-            false /*APPROXIMATION_MODE*/,
-            BITWISE_OP,
-            LAYOUT == sfpi::DataLayout::U16 ? DataFormat::UInt16 : DataFormat::Int32,
-            ITERATIONS>(value);
+        // U16 tiles load and store as U16, tiles of every other layout as I32.
+        constexpr sfpi::DataLayout layout =
+            (LAYOUT == sfpi::DataLayout::U16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
+        using vType = std::conditional_t<layout == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
+        using Math = UnaryBitwiseMath<BITWISE_OP, vType>;
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
+        // The store advances Dest to the next pass through ADDR_MOD_6 (bitwise_init).
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType, ADDR_MOD_6>>;
+        const auto setup = math_setup<Math>(value);
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        }
     }
 };
 

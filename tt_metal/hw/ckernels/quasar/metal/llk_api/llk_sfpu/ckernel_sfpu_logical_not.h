@@ -67,13 +67,7 @@ struct math_for<op::LogicalNot, LAYOUT> {
                 NoMath>>>;
 };
 
-// Logical NOT of a Dest span in place: float, Int32 or UInt16 by INSTRUCTION_MODE. Own loop: it is not unrolled.
-// LAYOUT: the layout of a float tile.
-template <
-    bool APPROXIMATION_MODE,
-    InstrModLoadStore INSTRUCTION_MODE,
-    int ITERATIONS,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
+template <bool APPROXIMATION_MODE, InstrModLoadStore INSTRUCTION_MODE, int ITERATIONS>
 inline void calculate_logical_not() {
     static_assert(
         INSTRUCTION_MODE == InstrModLoadStore::DEFAULT || INSTRUCTION_MODE == InstrModLoadStore::UINT16 ||
@@ -82,23 +76,29 @@ inline void calculate_logical_not() {
 
     constexpr sfpi::DataLayout layout = (INSTRUCTION_MODE == InstrModLoadStore::UINT16)  ? sfpi::DataLayout::U16
                                         : (INSTRUCTION_MODE == InstrModLoadStore::INT32) ? sfpi::DataLayout::I32
-                                                                                         : LAYOUT;
+                                                                                         : sfpi::DataLayout::Default;
     using vType = std::conditional_t<
         INSTRUCTION_MODE == InstrModLoadStore::UINT16,
         sfpi::vUInt,
         std::conditional_t<INSTRUCTION_MODE == InstrModLoadStore::INT32, sfpi::vInt, sfpi::vFloat>>;
 
-    using Math = LogicalNotMath<vType>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<layout, vType>>;
-    const auto setup = math_setup<Math>();
+    const vType zero = 0;
+    const vType one = 1;
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        vType v = sfpi::dst_reg[0].mode<layout>();
+        if constexpr (std::is_same_v<vType, sfpi::vFloat>) {
+            // v == 0 tests all 32 bits, so -0.0 (0x80000000) needs its sign cleared to count as zero.
+            v = sfpi::setsgn(v, 0 /* sgn */);
+        }
+        sfpi::dst_reg[0].mode<layout>() = zero;
+        v_if(v == 0) { sfpi::dst_reg[0].mode<layout>() = one; }
+        v_endif;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest logical NOT op type: the loop that is not unrolled, see @ref calculate_logical_not. */
+/** @brief Dest logical NOT op type: its own loop, which is not unrolled. */
 template <typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -109,11 +109,14 @@ struct SfpuDestOp<LogicalNotMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void calculate() {
-        constexpr InstrModLoadStore instruction_mode =
-            LAYOUT == sfpi::DataLayout::U16
-                ? InstrModLoadStore::UINT16
-                : (LAYOUT == sfpi::DataLayout::I32 ? InstrModLoadStore::INT32 : InstrModLoadStore::DEFAULT);
-        calculate_logical_not<false /*APPROXIMATION_MODE*/, instruction_mode, ITERATIONS, LAYOUT>();
+        using Math = LogicalNotMath<VALUE>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, VALUE>>;
+        const auto setup = math_setup<Math>();
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
     }
 };
 

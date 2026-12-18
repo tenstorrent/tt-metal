@@ -54,26 +54,28 @@ struct math_for<op::Elu, LAYOUT> {
     using type = EluMath<LAYOUT == sfpi::DataLayout::F32>;
 };
 
-// ELU of a Dest span in place; slope is an fp32 bit pattern. Own loop: unrolled by 2, see below.
-template <
-    bool APPROXIMATION_MODE,
-    bool is_fp32_dest_acc_en,
-    int ITERATIONS = 8,
-    sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
-inline void calculate_elu(std::uint32_t slope) {
-    using Math = EluMath<is_fp32_dest_acc_en>;
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const auto setup = math_setup<Math>(slope);
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_elu(uint slope) {
+    sfpi::vFloat alpha = Converter::as_float(slope);
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat result = alpha * expm1_cw_clamped(x);
+
+        v_if(x >= 0.0f) { result = x; }
+        v_endif;
+
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
 }
 
-/** @brief Dest ELU op type: the loop of @ref calculate_elu, unrolled by 2. */
+/** @brief Dest ELU op type: its own row loop, unrolled by 2. */
 template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<EluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<EluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -83,7 +85,16 @@ struct SfpuDestOp<EluMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void calculate(const std::uint32_t slope) {
-        calculate_elu<false /*APPROXIMATION_MODE*/, IS_FP32, ITERATIONS, LAYOUT>(slope);
+        using Math = EluMath<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<Math>(slope);
+// unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
+// partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
+#pragma GCC unroll 2
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
     }
 };
 

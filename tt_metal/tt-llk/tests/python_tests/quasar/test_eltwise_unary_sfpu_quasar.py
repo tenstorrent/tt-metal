@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
 from dataclasses import dataclass
 from typing import List
 
@@ -60,6 +61,7 @@ from helpers.sfpu_domains import (
     op_edge_points,
     sfpu_unary_ops,
 )
+from helpers.sfpu_op_types import op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
     StimuliSpec,
@@ -1473,6 +1475,10 @@ _SIGMOID_EDGE_BITS = {
 
 SIGMOID_EDGE_GRID_RANGE = 10.0
 
+# The kernels are built with SFPLOADMACRO unless TT_METAL_DISABLE_SFPLOADMACRO=1 (what TestConfig turns into
+# -DDISABLE_SFPLOADMACRO); ttsim has no SFPLOADMACRO, so its CI runs the plain-SFPI build.
+SFPLOADMACRO_ENABLED = os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") != "1"
+
 
 def prepare_sigmoid_edge_inputs(
     src_A: torch.Tensor, input_format: DataFormat
@@ -1512,12 +1518,13 @@ def assert_sigmoid_edge_result(
     reference has no value for as below. The sign of a zero result is not checked: silu multiplies through
     SFPMUL, a MAD whose addend is +0.0, so silu(-0.0) can come back as +0.0.
 
-    Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN depends on its sign:
-    the kernel negates the input and a negated positive NaN turns the exponential path into a finite
-    saturation, so a NaN with the sign bit set returns NaN and one with it clear returns 1.0. That is what
-    the kernel does today, not a contract (tt-metal#68867 tracks it): a kernel that negates through a different instruction (an
-    SFPLOADMACRO MAD) can change it, and then this check names the lanes. The sign the datacopy leaves in
-    Dest decides which: the 32-bit-Dest FPU datacopy (ELWADD) clears the sign of a negative NaN.
+    Silu of -inf and of a NaN is NaN (-inf times a zero sigmoid). Sigmoid of a NaN is NaN when SFPLOADMACRO
+    is enabled: the macro negates through SFPMAD (-1*x+0), which keeps the NaN whatever its sign, and a NaN
+    in gives a NaN out (tt-metal#68867). With DISABLE_SFPLOADMACRO the kernel negates with an SFPMOV sign
+    flip, and a negated positive NaN turns the exponential path into a finite saturation: a NaN with the
+    sign bit set returns NaN and one with it clear returns 1.0; the check keeps that model for those
+    builds. In that build the sign the datacopy leaves in Dest decides which: the 32-bit-Dest FPU datacopy
+    (ELWADD) clears the sign of a negative NaN.
     """
     res = res_tensor.flatten().to(torch.float64)
     ref = golden_tensor.flatten()
@@ -1527,6 +1534,10 @@ def assert_sigmoid_edge_result(
     nan_negative = nan & (x.contiguous().view(in_dtype) < 0)
     if variant.uses_fpu and variant.dest_acc == DestAccumulation.Yes:
         nan_negative = torch.zeros_like(nan_negative)
+    # The SFPMAD negate keeps a NaN of either sign: with SFPLOADMACRO every NaN lane returns NaN.
+    # The op types (op_types_twin) negate with the sign flip in every build.
+    macro_negate = SFPLOADMACRO_ENABLED and not op_types_templates()
+    nan_expects_nan = nan if macro_negate else nan_negative
 
     ref_nan = torch.isnan(ref)
     close = torch.isclose(res, ref, rtol=SIGMOID_EDGE_RTOL, atol=SIGMOID_EDGE_ATOL)
@@ -1539,14 +1550,14 @@ def assert_sigmoid_edge_result(
         close_to_one = torch.isclose(
             res, torch.ones_like(res), rtol=0.0, atol=SIGMOID_EDGE_ATOL
         )
-        ok_nan = torch.where(nan_negative, torch.isnan(res), close_to_one)
+        ok_nan = torch.where(nan_expects_nan, torch.isnan(res), close_to_one)
         ok = torch.where(nan, ok_nan, close)
     else:
         ok = torch.where(ref_nan, torch.isnan(res), close)
     bad = ~ok
     assert not bool(bad.any()), (
         f"{mathop.name} differs from its model in {int(bad.sum())} lanes, "
-        f"{int((bad & nan).sum())} of them NaN inputs ({int((bad & nan_negative).sum())} with the sign set)"
+        f"{int((bad & nan).sum())} of them NaN inputs ({int((bad & nan_expects_nan).sum())} expected to return NaN)"
     )
 
 
@@ -2212,8 +2223,9 @@ def run_eltwise_unary_sfpu_quasar(
     """Shared unary SFPU runner for the functional and perf tests.
 
     *format_variant* overrides the resolved route, for routes the resolver never picks.
-    *compute_api_kernels* runs the op through its named kernel (``calculate_exponential``, ``calculate_square``,
-    ``_calculate_sigmoid_``, ...) instead of the op type; perf ids always do.
+    *compute_api_kernels* runs exp and square through ``calculate_exponential`` / ``calculate_square`` instead of
+    the op types; perf ids always do. Sigmoid and silu go through the init-function overload of
+    llk_math_eltwise_unary_sfpu_init and ``calculate_sigmoid`` / ``calculate_silu``.
     *inverse_trig_edges* swaps the stimulus for prepare_inverse_trig_edge_inputs.
     *power_iterative_exponent* sets the exponent and swaps in the power_iterative stimulus and model;
     *power_iterative_runtime* has the kernel see it as a runtime value.
@@ -2457,6 +2469,7 @@ def run_eltwise_unary_sfpu_quasar(
         "unpack_to_dest": unpack_to_dest,
         "dest_acc": dest_acc,
     }
+    test_config_kwargs["templates"] += op_types_templates()
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -2754,9 +2767,8 @@ def test_eltwise_unary_sfpu_quasar(
     )
 
 
-# Not multiples of four: the Dest sigmoid and silu op types take four rows per group, so these run their one-, two-
-# and three-row tail groups, alone (1, 2, 3) and after a full group (5, 6, 7). compute_api_kernels runs the same
-# counts through _calculate_sigmoid_ and _calculate_silu_, the names the op types replace.
+# Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
+# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
@@ -2766,7 +2778,6 @@ SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
-    compute_api_kernels=[False, True],
     input_dimensions=runtime([[32, 32]]),
 )
 def test_eltwise_unary_sfpu_tail_iterations_quasar(
@@ -2774,7 +2785,6 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
     formats,
     dest_acc,
     sfpu_iterations,
-    compute_api_kernels,
     input_dimensions,
 ):
     """Fewer SFPU iterations than a face holds: only the elements of the first *sfpu_iterations* steps change."""
@@ -2785,7 +2795,40 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         ApproximationMode.No,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
-        compute_api_kernels=compute_api_kernels,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    formats=_float_formats_for_mathop,
+    dest_acc=_dest_acc_for_mathop_formats,
+    input_dimensions=runtime([[32, 32]]),
+)
+def test_eltwise_unary_sfpu_init_func_overload_quasar(
+    mathop,
+    formats,
+    dest_acc,
+    input_dimensions,
+):
+    """sigmoid and silu through the init-function overload of llk_math_eltwise_unary_sfpu_init.
+
+    sigmoid_init is the init_func; the overload programs the SFPLOADMACRO sequence the kernels
+    calculate_sigmoid / calculate_silu issue, which sigmoid_init does not. The kernel runs signbit's init
+    first, which overwrites macro sequence 0 (and rewrites the macro control register), so the result does not
+    depend on which test ran before: without the macro programming in the overload this fails.
+
+    That holds for builds with SFPLOADMACRO enabled (SFPLOADMACRO_ENABLED). In builds where SFPLOADMACRO is
+    disabled the macro init compiles out, so the ids pass with or without the overload's macro programming and
+    only exercise the overload's call path.
+    """
+    run_eltwise_unary_sfpu_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        ApproximationMode.No,
+        input_dimensions,
+        compute_api_kernels=True,
     )
 
 
@@ -2793,25 +2836,15 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
 # HW-implied Dest format. The sweeps above run the op types with an explicit layout, so this keeps those entries covered.
 # Perf ids time these kernels, so the axes are the ones the perf sweep builds (test_perf_eltwise_unary_sfpu_quasar uses
 # the same three helpers): every (format, Dest mode, approximation mode) a perf id times has a golden-checked run here.
-# Sigmoid, silu, relu_min and relu_max have tuned op types; this runs the names those replace (_calculate_sigmoid_,
-# _calculate_silu_, _relu_min_, _relu_max_) against the same goldens.
 @pytest.mark.quasar
 @parametrize(
-    mathop=[
-        MathOperation.Exp,
-        MathOperation.Square,
-        MathOperation.Sigmoid,
-        MathOperation.Silu,
-        MathOperation.ReluMin,
-        MathOperation.ReluMax,
-    ],
+    mathop=[MathOperation.Exp, MathOperation.Square],
     formats=_float_formats_for_mathop,
     dest_acc=_main_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
 )
 def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc, approx_mode):
-    """The named kernels (the ones exp_tile and square_tile call, and the ones the tuned op types replace), on every
-    format and Dest mode the perf ids time."""
+    """exp and square through the kernels exp_tile and square_tile call, on every format and Dest mode the perf ids time."""
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,
@@ -3611,6 +3644,7 @@ def test_eltwise_unary_sfpu_overwrite_quasar(mathop, format_variant, input_dimen
                 ),
                 DEST_SYNC(DestSync.Half),
                 TYPECAST_FORMATS(),
+                *op_types_templates(),
             ],
             "runtimes": [
                 TILE_COUNT(tile_count),
@@ -4703,3 +4737,55 @@ def test_dropout_reseed_quasar(dropout_variant):
         f"seeds {DROPOUT_SEED:#x} and {DROPOUT_SEED_ALT:#x} gave identical masks; "
         "dropout_init does not reach the PRNG"
     )
+
+
+# The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests, with the
+# same cases, built with SFPU_OP_TYPES: every op that has an op type runs through it. The tests with no twin run ops
+# that have no op type, or are the SFPU_COMPUTE_API_KERNELS test; the typecast pairs have their twins in
+# test_eltwise_unary_typecast_quasar.py.
+test_eltwise_unary_sfpu_dest_depth_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_dest_depth_quasar
+)
+test_eltwise_unary_sfpu_op_types_quasar = op_types_twin(test_eltwise_unary_sfpu_quasar)
+test_eltwise_unary_sfpu_tail_iterations_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_tail_iterations_quasar
+)
+test_eltwise_unary_sfpu_comp_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_comp_quasar
+)
+test_eltwise_unary_sfpu_int32_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_int32_quasar
+)
+test_eltwise_unary_sfpu_qsr_extra_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_qsr_extra_quasar
+)
+test_unary_max_min_scalar_op_types_quasar = op_types_twin(
+    test_unary_max_min_scalar_quasar
+)
+test_eltwise_unary_sfpu_int32_twos_complement_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_int32_twos_complement_quasar
+)
+test_eltwise_unary_sfpu_heaviside_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_heaviside_edges_quasar
+)
+test_eltwise_unary_sfpu_float_class_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_float_class_quasar
+)
+test_eltwise_unary_sfpu_zero_comp_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_zero_comp_edges_quasar
+)
+test_eltwise_unary_sfpu_inverse_trig_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_inverse_trig_edges_quasar
+)
+test_eltwise_unary_sfpu_sigmoid_edges_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_sigmoid_edges_quasar
+)
+test_eltwise_unary_sfpu_signbit_fpu_route_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_signbit_fpu_route_quasar
+)
+test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_overwrite_quasar
+)
+test_eltwise_unary_sfpu_power_iterative_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_power_iterative_quasar
+)
