@@ -133,3 +133,12 @@ Prefill now (commit 0de3bda9314): 128 tok 69.6 ms, 4096 0.95 s (FPU util 0.36), 
 | A3 | Two K/V chunks in flight per reader; no dummy reducer slot; q gather on hub for full B ≤ 2 | full b1 4K 46 → 37.7 µs, 32K 130 → 107 µs |
 | A4 | HiFi2, approximate exp, NOC1 reader, fewer readers, fused norm in H | no gain (HiFi2 fails accuracy at 32K): not used |
 | A5 | Persistent L1 moved into the M engine's arena | fixes L1 clash with the M engine's CBs |
+| A6 | Rect core ranges, NOC1 readers on rows 0-2, FIN packed straight into partial rows (est 2 h, act 2.5 h) | exp: b16 32K full −20 %; meas 1918 → 1430 µs (bfp8) |
+| A7 | bfp8 K/V rows packed from an fp32 source (`bfp8_pack_precise`) (est 1 h, act 1.5 h) | exp: remove bias; meas +0.2..0.35 % magnitude bias on written rows gone |
+| A8 | Batch invariance: piece boundaries from position only, a user's pieces in its own aligned stack rows, fixed combine order; ring of reducer blocks (est 3 h, act 5 h) | bitwise equal alone vs B=2/5/16 (test `--cases invariance`); first ring version hung at B=16 (credit deadlock) and was slow (per-block free multicasts) |
+| A9 | Deadlock-free ring: reducer blocks interleaved with chunk pieces, credit polled per reducer, free only reused blocks (est 2 h, act 2 h) | exp: no hang, b1 back; meas b16 no hang, sliding b1 46 → 22.5 µs |
+| A10 | Even piece split (READ_WEIGHTS off) dealt in rounds of 90 (est 0.5 h, act 1 h) | exp: −10 %; meas b16 full 32K 2046 → 1628 µs (bfp8); bf16 sliding b16 4K 385 → 343 µs |
+| A11 | bf16 K/V cache (dtype from the cache, 2 KB tiles, ring 15 to fit) (est 2 h, act 2 h) | agentic KL mean 0.051 → 0.021, p95 0.235 → 0.103, top-1 0.930 → 0.953 (still out of bounds); b16 attention bytes double |
+| A12 | Full layers up to 90 pieces per user, min piece 4 chunks (sweep 64/90/128 × 1/2/4) (est 0.5 h, act 0.5 h) | b1 32K full 176 → 152 µs (bf16; floor 131); min 2 chunks: b1 4K −19 µs but staggered b16 4K +70 µs, kept 4 |
+| A13 | Users with ≤ 16 pieces in 16-row half blocks (same sums at rows 0/16) (est 1 h, act 1 h) | exp: no ring credit waits for sliding b16; meas bf16 b16 4K sliding 343 → 316 µs, full 343 → 315 µs (floor 278) |
+| A14 | Sliding/full binary identity (runtime geometry) — deferred | worth ~0.86 ms/step at b1; blocked: 69 KB kernel config per core rules out H+R or both geometries in one binary, role split H 0..23 / R 24..87 needs sliding K+V on one core, and max-size static CBs need +48 KB on H cores (no L1 left) |
