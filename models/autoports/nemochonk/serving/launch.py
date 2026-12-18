@@ -31,6 +31,7 @@ def options(argv=None):
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--trace-bytes", type=int, default=50000000)
     parser.add_argument("--stats", type=Path, help="append JSON counters to this file")
+    parser.add_argument("--log-replies", action="store_true", help="log evaluation requests and replies")
     parser.add_argument("--dry-run", action="store_true", help="print command without importing vLLM")
     args = parser.parse_args(argv)
     if not 1 <= args.users <= 16 or not 32 <= args.context <= 1048576:
@@ -124,6 +125,8 @@ def command(args, directory):
         "--additional-config",
         json.dumps({"tt": tt}),
     ]
+    if args.log_replies:
+        argv += ["--enable-log-requests", "--enable-log-outputs"]
     return env, argv
 
 

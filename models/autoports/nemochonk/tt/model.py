@@ -57,8 +57,28 @@ class Model:
         self.bucket = 1 << (capacity - 1).bit_length()
         self.boundary = Boundary(mesh, self.bucket) if self.bucket > 1 else None
         self.head_scratch = flat(mesh, self.bucket * 3)
-        self.exchange = Exchange(mesh)
-        self.moe_exchange = MoeExchange(mesh)
+        sites = self.boundary.sites if self.boundary is not None else None
+        self.moe_exchange = MoeExchange(mesh, sites)
+        self.exchange = Exchange(mesh, self.moe_exchange.sites)
+        if self.boundary is not None:
+            b = self.boundary
+            # All buckets use one CQ. The leader's sharded pages also back B1.
+            self.exchange._buffers.update({(0, 3): b.x, (1, 3): b.update, (2, 3): b.partial})
+            values = [
+                b.x,
+                b.scratch("shortcut", 3),
+                b.routed,
+                b.update,
+                b.scratch("scores", 1),
+                b.scratch("selection", 1),
+                b.scratch("latent", 1),
+                b.normed,
+                b.scratch("acts", 10),
+                b.partial,
+            ]
+            self.moe_exchange._buffers.update(
+                {(i, n): buf for i, (n, buf) in enumerate(zip((3, 3, 3, 3, 1, 1, 1, 1, 10, -4), values))}
+            )
         self.residuals = [flat(mesh, 9) for _ in range(3)]
         ttnn.synchronize_device(mesh)
         print(f"model loaded in {time.monotonic()-start:.2f}s", flush=True)
@@ -98,21 +118,18 @@ class Model:
             return self.bind_batch(cache, tokens, positions, page_table, state_ids, batch)
         res = self.residuals
         ops = [self.embedding.bind(tokens, res[0], batch)]
-        dense_site = moe_site = 0
         for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
             src = res[i % 3]
             dst = res[(i + 1) % 3]
             if kind == "E":
-                run, _ = layer.bind(self.moe_exchange, moe_site, res[(i - 1) % 3], src, dst)
-                moe_site = 1 - moe_site
+                run, _ = layer.bind(self.moe_exchange, i % 2, res[(i - 1) % 3], src, dst)
             else:
                 if kind == "*":
                     layer.stage.cache = (positions, page_table, *cache[i])
                 elif kind == "M":
                     layer.stage.history, layer.stage.state = cache[i]
                     layer.stage.routing = (state_ids, positions)
-                run, _, _ = layer.bind(self.exchange, dense_site, src, dst)
-                dense_site = 1 - dense_site
+                run, _, _ = layer.bind(self.exchange, i % 2, src, dst)
             ops.append(run)
         project, logits = self.head.bind(res[len(self.layers) % 3], batch, scratch=self.head_scratch)
         if include_head:

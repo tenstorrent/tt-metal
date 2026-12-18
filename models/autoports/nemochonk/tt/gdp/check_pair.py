@@ -19,6 +19,15 @@ from .connection import Exchange
 from .mixer import ProjectionPair, allocate
 
 
+def check_prefix(name, tensor, expected, limit):
+    rows = expected.shape[0]
+    actual = torch.stack([ttnn.to_torch(t).float()[:rows] for t in ttnn.get_device_tensors(tensor)])
+    denom = expected.norm().clamp_min(1.0e-12)
+    rel = (actual - expected).flatten(1).norm(dim=1) / denom
+    print(f"{name} worst rank rel={rel.max():.6f}")
+    return bool(rel.max() <= limit)
+
+
 def check(layer, gold, w, start, rows, timing, exchange, lane, mode):
     mesh = layer.mesh_device
     print("GDP prefill start", start, "rows", rows, flush=True)
@@ -54,16 +63,23 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode):
         op()
         ttnn.synchronize_device(mesh)
         print("synchronized", flush=True)
-        good = verify("normalized", x, [inputs[sl]] * 4, 0.01)
-        good &= verify("update", update, [gold["attention_output"][sl]] * 4, 0.04)
+        good = check_prefix("normalized", x, inputs[sl], 0.01)
+        good &= check_prefix("update", update, gold["attention_output"][sl], 0.04)
         good &= verify("out", out, [gold["post_attention"][sl]] * 4, 0.02)
-    history[lane], states[lane] = nh, ns
-    good &= verify("history", layer.stage.history, history.chunk(4, dim=1), 0.02)
-    good &= verify("state", layer.stage.state, [state_tiles(a) for a in states.chunk(4, dim=1)], 0.03)
-    if lane:
-        for t, expected, n in [(layer.stage.history, 0.25, 6 * 2112), (layer.stage.state, -0.125, 6 * 8192)]:
-            for rank in ttnn.get_device_tensors(t):
-                assert torch.all(ttnn.to_torch(rank).flatten()[: lane * n] == expected)
+    for name, buf, ref, guard, limit in (
+        ("history", layer.stage.history, nh.chunk(4), 0.25, 0.02),
+        ("state", layer.stage.state, [state_tiles(a) for a in ns.chunk(4)], -0.125, 0.03),
+    ):
+        selected = []
+        for rank in ttnn.get_device_tensors(buf):
+            slots = ttnn.to_torch(rank).float().reshape(lane + 1, -1)
+            assert torch.all(slots[:lane] == guard), f"unexpected change to another slot in {name}"
+            selected.append(slots[lane])
+        actual = torch.cat(selected)
+        expected = torch.cat([r.flatten() for r in ref])
+        rel = (actual - expected).norm() / expected.norm().clamp_min(1.0e-12)
+        print(f"{name} lane {lane} relative error {rel:.6f}")
+        good &= bool(rel <= limit)
     if good and timing:
         us = traced_us(mesh, op, group=2)
         print(f"prefill pair {rows} rows {us:.3f} us, {us/rows:.3f} us/token")

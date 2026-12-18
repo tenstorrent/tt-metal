@@ -185,7 +185,12 @@ class Dense(stream._BankStreamOp):
 class Exchange:
     """Use the fabric-only portion of the GPT-OSS sender on 3072-wide flat vectors."""
 
-    _cb = ring.DecodeBoundary._cb
+    def _cb(self, index, size, dtype=BF16, tensor=None):
+        if tensor is None:
+            return ring.DecodeBoundary._cb(self, index, size, dtype)
+        # B1 uses the leader's allocation in a row-sharded workspace.
+        return ttnn.cb_descriptor_from_sharded_tensor(index, tensor, 0, size, self.cores)
+
     _neighbor = ring.DecodeBoundary._neighbor
     _sender_kernel = ring.DecodeBoundary._sender_kernel
     _add_sender = ring.DecodeBoundary._add_sender
@@ -208,7 +213,7 @@ class Exchange:
             result.append(self._buffers[key])
         return result
 
-    def __init__(self, mesh):
+    def __init__(self, mesh, sites=None):
         self._buffers = {}
         self.mesh_device = mesh
         self.core = ttnn.CoreCoord(0, 1)
@@ -218,7 +223,7 @@ class Exchange:
         self.coords = [ttnn.MeshCoordinate(0, i) for i in range(4)]
         phys = mesh.worker_core_from_logical_core(self.core)
         self.noc_xy = (phys.x, phys.y)
-        self.sites = [
+        self.sites = sites or [
             (flat(mesh, 4 * self.payload // 2048), ttnn.create_global_semaphore(mesh, all_workers, 0)) for _ in range(2)
         ]
         self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 2048 * 2048)

@@ -6,8 +6,10 @@ import json
 import subprocess
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -84,6 +86,16 @@ def probe(base, args, direct=None):
         repeats = [run(prompt, args.generate, temperature=1.0, seed=SEED, **policy) for _ in range(2)]
         assert repeats[0] == repeats[1], (policy, repeats)
     if args.users > 1:
+        # Keep the same temperature, seed and prompt as the final solo
+        # min-p probe. Concurrent users finish at different steps.
+        reference = repeats[0]
+        ready = Barrier(args.users, timeout=30)
+
+        def together(i):
+            count = max(2, args.generate - i % 4)
+            ready.wait()
+            sampled = run(prompt, count, temperature=1.0, seed=SEED, top_p=1.0, min_p=0.005)
+            assert sampled == reference[:count], ("concurrent vs solo seeded", i, sampled, reference[:count])
 
         def stagger(i):
             length = args.lengths[i % len(args.lengths)]
@@ -93,11 +105,13 @@ def probe(base, args, direct=None):
 
         with ThreadPoolExecutor(args.users) as pool:
             list(pool.map(stagger, range(args.users)))
+            list(pool.map(together, range(args.users)))
+        print("concurrent greedy and seeded results match solo", args.users, flush=True)
     print("Greedy, resumed prompt, host top-k and device min-p completed", flush=True)
     return observed
 
 
-def stats(path, *, expect_chunks):
+def stats(path, *, expect_chunks, users):
     records = [json.loads(line) for line in path.read_text().splitlines()]
     prefill = [r for r in records if r["step"] == "prefill"]
     decode = [r for r in records if r["step"] == "decode"]
@@ -106,7 +120,11 @@ def stats(path, *, expect_chunks):
     page = sum(r["page_only"] for r in decode)
     resumed = sum(s > 0 for r in prefill for s in r["starts"])
     print(f"decode calls {len(decode)} host {host} resident {steady} page-only {page} continued prompt rows {resumed}")
+    sizes = Counter(r["bucket"] for r in decode)
+    print("decode buckets", dict(sizes), "prefill batch sizes", dict(Counter(len(r["starts"]) for r in prefill)))
     assert 0 < host < len(decode) and steady > 0
+    if users > 1:
+        assert max(sizes) > 1, "no batched decode observed"
     if expect_chunks:
         assert resumed > 0
 
@@ -186,7 +204,7 @@ def main():
     with server(flags, ready_timeout=args.ready_timeout, stats=path) as base:
         result = probe(base, args, direct)
         Path("served.json").write_text(json.dumps(result))
-    stats(path, expect_chunks=max(args.lengths) > args.chunk)
+    stats(path, expect_chunks=max(args.lengths) > args.chunk, users=args.users)
 
 
 if __name__ == "__main__":
