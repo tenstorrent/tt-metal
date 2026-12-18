@@ -85,8 +85,10 @@ struct SfpuSrcsOpCommon {
     // True when the op's own instructions release the SrcS banks (SFPLOADMACRO, or the SFPLOAD done bit and the
     // srcs_wr_done SFPNOP).
     static constexpr bool hw_clears_valids = false;
-    // True when the op has load() / op_store() phases instead of calculate(), so the unpack of slice g+2 can be issued
-    // between the two phases of slice g. The bank-release rule is in ckernel_sfpu_add.h (split_release).
+    // True when the op has load() / op_store() phases instead of calculate() and releases the SrcS read bank on its
+    // last load (done=1). run() then issues the in0 unpack of slice g+2 before load() of slice g (its SrcS write stalls
+    // until the bank is released) and the in1 unpack of slice g+2 between load() and op_store(). The bank-release rule
+    // is in ckernel_sfpu_add.h (split_release).
     static constexpr bool split_release = false;
 
     static void init_op() {}
