@@ -14505,12 +14505,31 @@ and ff1_r64_stream ~1.002 (outside the kernels). Branch `tcheda/automatmul-gcb6`
   in K order) instead of its neighbour first. PIPE_NOBLKZ=1 builds compute without its per-block profiler zones (C_W0 /
   C_W1), so a profiled run's kernel spans compare with tt-metal's.
 
+- **Fused activations over pipes: what tt-metal accepts** (coordinator 12-19, for NAT17 P2's LGAMMA route, §2.81).
+  Offline, from the tree of record: over pipes the weight is DRAM-sharded, so ttnn.linear / matmul with an activation=
+  string fails (matmul.cpp: "Sharded matmul run with {} activation"). The program config's fused_activation reaches
+  matmul_utilities.hpp get_activation_params, which takes only the ten KernelActivation types (GELU, GELU_TANH, TANH,
+  SILU, RELU6, SIGMOID, HARDSIGMOID, HARDTANH, SELU, SOFTPLUS) and TT_THROWs for any other UnaryOpType, LGAMMA
+  included. So an activation automatmul routes after the pipe program (LGAMMA: one in-place unary_chain) has no
+  tt-metal counterpart over pipes: beyond tt, and the route is allowed. untilize_out with that route runs tiled, then
+  ttnn.to_layout; tt-metal's untilize_out over pipes is wrong (PCC 0.033 interleaved, 0.503 gather_in0, QB2 292978),
+  so that route is beyond tt as well (SUPPORT_MATRIX). Device check: ttacc6 in the Galaxy round (LGAMMA as fused_activation
+  and as activation= on mcast_in0 / gather_in0, SOFTPLUS / SIGMOID / TANH accepted-type controls, matmul untilize_out).
+
 **Attribution (zone stamps; GCB5's profiles re-read; scratchpad/gcb6/tools zk.py / zwb.py / zcore2.py).**
 - Calls are aligned per core by their BRISC-FW zones. A traced call's FW zone opens on the preloaded launch, before the
   go, so "FW start -> KERNEL start" includes the wait for the previous call's last core. The launch turn (the last core's
   FW end -> the next call's first KERNEL start) is no longer for automatmul than for tt-metal: ring32_stream QB2 104 vs
   307, Galaxy 518 vs 512 cycles; wk_mcast_r2 QB2 472 vs 849. The profiled period difference is in the kernels' span,
   and automatmul's per-block zones (64 per call per TRISC) are in that span. Hence PIPE_NOBLKZ for the next profiles.
+- **The launch is not the stream cells' gap** (zlast.py: per call, the core whose FW zone ended last). Its firmware loop
+  back to the next preloaded launch takes 1179-1210 cycles for both consumers. Its setup to the kernel takes BRISC 559-568
+  for automatmul vs 581-594 for tt, NCRISC 452-465 vs 472-503, TRISC 388-510 vs 403-546. Every core has started the
+  next kernel 1751-1775 cycles after the previous call's last FW end for automatmul, 1774-1802 for tt-metal (QB2 294141
+  ring32_stream / wk_mcast_r2, Galaxy 293450 ring32_stream). So automatmul's launch is 20-30 cycles shorter.
+- **Kernel binaries per launch** (the trace re-sends them with every call; mock P150 JIT of ring32_stream,
+  .text + .data): automatmul 1808 + 1060 + 1548 (TRISC 0-2) + 772 (NCRISC) + 2124 (BRISC) = 7.3 KB; tt-metal 1468 +
+  2668 + 2276 + 936 + 2144 = 9.5 KB. The dispatch payload is smaller too.
 - **tg_ff2 (Galaxy 293450, profiled):** the calls alternate between two kinds. In a fast call the whole layer is already
   in the ring (weight block 0 at ~1.5 k cycles on every core), and activation block 0 lands at 21.5 k on the last core
   (median 9 k): the K-order gather's ring core i reads shard 0 last but i. Compute and every ack wait for it. In a slow
