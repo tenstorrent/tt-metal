@@ -24,15 +24,19 @@ def run(
     skip_math=False,
     fid=ttnn.MathFidelity.HiFi2,
     il=0,
+    mode="row",
     iters=30,
 ):
     Kt, Nt = K // 32, N // 32
     torch.manual_seed(0)
     x = torch.randn(32, K)
     w = torch.randn(K, N) * 0.02
-    lay = smm.make_layout(Kt, Nt, per_bank, interleave=block_tiles if il else 0)
-    hub = (9, 9)
-    rect = ((0, 0), (7, 9))
+    lay = smm.make_layout(Kt, Nt, per_bank, interleave=block_tiles if il else 0, mode=mode)
+    hub = (6, 8)
+    rect = ((0, 0), (10, 7)) if mode == "row" else ((0, 0), (7, 9))
+    if mode == "row":
+        rect = ((0, 0), (10, 9))
+        hub = (5, 5)
     xt = ttnn.from_torch(
         x,
         dtype=ttnn.bfloat16,
@@ -97,17 +101,17 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=32 << 20)
     try:
         cfgs = [
-            (3840, 7680, ttnn.bfloat8_b, 1, 15, 6, 0, True),
-            (3840, 7680, ttnn.bfloat8_b, 1, 15, 6, 0, False),
-            (3840, 7680, ttnn.bfloat8_b, 5, 15, 6, 0, True, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat8_b, 5, 15, 6, 0, False, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat8_b, 3, 15, 6, 0, True, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat8_b, 2, 15, 6, 0, True, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat8_b, 5, 8, 8, 0, True, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat8_b, 5, 15, 6, 1, True, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat4_b, 5, 24, 6, 0, True, ttnn.MathFidelity.HiFi2, 1),
-            (3840, 7680, ttnn.bfloat4_b, 5, 24, 6, 0, False, ttnn.MathFidelity.LoFi, 1),
-            (3840, 4096, ttnn.bfloat8_b, 4, 15, 6, 0, False, ttnn.MathFidelity.HiFi2, 1),
+            (3840, 7680, ttnn.bfloat8_b, 2, 15, 6, 0, True),
+            (3840, 7680, ttnn.bfloat8_b, 3, 15, 6, 0, True),
+            (3840, 7680, ttnn.bfloat8_b, 4, 15, 6, 0, True),
+            (3840, 7680, ttnn.bfloat8_b, 4, 15, 6, 0, False),
+            (3840, 7680, ttnn.bfloat8_b, 3, 15, 6, 0, False),
+            (3840, 7680, ttnn.bfloat8_b, 4, 15, 6, 0, False, ttnn.MathFidelity.LoFi),
+            (3840, 7680, ttnn.bfloat8_b, 4, 15, 6, 1, True),
+            (3840, 7680, ttnn.bfloat4_b, 4, 24, 6, 0, True),
+            (3840, 7680, ttnn.bfloat4_b, 4, 24, 6, 0, False, ttnn.MathFidelity.LoFi),
+            (3840, 4096, ttnn.bfloat8_b, 4, 15, 6, 0, False),
+            (7680, 3840, ttnn.bfloat8_b, 4, 15, 6, 0, False),
         ]
         for c in cfgs:
             try:

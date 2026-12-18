@@ -23,11 +23,19 @@ void kernel_main() {
 
     const uint32_t dst_addr = get_write_ptr(cb_in0);
     const uint64_t mc = get_noc_multicast_addr(mx0, my0, mx1, my1, dst_addr);
+#ifdef HUB_IN_RECT
+    noc_async_write_multicast_loopback_src(x_addr, mc, in0_bytes, num_dests);
+#else
     noc_async_write_multicast(x_addr, mc, in0_bytes, num_dests);
+#endif
     const uint32_t sem_in0 = get_semaphore(sem_in0_id);
     volatile tt_l1_ptr uint32_t* sem_in0_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_in0);
     *sem_in0_ptr = 1;
+#ifdef HUB_IN_RECT
+    noc_semaphore_set_multicast_loopback_src(sem_in0, get_noc_multicast_addr(mx0, my0, mx1, my1, sem_in0), num_dests);
+#else
     noc_semaphore_set_multicast(sem_in0, get_noc_multicast_addr(mx0, my0, mx1, my1, sem_in0), num_dests);
+#endif
     noc_async_write_barrier();
     *sem_in0_ptr = 0;
 

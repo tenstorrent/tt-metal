@@ -14,10 +14,22 @@ TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576}
 BANK_ANCHORS_NOC0 = [(0, 9), (0, 0), (0, 7), (0, 3), (7, 9), (7, 1), (7, 6), (7, 4)]
 
 
-def bank_workers(per_bank, exclude=()):
-    """Pick `per_bank` cores per DRAM bank, nearest to the bank's anchor (columns 0-1 for left banks, 6-7 middle)."""
+def bank_workers(per_bank, exclude=(), mode="row"):
+    """Pick `per_bank` cores per DRAM bank. mode "row": the bank's NOC0-optimal core and the next cores east in the
+    same row (DRAM responses then travel one row link, no column sharing). mode "near": nearest cores in the
+    columns next to the DRAM column (measured slower: responses share column links)."""
     taken = set(exclude)
     out = [[] for _ in range(8)]
+    if mode == "row":
+        for b, (ax, ay) in enumerate(BANK_ANCHORS_NOC0):
+            x = ax
+            while len(out[b]) < per_bank:
+                assert x <= 10, "row full"
+                if (x, ay) not in taken:
+                    out[b].append((x, ay))
+                    taken.add((x, ay))
+                x += 1
+        return out
     for rnd in range(per_bank):
         for b, (ax, ay) in enumerate(BANK_ANCHORS_NOC0):
             cols = (0, 1) if ax == 0 else (7, 6)
@@ -50,8 +62,8 @@ class SmmLayout:
     interleave: int = 0  # >0: block size (tiles) at which a bank's workers interleave their slices
 
 
-def make_layout(Kt, Nt, per_bank, interleave=0):
-    bw = bank_workers(per_bank)
+def make_layout(Kt, Nt, per_bank, interleave=0, mode="row"):
+    bw = bank_workers(per_bank, mode=mode)
     workers, banks = [], []
     for b in range(8):
         for c in bw[b]:
@@ -141,11 +153,11 @@ def build_smm_program(
     page_bytes = block_bytes // pages
     (rx0, ry0), (rx1, ry1) = rect
     rect_cores = [(xx, yy) for xx in range(rx0, rx1 + 1) for yy in range(ry0, ry1 + 1)]
-    assert hub not in rect_cores
+    hub_in_rect = hub in rect_cores
     assert all(c in rect_cores for c in lay.workers)
     workers = crs(lay.workers)
     rect_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(rx0, ry0), ttnn.CoreCoord(rx1, ry1))})
-    rect_and_hub = rect_crs.merge(crs([hub]))
+    rect_and_hub = rect_crs if hub_in_rect else rect_crs.merge(crs([hub]))
     v = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
     hv = v(hub)
     m0, m1 = v((rx0, ry0)), v((rx1, ry1))
@@ -224,6 +236,7 @@ def build_smm_program(
             core_ranges=crs([hub]),
             compile_time_args=[CB_IN0, Kt * 2048, SEM_IN0, SEM_G, len(lay.workers)],
             runtime_args=hub_rt,
+            defines=[("HUB_IN_RECT", "1")] if hub_in_rect else [],
             config=ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
             ),
