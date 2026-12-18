@@ -215,11 +215,65 @@ def test_nat5_fp32_tiny_tiles(device, M, K, wdt, plan):
     assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= (0.99 if wdt == "bf4" else 0.998)
 
 
-@pytest.mark.parametrize("tile, M", [((16, 32), 288), ((16, 32), 512), ((8, 32), 8), ((8, 32), 32)])
+@pytest.mark.parametrize("K", [1024, 2048])
+@pytest.mark.parametrize("M", [288, 512, 1024, 2048])
+@pytest.mark.parametrize("wdt", ["bf8", "bf4", "bf16"])
+def test_nat9_fp32_16x32_above_256_rows(device, M, K, wdt):
+    """R3 (NAT9): float32 activations in 16x32 tiles above 256 rows, an in-place (raw ttnn) weight: read as they are by
+    NAT7's 1D / 2D tiny-tile programs (no retile, no typecast), 16x32 output tiles, correct vs torch and vs ttnn.matmul.
+    Regression: before NAT5 these were retiled through ttnn's untilize, wrong on BH (QB2 291539: PCC 0.05 at M 288); NAT5
+    refused them."""
+    torch.manual_seed(K + M)
+    w_t = torch.randn(K, K) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=WDT[wdt], layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, (1, 1, M, K), dtype=ttnn.float32, tile=(16, 32))
+    y = amm.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
+    li = amm.last_info(w)
+    assert no_conv(li) == [] and li["tile_h"] == 16 and li["mode"] in ("1D", "2D"), li
+    assert y.tile.tile_shape[0] == 16
+    ref = a_q @ ttnn.to_torch(w).float()
+    got = ttnn.to_torch(y).float().reshape(ref.shape)
+    tol = 0.99 if wdt == "bf4" else 0.998
+    assert pcc(got, ref) >= tol, (pcc(got, ref), li)
+    yt = ttnn.matmul(a, w, dtype=ttnn.bfloat16, compute_kernel_config=ckc())
+    assert pcc(got, ttnn.to_torch(yt).float().reshape(ref.shape)) >= tol
+
+
+@pytest.mark.parametrize("shape, plan, odt", [((1, 1, 512, 2048), "2D", "bf16"), ((1, 1, 256, 2048), "1D", "bf16"),
+                                              ((1, 1, 128, 2048), "2D", "bf16"), ((1, 1, 1024, 2048), None, "fp32"),
+                                              ((2, 1, 160, 2048), None, "bf16"), ((3, 4, 48, 2048), None, "bf16")])
+def test_nat9_fp32_16x32_plans_batches(device, shape, plan, odt):
+    """R3 (NAT9): fp32 16x32 activations on a forced 1D / 2D plan (also below 256 rows), an fp32 output, and leading
+    batch dims folded into M above 256 rows (2 x 160, 12 x 48): no conversion, correct vs torch."""
+    K = shape[-1]
+    torch.manual_seed(7)
+    w_t = torch.randn(K, 1536) / math.sqrt(K)
+    w = ttnn.from_torch(w_t, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a, a_q = act(device, shape, dtype=ttnn.float32, tile=(16, 32))
+    y = amm.matmul(a, w, dtype=WDT[odt], compute_kernel_config=ckc(), plan=plan)
+    li = amm.last_info(w)
+    assert no_conv(li) == [] and li["tile_h"] == 16, li
+    if plan is not None:
+        assert li["mode"] == plan, li
+    ref = a_q @ ttnn.to_torch(w).float()
+    got = ttnn.to_torch(y).float().reshape(ref.shape)
+    assert pcc(got, ref) >= 0.998, (pcc(got, ref), li)
+
+
+def test_nat9_fp32_16x32_transpose_a_refused(device):
+    """fp32 16x32 tiles with transpose_a: refused (tt-metal refuses tiny-tile transpose_a; no correct fp32 retile)"""
+    K, M = 1024, 64
+    w = ttnn.from_torch(torch.randn(K, K) / 32, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    a, _ = act(device, (1, 1, K, M), dtype=ttnn.float32, tile=(16, 32))
+    with pytest.raises(ValueError, match="transpose_a"):
+        amm.matmul(a, w, transpose_a=True, compute_kernel_config=ckc())
+
+
+@pytest.mark.parametrize("tile, M", [((8, 32), 8), ((8, 32), 32)])
 def test_nat5_fp32_tiny_tiles_refused(device, tile, M):
-    """float32 activations in 16x32 tiles above 256 rows (R3: NAT7's tiny-tile 1D / 2D) and in 8x32 tiles (the 8-row
-    K-split fix): refused, and fallback=True gives the right result (ttnn.matmul reads them correctly). Regression: before
-    NAT5 these went through ttnn's typecast / untilize, which are wrong on BH (QB2 291539: PCC 0.05 at M 288)."""
+    """float32 activations in 8x32 tiles (until the 8-row K-split fix, TINY): refused, and fallback=True gives the right
+    result (ttnn.matmul reads them correctly). Regression: before NAT5 these went through ttnn's typecast / untilize,
+    which are wrong on BH (QB2 291539: PCC 0.05 at M 288 in 16x32 tiles; 16x32 is native since NAT9)."""
     K = 1024
     torch.manual_seed(0)
     w_t = torch.randn(K, K) / math.sqrt(K)

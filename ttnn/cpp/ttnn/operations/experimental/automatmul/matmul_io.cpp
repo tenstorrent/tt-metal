@@ -307,11 +307,14 @@ Tensor io_impl(
             }
             rows16 = Bl * ((M + 15) / 16 * 16);
         }
-        // NAT7 debug hook TINY12D=1 (device checks of NAT7's 1D / 2D tiny-tile programs until TINY / NAT5 wire R2 / R3 /
-        // R13 onto them; default off): bf16 / fp32 16x32 inputs at any row count go to matmul() as they are
+        // NAT9 (R3, DESIGN 2.59): fp32 16x32 inputs at any row count go to matmul() as they are: up to 256 rows the
+        // tiny-tile BANDS plans read them (NAT5's Float32 16 x 32 in0 CB), above (or where BANDS has no plan) NAT7's 1D /
+        // 2D tiny-tile programs (the tt in0 sender reads the 2048 B pages through its TensorAccessor; Float32 CB 0 of
+        // 16 x 32 tiles, tf32 in SrcB), as tt-metal's 1D / 2D / reuse. No retile exists for them (ttnn's untilize of
+        // fp32 16x32 tiles is wrong on BH). NAT7 debug hook TINY12D=1 (until TINY wires R2 / R13): bf16 16x32 too.
         const bool tiny12 = th == 16 && tw == 32 && !transpose_a &&
-                            (a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::FLOAT32) &&
-                            prim::debug::get_or("TINY12D", "") == "1";
+                            (a.dtype() == DataType::FLOAT32 ||
+                             (a.dtype() == DataType::BFLOAT16 && prim::debug::get_or("TINY12D", "") == "1"));
         const bool tile_ok = tiny12 || (tw == 32 && (th == 32 || (!transpose_a && ((th == 8 && M <= 32 && lead1) ||
                                                                                    (th == 16 && rows16 <= 256)))));
         if (!tile_ok) {
@@ -325,12 +328,12 @@ Tensor io_impl(
                                  : std::string("(tile width must be 32)")) +
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
-            // (NAT5 R3: ttnn's untilize of fp32 16x32 tiles is wrong on Blackhole from the second tile row on, so an fp32
-            // retile is not correct either: refused with the other fp32 tiny tiles below, DESIGN 2.59)
+            // (NAT5: ttnn's untilize of fp32 16x32 tiles is wrong on Blackhole from the second tile row on, so no fp32
+            // retile is correct; what reaches here is a transposed fp32 16x32 input, which tt-metal refuses too)
             if (a.dtype() == DataType::FLOAT32) {
-                refuse("a float32 activation in " + std::to_string(th) + "x32 tiles above 256 rows is not served yet "
-                       "(open, DESIGN 2.59: ttnn's untilize of fp32 tiny tiles is wrong on Blackhole, so no retile is "
-                       "correct); pass 32x32 tiles, or fallback=True (ttnn.matmul)");
+                refuse("a float32 activation in " + std::to_string(th) + "x32 tiles with transpose_a is not supported "
+                       "(tt-metal refuses tiny-tile transpose_a too, and ttnn's untilize of fp32 tiny tiles is wrong on "
+                       "Blackhole, DESIGN 2.59); pass 32x32 tiles");
             }
             if (a.dtype() != DataType::BFLOAT16) {
                 // (NAT round 3: ttnn::typecast of block-float tiny tiles returns wrong data on Blackhole)
@@ -356,7 +359,7 @@ Tensor io_impl(
     // CB of 16 x 32 tiles, 2048 B pages; QB2 291539: correct for bf8 / bf4 / bf16 / fp32 weights, K 1024 .. 4096, every
     // forced plan, LoFi .. HiFi4). The route before NAT5 (ttnn::typecast to bf16) was wrong on Blackhole (typecast and
     // untilize of fp32 tiny tiles corrupt every tile row but the first). fp32 8x32 tiles stay refused until the 8-row
-    // tile K-split bug (TINY) is fixed; above 256 rows see the retile check above (R3, NAT7's tiny-tile 1D / 2D).
+    // tile K-split bug (TINY) is fixed; above 256 rows: NAT7's tiny-tile 1D / 2D (R3, NAT9, the tile check above).
     // Debug hook FP32_TINY=native keeps the 8x32 native read (diagnosis only).
     if (a.dtype() == DataType::FLOAT32 && a.tensor_spec().tile().get_height() == 8 &&
         prim::debug::get_or("FP32_TINY", "") != "native") {

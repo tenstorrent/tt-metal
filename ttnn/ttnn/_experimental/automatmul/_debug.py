@@ -112,8 +112,8 @@ ones this package applies (the ops' arguments):
                       permutation, the cheaper plan wins; it moves no pick without 2D_OWL1; DESIGN.md 2.49, 2.60; A / B)
   TINY2D=all          C++ (NAT7): the 1D / 2D programs on tiny tiles priced beside BANDS / GATHER (default: only where
                       those have no plan)
-  TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
-                      retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
+  TINY12D=1           C++ (NAT7): bf16 16x32 inputs at any row count passed to the planner as they are (no retile in
+                      matmul_io), for device checks of the 1D / 2D tiny-tile programs (fp32 16x32: always, NAT9 R3)
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
