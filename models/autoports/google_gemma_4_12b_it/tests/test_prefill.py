@@ -71,7 +71,9 @@ def make_kv(dev, cfg, n_layers, max_len, rows=1, ring=0):
         tables = [remap[t.long()] for t in tables]
         nb = used.numel() + 1
     layout = standalone_layout(num_blocks=nb, max_seq_len=max_len)
-    kv, bufs = allocate_shared_kv(dev, layout, ttnn.bfloat8_b, layers=range(n_layers))
+    # KV cache dtype as Gemma4Core allocates it (bf16 by default; GEMMA4_KV_DTYPE=bfp8 for the old cache)
+    kv_dtype = ttnn.bfloat8_b if os.environ.get("GEMMA4_KV_DTYPE", "bf16") == "bfp8" else ttnn.bfloat16
+    kv, bufs = allocate_shared_kv(dev, layout, kv_dtype, layers=range(n_layers))
     return layout, tables, kv, bufs
 
 

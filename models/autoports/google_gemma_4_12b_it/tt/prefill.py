@@ -309,6 +309,15 @@ class Gemma4Prefill:
         )
 
     @staticmethod
+    def _to_cache_dtype(t, dtype):
+        """K/V rows in the cache's dtype. bf16 cache: t itself if bf16, else rounded from fp32; bfloat8_b cache: via
+        fp32 (_to_bfp8). The caller frees t when a new tensor is returned."""
+        if dtype == ttnn.bfloat8_b:
+            return Gemma4Prefill._to_bfp8(t)
+        assert dtype == ttnn.bfloat16, f"KV cache dtype {dtype}"
+        return ttnn.typecast(t, ttnn.bfloat16) if t.dtype != ttnn.bfloat16 else t
+
+    @staticmethod
     def _to_bfp8(t):
         """bf16 -> bfloat8_b without the device's bias: a direct bf16->bfp8 typecast (and any packer bfp8 output)
         rounds magnitudes up (+0.28% least-squares gain measured, scripts/probe/bfp8_conv_probe.py); fp32->bfp8 is
@@ -511,10 +520,13 @@ class Gemma4Prefill:
         kr = ttnn.experimental.rotary_embedding_hf(kn, cos, sin, memory_config=DRAM)
         ttnn.deallocate(kn)
         self._t("rope")
-        k8 = self._to_bfp8(kr)
-        ttnn.deallocate(kr)
-        v8 = self._to_bfp8(vn)
-        ttnn.deallocate(vn)
+        kv_dtype = kv_i[0].dtype  # the cache's dtype (bf16 or bfloat8_b)
+        k8 = self._to_cache_dtype(kr, kv_dtype)
+        if k8 is not kr:
+            ttnn.deallocate(kr)
+        v8 = self._to_cache_dtype(vn, kv_dtype)
+        if v8 is not vn:
+            ttnn.deallocate(vn)
         self._t("kv_cast")
 
         kc, vc, fk, fv, bs = self._views_for(kv_i, full)
@@ -622,7 +634,7 @@ class Gemma4Prefill:
         mask = self._head_mask(tb["keep"], n, nkv, hd)
         old16 = ttnn.typecast(old, ttnn.float32)
         new16 = ttnn.typecast(new, ttnn.float32)
-        merged = ttnn.typecast(ttnn.where(mask, old16, new16), ttnn.bfloat8_b)
+        merged = ttnn.typecast(ttnn.where(mask, old16, new16), cache.dtype)
         ttnn.experimental.paged_fill_cache(cache, part, tb["fill"], batch_idx=0)
         ttnn.experimental.paged_fill_cache(cache, merged, tb["head"], batch_idx=0)
         for t in cached + [old, new, old16, new16, merged, mask]:
