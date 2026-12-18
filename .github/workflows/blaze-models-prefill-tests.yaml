@@ -87,6 +87,10 @@ on:
         type: boolean
         default: false
         description: "Cross-model: moe_gate"
+      k31_dflash_packed:
+        type: boolean
+        default: false
+        description: "K3.1 packed DFlash2 prefill end-to-end (SC4, 93 layers)"
       dflash:
         type: boolean
         default: false
@@ -282,6 +286,10 @@ jobs:
             ref: sc4_rr
           - model: kimi_k3_1_packed
             title: "(Kimi-K3.1) packed disaggregated prefill SC4 [RING,RING] perf"
+            sc4_only: true
+            ref: sc4_rr
+          - model: kimi_k3_1_dflash_packed
+            title: "(Kimi-K3.1) packed DFlash2 prefill SC4 [RING,RING] perf"
             sc4_only: true
             ref: sc4_rr
           - model: kimi_k3_1_dflash
