@@ -27,7 +27,14 @@ Nobody listened. All times PST (2026-12-17).
 - Packet `/home/smarton/fasth3/data/flash-fl-voice-packet/` arm p6 (task 1870): job 432's case with the tagged prompt
   ("<Audio 1> is the voice-timbre reference for <Subject 1>"), Flash 6, seed 42: likeness 0.04 (v6 0.02).
 
-## Next steps
+## Job (18:48 PST)
+- blx04 job 502 running since 18:47 PST, started by `ttp detach chain2089-w1` (run 8519); chain log `/home/smarton/fasth3/data/t2089/kit/chain2089.log`.
+- Read scripts ready: `scratch/sound2089.sh w1 '<glob>' <tag>` (rows to `/home/smarton/fasth3/data/t2089/sound/<tag>/ROWS.txt`),
+  `scratch/rows2089.py`, `scratch/look2089.py <frames dir> <out dir> <prefix>` (14 clips a sheet).
+  Stop check: `NO17=1 scratch/sound2089.sh w1 'flash-word-[JK]' stop`; arms: `NO17=1 scratch/sound2089.sh w1 'flash-word-?[W123]' arms`.
+- Reader folder on yyz2-c31u02: `/mnt/raid/smarton/fasth3-t1735/t2089` (ledger entry made 18:48 PST, ends 12-24).
+
+## Next steps (step 1 is done)
 1. `ttp detach chain2089-w1 --idle-ok "waits on the blx04 broker" -- bash /home/smarton/fasth3/data/t2089/kit/chain2089.sh w1`
    Done marker: `/home/smarton/fasth3/data/t2089/kit/chain2089-w1.done` (exit code); rows `/home/smarton/fasth3/data/t2089/out/w1/rows.jsonl`.
 2. Sound read on yyz2-c31u02 (copy of `t2086/scratch/sound2086.sh`, reader folder `/mnt/raid/smarton/fasth3-t1735/t2089` + ledger entry),
