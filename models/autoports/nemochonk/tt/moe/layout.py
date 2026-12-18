@@ -2,6 +2,7 @@
 """Contiguous streams ordered by bank, selected expert, worker, output tile, K tile."""
 
 import subprocess
+from functools import cache
 
 import torch
 
@@ -27,6 +28,7 @@ def dense(mesh, readers, *projs):
     return stream.as_stream_tensor(mesh, layouts, len(layouts[0]), BF16, None)
 
 
+@cache
 def native():
     if fp32.NATIVE is None:
         fp32.LOCAL.mkdir(exist_ok=True)
@@ -48,7 +50,6 @@ def native():
 
 
 def experts(mesh, index, raw, cache):
-    lib = native()
     results = [[], []]
     for wi, readers in enumerate((4, 3)):
         for start in range(0, 512, GROUP):
@@ -58,7 +59,7 @@ def experts(mesh, index, raw, cache):
                 key = lambda i: f"experts.{i}.w{wi+1}.weight"
                 packed = torch.cat([raw(key(i)) for i in range(start, start + GROUP)])
                 scales = torch.cat([raw(key(i) + "_scale") for i in range(start, start + GROUP)])
-                weights = fp32.unpack(packed, scales, lib).view(GROUP, -1, 4096 if wi else 768)
+                weights = fp32.unpack(packed, scales, native()).view(GROUP, -1, 4096 if wi else 768)
                 layouts = []
                 for shard in weights.chunk(4, dim=2 if wi else 1):
                     wt = pack_group(shard, readers)

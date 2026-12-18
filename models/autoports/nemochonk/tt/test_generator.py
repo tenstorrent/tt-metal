@@ -15,6 +15,7 @@ from .generator import Generator
 class _Runtime:
     def __init__(self):
         self.writes = []
+        self.logit_reads = []
         self.traces = set()
 
     def zeros(self, rows, width, *, unsigned=False):
@@ -54,6 +55,8 @@ class _Runtime:
         pass
 
     def read(self, data, *, tokens, asynchronous):
+        if not tokens:
+            self.logit_reads.append(asynchronous)
         return data.clone(), [object()] if asynchronous else []
 
     def to_host(self, data, *, tokens, count):
@@ -64,6 +67,7 @@ class _Model:
     def __init__(self, capacity):
         self.state = [0] * capacity
         self.prefills = []
+        self.logits = torch.zeros(1, 1, VOCAB)
         self.calls = 0
         self.prefill_captured = False
 
@@ -92,7 +96,8 @@ class _Model:
     def prefill(self, cache, chunks, starts, page_table, slots, final):
         self.prefills.append((slots, starts, list(map(len, chunks))))
         assert page_table.shape == (len(slots), 32)
-        logits = torch.zeros(len(slots), 1, VOCAB)
+        assert len(slots) == len(chunks) == len(starts) == len(final) == 1
+        logits = self.logits.zero_()
         for i, (slot, chunk, start) in enumerate(zip(slots, chunks, starts)):
             if start == 0:
                 self.state[slot] = 0
@@ -177,7 +182,9 @@ class GeneratorTest(unittest.TestCase):
         prefill(model, seq, table, slots=slots, ends=[31, 34, 15], final=[False] * 3)
         out = prefill(model, seq, table, starts=[31, 34, 15], ends=[33, 67, 19], slots=slots, final=[True, True, False])
         self.assertFalse(out[2].any())
-        self.assertEqual(backend.prefills[-1], (slots, [31, 34, 15], [2, 33, 4]))
+        self.assertEqual(backend.prefills[-3:], [([2], [31], [2]), ([0], [34], [33]), ([1], [15], [4])])
+        self.assertEqual(runtime.logit_reads, [True, False])
+        self.assertEqual(out[:2].argmax(-1).flatten().tolist(), [backend.state[2], backend.state[0]])
         history = backend.state[1]
         logits = decode(model, out.argmax(-1), [33, 67, -1], table, remap=slots, host=True, blocking=True)
         self.assertEqual(logits.shape, (3, 1, VOCAB))
@@ -192,6 +199,20 @@ class GeneratorTest(unittest.TestCase):
             prefill(model, seq[2:], table[2:], starts=[27], ends=[29], slots=[2])
         prefill(model, seq[2:], table[2:], starts=[0], ends=[1], slots=[2])
         self.assertEqual(backend.state[1], int(seq[2, 0]) % 32)
+
+    def test_serial_prefill_preserves_each_final_row(self):
+        model, gen, runtime, backend = engine(4)
+        table = torch.arange(1, 13).reshape(4, 3)
+        seq = torch.arange(12).reshape(4, 3)
+        order = [3, 0, 2, 1]
+        output = prefill(model, seq, table, slots=order, final=[True, False, True, True])
+        self.assertEqual(runtime.logit_reads, [True, True, False])
+        self.assertEqual(gen.ends, [3] * 4)
+        self.assertEqual(output.sum((1, 2)).tolist(), [1, 0, 1, 1])
+        self.assertEqual(output.argmax(-1).flatten().tolist(), [6, 0, 24, 1])
+        for row, lane in enumerate(order):
+            self.assertEqual(backend.state[lane], (seq[row].sum().item() + 3) % 32)
+            self.assertTrue(torch.equal(model.cache[table[row, 0], :3], seq[row]))
 
     def test_host_remap_and_dormant_sampler(self):
         model, gen, runtime, backend = engine(4)

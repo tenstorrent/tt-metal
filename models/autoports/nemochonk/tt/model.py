@@ -10,9 +10,13 @@ import torch
 import ttnn
 
 from .attention import Attention
+from .batch.dense import bind_dense
+from .batch.mixer import bind_mixer
+from .batch.wide import Boundary
 from .dense import BF16, Dense, Exchange, flat
 from .mixer import GDP, Mixer
 from .moe import MoE, MoeExchange
+from .moe.multi import bind_moe
 from .runtime import Runtime
 from .terminal import Embedding, Head
 
@@ -32,12 +36,17 @@ class Model:
         self.embedding = Embedding(mesh, ckpt)
         self.head = Head(mesh, ckpt)
         self.layers = []
+        index_norm = None
         for i, kind in enumerate(self.pattern):
             print(f"loading {i:02d} {kind} after {time.monotonic()-start:.2f}s", flush=True)
             if kind == "M":
                 layer = Mixer(mesh, ckpt, i, GDP, 4)
             elif kind == "*":
                 layer = Mixer(mesh, ckpt, i, Attention, 3)
+                # CQ0 reuses the indexer normalization buffer at every sparse layer.
+                if index_norm is None:
+                    index_norm = layer.stage.normalized
+                layer.stage.normalized = index_norm
             elif kind == "-":
                 layer = Dense(mesh, ckpt, i)
             else:
@@ -45,6 +54,9 @@ class Model:
                 layer = MoE(mesh, ckpt, i - 1, cache_dir)
             self.layers.append(layer)
         self.prefill_trace = None
+        self.bucket = 1 << (capacity - 1).bit_length()
+        self.boundary = Boundary(mesh, self.bucket) if self.bucket > 1 else None
+        self.head_scratch = flat(mesh, self.bucket * 3)
         self.exchange = Exchange(mesh)
         self.moe_exchange = MoeExchange(mesh)
         self.residuals = [flat(mesh, 9) for _ in range(3)]
@@ -80,7 +92,10 @@ class Model:
         ttnn.synchronize_device(self.mesh)
 
     def bind_decode(self, cache, tokens, positions, page_table, state_ids, batch, *, include_head=True):
-        assert batch == 1
+        assert batch in (1, 2, 4, 8, 16) and batch <= self.bucket
+        if batch > 1:
+            assert include_head
+            return self.bind_batch(cache, tokens, positions, page_table, state_ids, batch)
         res = self.residuals
         ops = [self.embedding.bind(tokens, res[0], batch)]
         dense_site = moe_site = 0
@@ -99,7 +114,7 @@ class Model:
                 run, _, _ = layer.bind(self.exchange, dense_site, src, dst)
                 dense_site = 1 - dense_site
             ops.append(run)
-        project, logits = self.head.bind(res[len(self.layers) % 3], batch)
+        project, logits = self.head.bind(res[len(self.layers) % 3], batch, scratch=self.head_scratch)
         if include_head:
             ops.append(project)
 
@@ -109,6 +124,34 @@ class Model:
 
         if not include_head:
             return step, project, logits
+        return step, logits
+
+    def bind_batch(self, cache, tokens, positions, page_table, state_ids, batch):
+        b = self.boundary
+        ops = [self.embedding.bind(tokens, b.edge, batch)]
+        for i, (kind, layer) in enumerate(zip(self.pattern, self.layers)):
+            src = b.residuals[i % 3] if i else b.edge
+            dst = b.edge if i + 1 == len(self.layers) else b.residuals[(i + 1) % 3]
+            site = i % 2
+            if kind == "E":
+                run, _ = bind_moe(layer, b, site, b.residuals[(i - 1) % 3], src, dst, batch)
+            elif kind == "-":
+                run, _, _ = bind_dense(layer, b, site, src, dst, batch)
+            else:
+                if kind == "*":
+                    layer.stage.cache = (positions, page_table, *cache[i])
+                else:
+                    layer.stage.history, layer.stage.state = cache[i]
+                    layer.stage.routing = (state_ids, positions)
+                run, _, _ = bind_mixer(layer, b, site, src, dst, batch)
+            ops.append(run)
+        project, logits = self.head.bind(b.edge, batch, scratch=self.head_scratch)
+        ops.append(project)
+
+        def step():
+            for op in ops:
+                op()
+
         return step, logits
 
     def warmup_prefill(self, cache):

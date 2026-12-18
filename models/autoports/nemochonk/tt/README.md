@@ -21,14 +21,16 @@ recurrent storage, and prefill execution. All three share one 1×4 ring on CQ0.
   generator calls this only during warmup.
 - `prefill(cache, chunks, starts, page_table, slots, final)` consumes lists of
   1-D CPU integer token tensors, absolute start positions, physical state lanes
-  and end-of-prompt flags. `page_table` is a CPU int32 matrix in request order,
+  and end-of-prompt flags. The generator serializes a scheduler batch as
+  singleton calls in request order. It snapshots each final row before the
+  next one overwrites the shared head output. `page_table` is a CPU int32 matrix,
   padded with page 0 to the decode width. Row i represents only
   `[starts[i], starts[i] + len(chunks[i]))`. For a zero start the model must
   initialize the lane, including convolution and recurrent history. Otherwise
   it resumes the existing lane at the exact token boundary, including inside
   a KV block. Advance every row. If any row is final, return row-major TP4 FP32
-  logits in the same row order, one last-token vector per row. Non-final rows
-  may have placeholder logits. If none is final return None. No per-prompt-token
+  logits for the last token. For a non-final row return None. The generator
+  fills non-final rows with zeros when the plugin requests a mixed batch. No per-prompt-token
   logits cross this boundary.
 - `bind_decode(cache, tokens, positions, page_table, state_ids, batch)` returns
   `(run, logits)`. Bind once per bucket. Calling `run()` submits one model step

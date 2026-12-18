@@ -52,7 +52,8 @@ class _Endpoints:
 
     def prefill(self, cache, chunks, starts, page_table, slots, final):
         # With no attention or recurrence, the final token determines the logits.
-        tokens, run, logits = self.ops[len(chunks)]
+        assert len(chunks) == 1
+        tokens, run, logits = self.ops[1]
         data = torch.zeros(1, 32, dtype=torch.int32)
         data[0, : len(chunks)] = torch.stack([chunk[-1] for chunk in chunks])
         self.runtime.put(tokens, data)
@@ -139,7 +140,7 @@ def main():
             gen.warmup_prefill(cache)
             for capture in (False, True):
                 print("warmup", args.batches, "capture", capture, flush=True)
-                gen.warmup_decode(cache, args.batches, 2, capture)
+                gen.warmup_decode(cache, [1, *args.batches], 2, capture)
             for batch in args.batches:
                 check(gen, batch)
         finally:

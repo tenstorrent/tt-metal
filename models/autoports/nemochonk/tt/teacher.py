@@ -17,7 +17,7 @@ from .model import Model
 from .runtime import Runtime
 
 
-def teacher(mesh, model, cache, folder, limit, context, compact=False):
+def teacher(mesh, model, cache, folder, limit, context, compact=False, batch=1):
     def load(name):
         return torch.load(folder / f"{name}.pt", map_location="cpu", weights_only=True, mmap=True)
 
@@ -31,20 +31,26 @@ def teacher(mesh, model, cache, folder, limit, context, compact=False):
     ptr = rt.zeros(1, 32, unsigned=True)
     pos = rt.zeros(1, 32)
     ids = rt.zeros(1, 32)
-    table = rt.zeros(1, ((context + 1023) // 1024) * 32)
-    rt.put(table, torch.arange(1, table.shape[1] + 1, dtype=torch.int32)[None])
+    table = rt.zeros(batch, ((context + 1023) // 1024) * 32)
+    rt.put(table, torch.arange(1, batch * table.shape[1] + 1, dtype=torch.int32).view(batch, -1))
+    lanes = torch.zeros(1, 32, dtype=torch.int32)
+    lanes[0, :batch] = torch.arange(batch).flip(0)
+    rt.put(ids, lanes)
+    offsets = (torch.arange(batch) * 19) % len(tokens)
+    offsets[-1] = 0
     host = torch.zeros(1, 32, dtype=torch.int32)
     positions = torch.full_like(host, -1)
 
     def select(i):
-        host[0, 0] = tokens[i]
-        positions[0, 0] = i
+        host[0, :batch] = tokens[(i + offsets) % len(tokens)]
+        positions[0, :batch] = i
         rt.put(pos, positions)
         rt.put(ptr, host)
 
     select(0)
-    step, logits = model.bind_decode(cache, ptr, pos, table, ids, 1)
-    print("warmup", len(model.layers), compact, flush=True)
+    step, logits = model.bind_decode(cache, ptr, pos, table, ids, batch)
+    print("free L1", ttnn.get_memory_view(mesh, ttnn.BufferType.L1).total_bytes_free_per_bank, flush=True)
+    print("warmup", batch, len(model.layers), compact, flush=True)
     step()
     rt.sync()
     print("capture", flush=True)
@@ -59,10 +65,19 @@ def teacher(mesh, model, cache, folder, limit, context, compact=False):
             select(i)
             rt.replay(trace)
             handle, _ = rt.read(logits, tokens=False, asynchronous=False)
-            measured[i] = rt.to_host(handle, tokens=False, count=1).flatten()
+            rows = rt.to_host(handle, tokens=False, count=batch)[:, 0]
+            assert torch.isfinite(rows).all()
+            assert torch.equal(rows[0], rows[-1]), "identical rows in separate KV pages and state lanes diverged"
+            measured[i] = rows[0]
             if i in (0, 1, 2, 17) or (i + 1) % 64 == 0 or i == count - 1:
-                residual = model.residuals[len(model.layers) % 3]
-                actual = ring.tile_rows_to_flat(ttnn.to_torch(ttnn.get_device_tensors(residual)[0]), 9216).float()
+                residual = model.residuals[len(model.layers) % 3] if batch == 1 else model.boundary.edge
+                actual = (
+                    ring.tile_rows_to_flat(
+                        ttnn.to_torch(ttnn.get_device_tensors(residual)[0]), 9216 * model.bucket if batch > 1 else 9216
+                    )
+                    .float()
+                    .flatten()[:9216]
+                )
                 expected = last[i].flatten()
                 relative = (actual - expected).norm() / expected.norm()
                 print(f"step {i}, residual relative L2={relative:.6f}, {time.monotonic()-start:.3f}s", flush=True)
@@ -94,6 +109,7 @@ def main():
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--context", type=int, default=32768)
     p.add_argument("--compact", action="store_true")
+    p.add_argument("--batch", type=int, default=1)
     p.add_argument("--both", action="store_true")
     a = p.parse_args()
     assert a.limit <= a.context
@@ -104,10 +120,10 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=128000000, l1_small_size=24576)
     try:
-        model = Model(mesh, ckpt, 1, a.context, cache_dir=a.cache)
-        cache = model.allocate_kv_cache((a.context + 31) // 32 + 1, 32)
+        model = Model(mesh, ckpt, a.batch, a.context, cache_dir=a.cache)
+        cache = model.allocate_kv_cache(a.batch * ((a.context + 1023) // 1024) * 32 + 1, 32)
         for compact in [False, True] if a.both else [a.compact]:
-            teacher(mesh, model, cache, a.folder, a.limit, a.context, compact)
+            teacher(mesh, model, cache, a.folder, a.limit, a.context, compact, a.batch)
     finally:
         ttnn.close_mesh_device(mesh)
 

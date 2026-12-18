@@ -170,20 +170,29 @@ class Generator:
             pages = table[i, : (end + 31) // 32]
             if (pages <= 0).any() or (pages >= self.pages).any():
                 raise ValueError("Invalid physical prefill page")
-        output = self.model.prefill(kv_cache, chunks, starts, table, lanes, final)
+        # Each prompt has its own recurrent lane. The head reuses one device
+        # buffer, so take a snapshot before submitting the next final row.
         self.resident = None
-        for lane, start, end in zip(lanes, starts, ends):
+        results = []
+        for i, (chunk, start, end, lane, sample) in enumerate(zip(chunks, starts, ends, lanes, final)):
+            output = self.model.prefill(kv_cache, [chunk], [start], table[i : i + 1], [lane], [sample])
             self.ends[lane] = end
             if start == 0:
                 self.policy[lane] = 0
-        if not any(final):
+            if sample:
+                if output is None:
+                    raise RuntimeError("A final prefill row requires last-token logits")
+                # Earlier copies overlap later prompts on CQ0. The final read
+                # fences the queue before any host tensor is inspected.
+                handles, events = self.read_decode_output(_Output(output, 1, False), async_read=any(final[i + 1 :]))
+                results.append((i, handles, events))
+        if not results:
             return None
-        if output is None:
-            raise RuntimeError("A final prefill row requires last-token logits")
-        handles, _ = self.read_decode_output(_Output(output, count, False), async_read=False)
-        logits = self.process_decode_output_host(handles, False)
-        if not all(final):
-            logits[[i for i, sampled in enumerate(final) if not sampled]] = 0
+        if count == 1:
+            return self.process_decode_output_host(results[0][1], False)
+        logits = torch.zeros(count, 1, VOCAB, dtype=torch.float32)
+        for i, handles, _ in results:
+            logits[i : i + 1] = self.process_decode_output_host(handles, False)
         return logits
 
     def _permutation(self, slot_remap):
