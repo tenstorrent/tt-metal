@@ -485,6 +485,8 @@ def main():
             gold = golden(L, li, W, h, B, pos, ctx, xa_dev=dbgx[0])
             print("golden recomputed from the device's mixed x (XDEV=1)")
         dbgo = back(t["dbgo"], md).float().view(2, 32, 2048)
+        if os.environ.get("DUMPO"):  # attention outputs of run 0, for a bitwise comparison between builds
+            torch.save(dbgo.clone(), os.environ["DUMPO"])
         ok = True
         for c in range(2):
             px = pcc(dbgx[c, :B], gold["xa"][:B])

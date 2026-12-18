@@ -315,8 +315,46 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_GRP_MCAST
 #define QSA_GRP_MCAST 1
 #endif
+#ifndef QSA_GSEL
+#define QSA_GSEL 1
+#endif
 FORCE_INLINE uint32_t att_x(uint32_t a) { return core_x(ATT0 + a); }
 FORCE_INLINE uint32_t att_y(uint32_t a) { return core_y(ATT0 + a); }
+
+// k-th largest (1-based) of a[0..n-1] (reorders a): iterative quickselect, Hoare partition, median-of-3 pivot
+FORCE_INLINE uint32_t qsa_kth_largest(uint32_t* a, uint32_t n, uint32_t k) {
+    int32_t lo = 0, hi = (int32_t)n - 1;
+    const int32_t t = (int32_t)k - 1;
+    while (lo < hi) {
+        const int32_t mid = lo + (hi - lo) / 2;
+        uint32_t x = a[lo], y = a[mid], z = a[hi];
+        const uint32_t pv = x > y ? (y > z ? y : (x > z ? z : x)) : (x > z ? x : (y > z ? z : y));
+        int32_t i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] > pv) {
+                i++;
+            }
+            while (a[j] < pv) {
+                j--;
+            }
+            if (i <= j) {
+                const uint32_t tmp = a[i];
+                a[i] = a[j];
+                a[j] = tmp;
+                i++;
+                j--;
+            }
+        }
+        if (t <= j) {
+            hi = j;
+        } else if (t >= i) {
+            lo = i;
+        } else {
+            return a[t];
+        }
+    }
+    return a[t];
+}
 
 // leader -> all cores of its group (attention indices a0 .. a0 + n - 1, the leader last): `bytes` from local `src`
 // to `dst` on each, then +1 on semaphore `sem`. Whole grid rows of the group (not the leader's row) by one multicast
@@ -1005,7 +1043,50 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 }
             }
         };
-        for (uint32_t r = 0; r < 4; r++) {
+        // gather select (QSA_GSEL): few keys per group (nb <= 2048) -> every core sends its valid keys to the leader's
+        // mailbox slot, the leader finds the TOPK-th largest by quickselect and returns T once (one round instead of
+        // up to 4). Same selected set {key >= T} as the radix select.
+        const bool gsel = QSA_GSEL && c.G > 1 && c.nb <= 2048 && c.nown * 16 <= 271;
+        if (gsel) {
+            const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < c.nown * 16; i++) {
+                if (kp[i] != INVALID_KEY) {
+                    p32(msg)[1 + n++] = kp[i];
+                }
+            }
+            p32(msg)[0] = n;
+            send_to(msg, ((n + 1) * 4 + 15) / 16 * 16, lx, ly, mb + c.j * 1088, s_ld);
+            stamp<cb_ts>(28);
+            if (c.leader) {
+                wait_sem(s_ld, c.G);
+                invalidate_l1_cache();
+                stamp<cb_ts>(29);
+                uint32_t* const a = reinterpret_cast<uint32_t*>(hist);  // 8 KB: up to 2048 keys
+                uint32_t tot = 0;
+                for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                    const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                    const uint32_t ns = lp[0];
+                    for (uint32_t e = 0; e < ns; e++) {
+                        a[tot++] = lp[1 + e];
+                    }
+                }
+                const uint32_t Tq = tot >= TOPK ? qsa_kth_largest(a, tot, TOPK) : 0;
+                stamp<cb_ts>(30);
+                volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
+                rm[0] = 1;
+                rm[1] = Tq;
+                rm[2] = 0;
+                rm[3] = 0;
+                grp_send(rmsg, 16, res, s_cr, c.u * c.G, c.G);
+            }
+            wait_sem(s_cr, 1);
+            invalidate_l1_cache();
+            T = p32(res)[1];
+            rounds = 1;
+            stamp<cb_ts>(31);
+        }
+        for (uint32_t r = 0; r < (gsel ? 0u : 4u); r++) {
             const uint32_t sh = SH[r], w = W[r], hi = sh + w, mask = (1u << w) - 1;
             for (uint32_t i = 0; i <= mask; i++) {
                 hp[i] = 0;
@@ -1099,7 +1180,10 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 break;
             }
         }
-        if (c.G > 1) {
+        if (gsel) {
+            ld_radix = c.G;
+            cr_radix = 1;
+        } else if (c.G > 1) {
             ld_radix = rounds * nlists;
             cr_radix = rounds;
         }
