@@ -86,7 +86,7 @@ TEST_F(MeshWatcherFixture, QuasarTriscInstrnCacheOffInKernelAihwe8776) {
         GTEST_SKIP() << "Quasar-only workaround";
     }
     this->RunTestOnDevice(
-        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+        [](MeshWatcherFixture* f, const std::shared_ptr<distributed::MeshDevice>& d) {
             check_trisc_instrn_cache_off(f, d, /*load_replay_at_runtime=*/false);
         },
         this->devices_[0]);
@@ -99,7 +99,7 @@ TEST_F(MeshWatcherFixture, QuasarTriscInstrnCacheOffAfterRuntimeReplayLoadAihwe8
         GTEST_SKIP() << "Quasar-only workaround";
     }
     this->RunTestOnDevice(
-        [](MeshWatcherFixture* f, std::shared_ptr<distributed::MeshDevice> d) {
+        [](MeshWatcherFixture* f, const std::shared_ptr<distributed::MeshDevice>& d) {
             check_trisc_instrn_cache_off(f, d, /*load_replay_at_runtime=*/true);
         },
         this->devices_[0]);
