@@ -41,7 +41,8 @@ def bind(
     assert selected is None or (selected.shape[-1] == 2048 and selected.shape[-2] >= tokens)
     grid = mesh.compute_with_storage_grid_size()
     assert queries in (1, 2, 4)
-    queries = min(queries, 2 if tokens < 440 else 4)
+    pt_bytes = table.shape[-1] * 4
+    queries = min(queries, 2 if tokens < 440 or (fabric and pt_bytes > 65536) else 4)
     ranks = 4 if fabric else 1
     group_size = ranks * queries
     n = min(110, worker_limit, grid.x * grid.y - int(fabric), (tokens + group_size - 1) // group_size)
@@ -58,24 +59,35 @@ def bind(
         shared = cores.merge(exchange.cores)
     sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in range(5 if fabric else 2)]
 
+    # Cache insertion completes on all cores before IQ or QK can start.
+    # BRISC releases SORT and CUTOFF when it publishes IDS. TRISC reads
+    # scores through softmax, then reuses the allocation for value tiles.
+    # All three stages finish before BRISC consumes the last output.
+    aliases = {16: [33, 13], 18: [8]}
+    if params is not None:
+        for norm, base in enumerate((4, 2, 3, 5, 7, 17, 19, 20, 6), start=24):
+            aliases[base] = [norm]
+
     def cb(index, tiles, fp=False):
         page = 4096 if fp else 2048
         fmt = ttnn.CBFormatDescriptor(
             buffer_index=index, data_format=ttnn.float32 if fp else ttnn.bfloat16, page_size=page
         )
         formats = [fmt]
-        if index == 16:
-            # BRISC uses alias 33 until it publishes IDS. QK uses 16 only
-            # after consuming IDS and releases it before OUT is published.
-            formats.append(ttnn.CBFormatDescriptor(buffer_index=33, data_format=ttnn.float32, page_size=4096))
+        for alias in aliases.get(index, ()):
+            wide = alias in (28, 29, 30, 31, 33)
+            formats.append(
+                ttnn.CBFormatDescriptor(
+                    buffer_index=alias,
+                    data_format=ttnn.float32 if wide else ttnn.bfloat16,
+                    page_size=4096 if wide else 2048,
+                )
+            )
         return ttnn.CBDescriptor(
             total_size=tiles * page, core_ranges=shared if index == 9 else cores, format_descriptors=formats
         )
 
-    pt_bytes = table.shape[-1] * 4
-    stripe = min(40960, (98304 if pt_bytes <= 32768 else 65536 if pt_bytes <= 131072 else 32768) // queries)
-    if fabric:
-        stripe = min(stripe, (65536 if pt_bytes <= 32768 else 40960) // queries)
+    stripe = {1: 30720, 2: 26624, 4: 14336}[queries]
     cbs = [
         # Keep the ID exchange CB first, with one common base address.
         cb(9, 4 * group_size),
@@ -87,11 +99,9 @@ def bind(
         cb(5, 8),
         cb(6, 4),
         cb(7, 2, True),
-        cb(8, queries * (stripe + 2048) * 4 // 2048),
         cb(10, 8),
         cb(11, 8),
         cb(12, 16),
-        cb(13, 64),
         cb(14, 1),
         cb(15, 1),
         cb(16, 64, True),
@@ -103,9 +113,7 @@ def bind(
         cb(22, 1),
         cb(23, 8),
     ]
-    if params is not None:
-        cbs.extend(cb(i, 1, 28 <= i <= 31) for i in range(24, 33))
-    cache_options = cache.configure(kv, cores, cbs, 16)
+    cache_options = cache.configure(kv, cores, cbs, 8 if fabric else 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
     if metadata is not None:
         cache_options.append(("DYNAMIC_ROWS", "1"))

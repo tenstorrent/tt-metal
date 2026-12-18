@@ -136,9 +136,15 @@ inline void select(
 inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t positions, Counters& perf) {
     const uint32_t end = start + query + nr;
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
-    static_assert(QUERIES * 8192 + TOP * 8 + bytes <= 64 * 4096);
+    // Place the first half of the score rows in SORT (128 KiB), the
+    // second half at the high end of CUTOFF (256 KiB). Histograms, the
+    // two sets of winners and one full row of candidates grow from below.
+    constexpr uint32_t first = (QUERIES + 1) / 2;
+    static_assert(first * bytes <= 64 * 2048);
+    static_assert(QUERIES * 8192 + TOP * 8 + bytes * (1 + QUERIES - first) <= 64 * 4096);
     const auto hist = get_write_ptr(CUTOFF);
     const auto data = get_write_ptr(SORT);
+    auto row_addr = [&](uint32_t r) { return r < first ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes; };
     const auto scratch = hist + QUERIES * 8192;
     uint32_t sizes[QUERIES] = {};
     for (uint32_t base = 0; base < end; base += CHUNK) {
@@ -146,7 +152,7 @@ inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t position
         for (uint32_t r = 0; r < nr; ++r) {
             const auto counts = hist + r * 8192;
             clear(counts);
-            auto a = words(data + r * bytes);
+            auto a = words(row_addr(r));
             for (uint32_t j = 0; j < sizes[r]; ++j) {
                 add(counts, a[j]);
             }
@@ -159,7 +165,7 @@ inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t position
             for (uint32_t r = 0; r < nr; ++r) {
                 const auto limit = start + query + r + 1;
                 const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
-                auto dest = words(data + r * bytes + sizes[r] * 4);
+                auto dest = words(row_addr(r) + sizes[r] * 4);
                 const auto counts = hist + 8192 * r;
                 if (PACKED_KEYS && n == 32) {
                     for (uint32_t row = 0; row < 4; ++row) {
@@ -186,7 +192,7 @@ inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t position
         }
         const auto done = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
-            select(data + r * bytes, positions + r * TOP * 4, scratch, sizes[r], base, hist + r * 8192, high == end);
+            select(row_addr(r), positions + r * TOP * 4, scratch, sizes[r], base, hist + r * 8192, high == end);
             sizes[r] = TOP;
         }
         perf.gather += done - begin;

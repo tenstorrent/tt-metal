@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Isolate the grouped matmuls using fixed fp32 routing, then check their contribution."""
+
+import argparse
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+from ....reference.fp32 import Checkpoint, rms, snapshot_path
+from ...gdp.check_connection import upload
+from ...probe import traced_us
+from ...runtime import Runtime
+from .. import MoE
+from .grouped import bind_experts
+
+
+def run(mesh, layer, gold, w, rows):
+    rt = Runtime(mesh, sampler=False)
+    ids = gold["expert_ids"][:rows]
+    data = torch.zeros(rows, 32, dtype=torch.int32)
+    data[:, :10] = ids
+    data[:, 16:26] = gold["expert_weights"][:rows].view(torch.int32)
+    selected = rt.zeros(rows, 32)
+    rt.put(selected, data)
+    x = F.linear(gold["shortcut"][:rows], w("routed_expert_down_proj.weight"))
+    op, out = bind_experts(layer, rows, selected, upload(mesh, x))
+    print("launch", rows, flush=True)
+    op()
+    rt.sync()
+
+    def get():
+        return torch.stack([ttnn.to_torch(s)[:, :768].float() for s in ttnn.get_device_tensors(out)])
+
+    parts = get()
+    assert torch.isfinite(parts).all()
+    combined = (parts.sum(0).reshape(rows, 10, 768) * gold["expert_weights"][:rows, :, None]).sum(1)
+    reduced = rms(combined, w("routed_expert_norm.weight"))
+    actual = F.linear(reduced, w("routed_expert_up_proj.weight"))
+    expected = gold["routed_output"][:rows]
+    relative = (actual - expected).norm() / expected.norm()
+    print(
+        "rank norms",
+        parts.flatten(1).norm(dim=1).tolist(),
+        "relative",
+        relative.item(),
+        "first",
+        actual[0, :4].tolist(),
+        expected[0, :4].tolist(),
+        flush=True,
+    )
+    assert relative < 0.02
+    elapsed = traced_us(mesh, op, group=3)
+    assert torch.equal(parts, get())
+    counts = ids.flatten().bincount(minlength=512)
+    distinct = (counts > 0).sum().item()
+    groups = ((counts + 7) // 8).sum().item()
+    floor = distinct * 2 * 768 * 1024 * 17 / 16 / 512000
+    print(
+        f"{rows} rows, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
+        flush=True,
+    )
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("folder", type=Path)
+    p.add_argument("--cache", type=Path)
+    p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
+    p.add_argument("--layer", type=int, default=5)
+    a = p.parse_args()
+    torch.set_num_threads(4)
+    ckpt = Checkpoint(snapshot_path())
+    gold = torch.load(a.folder / f"layer_{a.layer:02d}.pt", weights_only=True, mmap=True)
+
+    def w(k):
+        return ckpt(f"layers.{a.layer}." + k)
+
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        layer = MoE(mesh, ckpt, a.layer, a.cache)
+        for rows in a.rows:
+            run(mesh, layer, gold, w, rows)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

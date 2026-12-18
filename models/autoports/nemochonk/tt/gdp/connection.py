@@ -52,7 +52,9 @@ class Exchange:
             self._scratch[key] = allocate(self.mesh_device, size, width)
         return self._scratch[key]
 
-    def plan(self, wide, res, x, partial, update, out, rows, excluded, sync, *, first=None, last=None, workers=32):
+    def plan(
+        self, wide, res, x, partial, update, out, rows, excluded, sync, *, first=None, last=None, workers=32, tiled=None
+    ):
         """Attach to an optional producer and consumer within the program.
 
         first=(tag,cores) receives normalized X from wide. last=(tag,cores)
@@ -61,7 +63,7 @@ class Exchange:
         for two links, (0,2) if partial is present. Use sync(core,tag) runtime
         arguments with projection/sync.hpp on the producer and consumer.
         """
-        return Boundary(self, wide, res, x, partial, update, out, rows, excluded, sync, first, last, workers)
+        return Boundary(self, wide, res, x, partial, update, out, rows, excluded, sync, first, last, workers, tiled)
 
     def entry(self, wide, res, x, rows):
         return self.plan(wide, res, x, None, None, None, rows, None, Sync(self.mesh_device)).bind([], [])
@@ -71,7 +73,7 @@ class Exchange:
 
 
 class Boundary:
-    def __init__(self, b, wide, res, x, partial, update, out, rows, excluded, sync, first, last, n):
+    def __init__(self, b, wide, res, x, partial, update, out, rows, excluded, sync, first, last, n, tiled):
         self.exchange = b
         self.mesh = b.mesh_device
         self.wide = wide
@@ -81,6 +83,7 @@ class Boundary:
         self.exit = partial is not None
         self.io = (res, wide.gamma, x, update, out)
         self.partial = partial
+        self.tiled = tiled
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -121,6 +124,7 @@ class Boundary:
                 rows,
                 len(self.senders) if self.exit else 0,
                 *(coords(self.mesh, self.senders) if self.exit else []),
+                *([self.tiled.buffer_address()] if self.tiled is not None else []),
                 *self.sync(c, "entry"),
             ]
             wts[c.x][c.y] = [*self.wide.scalars, (rows + n - 1 - i) // n]
@@ -133,6 +137,7 @@ class Boundary:
                 core_ranges=grid,
                 compile_time_args=ct + ttnn.TensorAccessorArgs(self.io[0]).get_compile_time_args(),
                 runtime_args=rt,
+                defines=[("NEMO_TILED_X", "1")] if self.tiled is not None else [],
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             ttnn.KernelDescriptor(
@@ -172,6 +177,8 @@ class Boundary:
             cbs.append(cb(self.sender_grid, [15], 12, BF16))
             sems.append(ttnn.SemaphoreDescriptor(id=5, core_ranges=self.reserved, initial_value=0))
             tensors.insert(0, self.partial)
+        if self.tiled is not None:
+            tensors.insert(0, self.tiled)
         return kernels, cbs, sems, tensors
 
     def bind(self, parts, tensors):

@@ -80,19 +80,30 @@ class ProjectionPair:
         self.layout = stream._BankStreamOp(self.mesh, decode.readers, exclude=(*avoid, (0, 1), (0, 2)))
         self.workers = [a[0] for a in self.layout.assignments]
 
-    def fragment(self, x, projected, mixed, partial, rows, first, stop, sync):
+    def fragment(self, x, projected, mixed, partial, rows, first, stop, sync, tiled=None):
         pair = self.decode
-        m = 1 if rows <= 32 else 2
+        m = 4 if tiled is not None else 1 if rows <= 32 else 2
         k = self.stage.out_k
         down = 12 // pair.readers
-        chunk = math.gcd(96, k)
+        chunk = 6 if tiled is not None else math.gcd(96, k)
         tiles = 96 * pair.cols + down * k
         grid = self.layout.cores
-        cbs = [cb(grid, [i], n, BF16) for i, n in [(0, 96), (1, chunk * 2), (2, 96 * m), (16, m * 2)]]
+        if tiled is not None:
+            assert not self.dsa and k == 12
+            # Separate producer pointers for the same storage: the NoC reader
+            # loads tiled X, then the compute kernel tilizes 384-wide mixed rows.
+            cbs = [
+                cb(grid, [0], k, BF16),
+                cb(grid, [1], chunk * 2, BF16),
+                cb(grid, [2, 3], 96 * m, BF16),
+                cb(grid, [16], m, BF16),
+            ]
+        else:
+            cbs = [cb(grid, [i], n, BF16) for i, n in [(0, 96), (1, chunk * 2), (2, 96 * m), (16, m * 2)]]
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, r, _ in self.layout.assignments:
             index = b * pair.readers + r
-            src = x
+            src = x if tiled is None else tiled
             if self.dsa:
                 lower, upper = self.stage.normalized_cols
                 assert lower % (32 * pair.cols) == upper % (32 * pair.cols) == 0
@@ -129,7 +140,8 @@ class ProjectionPair:
                     ]
                     if name == "compute"
                     else []
-                ),
+                )
+                + ([("NEMO_TILED_X", "1")] if tiled is not None else []),
             )
 
         kernels = [
@@ -211,7 +223,10 @@ class ProjectionPair:
                 down()
 
         else:
+            tiled = None
             if wide is not None:
+                if self.mode & 4:
+                    tiled = exchange.scratch("tiled_norm", math.ceil(max(rows, exchange.capacity) / 128) * 128, 3072)
                 edge = exchange.plan(
                     weights,
                     res,
@@ -222,6 +237,7 @@ class ProjectionPair:
                     rows,
                     grid,
                     sync,
+                    tiled=tiled,
                     first=("up", self.workers),
                     last=("down", self.workers),
                 )
@@ -245,7 +261,7 @@ class ProjectionPair:
             )
             if metadata is not None:
                 state.append(metadata)
-            parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync)]
+            parts = [(*body, [*state, self.mask]), self.fragment(*args, 0, 2, sync, tiled=tiled)]
             run = (
                 edge.bind(parts, [projected, mixed])
                 if wide is not None

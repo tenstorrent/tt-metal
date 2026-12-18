@@ -22,20 +22,30 @@ void kernel_main() {
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
         await_input(sync);
         for (uint32_t start = 0; start < rows; start += m * 32) {
-            for (uint32_t i = 0; i < m; ++i) {
-                cb_reserve_back(0, ktiles);
-                uint32_t p = get_write_ptr(0);
-                for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows; ++t) {
-                    for (uint32_t g = 0; g < kgroups; ++g) {
-                        auto address = src.get_noc_addr((start + i * 32 + t) * kgroups + g);
-                        noc_async_read(address, p, src_page);
-                        p += src_page;
-                    }
+#ifdef NEMO_TILED_X
+            if (pass == 0) {
+                cb_reserve_back(2, m * 96);
+                for (uint32_t j = 0; j < m * 32; ++j) {
+                    noc_async_read(src.get_noc_addr(start + j), get_write_ptr(2) + j * 6144, 6144);
                 }
-                // Padded rows are independent GEMM rows and never published.
                 noc_async_read_barrier();
-                cb_push_back(0, ktiles);
-            }
+                cb_push_back(2, m * 96);
+            } else
+#endif
+                for (uint32_t i = 0; i < m; ++i) {
+                    cb_reserve_back(0, ktiles);
+                    uint32_t p = get_write_ptr(0);
+                    for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows; ++t) {
+                        for (uint32_t g = 0; g < kgroups; ++g) {
+                            auto address = src.get_noc_addr((start + i * 32 + t) * kgroups + g);
+                            noc_async_read(address, p, src_page);
+                            p += src_page;
+                        }
+                    }
+                    // Padded rows are independent GEMM rows and never published.
+                    noc_async_read_barrier();
+                    cb_push_back(0, ktiles);
+                }
             for (uint32_t c = 0; c < cols; ++c) {
                 cb_wait_front(16, m);
                 for (uint32_t half = 0; half < 2; ++half) {

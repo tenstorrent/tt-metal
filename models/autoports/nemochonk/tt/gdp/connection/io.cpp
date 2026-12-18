@@ -26,6 +26,9 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(3, 9);
     };
+#ifdef NEMO_TILED_X
+    const auto tiled = TensorAccessor(a, get_arg_val<uint32_t>(8 + links), 6144);
+#endif
     if constexpr (entry) {
         cb_reserve_back(5, 3);
         noc_async_read(gamma.get_noc_addr(0), get_write_ptr(5), 6144);
@@ -41,10 +44,26 @@ void kernel_main() {
             read_res(i);
             cb_wait_front(10, 3);
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
+#ifdef NEMO_TILED_X
+            // Three consecutive K tiles share one 6144-byte DRAM page.
+            // Each producer owns one complete row of every K tile.
+            const uint32_t src = get_read_ptr(10);
+            for (uint32_t j = 0; j < 32; ++j) {
+                uint64_t dst = tiled.get_noc_addr((i / 32) * 32 + j) + (i / 16 % 2) * 1024 + (i % 16) * 32;
+                for (uint32_t k = 0; k < 3; ++k) {
+                    noc_async_write(src + j * 192 + k * 64, dst + k * 2048, 32);
+                    noc_async_write(src + j * 192 + k * 64 + 32, dst + k * 2048 + 512, 32);
+                }
+            }
+#endif
             noc_async_write_barrier();
             cb_pop_front(10, 3);
         }
+#ifdef NEMO_TILED_X
+        signal_next(9 + links);
+#else
         signal_next(8 + links);
+#endif
     }
     if constexpr (exit) {
         uint32_t count = (rows + workers - first - 1) / workers;

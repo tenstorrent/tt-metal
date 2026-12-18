@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+// Each down core stores one column of tiled latent inputs. Up cores each
+// produce one column of activations. Neither buffer is recycled until return.
+#include "api/dataflow/dataflow_api.h"
+#include "ckernel.h"
+#include "ckernel_defs.h"
+constexpr uint32_t k = get_compile_time_arg_val(0);
+constexpr uint32_t capacity = get_compile_time_arg_val(1);
+constexpr uint32_t burst = 4;
+uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy & 65535, addr); }
+void publish() {
+    for (uint32_t i = 0; i < k; ++i) {
+        uint32_t xy = get_arg_val<uint32_t>(4 + i);
+        noc_semaphore_inc(remote(xy, get_semaphore(3)), 1);
+    }
+    noc_async_atomic_barrier();
+}
+void kernel_main() {
+    uint32_t slot = get_arg_val<uint32_t>(0);
+    uint32_t planner = get_arg_val<uint32_t>(1);
+    constexpr auto a = TensorAccessorArgs<2>();
+    const auto latent = TensorAccessor(a, get_arg_val<uint32_t>(2), 1536);
+    const auto out = TensorAccessor(a, get_arg_val<uint32_t>(3), 2048);
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+    uint32_t list = get_write_ptr(20);
+    noc_async_read(remote(planner, list), list, 32 * (1 + capacity));
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
+    const uint32_t groups = records[0];
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
+    ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
+    ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
+    ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, groups);
+    auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
+    const uint32_t tiles = get_write_ptr(16);
+    if constexpr (k == 32) {
+        for (uint32_t g = 0; g < groups; ++g) {
+            auto entry = records + 16 * (g + 1);
+            uint32_t n = entry[1];
+            for (uint32_t i = 0; i < n; ++i) {
+                uint32_t row = entry[2 + i] / 10;
+                auto src = latent.get_noc_addr(row) + slot * 64;
+                uint32_t dst = tiles + 512 * g + i * 32;
+                noc_async_read_one_packet(src, dst, 32);
+                noc_async_read_one_packet(src + 32, dst + 256, 32);
+            }
+            if ((g & 15) == 15) {
+                noc_async_read_barrier();
+            }
+        }
+        noc_async_read_barrier();
+        publish();
+    } else {
+        noc_semaphore_wait(ready, 24);
+    }
+    for (uint32_t start = 0; start < groups; start += burst) {
+        if constexpr (k == 32) {
+            noc_semaphore_wait_min(ready, 32 * (1 + start / burst));
+        }
+        const uint32_t count = groups - start < burst ? groups - start : burst;
+        for (uint32_t i = 0; i < count; ++i) {
+            cb_reserve_back(0, k);
+            uint32_t dst = get_write_ptr(0);
+            for (uint32_t c = 0; c < k; ++c) {
+                uint32_t xy = get_arg_val<uint32_t>(4 + c);
+                noc_async_read_one_packet(remote(xy, tiles + 512 * (start + i)), dst + c * 512, 512);
+            }
+            noc_async_read_barrier();
+            cb_push_back(0, k);
+        }
+        if constexpr (k == 24) {
+            cb_wait_front(16, start + count);
+            publish();
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                cb_wait_front(17, 1);
+                auto entry = records + 16 * (1 + start + i);
+                uint32_t n = entry[1];
+                for (uint32_t r = 0; r < n; ++r) {
+                    auto dst = out.get_noc_addr(entry[2 + r]) + slot * 64;
+                    auto src = get_read_ptr(17) + r * 32;
+                    noc_async_write_one_packet(src, dst, 32);
+                    noc_async_write_one_packet(src + 256, dst + 32, 32);
+                }
+                noc_async_write_barrier();
+                cb_pop_front(17, 1);
+            }
+        }
+    }
+}
