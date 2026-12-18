@@ -520,7 +520,8 @@ std::vector<std::string> elfs_under(const std::filesystem::path& root) {
 // firmware resets the address generators. Fixed when a context is created, so it is set before one is.
 constexpr const char* kAttMap = "quasar_aether_2x3";
 
-// Sets (or, with no value, clears) an environment variable and puts the old value back.
+// Sets (or, with no value, clears) an environment variable and puts the old value back. restore() without a set()
+// leaves the variable alone.
 class ScopedEnv {
 public:
     explicit ScopedEnv(const char* name) : name_(name) {}
@@ -528,6 +529,7 @@ public:
         if (const char* v = std::getenv(name_)) {
             saved_ = v;
         }
+        set_ = true;
         if (value) {
             setenv(name_, value, 1);
         } else {
@@ -535,6 +537,10 @@ public:
         }
     }
     void restore() {
+        if (!set_) {
+            return;
+        }
+        set_ = false;
         if (saved_) {
             setenv(name_, saved_->c_str(), 1);
         } else {
@@ -546,6 +552,7 @@ public:
 private:
     const char* name_;
     std::optional<std::string> saved_;
+    bool set_ = false;
 };
 
 // ttsim only: an emulator (a directory, not a .so) would be held for a compile-only run.
