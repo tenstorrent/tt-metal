@@ -279,7 +279,8 @@ class DecodeModel:
         rel, self._released = self._released, None
         swap = {}
         self._spacers = getattr(self, "_spacers", [])
-        for slot, shape, dtype, layout, mem, addr, old in rel:
+        # top-down allocator: re-create highest original address first, filling any freed gap with a spacer
+        for slot, shape, dtype, layout, mem, addr, old in sorted(rel, key=lambda r: -r[5]):
             t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
             if t.buffer_address() > addr:  # something above was freed meanwhile: fill the gap, then retry
                 gap = t.buffer_address() - addr
