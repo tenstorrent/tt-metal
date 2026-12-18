@@ -215,6 +215,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 21:0xZ B=16 real-route floor (decode_routes at 65b03d0; routes runs/nemochonk-claude/routes_b16_{21,32768}.npy):
+  116.0 distinct experts per MoE layer (97-134) over 16 distinct prompts; floor 13.83 ms vs measured 21.19 ms at ctx
+  21 -> DRAM util 0.65 at B=16. Row 0 at 32K: 22.92 ms. Gaps: interim MQA 4.4 vs ~0.7 ms (fused MQA at B=16 pending),
+  GDP 3.93 vs 1.41 ms, MoE 12.25 vs 11.14 ms (1.10x). pf_moe (MoE->GDP prefetch) places nothing (the cores are
+  shared), bound <= 0.18 ms/step: shelved, L1 goes to decode buckets. NCF_GATE_KSPLIT rejected (slower).
 - 20:5xZ b16bisect: same code, same load, same speed (7d6ee11 with 4 prompts 17.178 ms vs c37053a 17.212 ms); 16
   distinct prompts 21.191 ms. Not a regression. Open: served 16 users 25.1 ms/token vs generator 21.2 ms/step
   (~4 ms: sampler at B=16, host, longer contexts) - to be profiled on the served path.
