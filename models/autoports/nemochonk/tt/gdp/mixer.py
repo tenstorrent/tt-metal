@@ -466,7 +466,8 @@ class ProjectionPair:
         Metadata is replicated int32 [1,32] with start position, state slot
         and valid token count in the first three words. Residual tensors are
         BF16 [3*capacity,3072] or larger. For DSA, pass the decode page table
-        and layer cache. For GDP the cache holds (history, state).
+        and layer cache. For GDP the cache holds (history, state). Mode
+        bit 51 returns None for both diagnostic tensors on streamed GDP.
         """
         x = exchange.scratch("mixer_input", rows, 3072)
         update = exchange.scratch("mixer_update", rows, 3072)
@@ -487,6 +488,8 @@ class ProjectionPair:
 
         if not self.dsa and self.mode & 65536 and rows > WINDOW:
             assert self.mode & 16376 == 16376 and not self.mode & 4
+            if self.mode & (1 << 51):
+                return piece(0, rows), None, None
             return piece(0, rows), x, update
         if (
             self.dsa
@@ -633,7 +636,10 @@ class ProjectionPair:
                     helper_outputs = edge.helpers
                     edge.helper_down = True
                     edge.pair_entry = streaming and bool(self.mode & 16777216)
-                    edge.rotate_entry = streaming and rows <= 2048 and bool(self.mode & (1 << 35))
+                    edge.rotate_entry = streaming and (
+                        (rows <= 2048 and bool(self.mode & (1 << 35))) or (rows > 2048 and bool(self.mode & (1 << 50)))
+                    )
+                    edge.skip_diagnostics = streaming and bool(self.mode & (1 << 51))
                     edge.combine_pipeline = streaming and bool(self.mode & 1073741824)
                     edge.stateful_x = streaming and bool(self.mode & (1 << 37))
                     edge.wave128 = streaming and bool(self.mode & (1 << 38))

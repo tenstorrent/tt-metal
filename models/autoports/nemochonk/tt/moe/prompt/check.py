@@ -272,7 +272,7 @@ def main():
     )
     p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
     p.add_argument("--packed-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.packed_shared)])
-    p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.split_shared)])
+    p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.split_shared)])
     p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[Prompt.pipeline_input])
     p.add_argument("--stage-shared", type=int, nargs="+", choices=(0, 1), default=[Prompt.stage_shared])
     p.add_argument("--feed", type=int, nargs="+", choices=(0, 2, 3, 4), default=[Prompt.feed])
@@ -432,7 +432,7 @@ def main():
                     print("sum ahead", sum_ahead, flush=True)
                     Prompt.packed_shared = bool(packed_shared)
                     print("packed shared", packed_shared, flush=True)
-                    Prompt.split_shared = bool(split_shared)
+                    Prompt.split_shared = split_shared
                     print("split shared", split_shared, flush=True)
                     Prompt.pipeline_input = pipeline_input
                     print("pipeline input", pipeline_input, flush=True)

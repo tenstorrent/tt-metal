@@ -15,8 +15,12 @@ void kernel_main() {
     constexpr auto a = TensorAccessorArgs<4>();
     const auto res = TensorAccessor(a, get_arg_val<uint32_t>(0), 6144);
     const auto gamma = TensorAccessor(a, get_arg_val<uint32_t>(1), 6144);
+#ifndef NEMO_SKIP_DIAGNOSTICS
     const auto x = TensorAccessor(a, get_arg_val<uint32_t>(2), 6144);
     const auto update = TensorAccessor(a, get_arg_val<uint32_t>(3), 6144);
+#else
+    static_assert(entry && exit && workers == 32);
+#endif
     const auto out = TensorAccessor(a, get_arg_val<uint32_t>(4), 6144);
     const uint32_t first = get_arg_val<uint32_t>(5), rows = get_arg_val<uint32_t>(6);
     const uint32_t links = get_arg_val<uint32_t>(7);
@@ -66,13 +70,15 @@ void kernel_main() {
 #ifdef NEMO_COMBINE_PIPELINE
         // The rank bundle for row i+2*workers is released only after
         // this row's writes finish. Slot phase is global across panels.
-        const uint32_t offset = ((i / workers) & 1) * 6144;
+        [[maybe_unused]] const uint32_t offset = ((i / workers) & 1) * 6144;
 #else
         load_reduction(i);
-        constexpr uint32_t offset = 0;
+        [[maybe_unused]] constexpr uint32_t offset = 0;
 #endif
         stamps.accumulate(15, [&]() { cb_wait_front(12, 9); });
+#ifndef NEMO_SKIP_DIAGNOSTICS
         noc_async_write(get_write_ptr(13) + offset, update.get_noc_addr(i), 6144);
+#endif
         for (uint32_t j = 0; j < 3; ++j) {
             noc_async_write(get_read_ptr(12) + j * 6144, out.get_noc_addr(i * 3 + j), 6144);
         }
@@ -119,7 +125,9 @@ void kernel_main() {
             read_res(i);
 #endif
             stamps.accumulate(12, [&]() { cb_wait_front(10, 3); });
+#ifndef NEMO_SKIP_DIAGNOSTICS
             noc_async_write(get_read_ptr(10), x.get_noc_addr(i), 6144);
+#endif
 #ifdef NEMO_GDP_K_BLOCK
             // Consecutive groups of three K tiles live on different helpers.
             // Offset by eight helpers along M for balanced slice reads.

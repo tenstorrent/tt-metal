@@ -26,13 +26,26 @@ static void shortcut() {
     cb_push_back(6, 1);
     noc_async_read_barrier();
     cb_push_back(5, 3);
-    for (uint32_t row = get_arg_val<uint32_t>(0); row < batch; row += shared_workers) {
+    auto read_input = [&](uint32_t row) {
         cb_reserve_back(3, 9);
         for (uint32_t j = 0; j < 3; ++j) {
             noc_async_read(old.get_noc_addr(3 * row + j), get_write_ptr(3) + 6144 * j, 6144);
         }
         noc_async_read_barrier();
         cb_push_back(3, 9);
+    };
+    const uint32_t first = get_arg_val<uint32_t>(0);
+    for (uint32_t row = first; row < batch; row += shared_workers) {
+#ifdef NEMO_STREAM_SHARED
+        if (row == first) {
+            read_input(row);
+        }
+        if (row + shared_workers < batch) {
+            read_input(row + shared_workers);
+        }
+#else
+        read_input(row);
+#endif
         cb_wait_front(10, 3);
         noc_async_write(get_read_ptr(10), out.get_noc_addr(row), 6144);
         noc_async_write_barrier();
@@ -47,6 +60,46 @@ static void shortcut() {
 void kernel_main() {
 #ifdef NEMO_SIDE_SHORTCUT
     shortcut();
+#ifdef NEMO_STREAM_SHARED
+    // Stage W1 on the spare projection workers and retire all remote
+    // readers before W2 tilization reuses the same memory.
+    using namespace projection;
+    static_assert(batch % 512 == 0 && shared_workers == 16);
+    const auto x = TensorAccessor(accessor, arg(36), 6144);
+    const auto first = arg(0);
+    if (!first) {
+        signal(shared, 16, 3, get_write_ptr(27));
+    }
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), 16);
+    constexpr uint32_t step = batch > 2048 ? 256 : 128;
+    auto retire = [](uint32_t p) {
+        auto flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(8 + p / 4));
+        noc_semaphore_wait_min(flag, 0x10101010u & (~0u << (8 * (3 - p % 4))));
+    };
+    for (uint32_t base = 0; base < batch; base += step) {
+        const uint32_t p = base / step;
+        if (base >= 512) {
+            retire(p - 512 / step);
+        }
+        for (uint32_t row = base; row < base + step; row += 32) {
+            cb_reserve_back(25, 8);
+            const auto dst = get_write_ptr(25);
+            for (uint32_t j = 0; j < 32; ++j) {
+                noc_async_read_one_packet(x.get_noc_addr(row + j) + first * 384, dst + j * 384, 384);
+            }
+            noc_async_read_barrier();
+            cb_push_back(25, 8);
+        }
+        constexpr uint32_t tiles = step / 32 * 6;
+        cb_wait_front(27, tiles);
+        signal(shared, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
+        cb_pop_front(27, tiles);
+    }
+    // W1 acknowledges each panel after all of its outputs have landed.
+    for (uint32_t p = (batch - 512) / step; p < batch / step; ++p) {
+        retire(p);
+    }
+#endif
 #ifdef NEMO_PROMPT_EVENTS
     if (!get_arg_val<uint32_t>(0)) {
         events::stamp(1);

@@ -1,4 +1,4 @@
-Current item: Enable shared staging and pipelined normalization on large prompt buckets | Started 2026-12-18T13:04:38Z | Next: Trace T4096 W1 transfers and bound replacements | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Stream shared output to fabric in four blocks while routed expansion runs | Started 2026-12-18T13:06:59Z | Next: Verify simultaneous W2 and expansion on L5 and L27 | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -860,3 +860,7 @@ Estimate 0.21 h to avoid nine of ten W1 and W2 matmuls for each inactive row at 
 13:03 UTC. 1797598798 passed on both L5/27. Combined input pipelining and shared staging saved 62/66, 296/298 and 774/793 µs at T512/2048/4096 respectively, up to 22 ms across 28 routed layers per 4096 prompt tokens. Try balancing 4096 readers and expanding 64 rows (estimate 0.06 h, up to another 300 µs based on split-reader and earlier expansion traces). Probe recurrent schedule at B16 (0.05 h, up to 7 µs on long reader from 480 fewer calls), small digit table at B1 and replay SWE scheduling on CPU.
 
 13:04 UTC. Corrected the initial 69-layer extrapolation to 28 routed layers. 1797598889 passed on 513/2048/4096 after CB30 isolation. Packing by three saved 134/137 µs at 4096 vs 774/793 with the staged option, so keep packing off and enable the independent shared tiler plus input overlap on the three tested large buckets. Full prompt, concurrent fp32 and served sweep to verify (0.12 h intervention). The spread of 128-row scores calls for further precision work on the first 256 tokens.
+
+13:07 UTC. 1797598935 at 848a42a19b, width 16 exact through HTTP across both sampling policies, 4096 IDs. B16 TTFT 511.1 vs 618.0 ms, wall 591.1 vs 574.2 tokens/s across revisions. Trace 138.0 of 160.0 MB. Prepare auto choice with capacity guards, keeping explicit overrides.
+
+Estimate 0.24 h for combined W1 staging and separate W2 release. 1797598798 L5 T4096 shared W1 until 4090 µs, W2 until 6029. Fabric receives first panel at 6220, last active panel expansion at 10576, even though summed expert outputs are ready between 4253 and 10200. Transfer shared W2 to the 16 input tilers when W1 finishes. Stream shared output in four blocks while the prior W1 workers perform expansion. Saves at most 1939 µs before overlap or about 400 µs after the last expert arrival if the latter stays fixed. Each additional 100 µs saved at 4096 gives ~22 ms at 32768. Keep the exact accumulation order.

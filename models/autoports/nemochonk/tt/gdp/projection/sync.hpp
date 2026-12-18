@@ -55,17 +55,32 @@ template <uint32_t slot = 6>
 inline void publish_rotating(uint32_t idx, uint32_t me, uint32_t panel, uint32_t units, bool more) {
     const uint32_t peers = peer_args(idx);
     const uint32_t addr = get_semaphore(slot);
-    if (me != panel) {
-        const uint32_t xy = get_arg_val<uint32_t>(peers + 2 + panel);
+#ifdef NEMO_ROLLING_ENTRY
+    static_assert(slot == 6);
+    const uint32_t owner = panel % 32;
+#else
+    const uint32_t owner = panel;
+#endif
+    if (me != owner) {
+        const uint32_t xy = get_arg_val<uint32_t>(peers + 2 + owner);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
         noc_async_atomic_barrier();
         return;
     }
+#ifdef NEMO_ROLLING_ENTRY
+    // Entry n+32 requires W2 to have consumed n. Count the 31 peers
+    // and the preceding leader, except on the initial generation of 0.
+    const uint32_t goal = 32 * (1 + panel / 32) - (owner == 0);
+    const uint32_t next = (owner + 1) % 32;
+#else
     const uint32_t count = get_arg_val<uint32_t>(peers + 1);
-    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), count - 1 + (panel != 0));
+    const uint32_t goal = count - 1 + (panel != 0);
+    const uint32_t next = panel + 1;
+#endif
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), goal);
     signal_next(idx, units);
     if (more) {
-        const uint32_t xy = get_arg_val<uint32_t>(peers + 3 + panel);
+        const uint32_t xy = get_arg_val<uint32_t>(peers + 2 + next);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, addr), 1);
         noc_async_atomic_barrier();
     }

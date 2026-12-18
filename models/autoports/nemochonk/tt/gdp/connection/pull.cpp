@@ -12,7 +12,7 @@ void kernel_main() {
     const auto partial = TensorAccessor(a, get_arg_val<uint32_t>(0), payload_bytes);
     uint32_t rows = get_arg_val<uint32_t>(1);
     uint32_t link = get_arg_val<uint32_t>(2), links = get_arg_val<uint32_t>(3);
-#ifndef NEMO_GDP_PANELS
+#if !defined(NEMO_GDP_PANELS) && !defined(NEMO_STREAM_SHARED)
     await_input(4);
 #endif
 #ifdef NEMO_PULL_ROWS
@@ -22,6 +22,15 @@ void kernel_main() {
     constexpr uint32_t burst = 1;
 #endif
     for (uint32_t i = link; i < rows; i += links * burst) {
+#ifdef NEMO_STREAM_SHARED
+        constexpr uint32_t block = NEMO_STREAM_SHARED / 4;
+        static_assert(block % 128 == 0);
+        if (i % block < links) {
+            const auto shift = 8 * (3 - i / block);
+            auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+            noc_semaphore_wait_min(ready, 0x10101010u & (~0u << shift));
+        }
+#endif
 #ifdef NEMO_GDP_PANELS
         if (i % 64 < links) {
             await_panel(4, 1 + i / 64);

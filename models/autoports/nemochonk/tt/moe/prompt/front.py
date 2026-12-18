@@ -141,9 +141,22 @@ class Prompt:
             self.pipeline_input = overlap
         if self.packed_shared:
             assert self.l1 and self.paired_shared and not self.share_tiles and not Pipeline.shared_network
+        if self.split_shared == 2:
+            # At the end of staging, both CB25 and CB27 must be back at
+            # offset zero for the second shared projection.
+            assert rows in (512, 2048, 4096) and self.stream_tail and self.overlap_sum
+            assert self.stage_mix == 4 and not self.packed_shared and not self.pair_tail
+            self.stage_shared = True
+            self.pipeline_input = True
         if self.split_shared:
             assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
-            assert not (self.feed or self.share_tiles or self.stage_mix & 1 or self.stage_shared or self.side)
+            assert not (
+                self.feed
+                or self.share_tiles
+                or self.stage_mix & 1
+                or (self.stage_shared and self.split_shared != 2)
+                or self.side
+            )
             assert not Pipeline.shared_network and self.l1 and len(self.spares) == self.h == 16
         if self.stage_shared:
             assert 512 <= rows <= 4096 and self.partitioned and self.paired_shared == 2
@@ -247,9 +260,12 @@ class Prompt:
             ks[2].defines = [*ks[2].defines, ("EXACT_MIX", "1")]
             # CBs 25–28 hold the shared expert projection. CBs 3–11
             # implement the same precise shortcut read as on the helpers.
-            sizes = ((3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
+            sizes = ((3, 18 if self.split_shared == 2 else 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3))
             projection = (
-                [cb(grid, [i], n, BF16) for i, n in ((25, 32), (26, 192), (27, 32), (28, 4))]
+                [
+                    cb(grid, [i], n, BF16)
+                    for i, n in ((25, 32), (26, 192), (27, 96 if self.split_shared == 2 else 32), (28, 4))
+                ]
                 if down
                 else buffers(grid, 0)
             )
@@ -466,6 +482,10 @@ class Prompt:
             for k in ks:
                 if role(k) in {"shared_io.cpp", "shared_compute.cpp", "wide_io.cpp", "wide.cpp"}:
                     k.defines = [*k.defines, ("NEMO_STAGE_SHARED", str(self.rows))]
+        if self.split_shared == 2:
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "shared_compute.cpp", "pull.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_STREAM_SHARED", str(self.rows))]
         if self.prefetch:
             assert self.l1
             for k in ks:

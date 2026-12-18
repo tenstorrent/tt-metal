@@ -97,6 +97,7 @@ class Boundary:
         self.lagged_output = False
         self.pair_entry = False
         self.rotate_entry = False
+        self.skip_diagnostics = False
         self.combine_pipeline = False
         self.stateful_x = False
         self.wave128 = False
@@ -169,6 +170,8 @@ class Boundary:
             config = compute_config([7, 8, 11])
             precision = [("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
+        if self.skip_diagnostics:
+            assert self.streaming and self.helper_down and self.blocks and self.local_x is not None
         if self.extra_lag or self.entry_ahead:
             assert self.streaming and self.helper_down and self.lagged_output and not self.wave128
             assert self.rows > 512 and 0 <= self.extra_lag <= 3
@@ -194,6 +197,8 @@ class Boundary:
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
                 + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])
                 + ([("NEMO_ROTATE_HELPER", "1")] if self.rotate_entry else [])
+                + ([("NEMO_ROLLING_ENTRY", "1")] if self.rotate_entry and rows > 2048 else [])
+                + ([("NEMO_SKIP_DIAGNOSTICS", "1")] if self.skip_diagnostics else [])
                 + ([("NEMO_COMBINE_PIPELINE", "1")] if self.combine_pipeline else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])
                 + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),

@@ -173,8 +173,11 @@ def check(mesh, ckpt, layer_id, rows, mode, piece, piece_mode=None, profile=Fals
             rt.replay(trace)
             rt.sync()
             if start == 0 and valid == rows:
-                assert verify("normalized", x, [normalized] * 4, 0.01)
-                assert verify("update", update, [expected] * 4, 0.04)
+                if x is not None:
+                    assert verify("normalized", x, [normalized] * 4, 0.01)
+                    assert verify("update", update, [expected] * 4, 0.04)
+                else:
+                    assert mode & (1 << 51) and rows > WINDOW and update is None
                 assert verify("residual", dst, [final] * 4, 0.025)
             full = [ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(dst)]
             for offset, n, op, out in pieces:
