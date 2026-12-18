@@ -288,3 +288,13 @@ next to this file.
 - Requests that use min_tokens, penalties or logprobs are sampled on the host (vLLM logits processors).
 - Short-text accuracy on window1536 (text beyond the sliding window) stays above the short bound in every affordable
   precision configuration simulated (p95 0.06–0.11).
+
+## What was not done (running list, with estimates)
+| item | why not (yet) | estimate |
+|---|---|---|
+| Mixed-precision weights inside one layer (bf16 attention weights of layers 12–23, +0.56 GB) | the M engine streams one weight format per layer (one CB_W); needs a second ring CB and per-segment format switch; simulation shows it removes the reasoning pos-44 spike only, not agentic/window1536 | 2–3 h + validation |
+| One binary for sliding and full layer programs | sliding↔full program transitions still cost 44–70 µs each (16 per step, ~0.9 ms); needs a larger kernel-config ring (worker_l1_size) or merged kernels | 1–2 h |
+| Binary identity of decode with prefill (bitwise, not just top-1) | different op paths (fused decode vs ttnn prefill); resume and decode_vs_prefill agree to rounding | not planned |
+| SDPA K/V multicast along the prefill chain | chained prefill SDPA is now K/V-hop bound (55 µs vs 34 µs per step); estimate 4096@28672 61 → ~40 ms per call | 3–4 h, high risk |
+| SWE-100 | not required by the owner | — |
+| Tau2 with the card's user simulator | the card does not name it (tau2 default gpt-4.1); no external API may be used, so the user simulator is the local model | — |
