@@ -40,6 +40,14 @@ NODES=$(for d in $DEVS; do echo /dev/tenstorrent/$d; done)
 if [ "$LANE" != all ]; then
   export TT_VISIBLE_DEVICES=$(echo $DEVS | tr ' ' ','); export NEMOCHONK_MESH=1x2
 fi
+# a card-only reset leaves the links between the two cards unusable for ring collectives (all_reduce hung in jobs
+# model_prefill2/3 and dbg_allreduce until a whole-board reset): card resets leave a flag, the next whole-board
+# job resets all four chips first
+NEEDFULL=$RUNDIR/devjob.need_full_reset
+if [ "$LANE" = all ] && [ -e "$NEEDFULL" ]; then
+  echo "[devjob] card-only reset happened earlier: whole-board tt-smi -r, wait 60 s" >&2
+  tt-smi -r >/dev/null 2>&1; sleep 60; rm -f "$NEEDFULL"
+fi
 START=$(date -u +%FT%TZ)
 echo "[devjob] start $NAME at $START commit $COMMIT lane $LANE log $LOG" >&2
 # never start on busy boards (someone else's process)
@@ -86,7 +94,7 @@ if [ "$UNCLEAN" = 1 ]; then
   for i in $(seq 1 30); do [ -n "$(holders)" ] || break; sleep 2; done
   if true; then
     echo "[devjob] unclean exit (rc=$RC): tt-smi -r, wait 60 s" | tee -a "$LOG" >&2
-    if [ "$LANE" = all ]; then tt-smi -r >> "$LOG" 2>&1; else TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES tt-smi -r >> "$LOG" 2>&1; fi
+    if [ "$LANE" = all ]; then tt-smi -r >> "$LOG" 2>&1; else TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES tt-smi -r >> "$LOG" 2>&1; touch "$NEEDFULL"; fi
     sleep 60
   fi
 fi
