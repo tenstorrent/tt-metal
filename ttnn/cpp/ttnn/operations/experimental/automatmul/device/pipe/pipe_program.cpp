@@ -146,10 +146,33 @@ PipePlan plan_pipe(const PipeShape& s) {
         }
         const double sig = (s.R - 1) * noc::C_ATOM_ISS + rt;
         const double other_reads = std::max(0.0, double(s.NB) - own_blocks - (blk0_tiles > 0 ? 1.0 : 0.0));
+        // (GCB5: and each owner's NIU sends its blocks to the R - 1 others: every reader takes the owners in K order,
+        // so each owner serves all of them at once, one copy after another)
+        const double owner_out = own_blocks * double(s.R - 1) * double(s.MR) * s.KB * s.a_tb / noc::LINK_B;
         const double ph2 =
-            std::max(other_reads * noc::C_ISS_FLOOR, std::max(0.0, a_bytes - own_b) / noc::LINK_B + other_reads) + rt;
+            std::max({other_reads * noc::C_ISS_FLOOR, std::max(0.0, a_bytes - own_b) / noc::LINK_B + other_reads,
+                      owner_out}) +
+            rt;
         in0_cyc = ph1 + sig + ph2;
         res_cyc = std::max(in0_cyc + c_block, ph1 + comp) + pack;
+        // GCB5 (DESIGN.md 2.73 "Activation direct"): every worker reads every block from the banks itself, K order, up to
+        // IN0_WIN (8) blocks in flight: no bits, no owners; R x the activation on the channels (DRAM), or the reader's
+        // NIU / L1 banks (L1). Taken when its last block lands before the peer path's.
+        const double tiles = double(s.NB) * s.MR * s.KB;
+        double dir = std::max(tiles * noc::C_ISS_FLOOR, a_bytes / noc::LINK_B + tiles);
+        double dir0 = double(s.MR) * s.KB * noc::C_ISS_FLOOR;
+        if (s.in0_dram) {
+            dir = std::max(dir, double(s.R) * a_bytes / (8.0 * noc::CH_GBPS / f)) + noc::DOOR_LAT_CYC;
+            dir0 += noc::DOOR_LAT_CYC;
+        } else {
+            dir += rt;
+            dir0 += rt;
+        }
+        if (dir < in0_cyc) {
+            p.in0_direct = 1;
+            in0_cyc = dir;
+            res_cyc = std::max(dir + c_block, dir0 + comp) + pack;
+        }
     }
     // the stream (GCB5, DESIGN.md 2.73 "Window"). The producer (tt-metal's sender: one per pipe, writing each block to
     // its rpb receivers) refills a ring slot only once that slot's receiver acked it, so per block it runs a credit

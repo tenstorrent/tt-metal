@@ -18,6 +18,9 @@
 //   GCB4) it waits for w's bit, then reads w's blocks out of
 //   w's L1, one transaction id per owner; blocks are pushed in K order as the prefix lands. The next program on these
 //   cores starts only after all of them finish (dispatch waits for the workers), so the blocks stay put while read.
+// DIRECT (ct arg 13, GCB5, MODE 1 resident; the host picks it by price): no phases: every worker reads every block from
+//   the banks itself in K order, up to IN0_WIN blocks in flight, and pushes the K-order prefix as it lands (QB2 293438:
+//   the owners' peer path landed blocks 1-2 at ~4.2-4.7 k cycles, behind each owner's NIU serving 15 copies).
 // STREAM (ct arg 11, GCB4: the resident M x K does not fit L1 next to the program's other CBs, large-M prefill): the in0
 //   DFB is a ring of two blocks; worker i reads every block itself in K order (MODE 0: the (block, row) runs from the
 //   owners' L1; MODE 1: the tile pages from the banks, as phase 1), one block at a time, and pushes it; compute pops each
@@ -57,6 +60,8 @@ void kernel_main() {
     constexpr uint32_t S = get_compile_time_arg_val(10);
     constexpr uint32_t STREAM = get_compile_time_arg_val(11);
     constexpr uint32_t TR = get_compile_time_arg_val(12);
+    constexpr uint32_t DIRECT = get_compile_time_arg_val(13);
+    static_assert(!DIRECT || (MODE == 1 && !STREAM), "pipe_in0: DIRECT reads a resident interleaved activation");
     static_assert(!TR || MODE == 1, "pipe_in0: transpose_a reads an interleaved activation");
     // the interleaved activation's page of (row tile t, K tile k)
     auto page_of = [](uint32_t page0, uint32_t t, uint32_t k) -> uint32_t {
@@ -159,6 +164,40 @@ void kernel_main() {
             landed[(start + j) % NB] = true;
             if (j + WIN < NB) {
                 issue(j + WIN);
+            }
+            push_prefix();
+        }
+        noc_async_read_set_trid(0);
+    } else if constexpr (DIRECT) {
+        // GCB5 DIRECT: every block from the banks, K order, WIN blocks in flight (a transaction id each), pushed as the
+        // K-order prefix lands; no owners, no bits
+        constexpr uint32_t WIN = IN0_WIN < NB ? IN0_WIN : NB;
+        const uint32_t page0 = get_arg_val<uint32_t>(3 + 2 * R);
+        const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
+        (void)me;
+        auto issue = [&](uint32_t b) {
+            noc_async_read_set_trid((b % WIN) + 1);
+            for (uint32_t t = 0; t < MR; ++t) {
+                for (uint32_t kk = 0; kk < KB; ++kk) {
+                    const uint32_t page = page_of(page0, t, b * KB + kk);
+                    const uint32_t dst = base + b * ablk_b + (t * KB + kk) * tb;
+                    const uint64_t src = get_noc_addr_from_bank_id<IN0_DRAM == 1>(page % pg, a_addr + (page / pg) * tb);
+#ifdef AMM_RD1
+                    amm_read<IN0_DRAM == 1>(src, dst, tb);
+#else
+                    noc_async_read(src, dst, tb);
+#endif
+                }
+            }
+        };
+        for (uint32_t b = 0; b < WIN; ++b) {
+            issue(b);
+        }
+        for (uint32_t b = 0; b < NB; ++b) {
+            noc_async_read_barrier_with_trid((b % WIN) + 1);
+            landed[b] = true;
+            if (b + WIN < NB) {
+                issue(b + WIN);
             }
             push_prefix();
         }

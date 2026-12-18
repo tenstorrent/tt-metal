@@ -260,7 +260,8 @@ ProgramDescriptor build_descriptor(
                                 s.in0 == In0Src::Shards ? s.in0_sw : s.NB * s.KB,
                                 std::max(1u, s.in0_shards),
                                 uint32_t(s.in0_stream),
-                                uint32_t(s.in0_tr)};
+                                uint32_t(s.in0_tr),
+                                p.in0_direct};
     }
     for (uint32_t i = 0; i < s.R; ++i) {
         k0.runtime_args.emplace_back(attrs.workers[i], in0_rt(attrs, dev, i, a_addr));
@@ -949,7 +950,7 @@ Tensor pipe_matmul(
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
-                       uint64_t(s.in0_tr), uint64_t(s.rpb)}) {
+                       uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {

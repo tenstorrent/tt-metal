@@ -13982,9 +13982,25 @@ one in1 K block of one receiver's columns. The matmul takes them only with a `Ma
   bounded below by the sender's own writes and its bank's channel (rpb x entry at CH_GBPS). The smaller wins; a tie
   keeps tt-metal's WIN 2. wk_mcast_r2: 992 -> 636 cycles per block (WIN 1); ring32_stream (E 3): turn / 2 ->
   (turn + c + h) / 3; whole-layer rings (E >= NB) keep WIN 2. info: win, rpb, turn_cyc, period_cyc.
+- **rpb is per sender bank.** A worker sender core (writer_pipe_metal2) serves its pipes' receivers from one bank; a
+  DRAM sender's lane is a bank, which streams every receiver whose shards it holds (tensor prefetcher receiver shards
+  per bank). ring32_stream (32 receivers, 8 banks): 4 x 13 KB per bank per block = 1114 cycles of its channel, above
+  both windows' credit periods (572 / 557): WIN 2. Part B with rpb per pipe (2) had picked WIN 1 there: 1.016 (QB2) /
+  1.023 (Galaxy) of tt, against 1.005 / 1.010 with WIN 2 (GCB4), the hand-off cost without a credit gain.
+- **Block 0 direct (mcast_in0, interleaved activation).** Part B's zones (QB2 292978, WIN 1): compute's block 0 still
+  waited for the activation until ~3.0-3.5 k cycles on every worker (owner 0 reads it, sets its bit, then 15 peers read
+  it through owner 0's NIU), so every pipe's first acks waited too; with WIN 1 the fast senders then ran ~0.65 k cycles
+  per block (banks 0, 7 done at 14.5 k) and the middle banks' writes, sharing the senders' row links, ran 3-4 k per
+  block until those ended (last worker 31.2 k; tt-metal's lockstep 29.3 k): wk_mcast_r2 1.048 of tt. Now every worker
+  reads block 0 from the banks itself in phase 1 (R - 1 extra copies of one block on the channels, priced in ph1), and
+  phase 2 skips owner 0's block 0 (no wait for a bit with nothing left to read).
 - **Price of the stream** (t_stream): the first block one turn after the layer starts (the sender's ring is empty then),
   NB - 1 periods, the last block's compute and the pack. Not priced (DESIGN-open GCB5-1): the row links several senders'
   writes share (the per-sender spread above), the end-of-layer barrier's last ack, the producer's DRAM reader.
+- **The planted race must be caught** (race hook PIPE_PLANT): part B's plants (wk_gather, tp_stream) ran 5000 calls with
+  0 bad: the unpacker read each block right after its early pop, before any refill could land (a credit loop is 1-3 k
+  cycles), and wk_gather's ring holds the whole layer (no slot is refilled within a layer). The plant now waits
+  AMM_PIPE_PLANT_WAIT (8000) cycles between the pop and the read, and runs on the short-ring forms (tp_stream, wk_mcast).
 
 **Validation** (GCB4, 2026-12-18; open items at the end).
 - Offline (head 5b552453350 vs ed8c0d36464): 0 / 332, 0 / 498 pick moves, deterministic, planning max 74 ms warm, 551
