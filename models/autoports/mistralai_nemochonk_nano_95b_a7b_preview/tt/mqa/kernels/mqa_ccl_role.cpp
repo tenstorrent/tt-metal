@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cross-chip sender of the sparse-MQA decode stage: one core per chip; BRISC sends forward (ranks above), NCRISC
-// backward, each over its own fabric connection. Phases run in order; a phase waits until its program semaphore
-// reaches a count (the group cores wrote their data into this core's buffer), then sends its packets: fused write +
+// backward, each over its own fabric connection. A phase is ready when its program semaphore reaches a count (the
+// group cores wrote their data into this core's buffer); ready phases are sent first come, first served (e.g. the q
+// exchange goes out as soon as q landed, before or between the histogram rounds); a phase sends: fused write +
 // atomic increment of a global semaphore at a destination core, to the chips at distances start .. start+range-1.
 //
 // Per-core runtime args (each RISC): range of this direction (0 = no chips: return), number of phases, then per
@@ -30,8 +31,11 @@ void kernel_main() {
         return;
     }
     // the connection args follow the phase tables
+    constexpr uint32_t MAXPH = 8;
+    uint32_t pofs[MAXPH];
     uint32_t conn = i;
     for (uint32_t p = 0; p < nph; ++p) {
+        pofs[p] = conn;
         const uint32_t npk = get_arg_val<uint32_t>(conn + 2);
         conn += 3 + npk * PK;
     }
@@ -41,11 +45,19 @@ void kernel_main() {
     connection.open();
     PacketHeaderPool::reset();
     volatile PACKET_HEADER_TYPE* header = PacketHeaderPool::allocate_header();
-    for (uint32_t p = 0; p < nph; ++p) {
-        const uint32_t wsem = get_arg_val<uint32_t>(i++);
-        const uint32_t wcount = get_arg_val<uint32_t>(i++);
+    uint32_t pending = (1u << nph) - 1;
+    while (pending) {
+        uint32_t p = 0;
+        for (;; p = (p + 1 == nph) ? 0 : p + 1) {  // poll the pending phases
+            if (!(pending >> p & 1)) continue;
+            invalidate_l1_cache();
+            const uint32_t wsem = get_arg_val<uint32_t>(pofs[p]);
+            const uint32_t wcount = get_arg_val<uint32_t>(pofs[p] + 1);
+            if (*ncf::sem_ptr(ncf::resolve_sem(wsem)) >= wcount) break;
+        }
+        pending &= ~(1u << p);
+        i = pofs[p] + 2;
         const uint32_t npk = get_arg_val<uint32_t>(i++);
-        noc_semaphore_wait_min(ncf::sem_ptr(ncf::resolve_sem(wsem)), wcount);
         tr.mark(0x60 + p);
         for (uint32_t k = 0; k < npk; ++k) {
             const uint32_t src = ncf::resolve_addr(get_arg_val<uint32_t>(i++));

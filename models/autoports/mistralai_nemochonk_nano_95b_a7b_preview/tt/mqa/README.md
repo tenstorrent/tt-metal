@@ -145,6 +145,11 @@ block will use G <= 32).
 | 16 | 32K | 4 | 340 | 314 | 51.2 | 0.16 |
 | 16 | 128K | 4 | 850 | 708 | 155.6 | 0.22 |
 
+Rows placement (the fused block's cores: rows 2/5/8, G = 32 at b1, G = 2 at b16), 06842ba2fe9, DRAM inputs: b1 4K 98.6,
+32K 107.2, 128K 140.8, 1M 408.1; b16 4K 194.9, 32K 341.9, 128K 952.3 us. Landing mode (role form, LayerNorms in
+the stage) eabcb1a9c6d: b1 4K 104.9, 32K 112.1 us (+5 us: the two LayerNorms; inputs land instead of DRAM reads,
+which the standalone test cannot show since it writes the landings before the step).
+
 v3a changes and their measured effect at b1/32K (est. -> measured): leader threshold scan over slice totals
 (-15 us est. -> selection phases 114 K -> 74 K ticks, -30 us); max exchange removed (-13 us est.; first version
 with a BRISC weight scatter +25 us, with the TRISC weight build -15 us); partials as tile faces (-5 us est. -> -10 us
