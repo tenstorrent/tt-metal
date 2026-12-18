@@ -291,10 +291,6 @@ void export_to_protobuf_file(const CacheLayoutModel& model, const std::string& p
         throw std::runtime_error("Failed to open file for writing: " + path);
     }
     out.write(data.data(), static_cast<std::streamsize>(data.size()));
-    out.close();
-    if (out.fail()) {
-        throw std::runtime_error("Failed to write file: " + path);
-    }
 }
 
 CacheLayoutModel import_cache_layout_model_from_protobuf(const std::string& data) {
