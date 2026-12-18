@@ -19,6 +19,7 @@ from ..mixer import GDP, Mixer
 from .cases import fixtures, state_tiles
 from .check_columns import RecordingExchange
 from .check_connection import upload as upload_rows
+from .connection import Exchange
 from .mixer import ProjectionPair, allocate
 
 
@@ -170,7 +171,12 @@ def main():
     p.add_argument("--head-waves", action="store_true")
     p.add_argument("--overlap", action="store_true")
     p.add_argument("--exact", action="store_true", help="Require exact normalized input, projected values and history")
+    p.add_argument(
+        "--precise", action="store_true", help="Enable decode precision for prompt normalization and TP sums"
+    )
     args = p.parse_args()
+    if args.precise:
+        Exchange.precise = True
     GDP.head_waves = args.head_waves
     assert 1 <= len(args.positions) <= 16 and min(args.positions) >= 0
     torch.set_num_threads(2)

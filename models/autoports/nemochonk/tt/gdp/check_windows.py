@@ -136,7 +136,12 @@ def main():
     parser.add_argument("--mode", type=int, default=251)
     parser.add_argument("--piece-mode", type=int, help="Control mode used for separate smaller replays")
     parser.add_argument("--profile", action="store_true")
+    parser.add_argument(
+        "--precise", action="store_true", help="Enable decode precision for prompt normalization and TP sums"
+    )
     args = parser.parse_args()
+    if args.precise:
+        Exchange.precise = True
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

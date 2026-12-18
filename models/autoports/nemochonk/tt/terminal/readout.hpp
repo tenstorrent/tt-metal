@@ -43,7 +43,9 @@ ALWI void rsqrt_scalar(uint32_t idst) {
         VectorMode::R));
 }
 
-template <uint32_t batch, bool retain>
+// Prompt helpers call once per row, keeping gamma and the scalar for
+// later rows. A router read can use a second set of residual scalars.
+template <uint32_t batch, bool retain, uint32_t base = 0, bool reuse = false>
 ALWI void normalize_residual() {
     constexpr uint32_t cb_res = 3, cb_gamma = 5, cb_scaler = 6;
     constexpr uint32_t cb_res_out = 7, cb_sq = 8, cb_rs = 9, cb_x = 10, cb_y = 11;
@@ -69,7 +71,7 @@ ALWI void normalize_residual() {
             }
             binop_with_scalar_tile_init();
             for (uint32_t j = 0; j < 3; ++j) {
-                mul_unary_tile(j, get_arg_val<uint32_t>(j));
+                mul_unary_tile(j, get_arg_val<uint32_t>(base + j));
             }
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
@@ -267,8 +269,10 @@ ALWI void normalize_residual() {
             cb_pop_front(cb_res, 9);
         }
     }
-    cb_pop_front(cb_gamma, tiles);
-    if constexpr (!retain) {
-        cb_pop_front(cb_scaler, 1);
+    if constexpr (!reuse) {
+        cb_pop_front(cb_gamma, tiles);
+        if constexpr (!retain) {
+            cb_pop_front(cb_scaler, 1);
+        }
     }
 }

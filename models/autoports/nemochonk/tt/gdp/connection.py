@@ -7,7 +7,7 @@ from ..dense import BF16, coords
 from ..dense import ring as fabric
 from .mixer import Sync, allocate, row_offset_bytes
 from .op import FP32, HERE
-from .prefill_op import cb, core_set
+from .prefill_op import cb, compute_config, core_set
 
 
 class Port:
@@ -25,6 +25,8 @@ class Port:
 
 class Exchange:
     """One instance per mesh. Reuse on sequential launches and within traces."""
+
+    precise = False
 
     def __init__(self, mesh, links=1):
         assert links in (1, 2)
@@ -148,6 +150,12 @@ class Boundary:
         config = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
+        precision = []
+        fp32 = (8, 9, 11)
+        if b.precise:
+            fp32 = (7, 8, 9, 11)
+            config = compute_config([7, 8, 11])
+            precision = [("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
         panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
         kernels = [
@@ -172,6 +180,7 @@ class Boundary:
                 runtime_args=wts,
                 defines=([("NEMO_HELPER_DOWN", "1"), ("NEMO_PACK_STRIPES", "1")] if self.helper_down else [])
                 + stream_flags
+                + precision
                 + ([("NEMO_LAGGED_OUTPUT", "1")] if self.lagged_output else []),
                 config=config,
             ),
@@ -181,7 +190,7 @@ class Boundary:
             assert self.exit and self.depth <= 32
             cbs.append(cb(self.reserved, [53], 1, BF16))
         cbs.extend(
-            cb(grid, [i], size, FP32 if i in (8, 9, 11) else BF16)
+            cb(grid, [i], size, FP32 if i in fp32 else BF16)
             for i, size in [(3, 9), (5, 3), (6, 1), (7, 3), (8, 1), (9, 1), (10, 3), (11, 3), (12, 9), (13, 3)]
         )
         sems = []

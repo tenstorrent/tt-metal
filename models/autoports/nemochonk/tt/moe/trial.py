@@ -6,6 +6,7 @@ import runpy
 import sys
 
 from ..dense import Wide
+from ..gdp.connection import Exchange
 from ..model import Model
 from ..prefill import Prefill
 from . import MoE
@@ -22,6 +23,7 @@ def main():
         help="Use the selected ordered GDP mode up to this layer, then split accumulation",
     )
     p.add_argument("--direct-unpack", action=argparse.BooleanOptionalAction, default=Wide.direct_unpack)
+    p.add_argument("--prompt-precise", action=argparse.BooleanOptionalAction, default=Exchange.precise)
     p.add_argument("--precise-mix", action=argparse.BooleanOptionalAction, default=Wide.precise)
     p.add_argument("--accum-update", action=argparse.BooleanOptionalAction, default=Wide.accum_update)
     p.add_argument("--wide-fp32", action=argparse.BooleanOptionalAction, default=Model.wide_fp32)
@@ -70,6 +72,7 @@ def main():
     if a.ordered_layers is not None:
         Prefill.later_gdp_mode = 81915
         Prefill.ordered_layers = a.ordered_layers
+    Exchange.precise = a.prompt_precise
     Wide.direct_unpack = a.direct_unpack
     Wide.precise, Wide.accum_update = a.precise_mix, a.accum_update
     Model.wide_fp32 = a.wide_fp32

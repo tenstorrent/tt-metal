@@ -2,12 +2,18 @@
 // Row-parallel variant of tt/kernels/wide_compute.cpp.
 #pragma once
 #include "../prefill/common.hpp"
+#ifdef EXACT_MIX
+#include "../../terminal/readout.hpp"
+#endif
 
 namespace {
 constexpr uint32_t res = 3, received = 4, gamma_w = 5, scaler = 6, weighted = 7, squares = 8, inv = 9, x = 10,
                    scaled = 11, out = 12, update = 13;
 template <uint32_t base = 0>
 ALWI void mix() {
+#ifdef EXACT_MIX
+    normalize_residual<1, false, base, true>();
+#else
     compute_kernel_hw_startup(res, res, weighted);
     cb_wait_front(res, 9);
     cb_reserve_back(weighted, 3);
@@ -79,6 +85,7 @@ ALWI void mix() {
     cb_push_back(x, 3);
     cb_pop_front(scaled, 3);
     cb_pop_front(inv, 1);
+#endif
 }
 
 template <bool routed = false>
@@ -86,6 +93,14 @@ ALWI void combine() {
     constexpr uint32_t stride = routed ? 4 : 3;
     cb_wait_front(received, 4 * stride);
     cb_reserve_back(update, 3);
+#ifdef NEMO_ACCUM_UPDATE
+    // Reuse the FP32 scratch from normalization for the full TP sum.
+    constexpr uint32_t full = scaled;
+    cb_reserve_back(full, 3);
+    reconfig_data_format_srca(received);
+#else
+    constexpr uint32_t full = update;
+#endif
     copy_init(received);
     for (uint32_t t = 0; t < 3; ++t) {
         tile_regs_acquire();
@@ -102,8 +117,22 @@ ALWI void combine() {
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
         }
+#ifdef NEMO_ACCUM_UPDATE
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(update);
+        pack_tile(0, update);
+        pack_reconfig_data_format(full);
+        pack_tile(0, full);
+        tile_regs_release();
+#else
         emit(update, 1);
+#endif
     }
+#ifdef NEMO_ACCUM_UPDATE
+    cb_push_back(full, 3);
+    cb_wait_front(full, 3);
+#endif
     cb_push_back(update, 3);
     cb_pop_front(received, 4 * stride);
 
@@ -112,6 +141,9 @@ ALWI void combine() {
     cb_reserve_back(out, 9);
     for (uint32_t j = 0; j < 3; ++j) {
         tile_regs_acquire();
+#ifdef NEMO_ACCUM_UPDATE
+        reconfig_data_format_srca(res);
+#endif
         copy_init(res);
         for (uint32_t t = 0; t < 3; ++t) {
             copy_tile(res, j * 3 + t, t);
@@ -120,9 +152,12 @@ ALWI void combine() {
         for (uint32_t t = 0; t < 3; ++t) {
             mul_unary_tile(t, get_arg_val<uint32_t>(j + 3));
         }
+#ifdef NEMO_ACCUM_UPDATE
+        reconfig_data_format_srca(full);
+#endif
         for (uint32_t t = 0; t < 3; ++t) {
-            copy_init(update);
-            copy_tile(update, t, 3);
+            copy_init(full);
+            copy_tile(full, t, 3);
             binop_with_scalar_tile_init();
             mul_unary_tile(3, get_arg_val<uint32_t>(j + 6));
             add_binary_tile_init();
@@ -133,5 +168,8 @@ ALWI void combine() {
     cb_push_back(out, 9);
     cb_pop_front(res, 9);
     cb_pop_front(update, 3);
+#ifdef NEMO_ACCUM_UPDATE
+    cb_pop_front(full, 3);
+#endif
 }
 }  // namespace

@@ -8,7 +8,7 @@ import ttnn
 
 from ...dense import BF16, args, coords
 from ...gdp.connection import Port
-from ...gdp.prefill_op import cb
+from ...gdp.prefill_op import cb, compute_config
 from ...terminal.head import compute
 from .. import ranges
 from .grouped import Pipeline, expert_parts, kernel, placement, raw
@@ -140,8 +140,11 @@ class Prompt:
         ct = [n, self.h, self.links, ceil(8192 / b.chunk), *ttnn.TensorAccessorArgs(self.res).get_compile_time_args()]
         ks = [
             kernel("wide_io.cpp", grid, ttnn.WriterConfigDescriptor(), ct, rd),
-            kernel("wide.cpp", grid, compute(), ct, cm),
+            kernel("wide.cpp", grid, compute_config([7, 11]) if b.precise else compute(), ct, cm),
         ]
+        if b.precise:
+            ks[1].defines = [*ks[1].defines, ("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
+        fp32 = (7, 8, 9, 11) if b.precise else (8, 9, 11)
         recv = cb(both, [4], min(16, ceil(n / self.h)) * 16, BF16)
         sizes = [
             (3, 9),
@@ -162,7 +165,7 @@ class Prompt:
             (19, 1),
             (21, 3),
         ]
-        cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in (8, 9, 11) else BF16) for i, count in sizes]
+        cbs = [recv] + [cb(grid, [i], count, ttnn.float32 if i in fp32 else BF16) for i, count in sizes]
         partial = v["partial"]
         senders = ranges(self.senders)
         pr = ttnn.RuntimeArgs()
