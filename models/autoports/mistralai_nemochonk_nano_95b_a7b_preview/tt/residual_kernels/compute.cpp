@@ -37,7 +37,6 @@ void kernel_main() {
     compute_kernel_hw_startup(CB_X, CB_X, CB_X);  // pack formats: pack_reconfig before every pack group
     if constexpr (NR > 0) {
         cb_wait_front(CB_G, NR * NCOL);
-        cb_wait_front(CB_J, 1);
     }
     for (uint32_t r = m; r < R; r += NG) {
         // ---------------- pass 1
@@ -95,17 +94,58 @@ void kernel_main() {
             cb_wait_front(CB_SQ, NR * NCOL);
             cb_reserve_back(CB_PART, NR);
             for (uint32_t q = 0; q < NR; ++q) {
-                reconfig_data_format(CB_J, CB_SQ);  // srcA <- in1 (J), srcB <- in0 (sq)
-                matmul_init(CB_SQ, CB_J);
-                tile_regs_acquire();
-                for (uint32_t c = 0; c < NCOL; ++c) {
-                    matmul_tiles(CB_SQ, CB_J, q * NCOL + c, 0, 0);
+                // elementwise sum of the NCOL squares in batches (8 DEST tiles; the carried sum through CB_TMP:
+                // a copy may not unpack into DEST tiles an earlier SFPU op of the same acquire still reads)
+                uint32_t done = 0;
+                while (done < NCOL) {
+                    const bool first = done == 0;
+                    const uint32_t n = first ? (NCOL < 8 ? NCOL : 8) : (NCOL - done < 7 ? NCOL - done : 7);
+                    const bool last = done + n == NCOL;
+                    tile_regs_acquire();
+                    uint32_t d = 0;
+                    if (!first) {
+                        cb_wait_front(CB_TMP, 1);
+                        cp_init(CB_TMP);
+                        copy_tile(CB_TMP, 0, 0);
+                        d = 1;
+                    }
+                    cp_init(CB_SQ);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        copy_tile(CB_SQ, q * NCOL + done + i, d + i);
+                    }
+                    MATH(({
+                        rks::init();
+                        switch (d + n) {
+                            case 1: break;
+                            case 2: rks::sum<2>(); break;
+                            case 3: rks::sum<3>(); break;
+                            case 4: rks::sum<4>(); break;
+                            case 5: rks::sum<5>(); break;
+                            case 6: rks::sum<6>(); break;
+                            case 7: rks::sum<7>(); break;
+                            default: rks::sum<8>(); break;
+                        }
+                        if (last) {
+                            rks::row_bcast_sum();
+                        }
+                    }));
+                    tile_regs_commit();
+                    if (!first) {
+                        cb_pop_front(CB_TMP, 1);
+                    }
+                    tile_regs_wait();
+                    const uint32_t ocb = last ? CB_PART : CB_TMP;
+                    if (!last) {
+                        cb_reserve_back(CB_TMP, 1);
+                    }
+                    pack_reconfig_data_format(ocb);
+                    pack_tile<true>(0, ocb, last ? q : 0);
+                    tile_regs_release();
+                    if (!last) {
+                        cb_push_back(CB_TMP, 1);
+                    }
+                    done += n;
                 }
-                tile_regs_commit();
-                tile_regs_wait();
-                pack_reconfig_data_format(CB_PART);
-                pack_tile<true>(0, CB_PART, q);
-                tile_regs_release();
             }
             cb_push_back(CB_PART, NR);
             cb_pop_front(CB_SQ, NR * NCOL);

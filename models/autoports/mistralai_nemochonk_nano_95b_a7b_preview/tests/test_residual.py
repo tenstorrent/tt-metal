@@ -58,9 +58,10 @@ def check_h(tag, dev, gold, T):
     ulp = (d16.view(torch.int16).int() - ref16.view(torch.int16).int()).abs()
     mism = int((ulp != 0).sum())
     same = all(torch.equal(dev[0], d) for d in dev[1:])
+    rn = h.norm(dim=-1) / gold.norm(dim=-1)  # per-row scale (the norm's rsqrt): bias and spread
     check(f"{tag} h", p >= 0.99999 and abs(gain - 1) < 1e-4 and same and torch.isfinite(h).all(),
           f"pcc {p:.7f} gain-1 {gain - 1:+.2e} vs bf16-RNE golden: {mism}/{ulp.numel()} differ, max {int(ulp.max())} ulp; "
-          f"chips equal {same}")
+          f"row scale mean-1 {float(rn.mean()) - 1:+.1e} std {float(rn.std()) if T > 1 else 0:.1e}; chips equal {same}")
 
 
 def check_x(tag, xs, gold, T):
@@ -103,24 +104,6 @@ def main():
         N = {k: Norm(mesh, n) for k, n in (("mix", m + "attention_norm.weight"), ("sc", m + "shortcut_moe_pre_norm.weight"),
                                             ("ffn", m + "ffn_norm.weight"), ("nmix", nxt + "attention_norm.weight"),
                                             ("nsc", nxt + "shortcut_moe_pre_norm.weight"))}
-        if "--sweep" in sys.argv:  # precision of the sum-of-squares matmul operand (mantissa bits of sq)
-            from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.residual import ResidualKernels
-
-            T = 2048
-            gen = torch.Generator().manual_seed(1)
-            X = [torch.randn(T, D, generator=gen) * sc for sc in (1.0, 4.0, 0.25)]
-            X[1][:, ::7] *= 30.0
-            xs = [replicate(mesh, x.reshape(1, 1, T, D), dtype=ttnn.float32) for x in X]
-            gold = golden_read([x.double() for x in X], f_mix, g["mix"])
-            for sqb in (10, 9, 8, 7, 6):
-                kk = ResidualKernels(mesh, sq_bits=sqb)
-                (o,) = kk(xs, reads=[(f_mix, N["mix"])])
-                h = chips(o)[0].reshape(-1, D)[:T].double()
-                ratio = (h.norm(dim=-1) / gold.norm(dim=-1)).double()
-                print(f"SWEEP sq_bits {sqb}: gain-1 {float((h * gold).sum() / (gold * gold).sum()) - 1:+.3e} "
-                      f"row-norm ratio mean-1 {float(ratio.mean()) - 1:+.3e} std {float(ratio.std()):.2e} "
-                      f"pcc {pcc(h, gold):.7f}", flush=True)
-            return
         K = kernels(mesh)
         print(f"kernels: {len(K.cores)} cores, {K.NG} groups x {K.G} banks, {K.ncol} column tiles per core, "
               f"chunk {K.B} x {K.nbuf}", flush=True)

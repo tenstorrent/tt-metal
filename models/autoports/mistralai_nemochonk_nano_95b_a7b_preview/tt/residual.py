@@ -27,7 +27,7 @@ D = ckpt.D
 WT = D // 32
 FP, BF = ttnn.float32, ttnn.bfloat16
 TB = {FP: 4096, BF: 2048}
-CB_X, CB_U, CB_XO, CB_A, CB_SQ, CB_J, CB_PART, CB_LAND, CB_RS, CB_G, CB_H = range(11)
+CB_X, CB_U, CB_XO, CB_A, CB_SQ, CB_TMP, CB_PART, CB_LAND, CB_RS, CB_G, CB_H = range(11)
 
 
 def f32bits(v: float) -> int:
@@ -69,7 +69,7 @@ class ResidualKernels:
     """Builds and launches the fused residual programs. per_bank: cores per DRAM bank (= number of groups);
     chunk: column tiles per CB push; nbuf: chunks of buffering in the X / u / X' / h CBs."""
 
-    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3, sq_bits: int | None = None):
+    def __init__(self, mesh, per_bank: int | None = None, chunk: int = 4, nbuf: int = 3):
         self.mesh = mesh
         self.G = mesh.dram_grid_size().x
         nopt = len(mesh.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0))
@@ -81,7 +81,6 @@ class ResidualKernels:
         self.NG = per_bank
         self.B = chunk
         self.nbuf = nbuf
-        self.sq_bits = sq_bits if sq_bits is not None else int(os.environ.get("NEMO_RESID_SQBITS", "10"))
         assert self.ncol % chunk == 0
         self.slots = placement(mesh, per_bank)
         self.cores = [self.slots[k][m] for m in range(per_bank) for k in range(self.G)]
@@ -93,7 +92,7 @@ class ResidualKernels:
         G, B, nb, ncol = self.G, self.B, self.nbuf, self.ncol
         rs = crs(self.cores)
         named = [("nreads", nr), ("write", int(write)), ("ncol", ncol), ("chunk", B), ("group", G), ("wt", WT),
-                 ("u_bytes", 4096 if ufp32 else 2048), ("sq_bits", self.sq_bits)]
+                 ("u_bytes", 4096 if ufp32 else 2048)]
         cbs = []
 
         def cb(i, dt, pages):
@@ -111,13 +110,13 @@ class ResidualKernels:
         if nr:
             cb(CB_A, FP, nr * ncol)
             cb(CB_SQ, FP, nr * ncol)
-            cb(CB_J, FP, 1)
+            cb(CB_TMP, FP, 1)
             cb(CB_PART, FP, nr)
             cb(CB_LAND, FP, 2 * nr * G)
             cb(CB_RS, FP, nr)
             cb(CB_G, FP, nr * ncol)
             cb(CB_H, BF, B * nb)
-            fp32_cbs += [CB_A, CB_LAND, CB_RS, CB_G]
+            fp32_cbs += [CB_A, CB_SQ, CB_TMP, CB_LAND, CB_RS, CB_G]
             sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=rs, initial_value=0) for i in range(2)]
         rd, wr, cp = [], [], []
         for m in range(self.NG):
@@ -130,7 +129,7 @@ class ResidualKernels:
                 rd.append((c, [k, m]))
                 wr.append((c, [k, m] + peers))
                 cp.append((c, [k, m]))
-        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True,
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi, fp32_dest_acc_en=True,
                                           math_approx_mode=False, dst_full_sync_en=True)
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for i in fp32_cbs:

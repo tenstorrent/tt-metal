@@ -18,12 +18,6 @@ void kernel_main() {
 
     // every page this core touches is in bank k: page p = r * WT + k + G c sits at offset (p / G) * page_bytes
     if constexpr (NR > 0) {
-        cb_reserve_back(CB_J, 1);
-        volatile tt_l1_ptr uint32_t* j = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_J));
-        for (uint32_t i = 0; i < 1024; ++i) {
-            j[i] = 0x3F800000u;
-        }
-        cb_push_back(CB_J, 1);
         cb_reserve_back(CB_G, NR * NCOL);
         uint32_t dst = get_write_ptr(CB_G);
         for (uint32_t q = 0; q < NR; ++q) {
