@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_ulp
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     assert_ftz_band,
@@ -42,7 +43,7 @@ Accuracy criteria (FTZ = flush-to-zero, SNB = smallest normal bfloat16)
 |        | elsewhere           | ULP ≤ 2                    |
 | reglu  | all                 | exact                      |
 | swiglu | |B| < 2*SNB         | exactly 0                  |
-|        | -88.5 <= B <= -87.5 | exactly 0                  |
+|        | -88.5 <= B <= -87.5 | exactly 0 [not BH]         |
 |        | elsewhere           | ULP ≤ 3                    |
 | geglu  | all                 | bit-identical to ttnn.gelu |
 |        |                     | (sign of zero ignored)     |
@@ -117,6 +118,10 @@ def test_swiglu(device, dim):
     |                     |           | golden only reaches 0 at B <= -89               |
     | elsewhere           | ULP ≤ 3   | fp32 sigmoid exp/reciprocal error (3 ULP at     |
     |                     |           | B = -11.5)                                      |
+
+    The -88.5 <= B <= -87.5 row applies to WH and Quasar. BH does not flush that band. It computes B * sigmoid(B)
+    in fp64 and rounds it to fp32 instead of torch's float32 golden which is 0 below B = -88.72 (exp(-B) overflows).
+    B * sigmoid(B) is a normal float until B = -91.9.
     """
     B = generate_float32_bits()
     input_tensor = _gate_input(B)
@@ -131,10 +136,22 @@ def test_swiglu(device, dim):
     near_zero_ftz = gate.abs() < 2 * SMALLEST_NORMAL_BF16
     sigmoid_ftz = (gate >= -88.5) & (gate <= -87.5)
     assert_ftz_band(result, near_zero_ftz, "|B| < 2*SNB")
-    assert_ftz_band(result, sigmoid_ftz, "-88.5 <= B <= -87.5")
 
-    remaining = ~near_zero_ftz & ~sigmoid_ftz
-    assert_with_ulp(expected_result=golden[remaining], actual_result=result[remaining], ulp_threshold=3)
+    if is_blackhole():
+        x64 = gate.to(torch.float64)
+        reference = x64 / (1.0 + torch.exp(-x64))
+        remaining = ~near_zero_ftz
+        assert_ftz_then_ulp(
+            reference.to(torch.float32)[remaining], result[remaining], ulp_threshold=3, reference=reference[remaining]
+        )
+        below_underflow = (gate >= -91.5) & (gate <= -87.5)
+        assert below_underflow.any(), "expected the formerly flushed band to be non-empty for this sweep"
+        assert (result[below_underflow] != 0).all(), "swiglu flushed a normal result to 0 in [-91.5, -87.5]"
+    else:
+        assert_ftz_band(result, sigmoid_ftz, "-88.5 <= B <= -87.5")
+
+        remaining = ~near_zero_ftz & ~sigmoid_ftz
+        assert_with_ulp(expected_result=golden[remaining], actual_result=result[remaining], ulp_threshold=3)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

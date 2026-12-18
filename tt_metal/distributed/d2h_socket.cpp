@@ -143,11 +143,22 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer(
         .addr_hi = static_cast<uint32_t>(pinned.addr >> 32)};
 }
 
+bool D2HSocket::hugepage_fallback_supported_on_host() {
+#if defined(__x86_64__) || defined(__i386__)
+    return true;
+#else
+    return false;
+#endif
+}
+
 D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer_hugepage(const std::shared_ptr<MeshDevice>& mesh_device) {
 #if !defined(__x86_64__) && !defined(__i386__)
-    // Cache management for WB + non-snooped PCIe DMA is x86-specific (clflush + lfence).
-    // WH — the only architecture that takes this hugepage path — is x86-only, so this
-    // should never be reachable on other architectures.
+    // This path needs explicit cache management for WB memory under non-snooped PCIe DMA, and
+    // only the x86 sequence (clflush + lfence) is implemented here. The equivalent exists on
+    // other ISAs — dc civac on aarch64, cbo.flush/cbo.inval from Zicbom on riscv64 — so this
+    // is a gap in this file rather than a property of those hosts (see #65283). Until it is
+    // filled, callers must gate on hugepage_fallback_supported_on_host() rather than reaching
+    // here; evaluate_realtime_profiler_eligibility() does.
     TT_FATAL(false, "D2H hugepage path is not supported on non-x86 architectures");
     return {};
 #endif

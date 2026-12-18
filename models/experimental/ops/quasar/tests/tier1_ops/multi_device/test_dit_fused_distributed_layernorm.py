@@ -27,9 +27,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_layernorm",
         "models": ["ltx-2.3", "ltx-2.3-pro-t2v", "ltx-2.3-fast-t2v", "ltx-2.3-fast-i2v", "ltx-2.3-pro-i2v"],
         "phase": "unit/denoise",
-        "mesh": {"shape": [8, 4], "skus": ["bh_sc1", "bh_sc1_high_power"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1", "bh_sc1_high_power"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -38,7 +38,7 @@ CASES = [
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"k": "lit", "v": 0},
+            {"k": "lit", "v": 1},
         ],
         "kwargs": {
             "topology": {"k": "lit", "v": "Ring"},
@@ -88,10 +88,11 @@ CASES = [
             }
         ],
         "notes": (
-            " | mesh normalized from [4, 8] (axis 0) | multi-device: fused all-gather of stat"
-            "s (ring>1) needs fabric; not single-device"
+            " | mesh normalized from [4, 8] (axis 0) | shrink: mesh [8, 4] -> [1, 2], ring 4 "
+            "-> 2 (ring size is a numeric CT arg) | multi-device: fused all-gather of stats ("
+            "ring>1) needs fabric; not single-device"
         ),
-        "id": "00_1x1x32x64_bf16_i-dram_mesh8x4_2136b2",
+        "id": "00_1x1x32x64_bf16_i-dram_mesh1x2_2136b2",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "LN",
@@ -136,9 +137,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_layernorm",
         "models": ["flux.2-dev"],
         "phase": "denoise",
-        "mesh": {"shape": [2, 2], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -195,8 +196,11 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": (" | multi-device: fused all-gather of stats (ring>1) needs fabric; not single-dev" "ice"),
-        "id": "01_1x1x64x3072_bf16_i-dram_mesh2x2_741079",
+        "notes": (
+            " | shrink: mesh [2, 2] -> [1, 2], ring 2 -> 2 (ring size is a numeric CT arg) | "
+            "multi-device: fused all-gather of stats (ring>1) needs fabric; not single-device"
+        ),
+        "id": "01_1x1x64x3072_bf16_i-dram_mesh1x2_741079",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "LN",
@@ -227,9 +231,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_layernorm",
         "models": ["dit-common"],
         "phase": "unit",
-        "mesh": {"shape": [1, 4], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -273,10 +277,11 @@ CASES = [
             }
         ],
         "notes": (
-            "DistributedLayerNorm none affine; dynamic weight shape assumed [1,1,D/tp] | mult"
-            "i-device: fused all-gather of stats (ring>1) needs fabric; not single-device"
+            "DistributedLayerNorm none affine; dynamic weight shape assumed [1,1,D/tp] | shri"
+            "nk: mesh [1, 4] -> [1, 2], ring 4 -> 2 (ring size is a numeric CT arg) | multi-d"
+            "evice: fused all-gather of stats (ring>1) needs fabric; not single-device"
         ),
-        "id": "02_1x1x64x64_bf16_i-dram_mesh1x4_d04f8a",
+        "id": "02_1x1x64x64_bf16_i-dram_mesh1x2_d04f8a",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "LN",

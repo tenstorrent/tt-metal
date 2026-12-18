@@ -10,7 +10,7 @@
 #include "tt_metal/test_utils/env_vars.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <filesystem>
 #include <string>
 

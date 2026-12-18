@@ -337,7 +337,7 @@ class TtMoe(LightweightModule):
             rms_norm_eps: eps for that latent norm. Passed explicitly because
                 TtDistributedRmsNorm defaults to 1e-6 while K3's config says 1e-5.
             routed_expert_activation: GLU activation the fused routed-expert kernel runs.
-                Defaults to SiLU (DeepSeek / K2.7 / GLM). Kimi-K3 passes SituGlu. Routed only --
+                Defaults to SiLU (DeepSeek / GLM). Kimi-K3 passes SituGlu. Routed only --
                 the shared expert takes shared_expert_activation, which is a separate knob.
             routed_expert_hybrid_token_threshold: split the routed experts across BOTH
                 routed-expert ops by load. None (default) keeps the single-op path. An int T
@@ -355,7 +355,7 @@ class TtMoe(LightweightModule):
             overlap_routed_expert_with_combine: run the routed expert and combine_fabric2d as ONE program
                 (hybrid_routed_expert_moe in overlap mode), combine taking each expert as soon as it is
                 written. Blackhole only. Off by default (False): only models that opt in with
-                ROUTED_EXPERT_COMBINE_OVERLAP (Kimi K2.7, GLM 5.3, Mistral Small 4) pass
+                ROUTED_EXPERT_COMBINE_OVERLAP (GLM 5.3) pass
                 init_helpers.routed_expert_combine_overlap_arg's None, which means on wherever it is
                 supported AND the mesh's fabric payload fits half a bf16 token plus combine_fabric2d's
                 routing tail -- open the mesh with init_helpers.moe_fabric_payload_size for that; with the
@@ -370,7 +370,7 @@ class TtMoe(LightweightModule):
                     TtCombine2dModule); each chip on the way stores the token in DRAM and passes it on.
                     Raises if the mesh cannot run it.
                   None: "fabric2d" wherever the mesh can run it, "direct" elsewhere. Only models that opt
-                    in with MOE_FABRIC2D_TRANSPORT (Kimi K2.7, GLM 5.3) pass it, through
+                    in with MOE_FABRIC2D_TRANSPORT (GLM 5.3) pass it, through
                     init_helpers.moe_transport_arg.
                 The transport selects dispatch, and combine while overlap_routed_expert_with_combine is
                 off; with it on, combine_fabric2d runs inside the overlapped program under either
