@@ -185,3 +185,41 @@ Across the two HTTP runs the 16 prompts were identical for each
 sampling policy. For each policy all 2,048 IDs agreed in all four
 streams, covering the serial and concurrent control and both streams
 on the packed server.
+
+## Sixteen-lane experiment
+
+At 12:20 UTC estimate 0.25 agent h for an opt-in width-16 path and
+paired checks. Across jobs 1797587191, 1797587615, 1797590112,
+1797594189 and 1797594523, fourteen B16 T128 arrival waves had ten
+1+15 splits, two 2+14, one 3+13 and one 4+12. No delay is needed to
+assemble an eligible group on twelve of those waves.
+
+The four width-4 groups for 15 requests in 1797594523 took ~573 ms.
+In 1797596132 the T128 M, DSA and head programs totaled ~20.6 ms
+including per-layer fences. A single T2048 share of embedding,
+dense and experts was ~209 ms. Retaining independent per-user mixers
+and heads gives ~497–535 ms allowing for synchronization costs, saving
+~38–76 ms per eligible wave. The estimated reduction in mean TTFT
+over all 14 waves is ~30–61 ms, after weighting by the users in the
+second call. The delay before the first user's next decode can fall
+by the whole saving. The ~23.45 ms cost per full decode step remains.
+Width eight needs a new 1024-row binding for a smaller potential
+saving, ~16 ms on two width-4 groups totaling ~286 ms.
+
+The B16 trace set without packing used 50,896,896 bytes. With width
+four it used 70,950,912. Repeating even the shared programs four
+times would add ~80 MB for width 16. A slope of ~3.4 MB per extra
+lane instead predicts ~61 MB. Reserve 160 MB per chip for the trial,
+including both packed traces. Keep the short serial and four-lane
+paths available when the scheduler supplies fewer than 14 requests.
+
+Implementation and CPU checks took 0.10 agent h through 12:26 UTC.
+Use `tt.check_packed` with `--pack-prefill 16` to compare width 16
+against serial and four-lane paths with a single resident model.
+Then use `serving.check_packed` with the same switch for HTTP.
+Both accept the short reference directory as their positional argument
+and `--cache` for the packed weights. The HTTP check verifies each
+arrival pattern and requires a large trace for both greedy and seeded
+tests. It keeps separate evidence for any fragmented waves. Of 51 CPU
+checks, all passed with TT and vLLM imports blocked. Device timing
+and exact equivalence remain to be verified.

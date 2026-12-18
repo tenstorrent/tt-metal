@@ -10,6 +10,7 @@ from ..serving.adapter import NemoChonkForCausalLM
 from ..serving.sampler.reference import VOCAB, pick
 from ..serving.test_adapter import decode, prefill
 from .generator import Generator
+from .packed import Packed
 
 
 class _Runtime:
@@ -375,7 +376,9 @@ class GeneratorTest(unittest.TestCase):
                 rows.append(row)
             return rows
 
-        backend.packed = SimpleNamespace(width=4, segment=128, run=run)
+        backend.packed = Packed.__new__(Packed)
+        backend.packed.width = 4
+        backend.packed.run = run
         actual = gen.prefill(chunks, starts, table, slots, gen.cache, final)
         self.assertTrue(torch.equal(expected, actual))
         self.assertEqual(serial_state, backend.state)
@@ -395,6 +398,67 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(calls, [slots[:4], slots[:3]])
         self.assertEqual(gen.packed_rows, 7)
         self.assertEqual(len(backend.prefills), 14)
+
+    def test_wide_groups_and_idle_segments(self):
+        model, gen, runtime, backend = engine(16, 128)
+        calls = []
+
+        def bind(width):
+            group = Packed.__new__(Packed)
+            group.width = width
+            group.fallback = None if width == 4 else bind(4)
+            group.rt = runtime
+            group.host = runtime.zeros(64, 32)
+            group.tokens = group.host.clone()
+            group.metadata = [runtime.zeros(1, 32) for _ in range(width)]
+            group.tables = [runtime.zeros(1, 32) for _ in range(width)]
+            group.final = [runtime.zeros(1, 32) for _ in range(width)]
+            group.trace = None
+            group.outputs = [backend.logits.clone() for _ in range(width)]
+
+            def observe():
+                calls.append(width)
+                for i in range(width):
+                    pos, lane, count = group.metadata[i][0, :3].tolist()
+                    self.assertEqual(pos, 0)
+                    offset = i * group.segment
+                    self.assertEqual(group.final[i][0, 2].item(), offset + max(1, count))
+                    self.assertFalse(group.tokens.flatten()[offset + count : offset + group.segment].any())
+                    if not count:
+                        self.assertFalse(group.tables[i].any())
+                        self.assertFalse(group.metadata[i].any())
+                        continue
+                    chunk = group.tokens.flatten()[offset : offset + count]
+                    backend.state[lane] = 0
+                    value = backend._consume(lane, chunk, 0, group.tables[i][0], gen.cache)
+                    group.outputs[i].zero_()[0, 0, value] = 1
+
+            group.ops = (observe,)
+            return group
+
+        group = bind(16)
+        before = runtime.traces.copy()
+        group.capture()
+        group.capture()
+        self.assertEqual(len(runtime.traces), len(before) + 2)
+        for count, expected_calls in [(16, [16]), (15, [16]), (14, [16]), (13, [4] * 3), (8, [4] * 2), (2, [])]:
+            lanes = list(reversed(range(16)))[:count]
+            table = torch.arange(64, 0, -1).view(16, 4)[:count]
+            chunks = [torch.arange(128 - i * 5) + i for i in range(count)]
+            args = chunks, [0] * count, table, lanes, gen.cache, [True] * count
+            backend.packed = None
+            reference = gen.prefill(*args)
+            state = list(backend.state)
+            pages = gen.cache.clone()
+            backend.packed = group
+            calls.clear()
+            self.assertTrue(torch.equal(gen.prefill(*args), reference))
+            self.assertEqual(calls, expected_calls)
+            self.assertEqual(backend.state, state)
+            self.assertTrue(torch.equal(gen.cache, pages))
+        group.release()
+        group.release()
+        self.assertEqual(runtime.traces, before)
 
     def test_serial_prefill_preserves_each_final_row(self):
         model, gen, runtime, backend = engine(4)

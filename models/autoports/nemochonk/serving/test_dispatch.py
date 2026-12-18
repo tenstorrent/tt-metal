@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import unittest
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -118,6 +119,8 @@ class TestDispatch(unittest.TestCase):
         for extra, width, trace in (
             ([], 4, 96000000),
             (["--pack-prefill", "0"], 0, 64000000),
+            (["--pack-prefill", "16"], 16, 160000000),
+            (["--trace-bytes", "160000000"], 4, 160000000),
             (["--users", "2"], 0, 64000000),
             (["--trace-bytes", "64000000"], 0, 64000000),
             (["--trace-bytes", "96000000"], 4, 96000000),
@@ -128,6 +131,10 @@ class TestDispatch(unittest.TestCase):
             low = options(flags(p.parse_args(extra)))
             self.assertEqual((low.pack_prefill, low.trace_bytes), (width, trace))
         self.assertEqual(options(["--standin"]).pack_prefill, 0)
+        with patch("sys.stderr"):
+            for extra in (["--users", "8"], ["--prefix-slots", "2"], ["--standin"]):
+                with self.assertRaises(SystemExit):
+                    options(["--users", "16", "--pack-prefill", "16", *extra])
 
     def test_http_wrappers_resolve_like_launch(self):
         from . import api_diagnostics, check_api, check_long, check_model, check_penalty_server, check_prefix, evaluate
@@ -185,6 +192,27 @@ class TestDispatch(unittest.TestCase):
                     self.assertFalse(resolve(module, *argv, "--no-device-prefill").device_prefill)
                     self.assertEqual(args.prefix_slots, slots)
                     self.assertTrue(args.prefix_prompt_only)
+
+    def test_wide_profile(self):
+        from . import check_packed
+
+        with (
+            patch("sys.argv", ["check_packed", "goldens", "--dry-run", "--pack-prefill", "16"]),
+            patch("builtins.print") as output,
+        ):
+            check_packed.main()
+            launch = options(json.loads(output.call_args.args[0])["flags"])
+            self.assertEqual((launch.pack_prefill, launch.trace_bytes), (16, 160000000))
+        with TemporaryDirectory() as temp:
+            log = Path(temp) / "steps.jsonl"
+            log.write_text(
+                "".join(
+                    json.dumps(dict(step="prefill", starts=[0] * n, packed_rows=n, packed_groups=k)) + "\n"
+                    for n, k in [(15, 4), (14, 1), (4, 1)]
+                )
+            )
+            result = check_packed.groups(log, 0)
+            self.assertEqual((result["packed_groups"], result["wide_groups"]), (6, 1))
 
     def test_profile_sampling_overrides(self):
         from . import check_packed, spec_sweep

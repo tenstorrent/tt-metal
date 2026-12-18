@@ -1,4 +1,4 @@
-Current item: Record the shortcut and parallel W2 timestamps on the workers that execute them | Started 2026-12-18T12:24:59Z | Next: Profile the combined sum and packed projection schedule | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Compare packing short prompts into a 2048-row trace with serial and four-prompt traces | Started 2026-12-18T12:26:26Z | Next: Select defaults for a SWE checkpoint | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -693,3 +693,7 @@ Estimate 0.16 h for packing triples on shared W2 and expansion. L5 T4096 shared 
 12:25 UTC. 1797596599 split-shared exact. T2048 L5 6218→6188 µs, L27 5975→5949. Faster at 512/513 by 25–41 µs. At L27 exchange readiness advances 3618→2922 µs but scatter and sum are now exposed. Less than expected. 1797596626 T4096 balance 0 vs 5 L5 11587 vs 11615 µs, L27 11580 vs 11624. Retain 0 at 4096. 1797596461 L48 direct compressed index selection at P1048064 exact and 45.74 vs 44.49 µs with detached multicast.
 
 Profiling correction estimate 0.07 h. An unexecuted pass had no valid timestamp on a worker after the shortcut or W2 moved. In 1797596599 ignore wide slot 1 and, for split only, shared slots 3/4. At 4096 older expanded timestamps tracked the first 2048 rows every 128 rows. Report every 256 rows like the scatter and receive. Reserve dedicated lines 56 and 57 in the optional timeline for the moved operations. Program duration is unaffected in uninstrumented runs.
+
+12:26 UTC. 1797596661 at 82db202254 with table 73728, 589312 KV slots, 16 users, 2048 prompt. Compared all 1920 × 262144 logits with 1797591213. Exact in all four saved tensors. KL mean 0.002324 (short), 0.001235 (after 128), 0.001828 (32K), 0.001987 (agent), top-1 98.76/98.59/98.76/98.83%. Prefilled 32768 in 5.481 s. 1M CPU reached the end of the layer 30 sparse pass at 38945.56 s and is now processing layer 32.
+
+Sixteen short prompts per physical 2048 trace. Of fourteen bursts, ten split 1+15, two 2+14, one each 3+13 or 4+12. Can combine 14–16 inputs without waiting. Expected TTFT 497–535 ms vs ~573 ms on four-prompt groups, reserve 160 MB for trace. Estimate 0.25 h, including logit, routing and KV comparisons, see tt/packed.md. 51 CPU tests passed in that subset.

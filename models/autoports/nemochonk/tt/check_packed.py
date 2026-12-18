@@ -12,7 +12,7 @@ import torch
 import ttnn
 
 from ..serving.accuracy import initialize, load
-from .dispatch import ring_option, worker_l1_size
+from .dispatch import WIDE_TRACE_BYTES, ring_option, worker_l1_size
 
 
 def compare(label, reference, actual):
@@ -40,7 +40,8 @@ def layers(g, chunks, lanes, table, *, packed):
     group = model.packed
     selected = [pattern.index("E"), pattern.rindex("E")]
     # The stream workspaces are shared across layers and all prefill buckets.
-    view = {k: p.exchange.scratch("moe/" + k, 512, w) for k, w in [("selected", 64), ("x", 3072), ("update", 3072)]}
+    rows = group.width * group.segment
+    view = {k: p.exchange.scratch("moe/" + k, rows, w) for k, w in [("selected", 64), ("x", 3072), ("update", 3072)]}
     trace = {}
 
     def observe(i):
@@ -85,18 +86,25 @@ def trial(model, data, trials):
     g = model.generator
     group = g.model.packed
     assert group is not None
-    all_tables = (1 + torch.randperm(16, generator=torch.Generator().manual_seed(123), dtype=torch.int32)).reshape(4, 4)
-    for lengths in ([128] * 4, [127, 5, 33, 83], [128] * 3, [17, 61, 113]):
+    width = group.width
+    random = torch.Generator().manual_seed(123)
+    all_tables = (1 + torch.randperm(4 * width, generator=random, dtype=torch.int32)).reshape(width, 4)
+    slots = [3, 1, 2, 0] if width == 4 else [*torch.randperm(15, generator=random).add(1).tolist(), 0]
+    cases = ([128] * 4, [127, 5, 33, 83], [128] * 3, [17, 61, 113])
+    if width == 16:
+        cases = ([128] * 16, [128] * 15, [128] * 14, [127, 5, 33, 83, 117, 49, 23] * 2)
+    expected_groups = expected_rows = 0
+    for lengths in cases:
         count = len(lengths)
-        # Slot 0 and one set of four physical pages stay live but idle at B3.
-        lanes = [3, 1, 2, 0][:count]
+        # Leave slot zero and the final page group live but idle when padding.
+        lanes = slots[:count]
         table = all_tables[:count]
         full = g._table(table, count, count)
         chunks = [torch.roll(data, i * 47)[:n].clone() for i, n in enumerate(lengths)]
         assert all(len(v) == n for v, n in zip(chunks, lengths))
 
-        def measure(packed):
-            g.model.packed = group if packed else None
+        def measure(trace):
+            g.model.packed = trace
             times = []
             try:
                 for _ in range(trials):
@@ -109,7 +117,9 @@ def trial(model, data, trials):
                     "lengths",
                     lengths,
                     "packed",
-                    packed,
+                    trace is not None,
+                    "width",
+                    trace.width if trace is not None else 0,
                     "median_ms",
                     statistics.median(times),
                     "trials",
@@ -120,7 +130,17 @@ def trial(model, data, trials):
             finally:
                 g.model.packed = group
 
-        expected, state = measure(False)
+        expected, state = measure(None)
+        if group.fallback is not None:
+            # A same-residency timing control at precisely the same active count.
+            previous, old_state = measure(group.fallback)
+            assert not compare("width-four logits", expected, previous)
+            for key, value in state.items():
+                assert not compare("width-four cache " + key, value, old_state[key])
+            del old_state
+            extra = int(count % 4 >= 3)
+            expected_groups += count // 4 + extra
+            expected_rows += count // 4 * 4 + extra * (count % 4)
         # Make omission of a lane's writes visible even on a reused arena.
         save = g.model.packed
         g.model.packed = None
@@ -128,7 +148,9 @@ def trial(model, data, trials):
             g.prefill([v.flip(0) for v in chunks], [0] * count, table, lanes, g.cache, [True] * count)
         finally:
             g.model.packed = save
-        actual, new_state = measure(True)
+        actual, new_state = measure(group)
+        expected_groups += 1
+        expected_rows += count
         issues = compare("logits", expected, actual)
         for key, value in state.items():
             issues += compare("cache " + key, value, new_state[key])
@@ -140,18 +162,22 @@ def trial(model, data, trials):
                 issues += compare(str(key), value, result[key])
         print("packed group count", g.packed_groups, "differences", issues, flush=True)
         assert not issues
-    assert g.packed_groups == 4 * trials and g.packed_rows == 14 * trials
+    assert g.packed_groups == expected_groups * trials and g.packed_rows == expected_rows * trials
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
-    p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--pack-prefill", type=int, choices=(4, 16), default=4)
+    p.add_argument("--trace-bytes", type=int)
     p.add_argument("--trials", type=int, default=3)
     ring_option(p)
     args = p.parse_args()
-    os.environ["NEMO_PACK_PREFILL"] = "4"
+    width = args.pack_prefill
+    if args.trace_bytes is None:
+        args.trace_bytes = WIDE_TRACE_BYTES if width == 16 else 128000000
+    os.environ["NEMO_PACK_PREFILL"] = str(width)
     tokens = load(args.folder, "tokens")["input_ids"].flatten()
     assert len(tokens) >= 128 and args.trials >= 1
     torch.set_num_threads(4)
@@ -163,7 +189,7 @@ def main():
         worker_l1_size=worker_l1_size(args.ring_kib),
     )
     try:
-        model = initialize(mesh, 4, 128, args.cache, pool=16)
+        model = initialize(mesh, width, 128, args.cache, pool=4 * width)
         try:
             trial(model, tokens, args.trials)
         finally:

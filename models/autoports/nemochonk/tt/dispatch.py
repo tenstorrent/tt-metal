@@ -8,6 +8,7 @@ DEFAULT_RING_KIB = 149
 HEAD_PRECISION = "bfp8"
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
+WIDE_TRACE_BYTES = 160_000_000
 
 
 def service_options(parser):
@@ -18,7 +19,10 @@ def service_options(parser):
     )
     parser.add_argument("--trace-bytes", type=int, help="Per-chip trace reserve, selected automatically by default")
     parser.add_argument(
-        "--pack-prefill", type=int, choices=(0, 4), help="Use a four-lane trace for short cold prompts or 0 to disable"
+        "--pack-prefill",
+        type=int,
+        choices=(0, 4, 16),
+        help="Short cold prompt packing. 16 adds an experimental large trace, 0 disables",
     )
 
 
@@ -30,7 +34,7 @@ def resolve_service(args):
         eligible = args.users >= 4 and not args.prefix_slots and not args.standin
         args.pack_prefill = 4 if eligible and room else 0
     if args.trace_bytes is None:
-        args.trace_bytes = PACKED_TRACE_BYTES if args.pack_prefill else DEFAULT_TRACE_BYTES
+        args.trace_bytes = {0: DEFAULT_TRACE_BYTES, 4: PACKED_TRACE_BYTES, 16: WIDE_TRACE_BYTES}[args.pack_prefill]
 
 
 def ring_option(parser):

@@ -9,7 +9,7 @@ from threading import Barrier
 
 import torch
 
-from ..tt.dispatch import ring_option
+from ..tt.dispatch import WIDE_TRACE_BYTES, ring_option
 from .check_model import GREEDY, complete
 from .check_server import server
 from .launch import interleave_options, sampling_options
@@ -22,7 +22,9 @@ def groups(stats, offset):
         stream.seek(offset)
         rows = [r for r in map(json.loads, stream) if r["step"] == "prefill"]
     return dict(
-        prompt_groups=[len(r["starts"]) for r in rows], packed_groups=sum(r.get("packed_groups", 0) for r in rows)
+        prompt_groups=[len(r["starts"]) for r in rows],
+        packed_groups=sum(r.get("packed_groups", 0) for r in rows),
+        wide_groups=sum(r.get("packed_groups") == 1 and r.get("packed_rows", 0) >= 14 for r in rows),
     )
 
 
@@ -41,35 +43,44 @@ def compare(base, args, ids, stats, seeded):
     serial = [ask(i, False) for i in range(users)]
     if groups(stats, start)["packed_groups"]:
         raise AssertionError("A single request used the packed path")
-    offset = stats.stat().st_size
-    with ThreadPoolExecutor(users) as pool:
-        concurrent = list(pool.map(ask, range(users)))
+    # Arrival order is external. Verify every ID even when fragmentation
+    # forces a fallback. Require a real large trace for each policy.
     name = "seeded" if seeded else "greedy"
-    counters = {**groups(stats, offset), **step_counts(stats, offset)}
-    Path(f"cold-{name}.json").write_text(
-        json.dumps(dict(prompts=prompts, serial=serial, concurrent=concurrent, **counters)) + "\n"
-    )
-    print("comparison", name, counters, flush=True)
-    if bool(counters["packed_groups"]) != bool(args.pack_prefill):
-        raise RuntimeError("Did not exercise the selected prefill mode")
-    if counters["host_steps"] or counters["computed_prompt_tokens"] != users * args.generate:
-        raise RuntimeError("Unexpected sampling or prompt fallback")
-    if serial != concurrent:
-        changes = [
-            (i, k, x, y)
-            for i, (a, b) in enumerate(zip(serial, concurrent))
-            for k, (x, y) in enumerate(zip(a, b))
-            if x != y
-        ]
-        raise AssertionError((name, "first token differences", changes[:4]))
+    attempts = 3 if args.pack_prefill == 16 else 1
+    for attempt in range(attempts):
+        offset = stats.stat().st_size
+        with ThreadPoolExecutor(users) as pool:
+            concurrent = list(pool.map(ask, range(users)))
+        counters = {**groups(stats, offset), **step_counts(stats, offset)}
+        covered = args.pack_prefill != 16 or counters["wide_groups"]
+        suffix = "" if covered else f"-fallback-{attempt}"
+        Path(f"cold-{name}{suffix}.json").write_text(
+            json.dumps(dict(prompts=prompts, serial=serial, concurrent=concurrent, **counters)) + "\n"
+        )
+        print("comparison", name, counters, flush=True)
+        if bool(counters["packed_groups"]) != bool(args.pack_prefill):
+            raise RuntimeError("Did not exercise the selected prefill mode")
+        if counters["host_steps"] or counters["computed_prompt_tokens"] != users * args.generate:
+            raise RuntimeError("Unexpected sampling or prompt fallback")
+        if serial != concurrent:
+            changes = [
+                (i, k, x, y)
+                for i, (a, b) in enumerate(zip(serial, concurrent))
+                for k, (x, y) in enumerate(zip(a, b))
+                if x != y
+            ]
+            raise AssertionError((name, "first token differences", changes[:4]))
+        if covered:
+            return
+    raise RuntimeError("No 14–16 request wave reached the large trace")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("goldens", type=Path)
     p.add_argument("--cache", type=Path)
-    p.add_argument("--pack-prefill", type=int, choices=(0, 4), default=4)
-    p.add_argument("--trace-bytes", type=int, default=128000000)
+    p.add_argument("--pack-prefill", type=int, choices=(0, 4, 16), default=4)
+    p.add_argument("--trace-bytes", type=int)
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--ready-timeout", type=int, default=1800)
     p.add_argument("--dry-run", action="store_true")
@@ -77,6 +88,8 @@ def main():
     sampling_options(p)
     interleave_options(p)
     args = p.parse_args()
+    if args.trace_bytes is None:
+        args.trace_bytes = WIDE_TRACE_BYTES if args.pack_prefill == 16 else 128000000
     profile = plan("standard")
     profile["points"] = [point for point in profile["points"] if point["length"] == 128]
     args.users = profile["users"]

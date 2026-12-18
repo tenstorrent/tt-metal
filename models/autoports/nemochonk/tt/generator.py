@@ -98,8 +98,8 @@ class Generator:
             )
         self.model = model
         if pack_prefill:
-            if pack_prefill != 4 or max_batch_size < pack_prefill:
-                raise ValueError("Use four packed prefill lanes with a capacity of at least four")
+            if pack_prefill not in (4, 16) or max_batch_size < pack_prefill:
+                raise ValueError("Use four or sixteen packed lanes within the configured capacity")
             self.model.pack_prefill = pack_prefill
         self.packed_groups = 0
         self.packed_rows = 0
@@ -295,9 +295,10 @@ class Generator:
                     ):
                         break
                     stop += 1
-                # Two serial rows are faster than one padded four-row group.
-                if stop - i >= 3:
-                    projected = packed.run(chunks[i:stop], lanes[i:stop], table[i:stop])
+                group = packed.select(stop - i)
+                if group is not None:
+                    stop = min(stop, i + group.width)
+                    projected = group.run(chunks[i:stop], lanes[i:stop], table[i:stop])
                     outputs.update(zip(range(i, stop), projected, strict=True))
                     self.packed_groups += 1
                     self.packed_rows += stop - i

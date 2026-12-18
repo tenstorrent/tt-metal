@@ -3,18 +3,19 @@
 
 import torch
 
-from .gdp.mixer import ProjectionPair
-
 
 class Packed:
     segment = 128
 
     def __init__(self, model, cache, width):
+        from .gdp.mixer import ProjectionPair
+
         prompt = model.prompt
         rows = width * self.segment
-        if width != 4 or rows not in prompt.bindings or width > model.capacity:
-            raise ValueError("Packing needs four lanes and an existing 512-row prompt trace")
+        if width not in (4, 16) or rows not in prompt.bindings or width > model.capacity:
+            raise ValueError("Packing needs 4 or 16 lanes with a matching physical prompt bucket")
         self.width = width
+        self.fallback = Packed(model, cache, 4) if width == 16 else None
         self.rt = rt = prompt.rt
         self.tokens = prompt.tokens
         self.host = prompt.host_tokens
@@ -30,7 +31,7 @@ class Packed:
         self.boundaries = []
         for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True)):
             if kind in ("E", "-"):
-                # Original 512-row kernels and weights. No mixing across tokens.
+                # Original full-bucket kernels and weights. No mixing across tokens.
                 ops.append(base[i + 1])
             else:
                 mode = prompt.gdp_mode
@@ -65,6 +66,13 @@ class Packed:
         self.forward()
         rt.sync()
 
+    def select(self, count):
+        # Only consume a 2048-row replay when it can replace four
+        # width-four groups (or three groups and two serial calls).
+        if self.width == 16 and count < 14:
+            return self.fallback.select(count)
+        return self if count >= 3 else None
+
     def inputs(self, chunks, lanes, table):
         self.host.zero_()
         page = torch.zeros(1, 32, dtype=torch.int32)
@@ -78,15 +86,15 @@ class Packed:
             self.rt.put(self.metadata[i], page.clone())
             page[0, 2] = offset + n
             self.rt.put(self.final[i], page.clone())
-        if len(chunks) < self.width:
+        for i in range(len(chunks), self.width):
             # Zero valid rows suppresses all DSA cache writes and GDP
             # history updates. Use reserved page zero and leave the head
             # on an in-bounds dummy row. Its logits never leave the chip.
-            self.rt.put(self.tables[-1], torch.zeros_like(table[:1]))
-            self.rt.put(self.metadata[-1], torch.zeros_like(page))
+            self.rt.put(self.tables[i], torch.zeros_like(table[:1]))
+            self.rt.put(self.metadata[i], torch.zeros_like(page))
             page.zero_()
-            page[0, 2] = (self.width - 1) * self.segment + 1
-            self.rt.put(self.final[-1], page)
+            page[0, 2] = i * self.segment + 1
+            self.rt.put(self.final[i], page.clone())
         self.rt.put(self.tokens, self.host)
 
     def forward(self):
@@ -94,16 +102,21 @@ class Packed:
             op()
 
     def capture(self):
+        if self.fallback is not None:
+            self.fallback.capture()
         if self.trace is None:
             self.trace = self.rt.capture(self.forward)
 
     def release(self):
+        if self.fallback is not None:
+            self.fallback.release()
         if self.trace is not None:
             self.rt.release(self.trace)
             self.trace = None
 
     def run(self, chunks, lanes, table):
-        assert self.trace is not None and len(chunks) == len(lanes) == len(table) and len(chunks) in (3, 4)
+        assert self.trace is not None and len(chunks) == len(lanes) == len(table) <= self.width
+        assert self.select(len(chunks)) is self
         self.inputs(chunks, lanes, table)
         self.rt.replay(self.trace)
         return self.outputs[: len(chunks)]

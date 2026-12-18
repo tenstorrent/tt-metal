@@ -99,7 +99,9 @@ def options(argv=None):
     if args.prefill_4096 and args.standin:
         parser.error("The 4096-row trace needs the real model")
     if args.pack_prefill and (args.users < args.pack_prefill or args.standin or args.prefix_slots):
-        parser.error("Packed prefill needs four or more users with prefix caching and the stand-in disabled")
+        parser.error(
+            f"Packed prefill needs at least {args.pack_prefill} users with prefix caching and the stand-in disabled"
+        )
     if args.chunk < args.users:
         parser.error("chunk must cover at least one token per user")
     if args.kv_tokens is None:
