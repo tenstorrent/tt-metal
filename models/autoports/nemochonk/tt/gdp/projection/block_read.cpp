@@ -33,7 +33,15 @@ void stream() {
                 cb_reserve_back(cb, previous ? 2 * chunk : chunk);
                 noc_async_read_set_trid(next);
                 for (uint32_t b = 0; b < chunk * tile; b += packet) {
-#ifdef NEMO_ORDERED_K
+#ifdef NEMO_PAIR_X
+                    // Interleave the first two pairs over all eight K slices,
+                    // then fetch the final unpaired column in K order.
+                    constexpr uint32_t steps = 96 / chunk;
+                    const uint32_t i = k / chunk * up + c;
+                    const uint32_t column = i < 4 * steps ? 2 * (i / (2 * steps)) + i % 2 : 4;
+                    const uint32_t group = i < 4 * steps ? i / 2 % steps : i - 4 * steps;
+                    const uint32_t addr = offset + (96 * column + group * chunk) * tile + b;
+#elif defined(NEMO_ORDERED_K)
                     const uint32_t addr = offset + (k * up + c * chunk) * tile + b;
 #else
                     const uint32_t addr = offset + (c * 96 + k) * tile + b;

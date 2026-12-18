@@ -168,34 +168,48 @@ void kernel_main() {
     };
 #endif
     events::stamp(4);
-    for (uint32_t g = 0; g < groups; ++g) {
-        if (g == groups / 4) {
-            events::stamp(5);
-        }
-        if (g == groups / 2) {
-            events::stamp(6);
-        }
-        cb_reserve_back(0, k);
-        constexpr uint32_t cols = k / 8;
-        uint32_t dst = get_write_ptr(0);
-        uint32_t base = tiles + (g % (k == 24 ? latent_ring : ring)) * cols * bytes;
-        for (uint32_t j = 0; j < 8; ++j) {
-            uint32_t c = (j + bank) % 8;
-            noc_semaphore_wait_min(count(c), g + 1);
-            if (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2) {
-                noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
+    // With a one-group lag, gather the next input while math consumes
+    // this one. Two early latents suffice to start W1. Each arrival of
+    // W2 input then releases the next latent before draining prior W2.
+    constexpr uint32_t lag = (MOE_STAGES & (k == 24 ? 1 : 2)) ? 1 : 0;
+    static_assert(lead >= 2);
+    for (uint32_t t = 0; t < groups + lag; ++t) {
+        if (t < groups) {
+            const auto g = t;
+            if (g == groups / 4) {
+                events::stamp(5);
+            }
+            if (g == groups / 2) {
+                events::stamp(6);
+            }
+            cb_reserve_back(0, k);
+            constexpr uint32_t cols = k / 8;
+            uint32_t dst = get_write_ptr(0);
+            uint32_t base = tiles + (g % (k == 24 ? latent_ring : ring)) * cols * bytes;
+            for (uint32_t j = 0; j < 8; ++j) {
+                uint32_t c = (j + bank) % 8;
+                noc_semaphore_wait_min(count(c), g + 1);
+                if (!(NEMO_TIMING_MASK & (2 | (k == 24 ? 64 : 128))) || g < 2) {
+                    noc_async_read(remote(get_arg_val<uint32_t>(4 + c), base), dst + c * cols * bytes, cols * bytes);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(0, k);
+            if constexpr (k == 32) {
+                if (g + lead < groups) {
+                    reorder(g + lead);
+                }
             }
         }
-        noc_async_read_barrier();
-        cb_push_back(0, k);
+        if (t < lag) {
+            continue;
+        }
         if constexpr (k == 24) {
             cb_wait_front(16, 4);
             publish();
             cb_pop_front(16, 4);
         } else {
-            if (g + lead < groups) {
-                reorder(g + lead);
-            }
+            const auto g = t - lag;
             cb_wait_front(17, 3);
             auto entry = record(g);
             const uint32_t n = (NEMO_TIMING_MASK & 32) && g >= ring ? 0 : entry[1];

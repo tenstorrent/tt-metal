@@ -36,7 +36,7 @@ void kernel_main() {
         cb_wait_front(2, m * 96);
 #endif
         cb_reserve_back(16, m * up);
-        for (uint32_t c = 0; c < up; ++c) {
+        for (uint32_t c = 0; c < up; c += columns_per_slice) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < 96; k += chunk) {
                 cb_wait_front(w, chunk);
@@ -48,6 +48,13 @@ void kernel_main() {
                     cb_wait_front(input, offset + m * chunk);
                 }
                 matmul_block_k<true>(input, w, offset, 0, 0, 0, 1, m, kt, chunk, 1);
+#ifdef NEMO_PAIR_X
+                if (c + 1 < up) {
+                    cb_pop_front(w, chunk);
+                    cb_wait_front(w, chunk);
+                    matmul_block_k<true>(input, w, offset, 0, m, 0, 1, m, kt, chunk, 1);
+                }
+#endif
                 if (input == 2) {
                     cb_pop_front(input, m * chunk);
                 }
@@ -59,6 +66,11 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
             pack_untilize_dest<1, up>(16, m, c);
+#ifdef NEMO_PAIR_X
+            if (c + 1 < up) {
+                pack_untilize_dest<1, up>(16, m, c + 1, m);
+            }
+#endif
             tile_regs_release();
         }
         cb_push_back(16, m * up);

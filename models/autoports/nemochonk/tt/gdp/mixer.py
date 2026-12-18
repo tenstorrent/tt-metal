@@ -165,6 +165,7 @@ class ProjectionPair:
             assert self.mode & 1024
         dedicated = ordered and not pair.bfp8 and stop == 1
         cached = dedicated and rows >= 512 and bool(self.mode & 262144)
+        paired = bool(cached and self.mode & 1048576)
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32
@@ -307,6 +308,7 @@ class ProjectionPair:
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_ORDERED_K", "1")] if ordered else [])
                 + ([("NEMO_CACHE_X", "1")] if cached else [])
+                + ([("NEMO_PAIR_X", "1")] if paired else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
@@ -347,7 +349,10 @@ class ProjectionPair:
                     prefill_op.compute_config([18])
                     if blocked and not ordered
                     else ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                        fp32_dest_acc_en=True,
+                        math_approx_mode=False,
+                        dst_full_sync_en=paired,
                     )
                 ),
                 ct,

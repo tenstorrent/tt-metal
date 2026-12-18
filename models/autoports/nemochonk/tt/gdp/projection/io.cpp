@@ -106,7 +106,7 @@ void kernel_main() {
                 // every helper's X ring. Its full-panel push wraps to base.
                 constexpr uint32_t slices = 16;
                 const auto cache_base = get_write_ptr(52);
-                for (uint32_t col = 0; col < up; ++col) {
+                for (uint32_t col = 0; col < up; col += columns_per_slice) {
                     for (uint32_t block = 0; block < 8; ++block) {
                         const uint32_t cb = activation_slot(cache_position(block, index % 2));
                         if (col && cb != 2) {

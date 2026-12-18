@@ -342,3 +342,7 @@ At 57699002e0 job 1797574170 modes 212987 and 475131 at T2048 were exact for all
 ### DSA LayerNorm via helper L1, estimated 0.06 h starting 06:16 UTC
 
 With 32 LayerNorm workers, the raw and normalized inputs have one row per worker in each 32-token group. Extend the common CB52 address to these workers and fetch normalized rows directly from them on the six indexer readers. Reuse the same panel release. At T512 this removes 3.15 MB input, 3.15 MB output and 18.87 MB repeated indexer reads for up to 49.15 µs off the bandwidth floor. Additional memory is 192 KiB per LayerNorm worker only, comfortably below the projection's existing 684 KiB. Try DSA mode 3, falling back to mode 2 for counts other than 32.
+
+### Share one activation slice across two output columns, estimate 0.11 h from 06:18 UTC
+
+The 128-row ordered path currently uses four FP32 destinations for each column. Blackhole can expose eight by enabling full destination synchronization (see models/demos/gemma4/custom_ops/qkv_norm_rope_prefill/op.py). Issue the same row MOP for two separate 32-wide columns in order, keeping eight accumulators over all K. This incurs a pack stall per pair instead of overlapping pack, but reduces streamed activation fetches from five to three per panel. T2048 traffic per worker drops from 36 to 24 MiB with a 583 µs lower bound. HiFi4 compute floor remains 1456 µs and static L1 712 KiB. Aim for 2.6–2.9 ms per T2048, testing 1523707 and 2047995 with/without alternating cache.
