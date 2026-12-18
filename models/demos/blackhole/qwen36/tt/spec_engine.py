@@ -134,6 +134,10 @@ class PendingVerify:
         self.pt, self.cap_blocks, self.no_draft = pt, cap_blocks, set(no_draft)
         self.plan, self.sample_plan, self.reads = plan, sample_plan, reads
         self.logprobs = bool(logprobs)
+        # The rows [B] bool whose logprobs a request asked for (the plugin's spec_num_logprobs >= 0), set by the
+        # adapter at submission; None: every active row. Only these rows must answer a candidate token: the others'
+        # payload entries are unread and may answer a token the candidates lack (a float32 penalized argmax).
+        self.logprob_rows = None
         self.ids = self.pack = self.drafts = self.payload = None
         # The block's tokens [B, T] (drafts in columns 1..K) and column-0 positions [B]: known at a host-staged verify,
         # filled by the predecessor's propose on a chained one.
@@ -163,7 +167,8 @@ class PendingVerify:
                     ids = with_draws(ids, host[1], self.sample_plan)
                     k = 2
                 if self.logprobs:
-                    self.payload = payload_from_reads(host[k : k + len(LOGPROBS_OUTPUTS)], ids, self.active, B, T)
+                    asked = self.active if self.logprob_rows is None else self.active & self.logprob_rows
+                    self.payload = payload_from_reads(host[k : k + len(LOGPROBS_OUTPUTS)], ids, asked, B, T)
                     k += len(LOGPROBS_OUTPUTS)
                 if self.plan is not None:
                     self.pack = host[k].to(torch.int64)

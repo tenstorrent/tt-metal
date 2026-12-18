@@ -212,3 +212,32 @@ def test_a_pending_verify_reads_the_payload_after_ids_and_draws():
     assert torch.equal(step.pack, pack.to(torch.int64)) and step.drafts.shape == (B, K)
     plain = PendingVerify(B, K, [1, 3], [True, True], None, 1, set(), reads=SimpleNamespace(result=lambda: [lanes]))
     assert plain.logprobs_result() is None
+
+
+def test_only_the_rows_that_asked_must_answer_a_candidate(expect_error):
+    """A verify replays the logprobs trace when any row asks (spec_num_logprobs >= 0). A row that did not ask can
+    answer a token outside the candidates (its float32 penalized argmax over bfloat16 ties): its payload entries are
+    unread, so it must not fail the verify (PendingVerify.logprob_rows). Without the row selection it does."""
+    B, K = 2, 3
+    T = K + 1
+    g = torch.Generator().manual_seed(5)
+    x = _logits(g, B * T, 2 * 300)
+    vals, ids, sums, counts = _device_outputs(x, 2)
+    order = torch.sort(x, dim=1, descending=True, stable=True).indices
+    chosen = order[:, 0].clone()
+    chosen[:T] = order[:T, -1]  # user 0 answers its smallest logit, no candidate
+    lanes = torch.zeros(1, 1, 1, 32, dtype=torch.int64)
+    lanes[0, 0, 0, : B * T] = chosen
+    host = [lanes, vals.reshape(1, 1, B * T, -1), ids.reshape(1, 1, B * T, -1)]
+    host += [sums.reshape(1, 1, -1, 1), counts.reshape(1, 1, -1, 1)]
+
+    def step(rows):
+        s = PendingVerify(B, K, [3, 3], [True, True], None, 1, set(), reads=SimpleNamespace(result=lambda: host))
+        s.logprobs, s.logprob_rows = True, rows
+        return s
+
+    lp, rank, _, _ = step(torch.tensor([False, True])).logprobs_result()
+    want = torch.log_softmax(x.double(), dim=-1).gather(1, chosen.reshape(-1, 1)).reshape(B, T)
+    assert torch.allclose(lp[1].double(), want[1], atol=2e-5) and rank[1].tolist() == [1] * T
+    with expect_error(RuntimeError, r"verify rows \[0, 1, 2, 3\]"):
+        step(None).logprobs_result()
