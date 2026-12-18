@@ -275,3 +275,12 @@
   once per layer + fewer DST batches → layer −85 µs. Whole model HEAD: B=1 4K 12.11 ms (util 0.338); B=32 4K
   ROUTES=text 46.75 ms (floor 24.54 → util 0.525). Not built (bounded): expert-tail split (≤3.7 µs), distributed hub
   merge (8–10 µs at B=32). Next (agent): one program per decoder layer (82 → ~42 programs/step; ~24 µs per switch).
+- 17:00 **served on the fused decoder** (adapter agent; trace allocation tracker on, no per-step sync, 12,317 decode
+  steps at B=1/32 without hang or tracker error; prefill warm-up 44 s warm / 345 s cold, 2987 programs, 0 unaligned
+  starts). 128/128 at 1 user: **TTFT 0.702 s, 13.57 ms/token, 73.7 tok/s/user** (decode 43 % of the 169.6 tok/s
+  ceiling; TTFT 11.2× its 62.5 ms ceiling → tier: none yet, FUNCTIONAL needs TTFT ≤ 0.625 s). Gap to the device step
+  (11.7 ms): PLE host gather + upload with the device idle (~0.5 ms; the PLE tables are 41 GB, host-resident), token
+  read, plugin host work. Cold TTFT: 2048 → 1.61 s, 8192 → 5.69 s, 32768 → 24.6 s. Host-sampled steps: 0 / 12,317.
+  max-model-len 65536 (prefill validated to 32K; pool 395K tokens = 6 users at 64K). Served checks: greedy,
+  reasoning, tool call, prefix cache, 4 concurrent == solo pass; determinism probe and batched == solo differ from
+  token 13–267 / 16–100 — being classified (near-tie numerics from different prefill shapes vs per-slot state leak).
