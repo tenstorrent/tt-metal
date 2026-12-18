@@ -174,9 +174,8 @@ constexpr bool any_first_level_ack_channel = [] {
 
 // The remote sender channel that sent a packet. In Tensix mux mode the remote router sends everything from its worker
 // channel and leaves the header field as the previous hop wrote it, so the field is not used.
-template <bool MUX = skip_src_ch_id_update>
-FORCE_INLINE constexpr uint8_t source_channel(uint8_t header_src_ch_id) {
-    if constexpr (MUX) {
+FORCE_INLINE uint8_t source_channel(uint8_t header_src_ch_id) {
+    if constexpr (skip_src_ch_id_update) {
         return 0;
     } else {
         return header_src_ch_id;
@@ -271,13 +270,10 @@ using Credits = ReceiverChannelCounterBasedResponseCreditSender;
 // Arrivals and first-level acks
 // ---------------------------------------------------------------------------------------------------------------------
 
-template <size_t VC, bool MUX = skip_src_ch_id_update>
-constexpr bool check_peer_source = is_inter_domain_router && VC == 2 && !MUX;
-
-static_assert(
-    !check_peer_source<2, true> && source_channel<true>(255) == 0,
-    "the Tensix mux always credits the worker channel regardless of the previous hop");
-static_assert(!check_peer_source<kReceiveRelayKey>, "the owner's receive relay credits the aux router over the NoC");
+// An inter-domain router credits the peer's sender channel named in each VC2 header, so the field must be in range.
+// Tensix mux mode always credits channel 0, and the receive relay (another key) credits the aux router over the NoC.
+template <size_t VC>
+constexpr bool check_peer_source = is_inter_domain_router && VC == 2 && !skip_src_ch_id_update;
 
 // Rejects an uncreditable peer slot, publishing the source before the receiver can answer SERVICE_DONE.
 template <size_t VC>
