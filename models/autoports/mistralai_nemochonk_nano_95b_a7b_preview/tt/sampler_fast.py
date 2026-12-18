@@ -254,8 +254,10 @@ def enabled() -> bool:
 
 
 def draw_enabled() -> bool:
-    # opt-in until its device check passes: the draw inside the candidate stage (no manual_seed + ttnn.sampling)
-    return os.environ.get("NEMOCHONK_SAMPLER_DRAW", "ttnn") == "fused"
+    # the draw inside the candidate stage (no manual_seed + ttnn.sampling), default since jobs draw2 (550f873ba9f) and
+    # topk2 (a00619cfb0b): tokens bit-exact vs the host emulation (stage and TTSampling, eager and traced, all chips),
+    # seed traps, distribution, test_sampler_card PASS; NEMOCHONK_SAMPLER_DRAW=ttnn keeps manual_seed + ttnn.sampling
+    return os.environ.get("NEMOCHONK_SAMPLER_DRAW", "fused") == "fused"
 
 
 def cand_enabled() -> bool:
