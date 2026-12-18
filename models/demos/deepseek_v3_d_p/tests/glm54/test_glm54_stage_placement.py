@@ -5,7 +5,7 @@
 
 * The runner splits the 106 layer passes, and four ranks land on the approved stages G0 L1-26, G1 L27-54 pass 1,
   G2 L27-54 pass 2, G3 L55-78 (with and without the MTP tail); a split cutting a loop pass is rejected. The
-  schedule's generic contracts (rank slices, ack ids, the ack layout, no KV table) are
+  schedule's generic contracts (rank slices, ack ids, the ack layout) are
   common/prefill/tests/test_pass_schedule.py's.
 * G2 builds its loop layers 'shared' (no indexer, no index cache) and injects pass-1 layer L's own top-k set (A5).
 * The glm_5_4 adapter reads GLM-5.3's TTNN cache directory and never creates one of its own.
@@ -177,6 +177,43 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
     assert [s for s in steps if s.kind == "layer" and s.loop_pass == 0] == [
         LoopStep("layer", 0, i) for i in range(54, 62)
     ]
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_mtp_completion_follows_all_passes(schedule, traced):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    model.first_layer_idx, model.num_layers = 54, 24
+    model._positions = {step: i for i, step in enumerate(schedule.passes)}
+    model.mtp_predictor = SimpleNamespace(first_cache_slot=24)
+    model.num_mtp_levels = 1
+    model.is_first_rank, model.is_last_rank = False, True
+    model.is_chunked, model.indexed_rope = True, object()
+    model.padding_side, model.norm = "right", None
+    model._run_layers = lambda *args, **kwargs: (object(), None)
+    acks = []
+
+    def predict(*args, layer_ack_base, on_layer_complete, **kwargs):
+        on_layer_complete(layer_ack_base)
+        return None, None
+
+    if traced:
+        model.run_mtp_traced = predict
+    else:
+        model.run_mtp = predict
+    model.forward(
+        object(),
+        None,
+        actual_isl=32,
+        actual_start=0,
+        mtp_union=SimpleNamespace(num_levels=1),
+        mtp_geometry=object() if traced else None,
+        on_layer_complete=acks.append,
+    )
+    assert acks == [106]
 
 
 def test_history_and_prefix_boundaries(monkeypatch):

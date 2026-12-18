@@ -114,6 +114,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, self.mesh_device) for _ in range(num_sets)]
 
+    def _mtp_ack_base(self) -> int:
+        # MTP follows all logical passes even though its local cache follows the physical layers.
+        return len(self._positions)
+
     def _get_window(self, mla):
         if self.shared_window is None:
             self.shared_window = SharedWindow(mla)

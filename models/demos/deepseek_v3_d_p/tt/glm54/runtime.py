@@ -55,9 +55,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
 
-    def _mtp_ack_base(self) -> int:
-        return len(pass_schedule(self.hf_config))
-
     def kv_migration_stages(self, kv_caches: MlaKvCaches, first_layer_idx=None, num_my_layers=None):
         from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import get_num_dram_banks
