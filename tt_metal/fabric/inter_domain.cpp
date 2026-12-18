@@ -988,6 +988,7 @@ const std::vector<InterDomainDrainWave>& InterDomainPeerDrain::begin(std::chrono
     std::vector<LocalDrain> drains;
     drain_collective(context, "preflight", [&] {
         std::vector<FabricNodeId> nodes;
+        nodes.reserve(participants.size());
         for (const auto& participant : participants) {
             nodes.emplace_back(MeshId{participant.mesh}, participant.chip);
         }

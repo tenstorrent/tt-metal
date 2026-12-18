@@ -214,6 +214,7 @@ public:
     // Every port's control block, in `ports` order.
     std::vector<InterDomainRouterControl> controls() const {
         std::vector<InterDomainRouterControl> out;
+        out.reserve(ports.size());
         for (const auto& port : ports) {
             out.push_back(get_inter_domain_control(port));
         }
