@@ -1,0 +1,467 @@
+"""Prefill path for gemma-4-12B-it on p300 (mesh 1x2, TP=2), separate ttnn ops per stage.
+
+prefill_forward(tokens, start_pos, end_pos, page_tables_per_layer, cache) computes tokens[i, start:end] at absolute
+positions for every row i, writes K/V of those positions into the paged cache (tt/kv_cache.py) for all 48 layers, and
+returns the final hidden state (before the final norm) of each row's last token: [rows padded to 32, 3840] bf16 TILE,
+replicated on both chips.
+
+Per layer (chip c of 2; residual x [1,1,S,3840] bf16 replicated):
+  qkv  = x @ Wqkv                     (input-norm gamma folded into W; its 1/rms dropped: q/k/v norms are scale-free)
+  q,k,v= heads; q=k_norm..; rope (rotary_embedding_hf); v = rmsnorm(v) (global: v from the k projection)
+  paged_fill_cache(k, v)              (bfp8; unaligned starts splice the cached rows of the first block)
+  attn = chunked paged SDPA over the cache (sliding: window 1024 on a re-based page table; scale 1.0)
+  x   += post_attn_norm(allreduce(attn @ Wo))
+  h    = rmsnorm(x) (no weight: pre-ff gamma folded into gate/up)
+  x    = (x + post_ff_norm(allreduce((gelu_tanh(h@Wg) * (h@Wu)) @ Wd))) * layer_scalar
+Chunks start at multiples of 256 (the global block size): a row whose start is not aligned recomputes up to 255
+"dummy" query rows before it, whose K/V are NOT written (the first cache block is spliced with its cached rows).
+"""
+import math
+import os
+import time
+from collections import defaultdict
+
+import torch
+
+import ttnn
+
+from . import weights as W
+from .kv_cache import GLOBAL_BLOCK, SLIDING_BLOCK, KVCache
+from .model_config import Gemma4Config
+
+CACHE_ROOT = "/home/ttuser/bringup-gemma4-12b-p300/ttcache/prefill"
+ALIGN = 256  # chunk start alignment (global block size; multiple of SDPA q/k chunk sizes and of the sliding block)
+BUCKETS = (128, 256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
+
+
+def _ck(fid, fp32=True, l1acc=False, approx=False):
+    return ttnn.init_device_compute_kernel_config(
+        ttnn.device.Arch.BLACKHOLE,
+        math_fidelity=fid,
+        math_approx_mode=approx,
+        fp32_dest_acc_en=fp32,
+        packer_l1_acc=l1acc,
+    )
+
+
+class Timer:
+    """Optional per-part timing (synchronizes the device at part boundaries: use only for profiling runs)."""
+
+    def __init__(self, mesh, on=False):
+        self.mesh, self.on = mesh, on
+        self.t = defaultdict(float)
+        self.n = defaultdict(int)
+        self._last = None
+
+    def start(self):
+        if self.on:
+            ttnn.synchronize_device(self.mesh)
+            self._last = time.perf_counter()
+
+    def mark(self, name):
+        if self.on:
+            ttnn.synchronize_device(self.mesh)
+            now = time.perf_counter()
+            self.t[name] += now - self._last
+            self.n[name] += 1
+            self._last = now
+
+
+class PrefillModel:
+    def __init__(
+        self,
+        mesh,
+        cfg: Gemma4Config = None,
+        layers=None,
+        max_pos=262144 + 8192,
+        chunk=4096,
+        mm_fidelity=ttnn.MathFidelity.HiFi2,
+        cache_root=CACHE_ROOT,
+        load_embedding=True,
+        sdpa_chunks=None,
+    ):
+        self.mesh = mesh
+        self.cfg = cfg = cfg or Gemma4Config()
+        self.layers = list(range(cfg.n_layers)) if layers is None else list(layers)
+        self.chunk = chunk
+        assert chunk % ALIGN == 0
+        self.max_pos = max_pos
+        self.cache_root = cache_root
+        self.mm_ck = _ck(mm_fidelity, fp32=True, l1acc=True)
+        self.norm_ck = _ck(ttnn.MathFidelity.HiFi4, fp32=True)
+        self.sdpa_ck = _ck(ttnn.MathFidelity.HiFi2, fp32=True)
+        grid = mesh.compute_with_storage_grid_size()
+        sc = sdpa_chunks or {"sliding": (128, 128), "global": (128, 128)}
+        self.sdpa_pc = {
+            k: ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=grid, q_chunk_size=q, k_chunk_size=kk, exp_approx_mode=False
+            )
+            for k, (q, kk) in sc.items()
+        }
+        self.q_chunk = max(q for q, _ in sc.values())
+        try:
+            self.gelu_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU_TANH)
+        except Exception:  # noqa
+            self.gelu_act = None
+        self.timer = Timer(mesh, False)
+        self.w = {}
+        for i in self.layers:
+            self.w[i] = self._load_layer(i)
+        self._load_rope()
+        self.emb = self._load_embedding() if load_embedding else None
+        self._mask_cache = {}
+
+    # ------------------------------------------------------------------ weights
+    def _cached(self, name, make, dtype, layout=ttnn.TILE_LAYOUT, shard=True):
+        """make() -> torch tensor [2, ...] (per chip, shard=True) or [...] (replicated). Cached on disk."""
+        dn = {ttnn.bfloat8_b: "BFLOAT8_B", ttnn.bfloat16: "BFLOAT16", ttnn.float32: "FLOAT32"}[dtype]
+        ln = "TILE" if layout == ttnn.TILE_LAYOUT else "ROW_MAJOR"
+        base = os.path.join(self.cache_root, name)
+        path = f"{base}_dtype_{dn}_layout_{ln}.tensorbin"
+        mapper = ttnn.ShardTensorToMesh(self.mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(self.mesh)
+        t = ttnn.as_tensor(
+            None if os.path.isfile(path) else make(),
+            dtype=dtype,
+            layout=layout,
+            device=None,
+            mesh_mapper=mapper,
+            cache_file_name=base,
+        )
+        return ttnn.to_device(t, self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    def _load_layer(self, i):
+        cfg = self.cfg
+        glob = cfg.is_global(i)
+        hd = cfg.head_dim(i)
+        host = {}
+
+        def hw():
+            if not host:
+                host[0] = W.layer_weights(i, cfg, 0)
+                host[1] = W.layer_weights(i, cfg, 1)
+            return host
+
+        def qkv():
+            out = []
+            for c in (0, 1):
+                w = hw()[c]
+                if glob:
+                    m = torch.cat([w["wq"], w["wk"], w["wk"]], 1)
+                else:
+                    m = torch.cat([w["wq"], w["wk"], w["wv"]], 1)
+                out.append(m[None, None])
+            return torch.cat(out, 0)
+
+        per_chip = lambda key: (lambda: torch.cat([hw()[c][key][None, None] for c in (0, 1)], 0))
+        rm = lambda key: (lambda: hw()[0][key].reshape(1, 1, -1, 32))
+        p = f"L{i:02d}_"
+        d = {
+            "wqkv": self._cached(p + "wqkv", qkv, ttnn.bfloat8_b),
+            "wo": self._cached(p + "wo", per_chip("wo"), ttnn.bfloat8_b),
+            "wg": self._cached(p + "wg", per_chip("wg"), ttnn.bfloat8_b),
+            "wu": self._cached(p + "wu", per_chip("wu"), ttnn.bfloat8_b),
+            "wd": self._cached(p + "wd", per_chip("wd"), ttnn.bfloat8_b),
+            "q_norm": self._cached(p + "q_norm", rm("q_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False),
+            "k_norm": self._cached(p + "k_norm", rm("k_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False),
+            "post_attn_norm": self._cached(
+                p + "post_attn_norm", rm("post_attn_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False
+            ),
+            "post_ff_norm": self._cached(
+                p + "post_ff_norm", rm("post_ff_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False
+            ),
+        }
+        sc_path = os.path.join(self.cache_root, f"{p}layer_scalar.txt")
+        if not os.path.isfile(sc_path):
+            os.makedirs(self.cache_root, exist_ok=True)
+            with open(sc_path, "w") as f:
+                f.write(repr(hw()[0]["layer_scalar"]))
+        d["layer_scalar"] = float(open(sc_path).read())
+        host.clear()
+        return d
+
+    def _load_rope(self):
+        self.rope = {}
+        for kind in ("sliding", "global"):
+            mp = self.max_pos
+
+            def mk(which, kind=kind, mp=mp):
+                cos, sin = W.rope_tables(self.cfg, kind, mp)
+                return (cos if which == 0 else sin)[None, None]
+
+            self.rope[kind] = tuple(
+                self._cached(f"rope_{kind}_{mp}_{n}", (lambda j=j: mk(j)), ttnn.bfloat16, shard=False)
+                for j, n in enumerate(("cos", "sin"))
+            )
+
+    def _load_embedding(self):
+        return self._cached(
+            "embed_scaled", lambda: W.embedding_scaled(), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, shard=False
+        )
+
+    # ------------------------------------------------------------------ helpers
+    def _rep_int(self, t):
+        return ttnn.from_torch(
+            t.to(torch.int32).contiguous(),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+
+    def _splice_mask(self, keep_rows, nkv, blk, hd):
+        key = (keep_rows, nkv, blk, hd)
+        if key not in self._mask_cache:
+            m = torch.zeros(1, nkv, blk, hd)
+            m[:, :, :keep_rows] = 1
+            self._mask_cache[key] = ttnn.from_torch(
+                m,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+            )
+        return self._mask_cache[key]
+
+    def embed(self, ids):
+        """ids: torch [S] int -> [1,1,S,H] bf16 TILE."""
+        t = ttnn.from_torch(
+            ids.reshape(1, -1).to(torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+        )
+        x = ttnn.embedding(t, self.emb, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        return ttnn.reshape(x, (1, 1, ids.numel(), self.cfg.hidden))
+
+    def _mm(self, x, w, act=None):
+        return ttnn.experimental.minimal_matmul(
+            x, w, fused_activation=act, compute_kernel_config=self.mm_ck, dtype=ttnn.bfloat16
+        )
+
+    def _allreduce(self, x):
+        return ttnn.all_reduce(x, cluster_axis=1, topology=ttnn.Topology.Linear)
+
+    def _rms(self, x, w=None):
+        return ttnn.rms_norm(x, epsilon=self.cfg.eps, weight=w, compute_kernel_config=self.norm_ck)
+
+    # ------------------------------------------------------------------ one layer on one chunk
+    def layer_forward(self, i, x, ctx):
+        """x [1,1,S,H] for absolute positions [ctx.a, ctx.a+S). ctx: chunk context (rope slices, tables, splice)."""
+        cfg, w, T = self.cfg, self.w[i], self.timer
+        glob = cfg.is_global(i)
+        kind = "global" if glob else "sliding"
+        hd = cfg.head_dim(i)
+        nkv = cfg.kv_heads_per_chip(i)
+        nh = cfg.q_heads_per_chip()
+        S = x.shape[-2]
+        T.start()
+        qkv = self._mm(x, w["wqkv"])
+        T.mark(f"{kind}.qkv_mm")
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv, num_heads=nh, num_kv_heads=nkv, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        ttnn.deallocate(qkv)
+        q = self._rms(q, w["q_norm"])
+        k = self._rms(k, w["k_norm"])
+        v = self._rms(v)
+        cos, sin = ctx.rope[kind]
+        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.norm_ck)
+        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.norm_ck)
+        T.mark(f"{kind}.qkv_post")
+        lc = ctx.cache.layer(i)
+        self._fill(lc.k, k, ctx, lc.group, lc.block_size)
+        self._fill(lc.v, v, ctx, lc.group, lc.block_size)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+        T.mark(f"{kind}.fill")
+        pt, start = ctx.sdpa_table[lc.group]
+        attn = ttnn.transformer.chunked_scaled_dot_product_attention(
+            q,
+            lc.k,
+            lc.v,
+            pt,
+            start,
+            scale=1.0,
+            program_config=self.sdpa_pc[kind],
+            compute_kernel_config=self.sdpa_ck,
+            sliding_window_size=None if glob else cfg.window,
+        )
+        ttnn.deallocate(q)
+        T.mark(f"{kind}.sdpa")
+        attn = ttnn.experimental.nlp_concat_heads(attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        o = self._mm(attn, w["wo"])
+        ttnn.deallocate(attn)
+        T.mark(f"{kind}.o_mm")
+        o = self._allreduce(o)
+        T.mark(f"{kind}.allreduce")
+        o2 = self._rms(o, w["post_attn_norm"])
+        ttnn.deallocate(o)
+        x2 = ttnn.add(x, o2)
+        ttnn.deallocate(o2)
+        h = self._rms(x2)
+        T.mark(f"{kind}.norms")
+        g = self._mm(h, w["wg"], self.gelu_act)
+        if self.gelu_act is None:
+            g = ttnn.gelu(g, variant=ttnn.GeluVariant.Tanh)
+        u = self._mm(h, w["wu"])
+        ttnn.deallocate(h)
+        T.mark("mlp.gate_up_mm")
+        m = ttnn.mul(g, u)
+        ttnn.deallocate(g)
+        ttnn.deallocate(u)
+        T.mark("mlp.mul")
+        y = self._mm(m, w["wd"])
+        ttnn.deallocate(m)
+        T.mark("mlp.down_mm")
+        y = self._allreduce(y)
+        T.mark("mlp.allreduce")
+        y2 = self._rms(y, w["post_ff_norm"])
+        ttnn.deallocate(y)
+        x3 = ttnn.add(x2, y2)
+        ttnn.deallocate(x2)
+        ttnn.deallocate(y2)
+        out = ttnn.multiply(x3, w["layer_scalar"])
+        ttnn.deallocate(x3)
+        T.mark("norms+residual")
+        return out
+
+    def _fill(self, cache_t, kv, ctx, group, blk):
+        """Write rows [ctx.s0, ctx.a+S) of kv ([1,nkv,S,hd] bf16 for positions ctx.a..) into the paged cache."""
+        a, s0 = ctx.a, ctx.s0
+        a_l = (s0 // blk) * blk
+        off = a_l - a
+        _, nkv, S, hd = kv.shape
+        x = kv if off == 0 else ttnn.slice(kv, (0, 0, off, 0), (1, nkv, S, hd))
+        if s0 > a_l:  # splice the cached rows [a_l, s0) of the block holding s0
+            b = int(ctx.rows_tables[group][s0 // blk])
+            old = ttnn.typecast(ttnn.slice(cache_t, (b, 0, 0, 0), (b + 1, nkv, blk, hd)), ttnn.bfloat16)
+            n = S - off
+            head = ttnn.slice(x, (0, 0, 0, 0), (1, nkv, blk, hd)) if n > blk else x
+            head = ttnn.where(self._splice_mask(s0 - a_l, nkv, blk, hd), old, head)
+            x = head if n == blk else ttnn.concat([head, ttnn.slice(x, (0, 0, blk, 0), (1, nkv, n, hd))], dim=2)
+        x = ttnn.typecast(x, cache_t.dtype)
+        ttnn.experimental.paged_fill_cache(cache_t, x, ctx.fill_table[group])
+        ttnn.deallocate(x)
+
+    # ------------------------------------------------------------------ chunk / row drivers
+    def _chunk_ctx(self, cache, row_tables, a, s0, S):
+        """Device inputs for a chunk at [a, a+S) whose new rows start at s0. row_tables: {group: 1-D torch int}."""
+
+        class C:
+            pass
+
+        ctx = C()
+        ctx.cache, ctx.a, ctx.s0, ctx.rows_tables = cache, a, s0, row_tables
+        ctx.rope = {
+            k: tuple(ttnn.slice(t, (0, 0, a, 0), (1, 1, a + S, t.shape[-1])) for t in v) for k, v in self.rope.items()
+        }
+        ctx.fill_table, ctx.sdpa_table = {}, {}
+        win = self.cfg.window
+        for g, row in row_tables.items():
+            blk = GLOBAL_BLOCK if g == 5 else SLIDING_BLOCK
+            a_l = (s0 // blk) * blk
+            wf = self.chunk // blk + 2
+            ft = torch.zeros(1, wf, dtype=torch.int32)
+            seg = row[a_l // blk : a_l // blk + wf]
+            ft[0, : seg.numel()] = seg
+            ctx.fill_table[g] = self._rep_int(ft)
+            if g == 5:
+                wg = self.max_pos // GLOBAL_BLOCK
+                st = torch.zeros(1, wg, dtype=torch.int32)
+                st[0, : min(wg, row.numel())] = row[:wg]
+                ctx.sdpa_table[g] = (self._rep_int(st), a)
+            else:
+                shift = max(0, a - win)  # keys below a-1023 are never attended: re-base the table
+                ws = (win + self.chunk) // SLIDING_BLOCK + 2
+                st = torch.zeros(1, ws, dtype=torch.int32)
+                seg = row[shift // SLIDING_BLOCK : shift // SLIDING_BLOCK + ws]
+                st[0, : seg.numel()] = seg
+                ctx.sdpa_table[g] = (self._rep_int(st), a - shift)
+        return ctx
+
+    def _free_ctx(self, ctx):
+        for v in ctx.rope.values():
+            for t in v:
+                ttnn.deallocate(t)
+        for t in ctx.fill_table.values():
+            ttnn.deallocate(t)
+        for t, _ in ctx.sdpa_table.values():
+            ttnn.deallocate(t)
+
+    def forward_chunk(self, ids_chunk, cache, row_tables, a, s0, x=None, layers=None):
+        """Run layers on one chunk. ids_chunk: torch [S] (S a bucket). Returns x after the last layer [1,1,S,H]."""
+        S = ids_chunk.numel() if x is None else x.shape[-2]
+        ctx = self._chunk_ctx(cache, row_tables, a, s0, S)
+        if x is None:
+            x = self.embed(ids_chunk)
+        for i in layers if layers is not None else self.layers:
+            xn = self.layer_forward(i, x, ctx)
+            ttnn.deallocate(x)
+            x = xn
+        self._free_ctx(ctx)
+        return x
+
+    @staticmethod
+    def bucket(n):
+        for b in BUCKETS:
+            if b >= n:
+                return b
+        return math.ceil(n / ALIGN) * ALIGN
+
+    def plan_row(self, start, end):
+        """[(a, s0, e, S_pad)] chunks covering new positions [start, end)."""
+        a = (start // ALIGN) * ALIGN
+        out = []
+        s0 = start
+        while s0 < end:
+            e = min(end, a + self.chunk)
+            out.append((a, s0, e, self.bucket(e - a)))
+            a, s0 = e, e
+        return out
+
+    def prefill_row(self, ids, start, end, row_tables, cache):
+        """ids: torch [>= end] token ids of the row. Returns [1,1,1,H] hidden of position end-1."""
+        last = None
+        for a, s0, e, S in self.plan_row(start, end):
+            chunk_ids = torch.zeros(S, dtype=torch.int64)
+            chunk_ids[: e - a] = torch.as_tensor(ids[a:e])
+            x = self.forward_chunk(chunk_ids, cache, row_tables, a, s0)
+            if e == end:
+                r = e - 1 - a
+                last = ttnn.slice(x, (0, 0, r, 0), (1, 1, r + 1, self.cfg.hidden))
+            ttnn.deallocate(x)
+        return last
+
+    def prefill_forward(self, tokens, start_pos, end_pos, page_tables_per_layer, cache: KVCache):
+        """tokens [B, T] (history from position 0); start_pos[i], end_pos[i]: compute positions [start, end) of row i.
+        page_tables_per_layer: list of 48 torch int tensors [B(+pad), W] (vLLM block tables, absolute block index).
+        Returns [Bpad, 3840] bf16 TILE (Bpad = B rounded up to 32), last-token hidden state per row (zeros for pad)."""
+        B = len(start_pos)
+        groups = cache.groups
+        rep_layer = {}
+        for i, (g, _) in enumerate(groups):
+            rep_layer.setdefault(g, i)
+        outs = []
+        for r in range(B):
+            s, e = int(start_pos[r]), int(end_pos[r])
+            tables = {g: torch.as_tensor(page_tables_per_layer[i][r]).to(torch.int32) for g, i in rep_layer.items()}
+            ids = torch.as_tensor(tokens[r])
+            outs.append(self.prefill_row(ids, s, e, tables, cache))
+        bpad = max(32, math.ceil(B / 32) * 32)
+        out = ttnn.concat(outs, dim=2) if B > 1 else outs[0]
+        out = ttnn.reshape(out, (B, self.cfg.hidden))
+        if bpad > B:
+            out = ttnn.pad(out, [(0, bpad - B), (0, 0)], 0.0)
+        return out
+
+
+def host_logits(hidden_rows, cfg: Gemma4Config = None, lm=None):
+    """hidden_rows [R, H] (torch, pre final norm) -> softcapped logits [R, V] fp32 (fp32 host LM head)."""
+    cfg = cfg or Gemma4Config()
+    if lm is None:
+        lm = torch.cat([W.lm_head(cfg, 0), W.lm_head(cfg, 1)], 1)
+    x = hidden_rows.float()
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + cfg.eps)
+    lg = x @ lm
+    return torch.tanh(lg / cfg.final_softcap) * cfg.final_softcap
