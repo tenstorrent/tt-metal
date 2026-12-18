@@ -238,6 +238,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sampling $59, prefill residual $21, others $16. Per status-line item: run_cost.py output (to be refreshed at the end).
 
 ## Log of notable events
+- 23:0xZ decode-bucket L1 defect (found by the MoE agent's moe_wringbk, fixed by the framework agent in 81856b3):
+  the resident-shadow registry was one per mesh, so the B=16 bucket's GDP constants took the B=1 bucket's (smaller)
+  shadow and became extra residents (B=16 bucket 362 KB > 320). Now keyed by (mesh, batch). RC check is
+  decode_buckets5 at 81856b3 (buckets had never passed on device). With buckets on, both buckets sit 2-4 KB under the
+  320 KB contract: the resident arena (shared range) stays on the list.
 - 22:50Z compile_all (lead's job, all three compile flags on) ended rc=stall: not a device hang (no op running in
   the triage) but the cold compile of the warm-up (~18 min) with my grep filter hiding all output from the 900 s
   watchdog. Requeued as compile_all2 unfiltered with a 2400 s stall limit; the board reset cost ~2 min.
