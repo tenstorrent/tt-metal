@@ -1,17 +1,17 @@
-Current item: Bound non-compute time in 16-user sparse attention | Started 2026-12-18T18:51:56Z | Next: Test asynchronous movement or overlap of selected KV rows | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
+Current item: Estimate attainable cold prefill time at one million tokens | Started 2026-12-18T18:56:23Z | Next: Bound overhead from compact KV and study sharing attention work | B1 32768 decode DRAM utilization: 67.781% forward, 67.595% sampled (GDP shadow V + native W1, off for KL)
 
 # NemoChonk Nano 95B A7B on QB2
 
-## Checkpoint at 18:16 UTC, 18 December
+## Checkpoint at 18:55 UTC, 18 December
 
 Validation is in progress on four Blackhole chips. These checkpoints span different commits. Each decoder block is one program. Prompt attention overlaps adjacent projections where specified. The standard and million-token profiles have different KV budgets. Final checks must use the selected defaults for each profile.
 
 | Outcome | Evidence to date | Open work |
 |---|---|---|
-| Sampled decode on seeded KV | B1 4096/32768 took 7.220/7.408 ms (71.22/70.97%) at 12cd487da2. B1 at 1048576 took 10.465 ms (60.40%) at ec06562fe8. B16 4096/32768 took 22.979/24.092 ms (67.33/67.44%) at 64914bdc1e. | Close residual gaps, particularly long attention. |
-| Cold prompt through adapter | 5582b3494c BF16 KV with 4096 rows, T128/4096/32768 in 0.06301/0.50475/4.50270 s (3.85/15.66/14.25% FPU). 3a7444a89e compact KV with 2048 rows completed T1048576 in 395.859 s (2648.86 tokens/s, 7.00% FPU). | Close the 32K and long attention gaps. |
-| Served | 0d7790cadf, 128 tokens out at B1 after 128/4096/32768, 137.55/134.46/130.64 tokens/s and TTFT 0.07604/0.50892/4.32720 s. All three TTFT targets met. Zero of 762 decode steps on host. B16 at c3a55ec77c with 128 in/out, 44.59 tokens/s/user and 0.46012 s TTFT. | Complete sweep and API qualification. |
-| FP32 comparison | Shared W1 rounding alone at c8f5cfe4b2 matched solo on 1920 concurrent teacher rows, short/32K/agent KL 0.002420/0.002858/0.001911. Native GDP with BF16 V alone at 169b3b11fd passed, 0.002219/0.002250/0.002065. | Combination failed agent p95 at 0.01129 (limit 0.01). Keeping four W1 projections in BF16 passed at 0.00970. Test concurrency, session equivalence and 1M. CPU 1M reference in progress. |
+| Sampled decode on seeded KV | B1 4096/32768 took 7.220/7.408 ms (71.22/70.97%) at 12cd487da2. B1 at 1048576 took 9.7785 ms (64.63%) with XOR page order at f5bfdc0059. B16 4096/32768 took 22.979/24.092 ms (67.33/67.44%) at 64914bdc1e. | Close residual gaps, particularly long attention. |
+| Cold prompt through adapter | e531c02ea8 split experts and BF16 KV with 4096 rows, T128/4096/32768 in 0.05749/0.48902/4.22613 s (4.22/16.16/15.19% FPU). 3a7444a89e compact KV with 2048 rows completed T1048576 in 395.859 s (2648.86 tokens/s, 7.00% FPU). | Close the 32K and long attention gaps. |
+| Served | 0d7790cadf, 128 tokens out at B1 after 128/4096/32768, 137.55/134.46/130.64 tokens/s and TTFT 0.07604/0.50892/4.32720 s. All three TTFT targets met. Zero of 762 decode steps on host. At 127b6b315d with split experts and shadow V, B1/B16 after 128 in/out delivered 145.20/45.68 tokens/s/user with 67.26/301.22 ms TTFT. | Complete sweep and API qualification. |
+| FP32 comparison | 24 W1 projections in BFP8_B, 4 in BF16, shadow V. Jobs 1797616852 and 1797618990 matched exactly across 1920 teacher rows at B1 and B16. Mean KL 0.002518 short, 0.001396 after a 128-token prefix, 0.002616 at 32K and 0.002228 on agent text. Agent p95 passed at 0.009703. | All 28 W1 projections with shadow V failed agent p95 at 0.011289 (limit 0.01). Check session equivalence and 1M. CPU 1M reference in progress. |
 | Served evaluations | GPQA 10/10 in 457 s (95% Wilson 72.25–100%), SWE Verified 1/2 (9.45–90.55%) in 341.80 s plus 191.38 s verification, both submitted. [Setup and model card search](eval/notes.md). | Rerun on final defaults, GPQA 198 and SWE 100. |
 
 The [board ledger](#time-and-api-equivalent-cost) links job IDs below to model commits, command lines, exit status and measured device hours. See the [experiment record through 11:29 UTC](EXPERIMENTS_01.md) for plans, comparisons, failures and remaining risks. The item ledger below includes overlapping work.
@@ -229,9 +229,9 @@ The fixed-seed stop replay agrees byte for byte up to the first requested stop i
 
 ## Stage timing checkpoint
 
-The two 1M batch targets coincide at B1 under the capacity substitution in the speed skill. At 1,048,576 tokens, 8 replicated DSA layers × (544 bytes of K/V plus 256 bytes of index keys) require 6.25 GiB per chip per sequence before guard pages. Job 1797600720 had 343,058,432 bytes left at B1. Two independent users need an additional 6.25 GiB. Neither B16 nor B2 fits this pool. The 1M decode benchmark uses additional guard rows to loop the final position without overwriting existing KV. The head in 1797608784 uses BFP8_B. The cold prompt at 3a7444a89e uses BFP8_B head. Its uninterrupted final logits match the synchronized replay exactly. The latter adds 6.327 s in aggregate. The slowest layer type is DSA at 261.400 s against the 8.952 s FPU floor. Shorter points below use BF16 KV.
+The two 1M batch targets coincide at B1 under the capacity substitution in the speed skill. At 1,048,576 tokens, 8 replicated DSA layers × (544 bytes of K/V plus 256 bytes of index keys) require 6.25 GiB per chip per sequence before guard pages. Job 1797600720 had 343,058,432 bytes left at B1. Two independent users need an additional 6.25 GiB. Neither B16 nor B2 fits this pool. The 1M decode benchmark uses additional guard rows to loop the final position without overwriting existing KV. The head in 1797618726 uses BFP8_B. XOR page order keeps each position associated with the same values. The cold prompt at 3a7444a89e uses BFP8_B head. Its uninterrupted final logits match the synchronized replay exactly. The latter adds 6.327 s in aggregate. The slowest layer type is DSA at 261.400 s against the 8.952 s FPU floor. Shorter points below use BF16 KV.
 
-The short samples use independent checkpoints. B16 has paired GDP schedule 97, six weight buffers and state VC assignment 5. B1 has BFP8_B shared W1 and read channel assignment 2. The prompt uses overlapping projections at window boundaries, four local index pages and compact suffix splitting, with BF16 KV, five-reader GDP and VC1 expert reads. All three use 1088-byte routed weight tiles. The two long cases use 1088-byte tiles and the compact cache. The cost of isolated stage probes is included in the signed residual below each table.
+The short samples use independent checkpoints. B16 has paired GDP schedule 97, six weight buffers and state VC assignment 5. B1 has BFP8_B shared W1 and read channel assignment 2. The prompt uses overlapping projections at window boundaries, four local index pages and compact suffix splitting, with BF16 KV, five-reader GDP and VC1 expert reads. The short decode runs use 1088-byte routed weight tiles. Prompt job 1797617933 uses 896-byte split tiles, two fidelity passes per plane and equal group assignment. The two long cases use 1088-byte tiles and the compact cache. The cost of isolated stage probes is included in the signed residual below each table.
 
 ## 1797614676-64914bdc1e
 
@@ -349,7 +349,7 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 | Unassigned difference | 0.000000 | 0.006170 | +0.006170 | — |
 | Uninterrupted | 5.142118 | 7.220100 | +2.077982 | 71.22% |
 
-## 1797614392-5582b3494c
+## 1797617933-e531c02ea8
 
 FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements.
 
@@ -357,40 +357,40 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.000129 | +0.000129 | — |
-| GDP | 0.000830 | 0.015788 | +0.014958 | 5.26% |
-| DSA | 0.000134 | 0.003168 | +0.003034 | 4.24% |
-| Dense | 0.000127 | 0.001704 | +0.001577 | 7.46% |
-| MoE | 0.001335 | 0.043748 | +0.042414 | 3.05% |
+| Embedding | 0.000000 | 0.000131 | +0.000131 | — |
+| GDP | 0.000830 | 0.015626 | +0.014796 | 5.31% |
+| DSA | 0.000134 | 0.003180 | +0.003045 | 4.23% |
+| Dense | 0.000127 | 0.001731 | +0.001604 | 7.34% |
+| MoE | 0.001335 | 0.042262 | +0.040927 | 3.16% |
 | Head | 0.000003 | 0.000530 | +0.000527 | 0.50% |
-| Unassigned difference | 0.000000 | -0.002055 | -0.002055 | — |
-| Uninterrupted | 0.002429 | 0.063013 | +0.060584 | 3.85% |
+| Unassigned difference | 0.000000 | -0.005972 | -0.005972 | — |
+| Uninterrupted | 0.002429 | 0.057487 | +0.055058 | 4.22% |
 
 ### Cold prompt 4096
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.001951 | +0.001951 | — |
-| GDP | 0.026564 | 0.126417 | +0.099853 | 21.01% |
-| DSA | 0.005683 | 0.075707 | +0.070024 | 7.51% |
-| Dense | 0.004067 | 0.015790 | +0.011723 | 25.76% |
-| MoE | 0.042706 | 0.290991 | +0.248285 | 14.68% |
-| Head | 0.000003 | 0.000532 | +0.000529 | 0.50% |
-| Unassigned difference | 0.000000 | -0.006635 | -0.006635 | — |
-| Uninterrupted | 0.079022 | 0.504752 | +0.425730 | 15.66% |
+| Embedding | 0.000000 | 0.001996 | +0.001996 | — |
+| GDP | 0.026564 | 0.128403 | +0.101839 | 20.69% |
+| DSA | 0.005683 | 0.075473 | +0.069790 | 7.53% |
+| Dense | 0.004067 | 0.016424 | +0.012357 | 24.76% |
+| MoE | 0.042706 | 0.274079 | +0.231373 | 15.58% |
+| Head | 0.000003 | 0.000604 | +0.000602 | 0.44% |
+| Unassigned difference | 0.000000 | -0.007962 | -0.007962 | — |
+| Uninterrupted | 0.079022 | 0.489017 | +0.409995 | 16.16% |
 
 ### Cold prompt 32768
 
 | Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000000 | 0.015997 | +0.015997 | — |
-| GDP | 0.212511 | 1.016438 | +0.803927 | 20.91% |
-| DSA | 0.055148 | 0.922434 | +0.867287 | 5.98% |
-| Dense | 0.032538 | 0.127718 | +0.095180 | 25.48% |
-| MoE | 0.341645 | 2.338096 | +1.996451 | 14.61% |
-| Head | 0.000003 | 0.000540 | +0.000537 | 0.49% |
-| Unassigned difference | 0.000000 | 0.081472 | +0.081472 | — |
-| Uninterrupted | 0.641845 | 4.502696 | +3.860852 | 14.25% |
+| Embedding | 0.000000 | 0.017427 | +0.017427 | — |
+| GDP | 0.212511 | 1.039195 | +0.826683 | 20.45% |
+| DSA | 0.055148 | 0.925457 | +0.870309 | 5.96% |
+| Dense | 0.032538 | 0.129857 | +0.097320 | 25.06% |
+| MoE | 0.341645 | 2.215756 | +1.874111 | 15.42% |
+| Head | 0.000003 | 0.000580 | +0.000577 | 0.46% |
+| Unassigned difference | 0.000000 | -0.102146 | -0.102146 | — |
+| Uninterrupted | 0.641845 | 4.226126 | +3.584282 | 15.19% |
 
 ### Extension from a cached prefix
 
@@ -398,16 +398,16 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 
 | Prefix | New | Expert reads | FPU | DRAM min | DRAM disjoint | Measured | Utilization |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 4096 | 128 | 6644 | 2.491 | 26.077 | 26.110 | 64.184 | 40.63% |
-| 4096 | 512 | 9495 | 9.956 | 35.387 | 35.420 | 114.109 | 31.01% |
-| 4096 | 2048 | 11979 | 39.837 | 43.513 | 43.546 | 291.227 | 14.94% |
-| 4096 | 4096 | 12602 | 79.728 | 45.572 | 45.604 | 526.221 | 15.15% |
-| 32768 | 128 | 6944 | 2.540 | 27.171 | 27.662 | 78.105 | 34.79% |
-| 32768 | 512 | 10351 | 10.154 | 38.296 | 38.787 | 155.096 | 24.69% |
-| 32768 | 2048 | 12057 | 40.628 | 43.883 | 44.374 | 409.783 | 10.71% |
-| 32768 | 4096 | 12623 | 81.310 | 45.755 | 46.246 | 741.858 | 10.96% |
+| 4096 | 128 | 6643 | 2.491 | 22.247 | 22.280 | 63.991 | 34.77% |
+| 4096 | 512 | 9506 | 9.956 | 29.948 | 29.981 | 110.946 | 26.99% |
+| 4096 | 2048 | 11966 | 39.837 | 36.579 | 36.611 | 278.433 | 14.31% |
+| 4096 | 4096 | 12586 | 79.728 | 38.270 | 38.303 | 508.715 | 15.67% |
+| 32768 | 128 | 6920 | 2.540 | 23.107 | 23.598 | 71.826 | 32.17% |
+| 32768 | 512 | 10350 | 10.154 | 32.331 | 32.823 | 138.258 | 23.38% |
+| 32768 | 2048 | 12027 | 40.628 | 36.857 | 37.349 | 375.970 | 10.81% |
+| 32768 | 4096 | 12615 | 81.310 | 38.462 | 38.954 | 699.187 | 11.63% |
 
-## 1797608784-c3083cee13
+## 1797618726-f5bfdc0059
 
 DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded.
 
@@ -415,28 +415,28 @@ DRAM floors count actual expert unions. Layer durations are start-to-start on a 
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006876 | +0.006864 | 0.17% |
-| GDP | 1.942562 | 2.741658 | +0.799096 | 70.85% |
-| DSA | 1.373855 | 3.868761 | +2.494906 | 35.51% |
-| Dense | 0.294960 | 0.368373 | +0.073413 | 80.07% |
-| MoE | 2.291044 | 3.108662 | +0.817618 | 73.70% |
-| Head | 0.417804 | 0.520573 | +0.102769 | 80.26% |
-| Unassigned difference | 0.000000 | 0.028096 | +0.028096 | — |
-| Uninterrupted | 6.320237 | 10.643000 | +4.322763 | 59.38% |
+| Embedding | 0.000012 | 0.008055 | +0.008043 | 0.15% |
+| GDP | 1.942562 | 2.770032 | +0.827470 | 70.13% |
+| DSA | 1.373855 | 3.101311 | +1.727456 | 44.30% |
+| Dense | 0.294960 | 0.368226 | +0.073266 | 80.10% |
+| MoE | 2.291044 | 2.939847 | +0.648803 | 77.93% |
+| Head | 0.417804 | 0.522291 | +0.104487 | 79.99% |
+| Unassigned difference | 0.000000 | 0.033437 | +0.033437 | — |
+| Uninterrupted | 6.320237 | 9.743200 | +3.422963 | 64.87% |
 
 ### feedback B1 C1048576, 10.00 experts per layer
 
 | Stage | Floor (ms) | Measured (ms) | Gap (ms) | Utilization |
 |---|---:|---:|---:|---:|
-| Embedding | 0.000012 | 0.006876 | +0.006864 | 0.17% |
-| GDP | 1.942562 | 2.741199 | +0.798637 | 70.87% |
-| DSA | 1.373855 | 3.895311 | +2.521456 | 35.27% |
-| Dense | 0.294960 | 0.368242 | +0.073282 | 80.10% |
-| MoE | 2.291044 | 3.109119 | +0.818075 | 73.69% |
-| Head | 0.417804 | 0.520573 | +0.102769 | 80.26% |
-| Isolated sampling | 0.000000 | 0.041069 | +0.041069 | — |
-| Unassigned difference | 0.000000 | 0.004112 | +0.004112 | — |
-| Uninterrupted | 6.320237 | 10.686500 | +4.366263 | 59.14% |
+| Embedding | 0.000012 | 0.008055 | +0.008043 | 0.15% |
+| GDP | 1.942562 | 2.768377 | +0.825815 | 70.17% |
+| DSA | 1.373855 | 3.124855 | +1.751000 | 43.97% |
+| Dense | 0.294960 | 0.368169 | +0.073209 | 80.12% |
+| MoE | 2.291044 | 2.939704 | +0.648660 | 77.93% |
+| Head | 0.417804 | 0.522291 | +0.104487 | 79.99% |
+| Isolated sampling | 0.000000 | 0.040865 | +0.040865 | — |
+| Unassigned difference | 0.000000 | 0.006184 | +0.006184 | — |
+| Uninterrupted | 6.320237 | 9.778500 | +3.458263 | 64.63% |
 
 ## 1797600720-3a7444a89e
 
@@ -468,27 +468,27 @@ The two DRAM times assume maximum and minimum overlap among previously cached KV
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 18:45:25 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1116 completed attempts, including 121 nonzero exits. See entries [1–800](device_jobs.csv), 801–1116 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 18:56:17 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. The board log covers all 1120 completed attempts, including 122 nonzero exits. See entries [1–800](device_jobs.csv), 801–1120 in `device_jobs_02.csv` (local). Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$1,671.0468 API-equivalent · 3,113,834,866 tokens
+$1,681.7486 API-equivalent · 3,133,374,308 tokens
 
-17.5607 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+17.7417 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 3105416817 | 3079177887 | 0 | 5721710 | 3111138527 | 1670.4510 | 87.3069 |
+| gpt-6.3-astra | 3124918356 | 3098497184 | 0 | 5759613 | 3130677969 | 1681.1528 | 88.1856 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 3108094376 | 3081781619 | 0 | 5740490 | 3113834866 | 1671.0468 | 17.5607 |
+| Total (elapsed) | 3127595915 | 3101100916 | 0 | 5778393 | 3133374308 | 1681.7486 | 17.7417 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 1170769718 | 1161387618 | 0 | 1766996 | 1172536714 | 610.2917 | 17.5607 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 504348701 | 499756622 | 0 | 1022545 | 505371246 | 277.5411 | 17.2889 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 699897646 | 693993308 | 0 | 1390233 | 701287879 | 380.4413 | 17.5492 |
+| main | 1181748814 | 1172250020 | 0 | 1787838 | 1183536652 | 616.4039 | 17.7417 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 505003889 | 500407673 | 0 | 1023099 | 506026988 | 277.8568 | 17.5574 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 705031109 | 699110690 | 0 | 1395261 | 706426370 | 382.8181 | 17.6182 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 730400752 | 724040339 | 0 | 1541936 | 731942688 | 402.1769 | 17.3833 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.5247 |
-| Total (elapsed) | 3108094376 | 3081781619 | 0 | 5740490 | 3113834866 | 1671.0468 | 17.5607 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 733134544 | 726728801 | 0 | 1553415 | 734687959 | 404.0741 | 17.5916 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 17.6767 |
+| Total (elapsed) | 3127595915 | 3101100916 | 0 | 5778393 | 3133374308 | 1681.7486 | 17.7417 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -992,8 +992,13 @@ $1,671.0468 API-equivalent · 3,113,834,866 tokens
 | Batch two or four index pages per read barrier at 1M | 10660121 | 10556117 | 0 | 17521 | 10677642 | 5.7553 | 0.0547 |
 | Qualify protected shared W1 plus GDP on eight HTTP points | 4365543 | 4336930 | 0 | 6533 | 4372076 | 2.2250 | 0.0171 |
 | Group shared neurons by scale to reduce rounding loss | 6847186 | 6770283 | 0 | 14489 | 6861675 | 3.9029 | 0.0525 |
-| Minimize shared projection error per BFP8 block | 602902 | 596426 | 0 | 3049 | 605951 | 0.4123 | 0.0096 |
-| Total (elapsed) | 3108094376 | 3081781619 | 0 | 5740490 | 3113834866 | 1671.0468 | 17.5607 |
+| Minimize shared projection error per BFP8 block | 3752393 | 3717247 | 0 | 8632 | 3761025 | 2.1133 | 0.0326 |
+| Verify launch and direct-generator precision settings | 1629610 | 1614973 | 0 | 2890 | 1632500 | 0.8787 | 0.0193 |
+| Check norm-sorted shared W1 with the served teacher adapter | 4195006 | 4159210 | 0 | 4654 | 4199660 | 2.1362 | 0.0265 |
+| Overlap shortcut projection with its next input tile | 2312399 | 2292707 | 0 | 5213 | 2317612 | 1.2831 | 0.0399 |
+| Bound non-compute time in 16-user sparse attention | 6882895 | 6810142 | 0 | 16265 | 6899160 | 3.9567 | 0.0605 |
+| Refresh measured checkpoints and reconcile trace configurations | 1332138 | 1321444 | 0 | 3298 | 1335436 | 0.7460 | 0.0118 |
+| Total (elapsed) | 3127595915 | 3101100916 | 0 | 5778393 | 3133374308 | 1681.7486 | 17.7417 |
 <!-- cost-end -->
 
 ## Experiments from 11:30 UTC
@@ -1825,3 +1830,7 @@ Estimate 0.13 h. In 1797619392 L5 gate routing completes by 1700 µs, last group
 1797619802 B16 single-plane input groups four-pass 22.969/24.126 ms sampled at C4096/32768. Versus 22.979/24.092 in 1797614676 this alone does not help. Two-pass comparison pending. 1797619924 --pilot-bins JIT aborted at sfpi_classes.h:118 on an SFPU spill. The board wrapper automatically reset four chips after the unclean exit. Diagnose in isolation.
 
 18:54 UTC. KV and logit pipeline implementation 0.024 h. One control bit adds 32 KiB per active worker, one issues QK after each K/V stripe while holding all four for PV, one sends each logit stripe as soon as QK produces it and retains all four sources through the write barrier. Last QK time includes any earlier send work. No comparison thresholds changed. 1797619924 failed because the four helper functions returned SFPU vectors across a non-inlined call. Force inline and retest. Isolated links at -Os, -O2, -O3 pass (estimate 0.08 h, actual 0.018 h).
+
+18:56 UTC. Verified cb_wait_front cumulative waits against tt_metal/hw/inc/api/dataflow/dataflow_api.h. CPU tests covered asynchronous buffers for all eight controls plus all 2049 possible valid lengths and the inactive-row finite-softmax case (0.022 h). Earlier 1797617854 BF16 history lookahead with 13 active and three inactive users, 15 exact checks. At 8192, 0/4/8/12/16 pages took 228.857/228.325/231.930/234.559/242.318 µs. At 4096, 216.361–216.889 µs. Do not enable unless 32768 benefits. Normal operation resumed at 18:54:11 after the unclean exit.
+
+Stage update 0.02 h estimated, 0.014 h elapsed. Reported prompt tables now include split weights and the million-token sampled run uses XOR page order. The prior checkpoints remain in 9bb2c28cf87. Recomputed the stage totals from prompt trials and cumulative profile events. 1797617933 saves 0.277 s vs 1797614392 at T32768. Both used BF16 KV.
