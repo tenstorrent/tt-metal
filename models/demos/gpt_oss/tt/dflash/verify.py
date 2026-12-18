@@ -154,9 +154,6 @@ class FusedVerify:
         boundary_slots=None,
         partial_pages=None,
         alias=None,
-        ba_shared_mask_lib=False,
-        own_partial=False,
-        act_dram=False,
     ):
         """model: the fused-decode gpt-oss Model (one user); page_table: its [1, blocks] INT32 page table (torch);
         kv_cache: per layer [k_cache, v_cache]. users = 2 (rows = 8): two users side by side, rows 0-3 user 0's block
@@ -167,10 +164,8 @@ class FusedVerify:
         copies (balanced down streams, LM heads) and boundary partial this one reads (r1x: of the same rows, then its
         DecodeBoundary too; 16 rows: the 8-row verify, whose partial must hold partial_pages >= 16 rows' pages).
         boundary_slots: shared boundary receive slots (fused_decode/boundary.py shared_helper_slots); partial_pages: a
-        larger boundary partial (the 8-row verify's, which the 16-row one then shares). ba_shared_mask_lib (DFLASH_B2_R8):
-        the block attention's mask library from BlockAttention's per-mesh shared one (fixed contents)."""
-        # (DFLASH_B2_R8: users = 2, rows = 16: two users of 8 rows, host acceptance like the 16-row lookup verify)
-        assert users in (1, 2) and (users == 1 or rows in (8, 16)), "two users of 4 or 8 rows"
+        larger boundary partial (the 8-row verify's, which the 16-row one then shares)."""
+        assert users in (1, 2) and (users == 1 or rows == 8), "two users of 4 rows"
         assert rows != 16 or not os.environ.get("DFLASH_CUT"), "16 rows: no DFLASH_CUT"
         self.U = users
         self.model = model
@@ -329,7 +324,6 @@ class FusedVerify:
             S,
             tt_users=users == 2,
             tq2=b1_ba3,
-            shared_mask_lib=ba_shared_mask_lib,
         )
         if M == 4 and users == 1 and __import__("os").environ.get("DFLASH_B1ATT", "0") == "1":
             # (img_b1att) DFLASH_B1ATT=1: the 4-row verify's block attention runs the pipelined fixed-reference loop
@@ -450,14 +444,12 @@ class FusedVerify:
         )
         self.pages = rowtile_pages(H, M)
         # (r1x share: the residual scratch, 46 KB on the boundary core, the lowest resident buffer there)
-        if (
-            share is not None and M == 16 and not own_partial
-        ):  # (DFLASH_B1_K15: the 8-row verify's partial, 16 rows' pages)
+        if share is not None and M == 16:  # (DFLASH_B1_K15: the 8-row verify's partial, 16 rows' pages)
             assert share.partial_pages >= self.pages, "share: the 8-row verify needs partial_pages"
         self.partial_pages = max(partial_pages or 0, self.pages)
         self.partial = (
             share.partial
-            if share is not None and not own_partial
+            if share is not None
             else ttnn.from_torch(
                 torch.zeros(flat_shape(H, self.partial_pages)),
                 dtype=ttnn.bfloat16,
@@ -468,10 +460,7 @@ class FusedVerify:
             )
         )
         self.union, self.weights = union_buffers(mesh, M)
-        # (act_dram, DFLASH_B2_R8: the 16-row two-user verify's activations in DRAM, no resident L1)
-        self.act = act_buffer(
-            mesh, inter_pad, M, memory_config=ttnn.DRAM_MEMORY_CONFIG if act_dram else ttnn.L1_MEMORY_CONFIG
-        )
+        self.act = act_buffer(mesh, inter_pad, M)
         self.lists1 = ttnn.from_torch(  # the BFP4 stage's per-core top-K lists
             torch.zeros(len(self.lm_head.assignments) * M, LM_PRESCREEN * 2, dtype=torch.int32),
             dtype=ttnn.uint32,

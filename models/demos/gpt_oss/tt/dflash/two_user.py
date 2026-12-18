@@ -10,16 +10,7 @@ the device like the one-user runner's.
 
 A user's drafter state lives in the drafter's caches, reached through the drafter page table (a ring of RING blocks per
 user, as in dflash/vllm_batched.py), so switching users is pointing the drafter at that user's page table and input
-tensors (the programs take their buffers' addresses as runtime arguments).
-
-DFLASH_B2_R8=1 also builds the 8-rows-per-user round (round_pass_r8): both users' draft passes write their whole
-[last, d1 .. d7] blocks into a 16-row verify (FusedVerify users=2, rows=16: rows 0-7 user 0, 8-15 user 1), then each
-user's drafter context pass over its 8 rows (two 8-row context buffers, set_context_halves). The 16-row merge has no
-device acceptance (as the 16-row lookup verify): the host reads [16 block tokens, 16 argmaxes], decides each user's
-acceptance and writes the next round's inputs (set_round_r8), including the context positions of all 8 rows (the rows
-past the accepted length sit past every later drafter bound until accepted rows overwrite them). With the 16-row lookup
-verify built (DFLASH_B1_LOOK16 / DFLASH_B1_K15) the 16-row two-user verify is a view of it (its buffers, no new resident
-L1; DFLASH_B2_R8_OWN=1: its own buffers instead)."""
+tensors (the programs take their buffers' addresses as runtime arguments)."""
 
 import os
 import time
@@ -39,7 +30,6 @@ NAMES = ("t_toks", "t_pos", "t_rot", "t_bound", "t_cpos", "t_crot")
 # (DFLASH_B2_JOINT) one drafter pass for both users: rows 4 u .. 4 u + 3 = user u's 4-row block (dflash/fused_draft.py)
 JOINT = os.environ.get("DFLASH_B2_JOINT", "0") == "1"
 R = 4  # verify rows per user
-R8_ROWS = 8  # (DFLASH_B2_R8) verify rows per user of the 16-row round
 
 
 class TwoUserRunner:
@@ -87,107 +77,7 @@ class TwoUserRunner:
         self.v2.accept = (d.mask_token_id, [self.v2.pos] + [self.inp[u][k] for u in range(2) for k in NAMES]
                           + ([self.jinp[k] for k in NAMES[:4]] if self.jinp is not None else []), d.block)  # fmt: skip
         self.trace = None
-        self.tlook8 = {}  # (DFLASH_B2_R8_LOOK) mask -> trace of round_pass_r8_look
         self.tlook = {}  # (DFLASH_B2_LOOK) (user 0 lookup, user 1 lookup) -> trace of round_pass_look
-        self.v8 = self.ctx_b = self.trace8 = None  # (DFLASH_B2_R8)
-        self.r8_view = False
-        self.dead = None
-
-    def build_r8(self):
-        """(DFLASH_B2_R8) build the 16-row two-user verify with all its L1 in dead space (after the 8-row two-user
-        verify's sharing and compile pass, so every dead-space owner is a settled resident buffer), compile it."""
-        mesh = self.r.model.mesh_device
-        if True:
-            low0 = mesh.lowest_occupied_compute_l1_address()
-            from .deadspace import DeadSpace, leftover
-
-            self.dead = DeadSpace(mesh)
-            before = self.dead.live()
-            with self.dead.capture("r8 verify"):
-                self._init_r8()
-            new = set(self.dead.live()) - set(before)
-            n_tree = self.dead.relocate_tree([self, self.r], new, "r8 verify (tree)")
-            low1 = mesh.lowest_occupied_compute_l1_address()
-            from loguru import logger
-
-            logger.info(f"gpt-oss batched DFlash: DFLASH_B2_R8 tree relocation moved {n_tree}; left after build: "
-                        f"{leftover(self.dead, before)}")  # fmt: skip
-            self._r8_before = before
-
-            logger.info(f"gpt-oss batched DFlash: DFLASH_B2_R8 16-row two-user verify: {self.dead.moved} L1 buffers in "
-                        f"dead space, kept {self.dead.kept}, lowest resident L1 {low0} -> {low1}")  # fmt: skip
-            self._r8_low = (low0, low1)
-
-    def first_pass_r8(self):
-        """(DFLASH_B2_R8) the 16-row round's first (eager) pass, after its inputs are seeded: compiles it, its lazily
-        built L1 buffers into dead space too; checks the resident L1 floor did not move."""
-        mesh = self.r.model.mesh_device
-        low0, low1 = self._r8_low
-        from loguru import logger
-
-        if True:
-            from .deadspace import leftover
-
-            snap = self.dead.live()
-            with self.dead.capture("r8 first pass"):
-                self.round_pass_r8()  # (compiles it, its lazily built buffers into dead space too)
-            ttnn.synchronize_device(mesh)
-            new = set(self.dead.live()) - set(snap)
-            n_tree = self.dead.relocate_tree([self, self.r], new, "r8 first pass (tree)")
-            logger.info(f"gpt-oss batched DFlash: DFLASH_B2_R8 first pass tree relocation moved {n_tree}; left: "
-                        f"{leftover(self.dead, self._r8_before)}")  # fmt: skip
-            low2 = mesh.lowest_occupied_compute_l1_address()
-            logger.info(f"gpt-oss batched DFlash: DFLASH_B2_R8 after its first pass: {self.dead.moved} in dead space, "
-                        f"kept {self.dead.kept}, lowest resident L1 {low2}, owners {self.dead.check()}")  # fmt: skip
-            assert (
-                low2 == low0 or os.environ.get("DFLASH_B2_R8_LOWOK") == "1"
-            ), f"DFLASH_B2_R8 lowered the resident L1 floor {low0} -> {low1} -> {low2} (prefill configs would change)"
-
-    def _init_r8(self):
-        """(DFLASH_B2_R8) the 16-row two-user verify: its own FusedVerify (rows 16, users 2) sharing the 8-row verify's
-        weights and mask library, with its own boundary, partial and receive slots (all placed in dead L1 by the
-        caller), and a second drafter context buffer for user 1."""
-        r, d = self.r, self.r.draft
-        assert d.block == R8_ROWS, "DFLASH_B2_R8: the drafter drafts 8-row blocks"
-        mesh = r.model.mesh_device
-        rep = ttnn.ReplicateTensorToMesh(mesh)
-        from .block_attention import BlockAttention
-
-        BlockAttention._shared_mask_libs.setdefault(id(mesh), r.verify.block_attn.mask_lib)
-        # receive slots: views at the 8-row verify boundary's slot addresses (its helpers (0..3, 2) hold the same
-        # ring x 6 pages per core; the 16-row helpers (0..2, 4..8, 2) share them where they overlap, the two boundaries
-        # never run at once, and on the other helpers that range is dead)
-        from ..fused_decode.boundary import shared_helper_slots
-        from .verify import LOOK16_HELPERS
-
-        b8 = r.verify.boundary
-        if self.dead is not None:
-            self.dead.pause = True
-        slots = shared_helper_slots(mesh, r.model.hf_config.hidden_size, LOOK16_HELPERS, mesh.shape[1], 6)
-        if self.dead is not None:
-            self.dead.pause = False
-        for name, t in list(slots.items()):
-            own = b8.sites[name][0]
-            assert tuple(own.memory_config().shard_spec.shape) == tuple(t.memory_config().shard_spec.shape), (
-                "DFLASH_B2_R8: 8-row boundary slot shard differs",
-                own.memory_config().shard_spec.shape,
-            )
-            sz = int(t.memory_config().shard_spec.shape[0]) * int(t.memory_config().shard_spec.shape[1]) * 2
-            v_ = view_at(t, own.buffer_address())
-            ttnn.copy_host_to_device_tensor(t.cpu(), v_)
-            ttnn.deallocate(t)
-            if self.dead is not None:
-                self.dead.reserve({h for h in LOOK16_HELPERS}, own.buffer_address(), sz)
-            slots[name] = v_
-        v = FusedVerify(r.model, r.page_table, r.verify.kv_cache, rows=2 * R8_ROWS, capture_layers=d.target_layer_ids,
-                        users=2, share=r.verify, ba_shared_mask_lib=True, own_partial=True, boundary_slots=slots,
-                        act_dram=os.environ.get("DFLASH_B2_R8_ACT_L1", "0") != "1")  # fmt: skip
-        buf = r.fused.ctx_buf
-        self.ctx_b = ttnn.from_torch(torch.zeros(list(buf.shape)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                     device=mesh, memory_config=buf.memory_config(), mesh_mapper=rep)  # fmt: skip
-        v.set_context_halves(buf, self.ctx_b, r.fused.ctx_split)
-        assert v.M == 2 * R8_ROWS and v.U == 2 and v.accept is None
-        self.v8 = v
 
     @staticmethod
     def _joint_rows(rows2, n):
@@ -275,92 +165,6 @@ class TwoUserRunner:
         self.set_target_tables(page_tables)
         self.set_round(lasts, starts)
 
-    def set_target_tables_r8(self, page_tables):
-        """(DFLASH_B2_R8) the 16-row verify's page-table rows: user u's target row at rows 8 u .. 8 u + 7."""
-        v = self.v8
-        pt = torch.stack([page_tables[r // R8_ROWS].reshape(-1).int() for r in range(v.M)])
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt, dtype=ttnn.int32, mesh_mapper=ttnn.ReplicateTensorToMesh(v.mesh)),
-                                        v.page_table)  # fmt: skip
-
-    def set_round_r8(self, lasts, starts):
-        """(DFLASH_B2_R8) a 16-row round's inputs, all from the host (no device acceptance): user u's drafter block
-        [lasts[u], mask ..] at positions starts[u] .. starts[u] + 7, its context pass over the same 8 positions, and the
-        verify rows' positions. 13 host writes (set_round: 9)."""
-        d, v = self.r.draft, self.v8
-        B, ROWS = d.block, int(self.base["t_toks"].shape[-1])
-        for u in range(2):
-            blk = [starts[u] + i for i in range(B)]
-            t = self.inp[u]
-            vals = {
-                "t_toks": [lasts[u]] + [d.mask_token_id] * (ROWS - 1),
-                "t_pos": blk + [-1] * (ROWS - B),
-                "t_rot": blk + [0] * (ROWS - B),
-                "t_bound": [starts[u] + B - 1] * B + [-1] * (ROWS - B),
-            }
-            host = {k: d._host_rows(x, t[k].dtype, tuple(t[k].shape)) for k, x in vals.items()}
-            # the context positions / RoPE rows equal the block's (same dtype and shape: one host tensor each)
-            assert t["t_cpos"].dtype == t["t_pos"].dtype and tuple(t["t_cpos"].shape) == tuple(t["t_pos"].shape)
-            assert t["t_crot"].dtype == t["t_rot"].dtype and tuple(t["t_crot"].shape) == tuple(t["t_rot"].shape)
-            host["t_cpos"], host["t_crot"] = host["t_pos"], host["t_rot"]
-            for k, h in host.items():
-                ttnn.copy_host_to_device_tensor(h, t[k])
-        pos = torch.tensor([starts[r // R8_ROWS] + r % R8_ROWS for r in range(v.M)], dtype=torch.int32)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos, dtype=ttnn.int32, mesh_mapper=ttnn.ReplicateTensorToMesh(v.mesh)),
-                                        v.pos)  # fmt: skip
-
-    def round_pass_r8(self):
-        """(DFLASH_B2_R8) both users' draft passes (8 rows each into the 16-row verify's token input), the 16-row verify
-        (its argmax merge: [16 block tokens, 16 argmaxes], host acceptance), the 8-row pad of the shared boundary
-        partial zeroed (as after the 16-row lookup verify), then each user's drafter context pass over its 8 rows."""
-        r, f, v = self.r, self.r.fused, self.v8
-        for u in range(2):
-            self.use(u)
-            f.forward(tokens_out=v.tokens, out_rows=R8_ROWS, out_off=R8_ROWS * u)
-        self.use(None)
-        v.forward()
-        r._zero_partial(device=True)
-        keep = f.ctx_buf
-        try:
-            for u in range(2):
-                self.use(u)
-                f.ctx_buf = self.ctx_b if u else keep
-                f.context()
-        finally:
-            f.ctx_buf = keep
-            self.use(None)
-
-    def round_pass_r8_look(self, mask):
-        """(DFLASH_B2_R8_LOOK) round_pass_r8 where user u with mask[u] verifies host-written lookup tokens
-        (set_look_tokens_r8: [anchor, 7 lookup tokens] in its 8 verify rows) and skips its draft pass."""
-        r, f, v = self.r, self.r.fused, self.v8
-        for u in range(2):
-            if not mask[u]:
-                self.use(u)
-                f.forward(tokens_out=v.tokens, out_rows=R8_ROWS, out_off=R8_ROWS * u)
-        self.use(None)
-        v.forward()
-        r._zero_partial(device=True)
-        keep = f.ctx_buf
-        try:
-            for u in range(2):
-                self.use(u)
-                f.ctx_buf = self.ctx_b if u else keep
-                f.context()
-        finally:
-            f.ctx_buf = keep
-            self.use(None)
-
-    def set_look_tokens_r8(self, block):
-        """(DFLASH_B2_R8_LOOK) all 16 verify-input tokens from the host (a drafted user's rows are rewritten by its
-        draft pass)."""
-        t = ttnn.from_torch(
-            torch.tensor(block, dtype=torch.int32).reshape(1, -1),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.v8.mesh),
-        )
-        ttnn.copy_host_to_device_tensor(t, self.v8.tokens)
-
     def _lev_params(self):
         """(DFLASH_SAMPLE_LEV) the two-user verify's sampling parameters (user u's at words 4 u ..)."""
         ag = getattr(self.v2, "argmax_gather", None)
@@ -420,35 +224,6 @@ class TwoUserRunner:
                 self.round_pass_look(m)
                 ttnn.end_trace_capture(mesh, t, cq_id=0)
                 self.tlook[m] = t
-        if self.v8 is not None:  # (DFLASH_B2_R8)
-            from loguru import logger
-
-            looks = (
-                ((True, False), (False, True), (True, True)) if os.environ.get("DFLASH_B2_R8_LOOK", "0") == "1" else ()
-            )
-            low0 = mesh.lowest_occupied_compute_l1_address()
-            ttnn.synchronize_device(mesh)
-            snap = set(self.dead.live())
-            with self.dead.capture("r8 compile"):
-                self.round_pass_r8()  # compile (lazily built buffers into dead space too)
-                for m in looks:
-                    self.round_pass_r8_look(m)
-            ttnn.synchronize_device(mesh)
-            new = set(self.dead.live()) - snap
-            n_tree = self.dead.relocate_tree([self, self.r], new, "r8 capture (tree)") if new else 0
-            low1 = mesh.lowest_occupied_compute_l1_address()
-            logger.info(f"gpt-oss batched DFlash: DFLASH_B2_R8 capture compile: {len(new)} new L1 buffers, tree moved "
-                        f"{n_tree}, lowest resident L1 {low0} -> {low1}")  # fmt: skip
-            self.trace8 = ttnn.begin_trace_capture(mesh, cq_id=0)
-            self.round_pass_r8()
-            ttnn.end_trace_capture(mesh, self.trace8, cq_id=0)
-            if looks:
-                for m in looks:
-                    t = ttnn.begin_trace_capture(mesh, cq_id=0)
-                    self.round_pass_r8_look(m)
-                    ttnn.end_trace_capture(mesh, t, cq_id=0)
-                    self.tlook8[m] = t
-
     def release(self):
         if self.trace is not None:
             ttnn.synchronize_device(self.r.model.mesh_device)
@@ -459,16 +234,6 @@ class TwoUserRunner:
             for t in self.tlook.values():
                 ttnn.release_trace(self.r.model.mesh_device, t)
         self.tlook = {}
-        if self.trace8 is not None:
-            ttnn.synchronize_device(self.r.model.mesh_device)
-            ttnn.release_trace(self.r.model.mesh_device, self.trace8)
-        self.trace8 = None
-        if getattr(self, "tlook8", None):
-            ttnn.synchronize_device(self.r.model.mesh_device)
-            for t in self.tlook8.values():
-                ttnn.release_trace(self.r.model.mesh_device, t)
-        self.tlook8 = {}
-
     @staticmethod
     def accepted(block, post, R=R):
         """Per user: the round's new tokens (accepted drafts + the target's next token)."""
@@ -480,40 +245,6 @@ class TwoUserRunner:
                 k += 1
             out.append(d[:k] + [p[k]])
         return out
-
-    def generate_r8(self, page_tables, lasts, starts, max_new_tokens):
-        """(DFLASH_B2_R8, tests) generate with 16-row rounds only: per round the host writes the inputs, runs the round
-        (traced once captured), reads [16 block tokens, 16 argmaxes] and accepts. Returns (tokens, accepted counts,
-        wall times) like generate."""
-        assert self.v8 is not None, "DFLASH_B2_R8=1"
-        self.set_target_tables_r8(page_tables)
-        mesh = self.r.model.mesh_device
-        toks = [[lasts[0]], [lasts[1]]]
-        last, pos = list(lasts), list(starts)
-        accept, times = [], []
-        t = time.perf_counter()
-        while min(map(len, toks)) < max_new_tokens:
-            self.set_round_r8(last, pos)
-            if self.trace8 is None:
-                self.round_pass_r8()
-            else:
-                ttnn.execute_trace(mesh, self.trace8, cq_id=0, blocking=False)
-            res = ttnn.to_torch(ttnn.get_device_tensors(self.v8.result.cpu())[0]).reshape(-1).long().tolist()
-            M = self.v8.M
-            for u in range(2):
-                assert (
-                    res[R8_ROWS * u] == last[u]
-                ), f"16-row two-user round: user {u} anchor {res[R8_ROWS * u]} != {last[u]}"
-            new = self.accepted(res[:M], res[M : 2 * M], R8_ROWS)
-            for u in range(2):
-                toks[u] += new[u]
-                pos[u] += len(new[u])
-                last[u] = new[u][-1]
-            accept.append([len(n) for n in new])
-            now = time.perf_counter()
-            times.append(now - t)
-            t = now
-        return toks, accept, times
 
     def generate(self, page_tables, lasts, starts, max_new_tokens):
         """Both users' tokens (each starting with lasts[u], the prefill's next token) and per-round accepted counts and

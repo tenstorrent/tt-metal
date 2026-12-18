@@ -38,8 +38,6 @@ class DFlashRunner:
             __import__("os").environ.get("DFLASH_B1_K15", "0"),
         )
         self._look16_kw = {}
-        # (DFLASH_B2_R8: the two-user 16-row verify, dflash/two_user.py, shares them the same way)
-        b2r8 = __import__("os").environ.get("DFLASH_B2_R8", "0") == "1"
         if look16:  # (the 16-row lookup verify shares the 8-row one's boundary receive slots and partial)
             from ..fused_decode.boundary import rowtile_pages, shared_helper_slots
 

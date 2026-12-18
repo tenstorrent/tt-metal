@@ -66,7 +66,7 @@ void kernel_main() {
 // BA_DYN (DFLASH_BA_DYN, multi-user full-attention verify blocks): the users of each (kv head, tile group) share their
 // BA_DYN_N x S cores as one pool split by history length at run time (below); the writer reads the split from BA_CB_POS
 #if defined(BA_DYN) && (!defined(BA_USER_ARG) || defined(BA_TT_USERS) || defined(BA_SPEC_TREE) || defined(BA_UNIFORM) || \
-                        defined(BA_SWIN) || BA_TQ == 4 || defined(BA_TT_USER_ROWS) || defined(BA_V_NOC1))
+                        defined(BA_SWIN) || BA_TQ == 4 || defined(BA_V_NOC1))
 #error "BA_DYN: multi-user full-attention verify blocks only (no two-user, tree, uniform, sliding-window or 16-row)"
 #endif
     // BA_TQC (BA_TQ2: 2): packed Q tiles per core, NTG = BA_TQ / BA_TQC tile groups with their own cores (1: one core
@@ -114,19 +114,11 @@ void kernel_main() {
     constexpr uint32_t Tt = BA_TQ;   // packed Q tiles per kv head (M / 4, 1 for M < 4: the tile's first M row groups)
     static_assert(Tt == (M + 3) / 4 && (M == 16 || M == 8 || M <= 4));
 #ifdef BA_TT_USERS
-#if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
-    // BA_TT_USER_ROWS = 8 (DFLASH_B2_R8, M = 16): tile groups 2 u, 2 u + 1 are user u: block rows 8 u .. 8 u + 7,
-    // positions pos[8 u ..], page-table row 8 u; every tile group reads its own K / V (no leader / partner)
-    static_assert(M == 16 && Tt == 4 && TQC == 1, "two users of 8 rows");
-    constexpr uint32_t Mp = 8;  // this core's user's rows
-    constexpr bool shared = false;
-#else
     // BA_TT_USERS (DFlash two-user verify, M = 8): tile group t is user t: block rows 4 t .. 4 t + 3, positions
     // pos[4 t ..], page-table row 4 t; the tile groups read their own K / V (no leader / partner)
     static_assert(M == 8 && Tt == 2 && TQC == 1, "two users of 4 rows");
     constexpr uint32_t Mp = 4;  // this core's user's rows
     constexpr bool shared = false;
-#endif
 #else
     constexpr uint32_t Mp = M;
 #ifdef BA_NOSHARE
@@ -238,13 +230,8 @@ void kernel_main() {
     }
 #endif
 #ifdef BA_TT_USERS
-#if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
-    pos += 8 * (t / 2);  // this core's user's positions (BA_TT_USER_ROWS = 8)
-    const uint32_t pt_row = 8 * (t / 2);
-#else
     pos += 4 * t;  // this core's user's positions
     const uint32_t pt_row = 4 * t;
-#endif
 #else
     const uint32_t pt_row = user;
 #endif
@@ -282,12 +269,7 @@ void kernel_main() {
     // row group i of this core's tile is block row 4 t + i (M < 4: the rows past M take the last row's position; their
     // queries are zero and their outputs are not written)
 #ifdef BA_TT_USERS
-#if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
-    // (BA_TT_USER_ROWS = 8: this core's tile holds its user's rows 4 (t % 2) .. 4 (t % 2) + 3)
-    auto rowp = [&](uint32_t i, uint32_t tq = 0) -> int32_t { return pos[4 * (t % 2) + i]; };
-#else
     auto rowp = [&](uint32_t i, uint32_t tq = 0) -> int32_t { return pos[i]; };
-#endif
 #else
     auto rowp = [&](uint32_t i, uint32_t tq = 0) -> int32_t {
         return pos[4 * (t + tq) + i < M ? 4 * (t + tq) + i : M - 1];
@@ -297,9 +279,6 @@ void kernel_main() {
     // every row attends [lo, hi = pos[M - 1]] (the drafter; lo = 0, or hi + 1 - BA_WINDOW with a window): the last
     // chunk masked past hi (mask e = 0), with a window the first chunk before lo (mask e = 1, slice 0's chunk 0), no
     // sinks
-#if defined(BA_TT_USERS) && defined(BA_TT_USER_ROWS)
-#error "BA_UNIFORM with BA_TT_USERS: 4-row users only"
-#endif
     // (BA_TT_USERS, DFLASH_B2_JOINT: this core's user's Mp = 4 rows, pos at them; Mp = M otherwise)
     const uint32_t hi = static_cast<uint32_t>(pos[Mp - 1]);
     // pos holds hi for every row, but the block's rows (written this round) are hi + 1 - M .. hi: a group ending

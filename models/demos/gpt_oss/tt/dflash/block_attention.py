@@ -107,10 +107,9 @@ class BlockAttention:
         # Tt packed Q tiles per kv head (M < 4: one, its first M row groups real)
         self.block, self.S, self.Tt = block_size, slices, max(1, rows // 4)
         self.uniform, self.window, self.q_rows, self.swin = uniform, window, q_rows, swin
-        # (DFLASH_B2_R8: rows = 16, two users of 8 rows: tile groups 2 u, 2 u + 1 are user u, BA_TT_USER_ROWS = 8)
         assert not tt_users or (
-            rows in (8, 16) and users == 1 and (not uniform or rows == 8)
-        ), "tt_users: one 8 / 16-row block, two users (uniform: 4-row users, DFLASH_B2_JOINT)"
+            rows == 8 and users == 1
+        ), "tt_users: one 8-row block, two users of 4 rows (uniform: DFLASH_B2_JOINT)"
         self.tt_users = tt_users
         assert not tq2 or (rows == 8 and not uniform and not swin and not tt_users), "tq2: the verify's 8-row block"
         self.tq2 = tq2
@@ -441,8 +440,6 @@ class BlockAttention:
         defines += [("BA_LAND_SEM", str(LAND_SEM)), ("BA_COPY_SEM", str(COPY_SEM))]
         if self.tt_users:
             defines.append(("BA_TT_USERS", "1"))
-            if self.M == 16:  # (DFLASH_B2_R8: two users of 8 rows; M = 8 keeps the 4-row default, no define)
-                defines.append(("BA_TT_USER_ROWS", "8"))
         if self.uniform:
             defines.append(("BA_UNIFORM", "1"))
         if self.q_rows:

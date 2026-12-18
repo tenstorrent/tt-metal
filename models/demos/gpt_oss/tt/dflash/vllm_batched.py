@@ -112,17 +112,6 @@ B2_LOOK = os.environ.get("DFLASH_B2_LOOK", "0") == "1"
 # device-written next inputs (its verify pass's accept wrote them into the users' drafter inputs and its positions)
 # skips the 9 host writes of set_round. Invalidated by any other launch, a prefill, a reseed, a dropped round
 B2_DEVIN = os.environ.get("DFLASH_B2_DEVIN", "0") == "1"
-# (with DFLASH_B2) DFLASH_B2_R8=1: a two-user round may verify 8 rows per user (dflash/two_user.py round_pass_r8: both
-# users' [last, 7 drafts] in one 16-row verify, host acceptance, inputs written from the host) instead of 4, when both
-# rows' drafter acceptance EMA (_dema, tokens per round) >= DFLASH_B2_R8_T (default 4.5) and both have all 8 positions'
-# KV allocated; otherwise the 8-row two-user round. With it, two-user rounds update _dema too (a 4-row round that
-# accepts every draft counts DFLASH_B1_V4_FULL). Off by default (and then _dema is not touched by two-user rounds)
-B2_R8 = os.environ.get("DFLASH_B2_R8", "0") == "1"
-B2_R8_T = float(os.environ.get("DFLASH_B2_R8_T", "4.5"))
-# (with DFLASH_B2_R8 and DFLASH_B2_LOOK) DFLASH_B2_R8_LOOK=1: a two-user round with a lookup draft runs as a 16-row
-# round (each lookup row verifies [anchor, 7 lookup tokens]) when every row without one has _dema >= DFLASH_B2_R8_LT
-B2_R8_LOOK = os.environ.get("DFLASH_B2_R8_LOOK", "0") == "1"
-B2_R8_LT = float(os.environ.get("DFLASH_B2_R8_LT", "0"))
 # lane rounds: when the round queued ahead ends, queue the round after it at once from the inputs its acceptance
 # wrote on the device (each user's accepted drafts capped at its last allocated KV position, batched.py LANE_KCAP,
 # as the host's commit is), then read and decode the result; the host checks the guess afterwards. The early round
@@ -1442,7 +1431,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             for c in pair:
                 c.deallocate(True)
         # (DFLASH_B1_DEAD, default off) the batch-1 runner's (and two-user runner's) L1-sharded buffers go to dead space
-        # of the resident buffers before them (deadspace.py, as DFLASH_B2_R8), so they do not lower the resident L1
+        # of the resident buffers before them (deadspace.py), so they do not lower the resident L1
         # floor that the prefill ops' circular buffers must end below (the routed experts' K-blocks, SDPA chunks).
         # Prefill then gets more L1 (wider expert K blocks): its numerics change.
         self._b1_dead = None
@@ -1498,11 +1487,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             low("the two-user verify (after sharing)")
             self._seed_b2()
             self._b2.round_pass()  # (compiles it, allocates its lazily built buffers before any capture)
-            if B2_R8:  # (DFLASH_B2_R8: the 16-row two-user round too, all its L1 in dead space)
-                self._b2.build_r8()
-                self._seed_b2()
-                self._b2.first_pass_r8()
-                low("the 16-row two-user verify (dead space)")
             ttnn.synchronize_device(model.mesh_device)
             low("the two-user runner")
         if self._b1_dead is not None:
@@ -1527,15 +1511,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._b2.set_draft_tables([self._spare, self._spare])
         mask = int(self._b1.draft.mask_token_id)
         self._b2.set_round([mask, mask], [0, 0])
-        if self._b2.v8 is not None:  # (DFLASH_B2_R8: position 0 on the null KV block, the null sliding ring rows)
-            v8 = self._b2.v8
-            self._b2r8_tables = None
-            self._b2.set_target_tables_r8([zero, zero])
-            if v8.swa_page_table is not v8.page_table:
-                host = ttnn.from_torch(torch.zeros(v8.M, self._dflash_pt_width, dtype=torch.int32), dtype=ttnn.int32,
-                                       mesh_mapper=ttnn.ReplicateTensorToMesh(v8.mesh))  # fmt: skip
-                ttnn.copy_host_to_device_tensor(host, v8.swa_page_table)
-            self._b2.set_round_r8([mask, mask], [0, 0])
         self._b1_dev = None
 
     def _seed_b1(self):
@@ -2347,12 +2322,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
     def _collect_b2(self, pending):
         """{row: RetainedProposal} of a two-user round (its event already waited for)."""
-        from .two_user import R8_ROWS
         from .two_user import R as R2
 
-        r8 = bool(pending.get("r8"))  # (DFLASH_B2_R8: [16 block tokens, 16 argmaxes], 8 rows per user)
-        if r8:
-            R2 = R8_ROWS
         res = ttnn.to_torch(ttnn.get_device_tensors(pending["host"])[0]).reshape(-1).long().tolist()
         out = {}
         for s_, u in enumerate(pending["b2"]):
@@ -2368,16 +2339,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._lstat["b2a"] = self._lstat.get("b2a", 0) + a
             if u in (pending.get("look") or ()):  # (DFLASH_B2_LOOK) a lookup row's tokens
                 self._lstat["b2la"] = self._lstat.get("b2la", 0) + a
-            if r8:
-                self._lstat["b2r8a"] = self._lstat.get("b2r8a", 0) + a
-                self._lstat.setdefault("b2r8h", [0] * 9)[min(a, 8)] += 1
-            if r8 and u in (pending.get("look") or ()):
-                self._lstat["b2r8la"] = self._lstat.get("b2r8la", 0) + a
-            if B2_R8 and not (
-                r8 and u in (pending.get("look") or ())
-            ):  # (the adaptive switch's signal; a 4-row round that accepts every draft counts B1_V4_FULL)
-                self._dema[u] += 0.1 * ((B1_V4_FULL if (a >= R2 and not r8) else a) - self._dema[u])
-        if B2_DEVIN and not r8 and pending.get("seq2") is not None and pending["seq2"] == getattr(self, "_b2_seq", -1):
+        if B2_DEVIN and pending.get("seq2") is not None and pending["seq2"] == getattr(self, "_b2_seq", -1):
             self._b2_dev = tuple((u, *(int(x) for x in out[u].device_next())) for u in pending["b2"])
         return out
 
@@ -2425,19 +2387,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._dl_b1(us)
         tables = ([self._pt[u].clone() for u in us], [self._phys[u] for u in us])
         old = self._b2_tables
-        # (DFLASH_B2_R8) the 16-row round when both rows accept well and have all 8 positions' KV allocated
-        lk8 = {u: [int(t) for t in look.get(u, [])] for u in us} if look else {}
-        r8l = (
-            B2_R8_LOOK
-            and b2.v8 is not None
-            and bool(getattr(b2, "tlook8", None))
-            and any(lk8.values())
-            and all(lk8.get(u) or self._dema[u] >= B2_R8_LT for u in us)
-        )
-        r8 = (r8l or (not look and B2_R8 and b2.v8 is not None and all(self._dema[u] >= B2_R8_T for u in us))) and all(
-            self._allocated_drafts(u, int(rows[u][1])) >= K for u in us
-        )
-        if not r8 and (old is None or old[0] is None or any(not torch.equal(a, b) for a, b in zip(tables[0], old[0]))):
+        if old is None or any(not torch.equal(a, b) for a, b in zip(tables[0], old[0])):
             b2.set_target_tables(tables[0])
         if old is None or tables[1] != old[1]:
             b2.set_draft_tables(tables[1])
@@ -2450,9 +2400,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                     ttnn.from_torch(sw_, dtype=ttnn.int32, mesh_mapper=ttnn.ReplicateTensorToMesh(v2_.mesh)),
                     v2_.swa_page_table,
                 )
-        if r8:  # (the 8-row verify's target rows stay as last written: None forces their write next time)
-            self._b2_tables = (old[0] if old is not None else None, tables[1])
-            return self._launch_b2r8(rows, us, tables, look=lk8 if r8l else None)
         self._b2_tables = tables
         if SAMPLE:
             self._samp_apply(b2.v2, us)
@@ -2502,68 +2449,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             b2.round_pass()
             host, event = b2.v2.result.cpu(), None
         return dict(rows=dict(rows), host=host, event=event, users=2, b2=us, t2=time.perf_counter(), seq2=self._b2_seq)
-
-    def _launch_b2r8(self, rows, us, tables, look=None):
-        """(DFLASH_B2_R8) queue one 16-row two-user round of the 2 live rows: every input from the host (the 16-row
-        merge has no device acceptance), the drafter rings already pointed at the rows' (_launch_b2)."""
-        b2 = self._b2
-        v8 = b2.v8
-        old8 = getattr(self, "_b2r8_tables", None)
-        if old8 is None or any(not torch.equal(a, b) for a, b in zip(tables[0], old8[0])):
-            b2.set_target_tables_r8(tables[0])
-        if SWR and v8.swa_page_table is not v8.page_table and (old8 is None or tables[1] != old8[1]):
-            # verify rows 8 u .. 8 u + 7 read user u's sliding ring
-            sw_ = torch.stack([self._swr.rows[tables[1][r_ // 8]].reshape(-1).int() for r_ in range(v8.M)])
-            ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(sw_, dtype=ttnn.int32, mesh_mapper=ttnn.ReplicateTensorToMesh(v8.mesh)),
-                v8.swa_page_table,
-            )
-        self._b2r8_tables = tables
-        b2.set_round_r8([int(rows[u][0]) for u in us], [int(rows[u][1]) for u in us])
-        self._b2_seq = getattr(self, "_b2_seq", 0) + 1
-        self._b2_devk = None  # (no device-written next inputs)
-        self._b1_dev = None
-        self._bstats["rounds"] += 1
-        self._bstats.setdefault("lane_rounds", {}).setdefault(2, 0)
-        self._bstats["lane_rounds"][2] += 1
-        self._lstat["b2r8"] = self._lstat.get("b2r8", 0) + 1
-        mesh = self._b1.model.mesh_device
-        if look:  # (DFLASH_B2_R8_LOOK)
-            from .two_user import R8_ROWS as R8_
-
-            blk, mask = [], []
-            for u in us:
-                lk = look.get(u) or []
-                if lk:
-                    lk = (lk + [lk[-1]] * R8_)[: R8_ - 1]
-                    blk += [int(rows[u][0])] + lk
-                else:
-                    blk += [int(rows[u][0])] * R8_
-                mask.append(bool(lk))
-            b2.set_look_tokens_r8(blk)
-            self._lstat["b2r8l"] = self._lstat.get("b2r8l", 0) + 1
-            ttnn.execute_trace(mesh, b2.tlook8[tuple(mask)], cq_id=0, blocking=False)
-            host, event = v8.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
-            return dict(
-                rows=dict(rows),
-                host=host,
-                event=event,
-                users=2,
-                b2=us,
-                t2=time.perf_counter(),
-                seq2=self._b2_seq,
-                r8=True,
-                look=[u for u, m in zip(us, mask) if m],
-            )
-        if b2.trace8 is not None:
-            ttnn.execute_trace(mesh, b2.trace8, cq_id=0, blocking=False)
-            host, event = v8.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
-        else:  # (before the warmup's capture)
-            b2.round_pass_r8()
-            host, event = v8.result.cpu(), None
-        return dict(
-            rows=dict(rows), host=host, event=event, users=2, b2=us, t2=time.perf_counter(), seq2=self._b2_seq, r8=True
-        )
 
     # -- DFLASH_SAMPLE ------------------------------------------------------------------------------------------------
     def _samp_rseed(self):
