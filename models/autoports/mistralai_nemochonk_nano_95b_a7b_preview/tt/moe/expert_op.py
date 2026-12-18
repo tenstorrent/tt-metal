@@ -9,6 +9,8 @@ import torch
 
 import ttnn
 
+from ..fused.program import crs as merged_crs  # few rectangles: launch cost scales with range count
+
 from . import layout as L
 
 KDIR = Path(__file__).resolve().parent / "kernels"
@@ -44,7 +46,7 @@ def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0
     wdt = ttnn.bfloat8_b if fmt == "bfp8" else ttnn.bfloat4_b
     U = L.UNITS_PER_BANK // len(cores[0])
     flat = [(b, j, c) for b, row in enumerate(cores) for j, c in enumerate(row)]
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for _, _, c in flat])
+    crs = merged_crs([c for _, _, c in flat])
     t1x32 = ttnn.TileDescriptor(ttnn.Tile([1, 32]))
     t32 = ttnn.TileDescriptor(ttnn.Tile([32, 32]))
 

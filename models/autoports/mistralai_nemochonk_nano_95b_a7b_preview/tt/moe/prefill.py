@@ -28,6 +28,8 @@ import torch
 
 import ttnn
 
+from ..fused.program import crs as merged_crs  # few rectangles: launch cost scales with range count
+
 from .. import ckpt
 from ..common import all_reduce, cached, compute_cfg, heartbeat
 from . import layout as L
@@ -169,7 +171,7 @@ def expert_cores(mesh):
 def build_expert_program(w: MoEWeights, x_g, y_g, per_core, cores):
     tb = L.tile_bytes(w.fmt)
     wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    crs = merged_crs(cores)
     t32 = ttnn.TileDescriptor(ttnn.Tile([32, 32]))
 
     def cb(idx, dt, page, n):
@@ -329,7 +331,7 @@ def router_program(logits, bias_t, route_t, bcnt, blist, T, cores, G):
     n_tr = T // 32
     rpc, n_rc = router_layout(T, len(cores))
     use = cores[:n_rc]
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in use])
+    crs = merged_crs(use)
     CB_L, CB_B, CB_P, CB_K, CB_O = 0, 1, 2, 3, 4
     capr = rpc * 32
     out_bytes = 32 * 128 + 512 * 4 + G * 64 + 512 * capr * 8
@@ -364,7 +366,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores):
     G = len(cores)
     tb = L.tile_bytes(w.fmt)
     wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
-    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    crs = merged_crs(cores)
     (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM) = range(10)
     list_cap = T
     capr = router_layout(T, G)[0] * 32
