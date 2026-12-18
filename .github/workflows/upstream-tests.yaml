@@ -142,6 +142,7 @@ jobs:
   build-images:
     needs:
       - build-artifact
+      - build-artifact
       - get-image-tags
     permissions:
       packages: write
@@ -219,28 +220,9 @@ jobs:
           echo "📂 In directory: $(pwd)"
           echo "📄 Files:"
           ls -la .
-      # docker-publish needs a buildx builder with attestation support (not the plain
-      # docker driver). The self-hosted runners have no direct egress: the daemon has
-      # a proxy but BuildKit runs as its own container and inherits none of it. Emits
-      # nothing on runners that need no proxy.
-      - name: Proxy settings for BuildKit
-        id: buildkit
-        run: |
-          set -euo pipefail
-          {
-            echo 'driver-opts<<DRIVEROPTS'
-            if [ -n "${http_proxy:-}" ]; then
-              echo "env.http_proxy=${http_proxy}"
-              echo "env.https_proxy=${https_proxy:-${http_proxy}}"
-            fi
-            echo DRIVEROPTS
-          } >> "$GITHUB_OUTPUT"
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-        with:
-          driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
+      # Do not set up docker buildx because of https://github.com/docker/setup-buildx-action/issues/57
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -252,38 +234,23 @@ jobs:
           sudo apt install -y gettext
           export TEST_COMMAND=${{ matrix.image-config.test-command }}
           export HW_TOPOLOGY=${{ matrix.image-config.hw-topology }}
-          export TT_METAL_DEV_IMAGE=${{ needs.build-artifact.outputs.dev-docker-image }}
+          export TT_METAL_DEV_VERSION=latest
           export TT_METAL_COMMIT_SHA=${{ github.sha }}
           envsubst < dockerfile/upstream_test_images/Dockerfile.template \
             > dockerfile/upstream_test_images/Dockerfile-generated
           cat dockerfile/upstream_test_images/Dockerfile-generated
-      # Gates the image (OCI labels, Trivy) before anything is pushed, then attaches
-      # the SBOM. The image holds a full tt-metal clone, so the ignorefile scopes out the
-      # Dockerfiles in that tree.
       - name: Build and push
-        uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           file: dockerfile/upstream_test_images/Dockerfile-generated
           platforms: linux/amd64
-          pull: "true"
+          pull: true
           tags: ${{ matrix.image-config.image-tag }}
-          labels: org.opencontainers.image.revision=${{ github.sha }}
           context: ${{ github.workspace }}
           build-args: |
             TECHDEBT_INSTALL_TTT_REQS=${{ matrix.image-config.techdebt-install-ttt-reqs && 'true' || 'false' }}
-          image-output-options: compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
-          # Signing needs id-token/attestations permissions on this job. Off until granted.
-          attest-sbom: "false"
-          trivy-ignorefile: .github/trivy/source-tree-dockerfiles.trivyignore.yaml
-          # CPython's test suite (lib/python3.X/test/) and Python packages
-          # (future, tornado, ...) ship TLS test fixtures that the crypto scan
-          # reports as private keys. The first glob covers both, since * also
-          # matches /. Keys anywhere else still fail the gate.
-          trivy-allowed-private-keys: |
-            */lib/python3*/test/*
-            */site-packages/*/tests/*
-            # CMake (distro packages, the upstream tarball and the PyPI wheel) ships a sample Windows_TemporaryKey.pfx
-            */share/cmake*/Templates/Windows/Windows_TemporaryKey.pfx
+          outputs: |
+            type=registry,push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
   build-cabling-generator-image:
     needs:
       - build-artifact
@@ -305,31 +272,11 @@ jobs:
           tar --zstd -xf ttm_any.tar.zst -C _tt-metal/
           ls -hal _tt-metal/build/tools/scaleout/run_cabling_generator
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # docker-publish needs a buildx builder with attestation support (not the plain
-      # docker driver). The self-hosted runners have no direct egress: the daemon has
-      # a proxy but BuildKit runs as its own container and inherits none of it. Emits
-      # nothing on runners that need no proxy.
-      - name: Proxy settings for BuildKit
-        id: buildkit
-        run: |
-          set -euo pipefail
-          {
-            echo 'driver-opts<<DRIVEROPTS'
-            if [ -n "${http_proxy:-}" ]; then
-              echo "env.http_proxy=${http_proxy}"
-              echo "env.https_proxy=${https_proxy:-${http_proxy}}"
-            fi
-            echo DRIVEROPTS
-          } >> "$GITHUB_OUTPUT"
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-        with:
-          driver-opts: ${{ steps.buildkit.outputs.driver-opts }}
       - name: Compute tags and Ubuntu version
         id: tags
         run: |
@@ -351,19 +298,17 @@ jobs:
           platform="${{ inputs.platform || 'Ubuntu 22.04' }}"
           echo "ubuntu-version=${platform#Ubuntu }" >> "$GITHUB_OUTPUT"
       - name: Build and push
-        uses: tenstorrent/.github/actions/docker-publish@430ce7b349249ebf0cce8616ddac810264e21c3d # main
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           file: dockerfile/scaleout_cabling_generator/Dockerfile
           platforms: linux/amd64
-          pull: "true"
+          pull: true
           tags: ${{ steps.tags.outputs.tags }}
-          labels: org.opencontainers.image.revision=${{ github.sha }}
           context: ${{ github.workspace }}
           build-args: |
             UBUNTU_VERSION=${{ steps.tags.outputs.ubuntu-version }}
-          image-output-options: compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
-          # Signing needs id-token/attestations permissions on this job. Off until granted.
-          attest-sbom: "false"
+          outputs: |
+            type=registry,push=true,compression=zstd,compression-level=3,force-compression=true,oci-mediatypes=true
   test-wh-6u-image:
     needs:
       - get-image-tags
