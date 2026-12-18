@@ -1888,6 +1888,272 @@ def test_call_with_a_kept_weight_under_a_tensor_in_l1(device, expect_error, name
 # whatever bfloat16 values that has; with a weight of ones and zeros and a zero bias it is the sum of the inputs under
 # a channel's ones, exactly where the inputs are whole numbers above zero and the sum is 255 at most.
 
+# Of every design one case at least in each of the forms its plan tells apart (EXPECTED_PLANS), the smaller calls of a
+# form where it has several.
+EXACT_CASES = [
+    # PADGRID with the row pass (a tiled input): one pass a NEO (STAIR), and in blocks two, two on a grid whose last
+    # core is empty, and four; on the merge gate's device.
+    "resnet50_layer3_conv2_b16_model",
+    "resnet50_layer2_conv2_b16_model_31x13",
+    "row_pass_3x3_128_128_28_b16_32x13",
+    "resnet50_layer1_conv2_b16_model_32x49",
+    "resnet50_layer2_conv2_lofi_tiled",
+    # PADGRID on a row-major input: STAIR (one channel tile a cluster, one pass a NEO over two strips, a strip of two
+    # and a strip of one), BLOCKS (M groups whose last one is short), the slots with the head-first wave and with the
+    # wave through the pipe; the merge gate's.
+    "resnet50_layer2_conv2_full",
+    "resnet50_layer3_conv2_b16",
+    "stair_3x3_32_192_12",
+    "stair_3x3_32_256_28",
+    "slots_3x3_32_256_28",
+    "slots_3x3_32_64_28",
+    "resnet50_layer1_conv2_lofi",
+    "stair_3x3_32_96_28",
+    # The base design: a 3x3 window through the ring, in single tile-rows and in row-pairs; a 1x1 window in place, by
+    # tile-rows and by cells; a strided 1x1 gathered into a block; TAPS with spans; an output to DRAM, from a 1x1 and
+    # from a strided 3x3; several N groups of a matrix product.
+    "resnet50_layer3_conv2_full",
+    "resnet50_layer4_conv2_b16",
+    "inplace_1x1_128_64_8x12",
+    "yolov8l_1x1_768_128_80_height",
+    "cells_1x1_256_128_112",
+    "cells_1x1s2_128_256_28_b16",
+    "spans_4x4_16_64_12x115",
+    "yolov8l_1x1_128_64_160",
+    "yolov8l_3x3s2_512_512_40",
+    "yolov8l_1x1_1280_512_20_height",
+    "yolov8l_1x1_1280_512_40_height",
+    # and on the merge gate's device: the same forms, an odd count of channel tiles, a 32-bit accumulator.
+    "inplace_1x1_128_64_8x44",
+    "cells_1x1_256_128_8x68",
+    "cells_1x1_512_128_8x52_fp32",
+    "cells_1x1s2_64_256_48",
+    "resnet50_layer3_downsample_lofi",
+    "spans_4x4_16_64_26x51",
+    "yolov8s_1x1_128_80_40",
+    # NEO_CHANNELS: two N groups, whose clusters send their output through their writers, with four channel tiles a
+    # NEO and with one; one N group packing in place, with the weights in slots; clusters beside their bands; single
+    # tile-rows; the band in place as one pass; row-pairs with a staged band, also with a 32-bit accumulator.
+    "resnet50_layer3_conv3_full",
+    "resnet50_layer3_conv1_full",
+    "resnet50_layer3_conv3_b16",
+    "resnet50_layer3_conv1_b16",
+    "neo_channels_3_rows_256",
+    "yolov8l_1x1_640_256_80_height",
+    "yolov8l_1x1_1024_256_40_height",
+    "neo_channels_one_pass_5_rows",
+    "neo_channels_row_pairs_fp32",
+    # PLANES: the wave through the pipe (one tile-row, two N groups) and the head-first wave, with the bias in the
+    # head's rows and without; a 1x1 window and a strided 3x3; on the merge gate's device, passes of two heights over
+    # two runs of channel tiles, a 32-bit accumulator, an odd count of channel tiles.
+    "planes_3x3_64_32_8x4",
+    "planes_3x3_64_64_16x10",
+    "yolov8l_3x3_512_64_20",
+    "yolov8l_3x3_512_256_20",
+    "yolov8l_1x1_1280_512_20",
+    "yolov8l_3x3s2_256_256_80",
+    "planes_3x3_32_192_45x46",
+    "planes_3x3_32_64_45x46_fp32",
+    "yolov8l_1x1_256_80_20",
+]
+
+
+def with_values(device, arguments, weight, bias, x=None):
+    """Gives a case's call other values than its own: `weight` and `bias` (torch tensors of the case's shapes) as
+    bfloat16 host tensors, which the route prepares (where a case passes the native op's preparation of its own
+    weight, the route's preparation of a host weight is the same tensor); and `x`, where one is given, for its input,
+    in the layout and at the place the case has its own."""
+    arguments["weight_tensor"] = ttnn.from_torch(weight, dtype=ttnn.bfloat16)
+    arguments["bias_tensor"] = ttnn.from_torch(bias, dtype=ttnn.bfloat16)
+    if x is not None:
+        given = arguments["input_tensor"]
+        place = dict(layout=given.layout)
+        if given.storage_type() == ttnn.StorageType.DEVICE:
+            place.update(device=device, memory_config=given.memory_config())
+            ttnn.deallocate(given)
+        arguments["input_tensor"] = ttnn.from_torch(x, dtype=ttnn.bfloat16, **place)
+
+
+def _runs(numbers, most=32):
+    """Ascending integers as text, a run of them as its ends: 0-3, 7, 9-12; of more than `most` runs the first ones
+    and the count of all."""
+    runs = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    text = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs[:most])
+    return text if len(runs) <= most else f"{text}, ... ({len(runs)} runs)"
+
+
+def tiles_of(matrix):
+    """A matrix cut into tiles of 32 by 32, as `[tile-rows, tile columns, a tile's values]`: a tile at an edge is
+    filled up with zeros."""
+    rows, columns = -(-matrix.shape[0] // TILE), -(-matrix.shape[1] // TILE)
+    whole = torch.zeros(rows * TILE, columns * TILE, dtype=matrix.dtype)
+    whole[: matrix.shape[0], : matrix.shape[1]] = matrix
+    return whole.reshape(rows, TILE, columns, TILE).transpose(1, 2).reshape(rows, columns, TILE * TILE)
+
+
+def assert_every_value(got, expected, detail=None):
+    """A call's output against its reference, both `[positions, C_out]`, value for value. A failure names the tiles of
+    the output that differ, by the tile-rows (of 32 positions) and the channel tiles they lie in, says of the first of
+    them which tile of the reference it holds, if it holds one, and gives its first wrong value, with what
+    `detail(position, channel)` says of that value where a test gives one."""
+    if torch.equal(got, expected):
+        return
+    got_tiles, expected_tiles = tiles_of(got), tiles_of(expected)
+    wrong = (got_tiles != expected_tiles).any(dim=2)
+    row, column = wrong.nonzero()[0].tolist()
+    # The reference's tiles that the first wrong tile equals: one of its own tile-row first, then of its channel tile.
+    held = (expected_tiles == got_tiles[row, column]).all(dim=2).nonzero().tolist()
+    held.sort(key=lambda at: (at[0] != row, at[1] != column))
+    source = f"the reference's tile ({held[0][0]}, {held[0][1]})" if held else "no tile of the reference"
+    position, channel = (got != expected).nonzero()[0].tolist()
+    raise AssertionError(
+        f"{int(wrong.sum())} of {wrong.numel()} tiles differ, in tile-rows "
+        f"{_runs(wrong.any(dim=1).nonzero().flatten().tolist())} and channel tiles "
+        f"{_runs(wrong.any(dim=0).nonzero().flatten().tolist())}; tile ({row}, {column}) (tile-row, channel tile) "
+        f"holds {source}; position {position}, channel {channel}: {got[position, channel].item()} "
+        f"for {expected[position, channel].item()}" + ("" if detail is None else f"; {detail(position, channel)}")
+    )
+
+
+def output_with_values(name, device, arguments, weight, bias, x=None):
+    """The output `[positions, C_out]` of a case's call with the values `weight`, `bias` and, where one is given, the
+    input `x`: the call runs on the design the case is there for."""
+    with_values(device, arguments, weight, bias, x)
+    try:
+        route = codegen_route(**query_arguments(arguments))
+        assert route["routes"] and _DESIGNS[route["design"]] == ALL_CASES[name][1], route
+        output, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+        got = ttnn.to_torch(output).double().reshape(-1, arguments["out_channels"])
+        for t in (output, *prepared):
+            ttnn.deallocate(t)
+    finally:
+        free_input(arguments)  # (nothing of the call stays in L1 behind the test, whatever it finds)
+    return got
+
+
+@quasar_only
+@pytest.mark.parametrize("name", EXACT_CASES)
+def test_routed_call_gives_every_channel_its_bias(device, name):
+    """With a zero weight a routed call's output is the bias in every position, whatever the input: every channel's
+    own value, exactly, or zero where the call has a ReLU and the value is negative. No two channels have one value:
+    a channel's last seven bits are its value's mantissa and the bits above them its exponent, so each is a bfloat16
+    value whatever the count of channels, and every third channel's is negative, so a channel tile holds both signs.
+    (The value test's tolerance does not see one channel tile with another one's bias row.)"""
+    skip_unless_device_of(name)
+    arguments, _, weight, _ = build(name, device)
+    c_out = arguments["out_channels"]
+    channel = torch.arange(c_out)
+    values = torch.ldexp(1 + (channel % 128).double() / 128, channel // 128)
+    values = torch.where(channel % 3 == 1, -values, values)
+    bias = values.reshape(1, 1, 1, c_out).to(torch.bfloat16)
+    assert torch.equal(bias.double().flatten(), values), "the bias is not the values: they are not bfloat16 ones"
+    assert values.unique().numel() == c_out, "two channels have one value"
+    got = output_with_values(name, device, arguments, torch.zeros_like(weight), bias)
+    activation = activation_name(arguments["conv_config"])
+    assert activation in (None, "relu"), activation
+    expected = values if activation is None else values.clamp(min=0)
+    assert_every_value(got, expected.expand(got.shape))
+
+
+def selecting_weight(c_out, c_in, kernel):
+    """A weight `[C_out, C_in, kH, kW]` of ones and zeros with a one in every tile of the weight as the convolution's
+    matrix has it: K (the window's taps by its input channels, tap-major) by C_out, in tiles of 32 by 32. Of the K
+    tiles of an output channel tile, channel j has its ones in those whose number is j modulo the tile's channels (K
+    tiles j, j + 32, ... of a whole tile), or, where the K tiles are fewer than the channels, in the one whose number
+    is j modulo their count: one a channel where the K tiles are no more than the tile's channels, as many as it takes
+    otherwise. Inside its tile a one stands in the channel's column, in a row 1 to 31 on from the column's number but
+    not 16 on, a step that moves on from one channel tile to the next and from one 32 K tiles to the next: a tile is
+    no other tile near it, and not its own transpose.
+    Every tile holds one more one, in the first half of its first row: the 16 values a kernel writes a second time
+    where it hands a weight tile's register back by unpacking the tile's first row again. Its column moves on by one
+    from a K tile to the next and by seven from a channel tile to the next: those 16 values are no other tile's near
+    it either."""
+    taps = kernel[0] * kernel[1]
+    k_len = taps * c_in
+    k_tiles = -(-k_len // TILE)
+    weight = torch.zeros(c_out, k_len)
+    for t in range(-(-c_out // TILE)):
+        channels = min(TILE, c_out - t * TILE)
+        for place in range(max(k_tiles, channels)):
+            j, r = place % channels, place % k_tiles
+            step = 1 + (t + 5 * (place // TILE)) % 30
+            step += step >= 16
+            # (K tile r's rows are the K indices 32 r and up; the last K tile may hold fewer than 32)
+            weight[t * TILE + j, r * TILE + (j + step) % min(TILE, k_len - r * TILE)] = 1
+        for r in range(k_tiles):
+            weight[t * TILE + (r + 7 * t) % min(TILE // 2, channels), r * TILE] = 1
+    return weight.reshape(c_out, taps, c_in).permute(0, 2, 1).reshape(c_out, c_in, *kernel).to(torch.bfloat16)
+
+
+def term_at_fault(arguments, x, weight, got, expected, position, channel):
+    """What a wrong value of a selecting weight's output says of its channel's terms, over the value's tile-row of
+    positions: a term is missing where the output is the reference less that term, and another's where the output is
+    the reference with another input of the window (a tap, an input channel) in that term's place. Names the term's
+    tile of the weight as (K tile, channel tile)."""
+    n, h, w = arguments["batch_size"], arguments["input_height"], arguments["input_width"]
+    (kh, kw), (sh, sw) = arguments["kernel_size"], arguments["stride"]
+    top, bottom, left, right = padding4(arguments["padding"])
+    c_in = weight.shape[1]
+    padded = torch.nn.functional.pad(x.double().reshape(n, h, w, c_in), (0, 0, left, right, top, bottom))
+    h_out, w_out = _output_dims(arguments)
+    first = position // TILE * TILE
+    positions = torch.arange(first, min(first + TILE, n * h_out * w_out))
+    image, y, column = positions // (h_out * w_out), positions % (h_out * w_out) // w_out, positions % w_out
+    # [taps, positions, C_in]: what each tap of the window reads at the positions
+    window = torch.stack([padded[image, y * sh + a, column * sw + b] for a in range(kh) for b in range(kw)])
+    difference = got[positions, channel] - expected[positions, channel]
+    for c, tap in weight[channel].flatten(1).nonzero().tolist():
+        term = window[tap, :, c]
+        tile = f"weight tile ({(tap * c_in + c) // TILE}, {channel // TILE}) (K tile, channel tile)"
+        if torch.equal(difference, -term):
+            return f"the term of {tile}, input channel {c} at tap {tap}, is missing"
+        others = (window == (difference + term)[None, :, None]).all(dim=1).nonzero().tolist()
+        if others:
+            tap2, c2 = others[0]
+            return (
+                f"in the place of the term of {tile}, input channel {c} at tap {tap}, stands input channel {c2} at "
+                f"tap {tap2} (K tile {(tap2 * c_in + c2) // TILE})"
+            )
+    return "no one term of the channel is missing or another input's"
+
+
+@quasar_only
+@pytest.mark.parametrize("name", EXACT_CASES)
+def test_routed_call_gives_the_inputs_its_weight_selects(device, name):
+    """With a weight of ones and zeros and a zero bias a routed call's output is, channel by channel, the sum of the
+    inputs under the channel's ones: as many as it takes for every tile of the weight to hold one, and for every
+    tile's first row to hold one in its first half (selecting_weight). The input is whole numbers drawn from a seed,
+    from 1 to 255 over the most ones a channel has: bfloat16 values, none of them zero, their sums exact, and no two
+    tiles of them alike. So the output is the reference's value for value, with zeros where a tap lies past the
+    image's edge, and a tile of it that comes from another place of the input, or through another tile of the weight
+    or another tile's first row, is not the reference's: a failure names the tile, and the weight tile whose term is
+    missing or another input's. Before the device is asked: every tile of the weight holds a one, every tap and every
+    input channel tile is under one, and the reference is whole numbers up to 255."""
+    skip_unless_device_of(name)
+    arguments, x, weight, bias = build(name, device)
+    c_out, c_in, *kernel = weight.shape
+    weight = selecting_weight(c_out, c_in, kernel)
+    ones = int(weight.flatten(1).sum(dim=1).max())
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randint(1, 255 // ones + 1, tuple(x.shape), generator=generator).to(torch.bfloat16)
+    bias = torch.zeros_like(bias)
+    expected = expected_of(arguments, x, weight, bias)[0, 0]
+    held = tiles_of(weight.double().flatten(2).permute(2, 1, 0).reshape(-1, c_out)).sum(dim=2)
+    assert held.min() > 0, f"tiles of the weight without a one (K tile, channel tile): {(held == 0).nonzero().tolist()}"
+    assert weight.flatten(2).sum(dim=(0, 1)).min() > 0, "a tap of the window under no one"
+    read = tiles_of(weight.double().sum(dim=(0, 2, 3)).reshape(1, c_in)).sum(dim=2)
+    assert read.min() > 0, "an input channel tile under no one"
+    assert expected.max() <= 255 and torch.equal(expected, expected.round()), "the reference's sums are not exact"
+    got = output_with_values(name, device, arguments, weight, bias, x)
+    assert_every_value(
+        got, expected, lambda position, channel: term_at_fault(arguments, x, weight, got, expected, position, channel)
+    )
+
 
 # --- The plan the codegen route decides for each case (the models' calls, the merge gate's and SHAPE_CASES): its
 # design and the fields of the plan that decide the program (the route query's fields beside its gates). A change to
