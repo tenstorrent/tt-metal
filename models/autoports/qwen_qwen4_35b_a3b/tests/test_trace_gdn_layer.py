@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
+from tt.fused.common import open_q4_mesh  # noqa: E402
 from tt.fused.gdn_layer import GdnAttnLayer, GdnShared, dev  # noqa: E402
 from tt.weights import WeightLoader  # noqa: E402
 
@@ -25,8 +26,7 @@ def main():
     torch.manual_seed(0)
     h = torch.zeros(32, 8192)
     h[:B] = torch.randn(B, 8192) * torch.linspace(0.2, 3.0, 8192)
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=64 << 20)
+    md = open_q4_mesh(64 << 20)
     try:
         L = WeightLoader(md)
         sh = GdnShared(md)

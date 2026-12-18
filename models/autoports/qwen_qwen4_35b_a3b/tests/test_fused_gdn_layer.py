@@ -16,7 +16,7 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import gdn_recurrent, l2norm  # noqa: E402
-from tt.fused.common import ts_read  # noqa: E402
+from tt.fused.common import open_q4_mesh, ts_read  # noqa: E402
 from tt.fused.gdn_layer import GDN, HC, HUB, LEAD, PROJ, GdnAttnLayer, GdnShared, dev  # noqa: E402
 from tt.weights import WeightLoader, load_embed  # noqa: E402
 
@@ -110,8 +110,7 @@ def main():
     conv_state = (torch.randn(2, 3, 32, 4096) * 0.5).bfloat16().float()
     rec = torch.randn(2, 32, 16, 128, 128) * 0.02
 
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    md = open_q4_mesh(0)
     try:
         L = WeightLoader(md)
         emb_kw = {}

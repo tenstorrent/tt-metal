@@ -129,3 +129,12 @@
 - MoE layer half dependency floor at B=1 is ~62 µs, not the 49.1 µs DRAM floor: 13.4 of the 25 MB per chip are routed
   weights that cannot start before the routing list (docs/MOE_LAYER.md "Critical path at B=1"). Measured 105.7 µs.
 - LM head B=32: 1.70 → 0.76 ms (1.43× floor) with a global lower-bound board + SFPU row maxima; top-32 bit-identical.
+- 11:40 decoder chain with QSA: layers 0–4 (incl. QSA layer 3, positions advanced on device), 6 steps, forced routing:
+  B=1 worst PCC 0.99983, B=32 0.99936 (short positions, dense attention path). QSA standalone accuracy at long
+  context and B=32 outliers are open with the QSA agent (read-before-write bug suspected).
+- 11:40 **program-switch overhead found**: traced chain of 7 programs at B=1 = 1446 µs vs 987 µs for the same
+  programs each traced alone (20 back-to-back launches) → ~66 µs per switch between different programs; ×81 programs
+  ≈ 5.3 ms per step, more than the whole B=1 floor. Hypothesis: each program's per-core config (several role-variant
+  kernel binaries of ~40–55 KB) does not fit twice in the 69 KB kernel-config ring, so the next program's config
+  cannot be written while the current one runs. Probe: grow the ring via worker_l1_size (ring = l1_unreserved_base −
+  KERNEL_CONFIG base, tt_metal/impl/program/program.cpp get_ringbuffer_size).

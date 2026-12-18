@@ -82,6 +82,7 @@ def main():
         torch.save(dict(gold=gold, all=list(REF_ALL), ids=list(REF_IDS)), cache)
     if os.environ.get("REF_ONLY", "0") == "1":
         return
+    from tt.fused.common import open_q4_mesh
     from tt.fused.decoder import Qwen4Decoder
     from tt.fused.ple import PleHost, write_emb
     from tt.prefill import Qwen4State
@@ -89,12 +90,7 @@ def main():
 
     import ttnn  # opens the devices: only past the reference
 
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    kw = {}
-    extra = int(os.environ.get("KCFG_EXTRA_KB", "0"))  # grow the kernel-config ring by shrinking worker L1
-    if extra:
-        kw["worker_l1_size"] = 1460288 - extra * 1024  # BH default unreserved L1 (base 0x1b7c0) minus extra
-    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20, **kw)
+    md = open_q4_mesh(256 << 20)  # QWEN4_KCFG_EXTRA_KB (default 72) of worker L1 moved to the config ring
     try:
         L = WeightLoader(md)
         state = Qwen4State(md, L.cfg, num_blocks=32, max_blocks_per_user=1)

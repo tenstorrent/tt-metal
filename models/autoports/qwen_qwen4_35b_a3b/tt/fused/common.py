@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Helpers for the fused per-layer decode programs (ttnn.generic_op)."""
 
+import os
+
 import torch
 
 import ttnn
@@ -233,3 +235,20 @@ def write_active(t, mask, md):
         m, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
     )
     ttnn.copy_host_to_device_tensor(host, t)
+
+
+# Worker L1 given up to the kernel-config ring (dispatch). The ring = l1_unreserved_base - KERNEL_CONFIG base; at the
+# 69 KB default the next fused program's config (several role-variant binaries) cannot be written while the current one
+# runs, which cost ~66 us per program switch in a trace (decoder chain, 2026-12-18); +72 KB brought it to ~24 us.
+KCFG_EXTRA_KB = int(os.environ.get("QWEN4_KCFG_EXTRA_KB", "72"))
+BH_DEFAULT_WORKER_L1 = 1460288  # Blackhole default unreserved L1 (allocator base 0x1b7c0)
+
+
+def open_q4_mesh(trace_region_size=256 << 20, **kw):
+    """Open the 1x2 p300 mesh the way every Qwen4 test and the generator do (fabric 1D, enlarged config ring)."""
+    import ttnn
+
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    if KCFG_EXTRA_KB:
+        kw.setdefault("worker_l1_size", BH_DEFAULT_WORKER_L1 - KCFG_EXTRA_KB * 1024)
+    return ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=trace_region_size, **kw)
