@@ -6287,6 +6287,13 @@ std::optional<std::pair<double, Chunk>> plan_sparse(
                 if (!spf.ok(pcn, G, ibw, res, mc)) {
                     continue;
                 }
+                // SPM4 (coordinator 2026-12-18, glm_gu): with the activation resident and one row block per core
+                // (min(q, in0_rows) = 1) the multicast saves only each group's one read of that block, while its row-segment
+                // placement moves every core's weight requests onto other links (unpriced: glm_gu mc 1 +17-25 % at
+                // every ibw, QB2 291827). A decision rule, not a price: that candidate is not generated (SP_FORCE can force it)
+                if (mc && res && std::min<int64_t>(q, std::max<int64_t>(1, int64_t(sp.in0_rows))) <= 1 && spf.v[4] != 1) {
+                    continue;
+                }
                 const int64_t s0 = res ? nb : (nb * q > 1 ? 3 : 1);  // (the in0 sender's slots)
                 for (int64_t sh = 1; sh <= int64_t(Mt); ++sh) {
                     if (Mt % sh) {
