@@ -9,6 +9,7 @@ the blocks of the last window (the rest the null block 0). KV contents are zeros
 import argparse
 import json
 import os
+import sys
 import time
 
 import torch
@@ -53,6 +54,7 @@ def main():
     max_ctx = max(c for _, c in pts)
     dev = ttnn.open_device(device_id=0, trace_region_size=96 * 1024 * 1024)
     results = []
+    gap_fail = []
     try:
         core = Gemma4Core(dev, max_seq_len=max_ctx, load_prefill=False)
         wbytes = core.decode_weight_bytes()
@@ -95,6 +97,17 @@ def main():
             if os.environ.get("GEMMA4_TS"):
                 T = torch.stack([ttnn.to_torch(core.ts_tensor(i)).to(torch.int64) & 0xFFFFFFFF for i in range(49)])
                 torch.save(T, f"/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/ts_chain_b{B}_c{ctx}.pt")
+                # tripwire: consecutive same-kind layer programs share one binary; a gap above 10 us means the
+                # kernel-config ring no longer holds binary + two layers' args (each launch then waits for the previous)
+                base = T[:, :, 0].min()
+                us = lambda v: (((v - base) % (1 << 32)) / 1350)
+                st = lambda i: us(T[i, :16, 31]).min().item()
+                en = lambda i: us(T[i, :16, 51 if i == 0 else 47]).max().item()
+                same = [(i, st(i + 1) - en(i)) for i in range(1, 47) if (i % 6 == 5) == ((i + 1) % 6 == 5)]
+                worst = max(same, key=lambda x: x[1])
+                print(f"same-kind program gaps: max {worst[1]:.1f} us after layer {worst[0]}", flush=True)
+                if worst[1] > 10.0:
+                    gap_fail.append((B, ctx, worst))
             lg = ttnn.to_torch(out).float()[0, 0, :B]
             kvb = B * kv_read_bytes(ctx)
             floor = (wbytes + kvb) / BW
@@ -116,6 +129,9 @@ def main():
                 flush=True,
             )
         json.dump(results, open(OUT, "w"), indent=1)
+        if gap_fail:
+            print(f"FAIL: same-kind program gaps above 10 us: {gap_fail}", flush=True)
+            sys.exit(1)
     finally:
         ttnn.close_device(dev)
 
