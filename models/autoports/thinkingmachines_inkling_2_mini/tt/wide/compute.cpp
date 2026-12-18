@@ -11,7 +11,9 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 17);
     DataflowBuffer x(0), w(1), out(17);
     if (!p.mlp) {
+#ifndef INK_QKV_PLANES
         w.wait_front(216);
+#endif
     }
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
@@ -41,12 +43,25 @@ void kernel_main() {
             }
             out.reserve_back(1);
             tile_regs_acquire();
+#ifdef INK_QKV_PLANES
+            for (unsigned pass = 0; pass < INK_QKV_PLANES; ++pass) {
+                for (unsigned k = 0; k < 72; k += 24) {
+                    w.wait_front(24);
+                    for (unsigned j = 0; j < 24; ++j) {
+                        matmul_block(0, 1, k + j, j, 0, 0, 1, 1, 1);
+                        matmul_block(0, 1, k + j + 72, j, 1, 0, 1, 1, 1);
+                    }
+                    w.pop_front(24);
+                }
+            }
+#else
             for (unsigned j = 0; j < 72; ++j) {
                 matmul_block(0, 1, j, slot * 72 + j, 0, 0, 1, 1, 1);
 #ifdef INK_LOW_QKV
                 matmul_block(0, 1, j + 72, slot * 72 + j, 1, 0, 1, 1, 1);
 #endif
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
 #ifdef INK_LOW_QKV
@@ -64,6 +79,8 @@ void kernel_main() {
         x.pop_front(ink::wide::inputs);
     }
     if (!p.mlp) {
+#ifndef INK_QKV_PLANES
         w.pop_front(216);
+#endif
     }
 }

@@ -1,4 +1,4 @@
-Current item: validate the final legal decode position with private copies of partial pages | started 2026-12-18 20:21:40 UTC | next: measure the real 32K controller schedule and split router | latest B1 32768 DRAM utilization: 49.56% at 76ebb30abae repeated prefix, 47.74% latest real
+Current item: isolate matrix precision in the first six QKV projections | started 2026-12-18 20:27:20 UTC | next: measure per-stage prompt improvements and validate the final row | latest B1 32768 DRAM utilization: 49.51% on real text at 76ebb30abae
 
 # Inkling 2 Mini on QB2
 
@@ -1503,3 +1503,33 @@ At 76ebb30abae (0.022 h device) the six full-model A/B pairs were bitwise identi
 ### Final page benchmark
 
 Context 1,048,576 includes the token being processed. Use 1,048,575 existing cache entries with a final token on a private partial page. Restore its convolution and KV state from the same immutable page before each instrumented or timed call. Check all logits across restores and batch sizes and against the full prompt's last vector. Restore time is test setup, excluded from the single decode step. Keep the existing fresh-page point too. Estimate 0.09 h implementation, 0.04 device h for short checks. A 1M live prompt depends heavily on the measured global attention growth.
+
+### Real text at 76ebb30abae
+
+The same three B1/B16 pairs matched exactly at their shared first row. Prefill at 128/4096/32768 took 0.12240/2.41770/20.80334 s (1.61/2.77/2.95% FPU). B1 at 32K improved by 0.4183 ms over 6801132df88, leaving 0.112 ms to reach the 50% target. The second table gives µs measured / minimum DRAM / gap. Computation, overlap, page transfers and fabric costs affect these gaps. The second column of each triplet counts mandatory reads only.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 10.1581 | 5.0086 | 49.31% |
+| 1 | 4,096 | 10.6785 | 5.1437 | 48.17% |
+| 1 | 32,768 | 11.3165 | 5.6024 | 49.51% |
+| 16 | 128 | 39.7291 | 15.4772 | 38.96% |
+| 16 | 4,096 | 44.0076 | 17.4053 | 39.55% |
+| 16 | 32,768 | 50.4720 | 23.0036 | 45.58% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 2754 / 1157 / 1597 | 1664 / 354 / 1309 | 1088 / 6 / 1083 | 3975 / 3041 / 934 | 677 / 450 / 227 |
+| 1 | 4,096 | 2753 / 1157 / 1596 | 2201 / 490 / 1712 | 1037 / 6 / 1031 | 3964 / 3041 / 923 | 724 / 450 / 273 |
+| 1 | 32,768 | 2759 / 1157 / 1602 | 2807 / 948 / 1858 | 1026 / 6 / 1020 | 3976 / 3041 / 935 | 748 / 450 / 298 |
+| 16 | 128 | 8524 / 1157 / 7367 | 3625 / 539 / 3086 | 4185 / 88 / 4097 | 22588 / 13244 / 9344 | 808 / 450 / 357 |
+| 16 | 4,096 | 8521 / 1157 / 7364 | 8218 / 2700 / 5518 | 3999 / 88 / 3912 | 22199 / 13010 / 9189 | 1071 / 450 / 620 |
+| 16 | 32,768 | 8522 / 1157 / 7365 | 17565 / 10040 / 7525 | 3873 / 88 / 3785 | 19606 / 11268 / 8337 | 906 / 450 / 456 |
+
+### Isolate QKV projection errors in the first loop entry
+
+At 1ca14b01af7 the eight-plane router ran in 0.0164 device h. Matched short 436 positions gave 0.006273 mean KL, 0.019026 p95, 98.17% top-1. Synthetic B1 and B16 at 32K took 14.8454 and 62.2799 ms, including 1.15 ms of extra B1 matrix work at peak and the extra reads. The more precise router does not repair inaccurate inputs. Check 32K separately.
+
+All five visits at 0531c68f956 were exact at both projections and all four lengths, 0.0144 device h. Distributed controlled front and MLP times with both changes at 2048 rows were 6.861/1.352 ms and 6.977/1.387 ms at 18 and 23. Separate the overlap and pull gains next. At 17e95aa29d1 prioritizing controller reads saved a median 7.55 µs per visit at B1, 10/10 exact comparisons. Expect 0.18 ms per step over 24 controlled visits, subject to schedule overlap.
+
+Projection test estimate 0.10 h implementation, 0.09 device h. First six QKV visits with eight disjoint K classes cost an additional 6 × 70 × 72 × 2048 × 7 bytes per chip (0.847 ms at peak) for decode if materialized. For a 2048-wide prompt, the diagnostic streams a copy per 32 rows, bounding the added read time from below by 54.2 ms for those visits. Project high and low inputs on the same partition before adding the two accumulators. Evaluate the influence on routing, full short logits and the continuation before optimizing storage.

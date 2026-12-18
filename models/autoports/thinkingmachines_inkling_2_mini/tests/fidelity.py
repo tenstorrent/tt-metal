@@ -17,6 +17,7 @@ from ..reference.weights import Checkpoint
 from ..serving.launch import CHECKPOINT
 from ..tt.decoder.bench import point, warm
 from ..tt.decoder.graph import Backbone, Plan, cache_pages
+from ..tt.decoder.planes import split_qkv
 from ..tt.decoder.variants import VARIANTS
 from ..tt.moe.planes import configure
 from ..tt.roofline import VISITS
@@ -125,6 +126,7 @@ def run(mesh, opts):
     mask = load("mask")
     net = Backbone(mesh, Checkpoint(CHECKPOINT), scaled=True, direct=True, paired="INK_LOW_REL" in opts.variant)
     configure(net, Checkpoint(CHECKPOINT), opts.route_planes)
+    split_qkv(net, Checkpoint(CHECKPOINT), opts.qkv_planes)
     cache = [cache_pages(mesh, 17, variant=opts.variant, visit=v) for v in range(len(VISITS))]
     table = torch.randperm(17, generator=torch.Generator().manual_seed(972)).int()[None, :5].contiguous()
     base = None
@@ -170,6 +172,7 @@ def run(mesh, opts):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--qkv-planes", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--route-planes", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--variant", nargs="+", choices=VARIANTS, required=True)
     parser.add_argument(

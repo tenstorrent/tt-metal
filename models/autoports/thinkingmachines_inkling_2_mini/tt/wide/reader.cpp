@@ -39,6 +39,28 @@ void kernel_main() {
     };
     fetch(p.first, 0);
 #endif
+#ifdef INK_QKV_PLANES
+    // This diagnostic has more weights than will fit in a stationary bank.
+    // Both stripe halves must be fetched before starting a blocking stream.
+    for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
+#ifdef INK_WIDE_PIPE
+        if (task != p.first) {
+            fetch(task, 0);
+        }
+        fetch(task, 1);
+#endif
+        for (unsigned col = p.local; col < 72; col += 24) {
+            if (p.owns(task, col)) {
+                ink::stream<1, 72 * INK_QKV_PLANES, 24>(qkv, col * 72 * INK_QKV_PLANES);
+            }
+        }
+    }
+#ifdef INK_WIDE_PIPE
+    done.wait_front(2);
+    done.pop_front(2);
+#endif
+    return;
+#endif
     if (!p.mlp) {
         for (unsigned col = p.local; col < 72; col += 24) {
             ink::stream<1, 72, 8>(qkv, col < 70 ? col * 72 : 0);

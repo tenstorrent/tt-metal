@@ -125,7 +125,11 @@ void kernel_main() {
     if (p.worker < 70) {
 #ifdef INK_RESIDENT
         // CB48 is idle until the first expert down projection.
+#ifdef INK_QKV_PLANES
+        stream<48, 72 * INK_QKV_PLANES, 24>(qkv, p.worker * 72 * INK_QKV_PLANES);
+#else
         stream<48, 72, 24>(qkv, p.worker * 72);
+#endif
 #else
         stream<1, 72, 8>(qkv, p.worker * 72);
 #endif

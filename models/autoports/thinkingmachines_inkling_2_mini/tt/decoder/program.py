@@ -180,6 +180,11 @@ def descriptor(
         raise ValueError("Stripe reuse requires the row-vector reductions")
     dual = "INK_MOE_DUAL" in variant
     compute_flags = [(name, "1") for name in variant]
+    if "qkv_planes" in w:
+        n = w["qkv_planes"]
+        if n not in (2, 4, 8) or visit >= 6 or "INK_LOW_QKV" not in variant:
+            raise ValueError("Expected two-term QKV in the first six visits")
+        compute_flags.append(("INK_QKV_PLANES", str(n)))
     if "route_planes" in w:
         n = w["route_planes"]
         if n not in (2, 4, 8) or tuple(w["router"].shape) != (4 * n, 2304, 32):

@@ -66,6 +66,10 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None, co
         )
         cargs.append((c, args))
     flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
+    if "qkv_planes" in w and not mlp:
+        if visit >= 6 or not split or w["qkv_planes"] not in (2, 4, 8):
+            raise ValueError("Expected two-term QKV in the first six visits")
+        flags.append(("INK_QKV_PLANES", str(w["qkv_planes"])))
     desc = ttnn.ProgramDescriptor(
         kernels=[
             kernel(

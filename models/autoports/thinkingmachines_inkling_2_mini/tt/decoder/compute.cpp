@@ -104,7 +104,18 @@ void kernel_main() {
         reconfig_data_format<SrcOrder::Reverse>(0, 48);
 #ifdef INK_LOW_QKV
         pack_reconfig_data_format(17);
+#ifdef INK_QKV_PLANES
+        DataflowBuffer(0).wait_front(72);
+        matmul_block_init(0, 48);
+        tile_regs_acquire();
+        for (uint32_t pass = 0; pass < INK_QKV_PLANES; ++pass) {
+            moe::project_into<0, 48, 24>(0);
+        }
+        DataflowBuffer(0).pop_front(72);
+        moe::store_tiles<17>();
+#else
         project<0, 48, 17, 72, 24>();
+#endif
         decoder::combine_faces(p.rows);
 #else
         pack_reconfig_data_format(16);
