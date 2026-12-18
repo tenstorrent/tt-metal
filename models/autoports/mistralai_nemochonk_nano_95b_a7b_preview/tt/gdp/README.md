@@ -252,3 +252,26 @@ computes p = o silu(z), the 64-sums of p^2 by one matmul with the ones tile, rsq
 (the wo input). Expected: the 0.95 ms of ttnn ops at 8192 -> ~0.1 ms more in P3; measured layer 8.29 -> 7.45 ms at
 8192 (P3 1.07 -> 1.19), 2.45 -> 2.27 ms at 2048.
 Prefill layer at 8192 now: proj 2.64 (ttnn matmul, HiFi4), conv 0.64, gates 0.30, P1 1.88, P2 1.45, P3 1.19, wo 0.42.
+
+## Round 3 (decode critical path, prefill under the L1 contract; HOURS rows 16-26)
+**Decode role, B=1 critical path** (trace marks, AICLK cycles / 1350 = us; card): hub act ready 6.9, projection DRAM
+reads done 32.7 (15.1 MB, floor 29.5), landing complete 33.6, item build 1.3, gate (now while x is built), dense
+2.2, recurrence 5.6, output 2.8, p sent 46.7, then wo + CCL to ~53 (device span). Changes: gates / z land first,
+K3 moved into the deferred state update, every item's p before the state updates (B=16), q / k l2 norms from the
+diagonal of the Gram matrix (dense loses its norm passes; the norms enter as row / column factors: S relerr
+1.66e-3 -> 0.80e-3, time neutral). B=16 upc2: 143.2 -> 136 us; with the framework's 2-NOC gather multicast the
+landing skew went 13 -> 6 us.
+**Binary size vs the kernel-config ring**: the role is 46.7 KB of objects per core at O3; the stock 69 KB ring
+cannot hold the next program's binaries, which cost a 15.5 us dispatch gap per GDP program (71.2 us at B=1). The
+mesh now opens with the ring enlarged by 64 KB (lead, common.KCFG_EXTRA_KB): 56.7 us. All TRISCs at Os fit the stock
+ring (34 KB, gap 0.4 us) but run 1.6x slower (66.2 us); role.py builds O3 when the ring is enlarged, Os otherwise.
+**Prefill under the L1 contract** (top 320 KB of every core reserved for decode residents; tests reserve it first):
+the ttnn auto matmul config of the input projection shrank its blocks (2.26 -> 3.00 ms at 8192); a 2D-multicast
+config with 2-row output blocks (`prefill.proj_program_config`, T >= 1024) runs 1.81 ms (0.503 at 2048).
+**Chunked kernel**: K (P1) and Q / K (P3) norms from the Gram diagonals as row / column factors (no l2norm passes,
+no transposes; Gram / QK by transposed-in1 matmuls of the raw bf16 tensors); the t-major row permutation by local
+one-packet NoC reads (the RISC-V word copies made the P1 reader ~98 us per item, above the compute); the broadcast
+gate tiles by a few stores + NoC replication (writer 47 -> 23 us per item). P1 profile per item (T=4096): norm 8.8,
+gate 21.7, Gram 5.8, inverse 21.6, W/U0 15.2, A/B 16.1 = 89 us of compute (was 97.5), now the bound.
+GDP prefill layer at 8192: 7.63 ms (reserved L1, auto projection) -> 6.38 ms (proj 1.88, conv 0.63, gates 0.28,
+P1 1.64, P2 1.31, P3 1.10, wo 0.43; synced parts); chunked recurrence alone 4.15 -> 3.61 ms.
