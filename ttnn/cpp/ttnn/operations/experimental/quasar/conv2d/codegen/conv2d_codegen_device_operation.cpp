@@ -81,6 +81,7 @@ std::vector<std::int64_t> plan_key(const cg::Plan& plan) {
         plan.grid_cores,
         plan.group_rows_pad,
         plan.stair,
+        plan.blocks,
         plan.head_first,
         plan.g_k,
         plan.full.has_value()};

@@ -6,7 +6,7 @@
 
 // The plan rule of the codegen conv2d (plan_of and the plan rules it calls). It decides which design a call gets and
 // every field of its plan: the base design (regimes WS2D, BAND, UNBAND, TAPS and its spans: PlanKind::Base), PADGRID
-// (PlanKind::Pad, with STAIR, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its wave),
+// (PlanKind::Pad, with STAIR and BLOCKS, and its row pass for a tiled input), PLANES (PlanKind::Planes, with its wave),
 // NEO_CHANNELS (PlanKind::NeoChannels, with its head-first wave) and KSPLIT (PlanKind::Ksplit: its K groups, the K
 // slice's geometry and the call's own). Each design's program is built by its factory
 // (conv2d_codegen_program_factory.cpp, conv2d_codegen_padgrid.cpp, conv2d_codegen_planes.cpp,
@@ -220,11 +220,13 @@ struct Plan {
     i64 grid_x = 0;
     // PADGRID: wp, the padded row's sticks; group_rows_pad, an M group's padded tile-rows where they are not whole
     // rounds (whole images, or a cut of STAIR's own), else 0; stair, the group's tiles dealt to the NEOs as passes of
-    // one staircase path (STAIR) instead of the slots of its rounds. head_first: the plan as the head-first wave reads
-    // it (its own shares, readers, pipe and bias injector: head_rows, head_readers, wmc_pipe, wmc_bias_inject), set by
-    // the program factory only
+    // one staircase path (STAIR) instead of the slots of its rounds; blocks, a STAIR plan whose passes are blocks of
+    // whole tile-rows instead of runs of that path (BLOCKS, block_deal). head_first: the plan as the head-first wave
+    // reads it (its own shares, readers, pipe and bias injector: head_rows, head_readers, wmc_pipe, wmc_bias_inject),
+    // set by the program factory only
     i64 wp = 0, grid_cores = 0, group_rows_pad = 0;
     bool stair = false;
+    bool blocks = false;
     bool head_first = false;
     // KSPLIT: the K groups and the call's own geometry (geo is the K slice's)
     i64 g_k = 2;
@@ -452,6 +454,21 @@ struct Plan {
     // (stair_len_cap), that costs the busiest NEO least, a pass's fixed work included. The busiest NEO is the first:
     // its passes (stair_passes), the tiles of its last pass (stair_last) and of all its passes (stair_tiles).
     // stair_group_passes: the passes of M group m's NEOs.
+    // BLOCKS (`blocks`; conv2d_padgrid_stair.hpp): the group's tile-rows in rounds of row groups instead, a pass one
+    // row group x one strip of two channel tiles, whose products are a sweep (conv2d_sweep.hpp). block_deal: the row
+    // groups' heights (`rows` tile-rows in the rounds before `late_round`, `late_rows` from it on) that cost the
+    // busiest NEO least, its rounds, and that NEO's cost with its passes' fixed work; none where the plan cannot
+    // take BLOCKS (an odd count of channel tiles, strips that do not divide the NEOs, a 32-bit accumulator, no
+    // bias, more rounds than the kernels' tables hold). blocks_cheaper: BLOCKS costs the busiest NEO less than
+    // STAIR's path does. With `blocks` the stair_* values are the blocks': stair_len the tiles of the tallest
+    // block, stair_passes the rounds.
+    struct BlockDeal {
+        i64 rows = 0, late_rows = 0, late_round = 0, rounds = 0;
+        double rate = 0.0, cost = 0.0;
+    };
+    std::optional<BlockDeal> block_deal() const;
+    bool blocks_cheaper() const;
+    i64 stair_path_len() const;
     i64 stair_len_cap() const;
     i64 stair_len() const;
     i64 stair_passes() const;

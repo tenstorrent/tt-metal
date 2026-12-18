@@ -188,6 +188,13 @@ void bind_conv2d_route(nb::module_& mod) {
                         if (plan.stair) {
                             result["stair_len"] = plan.stair_len();
                             result["stair_passes"] = plan.stair_passes();
+                            result["blocks"] = plan.blocks;
+                            if (plan.blocks) {
+                                const auto deal = *plan.block_deal();
+                                result["block_rows"] = deal.rows;
+                                result["block_late_rows"] = deal.late_rows;
+                                result["block_late_round"] = deal.late_round;
+                            }
                         }
                         const auto regimes = cg::pad_regimes_of_call(call, plan);
                         result["head_wave"] = regimes.head_wave;
