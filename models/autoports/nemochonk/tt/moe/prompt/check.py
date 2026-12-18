@@ -375,6 +375,13 @@ def main():
     p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
     p.add_argument("--tiled-hidden", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.tiled_hidden)])
+    p.add_argument(
+        "--tail-plan",
+        nargs="+",
+        type=int,
+        choices=range(6),
+        help="T4096 local plans, 128/64/32 normalized rows, optionally return half-panel credits",
+    )
     p.add_argument("--normalize-half", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.normalize_half)])
     p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
@@ -392,7 +399,24 @@ def main():
     p.add_argument("--l1-projection", action="store_true", default=Prompt.l1_projection)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     a = p.parse_args()
-    experiments = controls(a)
+    if a.tail_plan is not None and (
+        a.tail_plan[0] != 0
+        or a.rows != [4096]
+        or not a.dual
+        or a.phases != [2]
+        or a.balance != [0]
+        or a.fast_dual != [1]
+        or a.expert_vc != ["one"]
+        or any(a.normalize_half)
+        or any(a.lane_plan)
+        or a.compare_prompt
+        or any(a.slot_reuse)
+        or any(a.reader_store)
+    ):
+        p.error("Use --tail-plan 0 N with --rows 4096 --dual --phases 2 --balance 0 --expert-vc one --fast-dual 1")
+    experiments = [
+        (case, plan) for case in controls(a) for plan in (a.tail_plan if a.tail_plan and case[1] == 2 else [None])
+    ]
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
     if any(a.early_column) and (a.early_column[0] or a.rows != [4096]):
@@ -503,7 +527,7 @@ def main():
                     lane_plan,
                     packet_tiles,
                     mode,
-                    (expert_vc, phases, slot_reuse, reader_store),
+                    ((expert_vc, phases, slot_reuse, reader_store), tail_plan),
                     side,
                     network,
                     half,
@@ -702,6 +726,20 @@ def main():
                     Prompt.pair_tail = bool(pair)
                     print("pull rows", burst, flush=True)
                     Prompt.pull_rows = burst
+                    Prompt.local_plans = tail_plan is not None
+                    if tail_plan is not None:
+                        Prompt.first_norm_rows = (128, 64, 32)[tail_plan % 3]
+                        Prompt.normalize_half = Prompt.first_norm_rows < 128
+                        Prompt.half_credit = tail_plan >= 3
+                        print(
+                            "tail plan",
+                            tail_plan,
+                            "first norm",
+                            Prompt.first_norm_rows,
+                            "half credit",
+                            Prompt.half_credit,
+                            flush=True,
+                        )
                     output = run(
                         mesh,
                         layer,

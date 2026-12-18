@@ -59,6 +59,21 @@ void kernel_main() {
             // Every worker has consumed window n before any sender on
             // any rank may overwrite its 16 receive slots in n+1.
             constexpr uint32_t window = NEMO_MOE_WINDOW;
+#ifdef NEMO_HALF_CREDIT
+            // A burst is exactly one half panel across the two links.
+            // Sem5 counts registration plus second halves. Sem7 counts
+            // first halves. The cross-rank heartbeat follows both waits.
+            static_assert(window == 128 && links * burst == 64);
+            if (i >= 256) {
+                const uint32_t prior = (i - 256) / window;
+                if (i % window < links) {
+                    auto first = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7));
+                    noc_semaphore_wait_min(first, workers * (1 + prior));
+                } else {
+                    noc_semaphore_wait_min(registered, workers * (2 + prior));
+                }
+            }
+#else
             if (i >= 256 && i % window < links) {
 #ifdef NEMO_PAIR_TAIL
                 // Consume credits separately so faster helpers cannot
@@ -71,6 +86,7 @@ void kernel_main() {
                 noc_semaphore_wait_min(registered, workers * (2 + (i - 256) / window));
 #endif
             }
+#endif
 #endif
             for (uint32_t j = 0; j < 2; ++j) {
                 hdr[j]->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(2 - j)});

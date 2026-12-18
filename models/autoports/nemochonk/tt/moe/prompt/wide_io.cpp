@@ -300,7 +300,8 @@ void kernel_main() {
             // expansion workers have consumed both halves. Keep the
             // two halves independent when one helper is late.
             static_assert(panel == 128 && rows % panel == 0 && helpers == 16);
-            if (row == base + 48 + first) {
+            static_assert(NEMO_NORMALIZE_HALF == 32 || NEMO_NORMALIZE_HALF == 64);
+            if (row == base + NEMO_NORMALIZE_HALF - helpers + first) {
                 notify(shared, shared_workers, 6);
             }
 #endif
@@ -371,6 +372,14 @@ void kernel_main() {
                 events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
+#ifdef NEMO_HALF_CREDIT
+        // The helper issues a credit only after reading the entire
+        // 64-row half, combining and draining its final residual write.
+        static_assert(panel == 128 && release == 64 && rows == 4096 && links == 2);
+        if (base % panel == 0 && base + 256 < rows) {
+            notify(senders, links, 7);
+        }
+#endif
         if (base % panel + release == panel && base + 256 - (base % panel) < rows) {
 #ifdef NEMO_PAIR_TAIL
             notify(senders, links, 5 + 2 * slot);

@@ -34,6 +34,8 @@ class Prompt:
     profile_stalls = False
     pair_tail = False
     normalize_half = False
+    first_norm_rows = 64
+    half_credit = False
     expand_rows = None
     pull_rows = 8
     publish_rows = 1
@@ -804,7 +806,14 @@ class Prompt:
             assert self.stage_shared and not (self.split_shared or self.diagonals or pair_tail)
             for k in ks:
                 if role(k) in {"shared_io.cpp", "wide_io.cpp"}:
-                    k.defines = [*k.defines, ("NEMO_NORMALIZE_HALF", "1")]
+                    assert self.first_norm_rows in (32, 64)
+                    k.defines = [*k.defines, ("NEMO_NORMALIZE_HALF", str(self.first_norm_rows))]
+        if self.half_credit:
+            assert self.rows == 4096 and window == 128 and self.expand_rows == 64
+            assert self.links == 2 and self.h == 16 and not (self.half_sum or pair_tail)
+            for k in ks:
+                if role(k) == "wide_io.cpp":
+                    k.defines = [*k.defines, ("NEMO_HALF_CREDIT", "1")]
         if self.expand_rows:
             assert self.expand_rows in (32, 64) and window == 128 and not pair_tail
             assert self.paired_shared and self.overlap_sum and tail and self.parallel
@@ -887,6 +896,8 @@ class Prompt:
                     moe=True,
                 )
                 sender.defines = [*sender.defines, ("NEMO_MOE_WINDOW", str(window))]
+                if self.half_credit:
+                    sender.defines = [*sender.defines, ("NEMO_HALF_CREDIT", "1")]
                 if self.publish_rows > 1:
                     assert self.rows in (2048, 4096) and self.links == 2 and window == 128
                     assert self.publish_rows in (2, 4, 8) and self.pull_rows % self.publish_rows == 0

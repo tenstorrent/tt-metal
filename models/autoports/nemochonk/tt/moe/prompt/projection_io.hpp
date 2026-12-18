@@ -240,26 +240,25 @@ void run() {
                 await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
             }
 #endif
-#ifdef NEMO_NORMALIZE_HALF
-            constexpr uint32_t norm_rows = 64;
-            static_assert(NEMO_MOE_WINDOW == 2 * norm_rows && blocks == 1 && batch % NEMO_MOE_WINDOW == 0);
-#else
             constexpr uint32_t norm_rows = NEMO_MOE_WINDOW;
-#endif
-            if (pass == 2 && start % norm_rows == 0) {
 #ifdef NEMO_NORMALIZE_HALF
-                const uint32_t id = sem + (start / norm_rows) % 2;
-                noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)),
-                    (1 + start / NEMO_MOE_WINDOW) * helpers);
-#elif defined(NEMO_PAIR_TAIL)
-                const auto norm = sem + start / NEMO_MOE_WINDOW % 2;
+            // Two notifications per 128 rows. Start the first 32 or
+            // 64 as soon as all helpers have published that prefix.
+            static_assert(norm_rows == 128 && blocks == 1 && batch % norm_rows == 0);
+            static_assert(NEMO_NORMALIZE_HALF == 32 || NEMO_NORMALIZE_HALF == 64);
+            const bool second = start % norm_rows == NEMO_NORMALIZE_HALF;
+#else
+            constexpr bool second = false;
+#endif
+            if (pass == 2 && (start % norm_rows == 0 || second)) {
+#ifdef NEMO_PAIR_TAIL
+                const auto norm = sem + start / norm_rows % 2;
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(norm)), (1 + start / 256) * helpers);
 #else
                 noc_semaphore_wait_min(
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),
-                    (1 + start / NEMO_MOE_WINDOW) * helpers);
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem + second)),
+                    (1 + start / norm_rows) * helpers);
 #endif
             }
             if constexpr (role == 0) {
