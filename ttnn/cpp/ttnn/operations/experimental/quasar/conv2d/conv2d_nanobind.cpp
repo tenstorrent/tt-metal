@@ -239,6 +239,13 @@ void bind_conv2d_route(nb::module_& mod) {
                         result["strided"] = plan.lanes_strided;
                         if (plan.lanes_strided) {
                             result["export_rows"] = plan.lanes_export_rows();
+                            result["local"] = plan.lanes_local;
+                            if (plan.lanes_local) {
+                                result["cap_rows"] = plan.lanes_local_cap;
+                                result["band_tiles"] = plan.lanes_local_band_tiles();
+                            } else {
+                                result["band_rows"] = plan.lanes_band_rows();
+                            }
                         }
                         result["mode"] = cg::lanes_mode_name(plan.lanes_mode);
                         result["groups"] = plan.lanes_groups();

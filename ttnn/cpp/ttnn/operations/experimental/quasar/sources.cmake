@@ -192,6 +192,7 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     conv2d/codegen/conv2d_codegen_ksplit.cpp
     conv2d/codegen/conv2d_codegen_lanes.cpp
     conv2d/codegen/conv2d_codegen_lanes_s2.cpp
+    conv2d/codegen/conv2d_codegen_lanes_s2p.cpp
     conv2d/codegen/conv2d_codegen_neo_channels.cpp
     conv2d/codegen/conv2d_codegen_padgrid.cpp
     conv2d/codegen/conv2d_codegen_placement.cpp
