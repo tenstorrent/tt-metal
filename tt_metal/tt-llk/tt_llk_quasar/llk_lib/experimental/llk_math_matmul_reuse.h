@@ -22,6 +22,21 @@
 // A row broadcast into Dest runs beside it (_llk_math_matmul_reuse_bcast_row_): the first row of a tile, e.g. a bias,
 // copied down every row of the Dest tiles the products then add onto. It uses neither the MOP nor the matmul's address
 // modifiers and replay slots, so the matmul needs no init after it.
+//
+// The products of a BLOCK, a run of products into consecutive Dest tiles, follow each other with no Dest address
+// written between them (_llk_math_matmul_reuse_block_init_, _llk_math_matmul_reuse_next_tile_). A row broadcast into
+// a block's tiles takes the rows of two tiles from one load of SrcB (_llk_math_matmul_reuse_bcast_rows_init_, _start_,
+// _tile_ and _done_); it takes the replay slots of the single-row broadcast, so a kernel sets up one of the two. Both
+// are for a 16-bit Dest.
+//
+// A product's first MVMUL takes no wait on SrcB's valid bit, here as in tt-llk's own matmul (llk_math_matmul.h).
+// tt-llk's broadcast takes one ahead of its copies out of SrcB because "when unpacking to SrcB the first FPU read of
+// SrcB can see stale data from the unpacker's last write" (_llk_math_eltwise_unary_broadcast_), and the row broadcasts
+// below take the same wait. A product starts at SrcB's first rows (the MVMUL that closes a product clears the source
+// counters) and RELIES on the unpacker having written those rows before its last write, with the tilizing unpack
+// (UNPACR_TILIZE) as with a whole-tile unpack, and with a tile whose first rows a tilize writes and whose rest is
+// unpacked by faces (UNPACR1_FACE), the valid bit set by the last of them. Where that does not hold, a product needs
+// the broadcasts' wait ahead of its first MVMUL, once for every input tile loaded.
 
 namespace llk_math_matmul_reuse_detail
 {
@@ -39,6 +54,47 @@ constexpr std::uint32_t movb2d_bcast_row = 1;
 // 32-bit Dest the counter reset that takes SrcB back to the first face.
 template <bool EN_32BIT_DEST>
 constexpr std::uint32_t bcast_row_replay_len = bcast_row_fpu_issues + (EN_32BIT_DEST ? 1 : 0);
+
+// The address modifier that closes the last product of a block of them (_llk_math_matmul_reuse_next_tile_): the Dest
+// counter back to the block's first tile. With a 16-bit Dest the row broadcast leaves this slot unused.
+constexpr std::uint8_t block_done_addr_mod = ckernel::ADDR_MOD_7;
+
+// The row broadcast into a block's tiles (_llk_math_matmul_reuse_bcast_rows_tile_): SrcB holds bcast_rows rows, one
+// under the other, and each has a replay image of one Dest tile's copies, in the slots after the matmul's image.
+constexpr std::uint32_t bcast_rows = 2;
+
+constexpr std::uint32_t bcast_rows_replay_start(const std::uint32_t row)
+{
+    return bcast_row_replay_start + row * bcast_row_fpu_issues;
+}
+
+// Records one Dest tile's copies of SrcB row ROW: Dest faces 0 and 2 read SrcB's face 0, Dest faces 1 and 3 its face
+// 1; the tile's last copy moves the Dest counter on to the next tile, with the matmul's tile-closing modifier.
+template <std::uint32_t ROW>
+inline void bcast_rows_record()
+{
+    ckernel::load_replay_buf<bcast_rows_replay_start(ROW), bcast_row_fpu_issues>(
+        []
+        {
+#pragma GCC unroll 4
+            for (std::uint32_t face = 0; face < ckernel::trisc::NUM_FACES; ++face)
+            {
+                const std::uint32_t src_row = (face % ckernel::MAX_NUM_FACES_C_DIM) * ckernel::trisc::FACE_R_DIM + ROW;
+#pragma GCC unroll 4
+                for (const auto row : ckernel::math::fpu_row_offsets<ckernel::trisc::FACE_R_DIM>())
+                {
+                    const bool tile_done = face + 1 == ckernel::trisc::NUM_FACES && row + ckernel::math::ELTWISE_MATH_ROWS == ckernel::trisc::FACE_R_DIM;
+                    TTI_MOVB2D(
+                        ckernel::p_mov::DEST_NORM,
+                        src_row,
+                        tile_done ? ckernel::ADDR_MOD_5 : bcast_row_addr_mod,
+                        ckernel::math::FPU_MOV_ROWS,
+                        ckernel::p_movb2d::BCAST_OFF,
+                        face * ckernel::trisc::FACE_R_DIM + row + movb2d_bcast_row);
+                }
+            }
+        });
+}
 } // namespace llk_math_matmul_reuse_detail
 
 /**
@@ -105,6 +161,70 @@ inline void _llk_math_matmul_reuse_tile_(const std::uint32_t dst_index, const st
     ckernel::math::_set_dst_write_addr_by_rows_(dst_index);
     ckernel::ckernel_template::run_bank0_sw_cntl(ckernel::instrn_buffer);
     TT_SETRWC(clear_src, 0 /*Cr*/, 0 /*D*/, ckernel::p_setrwc::SET_ABD_F);
+}
+
+/**
+ * @brief Programs the block-closing address modifier of @ref _llk_math_matmul_reuse_next_tile_ beside the matmul.
+ *
+ * A BLOCK is a run of products into consecutive Dest tiles, e.g. the accumulators of one K step. The matmul's own
+ * tile-closing modifier moves the Dest counter on by a tile; the modifier programmed here closes the block's last
+ * product instead and clears the counter, which takes it back to the Dest section's first tile, where a block starts.
+ * So the products of a block need neither a Dest address written between them nor an instruction of their own to
+ * release a source register.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @note Call it once, after @ref _llk_math_matmul_reuse_init_. A 16-bit Dest only: with a 32-bit Dest
+ *       @ref _llk_math_matmul_reuse_bcast_row_init_ owns the modifier.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_math_matmul_reuse_block_init_()
+{
+    static_assert(!EN_32BIT_DEST, "the block-closing address modifier is the 32-bit row broadcast's");
+    ckernel::addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = 0, .clr = 1, .cr = 0},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(llk_math_matmul_reuse_detail::block_done_addr_mod);
+}
+
+/**
+ * @brief Multiplies the tiles in SrcB and SrcA into the Dest tile the Dest counter stands at, releases the source
+ * registers in clear_src and moves the Dest counter on.
+ *
+ * The product's closing MVMUL releases the registers and moves the counter: to the next Dest tile, or with block_done
+ * back to the Dest section's first tile, where the block starts. Nothing is written between two products, so their
+ * instructions queue back to back.
+ *
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @param src_a_format: Effective SrcA register format (input 1).
+ * @param src_b_format: Effective SrcB register format (input 0).
+ * @param clear_src: Source registers to release, values = <p_setrwc::CLR_A/CLR_B/CLR_AB>. Release the register(s) whose
+ *        next tile the unpack thread hands over; the other one is reused as it is.
+ * @param block_done: The product is the last of its block.
+ * @note Call @ref _llk_math_matmul_reuse_init_ and @ref _llk_math_matmul_reuse_block_init_ first. A block's first
+ *       product goes where the Dest address stands: the Dest section's first tile once the counters are reset, as
+ *       @ref _llk_math_matmul_reuse_bcast_rows_done_ leaves them. 32x32 tiles only.
+ */
+template <ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline void _llk_math_matmul_reuse_next_tile_(
+    const DataFormat src_a_format, const DataFormat src_b_format, const std::uint32_t clear_src, const bool block_done)
+{
+    namespace detail = llk_math_matmul_reuse_detail;
+    LLK_ASSERT(
+        clear_src == ckernel::p_setrwc::CLR_A || clear_src == ckernel::p_setrwc::CLR_B || clear_src == ckernel::p_setrwc::CLR_AB,
+        "clear_src must release SrcA, SrcB or both");
+    constexpr std::uint32_t replay_len = _llk_math_matmul_replay_buf_len_<false /*ENABLE_2X_FORMAT*/>();
+    const std::uint32_t phases         = ckernel::math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format).phase_count;
+    // As the MOP of _llk_math_matmul_reuse_init_ runs a tile, but for its closing MVMUL.
+    for (std::uint32_t phase = 1; phase < phases; ++phase)
+    {
+        TTI_REPLAY(0 /*start_idx*/, replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        TTI_MVMUL(ckernel::p_setrwc::CLR_NONE, 0 /*Inst_Mod19*/, ckernel::ADDR_MOD_4, 0 /*Dst*/);
+    }
+    TTI_REPLAY(0 /*start_idx*/, replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    TT_MVMUL(clear_src, 0 /*Inst_Mod19*/, block_done ? detail::block_done_addr_mod : ckernel::ADDR_MOD_5, 0 /*Dst*/);
 }
 
 /**
@@ -199,8 +319,10 @@ template <bool EN_32BIT_DEST>
 inline void _llk_math_matmul_reuse_bcast_row_(const std::uint32_t dst_index, const std::uint32_t dst_step, const std::uint32_t num_tiles)
 {
     namespace detail = llk_math_matmul_reuse_detail;
-    // MOVB2D does not wait for SrcB by itself. MATH drains the products issued before, so that their release of the
-    // source registers has landed before SRCB_VLD tests SrcB.
+    // The wait that tt-llk's own broadcast takes ahead of its moves (_llk_math_eltwise_unary_broadcast_): MATH drains
+    // the instructions issued before, so that their release of the source registers has landed before SRCB_VLD tests
+    // SrcB, and the copies then start behind the valid bit and not with it ("when unpacking to SrcB the first FPU read
+    // of SrcB can see stale data from the unpacker's last write").
     TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::MATH, ckernel::p_stall::WAIT_SFPU, ckernel::p_stall::SRCB_VLD);
     for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
     {
@@ -214,4 +336,82 @@ inline void _llk_math_matmul_reuse_bcast_row_(const std::uint32_t dst_index, con
             0 /*load_mode*/);
     }
     TTI_CLEARDVALID(EN_32BIT_DEST ? ckernel::p_cleardvalid::CLR_SRCAB_VLD : ckernel::p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+}
+
+/**
+ * @brief Programs the row broadcast into a block's Dest tiles (@ref _llk_math_matmul_reuse_bcast_rows_tile_) beside the
+ * matmul.
+ *
+ * Records, for each of the two rows SrcB holds, the copies of one Dest tile: the source row of SrcB's faces 0 and 1
+ * down the rows of Dest faces 0 and 2, 1 and 3. The last copy of a tile moves the Dest counter on to the next tile,
+ * with the matmul's tile-closing modifier, so the tiles of a block follow each other with nothing written between.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @note Call it once, after @ref _llk_math_matmul_reuse_init_, INSTEAD of
+ *       @ref _llk_math_matmul_reuse_bcast_row_init_: the two take the same replay slots. A 16-bit Dest and 32x32
+ *       tiles only. On the unpack thread, @ref _llk_unpack_matmul_tilize_in0_load_bcast_rows_ loads the rows.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_math_matmul_reuse_bcast_rows_init_()
+{
+    namespace detail = llk_math_matmul_reuse_detail;
+    static_assert(!EN_32BIT_DEST, "the row broadcast into a block's tiles copies with MOVB2D: a 16-bit Dest");
+    static_assert(
+        detail::bcast_rows_replay_start(detail::bcast_rows) <= detail::replay_slots, "the rows' images do not fit the replay buffer beside the matmul");
+    static_assert(detail::bcast_rows == 2, "an image is recorded for each row");
+
+    ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(detail::bcast_row_addr_mod);
+    detail::bcast_rows_record<0>();
+    detail::bcast_rows_record<1>();
+}
+
+/**
+ * @brief Starts the row broadcast into a block's Dest tiles: waits for the rows in SrcB and points the Dest counter
+ * at the Dest section's first tile.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @note Call @ref _llk_math_matmul_reuse_bcast_rows_init_ first; then @ref _llk_math_matmul_reuse_bcast_rows_tile_
+ *       once for each tile of the block, in the tiles' order, and @ref _llk_math_matmul_reuse_bcast_rows_done_.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_math_matmul_reuse_bcast_rows_start_()
+{
+    static_assert(!EN_32BIT_DEST, "the row broadcast into a block's tiles copies with MOVB2D: a 16-bit Dest");
+    // The wait that tt-llk's own broadcast takes ahead of its moves (_llk_math_eltwise_unary_broadcast_): MATH drains
+    // the instructions issued before, so that their release of the source registers has landed before SRCB_VLD tests
+    // SrcB, and the copies then start behind the valid bit and not with it ("when unpacking to SrcB the first FPU read
+    // of SrcB can see stale data from the unpacker's last write").
+    TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, ckernel::p_stall::MATH, ckernel::p_stall::WAIT_SFPU, ckernel::p_stall::SRCB_VLD);
+    ckernel::math::_reset_counters_<ckernel::p_setrwc::SET_ABD_F>();
+}
+
+/**
+ * @brief Copies row ROW of the rows in SrcB down every row of the Dest tile the Dest counter stands at, and moves the
+ * counter on to the next tile.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @tparam ROW: The row of SrcB's two top faces to copy, values = 0 - 1
+ * @note Between @ref _llk_math_matmul_reuse_bcast_rows_start_ and @ref _llk_math_matmul_reuse_bcast_rows_done_.
+ */
+template <bool EN_32BIT_DEST, std::uint32_t ROW>
+inline void _llk_math_matmul_reuse_bcast_rows_tile_()
+{
+    namespace detail = llk_math_matmul_reuse_detail;
+    static_assert(!EN_32BIT_DEST && ROW < detail::bcast_rows, "one of the rows SrcB holds, into a 16-bit Dest");
+    TTI_REPLAY(detail::bcast_rows_replay_start(ROW), detail::bcast_row_fpu_issues, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+}
+
+/**
+ * @brief Ends the row broadcast into a block's Dest tiles: releases SrcB and takes the Dest counter back to the Dest
+ * section's first tile, where the block's products start.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @note Products of @ref _llk_math_matmul_reuse_next_tile_ can follow without another call.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_math_matmul_reuse_bcast_rows_done_()
+{
+    static_assert(!EN_32BIT_DEST, "the row broadcast into a block's tiles copies with MOVB2D: a 16-bit Dest");
+    TTI_CLEARDVALID(ckernel::p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+    ckernel::math::_reset_counters_<ckernel::p_setrwc::SET_ABD_F>();
 }
