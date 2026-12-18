@@ -506,20 +506,6 @@ void create_and_cache_mesh_workload(
     }
 }
 
-// The allocation context that tags allocations made while building a long-lived workload of the operation, so the trace
-// allocation tracker can skip them (TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE).
-template <DeviceOperationConcept mesh_device_operation_t>
-std::string program_cache_allocation_context(
-    const typename mesh_device_operation_t::operation_attributes_t& operation_attributes) {
-    auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
-    std::string alloc_ctx =
-        std::string(tt::tt_metal::kProgramCacheAllocationContextPrefix) + " " + std::string(op_name);
-    for (const auto& [name, value] : ttsl::reflection::get_attributes(operation_attributes)) {
-        alloc_ctx += " " + std::string(name) + "=" + value.to_string();
-    }
-    return alloc_ctx;
-}
-
 // Keep tracker-only context construction out of use_mesh_workload's
 // cache-hit instruction path. This wrapper is called only for a cache miss when
 // tracking was enabled at process startup.
@@ -532,8 +518,13 @@ template <DeviceOperationConcept mesh_device_operation_t, typename UseWorkload>
     tt::tt_metal::program_cache::detail::ProgramCache& program_cache,
     const ProgramCacheKey& program_key,
     const UseWorkload& use_workload) {
-    tt::tt_metal::AllocationContextGuard ctx_guard(
-        program_cache_allocation_context<mesh_device_operation_t>(operation_attributes));
+    auto op_name = get_operation_name<mesh_device_operation_t>(operation_attributes);
+    std::string alloc_ctx =
+        std::string(tt::tt_metal::kProgramCacheAllocationContextPrefix) + " " + std::string(op_name);
+    for (const auto& [name, value] : ttsl::reflection::get_attributes(operation_attributes)) {
+        alloc_ctx += " " + std::string(name) + "=" + value.to_string();
+    }
+    tt::tt_metal::AllocationContextGuard ctx_guard(alloc_ctx);
     create_and_cache_mesh_workload<mesh_device_operation_t>(
         operation_attributes, tensor_args, tensor_return_value, mesh_device, program_cache, program_key, use_workload);
 }
@@ -923,9 +914,6 @@ CompiledProgram compile(
     if (workload != nullptr) {
         detail::validate_on_cache_hit<mesh_device_operation_t>(operation_attributes, tensor_args);
     } else {
-        // Tagged as launch tags a workload it caches, so the trace allocation tracker can skip these allocations too.
-        tt::tt_metal::AllocationContextGuard ctx_guard(
-            detail::program_cache_allocation_context<mesh_device_operation_t>(operation_attributes));
         workload = std::make_shared<CachedProgramFactory>(detail::create_mesh_workload<mesh_device_operation_t>(
             operation_attributes, tensor_args, tensor_return_value, mesh_device));
         tt::tt_metal::experimental::program_preparation::compile(
