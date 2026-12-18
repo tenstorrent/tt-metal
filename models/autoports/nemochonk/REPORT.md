@@ -1,4 +1,4 @@
-Current item: Model and test repeated weight reuse within streamed expert windows | Started 2026-12-18T09:13:23Z | Next: Check the sampler at two-way scan width and retest B16 on the same route trace | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Isolate the five multicast counters from the fabric sender | Started 2026-12-18T09:14:37Z | Next: Retest long-context index multicast and measure batched decode | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1077,3 +1077,7 @@ Estimate 0.27 h of the four-lane budget for a paired shared worker. Each of 16 c
 09:12 UTC. 1797585111 8c1e4d53b1 output exact at 2/3/4/5/6 lanes with identical routes, 5990/4511/4816/4888/5345 µs. All moves beyond 3 regress, so no four-lane conversion on this layout. Saved the 0.8 h integration estimate. Continue the 16-worker shared experiment separately because of its lower memory traffic.
 
 09:13 UTC. 1797585134 exact B4 with 3 active, including all cache bytes C0/1/31/32/2047/2048/4095/32768. 32768 dual 280.61 vs filtered 170.12 µs. Signed scan follow-up estimate 0.15 h (serving/notes.md). Aim 75–125 µs using two processors. For prompt experts, bound repeated W1/W2 weight reuse before prototyping it. 852 groups over 464 experts leave 388 extra full 1.671 MB weight transfers, 1266 µs per L5 T2048 above the compulsory floor. Complete suppression previously saved only ~507 µs when all other traffic and computation remained. Estimate 0.12 h to quantify how many transfers could be removed while preserving the panel delivery schedule.
+
+09:14 UTC. CPU expert reuse bound on 28 fixed routes of 512 rows repeated to 2048. Group IDs follow first occurrence of each new 32-route tile. The 827.2 tiles per layer have 365.4 distinct experts. Within 128/256/512/1024/2048-row windows, at most 24/67/134/285/462 reloads saved by grouping subsequent tiles with their expert, ~15/42/84/177/284 µs if proportional to the exposed 507 µs total weight cost. Waiting for each enlarged window to finish before streaming its rows would cost 0/163/498/1177/2537 µs in a serial model at 5.7 µs/group and 170 µs per sum panel. Avoid simple window sorting. Consider only schemes retaining the panel schedule.
+
+09:14 UTC. Static review found the multicast prototype's extra five semaphores on the two-direction fabric sender, leaving insufficient unreserved IDs. Canceled my queued unlaunched multicast job at the lock and restricted those counters to their actual local workers. Sender now has 8 IDs available. Estimate 0.05 h including validation setup.

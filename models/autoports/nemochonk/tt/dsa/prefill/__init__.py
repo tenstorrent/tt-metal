@@ -175,8 +175,10 @@ def bind(
 
         exchange = Exchange(mesh, sender, peers)
         shared = staging.merge(exchange.cores)
+    # Both fabric directions need private semaphores on the sender.
+    # The five extra multicast counters belong only to the local scan.
     sems = [
-        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0)
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, staging if multicast_index and i >= 8 else shared, 0)
         for i in range(
             13
             if multicast_index
