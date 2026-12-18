@@ -29,6 +29,7 @@ from helpers.format_config import DataFormat
 from helpers.llk_params import (
     BroadcastType,
     DestAccumulation,
+    L1Accumulation,
     PackerReluType,
     StochasticRounding,
     Transpose,
@@ -72,6 +73,9 @@ class PackEffects:
     relu_threshold: float = 0.0
     edge_mask: Optional[PackEdgeMask] = None
     stoch_rnd: StochasticRounding = StochasticRounding.No
+    #: Whether the packer adds onto what L1 already holds rather than
+    #: overwriting it. The run then needs that L1, as `l1_acc_onto`.
+    l1_acc: L1Accumulation = L1Accumulation.No
 
 
 @dataclass
@@ -426,6 +430,12 @@ class Golden:
         that span tiles, and several `into` slots each take an equal share.
         """
         sources, intos = _as_slots(source), _as_slots(into)
+        l1_acc = cfg.pack.l1_acc == L1Accumulation.Yes
+        if l1_acc and len(intos) > 1:
+            raise ValueError(
+                "L1 accumulation is modelled one output tile at a time, not "
+                "for a pack that spans tiles"
+            )
 
         def run(regs: Registers) -> None:
             dest = (
@@ -442,6 +452,7 @@ class Golden:
                 edge_mask=cfg.pack.edge_mask,
                 stoch_rnd=cfg.pack.stoch_rnd,
                 geometry=cfg.geometry,
+                l1_acc_onto=regs[intos[0]] if l1_acc else None,
             )
             if len(intos) == 1:
                 regs[intos[0]] = l1
@@ -451,7 +462,10 @@ class Golden:
                 regs[slot] = l1[i * share : (i + 1) * share]
 
         return Step(
-            f"dest_to_l1({_slot_names(intos)})", run, reads=sources, writes=intos
+            f"dest_to_l1{'+=' if l1_acc else ''}({_slot_names(intos)})",
+            run,
+            reads=tuple(sources) + (tuple(intos) if l1_acc else ()),
+            writes=intos,
         )
 
     def broadcast(
@@ -668,6 +682,7 @@ class Golden:
         dest_out: Optional[List[torch.Tensor]] = None,
         layout: Optional[object] = None,
         pack: Optional[PackEffects] = None,
+        l1_acc_onto: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run the operation on stimuli and return the result values.
 
@@ -675,6 +690,8 @@ class Golden:
         instance of :attr:`LAYOUT` and `pack` the packer's effects. `dest_out`
         collects each output tile's Dest before the pack. `num_faces_r_dim` is
         the kernel's ``NUM_FACES_R_DIM``, which only a broadcast reads.
+        `l1_acc_onto` is what the output buffer holds before the run, such as
+        an earlier run's result, which ``PackEffects(l1_acc=Yes)`` adds onto.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
@@ -721,6 +738,24 @@ class Golden:
                 regs[self.source(operand, tile)] = image[
                     tile * tile_bytes : (tile + 1) * tile_bytes
                 ]
+
+        if (cfg.pack.l1_acc == L1Accumulation.Yes) != (l1_acc_onto is not None):
+            raise ValueError(
+                "PackEffects(l1_acc=Yes) adds onto what L1 already holds, so "
+                "pass that as l1_acc_onto, and pass it only then"
+            )
+        if l1_acc_onto is not None:
+            held = self.blocks.pack_to_l1(l1_acc_onto, out_format, geometry=geometry)
+            tile_bytes = tile_bytes_for(
+                out_format, geometry.num_faces, geometry.face_r_dim
+            )
+            if len(held) != cfg.output_tiles * tile_bytes:
+                raise ValueError(
+                    f"l1_acc_onto holds {len(held) // tile_bytes} tiles, the "
+                    f"run packs {cfg.output_tiles}"
+                )
+            for tile in range(cfg.output_tiles):
+                regs[Out(tile)] = held[tile * tile_bytes : (tile + 1) * tile_bytes]
 
         chain = self.chain_for(cfg)
         missing = [str(slot) for slot in chain.inputs() if slot not in regs]
