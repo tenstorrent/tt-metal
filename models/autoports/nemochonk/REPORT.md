@@ -1,4 +1,4 @@
-Current item: Activate the validated 12-block GDP input buffer for single-user decode | Started 2026-12-18T09:42:28Z | Next: Profile the 149 KiB prompt path and compare next B1 schedules | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
+Current item: Adopt B16 paired GDP reads and the verified 149 KiB configuration ring | Started 2026-12-18T09:43:52Z | Next: Audit BF16 attention latency and serve a checkpoint with all optimizations | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1172,3 +1172,48 @@ At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final updat
 1797586840 standalone grouped E L5 T2048 exact. Column releases 0/1/2/3/5/6/7 4513/4995/4677/4495/4596/4548/4413 µs. Mask 7 (both projections, two transaction IDs) saves 100 µs. Try in L5/27 with partial panels and physical short bucket. Expected at most 45 ms saved per 32768 prompt, estimate 0.05 h.
 
 09:42 UTC. B1 1797586867 6078df93b1 with depth 12 and dual sampling compared with 1797585869. All 44800 route IDs exact. At 4096/32768 forward 8.784/9.100 vs 8.881/9.202 ms, feedback 8.803/9.135 vs 8.915/9.257. 32K GDP time 92.22 µs per layer. Enable depth 12 for single-user GDP. The isolated GDP check explicitly assigns the requested depth for standalone controls. Batched depth remains 4. Estimate 0.03 h.
+
+09:44 UTC. 1797586920, 0203fa296e 149 KiB with B16 decode resident and sliced prefill. CB audit passed, highest 749568 B. Exact repeat and per-stage logits. Cold T128/4096/32768 0.05991/0.67909/5.87085 s. Adopt 149 KiB and the paired, tiled B16 GDP path after 1797586289. Keep explicit 133 KiB and 69/101 checks and validate both default and explicit 149 KiB budgets of 1378400 B. Estimate 0.07 h. The 1.410 s DSA cost at 32K vs 55 ms FPU warrants a separate BF16 window study. Estimate 0.10 h.
+
+## 1797586920-0203fa296e
+
+FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements.
+
+### Cold prompt 128
+
+| Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000000 | 0.000207 | +0.000207 | — |
+| GDP | 0.000830 | 0.018260 | +0.017430 | 4.55% |
+| DSA | 0.000134 | 0.003380 | +0.003246 | 3.97% |
+| Dense | 0.000127 | 0.001947 | +0.001820 | 6.53% |
+| MoE | 0.001335 | 0.044846 | +0.043512 | 2.98% |
+| Head | 0.000003 | 0.000939 | +0.000936 | 0.28% |
+| Unassigned difference | 0.000000 | -0.009666 | -0.009666 | — |
+| Uninterrupted | 0.002429 | 0.059914 | +0.057485 | 4.05% |
+
+### Cold prompt 4096
+
+| Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000000 | 0.003777 | +0.003777 | — |
+| GDP | 0.026564 | 0.164648 | +0.138084 | 16.13% |
+| DSA | 0.005683 | 0.112614 | +0.106932 | 5.05% |
+| Dense | 0.004067 | 0.023513 | +0.019446 | 17.30% |
+| MoE | 0.042706 | 0.411498 | +0.368793 | 10.38% |
+| Head | 0.000003 | 0.000937 | +0.000934 | 0.28% |
+| Unassigned difference | 0.000000 | -0.037898 | -0.037898 | — |
+| Uninterrupted | 0.079022 | 0.679090 | +0.600068 | 11.64% |
+
+### Cold prompt 32768
+
+| Stage | Floor (s) | Measured (s) | Gap (s) | Utilization |
+|---|---:|---:|---:|---:|
+| Embedding | 0.000000 | 0.031609 | +0.031609 | — |
+| GDP | 0.212511 | 1.285211 | +1.072700 | 16.54% |
+| DSA | 0.055148 | 1.409831 | +1.354683 | 3.91% |
+| Dense | 0.032538 | 0.144355 | +0.111817 | 22.54% |
+| MoE | 0.341645 | 3.289903 | +2.948258 | 10.38% |
+| Head | 0.000003 | 0.000962 | +0.000959 | 0.28% |
+| Unassigned difference | 0.000000 | -0.291023 | -0.291023 | — |
+| Uninterrupted | 0.641845 | 5.870847 | +5.229003 | 10.93% |

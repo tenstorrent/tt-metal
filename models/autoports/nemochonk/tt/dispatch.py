@@ -4,7 +4,7 @@
 # Blackhole get_max_worker_l1_unreserved_size(), before the config ring.
 # Keep this available to the launch process without hardware discovery.
 UNRESERVED = 1_530_976
-DEFAULT_RING_KIB = 133
+DEFAULT_RING_KIB = 149
 DEFAULT_TRACE_BYTES = 64_000_000
 PACKED_TRACE_BYTES = 96_000_000
 

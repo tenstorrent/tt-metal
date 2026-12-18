@@ -30,6 +30,8 @@ def bind_mixer(layer, b, site, res, out, batch):
     divide = [("NEMO_REBALANCE", "1")] if rebalance else []
     rows = 16 if striped and batch == 16 and getattr(stage, "tile16", False) else min(batch, 8)
     batch_gather = getattr(stage, "batch_gather", 0) if striped else 0
+    if batch_gather is None:
+        batch_gather = 5 if batch == 16 else 0
     tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
     readout = [("NEMO_TILED_READOUT", str(rows))] if tiled else []
     local = striped and batch == 16 and getattr(stage, "local_input", False)

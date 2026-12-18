@@ -160,7 +160,8 @@ class TestDispatch(unittest.TestCase):
         p = argparse.ArgumentParser()
         settings(p, context=4096)
         for args, kib, size in (
-            ([], 133, 1394784),
+            ([], 149, 1378400),
+            (["--ring-kib", "149"], 149, 1378400),
             (["--ring-kib", "101"], 101, 1427552),
             (["--ring-kib", "133"], 133, 1394784),
             (["--ring-kib", "69"], 69, 1460320),
