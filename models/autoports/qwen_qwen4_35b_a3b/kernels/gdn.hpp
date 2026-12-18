@@ -160,7 +160,7 @@ ALWI void qk_norm(uint32_t eps_bits) {
 
 // gate columns: gb tile slot 0 col0 = g (log decay) per user row, slot 1 col0 = beta per user row.
 // adt: fp32 tiles [0] dt (row0, cols 16..31), [1] -exp(A_log) (row0, cols 16..31)
-template <uint32_t cb_x, uint32_t cb_adt, uint32_t cb_cst, uint32_t cb_t, uint32_t cb_gb>
+template <uint32_t cb_x, uint32_t cb_adt, uint32_t cb_cst, uint32_t cb_t, uint32_t cb_gb, uint32_t BA = NX - 1>
 ALWI void gates(uint32_t h) {
     // cb_t (3 tiles, one-shot): [0] softplus(ba + dt), [1] sigmoid(ba), [2] g = negA * [0]
     cb_wait_front(cb_adt, 2);
@@ -168,7 +168,7 @@ ALWI void gates(uint32_t h) {
     cfg_bin(cb_x, cb_adt, cb_t);
     add_bcast_rows_init(cb_x, cb_adt);
     tile_regs_acquire();
-    add_tiles_bcast_rows(cb_x, cb_adt, NX - 1, 0, 0);
+    add_tiles_bcast_rows(cb_x, cb_adt, BA, 0, 0);
     softplus_tile_init();
     softplus_tile(0, 0x3f800000u, 0x3f800000u, 0x41a00000u);
     tile_regs_commit();
@@ -178,7 +178,7 @@ ALWI void gates(uint32_t h) {
     cfg_un(cb_x, cb_t);
     copy_init(cb_x);
     tile_regs_acquire();
-    copy_tile(cb_x, NX - 1, 0);
+    copy_tile(cb_x, BA, 0);
     sigmoid_tile_init();
     sigmoid_tile(0);
     tile_regs_commit();
