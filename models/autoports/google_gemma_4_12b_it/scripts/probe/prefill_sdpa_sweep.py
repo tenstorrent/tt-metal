@@ -20,7 +20,7 @@ def fid(name):
     return {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}[name]
 
 
-for kind in ("sliding", "full"):
+for kind in os.environ.get("KINDS", "sliding,full").split(","):
     nkv, hd, bs = (8, 256, 32) if kind == "sliding" else (1, 512, 128)
     win = 1024 if kind == "sliding" else None
     maxlen = max(STARTS) + S
@@ -49,20 +49,15 @@ for kind in ("sliding", "full"):
         tiles = 2 * 16 * keys * hd / 32768
         floor = tiles * 32 / (110 * AICLK * 1e6)
         res = []
-        for qc, kc in [
-            (128, 128),
-            (128, 256),
-            (256, 256),
-            (128, 512),
-            (256, 512),
-            (512, 512),
-            (512, 256),
-            (64, 512),
-            (256, 1024),
-        ]:
+        combos = [tuple(int(v) for v in c.split("x")) for c in os.environ.get("COMBOS", "128x128,256x256").split(",")]
+        for qc, kc in combos:
             if c0 % qc or c0 % kc:
                 continue
-            for fname, approx in [("hifi2", False), ("lofi", False), ("hifi2", True)]:
+            fids = [
+                (f.split(":")[0], f.endswith(":approx"))
+                for f in os.environ.get("FIDS", "hifi2,lofi,hifi2:approx").split(",")
+            ]
+            for fname, approx in fids:
                 cfg = ttnn.init_device_compute_kernel_config(
                     dev.arch(),
                     math_fidelity=fid(fname),
