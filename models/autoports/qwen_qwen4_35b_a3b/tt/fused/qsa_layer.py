@@ -8,7 +8,7 @@ import os
 
 import torch
 from tt.fused.common import LayoutAlloc, core, crs, f32_bits
-from tt.fused.gdn_layer import RES, res_args, res_new_tag, res_place
+from tt.fused.gdn_layer import RES, RES_OFF, RES_TILES, res_args, res_new_tag
 from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
 from ttnn._ttnn.program_spec import KernelBuildOptLevel as OptLevel
 
@@ -152,6 +152,24 @@ def packed_weights(L, li, md):
     return out, meta
 
 
+def res_place_shared_id(la, cores, share):
+    """gdn_layer.res_place without a CB id of its own: this program uses all 64. The pad CB takes the buffer index of
+    CB `share`, which lives only on cores disjoint from `cores` (one index, two CBs on disjoint cores). The pad is not
+    registered in la (no name, not in la.check), and the kernels never touch it."""
+    assert not set(la.where[share]) & set(cores), f"{share} shares cores with the resident blob"
+    top = (max(la.top[c] for c in cores) + la.ALIGN - 1) // la.ALIGN * la.ALIGN
+    assert top + 64 <= RES_OFF, f"HC-core CBs end at {top:#x}, past the resident blob at {RES_OFF:#x} - 64"
+    f = ttnn.CBFormatDescriptor(buffer_index=la.ids[share], data_format=ttnn.bfloat16, page_size=64)
+    la.descs.append(
+        ttnn.CBDescriptor(total_size=RES_OFF - top, core_ranges=crs([core(c) for c in cores]), format_descriptors=[f])
+    )
+    for c in cores:
+        la.top[c] = RES_OFF
+    la.add("wd", "bfp8", RES_TILES[0], cores)
+    la.add("wu", "bfp8", RES_TILES[1], cores)
+    assert la.offs["wd"] == RES_OFF
+
+
 def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
     """One parity program (par selects the all-reduce slot/semaphore). Returns (MeshProgramDescriptor, LayoutAlloc,
     leader cores)."""
@@ -255,7 +273,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
             continue
         la.add(name, fmt, n, cores)
     if RES:
-        res_place(la, HC)  # wd/wu at gdn_layer.RES_OFF on the HC cores, after all their other CBs
+        res_place_shared_id(la, HC, "o")  # wd/wu at gdn_layer.RES_OFF on the HC cores, after all their other CBs
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB (att core {la.top[ATT0]/1024:.1f} KB)")
     la.check_l1(md, [t["rb"].buffer_address()] + list(t["gsem_addr"]), "qsa_layer")
     sems = dict(
@@ -430,7 +448,11 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0, res=(0, 0, 0)):
                     ("QSA_GSEL_HIST", os.environ.get("QSA_GSEL_HIST", "0")),  # ranged histogram (r57: 11 us slower)
                     ("QSA_FOLD_BATCH", os.environ.get("QSA_FOLD_BATCH", "1")),  # leader fold: 4 tiles per DEST batch
                     ("QSA_TAILLATE", os.environ.get("QSA_TAILLATE", "1")),  # tail core: scan before its cache rmw
-                    ("QSA_LDMSEL", os.environ.get("QSA_LDMSEL", "1")),  # MSD radix select in local memory
+                    ("QSA_LDMSEL", os.environ.get("QSA_LDMSEL", "1")),
+                    (
+                        "QSA_SGSEL",
+                        os.environ.get("QSA_SGSEL", "1"),
+                    ),  # sampled gather select (G > 8, nb > 1024)  # MSD radix select in local memory
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),

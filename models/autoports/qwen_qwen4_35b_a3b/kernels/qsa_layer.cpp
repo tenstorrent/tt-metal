@@ -340,6 +340,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_GSEL
 #define QSA_GSEL 1
 #endif
+#ifndef QSA_SGSEL
+#define QSA_SGSEL 1
+#endif
 FORCE_INLINE uint32_t att_x(uint32_t a) { return core_x(ATT0 + a); }
 FORCE_INLINE uint32_t att_y(uint32_t a) { return core_y(ATT0 + a); }
 
@@ -1327,6 +1330,172 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             rounds = 1;
             stamp<cb_ts>(31);
         }
+        // sampled gather select (QSA_SGSEL; G > RS, nb > 1024, <= 271 keys per core: B=1 up to ~44K, B=2 ~21K):
+        // message rounds of the gather select instead of the radix's 4 two-level rounds. Round 1: every core sends
+        // its keys at blocks b % st == 0 (st: the power of 2 with <= 1024 samples); the leader returns T0 = the
+        // rk-th largest sample (about 1.5 TOPK keys expected >= T0). Round 2: every core sends its keys >= T0, the
+        // leader selects the TOPK-th largest of those (exact: with at least TOPK keys >= T0 the top TOPK are among
+        // them). Fallbacks on the leader: fewer than TOPK collected -> round 3 with T0 = 0 (all valid keys); more
+        // than 1024 collected -> 128-bin histogram passes over the mailboxes narrow the key range until the keys in
+        // it fit local memory. res[0]: 3 = send the keys >= res[1], 1 = final, 2 = final with ties to cap.
+        const bool sgsel = QSA_SGSEL && QSA_LDM && QSA_LDMSEL && c.G > RS && !gsel && c.nb > 1024 && c.nown * 16 <= 271;
+        if (sgsel) {
+            const uint32_t* const kp = reinterpret_cast<const uint32_t*>(keys);
+            const uint32_t nkeys = c.nown * 16;
+            uint32_t lst = 0;
+            while (((c.nb - 1) >> lst) >= 1024) {  // ceil(nb / 2^lst) <= 1024 samples
+                lst++;
+            }
+            const uint32_t smask = (1u << lst) - 1;
+            uint32_t n = 0;
+            for (uint32_t k = 0; k < c.nown; k++) {
+                const uint32_t b0 = (c.j + k * c.G) * 16;
+                for (uint32_t i = 0; i < 16; i++) {
+                    const uint32_t b = b0 + i;
+                    if (b < c.nb && (b & smask) == 0) {
+                        p32(msg)[1 + n++] = kp[k * 16 + i];
+                    }
+                }
+            }
+            p32(msg)[0] = n;
+            send_to(msg, ((n + 1) * 4 + 15) / 16 * 16, lx, ly, mb + c.j * 1088, s_ld);
+            stamp<cb_ts>(28);
+            uint32_t nr = 0, T0 = 0;
+            for (;;) {
+                nr++;
+                if (c.leader) {
+                    wait_sem(s_ld, nr * c.G);
+                    invalidate_l1_cache();
+                    if (nr == 1) {
+                        stamp<cb_ts>(29);
+                    }
+                    uint32_t tot = 0;
+                    for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                        tot += p32(XOA("mb") + s2 * 1088)[0];
+                    }
+                    // k-th largest over the mailbox lists; gt / eq as qsa_select_ldm
+                    auto sel_lists = [&](uint32_t k, uint32_t& gt, uint32_t& eq) -> uint32_t {
+                        uint32_t* const h = lbuf + 1024;
+                        uint32_t lo = 0, hi = 0x7FFFFFFFu, nin = tot;
+                        gt = 0;
+                        eq = 0;
+                        while (nin > 1024 && hi > lo) {
+                            uint32_t sh = 0;
+                            while (((hi - lo) >> sh) >= 128) {
+                                sh++;
+                            }
+                            for (uint32_t b = 0; b < 128; b++) {
+                                h[b] = 0;
+                            }
+                            uint32_t above = 0;
+                            for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                                const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                                const uint32_t ns = lp[0];
+                                for (uint32_t e = 0; e < ns; e++) {
+                                    const uint32_t v = lp[1 + e];
+                                    if (v > hi) {
+                                        above++;
+                                    } else if (v >= lo) {
+                                        h[(v - lo) >> sh]++;
+                                    }
+                                }
+                            }
+                            (void)above;  // == gt: counted in earlier passes
+                            uint32_t cum = 0, b = 127;
+                            while (cum + h[b] < k) {  // the in-range keys sum to nin >= k
+                                cum += h[b];
+                                b--;
+                            }
+                            k -= cum;
+                            gt += cum;
+                            nin = h[b];
+                            const uint32_t nlo = lo + (b << sh), top = nlo + ((1u << sh) - 1);
+                            hi = top < hi ? top : hi;
+                            lo = nlo;
+                        }
+                        if (hi == lo) {
+                            eq = nin;
+                            return lo;
+                        }
+                        uint32_t m = 0;
+                        for (uint32_t s2 = 0; s2 < c.G; s2++) {
+                            const uint32_t* const lp = reinterpret_cast<const uint32_t*>(XOA("mb") + s2 * 1088);
+                            const uint32_t ns = lp[0];
+                            if (lo == 0 && hi == 0x7FFFFFFFu) {  // all keys in range (no pass ran)
+                                uint32_t e = 0;
+                                for (; e + 4 <= ns; e += 4) {
+                                    const uint32_t v0 = lp[1 + e], v1 = lp[2 + e], v2 = lp[3 + e], v3 = lp[4 + e];
+                                    lbuf[m] = v0;
+                                    lbuf[m + 1] = v1;
+                                    lbuf[m + 2] = v2;
+                                    lbuf[m + 3] = v3;
+                                    m += 4;
+                                }
+                                for (; e < ns; e++) {
+                                    lbuf[m++] = lp[1 + e];
+                                }
+                            } else {
+                                for (uint32_t e = 0; e < ns; e++) {
+                                    const uint32_t v = lp[1 + e];
+                                    if (v >= lo && v <= hi) {
+                                        lbuf[m++] = v;
+                                    }
+                                }
+                            }
+                        }
+                        uint32_t g2 = 0, e2 = 0;
+                        const uint32_t Tq = qsa_select_ldm(lbuf, m, k, lbuf + 1024, g2, e2);
+                        gt += g2;
+                        eq = e2;
+                        return Tq;
+                    };
+                    volatile tt_l1_ptr uint32_t* rm = p32(rmsg);
+                    if (nr == 1) {  // samples: T0
+                        const uint32_t rk = (TOPK * 3 / 2) / (1u << lst) + 1;
+                        uint32_t g0 = 0, e0 = 0;
+                        T0 = tot > rk ? sel_lists(rk, g0, e0) : 0;
+                        rm[0] = 3;
+                        rm[1] = T0;
+                    } else if (tot < TOPK && T0 != 0) {  // sample overshot: all valid keys
+                        T0 = 0;
+                        rm[0] = 3;
+                        rm[1] = 0;
+                    } else {
+                        uint32_t gt = 0, eq = 0, Tq = 0;
+                        if (tot >= TOPK) {
+                            Tq = sel_lists(TOPK, gt, eq);
+                        }
+                        stamp<cb_ts>(30);
+                        rm[0] = (QSA_TIECAP && tot >= TOPK && gt + eq > TOPK) ? 2 : 1;
+                        rm[1] = Tq;
+                        rm[3] = TOPK - gt;
+                    }
+                    rm[2] = 0;
+                    grp_send(rmsg, 16, res, s_cr, c.u * c.G, c.G);
+                }
+                wait_sem(s_cr, nr);
+                invalidate_l1_cache();
+                if (p32(res)[0] != 3) {
+                    break;
+                }
+                const uint32_t t0 = p32(res)[1];
+                n = 0;
+                for (uint32_t i = 0; i < nkeys; i++) {
+                    const uint32_t key = kp[i];
+                    // INVALID_KEY (0xFFFFFFFF) is the largest uint32: excluded by the != test
+                    if (key >= t0 && key != INVALID_KEY) {
+                        p32(msg)[1 + n++] = key;
+                    }
+                }
+                p32(msg)[0] = n;
+                send_to(msg, ((n + 1) * 4 + 15) / 16 * 16, lx, ly, mb + c.j * 1088, s_ld);
+            }
+            T = p32(res)[1];
+            tie = p32(res)[0] == 2;
+            allowed = p32(res)[3];
+            rounds = nr;
+            stamp<cb_ts>(31);
+        }
         // local select (QSA_LSEL, G == 1, i.e. B >= 22): a threshold T0 from a strided sample (about 1.5 TOPK keys
         // expected above it), one pass collecting the keys >= T0, quickselect of the TOPK-th largest among those
         // (exact: every key of the top TOPK is >= T0 whenever at least TOPK keys were collected; else all valid keys
@@ -1419,7 +1588,7 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
             rounds = 1;
             stamp<cb_ts>(31);
         }
-        for (uint32_t r = 0; r < ((gsel || lsel) ? 0u : 4u); r++) {
+        for (uint32_t r = 0; r < ((gsel || lsel || sgsel) ? 0u : 4u); r++) {
             const uint32_t sh = SH[r], w = W[r], hi = sh + w, mask = (1u << w) - 1;
             for (uint32_t i = 0; i <= mask; i++) {
                 hp[i] = 0;
@@ -1521,6 +1690,9 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
         if (gsel) {
             ld_radix = c.G;
             cr_radix = 1;
+        } else if (sgsel) {
+            ld_radix = rounds * c.G;
+            cr_radix = rounds;
         } else if (c.G > 1) {
             ld_radix = rounds * nlists;
             cr_radix = rounds;
