@@ -60,21 +60,7 @@ void kernel_main() {
             reconfig_data_format<SrcOrder::Reverse>(0, 1);
             matmul_block_init(0, 1);
             tile_regs_acquire();
-#ifdef INK_MOE_SPLIT_K
-            DataflowBuffer router(1);
-            for (uint32_t k = 0; k < 72; k += 8) {
-                router.wait_front(8);
-                for (uint32_t j = 0; j < 8; ++j) {
-                    matmul_block(0, 1, k + j, j, k / 24, 0, 1, 1, 1);
-                }
-                router.pop_front(8);
-            }
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
-            add_binary_tile(0, 2, 0);
-#else
             project_into<0, 1, 8>(0);
-#endif
             sigmoid_tile_init();
             sigmoid_tile(0);
             load_scalar_tile<43>(1);

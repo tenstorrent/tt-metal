@@ -9,7 +9,7 @@ from ...layer import buffer, kernel, workers
 from ..program import FP32_COPIES
 
 
-def program(x, weights, out, rows, *, records=None, split_k=False):
+def program(x, weights, out, rows, *, records=None):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
     if not 1 <= rows <= 2048 or tuple(x.shape) != (32 * blocks, 2304) or tuple(out.shape) != tuple(x.shape):
@@ -43,14 +43,7 @@ def program(x, weights, out, rows, *, records=None, split_k=False):
                 [(c, [x.buffer_address(), out.buffer_address(), i, rows, *extra]) for i, c in enumerate(coords)],
                 [("INK_MOE_RECORDS", "1")] if debug else [],
             ),
-            kernel(
-                "../moe/prefill/compute.cpp",
-                cores,
-                [],
-                compute,
-                [(c, [i, rows]) for i, c in enumerate(coords)],
-                [("INK_MOE_SPLIT_K", "1")] if split_k else [],
-            ),
+            kernel("../moe/prefill/compute.cpp", cores, [], compute, [(c, [i, rows]) for i, c in enumerate(coords)]),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),

@@ -18,7 +18,7 @@ from ..program import pack
 from .program import program
 
 
-def check(mesh, root, visit, sizes, split_k, failures):
+def check(mesh, root, visit, sizes, failures):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     g = torch.load(golden / f"layer_{visit:02d}.pt", weights_only=True)
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
@@ -56,7 +56,7 @@ def check(mesh, root, visit, sizes, split_k, failures):
         records = ttnn.allocate_tensor_on_device(
             ttnn.Shape([padded // 32, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        desc = program(inputs, weights, out, rows, records=records, split_k=split_k)
+        desc = program(inputs, weights, out, rows, records=records)
         counts = ids[select].flatten().bincount(minlength=128)
         waves = int((((counts + 31) // 32).sum() + 7) // 8)
         floor = ((counts > 0).sum().item() * 3 * 288 * 2304 + 128 * 2304) * 2 / 512000
@@ -91,6 +91,15 @@ def check(mesh, root, visit, sizes, split_k, failures):
                     "FP32",
                     g["router_ids"][i].tolist(),
                 )
+            # Isolate the arithmetic error while keeping the independent
+            # packed-CPU route check below on all rows and all sizes.
+            aligned = expected[:, select]
+            aligned[:, differences] = cpu_packed(
+                packed, x[select[differences]], actual[0, differences], weights_cpu[differences]
+            )
+            aligned_err, aligned_gain = stats(device[:, :rows], aligned)
+            print("rank rel with TT choices", aligned_err, "gain", aligned_gain)
+            assert aligned_err < 0.007 and abs(aligned_gain - 1) < 0.005
         err, gain = stats(device[:, :rows], expected[:, select])
         output = device[:, :rows].sum(0)
         full = stats(output, g["moe"][select])
@@ -115,7 +124,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--visits", nargs="+", type=int, default=[0])
     ap.add_argument("--rows", nargs="+", type=int, default=[32, 128, 512, 579, 2048])
-    ap.add_argument("--split-k", action="store_true")
     args = ap.parse_args()
     torch.set_num_threads(4)
     root = Path(os.environ["TT_METAL_HOME"])
@@ -127,7 +135,7 @@ def main():
         validate_grid(mesh, root)
         failures = []
         for visit in args.visits:
-            check(mesh, root, visit, args.rows, args.split_k, failures)
+            check(mesh, root, visit, args.rows, failures)
         assert not failures, failures
     finally:
         ttnn.close_mesh_device(mesh)
