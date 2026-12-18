@@ -155,7 +155,7 @@ L1 top - 320 KB; a ttnn stand-in, no device) and the offline kernel compile.
 | mcomb | mesh combine distributed over the combiners (each copies the leader's landing, combines and writes its d tiles); landing mode: min(G, 8) output increments per user (`MQADecode.out_incs`, caller's `land['out_incs']`) | -5..-6 us | mqa_flags: accuracy = default path (no new fails); mqa_times b1/32K land 108.5 -> 106.4 us (-2.1 us). Not default: the fused block's relay must count `out_incs` first. All six flags together hung in a 2nd run (mqa_flags at b4 [-1,3000,-1,40] G=16; mqa_times b1/32K land): bisected to **spec** (mqa_hb4: spec alone, 2nd run = the speculative-hit path, stalls; mcomb,outw run2 hb1, ksplit,outw,fasth run2 hb5 and all six in one run hb3 pass) |
 | nsplit | (d): pass-1 keys and the round-1 histogram split between BRISC (key columns 0..15 of every group) and NCRISC (16..31); NCRISC reads the score tiles in place between its key-tile pushes, BRISC pops each after NCRISC's count (semaphore s_nsp, only with the flag) and merges NCRISC's histogram (X_SEND); matters at B=16 (4096 keys per core at 32K) | -3 us b1, more at B=16 | queued |
 | dbgo | diagnosis only (debug runs, t < 512): core 0 dumps its partial tiles O~_0, l~ and its combiner output o_0 into the debug page; the test prints per-head gains per stage | - | queued |
-| r7even | mesh-combine output rounded to 1+6 bits via the nearest bf16, ties to even (mqa_sfpu::round_r7_even): fixes the small-t gain defect | accuracy (defect fix) | opt-in for the RC (the defect needs t < 32, which served prompts pass via the chat template); default right after the RC snapshot once mqa_r7e passes |
+| r7even | mesh-combine output rounded to 1+6 bits via the nearest bf16, ties to even (mqa_sfpu::round_r7_even): fixes the small-t gain defect | accuracy (defect fix) | **check PASSED** (mqa_r7e at 6be4517dda7): t=5 diag set (b1 G=4/8/32/64, b4, b16 t=5..20, b16 grid) no fails (t=5 0.99732 -> 0.99999); full case list no fails (incl. the old marginal t=6748 wo 1.00105); 168 users max abs(gain-1) 7.5e-4, wo 9.6e-4; r_b16g2 only the 2 known selection margins. Opt-in for the RC; default right after the RC snapshot |
 
 
 Selection margins at large thresholds (mqa_g2dbg, r_b16g2 at b404fa16f8f): u15 t=14660 (DRAM form = the interim path's
@@ -236,4 +236,5 @@ partials), e.g. a per-chip top-2048 candidate set merged in one exchange.
   0.9971 1.0028 0.9970 0.9973 1.0029 0.9975 0.9971 0.9974, device 0.9993 0.9969 0.9974 0.9965 0.9969 0.9976 0.9972 0.9974.
   The magnitudes match; per-head signs follow the device's recip rounding. Snapped to bf16 and rounded ties-to-even,
   the emulation gives 1.000 +- 6e-4 per head.
-- Fix: r7even (mqa_sfpu::round_r7_even, 7cf5cf7f6ee). Device check mqa_r7e is queued.
+- Fix: r7even (mqa_sfpu::round_r7_even, 7cf5cf7f6ee). Device check mqa_r7e passed: every gain fail of the default
+  path gone (t=5 0.99732 -> 0.99999, b16 t=6748 wo 1.00105 -> pass); max abs(gain-1) over 168 users 7.5e-4 (wo 9.6e-4).
