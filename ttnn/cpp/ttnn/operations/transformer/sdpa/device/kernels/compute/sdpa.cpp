@@ -15,7 +15,13 @@
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sdpa_runtime_seq_len_args.hpp"
 
 void kernel_main() {
+#ifdef KERNEL_COMPILE_TIME_ARG_MAP
     constexpr bool runtime_seq_len = get_named_compile_time_arg_val("runtime_seq_len") == 1;
+#else
+    // A caller that builds this kernel itself with no named args, such as BGE-M3's
+    // streaming encoder attention through generic_op, gets compile-time lengths.
+    constexpr bool runtime_seq_len = false;
+#endif
     // With runtime_seq_len the sequence lengths come at run time (compile-time
     // slots 0, 4, 6 and 25 are 0), so one binary serves every length. Only the
     // standard path supports this; valid_Skt is a compile-time value of the
