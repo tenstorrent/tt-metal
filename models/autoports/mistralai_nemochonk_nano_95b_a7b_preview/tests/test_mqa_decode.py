@@ -165,6 +165,8 @@ def run_case(mesh, W, batch, ts, seed=0, ncores=64, land=False):
     kv_before = snap() if min(ts) < 0 else None
     t0 = time.time()
     dec.run()
+    if os.environ.get("MQA_RUN2"):  # a 2nd step on the same state (speculative round 2: the hit path)
+        dec.run()
     ttnn.synchronize_device(mesh)
     print(f"  first run (incl. compile) {time.time() - t0:.1f}s", flush=True)
     out = dec.read_land_out() if land else dec.read_out()

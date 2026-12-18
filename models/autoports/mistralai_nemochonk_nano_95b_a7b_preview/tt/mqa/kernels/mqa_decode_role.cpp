@@ -147,6 +147,10 @@ constexpr bool EXP_MASK = NAMED("EXP_MASK") != 0;      // attention mask by doub
 // kI split: the leader multicasts qI alone (right after it); the new indexer key is normalized by the core holding
 // position t (core 1 when that is the leader), off the leader's chain, and written to the owner's I_KLN tile
 constexpr bool EXP_KSPLIT = NAMED("EXP_KSPLIT") != 0;
+// speculative round 2: the previous step's round-1 bucket (per user, DRAM page A_SPEC) gets its low-byte histogram in
+// the first pass; both histograms go out in one exchange; when round 1 lands on that bucket the threshold comes out of
+// it (no rescan, no second exchange), else the normal round 2 runs
+constexpr bool EXP_SPEC = NAMED("EXP_SPEC") != 0;
 constexpr uint32_t s_entry = NAMED("s_entry");    // CCL core: leaders entered the program (NB; entry handshake)
 
 // common runtime args (per chip)
@@ -156,7 +160,9 @@ enum : uint32_t {
     // partials [NB][ND - 1 other chips][4 rows][LROW]; global semaphores (L1 addresses): q, hist round 1, 2, partials landed
     A_RANK, A_CCLXY, A_CQ, A_CH, A_CP, A_GQ, A_GH0, A_GH1, A_GP,
     // landing mode: act, mqa_idx, mqa_qkv landing addresses (same on every core), relay landing address and core
-    A_LACT, A_LIDX, A_LQKV, A_LOUT, A_OUTXY, A_NCOMMON
+    A_LACT, A_LIDX, A_LQKV, A_LOUT, A_OUTXY,
+    // speculative round 2: per-user 64 B DRAM pages, word 0 = previous round-1 bucket + 1 (0: none)
+    A_SPEC, A_NCOMMON
 };
 // per-core runtime args: u, g, number of group rectangles, the one holding this core, MAXR x (x0 y0 x1 y1 virtual NOC0
 // order, core count), then G peers (x | y << 16) in core order
@@ -240,6 +246,7 @@ constexpr uint32_t NEG_INF = 0xFF800000u;
 
 #if defined(COMPILE_FOR_BRISC)
 static uint32_t hist_local[NBINS];  // BRISC local data memory
+static uint32_t hist2_local[EXP_SPEC ? NBINS : 1];  // speculative low-byte histogram of the predicted bucket
 // the keys too while they fit (KEYCAP <= 1024: 32K context at G = 8, 128K at G = 32): the round-2 histogram and the
 // compaction rescan them (L1 loads cost 12-20 ticks each, local ones ~2)
 constexpr uint32_t KEYS_LOCAL = 1024;
@@ -315,6 +322,10 @@ void kernel_main() {
     {
         const InterleavedAddrGen<true> pg{.bank_base_address = carg(A_POS), .page_size = 128};
         noc_async_read(pg.get_noc_addr(0), stage, 128);
+        if constexpr (EXP_SPEC) {
+            const InterleavedAddrGen<true> sg{.bank_base_address = carg(A_SPEC), .page_size = 64};
+            noc_async_read(sg.get_noc_addr(u), stage + 128, 64);
+        }
         const uint32_t ptb = carg(A_PTB);
         const InterleavedAddrGen<true> ptg{.bank_base_address = carg(A_PT), .page_size = ptb};
         noc_async_read(ptg.get_noc_addr(u), dm(o_pt), ptb);
@@ -395,8 +406,9 @@ void kernel_main() {
         cb_reserve_back(cb_meta, 1);
         volatile tt_l1_ptr uint32_t* mt = L1W(get_write_ptr(cb_meta));
         volatile tt_l1_ptr uint32_t* mb = L1W(dm(o_xchg) + 4 * X_META);
-        const uint32_t vals[8] = {ngroups, dense, owner, t, jlast, npush, lim, kc};
-        for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t spec = EXP_SPEC ? L1W(stage + 128)[0] : 0;
+        const uint32_t vals[9] = {ngroups, dense, owner, t, jlast, npush, lim, kc, spec};
+        for (uint32_t i = 0; i < 9; ++i) {
             mt[i] = vals[i];
             mb[i] = vals[i];
         }
@@ -769,6 +781,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* selbuf = L1W(dm(o_sel));
     volatile tt_l1_ptr uint32_t* sel = selbuf + 16;
     uint32_t nsel = 0;
+    bool spec_hit = false;  // EXP_SPEC: round 2 came out of round 1's exchange
     const uint32_t dbg_addr = carg(A_DBG);
     uint32_t dinfo[4] = {0, 0, 0, 0};
     if (dense) {
@@ -783,8 +796,14 @@ void kernel_main() {
         // ---- keys + round-1 histogram as the score tiles arrive (plain loads: data are stable after the waits)
         // the histogram lives in BRISC local memory (single-cycle increments); copied to L1 for the NoC exchange
         uint32_t* H = hist_local;
+        uint32_t* H2 = hist2_local;
+        const uint32_t spec = X[X_META + M_SPEC];
+        const uint32_t b1p = (EXP_SPEC && spec) ? spec - 1 : 0x1000;  // predicted round-1 bucket (0x1000: none)
         for (uint32_t b = 0; b < NBINS; ++b) {
             H[b] = 0;
+            if constexpr (EXP_SPEC) {
+                H2[b] = 0;
+            }
         }
         uint16_t* keys = (KEYCAP <= KEYS_LOCAL) ? keys_local : reinterpret_cast<uint16_t*>(dm(o_keys));
         const uint32_t ntiles = (ngroups + 31) / 32;
@@ -805,6 +824,9 @@ void kernel_main() {
                         uint32_t k16 = okey(src[c]) >> 16;
                         k16 += (k16 == 0);
                         H[k16 >> 8]++;
+                        if constexpr (EXP_SPEC) {
+                            if ((k16 >> 8) == b1p) H2[k16 & 0xFF]++;
+                        }
                         kr[c] = (uint16_t)k16;
                     }
                     for (uint32_t c = nv; c < 16; ++c) {
@@ -832,15 +854,39 @@ void kernel_main() {
         //      [s*SS, s*SS+SS) of every core), merged slices to the leader, chip histograms over the fabric,
         //      the leader sums the mesh histogram and multicasts the round's result
         constexpr uint32_t SS = NBINS / G;
+        // chip histogram slots (bytes): this chip's in the CCL staging, the peers' in o_lh. EXP_SPEC: round 1 sends
+        // [bins | totals] of both the high byte and the predicted bucket's low byte (2 HB), round 2 has its own slots
+        constexpr uint32_t HB = HWORDS * 4;
+        auto stg_slot = [&](uint32_t rnd) {
+            return EXP_SPEC ? (rnd ? 2 * NB * HB + u * HB : u * 2 * HB) : (rnd * NB + u) * HB;
+        };
+        auto lh_slot = [&](uint32_t rnd, uint32_t c) {
+            return EXP_SPEC ? (rnd ? 2 * ND * HB + c * HB : c * 2 * HB) : (rnd * ND + c) * HB;
+        };
         auto xround = [&](uint32_t rnd) {
+            const bool two = EXP_SPEC && rnd == 0;  // + the speculative low-byte histogram
             const uint32_t inbox = xb + 4 * (X_INBOX + rnd * NBINS);
-            {
-                uint32_t* hl1 = reinterpret_cast<uint32_t*>(xb + 4 * X_HIST);
-                for (uint32_t b = 0; b < NBINS; ++b) hl1[b] = H[b];
+            if (two) {  // per slice owner: [high-byte bins of its slice | low-byte bins of its slice]
+                uint32_t* hl1 = reinterpret_cast<uint32_t*>(xb + 4 * X_SEND);
+                for (uint32_t s = 0; s < G; ++s) {
+                    for (uint32_t i = 0; i < SS; ++i) {
+                        hl1[s * 2 * SS + i] = H[s * SS + i];
+                        hl1[s * 2 * SS + SS + i] = H2[s * SS + i];
+                    }
+                }
                 cbarrier();
-            }
-            for (uint32_t s = 0; s < G; ++s) {
-                noc_async_write(xb + 4 * (X_HIST + s * SS), peer_addr(s, inbox + 4 * g * SS), 4 * SS);
+                for (uint32_t s = 0; s < G; ++s) {
+                    noc_async_write(xb + 4 * (X_SEND + s * 2 * SS), peer_addr(s, inbox + 4 * g * 2 * SS), 8 * SS);
+                }
+            } else {
+                {
+                    uint32_t* hl1 = reinterpret_cast<uint32_t*>(xb + 4 * X_HIST);
+                    for (uint32_t b = 0; b < NBINS; ++b) hl1[b] = H[b];
+                    cbarrier();
+                }
+                for (uint32_t s = 0; s < G; ++s) {
+                    noc_async_write(xb + 4 * (X_HIST + s * SS), peer_addr(s, inbox + 4 * g * SS), 4 * SS);
+                }
             }
             noc_async_write_barrier();
             for (uint32_t s = 0; s < G; ++s) {  // unicast: many producers multicasting into one box serialize
@@ -852,25 +898,35 @@ void kernel_main() {
             cbarrier();
             const uint32_t* in = reinterpret_cast<const uint32_t*>(inbox);
             uint32_t* ms = reinterpret_cast<uint32_t*>(xb + 4 * X_MS);
-            uint32_t stot = 0;
-            for (uint32_t b = 0; b < SS; ++b) {
-                uint32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;  // independent loads in flight
-                uint32_t s = 0;
-                for (; s + 4 <= G; s += 4) {
-                    acc0 += in[s * SS + b];
-                    acc1 += in[(s + 1) * SS + b];
-                    acc2 += in[(s + 2) * SS + b];
-                    acc3 += in[(s + 3) * SS + b];
+            auto merge = [&](uint32_t* out, uint32_t stride, uint32_t off) {
+                uint32_t tot = 0;
+                for (uint32_t b = 0; b < SS; ++b) {
+                    uint32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;  // independent loads in flight
+                    uint32_t s = 0;
+                    for (; s + 4 <= G; s += 4) {
+                        acc0 += in[s * stride + off + b];
+                        acc1 += in[(s + 1) * stride + off + b];
+                        acc2 += in[(s + 2) * stride + off + b];
+                        acc3 += in[(s + 3) * stride + off + b];
+                    }
+                    for (; s < G; ++s) acc0 += in[s * stride + off + b];
+                    const uint32_t acc = acc0 + acc1 + acc2 + acc3;
+                    out[b] = acc;
+                    tot += acc;
                 }
-                for (; s < G; ++s) acc0 += in[s * SS + b];
-                const uint32_t acc = acc0 + acc1 + acc2 + acc3;
-                ms[b] = acc;
-                stot += acc;
-            }
-            ms[SS] = stot;  // slice total, to the leader's 16 B slot
+                return tot;
+            };
             const uint32_t merged = xb + 4 * (X_MERGED + rnd * HWORDS);
+            if (two) {  // high byte -> the leader's round-1 chip histogram, low byte -> its round-2 one (X_STG staging)
+                uint32_t* ms2 = reinterpret_cast<uint32_t*>(xb + 4 * X_STG);
+                ms[SS] = merge(ms, 2 * SS, 0);
+                ms[SS + 1] = merge(ms2, 2 * SS, SS);
+                noc_async_write(xb + 4 * X_STG, peer_addr(0, merged + 4 * (HWORDS + g * SS)), 4 * SS);
+            } else {
+                ms[SS] = merge(ms, SS, 0);  // slice total, to the leader's 16 B slot
+            }
             noc_async_write(xb + 4 * X_MS, peer_addr(0, merged + 4 * g * SS), 4 * SS);
-            noc_async_write(xb + 4 * (X_MS + SS), peer_addr(0, xb + 4 * (X_STOT + 4 * g)), 4);
+            noc_async_write(xb + 4 * (X_MS + SS), peer_addr(0, xb + 4 * (X_STOT + 4 * g)), two ? 8 : 4);
             noc_async_write_barrier();
             noc_semaphore_inc(peer_addr(0, get_semaphore(s_merged)), 1);
             noc_async_atomic_barrier();
@@ -879,9 +935,13 @@ void kernel_main() {
                 noc_semaphore_wait_min(L1W(get_semaphore(s_merged)), G * (rnd + 1));
                 cbarrier();
                 uint32_t* mine = reinterpret_cast<uint32_t*>(merged);
+                uint32_t* mine2 = mine + HWORDS;  // two: the low-byte chip histogram
                 for (uint32_t s = 0; s < G; ++s) mine[NBINS + s] = L1W(xb + 4 * (X_STOT + 4 * s))[0];
+                if (two) {
+                    for (uint32_t s = 0; s < G; ++s) mine2[NBINS + s] = L1W(xb + 4 * (X_STOT + 4 * s))[1];
+                }
                 if (ND > 1) {
-                    noc_async_write(merged, ccl_addr(carg(A_CH) + (rnd * NB + u) * HWORDS * 4), HWORDS * 4);
+                    noc_async_write(merged, ccl_addr(carg(A_CH) + stg_slot(rnd)), two ? 2 * HB : HB);
                     noc_async_write_barrier();
                     noc_semaphore_inc(ccl_addr(get_semaphore(rnd ? s_ch1 : s_ch0)), 1);
                     noc_async_atomic_barrier();
@@ -892,39 +952,70 @@ void kernel_main() {
                     noc_semaphore_set(gs, 0);
                     cbarrier();
                 }
-                const uint32_t* hc[8];  // chip histograms (bins | slice totals)
-                for (uint32_t c = 0; c < ND; ++c) {
-                    hc[c] = c == rank ? mine
-                                      : reinterpret_cast<const uint32_t*>(dm(o_lh) + (rnd * ND + c) * HWORDS * 4);
-                }
                 // threshold bin: slice totals from the top, then the bins of the slice that crosses TOPK
-                uint32_t above = rnd ? X[X_RES1 + 1] : 0, st = G - 1;
-                for (;; --st) {
-                    uint32_t tt = 0;
-                    for (uint32_t c = 0; c < ND; ++c) tt += hc[c][NBINS + st];
-                    if (above + tt >= TOPK || st == 0) break;
-                    above += tt;
-                }
-                uint32_t bt = st * SS + SS - 1;
-                for (;; --bt) {
-                    uint32_t tt = 0;
-                    for (uint32_t c = 0; c < ND; ++c) tt += hc[c][bt];
-                    if (above + tt >= TOPK || bt == st * SS) break;
-                    above += tt;
-                }
-                volatile tt_l1_ptr uint32_t* res = X + (rnd ? X_RES2 : X_RES1);
-                res[0] = bt;
-                res[1] = above;
-                if (rnd) {
+                auto thresh = [&](const uint32_t* const* h, uint32_t& above) {
+                    uint32_t st = G - 1;
+                    for (;; --st) {
+                        uint32_t tt = 0;
+                        for (uint32_t c = 0; c < ND; ++c) tt += h[c][NBINS + st];
+                        if (above + tt >= TOPK || st == 0) break;
+                        above += tt;
+                    }
+                    uint32_t bt = st * SS + SS - 1;
+                    for (;; --bt) {
+                        uint32_t tt = 0;
+                        for (uint32_t c = 0; c < ND; ++c) tt += h[c][bt];
+                        if (above + tt >= TOPK || bt == st * SS) break;
+                        above += tt;
+                    }
+                    return bt;
+                };
+                // round 2's result: threshold low byte, count above it, ties, this chip's tie quota
+                auto low = [&](const uint32_t* const* h, const uint32_t* me, uint32_t above) {
+                    const uint32_t bt = thresh(h, above);
+                    volatile tt_l1_ptr uint32_t* res = X + X_RES2;
                     const uint32_t ties = TOPK - above;
                     uint32_t lower = 0;  // ties of the chips before this one
-                    for (uint32_t c = 0; c < rank; ++c) lower += hc[c][bt];
+                    for (uint32_t c = 0; c < rank; ++c) lower += h[c][bt];
                     const uint32_t left = ties > lower ? ties - lower : 0;
+                    res[0] = bt;
+                    res[1] = above;
                     res[2] = ties;
-                    res[3] = left < mine[bt] ? left : mine[bt];  // this chip's tie quota
+                    res[3] = left < me[bt] ? left : me[bt];
+                };
+                const uint32_t* hc[8];  // chip histograms (bins | slice totals)
+                for (uint32_t c = 0; c < ND; ++c) {
+                    hc[c] = c == rank ? mine : reinterpret_cast<const uint32_t*>(dm(o_lh) + lh_slot(rnd, c));
+                }
+                uint32_t nput = 16;
+                if (rnd) {
+                    low(hc, mine, X[X_RES1 + 1]);
+                } else {
+                    uint32_t above = 0;
+                    const uint32_t bt = thresh(hc, above);
+                    volatile tt_l1_ptr uint32_t* res = X + X_RES1;
+                    res[0] = bt;
+                    res[1] = above;
+                    res[2] = 0;  // speculation hit: round 2's result follows in X_RES2
+                    if (two && bt == b1p) {
+                        const uint32_t* hc2[8];
+                        for (uint32_t c = 0; c < ND; ++c) {
+                            hc2[c] = c == rank ? mine2
+                                               : reinterpret_cast<const uint32_t*>(dm(o_lh) + lh_slot(0, c) + HB);
+                        }
+                        low(hc2, mine2, above);
+                        res[2] = 1;
+                        nput = 32;
+                    }
+                    if constexpr (EXP_SPEC) {  // this step's bucket: the next step's prediction
+                        volatile tt_l1_ptr uint32_t* sp = L1W(dm(o_stage) + 192);
+                        sp[0] = bt + 1;
+                        const InterleavedAddrGen<true> sg{.bank_base_address = carg(A_SPEC), .page_size = 64};
+                        noc_async_write(dm(o_stage) + 192, sg.get_noc_addr(u), 64);
+                    }
                 }
                 tr.mark(0x26 + rnd);
-                group_put(xb + 4 * (rnd ? X_RES2 : X_RES1), xb + 4 * (rnd ? X_RES2 : X_RES1), 16, s_glob);
+                group_put(xb + 4 * (rnd ? X_RES2 : X_RES1), xb + 4 * (rnd ? X_RES2 : X_RES1), nput, s_glob);
                 tr.mark(0x28 + rnd);
             }
             noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), rnd + 1);
@@ -932,31 +1023,43 @@ void kernel_main() {
         tr.mark(3);
         xround(0);
         const uint32_t b1 = X[X_RES1];
+        const bool hit = EXP_SPEC && X[X_RES1 + 2] == 1;
+        spec_hit = hit;
         tr.mark(4);
-        // ---- round 2: low byte inside bucket b1
-        for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
-        for (uint32_t n = 0; n < nkeys / 2; ++n) {
-            const uint32_t w = keys32[n];
-            const uint32_t k0 = w & 0xFFFF, k1 = w >> 16;
-            if (k0 && (k0 >> 8) == b1) H[k0 & 0xFF]++;
-            if (k1 && (k1 >> 8) == b1) H[k1 & 0xFF]++;
+        if (hit) {
+            if (g == 0 && ND > 1) {  // round 2 skipped: keep the CCL phases moving (its packet is not read)
+                noc_semaphore_inc(ccl_addr(get_semaphore(s_ch1)), 1);
+                noc_async_atomic_barrier();
+            }
+        } else {
+            // ---- round 2: low byte inside bucket b1
+            for (uint32_t b = 0; b < NBINS; ++b) H[b] = 0;
+            for (uint32_t n = 0; n < nkeys / 2; ++n) {
+                const uint32_t w = keys32[n];
+                const uint32_t k0 = w & 0xFFFF, k1 = w >> 16;
+                if (k0 && (k0 >> 8) == b1) H[k0 & 0xFF]++;
+                if (k1 && (k1 >> 8) == b1) H[k1 & 0xFF]++;
+            }
+            xround(1);
         }
-        xround(1);
+        const uint32_t nglob = hit ? 2 : 3;
         const uint32_t b2 = X[X_RES2];
         const uint32_t tau = (b1 << 8) | b2;
         // ---- tie quotas in core order: the owner of bin b2's slice holds every core's count of it
+        //      (hit: in round 1's inbox, [core][high-byte slice | low-byte slice])
         if (g == b2 / SS) {
-            volatile tt_l1_ptr uint32_t* in = L1W(xb + 4 * (X_INBOX + NBINS));
+            volatile tt_l1_ptr uint32_t* in = L1W(xb + 4 * (X_INBOX + (hit ? SS : NBINS)));
+            const uint32_t stride = hit ? 2 * SS : SS;
             uint32_t left = X[X_RES2 + 3];
             for (uint32_t s = 0; s < G; ++s) {
-                const uint32_t c = in[s * SS + b2 % SS];
+                const uint32_t c = in[s * stride + b2 % SS];
                 const uint32_t q = left < c ? left : c;
                 X[X_QUOTA + s] = q;
                 left -= q;
             }
             group_put(xb + 4 * X_QUOTA, xb + 4 * X_QUOTA, 4 * G, s_glob);
         }
-        noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), 3);
+        noc_semaphore_wait_min(L1W(get_semaphore(s_glob)), nglob);
         uint32_t quota = X[X_QUOTA + g];
         dinfo[0] = tau;
         dinfo[1] = X[X_RES2 + 1];
@@ -1176,8 +1279,8 @@ void kernel_main() {
         if (ND > 1) {
             noc_semaphore_inc(ccl_addr(get_semaphore(s_cp)), 1);
             noc_async_atomic_barrier();
-            if (dense) {  // the other chips' (unused) histograms of the skipped rounds
-                for (uint32_t r = 0; r < 2; ++r) {
+            if (dense || spec_hit) {  // the other chips' (unused) histograms of the skipped rounds
+                for (uint32_t r = dense ? 0 : 1; r < 2; ++r) {
                     volatile tt_l1_ptr uint32_t* gs = L1W(carg(r ? A_GH1 : A_GH0));
                     noc_semaphore_wait_min(gs, ND - 1);
                     noc_semaphore_set(gs, 0);

@@ -303,7 +303,10 @@ class MQADecode:
         o_lq = o_stage + 8192
         o_lh = o_lq + nd * 2048
         HB = HPP["HWORDS"] * 4  # chip histogram packet: bins | slice totals
-        dm_bytes = o_lh + 2 * nd * HB
+        exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))  # opt-in paths (kernel EXP_*)
+        spec = "spec" in exp
+        nhs = 3 if spec else 2  # chip histogram slots per chip / user (spec: round 1 carries 2)
+        dm_bytes = o_lh + nhs * nd * HB
         cb = {}
         for name, dt, pages in (
             ("const", bf, N_CONST), ("in", bf, N_IN), ("meta", bf, 1), ("qa", bf, N_QA), ("qsel", bf, 32),
@@ -346,14 +349,15 @@ class MQADecode:
             lw["A_LOUT"], lsem["s_out"] = a_, s_
             lw["out_core"] = ttnn.CoreCoord(*xy)
         vout = virt(lw["out_core"].x, lw["out_core"].y)
-        exp = set(filter(None, os.environ.get("NEMO_MQA_EXP", "").split(",")))  # opt-in paths (kernel EXP_*)
         # lscale: default since mqa_decode_test at b4ce6093d78 (NEMO_MQA_EXP=nolscale for the old path)
-        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
+        named = dict(EXP_LSCALE=int("nolscale" not in exp), EXP_MASK=int("mask" in exp), EXP_KSPLIT=int("ksplit" in exp), EXP_SPEC=int(spec), IN_LAND=int(land is not None), RR=self.R, NW=min(G, 3 * self.R), COUT_PAGES=ndt_max + 8, **lsem,
                      G=G, GX=GX, ND=nd, NB=batch, SELCAP=SELCAP, SROWS=SROWS, KEYCAP=self.keycap, o_pt=o_pt,
                      o_xchg=o_xchg, o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, o_lq=o_lq, o_lh=o_lh, **cb, **sems)
 
         # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
-        q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * HB
+        q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + nhs * batch * HB
+        # speculative round 2 (EXP_SPEC): per user, word 0 = the previous step's round-1 bucket + 1 (0: none)
+        self.spec = _rm(mesh, (batch, 16), ttnn.uint32, data=torch.zeros(batch, 16, dtype=torch.int32))
         stg_bytes = p_off + batch * (nd - 1) * 4 * LROW  # partial rows: no slot for this chip
         # the staging is a program landing (fused/README "Entry handshake"): written only by this chip's group cores
         # inside the program, read by the CCL core's fabric sends; no L1 resident. The CCL core's cross-chip writes
@@ -375,7 +379,7 @@ class MQADecode:
                     addr(self.const_t), addr(self.dbg) if self.dbg is not None else 0,
                     addr(self.dbgk) if self.dbgk is not None else 0,
                     chip[1], vcc.x | (vcc.y << 16), stg + q_off, stg + h_off, stg + p_off, GQ, GH0, GH1, GP,
-                    lw["A_LACT"], lw["A_LIDX"], lw["A_LQKV"], lw["A_LOUT"], vout.x | (vout.y << 16)]
+                    lw["A_LACT"], lw["A_LIDX"], lw["A_LQKV"], lw["A_LOUT"], vout.x | (vout.y << 16), addr(self.spec)]
 
         def per_core(chip, c):
             u, g = where[(c.x, c.y)]
@@ -433,9 +437,13 @@ class MQADecode:
                                 pk.append([stg + q_off + u * 2048, 2048, vl[u].x, vl[u].y,
                                            cb_addr(cb["cb_dm"], o_lq + r * 2048), GQ, 1, rng])
                             else:
-                                pk.append([stg + h_off + (rnd * batch + u) * HB, HB, vl[u].x, vl[u].y,
-                                           cb_addr(cb["cb_dm"], o_lh + (rnd * nd + r) * HB), (GH1 if rnd else GH0),
-                                           1, rng])
+                                if spec:  # round 1: [high | low] 2 HB per user / chip; round 2 after them
+                                    src = h_off + (2 * batch * HB + u * HB if rnd else u * 2 * HB)
+                                    dst = o_lh + (2 * nd * HB + r * HB if rnd else r * 2 * HB)
+                                else:
+                                    src, dst = h_off + (rnd * batch + u) * HB, o_lh + (rnd * nd + r) * HB
+                                pk.append([stg + src, (HB if rnd or not spec else 2 * HB), vl[u].x, vl[u].y,
+                                           cb_addr(cb["cb_dm"], dst), (GH1 if rnd else GH0), 1, rng])
                     ph.append((sem, cnt, pk))
                 pk = []
                 for u in range(batch):
@@ -474,20 +482,21 @@ class MQADecode:
         self._desc = None
         # tensors the program reads / writes (a host program passes them to its run)
         self._shared_gsems = True
-        self.extra = ([cache.idx, cache.kv, self.const_t] + [v for v in io.values() if v is not self.const_t]
+        self.extra = ([cache.idx, cache.kv, self.const_t, self.spec] + [v for v in io.values() if v is not self.const_t]
                       + ([self.dbg, self.dbgk] if self.dbg is not None else [])
                       + (list(self.lands.values()) if self.lands else []))
 
     def release(self):
         """Free the program's device buffers (L1 staging, trace, debug); the io tensors stay (they may be shared)."""
         own_lands = list(self.lands.values()) if self.lands else []  # land="self": this instance's landings
-        for t in [getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk] + own_lands:
+        for t in [getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk, self.spec] + own_lands:
             if t is not None:
                 ttnn.deallocate(t)
         if getattr(self, "_shared_gsems", False):
             _unshare(self._gkey)
             self._shared_gsems = False
         self.lands = None
+        self.spec = None
         self.gsem_handles = []
         self.prog = self._desc = None
 
