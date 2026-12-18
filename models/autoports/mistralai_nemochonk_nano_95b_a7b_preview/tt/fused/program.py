@@ -7,12 +7,14 @@ authors fill per chip (TP slices, fabric connections). README.md states the conv
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Callable
 
 import ttnn
 
-KERNEL_DIR = "models/autoports/mistralai_nemochonk_nano_95b_a7b_preview/tt/fused/kernels"
+# absolute, so a device job can run from a snapshot worktree (tools/snapjob.sh) while this tree is edited
+KERNEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 MAX_CB = 32  # custom_mm and most compute APIs take CB ids 0..31
 TILE_BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088, ttnn.bfloat4_b: 576, ttnn.uint32: 4096}
 NO_SEM = 0xFFFFFFFF
@@ -152,9 +154,18 @@ class FusedProgram:
     def cb(self, name, cores, dtype, pages, tile=(32, 32), page=None, tensor=None, cb_id=None) -> int:
         if name in self.cbs:
             raise ValueError(f"CB {name} allocated twice")
-        if cb_id is None:
-            cb_id = self._next_cb
-            self._next_cb += 1
+        if cb_id is None:  # lowest id free on every core of this set (disjoint core sets reuse ids)
+            mine = {(c.x, c.y) for c in cores}
+            used = set()
+            for other in self.cbs.values():
+                if mine & {(c.x, c.y) for c in other.cores}:
+                    used.update(getattr(other, "ids", ()) or (other.id,))
+            cb_id = next(i for i in range(MAX_CB + 1) if i not in used)
+        else:
+            mine = {(c.x, c.y) for c in cores}
+            for other in self.cbs.values():
+                if cb_id in (getattr(other, "ids", ()) or (other.id,)) and mine & {(c.x, c.y) for c in other.cores}:
+                    raise ValueError(f"CB id {cb_id} of {name} clashes with {other.name} on shared cores")
         if cb_id >= MAX_CB:
             raise ValueError(f"out of CB ids ({MAX_CB}); reuse ids by stage lifetime")
         page = page if page is not None else tile_bytes(dtype, tile[0])

@@ -20,21 +20,24 @@ FF = 12288
 
 
 def default_cores(mesh, per_bank, hubs):
-    """Streamers next to the DRAM banks; from the remaining cores: hub cores (a horizontal run), then the CCL core
-    and the relay core (gathers the w1 outputs and multicasts them once)."""
+    """Streamers next to the DRAM banks; from the remaining cores: hub cores (the most compact free rectangle of
+    `hubs` cores, widest first: their parts exchange is one multicast), then the CCL core and the relay core (gathers
+    the w1 outputs and multicasts them once)."""
     placement = dram_bank_cores(mesh, per_bank)
     taken = {(c.x, c.y) for _, c in placement}
     grid = mesh.compute_with_storage_grid_size()
-    # hubs: a horizontal run on the first row that has `hubs` consecutive free cores in the middle columns
-    for y in range(grid.y):
-        for x0 in range(grid.x - hubs + 1):
-            run = [(x, y) for x in range(x0, x0 + hubs)]
-            if all(p not in taken for p in run):
-                hub = [ttnn.CoreCoord(x, y) for x, y in run]
-                taken |= set(run)
-                free = [ttnn.CoreCoord(xx, yy) for yy in range(grid.y) for xx in range(grid.x)
-                        if (xx, yy) not in taken]
-                return placement, hub, free[0], free[1]
+    shapes = sorted(((w, hubs // w) for w in range(1, hubs + 1) if hubs % w == 0 and w <= grid.x and hubs // w <= grid.y),
+                    key=lambda s: (abs(s[0] - s[1]), -s[0]))
+    for w, h in shapes:
+        for y0 in range(grid.y - h + 1):
+            for x0 in range(grid.x - w + 1):
+                run = [(x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w)]
+                if all(p not in taken for p in run):
+                    hub = [ttnn.CoreCoord(x, y) for x, y in run]
+                    taken |= set(run)
+                    free = [ttnn.CoreCoord(xx, yy) for yy in range(grid.y) for xx in range(grid.x)
+                            if (xx, yy) not in taken]
+                    return placement, hub, free[0], free[1]
     raise RuntimeError("no room for the hub")
 
 
