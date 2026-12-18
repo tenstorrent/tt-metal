@@ -385,6 +385,24 @@ void kernel_main() {
         source.wait_front(1);
         mark(20 + wave * 7);
         gathered.reserve_back(72);
+#ifdef INK_MOE_COLUMNS
+        // The retired router score CB has room for two complete columns.
+        // A one-wave skew between workers is safe until the next barrier.
+        const uint32_t column_addr = scores.get_write_ptr() + (wave % 2) * 16384;
+        const uint32_t x_peer = x0 + column(worker);
+        noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+            source,
+            MulticastEndpoint{},
+            2048,
+            8,
+            {},
+            {.noc_x_start = x_peer,
+             .noc_y_start = sy,
+             .noc_x_end = x_peer,
+             .noc_y_end = ey,
+             .addr = column_addr + (worker / 9) * 2048});
+        noc.async_write_barrier();
+#endif
         arrivals.up(noc, x0, y0, 1);
         if (worker == 0) {
             arrivals.wait_min(prior_arrivals + 72 * (wave + 2));
@@ -393,15 +411,48 @@ void kernel_main() {
             epoch.wait_min(3 + wave);
         }
         mark(21 + wave * 7);
-        for (uint32_t j = 0; j < 72; ++j) {
-            const uint32_t peer = (j + worker) % 72;
+#ifdef INK_MOE_COLUMNS
+        for (uint32_t j = 0; j < 9; ++j) {
+            const uint32_t peer = (worker + j) % 9;
             noc.async_read(
                 UnicastEndpoint{},
                 gathered,
-                2048,
-                {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = source.get_read_ptr()},
-                {.offset_bytes = peer * 2048});
+                16384,
+                {.noc_x = x0 + column(peer), .noc_y = y0 + worker / 9, .addr = column_addr},
+                {.offset_bytes = peer * 16384});
         }
+#else
+        for (uint32_t j = 0; j < 72; ++j) {
+            const uint32_t peer = (j + worker) % 72;
+            auto read = [&](uint32_t offset, uint32_t bytes) {
+                noc.async_read(
+                    UnicastEndpoint{},
+                    gathered,
+                    bytes,
+                    {.noc_x = x0 + column(peer), .noc_y = y0 + peer / 9, .addr = source.get_read_ptr() + offset},
+                    {.offset_bytes = peer * 2048 + offset});
+            };
+#ifdef INK_MOE_COMPACT
+            const uint32_t n = plan->length[wave * 8 + peer / 9];
+            // Only live token rows are restored or scattered. The
+            // matrix multiply treats all other rows independently.
+            if (n == 0) {
+                continue;
+            }
+#ifndef INK_MOE_LOW_A
+            if (n <= 8) {
+                read(0, n * 32);
+                read(512, n * 32);
+            } else if (n <= 16) {
+                read(0, 1024);
+            } else
+#endif
+#endif
+            {
+                read(0, 2048);
+            }
+        }
+#endif
         noc.async_read_barrier();
         gathered.push_back(72);
         mark(22 + wave * 7);

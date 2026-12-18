@@ -170,7 +170,12 @@ void kernel_main() {
 #endif
             weights.wait_front(9);
             for (uint32_t j = 0; j < 9; ++j) {
-                matmul_block(47, 48, slot * 9 + j, j, 0, 0, 1, 1, 1);
+#ifdef INK_MOE_COLUMNS
+                const uint32_t tile = j * 8 + slot;
+#else
+                const uint32_t tile = slot * 9 + j;
+#endif
+                matmul_block(47, 48, tile, j, 0, 0, 1, 1, 1);
             }
 #ifdef INK_MOE_REUSE_DOWN
             if (retire & (1u << slot))

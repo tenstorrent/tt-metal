@@ -3,6 +3,7 @@
 """Compare grouped scaled prefill with the decoder at every position on the short golden."""
 
 import argparse
+import itertools
 import os
 from pathlib import Path
 
@@ -74,7 +75,7 @@ def report(profile, dual):
     )
 
 
-def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep):
+def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
         golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
@@ -104,8 +105,8 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, swe
             ]
         elif sweep and mode == "XA":
             variants = [(False, "", False, False), (False, "", True, False), (False, "both", True, False)]
-        for dual, reuse, share, spread in variants:
-            print("variant", dual, reuse, share, spread, flush=True)
+        for (dual, reuse, share, spread), exchange in itertools.product(variants, exchanges):
+            print("variant", dual, reuse, share, spread, exchange, flush=True)
             for rows in sizes:
                 padded = (rows + 31) // 32 * 32
                 select = torch.arange(rows) % len(x)
@@ -149,6 +150,7 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, swe
                     reuse=reuse,
                     dual=dual,
                     spread=spread,
+                    exchange=exchange,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -189,6 +191,7 @@ def main():
     ap.add_argument("--dual", action="store_true")
     ap.add_argument("--spread", action="store_true")
     ap.add_argument("--sweep", action="store_true")
+    ap.add_argument("--exchanges", nargs="+", choices=["full", "compact", "columns"], default=["full"])
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -213,6 +216,7 @@ def main():
                 args.dual,
                 args.spread,
                 args.sweep,
+                args.exchanges,
             )
     finally:
         ttnn.close_mesh_device(mesh)

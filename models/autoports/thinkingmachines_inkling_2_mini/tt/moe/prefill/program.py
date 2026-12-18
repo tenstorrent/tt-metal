@@ -23,6 +23,7 @@ def program(
     reuse="",
     dual=False,
     spread=False,
+    exchange="full",
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -50,6 +51,10 @@ def program(
         flags.append(("INK_MOE_LOW_X", "1"))
     if low_a:
         flags.append(("INK_MOE_LOW_A", "1"))
+    if exchange not in ("full", "columns", "compact"):
+        raise ValueError("Unrecognized activation exchange")
+    if exchange != "full":
+        flags.append(("INK_MOE_" + exchange.upper(), "1"))
     if spread and rows <= 1024:
         if split:
             raise ValueError("Distributed top-k requires one router pass")
