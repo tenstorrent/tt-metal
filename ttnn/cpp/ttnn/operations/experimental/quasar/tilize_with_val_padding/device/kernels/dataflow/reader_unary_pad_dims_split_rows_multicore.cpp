@@ -15,7 +15,7 @@
 
 // Fills n_bytes starting where mem points. The fill's alignment math needs the raw address.
 template <uint32_t val_size, typename T>
-FORCE_INLINE void fill_with_val(const CoreLocalMem<T>& mem, uint32_t n_bytes, uint32_t val) {
+FORCE_INLINE void fill_l1_range(const CoreLocalMem<T>& mem, uint32_t n_bytes, uint32_t val) {
     dataflow_kernel_lib::fill_l1_range<val_size>(
         static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem)), n_bytes, val);
 }
@@ -58,7 +58,7 @@ void kernel_main() {
                 // NOC traffic in this block, so the lock can cover the entire fill.
                 const auto lock = cb_in0.scoped_write_lock(num_tiles_per_row);
                 // pad the tile by reading values from zero buffer in L1
-                fill_with_val<elem_size>(lock.get_ptr(), padded_X_size << 5, pad_value);  // "<< 5" = "* tile_height"
+                fill_l1_range<elem_size>(lock.get_ptr(), padded_X_size << 5, pad_value);  // "<< 5" = "* tile_height"
             }
             cb_in0.push_back(num_tiles_per_row);
         }
@@ -136,13 +136,13 @@ void kernel_main() {
                     {.page_id = base_page_id + k * num_pages_in_row + num_pages_in_row - 1, .offset_bytes = 0},
                     {.offset_bytes = dst_offset});
                 uint32_t size_of_padding_columns = padded_X_size - unpadded_X_size;
-                fill_with_val<elem_size>(
+                fill_l1_range<elem_size>(
                     start_of_row_l1_write_ptr + unpadded_X_size, size_of_padding_columns, pad_value);
                 dst_offset += size_of_valid_data_in_last_page_in_row + size_of_padding_columns;
                 l1_write_ptr += size_of_valid_data_in_last_page_in_row + size_of_padding_columns;
             }
 
-            fill_with_val<elem_size>(l1_write_ptr, padding_rows * padded_X_size, pad_value);
+            fill_l1_range<elem_size>(l1_write_ptr, padding_rows * padded_X_size, pad_value);
             noc.async_read_barrier();
         }
         cb_in0.push_back(num_tiles_per_row * has_rows);
