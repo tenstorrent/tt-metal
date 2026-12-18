@@ -40,6 +40,7 @@ class DSA:
     canonical = False
     ordered_bits = False
     early_direct = False
+    fast_refine = False
     paired = False
     burst = False
     lookahead = False
@@ -170,6 +171,7 @@ class DSA:
                 preload_scores=self.preload_scores and compact,
                 full_stripe=self.full_stripe and not compact,
                 direct=direct,
+                fast_refine=self.fast_refine and shards > 1,
                 refine=self.refine if shards > 1 else False,
             )
         return bind(

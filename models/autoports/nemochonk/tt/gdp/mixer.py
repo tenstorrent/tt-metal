@@ -140,7 +140,11 @@ class ProjectionPair:
             self.up_layout = stream._BankStreamOp(self.mesh, readers, exclude=exclude, placed=placed)
             if placed:
                 # Skip only W1 padding. W2 still has all 32 helpers.
-                self.up_layout._keep(lambda b, r: (20 * b + 20 // readers * r) * 32 < self.stage.in_width)
+                active = math.ceil(self.stage.in_width / (32 * (20 // readers)))
+                if mode & (3 << 27):
+                    # Retain one padding stripe if the last reader needs a peer.
+                    active += active % 2
+                self.up_layout._keep(lambda b, r: readers * b + r < active)
 
     def fragment(
         self,
@@ -186,10 +190,12 @@ class ProjectionPair:
         share = (self.mode >> 27) & 3 if sync.streaming and paired else 0
         if share:
             assert share <= 2 and self.mode & 524288 and not self.mode & 33554432
-            assert up_layout is None and len(self.workers) == 32 and not pair.head_waves
+            assert not pair.head_waves
             # W1 and W2 are on disjoint workers in this schedule.
-            sync.cores.setdefault(1, {}).update({(c.x, c.y): c for c in self.workers})
-            peer_xy = coords(self.mesh, self.workers)
+            peers = {b * layout.readers + r: c for c, b, r, _ in layout.assignments}
+            assert len(peers) % 2 == 0
+            sync.cores.setdefault(1, {}).update({(c.x, c.y): c for c in peers.values()})
+            peer_xy = coords(self.mesh, [peers[i] for i in range(len(peers))])
         block_m = 4 if cached else 2 if ordered or self.mode & 32768 else 4
         if helper_outputs:
             assert blocked and first == 1 and stop == 2 and len(helper_outputs) == 32

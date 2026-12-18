@@ -117,12 +117,20 @@ def parts(layer, rows, ids, latent, out, m, full=None):
             ]
             cm[c.x][c.y] = [int(k == 32 or lane < 2), int(lane == 3), (rows + 7 - bank) // 8]
         ct = [k, capacity, rows, full.h if full else 0, full.links if full else 0]
+        # Keep each barrier and its requests on the same data mover.
+        # Bit 0 moves W1 weights to NoC1. Bit 1 moves W2 weights.
+        if Pipeline.networks & (1 if k == 24 else 2):
+            reader = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
+            writer = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
+        else:
+            reader = ttnn.ReaderConfigDescriptor()
+            writer = ttnn.WriterConfigDescriptor()
         kernels.extend(
             [
                 kernel(
                     "partition_weights.cpp",
                     active,
-                    ttnn.ReaderConfigDescriptor(),
+                    reader,
                     [*ct, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
                     rd,
                     moe=full is not None,
@@ -131,7 +139,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 kernel(
                     "partition_io.cpp",
                     active,
-                    ttnn.WriterConfigDescriptor(),
+                    writer,
                     [*ct, *ttnn.TensorAccessorArgs(latent).get_compile_time_args()],
                     wr,
                     moe=full is not None,

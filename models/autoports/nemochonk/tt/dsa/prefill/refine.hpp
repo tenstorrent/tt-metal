@@ -34,6 +34,32 @@ inline uint32_t ordered_key(int64_t value) {
 inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup) {
     int64_t mixed = 0;
     for (uint32_t h = 0; h < 4; ++h) {
+#ifdef FAST_REFINE
+        const auto a = words(q + 256 * PITCH * h);
+        const auto b = words(k);
+        int64_t dot = 0;
+        for (uint32_t j = 0; j < 64; ++j) {
+            const uint32_t xs = a[j], ys = b[j];
+#pragma GCC unroll 2
+            for (uint32_t lane = 0; lane < 2; ++lane) {
+                const uint32_t x = xs >> (16 * lane), y = ys >> (16 * lane);
+                const int shift = int((x >> 7) & 255) + int((y >> 7) & 255) - 242;
+                const uint32_t prod = ((x & 127) | 128) * ((y & 127) | 128);
+                const auto sign = ((x ^ y) >> 15) & 1;
+                if (uint32_t(shift) <= 15) {
+                    // 255^2 << 15 fits a signed word. Use unsigned shifts
+                    // for negative products, then widen the signed result.
+                    const uint32_t signed_prod = (prod ^ (0u - sign)) + sign;
+                    dot += static_cast<int32_t>(signed_prod << shift);
+                } else if (shift > 24) {
+                    return backup;
+                } else if (shift > -16) {
+                    const int64_t mag = shift < 0 ? prod >> -shift : int64_t(prod) << shift;
+                    dot += sign ? -mag : mag;
+                }
+            }
+        }
+#else
         const auto a = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(q + 256 * PITCH * h);
         const auto b = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(k);
         int64_t dot = 0;
@@ -53,6 +79,7 @@ inline uint32_t score(uint32_t q, uint32_t k, uint32_t weights, uint32_t backup)
             const int64_t mag = shift < 0 ? prod >> -shift : int64_t(prod) << shift;
             dot += (x ^ y) & 0x8000 ? -mag : mag;
         }
+#endif
         if (dot > 0) {
             const uint32_t w = words(weights + 4 * mix_offset(PITCH * h))[0] & 65535;
             const int shift = int((w >> 7) & 255) - 134;

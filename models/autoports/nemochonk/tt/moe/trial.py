@@ -38,6 +38,7 @@ def main():
     p.add_argument("--correction", action=argparse.BooleanOptionalAction, default=MoE.correction)
     p.add_argument("--small-groups", type=int, choices=(0, 16, 32), default=Pipeline.small_groups)
     p.add_argument("--group-rows", type=int, choices=(16, 32), default=Pipeline.group_rows)
+    p.add_argument("--networks", type=int, choices=range(4), default=Pipeline.networks)
     p.add_argument("--block", type=int, choices=range(4), default=Pipeline.block)
     p.add_argument("--long-layout", action=argparse.BooleanOptionalAction, default=Prefill.long_layout)
     p.add_argument("--pairs", type=int, choices=range(7), default=Pipeline.pairs)
@@ -96,6 +97,7 @@ def main():
     MoE.row_activation = a.row_activation
     MoE.tail_tiles = a.tail_tiles
     MoE.correction = a.correction
+    Pipeline.networks = a.networks
     Pipeline.block = a.block
     Pipeline.pairs = a.pairs
     Pipeline.pack_rows = a.pack_rows

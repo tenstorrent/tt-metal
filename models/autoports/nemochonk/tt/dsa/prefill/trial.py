@@ -26,6 +26,7 @@ def main():
         "canonical",
         "ordered_bits",
         "early_direct",
+        "fast_refine",
         "paired",
         "burst",
         "lookahead",

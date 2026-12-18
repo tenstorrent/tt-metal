@@ -55,6 +55,7 @@ def check(mesh, ckpt, args):
         if control:
             pair.dsa_mode = 0
             pair.stage.canonical |= pair.stage.hybrid
+            pair.stage.fast_refine = False
             pair.stage.ordered_bits = False
             pair.stage.hybrid = False
             pair.stage.hybrid_native = False

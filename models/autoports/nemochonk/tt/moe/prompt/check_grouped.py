@@ -103,7 +103,7 @@ def run(mesh, layer, gold, w, rows, raw, group_rows):
     groups = ((counts + group_rows - 1) // group_rows).sum().item()
     floor = distinct * 2 * 768 * 1024 * 17 / 16 / 512000
     print(
-        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, partition {Pipeline.partition}, stages {Pipeline.stages}, pairs {Pipeline.pairs}, block {Pipeline.block}, packed {Pipeline.packed(group_rows)}, burst {Pipeline.burst}, bulk {Pipeline.combined_writes}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
+        f"{rows} rows, M{group_rows}, lead {Pipeline.ahead}, rotate {Pipeline.rotate}, issue {Pipeline.issue}, multicast {Pipeline.multicast}, partition {Pipeline.partition}, stages {Pipeline.stages}, pairs {Pipeline.pairs}, networks {Pipeline.networks}, block {Pipeline.block}, packed {Pipeline.packed(group_rows)}, burst {Pipeline.burst}, bulk {Pipeline.combined_writes}, {distinct} experts, {groups} blocks, {floor:.3f} us weight floor, {elapsed:.3f} us traced",
         flush=True,
     )
 
@@ -117,6 +117,7 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layer", type=int, default=5)
     p.add_argument("--groups", type=int, nargs="+", default=[8])
+    p.add_argument("--networks", nargs="+", type=int, choices=range(4), default=[Pipeline.networks])
     p.add_argument("--block", nargs="+", type=int, choices=range(4), default=[Pipeline.block])
     p.add_argument("--pairs", nargs="+", type=int, choices=range(7), default=[int(Pipeline.pairs)])
     p.add_argument("--pack-rows", nargs="+", type=int, choices=(0, 1), default=[Pipeline.pack_rows])
@@ -155,6 +156,7 @@ def main():
                 stages,
                 pack,
                 pairs,
+                networks,
                 block,
             ) in product(
                 a.groups,
@@ -168,8 +170,10 @@ def main():
                 a.stages,
                 a.pack_rows,
                 a.pairs,
+                a.networks,
                 a.block,
             ):
+                Pipeline.networks = networks
                 Pipeline.block = block
                 Pipeline.pairs = pairs
                 Pipeline.pack_rows = None if pack is None else bool(pack)

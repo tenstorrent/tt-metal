@@ -16,6 +16,7 @@ class Pipeline:
     partition = True
     pairs = 0
     balance = 0
+    networks = 0
     block = 0
     stages = 0
     pack_rows = None  # use packed writes on the 32-row partition only

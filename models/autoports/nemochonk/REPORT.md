@@ -1,4 +1,4 @@
-Current item: Verify rounded GDP inputs on compact decode and prompt paths | Started 2026-12-18T07:19:11Z | Next: Retain fastest accuracy-qualified GDP and DSA layouts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Split projection traffic between NoCs and overlap the W1 handoff | Started 2026-12-18T07:20:43Z | Next: Verify combined GDP precision and expert timing on full prompts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -341,27 +341,27 @@ Estimate 0.20 h. Compare all recorded route IDs with 1797566435 before adopting 
 <!-- cost-start -->
 ## Time and API-equivalent cost
 
-Snapshot at 2026-12-18 07:04:04 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 461 completed attempts, including 77 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
+Snapshot at 2026-12-18 07:21:02 UTC using bringup/run_cost.py, including subagents. Item hours follow the status line at the top of the report. Work can overlap queued board tests and background CPU reference generation. See the [board log](device_jobs.csv) for all 485 completed attempts, including 78 nonzero exits. Durations in that log exclude time waiting for the lock and any reset between attempts. Paths beginning with `<model>` refer to this model folder. A blank plugin revision predates separate plugin logging.
 
-$568.0232 API-equivalent · 1,041,383,359 tokens
+$597.5127 API-equivalent · 1,095,631,443 tokens
 
-5.8715 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+6.1542 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1036571052 | 1027602596 | 0 | 2115968 | 1038687020 | 567.4274 | 29.1454 |
+| gpt-6.3-astra | 1090707099 | 1081297390 | 0 | 2228005 | 1092935104 | 596.9168 | 30.5703 |
 | gpt-6.2-sol | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| Total (elapsed) | 1039248611 | 1030206328 | 0 | 2134748 | 1041383359 | 568.0232 | 5.8715 |
+| Total (elapsed) | 1093384658 | 1083901122 | 0 | 2246785 | 1095631443 | 597.5127 | 6.1542 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 344305089 | 341484978 | 0 | 557967 | 344863056 | 181.4736 | 5.8715 |
-| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 228948236 | 226940131 | 0 | 540911 | 229489147 | 128.4773 | 5.8618 |
-| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 239314111 | 237013006 | 0 | 539869 | 239853980 | 134.8088 | 5.8596 |
+| main | 363720703 | 360764941 | 0 | 585886 | 364306589 | 191.3875 | 6.1542 |
+| 01a286b5-05d4-7ac3-9a03-b418459d2a4f | 239923977 | 237808799 | 0 | 564928 | 240488905 | 134.6421 | 6.1438 |
+| 01a286b5-1d12-7180-af9a-7c87f1b0b057 | 251442407 | 249053884 | 0 | 567184 | 252009591 | 141.4171 | 6.1421 |
 | 01a286b5-3598-7c43-a6d4-994c9b179ebd | 2677559 | 2603732 | 0 | 18780 | 2696339 | 0.5958 | 0.1299 |
-| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 224003616 | 222164481 | 0 | 477221 | 224480837 | 122.6677 | 5.7206 |
-| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.8319 |
-| Total (elapsed) | 1039248611 | 1030206328 | 0 | 2134748 | 1041383359 | 568.0232 | 5.8715 |
+| 01a286bc-b8e8-7762-b6aa-ad5fe05a7f78 | 235620012 | 233669766 | 0 | 510007 | 236130019 | 129.4702 | 6.0016 |
+| 01a286b4-8929-7f20-81e3-45cb5bfdf565 | 0 | 0 | 0 | 0 | 0 | 0.0000 | 6.1286 |
+| Total (elapsed) | 1093384658 | 1083901122 | 0 | 2246785 | 1095631443 | 597.5127 | 6.1542 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -470,7 +470,18 @@ $568.0232 API-equivalent · 1,041,383,359 tokens
 | Balance assignment across the three prompt expert pipelines | 5201026 | 5161462 | 0 | 10559 | 5211585 | 2.8035 | 0.0374 |
 | Integrate six-shard long context attention and verify full KV capacity | 6089638 | 5998559 | 0 | 14155 | 6103793 | 3.6943 | 0.0386 |
 | Correct unaligned latent reads in the expert pair trial | 3503379 | 3475594 | 0 | 10711 | 3514090 | 2.0410 | 0.0172 |
-| Total (elapsed) | 1039248611 | 1030206328 | 0 | 2134748 | 1041383359 | 568.0232 | 5.8715 |
+| Measure short and 32K divergence using million-token KV precision | 6957395 | 6909640 | 0 | 12190 | 6969585 | 3.6335 | 0.0308 |
+| Reduce per-tile overhead in the three-way prompt expert kernel | 3706256 | 3684495 | 0 | 7899 | 3714155 | 1.9638 | 0.0184 |
+| Verify task-scoped SWE image evidence and inventory | 2993968 | 2978550 | 0 | 6071 | 3000039 | 1.5576 | 0.0135 |
+| Quantify weight and compute stalls in the paired expert trial | 2328882 | 2305331 | 0 | 5647 | 2334529 | 1.3364 | 0.0119 |
+| Repair million-context accuracy and isolate the compression penalty | 7545262 | 7490082 | 0 | 18208 | 7563470 | 4.1658 | 0.0443 |
+| Test expert group widths with local bank reads | 2949472 | 2938073 | 0 | 4920 | 2954392 | 1.4632 | 0.0158 |
+| Compare native sparse selection and recurrent rounding at million capacity | 7732122 | 7690127 | 0 | 11595 | 7743717 | 3.8758 | 0.0413 |
+| Move 128 and 512 row expert layers onto three concurrent pipelines | 7960843 | 7913120 | 0 | 14418 | 7975261 | 4.1238 | 0.0301 |
+| Attribute critical-path expert cycles to input, compute, and output waits | 7194611 | 7075517 | 0 | 16784 | 7211395 | 4.4543 | 0.0458 |
+| Verify rounded GDP inputs on compact decode and prompt paths | 4062347 | 4011542 | 0 | 10936 | 4073283 | 2.4485 | 0.0256 |
+| Split projection traffic between NoCs and overlap the W1 handoff | 704889 | 698317 | 0 | 3369 | 708258 | 0.4667 | 0.0051 |
+| Total (elapsed) | 1093384658 | 1083901122 | 0 | 2246785 | 1095631443 | 597.5127 | 6.1542 |
 <!-- cost-end -->
 Ledger export estimate 0.05 h, first export at 04:34:52 UTC. 3508142aac, 1797568476 precise readout did not compile. The SFPU reduction declarations require compute_kernel_api.h, added explicitly. Driver closed, job guard classified the kernel failure as unclean and reset at 04:34:46. Estimate 0.05 h. Mode 8187 vs 4091 904.90 vs 948.00 µs T512. 1797568355 all 512×16 heads and individual selected IDs matched the unpruned route with chronological ordering, 5.93/11.08/12.65/12.60 µs/token at prefixes 4096/16384/32256/32768.
 
@@ -736,3 +747,5 @@ Next estimate 0.18 h. 1797577250 at T128 averages 234 distinct experts per layer
 07:16 UTC. 1797578037 million cache, native order exactly reproduces T32768 aggregate metrics of the 600K-slot native compact trial and takes 6.739 s vs 7.286 s in six-way mode. For expert profiling, 1797577408 L5 W2 finished ~5.45 ms after the planner. Of the 2.67 ms distance to the weight floor, the standalone probes identify ~355 µs gather, ~290 µs dots and ~260 µs activation in isolation. Add optional per-lane cycle counters to measure exposed waits, including frequency of NoC handoffs, relative to existing timestamps. Estimate 0.09 h.
 
 07:19 UTC. 1797578108 on 910af7c796 compact tie-even gives short 0.002758/0.004846/98.34%, 32K 0.003925/0.009162/98.76%, agent 0.002241/0.010670/98.83%. Reject. 1797578269 rounded QK and affine (69156859, unchanged compressed KV with million table) gives 32K 0.002201/0.005828/99.17% and 7.265 s, within bounds here. 1797578235 neighboring GDP worker split 2392.3 µs in ordered mode 287260667 vs 2832.7. Alternative long prefill bitsets at 31744/131072 measured 8.237/13.354 µs per token, 1797578208, exact. Estimate 0.2 h for combining faster neighbors with GDP rounding and compact decode rounding, ~1.8 µs estimated per head for compact rounding. Test per-layer before adoption. Estimate 0.14 h to recover native accuracy and save up to 0.55 s at 32K on million tables by switching native subgroups at runtime. 1797578258 M16 trial hit invalid forced packed mode before execution. Restore automatic packing selection and test all controls unchanged.
+
+07:20 UTC. 1797578332 standalone M32 W2 packed baseline at L5 4816 µs. Overlap W1 handoff with gathering the next group 4565 µs, W2 alone 4806, both 4566, block W1 alone 4756. 1797578363 measured 7606/7588 µs fused for L5/L27 T2048 with extra profiling. L5 slow lane 2 (W2 finishes at 6957 µs vs lane 0 at 6248) W1 reserve, issue incl peer waits, read, reorder, compute incl weights, release per group in µs = 0.03/4.35/1.22/0.01/12.06/1.30. W2 0.04/6.70/1.46/6.29/0.77/3.42. T2048 852×2×8×96×1088 bytes read by 48 expert workers on one network, 2.78 ms floor. Splitting W1/W2 over two networks could reach ~3.7 ms at 75% vs 4.56 ms standalone and 5.44 ms in fused. Test four assignments, estimate 0.13 h.
