@@ -1,4 +1,4 @@
-Current item: bound frozen test storage during device sweeps | started 2026-12-18 17:28:13 UTC | next: measure joint precision and stage gaps at 32K | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
+Current item: overlap wide residual fetch and controller reads with computation | started 2026-12-18 17:28:52 UTC | next: measure joint precision and stage gaps at 32K | latest B1 32768 DRAM utilization: 41.30% at e7c0abf8fbe
 
 # Inkling 2 Mini on QB2
 
@@ -418,3 +418,7 @@ Estimate 0.08 h. The narrow 59f72534bd1 probe passed all ten checks in 0.006 h o
 **0ba1092695b**, 0.021 device h. All 96 first-chunk intermediate comparisons were exact (residual and output, 48 visits). Zero differences in the complete 579-token logits over five chunks of length 111, 128, 97, 121 and 122 at irregular offsets and shuffled physical pages. Warm 128-row trace 176.82, 189.50, 186.72, 199.37, 206.75 ms before final projection. This includes progressively more attention work.
 
 **Frozen job storage**, estimate 0.015 h. 74 earlier source trees already account for 92 MiB, and each commit runs an import check over the whole models directory. Future jobs release their own temporary source archives on completion. Keep the revision ledger, logs and external result directories. No measurement change expected.
+
+### Prefetch residuals and controller weights in wide prefill
+
+Estimate 0.07 h. The 96-worker QKV schedule runs 96 successive 16-row groups per worker on a 2048-token controlled visit. Each reads up to 10 × 384 bytes per row plus controller weights. The isolated 16-row initial fetch was 21.16 μs on visit 18, putting the potential saving around 2.0 ms on a QKV visit plus 0.68 ms on the MLP. Move those reads from the worker that distributes the reductions to the weight reader. Two banks for inputs and controls allow the next row group to be queued during the current computation. Expect at least 1.2 ms saved per controlled visit at 2048. Use identical arithmetic and compare all values.

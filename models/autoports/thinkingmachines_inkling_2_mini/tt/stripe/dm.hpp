@@ -63,18 +63,16 @@ inline void distribute(control::Group group, unsigned local, unsigned count, Dat
 }
 #endif
 template <bool Separate = false, typename States, typename Params>
-inline void writer(
+inline void fetch(
     unsigned local,
     unsigned blocks,
     bool controlled,
     unsigned branch,
-    control::Group group,
     const States& states,
     const Params& params,
     unsigned count) {
     const Noc noc;
-    DataflowBuffer in(6), scratch(8), x(9), gather(10), norms(12), down(16);
-    stamp(0);
+    DataflowBuffer in(6);
     in.reserve_back(11);
     for (unsigned r = 0; r < count; ++r) {
         for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
@@ -95,6 +93,24 @@ inline void writer(
     }
     noc.async_read_barrier();
     in.push_back(11);
+}
+
+template <bool Separate = false, typename States, typename Params>
+inline void writer(
+    unsigned local,
+    unsigned blocks,
+    bool controlled,
+    unsigned branch,
+    control::Group group,
+    const States& states,
+    const Params& params,
+    unsigned count) {
+    const Noc noc;
+    DataflowBuffer scratch(8), x(9), gather(10), norms(12), down(16);
+    stamp(0);
+#ifndef INK_WIDE_PIPE
+    fetch<Separate>(local, blocks, controlled, branch, states, params, count);
+#endif
     stamp(1);
 #ifdef INK_STRIPE_VECTOR
     if (blocks > 1 && count > 1) {

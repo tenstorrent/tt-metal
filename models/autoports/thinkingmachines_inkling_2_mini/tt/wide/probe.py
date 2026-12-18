@@ -19,7 +19,7 @@ from ..roofline import VISITS
 from .program import front
 
 
-def check(mesh, ckpt, w, visit, rows, mlp):
+def check(mesh, ckpt, w, visit, rows, mlp, pipe):
     print("wide front", visit, rows, mlp)
 
     def golden(v):
@@ -50,8 +50,16 @@ def check(mesh, ckpt, w, visit, rows, mlp):
         mesh,
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    fn = lambda: front(mesh, visit, w, states, prior, out, mlp=mlp)
+    variant = ("INK_STRIPE_VECTOR", "INK_STRIPE_RATIONAL") if pipe else ()
+    fn = lambda: front(mesh, visit, w, states, prior, out, mlp=mlp, variant=variant)
     us = traced_us(mesh, fn, repeats=8)
+    if pipe:
+        base = [ttnn.to_torch(dev).clone() for dev in ttnn.get_device_tensors(out)]
+        variant = (*variant, "INK_WIDE_PIPE")
+        piped = traced_us(mesh, fn, repeats=8)
+        for ref, dev in zip(base, ttnn.get_device_tensors(out)):
+            torch.testing.assert_close(ref, ttnn.to_torch(dev), atol=0, rtol=0)
+        print("pipelined_us", visit, rows, mlp, round(us, 2), round(piped, 2), flush=True)
     weights = ckpt.layer(index, experts=None)
     errors = []
     for rank, dev in enumerate(ttnn.get_device_tensors(out)):
@@ -71,6 +79,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--visits", type=int, nargs="+", default=[0, 5, 18, 23, 47])
     parser.add_argument("--rows", type=int, nargs="+", default=[128, 512])
+    parser.add_argument("--pipe", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)
     ckpt = Checkpoint(CHECKPOINT)
@@ -83,7 +92,7 @@ if __name__ == "__main__":
             w = load(mesh, ckpt, VISITS[visit])
             for rows in args.rows:
                 for mlp in (False, True):
-                    check(mesh, ckpt, w, visit, rows, mlp)
+                    check(mesh, ckpt, w, visit, rows, mlp, args.pipe)
             del w
     finally:
         ttnn.close_mesh_device(mesh)

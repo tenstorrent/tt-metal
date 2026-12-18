@@ -35,11 +35,21 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
     compute.enable_trisc2_rvv = True
     a, b, cargs = [], [], []
     inputs = [*states, *prior, *([states[-1]] * (7 - len(states) - len(prior))), params, out]
+    pipe = "INK_WIDE_PIPE" in variant
+    extras = [t.buffer_address() for t in inputs[:8]] if pipe else []
+    strips = buffers(cores)
+    if pipe:
+        strips[0] = ttnn.CBDescriptor(
+            total_size=22 * 6144,
+            core_ranges=cores,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.float32, page_size=6144)],
+        )
+        strips[-1] = buffer(cores, 15, ttnn.bfloat16, 96)
     for i, c in enumerate(coords):
         group = i // 24
         members = xy[group * 24 : (group + 1) * 24]
         args = [i % 24, group, rows // 32, len(states), int(controlled), int(mlp), groups, participants]
-        a.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address()]))
+        a.append((c, [*args, qkv.buffer_address(), ctrl.buffer_address(), *extras]))
         b.append(
             (
                 c,
@@ -55,14 +65,21 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
     flags = [(flag, "1") for flag in variant]
     desc = ttnn.ProgramDescriptor(
         kernels=[
-            kernel("../wide/reader.cpp", cores, [qkv], ttnn.ReaderConfigDescriptor(), a),
+            kernel(
+                "../wide/reader.cpp",
+                cores,
+                [qkv, states[0]] if pipe else [qkv],
+                ttnn.ReaderConfigDescriptor(),
+                a,
+                flags,
+            ),
             kernel("../wide/writer.cpp", cores, [states[0], out], ttnn.WriterConfigDescriptor(), b, flags),
             kernel("../wide/compute.cpp", cores, [], compute, cargs, flags),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 72),
             buffer(cores, 1, ttnn.bfloat16, 216),
-            *buffers(cores),
+            *strips,
             buffer(cores, 16, ttnn.float32, 1),
             buffer(cores, 17, ttnn.float32, 3),
         ],
