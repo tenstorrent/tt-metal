@@ -5,9 +5,7 @@ const $ = (id) => document.getElementById(id);
 const main = document.querySelector("main");
 const model = "glm-5.4-preview";
 const messages = [];
-let key = "",
-  controller = null,
-  pending = false;
+let controller = null;
 
 // The small isometric illustration shows the 8 by 4 mesh, with one highlighted row.
 for (let i = 0; i < 8; i++) {
@@ -47,7 +45,7 @@ async function statusCheck() {
   }[state];
 }
 statusCheck();
-setInterval(statusCheck, 12000);
+
 
 $("sample").textContent = [
   "import os, httpx",
@@ -77,33 +75,6 @@ $("copy").onclick = async () => {
   setTimeout(() => ($("copy").textContent = "Copy Python"), 2000);
 };
 document.querySelectorAll("[data-close]").forEach((el) => (el.onclick = () => el.closest("dialog").close()));
-function login(submit) {
-  pending = submit;
-  $("incorrect").textContent = "";
-  $("login").showModal();
-  $("key").focus();
-}
-$("login").onclose = () => ($("key").value = "");
-$("access").onclick = () => login(false);
-const auth = (value) => ({ Authorization: "Bearer " + value, "Content-Type": "application/json" });
-$("unlock").onsubmit = async (e) => {
-  e.preventDefault();
-  const value = $("key").value.trim();
-  try {
-    const res = await fetch("/v1/models", { headers: auth(value) });
-    if (!res.ok) {
-      $("incorrect").textContent = "Check the key and try again.";
-      return;
-    }
-    key = value;
-    $("access").querySelector("span").textContent = "Connected";
-    $("login").close();
-    if (pending) $("composer").requestSubmit();
-  } catch {
-    $("incorrect").textContent = "Cannot connect to the server.";
-  }
-};
-
 function bubble(role, text) {
   const el = document.createElement("article");
   el.className = role;
@@ -158,7 +129,7 @@ $("prompt").onkeydown = (e) => {
 function running(state) {
   $("send").classList.toggle("stop", state);
   $("send").ariaLabel = $("send").title = state ? "Stop" : "Send";
-  $("reset").disabled = $("access").disabled = state;
+  $("reset").disabled = state;
   $("prompt").readOnly = state;
   if (state) $("health").textContent = "Generating";
   else statusCheck();
@@ -175,10 +146,6 @@ $("composer").onsubmit = async (e) => {
     $("prompt").focus();
     return;
   }
-  if (!key) {
-    login(true);
-    return;
-  }
   controller = new AbortController();
   running(true);
   $("notice").textContent = $("prompt").value = "";
@@ -193,7 +160,7 @@ $("composer").onsubmit = async (e) => {
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST",
-      headers: auth(key),
+      headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
         model,
@@ -204,10 +171,6 @@ $("composer").onsubmit = async (e) => {
       }),
     });
     if (!response.ok) {
-      if (response.status === 401) {
-        key = "";
-        $("access").querySelector("span").textContent = "Access key";
-      }
       throw new Error((await response.json()).error.message);
     }
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();

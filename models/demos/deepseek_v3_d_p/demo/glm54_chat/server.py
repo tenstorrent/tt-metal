@@ -3,6 +3,7 @@
 """Serve GLM chat on an owner-only Unix socket. Forward it with SSH."""
 
 import asyncio
+import base64
 import hmac
 import json
 import os
@@ -19,6 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 from tokenizers import Tokenizer, decoders
 
 MODEL = "glm-5.4-preview"
@@ -40,10 +42,34 @@ HEADERS = {
 }
 
 
-def authorized(request: Request) -> bool:
-    # Reread for immediate rotation without reloading the model.
-    key = (STATE / "api-key").read_bytes().strip()
-    return len(key) >= 32 and hmac.compare_digest(request.headers.get("authorization", "").encode(), b"Bearer " + key)
+class PrivateAccess:
+    """Gate the page, its assets and every API route before reading request bodies."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        # Browsers can automatically send cached HTTP credentials. Reject cross-origin calls.
+        origin = request.headers.get("origin")
+        cross_origin = origin is not None and origin != "http://" + request.headers.get("host", "")
+        cross_site = request.headers.get("sec-fetch-site") in ("cross-site", "same-site")
+        if request.method == "POST" and (cross_origin or cross_site):
+            await error(403, "Use the local chat address.")(scope, receive, send)
+            return
+        key = (STATE / "api-key").read_bytes().strip()
+        auth = request.headers.get("authorization", "").encode()
+        basic = b"Basic " + base64.b64encode(b"glm:" + key)
+        if len(key) < 32 or not (hmac.compare_digest(auth, basic) or hmac.compare_digest(auth, b"Bearer " + key)):
+            response = error(401, "Authentication required.")
+            if scope["path"] == "/":
+                response.headers["WWW-Authenticate"] = 'Basic realm="Private Galaxy"'
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def error(status: int, message: str) -> JSONResponse:
@@ -69,8 +95,6 @@ async def health(request: Request) -> JSONResponse:
 
 
 async def models(request: Request) -> JSONResponse:
-    if not authorized(request):
-        return error(401, "Check your access key.")
     model = {"id": MODEL, "object": "model", "created": CREATED, "owned_by": "tenstorrent"}
     return JSONResponse({"object": "list", "data": [model]}, headers=HEADERS)
 
@@ -212,8 +236,6 @@ async def stream_events(events: AsyncGenerator) -> AsyncGenerator[bytes, None]:
 
 
 async def completions(request: Request) -> Response:
-    if not authorized(request):
-        return error(401, "Check your access key.")
     raw = bytearray()
     async for part in request.stream():
         if len(raw) + len(part) > 65536:
@@ -242,7 +264,7 @@ async def completions(request: Request) -> Response:
 
 
 app = Starlette(
-    middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])],
+    middleware=[Middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"]), Middleware(PrivateAccess)],
     routes=[
         Route("/", home),
         Route("/chat.css", home),

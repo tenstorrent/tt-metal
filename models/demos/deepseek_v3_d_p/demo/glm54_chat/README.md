@@ -17,7 +17,7 @@ ssh -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
   -L 127.0.0.1:8765:/absolute/path/to/private-directory/browser.sock <galaxy-host>
 ```
 
-Keep that session open. In its remote shell, read the key with `cat /absolute/path/to/private-directory/api-key`. Open [the chat](http://127.0.0.1:8765/) on your computer and enter the key. Use **New chat** to clear the conversation and refresh the tab to forget the key. Close the tab and exit SSH when finished. Keep the forward bound to 127.0.0.1.
+Keep that session open. In its remote shell, read the key with `cat /absolute/path/to/private-directory/api-key`. Open [the chat](http://127.0.0.1:8765/) in a private browser window on your computer. Use the username \`glm\` and the access key as the password. Decline password saving. Authentication covers the page, static files, health check and model APIs. **New chat** clears the conversation. Browsers can cache HTTP credentials, so close all private windows before exiting SSH. Keep the forward bound to 127.0.0.1.
 
 | Request | Result |
 | --- | --- |

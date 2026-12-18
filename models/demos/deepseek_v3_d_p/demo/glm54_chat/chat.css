@@ -31,7 +31,6 @@ body {
 }
 button,
 select,
-input,
 textarea {
   color: inherit;
   font: inherit;
@@ -68,7 +67,8 @@ button:disabled {
   opacity: 0.5;
   cursor: default;
 }
-button svg {
+button svg,
+#access svg {
   width: 18px;
   height: 18px;
   stroke: currentColor;
@@ -242,6 +242,9 @@ textarea::placeholder {
   font-size: 13px;
 }
 #access {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   font-size: 13px;
   padding: 6px;
   margin-right: auto;
@@ -305,12 +308,6 @@ dialog p {
   margin: 12px 0 18px;
   font-size: 14px;
 }
-input {
-  width: 100%;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 12px;
-}
 .actions {
   justify-content: flex-end;
   margin-top: 22px;
@@ -326,14 +323,12 @@ pre {
   font: 13px/1.6 monospace;
   overflow: auto;
 }
-#notice,
-#incorrect {
+#notice {
   color: #963519;
   font-size: 14px;
   padding: 8px;
 }
-#notice:empty,
-#incorrect:empty {
+#notice:empty {
   display: none;
 }
 @media (max-width: 700px) {

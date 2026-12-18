@@ -70,12 +70,12 @@
           maxlength="24000"
         ></textarea>
         <div class="controls">
-          <button type="button" id="access">
+          <span id="access">
             <svg viewBox="0 0 24 24">
               <rect x="5" y="10" width="14" height="11" rx="3" />
               <path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3" /></svg
-            ><span>Access key</span>
-          </button>
+            ><span>Private</span>
+          </span>
           <label
             >Max tokens
             <select id="limit">
@@ -91,24 +91,6 @@
       </form>
       <p class="note">Experimental model · GLM-5.3 FP8 weights with synthetic damp gates</p>
     </footer>
-    <dialog id="login">
-      <form id="unlock">
-        <h2>Connect to the Galaxy</h2>
-        <p>Enter your private Galaxy key. It stays in this tab until you refresh.</p>
-        <input
-          id="key"
-          aria-label="Access key"
-          type="password"
-          placeholder="Access key"
-          autocomplete="off"
-          required
-        />
-        <div id="incorrect" role="alert"></div>
-        <div class="actions">
-          <button type="button" data-close>Cancel</button><button class="primary">Connect</button>
-        </div>
-      </form>
-    </dialog>
     <dialog id="docs">
       <h2>OpenAI Chat Completions</h2>
       <p>
