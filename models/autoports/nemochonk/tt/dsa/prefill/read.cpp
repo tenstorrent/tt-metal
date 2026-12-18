@@ -213,6 +213,7 @@ void kernel_main() {
             };
 #endif
 #if defined(SPLIT_INDEX) || defined(SPLIT_DIRECT)
+#ifndef PEER_INDEX
             // Paired matmul waits for both keys before either score
             // becomes available. Keep that many reads ahead of consume.
 #ifdef INDEX_LOOKAHEAD
@@ -231,12 +232,15 @@ void kernel_main() {
 #else
             constexpr uint32_t delay = 32;
 #endif
+#endif
             uint32_t next = lo;
 #endif
+#ifndef PEER_INDEX
 #ifdef INDEX_BURST
             constexpr uint32_t step = 64;
 #else
             constexpr uint32_t step = 32;
+#endif
 #endif
             auto fetch_page = [&](uint32_t k, uint32_t dst) {
                 const auto n = k + 32 <= end ? 32 : end - k;
@@ -253,6 +257,59 @@ void kernel_main() {
                     zero(dst + n * 256, (32 - n) * 256);
                 }
             };
+#ifdef PEER_INDEX
+            // Adjacent groups usually score the same 32-key pages. Keep
+            // each original shard (and its partial pages) unchanged, but
+            // let two readers exchange alternate full pages on chip.
+            static_assert(WORKERS % (2 * SHARDS) == 0 && EPOCH == TOKENS);
+            const auto side = (id / SHARDS) % 2;
+            const auto peer_id = side ? id - SHARDS : id + SHARDS;
+            const auto peer_xy = get_arg_val<uint32_t>(9 + peer_id);
+            const auto other = scan(peer_id, group_start(0, peer_id) + rank * QUERIES, start, live);
+            const auto other_end = start + other.mine + other.count;
+            const bool matching = nr == other.count && other_end > TOP && s.early == other.early &&
+                                  (SPLIT_INDEX_ROWS || (split_direct(end, nr) && split_direct(other_end, nr)));
+            const auto shared_start = lo > other.lo ? lo : other.lo;
+            const auto shared_end = hi < other.hi ? hi : other.hi;
+            const auto base = get_write_ptr(IK_RM);
+            const auto page = [base](uint32_t k, uint32_t origin) { return base + (((k - origin) / 32) % 4) * 8192; };
+            const auto ready = get_semaphore(8);
+            uint32_t received = 0;
+            for (auto k = lo; k < hi;) {
+                const bool share = matching && shared_start <= k && k + 64 <= shared_end;
+                const auto mine = share ? k + 32 * side : k;
+                cb_reserve_back(IK_RM, share ? 8 : 4);
+                fetch_page(mine, page(mine, lo));
+                // Finish reading the preceding scores before sending a
+                // page. The exchange then guarantees both peers have
+                // released those key slots before either can wrap.
+                for (; next < k; next += 32) {
+#ifdef SPLIT_DIRECT
+                    if (both) {
+                        consume_odd(next);
+                    }
+#endif
+#ifdef SPLIT_INDEX
+                    if (!s.early) {
+                        ingest(next);
+                    }
+#endif
+                }
+                noc_async_read_barrier();
+                if (share) {
+                    auto peer = [&](uint32_t addr) { return get_noc_addr(peer_xy >> 16, peer_xy & 65535, addr); };
+                    noc_async_write(page(mine, lo), peer(page(mine, other.lo)), 8192);
+                    noc_async_write_barrier();
+                    noc_semaphore_inc(peer(ready), 1);
+                    noc_async_atomic_barrier();
+                    ++received;
+                    noc_semaphore_wait_min(words(ready), received);
+                    cb_push_back(IK_RM, 4);
+                }
+                cb_push_back(IK_RM, 4);
+                k += share ? 64 : 32;
+            }
+#else
 #ifdef TAGGED_INDEX
             // Each tag owns one 8 KiB slot. The previous request
             // also counts against the queue while reserving the next.
@@ -320,6 +377,7 @@ void kernel_main() {
             if (previous) {
                 publish();
             }
+#endif
 #endif
 #ifdef SPLIT_DIRECT
             if (both) {

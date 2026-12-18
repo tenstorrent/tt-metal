@@ -31,6 +31,7 @@ def main():
         "burst",
         "lookahead",
         "tagged_index",
+        "peer_index",
         "preload_scores",
         "full_stripe",
         "compact",

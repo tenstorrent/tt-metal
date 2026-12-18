@@ -44,6 +44,7 @@ def run(
     burst,
     lookahead,
     tagged_index,
+    peer_index,
     preload_scores,
     full_stripe,
     direct,
@@ -138,6 +139,7 @@ def run(
         burst=burst,
         lookahead=lookahead,
         tagged_index=tagged_index,
+        peer_index=peer_index,
         preload_scores=preload_scores,
         full_stripe=full_stripe,
         direct=direct,
@@ -334,6 +336,7 @@ def main():
     parser.add_argument("--burst", action="store_true")
     parser.add_argument("--lookahead", action="store_true")
     parser.add_argument("--tagged-index", action="store_true")
+    parser.add_argument("--peer-index", action="store_true")
     parser.add_argument("--preload-scores", action="store_true")
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
@@ -388,6 +391,7 @@ def main():
                 a.burst,
                 a.lookahead,
                 a.tagged_index,
+                a.peer_index,
                 a.preload_scores,
                 a.full_stripe,
                 a.direct,
