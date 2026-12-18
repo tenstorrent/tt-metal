@@ -115,6 +115,23 @@ What the numbers say (agent-hours ~6 across lead, sim and debugging subagents):
 - GPQA-10 on the default setup: 9/10 (checkpoint 2); GPQA-198 and tau2 measure whether the bfp8 trade costs task
   accuracy (section 5).
 
+**Served tau2 trajectories against fp32** (reference/make_tau2_texts.py, 533a1bb3579; 3 failed + 2 passed retail
+conversations from the tau2 run, rendered with the agent's system prompt (policy) and the 16 retail tools; the
+first 4,400 tokens (system prompt + tools) prefilled, the conversation decoded teacher-forced at 4.4K–8.1K
+positions; scored on agent and user tokens, fp32 CPU reference at the same positions):
+
+| task (tau2 reward) | positions | KL mean | KL p95 | top-1 |
+|---|---|---|---|---|
+| 77 (0, failed) | 592 | 0.0187 | 0.0233 | 97.1% |
+| 18 (0, failed) | 972 | 0.0117 | 0.0133 | 98.7% |
+| 22 (0, failed) | 1012 | 0.0038 | 0.0137 | 98.7% |
+| 68 (1, passed) | 495 | 0.0056 | 0.0174 | 99.0% |
+| 53 (1, passed) | 710 | 0.0116 | 0.0204 | 98.3% |
+
+All within the bounds, and the failed conversations are as close to fp32 as the passed ones: on this workload
+the device follows fp32, so the tau2 gap to the card is the model's own at this setup (user simulator, sampling),
+not the served path (accuracy skill: compare failures with fp32).
+
 ### Served check and API parameter tests (per commit)
 | commit | served probes (determinism 10 staggered users to 4000 tokens, batched=solo, session reuse, seeds, device sampling) | API parameter suite (tt-inference-server, 22 tests) | failures: class and evidence |
 |---|---|---|---|
@@ -143,7 +160,8 @@ or tool_calls"; counted as failures); 287 agent calls to tools that exist only o
 tasks end in transfer_to_human_agents. Retail/airline tool errors are ordinary lookups ("User not found", "Order not
 found", 12 and 7). The setup differs from the card's in the user simulator (a 12B model at temperature 0 plays the
 customer, where tau2's default is gpt-4.1); telecom depends most on the user acting on the device. fp32 check of
-retail failures: see section 4 (tau2 trajectory texts).
+retail failures (section 4): device KL vs fp32 0.004–0.019 mean, p95 ≤ 0.023, top-1 ≥ 97.1% on 3 failed and 2
+passed conversations: the failures are the model's own.
 
 GPQA-198 detail: by level easy 43/52, hard undergraduate 42/62, hard graduate 57/82, post-graduate 1/1, unrated 1/1;
 by domain physics 80/86 (93%), chemistry 54/93 (58%), biology 10/19 (53%). Finish: 197 stop, 1 length (capped at
