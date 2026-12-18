@@ -51,3 +51,48 @@ Parent-run serving.check_server validation at 0b4275bf3c (.work/1797557065-0b427
 The device sampler removes a full vocabulary readback of 1,048,576 bytes per user per step, a CPU softmax, random sampling and input reload. Its isolated cost must be smaller than that gap. For a standalone sampler reading one FP32 logit per token from DRAM, TP4, the DRAM floor is 65,536 × 4 B / 512 GB/s = 0.512 µs per user (8.192 µs at B16), excluding small control reads. If LM-head output resides in L1 there is no logits DRAM term. Two global maxima are required when min_p is active. Exchanging two payloads of 8 bytes per row rounded up to 64-byte boundaries gives 128–256 B per source per step. The generic collective floor from the kit is approximately 6 µs per invocation, so try the in-program GPT-OSS sender approach to overlap connection setup and logits scans. No matmul work. Measure the residual synchronization and arithmetic via the replay probe, in particular when min_p keeps most logits.
 
 Plan a single program with 64 workers each retaining 1,024 FP32 logits per row in L1. A separate reducer gathers the local argmax, sends it over the ring, then broadcasts the threshold via NoC. Every retained token gets an independent Philox2x32-10 draw keyed by request seed, absolute device position and global token ID. Maximize logit + temperature × Gumbel(draw). A second ring exchange merges winners and retires the first exchange's receive slots. Greedy requests bypass random draws. Ties choose the lowest global ID. The reducer writes persistent token slots and increments each live position, which serves as the counter. No host RNG on steady steps.
+
+## Experimental resident penalties
+
+Budget before implementation was 0.3 h for the sampler, 0.1 h for the
+opt-in plugin history fix and 0.1 h for the repeatability checks. Design,
+implementation and first CPU validation took about 0.18 h through 05:36 UTC.
+Board and end-to-end qualification remain separate.
+
+In 1797566697-fe907cfdf4, 9,327 of 14,817 decode submissions used the host
+sampler. The penalty groups accounted for 9,148. The rest were explicit
+logprobs (87), bounded top-k (46) and top-p (46). At B8, stable host
+submissions were 48.47 ms apart versus 22.00 ms on device. Avoiding the
+observed gap on penalty steps at each bucket could save roughly 210 s of
+the 540.57 s suite if output lengths and schedules stayed the same.
+GPQA, SWE and the speed sweep already had zero host decode steps.
+
+The launcher and check_api accept --device-penalties. This option defaults
+off. The extra history is a 32-bit word per vocabulary ID with the prompt
+flag in bit 31 and the count of generated tokens in the remaining bits.
+A B16 allocation uses 4 MiB per chip. At B8, reading these records adds
+4.096 µs per chip at 512 GB/s. Only one aligned 32-byte line per active
+row changes per step, on the rank holding that token. The loader converts
+the authoritative, compacted vLLM histories when a device chain begins or
+resumes. Each scan then counts its current input token before applying
+the repetition multiplier, frequency cost and presence cost, in order.
+The plugin still constructs CPU histories and disables the overlapping
+fast path on penalty requests. The trace avoids per-step logits readback.
+
+serving.sampler.check_penalties compiles the kernel arithmetic for CPU
+and checks every FP32 bit against vLLM apply_penalties, and against the
+independent PyTorch oracle used by the --device probe. All 8,126,464
+logits across B1/2/4/8/16 matched. Unit tests exercise row moves, padding,
+counting, missing tokens and transition-only uploads. The device probe
+checks four successive generations and records trace times. The served
+probe serving.check_penalty_server compares greedy tokens to vLLM via
+logprobs=1 forced host sampling. It exercises compaction, live fallback
+and solo runs, plus seeded repeatability. The same seed can produce a
+different sequence when a companion forces a change from the device
+Philox draws to vLLM's CPU RNG.
+
+On the same B1/2/4/8/16 fixtures the vLLM MinPLogitsProcessor masks
+matched the retained logit sets and sample_with_exponential_noise
+selected the same IDs given the identical underlying Philox draws.
+This does not guarantee bitwise equivalence for inputs lying within a
+rounding error of a threshold, or across different RNG algorithms.

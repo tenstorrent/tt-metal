@@ -93,7 +93,10 @@ selection. Reasoning uses the native top-level `reasoning_effort` field with
 recipe. Reasoning consumes output tokens and can precede visible content.
 The default sampling values are temperature 1, top_p 1 and min_p 0.005.
 Greedy and full-vocabulary decode use device sampling. Penalties,
-logprobs and structured requests can require host sampling.
+logprobs and structured requests can require host sampling. The experimental
+`--device-penalties` option enables resident repetition, frequency and
+presence penalties. A single host-only request can move an entire batch
+to the CPU sampler, changing seeded draws for other users.
 
 ## Memory and request state
 
@@ -116,10 +119,11 @@ BF16 indexer. The configured context limit alone does not guarantee enough
 free memory for a particular launch.
 
 For multi-turn sessions, `--prefix-slots 16` enables automatic prefix
-caching together with recurrent snapshots. `--prefix-generated` adds
-completed decode pages and `--prefix-tail` retains a reusable boundary on
-aligned prompts of 32K or longer. Both require a nonzero snapshot count
-and the [prefix memory budget](tt/prefix/notes.md).
+caching together with recurrent snapshots. Keep `--prefix-generated`
+and `--prefix-tail` off for exact replay. These experiments retain
+completed decode pages or a shorter aligned prompt boundary. Replaying
+generated tokens through prefill can change logits and selected tokens.
+Both options require snapshots and the [prefix memory budget](tt/prefix/notes.md).
 Only the reset probes opt into `--dev-mode` for `/reset_prefix_cache`.
 Ordinary clients can use the API and metrics with development routes off.
 `--log-replies` and `--log-token-ids` store sensitive request data in the

@@ -15,13 +15,9 @@ def initial_history(capacity, params, prompts, outputs, tokens, positions):
     if not 1 <= n <= capacity <= 16 or len(positions) != n:
         raise ValueError("Invalid penalty history dimensions")
     controls = np.zeros((16, 4), dtype=np.float32)
-    if outputs is None:
-        if prompts is not None:
-            raise ValueError("Prompt and output histories must arrive together")
-        return controls, None
-    if prompts is None or min(len(outputs), len(prompts)) < n:
-        raise ValueError("Missing decode histories")
-    counts = np.zeros((4, capacity, VOCAB // 4), dtype=np.uint32)
+    if (outputs is None) != (prompts is None):
+        raise ValueError("Prompt and output histories must arrive together")
+    counts = None
     for row, (token, pos) in enumerate(zip(tokens.flatten().tolist(), torch.as_tensor(positions).flatten().tolist())):
         if pos < 0:
             continue
@@ -30,6 +26,10 @@ def initial_history(capacity, params, prompts, outputs, tokens, positions):
         repetition = params.repetition_penalty[row]
         if (presence, frequency, repetition) == (0, 0, 1):
             continue
+        if outputs is None or min(len(outputs), len(prompts)) < n:
+            raise ValueError("Missing decode histories for active penalties")
+        if counts is None:
+            counts = np.zeros((4, capacity, VOCAB // 4), dtype=np.uint32)
         if repetition <= 0 or not np.isfinite((presence, frequency, repetition)).all():
             raise ValueError(f"Invalid penalties at row {row}")
         # vLLM CPU multiplies positive logits by a rounded FP32 reciprocal.

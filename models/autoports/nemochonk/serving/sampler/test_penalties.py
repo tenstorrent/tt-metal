@@ -18,6 +18,8 @@ from .penalties import PROMPT, initial_history
 class Penalties(unittest.TestCase):
     def test_initial_history(self):
         _, params, prompts, outputs, positions = case(4)
+        with self.assertRaisesRegex(ValueError, "Missing decode"):
+            initial_history(8, params, None, None, outputs[:, -1:], positions)
         positions[1] = -1
         controls, counts = initial_history(8, params, prompts, outputs, outputs[:, -1:], positions)
         self.assertEqual(counts[0, 0, 0], PROMPT + 2)

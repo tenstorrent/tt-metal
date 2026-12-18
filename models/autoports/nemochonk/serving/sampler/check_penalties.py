@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from .penalties import initial_history
-from .reference import VOCAB, pick
+from .reference import VOCAB, pack, pick, words
 
 HERE = Path(__file__).resolve().parent
 
@@ -66,6 +66,36 @@ def compare(label, got, ref):
         raise ValueError(f"{label}: {len(bad)} mismatches, first [{i},{j}] got {got[i,j]} expected {ref[i,j]}")
 
 
+def check_sampling(logits, policy, pos):
+    """Compare candidate masks and token selection using the same uniform draws."""
+    from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
+    from vllm.v1.sample.ops.topk_topp_sampler import sample_with_exponential_noise
+
+    batch = len(logits)
+    packed = pack(policy)
+    selected = pick(logits, packed, pos)
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1))
+    for i, row in enumerate(logits):
+        if not policy.temperature[i]:
+            expected = row.argmax()
+        else:
+            processor = MinPLogitsProcessor(config, torch.device("cpu"), False)
+            added = [(0, SimpleNamespace(min_p=policy.min_p[i]), None, None)]
+            processor.update_state(SimpleNamespace(added=added, removed=[], moved=[], batch_size=1))
+            scores = processor.apply(row[None] / policy.temperature[i])
+            got = row >= row.max() + float(packed[i].view(np.float32)[3])
+            if not torch.equal(got, torch.isfinite(scores[0])):
+                raise ValueError(f"B{batch} min_p membership differed at row {i}")
+            # Convert the exact device Philox draw to vLLM's exponential
+            # variate. Independent vLLM seeds need not yield these draws.
+            draws = words(np.arange(VOCAB), int(pos[i]), *packed[i, :2])
+            exp_noise = -np.log((draws.astype(np.float64) + 0.5) / 2**32)
+            q = torch.from_numpy(exp_noise.astype(np.float32))[None]
+            expected = sample_with_exponential_noise(scores.softmax(-1), q)[0]
+        if selected[i].item() != expected.item():
+            raise ValueError(f"B{batch} selected ID differed at row {i}")
+
+
 def cpu(batches):
     sys.modules["ttnn"] = None
     os.environ.update(VLLM_PLUGINS="", VLLM_NO_USAGE_STATS="1")
@@ -116,7 +146,8 @@ int main() {
             )
             compare("CPU kernel vs vLLM", got, ref)
             compare("board oracle vs vLLM", reference(logits, policy, prompts, outputs), ref)
-            print(f"B{batch} checked all {ref.numel()} logits against vLLM", flush=True)
+            check_sampling(ref, policy, pos)
+            print(f"B{batch} checked {ref.numel()} logits, masks and draws against vLLM", flush=True)
 
 
 def device(batches):
