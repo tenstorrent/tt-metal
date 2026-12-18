@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
+#include "api/semaphore.h"
+
+namespace ink::moe {
+using Words = volatile tt_l1_ptr uint32_t*;
+
+// Each row owner gets 128 unbiased scores followed by 128 biased scores.
+// Use a monotone integer key on the latter. Strict comparisons break ties
+// by smaller expert index. The selected raw scores are still full FP32.
+inline void route(Words scores, Words record) {
+    uint32_t keys[8] = {};
+    uint32_t ids[8] = {};
+    for (uint32_t i = 0; i < 128; ++i) {
+        const uint32_t bits = scores[128 + i];
+        const uint32_t key = bits >> 31 ? ~bits : (bits ^ 0x80000000u);
+        if (key > keys[7]) {
+            uint32_t pos = 7;
+            while (pos != 0 && key > keys[pos - 1]) {
+                keys[pos] = keys[pos - 1];
+                ids[pos] = ids[pos - 1];
+                --pos;
+            }
+            keys[pos] = key;
+            ids[pos] = i;
+        }
+    }
+    // BRISC has no scalar FPU. Align the significands to the largest
+    // exponent and keep four extra bits in the sum (9 terms fit uint32).
+    constexpr uint32_t eps = 0x1e3ce508u;  // 1e-20f
+    uint32_t largest = eps;
+    for (uint32_t i = 0; i < 8; ++i) {
+        keys[i] = scores[ids[i]];
+        largest = keys[i] > largest ? keys[i] : largest;
+        record[i] = ids[i];
+    }
+    const uint32_t exponent = largest >> 23;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i <= 8; ++i) {
+        const uint32_t v = i == 8 ? eps : keys[i];
+        const uint32_t shift = exponent - (v >> 23);
+        const uint32_t mant = (v & 0x7fffff) | 0x800000;
+        sum += shift >= 28 ? 0 : (mant << 4) >> shift;
+    }
+    // Form the quotient with 19 fractional bits before applying the
+    // exponent difference. The route scale of 8 changes -19 to -16.
+    const uint32_t denominator = (sum + 16384) >> 15;
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t shift = exponent - (keys[i] >> 23);
+        const uint32_t mant = (keys[i] & 0x7fffff) | 0x800000;
+        const uint32_t q = (mant << 8) / denominator;
+        const uint32_t log = 31 - __builtin_clz(q);
+        record[8 + i] = shift >= 111 + log || !keys[i] ? 0 : ((110 + log - shift) << 23) + (q << (23 - log));
+    }
+}
+
+inline void writer(uint32_t worker, uint32_t rows, uint32_t x0, uint32_t y0) {
+    const Noc noc;
+    Semaphore<> stripe_count(5), epoch(6), arrivals(7);
+    DataflowBuffer scratch(42), scores(44), scales(45), source(46), gathered(47);
+    const uint32_t base = scratch.get_write_ptr();
+    const auto storage = reinterpret_cast<Words>(base);
+    const auto schedule = storage + 1024;
+    const auto matrix = schedule + 256;
+
+    const uint32_t sx = noc.get_noc_id() ? x0 + 8 : x0;
+    const uint32_t sy = noc.get_noc_id() ? y0 + 7 : y0;
+    const uint32_t ex = noc.get_noc_id() ? x0 : x0 + 8;
+    const uint32_t ey = noc.get_noc_id() ? y0 : y0 + 7;
+    auto release = [&](uint32_t value) {
+        epoch.set(value);
+        epoch.set_multicast<NocOptions::MCAST_INCL_SRC>(noc, sx, sy, ex, ey, 72);
+        noc.async_write_barrier();
+    };
+    auto barrier = [&](uint32_t count, uint32_t value) {
+        arrivals.up(noc, x0, y0, 1);
+        if (worker == 0) {
+            arrivals.wait_min(count);
+            release(value);
+        } else {
+            epoch.wait_min(value);
+        }
+    };
+
+    // All workers have retired earlier uses of the shared routing scratch.
+    barrier(72, 1);
+    if (worker == 0) {
+        noc.async_write_zeros(scratch, 128 * 32 * 4, {.offset_bytes = 5120});
+        noc.write_zeros_l1_barrier();
+    }
+    if (worker < 4) {
+        scores.wait_front(2);
+        for (uint32_t row = 0; row < rows; ++row) {
+            for (uint32_t tile = 0; tile < 2; ++tile) {
+                for (uint32_t face = 0; face < 2; ++face) {
+                    const uint32_t src = tile * 4096 + (row / 16) * 2048 + face * 1024 + (row % 16) * 64;
+                    const uint32_t dst = base + tile * 512 + worker * 128 + face * 64;
+                    noc.async_write(
+                        scores,
+                        UnicastEndpoint{},
+                        64,
+                        {.offset_bytes = src},
+                        {.noc_x = x0 + row % 9, .noc_y = y0 + row / 9, .addr = dst});
+                }
+            }
+        }
+        noc.async_write_barrier();
+        scores.pop_front(2);
+        for (uint32_t row = 0; row < rows; ++row) {
+            stripe_count.up(noc, x0 + row % 9, y0 + row / 9, 1);
+        }
+    }
+    if (worker < rows) {
+        stripe_count.wait(4);
+        const uint32_t record = 1024 + worker * 64;
+        route(storage, storage + record / 4);
+        if (worker != 0) {
+            noc.async_write(
+                scratch,
+                UnicastEndpoint{},
+                64,
+                {.offset_bytes = record},
+                {.noc_x = x0, .noc_y = y0, .addr = base + record});
+            noc.async_write_barrier();
+        }
+        arrivals.up(noc, x0, y0, 1);
+    }
+    if (worker == 0) {
+        arrivals.wait_min(72 + rows);
+        uint32_t seen[4] = {};
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto record = storage + 256 + row * 16;
+            for (uint32_t k = 0; k < 8; ++k) {
+                const uint32_t e = record[k];
+                seen[e >> 5] |= 1u << (e & 31);
+            }
+        }
+        // Sort once for all rows. The last wave may have unused slots.
+        uint32_t count = 0;
+        uint32_t slots[128];
+        for (uint32_t i = 0; i < 128; ++i) {
+            if (seen[i >> 5] & (1u << (i & 31))) {
+                slots[i] = count;
+                schedule[1 + count++] = i;
+            }
+        }
+        while (count % 8) {
+            schedule[1 + count++] = 0;
+        }
+        schedule[0] = count / 8;
+        for (uint32_t row = 0; row < rows; ++row) {
+            const auto record = storage + 256 + row * 16;
+            for (uint32_t k = 0; k < 8; ++k) {
+                matrix[slots[record[k]] * 32 + row] = record[8 + k];
+            }
+        }
+        const uint32_t bytes = 1024 + count * 128;
+        noc.async_write_multicast(
+            scratch,
+            MulticastEndpoint{},
+            bytes,
+            71,
+            {.offset_bytes = 4096},
+            {.noc_x_start = sx, .noc_y_start = sy, .noc_x_end = ex, .noc_y_end = ey, .addr = base + 4096});
+        noc.async_write_barrier();
+        release(2);
+    } else {
+        epoch.wait_min(2);
+    }
+
+    const uint32_t waves = schedule[0];
+    for (uint32_t wave = 0; wave < waves; ++wave) {
+        scales.reserve_back(1);
+        const auto tile = reinterpret_cast<Words>(scales.get_write_ptr());
+        const auto scale = matrix + 32 * (wave * 8 + worker / 9);
+        for (uint32_t row = 0; row < 32; ++row) {
+            const uint32_t value = scale[row];
+            const uint32_t offset = (row / 16) * 512 + (row % 16) * 16;
+#pragma GCC unroll 16
+            for (uint32_t j = 0; j < 16; ++j) {
+                tile[offset + j] = value;
+                tile[offset + j + 256] = value;
+            }
+        }
+        scales.push_back(1);
+        // Ping-pong the source so a fast producer can advance one wave
+        // while its peers are reading the previous one. The next barrier
+        // covers all 72 peers' reads before a slot is reused.
+        source.wait_front(1);
+        gathered.reserve_back(72);
+        barrier(72 + rows + 72 * (wave + 1), 3 + wave);
+        for (uint32_t j = 0; j < 72; ++j) {
+            const uint32_t peer = (j + worker) % 72;
+            noc.async_read(
+                UnicastEndpoint{},
+                gathered,
+                2048,
+                {.noc_x = x0 + peer % 9, .noc_y = y0 + peer / 9, .addr = source.get_read_ptr()},
+                {.offset_bytes = peer * 2048});
+        }
+        noc.async_read_barrier();
+        gathered.push_back(72);
+        source.pop_front(1);
+    }
+    barrier(72 + rows + 72 * (waves + 1), 3 + waves);
+    noc.async_atomic_barrier();
+}
+}  // namespace ink::moe

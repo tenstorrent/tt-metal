@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/situ_glu.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/dataflow/dataflow_buffer.h"
+
+namespace ink::moe {
+template <uint32_t X, uint32_t W, uint32_t Block>
+inline void project_into(uint32_t dst) {
+    DataflowBuffer weights(W);
+    for (uint32_t k = 0; k < 72; k += Block) {
+        weights.wait_front(Block);
+        for (uint32_t j = 0; j < Block; ++j) {
+            matmul_block(X, W, k + j, j, dst, 0, 1, 1, 1);
+        }
+        weights.pop_front(Block);
+    }
+}
+
+template <uint32_t Id>
+inline void load_scalar_tile(uint32_t dst) {
+    DataflowBuffer b(Id);
+    b.wait_front(1);
+    reconfig_data_format_srca(Id);
+    copy_init(Id);
+    copy_tile(Id, 0, dst);
+    b.pop_front(1);
+}
+
+template <uint32_t Id, uint32_t Count = 1>
+inline void store_tiles() {
+    DataflowBuffer out(Id);
+    tile_regs_commit();
+    out.reserve_back(Count);
+    tile_regs_wait();
+    pack_reconfig_data_format(Id);
+    for (uint32_t i = 0; i < Count; ++i) {
+        pack_tile(i, Id);
+    }
+    tile_regs_release();
+    out.push_back(Count);
+}
+
+inline void compute(uint32_t worker) {
+    DataflowBuffer x(0), count(50), activation(47);
+    x.wait_front(72);
+    if (worker < 4) {
+        reconfig_data_format<SrcOrder::Reverse>(0, 1);
+        matmul_block_init(0, 1);
+        tile_regs_acquire();
+        project_into<0, 1, 8>(0);
+        sigmoid_tile_init();
+        sigmoid_tile(0);
+        load_scalar_tile<43>(1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 1);
+        store_tiles<44, 2>();
+    }
+    count.wait_front(1);
+    const uint32_t waves = count.read_tile_value<uint32_t>(0, 0);
+    count.pop_front(1);
+    for (uint32_t wave = 0; wave < waves; ++wave) {
+        reconfig_data_format<SrcOrder::Reverse>(0, 1);
+        matmul_block_init(0, 1);
+        tile_regs_acquire();
+        project_into<0, 1, 8>(0);
+        project_into<0, 1, 8>(1);
+        // Uses 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25).
+        situ_glu_tile_init();
+        situ_glu_tile(0, 1, 0);
+        load_scalar_tile<45>(2);
+        mul_binary_tile_init();
+        mul_binary_tile(0, 2, 0);
+        store_tiles<46>();
+
+        activation.wait_front(72);
+        tile_regs_acquire();
+        if (wave != 0) {
+            load_scalar_tile<49>(0);
+        }
+        reconfig_data_format<SrcOrder::Reverse>(47, 48);
+        matmul_block_init(47, 48);
+        project_into<47, 48, 9>(0);
+        activation.pop_front(72);
+        if (wave + 1 == waves) {
+            store_tiles<16>();
+        } else {
+            store_tiles<49>();
+        }
+    }
+    x.pop_front(72);
+}
+}  // namespace ink::moe

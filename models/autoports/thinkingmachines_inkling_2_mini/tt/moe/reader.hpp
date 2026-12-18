@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "../kernels/stream.hpp"
+#include "api/semaphore.h"
+
+namespace ink::moe {
+// A wave has eight expert slots. Column c of row e in the 9x8 worker array
+// owns channels 32*c..32*c+31 of the e-th expert. All 72 workers participate
+// in the down projection, each owning one 32-channel output stripe.
+template <typename Router, typename Bias, typename Pair, typename Down>
+inline void reader(uint32_t worker, const Router& router, const Bias& bias, const Pair& pair, const Down& down) {
+    const Noc noc;
+    if (worker < 4) {
+        DataflowBuffer b(43);
+        b.reserve_back(1);
+        noc.async_read(bias, b, 4096, {.page_id = worker}, {});
+        noc.async_read_barrier();
+        b.push_back(1);
+        ink::stream<1, 72, 8>(router, worker * 72);
+    }
+    Semaphore<>(6).wait_min(2);
+    const auto schedule = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_read_ptr() + 4096);
+    const uint32_t waves = schedule[0];
+    DataflowBuffer meta(50), weights(48);
+    meta.reserve_back(1);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta.get_write_ptr()) = waves;
+    meta.push_back(1);
+    for (uint32_t wave = 0; wave < waves; ++wave) {
+        const auto slots = schedule + 1 + wave * 8;
+        const uint32_t expert = slots[worker / 9];
+        ink::stream<1, 144, 8>(pair, (expert * 9 + worker % 9) * 144);
+        // While the writer gathers the activations the reader can prefetch
+        // a whole wave of down weights. Each 9-tile stripe starts on a
+        // different bank for adjacent workers.
+        for (uint32_t slot = 0; slot < 8; ++slot) {
+            const uint32_t start = (slots[slot] * 72 + worker) * 9;
+            weights.reserve_back(9);
+            for (uint32_t j = 0; j < 9; ++j) {
+                noc.async_read(down, weights, 2048, {.page_id = start + j}, {.offset_bytes = 2048 * j});
+            }
+            noc.async_read_barrier();
+            weights.push_back(9);
+        }
+    }
+}
+}  // namespace ink::moe
