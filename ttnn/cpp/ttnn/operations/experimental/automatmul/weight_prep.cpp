@@ -372,20 +372,23 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
     for (size_t i = 0; i + 2 < ls.rank(); ++i) {
         batch *= ls[i];
     }
-    if (t16) {
+    // SPM7-T16 (DESIGN §2.87): sparse_matmul's experts [..., E, K, N] in 32x16 tiles take the batched path below (read
+    // tile by tile through their TensorAccessor by the sparse program, as the 32x32 experts), with tw 16
+    const bool t16_experts = t16 && sparse && batch > 1;
+    if (t16 && !t16_experts) {
         // NAT8 (DESIGN §2.73): a weight in 32x16 tiles is Nt = N / 16 pages of 32x16 tiles, read tile by tile through
         // its TensorAccessor (il; any DRAM layout, L1 interleaved / WIDTH / BLOCK_SHARDED, as the 32x32 il weights) by the
         // 1D / 2D programs, whose in1 / output / partials CBs carry 32x16 tiles (matmul_block: the LLK's in1 32x16 MOP, 8
         // MVMULs per tile pair); the output is in [th, 16] tiles, as tt-metal's get_output_tile. Not taken (DESIGN
         // §2.73): transposed tiles and transpose_b (the BH LLK has no transposed in1 32x16 MOP: llk_math_matmul.h
-        // asserts "Transpose with input 1 dimensions 32x16 not supported"), batched weights and sparse_matmul's experts
-        // (the batched / sparse programs' 32x32 tiles)
+        // asserts "Transpose with input 1 dimensions 32x16 not supported") and batched weights (the batched program's
+        // 32x32 tiles). sparse_matmul's experts: below (SPM7-T16)
         if (w->ttr || transposed) {
             refuse("a weight in 32x16 tiles is read in place untransposed only (no transpose_b, no transposed tiles: "
                    "Blackhole's matmul has no transposed 32x16 in1 tile)");
         }
-        if (batch > 1 || sparse) {
-            refuse("a batched weight (or sparse_matmul's experts) in 32x16 tiles is not supported; use 32x32 tiles");
+        if (batch > 1) {
+            refuse("a batched weight in 32x16 tiles is not supported; use 32x32 tiles");
         }
         if (in_l1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
             refuse("an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); use L1 interleaved, WIDTH or "
@@ -434,6 +437,12 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
         refuse("a batched weight [..., B, K, N] is read in place when interleaved (DRAM or L1), DRAM HEIGHT_SHARDED by "
                "batch (or any DRAM-sharded layout), or L1 HEIGHT / BLOCK_SHARDED with whole batches per shard");
     }
+    if (t16_experts && (w->ttr || transposed)) {  // SPM7-T16: as NAT8 (no transposed in1 32x16 MOP on Blackhole)
+        refuse("sparse_matmul's experts in 32x16 tiles are read untransposed only (no transposed tiles: Blackhole's "
+               "matmul has no transposed 32x16 in1 tile)");
+    }
+    // SPM7-T16: the tile width (16: Nt counts 32x16 pages, tb their DRAM-aligned bytes, the shards' tile columns)
+    const uint32_t tw = t16_experts ? 16u : 32u;
     new_device(t.device());  // (_raw_weight: the die's contour on first sight)
     const auto& ps = t.padded_shape();
     // transposed: the tensor is [N, K] (transpose_b, read in place with swapped tile indices and transposed tiles)
@@ -443,7 +452,8 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
     w->Kt = K / 32;
     w->wdtype = wdt(t.dtype());
     w->fidelity = fid;
-    w->tb = prim::hw::tile_bytes(w->wdtype);
+    w->tb = tw == 32 ? prim::hw::tile_bytes(w->wdtype) : prim::hw::tile_bytes(w->wdtype, tw);
+    w->tw = tw;
     // NAT-4 (round 4b): a float32 weight in DRAM is read like any DRAM weight (strips where its layout is one: interleaved
     // with ceil(N/32) % 8 == 0, or tt-metal's own DRAM-sharded layout, which tt-metal's DRAM-sharded program reads at
     // 0.83 of automatmul's tile-by-tile time on BH Galaxy, w32ds_m32); any other float32 layout tile by tile
@@ -508,10 +518,10 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
                "ttnn.experimental.automatmul.prepare_weight(device, w, transpose_b=True)");
     }
     if (batch > 1) {  // NAT round 3: read tile by tile through the TensorAccessor (interleaved or height-sharded pages)
-        if (ps[-2] % 32 || ps[-1] % 32) {
+        if (ps[-2] % 32 || ps[-1] % tw) {
             refuse("a batched weight needs whole tiles");
         }
-        w->Nt = Np / 32;
+        w->Nt = Np / tw;  // (SPM7-T16: 32x16 pages for tw 16)
         w->il = true;
         w->trb = transposed;
         w->batch = batch;
@@ -529,7 +539,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
                     const auto& ss = *mc.shard_spec();
                     w->l1_banks = ss.grid.num_cores();
                     w->l1_shr = (ss.shape[0] + 31) / 32;
-                    w->l1_shc = (ss.shape[1] + 31) / 32;
+                    w->l1_shc = (ss.shape[1] + tw - 1) / tw;
                 } else {
                     // SPM4 (F20): an ND shard spec only (no 2D equivalent, e.g. [1, 2, K / 2, N]): the accessor reads it
                     // tile by tile as any sharded layout; for the price (plan_sparse's busiest shard core) the shard's
@@ -541,7 +551,7 @@ LayoutPtr wrap_weight(const Tensor& t, prim::Fidelity fid, bool transposed, bool
                     const uint32_t Kt = (ps[-2] + 31) / 32;
                     w->l1_banks = nd.grid.num_cores();
                     w->l1_shr = d_k >= ps[-2] ? d_e * Kt : (d_k + 31) / 32;
-                    w->l1_shc = (d_n + 31) / 32;
+                    w->l1_shc = (d_n + tw - 1) / tw;
                 }
             } else {
                 const auto& ss = *mc.shard_spec();

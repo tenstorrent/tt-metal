@@ -108,9 +108,12 @@ def expected(a_q, b_q, mask, ids, a_sparse, b_sparse):
 
 def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_sparse=False, b_sparse=True, ids=None,
              wdt="bf8", idt="bf16", odt=None, nnz=None, out_mc=ttnn.DRAM_MEMORY_CONFIG, a_mc=ttnn.DRAM_MEMORY_CONFIG,
-             w_mc=ttnn.DRAM_MEMORY_CONFIG, compact=False, check_tt=True, seed=0, th=32, w_tr=False):
+             w_mc=ttnn.DRAM_MEMORY_CONFIG, compact=False, check_tt=True, seed=0, th=32, w_tr=False, w_t16=False):
     """th: the activation's tile height (tt-metal's tiny tiles; the output in th x 32 tiles); w_tr: the experts in
-    transposed 32x32 tiles (transpose_tile=True). check_tt "if_accepted": compare with ttnn.sparse_matmul where it runs."""
+    transposed 32x32 tiles (transpose_tile=True); w_t16: the experts in 32x16 tiles (SPM7-T16; the output in [th, 16]
+    tiles, tt-metal's {in0 tile height, in1 tile width}). check_tt "if_accepted": compare with ttnn.sparse_matmul where
+    it runs."""
+    tw = 16 if w_t16 else 32
     torch.manual_seed(seed)
     a = torch.randn(*a_shape)
     b = torch.randn(1, E, K, N) / math.sqrt(K)
@@ -118,7 +121,8 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
         mask_shape = (1, 1, 1, E)
     mask = mask_of(mask_shape, kind, k, seed) if kind else torch.zeros(mask_shape, dtype=torch.bfloat16)
     a_t = to_dev(device, a, DT[idt], a_mc, tile=ttnn.Tile([th, 32]) if th != 32 else None)
-    b_t = to_dev(device, b, DT[wdt], w_mc, tile=ttnn.Tile([32, 32], transpose_tile=True) if w_tr else None)
+    b_t = to_dev(device, b, DT[wdt], w_mc, tile=ttnn.Tile([32, 32], transpose_tile=True) if w_tr else
+                 (ttnn.Tile([32, 16]) if w_t16 else None))
     m_t = to_dev(device, mask, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     ix_t = None
     if ids is not None:
@@ -130,7 +134,7 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
     a_q, b_q = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
     ref, act_slots = expected(a_q, b_q, mask, ids, a_sparse, b_sparse)
     M = a_shape[-2]
-    Mt, Kt, Nt = math.ceil(M / th), math.ceil(K / 32), math.ceil(N / 32)
+    Mt, Kt, Nt = math.ceil(M / th), math.ceil(K / 32), math.ceil(N / tw)  # (tt-metal: Nt in in1 tile widths)
     pc = tt_cfg(device, Mt, Kt, Nt)
     ckc = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                  fp32_dest_acc_en=True, packer_l1_acc=True)
@@ -140,13 +144,13 @@ def run_case(device, a_shape, E, K, N, mask_shape=None, kind="topk", k=2, a_spar
     if compact:
         odtype = DT[odt] if odt else DT[idt]
         out_t = to_dev(device, torch.full((1, nnz, M, N), 7.0), odtype, out_mc,
-                       tile=ttnn.Tile([th, 32]) if th != 32 else None)
+                       tile=ttnn.Tile([th, tw]) if (th, tw) != (32, 32) else None)
         kw["optional_output_tensor"] = out_t
     y = amm.sparse_matmul(a_t, b_t, **kw)
     info = amm.last_info(b_t)
     assert info.get("mode") == "sparse_matmul" and not info.get("fallback"), info
     yt = ttnn.to_torch(y).float()
-    assert list(y.tile.tile_shape) == [th, 32], y.tile.tile_shape  # tt-metal's output tile: {a's tile height, 32}
+    assert list(y.tile.tile_shape) == [th, tw], y.tile.tile_shape  # tt-metal's output tile: {a's th, b's tw}
     floor = PCC_W[wdt] if odt not in ("bf8", "bf4") else min(PCC_W[wdt], 0.995 if odt == "bf8" else 0.97)
     if compact:
         rows = ref.reshape(-1, M, N)[active(mask).reshape(-1)][:nnz]
@@ -484,3 +488,216 @@ def test_sparse_nd_sharded_experts(device, shard):
     if pcc(yr, ref) >= 0.998:
         assert pcc(y, yr) >= 0.998
 
+
+
+# ------------------------------------------------------------------------------------------- SPM7-T16: 32x16 experts
+# DESIGN.md §2.87: sparse_matmul with the experts in 32x16 tiles (ttnn.Tile([32, 16]), as ttnn.sparse_matmul takes
+# them): read in place tile by tile (Nt in 32x16 pages, bf8 / bf4 pages 544 / 288 B in 576 / 320 B slots), matmul_block
+# on the LLK's in1 32x16 MOP, the output in [32, 16] tiles. Against torch (fp32 on the quantized operands) and
+# ttnn.sparse_matmul on the same tensors.
+
+
+@pytest.mark.parametrize("out", ["dram", "l1"])
+@pytest.mark.parametrize("wdt", ["bf16", "bf8", "bf4"])
+@pytest.mark.parametrize("mode", ["b", "a", "ab", "idx", "idx_ab", "compact"])
+def test_sparse_t16_modes(device, mode, wdt, out):
+    """every mode with 32x16 experts, each expert dtype, DRAM and L1 outputs"""
+    omc = ttnn.L1_MEMORY_CONFIG if out == "l1" else ttnn.DRAM_MEMORY_CONFIG
+    kw = dict(wdt=wdt, out_mc=omc, w_t16=True)
+    if mode == "b":
+        run_case(device, (1, 2, 32, 512), 16, 512, 512, mask_shape=(1, 2, 1, 16), k=4, **kw)
+    elif mode == "a":
+        run_case(device, (1, 8, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), k=3, a_sparse=True, b_sparse=False,
+                 **kw)
+    elif mode == "ab":
+        run_case(device, (1, 8, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), k=3, a_sparse=True, b_sparse=True, **kw)
+    elif mode == "idx":
+        run_case(device, (1, 1, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), kind=None, ids=[5, 1, 6], **kw)
+    elif mode == "idx_ab":
+        run_case(device, (1, 3, 32, 256), 8, 256, 512, mask_shape=(1, 1, 1, 8), kind=None, ids=[5, 1, 6],
+                 a_sparse=True, **kw)
+    else:
+        run_case(device, (1, 4, 32, 256), 8, 256, 512, mask_shape=(1, 4, 1, 8), k=2, nnz="exact", compact=True,
+                 check_tt=False, **kw)
+
+
+@pytest.mark.parametrize("N", [720, 1040, 16])
+def test_sparse_t16_odd_n(device, N):
+    """N % 32 == 16 (and N = 16): whole 32x16 pages only, the output's last page half a 32x32 tile"""
+    run_case(device, (1, 1, 32, 512), 16, 512, N, mask_shape=(1, 1, 1, 16), k=4, w_t16=True, nnz="exact")
+
+
+@pytest.mark.parametrize("idt,odt", [("bf8", None), ("fp32", "fp32"), ("bf16", "fp32"), ("bf4", "bf16"), ("bf16", "bf8"),
+                                     ("bf16", "bf4")])
+def test_sparse_t16_dtypes(device, idt, odt):
+    """activation and output dtypes with 32x16 experts (an fp32 [32, 16] page is 2048 B; bf8 / bf4 pages 544 / 288 B in
+    576 / 320 B slots, the default output dtype is the activation's)"""
+    run_case(device, (1, 2, 32, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, idt=idt, odt=odt, w_t16=True,
+             check_tt="if_accepted" if (odt or idt) in ("bf8", "bf4") else True)
+
+
+@pytest.mark.parametrize("fid", ["LoFi", "HiFi2", "HiFi4"])
+def test_sparse_t16_decode(device, fid):
+    """decode-shaped b-sparse (qwen36-like gate / up: 64 experts, top-8 union) with 32x16 bf8 experts, each fidelity"""
+    torch.manual_seed(0)
+    E, K, N = 64, 1024, 512
+    a_t = to_dev(device, torch.randn(1, 1, 32, K), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, tile=ttnn.Tile([32, 16]))
+    mask = mask_of((1, 1, 1, E), "topk", 8)
+    m_t = to_dev(device, mask, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    ckc = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=getattr(ttnn.MathFidelity, fid),
+                                                 fp32_dest_acc_en=True, packer_l1_acc=True)
+    kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, K // 32, N // 16), compute_kernel_config=ckc)
+    y = amm.sparse_matmul(a_t, b_t, **kw)
+    assert amm.last_info(b_t)["mode"] == "sparse_matmul"
+    assert list(y.tile.tile_shape) == [32, 16]
+    yt = ttnn.to_torch(y).float().reshape(E, 32, N)
+    aq, bq = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
+    act = active(mask).reshape(-1)
+    ref = torch.stack([aq[0, 0] @ bq[0, e] for e in range(E)])
+    assert torch.all(yt[~act] == 0)
+    assert pcc(yt[act], ref[act]) >= (0.99 if fid == "LoFi" else 0.998)
+    yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(E, 32, N)
+    assert pcc(yt[act], yr[act]) >= 0.998
+
+
+def test_sparse_t16_indexed_bias(device):
+    """the indexed mode's per-group bias in 32x16 tiles ([E, 32, N], the in1 tile width, as ttnn.sparse_matmul)"""
+    torch.manual_seed(0)
+    E, K, N, ids = 8, 256, 512, [5, 1, 6]
+    k = len(ids)
+    a_t = to_dev(device, torch.randn(1, 1, 32, K), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, tile=ttnn.Tile([32, 16]))
+    m_t = to_dev(device, torch.zeros(1, 1, 1, E, dtype=torch.bfloat16), ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    ix = ttnn.from_torch(torch.tensor(ids, dtype=torch.int32).reshape(1, 1, 1, -1), dtype=ttnn.uint16,
+                         layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    bias_rows = torch.randn(E, 1, N)
+    bias = to_dev(device, torch.cat([bias_rows, torch.zeros(E, 31, N)], dim=1), ttnn.bfloat16,
+                  tile=ttnn.Tile([32, 16]))
+    kw = dict(sparsity=m_t, indices=ix, bias=bias, program_config=tt_cfg(device, 1, K // 32, N // 16))
+    yd = amm.sparse_matmul(a_t, b_t, **kw)
+    assert list(yd.tile.tile_shape) == [32, 16]
+    y = ttnn.to_torch(yd).float().reshape(k, 32, N)
+    aq, bq = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
+    bb = ttnn.to_torch(bias).float()[:, :1, :]
+    ref = torch.stack([(aq[0, 0] @ bq[0, e]) + bb[e] for e in ids])
+    assert pcc(y, ref) >= 0.998
+    yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(k, 32, N)
+    assert pcc(y, yr) >= 0.998
+
+
+@pytest.mark.parametrize("kind", ["l1", "l1_height", "l1_width", "l1_block", "dram_height"])
+def test_sparse_t16_expert_layouts(device, kind):
+    """32x16 experts L1 interleaved, L1-sharded (by expert, by column, by block) and DRAM HEIGHT_SHARDED by expert"""
+    E, K, N = 8, 256, 512
+    if kind == "l1":
+        mc = ttnn.L1_MEMORY_CONFIG
+    elif kind == "dram_height":
+        crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM,
+                               ttnn.ShardSpec(crs, [K, N], ttnn.ShardOrientation.ROW_MAJOR))
+    else:
+        k2 = kind.split("_")[1]
+        mc = _l1_shard(k2, E, K, N, grid=(4, 2) if k2 == "block" else (8, 1))
+    run_case(device, (1, 2, 32, K), E, K, N, mask_shape=(1, 2, 1, E), k=3, w_mc=mc, w_t16=True, check_tt="if_accepted")
+
+
+@pytest.mark.parametrize("layout", ["width", "height"])
+def test_sparse_t16_dram_sharded_output(device, layout):
+    """a DRAM-sharded output in [32, 16] tiles (posted writes; each page's bank from the accessor for the fence)"""
+    run_case(device, (1, 2, 32, 256), 8, 256, 256, mask_shape=(1, 2, 1, 8), k=3, w_t16=True,
+             out_mc=_dram_shard(512, 256, layout), check_tt="if_accepted")
+
+
+def test_sparse_t16_sharded_activation(device):
+    """an L1 height-sharded activation (32x32 tiles) with 32x16 experts"""
+    crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    amc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
+                            ttnn.ShardSpec(crs, [32, 256], ttnn.ShardOrientation.ROW_MAJOR))
+    run_case(device, (1, 2, 32, 256), 8, 256, 512, mask_shape=(1, 2, 1, 8), k=3, a_mc=amc, w_t16=True,
+             check_tt="if_accepted")
+
+
+def test_sparse_t16_output_tile(device):
+    """output_tile [32, 16] runs (the default), [32, 32] raises ValueError"""
+    torch.manual_seed(0)
+    E, K, N = 4, 256, 256
+    a_t = to_dev(device, torch.randn(1, 1, 32, K), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, tile=ttnn.Tile([32, 16]))
+    m_t = to_dev(device, torch.tensor([[[[1.0, 0.0, 0.5, 0.0]]]]).to(torch.bfloat16), ttnn.bfloat16,
+                 layout=ttnn.ROW_MAJOR_LAYOUT)
+    pc = tt_cfg(device, 1, K // 32, N // 16)
+    y = amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc, output_tile=ttnn.Tile([32, 16]))
+    assert list(y.tile.tile_shape) == [32, 16]
+    with pytest.raises(ValueError, match="output_tile"):
+        amm.sparse_matmul(a_t, b_t, sparsity=m_t, program_config=pc, output_tile=ttnn.Tile([32, 32]))
+
+
+@pytest.mark.parametrize("case", ["tiny_a", "transposed"])
+def test_sparse_t16_refused(device, case):
+    """refused before any device work (ValueError), and run by ttnn.sparse_matmul with fallback=True: an activation in
+    16x32 tiles (no [16, 16] output tile here; no retile, T-2 / T-3), transposed 32x16 tiles (no transposed in1 32x16
+    MOP on Blackhole)"""
+    torch.manual_seed(0)
+    E, K, N = 4, 256, 256
+    th = 16 if case == "tiny_a" else 32
+    a_t = to_dev(device, torch.randn(1, 1, th, K), ttnn.bfloat16, tile=ttnn.Tile([th, 32]) if th != 32 else None)
+    tile = ttnn.Tile([32, 16], transpose_tile=True) if case == "transposed" else ttnn.Tile([32, 16])
+    try:
+        b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, tile=tile)
+    except Exception as e:  # noqa: BLE001  (a transposed 32x16 tile may not be constructible)
+        pytest.skip(f"not constructible: {e}")
+    m_t = to_dev(device, torch.tensor([[[[1.0, 0.0, 0.5, 0.0]]]]).to(torch.bfloat16), ttnn.bfloat16,
+                 layout=ttnn.ROW_MAJOR_LAYOUT)
+    kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, K // 32, N // 16))
+    with pytest.raises(ValueError):
+        amm.sparse_matmul(a_t, b_t, **kw)
+    try:
+        yr = ttnn.sparse_matmul(a_t, b_t, **kw)
+    except Exception as e:  # noqa: BLE001
+        with pytest.raises(type(e)):
+            amm.sparse_matmul(a_t, b_t, fallback=True, **kw)
+        return
+    y = amm.sparse_matmul(a_t, b_t, fallback=True, **kw)
+    assert amm.last_info(b_t)["mode"] == "ttnn.sparse_matmul"
+    assert torch.equal(ttnn.to_torch(y), ttnn.to_torch(yr))
+
+
+
+@pytest.mark.parametrize("odt", ["bf8", "bf4"])
+@pytest.mark.parametrize("mode", ["b", "a"])
+def test_sparse_t16_bfp_out(device, mode, odt):
+    """bf8 / bf4 outputs with 32x16 experts: the sparse writer moves whole 64 B-aligned [32, 16] pages (576 / 320 B
+    slots, AMM_OUT_TB), so its fence read-back is 64 B-aligned (NAT8-2's dense fault was a 32 B-off read-back); 8 calls
+    must agree (NAT8-2's failure was intermittent and die-dependent) and match torch, and ttnn.sparse_matmul where it is
+    right itself"""
+    torch.manual_seed(0)
+    E, K, N = 8, 512, 512
+    a_shape = (1, 2, 32, K) if mode == "b" else (1, E, 32, K)
+    a_t = to_dev(device, torch.randn(*a_shape), ttnn.bfloat16)
+    b_t = to_dev(device, torch.randn(1, E, K, N) / math.sqrt(K), ttnn.bfloat8_b, tile=ttnn.Tile([32, 16]))
+    mask = mask_of((1, 2, 1, E) if mode == "b" else (1, 1, 1, E), "topk", 3)
+    m_t = to_dev(device, mask, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    kw = dict(sparsity=m_t, program_config=tt_cfg(device, 1, K // 32, N // 16), dtype=DT[odt],
+              is_input_a_sparse=mode == "a", is_input_b_sparse=mode == "b")
+    a_q, b_q = ttnn.to_torch(a_t).float(), ttnn.to_torch(b_t).float()
+    ref, act = expected(a_q, b_q, mask, None, mode == "a", mode == "b")
+    ref, act = ref.reshape(-1, 32, N), act.reshape(-1)
+    ys = []
+    for _ in range(8):
+        y = amm.sparse_matmul(a_t, b_t, **kw)
+        assert list(y.tile.tile_shape) == [32, 16]
+        ys.append(ttnn.to_torch(y).float().reshape(-1, 32, N))
+    assert amm.last_info(b_t)["mode"] == "sparse_matmul"
+    for y in ys[1:]:
+        assert torch.equal(y, ys[0]), "calls differ"
+    y = ys[0]
+    assert torch.all(y[~act] == 0)
+    floor = 0.995 if odt == "bf8" else 0.97
+    assert pcc(y[act], ref[act]) >= floor, pcc(y[act], ref[act])
+    try:
+        yr = ttnn.to_torch(ttnn.sparse_matmul(a_t, b_t, **kw)).float().reshape(-1, 32, N)
+    except Exception:  # noqa: BLE001
+        return
+    if torch.all(yr[~act] == 0) and pcc(yr[act], ref[act]) >= floor:
+        assert pcc(y[act], yr[act]) >= floor

@@ -77,15 +77,17 @@ uint32_t sp_tile_h(const Tensor& t) {
 
 // SPM2: the share of an output's pages on its busiest DRAM bank: 1 / banks for an interleaved output; a DRAM-sharded
 // one (every slot is written each call, zeros included, so the load follows the layout, not the mask): the busiest
-// bank's shards (round robin over the shard grid's banks) over the tensor's pages
-double sp_out_bank_share(const tt::tt_metal::MemoryConfig& mc, const ttnn::Shape& padded, uint32_t th, uint32_t banks) {
+// bank's shards (round robin over the shard grid's banks) over the tensor's pages (SPM7-T16: th x tw pages, tw 16 with
+// experts in 32x16 tiles)
+double sp_out_bank_share(const tt::tt_metal::MemoryConfig& mc, const ttnn::Shape& padded, uint32_t th, uint32_t banks,
+                         uint32_t tw) {
     const double even = 1.0 / double(std::max<uint32_t>(banks, 1));
     if (mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED ||
         mc.buffer_type() != tt::tt_metal::BufferType::DRAM) {
         return even;
     }
     const uint32_t r = padded.rank();
-    const double rows = double(sp_vol(padded, 0, -1)) / th, cols = double(padded[-1]) / 32;  // pages: rows x cols
+    const double rows = double(sp_vol(padded, 0, -1)) / th, cols = double(padded[-1]) / tw;  // pages: rows x cols
     uint64_t nshards = 1, spp = 1, nb = 1;
     if (mc.nd_shard_spec().has_value()) {
         const auto& nd = *mc.nd_shard_spec();
@@ -95,13 +97,13 @@ double sp_out_bank_share(const tt::tt_metal::MemoryConfig& mc, const ttnn::Shape
             const uint32_t sd = i + sr >= r ? ss[int(i + sr) - int(r)] : 1u;
             nshards *= (padded[i] + sd - 1) / std::max<uint32_t>(sd, 1);
         }
-        spp = (uint64_t(sp_vol(ss, 0, -1)) + th - 1) / th * ((uint64_t(ss[-1]) + 31) / 32);
+        spp = (uint64_t(sp_vol(ss, 0, -1)) + th - 1) / th * ((uint64_t(ss[-1]) + tw - 1) / tw);
         nb = nd.grid.num_cores();
     } else if (mc.shard_spec().has_value()) {
         const auto& sh = *mc.shard_spec();
         const uint64_t H = sp_vol(padded, 0, -1), Wd = padded[-1];
         nshards = ((H + sh.shape[0] - 1) / sh.shape[0]) * ((Wd + sh.shape[1] - 1) / sh.shape[1]);
-        spp = ((sh.shape[0] + th - 1) / th) * ((sh.shape[1] + 31) / 32);
+        spp = ((sh.shape[0] + th - 1) / th) * ((sh.shape[1] + tw - 1) / tw);
         nb = sh.grid.num_cores();
     } else {
         return 1.0;  // (no spec: priced as if every page were on one bank)
@@ -187,8 +189,17 @@ Tensor sparse_matmul(
     // as tt-metal's IN1_TRANSPOSE_TILE), DRAM interleaved / height-sharded by expert, or L1 interleaved or sharded in any
     // layout (read tile by tile through its TensorAccessor, as tt-metal's in1 reader)
     if (w.trb || w.pairs || !w.il) {
-        sp_refuse("b must be a [1, E, K, N] TILE weight in 32x32 tiles (natural or transposed), in DRAM (interleaved or "
-               "height-sharded by expert) or L1");
+        sp_refuse("b must be a [1, E, K, N] TILE weight in 32x32 tiles (natural or transposed) or 32x16 tiles, in DRAM "
+               "(interleaved or height-sharded by expert) or L1");
+    }
+    // SPM7-T16 (DESIGN.md §2.87): experts in 32x16 tiles (ttnn.Tile((32, 16)), as ttnn.sparse_matmul takes them): Nt
+    // counts 32x16 pages, the output is in [32, 16] tiles (tt-metal's {in0 tile height, in1 tile width}). With them the
+    // activation must be in 32x32 tiles: an output tile [th, 16] below 32 rows is not taken (NAT8's 1D / 2D refuse it
+    // too; no retile of tiny tiles: tt-metal defects T-2 / T-3)
+    const uint32_t tw = w.tw;
+    if (tw != 32 && (tw != 16 || th != 32)) {
+        sp_refuse("experts in 32x16 tiles take an activation in 32x32 tiles (an output tile [" + std::to_string(th) +
+               ", 16] is not supported)");
     }
     const uint32_t E = sb[-3];
     if (sa.rank() < 2 || (sa[-1] + 31) / 32 != w.Kt) {
@@ -287,12 +298,18 @@ Tensor sparse_matmul(
         } else if (so != exp_shape) {
             sp_refuse("the output tensor's shape must be the expanded / indexed shape or [1, nnz, M, N] with nnz");
         }
-        if (sp_tile_h(*output) != th) {
-            sp_refuse("the output tensor's tiles must be " + std::to_string(th) +
-                   " x 32 (the input's tile height, as ttnn.sparse_matmul)");
+        const auto& otl = output->tensor_spec().tile();
+        if (tw == 32 ? sp_tile_h(*output) != th
+                     : (output->layout() != tt::tt_metal::Layout::TILE || otl.get_height() != th ||
+                        otl.get_width() != tw || otl.get_transpose_within_face() || otl.get_transpose_of_faces())) {
+            sp_refuse("the output tensor's tiles must be " + std::to_string(th) + " x " + std::to_string(tw) +
+                   " (the input's tile height x the experts' tile width, as ttnn.sparse_matmul)");
         }
     }
     const bool out_l1 = omc.buffer_type() == tt::tt_metal::BufferType::L1;
+    // (SPM7-T16, DESIGN §2.87: bf8 / bf4 outputs with experts in 32x16 tiles are served: the sparse program's output CB
+    // steps by the 64 B-aligned page (576 / 320 B) and its writer moves whole pages (AMM_OUT_TB), so its posted-write
+    // fence reads a 64 B-aligned window, not NAT8-2's 32 B-off one; device-checked, Galaxy 294605 / QB2)
     sp.zero_fill = !k_ids && sp.cap == 0;
     // the indexed mode's per-group bias (tt-metal: indices only; TILE bf16 interleaved, padded [E, 32, N], tile row e =
     // group e's bias, added row-broadcast inside the matmul): the in1 reader-writer reads tile row ids[j] per item, the
@@ -303,10 +320,17 @@ Tensor sparse_matmul(
             sp_refuse("a bias needs indices (indexed mode, as ttnn.sparse_matmul)");
         }
         const auto& bp = bt.padded_shape();
-        if (!sp_tile32(bt) || bt.dtype() != tt::tt_metal::DataType::BFLOAT16 ||
+        // (SPM7-T16: with experts in 32x16 tiles the bias in 32x16 tiles, as ttnn.sparse_matmul: its tile width the
+        // in1 tile's)
+        const auto& btl = bt.tensor_spec().tile();
+        const bool btile = tw == 32 ? sp_tile32(bt)
+                                    : (bt.layout() == tt::tt_metal::Layout::TILE && btl.get_height() == 32 &&
+                                       btl.get_width() == tw && !btl.get_transpose_within_face());
+        if (!btile || bt.dtype() != tt::tt_metal::DataType::BFLOAT16 ||
             bt.memory_config().memory_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED || bp.rank() < 3 ||
-            bp[-1] != w.Nt * 32 || bp[-2] != 32 || bp[-3] != E || bp.volume() != uint64_t(E) * 32 * w.Nt * 32) {
-            sp_refuse("bias must be TILE bfloat16 interleaved with padded shape [E, 32, N] (as ttnn.sparse_matmul)");
+            bp[-1] != w.Nt * tw || bp[-2] != 32 || bp[-3] != E || bp.volume() != uint64_t(E) * 32 * w.Nt * tw) {
+            sp_refuse("bias must be TILE bfloat16 interleaved in 32 x " + std::to_string(tw) +
+                   " tiles with padded shape [E, 32, N] (as ttnn.sparse_matmul)");
         }
     }
     const bool in_l1 = a.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
@@ -325,14 +349,14 @@ Tensor sparse_matmul(
     if (!output.has_value() && out_l1) {  // an L1 output about to be allocated lowers every bank (as plan_entry)
         const uint32_t banks = dev->allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
         const uint64_t tiles = sp_vol(oshape, 0, -2) * Mt * w.Nt;
-        out_pb = uint32_t((tiles + banks - 1) / banks) * ((prim::hw::out_tile_bytes(th, odt) + 63) / 64 * 64);
+        out_pb = uint32_t((tiles + banks - 1) / banks) * ((prim::hw::out_tile_bytes(th, odt, tw) + 63) / 64 * 64);
     }
     const auto room = cost::call_cb_room(cost::cb_room_from_allocator(dev, out_pb));
     const bool mask_l1 = side->memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
     // SPM2: a DRAM-sharded output's busiest bank (its share of the output pages), priced instead of the even spread
-    const ttnn::Shape opad{static_cast<uint32_t>(sp_vol(oshape, 0, -2)), Mt * th, w.Nt * 32};
+    const ttnn::Shape opad{static_cast<uint32_t>(sp_vol(oshape, 0, -2)), Mt * th, w.Nt * tw};
     const double out_share = sp_out_bank_share(omc, output.has_value() ? output->padded_shape() : opad, th,
-                                               dev->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM));
+                                               dev->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM), tw);
     const uint32_t share_q = uint32_t(std::llround(out_share * 1e6));
     const SpKey key{w.content_hash(), Mt, sp.T, sp.E, sp.D0, sp.k, nnz.value_or(0), sp.zero_fill, sp.cap, in_l1,
                    out_l1, uint8_t(odt), uint8_t(idt), uint64_t(room.value_or(0)) + (room ? 1ULL << 40 : 0),
@@ -402,7 +426,7 @@ Tensor sparse_matmul(
                            tt::tt_metal::TensorSpec(
                                oshape, tt::tt_metal::TensorLayout(
                                            data_type_of(odt),
-                                           tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({th, 32})),
+                                           tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tt::tt_metal::Tile({th, tw})),
                                            omc)),
                            dev);
     return ttnn::prim::automatmul_native_launch(a, b, out, L, std::nullopt, std::nullopt, bias, *side);
