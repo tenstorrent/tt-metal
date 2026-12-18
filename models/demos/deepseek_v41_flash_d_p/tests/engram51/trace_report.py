@@ -42,13 +42,13 @@ def summarize(path: Path) -> dict:
                 summary["mean_critical_stages_us"] = stages.mean(axis=0).round(3).tolist()
                 summary["link_pct"] = round(
                     100
-                    * model["direct48" if method == "direct_pipe" else method]["return_link_floor_us"]
+                    * model["direct48" if method.startswith("direct") else method]["return_link_floor_us"]
                     / np.median(times),
                     3,
                 )
                 summary["link_exchange_pct"] = round(
                     100
-                    * model["direct48" if method == "direct_pipe" else method]["return_link_floor_us"]
+                    * model["direct48" if method.startswith("direct") else method]["return_link_floor_us"]
                     / np.median(stages[:, 2]),
                     3,
                 )
@@ -57,7 +57,9 @@ def summarize(path: Path) -> dict:
                 times = a
             summary["p10_p50_p90_us"] = np.percentile(times, [10, 50, 90]).round(3).tolist()
             summary["samples_us"] = times.round(3).tolist()
-    assert len(result) == (2 if probe else 8)
+    methods = [item["name"] for item in data if item["kind"] == "method"]
+    assert methods and len(set(methods)) == len(methods)
+    assert len(result) == len(methods) * (1 if probe else 4)
     return dict(revision=revision, setup=setup, probe=probe, measurements=result)
 
 

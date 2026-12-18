@@ -206,6 +206,20 @@ void kernel_main() {
     }
     noc_async_atomic_barrier();
 #endif
+#if EARLY
+    // First wave uses its own counter. Fast second-wave sources cannot satisfy it.
+    const uint32_t early_sem = get_arg_val<uint32_t>(a++);
+    if (wait_min(early_sem, NCHIPS)) {
+        noc_semaphore_inc(get_noc_addr(early_sem), 0u - NCHIPS);
+    } else {
+        sv[5] = 1;
+    }
+    for (uint32_t w = 0; w < n_conv; ++w) {
+        const uint32_t xy = get_arg_val<uint32_t>(conv_xy + w);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
+    }
+    noc_async_atomic_barrier();
+#endif
     // every chip's rows of my tokens (its meta packet, counted, closes its inbox region of mine), then the pointer
     // table [layer][slot][token] -> (source chip, entry, the row's 16 B offset) in my L1 for the convert cores
     const uint32_t expect = DIAG ? 0 : NCHIPS;
@@ -386,7 +400,10 @@ void kernel_main() {
     it[0] = 0;
 #if DIRECT
     // Six independent request lists [count, local rows..., padding].
-    for (uint32_t g = 0; g < 6; ++g) it[g * 176] = 0;
+    for (uint32_t g = 0; g < 6; ++g) {
+        it[g * 176] = 0;
+        if constexpr (EARLY != 0) it[g * 176 + 161] = 0;
+    }
 #endif
     const uint32_t go = get_semaphore(go_sem);
     bool ok = wait_min(go, 1);
@@ -496,7 +513,13 @@ void kernel_main() {
                         const uint32_t j = it[group];
                         it[group + 1 + j] = lr;
                         it[group] = j + 1;
-                        const uint32_t pos = (2 * l + slot % 2) * RESPONSE_ROWS + j;
+                        // Word 161 in each request stores the prefix length, including zero.
+                        uint32_t ordinal = j;
+#if EARLY
+                        if (t - lo < EARLY) it[group + 161] = j + 1;
+                        else ordinal += EARLY_ROWS - it[group + 161];
+#endif
+                        const uint32_t pos = (2 * l + slot % 2) * RESPONSE_ROWS + ordinal;
                         it[2048 + l * Q + t - lo] = (owner << 20) | (pos << 2) | (lr & 3u);
 #else
                         const uint32_t lr = row - base;  // (wraps past the range: one compare)
@@ -602,6 +625,9 @@ void kernel_main() {
     const uint32_t n_hash = get_arg_val<uint32_t>(a++);
 #if DIRECT
     const uint32_t req_sem = get_arg_val<uint32_t>(a++);
+#endif
+#if EARLY
+    const uint32_t early_sem = get_arg_val<uint32_t>(a++);
 #endif
     const size_t hash_xy = a;
     a += n_hash;
@@ -743,55 +769,63 @@ void kernel_main() {
     const uint32_t ready = get_semaphore(0);
     const bool received = wait_min(ready, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
-    // Second half. Read exactly the requested rows. Their final positions
-    // follow the request order, so no return-side index parsing is needed.
-    for (uint32_t m = 0; m < n_mine; ++m) {
-        cur = get_arg_val<uint32_t>(mine + m) & 63u;
+    for (uint32_t wave = 0; wave < (EARLY ? 2u : 1u); ++wave) {
+        // Second half. Read exactly the requested rows. Their final positions
+        // follow the request order, so no return-side index parsing is needed.
+        for (uint32_t m = 0; m < n_mine; ++m) {
+            cur = get_arg_val<uint32_t>(mine + m) & 63u;
 #if PIPELINE
-        // Keep one group of table reads outstanding while emitting the previous group.
-        // The two buffers each hold a full 160-row group, including the all-equal prompt.
-        noc_async_read(IB.get_noc_addr(cur * REGION), meta, 4 * 704);
-        noc_async_read_barrier();
-        uint32_t previous = 0;
-        for (uint32_t g = 0; g <= 4; ++g) {
-            const uint32_t count = received && g < 4 && mv[g * 176] <= 160 ? mv[g * 176] : 0;
-            const uint32_t dst = buf + (g & 1) * 160 * STAGE_BYTES;
-            for (uint32_t j = 0; j < count; ++j) {
-                const uint32_t lr = mv[g * 176 + 1 + j];
-                const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
-                const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
-                                            : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
-                noc_async_read(src, dst + j * STAGE_BYTES, STAGE_BYTES);
-            }
-            for (uint32_t j = 0; j < previous; j += RPP) {
-                const uint32_t n = previous - j < RPP ? previous - j : RPP;
-                const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + j) / RPP;
-                send(cur, page, buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES, n * STAGE_BYTES, false, rows_noc);
-            }
-            // Release the previous source before the next iteration reuses it.
-            noc_async_writes_flushed();
+            // Keep one group of table reads outstanding while emitting the previous group.
+            // The two buffers each hold a full 160-row group, including the all-equal prompt.
+            noc_async_read(IB.get_noc_addr(cur * REGION), meta, 4 * 704);
             noc_async_read_barrier();
-            previous = count;
-        }
+            uint32_t previous = 0;
+            for (uint32_t g = 0; g <= 4; ++g) {
+                const uint32_t total = received && g < 4 && mv[g * 176] <= 160 ? mv[g * 176] : 0;
+                const uint32_t prefix = EARLY && total ? mv[g * 176 + 161] : total;
+                const uint32_t count = wave ? total - prefix : prefix;
+                const uint32_t dst = buf + (g & 1) * 160 * STAGE_BYTES;
+                for (uint32_t j = 0; j < count; ++j) {
+                    const uint32_t lr = mv[g * 176 + 1 + j + (wave ? prefix : 0)];
+                    const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
+                    const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
+                                                : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
+                    noc_async_read(src, dst + j * STAGE_BYTES, STAGE_BYTES);
+                }
+                for (uint32_t j = 0; j < previous; j += RPP) {
+                    const uint32_t n = previous - j < RPP ? previous - j : RPP;
+                    const uint32_t page = my_q * REGION + META_P + ((g - 1) * RESPONSE_ROWS + (wave ? EARLY_ROWS : 0) + j) / RPP;
+                    send(cur, page, buf + (((g - 1) & 1) * 160 + j) * STAGE_BYTES, n * STAGE_BYTES, false, rows_noc);
+                }
+                // Release the previous source before the next iteration reuses it.
+                noc_async_writes_flushed();
+                noc_async_read_barrier();
+                previous = count;
+            }
 #else
-        for (uint32_t g = 0; g < 4 && received; ++g) {
-            noc_async_read(IB.get_noc_addr(cur * REGION + g), meta, 704);
-            noc_async_read_barrier();
-            k = g * RESPONSE_ROWS;
-            const uint32_t count = mv[0] <= 160 ? mv[0] : 0;
-            for (uint32_t j = 0; j < count; ++j) {
-                const uint32_t lr = mv[1 + j];
-                const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
-                const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
-                                            : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
-                noc_async_read(src, buf + (half * B + nb) * STAGE_BYTES, STAGE_BYTES);
-                if (++nb == RPP) flush();
+            for (uint32_t g = 0; g < 4 && received; ++g) {
+                noc_async_read(IB.get_noc_addr(cur * REGION + g), meta, 704);
+                noc_async_read_barrier();
+                k = g * RESPONSE_ROWS;
+                const uint32_t count = mv[0] <= 160 ? mv[0] : 0;
+                for (uint32_t j = 0; j < count; ++j) {
+                    const uint32_t lr = mv[1 + j];
+                    const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
+                    const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
+                                                : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
+                    noc_async_read(src, buf + (half * B + nb) * STAGE_BYTES, STAGE_BYTES);
+                    if (++nb == RPP) flush();
+                }
+                flush();
             }
-            flush();
-        }
 #endif
-        send(cur, (my_q + 1) * REGION - 1, meta, 64, true, rows_noc);
-        noc_async_writes_flushed();
+            uint64_t completion = rows_noc;
+#if EARLY
+            if (!wave) completion = get_noc_addr(hx, hy, early_sem);
+#endif
+            send(cur, (my_q + 1) * REGION - 1, meta, 64, true, completion);
+            noc_async_writes_flushed();
+        }
     }
 #else
     auto finish = [&](uint32_t d) {  // the meta of destination d (my rows to it: k), the last packet counted
@@ -908,7 +942,8 @@ void kernel_main() {
     const uint32_t ptrs = tiles + 8 * 1088;                // the unit's 32 pointers
     const uint32_t go = get_semaphore(go_sem);
     const bool ok = wait_min(go, 1);
-    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
+    // Keep both increments if the second arrives before the converter starts.
+    if constexpr (!EARLY) noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
     if (!ok) {
         return;
     }
@@ -949,6 +984,12 @@ void kernel_main() {
         const uint32_t l = u / (TR * SLOTS);
         const uint32_t tr = PARALLEL ? u % TR : (u / SLOTS) % TR;
         const uint32_t slot = PARALLEL ? (u / TR) % SLOTS : u % SLOTS;
+#if EARLY
+        if (tr * 32 == EARLY) {
+            if (!wait_min(go, 2)) return;
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
+        }
+#endif
         const uint32_t t0 = my_q * Q + tr * 32;  // the tile row's first token (chunk offset)
         const uint32_t live = valid <= t0 ? 0 : ((valid - t0) < 32 ? (valid - t0) : 32);
         uint32_t delta[32];
@@ -1253,6 +1294,7 @@ class EngramLookup:
         direct: bool = False,
         parallel: bool = False,
         pipeline: bool = False,
+        early_tokens: int = 0,
     ):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
@@ -1296,6 +1338,11 @@ class EngramLookup:
         if pipeline and not (direct and parallel and self.pkt >= 4 * 704):
             raise ValueError("Pipelining requires parallel direct and a 2816-byte request packet")
         self.pipeline = pipeline
+        if early_tokens and not (pipeline and early_tokens in (64, 96) and self.rpp == 13):
+            raise ValueError(
+                "Early conversion needs two packet-aligned groups of 64 and 96 tokens with 13 rows per packet"
+            )
+        self.early_tokens = early_tokens
         if parallel and not direct and self.pkt < (4 * self.Q + 1) * 4:
             raise ValueError("Parallel range needs one packet per source for metadata")
         if direct and self.pkt < 704:
@@ -1318,6 +1365,8 @@ class EngramLookup:
         hcrs = _crs([hub])
         self.ids_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.rows_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
+        if early_tokens:
+            self.early_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         if direct:
             self.req_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.torus = _torus(mesh)
@@ -1357,6 +1406,7 @@ class EngramLookup:
 
         def source(kernel):
             return (
+                f"#define EARLY {self.early_tokens}u\n#define EARLY_ROWS {self.rpp * -(-self.early_tokens // self.rpp)}u\n"
                 f"#define PIPELINE {int(self.pipeline)}u\n"
                 f"#define PARALLEL {int(self.parallel)}u\n"
                 f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
@@ -1496,6 +1546,7 @@ class EngramLookup:
                     + (
                         [int(ttnn.get_global_semaphore_address(self.req_sem)), len(dirs)]
                         + [_xy(mesh, cc) for cc in send_cores[: len(dirs)]]
+                        + ([int(ttnn.get_global_semaphore_address(self.early_sem))] if self.early_tokens else [])
                         if self.direct
                         else []
                     )
@@ -1649,6 +1700,8 @@ class EngramLookup:
                     mine = [d for d in range(n) if dest_sender[d] == k]
                     if self.direct:
                         args.append(int(ttnn.get_global_semaphore_address(self.req_sem)))
+                        if self.early_tokens:
+                            args.append(int(ttnn.get_global_semaphore_address(self.early_sem)))
                         mine = [self.routes[d] for d in mine]
                     args += hash_xy + [n] + nodes + [len(peers[key])] + peers[key] + [len(mine)] + mine
                     if fabric:
