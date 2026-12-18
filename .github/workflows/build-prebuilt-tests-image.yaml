@@ -78,12 +78,13 @@ on:
       gate:
         required: false
         type: boolean
-        default: false
+        default: true
         description: >-
           Build through tenstorrent/.github's docker-publish: the OCI label check
           and the Trivy scan (private keys fail it) run before the push, and
           nothing is pushed if they fail. No SBOM is generated, since these
-          images are throwaways. Off by default.
+          images are throwaways. On by default; false builds with
+          docker/build-push-action, ungated.
     outputs:
       image:
         description: "Pullable ref of the built image; empty when the build was skipped or failed"
@@ -141,8 +142,8 @@ on:
       gate:
         required: false
         type: boolean
-        default: false
-        description: "Run the docker-publish label and Trivy gate before pushing (no SBOM)"
+        default: true
+        description: "Run the docker-publish label and Trivy gate before pushing (no SBOM); false builds ungated"
 
 jobs:
   build-test-image:
