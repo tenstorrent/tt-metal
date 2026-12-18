@@ -108,6 +108,15 @@ inline void calculate_nemo_moe_act(std::uint32_t scale_bits) {
         v_if(t < 0.0f) { t = 0.0f; }
         v_endif;
         sfpi::vFloat r = t * t * scale;
+#ifdef NEMO_MOE_ACT_RND
+        // LoFi feeds srcB with fewer mantissa bits than bf16 and truncates; rounding a (>= 0) to 6 explicit mantissa
+        // bits here (round half up) makes that truncation exact and removes its systematic shrink.
+        {
+            sfpi::vInt b = sfpi::reinterpret<sfpi::vInt>(r);
+            b = (b + 0x10000) & sfpi::vInt(-131072);  // 0xFFFE0000
+            r = sfpi::reinterpret<sfpi::vFloat>(b);
+        }
+#endif
         if constexpr (!is_fp32_dest_acc_en) {
             r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
         }

@@ -1,0 +1,156 @@
+"""Device test + timing of the MoE prefill stage (tt/moe/prefill.py) vs an fp32 torch implementation of ARCH.md §5.
+
+python tests/test_moe_prefill.py [--block 3] [--T 128,1024] [--time]
+"""
+import argparse
+import time
+
+import torch
+
+import ttnn
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.common import close_mesh, heartbeat, open_mesh
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.moe import layout as L
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.moe import prefill as P
+
+
+def relu2c(x):
+    return torch.relu(16 * torch.tanh(x / 16)) ** 2
+
+
+def rmsnorm(x, w, eps=1e-5):
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+
+
+class Golden:
+    def __init__(self, block):
+        self.pre = ckpt.sub(block, "ffn")
+        p = self.pre
+        self.gate = ckpt.linear(p + "gate")
+        self.bias = ckpt.vec(p + "router_biases").float()
+        self.down = ckpt.linear(p + "routed_expert_down_proj")
+        self.up = ckpt.linear(p + "routed_expert_up_proj")
+        self.norm = ckpt.vec(p + "routed_expert_norm.weight").float()
+        self.s1 = ckpt.linear(p + "shared_experts.w1")
+        self.s2 = ckpt.linear(p + "shared_experts.w2")
+        self.ex = {}
+
+    def expert(self, e):
+        if e not in self.ex:
+            self.ex[e] = (ckpt.mxfp4(f"{self.pre}experts.{e}.w1"), ckpt.mxfp4(f"{self.pre}experts.{e}.w2"))
+        return self.ex[e]
+
+    def route(self, u):
+        r = u @ self.gate.T
+        return r, P.route_host(r, self.bias)
+
+    def routed(self, u, ids, wts):
+        x = u @ self.down.T
+        acc = torch.zeros(u.shape[0], L.LATENT)
+        for e in torch.unique(ids).tolist():
+            tok, slot = torch.nonzero(ids == e, as_tuple=True)
+            w1, w2 = self.expert(e)
+            y = relu2c(x[tok] @ w1.T) @ w2.T
+            acc.index_add_(0, tok, y * wts[tok, slot, None])
+        return acc, rmsnorm(acc, self.norm) @ self.up.T
+
+    def shared(self, g):
+        return relu2c(g @ self.s1.T) @ self.s2.T
+
+
+def stats(t, g):
+    t, g = t.double().flatten(), g.double().flatten()
+    rel = ((t - g).norm() / g.norm()).item()
+    gain = float((t * g).sum() / (g * g).sum())
+    pcc = float(torch.corrcoef(torch.stack([t, g]))[0, 1])
+    return f"PCC {pcc:.6f} rel {rel:.4e} gain {gain:.5f}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--block", type=int, default=3)
+    ap.add_argument("--T", default="128,1024")
+    ap.add_argument("--time", action="store_true")
+    ap.add_argument("--fidelity", default="hifi2")
+    a = ap.parse_args()
+    torch.manual_seed(0)
+    blk = ckpt.blocks()[a.block]
+    pre = ckpt.sub(blk, "ffn")
+    with heartbeat("golden weights", every=30):
+        G = Golden(blk)
+    mesh = open_mesh()
+    try:
+        w = P.prepare_moe_weights(mesh, blk, fidelity=a.fidelity)
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        for T in [int(t) for t in a.T.split(",")]:
+            c = torch.randn(T, ckpt.D)
+            u = rmsnorm(c, ckpt.vec(pre + "shortcut_moe_pre_norm.weight")).bfloat16().float()
+            g = rmsnorm(torch.randn(T, ckpt.D), 1.0).bfloat16().float()
+            u_t = ttnn.from_torch(u.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                  mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            g_t = ttnn.from_torch(g.reshape(1, 1, T, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                  mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            z, dbg = P.moe_prefill(w, g_t, u_t, return_debug=True)
+            ttnn.synchronize_device(mesh)
+            zs = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(z))
+            routed_dev = sum(ttnn.to_torch(t).float().reshape(T, -1) for t in ttnn.get_device_tensors(dbg["routed"]))
+            rn_dev = ttnn.to_torch(ttnn.get_device_tensors(dbg["rn"])[0]).float().reshape(T, -1)
+            print(f"RES T={T} plan: npad {dbg['plan'].npad} entries {len(dbg['plan'].entries)} "
+                  f"experts touched {int(torch.unique(dbg['ids']).numel())}", flush=True)
+            with heartbeat("golden", every=30):
+                r_ref, (ids_ref, wts_ref) = G.route(u)
+                same = (torch.sort(dbg["ids"], 1).values == torch.sort(ids_ref, 1).values).all(1)
+                print(f"RES T={T} router logits {stats(dbg['logits'], r_ref)}; token id sets equal "
+                      f"{int(same.sum())}/{T}", flush=True)
+                # implementation check: golden with the device's routing
+                acc_d, routed_d = G.routed(u, dbg["ids"], dbg["wts"])
+                print(f"RES T={T} rn (device routing) {stats(rn_dev, rmsnorm(acc_d, G.norm))}", flush=True)
+                print(f"RES T={T} routed (device routing) {stats(routed_dev, routed_d)}", flush=True)
+                # end to end vs fp32 golden routing
+                _, routed_f = G.routed(u, ids_ref, wts_ref)
+                z_ref = routed_f + G.shared(g)
+                print(f"RES T={T} z (fp32 routing) {stats(zs, z_ref)}", flush=True)
+                print(f"RES T={T} z tokens-with-same-ids {stats(zs[same], z_ref[same])}", flush=True)
+            ttnn.deallocate(dbg["routed"])
+            ttnn.deallocate(dbg["rn"])
+            ttnn.deallocate(z)
+            if a.time:
+                n = 5
+                ttnn.synchronize_device(mesh)
+                t0 = time.perf_counter()
+                for _ in range(n):
+                    ttnn.deallocate(P.moe_prefill(w, g_t, u_t))
+                ttnn.synchronize_device(mesh)
+                tot = (time.perf_counter() - t0) / n * 1e3
+                tm = dict(w.timings)
+                # experts op alone (same plan)
+                plan = dbg["plan"]
+                x_g = ttnn.from_torch(torch.randn(1, 1, plan.npad, L.LATENT), dtype=ttnn.bfloat16,
+                                      layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)
+                ys = P.run_experts(w, x_g, plan)
+                ttnn.synchronize_device(mesh)
+                ttnn.deallocate(ys)
+                t0 = time.perf_counter()
+                for _ in range(n):
+                    ttnn.deallocate(P.run_experts(w, x_g, plan))
+                ttnn.synchronize_device(mesh)
+                te = (time.perf_counter() - t0) / n * 1e3
+                ttnn.deallocate(x_g)
+                touched = int(torch.unique(dbg["ids"]).numel())
+                n_ent = len(plan.entries)
+                ebytes = L.expert_stride(w.fmt) * L.BANKS
+                dram_floor = touched * ebytes / 512e9 * 1e3
+                read_floor = n_ent * ebytes / 512e9 * 1e3
+                flop = plan.npad * L.LATENT * L.HID_CHIP * 2 * 2
+                print(f"RES T={T} time: moe_prefill {tot:.2f} ms (router+read {tm['router_dev_and_read'] * 1e3:.2f} ms,"
+                      f" host routing {tm['routing_host'] * 1e3:.2f} ms); experts op {te:.2f} ms; floors: touched "
+                      f"bytes {dram_floor:.2f} ms, bytes read by this plan {read_floor:.2f} ms; experts op "
+                      f"{flop / te / 1e9:.1f} TFLOP/s per chip ({flop / 1e9:.1f} GFLOP)", flush=True)
+            ttnn.deallocate(u_t)
+            ttnn.deallocate(g_t)
+    finally:
+        close_mesh(mesh)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,290 @@
+"""MoE prefill stage (ARCH.md §5) over a chunk of T tokens, TP=4. API per DESIGN.md "Shared helpers and the prefill
+stage API":
+
+    w = prepare_moe_weights(mesh, block)        # on-disk caches (experts: tt/moe/layout.py files; rest: common.cached)
+    z = moe_prefill(w, g, u)                    # g, u: replicated bf16 [1,1,T,3072], T % 32 == 0
+                                                # -> per-chip partial [1,1,T,3072] bf16 (routed + shared), before the
+                                                #    block's final all-reduce
+
+Routed path (v1):
+  router logits r = u W_gate^T on device (fp32 out, HiFi4, replicated gate) -> host: sigmoid, + bias, top-10 (stable,
+  ties to the lower index), weights p/sum*3.16, expert-sorted row plan (each expert's rows padded to 32);
+  x = u W_down^T (bf16, replicated) -> gather rows into expert order (ttnn.embedding) -> X_g [Npad, 768];
+  experts: one generic_op (kernels/prefill_experts_*.cpp), expert-parallel, reading the decode weight layout
+  (chip-local 1024 hidden slice), Y_g [Npad, 768] bf16 = this chip's partial over its hidden slice;
+  combine: Y_g * w_row, gather back slot-major [10*T, 768] (embedding), sum over slots (fp32) -> all_reduce
+  -> RMSNorm (routed_expert_norm) -> mesh_partition (192 latent per chip) -> W_up row-split -> routed partial.
+Shared expert: W1s column-split, relu(16 tanh(./16))^2, W2s row-split (bfp8, like glue.DenseFFN).
+"""
+from __future__ import annotations
+
+import math
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from .. import ckpt
+from ..common import all_reduce, cached, compute_cfg, heartbeat
+from . import layout as L
+
+KDIR = Path(__file__).resolve().parent / "kernels"
+CB_X, CB_W1, CB_W2, CB_H, CB_Y = 0, 1, 2, 3, 4
+MT_MAX = 8  # row tiles (256 rows) per work entry; L1: x 384 KB + h 512 KB + w 122 KB + y 32 KB
+MAXE = 40  # work entries per core (fixed runtime-arg count keeps the program cache hit)
+RT_FIXED = 4
+SCALE = 3.16
+
+
+@dataclass
+class MoEWeights:
+    mesh: object
+    block: object
+    fmt: str
+    gate_t: object  # [1,1,3072,512] bf16 replicated
+    bias: torch.Tensor  # fp32 [512] (host)
+    down_t: object  # [1,1,3072,768] bf16 replicated
+    experts: object  # uint32 rows, layout.py, per-chip shard
+    norm: object  # rms_norm gamma ROW_MAJOR [1,1,24,32] bf16 replicated
+    up_t: object  # [1,1,768,3072] bf16, rows split (192 per chip)
+    s1_t: object  # [1,1,3072,4096] bfp8, cols split
+    s2_t: object  # [1,1,4096,3072] bfp8, rows split
+    fidelity: str = "hifi2"  # routed-expert matmuls
+    timings: dict = field(default_factory=dict)
+
+
+def upload_experts(mesh, block_idx, fmt="bfp8"):
+    with heartbeat(f"upload experts b{block_idx}", every=30):
+        rows = torch.cat([L.load_chip_rows(block_idx, c, fmt) for c in range(L.TP)], dim=0)
+        t = ttnn.from_torch(rows.view(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+        t = ttnn.to_device(t, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return t
+
+
+def prepare_moe_weights(mesh, block, fmt="bfp8", fidelity="hifi2") -> MoEWeights:
+    pre = ckpt.sub(block, "ffn")
+    tag = f"moe_b{block.idx:02d}"
+    rep = ttnn.ReplicateTensorToMesh(mesh)
+
+    def lin_t(name):
+        return lambda: ckpt.linear(pre + name).t().contiguous().unsqueeze(0).unsqueeze(0)
+
+    if not all(os.path.exists(L.cache_path(block.idx, c, fmt)) for c in range(L.TP)):
+        with heartbeat(f"convert experts b{block.idx}", every=30):
+            L.convert_block(block, fmt)
+    gate_t = cached(mesh, f"{tag}_gate_t", lin_t("gate"), rep, ttnn.bfloat16)
+    down_t = cached(mesh, f"{tag}_down_t", lin_t("routed_expert_down_proj"), rep, ttnn.bfloat16)
+    up_t = cached(mesh, f"{tag}_up_t", lin_t("routed_expert_up_proj"), ttnn.ShardTensorToMesh(mesh, dim=2),
+                  ttnn.bfloat16)
+    s1_t = cached(mesh, f"{tag}_s1_t", lin_t("shared_experts.w1"), ttnn.ShardTensorToMesh(mesh, dim=3),
+                  ttnn.bfloat8_b)
+    s2_t = cached(mesh, f"{tag}_s2_t", lin_t("shared_experts.w2"), ttnn.ShardTensorToMesh(mesh, dim=2),
+                  ttnn.bfloat8_b)
+    norm = cached(mesh, f"{tag}_latnorm", lambda: ckpt.vec(pre + "routed_expert_norm.weight").reshape(1, 1, -1, 32),
+                  rep, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    bias = ckpt.vec(pre + "router_biases").float()
+    experts = upload_experts(mesh, block.idx, fmt)
+    return MoEWeights(mesh, block, fmt, gate_t, bias, down_t, experts, norm, up_t, s1_t, s2_t, fidelity)
+
+
+# ----------------------------------------------------------------------------------------------- routing (host)
+def route_host(logits: torch.Tensor, bias: torch.Tensor):
+    """logits fp32 [T, 512] -> ids [T, 10] (stable: ties to the lower index, NaN key sorts first), wts [T, 10]."""
+    p = torch.sigmoid(logits)
+    key = p + bias
+    key = torch.where(torch.isnan(key), torch.full_like(key, float("inf")), key)
+    ids = torch.sort(key, dim=-1, descending=True, stable=True).indices[:, : L.TOPK]
+    wts = p.gather(1, ids)
+    wts = wts / wts.sum(-1, keepdim=True) * SCALE
+    return ids, wts
+
+
+@dataclass
+class Plan:
+    npad: int  # rows of X_g / Y_g (multiple of 32)
+    gather_idx: torch.Tensor  # int32 [npad]: token of each X_g row (pad rows: 0)
+    row_w: torch.Tensor  # fp32 [npad]: routing weight of each row (pad rows: 0)
+    slot_rows: torch.Tensor  # int32 [10*T]: X_g row of (slot s, token t) at s*T + t
+    entries: list  # (expert, row_tile0, mt)
+
+
+def make_plan(ids: torch.Tensor, wts: torch.Tensor) -> Plan:
+    T = ids.shape[0]
+    flat = ids.reshape(-1)
+    order = torch.argsort(flat, stable=True)
+    counts = torch.bincount(flat, minlength=L.E)
+    padded = ((counts + 31) // 32) * 32
+    starts = torch.cumsum(padded, 0) - padded
+    npad = int(padded.sum())
+    sorted_e = flat[order]
+    first = torch.cumsum(counts, 0) - counts
+    rank = torch.arange(flat.numel()) - first[sorted_e]
+    rows = starts[sorted_e] + rank  # X_g row of order[i]
+    gather_idx = torch.zeros(npad, dtype=torch.int32)
+    row_w = torch.zeros(npad, dtype=torch.float32)
+    gather_idx[rows] = (order // L.TOPK).int()
+    row_w[rows] = wts.reshape(-1)[order].float()
+    row_of_flat = torch.empty_like(rows)
+    row_of_flat[order] = rows
+    slot_rows = row_of_flat.reshape(T, L.TOPK).t().reshape(-1).int()
+    entries = []
+    for e in torch.nonzero(counts).flatten().tolist():
+        mt, r0 = int(padded[e]) // 32, int(starts[e]) // 32
+        n = math.ceil(mt / MT_MAX)
+        base, extra = divmod(mt, n)
+        for i in range(n):
+            m = base + (1 if i < extra else 0)
+            entries.append((e, r0, m))
+            r0 += m
+    return Plan(npad, gather_idx, row_w, slot_rows, entries)
+
+
+def assign(entries, n_cores):
+    """LPT: cost ~ max(compute, weight stream) per entry; returns per-core entry lists."""
+    cost = [max(36.0 * m, 70.0) + 10.0 for _, _, m in entries]
+    loads = [0.0] * n_cores
+    out = [[] for _ in range(n_cores)]
+    for i in sorted(range(len(entries)), key=lambda i: -cost[i]):
+        c = min(range(n_cores), key=lambda c: (len(out[c]) >= MAXE, loads[c]))
+        assert len(out[c]) < MAXE, "too many work entries; raise MAXE or MT_MAX"
+        out[c].append(entries[i])
+        loads[c] += cost[i]
+    return out, max(loads)
+
+
+# --------------------------------------------------------------------------------------------- experts program
+def expert_cores(mesh):
+    g = mesh.compute_with_storage_grid_size()
+    return [ttnn.CoreCoord(x, y) for y in range(g.y) for x in range(g.x)]
+
+
+def build_expert_program(w: MoEWeights, x_g, y_g, per_core, cores):
+    tb = L.tile_bytes(w.fmt)
+    wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
+    crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    t32 = ttnn.TileDescriptor(ttnn.Tile([32, 32]))
+
+    def cb(idx, dt, page, n):
+        return ttnn.CBDescriptor(total_size=page * n, core_ranges=crs, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page, tile=t32)])
+
+    cbs = [
+        cb(CB_X, ttnn.bfloat16, 2048, MT_MAX * L.K_TILES),
+        cb(CB_W1, wdt, tb, 2 * L.K_TILES),
+        cb(CB_W2, wdt, tb, 2 * L.H_TILES),
+        cb(CB_H, ttnn.bfloat16, 2048, MT_MAX * L.H_TILES),
+        cb(CB_Y, ttnn.bfloat16, 2048, 2 * MT_MAX),
+    ]
+    rr = ttnn.RuntimeArgs()
+    wr = ttnn.RuntimeArgs()
+    cr = ttnn.RuntimeArgs()
+    for c, ents in zip(cores, per_core):
+        a = [x_g.buffer_address(), w.experts.buffer_address(), L.expert_stride(w.fmt), len(ents)]
+        for e, r0, m in ents:
+            a += [e, r0, m]
+        a += [0] * (RT_FIXED + 3 * MAXE - len(a))
+        rr[c.x][c.y] = a
+        wr[c.x][c.y] = [y_g.buffer_address()] + a[1:]
+        cr[c.x][c.y] = a
+    fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
+           "hifi4": ttnn.MathFidelity.HiFi4}[w.fidelity]
+    kernels = [
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_experts_reader.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_X, CB_W1, CB_W2, tb, MT_MAX], runtime_args=rr,
+                              config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
+                                                                       noc=ttnn.NOC.NOC_1)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_experts_writer.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_Y, MT_MAX], runtime_args=wr,
+                              config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0,
+                                                                       noc=ttnn.NOC.NOC_0)),
+        ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_experts_compute.cpp"), core_ranges=crs,
+                              compile_time_args=[CB_X, CB_W1, CB_W2, CB_H, CB_Y, MT_MAX], runtime_args=cr,
+                              config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
+    ]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+
+
+def run_experts(w: MoEWeights, x_g, plan: Plan):
+    mesh = w.mesh
+    y_g = ttnn.empty([1, 1, plan.npad, L.LATENT], ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    cores = expert_cores(mesh)
+    per_core, _ = assign(plan.entries, len(cores))
+    prog = build_expert_program(w, x_g, y_g, per_core, cores)
+    ttnn.generic_op([x_g, w.experts, y_g], prog)
+    return y_g
+
+
+# ---------------------------------------------------------------------------------------------------- the stage
+def _rep(mesh, t, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
+    return ttnn.from_torch(t, dtype=dtype, layout=layout, device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def moe_prefill(w: MoEWeights, g, u, return_debug=False):
+    mesh = w.mesh
+    T = u.shape[-2]
+    assert T % 32 == 0
+    tm = w.timings
+    hi4 = compute_cfg("hifi4")
+    t0 = time.perf_counter()
+    # router (fp32 logits) -> host routing plan
+    logits = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=hi4)
+    r = ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).float().reshape(T, L.E)
+    ttnn.deallocate(logits)
+    t1 = time.perf_counter()
+    ids, wts = route_host(r, w.bias)
+    plan = make_plan(ids, wts)
+    t2 = time.perf_counter()
+    gidx = _rep(mesh, plan.gather_idx.reshape(1, -1), ttnn.uint32)
+    roww = _rep(mesh, plan.row_w.reshape(1, 1, -1, 1), ttnn.float32, ttnn.TILE_LAYOUT)
+    slots = _rep(mesh, plan.slot_rows.reshape(1, -1), ttnn.uint32)
+    # latent down-proj, gather rows into expert order
+    x = ttnn.linear(u, w.down_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)  # [1,1,T,768]
+    x_rm = ttnn.reshape(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), (T, L.LATENT))
+    ttnn.deallocate(x)
+    x_g = ttnn.embedding(gidx, x_rm, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)  # [1, npad, 768]
+    x_g = ttnn.reshape(x_g, (1, 1, plan.npad, L.LATENT))
+    y_g = run_experts(w, x_g, plan)
+    ttnn.deallocate(x_g)
+    # combine: weight rows, back to (slot, token) order, sum slots
+    y_w = ttnn.multiply(ttnn.typecast(y_g, ttnn.float32), roww)
+    ttnn.deallocate(y_g)
+    y_rm = ttnn.reshape(ttnn.to_layout(y_w, ttnn.ROW_MAJOR_LAYOUT), (plan.npad, L.LATENT))
+    ttnn.deallocate(y_w)
+    ys = ttnn.embedding(slots, y_rm, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32)  # [1, 10T, 768]
+    ttnn.deallocate(y_rm)
+    ys = ttnn.reshape(ys, (1, L.TOPK, T, L.LATENT))
+    acc = ttnn.sum(ys, dim=1, keepdim=True, compute_kernel_config=hi4)  # [1,1,T,768] fp32 chip partial
+    ttnn.deallocate(ys)
+    acc = all_reduce(acc)
+    rn = ttnn.rms_norm(acc, epsilon=ckpt.EPS, weight=w.norm, compute_kernel_config=hi4)
+    ttnn.deallocate(acc)
+    rn = ttnn.typecast(rn, ttnn.bfloat16) if rn.dtype != ttnn.bfloat16 else rn
+    rn_p = ttnn.mesh_partition(rn, dim=3, cluster_axis=1)  # [1,1,T,192]
+    routed = ttnn.linear(rn_p, w.up_t, dtype=ttnn.bfloat16, compute_kernel_config=hi4)
+    ttnn.deallocate(rn_p)
+    # shared expert (sees g)
+    hi2 = compute_cfg("hifi2")
+    h = ttnn.linear(g, w.s1_t, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+    t = ttnn.tanh(ttnn.multiply(h, 1.0 / 16.0), fast_and_approximate_mode=False)
+    ttnn.deallocate(h)
+    t = ttnn.relu(ttnn.multiply(t, 16.0))
+    a = ttnn.multiply(t, t)
+    ttnn.deallocate(t)
+    shared = ttnn.linear(a, w.s2_t, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+    ttnn.deallocate(a)
+    z = ttnn.add(routed, shared)
+    ttnn.deallocate(shared)
+    tm.update(router_dev_and_read=t1 - t0, routing_host=t2 - t1, entries=len(plan.entries), npad=plan.npad)
+    for tt_ in (gidx, roww, slots, x_rm):
+        ttnn.deallocate(tt_)
+    if return_debug:
+        return z, dict(ids=ids, wts=wts, routed=routed, rn=rn, plan=plan, logits=r)
+    ttnn.deallocate(routed)
+    ttnn.deallocate(rn)
+    return z

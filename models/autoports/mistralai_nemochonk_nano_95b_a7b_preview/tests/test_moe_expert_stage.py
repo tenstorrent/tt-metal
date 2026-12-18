@@ -25,6 +25,14 @@ def upload_experts(mesh, block_idx, fmt):
     return t
 
 
+def round_mant(v, bits):
+    """Round fp32 values to `bits` explicit mantissa bits (half away from zero)."""
+    i = v.float().contiguous().view(torch.int32)
+    drop = 23 - bits
+    i = (i + (1 << (drop - 1))) & ~((1 << drop) - 1)
+    return i.view(torch.float32)
+
+
 def pcc(a, b):
     a, b = a.flatten().double(), b.flatten().double()
     return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
@@ -36,6 +44,7 @@ def main():
     ap.add_argument("--block", type=int, default=3)
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--full-sweep", action="store_true")
     a = ap.parse_args()
     torch.manual_seed(a.seed)
     blk = ckpt.blocks()[a.block]
@@ -64,19 +73,28 @@ def main():
         out_t = ttnn.from_torch(torch.zeros(32, 768), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                 mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         results = {}
-        for noc, per_bank, pb in [(ttnn.NOC.NOC_0, 4, 0), (ttnn.NOC.NOC_1, 4, 0), (ttnn.NOC.NOC_0, 2, 0),
-                                  (ttnn.NOC.NOC_0, 1, 0), (ttnn.NOC.NOC_1, 2, 0), (ttnn.NOC.NOC_0, 4, 1),
-                                  (ttnn.NOC.NOC_1, 4, 1)]:
+        x_r = round_mant(x.float(), 6).bfloat16()  # srcB-exact latent for the rounding variant
+        x_rt = ttnn.from_torch(x_r.reshape(1, 768), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                               mesh_mapper=rep, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        variants = [  # (noc, workers per bank, pattern B, rounding, ne)
+            (ttnn.NOC.NOC_0, 4, 0, 0, 10), (ttnn.NOC.NOC_0, 4, 0, 1, 10), (ttnn.NOC.NOC_0, 4, 0, 0, 5),
+            (ttnn.NOC.NOC_0, 4, 0, 0, 1), (ttnn.NOC.NOC_0, 2, 0, 0, 10), (ttnn.NOC.NOC_0, 2, 0, 0, 5),
+        ]
+        if a.full_sweep:
+            variants += [(ttnn.NOC.NOC_1, 4, 0, 0, 10), (ttnn.NOC.NOC_0, 1, 0, 0, 10), (ttnn.NOC.NOC_0, 4, 1, 0, 10)]
+        for noc, per_bank, pb, rnd, ne in variants:
             cores = X.worker_cores(mesh, noc, per_bank)
-            print("RES cores", noc, per_bank, [[(c.x, c.y) for c in row] for row in cores], flush=True)
-            prog = X.build_program(w, route_t, x_t, out_t, cores, fmt=a.fmt, noc=noc, pattern_b=bool(pb))
-            key = f"{noc}/w{per_bank}" + ("/patternB" if pb else "")
-            ttnn.generic_op([w, route_t, x_t, out_t], prog)
+            prog = X.build_program(w, route_t, x_rt if rnd else x_t, out_t, cores, fmt=a.fmt, noc=noc,
+                                   pattern_b=bool(pb), act_round=bool(rnd), ne=ne)
+            key = f"{noc}/w{per_bank}" + ("/patternB" if pb else "") + ("/rnd" if rnd else "") + f"/ne{ne}"
+            ttnn.generic_op([w, route_t, x_rt if rnd else x_t, out_t], prog)
             ttnn.synchronize_device(mesh)
             outs = [ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out_t)]
-            results[key] = (outs, per_bank)
+            if ne == L.TOPK and not pb:
+                results[key] = (outs, per_bank)
             if a.time:
-                fn = lambda: ttnn.generic_op([w, route_t, x_t, out_t], prog)
+                xx = x_rt if rnd else x_t
+                fn = lambda: ttnn.generic_op([w, route_t, xx, out_t], prog)
                 fn()
                 ttnn.synchronize_device(mesh)
                 reps, iters = 20, 10
@@ -93,7 +111,7 @@ def main():
                 ttnn.synchronize_device(mesh)
                 us = (time.perf_counter() - t0) / (reps * iters) * 1e6
                 ttnn.release_trace(mesh, tid)
-                nbytes = L.TOPK * L.BANKS * L.expert_stride(a.fmt)
+                nbytes = ne * L.BANKS * L.expert_stride(a.fmt)
                 print(f"RES time {a.fmt} {key}: {us:.2f} us/op, {nbytes / 1e6:.2f} MB/chip -> {nbytes / us / 1e3:.1f} GB/s "
                       f"(floor {nbytes / 512e3:.1f} us)", flush=True)
     finally:
@@ -105,8 +123,6 @@ def main():
     with heartbeat("golden", every=30):
         gold = [X.golden_core_partials(w1s, w2s, wts, x.float(), chip) for chip in range(L.TP)]
     for noc, (outs, per_bank) in results.items():
-        if "patternB" in noc:
-            continue
         tot_g, tot_t = 0, 0
         nw = L.BANKS * per_bank
         for chip in range(L.TP):

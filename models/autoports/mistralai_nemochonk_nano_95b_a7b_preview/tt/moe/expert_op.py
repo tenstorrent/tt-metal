@@ -36,7 +36,7 @@ def worker_cores(mesh, noc=ttnn.NOC.NOC_0, per_bank=4):
     return out
 
 
-def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0, nbuf=3, pattern_b=False):
+def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0, nbuf=3, pattern_b=False, act_round=False):
     """cores[b] lists the bank's workers; with W workers per bank each owns U = 4 / W consecutive hidden tiles."""
     """w: weight tensor (uint32 rows, layout.py), route: uint32 [1, 32] DRAM, x: bf16 [1, 768] ROW_MAJOR DRAM,
     out: fp32 [32, 768] ROW_MAJOR DRAM. cores: worker_cores() output."""
@@ -85,6 +85,7 @@ def build_program(w, route, x, out, cores, fmt="bfp8", ne=10, noc=ttnn.NOC.NOC_0
                               compile_time_args=writer_ct, runtime_args=wr, config=writer_cfg),
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "test_expert_compute.cpp"), core_ranges=crs,
                               compile_time_args=compute_ct, runtime_args=cr,
+                              defines=[("NEMO_MOE_ACT_RND", "1")] if act_round else [],
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.LoFi,
                                                                   fp32_dest_acc_en=True)),
     ]
