@@ -380,6 +380,7 @@ class ProjectionPair:
                 + ([("NEMO_NEIGHBOR_X", str(share))] if share and name == "io" else [])
                 + ([("NEMO_ROTATE_W1", "1")] if rotate and name == "io" else [])
                 + ([("NEMO_AHEAD_X", "1")] if ahead and name in ("io", "ordered") else [])
+                + ([("NEMO_OVERLAP_X", "1")] if ahead and self.mode & (1 << 42) and name in ("io", "ordered") else [])
                 + (
                     [("NEMO_PAIR_PUBLISH", "1")]
                     if name == "io" and cached and sync.streaming and self.mode & 16777216

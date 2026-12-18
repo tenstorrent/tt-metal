@@ -42,8 +42,10 @@ void kernel_main() {
     const uint64_t notify = get_noc_addr(peer >> 16, peer & 65535, arrival);
 #ifdef NEMO_AHEAD_X
     static_assert(NEMO_NEIGHBOR_X == 2 && first == 0 && stop == 1);
+#ifndef NEMO_OVERLAP_X
     bool prefetched = false;
     const auto entry_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_arg_val<uint32_t>(sync)));
+#endif
 #endif
 #if defined(NEMO_ROTATE_W1) || defined(NEMO_AHEAD_X)
     constexpr uint32_t notifications = 5;  // four X blocks and a final read acknowledgment
@@ -177,7 +179,12 @@ void kernel_main() {
                         if (col && cb != 2) {
                             continue;
                         }
-#ifdef NEMO_AHEAD_X
+#ifdef NEMO_OVERLAP_X
+                        if (start && !col && step < 2) {
+                            // The previous panel has already filled both K0 and K1.
+                            continue;
+                        }
+#elif defined(NEMO_AHEAD_X)
                         if (!col && !step && prefetched) {
                             // This is the normal publication point. Never let
                             // early loads count towards the prior peer barrier.
@@ -248,6 +255,25 @@ void kernel_main() {
 #ifdef NEMO_AHEAD_X
                 const uint32_t next = start + 128;
                 const uint32_t required = next + 128 <= rows ? next / 64 + 2 : (rows + 63) / 64;
+#ifdef NEMO_OVERLAP_X
+                if (next < rows) {
+                    // Entry is at least 384 rows ahead of consumption. The
+                    // next pair is independent of this panel's output write.
+                    await_panel(sync, required);
+                    const uint32_t previous = next / 128 * notifications;
+                    noc_semaphore_wait_min(peer_ready, previous);
+                    cb_reserve_back(52, 3 * slices);
+                    fetch_x(next, index % 2, cache_base);
+                    cb_push_back(52, 3 * slices);
+                    noc_semaphore_inc(notify, 1);
+                    noc_async_atomic_barrier();
+                    cb_reserve_back(2, 3 * slices);
+                    noc_semaphore_wait_min(peer_ready, previous + 1);
+                    noc_async_read(get_noc_addr(peer >> 16, peer & 65535, cache_base), get_write_ptr(2), slices * 6144);
+                    noc_async_read_barrier();
+                    cb_push_back(2, 3 * slices);
+                }
+#else
                 if (next < rows && *entry_ready >= required && *peer_ready >= next / 128 * notifications) {
                     // The peer has finished all reads of the first slot. Its
                     // owner pops it directly after the final local multiply.
@@ -255,6 +281,7 @@ void kernel_main() {
                     fetch_x(next, index % 2, cache_base);
                     prefetched = true;
                 }
+#endif
 #endif
 #ifdef NEMO_ROTATE_W1
                 if (start + 128 < rows) {

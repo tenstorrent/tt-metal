@@ -35,7 +35,9 @@ void kernel_main() {
 #ifndef NEMO_CACHE_X
         cb_wait_front(2, m * 96);
 #endif
+#ifndef NEMO_OVERLAP_X
         cb_reserve_back(16, m * up);
+#endif
         for (uint32_t c = 0; c < up; c += columns_per_slice) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < 96; k += chunk) {
@@ -69,6 +71,11 @@ void kernel_main() {
                 cb_pop_front(w, chunk);
             }
             tile_regs_commit();
+#ifdef NEMO_OVERLAP_X
+            if (!c) {
+                cb_reserve_back(16, m * up);
+            }
+#endif
             tile_regs_wait();
             pack_untilize_dest<1, up>(16, m, c);
 #ifdef NEMO_PAIR_X
