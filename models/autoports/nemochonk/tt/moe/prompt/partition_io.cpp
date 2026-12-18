@@ -135,6 +135,20 @@ void kernel_main() {
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
+#if (MOE_READ_MODE & 1) && defined(MOE_PAYLOAD)
+        // Every row for a column is on the same peer. Set the header
+        // once for all face reads, then vary only the two L1 addresses.
+        const uint32_t dst_base = x_base + (g % slots_x) * 3 * bytes;
+        for (uint32_t j = 0; j < 3; ++j) {
+            noc_async_read_one_packet_set_state(remote(get_arg_val<uint32_t>(12 + j), column), 32);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t src = column + 64 * (entry[2 + i] / 10);
+                const uint32_t dst = dst_base + j * bytes + row_offset(i);
+                noc_async_read_one_packet_with_state(src, dst);
+                noc_async_read_one_packet_with_state(src + 32, dst + 512);
+            }
+        }
+#else
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t row = entry[2 + i] / 10;
             const uint32_t dst = x_base + (g % slots_x) * 3 * bytes + row_offset(i);
@@ -148,6 +162,7 @@ void kernel_main() {
                 noc_async_read_one_packet(src + 32, dst + j * bytes + 512, 32);
             }
         }
+#endif
         noc_async_read_barrier();
         publish(MOE_ASSEMBLE_UP ? 17 : 4, 0, bank);
     };

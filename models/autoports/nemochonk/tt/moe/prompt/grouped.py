@@ -22,6 +22,7 @@ class Pipeline:
     block = 0
     stages = 0
     packet_tiles = 4
+    read_mode = 0
     pack_rows = None  # use packed writes on the 32-row partition only
 
     @classmethod
@@ -74,6 +75,11 @@ def kernel(name, grid, config, ct, rt, moe=False, group_rows=None):
     return ttnn.KernelDescriptor(
         kernel_source=str((HERE / name).resolve()),
         defines=([("MOE_PAYLOAD", "1")] if moe else [])
+        + (
+            [("MOE_READ_MODE", str(Pipeline.read_mode))]
+            if name in {"partition_weights.cpp", "partition_io.cpp"}
+            else []
+        )
         + ([("MOE_PACKET_TILES", str(Pipeline.packet_tiles))] if name == "partition_weights.cpp" else [])
         + (
             [("NEMO_PROMPT_ACTIVATION", "1")]
