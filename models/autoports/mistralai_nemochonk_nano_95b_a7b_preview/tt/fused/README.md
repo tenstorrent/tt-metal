@@ -182,6 +182,19 @@ at 4 chips): dispatch, see "Dispatch gap" below. Per-sublayer programs leave the
 hub, GDP and tail phases: the fix is one program per block (mixer + FFN) with the streamers' rings deep enough to keep
 loading the next job's weights through those phases.
 
+## Whole step at B=16 (decode_b16diag, 9edcbb3, interim MQA, NCF_LOCAL_LANDINGS=1, StepTrace; us per program, start to next start)
+
+| kind | n | ctx 21 | row 0 at 32K | total ms (ctx 21) | floor |
+|---|---|---|---|---|---|
+| GDP mixer | 32 | 122.7 | 121.6 | 3.93 | 32.0 |
+| MoE FFN | 28 | 437.6 | 438.6 | 12.25 | 435.7 (123 distinct experts) |
+| MQA interim (pre + wo) | 8 | 391.9 + 160.3 | 611.9 + 160.4 | 4.42 | ~21 + KV |
+| dense FFN | 4 | 92.3 | 97.3 | 0.37 | 39.2 |
+| step | | 21.29 ms | 23.02 ms | | |
+
+16 distinct prompts (test_decode_step since 39eaaa1). Before it the test cycled 4 prompts over the rows (4 distinct
+route sets in step 1, fewer distinct experts): 17.2-17.4 ms then. NEMO_NPROMPTS=4 reproduces the old load (b16bisect).
+
 ## Dispatch gap between programs (tests/probe_dispatch.py, card, NOP programs back to back in a trace)
 
 | program shape | us per program beyond the kernel |
