@@ -40,6 +40,8 @@ def run(mesh, args):
     batch = args.batch
     model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
     for kind, layer in zip(model.pattern, model.layers):
+        if kind == "*" and args.schedule is not None:
+            layer.stage.batch_mode = args.schedule
         if kind == "M":
             layer.stage.compact = args.compact
             if not args.compact:
@@ -135,7 +137,11 @@ def run(mesh, args):
     rt.sync()
     traces = [rt.capture(step), rt.capture(lambda: (step(), sample()))]
     try:
-        for context in args.contexts:
+        # A position written in one sweep must not seed a later prefix.
+        # The opt-in diagnostic reproduces the old forward-only profiler's
+        # terminal KV write for comparison with archived route IDs.
+        contexts = args.contexts if args.legacy_tail else sorted(args.contexts, reverse=True)
+        for context in contexts:
             for name, trace in zip(("forward", "feedback"), traces):
                 prepare(context)
                 timing, series = measure(rt, trace, args.trials, args.steps)
@@ -163,6 +169,11 @@ def run(mesh, args):
                         assert torch.equal(read(tokens), expected), label
                         assert torch.equal(read(pos), end), label
                     report_substeps(label, model.pattern, torch.stack(samples))
+                if args.legacy_tail and name == "feedback":
+                    for _ in range(args.legacy_tail):
+                        rt.replay(traces[0])
+                    rt.sync()
+                    assert torch.equal(read(tokens), expected) and torch.equal(read(pos), end)
                 routes = routes_for(context, name == "feedback", expected)
                 assert routes.shape == (args.trials * args.steps, 28, batch, 10)
                 assert (routes >= 0).all() and (routes < 512).all() and (routes.sort().values.diff() > 0).all()
@@ -245,6 +256,14 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("folder", type=Path)
     p.add_argument("--cache", type=Path)
+    p.add_argument(
+        "--legacy-tail",
+        type=int,
+        default=0,
+        choices=(0, 5),
+        help="Restore the diagnostic terminal KV write from profiles before 20968ea2e45",
+    )
+    p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="B16 projection schedule override")
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)
