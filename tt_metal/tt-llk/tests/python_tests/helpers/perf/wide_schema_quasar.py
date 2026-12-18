@@ -80,6 +80,7 @@ DB_SCHEMA = [
     Column("chunk_base_mode", "string", True, "configuration"),
     Column("core_id", "int64", True, "configuration"),
     Column("data_copy_type", "string", True, "configuration"),
+    Column("dense_tiles", "bool", True, "configuration"),
     Column("dest_sync", "string", True, "configuration"),
     Column("dst_index", "int64", True, "configuration"),
     Column("dst_rounding", "string", True, "configuration"),
