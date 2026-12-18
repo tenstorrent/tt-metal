@@ -114,6 +114,10 @@ def _l1_rm(dev, cores, shard_hw, dtype=ttnn.bfloat16):
     return ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=mc)
 
 
+def full_q_only_skip(full):
+    return not full and os.environ.get("ATTN_QALL_SLIDING", "0") != "1"
+
+
 def _cb(idx, crs, ntiles, dtype=ttnn.bfloat16, tensor=None, offset=0, page=None):
     page = page or {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: KV_TILE}[dtype]
     fmt = ttnn.CBFormatDescriptor(
@@ -331,7 +335,8 @@ class AttnStage:
         assert th in (2, 4, 8, 16) and 1 <= B <= th
         assert (HDT // RPH + 2) * 64 <= RB_MAX
         qmax = int(os.environ.get("ATTN_QALL_B", str(QALL_B)))
-        qall = self.arena.buffer_address() + OFF_QALL if B <= min(qmax, QALL_B) else 0
+        # measured: full b1 4K 42 -> 38 us; sliding (2 q heads per core) 22.7 -> 23.5 us, so full layers only
+        qall = self.arena.buffer_address() + OFF_QALL if (not full_q_only_skip(full)) and B <= min(qmax, QALL_B) else 0
         assert k_cache.shape[1] == G and k_cache.shape[-1] == gm["hd"] and k_cache.shape[2] % 32 == 0
         BST = k_cache.shape[2] // 32  # tile rows per KV block
         assert page_table.memory_config().buffer_type == ttnn.BufferType.DRAM
