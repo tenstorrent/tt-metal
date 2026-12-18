@@ -10,6 +10,7 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, gdp, snapshot_path, write
+from ..dispatch import DEFAULT_RING_KIB, worker_l1_size
 from ..mixer import Mixer
 from ..probe import traced_us
 from ..runtime import Runtime
@@ -145,7 +146,12 @@ def main():
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4),
+        trace_region_size=64000000,
+        l1_small_size=24576,
+        worker_l1_size=worker_l1_size(DEFAULT_RING_KIB),
+    )
     try:
         check(mesh, ckpt, args.layer, args.rows, args.mode, args.piece, args.piece_mode, args.profile)
     finally:
