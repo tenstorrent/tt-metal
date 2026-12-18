@@ -142,6 +142,7 @@ def measure(folder, users=1, length=128, outputs=128):
                 "pack_mixed",
                 "bfp8_w1",
                 "batch_bfp8_w1",
+                "bfp8_shared_layers",
             )
             if k in r
         },

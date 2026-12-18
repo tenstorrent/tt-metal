@@ -77,6 +77,20 @@ class TestGrading(unittest.TestCase):
         self.assertAlmostEqual(control["decode_ms"] - native["decode_ms"], 0.16128)
         self.assertAlmostEqual(control["ttft_lower_s"] - native["ttft_lower_s"], 0.00016128)
 
+        point = dict(
+            users=1,
+            length=128,
+            outputs=128,
+            mean_step_ms=8,
+            mean_ttft_s=0.07,
+            bfp8_w1=True,
+            batch_bfp8_w1=True,
+            bfp8_shared_layers=24,
+        )
+        protected = report(point, self.limits)["floor"]
+        self.assertAlmostEqual(control["decode_ms"] - protected["decode_ms"], 0.13824)
+        self.assertAlmostEqual(control["ttft_lower_s"] - protected["ttft_lower_s"], 0.00013824)
+
     def test_split_expert_bytes(self):
         from .. import floors
 

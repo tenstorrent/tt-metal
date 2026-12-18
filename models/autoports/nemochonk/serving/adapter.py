@@ -8,7 +8,30 @@ from pathlib import Path
 
 import torch
 
+from .. import floors
 from ..tt.cache_size import CacheSize, default_tokens
+from ..tt.dispatch import SENSITIVE_W1
+
+# Match the split expert trials. VC overrides only apply at 512 rows and above.
+DUAL_PHASES = 2
+DUAL_BALANCE = 0
+DUAL_VC = "one"
+
+
+def verify_shared(model, mode, protected):
+    count = 0
+    # E belongs to the preceding mixer in the checkpoint. Match the
+    # index supplied to MoE by Model, one below the execution index.
+    for i, (kind, layer) in enumerate(zip(model.pattern, model.layers, strict=True), start=-1):
+        if kind != "E":
+            continue
+        native = bool(mode) and not (protected and i in SENSITIVE_W1)
+        if (layer.short_w1 is not None, layer.batch_native_w1) != (native, native and mode == 2):
+            raise ValueError(f"Incorrect shared W1 layout at layer {i}")
+        count += native
+    if count != floors.MOE - len(SENSITIVE_W1) * protected:
+        raise ValueError("Incomplete shared W1 layer coverage")
+    print("Verified native shared W1 layers", count, "mode", mode, flush=True)
 
 
 def split_experts(model, moe, pipeline, prompt, *, bf16_million):
@@ -25,7 +48,9 @@ def split_experts(model, moe, pipeline, prompt, *, bf16_million):
         raise ValueError("Split prefill needs 32-row partition groups and four projection panels")
     model.bf16_million = bf16_million
     moe.dual = True
-    moe.dual_phases = pipeline.phases = 2
+    moe.dual_phases = pipeline.phases = DUAL_PHASES
+    pipeline.balance = DUAL_BALANCE
+    pipeline.expert_vc = DUAL_VC
     moe.fast_dual = pipeline.fast_dual = True
 
 
@@ -123,6 +148,8 @@ class NemoChonkForCausalLM:
             **({"device_penalties": True} if cls.model_capabilities["supports_device_penalties"] else {}),
             **({"cache_dir": Path(cache_dir)} if cache_dir else {}),
         )
+        if os.getenv("NEMO_STANDIN") != "1" and (mode := int(os.getenv("NEMO_BFP8_W1", "0"))):
+            verify_shared(generator.model, mode, os.getenv("NEMO_PROTECT_SHARED") == "1")
         if use_shadow:
             shadow.verify(generator.model, Prefill)
             print(

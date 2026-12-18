@@ -370,6 +370,7 @@ def main():
     )
     p.add_argument("--networks", type=int, nargs="+", choices=range(4), default=[Pipeline.networks])
     p.add_argument("--balance", type=int, nargs="+", choices=range(17), default=[Pipeline.balance])
+    p.add_argument("--normalize-half", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.normalize_half)])
     p.add_argument("--expand-rows", type=int, nargs="+", choices=(0, 32, 64), default=[Prompt.expand_rows])
     p.add_argument("--pair-tail", type=int, choices=(0, 1), nargs="+", default=[int(Prompt.pair_tail)])
     p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
@@ -394,6 +395,8 @@ def main():
         or a.fast_dual != [1]
     ):
         p.error("Use --fourth-start 0 384 with --rows 4096 --dual --fast-dual 1 --phases 2 --balance 0")
+    if any(a.normalize_half) and (a.normalize_half[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
+        p.error("Use --normalize-half 0 1 on complete 2048 or 4096 row windows")
     if any(a.shared_ahead) and (a.shared_ahead[0] or set(a.rows) - {2048, 4096} or a.compare_prompt):
         p.error("Use --shared-ahead 0 1 2 3 with packed shared projections at 2048 or 4096 rows")
     if a.expert_vc != ["inherit"] and (a.expert_vc[0] != "inherit" or min(a.rows) < 512 or any(a.read_mode)):
@@ -464,6 +467,7 @@ def main():
                     routing,
                     diagonals,
                     expand_rows,
+                    normalize_half,
                     gate_readers,
                     planner,
                     packet_tiles,
@@ -506,6 +510,7 @@ def main():
                     a.routing,
                     a.diagonals,
                     a.expand_rows,
+                    a.normalize_half,
                     a.gate_readers,
                     a.planner,
                     a.packet_tiles,
@@ -590,6 +595,8 @@ def main():
                     print("routing", routing, flush=True)
                     Prompt.diagonals = diagonals
                     print("diagonals", diagonals, flush=True)
+                    Prompt.normalize_half = bool(normalize_half)
+                    print("normalize half", normalize_half, flush=True)
                     Prompt.expand_rows = expand_rows
                     print("expand rows", expand_rows, flush=True)
                     Prompt.gate_readers = gate_readers

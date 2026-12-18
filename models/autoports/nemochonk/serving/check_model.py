@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ from urllib.request import Request, urlopen
 
 import torch
 
-from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, service_options
+from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, service_options, shared_environment
 from .check_server import server
 from .launch import NAME, interleave_options, sampling_options
 from .sweep import flags
@@ -190,6 +191,7 @@ def main():
                 *(["--cache", str(args.cache)] if args.cache else []),
             ],
             check=True,
+            env=dict(os.environ, **shared_environment(args)),
         )
     direct = json.loads(args.compare.read_text()) if args.compare else None
     if args.base:

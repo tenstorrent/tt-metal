@@ -19,6 +19,8 @@ if W1_MODE not in ("0", "1", "2"):
     raise ValueError("NEMO_BFP8_W1 must be 0, 1, or 2")
 BFP8_W1 = W1_MODE != "0"
 BATCH_BFP8_W1 = W1_MODE == "2"
+# Highest isolated shared W1 residual errors on fixed short inputs.
+SENSITIVE_W1 = frozenset((45, 32, 36, 41))
 DEFAULT_TRACE_BYTES = 64_000_000
 INTERMEDIATE_TRACE_BYTES = 16_000_000
 PACKED_TRACE_BYTES = 96_000_000
@@ -37,8 +39,27 @@ def prompt_buckets(*, prefill_256=False, prefill_1024=False, prefill_4096=False)
     return tuple(sizes)
 
 
+def shared_environment(args):
+    if args.protect_shared and not args.shared_w1:
+        raise ValueError("--protect-shared requires --shared-w1 1 or 2")
+    return dict(NEMO_BFP8_W1=str(args.shared_w1), NEMO_PROTECT_SHARED=str(int(args.protect_shared)))
+
+
 def service_options(parser):
     page_option(parser)
+    parser.add_argument(
+        "--shared-w1",
+        type=int,
+        choices=(0, 1, 2),
+        default=int(W1_MODE),
+        help="Shared expert W1. Use 0 for BF16, 1 for native BFP8_B at B1, 2 for native BFP8_B at all decode sizes. Both BFP8 modes round prompt weights.",
+    )
+    parser.add_argument(
+        "--protect-shared",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Preserve the four most sensitive shared expert W1 matrices in BF16.",
+    )
     parser.add_argument(
         "--prefill-256",
         action=argparse.BooleanOptionalAction,

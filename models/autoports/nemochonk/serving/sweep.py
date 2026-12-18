@@ -15,8 +15,9 @@ from urllib.request import Request, urlopen
 
 import torch
 
+from .. import floors
 from ..eval.common import collect_metrics, counter_delta
-from ..tt.dispatch import BATCH_BFP8_W1, BFP8_W1, HEAD_PRECISION, ring_option, service_options
+from ..tt.dispatch import HEAD_PRECISION, SENSITIVE_W1, W1_MODE, ring_option, service_options
 from . import shadow
 from .check_server import server
 from .launch import NAME, interleave_options, options, sampling_options
@@ -39,8 +40,22 @@ def settings(parser, *, users=1, context=None):
     parser.add_argument("--ready-timeout", type=int, default=1800)
 
 
+def shared_metadata(args):
+    # The worker reads its environment at import. CLI overrides can differ
+    # from the environment of the client collecting the timing samples.
+    mode = getattr(args, "shared_w1", int(W1_MODE))
+    protected = bool(getattr(args, "protect_shared", False))
+    return dict(
+        shared_w1=mode,
+        protect_shared=protected,
+        bfp8_w1=mode != 0,
+        batch_bfp8_w1=mode == 2,
+        bfp8_shared_layers=(floors.MOE - len(SENSITIVE_W1) * protected) if mode else 0,
+    )
+
+
 def flags(args):
-    result = []
+    result = ["--shared-w1", str(getattr(args, "shared_w1", int(W1_MODE)))]
     if getattr(args, "page_order", None):
         result.extend(["--page-order", args.page_order])
     if getattr(args, "no_parser_cache", False):
@@ -66,7 +81,7 @@ def flags(args):
         value = getattr(args, key)
         if value is not None:
             result.extend(["--" + key.replace("_", "-"), str(value)])
-    for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v"):
+    for key in ("pack_gdp", "pack_mixed", "dual", "bf16_million", "shadow_v", "protect_shared"):
         value = getattr(args, key, None)
         if value is not None:
             result.append(("--" if value else "--no-") + key.replace("_", "-"))
@@ -261,8 +276,7 @@ def run(base, args, stats, ids):
                 users=users,
                 context=args.context,
                 head_precision=HEAD_PRECISION,
-                bfp8_w1=BFP8_W1,
-                batch_bfp8_w1=BATCH_BFP8_W1,
+                **shared_metadata(args),
                 stats_offset=offset,
                 kv_tokens=args.kv_tokens,
                 capacity=args.users,

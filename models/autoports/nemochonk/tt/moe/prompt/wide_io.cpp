@@ -295,13 +295,24 @@ void kernel_main() {
             noc_async_write(get_read_ptr(15), normed.get_noc_addr(row), 2048);
             noc_async_write_barrier();
             cb_pop_front(15, 1);
+#ifdef NEMO_NORMALIZE_HALF
+            // No helper can return to this semaphore until all 16
+            // expansion workers have consumed both halves. Keep the
+            // two halves independent when one helper is late.
+            static_assert(panel == 128 && rows % panel == 0 && helpers == 16);
+            if (row == base + 48 + first) {
+                notify(shared, shared_workers, 6);
+            }
+#endif
         }
         if (first == 1) {
             if constexpr (panel == 128) {
                 events::stamp(8 + base / (rows > 2048 ? 256 : panel));
             }
         }
-#ifdef NEMO_PAIR_TAIL
+#ifdef NEMO_NORMALIZE_HALF
+        notify(shared, shared_workers, 7);
+#elif defined(NEMO_PAIR_TAIL)
         notify(shared, shared_workers, 6 + slot);
 #else
         notify(shared, shared_workers, 6);

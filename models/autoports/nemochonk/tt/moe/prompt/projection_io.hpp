@@ -240,8 +240,19 @@ void run() {
                 await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
             }
 #endif
-            if (pass == 2 && start % NEMO_MOE_WINDOW == 0) {
-#ifdef NEMO_PAIR_TAIL
+#ifdef NEMO_NORMALIZE_HALF
+            constexpr uint32_t norm_rows = 64;
+            static_assert(NEMO_MOE_WINDOW == 2 * norm_rows && blocks == 1 && batch % NEMO_MOE_WINDOW == 0);
+#else
+            constexpr uint32_t norm_rows = NEMO_MOE_WINDOW;
+#endif
+            if (pass == 2 && start % norm_rows == 0) {
+#ifdef NEMO_NORMALIZE_HALF
+                const uint32_t id = sem + (start / norm_rows) % 2;
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)),
+                    (1 + start / NEMO_MOE_WINDOW) * helpers);
+#elif defined(NEMO_PAIR_TAIL)
                 const auto norm = sem + start / NEMO_MOE_WINDOW % 2;
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(norm)), (1 + start / 256) * helpers);
@@ -364,7 +375,7 @@ void run() {
                 // CB25 is free once tilize has consumed this stripe. CB30
                 // can hold all six W2 or expansion outputs while the next
                 // read runs. Never prefetch across a normalization fence.
-                const uint32_t panel_rows = pass == 1 ? batch : NEMO_MOE_WINDOW;
+                const uint32_t panel_rows = pass == 1 ? batch : norm_rows;
                 const bool ahead = (pass & NEMO_SHARED_AHEAD) != 0;
                 if (!ahead || start % panel_rows == 0) {
                     load_stripe(start);

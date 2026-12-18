@@ -32,6 +32,24 @@ class SpecSweep(unittest.TestCase):
                 self.assertLessEqual(row["minimum_kv_bytes_per_chip"], profile["kv_bytes_per_chip"])
                 self.assertLessEqual(row["length"] + row["outputs"], profile["context"])
 
+    def test_shared_layout(self):
+        from .adapter import verify_shared
+
+        model = SimpleNamespace(pattern="M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-")
+        for mode in (1, 2):
+            for protected in (False, True):
+                model.layers = []
+                for i in range(len(model.pattern)):
+                    native = not (protected and i in (33, 37, 42, 46))
+                    model.layers.append(
+                        SimpleNamespace(short_w1=object() if native else None, batch_native_w1=native and mode == 2)
+                    )
+                verify_shared(model, mode, protected)
+                with self.assertRaisesRegex(ValueError, "layer 32"):
+                    verify_shared(model, mode, not protected)
+                with self.assertRaisesRegex(ValueError, "layer 5"):
+                    verify_shared(model, 3 - mode, protected)
+
     def test_dual_layout(self):
         from ..tt.cache_size import CacheSize
         from .adapter import split_experts, verify_split
@@ -42,7 +60,7 @@ class SpecSweep(unittest.TestCase):
         prompt = SimpleNamespace(projection_ahead=4)
         split_experts(model, moe, pipe, prompt, bf16_million=True)
         self.assertTrue(model.bf16_million and moe.dual and moe.fast_dual and pipe.fast_dual)
-        self.assertEqual((moe.dual_phases, pipe.phases), (2, 2))
+        self.assertEqual((moe.dual_phases, pipe.phases, pipe.balance, pipe.expert_vc), (2, 2, 0, "one"))
         model.pattern = "E" * 28 + "*" * 8
         model.layers = [SimpleNamespace(dual=True, input_groups=True) for _ in model.pattern]
         for bf16 in (False, True):
@@ -114,6 +132,9 @@ class SpecSweep(unittest.TestCase):
         ):
             spec_sweep.main()
         profile = json.loads(stream.getvalue())
+        self.assertEqual(
+            profile["split_experts"], dict(balance=0, phases=2, decode_phases=2, source_only=True, expert_vc="one")
+        )
         self.assertEqual(profile["kv_bytes_per_chip"], 1048608 * 10240)
         self.assertEqual(profile["points"][0]["minimum_kv_bytes_per_chip"], profile["kv_bytes_per_chip"])
         self.assertEqual((profile["expert_tile_bytes"], profile["kv_precision"]), (896, "BF16"))

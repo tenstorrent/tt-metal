@@ -1,4 +1,4 @@
-Current item: Measure all four expert lanes and their shared buffer offsets | Started 2026-12-18T18:27:16Z | Next: Choose start from the last W2 and shared arrivals | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Overlap latent normalization with the first half of expansion | Started 2026-12-18T18:28:49Z | Next: Test two half-window signals and four expert pipelines | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1718,3 +1718,9 @@ Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to
 18:25 UTC. 1797618247 experimental row matmul failed JIT with unused-local-typedefs at compute.cpp:628. Reset by watchdog. Keep the LeftOperand typedef in its non-row branch. Estimate 0.02 h, implementation 0.01 h. CPU suite 169 tests and 7 image mapping tests passed. Check L1 addresses under combined core ranges, estimate 0.06 h.
 
 18:27 UTC. Audit 0.03 h. The 120864 B plan ends with a 32 B alignment gap. Revised predicted high water 713024/735552 B, CB24 offset 120896, CB16 426176 for both. Both matrices use the same ring offset. Assert these layout properties at runtime with profile enabled. All eight extra W2 lanes count toward last arrival on each rank. Estimate 0.04 h, instrumentation 0.02 h. Attention loader relocation, estimate 0.1 h, savings bound 0.2–1.2 µs/query on long prefixes. Verified all 364 placements on CPU.
+
+### Latent normalization by half window
+
+18:28 UTC. In 1797617535 L27 at 4096, receiving 128 tokens through normalization cost 20–23 µs. Expansion of each 64-row half then costs ~32 µs, the first overlapping with no other critical work. Release the first 64 normalized rows while the second half normalizes. Same DRAM traffic, projection arithmetic and residual order. New raw ceiling 10–11 µs per full 128 rows, 320–352 µs per layer or 72–79 ms over the 32768 prompt. Final release still limited by the last 4–5 routed reductions. Expect 20–80 µs per layer at three expert lanes, ~200 µs if the fourth lane works. Allocate different semaphores to the two halves and prevent prefetch across either boundary. Estimate 0.11 h plus 0.04 h tests. Attention split loaders 1797618376 all 48 exact, index 21.96→20.06 µs, wall 28.39→27.48. Leave off pending striped results (18.04 µs index).
+
+18:30 UTC. Half-window code 0.016 h, with two non-overlapping counters and no cross-boundary prefetch. Shared W1 setup now explicit in the direct and served qualification commands. Estimate 0.17 h, see serving/notes.md. Report launch metadata, protected layer count, and source layout. Align split launch settings with 1797617933. 1797618487 L0/L70 mixer at 85.880/85.850 µs, no schedule change yet.

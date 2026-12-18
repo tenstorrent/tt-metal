@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from . import floors
+from .serving import shadow
 from .tt.cache_size import CacheSize
 from .tt.route_observer import ARTIFACT
 
@@ -56,7 +57,7 @@ def contribution(point, batch, step, route):
     if len(context) != count or min(context) != step["context_min"] or max(context) != step["context_max"]:
         raise ValueError("Context history disagrees with step")
     length = (point["context"] + 1023) // 1024 * 1024
-    compact = CacheSize(point["kv_tokens"], point["capacity"]).compact
+    compact = CacheSize(point["kv_tokens"], point["capacity"], bf16_million=point.get("bf16_million", False)).compact
     # Mirror the automatic index mode in tt.attention. Heads partition
     # both index and attention, while owners partition only index scoring.
     grouped = 4096 <= length <= 262144 and batch >= 4
@@ -65,14 +66,22 @@ def contribution(point, batch, step, route):
     full_head = {"bf16": 0, "bfp8": 65536, "mixed": 216 * 32 * 8}[point["head_precision"]]
     kv_bytes = 17 / 16 if compact else 2
     native = point.get("bfp8_w1" if batch == 1 else "batch_bfp8_w1", False)
-    shared = floors.MOE if native else 0
-    parts = floors.decode(route[None], 0, bfp8_vocab=full_head, bfp8_shared_layers=shared)
+    shared = point.get("bfp8_shared_layers", floors.MOE) if native else 0
+    expert_bytes = (896 if point.get("dual") else 1088) / 1024
+    parts = floors.decode(
+        route[None],
+        0,
+        expert_bytes=expert_bytes,
+        bfp8_vocab=full_head,
+        bfp8_shared_layers=shared,
+        bfp8_gdp_columns=point.get("bfp8_gdp_columns", shadow.columns() if point.get("shadow_v") else 0),
+    )
     for c in context:
         shards = 4 if heads or owners or (batch == 1 and length >= 262144 and c >= 65535) else 1
         parts["DSA KV"] += floors.DSA * min(c, 2047) * 512 * kv_bytes / (4 if heads else 1)
         if c >= 2048:
             parts["indexer keys"] += c * floors.DSA * 128 * 2 / shards
-    unions = parts["routed FFN"] / (floors.MOE * floors.EXPERT * 17 / 16)
+    unions = parts["routed FFN"] / (floors.MOE * floors.EXPERT * expert_bytes)
     return unions, 1000 * sum(parts.values()) / floors.BANDWIDTH
 
 

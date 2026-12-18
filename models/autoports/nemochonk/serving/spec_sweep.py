@@ -9,11 +9,12 @@ from pathlib import Path
 import torch
 
 from ..tt.cache_size import BLOCK, SNAPSHOT_BYTES, CacheSize
-from ..tt.dispatch import ring_option, service_options
+from ..tt.dispatch import SENSITIVE_W1, ring_option, service_options
 from . import shadow
+from .adapter import DUAL_BALANCE, DUAL_PHASES, DUAL_VC
 from .check_server import server
 from .launch import SPEC, interleave_options, options, sampling_options
-from .sweep import enable_routing, finish_routing, flags, run
+from .sweep import enable_routing, finish_routing, flags, run, shared_metadata
 
 OUTPUTS = 128
 LIMIT = 1048576
@@ -155,6 +156,17 @@ def main():
     if args.chunk < args.users or args.chunk % BLOCK or min(args.timeout, args.ready_timeout) <= 0:
         p.error("Use a whole-page chunk covering all slots and positive timeouts")
     launch = flags(args)
+    profile.update(shared_metadata(args))
+    if args.protect_shared:
+        profile["protected_shared_layers"] = sorted(SENSITIVE_W1)
+    if args.dual:
+        profile["split_experts"] = dict(
+            balance=DUAL_BALANCE,
+            phases=DUAL_PHASES,
+            decode_phases=DUAL_PHASES,
+            source_only=True,
+            expert_vc=DUAL_VC,
+        )
     profile.update(flags=launch, timeout=args.timeout, coalesce_ms=args.coalesce_ms)
     print(json.dumps(profile), flush=True)
     if args.dry_run:

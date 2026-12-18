@@ -49,6 +49,24 @@ class TestServedRoutes(unittest.TestCase):
         saving = floors.MOE * 3072 * 4096 // 4 * (2 - 17 / 16)
         self.assertAlmostEqual(cost - reduced, 1000 * saving / floors.BANDWIDTH)
 
+        protected = dict(native, bfp8_shared_layers=24)
+        self.assertAlmostEqual(cost - contribution(protected, 16, step, routes)[1], 0.13824)
+        split = dict(protected, dual=True, shadow_v=True, bfp8_gdp_columns=104284)
+        self.assertEqual(contribution(split, 16, step, routes)[0], hits)
+        expected = floors.decode(
+            routes[None],
+            32768,
+            expert_bytes=896 / 1024,
+            index_shards=4,
+            kv_shards=4,
+            bfp8_vocab=65536,
+            bfp8_shared_layers=24,
+            bfp8_gdp_columns=104284,
+        )
+        self.assertAlmostEqual(
+            contribution(split, 16, step, routes)[1], 1000 * sum(expected.values()) / floors.BANDWIDTH
+        )
+
     def test_ignore_inactive_warmup_and_flush(self):
         with tempfile.TemporaryDirectory() as name:
             job = Path(name)

@@ -17,6 +17,51 @@ from .sweep import flags, settings
 
 
 class TestDispatch(unittest.TestCase):
+    def test_shared_w1(self):
+        from ..tt.dispatch import W1_MODE
+        from . import check_model, spec_sweep
+        from .sweep import shared_metadata
+
+        self.assertEqual(options([]).shared_w1, int(W1_MODE))
+        for mode, protect in ((0, False), (1, False), (1, True), (2, False), (2, True)):
+            extra = ["--shared-w1", str(mode), "--protect-shared" if protect else "--no-protect-shared"]
+            with (
+                self.subTest(mode=mode),
+                patch("sys.argv", ["spec_sweep", "goldens", "--dry-run", *extra]),
+                patch("builtins.print") as out,
+            ):
+                spec_sweep.main()
+                profile = json.loads(out.call_args.args[0])
+                argv = profile["flags"]
+                self.assertEqual(argv.count("--shared-w1"), 1)
+                self.assertEqual(profile.get("protected_shared_layers", []), [32, 36, 41, 45] if protect else [])
+                args = options(argv)
+                with TemporaryDirectory() as temp:
+                    env, _ = command(args, temp)
+                self.assertEqual(env["NEMO_BFP8_W1"], str(mode))
+                self.assertEqual(env["NEMO_PROTECT_SHARED"], str(int(protect)))
+                expected = dict(
+                    shared_w1=mode,
+                    protect_shared=protect,
+                    bfp8_w1=mode > 0,
+                    batch_bfp8_w1=mode == 2,
+                    bfp8_shared_layers=24 if protect else (28 if mode else 0),
+                )
+                self.assertEqual(shared_metadata(args), expected)
+                self.assertEqual({k: profile[k] for k in expected}, expected)
+                with (
+                    patch("sys.argv", ["check_model", "goldens", "--direct", *extra]),
+                    patch.object(check_model.torch, "set_num_threads"),
+                    patch.object(check_model.subprocess, "run", side_effect=StopIteration) as direct,
+                    self.assertRaises(StopIteration),
+                ):
+                    check_model.main()
+                self.assertEqual(direct.call_args.kwargs["env"]["NEMO_BFP8_W1"], str(mode))
+
+                self.assertEqual(direct.call_args.kwargs["env"]["NEMO_PROTECT_SHARED"], str(int(protect)))
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            options(["--shared-w1", "0", "--protect-shared"])
+
     def test_optional_256(self):
         from ..tt.dispatch import prompt_buckets
 
@@ -485,6 +530,9 @@ class TestDispatch(unittest.TestCase):
                 self.assertEqual(flags.count(name), 1)
             self.assertEqual("--log-token-ids" in flags, task in ("swe-short", "swe-easy", "swe-hard"))
             return options(flags)
+
+        self.assertEqual(capture("gpqa198", "--shared-w1", "2").shared_w1, 2)
+        self.assertEqual(capture("swe100", "--shared-w1", "0").shared_w1, 0)
 
         for task in ("swe-easy", "swe-hard", "swe-short", "swe10", "swe100", "gpqa10", "gpqa198", "probe"):
             with self.subTest(task=task):

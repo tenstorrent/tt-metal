@@ -86,6 +86,7 @@ def roofline(
     compact=False,
     head_precision="bf16",
     bfp8_w1=False,
+    bfp8_shared_layers=None,
     dual=False,
     shadow_v=False,
     chunk=None,
@@ -100,24 +101,26 @@ def roofline(
     decode_shards = 4 if capacity >= 262144 and length >= 65535 else 1
     vocab = {"bf16": 0, "bfp8": 65536, "mixed": 216 * 32 * 8}[head_precision]
     expert_bytes = (896 if dual else 1088) / 1024
+    if bfp8_shared_layers is None:
+        bfp8_shared_layers = floors.MOE if bfp8_w1 else 0
     parts = floors.decode(
         ids,
         length,
         expert_bytes=expert_bytes,
         bfp8_vocab=vocab,
+        bfp8_shared_layers=bfp8_shared_layers,
         bfp8_gdp_columns=shadow.columns() if shadow_v else 0,
         cache_bytes=17 / 16 if compact else 2,
         index_shards=decode_shards,
     )
-    # The prompt reader consumes the BF16 shadow. Only B1 decode
-    # transfers native BFP8_B W1. Keep the full fixed prompt cost below.
-    saving = floors.MOE * floors.H * 4096 // floors.TP * (2 - 17 / 16) if bfp8_w1 else 0
-    step = (sum(parts.values()) - saving) / floors.BANDWIDTH
+    step = sum(parts.values()) / floors.BANDWIDTH
     fpu = sum(floors.prefill(length, index_shards=prefill_shards).values())
     # Account for one read of the projection and norm weights per prompt.
     fixed = sum(
         n for name, n in parts.items() if name not in {"routed FFN", "GDP state", "DSA KV", "indexer keys", "embedding"}
     )
+    # Both native W1 modes read rounded BF16 shadows during prefill.
+    fixed += 2 * floors.PROJECTIONS["shared FFN"] - parts["shared FFN"]
     fixed += 2 * floors.H * length // floors.TP
     if shadow_v:
         # The 38-reader prompt path serves some columns from BF16 shadows.
@@ -174,6 +177,7 @@ def report(row, limits, hits=None):
         compact=compact,
         head_precision=row.get("head_precision", "bf16"),
         bfp8_w1=row.get("bfp8_w1", False),
+        bfp8_shared_layers=row.get("bfp8_shared_layers"),
         dual=row.get("dual", False),
         shadow_v=row.get("shadow_v", False),
         chunk=row.get("chunk"),

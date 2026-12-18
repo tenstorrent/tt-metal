@@ -1328,3 +1328,27 @@ or the page table are reloaded. CPU checks cover the five layouts,
 first and subsequent owners, final and null IDs, reversed and shuffled
 pages, noncontiguous views, zero padding, page-only reloads and no table
 lookup or upload on a resident step. 115 tests passed with TT disabled.
+
+## Shared W1 and split experts in HTTP comparisons
+
+Estimated 0.15 agent hours, actual 0.13 through CPU checks. The
+`--shared-w1` option selects 0 for BF16, 1 for native BFP8_B decode
+at B1 or 2 for native reads at all decode batch sizes. Both reduced
+modes use BF16 prefill copies rounded to BFP8_B. CLI choices override
+`NEMO_BFP8_W1` in both the direct comparison and the vLLM worker.
+`--protect-shared` keeps checkpoint layers 32, 36, 41 and 45 in BF16
+including their prompt weights. These are execution positions 33, 37,
+42 and 46 in the hybrid layer pattern. The adapter checks each native
+weight and the batched reader setting before warmup. The useful read
+floor at 512 GB/s drops by 0.16128 ms per native decode step for 28
+layers or 0.13824 ms for 24 layers. Prompt read bytes stay constant.
+
+`--dual` selects the separate lossless split expert format. Match
+1797617933 with two phases on decode and prefill, source-only changes,
+balance 0 at all sizes and VC one from 512 rows up. Check
+`serving.spec_sweep GOLDENS --dry-run` with the selected flags before
+measurement. Both the per-point and concurrent HTTP accounting handle
+the shared W1 modes. The concurrent report also counts actual split
+expert bytes, shadow GDP columns and BF16 million-token KV when selected.
+123 CPU checks passed under the default environment and with
+`NEMO_BFP8_W1=2`. A served run is still needed to qualify each choice.

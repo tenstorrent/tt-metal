@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from ..tt.cache_size import CacheSize, prefix_features
-from ..tt.dispatch import resolve_service, ring_option, service_options, worker_l1_size
+from ..tt.dispatch import resolve_service, ring_option, service_options, shared_environment, worker_l1_size
 from ..tt.page_order import check_order
 
 BASE = Path(__file__).resolve().parent
@@ -128,6 +128,9 @@ def options(argv=None):
         parser.error("users must be in [1,16] and context in [32,1048576]")
     try:
         resolve_service(args)
+        shared_environment(args)
+        if args.protect_shared and args.standin:
+            raise ValueError("--protect-shared requires the real model")
         check_order(args.page_order, args.users, args.context)
         if args.page_order and args.standin:
             raise ValueError("Page ordering requires the full model")
@@ -227,6 +230,7 @@ def command(args, directory):
         "HF_HUB_OFFLINE": "1",
         "HF_HOME": str(HF.resolve()),
         "NEMO_MODEL_PATH": str(model),
+        **shared_environment(args),
         "NEMO_PAGE_ORDER": args.page_order or "",
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_DEVICE_PENALTIES": str(int(args.device_penalties)),

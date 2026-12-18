@@ -33,6 +33,7 @@ class Prompt:
     pipeline_input = None
     profile_stalls = False
     pair_tail = False
+    normalize_half = False
     expand_rows = None
     pull_rows = 8
     gate_panels = True
@@ -745,6 +746,12 @@ class Prompt:
                 if role(k) in {"plan.cpp", "exchange.cpp", "weights.cpp", "pull.cpp", "wide_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_MOE_LARGE", "1")]
         pair_tail = self.pair_tail and self.rows > 512
+        if self.normalize_half:
+            assert self.rows in (2048, 4096) and window == 128 and self.expand_rows and self.h == 16
+            assert self.stage_shared and not (self.split_shared or self.diagonals or pair_tail)
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "wide_io.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_NORMALIZE_HALF", "1")]
         if self.expand_rows:
             assert self.expand_rows in (32, 64) and window == 128 and not pair_tail
             assert self.paired_shared and self.overlap_sum and tail and self.parallel
