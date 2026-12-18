@@ -1,0 +1,127 @@
+{
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_add.py::test_add[embeddings_188-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_bcast.py::test_bcast[bert_model_85-device_params0]": [
+"passed",
+"",
+"ttnn.bcast"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_embedding.py::test_embedding[embeddings_165-device_params0]": [
+"passed",
+"",
+"ttnn.embedding"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_embedding.py::test_embedding[embeddings_178-device_params0]": [
+"passed",
+"",
+"ttnn.embedding"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_embedding.py::test_embedding[embeddings_195-device_params0]": [
+"passed",
+"",
+"ttnn.embedding"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_gelu.py::test_gelu[custom_matmuls_123-device_params0]": [
+"passed",
+"",
+"ttnn.gelu"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_layer_norm.py::test_layer_norm[bert_encoder_189-device_params0]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_layer_norm.py::test_layer_norm[embeddings_225-device_params0]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_linear.py::test_linear[custom_matmuls_111-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_linear.py::test_linear[custom_matmuls_146-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_linear.py::test_linear[custom_matmuls_175-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_linear.py::test_linear[custom_matmuls_65-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_matmul.py::test_matmul[bert_model_84-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_matmul.py::test_matmul[custom_matmuls_203-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_matmul.py::test_matmul[custom_matmuls_230-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_multiply.py::test_multiply[bert_model_128-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.multiply"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_nlp_concat_heads.py::test_nlp_concat_heads[mha_142-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.nlp_concat_heads"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_reshape.py::test_reshape[embeddings_173-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_reshape.py::test_reshape[mha_105-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_reshape.py::test_reshape[mha_109-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_reshape.py::test_reshape[mha_58-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_scale_mask_softmax_in_place.py::test_scale_mask_softmax_in_place[mha_106-device_params0]": [
+"passed",
+"",
+"ttnn.scale_mask_softmax_in_place"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_split_query_key_value_and_split_heads.py::test_split_query_key_value_and_split_heads[mha_57-device_params0]": [
+"passed",
+"",
+"ttnn.transformer.split_query_key_value_and_split_heads"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_subtract.py::test_subtract[bert_model_127-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.subtract"
+],
+"models/demos/metal_BERT_large_11/quasar/tests/ops/test_to_layout.py::test_to_layout[bert_model_158-device_params0]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+]
+}
