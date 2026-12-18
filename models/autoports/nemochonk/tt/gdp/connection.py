@@ -98,6 +98,8 @@ class Boundary:
         self.pair_entry = False
         self.rotate_entry = False
         self.combine_pipeline = False
+        self.stateful_x = False
+        self.wave128 = False
         assert self.entry or self.exit
         self.streaming = sync.streaming
         assert 0 < rows and (self.streaming or rows <= 1024)
@@ -164,6 +166,9 @@ class Boundary:
             config = compute_config([7, 8, 11])
             precision = [("EXACT_MIX", "1"), ("NEMO_ACCUM_UPDATE", "1")]
         stream_flags = [("NEMO_GDP_STREAM", "1")] if self.streaming else []
+        if self.wave128:
+            assert self.streaming and self.helper_down and self.lagged_output
+            stream_flags.append(("NEMO_WAVE128", "1"))
         panel_flags = [("NEMO_GDP_PANELS", "1")] if self.panels else []
         kernels = [
             ttnn.KernelDescriptor(
@@ -177,6 +182,7 @@ class Boundary:
                 + ([("NEMO_ROW_READY", "1")] if self.rowwise else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if self.blocks else [])
                 + ([("NEMO_PAIR_ENTRY", "1")] if self.pair_entry else [])
+                + ([("NEMO_STATEFUL_X", "1")] if self.stateful_x else [])
                 + ([("NEMO_ROTATE_HELPER", "1")] if self.rotate_entry else [])
                 + ([("NEMO_COMBINE_PIPELINE", "1")] if self.combine_pipeline else [])
                 + ([("NEMO_L1_X", "1")] if self.local_x is not None else [])

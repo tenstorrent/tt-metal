@@ -261,7 +261,7 @@ class MoE:
         assert [len(group) for group in groups] == [8 * count for count in READERS]
         self.workers = [Workers(self.mesh, i, cores) for i, cores in enumerate(groups)]
 
-    single_readers = 0
+    single_readers = 31
     schedule = 7
     profile_workers = False
     precise = True

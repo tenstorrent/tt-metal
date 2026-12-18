@@ -1,4 +1,4 @@
-Current item: Time both prompt attention projections and overlap the next input | Started 2026-12-18T09:50:59Z | Next: Qualify single-stream defaults, measure 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
+Current item: Use the validated single-stream reader and deferred GDP reads and test helper waves | Started 2026-12-18T09:52:02Z | Next: Qualify aligned compressed KV and time 1M | B1 32768 decode DRAM utilization: 65.811% forward, 65.614% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1231,3 +1231,5 @@ Earlier CPU projections on reference hidden states estimated 0.000073 KL for the
 T2048 MoE took ~6.8 ms, active expert work ~4.5 ms with ~2.78 ms physical weight floor on the repeated short positions. Estimate 0.12 h to remeasure the ceilings by suppressing one part at a time. Invalid outputs for probe timings only.
 
 09:51 UTC. 1797587408 at 64b933eec9 matched standard-window cache bytes and results. 4096-row attention at prefixes 0/2048/12288/28672 measured 3.404/4.330/5.403/6.895 µs/token. Estimate 0.25 h to overlap activation reads and double the output panel, target 0.15–0.30 µs/token saved of ~2.0 (0.62 floor), details in tt/dsa/README.md.
+
+09:52 UTC. 1797587358 matched all 44800 route entries. Adopt 31 (single-token reader placement mode, not reader count) and W2 deferral. GDP prompt helper test 128 rows with stateful writes. Estimate 0.10 h, predicted 130–250 µs per T2048 GDP block, details in tt/gdp/notes.md. Cross-check B16 against saved routes when all B1 defaults are in place.

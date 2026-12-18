@@ -30,7 +30,9 @@ void kernel_main() {
 #else
         constexpr uint32_t rows = 64;
 #endif
-#ifdef NEMO_LAGGED_OUTPUT
+#ifdef NEMO_WAVE128
+        constexpr uint32_t wave = 128;
+#elif defined(NEMO_LAGGED_OUTPUT)
         constexpr uint32_t wave = 64;
 #else
         const uint32_t wave = rows;
@@ -39,13 +41,13 @@ void kernel_main() {
         for (uint32_t start = 0; start < rows; start += wave) {
             bool last = start + wave >= rows;
 #ifdef NEMO_GDP_STREAM
-            for (; entered < count && entered < start / 32 + 14; ++entered) {
+            for (; entered < count && entered < (start + 384 + wave) / 32; ++entered) {
                 mix();
             }
 #endif
 #ifdef NEMO_HELPER_DOWN
             compute_kernel_hw_startup<SrcOrder::Reverse>(15, 19, 17);
-            project_down<15, 3, 12>(wave, last);
+            project_down<15, 3, 12>(last ? rows - start : wave, last);
 #endif
             // Consume the previous panels while fabric sends this one.
             // The last iteration also drains the partial final panel.

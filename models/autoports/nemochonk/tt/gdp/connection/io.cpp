@@ -125,10 +125,18 @@ void kernel_main() {
                 const uint32_t j = (r + first) % 32;
                 const uint32_t xy = get_arg_val<uint32_t>(8 + links + (j + page * 8) % 32);
                 auto dst = get_noc_addr(xy >> 16, xy & 65535, dest);
+#ifdef NEMO_STATEFUL_X
+                noc_async_write_one_packet_set_state(dst, 32);
+#endif
                 for (uint32_t k = 0; k < 3; ++k) {
                     uint32_t src = get_read_ptr(10) + j * 192 + k * 64;
+#ifdef NEMO_STATEFUL_X
+                    noc_async_write_one_packet_with_state(src, dest + k * 2048);
+                    noc_async_write_one_packet_with_state(src + 32, dest + k * 2048 + 512);
+#else
                     noc_async_write(src, dst + k * 2048, 32);
                     noc_async_write(src + 32, dst + k * 2048 + 512, 32);
+#endif
                 }
             }
 #elif defined(NEMO_L1_X)
@@ -175,18 +183,24 @@ void kernel_main() {
 #endif
         };
 #ifdef NEMO_GDP_STREAM
-        // At most seven input panels ahead of the output projection.
+#ifdef NEMO_WAVE128
+        // Reuse each normalized 128-row slot only after both of the
+        // corresponding down projections have consumed the scan output.
+        constexpr uint32_t wave = 128;
+#else
+        constexpr uint32_t wave = 64;
+#endif
         // The compute kernel consumes entry and reduction rows in this order.
         for (uint32_t start = 0; start < 384; start += 64) {
             emit_panel(start);
         }
         stamps.mark(1);
         uint32_t next = first;
-        for (uint32_t start = 0; start < rows; start += 64) {
-            if (start + 384 < rows) {
-                emit_panel(start + 384);
+        for (uint32_t start = 0; start < rows; start += wave) {
+            for (uint32_t i = start + 384; i < start + 384 + wave && i < rows; i += 64) {
+                emit_panel(i);
             }
-            const uint32_t end = start + 64 >= rows ? rows : start;
+            const uint32_t end = start + wave >= rows ? rows : start;
 #ifdef NEMO_COMBINE_PIPELINE
             if (next < end) {
                 load_reduction(next);
