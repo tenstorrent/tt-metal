@@ -362,3 +362,9 @@
   (bucketed now = fine = chunked); new sparse causal check (2300 vs 2304, 4000 vs 4096: prefix max |diff| 0.0; on the
   pre-fix code 83.5 → the check catches it). acc_prefill unchanged within noise (acc_text is mostly dense
   positions): one-shot KL 0.0637 [0.0488, 0.0811], p95 0.254, top-1 0.9385; resumed vs one-shot 0.0075.
+- 20:00 API parameter tests (tt-inference-server; old pin 9ed65ee9e1a, --enable-prompt-embeds): **21 / 22 pass**.
+  Fail: test_non_uniform_seeding (16 concurrent seed=0 requests → 2 distinct outputs) — class: batch-composition
+  numerics (MoE accumulation order, see the determinism note), not seed handling (the single same-seed test passes).
+  Decoder at HEAD afd80585975 validated (B=1 11.95 ms traced / 12.29 ms served loop; B=32 41.8 / 37.36 ms; no hang).
+  Serving HEAD blocked: new prefill programs allocate 2 device buffers after the decode capture (tracker refuses the
+  replay) → prefill agent fixing; deepswe-short waits for a root with the chip-1 prefill fix.
