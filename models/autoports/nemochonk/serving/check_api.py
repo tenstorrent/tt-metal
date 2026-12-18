@@ -38,8 +38,6 @@ def suite_command(home, base, output):
         f"--output-path={output}",
         "--task-name",
         TASK,
-        "--chat-template-kwargs",
-        json.dumps({"reasoning_effort": "low"}),
     ]
 
 

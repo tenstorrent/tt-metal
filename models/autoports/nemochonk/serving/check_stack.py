@@ -19,8 +19,9 @@ def check(scratch):
     vllm.platforms.current_platform = TTPlatform()
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.entrypoints.launchers.cli_args import make_arg_parser, validate_parsed_serve_args
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
     from vllm.model_executor.models.registry import ModelRegistry
-    from vllm.tokenizers.mistral import MistralTokenizer
+    from vllm.tokenizers.mistral import MistralTokenizer, validate_request_params
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     parser = make_arg_parser(FlexibleArgumentParser())
@@ -37,6 +38,12 @@ def check(scratch):
     prompts = [tokenizer.apply_chat_template(messages, reasoning_effort=x) for x in ("low", "high", "max")]
     print("Reasoning effort prompts", prompts, flush=True)
     assert len(set(map(tuple, prompts))) == 3
+    for effort, expected in zip((None, "low", "high", "max"), (prompts[0], *prompts), strict=True):
+        request = ChatCompletionRequest(messages=messages, reasoning_effort=effort)
+        validate_request_params(request)
+        params = request.build_chat_params(None, "auto").with_defaults(args.default_chat_template_kwargs)
+        assert tokenizer.apply_chat_template(messages, **params.chat_template_kwargs) == expected
+        assert request.reasoning_effort == effort and request.chat_template_kwargs is None
     cfg = AsyncEngineArgs.from_cli_args(args).create_engine_config()
     assert cfg.model_config.hf_config.architectures == [f"TT{ARCH}"]
     assert cfg.scheduler_config.enable_chunked_prefill and cfg.scheduler_config.async_scheduling

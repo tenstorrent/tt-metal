@@ -131,6 +131,10 @@ def command(args, directory):
         "--enable-prefix-caching" if args.prefix_slots else "--no-enable-prefix-caching",
         "--enable-prompt-tokens-details",
         "--async-scheduling",
+        # Tekken V15 rejects request-level chat_template_kwargs. A native
+        # renderer default preserves explicit top-level reasoning_effort.
+        "--default-chat-template-kwargs",
+        json.dumps({"reasoning_effort": "low"}),
         "--reasoning-parser",
         "mistral",
         "--tool-call-parser",
