@@ -14,6 +14,9 @@ void kernel_main() {
     const uint32_t start_tile_id = get_arg_val<uint32_t>(1);
     const uint32_t src_num_tiles = get_arg_val<uint32_t>(2);
     const uint32_t dst_num_tiles = get_arg_val<uint32_t>(3);
+    if (dst_num_tiles == 0) {
+        return;
+    }
     const uint32_t dst_shard_width = get_arg_val<uint32_t>(4);
     const uint32_t nD_stride = get_arg_val<uint32_t>(5);
     const uint32_t d_stride = get_arg_val<uint32_t>(6);
@@ -40,6 +43,7 @@ void kernel_main() {
     constexpr bool has_sharding = get_compile_time_arg_val(src_args.next_compile_time_args_offset()) == 1;
     const uint32_t src_tile_bytes = dfb_src.get_entry_size();
     const auto src = TensorAccessor(src_args, src_addr);
+    const uint32_t a_row_wt = get_arg_val<uint32_t>(21);
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;
@@ -59,8 +63,8 @@ void kernel_main() {
 
     // this is the INPUT tile offset
     uint32_t tile_offset =
-        start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride + start_th * Wt;
-    uint32_t next_c_shift = c_stride - HtWt;
+        start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride + start_th * a_row_wt;
+    uint32_t next_c_shift = c_stride - Ht * a_row_wt;
     uint32_t next_n_shift = n_stride - c_stride * C;
     uint32_t next_d_shift = d_stride - n_stride * N;
     uint32_t next_nd_shift = nD_stride - d_stride * D;
@@ -83,7 +87,7 @@ void kernel_main() {
                             // next row of tiles should start at the first column
                             start_tw = 0;
                         }
-                        tile_offset += Wt;
+                        tile_offset += a_row_wt;
                     }
                     tile_offset += next_c_shift;
                 }
