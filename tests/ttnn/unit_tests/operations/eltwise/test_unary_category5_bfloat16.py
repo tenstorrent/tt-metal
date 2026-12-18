@@ -157,7 +157,7 @@ def test_swiglu_below_sigmoid_underflow(device):
     reference = x64 / (1.0 + torch.exp(-x64))
     assert (result != 0).all(), "swiglu flushed a normal result to 0 for B in [-91.5, -87.5]"
     assert_with_ulp(
-        expected_result=reference.to(torch.bfloat16).view(result.shape), actual_result=result, ulp_threshold=2
+        expected_result=reference.to(torch.bfloat16).view(result.shape), actual_result=result, ulp_threshold=1
     )
 
 
