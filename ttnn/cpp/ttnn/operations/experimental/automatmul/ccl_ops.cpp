@@ -397,6 +397,24 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     for (const auto& pd : ln.dies) {
         prim::guard::dram::check_program_all_tables(pd, "collective program", /*fabric=*/true);  // FAB: both door tables
     }
+    // GCL4 (C8): the output chunks' slots hold their chunk's address before the conversion (it derives each fixup's
+    // offset from the arg's value; mm2d wrote the output's address there: native_create does the same)
+    for (const auto& s : ln.slots) {
+        if (s.io < prim::kIoChunk1) {
+            continue;
+        }
+        TT_FATAL(s.io < addrs.size(), "automatmul CCL: io slot {} without an address", s.io);
+        for (auto& pd : ln.dies) {
+            if (s.kernel >= pd.kernels.size()) {
+                continue;
+            }
+            for (auto& [c, v] : pd.kernels[s.kernel].runtime_args) {
+                if (c.x == s.core.first && c.y == s.core.second && s.index < v.size()) {
+                    v[s.index] = addrs[s.io] + s.offset;
+                }
+            }
+        }
+    }
     std::vector<prim::argtab::AddrSlot> slots;
     for (const auto& s : ln.slots) {
         slots.push_back(prim::argtab::AddrSlot{s.kernel, s.core, s.index, s.io});
@@ -430,11 +448,11 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     return out;
 }
 
-void run(const Launch& L, const Tensor& a, const Tensor& w, const Tensor& out) {
+void run(const Launch& L, const Tensor& a, const Tensor& w, const Tensor& out, const std::vector<Tensor>& outs = {}) {
     if (L.spmd) {
-        ttnn::prim::automatmul_launch(a, w, out, *L.spmd);
+        ttnn::prim::automatmul_launch(a, w, out, *L.spmd, outs);
     } else {
-        ttnn::prim::automatmul_mesh_launch(a, w, out, *L.mesh);
+        ttnn::prim::automatmul_mesh_launch(a, w, out, *L.mesh, outs);
     }
 }
 
@@ -1075,8 +1093,15 @@ Tensor all_gather_matmul(
                         place.convert_to->shard_spec().has_value() && lead == 1 && !o.output && nch == 1;
     const MemoryConfig out_mc = sh_out ? *place.convert_to : place.mc;
     const bool out_l1 = out_mc.buffer_type() == BufferType::L1;
-    const auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(),
-                                  o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
+    auto epi = ccl::ccl_epi(activation, idt, odt, o.bias.has_value(), o.bias ? dt_of(o.bias->dtype()) : prim::Dt::BF16);
+    // GCL4 (C8): output chunks written natively by the fused program too (CCL_OCHUNK=1 while it is checked; the split
+    // path's native chunks below share the hook): the plans (fused and split prices) under the chunk constraint. Not
+    // with SwiGLU, an L1-sharded output, a permuted in-place weight (its output columns scatter over every chunk)
+    const bool och_native = nch > 1 && prim::debug::get("CCL_OCHUNK") == std::optional<std::string>("1");
+    const bool fused_och = och_native && !pair && !sh_out && !L.out_perm && !o.output;
+    if (fused_och) {
+        epi.ochunk = (outN / 32) / nch;
+    }
     uint32_t out_pb = 0;  // an L1 interleaved output about to be allocated lowers every bank
     if (out_l1 && !o.output) {
         const uint32_t banks = mesh->allocator()->get_num_banks(BufferType::L1);
@@ -1090,7 +1115,8 @@ Tensor all_gather_matmul(
                      std::to_string(int(odt_t)) + "/" + mc_sig(out_mc) + "/" +
                      (sh_out ? shard_sig(out_mc) + "/" : std::string()) +
                      (o.bias ? std::to_string(addr_of(*o.bias)) + "." + std::to_string(int(o.bias->dtype())) : "-") +
-                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room);
+                     "/" + (o.gather_buffer ? std::to_string(addr_of(*o.gather_buffer)) : "-") + "/" + room_sig(room) +
+                     (fused_och ? "/oc" + std::to_string(nch) : std::string());
     std::shared_ptr<CclCall> ent;
     if (auto it = w.calls.find(key); it != w.calls.end()) {
         ent = it->second;
@@ -1157,10 +1183,26 @@ Tensor all_gather_matmul(
     };
     if (ent->path == "fused") {
         const Tensor G = o.gather_buffer ? *o.gather_buffer : buf(mesh, "G", {1, 1, S, gw}, x.dtype());
-        Tensor out = user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh);
-        const std::vector<uint32_t> addrs{addr_of(xd), addr_of(W), addr_of(out)};
+        // GCL4 (C8): with output chunks, chunk 0 is the program's output (io 2) and chunks 1.. ride io_of_chunk(c)
+        std::vector<Tensor> chunks;
+        if (fused_och) {
+            ttnn::Shape cs({1, 1, S, outN / nch});
+            const tt::tt_metal::TensorSpec cspec(cs, ent->out_spec.tensor_layout());
+            for (uint32_t c = 0; c < nch; ++c) {
+                chunks.push_back(ttnn::create_device_tensor(cspec, mesh));
+            }
+        }
+        Tensor out = fused_och ? chunks[0] : (user_out ? *user_out : ttnn::create_device_tensor(ent->out_spec, mesh));
+        std::vector<uint32_t> addrs{addr_of(xd), addr_of(W), addr_of(out)};
+        if (fused_och) {
+            addrs.resize(prim::kIoAfterChunks, 0u);
+            for (uint32_t c = 1; c < nch; ++c) {
+                addrs[prim::io_of_chunk(c)] = addr_of(chunks[c]);
+            }
+        }
         if (ent->launches.empty()) {
             prim::Epilogue e;
+            e.ochunk = epi.ochunk;  // GCL4 (C8)
             e.act = epi.act;
             e.odt = odt;
             e.idt = idt;  // GCL2: the gathered pages' dtype (the in0 CB)
@@ -1180,8 +1222,17 @@ Tensor all_gather_matmul(
                 ent->launches.push_back(convert(mesh, ln, addrs, kernel_dir));
             }
         }
+        const std::vector<Tensor> rest = fused_och ? std::vector<Tensor>(chunks.begin() + 1, chunks.end())
+                                                   : std::vector<Tensor>{};
         for (const auto& ln : ent->launches) {
-            run(ln, xd, W, out);
+            run(ln, xd, W, out, rest);
+        }
+        if (fused_och) {
+            o.chunk_outs->clear();
+            for (auto& t : chunks) {
+                o.chunk_outs->push_back(unfold(t, f));
+            }
+            return o.chunk_outs->front();
         }
         return finish(out);
     }

@@ -375,6 +375,8 @@ Prog2D program_2d(
             out.slots.push_back(IoSlot{s.kernel, s.core, s.index, *a_io, s.offset});
         } else if (s.io == 2 && o_io) {
             out.slots.push_back(IoSlot{s.kernel, s.core, s.index, *o_io, s.offset});
+        } else if (s.io >= kIoChunk1 && o_io) {  // GCL4 (C8): the output chunks' slots, as they are
+            out.slots.push_back(IoSlot{s.kernel, s.core, s.index, s.io, s.offset});
         }
     }
     return out;
