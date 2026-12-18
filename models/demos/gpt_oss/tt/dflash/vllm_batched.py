@@ -26,31 +26,6 @@ vLLM moves a request's device state to its decode row with slot_remap: the draft
 cache each row's drafter page table points at (no data moves).
 """
 
-
-# (diagnosis, DFLASH_GCLOG=1) log garbage-collection pauses over 3 ms in this process
-import os as _gos
-
-if _gos.environ.get("DFLASH_GCLOG", "0") == "1":
-    import gc as _gc
-    import sys as _gsys
-    import time as _gt
-
-    _gst = {}
-
-    def _gcb(phase, info):
-        if phase == "start":
-            _gst["t"] = _gt.perf_counter()
-        elif "t" in _gst:
-            d = (_gt.perf_counter() - _gst.pop("t")) * 1e3
-            if d > 3:
-                print(
-                    f"DFLASH_GC pid {_gos.getpid()} gen {info.get('generation')} {d:.1f} ms collected {info.get('collected')}",
-                    file=_gsys.stderr,
-                    flush=True,
-                )
-
-    _gc.callbacks.append(_gcb)
-
 import json as _json_sh
 import os
 import time
@@ -342,106 +317,6 @@ if PREFILL_HOLD > 0:
 LTRACE = os.environ.get("DFLASH_LTRACE", "0") == "1"  # (diagnosis) per lane round timing lines
 BA_SORT = os.environ.get("DFLASH_BA_SORT", "0") == "1"  # compacted lane rows by position, longest first
 COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack the live rows into the smallest lane
-
-
-def _start_sampler():
-    """DFLASH_SAMPLER=DELAY,SECS: in-process stack sampler (py-spy cannot attach here). After DELAY s, sample all
-    threads every 2 ms for SECS s; log inclusive/exclusive function counts per thread."""
-    import collections
-    import sys
-    import threading
-
-    delay, secs = (float(x) for x in os.environ["DFLASH_SAMPLER"].split(","))
-    me = [None]
-
-    def run():
-        time.sleep(delay)
-        me[0] = threading.get_ident()
-        names = {t.ident: t.name for t in threading.enumerate()}
-        incl, excl, tot = collections.Counter(), collections.Counter(), collections.Counter()
-        t_end = time.perf_counter() + secs
-        while time.perf_counter() < t_end:
-            for tid, f in sys._current_frames().items():
-                if tid == me[0]:
-                    continue
-                tn = names.get(tid) or str(tid)
-                tot[tn] += 1
-                seen = set()
-                leaf = True
-                while f is not None:
-                    c = f.f_code
-                    k = (
-                        tn,
-                        f"{c.co_filename.rsplit('/', 2)[-2:][-1]}:{c.co_name}:{f.f_lineno if leaf else c.co_firstlineno}",
-                    )
-                    if leaf:
-                        excl[k] += 1
-                        leaf = False
-                    k2 = (tn, f"{c.co_filename.rsplit('/', 1)[-1]}:{c.co_name}")
-                    if k2 not in seen:
-                        seen.add(k2)
-                        incl[k2] += 1
-                    f = f.f_back
-            time.sleep(0.002)
-        for tn, n in tot.most_common():
-            if n < 50:
-                continue
-            logger.info(f"DFLASH_SAMPLER thread {tn}: {n} samples")
-            for (t2, k), c in sorted(((k, c) for k, c in incl.items() if k[0] == tn), key=lambda x: -x[1])[:70]:
-                logger.info(f"DFLASH_SAMPLER incl {tn} {100.0 * c / n:5.1f}% {k}")
-            for (t2, k), c in sorted(((k, c) for k, c in excl.items() if k[0] == tn), key=lambda x: -x[1])[:40]:
-                logger.info(f"DFLASH_SAMPLER excl {tn} {100.0 * c / n:5.1f}% {k}")
-
-    threading.Thread(target=run, daemon=True, name="dflash-sampler").start()
-
-
-def _install_timefn():
-    """DFLASH_TIMEFN=mod:Class.meth,...: wrap host functions with cumulative timers; log totals every 30 s."""
-    import functools
-    import importlib
-
-    acc, cnt = {}, {}
-    last = [time.perf_counter()]
-    depth = {}
-
-    def wrap(key, fn):
-        @functools.wraps(fn)
-        def w(*a, **k):
-            d = depth.get(key, 0)
-            depth[key] = d + 1
-            t = time.perf_counter()
-            try:
-                return fn(*a, **k)
-            finally:
-                depth[key] = d
-                if d == 0:
-                    acc[key] = acc.get(key, 0.0) + time.perf_counter() - t
-                    cnt[key] = cnt.get(key, 0) + 1
-                now = time.perf_counter()
-                if now - last[0] > 30.0:
-                    span = now - last[0]
-                    last[0] = now
-                    logger.info(
-                        "DFLASH_TIMEFN %.1f s: " % span
-                        + "; ".join(
-                            f"{k2} {1e3 * v / max(1, cnt[k2]):.2f} ms x{cnt[k2]} = {100 * v / span:.1f}%"
-                            for k2, v in sorted(acc.items(), key=lambda x: -x[1])
-                        )
-                    )
-                    acc.clear()
-                    cnt.clear()
-
-        return w
-
-    for spec in os.environ["DFLASH_TIMEFN"].split(","):
-        mod, path = spec.split(":")
-        cls, meth = path.split(".")
-        try:
-            C = getattr(importlib.import_module(mod), cls)
-            setattr(C, meth, wrap(f"{cls}.{meth}", getattr(C, meth)))
-        except Exception as e:  # (diagnostic only)
-            logger.warning(f"DFLASH_TIMEFN {spec}: {e}")
-    logger.info("DFLASH_TIMEFN installed")
 
 
 def _install_fastadd():
@@ -1076,10 +951,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             self._dev_look_setup(model, args)
         if os.environ.get("DFLASH_FASTADD", "0") == "1":
             _install_fastadd()
-        if os.environ.get("DFLASH_TIMEFN"):
-            _install_timefn()
-        if os.environ.get("DFLASH_SAMPLER"):
-            _start_sampler()
         self._spare = USERS  # the spare drafter cache (rows that hold no request)
         # the runner's TargetCapture records every prefill: off; the taps run only around a request's prefill
         for L in r.draft.target_layer_ids:
@@ -1970,40 +1841,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         self._bstats["rounds"] += 1
         self._bstats.setdefault("lane_rounds", {}).setdefault(U, 0)
         self._bstats["lane_rounds"][U] += 1
-        _dpn = int(os.environ.get("DFLASH_DEVPROF", "0"))
-        if _dpn and r.traces is not None:  # (diagnosis, with TT_METAL_DEVICE_PROFILER=1: flush the device profiler)
-            self._dp_n = getattr(self, "_dp_n", 0) + 1
-            if self._dp_n % _dpn == 0 and self._dp_n <= 40 * _dpn:
-                ttnn.synchronize_device(r.mesh)
-                t_ = time.perf_counter()
-                ttnn.ReadDeviceProfiler(r.mesh)
-                logger.info(
-                    f"DFLASH_DEVPROF read {self._dp_n} lane {U} live {len(rows)} "
-                    f"({(time.perf_counter() - t_) * 1e3:.0f} ms)"
-                )
-        _lpn = int(os.environ.get("DFLASH_LANE_PROF", "0"))
-        if _lpn and r.traces is not None:
-            self._lp_n = getattr(self, "_lp_n", 0) + 1
-            if self._lp_n % _lpn == 0:  # (diagnosis: this round once more, eagerly, per stage; then its inputs again)
-                from . import batched as _bm
-
-                ttnn.synchronize_device(r.mesh)
-                _bm.LP = {}
-                t_ = time.perf_counter()
-                try:
-                    for t__ in r._round_pass():
-                        t__.deallocate(True)
-                    ttnn.synchronize_device(r.mesh)
-                    tot_ = (time.perf_counter() - t_) * 1e3
-                    lp_ = _bm.LP or {}
-                finally:
-                    _bm.LP = None
-                r._set_inputs(starts, lasts)
-                mp_ = sum(int(rows[u][1]) for u in rows) // max(1, len(rows))
-                logger.info(
-                    f"DFLASH_LPROF lane {U} live {len(rows)} mean pos {mp_} looks {len(looks)}: eager total "
-                    f"{tot_:.1f} ms; " + " ".join(f"{k} {x:.2f}" for k, x in sorted(lp_.items(), key=lambda kv: -kv[1]))
-                )
         if RT:
             self._bstats["t_l_slook"] = self._bstats.get("t_l_slook", 0.0) + time.perf_counter() - _rt3
             _rt3 = time.perf_counter()

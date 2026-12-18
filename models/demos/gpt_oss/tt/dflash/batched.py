@@ -2581,11 +2581,9 @@ class BatchedVerify:
         xin = ttnn.to_memory_config(n0, self.attn_mc)
         n0.deallocate(True)
         feats = []
-        _lp("v_embed", self.mesh)
         L = len(model.layers)
         for li, layer in enumerate(model.layers):
             y = self._attention(li, layer, xin, pos, rot)  # (deallocates xin)
-            _lp("v_attn_swa" if layer.self_attn.config.sliding_window else "v_attn_full", self.mesh)
             # the MoE input in BFP8 and the router's logits from the same program; the routing + plan in one program
             # (GroupedMoE.route), the combine adds the down bias
             if self.arrn is not None:  # (DFLASH_AR_RN: y is the attention's partial, all-reduced in this program)
@@ -2596,13 +2594,10 @@ class BatchedVerify:
                                                 router=layer.mlp.router)  # fmt: skip
             y.deallocate(True)
             res.deallocate(True)
-            _lp("v_resnorm_router", self.mesh)
             self.grouped.route(logits, li)
             logits.deallocate(True)
-            _lp("v_moe_route", self.mesh)
             down = self.grouped.from_x8(li, x8)
             x8.deallocate(True)
-            _lp("v_moe_experts", self.mesh)
             nxt = model.layers[li + 1].input_layernorm if li + 1 < L else model.norm
             if self.arrn is not None:  # (DFLASH_AR_RN)
                 res, xin = self.arrn(down, res2, nxt)
@@ -2611,15 +2606,12 @@ class BatchedVerify:
             else:
                 y = _all_reduce(down)
                 down.deallocate(True)
-                _lp("v_moe_allreduce", self.mesh)
                 res, xin = self.resnorm(y, res2, nxt)
                 y.deallocate(True)
                 res2.deallocate(True)
-            _lp("v_resnorm", self.mesh)
             if li in self.capture_layers:
                 feats.append(ttnn.to_memory_config(res, ttnn.DRAM_MEMORY_CONFIG, dtype=self.feat_dt))
         features = ttnn.concat(feats, dim=-1) if feats else None
-        _lp("v_features", self.mesh)
         for t in feats:
             t.deallocate(True)
         res.deallocate(True)
@@ -2629,18 +2621,14 @@ class BatchedVerify:
             normed8, self.lm_head, dtype=ttnn.bfloat8_b, program_config=_matmul_config(normed8, self.lm_head, True)
         )
         normed8.deallocate(True)
-        _lp("v_lm_head", self.mesh)
         if self.sampler is not None:  # (DFLASH_SAMPLE: each device's top 32 per row)
             out = self.sampler.device(logits8)
         else:
             out = self.argmax.device(logits8, packed=getattr(self, "argmax_pack", False))  # (the BFP8 logits as stored)
         logits8.deallocate(True)
-        _lp("v_argmax", self.mesh)
         return out, features
 
 
-# (diagnosis, DFLASH_LANE_PROF=N in vllm_batched: every Nth lane round also runs eagerly with a device sync between
-# its stages) per-stage ms of the eager round while LP is a dict
 _HOSTBUF = __import__("os").environ.get("DFLASH_HOSTBUF", "0") == "1"
 
 
@@ -2657,22 +2645,6 @@ def _hostbuf_read(owner, key, t, nbuf=int(os.environ.get("DFLASH_HOSTBUF_N", "32
     ent[1] = (ent[1] + 1) % nbuf
     ttnn.copy_device_to_host_tensor(t, h, blocking=False)
     return h
-
-
-LP = None
-_LPT = [0.0]
-
-
-def _lp(label, mesh):
-    if LP is None:
-        return
-    import time as _t
-
-    ttnn.synchronize_device(mesh)
-    t = _t.perf_counter()
-    if label:
-        LP[label] = LP.get(label, 0.0) + (t - _LPT[0]) * 1e3
-    _LPT[0] = t
 
 
 def _dram_il(t):
@@ -3117,17 +3089,13 @@ class BatchedDFlashRunner:
         built from it, verify + context. Returns the draft and verify token ids ([1, 1, rows, 1] FLOAT32)."""
         if getattr(self.lane, "tail_ok", False):
             return self._round_pass_fused()
-        _lp(None, self.mesh)
         self._unpack()
         dl = getattr(self.lane, "dl", None) is not None
         if dl:  # (DFLASH_DEV_LOOK on the unfused / DFLASH_SAMPLE path: the device lookup writes the look tile itself)
             _devlook.start(self)
         rot = self._rot_mats()  # (the draft block's positions are the verify block's: one cos / sin for the round)
-        _lp("unpack_rot", self.mesh)
         d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
-        _lp("draft", self.mesh)
         d_tok, v_tokens = self._draft_tail(d_out)
-        _lp("draft_combine_glue", self.mesh)
         tree = getattr(self, "lane_tree", False)
         if tree:  # (DFLASH_LANE_TREE: the verify rows at their logical positions, the tree's masks)
             for t in rot:
@@ -3141,7 +3109,6 @@ class BatchedDFlashRunner:
         features.deallocate(True)
         for t in rot:
             t.deallocate(True)
-        _lp("draft_context", self.mesh)
         if self.verify.sampler is not None:
             g = self.verify.sampler.gather(out)
             lev = None
@@ -3171,15 +3138,12 @@ class BatchedDFlashRunner:
             v_tok = self.verify.argmax.combine(out, self.mesh)
         for t in out:
             t.deallocate(True)
-        _lp("verify_argmax_combine", self.mesh)
         if tree:  # (DFLASH_LANE_TREE: the accepted path as a chain, its K / V to the logical positions)
             _lane_tree_walk(self, d_tok, v_tok)
             _lane_kv_move(self)
-            _lp("tree_walk_move", self.mesh)
         self._next_inputs(d_tok, v_tok)
         if dl:  # (DFLASH_DEV_LOOK: the emitted tokens (sampled or argmax) into the history, the gate EMAs)
             _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
-        _lp("next_inputs", self.mesh)
         return d_tok, v_tok
 
     def _draft_tail(self, d_out, free=True):
@@ -3219,32 +3183,26 @@ class BatchedDFlashRunner:
     def _round_pass_fused(self):
         """_round_pass with DFLASH_TAIL_FUSE: the unpack, each argmax combine (+ the glue / the acceptance) in one
         program each (one all-gather of the packed (value, index) per combine); the same outputs bit for bit."""
-        _lp(None, self.mesh)
         _tail_unpack(self)
         dl = getattr(self.lane, "dl", None) is not None
         if dl:  # (DFLASH_DEV_LOOK: this round's lookup from the device history, before the draft tail reads it)
             _devlook.start(self)
         rot = self._rot_mats()
-        _lp("unpack_rot", self.mesh)
         pk = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
-        _lp("draft", self.mesh)
         d_tok, v_tokens = _tail_draft(self, pk)
         for t in pk:
             t.deallocate(True)
-        _lp("draft_combine_glue", self.mesh)
         pk, features = self.verify.forward(v_tokens, self.pos, rot)
         v_tokens.deallocate(True)
         self.draft.context(features, self.pos, rot)
         features.deallocate(True)
         for t in rot:
             t.deallocate(True)
-        _lp("draft_context", self.mesh)
         v_tok = _tail_accept(self, pk, d_tok)
         for t in pk:
             t.deallocate(True)
         if dl:  # (DFLASH_DEV_LOOK: the accepted tokens into the history, the gate EMAs)
             _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
-        _lp("verify_tail", self.mesh)
         return d_tok, v_tok
 
     def _next_inputs(self, d_tok, v_tok):
