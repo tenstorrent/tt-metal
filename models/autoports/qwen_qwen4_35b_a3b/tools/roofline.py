@@ -68,8 +68,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--measured-ms", nargs="*", default=[], help="B:CTX:MS")
     ap.add_argument("--experts", type=float, default=None, help="measured experts touched per layer")
+    ap.add_argument("--json", action="store_true", help='print {"B:ctx": floor_ms} only')
     a = ap.parse_args()
     c = cfg()
+    if a.json:
+        out = {}
+        for B in (1, 32):
+            for ctx in (4096, 32768, 1048576):
+                p, _ = parts(c, B, ctx, a.experts)
+                out[f"{B}:{ctx}"] = sum(p.values()) / BW * 1e3
+        print(json.dumps(out))
+        return
     meas = {}
     for m in a.measured_ms:
         b, ctx, ms = m.split(":")

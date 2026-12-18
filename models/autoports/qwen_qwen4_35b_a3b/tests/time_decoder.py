@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Whole-model decode step timing (all 40 layers + LM head with device sampling), traced, at one batch and context.
+
+The caches are zero (timing only; accuracy lives in tests/acc_decode.py). Every user sits at position CTX-1, so QSA
+layers read their full KV / indexer span (sparse top-512 path above 2048 tokens). Two traces per step as served
+(trace A = layer 0, then the PLE upload, then trace B); the PLE upload itself is left out here.
+Env: B (users, default 1), CTX (default 4096), N (timed steps, default 20), PROG=1 (per-program traced time).
+Prints ms/step and the DRAM utilization against tools/roofline.py's floor."""
+import os
+import subprocess
+import sys
+import time
+
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = os.path.dirname(HERE)
+sys.path.insert(0, MODEL)
+
+
+def floor_ms(B, ctx):
+    out = subprocess.run(
+        [sys.executable, os.path.join(MODEL, "tools", "roofline.py"), "--json"], capture_output=True, text=True
+    )
+    try:
+        import json
+
+        d = json.loads(out.stdout)
+        return d[f"{B}:{ctx}"]
+    except Exception:
+        return None
+
+
+def main():
+    B = int(os.environ.get("B", "1"))
+    CTX = int(os.environ.get("CTX", "4096"))
+    N = int(os.environ.get("N", "20"))
+    from tt.fused.common import open_q4_mesh
+    from tt.fused.decoder import Qwen4Decoder
+    from tt.prefill import BLOCK, Qwen4State
+    from tt.weights import WeightLoader
+
+    import ttnn
+
+    md = open_q4_mesh(512 << 20)
+    try:
+        L = WeightLoader(md)
+        mbu = (CTX + BLOCK - 1) // BLOCK
+        state = Qwen4State(md, L.cfg, num_blocks=mbu * B, max_blocks_per_user=mbu)
+        for u in range(32):
+            state.page_table[u, :] = [(u % B) * mbu + j for j in range(mbu)]
+        t0 = time.time()
+        dec = Qwen4Decoder(md, L, state, B=B)
+        print(f"build {time.time()-t0:.1f} s: programs A {len(dec.prog_a)}, B {len(dec.prog_b)}")
+        pos = torch.zeros(1, 32, dtype=torch.int32)
+        pos[0, :B] = CTX - 1
+
+        def set_pos():
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
+                ),
+                state.qsa_pos,
+            )
+
+        dec.write_tokens(torch.randint(0, 248000, (32,)))
+        set_pos()
+        t0 = time.time()
+        dec.run_a()
+        dec.run_b()
+        ttnn.synchronize_device(md)
+        print(f"first untraced step {time.time()-t0:.2f} s (compile + run)")
+        set_pos()
+        dec.capture()  # runs 2 steps (warm-up + capture); positions advanced on device
+        set_pos()
+        dec.exec_a()
+        dec.exec_b()
+        ttnn.synchronize_device(md)
+        set_pos()
+        t0 = time.time()
+        for _ in range(N):
+            dec.exec_a()
+            dec.exec_b()
+        ttnn.synchronize_device(md)
+        ms = (time.time() - t0) / N * 1e3
+        fl = floor_ms(B, CTX)
+        util = f", DRAM util {fl / ms:.3f} (floor {fl:.3f} ms)" if fl else ""
+        print(f"RESULT B={B} CTX={CTX}: traced decode step {ms:.3f} ms{util}; tokens {dec.read_tokens()[:4].tolist()}")
+        dec.release()
+        if os.environ.get("PROG", "0") == "1":
+            for name, f in dec.prog_a + dec.prog_b:
+                tr = ttnn.begin_trace_capture(md, cq_id=0)
+                for _ in range(10):
+                    f()
+                ttnn.end_trace_capture(md, tr, cq_id=0)
+                ttnn.execute_trace(md, tr, cq_id=0, blocking=True)
+                t0 = time.time()
+                ttnn.execute_trace(md, tr, cq_id=0, blocking=True)
+                print(f"prog {name}: {(time.time()-t0)/10*1e6:.0f} us")
+                ttnn.release_trace(md, tr)
+    finally:
+        ttnn.close_mesh_device(md)
+
+
+if __name__ == "__main__":
+    main()
