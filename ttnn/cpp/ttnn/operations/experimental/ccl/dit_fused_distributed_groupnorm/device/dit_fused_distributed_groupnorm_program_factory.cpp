@@ -415,10 +415,15 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         single_tile_size,
         num_groups_per_core,
         cb_data_format);  // ex2pe
+    // Per-channel mean and 1/std rows: welford_groupnorm.cpp uses c_1 for these when a tile holds several groups.
+    if (ttnn::prim::groupnorm_uses_row_stats_cb(
+            /*use_welford=*/true, fp32_sfpu_normalizer, num_channels_per_group, tile_w)) {
+        create_cb(tt::CBIndex::c_1, program, all_reduction_cores, single_tile_size, 2 * per_core_Nt, cb_data_format);
+    }
 
     // Fabric AG staging CBs (masters) + packet CB (grid-uniform L1 addr) + header CB (forwarder).
     // fp32 is a byte container here; the payload is bf16 [mean, var] pairs (see stick_bytes).
-    constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_1;
+    constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_12;  // c_1 holds the row stats
     constexpr uint32_t stats_gathered_cb_id = tt::CBIndex::c_10;
     constexpr uint32_t packet_cb_id = tt::CBIndex::c_7;
     constexpr uint32_t reserved_packet_header_cb_id = tt::CBIndex::c_11;
@@ -518,7 +523,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         sender_reader_named_ct.emplace("stats_gathered_cb_id", stats_gathered_cb_id);
     }
     std::vector<uint32_t> sender_reader_ct;
-    TensorAccessorArgs(input_tensor.buffer()).append_to(sender_reader_ct);
+    TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(sender_reader_ct);
     TensorAccessorArgs(use_mux ? stats_dram_buffer : input_tensor.buffer()).append_to(sender_reader_ct);
 
     KernelHandle sender_reader_kernel_id = CreateKernel(
@@ -531,7 +536,7 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
     KernelHandle receiver_reader_kernel_id = 0;
     if (has_receivers) {
         std::vector<uint32_t> receiver_reader_ct;
-        TensorAccessorArgs(input_tensor.buffer()).append_to(receiver_reader_ct);
+        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(receiver_reader_ct);
         receiver_reader_kernel_id = CreateKernel(
             program,
             gn_kernel_base + "dataflow/welford_reader_mcast_receiver_unary_gn.cpp",
@@ -569,10 +574,10 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         {"TILE_WIDTH", tile_w},
     };
     std::vector<uint32_t> writer_ct;
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_ct);
-    TensorAccessorArgs(has_gamma ? gamma->buffer() : nullptr).append_to(writer_ct);
-    TensorAccessorArgs(has_beta ? beta->buffer() : nullptr).append_to(writer_ct);
-    TensorAccessorArgs(input_mask->buffer()).append_to(writer_ct);
+    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct);
+    TensorAccessorArgs(has_gamma ? &gamma->mesh_buffer() : nullptr).append_to(writer_ct);
+    TensorAccessorArgs(has_beta ? &beta->mesh_buffer() : nullptr).append_to(writer_ct);
+    TensorAccessorArgs(input_mask->mesh_tensor()).append_to(writer_ct);
 
     KernelHandle writer_kernel_id = CreateKernel(
         program,

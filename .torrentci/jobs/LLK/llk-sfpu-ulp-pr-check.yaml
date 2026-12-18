@@ -17,11 +17,11 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
           limits:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: blackhole
@@ -50,11 +50,11 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
           limits:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
     env:
       CHIP_ARCH: wormhole

@@ -554,6 +554,17 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                 fmt::format("add_unary_tile({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
 
         case UnaryOpType::MUL_UNARY_SFPU:
+            if (input_dtype == DataType::INT32) {
+                return {
+                    "mul_unary_int32_tile_init();",
+                    fmt::format("mul_unary_tile_int32({}, {});", idst, scalar(int32_scalar_word(param0_raw, op_type)))};
+            }
+            if (input_dtype == DataType::UINT32) {
+                return {
+                    "mul_unary_int32_tile_init();",
+                    fmt::format(
+                        "mul_unary_tile_uint32({}, {});", idst, scalar(uint32_scalar_word(op_type, param0_raw)))};
+            }
             return {
                 "binop_with_scalar_tile_init();",
                 fmt::format("mul_unary_tile({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
@@ -683,13 +694,14 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
         }
         case UnaryOpType::XIELU: {
             TT_ASSERT(params.size() == 2, "Expected xielu to take 2 parameters (alpha_p, alpha_n)");
+            float param1 = static_cast<float>(params[1]);
             return {
                 "xielu_tile_init();",
                 fmt::format(
                     "xielu_tile({}, {}, {});",
                     idst,
                     scalar(std::bit_cast<uint32_t>(param0)),
-                    scalar(std::bit_cast<uint32_t>(params[1])))};
+                    scalar(std::bit_cast<uint32_t>(param1)))};
         }
         case UnaryOpType::PRELU_SFPU: {
             return {
@@ -1324,19 +1336,28 @@ template std::pair<std::string, std::string> get_op_init_and_func<std::uint32_t>
     std::optional<DataType> input_dtype,
     RuntimeScalars* runtime_scalars);
 
-// The target dtype of a TYPECAST or BITCAST is its second parameter, which may be float, int32_t or
-// uint32_t backed (EltwiseUnaryWithParam constructed with integers, also from Python); read the active
-// alternative. nullopt if the op has fewer than two parameters.
-std::optional<DataType> typecast_target_dtype(const EltwiseUnaryWithParam& op) {
+// The source dtype of a TYPECAST or BITCAST is its first parameter and the target dtype is its second.
+// They may be float, int32_t or uint32_t backed (EltwiseUnaryWithParam constructed with integers); read
+// the active alternative. nullopt if the op has too few parameters.
+static std::optional<DataType> typecast_dtype_param(const EltwiseUnaryWithParam& op, std::size_t param_index) {
     return std::visit(
-        [](auto params) -> std::optional<DataType> {
-            constexpr std::size_t kTargetDtypeParam = 1;
-            if (params.size() <= kTargetDtypeParam) {
+        [param_index](auto params) -> std::optional<DataType> {
+            if (params.size() <= param_index) {
                 return std::nullopt;
             }
-            return static_cast<DataType>(params[kTargetDtypeParam]);
+            return static_cast<DataType>(params[param_index]);
         },
         op.get_params());
+}
+
+std::optional<DataType> typecast_source_dtype(const EltwiseUnaryWithParam& op) {
+    constexpr std::size_t kSourceDtypeParam = 0;
+    return typecast_dtype_param(op, kSourceDtypeParam);
+}
+
+std::optional<DataType> typecast_target_dtype(const EltwiseUnaryWithParam& op) {
+    constexpr std::size_t kTargetDtypeParam = 1;
+    return typecast_dtype_param(op, kTargetDtypeParam);
 }
 
 std::optional<std::map<std::string, std::string>> get_bf16_kernel_defines(
@@ -1570,18 +1591,18 @@ std::optional<std::string> get_pack_relu_config(
     switch (op.type()) {
         case UnaryOpType::RELU: return "ReluConfig::zero()";
         case UnaryOpType::RELU_MIN:
-            if (op.get_param_if<float>(0) == 0.0f) {
+            if (op.get_param_as<float>(0) == 0.0f) {
                 return "ReluConfig::zero()";
             }
             return std::nullopt;
         case UnaryOpType::THRESHOLD:
-            if (op.get_param_if<float>(0) == 0.0f && op.get_param_if<float>(1) == 0.0f) {
+            if (op.get_param_as<float>(0) == 0.0f && op.get_param_as<float>(1) == 0.0f) {
                 return "ReluConfig::zero()";
             }
             return std::nullopt;
         case UnaryOpType::RELU6: return "ReluConfig::max_threshold(0x40c0)";
         case UnaryOpType::RELU_MAX:
-            if (op.get_param_if<float>(0) == 6.0f) {
+            if (op.get_param_as<float>(0) == 6.0f) {
                 return "ReluConfig::max_threshold(0x40c0)";
             }
             return std::nullopt;
@@ -1612,11 +1633,10 @@ bool is_non_finite_at_zero(const EltwiseUnaryWithParam& op) {
         case UnaryOpType::DIGAMMA:
         case UnaryOpType::POLYGAMMA:
         case UnaryOpType::RDIV: return true;
-        case UnaryOpType::POWER:
-            return op.get_param_if<float>(0).value_or(0.0f) < 0.0f || op.get_param_if<std::int32_t>(0).value_or(0) < 0;
+        case UnaryOpType::POWER: return op.get_param_as<float>(0).value_or(0.0f) < 0.0f;
         case UnaryOpType::LOGIT: {
             // eps < 0 (None) skips the clamp, and a clamp range reaching 0 keeps it: log(0 / (1 - 0)) is -inf.
-            const float eps = op.get_param_if<float>(0).value_or(-1.0f);
+            const float eps = op.get_param_as<float>(0).value_or(-1.0f);
             return std::min(eps, 1.0f - eps) <= 0.0f;
         }
         default: return false;

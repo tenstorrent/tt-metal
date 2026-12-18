@@ -70,17 +70,6 @@ constexpr std::uint32_t REDUCE_SWAP_IMM12_FP32 = 0x1;
 // columns at all, so it is the only way a row reduce can bring its 8 columns together.
 constexpr std::uint32_t REDUCE_SFPSHFT2_ROTATE = 3;
 
-/**
- * @brief SFPLOAD/SFPSTORE format-select code for @p FORMAT.
- *
- * Floats use DEFAULT, so one body serves every float format in either Dest width. Int32 is named
- * explicitly because implied formats are unreliable under unpack-to-dest (TEN-4674).
- */
-template <DataFormat FORMAT>
-inline constexpr std::uint32_t reduce_sfpmem_mode() {
-    return (FORMAT == DataFormat::Int32) ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::DEFAULT;
-}
-
 /** @brief Whether @p FORMAT reduces on the integer instruction path (SFPIADD, no float scaling). */
 template <DataFormat FORMAT>
 inline constexpr bool reduce_is_int_format() {
@@ -112,8 +101,13 @@ constexpr bool is_supported_reduce_format(DataFormat format) {
  * @tparam SRC: LREG holding the incoming value; clobbered
  * @note MAX/MIN end in an SFPNOP: SFPSWAP takes 2 cycles and the next instruction must not read
  *       its result (SFPSWAP -> SFPSTORE auto-stall bug).
- * @note Floating-point MAX/MIN follows SFPSWAP's total order, so +NaN can win MAX and -NaN can
- *       win MIN. This differs from the NaN propagation of IEEE-style max/min helpers.
+ * @note Floating-point MAX/MIN uses SFPSWAP's fp32 compare, which never swaps when either operand
+ *       is NaN (see ckernel_sfpu_topk.h), so DST keeps its value: a NaN already in DST wins, and a
+ *       NaN arriving in SRC is dropped. A reduce therefore returns NaN only when the NaN is the
+ *       fold's first operand (row 0 for REDUCE_COL, column 0 for REDUCE_ROW). A NaN elsewhere still
+ *       discards the values folded into it while it was DST, so MAX/MIN can miss the true extreme.
+ *       This is neither IEEE propagation nor the Wormhole/Blackhole total order. Observed on the
+ *       Quasar simulator and on ZeBu; silicon confirmation is pending (#69552).
  */
 template <PoolType POOL_TYPE, bool IS_INT, std::uint32_t DST, std::uint32_t SRC>
 inline void reduce_combine() {
@@ -176,7 +170,7 @@ inline void reduce_int_average_col() {
 /**
  * @brief Load one row group of a face into @p REG.
  *
- * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
  * @tparam REG: Destination LREG
  * @tparam ADDR: Dest address of the row group
  */
@@ -203,7 +197,7 @@ inline void reduce_col_load_row_group() {
  * fold sees the same operands in the same order and results are bit-identical.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
- * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
  * @tparam IS_INT: Whether operands are integers
  * @tparam BASE: First of the four registers holding this face, values = <LREG0..LREG3>
  * @tparam NEXT: First register of the next face, which must be BASE + 1: only then does each load
@@ -255,7 +249,7 @@ inline void reduce_col_fold_face_prefetching() {
  * unoverlapped loads of its own.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
- * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
  * @tparam IS_INT: Whether operands are integers
  * @tparam TOP_0: Dest address of top face 0's first row group; TOP_1, TOP_2, TOP_3 likewise
  * @tparam BOT_0: Dest address of bottom face 0's first row group, prefetched by face 3's chain
@@ -332,7 +326,7 @@ inline void reduce_col_bottom_face_prefetching() {
  *       top face 3's chain, so this runs no unoverlapped loads at all.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
- * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref reduce_sfpmem_mode
+ * @tparam MODE: SFPLOAD/SFPSTORE format-select code, @ref trisc::sfpu_dest_sfpmem_mode
  * @tparam IS_INT: Whether operands are integers
  * @tparam BOT_1: Dest address of bottom face 1's first row group; BOT_2, BOT_3 likewise
  */
@@ -361,7 +355,7 @@ inline void reduce_col_bottom_faces_into() {
  */
 template <PoolType POOL_TYPE, DataFormat FORMAT>
 inline void reduce_col_tile() {
-    constexpr std::uint32_t MODE = reduce_sfpmem_mode<FORMAT>();
+    constexpr std::uint32_t MODE = trisc::sfpu_dest_sfpmem_mode<FORMAT>();
     constexpr bool IS_INT = reduce_is_int_format<FORMAT>();
     constexpr std::uint32_t FACE_0 = 0;
     constexpr std::uint32_t FACE_1 = REDUCE_FACE_STRIDE;
@@ -434,8 +428,10 @@ inline void reduce_col_tile() {
  *
  * Each of the 8 columns holds a partial total, but the columns are independent lanes and
  * SFPSHFT2's rotate is the only way to move a value between them. So: rotate a copy by 4 and fold,
- * then by 2, then by 1. After three stages every column holds the total of all eight, so the store
- * that follows is correct whichever lane the packer reads.
+ * then by 2, then by 1. After three stages every column has folded in all eight partials, and
+ * column 0 (lane 0) is the one the row result is read from. The lanes need not agree: a
+ * floating-point MAX/MIN keeps a NaN that is already in DST (see reduce_combine), so a lane whose
+ * partial is NaN keeps it while lane 0 can end finite. Only lane 0 carries the result.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
  * @tparam IS_INT: Whether operands are integers
@@ -473,7 +469,7 @@ inline void reduce_row_fold_columns() {
  */
 template <PoolType POOL_TYPE, DataFormat FORMAT>
 inline void reduce_row_block(const std::uint32_t block_ct_dim, const std::uint32_t block_rt_dim) {
-    constexpr std::uint32_t MODE = reduce_sfpmem_mode<FORMAT>();
+    constexpr std::uint32_t MODE = trisc::sfpu_dest_sfpmem_mode<FORMAT>();
     constexpr bool IS_INT = reduce_is_int_format<FORMAT>();
 
     for (std::uint32_t rt = 0; rt < block_rt_dim; rt++) {

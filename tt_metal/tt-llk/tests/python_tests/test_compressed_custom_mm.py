@@ -15,8 +15,9 @@
 # test_matmul_custom_compressed.py drives, so this test now mirrors its host side:
 #   - in0 is kt_dim*2 DENSELY packed in0_rows x 16 faces, not a run of padded 32x32 tiles (the unpacker's SrcB counter
 #     stride is one face, datum_size * FACE_C_DIM * face_r_dim). See helpers/custom_mm_utils.pack_in0_faces.
-#   - the output is a partial tile [in0_rows, ct_dim*32], packed with dense_packing (DEST tile stride 32 rows) and read
-#     back through helpers/custom_mm_utils.dense_result_rowmajor.
+#   - the output is a partial tile [in0_rows, ct_dim*32], read back through helpers/custom_mm_utils.dense_result_rowmajor.
+#     dest_layout sets only where the output tiles sit in DEST (Dense: 32 rows apart, which production uses; Default:
+#     64 rows apart); math and pack run the same layout, so the L1 output is identical for both.
 #
 # Difference vs custom_mm: BOTH primitives take an extra base_address_meta argument (a buffer of packed 3-bit per-tile
 # compression-format codes). We route it through the harness's optional third operand (buffer_C). The codes are CONTROL
@@ -47,7 +48,12 @@ from helpers.custom_mm_utils import (
 from helpers.device import BootMode
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
-from helpers.llk_params import DestAccumulation, MathFidelity, format_dict
+from helpers.llk_params import (
+    CustomMmDestLayout,
+    DestAccumulation,
+    MathFidelity,
+    format_dict,
+)
 from helpers.param_config import generate_combination, parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
@@ -55,6 +61,7 @@ from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     CUSTOM_MM_CLEAR_SRC,
+    CUSTOM_MM_LAYOUT,
     IN_FACE_DIMS,
     NUM_FACES,
     TILE_COUNT,
@@ -104,40 +111,66 @@ def _pack_in1_bfp(in1, kt_dim, ct_dim, code):
     return packed, dequant
 
 
-# The full sweep is 3 BFP formats x the 40-point (ct_dim, kt_dim, in0_rows) grid == 120 hardware cases, over the
-# repo's 100-combination cap for non-nightly parametrizations (.github/instructions/python.instructions.md), and this
-# is the only one of the three matmul advance tests that multiplies the grid by a format axis. So the merge-gate test
-# below keeps all three compression formats but only the grid corners (ct_dim and in0_rows at their extremes, both
-# kt_dim values) == 24 cases, and the full sweep runs nightly. The two are the same body.
-CORNER_GRID = matmul_grid(ct_dims=[1, 16], kt_dims=[2, 4], in0_face_r_dims=[1, 8])
-FULL_GRID = [point for point in matmul_grid() if point not in set(CORNER_GRID)]
+# Dense is the layout production runs; Default is the kernel's default layout.
+DEST_LAYOUTS = [CustomMmDestLayout.Default, CustomMmDestLayout.Dense]
+
+# The kernel runs a 16-bit SyncHalf DEST of 512 rows, so ct_dim tops out at 8 Default or 16 Dense tiles.
+SYNC_HALF_DEST_ROWS = 512
+
+
+def _max_ct_dim(dest_layout):
+    return SYNC_HALF_DEST_ROWS // dest_layout.tile_rows
+
+
+# The full sweep is 2 layouts x 3 BFP formats x the (ct_dim, kt_dim, in0_rows) grid points that fit DEST == 216
+# hardware cases, over the repo's 100-combination cap for non-nightly parametrizations
+# (.github/instructions/python.instructions.md). So the merge-gate test below keeps both layouts and all three
+# compression formats but only the grid corners (ct_dim and in0_rows at their extremes, both kt_dim values) == 48
+# cases, and the rest of the grid runs nightly. The two are the same body.
+def corner_grid(dest_layout):
+    return matmul_grid(
+        ct_dims=[1, _max_ct_dim(dest_layout)], kt_dims=[2, 4], in0_face_r_dims=[1, 8]
+    )
+
+
+def full_grid(dest_layout):
+    corners = set(corner_grid(dest_layout))
+    return [
+        point
+        for point in matmul_grid()
+        if point[0] <= _max_ct_dim(dest_layout) and point not in corners
+    ]
 
 
 @blackhole_only
 @parametrize(
     formats=COMPRESSED_MM_FORMATS,
-    ct_kt_rows=CORNER_GRID,
+    dest_layout=DEST_LAYOUTS,
+    ct_kt_rows=lambda dest_layout: corner_grid(dest_layout),
 )
 def test_compressed_custom_mm(
     formats,
+    dest_layout,
     ct_kt_rows,
     boot_mode=BootMode.DEFAULT,
 ):
-    _run_compressed_custom_mm(formats, ct_kt_rows, boot_mode)
+    _run_compressed_custom_mm(formats, ct_kt_rows, boot_mode, dest_layout=dest_layout)
 
 
 @blackhole_only
 @pytest.mark.nightly
 @parametrize(
     formats=COMPRESSED_MM_FORMATS,
-    ct_kt_rows=FULL_GRID,
+    dest_layout=DEST_LAYOUTS,
+    ct_kt_rows=lambda dest_layout: full_grid(dest_layout),
 )
 def test_compressed_custom_mm_full_grid(
     formats,
+    dest_layout,
     ct_kt_rows,
     boot_mode=BootMode.DEFAULT,
 ):
-    _run_compressed_custom_mm(formats, ct_kt_rows, boot_mode)
+    _run_compressed_custom_mm(formats, ct_kt_rows, boot_mode, dest_layout=dest_layout)
 
 
 def _run_compressed_custom_mm(
@@ -151,8 +184,12 @@ def _run_compressed_custom_mm(
     loop_factor=1,
     max_ulp=None,
     clear_src=True,
+    dest_layout=CustomMmDestLayout.Dense,
 ):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
+    assert ct_dim <= _max_ct_dim(
+        dest_layout
+    ), f"ct_dim {ct_dim} does not fit {dest_layout.name} tiles in a SyncHalf DEST"
     rt_dim = 1  # compressed_custom_mm contract: rt_dim is always 1
     output_tile_cnt = rt_dim * ct_dim
 
@@ -208,7 +245,7 @@ def _run_compressed_custom_mm(
         test_config_kwargs=dict(
             test_name="sources/compressed_custom_mm_test.cpp",
             formats=formats,
-            templates=[CUSTOM_MM_CLEAR_SRC(clear_src)],
+            templates=[CUSTOM_MM_CLEAR_SRC(clear_src), CUSTOM_MM_LAYOUT(dest_layout)],
             runtimes=[
                 # num_faces_A is in0's active face count and num_faces_B is in1's full 4; the kernel CROSSES them into the
                 # unpB / unpA slots. num_faces is the pack count.

@@ -101,10 +101,10 @@ Pick the variant by its manifest name:
 
 | `GLM53_VARIANT` | KV cache | MTP | Users |
 |---|---|---|---|
-| `glm53` | scaled FP8 | none | 54 |
-| `glm53_mtp_kv_share` | scaled FP8 | 1 level | 52 |
-| `glm53_bf16` | BF16 | none | 34 |
-| `glm53_mtp_kv_share_bf16` | BF16 | 1 level | 31 |
+| `glm53` | scaled FP8 | none | 56 |
+| `glm53_mtp_kv_share` | scaled FP8 | 1 level | 53 |
+| `glm53_bf16` | BF16 | none | 35 |
+| `glm53_mtp_kv_share_bf16` | BF16 | 1 level | 32 |
 
 ```bash
 cd $TT_METAL_HOME && source python_env/bin/activate
@@ -133,6 +133,18 @@ Set only what is specific to the deployment:
 - `PREFILL_HF_MODEL` / `PREFILL_TTNN_CACHE`, when the weights are not at the
   adapter defaults. For an MTP variant, also `TT_GLM53_MTP_TTNN_CACHE`; the
   manifest pins the MTP cache to the weka path.
+
+### GLM-5.3 indexer key format
+
+For BFP4 keys, set `PREFILL_INDEXER_CACHE_DTYPE: "bfloat4_b"` in the rank
+binding's `global_env` and configure the same indexer key format on decode.
+The default is `bfloat8_b`. This setting is independent of the main KV cache.
+
+Both live publication (`PREFILL_ENABLE_MIGRATION=1`) and file export
+(`PREFILL_MIGRATION_EXPORT_TO_FILE=1`, takes precedence) describe the native
+key bytes in table config 1. Each 32-token chunk of 128-wide keys occupies
+2,304 bytes for BFP4 or 4,352 bytes for BFP8. Migration copies those bytes
+without conversion. Regenerate the table when changing formats.
 
 ### Missing weight-cache pieces
 
