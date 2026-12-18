@@ -2,6 +2,9 @@
 #include "io.hpp"
 #ifdef RING_PAIRS
 #include "ring.hpp"
+#ifdef RELAY_RING
+#include "relay.hpp"
+#endif
 #ifdef DUAL_RING
 #include "dual_ring.hpp"
 #endif
@@ -105,7 +108,11 @@ void kernel_main() {
     ring::alternate<odd>(count_pairs, shard, stream_keys, source, pt, send);
 #else
     noc_semaphore_wait(words(get_semaphore(REGISTER)), READERS);
+#ifdef RELAY_RING
+    relay::publish(2 * count_pairs, 6 + 3 * packets, send);
+#else
     ring::publish(count_pairs, send);
+#endif
 #endif
 #else
     const auto target = get_write_ptr(SUMS);

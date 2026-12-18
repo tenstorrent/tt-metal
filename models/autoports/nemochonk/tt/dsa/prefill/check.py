@@ -30,7 +30,7 @@ def expand_recorded_kv(packed, projected, prefix):
     return rows
 
 
-def report_scan(events, full):
+def report_scan(events, full, relay_ring=False):
     """Per-worker costs in microseconds per input token across a 512-row dispatch."""
     tables = events.reshape(-1, 96, 64).long()
     active = tables[:, :, 20] > 0
@@ -79,7 +79,7 @@ def report_scan(events, full):
     ring = values[:, 24:30]
     if (ring[:, 0] > 0).any():
         per_shard = []
-        for shard in range(5):
+        for shard in range(6 if relay_ring else 5):
             rows = ring[((values[:, 20] - 1) % 6 == shard) & (ring[:, 0] > 0)]
             if not len(rows):
                 per_shard.append([])
@@ -90,7 +90,7 @@ def report_scan(events, full):
     # The striped shard has no multicast profile. Its two movers
     # can instead record how far they advanced past each checkpoint.
     deferred = values[(values[:, 20] - 1) % 6 == 5, 25:31]
-    if len(deferred) and (deferred > 0).any():
+    if not relay_ring and len(deferred) and (deferred > 0).any():
         print("extra keys before cutoff on shard five, BRISC and NCRISC", deferred.float().mean(dim=0).tolist())
     checkpoints = values[:, 32:].reshape(-1, 2, 4, 4)
     for half, counters in zip(("BRISC", "NCRISC"), checkpoints.unbind(1), strict=True):
@@ -200,6 +200,7 @@ def run(
     pair_stream,
     flow_ring,
     dual_ring,
+    relay_ring,
     window_stream,
     pilot_bins,
     handoff_tail,
@@ -426,6 +427,7 @@ def run(
         pair_stream=pair_stream,
         flow_ring=flow_ring,
         dual_ring=dual_ring,
+        relay_ring=relay_ring,
         window_stream=window_stream,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
@@ -460,7 +462,7 @@ def run(
             # to estimate exposed return time. Entry skew is not removed.
             records = torch.stack([ttnn.to_torch(t) for t in counters])
             if scan_epochs:
-                report_scan(records[:, capacity:], full=prefix >= 32768 and tokens == capacity)
+                report_scan(records[:, capacity:], full=prefix >= 32768 and tokens == capacity, relay_ring=relay_ring)
             all_workers = records[:, :capacity].reshape(-1, 16).float()
             stats = all_workers[all_workers[:, 1] > 0]
             end = stats[:, 6]
@@ -935,6 +937,7 @@ def check_case(mesh, args, ckpt, path):
                 a.pair_stream,
                 a.flow_ring,
                 a.dual_ring,
+                a.relay_ring,
                 a.window_stream,
                 a.pilot_bins,
                 a.handoff_tail,
@@ -1030,6 +1033,7 @@ def main():
     parser.add_argument("--pair-stream", action="store_true")
     parser.add_argument("--flow-ring", action="store_true")
     parser.add_argument("--dual-ring", action="store_true")
+    parser.add_argument("--relay-ring", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")

@@ -2,6 +2,9 @@
 #include "io.hpp"
 #ifdef RING_PAIRS
 #include "ring.hpp"
+#ifdef RELAY_RING
+#include "relay.hpp"
+#endif
 #endif
 #ifdef STRIPED_TAIL
 #include "striped_reader.hpp"
@@ -384,7 +387,7 @@ void kernel_main() {
                 const auto before = stamp();
 #endif
                 cb_wait_front(SECOND_LOGITS, 1);
-#ifdef RING_PAIRS
+#if defined(RING_PAIRS) && !defined(RELAY_RING)
                 if (ring_active && begin_shared <= k && k < end_shared) {
                     ring::retire(k - begin_shared, stream.size(), credit);
                 }
@@ -756,7 +759,11 @@ void kernel_main() {
 #ifdef MULTICAST_INDEX
 #ifdef FLOW_RING
                 if (from_ring) {
+#ifdef RELAY_RING
+                    relay::issue(id, k - begin_shared, stream.size() / 32, credit);
+#else
                     ring::issue_group(k - begin_shared, shared_pages, striped);
+#endif
                 } else
 #elif defined(CONSUME_MULTICAST)
                 if (shared) {
@@ -974,6 +981,13 @@ void kernel_main() {
                 merge_rows<1>(id, start + i, nr, get_read_ptr(IDS));
                 cb_reserve_back(MERGE_DONE, 1);
                 cb_push_back(MERGE_DONE, 1);
+#endif
+#ifdef RELAY_RING
+                // A peer can still be pulling the last tiles. Q cannot
+                // reuse SUMS until the loader has drained those reads.
+                if (ring_active) {
+                    relay::finish(stream.size() / 32);
+                }
 #endif
             }
 #endif

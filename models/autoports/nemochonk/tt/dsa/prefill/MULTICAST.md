@@ -907,3 +907,76 @@ above. For the expanded BF16 version, replace `--compressed
 flags on a second run and add `--dual-ring`. Other cutoff options can
 be held fixed in both runs. Require exact output, ID and cache checks.
 Hardware validation of the dual sender schedule is pending.
+
+## Six peer relays for the shared index scan
+
+In the expanded BF16 replay 1797629310 at P811008, the mean index
+arrival was 13.532 µs/query and the mean wall time was 19.404. The
+shard-four sender spent 7.28 µs on payloads and 1.67 waiting for
+credits. Shard five's 4.41 µs on scalar consumption included about
+1.7 µs of final selection, already targeted by the handoff trial.
+At 4160 shared pages the per-reader HiFi4 score floor is 1.54 µs
+(256 cycles per page). The same floor applies to one 8 KiB copy
+per page per 32 B/cycle port. With six concurrent page requests from
+all 16 readers, one source serving 16 replies per six pages needs at
+least 4.11 µs on one port if all readers progress in lockstep.
+
+The opt-in `--relay-ring` replaces the five ordinary multicast loaders
+and seven striped loaders with six sources, one per shard. Each writes
+one copy of a 16-page block, one page per reader, then multicasts
+a single ready counter. Readers rotate their first requests among
+up to six sources and pull the pages into their usual chronological
+slots. The score, threshold, selection and merge code is unchanged.
+Six workers are free for a potential following-window pilot. This
+trial leaves them idle and adds no memory or program launches.
+
+A CPU simulation used 128 recorded queries per layer from each
+of the eight P811008 captures, allowing 55 cycles per potential
+hit, 42 per active row and 220000 per compaction. With 760–860 cycles
+of minimum service per score page, 580–930 cycles of sender cost per
+page and 50 additional exposed cycles per reader page, the model
+predicted 0.63–1.07 µs/query of savings before terminal selection.
+At 960 cycles of service and 140 extra cycles for reads, the same
+model predicted a 0.28 µs regression. The central risk is exposed
+NoC contention. Each 1 µs saved at P811008 is about 5.08 s over
+eight layers for linear scaling above 262144. This change alone
+is unlikely to save 4% of end-to-end cold prompt time.
+
+* The final 40 KiB of SUMS holds five generation slots. IQ uses
+  the first 8 KiB. The saved page-table suffix starts at 16 KiB
+  and fits below 24 KiB. TEMP still holds the three six-page score
+  groups. The publisher waits for all 16 registrations. Empty and
+  partial windows bypass all relay traffic.
+* A reader releases a block only after its final local read barrier.
+  One six-page transfer can finish two blocks at the end. Each slot
+  has a separate generation counter on the loader. Reuse requires
+  16 votes per previous generation. A transfer extending past a block
+  boundary consumes at most four pages of the next block. The
+  64-page lead covers this, the two-page score lookahead and up to
+  15 pages of checkpoint skew. Skew cannot stop an earlier retirement.
+* Payload barriers drain the preceding ready signal before reusing
+  its source word. After all last-block credits arrive, the sender
+  releases SUMS on every reader. This signal is needed only before
+  Q input can reach the compute kernel. The sender also waits for
+  all table restores before it exits.
+
+CPU mocks ran the feeder, tilizer, relay and table restoration with
+randomized scheduling and reordering before NoC barriers. Undefined
+behavior sanitization covered 3066 schedules, including 1814 idle
+cases, 36542944 page deliveries and 20032 table restores. Block
+sizes were 32, 64 and 128. Another 640 descriptor pairs verified
+routes, the six freed workers, unchanged allocation sizes on every
+remaining worker, and rejection of unsupported options.
+
+For the expanded replay, take the combined arguments above, replace
+`--compressed --fast-compact --kv-pairs` with `--expand-replay`, and
+add `--ring-pairs 3 --pilot-bins --flow-ring --pair-stream
+--window-stream`. Run again with `--relay-ring`. Keep `--handoff-tail`
+identical on both sides when testing that combination. Relay mode
+excludes `--dual-ring` and `--defer-tail`. Require identical ordered
+IDs, cache updates and outputs. Check both the six loader counters
+and uninstrumented wall time before changing any default.
+
+Estimated 0.21 h for analysis, 0.40 h engineering and 0.08 h for
+device checks. Actual CPU work was about 0.18 h for analysis and
+0.10 h for implementation and checks. Device replay is pending.

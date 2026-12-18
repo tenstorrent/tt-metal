@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "ring.hpp"
+
+namespace pf::relay {
+
+// The common SUMS allocation starts with 8 KiB of IQ and a small
+// table of suffix addresses at 16 KiB. Its top 40 KiB are unused from
+// registration until the first attention row. Each reader hosts one
+// key page in every generation. All readers keep their own RING_INPUT.
+constexpr uint32_t PAGE = 8192, OFFSET = 3 * PAGE, SLOTS = 5;
+static_assert(RING_PAIRS == 3 && READERS == 16 && SHARDS == 6);
+static_assert(OFFSET + SLOTS * PAGE == 16 * 4096);
+static_assert(ring::SUFFIX + (TOKENS / ring::BLOCK + 4) * 4 <= OFFSET);
+// A six-page read can cross one watermark, by at most four pages
+// because both extents are even. The 64-page lead covers this skew,
+// 15 pages between query groups and two pages of score lookahead.
+static_assert((SLOTS - 1) * READERS >= 15 + 2 + 2 * ring::PAGES);
+constexpr uint32_t slot(uint32_t block) { return block % SLOTS; }
+constexpr uint32_t credit(uint32_t block) { return ARRIVED - SLOTS + slot(block); }
+constexpr uint32_t blocks(uint32_t pages) { return (pages + READERS - 1) / READERS; }
+static_assert(credit(0) > METADATA_READY && ARRIVED < REGISTER);
+inline uint32_t staging(uint32_t block) { return get_read_ptr(SUMS) + OFFSET + PAGE * slot(block); }
+
+template <class Send>
+inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
+    const auto ready = get_semaphore(ARRIVED);
+    const auto groups = blocks(total);
+    auto notify = [&](uint32_t value) {
+        noc_semaphore_set(words(ready), value);
+        send(ready, ready, true, 4);
+    };
+#ifdef SCAN_EVENTS
+    const auto debug = words(get_write_ptr(INFO) + ring::PROFILE_OFFSET);
+    uint32_t tiles = 0, credits = 0, payload = 0, signals = 0;
+#endif
+    for (uint32_t block = 0; block < groups; ++block) {
+        const auto left = total - block * READERS;
+        const auto n = left < READERS ? left : READERS;
+#ifdef SCAN_EVENTS
+        const auto start = ring::now();
+#endif
+        // SOURCE_TILES holds exactly three blocks of sixteen pages.
+        cb_wait_front(SOURCE_TILES, n * 4);
+#ifdef SCAN_EVENTS
+        const auto have = ring::now();
+#endif
+        if (block >= SLOTS) {
+            noc_semaphore_wait(words(get_semaphore(credit(block))), block / SLOTS * READERS);
+        }
+#ifdef SCAN_EVENTS
+        const auto released = ring::now();
+#endif
+        const auto src = get_read_ptr(SOURCE_TILES);
+        const auto dst = staging(block);
+        for (uint32_t j = 0; j < n; ++j) {
+            const auto xy = get_arg_val<uint32_t>(peer_arg + j);
+            noc_async_write(src + j * PAGE, get_noc_addr(xy >> 16, xy & 65535, dst), PAGE);
+        }
+        // This barrier also drains the preceding notification before
+        // changing the source word. No payload is visible early.
+        noc_async_write_barrier();
+        cb_pop_front(SOURCE_TILES, n * 4);
+#ifdef SCAN_EVENTS
+        const auto posted = ring::now();
+        tiles += have - start;
+        credits += released - have;
+        payload += posted - released;
+        if (block + 1 == groups) {
+            debug[0] = groups;
+            debug[1] = tiles;
+            debug[2] = credits;
+            debug[3] = payload;
+            debug[4] = signals;
+            debug[5] = 0;
+        }
+#endif
+        notify(block + 1);
+#ifdef SCAN_EVENTS
+        signals += ring::now() - posted;
+#endif
+    }
+    noc_async_write_barrier();
+    // The last credit proves all sixteen readers completed every read,
+    // including the partial block. Release SUMS independently of table
+    // restoration. No reader needs this signal to finish its scan.
+    const auto last = groups - 1;
+    noc_semaphore_wait(words(get_semaphore(credit(last))), (last / SLOTS + 1) * READERS);
+    notify(groups + 1);
+    noc_async_write_barrier();
+    noc_semaphore_wait(words(get_semaphore(REGISTER)), 2 * READERS);
+}
+
+inline void fetch(uint32_t id, uint32_t first, uint32_t n) {
+    const auto block = (first + n - 1) / READERS;
+    cb_reserve_back(RING_INPUT, 4 * n);
+    noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), block + 1);
+    const auto target = get_write_ptr(RING_INPUT);
+    // Mix the first request across source ports. DMA completion still
+    // exposes a contiguous group of tiles to the original score kernel.
+    uint32_t offset = id / SHARDS % ring::PAGES;
+    if (offset >= n) {
+        offset = 0;
+    }
+    for (uint32_t j = 0; j < n; ++j) {
+        const auto page = first + offset;
+        const auto xy = get_arg_val<uint32_t>(9 + (page % READERS) * SHARDS + id % SHARDS);
+        noc_async_read(get_noc_addr(xy >> 16, xy & 65535, staging(page / READERS)), target + offset * PAGE, PAGE);
+        if (++offset == n) {
+            offset = 0;
+        }
+    }
+}
+
+template <class Credit>
+inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledge) {
+    if (delta % ring::KEYS) {
+        return;
+    }
+    const auto page = delta / 32;
+    const auto n = ring::page_count(page, total);
+    if (!page) {
+        fetch(id, 0, n);
+    }
+    noc_async_read_barrier();
+    cb_push_back(RING_INPUT, 4 * n);
+    const auto next = page + n;
+    const auto block = page / READERS;
+    if (next / READERS != block || next == total) {
+        acknowledge(credit(block));
+    }
+    if (next == total) {
+        // The final six-page read may finish two blocks.
+        if ((next - 1) / READERS != block) {
+            acknowledge(credit(block + 1));
+        }
+    } else {
+        fetch(id, next, ring::page_count(next, total));
+    }
+}
+
+inline void finish(uint32_t pages) { noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), blocks(pages) + 1); }
+
+}  // namespace pf::relay
