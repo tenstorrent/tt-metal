@@ -90,7 +90,7 @@ def test_affine_presence_is_a_separate_program(device, shape, num_groups, grid, 
 
     device.clear_program_cache()
     for with_affine in (True, False, True):
-        torch_input = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+        torch_input = (3 * torch.randn(shape, dtype=torch.float32) + 5).to(torch.bfloat16)
         expected = torch_group_norm(
             torch_input, num_groups, gamma=gamma if with_affine else None, beta=beta if with_affine else None, eps=1e-5
         )

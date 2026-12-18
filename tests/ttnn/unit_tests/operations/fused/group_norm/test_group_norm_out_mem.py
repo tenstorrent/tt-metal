@@ -173,7 +173,7 @@ def test_interleaved_out_mem_cache(device, first, second):
 def test_sharded_memory_config_errors(device, expect_error):
     torch.manual_seed(0)
     shape, G = (1, 1, 1024, 1280), 32
-    x = torch.randn(shape, dtype=torch.float32).to(torch.bfloat16)
+    x = (3 * torch.randn(shape, dtype=torch.float32) + 5).to(torch.bfloat16)
     bs_cfg = block_shard_memory_config(shape, (8, 8), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     tt_x = create_ttnn_input_tensor(x, device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=bs_cfg)
 
