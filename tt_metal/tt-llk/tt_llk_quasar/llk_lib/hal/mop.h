@@ -21,9 +21,6 @@
 namespace hal::mop
 {
 
-/**
- * @brief Select a MOP Expander template.
- */
 enum class MopTemplate : std::uint8_t
 {
     Template0,
@@ -70,7 +67,6 @@ constexpr std::uint32_t bank_word_index(const std::size_t bank0_field_offset)
     return static_cast<std::uint32_t>((bank0_field_offset - offsetof(mop_config_regs_t, BANK0_LOOP0_LEN)) / sizeof(std::uint32_t));
 }
 
-// MopCfg bank word indices, derived from mop_config_regs_t.
 inline constexpr std::uint32_t OUTER_COUNT_WORD = bank_word_index(offsetof(mop_config_regs_t, BANK0_LOOP0_LEN));
 inline constexpr std::uint32_t INNER_COUNT_WORD = bank_word_index(offsetof(mop_config_regs_t, BANK0_LOOP1_LEN));
 inline constexpr std::uint32_t START_OP_WORD    = bank_word_index(offsetof(mop_config_regs_t, BANK0_LOOP_START_INSTR0));
@@ -136,7 +132,7 @@ struct Template1Plan
 } // namespace detail
 
 /**
- * @brief Hold a complete MOP Expander configuration built by @ref foreach_mask_bit or @ref outer.
+ * @brief Hold a complete MOP expander configuration built by @ref foreach_mask_bit or @ref outer.
  *
  * @tparam Plan: Compile-time shape that selects which MopCfg words @ref program writes.
  * @note Spell the type as `mop::cfg`; class template argument deduction recovers the plan.
@@ -149,8 +145,6 @@ inline __attribute__((always_inline)) auto program(const cfg<Plan> &config);
 
 template <typename Plan>
 inline __attribute__((always_inline)) auto program_queued(const cfg<Plan> &config);
-
-// ---------------- Template 0 ----------------
 
 /**
  * @brief Hold the ops issued for a clear mask bit.
@@ -342,11 +336,6 @@ constexpr cfg<detail::Template0Plan<HasA123, HasB>> foreach_mask_bit(const IfCle
     return cfg<detail::Template0Plan<HasA123, HasB>>(clear, set);
 }
 
-// ---------------- Template 1 ----------------
-
-/**
- * @brief Hold the inner loop of a Template 1 configuration.
- */
 template <std::uint32_t Count>
 struct InnerLoop
 {
@@ -574,8 +563,6 @@ constexpr auto outer(const Sequence<Start...> start, const InnerLoop<Inner> inne
     return outer<Outer>(detail::single(start), inner, end);
 }
 
-// ---------------- Programming ----------------
-
 namespace detail
 {
 template <MopTemplate Tmpl, Bank Selected>
@@ -613,9 +600,9 @@ inline __attribute__((always_inline)) auto program(const cfg<Plan> &config)
 /**
  * @brief Stage and publish a configuration in HW automatic-handoff mode.
  *
- * Writes the active words of @p config to the hardware-aliased Bank 0 register window (blocking
- * automatically if both banks are occupied, so no mop_expander_idle() is required) and publishes
- * the bank by writing MOP_CONFIG = 1 (cfg_done = 1, sw_control = 0).
+ * Writes the active words of @p config to the hardware-aliased Bank 0 register window (the writes
+ * block while both banks are occupied) and publishes the bank by writing MOP_CONFIG = 1
+ * (cfg_done = 1, sw_control = 0).
  *
  * @param config: Configuration built by @ref foreach_mask_bit or @ref outer.
  * @return A stateless handle to run or encode a MOP on the active bank, not a reservation
@@ -633,8 +620,6 @@ inline __attribute__((always_inline)) auto program_queued(const cfg<Plan> &confi
     config.template commit<true, Bank::Bank0>();
     return detail::QueuedProgram<Plan::tmpl> {};
 }
-
-// ---------------- Running ----------------
 
 /**
  * @brief Select who writes the high 24 bits of a Template 0 mask, which runs of more than 8 iterations read.

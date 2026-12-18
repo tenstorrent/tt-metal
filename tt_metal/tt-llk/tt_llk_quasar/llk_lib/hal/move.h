@@ -4,7 +4,7 @@
 
 #pragma once
 
-// Public umbrella header for Quasar Matrix-Unit row moves (`hal::move`).
+// Public umbrella header for Quasar FPU row moves (`hal::move`).
 #include "move/factories.h"
 #include "move/span.h"
 #include "move/transfer.h"

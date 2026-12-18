@@ -17,7 +17,7 @@ namespace hal::sfpu
 /**
  * @brief Select the conversion of @ref Cast (`SFPCAST.InstrMod`).
  *
- * `SMAG32` is a 32-bit sign-magnitude integer, the form integer register-file formats take in an LREG.
+ * `SMAG32` is a 32-bit sign-magnitude integer, the form integer register-file formats take in an LReg.
  * The stochastic variants round by the per-lane PRNG instead of to nearest even.
  */
 enum class CastMode : std::uint8_t
@@ -31,7 +31,7 @@ enum class CastMode : std::uint8_t
 };
 
 /**
- * @brief Describe one format conversion between LREG representations (`SFPCAST`).
+ * @brief Describe one format conversion between LReg representations (`SFPCAST`).
  *
  * Provide `.mode`, `.dest` and `.source` explicitly.
  *
@@ -47,7 +47,7 @@ struct Cast
 /**
  * @brief Select the input and reduced output precision of @ref Round (`SFP_STOCH_RND.InstrMod[2:0]`).
  *
- * The result keeps its LREG container (FP32 for a floating-point target, SMAG32 for an integer one)
+ * The result keeps its LReg container (FP32 for a floating-point target, SMAG32 for an integer one)
  * but only carries the precision of the target, saturated to its range.
  */
 enum class RoundTarget : std::uint8_t
@@ -141,7 +141,7 @@ constexpr std::uint32_t encode(const Round desc)
 namespace operation
 {
 
-/** @brief Encode a format conversion between LREG representations (`SFPCAST`). */
+/** @brief Encode a format conversion between LReg representations (`SFPCAST`). */
 template <Cast Descriptor>
 [[nodiscard]] constexpr hal::Operation cast()
 {

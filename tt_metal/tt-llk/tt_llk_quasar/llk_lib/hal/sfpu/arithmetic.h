@@ -52,8 +52,9 @@ enum class IntAddCc : std::uint8_t
  * only by `AddImmediate`. The default `cc` leaves the CC Result unchanged.
  *
  * @note The CC Result is only written on active lanes.
- * @note Quasar A0 erratum: issue another instruction (such as `hal::nop::vector()`)
- *       between a 2-cycle instruction and an `IntAdd` that reads its result through `dest`.
+ * @note Quasar A0 erratum: when `SFPIADD` reads through `dest` the result of a 2-cycle instruction
+ *       (such as any MAD-unit instruction) issued directly before it, issue another instruction,
+ *       such as `hal::nop::vector()`, in between.
  */
 struct IntAdd
 {
@@ -86,8 +87,9 @@ enum class ShiftFill : std::uint8_t
  * magnitude are used. Provide `.operation` and `.dest` explicitly, `.source` for `ByRegister` and
  * `SourceByImmediate`, and a signed 12-bit `.immediate` for the immediate forms.
  *
- * @note Quasar A0 erratum: issue another instruction between a 2-cycle instruction and a
- *       `Shift` that reads its result through `dest`.
+ * @note Quasar A0 erratum: when `SFPSHFT` reads through `dest` the result of a 2-cycle instruction
+ *       (such as any MAD-unit instruction) issued directly before it, issue another instruction,
+ *       such as `hal::nop::vector()`, in between.
  */
 struct Shift
 {
@@ -157,13 +159,13 @@ enum class SwapMode : std::uint8_t
 /**
  * @brief Describe one register exchange or per-lane min/max sort step (`SFPSWAP`).
  *
- * Both registers are written, so both must be LREGs. Provide `.mode`, `.dest` and `.source`
+ * Both registers are written, so both must be LRegs. Provide `.mode`, `.dest` and `.source`
  * explicitly, and `.format` for every mode except `Unconditional`.
  *
  * @note Takes 2 cycles on ISA v4.0. With `ControlRegister::index_tracking`, `LREG4..7` follow the
  *       exchange of `LREG0..3`, so both operands must then be in `L0..L3`.
- * @note Quasar A0 erratum: issue another instruction between a 2-cycle instruction and a
- *       `Swap`.
+ * @note Quasar A0 erratum: when `SFPSWAP` directly follows a 2-cycle instruction (such as any
+ *       MAD-unit instruction), issue another instruction, such as `hal::nop::vector()`, in between.
  */
 struct Swap
 {
@@ -190,8 +192,9 @@ enum class NonlinearFunction : std::uint8_t
  * Provide `.function`, `.dest` and `.source` explicitly. Estimates are accurate to FP16_B precision
  * (at most 3 ULP for the reciprocal, 2 for `Exp`, 1 for `Sqrt` and `Tanh`).
  *
- * @note Quasar A0 erratum: issue another instruction between a 2-cycle instruction and a
- *       dependent `Sqrt`, `Exp` or `Tanh`.
+ * @note Quasar A0 erratum: when an `SFPNONLINEAR` `Sqrt`, `Exp` or `Tanh` reads the result of a
+ *       2-cycle instruction (such as any MAD-unit instruction) issued directly before it, issue
+ *       another instruction, such as `hal::nop::vector()`, in between.
  */
 struct Nonlinear
 {

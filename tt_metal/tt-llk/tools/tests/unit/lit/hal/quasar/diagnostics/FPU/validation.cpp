@@ -15,7 +15,6 @@
 // RUN: %{diagnose} %t/standalone.cpp
 // RUN: %{diagnose} -iquote %{tt_llk_root}/tt_llk_quasar/arch/trinity -I %{tt_llk_root}/tt_llk_quasar %t/four-row-variant.cpp
 //
-// Eltwise negative diagnostics:
 // RUN: not %{diagnose} %t/eltwise-unset-op.cpp 2>&1 | FileCheck %s --check-prefix=ELW_OP
 // RUN: not %{diagnose} %t/eltwise-forged-op.cpp 2>&1 | FileCheck %s --check-prefix=ELW_OP
 // RUN: not %{diagnose} %t/eltwise-forged-bcast.cpp 2>&1 | FileCheck %s --check-prefix=ELW_BCAST
@@ -26,7 +25,6 @@
 // RUN: not %{diagnose} %t/eltwise-dst-oob.cpp 2>&1 | FileCheck %s --check-prefix=COUNTER_DST_OOB
 // RUN: not %{diagnose} %t/eltwise-forged-clr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CLR
 //
-// EltwiseDi negative diagnostics:
 // RUN: not %{diagnose} %t/eltwisedi-unset-op.cpp 2>&1 | FileCheck %s --check-prefix=ELW_OP
 // RUN: not %{diagnose} %t/eltwisedi-forged-op.cpp 2>&1 | FileCheck %s --check-prefix=ELW_OP
 // RUN: not %{diagnose} %t/eltwisedi-forged-bcast.cpp 2>&1 | FileCheck %s --check-prefix=ELW_BCAST
@@ -44,14 +42,12 @@
 // RUN: not %{diagnose} %t/eltwisedi-dst-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=DI_DST_ALIGN
 // RUN: not %{diagnose} %t/eltwisedi-forged-clr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CLR
 //
-// Matmul negative diagnostics:
 // RUN: not %{diagnose} %t/matmul-forged-mode.cpp 2>&1 | FileCheck %s --check-prefix=MM_MODE
 // RUN: not %{diagnose} %t/matmul-unset-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
 // RUN: not %{diagnose} %t/matmul-forged-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
 // RUN: not %{diagnose} %t/matmul-dst-oob.cpp 2>&1 | FileCheck %s --check-prefix=COUNTER_DST_OOB
 // RUN: not %{diagnose} %t/matmul-forged-clr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CLR
 //
-// MatmulDi negative diagnostics:
 // RUN: not %{diagnose} %t/matmuldi-forged-mode.cpp 2>&1 | FileCheck %s --check-prefix=MM_MODE
 // RUN: not %{diagnose} %t/matmuldi-unset-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
 // RUN: not %{diagnose} %t/matmuldi-forged-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
@@ -63,7 +59,6 @@
 // RUN: not %{diagnose} %t/matmuldi-dst-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=DI_DST_ALIGN
 // RUN: not %{diagnose} %t/matmuldi-forged-clr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CLR
 //
-// Pool negative diagnostics:
 // RUN: not %{diagnose} %t/pool-unset-fn.cpp 2>&1 | FileCheck %s --check-prefix=POOL_FN
 // RUN: not %{diagnose} %t/pool-forged-fn.cpp 2>&1 | FileCheck %s --check-prefix=POOL_FN
 // RUN: not %{diagnose} %t/pool-forged-mode.cpp 2>&1 | FileCheck %s --check-prefix=POOL_MODE
@@ -72,7 +67,6 @@
 // RUN: not %{diagnose} %t/pool-dst-oob.cpp 2>&1 | FileCheck %s --check-prefix=COUNTER_DST_OOB
 // RUN: not %{diagnose} %t/pool-forged-clr.cpp 2>&1 | FileCheck %s --check-prefix=BAD_CLR
 //
-// ShiftSrcB negative diagnostics:
 // RUN: not %{diagnose} %t/shift-forged-mode.cpp 2>&1 | FileCheck %s --check-prefix=SHIFT_MODE
 // RUN: not %{diagnose} %t/shift-unset-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
 // RUN: not %{diagnose} %t/shift-forged-mod.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
@@ -89,7 +83,6 @@
 // RUN: FileCheck %s --check-prefix=MULTI_MMDI < %t/multi-invalid-matmuldi.err
 // RUN: FileCheck %s --check-prefix=NO_TRAP < %t/multi-invalid-matmuldi.err
 //
-// Sequence validation, direct-issuer rejection, and dynamic/runtime API rejection:
 // RUN: not %{diagnose} %t/sequence-invalid-desc.cpp 2>&1 | FileCheck %s --check-prefix=DI_DST_ALIGN
 // RUN: not %{diagnose} %t/direct-issuer-invalid.cpp 2>&1 | FileCheck %s --check-prefix=BAD_MOD
 // RUN: not %{diagnose} %t/dynamic-nttp.cpp 2>&1 | FileCheck %s --check-prefix=DYNAMIC

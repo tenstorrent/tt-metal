@@ -21,10 +21,7 @@ constexpr Operation make_operation(std::uint32_t word);
 /**
  * @brief One Tensix instruction encoded by a HAL encoder, to issue later with @ref run.
  *
- * Only HAL encoders construct an Operation, so a kernel cannot issue a raw instruction word. It is one
- * 32-bit word, so a constexpr table of Operations selected at run time costs what a table of raw words does.
  * The public immutable word makes Operation a structural template argument for hal::sequence.
- * Conversion to a raw word is explicit: an instruction is never an implicit count, mask or index.
  *
  * @code
  * constexpr hal::Operation table[] = {
@@ -68,7 +65,7 @@ private:
 
 namespace detail
 {
-/** @brief Wrap a word a HAL encoder produced; only HAL encoders may call this. */
+/** @brief Wrap a word a HAL encoder produced. */
 constexpr Operation make_operation(const std::uint32_t word)
 {
     return Operation {word};
@@ -91,9 +88,9 @@ inline __attribute__((always_inline)) void run_immediate()
 /**
  * @brief Issue an encoded operation.
  *
- * Issued through the instruction buffer, as production's TT_* macros. The compiler's ttinsn builtin already emits
- * an immediate instruction when the word folds to a constant, so no compile-time check is needed here; one
- * (__builtin_constant_p) kept GCC from hoisting runtime encodings out of unrolled tile loops.
+ * Issued through the instruction buffer, like the TT_* macros. The ttinsn builtin already emits an immediate
+ * instruction when the word folds to a constant; a __builtin_constant_p check here would keep GCC from hoisting
+ * runtime encodings out of unrolled tile loops.
  */
 inline __attribute__((always_inline)) void run(const Operation operation)
 {

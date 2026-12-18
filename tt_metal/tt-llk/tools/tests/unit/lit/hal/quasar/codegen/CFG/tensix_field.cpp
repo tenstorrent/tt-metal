@@ -28,7 +28,7 @@ extern "C" __attribute__((noinline, used)) void write_constant_low_and_high()
 {
     // Word 2 (< 256): byte 1
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Fp32_enabled, 1u>();
-    // Word 261 (>= 256, CurrentThread on MATH = T1 -> word 261): byte 0 via bit-8 alias
+    // Word 261 (>= 256, FidelityBase of the Math thread (TRISC1)): byte 0 via bit-8 alias
     cfg::write<cfg::Access::TensixCfgUnit, cfg::FidelityBase[hal::CurrentThread].Phase, 2u>();
     // Word 272 (>= 256, AddrModAb[T1][0]): grouped across bytes 0 and 1 via bit-8 alias
     cfg::write<cfg::Access::TensixCfgUnit>(

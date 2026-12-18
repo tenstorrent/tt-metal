@@ -17,7 +17,7 @@ namespace hal::sfpu
 {
 
 /**
- * @brief Describe one register-file load into an LREG (`SFPLOAD`).
+ * @brief Describe one register-file load into an LReg (`SFPLOAD`).
  *
  * Reads the even or odd columns of four rows starting at
  * `row_offset + RWC_Dest + Dest_Base` (the `Dest` RWC addresses `SrcS` too) and converts them per
@@ -44,15 +44,15 @@ struct Load
 };
 
 /**
- * @brief Describe one LREG store into a register file (`SFPSTORE`).
+ * @brief Describe one LReg store into a register file (`SFPSTORE`).
  *
  * Writes the even or odd columns of four rows starting at `row_offset + RWC_Dest + Dest_Base`,
- * converting from the LREG per `format`. Provide `.source` and `.address_modifier` explicitly.
+ * converting from the LReg per `format`. Provide `.source` and `.address_modifier` explicitly.
  *
  * @note `done` on a `SrcS` store sets the write dvalid of the current bank and flips the write bank;
  *       on a `Dest` store it updates the `Dest` dvalid per `hal::cfg::SfpuDestDvalidCtrl`.
  * @note A `SrcS` store stalls while the write dvalid of the current bank is still set.
- * @note `MemoryFormat::Implied` stores FP32 LREG contents in the bank's implied format.
+ * @note `MemoryFormat::Implied` stores FP32 LReg contents in the bank's implied format.
  * @note `MemoryFormat::Hi16` and `Lo16` stores write all 32 bits, so their `row_offset` is bounded as a
  *       32-bit format (`Dest` `[0, 508]`, `SrcS` `[0, 8]`).
  * @note `source` may be a constant up to `Constant::Programmable2`; `Programmable3..5` and `LaneId`
@@ -75,7 +75,7 @@ struct Store
  * - `Fp16b` / `Fp16a`: convert a bfloat16 / IEEE binary16 pattern to FP32.
  * - `Uint16`: zero-extend to UINT32.
  * - `Int16`: sign-extend to INT32.
- * - `Hi16Only` / `Lo16Only`: write only the upper / lower LREG half and preserve the other, so a
+ * - `Hi16Only` / `Lo16Only`: write only the upper / lower LReg half and preserve the other, so a
  *   pair of them loads an arbitrary 32-bit pattern (see @ref load_constant32).
  */
 enum class ImmediateFormat : std::uint8_t
@@ -89,12 +89,12 @@ enum class ImmediateFormat : std::uint8_t
 };
 
 /**
- * @brief Describe one immediate load into every lane of an LREG (`SFPLOADI`).
+ * @brief Describe one immediate load into every lane of an LReg (`SFPLOADI`).
  *
  * Provide `.dest` and `.format` explicitly. `value` is the raw 16-bit pattern in `[0, 0xffff]`.
  *
  * @note Quasar A0 erratum: an `Fp16a` infinity or NaN (exponent `0x1f`) converts to a
- *       wrong FP32 exponent and is rejected; load it as `Fp16b` instead.
+ *       wrong FP32 exponent; load it as `Fp16b` instead.
  */
 struct LoadImmediate
 {
@@ -109,8 +109,6 @@ struct LoadImmediate
  * - `srcs_write_done`: set the write dvalid of the current `SrcS` bank and flip the write bank.
  * - `srcs_read_done`: clear the read dvalid of the current `SrcS` bank and flip the read bank.
  * - `dest_done`: update the `Dest` dvalid per `hal::cfg::SfpuDestDvalidCtrl`.
- *
- * Set at least one flag; a pure bubble is `hal::nop::vector()`.
  */
 struct Nop
 {
@@ -287,9 +285,8 @@ namespace operation
 {
 
 /**
- * @brief Encode the two-instruction sequence loading a 32-bit pattern into every lane of an LREG.
+ * @brief Encode the two-instruction sequence loading a 32-bit pattern into every lane of an LReg.
  *
- * @tparam Dest: LREG to load.
  * @tparam Value: 32-bit pattern, loaded as its lower then upper half (`Lo16Only`, `Hi16Only`).
  */
 template <LReg Dest, std::uint32_t Value>

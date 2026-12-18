@@ -29,10 +29,10 @@
  *         once the L1 request is accepted; @ref Counter::fetch_add returns the pre-increment value
  *         to its destination GPR asynchronously.
  *       - Blocking atomics (@ref FifoSlots::pop, @ref FifoSlots::push, their batch variants, @ref FifoSlots::wait_while, @ref Lock)
- *         retry in hardware until their condition succeeds, blocking subsequent Scalar-unit
- *         instructions; stall dependent non-Scalar units (FPU, UNPACK, PACK, CFG) on
+ *         retry in hardware until their condition succeeds, blocking subsequent Scalar Unit
+ *         instructions; stall dependent non-Scalar units (FPU, Unpack, Pack, CFG) on
  *         @ref hal::sync::StallCondition::ScalarIdle when they depend on the atomic result.
- *       - Drain the Scalar unit (@ref hal::sync::wait::unit_idle<BusyUnit::Scalar>()) before
+ *       - Drain the Scalar Unit (@ref hal::sync::wait::unit_idle<BusyUnit::Scalar>()) before
  *         reading atomic-written GPRs via RISC MMIO or observing atomic L1 writes from the RISC.
  */
 namespace hal::atomic
@@ -91,8 +91,6 @@ constexpr std::uint32_t fifo_log2(const std::uint32_t slots)
 
 // A single producer/consumer (or externally serialized endpoint) keeps a successful snapshot
 // check valid until the update: the opposite endpoint can only add availability.
-// MOP encodings cannot perform this RISC-side diagnostic on each execution.
-// Evaluated only inside LLK_ASSERT so disabled assertions perform no synchronization or reads.
 template <std::uint32_t CapacitySlots, std::uint32_t Slots, FifoPointer Pointer, std::uint32_t Addr>
 inline __attribute__((always_inline)) bool is_valid_fifo_batch(const hal::Gpr<Addr> control_address)
 {
@@ -175,7 +173,6 @@ struct Counter
         atomic::set_address(address, l1_byte_address);
     }
 
-    /** @brief Return an encoding view for this counter. */
     constexpr Operations operation() const noexcept
     {
         return {};
@@ -202,8 +199,6 @@ struct Counter
  * @param address Address GPR to prepare with @ref Counter::set_address.
  * @param selection Compile-time `word<0>` (default) through `word<3>`.
  */
-// The unnamed type parameter here and on lock/pop/push prevents an explicit number from
-// binding to a deduced GPR index when the caller intended a word or batch size.
 template <std::uint8_t WidthBits, typename = void, std::uint32_t Addr, std::uint8_t Word = 0u>
 inline constexpr Counter<WidthBits, Addr, Word> counter(const hal::Gpr<Addr> address, WordIndex<Word> selection = {}) noexcept
 {
@@ -220,9 +215,7 @@ inline constexpr Counter<WidthBits, Addr, Word> counter(const hal::Gpr<Addr> add
  * @tparam CapacitySlots FIFO capacity in slots, a power of two in `[1, 16384]`.
  * @tparam Addr Control-line address GPR index prepared with @ref set_address.
  * @note Establish that the full batch is available and serialize callers advancing the same
- *       endpoint for multi-slot operations (`Slots > 1`). With LLK assertions enabled,
- *       @ref pop_batch and @ref push_batch synchronize with earlier work and verify the live L1 counters
- *       before advancing. Encodings from @ref operation() perform no live-state check.
+ *       endpoint for multi-slot operations (`Slots > 1`).
  */
 template <std::uint32_t CapacitySlots, std::uint32_t Addr>
 struct FifoSlots
@@ -231,7 +224,7 @@ struct FifoSlots
         detail::is_power_of_two(CapacitySlots) && CapacitySlots <= detail::FifoSlotsMax,
         "ATINCGETPTR FIFO capacity must be a power of two in [1, 16384] slots");
 
-    /** @brief Encode FIFO operations without issuing instructions or checking live counters. */
+    /** @brief Encode FIFO operations without issuing instructions. */
     struct Operations
     {
         /** @brief Encode a single-slot read-pointer advance. */
@@ -297,7 +290,6 @@ struct FifoSlots
         atomic::set_address(control_address, l1_byte_address);
     }
 
-    /** @brief Return an encoding view for this FIFO. */
     constexpr Operations operation() const noexcept
     {
         return {};
@@ -373,10 +365,10 @@ inline constexpr FifoSlots<Slots, Addr> fifo_slots(const hal::Gpr<Addr> control_
  * @tparam Addr Address GPR index prepared with @ref set_address.
  * @tparam Word 32-bit word within the 16-byte L1 line, in `[0, 3]`.
  * @note Ordering with critical sections:
- *       - **Acquire side**: ATCAS retries in hardware and blocks subsequent Scalar-unit
+ *       - **Acquire side**: ATCAS retries in hardware and blocks subsequent Scalar Unit
  *         instructions, but does not block Tensix issue to other units or the RISC. Follow
  *         @ref acquire with @ref hal::sync::wait::stall on @ref hal::sync::StallCondition::ScalarIdle
- *         for non-Scalar Tensix critical sections (FPU, UNPACK, PACK, CFG, SFPU), or
+ *         for non-Scalar Tensix critical sections (FPU, Unpack, Pack, CFG, SFPU), or
  *         @ref hal::sync::wait::unit_idle<BusyUnit::Scalar>() for RISC critical sections.
  *       - **Release side**: Before calling @ref release, ensure all critical-section work has
  *         completed so another holder cannot observe partial updates: stall
@@ -425,7 +417,6 @@ struct Lock
         atomic::set_address(address, l1_byte_address);
     }
 
-    /** @brief Return an encoding view for this lock. */
     constexpr Operations operation() const noexcept
     {
         return {};

@@ -14,9 +14,7 @@
 namespace hal::cfg
 {
 
-// ============================================================
 // ALU (words 0..11, shadowed: shadow slots 0..2)
-// ============================================================
 
 // 128-bit slot anchors for COMMIT_SHADOW / 128-bit WRCFG / MMIO arrays covering ALU slots 0..2.
 inline constexpr Field AluReg0 {0, 0, 128}; ///< ALU shadow slot 0 (words 0..3).

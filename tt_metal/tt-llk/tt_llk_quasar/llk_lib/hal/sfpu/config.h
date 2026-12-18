@@ -77,8 +77,9 @@ inline constexpr std::uint32_t ALL_COLUMNS = 0xffffu;
  *
  * @note Issue it only while no LOADMACRO sequence is in flight; control-register updates are not
  *       hazard-protected against one.
- * @note Quasar A0 erratum: issue another instruction between a 2-cycle instruction that
- *       writes `LREG0` and a Config with `ConfigSource::LReg0`.
+ * @note Quasar A0 erratum: when an `SFPCONFIG` with `ConfigSource::LReg0` directly follows a
+ *       2-cycle instruction (such as any MAD-unit instruction) that writes `LREG0`, issue another
+ *       instruction, such as `hal::nop::vector()`, in between.
  */
 struct Config
 {
@@ -290,7 +291,6 @@ namespace operation
  *
  * Loads the value into `LREG0` (lower then upper half) and copies it with @ref Config.
  *
- * @tparam Register: Configuration register to write.
  * @tparam Value: 32-bit value; build control values with @ref control_value or @ref macro_control_value.
  * @note Overwrites `LREG0` in every enabled lane.
  */

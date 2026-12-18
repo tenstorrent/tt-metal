@@ -50,7 +50,7 @@ enum class StatusRegister : std::uint8_t
     Control           = 15u,
 };
 
-/** @brief Describe one status-register read into an LREG (`SFPMOV` from the status view); provide both fields explicitly. */
+/** @brief Describe one status-register read into an LReg (`SFPMOV` from the status view); provide both fields explicitly. */
 struct ReadStatus
 {
     LReg dest             = detail::UNSET_LREG;
@@ -90,8 +90,10 @@ enum class Shift2Mode : std::uint8_t
  * `GlobalRotateWithLocalShift` through `BitShiftByRegister`, and `.immediate` in `[-2048, 2047]` for
  * `BitShiftByImmediate`.
  *
- * @note Quasar A0 erratum: issue another instruction between a 2-cycle instruction and a
- *       `GlobalRotateWithLocalShift`, `GlobalRotate` or `GlobalShift` that reads its result as `source`.
+ * @note Quasar A0 erratum: when an `SFPSHFT2` `GlobalRotateWithLocalShift`, `GlobalRotate` or
+ *       `GlobalShift` reads as `source` the result of a 2-cycle instruction (such as any MAD-unit
+ *       instruction) issued directly before it, issue another instruction, such as
+ *       `hal::nop::vector()`, in between.
  */
 struct Shift2
 {

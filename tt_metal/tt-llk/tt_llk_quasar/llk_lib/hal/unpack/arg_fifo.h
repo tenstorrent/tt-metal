@@ -102,10 +102,8 @@ constexpr std::uintptr_t arg_fifo_base(const Engine engine)
  * (`UNPACKER_ARG_MAILBOX_BASE0..2`). `Unpacker0` (including `.to_dest()` and `.to_metadata()`)
  * shares `ArgFifo<Engine::Unpacker0>`.
  *
- * @tparam Eng: Physical unpacker engine (@ref Engine::Unpacker0, Unpacker1, or Unpacker2).
- *
  * @note Enable/disable and Mode 0 vs. Mode 1 selection are programmed via `hal::cfg::Unpacker*.Reg0`
- *       (`EnableArgFifo`, `ArgFifoMode`) so callers can coalesce them with sibling Reg0 fields.
+ *       (`EnableArgFifo`, `ArgFifoMode`).
  * @note Scalar `push` writes to `BASE + 0x30` (`vector_write_port<1>()`) so a single
  *       32-bit store pushes exactly 1 entry on both vector-capable TRISC0 and scalar TRISC1..3.
  *       Use `vector_write_port<Count>()` (`Count` in `[1, 4]`) only with 128-bit RVV vector stores
@@ -124,7 +122,6 @@ class ArgFifo
     }
 
 public:
-    /** @brief Return the physical @ref Engine owning this argument FIFO. */
     static constexpr Engine engine()
     {
         return Eng;
@@ -143,7 +140,6 @@ public:
      * `2` to `BASE + 0x20`, and `1` to `BASE + 0x30`. On scalar TRISC1..3 every port pushes 1 word.
      *
      * @tparam Count: Required number of valid 32-bit words per store (`1..4`).
-     * @note For scalar 32-bit writes, use @ref push instead of `vector_write_port`.
      */
     template <std::uint32_t Count>
     static inline __attribute__((always_inline)) volatile std::uint32_t* vector_write_port()

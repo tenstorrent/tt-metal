@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::move function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -37,9 +37,7 @@
 namespace mv  = hal::move;
 namespace rwc = hal::rwc;
 
-// -----------------------------------------------------------------------------
-// Layer 1: Compile-time NTTP transfers across all 5 normal routes + 2 debug routes
-// -----------------------------------------------------------------------------
+// All 5 normal move routes and the 2 debug routes.
 extern "C" __attribute__((noinline, used)) void single_transfers()
 {
     mv::transfer<mv::Transfer<mv::SrcA, mv::Dest> {.from = {3u}, .to = {12u}, .rows = mv::rows::One, .address_modifier = rwc::addr_mod<0>}>();
@@ -124,9 +122,6 @@ extern "C" __attribute__((noinline, used)) void reference_single_transfers()
     TTI_MOVDBGB2D(1u, 1u, 2u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_ON, 8u | 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Layer 1: Pre-encoded operations issued via hal::run (exact TT_* parity)
-// -----------------------------------------------------------------------------
 constexpr std::uint32_t src_row   = 24u;
 constexpr std::uint32_t dst_row   = 40u;
 constexpr std::uint32_t from_dest = 64u;
@@ -219,9 +214,6 @@ extern "C" __attribute__((noinline, used)) void reference_encoded_debug_mova2d()
     TT_MOVDBGA2D(0u, 0u, 5u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, dst_row);
 }
 
-// -----------------------------------------------------------------------------
-// Layer 2: Greedy planned-move decomposition (12, 13, 17, misaligned-17, relative_row)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void greedy_spans()
 {
     // 12 rows -> 8 + 4
@@ -236,7 +228,7 @@ extern "C" __attribute__((noinline, used)) void greedy_spans()
     // 16 rows starting at row 4 -> 4 + 8 + 4
     mv::copy_rows<mv::SrcA {4u}, mv::Dest {4u}, mv::rows::Face, mv::Modifiers {rwc::addr_mod<1>, rwc::addr_mod<0>}>();
 
-    // 17-row misaligned phase (from=1, to=0) -> 17 single-row moves (no artificial 16-op cap)
+    // 17-row misaligned phase (from=1, to=0) -> 17 single-row moves
     mv::copy_rows<mv::SrcA {1u}, mv::Dest {0u}, mv::RowCount {17u}, mv::Modifiers {rwc::addr_mod<1>, rwc::addr_mod<4>}>();
 
     // A single-instruction plan uses the final modifier (not the intermediate one).
@@ -251,47 +243,36 @@ extern "C" __attribute__((noinline, used)) void greedy_spans()
 
 extern "C" __attribute__((noinline, used)) void reference_greedy_spans()
 {
-    // 12 -> 8 + 4
     TTI_MOVA2D(0u, 0u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 0u);
     TTI_MOVA2D(0u, 8u, 0u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, 8u);
 
-    // 13 -> 8 + 4 + 1
     TTI_MOVA2D(0u, 0u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 16u);
     TTI_MOVA2D(0u, 8u, 1u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, 24u);
     TTI_MOVA2D(0u, 12u, 2u, ckernel::p_mov_src_to_dest::MOV_1_ROW, 28u);
 
-    // 17 -> 8 + 8 + 1
     TTI_MOVA2D(0u, 0u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 32u);
     TTI_MOVA2D(0u, 8u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 40u);
     TTI_MOVA2D(0u, 16u, 3u, ckernel::p_mov_src_to_dest::MOV_1_ROW, 48u);
 
-    // 16 @ row 4 -> 4 + 8 + 4
     TTI_MOVA2D(0u, 4u, 1u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, 4u);
     TTI_MOVA2D(0u, 8u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 8u);
     TTI_MOVA2D(0u, 16u, 0u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, 16u);
 
-    // 17 misaligned (from=1, to=0) -> 17x 1-row
     for (std::uint32_t i = 0u; i < 16u; ++i)
     {
         TTI_MOVA2D(0u, 1u + i, 1u, ckernel::p_mov_src_to_dest::MOV_1_ROW, i);
     }
     TTI_MOVA2D(0u, 17u, 4u, ckernel::p_mov_src_to_dest::MOV_1_ROW, 16u);
 
-    // 1-op span uses final_address_modifier (7)
     TTI_MOVA2D(0u, 0u, 7u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 0u);
 
-    // relative_row<-8>() -> 1016, 0
     TTI_MOVA2D(0u, 0u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 1016u);
     TTI_MOVA2D(0u, 8u, 0u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 0u);
 
-    // mutated address_modifier (6) applies to both intermediate and final
     TTI_MOVA2D(0u, 0u, 6u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 0u);
     TTI_MOVA2D(0u, 8u, 6u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 8u);
 }
 
-// -----------------------------------------------------------------------------
-// Layer 2: Transpose (full 16x16, partial) and Row/Scalar broadcast spans (incl. 1-row heads/tails)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void transpose_and_broadcast_spans()
 {
     // 32-bit Dest 16x16 face transpose (Normal32 + Low32).
@@ -318,20 +299,15 @@ extern "C" __attribute__((noinline, used)) void reference_transpose_and_broadcas
     TTI_MOVD2B(0u, 4u, 1u, ckernel::p_movd2b::MOV_4_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 4u);
     TTI_MOVD2B(0u, 8u, 1u, ckernel::p_movd2b::MOV_4_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 8u);
 
-    // Row broadcast 6 rows: 4-row Row + 1-row None + 1-row None
     TTI_MOVB2D(0u, 3u, 1u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, ckernel::p_movb2d::BCAST_OFF, 0u | 1u);
     TTI_MOVB2D(0u, 3u, 1u, ckernel::p_mov_src_to_dest::MOV_1_ROW, ckernel::p_movb2d::BCAST_OFF, 4u);
     TTI_MOVB2D(0u, 3u, 0u, ckernel::p_mov_src_to_dest::MOV_1_ROW, ckernel::p_movb2d::BCAST_OFF, 5u);
 
-    // Scalar broadcast 6 rows @ Dest 3: 1-row Column0 + 4-row Scalar + 1-row Column0
     TTI_MOVB2D(0u, 5u, 1u, ckernel::p_mov_src_to_dest::MOV_1_ROW, ckernel::p_movb2d::BCAST_ON, 3u);
     TTI_MOVB2D(0u, 5u, 1u, ckernel::p_mov_src_to_dest::MOV_4_ROWS, ckernel::p_movb2d::BCAST_ON, 4u | 1u);
     TTI_MOVB2D(0u, 5u, 2u, ckernel::p_mov_src_to_dest::MOV_1_ROW, ckernel::p_movb2d::BCAST_ON, 8u);
 }
 
-// -----------------------------------------------------------------------------
-// Replay composition via hal::sequence and MOP composition via operation<Transfer>()
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void replay_and_mop_composition()
 {
     constexpr auto copy =
@@ -371,9 +347,6 @@ extern "C" __attribute__((noinline, used)) void reference_replay_and_mop_composi
     regs->BANK0_LOOP1_LAST_INSTR  = loop_op;
 }
 
-// -----------------------------------------------------------------------------
-// Semantic factories: copy_rows, copy_face, broadcast_*, transpose_*
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void semantic_factories()
 {
     constexpr auto hold    = rwc::addr_mod<1>;
@@ -395,43 +368,32 @@ extern "C" __attribute__((noinline, used)) void semantic_factories()
 
 extern "C" __attribute__((noinline, used)) void reference_semantic_factories()
 {
-    // copy_rows SrcA -> Dest (8)
     TTI_MOVA2D(0u, 0u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, 32u);
 
-    // copy_rows Dest(Low32) -> SrcA (16)
     TTI_MOVD2A(1u, 8u, 1u, ckernel::p_movd2a::MOV_8_ROWS, 16u);
     TTI_MOVD2A(1u, 16u, 0u, ckernel::p_movd2a::MOV_8_ROWS, 24u);
 
-    // copy_face SrcB -> SrcA
     TTI_MOVB2A(0u, 1u, ckernel::p_movb2a::MOV_8_ROWS, 16u);
     TTI_MOVB2A(8u, 1u, ckernel::p_movb2a::MOV_8_ROWS, 24u);
 
-    // broadcast_row relative_row<-8>() -> 1016, 0
     TTI_MOVB2D(0u, 3u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_OFF, 1016u | 1u);
     TTI_MOVB2D(0u, 3u, 0u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_OFF, 0u | 1u);
 
-    // broadcast_column0 Normal32
     TTI_MOVB2D(0u, 0u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_ON, 0u);
     TTI_MOVB2D(0u, 8u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_ON, 8u);
 
-    // broadcast_scalar Low32
     TTI_MOVB2D(1u, 5u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_ON, 32u | 1u);
     TTI_MOVB2D(1u, 5u, 1u, ckernel::p_mov_src_to_dest::MOV_8_ROWS, ckernel::p_movb2d::BCAST_ON, 40u | 1u);
 
-    // transpose_face Normal32 + Low32
     TTI_MOVD2B(0u, 0u, 1u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 0u);
     TTI_MOVD2B(0u, 8u, 1u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 8u);
     TTI_MOVD2B(1u, 16u, 1u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 0u);
     TTI_MOVD2B(1u, 24u, 0u, ckernel::p_movd2b::MOV_8_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 8u);
 
-    // transpose_rows partial (4 + 4)
     TTI_MOVD2B(0u, 4u, 1u, ckernel::p_movd2b::MOV_4_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 4u);
     TTI_MOVD2B(0u, 8u, 1u, ckernel::p_movd2b::MOV_4_ROWS, ckernel::p_movd2b::TRANSPOSE_ON, 8u);
 }
 
-// -----------------------------------------------------------------------------
-// Sequence composition: 4-face transpose-dest in replay + heterogeneous Transfer and planned moves
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void sequence_composition()
 {
     constexpr auto hold = rwc::addr_mod<1>;

@@ -9,9 +9,8 @@
 // RUN: %{quasar_objdump} -drz %t/codegen.o > %t/codegen.dump
 // RUN: %{quasar_compare_codegen} %t/codegen.dump
 
-// Compare each HAL function in codegen.cpp with its adjacent reference_
-// function. Disable identical-code folding so both bodies are emitted
-// independently.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
 #pragma once

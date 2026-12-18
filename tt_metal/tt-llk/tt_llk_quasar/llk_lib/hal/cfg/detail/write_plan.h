@@ -23,7 +23,6 @@ struct WriteOperandMeta
     bool is_gpr;         ///< Whether this operand transfers GPR contents instead of a field value.
 };
 
-/** @brief Extract destination metadata from a write operand type. */
 template <typename Operation>
 inline constexpr WriteOperandMeta write_operand_meta()
 {

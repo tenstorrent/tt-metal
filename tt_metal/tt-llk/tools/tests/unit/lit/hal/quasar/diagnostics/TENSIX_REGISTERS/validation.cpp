@@ -8,7 +8,6 @@
 // Positive standalone inclusion + constexpr bit-level encoding parity across all 4 opcodes:
 // RUN: %{quasar_tensix_diagnose} %{quasar_math_thread} %t/positive.cpp
 //
-// SourceRegister / DestRegister static_assert rejections:
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/source-zero-mask.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_SOURCE_MASK
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/setdvalid-solo-metadata.cpp 2>&1 | FileCheck %s --check-prefix=SOLO_METADATA
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/clear-metadata.cpp 2>&1 | FileCheck %s --check-prefix=CLEAR_METADATA

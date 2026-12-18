@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::pack transfer function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -35,9 +35,7 @@
 namespace pack = hal::pack;
 namespace tdma = hal::tdma;
 
-// -----------------------------------------------------------------------------
-// Compile-time constants: Packer0 (Dest -> L1) and Packer1 (SrcS -> L1)
-// -----------------------------------------------------------------------------
+// Packer0 (Dest -> L1) and Packer1 (SrcS -> L1).
 extern "C" __attribute__((noinline, used)) void pack_constants_packer0()
 {
     pack::Packer0.tile<pack::DataValid::Clear>(tdma::buffer_descriptor<0>, {.src_tile = 12u, .dst_tile = 5u});
@@ -122,9 +120,6 @@ extern "C" __attribute__((noinline, used)) void reference_pack_constants_packer1
     TTI_PACR_STRIDE(4u, 0u, 7u, 1u, 4u, 15u, 1u, 0u);
 }
 
-// -----------------------------------------------------------------------------
-// PACR_UNTILIZE & engine-scoped .counters()
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void pack_untilize_and_counters()
 {
     pack::Packer0.counters().reset_src();
@@ -145,9 +140,6 @@ extern "C" __attribute__((noinline, used)) void reference_pack_untilize_and_coun
     TTI_INC_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, 4u, 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Live tile offsets alongside immediate face and row transfers.
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void pack_runtime_offsets(const std::uint32_t tile)
 {
     constexpr auto bd = tdma::buffer_descriptor<13>;
@@ -192,9 +184,7 @@ extern "C" __attribute__((noinline, used)) void reference_pack_runtime_stride(
     TT_PACR_STRIDE(4u, 1u, tile, 0u, 0u, 5u, 0u, 0u);
 }
 
-// -----------------------------------------------------------------------------
 // RV_PACR: direct whole-tile, counter-indexed whole-tile, and untilize transfers
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void rv_pack_tile(const std::uint32_t tile_addr, const std::uint32_t src_row)
 {
     constexpr auto config = tdma::RvConfig {.src_format = DataFormat::Float32, .dst_format = DataFormat::Float16_b, .tile_size = tdma::TileSize::Tile32x32};
@@ -243,9 +233,6 @@ extern "C" __attribute__((noinline, used)) void reference_rv_pack_untilize(
     asm volatile("ttrv_pacr %0, %1, %2" : : "r"(word0), "r"(word1), "r"(word2));
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 composition with .operation() and .counters().operation()
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_pack()
 {
     hal::mop::program(hal::mop::outer<1u>(

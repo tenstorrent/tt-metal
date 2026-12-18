@@ -26,7 +26,7 @@ using Template1Runner = mop::Runner<mop::MopTemplate::Template1>;
 //--- codegen.cpp
 #include "common.h"
 
-// ---- Template 0: compile-time count and mask; 8-bit low mask in MOP, 24-bit high mask in MOP_CFG ----
+// Template 0 keeps the low 8 mask bits in MOP and the upper 24 in MOP_CFG.
 
 extern "C" __attribute__((noinline, used)) void run_template0_short()
 {
@@ -84,7 +84,6 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_wide_mas
     TTI_MOP(0 /*mop_type*/, 0 /*done*/, 31 /*loop_count*/, 0x12u /*zmask_lo8*/);
 }
 
-// SW Bank1 sets done = 1.
 extern "C" __attribute__((noinline, used)) void run_template0_bank1()
 {
     Template0Runner::run<4, 0x5u, mop::MaskHigh::Auto, mop::Bank::Bank1>();
@@ -95,7 +94,6 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_bank1()
     TTI_MOP(0 /*mop_type*/, 1 /*done*/, 3 /*loop_count*/, 0x5 /*zmask_lo8*/);
 }
 
-// HW automatic handoff: Keep -> done = 0, Release -> done = 1.
 extern "C" __attribute__((noinline, used)) void run_template0_queued_keep()
 {
     Template0Runner::run_queued<4, 0x5u, mop::MaskHigh::Auto, mop::BankAction::Keep>();
@@ -117,7 +115,6 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_queued_r
     TTI_MOP(0 /*mop_type*/, 1 /*done*/, 8 /*loop_count*/, 0x45u /*zmask_lo8*/);
 }
 
-// MaskHigh::Preset omits MOP_CFG; configure_mask_high writes the upper 24 bits explicitly.
 extern "C" __attribute__((noinline, used)) void run_template0_preset()
 {
     Template0Runner::configure_mask_high<0x12345u>();
@@ -160,7 +157,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0
     return TT_OP_MOP(0 /*mop_type*/, 1 /*done*/, 2 /*loop_count*/, 0x5u /*zmask_lo8*/);
 }
 
-// ---- Template 1: programmed counts and compile-time 10-bit outer / 9-bit inner overrides ----
+// Template 1 overrides are 10 bits for the outer count and 9 bits for the inner count.
 
 extern "C" __attribute__((noinline, used)) void run_template1_bank0()
 {

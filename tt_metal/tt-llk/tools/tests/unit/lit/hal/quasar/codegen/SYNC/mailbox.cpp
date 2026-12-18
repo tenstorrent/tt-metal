@@ -16,7 +16,7 @@
 
 namespace hs = hal::sync;
 
-// Compiled for MATH (T1); valid peers are T0, T2, and T3.
+// Compiled for the Math thread (TRISC1); valid peers are TRISC0, TRISC2, and TRISC3.
 extern "C" __attribute__((noinline, used)) void mailbox_write_compile_time(const std::uint32_t value)
 {
     hs::mailbox::write<hal::Thread::Unpack>(value);

@@ -41,7 +41,7 @@ static_assert(pair.count == 2 && std::is_empty_v<decltype(pair)>);
 static_assert(std::is_same_v<decltype(hal::sequence<pair>), decltype(pair)>);
 static_assert(hal::sequence<pair, pair>.count == 4);
 
-// RV instructions and MOP_CFG have no public Operation factory. Exercise the
+// `RV_*` instructions and MOP_CFG have no public Operation factory. Exercise the
 // replay filter directly with nonzero operand bits in the test-only encodings.
 template <std::uint32_t Word>
 constexpr bool recordable = hal::replay::detail::recordable(hal::detail::make_operation(Word));

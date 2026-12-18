@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::tensix_registers clear function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -35,9 +35,7 @@
 
 namespace tr = hal::tensix_registers;
 
-// -----------------------------------------------------------------------------
 // ZEROSRC: zero-fill and -inf fill across Write / Read / All banks and formats
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void zero_src_ops()
 {
     tr::SrcA.zero<tr::SrcBank::Read>();
@@ -64,9 +62,7 @@ extern "C" __attribute__((noinline, used)) void reference_zero_src_ops()
     TTI_ZEROSRC(1u, 1u, 0u, 1u, ckernel::p_zerosrc::WRITE_BANK, ckernel::p_zerosrc::ALL_BANKS, ckernel::p_zerosrc::CLR_B);
 }
 
-// -----------------------------------------------------------------------------
 // ZEROACC: compile-time constants must lower to immediate TTI_ZEROACC
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void zero_dest_constants()
 {
     tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<0>, 12u>();
@@ -91,9 +87,7 @@ extern "C" __attribute__((noinline, used)) void reference_zero_dest_constants()
     TTI_ZEROACC(ckernel::p_zeroacc::CLR_ALL, 0u, 1u, 0u, 0u);
 }
 
-// -----------------------------------------------------------------------------
 // ZEROACC: immediate row and face clears alongside a runtime DestHalf
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void zero_dest_runtime(const tr::DestHalf half)
 {
     tr::Dest.zero_row<tr::DestMode::Bit16, hal::rwc::addr_mod<1>, 0u>();
@@ -134,9 +128,6 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_alternating_d
     return half;
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 composition with .operation() encoders
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_clear()
 {
     hal::mop::program(hal::mop::outer<1u>(

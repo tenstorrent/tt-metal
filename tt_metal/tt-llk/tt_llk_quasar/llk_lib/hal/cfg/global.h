@@ -14,9 +14,7 @@
 namespace hal::cfg
 {
 
-// ============================================================
 // GLOBAL (words 80..375, unshadowed live registers)
-// ============================================================
 
 namespace detail
 {
@@ -218,9 +216,7 @@ public:
 
 inline constexpr CfgWatchpointsTable CfgWatchpoints {};
 
-// ============================================================
-// Per-TRISC global registers (words 244..375; 4 entries: Unpack, Math, Pack, Sfpu)
-// ============================================================
+// Per-TRISC global registers (words 244..375; 4 entries: Unpack, Math, Pack, SFPU)
 
 inline constexpr detail::ThreadFieldTable<244u, 0u, 1u> DisableImpliedSrcaFmt {};
 inline constexpr detail::ThreadFieldTable<248u, 0u, 1u> DisableImpliedSrcbFmt {};

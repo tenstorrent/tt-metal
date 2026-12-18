@@ -8,8 +8,8 @@
 // RUN: %{quasar_compare_codegen} %t.dump
 // clang-format on
 
-// Compare each HAL function with its adjacent reference_ function. Disable
-// identical-code folding so both bodies are emitted independently.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 
 #include <cstdint>
 
@@ -24,7 +24,6 @@ namespace rwc = hal::rwc;
 
 // Template 1 bank words: 0 = outer count, 1 = inner count, 2 = StartOp,
 // 3 = EndOp0, 4 = EndOp1, 5 = LoopOp, 6 = LoopOp1, 7 = Loop0Last, 8 = Loop1Last.
-// EndOp1 is written only with end ops; every other word is always written.
 inline volatile mop_config_regs_t *reference_mop_regs()
 {
     return reinterpret_cast<volatile mop_config_regs_t *>(MOP_CFG_BASE);
@@ -44,8 +43,6 @@ static_assert(OP_LAST_INNER == TT_OP_MVMUL(2, 0, 5, 0));
 
 inline constexpr auto complete =
     mop::outer<4>(OP_START, mop::inner<8>(OP_BODY, OP_ALTERNATE), OP_END, OP_SECOND_END).last_outer(OP_LAST_OUTER).last_inner(OP_LAST_INNER);
-
-// ---- SW Bank0 (default) ----
 
 extern "C" __attribute__((noinline, used)) void program_complete_bank0()
 {
@@ -191,8 +188,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_last_outer()
     regs->BANK0_LOOP1_LAST_INSTR  = OP_BODY.word;
 }
 
-// ---- SW Bank1 ----
-
 extern "C" __attribute__((noinline, used)) void program_complete_bank1()
 {
     const auto program = mop::program<mop::Bank::Bank1>(complete);
@@ -219,8 +214,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_complete_bank1
     TTI_MOP(1, 1, 0, 6u);
     TTI_MOP(1, 1, 0, 2u << 9);
 }
-
-// ---- HW automatic handoff (program_queued) ----
 
 extern "C" __attribute__((noinline, used)) void program_queued_complete()
 {
@@ -260,8 +253,6 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_body_on
     regs->BANK0_LOOP1_LAST_INSTR     = OP_BODY.word;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
-
-// ---- Reuse a queued program with overrides, then release it ----
 
 extern "C" __attribute__((noinline, used)) void reuse_queued(hal::Operation body)
 {

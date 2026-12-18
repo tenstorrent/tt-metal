@@ -137,9 +137,6 @@ struct AddrMod
 
 /**
  * @brief Zero-size handle to one math address modifier slot (`0..7`) on `hal::CurrentThread`.
- *
- * Always writes `AddrModAb`, `AddrModAb2`, and `AddrModDst` so bit 6 of 7-bit `SrcA`/`SrcB`
- * increments is never left stale from an earlier kernel.
  */
 template <std::uint32_t SlotId>
 class AddrModSlot
@@ -147,7 +144,6 @@ class AddrModSlot
     static_assert(SlotId < SLOT_COUNT, "AddrMod index must be in [0, 7]");
 
 public:
-    /** @brief Return the underlying @ref AddrModId of this slot. */
     static constexpr AddrModId id()
     {
         return static_cast<AddrModId>(SlotId);
@@ -199,7 +195,6 @@ public:
     }
 };
 
-/** @brief Address modifier slot handle `addr_mod<0..7>` on `hal::CurrentThread`. */
 template <std::uint32_t SlotId>
 inline constexpr AddrModSlot<SlotId> addr_mod {};
 

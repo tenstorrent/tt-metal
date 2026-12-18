@@ -18,7 +18,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::fpu function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 #include <cstddef>
@@ -40,9 +40,6 @@ namespace mop = hal::mop;
 namespace mv  = hal::move;
 namespace rwc = hal::rwc;
 
-// -----------------------------------------------------------------------------
-// Counter-addressed eltwise (ELWADD, ELWSUB, ELWMUL)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void eltwise_direct()
 {
     fpu::eltwise<fpu::Eltwise {.operation = fpu::EltwiseOperation::Add, .address_modifier = rwc::addr_mod<0>}>();
@@ -99,9 +96,6 @@ extern "C" __attribute__((noinline, used)) void reference_eltwise_direct()
     TTI_ELWMUL(ckernel::p_elwise::CLR_SRCAB_VLD, ckernel::p_elwise::ENABLE_ACCUM, ckernel::p_elwise::SRCB_BCAST_ALL, 7u, 1023u);
 }
 
-// -----------------------------------------------------------------------------
-// Direct-indexed eltwise (ELWADDDI, ELWSUBDI, ELWMULDI)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void eltwise_di_direct()
 {
     fpu::eltwise_di<fpu::EltwiseDi {
@@ -174,9 +168,6 @@ extern "C" __attribute__((noinline, used)) void reference_eltwise_di_direct()
     TTI_ELWMULDI(3u, 7u, 14u, 15u, 7u, 255u);
 }
 
-// -----------------------------------------------------------------------------
-// Matrix multiply (MVMUL, MVMULDI)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void matmul_direct()
 {
     fpu::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<0>}>();
@@ -228,9 +219,6 @@ extern "C" __attribute__((noinline, used)) void reference_matmul_direct()
     TTI_MVMULDI(3u, 2u, 15u, 15u, 7u, 255u);
 }
 
-// -----------------------------------------------------------------------------
-// Global pooling (GAPOOL, GMPOOL) and horizontal SrcB shift (SHIFTXB)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void pool_and_shift_direct()
 {
     fpu::pool<fpu::Pool {.function = fpu::PoolFunction::Sum, .address_modifier = rwc::addr_mod<0>}>();
@@ -273,9 +261,6 @@ extern "C" __attribute__((noinline, used)) void reference_pool_and_shift_direct(
     TTI_SHIFTXB(7u, 1u, 63u);
 }
 
-// -----------------------------------------------------------------------------
-// Runtime hal::Operation selection via pre-encoded operation::* words
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void runtime_operation_select(const bool reuse_a, const bool acc_to_dest)
 {
     constexpr auto clr_a = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>();
@@ -300,9 +285,6 @@ extern "C" __attribute__((noinline, used)) void reference_runtime_operation_sele
     TT_INSN(acc_to_dest ? acc : ow);
 }
 
-// -----------------------------------------------------------------------------
-// Sequence composition (FPU + RWC + MOVE) and replay recording
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void sequence_and_replay_composition()
 {
     constexpr auto mixed = hal::sequence<
@@ -352,10 +334,8 @@ extern "C" __attribute__((noinline, used)) void reference_sequence_and_replay_co
     TTI_REPLAY(0u, 3u, 0u, 0u, 0u, 0u);
 }
 
-// -----------------------------------------------------------------------------
-// LLK 2.0-style compile-time parameter struct lowering to a static hal::Sequence
-// (expands to 2 ELWADDDI ops on 8-row Quasar and 4 ELWADDDI ops on 4-row Trinity)
-// -----------------------------------------------------------------------------
+// A compile-time parameter struct lowers to a static hal::Sequence: 2 ELWADDDI ops on 8-row Quasar, 4 on
+// 4-row Trinity.
 struct DiFaceSchedule
 {
     fpu::EltwiseOperation operation;
@@ -417,9 +397,6 @@ extern "C" __attribute__((noinline, used)) void reference_llk2_generated_di_face
 #endif
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 programming with hal::fpu::operation::*
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void mop_fpu_program()
 {
     constexpr auto replay_op = hal::replay::Range<0u, 15u> {}.operation();

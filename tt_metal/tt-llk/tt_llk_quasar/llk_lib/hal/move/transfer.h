@@ -13,39 +13,32 @@
 #include "types.h"
 
 /**
- * @brief Single-instruction Matrix-Unit row moves (`MOVA2D`, `MOVB2D`, `MOVD2A`, `MOVD2B`, `MOVB2A`)
+ * @brief Single-instruction FPU row moves (`MOVA2D`, `MOVB2D`, `MOVD2A`, `MOVD2B`, `MOVB2A`)
  *        and debug moves (`hal::move::debug`: `MOVDBGA2D`, `MOVDBGB2D`).
  *
- * @note Synchronization (no waits are emitted by this HAL):
+ * @note Synchronization:
  *       - `MOVA2D` waits for `SrcA` valid; `MOVB2D` waits for `SrcB` valid.
- *       - Quasar A0 `SrcB` erratum: after unpacking into `SrcB` (notably small tiles or random-index
- *         unpack), the first FPU read can see stale unpacker data; issue an explicit
- *         `hal::sync::wait::stall` (e.g. `FpuIdle` + `SrcBValid`) before affected first reads.
  *       - `MOVD2A`/`MOVD2B` (`src_mask = 0`) require target-bank ownership (`FpuIdle` + `SrcAValid`/`SrcBValid`);
  *         `MOVB2A` (`src_mask = 0`) requires both `SrcA` write ownership and `SrcB` read readiness.
  *       - `hal::move::debug` bypasses source-ready waits.
- * @note Effective addressing (immediates only are validated against full-register bounds):
+ * @note Effective addressing:
  *       - Active RWC counters and Dest base offsets must be aligned to `rows` (`4` or `8`).
  *       - Effective addresses must stay within register capacity: `(row + RWC) + rows <= 64` for
  *         non-stationary `SrcA`/`SrcB` (`(row + RWC) < 64` for stationary `MOVB2D` row/scalar
  *         broadcast), and `(row + RWC + Dest_Base) + rows <= 1024` (`512` in 32-bit mode) for `Dest`.
  *       - In `SyncHalf` mode, each owned Dest bank holds `512` rows (16-bit) or `256` rows (32-bit);
- *         callers must stay within the active bank to avoid corrupting the peer bank.
- * @note Quasar A0 format & ALU restrictions (this HAL does not write ALU CFG):
- *       - `Normal32`/`Low32` require 32-bit Dest mode (`Low32` in 16-bit mode is UB). Quasar A0 has
- *         no dedicated raw `dest_32b_hi`, so `Normal32` + `Low32` is not a general lossless bitwise
- *         32-bit copy or transpose.
- *       - Unsupported/broken on A0: native `Int16`/`Int32` `MOVx2D`, multi-bank `Int8 -> Int32`
- *         `MOVx2D`, and `ALU_ACC_CTRL_INT8_math_enabled` during 32-bit `MOV*`. 16-bit Dest transpose
- *         requires explicit source formats; FP16/BF16-to-FP32 datacopy generally requires `ELWADD`.
- *       - Route rules: `MOVA2D`/`MOVB2D` need `Tf32` source format for 32-bit Dest bank addressing
- *         (`ALU_ACC_CTRL_Fp32_enabled` alone is insufficient for `MOVB2D`); `MOVD2A`/`MOVD2B` depend
- *         on Dest/source formats (explicit Dest interpretation can be `SrcA`-derived even for
- *         `MOVD2B`; see `MOV_OPS_EXPLICIT_FORMAT` in `llk_math_common.h` for the LLK recipe);
- *         `MOVB2A` bypasses Dest conversion.
- *       - `MOVD2A`, `MOVD2B`, and `MOVB2A` do not refresh the implied per-bank source-format
- *         tracker; `DISABLE_IMPLIED_SRCA_FMT` / `DISABLE_IMPLIED_SRCB_FMT` (`llk_math_common.h`)
- *         control whether explicit ALU format overrides take effect.
+ *         effective addresses must stay within the active bank to avoid corrupting the peer bank.
+ * @note Formats:
+ *       - `Normal32`/`Low32` require 32-bit Dest mode (`Low32` in 16-bit mode is undefined).
+ *         `Normal32` followed by `Low32` is not a lossless 32-bit copy or transpose.
+ *       - 16-bit Dest transpose requires explicit source formats.
+ *       - `MOVA2D`/`MOVB2D` need the `Tf32` source format for 32-bit Dest bank addressing
+ *         (`ALU_ACC_CTRL_Fp32_enabled` alone is insufficient for `MOVB2D`). `MOVD2A`/`MOVD2B`
+ *         convert according to the Dest and source formats (the explicit Dest interpretation can be
+ *         `SrcA`-derived even for `MOVD2B`). `MOVB2A` bypasses Dest conversion.
+ *       - `MOVD2A`, `MOVD2B`, and `MOVB2A` do not refresh the implied per-bank source format;
+ *         `DISABLE_IMPLIED_SRCA_FMT` / `DISABLE_IMPLIED_SRCB_FMT` control whether explicit ALU format
+ *         overrides take effect.
  */
 namespace hal::move
 {
@@ -99,10 +92,16 @@ inline constexpr bool is_valid_route_v<SrcB, SrcA> = true;
 } // namespace detail
 
 /**
- * @brief Describe one Matrix-Unit row move (`MOVA2D`, `MOVB2D`, `MOVD2A`, `MOVD2B`, or `MOVB2A`).
+ * @brief Describe one FPU row move (`MOVA2D`, `MOVB2D`, `MOVD2A`, `MOVD2B`, or `MOVB2A`).
  *
  * Provide `.rows` and `.address_modifier` explicitly. Pass the complete descriptor, including
  * immediate row offsets, to `operation<Descriptor>()` or `transfer<Descriptor>()`.
+ *
+ * @note Quasar A0 erratum: the first `MOVB2D` or `MOVB2A` read of `SrcB` after an unpack into it
+ *       can return stale data; stall on `FpuIdle` and `SrcBValid` before it.
+ * @note Quasar A0 erratum: `MOVA2D` and `MOVB2D` do not support `Int16`/`Int32` source formats or
+ *       an `Int8` to `Int32` move spanning multiple Dest banks, and no 32-bit move supports
+ *       `ALU_ACC_CTRL_INT8_math_enabled = 1`.
  */
 template <typename Source, typename Destination>
 struct Transfer

@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::rwc counter function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -34,9 +34,6 @@
 
 namespace rwc = hal::rwc;
 
-// -----------------------------------------------------------------------------
-// Layer 2: Compile-time single-instruction SETRWC plans (uniform & mixed-mode)
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void setrwc_single_plans()
 {
     rwc::set<rwc::reset_all_math(rwc::ClearDvalid::SrcB)>();
@@ -66,7 +63,6 @@ extern "C" __attribute__((noinline, used)) void setrwc_single_plans()
     }>();
     rwc::set<rwc::Counters {.src_a = rwc::Set(16u), .dest = rwc::AdvanceCr(16u), .fidelity = rwc::Clear {}}>();
 
-    // Step(0) normalizes to no-op and does not emit an empty INCRWC.
     rwc::set<rwc::Counters {.src_a = rwc::Step(0u), .dest = rwc::Set(8u)}>();
 }
 
@@ -89,9 +85,6 @@ extern "C" __attribute__((noinline, used)) void reference_setrwc_single_plans()
     TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, 8u, ckernel::p_setrwc::SET_D);
 }
 
-// -----------------------------------------------------------------------------
-// Layer 2: Compile-time INCRWC and unsplit 2-candidate multi-instruction plans
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void incrwc_and_multi_plans()
 {
     // Pure Step / in-range AdvanceCr / Rewind -> 1 TTI_INCRWC (prefers INCRWC on equal-cost ties).
@@ -172,9 +165,7 @@ extern "C" __attribute__((noinline, used)) void reference_incrwc_and_multi_plans
     TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, 4u, 0x10u);
 }
 
-// -----------------------------------------------------------------------------
 // Strided matmul: specialize only the subsequence boundaries, not the inner loop.
-// -----------------------------------------------------------------------------
 template <std::uint32_t RowsPerTile, std::uint32_t... T>
 inline __attribute__((always_inline)) void reposition_dest(std::integer_sequence<std::uint32_t, T...>)
 {
@@ -193,9 +184,6 @@ extern "C" __attribute__((noinline, used)) void reference_strided_dest()
     TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0u, 192u, ckernel::p_setrwc::SET_D);
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 composition with operation::set<Counters>()
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_rwc()
 {
     hal::mop::program(hal::mop::outer<1u>(

@@ -15,7 +15,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::tdma function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h

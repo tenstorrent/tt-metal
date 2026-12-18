@@ -645,7 +645,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for this route. */
     constexpr Operations operation() const
     {
         return {};
@@ -771,8 +770,8 @@ public:
  *
  * @note Partial-column `UNPACR_DEST_STRIDE` writes to a `ZEROACC` zero-flagged Dest row produce
  *       undefined behavior, and any `UNPACR_DEST_*` write issued concurrently with `ZEROACC` drops
- *       the regular zero-flag clear (even on disjoint rows); drain `hal::tensix_registers::Dest`
- *       clears before unpacking to Dest.
+ *       the regular zero-flag clear (even on disjoint rows); drain `ZEROACC` clears before
+ *       unpacking to Dest.
  */
 using DestRoute = detail::RouteTransfer<detail::Route::Dest>;
 
@@ -806,7 +805,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for metadata unpack. */
     constexpr Operations operation() const
     {
         return {};
@@ -831,11 +829,7 @@ public:
  * @brief Zero-size handle for one physical Quasar unpacker engine (`Unpacker0`, `Unpacker1`, or `Unpacker2`).
  *
  * `Unpacker0` defaults to `SrcA` and additionally exposes @ref to_dest and @ref to_metadata for its
- * alternate write routes; `Unpacker1` writes `SrcB`; `Unpacker2` writes `SrcS`. Engine-owned
- * resources (@ref counters, @ref arg_fifo, and `UNPACR_NOP` @ref clear / @ref set_dvalid) live
- * directly on the engine handle so shared hardware state across `Unpacker0`'s routes is explicit.
- *
- * @tparam Eng: Physical unpacker engine (@ref Engine::Unpacker0, Unpacker1, or Unpacker2).
+ * alternate write routes; `Unpacker1` writes `SrcB`; `Unpacker2` writes `SrcS`.
  *
  * @note Pass `hal::tdma::buffer_descriptor<Id>` to select the hardware slot. Offsets are
  *       relative to the current counters. `tile` takes live offsets; `face` and `row` take
@@ -847,11 +841,7 @@ public:
  *       entries are consumed by non-incrementing `tile`, `face`, `row`, and `UNPACR_TILE_MISC`
  *       (`row_broadcast` / `to_metadata()`) — not by `stride` / `stride_inc`.
  * @note Output data formats, transpose, `WrapTileDim`, `Unpacker2` auto-loop, stride row masks /
- *       offsets / fill value, and `EnableArgFifo` / `ArgFifoMode` live in `hal::cfg::Unpacker0..2`
- *       so callers can coalesce sibling fields in the same 32-bit CFG word.
- * @note `UNPACR_TILE_MISC` set-stride modes (SrcA/SrcB strided register writes) are intentionally
- *       omitted because strided Src register state can scatter subsequent Dest-to-Src register moves;
- *       plain `stride` / `stride_inc` (strided L1 reads) remain supported.
+ *       offsets / fill value, and `EnableArgFifo` / `ArgFifoMode` are CFG fields (`hal::cfg::Unpacker0..2`).
  */
 template <Engine Eng>
 class UnpackerHandle : public detail::RouteTransfer<detail::default_route(Eng)>
@@ -861,7 +851,6 @@ class UnpackerHandle : public detail::RouteTransfer<detail::default_route(Eng)>
     using Base = detail::RouteTransfer<detail::default_route(Eng)>;
 
 public:
-    /** @brief Return the physical @ref Engine represented by this handle. */
     static constexpr Engine engine()
     {
         return Eng;
@@ -943,7 +932,6 @@ public:
         }
     };
 
-    /** @brief Return an encoding view for @p Eng. */
     constexpr Operations operation() const
     {
         return {};
@@ -964,17 +952,17 @@ public:
     }
 };
 
-/** @brief Generic accessor for unpacker handle @p Eng (for templated callers). */
+/** @brief Generic accessor for unpacker handle @p Eng. */
 template <Engine Eng>
 inline constexpr UnpackerHandle<Eng> unpacker {};
 
-/** @brief Unpacker 0 handle (defaults to SrcA; also exposes `.to_dest()` and `.to_metadata()`). */
+/** @brief Unpacker0 handle (defaults to SrcA; also exposes `.to_dest()` and `.to_metadata()`). */
 inline constexpr UnpackerHandle<Engine::Unpacker0> Unpacker0 {};
 
-/** @brief Unpacker 1 handle (SrcB). */
+/** @brief Unpacker1 handle (SrcB). */
 inline constexpr UnpackerHandle<Engine::Unpacker1> Unpacker1 {};
 
-/** @brief Unpacker 2 handle (SrcS). */
+/** @brief Unpacker2 handle (SrcS). */
 inline constexpr UnpackerHandle<Engine::Unpacker2> Unpacker2 {};
 
 } // namespace hal::unpack

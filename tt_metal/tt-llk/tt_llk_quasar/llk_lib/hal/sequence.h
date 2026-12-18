@@ -70,7 +70,7 @@ constexpr auto compose()
 } // namespace detail
 
 /**
- * @brief Compose static steps without materializing an instruction buffer or inserting synchronization.
+ * @brief Compose static steps.
  *
  * Pass constant Operations (single-instruction encoders) or Sequences (planned encoders).
  * Composition flattens them into one Sequence. Issue directly with `hal::run` or record with `hal::replay::record`.
@@ -85,7 +85,7 @@ constexpr auto compose()
 template <auto... Steps>
 inline constexpr auto sequence = detail::compose<Steps...>();
 
-/** @brief Issue a sequence directly. Replay bank limits apply only when recording. */
+/** @brief Issue a sequence directly. */
 template <Operation... Ops>
 inline __attribute__((always_inline)) void run(Sequence<Ops...>)
 {

@@ -24,7 +24,7 @@
 // RUN: %{quasar_objdump} -d %t/asserts_t2.o | FileCheck %s --check-prefix=ASSERT_T2
 // clang-format on
 
-// Compare each hal::replay::mmio function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -201,7 +201,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_load_bank_live_op
 //--- t0_unpack.cpp
 #include "common.h"
 
-// Single-banked Unpack only claims/clears Bank 0 mutex without bank-alignment branches.
+// The single-banked Unpack thread only claims and clears the Bank 0 mutex.
 extern "C" __attribute__((noinline, used)) void mmio_t0_enter()
 {
     mmio::enter();
@@ -250,7 +250,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_t0_write_last_slo
 //--- t2_pack.cpp
 #include "common.h"
 
-// Pack (TRISC2) is double-banked with 16 slots per bank.
+// The Pack thread (TRISC2) is double-banked with 16 slots per bank.
 extern "C" __attribute__((noinline, used)) void mmio_t2_enter()
 {
     mmio::enter();
@@ -310,7 +310,7 @@ extern "C" __attribute__((noinline, used)) void reference_mmio_t2_write_last_slo
 //--- t3_sfpu.cpp
 #include "common.h"
 
-// Sfpu (TRISC3) is double-banked with 32 slots per bank.
+// The SFPU thread (TRISC3) is double-banked with 32 slots per bank.
 extern "C" __attribute__((noinline, used)) void mmio_t3_enter()
 {
     mmio::enter();

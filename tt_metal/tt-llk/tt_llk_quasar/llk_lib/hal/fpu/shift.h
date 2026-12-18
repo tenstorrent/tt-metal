@@ -21,6 +21,8 @@ namespace hal::fpu
  * applies `address_modifier`. Provide `.address_modifier` explicitly.
  *
  * @note Waits for `SrcB` valid (`src_mask = 0x2`) before executing.
+ * @note Quasar A0 erratum: the first FPU read of `SrcB` after an unpack into it can return stale
+ *       data; stall on `FpuIdle` and `SrcBValid` before it.
  */
 struct ShiftSrcB
 {

@@ -5,7 +5,7 @@
 #pragma once
 
 /**
- * @brief Public umbrella header for Quasar Vector Unit (SFPU) instructions (`hal::sfpu`), ISA level 4.0:
+ * @brief Public umbrella header for Quasar SFPU instructions (`hal::sfpu`), ISA level 4.0:
  *        register-file access, lane predication, integer and compare arithmetic, bit and FP32 field
  *        manipulation, the MAD unit, conversion, moves and permutes, configuration and LOADMACRO.
  *
@@ -38,14 +38,8 @@
  * @note Geometry: Quasar's SFPU is half-sized, 8 slices of 4 rows. One load or store moves 4
  *       register-file rows of either the even or the odd columns (@ref hal::sfpu::Columns), so row
  *       offsets are multiples of 4.
- * @note No waits, format CFG writes or spacing instructions are emitted by this HAL. The pure issue
- *       bubble is `hal::nop::vector()` (`hal/nop.h`).
  * @note Destinations are `LReg` only: an instruction whose destination index is `12..15` is not
- *       executed but captured into a LOADMACRO instruction register, which this HAL exposes solely
- *       through `hal::sfpu::capture`.
- * @note Quasar A0 errata: some instructions need one other instruction, such as `hal::nop::vector()`,
- *       between them and a preceding 2-cycle instruction (every MAD-unit instruction among them). The
- *       cases are noted on `IntAdd`, `Shift`, `Swap`, `Nonlinear`, `Shift2` and `Config`.
+ *       executed but captured into a LOADMACRO instruction register.
  */
 #include "sfpu/arithmetic.h"
 #include "sfpu/bits.h"

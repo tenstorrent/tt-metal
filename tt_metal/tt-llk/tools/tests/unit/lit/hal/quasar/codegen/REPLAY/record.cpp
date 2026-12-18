@@ -18,9 +18,8 @@
 // RUN: %{quasar_compare_codegen} %t/t3_sfpu.dump
 // clang-format on
 
-// Compare each HAL function with its adjacent reference_ function. Disable
-// identical-code folding so both bodies are emitted independently.
-// Recorded bodies use HAL scalar operations; references use TTI_*/TT_* instructions.
+// Compare each HAL function with its adjacent reference_ function.
+// Disable identical-code folding so both bodies are emitted independently.
 // Quasar REPLAY operands are (start_idx, len, last, set_mutex, execute_while_loading, load_mode).
 
 //--- t1_math.cpp
@@ -189,7 +188,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_forwarded_argum
 namespace replay = hal::replay;
 namespace scalar = hal::scalar;
 
-// Unpack (TRISC0) is single-banked with 32 slots.
+// The Unpack thread (TRISC0) is single-banked with 32 slots.
 extern "C" __attribute__((noinline, used)) void record_t0_last_slots()
 {
     replay::unchecked_record<28, 4>(
@@ -231,7 +230,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_t0_lock_for_mmi
 namespace replay = hal::replay;
 namespace scalar = hal::scalar;
 
-// Pack (TRISC2) is double-banked with 16 slots per bank.
+// The Pack thread (TRISC2) is double-banked with 16 slots per bank.
 extern "C" __attribute__((noinline, used)) void record_t2_last_slots_release()
 {
     replay::unchecked_record<12, 4, replay::BankAction::Release>(
@@ -307,7 +306,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_where(unsigned 
     TTI_REPLAY(0, 6, 0, 0, 0, 0);
 }
 
-// Sfpu (TRISC3) is double-banked with 32 slots per bank.
+// The SFPU thread (TRISC3) is double-banked with 32 slots per bank.
 extern "C" __attribute__((noinline, used)) void record_t3_last_slots_release_and_lock()
 {
     replay::unchecked_record<30, 2, replay::BankAction::ReleaseAndLockForMmio>(

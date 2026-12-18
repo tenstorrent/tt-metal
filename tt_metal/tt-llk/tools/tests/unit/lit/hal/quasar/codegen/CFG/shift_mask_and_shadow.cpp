@@ -22,11 +22,11 @@ namespace cfg = hal::cfg;
 
 extern "C" __attribute__((noinline, used)) void shift_mask_low_and_high()
 {
-    // Word 100 (< 256): general CFGSHIFTMASK (Or, ClearMasked, mask_width=16, right_shift=4, S0)
+    // Word 100 (< 256): plain CFGSHIFTMASK.
     cfg::shift_mask<cfg::Scratch[hal::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 16u, 4u>();
-    // Word 101 (< 256): add_scratch convenience wrapper with explicit Wait
+    // Word 101 (< 256): add_scratch with an explicit Wait.
     cfg::add_scratch<cfg::Scratch[hal::CurrentThread], cfg::ScratchSec::Thread, cfg::Completion::Wait>();
-    // Word 272 (>= 256, AddrModAb[T1][0]): bit-8-aliased CFGSHIFTMASK (Sub, PreserveOld, mask_width=8, shift=8, S2)
+    // Word 272 (>= 256): bit-8-aliased CFGSHIFTMASK.
     cfg::shift_mask<
         cfg::AddrModAb[hal::CurrentThread][0],
         cfg::ShiftMaskOp::Sub,
@@ -55,7 +55,6 @@ extern "C" __attribute__((noinline, used)) void commit_shadow_words()
 {
     // Pending-only commit (COMMIT_SHADOW(0))
     cfg::commit_pending_shadow();
-    // ALU slots 0..2 via AluReg0..2
     cfg::commit_shadow<cfg::AluReg0>();
     cfg::commit_shadow<cfg::AluReg1>();
     cfg::commit_shadow<cfg::AluReg2>();
@@ -63,7 +62,6 @@ extern "C" __attribute__((noinline, used)) void commit_shadow_words()
     cfg::commit_shadow<cfg::Unpacker0.Reg0>();
     // Packer1.Reg3 (words 76..79) -> slot 19 (mask 1 << 19 = 0x80000)
     cfg::commit_shadow<cfg::Packer1.Reg3>();
-    // Explicit multi-slot commit
     cfg::commit_shadow_slots<(1u << 0) | (1u << 3)>();
 }
 

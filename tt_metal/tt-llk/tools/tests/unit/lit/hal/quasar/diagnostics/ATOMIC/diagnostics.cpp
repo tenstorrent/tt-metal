@@ -116,7 +116,7 @@ static_assert(deduced_lock.operation().acquire() == 0x64040002u);
 //--- ambiguous.cpp
 #include "common.h"
 
-// These numbers previously named the GPR. Reject them even when deduction would agree.
+// A leading number could be read as a GPR index, so reject it even when deduction would agree.
 void f()
 {
     constexpr auto reg  = hal::gpr<2>();
@@ -243,7 +243,7 @@ constexpr auto bad = ha::fifo_slots<32768>(hal::gpr<0>());
 //--- retired-fifo.cpp
 #include "common.h"
 
-// Four used to mean sixteen slots, not four. Neither spelling may silently change meaning.
+// The log2-capacity spellings are rejected so a capacity cannot silently change meaning.
 void f()
 {
     (void)ha::fifo<4>(hal::gpr<1>());

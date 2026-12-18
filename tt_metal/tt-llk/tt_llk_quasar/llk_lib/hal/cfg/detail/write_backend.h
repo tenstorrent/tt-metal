@@ -54,7 +54,6 @@ inline constexpr std::uint32_t to_byte_mask4(const std::uint32_t mask)
  * @brief Emit one 9-bit RMWCIB instruction, selecting the bit-8 opcode alias when Addr >= 256.
  *
  * Opcodes are 0xb2/0xb4/0xb6/0xb8 for lanes 0..3 (Addr < 256) and +1 for bit-8-aliased Addr >= 256.
- * When data_byte folds to a compile-time constant, hal::run emits an immediate instruction directly.
  */
 template <std::uint32_t ByteLane, std::uint32_t Addr, std::uint32_t ByteMask>
 inline __attribute__((always_inline)) void emit_rmwcib(const std::uint32_t data_byte)

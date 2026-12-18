@@ -14,9 +14,6 @@
 // MAD-unit instructions. All take 2 cycles, flush subnormal operands and results to signed zero, and
 // round to nearest even. Each can take its destination, and most their first operand, indirectly:
 // the lane's own `LREG7[3:0]` then names the register, so it may differ per lane.
-//
-// Quasar A0 errata: a subnormal product is flushed before the addition, and the instruction
-// following a MAD-unit instruction needs spacing in the cases noted on the dependent descriptors.
 
 namespace hal::sfpu
 {
@@ -27,6 +24,8 @@ namespace hal::sfpu
  * Provide `.dest`, `.a`, `.b` and `.c` explicitly. `negate_product` computes `-(a * b) + c` and
  * `negate_addend` computes `(a * b) - c`. `indirect_a` reads `a` from the register named by `LREG7`
  * (leave `.a` unset); `indirect_dest` writes that register (leave `.dest` unset).
+ *
+ * @note Quasar A0 erratum: a subnormal product `a * b` is flushed to zero before `c` is added.
  */
 struct MulAdd
 {
@@ -132,9 +131,11 @@ struct Mul24
  * @brief Describe one 3-entry piecewise-linear evaluation of `LREG3` (`SFPLUT`).
  *
  * Computes `dest = A * |LREG3| + C` with the coefficient pair selected by the magnitude of `LREG3`
- * from programmable constants 0..2 (`ConfigRegister::LutConstant0`, `LutConstant1`,
+ * from programmable constants 0..2 (`ConfigRegister::ProgrammableConstant0`, `ProgrammableConstant1`,
  * `ProgrammableConstant2`). `keep_input_sign` gives the result the sign of `LREG3`. `indirect_dest`
  * writes the register named by `LREG7` (leave `.dest` unset).
+ *
+ * @note Quasar A0 erratum: a subnormal product `A * |LREG3|` is flushed to zero before `C` is added.
  */
 struct Lut
 {
@@ -165,6 +166,8 @@ enum class LutTable : std::uint8_t
  *
  * Computes `dest = A * |LREG3| + C`. Provide `.table` explicitly, and `.dest` for every table except
  * `Fp16ThreeEntry`. `keep_input_sign` gives the result the sign of `LREG3`.
+ *
+ * @note Quasar A0 erratum: a subnormal product `A * |LREG3|` is flushed to zero before `C` is added.
  */
 struct LutFp32
 {

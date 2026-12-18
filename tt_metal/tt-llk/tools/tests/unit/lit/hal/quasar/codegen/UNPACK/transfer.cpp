@@ -14,7 +14,7 @@
 // NO_RODATA-NOT: .rodata
 // clang-format on
 
-// Compare each hal::unpack transfer function with its adjacent reference_ function.
+// Compare each HAL function with its adjacent reference_ function.
 // Disable identical-code folding so both bodies are emitted independently.
 
 //--- common.h
@@ -35,9 +35,7 @@
 namespace tdma = hal::tdma;
 namespace unp  = hal::unpack;
 
-// -----------------------------------------------------------------------------
-// Compile-time constants: Unpacker0 (SrcA), Unpacker1 (SrcB)
-// -----------------------------------------------------------------------------
+// Unpacker0 (SrcA) and Unpacker1 (SrcB).
 extern "C" __attribute__((noinline, used)) void unpack_constants_srca_srcb()
 {
     unp::Unpacker0.tile<unp::DataValid::Set>(tdma::buffer_descriptor<0>, {.src_tile = 5u, .dst_tile = 12u});
@@ -118,9 +116,7 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_constants_srca_
     TTI_UNPACR1_STRIDE(4u, 7u, 1u, 0u, 4u, 15u, 0u);
 }
 
-// -----------------------------------------------------------------------------
-// Compile-time constants: Unpacker2 (SrcS), Unpacker0.to_dest() (Dest)
-// -----------------------------------------------------------------------------
+// Unpacker2 (SrcS) and Unpacker0.to_dest() (Dest).
 extern "C" __attribute__((noinline, used)) void unpack_constants_srcs_dest()
 {
     unp::Unpacker2.tile<unp::DataValid::Set>(tdma::buffer_descriptor<16>, {.src_tile = 2u, .dst_tile = 1u});
@@ -173,9 +169,6 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_constants_srcs_
     TTI_UNPACR_DEST_STRIDE(0u, 2u, 1u, 6u, 1u, 31u, 1u);
 }
 
-// -----------------------------------------------------------------------------
-// Special ops: UNPACR_TILIZE, UNPACR_TILE_MISC (metadata + row broadcast), UNPACR_NOP, .counters()
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void unpack_special_ops()
 {
     unp::Unpacker0.counters().reset_src();
@@ -238,9 +231,6 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_special_ops()
     TTI_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 0u, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0u, 0u, ckernel::p_unpacr::UNP_SET_DVALID);
 }
 
-// -----------------------------------------------------------------------------
-// Live tile offsets alongside immediate face and row transfers.
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void unpack_runtime_offsets(const std::uint32_t tile)
 {
     constexpr auto bd = tdma::buffer_descriptor<13>;
@@ -290,9 +280,6 @@ extern "C" __attribute__((noinline, used)) void reference_unpack_runtime_misc(co
     TT_UNPACR_TILE_MISC(6u, (12u << 2u) | 3u, 0u, dst_tile, 0u, 19u, 0u);
 }
 
-// -----------------------------------------------------------------------------
-// MOP Template 1 composition with .operation() encoders
-// -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void program_mop_with_unpack()
 {
     hal::mop::program(hal::mop::outer<1u>(

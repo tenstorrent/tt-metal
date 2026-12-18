@@ -19,9 +19,6 @@
  *
  * Quasar provides 32 hardware 16-bit tile counters, selected by index with `counter(id)`. Counters
  * `0..15` also connect to the overlay channel; `16..31` are local-only on the overlay channel.
- * Circular-buffer / dataflow-buffer allocation and multi-counter scheduling live above HAL. The
- * index is a runtime value: the Metal runtime assigns counters to dataflow buffers and passes them
- * to the kernel in L1, and each thread of a buffer may round-robin over several of them.
  *
  * @code
  * auto tc = hal::tiles::counter(tc_id);
@@ -34,9 +31,9 @@
  * @note Posted waits: @ref TileCounter::wait_tiles (WAIT_TILES) and @ref TileCounter::wait_free
  *       (WAIT_FREE) return immediately to the calling RISC and gate only subsequent Tensix
  *       instructions selected by `Targets`. Before a RISC-side L1 read/write that depends on a
- *       Tensix wait, drain the Sync unit via `hal::sync::wait::unit_idle<hal::sync::BusyUnit::Sync>()`
- *       (which already issues `hal::sync::fence::memory()` on each poll). With TTSync CFG/GPR
- *       tracking enabled, avoid RISC MMIO CFG/GPR writes while a wait-gate barrier may be pending.
+ *       Tensix wait, drain the Sync unit via `hal::sync::wait::unit_idle<hal::sync::BusyUnit::Sync>()`.
+ *       With TTSync CFG/GPR tracking enabled, avoid RISC MMIO CFG/GPR writes while a wait-gate
+ *       barrier may be pending.
  * @note WAIT -> TDMA -> POP/PUSH ordering: PUSH_TILES and POP_TILES do not check the wait-gate
  *       stall. After `wait_tiles` or `wait_free` on a counter, issue at least one stalled TDMA op
  *       (UNPACR/PACR, or DMANOP/UNPACR_NOP in directed tests) before issuing the matching `pop` or
@@ -146,13 +143,7 @@ constexpr bool is_valid(const UnpackerMask mask)
 }
 } // namespace detail
 
-/**
- * @brief Lightweight handle to one of Quasar's 32 hardware tile counters (`counter(0..31)`).
- *
- * Holds only a 32-bit counter index so a handle passes in one RISC-V register without narrowing
- * overhead; a constant index still folds to immediate `TTI_*` instructions. Use @ref operation for
- * `constexpr` instruction encoding and @ref mmio for direct RISC MMIO access at `TILE_COUNTERS_BASE`.
- */
+/** @brief Lightweight handle to one of Quasar's 32 hardware tile counters (`counter(0..31)`). */
 class TileCounter
 {
 public:
@@ -211,9 +202,6 @@ public:
 
     /**
      * @brief TRISC MMIO view for this tile counter at `TILE_COUNTERS_BASE`.
-     *
-     * Interrupt threshold registers are omitted because tile-counter interrupts are not wired on
-     * the Tensix TRISC side.
      *
      * @note Asymmetric read/write registers: writing `post` or `ack` atomically adds to posted/acked
      *       counts, whereas reading `tiles_available` or `space_available` returns live occupancy
@@ -336,7 +324,6 @@ public:
         return id_;
     }
 
-    /** @brief Return an encoding view for this tile counter. */
     constexpr Operations operation() const
     {
         return Operations {id_};
