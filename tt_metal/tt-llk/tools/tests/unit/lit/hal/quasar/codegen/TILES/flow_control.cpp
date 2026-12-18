@@ -40,14 +40,14 @@ using Target    = hal::sync::StallTarget;
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) void insn_constants()
 {
-    tiles::counter<0>().wait_tiles<Target::Unpack>(4u);
-    tiles::counter<15>().wait_free<Target::Pack>(8u);
-    tiles::counter<15>().push<tiles::PackerMask::Packer0>(8u);
-    tiles::counter<0>().pop<tiles::UnpackerMask::Unpacker01>(4u);
-    tiles::counter<31>().push<tiles::PackerMask::All>(0u);
-    tiles::counter<16>().pop<tiles::UnpackerMask::Unpacker2>(1023u);
-    tiles::counter<31>().wait_tiles<Target::Unpack | Target::Sync>(1023u);
-    tiles::counter<1>().wait_free<Target::All>(1u);
+    tiles::counter(0u).wait_tiles<Target::Unpack>(4u);
+    tiles::counter(15u).wait_free<Target::Pack>(8u);
+    tiles::counter(15u).push<tiles::PackerMask::Packer0>(8u);
+    tiles::counter(0u).pop<tiles::UnpackerMask::Unpacker01>(4u);
+    tiles::counter(31u).push<tiles::PackerMask::All>(0u);
+    tiles::counter(16u).pop<tiles::UnpackerMask::Unpacker2>(1023u);
+    tiles::counter(31u).wait_tiles<Target::Unpack | Target::Sync>(1023u);
+    tiles::counter(1u).wait_free<Target::All>(1u);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_insn_constants()
@@ -149,9 +149,9 @@ extern "C" __attribute__((noinline, used)) void reference_dfb_split_pop(const st
 extern "C" __attribute__((noinline, used)) void program_mop_with_tiles()
 {
     hal::mop::program(hal::mop::outer<1u>(
-        tiles::counter<2>().operation().wait_tiles<Target::Unpack>(1u),
-        hal::mop::inner<4u>(tiles::counter<2>().operation().pop<tiles::UnpackerMask::Unpacker0>(1u)),
-        tiles::counter<3>().operation().push<tiles::PackerMask::Packer0>(4u)));
+        tiles::counter(2u).operation().wait_tiles<Target::Unpack>(1u),
+        hal::mop::inner<4u>(tiles::counter(2u).operation().pop<tiles::UnpackerMask::Unpacker0>(1u)),
+        tiles::counter(3u).operation().push<tiles::PackerMask::Packer0>(4u)));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_program_mop_with_tiles()
@@ -179,7 +179,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_mop_with_tiles
 // -----------------------------------------------------------------------------
 extern "C" __attribute__((noinline, used)) std::uint32_t mmio_constants()
 {
-    const auto mmio = tiles::counter<0>().mmio();
+    const auto mmio = tiles::counter(0u).mmio();
     mmio.reset();
     mmio.set_capacity(16u);
     mmio.post(2u);
@@ -247,15 +247,15 @@ using Target    = hal::sync::StallTarget;
 // ASSERT: ret
 extern "C" __attribute__((noinline, used)) std::uint32_t assert_valid_constants()
 {
-    tiles::counter<0>().wait_tiles<Target::Unpack>(0x3ffu);
-    tiles::counter<31>().wait_free<Target::Pack>(0x3ffu);
-    tiles::counter<15>().push<tiles::PackerMask::All>(0u);
-    tiles::counter<16>().pop<tiles::UnpackerMask::All>(0x3ffu);
-    tiles::counter<0>().mmio().reset();
-    tiles::counter<31>().mmio().set_capacity(0x7fffu);
-    tiles::counter<0>().mmio().post(0xffffu);
-    tiles::counter<31>().mmio().ack(0xffffu);
-    return tiles::counter<0>().mmio().tiles_available() + tiles::counter<31>().mmio().space_available();
+    tiles::counter(0u).wait_tiles<Target::Unpack>(0x3ffu);
+    tiles::counter(31u).wait_free<Target::Pack>(0x3ffu);
+    tiles::counter(15u).push<tiles::PackerMask::All>(0u);
+    tiles::counter(16u).pop<tiles::UnpackerMask::All>(0x3ffu);
+    tiles::counter(0u).mmio().reset();
+    tiles::counter(31u).mmio().set_capacity(0x7fffu);
+    tiles::counter(0u).mmio().post(0xffffu);
+    tiles::counter(31u).mmio().ack(0xffffu);
+    return tiles::counter(0u).mmio().tiles_available() + tiles::counter(31u).mmio().space_available();
 }
 
 // ASSERT-LABEL: <checked_counter_factory>:
