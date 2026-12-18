@@ -3,6 +3,11 @@
 #pragma once
 #include <stdint.h>
 namespace ink::wide {
+#ifdef INK_LOW_QKV
+constexpr unsigned inputs = 144;
+#else
+constexpr unsigned inputs = 72;
+#endif
 struct Job {
     unsigned local = get_arg_val<uint32_t>(0);
     unsigned first = get_arg_val<uint32_t>(1);

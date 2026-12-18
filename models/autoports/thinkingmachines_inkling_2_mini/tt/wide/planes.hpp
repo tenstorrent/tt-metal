@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../kernels/residual.hpp"
+
+namespace ink::wide {
+// Both input planes use the same projection weights. Pack the two
+// independent FP32 accumulators, then add them in the decoder's order.
+inline void combine(DataflowBuffer& pair, DataflowBuffer& out, unsigned tiles) {
+    pair.push_back(2 * tiles);
+    pair.wait_front(2 * tiles);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    using namespace rv;
+    const auto src = reinterpret_cast<const float*>(pair.get_tile_address(0));
+    auto dst = reinterpret_cast<float*>(out.get_write_ptr() << 4);
+    for (unsigned j = 0; j < tiles * 1024; j += lanes) {
+        save(dst + j, add(read(src + j), read(src + j + tiles * 1024)));
+    }
+#endif
+    pair.pop_front(2 * tiles);
+}
+}  // namespace ink::wide

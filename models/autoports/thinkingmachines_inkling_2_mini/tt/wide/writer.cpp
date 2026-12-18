@@ -31,7 +31,7 @@ void kernel_main() {
     DataflowBuffer raw(0), result(7), out(17);
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         if (!p.mlp) {
-            raw.reserve_back(72);
+            raw.reserve_back(wide::inputs);
         }
         for (unsigned half = 0; half < 2; ++half) {
             unsigned row = p.row(task) + half * 16;
@@ -68,6 +68,14 @@ void kernel_main() {
                             owner,
                             raw.get_write_ptr() + (p.local * 3 + j) * 2048 + half * 1024,
                             1024);
+#ifdef INK_LOW_QKV
+                        group.send(
+                            result,
+                            j * 2048 + 1024,
+                            owner,
+                            raw.get_write_ptr() + (72 + p.local * 3 + j) * 2048 + half * 1024,
+                            1024);
+#endif
                     }
                 }
             }
@@ -78,7 +86,7 @@ void kernel_main() {
             continue;
         }
         wide::barrier(group, p.local);
-        raw.push_back(72);
+        raw.push_back(wide::inputs);
         for (unsigned col = p.local; col < 72; col += 24) {
             if (!p.owns(task, col)) {
                 continue;

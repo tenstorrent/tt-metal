@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../stripe/compute.hpp"
 #include "shape.hpp"
+#include "planes.hpp"
 void kernel_main() {
     const ink::wide::Job p;
     if (p.first >= p.tasks()) {
@@ -14,7 +15,9 @@ void kernel_main() {
     }
     for (unsigned task = p.first; task < p.tasks(); task += p.stride) {
         for (unsigned half = 0; half < 2; ++half) {
-#ifdef INK_MOE_LOW_X
+#ifdef INK_LOW_QKV
+            ink::stripe::compute(p.local, p.blocks, p.controlled, 16, true, true);
+#elif defined(INK_MOE_LOW_X)
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp, p.mlp);
 #else
             ink::stripe::compute(p.local, p.blocks, p.controlled, 16, !p.mlp);
@@ -23,9 +26,14 @@ void kernel_main() {
         if (p.mlp) {
             continue;
         }
-        x.wait_front(72);
+        x.wait_front(ink::wide::inputs);
         reconfig_data_format<SrcOrder::Reverse>(0, 1);
+#ifdef INK_LOW_QKV
+        pack_reconfig_data_format(18);
+        DataflowBuffer pair(18);
+#else
         pack_reconfig_data_format(17);
+#endif
         matmul_block_init(0, 1);
         for (unsigned slot = 0; slot < 3; ++slot) {
             if (!p.owns(task, p.local + slot * 24)) {
@@ -35,14 +43,25 @@ void kernel_main() {
             tile_regs_acquire();
             for (unsigned j = 0; j < 72; ++j) {
                 matmul_block(0, 1, j, slot * 72 + j, 0, 0, 1, 1, 1);
+#ifdef INK_LOW_QKV
+                matmul_block(0, 1, j + 72, slot * 72 + j, 1, 0, 1, 1, 1);
+#endif
             }
             tile_regs_commit();
             tile_regs_wait();
+#ifdef INK_LOW_QKV
+            pair.reserve_back(2);
+            pack_tile(0, 18);
+            pack_tile(1, 18);
+            tile_regs_release();
+            ink::wide::combine(pair, out, 1);
+#else
             pack_tile(0, 17);
             tile_regs_release();
+#endif
             out.push_back(1);
         }
-        x.pop_front(72);
+        x.pop_front(ink::wide::inputs);
     }
     if (!p.mlp) {
         w.pop_front(216);

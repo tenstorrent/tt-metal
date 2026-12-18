@@ -35,6 +35,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
     compute.enable_trisc2_rvv = True
     a, b, cargs = [], [], []
     inputs = [*states, *prior, *([states[-1]] * (7 - len(states) - len(prior))), params, out]
+    split = "INK_LOW_QKV" in variant and not mlp
     pipe = "INK_WIDE_PIPE" in variant
     extras = [t.buffer_address() for t in inputs[:8]] if pipe else []
     strips = buffers(cores)
@@ -44,7 +45,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
             core_ranges=cores,
             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=6, data_format=ttnn.float32, page_size=6144)],
         )
-        strips[-1] = buffer(cores, 15, ttnn.bfloat16, 96)
+        strips[-1] = buffer(cores, 15, ttnn.bfloat16, 48 if split else 96)
     for i, c in enumerate(coords):
         group = i // 24
         members = xy[group * 24 : (group + 1) * 24]
@@ -62,7 +63,7 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
             )
         )
         cargs.append((c, args))
-    flags = [(flag, "1") for flag in variant]
+    flags = [(flag, "1") for flag in variant if not (flag == "INK_LOW_QKV" and mlp)]
     desc = ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -77,7 +78,8 @@ def front(mesh, visit, w, states, prior, out, *, mlp, variant=(), low_x=None):
             kernel("../wide/compute.cpp", cores, [], compute, cargs, flags),
         ],
         cbs=[
-            buffer(cores, 0, ttnn.bfloat16, 72),
+            buffer(cores, 0, ttnn.bfloat16, 144 if split else 72),
+            *([buffer(cores, 18, ttnn.float32, 2)] if split else []),
             buffer(cores, 1, ttnn.bfloat16, 216),
             *strips,
             *([buffer(cores, 19, ttnn.bfloat16, 2)] if pipe else []),

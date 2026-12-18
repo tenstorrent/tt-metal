@@ -1,4 +1,4 @@
-Current item: protect overlapped inputs until the pack RISC finishes | started 2026-12-18 17:42:59 UTC | next: combine corrected QKV and output projections in wide prefill | latest B1 32768 DRAM utilization: 42.97% at c3776a00ca5
+Current item: combine corrected QKV and output projections in wide prefill | started 2026-12-18 17:43:43 UTC | next: verify all projection corrections against serial decoding | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -510,3 +510,29 @@ Estimate 0.16 h. 485a14c355c matched all 96 intermediates and all 579 logits of 
 For wide QKV and WO, the lower faces are occupied by real input rows. Use distinct BF16 planes and accumulate each product independently in FP32, then combine in the same order as narrow. Extra useful MAC floor ~0.54 ms at 128 and 8.70 ms at 2048 over 48 visits. The current WO implementation costs 2.1/24.9 ms for one plane. Doubling it and the QKV distribution time suggests an extra 5–10 ms at 128, 60–130 ms at 2048. Check exactness across the first 579 tokens.
 
 Wide overlap trial a49929ad841 failed exactness on visit 0, 2048 MLP rows (631,616 values of 4,718,592, largest delta 3.84375). QKV passed and fell from 1897 to 1589 μs. At 128 rows QKV 206 → 214 μs, MLP 129 → 122 μs. The input CB is popped on UNPACK, but its contents stay live on the vector pack RISC. Enforce lifetime by waiting for the output publication two half-groups back, allowing only one speculative fetch. Estimate 0.04 h. Keep disabled until exact.
+
+### Scaled build with early writes and team attention
+
+At c0545647df2, 0.025 h device, the S precision run with pipelined QK, team reduction, polynomial exp, vector RMS, rational gates and early expert writes agreed on every logit across all 579 positions. Mean KL 0.01179, p95 0.04057 and 96.20% top-1 (553 scored). First 128 0.02673 / 0.14321 / 92.19%. Against c3776a00ca5 it lowered mean KL 26.6% but top-1 was 0.36 points lower. These configurations differ in attention arithmetic as well as expert precision. At B1/16 32K it removed 0.602/10.646 ms per step with 0.22/4.00 ms from attention alone. B1 is 1.233 ms from 50%. Same measured / floor / excess in μs as c3776a00ca5.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 11.2674 | 5.0086 | 44.45% |
+| 1 | 4,096 | 11.6993 | 5.1437 | 43.97% |
+| 1 | 32,768 | 12.4374 | 5.6024 | 45.04% |
+| 1 | 1,048,448 | 39.7095 | 21.8533 | 55.03% |
+| 16 | 128 | 44.1310 | 15.9282 | 36.09% |
+| 16 | 4,096 | 49.2335 | 18.0430 | 36.65% |
+| 16 | 32,768 | 61.5652 | 25.5074 | 41.43% |
+| 16 | 1,048,448 | 494.7120 | 285.4593 | 57.70% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3216 / 1157 / 2059 | 1816 / 354 / 1462 | 1334 / 6 / 1329 | 4220 / 3041 / 1178 | 681 / 450 / 231 |
+| 1 | 4,096 | 3213 / 1157 / 2056 | 2235 / 490 / 1745 | 1342 / 6 / 1336 | 4222 / 3041 / 1181 | 687 / 450 / 237 |
+| 1 | 32,768 | 3217 / 1157 / 2060 | 2962 / 948 / 2014 | 1317 / 6 / 1311 | 4221 / 3041 / 1180 | 720 / 450 / 270 |
+| 1 | 1,048,448 | 3356 / 1157 / 2200 | 29012 / 17199 / 11813 | 2264 / 6 / 2258 | 4228 / 3041 / 1187 | 849 / 450 / 399 |
+| 16 | 128 | 13950 / 1157 / 12793 | 5635 / 539 / 5096 | 4278 / 88 / 4191 | 19444 / 13695 / 5750 | 823 / 450 / 373 |
+| 16 | 4,096 | 13958 / 1157 / 12801 | 10676 / 2700 / 7975 | 4358 / 88 / 4271 | 19337 / 13648 / 5689 | 905 / 450 / 454 |
+| 16 | 32,768 | 13950 / 1157 / 12793 | 22423 / 10040 / 12383 | 4858 / 88 / 4770 | 19352 / 13772 / 5579 | 982 / 450 / 532 |
+| 16 | 1,048,448 | 13959 / 1157 / 12802 | 439551 / 270054 / 169496 | 20590 / 88 / 20503 | 19302 / 13710 / 5592 | 1310 / 450 / 860 |

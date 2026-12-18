@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifdef COMPILE_FOR_TRISC
 #include "../kernels/gemm.hpp"
+#ifdef INKLING_LOW_WO
+#include "planes.hpp"
+#endif
 #else
 #include "../controller/dm.hpp"
 #endif
 
-constexpr unsigned wave = 8;
+#ifdef INKLING_LOW_WO
+constexpr unsigned wave = 4, pitch = 2 * wave;
+#else
+constexpr unsigned wave = 8, pitch = wave;
+#endif
 #ifdef COMPILE_FOR_NCRISC
 namespace ink::wide {
 inline void wait(control::Group group, unsigned local) {
@@ -27,11 +34,33 @@ void kernel_main() {
 #ifdef COMPILE_FOR_TRISC
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
     DataflowBuffer x(0), w(1), out(16);
+#ifdef INKLING_LOW_WO
+    DataflowBuffer pair(17);
+    pack_reconfig_data_format(17);
+#endif
     matmul_block_init(0, 1);
     w.wait_front(24);
     for (unsigned start = 0; start < blocks; start += wave) {
-        x.wait_front(wave * 24);
+        x.wait_front(pitch * 24);
         out.reserve_back(wave);
+#ifdef INKLING_LOW_WO
+        pair.reserve_back(pitch);
+        for (unsigned z = 0; z < 2; ++z) {
+            tile_regs_acquire();
+            for (unsigned k = 0; k < 24; ++k) {
+                for (unsigned j = 0; j < wave; ++j) {
+                    matmul_block(0, 1, k * pitch + z * wave + j, k, j, 0, 1, 1, 1);
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (unsigned j = 0; j < wave; ++j) {
+                pack_tile(j, 17);
+            }
+            tile_regs_release();
+        }
+        ink::wide::combine(pair, out, wave);
+#else
         unsigned rows = blocks - start < wave ? blocks - start : wave;
         for (unsigned base = 0; base < rows; base += 4) {
             unsigned n = rows - base < 4 ? rows - base : 4;
@@ -48,7 +77,8 @@ void kernel_main() {
             }
             tile_regs_release();
         }
-        x.pop_front(wave * 24);
+#endif
+        x.pop_front(pitch * 24);
         out.push_back(wave);
     }
     w.pop_front(24);
@@ -64,20 +94,31 @@ void kernel_main() {
     ink::stream<1, 24, 8>(w, worker * 24);
     for (unsigned start = 0; start < blocks; start += wave) {
         unsigned n = blocks - start < wave ? blocks - start : wave;
+#ifdef INKLING_LOW_WO
+        auto bottom = TensorAccessor(a, get_arg_val<uint32_t>(28));
+        for (unsigned j = 0; j < wave; ++j) {
+            unsigned row = (start + (j < n ? j : 0)) * 24 + local;
+            noc_async_read(tensor.get_noc_addr(row), temp.get_write_ptr() + j * 2048, 2048);
+            noc_async_read(bottom.get_noc_addr(row), temp.get_write_ptr() + (j + wave) * 2048, 2048);
+        }
+        const unsigned count = pitch;
+#else
+        const unsigned count = n;
         for (unsigned j = 0; j < n; ++j) {
             noc_async_read(tensor.get_noc_addr((start + j) * 24 + local), temp.get_write_ptr() + j * 2048, 2048);
         }
-        x.reserve_back(wave * 24);
+#endif
+        x.reserve_back(pitch * 24);
         noc_async_read_barrier();
         ink::wide::wait(group, local);
         for (unsigned peer = 0; peer < 24; ++peer) {
             auto xy = group.coord((local + peer) % 24);
-            auto target = x.get_write_ptr() + local * wave * 2048;
-            noc_async_write(temp.get_write_ptr(), get_noc_addr(xy & 255, xy >> 8, target), n * 2048);
+            auto target = x.get_write_ptr() + local * pitch * 2048;
+            noc_async_write(temp.get_write_ptr(), get_noc_addr(xy & 255, xy >> 8, target), count * 2048);
         }
         noc_async_write_barrier();
         ink::wide::wait(group, local);
-        x.push_back(wave * 24);
+        x.push_back(pitch * 24);
     }
 #else
     DataflowBuffer out(16);

@@ -28,6 +28,7 @@ class Workspace:
         self.reduce = WideReduce(mesh)
         self.qkv = self.allocate(2240, tile=True)
         self.gated = self.allocate(768, ttnn.bfloat16, tile=True)
+        self.low_wo = self.allocate(768, ttnn.bfloat16, tile=True) if "INKLING_LOW_WO" in variant else None
         self.partial = self.allocate(2304, tile=True)
         self.router = self.allocate(2304, ttnn.bfloat16)
         self.low_x = self.allocate(2304, ttnn.bfloat16) if "INK_MOE_LOW_X" in variant else None
@@ -100,9 +101,10 @@ class Workspace:
             wide=True,
             grouped=grouped,
             fixed=exact,
+            low_wo=self.low_wo,
             poly_exp="INKLING_POLY_EXP" in self.variant,
         )
-        timed("project", project, mesh, self.gated, w["o"], self.partial)
+        timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)
         timed(
             "attn_tp_conv",
             self.reduce.run,

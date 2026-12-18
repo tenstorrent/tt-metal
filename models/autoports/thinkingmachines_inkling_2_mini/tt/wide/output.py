@@ -7,7 +7,9 @@ import ttnn
 from ..layer import buffer, kernel, workers
 
 
-def project(mesh, x, w, out):
+def project(mesh, x, w, out, *, low=None):
+    extra = [] if low is None else [low]
+    flags = [("INKLING_LOW_WO", "1")] if extra else []
     rows = x.shape[0]
     assert rows % 32 == 0 and 32 <= rows <= 2048
     assert x.shape[1] == 768 and tuple(out.shape) == (rows, 2304)
@@ -26,32 +28,36 @@ def project(mesh, x, w, out):
                     x.buffer_address(),
                     w.buffer_address(),
                     *[u | (v << 8) for u, v in group],
+                    *[t.buffer_address() for t in extra],
                 ],
             )
         )
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
     )
+    cfg.enable_trisc2_rvv = bool(extra)
     name = "../wide/output.cpp"
     desc = ttnn.ProgramDescriptor(
         kernels=[
-            kernel(name, cores, [x], ttnn.ReaderConfigDescriptor(), read),
+            kernel(name, cores, [x], ttnn.ReaderConfigDescriptor(), read, flags),
             kernel(
                 name,
                 cores,
                 [out],
                 ttnn.WriterConfigDescriptor(),
                 [(c, [b, i, out.buffer_address()]) for i, c in enumerate(coords)],
+                flags,
             ),
-            kernel(name, cores, [], cfg, [(c, [b]) for c in coords]),
+            kernel(name, cores, [], cfg, [(c, [b]) for c in coords], flags),
         ],
         cbs=[
             buffer(cores, 0, ttnn.bfloat16, 384),
             buffer(cores, 1, ttnn.bfloat16, 24),
             buffer(cores, 2, ttnn.bfloat16, 8),
             buffer(cores, 16, ttnn.float32, 16),
+            *([buffer(cores, 17, ttnn.float32, 8)] if extra else []),
         ],
         semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)],
     )
-    ttnn.generic_op([x, w, out], desc)
+    ttnn.generic_op([x, w, out, *extra], desc)
     return out
