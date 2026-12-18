@@ -5,7 +5,8 @@ q [1, NQ, S, hd], k and v [1, NKV, S, hd] (bf16, the layouts the stock heads op 
   q = rope(rms(q_h) * q_norm), k = rope(rms(k_h) * k_norm), v = rms(v_h)
 
 Items (row tile, head slot) are split in consecutive ranges over the grid; a head's rms is local to its core. Norm and
-rope stay fp32 in between (the stock chain rounded to bf16 after the norm).
+rope stay fp32 in between (the stock chain rounded to bf16 after the norm); the products that involve fp32 values
+run on the SFPU (the FPU's source registers keep 19 bits).
 """
 import struct
 
@@ -80,6 +81,13 @@ class PQkv:
             wr_rt[xx][yy] = [i0, n] + addrs_wr
             cp_rt[xx][yy] = [i0, n]
         dm = lambda p, n: ttnn.DataMovementConfigDescriptor(processor=p, noc=n)
+        cp_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        )
+        modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer id of the runtime
+        for n in ("rinv", "xn"):
+            modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cp_cfg.unpack_to_dest_mode = modes
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=f"{KDIR}/pq_reader.cpp",
@@ -103,9 +111,7 @@ class PQkv:
                 core_ranges=self.full,
                 compile_time_args=cp_ct,
                 runtime_args=cp_rt,
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
-                ),
+                config=cp_cfg,
             ),
         ]
         ttnn.generic_op([qkv, wq, wk, cos, sin, q, k, v], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs))

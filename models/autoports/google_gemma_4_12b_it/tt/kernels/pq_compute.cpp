@@ -18,6 +18,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/eltwise_unary/addcmul.h"
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
 constexpr uint32_t cb_ones = get_compile_time_arg_val(1);
@@ -36,6 +37,8 @@ constexpr uint32_t INV_D_BITS = get_compile_time_arg_val(13);
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(14);
 constexpr uint32_t NSLOT = NQ + 2 * NKV;
 constexpr uint32_t HALF = DHt / 2;
+constexpr uint32_t ONE_BITS = 0x3F800000u;
+constexpr uint32_t MINUS_ONE_BITS = 0xBF800000u;
 
 // rinv = rsqrt(mean(x^2) + eps) of cb_x's DHt tiles (row value in every column) -> cb_rinv (fp32)
 FORCE_INLINE void rinv_of_x() {
@@ -102,23 +105,29 @@ void kernel_main() {
         cb_wait_front(cb_x, DHt);
         rinv_of_x();
         cb_wait_front(cb_rinv, 1);
-        // xn = x * rinv (* w): FPU (rinv through srcB keeps 19 bits; x and w are exact bf16)
+        // xn = x * rinv (* w), fp32: x * w on the FPU (bf16 x bf16 is exact in dest), * rinv on the SFPU (cb_rinv and
+        // cb_xn unpack straight to dest, so nothing passes through the 19-bit srcA/srcB registers)
         const uint32_t cb_n = is_v ? cb_out : cb_xn;
-        reconfig_data_format(cb_x, cb_rinv);
-        pack_reconfig_data_format(cb_n);
         for (uint32_t d = 0; d < DHt; ++d) {
             tile_regs_acquire();
-            mul_init(cb_x, cb_rinv);
-            mul_tiles(cb_x, cb_rinv, d, 0, 0);
-            if (!is_v) {
-                reconfig_data_format_srcb(cb_w);
-                mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w);
-                mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_w, d, 0);
-                reconfig_data_format_srcb(cb_rinv);
+            if (is_v) {
+                reconfig_data_format_srca(cb_x);
+                copy_init(cb_x);
+                copy_tile(cb_x, d, 0);
+            } else {
+                reconfig_data_format(cb_x, cb_w);
+                mul_init(cb_x, cb_w);
+                mul_tiles(cb_x, cb_w, d, d, 0);
             }
+            reconfig_data_format_srca(cb_rinv);
+            copy_init(cb_rinv);
+            copy_tile(cb_rinv, 0, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
             tile_regs_commit();
             cb_reserve_back(cb_n, 1);
             tile_regs_wait();
+            pack_reconfig_data_format(cb_n);
             pack_tile(0, cb_n);
             tile_regs_release();
             cb_push_back(cb_n, 1);
@@ -129,24 +138,26 @@ void kernel_main() {
             cb_wait_front(cb_cos, DHt);
             cb_wait_front(cb_sin, DHt);
             cb_wait_front(cb_xn, DHt);
-            reconfig_data_format(cb_xn, cb_cos);
-            pack_reconfig_data_format(cb_out);
+            // out_d = xn_d * cos_d + s * xn_pd * sin_d (s = -1 in the first half), fp32 on the SFPU
             for (uint32_t d = 0; d < DHt; ++d) {
                 const uint32_t pd = d < HALF ? d + HALF : d - HALF;
                 tile_regs_acquire();
-                mul_init(cb_xn, cb_cos);
-                mul_tiles(cb_xn, cb_cos, d, d, 0);
-                mul_tiles(cb_xn, cb_sin, pd, d, 1);
-                if (d < HALF) {
-                    sub_binary_tile_init();
-                    sub_binary_tile(0, 1, 0);
-                } else {
-                    add_binary_tile_init();
-                    add_binary_tile(0, 1, 0);
-                }
+                reconfig_data_format_srca(cb_xn);
+                copy_init(cb_xn);
+                copy_tile(cb_xn, d, 0);
+                copy_tile(cb_xn, pd, 2);
+                reconfig_data_format_srca(cb_cos);
+                copy_init(cb_cos);
+                copy_tile(cb_cos, d, 1);
+                copy_tile(cb_sin, d, 3);
+                mul_binary_tile_init();
+                mul_binary_tile(0, 1, 0);
+                addcmul_tile_init();
+                addcmul_tile<DataFormat::Float32>(0, 2, 3, 0, d < HALF ? MINUS_ONE_BITS : ONE_BITS);
                 tile_regs_commit();
                 cb_reserve_back(cb_out, 1);
                 tile_regs_wait();
+                pack_reconfig_data_format(cb_out);
                 pack_tile(0, cb_out);
                 tile_regs_release();
                 cb_push_back(cb_out, 1);
