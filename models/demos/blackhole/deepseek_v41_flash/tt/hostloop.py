@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host-loop levers on the chain between the end of the drafter (trace B2) and the next verify's first trace part, where the device idles.
+Each is bit-exact (same values on the device, same tokens) and default off.
+
+    DSV41_HOSTLOOP_PREWAIT=1   the page growth and page-table upload of the next verify (for the widest block any k can take) run before the
+                               host waits for B2 (decode_forward), so the round's own _ensure finds the pages there
+    DSV41_HOSTLOOP_TABLE=1     the host page table is kept between uploads; a user's row is rebuilt only when its page list changed
+    DSV41_HOSTLOOP_FILL=1      the drafts go into the verify block with one indexed copy per draft count instead of one per row
+    DSV41_HOSTLOOP_SWITCH=f    a file whose first byte switches all three at run time ('1' on, else off; re-read at most every 0.5 s; the
+                               env values while it is missing): an in-boot served A/B on one server
+"""
+
+import os
+import time
+
+_ENV = {k: os.environ.get(f"DSV41_HOSTLOOP_{k}", "0") == "1" for k in ("PREWAIT", "TABLE", "FILL")}
+_SW = {"t": -1.0, "v": None}
+
+
+def on(name):
+    sw = os.environ.get("DSV41_HOSTLOOP_SWITCH")
+    if sw:
+        t = time.monotonic()
+        if t - _SW["t"] > 0.5:
+            _SW["t"] = t
+            try:
+                with open(sw, "rb") as f:
+                    _SW["v"] = f.read(1) == b"1"
+            except OSError:
+                _SW["v"] = None
+        if _SW["v"] is not None:
+            return _SW["v"]
+    return _ENV[name]
+
+
+def fill_block(X, rows, spec_drafts, nv_eff, n):
+    """``lazy_draft.fill_block`` with one indexed copy per distinct draft count (all rows share it in a steady batch): the same values land in
+    the same cells. ``rows`` [(logical i, user p, pos, runner_row)]."""
+    groups = {}
+    for i, p, _pos, r in rows:
+        m = min(int(nv_eff[i]), n - 1)
+        if m > 0:
+            g = groups.setdefault(m, ([], []))
+            g[0].append(r)
+            g[1].append(p)
+    import torch
+
+    for m, (rr, pp) in groups.items():
+        X[torch.tensor(rr), 1 : 1 + m] = spec_drafts[torch.tensor(pp), :m].long()
+
+
+def prewait_ensure(gen, tokens, start_pos):
+    """The pages the next verify's ``_round`` will ensure, for the widest block (the plugin's 1 + K columns), before ``_resolve_tail`` waits for
+    the drafter. Positions as ``_spec_verify`` builds ``base`` for the live rows; the round's own ``_ensure`` still runs (parked rows, a bucket
+    runner) and finds the pages there. A row the verify would reject (not live) leaves everything to the verify."""
+    import torch
+
+    W = int(start_pos.shape[0])
+    sp = start_pos.reshape(W, -1)[:, 0].tolist()
+    m = gen.m
+    full = torch.zeros(m.B, dtype=torch.long)
+    live, phys = gen.slots.live, gen.slots.phys
+    for i, pos in enumerate(sp):
+        if pos < 0:
+            continue
+        p = phys[i]
+        if p not in live:
+            return False
+        full[p] = int(pos)
+    n = int(tokens.shape[1])
+    m.pool.ensure(full + n, lookahead=n + 16)
+    return True

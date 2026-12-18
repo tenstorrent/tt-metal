@@ -125,9 +125,42 @@ class PagedKVPool:
 
     def table_host(self):
         """torch int32 [B, max_pages] (-1 padded)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt import hostloop
+
+        if hostloop.on("TABLE"):
+            t = self._table_inc()
+            if t is not None:
+                return t.clone()
         return torch.cat(
             [a.page_table(list(range(r * self.T, (r + 1) * self.T)), self.max_pages) for r, a in enumerate(self.allocs)]
         )
+
+    def _table_inc(self):
+        """DSV41_HOSTLOOP_TABLE=1: ``table_host``'s tensor kept between calls. A user's row is rebuilt (as ``PageAllocator.page_table`` builds
+        it) only when its page list differs from the one written last: a sync in the decode loop follows a few users crossing a page, and
+        rebuilding every row turns ~10^3 page ids per user into a tensor again. None (the stock build) for an allocator with its own table.
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt.kv_paged import PageAllocator
+
+        if any(type(a).page_table is not PageAllocator.page_table for a in self.allocs):
+            return None
+        t = getattr(self, "_tab", None)
+        if t is None or tuple(t.shape) != (self.B, self.max_pages):
+            t = self._tab = torch.full((self.B, self.max_pages), -1, dtype=torch.int32)
+            self._tab_last = [None] * self.B
+        last = self._tab_last
+        for r, a in enumerate(self.allocs):
+            pages = a.pages
+            for b in range(r * self.T, (r + 1) * self.T):
+                p = pages.get(b, [])
+                if last[b] is not None and p == last[b]:
+                    continue
+                last[b] = None  # (a row that raises below is rebuilt by the next call)
+                row = t[b]
+                row.fill_(-1)
+                row[: len(p)] = torch.tensor(p, dtype=torch.int32)
+                last[b] = list(p)
+        return t
 
     def sync_page_table(self):
         """Upload the host page tables into the PERSISTENT device tensor (created on the first call, afterwards copied in place: trace-safe)."""
