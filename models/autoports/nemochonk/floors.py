@@ -47,7 +47,17 @@ def reference_routes(directory, batch):
     return torch.stack(layers, 1)
 
 
-def decode(routes, context, expert_bytes=17 / 16, cache_bytes=2, *, index_shards=1, bfp8_gdp_columns=0, bfp8_vocab=0):
+def decode(
+    routes,
+    context,
+    expert_bytes=17 / 16,
+    cache_bytes=2,
+    *,
+    index_shards=1,
+    kv_shards=1,
+    bfp8_gdp_columns=0,
+    bfp8_vocab=0,
+):
     steps, layers, batch, k = routes.shape
     assert steps > 0 and layers == MOE and k == 10
     assert routes.min() >= 0 and routes.max() < 512
@@ -61,7 +71,7 @@ def decode(routes, context, expert_bytes=17 / 16, cache_bytes=2, *, index_shards
     parts["routed FFN"] = hits.sum(1).double().mean().item() * EXPERT * expert_bytes
     parts["GDP state"] = GDP * batch * 6 * (128 * 64 * 4 + 3 * 704 * 2)
     parts["GDP conv and norm"] = GDP * 6 * (704 * 4 + 64 + 2) * 2
-    parts["DSA KV"] = DSA * batch * min(context, 2047) * 512 * cache_bytes
+    parts["DSA KV"] = DSA * batch * min(context, 2047) * 512 * cache_bytes / kv_shards
     parts["indexer keys"] = context * DSA * batch * 128 * 2 / index_shards if context >= 2048 else 0
     parts["embedding"] = H * 2 * batch
     parts["wide norm"] = H * 2 * (72 + MOE + 1)

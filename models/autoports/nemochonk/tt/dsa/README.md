@@ -427,3 +427,19 @@ test for the 2048-candidate stripe. At 32768, 1797582389 completed all
 schedule comparisons before a Python variable shadowing error advancing
 to 4096. All three produced identical update and residual with measured
 840.48, 547.41 and 466.96 µs respectively including instrumentation.
+
+Schedules for B2/4/8, estimate 0.12 h. The B16 timing in 1797582389
+shows the maximum gather interval falling from 109 to 15 µs at the input
+and from 192 to 11 µs at the output. At these smaller batches ideal
+projection and KV read floors per layer at C32768 are approximately 38.45
+plus 4.10/8.19/16.38 µs respectively. Index keys are replicated for
+these buckets, adding 32.77/65.54/131.07 µs. Target 35/75/160 µs saved
+by keeping the same 24 stripes and reducing row counts for gathers and
+normalization lanes proportionally. No additional allocated buffers.
+
+1797582678 re-ran 16 users at decode positions 127/511/4096/32768.
+Schedules 0/1/2 matched exactly for both the update and the residual.
+Schedule 2 took 237.64/238.03/331.23/465.94 µs, saving 2.98–2.99 ms
+over eight layers. Supply an independent KV read-sharding factor to the
+decode floor. Full query owners shard the index and KV by four while
+index-only owners shard just the index. The table is still replicated.

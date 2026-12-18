@@ -174,7 +174,7 @@ void kernel_main() {
     using namespace dsa;
     constexpr uint32_t batch = get_compile_time_arg_val(0);
 #ifdef DSA_BATCH_NORM
-    if (get_arg_val<uint32_t>(0) < 32) {
+    if (get_arg_val<uint32_t>(0) < 2 * batch) {
         using Norm = index_norm::LayerNorm<50, 3>;
         compute_kernel_hw_startup(Norm::x, Norm::one, Norm::mean);
         Norm::parameters();

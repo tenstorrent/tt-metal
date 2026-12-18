@@ -92,7 +92,7 @@ class Attention:
             elif batch == 16 and groups == 4 and block % 32 == 0 and capacity >= 4096:
                 mode = "owners"
         lanes = None
-        if batch == 16 and groups == 4 and self.batch_mode >= 2:
+        if batch > 1 and self.batch_mode >= 2:
             lanes = self.params, rows, x.buffer_address(), normalized.buffer_address(), peers[16:22]
         part = dsa.bind(
             self.mesh,
@@ -112,6 +112,7 @@ class Attention:
             groups=groups,
             batch=batch,
         )
+        self.active_index_mode = mode
         self.exchange = part.exchange
         self.ready = part.leaders
         self.done = 8 * len(self.ready)

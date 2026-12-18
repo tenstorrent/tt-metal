@@ -22,7 +22,7 @@ def bind_mixer(layer, b, site, res, out, batch):
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
     striped = not sparse and stage.striped
-    gather = sparse and batch == 16 and stage.batch_mode >= 1
+    gather = sparse and stage.batch_mode >= 1
     waves = striped and batch == 16 and layer.head_waves and getattr(stage, "batch_waves", True)
     overlap = striped and not waves and getattr(stage, "batch_overlap", False)
     local = striped and batch == 16 and getattr(stage, "local_input", False)
@@ -134,8 +134,8 @@ def bind_mixer(layer, b, site, res, out, batch):
             *b.rows[:batch],
             *(peers if striped or gather else []),
             *(ready if local else []),
-            *(norm_peers[:16] if sparse and norm_peers and idx == 0 else []),
-            *(norm_peers[16:] if sparse and norm_peers and idx >= 22 else []),
+            *(norm_peers[:batch] if sparse and norm_peers and idx == 0 else []),
+            *(norm_peers[batch:] if sparse and norm_peers and idx >= 22 else []),
             *gates,
         ]
 

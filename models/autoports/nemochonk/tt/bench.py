@@ -40,8 +40,11 @@ def run(mesh, args):
     batch = args.batch
     model = Model(mesh, ckpt, batch, size, cache_dir=args.cache)
     for kind, layer in zip(model.pattern, model.layers):
-        if kind == "*" and args.schedule is not None:
-            layer.stage.batch_mode = args.schedule
+        if kind == "*":
+            if args.schedule is not None:
+                layer.stage.batch_mode = args.schedule
+            if args.index_mode is not None:
+                layer.stage.index_mode = args.index_mode
         if kind == "M":
             layer.stage.compact = args.compact
             if not args.compact:
@@ -183,16 +186,26 @@ def run(mesh, args):
                     previous = torch.load(args.compare_routes / filename, map_location="cpu", weights_only=True)
                     assert torch.equal(previous, routes), label
                     print(label, "identical route IDs", routes.numel(), flush=True)
-                capacity = table.shape[-1] * 32
-                partitioned = (batch == 1 and capacity >= 262144 and context >= 65535) or (
-                    batch == 16 and 4096 <= capacity <= 262144
+                # All sparse layers use the mode captured for this batch.
+                # Index ownership reduces key reads. Only full query ownership
+                # also reduces KV reads, including below the top-k threshold.
+                modes = {
+                    layer.stage.active_index_mode or ""
+                    for kind, layer in zip(model.pattern, model.layers)
+                    if kind == "*"
+                }
+                assert len(modes) == 1
+                mode = modes.pop()
+                heads = mode in ("heads", "heads_filter")
+                partitioned = (
+                    heads or mode in ("owners", "owners_filter") or (mode.startswith("tp") and context >= 65535)
                 )
-                shards = 4 if partitioned else 1
                 parts = decode(
                     routes,
                     context,
                     cache_bytes=17 / 16 if compressed else 2,
-                    index_shards=shards,
+                    index_shards=4 if partitioned else 1,
+                    kv_shards=4 if heads else 1,
                     bfp8_gdp_columns=bfp8_gdp_columns,
                     bfp8_vocab=bfp8_vocab,
                 )
@@ -263,7 +276,12 @@ def main():
         choices=(0, 5),
         help="Restore the diagnostic terminal KV write from profiles before 20968ea2e45",
     )
-    p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="B16 projection schedule override")
+    p.add_argument("--schedule", type=int, choices=(0, 1, 2), help="Batched DSA projection schedule override")
+    p.add_argument(
+        "--index-mode",
+        choices=("dual", "owners", "owners_filter", "heads", "heads_filter"),
+        help="Override DSA query ownership",
+    )
     p.add_argument("--compare-routes", type=Path, help="Require identical expert IDs to a recorded batch run")
     p.add_argument("--trials", type=int, default=5)
     p.add_argument("--steps", type=int, default=8)

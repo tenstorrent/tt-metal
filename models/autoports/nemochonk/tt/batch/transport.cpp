@@ -8,8 +8,9 @@ uint64_t remote(uint32_t xy, uint32_t addr) { return get_noc_addr(xy >> 16, xy &
 #ifdef INDEXER
 void begin_norm([[maybe_unused]] uint32_t which) {
 #ifdef DSA_BATCH_NORM
-    for (uint32_t u = 0; u < 16; ++u) {
-        noc_semaphore_inc(remote(get_arg_val<uint32_t>(7 + 16 + 24 + u), get_semaphore(15)), 1);
+    constexpr auto users = get_compile_time_arg_val(4);
+    for (uint32_t u = 0; u < users; ++u) {
+        noc_semaphore_inc(remote(get_arg_val<uint32_t>(7 + users + 24 + u), get_semaphore(15)), 1);
     }
 #else
     noc_semaphore_inc(remote(get_arg_val<uint32_t>(5 + which), get_semaphore(2)), 1);
@@ -46,7 +47,7 @@ void kernel_main() {
         }
         if (!pass && slot >= 16 && slot < 22) {
 #ifdef DSA_BATCH_NORM
-            constexpr uint32_t n = 16;
+            constexpr uint32_t n = users;
 #else
             constexpr uint32_t n = 1;
 #endif
@@ -57,7 +58,7 @@ void kernel_main() {
 #ifdef DSA_GATHER
         // Raw x and normalized x have disjoint consumer groups. All workers
         // consume the down input. Only 16 readers touch the leader on down.
-        static_assert(users == 16 && dk == 32 && down == 4 && rows == 8);
+        static_assert(users <= 16 && dk == 32 && down == 4 && rows <= 8);
         constexpr uint32_t workers = 24, peers = 7 + users;
         const bool normalized = slot >= 16 && slot < 22;
         const uint32_t tiles = pass ? 2 : normalized ? 16 : 6;

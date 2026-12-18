@@ -3,25 +3,26 @@
 #include "noc.hpp"
 
 namespace dsa {
-// Workers 0..15 normalize the input. Workers 16..31 normalize projected
+// The first B workers normalize the input. The next B normalize projected
 // index keys. A single join worker preserves the boundary producer count.
 template <class Args>
 inline void normalize_index(const Args& args, uint32_t stride) {
-    static_assert(N == 16 && GROUPS == 4);
+    constexpr auto users = get_compile_time_arg_val(0);
+    static_assert(users <= N);
     const auto lane = get_arg_val<uint32_t>(0);
     const auto leader = get_arg_val<uint32_t>(1);
     constexpr uint32_t gate = 15;
-    if (lane == 32) {
-        wait_for(gate, 16);
+    if (lane == 2 * users) {
+        wait_for(gate, users);
         noc_semaphore_inc(at(leader, get_semaphore(2)), 2);
         noc_async_atomic_barrier();
         return;
     }
-    if (lane >= 32) {
+    if (lane >= 2 * users) {
         return;
     }
-    const auto key = lane >= 16;
-    const auto row = lane % 16;
+    const auto key = lane >= users;
+    const auto row = lane % users;
     const auto params = TensorAccessor(args, get_arg_val<uint32_t>(79), 6144);
     cb_reserve_back(51, 3);
     cb_reserve_back(52, 3);
@@ -58,7 +59,8 @@ inline void normalize_index(const Args& args, uint32_t stride) {
     noc_async_write_barrier();
     cb_pop_front(58, 3);
     if (key) {
-        signal(peer(N), gate);
+        // The peer list is rotated to the first worker of our group.
+        signal(peer(2 * users - (users / N) * N), gate);
     } else {
         for (uint32_t i = 0; i < 6; ++i) {
             signal(get_arg_val<uint32_t>(83 + i), 2);

@@ -187,15 +187,15 @@ def bind(
 
     norm_args = [[] for _ in workers]
     if norm is not None:
-        assert batch == 16 and groups == 4
+        assert batch in (2, 4, 8, 16)
         params, rows, src, dst, readers = norm
-        assert len(rows) == 16 and len(readers) == 6
-        for i in range(32):
+        assert len(rows) == batch and len(readers) == 6
+        for i in range(2 * batch):
             norm_args[i] = [params.buffer_address()]
-            if i < 16:
+            if i < batch:
                 norm_args[i] += [rows[i], src, dst, *readers]
-        lane_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers[:32]])
-        join_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers[:33]])
+        lane_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers[: 2 * batch]])
+        join_grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in workers[: 2 * batch + 1]])
         for i, n in enumerate((1, 3, 3, 3, 1, 3, 3, 1, 3), start=50):
             cbs.append(cb(i, n, fp if 54 <= i <= 57 else ttnn.bfloat16, lane_grid))
         semaphores.append(ttnn.SemaphoreDescriptor(15, ttnn.CoreType.WORKER, join_grid, 0))
@@ -283,4 +283,6 @@ def bind(
                 kernel("write.cpp", write_ct, write_rt[which], writer, grid),
             ]
         )
-    return Fragment(peers[::per_group], cbs, kernels, semaphores, exchange, peers[:32] if norm is not None else None)
+    return Fragment(
+        peers[::per_group], cbs, kernels, semaphores, exchange, peers[: 2 * batch] if norm is not None else None
+    )
