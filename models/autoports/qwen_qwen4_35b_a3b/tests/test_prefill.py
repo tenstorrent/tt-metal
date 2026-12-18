@@ -109,11 +109,23 @@ def gather_paged(cache_dev, mesh, pt_row, L, rows_per_block=BLOCK, valid_rows=BL
     return torch.cat(rows, 0)[:L]
 
 
+W_HEAD = os.environ.get("QWEN4_TEST_HEAD", "1") == "1"
+
+
 def run_layers(mesh, gold, layers):
     dump = gold["dump"]
     toks = gold["tokens"].tolist()
-    W, st, P = setup(mesh, layers, head=False)
+    W, st, P = setup(mesh, layers, head=W_HEAD)
     res = {}
+    if W_HEAD:
+        ctx = {}
+        P.prepare(toks, 0, 0, ctx)
+        T, Tp = ctx["T"], ctx["Tp"]
+        hf = dump["final_hyper"].float()
+        hf = torch.cat([hf, hf[-1:].repeat(Tp - T, 1)])
+        lg = P.head(P.up(hf.reshape(1, 1, Tp, -1), ttnn.float32), ctx, all_logits=True)
+        res["head_logits"] = kl_top1(gold["logits"], lg)
+        print("head (teacher-forced final hyper):", res["head_logits"], flush=True)
     for li in layers:
         ctx = {}
         P.prepare(toks, 0, 0, ctx)
@@ -130,7 +142,9 @@ def run_layers(mesh, gold, layers):
         nxt = dump[f"L{li + 1}.in_hyper"] if li + 1 < W.cfg.n_layers else dump["final_hyper"]
         if "ple_out" in dbg:
             cmp("ple_out", host(dbg["ple_out"], mesh)[0, 0, :T], dump[f"L{li}.ple_out_hyper"], r)
+        cmp("attn_in", host(dbg["attn_in"], mesh)[0, 0, :T], dump[f"L{li}.attn_in"], r)
         cmp("attn_out", host(dbg["attn_out"], mesh)[0, 0, :T], dump[f"L{li}.attn_out"], r)
+        cmp("moe_in", host(dbg["moe_in"], mesh)[0, 0, :T], dump[f"L{li}.moe_in"], r)
         cmp("moe_out", host(dbg["moe_out"], mesh)[0, 0, :T], dump[f"L{li}.moe_out"], r)
         cmp("out", host(hout, mesh)[0, 0, :T], nxt, r)
         res[li] = r
@@ -185,6 +199,25 @@ def run_full(mesh, gold, split):
     t0 = time.time()
     lg = P.prefill(toks, 0, 0, all_logits=True)
     res["oneshot_s_all_logits"] = time.time() - t0
+    # free-running per-layer drift (same computation, layer by layer, slot 0 again)
+    dump = gold["dump"]
+    ctx = {}
+    h = P.prepare(toks, 0, 0, ctx)
+    drift = {}
+    for li in range(cfg.n_layers):
+        h = P.layer(li, h, ctx)
+        nxt = dump[f"L{li + 1}.in_hyper"] if li + 1 < cfg.n_layers else dump["final_hyper"]
+        r = {}
+        cmp("hyper", host(h, mesh)[0, 0, :T], nxt, r)
+        drift[li] = r["hyper"]
+    lg2 = P.head(h, ctx, all_logits=True)
+    res["free_running_hyper"] = drift
+    print(
+        "free-running hyper drift:",
+        {k: (round(v["pcc"], 5), round(v["gain"], 4), round(v["rel"], 4)) for k, v in drift.items()},
+        flush=True,
+    )
+    res["layerwise_vs_prefill_logits_maxdiff"] = float((lg2 - lg).abs().max())
     res["logits"] = kl_top1(gold["logits"], lg)
     print("logits vs fp32:", res["logits"], flush=True)
     t0 = time.time()
@@ -200,6 +233,14 @@ def run_full(mesh, gold, split):
     res["chunked_vs_oneshot"] = kl_top1(lg, lc)
     res["chunked_vs_oneshot"]["max_abs_logit_diff"] = float((lc - lg).abs().max())
     print("chunked vs one-shot:", res["chunked_vs_oneshot"], flush=True)
+    lp = torch.log_softmax(lg.double(), -1)
+    kl_pos = (lp.exp() * (lp - torch.log_softmax(lc.double(), -1))).sum(-1)
+    lr = torch.log_softmax(gold["logits"].double(), -1)
+    kl_ref = (lr.exp() * (lr - lp)).sum(-1)
+    res["kl_pos_chunked_vs_oneshot"] = [round(float(x), 4) for x in kl_pos]
+    res["kl_pos_oneshot_vs_fp32"] = [round(float(x), 4) for x in kl_ref]
+    print("per-position KL chunked||oneshot:", res["kl_pos_chunked_vs_oneshot"], flush=True)
+    print("per-position KL fp32||oneshot:", res["kl_pos_oneshot_vs_fp32"], flush=True)
     check_states(mesh, cfg, st, gold["state"], 1, T, "chunked", res)
     return res
 

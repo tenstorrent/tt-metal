@@ -123,9 +123,12 @@ class Qwen4Prefill:
         self.T = Timers(mesh, timers)
         arch = mesh.arch()
         cc = ttnn.init_device_compute_kernel_config
+        # bf16 activations x bfp8 weights: HiFi2 truncates the activation mantissa to 7 bits (measured gain 0.9974
+        # per matmul); HiFi3 is exact for this pair (gain 1.0000).
+        self.fidelity = os.environ.get("QWEN4_PF_FIDELITY", "HiFi3")
         self.cc_mm = cc(
             arch,
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=getattr(ttnn.MathFidelity, self.fidelity),
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
@@ -155,6 +158,9 @@ class Qwen4Prefill:
         self._gdn_consts = self._make_gdn_consts()
         self._sm_cfg = {}
         self._consts = {}
+        self.dbg = None  # dict -> intermediates are kept for tests
+        # exact-state GDN scan: measured o gain 0.9965 vs 0.9955, state rel err 0.0037 vs 0.0043 (layer 0)
+        self.gdn_exact_state = os.environ.get("QWEN4_PF_GDN_EXACT", "1") == "1"
         self._prep_weights()
 
     # -- small helpers ---------------------------------------------------------------------------------------
@@ -221,10 +227,14 @@ class Qwen4Prefill:
     def hc_mix(self, hc, h, with_inject=True):
         c = self.cfg
         H = c.hidden
+        self.T("hc_norm")
         xn = ttnn.concat([self.norm(self.cols(h, s * H, (s + 1) * H), hc.nw_s[s]) for s in range(c.hc)], dim=-1)
+        self.T("hc_Wd")
         d = self.mm(ttnn.typecast(xn, BF16), hc.Wd, dtype=FP32)  # [.., 288]
+        self.T("hc_Wu")
         g = ttnn.silu(ttnn.multiply(self.cols(d, 0, c.hc_lowrank), 1.0 / c.hc))
         gu = ttnn.sigmoid(self.mm(ttnn.typecast(g, BF16), hc.Wu, dtype=FP32))
+        self.T("hc_prod")
         prod = ttnn.multiply(gu, xn)
         mixed = self.cols(prod, 0, H)
         for s in range(1, c.hc):
@@ -236,6 +246,7 @@ class Qwen4Prefill:
         return mixed, inj
 
     def hc_combine(self, h, y, inj):
+        self.T("hc_combine")
         c = self.cfg
         H = c.hidden
         inj_rm = ttnn.to_layout(inj, RM)
@@ -327,13 +338,15 @@ class Qwen4Prefill:
         conv, new_rows = self.tconv(qkv, prev, a["taps"], 1, T, c.lconv - 1)
         self.write_slot_rows(self.S.gdn_conv[li], new_rows, slot)
         conv = ttnn.silu(conv)
+        if self.dbg is not None:
+            self.dbg.update(gdn_y=y, gdn_conv=conv, gdn_g=g, gdn_beta=beta)
         q = ttnn.reshape(ttnn.typecast(self.cols(conv, 0, kd), BF16), [1, Tp, kd])
         k = ttnn.reshape(ttnn.typecast(self.cols(conv, kd, 2 * kd), BF16), [1, Tp, kd])
         v = ttnn.reshape(ttnn.typecast(self.cols(conv, 2 * kd, 2 * kd + vd), BF16), [1, Tp, vd])
         g = ttnn.reshape(g, [1, Tp, nv])
         beta = ttnn.reshape(beta, [1, Tp, nv])
         rec = self.S.gdn_rec[li]
-        s0 = None if fresh else ttnn.slice(rec, [slot, 0, 0, 0], [slot + 1] + list(rec.shape[1:]))
+        s0 = None if fresh else ttnn.slice(rec, [slot, 0, 0, 0], [slot + 1] + list(rec.shape)[1:])
         eye, tril, ones, masks = self._gdn_consts
         self.T(f"gdn_core")
         o, s1 = ttnn.transformer.chunk_gated_delta_rule(
@@ -352,13 +365,20 @@ class Qwen4Prefill:
             ones=ones,
             masks=masks,
             num_key_heads=nk,
+            exact_state=self.gdn_exact_state,
         )
         ttnn.fill_cache(rec, s1, slot)
         self.T(f"gdn_post")
         o = ttnn.reshape(o, [1, nv, Tp, c.lv_dim])
+        if self.dbg is not None:
+            self.dbg.update(gdn_o=o, gdn_s1=s1)
         o = self.norm(o, a["norm_w"])
         o = ttnn.experimental.nlp_concat_heads(o, memory_config=DRAM)  # [1,1,Tp,2048]
+        if self.dbg is not None:
+            self.dbg.update(gdn_onorm=o)
         o = ttnn.multiply(o, ttnn.sigmoid(z))
+        if self.dbg is not None:
+            self.dbg.update(gdn_gated=o)
         out = self.mm(ttnn.typecast(o, BF16), a["Wout"], dtype=FP32)
         return out
 
@@ -465,7 +485,10 @@ class Qwen4Prefill:
         self.fill_paged(Cc, cb, pt_row, a0, 32)
 
         # ---- attention (queries in the a0 frame: zero rows for [a0, p0))
-        qchunk = 256 if a0 % 256 == 0 else (128 if a0 % 128 == 0 else 64)
+        sparse = (p0 + T) // c.idx_ratio > c.idx_budget // c.idx_ratio  # some query has > 512 complete groups
+        # 256x256 chunks with fp32 dest exceed L1 once a core holds >1 Q chunk (measured: 1.68 MB CBs at Sq=1024)
+        cap = 128
+        qchunk = cap if a0 % cap == 0 else (128 if a0 % 128 == 0 else 64)
         Sq = ceil_to(pre + Tp, qchunk)
         qb = ttnn.typecast(q, BF16)
         if pre or Sq != Tp:
@@ -483,12 +506,15 @@ class Qwen4Prefill:
         pt[:nvalid] = pt_row[:nvalid]
         pt_dev = self.up(torch.as_tensor(pt).reshape(1, npages), ttnn.int32, RM)
         mask = None
-        last_pos = p0 + T - 1
-        nb_last = (last_pos + 1) // c.idx_ratio
-        if nb_last > c.idx_budget // c.idx_ratio:
+        if sparse:
             self.T("qsa_indexer")
             mask = self.sparse_mask(li, a, iq, comp, a0, pre, Tp, Sq, npages, pt_row, ctx)
             self.T("qsa_sdpa")
+        if os.environ.get("QWEN4_PF_DEBUG"):
+            print(
+                f"[qsa L{li}] p0={p0} T={T} a0={a0} pre={pre} Sq={Sq} qchunk={qchunk} npages={npages} sparse={sparse}",
+                flush=True,
+            )
         pc = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=self.mesh.compute_with_storage_grid_size(),
             q_chunk_size=qchunk,
@@ -571,8 +597,18 @@ class Qwen4Prefill:
         return ttnn.typecast(ttnn.multiply(ttnn.rsub(allowed, 1.0), NEG), BF16)
 
     # -- MoE -------------------------------------------------------------------------------------------------------
-    def _sm_config(self, n_tiles, k_tiles, grid):
-        key = (n_tiles, k_tiles, grid)
+    def moe_block_rows(self, T):
+        env = os.environ.get("QWEN4_PF_MOE_MB")
+        if env:
+            return int(env)
+        avg = T * self.cfg.topk / self.cfg.n_experts  # mean rows per expert
+        mb = 32
+        while mb < 128 and mb * 2 <= avg:
+            mb *= 2
+        return mb
+
+    def _sm_config(self, n_tiles, k_tiles, grid, mt=1):
+        key = (n_tiles, k_tiles, grid, mt)
         if key not in self._sm_cfg:
             gx, gy = grid
             ncores = gx * gy
@@ -583,9 +619,9 @@ class Qwen4Prefill:
                 in0_block_w=min(k_tiles, 8),
                 out_subblock_h=1,
                 out_subblock_w=min(pn, 4) if pn % min(pn, 4) == 0 else 1,
-                out_block_h=1,
+                out_block_h=mt,
                 out_block_w=pn,
-                per_core_M=1,
+                per_core_M=mt,
                 per_core_N=pn,
                 fuse_batch=False,
                 fused_activation=None,
@@ -615,11 +651,11 @@ class Qwen4Prefill:
         flat = ids.reshape(-1)
         order = np.argsort(flat, kind="stable")
         counts = np.bincount(flat, minlength=E)
-        nblk_e = (counts + 31) // 32
+        Mb = self.moe_block_rows(T)  # rows per expert block: weights are read once per block
+        nblk_e = (counts + Mb - 1) // Mb
         NBLK = int(nblk_e.sum())
-        R = NBLK * 32
+        R = NBLK * Mb
         gidx = np.zeros(R, dtype=np.int64)
-        rw = np.zeros(R, dtype=np.float32)
         pos_of = np.zeros(flat.shape[0], dtype=np.int64)
         sp = np.zeros((NBLK, E), dtype=np.float32)
         r = 0
@@ -629,11 +665,10 @@ class Qwen4Prefill:
             n = counts[e]
             sel = order[o : o + n]
             gidx[r : r + n] = sel // K
-            rw[r : r + n] = wts.reshape(-1)[sel]
             pos_of[sel] = np.arange(r, r + n)
             sp[b : b + nblk_e[e], e] = 1.0
             o += n
-            r += nblk_e[e] * 32
+            r += nblk_e[e] * Mb
             b += nblk_e[e]
         inv = np.zeros((K, Tp), dtype=np.int64)
         inv[:, :T] = pos_of.reshape(T, K).T
@@ -641,9 +676,11 @@ class Qwen4Prefill:
         x_rm = ttnn.reshape(ttnn.to_layout(ttnn.typecast(xm, BF16), RM), [Tp, c.hidden])
         gi = self.up(torch.as_tensor(gidx, dtype=torch.int32).reshape(1, R), ttnn.uint32, RM)
         xs = ttnn.embedding(gi, x_rm, layout=TILE, dtype=BF16)  # [1,R,2048]
-        xs = ttnn.reshape(xs, [1, NBLK, 32, c.hidden])
+        xs = ttnn.reshape(xs, [1, NBLK, Mb, c.hidden])
+        self.T("moe_e_upload_sparsity")
         spd = self.up(torch.as_tensor(sp).reshape(1, NBLK, 1, E), BF16, RM)
-        out_gu = ttnn.empty([1, NBLK, 32, 2 * I], dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
+        self.T("moe_e_gu")
+        out_gu = ttnn.empty([1, NBLK, Mb, 2 * I], dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
         gu = ttnn.sparse_matmul(
             xs,
             m["Wegu4"],
@@ -651,13 +688,15 @@ class Qwen4Prefill:
             nnz=NBLK,
             is_input_a_sparse=False,
             is_input_b_sparse=True,
-            program_config=self._sm_config(2 * I // 32, c.hidden // 32, (8, 2)),
+            program_config=self._sm_config(2 * I // 32, c.hidden // 32, (8, 2), Mb // 32),
             compute_kernel_config=self.cc_mm,
             optional_output_tensor=out_gu,
             dtype=BF16,
         )
+        self.T("moe_e_act")
         act = ttnn.multiply(ttnn.silu(self.cols(gu, 0, I)), self.cols(gu, I, 2 * I))
-        out_d = ttnn.empty([1, NBLK, 32, c.hidden], dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
+        self.T("moe_e_down")
+        out_d = ttnn.empty([1, NBLK, Mb, c.hidden], dtype=BF16, layout=TILE, device=self.mesh, memory_config=DRAM)
         dn = ttnn.sparse_matmul(
             act,
             m["Wed4"],
@@ -665,18 +704,26 @@ class Qwen4Prefill:
             nnz=NBLK,
             is_input_a_sparse=False,
             is_input_b_sparse=True,
-            program_config=self._sm_config(c.hidden // 32, I // 32, (8, 8)),
+            program_config=self._sm_config(c.hidden // 32, I // 32, (8, 8), Mb // 32),
             compute_kernel_config=self.cc_mm,
             optional_output_tensor=out_d,
             dtype=BF16,
         )
-        rwd = self.up(torch.as_tensor(rw).reshape(1, NBLK, 32, 1), FP32)
-        dn = ttnn.typecast(ttnn.multiply(ttnn.typecast(dn, FP32), rwd), BF16)
+        self.T("moe_e_weight_gather")
+        # gather each token's 8 expert rows back (bf16), then the routing-weighted sum in fp32
         dn_rm = ttnn.reshape(ttnn.to_layout(dn, RM), [R, c.hidden])
         ii = self.up(torch.as_tensor(inv, dtype=torch.int32).reshape(1, K * Tp), ttnn.uint32, RM)
         g = ttnn.reshape(ttnn.embedding(ii, dn_rm, layout=TILE, dtype=BF16), [K, 1, Tp, c.hidden])
-        g = ttnn.typecast(g, FP32)
-        routed = ttnn.sum(g, dim=0, keepdim=True)  # [1,1,Tp,2048]
+        wk = np.zeros((K, 1, Tp, 1), dtype=np.float32)
+        wk[:, 0, :T, 0] = wts.T
+        wkd = self.up(torch.as_tensor(wk), FP32)
+        self.T("moe_e_sum")
+        routed = None
+        for k in range(K):
+            gk = ttnn.slice(g, [k, 0, 0, 0], [k + 1, 1, Tp, c.hidden])
+            wkk = ttnn.slice(wkd, [k, 0, 0, 0], [k + 1, 1, Tp, 1])
+            term = ttnn.multiply(ttnn.typecast(gk, FP32), wkk)
+            routed = term if routed is None else ttnn.add(routed, term)
         self.T("moe_post")
         return ttnn.add(routed, sh)
 

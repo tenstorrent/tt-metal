@@ -43,14 +43,16 @@ class CBAlloc:
         self.descs = []
         self.total = 0
 
-    def add(self, name, fmt, ntiles):
+    def add(self, name, fmt, ntiles, cores=None):
+        """cores: optional CoreRangeSet subset. A CB that is a remote-write target must be declared on the
+        sender cores too (the sender uses its own write pointer as the remote address)."""
         idx = len(self.ids)
         assert idx < 64, "out of CB ids"
         self.ids[name] = idx
         page = TILE_BYTES[fmt]
         f = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=DF[fmt], page_size=page)
         self.descs.append(
-            ttnn.CBDescriptor(total_size=page * ntiles, core_ranges=self.core_ranges, format_descriptors=[f])
+            ttnn.CBDescriptor(total_size=page * ntiles, core_ranges=cores or self.core_ranges, format_descriptors=[f])
         )
         self.total += page * ntiles
         return idx
@@ -85,10 +87,18 @@ def const_tiles():
         q = torch.zeros(32, 32)
         q[0, s] = 1.0
         tiles.append(q)
-    return torch.cat(tiles, dim=1)  # [32, 32*12]
+    for s in range(32):  # P32_s: 1 at [s,0] (column s -> column 0; row 0 -> row s)
+        p = torch.zeros(32, 32)
+        p[s, 0] = 1.0
+        tiles.append(p)
+    for s in range(32):  # Q32_s: 1 at [0,s] (row s -> row 0; column 0 -> column s)
+        q = torch.zeros(32, 32)
+        q[0, s] = 1.0
+        tiles.append(q)
+    return torch.cat(tiles, dim=1)  # [32, 32*76]
 
 
-CONST_E, CONST_P, CONST_Q, N_CONST = 0, 4, 8, 12
+CONST_E, CONST_P, CONST_Q, CONST_P32, CONST_Q32, N_CONST = 0, 4, 8, 12, 44, 76
 
 
 def f32_bits(x):
