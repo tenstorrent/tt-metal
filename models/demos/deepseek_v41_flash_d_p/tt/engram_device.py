@@ -12,6 +12,13 @@ on 8x4 (6.6 GB for layers 1 and 14). Built from the checkpoint (pread + tt/engra
 code) or from the process's resident table, uploaded a block of 2^19 rows a chip at a time and copied into place by a
 small DRAM copy program (ttnn has no partial host write).
 
+Optional distributed direct (8x4, 5120 tokens): the requester computes each
+slot once, groups local row numbers by owner and saves the response positions
+in L1. Matching return order eliminates the hub pointer pass. Every sender
+issues requests before waiting for its local owners to be ready. An empty
+list and a zero-row response both signal completion. ID and history layout
+remain compatible with the baseline below.
+
 Lookup (``EngramLookup``, one prepared program for the mesh, both engram layers, at begin_chunk). Per chip (66 cores):
   * hub (core (0, 0)): its mesh row's ids (the engine's [1, 1, W] uint32 shard, server order) into the chip's
     ids buffer, waits for the column peers' ids (fabric, an L1_SMALL counter), starts the hash cores, writes the
@@ -183,6 +190,22 @@ void kernel_main() {
         ov[j] = id < VOCAB ? id : VOCAB - 1;
     }
     noc_async_write(out, EMB.get_noc_addr(0), W * 4);
+#if DIRECT
+    a = conv_xy + n_conv;
+    const uint32_t req_sem = get_arg_val<uint32_t>(a++);
+    const uint32_t senders = get_arg_val<uint32_t>(a++);
+    if (wait_min(req_sem, NCHIPS)) {
+        noc_semaphore_inc(get_noc_addr(req_sem), 0u - NCHIPS);
+        noc_async_atomic_barrier();
+    } else {
+        sv[4] = 1;
+    }
+    for (uint32_t i = 0; i < senders; ++i) {
+        const uint32_t xy = get_arg_val<uint32_t>(a++);
+        noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
+    }
+    noc_async_atomic_barrier();
+#endif
     // every chip's rows of my tokens (its meta packet, counted, closes its inbox region of mine), then the pointer
     // table [layer][slot][token] -> (source chip, entry, the row's 16 B offset) in my L1 for the convert cores
     const uint32_t expect = DIAG ? 0 : NCHIPS;
@@ -194,6 +217,7 @@ void kernel_main() {
         } else {
             noc_semaphore_inc(get_noc_addr(rows_sem), 0u - expect);
             noc_async_atomic_barrier();
+#if !DIRECT
             const auto IB = TensorAccessor(ib_args, inbox, PKT);
             volatile tt_l1_ptr uint32_t* ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptr_l1);
             volatile tt_l1_ptr uint32_t* mw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_l1);
@@ -232,8 +256,10 @@ void kernel_main() {
                 sv[2] = total;
                 sv[3] = mine * SLOTS * NL;
             }
+#endif
         }
     }
+#if !DIRECT
     {  // the pointer table to DRAM (pages of 32 pointers: one convert unit's), then the convert cores start
         const auto PT = TensorAccessor(pt_args, ptab, 128);
         for (uint32_t pg = 0; pg < NL * SLOTS * Q / 32; ++pg) {
@@ -241,6 +267,7 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
+#endif
     for (uint32_t i = 0; i < n_conv; ++i) {
         const uint32_t xy = get_arg_val<uint32_t>(conv_xy + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFF, go), 1);
@@ -327,8 +354,8 @@ void kernel_main() {
     const uint32_t hist = get_arg_val<uint32_t>(a++);
     const uint32_t tmap = get_arg_val<uint32_t>(a++);
     const uint32_t tailp = get_arg_val<uint32_t>(a++);
-    const uint32_t lo = get_arg_val<uint32_t>(a++);  // my natural positions [lo, hi)
-    const uint32_t hi = get_arg_val<uint32_t>(a++);
+    const uint32_t history_lo = get_arg_val<uint32_t>(a++);
+    const uint32_t history_hi = get_arg_val<uint32_t>(a++);
     const uint32_t go_sem = get_arg_val<uint32_t>(a++);
     const uint32_t done_sem = get_arg_val<uint32_t>(a++);
     const uint32_t n_send = get_arg_val<uint32_t>(a++);
@@ -338,6 +365,8 @@ void kernel_main() {
     a += get_arg_val<uint32_t>(a) + 1;
     // per layer: 8 words of multipliers (lo, hi x 4), base row, owned count, then per owned: slot, p, m_lo, m_hi, off
     const size_t layers = a;
+    const uint32_t lo = DIRECT ? get_arg_val<uint32_t>(dest_sender + 1) * Q : history_lo;
+    const uint32_t hi = lo + (history_hi - history_lo);
     const auto ALL = TensorAccessor(all_args, ids_all, W * 4);
     const auto HIST = TensorAccessor(hist_args, hist, HIST_PAGE_BYTES);
     const auto MAP = TensorAccessor(map_args, tmap, 64);
@@ -350,12 +379,16 @@ void kernel_main() {
     const uint32_t items = get_write_ptr(0);            // [count, pad x 3, items x 2 words]
     volatile tt_l1_ptr uint32_t* it = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(items);
     it[0] = 0;
+#if DIRECT
+    // Six independent request lists [count, local rows..., padding].
+    for (uint32_t g = 0; g < 6; ++g) it[g * 176] = 0;
+#endif
     const uint32_t go = get_semaphore(go_sem);
     bool ok = wait_min(go, 1);
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go), 0);
     uint32_t n_items = 0;
     const uint32_t end = hi < valid ? hi : valid;
-    if (ok && lo < end) {
+    if (ok && (lo < end || (DIRECT && history_lo < valid))) {
         for (uint32_t r = 0; r < SP; ++r) {
             noc_async_read(ALL.get_noc_addr(r), ids_l1 + r * W * 4, W * 4);
         }
@@ -363,125 +396,148 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
         volatile tt_l1_ptr uint32_t* comp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(comp_l1);
         volatile tt_l1_ptr uint32_t* nat = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(nat_l1);
-        // the 3 positions before lo: from the chunk, else the slot's explicit tail (compressed ids, flag set), else
-        // the slot's id history, else DEAD
-        uint32_t premapped = 0;
-        if (lo == 0) {
-            const auto TL = TensorAccessor(tl_args, tailp, 64);
-            noc_async_read(TL.get_noc_addr(0), rd_l1, 64);
-            noc_async_read_barrier();
-            volatile tt_l1_ptr uint32_t* tv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1);
-            if (tv[0]) {
-                premapped = 3;
-                comp[0] = tv[1];
-                comp[1] = tv[2];
-                comp[2] = tv[3];
-            }
-        }
-        for (uint32_t k = premapped; k < 3; ++k) {
-            const int32_t d = static_cast<int32_t>(lo) - 3 + static_cast<int32_t>(k);
-            const int32_t pos = static_cast<int32_t>(start) + d;
-            uint32_t id = DEADC;
-            if (d >= 0) {
-                id = ids[server_index(static_cast<uint32_t>(d), start)];
-            } else if (pos >= 0) {
-                noc_async_read(HIST.get_noc_addr(static_cast<uint32_t>(pos) / HIST_PAGE, 0), rd_l1, HIST_PAGE_BYTES);
+        if (lo < end) {
+            // the 3 positions before lo: from the chunk, else the slot's explicit tail (compressed ids, flag set), else
+            // the slot's id history, else DEAD
+            uint32_t premapped = 0;
+            if (lo == 0) {
+                const auto TL = TensorAccessor(tl_args, tailp, 64);
+                noc_async_read(TL.get_noc_addr(0), rd_l1, 64);
                 noc_async_read_barrier();
-                id = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1)[static_cast<uint32_t>(pos) % HIST_PAGE];
-            }
-            comp[k] = id;  // (an id for now; mapped below)
-        }
-        for (uint32_t d = lo; d < end; ++d) {
-            const uint32_t id = ids[server_index(d, start)];
-            nat[d - lo] = id;
-            comp[3 + d - lo] = id;
-        }
-        // ids -> compressed ids through the token map (64 B pages, 64 reads a barrier)
-        const uint32_t n = 3 + end - lo;
-        for (uint32_t b0 = premapped; b0 < n; b0 += 64) {
-            const uint32_t nb = (n - b0) < 64 ? (n - b0) : 64;
-            for (uint32_t i = 0; i < nb; ++i) {
-                const uint32_t id = comp[b0 + i];
-                if (id < VOCAB) {
-                    noc_async_read(MAP.get_noc_addr(id / TMAP_PAGE), rd_l1 + i * 64, 64);
+                volatile tt_l1_ptr uint32_t* tv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1);
+                if (tv[0]) {
+                    premapped = 3;
+                    comp[0] = tv[1];
+                    comp[1] = tv[2];
+                    comp[2] = tv[3];
                 }
             }
-            noc_async_read_barrier();
-            for (uint32_t i = 0; i < nb; ++i) {
-                const uint32_t id = comp[b0 + i];
-                comp[b0 + i] = id < VOCAB ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1 + i * 64)[id % TMAP_PAGE]
-                                          : DEADC;
-            }
-        }
-        // the hash, layer by layer, only the sub-tables overlapping my rows
-        for (uint32_t t = lo; t < end; ++t) {
-            uint32_t tok[4];
-            bool blocked = false;
-            for (uint32_t s = 0; s < 4; ++s) {
-                const uint32_t c = comp[3 + t - lo - s];
-                if (c == DEADC) {
-                    blocked = true;
+            for (uint32_t k = premapped; k < 3; ++k) {
+                const int32_t d = static_cast<int32_t>(lo) - 3 + static_cast<int32_t>(k);
+                const int32_t pos = static_cast<int32_t>(start) + d;
+                uint32_t id = DEADC;
+                if (d >= 0) {
+                    id = ids[server_index(static_cast<uint32_t>(d), start)];
+                } else if (pos >= 0) {
+                    noc_async_read(HIST.get_noc_addr(static_cast<uint32_t>(pos) / HIST_PAGE, 0), rd_l1, HIST_PAGE_BYTES);
+                    noc_async_read_barrier();
+                    id = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1)[static_cast<uint32_t>(pos) % HIST_PAGE];
                 }
-                tok[s] = blocked ? PAD : c;
+                comp[k] = id;  // (an id for now; mapped below)
             }
-            const uint32_t dq = t / Q;
-            const uint32_t sender = get_arg_val<uint32_t>(dest_sender + 1 + dq);
-            const uint32_t idx0 = (t % Q) * SLOTS;
-            size_t la = layers;
-            for (uint32_t l = 0; l < NL; ++l) {
-                uint64_t roll[3];
-                uint64_t r = 0;
+            for (uint32_t d = lo; d < end; ++d) {
+                const uint32_t id = ids[server_index(d, start)];
+                nat[d - lo] = id;
+                comp[3 + d - lo] = id;
+            }
+            // ids -> compressed ids through the token map (64 B pages, 64 reads a barrier)
+            const uint32_t n = 3 + end - lo;
+            for (uint32_t b0 = premapped; b0 < n; b0 += 64) {
+                const uint32_t nb = (n - b0) < 64 ? (n - b0) : 64;
+                for (uint32_t i = 0; i < nb; ++i) {
+                    const uint32_t id = comp[b0 + i];
+                    if (id < VOCAB) {
+                        noc_async_read(MAP.get_noc_addr(id / TMAP_PAGE), rd_l1 + i * 64, 64);
+                    }
+                }
+                noc_async_read_barrier();
+                for (uint32_t i = 0; i < nb; ++i) {
+                    const uint32_t id = comp[b0 + i];
+                    comp[b0 + i] = id < VOCAB ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1 + i * 64)[id % TMAP_PAGE]
+                                              : DEADC;
+                }
+            }
+            // the hash, layer by layer, only the sub-tables overlapping my rows
+            for (uint32_t t = lo; t < end; ++t) {
+                uint32_t tok[4];
+                bool blocked = false;
                 for (uint32_t s = 0; s < 4; ++s) {
-                    const uint64_t mult = static_cast<uint64_t>(get_arg_val<uint32_t>(la + 2 * s)) |
-                                          (static_cast<uint64_t>(get_arg_val<uint32_t>(la + 2 * s + 1)) << 32);
-                    const uint64_t prod = mul64(static_cast<uint64_t>(tok[s]), mult);
-                    r = s == 0 ? prod : (r ^ prod);
-                    if (s > 0) {
-                        roll[s - 1] = r;
+                    const uint32_t c = comp[3 + t - lo - s];
+                    if (c == DEADC) {
+                        blocked = true;
                     }
+                    tok[s] = blocked ? PAD : c;
                 }
-                const uint32_t base = get_arg_val<uint32_t>(la + 8);
-                const uint32_t nc = get_arg_val<uint32_t>(la + 9);
-                const uint32_t nown = get_arg_val<uint32_t>(la + 10);
-                for (uint32_t o = 0; o < nown; ++o) {
-                    const size_t e = la + 11 + 5 * o;
-                    const uint32_t slot = get_arg_val<uint32_t>(e);
-                    const uint32_t p = get_arg_val<uint32_t>(e + 1);
-                    const uint64_t m = static_cast<uint64_t>(get_arg_val<uint32_t>(e + 2)) |
-                                       (static_cast<uint64_t>(get_arg_val<uint32_t>(e + 3)) << 32);
-                    const uint32_t row = floormod(roll[slot / HEADS], p, m) + get_arg_val<uint32_t>(e + 4);
-                    const uint32_t lr = row - base;  // (wraps past the range: one compare)
-                    if (lr < nc) {
-                        if (n_items < CAP) {
-                            it[4 + 2 * n_items] = (l << 31) | lr;
-                            it[4 + 2 * n_items + 1] = (sender << 28) | (dq << 16) | (idx0 + slot);
+                const uint32_t dq = t / Q;
+                const uint32_t sender = DIRECT ? 0 : get_arg_val<uint32_t>(dest_sender + 1 + dq);
+                const uint32_t idx0 = (t % Q) * SLOTS;
+                size_t la = layers;
+                for (uint32_t l = 0; l < NL; ++l) {
+                    uint64_t roll[3];
+                    uint64_t r = 0;
+                    for (uint32_t s = 0; s < 4; ++s) {
+                        const uint64_t mult = static_cast<uint64_t>(get_arg_val<uint32_t>(la + 2 * s)) |
+                                              (static_cast<uint64_t>(get_arg_val<uint32_t>(la + 2 * s + 1)) << 32);
+                        const uint64_t prod = mul64(static_cast<uint64_t>(tok[s]), mult);
+                        r = s == 0 ? prod : (r ^ prod);
+                        if (s > 0) {
+                            roll[s - 1] = r;
                         }
-                        ++n_items;
                     }
+                    const uint32_t base = get_arg_val<uint32_t>(la + 8);
+                    const uint32_t nc = get_arg_val<uint32_t>(la + 9);
+                    const uint32_t nown = get_arg_val<uint32_t>(la + 10);
+                    for (uint32_t o = 0; o < nown; ++o) {
+                        const size_t e = la + 11 + 5 * o;
+                        const uint32_t slot = get_arg_val<uint32_t>(e);
+                        const uint32_t p = get_arg_val<uint32_t>(e + 1);
+                        const uint64_t m = static_cast<uint64_t>(get_arg_val<uint32_t>(e + 2)) |
+                                           (static_cast<uint64_t>(get_arg_val<uint32_t>(e + 3)) << 32);
+                        const uint32_t row = floormod(roll[slot / HEADS], p, m) + get_arg_val<uint32_t>(e + 4);
+#if DIRECT
+                        const uint32_t owner = row / nc;
+                        const uint32_t lr = row - owner * nc;
+                        const uint32_t group = (3 * l + owner % 3) * 176;
+                        const uint32_t j = it[group];
+                        it[group + 1 + j] = lr;
+                        it[group] = j + 1;
+                        const uint32_t pos = (2 * l + slot % 2) * RESPONSE_ROWS + j;
+                        it[2048 + l * Q + t - lo] = (owner << 20) | (pos << 2) | (lr & 3u);
+#else
+                        const uint32_t lr = row - base;  // (wraps past the range: one compare)
+                        if (lr < nc) {
+                            if (n_items < CAP) {
+                                it[4 + 2 * n_items] = (l << 31) | lr;
+                                it[4 + 2 * n_items + 1] = (sender << 28) | (dq << 16) | (idx0 + slot);
+                            }
+                            ++n_items;
+                        }
+#endif
+                    }
+                    la += 11 + 5 * nown;
                 }
-                la += 11 + 5 * nown;
             }
         }
-        // my slice's ids -> the slot's id history [start + lo, start + end) (whole 32-id pages; the last one merged)
-        const uint32_t p0 = (start + lo) / HIST_PAGE;
-        const uint32_t full = (end - lo) / HIST_PAGE;
-        for (uint32_t k = 0; k < full; ++k) {
-            noc_async_write(nat_l1 + k * HIST_PAGE_BYTES, HIST.get_noc_addr(p0 + k, 0), HIST_PAGE_BYTES);
-        }
-        const uint32_t rest = (end - lo) - full * HIST_PAGE;
-        if (rest) {
-            noc_async_read(HIST.get_noc_addr(p0 + full, 0), rd_l1, HIST_PAGE_BYTES);
-            noc_async_read_barrier();
-            volatile tt_l1_ptr uint32_t* pg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1);
-            for (uint32_t i = 0; i < rest; ++i) {
-                pg[i] = nat[full * HIST_PAGE + i];
+        const uint32_t hist_end = valid < history_hi ? valid : history_hi;
+        if (history_lo < hist_end) {
+#if DIRECT
+            for (uint32_t t = history_lo; t < hist_end; ++t) {
+                nat[t - history_lo] = ids[server_index(t, start)];
             }
-            noc_async_write(rd_l1, HIST.get_noc_addr(p0 + full, 0), HIST_PAGE_BYTES);
+#endif
+            // my slice's ids -> the slot's id history [start + lo, start + end) (whole 32-id pages; the last one merged)
+            const uint32_t p0 = (start + history_lo) / HIST_PAGE;
+            const uint32_t full = (hist_end - history_lo) / HIST_PAGE;
+            for (uint32_t k = 0; k < full; ++k) {
+                noc_async_write(nat_l1 + k * HIST_PAGE_BYTES, HIST.get_noc_addr(p0 + k, 0), HIST_PAGE_BYTES);
+            }
+            const uint32_t rest = (hist_end - history_lo) - full * HIST_PAGE;
+            if (rest) {
+                noc_async_read(HIST.get_noc_addr(p0 + full, 0), rd_l1, HIST_PAGE_BYTES);
+                noc_async_read_barrier();
+                volatile tt_l1_ptr uint32_t* pg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rd_l1);
+                for (uint32_t i = 0; i < rest; ++i) {
+                    pg[i] = nat[full * HIST_PAGE + i];
+                }
+                noc_async_write(rd_l1, HIST.get_noc_addr(p0 + full, 0), HIST_PAGE_BYTES);
+            }
+            noc_async_write_barrier();
         }
-        noc_async_write_barrier();
     }
+#if !DIRECT
     it[0] = n_items < CAP ? n_items : CAP;
     it[1] = n_items;  // (more than CAP: the overflow is visible to the senders' status)
+#endif
     const uint32_t done = get_semaphore(done_sem);
     for (uint32_t i = 0; i < n_send; ++i) {
         const uint32_t xy = get_arg_val<uint32_t>(send_xy + i);
@@ -539,6 +595,9 @@ void kernel_main() {
     const uint32_t rows_sem = get_arg_val<uint32_t>(a++);
     const uint32_t done_sem = get_arg_val<uint32_t>(a++);
     const uint32_t n_hash = get_arg_val<uint32_t>(a++);
+#if DIRECT
+    const uint32_t req_sem = get_arg_val<uint32_t>(a++);
+#endif
     const size_t hash_xy = a;
     a += n_hash;
     const uint32_t n_node = get_arg_val<uint32_t>(a++);  // fabric node of every chip (mesh << 16 | chip)
@@ -603,13 +662,13 @@ void kernel_main() {
     const uint32_t meta = (hdrs + B * HDR_SLOT + 63) & ~63u;  // meta words of the current destination: [count, words...]
     volatile tt_l1_ptr uint32_t* mv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta);
     uint32_t cur = 0xFFFFFFFFu, k = 0, nb = 0, fin = 0, half = 0;
-    auto send = [&](uint32_t d, uint32_t page, uint32_t src, uint32_t bytes, bool last) {
+    auto send = [&](uint32_t d, uint32_t page, uint32_t src, uint32_t bytes, bool last, uint64_t signal) {
         const uint64_t dst = IB.get_noc_addr(page);
         if constexpr (FABRIC) {
             noc_async_writes_flushed();  // (the header's previous packet left L1 before it is rewritten)
             route_to(hdr, get_arg_val<uint32_t>(nodes + d));
             if (last) {
-                hdr->to_noc_fused_unicast_write_atomic_inc(NocUnicastAtomicIncFusedCommandHeader{dst, rows_noc, 1, true},
+                hdr->to_noc_fused_unicast_write_atomic_inc(NocUnicastAtomicIncFusedCommandHeader{dst, signal, 1, true},
                                                            bytes);
             } else {
                 hdr->to_noc_unicast_write(NocUnicastCommandHeader{dst}, bytes);
@@ -620,7 +679,7 @@ void kernel_main() {
             noc_async_write(src, dst, bytes);
             noc_async_write_barrier();
             if (last) {
-                noc_semaphore_inc(rows_noc, 1);
+                noc_semaphore_inc(signal, 1);
                 noc_async_atomic_barrier();
             }
         }
@@ -631,18 +690,71 @@ void kernel_main() {
         }
         noc_async_read_barrier();
 #if DIAG != 2
-        send(cur, my_q * REGION + META_P + k / RPP, buf + half * B * STAGE_BYTES, nb * STAGE_BYTES, false);
+        send(cur, my_q * REGION + META_P + k / RPP, buf + half * B * STAGE_BYTES, nb * STAGE_BYTES, false, rows_noc);
 #endif
         k += nb;
         nb = 0;
         half ^= 1u;  // (send's flush before its next packet waits for this one: this half is reread two batches on)
     };
+#if DIRECT
+    // First half of the exchange. A descriptor packs the owner in bits 0..5
+    // and two 12-bit records (count, first slot, second slot). Lists contain
+    // local row numbers in token order. Group parity identifies the slot.
+    const uint64_t req_noc = get_noc_addr(hx, hy, req_sem);
+    for (uint32_t m = 0; m < n_mine; ++m) {
+        const uint32_t desc = get_arg_val<uint32_t>(mine + m);
+        const uint32_t d = desc & 63u;
+        for (uint32_t g = 0; g < 4; ++g) {
+            const uint32_t l = g / 2;
+            const uint32_t record = desc >> (6 + 12 * l);
+            const uint32_t first = (record >> 2) & 31u;
+            const uint32_t which = (g ^ first) & 1u;
+            noc_async_writes_flushed();
+            mv[0] = 0;
+            if (ok && which < (record & 3u)) {
+                const uint32_t slot = (record >> (2 + 5 * which)) & 31u;
+                const uint32_t xy = get_arg_val<uint32_t>(hash_xy + slot);
+                const uint32_t addr = items_base + (l * 3 + d % 3) * 704;
+                noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFF, addr), meta, 704);
+                noc_async_read_barrier();
+            }
+            const uint32_t count = mv[0] <= 160 ? mv[0] : 0;
+            send(d, my_q * REGION + g, meta, ((count + 1) * 4 + 63) & ~63u, g == 3, req_noc);
+        }
+    }
+    noc_async_writes_flushed();
+    const uint32_t ready = get_semaphore(0);
+    const bool received = wait_min(ready, 1);
+    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), 0);
+    // Second half. Read exactly the requested rows. Their final positions
+    // follow the request order, so no return-side index parsing is needed.
+    for (uint32_t m = 0; m < n_mine; ++m) {
+        cur = get_arg_val<uint32_t>(mine + m) & 63u;
+        for (uint32_t g = 0; g < 4 && received; ++g) {
+            noc_async_read(IB.get_noc_addr(cur * REGION + g), meta, 704);
+            noc_async_read_barrier();
+            k = g * RESPONSE_ROWS;
+            const uint32_t count = mv[0] <= 160 ? mv[0] : 0;
+            for (uint32_t j = 0; j < count; ++j) {
+                const uint32_t lr = mv[1 + j];
+                const uint32_t off = ((lr % ROWS_PER_PAGE) * ROW_BYTES) & ~63u;
+                const uint64_t src = g >= 2 ? T1.get_noc_addr(lr / ROWS_PER_PAGE, off)
+                                            : T0.get_noc_addr(lr / ROWS_PER_PAGE, off);
+                noc_async_read(src, buf + (half * B + nb) * STAGE_BYTES, STAGE_BYTES);
+                if (++nb == RPP) flush();
+            }
+            flush();
+        }
+        send(cur, (my_q + 1) * REGION - 1, meta, 64, true, rows_noc);
+        noc_async_writes_flushed();
+    }
+#else
     auto finish = [&](uint32_t d) {  // the meta of destination d (my rows to it: k), the last packet counted
         mv[0] = k;
         const uint32_t bytes = ((k + 1) * 4 + 63) & ~63u;  // (whole 64 B lines: no partial-line DRAM write)
         for (uint32_t off = 0; off < bytes; off += PKT) {
             const uint32_t n = (bytes - off) < PKT ? (bytes - off) : PKT;
-            send(d, my_q * REGION + off / PKT, meta + off, n, off + n >= bytes);
+            send(d, my_q * REGION + off / PKT, meta + off, n, off + n >= bytes, rows_noc);
         }
         fin |= 1u << d;
         noc_async_writes_flushed();  // (the meta words left L1 before the next destination's are written)
@@ -700,6 +812,7 @@ void kernel_main() {
             finish(d);
         }
     }
+#endif
     if constexpr (FABRIC) {
         conn.close();
     }
@@ -761,8 +874,14 @@ void kernel_main() {
         const uint32_t live = valid <= t0 ? 0 : ((valid - t0) < 32 ? (valid - t0) : 32);
         uint32_t delta[32];
         if (live) {
+#if DIRECT
+            const uint32_t xy = get_arg_val<uint32_t>(a + slot);
+            const uint32_t plan = get_write_ptr(0) + 8192 + (l * Q + tr * 32) * 4;
+            noc_async_read(get_noc_addr(xy >> 16, xy & 0xFFFF, plan), ptrs, 128);
+#else
             const auto PT = TensorAccessor(pt_args, ptab, 128);
             noc_async_read(PT.get_noc_addr(((l * SLOTS + slot) * Q + tr * 32) / 32), ptrs, 128);
+#endif
             noc_async_read_barrier();
         }
         volatile tt_l1_ptr uint32_t* pv = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ptrs);
@@ -1013,7 +1132,7 @@ class EngramLookup:
     natural-order ids [1, W] uint32 per chip (mesh row r: chunk offsets [r W, (r + 1) W), pads clamped) for the
     embedding."""
 
-    def __init__(self, mesh, hasher, tables: dict, chunk: int, links: int | None = None):
+    def __init__(self, mesh, hasher, tables: dict, chunk: int, links: int | None = None, *, direct: bool = False):
         from ttnn.bringup.combine_rf.sparse_all_gather_2d import mesh_plan
 
         from .window_send import _torus, segments
@@ -1030,6 +1149,32 @@ class EngramLookup:
         self.heads = int(hasher.n_heads)
         assert hasher.max_ngram_size == 4 and hasher.tail_len == 3, "the kernel's hash is for 4-grams"
         self.slots = 3 * self.heads
+        self.direct = direct
+        if direct:
+            if (self.R, self.C, self.Q, self.slots, len(self.layers)) != (8, 4, 160, 24, 2):
+                raise ValueError("Distributed direct requires 8x4, 160 tokens per chip and two 24-slot tables")
+            # An owner intersects at most two slots per layer. Within a slot, at
+            # most three consecutive owners participate. Residues encode unique
+            # positions without per-row destination fields on the wire.
+            self.routes = []
+            self.slot_args = {}
+            for owner in range(self.n):
+                route = owner
+                for li, layer in enumerate(self.layers):
+                    owned = self.owned(owner, layer)
+                    if not 1 <= len(owned) <= 2:
+                        raise ValueError("At most two slots per owner per layer")
+                    route |= len(owned) << (6 + li * 12)
+                    for j, entry in enumerate(owned):
+                        slot = entry[0]
+                        route |= slot << (8 + li * 12 + j * 5)
+                        self.slot_args[layer, slot] = entry
+                self.routes.append(route)
+            for (layer, slot), entry in self.slot_args.items():
+                nc = self.tables[layer].nc
+                if (entry[4] + entry[1] - 1) // nc - entry[4] // nc >= 3:
+                    raise ValueError("At most three owners per slot")
+
         self.width = self.slots * 256
         self.vocab = int(hasher.token_map.shape[0])
         dram = ttnn.DRAM_MEMORY_CONFIG
@@ -1046,9 +1191,16 @@ class EngramLookup:
         L = len(self.layers)
         self.rpp = max(1, min(16, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // STAGE))
         self.pkt = self.rpp * STAGE
+        if direct and self.pkt < 704:
+            raise ValueError("Distributed direct requires room for one request list")
         nrows = L * self.Q * self.slots
         self.meta_p = -(-((1 + nrows) * 4) // self.pkt)
         self.region = self.meta_p + -(-nrows // self.rpp)
+        if direct:
+            # Four 704-byte request lists, four groups of response packets,
+            # and one completion page. Each source owns a disjoint region.
+            self.meta_p = 4
+            self.region = 4 + 4 * -(-self.Q // self.rpp) + 1
         self.inbox = alloc([1, 1, self.n * self.region, self.pkt // 4], ttnn.int32)
         self.ptab = alloc([1, 1, nrows // 32, 32], ttnn.uint32)  # the hub's pointer table (convert reads it)
         self.out = {i: alloc([1, 1, self.Q, self.width], ttnn.bfloat8_b, ttnn.TILE_LAYOUT) for i in self.layers}
@@ -1059,6 +1211,8 @@ class EngramLookup:
         hcrs = _crs([hub])
         self.ids_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.rows_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
+        if direct:
+            self.req_sem = ttnn.create_global_semaphore(mesh, hcrs, 0, ttnn.BufferType.L1_SMALL)
         self.torus = _torus(mesh)
         self.links = int(settings.get("ENGRAM_DEVICE_LINKS") if links is None else links)  # (op tests: a sweep)
         self.ports, _, self.wraps = mesh_plan(mesh, self.links, self.torus)
@@ -1093,6 +1247,13 @@ class EngramLookup:
         ids_in, hist, tail, emb, status = io[0], io[1], io[2], io[-2], io[-1]
         out0, out1 = io[3], io[-3]
         mesh, R, C, n = self.mesh, self.R, self.C, self.n
+
+        def source(kernel):
+            return (
+                f"#define DIRECT {int(self.direct)}u\n#define RESPONSE_ROWS {self.rpp * -(-self.Q // self.rpp)}u\n"
+                + _defines(kernel)
+            )
+
         hub = ttnn.CoreCoord(0, 0)
         send_cores = [ttnn.CoreCoord(1 + i, 0) for i in range(1 + 4 * self.links)]
         hash_cores = [ttnn.CoreCoord(i % 8, 1 + i // 8) for i in range(HASH_CORES)]
@@ -1202,10 +1363,16 @@ class EngramLookup:
                     + hash_xy
                     + [len(conv_xy)]
                     + conv_xy
+                    + (
+                        [int(ttnn.get_global_semaphore_address(self.req_sem)), len(dirs)]
+                        + [_xy(mesh, cc) for cc in send_cores[: len(dirs)]]
+                        if self.direct
+                        else []
+                    )
                 )
                 kernels.append(
                     ttnn.KernelDescriptor(
-                        kernel_source=_defines(_HUB),
+                        kernel_source=source(_HUB),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=_crs([hub]),
                         compile_time_args=[
@@ -1243,6 +1410,12 @@ class EngramLookup:
                 rt = ttnn.RuntimeArgs()
                 step = self.chunk // HASH_CORES
                 for k, cc in enumerate(hash_cores):
+                    if self.direct:
+                        lay = []
+                        for layer in self.layers:
+                            lay += mult[layer] + [0, self.tables[layer].nc, int(k < self.slots)]
+                            if k < self.slots:
+                                lay += list(self.slot_args[layer, k])
                     rt[cc.x][cc.y] = (
                         [
                             0,
@@ -1258,13 +1431,13 @@ class EngramLookup:
                             len(send_xy),
                         ]
                         + send_xy
-                        + [n]
-                        + dest_sender
+                        + ([1] if self.direct else [n])
+                        + ([q] if self.direct else dest_sender)
                         + lay
                     )
                 kernels.append(
                     ttnn.KernelDescriptor(
-                        kernel_source=_defines(_HASH),
+                        kernel_source=source(_HASH),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=_crs(hash_cores),
                         compile_time_args=[
@@ -1302,10 +1475,10 @@ class EngramLookup:
                         0,
                         units * k // len(conv_cores),
                         units * (k + 1) // len(conv_cores),
-                    ]
+                    ] + (hash_xy[: self.slots] if self.direct else [])
                 kernels.append(
                     ttnn.KernelDescriptor(
-                        kernel_source=_defines(_CONV),
+                        kernel_source=source(_CONV),
                         source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                         core_ranges=_crs(conv_cores),
                         compile_time_args=[self.Q, self.slots, L, self.pkt, self.meta_p, self.region, n]
@@ -1337,6 +1510,9 @@ class EngramLookup:
                         len(hash_xy),
                     ]
                     mine = [d for d in range(n) if dest_sender[d] == k]
+                    if self.direct:
+                        args.append(int(ttnn.get_global_semaphore_address(self.req_sem)))
+                        mine = [self.routes[d] for d in mine]
                     args += hash_xy + [n] + nodes + [len(peers[key])] + peers[key] + [len(mine)] + mine
                     if fabric:
                         port = self.ports[ch][key[0]]
@@ -1354,7 +1530,7 @@ class EngramLookup:
                     rt[cc.x][cc.y] = args
                     kernels.append(
                         ttnn.KernelDescriptor(
-                            kernel_source=_defines(_SEND),
+                            kernel_source=source(_SEND),
                             source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                             core_ranges=_crs([cc]),
                             compile_time_args=[

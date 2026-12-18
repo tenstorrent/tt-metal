@@ -84,7 +84,7 @@ def test_galaxy(mesh_device, monkeypatch):
         from .probe import instrument
 
         instrument(mesh, monkeypatch)
-    lookup = ed.EngramLookup(mesh, h, tables, N)
+    lookup = ed.EngramLookup(mesh, h, tables, N, direct=os.environ.get("ENGRAM51_METHOD") == "direct")
     hist = ed.new_history(mesh, 160000)
     inputs = []
     for name, start, valid in CASES:
