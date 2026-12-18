@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 import ttnn
 
 from .common import torus_cycles
+from .kernel_args import DRAM_EAST_X
 
 
 @dataclass
@@ -26,6 +27,21 @@ class LayerConfig:
 
 
 PAYLOAD = 15232
+
+
+# The Blackhole chip as the stream lays it out (logical worker coordinates, x right, y down; see GroupConfig).
+# Four 5 x 5 groups: two in the west half (x 1-5) and two in the east half (x 7-11), top (y 0-4) and bottom
+# (y 5-9). Column 0 and column 6 hold each half's fabric muxes. The DRAM banks sit on two sides: a core at
+# logical x >= DRAM_EAST_X reads its nearest banks on the east side (fk_reader's STREAM_EAST_X).
+GROUP_ORIGINS = ((1, 0), (1, 5), (7, 0), (7, 5))  # each group's top-left core, in group-rectangle order
+GROUP_MUX_COLS = (0, 0, 6, 6)  # the column of each group's muxes
+GROUP_MUX_ROWS = ((1, 3), (6, 8), (1, 3), (6, 8))  # the rows of each group's two muxes (one a direction)
+WS_MUX_ROWS = ((1, 3), (6, 7), (1, 3), (6, 7))  # pure WS: the bottom groups' second mux one row up
+
+
+def east_half(origin):
+    """Whether a group whose top-left core is origin sits in the chip's east half."""
+    return origin[0] >= DRAM_EAST_X
 
 
 NR, NCOL = 5, 5  # rows, columns of a group
@@ -114,9 +130,9 @@ class StreamConfig:
     fk_feed_xa: int = 3
     fk_feed_xst: int = 4
     fk_feed_reads: int = 12  # (one chip: 6 starved the tilize - 20.0 ms; 12-28 17.40 vs row 4 alone 17.95)
-    origins: tuple = ((1, 0), (1, 5), (7, 0), (7, 5))
-    mux_cols: tuple = (0, 0, 6, 6)
-    mux_rows: tuple = ((1, 3), (6, 8), (1, 3), (6, 8))
+    origins: tuple = GROUP_ORIGINS
+    mux_cols: tuple = GROUP_MUX_COLS
+    mux_rows: tuple = GROUP_MUX_ROWS
     mux_rows_fit: str = "warn"
     hub_x: bool = False
     fk_fixed_reads: bool = False

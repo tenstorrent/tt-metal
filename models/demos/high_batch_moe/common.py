@@ -12,6 +12,8 @@ import torch
 
 import ttnn
 
+from . import kernel_args
+
 KERNELS = os.path.join(os.path.dirname(__file__), "kernels")
 
 TILE_BYTES = {
@@ -143,12 +145,13 @@ def zero_pending(_pending):
     n = max(len(r) // 2 for r in ranges.values())
     rt = ttnn.RuntimeArgs()
     for (x, y), r in ranges.items():
-        rt[x][y] = r + [0] * (2 * n - len(r))
+        rt[x][y] = kernel_args.ZERO_STATE_RT.pack(RANGES=r + [0] * (2 * n - len(r)))
     k = ttnn.KernelDescriptor(
         kernel_source=kernel("zero_state.cpp"),
         core_ranges=crs(list(ranges)),
-        compile_time_args=[n],
+        compile_time_args=kernel_args.ZERO_STATE_CT.pack(RANGES=n),
         runtime_args=rt,
+        defines=kernel_args.defines(kernel_args.ZERO_STATE_CT, kernel_args.ZERO_STATE_RT),
         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
     )
     R, Cn = tuple(device.shape)

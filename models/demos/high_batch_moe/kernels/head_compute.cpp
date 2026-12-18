@@ -22,10 +22,11 @@
 //     the NCRISC's weight rows and records.
 // The keys compare sign-magnitude in the network (SFPSWAP), the floats' order: clearing low mantissa bits keeps the
 // order of distinct logits of either sign (ties at the key's resolution, 2^-13 relative, go by id).
-// RT: 0 group row tiles, 1 c, 2 stamps (8: start, 9: end; wall-clock cycles: 10 waiting for x pieces, 11 waiting
-//     for an owned row tile's runs, 12 tilizing, 13 the router matmuls (x waits included), 14 the keys and the pair's
-//     network, 15 the owner's merges (run waits included)).
-// CT: 0 KT, 1 BK, 2 EPC (must be 2), 3 GS, 4 K (top_k), 5 LAG, 6 the expert tiles (E / 32).
+// Arguments: kernel_args.HEAD_COMPUTE_CT / HEAD_COMPUTE_RT.
+//   RT_ROW_TILES: the group's row tiles, RT_C: c, RT_STAMPS: stamps (8: start, 9: end; wall-clock cycles: 10 waiting
+//     for x pieces, 11 waiting for an owned row tile's runs, 12 tilizing, 13 the router matmuls (x waits included),
+//     14 the keys and the pair's network, 15 the owner's merges (run waits included)).
+//   CT_KT, CT_BK, CT_EPC (must be 2), CT_GS, CT_K (top_k), CT_LAG, CT_NET: the expert tiles (E / 32).
 #include <cstdint>
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
@@ -40,13 +41,13 @@
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/exp.h"
 
-constexpr uint32_t KT = get_compile_time_arg_val(0);
-constexpr uint32_t BK = get_compile_time_arg_val(1);
-constexpr uint32_t EPC = get_compile_time_arg_val(2);
-constexpr uint32_t GS = get_compile_time_arg_val(3);
-constexpr uint32_t top_k = get_compile_time_arg_val(4);
-constexpr uint32_t LAG = get_compile_time_arg_val(5);
-constexpr uint32_t N_EXPERT_TILES = get_compile_time_arg_val(6);
+constexpr uint32_t KT = get_compile_time_arg_val(CT_KT);
+constexpr uint32_t BK = get_compile_time_arg_val(CT_BK);
+constexpr uint32_t EPC = get_compile_time_arg_val(CT_EPC);
+constexpr uint32_t GS = get_compile_time_arg_val(CT_GS);
+constexpr uint32_t top_k = get_compile_time_arg_val(CT_K);
+constexpr uint32_t LAG = get_compile_time_arg_val(CT_LAG);
+constexpr uint32_t N_EXPERT_TILES = get_compile_time_arg_val(CT_NET);
 constexpr uint32_t NP = KT / BK;
 static_assert(EPC == 2 && KT % BK == 0);
 
@@ -295,8 +296,9 @@ void owner_merge() {
 }
 
 void kernel_main() {
-    const uint32_t n = get_arg_val<uint32_t>(0), c = get_arg_val<uint32_t>(1);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(2));
+    const uint32_t n = get_arg_val<uint32_t>(RT_ROW_TILES), c = get_arg_val<uint32_t>(RT_C);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
     compute_kernel_hw_startup<SrcOrder::Reverse>(w_cb, x_ring_cb, run_cb);
     cb_wait_front(id_cb, EPC);
     UNPACK(stamps[8] = wall());

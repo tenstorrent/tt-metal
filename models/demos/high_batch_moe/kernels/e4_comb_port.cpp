@@ -21,22 +21,24 @@
 // descriptor has bit 18 is a partial for the 1-hop relay chip (bits 16-17), written with its 16-B descriptor (the
 // tag the relay's reader checks) to its R page side TX + t (pages of row + 64 B; side 0 if the relay is CS + 1, else
 // 1); bits 19-22 > 0: fused with that increment of counter (side, this port's link) on
-// the relay's adder at the feeder's core, after the write is acknowledged. CT: TensorAccessorArgs(R) after P's.
-// Diagnostics: E4C_SYN n sends, before the go, n rows to every home this port serves (rows of the right link parity,
-// into P rows the real ones overwrite later on the same path; E4C_SYN_L1: into that L1 address of the home's core at
-// this port's position instead), flushed every PIPE; E4C_NOSEND: rows retired without being sent.
-// CT: 0 NA, 1 NSL, 2 SLOTB, 3 ring (L1), 4 flags (L1), 5 ends (L1), 6 row bytes, 7 S5, 8 counters (L1 on the gate
-//     core), 9 adder credits (L1), then TensorAccessorArgs(P). Defines: E4C_PIPE, E4C_NB, E4C_HDR (L1: the header ring,
-//     (4 PIPE + 1) x HDRB, then 3 NA words), E4C_TX, E4C_MESH_Y (mesh rows: the route's X
+// the relay's adder at the feeder's core, after the write is acknowledged. CT_ACCESSORS: TensorAccessorArgs(R) after
+// P's. Diagnostics: E4C_SYN n sends, before the go, n rows to every home this port serves (rows of the right link
+// parity, into P rows the real ones overwrite later on the same path; E4C_SYN_L1: into that L1 address of the home's
+// core at this port's position instead), flushed every PIPE; E4C_NOSEND: rows retired without being sent. Arguments:
+// kernel_args.E4_COMB_PORT_CT / E4_COMB_PORT_RT / E4_COMB_PORT_TAIL (homes = S5 - 1).
+//   CT_NA, CT_NSL, CT_SLOTB, CT_RING (L1), CT_FLAGS (L1), CT_ENDS (L1), CT_ROW_BYTES, CT_S5, CT_COUNTERS (L1 on the
+//     gate core), CT_ADDER_CREDITS (L1), CT_ACCESSORS: TensorAccessorArgs(P). Defines: E4C_PIPE, E4C_NB, E4C_HDR (L1:
+//     the header ring, (4 PIPE + 1) x HDRB, then 3 NA words), E4C_TX, E4C_MESH_Y (mesh rows: the route's X
 //     actions follow its Y ones), E4C_SYN, E4C_SYN_L1, E4C_NOSEND.
-// RT: 0 P addr, 1 this port's index, 2 CS, 3 gate core NoC x | y << 8, 4 dst mesh id, 5 + h home h's chip id (0xFF
-//     none), 9 stamps (0 start, 63 end, 10 sent rows, 11 cycles waiting for router space, 12 loop cycles, 13 / 14
-//     synthetic rows' cycles / router-space wait, 15 cycles of passes that sent nothing, 16 cycles retiring (flush or
-//     a full pipe), 17 the router channel's slots, 18 its slot bytes, 19 / 20 / 21 cycles building headers / issuing
-//     sends / crediting, 22 passes, 56 port index + 1, 57 this core's NOC0 x | y << 8), 10 + k adder k's NoC x | y <<
-//     8, then the fabric connection args, then the homes this port serves (bit mask), its link, its own NoC x | y << 8,
-//     the feeder count, each feeder's adder index (NA words, the count's first), the homes it reaches the other way
-//     round the ring (bit mask).
+//   RT_P_ADDR: P addr, RT_PORT: this port's index, RT_CS: CS, RT_GATE_XY: gate core NoC x | y << 8, RT_MESH_ID: dst
+//     mesh id, RT_CHIPS + h: home h's chip id (0xFF none), RT_STAMPS + homes: stamps (0 start, 63 end, 10 sent rows,
+//     11 cycles waiting for router space, 12 loop cycles, 13 / 14 synthetic rows' cycles / router-space wait, 15
+//     cycles of passes that sent nothing, 16 cycles retiring (flush or a full pipe), 17 the router channel's slots, 18
+//     its slot bytes, 19 / 20 / 21 cycles building headers / issuing sends / crediting, 22 passes, 56 port index + 1,
+//     57 this core's NOC0 x | y << 8), RT_ADDERS + homes + k: adder k's NoC x | y << 8, then the fabric connection
+//     args, then (RTF_*, from arg_idx) RTF_HOMES: the homes this port serves (bit mask), RTF_LINK: its link,
+//     RTF_SELF_XY: its own NoC x | y << 8, RTF_NF: the feeder count, RTF_FEEDERS + j: each feeder's adder index (NA
+//     words, the count's first), RTF_FEEDERS + NA: the homes it reaches the other way round the ring (bit mask).
 #include "api/dataflow/dataflow_api.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -59,17 +61,17 @@ using namespace tt::tt_fabric::mesh::experimental;
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
 void kernel_main() {
-    constexpr uint32_t NA = get_compile_time_arg_val(0);
-    constexpr uint32_t NSL = get_compile_time_arg_val(1);
-    constexpr uint32_t SLOTB = get_compile_time_arg_val(2);
-    constexpr uint32_t ring = get_compile_time_arg_val(3);
-    constexpr uint32_t flags = get_compile_time_arg_val(4);
-    constexpr uint32_t ends = get_compile_time_arg_val(5);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t S5 = get_compile_time_arg_val(7);
-    constexpr uint32_t cnt = get_compile_time_arg_val(8);
-    constexpr uint32_t acred = get_compile_time_arg_val(9);
-    constexpr auto pargs = TensorAccessorArgs<10>();
+    constexpr uint32_t NA = get_compile_time_arg_val(CT_NA);
+    constexpr uint32_t NSL = get_compile_time_arg_val(CT_NSL);
+    constexpr uint32_t SLOTB = get_compile_time_arg_val(CT_SLOTB);
+    constexpr uint32_t ring = get_compile_time_arg_val(CT_RING);
+    constexpr uint32_t flags = get_compile_time_arg_val(CT_FLAGS);
+    constexpr uint32_t ends = get_compile_time_arg_val(CT_ENDS);
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(CT_ROW_BYTES);
+    constexpr uint32_t S5 = get_compile_time_arg_val(CT_S5);
+    constexpr uint32_t cnt = get_compile_time_arg_val(CT_COUNTERS);
+    constexpr uint32_t acred = get_compile_time_arg_val(CT_ADDER_CREDITS);
+    constexpr auto pargs = TensorAccessorArgs<CT_ACCESSORS>();
 #if E4C_RELAY
     constexpr auto rargs = TensorAccessorArgs<pargs.next_compile_time_args_offset()>();
     const auto rs = TensorAccessor(rargs, E4C_R_ADDR, row_bytes + 64);
@@ -77,27 +79,28 @@ void kernel_main() {
     constexpr uint32_t PIPE = E4C_PIPE, HDRB = 256;
     static_assert(sizeof(PACKET_HEADER_TYPE) <= HDRB && PIPE >= 1 && PIPE <= 16);
 
-    const auto ps = TensorAccessor(pargs, get_arg_val<uint32_t>(0), row_bytes);
-    const uint32_t me_port = get_arg_val<uint32_t>(1), CS = get_arg_val<uint32_t>(2);
-    const uint32_t gxy = get_arg_val<uint32_t>(3);
-    const uint16_t mesh = get_arg_val<uint32_t>(4);
+    const auto ps = TensorAccessor(pargs, get_arg_val<uint32_t>(RT_P_ADDR), row_bytes);
+    const uint32_t me_port = get_arg_val<uint32_t>(RT_PORT), CS = get_arg_val<uint32_t>(RT_CS);
+    const uint32_t gxy = get_arg_val<uint32_t>(RT_GATE_XY);
+    const uint16_t mesh = get_arg_val<uint32_t>(RT_MESH_ID);
     constexpr uint32_t homes = S5 - 1;
     static_assert(homes == 4 || homes == 8);
     uint8_t chip[homes];
     for (uint32_t h = 0; h < homes; ++h) {
-        chip[h] = get_arg_val<uint32_t>(5 + h);
+        chip[h] = get_arg_val<uint32_t>(RT_CHIPS + h);
     }
     volatile tt_l1_ptr uint32_t* stamps =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(5 + homes));
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS + homes));
     stamps[0] = wall();
     auto adder_at = [&](uint32_t k, uint32_t addr) {
-        const uint32_t v = get_arg_val<uint32_t>(6 + homes + k);
+        const uint32_t v = get_arg_val<uint32_t>(RT_ADDERS + homes + k);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
-    size_t arg_idx = 6 + homes + NA;
+    size_t arg_idx = RT_ADDERS + homes + NA;
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
-    const uint32_t hmask = get_arg_val<uint32_t>(arg_idx), my_link = get_arg_val<uint32_t>(arg_idx + 1);
-    const uint32_t self_xy = get_arg_val<uint32_t>(arg_idx + 2), NF = get_arg_val<uint32_t>(arg_idx + 3);
+    const uint32_t hmask = get_arg_val<uint32_t>(arg_idx + RTF_HOMES),
+                   my_link = get_arg_val<uint32_t>(arg_idx + RTF_LINK);
+    const uint32_t self_xy = get_arg_val<uint32_t>(arg_idx + RTF_SELF_XY), NF = get_arg_val<uint32_t>(arg_idx + RTF_NF);
     (void)hmask;
     (void)my_link;
     (void)self_xy;
@@ -119,7 +122,7 @@ void kernel_main() {
     }
     // (homes this port reaches the other way round the ring: the fabric's tie split sends them the other way, so
     // their routes leave this chip's X action flipped; every other chip on the way keeps the table's action)
-    const uint32_t flip = get_arg_val<uint32_t>(arg_idx + 4 + NA);
+    const uint32_t flip = get_arg_val<uint32_t>(arg_idx + RTF_FEEDERS + NA);
     for (uint32_t h = 0; h < homes; ++h) {
         if (!((flip >> h) & 1)) {
             continue;
@@ -153,7 +156,7 @@ void kernel_main() {
         ret[k] = 0;
     }
     for (uint32_t j = 0; j < NF; ++j) {
-        act[j] = get_arg_val<uint32_t>(arg_idx + 4 + j);
+        act[j] = get_arg_val<uint32_t>(arg_idx + RTF_FEEDERS + j);
         fpos[act[j]] = j;
     }
     uint32_t nact = NF, nsent = 0, t_space = 0, t_idle = 0, t_ret = 0, nh[homes] = {};

@@ -29,15 +29,17 @@
 // another program's between launches), then a barrier over the chip (semaphores 5, 6; the BRISC waits for it too)
 // before anything is sent. At the end a barrier over the chip (every core's multicasts and gathers done, the compute
 // done with W_r^T, whose L1 the exchange's record buffers reuse), then the exchange (wsr_exchange.hpp).
-// RT: 0 me, 1 the group's first row tile, 2 its row tiles, 3 c, 4 T, 5 w, 6 idx, 7 dest, 8 counts, 9 fence, 10 stamps
-//     (2: loop done, 3: B done, 4: C done, 63: end; wall-clock cycles: 20 x multicasts issue to sent, 21 tilized x
-//     pieces in the relay waiting for credits / the stream order (the hub), 22 runs waiting for the owner's credit,
-//     23 in QA),
-//     11 logits^T addr, 12-15 the group's NOC1 multicast rectangle, 16 h, 17 + m: group core m's NoC x | y << 8,
-//     17 + GS + k: core k's.
-// CT: wsr_exchange.hpp's, then 0 BK, 1 NX, 2 KT, 3 GS, 4 NG, 5 xring, 6 xflags, 7 xprog, 8 gcred, 9 garr, 10 gather
-//     ring, 11 id mask, 12 row tiles of x (the logits^T pages a row), 13 NR, 14 relay ring, 15 relay flags, 16 RGRANT,
-//     then TensorAccessorArgs(logits^T).
+// Arguments: kernel_args.WSR2_ROUTE_RT / WSR2_ROUTE_RT_TAIL / WSR2_ROUTE_CT (and wsr_exchange.hpp's).
+//   RT_ME: me, RT_FIRST_ROW_TILE: the group's first row tile, RT_ROW_TILES: its row tiles, RT_C: c, RT_T: T, RT_W: w,
+//     RT_IDX: idx, RT_DEST: dest, RT_COUNTS: counts, RT_FENCE: fence, RT_STAMPS: stamps (2: loop done, 3: B done,
+//     4: C done, 63: end; wall-clock cycles: 20 x multicasts issue to sent, 21 tilized x pieces in the relay waiting
+//     for credits / the stream order (the hub), 22 runs waiting for the owner's credit, 23 in QA),
+//     RT_LOGITS: logits^T addr, RT_MCAST_START_X .. RT_MCAST_END_Y: the group's NOC1 multicast rectangle, RT_HUB: h,
+//     RT_XY + m: group core m's NoC x | y << 8, RT_XY + GS + k: core k's.
+//   CT: wsr_exchange.hpp's, then CT_BK, CT_NX, CT_KT, CT_GS, CT_NG, CT_XRING: xring, CT_XFLAGS: xflags, CT_XPROG:
+//     xprog, CT_GCRED: gcred, CT_GARR: garr, CT_GRING: gather ring, CT_IDM: id mask, CT_RTX: row tiles of x (the
+//     logits^T pages a row), CT_NR, CT_RELAY: relay ring, CT_RFLAGS: relay flags, CT_RGRANT: RGRANT,
+//     then CT_ACCESSORS: TensorAccessorArgs(logits^T).
 // Semaphores: 0, 1 (the exchange), 2 (the barrier's count, core 0), 3 (the barrier's go), 4 (the flag value source),
 // 5 (the start barrier's count, core 0), 6 (its go).
 // WSR_EP4 (EP-4, the experts split over the mesh row's chips; WSR_EP4 = experts a chip column): the w output is the
@@ -48,31 +50,32 @@
 // mask, chip index r C + c; order 0: X first), link (t & 1) << 17; with WSR_EP4_RW 2 (meshes past 16 chips) two
 // words a token, (mask, link (t & 1) << 1), and the topk row's word 28 the mask, 29 the flags. The route words go in
 // pieces of WSR_EP4_SP tokens
-// (the dispatch's calls), piece p a tensor of its own ([1, 1, 1, SP], one page). RT 17 + GS + NC: RB (r C), MC, then
-// the pieces' addresses; CT after the logits': TensorAccessorArgs(a piece).
+// (the dispatch's calls), piece p a tensor of its own ([1, 1, 1, SP], one page). RT_TAIL_RB + GS + NC: RB (r C),
+// RT_TAIL_MC + GS + NC: MC, then from RT_TAIL_PIECES + GS + NC the pieces' addresses; CT after the logits' (in
+// CT_ACCESSORS): TensorAccessorArgs(a piece).
 #include "wsr_exchange.hpp"
 
 void kernel_main() {
     using namespace wsr;
     constexpr uint32_t o = ct_end;
-    constexpr uint32_t BK = get_compile_time_arg_val(o + 0);
-    constexpr uint32_t NX = get_compile_time_arg_val(o + 1);
-    constexpr uint32_t KT = get_compile_time_arg_val(o + 2);
-    constexpr uint32_t GS = get_compile_time_arg_val(o + 3);
-    constexpr uint32_t NG = get_compile_time_arg_val(o + 4);
-    constexpr uint32_t xring = get_compile_time_arg_val(o + 5);
-    constexpr uint32_t xflags = get_compile_time_arg_val(o + 6);
-    constexpr uint32_t xprog = get_compile_time_arg_val(o + 7);
-    constexpr uint32_t gcred = get_compile_time_arg_val(o + 8);
-    constexpr uint32_t garr = get_compile_time_arg_val(o + 9);
-    constexpr uint32_t gring = get_compile_time_arg_val(o + 10);
-    constexpr uint32_t IDM = get_compile_time_arg_val(o + 11);
-    constexpr uint32_t RTX = get_compile_time_arg_val(o + 12);
-    constexpr uint32_t NR = get_compile_time_arg_val(o + 13);
-    constexpr uint32_t relay = get_compile_time_arg_val(o + 14);
-    constexpr uint32_t rflags = get_compile_time_arg_val(o + 15);
-    constexpr uint32_t rgrant = get_compile_time_arg_val(o + 16);
-    constexpr auto largs = TensorAccessorArgs<o + 17>();
+    constexpr uint32_t BK = get_compile_time_arg_val(o + CT_BK);
+    constexpr uint32_t NX = get_compile_time_arg_val(o + CT_NX);
+    constexpr uint32_t KT = get_compile_time_arg_val(o + CT_KT);
+    constexpr uint32_t GS = get_compile_time_arg_val(o + CT_GS);
+    constexpr uint32_t NG = get_compile_time_arg_val(o + CT_NG);
+    constexpr uint32_t xring = get_compile_time_arg_val(o + CT_XRING);
+    constexpr uint32_t xflags = get_compile_time_arg_val(o + CT_XFLAGS);
+    constexpr uint32_t xprog = get_compile_time_arg_val(o + CT_XPROG);
+    constexpr uint32_t gcred = get_compile_time_arg_val(o + CT_GCRED);
+    constexpr uint32_t garr = get_compile_time_arg_val(o + CT_GARR);
+    constexpr uint32_t gring = get_compile_time_arg_val(o + CT_GRING);
+    constexpr uint32_t IDM = get_compile_time_arg_val(o + CT_IDM);
+    constexpr uint32_t RTX = get_compile_time_arg_val(o + CT_RTX);
+    constexpr uint32_t NR = get_compile_time_arg_val(o + CT_NR);
+    constexpr uint32_t relay = get_compile_time_arg_val(o + CT_RELAY);
+    constexpr uint32_t rflags = get_compile_time_arg_val(o + CT_RFLAGS);
+    constexpr uint32_t rgrant = get_compile_time_arg_val(o + CT_RGRANT);
+    constexpr auto largs = TensorAccessorArgs<o + CT_ACCESSORS>();
     constexpr auto rargs = TensorAccessorArgs<largs.next_compile_time_args_offset()>();
     constexpr uint32_t WROW = 128, WPAGE = 4096;
     constexpr uint32_t NB = KT / BK, XT = 2048, FT = 4096, EPC = 2;
@@ -81,33 +84,35 @@ void kernel_main() {
     constexpr uint32_t lg_cb = tt::CBIndex::c_9;
     constexpr uint32_t R_TRID = 0xC;
 
-    const uint32_t me = get_arg_val<uint32_t>(0), R0 = get_arg_val<uint32_t>(1), n = get_arg_val<uint32_t>(2);
-    const uint32_t c = get_arg_val<uint32_t>(3), T = get_arg_val<uint32_t>(4);
-    const auto ws = TensorAccessor(wargs, get_arg_val<uint32_t>(5), WPAGE);
-    volatile tt_l1_ptr uint32_t* stamps = p<uint32_t>(get_arg_val<uint32_t>(10));
-    const auto ls = TensorAccessor(largs, get_arg_val<uint32_t>(11), FT);
-    const uint32_t mx0 = get_arg_val<uint32_t>(12), my0 = get_arg_val<uint32_t>(13);
-    const uint32_t mx1 = get_arg_val<uint32_t>(14), my1 = get_arg_val<uint32_t>(15);
-    const uint32_t h = get_arg_val<uint32_t>(16);
+    const uint32_t me = get_arg_val<uint32_t>(RT_ME), R0 = get_arg_val<uint32_t>(RT_FIRST_ROW_TILE),
+                   n = get_arg_val<uint32_t>(RT_ROW_TILES);
+    const uint32_t c = get_arg_val<uint32_t>(RT_C), T = get_arg_val<uint32_t>(RT_T);
+    const auto ws = TensorAccessor(wargs, get_arg_val<uint32_t>(RT_W), WPAGE);
+    volatile tt_l1_ptr uint32_t* stamps = p<uint32_t>(get_arg_val<uint32_t>(RT_STAMPS));
+    const auto ls = TensorAccessor(largs, get_arg_val<uint32_t>(RT_LOGITS), FT);
+    const uint32_t mx0 = get_arg_val<uint32_t>(RT_MCAST_START_X), my0 = get_arg_val<uint32_t>(RT_MCAST_START_Y);
+    const uint32_t mx1 = get_arg_val<uint32_t>(RT_MCAST_END_X), my1 = get_arg_val<uint32_t>(RT_MCAST_END_Y);
+    const uint32_t h = get_arg_val<uint32_t>(RT_HUB);
     auto member = [&](uint32_t m, uint32_t addr) {
-        const uint32_t v = get_arg_val<uint32_t>(17 + m);
+        const uint32_t v = get_arg_val<uint32_t>(RT_XY + m);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     auto noc_at = [&](uint32_t k, uint32_t addr) {
-        const uint32_t v = get_arg_val<uint32_t>(17 + GS + k);
+        const uint32_t v = get_arg_val<uint32_t>(RT_XY + GS + k);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     auto word = [](uint32_t base, uint32_t i) -> volatile tt_l1_ptr uint32_t& {
         return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + i * 16);
     };
     const uint32_t xscr_addr = get_semaphore(4);
-    const uint32_t RB = get_arg_val<uint32_t>(17 + GS + NC), MC = get_arg_val<uint32_t>(18 + GS + NC);
+    const uint32_t RB = get_arg_val<uint32_t>(RT_TAIL_RB + GS + NC), MC = get_arg_val<uint32_t>(RT_TAIL_MC + GS + NC);
     constexpr uint32_t SP = WSR_EP4_SP;
     static_assert(SP % 32 == 0);
     constexpr uint32_t RW = WSR_EP4_RW;
     static_assert(RW == 1 || RW == 2);
     auto route_at = [&](uint32_t r) {  // (row tile r's 32 route words: piece r 32 / SP, offset r 32 % SP)
-        const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(19 + GS + NC + r * 32 / SP), SP * 4 * RW);
+        const auto rs =
+            TensorAccessor(rargs, get_arg_val<uint32_t>(RT_TAIL_PIECES + GS + NC + r * 32 / SP), SP * 4 * RW);
         return rs.get_noc_addr(0, (r * 32 % SP) * 4 * RW);
     };
     const uint32_t rstage = wst + 32 * WROW;  // (the row tile's 32 RW route words, after the topk rows' staging)

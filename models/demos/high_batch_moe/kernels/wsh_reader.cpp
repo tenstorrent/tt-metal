@@ -17,67 +17,72 @@
 //   QY rows out: each row-major row tile of CB 17 (32 rows x DC * 32 columns) to the result rows t S + KSH at column
 //      tile C0, posted writes (no acks into the rectangle), tokens t < T only; fenced at the end by an acknowledged
 //      4-B write into every DRAM bank (the result buffer's spare rows from T S) on the same NoC and VC.
-// RT: 0 J, 1 rows, 2 x blocks of the cluster, 3 C0, 4 cluster CL, 5 result addr, 6 T, 7 NF, 8 + f: feeder f's NoC
-//     x | y << 8 (feeder 0: the hub).
-// CT: 0 NPAIR, 1 BK, 2 KTD, 3 DC, 4 NS, 5 NX, 6 xflags, 7 xprog, 8 hring, 9 hflags, 10 hcnt, 11 h tile bytes, 12 S,
-//     13 KSH, 14 result row bytes, 15 NCL, 16 KT, then TensorAccessorArgs(result).
+// Arguments: kernel_args.WSH_READER_CT / WSH_READER_RT (+ WSH_READER_FOLD_CT under WSH_FOLD).
+// RT: RT_J J, RT_ROWS rows, RT_NBLK x blocks of the cluster, RT_C0 C0, RT_CL cluster CL, RT_RESULT result addr, RT_T T,
+//     RT_NF NF, RT_FEEDERS + f: feeder f's NoC x | y << 8 (feeder 0: the hub).
+// CT: CT_NPAIR NPAIR, CT_BK BK, CT_KTD KTD, CT_DC DC, CT_NS NS, CT_NX NX, CT_XFLAGS xflags, CT_XPROG xprog, CT_HRING
+//     hring, CT_HFLAGS hflags, CT_HCNT hcnt, CT_HTILE h tile bytes, CT_S S, CT_KSH KSH, CT_ROWB result row bytes,
+//     CT_NCL NCL, CT_KT KT, CT_RESULT: TensorAccessorArgs(result).
 // WSH_FOLD (the shared expert folded into the end pass, ws_fold.py): QY sends each row tile's rows not to the result
 //   buffer but into the L1 ring of the end core that owns the row tile, half a row tile a slot: the cluster's row
 //   tile i is end core e = i % NE's k = i / NE-th; its half h (rows 16 h .. 16 h + 15) is the end core's half
 //   m = 2 k + h, in slot h, rows of rowb bytes, this core's columns at C0 64; then m + 1 into the slot's flag word for
 //   this core (J), both posted through the same command buffer (the flag lands after the rows). Slot h is free for
 //   half m once the end core's credit word e in this core's FCRED reads m - 1 (it finished half m - 2). No DRAM
-//   writes, no fence. Extra CT (after the accessor): NE, the end ring, its flags, FCRED, a scratch word (the flag's
-//   source), GC; extra RT (after the feeders): the cluster's NE end cores' NoC x | y << 8.
+//   writes, no fence. Extra CT (after the accessor, WSH_READER_FOLD_CT relative to its end): FOLD_CT_NE NE,
+//   FOLD_CT_ERING the end ring, FOLD_CT_EFLAGS its flags, FOLD_CT_FCRED FCRED, FOLD_CT_FSCR a scratch word (the flag's
+//   source), FOLD_CT_GC GC; extra RT (after the feeders): the cluster's NE end cores' NoC x | y << 8.
 // A launch starts with this core's state words zeroed (x and h flags; WSH_FOLD: FCRED - their L1 is another program's
 // between launches), then + 1 on the master's semaphore 2 (the first hub; WSH_FOLD: end core 0), and waits for
 // semaphore 3 (the master sets it once every member cleared its words). RT: the master's NoC x | y << 8 last.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
-    constexpr uint32_t NPAIR = get_compile_time_arg_val(0);
-    constexpr uint32_t BK = get_compile_time_arg_val(1);
-    constexpr uint32_t KTD = get_compile_time_arg_val(2);
-    constexpr uint32_t DC = get_compile_time_arg_val(3);
-    constexpr uint32_t NS = get_compile_time_arg_val(4);
-    constexpr uint32_t NX = get_compile_time_arg_val(5);
-    constexpr uint32_t xflags = get_compile_time_arg_val(6);
-    constexpr uint32_t xprog = get_compile_time_arg_val(7);
-    constexpr uint32_t hring = get_compile_time_arg_val(8);
-    constexpr uint32_t hflags = get_compile_time_arg_val(9);
-    constexpr uint32_t hcnt = get_compile_time_arg_val(10);
-    constexpr uint32_t htile = get_compile_time_arg_val(11);
-    constexpr uint32_t S = get_compile_time_arg_val(12);
-    constexpr uint32_t KSH = get_compile_time_arg_val(13);
-    constexpr uint32_t rowb = get_compile_time_arg_val(14);
-    constexpr uint32_t NCL = get_compile_time_arg_val(15);
-    constexpr uint32_t KT = get_compile_time_arg_val(16);
-    constexpr auto rargs = TensorAccessorArgs<17>();
+    constexpr uint32_t NPAIR = get_compile_time_arg_val(CT_NPAIR);
+    constexpr uint32_t BK = get_compile_time_arg_val(CT_BK);
+    constexpr uint32_t KTD = get_compile_time_arg_val(CT_KTD);
+    constexpr uint32_t DC = get_compile_time_arg_val(CT_DC);
+    constexpr uint32_t NS = get_compile_time_arg_val(CT_NS);
+    constexpr uint32_t NX = get_compile_time_arg_val(CT_NX);
+    constexpr uint32_t xflags = get_compile_time_arg_val(CT_XFLAGS);
+    constexpr uint32_t xprog = get_compile_time_arg_val(CT_XPROG);
+    constexpr uint32_t hring = get_compile_time_arg_val(CT_HRING);
+    constexpr uint32_t hflags = get_compile_time_arg_val(CT_HFLAGS);
+    constexpr uint32_t hcnt = get_compile_time_arg_val(CT_HCNT);
+    constexpr uint32_t htile = get_compile_time_arg_val(CT_HTILE);
+    constexpr uint32_t S = get_compile_time_arg_val(CT_S);
+    constexpr uint32_t KSH = get_compile_time_arg_val(CT_KSH);
+    constexpr uint32_t rowb = get_compile_time_arg_val(CT_ROWB);
+    constexpr uint32_t NCL = get_compile_time_arg_val(CT_NCL);
+    constexpr uint32_t KT = get_compile_time_arg_val(CT_KT);
+    constexpr auto rargs = TensorAccessorArgs<CT_RESULT>();
 #ifdef WSH_FOLD
     constexpr uint32_t fo = rargs.next_compile_time_args_offset();
-    constexpr uint32_t NE = get_compile_time_arg_val(fo);
-    constexpr uint32_t ering = get_compile_time_arg_val(fo + 1);
-    constexpr uint32_t eflags = get_compile_time_arg_val(fo + 2);
-    constexpr uint32_t fcred = get_compile_time_arg_val(fo + 3);
-    constexpr uint32_t fscr = get_compile_time_arg_val(fo + 4);
-    constexpr uint32_t GCW = get_compile_time_arg_val(fo + 5);
+    constexpr uint32_t NE = get_compile_time_arg_val(fo + FOLD_CT_NE);
+    constexpr uint32_t ering = get_compile_time_arg_val(fo + FOLD_CT_ERING);
+    constexpr uint32_t eflags = get_compile_time_arg_val(fo + FOLD_CT_EFLAGS);
+    constexpr uint32_t fcred = get_compile_time_arg_val(fo + FOLD_CT_FCRED);
+    constexpr uint32_t fscr = get_compile_time_arg_val(fo + FOLD_CT_FSCR);
+    constexpr uint32_t GCW = get_compile_time_arg_val(fo + FOLD_CT_GC);
 #endif
     constexpr uint32_t xr_cb = tt::CBIndex::c_0, hr_cb = tt::CBIndex::c_2;
     constexpr uint32_t h_cb = tt::CBIndex::c_16, y_cb = tt::CBIndex::c_17;
     constexpr uint32_t seg = DC * 64;  // a row's bytes at this core's columns
     constexpr uint32_t H_TRID = 0xE;
 
-    const uint32_t J = get_arg_val<uint32_t>(0), rows = get_arg_val<uint32_t>(1), nblk = get_arg_val<uint32_t>(2);
-    const uint32_t C0 = get_arg_val<uint32_t>(3), CL = get_arg_val<uint32_t>(4), T = get_arg_val<uint32_t>(6);
-    const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(5), rowb);
-    const uint32_t NF = get_arg_val<uint32_t>(7);
+    const uint32_t J = get_arg_val<uint32_t>(RT_J), rows = get_arg_val<uint32_t>(RT_ROWS),
+                   nblk = get_arg_val<uint32_t>(RT_NBLK);
+    const uint32_t C0 = get_arg_val<uint32_t>(RT_C0), CL = get_arg_val<uint32_t>(RT_CL),
+                   T = get_arg_val<uint32_t>(RT_T);
+    const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(RT_RESULT), rowb);
+    const uint32_t NF = get_arg_val<uint32_t>(RT_NF);
 #if defined(WSH_HHUB) && defined(WSH_FOLD)
     const uint32_t hub =
-        get_arg_val<uint32_t>(9 + NF + get_compile_time_arg_val(rargs.next_compile_time_args_offset()));
+        get_arg_val<uint32_t>(9 + NF + get_compile_time_arg_val(rargs.next_compile_time_args_offset() + FOLD_CT_NE));
 #elif defined(WSH_HHUB)
-    const uint32_t hub = get_arg_val<uint32_t>(9 + NF);  // (the h hub, after the master)
+    const uint32_t hub = get_arg_val<uint32_t>(9 + NF);  // (the h hub, after the master: RT_FEEDERS + NF + 1)
 #else
-    const uint32_t hub = get_arg_val<uint32_t>(8);
+    const uint32_t hub = get_arg_val<uint32_t>(RT_FEEDERS);
 #endif
     const uint32_t hx = hub & 0xFF, hy = hub >> 8;
     auto word = [](uint32_t base, uint32_t i) {
@@ -95,9 +100,9 @@ void kernel_main() {
         for (uint32_t e = 0; e < NE; ++e) {
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fcred + e * 16) = 0;
         }
-        const uint32_t mxy = get_arg_val<uint32_t>(8 + NF + NE);
+        const uint32_t mxy = get_arg_val<uint32_t>(RT_FEEDERS + NF + NE);
 #else
-        const uint32_t mxy = get_arg_val<uint32_t>(8 + NF);
+        const uint32_t mxy = get_arg_val<uint32_t>(RT_FEEDERS + NF);
 #endif
         noc_semaphore_inc(get_noc_addr(mxy & 0xFF, mxy >> 8, get_semaphore(2)), 1);
         noc_async_atomic_barrier();
@@ -125,7 +130,7 @@ void kernel_main() {
         while (x_credited < x_popped / BK) {
             const uint32_t nxt = x_credited + NX;
             if (nxt < nblk) {
-                const uint32_t fxy = get_arg_val<uint32_t>(8 + (nxt / NB) % NF);
+                const uint32_t fxy = get_arg_val<uint32_t>(RT_FEEDERS + (nxt / NB) % NF);
                 noc_inline_dw_write(get_noc_addr(fxy & 0xFF, fxy >> 8, xprog + J * 16), x_credited + 1);
             }
             ++x_credited;
@@ -210,7 +215,7 @@ void kernel_main() {
         if (m >= 2 && word(fcred, e) < m - 1) {
             return false;
         }
-        const uint32_t exy = get_arg_val<uint32_t>(8 + NF + e), ex = exy & 0xFF, ey = exy >> 8;
+        const uint32_t exy = get_arg_val<uint32_t>(RT_FEEDERS + NF + e), ex = exy & 0xFF, ey = exy >> 8;
         const uint32_t slot = ering + y_h * 16 * rowb + C0 * 64;
         l1 += y_h * 16 * seg;
         for (uint32_t i = 0; i < 16 && r * 32 + 16 * y_h + i < T; ++i, l1 += seg) {

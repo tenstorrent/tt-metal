@@ -11,12 +11,12 @@
 // instead: P is never read where nobody wrote; E4H_RELAY: the opposite chip's bit moved to its relay's, as the lists'
 // relay_mask), then the shared expert's slot (C) always; CB 1: S5 scalar tiles of 1.0
 // (written once: a constant). The compute (we_compute.cpp, S5 rows) sums them in slot order.
-// CT: 0 S5, 1 C, 2 row bytes, 3 EPC, 4 K, 5 NBUF, 6 tk table (L1, 64 B aligned, 128 B a token of the range), 7 counters
-//     (L1, core 0), 8 counts page scratch (L1, 64 B aligned), 9 page bytes of the ready counts, then
-//     TensorAccessorArgs(P), (tk), (rcounts).
-// RT: 0 P addr, 1 tk addr, 2 rcounts addr, 3 t0, 4 nt, 5 CS, 6 me, 7 NC, 8 stamps (3 read waits, 4 CB space waits, 9
-// gate
-//     wait cycles), 9 + k core k's NoC x | y << 8.
+// Arguments: kernel_args.E4_HOME_RD_CT / E4_HOME_RD_RT.
+//   CT_S5, CT_C, CT_ROW_BYTES, CT_EPC, CT_K, CT_NBUF, CT_TKS: tk table (L1, 64 B aligned, 128 B a token of the range),
+//     CT_COUNTERS (L1, core 0), CT_RCS: counts page scratch (L1, 64 B aligned), CT_RC_BYTES: page bytes of the ready
+//     counts, CT_ACCESSORS: TensorAccessorArgs(P), (tk), (rcounts).
+//   RT_P_ADDR, RT_TK_ADDR, RT_RCOUNTS_ADDR, RT_T0, RT_NT, RT_CS, RT_ME, RT_NC, RT_STAMPS: stamps (3 read waits, 4 CB
+//     space waits, 9 gate wait cycles), RT_CORES + k: core k's NoC x | y << 8.
 #include "api/dataflow/dataflow_api.h"
 #if E8_RELAY
 #include "e8_relay.hpp"
@@ -32,31 +32,33 @@ FORCE_INLINE void zero_l1(uint32_t addr, uint32_t bytes) {
 }
 
 void kernel_main() {
-    constexpr uint32_t S5 = get_compile_time_arg_val(0);
-    constexpr uint32_t C = get_compile_time_arg_val(1);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t EPC = get_compile_time_arg_val(3);
-    constexpr uint32_t K = get_compile_time_arg_val(4);
-    constexpr uint32_t NBUF = get_compile_time_arg_val(5);
-    constexpr uint32_t tks = get_compile_time_arg_val(6);
-    constexpr uint32_t cnt = get_compile_time_arg_val(7);
-    constexpr uint32_t rcs = get_compile_time_arg_val(8);
-    constexpr uint32_t rc_bytes = get_compile_time_arg_val(9);
-    constexpr auto pargs = TensorAccessorArgs<10>();
+    constexpr uint32_t S5 = get_compile_time_arg_val(CT_S5);
+    constexpr uint32_t C = get_compile_time_arg_val(CT_C);
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(CT_ROW_BYTES);
+    constexpr uint32_t EPC = get_compile_time_arg_val(CT_EPC);
+    constexpr uint32_t K = get_compile_time_arg_val(CT_K);
+    constexpr uint32_t NBUF = get_compile_time_arg_val(CT_NBUF);
+    constexpr uint32_t tks = get_compile_time_arg_val(CT_TKS);
+    constexpr uint32_t cnt = get_compile_time_arg_val(CT_COUNTERS);
+    constexpr uint32_t rcs = get_compile_time_arg_val(CT_RCS);
+    constexpr uint32_t rc_bytes = get_compile_time_arg_val(CT_RC_BYTES);
+    constexpr auto pargs = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto targs = TensorAccessorArgs<pargs.next_compile_time_args_offset()>();
     constexpr auto qargs = TensorAccessorArgs<targs.next_compile_time_args_offset()>();
     constexpr uint32_t rows_cb = tt::CBIndex::c_0, w_cb = tt::CBIndex::c_1;
     constexpr uint32_t TPR = 4, tile_bytes = 2048, tok_pages = S5 * TPR, tok_bytes = tok_pages * tile_bytes;
     static_assert((S5 == C + 1 || (S5 == 4 && (C == 4 || C == 8))) && NBUF >= 1 && NBUF < 16);
 
-    const auto ps = TensorAccessor(pargs, get_arg_val<uint32_t>(0), row_bytes);
-    const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(1), 4096);  // (topk rows: 32 tokens a page)
-    const auto qs = TensorAccessor(qargs, get_arg_val<uint32_t>(2), rc_bytes);
-    const uint32_t t0 = get_arg_val<uint32_t>(3), nt = get_arg_val<uint32_t>(4), end = t0 + nt;
-    const uint32_t CS = get_arg_val<uint32_t>(5), me = get_arg_val<uint32_t>(6), NC = get_arg_val<uint32_t>(7);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(8));
+    const auto ps = TensorAccessor(pargs, get_arg_val<uint32_t>(RT_P_ADDR), row_bytes);
+    const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(RT_TK_ADDR), 4096);  // (topk rows: 32 tokens a page)
+    const auto qs = TensorAccessor(qargs, get_arg_val<uint32_t>(RT_RCOUNTS_ADDR), rc_bytes);
+    const uint32_t t0 = get_arg_val<uint32_t>(RT_T0), nt = get_arg_val<uint32_t>(RT_NT), end = t0 + nt;
+    const uint32_t CS = get_arg_val<uint32_t>(RT_CS), me = get_arg_val<uint32_t>(RT_ME),
+                   NC = get_arg_val<uint32_t>(RT_NC);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
     auto core_at = [&](uint32_t k, uint32_t addr) {
-        const uint32_t v = get_arg_val<uint32_t>(9 + k);
+        const uint32_t v = get_arg_val<uint32_t>(RT_CORES + k);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     auto w = [](uint32_t addr) -> volatile tt_l1_ptr uint32_t& {

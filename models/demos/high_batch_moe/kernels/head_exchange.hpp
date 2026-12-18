@@ -33,16 +33,18 @@
 //   Fence: after the posted writes, an acknowledged 4-B write into every DRAM bank (one page of the fence tensor a
 //   bank), same NoC and VC: every earlier posted write has landed when the kernel exits.
 //
-// The including kernel's CT args, first in its list (its own follow at ct_end):
-//   0 K (picks a token), 1 NE (experts), 2 S (result rows a token), 3 EPO (experts a counter), 4 NOWN (counter cores),
-//   5 NC (cores of the chip), 6 EPOP (a counter row's words, a multiple of 4), 7 RS (entries a list page),
-//   8 w_staging (32 rows of 16 fp32 words: the gate-weight rows before their DRAM writes), 9 records,
-//   10 hist (NOWN EPOP words), 11 starts (NE: my start positions), 12 counts_in (NC EPOP), 13 offsets_in (NOWN EPOP),
-//   14 region (128-B aligned, in W_r^T's L1, free after the chip barrier: the source's staging, then the worker's two
-//   slice buffers of LMAX words), 15 LMAX (the record scratch's page words, >= any L), 16 all_counts (NE words,
-//   core 0), 17 bases (NE, core 0), 18 go_out (4 NC, core 0), 19 go_in (4), 20 wtab (2 (NE + 16) words: the
-//   worker's counts, bases), then TensorAccessorArgs of w, the token lists, the result-row lists, the counts, the
-//   fence tensor, the record scratch (a page a core).
+// Arguments: kernel_args.HEAD_EXCHANGE_CT, the including kernel's CT args, first in its list (its own follow at
+// ct_end):
+//   HX_CT_K (picks a token), HX_CT_NE (experts), HX_CT_S (result rows a token), HX_CT_EPO (experts a counter),
+//   HX_CT_NOWN (counter cores), HX_CT_NC (cores of the chip), HX_CT_EPOP (a counter row's words, a multiple of 4),
+//   HX_CT_RS (entries a list page), HX_CT_W_STAGING (32 rows of 16 fp32 words: the gate-weight rows before their DRAM
+//   writes), HX_CT_RECORDS, HX_CT_HIST (NOWN EPOP words), HX_CT_STARTS (NE: my start positions), HX_CT_COUNTS_IN
+//   (NC EPOP), HX_CT_OFFSETS_IN (NOWN EPOP), HX_CT_REGION (128-B aligned, in W_r^T's L1, free after the chip barrier:
+//   the source's staging, then the worker's two slice buffers of LMAX words), HX_CT_LMAX (the record scratch's page
+//   words, >= any L), HX_CT_ALL_COUNTS (NE words, core 0), HX_CT_BASES (NE, core 0), HX_CT_GO_OUT (4 NC, core 0),
+//   HX_CT_GO_IN (4), HX_CT_WTAB (2 (NE + 16) words: the worker's counts, bases), then HX_CT_ACCESSORS:
+//   TensorAccessorArgs of w, the token lists, the result-row lists, the counts, the fence tensor, the record scratch
+//   (a page a core).
 // Semaphores 0 (every core: arrivals from the sources) and 1 (core 0: counters done).
 #pragma once
 
@@ -60,28 +62,28 @@ FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISC
 // the index of a 32 x 32 tile's element (r, c), 4-byte elements, faces of 16 x 16
 FORCE_INLINE uint32_t at(uint32_t r, uint32_t c) { return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15); }
 
-constexpr uint32_t K = get_compile_time_arg_val(0);
-constexpr uint32_t NE = get_compile_time_arg_val(1);
-constexpr uint32_t S = get_compile_time_arg_val(2);
-constexpr uint32_t EPO = get_compile_time_arg_val(3);
-constexpr uint32_t NOWN = get_compile_time_arg_val(4);
-constexpr uint32_t NC = get_compile_time_arg_val(5);
-constexpr uint32_t EPOP = get_compile_time_arg_val(6);
-constexpr uint32_t RS = get_compile_time_arg_val(7);
-constexpr uint32_t w_staging = get_compile_time_arg_val(8);
-constexpr uint32_t records = get_compile_time_arg_val(9);
-constexpr uint32_t hist = get_compile_time_arg_val(10);
-constexpr uint32_t starts = get_compile_time_arg_val(11);
-constexpr uint32_t counts_in = get_compile_time_arg_val(12);
-constexpr uint32_t offsets_in = get_compile_time_arg_val(13);
-constexpr uint32_t region = get_compile_time_arg_val(14);
-constexpr uint32_t LMAX = get_compile_time_arg_val(15);
-constexpr uint32_t all_counts = get_compile_time_arg_val(16);
-constexpr uint32_t bases = get_compile_time_arg_val(17);
-constexpr uint32_t go_out = get_compile_time_arg_val(18);
-constexpr uint32_t go_in = get_compile_time_arg_val(19);
-constexpr uint32_t wtab = get_compile_time_arg_val(20);
-constexpr auto w_args = TensorAccessorArgs<21>();
+constexpr uint32_t K = get_compile_time_arg_val(HX_CT_K);
+constexpr uint32_t NE = get_compile_time_arg_val(HX_CT_NE);
+constexpr uint32_t S = get_compile_time_arg_val(HX_CT_S);
+constexpr uint32_t EPO = get_compile_time_arg_val(HX_CT_EPO);
+constexpr uint32_t NOWN = get_compile_time_arg_val(HX_CT_NOWN);
+constexpr uint32_t NC = get_compile_time_arg_val(HX_CT_NC);
+constexpr uint32_t EPOP = get_compile_time_arg_val(HX_CT_EPOP);
+constexpr uint32_t RS = get_compile_time_arg_val(HX_CT_RS);
+constexpr uint32_t w_staging = get_compile_time_arg_val(HX_CT_W_STAGING);
+constexpr uint32_t records = get_compile_time_arg_val(HX_CT_RECORDS);
+constexpr uint32_t hist = get_compile_time_arg_val(HX_CT_HIST);
+constexpr uint32_t starts = get_compile_time_arg_val(HX_CT_STARTS);
+constexpr uint32_t counts_in = get_compile_time_arg_val(HX_CT_COUNTS_IN);
+constexpr uint32_t offsets_in = get_compile_time_arg_val(HX_CT_OFFSETS_IN);
+constexpr uint32_t region = get_compile_time_arg_val(HX_CT_REGION);
+constexpr uint32_t LMAX = get_compile_time_arg_val(HX_CT_LMAX);
+constexpr uint32_t all_counts = get_compile_time_arg_val(HX_CT_ALL_COUNTS);
+constexpr uint32_t bases = get_compile_time_arg_val(HX_CT_BASES);
+constexpr uint32_t go_out = get_compile_time_arg_val(HX_CT_GO_OUT);
+constexpr uint32_t go_in = get_compile_time_arg_val(HX_CT_GO_IN);
+constexpr uint32_t wtab = get_compile_time_arg_val(HX_CT_WTAB);
+constexpr auto w_args = TensorAccessorArgs<HX_CT_ACCESSORS>();
 constexpr auto token_list_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
 constexpr auto row_list_args = TensorAccessorArgs<token_list_args.next_compile_time_args_offset()>();
 constexpr auto counts_args = TensorAccessorArgs<row_list_args.next_compile_time_args_offset()>();

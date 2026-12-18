@@ -16,9 +16,10 @@
 //   down: once DN_LAG further rows are done (or the expert's rows are done), the h row (CB 2, 20 tiles from the hub's
 //     multicast) x this core's down columns (CB 3) -> the row tile pack-untilized into CB 17 for the NCRISC's row
 //     writes; DEST's untilize remap is on for the whole kernel. Row 4 runs only the tilize and the downs.
-// CT: 0 OWN, 1 KTD (h tiles a row), 2 DCOLS, 3 DB (down block width), 4 counts (L1), 5 TL, 6 the compute order (L1),
-//     7 DN_LAG, 8 BK, 9 XB (x blocks a row), 10 CB 8 pages. RT: 0 stamps (word 0 start, 63 end), 1 j, 2 the lane's
-//     experts.
+// Arguments: kernel_args.FK_COMPUTE_CT / FK_COMPUTE_RT.
+//   CT: OWN, KTD (h tiles a row), DCOLS, DB (down block width), COUNTS (counts, L1), TL, ORDER (the compute order,
+//     L1), DN_LAG, BK, XB (x blocks a row), XSTP (CB 8 pages).
+//   RT: STAMPS (word 0 start, 63 end), J (j), NEXP_G (the lane's experts).
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -40,17 +41,17 @@ constexpr uint32_t xst_cb = tt::CBIndex::c_8;
 constexpr uint32_t h_cb = tt::CBIndex::c_16;
 constexpr uint32_t y_cb = tt::CBIndex::c_17;
 
-constexpr bool OWN = get_compile_time_arg_val(0) != 0;
-constexpr uint32_t ktd = get_compile_time_arg_val(1);
-constexpr uint32_t dcols = get_compile_time_arg_val(2);
-constexpr uint32_t DB = get_compile_time_arg_val(3);
-constexpr uint32_t counts_l1 = get_compile_time_arg_val(4);
-constexpr uint32_t TL = get_compile_time_arg_val(5);
-constexpr uint32_t order_l1 = get_compile_time_arg_val(6);
-constexpr uint32_t DN_LAG = get_compile_time_arg_val(7);
-constexpr uint32_t BK = get_compile_time_arg_val(8);
-constexpr uint32_t XB = get_compile_time_arg_val(9);
-constexpr uint32_t XSTP = get_compile_time_arg_val(10);  // CB 8 pages
+constexpr bool OWN = get_compile_time_arg_val(CT_OWN) != 0;
+constexpr uint32_t ktd = get_compile_time_arg_val(CT_KTD);
+constexpr uint32_t dcols = get_compile_time_arg_val(CT_DCOLS);
+constexpr uint32_t DB = get_compile_time_arg_val(CT_DB);
+constexpr uint32_t counts_l1 = get_compile_time_arg_val(CT_COUNTS);
+constexpr uint32_t TL = get_compile_time_arg_val(CT_TL);
+constexpr uint32_t order_l1 = get_compile_time_arg_val(CT_ORDER);
+constexpr uint32_t DN_LAG = get_compile_time_arg_val(CT_DN_LAG);
+constexpr uint32_t BK = get_compile_time_arg_val(CT_BK);
+constexpr uint32_t XB = get_compile_time_arg_val(CT_XB);
+constexpr uint32_t XSTP = get_compile_time_arg_val(CT_XSTP);  // CB 8 pages
 constexpr uint32_t NTR = 5;  // x rows are dealt q % 5 to the group's columns (core (c, r): K block r)
 constexpr uint32_t WGU = OWN ? 2 * BK * XB : 0, WDN = ktd * dcols;
 constexpr bool DN = dcols > 0;  // (the x hub, core 24, runs no downs: it only tilizes)
@@ -208,8 +209,9 @@ FORCE_INLINE void gu_row(uint32_t q) {
 }
 
 void kernel_main() {
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(0));
-    nexp_g = get_arg_val<uint32_t>(2);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
+    nexp_g = get_arg_val<uint32_t>(RT_NEXP_G);
     if constexpr (DN) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(hr_cb, wd_cb, y_cb);
     } else {
@@ -243,9 +245,10 @@ void kernel_main() {
 #ifdef FK_HUB_X
     constexpr bool TIL = false;
 #elif defined(FK_FEED)
-    const bool TIL = get_arg_val<uint32_t>(1) % 5 == 4 && get_arg_val<uint32_t>(1) / 5 < FK_XA;  // (the feeder's rest)
+    const bool TIL =
+        get_arg_val<uint32_t>(RT_J) % 5 == 4 && get_arg_val<uint32_t>(RT_J) / 5 < FK_XA;  // (the feeder's rest)
 #else
-    const bool TIL = get_arg_val<uint32_t>(1) % 5 == 4;
+    const bool TIL = get_arg_val<uint32_t>(RT_J) % 5 == 4;
 #endif
     auto own_before = [&](uint32_t n) { return TIL ? n : 0u; };
     // tilize this core's blocks: every own row q <= force (blocking), then, without blocking, those whose gather has

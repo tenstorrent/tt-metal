@@ -33,19 +33,22 @@
 // waits for its go too) before anything is sent. At the end a barrier over the chip (every core's multicasts and
 // gathers done, the compute done with W_r^T, whose L1 the exchange's staging and slice buffers reuse), the state
 // words zeroed again, then the exchange (head_exchange.hpp).
-// RT: 0 me (core id on the chip), 1 the group's first row tile, 2 its row tiles, 3 c, 4 T, 5 w, 6 token lists,
-//     7 result-row lists, 8 counts, 9 fence (DRAM addresses), 10 stamps (2: loop done, 3: records written, 4: slice
-//     done, 63: end; wall-clock cycles: 20 x multicasts issue to sent, 21 tilized x pieces in the relay waiting for
-//     credits / the stream order (the hub), 22 run tiles waiting for the owner's credit, 23 in the weights and
-//     records),
-//     11 the debug logits' address (placeholder, see CT), 12-15 the group's NOC1 multicast rectangle (start x, y,
-//     end x, y), 16 the hub's group index, 17 + m: group core m's NoC x | y << 8, 17 + GS + k: chip core k's,
-//     17 + GS + NC the record scratch (DRAM address), 18 + GS + NC its page bytes.
-// CT: head_exchange.hpp's, then 0 BK, 1 NX (x ring slots), 2 KT, 3 GS, 4 NG (gather ring slots), 5 x ring, 6 x flags,
-//     7 x_progress, 8 gather_credits, 9 gather_arrivals, 10 gather ring, 11 id mask (the key's expert id bits),
-//     12 row tiles of x (unused), 13 NR (relay slots), 14 relay ring, 15 relay flags, 16 relay grant,
-//     then TensorAccessorArgs of a debug logits tensor: a placeholder the host still passes (an accessor is built
-//     from RT 11 but nothing is written).
+// Arguments: kernel_args.HEAD_ROUTE_RT / HEAD_ROUTE_RT_TAIL / HEAD_ROUTE_CT (and head_exchange.hpp's).
+//   RT_ME: me (core id on the chip), RT_FIRST_ROW_TILE: the group's first row tile, RT_ROW_TILES: its row tiles,
+//     RT_C: c, RT_T: T, RT_W: w, RT_TOKEN_LISTS: token lists, RT_ROW_LISTS: result-row lists, RT_COUNTS: counts,
+//     RT_FENCE: fence (DRAM addresses), RT_STAMPS: stamps (2: loop done, 3: records written, 4: slice done, 63: end;
+//     wall-clock cycles: 20 x multicasts issue to sent, 21 tilized x pieces in the relay waiting for credits / the
+//     stream order (the hub), 22 run tiles waiting for the owner's credit, 23 in the weights and records),
+//     RT_LOGITS: the debug logits' address (placeholder, see CT), RT_MCAST_START_X .. RT_MCAST_END_Y: the group's
+//     NOC1 multicast rectangle (start x, y, end x, y), RT_HUB: the hub's group index, RT_XY + m: group core m's NoC
+//     x | y << 8, RT_XY + GS + k: chip core k's, RT_TAIL_SCRATCH + GS + NC the record scratch (DRAM address),
+//     RT_TAIL_SCRATCH_BYTES + GS + NC its page bytes.
+//   CT: head_exchange.hpp's, then CT_BK, CT_NX (x ring slots), CT_KT, CT_GS, CT_NG (gather ring slots), CT_X_RING: x
+//     ring, CT_X_FLAGS: x flags, CT_X_PROGRESS: x_progress, CT_GATHER_CREDITS: gather_credits, CT_GATHER_ARRIVALS:
+//     gather_arrivals, CT_GATHER_RING: gather ring, CT_ID_MASK: id mask (the key's expert id bits), CT_RTX: row tiles
+//     of x (unused), CT_NR (relay slots), CT_RELAY_RING: relay ring, CT_RELAY_FLAGS: relay flags, CT_RELAY_GRANT:
+//     relay grant, then CT_LOGITS_ACCESSOR: TensorAccessorArgs of a debug logits tensor: a placeholder the host still
+//     passes (an accessor is built from RT_LOGITS but nothing is written).
 // Semaphores: 0, 1 (the exchange), 2 (the end barrier's count, core 0), 3 (its go), 4 (the multicast flag's source
 // word), 5 (the start barrier's count, core 0), 6 (its go).
 #include "head_exchange.hpp"
@@ -63,44 +66,45 @@ void kernel_main() {
         }
     }
 #endif
-    constexpr uint32_t BK = get_compile_time_arg_val(ct0 + 0);
-    constexpr uint32_t NX = get_compile_time_arg_val(ct0 + 1);
-    constexpr uint32_t KT = get_compile_time_arg_val(ct0 + 2);
-    constexpr uint32_t GS = get_compile_time_arg_val(ct0 + 3);
-    constexpr uint32_t NG = get_compile_time_arg_val(ct0 + 4);
-    constexpr uint32_t x_ring = get_compile_time_arg_val(ct0 + 5);
-    constexpr uint32_t x_flags = get_compile_time_arg_val(ct0 + 6);
-    constexpr uint32_t x_progress = get_compile_time_arg_val(ct0 + 7);
-    constexpr uint32_t gather_credits = get_compile_time_arg_val(ct0 + 8);
-    constexpr uint32_t gather_arrivals = get_compile_time_arg_val(ct0 + 9);
-    constexpr uint32_t gather_ring = get_compile_time_arg_val(ct0 + 10);
-    constexpr uint32_t id_mask = get_compile_time_arg_val(ct0 + 11);
-    constexpr uint32_t NR = get_compile_time_arg_val(ct0 + 13);
-    constexpr uint32_t relay_ring = get_compile_time_arg_val(ct0 + 14);
-    constexpr uint32_t relay_flags = get_compile_time_arg_val(ct0 + 15);
-    constexpr uint32_t relay_grant = get_compile_time_arg_val(ct0 + 16);
-    constexpr auto logits_args = TensorAccessorArgs<ct0 + 17>();
+    constexpr uint32_t BK = get_compile_time_arg_val(ct0 + CT_BK);
+    constexpr uint32_t NX = get_compile_time_arg_val(ct0 + CT_NX);
+    constexpr uint32_t KT = get_compile_time_arg_val(ct0 + CT_KT);
+    constexpr uint32_t GS = get_compile_time_arg_val(ct0 + CT_GS);
+    constexpr uint32_t NG = get_compile_time_arg_val(ct0 + CT_NG);
+    constexpr uint32_t x_ring = get_compile_time_arg_val(ct0 + CT_X_RING);
+    constexpr uint32_t x_flags = get_compile_time_arg_val(ct0 + CT_X_FLAGS);
+    constexpr uint32_t x_progress = get_compile_time_arg_val(ct0 + CT_X_PROGRESS);
+    constexpr uint32_t gather_credits = get_compile_time_arg_val(ct0 + CT_GATHER_CREDITS);
+    constexpr uint32_t gather_arrivals = get_compile_time_arg_val(ct0 + CT_GATHER_ARRIVALS);
+    constexpr uint32_t gather_ring = get_compile_time_arg_val(ct0 + CT_GATHER_RING);
+    constexpr uint32_t id_mask = get_compile_time_arg_val(ct0 + CT_ID_MASK);
+    constexpr uint32_t NR = get_compile_time_arg_val(ct0 + CT_NR);
+    constexpr uint32_t relay_ring = get_compile_time_arg_val(ct0 + CT_RELAY_RING);
+    constexpr uint32_t relay_flags = get_compile_time_arg_val(ct0 + CT_RELAY_FLAGS);
+    constexpr uint32_t relay_grant = get_compile_time_arg_val(ct0 + CT_RELAY_GRANT);
+    constexpr auto logits_args = TensorAccessorArgs<ct0 + CT_LOGITS_ACCESSOR>();
     constexpr uint32_t W_ROW_BYTES = 64, W_PAGE_BYTES = 64;
     constexpr uint32_t NP = KT / BK, BF16_TILE = 2048, FP32_TILE = 4096;
     constexpr uint32_t x_ring_cb = tt::CBIndex::c_1, run_cb = tt::CBIndex::c_4;
     constexpr uint32_t gather_cb = tt::CBIndex::c_5, keys_cb = tt::CBIndex::c_7, exp_cb = tt::CBIndex::c_8;
     constexpr uint32_t RUN_TRID = 0xC;  // (the run tile writes' transaction id)
 
-    const uint32_t me = get_arg_val<uint32_t>(0), first_row_tile = get_arg_val<uint32_t>(1);
-    const uint32_t n = get_arg_val<uint32_t>(2);
-    const uint32_t c = get_arg_val<uint32_t>(3), T = get_arg_val<uint32_t>(4);
-    const auto w_out = TensorAccessor(w_args, get_arg_val<uint32_t>(5), W_PAGE_BYTES);
-    volatile tt_l1_ptr uint32_t* stamps = p<uint32_t>(get_arg_val<uint32_t>(10));
-    [[maybe_unused]] const auto logits_out = TensorAccessor(logits_args, get_arg_val<uint32_t>(11), FP32_TILE);
-    const uint32_t mcast_x0 = get_arg_val<uint32_t>(12), mcast_y0 = get_arg_val<uint32_t>(13);
-    const uint32_t mcast_x1 = get_arg_val<uint32_t>(14), mcast_y1 = get_arg_val<uint32_t>(15);
-    const uint32_t hub = get_arg_val<uint32_t>(16);
+    const uint32_t me = get_arg_val<uint32_t>(RT_ME), first_row_tile = get_arg_val<uint32_t>(RT_FIRST_ROW_TILE);
+    const uint32_t n = get_arg_val<uint32_t>(RT_ROW_TILES);
+    const uint32_t c = get_arg_val<uint32_t>(RT_C), T = get_arg_val<uint32_t>(RT_T);
+    const auto w_out = TensorAccessor(w_args, get_arg_val<uint32_t>(RT_W), W_PAGE_BYTES);
+    volatile tt_l1_ptr uint32_t* stamps = p<uint32_t>(get_arg_val<uint32_t>(RT_STAMPS));
+    [[maybe_unused]] const auto logits_out = TensorAccessor(logits_args, get_arg_val<uint32_t>(RT_LOGITS), FP32_TILE);
+    const uint32_t mcast_x0 = get_arg_val<uint32_t>(RT_MCAST_START_X),
+                   mcast_y0 = get_arg_val<uint32_t>(RT_MCAST_START_Y);
+    const uint32_t mcast_x1 = get_arg_val<uint32_t>(RT_MCAST_END_X), mcast_y1 = get_arg_val<uint32_t>(RT_MCAST_END_Y);
+    const uint32_t hub = get_arg_val<uint32_t>(RT_HUB);
     auto group_noc_addr = [&](uint32_t m, uint32_t addr) {  // group core m's NoC address of L1 addr
-        const uint32_t v = get_arg_val<uint32_t>(17 + m);
+        const uint32_t v = get_arg_val<uint32_t>(RT_XY + m);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     auto core_noc_addr = [&](uint32_t k, uint32_t addr) {  // chip core k's
-        const uint32_t v = get_arg_val<uint32_t>(17 + GS + k);
+        const uint32_t v = get_arg_val<uint32_t>(RT_XY + GS + k);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     auto flag_word = [](uint32_t base, uint32_t i) -> volatile tt_l1_ptr uint32_t& {
@@ -381,11 +385,11 @@ void kernel_main() {
         n_records,
         T,
         core_noc_addr,
-        get_arg_val<uint32_t>(6),
-        get_arg_val<uint32_t>(7),
-        get_arg_val<uint32_t>(8),
-        get_arg_val<uint32_t>(9),
-        get_arg_val<uint32_t>(17 + GS + NC),
-        get_arg_val<uint32_t>(18 + GS + NC),
+        get_arg_val<uint32_t>(RT_TOKEN_LISTS),
+        get_arg_val<uint32_t>(RT_ROW_LISTS),
+        get_arg_val<uint32_t>(RT_COUNTS),
+        get_arg_val<uint32_t>(RT_FENCE),
+        get_arg_val<uint32_t>(RT_TAIL_SCRATCH + GS + NC),
+        get_arg_val<uint32_t>(RT_TAIL_SCRATCH_BYTES + GS + NC),
         stamps);
 }

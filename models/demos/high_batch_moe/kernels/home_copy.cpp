@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Direct inverse of each expert assignment. Each route uses both links, split by record parity.
 // The final atomic follows the data to that destination on the same fabric connection.
+// Arguments: kernel_args.HOME_COPY_CT / HOME_COPY_RT. CT_TX, CT_BUF (L1), CT_COUNTER (L1), CT_ACCESSORS:
+// TensorAccessorArgs(src), (info), (out). RT_SRC / RT_INFO / RT_OUT: their addresses, RT_GATE_XY, RT_MESH_ID, RT_LINK,
+// RT_MASK, RT_PEERS.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
-    constexpr uint32_t TX = get_compile_time_arg_val(0), B = get_compile_time_arg_val(1);
-    constexpr uint32_t cnt = get_compile_time_arg_val(2), R = 7680, PIPE = 12;
+    constexpr uint32_t TX = get_compile_time_arg_val(CT_TX), B = get_compile_time_arg_val(CT_BUF);
+    constexpr uint32_t cnt = get_compile_time_arg_val(CT_COUNTER), R = 7680, PIPE = 12;
     constexpr uint32_t banks = 1;
     constexpr uint32_t ring = B + (TX + 16) * 4, hdr = ring + R * PIPE * banks;
-    constexpr auto a = TensorAccessorArgs<3>();
+    constexpr auto a = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
     constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
-    const auto src = TensorAccessor(a, get_arg_val<uint32_t>(0), R);
-    const auto info = TensorAccessor(b, get_arg_val<uint32_t>(1), (TX + 16) * 4);
-    const auto out = TensorAccessor(c, get_arg_val<uint32_t>(2), R);
-    const uint32_t gxy = get_arg_val<uint32_t>(3);
-    const uint16_t mesh = get_arg_val<uint32_t>(4);
-    const uint32_t li = get_arg_val<uint32_t>(5) & 1, mask = get_arg_val<uint32_t>(6);
+    const auto src = TensorAccessor(a, get_arg_val<uint32_t>(RT_SRC), R);
+    const auto info = TensorAccessor(b, get_arg_val<uint32_t>(RT_INFO), (TX + 16) * 4);
+    const auto out = TensorAccessor(c, get_arg_val<uint32_t>(RT_OUT), R);
+    const uint32_t gxy = get_arg_val<uint32_t>(RT_GATE_XY);
+    const uint16_t mesh = get_arg_val<uint32_t>(RT_MESH_ID);
+    const uint32_t li = get_arg_val<uint32_t>(RT_LINK) & 1, mask = get_arg_val<uint32_t>(RT_MASK);
     auto w = [](uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr); };
 
     uint32_t left = mask;
@@ -60,7 +63,7 @@ void kernel_main() {
     noc_async_write_barrier();
     const uint32_t epoch = w(cnt)[0] + 1;
     w(cnt)[0] = epoch;
-    uint32_t peers = get_arg_val<uint32_t>(7);
+    uint32_t peers = get_arg_val<uint32_t>(RT_PEERS);
     while (peers) {
         const uint32_t peer = __builtin_ctz(peers);
         peers &= peers - 1;

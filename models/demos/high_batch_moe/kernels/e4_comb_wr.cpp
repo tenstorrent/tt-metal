@@ -12,14 +12,16 @@
 // Start: this core's credit words zeroed, then the ports' go (semaphore 0 reaches NPORT: each port zeroed its words).
 // End: each port's end word for this adder = rows sent to it + 1; once the compute's last page (CB 17) is in, TAB_FLAG
 // = 0 for the next launch; the posted writes' fence (an acknowledged 4-B write into every DRAM bank).
-// CT: 0 TX, 1 row bytes, 2 tab (L1), 3 tab flag, 4 NPORT, 5 NSL, 6 SLOTB, 7 port ring (L1), 8 port flags (L1, 16 B an
-//     adder), 9 port ends (L1, 16 B an adder), 10 credits (L1 here, 16 B a port), 11 S5, 12 scratch (L1, 16 B a port
-//     + 16), then TensorAccessorArgs(P), (fence).
-// RT: 0 me, 1 a, 2 nt, 3 CS, 4 P addr, 5 fence addr, 6 stamps (7 credit wait cycles, 8 row wait cycles, 56 me + 1,
-//     57 this core's NOC0 x | y << 8 (its NoC node id), 58 end, 59 go: the ports' go and the run table in), 7 + 2 h + l
-//     the port index for home h on link l (0xFF: none), 15 + p port p's NoC x | y << 8, 23 + 2 h + l the port the
-//     other way round the ring for home h on link l (0xFF: none; the tokens with bit 1 set go there), 31 + p this
-//     adder's feeder index in port p (its slots in the port's ring). E4C_LSEL 1: the link is (me >> 2 ^ me) & 1, not
+// Arguments: kernel_args.E4_COMB_WR_CT / E4_COMB_WR_RT (nports = 2 (S5 - 1)).
+//   CT_TX, CT_ROW_BYTES, CT_TAB (L1), CT_TAB_FLAG, CT_NPORT, CT_NSL, CT_SLOTB, CT_PORT_RING (L1), CT_PORT_FLAGS (L1,
+//     16 B an adder), CT_PORT_ENDS (L1, 16 B an adder), CT_CREDITS (L1 here, 16 B a port), CT_S5, CT_SCRATCH (L1, 16 B
+//     a port + 16), CT_ACCESSORS: TensorAccessorArgs(P), (fence).
+//   RT_ME, RT_A, RT_NT, RT_CS, RT_P_ADDR, RT_FENCE_ADDR, RT_STAMPS: stamps (7 credit wait cycles, 8 row wait cycles,
+//     56 me + 1, 57 this core's NOC0 x | y << 8 (its NoC node id), 58 end, 59 go: the ports' go and the run table
+//     in), RT_PORTS + 2 h + l: the port index for home h on link l (0xFF: none), RT_PORT_XY + nports + p: port p's NoC
+//     x | y << 8, RT_ALT_PORTS + nports + 2 h + l: the port the other way round the ring for home h on link l (0xFF:
+//     none; the tokens with bit 1 set go there), RT_FEEDERS + 2 nports + p: this adder's feeder index in port p (its
+//     slots in the port's ring). E4C_LSEL 1: the link is (me >> 2 ^ me) & 1, not
 //     the token's parity (aperm 1 gives adder me a range of home me % 4), E4C_PULL (the ports' retired counts, L1):
 //     the credit is read from the port, not written by it, and with split the odd tokens go the other way.
 // E4C_RELAY RB (ring reduce, no split): the rows of the opposite home go to the port toward its relay (relay_of in
@@ -38,29 +40,31 @@
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
 void kernel_main() {
-    constexpr uint32_t TX = get_compile_time_arg_val(0);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t tab = get_compile_time_arg_val(2);
-    constexpr uint32_t tab_flag = get_compile_time_arg_val(3);
-    constexpr uint32_t NPORT = get_compile_time_arg_val(4);
-    constexpr uint32_t NSL = get_compile_time_arg_val(5);
-    constexpr uint32_t SLOTB = get_compile_time_arg_val(6);
-    constexpr uint32_t pring = get_compile_time_arg_val(7);
-    constexpr uint32_t pflags = get_compile_time_arg_val(8);
-    constexpr uint32_t pends = get_compile_time_arg_val(9);
-    constexpr uint32_t cred = get_compile_time_arg_val(10);
-    constexpr uint32_t S5 = get_compile_time_arg_val(11);
-    constexpr uint32_t scr = get_compile_time_arg_val(12);
-    constexpr auto pargs = TensorAccessorArgs<13>();
+    constexpr uint32_t TX = get_compile_time_arg_val(CT_TX);
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(CT_ROW_BYTES);
+    constexpr uint32_t tab = get_compile_time_arg_val(CT_TAB);
+    constexpr uint32_t tab_flag = get_compile_time_arg_val(CT_TAB_FLAG);
+    constexpr uint32_t NPORT = get_compile_time_arg_val(CT_NPORT);
+    constexpr uint32_t NSL = get_compile_time_arg_val(CT_NSL);
+    constexpr uint32_t SLOTB = get_compile_time_arg_val(CT_SLOTB);
+    constexpr uint32_t pring = get_compile_time_arg_val(CT_PORT_RING);
+    constexpr uint32_t pflags = get_compile_time_arg_val(CT_PORT_FLAGS);
+    constexpr uint32_t pends = get_compile_time_arg_val(CT_PORT_ENDS);
+    constexpr uint32_t cred = get_compile_time_arg_val(CT_CREDITS);
+    constexpr uint32_t S5 = get_compile_time_arg_val(CT_S5);
+    constexpr uint32_t scr = get_compile_time_arg_val(CT_SCRATCH);
+    constexpr auto pargs = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto fargs = TensorAccessorArgs<pargs.next_compile_time_args_offset()>();
     constexpr uint32_t out_cb = tt::CBIndex::c_16, done_cb = tt::CBIndex::c_17, TPR = 4;
     static_assert(NPORT <= 8 && SLOTB >= row_bytes + 16);
 
-    const uint32_t me = get_arg_val<uint32_t>(0), a = get_arg_val<uint32_t>(1), nt = get_arg_val<uint32_t>(2);
-    const uint32_t CS = get_arg_val<uint32_t>(3);
-    const auto ps = TensorAccessor(pargs, get_arg_val<uint32_t>(4), row_bytes);
-    const auto fs = TensorAccessor(fargs, get_arg_val<uint32_t>(5), 64);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(6));
+    const uint32_t me = get_arg_val<uint32_t>(RT_ME), a = get_arg_val<uint32_t>(RT_A),
+                   nt = get_arg_val<uint32_t>(RT_NT);
+    const uint32_t CS = get_arg_val<uint32_t>(RT_CS);
+    const auto ps = TensorAccessor(pargs, get_arg_val<uint32_t>(RT_P_ADDR), row_bytes);
+    const auto fs = TensorAccessor(fargs, get_arg_val<uint32_t>(RT_FENCE_ADDR), 64);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
     auto w = [](uint32_t addr) -> volatile tt_l1_ptr uint32_t& {
         return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
     };
@@ -68,7 +72,7 @@ void kernel_main() {
     // ports per home, then 8 feeder indices. S5 includes the shared slot.
     constexpr uint32_t nports = 2 * (S5 - 1);
     auto port_at = [&](uint32_t pi, uint32_t addr) {
-        const uint32_t v = get_arg_val<uint32_t>(7 + nports + pi);
+        const uint32_t v = get_arg_val<uint32_t>(RT_PORT_XY + nports + pi);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     uint32_t fidx[8];
@@ -76,7 +80,7 @@ void kernel_main() {
         for (uint32_t q = 0; q < 4; ++q) {
             w(cred + pi * 16 + q * 4) = 0;
         }
-        fidx[pi] = get_arg_val<uint32_t>(15 + 2 * nports + pi);
+        fidx[pi] = get_arg_val<uint32_t>(RT_FEEDERS + 2 * nports + pi);
     }
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), NPORT);
     while (w(tab_flag) == 0) {
@@ -156,7 +160,7 @@ void kernel_main() {
         } else {
 #if E8_RELAY
             const uint32_t dst = e8_parent(CS, home, t);
-            const uint32_t pi = get_arg_val<uint32_t>(7 + 2 * dst + rel_lk(g));
+            const uint32_t pi = get_arg_val<uint32_t>(RT_PORTS + 2 * dst + rel_lk(g));
             uint32_t desc = t | dst << 16;
             if (dst != home) {
                 const uint32_t b = rel_b(dst, g), k = ++rsent[b];
@@ -173,10 +177,10 @@ void kernel_main() {
                 const uint32_t b = rel_b(g), k = ++rsent[b];
                 const uint32_t inc = k % E4C_RELAY == 0 || k == rtot[b] ? k - rlast[b] : 0;
                 rlast[b] = inc ? k : rlast[b];
-                pi = get_arg_val<uint32_t>(7 + 2 * rel_of(t) + rel_lk(g));
+                pi = get_arg_val<uint32_t>(RT_PORTS + 2 * rel_of(t) + rel_lk(g));
                 desc = t | rel_of(t) << 16 | 1u << 18 | inc << 19;
             } else {
-                pi = get_arg_val<uint32_t>(7 + 2 * home + (E4C_LSEL ? ((me >> 2) ^ me) & 1 : g & 1));
+                pi = get_arg_val<uint32_t>(RT_PORTS + 2 * home + (E4C_LSEL ? ((me >> 2) ^ me) & 1 : g & 1));
                 desc = t | home << 16;
             }
 #else
@@ -186,8 +190,8 @@ void kernel_main() {
 #else
             const uint32_t lk = g & 1, other = (g >> 1) & 1;
 #endif
-            const uint32_t alt = get_arg_val<uint32_t>(15 + nports + 2 * home + lk);
-            const uint32_t pi = alt != 0xFF && other ? alt : get_arg_val<uint32_t>(7 + 2 * home + lk);
+            const uint32_t alt = get_arg_val<uint32_t>(RT_ALT_PORTS + nports + 2 * home + lk);
+            const uint32_t pi = alt != 0xFF && other ? alt : get_arg_val<uint32_t>(RT_PORTS + 2 * home + lk);
             const uint32_t desc = t | home << 16;
 #endif
             const uint32_t n = seq[pi];

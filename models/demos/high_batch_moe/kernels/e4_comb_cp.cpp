@@ -5,8 +5,10 @@
 // EP-4 pre-sum (ep4_layer.build_combine), adder compute: per run of the core's range with count c > 0 (the run table in
 // L1, valid once TAB_FLAG is set), partial = sum over j < c of w_j * O row base + j, in j order (fp32 DEST: each row is
 // a SCALAR-broadcast ELWMUL into the run's 4 DEST tiles, which accumulates - as we_compute.cpp), packed bf16 into
-// CB 16. At the end one page into CB 17 (the writer clears TAB_FLAG once it sees it). CT: 0 tab (L1), 1 tab flag (L1
-// word). RT: 0 nt, 1 stamps (0 start, 63 end, 1 input wait, 2 output wait cycles).
+// CB 16. At the end one page into CB 17 (the writer clears TAB_FLAG once it sees it).
+// Arguments: kernel_args.E4_COMB_CP_CT / E4_COMB_CP_RT.
+//   CT_TAB: the run table (L1), CT_TAB_FLAG: its flag (L1 word).
+//   RT_NT: the runs, RT_STAMPS: stamps (0 start, 63 end, 1 input wait, 2 output wait cycles).
 #include <cstdint>
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
@@ -16,11 +18,12 @@
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
 void kernel_main() {
-    constexpr uint32_t tab = get_compile_time_arg_val(0);
-    constexpr uint32_t tab_flag = get_compile_time_arg_val(1);
+    constexpr uint32_t tab = get_compile_time_arg_val(CT_TAB);
+    constexpr uint32_t tab_flag = get_compile_time_arg_val(CT_TAB_FLAG);
     constexpr uint32_t rows_cb = 0, w_cb = 1, out_cb = 16, done_cb = 17, TPR = 4;
-    const uint32_t nt = get_arg_val<uint32_t>(0);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(1));
+    const uint32_t nt = get_arg_val<uint32_t>(RT_NT);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
     volatile uint32_t* tb = reinterpret_cast<volatile uint32_t*>(tab);
     volatile uint32_t* flag = reinterpret_cast<volatile uint32_t*>(tab_flag);
     UNPACK(stamps[0] = wall());

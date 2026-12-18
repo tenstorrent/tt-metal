@@ -7,7 +7,7 @@ import torch
 
 import ttnn
 
-from . import common, ep, stream
+from . import common, ep, kernel_args, stream
 from .common import FABRIC_DEFINES as FAB_DEFS
 from .common import dm, kernel, noc, node, sharded_l1
 
@@ -134,6 +134,7 @@ def lists(mesh, lc, tensors, meta, lookup, pages, status):
         ("TREE_YTURN", str(LIMITS[4])),
     ]
     width = mesh.compute_with_storage_grid_size().x
+    # (N source parsers, E expert list builders, then N + 8 helpers: lists.cpp's PAR + N cores)
     core = [(i % width, i // width) for i in range(N + E + N + 8)]
     cs = common.crs(core)
     tx = lc.TX
@@ -141,18 +142,23 @@ def lists(mesh, lc, tensors, meta, lookup, pages, status):
     size = max(N * stride + M * 8 + 128, tx * 128 + E * stride + tx * 8 + 2 * H)
     size = max(size, (24 if tx > 2432 else N) * (64 + tx // 2 * 24) + pages * 4096)
     scratch = local(mesh, core, size)
-    args = addr(tensors)
+    assert len(tensors) == 8
+    tensor_addrs = dict(zip(("GRP", "X", "XB", "IDS", "DST", "CNT", "BACK", "GATES"), addr(tensors)))
+    extra_addrs = dict(zip(("META", "LOOKUP", "STATUS"), addr(extra)))
     dest = [xy(mesh, c) for c in core]
+    ct = kernel_args.LISTS_CT.pack(
+        T=lc.T, TX=tx, SP=lc.SP, M=M, SCRATCH=scratch.buffer_address(), ACCESSORS=ta(tensors + extra)
+    )
     mpd = ttnn.MeshProgramDescriptor()
     for ch in range(mesh.get_num_devices()):
         rt = ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(core):
-            rt[x][y] = args + [i, ch] + dest + addr(extra)
+            rt[x][y] = kernel_args.LISTS_RT.pack(**tensor_addrs, ME=i, CHIP=ch, CORES=dest, **extra_addrs)
         kd = ttnn.KernelDescriptor(
             kernel_source=kernel("lists.cpp"),
             core_ranges=cs,
-            compile_time_args=[lc.T, tx, lc.SP, M, scratch.buffer_address()] + ta(tensors + extra),
-            defines=defs,
+            compile_time_args=ct,
+            defines=defs + kernel_args.defines(kernel_args.LISTS_CT, kernel_args.LISTS_RT),
             runtime_args=rt,
             config=dm(0),
         )
@@ -161,9 +167,10 @@ def lists(mesh, lc, tensors, meta, lookup, pages, status):
     return mpd, tensors + extra + [scratch]
 
 
-def tree_program(mesh, lc, res, o, back, out, meta, gate, home, counter, ports, pages):
+def _tree_scratch(mesh, lc, ports, gate, home, pages):
+    """The tree's L1 scratch, one buffer on the port, gate and home cores and on L1_CORES other cores (the staging
+    banks of the three-bank ring). Returns (ring defines, the buffer, the staging cores' NoC x | y << 8)."""
     pcs = {tuple(v[:2]) for v in ports.values()}
-    waves = (lc.T - 1) // BLOCK + 8
     capacity = sum(LIMITS[:3])
     scratch = pcs | {gate, home}
     size = max(224 * 1024, (pages + 1) * 4096)
@@ -178,89 +185,132 @@ def tree_program(mesh, lc, res, o, back, out, meta, gate, home, counter, ports, 
     if len(banks) != L1_CORES:
         raise ValueError(f"tree needs {L1_CORES} free cores for L1 staging")
     scratch.update(banks)
+    # (each staging core holds its share of every channel's rows, once per bank)
     rows = BANKS * (capacity * CHANNELS // L1_CORES)
     size = max(size, rows * H * 2)
     coords = [xy(mesh, core) for core in banks]
     buf = local(mesh, sorted(scratch), size)
     ring_defs.extend([("TREE_L1", str(buf.buffer_address())), ("TREE_CORES", str(len(coords)))])
+    return ring_defs, buf, coords
+
+
+def _tree_chip_program(
+    mesh, lc, ch, plan, ports, gate, home, o, back, out, meta, counter, buf, coords, ct, reduce_ct, ring_defs
+):
+    """Chip ch's program: per channel (direction, link) a writer (fabric sender) and a reader on its port core, the
+    gate, the home copy and the reduction compute on the port cores."""
+    r, c = divmod(ch, 4)
     tensors = [o, out, meta]
-    ct = [counter.buffer_address(), buf.buffer_address(), pages, waves] + ta(tensors)
+    o_addr, out_addr, meta_addr = addr(tensors)
+    writer, reader, coord, cp = [ttnn.RuntimeArgs() for _ in range(4)]
+    cores, links = [], []
+    for channel in range(8):
+        d = DIR[channel // 2]
+        u, v, link = ports[r, c, d, channel % 2]
+        peer = tuple(plan[r, c][d]["peer"])
+        args = dict(
+            O_ADDR=o_addr,
+            OUT_ADDR=out_addr,
+            META_ADDR=meta_addr,
+            CHANNEL=channel,
+            PEER_CHIP=int(node(mesh, peer).chip_id),
+            MESH_ID=int(node(mesh, (r, c)).mesh_id),
+            GATE_XY=xy(mesh, gate),
+        )
+        reader[u][v] = kernel_args.REVERSE_TREE_RT.pack(**args, BANKS=coords)
+        # (the writer also needs the peer's port core for the reverse direction, same link)
+        reverse = DIR[(channel // 2) ^ 1]
+        peer_args = [xy(mesh, ports[(*peer, reverse, channel % 2)][:2])]
+        writer[u][v] = kernel_args.REVERSE_TREE_RT.pack(**args, BANKS=coords + peer_args)
+        cores.append((u, v))
+        links.append((u, v, link, peer))
+    coord[gate[0]][gate[1]] = kernel_args.REVERSE_TREE_GATE_RT.pack(PORTS=[xy(mesh, p) for p in cores])
+    cp[home[0]][home[1]] = kernel_args.HOME_COPY_RT.pack(
+        SRC=o_addr, INFO=back.buffer_address(), OUT=out_addr, GATE_XY=0, MESH_ID=0, LINK=0, MASK=1 << ch, PEERS=0
+    )
+    cs = common.crs(cores)
+    tree_arg_defs = kernel_args.defines(
+        kernel_args.REVERSE_TREE_CT, kernel_args.REVERSE_TREE_RT, kernel_args.REVERSE_TREE_GATE_RT
+    )
+
+    def kd(cs, rt, label, proc, args=ct, file="reverse_tree.cpp", arg_defs=tree_arg_defs):
+        return ttnn.KernelDescriptor(
+            kernel_source=kernel(file),
+            core_ranges=cs,
+            compile_time_args=args,
+            runtime_args=rt,
+            defines=FAB_DEFS + ring_defs + [(label, "1")] + [("TREE_MATH", "1")] + arg_defs,
+            config=ttnn.DataMovementConfigDescriptor(
+                processor=ttnn.DataMovementProcessor.RISCV_0 if proc == 0 else ttnn.DataMovementProcessor.RISCV_1,
+                noc=ttnn.NOC.NOC_1 if proc == 0 else ttnn.NOC.NOC_0,
+            ),
+        )
+
+    kernels = [
+        kd(cs, writer, "TREE_WRITE", 0),
+        kd(cs, reader, "TREE_READ", 1),
+        kd(common.crs([gate]), coord, "TREE_GATE", 1),
+        kd(
+            common.crs([home]),
+            cp,
+            "HOME_COPY",
+            1,
+            kernel_args.HOME_COPY_CT.pack(
+                TX=lc.TX,
+                BUF=buf.buffer_address(),
+                COUNTER=counter.buffer_address(),
+                ACCESSORS=ta([o, back, out]),
+            ),
+            "home_copy.cpp",
+            kernel_args.defines(kernel_args.HOME_COPY_CT, kernel_args.HOME_COPY_RT),
+        ),
+    ]
+    cbs = [common.cb(0, ttnn.bfloat16, 96, cs)]
+    cbs.extend([common.cb(1, ttnn.bfloat16, 24, cs), common.cb(16, ttnn.bfloat16, 96, cs)])
+    kernels.append(
+        ttnn.KernelDescriptor(
+            kernel_source=kernel("reduce_y_compute.cpp"),
+            core_ranges=cs,
+            compile_time_args=reduce_ct,
+            runtime_args=ttnn.RuntimeArgs(),
+            defines=[("AD_TILE", "1"), ("AD_UNITY", "1"), ("TREE_MATH", "1")]
+            + kernel_args.defines(kernel_args.REDUCE_Y_CT),
+            config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
+        )
+    )
+    prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    # (the fabric connection args go last on the writers: they need the program descriptor)
+    for u, v, link, peer in links:
+        prog.kernels[0].runtime_args[u][v].extend(
+            ttnn.setup_fabric_connection(
+                mesh_device=mesh,
+                src_fabric_node_id=node(mesh, (r, c)),
+                dst_fabric_node_id=node(mesh, peer),
+                link_idx=link,
+                program_descriptor=prog,
+                worker_core=ttnn.CoreCoord(u, v),
+            )
+        )
+    return prog
+
+
+def tree_program(mesh, lc, res, o, back, out, meta, gate, home, counter, ports, pages):
+    waves = (lc.T - 1) // BLOCK + 8
+    ring_defs, buf, coords = _tree_scratch(mesh, lc, ports, gate, home, pages)
+    tensors = [o, out, meta]
+    ct = kernel_args.REVERSE_TREE_CT.pack(
+        COUNTER=counter.buffer_address(), BUF=buf.buffer_address(), PAGES=pages, WAVES=waves, ACCESSORS=ta(tensors)
+    )
+    # (reduce_y_compute.cpp reads the same first four)
+    reduce_ct = kernel_args.REDUCE_Y_CT.pack(
+        COUNTER=counter.buffer_address(), BUF=buf.buffer_address(), PAGES=pages, WAVES=waves
+    )
     plan = ep.mb.mesh_plan_uniform(8, 4, res.topology["wrap_x"], res.topology["wrap_y"], 2)
     mpd = ttnn.MeshProgramDescriptor()
     for ch in range(N):
         r, c = divmod(ch, 4)
-        writer, reader, coord, cp = [ttnn.RuntimeArgs() for _ in range(4)]
-        cores, links = [], []
-        for channel in range(8):
-            d = DIR[channel // 2]
-            u, v, link = ports[r, c, d, channel % 2]
-            peer = tuple(plan[r, c][d]["peer"])
-            args = addr(tensors) + [
-                channel,
-                int(node(mesh, peer).chip_id),
-                int(node(mesh, (r, c)).mesh_id),
-                xy(mesh, gate),
-            ]
-            reader[u][v] = args + coords
-            peer_args = []
-            reverse = DIR[(channel // 2) ^ 1]
-            peer_args = [xy(mesh, ports[(*peer, reverse, channel % 2)][:2])]
-            writer[u][v] = args + coords + peer_args
-            cores.append((u, v))
-            links.append((u, v, link, peer))
-        coord[gate[0]][gate[1]] = [xy(mesh, p) for p in cores]
-        cp[home[0]][home[1]] = addr([o, back, out]) + [0, 0, 0, 1 << ch, 0]
-        cs = common.crs(cores)
-
-        def kd(cs, rt, label, proc, args=ct, file="reverse_tree.cpp"):
-            return ttnn.KernelDescriptor(
-                kernel_source=kernel(file),
-                core_ranges=cs,
-                compile_time_args=args,
-                runtime_args=rt,
-                defines=FAB_DEFS + ring_defs + [(label, "1")] + [("TREE_MATH", "1")],
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0 if proc == 0 else ttnn.DataMovementProcessor.RISCV_1,
-                    noc=ttnn.NOC.NOC_1 if proc == 0 else ttnn.NOC.NOC_0,
-                ),
-            )
-
-        kernels = [
-            kd(cs, writer, "TREE_WRITE", 0),
-            kd(cs, reader, "TREE_READ", 1),
-            kd(common.crs([gate]), coord, "TREE_GATE", 1),
-            kd(
-                common.crs([home]),
-                cp,
-                "HOME_COPY",
-                1,
-                [lc.TX, buf.buffer_address(), counter.buffer_address()] + ta([o, back, out]),
-                "home_copy.cpp",
-            ),
-        ]
-        cbs = [common.cb(0, ttnn.bfloat16, 96, cs)]
-        cbs.extend([common.cb(1, ttnn.bfloat16, 24, cs), common.cb(16, ttnn.bfloat16, 96, cs)])
-        kernels.append(
-            ttnn.KernelDescriptor(
-                kernel_source=kernel("reduce_y_compute.cpp"),
-                core_ranges=cs,
-                compile_time_args=ct[:4],
-                runtime_args=ttnn.RuntimeArgs(),
-                defines=[("AD_TILE", "1"), ("AD_UNITY", "1"), ("TREE_MATH", "1")],
-                config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
-            )
+        prog = _tree_chip_program(
+            mesh, lc, ch, plan, ports, gate, home, o, back, out, meta, counter, buf, coords, ct, reduce_ct, ring_defs
         )
-        prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-        for u, v, link, peer in links:
-            prog.kernels[0].runtime_args[u][v].extend(
-                ttnn.setup_fabric_connection(
-                    mesh_device=mesh,
-                    src_fabric_node_id=node(mesh, (r, c)),
-                    dst_fabric_node_id=node(mesh, peer),
-                    link_idx=link,
-                    program_descriptor=prog,
-                    worker_core=ttnn.CoreCoord(u, v),
-                )
-            )
         entry(mpd, r, c, prog)
     return mpd, tensors + [back, buf, counter]

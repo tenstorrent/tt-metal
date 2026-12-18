@@ -23,13 +23,16 @@
 // Start: this core's flags are zeroed, then + 1 on the start barrier master's semaphore 2 (the master: end core 0 of
 // cluster 0); the master waits for every member (the shared expert's cores, its hubs, the end cores), then sets
 // semaphore 3 on each; all wait for it (no flag or credit lands before its word is cleared).
-// CT: 0 K (routed rows a token), 1 row bytes (H * 2), 2 the weight scratch (L1, 64 B aligned, NBUF pages of 64 B),
-//     3 NBUF, 4 CB w bytes, 5 NE (end cores a cluster), 6 NCL (clusters), 7 R (row tiles), 8 T (tokens), 9 the end
-//     ring, 10 its flags (L1 addresses; flags 16 B apart), 11 GC (cores a cluster), 12 FCRED (the writers' L1),
-//     13 CB rows, 14 CB w, then TensorAccessorArgs(routed rows), TensorAccessorArgs(w).
-// RT: 0 routed rows address, 1 w address, 2 c, 3 e, 4 stamps (3: cycles waiting on the reads, 4: for CB space, 7: for
-//     the slots' flags), 5 + j: writer j's NoC x | y << 8 (GC of them), then the master's, then (the master only) the
-//     barrier's member count and every member's NoC x | y << 8.
+// Arguments: kernel_args.FOLD_READER_CT / FOLD_READER_RT.
+// CT: CT_K K (routed rows a token), CT_ROW_BYTES row bytes (H * 2), CT_W_SCRATCH the weight scratch (L1, 64 B aligned,
+//     NBUF pages of 64 B), CT_NBUF NBUF, CT_W_CB_BYTES CB w bytes, CT_NE NE (end cores a cluster), CT_NCL NCL
+//     (clusters), CT_R R (row tiles), CT_T T (tokens), CT_END_RING the end ring, CT_END_FLAGS its flags (L1 addresses;
+//     flags 16 B apart), CT_GC GC (cores a cluster), CT_WRITER_CREDITS FCRED (the writers' L1), CT_ROWS_CB CB rows,
+//     CT_W_CB CB w, CT_ACCESSORS: TensorAccessorArgs(routed rows), TensorAccessorArgs(w).
+// RT: RT_ROWS routed rows address, RT_W w address, RT_C c, RT_E e, RT_STAMPS stamps (3: cycles waiting on the reads,
+//     4: for CB space, 7: for the slots' flags), RT_WRITERS + j: writer j's NoC x | y << 8 (GC of them), then
+//     (RT_WRITERS + GC) the master's, then (the master only) the barrier's member count and every member's
+//     NoC x | y << 8.
 #include "api/dataflow/dataflow_api.h"
 #include "read_vc.hpp"
 
@@ -45,31 +48,32 @@ FORCE_INLINE void zero_l1(uint32_t addr, uint32_t bytes) {
 }
 
 void kernel_main() {
-    constexpr uint32_t K = get_compile_time_arg_val(0);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t w_scratch = get_compile_time_arg_val(2);
-    constexpr uint32_t NBUF = get_compile_time_arg_val(3);
-    constexpr uint32_t w_cb_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t NE = get_compile_time_arg_val(5);
-    constexpr uint32_t NCL = get_compile_time_arg_val(6);
-    constexpr uint32_t R = get_compile_time_arg_val(7);
-    constexpr uint32_t T = get_compile_time_arg_val(8);
-    constexpr uint32_t end_ring = get_compile_time_arg_val(9);
-    constexpr uint32_t end_flags = get_compile_time_arg_val(10);
-    constexpr uint32_t GC = get_compile_time_arg_val(11);
-    constexpr uint32_t writer_credits = get_compile_time_arg_val(12);
-    constexpr uint32_t rows_cb = get_compile_time_arg_val(13);
-    constexpr uint32_t w_cb = get_compile_time_arg_val(14);
-    constexpr auto rows_args = TensorAccessorArgs<15>();
+    constexpr uint32_t K = get_compile_time_arg_val(CT_K);
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(CT_ROW_BYTES);
+    constexpr uint32_t w_scratch = get_compile_time_arg_val(CT_W_SCRATCH);
+    constexpr uint32_t NBUF = get_compile_time_arg_val(CT_NBUF);
+    constexpr uint32_t w_cb_bytes = get_compile_time_arg_val(CT_W_CB_BYTES);
+    constexpr uint32_t NE = get_compile_time_arg_val(CT_NE);
+    constexpr uint32_t NCL = get_compile_time_arg_val(CT_NCL);
+    constexpr uint32_t R = get_compile_time_arg_val(CT_R);
+    constexpr uint32_t T = get_compile_time_arg_val(CT_T);
+    constexpr uint32_t end_ring = get_compile_time_arg_val(CT_END_RING);
+    constexpr uint32_t end_flags = get_compile_time_arg_val(CT_END_FLAGS);
+    constexpr uint32_t GC = get_compile_time_arg_val(CT_GC);
+    constexpr uint32_t writer_credits = get_compile_time_arg_val(CT_WRITER_CREDITS);
+    constexpr uint32_t rows_cb = get_compile_time_arg_val(CT_ROWS_CB);
+    constexpr uint32_t w_cb = get_compile_time_arg_val(CT_W_CB);
+    constexpr auto rows_args = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto w_args = TensorAccessorArgs<rows_args.next_compile_time_args_offset()>();
     // S rows a token (K routed + the shared), TPR tile slots a row
     constexpr uint32_t S = K + 1, TPR = 4, tile_bytes = 2048, tok_pages = S * TPR, tok_bytes = tok_pages * tile_bytes;
     static_assert(row_bytes <= TPR * tile_bytes && NBUF >= 1 && NBUF < 16);
 
-    const uint32_t c = get_arg_val<uint32_t>(2), e = get_arg_val<uint32_t>(3);
-    const auto routed_rows = TensorAccessor(rows_args, get_arg_val<uint32_t>(0), row_bytes);
-    const auto gate_weights = TensorAccessor(w_args, get_arg_val<uint32_t>(1), 64);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(4));
+    const uint32_t c = get_arg_val<uint32_t>(RT_C), e = get_arg_val<uint32_t>(RT_E);
+    const auto routed_rows = TensorAccessor(rows_args, get_arg_val<uint32_t>(RT_ROWS), row_bytes);
+    const auto gate_weights = TensorAccessor(w_args, get_arg_val<uint32_t>(RT_W), 64);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
     auto state_word = [](uint32_t base, uint32_t i) -> volatile tt_l1_ptr uint32_t& {
         return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + i * 16);
     };
@@ -93,15 +97,15 @@ void kernel_main() {
         for (uint32_t j = 0; j < 2 * GC; ++j) {
             state_word(end_flags, j) = 0;
         }
-        const uint32_t master_xy = get_arg_val<uint32_t>(5 + GC);
+        const uint32_t master_xy = get_arg_val<uint32_t>(RT_WRITERS + GC);
         const uint32_t count_sem = get_semaphore(2), go_sem = get_semaphore(3);
         noc_semaphore_inc(get_noc_addr(master_xy & 0xFF, master_xy >> 8, count_sem), 1);
         noc_async_atomic_barrier();
         if (c == 0 && e == 0) {
-            const uint32_t n = get_arg_val<uint32_t>(6 + GC);
+            const uint32_t n = get_arg_val<uint32_t>(6 + GC);  // (RT_WRITERS + GC + 1)
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(count_sem), n);
             for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t member_xy = get_arg_val<uint32_t>(7 + GC + j);
+                const uint32_t member_xy = get_arg_val<uint32_t>(7 + GC + j);  // (RT_WRITERS + GC + 2 + j)
                 noc_inline_dw_write(get_noc_addr(member_xy & 0xFF, member_xy >> 8, go_sem), 1);
             }
             noc_async_write_barrier();
@@ -185,7 +189,7 @@ void kernel_main() {
         if (ends_half(landed)) {  // (the slot's shared rows copied out: free for half m + 2)
             const uint32_t m = 2 * (landed / 32) + (landed % 32) / 16;
             for (uint32_t j = 0; j < GC; ++j) {
-                const uint32_t writer_xy = get_arg_val<uint32_t>(5 + j);
+                const uint32_t writer_xy = get_arg_val<uint32_t>(RT_WRITERS + j);
                 noc_inline_dw_write(get_noc_addr(writer_xy & 0xFF, writer_xy >> 8, writer_credits + e * 16), m + 1);
             }
         }

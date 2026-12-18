@@ -24,14 +24,15 @@
 //      its ready list (tokens g whose last expert it is, padded with 0xFFFFFFFF), each a page of RS entries
 //      (posted); its counts / ready counts into core 0's CNT_ALL, core 0 writes both pages. Over CAP: count PAD.
 //   Fence: an acknowledged 4-B write into every DRAM bank after the posted writes.
-// CT: 0 K, 1 EPC, 2 NOWN, 3 NC, 4 CAP, 5 RS, 6 TX, 7 EPO, 8 tok_buf, 9 srt, 10 cnt_in, 11 off_in, 12 recbuf, 13 la,
-//     14 lb, 15 lc, 16 cnt_all (2 EPC + 16 words), 17 aux (3 x 256), 18 run staging (32 x 128 B), 19 pos (L1), 20 sb
-//     (2 x NC words: core 0's sums in, every source's prefix out; then 4 x 16 B EXPW), 21 T, 22 C (chips a row), 23 SP
-//     (dispatch piece tokens), 24 NSP (xbuf rows a piece: chips x SP), then TensorAccessorArgs(runs), (idx), (dest),
-//     (rdy), (counts), (rcounts), (fence).
-// RT: 0 me, 1 first group token, 2 tokens, 3 RB (the row's first chip index r C), 4 CS, 5 PADT, 6 PADR, 7 runs, 8 idx,
-// 9 dest, 10 rdy, 11 counts,
-//     12 rcounts, 13 fence, 14 stamps, 15 + k core k's NoC x | y << 8.
+// Arguments: kernel_args.E4_LISTS_CT / E4_LISTS_RT.
+//   CT_K, CT_EPC, CT_NOWN, CT_NC, CT_CAP, CT_RS, CT_TX, CT_EPO, CT_TOK_BUF, CT_SRT, CT_CNT_IN, CT_OFF_IN, CT_RECBUF,
+//     CT_LA, CT_LB, CT_LC, CT_CNT_ALL (2 EPC + 16 words), CT_AUX (3 x 256), CT_RSTAGE: run staging (32 x 128 B), CT_POS
+//     (L1), CT_SB (2 x NC words: core 0's sums in, every source's prefix out; then 4 x 16 B EXPW), CT_T, CT_C (chips a
+//     row), CT_SP (dispatch piece tokens), CT_NSP (xbuf rows a piece: chips x SP), CT_ACCESSORS:
+//     TensorAccessorArgs(runs), (idx), (dest), (rdy), (counts), (rcounts), (fence).
+//   RT_ME, RT_FIRST: first group token, RT_TOKENS: tokens, RT_RB (the row's first chip index r C), RT_CS, RT_PADT,
+//     RT_PADR, RT_RUNS, RT_IDX, RT_DEST, RT_RDY, RT_COUNTS, RT_RCOUNTS, RT_FENCE, RT_STAMPS, RT_CORES + k: core k's NoC
+//     x | y << 8.
 // Semaphores: 0 arrivals, 1 done, 2 start count (core 0), 3 start go, 4 the reader's rows in.
 #include "api/dataflow/dataflow_api.h"
 #if E8_RELAY
@@ -55,33 +56,33 @@ FORCE_INLINE uint32_t relay_mask(uint32_t cm, uint32_t t, uint32_t h) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t K = get_compile_time_arg_val(0);
-    constexpr uint32_t EPC = get_compile_time_arg_val(1);
-    constexpr uint32_t NOWN = get_compile_time_arg_val(2);
-    constexpr uint32_t NC = get_compile_time_arg_val(3);
-    constexpr uint32_t CAP = get_compile_time_arg_val(4);
-    constexpr uint32_t RS = get_compile_time_arg_val(5);
-    constexpr uint32_t TX = get_compile_time_arg_val(6);
-    constexpr uint32_t EPO = get_compile_time_arg_val(7);
-    constexpr uint32_t tok_buf = get_compile_time_arg_val(8);
-    constexpr uint32_t srt = get_compile_time_arg_val(9);
-    constexpr uint32_t cnt_in = get_compile_time_arg_val(10);
-    constexpr uint32_t off_in = get_compile_time_arg_val(11);
-    constexpr uint32_t recbuf = get_compile_time_arg_val(12);
-    constexpr uint32_t la = get_compile_time_arg_val(13);
-    constexpr uint32_t lb = get_compile_time_arg_val(14);
-    constexpr uint32_t lc = get_compile_time_arg_val(15);
-    constexpr uint32_t cnt_all = get_compile_time_arg_val(16);
-    constexpr uint32_t aux = get_compile_time_arg_val(17);
-    constexpr uint32_t rstage = get_compile_time_arg_val(18);
-    constexpr uint32_t pos = get_compile_time_arg_val(19);
-    constexpr uint32_t sb = get_compile_time_arg_val(20);
-    constexpr uint32_t T = get_compile_time_arg_val(21);
-    constexpr uint32_t CG = get_compile_time_arg_val(22);
-    constexpr uint32_t SP = get_compile_time_arg_val(23);
-    constexpr uint32_t NSP = get_compile_time_arg_val(24);
+    constexpr uint32_t K = get_compile_time_arg_val(CT_K);
+    constexpr uint32_t EPC = get_compile_time_arg_val(CT_EPC);
+    constexpr uint32_t NOWN = get_compile_time_arg_val(CT_NOWN);
+    constexpr uint32_t NC = get_compile_time_arg_val(CT_NC);
+    constexpr uint32_t CAP = get_compile_time_arg_val(CT_CAP);
+    constexpr uint32_t RS = get_compile_time_arg_val(CT_RS);
+    constexpr uint32_t TX = get_compile_time_arg_val(CT_TX);
+    constexpr uint32_t EPO = get_compile_time_arg_val(CT_EPO);
+    constexpr uint32_t tok_buf = get_compile_time_arg_val(CT_TOK_BUF);
+    constexpr uint32_t srt = get_compile_time_arg_val(CT_SRT);
+    constexpr uint32_t cnt_in = get_compile_time_arg_val(CT_CNT_IN);
+    constexpr uint32_t off_in = get_compile_time_arg_val(CT_OFF_IN);
+    constexpr uint32_t recbuf = get_compile_time_arg_val(CT_RECBUF);
+    constexpr uint32_t la = get_compile_time_arg_val(CT_LA);
+    constexpr uint32_t lb = get_compile_time_arg_val(CT_LB);
+    constexpr uint32_t lc = get_compile_time_arg_val(CT_LC);
+    constexpr uint32_t cnt_all = get_compile_time_arg_val(CT_CNT_ALL);
+    constexpr uint32_t aux = get_compile_time_arg_val(CT_AUX);
+    constexpr uint32_t rstage = get_compile_time_arg_val(CT_RSTAGE);
+    constexpr uint32_t pos = get_compile_time_arg_val(CT_POS);
+    constexpr uint32_t sb = get_compile_time_arg_val(CT_SB);
+    constexpr uint32_t T = get_compile_time_arg_val(CT_T);
+    constexpr uint32_t CG = get_compile_time_arg_val(CT_C);
+    constexpr uint32_t SP = get_compile_time_arg_val(CT_SP);
+    constexpr uint32_t NSP = get_compile_time_arg_val(CT_NSP);
     constexpr uint32_t expw = (sb + 2 * NC * 4 + 63) / 64 * 64;  // (16 B words)
-    constexpr auto rargs = TensorAccessorArgs<25>();
+    constexpr auto rargs = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto iargs = TensorAccessorArgs<rargs.next_compile_time_args_offset()>();
     constexpr auto dargs = TensorAccessorArgs<iargs.next_compile_time_args_offset()>();
     constexpr auto yargs = TensorAccessorArgs<dargs.next_compile_time_args_offset()>();
@@ -93,19 +94,20 @@ void kernel_main() {
     auto slot = [](uint32_t id) { return id ^ ((id & 1u) << (EPC == 160 ? 4 : 3)); };
     static_assert(NOWN <= 256 && EPO <= 8 && EPC < 256 && CG * TX <= (1u << 17));
 
-    const uint32_t me = get_arg_val<uint32_t>(0), a = get_arg_val<uint32_t>(1), nt = get_arg_val<uint32_t>(2);
-    const uint32_t RB = get_arg_val<uint32_t>(3), CS = get_arg_val<uint32_t>(4);
-    const uint32_t PADT = get_arg_val<uint32_t>(5), PADR = get_arg_val<uint32_t>(6);
-    const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(7), 128);
-    const auto is = TensorAccessor(iargs, get_arg_val<uint32_t>(8), RS * 4);
-    const auto ds = TensorAccessor(dargs, get_arg_val<uint32_t>(9), RS * 4);
-    const auto ys = TensorAccessor(yargs, get_arg_val<uint32_t>(10), RS * 4);
-    const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(11), EPC * 4);
-    const auto qs = TensorAccessor(qargs, get_arg_val<uint32_t>(12), (EPC + 16) * 4);
-    const auto fs = TensorAccessor(fargs, get_arg_val<uint32_t>(13), 64);
-    volatile tt_l1_ptr uint32_t* stamps = p<uint32_t>(get_arg_val<uint32_t>(14));
+    const uint32_t me = get_arg_val<uint32_t>(RT_ME), a = get_arg_val<uint32_t>(RT_FIRST),
+                   nt = get_arg_val<uint32_t>(RT_TOKENS);
+    const uint32_t RB = get_arg_val<uint32_t>(RT_RB), CS = get_arg_val<uint32_t>(RT_CS);
+    const uint32_t PADT = get_arg_val<uint32_t>(RT_PADT), PADR = get_arg_val<uint32_t>(RT_PADR);
+    const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(RT_RUNS), 128);
+    const auto is = TensorAccessor(iargs, get_arg_val<uint32_t>(RT_IDX), RS * 4);
+    const auto ds = TensorAccessor(dargs, get_arg_val<uint32_t>(RT_DEST), RS * 4);
+    const auto ys = TensorAccessor(yargs, get_arg_val<uint32_t>(RT_RDY), RS * 4);
+    const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(RT_COUNTS), EPC * 4);
+    const auto qs = TensorAccessor(qargs, get_arg_val<uint32_t>(RT_RCOUNTS), (EPC + 16) * 4);
+    const auto fs = TensorAccessor(fargs, get_arg_val<uint32_t>(RT_FENCE), 64);
+    volatile tt_l1_ptr uint32_t* stamps = p<uint32_t>(get_arg_val<uint32_t>(RT_STAMPS));
     auto noc_at = [&](uint32_t k, uint32_t addr) {
-        const uint32_t v = get_arg_val<uint32_t>(15 + k);
+        const uint32_t v = get_arg_val<uint32_t>(RT_CORES + k);
         return get_noc_addr(v & 0xFF, v >> 8, addr);
     };
     stamps[0] = wall();

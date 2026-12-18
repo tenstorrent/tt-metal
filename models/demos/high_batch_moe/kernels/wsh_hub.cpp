@@ -22,15 +22,23 @@
 // Stamps (each role its words, wall-clock cycles): role 0: 0 start, 1 read waits, 2 CB 7 space waits, 3 end; role 1:
 // 8 start, 9 input waits, 10 output space waits, 11 end; role 2: 16 start, 17 x multicasts (issue to sent), 18 h
 // multicasts, 19 x blocks waiting for credits, 20 h rows waiting for arrivals, 21 end.
-// RT (role 0): 0 x addr, 1 cluster CL, 2 f, 3 NF, 4 cluster rows, 8 stamps; (role 1): 0 own rows, 8 stamps;
-//    (role 2): 0 f, 1 NF, 2 cluster rows, 3-6 the hub's NOC1 multicast sub-rectangle, 7 its cores, 8 stamps, 9 hub,
-//    10 sub-rectangles, 11 + 5 (i - 1) .. : sub-rectangle i's NOC1 corners and cores; then the start barrier's master
+// Arguments: kernel_args.WSH_HUB_READ_CT / _RT (role 0), WSH_HUB_TILIZE_CT / _RT (role 1), WSH_HUB_MCAST_CT / _RT
+// (role 2), WSH_HUB_HHUB_CT / _RT (role 3). RT:
+//   role 0: XR_RT_X x addr, XR_RT_CL cluster CL, XR_RT_F f, XR_RT_NF NF, XR_RT_ROWS cluster rows, XR_RT_STAMPS stamps;
+//   role 1: XT_RT_ROWS own rows, XT_RT_STAMPS stamps;
+//   role 2: XM_RT_F f, XM_RT_NF NF, XM_RT_ROWS cluster rows, XM_RT_MX0 .. XM_RT_MY1 the hub's NOC1 multicast
+//    sub-rectangle, XM_RT_NREC its cores, XM_RT_STAMPS stamps, XM_RT_HUB hub, XM_RT_NSUB sub-rectangles,
+//    XM_RT_SUBS + 5 (i - 1) .. : sub-rectangle i's NOC1 corners and cores; then the start barrier's master
 //    (NoC x | y << 8), whether this hub is it, and (the master) the member count and every member's NoC x | y << 8.
 // Role 2 starts with the hub's state words zeroed (x and h flags, XPROG, h counts: their L1 is another program's
 // between launches), then + 1 on the master's semaphore 2; the master waits for every member, then sets semaphore 3
 // on each; all wait for it.
-// CT (role 0): 0 KT, 1 NCL, 2 x row bytes, then TensorAccessorArgs(x); (role 1): 0 KT; (role 2): 0 BK, 1 KTD, 2 NX,
-//    3 NS, 4 GC, 5 xring, 6 xflags, 7 xprog, 8 hring, 9 hflags, 10 hcnt, 11 x tile bytes, 12 h tile bytes, 13 KT.
+// CT:
+//   role 0: XR_CT_KT KT, XR_CT_NCL NCL, XR_CT_XROW x row bytes, XR_CT_X_ACCESSOR TensorAccessorArgs(x);
+//   role 1: XT_CT_KT KT;
+//   role 2: XM_CT_BK BK, XM_CT_KTD KTD, XM_CT_NX NX, XM_CT_NS NS, XM_CT_GC GC, XM_CT_XRING xring, XM_CT_XFLAGS
+//    xflags, XM_CT_XPROG xprog, XM_CT_HRING hring, XM_CT_HFLAGS hflags, XM_CT_HCNT hcnt, XM_CT_XTILE x tile bytes,
+//    XM_CT_HTILE h tile bytes, XM_CT_KT KT.
 #include <cstdint>
 #if WSH_ROLE == 1
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -46,14 +54,16 @@ FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISC
 
 #if WSH_ROLE == 0
 void kernel_main() {
-    constexpr uint32_t KT = get_compile_time_arg_val(0);
-    constexpr uint32_t NCL = get_compile_time_arg_val(1);
-    constexpr uint32_t xrow = get_compile_time_arg_val(2);
-    constexpr auto xargs = TensorAccessorArgs<3>();
-    const auto xs = TensorAccessor(xargs, get_arg_val<uint32_t>(0), xrow);
-    const uint32_t CL = get_arg_val<uint32_t>(1), f = get_arg_val<uint32_t>(2), NF = get_arg_val<uint32_t>(3);
-    const uint32_t rows = get_arg_val<uint32_t>(4);
-    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(8));
+    constexpr uint32_t KT = get_compile_time_arg_val(XR_CT_KT);
+    constexpr uint32_t NCL = get_compile_time_arg_val(XR_CT_NCL);
+    constexpr uint32_t xrow = get_compile_time_arg_val(XR_CT_XROW);
+    constexpr auto xargs = TensorAccessorArgs<XR_CT_X_ACCESSOR>();
+    const auto xs = TensorAccessor(xargs, get_arg_val<uint32_t>(XR_RT_X), xrow);
+    const uint32_t CL = get_arg_val<uint32_t>(XR_RT_CL), f = get_arg_val<uint32_t>(XR_RT_F),
+                   NF = get_arg_val<uint32_t>(XR_RT_NF);
+    const uint32_t rows = get_arg_val<uint32_t>(XR_RT_ROWS);
+    volatile tt_l1_ptr uint32_t* st =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(XR_RT_STAMPS));
     st[0] = wall();
     uint32_t t_rd = 0, t_sp = 0;
     for (uint32_t i = f; i < rows; i += NF) {
@@ -76,9 +86,10 @@ void kernel_main() {
 }
 #elif WSH_ROLE == 1
 void kernel_main() {
-    constexpr uint32_t KT = get_compile_time_arg_val(0);
-    const uint32_t n = get_arg_val<uint32_t>(0);
-    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(8));
+    constexpr uint32_t KT = get_compile_time_arg_val(XT_CT_KT);
+    const uint32_t n = get_arg_val<uint32_t>(XT_RT_ROWS);
+    volatile tt_l1_ptr uint32_t* st =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(XT_RT_STAMPS));
     UNPACK(st[8] = wall());
     compute_kernel_hw_startup(xrm_cb, xst_cb);
     DataflowBuffer xrm_dfb(xrm_cb), xst_dfb(xst_cb);
@@ -100,28 +111,31 @@ void kernel_main() {
 // The h hub (WSS_HHUB, a core of the rectangle without weights, BRISC, NOC0): the QM loop of role 2 on the other NoC,
 // so the h rows and the x blocks leave from two multicasters. Row q once every cluster core's h tiles of it landed in
 // this core's h ring slot q % NS -> the whole row into slot q % NS of every other rectangle core + flag (q + 1).
-// RT: 0 rows, 1-4 the rectangle's NOC0 multicast corners (start = the smaller), 5 its other cores, 6 stamps, 7 the
-// start barrier's master. CT: 0 KTD, 1 NS, 2 GC, 3 hring, 4 hflags, 5 hcnt, 6 h tile bytes.
+// Arguments (kernel_args.WSH_HUB_HHUB_CT / _RT): RT: HH_RT_ROWS rows, HH_RT_X0 .. HH_RT_Y1 the rectangle's NOC0
+// multicast corners (start = the smaller), HH_RT_ND its other cores, HH_RT_STAMPS stamps, HH_RT_MASTER the start
+// barrier's master. CT: HH_CT_KTD KTD, HH_CT_NS NS, HH_CT_GC GC, HH_CT_HRING hring, HH_CT_HFLAGS hflags, HH_CT_HCNT
+// hcnt, HH_CT_HTILE h tile bytes.
 // Stamps: 0 start, 1 h multicasts (issue to sent), 2 rows waiting for arrivals, 3 end.
 void kernel_main() {
-    constexpr uint32_t KTD = get_compile_time_arg_val(0);
-    constexpr uint32_t NS = get_compile_time_arg_val(1);
-    constexpr uint32_t GC = get_compile_time_arg_val(2);
-    constexpr uint32_t hring = get_compile_time_arg_val(3);
-    constexpr uint32_t hflags = get_compile_time_arg_val(4);
-    constexpr uint32_t hcnt = get_compile_time_arg_val(5);
-    constexpr uint32_t htile = get_compile_time_arg_val(6);
-    const uint32_t rows = get_arg_val<uint32_t>(0);
-    const uint32_t x0 = get_arg_val<uint32_t>(1), y0 = get_arg_val<uint32_t>(2);
-    const uint32_t x1 = get_arg_val<uint32_t>(3), y1 = get_arg_val<uint32_t>(4);
-    const uint32_t nd = get_arg_val<uint32_t>(5);
-    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(6));
+    constexpr uint32_t KTD = get_compile_time_arg_val(HH_CT_KTD);
+    constexpr uint32_t NS = get_compile_time_arg_val(HH_CT_NS);
+    constexpr uint32_t GC = get_compile_time_arg_val(HH_CT_GC);
+    constexpr uint32_t hring = get_compile_time_arg_val(HH_CT_HRING);
+    constexpr uint32_t hflags = get_compile_time_arg_val(HH_CT_HFLAGS);
+    constexpr uint32_t hcnt = get_compile_time_arg_val(HH_CT_HCNT);
+    constexpr uint32_t htile = get_compile_time_arg_val(HH_CT_HTILE);
+    const uint32_t rows = get_arg_val<uint32_t>(HH_RT_ROWS);
+    const uint32_t x0 = get_arg_val<uint32_t>(HH_RT_X0), y0 = get_arg_val<uint32_t>(HH_RT_Y0);
+    const uint32_t x1 = get_arg_val<uint32_t>(HH_RT_X1), y1 = get_arg_val<uint32_t>(HH_RT_Y1);
+    const uint32_t nd = get_arg_val<uint32_t>(HH_RT_ND);
+    volatile tt_l1_ptr uint32_t* st =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(HH_RT_STAMPS));
     for (uint32_t i = 0; i < NS; ++i) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hflags + i * 16) = 0;
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hcnt + i * 16) = 0;
     }
     {
-        const uint32_t mxy = get_arg_val<uint32_t>(7);
+        const uint32_t mxy = get_arg_val<uint32_t>(HH_RT_MASTER);
         noc_semaphore_inc(get_noc_addr(mxy & 0xFF, mxy >> 8, get_semaphore(2)), 1);
         noc_async_atomic_barrier();
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
@@ -152,34 +166,35 @@ void kernel_main() {
 }
 #else
 void kernel_main() {
-    constexpr uint32_t BK = get_compile_time_arg_val(0);
-    constexpr uint32_t KTD = get_compile_time_arg_val(1);
-    constexpr uint32_t NX = get_compile_time_arg_val(2);
-    constexpr uint32_t NS = get_compile_time_arg_val(3);
-    constexpr uint32_t GC = get_compile_time_arg_val(4);
-    constexpr uint32_t xring = get_compile_time_arg_val(5);
-    constexpr uint32_t xflags = get_compile_time_arg_val(6);
-    constexpr uint32_t xprog = get_compile_time_arg_val(7);
-    constexpr uint32_t hring = get_compile_time_arg_val(8);
-    constexpr uint32_t hflags = get_compile_time_arg_val(9);
-    constexpr uint32_t hcnt = get_compile_time_arg_val(10);
-    constexpr uint32_t xtile = get_compile_time_arg_val(11);
-    constexpr uint32_t htile = get_compile_time_arg_val(12);
-    constexpr uint32_t KT = get_compile_time_arg_val(13);
+    constexpr uint32_t BK = get_compile_time_arg_val(XM_CT_BK);
+    constexpr uint32_t KTD = get_compile_time_arg_val(XM_CT_KTD);
+    constexpr uint32_t NX = get_compile_time_arg_val(XM_CT_NX);
+    constexpr uint32_t NS = get_compile_time_arg_val(XM_CT_NS);
+    constexpr uint32_t GC = get_compile_time_arg_val(XM_CT_GC);
+    constexpr uint32_t xring = get_compile_time_arg_val(XM_CT_XRING);
+    constexpr uint32_t xflags = get_compile_time_arg_val(XM_CT_XFLAGS);
+    constexpr uint32_t xprog = get_compile_time_arg_val(XM_CT_XPROG);
+    constexpr uint32_t hring = get_compile_time_arg_val(XM_CT_HRING);
+    constexpr uint32_t hflags = get_compile_time_arg_val(XM_CT_HFLAGS);
+    constexpr uint32_t hcnt = get_compile_time_arg_val(XM_CT_HCNT);
+    constexpr uint32_t xtile = get_compile_time_arg_val(XM_CT_XTILE);
+    constexpr uint32_t htile = get_compile_time_arg_val(XM_CT_HTILE);
+    constexpr uint32_t KT = get_compile_time_arg_val(XM_CT_KT);
     constexpr uint32_t NB = KT / BK;
-    const uint32_t f = get_arg_val<uint32_t>(0), NF = get_arg_val<uint32_t>(1), rows = get_arg_val<uint32_t>(2);
-    const uint32_t mx0 = get_arg_val<uint32_t>(3), my0 = get_arg_val<uint32_t>(4);
-    const uint32_t mx1 = get_arg_val<uint32_t>(5), my1 = get_arg_val<uint32_t>(6);
-    const uint32_t nrec = get_arg_val<uint32_t>(7);
-    const bool hub = get_arg_val<uint32_t>(9) != 0;
-    const uint32_t nsub = get_arg_val<uint32_t>(10);
+    const uint32_t f = get_arg_val<uint32_t>(XM_RT_F), NF = get_arg_val<uint32_t>(XM_RT_NF),
+                   rows = get_arg_val<uint32_t>(XM_RT_ROWS);
+    const uint32_t mx0 = get_arg_val<uint32_t>(XM_RT_MX0), my0 = get_arg_val<uint32_t>(XM_RT_MY0);
+    const uint32_t mx1 = get_arg_val<uint32_t>(XM_RT_MX1), my1 = get_arg_val<uint32_t>(XM_RT_MY1);
+    const uint32_t nrec = get_arg_val<uint32_t>(XM_RT_NREC);
+    const bool hub = get_arg_val<uint32_t>(XM_RT_HUB) != 0;
+    const uint32_t nsub = get_arg_val<uint32_t>(XM_RT_NSUB);
     // the payload and its flag into every sub-rectangle (src_flag holds the flag's value)
     auto mcast = [&](uint32_t src, uint32_t dst, uint32_t bytes, uint32_t src_flag, uint32_t dst_flag) {
         noc_async_write_multicast_loopback_src(src, get_noc_multicast_addr(mx0, my0, mx1, my1, dst), bytes, nrec, true);
         noc_async_write_multicast_loopback_src(
             src_flag, get_noc_multicast_addr(mx0, my0, mx1, my1, dst_flag), 4, nrec, false);
         for (uint32_t i = 1; i < nsub; ++i) {
-            const uint32_t a = 11 + 5 * (i - 1);
+            const uint32_t a = XM_RT_SUBS + 5 * (i - 1);
             const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
             const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
             const uint32_t n = get_arg_val<uint32_t>(a + 4);
@@ -197,7 +212,7 @@ void kernel_main() {
         zero(hflags, NS);
         zero(xprog, GC);
         zero(hcnt, NS);
-        const uint32_t b0 = 11 + 5 * (nsub - 1);
+        const uint32_t b0 = XM_RT_SUBS + 5 * (nsub - 1);
         const uint32_t mxy = get_arg_val<uint32_t>(b0), cnt = get_semaphore(2), go = get_semaphore(3);
         noc_semaphore_inc(get_noc_addr(mxy & 0xFF, mxy >> 8, cnt), 1);
         noc_async_atomic_barrier();
@@ -218,7 +233,8 @@ void kernel_main() {
     auto word = [](uint32_t base, uint32_t i) {
         return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + i * 16);
     };
-    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(8));
+    volatile tt_l1_ptr uint32_t* st =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(XM_RT_STAMPS));
     st[16] = wall();
     uint32_t t_xm = 0, t_hm = 0, t_cr = 0, t_ar = 0, last = wall();
     bool cr_wait = false, ar_wait = false;

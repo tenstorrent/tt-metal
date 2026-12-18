@@ -7,6 +7,7 @@ import torch
 import ttnn
 
 from . import common, config, ep, head, schedule, shared, stream, tree, weights
+from .tuning import METHOD_GROUP, list_handoff, tuning
 
 
 def device_params():
@@ -28,7 +29,7 @@ class MoE:
         if striped and method != "WS":
             raise ValueError("Only WS has both torus cycles available")
         n = tokens_per_chip
-        c = {"WS": 1, "EP4WS8": 4, "EP8WS4": 8, "EP32": 32}[method]
+        c = METHOD_GROUP[method]
         if tuple(mesh.shape) != (8, 4) or bits not in (4, 8) or not 160 <= n <= 31250:
             raise ValueError("Expected an 8x4 mesh, 4 or 8 bit weights and 160..31250 tokens per chip")
         if c == 32 and n > 3488:
@@ -37,20 +38,18 @@ class MoE:
         eight = bits == 8
         dt = ttnn.bfloat16 if eight else ttnn.bfloat8_b
         wd = ttnn.bfloat8_b if eight else ttnn.bfloat4_b
+        self.tuning = tune = tuning(method, bits, n)
         self.lc = lc = config.LayerConfig(T=n) if c == 1 else ep.EPConfig(T=n, C=c)
-        if c == 32 and n in (1216, 2400):
-            lc.SP = 1248  # Keep each dispatch piece within one or two calls.
+        if tune.dispatch_piece is not None:
+            lc.SP = tune.dispatch_piece
         hybrid = c in (4, 8)
         if hybrid and lc.TX * c > 1 << 17:
             raise ValueError("EP group exceeds the 17-bit token index")
         rows = lc.TX * c if hybrid else n * c
         self.cfg = cfg = config.GroupConfig(
-            nexp=640 // c, T=rows, MMAX=3072 if c == 32 else rows, x_dt=dt, h_dt=dt, NS=4 if eight else 5, w_dt=wd
+            nexp=640 // c, T=rows, MMAX=3072 if c == 32 else rows, x_dt=dt, h_dt=dt, NS=tune.group_ns, w_dt=wd
         )
-        kw = dict(fk_tl=8, fk_x_ring=2 if eight else 3, fk_xst=4 if eight else 8)
-        if c == 4 and eight and n == 31250:
-            # At 1M the hub reads three K blocks and a spare worker reads two.
-            kw.update(hub_x=True, fk_feed=True, fk_t4_reads=16, fk_feed_reads=12)
+        kw = dict(tune.stream)
         if c == 32:
             sc = config.stationary_stream(
                 (8, 4),
@@ -73,7 +72,7 @@ class MoE:
                 )
             else:
                 sc = config.torus_stream(
-                    (8, 4), oneway=eight, striped=striped, nbuf=3, mux_rows=((1, 3), (6, 7), (1, 3), (6, 7)), **kw
+                    (8, 4), oneway=eight, striped=striped, nbuf=3, mux_rows=config.WS_MUX_ROWS, **kw
                 )
             if eight:
                 sc = config.bfp8_stream(sc)
@@ -82,9 +81,7 @@ class MoE:
         self.sc = sc
         self.placement = stream.lane_placement(mesh, cfg, sc)
         precision = dict(w_dt=cfg.w_dt, x_dt=cfg.x_dt, h_dt=cfg.h_dt, fidelity=cfg.math_fidelity)
-        if eight:
-            # Resident BFP8 weights leave room for two BF16 H rows and four X blocks.
-            precision.update(NS=2, NX=4)
+        precision.update(tune.shared_rings)
         self.y = empty(mesh, [n, lc.H])
         self.bar = ttnn.zeros([1, 1, 32, 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
         if c > 1:
@@ -96,10 +93,14 @@ class MoE:
         if hybrid:
             self.table, pos = ep.lane_tables(mesh, cfg, sc)
             self.scfg = shared.SharedConfig(**precision, T=n, S=c + 1, KSH=c, avoid=tuple(ep.port_cores_xy(self.res)))
+            # The lists run on the shared expert's cores, in its two rings (see _middle): check they fit now.
+            ncores = sum(len(rect) for rect, _, _ in shared.clusters(mesh, self.scfg))
+            ep.check_lists_arena(lc, ncores, self.scfg.x_ring_bytes, self.scfg.h_ring_bytes)
             self._init_hybrid(pos)
         else:
             self.table = schedule.make_tables((8, 4), cfg, sc)
             self.scfg = shared.SharedConfig(**precision, T=n, S=lc.K, KSH=lc.K, row0=2)
+            shared.check_fold_ring(self.scfg)  # (the fold's end ring sits over the shared h ring)
             self.result = ttnn.zeros(
                 [n * lc.K + 16, lc.H],
                 dtype=ttnn.bfloat16,
@@ -250,24 +251,12 @@ class MoE:
         # List construction follows the shared expert on the same workers. Reuse
         # its two dead rings for scratch while the ports finish dispatch.
         xr, hr = sh[1][3:5]
-        arena = (
-            xr.buffer_address(),
-            sc.NX * sc.BK * common.TILE_BYTES[sc.x_dt],
-            hr.buffer_address(),
-            sc.NS * sc.KTD * common.TILE_BYTES[sc.h_dt],
-        )
+        arena = (xr.buffer_address(), sc.x_ring_bytes, hr.buffer_address(), sc.h_ring_bytes)
         ls = ep.build_lists(mesh, lc, self.grp, self.pos, self.lo, cores=cores, arena=arena)
 
         def body():
             ttnn.generic_op(sh[1], sh[0])
-            # Lists wait for the shared expert. Queueing them too early stalls later
-            # dispatch calls. The longer HiFi2 shared path benefits from a later handoff.
-            if lc.C == 8:
-                point = (lc.KP + 1) // 2
-            elif sc.w_dt == ttnn.bfloat8_b and lc.KP >= 8:
-                point = lc.KP - lc.KP // 8
-            else:
-                point = (2 * lc.KP + 2) // 3
+            point = list_handoff(lc.C, lc.KP, sc.w_dt == ttnn.bfloat8_b)
             ep.dispatch(*dispatch, after=point, submit=lambda: ttnn.generic_op(ls[1], ls[0]))
 
         mesh.load_sub_device_manager(self.mgr)

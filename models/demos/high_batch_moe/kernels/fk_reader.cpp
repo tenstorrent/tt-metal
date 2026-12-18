@@ -20,14 +20,16 @@
 //         slot's previous row (XCNT), to the same slot of the owners (rows 0-3), then its flag (XFLAGS).
 //     QC: once x row q's multicast has left, row q + NXR's 5 tilizers (column (q + NXR) % 5) may fill its slot (XC0).
 //     QZ: h rows freed = min(multicast, consumed here) -> HCRED of the 20 owners.
-// CT: 0 DCOLS, 1 OWN, 2 NXR, 3 x ring, 4 XFLAGS, 5 XFUN, 6 x tile bytes, 7 scratch words, 8 KTD, 9 NS, 10 h ring,
-//     11 HFLAGS, 12 HCOLF, 13 HCRED, 14 HCNT, 15 h tile bytes, 16 K (slots), 17 weight slots, 18 WARR, 19 CRED,
-//     20 FREEW, 21 CHT, 22 weight tile bytes, 23 PKE, 24 counts (L1), 25 slot table (L1), 26 table page bytes,
-//     27 RMAX, 28 lists (L1), 29 NEXP, 30 HT, 31 mux buffers a channel, 32 BK, 33 XB, 34 WGU, 35 XCNT, 36 XC0, then
-//     TensorAccessorArgs of the result buffer, the counts, the tables, the destination lists.
-// RT: 0 J, 1 g, 2 the lane's experts, 3 result buffer, 4 DS (first down column), 5 mesh id, 6 / 7 the direction-d
-//     neighbour (as stream_reader.cpp), 8-12 the group's NoC columns, 13-17 its NoC rows, 18 counts, 19 tables,
-//     20 destination lists, then the fabric mux V2 client args of direction 0 and 1 (12 words each).
+// Arguments: kernel_args.FK_READER_CT / FK_READER_RT (FK_FEED: FK_READER_FEED_RT, the same with RTF_ names).
+//   CT: DCOLS, OWN, NXR, XRING (x ring), XFLAGS, XFUN, XTILE (x tile bytes), SCRATCH (scratch words), KTD, NS,
+//     HRING (h ring), HFLAGS, HCOLF, HCRED, HCNT, HTILE (h tile bytes), K (slots), WRING (weight slots), WARR, CRED,
+//     FREEW, CHT, WTILE (weight tile bytes), PKE, COUNTS (counts, L1), TABLE (slot table, L1), TB (table page bytes),
+//     RMAX, LISTS (lists, L1), NEXP, HT, MUX_NBUF (mux buffers a channel), BK, XB, WGU, XCNT, XC0, then from
+//     CT_ACCESSORS the TensorAccessorArgs of the result buffer, the counts, the tables, the destination lists.
+//   RT: J, G (g), NEXP_G (the lane's experts), OUT (result buffer), DS (first down column), MESH (mesh id),
+//     NEIGHBOUR0 / NEIGHBOUR1 the direction-d neighbour (as stream_reader.cpp), COLS (5) the group's NoC columns,
+//     ROWS (5) its NoC rows, COUNTS, TABLES, DEST (destination lists), then from RT_MUX the fabric mux V2 client args
+//     of direction 0 and 1 (12 words each). FK_FEED: RTF_FEEDER the feeder's NoC x | y << 8, the mux args from RTF_MUX.
 // Scratch words (16 B apart): 0 x flag, 2 h flag (the hub's).
 #include "api/dataflow/dataflow_api.h"
 #include "mclink.hpp"
@@ -47,28 +49,28 @@ constexpr uint32_t wd_cb = tt::CBIndex::c_3;
 constexpr uint32_t y_cb = tt::CBIndex::c_17;
 
 void kernel_main() {
-    constexpr uint32_t DCOLS = get_compile_time_arg_val(0);
-    constexpr bool OWN = get_compile_time_arg_val(1) != 0;
-    constexpr uint32_t NXR = get_compile_time_arg_val(2), xring = get_compile_time_arg_val(3);
-    constexpr uint32_t xflags = get_compile_time_arg_val(4), xfun = get_compile_time_arg_val(5);
-    constexpr uint32_t xtile = get_compile_time_arg_val(6), scr = get_compile_time_arg_val(7);
-    constexpr uint32_t KTD = get_compile_time_arg_val(8), NS = get_compile_time_arg_val(9);
-    constexpr uint32_t hring = get_compile_time_arg_val(10), hflags = get_compile_time_arg_val(11);
-    constexpr uint32_t hcolf = get_compile_time_arg_val(12), hcred = get_compile_time_arg_val(13);
-    constexpr uint32_t hcnt = get_compile_time_arg_val(14), htile = get_compile_time_arg_val(15);
-    constexpr uint32_t K = get_compile_time_arg_val(16), wring = get_compile_time_arg_val(17);
-    constexpr uint32_t warr_addr = get_compile_time_arg_val(18), cred_addr = get_compile_time_arg_val(19);
-    constexpr uint32_t freew_addr = get_compile_time_arg_val(20), CHT = get_compile_time_arg_val(21);
-    constexpr uint32_t wtile = get_compile_time_arg_val(22), PKE = get_compile_time_arg_val(23);
-    constexpr uint32_t counts_l1 = get_compile_time_arg_val(24), table_l1 = get_compile_time_arg_val(25);
-    constexpr uint32_t TB = get_compile_time_arg_val(26), RMAX = get_compile_time_arg_val(27);
-    constexpr uint32_t idx_l1 = get_compile_time_arg_val(28), NEXP = get_compile_time_arg_val(29);
-    constexpr uint32_t HT = get_compile_time_arg_val(30);
-    constexpr uint8_t mux_nbuf = get_compile_time_arg_val(31);
-    constexpr uint32_t BK = get_compile_time_arg_val(32), XB = get_compile_time_arg_val(33);
-    constexpr uint32_t WGU = get_compile_time_arg_val(34);
-    constexpr uint32_t xcnt = get_compile_time_arg_val(35), xc0 = get_compile_time_arg_val(36);
-    constexpr auto oargs = TensorAccessorArgs<37>();
+    constexpr uint32_t DCOLS = get_compile_time_arg_val(CT_DCOLS);
+    constexpr bool OWN = get_compile_time_arg_val(CT_OWN) != 0;
+    constexpr uint32_t NXR = get_compile_time_arg_val(CT_NXR), xring = get_compile_time_arg_val(CT_XRING);
+    constexpr uint32_t xflags = get_compile_time_arg_val(CT_XFLAGS), xfun = get_compile_time_arg_val(CT_XFUN);
+    constexpr uint32_t xtile = get_compile_time_arg_val(CT_XTILE), scr = get_compile_time_arg_val(CT_SCRATCH);
+    constexpr uint32_t KTD = get_compile_time_arg_val(CT_KTD), NS = get_compile_time_arg_val(CT_NS);
+    constexpr uint32_t hring = get_compile_time_arg_val(CT_HRING), hflags = get_compile_time_arg_val(CT_HFLAGS);
+    constexpr uint32_t hcolf = get_compile_time_arg_val(CT_HCOLF), hcred = get_compile_time_arg_val(CT_HCRED);
+    constexpr uint32_t hcnt = get_compile_time_arg_val(CT_HCNT), htile = get_compile_time_arg_val(CT_HTILE);
+    constexpr uint32_t K = get_compile_time_arg_val(CT_K), wring = get_compile_time_arg_val(CT_WRING);
+    constexpr uint32_t warr_addr = get_compile_time_arg_val(CT_WARR), cred_addr = get_compile_time_arg_val(CT_CRED);
+    constexpr uint32_t freew_addr = get_compile_time_arg_val(CT_FREEW), CHT = get_compile_time_arg_val(CT_CHT);
+    constexpr uint32_t wtile = get_compile_time_arg_val(CT_WTILE), PKE = get_compile_time_arg_val(CT_PKE);
+    constexpr uint32_t counts_l1 = get_compile_time_arg_val(CT_COUNTS), table_l1 = get_compile_time_arg_val(CT_TABLE);
+    constexpr uint32_t TB = get_compile_time_arg_val(CT_TB), RMAX = get_compile_time_arg_val(CT_RMAX);
+    constexpr uint32_t idx_l1 = get_compile_time_arg_val(CT_LISTS), NEXP = get_compile_time_arg_val(CT_NEXP);
+    constexpr uint32_t HT = get_compile_time_arg_val(CT_HT);
+    constexpr uint8_t mux_nbuf = get_compile_time_arg_val(CT_MUX_NBUF);
+    constexpr uint32_t BK = get_compile_time_arg_val(CT_BK), XB = get_compile_time_arg_val(CT_XB);
+    constexpr uint32_t WGU = get_compile_time_arg_val(CT_WGU);
+    constexpr uint32_t xcnt = get_compile_time_arg_val(CT_XCNT), xc0 = get_compile_time_arg_val(CT_XC0);
+    constexpr auto oargs = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto cargs = TensorAccessorArgs<oargs.next_compile_time_args_offset()>();
     constexpr auto targs = TensorAccessorArgs<cargs.next_compile_time_args_offset()>();
     constexpr auto dargs = TensorAccessorArgs<targs.next_compile_time_args_offset()>();
@@ -81,26 +83,30 @@ void kernel_main() {
     constexpr bool WT = PK > 0;  // (the x hub, core 24, holds no weights, runs no downs, consumes no h rows)
     constexpr uint32_t Y_TRID = 0xD;
 
-    const uint32_t J = get_arg_val<uint32_t>(0), g = get_arg_val<uint32_t>(1), nexp_g = get_arg_val<uint32_t>(2);
-    const uint32_t DS = get_arg_val<uint32_t>(4);
-    const uint16_t my_mesh = get_arg_val<uint32_t>(5);
-    const uint8_t nchip[2] = {(uint8_t)get_arg_val<uint32_t>(6), (uint8_t)get_arg_val<uint32_t>(7)};
-    const uint32_t nbx[2] = {(get_arg_val<uint32_t>(6) >> 8) & 0xFF, (get_arg_val<uint32_t>(7) >> 8) & 0xFF};
-    const uint32_t nby[2] = {get_arg_val<uint32_t>(6) >> 16, get_arg_val<uint32_t>(7) >> 16};
+    const uint32_t J = get_arg_val<uint32_t>(RT_J), g = get_arg_val<uint32_t>(RT_G),
+                   nexp_g = get_arg_val<uint32_t>(RT_NEXP_G);
+    const uint32_t DS = get_arg_val<uint32_t>(RT_DS);
+    const uint16_t my_mesh = get_arg_val<uint32_t>(RT_MESH);
+    const uint8_t nchip[2] = {
+        (uint8_t)get_arg_val<uint32_t>(RT_NEIGHBOUR0), (uint8_t)get_arg_val<uint32_t>(RT_NEIGHBOUR1)};
+    const uint32_t nbx[2] = {
+        (get_arg_val<uint32_t>(RT_NEIGHBOUR0) >> 8) & 0xFF, (get_arg_val<uint32_t>(RT_NEIGHBOUR1) >> 8) & 0xFF};
+    const uint32_t nby[2] = {get_arg_val<uint32_t>(RT_NEIGHBOUR0) >> 16, get_arg_val<uint32_t>(RT_NEIGHBOUR1) >> 16};
     uint32_t cx[NCOL], ry[NR];
     for (uint32_t i = 0; i < NCOL; ++i) {
-        cx[i] = get_arg_val<uint32_t>(8 + i);
+        cx[i] = get_arg_val<uint32_t>(RT_COLS + i);
     }
     for (uint32_t i = 0; i < NR; ++i) {
-        ry[i] = get_arg_val<uint32_t>(13 + i);
+        ry[i] = get_arg_val<uint32_t>(RT_ROWS + i);
     }
     const uint32_t C = J / NR, Y = J % NR;
-    const auto os = TensorAccessor(oargs, get_arg_val<uint32_t>(3), HT * 64);
+    const auto os = TensorAccessor(oargs, get_arg_val<uint32_t>(RT_OUT), HT * 64);
     // STREAM_OSIDE (StreamConfig.oside, EP-4's O layout): result row d at page (d >> 2) 8 + 4 side + (d & 3), with 2 at
-    // (d / 3) 8 + 4 side + 1 + d % 3 (three banks a side); side 1 on the chip's east half (logical x >= 6), whose DRAM
-    // column is next to it
+    // (d / 3) 8 + 4 side + 1 + d % 3 (three banks a side); side 1 on the chip's east half (logical x >= STREAM_EAST_X:
+    // config.DRAM_EAST_X), whose DRAM column is next to it
 #if defined(STREAM_OSIDE)
-    const uint32_t oside4 = (get_absolute_logical_x() >= 6) != (STREAM_OSIDE == 3) ? 4 : 0;  // (3: sides swapped)
+    const uint32_t oside4 =
+        (get_absolute_logical_x() >= STREAM_EAST_X) != (STREAM_OSIDE == 3) ? 4 : 0;  // (3: sides swapped)
 #if STREAM_OSIDE == 2
     auto orow = [oside4](uint32_t d) { return (d / 3) * 8 + oside4 + 1 + d % 3; };
 #else
@@ -109,14 +115,15 @@ void kernel_main() {
 #else
     auto orow = [](uint32_t d) { return d; };
 #endif
-    const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(18), NEXP * 4);
-    const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(19), TB);
-    const auto dls = TensorAccessor(dargs, get_arg_val<uint32_t>(20), RMAX * 32 * 4);
+    const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(RT_COUNTS), NEXP * 4);
+    const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(RT_TABLES), TB);
+    const auto dls = TensorAccessor(dargs, get_arg_val<uint32_t>(RT_DEST), RMAX * 32 * 4);
 #ifdef FK_FEED
-    constexpr uint32_t MUX_RT = 22;  // (the mux client args: 12 a direction; RT 21 the feeder's NoC x | y << 8)
+    constexpr uint32_t MUX_RT =
+        RTF_MUX;                     // (the mux client args: 12 a direction; RTF_FEEDER the feeder's NoC x | y << 8)
     constexpr uint32_t XA = FK_XA;   // (the x hub's blocks of a row: 0 .. XA - 1; the feeder's the rest)
 #else
-    constexpr uint32_t MUX_RT = 21;  // (the mux client args: 12 a direction)
+    constexpr uint32_t MUX_RT = RT_MUX;  // (the mux client args: 12 a direction)
     constexpr uint32_t XA = XB;
 #endif
     auto W = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
@@ -369,7 +376,8 @@ void kernel_main() {
     uint32_t a_q = 0;
     bool a_out = false;
 #ifdef FK_FEED
-    const uint32_t hidx = 4 * C + Y, h0x = get_arg_val<uint32_t>(21) & 0xFF, h0y = get_arg_val<uint32_t>(21) >> 8;
+    const uint32_t hidx = 4 * C + Y, h0x = get_arg_val<uint32_t>(RTF_FEEDER) & 0xFF,
+                   h0y = get_arg_val<uint32_t>(RTF_FEEDER) >> 8;
 #else
     const uint32_t hidx = 4 * C + Y, h0x = cx[0], h0y = ry[0];
 #endif

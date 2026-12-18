@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Reverse one sparse dispatch edge per non-root node, buffered in DRAM or a three-bank L1 ring.
 // A wave contains different token blocks at each tree depth.
+// Arguments: kernel_args.REVERSE_TREE_CT / REVERSE_TREE_RT / REVERSE_TREE_GATE_RT. CT_COUNTER (L1), CT_BUF (L1),
+// CT_PAGES, CT_WAVES, CT_ACCESSORS: TensorAccessorArgs(src), (output), (list). TREE_READ / TREE_WRITE: RT_O_ADDR,
+// RT_OUT_ADDR, RT_META_ADDR, RT_CHANNEL, RT_PEER_CHIP, RT_MESH_ID, RT_GATE_XY, RT_BANKS + i: staging core i's NoC
+// x | y << 8 (TREE_CORES), TREE_WRITE: RT_BANKS + TREE_CORES the reverse port's, then the fabric connection.
+// TREE_GATE: GATE_RT_PORTS + i: channel i's port core.
 #include "api/dataflow/dataflow_api.h"
 #ifdef TREE_WRITE
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
@@ -11,8 +16,8 @@ using namespace tt::tt_fabric::mesh::experimental;
 #endif
 
 void kernel_main() {
-    constexpr uint32_t cnt = get_compile_time_arg_val(0), B = get_compile_time_arg_val(1),
-                       pages = get_compile_time_arg_val(2), waves = get_compile_time_arg_val(3);
+    constexpr uint32_t cnt = get_compile_time_arg_val(CT_COUNTER), B = get_compile_time_arg_val(CT_BUF),
+                       pages = get_compile_time_arg_val(CT_PAGES), waves = get_compile_time_arg_val(CT_WAVES);
     auto w = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
 #ifdef TREE_GATE
     // Separate monotonically increasing counters allow an early packet from
@@ -27,7 +32,7 @@ void kernel_main() {
             noc_semaphore_wait_min(w(cnt + (i + 1) * 64), epoch);
         }
         for (uint32_t i = 0; i < 8; ++i) {
-            const uint32_t xy = get_arg_val<uint32_t>(i);
+            const uint32_t xy = get_arg_val<uint32_t>(GATE_RT_PORTS + i);
             noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, cnt), 1);
         }
         noc_async_atomic_barrier();
@@ -35,10 +40,10 @@ void kernel_main() {
     *w(cnt) = epoch;
 #else
     constexpr uint32_t R = 7680, P = 8, slots = 24, table = B + 4096;
-    constexpr auto a = TensorAccessorArgs<4>();
+    constexpr auto a = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
-    [[maybe_unused]] const auto output = TensorAccessor(b, get_arg_val<uint32_t>(1), R);
-    const uint32_t channel = get_arg_val<uint32_t>(3);
+    [[maybe_unused]] const auto output = TensorAccessor(b, get_arg_val<uint32_t>(RT_OUT_ADDR), R);
+    const uint32_t channel = get_arg_val<uint32_t>(RT_CHANNEL);
     auto records = w(table + (waves + 1) * 4);
     // Each rank is unique on its link and wave. A reader consumes wave
     // k in k+1, and k+2 acks carry the release before reuse in k+3.
@@ -47,14 +52,14 @@ void kernel_main() {
         const uint32_t slot = packed & 0x3fffffff;
         static_assert((TREE_CAP * TREE_CHANNELS) % TREE_CORES == 0);
         constexpr uint32_t rows_per_bank = TREE_CAP * TREE_CHANNELS / TREE_CORES;
-        const uint32_t xy = get_arg_val<uint32_t>(7 + slot % TREE_CORES);
+        const uint32_t xy = get_arg_val<uint32_t>(RT_BANKS + slot % TREE_CORES);
         const uint32_t row = (wave % banks) * rows_per_bank + slot / TREE_CORES;
         return get_noc_addr(xy & 255, xy >> 8, TREE_L1 + row * R);
     };
 #ifdef TREE_READ
     constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
-    const auto src = TensorAccessor(a, get_arg_val<uint32_t>(0), R);
-    const auto list = TensorAccessor(c, get_arg_val<uint32_t>(2), 4096);
+    const auto src = TensorAccessor(a, get_arg_val<uint32_t>(RT_O_ADDR), R);
+    const auto list = TensorAccessor(c, get_arg_val<uint32_t>(RT_META_ADDR), 4096);
     const uint32_t epoch = *w(cnt + 64);
     for (uint32_t i = 0; i < pages; ++i) {
         noc_async_read(list.get_noc_addr(channel * pages + i), table + i * 4096, 4096);
@@ -105,17 +110,17 @@ void kernel_main() {
         if (pending) {
             publish(pending);
         }
-        const uint32_t gate = get_arg_val<uint32_t>(6);
+        const uint32_t gate = get_arg_val<uint32_t>(RT_GATE_XY);
         noc_semaphore_inc(get_noc_addr(gate & 255, gate >> 8, cnt + 9 * 64), 1);
         noc_async_atomic_barrier();
     }
     noc_semaphore_wait_min(w(cnt), epoch + waves);
     *w(cnt + 64) = epoch + waves;
 #else
-    const uint32_t peer = get_arg_val<uint32_t>(4), mesh = get_arg_val<uint32_t>(5);
-    const uint32_t gate = get_arg_val<uint32_t>(6);
+    const uint32_t peer = get_arg_val<uint32_t>(RT_PEER_CHIP), mesh = get_arg_val<uint32_t>(RT_MESH_ID);
+    const uint32_t gate = get_arg_val<uint32_t>(RT_GATE_XY);
     const uint64_t ack = get_noc_addr(gate & 255, gate >> 8, cnt + (channel + 1) * 64);
-    size_t arg = 7 + TREE_CORES + 1;
+    size_t arg = RT_BANKS + TREE_CORES + 1;
     const uint32_t epoch = *w(cnt + 192);
     *w(cnt + 192) = epoch + waves;
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg);
@@ -130,7 +135,7 @@ void kernel_main() {
     }
     // Unlike DRAM, the receive scratch is reused by the preceding expert
     // program. Both endpoints have to enter this program before first use.
-    const uint32_t reverse = get_arg_val<uint32_t>(7 + TREE_CORES);
+    const uint32_t reverse = get_arg_val<uint32_t>(RT_BANKS + TREE_CORES);
     const uint32_t launch = *w(cnt + 320) + 1;
     *w(cnt + 320) = launch;
     const uint64_t ready = get_noc_addr(reverse & 255, reverse >> 8, cnt + 256);

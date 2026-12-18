@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Same scalar-broadcast accumulation as EP8, on the vertical port worker.
+// Arguments: kernel_args.REDUCE_Y_CT (CT_COUNTER, CT_BUF, CT_PAGES, CT_WAVES: reverse_tree.cpp's first four).
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/bcast.h"
@@ -60,8 +61,8 @@ static inline void accumulate_tile(uint32_t q, bool upstream) { product(q, upstr
 
 // Same arithmetic as the vertical relay. One result per outgoing tree edge.
 void kernel_main() {
-    constexpr uint32_t cnt = get_compile_time_arg_val(0), table = get_compile_time_arg_val(1) + 4096,
-                       waves = get_compile_time_arg_val(3);
+    constexpr uint32_t cnt = get_compile_time_arg_val(CT_COUNTER), table = get_compile_time_arg_val(CT_BUF) + 4096,
+                       waves = get_compile_time_arg_val(CT_WAVES);
     compute_kernel_hw_startup(0, 1, 16);
     mul_bcast_scalar_init(0, 1);
     init_tile_product();

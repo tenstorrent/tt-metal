@@ -8,7 +8,8 @@
 // the hub, which multicasts whole h rows into every cluster core's h ring), then the down of the previous row over
 // the whole h row (h ring CB 2, KTD tiles) -> pack-untilized into CB 17 (32 rows x DC * 32 columns, row after row)
 // for the NCRISC's row writes. The down lags one row (the h ring holds NS rows).
-// RT: 0 stamps, 1 rows. CT: 0 KT, 1 NPAIR, 2 BK, 3 KTD, 4 DC.
+// Arguments: kernel_args.WSH_COMPUTE_CT / WSH_COMPUTE_RT. RT: RT_STAMPS stamps, RT_ROWS rows. CT: CT_KT KT, CT_NPAIR
+// NPAIR, CT_BK BK, CT_KTD KTD, CT_DC DC.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -29,11 +30,11 @@ constexpr uint32_t wd_cb = tt::CBIndex::c_3;
 constexpr uint32_t h_cb = tt::CBIndex::c_16;
 constexpr uint32_t y_cb = tt::CBIndex::c_17;
 
-constexpr uint32_t kt = get_compile_time_arg_val(0);
-constexpr uint32_t npair = get_compile_time_arg_val(1);
-constexpr uint32_t BK = get_compile_time_arg_val(2);
-constexpr uint32_t ktd = get_compile_time_arg_val(3);
-constexpr uint32_t DC = get_compile_time_arg_val(4);
+constexpr uint32_t kt = get_compile_time_arg_val(CT_KT);
+constexpr uint32_t npair = get_compile_time_arg_val(CT_NPAIR);
+constexpr uint32_t BK = get_compile_time_arg_val(CT_BK);
+constexpr uint32_t ktd = get_compile_time_arg_val(CT_KTD);
+constexpr uint32_t DC = get_compile_time_arg_val(CT_DC);
 constexpr uint32_t gw = 2 * npair;
 constexpr uint32_t NB = kt / BK;  // x blocks a row
 static_assert(kt % BK == 0 && gw <= 4 && DC <= 4);
@@ -79,8 +80,9 @@ FORCE_INLINE void down_row() {
 }
 
 void kernel_main() {
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(0));
-    const uint32_t rows = get_arg_val<uint32_t>(1);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
+    const uint32_t rows = get_arg_val<uint32_t>(RT_ROWS);
     compute_kernel_hw_startup<SrcOrder::Reverse>(xr_cb, w_cb, h_cb);
     // DEST's untilize read remap on for the whole kernel: the down's pack-untilize needs it, the other packs work
     // with it on, and toggling it syncs the Tensix pipeline

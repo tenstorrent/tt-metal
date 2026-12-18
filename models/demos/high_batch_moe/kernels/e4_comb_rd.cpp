@@ -8,20 +8,22 @@
 // run, per pair j < count: O row base + j into a CB 0 slot of 4 tiles (the row's H bf16 contiguous; the slot's last
 // bytes zero, written once) and the gate weight as bf16 at element 0 of a CB 1 scalar tile (its other elements zero).
 // Up to NBUF rows in flight (transaction id 1 + slot), retired in order.
-// CT: 0 NBUF, 1 tab (L1), 2 tab flag (L1 word), 3 row bytes, 4 CB 1 bytes, then TensorAccessorArgs(runs), (O).
+// Arguments: kernel_args.E4_COMB_RD_CT / E4_COMB_RD_RT.
+//   CT_NBUF, CT_TAB: tab (L1), CT_TAB_FLAG: tab flag (L1 word), CT_ROW_BYTES, CT_W_CB_BYTES: CB 1 bytes, CT_ACCESSORS:
+//   TensorAccessorArgs(runs), (O).
 // E4_OEAST (EP4Cfg.oeast): O row d at page (d >> 2) 8 + 4 + (d & 3) (ws_lane5.oeast_row). E4_OSIDE (EP4Cfg.oside): at
-// (d >> 2) 8 + 4 side + (d & 3), side the bit of the pair's local expert (run record word 16 + j) in RT 5-9; E4_OSIDE 2
-// at (d / 3) 8 + 4 side + 1 + d % 3.
-// RT: 0 runs addr, 1 O addr, 2 a, 3 nt, 4 stamps (5 reads wait cycles, 6 CB space wait cycles, 61 run table in, 60
+// (d >> 2) 8 + 4 side + (d & 3), side the bit of the pair's local expert (run record word 16 + j) in RT_SIDES (5
+// words); E4_OSIDE 2 at (d / 3) 8 + 4 side + 1 + d % 3. RT_RUNS_ADDR, RT_O_ADDR, RT_A: a, RT_NT: nt, RT_STAMPS: stamps
+// (5 reads wait cycles, 6 CB space wait cycles, 61 run table in, 60
 //     last O row landed, 55 barrier passed). E4_TBAR (L1 address of the barrier words, E4_TBAR_XY its core,
 //     E4_TBAR_N the adders): no O read before every adder's run table is in.
-// E4_RELAY (ring reduce; E4_R_ADDR the relay rows R, E4_RCNT 4 counters 16 B apart, E4_TX; RT 10 CS, 11 the adder
-// index (E4_LSEL's link); CT TensorAccessorArgs(R) after O's): a run with word 28 set has its last row (gate weight 1.0
-// from the lists) from R page side TX + t, side 0 if home == CS + 1, once counter (side, link) passes the relay rows
-// read so far from it (the source's port raises it per batch, after the writes are acknowledged). At the end each
-// counter goes back by what this launch read (stamps 9: cycles blocked on a counter). The router writes R on NOC1; read
-// on NOC0 a page can come back old, so R pages are row + 64 B and each relayed row comes with its tag, checked once
-// landed (a stale page is read again, stamps 10 counts them) and then poisoned in R (knob rnoc 1 instead runs this
+// E4_RELAY (ring reduce; E4_R_ADDR the relay rows R, E4_RCNT 4 counters 16 B apart, E4_TX; RT_CS: CS, RT_ME: the adder
+// index (E4_LSEL's link); CT_ACCESSORS: TensorAccessorArgs(R) after O's): a run with word 28 set has its last row (gate
+// weight 1.0 from the lists) from R page side TX + t, side 0 if home == CS + 1, once counter (side, link) passes the
+// relay rows read so far from it (the source's port raises it per batch, after the writes are acknowledged). At the end
+// each counter goes back by what this launch read (stamps 9: cycles blocked on a counter). The router writes R on NOC1;
+// read on NOC0 a page can come back old, so R pages are row + 64 B and each relayed row comes with its tag, checked
+// once landed (a stale page is read again, stamps 10 counts them) and then poisoned in R (knob rnoc 1 instead runs this
 // kernel on NOC1).
 #include "api/dataflow/dataflow_api.h"
 
@@ -37,18 +39,18 @@ FORCE_INLINE void zero_l1(uint32_t addr, uint32_t bytes) {
 }
 
 void kernel_main() {
-    constexpr uint32_t NBUF = get_compile_time_arg_val(0);
-    constexpr uint32_t tab = get_compile_time_arg_val(1);
-    constexpr uint32_t tab_flag = get_compile_time_arg_val(2);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(3);
-    constexpr uint32_t w_cb_bytes = get_compile_time_arg_val(4);
-    constexpr auto rargs = TensorAccessorArgs<5>();
+    constexpr uint32_t NBUF = get_compile_time_arg_val(CT_NBUF);
+    constexpr uint32_t tab = get_compile_time_arg_val(CT_TAB);
+    constexpr uint32_t tab_flag = get_compile_time_arg_val(CT_TAB_FLAG);
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(CT_ROW_BYTES);
+    constexpr uint32_t w_cb_bytes = get_compile_time_arg_val(CT_W_CB_BYTES);
+    constexpr auto rargs = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto oargs = TensorAccessorArgs<rargs.next_compile_time_args_offset()>();
 #if E4_RELAY
     constexpr auto qargs = TensorAccessorArgs<oargs.next_compile_time_args_offset()>();
-    const auto qs = TensorAccessor(qargs, E4_R_ADDR, get_compile_time_arg_val(3) + 64);
+    const auto qs = TensorAccessor(qargs, E4_R_ADDR, get_compile_time_arg_val(CT_ROW_BYTES) + 64);
     uint32_t n_stale = 0;
-    const uint32_t CS = get_arg_val<uint32_t>(10), me = get_arg_val<uint32_t>(11);
+    const uint32_t CS = get_arg_val<uint32_t>(RT_CS), me = get_arg_val<uint32_t>(RT_ME);
     volatile tt_l1_ptr uint32_t* rcnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(E4_RCNT);
     uint32_t used[16] = {};
     // (a relay row's counter (side, link) and R page; the source's link choice, e4_comb_wr.cpp rel_lk)
@@ -65,13 +67,14 @@ void kernel_main() {
     constexpr uint32_t TPR = 4, tile_bytes = 2048, unit_bytes = TPR * tile_bytes;
     static_assert(row_bytes <= unit_bytes && NBUF >= 1 && NBUF < 16);
 
-    const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(0), 128);
-    const auto os = TensorAccessor(oargs, get_arg_val<uint32_t>(1), row_bytes);
-    const uint32_t a = get_arg_val<uint32_t>(2), nt = get_arg_val<uint32_t>(3);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(4));
+    const auto rs = TensorAccessor(rargs, get_arg_val<uint32_t>(RT_RUNS_ADDR), 128);
+    const auto os = TensorAccessor(oargs, get_arg_val<uint32_t>(RT_O_ADDR), row_bytes);
+    const uint32_t a = get_arg_val<uint32_t>(RT_A), nt = get_arg_val<uint32_t>(RT_NT);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
     uint32_t smask[5];
     for (uint32_t i = 0; i < 5; ++i) {
-        smask[i] = get_arg_val<uint32_t>(5 + i);
+        smask[i] = get_arg_val<uint32_t>(RT_SIDES + i);
     }
     const uint32_t rows_base = get_write_ptr(rows_cb), w_base = get_write_ptr(w_cb);
     for (uint32_t u = 0; u < NBUF; ++u) {

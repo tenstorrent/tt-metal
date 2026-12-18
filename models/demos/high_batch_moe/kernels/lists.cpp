@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // One parser per source, one list builder per expert. Bounded storage with a per-worker overflow report.
+// Arguments: kernel_args.LISTS_CT / LISTS_RT. CT_T, CT_TX, CT_SP, CT_M, CT_SCRATCH (B, L1), CT_ACCESSORS: the
+// TensorAccessorArgs of the RT tensors in order. RT_GRP .. RT_GATES, RT_META, RT_LOOKUP, RT_STATUS: tensor addresses,
+// RT_ME, RT_CHIP, RT_CORES + k: core k's NoC x | y << 8 (PAR + N cores; the later fields are + PAR + N).
 #include "api/dataflow/dataflow_api.h"
 void kernel_main() {
-    constexpr uint32_t T = get_compile_time_arg_val(0), TX = get_compile_time_arg_val(1);
-    constexpr uint32_t SP = get_compile_time_arg_val(2), M = get_compile_time_arg_val(3);
-    constexpr uint32_t B = get_compile_time_arg_val(4), R = 7680, E = 20, K = 12, N = 32;
+    constexpr uint32_t T = get_compile_time_arg_val(CT_T), TX = get_compile_time_arg_val(CT_TX);
+    constexpr uint32_t SP = get_compile_time_arg_val(CT_SP), M = get_compile_time_arg_val(CT_M);
+    constexpr uint32_t B = get_compile_time_arg_val(CT_SCRATCH), R = 7680, E = 20, K = 12, N = 32;
     constexpr uint32_t CAP = TX / 4 + 16, STR = CAP * 8 + 64;
-    constexpr auto a = TensorAccessorArgs<5>();
+    constexpr auto a = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
     constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
     constexpr auto d = TensorAccessorArgs<c.next_compile_time_args_offset()>();
@@ -14,18 +17,18 @@ void kernel_main() {
     constexpr auto f = TensorAccessorArgs<e.next_compile_time_args_offset()>();
     constexpr auto g = TensorAccessorArgs<f.next_compile_time_args_offset()>();
     constexpr auto h = TensorAccessorArgs<g.next_compile_time_args_offset()>();
-    const auto grp = TensorAccessor(a, get_arg_val<uint32_t>(0), 4096);
-    const auto x = TensorAccessor(b, get_arg_val<uint32_t>(1), R);
-    const auto xb = TensorAccessor(c, get_arg_val<uint32_t>(2), R);
-    const auto ids = TensorAccessor(d, get_arg_val<uint32_t>(3), M * 4);
-    const auto dst = TensorAccessor(e, get_arg_val<uint32_t>(4), M * 4);
-    const auto cnt = TensorAccessor(f, get_arg_val<uint32_t>(5), E * 4);
-    const auto back = TensorAccessor(g, get_arg_val<uint32_t>(6), (TX + 16) * 4);
-    const auto gates = TensorAccessor(h, get_arg_val<uint32_t>(7), 64);
-    const uint32_t me = get_arg_val<uint32_t>(8), chip = get_arg_val<uint32_t>(9);
+    const auto grp = TensorAccessor(a, get_arg_val<uint32_t>(RT_GRP), 4096);
+    const auto x = TensorAccessor(b, get_arg_val<uint32_t>(RT_X), R);
+    const auto xb = TensorAccessor(c, get_arg_val<uint32_t>(RT_XB), R);
+    const auto ids = TensorAccessor(d, get_arg_val<uint32_t>(RT_IDS), M * 4);
+    const auto dst = TensorAccessor(e, get_arg_val<uint32_t>(RT_DST), M * 4);
+    const auto cnt = TensorAccessor(f, get_arg_val<uint32_t>(RT_CNT), E * 4);
+    const auto back = TensorAccessor(g, get_arg_val<uint32_t>(RT_BACK), (TX + 16) * 4);
+    const auto gates = TensorAccessor(h, get_arg_val<uint32_t>(RT_GATES), 64);
+    const uint32_t me = get_arg_val<uint32_t>(RT_ME), chip = get_arg_val<uint32_t>(RT_CHIP);
     auto ptr = [](uint32_t addr) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr); };
     auto remote = [](uint32_t who, uint32_t addr) {
-        const uint32_t xy = get_arg_val<uint32_t>(10 + who);
+        const uint32_t xy = get_arg_val<uint32_t>(RT_CORES + who);
         return get_noc_addr(xy & 255, xy >> 8, addr);
     };
     auto row = [](uint32_t src, uint32_t t) { return (t / SP * N + src) * SP + t % SP; };
@@ -54,10 +57,10 @@ void kernel_main() {
     };
     constexpr auto ma = TensorAccessorArgs<h.next_compile_time_args_offset()>();
     constexpr auto la = TensorAccessorArgs<ma.next_compile_time_args_offset()>();
-    const auto lists = TensorAccessor(ma, get_arg_val<uint32_t>(10 + PAR + N), 4096);
-    const auto lut = TensorAccessor(la, get_arg_val<uint32_t>(11 + PAR + N), 4096);
+    const auto lists = TensorAccessor(ma, get_arg_val<uint32_t>(RT_META + PAR + N), 4096);
+    const auto lut = TensorAccessor(la, get_arg_val<uint32_t>(RT_LOOKUP + PAR + N), 4096);
     constexpr auto sa = TensorAccessorArgs<la.next_compile_time_args_offset()>();
-    const auto status = TensorAccessor(sa, get_arg_val<uint32_t>(12 + PAR + N), 64);
+    const auto status = TensorAccessor(sa, get_arg_val<uint32_t>(RT_STATUS + PAR + N), 64);
     // Fail closed on the host after replay. Finish the collective even when
     // a route does not fit, so other chips never wait on a missing peer.
     auto report = [&](uint32_t error) {

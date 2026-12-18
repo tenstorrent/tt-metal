@@ -16,14 +16,17 @@
 //        blocks XA .. of slot q % NXR of the owners' x rings + flag (XFLAGS2); CB 8 popped once acknowledged;
 //     QG: the gather - blocks XA .. of the row's 32 token rows (one read a token row) into CB 7, XW reads in flight.
 //   FEED_ROLE 1, compute: tilizes each row (CB 7 -> CB 8, W tiles).
-// Stamps (RT 16 / compute RT 1): 0 start, 1 x multicast cycles, 2 h multicast cycles, 3 rows ready but slot busy
-// (XCNT), 4 x rows issued, 5 h rows issued, 8 tilize start, 9 input waits, 10 output waits, 11 tilize end, 63 end.
-// CT (role 0): 0 NXR, 1 XA, 2 XB, 3 BK, 4 x tile bytes, 5 x ring, 6 XFLAGS2, 7 XCNT, 8 scratch, 9 KTD, 10 NS,
-//     11 h ring, 12 HFLAGS, 13 HCOLF, 14 HCRED, 15 HCNT, 16 h tile bytes, 17 counts (L1), 18 slot table (L1),
-//     19 lists (L1), 20 RMAX, 21 NEXP, 22 x row bytes, 23 XW, 24 table page bytes, then TensorAccessorArgs of x, the
-//     token lists, the counts, the tables. RT: 0 g, 1 the lane's experts, 2-6 the group's NoC columns, 7-11 its NoC
-//     rows, 12 x, 13 token lists, 14 counts, 15 tables, 16 stamps.
-// CT (role 1): 0 W, 1 counts (L1), 2 compute order (L1). RT: 0 the lane's experts, 1 stamps.
+// Stamps (RT_STAMPS / compute FT_RT_STAMPS): 0 start, 1 x multicast cycles, 2 h multicast cycles, 3 rows ready but slot
+// busy (XCNT), 4 x rows issued, 5 h rows issued, 8 tilize start, 9 input waits, 10 output waits, 11 tilize end, 63 end.
+// Arguments (role 0): kernel_args.FK_FEED_CT / FK_FEED_RT.
+//   CT: NXR, XA, XB, BK, XTILE (x tile bytes), XRING (x ring), XFLAGS2, XCNT, SCRATCH, KTD, NS, HRING (h ring),
+//     HFLAGS, HCOLF, HCRED, HCNT, HTILE (h tile bytes), COUNTS (counts, L1), TABLE (slot table, L1), LISTS (lists,
+//     L1), RMAX, NEXP, XROW (x row bytes), XW, TB (table page bytes), then from CT_ACCESSORS the TensorAccessorArgs
+//     of x, the token lists, the counts, the tables.
+//   RT: G (g), NEXP_G (the lane's experts), COLS (5) the group's NoC columns, ROWS (5) its NoC rows, X, LISTS (token
+//     lists), COUNTS, TABLES, STAMPS.
+// Arguments (role 1): kernel_args.FK_FEED_TILIZE_CT / FK_FEED_TILIZE_RT (prefixes FT_CT / FT_RT).
+//   CT: W, COUNTS (counts, L1), ORDER (compute order, L1). RT: NEXP_G (the lane's experts), STAMPS.
 #include <cstdint>
 #if FEED_ROLE == 1
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -40,12 +43,14 @@ FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISC
 
 #if FEED_ROLE == 1
 void kernel_main() {
-    constexpr uint32_t W = get_compile_time_arg_val(0);
-    constexpr uint32_t counts_l1 = get_compile_time_arg_val(1), order_l1 = get_compile_time_arg_val(2);
+    constexpr uint32_t W = get_compile_time_arg_val(FT_CT_W);
+    constexpr uint32_t counts_l1 = get_compile_time_arg_val(FT_CT_COUNTS),
+                       order_l1 = get_compile_time_arg_val(FT_CT_ORDER);
     volatile uint32_t* counts = reinterpret_cast<volatile uint32_t*>(counts_l1);
     volatile uint32_t* order = reinterpret_cast<volatile uint32_t*>(order_l1);
-    const uint32_t nexp_g = get_arg_val<uint32_t>(0);
-    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(1));
+    const uint32_t nexp_g = get_arg_val<uint32_t>(FT_RT_NEXP_G);
+    volatile tt_l1_ptr uint32_t* st =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(FT_RT_STAMPS));
     compute_kernel_hw_startup(xrm_cb, xst_cb);
     while (counts[0] == 0) {
     }
@@ -71,20 +76,20 @@ void kernel_main() {
 }
 #else
 void kernel_main() {
-    constexpr uint32_t NXR = get_compile_time_arg_val(0), XA = get_compile_time_arg_val(1);
-    constexpr uint32_t XB = get_compile_time_arg_val(2), BK = get_compile_time_arg_val(3);
-    constexpr uint32_t xtile = get_compile_time_arg_val(4), xring = get_compile_time_arg_val(5);
-    constexpr uint32_t xflags2 = get_compile_time_arg_val(6), xcnt = get_compile_time_arg_val(7);
-    constexpr uint32_t scr = get_compile_time_arg_val(8), KTD = get_compile_time_arg_val(9);
-    constexpr uint32_t NS = get_compile_time_arg_val(10), hring = get_compile_time_arg_val(11);
-    constexpr uint32_t hflags = get_compile_time_arg_val(12), hcolf = get_compile_time_arg_val(13);
-    constexpr uint32_t hcred = get_compile_time_arg_val(14), hcnt = get_compile_time_arg_val(15);
-    constexpr uint32_t htile = get_compile_time_arg_val(16), counts_l1 = get_compile_time_arg_val(17);
-    constexpr uint32_t table_l1 = get_compile_time_arg_val(18), idx_l1 = get_compile_time_arg_val(19);
-    constexpr uint32_t RMAX = get_compile_time_arg_val(20), NEXP = get_compile_time_arg_val(21);
-    constexpr uint32_t xrow = get_compile_time_arg_val(22), XW = get_compile_time_arg_val(23);
-    constexpr uint32_t TB = get_compile_time_arg_val(24);
-    constexpr auto xargs = TensorAccessorArgs<25>();
+    constexpr uint32_t NXR = get_compile_time_arg_val(CT_NXR), XA = get_compile_time_arg_val(CT_XA);
+    constexpr uint32_t XB = get_compile_time_arg_val(CT_XB), BK = get_compile_time_arg_val(CT_BK);
+    constexpr uint32_t xtile = get_compile_time_arg_val(CT_XTILE), xring = get_compile_time_arg_val(CT_XRING);
+    constexpr uint32_t xflags2 = get_compile_time_arg_val(CT_XFLAGS2), xcnt = get_compile_time_arg_val(CT_XCNT);
+    constexpr uint32_t scr = get_compile_time_arg_val(CT_SCRATCH), KTD = get_compile_time_arg_val(CT_KTD);
+    constexpr uint32_t NS = get_compile_time_arg_val(CT_NS), hring = get_compile_time_arg_val(CT_HRING);
+    constexpr uint32_t hflags = get_compile_time_arg_val(CT_HFLAGS), hcolf = get_compile_time_arg_val(CT_HCOLF);
+    constexpr uint32_t hcred = get_compile_time_arg_val(CT_HCRED), hcnt = get_compile_time_arg_val(CT_HCNT);
+    constexpr uint32_t htile = get_compile_time_arg_val(CT_HTILE), counts_l1 = get_compile_time_arg_val(CT_COUNTS);
+    constexpr uint32_t table_l1 = get_compile_time_arg_val(CT_TABLE), idx_l1 = get_compile_time_arg_val(CT_LISTS);
+    constexpr uint32_t RMAX = get_compile_time_arg_val(CT_RMAX), NEXP = get_compile_time_arg_val(CT_NEXP);
+    constexpr uint32_t xrow = get_compile_time_arg_val(CT_XROW), XW = get_compile_time_arg_val(CT_XW);
+    constexpr uint32_t TB = get_compile_time_arg_val(CT_TB);
+    constexpr auto xargs = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto iargs = TensorAccessorArgs<xargs.next_compile_time_args_offset()>();
     constexpr auto cargs = TensorAccessorArgs<iargs.next_compile_time_args_offset()>();
     constexpr auto targs = TensorAccessorArgs<cargs.next_compile_time_args_offset()>();
@@ -94,19 +99,19 @@ void kernel_main() {
     constexpr uint32_t GTRID = 15;
     auto Wd = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
 
-    const uint32_t g = get_arg_val<uint32_t>(0), nexp_g = get_arg_val<uint32_t>(1);
+    const uint32_t g = get_arg_val<uint32_t>(RT_G), nexp_g = get_arg_val<uint32_t>(RT_NEXP_G);
     uint32_t cx[NCOL], ry[NR];
     for (uint32_t i = 0; i < NCOL; ++i) {
-        cx[i] = get_arg_val<uint32_t>(2 + i);
+        cx[i] = get_arg_val<uint32_t>(RT_COLS + i);
     }
     for (uint32_t i = 0; i < NR; ++i) {
-        ry[i] = get_arg_val<uint32_t>(7 + i);
+        ry[i] = get_arg_val<uint32_t>(RT_ROWS + i);
     }
-    const auto xs = TensorAccessor(xargs, get_arg_val<uint32_t>(12), xrow);
-    const auto is = TensorAccessor(iargs, get_arg_val<uint32_t>(13), RMAX * 32 * 4);
-    const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(14), NEXP * 4);
-    const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(15), TB);
-    volatile tt_l1_ptr uint32_t* st = Wd(get_arg_val<uint32_t>(16));
+    const auto xs = TensorAccessor(xargs, get_arg_val<uint32_t>(RT_X), xrow);
+    const auto is = TensorAccessor(iargs, get_arg_val<uint32_t>(RT_LISTS), RMAX * 32 * 4);
+    const auto cs = TensorAccessor(cargs, get_arg_val<uint32_t>(RT_COUNTS), NEXP * 4);
+    const auto ts = TensorAccessor(targs, get_arg_val<uint32_t>(RT_TABLES), TB);
+    volatile tt_l1_ptr uint32_t* st = Wd(get_arg_val<uint32_t>(RT_STAMPS));
     st[0] = wall();
 
     volatile tt_l1_ptr uint32_t* counts = Wd(counts_l1);

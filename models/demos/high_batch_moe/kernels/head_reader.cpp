@@ -17,27 +17,30 @@
 //     The first relay write waits for the NCRISC's start barrier (semaphore 6): every core's relay flags cleared.
 // A pass of the loop: the next W_r^T piece (the first at once, the rest once my first x read is done), an x read if
 // CB 3 has room, a relay write if a tilized piece is ready and its slot granted.
-// RT: 0 x, 1 W_r^T, 2 id tiles (DRAM addresses), 3 the group's first row tile, 4 its row tiles, 5 c,
-//     6 stamps (0: start, 5: weights in; wall-clock cycles: 6 waiting for x reads, 7 waiting for relay slots),
-//     7 the hub's NoC x | y << 8.
-// CT: 0 KT, 1 BK, 2 EPC, 3 GS, 4 x row bytes, 5 NR (relay slots), 6 relay ring, 7 relay flags, 8 relay grant word,
-//     9 a scratch word (the relay flag's source), then TensorAccessorArgs of x, W_r^T, the id tiles.
+// Arguments: kernel_args.HEAD_READER_CT / HEAD_READER_RT.
+//   RT_X, RT_WRT, RT_IDS: x, W_r^T, id tiles (DRAM addresses), RT_FIRST_ROW_TILE: the group's first row tile,
+//     RT_ROW_TILES: its row tiles, RT_C: c,
+//     RT_STAMPS: stamps (0: start, 5: weights in; wall-clock cycles: 6 waiting for x reads, 7 waiting for relay slots),
+//     RT_HUB: the hub's NoC x | y << 8.
+//   CT_KT, CT_BK, CT_EPC, CT_GS, CT_X_ROW_BYTES: x row bytes, CT_NR: relay slots, CT_RELAY_RING: relay ring,
+//     CT_RELAY_FLAGS: relay flags, CT_RELAY_GRANT: relay grant word, CT_FLAG_SRC: a scratch word (the relay flag's
+//     source), then CT_ACCESSORS: TensorAccessorArgs of x, W_r^T, the id tiles.
 #include "api/dataflow/dataflow_api.h"
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
 void kernel_main() {
-    constexpr uint32_t KT = get_compile_time_arg_val(0);
-    constexpr uint32_t BK = get_compile_time_arg_val(1);
-    constexpr uint32_t EPC = get_compile_time_arg_val(2);
-    constexpr uint32_t GS = get_compile_time_arg_val(3);
-    constexpr uint32_t x_row_bytes = get_compile_time_arg_val(4);
-    constexpr uint32_t NR = get_compile_time_arg_val(5);
-    constexpr uint32_t relay_ring = get_compile_time_arg_val(6);
-    constexpr uint32_t relay_flags = get_compile_time_arg_val(7);
-    constexpr uint32_t relay_grant_addr = get_compile_time_arg_val(8);
-    constexpr uint32_t flag_src = get_compile_time_arg_val(9);
-    constexpr auto x_args = TensorAccessorArgs<10>();
+    constexpr uint32_t KT = get_compile_time_arg_val(CT_KT);
+    constexpr uint32_t BK = get_compile_time_arg_val(CT_BK);
+    constexpr uint32_t EPC = get_compile_time_arg_val(CT_EPC);
+    constexpr uint32_t GS = get_compile_time_arg_val(CT_GS);
+    constexpr uint32_t x_row_bytes = get_compile_time_arg_val(CT_X_ROW_BYTES);
+    constexpr uint32_t NR = get_compile_time_arg_val(CT_NR);
+    constexpr uint32_t relay_ring = get_compile_time_arg_val(CT_RELAY_RING);
+    constexpr uint32_t relay_flags = get_compile_time_arg_val(CT_RELAY_FLAGS);
+    constexpr uint32_t relay_grant_addr = get_compile_time_arg_val(CT_RELAY_GRANT);
+    constexpr uint32_t flag_src = get_compile_time_arg_val(CT_FLAG_SRC);
+    constexpr auto x_args = TensorAccessorArgs<CT_ACCESSORS>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto id_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
     constexpr uint32_t w_cb = tt::CBIndex::c_0, tilized_cb = tt::CBIndex::c_2, x_rows_cb = tt::CBIndex::c_3;
@@ -45,13 +48,14 @@ void kernel_main() {
     constexpr uint32_t NP = KT / BK, piece_bytes = BK * 64, tile_bytes = 2048;
     static_assert(KT % BK == 0);
 
-    const auto x_dram = TensorAccessor(x_args, get_arg_val<uint32_t>(0), x_row_bytes);
-    const auto w_dram = TensorAccessor(w_args, get_arg_val<uint32_t>(1), tile_bytes);
-    const auto id_dram = TensorAccessor(id_args, get_arg_val<uint32_t>(2), tile_bytes);
-    const uint32_t first_row_tile = get_arg_val<uint32_t>(3), n = get_arg_val<uint32_t>(4);
-    const uint32_t c = get_arg_val<uint32_t>(5);
-    volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(6));
-    const uint32_t hub = get_arg_val<uint32_t>(7), hub_x = hub & 0xFF, hub_y = hub >> 8;
+    const auto x_dram = TensorAccessor(x_args, get_arg_val<uint32_t>(RT_X), x_row_bytes);
+    const auto w_dram = TensorAccessor(w_args, get_arg_val<uint32_t>(RT_WRT), tile_bytes);
+    const auto id_dram = TensorAccessor(id_args, get_arg_val<uint32_t>(RT_IDS), tile_bytes);
+    const uint32_t first_row_tile = get_arg_val<uint32_t>(RT_FIRST_ROW_TILE), n = get_arg_val<uint32_t>(RT_ROW_TILES);
+    const uint32_t c = get_arg_val<uint32_t>(RT_C);
+    volatile tt_l1_ptr uint32_t* stamps =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(RT_STAMPS));
+    const uint32_t hub = get_arg_val<uint32_t>(RT_HUB), hub_x = hub & 0xFF, hub_y = hub >> 8;
     volatile tt_l1_ptr uint32_t* relay_grant = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(relay_grant_addr);
     stamps[0] = wall();
 

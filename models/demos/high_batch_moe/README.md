@@ -47,15 +47,6 @@ plan because the mapping to devices and the packet layout depend on the method a
 The two hybrid methods overlap dispatch with the shared expert and list building. A sub-device
 manager switch separates that work from the preceding router and following expert/combine
 trace. All methods use the same four 25-core groups for routed experts.
-
-`MoE(mesh, T, "WS", bits, striped=True)` selects one-way weight streaming over both links of each
-torus edge. Each of the two edge-disjoint cycles carries two compute groups, one per direction, and
-even and odd workers of a group receive their slices over different physical links. BFP4 also rotates
-incoming experts over all four weight slots. The expert-to-chip mapping differs from plain WS, so pack
-weights with the striped plan. On one 160 W Galaxy with uniform top-12 routing, striped BFP8 took
-46.4 ms per layer at 1M tokens against 54.3 ms for EP4WS8 and 70.6 ms for plain WS, and striped BFP4
-took 31.0 ms against 31.5 ms for plain WS. EP4WS8 remains faster with BFP8 at 588K tokens and below,
-and when each chip favours a different set of experts.
 Routed and shared experts use the same precision. BFP4 uses LoFi with BFP8 X/H multicast.
 BFP8 uses HiFi2 with BF16 X/H multicast. Partial return rows are BF16. The final sum accumulates in
 FP32 before packing to BF16.
@@ -89,6 +80,67 @@ Use `layer.forward(x)` for eager execution. Capture warms programs before record
 enqueues asynchronously on CQ0 without host routing or a host copy of the tokens. Keep buffers
 alive, serialize calls and avoid conflicting L1 allocations during the trace lifetime.
 Release traces before rebinding weights and before closing the mesh.
+
+## Code map
+
+| Module | What it builds |
+|---|---|
+| `layer.py` | `MoE`: picks the configs for a method and shape, owns the buffers, and runs the programs in order |
+| `tuning.py` | every shape-dependent knob (per-precision rings, special cases such as EP4WS8 BFP8 at 1M tokens): add rows here, not `if`s in `layer.py` |
+| `config.py` | the dataclasses (`LayerConfig`, `GroupConfig`, `StreamConfig`) and the chip layout (`GROUP_ORIGINS`, mux rows and columns, `DRAM_EAST_X`) |
+| `kernel_args.py` | the order of every kernel argument list, by name; the builders pack by name and the kernels read `CT_<NAME>` / `RT_<NAME>` |
+| `head.py`, `router.py` | the router: top-K, the per-expert token lists (WS), the route words (EP) |
+| `stream.py`, `schedule.py`, `weights.py` | the routed experts: weight streaming over the torus lanes, its static schedule, and the packed weight layout |
+| `shared.py` | the shared expert, and the fold that adds it and the routed rows into y |
+| `ep.py`, `tree.py` | expert parallel: dispatch, lists, combine (EP4WS8, EP8WS4) and the EP32 reduction tree |
+
+Kernel arguments: to add or move one, change its `Layout` in `kernel_args.py`, pack it by name in the builder, and read it
+by name in the kernel. `python3 kernel_args.py --check OLD/kernels` shows that a refactor kept every kernel reading the
+same slots.
+
+Shared L1: the shared expert's two rings are reused while it is idle, by the EP lists (`ep.check_lists_arena`) and by
+the fold's end ring (`shared.check_fold_ring`). `MoE()` runs both checks when it is built, so a config that does not
+fit fails there with the sizes, not on an assert deep in a builder.
+
+## Glossary
+
+Sizes (`config.LayerConfig`, `GroupConfig`, `ep.EPConfig`, `shared.SharedConfig`):
+
+| Name | Meaning |
+|---|---|
+| `T` | tokens a chip (`GroupConfig.T`: rows the chip's experts see, `C` x `TX` under EP) |
+| `TX` | `T` + 1 rounded up to 32: the x rows, the last ones zero (row `T` is the lists' pad) |
+| `H`, `I`, `IS` | hidden size, routed expert inner size, shared expert inner size |
+| `nexp`, `K` | routed experts (on this chip's group under EP), routed experts a token (top-K) |
+| `G`, `GC` | expert groups a chip (lanes of the stream), cores a group (`NR` x `NCOL` = 5 x 5) |
+| `KT`, `HT`, `KTD` | H in tiles (K of gate/up, N of down), IS in tiles (K of the shared down) |
+| `PAIRS` | inner-size tiles: one gate/up column pair each |
+| `MMAX`, `RMAX`, `RS` | most rows an expert takes, in rows and in row tiles; an expert's token-list width |
+| `C` | chips that share one copy of the experts (1 WS, 4 EP4WS8, 8 EP8WS4, 32 EP32) |
+| `EPC` | experts a chip owns under EP (`nexp / C`) |
+| `SP`, `KP` | dispatch piece (tokens a call) and the number of pieces |
+| `CAP`, `EPO` | the lists' record capacity and experts an owner core sorts (`ep.LISTS_CAP`, `LISTS_EPO`) |
+| `S`, `KSH` | result rows a token, and the row the shared expert writes |
+
+Rings and staging (L1, in slots):
+
+| Name | Meaning |
+|---|---|
+| `NS` | h ring rows (routed: `GroupConfig.NS`; shared: `SharedConfig.NS`) |
+| `NX`, `BK` | shared x ring blocks, K tiles a block |
+| `CHT` | tiles a weight packet on the fabric (20 BFP4, 10 BFP8) |
+| `NL` | logical lanes a cycle edge and direction |
+| `slots`, `keep` | the weight slots of a core and the experts each takes; slots an owner leaves free when it injects |
+| `fk_*` | full-K stream knobs: `fk_x_ring` x ring rows, `fk_xst` tilized x staging, `fk_tl` tilizers, `fk_t4` row-4 tilizers and `fk_t4_reads` their reads in flight, `fk_feed` a spare core that feeds x (`fk_feed_*` its staging and reads), `hub_x` the x hub reads K blocks itself |
+
+Placement:
+
+| Name | Meaning |
+|---|---|
+| `origins` | top-left core of each group (`config.GROUP_ORIGINS`) |
+| `mux_cols`, `mux_rows` | column and rows of each group's fabric muxes |
+| `oside` | EP-4's result layout: which DRAM side a core writes (its half: `config.east_half`) |
+| `striped` | WS with each lane's slices split across both links of an edge (the same method, another link layout) |
 
 ## Capacity and validation
 
