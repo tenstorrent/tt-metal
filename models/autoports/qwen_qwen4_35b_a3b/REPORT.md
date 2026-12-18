@@ -380,3 +380,7 @@
   - MoE batch invariance: cause found (union routing list → which core sums a row's expert and in what order
     depends on the other rows). A fixed expert→core map fixes it (0/32 rows differ) but costs +2.2 % of the B=32 step
     (load imbalance); a popularity-balanced fixed map is being built (target ≤ 1 %).
+- 20:40 served root HEAD 2bb5d16cddd validated (chip-1 prefill fix, post-capture allocation fix, resident HC blob):
+  decode B=1 11.66 ms traced / 11.95 ms served loop, B=32 40.83 / 37.45 ms; tracker clean; tokenization parity 0
+  mismatches. **128/128: TTFT 0.172 s, 11.77 ms/token = 85.0 tok/s/user** (decode half at COMPLETE ≥ 84.8; TTFT
+  FUNCTIONAL, COMPLETE needs ≤ 125 ms). Cold TTFT 2048 → 0.863 s, 8192 → 3.26 s. deepswe-short queued on this root.
