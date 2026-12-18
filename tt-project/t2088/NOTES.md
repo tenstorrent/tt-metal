@@ -161,3 +161,11 @@ blx04 reason: the HyperFlow 8 weights, job 432's inputs, job 494's controls and 
 5. Box hours: check `bin/fasth3-box-hours` has job 499 (chainlib may book it), else add it.
 6. Remove the reader folder (the ledger's undo), `ttp machines change close 11699`.
 7. State here, tp-commit, `tp-commit --check`, result.json: `message` (the chat answer), `cells`, `no_push`.
+
+## Result (18:55 PST 12-17)
+Job 499 done, all 15 clips. Stop check passes (J 0.04, P 0.75, Q4 0.64, frames equal to job 494's). Likeness s42/43/44:
+Q4 0.64/0.36/0.64 (job 494); R1 0.60/0.46/0.18; R2 0.45/0.51/0.14; R3 0.39/0.33/0.17; R1m s42 0.63; Q2 s44 0.22; Q5 s44 0.13.
+First speaker's line keeps the voice (0.69-0.77) in 8 of 10 R clips, second speaker's line is another voice (0.02-0.14) in 9 of 10.
+No single change reproduces J's loss; combination not separated. Frames looked at (sheets in s4/look): fine, sign 'Home & Ganden' as baseline.
+FIRST and ROWS notes sent; milestone hf8-prompt-split-rows receipted; reader folder removed, ledger #11699 closed.
+Proposal only: read job 494's Q3 clips per line on CPU (no new job) to see whether Q3's first speaker also loses; then, if wanted, one job with all three changes.
