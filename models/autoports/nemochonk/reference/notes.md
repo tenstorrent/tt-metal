@@ -39,3 +39,15 @@ Collect full pre-sampling served logits with positions on these exact input_ids 
 Planning the 1M stream and the short-score utility took approximately 0.09 agent h across 01:18–01:33 UTC, excluding overlapping GDP kernel work. Compared with the corresponding unchunked short goldens, chunks of 1, 2 and 62 positions through mixers 0, 5 and 7 yielded maximum relative L2 error 2.36e-7. The DSA path on 2181 tokens split into [1048,951,122,60] produced matching sparse index sets and relative L2 error 1.18e-7. A validation invocation during pre-commit temporarily saw the previous version of fp32.py and lacked the Carry class. Validation passed after the commit hook restored the working copy.
 
 At half the full context length, a probe of 512 query rows took 1.812, 1.764 and 1.696 s for indexer groups of 64, 128 and 256. At group size 256 that projects to 7.72 h for the eight sparse layers. The sparse MQA step took 0.480 s for those query rows, projecting to 2.19 h. Including the GDP blocks and feed-forwards, estimated total is ~16 h wall. The 1M run started 01:33:26 UTC on eight CPU threads at nice 10 with a 48 GiB headroom check per chunk.
+
+## GDP projection sensitivity
+
+The short CPU-only tests below use the same reference arithmetic after rounding the chosen matrices to BFP8_B. Run `python precision.py` from this directory for all GDP input projections. Add `--both` for the output matrices as well, or `--first 7` to preserve the first three GDP layers. The 16-value groups span output channels and place the beta, decay and gate weights in shared groups as in the packed DRAM layout. These are estimates against the original fp32 reference. Changes to TT precision still require separate device and service checks.
+
+| BFP8_B weights | Masked count | KL mean | KL p95 | Top-1 | Generation time |
+|---|---:|---:|---:|---:|---:|
+| Both projections | 482 | 0.0059715 | 0.0062816 | 98.13% | 132.32 s |
+| Input projection | 482 | 0.0010663 | 0.0032503 | 98.34% | 119.60 s |
+| Input from mixer 7 | 482 | 0.0008206 | 0.0025130 | 98.96% | 142.18 s |
+
+Two positions (214 and 49) contributed about 77% of total KL in the both-projections trial. The up-only option reduces the weight traffic by nearly as much and leaves more precision margin. The first two trials used a local wrapper around the reference GDP function. The saved equivalent Checkpoint subclass ran the third. Estimated planning time was 0.1 h and elapsed agent time through the three CPU trials was 0.14 h, overlapping decoder work. Each trial ran with two CPU threads while the 1M stream continued.

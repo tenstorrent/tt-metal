@@ -55,6 +55,13 @@ void kernel_main() {
         cb_push_back(COMBINE, 1);
     }
 
+#ifdef TP_INDEX
+    static_assert(batch == 1 && GROUPS == 1);
+    // The extra fabric worker publishes its rank during projection.
+    wait_for(TP_RANK, 1);
+    invalidate_l1_cache();
+    const auto rank = words(get_semaphore(TP_RANK))[0] - 1;
+#endif
     static_assert(batch % GROUPS == 0);
     for (uint32_t t = 0; t < batch / GROUPS; ++t) {
         const auto b = t * GROUPS + group;
@@ -110,6 +117,16 @@ void kernel_main() {
         cb_reserve_back(INFO, 1);
         const auto info = get_write_ptr(INFO);
         words(info)[0] = count;
+        uint32_t origin = 0;
+        uint32_t span = count;
+#ifdef TP_INDEX
+        if (count >= TP_MINIMUM) {
+            origin = boundary(count, rank);
+            span = boundary(count, rank + 1) - origin;
+        }
+        words(info)[1] = origin;
+        words(info)[2] = span;
+#endif
         if (count > TOPK) {
             cb_reserve_back(IQ_RM, 4);
             const auto iq = get_write_ptr(IQ_RM);
@@ -124,8 +141,8 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(IQ_RM, 4);
-            const auto begin = stripe_start(count, id);
-            const auto end = stripe_start(count, id + 1);
+            const auto begin = origin + stripe_start(span, id);
+            const auto end = origin + stripe_start(span, id + 1);
             for (uint32_t i = begin; i < end; i += 32) {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);

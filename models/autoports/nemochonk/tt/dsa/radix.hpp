@@ -90,7 +90,7 @@ inline void clear_histogram(uint32_t buf) {
 // Compact the strictly winning positions and a stable prefix of exact ties
 // directly into destination workers' 32-index gather vectors.
 inline void distribute(
-    uint32_t id, uint32_t buf, Epoch& epoch, uint32_t wins, uint32_t tied, uint32_t take, uint32_t count) {
+    uint32_t id, uint32_t buf, Epoch& epoch, uint32_t wins, uint32_t tied, uint32_t take, uint32_t count, bool share) {
     words(buf)[0] = wins;
     words(buf)[1] = tied;
     const uint32_t counts = buf + 1024;
@@ -116,38 +116,59 @@ inline void distribute(
     // Keep source and destination aligned even for a partial first packet.
     const auto src = buf + 12288 + (offset % 16) * 4;
     auto winner = [&](uint32_t i) { return i < wins ? words(buf + 4096)[i] : words(buf + 24576)[2 * (i - wins) + 1]; };
-    if constexpr (GROUPS == 1) {
+#ifdef TP_INDEX
+    if (share) {
+        // Keep the ordered key alongside the absolute position. Each
+        // worker receives exactly 32 of its chip's local winners.
+        const auto block = get_write_ptr(TP_BUFFER);
+        const auto staging = block + 4096 + (offset % 8) * 8;
         for (uint32_t i = 0; i < n; ++i) {
-            words(src)[i] = winner(i);
+            const auto key = i < wins ? words(block + 22528)[i] : words(buf + 24576)[2 * (i - wins)];
+            words(staging)[2 * i] = key;
+            words(staging)[2 * i + 1] = winner(i);
         }
-    } else {
-        // Stable partition by original worker. Within each stripe higher
-        // radix digits appear first, followed by the kept ties. Preserving
-        // this order also preserves all 64 softmax and PV partials.
-        const auto tiles = (count + 31) / 32;
-        auto stripe = [&](uint32_t j) { return (tiles * (id * 4 + j) / 64) * 32; };
-        const auto b = stripe(1), c = stripe(2), d = stripe(3);
-        auto owner = [&](uint32_t token) { return (token >= b) + (token >= c) + (token >= d); };
-        uint32_t cursor[4] = {};
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto x = owner(winner(i));
-            if (x < 3) {
-                cursor[x + 1]++;
+        for (uint32_t i = 0; i < n;) {
+            const auto j = offset + i;
+            const uint32_t chunk = n - i < 32 - j % 32 ? n - i : 32 - j % 32;
+            noc_async_write(staging + 8 * i, at(peer(j / 32), block + (j % 32) * 8), chunk * 8);
+            i += chunk;
+        }
+    } else
+#endif
+    {
+        if constexpr (GROUPS == 1) {
+            for (uint32_t i = 0; i < n; ++i) {
+                words(src)[i] = winner(i);
+            }
+        } else {
+            // Stable partition by original worker. Within each stripe higher
+            // radix digits appear first, followed by the kept ties. Preserving
+            // this order also preserves all 64 softmax and PV partials.
+            const auto tiles = (count + 31) / 32;
+            auto stripe = [&](uint32_t j) { return (tiles * (id * 4 + j) / 64) * 32; };
+            const auto b = stripe(1), c = stripe(2), d = stripe(3);
+            auto owner = [&](uint32_t token) { return (token >= b) + (token >= c) + (token >= d); };
+            uint32_t cursor[4] = {};
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto x = owner(winner(i));
+                if (x < 3) {
+                    cursor[x + 1]++;
+                }
+            }
+            cursor[2] += cursor[1];
+            cursor[3] += cursor[2];
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto token = winner(i);
+                words(src)[cursor[owner(token)]++] = token;
             }
         }
-        cursor[2] += cursor[1];
-        cursor[3] += cursor[2];
-        for (uint32_t i = 0; i < n; ++i) {
-            const auto token = winner(i);
-            words(src)[cursor[owner(token)]++] = token;
+        cb_reserve_back(SELECTED, 1);
+        for (uint32_t i = 0; i < n;) {
+            const auto j = offset + i;
+            const uint32_t chunk = n - i < ROWS - j % ROWS ? n - i : ROWS - j % ROWS;
+            noc_async_write(src + 4 * i, at(peer(j / ROWS), get_write_ptr(SELECTED) + (j % ROWS) * 4), chunk * 4);
+            i += chunk;
         }
-    }
-    cb_reserve_back(SELECTED, 1);
-    for (uint32_t i = 0; i < n;) {
-        const auto j = offset + i;
-        const uint32_t chunk = n - i < ROWS - j % ROWS ? n - i : ROWS - j % ROWS;
-        noc_async_write(src + 4 * i, at(peer(j / ROWS), get_write_ptr(SELECTED) + (j % ROWS) * 4), chunk * 4);
-        i += chunk;
     }
     noc_async_write_barrier();
     for (uint32_t i = 0; i < N; ++i) {
@@ -156,50 +177,16 @@ inline void distribute(
     noc_async_atomic_barrier();
     epoch.column += N;
     wait_for(9, epoch.column);
-    cb_push_back(SELECTED, 1);
+    if (!share) {
+        cb_push_back(SELECTED, 1);
+    }
 }
 
-inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user) {
-    const uint32_t start = stripe_start(count, id), tiles = stripe_tiles(count, id);
-    const uint32_t buf = get_write_ptr(RADIX);
+inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, bool share) {
+    const auto buf = get_write_ptr(RADIX);
     auto hist = words(buf);
     auto pairs = words(buf + 24576);
     auto out = words(buf + 4096);
-    uint32_t active = 0;
-    clear_histogram(buf);
-    for (uint32_t i = 0; i < tiles; ++i) {
-        cb_wait_front(RANK_SCORE, 1);
-        invalidate_l1_cache();
-        const auto data = words(get_read_ptr(RANK_SCORE));
-        const auto first = start + i * 32;
-        constexpr uint32_t pages = get_compile_time_arg_val(2);
-        const uint32_t n = count - first < 32 ? count - first : 32;
-        for (uint32_t c = 0; c < n; ++c) {
-#ifdef PACKED_INDEX
-            const auto j = n == 32 ? (c % 8) * 4 + c / 8 : c;
-#else
-            const auto j = c;
-#endif
-            const auto bits = data[(j / 16) * 256 + j % 16];
-            const auto key = ordered(bits);
-            const auto digit = first_digit(key);
-            hist[digit] = hist[digit] + 1;
-            pairs[2 * active] = key;
-            pairs[2 * active + 1] = first + c;
-            ++active;
-            if constexpr (pages > 0) {
-                words(buf + 3584)[c] = bits;
-            }
-        }
-        if constexpr (pages > 0) {
-            const auto debug = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(67), 128);
-            const auto dest = debug.get_noc_addr(user * pages + first / 32);
-            noc_async_write(buf + 3584, dest, 128);
-            noc_async_write_barrier();
-        }
-        cb_pop_front(RANK_SCORE, 1);
-    }
-
     uint32_t wins = 0;
     uint32_t take = TOPK;
 #ifdef WINDOW_INDEX
@@ -225,6 +212,11 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user) {
             const auto index = pairs[2 * i + 1];
             const auto digit = shift == 32 ? first_digit(key) : (key >> shift) & 63;
             if (digit > bin) {
+#ifdef TP_INDEX
+                if (share) {
+                    words(get_write_ptr(TP_BUFFER) + 22528)[wins] = key;
+                }
+#endif
                 out[wins++] = index;
             } else if (digit == bin) {
                 pairs[2 * keep] = key;
@@ -237,11 +229,72 @@ inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user) {
             }
         }
         if (done) {
-            distribute(id, buf, epoch, wins, keep, take, count);
+            distribute(id, buf, epoch, wins, keep, take, count, share);
             break;
         }
         active = keep;
         shift = next_shift;
     }
 }
+
+inline void topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, uint32_t origin, bool share) {
+    const uint32_t start = stripe_start(count, id), tiles = stripe_tiles(count, id);
+    const uint32_t buf = get_write_ptr(RADIX);
+    auto hist = words(buf);
+    auto pairs = words(buf + 24576);
+    uint32_t active = 0;
+    clear_histogram(buf);
+    for (uint32_t i = 0; i < tiles; ++i) {
+        cb_wait_front(RANK_SCORE, 1);
+        invalidate_l1_cache();
+        const auto data = words(get_read_ptr(RANK_SCORE));
+        const auto first = start + i * 32;
+        constexpr uint32_t pages = get_compile_time_arg_val(2);
+        const uint32_t n = count - first < 32 ? count - first : 32;
+        for (uint32_t c = 0; c < n; ++c) {
+#ifdef PACKED_INDEX
+            const auto j = n == 32 ? (c % 8) * 4 + c / 8 : c;
+#else
+            const auto j = c;
+#endif
+            const auto bits = data[(j / 16) * 256 + j % 16];
+            const auto key = ordered(bits);
+            const auto digit = first_digit(key);
+            hist[digit] = hist[digit] + 1;
+            pairs[2 * active] = key;
+            pairs[2 * active + 1] = origin + first + c;
+            ++active;
+            if constexpr (pages > 0) {
+                words(buf + 3584)[c] = bits;
+            }
+        }
+        if constexpr (pages > 0) {
+            const auto debug = TensorAccessor(TensorAccessorArgs<3>(), get_arg_val<uint32_t>(67), 128);
+            const auto dest = debug.get_noc_addr(user * pages + first / 32);
+            noc_async_write(buf + 3584, dest, 128);
+            noc_async_write_barrier();
+        }
+        cb_pop_front(RANK_SCORE, 1);
+    }
+
+    refine(id, count, epoch, active, share);
+}
+
+#ifdef TP_INDEX
+inline void merge_ranks(uint32_t id, Epoch& epoch) {
+    const auto buf = get_write_ptr(RADIX);
+    auto hist = words(buf);
+    auto pairs = words(buf + 24576);
+    const auto packet = words(get_write_ptr(TP_BUFFER) + 1024);
+    clear_histogram(buf);
+    for (uint32_t i = 0; i < 128; ++i) {
+        const auto key = packet[2 * i];
+        const auto digit = first_digit(key);
+        hist[digit] = hist[digit] + 1;
+        pairs[2 * i] = key;
+        pairs[2 * i + 1] = packet[2 * i + 1];
+    }
+    refine(id, 4 * TOPK, epoch, 128, false);
+}
+#endif
 }  // namespace dsa

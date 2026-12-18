@@ -5,6 +5,7 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
 
 void kernel_main() {
     constexpr auto up = get_compile_time_arg_val(0);
@@ -13,24 +14,33 @@ void kernel_main() {
     constexpr auto chunk = get_compile_time_arg_val(3);
     constexpr auto groups = get_compile_time_arg_val(4);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
+#ifndef NEMO_BFP_UP
     matmul_init(0, 1);
+#endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
         const uint32_t x = pass ? 2 : 0;
         const uint32_t y = pass ? 17 : 16;
         const uint32_t cols = pass ? down : up;
         const uint32_t kt = pass ? dk : 96;
+#ifdef NEMO_BFP_UP
+        const uint32_t weight = pass ? 19 : 1;
+        reconfig_data_format<SrcOrder::Reverse>(x, weight);
+        matmul_init(x, weight);
+#else
+        constexpr uint32_t weight = 1;
+#endif
         cb_wait_front(x, kt * groups);
         cb_reserve_back(y, cols * groups);
         for (uint32_t c = 0; c < cols; ++c) {
             tile_regs_acquire();
             for (uint32_t i = 0; i < kt; i += chunk) {
-                cb_wait_front(1, chunk);
+                cb_wait_front(weight, chunk);
                 for (uint32_t g = 0; g < groups; ++g) {
                     for (uint32_t k = 0; k < chunk; ++k) {
-                        matmul_tiles(x, 1, g * kt + i + k, k, g);
+                        matmul_tiles(x, weight, g * kt + i + k, k, g);
                     }
                 }
-                cb_pop_front(1, chunk);
+                cb_pop_front(weight, chunk);
             }
             tile_regs_commit();
             tile_regs_wait();

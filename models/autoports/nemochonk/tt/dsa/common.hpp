@@ -17,6 +17,12 @@ constexpr uint32_t GROUPS = 1;
 #endif
 constexpr uint32_t N = 64 / GROUPS, TOPK = 2048;
 constexpr uint32_t ROWS = 32 * GROUPS;
+constexpr uint32_t TP_BUFFER = 49, TP_RANK = 12, TP_READY = 13, TP_ARRIVED = 14;
+constexpr uint32_t TP_MINIMUM = 65536;
+
+constexpr uint32_t boundary(uint32_t count, uint32_t rank) {
+    return rank == 4 ? count : ((count + 31) / 32 * rank / 4) * 32;
+}
 
 // Split only on 32-token boundaries. Ties are ordered by worker, then by position.
 constexpr uint32_t stripe_start(uint32_t count, uint32_t id) { return ((count + 31) / 32 * id / N) * 32; }

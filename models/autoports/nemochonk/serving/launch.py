@@ -9,6 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ..tt.cache_size import CacheSize
+
 BASE = Path(__file__).resolve().parent
 ROOT = BASE.parents[3]
 SPEC = json.loads((BASE.parent / "run_spec.json").read_text())
@@ -16,9 +18,6 @@ NAME = SPEC["hf_model"]
 HF = Path(os.getenv("HF_HOME", Path(os.getenv("TT_METAL_HOME", ROOT)).parent / "hf"))
 DEFAULT_PATH = HF / "hub" / ("models--" + NAME.replace("/", "--")) / "snapshots" / SPEC["hf_revision"]
 ARCH = "NemoChonkForCausalLM"
-# 8 replicated attention layers × (512 KV + 128 index) BF16.
-# Leave headroom for user states, traces and prompt workspaces at >5 GiB KV.
-MAX_PREFIX_TOKENS = 524288
 TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 
@@ -48,8 +47,12 @@ def options(argv=None):
         args.kv_tokens = args.context
     if args.kv_tokens < args.context:
         parser.error("KV pool must fit at least one complete sequence")
-    if args.prefix_slots and (args.chunk < 32 or args.standin or args.kv_tokens > MAX_PREFIX_TOKENS):
-        parser.error("Prefix snapshots require the model, a chunk of at least 32 and at most 524288 KV tokens")
+    if args.prefix_slots and args.standin:
+        parser.error("Prefix snapshots require the full model")
+    try:
+        CacheSize(args.kv_tokens, args.users).check_prefix(args.prefix_slots, args.chunk)
+    except ValueError as exc:
+        parser.error(str(exc))
     return args
 
 

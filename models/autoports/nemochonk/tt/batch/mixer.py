@@ -49,12 +49,10 @@ def bind_mixer(layer, b, site, res, out, batch):
     down = 12 // layer.readers
     dk = stage.out_k
     chunk = math.gcd(dk, 96)
-    tiles = 96 * up + dk * down
-    rt, wt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    wt = ttnn.RuntimeArgs()
     for c, bank, r, vc in workers.assignments:
         idx = bank * layer.readers + r
         src = normalized if sparse and 16 <= idx < 22 else b.x
-        rt[c.x][c.y] = [layer.weights.buffer_address(), bank, vc, r * tiles * 2048]
         wt[c.x][c.y] = [
             idx,
             src.buffer_address(),
@@ -70,22 +68,16 @@ def bind_mixer(layer, b, site, res, out, batch):
         def activation(index, count):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
+        reader, wcbs = layer.weight_reader(workers, depth)
         cbs = [
             activation(0, 96),
-            workers._cb(1, BF16, 2048, chunk * depth),
+            *wcbs,
             activation(2, dk),
             activation(16, up),
             activation(17, down),
         ]
         if striped:
             cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
-        reader = ttnn.KernelDescriptor(
-            kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
-            core_ranges=workers.cores,
-            compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), depth],
-            runtime_args=rt,
-            config=ttnn.ReaderConfigDescriptor(),
-        )
         writer = ttnn.KernelDescriptor(
             kernel_source=str(gdp.HERE / "striped.cpp" if striped else HERE / "transport.cpp"),
             core_ranges=workers.cores,
@@ -99,6 +91,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
             runtime_args=[],
+            defines=[("NEMO_BFP_UP", "1")] if layer.bfp8 else [],
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)
@@ -108,7 +101,7 @@ def bind_mixer(layer, b, site, res, out, batch):
         )
 
     plan = b.sending_program(build, site, workers.cores, batch)
-    tensors = [res, layer.weights, layer.wide.gamma, *b.tensors(site), *state, mixed]
+    tensors = [res, *layer.projection_weights, layer.wide.gamma, *b.tensors(site), *state, mixed]
     if projected is not res:
         tensors.append(projected)
     tensors.append(out)

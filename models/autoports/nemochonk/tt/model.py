@@ -13,6 +13,7 @@ from .attention import Attention
 from .batch.dense import bind_dense
 from .batch.mixer import bind_mixer
 from .batch.wide import Boundary
+from .cache_size import BF16_SLOTS
 from .dense import BF16, Dense, Exchange, flat
 from .dsa import cache as dsa_cache
 from .mixer import GDP, Mixer
@@ -101,7 +102,7 @@ class Model:
 
         cache = {}
         slots = pages * block_size
-        compressed = slots > dsa_cache.BF16_SLOTS
+        compressed = slots > BF16_SLOTS
         print(f"DSA cache slots={slots} KV={'BFP8_B' if compressed else 'BF16'} index=BF16")
         for i, kind in enumerate(self.pattern):
             if kind == "*":

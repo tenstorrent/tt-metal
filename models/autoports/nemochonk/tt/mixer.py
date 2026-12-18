@@ -20,12 +20,13 @@ def packed_layouts(up, down, readers):
     def pack(w):
         return w.reshape(8, readers, -1, 32, w.shape[-1]).transpose(-1, -2).flatten(2, 3)
 
-    for a, b in zip(up, down):
-        wt = torch.cat((pack(a), pack(b)), dim=2)
+    for parts in zip(*(t for t in (up, down) if t is not None)):
+        wt = torch.cat([pack(w) for w in parts], dim=2)
         yield wt.reshape(8, -1, 32).transpose(0, 1).reshape(-1, 256)
 
 
 class GDP:
+    bfp8_from = None
     excluded = gdp.WORKERS
     out_k = 12
     in_width = 6 * 784
@@ -75,9 +76,52 @@ class Mixer(stream._BankStreamOp):
         self.padded = 32 * workers * self.cols
         assert 96 % workers == 0
         up = torch.nn.functional.pad(up, (0, 0, 0, self.padded - self.stage.in_width))
-        weights = list(packed_layouts(up, down, readers))
-        self.weights = stream.as_stream_tensor(mesh, weights, len(weights[0]), BF16, None)
+
+        def upload(a, b, dtype):
+            weights = list(packed_layouts(a, b, readers))
+            return stream.as_stream_tensor(mesh, weights, len(weights[0]), dtype, None)
+
+        self.bfp8 = stage is GDP and GDP.bfp8_from is not None and index >= GDP.bfp8_from
+        if self.bfp8:
+            self.weights = upload(up, None, ttnn.bfloat8_b)
+            self.projection_weights = [self.weights, upload(None, down, BF16)]
+        else:
+            self.weights = upload(up, down, BF16)
+            self.projection_weights = [self.weights]
         self.peers = coords(mesh, [a[0] for a in self.assignments])
+
+    def weight_reader(self, workers, depth, panels=1):
+        """Share decode weights and bank-local reads across both decode and prefill."""
+        up_tiles = 96 * self.cols
+        down_tiles = self.stage.out_k * (12 // self.readers)
+        chunk = math.gcd(96, self.stage.out_k)
+        rt = ttnn.RuntimeArgs()
+        if self.bfp8:
+            source = gdp.HERE / "projection" / "mixed_read.cpp"
+            args = [up_tiles, down_tiles, chunk, depth, panels]
+            cbs = [
+                workers._cb(1, ttnn.bfloat8_b, 1088, chunk * depth),
+                workers._cb(19, BF16, 2048, down_tiles),
+            ]
+        else:
+            source = stream.KERNEL_DIR / "stream_linear_reader.cpp"
+            args = [1, chunk, (up_tiles + down_tiles) // chunk, 2048, stream._page_bytes(chunk, 2048), depth]
+            cbs = [workers._cb(1, BF16, 2048, chunk * depth)]
+        for c, bank, r, vc in workers.assignments:
+            tail = (
+                [r, self.projection_weights[1].buffer_address()] if self.bfp8 else [r * (up_tiles + down_tiles) * 2048]
+            )
+            rt[c.x][c.y] = [self.weights.buffer_address(), bank, vc, *tail]
+        return (
+            ttnn.KernelDescriptor(
+                kernel_source=str(source),
+                core_ranges=workers.cores,
+                compile_time_args=args,
+                runtime_args=rt,
+                config=ttnn.ReaderConfigDescriptor(),
+            ),
+            cbs,
+        )
 
     def bind(self, b, site, res, out):
         x, update, partial, projected, mixed = b.scratch(
@@ -86,8 +130,6 @@ class Mixer(stream._BankStreamOp):
         down_cols = 12 // self.readers
         down_k = self.stage.out_k
         chunk = math.gcd(96, down_k)
-        tiles = 96 * self.cols + down_k * down_cols
-        rt = ttnn.RuntimeArgs()
         wt = ttnn.RuntimeArgs()
         indexer = isinstance(self.stage, Attention)
         depth = 4 if indexer else self.stage.depth
@@ -96,7 +138,6 @@ class Mixer(stream._BankStreamOp):
             assert self.readers == 3
         for core, bank, r, vc in self.assignments:
             idx = bank * self.readers + r
-            rt[core.x][core.y] = [self.weights.buffer_address(), bank, vc, r * tiles * 2048]
             wt[core.x][core.y] = [
                 *b.noc_xy,
                 self.stage.normalized.buffer_address() if indexer and 16 <= idx < 22 else x.buffer_address(),
@@ -113,20 +154,14 @@ class Mixer(stream._BankStreamOp):
 
         def build():
             cb = self._cb
+            reader, wcbs = self.weight_reader(self, depth)
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
-                cb(1, BF16, 2048, chunk * depth),
+                *wcbs,
                 cb(2, BF16, 64, down_k, tiny=True),
                 cb(16, BF16, 64, self.cols, tiny=True),
                 cb(17, BF16, 64, down_cols, tiny=True),
             ]
-            reader = ttnn.KernelDescriptor(
-                kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
-                core_ranges=self.cores,
-                compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), depth],
-                runtime_args=rt,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
             writer = ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "mixer_writer.cpp"),
                 core_ranges=self.cores,
@@ -136,9 +171,12 @@ class Mixer(stream._BankStreamOp):
                 config=ttnn.WriterConfigDescriptor(),
             )
             compute = ttnn.KernelDescriptor(
-                kernel_source=str(KERNELS / "mixer_compute.cpp"),
+                kernel_source=str(
+                    gdp.HERE.parent / "batch/project.cpp" if self.bfp8 else KERNELS / "mixer_compute.cpp"
+                ),
                 core_ranges=self.cores,
-                compile_time_args=[self.cols, down_cols, down_k, chunk],
+                compile_time_args=[self.cols, down_cols, down_k, chunk, 1],
+                defines=[("NEMO_BFP_UP", "1")] if self.bfp8 else [],
                 runtime_args=[],
                 config=ttnn.ComputeConfigDescriptor(
                     math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -155,7 +193,7 @@ class Mixer(stream._BankStreamOp):
         program = b.sending_program(build, partial, site, self.cores)
         tensors = [
             res,
-            self.weights,
+            *self.projection_weights,
             self.wide.gamma,
             x,
             projected,

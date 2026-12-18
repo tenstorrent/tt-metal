@@ -12,8 +12,9 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ..eval.common import SAMPLING, dump
+from ..tt.cache_size import CacheSize
 from .check_server import server
-from .launch import MAX_PREFIX_TOKENS, NAME
+from .launch import NAME
 from .sweep import flags, settings, step_counts
 
 EVAL = Path(__file__).resolve().parents[1] / "eval"
@@ -183,8 +184,10 @@ def main():
     notices = Path("steps.jsonl")
     options = [*flags(args), "--log-replies"]
     if args.prefix_slots:
-        if args.kv_tokens > MAX_PREFIX_TOKENS or args.chunk < 32:
-            p.error("Prefix snapshots require a chunk of at least 32 and at most 524288 KV tokens")
+        try:
+            CacheSize(args.kv_tokens, args.users).check_prefix(args.prefix_slots, args.chunk)
+        except ValueError as exc:
+            p.error(str(exc))
         options.extend(["--prefix-slots", str(args.prefix_slots)])
     with server(options, ready_timeout=args.ready_timeout, stats=notices) as base:
         dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING))

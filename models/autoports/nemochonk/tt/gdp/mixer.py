@@ -177,6 +177,7 @@ class ProjectionPair:
                 + ([("NEMO_GDP_EDGES", "1")] if "entry" in sync.peers and name == "io" else [])
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
+                + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name == "compute" else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
                 + (
@@ -186,8 +187,14 @@ class ProjectionPair:
                 ),
             )
 
+        if pair.bfp8:
+            assert tiled is None
+            reader, wcbs = pair.weight_reader(self.layout, 4, math.ceil(rows / (32 * m)))
+            cbs[1:2] = wcbs
+        else:
+            reader = kernel("read", ttnn.ReaderConfigDescriptor(), rt)
         kernels = [
-            kernel("read", ttnn.ReaderConfigDescriptor(), rt),
+            reader,
             kernel("io", ttnn.WriterConfigDescriptor(), wt, ttnn.TensorAccessorArgs(x).get_compile_time_args()),
             kernel(
                 "compute",
@@ -197,7 +204,7 @@ class ProjectionPair:
                 ct,
             ),
         ]
-        return kernels, cbs, [], [pair.weights]
+        return kernels, cbs, [], pair.projection_weights
 
     def bind_wide(self, exchange, res, out, rows, *, lane=0, start=0, metadata=None, cache=None, table=None):
         """Bind a capacity to a sequential queue, returning the op and two shared scratch tensors.

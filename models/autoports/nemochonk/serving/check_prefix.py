@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 import torch
 
 from ..eval.common import dump
+from ..tt.cache_size import CacheSize
 from .check_server import server
 from .launch import NAME
 from .sweep import flags, settings, step_counts
@@ -105,6 +106,9 @@ def main():
     parser.add_argument("--length", type=int, default=399)
     args = parser.parse_args()
     args.kv_tokens = args.kv_tokens or args.context * args.users
+    capacity = CacheSize(args.kv_tokens, args.users)
+    capacity.check_prefix(2, args.chunk)
+    print("Expected KV", "BFP8_B" if capacity.compact else "BF16", capacity.kv_bytes, "bytes per chip", flush=True)
     notices = Path("steps.jsonl")
     with server([*flags(args), "--prefix-slots", "2"], ready_timeout=args.ready_timeout, stats=notices) as base:
         probe(base, args, notices)

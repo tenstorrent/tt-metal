@@ -4,6 +4,7 @@
 #include "api/compute/tilize.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
 
 void kernel_main() {
     constexpr uint32_t m = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
@@ -47,26 +48,32 @@ void kernel_main() {
                 tilize_uninit(0, source);
 #endif
             }
+#ifdef NEMO_BFP_UP
+            const uint32_t weight = pass ? 19 : 1;
+            reconfig_data_format<SrcOrder::Reverse>(source, weight);
+#else
+            constexpr uint32_t weight = 1;
+#endif
             cb_wait_front(source, m * kt);
 #ifdef NEMO_GDP_ROW_MOP
-            matmul_block_init<true>(source, 1, 0, 1, m, kt);
+            matmul_block_init<true>(source, weight, 0, 1, m, kt);
 #else
-            matmul_init(source, 1);
+            matmul_init(source, weight);
 #endif
             for (uint32_t c = 0; c < cols; ++c) {
                 tile_regs_acquire();
                 for (uint32_t k = 0; k < kt; k += chunk) {
-                    cb_wait_front(1, chunk);
+                    cb_wait_front(weight, chunk);
 #ifdef NEMO_GDP_ROW_MOP
-                    matmul_block_k<true>(source, 1, k, 0, 0, 0, 1, m, kt, chunk, 1);
+                    matmul_block_k<true>(source, weight, k, 0, 0, 0, 1, m, kt, chunk, 1);
 #else
                     for (uint32_t n = 0; n < chunk; ++n) {
                         for (uint32_t i = 0; i < m; ++i) {
-                            matmul_tiles(source, 1, i * kt + k + n, n, i);
+                            matmul_tiles(source, weight, i * kt + k + n, n, i);
                         }
                     }
 #endif
-                    cb_pop_front(1, chunk);
+                    cb_pop_front(weight, chunk);
                 }
                 tile_regs_commit();
                 cb_reserve_back(16, m);

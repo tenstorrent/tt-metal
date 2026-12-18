@@ -12,6 +12,9 @@ void kernel_main() {
     const auto y = get_arg_val<uint32_t>(2);
     Epoch epoch{};
     cb_reserve_back(RADIX, 1);
+#ifdef TP_INDEX
+    cb_reserve_back(TP_BUFFER, 1);
+#endif
     static_assert(batch % GROUPS == 0);
     for (uint32_t t = 0; t < batch / GROUPS; ++t) {
         const auto b = t * GROUPS + group;
@@ -19,7 +22,19 @@ void kernel_main() {
         invalidate_l1_cache();
         const auto info = words(get_read_ptr(INFO));
         const uint32_t count = info[0];
-        const auto tiles = count > TOPK ? stripe_tiles(count, id) : 0;
+        uint32_t origin = 0;
+        uint32_t span = count;
+#ifdef TP_INDEX
+        origin = info[1];
+        span = info[2];
+        const auto sender = get_arg_val<uint32_t>(68);
+        if (count < TP_MINIMUM && id == 0) {
+            // A single notification closes the idle link at short positions.
+            noc_semaphore_inc(at(sender, get_semaphore(TP_READY)), N + 1);
+            noc_async_atomic_barrier();
+        }
+#endif
+        const auto tiles = count > TOPK ? stripe_tiles(span, id) : 0;
         ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, tiles);
         ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, tiles);
         ckernel::mailbox_write(ckernel::ThreadId::PackThreadId, tiles);
@@ -29,7 +44,16 @@ void kernel_main() {
         }
         cb_pop_front(INFO, 1);
         if (count > TOPK) {
-            topk(id, count, epoch, b);
+            topk(id, span, epoch, b, origin, span != count);
+#ifdef TP_INDEX
+            if (span != count) {
+                signal(sender, TP_READY);
+                noc_async_atomic_barrier();
+                wait_for(TP_ARRIVED, 1);
+                invalidate_l1_cache();
+                merge_ranks(id, epoch);
+            }
+#endif
         }
         // One dummy zero row makes the inactive case a finite softmax.
         const auto length = count ? count : 1;

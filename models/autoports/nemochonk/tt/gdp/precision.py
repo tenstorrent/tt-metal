@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run a stock check with BFP8_B only for the GDP input projection."""
+
+import argparse
+import runpy
+import sys
+
+from ..mixer import GDP
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--first", type=int, default=0, help="first layer eligible for BFP8_B")
+    parser.add_argument(
+        "check",
+        choices=(
+            "tt.check_mixer",
+            "tt.batch.check_mixer",
+            "tt.gdp.check_pair",
+            "tt.gdp.check_dynamic",
+            "serving.accuracy",
+        ),
+    )
+    parser.add_argument("arguments", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    print(f"GDP input projections in BFP8_B from layer {args.first}", flush=True)
+    GDP.bfp8_from = args.first
+    sys.argv = [args.check, *args.arguments]
+    runpy.run_module("models.autoports.nemochonk." + args.check, run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()

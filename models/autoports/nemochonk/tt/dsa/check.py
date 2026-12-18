@@ -200,7 +200,11 @@ def run(
         runtime_args=args(core, part.leaders),
         config=ttnn.ReaderConfigDescriptor(),
     )
-    program = ttnn.ProgramDescriptor(kernels=[send, *part.kernels], cbs=part.cbs, semaphores=part.semaphores)
+
+    def build():
+        return ttnn.ProgramDescriptor(kernels=[send, *part.kernels], cbs=part.cbs, semaphores=part.semaphores)
+
+    program = part.exchange.program(build) if part.exchange else build()
 
     def op():
         ttnn.generic_op([vectors_tt, *state, selected, *trace, out], program)
@@ -289,7 +293,7 @@ def main():
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
-    parser.add_argument("--index-mode", choices=("base", "packed", "window", "dual"))
+    parser.add_argument("--index-mode", choices=("base", "packed", "window", "dual", "tp"))
     parser.add_argument("--groups", type=int, choices=(1, 4), default=1)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--compare-groups", action="store_true")

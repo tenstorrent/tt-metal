@@ -18,6 +18,7 @@ class Fragment:
     cbs: list
     kernels: list
     semaphores: list
+    exchange: object | None = None
 
 
 def bind(
@@ -55,7 +56,9 @@ def bind(
         excluded = ttnn.corerange_to_cores(excluded, row_wise=True)
     omit = {(c.x, c.y) for c in [boundary, *excluded]}
     grid = mesh.compute_with_storage_grid_size()
-    workers = [ttnn.CoreCoord(i, j) for j in range(grid.y) for i in range(grid.x) if (i, j) not in omit][:WORKERS]
+    workers = [ttnn.CoreCoord(i, j) for j in range(grid.y) for i in range(grid.x) if (i, j) not in omit]
+    available = workers[WORKERS:]
+    workers = workers[:WORKERS]
     assert len(workers) == WORKERS
     assert ik_cache.shape[-1] == 128
     assert table.shape[-2] >= batch and pos.shape[-1] >= batch
@@ -76,10 +79,10 @@ def bind(
 
     # All workers reserve the same CBs. Remote writes use the sender's own
     # base + offset, so every CB used as a mailbox has a full cycle per row.
-    def cb(index, tiles, dtype=ttnn.bfloat16):
+    def cb(index, tiles, dtype=ttnn.bfloat16, grid=cores):
         page = 4096 if dtype == ttnn.float32 else 2048
         fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)
-        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=cores, format_descriptors=[fmt])
+        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=grid, format_descriptors=[fmt])
 
     fp = ttnn.float32
     # Eight bytes per candidate plus histogram, output and prefix scratch.
@@ -90,7 +93,7 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    assert index_mode in ("base", "packed", "window", "dual")
+    assert index_mode in ("base", "packed", "window", "dual", "tp")
     cbs = [
         cb(20, 8),
         cb(21, 16),
@@ -119,12 +122,22 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
+    exchange = None
+    if index_mode == "tp":
+        from .exchange import Exchange
+
+        assert batch == 1 and groups == 1 and score_trace is None and available
+        exchange = Exchange(mesh, available[0], peers)
+        combined = cores.merge(exchange.cores)
+        cbs.append(cb(49, 16, grid=combined))
+        semaphores.extend(ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, combined, 0) for i in (12, 13, 14))
+        cache_options.append(("TP_INDEX", "1"))
     if groups > 1:
         cache_options.append(("PARALLEL_USERS", "1"))
     if index_mode != "base":
         assert block_size % 32 == 0
         cache_options.append(("PACKED_INDEX", "1"))
-    if index_mode in ("window", "dual"):
+    if index_mode in ("window", "dual", "tp"):
         cache_options.append(("WINDOW_INDEX", "1"))
 
     def group(core):
@@ -154,6 +167,7 @@ def bind(
             i,
             *common,
             score_trace.buffer_address() if score_trace is not None else 0,
+            exchange.xy if exchange else 0,
         ]
         compute_rt[core.x][core.y] = [i]
     ct = [batch, block_size, pos_bytes, table_bytes, 2 * input_stride]
@@ -202,4 +216,4 @@ def bind(
                 kernel("write.cpp", write_ct, write_rt[which], writer, grid),
             ]
         )
-    return Fragment(peers[::per_group], cbs, kernels, semaphores)
+    return Fragment(peers[::per_group], cbs, kernels, semaphores, exchange)

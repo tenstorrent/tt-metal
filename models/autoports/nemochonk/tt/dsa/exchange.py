@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exchange the four shortlists within the single decode program."""
+
+import ttnn
+
+from ..dense import ring
+from . import KERNELS
+
+
+class Exchange:
+    _add_sender = ring.DecodeBoundary._add_sender
+    _neighbor = ring.DecodeBoundary._neighbor
+    cluster_axis = 1
+    ring = 4
+    fwd_hops = 2
+    bwd_hops = 1
+
+    def __init__(self, mesh, core, peers):
+        self.mesh_device = mesh
+        self.core = core
+        self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
+        phys = mesh.worker_core_from_logical_core(core)
+        self.xy = (phys.x << 16) | phys.y
+        self.peers = peers
+        self.ready = ttnn.create_global_semaphore(mesh, self.cores, 0)
+
+    def attach(self, coord, program):
+        rt = ttnn.RuntimeArgs()
+        rt[self.core.x][self.core.y] = [
+            int(coord[1]),
+            ttnn.get_global_semaphore_address(self.ready),
+            self.xy,
+            *self.peers,
+        ]
+        sender = ttnn.KernelDescriptor(
+            kernel_source=str(KERNELS / "exchange.cpp"),
+            core_ranges=self.cores,
+            compile_time_args=[],
+            runtime_args=rt,
+            config=ttnn.WriterConfigDescriptor(),
+        )
+        # The residual reduction sender uses link 0.
+        self._add_sender(coord, program, sender, link=1)
+        return program
+
+    def program(self, build):
+        result = ttnn.MeshProgramDescriptor()
+        for rank in range(self.ring):
+            coord = ttnn.MeshCoordinate(0, rank)
+            result[ttnn.MeshCoordinateRange(coord, coord)] = self.attach(coord, build())
+        return result
