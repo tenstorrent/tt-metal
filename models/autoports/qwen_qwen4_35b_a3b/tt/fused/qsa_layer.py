@@ -408,6 +408,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                     ("QSA_KV_SPLIT", os.environ.get("QSA_KV_SPLIT", "0")),  # K/V row reads on both NOCs (exp.)
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
+                    ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),
                 ],  # opt_level is not in the JIT hash
                 runtime_args=k.runtime_args,
                 common_runtime_args=k.common_runtime_args,

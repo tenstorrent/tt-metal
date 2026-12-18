@@ -434,6 +434,10 @@ FORCE_INLINE void gather_blk(
         // QSA_KV_SPLIT: odd dim tiles on the other NOC (row reads are latency x outstanding-bound per NOC)
         const uint8_t nc = (QSA_KV_SPLIT && (d & 1)) ? 1 - noc_index : noc_index;
         const uint64_t s = g.get_noc_addr(pg * 16 + tr * 8 + d, 0, nc);
+#if QSA_XREAD640  // bound experiment (wrong results): one 640 B read per tile instead of two 128 B reads
+        noc_async_read(s + (so & 511), dst + d * 2048, 640, nc);
+        continue;
+#endif
         noc_async_read(s + so, dst + d * 2048 + dofs, nb, nc);
         noc_async_read(s + so + 512, dst + d * 2048 + dofs + 512, nb, nc);
         if (nv < 4) {
