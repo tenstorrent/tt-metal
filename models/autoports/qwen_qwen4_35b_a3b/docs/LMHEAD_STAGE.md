@@ -11,7 +11,8 @@ The stage includes `kernels/hc_mix.hpp` for the final hyper-connection mixer and
 ## What it computes (per chip c of the p300, TP=2)
 
 1. **Final mixer.** `hs = hc_mix("hyper_connection_mixer.", h, with_inject=False)`, where `h` is the final hyper state
-   [B, 8192] bf16, replicated on both chips. This is the same 64-core HC dataflow as in the layers
+   [B, 8192] fp32 (the decode hyper state is fp32; the mixer squares/normalizes it on the FPU, tf32 inputs), same on
+   both chips. This is the same 64-core HC dataflow as in the layers
    (`test_hc_mix.cpp`). The `Wd` inject columns are zero for the final mixer; the hub ignores the inject output.
 2. **LM head.** `logits_c = hs @ lm_head[:, 124160c : 124160(c+1)]`.
    - Weight: bfp8 [2048, 124160] per chip, from `WeightLoader.put("lm_head", ...)`, the same cache entry as
@@ -107,10 +108,15 @@ The sampler, heaps and merges use RISC-local stack arrays, not L1 CBs.
 |---|---|---|---|---|---|---|---|---|---|
 | 1 | 0 | 85.5 | 253.8 / 549.0 / 577.4 | 468 GB/s | 593.2 | 601.1 | 602.7 | **606.8 µs** | **1.150x** (1.078x of 563) |
 | 1 | 1 | 98.5 | 267.9 / 566.5 / 582.4 | 464 GB/s | 592.2 | 601.4 | 605.3 | **609.6 µs** | 1.155x |
-| 32 | 0 | 85.4 | 409.0 / 547.6 / 573.8 | 471 GB/s | 648.9 | 696.6 | 698.9 | **704.3 µs** | 1.335x |
-| 32 | 1 | 81.9 | 424.5 / 552.5 / 577.0 | 468 GB/s | 648.2 | 695.9 | 700.3 | **705.7 µs** | 1.337x |
+| 32 | 0 | 91.0 | 738.3 / 1108.9 / 1200.5 | 225 GB/s | 1483.9 | | | **1690.4 µs** | 3.20x |
+| 32 | 1 | 97.6 | 1044.4 / 1150.9 / 1236.5 | 219 GB/s | 1667.0 | | | **1712.4 µs** | 3.25x |
 
-Untraced wall time per launch, including dispatch: 631 µs (B=1) and 719 µs (B=32).
+The B=32 rows are from `logs/ple/faces.log` (`MODE=perf B=32`, 32 real hyper-state rows, fp32 hin). **Correction:**
+the earlier B=32 figure (704 µs, `logs/lmhead/final.log`) was measured in a process started with `B=1`, so rows
+1..31 of h were zero; zero rows make the top-32 scan nearly free. With 32 real rows the scan is the bottleneck and
+gates the stream (GATE=1). `MODE=api B=32` gives the same 1.72 ms (wall 1.75 ms); `MODE=api B=1` 609.0 / 607.0 µs.
+
+Untraced wall time per launch, including dispatch: 631 µs (B=1) and ~1.74 ms (B=32).
 
 **B=1 breakdown (chip 0).**
 - 0–24 µs: mixer input reads, then the gate. The mixer runs to 85 µs, hidden under the weight stream, which buffers
@@ -122,8 +128,9 @@ Untraced wall time per launch, including dispatch: 631 µs (B=1) and 719 µs (B=
 - +4 µs: sample and token write.
 - Summary: stream ≈ 553 µs, mixer/gate ≈ 24 µs, tail ≈ 30 µs.
 
-**B=32.** The stream is the same. Scanning 32 rows per tile puts the last scan ~75 µs behind the stream, and the
-unsorted 64-list merge takes ~45 µs.
+**B=32.** The BRISC scan of 32 rows × 1024 values per tile runs at ~2.5x the stream time, so the stream waits on
+free blocks; the last scan ends ~1.48–1.67 ms, then the 64-list merge (~30 µs) and the exchange (chip 0 waits for
+chip 1).
 
 **History** (B=1): 979 µs (first version) → 896 (gate) → 712 (bank rows) → 696 (chunked reads) → 669 (stack merge,
 bank 0/4 rows) → 607 (bank 0 on NOC1).
@@ -156,8 +163,11 @@ the fp32 softmax of the device top-32:
 
 ## Limits / known gaps
 
-- **B=32 tail (~100 µs over B=1).**
-  - The BRISC scan of 32 rows × 1024 values per tile does not keep up with the stream.
+- **B=32 scan: ~1.1 ms over B=1 (main gap at B=32).**
+  - The BRISC scan of 32 rows × 1024 values per tile does not keep up with the stream (scalar compares, one RISC).
+  - Most promising fix: a per-row threshold filter on the TRISC/SFPU (compare the logits tile against each row's
+    current 32nd value, pack a 1-bit/row "any above" mask or the per-row tile max) so the BRISC only scans the few
+    rows that can change the list; also split the remaining scan over NCRISC + BRISC.
   - The merge of 64 unsorted lists takes 45 µs.
   - Fixes that were not done: split the scan across NCRISC/BRISC (the NCRISC is free once its reads are issued), or
     sort lists for B ≤ 32 on otherwise idle cores; merge in two levels (8 lists per bank first).
@@ -190,8 +200,8 @@ write_params(t_par, make_params(B, temperature=0.6, top_k=20, top_p=0.95, seeds=
 head.run()                                   # per step, inside the decode trace
 ```
 
-`hin` is the final hyper state as the layers write it: [32, 8192] bf16 TILE per chip (replicated, or sharded [64, 8192]
-with identical halves). `LmHead` makes its own fabric global semaphores (on the xc core), and its `dbg` / `lg`
+`hin` is the final hyper state as the layers write it: [32, 8192] fp32 TILE per chip (sharded [64, 8192] with
+identical halves, or replicated). `LmHead` makes its own fabric global semaphores (on the xc core), and its `dbg` / `lg`
 debug tensors. `Plan` / `build` (placement and program descriptors) live in the same module. The defaults are the
 measured best: DFL=4, GATE=1, KC=8, BANKROWS 0:2,4:5, RNB 0:1 (env overrides for experiments).
 `tests/test_fused_lmhead.py MODE=api` runs this path.
@@ -200,7 +210,7 @@ Tensors (all persistent, replicated unless noted; I/O list order for `ttnn.gener
 
 | # | tensor | shape / layout | notes |
 |---|---|---|---|
-| 0 | `x` final hyper state | [32, 8192] bf16 TILE, DRAM | rows ≥ B ignored; the last layer writes it |
+| 0 | `x` final hyper state | [32, 8192] fp32 TILE, DRAM | rows ≥ B ignored; the last layer writes it |
 | 1 | `cst` | const tiles (`const_tiles()`) bf16 | shared with the HC stages |
 | 2-4 | `nw`, `Wd`, `Wu` | `load_hc(L, "hyper_connection_mixer.", "final_hc", with_inject=False)` | |
 | 5 | `lm_head` | [2048, 124160] bfp8 per chip (sharded), interleaved DRAM | `WeightLoader.load_head()` |
