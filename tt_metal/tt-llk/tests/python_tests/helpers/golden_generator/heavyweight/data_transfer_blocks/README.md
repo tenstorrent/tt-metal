@@ -448,7 +448,7 @@ See [arch.py](arch.py).
 
 | Where | What it carries |
 |---|---|
-| `L1Support(name, formats)` | The architecture's L1 format set, the support checks, and the L1 read/write path. Shared by the unpacker and the packer, so it belongs to neither. `name` appears in refusals, so they say `Quasar cannot read Bfp8_b` rather than naming the shared class. |
+| `L1Support(name, formats, extra_dest_formats)` | The architecture's L1 format set, any Dest formats beyond the shared storage set, the support checks, and the L1 read/write path. Shared by the unpacker and the packer, so it belongs to neither. `name` appears in refusals, so they say `Quasar cannot read Bfp8_b` rather than naming the shared class. |
 | `Unpack(l1, to_src_formats, to_dest_formats, has_srcs)` | The L1-to-src mapping, both legality tables, and whether this architecture has a SrcS register at all. Also the Dest-format derivation, because Dest takes the format the *unpacker* landed in the src register, which makes that question the unpacker's. |
 | `Fpu(l1, mantissa_split, mov_truncates)` | The arithmetic, the write to Dest and the Dest-to-src feedback. `mantissa_split` is the explicit mantissa bits the multiplier takes from each operand per fidelity phase: `(7, 7)` on Quasar, and `None` on Wormhole and Blackhole, where it is unmodelled and says so. `mov_truncates` is whether a MOV into a 16-bit Dest truncates, set only on Quasar. |
 | `Pack(l1, to_l1_formats, edge_mask_masked_when_set, promotes_outlier_to_32_bit_dest, saturates_integer_output)` | The Dest-to-L1 legality table, the edge-mask polarity, the harness's outlier promotion, and whether an integer output saturates. Only Quasar sets the last one: there a signed value packed to `UInt8` keeps its magnitude and clamps at 255. Wormhole and Blackhole leave it to the L1 codec's cast until it is measured. |
@@ -514,7 +514,7 @@ stopped paying and inheritance is the better tool again.
 
 | | L1 formats | Dest formats | Has | Lacks |
 |---|---|---|---|---|
-| Quasar | 17 | `Float16` `Float16_b` `Float32` `Int8` `Int16` `Int32` `UInt8` | MX: `MxFp8R` `MxFp8P` `MxFp4` `MxInt8` `MxInt4` `MxInt2`. Plain `Int4`, sign-magnitude, and `UInt4`. | **No block float.** No `MxFp4_2x_A/B`, which are src-register formats and never L1 formats. |
+| Quasar | 18 | `Float16` `Float16_b` `Float32` `Int8` `Int16` `UInt16` `Int32` `UInt8` | MX: `MxFp8R` `MxFp8P` `MxFp4` `MxInt8` `MxInt4` `MxInt2`. Plain `Int4`, sign-magnitude, and `UInt4`. | **No block float.** No `MxFp4_2x_A/B`, which are src-register formats and never L1 formats. |
 | Blackhole | 14 | `Float16` `Float16_b` `Float32` `Int8` `Int32` `UInt8` | Block float: `Bfp8` `Bfp8_b` `Bfp4_b` `Bfp2_b` | **No MX.** |
 | Wormhole | 13 | `Float16` `Float16_b` `Float32` `Int8` `Int32` `UInt8` | Block float: `Bfp8` `Bfp8_b` `Bfp4_b` `Bfp2_b` | **No MX.** No `Fp8_e4m3`, because Wormhole's only fp8 is Lf8 (e5m2). |
 
@@ -528,6 +528,7 @@ Quasar's L1-to-src mapping in full:
 | `Float32` and `Tf32` | `Tf32` | 8-bit exponent, 10-bit mantissa |
 | all six MX formats | `Float16_b` | **whatever you pack to** |
 | `Int8` `Int16` `Int32` `UInt8` | unchanged | |
+| `UInt16` | `UInt16` | Quasar has no UInt16 encoding, so it rides the Int16 datapath as raw bits. The model carries those bits as a `UInt16` src and Dest, which `L1Support.extra_dest_formats` adds on Quasar only. |
 | `Int4` | `Int8` | sign-magnitude, bit 3 sign and bits 2:0 magnitude (-7..7), two per byte with the even datum in the low nibble. The unpacker widens it. |
 | `UInt4` | `UInt8` | unsigned (0..15), two per byte with the even datum in the low nibble. The unpacker widens it. |
 
@@ -772,6 +773,7 @@ Quasar's table in full:
 | `Float16_b` | `Float16`, `Float16_b`, `Fp8_e4m3`, all six MX |
 | `Int32` | `Int32`, `Int8`, `UInt8`, but **not `Int16`** |
 | `Int16` | `Int16` only |
+| `UInt16` | `UInt16` only |
 | `Int8` | `Int8` only |
 | `UInt8` | `UInt8` only |
 

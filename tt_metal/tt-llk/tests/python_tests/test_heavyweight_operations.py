@@ -1155,6 +1155,16 @@ def test_an_untilize_refuses_tiles_that_are_not_whole_rows():
         golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
 
 
+def test_a_uint16_copy_keeps_every_bit_on_quasar():
+    """Quasar has no UInt16 encoding. A UInt16 rides the Int16 datapath as raw
+    bits, so values with bit 15 set come back unchanged."""
+    values = torch.tensor([0x8000, 0x8001, 0xFFFF, 0x7FFF] * (TILE // 4))
+    golden = get_golden(DataCopySpec(DataCopyType.A2D), QUASAR)
+    (image,) = golden.pack_stimuli([values], DataFormat.UInt16)
+    out = golden.run(image, DataFormat.UInt16, DataFormat.UInt16)
+    assert out.flatten().tolist() == values.tolist()
+
+
 def test_a_second_operand_a_chain_never_reads_is_refused():
     """The single-tile path checks this the way run_l1 and the blocked path do."""
     with pytest.raises(  # allow-pytest.raises: host-only test
