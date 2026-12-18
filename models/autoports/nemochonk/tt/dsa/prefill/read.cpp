@@ -4,7 +4,7 @@
 namespace pf {
 inline void cache_barrier(uint32_t id) {
     auto signal = [](uint32_t i, uint32_t sem) {
-        const auto xy = get_arg_val<uint32_t>(8 + i);
+        const auto xy = get_arg_val<uint32_t>(9 + i);
         noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 65535, get_semaphore(sem)), 1);
     };
     signal(0, 0);

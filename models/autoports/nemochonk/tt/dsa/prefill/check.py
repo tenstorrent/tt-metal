@@ -15,7 +15,7 @@ from ..check import compare, extend, projections
 from . import bind
 
 
-def run(mesh, prefix, tokens, block, data, w, gold, repeats):
+def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile):
     q, kv, iq, ik, mix = data
     end = prefix + tokens
     kv = extend(kv, end)
@@ -57,13 +57,20 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats):
     out = upload(torch.full((tokens, 1024), torch.nan, dtype=torch.bfloat16))
     state = [upload(x) for x in (pos, table, cache, keys)]
     selected = upload(torch.full((tokens, 2048), -1, dtype=torch.int32))
-    op = bind(mesh, inputs, out, *state, block, selected=selected)
+    timing = upload(torch.zeros(tokens, 16, dtype=torch.int32)) if profile else None
+    op = bind(mesh, inputs, out, *state, block, selected=selected, timing=timing)
     op()
 
     def read():
         return torch.cat([ttnn.to_torch(t).float().reshape(tokens, 4, 256) for t in ttnn.get_device_tensors(out)], 1)
 
     got = read()
+    if profile:
+        data = ttnn.to_torch(ttnn.get_device_tensors(timing)[0]).float()
+        data = data[data[:, 1] > 0]
+        us = data[:, 2:7] / data[:, 1:2] / 1350
+        print("microseconds per core per query. score stream / select / ids / attention / total")
+        print("p50", us.median(dim=0).values.tolist(), "max", us.amax(dim=0).tolist())
     ids = [ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(selected)]
     assert all(torch.equal(ids[0], rank) for rank in ids[1:])
     cache[slots[live]] = kv[live].bfloat16()
@@ -126,6 +133,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--block", type=int, default=32)
+    parser.add_argument("--profile", action="store_true")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(30)
@@ -140,7 +148,7 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
     try:
         for p in a.prefix:
-            run(mesh, p, a.tokens, a.block, tensors, w, gold, a.repeats)
+            run(mesh, p, a.tokens, a.block, tensors, w, gold, a.repeats, a.profile)
     finally:
         ttnn.close_mesh_device(mesh)
 

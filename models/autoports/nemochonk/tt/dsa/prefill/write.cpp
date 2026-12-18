@@ -4,6 +4,20 @@
 #include "ckernel_defs.h"
 
 namespace pf {
+constexpr bool profile = get_compile_time_arg_val(6) != 0;
+inline uint32_t stamp() {
+    if constexpr (profile) {
+        return *reinterpret_cast<volatile uint32_t tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }
+    return 0;
+}
+struct Counters {
+    uint32_t entry = 0;
+    uint32_t index = 0;
+    uint32_t gather = 0;
+    uint32_t selection = 0;
+    uint32_t attention = 0;
+};
 inline uint32_t ordered(uint32_t bits) {
     if ((bits << 1) == 0) {
         bits = 0;
@@ -62,7 +76,7 @@ inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n) {
     return TOP;
 }
 
-inline void index(uint32_t start, uint32_t query) {
+inline void index(uint32_t start, uint32_t query, Counters& perf) {
     const auto nr = rows(query);
     const uint32_t end = start + query + nr;
     constexpr uint32_t bytes = (CHUNK + TOP) * 8;
@@ -70,6 +84,7 @@ inline void index(uint32_t start, uint32_t query) {
     const auto scratch = data + 2 * bytes;
     uint32_t sizes[2] = {0, 0};
     for (uint32_t base = 0; base < end; base += CHUNK) {
+        const auto begin = stamp();
         const auto high = base + CHUNK < end ? base + CHUNK : end;
         for (uint32_t k = base; k < high; k += 32) {
             cb_wait_front(LOGITS, 1);
@@ -88,9 +103,12 @@ inline void index(uint32_t start, uint32_t query) {
             }
             cb_pop_front(LOGITS, 1);
         }
+        const auto done = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
             sizes[r] = select(data + r * bytes, scratch, sizes[r]);
         }
+        perf.gather += done - begin;
+        perf.selection += stamp() - done;
     }
     cb_reserve_back(IDS, 8);
     for (uint32_t r = 0; r < nr; ++r) {
@@ -126,9 +144,12 @@ void kernel_main() {
     const auto flat = get_write_ptr(FLAT);
     for (uint32_t i = id * 2; i < TOKENS; i += 2 * WORKERS) {
         const auto nr = rows(i);
+        Counters perf;
+        perf.entry = stamp();
         if (start + i + nr > TOP) {
-            index(start, i);
+            index(start, i, perf);
         }
+        perf.index = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
             cb_wait_front(OUT, 8);
             for (uint32_t d = 0; d < 8; ++d) {
@@ -142,6 +163,20 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_pop_front(OUT, 8);
             noc_async_write(flat, dst.get_noc_addr(i + r), 2048);
+            noc_async_write_barrier();
+        }
+        if constexpr (profile) {
+            perf.attention = stamp();
+            const auto debug = TensorAccessor(pa, get_arg_val<uint32_t>(8), 64);
+            auto timing = words(flat);
+            timing[0] = id;
+            timing[1] = nr;
+            timing[2] = perf.gather;
+            timing[3] = perf.selection;
+            timing[4] = perf.index - perf.entry - perf.gather - perf.selection;
+            timing[5] = perf.attention - perf.index;
+            timing[6] = perf.attention - perf.entry;
+            noc_async_write(flat, debug.get_noc_addr(i), 64);
             noc_async_write_barrier();
         }
     }

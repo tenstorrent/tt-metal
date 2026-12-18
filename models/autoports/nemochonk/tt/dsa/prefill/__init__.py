@@ -8,13 +8,14 @@ import ttnn
 KERNELS = Path(__file__).resolve().parent
 
 
-def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None, selected=None):
+def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None, selected=None, timing=None):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     tokens = projected.shape[-2] if tokens is None else tokens
     assert 0 < tokens <= min(projected.shape[-2], out.shape[-2])
     assert projected.shape[-1] == 2304 and out.shape[-1] == 1024
     assert kv.shape[-1] == 512 and ik_cache.shape[-1] == 128
     assert block_size > 0 and pos.shape[-1] <= 512
+    assert timing is None or (timing.shape[-1] == 16 and timing.shape[-2] >= tokens)
     assert selected is None or (selected.shape[-1] == 2048 and selected.shape[-2] >= tokens)
     grid = mesh.compute_with_storage_grid_size()
     n = min(110, grid.x * grid.y, (tokens + 1) // 2)
@@ -67,10 +68,11 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
             i,
             *(a.buffer_address() for a in tensors),
             selected.buffer_address() if selected is not None else 0,
+            timing.buffer_address() if timing is not None else 0,
             *peers,
         ]
         cr[c.x][c.y] = [i]
-    ct = [tokens, n, stripe, pos.shape[-1] * 4, pt_bytes, block_size]
+    ct = [tokens, n, stripe, pos.shape[-1] * 4, pt_bytes, block_size, int(timing is not None)]
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())
 
@@ -90,4 +92,6 @@ def bind(mesh, projected, out, pos, table, kv, ik_cache, block_size, tokens=None
     program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems)
     if selected is not None:
         tensors.insert(-1, selected)
+    if timing is not None:
+        tensors.insert(-1, timing)
     return lambda: ttnn.generic_op(tensors, program)
