@@ -14,7 +14,7 @@ import ttnn
 from ...reference.model import clip, self_attention
 from ...reference.weights import Checkpoint
 from ..platform_probe import traced_us
-from . import edge
+from . import edge, spread
 from .packing import coefficients, decode_half, decode_history, history, injected_projections, paged_kv, relative_bank
 from .prefill import run
 from .work import costs
@@ -71,8 +71,10 @@ def check(
     twin_pv=False,
     wide_four=False,
     wide_block_k=False,
+    split_pages=False,
     last_position=False,
     tail=False,
+    physical_kv=False,
 ):
     print("wide prefill", visit, start, valid, "grouped", grouped, flush=True)
     full = visit % 6 == 5
@@ -118,12 +120,19 @@ def check(
         logical = edge.page_table(page_ids) if last_position else page_ids
         if tail:
             logical = edge.page_table(page_ids, valid // 128)
+        if physical_kv:
+            assert tail and not paired
+            logical, total = edge.physical_table(page_ids, n_pages, valid // 128)
+            print("physical KV pages", logical.unique().numel(), flush=True)
         controls = torch.nn.functional.pad(logical, (0, 16))
         controls[0, -2:] = torch.tensor([measured_start, valid])
     table = upload(mesh, controls, ttnn.int32)
     kv = upload(
         mesh, [paged_kv(g, r, [start], page_ids, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT
     )
+    compact = kv
+    if physical_kv:
+        kv = spread.expand(mesh, compact, n_pages, total, int(page_ids[0, 0]))
     profiles = upload(mesh, relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     out = upload(
         mesh, torch.zeros(rows * (2 if audit or profile else 1), 768, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT
@@ -170,6 +179,7 @@ def check(
             twin_pv=twin_pv,
             wide_four=wide_four,
             wide_block_k=wide_block_k,
+            split_pages=split_pages,
             full=full,
             wide=wide,
             audit=audit,
@@ -244,7 +254,9 @@ def check(
                 )
 
     assert torch.count_nonzero(result[valid:]) == 0
-    cached = host(kv).reshape(4, n_pages, 8 if paired else 4, 128, 128)
+    if physical_kv:
+        spread.transfer(kv, compact, n_pages, n_pages)
+    cached = host(compact).reshape(4, n_pages, 8 if paired else 4, 128, 128)
     ring = host(raw).reshape(4, n_pages, 4, 3, 128)
     for pos in range(start, length):
         physical = int(page_ids[0, pos // 128])
@@ -344,15 +356,22 @@ def main():
     parser.add_argument("--twin-pv", action="store_true")
     parser.add_argument("--wide-four", action="store_true")
     parser.add_argument("--wide-block-k", action="store_true")
+    parser.add_argument("--split-pages", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--tail", action="store_true")
+    parser.add_argument("--tail-rows", type=int, choices=(128, 512, 2048))
+    parser.add_argument("--physical-kv", action="store_true")
     parser.add_argument("--repeats", type=int, choices=(8, 16, 32, 64, 128), default=8)
     args = parser.parse_args()
     if (args.compare or args.audit or args.grouped or args.profile or args.orders) and not args.wide:
         parser.error("These options require --wide")
     if args.dynamic and (not args.fixed or not args.wide or args.compare or args.grouped):
         parser.error("--dynamic requires --fixed --wide without grouping")
+    if args.tail_rows and not args.tail:
+        parser.error("--tail-rows requires --tail")
+    if args.physical_kv and (not args.tail or args.paired):
+        parser.error("--physical-kv requires an unpaired --tail run")
     if args.tail and (not args.dynamic or args.edge or args.long or args.orders or args.audit):
         parser.error("--tail requires --dynamic without --edge, --long, --orders or --audit")
     if args.edge and (not args.dynamic or args.long or args.orders):
@@ -363,7 +382,7 @@ def main():
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
     cases = ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048))
     if args.tail:
-        cases = ((128, 512),)
+        cases = ((128, args.tail_rows or 512),)
     if args.edge:
         cases = ((edge.ROW, 1),)
     if args.long:
@@ -388,6 +407,7 @@ def main():
                     dynamic=args.dynamic,
                     last_position=args.edge,
                     tail=args.tail,
+                    physical_kv=args.physical_kv,
                     poly_exp=args.poly_exp,
                     low_wo=args.low_wo,
                     low_gate=args.low_gate,
@@ -420,6 +440,7 @@ def main():
                     twin_pv=args.twin_pv,
                     wide_four=args.wide_four,
                     wide_block_k=args.wide_block_k,
+                    split_pages=args.split_pages,
                     **opts,
                 )
                 if (

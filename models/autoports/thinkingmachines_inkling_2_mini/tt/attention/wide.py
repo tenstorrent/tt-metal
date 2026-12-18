@@ -48,6 +48,7 @@ def launch(
     wide_four=False,
     wide_block_k=False,
     packed=False,
+    split_pages=False,
 ):
     if packed and not (dynamic and fixed and start == 0 and valid <= 2048):
         raise ValueError("Packed prompts require dynamic fixed-order attention")
@@ -113,6 +114,8 @@ def launch(
             flags.append(("INK_RESIDENT_ATTN", "1"))
         if shared_pages:
             flags.append(("INK_SHARED_PAGES", "1"))
+        if split_pages:
+            flags.append(("INK_SPLIT_PAGES", "1"))
         if sfpu_cast:
             flags.append(("INKLING_SFPU_CAST", "1"))
         if sfpu_masked:
@@ -213,7 +216,10 @@ def launch(
             stage("compute", cfg, []),
         ],
         cbs=cbs,
-        semaphores=[ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(3 if grouped else 2)],
+        semaphores=[
+            ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0)
+            for i in range(4 if split_pages else 3 if grouped else 2)
+        ],
     )
     ttnn.generic_op([x, coeff, raw, pages, kv, profiles, *output_tensors], desc)
     return out

@@ -10,6 +10,9 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "clock.hpp"
+#ifdef INK_STREAM_QK
+#include "stream_qk.hpp"
+#endif
 
 namespace ink::attn {
 template <unsigned A, unsigned B, unsigned Out, unsigned K, bool Transpose>
@@ -196,6 +199,28 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             constexpr bool fresh = false;
 #endif
 #endif
+#ifdef INK_STREAM_QK
+            const bool stream = batch == 1 && full;
+            if (stream && i) {
+                auto address = partial.get_write_ptr() << 4;
+                if (i == 1) {
+                    seed_stream(address);
+                }
+                stream_probability(address);
+                p.wait_front(vector_tiles);
+                matmul_four<25, 22, 27, 4, false>(0, burst::values(full, pos, plan.page(i)));
+                p.pop_front(vector_tiles);
+                pv.wait_front(4);
+                clock_mark(6);
+                auto current = pv.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+                accumulate(state, reinterpret_cast<const float*>(current), 0, 3, false);
+#endif
+                pv.pop_front(4);
+                clock_mark(7);
+                continue;
+            }
+#endif
 #ifdef INKLING_PIPELINED_QK
             if (!prefetched) {
                 matmul_four<18, 21, 24, 4, true>(0, burst::keys(full));
@@ -261,6 +286,9 @@ inline void sdpa_compute(unsigned worker, unsigned batch, bool full) {
             // Unpack and math can start QK(i+1) while pack is still
             // evaluating probabilities for i. The two score slots alternate.
             prefetched = i + 1 < plan.count && !plan.relative(i + 1);
+#ifdef INK_STREAM_QK
+            prefetched &= !stream;
+#endif
             if (prefetched) {
                 matmul_four<18, 21, 24, 4, true>(0, burst::keys(full));
             }

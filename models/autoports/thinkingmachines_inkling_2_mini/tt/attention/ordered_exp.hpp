@@ -24,7 +24,7 @@ inline void ink_exp5() {
         sfpi::dst_reg++;
     }
 }
-#ifdef INKLING_SFPU_CAST
+#if defined(INKLING_SFPU_CAST) || defined(INK_STREAM_QK)
 // Positive probabilities use the same nearest-even binary16 conversion
 // and power-of-two scale as half_store. Put the encoded bits in the high
 // word of an FP32 register. All low bits are zero, so the ordinary BF16
@@ -79,7 +79,7 @@ namespace ckernel {
 inline void ink_exp5_tile([[maybe_unused]] unsigned tile) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_exp5, (8), tile, VectorMode::RC));
 }
-#ifdef INKLING_SFPU_CAST
+#if defined(INKLING_SFPU_CAST) || defined(INK_STREAM_QK)
 template <unsigned Tile>
 inline void ink_accumulate_probability_tile() {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, ink_accumulate_probability, (Tile), Tile, VectorMode::C));

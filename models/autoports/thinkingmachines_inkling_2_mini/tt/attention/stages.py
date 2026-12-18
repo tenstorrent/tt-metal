@@ -96,6 +96,8 @@ def timing(mesh, checkpoint, data, failures):
         "four": dict(wide_four=True),
         "block K": dict(wide_block_k=True),
         "row twin four block K": dict(**rows, twin_pv=True, wide_four=True, wide_block_k=True),
+        "split": dict(split_pages=True),
+        "split row twin four block K": dict(**rows, twin_pv=True, wide_four=True, wide_block_k=True, split_pages=True),
     }
     print("timing baseline", flush=True)
     baseline = check(*args, **common)

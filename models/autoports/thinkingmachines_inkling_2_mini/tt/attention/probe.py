@@ -14,7 +14,7 @@ from ...reference.weights import Checkpoint
 from ..layer import buffer, kernel, workers
 from ..platform_probe import traced_us
 from ..rectangles import cover
-from . import edge
+from . import edge, spread
 from .buffers import attention_buffers
 from .packing import coefficients, decode_half, decode_history, history, injected_projections, paged_kv, relative_bank
 
@@ -157,6 +157,7 @@ def check(
     clocks=False,
     last_position=False,
     final_page_start=False,
+    physical_kv=False,
 ):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
@@ -226,8 +227,16 @@ def check(
     rings = [history(g, r, prefix, pages, n_pages, precise_history, float_ring) for r in range(4)]
     raw = upload(rings, ttnn.float32 if float_ring else ttnn.bfloat16)
     pos = upload(positions, ttnn.int32)
-    table = upload(edge.page_table(pages) if last_position or final_page_start else pages, ttnn.int32)
+    logical = edge.page_table(pages) if last_position or final_page_start else pages
+    if physical_kv:
+        assert final_page_start and batch == 1 and not paired
+        logical, total = edge.physical_table(pages, n_pages)
+        print("physical KV pages", logical.unique().numel(), flush=True)
+    table = upload(logical, ttnn.int32)
     kv = upload([paged_kv(g, r, prefix, pages, n_pages, fp16_kv, paired) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    compact = kv
+    if physical_kv:
+        kv = spread.expand(mesh, compact, n_pages, total, int(pages[0, 0]))
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"], paired=low_rel), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch + (72 if clocks else 0), 128, dtype=torch.bfloat16))
@@ -262,7 +271,9 @@ def check(
         return torch.stack([ttnn.to_torch(a).float() for a in ttnn.get_device_tensors(t)])
 
     values = host(out)[:, : 22 * batch].reshape(4, 22, batch, 128)
-    cached = host(kv).view(4, n_pages, 8 if paired else 4, 128, 128)
+    if physical_kv:
+        spread.transfer(kv, compact, n_pages, n_pages)
+    cached = host(compact).view(4, n_pages, 8 if paired else 4, 128, 128)
     updated = host(raw).view(4, n_pages, 4, 3, 128)
     inactive = [i for i in range(batch) if i not in rows]
     if not contiguous:
@@ -461,14 +472,14 @@ def latency(mesh, checkpoint, directory):
         print("identical local schedules", pos, flush=True)
 
 
-def long_latency(mesh, checkpoint, directory):
+def long_latency(mesh, checkpoint, directory, *, stream=False, physical_kv=False):
     """Compare global B1 timing at 32K separately allocated tokens and a repeated prefix at 1M-128."""
     shared = ("INK_NEW_PARTIAL", "INK_COMBINE_FOUR", "INK_CONTEXT_RNE", "INK_EARLY_PAD")
     dense = ("INK_HALF_RNE", "INK_DENSE_DECODE")
     failures = []
     for pos, aliased in ((32768, False), (128, True)):
         control = None
-        for mode in (
+        modes = (
             (),
             ("INK_BURST_KV",),
             ("INK_ROTATE_KV",),
@@ -479,7 +490,15 @@ def long_latency(mesh, checkpoint, directory):
             dense + ("INK_ROTATE_KV",),
             dense + ("INK_BURST_KV",),
             dense + ("INK_ROTATE_KV", "INK_BURST_KV"),
-        ):
+        )
+        if stream:
+            modes = (
+                (),
+                ("INK_STREAM_QK",),
+                ("INK_STREAM_QK", "INK_BURST_KV"),
+                ("INK_STREAM_QK", "INK_ROTATE_KV", "INK_BURST_KV"),
+            )
+        for mode in modes:
             print("global schedule", pos, aliased, mode, flush=True)
             observed = check(
                 mesh,
@@ -504,6 +523,7 @@ def long_latency(mesh, checkpoint, directory):
                 extra=shared + mode,
                 clocks=True,
                 final_page_start=aliased,
+                physical_kv=physical_kv and aliased,
             )
             if control is None:
                 control = observed
@@ -590,6 +610,8 @@ def main():
     p.add_argument("--determinism", action="store_true")
     p.add_argument("--latency", action="store_true")
     p.add_argument("--long-latency", action="store_true")
+    p.add_argument("--stream-latency", action="store_true")
+    p.add_argument("--physical-kv", action="store_true")
     p.add_argument("--burst-kv", action="store_true")
     p.add_argument("--fixed", action="store_true")
     p.add_argument("--fast", action="store_true")
@@ -609,6 +631,10 @@ def main():
     p.add_argument("--chunk", action="store_true")
     p.add_argument("--coverage", action="store_true")
     args = p.parse_args()
+    if args.physical_kv and not (args.stream_latency or args.long_latency):
+        p.error("--physical-kv requires --stream-latency or --long-latency")
+    if args.stream_latency and (args.burst_kv or args.paired or args.latency or args.long_latency or args.determinism):
+        p.error("--stream-latency runs its own unpaired transfer and matmul comparisons")
     if args.burst_kv and (args.paired or args.latency or args.long_latency or args.determinism):
         p.error("--burst-kv requires an unpaired coverage, timing, chunk or single-step probe")
     extra = ("INK_BURST_KV",) if args.burst_kv else ()
@@ -622,8 +648,8 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        if args.long_latency:
-            long_latency(mesh, checkpoint, directory)
+        if args.long_latency or args.stream_latency:
+            long_latency(mesh, checkpoint, directory, stream=args.stream_latency, physical_kv=args.physical_kv)
             return
         if args.latency:
             latency(mesh, checkpoint, directory)

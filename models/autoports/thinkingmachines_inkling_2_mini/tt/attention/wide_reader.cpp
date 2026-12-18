@@ -151,6 +151,16 @@ void kernel_main() {
     unsigned epoch = 0;
     unsigned flag = get_semaphore(2);
     auto counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag);
+#ifdef INK_SPLIT_PAGES
+    const unsigned owner = p.worker % 3;
+    const unsigned done = get_semaphore(3);
+    auto received = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done);
+#endif
+#endif
+#ifdef INK_SPLIT_PAGES
+    const bool copy_key = owner == 0, copy_value = owner == 1;
+#else
+    constexpr bool copy_key = true, copy_value = true;
 #endif
     for (unsigned task = p.worker; task < p.q_count(); task += cores) {
         QueryTask t(p, task);
@@ -193,6 +203,22 @@ void kernel_main() {
                 v.reserve_back(16);
 #ifdef INKLING_GROUPED
                 ++epoch;
+#ifdef INK_SPLIT_PAGES
+                // K and V have separate owners. Each owner waits for two
+                // remote reservations before publishing to either peer.
+                if (owner != 0) {
+                    noc_semaphore_inc(remote(0, flag), 1);
+                }
+                if (owner != 1) {
+                    noc_semaphore_inc(remote(1, flag), 1);
+                }
+                if (owner == 2) {
+                    noc_semaphore_wait_min(received, 2 * epoch);
+                    k.push_back(16);
+                    v.push_back(16);
+                    continue;
+                }
+#else
                 if (p.worker % 3) {
                     noc_semaphore_inc(remote(0, flag), 1);
                     noc_semaphore_wait_min(counter, epoch);
@@ -201,19 +227,28 @@ void kernel_main() {
                     continue;
                 }
 #endif
+#endif
                 for (unsigned tile = 0; tile < 16; ++tile) {
-#ifdef INK_SHARED_PAGES
+#ifdef INK_SPLIT_PAGES
+                    unsigned j = (tile + p.worker / 3 + owner * 4) % 16;
+#elif defined(INK_SHARED_PAGES)
                     // One reader per three workers. Stagger the starting bank.
                     unsigned j = (tile + p.worker / 3) % 16;
 #else
                     unsigned j = tile;
 #endif
-                    noc_async_read(
-                        kv.get_noc_addr(kv_tile(physical, head, 0, term) + j),
-                        k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
-                        2048);
-                    noc_async_read(
-                        kv.get_noc_addr(kv_tile(physical, head + 2, 0, term) + j), v.get_write_ptr() + j * 2048, 2048);
+                    if (copy_key) {
+                        noc_async_read(
+                            kv.get_noc_addr(kv_tile(physical, head, 0, term) + j),
+                            k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048,
+                            2048);
+                    }
+                    if (copy_value) {
+                        noc_async_read(
+                            kv.get_noc_addr(kv_tile(physical, head + 2, 0, term) + j),
+                            v.get_write_ptr() + j * 2048,
+                            2048);
+                    }
                 }
                 noc_async_read_barrier();
                 // Masking cannot eliminate a NaN already present in a dot product.
@@ -232,11 +267,15 @@ void kernel_main() {
                             unsigned n = first >= limit ? 0 : limit - first;
                             if (n < 16) {
                                 unsigned offset = half * 512 + n * 32;
-                                noc.async_write_zeros(
-                                    CoreLocalMem<uint32_t>(k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
-                                    (16 - n) * 32);
-                                noc.async_write_zeros(
-                                    CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset), (16 - n) * 32);
+                                if (copy_key) {
+                                    noc.async_write_zeros(
+                                        CoreLocalMem<uint32_t>(k.get_write_ptr() + (j % 4 * 4 + j / 4) * 2048 + offset),
+                                        (16 - n) * 32);
+                                }
+                                if (copy_value) {
+                                    noc.async_write_zeros(
+                                        CoreLocalMem<uint32_t>(v.get_write_ptr() + j * 2048 + offset), (16 - n) * 32);
+                                }
                             }
                         }
                     }
@@ -244,6 +283,15 @@ void kernel_main() {
                 }
 #ifdef INKLING_GROUPED
                 noc_semaphore_wait_min(counter, 2 * epoch);
+#ifdef INK_SPLIT_PAGES
+                const unsigned src = owner ? v.get_write_ptr() : k.get_write_ptr();
+                noc_async_write(src, remote(1 - owner, src), 32768);
+                noc_async_write(src, remote(2, src), 32768);
+                noc_async_write_barrier();
+                noc_semaphore_inc(remote(1 - owner, done), 1);
+                noc_semaphore_inc(remote(2, done), 1);
+                noc_semaphore_wait_min(received, epoch);
+#else
                 for (unsigned i = 1; i <= 2; ++i) {
                     noc_async_write(k.get_write_ptr(), remote(i, k.get_write_ptr()), 32768);
                     noc_async_write(v.get_write_ptr(), remote(i, v.get_write_ptr()), 32768);
@@ -252,6 +300,7 @@ void kernel_main() {
                 for (unsigned i = 1; i <= 2; ++i) {
                     noc_semaphore_inc(remote(i, flag), 1);
                 }
+#endif
 #endif
                 k.push_back(16);
                 v.push_back(16);

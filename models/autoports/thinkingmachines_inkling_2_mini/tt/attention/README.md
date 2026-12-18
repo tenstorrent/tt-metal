@@ -317,3 +317,17 @@ Estimate .06 h, actual .04 h for the diagnostic. CPU encoding round-trips and of
 The optional `--wide-four` fold reuses each stripe's correction factor across four independent vectors. It uses the existing bias scratch after the last page. It requires `--sfpu-accum`. The resident-only `--wide-block-k` variant sends the four K steps of QK and PV to the row MOP together with `matmul_block_k`. Firmware retains its dynamic throttle control. Both participate in the isolated `stages --timing` probe. Estimate .08 h, actual .04 h. Offline compute and DMA builds passed. Strict CPU compilation found unused arguments in the conditional head-worker selector. Marking those arguments as potentially unused fixed the warning, and the full schedule test passed under `-Wall -Wextra -Werror`.
 
 In `INK_PACK_PROMPTS` the writer skips each independent prompt's padded KV rows. The reader must clear the matching rows of both K and V before matmul because a zero probability times a stale NaN produces a NaN. The reader now uses each packed page's own endpoint. Estimate .03 h, actual .02 h. Offline DMA compilation passed in four configurations. A CPU check covered every face of every page index 0 through 15 and every valid length 1 through 128.
+
+### Traversing a 1M cache on chip
+
+The standalone probes accept `--physical-kv` with `probe --long-latency`, `probe --stream-latency` or `check_prefill --tail`. They allocate distinct addresses for all 8192 pages. A device-side copy replicates the immutable prefix page into 1 GiB of storage per chip before timing. The suffix and its predecessor retain their original page IDs so the raw convolution ring can stay compact. FP32 goldens still use the exact multiplicity of each distinct page value. Add `--tail-rows 128`, `512` or `2048` for prefill. The repeated contents still favor paths that skip a PV rescaling, so leave `--stable-pv` disabled.
+
+The `--stream-latency` comparison targets one global decode token. Each stripe's first page retains the original RVV path for masking and relative bias. For its later pages `INK_STREAM_QK` holds the maximum in SFPU LReg7 across QK and PV matmuls. On each page it updates that maximum over 128 keys and writes probability words directly to the packer. Unused rows of the first tile return FP32 denominator terms and the new maximum to the RVV recurrence. This removes a full score round trip through L1. The DRAM floors for one TP shard at 512 GB/s are 65.8 µs for 257 pages and 2097.2 µs for 8192 pages.
+
+The wide `--split-pages` diagnostic requires `--shared-pages`. Separate owners read K and V and send their half of the page to the other two workers. Semaphore 2 counts remote reservations. Semaphore 3 counts completed transfers. This halves the maximum bytes each source must inject on the NoC while keeping total traffic constant.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Separate K and V owners | .08 | .04 | DMA builds passed. A CPU simulation covered 273 asynchronous states across six epochs. |
+| Stream B1 scores through SFPU | .15 | .07 | Offline unpack, math and pack builds passed for both DRAM layouts. |
+| Allocate unique addresses for the full cache | .10 | .04 | DMA build passed. A CPU check matched 32 physical page permutations to the aliased fixture. |

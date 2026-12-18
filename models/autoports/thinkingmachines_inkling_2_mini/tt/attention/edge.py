@@ -20,6 +20,18 @@ def page_table(ids, tail_pages=1):
     return table
 
 
+def physical_table(ids, count, tail_pages=1):
+    """Unique KV page IDs for the same contents as page_table, retaining the raw history addresses."""
+    if ids.shape[0] != 1 or int(ids.min()) < 0 or int(ids.max()) >= count:
+        raise ValueError((ids.shape, count))
+    table = page_table(ids, tail_pages)
+    added = PAGES - 1 - tail_pages
+    table[0, :added] = torch.arange(count, count + added, dtype=table.dtype)
+    if table.unique().numel() != PAGES:
+        raise ValueError("Expected distinct physical pages")
+    return table, count + added
+
+
 def reference(g, weights, full, pages=PAGES, *, row=ROW):
     """Physical page zero is repeated pages-1 times, followed by page one."""
     if pages < 10:
