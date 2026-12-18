@@ -55,6 +55,12 @@ if [ $ok == 1 ]; then
       2>&1 | sed 's/^/[probe] /'
     [ ${PIPESTATUS[0]} == 0 ] || RC=1
   fi
+  if [ -n "${EVAL_CMD:-}" ]; then  # e.g. an eval runner; gets PORT / BASE_URL; its rc becomes the job's
+    echo "[serve] $(date -u +%FT%TZ) eval: $EVAL_CMD"
+    PORT=$PORT BASE_URL="http://127.0.0.1:$PORT/v1" bash -c "$EVAL_CMD" 2>&1 | sed 's/^/[eval] /'
+    [ ${PIPESTATUS[0]} == 0 ] || RC=1
+    echo "[serve] $(date -u +%FT%TZ) eval done"
+  fi
   curl -s "http://127.0.0.1:$PORT/metrics" | grep -E "^vllm:(num_preemptions_total|prompt_tokens_total|generation_tokens_total|prefix_cache_(queries|hits)_total)" | sed 's/^/[metrics] /'
 fi
 echo "[serve] $(date -u +%FT%TZ) stopping server"
