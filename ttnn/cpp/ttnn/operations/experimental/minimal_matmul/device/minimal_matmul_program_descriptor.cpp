@@ -887,7 +887,11 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
                                (dfb == DFB_IN2 && use_bias) ||
                                ((dfb == DFB_TERNARY_A || dfb == DFB_TERNARY_B) && use_fused_ternary);
             if (bound && format == tt::DataFormat::Float32) {
-                compute_unpack_modes.emplace(dfb, tt::tt_metal::UnpackMode::UnpackToSrc);
+                // GeGLU copies the fp32 partial sums straight to DST (compute_metal2.cpp matmul_blocks_swiglu)
+                compute_unpack_modes.emplace(
+                    dfb,
+                    (dfb == DFB_INTERMEDIATE && swiglu_gelu_tanh) ? tt::tt_metal::UnpackMode::UnpackToDest
+                                                                  : tt::tt_metal::UnpackMode::UnpackToSrc);
             }
         }
     }

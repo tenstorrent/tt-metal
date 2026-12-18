@@ -428,16 +428,19 @@ def run_prof(args):
         pm.warmup(cache, max_chunk=S)
         prof = os.environ.get("PF_PROF") == "1"
         ids = torch.randint(100, 200000, (S,))
+        A = args.start  # chunk start (eager profile only): attention then reads A + S positions of (garbage) cache
         if prof:  # layer by layer, reading the profiler after each (cores keep ~125 zones per RISC)
             x = pm._res(pm.embed(ids))
             for i in pm.layers:
-                xn = pm.forward_chunk(ids, cache, tables, 0, 0, x=x, layers=[i], e=S)
+                xn = pm.forward_chunk(ids, cache, tables, A, A, x=x, layers=[i], e=A + S)
                 ttnn.deallocate(x)
                 x = xn
                 ttnn.synchronize_device(mesh)
                 ttnn.ReadDeviceProfiler(mesh)
             ttnn.deallocate(x)
             print("PROF eager chunk done", flush=True)
+            if A:
+                return
         n = pm.capture_traces(cache, sizes=(S,), offsets=(0,))
         tid = pm.traces[pm.trace_key(S, 0, 0)]
         print(f"captured {n}", flush=True)
@@ -482,6 +485,7 @@ if __name__ == "__main__":
     ap.add_argument("--res-fp32", action="store_true")
     ap.add_argument("--sdpa-chunks", default="")
     ap.add_argument("--len", type=int, default=0)
+    ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--lens", default="128,4096,32768")
     ap.add_argument("--parts", action="store_true")
     ap.add_argument("--rows", action="store_true")

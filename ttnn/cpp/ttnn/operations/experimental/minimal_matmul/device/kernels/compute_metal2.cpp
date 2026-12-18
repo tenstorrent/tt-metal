@@ -484,6 +484,22 @@ void matmul_blocks_swiglu(
         uint32_t in1_index_offset = 0;
         for (uint32_t N_start = 0; N_start < N_block_tiles; N_start += subblock_w) {
             tile_regs_acquire();
+#ifdef SWIGLU_GATE_GELU_TANH
+            if (add_partials) {
+                // GeGLU: the fp32 partial sums of K blocks 0..K-2 go to DST exactly (the host unpacks the intermediate
+                // to DST) and the last K block accumulates onto them there: no add through the 19-bit source registers
+                reconfig_data_format_srca(in1_dfb, interm_dfb);
+                copy_init(interm_dfb);
+                uint32_t dst = 0;
+                for (uint32_t h = 0; h < subblock_h; h++) {
+                    for (uint32_t w = 0; w < subblock_w; w++) {
+                        copy_tile(interm_dfb, (M_start + h) * full_N_block_tiles + N_start + w, dst++);
+                    }
+                }
+                reconfig_data_format_srca(interm_dfb, in1_dfb);
+                matmul_block_init(in0_dfb, in1_dfb, false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
+            }
+#endif
             uint32_t in0_index = in0_index_offset;
             uint32_t in1_index = in1_index_offset;
             for (uint32_t inner_dim = 0; inner_dim < K_block_tiles; inner_dim++) {
@@ -500,7 +516,11 @@ void matmul_blocks_swiglu(
                 in0_index++;
                 in1_index += full_N_block_tiles;
             }
+#ifdef SWIGLU_GATE_GELU_TANH
+            if (false) {
+#else
             if (add_partials) {
+#endif
                 // DST -> SrcB, partial-sum tile -> SrcA
                 reconfig_data_format_srca(in1_dfb, interm_dfb);
                 add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(interm_dfb);
