@@ -269,7 +269,16 @@ FORCE_INLINE void read_blob_poll(uint32_t base_addr, uint32_t cb, uint32_t p0, u
     const uint32_t tsz = get_tile_size(cb);
     const InterleavedAddrGenFast<true> g{
         .bank_base_address = base_addr, .page_size = tsz, .data_format = get_dataformat(cb)};
+    // at most 8 chunks in flight on this NOC (dynamic NOC mode counters), so the issue never blocks: poll instead
+    auto inflight = [] {
+        return get_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index) +
+               get_noc_counter_val<1 - proc_type, NocBarrierType::READS_NUM_ISSUED>(noc_index) -
+               NOC_STATUS_READ_REG(noc_index, NIU_MST_RD_RESP_RECEIVED);
+    };
     for (uint32_t i = 0; i < n; i += 8) {
+        while (inflight() >= 8) {
+            mp.poll();
+        }
         const uint32_t m = n - i < 8 ? n - i : 8;
         noc_async_read(g.get_noc_addr(p0 + i * 8), get_write_ptr(cb) + i * tsz, m * tsz);
         mp.poll();

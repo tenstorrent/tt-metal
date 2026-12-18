@@ -20,6 +20,7 @@
 #define Q4_TS(i)
 #endif
 #include "hc_mix.hpp"
+#include "allreduce.hpp"
 #if defined(TRISC)
 #include "api/compute/copy_dest_values.h"
 #endif
@@ -140,30 +141,6 @@ FORCE_INLINE void send_rows(
     noc_semaphore_inc(get_noc_addr(x, y, sem), 1);
 }
 
-// (copied from gdn_layer.cpp) tile j of cb_gg -> HC core j of the other chip (rb slot, global semaphore), j in [t0, t1)
-FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
-    arg_idx += 2;  // dst_mesh, dst_chip (1D fabric, one hop: unused)
-    auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
-    conn.open();
-    auto rid = PacketHeaderPool::allocate_header_n(1);
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
-    fabric_set_unicast_route<false>(hdr, 1);
-    const uint32_t tsz = get_tile_size(cb_gg);
-    const uint32_t src0 = get_read_ptr(cb_gg);
-    const uint32_t rb = CA(A_RB), gsem = CA(A_GSEM);
-    for (uint32_t j = t0; j < t1; j++) {
-        const uint32_t x = CA(A_HCT + 2 * j), y = CA(A_HCT + 2 * j + 1);
-        hdr->to_noc_fused_unicast_write_atomic_inc(
-            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                get_noc_addr(x, y, rb), get_noc_addr(x, y, gsem), 1, false},
-            tsz);
-        conn.wait_for_empty_write_slot();
-        conn.send_payload_without_header_non_blocking_from_address(src0 + j * tsz, tsz);
-        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
-    }
-    conn.close();
-    noc_async_full_barrier();
-}
 FORCE_INLINE void exp_rects(uint32_t* rc) {
     for (uint32_t i = 0; i < 10; i++) {
         rc[i] = CA(A_EXPR + i);
@@ -544,21 +521,16 @@ void kernel_main() {
         cb_reserve_back(C::cb_pin, R);
         cb_push_back(C::cb_pin, R);
         stamp<cb_ts>(24);
-        // remote partial tile lands in rb (persistent L1, parity slot), global semaphore decremented (not reset)
-        volatile tt_l1_ptr uint32_t* gs = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(CA(A_GSEM));
-        noc_semaphore_wait_min(gs, 1);
-        noc_semaphore_inc(get_noc_addr(CA(A_GSEM)), 0xFFFFFFFFu);
-        noc_async_atomic_barrier();
+        // remote partial lands in rb (persistent L1, parity slot); allreduce.hpp, packed at B <= 16
         cb_reserve_back(cb_rr, 1);
-        noc_async_read(get_noc_addr(CA(A_RB)), get_write_ptr(cb_rr), get_tile_size(cb_rr));
-        noc_async_read_barrier();
+        ar::hc_recv_packed(get_write_ptr(cb_rr), B, idx, A_HCT, CA(A_RB), CA(A_GSEM));
         cb_push_back(cb_rr, 1);
         stamp<cb_ts>(26);
     }
     if constexpr (Role::mhub) {
         wait_sem(get_semaphore(SEM_G), 64);
         stamp<cb_ts>(30);
-        fabric_send_tiles(0, 32, NPA);
+        ar::fabric_send_packed(B, 0, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), NPA);
         stamp<cb_ts>(31);
     }
     stamp<cb_ts>(190);
@@ -778,7 +750,7 @@ void kernel_main() {
     if constexpr (Role::hc) {
         const uint32_t j = idx;
         cb_wait_front(cb_yp, 1);
-        send_to(get_read_ptr(cb_yp), 2048, mhub_x, mhub_y, raddr(NCT("off_gg")) + j * 2048, get_semaphore(SEM_G));
+        ar::hc_push_packed(get_read_ptr(cb_yp), B, j, mhub_x, mhub_y, raddr(NCT("off_gg")), get_semaphore(SEM_G));
         write_pages(CA(A_DBGO), cb_yp, 0, j, 1, 1);
         stamp<cb_ts>(27);
         cb_wait_front(cb_hn, 4);
@@ -790,7 +762,7 @@ void kernel_main() {
     }
     if constexpr (Role::mhub) {
         wait_sem(get_semaphore(SEM_G), 64);
-        fabric_send_tiles(32, 64, NPA);
+        ar::fabric_send_packed(B, 1, raddr(NCT("off_gg")), A_HCT, CA(A_RB), CA(A_GSEM), NPA);
         stamp<cb_ts>(30);
     }
     stamp<cb_ts>(190);
