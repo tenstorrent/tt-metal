@@ -8,9 +8,14 @@ SNAP_ROOT=${SNAP_ROOT:-/tmp/claude-1000/s/694443556565/scratchpad/snaps}
 mkdir -p "$SNAP_ROOT"
 REV=$(git -C "$MAIN" rev-parse --short HEAD)
 SNAP="$SNAP_ROOT/$REV"
+# one worktree add at a time (two jobs queued at once for the same commit raced: git index.lock / half trees)
+exec 9>"$SNAP_ROOT/.add.lock"
+flock 9
 if [ ! -d "$SNAP" ]; then
   git -C "$MAIN" worktree add --detach "$SNAP" "$REV" > /dev/null
 fi
+flock -u 9
+exec 9>&-
 export SNAP PYTHONPATH="$SNAP" TT_METAL_HOME="$MAIN"
 cd "$SNAP"
 exec bash "$MAIN/models/autoports/mistralai_nemochonk_nano_95b_a7b_preview/tools/devjob.sh" "$@"
