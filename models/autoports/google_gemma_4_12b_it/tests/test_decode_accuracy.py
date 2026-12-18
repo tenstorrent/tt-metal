@@ -33,11 +33,19 @@ def main():
     ap.add_argument("--prefill", type=int, default=0, help="tokens prefilled before decoding (0: decode everything)")
     ap.add_argument("--max-steps", type=int, default=100000)
     ap.add_argument("--out", default="/home/ttuser/bringup-gemma4-12b-p150/work/logs/decode/acc")
+    ap.add_argument(
+        "--goldens",
+        default=G,
+        help="dir of <text>/ids.pt + <text>/logits.pt (fp32_ref goldens: every position; or fp32_ref score: its positions)",
+    )
     args = ap.parse_args()
-    ids = [torch.load(f"{G}/{t}/ids.pt").long() for t in args.texts]
+    G_ = args.goldens
+    ids = [torch.load(f"{G_}/{t}/ids.pt").long() for t in args.texts]
     R = len(ids)
     S = [len(x) for x in ids]
-    max_len = 2048 if max(S) <= 2048 else 4096
+    max_len = 2048
+    while max_len < max(S):
+        max_len *= 2
     dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
     try:
         core = Gemma4Core(dev, max_seq_len=max_len, load_prefill=args.prefill > 0)
@@ -93,12 +101,18 @@ def main():
         ok = True
         summary = {}
         for r, t in enumerate(args.texts):
-            ref = torch.load(f"{G}/{t}/logits.pt")["logprobs_fp16"]
+            d = torch.load(f"{G_}/{t}/logits.pt")
             n = len(lps[r])
             first = p0 - 1 if p0 > 0 else 0
             pos = torch.arange(first, first + n)
             tt = torch.stack([x.float() for x in lps[r]])
-            rf = ref[pos].float()
+            if "logprobs_fp16" in d:  # goldens: a row per position
+                rf = d["logprobs_fp16"][pos].float()
+            else:  # fp32_ref score output: rows at d["positions"] only
+                row = {int(q): i for i, q in enumerate(d["positions"].tolist())}
+                have = torch.tensor([int(q) in row for q in pos])
+                pos, tt = pos[have], tt[have]
+                rf = d["logprobs"][[row[int(q)] for q in pos]].float()
             kl_all = (rf.exp() * (rf - tt)).sum(-1)
             top1_all = (tt.argmax(-1) == rf.argmax(-1)).float()
             # accuracy skill: score system/user/model-written next tokens only (not tool output, headers, bos)
