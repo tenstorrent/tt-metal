@@ -407,17 +407,6 @@ class DFlashRunner:
             self.lookup16_pass()
             ttnn.end_trace_capture(mesh, tid3, cq_id=0)
             self.lookup16_trace = tid3
-        self.pass_traces = None
-        if __import__("os").environ.get("DFLASH_PASS_TIMING", "0") == "1":
-            # (diagnosis) the three passes as separate traces, each replayed and synchronized on its own
-            self.pass_traces = []
-            for f in (self.fused.forward, self.verify.forward, self.fused.context):
-                t = ttnn.begin_trace_capture(mesh, cq_id=0)
-                f()
-                ttnn.end_trace_capture(mesh, t, cq_id=0)
-                self.pass_traces.append(t)
-            self.pass_ms = [0.0, 0.0, 0.0]
-            self.pass_n = 0
 
     def release_traces(self):
         """Release the round trace (after the device has finished every queued replay)."""
@@ -435,9 +424,6 @@ class DFlashRunner:
             if getattr(self, k, None) is not None:
                 ttnn.release_trace(self.model.mesh_device, getattr(self, k))
             setattr(self, k, None)
-        for t in getattr(self, "pass_traces", None) or []:
-            ttnn.release_trace(self.model.mesh_device, t)
-        self.pass_traces = None
 
     def set_draft_window(self, w):
         """The drafter's attention window (0: none, the checkpoint's setting); call with no trace captured (a captured
@@ -525,26 +511,7 @@ class DFlashRunner:
         """Queue one traced round (draft, verify, context) and a non-blocking read of its result. Returns (host result,
         event recorded after the read)."""
         mesh = self.model.mesh_device
-        if getattr(self, "pass_traces", None):
-            import time as _t
-
-            ttnn.synchronize_device(mesh)
-            for i, t in enumerate(self.pass_traces):
-                t0 = _t.perf_counter()
-                ttnn.execute_trace(mesh, t, cq_id=0, blocking=False)
-                ttnn.synchronize_device(mesh)
-                self.pass_ms[i] += (_t.perf_counter() - t0) * 1e3
-            self.pass_n += 1
-            if self.pass_n % 200 == 0:
-                from loguru import logger
-
-                logger.info(
-                    f"DFLASH_PASS_TIMING over {self.pass_n} rounds: draft {self.pass_ms[0] / self.pass_n:.3f} "
-                    f"verify {self.pass_ms[1] / self.pass_n:.3f} context {self.pass_ms[2] / self.pass_n:.3f} ms"
-                )
-                self.pass_ms, self.pass_n = [0.0, 0.0, 0.0], 0
-        else:
-            ttnn.execute_trace(mesh, self.round_trace, cq_id=0, blocking=False)
+        ttnn.execute_trace(mesh, self.round_trace, cq_id=0, blocking=False)
         host = self._read_result()
         return host, ttnn.record_event(mesh, 0)
 

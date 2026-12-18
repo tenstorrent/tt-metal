@@ -44,11 +44,6 @@ class DeadSpace:
             if "L1" in str(b.buffer_type) and "SMALL" not in str(b.buffer_type)
         }
         self.owners = sorted((a, sizes[a], frozenset(c)) for a, c in cores.items() if a in sizes)
-        if os.environ.get("DFLASH_DEAD_DUMP", "0") == "1":
-            import json as _j
-
-            for i_ in range(0, len(self.owners), 8):
-                logger.info("DEADDUMP " + _j.dumps([[a, s_, sorted(c)] for a, s_, c in self.owners[i_ : i_ + 8]]))
         logger.info(
             f"gpt-oss DFlash dead space: {len(self.owners)} resident L1 buffers, "
             f"lowest {min((a for a, _, _ in self.owners), default=0)}"

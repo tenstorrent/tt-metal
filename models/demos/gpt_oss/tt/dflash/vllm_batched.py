@@ -123,7 +123,6 @@ B1TAB = os.environ.get("DFLASH_B1TAB", "0") == "1"
 # verify's merge parameters before its round (dflash/argmax.py sample; kernels/argmax_merge.cpp SAMPLE)
 SAMPLE = os.environ.get("DFLASH_SAMPLE", "0") == "1"
 PSEED = os.environ.get("DFLASH_SAMPLE_PSEED", "0") == "1"  # (measurement) per-request seed = hash of the prompt
-SUBT = os.environ.get("DFLASH_SUBT", "0") == "1"  # (r1x) per-sub launch host time
 # (r1x) DFLASH_B1STAGE: a step with 2+ batch-1 rounds writes every round's host inputs (drafter inputs, verify positions,
 # lookup tokens, changed page tables) before the first round is queued (staging tensors for rounds 2..), then queues
 # per round device copies staging -> inputs and the trace: no host write waits behind a running round
@@ -1638,16 +1637,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if self._b1 is not None and len(rows) <= B1_ROWS:
             if self._b1stage is not None and len(rows) > 1 and self._b1.round_trace is not None:
                 subs = self._launch_b1_staged(rows)
-            elif (
-                SUBT
-            ):  # (r1x diagnosis) host time of each sub launch by its index in the step (a write behind a running trace blocks)
-                subs = []
-                for i_, u in enumerate(sorted(rows)):
-                    t_ = time.perf_counter()
-                    subs.append(self._launch_b1(u, *rows[u]))
-                    z_ = self._lstat.setdefault("subt", [[0, 0.0] for _ in range(4)])[min(i_, 3)]
-                    z_[0] += 1
-                    z_[1] += (time.perf_counter() - t_) * 1e3
             else:
                 subs = [self._launch_b1(u, *rows[u]) for u in sorted(rows)]
             return dict(rows=dict(rows), subs=subs, event=subs[-1][2], users=1, b1=True, t0=time.perf_counter())
@@ -2954,13 +2943,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             if DRING_PF:
                 self._dring_eff = {}
             out = GptOssForCausalLM.prefill_forward(self, *args, page_tables_per_layer=page_tables_per_layer, **kwargs)
-            if getattr(self, "_b1_dead", None) is not None and os.environ.get("DFLASH_DEAD_CHECK", "1") == "1":
-                try:  # (the dead-space owners must outlive their views: a freed owner's range goes to prefill buffers)
-                    self._b1_dead.check()
-                except AssertionError as e_:
-                    if not getattr(self, "_dead_bad", False):
-                        logger.warning(f"L1MAP DEADCHECK after prefill {self._pf_n}: {e_}")
-                    self._dead_bad = True
             if DRING_PF and kwargs.get("tokens") is not None:
                 for i_, (s_, n_) in enumerate(zip(slots, prompt_lens)):
                     s_, n_ = int(s_), int(n_)
