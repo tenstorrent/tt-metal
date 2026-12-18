@@ -17,7 +17,7 @@ constexpr uint32_t X_DBG = get_named_compile_time_arg_val("x_dbg");
 static uint32_t own;
 static uint32_t owner_xy[N_OWNERS];
 
-ALWI uint64_t owner_addr(uint32_t o, uint32_t addr) {
+inline uint64_t owner_addr(uint32_t o, uint32_t addr) {
     return get_noc_addr(owner_xy[o] >> 16, owner_xy[o] & 0xFFFF, addr);
 }
 

@@ -58,9 +58,17 @@ class MBuffers:
     big: ttnn.Tensor  # attention output (<=256 tiles) / act (480 tiles)
     x: ttnn.Tensor  # residual slice, 8 tiles
 
+    @staticmethod
+    def columns(dev):
+        """All cores of the M columns (16 M cores + 4 A cores): the attention stage multicasts its output tiles and
+        SEM_ATTN increments to whole columns, so the buffers' range and SEM_ATTN must exist on all of them."""
+        xs = sorted({c.x for c in m_cores(dev)})
+        g = dev.compute_with_storage_grid_size()
+        return [ttnn.CoreCoord(x, y) for x in xs for y in range(g.y)]
+
     @classmethod
     def create(cls, dev):
-        cores = m_cores(dev)
+        cores = cls.columns(dev)
         return cls(
             xn=l1_sharded(dev, cores, (TH, N_OWNERS * NSL * 32)),
             big=l1_sharded(dev, cores, (TH, N_OWNERS * ACT_SL * 32)),
@@ -77,6 +85,7 @@ def cbd(idx, cores_crs, ntiles, dtype=ttnn.bfloat16, tile=ACT_TILE, tensor=None,
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page, tile=ttnn.TileDescriptor(tile))
     if tensor is not None:
         d = ttnn.cb_descriptor_from_sharded_tensor(idx, tensor)
+        d.core_ranges = cores_crs
         d.total_size = ntiles * page
         d.format_descriptors = [fmt]
         return d
@@ -300,5 +309,8 @@ class DecodeLayerM:
                 cbd(CB_XS, crs, NSL),
                 cbd(CB_ACTS, crs, ACT_SL),
             ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0) for i in SEM_IDS_M]
+        col_crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in MBuffers.columns(self.dev)])
+        sems = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=col_crs if i == 0 else crs, initial_value=0) for i in SEM_IDS_M
+        ]
         return kernels, cbs, sems
