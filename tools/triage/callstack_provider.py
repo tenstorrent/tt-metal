@@ -37,6 +37,7 @@ from triage import (
 from dispatcher_data import run as get_dispatcher_data, DispatcherData, DispatcherCoreData
 from elfs_cache import run as get_elfs_cache, ElfsCache
 from ttexalens.hardware.risc_debug import RiscDebug
+from ttexalens.hardware.rocket_core_debug import RocketCoreDebug
 from ttexalens.context import Context
 from ttexalens.gdb.gdb_server import GdbServer, ServerSocket
 from ttexalens.gdb.gdb_client import get_gdb_callstack
@@ -75,6 +76,27 @@ def _pc_not_in_range_message(dispatcher_core_data: DispatcherCoreData) -> str:
     return msg
 
 
+def read_pc(risc_debug: RiscDebug, rewind_pc_for_ebreak: bool, detect_ebreak: bool) -> int:
+    """The PC to look up for the core's top frame.
+
+    A core halted on an ebreak reports the instruction after it, which can belong to another line or function:
+    Quasar puts nothing after an ebreak, and Wormhole and Blackhole drop their padding in builds with lightweight or
+    LLK asserts. So with detect_ebreak, step back to the ebreak the way ttexalens.callstack() does, which also skips
+    Rocket cores: their debug module reports the ebreak's own address. rewind_pc_for_ebreak steps back from the PC
+    that get_pc() reads, for a caller that has already found the ebreak there.
+    """
+    if detect_ebreak and not isinstance(risc_debug, RocketCoreDebug):
+        try:
+            halted_on_ebreak = risc_debug.is_halted() and risc_debug.is_ebreak_hit()
+        except TimeoutDeviceRegisterError:
+            raise
+        except Exception:
+            halted_on_ebreak = False  # e.g. a core without debug hardware, whose PC get_pc() still reads
+        if halted_on_ebreak:
+            return risc_debug.read_gpr(32) - 4
+    return risc_debug.get_pc() - (4 if rewind_pc_for_ebreak else 0)
+
+
 def get_callstack(
     risc_debug: RiscDebug,
     dispatcher_core_data: DispatcherCoreData,
@@ -92,15 +114,17 @@ def get_callstack(
         elfs.append(elfs_cache[dispatcher_core_data.kernel_path])
         offsets.append(dispatcher_core_data.kernel_offset)
     pc: int | None = None
+    # Active ethernet cores run their base firmware, whose debug hardware triage leaves alone in the default view
+    detect_ebreak = dispatcher_core_data.block_type != "active_eth"
     try:
         if not full_callstack:
-            pc = risc_debug.get_pc() - (4 if rewind_pc_for_ebreak else 0)
+            pc = read_pc(risc_debug, rewind_pc_for_ebreak, detect_ebreak)
             try:
                 cs = top_callstack(pc, elfs, offsets, context)
                 if len(cs) == 0:
                     # The first PC read of a running core sometimes resolves in no ELF, so read it once more
                     first_pc = pc
-                    pc = risc_debug.get_pc() - (4 if rewind_pc_for_ebreak else 0)
+                    pc = read_pc(risc_debug, rewind_pc_for_ebreak, detect_ebreak)
                     if pc != first_pc:
                         cs = top_callstack(pc, elfs, offsets, context)
                         log_warning_risc(
@@ -132,9 +156,7 @@ def get_callstack(
                 error_message = str(e) + " - defaulting to top callstack"
                 try:
                     # If full callstack failed, we default to top callstack
-                    pc = risc_debug.get_pc()
-                    if rewind_pc_for_ebreak:
-                        pc = pc - 4
+                    pc = read_pc(risc_debug, rewind_pc_for_ebreak, detect_ebreak)
                     cs = top_callstack(pc, elfs, offsets, context)
                     if len(cs) == 0:
                         error_message = "\n".join([error_message, _pc_not_in_range_message(dispatcher_core_data)])
