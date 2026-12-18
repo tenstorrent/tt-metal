@@ -126,7 +126,26 @@ inline unsigned stripe_bytes(bool low, unsigned stride) {
 static __attribute__((noinline)) void mix(
     uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled, unsigned count) {
     auto src = reinterpret_cast<float*>(input);
-
+#ifdef INK_DUAL_COEFF
+    if (controlled) {
+        auto pair = pair_coefficients(rows, count, blocks);
+        for (unsigned z = 0; z < 2; ++z) {
+            unsigned base = z ? 5 : 0;
+            unsigned n = z ? 2 : blocks;
+            auto sq = splat(0);
+            for (unsigned j = 0; j < width; j += lanes) {
+                auto y = splat(0);
+                for (unsigned k = base; k < base + n; ++k) {
+                    y = madd(read(src + k * width + j), lane(pair, k), y);
+                }
+                save(src + (7 + z) * width + j, y);
+                sq = madd(y, y, sq);
+            }
+            __riscv_vse32_v_f32m4(reinterpret_cast<float*>(temp) + z, sum(sq), 1);
+        }
+        return;
+    }
+#endif
     for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
         asm volatile("" ::: "memory");
         auto total = combine(rows, count);

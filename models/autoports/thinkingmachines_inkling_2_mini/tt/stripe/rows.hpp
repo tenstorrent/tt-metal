@@ -5,8 +5,38 @@
 // Included by compute.hpp inside ink::stripe. A single owner computes
 // the softmax for each row. Two disjoint parts of CB10 hold the input
 // reduction and the coefficient broadcast.
+#ifdef INK_DUAL_COEFF
+// Current blocks occupy lanes 0..4 and the previous pass lanes 5..6.
+// Both softmaxes keep their own reduction order. The RMS, exp and
+// reciprocal refinements run once on both groups of lanes.
+inline Vec max_block(Vec scores, unsigned n) {
+    auto init = __riscv_vlmul_trunc_v_f32m4_f32m1(scores);
+    return broadcast(__riscv_vfredmax_vs_f32m4_f32m1(scores, init, n));
+}
+inline Vec previous(Vec values) { return __riscv_vslidedown_vx_f32m4(values, 5, lanes); }
+inline Vec join_blocks(Vec active, Vec prior) { return __riscv_vslideup_vx_f32m4(active, prior, 5, lanes); }
+inline __attribute__((always_inline)) Vec pair_coefficients(uint32_t rows, unsigned count, unsigned blocks) {
+    auto total = combine(rows, count);
+    auto inv = rms_inv(total);
+    auto dots = __riscv_vslidedown_vx_f32m4(total, 8, lanes);
+    auto scores = mul(mul(dots, inv), splat(1.f / 48));
+    auto maxes = join_blocks(max_block(scores, blocks), max_block(previous(scores), 2));
+    auto values = exp_negative(sub(scores, maxes));
+    auto mass = join_blocks(sum(values, blocks), sum(previous(values), 2));
+    return mul(mul(values, reciprocal(mass)), inv);
+}
+#endif
+
 #ifdef INK_STRIPE_VECTOR
 static __attribute__((noinline)) void owner(uint32_t partial, uint32_t dst, unsigned blocks, bool controlled) {
+#ifdef INK_DUAL_COEFF
+    if (controlled) {
+        auto pair = pair_coefficients(partial, 1, blocks);
+        __riscv_vse32_v_f32m4(reinterpret_cast<float*>(dst), pair, blocks);
+        __riscv_vse32_v_f32m4(reinterpret_cast<float*>(dst) + 8, previous(pair), 2);
+        return;
+    }
+#endif
     auto v = combine(partial, 1);
     auto dot = __riscv_vslidedown_vx_f32m4(v, 8, lanes);
     auto weight = coefficients(v, dot, blocks);

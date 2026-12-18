@@ -1,4 +1,4 @@
-Current item: schedule idle attention workers for the first three pages | started 2026-12-18 18:56:31 UTC | next: validate full 32K drift and collect HTTP parameter tests | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
+Current item: share arithmetic between paired controller softmaxes | started 2026-12-18 18:58:02 UTC | next: complete API test and inspect isolated SiTU errors | latest B1 32768 DRAM utilization: 44.59% at 2bcbb066f66 head workers
 
 # Inkling 2 Mini on QB2
 
@@ -1113,3 +1113,7 @@ For the long continuation the high-KL logits do not all follow an immediate rout
 ### Short context query workers
 
 Estimate 0.04 agent h and 0.02 device h. The 0.0941 ms gain at 128 came from assigning otherwise idle workers to query heads. With 2–3 pages, the extra two reads per head group cost 0.256–0.384 µs per visit at peak DRAM bandwidth. The measured gain at 128 is 2.35 µs per local visit. Test this assignment at B1 for all attention layers below 384 positions. Above that cutoff all workers use the regular three-head assignment. CPU checks cover ownership through 1,048,575 and the idle sentinel plus the unchanged schedule tests.
+
+### Paired controller softmaxes
+
+Estimate 0.06 agent h and 0.02 device h. The two groups already occupy one vector of partial sums. Share the second read of 24×64 bytes and one of two sequences of reciprocal RMS, exponential and reciprocal, preserving independent max and mass reductions. For one 16-lane vector at VLEN 128 this removes roughly 24 loads, 24 adds and 40 arithmetic instructions, at least 352 vector lane-group operations before issue and dependency stalls. The measured controlled branch cost is an upper bound. At 48 paired reductions per step, even 1 µs saved per reduction means 0.048 ms per decode and up to 3.07 ms per 2048-row prompt in four groups. Test behind INK_DUAL_COEFF with no change to live settings.

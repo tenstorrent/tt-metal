@@ -5,6 +5,7 @@
 VARIANTS = (
     "INK_LOW_REL",
     "INK_WIDE_SFEXP",
+    "INK_DUAL_COEFF",
     "INK_CTRL_SFPU",
     "INK_DENSE_PAGES",
     "INK_HEAD_WORKERS",
