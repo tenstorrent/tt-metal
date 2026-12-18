@@ -1,4 +1,4 @@
-Status: current item: long eval tau2 (airline 50 + retail 114 done; telecom 114 resumed at concurrency 16; snapshot 3aba253de15) | started: 2026-12-18T17:35Z | next item: b16 decode probe (QKV phase at TH16, config-ring enlargement), then final sweep + served bench + API tests on the final commit | decode DRAM util b1 32K: 91% (0.909, 29.05 ms per step; target 40%)
+Status: current item: served prefill program-cache misses (tau2: 2343 misses, 1025 s of trace recapture) + fp32 check of tau2 retail trajectories | started: 2026-12-18T22:00Z | next item: attention-stage b16 window (EAGER x STOP), then final sweep + served bench + API tests on the final commit | latest decode DRAM util at b1, 32K: 0.909 (91%; 29.05 ms/step) | long evals: GPQA-198 and tau2 done (no long eval running)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
