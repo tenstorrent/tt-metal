@@ -172,6 +172,10 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     static LoopCosts ag(uint32_t tpp, uint32_t tb);
     int pkt_flits = noc::ETH_PKT_FLITS;  // GCL3: a packet's flits on the sender's NoC route (eth_stream_times)
 };
+// GCL6 (DESIGN.md 2.77): the fused gather's loops for its placement (choose_workers): LoopCosts::ag; debug hook
+// CCL_PLRD=1 (A / B) also ranks the 2-tile reader by its counted cost on its NoC (the NoC1 split under the fabric bit,
+// gather_rd_us), the cost fused_of charges the chosen placement
+LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb);
 struct PlaceRow {
     std::string place;  // "row" | "rows"
     int noc = 0;

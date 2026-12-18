@@ -475,6 +475,14 @@ double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4) {
     return XAG_RD_US * (XAG_RD_INS[tpp] + double(tpp) * cm * XAG_RD_CMD_INS[tpp]) / XAG_RD_INS[2];
 }
 
+LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb) {
+    LoopCosts c = LoopCosts::ag(tpp, tb);
+    if (tpp == 2 && debug::get_or("CCL_PLRD", "") == "1") {
+        c.ret_us = {0.0, gather_rd_us(2, tb, 1) - gather_rd_us(2, tb, 0)};
+    }
+    return c;
+}
+
 uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t tpp) {
     const int64_t P = int64_t(Mt) * Ktl / tpp;
     const int64_t na = cdiv(P, L);
@@ -786,7 +794,7 @@ AgPrice price_ag(
                 gx = std::max(gx, c.cfg.grid_x);
                 gy = std::max(gy, c.cfg.grid_y);
             }
-            const LoopCosts lc = LoopCosts::ag(tpp_f, tb);
+            const LoopCosts lc = fused_ag_loops(tpp_f, tb);  // (GCL6: CCL_PLRD)
             const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
             tp = pl_w.t_pair;
             // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
