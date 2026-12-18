@@ -68,6 +68,7 @@ CB_ROUT = 40
 CB_WSCR = 41
 CB_RSCR = 42
 CB_OSTG = 43
+CB_NEG = 44
 RA_COUNT = 97
 HK_NONE, HK_Q, HK_K, HK_V, HK_KV = range(5)
 NONE = 0xFFFFFFFF
@@ -155,11 +156,12 @@ class AttnStage:
         # output cores: one free (non-M) core per M column; it receives all output tiles and multicasts them down
         mset = {(c.x, c.y) for c in self.m}
         self.out_cores = []
-        for x in mcols:
-            free = [ttnn.CoreCoord(x, y) for y in range(g.y) if (x, y) not in mset]
-            assert free, f"no free core in M column {x}"
-            self.out_cores.append(free[0])
-        assert len(self.out_cores) <= 2
+        frees = [[ttnn.CoreCoord(x, y) for y in range(g.y) if (x, y) not in mset] for x in mcols]
+        self.out_per_col = min(len(f) for f in frees)
+        assert self.out_per_col in (1, 2, 4), frees
+        for f in frees:
+            self.out_cores += f[: self.out_per_col]
+        assert len(self.out_cores) <= 8
         self.out_crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in self.out_cores])
         self.out_dbg = _l1_rm(dev, self.out_cores, (1, DBG_WORDS), dtype=ttnn.uint32)
         self.xy = [_xy(dev, c) for c in self.cores]
@@ -325,7 +327,7 @@ class AttnStage:
                 len(self.rects),
             ]
             a += rect_words
-            a += [len(self.out_cores)] + out_words
+            a += [(len(self.mcols) << 8) | self.out_per_col] + out_words
             a += qh + kh + vh + rh
             a += [self.xy[hub], 1 if i == hub else 0]
             assert len(a) == RA_COUNT, len(a)
@@ -379,20 +381,21 @@ class AttnStage:
             ]
         gy = self.dev.compute_with_storage_grid_size().y
         oargs = ttnn.RuntimeArgs()
-        n_attn_bytes = N_QH * HDT * 1024
-        for c in self.out_cores:
+        heads_per_out = N_QH // self.out_per_col
+        for k, c in enumerate(self.out_cores):
+            h0 = (k % self.out_per_col) * heads_per_out
             v = self.dev.worker_core_from_logical_core(c)
             v0 = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c.x, 0))
             v1 = self.dev.worker_core_from_logical_core(ttnn.CoreCoord(c.x, gy - 1))
             assert v1.y - v0.y == gy - 1 and v0.x == v.x == v1.x
             oargs[c.x][c.y] = [
-                attn_addr,
-                n_attn_bytes,
+                attn_addr + h0 * HDT * 1024,
+                heads_per_out * HDT * 1024,
                 v.x,
                 v0.y,
                 v1.y,
                 v.y,
-                N_QH,
+                heads_per_out,
                 self.out_dbg.buffer_address() if dbg else 0,
             ]
         kernels.append(
@@ -451,10 +454,11 @@ class AttnStage:
             _cb(CB_W, crs, nblk),
             _cb(CB_LINV, crs, 1, f32),
             _cb(CB_W2, crs, nblk),
-            _cb(CB_ROUT, crs, 2),
+            _cb(CB_ROUT, crs, HDT),
             _cb(CB_WSCR, crs, 1),
             _cb(CB_RSCR, crs, 2),
             _cb(CB_OSTG, crs, HDT, page=1024),
+            _cb(CB_NEG, crs, 1),
         ]
         sems = [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=crs, initial_value=0)

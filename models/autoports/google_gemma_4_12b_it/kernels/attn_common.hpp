@@ -54,7 +54,7 @@ constexpr uint32_t RA_MYXY = 19;
 constexpr uint32_t RA_DBG = 20;
 constexpr uint32_t RA_NRECT = 21;  // chunk-core rectangles (x0,y0,x1,y1 virtual), up to 4
 constexpr uint32_t RA_RECTS = 22;
-constexpr uint32_t RA_NOUT = 38;  // output cores (one free core per M column, x<<16|y), up to 2
+constexpr uint32_t RA_NOUT = 38;  // (M columns << 8) | output cores per column; RA_OUTS: column-major x<<16|y
 constexpr uint32_t RA_OUTS = 39;
 constexpr uint32_t RA_QH = 47;   // 16 q H cores (x<<16|y)
 constexpr uint32_t RA_KH = 63;   // 8 k H cores (full: [0] = kv core)
@@ -125,7 +125,9 @@ constexpr uint32_t CB_W2 = 39;
 constexpr uint32_t CB_ROUT = 40;
 constexpr uint32_t CB_WSCR = 41;
 constexpr uint32_t CB_RSCR = 42;
-constexpr uint32_t CB_OSTG = 43;  // reducer output staging: HDT x 1 KB (rows 0..15 of each output tile)
+constexpr uint32_t CB_OSTG = 43;
+constexpr uint32_t CB_NEG =
+    44;  // reader: -max mask tile (rows 0..15)  // reducer output staging: HDT x 1 KB (rows 0..15 of each output tile)
 
 // plan words (reader -> compute, in CB_PLAN)
 constexpr uint32_t PL_NPIECES = 0;

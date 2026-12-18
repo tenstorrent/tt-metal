@@ -62,7 +62,8 @@ void kernel_main() {
     }
     cb_push_back(CB_SCAL, 1);
     cb_reserve_back(CB_ZERO, 1);
-    zero_l1(get_write_ptr(CB_ZERO), BF_TILE);
+    const uint32_t zero_tile = get_write_ptr(CB_ZERO);
+    zero_l1(zero_tile, BF_TILE);
     cb_push_back(CB_ZERO, 1);
     if (ROLE_H && get_arg_val<uint32_t>(RA_HKIND) != HK_NONE) {
         // H reduce scaler 1/hd
@@ -82,6 +83,17 @@ void kernel_main() {
         stamp(dbg, DBG_R_END);
         return;
     }
+    const uint64_t zero_noc = get_noc_addr(zero_tile);
+    cb_reserve_back(CB_NEG, 1);
+    const uint32_t neg_tile = get_write_ptr(CB_NEG);
+    {
+        zero_l1(neg_tile, BF_TILE);
+        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(neg_tile);
+        for (uint32_t w = 0; w < 256; ++w) {
+            t[w] = 0xFF7FFF7Fu;  // faces 0, 1 (rows 0..15): -max bf16
+        }
+    }
+    const uint64_t neg_noc = get_noc_addr(neg_tile);
 
     InterleavedAddrGen<true> kc{.bank_base_address = get_arg_val<uint32_t>(RA_KC), .page_size = KV_TILE};
     InterleavedAddrGen<true> vc{.bank_base_address = get_arg_val<uint32_t>(RA_VC), .page_size = KV_TILE};
@@ -132,6 +144,36 @@ void kernel_main() {
                     noc_async_read(vc.get_noc_addr(tid[j] + dt), wv + (j * HDT + dt) * KV_TILE, KV_TILE);
                 }
             }
+            const bool masked = (first && P.mask_first(b)) || (last && P.mask_last(b));
+            if (masked) {
+                // per tile row: all valid -> copy of the zero tile, none valid -> copy of the -max tile, else built
+                cb_reserve_back(CB_MASK, KB);
+                const uint32_t wm = get_write_ptr(CB_MASK);
+                for (uint32_t j = 0; j < KB; ++j) {
+                    const uint32_t tok0 = (T0 + j) * 32;
+                    if (tok0 >= lo && tok0 + 31 <= ps) {
+                        noc_async_read(zero_noc, wm + j * BF_TILE, BF_TILE);
+                    } else if (tok0 > ps || tok0 + 31 < lo) {
+                        noc_async_read(neg_noc, wm + j * BF_TILE, BF_TILE);
+                    } else {
+                        uint32_t row[16];  // 32 bf16 of one tile row: words 0..7 face 0, 8..15 face 1
+                        for (uint32_t c = 0; c < 32; c += 2) {
+                            const uint32_t t = tok0 + c;
+                            const uint32_t v0 = (t >= lo && t <= ps) ? 0 : 0xFF7F;
+                            const uint32_t v1 = (t + 1 >= lo && t + 1 <= ps) ? 0 : 0xFF7F;
+                            row[c >> 1] = v0 | (v1 << 16);
+                        }
+                        // rows 0..15 only (q rows >= 16 are padding and never used)
+                        volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(wm + j * BF_TILE);
+                        for (uint32_t r = 0; r < 16; ++r) {
+                            for (uint32_t q = 0; q < 8; ++q) {
+                                t[r * 8 + q] = row[q];
+                                t[128 + r * 8 + q] = row[8 + q];
+                            }
+                        }
+                    }
+                }
+            }
             noc_async_read_barrier();
             if (last) {
                 // patch row pos%32 of tile row t1 with the new K/V row of user b (packed bfp8 on the H cores)
@@ -178,32 +220,7 @@ void kernel_main() {
             }
             cb_push_back(CB_K, CT);
             cb_push_back(CB_V, CT);
-            const bool masked = (first && P.mask_first(b)) || (last && P.mask_last(b));
             if (masked) {
-                cb_reserve_back(CB_MASK, KB);
-                const uint32_t wm = get_write_ptr(CB_MASK);
-                for (uint32_t j = 0; j < KB; ++j) {
-                    uint32_t row[16];  // 32 bf16 of one tile row: words 0..7 face 0, 8..15 face 1
-                    const uint32_t T = T0 + j;
-                    for (uint32_t c = 0; c < 32; c += 2) {
-                        uint32_t w = 0;
-                        for (uint32_t h = 0; h < 2; ++h) {
-                            const uint32_t tok = T * 32 + c + h;
-                            const uint16_t v = (tok >= lo && tok <= ps) ? 0 : 0xFF7F;
-                            w |= (uint32_t)v << (16 * h);
-                        }
-                        row[c >> 1] = w;
-                    }
-                    volatile uint32_t* t = reinterpret_cast<volatile uint32_t*>(wm + j * BF_TILE);
-                    for (uint32_t r = 0; r < 16; ++r) {
-                        for (uint32_t q = 0; q < 8; ++q) {
-                            t[r * 8 + q] = row[q];            // face 0 row r
-                            t[128 + r * 8 + q] = row[8 + q];  // face 1 row r
-                            t[256 + r * 8 + q] = row[q];      // face 2
-                            t[384 + r * 8 + q] = row[8 + q];  // face 3
-                        }
-                    }
-                }
                 cb_push_back(CB_MASK, KB);
             }
         }

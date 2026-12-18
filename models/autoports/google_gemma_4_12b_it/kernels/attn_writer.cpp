@@ -218,27 +218,28 @@ void kernel_main() {
         // output tiles: rows 0..15 (first 1 KB) of each tile, staged contiguously, written to the output core of
         // each M column (which multicasts the whole attention output down its column)
         const uint32_t attn = get_arg_val<uint32_t>(RA_ATTN);
-        const uint32_t nout = get_arg_val<uint32_t>(RA_NOUT);
         cb_reserve_back(CB_OSTG, HDT);
         const uint32_t stg = get_write_ptr(CB_OSTG);
+        cb_wait_front(CB_ROUT, HDT);
+        stamp(dbg, 11);
+        const uint32_t rd = get_read_ptr(CB_ROUT);
         for (uint32_t dt = 0; dt < HDT; ++dt) {
-            cb_wait_front(CB_ROUT, 1);
-            if (dt == 0) {
-                stamp(dbg, 11);
-            }
-            noc_async_read(get_noc_addr(get_read_ptr(CB_ROUT)), stg + dt * 1024, 1024);
-            noc_async_read_barrier();
-            cb_pop_front(CB_ROUT, 1);
+            noc_async_read(get_noc_addr(rd + dt * BF_TILE), stg + dt * 1024, 1024);
         }
+        noc_async_read_barrier();
+        cb_pop_front(CB_ROUT, HDT);
+        // output core of each M column owning this head: outs[col * per_col + rhead / (16 / per_col)]
+        const uint32_t per_col = get_arg_val<uint32_t>(RA_NOUT) & 0xFF;
+        const uint32_t ncol = get_arg_val<uint32_t>(RA_NOUT) >> 8;
         const uint32_t dst = attn + rhead * HDT * 1024;
-        for (uint32_t r = 0; r < nout; ++r) {
-            const uint32_t oc = get_arg_val<uint32_t>(RA_OUTS + r);
+        for (uint32_t c = 0; c < ncol; ++c) {
+            const uint32_t oc = get_arg_val<uint32_t>(RA_OUTS + c * per_col + rhead / (NQH / per_col));
             noc_async_write(stg, get_noc_addr(xy_x(oc), xy_y(oc), dst), HDT * 1024);
         }
         noc_async_write_barrier();
         stamp(dbg, 12);
-        for (uint32_t r = 0; r < nout; ++r) {
-            const uint32_t oc = get_arg_val<uint32_t>(RA_OUTS + r);
+        for (uint32_t c = 0; c < ncol; ++c) {
+            const uint32_t oc = get_arg_val<uint32_t>(RA_OUTS + c * per_col + rhead / (NQH / per_col));
             noc_semaphore_inc(get_noc_addr(xy_x(oc), xy_y(oc), get_semaphore(SEM_OUT)), 1);
         }
         stamp(dbg, DBG_W_ROUT);

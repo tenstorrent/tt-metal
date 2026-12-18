@@ -268,7 +268,7 @@ void chunk_phase(uint32_t np) {
             acq();
             for (uint32_t j = 0; j < KB; ++j) {
                 sub_tiles_bcast_cols(CB_S, m_cur, j, 0, j);
-                exp_tile(j);
+                exp_tile(j, VectorMode::R);
             }
             rel_pack(KB, CB_P);
             cb_push_back(CB_P, KB);
@@ -286,7 +286,7 @@ void chunk_phase(uint32_t np) {
                 exp_tile_init();
                 acq();
                 sub_tiles(m_prev, m_cur, 0, 0, 0);
-                exp_tile(0);
+                exp_tile(0, VectorMode::R);
                 rel_pack(1, CB_CORR);
                 cb_push_back(CB_CORR, 1);
                 cb_wait_front(CB_CORR, 1);
@@ -404,7 +404,7 @@ void red_phase(uint32_t nblk) {
         exp_tile_init();
         acq();
         sub_tiles(CB_STK, CB_MREF, k * W + HDT + 1, k, 0);
-        exp_tile(0);
+        exp_tile(0);  // rows are slots: all 32
         rel_pack(1, CB_E);
         cb_push_back(CB_E, 1);
         // eT (row 0)
