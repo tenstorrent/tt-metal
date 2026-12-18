@@ -199,7 +199,7 @@ class UnpackerTable
 public:
     /** @brief Index with a compile-time index (e.g. from forEach) to obtain the engine-specific entry. */
     template <std::uint32_t U>
-    constexpr const UnpackerEntry<U>& operator[](detail::CompileTimeIndex<U>) const
+    constexpr const UnpackerEntry<U>& operator[](CompileTimeIndex<U>) const
     {
         static_assert(U < detail::UnpackerCount, "Quasar Unpacker index must be in [0, 2]");
         if constexpr (U == 0)

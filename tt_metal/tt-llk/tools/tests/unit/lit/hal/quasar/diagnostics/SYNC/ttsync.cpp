@@ -37,35 +37,36 @@ namespace hs = hal::sync;
 #include "common.h"
 
 // InstructionClass parity against ckernel::p_ttsync::*_CLASS.
-static_assert(hal::to_underlying(hs::InstructionClass::Default) == ckernel::p_ttsync::DEFAULT_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Atomics) == ckernel::p_ttsync::ATOMICS_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Cfg) == ckernel::p_ttsync::CFG_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Gpr) == ckernel::p_ttsync::GPR_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::LdStInd) == ckernel::p_ttsync::LDSTIND_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::LoadReg) == ckernel::p_ttsync::LOADREG_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Mop) == ckernel::p_ttsync::MOP_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Pack) == ckernel::p_ttsync::PACK_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::RdCfg) == ckernel::p_ttsync::RDCFG_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Replay) == ckernel::p_ttsync::REPLAY_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::RvWrCfg) == ckernel::p_ttsync::RV_WRCFG_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Shadow) == ckernel::p_ttsync::SHADOW_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::StoreReg) == ckernel::p_ttsync::STOREREG_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::Unpack) == ckernel::p_ttsync::UNPACK_CLASS);
-static_assert(hal::to_underlying(hs::InstructionClass::WrCfg) == ckernel::p_ttsync::WRCFG_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Default) == ckernel::p_ttsync::DEFAULT_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Atomics) == ckernel::p_ttsync::ATOMICS_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Cfg) == ckernel::p_ttsync::CFG_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Gpr) == ckernel::p_ttsync::GPR_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::LdStInd) == ckernel::p_ttsync::LDSTIND_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::LoadReg) == ckernel::p_ttsync::LOADREG_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Mop) == ckernel::p_ttsync::MOP_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Pack) == ckernel::p_ttsync::PACK_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::RdCfg) == ckernel::p_ttsync::RDCFG_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Replay) == ckernel::p_ttsync::REPLAY_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::RvWrCfg) == ckernel::p_ttsync::RV_WRCFG_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Shadow) == ckernel::p_ttsync::SHADOW_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::StoreReg) == ckernel::p_ttsync::STOREREG_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::Unpack) == ckernel::p_ttsync::UNPACK_CLASS);
+static_assert(hal::to_underlying(hs::ttsync::InstructionClass::WrCfg) == ckernel::p_ttsync::WRCFG_CLASS);
 
 // Resource parity against ckernel::p_ttsync resource bits.
-static_assert(hal::to_underlying(hs::Resource::CfgRead) == ckernel::p_ttsync::CFG_RD);
-static_assert(hal::to_underlying(hs::Resource::CfgWrite) == ckernel::p_ttsync::CFG_WR);
-static_assert(hal::to_underlying(hs::Resource::GprRead) == ckernel::p_ttsync::GPR_RD);
-static_assert(hal::to_underlying(hs::Resource::GprWrite) == ckernel::p_ttsync::GPR_WR);
+static_assert(hal::to_underlying(hs::ttsync::Resource::CfgRead) == ckernel::p_ttsync::CFG_RD);
+static_assert(hal::to_underlying(hs::ttsync::Resource::CfgWrite) == ckernel::p_ttsync::CFG_WR);
+static_assert(hal::to_underlying(hs::ttsync::Resource::GprRead) == ckernel::p_ttsync::GPR_RD);
+static_assert(hal::to_underlying(hs::ttsync::Resource::GprWrite) == ckernel::p_ttsync::GPR_WR);
 
 // Track hardware register encodings and hal::CurrentThread parity against ckernel::TRISC_ID.
 static_assert(hal::to_underlying(hal::CurrentThread) == ckernel::TRISC_ID);
 static_assert(hal::CurrentThread == static_cast<hal::Thread>(ckernel::TRISC_ID));
-static_assert(hal::to_underlying(hs::Track::All) == 0x00u);
-static_assert(hal::to_underlying(hs::Track::Cfg) == T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGPR_bm);
+static_assert(hal::to_underlying(hs::ttsync::Track::All) == 0x00u);
+static_assert(hal::to_underlying(hs::ttsync::Track::Cfg) == T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGPR_bm);
 static_assert(
-    hal::to_underlying(hs::Track::None) == (T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGLOBALCFG_bm | T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGPR_bm));
+    hal::to_underlying(hs::ttsync::Track::None) ==
+    (T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGLOBALCFG_bm | T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGPR_bm));
 
 // BusyUnit layout parity (11 local + 11 global bits matching ckernel::bstatus_u).
 static_assert(sizeof(ckernel::bstatus_u) == sizeof(std::uint32_t));
@@ -78,7 +79,7 @@ static_assert((hal::to_underlying(hs::BusyUnit::AllLocal) | hal::to_underlying(h
 
 void test()
 {
-    hs::ttsync::declare<static_cast<hs::InstructionClass>(15), hs::Resource::None>();
+    hs::ttsync::declare<static_cast<hs::ttsync::InstructionClass>(15), hs::ttsync::Resource::None>();
 }
 
 //--- bad-resource.cpp
@@ -86,7 +87,7 @@ void test()
 
 void test()
 {
-    hs::ttsync::declare<hs::InstructionClass::Default, static_cast<hs::Resource>(0x10u)>();
+    hs::ttsync::declare<hs::ttsync::InstructionClass::Default, static_cast<hs::ttsync::Resource>(0x10u)>();
 }
 
 //--- bad-linger.cpp
@@ -94,7 +95,7 @@ void test()
 
 void test()
 {
-    hs::ttsync::declare<hs::InstructionClass::Default, hs::Resource::None, 5u>();
+    hs::ttsync::declare<hs::ttsync::InstructionClass::Default, hs::ttsync::Resource::None, 5u>();
 }
 
 //--- bad-track.cpp
@@ -103,7 +104,7 @@ void test()
 void test()
 {
     // Deliberate GPR-only (DisableTrackGlobalCfg = 0x1) must be rejected.
-    hs::ttsync::set_tracking<static_cast<hs::Track>(T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGLOBALCFG_bm)>();
+    hs::ttsync::set_tracking<static_cast<hs::ttsync::Track>(T6_DEBUG_REGS__TENSIX_TRISC_SYNC__DISABLETRACKGLOBALCFG_bm)>();
 }
 
 //--- bad-busy-none.cpp

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "ckernel.h"
@@ -11,6 +12,7 @@
 #include "t6_debug_map.h"
 #include "tensix.h"
 #include "trisc.h"
+#include "tt_t6_trisc_map.h"
 #include "utils/helpers.h"
 #include "utils/memory_ordering.h"
 #include "utils/operation.h"
@@ -82,6 +84,9 @@ inline constexpr SemaphoreCondition operator|(const SemaphoreCondition lhs, cons
     return static_cast<SemaphoreCondition>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
 }
 
+namespace ttsync
+{
+
 /**
  * @brief Select which RISC MMIO <-> Tensix resource classes TTSync tracks for the calling TRISC.
  *
@@ -141,6 +146,8 @@ inline constexpr Resource operator&(const Resource lhs, const Resource rhs)
 {
     return static_cast<Resource>(hal::to_underlying(lhs) & hal::to_underlying(rhs));
 }
+
+} // namespace ttsync
 
 /**
  * @brief Bitmask of Tensix execution units reported by CSR tensix_busy_status (0xBC1).
@@ -238,19 +245,19 @@ constexpr bool is_valid(const SemaphoreCondition conditions)
     return raw != 0u && raw <= 0x3u;
 }
 
-constexpr bool is_valid(const Track tracks)
+constexpr bool is_valid(const ttsync::Track tracks)
 {
-    return tracks == Track::All || tracks == Track::Cfg || tracks == Track::None;
+    return tracks == ttsync::Track::All || tracks == ttsync::Track::Cfg || tracks == ttsync::Track::None;
 }
 
-constexpr bool is_valid(const InstructionClass instruction_class)
+constexpr bool is_valid(const ttsync::InstructionClass instruction_class)
 {
-    return hal::to_underlying(instruction_class) <= hal::to_underlying(InstructionClass::WrCfg);
+    return hal::to_underlying(instruction_class) <= hal::to_underlying(ttsync::InstructionClass::WrCfg);
 }
 
-constexpr bool is_valid(const Resource resources)
+constexpr bool is_valid(const ttsync::Resource resources)
 {
-    return hal::to_underlying(resources) <= hal::to_underlying(Resource::All);
+    return hal::to_underlying(resources) <= hal::to_underlying(ttsync::Resource::All);
 }
 
 constexpr bool is_valid(const BusyUnit units)
@@ -636,7 +643,10 @@ template <Track Tracks>
 inline __attribute__((always_inline)) void set_tracking()
 {
     static_assert(detail::is_valid(Tracks), "TTSync Track must be All, Cfg, or None");
-    hal::detail::store_blocking(&RISCV_DEBUG_REGS->TENSIX_TRISC_SYNC[hal::to_underlying(hal::CurrentThread)], hal::to_underlying(Tracks));
+    // RISCV_DEBUG_REGS points at LOCAL_REGS_BASE. t6_debug_regs_t is packed, so take the address from the member offset.
+    constexpr std::uintptr_t address =
+        std::uintptr_t {LOCAL_REGS_BASE} + offsetof(t6_debug_regs_t, TENSIX_TRISC_SYNC) + hal::to_underlying(hal::CurrentThread) * sizeof(std::uint32_t);
+    hal::detail::store_blocking(reinterpret_cast<volatile std::uint32_t*>(address), hal::to_underlying(Tracks));
 }
 
 /**

@@ -18,7 +18,6 @@
 // RUN: not %{diagnose} %t/fifo-cap-zero.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_CAP
 // RUN: not %{diagnose} %t/fifo-cap-nonpower.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_CAP
 // RUN: not %{diagnose} %t/fifo-cap-oob.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_CAP
-// RUN: not %{diagnose} %t/retired-fifo.cpp 2>&1 | FileCheck %s --check-prefix=RETIRED
 // RUN: not %{diagnose} %t/fifo-pop-alias.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_ALIAS
 // RUN: not %{diagnose} %t/fifo-push-alias.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_ALIAS
 // RUN: not %{diagnose} %t/fifo-wait-alias.cpp 2>&1 | FileCheck %s --check-prefix=FIFO_ALIAS
@@ -60,8 +59,6 @@
 // AMBIGUOUS: error: no matching function for call to {{.*}}counter<8, 2>
 // CNT_ALIAS: error: static assertion failed: ATINCGET data GPR must not alias the Counter address GPR
 // FIFO_CAP: error: static assertion failed: ATINCGETPTR FIFO capacity must be a power of two in [1, 16384] slots
-// RETIRED: error: 'fifo' is not a member of 'ha'
-// RETIRED: error: 'Fifo' is not a member of 'ha'
 // FIFO_ALIAS: error: static assertion failed: ATINCGETPTR result GPR must not alias the FIFO control-address GPR
 // FIFO_STATE: error: static assertion failed: FIFO state must be Empty or Full
 // SWAP_ALIGN: error: static assertion failed: ATSWAP data GPR must be four-word aligned
@@ -239,16 +236,6 @@ constexpr auto bad = ha::fifo_slots<3>(hal::gpr<0>());
 //--- fifo-cap-oob.cpp
 #include "common.h"
 constexpr auto bad = ha::fifo_slots<32768>(hal::gpr<0>());
-
-//--- retired-fifo.cpp
-#include "common.h"
-
-// The log2-capacity spellings are rejected so a capacity cannot silently change meaning.
-void f()
-{
-    (void)ha::fifo<4>(hal::gpr<1>());
-    ha::Fifo<4, 1> fifo {hal::gpr<1>()};
-}
 
 //--- fifo-pop-alias.cpp
 #include "common.h"

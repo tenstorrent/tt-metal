@@ -198,7 +198,7 @@ inline __attribute__((always_inline)) Range<Start, hal::Sequence<Ops...>::count>
  *       corrupting subsequent replays).
  * @note Recorded instructions do not enter the Tensix retire queue while loading. Replayed
  *       instructions inherit the parent REPLAY's TTSync resource class
- *       (hal::sync::InstructionClass::Replay).
+ *       (hal::sync::ttsync::InstructionClass::Replay).
  */
 template <
     std::uint32_t Start,
