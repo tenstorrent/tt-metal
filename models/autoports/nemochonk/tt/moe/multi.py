@@ -443,6 +443,9 @@ def bind_moe(
             defines = [("NEMO_MOE_PIPELINE", str(int(pipeline)))]
             if pipeline and parallel and layer.half_row:
                 defines.append(("NEMO_HALF_ROW", "1"))
+            if layer.first_stripe:
+                assert pipeline and parallel and not layer.half_row and 1 <= layer.first_stripe <= 9
+                defines.append(("NEMO_FIRST_STRIPE", str(layer.first_stripe)))
             if profile:
                 defines.append(("NEMO_MOE_PROFILE", str(storage[2].buffer_address())))
                 for index in (28, 29):

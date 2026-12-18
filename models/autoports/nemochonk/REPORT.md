@@ -1,4 +1,4 @@
-Current item: Measure batched MoE W2 credit stalls across the two-plane stream | Started 2026-12-18T18:01:36Z | Next: Change the latency to first W2 activation | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Release the first W2 stripe after the first few experts | Started 2026-12-18T18:02:17Z | Next: Measure split startup and per-worker tail | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1651,3 +1651,5 @@ Job 1797616451 measured 429.88 µs for XOR cache page order at 1048575 vs 516.31
 ### Batch 16 W2 startup
 
 18:01 UTC. L5 1797616424 starts the weight queues at 83 µs, first 20 W1 projections about 130, first 20 W2 at 195. W2 can only read ahead three of ten stripes before ALL first-row activations are scattered. Reuse slots 19 leave 16 possible additional outstanding. At 28672 bytes per worker and 24 workers, increasing credits 3→12 at full bandwidth can hide 12.1 µs of the first W2 reads at a potential eviction cost. Rank the controls at fixed plane assignment first. Estimate 0.03 h. 1797616652 split + protected GDP V + native W1 agent p95 0.011825 exceeds 0.01, leave that combination off.
+
+18:02 UTC. On B16 L5 1797616424 W1 time from selected IDs to the first 20 stripes is ~47 µs. Moving W2 readiness from ten experts to one or three could hide up to ~21 µs of W1 with only one extra 24-way notification and two reads instead of one at the start. Earlier 1797582482 half-row splitting every lane saved 5–8 µs on L5/27 at a cost of doubling synchronization. Test an independent one-time signal with both padded and real lanes, never changing summation order. Estimate 0.08 h.

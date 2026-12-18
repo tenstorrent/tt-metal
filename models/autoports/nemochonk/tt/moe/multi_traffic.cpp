@@ -294,6 +294,13 @@ void kernel_main() {
         auto weights = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(7));
         for (uint32_t u = 0; u < batch; ++u) {
             for (uint32_t e = 0; e < 10; ++e) {
+#ifdef NEMO_FIRST_STRIPE
+                // All prior writes have retired, including the first
+                // term on an idle lane. Skipped terms have zero weight.
+                if (u == 0 && e == NEMO_FIRST_STRIPE) {
+                    signal(get_arg_val<uint32_t>(peer_arg), 1);
+                }
+#endif
 #ifdef NEMO_SKIP_INACTIVE
                 if (e && (idle & (1u << u))) {
                     continue;
@@ -333,7 +340,26 @@ void kernel_main() {
 #endif
             for (uint32_t i = 0; i < parts; ++i) {
                 constexpr uint32_t tiles = 320 / parts;
+#ifdef NEMO_FIRST_STRIPE
+                static_assert(parts == 1 && 0 < NEMO_FIRST_STRIPE && NEMO_FIRST_STRIPE < 10);
+                if (u == 0) {
+                    constexpr uint32_t early = 32 * NEMO_FIRST_STRIPE;
+                    wait(5, 1);
+                    cb_reserve_back(2, early);
+                    noc_async_read(row(0, acts), get_write_ptr(2), early * 64);
+                    noc_async_read_barrier();
+                    cb_push_back(2, early);
+                    wait(5, 2);
+                    cb_reserve_back(2, tiles - early);
+                    noc_async_read(row(0, acts + early * 64), get_write_ptr(2), (tiles - early) * 64);
+                    noc_async_read_barrier();
+                    cb_push_back(2, tiles - early);
+                    continue;
+                }
+                wait(5, u + 2);
+#else
                 wait(5, u * parts + i + 1);
+#endif
                 cb_reserve_back(2, tiles);
                 noc_async_read(row(u, acts + i * tiles * 64), get_write_ptr(2), tiles * 64);
                 noc_async_read_barrier();

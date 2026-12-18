@@ -362,6 +362,7 @@ class MoE:
     bank_mode = None
     reader_mode = None
     half_row = False
+    first_stripe = 0
     tail_tiles = True
     striped = True
     reuse = None

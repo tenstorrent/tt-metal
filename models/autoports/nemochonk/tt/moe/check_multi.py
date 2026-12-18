@@ -112,6 +112,7 @@ def main():
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[MoE.reader_mode])
     p.add_argument("--bank-mode", type=int, choices=range(10), nargs="+", default=[MoE.bank_mode])
     p.add_argument("--tagged-reads", nargs="+", type=int, choices=range(4), default=[MoE.tagged_reads])
+    p.add_argument("--first-stripe", nargs="+", type=int, choices=range(10), default=[0])
     p.add_argument("--half-row", nargs="+", type=int, choices=(0, 1), default=[int(MoE.half_row)])
     p.add_argument("--tail-tiles", nargs="+", type=int, choices=(0, 1), default=[int(MoE.tail_tiles)])
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
@@ -168,6 +169,7 @@ def main():
                         activation,
                         parallel,
                         half,
+                        first_stripe,
                         tagged,
                         mode,
                         readers,
@@ -188,6 +190,7 @@ def main():
                         a.row_activation,
                         a.parallel_shortcut,
                         a.half_row,
+                        a.first_stripe,
                         a.tagged_reads,
                         a.bank_mode,
                         a.reader_mode,
@@ -230,6 +233,8 @@ def main():
                         print("bank mode", mode, flush=True)
                         MoE.tagged_reads = tagged
                         print("tagged_reads", tagged, flush=True)
+                        model.first_stripe = first_stripe
+                        print("first stripe", first_stripe, flush=True)
                         MoE.half_row = bool(half)
                         print("half_row", half, flush=True)
                         MoE.parallel_shortcut = bool(parallel)

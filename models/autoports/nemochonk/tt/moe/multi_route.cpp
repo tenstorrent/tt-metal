@@ -114,6 +114,16 @@ void kernel_main() {
 #else
             1;
 #endif
+#ifdef NEMO_FIRST_STRIPE
+        // Counter 1 already contains one shortcut contribution per user.
+        // No expert worker can run before the shortcut barrier above.
+        static_assert(routers == 1 && NEMO_MOE_PIPELINE);
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), batch + 32);
+        for (uint32_t i = 0; i < 24; ++i) {
+            notify(i, 5);
+        }
+        noc_async_atomic_barrier();
+#endif
         for (uint32_t u = 0; u < batch * parts; ++u) {
 #if NEMO_MOE_PIPELINE
 #if NEMO_HALF_ROW
