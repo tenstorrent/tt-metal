@@ -1,4 +1,4 @@
-Current item: Repair row matmul compilation and audit fourth-lane L1 addresses | Started 2026-12-18T18:25:26Z | Next: Measure expert transfer and prompt stalls | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
+Current item: Measure all four expert lanes and their shared buffer offsets | Started 2026-12-18T18:27:16Z | Next: Choose start from the last W2 and shared arrivals | B1 32768 decode DRAM utilization: 71.423% forward, 71.024% sampled (BF16 W1, VC2, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1716,3 +1716,5 @@ Long attention split tail 1797617615 exposes 1.87 µs local selection after the 
 Guard GPQA198 against preemption stalls with a 1800 s read timeout. No change to score, model limits or short checkpoint. Long attention pilot-carry variant projects ~1.04 µs improvement on 811008 rows, see tt/dsa/prefill/MULTICAST.md.
 
 18:25 UTC. 1797618247 experimental row matmul failed JIT with unused-local-typedefs at compute.cpp:628. Reset by watchdog. Keep the LeftOperand typedef in its non-row branch. Estimate 0.02 h, implementation 0.01 h. CPU suite 169 tests and 7 image mapping tests passed. Check L1 addresses under combined core ranges, estimate 0.06 h.
+
+18:27 UTC. Audit 0.03 h. The 120864 B plan ends with a 32 B alignment gap. Revised predicted high water 713024/735552 B, CB24 offset 120896, CB16 426176 for both. Both matrices use the same ring offset. Assert these layout properties at runtime with profile enabled. All eight extra W2 lanes count toward last arrival on each rank. Estimate 0.04 h, instrumentation 0.02 h. Attention loader relocation, estimate 0.1 h, savings bound 0.2–1.2 µs/query on long prefixes. Verified all 364 placements on CPU.

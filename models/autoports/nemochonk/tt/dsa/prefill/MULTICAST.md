@@ -340,3 +340,34 @@ These checks precede the device comparison of refined IDs. All 800
 descriptor pairs preserved storage and routes. Estimated host effort
 was 0.14 h and actual time was 0.07 h, plus 0.05 h for replay.
 Add `--local-pilot` to the command from 1797617615.
+
+## Avoiding physical gaps in the loader layout
+
+With the striped tail in 1797617615, the last scan on shard three
+averaged 15.11 µs/query. Shards zero through two averaged 13.93,
+13.90 and 14.06. Issuing reads and waiting on arrivals on shard
+three took 6.87 µs, versus 1.53–1.79 on those other three shards.
+If the seven left columns of the Blackhole worker grid are present,
+a pair of columns at logical x = 6 and 7 crosses the gap between
+physical columns 7 and 10. A second 16 KiB payload for each pair of
+shared pages takes at least 1.47 µs/query at prefix 811008, assuming
+43.2 GB/s per port, 3968 pages and 512 queries. A predicted saving of
+0.2–1.2 µs depends on the slowest remaining shard. Estimated host work
+was 0.10 h and took 0.04 h, with another 0.05 h estimated for replay.
+
+`--aligned-loaders` keeps both fabric senders fixed. It considers
+all eleven loader columns in the first eight rows of the vertical
+layout, plus the horizontal alternative. Only the five multicast
+streams contribute to the maximum and total packet count. The
+sixth stream uses unicast and needs no rectangular grouping.
+Moving the loader column also moves four striped sources. All worker
+and source peer addresses are derived from the resulting placement.
+
+A host test built 1456 pairs of descriptors for all 364 choices of
+eleven physical columns on the 14-column worker grid. All multicast
+rectangles, unicast peers, 110 roles and allocations were checked.
+The maximum and total packet count improved lexicographically on
+744 programs and stayed the same on the rest. With seven left and
+four right columns, loading at x = 6 brings the count from six to five.
+All five multicast streams then need just one packet per page pair.
+Add `--aligned-loaders` to 1797617615 for replay.

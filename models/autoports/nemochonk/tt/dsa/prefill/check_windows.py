@@ -107,6 +107,7 @@ def check(mesh, ckpt, args):
             pair.stage.pilot_bins = False
             pair.stage.handoff_tail = False
             pair.stage.local_pilot = False
+            pair.stage.aligned_loaders = False
             pair.stage.key_masks = False
             pair.stage.pipeline_ready = False
             pair.stage.multicast_tiles = False

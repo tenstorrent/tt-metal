@@ -149,6 +149,7 @@ def bind(
     pilot_bins=False,
     handoff_tail=False,
     local_pilot=False,
+    aligned_loaders=False,
     key_masks=False,
     pipeline_ready=False,
     multicast_tiles=False,
@@ -210,6 +211,8 @@ def bind(
         assert overlap_loader and align_cutoff and global_cutoff and sample_threshold
         assert not (multicast_quarters or multicast_halves or multicast_tiles or consume_multicast)
         assert not (cache.TILED_INDEX or paired or four_slots or split_loaders or detach_at)
+    if aligned_loaders:
+        assert striped_tail
     if key_masks:
         assert sample_threshold == 4 and pilot_carry and pilot_tail and blend_and_screen and screen_bands
         assert align_cutoff and global_cutoff and split_index and prefetch_index and lookahead
@@ -244,22 +247,47 @@ def bind(
         readers = 4 if multicast_quarters else 8 if multicast_halves else 16
         lanes = n // shards
 
-        def plan(transpose):
+        if aligned_loaders:
+            mapping = {
+                (x, y): mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x in range(11) for y in range(10)
+            }
+
+            def map_worker(c):
+                return mapping[c.x, c.y]
+
+        else:
+            map_worker = mesh.worker_core_from_logical_core
+
+        def plan(transpose, spare=10):
             destinations = []
             groups = []
             for rect in shape:
                 members = [ttnn.CoreCoord(y, x) if transpose else ttnn.CoreCoord(x, y) for x, y in rect]
+                if spare != 10:
+                    # In this orientation the last two rows already
+                    # contain the striped readers and both senders.
+                    members = [ttnn.CoreCoord(c.x + int(c.y < 8 and c.x >= spare), c.y) for c in members]
                 groups.append(members)
             for start in range(0, lanes, readers):
                 for group in groups:
-                    points = [
-                        (c.x, c.y) for c in map(mesh.worker_core_from_logical_core, group[start : start + readers])
-                    ]
+                    points = [(c.x, c.y) for c in map(map_worker, group[start : start + readers])]
                     destinations.append(_destinations(points))
-            cost = (max(map(len, destinations)), sum(map(len, destinations)))
+            targets = destinations[:5] if aligned_loaders else destinations
+            cost = (max(map(len, targets)), sum(map(len, targets)))
             return cost, groups, destinations
 
-        _, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
+        cost, groups, destinations = min((plan(False), plan(True)), key=lambda layout: layout[0])
+        loader_column = 10
+        if aligned_loaders:
+            # The striped readers use unicast, so choose a column that
+            # minimizes packets for just the five multicast rectangles.
+            for column in range(9, -1, -1):
+                if cost == (1, 5):
+                    break
+                candidate, readers_by_shard, routes = plan(True, column)
+                if candidate < cost:
+                    cost, groups, destinations = candidate, readers_by_shard, routes
+                    loader_column = column
         workers = [group[g] for g in range(lanes) for group in groups]
         loaders = [ttnn.CoreCoord(10, 2 * s) for s in range(5)] + [ttnn.CoreCoord(8, 8)]
         if multicast_quarters or multicast_halves or striped_tail:
@@ -268,6 +296,8 @@ def bind(
         if striped_tail:
             # Five ordinary multicast loaders. Seven independent producers
             # share the last shard, including its original multicast source.
+            if loader_column != 10:
+                loaders = [ttnn.CoreCoord(loader_column, c.y) if c.x == 10 and c.y < 8 else c for c in loaders]
             striped = loaders[5:]
             assert len(striped) == 7 and len({(c.x, c.y) for c in workers + loaders}) == n + 12
             stripe_cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in striped])

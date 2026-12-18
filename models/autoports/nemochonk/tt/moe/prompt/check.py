@@ -245,6 +245,23 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             interval = 256 if n > 2048 else 128
             panels = (n + interval - 1) // interval
             scatter = rank_times[:, 8:32, 8 : 8 + panels].amax(1)
+            if prompt.fourth_start:
+                assert not Prompt.profile_stalls
+                peers = ticks[:, 32:48, 24:30]
+                assert (peers[:, :, :3] == peers[:, :1, :3]).all()
+                assert (peers[:, 8:, 3:5] == peers[:, 8:9, 3:5]).all()
+                assert (peers[:, :8, 3:5] == 0).all()
+                assert (peers[:, 8:, 3:5] > 0).all()
+                assert (peers[:, :, 5] == peers[:, :1, 5]).all() and (peers[:, :, 5] > 0).all()
+                assert (peers[:, :, 1] - peers[:, :, 0] == 120896).all()
+                assert (peers[:, :, 2] - peers[:, :, 0] == 426176).all()
+                print("fourth offsets plan/count/ring/lo/hi/groups", peers[:, 8, :].tolist())
+                for offset, stage in [(32, "W1"), (40, "W2")]:
+                    latest = rank_times[:, offset : offset + 8, 2:7].amax(1).median(0).values
+                    print("fourth", stage, "staged/plan/start/half/end", latest.round().tolist())
+                fourth = rank_times[:, 40:48, 8 : 8 + panels].amax(1)
+                print("fourth W2 latest", fourth.median(0).values.round().tolist())
+                scatter = torch.maximum(scatter, fourth)
             tail = rank_times[:, 5, 8 : 8 + panels] - scatter
             print("windows", n, "all_scattered", " ".join(f"{x:.1f}" for x in scatter.median(0).values))
             print("sum after scatter by rank", tail[:, -1].tolist(), flush=True)

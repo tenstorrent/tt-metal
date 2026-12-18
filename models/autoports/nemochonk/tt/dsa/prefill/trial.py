@@ -88,6 +88,7 @@ def main():
         "pilot_bins",
         "handoff_tail",
         "local_pilot",
+        "aligned_loaders",
         "key_masks",
         "pipeline_ready",
         "multicast_tiles",
