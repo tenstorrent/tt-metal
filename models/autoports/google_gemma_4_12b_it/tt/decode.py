@@ -266,6 +266,15 @@ class DecodeModel:
         for slot, shape, dtype, layout, mem, addr, old in rel:
             t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, self.mesh, mem)
             if t.buffer_address() != addr:
+                try:
+                    bufs = [
+                        (b.address, b.max_size_per_bank)
+                        for b in ttnn._ttnn.reports.get_buffers(self.mesh)
+                        if "L1" in str(b.buffer_type)
+                    ]
+                    print("live L1 buffers (address, bytes per bank):", sorted(bufs, reverse=True)[:40], flush=True)
+                except Exception as e:  # noqa: BLE001
+                    print("buffer report unavailable", e)
                 raise RuntimeError(
                     f"decode L1 buffer {slot} came back at {t.buffer_address()} != {addr}: "
                     "something kept L1 allocated across prefill"

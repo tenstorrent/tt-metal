@@ -78,6 +78,8 @@ class Gemma4ForCausalLM:
         obj.tt_supported_decode_batch_sizes = obj.buckets
         t0 = time.time()
         obj.dec = DecodeModel(mesh_device, obj.cfg, max_pos=max_seq_len + 1024)
+        for B in obj.buckets:  # persistent decode L1 first: top of L1, below nothing that prefill may free
+            obj.dec.bucket(B)
         t1 = time.time()
         obj.pre = PrefillModel(mesh_device, obj.cfg, max_pos=max_seq_len + 8192, load_embedding=obj.dec.table)
         _log(
