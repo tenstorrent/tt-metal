@@ -216,19 +216,22 @@ def main_time():
             dec.run()
             ttnn.synchronize_device(mesh)
             tr = dec.prog.read_trace()[0]
-            # per-RISC event times relative to the earliest NCRISC start, max over cores
-            t_start = min(ev[0][1] for c in tr.values() for ev in [c["ncrisc"]] if ev)
-            stages = {}
-            for c in tr.values():
-                for risc, evs in c.items():
-                    for e, tt in evs:
-                        k = f"{risc}:{e}"
-                        stages[k] = max(stages.get(k, 0), (tt - t_start) & 0xFFFFFFFF)
+            # per (risc, event): max over cores of the time since the earliest event (wall-clock ticks)
+            allt = [tt for c in tr.values() for evs in c.values() for _, tt in evs]
+            stages, span = {}, 0
+            if allt:
+                t_start = min(allt)
+                for c in tr.values():
+                    for risc, evs in c.items():
+                        for e, tt in evs:
+                            k = f"{risc[0]}{risc[-1]}:{e}"
+                            stages[k] = max(stages.get(k, 0), (tt - t_start) & 0xFFFFFFFF)
+                span = max(stages.values())
             floor_b = batch * (min(ctx + 1, 2048) * 1024 + (ctx + 1) * 136)
             floor_us = floor_b / 512e3
             print(f"TIME b{batch} ctx={ctx}: {us:.1f} us/step (floor {floor_us:.1f} us, {floor_b / 1e6:.2f} MB/chip)",
                   flush=True)
-            print("  stages (max over cores, cycles from start @1.35GHz-ish):",
+            print(f"  stages (max over cores, ticks since first event; span {span} ticks for one untraced run):",
                   " ".join(f"{k}={v}" for k, v in sorted(stages.items())), flush=True)
             rows.append((batch, ctx, us, floor_us))
             ttnn.deallocate(kv)

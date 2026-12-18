@@ -165,8 +165,6 @@ class MQADecode:
         cb["cb_dm"] = P.cb("dm", cores, ttnn.uint32, 1, page=dm_bytes)
         sems = {f"s_{n}": P.sem(n, cores) for n in ("const", "in", "merged", "ties", "mx", "comb", "meta", "patch",
                                                      "sel")}
-        if trace:
-            P.enable_trace()
         named = dict(G=G, GX=GX, BS=BS, NSC=2, SELCAP=SELCAP, NDT=ndt_max, SROWS=RT * 32, KEYCAP=self.keycap, o_pt=o_pt, o_xchg=o_xchg,
                      o_keys=o_keys, o_sel=o_sel, o_stage=o_stage, **cb, **sems)
 
@@ -191,6 +189,8 @@ class MQADecode:
             common={"ncrisc": common, "brisc": common, "trisc": common},
             per_core={"ncrisc": per_core, "brisc": per_core, "trisc": per_core},
         ))
+        if trace:
+            P.enable_trace()  # after the roles (it covers their cores); the role's trace_addr is set at descriptor()
         self.prog = P
         self._desc = None
         self.extra = [cache.idx, cache.kv] + list(io.values()) + ([self.dbg, self.dbgk] if self.dbg is not None else [])
