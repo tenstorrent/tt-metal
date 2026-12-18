@@ -457,6 +457,21 @@ LoopCosts LoopCosts::ag(uint32_t tpp, uint32_t tb) {
     return c;
 }
 
+bool gather_row4(uint32_t tpp, uint32_t kbw) {
+    return tpp == 4 && kbw % 4 == 0 && debug::get_or("CCL_ROW4", "1") == "1";
+}
+
+double gather_rd_us(uint32_t tpp, uint32_t tb, int rd_noc, bool row4) {
+    // GCL3 (DESIGN.md 2.55): the reader's typical per-packet path, counted instructions at the stamped 2-tile loop's
+    // cycles per instruction (XAG_RD_US over its 163, one read command per tile); a NoC1 reader under the fabric bit
+    // issues ceil(tb / 1 KiB) commands per tile (amm_rd1.h)
+    const double cm = rd_noc == 1 ? double((tb + 1023) / 1024) - 1.0 : 0.0;
+    if (row4 && tpp == 4) {
+        return XAG_RD_US * (XAG_RD_INS4R + double(tpp) * cm * XAG_RD_CMD_INS4R) / XAG_RD_INS[2];
+    }
+    return XAG_RD_US * (XAG_RD_INS[tpp] + double(tpp) * cm * XAG_RD_CMD_INS[tpp]) / XAG_RD_INS[2];
+}
+
 uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t tpp) {
     const int64_t P = int64_t(Mt) * Ktl / tpp;
     const int64_t na = cdiv(P, L);
@@ -765,40 +780,62 @@ AgPrice price_ag(
                 gx = std::max(gx, c.cfg.grid_x);
                 gy = std::max(gy, c.cfg.grid_y);
             }
-            tp = choose_workers(*ring, *geo, {gx, gy}, ring->L, LoopCosts::ag(tpp_f, tb)).t_pair;
+            const LoopCosts lc = LoopCosts::ag(tpp_f, tb);
+            const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
+            tp = pl_w.t_pair;
+            // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
+            // included (gather_rd_us); the placement choice itself is unchanged
+            tp = pmax(tp, gather_rd_us(tpp_f, tb, 1 - pl_w.noc, gather_row4(tpp_f, kbw)));
         }
-        const double t_red = pl.t;
-        const double t0 = chunks[0].t_us;
-        const double clk0 = cost::py_round(chunks[0].terms.f, 3);  // _cfg_out's terms["clk"]
-        const double sc = F_LOOP_GHZ / (clk0 != 0.0 ? clk0 : F_LOOP_GHZ);
         const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
         const uint32_t nkb = Ktl / kbw;
-        double stall = 0.0;
         // GCL multicast: a source's packet also waits for the busiest link of its path, which carries every stream
         // crossing it (ring: n / 2 - 1 full slices and a half per link; line: up to n - 1), each packet a 4 KB wire time
         const double spl = !mc ? 0.0 : (ring->ring ? double(ring->n) / 2.0 - 0.5 : double(ring->n - 1));
-        const double tpe = mc ? pmax(tp * sc, spl * T_WIRE_US) : tp * sc;  // us per counted packet at the call's clock
-        if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
-            for (uint32_t r = 0; r < ring->n; ++r) {
-                const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc, tpp_f).arr;
+        // the fused call at AICLK f: the matmul chunks re-priced at f (chunk_at), the gather's loops at F_LOOP_GHZ / f
+        struct FDet {
+            double t_red = 0, g = 0, stall = 0;
+        };
+        auto call = [&](double f) {
+            const double sc = F_LOOP_GHZ / f;
+            double t_red = 0.0, busy = 0.0, t0 = 0.0;
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                const auto at = chunk_at(w, epi, chunks[i], f);
+                t_red += at.t_us;
+                busy += at.busy;
+                if (i == 0) {
+                    t0 = at.t_us;
+                }
+            }
+            double stall = 0.0;
+            const double tpe = mc ? pmax(tp * sc, spl * T_WIRE_US) : tp * sc;  // us per counted packet at f
+            if (gn) {  // GCL: the slowest die's gates; the K loop runs n slices of nkb gather K blocks
+                for (uint32_t r = 0; r < ring->n; ++r) {
+                    const auto arr = gate_arrivals_gen(*ring, r, Ktl, kbw, rows0, Mt, ring->L, mc, tpp_f).arr;
+                    for (size_t j = 0; j < arr.size(); ++j) {
+                        const double v = T0_US * sc + arr[j] * tpe - t0 * double(nkb + j) / double(ring->n * nkb);
+                        stall = pmax(stall, v);
+                    }
+                }
+            } else {
+                const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2, std::nullopt, tpp_f);
                 for (size_t j = 0; j < arr.size(); ++j) {
-                    const double v = T0_US * sc + arr[j] * tpe - t0 * double(nkb + j) / double(ring->n * nkb);
+                    const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(4 * nkb);
                     stall = pmax(stall, v);
                 }
             }
-        } else {
-            const auto arr = gate_arrivals(Ktl, kbw, ilv, rows0, 2, std::nullopt, tpp_f);
-            for (size_t j = 0; j < arr.size(); ++j) {
-                const double v = (T0_US + arr[j] * tp) * sc - t0 * double(nkb + j) / double(4 * nkb);
-                stall = pmax(stall, v);
-            }
-        }
-        const double g = gn ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc;
-        o.fused = pmax(t0 + stall, g) + (t_red - t0);
-        o.amm_grid = t_red;
-        o.gather = g;
-        o.stall = stall;
-        o.clk = F_LOOP_GHZ / sc;
+            const double g = gn ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc;
+            const double tot = pmax(t0 + stall, g) + (t_red - t0);
+            // GCL3 (DESIGN.md 2.55): the TDP contour's clock at the matmul's busy core-cycles over the whole fused span
+            // (a gather-bound call's matmul cores wait at their gates: the call's average activity, not the matmul's)
+            return std::make_pair(tot, CallSt<FDet>{busy, tot, FDet{t_red, g, stall}});
+        };
+        const auto r = call_clock<FDet>(w, call);
+        o.fused = r.T;
+        o.amm_grid = r.state.det.t_red;
+        o.gather = r.state.det.g;
+        o.stall = r.state.det.stall;
+        o.clk = r.f;
         o.tpp = tpp_f;
         o.plan = pl;
     };
