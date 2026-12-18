@@ -491,6 +491,9 @@ class TtPrefillRuntime:
         """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
         return self.config.max_seq_len
 
+    def _mtp_ack_base(self) -> int:
+        return self.config.first_layer_idx + self.config.num_layers
+
     def _build_mtp_predictor(self) -> None:
         """Build this rank's ``TtMTPPredictor``. Last rank only.
 
@@ -2269,7 +2272,7 @@ class TtPrefillRuntime:
                 d2h_service=self._trace_d2h_service,
                 metadata_msg=self._trace_metadata_msg,
                 on_layer_complete=self._on_layer_complete,
-                layer_ack_base=self.config.first_layer_idx + self.config.num_layers,
+                layer_ack_base=self._mtp_ack_base(),
                 metadata=self._trace_metadata,
                 trace_controller=self._controller,
             )
@@ -2817,7 +2820,7 @@ class TtPrefillRuntime:
                     on_layer_complete=on_layer_complete,
                     # This rank is the KV tail, so its slice ends at the model's global layer count: the
                     # draft layers ack as the layers just past it (see layer_ack_layers).
-                    layer_ack_base=self.config.first_layer_idx + self.config.num_layers,
+                    layer_ack_base=self._mtp_ack_base(),
                 )
                 return None
             # Non-last rank: forward this rank's finalized FC partial alongside the hidden for the next rank.

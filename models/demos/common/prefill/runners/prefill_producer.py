@@ -444,10 +444,8 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
-    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
-    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
-    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
+    """NUM_LAYERS already counts every pass of a looped model."""
+    return NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -1430,6 +1428,8 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
 def _full_indexer_layer_indices(num_layers: int):
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused
 
+    if PASS_SCHEDULE is not None:
+        return sorted(ADAPTER.cache_layer_rows(1, num_layers))
     hf_config = ADAPTER.load_hf_config()
     if not getattr(hf_config, "indexer_types", None):
         return None

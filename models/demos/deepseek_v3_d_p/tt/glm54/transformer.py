@@ -23,11 +23,11 @@ from loguru import logger
 from tracy import signpost
 
 import ttnn
-from models.demos.common.prefill.runners.pass_schedule import loop_ack_id
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     LoopStep,
     loop_count,
     loop_schedule,
+    pass_schedule,
     runs_later_loop_pass,
     runs_only_later_loop_passes,
     stage_config,
@@ -112,7 +112,12 @@ class TtGlm54Transformer(TtPrefillTransformer):
         self.steps, self.loop_gates = self._build_schedule(
             config, state_dict, self.num_links, self.tp_topology, self.tp_axis
         )
-        self._num_model_layers = config.num_hidden_layers
+        schedule = (
+            pass_schedule(config).passes
+            if loop_count(config)
+            else tuple((i, 0) for i in range(config.num_hidden_layers))
+        )
+        self._positions = {step: pos for pos, step in enumerate(schedule)}
         self._loop_count = loop_count(config)
         # The loop's pass-1 top-k sets (A5), one persistent set per full loop layer in layer order, numbered by the
         # model's own indexer map (pass1_index_set). Pass 1 fills them as each full layer makes its top-k (its output
@@ -306,8 +311,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                         window_prepared=prepared,
                         prepare_next=prepare_next,
                     ),
-                    # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
-                    ack_layer_idx=loop_ack_id(step.layer, step.loop_pass, self._num_model_layers),
+                    ack_layer_idx=self._positions[step.layer, step.loop_pass],
                     next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
@@ -319,6 +323,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
+                    ack_layer_idx=self._positions[step.layer, step.loop_pass],
                     indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
                     return_indexer_indices=reuse,
                     **kw,

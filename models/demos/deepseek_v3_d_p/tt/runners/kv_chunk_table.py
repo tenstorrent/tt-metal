@@ -187,6 +187,7 @@ def build_and_serialize_kv_chunk_table(
     index_layer_ids=None,
     kda=None,
     kvpe_alias_rows=None,
+    window_snapshot=None,
 ) -> str:
     """Build the MLA block-cyclic KV chunk address table and serialize it to ``path`` for the
     inference server's SET_TABLE. Returns the path on success.
@@ -250,6 +251,8 @@ def build_and_serialize_kv_chunk_table(
     KV dedup is read from the KVPE cache's declared topology (is_tp_deduped_kv_cache), so the table cannot
     disagree with the allocation. ``tp_axis`` is the dflash head-count geometry, not the dedup switch."""
 
+    if window_snapshot is not None and (index_kv_cache is None or kda or dflash_caches or dflash_spec):
+        raise ValueError("The GLM-5.4 window accompanies exactly the MLA and index caches")
     primary_cache = kvpe_cache.storage
     # One tagged list of every cache this rank owns, merged into ONE table downstream. The tag routes
     # each cache to its populate path: "kvpe" / "index" are block-cyclic MLA caches named positionally
@@ -282,6 +285,7 @@ def build_and_serialize_kv_chunk_table(
             dflash_first_layer=dflash_first_layer,
             kvpe_layer_rows=layer_rows,
             kvpe_alias_rows=kvpe_alias_rows,
+            window_snapshot=window_snapshot,
         )
     assert kvpe_alias_rows is None, "kvpe_alias_rows is wired into the merged (DSA) table only"
 
@@ -337,6 +341,7 @@ def _build_and_serialize_merged_kv_chunk_table(
     dflash_first_layer=0,
     kvpe_layer_rows=None,
     kvpe_alias_rows=None,
+    window_snapshot=None,
 ) -> str:
     """Build ONE KvChunkAddressTable over every cache this rank owns and serialize it to ``path``.
     ``caches`` is a tagged list of ``(kind, payload)``: ``("kvpe", tensor)`` / ``("index", tensor)`` for
@@ -612,6 +617,17 @@ def _build_and_serialize_merged_kv_chunk_table(
             max(index_layer_ids) < global_layers
         ), f"index_layer_ids reaches layer {max(index_layer_ids)} but the table spans {global_layers} layers"
         configs[index_config_name].num_layers = global_layers
+    if window_snapshot is not None:
+        window, window_ids = window_snapshot
+        window_name = config_name(len(configs), len(configs) + 1)
+        cfg = disagg.KvChunkAddressTableConfig()
+        cfg.num_layers = len(kvpe_layer_rows) + len(window_ids)
+        cfg.num_slots = num_users
+        cfg.max_sequence_length = window.layout.window
+        cfg.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
+        cfg.chunk_size_bytes = _dram_chunk_size_bytes(window.history)
+        cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
+        configs[window_name] = cfg
     table = disagg.KvChunkAddressTable(configs)
 
     for name, cache, head_idx in entries:
@@ -706,5 +722,8 @@ def _build_and_serialize_merged_kv_chunk_table(
             stage_layout=spec.layout(kind),
             layer_rows=spec.layer_rows,
         )
+
+    if window_snapshot is not None:
+        window.populate_snapshot(table, table.config_id_of(window_name), window_ids, mesh_device)
 
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

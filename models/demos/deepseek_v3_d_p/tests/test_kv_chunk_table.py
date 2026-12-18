@@ -606,3 +606,81 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
             layout = stage_layouts[config_id][rank]
             offset, bank = divmod((dense - layout["first_layer"]) * 5, 8)
             assert locs[0][0] == (bank << 32) | (layout["base_addr"] + offset * chunk_bytes), (config_id, layer)
+
+
+def test_glm54_106_positions_and_window_snapshot(tmp_path, monkeypatch):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
+    from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, WindowLayout
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+
+    config = glm_5_4_hf_config()
+    layers = migration_layers(config)
+    assert layers.mla == (*range(54), *range(82, 106))
+    assert layers.window == tuple(range(54, 82))
+    assert layers.index == tuple(
+        i if i < 54 else i + 28 for i, t in enumerate(config.indexer_types[:78]) if t == "full"
+    )
+    adapter = GLM54Adapter()
+    for idx, ids in enumerate((layers.mla, layers.index, layers.window)):
+        assert adapter.cache_layer_rows(idx, 106) == {i: i for i in ids}
+    assert [adapter.layer_position_range(i, 5216) for i in (53, 54, 81, 82)] == [
+        (0, 5216),
+        (0, 128),
+        (0, 128),
+        (0, 5216),
+    ]
+
+    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+    layout = SimpleNamespace(mesh=(8, 4))
+    stage = _k31_stage(layout, 0, 0, 78, 0x1000_0000)
+    index = _k31_stage(layout, 0, 0, len(layers.index), 0x2000_0000)
+    mesh = SimpleNamespace(shape=layout.mesh, get_fabric_node_id=lambda coord: stage["fnids"][coord[0]][coord[1]])
+
+    def storage(base):
+        return SimpleNamespace(
+            shape=(156, 1, 160, 656),
+            dtype=ttnn.fp8_e4m3,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            buffer_aligned_page_size=lambda: 704,
+            buffer_address=lambda: base,
+        )
+
+    w = SharedWindow.__new__(SharedWindow)
+    w.layout = WindowLayout(2, 28, 5120)
+    w.sp_axis = 0
+    w.history = storage(0x3000_0000)
+    w.shards = lambda slot, layer: w.layout.shards(slot, layer, banks=8, address=w.history.buffer_address(), stride=704)
+    path = kv_chunk_table.build_and_serialize_kv_chunk_table(
+        mesh_device=mesh,
+        kvpe_cache=SimpleNamespace(storage=storage(stage["base_addr"])),
+        seq_len=5120,
+        num_layers=78,
+        mesh_shape=layout.mesh,
+        sp_axis=0,
+        tp_axis=1,
+        num_users=2,
+        chunk_size_global=5120,
+        path=str(tmp_path / "glm54.pb"),
+        index_kv_cache=SimpleNamespace(
+            shape=(2 * len(layers.index), 1, 160, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: index["base_addr"]
+        ),
+        stage_layouts=[[stage], [index]],
+        layer_rows=layers.mla,
+        index_layer_ids=layers.index,
+        window_snapshot=(w, layers.window),
+    )
+    d = ttnn.experimental.disaggregation
+    table = d.import_from_protobuf_file(path)
+    for i, ids in enumerate((layers.mla, layers.index, layers.window)):
+        assert table.config_name(i) == f"{i:02d}" and table.config(i).num_layers == 106
+        assert tuple(p for p in range(106) if table.lookup(p, 0, 0, i).size_bytes) == ids
+    assert table.config(2).tensor_type == d.KvChunkTensorType.Snapshot
+    assert table.config(2).max_sequence_length == 128
+    # ID 58 occupies the second 128-row span on chip 4 in slot 1, the first in slot 0.
+    for pos, bank in [(0, 4), (32, 5), (64, 6), (96, 7)]:
+        loc = table.lookup(58, pos, 1, 2)
+        assert loc.noc_addr == (bank << 32) | 0x3000_0000
+        assert loc.size_bytes == 22528
+        assert int(table.get_device_group(loc.device_group_index).fabric_node_ids[0].chip_id) == 4

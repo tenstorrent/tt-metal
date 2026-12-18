@@ -1740,10 +1740,7 @@ def main() -> None:
     positions = ""
     acks = ""
     if PASS_SCHEDULE is not None:
-        # The ids its trunk positions ack under, in run order (pass_schedule.loop_ack_id): a later loop pass acks
-        # past the model's layers, so the CI summary times this rank's stage by these, not by its layers.
-        ack_runs = PASS_SCHEDULE.ack_ranges(first_layer_idx, num_my_layers)
-        acks = "acks=" + "+".join(f"[{lo}, {hi})" for lo, hi in ack_runs) + " "
+        acks = f"acks=[{first_layer_idx}, {first_layer_idx + num_my_layers}) "
         # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
         first_pos, num_pos = first_layer_idx, num_my_layers
         rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
@@ -2110,8 +2107,8 @@ def _serve_request(
         PASS_SCHEDULE,
         migration_requested=migration_publish_enabled() or migration_file_export_enabled(),
         model_name=ADAPTER.name,
+        num_ranks=layout.num_ranks,
     ):
-        # A looped model: G2's copy of pass 1's KV (bank A) can never be published as a layer's KV.
         logger.info(f"[migration] rank {rank}: looped model, no KV chunk table")
         migration_endpoint = None
     else:

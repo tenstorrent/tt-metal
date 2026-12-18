@@ -22,7 +22,7 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
 * Handoff: the KVPE rows G1 sends, written at the chunk's metadata into a fresh copy, equal G1's whole cache after
   every chunk; on chunk 0 the chunk's rows of G2's cache just before its forward equal the rows G1 sent (bank A,
   written by the runtime into G2's longer cache: pass-1 positions, then the window ring); G2 receives G1's top-k sets.
-* Layer acks: G0 0, G1 1 2, G2 5 6 (layer + 4: pass 2's own ids), G3 3; the undivided runtime 0 1 2 5 6 3.
+* Layer acks: G0 0, G1 1 2, G2 3 4, G3 5. The undivided runtime reports 0 through 5.
 * Finite outputs; a second eager chain is bit-identical (caches compared after the last chunk).
 
 Traced: each stage rebuilt with use_trace alone on the mesh (one traced runtime per mesh, as on a rank), captured,
@@ -77,7 +77,7 @@ FORMAT = MlaKvCacheFormat.SCALED_FP8
 STAGE_TEST_L1_SMALL_SIZE = GLM54Adapter.l1_small_size + 64
 TOKEN_SEED = 11
 STAGES = {"G0": (0, 1), "G1": (1, 2), "G2": (3, 2), "G3": (5, 1)}  # pass positions
-ACKS = {"U": [0, 1, 2, 5, 6, 3], "G0": [0], "G1": [1, 2], "G2": [5, 6], "G3": [3]}
+ACKS = {"U": [0, 1, 2, 3, 4, 5], "G0": [0], "G1": [1, 2], "G2": [3, 4], "G3": [5]}
 
 
 def _stage(msg: str, t0: float, mesh=None) -> None:

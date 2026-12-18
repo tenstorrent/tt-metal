@@ -38,17 +38,22 @@ class WindowLayout:
             raise ValueError("Expected whole 32-row stripes at least as long as the history")
 
     @property
-    def history_rows(self):
-        return -(-(self.slots * self.layers) // self.chips) * self.window
+    def slot_stride(self) -> int:
+        """Physical entries per slot. KVM slot copies require the same owner chip at both ends."""
+        return -(-self.layers // self.chips) * self.chips
+
+    @property
+    def history_rows(self) -> int:
+        return self.slots * (self.slot_stride // self.chips) * self.window
 
     def entry(self, slot, layer):
         if not (0 <= slot < self.slots and 0 <= layer < self.layers):
             raise IndexError((slot, layer))
-        local, owner = divmod(slot * self.layers + layer, self.chips)
+        local, owner = divmod(slot * self.slot_stride + layer, self.chips)
         return owner, local * self.window
 
     def shards(self, slot, layer, *, banks, address, stride):
-        """Physical source descriptors in ring order, for inspection only.
+        """Physical source descriptors in ring order for the migration table.
         The logical owner is SP-major. Only the history can be exported.
         """
         owner, row = self.entry(slot, layer)
@@ -108,14 +113,38 @@ class SharedWindow:
             stride=self.history.buffer_aligned_page_size(),
         )
 
+    def populate_snapshot(self, table, config_id: int, layer_ids: tuple[int, ...], mesh_device) -> None:
+        """Publish each history stripe under its ring offset, independent of the current prompt length."""
+        cfg = table.config(config_id)
+        if len(layer_ids) != self.layout.layers or cfg.num_slots != self.layout.slots:
+            raise ValueError("Window allocation and migration table dimensions differ")
+        groups = []
+        for owner in range(self.layout.chips):
+            sp, tp = divmod(owner, mesh_device.shape[1 - self.sp_axis])
+            coord = (sp, tp) if self.sp_axis == 0 else (tp, sp)
+            # The ordinary TP-deduplicated caches already registered the host for each chip.
+            groups.append(table.add_device_group([mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))]))
+        for slot in range(cfg.num_slots):
+            for ordinal, layer in enumerate(layer_ids):
+                for pos, owner, bank, address, size in self.shards(slot, ordinal):
+                    loc = ttnn.experimental.disaggregation.KvCacheLocation()
+                    loc.device_group_index = groups[owner]
+                    loc.noc_addr = (bank << 32) | address
+                    loc.size_bytes = size
+                    table.set(layer, pos, slot, loc, config_id)
+
     def transfer(self, metadata, layer, mode):
+        # The kernel uses layers as the slot stride. Never address a padding entry.
+        next_layer = layer + int(mode == ttnn.experimental.WindowTransfer.SAVE_RESTORE)
+        if layer < 0 or next_layer >= self.layout.layers:
+            raise IndexError(next_layer)
         ttnn.experimental.window_history_transfer(
             self.workspace,
             self.history,
             *metadata[:3],
             mode=mode,
             layer=layer,
-            layers=self.layout.layers,
+            layers=self.layout.slot_stride,
             slots=self.layout.slots,
             sp_axis=self.sp_axis,
             semaphore=self.semaphore,

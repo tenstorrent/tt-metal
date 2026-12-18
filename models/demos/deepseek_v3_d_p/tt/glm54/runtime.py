@@ -19,6 +19,7 @@ from dataclasses import dataclass, fields
 from typing import Optional
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer, stage_kv_cache_seq_len
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -65,6 +66,59 @@ class TtGlm54Runtime(TtPrefillRuntime):
             self.config.loop_passes,
             self.config.max_seq_len,
             self.config.chunk_size,
+        )
+
+    def _mtp_ack_base(self) -> int:
+        return len(pass_schedule(self.hf_config))
+
+    def kv_migration_stages(self, kv_caches: MlaKvCaches, first_layer_idx=None, num_my_layers=None):
+        from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import get_num_dram_banks
+
+        c = self.config
+        schedule = pass_schedule(self.hf_config)
+        if (
+            c.first_layer_idx
+            or c.num_layers != schedule.num_layers
+            or self.model.num_layer_passes != len(schedule)
+            or c.mtp_levels
+            or c.dflash_enabled
+            or first_layer_idx not in (None, 0)
+            or num_my_layers not in (None, len(schedule))
+        ):
+            raise ValueError("GLM-5.4 migration requires one complete trunk without MTP or a drafter")
+        window = self.model.shared_window
+        if window is None or window.history.dtype != ttnn.fp8_e4m3 or kv_caches.index is None:
+            raise ValueError("GLM-5.4 migration requires shared windows, scaled FP8 and the index cache")
+        check_kv_bank_aligned(c.max_seq_len, kv_caches.kvpe.storage.shape[-2], get_num_dram_banks(self.mesh_device))
+        # The runner partitions passes. The two block-cyclic allocations are indexed by physical layer.
+        return super().kv_migration_stages(kv_caches)
+
+    def build_kv_chunk_table(
+        self, kv_caches: MlaKvCaches, path: str, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None
+    ) -> str:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+        from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table
+
+        self.kv_migration_stages(kv_caches, first_layer_idx, num_my_layers)
+        layers = migration_layers(self.hf_config)
+        return build_and_serialize_kv_chunk_table(
+            mesh_device=self.mesh_device,
+            kvpe_cache=kv_caches.kvpe,
+            index_kv_cache=kv_caches.index,
+            seq_len=self.config.max_seq_len,
+            num_layers=self.config.num_layers,
+            mesh_shape=self.config.mesh_shape,
+            sp_axis=self.config.sp_axis,
+            tp_axis=self.config.tp_axis,
+            num_users=self.config.num_users,
+            cache_num_users=self.config.cache_num_users,
+            chunk_size_global=self.config.chunk_size,
+            path=path,
+            stage_layouts=stage_layouts,
+            layer_rows=layers.mla,
+            index_layer_ids=layers.index,
+            window_snapshot=(self.model.shared_window, layers.window),
         )
 
     def warmup_ack_count(self) -> int:

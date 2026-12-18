@@ -35,7 +35,7 @@ def test_fixed_sources(banks):
     for slot in range(33):
         for layer in range(28):
             owner, base = LAYOUT.entry(slot, layer)
-            assert (owner, base) == ((28 * slot + layer) % 32, (28 * slot + layer) // 32 * 128)
+            assert (owner, base) == (layer, slot * 128)
             counts[owner] += 1
             shards = list(LAYOUT.shards(slot, layer, banks=banks, address=4096, stride=704))
             assert [p for p, *_ in shards] == [0, 32, 64, 96]
@@ -44,8 +44,8 @@ def test_fixed_sources(banks):
                 assert ((addr - 4096) // length * banks + bank) * 32 == base + p
                 assert (chip, bank, addr) not in seen
                 seen.add((chip, bank, addr))
-    assert Counter(counts.values()) == {29: 28, 28: 4}
-    assert LAYOUT.history_rows == 3712
+    assert Counter(counts.values()) == {33: 28}
+    assert LAYOUT.history_rows == 4224
 
 
 @pytest.mark.parametrize("history_first", [False, True])
@@ -146,7 +146,7 @@ def _rows(start, positions):
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(300)
-def test_history_transfer(mesh_device):
+def test_history_transfer(mesh_device, expect_error):
     mesh = mesh_device
     state = _state(mesh)
     mode = ttnn.experimental.WindowTransfer
@@ -182,7 +182,7 @@ def test_history_transfer(mesh_device):
         (32, 27, CHUNK, 5247),
         (0, 0, 5216, 5345),
         (0, 0, 0, 1),
-        (1, 0, 5184, 5344),  # two remote senders to owner 28
+        (1, 27, 5184, 5344),  # two remote senders to owner 27
         (1, 0, 5344, 5472),
     ]:
         meta = [_scalar(mesh, v) for v in (slot, s, e)] + [None]
@@ -240,10 +240,9 @@ def test_history_transfer(mesh_device):
     assert torch.equal(expected, _bytes(h, mesh))
     assert torch.equal(before, _bytes(state.workspace, mesh))
 
-    # Capture the paired call once and vary device scalars. Save owner 31
-    # wraps to restore owner 0 for (slot 1, layer 3). With start=5120 both
-    # directions can land at chip 31. Check the entire allocation on every
-    # replay, including padding and all unselected entries.
+    # Capture once. Vary slots on the same owner and check every unselected entry, including padding.
+    with expect_error(IndexError, "28"):
+        state.transfer(save, 27, mode.SAVE_RESTORE)
     for layer in (0, 3, 26):
         meta = [_scalar(mesh, v) for v in (0, 0, 0)]
         state.transfer(meta, layer, mode.SAVE_RESTORE)
@@ -279,8 +278,7 @@ def test_history_transfer(mesh_device):
         finally:
             ttnn.release_trace(mesh, tid)
 
-    # Slot 33 starts in the unused final entry of owner 28. A missing
-    # boundary check would modify observable padding rather than another allocation.
+    # Reject invalid device metadata before accessing either allocation.
     for invalid in [(33, 0, 32), (0, 32, 0), (0, 0, CHUNK + 1)]:
         meta = [_scalar(mesh, v) for v in invalid]
         for transfer in (mode.RESTORE, mode.SAVE, mode.SAVE_RESTORE):

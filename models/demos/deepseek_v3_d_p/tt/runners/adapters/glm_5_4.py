@@ -14,8 +14,8 @@
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Caches: a stage running loop pass 2 (one rank, or G2) normally keeps the window in a ring past the pass-1
   positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
-* Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
-  is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
+* The single-rank shared-window trunk can export MLA, index and window caches in pass order.
+  Packed forwards and multi-stage KV migration remain unsupported.
 """
 
 from __future__ import annotations
@@ -59,6 +59,25 @@ class GLM54Adapter(GLM53Adapter):
 
         return pass_schedule(glm_5_4_hf_config())
 
+    def cache_kind(self, config_id: int) -> str:
+        return "window" if config_id == 2 else super().cache_kind(config_id)
+
+    def cache_layer_rows(self, config_id: int, num_layers: int) -> dict[int, int]:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+
+        if config_id not in (0, 1, 2):
+            return {}
+        layers = migration_layers(self.load_hf_config())
+        if num_layers != len(layers.mla) + len(layers.window):
+            raise ValueError("GLM-5.4 migration requires the entire trunk")
+        return {p: p for p in (layers.mla, layers.index, layers.window)[config_id]}
+
+    def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
+
+        config = self.load_hf_config()
+        return 0, config.loop_window_size if pass_schedule(config).passes[layer_idx][1] == 2 else real_len
+
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""
         schedule = self.pipeline_schedule()
@@ -93,8 +112,8 @@ class GLM54Adapter(GLM53Adapter):
         )
 
     def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
-        """Keep migration alignment on the publishing stages. Pass-2 stages
-        never publish their bank A, even when the ring suffix is absent.
+        """SC1 shares one Bank A across both passes. Check its alignment at export.
+        A pass-2-only stage never publishes its local Bank A copy.
         """
         from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len, stage_pass2_layers
 
