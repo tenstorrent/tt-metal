@@ -1180,7 +1180,7 @@ def calibrate(device, *, precisions=None, cores=None, write=True, install=True, 
     "bf8" | "bf4", fidelity "LoFi" | "HiFi2" | "HiFi4" (+ "|d16" for the bf16-Dst probe); cores: a subset of
     16, 32, 55, 66, 77, 88, 99, 110, 120. A later call merges its precisions into the record. role (CAL-1, DESIGN.md
     §2.57 item 5): a role-pure probe on the same program factory instead of the contour probe, e.g. "dram_strip:16384",
-    "noc_far:8192", "duty:10340", "sfpu_all", "in0:fp32" (calibrate.hpp); its points are returned, nothing is written or
+    "noc_far:8192", "duty:10340", "sfpu_all", "in0:fp32", "blk:16" (calibrate.hpp); its points are returned, nothing is written or
     installed. -> the record (dict)."""
     import json
 

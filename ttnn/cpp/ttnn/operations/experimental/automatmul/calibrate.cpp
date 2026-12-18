@@ -99,6 +99,7 @@ const std::map<int, std::pair<uint32_t, uint32_t>>& grids() {
 // (clk_mm2d_sfpu.cpp) or the activation CB's format
 struct Role {
     uint32_t kind = 0, xb = 0, rb = 2048, dcyc = 0;
+    uint32_t ibw = 0;          // CAL2 "blk:<ibw>": the K block's width (0: IBW); the same K (KT tiles), nb = KT / ibw
     int sfpu = -1;            // 0: the last K block, 1: every K block
     std::string in0 = "bf16";  // the activation CB's format
 };
@@ -134,6 +135,11 @@ Role parse_role(const std::string& r) {
         o.dcyc = num();
     } else if (k == "sfpu_last" || k == "sfpu_all") {
         o.sfpu = k == "sfpu_all" ? 1 : 0;
+    } else if (k == "blk") {  // CAL2: the contour kernel at another K block width, the same FPU work per pass
+        o.ibw = num();
+        if (o.ibw != 2 && o.ibw != 4 && o.ibw != 8 && o.ibw != 16) {
+            throw std::invalid_argument("automatmul.calibrate: role " + r + ": ibw must be 2, 4, 8 or 16");
+        }
     } else if (k == "in0" && (v == "fp32" || v == "bf8" || v == "bf4" || v == "bf16")) {
         o.in0 = v;
     } else {
@@ -171,17 +177,22 @@ struct Probe {
     std::map<std::string, std::pair<Tensor, Tensor>> ops;  // by weight dtype (| the activation's): (activation, weight)
     std::optional<Tensor> res;
     Role role;
+    // the K blocking (CAL2 role "blk:<ibw>": ibw x nb = KT always, so a pass is the same PAIRS tile pairs)
+    uint32_t ibw() const { return role.ibw ? role.ibw : IBW; }
+    uint32_t nb() const { return KT / ibw(); }
+    uint32_t ablk() const { return role.ibw ? PCM * role.ibw : ABLK; }
+    uint32_t wblk() const { return role.ibw ? role.ibw * PCN : WBLK; }
 
     // randn operands (seeded): activation x 0.5 (bf16), weight / sqrt(K) in the precision's dtype (_Probe.operands)
     const std::pair<Tensor, Tensor>& operands(const std::string& wdt) {
-        const std::string key = role.in0 == "bf16" ? wdt : wdt + "|" + role.in0;
+        const std::string key = (role.in0 == "bf16" ? wdt : wdt + "|" + role.in0) + "|" + std::to_string(ibw());
         auto it = ops.find(key);
         if (it != ops.end()) {
             return it->second;
         }
         std::mt19937 gen(0);
         std::normal_distribution<float> nd(0.0f, 1.0f);
-        const uint32_t acols = NS * ABLK * 32, wcols = NS * WBLK * 32;
+        const uint32_t acols = NS * ablk() * 32, wcols = NS * wblk() * 32;
         std::vector<float> a(32 * acols), w(32 * wcols);
         for (auto& x : a) {
             x = nd(gen) * 0.5f;
@@ -231,7 +242,8 @@ struct Probe {
             comp.defines.emplace_back("SFPU_ALL", std::to_string(role.sfpu));
         }
         comp.core_ranges = crs;
-        comp.compile_time_args = {IBW, PCM / SH, PCM * IBW, SH * IBW, PCN / SW, PCN * IBW, PCN, NB, 1, 1, SH, SW,
+        const uint32_t ib = ibw(), nbk = nb(), ab = ablk(), wb = wblk();
+        comp.compile_time_args = {ib, PCM / SH, PCM * ib, SH * ib, PCN / SW, PCN * ib, PCN, nbk, 1, 1, SH, SW,
                                   SH * SW, 1, PCM * PCN, 0, 0, 0};
         if (!d16) {
             comp.defines.emplace_back("FP32_DEST_ACC_EN", "1");
@@ -254,8 +266,8 @@ struct Probe {
         for (uint32_t y = 0; y < gy; ++y) {
             for (uint32_t x = 0; x < gx; ++x, ++i) {
                 const CoreCoord c{x, y};
-                feed.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, NB, ABLK, WBLK, NS, NS, a_addr, w_addr,
-                                                                        ap, tb, NS * ABLK, NS * WBLK});
+                feed.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, nbk, ab, wb, NS, NS, a_addr, w_addr,
+                                                                        ap, tb, NS * ab, NS * wb});
                 drain.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass, NOUT, res_addr, i, stride, 0});
                 comp.runtime_args.emplace_back(c, std::vector<uint32_t>{1, npass});
             }
@@ -275,8 +287,8 @@ struct Probe {
         pd.kernels.push_back(feed);
         pd.kernels.push_back(drain);
         pd.kernels.push_back(comp);
-        pd.cbs.push_back(cb(0, ABLK * NS * ap, in0_format(role.in0), ap));
-        pd.cbs.push_back(cb(1, WBLK * NS * tb, format_of(wdt), tb));
+        pd.cbs.push_back(cb(0, ab * NS * ap, in0_format(role.in0), ap));
+        pd.cbs.push_back(cb(1, wb * NS * tb, format_of(wdt), tb));
         pd.cbs.push_back(cb(4, NOUT * 2048, tt::DataFormat::Float16_b, 2048));
         pd.cbs.push_back(d16 ? cb(5, NOUT * 2048, tt::DataFormat::Float16_b, 2048)
                              : cb(5, NOUT * 4096, tt::DataFormat::Float32, 4096));
@@ -473,7 +485,7 @@ std::string calibrate(tt::tt_metal::distributed::MeshDevice* device, const Calib
     rec["devices"] = device->num_devices();
     rec["created"] = cal_detail::now_utc();
     rec["role"] = opt.role;
-    rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", cal_detail::PCM}, {"pcn", cal_detail::PCN}, {"ibw", cal_detail::IBW}, {"nb", cal_detail::NB},
+    rec["probe"] = {{"kernel", "clk_mm2d.cpp"}, {"pcm", cal_detail::PCM}, {"pcn", cal_detail::PCN}, {"ibw", pr.ibw()}, {"nb", pr.nb()},
                     {"sub", {cal_detail::SH, cal_detail::SW}}, {"secs", {secs.first, secs.second}}, {"settle", settle}, {"init", "randn"},
                     {"by", "amm.calibrate (C++)"}};
     rec["points"] = pts;
