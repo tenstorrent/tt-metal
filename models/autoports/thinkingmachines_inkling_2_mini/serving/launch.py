@@ -60,7 +60,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--port", type=int, default=8912)
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--context", type=int, default=32768)
+    parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--pool", type=int, help="Total KV tokens before plugin output reservations")
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--standin", action="store_true", help="Serve random weights under a distinct model name")
@@ -89,6 +89,8 @@ def main():
     tt = dict(
         trace_mode="none" if args.eager or args.standin else "decode_only",
         trace_region_size=args.trace_bytes,
+        worker_l1_size=1368 * 1024,
+        l1_small_size=24576,
         fabric_config="FABRIC_1D",
     )
     cmd = [
@@ -113,6 +115,8 @@ def main():
         "128",
         "--dtype",
         "bfloat16",
+        "--shutdown-timeout",
+        "15",
         "--no-async-scheduling",
         "--enable-chunked-prefill",
         "--enable-prefix-caching",

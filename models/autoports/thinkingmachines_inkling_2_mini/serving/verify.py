@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
-from .launch import LOCAL, NAME
+from .launch import NAME
 
 TTI_REV = "024254b3abed6b4e428c56d08ef9e5f17a483182"
 
@@ -55,6 +55,7 @@ def main():
     parser.add_argument("--tti", type=Path, required=True, help="Directory containing tt-inference-server and tti-env")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--standin", action="store_true")
+    parser.add_argument("--speed", action="store_true")
     args, extra = parser.parse_known_args()
     tti = args.tti.resolve()
     rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tti / "tt-inference-server", text=True).strip()
@@ -65,7 +66,7 @@ def main():
         port = probe.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     name = NAME + ("-standin" if args.standin else "")
-    output = LOCAL / "tti" / str(time.time_ns())
+    output = tti / "tti" / str(time.time_ns())
     output.mkdir(parents=True)
     launch = [sys.executable, "-m", __package__ + ".launch", "--port", str(port), *extra]
     if args.standin:
@@ -82,7 +83,12 @@ def main():
                 continue
             if [entry["id"] for entry in served["data"]] != [name]:
                 raise RuntimeError("Unexpected served model")
-            return run_tests(tti, name, url, output)
+            rc = run_tests(tti, name, url, output)
+            if args.speed:
+                from .speed import measure
+
+                measure(url, 1, 128, 128, 3)
+            return rc
         raise RuntimeError(f"Server exited before becoming ready ({server.returncode})")
     finally:
         if server.poll() is None:

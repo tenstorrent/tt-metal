@@ -1,4 +1,4 @@
-Current item: traced decoder sweep and profiling | started 2026-12-18 16:13:13 UTC | next: 579-position accuracy and first real server | latest B1 32768 DRAM utilization: unmeasured
+Current item: first real vLLM and all 22 TTI cases | started 2026-12-18 16:18:22 UTC | next: served-path accuracy and decoder stage profile | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -122,3 +122,9 @@ All 48 isolated visit checks passed at 1c86ba4e7d7 in a complete four-chip run. 
 ### Traced decoder sweep
 
 Estimate 0.12 h. First isolate context cost by mapping each older logical page to the same 128-token immutable prefix. The current page is private per user. Every scheduled key and value is read and processed. This synthetic sweep exercises the complete token-ID to device logits trace and measures the expert union for each visit on a separate profiled replay. Keep profiling overhead outside timings. The largest page-aligned context that can accept one more token within the specified model maximum is 1,048,448 tokens.
+
+The cbcb08edfa8 measurement stalled on the first memory-mapped expert layer. The watchdog stopped it after diagnostic collection timed out, followed by automatic reset. The revised loader at 3ff4b36c9f2 restores owned column-major shards before transfer. Preprocessing produced 24 local files in about 0.036 h. No checkpoint files are checked in.
+
+### Initial text server
+
+Estimate 0.25 h. Serve synchronous decode with full-logit host sampling as an initial reference point. Use one or 16 rows by active request count, trace the entire 48-visit graph, retain all KV, K/V conv and post-reduction conv histories by physical page, pad partial chunks with disabled positions, and project only the final prefill row. Use a 65,536-token limit with a 131,072-token KV pool in the initial API check. Each 128-token page currently uses 48 × (131072 + 3072 + 55296) bytes per chip. First 128-token prediction estimate 0.5 s at 8 × 60 ms from the short chunk timings. Expect host-sampled single-user decode below 43 tokens/s from the 23.33 ms device step. The queue now pins the committed snapshot at submission.

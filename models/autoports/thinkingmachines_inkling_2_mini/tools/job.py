@@ -34,8 +34,8 @@ def verify():
         raise RuntimeError(f"Cannot establish idle nodes: {holders}")
 
 
-def snapshot():
-    rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+def snapshot(revision):
+    rev = subprocess.check_output(["git", "rev-parse", "--verify", revision + "^{commit}"], cwd=ROOT, text=True).strip()
     tree = LOCAL / "snapshots" / rev
     if not tree.exists():
         tree.mkdir(parents=True)
@@ -50,15 +50,19 @@ def snapshot():
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--revision", default="HEAD")
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--idle", type=int, default=120)
     ap.add_argument("command", nargs="+")
     args = ap.parse_args()
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "--verify", args.revision + "^{commit}"], cwd=ROOT, text=True
+    ).strip()
     LOCAL.mkdir(exist_ok=True)
     lock = (LOCAL / "job.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
     verify()
-    rev, tree = snapshot()
+    rev, tree = snapshot(revision)
     start = stamp()
     log = LOCAL / f"{rev[:10]}-{int(time.time())}.log"
     cmd = [w.replace("@model", str(tree / MODEL.relative_to(ROOT))) for w in args.command]
