@@ -227,4 +227,13 @@ std::pair<PlanInfo, std::vector<PlanInfo>> plan_info(
     bool fp32_out,
     std::optional<uint32_t> cb_room);
 
+// SPM7: the plan the last sparse_matmul on a weight ran: its price and its configuration (SP_FORCE's
+// "pcn:G:ibw:res:mc:s1:vc"; G groups of Nt / pcn column parts, cores = their product), or nullopt before any call
+struct SparseLastInfo {
+    double t_us = 0;
+    uint32_t pcn = 0, G = 0, ibw = 0, sh = 0, sw = 0, s1 = 0, vc = 0, cores = 0;
+    bool res = false, mc = false;
+};
+std::optional<SparseLastInfo> sparse_last_info(const ttnn::experimental::prim::automatmul::WeightLayout& w);
+
 }  // namespace ttnn::experimental::automatmul

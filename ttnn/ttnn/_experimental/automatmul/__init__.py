@@ -1214,7 +1214,11 @@ def _sparse_matmul(input_tensor_a, input_tensor_b, *, sparsity, program_config, 
             is_input_b_sparse=bool(is_input_b_sparse), dtype=dtype, memory_config=memory_config,
             output_tensor=optional_output_tensor, kernel_dir=KDIR, arg_tables=_debug.get("ARGTAB") != "0",
             sub_device_id=sub_device_id, bias=bias)
-        _note_raw(input_tensor_b, {"mode": "sparse_matmul", "fallback": None, "io": []})
+        li = {"mode": "sparse_matmul", "fallback": None, "io": []}
+        sl = _op().automatmul_sparse_last_info(w.layout)  # SPM7: the plan this call ran (price, configuration)
+        if sl is not None:
+            li.update(sl)
+        _note_raw(input_tensor_b, li)
         return y
     finally:
         w.W = None  # the cache does not keep the caller's tensor alive

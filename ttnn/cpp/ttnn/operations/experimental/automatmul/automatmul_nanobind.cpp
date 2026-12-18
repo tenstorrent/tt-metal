@@ -1129,6 +1129,32 @@ void bind_automatmul(nb::module_& mod) {
         },
         nb::arg("layout"), R"doc(What the last call on this weight ran (mode and configuration), or None.)doc");
     mod.def(
+        "automatmul_sparse_last_info",
+        [](const std::shared_ptr<prim::WeightLayout>& layout) -> nb::object {
+            const auto si = amm::sparse_last_info(*layout);
+            if (!si) {
+                return nb::none();
+            }
+            nb::dict d;
+            d["t_us"] = si->t_us;
+            d["pcn"] = si->pcn;
+            d["G"] = si->G;
+            d["ibw"] = si->ibw;
+            d["sh"] = si->sh;
+            d["sw"] = si->sw;
+            d["s1"] = si->s1;
+            d["vc"] = si->vc;
+            d["cores"] = si->cores;
+            d["res"] = si->res;
+            d["mc"] = si->mc;
+            d["plan"] = std::to_string(si->pcn) + ":" + std::to_string(si->G) + ":" + std::to_string(si->ibw) + ":" +
+                        std::to_string(int(si->res)) + ":" + std::to_string(int(si->mc)) + ":" + std::to_string(si->s1) +
+                        ":" + std::to_string(si->vc);
+            return d;
+        },
+        nb::arg("layout"),
+        R"doc(SPM7: the plan the last sparse_matmul on this weight ran (t_us, pcn, G, ibw, sh, sw, s1, vc, cores, res, mc; "plan" in SP_FORCE's form), or None.)doc");
+    mod.def(
         "automatmul_plan",
         [](const std::shared_ptr<prim::WeightLayout>& layout, uint32_t M, std::optional<uint32_t> th,
            const std::optional<std::string>& force, bool in_l1, bool out_l1, const std::optional<std::string>& activation,

@@ -140,6 +140,8 @@ using SpKey = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint3
                         bool, uint8_t, uint8_t, uint64_t, uint32_t, bool, bool, uint32_t, bool, uint32_t, uint32_t>;
 std::mutex sp_mu;
 std::map<SpKey, std::optional<cost::PlanC>> sp_plans;
+// SPM7: the plan each weight's last sparse_matmul ran (last_info: users debugging a model, device sweeps), by content
+std::map<uint64_t, SparseLastInfo> sp_last;
 
 }  // namespace sp_detail
 
@@ -389,6 +391,14 @@ Tensor sparse_matmul(
         sp_refuse("no configuration fits (L1 room for the CBs)");
     }
     const auto& c = plan->chunks.front();
+    {
+        std::lock_guard<std::mutex> lock(sp_mu);
+        if (sp_last.size() > 4096) {
+            sp_last.clear();
+        }
+        sp_last[w.content_hash()] = SparseLastInfo{plan->t_us, c.cfg.pcn, c.cfg.bg, c.cfg.ibw, c.cfg.sh, c.cfg.sw,
+                                                   c.cfg.sp_s1, c.cfg.sp_vc, c.cfg.cores, c.cfg.sp_res, c.cfg.sp_mc};
+    }
     prim::Automatmul2DChunk ch;
     ch.Mt = Mt;
     ch.Nt = w.Nt;
@@ -430,6 +440,15 @@ Tensor sparse_matmul(
                                            omc)),
                            dev);
     return ttnn::prim::automatmul_native_launch(a, b, out, L, std::nullopt, std::nullopt, bias, *side);
+}
+
+std::optional<SparseLastInfo> sparse_last_info(const prim::WeightLayout& w) {
+    std::lock_guard<std::mutex> lock(sp_detail::sp_mu);
+    const auto it = sp_detail::sp_last.find(w.content_hash());
+    if (it == sp_detail::sp_last.end()) {
+        return std::nullopt;
+    }
+    return it->second;
 }
 
 }  // namespace ttnn::experimental::automatmul
