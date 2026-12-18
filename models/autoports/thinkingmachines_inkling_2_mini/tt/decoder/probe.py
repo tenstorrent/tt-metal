@@ -28,6 +28,19 @@ def allocate(mesh, shape, dtype=ttnn.float32, tile=False):
 def stripe_timeline(stats, visit, batch, blocks, variant):
     marks = ttnn.to_torch(ttnn.get_device_tensors(stats)[0]).long()
     ctrl = 18 <= visit < 42
+    if ctrl and "INK_CTRL_STAGE" in variant:
+        elapsed = ((marks[:, 704:708] - marks[0, 672] + 2**31) % 2**32 - 2**31).float() / 1350
+        owners = elapsed.reshape(3, 24, 4)[:, :8, :]
+        print(
+            "stripe reader",
+            visit,
+            batch,
+            "start/down/ctrl/qkv",
+            round(elapsed[:, 0].max().item(), 3),
+            round(owners[:, :, 1].max().item(), 3),
+            round(elapsed[:, 2].max().item(), 3),
+            round(elapsed[:70, 3].max().item(), 3),
+        )
     for mlp in (False, True):
         n = blocks + int(mlp and VISITS[visit] % 6 == 0)
         separate = not mlp and (ctrl or VISITS[visit] % 6 == 5)

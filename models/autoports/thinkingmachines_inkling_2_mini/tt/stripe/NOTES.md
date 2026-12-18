@@ -178,3 +178,42 @@ burst to each down worker and pull one 1024-byte tile per producer. This reduces
 the producer pair issue count from 48 to 4, consumer partial reads from 32 to 8,
 while increasing the B1 partial injection floor from 0.14 to 0.57 µs. Aim to
 save 1–3 µs per controlled branch beyond the earlier packet and pull options.
+
+At e384a88e3e5 the native PACK, MATH, UNPACK, reader and writer builds passed.
+No whole-vector PACK spills. Host tests of the compact layout passed for B1/2/4.
+Agent time 0.063 h including hooks. On QB2, log e384a88e3e-1797624645, all
+60 comparisons were exact at visits 18/23/41/0/47, B1 and B16 (0.025 device h).
+The next table reports medians over the first three visits in µs. Each row
+adds to the previous one. Front and MLP are phase times from a profiled replay.
+Saved is the median of full-visit differences in the ordinary timed replays.
+
+| Additional flags | B1 front | MLP | Saved | B16 front | MLP | Saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline with dual coeff, low rel, SITU, norm, retained stripes, pull, fast release | 45.65 | 32.69 | 0 | 205.58 | 184.91 | 0 |
+| SFPU, stream, short | 43.71 | 31.16 | 5.31 | 165.20 | 143.75 | 76.55 |
+| packet, pull partials | 38.90 | 24.79 | 14.23 | 162.25 | 141.09 | 84.88 |
+| rows, mirror, pipe | 39.21 | 24.95 | 16.44 | 155.52 | 78.66 | 150.31 |
+| tree | 38.78 | 24.11 | 21.33 | 156.17 | 79.05 | 153.69 |
+| stage, share, linear | 37.55 | 23.74 | 21.57 | 157.38 | 79.01 | 149.90 |
+| tiny | 36.65 | 22.41 | 22.89 | 157.53 | 78.76 | 152.87 |
+
+B1 front pair send and return fell from 3.56/6.78 µs to 1.90/1.90 µs
+with packet and pull and 1.46/1.37 µs with tiny. B1 MLP down took 1.43 µs
+against 0.43 µs of math. At B16 the MLP up and gates took 12.50 µs vs 64.87
+previously. QKV send fell from 27.74 to 25.06 µs. B16 still pays for three
+separate fronts. A shape sweep in e384a88e3e-1797624898 without stripe pull,
+fast release or linear passed all 30 comparisons for B1/2/4/8/16 at
+visits 18/23/41/0/5/47 (0.0146 device h). Median full-visit savings at
+18/23/41 were 27.48/32.71/28.77/86.43/154.78 µs respectively.
+
+## Split the first controller reads or prioritize the down projection
+
+Estimate 0.14 agent h and 0.016 device h. The tiny B1 front exposed 11.71 µs
+in the down stage, far above the 1.43 µs MLP down. All 3.54 MB of controller
+weights take at least 6.91 µs at 512 GB/s. INK_CTRL_BALANCE uses 72 equal
+48 KiB reads. The previous maximum was 96 KiB. Each of 24 down owners receives
+two 24 KiB chunks from helpers, at least 1.14 µs per receiver at 43.2 GB/s.
+Reuse the 48-tile controller bank. INK_CTRL_PRIORITY instead holds helpers
+until down reads complete, to delay competing QKV traffic. Both target a
+3–6 µs cut in the exposed front stage, possibly lost to QKV. Extra reader
+marks in the optional profile measure the tradeoff.

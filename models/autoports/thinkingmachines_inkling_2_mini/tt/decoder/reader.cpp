@@ -9,6 +9,57 @@
 #include "../stripe/partition.hpp"
 #endif
 
+namespace ink::decoder {
+inline void read_mark(unsigned index) {
+#if defined(INK_STRIPE_PROFILE) && defined(INK_PROFILE)
+    // CB42 words 672..703 hold the stripe writer marks.
+    auto words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(42).get_read_ptr());
+    words[704 + index] = get_timestamp_32b();
+#endif
+}
+
+#ifdef INK_CTRL_BALANCE
+#if !defined(INK_RESIDENT) || !defined(INK_STRIPE) || defined(INK_CTRL_PRIORITY)
+#error "Balanced readers need the 48-tile controller bank and a single read schedule"
+#endif
+// All 24 readers fetch 12 down tiles and their 12 up tiles. Chunks 1
+// and 2 go to the corresponding down owner in the first eight workers.
+// Each reader fills one 48-page bank and consumers retire it in full.
+template <typename Tensor>
+inline void balanced(const Plan& p, const Tensor& ctrl) {
+    const unsigned local = p.worker % 24;
+    const unsigned owner = local % 8;
+    const unsigned chunk = local / 8;
+    const unsigned base = (p.worker / 24) * 576;
+    DataflowBuffer weights(15);
+    weights.reserve_back(48);
+    auto down = weights.get_write_ptr() + chunk * 12 * 2048;
+    auto up = weights.get_write_ptr() + 36 * 2048;
+    for (unsigned k = 0; k < 12; ++k) {
+        noc_async_read<2048>(ctrl.get_noc_addr(base + owner * 36 + chunk * 12 + k), down + k * 2048, 2048);
+    }
+    for (unsigned k = 0; k < 12; ++k) {
+        noc_async_read<2048>(ctrl.get_noc_addr(base + 288 + local * 12 + k), up + k * 2048, 2048);
+    }
+    noc_async_read_barrier();
+    read_mark(1);
+    // Only the down owners receive signals. Each clears semaphore 2
+    // before the front can release QKV and start the attention epochs.
+    control::Group group{peers + p.worker - local};
+    if (chunk) {
+        auto xy = group.coord(owner);
+        noc_async_write(down, get_noc_addr(xy & 255, xy >> 8, down), 12 * 2048);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(2)), 1);
+        noc_async_atomic_barrier();
+    } else {
+        group.await(2, 2);
+    }
+    weights.push_back(48);
+}
+#endif
+}  // namespace ink::decoder
+
 void kernel_main() {
     using namespace ink;
     using namespace ink::decoder;
@@ -29,7 +80,13 @@ void kernel_main() {
     const auto kv = TensorAccessor(f, get_arg_val<uint32_t>(args + 6));
     const auto profiles = TensorAccessor(a, get_arg_val<uint32_t>(args + 7));
     const auto o = TensorAccessor(a, get_arg_val<uint32_t>(args + 8));
-    if (p.control) {
+    read_mark(0);
+#ifdef INK_CTRL_BALANCE
+    if (p.control && p.rows == 1) {
+        balanced(p, ctrl);
+    } else
+#endif
+        if (p.control) {
 #ifdef INK_CTRL_STAGE
 #ifndef INK_RESIDENT
 #error "A full controller read requires the 48-tile controller bank"
@@ -41,12 +98,30 @@ void kernel_main() {
         unsigned base = (p.worker / 24) * 576;
         if (local < 8) {
             stream<15, 36, 36>(ctrl, base + local * 36);
+            read_mark(1);
+#ifdef INK_CTRL_PRIORITY
+            if (p.rows == 1) {
+                // Release the other readers after these 36 tiles arrive.
+                // Each receiver clears its own attention semaphore before
+                // entering the QKV weight stream.
+                for (unsigned offset : {8u, 16u}) {
+                    auto xy = get_arg_val<uint32_t>(peers + p.worker + offset);
+                    noc_semaphore_inc(get_noc_addr(xy & 255, xy >> 8, get_semaphore(2)), 1);
+                }
+                noc_async_atomic_barrier();
+            }
+        } else if (p.rows == 1) {
+            Semaphore<> released(2);
+            released.wait(1);
+            released.set(0);
+#endif
         }
         stream<15, 12, 12>(ctrl, base + 288 + local * 12);
 #else
         control::reader(p.worker % 24, p.worker / 24, ctrl);
 #endif
     }
+    read_mark(2);
     if (p.worker < 70) {
 #ifdef INK_RESIDENT
         // CB48 is idle until the first expert down projection.
@@ -54,6 +129,7 @@ void kernel_main() {
 #else
         stream<1, 72, 8>(qkv, p.worker * 72);
 #endif
+        read_mark(3);
         attn::Grid grid{p.worker, peers, 0, 2};
         attn::prologue_read(grid, p.rows, p.full, coeff, raw, pos, pages, p.chunk);
         attn::sdpa_read(grid, p.rows, p.full, pos, pages, kv, profiles, p.chunk);

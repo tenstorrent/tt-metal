@@ -326,7 +326,8 @@ inline void compute(
     bool tile = false,
     bool low_x = false,
     unsigned result_offset = 0,
-    unsigned first_row = 0) {
+    unsigned first_row = 0,
+    [[maybe_unused]] bool balanced = false) {
     DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
 #if defined(INK_STRIPE_PIPE) && defined(INK_NARROW_COMPUTE)
     // Eight 3840-byte rows fill exactly five 6144-byte CB6 pages. The
@@ -457,6 +458,13 @@ inline void compute(
             project<13, 15, 16, 36, 6>();
 #endif
         }
+#ifdef INK_CTRL_BALANCE
+        if (balanced && local >= 8) {
+            // The first 36 slots are staging space on the two helpers.
+            weights.wait_front(36);
+            weights.pop_front(36);
+        }
+#endif
         gather.wait_front(8);
         auto parts = gather.get_tile_address(0);
         low.reserve_back(2);

@@ -35,7 +35,20 @@ static __attribute__((noinline)) void prepare(const Plan& p, bool mlp) {
     } else
 #endif
         if (p.worker < 24 * (mlp ? 1 : p.groups())) {
-        stripe::compute(p.worker % 24, n, p.control, p.rows, tile, split_input(mlp), stripe_offset(p.rows, mlp));
+#ifdef INK_CTRL_BALANCE
+        stripe::compute(
+            p.worker % 24,
+            n,
+            p.control,
+            p.rows,
+            tile,
+            split_input(mlp),
+            stripe_offset(p.rows, mlp),
+            0,
+            !mlp && p.rows == 1);
+#else
+            stripe::compute(p.worker % 24, n, p.control, p.rows, tile, split_input(mlp), stripe_offset(p.rows, mlp));
+#endif
     }
     if (!tile) {
 #ifdef INK_STRIPE_LINEAR
