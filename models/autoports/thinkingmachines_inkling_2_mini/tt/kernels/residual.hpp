@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/common.h"
 #include "api/dataflow/dataflow_buffer.h"
 
 #if defined(TRISC_PACK) && defined(__riscv_vector)
