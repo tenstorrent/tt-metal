@@ -79,9 +79,18 @@ void kernel_main() {
 #else
     constexpr uint32_t passes = 2;
 #endif
+    // Both sets of workers handle the input mixes. Only the original
+    // helpers consume TP packets and produce the final residual.
+#ifdef NEMO_TWIN_MAIN
+    const auto mix_rows = (count + 1) / 2;
+#elif defined(NEMO_TWIN_SPARE)
+    const auto mix_rows = count / 2;
+#else
+    const auto mix_rows = count;
+#endif
     for (uint32_t pass = first_pass; pass < passes; ++pass) {
         cb_wait_front(gamma_w, 3);
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < mix_rows; ++i) {
             if (pass == 0) {
                 mix<10>();
             } else {
@@ -90,7 +99,7 @@ void kernel_main() {
         }
         cb_pop_front(gamma_w, 3);
     }
-#ifdef NEMO_SHORTCUT_ONLY
+#if defined(NEMO_SHORTCUT_ONLY) || defined(NEMO_TWIN_SPARE)
     return;
 #endif
 #ifndef NEMO_STREAM_TAIL

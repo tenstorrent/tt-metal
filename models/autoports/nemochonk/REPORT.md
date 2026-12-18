@@ -1,4 +1,4 @@
-Current item: Align sparse attention cutoffs for groups sharing index data | Started 2026-12-18T09:36:01Z | Next: Validate sampling changes and start a complete million-token timing pass | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
+Current item: Use all 32 idle workers for the shortcut then the shared prompt projection | Started 2026-12-18T09:37:26Z | Next: Check cold and cached teacher forcing before a GPQA checkpoint | B1 32768 decode DRAM utilization: 62.884% forward, 62.510% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1141,3 +1141,5 @@ Prompt expert column streams, estimate 0.14 h. Waiting for all 96 BF8 tiles befo
 09:36 UTC. 1797586436 b1aedd6285 dual sampler 128 regions passed penalty verification. 1797586452, 9aa3746191 W2 permutations all exact on both layers. L5 baseline 6789, best 6771, L27 baseline 6514, best alternate 6516. Retain original. W1 #2 waits 10.48 µs for computation vs W2 #2 waiting 6.17 µs on issue including peer readiness, 5.43 for row assembly and 0.85 for its computation.
 
 At C1048064 in 1797586221 ~7.03 µs/token spent on cutoff. Align the final update among readers while consuming the same score pages, reserving up to 14 raw pages, targeting 2–4 µs/token. CPU replay over 18041344 words and 81568 schedules passed, estimate 0.1 h.
+
+09:37 UTC. 1797586508, 9aa3746191 dual sampling with regional maxima compared to 1797585318. B16 4096/32768 25.353/26.267 ms vs 25.451/26.412, saving 98/145 µs. 716800 route IDs identical. Test using 32 cores to compute the pre-mixer residual first, then all 32 for post-mixer. Previously 16 for each, ~960 µs latency for both. Bound ~480 µs earlier first pass completion. Expect less because projections consume panels incrementally and readout competes for DRAM. Estimate 0.15 h, compare including a partial panel at T513.

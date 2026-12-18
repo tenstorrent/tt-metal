@@ -27,7 +27,7 @@ void await_panel(uint32_t start, uint32_t sem, uint32_t active) {
     const uint32_t shift = 8 * (3 - panel % 4);
     // Earlier bytes must be complete and later counts cannot
     // carry into this byte. All earlier groups were consumed.
-#ifdef NEMO_SIDE_SHORTCUT
+#if defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
     const uint32_t producers = (sem == 8 && role == 24) ? 32 : 16;
 #else
     constexpr uint32_t producers = 16;
@@ -54,7 +54,7 @@ void distribute(uint32_t index) {
         if (panel >= 4) {
             await_readers(panel - 4);
         }
-#ifdef NEMO_SIDE_SHORTCUT
+#if defined(NEMO_SIDE_SHORTCUT) || defined(NEMO_TWIN_INPUTS)
         await_panel(start, 8, batch - start < 32 ? batch - start : 32);
 #else
         await_panel(start, 8, batch - start < helpers ? batch - start : helpers);
@@ -138,7 +138,11 @@ void run() {
 #endif
             noc_semaphore_wait(
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem)),
+#ifdef NEMO_TWIN_INPUTS
+                pass == 1 ? shared_workers : 2 * helpers);
+#else
                 pass == 1 ? shared_workers : helpers);
+#endif
         }
 #endif
 #ifdef NEMO_PROJECTION_AHEAD

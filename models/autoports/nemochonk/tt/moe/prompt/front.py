@@ -91,7 +91,9 @@ class Prompt:
         self.spares = []
         if self.paired_shared:
             assert self.partitioned and self.l1 and not (self.share_tiles or self.side or Pipeline.shared_network)
-            if self.paired_shared == 2:
+            if self.paired_shared in (2, 3):
+                if self.paired_shared == 3:
+                    assert not (self.stage_mix & 1) and self.parallel
                 self.spares = self.shared[1::2]
                 assert len(self.spares) == self.h
             self.shared = self.shared[::2]
@@ -260,6 +262,8 @@ class Prompt:
         ]
         if self.spares:
             flag = "NEMO_SHORTCUT_ONLY" if shortcut else "NEMO_SIDE_SHORTCUT"
+            if self.paired_shared == 3:
+                flag = "NEMO_TWIN_SPARE" if shortcut else "NEMO_TWIN_MAIN"
             for k in ks:
                 k.defines = [*k.defines, (flag, "1")]
         if shortcut:
@@ -328,6 +332,10 @@ class Prompt:
         for k in ks:
             if role(k) in {"shared_io.cpp", "exchange.cpp", "wide_io.cpp", "wide.cpp"}:
                 k.defines = [*k.defines, ("NEMO_MOE_WINDOW", str(window))]
+        if self.paired_shared == 3:
+            for k in ks:
+                if role(k) in {"shared_io.cpp", "exchange.cpp"}:
+                    k.defines = [*k.defines, ("NEMO_TWIN_INPUTS", "1")]
         if self.paired_shared:
             for k in ks:
                 if role(k) in {

@@ -32,7 +32,7 @@ void wait(uint32_t sem, uint32_t n) {
 void kernel_main() {
     events::stamp(0);
     uint32_t first = get_arg_val<uint32_t>(0);
-#ifndef NEMO_SHORTCUT_ONLY
+#if !defined(NEMO_SHORTCUT_ONLY) && !defined(NEMO_TWIN_SPARE)
     notify(senders, links, 5);
 #endif
     cb_reserve_back(6, 1);
@@ -67,15 +67,25 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(5, 3);
         auto x = TensorAccessor(a, get_arg_val<uint32_t>(3 + pass), 6144);
-        for (uint32_t row = first; row < rows; row += helpers) {
+#if defined(NEMO_TWIN_MAIN) || defined(NEMO_TWIN_SPARE)
+        constexpr uint32_t input_workers = 2 * helpers;
+#else
+        constexpr uint32_t input_workers = helpers;
+#endif
+#ifdef NEMO_TWIN_SPARE
+        const auto begin = first + helpers;
+#else
+        const auto begin = first;
+#endif
+        for (uint32_t row = begin; row < rows; row += input_workers) {
 #ifdef NEMO_MIX_PIPELINE
             // CB3 holds two rows. Let math consume this row while
             // the writer fetches the next, including all residual planes.
-            if (row == first) {
+            if (row == begin) {
                 read_res(get_arg_val<uint32_t>(1 + pass), row);
             }
-            if (row + helpers < rows) {
-                read_res(get_arg_val<uint32_t>(1 + pass), row + helpers);
+            if (row + input_workers < rows) {
+                read_res(get_arg_val<uint32_t>(1 + pass), row + input_workers);
             }
 #else
             read_res(get_arg_val<uint32_t>(1 + pass), row);
@@ -85,15 +95,15 @@ void kernel_main() {
             noc_async_write_barrier();
             cb_pop_front(10, 3);
 #ifdef NEMO_SHARED_PANELS
-            if (pass == 1 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
+            if (pass == 1 && (row % 128 + input_workers >= 128 || row + input_workers >= rows)) {
                 const uint32_t p = row / 128;
                 notify(shared, shared_workers, 8 + p / 4, 1u << (8 * (3 - p % 4)));
             }
 #endif
 #ifdef NEMO_SHORTCUT_PANELS
             // The final producer for a partial panel need not have index
-            // helpers-1. Notify once per helper whose stripe is nonempty.
-            if (pass == 0 && (row % 128 + helpers >= 128 || row + helpers >= rows)) {
+            // input_workers-1. Notify once per helper whose stripe is nonempty.
+            if (pass == 0 && (row % 128 + input_workers >= 128 || row + input_workers >= rows)) {
                 uint32_t panel = row / 128;
 #ifdef NEMO_L1_PROJECTION
                 notify(shared + shared_workers, 16, 8 + panel / 4, 1u << (8 * (3 - panel % 4)));
@@ -114,7 +124,7 @@ void kernel_main() {
 #endif
         }
     }
-#ifdef NEMO_SHORTCUT_ONLY
+#if defined(NEMO_SHORTCUT_ONLY) || defined(NEMO_TWIN_SPARE)
     return;
 #endif
 #ifndef NEMO_PARALLEL_ROUTE
