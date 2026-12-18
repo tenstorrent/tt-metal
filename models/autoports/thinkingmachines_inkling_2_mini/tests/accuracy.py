@@ -17,31 +17,48 @@ import ttnn
 from ..reference.metrics import compare
 from ..serving.launch import CHECKPOINT
 from ..tt.generator_vllm import VOCAB, Inkling2ForCausalLM
+from ..tt.hybrid import Inkling2ForCausalLM as Hybrid
+from .history import History
 
 
 def run(mesh, args):
     root = Path(os.environ["INKLING_LOCAL"])
     config = SimpleNamespace(inkling_checkpoint=str(CHECKPOINT), vocab_size=VOCAB, inkling_standin=False)
-    model = Inkling2ForCausalLM.initialize_vllm_model(config, mesh, 16, args.context)
+    model = (Hybrid if args.hybrid else Inkling2ForCausalLM).initialize_vllm_model(config, mesh, 16, args.context)
     pages = (args.pool + 127) // 128
-    kv = model.allocate_kv_cache((pages, 2, 128, 128), ttnn.bfloat16, 48)
+    if args.hybrid:
+        kv = model.allocate_kv_cache_per_layer([((pages, 2, 128, 128), torch.bfloat16, i // 6) for i in range(48)])
+    else:
+        kv = model.allocate_kv_cache((pages, 2, 128, 128), ttnn.bfloat16, 48)
 
     def warmup():
         model.warmup_model_prefill(kv_cache=kv, can_sample_on_device=False, enable_trace=False)
         for trace in (False, True):
             model.warmup_model_decode(
-                kv_cache=kv, can_sample_on_device=False, max_batch_size=16, num_blocks=pages, enable_trace=trace
+                kv_cache=kv, can_sample_on_device=True, max_batch_size=16, num_blocks=pages, enable_trace=trace
             )
 
-    def prefill(x, lo, hi, table):
-        out = model.prefill_forward(
-            tokens=x[None, :hi], start_pos=[lo], prompt_lens=[hi], page_table=table, kv_cache=kv
-        )
-        assert out.shape == (1, 1, VOCAB)
-        return out[0, 0]
+    def prefill(x, lo, hi, history, user):
+        for begin in range(lo, hi, 2048):
+            end = min(hi, begin + 2048)
+            out = model.prefill_forward(
+                tokens=x[None, :end],
+                start_pos=[begin],
+                prompt_lens=[end],
+                kv_cache=kv,
+                **history.inputs([begin], [end], [user]),
+            )
+            assert out.shape == (1, 1, VOCAB)
+        return out[0, 0].clone()
 
-    def decode(ids, pos, table):
-        out = model.decode_forward(tokens=ids[:, None], start_pos=pos, page_table=table, kv_cache=kv, enable_trace=True)
+    def decode(ids, pos, history):
+        out = model.decode_forward(
+            tokens=ids[:, None],
+            start_pos=pos,
+            kv_cache=kv,
+            enable_trace=True,
+            **history.inputs(pos.tolist(), (pos + 1).tolist()),
+        )
         assert out.shape == (len(ids), 1, VOCAB)
         return out[:, 0]
 
@@ -56,23 +73,23 @@ def run(mesh, args):
         mask = load("mask")
         start = int(wanted[0]) + 1
         assert torch.equal(wanted, torch.arange(start - 1, len(ids)))
-        count = (len(ids) + 127) // 128
-        assert 2 * count <= pages and len(ids) <= args.context
-        order = torch.randperm(pages, generator=torch.Generator().manual_seed(218)).int()
-        table = order[:count][None, :]
-        other = order[count : count * 2][None, :]
+        history = History(len(ids), 2048, 2, hybrid=args.hybrid)
+        assert history.count <= pages and len(ids) <= args.context
+        # Scatter the compact leases over the full physical pool, preserving page zero.
+        mapping = torch.randperm(pages - 1, generator=torch.Generator().manual_seed(218)).int() + 1
+        history.pages = mapping[history.pages - 1]
         results = []
         t0 = perf_counter()
         for lo in range(0, start, 2048):
             hi = min(lo + 2048, start)
-            x = prefill(ids, lo, hi, table)
-            print(name, "prefill", hi, "elapsed", round(perf_counter() - t0, 3))
+            x = prefill(ids, lo, hi, history, 0)
+            print(name, "prefill", hi, "elapsed", round(perf_counter() - t0, 3), flush=True)
         results.append(x)
         t1 = perf_counter()
         for p in range(start, len(ids)):
-            results.append(decode(ids[p : p + 1], torch.tensor([p]), table)[0].clone())
+            results.append(decode(ids[p : p + 1], torch.tensor([p]), history)[0].clone())
             if p % 128 == 0:
-                print(name, "decode", p, "elapsed", round(perf_counter() - t1, 3))
+                print(name, "decode", p, "elapsed", round(perf_counter() - t1, 3), flush=True)
         candidate = torch.stack(results)
         metrics = compare(load("logits"), candidate, wanted, mask)
         print(name, "scores", json.dumps(metrics))
@@ -85,12 +102,12 @@ def run(mesh, args):
             end = len(ids)
             boundary = (end // 128 - 1) * 128
             assert boundary > 0
-            cold = prefill(ids, 0, end, other)
-            shared = torch.cat((other[:, : boundary // 128], table[:, boundary // 128 :]), 1)
+            cold = prefill(ids, 0, end, history, 1)
+            history.share(1, 0, boundary)
             partial = ids.clone()
             partial[:boundary] = 0
-            resumed = prefill(partial, boundary, boundary + 17, shared)
-            final = prefill(partial, boundary + 17, end, shared)
+            resumed = prefill(partial, boundary, boundary + 17, history, 0)
+            final = prefill(partial, boundary + 17, end, history, 0)
             print(
                 name,
                 "resume final max",
@@ -116,6 +133,7 @@ if __name__ == "__main__":
     parser.add_argument("--datasets", nargs="+", choices=("short", "long", "long131k"), default=["short"])
     parser.add_argument("--context", type=int, default=65536)
     parser.add_argument("--pool", type=int, default=131072)
+    parser.add_argument("--hybrid", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
@@ -123,7 +141,7 @@ if __name__ == "__main__":
     torch.set_num_threads(8)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=256 << 20
+        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=512 << 20
     )
     try:
         run(mesh, args)
