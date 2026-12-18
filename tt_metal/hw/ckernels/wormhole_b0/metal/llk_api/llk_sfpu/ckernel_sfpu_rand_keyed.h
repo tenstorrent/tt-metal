@@ -111,13 +111,13 @@ inline void keyed_rand_draw31() {
     TTI_SFPMOV(0, p_sfpu::LREG3, p_sfpu::LREG0, 0);
     TTI_SFPXOR(0, p_sfpu::LREG4, p_sfpu::LREG0, 0);
     if constexpr (RECORD) {
-        TTI_REPLAY(0, keyed_rand_round_length, 1, 1);
+        TTI_REPLAY(0, keyed_rand_round_length, 1 /*execute_while_loading*/, 1 /*load_mode*/);
         keyed_rand_wang_round();
     } else {
-        TTI_REPLAY(0, keyed_rand_round_length, 0, 0);
+        TTI_REPLAY(0, keyed_rand_round_length, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     }
     TTI_SFPIADD(0, p_sfpu::LREG4, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_CC_NONE);
-    TTI_REPLAY(0, keyed_rand_round_length, 0, 0);
+    TTI_REPLAY(0, keyed_rand_round_length, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     TTI_SFPSHFT((-1) & 0xFFF, 0, p_sfpu::LREG0, 1);
 }
 
@@ -166,9 +166,8 @@ inline void rand_keyed(std::uint32_t from, std::uint32_t scale, std::uint32_t ke
         scale -= normalization_exponent << exponent_shift;
     }
 
-    // The store advances Dest through ADDR_MOD_2, which the SFPU addr-mod base maps to slot 6.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
-
+    // The store advances Dest through ADDR_MOD_2, which the SFPU addr-mod base maps to slot 6: the math thread's
+    // ADDR_MOD_6 (dest += 2) invariant.
     keyed_rand_face_setup(key, face_index++);
     TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_LOWER, scale & 0xFFFF);
     TT_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_UPPER, scale >> 16);
@@ -204,7 +203,6 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void dropout_keyed(
     std::uint32_t probability, std::uint32_t scale, std::uint32_t key, std::uint32_t& face_index) {
     static_assert(ITERATIONS == 8, "dropout_keyed processes whole faces");
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 
     keyed_rand_face_setup(key, face_index++);
     const std::uint32_t negative_probability = 0u - probability;

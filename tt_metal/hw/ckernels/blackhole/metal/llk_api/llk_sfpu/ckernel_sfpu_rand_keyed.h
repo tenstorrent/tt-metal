@@ -70,8 +70,7 @@ sfpi_inline sfpi::vUInt keyed_rand_face_counter(std::uint32_t face_index) {
 // The top 31 bits of a draw, as a non-negative integer.
 sfpi_inline sfpi::vInt keyed_rand_draw31(sfpi::vUInt draw) { return sfpi::as<sfpi::vInt>(draw >> 1); }
 
-// face_index is the face's position in the stream (tile_index * 4 + face). The per-face loop
-// passes it by reference, so each call advances it to the next face.
+// face_index is the face's position in the stream (tile_index * 4 + face).
 template <bool NORMALIZE_PER_ROW, int ITERATIONS>
 inline void rand_keyed_rows(std::uint32_t from, std::uint32_t scale, std::uint32_t key, std::uint32_t face_index) {
     constexpr float two_pow_minus_31 = 4.656612873077393e-10f;
@@ -93,8 +92,11 @@ inline void rand_keyed_rows(std::uint32_t from, std::uint32_t scale, std::uint32
     }
 }
 
+// face_index is the face's position in the stream (tile_index * 4 + face). The per-face loop passes it by
+// reference, so each call advances it to the next face.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void rand_keyed(std::uint32_t from, std::uint32_t scale, std::uint32_t key, std::uint32_t& face_index) {
+    static_assert(ITERATIONS == 8, "rand_keyed processes whole faces");
     constexpr std::uint32_t exponent_shift = 23;
     constexpr std::uint32_t exponent_mask = 0xFF;
     constexpr std::uint32_t normalization_exponent = 31;
@@ -110,9 +112,11 @@ inline void rand_keyed(std::uint32_t from, std::uint32_t scale, std::uint32_t ke
 // Zeroes an element when its draw's top 31 bits, as an integer, are below probability (INT_MAX * p),
 // and scales the rest by scale. rand_keyed with the same seed and tile index rounds the same integer
 // to FP32 before scaling it, so the two agree except for draws that round across probability.
+// The test is the sign of draw31 - probability, as on Wormhole, so probability = 2^31 drops every element.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void dropout_keyed(
     std::uint32_t probability, std::uint32_t scale, std::uint32_t key, std::uint32_t& face_index) {
+    static_assert(ITERATIONS == 8, "dropout_keyed processes whole faces");
     const sfpi::vUInt vkey = key;
     const sfpi::vInt vprobability = sfpi::vInt(probability);
     const sfpi::vFloat vscale = sfpi::as<sfpi::vFloat>(sfpi::vUInt(scale));
@@ -121,7 +125,7 @@ inline void dropout_keyed(
     for (int d = 0; d < ITERATIONS; d++) {
         const sfpi::vInt draw31 = keyed_rand_draw31(keyed_rand_draw(counter, vkey));
         sfpi::vFloat value = sfpi::dst_reg[0] * vscale;
-        v_if(draw31 < vprobability) { value = 0.0f; }
+        v_if((draw31 - vprobability) < 0) { value = 0.0f; }
         v_endif;
         sfpi::dst_reg[0] = value;
         counter += keyed_rand_lanes;
