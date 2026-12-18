@@ -13,6 +13,7 @@ from .attention import Attention
 from .dense import BF16, Dense, Exchange, flat
 from .mixer import GDP, Mixer
 from .moe import MoE, MoeExchange
+from .runtime import Runtime
 from .terminal import Embedding, Head
 
 
@@ -43,6 +44,7 @@ class Model:
                 assert kind == "E"
                 layer = MoE(mesh, ckpt, i - 1, cache_dir)
             self.layers.append(layer)
+        self.prefill_trace = None
         self.exchange = Exchange(mesh)
         self.moe_exchange = MoeExchange(mesh)
         self.residuals = [flat(mesh, 9) for _ in range(3)]
@@ -77,7 +79,7 @@ class Model:
         # Attention never touches a position beyond the current causal prefix.
         ttnn.synchronize_device(self.mesh)
 
-    def bind_decode(self, cache, tokens, positions, page_table, state_ids, batch):
+    def bind_decode(self, cache, tokens, positions, page_table, state_ids, batch, *, include_head=True):
         assert batch == 1
         res = self.residuals
         ops = [self.embedding.bind(tokens, res[0], batch)]
@@ -98,10 +100,53 @@ class Model:
                 dense_site = 1 - dense_site
             ops.append(run)
         project, logits = self.head.bind(res[len(self.layers) % 3], batch)
-        ops.append(project)
+        if include_head:
+            ops.append(project)
 
         def step():
             for op in ops:
                 op()
 
+        if not include_head:
+            return step, project, logits
         return step, logits
+
+    def warmup_prefill(self, cache):
+        """Single-token chunks use the same fused programs as decode. Only project the final row."""
+        rt = self.prefill_runtime = Runtime(self.mesh)
+        self.prefill_tokens = rt.zeros(1, 32, unsigned=True)
+        self.prefill_pos = rt.zeros(1, 32)
+        self.prefill_ids = rt.zeros(1, 32)
+        self.prefill_table = rt.zeros(1, 32 * ((self.max_seq_len + 1023) // 1024))
+        rt.put(self.prefill_table, torch.ones(1, self.prefill_table.shape[-1], dtype=torch.int32))
+        self.prefill_step, self.prefill_head, self.prefill_logits = self.bind_decode(
+            cache, self.prefill_tokens, self.prefill_pos, self.prefill_table, self.prefill_ids, 1, include_head=False
+        )
+        self.prefill_step()
+        self.prefill_head()
+        rt.sync()
+        self.prefill_trace = rt.capture(self.prefill_step)
+
+    def release_prefill(self):
+        if self.prefill_trace is not None:
+            self.prefill_runtime.release(self.prefill_trace)
+            self.prefill_trace = None
+
+    def prefill(self, cache, chunks, starts, page_table, slots, final):
+        assert len(chunks) == 1 and self.prefill_trace is not None
+        rt = self.prefill_runtime
+        rt.put(self.prefill_table, page_table)
+        host = torch.zeros(1, 32, dtype=torch.int32)
+        positions = torch.full_like(host, -1)
+        host[0, 0] = slots[0]
+        rt.put(self.prefill_ids, host)
+        for i, token in enumerate(chunks[0]):
+            host[0, 0] = token
+            positions[0, 0] = starts[0] + i
+            rt.put(self.prefill_tokens, host)
+            rt.put(self.prefill_pos, positions)
+            rt.replay(self.prefill_trace)
+        if final[0]:
+            self.prefill_head()
+            return self.prefill_logits
+        return None

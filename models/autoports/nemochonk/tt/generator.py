@@ -286,6 +286,8 @@ class Generator:
         self.resident = None
 
     def release_persistent_capture(self):
+        if hasattr(self.model, "release_prefill"):
+            self.model.release_prefill()
         for binding in self.bindings.values():
             for name in ("sample_trace", "forward_trace"):
                 trace = getattr(binding, name)
