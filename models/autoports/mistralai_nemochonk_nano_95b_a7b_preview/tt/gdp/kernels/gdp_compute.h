@@ -444,36 +444,19 @@ ALWI void recurrence_read(uint32_t k = 0) {
     cb_pop_front(cb_r, 2);
 }
 
-// silu(z) -> cb_p (row 3), ahead of the item tile: off the critical path
-ALWI void zsilu_stage() {
-    cb_wait_front(cb_z, 2);
-    begin();
-    cp(cb_z, 0, 0);
-    cp(cb_z, 1, 1);
-    silu_tile_init();
-    silu_v<VectorMode::R, 2>(0);
-    silu_v<VectorMode::R, 2>(1);
-    to_pack();
-    cb_reserve_back(cb_p, 2);
-    pack_reconfig_data_format(cb_p);
-    pack_tile(0, cb_p);
-    pack_tile(1, cb_p);
-    cb_push_back(cb_p, 2);
-    end();
-    cb_pop_front(cb_z, 2);
-}
-
-// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles); silu(z) from cb_p (zsilu_stage). U4 stays
-// in cb_uc for the state update (k: pending items in front).
+// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles). U4 stays in cb_uc for the state update
+// (k: pending items in front). (silu(z) as a separate pass ahead of the item tile cost ~0.8 us and saved 0.25 here.)
 ALWI void output_stage(uint32_t k = 0) {
     cb_wait_front(cb_uc, 2 * k + 2);
-    cb_wait_front(cb_p, 2);
+    cb_wait_front(cb_z, 2);
     begin();
     cp(cb_uc, 2 * k, 0);
-    cp(cb_p, 0, 1);
+    cp(cb_z, 0, 1);
     cp(cb_uc, 2 * k + 1, 2);
-    cp(cb_p, 1, 3);
-    cb_pop_front(cb_p, 2);  // unpacked: the pages take -o * silu(z) below
+    cp(cb_z, 1, 3);
+    silu_tile_init();
+    silu_v<VectorMode::R, 2>(1);
+    silu_v<VectorMode::R, 2>(3);
     mul_binary_tile_init();
     mul_b<VectorMode::R, 2>(0, 1, 0);
     mul_b<VectorMode::R, 2>(2, 3, 2);
@@ -490,6 +473,7 @@ ALWI void output_stage(uint32_t k = 0) {
     pack_tile(3, cb_p2);
     cb_push_back(cb_p2, 2);
     end();
+    cb_pop_front(cb_z, 2);
 
     cb_wait_front(cb_p, 2);
     cb_wait_front(cb_p2, 2);
@@ -597,11 +581,10 @@ struct NoTrace {
 };
 template <class Tr>
 ALWI void item_front(Tr& tr, uint32_t k, uint32_t pending) {
-    // the gate stage and silu(z) need only the gate / z tiles, which land first: they run while x is built
+    // the gate stage needs only the gate tiles, which land first: it runs while x is built
     {
         DeviceZoneScopedN("gdp-gate");
         gate_stage();
-        zsilu_stage();
     }
     tr.mark(0x641 + 8 * k);
     {
