@@ -5,9 +5,9 @@
 """FLUX 3 Klein's fuse_qkv_mlp_in (QKV + MLP-in as one all-gather matmul, swiglu_last_chunk + grouped N) at the 4096 row
 counts: q / k / v equal to to_qkv and its MLP output to the separate proj_mlp call but for rounding (the separate ops
 pack straight from the fp32 dest, fuse_qkv_mlp_in reads its fp32 partials back as TF32; measured: q / k / v at most
-1.4e-6 of the elements by at most 2^-5, the MLP after its GLU 0.1186 of them by at most 2^-3), and a block with
-fuse_qkv_mlp_in (and the TP barrier before proj_out) byte-identical call after call and matching the same block without
-it."""
+1.4e-6 of the elements by at most 2^-5, the MLP after its GLU 0.1185 of them by at most 2^-3, asserted in bf16 ULPs),
+and a block with fuse_qkv_mlp_in (and the TP barrier before proj_out) byte-identical call after call and matching the
+same block without it."""
 
 from __future__ import annotations
 
@@ -29,9 +29,10 @@ from ....utils.test import ring_params_8k
 HIDDEN, MLP_HIDDEN, HEAD_DIM, SP, TP = 3072, 9216, 128, 8, 4
 ROWS = (8192, 8320, 8960)
 CALLS = 3
-# The largest fraction of differing elements per output, each by at most 2^-3 (mlp: the measured worst, 0.1186 at every
-# row count)
+# The largest fraction of differing elements per output (mlp: the measured worst, 0.1185 at every row count)
 DIFF_FRACTION = {"q": 1e-5, "k": 1e-5, "v": 1e-5, "mlp": 0.12}
+# The MLP's largest difference in bf16 ULPs of the larger value: its gate / up pass TF32 (2^-11 relative) before the GLU
+MLP_MAX_ULPS = 2
 
 
 def _random_state(gen: torch.Generator) -> dict[str, torch.Tensor]:
@@ -57,13 +58,20 @@ def _same(a: ttnn.Tensor | list[torch.Tensor], b: ttnn.Tensor | list[torch.Tenso
     return all(torch.equal(x, y) for x, y in zip(a, b, strict=True))
 
 
-def _diff(a: ttnn.Tensor, b: ttnn.Tensor) -> tuple[float, float]:
-    """The largest |a - b| and the largest fraction of differing elements over the devices."""
-    worst, frac = 0.0, 0.0
+def _diff(a: ttnn.Tensor, b: ttnn.Tensor) -> tuple[float, float, float]:
+    """The largest |a - b|, the largest fraction of differing elements and the largest |a - b| in bf16 ULPs of
+    max(|a|, |b|) over the devices."""
+    worst, frac, ulps = 0.0, 0.0, 0.0
     for x, y in zip(_bytes(a), _bytes(b), strict=True):
-        diff = (x.view(torch.bfloat16).float() - y.view(torch.bfloat16).float()).abs()
+        x, y = x.view(torch.bfloat16).float(), y.view(torch.bfloat16).float()
+        assert torch.isfinite(x).all() and torch.isfinite(y).all(), "non-finite output"
+        diff = (x - y).abs()
+        # a bf16 value in [2^(e - 1), 2^e) has 7 mantissa bits: one ULP is 2^(e - 8)
+        _, exponent = torch.frexp(torch.maximum(x.abs(), y.abs()))
+        ulp = torch.ldexp(torch.ones_like(diff), exponent - 8)
         worst, frac = max(worst, float(diff.max())), max(frac, float((diff > 0).sum()) / diff.numel())
-    return worst, frac
+        ulps = max(ulps, float((diff / ulp).max()))
+    return worst, frac, ulps
 
 
 @pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
@@ -116,10 +124,11 @@ def test_fused_qkv_mlp_in(*, mesh_device: ttnn.MeshDevice) -> None:
         assert k_block is not None, f"QKV and MLP-in resolve different K blocks at {rows} rows"
         fused = fused_block._fused_qkv_mlp_in(x, k_block)
         diffs = {name: _diff(a, b) for name, a, b in zip(("q", "k", "v", "mlp"), (q, k, v, mlp), fused)}
-        logger.info(f"fuse_qkv_mlp_in vs separate at {rows} rows (max |diff|, differing fraction): {diffs}")
-        for name, (worst, frac) in diffs.items():
+        logger.info(f"fuse_qkv_mlp_in vs separate at {rows} rows (max |diff|, differing fraction, max ULPs): {diffs}")
+        for name, (worst, frac, ulps) in diffs.items():
+            within = ulps <= MLP_MAX_ULPS if name == "mlp" else worst <= 2**-3
             assert (
-                worst <= 2**-3 and frac <= DIFF_FRACTION[name]
+                within and frac <= DIFF_FRACTION[name]
             ), f"fuse_qkv_mlp_in {name} differs beyond rounding at {rows} rows"
 
         def run_block(block, rope=rope, total=total, hosts=(x_host, shift_host, scale_host, gate_host)):
