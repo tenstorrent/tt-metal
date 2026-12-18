@@ -43,3 +43,17 @@ Total: 08:21 - 10:50 UTC = about 2.5 h wall, about 1.2 agent-hours of work (esti
 | (this commit) README / HOURS, final real-model check | tt-metal | 14:35 | 15:10 | 0.2 h | job final32 14:44-15:05: shipped config, all PASS |
 
 Work about 1.5 h (estimate 1.0 h); wall 10:55 to 15:10, mostly device-lock queueing (7 jobs).
+
+# Hours: shared top_p fix and sampler step speed (lead request after 15:10)
+Estimates written before building (README "Options and expected gains"): profile 1.0 h; option 1 (sparse grammar mask) 2.0 h;
+option 2 (block top-k bench + hook) 1.5 h; option 3 (candidate stage program) 3.0 h; records 0.5 h.
+
+| commit | repo | start (UTC) | end (UTC) | estimate | note |
+|---|---|---|---|---|---|
+| `cccbc600de1` TTSampling top_p >= 1 -> 2.0 (15:00); `8a898443583` made opt-in under the HEAD rule (15:41) | tt-metal | 14:55 | 15:41 | 0.2 h | job topp_shared queued 15:41 |
+| `b394a6f96e4` prof_sampler + run_prof_sampler.sh | tt-metal | 14:55 | 15:00 | 1.0 h (profile) | job prof_sampler queued 15:00, ran 15:41-15:50 |
+| mask structure on the stub (not committed; results/sampling/llguidance_masks.txt) | - | 15:50 | 16:12 | - | rejected the candidate-mask shortcut |
+| `d6acaf703a2` GrammarMask + gmask.cpp + test_gmask (opt-in) | tt-metal | 15:30 | 15:52 | 2.0 h | job gmask queued 15:52 |
+| `b74f614db21` bench_topk | tt-metal | 15:52 | 15:53 | 1.5 h (option 2) | job bench_topk queued 15:53 |
+| `2f8f85da95c` README profile + options | tt-metal | 15:53 | 15:54 | 0.5 h (records) | |
+| `61fb9a03bc9` TTSampling.candidate_stage hook; `bc181ee898b` CandidateStage + cand.cpp + test_cand (opt-in) | tt-metal | 15:54 | 15:59 | 3.0 h | job cand queued 15:59 |

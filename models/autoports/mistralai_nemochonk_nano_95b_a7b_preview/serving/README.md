@@ -323,7 +323,7 @@ over the full 65536-token shard on every step.
   top_p = 1.0 (the card recipe included) whenever the k-th candidate had non-negligible mass. Fix (commit `53733f9ce0c`,
   `generator.set_sampling`): top_p >= 1 is sent as 2.0, i.e. no nucleus cut, as in vLLM. After it, rank 32 is drawn 25 times
   (24.7 expected); chi2 25.3 on 31 dof (job `topp_fix`). Other users of TTSampling with top_p = 1.0 have the same exposure.
-  The same mapping is now in the shared `TTSampling.reset_params` (lead decision 15:15; commit `cccbc600de1`). Under the HEAD rule it
+  The same mapping is now in the shared `TTSampling.reset_params` (lead decision after 15:10; commit `cccbc600de1`). Under the HEAD rule it
   is opt-in (`TT_SAMPLING_TOP_P_ONE_NO_CUT=1`, commit `8a898443583`) until job `topp_shared` passes (flag off: rank 32 never drawn; flag
   on: about 25).
 * My first wide-min_p test (and the first 64 verdict, "inexact") was wrong. Its four rows per configuration had overlapping seed ranges
@@ -342,7 +342,7 @@ over the full 65536-token shard on every step.
 | tt-metal `models/common/sampling/tt_sampling.py` | `cde5f67830e` | min_p bound watch: per-row watch flag, persistent counters updated in the sampler step, `min_p_bound_counts()`, `reset_params(min_p_watch=)` |
 | tt-metal `models/common/sampling/tt_sampling.py` | `cccbc600de1`, `8a898443583` | `reset_params`: top_p >= 1 sent to ttnn.sampling as 2.0 (no nucleus cut; with 1.0 the bf16 cumulative sum drops the k-th candidate). Opt-in `TT_SAMPLING_TOP_P_ONE_NO_CUT=1` until job `topp_shared` passes. NemoChonk's generator already does this mapping itself (`53733f9ce0c`) |
 
-## Sampler step speed (lead request 15:15; serving-sampling)
+## Sampler step speed (lead request after 15:10; serving-sampling)
 The traced sampler step (`QB2Sampling`: grammar mask, per-chip top-32, gather, min_p, tie-break, draw; 32 rows, 4 x 65536 vocab)
 took **1.65 ms**. The decode step is about 6.1 ms (B=1, 32K), so sampling was about 21% of every served token.
 
@@ -386,7 +386,7 @@ Expected step time after each, cumulative:
 
 **Rejected:**
 * **Mask on the top-k candidates, with an exact fallback.** I measured the llguidance masks the stub receives (card check, temp0:
-  2474 mask rows). A restricted row excludes about 2k tokens spread over the whole vocab (restricted words from 0 to 8191), and some
+  2496 mask rows, `results/sampling/llguidance_masks.txt`). A restricted row excludes about 2k tokens spread over the whole vocab (restricted words from 0 to 8191), and some
   rows allow only 0-1k tokens. A candidate-only mask is exact only when the excluded set misses the top candidates. That is
   data-dependent, so its fallback cannot live in a trace. Option 1 has the same cost and is always exact.
 * **Only the B active rows.** The 32 rows are one tile row, so tile ops cost the same for 1 or 32 rows. Option 1 already skips
