@@ -437,22 +437,14 @@ void py_module(nb::module_& m) {
             },
             nb::arg("ranks"),
             nb::arg("tag") = nb::none(),
-            "Collective over the listed ranks only: a new context of `ranks`, distinct ranks of this context that "
-            "include this one, numbered in list order. Every listed rank passes the same list, and the same tag; the "
-            "other ranks do not call it. Nothing compares the ranks' lists or tags: ranks that pass different ones "
-            "wait for each other forever, as ranks that call different collectives do. A list that repeats a rank, "
-            "holds one outside this context or leaves this rank out raises ValueError before any message.\n\n"
-            "Without `tag`, the group is made with MPI_Comm_create_group under tag 0 on this context, which Open MPI "
-            "matches against point-to-point traffic: no tag-0 message (the default tag of send and recv) may be "
-            "outstanding between the listed ranks when they call it, or the creation can fail, hang, or exchange its "
-            "own message with that one.\n\n"
-            "With `tag` (1 to 255 bytes of UTF-8 without a NUL, ValueError otherwise), the members agree through the "
-            "launcher's runtime instead (tt-metal's experimental tagged sub-context), so no message pending between "
-            "them can be taken. One tag serves any number of groups, but two threads making tagged contexts at the "
-            "same time need distinct tags, and a blocking send from one member to another must not be pending through "
-            "the creation, as through any collective. It costs milliseconds, not microseconds, so make such a context "
-            "once and keep it. A list of this rank alone works anywhere; a list of several ranks needs "
-            "supports_tagged_sub_context() and raises RuntimeError where it is false.");
+            "Collective over the listed ranks only: a new context of `ranks` (distinct ranks of this context, this "
+            "one included), numbered in list order. Every listed rank must pass the same list and tag, or they wait "
+            "for each other forever; a bad list raises ValueError.\n\n"
+            "Without `tag`, the group is made under MPI tag 0, so no tag-0 send or recv may be outstanding between the "
+            "listed ranks. With `tag` (1 to 255 bytes of UTF-8), the launcher's runtime matches the members instead; "
+            "a list of several ranks then needs supports_tagged_sub_context(), two threads making tagged contexts at "
+            "the same time need distinct tags, and the call takes milliseconds, so make such a context once and keep "
+            "it.");
         py_dist_ctx.def(
             "supports_tagged_sub_context",
             [](DistributedContext& self) {
