@@ -1,4 +1,4 @@
-Current item: capture every routed expert set over 32K with corrected position scaling | started 2026-12-18 23:25:47 UTC | next: compare margins and stage floors on real text | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
+Current item: bound projection error using separate scales for the two activation terms | started 2026-12-18 23:29:31 UTC | next: isolate the next route divergence from the restored trajectory | latest B1 32768 DRAM utilization: 22.47% corrected arithmetic at 546afce8913, 50.92% fast real text at a92f48f87c6
 
 # Inkling 2 Mini on QB2
 
@@ -2536,3 +2536,108 @@ The stored words themselves introduced ~0.16 ppm of K/V relative error on the FP
 The 32K CPU replay is in progress. At visit 0 alone, five rows have a gap under 2 × 10⁻⁶ between selected and excluded scores, with minimum 5.07 × 10⁻⁷. Trace the complete set of choices for every 2048-row chunk, using the existing per-visit route recorder. This adds 48 × 2048 × 128 = 12 MiB of writes per chip per chunk with an ideal write cost of 24.6 µs at 512 GB/s, plus separate readback. The trace is for diagnosis. Compare recorded and ordinary terminal logits before continuing. Apply the Q28 tau control on the same precise path, using both narrow and wide kernels. This calculation only changes full attention beyond 8192 and has no additional KV reads. Estimate .08 h tooling and .055 device h.
 
 Started full FP32 record at 23:22:10 (estimate .75 h CPU). Require exact reproduction of every saved suffix, retained history and final output. Compare all 1,572,864 sets of eight experts through 32K across all four ranks with precise position scaling, checking last logits against the ordinary trace-free chunk and forced decode against prefill. Estimated .06 h device and .07 h tooling. At 546afce8913 the precise operand schedule without this change ran 27.63 ms at B1 or 22.47% of its own floor, a 16.63 ms regression versus the fast run. The floor increased by only .61 ms, leaving at least 16 ms of additional overhead to investigate.
+
+### Precision cost on real history
+
+546afce8913 (.0691 device h). Same paired history, masked expert, expanded output and controller and streamed masked QKV arithmetic as the continuation. The hybrid pool held 5136 physical pages per bank at context capacity 524288. After trace capture, 5,395,621,888 bytes were free per rank, largest contiguous block 5,385,079,808. The shared row and the last prefill row matched independent decode exactly at all three lengths. Decode stage entries are observed, DRAM floor and difference, in µs. Stage observations use the device clocks apportioned to the step with vocabulary projection and remaining overhead in the final column.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 23.4397 | 5.0212 | 21.42% |
+| 1 | 4,096 | 24.5015 | 5.2913 | 21.60% |
+| 1 | 32,768 | 27.6296 | 6.2088 | 22.47% |
+| 16 | 128 | 134.5551 | 15.6551 | 11.63% |
+| 16 | 4,096 | 150.1849 | 19.7757 | 13.17% |
+| 16 | 32,768 | 187.5421 | 32.7529 | 17.46% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 7906 / 1157 / 6749 | 6780 / 367 / 6413 | 1267 / 6 / 1261 | 6679 / 3041 / 3637 | 809 / 450 / 359 |
+| 1 | 4,096 | 7917 / 1157 / 6760 | 7890 / 637 / 7253 | 1238 / 6 / 1232 | 6682 / 3041 / 3641 | 775 / 450 / 325 |
+| 1 | 32,768 | 7909 / 1157 / 6752 | 10984 / 1554 / 9430 | 1248 / 6 / 1242 | 6679 / 3041 / 3638 | 809 / 450 / 359 |
+| 16 | 128 | 13949 / 1157 / 12792 | 10030 / 735 / 9295 | 4412 / 92 / 4320 | 105267 / 13220 / 92047 | 897 / 450 / 447 |
+| 16 | 4,096 | 13950 / 1157 / 12793 | 27251 / 5058 / 22193 | 4153 / 92 / 4060 | 103993 / 13018 / 90975 | 838 / 450 / 388 |
+| 16 | 32,768 | 13954 / 1157 / 12797 | 77128 / 19738 / 57390 | 4180 / 92 / 4088 | 91187 / 11315 / 79872 | 1093 / 450 / 643 |
+
+Prefill stage clocks include instrumented full replays and the next 2048 rows in isolation. The gap is against the larger of DRAM and FPU floors.
+
+### Tokens 0 + 128
+
+Uninstrumented 0.343681 s, 0.572% useful FPU utilization. The second replay took 0.342503 s, with 0.339928 s between stage clocks. Maximum marker 1.436 µs. Maximum rank spread 0.2746 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 231.7318 | 1.3107 | 34.3649 | 197.3669 |
+| front_qkv | 49.4334 | 0.4723 | 1.5787 | 47.8547 |
+| attention | 24.7007 | 0.0159 | 0.1111 | 24.5896 |
+| mlp_mix | 12.4318 | 0.0238 | 0.5551 | 11.8767 |
+| project | 10.1869 | 0.1430 | 0.3686 | 9.8182 |
+| mlp_tp_conv | 5.4029 | 0.0000 | 0.2246 | 5.1783 |
+| attn_tp_conv | 5.3518 | 0.0000 | 0.2062 | 5.1456 |
+| other | 0.6885 | 0.0015 | 0.4513 | 0.2372 |
+
+### Tokens 0 + 4,096
+
+Uninstrumented 5.490131 s, 1.220% useful FPU utilization. The second replay took 5.484558 s, with 5.459330 s between stage clocks. Maximum marker 1.448 µs. Maximum rank spread 0.8512 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 2447.6358 | 41.9430 | 83.2372 | 2364.3986 |
+| front_qkv | 1264.7143 | 15.1130 | 17.5343 | 1247.1800 |
+| attention | 970.8732 | 4.5763 | 3.6777 | 966.2968 |
+| mlp_mix | 271.3188 | 0.7626 | 16.0402 | 255.2786 |
+| project | 198.4846 | 4.5756 | 1.8432 | 193.9090 |
+| mlp_tp_conv | 152.6853 | 0.0000 | 7.0874 | 145.5979 |
+| attn_tp_conv | 151.3874 | 0.0000 | 6.4976 | 144.8898 |
+| other | 2.2308 | 0.0015 | 0.9372 | 1.2936 |
+
+### Tokens 4,096 + 2,048
+
+Uninstrumented 2.868438 s, 1.210% useful FPU utilization. The second replay took 2.867452 s, with 2.855288 s between stage clocks. Maximum marker 1.436 µs. Maximum rank spread 0.6330 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 1218.2551 | 20.9715 | 38.4654 | 1179.7897 |
+| front_qkv | 632.1767 | 7.5565 | 8.7671 | 623.4095 |
+| attention | 616.9270 | 3.5166 | 2.0193 | 613.4104 |
+| mlp_mix | 135.6521 | 0.3813 | 8.0201 | 127.6321 |
+| project | 99.2527 | 2.2878 | 0.9216 | 96.9649 |
+| mlp_tp_conv | 76.1730 | 0.0000 | 3.5450 | 72.6280 |
+| attn_tp_conv | 75.7364 | 0.0000 | 3.2501 | 72.4863 |
+| other | 1.1151 | 0.0015 | 0.4686 | 0.6465 |
+
+### Tokens 0 + 32,768
+
+Uninstrumented 53.122742 s, 1.157% useful FPU utilization. The second replay took 53.085190 s, with 52.885352 s between stage clocks. Maximum marker 1.530 µs. Maximum rank spread 1.4934 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| experts | 19414.0883 | 335.5443 | 604.4515 | 18809.6368 |
+| attention | 17142.6046 | 115.4947 | 37.9112 | 17027.1099 |
+| front_qkv | 10118.5389 | 120.9040 | 140.2741 | 9978.2648 |
+| mlp_mix | 2170.9269 | 6.1008 | 128.3213 | 2042.6056 |
+| project | 1587.9209 | 36.6048 | 14.7456 | 1551.3161 |
+| mlp_tp_conv | 1220.8384 | 0.0000 | 56.7173 | 1164.1212 |
+| attn_tp_conv | 1212.5890 | 0.0000 | 51.9987 | 1160.5903 |
+| other | 17.8452 | 0.0015 | 7.4978 | 10.3474 |
+
+### Tokens 32,768 + 2,048
+
+Uninstrumented 4.050756 s, 1.091% useful FPU utilization. The second replay took 4.050966 s, with 4.037989 s between stage clocks. Maximum marker 1.461 µs. Maximum rank spread 0.5137 ms.
+
+| Part | Observed ms | FPU ms | DRAM ms | Gap ms |
+|---|---:|---:|---:|---:|
+| attention | 1776.3365 | 13.0067 | 2.9368 | 1763.3298 |
+| experts | 1240.0554 | 20.9715 | 46.8402 | 1193.2153 |
+| front_qkv | 632.5333 | 7.5565 | 8.7671 | 623.7662 |
+| mlp_mix | 135.8031 | 0.3813 | 8.0201 | 127.7830 |
+| project | 99.2362 | 2.2878 | 0.9216 | 96.9483 |
+| mlp_tp_conv | 76.7977 | 0.0000 | 3.5450 | 73.2527 |
+| attn_tp_conv | 76.1118 | 0.0000 | 3.2501 | 72.8618 |
+| other | 1.1152 | 0.0015 | 0.4686 | 0.6466 |
+
+### Scaled projection precision
+
+At 9ff3e61f9a2 the extra W2 activation bits gave 100% top-1 on 553 short positions but 142 route differences, KL mean .00007394, p95 .00004727. On 1066 positions from the first SWE request, 4570 route sets differed starting at visit 9, position 300. KL mean .135076, p95 .435701 and 92.40% top-1. This leaves the same early defect. B1/B16 took 24.14/170.06 ms at 512. Hold off adopting the extra activation work.
+
+Test fixed power-of-two scaling inside the 8-way dense schedule. The maximum RMS gain times sqrt(2304) was 648 across all 24 layers, maximum |QKV weight| .89844. Scale the leading term by 64, residual by 65536, weight by 32768. Thus the largest possible leading input is at most 41472 and its absolute rounding error before scaling back at most 16. The required product count, weight traffic, input bytes and mask scratch are unchanged with both terms masked. A single pass over the lower term instead of eight could save 7/16 of the matrix work on wide inputs but would require repacking the narrow input. Measure both errors. Estimate .05 h tooling and .01 h hardware. Record full-prefix differences at the same time as reference visits become available.
