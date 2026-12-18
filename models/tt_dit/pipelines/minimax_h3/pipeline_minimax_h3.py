@@ -117,6 +117,7 @@ from ...utils.tracing import StateTensor, Tracer
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
 from ..pipeline_api import PipelineAPIMixin
 from ..residency import Shard
+from .anchor_fade import AnchorFade
 from .chroma_ramp import ChromaRampTrim
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
@@ -155,6 +156,7 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    ANCHOR_FADE_ENV,
     EROS_MAX_BETA7_FIX1,
     FIRST_LATENT_HOLD_ENV,
     LOWRES_SCALE_ENV,
@@ -5095,7 +5097,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         for a job `chroma_ramp_trim` lists. `first_pass` is the low-res stage of a job that ran both passes
         (`_first_pass`), None for any other job.
         `start_picture` is the job's first keyframe on the canvas: the trim holds the clip at its colour unless
-        `chroma_picture_ref` says no."""
+        `chroma_picture_ref` says no. With `ANCHOR_FADE_ENV` set an `AnchorFade` goes ahead of either."""
         ratio = self.vae_config.spatial_compression_ratio
         height, width = latent_height * ratio, latent_width * ratio
         passes = None
@@ -5111,11 +5113,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             height,
             passes,
         )
-        if not listed:
-            return on_video_frames
-        with_picture = start_picture is not None and chroma_picture_ref(os.environ)
-        picture = np.asarray(start_picture) if with_picture else None
-        return ChromaRampTrim(height, on_video_frames, self._log, picture)
+        on_frames = on_video_frames
+        if listed:
+            with_picture = start_picture is not None and chroma_picture_ref(os.environ)
+            picture = np.asarray(start_picture) if with_picture else None
+            on_frames = ChromaRampTrim(height, on_video_frames, self._log, picture)
+        if os.environ.get(ANCHOR_FADE_ENV) == "1" and self.vae_output_type == "yuv420":
+            return AnchorFade(height, on_frames)
+        return on_frames
 
     def _decoder_fidelity(self) -> ttnn.MathFidelity | str | None:
         """Math fidelity of the video decoder blocks (`VAE_DECODER_FIDELITY_ENV`); None is each op's own,
