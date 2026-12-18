@@ -363,3 +363,13 @@ The independent `half_probe --rounded-rhs --blocks` diagnostic compares products
 Ordinary matrix products can lose precision inside each group of eight channels even when the source words are exact. The precision control splits the first product into eight planes. Each plane retains one of the eight K channels in every group. The resulting partial products accumulate directly into FP32. Relative projection uses the same schedule. The three smaller products keep the ordinary grouping. The `INK_UNSPLIT_QK` diagnostic restores ordinary grouping for all products. In decode, CB59 aliases the four FP32 output tiles at CB27. The last masked activation has retired before the corresponding PV tiles are packed. Wide prefill reserves 16 KiB separately.
 
 `tt.attention.precision` runs the ordinary half GEMM checks, compares both attention products against FP32 on visits 0 and 5, and checks serial vs wide, B1 vs B16 and the shared first position. Any assertion failures are reported at the end so an ordinary GEMM discrepancy cannot hide later attention measurements. Estimate .12 h, actual .05 h. Offline TRISC, RVV spill and DMA checks passed.
+
+On cf0381d4da4, `rounding --half` found exactly 148 Q and 146 K/V differences per chip for `INK_HALF_RNE`. Every even tie in the probe rounded away from zero. For example 0x3e2f9000 gave 0x557d instead of 0x557c. Explicit software rounding was exact. Keep the native half shortcut off. The separate `rounding --half --aligned` trial moves the significant bits to the same position as the passing BF16 instruction, then always uses a shift by 16.
+
+`half_probe --rounded-rhs --blocks --planes --verify-aligned` measures the masked products against the original FP32 goldens and runs the aligned shift test. The ordinary half microprobe still uses its original random GEMM threshold.
+
+| Attempt | Estimated h | Actual h | Result |
+|---|---:|---:|---|
+| Native half narrowing | .01 | .003 | Failed only the optional native tie cases on all four chips. |
+| Combined schedule and accuracy check | .04 | .03 | Matched host projection GEMM shapes after CPU comparison found 1992 and 2004 differing FP32 words on visits 0 and 5 between GEMV and GEMM. |
+| Aligned half shift and masked microprobe | .06 | .03 | CPU verified 520,077,312 integer shifts. Offline TRISC disassembly uses shift 16 for both operands. |

@@ -42,7 +42,7 @@ def blocks():
             yield (ah, bh), (al, bh), (ah, bl), (al, bl)
 
 
-def run(mesh, rounded_rhs, per_block=False):
+def run(mesh, rounded_rhs, per_block=False, *, planes=False):
     cases = list(samples())
     offset = len(cases)
     if per_block:
@@ -64,6 +64,8 @@ def run(mesh, rounded_rhs, per_block=False):
     cfg = ttnn.ComputeConfigDescriptor(
         fp32_dest_acc_en=True, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False
     )
+    if planes:
+        cfg.enable_trisc2_rvv = True
     program = ttnn.ProgramDescriptor(
         kernels=[
             kernel(
@@ -73,9 +75,13 @@ def run(mesh, rounded_rhs, per_block=False):
                 ttnn.WriterConfigDescriptor(),
                 [(c, [a.buffer_address(), out.buffer_address(), i]) for i, c in enumerate(coords)],
             ),
-            kernel("../attention/half_compute.cpp", cores, [], cfg),
+            kernel(
+                "../attention/half_compute.cpp", cores, [], cfg, defines=[("INK_HALF_PLANES", "1")] if planes else []
+            ),
         ],
-        cbs=[buffer(cores, i, ttnn.bfloat16, 1) for i in (0, 1)] + [buffer(cores, 16, ttnn.float32, 2)],
+        cbs=[buffer(cores, i, ttnn.bfloat16, 1) for i in (0, 1)]
+        + [buffer(cores, 16, ttnn.float32, 2)]
+        + ([buffer(cores, 59, ttnn.bfloat16, 8)] if planes else []),
         semaphores=[],
     )
     ttnn.generic_op([a, out], program)
@@ -133,13 +139,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounded-rhs", action="store_true")
     parser.add_argument("--blocks", action="store_true")
+    parser.add_argument("--planes", action="store_true")
+    parser.add_argument("--verify-aligned", action="store_true")
     args = parser.parse_args()
     if args.blocks and not args.rounded_rhs:
         parser.error("--blocks requires --rounded-rhs")
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024)
     try:
-        run(mesh, args.rounded_rhs, args.blocks)
+        run(mesh, args.rounded_rhs, args.blocks, planes=args.planes)
+        if args.verify_aligned:
+            from .rounding import run as verify
+
+            verify(mesh, half=True, aligned=True)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

@@ -33,7 +33,7 @@ __attribute__((noinline)) inline void split_high(const uint32_t* __restrict__ sr
 }
 #endif
 
-template <unsigned A, unsigned B, bool Transpose>
+template <unsigned A, unsigned B, bool Transpose, unsigned Columns = 4>
 inline void high_product(unsigned activation, unsigned weights) {
     DataflowBuffer planes(59);
     [[maybe_unused]] auto source = DataflowBuffer(A).get_tile_address(activation);
@@ -43,7 +43,7 @@ inline void high_product(unsigned activation, unsigned weights) {
 #endif
     planes.push_back(8);
     planes.wait_front(8);
-    matmul_block_k(59, B, 0, weights, 0, Transpose, 4, 1, 8, 8, 0);
+    matmul_block_k(59, B, 0, weights, 0, Transpose, Columns, 1, 8, 8, 0);
     planes.pop_front(8);
 }
 }  // namespace ink::attn

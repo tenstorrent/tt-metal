@@ -41,7 +41,14 @@ inline void half_store(uint16_t* dst, Vec v) {
     mag = __riscv_vmerge_vxm_u32m4(mag, bias, tiny, lanes);
 #ifdef INK_HALF_RNE
     auto aligned = __riscv_vsub_vx_u32m4(mag, bias, lanes);
+#ifdef INK_ALIGNED_HALF_RNE
+    // Compare the native BF16 shift distance with the shorter 13- and
+    // 14-bit shifts. All significant bits survive the left adjustment.
+    aligned = __riscv_vsll_vx_u32m4(aligned, 16 - cut, lanes);
+    auto half = __riscv_vnclipu_wx_u16m2(aligned, 16, __RISCV_VXRM_RNE, lanes);
+#else
     auto half = __riscv_vnclipu_wx_u16m2(aligned, cut, __RISCV_VXRM_RNE, lanes);
+#endif
     if constexpr (Right) {
         half = __riscv_vsll_vx_u16m2(half, 1, lanes);
     }

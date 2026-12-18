@@ -4,6 +4,9 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "half.hpp"
+#ifdef INK_HALF_PLANES
+#include "high_product.hpp"
+#endif
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
@@ -16,7 +19,15 @@ void kernel_main() {
         ink::attn::half_inputs();
         pack_reconfig_data_format(16);
         tile_regs_acquire();
+#ifdef INK_HALF_PLANES
+        if (t) {
+            ink::attn::high_product<0, 1, true, 1>(0, 0);
+        } else {
+            ink::attn::high_product<0, 1, false, 1>(0, 0);
+        }
+#else
         matmul_block(0, 1, 0, 0, 0, t, 1, 1, 1);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, 16);

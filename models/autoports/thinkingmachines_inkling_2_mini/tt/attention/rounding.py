@@ -41,7 +41,7 @@ def decode(bits):
     return torch.stack(((bits >> 16).short(), bits.short()), -1)
 
 
-def run(mesh, half):
+def run(mesh, half, *, aligned=False):
     import ttnn
 
     from ..layer import buffer, kernel, workers
@@ -63,6 +63,8 @@ def run(mesh, half):
             flags.append("INK_CHECK_HALF")
         if native:
             flags.append("INK_HALF_RNE" if half else "INK_CONTEXT_RNE")
+            if aligned:
+                flags.append("INK_ALIGNED_HALF_RNE")
         print("flags", flags, flush=True)
         program = ttnn.ProgramDescriptor(
             kernels=[
@@ -112,12 +114,15 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--half", action="store_true")
+    parser.add_argument("--aligned", action="store_true")
     args = parser.parse_args()
+    if args.aligned and not args.half:
+        parser.error("--aligned requires --half")
     torch.set_num_threads(1)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024)
     try:
-        run(mesh, args.half)
+        run(mesh, args.half, aligned=args.aligned)
     finally:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
