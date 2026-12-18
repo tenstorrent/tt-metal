@@ -100,10 +100,10 @@ void prepare_generic_op(
 // ProgramSpec::name and WorkUnitSpec::name are not part of it.
 uint64_t compute_program_spec_hash(const ProgramSpec& spec);
 
-// Compiles and lays out the program that generic_op would enqueue, into a CompiledProgram, without enqueueing it
-// (ttnn::device_operation::compile). Uses and fills the program cache as generic_op does. In slow dispatch its kernel
-// binaries may outgrow the KERNEL_CONFIG window, to run from a kernel config buffer
-// (ttnn::device_operation::create_kernel_config_buffer).
+// Compiles and lays out the program that generic_op would enqueue, into a CompiledProgram, without enqueueing it or
+// touching the program cache (ttnn::device_operation::compile). A live CompiledProgram of the same program cache key on
+// the same device shares its program instead of building it again. In slow dispatch its kernel binaries may outgrow the
+// KERNEL_CONFIG window, to run from a kernel config buffer (ttnn::device_operation::create_kernel_config_buffer).
 ttnn::device_operation::CompiledProgram compile_generic_op(
     const std::vector<Tensor>& io_tensors,
     const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor);

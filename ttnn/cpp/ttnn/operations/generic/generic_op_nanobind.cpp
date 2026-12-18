@@ -388,10 +388,11 @@ void bind_generic_operation_compilation(nb::module_& mod) {
 
     const char* compile_doc =
         R"doc(
-        Compiles and lays out the program that ``ttnn.generic_op`` would enqueue, without enqueueing it.
+        Compiles and lays out the program that ``ttnn.generic_op`` would enqueue, without enqueueing it or touching
+        the program cache.
 
-        Uses and fills the program cache as ``ttnn.generic_op`` does: a cached program is reused, and one built here
-        is cached.
+        If a compiled program of the same program cache key on the same device is still alive, its program is shared
+        rather than built again. Compiled programs that share a program must not run at the same time.
 
         Run the result with ``ttnn.experimental.run_compiled_program``, as many times as needed, with tensors and
         descriptors that have the same program cache key: runs may change runtime-argument values, io tensor shapes
