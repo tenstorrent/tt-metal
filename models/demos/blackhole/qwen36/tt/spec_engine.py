@@ -398,7 +398,12 @@ def drafter_buckets(B):
 
 def drafter_rows(declined, keep):
     """The rows a drafter replay serves: a row that drafts (not declined) and a declined row that keeps its anchor
-    slot's drafter KV (keep). Every other row's drafter writes go to the scratch block and its ids are discarded."""
+    slot's drafter KV (keep). Every other row's ids are discarded. Such a row is a padding row, whose drafter writes go
+    to the scratch block, or a row declined without keep, which serving declines only when its draft window passes its
+    KV capacity, so it does not draft again. The B-user replay still writes the drafter KV of that row's accepted
+    tokens and a bucket replay does not. A caller of MTPSpecEngine.propose that declines a row without keep_kv and
+    offers it drafts later gets an incomplete drafter history either way (no anchor slot); the bucket replay also
+    leaves out the accepted tokens, which can lower draft acceptance but does not change verified tokens."""
     return [(not bool(d)) or bool(k) for d, k in zip(declined, keep)]
 
 
@@ -2066,21 +2071,25 @@ class MTPBlockEngine(MTPSpecEngine):
 
     Verify row buckets: an argmax_ids verify whose live rows all sit below a bucket b of verify_buckets(B) replays the
     verify trace of users 0 .. b-1 (Qwen36Model._verify_bucket_body) instead of the B-user one; the smallest such b,
-    chosen per step from that step's rows alone. That trace hands its ids and drafter feed rows to the B-user outputs,
-    so the step trace, the drafter, the chain program and the reads run as after a B-user verify whose users from b on
-    are padding, and a chained verify can take another bucket than its predecessor. A verify with device draws, chained
-    or not, also replays the bucket's sampler trace (Qwen36Model._bucket_sample_body), which draws the bucket's rows
-    into the B-user draws buffer with the seeds staged or chained as for the B-user sampler. vllm-tt-plugin's
-    InputBatch (without data-parallel lanes) keeps a decode step's n requests in rows 0 .. n-1, so they take the
-    smallest bucket of at least n users. A logits verify reads logits, which only the B-user trace gathers: it replays
-    the B-user trace.
+    except that a smaller b takes over only after verify_bucket_hold (VERIFY_BUCKET_HOLD) consecutive steps wanted it
+    (held_bucket), and until then the larger bucket runs the rows past the live ones as inactive rows. That trace
+    hands its ids and drafter feed rows to the B-user outputs, so the step trace, the drafter, the chain program and
+    the reads run as after a B-user verify whose users from b on are padding, and a chained verify can take another
+    bucket than its predecessor. A verify with device draws, chained or not, also replays the bucket's sampler trace
+    (Qwen36Model._bucket_sample_body), which draws the bucket's rows into the B-user draws buffer with the seeds staged
+    or chained as for the B-user sampler. vllm-tt-plugin's InputBatch (without data-parallel lanes) keeps a decode
+    step's n requests in rows 0 .. n-1, so they take the smallest bucket of at least n users. A logits verify reads
+    logits, which only the B-user trace gathers: it replays the B-user trace.
 
     Drafter row buckets: a drafter replay whose rows that draft or keep their drafter KV (drafter_rows) all sit below a
     bucket b of drafter_buckets(B) replays the drafter trace of users 0 .. b-1 (MTPSpecEngine._drafter_body with b)
     instead of the B-user one. It reads the first rows of the B-user pack, feed rows and tables and hands its drafts to
     the B-user outputs with zero ids in the rows past b. Those rows are declined in that step: the host zeroes a
     declined row's drafts, and the chain program takes no draft of a row its predecessor declined. So the bucket follows
-    each step's own propose decisions and changes from one step to the next without a hold."""
+    each step's own propose decisions and changes from one step to the next without a hold, also while the verify holds
+    a larger bucket: the rows drafter_rows serves are live rows of the step and DRAFTER_BUCKETS are the VERIFY_BUCKETS
+    sizes, so the drafter bucket is never above the step's verify bucket and the drafter reads only feed rows that
+    verify wrote."""
 
     def __init__(self, model, batch_size, draft_len):
         super().__init__(model, batch_size, draft_len)

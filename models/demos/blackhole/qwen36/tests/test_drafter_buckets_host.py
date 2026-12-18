@@ -11,7 +11,7 @@ drafts to the B-user outputs with zero ids past b. Covered here:
 * the bucket of a replay is the smallest that holds its highest row that drafts or keeps its drafter KV, from that
   replay's own propose decisions; without bucket traces every replay takes the B-user trace;
 * a one-enqueue step, a chained step and a host-staged propose replay the bucket's drafter trace, changing bucket from
-  one step to the next;
+  one step to the next, also while the verify holds a larger bucket (VERIFY_BUCKET_HOLD);
 * the bucket body reads the first b users of the pack, the feed rows and the tables, writes the drafter KV of b * T
   reseed rows, drafts b rows, and hands every step's ids over in place into the B-user outputs with zero rows past b;
   the B-user body is unchanged;
@@ -125,6 +125,36 @@ def test_a_one_enqueue_step_replays_the_drafter_of_its_own_rows(step):
         assert out.num_valid.tolist() == [eng.K if a else 0 for a in live]
         assert all(out.draft_token_ids[u].eq(0).all() for u in range(B) if not live[u])
     assert eng.drafter_bucket_steps == {1: 2, 2: 3, 4: 1}
+    assert eng.one_enqueue_host_proposes == 0
+
+
+def test_the_drafter_drops_its_bucket_while_the_verify_holds_a_larger_one(step):
+    """B = 4. After the live rows shrink, the verify holds its larger bucket for verify_bucket_hold steps (held_bucket),
+    and the drafter takes the bucket of each step's own rows at once; the proposes return the device's drafts for the
+    live row and decline the others."""
+    eng, log, state = step
+    eng.model._vfy_bucket_traces = {1: "v1", 2: "v2"}
+    eng._dr_bucket_traces = {1: "drafter1", 2: "drafter2"}
+    eng.verify_bucket_hold = 2
+    B, T = eng.B, eng.T
+    tokens = torch.zeros(B, T, dtype=torch.int64)
+    pattern = [
+        ([100, 200, -1, -1], 2, "drafter2"),
+        ([100, -1, -1, -1], 2, "drafter1"),  # the verify holds bucket 2
+        ([100, -1, -1, -1], 1, "drafter1"),  # the second step that wants bucket 1: the verify drops to it
+    ]
+    for starts, want_verify, want_drafter in pattern:
+        log["traces"].clear()
+        state["ids"] = torch.zeros(B, T, dtype=torch.int64)
+        nv = [3 if s >= 0 else 0 for s in starts]
+        res = _verify(eng, tokens, starts, nv)
+        assert log["enqueue"][-1].kw.get("bucket") == want_verify, starts
+        assert log["traces"] == ["step", want_drafter], starts
+        out, _ = _walk_and_propose(eng, res, tokens, starts, nv)
+        live = [s >= 0 for s in starts]
+        assert out.num_valid.tolist() == [eng.K if a else 0 for a in live]
+        assert all(out.draft_token_ids[u].eq(0).all() for u in range(B) if not live[u])
+    assert eng.verify_bucket_steps == {2: 2, 1: 1} and eng.drafter_bucket_steps == {2: 1, 1: 2}
     assert eng.one_enqueue_host_proposes == 0
 
 
