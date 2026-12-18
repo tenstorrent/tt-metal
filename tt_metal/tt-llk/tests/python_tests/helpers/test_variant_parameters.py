@@ -3132,6 +3132,14 @@ class GATED_REDUCE_SCALARS(RuntimeParameter):
 
 
 @dataclass
+class REDUCE_MXFP4_2X_AFTER_WHOLE(TemplateParameter):
+    """Emit ``#define REDUCE_MXFP4_2X_AFTER_WHOLE``: ``reduce_quasar_test.cpp`` reduces again on MxFp4_2x_B after the whole-format pass."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define REDUCE_MXFP4_2X_AFTER_WHOLE"
+
+
+@dataclass
 class CT_DIM(TemplateParameter):
     ct_dim: int
 
