@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--layers", type=int, nargs="+", default=[0, 7, 70])
     parser.add_argument("--positions", type=int, nargs="+", default=[0, 17, 235, 511])
     parser.add_argument("--readers", type=int, default=4)
+    parser.add_argument("--depth", type=int, default=4)
+    parser.add_argument("--compact", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -35,6 +37,9 @@ def main():
             gold = torch.load(goldens / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             print("Loading mixer", i)
             layer = Mixer(mesh, ckpt, i, readers=args.readers)
+
+            layer.stage.compact = args.compact
+            layer.stage.depth = args.depth
 
             def w(key):
                 return ckpt(f"layers.{i}.attention." + key)

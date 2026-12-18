@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#include "timeline.hpp"
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
@@ -30,6 +31,8 @@ void put(uint32_t dst) {
 }
 
 void kernel_main() {
+    Timeline<29, 4 + role> tape;
+    tape.mark(0);
     const auto bx = get_arg_val<uint32_t>(bx_arg);
     const auto by = get_arg_val<uint32_t>(by_arg);
     const uint32_t slot = get_arg_val<uint32_t>(slot_arg);
@@ -40,11 +43,13 @@ void kernel_main() {
     if constexpr (role != expert) {
         wait_for(1, 1);
         get<0, 96>(input);
+        tape.mark(1);
     }
     if constexpr (role == shared) {
         // All shared workers have the same CB offsets. Each owns 32 intermediate channels.
         cb_reserve_back(2, 32);
         cb_wait_front(16, 1);
+        tape.mark(2);
         for (uint32_t i = 0; i < 32; ++i) {
             auto xy = get_arg_val<uint32_t>(9 + i);
             noc_async_write(get_read_ptr(16), get_noc_addr(xy >> 16, xy & 65535, get_write_ptr(2) + slot * 64), 64);
@@ -56,35 +61,46 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
         wait_for(2, 32);
+        tape.mark(3);
         cb_push_back(2, 32);
         put<17, 3>(partial + slot * 192);
+        tape.mark(4);
         signal((bx << 16) | by, 0);
         noc_async_atomic_barrier();
         wait_for(6, 1);
+        tape.mark(5);
         get<4, 24>(get_arg_val<uint32_t>(7));
         put<18, 3>(get_arg_val<uint32_t>(8) + slot * 192);
+        tape.mark(6);
         signal((bx << 16) | by, 7);
     }
     if constexpr (role == gate) {
         put<16, 1, 128>(get_arg_val<uint32_t>(7) + slot * 128);
+        tape.mark(2);
         signal(shortcut, 2);
     }
     if constexpr (role == latent) {
         put<16, 1>(get_arg_val<uint32_t>(7) + slot * 64);
+        tape.mark(2);
         signal(shortcut, 2);
         noc_async_atomic_barrier();
         for (uint32_t e = 0; e < 10; ++e) {
             if (e == 0) {
                 wait_for(5, 1);
+                tape.mark(3);
             }
             get<2, 32>(activations + e * 2048);
+            tape.mark(4 + e);
         }
         put<17, 1>(partial + 6144 + slot * 64);
+        tape.mark(14);
         signal((bx << 16) | by, 0);
     }
     if constexpr (role == expert) {
         wait_for(4, 1);
+        tape.mark(1);
         get<0, 24>(input);
+        tape.mark(2);
         cb_reserve_back(7, 1);
         noc_async_read(get_noc_addr(bx, by, get_arg_val<uint32_t>(7) + 64), get_write_ptr(7), 64);
         noc_async_read_barrier();
@@ -93,8 +109,11 @@ void kernel_main() {
         for (uint32_t e = 0; e < 10; ++e) {
             ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, scores[e]);
             put<16, 1>(activations + e * 2048 + slot * 64);
+            tape.mark(4 + e);
             signal(shortcut, 5);
         }
     }
     noc_async_atomic_barrier();
+    tape.mark(15);
+    tape.finish(bx, by, slot);
 }

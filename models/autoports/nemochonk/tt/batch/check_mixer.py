@@ -19,7 +19,7 @@ from .mixer import bind_mixer
 from .wide import Boundary
 
 
-def run(b, ckpt, index, folder, batches):
+def run(b, ckpt, index, folder, batches, depth, striped):
     mesh = b.mesh_device
     sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
     layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
@@ -49,6 +49,8 @@ def run(b, ckpt, index, folder, batches):
         )
     else:
         _, history, state, _, _, _ = fixtures(w, gold["attention_input"], pos.tolist())
+        layer.stage.depth = depth
+        layer.stage.striped = striped
         layer.stage.routing = (upload(mesh, lanes), upload(mesh, positions))
     for batch in batches:
         print("testing", index, "batch", batch, flush=True)
@@ -71,6 +73,8 @@ def main():
     p.add_argument("folder", type=Path)
     p.add_argument("--layers", nargs="+", type=int, default=[0, 5, 64, 70])
     p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
+    p.add_argument("--depth", type=int, nargs="+", default=[4])
+    p.add_argument("--striped", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
@@ -79,7 +83,9 @@ def main():
     try:
         b = Boundary(mesh)
         for i in a.layers:
-            run(b, ckpt, i, a.folder, a.batches)
+            for depth in a.depth:
+                print("depth", depth, "striped", a.striped, flush=True)
+                run(b, ckpt, i, a.folder, a.batches, depth, a.striped)
     finally:
         ttnn.close_mesh_device(mesh)
 

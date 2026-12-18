@@ -16,6 +16,9 @@ NAME = SPEC["hf_model"]
 HF = Path(os.getenv("HF_HOME", Path(os.getenv("TT_METAL_HOME", ROOT)).parent / "hf"))
 DEFAULT_PATH = HF / "hub" / ("models--" + NAME.replace("/", "--")) / "snapshots" / SPEC["hf_revision"]
 ARCH = "NemoChonkForCausalLM"
+# 8 replicated attention layers × (512 KV + 128 index) BF16.
+# Leave headroom for user states, traces and prompt workspaces at >5 GiB KV.
+MAX_PREFIX_TOKENS = 524288
 TARGET = f"models.autoports.nemochonk.serving.adapter:{ARCH}"
 
 
@@ -30,6 +33,9 @@ def options(argv=None):
     parser.add_argument("--kv-tokens", type=int, help="shared token budget before plugin output reservation")
     parser.add_argument("--chunk", type=int, default=2048)
     parser.add_argument("--trace-bytes", type=int, default=50000000)
+    parser.add_argument(
+        "--prefix-slots", type=int, choices=range(33), default=0, help="Enable vLLM APC and this many GDP snapshots"
+    )
     parser.add_argument("--stats", type=Path, help="append JSON counters to this file")
     parser.add_argument("--log-replies", action="store_true", help="log evaluation requests and replies")
     parser.add_argument("--dry-run", action="store_true", help="print command without importing vLLM")
@@ -42,6 +48,8 @@ def options(argv=None):
         args.kv_tokens = args.context
     if args.kv_tokens < args.context:
         parser.error("KV pool must fit at least one complete sequence")
+    if args.prefix_slots and (args.chunk < 32 or args.standin or args.kv_tokens > MAX_PREFIX_TOKENS):
+        parser.error("Prefix snapshots require the model, a chunk of at least 32 and at most 524288 KV tokens")
     return args
 
 
@@ -66,6 +74,7 @@ def command(args, directory):
         "NEMO_CACHE_DIR": str(args.cache.resolve()) if args.cache else "",
         "NEMO_STANDIN": str(int(args.standin)),
         "NEMO_KV_TOKENS": str(args.kv_tokens),
+        "NEMO_PREFIX_SLOTS": str(args.prefix_slots),
         "NEMO_STATS": str(args.stats.resolve()) if args.stats else "",
         "PYTHONPATH": os.pathsep.join(filter(None, (str(ROOT), os.getenv("PYTHONPATH")))),
     }
@@ -75,7 +84,7 @@ def command(args, directory):
         "sample_on_device_mode": "decode_only",
         "enable_model_warmup": True,
         # Absolute prefill offsets can resume at any token, including inside a KV page.
-        "prefill_chunk_alignment": 0,
+        "prefill_chunk_alignment": 32 if args.prefix_slots else 0,
         "fabric_config": "FABRIC_1D_RING",
         "l1_small_size": 24576,
     }
@@ -110,7 +119,7 @@ def command(args, directory):
         "--shutdown-timeout",
         "45",
         "--enable-chunked-prefill",
-        "--no-enable-prefix-caching",
+        "--enable-prefix-caching" if args.prefix_slots else "--no-enable-prefix-caching",
         "--enable-prompt-tokens-details",
         "--async-scheduling",
         "--reasoning-parser",

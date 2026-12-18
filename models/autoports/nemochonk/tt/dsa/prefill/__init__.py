@@ -28,6 +28,7 @@ def bind(
     fabric=False,
     metadata=None,
     shards=1,
+    prune=False,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     if metadata is not None:
@@ -125,6 +126,8 @@ def bind(
     ]
     cache_options = cache.configure(kv, cores, cbs, 8 if fabric else 16)
     tensors = [projected, pos, table, kv, ik_cache, out]
+    if prune:
+        cache_options.append(("PRUNE_INDEX", "1"))
     if metadata is not None:
         cache_options.append(("DYNAMIC_ROWS", "1"))
     ct = [

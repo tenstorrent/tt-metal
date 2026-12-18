@@ -36,6 +36,8 @@ class GDP:
         self.packed = gdp.dram(mesh, parameters(w).chunk(4), BF16)
         self.routing = ()
         self.compact = False
+        self.depth = 4
+        self.striped = False
         self.ready = coords(mesh, [ttnn.CoreCoord(*xy) for xy in gdp.WORKERS])
         self.reset()
 
@@ -88,6 +90,8 @@ class Mixer(stream._BankStreamOp):
         rt = ttnn.RuntimeArgs()
         wt = ttnn.RuntimeArgs()
         indexer = isinstance(self.stage, Attention)
+        depth = 4 if indexer else self.stage.depth
+        assert 3 <= depth <= 15
         if indexer:
             assert self.readers == 3
         for core, bank, r, vc in self.assignments:
@@ -111,7 +115,7 @@ class Mixer(stream._BankStreamOp):
             cb = self._cb
             cbs = [
                 cb(0, BF16, 64, 96, tiny=True),
-                cb(1, BF16, 2048, chunk * 4),
+                cb(1, BF16, 2048, chunk * depth),
                 cb(2, BF16, 64, down_k, tiny=True),
                 cb(16, BF16, 64, self.cols, tiny=True),
                 cb(17, BF16, 64, down_cols, tiny=True),
@@ -119,7 +123,7 @@ class Mixer(stream._BankStreamOp):
             reader = ttnn.KernelDescriptor(
                 kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
                 core_ranges=self.cores,
-                compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), 4],
+                compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), depth],
                 runtime_args=rt,
                 config=ttnn.ReaderConfigDescriptor(),
             )

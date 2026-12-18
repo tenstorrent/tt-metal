@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// As in batch/dense_writer.cpp, fetch a stripe and share packed tiny tiles.
+// GDP's second projection instead gathers 12 tiles from the mixer leader.
+#include "api/dataflow/dataflow_api.h"
+
+namespace {
+uint64_t remote(uint32_t arg, uint32_t addr) {
+    uint32_t xy = get_arg_val<uint32_t>(arg);
+    return get_noc_addr(xy >> 16, xy & 65535, addr);
+}
+}  // namespace
+
+void kernel_main() {
+    constexpr uint32_t up = get_compile_time_arg_val(0), down = get_compile_time_arg_val(1);
+    constexpr uint32_t dk = get_compile_time_arg_val(2), rows = get_compile_time_arg_val(3);
+    constexpr uint32_t users = get_compile_time_arg_val(4), width = get_compile_time_arg_val(5);
+    constexpr uint32_t peers = 96 / down, groups = users / rows, first = 7 + users;
+    const uint32_t slot = get_arg_val<uint32_t>(0);
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const uint32_t x = pass ? 2 : 0, y = pass ? 17 : 16;
+        const uint32_t kt = pass ? dk : 96, cols = pass ? down : up;
+        const uint32_t src = get_arg_val<uint32_t>(1 + pass * 2);
+        const uint32_t dst = get_arg_val<uint32_t>(2 + pass * 2);
+        const uint32_t count = pass ? 1 : down;
+        const uint32_t part = count * 64;
+        cb_reserve_back(x, kt * groups);
+        auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        noc_semaphore_wait(ready, 1 + pass);
+        if (!pass || slot < dk) {
+            const uint32_t local = get_write_ptr(18);
+            for (uint32_t u = 0; u < users; ++u) {
+                const auto addr = pass ? remote(7, src + (u * dk + slot) * 64) : remote(7 + u, src + slot * part);
+                noc_async_read(addr, local + u * part, part);
+            }
+            noc_async_read_barrier();
+            for (uint32_t u = 0; u < users; ++u) {
+                const uint32_t off = (u / rows * kt + slot * count) * rows * 64;
+                const uint32_t p = get_write_ptr(x) + off + (u % rows) * 32;
+                for (uint32_t f = 0; f < count * 2; ++f) {
+                    noc_async_write(local + u * part + f * 32, get_noc_addr(p + f * rows * 32), 32);
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t g = 0; g < groups; ++g) {
+                uint32_t p = get_write_ptr(x) + (g * kt + slot * count) * rows * 64;
+                for (uint32_t i = 0; i < peers; ++i) {
+                    if (i != slot) {
+                        noc_async_write(p, remote(first + i, p), part * rows);
+                    }
+                }
+            }
+            noc_async_write_barrier();
+            for (uint32_t i = 0; i < peers; ++i) {
+                noc_semaphore_inc(remote(first + i, get_semaphore(2)), 1);
+            }
+            noc_async_atomic_barrier();
+        }
+        auto complete = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+        noc_semaphore_wait_min(complete, peers + pass * dk);
+        cb_push_back(x, kt * groups);
+        cb_wait_front(y, cols * groups);
+        for (uint32_t u = 0; u < users; ++u) {
+            const uint32_t tile = get_read_ptr(y) + (u / rows) * rows * 64 + (u % rows) * 32;
+            const uint64_t base =
+                pass ? remote(7 + u, dst + slot * cols * 64) : remote(7, dst + 2 * u * width + slot * cols * 64);
+            for (uint32_t c = 0; c < cols; ++c) {
+                if (!pass && (slot * cols + c) * 32 >= width) {
+                    break;
+                }
+                for (uint32_t f = 0; f < 2; ++f) {
+                    noc_async_write(tile + c * 64 * users + f * 32 * rows, base + c * 64 + f * 32, 32);
+                }
+            }
+        }
+        noc_async_write_barrier();
+        cb_pop_front(y, cols * groups);
+        noc_semaphore_inc(remote(7, get_semaphore(pass ? 0 : 2)), 1);
+        noc_async_atomic_barrier();
+    }
+}

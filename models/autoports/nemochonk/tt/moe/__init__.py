@@ -202,7 +202,7 @@ class MoE:
         ]
         self.up, self.down = layout.experts(mesh, index, raw, cache)
 
-    def bind(self, b, site, old, res, out):
+    def bind(self, b, site, old, res, out, profile=False):
         assert b.payload == 8192
         shared, gate, latent, expert = self.workers
         x, shortcut, routed, update, scores, selected, projected, normed, acts, partial = b.scratch(
@@ -229,6 +229,21 @@ class MoE:
                 [normed, scores, projected, selected],
             ):
                 add(worker.fragment(b, wt, extra, src, partial, self.router.xy, acts, dst, routed, selected))
+            if profile:
+                for kernel in kernels:
+                    if Path(kernel.kernel_source).parent == HERE:
+                        kernel.defines = [("NEMO_MOE_PROFILE", str(selected.buffer_address()))]
+                profilers = producers.merge(gate.cores).merge(expert.cores).merge(self.router.cores)
+                for index in (28, 29):
+                    cbs.append(
+                        ttnn.CBDescriptor(
+                            total_size=64,
+                            core_ranges=profilers,
+                            format_descriptors=[
+                                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.uint32, page_size=64)
+                            ],
+                        )
+                    )
             sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in range(1, 8)]
             return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 

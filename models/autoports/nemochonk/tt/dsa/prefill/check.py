@@ -16,9 +16,27 @@ from . import bind
 
 
 def run(
-    mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric, compressed, pad_to, shards
+    mesh,
+    prefix,
+    tokens,
+    block,
+    data,
+    w,
+    gold,
+    repeats,
+    profile,
+    workers,
+    queries,
+    fabric,
+    compressed,
+    pad_to,
+    shards,
+    prune,
+    ties,
 ):
     q, kv, iq, ik, mix = data
+    if ties:
+        mix = torch.zeros_like(mix)
     end = prefix + tokens
     kv = extend(kv, end)
     ik = extend(ik, end)
@@ -77,6 +95,7 @@ def run(
         queries=queries,
         fabric=fabric,
         shards=shards,
+        prune=prune,
         metadata=state[0] if pad_to else None,
     )
     op()
@@ -126,7 +145,7 @@ def run(
             best = scores.argsort(descending=True, stable=True)[:2048]
             overlap = int(torch.isin(loc, best).sum())
             print("position", p, "index overlap", overlap, "selected head", loc[:5].tolist())
-            ok &= overlap >= 2044
+            ok &= overlap >= (2048 if ties else 2044)
             context = kv[best]
         k, v = context.bfloat16().float().chunk(2, -1)
         expected = ((q[row].bfloat16().float() @ k.T) / 16).softmax(-1) @ v
@@ -159,6 +178,8 @@ def main():
     parser.add_argument("--workers", type=int, default=110)
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
+    parser.add_argument("--prune", action="store_true")
+    parser.add_argument("--ties", action="store_true")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--compressed", action="store_true")
     parser.add_argument("--pad-to", type=int)
@@ -192,6 +213,8 @@ def main():
                 a.compressed,
                 a.pad_to,
                 a.shards,
+                a.prune,
+                a.ties,
             )
     finally:
         ttnn.close_mesh_device(mesh)

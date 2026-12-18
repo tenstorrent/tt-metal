@@ -59,6 +59,7 @@ class Generator:
         self.width = ((max_seq_len + 1023) // 1024) * 32
         self.cache = None
         self.pages = 0
+        self.prefix = None
         self.lanes = list(range(self.capacity))
         self.ends = [0] * self.capacity
         self.tokens = runtime.zeros(1, 32, unsigned=True)
@@ -156,28 +157,47 @@ class Generator:
         padded[:count, :width] = page_table[:count, :width]
         return padded
 
-    def prefill(self, chunks, starts, page_table, slots, kv_cache, final):
+    def prefill(self, chunks, starts, page_table, slots, kv_cache, final, *, history=None):
         self._check(kv_cache)
         count = len(chunks)
         lanes = [self.lanes[i] for i in slots]
         table = self._table(page_table, count, count)
         ends = [s + len(c) for c, s in zip(chunks, starts)]
         for i, (start, end, lane) in enumerate(zip(starts, ends, lanes)):
-            if start != 0 and start != self.ends[lane]:
+            if start and start != self.ends[lane] and (self.prefix is None or self.ends[lane]):
                 raise ValueError("Missing recurrent state for this prefill continuation")
             if not 0 <= start < end <= self.max_seq_len:
                 raise ValueError("Invalid prefill interval")
             pages = table[i, : (end + 31) // 32]
             if (pages <= 0).any() or (pages >= self.pages).any():
                 raise ValueError("Invalid physical prefill page")
+        # Restore all hits on CQ0 before any fresh snapshot can replace one.
+        if self.prefix is not None:
+            if history is None or len(history) != count:
+                raise ValueError("The enabled prefix cache requires original token prefixes")
+            for i, (start, lane) in enumerate(zip(starts, lanes)):
+                if start and not self.ends[lane]:
+                    self.prefix.restore(lane, history[i, :start])
+                    self.ends[lane] = start
+                    self.policy[lane] = 0
         # Each prompt has its own recurrent lane. The head reuses one device
         # buffer, so take a snapshot before submitting the next final row.
         self.resident = None
         results = []
         for i, (chunk, start, end, lane, sample) in enumerate(zip(chunks, starts, ends, lanes, final)):
+            # A partial last KV page cannot be shared. Save at the last
+            # complete block, then evaluate the suffix exactly once.
+            boundary = end // 32 * 32
+            if self.prefix is not None and start < boundary < end:
+                self.model.prefill(kv_cache, [chunk[: boundary - start]], [start], table[i : i + 1], [lane], [False])
+                self.prefix.save(lane, history[i, :boundary])
+                chunk = chunk[boundary - start :]
+                start = boundary
             output = self.model.prefill(kv_cache, [chunk], [start], table[i : i + 1], [lane], [sample])
+            if self.prefix is not None and end == boundary:
+                self.prefix.save(lane, history[i, :end])
             self.ends[lane] = end
-            if start == 0:
+            if starts[i] == 0:
                 self.policy[lane] = 0
             if sample:
                 if output is None:
@@ -292,6 +312,8 @@ class Generator:
 
     def release_request(self, slot):
         lane = self.lanes[slot]
+        if self.prefix is not None:
+            self.prefix.release(lane)
         self.ends[lane] = 0
         self.policy[lane] = 0
         self.resident = None

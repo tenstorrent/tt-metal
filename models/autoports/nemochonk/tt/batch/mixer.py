@@ -19,6 +19,9 @@ def bind_mixer(layer, b, site, res, out, batch):
     stage = layer.stage
     sparse = isinstance(stage, Attention)
     excluded = stage.excluded_batch if sparse else ()
+    striped = not sparse and stage.striped
+    depth = 4 if sparse else stage.depth
+    assert 3 <= depth <= 15
     workers = stream._BankStreamOp(mesh, layer.readers, exclude=(*b.exclude, *excluded))
     peers = coords(mesh, [item[0] for item in workers.assignments])
     involved = workers.cores.merge(b.cores)
@@ -60,6 +63,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             b.partial.buffer_address(),
             *(stage.xy if sparse else (0, 0)),
             *b.rows[:batch],
+            *(peers if striped else []),
         ]
 
     def build():
@@ -68,20 +72,22 @@ def bind_mixer(layer, b, site, res, out, batch):
 
         cbs = [
             activation(0, 96),
-            workers._cb(1, BF16, 2048, chunk * 4),
+            workers._cb(1, BF16, 2048, chunk * depth),
             activation(2, dk),
             activation(16, up),
             activation(17, down),
         ]
+        if striped:
+            cbs.append(workers._cb(18, BF16, 2048, math.ceil(batch * down / 32)))
         reader = ttnn.KernelDescriptor(
             kernel_source=str(stream.KERNEL_DIR / "stream_linear_reader.cpp"),
             core_ranges=workers.cores,
-            compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), 4],
+            compile_time_args=[1, chunk, tiles // chunk, 2048, stream._page_bytes(chunk, 2048), depth],
             runtime_args=rt,
             config=ttnn.ReaderConfigDescriptor(),
         )
         writer = ttnn.KernelDescriptor(
-            kernel_source=str(HERE / "transport.cpp"),
+            kernel_source=str(gdp.HERE / "striped.cpp" if striped else HERE / "transport.cpp"),
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, rows, batch, stage.in_width],
             runtime_args=wt,

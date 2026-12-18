@@ -56,6 +56,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--layers", nargs="+", type=int, default=[5])
     p.add_argument("--positions", nargs="+", type=int, default=[0, 17, 235, 511])
+    p.add_argument("--profile", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(8)
     ckpt = Checkpoint(snapshot_path())
@@ -74,7 +75,7 @@ def main():
                 old = flat(mesh, 9, gold["input"][pos])
                 res = flat(mesh, 9, gold["post_attention"][pos])
                 out = flat(mesh, 9)
-                op, view = layer.bind(b, 0, old, res, out)
+                op, view = layer.bind(b, 0, old, res, out, profile=a.profile)
                 print("layer", index, "position", pos)
                 op()
                 good &= validate(view, gold, pos, ckpt, index)
@@ -82,6 +83,19 @@ def main():
             us = traced_us(mesh, lambda: (op(), op2()), group=8) / 2
             print(f"layer {index} {us:.3f} us")
             good &= validate(view, gold, pos, ckpt, index)
+            if a.profile:
+                for rank, t in enumerate(ttnn.get_device_tensors(view["selected"])):
+                    marks = (
+                        ring.tile_rows_to_flat(ttnn.to_torch(t), 1024)
+                        .view(torch.int32)[32 : 32 + 9 * 16]
+                        .reshape(9, 16)
+                    )
+                    times = (marks - marks[8, 0]) / 1350
+                    for label, line in zip(
+                        ["shared_w", "gate_w", "latent_w", "expert_w", "shared", "gate", "latent", "expert", "route"],
+                        times,
+                    ):
+                        print("events", rank, label, " ".join(f"{t:.2f}" if abs(t) < 500 else "-" for t in line))
     finally:
         ttnn.close_mesh_device(mesh)
     assert good

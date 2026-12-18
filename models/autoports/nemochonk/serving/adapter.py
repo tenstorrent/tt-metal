@@ -16,7 +16,8 @@ class NemoChonkForCausalLM:
         "supports_chunked_prefill": True,
         "supports_prefill_sampling_mask": True,
         "preserve_prefill_state_slots": True,
-        "supports_prefix_caching": False,
+        "supports_prefix_caching": int(os.getenv("NEMO_PREFIX_SLOTS", "0")) > 0,
+        "prefix_cache_recurrent_state_in_model": True,
         "supports_sample_on_device": True,
         "supports_device_penalties": False,
         "device_sampler_full_vocab": True,
@@ -54,7 +55,9 @@ class NemoChonkForCausalLM:
             max_seq_len=max_seq_len,
             **({"cache_dir": Path(cache_dir)} if cache_dir else {}),
         )
-        return cls(generator, max_batch_size, hf_config.vocab_size)
+        result = cls(generator, max_batch_size, hf_config.vocab_size)
+        result.prefix_slots = int(os.getenv("NEMO_PREFIX_SLOTS", "0"))
+        return result
 
     @classmethod
     def get_max_tokens_all_users(cls, *, max_model_len, **kwargs):
@@ -68,6 +71,7 @@ class NemoChonkForCausalLM:
         self.capacity = capacity
         self.vocab_size = vocab_size
         self.cache = None
+        self.prefix_slots = 0
         self.buckets = tuple(b for b in (1, 4, 8) if b < capacity) + (capacity,)
         self.stats = open(os.environ["NEMO_STATS"], "a", buffering=1) if os.getenv("NEMO_STATS") else None
 
@@ -81,6 +85,16 @@ class NemoChonkForCausalLM:
             raise ValueError(f"Unexpected KV spec {shape}")
         # The backend allocates only DSA layers and its own recurrent state.
         self.cache = self.generator.allocate_kv_cache(pages, block_size)
+        if self.prefix_slots:
+            import vllm_tt_plugin
+
+            from ..tt.prefix.cache import PrefixCache
+            from ..tt.prefix.state import StateStore
+
+            store = StateStore(self.generator.runtime.mesh, self.cache, self.prefix_slots)
+            self.generator.prefix = PrefixCache(store)
+            vllm_tt_plugin.prefix_hit_clip = self.generator.prefix.clip
+            print("Enabled GDP prefix snapshots", self.prefix_slots, flush=True)
         return self.cache
 
     def _check(self, cache):
@@ -128,12 +142,20 @@ class NemoChonkForCausalLM:
         if not all(0 <= s < e <= width for s, e in zip(starts, ends)):
             raise ValueError("Invalid absolute prefill interval")
         chunks = [tokens[i, s:e] for i, (s, e) in enumerate(zip(starts, ends))]
-        logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final)
+        prefix = getattr(self.generator, "prefix", None)
+        before = (prefix.reused, prefix.saved, prefix.skipped) if prefix else (0, 0, 0)
+        extra = {"history": tokens} if prefix else {}
+        logits = self.generator.prefill(chunks, starts, page_table, slots, kv_cache, final, **extra)
         if not any(final) and logits is None:
             logits = torch.zeros((batch, 1, self.vocab_size))
         if logits.shape != (batch, 1, self.vocab_size):
             raise ValueError("Expected one row of last-token logits per request")
-        self._record(start, step="prefill", starts=starts, ends=ends, final=final)
+        counts = {}
+        if prefix:
+            counts = dict(
+                reused=prefix.reused - before[0], saved=prefix.saved - before[1], skipped=prefix.skipped - before[2]
+            )
+        self._record(start, step="prefill", starts=starts, ends=ends, final=final, **counts)
         return logits
 
     def decode_forward(
@@ -196,6 +218,11 @@ class NemoChonkForCausalLM:
         self.generator.release_request(slot)
 
     def release_persistent_capture(self):
+        if self.prefix_slots:
+            import vllm_tt_plugin
+
+            if getattr(vllm_tt_plugin, "prefix_hit_clip", None) == self.generator.prefix.clip:
+                del vllm_tt_plugin.prefix_hit_clip
         if self.stats:
             self.stats.close()
         self.generator.release_persistent_capture()

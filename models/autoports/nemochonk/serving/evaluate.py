@@ -13,7 +13,7 @@ from urllib.request import Request, urlopen
 
 from ..eval.common import SAMPLING, dump
 from .check_server import server
-from .launch import NAME
+from .launch import MAX_PREFIX_TOKENS, NAME
 from .sweep import flags, settings, step_counts
 
 EVAL = Path(__file__).resolve().parents[1] / "eval"
@@ -172,6 +172,7 @@ def main():
     p.add_argument(
         "task", choices=["probe", "gpqa10", "gpqa198", "swe-easy", "swe-hard", "swe-short", "swe10", "swe100"]
     )
+    p.add_argument("--prefix-slots", type=int, choices=range(33), default=0, help="Opt into model-owned GDP snapshots")
     p.add_argument("--swe-python", type=Path, help="Python executable in the dedicated SWE environment")
     args = p.parse_args()
     if args.task.startswith("swe") and not args.swe_python:
@@ -181,6 +182,10 @@ def main():
     args.kv_tokens = args.kv_tokens or args.users * args.context
     notices = Path("steps.jsonl")
     options = [*flags(args), "--log-replies"]
+    if args.prefix_slots:
+        if args.kv_tokens > MAX_PREFIX_TOKENS or args.chunk < 32:
+            p.error("Prefix snapshots require a chunk of at least 32 and at most 524288 KV tokens")
+        options.extend(["--prefix-slots", str(args.prefix_slots)])
     with server(options, ready_timeout=args.ready_timeout, stats=notices) as base:
         dump(Path("server.json"), dict(model=NAME, flags=options, base=base, sampling=SAMPLING))
         probe(base, Path("replies"))

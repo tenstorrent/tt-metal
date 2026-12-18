@@ -58,6 +58,9 @@ def step_counts(path, offset=0):
         prefill_steps=len(prefill),
         continued_rows=sum(start > 0 for r in prefill for start in r["starts"]),
         computed_prompt_tokens=prompt,
+        restored_prompt_tokens=sum(r.get("reused", 0) for r in prefill),
+        saved_snapshots=sum(r.get("saved", 0) for r in prefill),
+        skipped_snapshots=sum(r.get("skipped", 0) for r in prefill),
     )
 
 

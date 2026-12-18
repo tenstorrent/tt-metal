@@ -1,4 +1,4 @@
-Current item: adapter accuracy and warm HTTP checkpoint | Started 2026-12-18T02:58:34Z | Next: GPQA-10 and API suite | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: MoE critical path profiling and HTTP concurrency | Started 2026-12-18T03:04:28Z | Next: GPQA-10 and API suite | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -128,3 +128,27 @@ d087d1c577 seven-sublayer prefill test passed 17, 111, 1, 127 and 128-token cont
 ## Adapter and HTTP checkpoint
 
 Estimate 0.3 h to compare short and long teacher-forced logits, plus 0.25 h to assess concurrent HTTP throughput and determinism. Serve through the registered model with exactly the traced warmup, masks and sampling flags used in vLLM. Request host logits for teacher scoring. Keep the speed sweep separate using real SSE, async decode and device sampling. For the first checkpoint use a 2048-token scheduler budget and 128-row device chunks so 16 requests can prefill 128 tokens each in the same step.
+
+a92665ee36 adapter, 128-token physical and scheduler chunks, teacher-forced fp32 comparison. All 482 eligible positions scored per full window. 0.045 h job including startup.
+
+| Start | Forced decode after | Count | KL mean | KL p95 | Top-1 % |
+|---|---|---:|---:|---:|---:|
+| 0 | one-token prefill | 482 | 0.001932 | 0.004938 | 98.13 |
+| 128 | fused prefill | 354 | 0.001196 | 0.004826 | 99.15 |
+| 32768 | fused prefill | 482 | 0.002701 | 0.008011 | 98.76 |
+
+Top-1 within a point at long context. First 128 scored at 32768 have the largest p95, 0.023158. Check this bucket on further changes and investigate high-KL outliers. Preliminary acceptance limits for 512-position runs with these masks, based on short compact and original results, are mean KL 0.003, p95 0.01 and top-1 at least 97% short or 96% long. Preserve layer checks and monitor all 128-position buckets separately.
+
+## MoE critical path and HTTP concurrency
+
+Plan 0.25 h for optional on-chip timestamps across shortcut routing, both expert projections, TP exchange and residual. B1 158.8 µs vs 81.8 µs leaves 77 µs per layer or 2.15 ms per token. Suspected wasted time includes waiting for all ten W1 activations before starting any W2 computation. At least 320 tiny tile products on a latent worker could overlap the W1 deliveries. Measure the dependency before changing it. Separately test accelerated prompt HTTP determinism with eight users, 0.1 h planned.
+
+83fc3e5821, plugin 40de5ec warm server, three repeats of 128 in and 128 out. No preemptions, recompute or host sampling. 0.049 h service job.
+
+| Users | Mean TTFT s | Step ms | tok/s/user | Aggregate decode tok/s | Including prefill tok/s | Host sampled |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.1078 | 14.545 | 68.75 | 68.76 | 65.47 | 0/381 |
+| 4 | 0.3424 | 23.380 | 42.77 | 159.14 | 154.58 | 0/381 |
+| 16 | 1.4836 | 51.770 | 19.32 | 256.02 | 254.09 | 0/381 |
+
+B1 FUNCTIONAL. vLLM plugin d398268 enables asynchronous scheduling on min_p with the opt-in full vocabulary sampler. The original filter blocked overlap even though sampling stayed on device. Expect to recover up to 2.5 ms/step. 158 plugin host tests passed. Code active in 7c82de9349 eight-user job, plugin commit completed during server startup before EngineCore import. Retest after the plugin commit for speed and determinism.

@@ -62,7 +62,7 @@ inline void select(
             return;
         }
         for (uint32_t j = 0; j < n; ++j) {
-            out[j] = j;
+            out[j] = lookup ? words(lookup)[j] : j;
         }
         return;
     }
@@ -153,6 +153,75 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
     auto row_addr = [&](uint32_t r) { return r < half ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes; };
     const auto scratch = hist + QUERIES * 8192;
     uint32_t sizes[QUERIES] = {};
+#ifdef PRUNE_INDEX
+    // Retain explicit positions for the survivors. Once a row fills and
+    // is reduced, the smallest retained key bounds all future cutoffs.
+    // Equal later keys also lose because the order is chronological.
+    constexpr uint32_t capacity = bytes / 8;
+    static_assert(capacity > TOP && capacity % 32 == 0);
+    uint32_t threshold[QUERIES] = {};
+    const auto begin = stamp();
+    const auto previous = perf.selection;
+    for (uint32_t k = 0; k < end; k += 32) {
+        cb_wait_front(LOGITS, 1);
+        invalidate_l1_cache();
+        const auto scores = words(get_read_ptr(LOGITS));
+        for (uint32_t r = 0; r < nr; ++r) {
+            const auto limit = first + r + 1;
+            const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
+            const auto keys = row_addr(r);
+            const auto ids = keys + capacity * 4;
+            const auto floor = threshold[r];
+            auto size = sizes[r];
+            auto append = [&](uint32_t j, uint32_t ix) {
+                const auto key = ordered(scores[ix]);
+                if (key > floor) {
+                    words(keys)[size] = key;
+                    words(ids)[size++] = k + j;
+                }
+            };
+            if (PACKED_KEYS && n == 32) {
+                for (uint32_t row = 0; row < 4; ++row) {
+#pragma GCC unroll 8
+                    for (uint32_t bank = 0; bank < 8; ++bank) {
+                        const auto x = (bank / 4) * 256 + r * 16 + (bank % 4) * 4 + row;
+                        append(row * 8 + bank, x);
+                    }
+                }
+            } else {
+                for (uint32_t j = 0; j < n; ++j) {
+                    const auto c = PACKED_KEYS && k + 32 <= end ? (j % 8) * 4 + j / 8 : j;
+                    append(j, (c / 16) * 256 + r * 16 + c % 16);
+                }
+            }
+            const bool last = k + 32 >= end;
+            if (size > capacity - 32 || last) {
+                const auto selection = stamp();
+                const auto out = positions + r * TOP * 4;
+                clear(hist);
+                for (uint32_t j = 0; j < size; ++j) {
+                    add(hist, words(keys)[j]);
+                }
+                select(keys, out, scratch, size, 0, hist, last && SHARDS == 1, ids);
+                if (!last) {
+                    noc_async_read(get_noc_addr(out), ids, TOP * 4);
+                    auto cutoff = words(keys)[0];
+                    for (uint32_t j = 1; j < TOP; ++j) {
+                        const auto key = words(keys)[j];
+                        cutoff = cutoff < key ? cutoff : key;
+                    }
+                    size = TOP;
+                    threshold[r] = cutoff;
+                    noc_async_read_barrier();
+                }
+                perf.selection += stamp() - selection;
+            }
+            sizes[r] = size;
+        }
+        cb_pop_front(LOGITS, 1);
+    }
+    perf.gather += stamp() - begin - (perf.selection - previous);
+#else
     for (uint32_t base = 0; base < end; base += CHUNK) {
         const auto begin = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
@@ -211,6 +280,7 @@ inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, ui
         perf.gather += done - begin;
         perf.selection += stamp() - done;
     }
+#endif
     if constexpr (SHARDS > 1) {
         // Compact winning keys and their absolute IDs into SORT. Row zero
         // is already in place and all other source rows lie beyond 64 KiB.
