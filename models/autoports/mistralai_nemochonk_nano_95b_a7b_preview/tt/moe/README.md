@@ -310,6 +310,25 @@ Fixes (expected per program; measured below):
    straight to the experts at B=1. Expected -3 to -4 us.
 4. Program landings + entry handshake for logits/x/cand/routes/acc/stats (L1 contract: -102 KB of residents at B=16).
 
+Measured (test_moe_ffn, real block 3, TP=4; us/program; A/B inside one job, since B=16 moves by ~15 us between jobs):
+
+| change | expected | measured | accuracy | state |
+|---|---|---|---|---|
+| fixes 2+3 (router K-split at B=1, red/combine trims) | head -5.5, tail -3 | in-step 96.1 -> 93.0 (head 26.5 -> 23.4) | unchanged | default |
+| EPB=4 | experts -10 | experts -3.3, head +3.1 (gate streamers off the bank rows), program +1.7 | unchanged | opt-in |
+| SFPU passes over the occupied rows only (`NEMO_MOE_SFPU_ROWS=1`) | experts -8..-10 (B=1) | B=16 445.9 -> 433.1 (moe_rows); B=1 first version FAIL | B=16 unchanged | opt-in, B=1 fixed at eda7944 (moe_rows2) |
+| tail as one all-gather at B=1 (`NEMO_MOE_TAIL_AG=1`) | -3 | 93.1 -> 90.5 (moe_tailag) | identical (z rel 1.01e-3, gain 1.00001) | opt-in |
+
+SFPU lane geometry (moe_rows): one SFPU load covers 4 DEST rows of the even or of the odd columns, so an
+iteration pair covers 4 rows. For R = 1 the pass needs 2 iterations per face, not 1. With 1, the odd columns were never
+touched: router keys and the expert activations were wrong (z gain 0.58). R = 8 (B = 16) was right from the start.
+
+All-gather tail (B = 1): the combine cores write the chip's whole 24-tile partial into plane [rank] of the RED acc
+landing, and RED line-multicasts the 3 KB plane in both directions: one fabric round instead of a reduce-scatter
+plus a stats all-gather. RED sums the TP planes in 3 SFPU passes over [8,32] views of the 24 [1,32] tiles
+(`ViewsCB`: one L1 allocation with an [8,32] id for the pack and a [1,32] id for the readers). It takes the
+row sum of squares itself (24 [1,32] sq tiles @ J, exact at LoFi) and norms its own slice (s tiles rank*S..).
+
 ### Prefill (v2), block 3, real weights, random u/g, QB2 1x4
 Accuracy against an fp32 torch MoE (same bf16 inputs; "device routing" = the golden uses the device's ids and
 weights, which isolates the arithmetic; "fp32 routing" includes tokens whose top-10 differs from fp32):
@@ -342,6 +361,17 @@ History at T=8192: 13.93 ms (first v2) -> 13.47 (router rows split + balanced ex
 11.87 (packer L1 accumulation in the gate / latent / up / shared linears: shared 3.29 -> 1.73 ms, same accuracy:
 rel 6.73e-3, gain 1.0016 either way). Tried and rejected: experts at LoFi (routed rel 1.06e-2 instead of 5.3e-3, no
 speedup: 3.07 / 7.25 ms); shared expert with bf16 DEST accumulation (rel 2.2e-2, gain 1.006, no speedup).
+
+### Prefill with bucket-padded chunks (model.prefill_pad, NEMOCHONK_PREFILL_BUCKETS=1)
+- No compile per routing: the routing, buckets and load-balanced plan are device data. The generic_op program hash
+  takes runtime-arg counts, not values, and every count here is fixed, so there is one compile per bucket T.
+- Padding rows get no experts (`moe_prefill(..., n_valid)`, default on: `NEMO_MOE_PAD_SKIP=1`). The router writer
+  gives rows >= n_valid no bucket entries, so they cost no expert reads or compute, and the slot sum writes zeros for
+  them, so their routed output is 0 and finite.
+- Job moe_padskip (7a1a576, `test_moe_prefill --pad`), with padding off: valid rows are bit-identical between the
+  padded and the unpadded chunk at every stage (logits, ids, weights, rn, routed, z; T 1280 vs 1120 with 1100 valid,
+  8192 vs 6176 with 6145 valid). With pad skip on they are bit-identical as well.
+- Speed with pad skip, T=8192 with 2047 padded rows: moe_prefill 10.85 -> 10.27 ms.
 
 ### Prefill floors per part at T=8192, per chip
 
