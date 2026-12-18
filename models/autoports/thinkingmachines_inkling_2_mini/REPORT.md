@@ -1,4 +1,4 @@
-Current item: size validation pages for mixed cold and resumed prompts | started 2026-12-18 22:36:19 UTC | next: compare multi-row and staged peer transfer timings | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
+Current item: test local partial retention with staged peer release | started 2026-12-18 22:41:59 UTC | next: isolate QKV and expert residual accuracy | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -25,35 +25,35 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 All kernel experiments in the work log are diagnostic until selected in the generator. The setup uses the pinned model revision and stack. No external publication.
 
-[Device job ledger](DEVICE_RUNS.md) · 282 completed jobs through 2026-12-18 22:30:48 UTC. Total 6.3678 device hours.
+[Device job ledger](DEVICE_RUNS.md) · 290 completed jobs through 2026-12-18 22:41:02 UTC. Total 6.5371 device hours.
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 22:26:33 UTC
+## Run cost at 2026-12-18 22:41:59 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$619.6325 API-equivalent · 1,153,473,517 tokens
+$649.8792 API-equivalent · 1,214,596,318 tokens
 
-7.0673 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+7.3245 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 1144894142 | 1135677765 | 0 | 2259202 | 1147153344 | 618.3702 | 33.9044 |
+| gpt-6.3-astra | 1205919459 | 1196448186 | 0 | 2356686 | 1208276145 | 648.6169 | 35.0888 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 1151178008 | 1141819058 | 0 | 2295509 | 1153473517 | 619.6325 | 7.0673 |
+| Total (elapsed) | 1212203325 | 1202589479 | 0 | 2392993 | 1214596318 | 649.8792 | 7.3245 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 473068619 | 469160542 | 0 | 851917 | 473920536 | 253.0055 | 7.0673 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 254788920 | 252728750 | 0 | 511873 | 255300793 | 138.0478 | 7.0592 |
+| main | 491550658 | 487529091 | 0 | 883860 | 492434518 | 262.5386 | 7.3245 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 267239207 | 265126511 | 0 | 535485 | 267774692 | 144.3716 | 7.3172 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 225733904 | 224041920 | 0 | 501144 | 226235048 | 123.1984 | 6.8711 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 243276143 | 241523064 | 0 | 529969 | 243806112 | 131.8326 | 7.1256 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 77458834 | 76749344 | 0 | 202812 | 77661646 | 44.4881 | 2.8962 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.0417 |
-| Total (elapsed) | 1151178008 | 1141819058 | 0 | 2295509 | 1153473517 | 619.6325 | 7.0673 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 90009586 | 89272311 | 0 | 215916 | 90225502 | 50.2438 | 3.1064 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 7.2461 |
+| Total (elapsed) | 1212203325 | 1202589479 | 0 | 2392993 | 1214596318 | 649.8792 | 7.3245 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -239,8 +239,14 @@ $619.6325 API-equivalent · 1,153,473,517 tokens
 | reserve packed logits before trace capture | 7659053 | 7592480 | 0 | 11979 | 7671032 | 4.0487 | 0.0541 |
 | verify two-stage expert exchange through full decoder | 1540992 | 1520703 | 0 | 5866 | 1546858 | 1.0052 | 0.0144 |
 | align staged transport signals and isolate first route divergence | 3838902 | 3792491 | 0 | 10821 | 3849723 | 2.3211 | 0.0250 |
-| measure full-depth high precision projections and FP32 perturbation sensitivity | 15683440 | 15539648 | 0 | 39786 | 15723226 | 8.9576 | 0.0746 |
-| Total (elapsed) | 1151178008 | 1141819058 | 0 | 2295509 | 1153473517 | 619.6325 | 7.0673 |
+| measure full-depth high precision projections and FP32 perturbation sensitivity | 32578742 | 32366636 | 0 | 65904 | 32644646 | 17.2797 | 0.1423 |
+| profile combined prefill and map FP32 route stability | 3631464 | 3618858 | 0 | 5673 | 3637137 | 1.7753 | 0.0082 |
+| integrate two-network gather, fused output, row exchange and local TP partial | 11957887 | 11887757 | 0 | 21967 | 11979854 | 6.1948 | 0.0574 |
+| produce isolated QKV contraction lanes in local memory | 6883044 | 6855064 | 0 | 9301 | 6892345 | 3.3379 | 0.0300 |
+| size validation pages for mixed cold and resumed prompts | 9973787 | 9940438 | 0 | 15783 | 9989570 | 4.8743 | 0.0460 |
+| bound whole-request two-term precision and test expert exchanges | 8521464 | 8487540 | 0 | 13220 | 8534684 | 4.1952 | 0.0315 |
+| measure a byte per residual for the paired cache | 3162369 | 3153776 | 0 | 5422 | 3167791 | 1.5471 | 0.0164 |
+| Total (elapsed) | 1212203325 | 1202589479 | 0 | 2392993 | 1214596318 | 649.8792 | 7.3245 |
 
 <!-- /measured-costs -->
 
@@ -2171,3 +2177,34 @@ At 0e9229e39b7 (0.0158 h device) all 36 short expert tests matched. F saved abou
 At 58136e992e1 (0.0368 h device) the seven cold cases all passed on NaN-poisoned pages. Each matched all prompt logits, every live KV and ring word on all ranks and all visits, and three feedback steps. For 16 × 128 tokens time fell from 1.8153 to 1.0867 s and from 1.8098 to 1.0849 s. For seven uneven requests 0.8805→0.5604 s. For three 0.6412→0.5678 s and 1.3500→1.2081 s. For four 0.4191→0.3185 s and for two 0.2282→0.2066 s.
 
 The final mixed case failed in the CPU allocator before device dispatch. Seven cold users, one resumed at 128 with 256 total, eight more cold users and room for three additional tokens require 33 pages per group per side. The test used 32. Derive the maximum from all test lengths including the resumed prefix and verify capacity before every allocation. Keep all cases and checks. Estimate 0.025 h to fix and 0.045 h device to validate with the latest optimized kernels.
+
+### Two-term arithmetic over the entire request
+
+With 16 significant bits after each CPU visit, the first changed expert set occurred after visit 23. Mean KL .002879, p95 .003474, 99.62% top-1. This is highly sensitive to the particular stage and magnitude of rounding. Pushing computation to 17 significant bits eliminated the errors for this perturbation. Next keep attention and norms in FP32 and apply two- or three-term BF16 rounding to each linear operand, including both expert projections and controller matrices. Contract each term in CPU FP32 with the original weight. This isolates the precision of the operand representation across the whole sequence, independent of hardware partial products. Estimate .04 h integration and .27 h CPU. The explicit two- and three-product checks match exactly on a 32 × 2304 by 2304 × 128 matrix.
+
+At cf0381d4da4 (0.0028 device h) explicit half conversion matched every word. The native shift path missed all 148 even ties for Q and 146 for KV per chip. Keep INK_HALF_RNE off. The earlier BF16 shift-16 context conversion passed its separate tie check.
+
+Queued a diagnostic of all projection classes plus eight-way expert operands, paired attention with split high-high products, full FP32 KV ring and corrected relative profiles at 7c6557bab65. Estimate 0.09 device h. This compares the same recorded request and repeats all visit restorations. Absolute cost before optimizations includes 6.77 ms for QKV and 3.87 ms for extra dense reads at B1 plus expert and attention masking. Use this to identify the least expensive path to satisfactory fidelity.
+
+### Multi-row decoder and fabric isolation
+
+At 1cedec01849 (0.0321 device h) each repeated-page diagnostic matched all output logits before and after the row-local exchange. At B16 the instrumented expert stage fell from 23.3514 to 17.4754 ms at 32K and the second TP reduction and convolution from 2.3834 to 1.6148. The uninstrumented saving of 6.49 ms exceeded the 4.77 ms estimate for full waves alone.
+
+| Batch | At 128 ms before → after | At 32768 ms before → after | 32768 floor ms | 32768 utilization |
+|---:|---:|---:|---:|---:|
+| 2 | 19.3768 → 16.8571 | 21.3311 → 18.7510 | 7.7926 | 41.56% |
+| 4 | 24.7328 → 21.0115 | 28.5277 → 24.9220 | 11.4497 | 45.94% |
+| 8 | 30.6403 → 25.6543 | 38.0630 → 32.9823 | 17.0765 | 51.77% |
+| 16 | 40.6253 → 33.9598 | 54.4760 → 47.9838 | 25.4841 | 53.11% |
+
+At 813473a7206 (0.0226 device h) 1092/1092 two-phase trials passed after the source alignment fix. With acknowledgements, multicast and local retention, earlier release changed B1 16.939→16.729 µs, B16 33.385→27.521 µs. Integrated B16 ceiling based on this delta 0.281 ms in 48 visits. At 18ecf1a5448 (0.0373 h) 128 strict wide comparisons passed with stripe and controller updates. Replicated visit 18 front and MLP 12185/3582→10388/2780 µs at 2048 and savings of 94/49 µs at 128. Check on the faster distributed front before keeping.
+
+### Capacity bound for compressed residuals
+
+At 9232 pages per bank the ordinary hybrid pool needs 13.03 GiB per chip. Adding the FP32 ring costs another 216.4 MiB. A second full KV term adds 9.016 GiB, beyond the 4.79 GiB of free DRAM measured after warmup with a 512 MiB trace reservation. With 128 MiB reserved instead, a one-byte correction at 4.508 GiB per chip would leave about 450 MiB before the wider workspaces and additional weights. Test the arithmetic on every layer of the CPU trajectory before building. A signed byte in units of 1/256 of a high half-precision ULP should preserve 18 significant bits, a precision range of interest from the CPU rounding sweep. Estimate 0.04 h and 0.01 CPU h for feasibility.
+
+### Host precision limits and transfer plan
+
+The cache feasibility sweep used 48 visits each from the first SWE request, the short fixture and the 32K continuation. A signed byte scaled by the high word's exponent gave relative errors in K/V of 1.630/1.633, 1.632/1.633, 1.632/1.631 × 10⁻⁶, worst layer 1.746 × 10⁻⁶. The uncorrected high words were about 0.000415 relative. Using both half words gives 1.56–1.57 × 10⁻⁷. Among 104,792,064 SWE words 207,605 positive endpoint corrections hit the 127 limit. These are included in both errors. This justifies considering the representation at the 1M capacity point. At 512K using the full two-word correction fits with more memory for precision diagnostics. 0.007 h CPU.
+
+At a693c35a228 the additional K grouping in the fused WO program matched all 32 replay cases (0.0067 h device). At 2048 visits 0/5 took 1049.08/1102.58 vs 1049.02/1100.61 µs previously. No benefit. CPU significant-bit control at 14 bits after each visit gave .088267/.267029/93.15% top-1. The first affected rows and visits differ with rounding level and trial. Compare staged peer releases with the updated row exchange on B1/B16 at both 128 and 32768 with exact full-logit checks. The priority half yielded 2.205 µs improvement in isolated B16 or up to 0.106 ms per step. Earlier release saved up to 0.281 ms. Estimate 0.012 h for submission and .035 device h.
