@@ -60,3 +60,19 @@ all-reduce -> write/norm -> FFN tail -> all-reduce.
 
 Prefill: ttnn ops (compute-bound; fused only where boundaries cost), writing KV/indexer caches and GDP states in
 the decode layout.
+
+## Shared helpers and the prefill stage API (lead, v1)
+- `tt/ckpt.py`: block table (`blocks()` -> Block(idx, mixer, ffn, mixer_sub, ffn_sub)), `linear(name)` (deployed
+  fp8-rounded where a qscale exists), `mxfp4(name)` (dequantized experts), `vec(name)`, `raw(name)`; cache root
+  `ckpt.CACHE` (/home/ttuser/bringup-nemochonk-claude/cache) for converted device tensors.
+- Model-level prefill loop (lead, `tt/prefill.py`), per block, TP=4 with residual streams replicated:
+  `h = norm(read(X))`; MoE blocks also `u = norm(read_shortcut(X))` (same X);
+  `y = all_reduce(mixer_prefill(...h...))`; `X = write(X, y)`; `g = norm(read(X))`;
+  `z = all_reduce(ffn_prefill(g, u))`; `X = write(X, z)`.
+  Stage prefill functions take replicated bf16 activations `[1, 1, T, 3072]` (T a multiple of 32, padded rows
+  masked by the caller's slicing) and return the per-chip **partial** `[1, 1, T, 3072]` before the all-reduce (the
+  lead's loop does the all-reduce), updating their own caches/states in place:
+  - GDP: `gdp_prefill(w, h, state, slot, start_pos)`; state = conv + fp32 recurrent state for decode.
+  - MQA: `mqa_prefill(w, h, caches, page_table_row, start_pos)`.
+  - MoE: `moe_prefill(w, g, u)` (routed + shared partials summed; the routed latent all-reduce is internal).
+  - Weight prep per stage: `prepare_<stage>_weights(mesh, block) -> w` (cached on disk).
