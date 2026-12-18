@@ -626,7 +626,7 @@ host-sampled steps after each prefill, identical prefill shapes). Rows are logit
 - I did not log the served first-divergence margins: logprobs would put the steps on the host sampler, a different path. The offline margins above are all below 0.5.
 - **Class: numerics, not a defect.** To make served output reproducible, the MoE would need batch-invariant accumulation.
 
-### 7.3 TTFT at 128/128: the adapter path is ~20 ms; the served prefill is slower than offline (GIL), 17:30-18:00Z
+### 7.3 TTFT at 128/128: the adapter path is ~20 ms; served TTFT 0.271 s on a quiet host (FUNCTIONAL), 17:30-18:25Z
 **Split of one 128-token request** (logs/ttft_split2.log, `QWEN4_LOG_PREFILL=1`). The adapter logs wall-clock stamps that pair with the client's send time.
 
 | piece | time |
@@ -652,4 +652,22 @@ Measurements:
   - With a polling thread that sleeps 0.5 ms per loop: 0.271–0.275 s.
   - **With one GIL-busy Python thread: 77–79 s**, 285× slower.
 - So the prefill dispatch is GIL-bound: it gives up and retakes the GIL per op, and waits up to the 5 ms switch interval whenever another thread runs Python.
-- In the server, other threads in the engine-core process run Python during the prefill: the vLLM busy loop or scheduler, the I/O threads, and the plugin's sampling pool. The variance between servers and runs (0.29–0.80 s) fits contention, plus host load from other jobs on the 16 cores.
+- **Served check of the GIL hypothesis** (logs/served3.log, 18:21–18:24Z, decoder pinned at 9ed65ee9e1a with the adapter from HEAD).
+  - `QWEN4_PREFILL_PROFILE=1` samples the engine-core threads every 2 ms during each prefill_forward. In all 118–224 samples per prefill, the three other threads were blocked: `signal-callback` (wait), `process_output_sockets` (wait) and `process_input_sockets` (zmq poll). **No thread in vLLM or the plugin competes for the GIL.**
+  - With the host quiet:
+
+| server | TTFT 128/128 (3 runs) | mean | decode |
+|---|---|---|---|
+| `QWEN4_SWITCH_INTERVAL=2e-5` | 0.286 / 0.274 / 0.273 s | 0.278 s | 11.89 ms/token, 84.1 tok/s |
+| default switch interval | 0.277 / 0.269 / 0.266 s | **0.271 s** | 11.97 ms/token, 83.5 tok/s |
+
+  - So the switch interval does nothing here (knob left in, off by default).
+  - The earlier 0.5–0.8 s TTFTs (0.702 s in 7.2) came from **host CPU load by other jobs**: a 9-core reference process on the 16-core host, plus kernel JIT compiles. The GIL-bound prefill dispatch amplifies that load.
+- **Before and after:**
+  - before: 0.702 s (7.2) and 0.50–0.80 s (ttft_split1/2), all under host load;
+  - after: **0.271 s on a quiet host = FUNCTIONAL** (≤ 0.625 s; COMPLETE needs ≤ 0.125 s);
+  - the cut that came with it: no snapshot below 1024 tokens, −15 ms.
+- Decode in the same runs: 83.5–84.1 tok/s per user, just under COMPLETE's 84.8.
+- Tier at 128/128: **FUNCTIONAL** (TTFT 0.271 s = 4.3× its ceiling; decode 49% of its ceiling).
+- Recommendation for reporting: measure TTFT with the host quiet, or record the load average next to it. The prefill agent owns the 0.27 s itself; floor at 128 tokens = 39.8 ms.
+- Not observed offline: `tests/test_ttft_offline.py` with a busy thread and a short switch interval. The job (logs/ttft_offline2.log) hung in decode warm-up on a snapshot with the newer decoder kernels (48619d0c380 era), and devjob reset the card. Owner: the main agent, if it reproduces.
