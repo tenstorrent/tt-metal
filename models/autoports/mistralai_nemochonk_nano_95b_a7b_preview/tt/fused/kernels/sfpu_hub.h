@@ -88,7 +88,10 @@ inline void rms_face(uint32_t inv_n, uint32_t eps) {
 #pragma GCC unroll 0
     for (int d = 0; d < 8; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0] * bits(inv_n) + bits(eps);
-        sfpi::dst_reg[0] = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(v);
+        sfpi::vFloat y = ckernel::sfpu::_calculate_sqrt_body_<false, true, false>(v);
+        // one Newton step: the library rsqrt measured a +5e-4 bias in the norm's gain
+        y = y * (1.5f - 0.5f * v * y * y);
+        sfpi::dst_reg[0] = y;
         sfpi::dst_reg++;
     }
 }
