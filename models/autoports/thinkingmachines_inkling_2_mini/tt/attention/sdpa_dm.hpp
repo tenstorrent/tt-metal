@@ -58,7 +58,8 @@ inline void sdpa_read(
     const Index& positions,
     const Pages& pages,
     const KV& kv,
-    const Profile& profiles) {
+    const Profile& profiles,
+    bool contiguous = false) {
     unsigned worker = grid.worker;
     grid.await(2);
     if (worker >= 64) {
@@ -80,7 +81,8 @@ inline void sdpa_read(
         // Fetch only page IDs in the range touched by this worker, padded to whole 32-byte vectors.
         const unsigned start = plan.first / 128 / 8 * 8;
         const unsigned end = (pos / 128 / 8 + 1) * 8;
-        noc_async_read(pages.get_noc_addr(user, start * 4), address + 64 + start * 4, (end - start) * 4);
+        noc_async_read(
+            pages.get_noc_addr(contiguous ? 0 : user, start * 4), address + 64 + start * 4, (end - start) * 4);
         noc_async_read_barrier();
     }
     meta.push_back(9);

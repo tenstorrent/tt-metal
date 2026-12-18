@@ -3,6 +3,11 @@
 #include "sdpa_dm.hpp"
 
 void kernel_main() {
+#ifdef INKLING_CHUNK
+    constexpr bool contiguous = true;
+#else
+    constexpr bool contiguous = false;
+#endif
     constexpr auto a = TensorAccessorArgs<0>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
     constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
@@ -14,7 +19,7 @@ void kernel_main() {
     constexpr auto d = TensorAccessorArgs<c.next_compile_time_args_offset()>();
     const auto gated = TensorAccessor(d, get_arg_val<uint32_t>(6));
     ink::attn::Grid grid{worker, 7, 0};
-    ink::attn::prologue_write(grid, batch, raw, kv);
+    ink::attn::prologue_write(grid, batch, raw, kv, contiguous);
 #ifndef INKLING_TIMING
     if (worker < 22) {
         auto addr = DataflowBuffer(ink::attn::result_cb).get_read_ptr();

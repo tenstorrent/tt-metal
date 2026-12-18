@@ -60,7 +60,8 @@ inline void prologue_read(
     const Coeff& coeff,
     const Stick& raw,
     const Index& positions,
-    const Pages& pages) {
+    const Pages& pages,
+    bool contiguous = false) {
     unsigned worker = grid.worker;
     if (worker >= 22) {
         return;
@@ -92,16 +93,19 @@ inline void prologue_read(
             // DRAM reads require the same byte offset modulo 64 in DRAM and in L1.
             unsigned group = (pos / 128) & ~7u;
             unsigned base = group % 16;
-            noc_async_read(pages.get_noc_addr(i, group * 4), reinterpret_cast<uint32_t>(&a->pages[i][base]), 32);
+            noc_async_read(
+                pages.get_noc_addr(contiguous ? 0 : i, group * 4), reinterpret_cast<uint32_t>(&a->pages[i][base]), 32);
             if (group > 0 && (pos / 128) % 8 == 0 && pos % 128 < 3) {
                 noc_async_read(
-                    pages.get_noc_addr(i, group * 4 - 32), reinterpret_cast<uint32_t>(&a->pages[i][8 - base]), 32);
+                    pages.get_noc_addr(contiguous ? 0 : i, group * 4 - 32),
+                    reinterpret_cast<uint32_t>(&a->pages[i][8 - base]),
+                    32);
             }
         }
         noc_async_read_barrier();
         for (unsigned i = 0; i < batch; ++i) {
             unsigned pos = a->positions[i];
-            for (unsigned lag = 1; lag <= 3; ++lag) {
+            for (unsigned lag = contiguous ? i + 1 : 1; lag <= 3; ++lag) {
                 unsigned dst = reinterpret_cast<uint32_t>(&a->history[i][lag - 1][0]);
                 if (pos < lag || pos == UINT32_MAX) {
                     for (unsigned j = 0; j < 64; ++j) {
@@ -133,7 +137,8 @@ inline void prologue_read(
 }
 
 template <typename Stick, typename Cache>
-inline void prologue_write(const Grid& grid, unsigned batch, const Stick& raw, const Cache& kv) {
+inline void prologue_write(
+    const Grid& grid, unsigned batch, const Stick& raw, const Cache& kv, bool contiguous = false) {
     unsigned worker = grid.worker;
     if (worker < 70) {
         DataflowBuffer(16).wait_front(1);
@@ -152,8 +157,11 @@ inline void prologue_write(const Grid& grid, unsigned batch, const Stick& raw, c
                 unsigned page = y->pages[i];
                 unsigned head = worker - 12;
                 unsigned tile = kv_tile(page, head, pos);
-                noc_async_write(
-                    reinterpret_cast<uint32_t>(&y->raw[i][0]), raw.get_noc_addr(state_row(page, head, pos)), 256);
+                // Within a chunk only the last write to each ring slot survives. Eliminate WAW races.
+                if (!contiguous || i + 3 >= batch || y->positions[i + 3] / 128 != pos / 128) {
+                    noc_async_write(
+                        reinterpret_cast<uint32_t>(&y->raw[i][0]), raw.get_noc_addr(state_row(page, head, pos)), 256);
+                }
                 for (unsigned j = 0; j < 8; ++j) {
                     auto dest = kv.get_noc_addr(tile + j / 2, tile_offset(pos, j % 2) * 2);
                     noc_async_write(reinterpret_cast<uint32_t>(&y->y[i][16 * j]), dest, 32);

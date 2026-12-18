@@ -14,7 +14,7 @@ inline Vec gate(Vec x) {
     return mul(numerator, reciprocal(add(splat(1), z)));
 }
 
-inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bool full) {
+inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bool full, bool contiguous) {
     const bool relative = worker >= 6 && worker < 12;
     const unsigned width = relative ? 16 : 128;
     const unsigned pos = a.positions[i];
@@ -39,7 +39,9 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
                 if (full) {
                     c = add(c, lane(read(a.dynamic[i]), (worker % 2) * 4 + lag));
                 }
-                Vec h = lag == 0 ? x : bf16_load(a.history[i][lag - 1] + j);
+                Vec h = lag == 0
+                            ? x
+                            : bf16_load(contiguous && lag <= i ? result.raw[i - lag] + j : a.history[i][lag - 1] + j);
                 conv = madd(h, c, conv);
             }
             x = mul(conv, full ? splat(1.f / 3) : splat(0.4472135955f));
@@ -67,7 +69,7 @@ inline void transform(Inputs& a, Output& result, unsigned i, unsigned worker, bo
 }
 #endif
 
-inline void prologue_compute(unsigned worker, unsigned batch, bool full) {
+inline void prologue_compute(unsigned worker, unsigned batch, bool full, bool contiguous = false) {
     if (worker >= 22) {
         return;
     }
@@ -79,7 +81,7 @@ inline void prologue_compute(unsigned worker, unsigned batch, bool full) {
     auto& a = *reinterpret_cast<Inputs*>(addr);
     auto& y = *reinterpret_cast<Output*>(dst.get_write_ptr() << 4);
     for (unsigned u = 0; u < batch; ++u) {
-        transform(a, y, u, worker, full);
+        transform(a, y, u, worker, full, contiguous);
     }
 #endif
     dst.push_back(5);

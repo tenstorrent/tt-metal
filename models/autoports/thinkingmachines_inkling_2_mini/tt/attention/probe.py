@@ -17,7 +17,7 @@ from .buffers import attention_buffers
 from .packing import coefficients, history, injected_projections, paged_kv, relative_bank
 
 
-def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated, sdpa, timing=False):
+def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated, sdpa, timing=False, contiguous=False):
     coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
     xy = [p.x | (p.y << 8) for p in physical]
@@ -35,7 +35,9 @@ def build(mesh, batch, full, x, coeff, raw, pos, pages, kv, out, profiles, gated
             tensors,
             cfg,
             runtime,
-            defines=([("INKLING_SDPA", "1")] if sdpa else []) + ([("INKLING_TIMING", "1")] if timing else []),
+            defines=([("INKLING_SDPA", "1")] if sdpa else [])
+            + ([("INKLING_TIMING", "1")] if timing else [])
+            + ([("INKLING_CHUNK", "1")] if contiguous else []),
         )
 
     return ttnn.ProgramDescriptor(
@@ -72,14 +74,15 @@ def stretch(g, w, p, full):
     g["context"][-1] = (v * prob[..., None]).sum(0)
 
 
-def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False):
+def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False, contiguous=False):
     g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True, map_location="cpu")
     w = checkpoint.layer(g["layer"], experts=None)
     full = "attn.k_sconv.static_w" in w
-    batch = len(tokens)
+    batch = 16 if contiguous else len(tokens)
+    active = len(tokens)
     print("probe", visit, "positions", tokens, flush=True)
     positions = torch.full((1, 16), -1, dtype=torch.int32)
-    positions[0, :batch] = torch.tensor(tokens)
+    positions[0, :active] = torch.tensor(tokens)
     if timing:
         stretch(g, w, tokens[0], full)
     width = (max(tokens) // 128 // 8 + 1) * 8
@@ -88,6 +91,9 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False):
         pages = torch.arange(width, dtype=torch.int32).expand(batch, -1).clone()
         pages[:, tokens[0] // 128] = torch.arange(batch) + width
         n_pages = width + batch
+    elif contiguous:
+        n_pages = width
+        pages = torch.arange(width, dtype=torch.int32).flip(0).view(1, width)
     else:
         n_pages = batch * width
         pages = torch.arange(n_pages, dtype=torch.int32).flip(0).view(batch, width)
@@ -104,16 +110,17 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False):
 
     x = upload([injected_projections(g, w, r, tokens) for r in range(4)], ttnn.float32, ttnn.TILE_LAYOUT)
     coeff = upload([coefficients(w, r) for r in range(4)])
-    rings = [history(g, r, tokens, pages, n_pages) for r in range(4)]
+    prefix = tokens[:1] if contiguous else tokens
+    rings = [history(g, r, prefix, pages, n_pages) for r in range(4)]
     raw = upload(rings)
     pos = upload(positions, ttnn.int32)
     table = upload(pages, ttnn.int32)
-    kv = upload([paged_kv(g, r, tokens, pages, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
+    kv = upload([paged_kv(g, r, prefix, pages, n_pages) for r in range(4)], layout=ttnn.TILE_LAYOUT)
     profiles = upload(relative_bank(w["attn.rel_logits_proj.proj"]), layout=ttnn.TILE_LAYOUT)
     gated = upload(torch.zeros(72 * 24, 32, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT)
     out = upload(torch.zeros(22 * batch, 128, dtype=torch.bfloat16))
     tensors = [x, coeff, raw, pos, table, kv, out, profiles, gated]
-    desc = build(mesh, batch, full, *tensors, sdpa)
+    desc = build(mesh, batch, full, *tensors, sdpa, contiguous=contiguous)
     ttnn.generic_op(tensors, desc)
     ttnn.synchronize_device(mesh)
 
@@ -130,15 +137,18 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False):
         ("v", 14, 2, 128),
         ("gate", 16, 6, 128),
     ]:
-        result = values[:, start : start + count, :, :width].permute(2, 0, 1, 3).reshape(batch, -1)
-        expected = g[name][tokens].reshape(batch, -1)
+        result = values[:, start : start + count, :active, :width].permute(2, 0, 1, 3).reshape(active, -1)
+        expected = g[name][tokens].reshape(active, -1)
         relative = ((result - expected).norm() / expected.norm()).item()
         gain = ((result * expected).sum() / expected.square().sum()).item()
         print(name, "relative", relative, "gain", gain, flush=True)
         assert relative < 0.015 and abs(gain - 1) < 0.006
     for u, p in enumerate(tokens):
-        physical = int(pages[u, p // 128])
+        physical = int(pages[0 if contiguous else u, p // 128])
         torch.testing.assert_close(cached[:, physical, :, p % 128], values[:, 12:16, u], atol=0, rtol=0)
+        if contiguous and u + 3 < active and tokens[u + 3] // 128 == p // 128:
+            # Validate each resident slot using its final writer.
+            continue
         for start, kind in [(0, "k"), (2, "v")]:
             actual = updated[:, physical, start : start + 2, (p % 128) % 3].reshape(-1)
             expected = g[kind + "_raw"][p].flatten()
@@ -147,7 +157,7 @@ def check(mesh, checkpoint, directory, visit, tokens, sdpa, timing=False):
     if sdpa:
         outputs = host(gated).view(4, 72, 24, 32, 32)
         torch.testing.assert_close(outputs, outputs[:, :1].expand_as(outputs), rtol=0, atol=0)
-        result = outputs[:, 0, :, :batch].permute(2, 0, 1, 3).reshape(batch, -1)
+        result = outputs[:, 0, :, :active].permute(2, 0, 1, 3).reshape(active, -1)
         expected = g["context"][tokens].flatten(1) * g["gate"][tokens]
         relative = ((result - expected).norm() / expected.norm()).item()
         gain = ((result * expected).sum() / expected.square().sum()).item()
@@ -166,6 +176,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sdpa", action="store_true")
     p.add_argument("--timing", action="store_true")
+    p.add_argument("--chunk", action="store_true")
     args = p.parse_args()
     sdpa = args.sdpa
     torch.set_num_threads(2)
@@ -175,6 +186,11 @@ def main():
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=33554432)
     try:
+        if args.chunk:
+            for visit in (0, 5, 18, 23, 47):
+                for p, n in ((0, 16), (123, 16), (255, 9), (511, 2)):
+                    check(mesh, checkpoint, directory, visit, list(range(p, p + n)), True, contiguous=True)
+            return
         if args.timing:
             for visit in (0, 5):
                 for batch in (1, 16):

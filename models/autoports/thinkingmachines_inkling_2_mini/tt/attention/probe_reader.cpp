@@ -3,6 +3,11 @@
 #include "sdpa_dm.hpp"
 
 void kernel_main() {
+#ifdef INKLING_CHUNK
+    constexpr bool contiguous = true;
+#else
+    constexpr bool contiguous = false;
+#endif
     constexpr auto a = TensorAccessorArgs<0>();
     constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
     constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
@@ -26,8 +31,10 @@ void kernel_main() {
     const auto kv = TensorAccessor(f, get_arg_val<uint32_t>(8));
     const auto profiles = TensorAccessor(g, get_arg_val<uint32_t>(9));
     ink::attn::Grid grid{worker, 10, 0};
-    ink::attn::prologue_read(grid, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), coeff, raw, pos, pages);
+    ink::attn::prologue_read(
+        grid, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), coeff, raw, pos, pages, contiguous);
 #ifdef INKLING_SDPA
-    ink::attn::sdpa_read(grid, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), pos, pages, kv, profiles);
+    ink::attn::sdpa_read(
+        grid, get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2), pos, pages, kv, profiles, contiguous);
 #endif
 }
