@@ -382,27 +382,13 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
 
     // setexp maps an infinite base to mantissa 1 with biased exponent 128, so the
     // mainline above evaluates 2**(128 * pow): pow(+inf, 0.5) came back as 2**64.
-    // IEEE takes the magnitude from the sign of pow alone, and keeps the sign of a
-    // -inf base only for an odd integer pow. A +-0 exponent keeps the mainline 1.
+    // IEEE takes the magnitude from the sign of pow alone. As for a zero base, the sign
+    // comes from y, which the negative-base branch set for an odd integer pow.
     v_if(sfpi::is_inf(base)) {
         v_if(abs_pow != 0.f) {
-            y = std::numeric_limits<float>::infinity();
+            y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
             v_and(pow < 0.f);
-            y = 0.0f;
-        }
-        v_endif;
-        v_if(base < 0.f) {
-            // In float32, any odd integer has an unbiased exponent from 0 to 23.
-            const sfpi::vInt exponent = sfpi::exexp(abs_pow);
-            v_if(exponent >= 0 && exponent <= 23) {
-                const sfpi::vInt ones_bit = sfpi::shft(sfpi::vInt(1), 23 - exponent, sfpi::ShiftMode::Logical);
-                const sfpi::vInt mantissa = sfpi::exman(abs_pow, sfpi::MantissaMode::ImplicitOne);
-                v_if((mantissa & (ones_bit | (ones_bit - 1))) == ones_bit) {
-                    y = sfpi::copysgn(y, sfpi::vFloat(-1.0f));
-                }
-                v_endif;
-            }
-            v_endif;
+            y = sfpi::copysgn(sfpi::vFloat(0.0f), y);
         }
         v_endif;
     }
