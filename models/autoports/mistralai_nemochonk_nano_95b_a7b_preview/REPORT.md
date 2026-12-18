@@ -48,6 +48,13 @@ Run started 2026-12-18T02:20:57Z, budget 60 h. Spec: [run_spec.json](run_spec.js
   (0.09%); host probe on the same prompts: min_p survivors median 2, p99 22, max 47, mass dropped when it bites at
   most 2.7% of the min_p mass. Raising the bound to 64 (covers every observed row) is in progress. Prefix caching
   with device grammar: PASS (text and tool-call turns identical warm vs cold, host share 0; job minp_prefix2). Known difference: on top-k ties vLLM keeps all tied tokens, ttnn.sampling exactly k.
+- **Kernel-config ring +64 KB** (worker_l1_size 1394752 in tt/common.open_mesh and serve.sh): with the default
+  69 KB ring the dispatcher cannot stage a large fused program's binaries (GDP role ~43 KB/core) while the previous
+  program runs; GDP mixer dispatch gap 15.5 -> 0.9 us, program 71.4 -> 56.9 us (+160 KB: no further gain).
+  Expected ~0.5 ms per decode step. Cost: 64 KB less usable L1 per core (prefill CB budget shrinks by the same).
+  The GDP agent is shrinking the role binaries; the ring goes back to stock only if the whole step shows no loss.
+- **L1 contract** (doc/DESIGN.md): decode residents in the top 320 KB of every core, prefill static CBs below it;
+  asserted in DecodeStep and in the prefill kernels' tests (reserve_decode_l1).
 - **Inactive decode rows** write their GDP update into a dummy state slot (max_slots), chosen per step on device
   from pos < 0, so paused sequences keep their state (framework agent's option (a): one extra slot, one tiny op).
 
