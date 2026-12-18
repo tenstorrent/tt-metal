@@ -128,6 +128,16 @@ shape of `fp_model/vstt/*.jsonl`, so `vstt_an.py` / `cmp67.py` read them; `vs_re
    2.8-3.3 us, 2D 4.8-5.6, 1D 7.3; tt-metal 2D 10.2, default linear 11.6-12.0; amm 2D at the 0.80 GHz floor 10.6 k
    cycles (own-clock ring stamps; `dispatch_terms_2d` 13.7 us vs 13.1 measured). Above the floor a TDP-limited op's split
    reads a smaller E (its 10-call trace's idle gaps raise its clock): tt-metal's l70_wo_p1k at 75 W reads E ~0. §2.25.
+9. **The instruction-cache layout floor (ICACHE, 2026-12-17, §2.60).** Blackhole runs every RISC's I$ without the
+   prefetcher and invalidates it at each launch, so each kernel's code is fetched from L1 line by line (>= 8 cycles a
+   16 B line): once per launch (cold, every RISC), and again every iteration of a loop larger than its RISC's cache
+   (NC and T1 512 B, B / T0 / T2 2 KiB). How many lines a call fetches depends on where the compiler puts the code, so an
+   unrelated code change (one `nop` outside every loop) moves a call: measured 0.1-0.2 % (1D, ROWS) and up to 0.5-0.7 %
+   (BANDS prepared calls, wstream's 2.1 KB loop) per call, on QB2 and the Galaxy, either direction. It is per launch and
+   line-granular, not removable by restructuring (a 1D B kernel whose loop fits its cache 5x still moves 0.1-0.2 %), and
+   not priced. It does not relax the bar (every pick <= tt); it sets the measurement protocol: ABBA with repeats and a
+   fresh process per arm, and a cell whose ratio lies within this floor of 1 is re-timed before it is called either way.
+   The systemic fix is the I$ prefetcher (a device setting; §2.60, §4 ICACHE-1).
 
 ## 1. Hardware constraints (hard rules)
 
@@ -8006,7 +8016,62 @@ DRAM-sharded output on QB2 / Galaxy geometry) clean fabric off and FABRIC_BIT=1;
   Five cells are above tt and stay on SPM2's list, not landed until <= tt on both: gemma4 decode gate_up and the QB2
   indexed gate_up, kolibri's indexed gate_up (decode, one column per core down K 2560-2816; the read-ahead depth was
   not it, QB2 290513), q36 decode B=8 and gemma4's dense prefill chunk on Galaxy (activation copies per column part:
-  an activation multicast is being built).
+  the multicast below).
+
+*SPM2 round 2: the weight read-ahead and the activation multicast.* (1) QB2 289656 / Galaxy 289675: gemma4's decode
+gate_up (b-sparse and indexed, 8 of 32 / 128 experts, K 2816, N 1408 bf8) and kolibri's (6 of 384, bf4) ran at 1.23-1.51
+of tt-metal. Both programs read one weight column per core down K. tt-metal keeps one 11-22 tile block in flight per
+core; amm_sp_in1rw kept two 4-5 tile blocks: 234 GB/s against tt's 332 GB/s on the same 33.7 MB. Little's law then
+puts the loaded round trip at ~1.6 us for both. The in1 reader-writer now issues blocks up to NSLOT - 1 ahead, whenever
+their slots are free. NSLOT = sparse_in1_slots, enough to keep Q_RD (48, the measured reads a reader keeps
+outstanding) requests in flight, between 3 and 15 (transaction ids). plan_sparse sizes it within the CB budget
+(AutomatmulSparse::in1_slots, at least the old 3). The price is unchanged: the model already priced the reader as
+streaming, and the deeper pipe makes that so. (2) Galaxy 289675: gemma4's dense prefill chunk (M 512, 32 experts, DRAM
+activation) was DRAM-bound by the activation copies, one per column part (s x 2.8 MB per item), at 1.016 of tt.
+AutomatmulSparse::mc multicasts the activation: each group's s column parts sit on one row segment (gx / s groups per
+row). The group's first core reads with mm2d_in0_sender (AMM_SPARSE without SKIP_MCAST: the row multicast, its
+link / prefetch rules unchanged). The other s - 1 run amm_sp_in0r.cpp: the same item list, tt-metal's receiver
+handshake, and the same replay rule for the resident activation. In plan_sparse it is a candidate for s > 1. Price: the
+activation's DRAM bytes / s; the sender's block max(read, loop + row multicast: C_LOOP0 + MC_COL_A + MC_COL_PKT per 16
+KB, measured). The audit is clean with the receivers (mask rows only); regular picks are unchanged.
+
+*SPM2 round 3 (Galaxy 290514, tree 8c2485a986c): the multicast and the forced-plan sweep.* Tests 73 / 73 (and under
+FABRIC_BIT=1), race clean on both NoCs (also FABRIC_BIT=1). The activation multicast takes gemma4's dense prefill chunk
+from 1.016 to 0.555 of tt; q36 prefill 0.355, glm down 0.695, glm gate_up 0.779. The decode cells' picks did not move
+(gemma4 decode gate_up 1.31, the QB2 indexed 1.50, kolibri 1.36, q36 decode B=8 1.12). The sweep (sp_sweep.py, debug
+hook SP_FORCE = pcn:G:ibw:res:mc:s1 over the five cells; 299 configs) shows that the resident activation is what those
+picks lacked: at the planner's own pcn / ibw, res 1 against res 0 runs gemma4 102.3 / 153.3 us, the indexed 102.3 /
+153.9, kolibri 43.1 / 63.4, q36 B=8 217 / 492. With an L1 activation, res does not change a single priced term (the
+in0 reads are not the bound), so the two price exactly the same and the tie kept the first candidate generated, res 0.
+plan_sparse now generates res 1 first, the measured preference at a tie (DESIGN 2.0 "Ties"); no price changes. Open:
+the sweep's faster configs are not the planner's picks (4 column parts x 8 groups: gemma4 93.5 us, the indexed 91.2,
+q36 B=8 176; 2 x 6 kolibri 35.2). In the model those differ from the picks by 0.01-1.4 % (all DRAM-bound at the same
+bytes), while the measured per-block time grows with ibw at res 0 (kolibri 43 / 63 / 97 / 112 us at ibw 2 / 5 / 10 /
+16): an in0 / in1 per-block mechanism the price lacks (to be measured: zone stamps on the in0 sender and the in1
+reader-writer).
+
+*SPM2 round 4 (QB2 exabox 290861, tree 81e5570cfb1 = res-first picks + the multicast, on origin 15ebc79cb88):* tests
+73 / 73, race clean on both NoCs (planted check counted). All 18 ABBA cells are at or below ttnn.sparse_matmul's best:
+gemma4 decode gate_up 0.830, the QB2 indexed 0.958, kolibri 0.922, q36 decode B=8 0.458, gemma4 dense prefill 0.474;
+the others 0.36-0.85. The QB2 sweep keeps the 4 x 8 class 2-20 % ahead of the picks: gemma4 93.5 us (pick 97.6), the
+indexed 91.3 (97.2), kolibri 34.9 (43.5), q36 B=8 174.7 (200.8).
+Zones (sp_zcap.py, pick vs forced 4 x 8 / 2 x 6), per K block. The pick (one weight column per core, 4-tile blocks,
+176 blocks a core) is bound by its in1 reader-writer's loop at ~650 cycles a block: SP_ISS 291 (73 a tile), the landing
+wait SP_RD 111, the slot wait 46, the rest the loop and the writes. The pack thread's per-block C_PACK is 363 (one
+L1-accumulated tile). The 4 x 8 programs' readers mostly wait for landings (SP_RD 464-712 a block): DRAM-bound.
+Pricing the reader's loop from these zones (73 a tile, 361 a block) does not reproduce the ranking: it moves the picks
+to larger blocks (ibw 8), which the sweeps measured slower (gemma4 Galaxy 115 against 102 us). The measured cost of a
+one-column core grows with the tiles it reads from one bank per block (Nt = 32: every tile of a column is in one bank;
+Nt = 44: in two). That points at the GDDR side: row activations serialised in one bank, invisible to the channel-rate
+DRAM term. Pricing it needs the controller's address map (the Rambus GDDR6 controller documents), not done. The picks
+stay res-first, and the price is unchanged.
+**Open (2026-12-18; a separate agent builds the GDDR bank-level model, which affects every DRAM price):** the 4 x 8 gap
+(2-20 % below the picks, all cells already <= tt) and the bank / row-serialisation hypothesis. Evidence, per sweep row:
+the most tiles a core reads from one bank within a K block (the interleaved page (e Kt + k) Nt + n sits in bank page mod
+8; scratchpad spm/res/bank_per_block.txt). Kolibri (Nt 32: a column in one bank), res 1, Galaxy, pcn 1: 2 / 5 / 10 / 16
+tiles a bank -> 39.5 / 43.1 / 63.2 / 71.9 us; pcn 4 -> 35.3 / 36.2 / 44.9 / 52.8. gemma4 decode (Nt 44: a column over
+two banks), pcn 1 / 2 / 4 at 2 tiles a bank: 102.3 / 96.0 / 93.5 us; at 6: 122.5 / 122.6 / 97.9. QB2 orders the same.
+Zones and sweeps: exabox out_290861 (prof_<label>, zcap.jsonl, sweep.jsonl) and out_290514 (sweep.jsonl).
 
 *tt-metal hang (SPM2, exabox 289366):* ttnn.sparse_matmul with indices and a's outer batches > 1 (e.g. a [1, 2, 32, K],
 3 ids) hangs: its in0 sender multicasts batchA x k batches, its compute loops num_active = k (sparse factory
@@ -12349,6 +12414,260 @@ tt-metal), tt-metal runs the same extra op itself, or "open" (tt-metal reads it 
   the L1S conversion route above M = 256 where no native 2D plan fits, and block-float outputs in 8x32 tiles.
   None of them has a call site in models/ (grep 2026-12-17).
 
+### 2.60 The instruction cache: the layout effect measured and attributed; a prefetcher hook, off (ICACHE, 2026-12-17)
+
+Branch `tcheda/automatmul-icache2` lands this record and the prefetcher hook (off by default) only. The kernel
+restructures below were measured on `tcheda/automatmul-icache` (84fec72b672) and are not landed. Tools: `scratchpad/icache/` (`icloops.py`: natural loops of a kernel ELF and their
+I$ working set; `mock/`: mock-device JIT of the KRN7 cells, `mock_cmp.py` = cmp4r.py's case building without timing;
+`dev/`: the device job `ic.sbatch` / `icab.sh`, arms new / old / new+nop / old+nop; `tools/ab_ic.py`).
+
+**Mechanism (FIT-1b, §2.48).** Instruction cache per RISC (tt-isa-documentation InstructionCache.md, WH and BH):
+RISCV B 2 KiB, T0 2 KiB, **T1 512 B**, T2 2 KiB, **NC 512 B**. Blackhole has no NCRISC IRAM (bh_hal.cpp) and the
+prefetcher is off (tt-metal sets RISC_PREFETCH_CTRL for Wormhole only; not changed here: a device setting). A loop whose
+executed code exceeds its RISC's cache is refetched from L1 every iteration (>= 8 cycles a 16 B line), and how many lines
+miss depends on where the compiler puts them: the +-0.4 % layout lottery of FIT-1b.
+
+**Measure.** `icloops.py` builds the CFG of each mock-JIT ELF (`objdump -dl`), takes every natural loop (back edge
+u -> h: the blocks reachable from h that reach u without passing h), and counts the distinct 16 B lines of its body
+plus the lines of every function it calls (cold callees and their call stubs excluded: functions named *cold* or in
+.text.unlikely). Every conditional path inside the loop counts, so it is an upper bound on the executed path per
+iteration. Fits = working set <= the RISC's cache.
+
+**Inventory, head b10086ad493 (16 KRN7 cells x in place / prepared, fabric off; largest loop per ELF, bytes):**
+
+| kernel | RISC (I$) | head | 84fec72b672 (not landed) |
+|---|---|---|---|
+| in0r_il (1D il receiver) block loop | NC (512) | 540-608 | 460-500 |
+| amm_out_r1 subblock loop (every 1D writer) | NC (512) | 1184-1280 | 592-624 |
+| in0r_wr / tt_mm2d_in0_receiver block loop | NC (512) | 148-160 | unchanged |
+| in0s_wr (amm in0 sender; mm2d_in0_sender.cpp) | NC (512) | 864-1120 a block | unchanged |
+| in0s_tt_wr (tt in0 sender) | NC (512) | 636-672 a block | unchanged |
+| mm2d_in0_sender (2D) | NC (512) | 1808 | unchanged |
+| wstream (BANDS) | NC (512) | 2112 | unchanged |
+| wdist (ROWS) | NC (512) | 832 | unchanged |
+| compute.cpp (BANDS / ROWS) | T1 (512) | 768-848 | unchanged |
+| mm2d_compute (1D / 2D) | T1 (512) | 1104-2064 | unchanged |
+| mm2d_compute | T0 (2048) | 1664-2864 | unchanged |
+| astream_out (BANDS / ROWS) | B (2048) | 1968-2320 | unchanged |
+| mm2d_in1_sender_writer, mm2d_in1_receiver_writer, in0d_rd | B (2048) | <= 1056 | fits |
+| compute.cpp T0 / T2, mm2d_compute T2 | 2048 | <= 1808 | fits |
+
+Under the fabric bit (AMM_DEBUG FABRIC_BIT=1, the AMM_RD1 kernels): the 1D senders become in0d_mc (304-336, fits) /
+in0d_rd (B, fits); in0r_il's loop is 500-608 (DRAM weights 528-608: two read commands per bf8 tile and the accessor's
+bank math; an L1 weight 500); the rest as above.
+
+**Restructures tried (84fec72b672; the same NoC calls, VCs, doors and order; not landed: they trade cells, below).**
+- in0r_il.cpp: the receiver loop is its own out-of-line function (the writer is no longer inlined into the same
+  function and its code no longer sits between the loop's lines); order 0 is one loop per role (a core with a cross bank
+  runs the reads; a core without one has no per-block test); the TRB8 cross read visits only the matching r (no test per
+  r); the cross read's L1 destination by increments. Under AMM_RD1 an L1 weight's cross reads go whole
+  (`amm_read<false>`: they are not DRAM reads); DRAM reads stay split (amm_dram_read).
+- amm_out_r1.h: out of line (noinline); the fence-early issue (last subblock) and the padded pops are cold helpers;
+  one flat subblock loop (row-major, the same waits / writes / fences / flushes / pops in the same order as the two nested
+  loops: every core has nsbw >= 1, mode1d_program's cdiv(last_bw, sw)).
+- amm_rd1.h amm_dram_read: one noc_async_read call site (the same <= AMM_RD1_MAX commands in the same order).
+- Tried and rejected (mock ELFs): -Os on the 1D kernels (NoC helpers outlined, working sets grow: in0s_wr 864 -> 944);
+  the writer's page writes in a noinline helper (592 -> 784: prologue + spills); the cross read in a noinline lambda
+  (464 -> 560-720); bank / offset counters in the writer (592 -> 656); the DRAM cross-tile address by a stride from the
+  accessor (fabric on 592 -> 552, fabric off 464 -> 480; dropped).
+
+**What does not fit, and why.**
+- The in0 senders. Per block they issue the activation pages (per-page bank lookup and a read command), a 2-packet
+  linked multicast write, a flag multicast and the CB handshakes, all inline NoC command sequences: 650-1100 B. The
+  stateful API (*_set_state / *_with_state, approved 2026-12-17) has no multicast form (its writes are unicast), so the
+  multicast write and flag cannot use it, and raw command-buffer writes are not allowed. Held unless the probe shows
+  them moving.
+- The writer subblock loop (592-624 B): the inline posted write, its fence bookkeeping (last / land / vc / mask per
+  page), the CB wait / pop and spills; the restructures above made it larger. It runs once per output subblock (decode:
+  1-2 times per call), not per K block.
+- in0r_il under the fabric bit (DRAM weights 528-608 B).
+- BANDS / ROWS / 2D NCRISC, BRISC astream_out, TRISC compute (LLK-inlined math / unpack code): scoped by evidence (the
+  probe below): restructure the ones whose timing moves with layout.
+
+**Offline gates (of 84fec72b672).** krn audit (fp_model/krn build.sh + summ.py) over the 830 runs: fabric off 858 programs, fabric=1 857;
+doors OK in both, 0 exposed, 0 build failures (kernel-only change: the program descriptors are unchanged). Mock-JIT
+builds of every KRN7 cell, both variants, fabric off and on, compile (-Werror). 830 / 332 pick diff and the 551 / 547
+accuracy: unchanged (no C++ change).
+
+**Device (template v2, one tree b10086ad493, kernels per arm through AMM_KERNEL_DIR): QB2 290779, Galaxy 290780.**
+Race on new (bands d1 il d2 rows, 100 k producer calls each, both consumer NoCs, planted check), again under the fabric
+bit; io on new; ABBA over n0 (new) / b0 (head) / n4 (new + one `nop` at every kernel_main's top) / b4 (head + nop),
+tags a, c in that order and b, d reversed, every KRN7 cell in place and prepared. Pass: n0 / b0 not slower beyond noise,
+n4 / n0 within noise (the layout lottery gone where the loops fit); b4 / b0 per mode is the probe of the kernels left
+over the cache.
+**Results (2026-12-17).** Safety, both platforms: race 0 bad words (5 cases x 100 k, both consumer NoCs, planted check
+1), also under FABRIC_BIT=1; io 610 passed, 2 skipped; resets served. Ratios: mean over tags a-d (per-tag in
+`out_290779/`, `out_290780/` via tools/ab_ic.py); noise reference (289399) 0.9994-1.0008.
+
+| cell / variant | QB2 new/old | QB2 new+nop/new | QB2 old+nop/old | Galaxy new/old | Galaxy new+nop/new | Galaxy old+nop/old |
+|---|---|---|---|---|---|---|
+| tra_m32 in place | **0.9960** | 1.0003 | **1.0043** | 1.0009 | 0.9982 (noisy) | 0.9971 (noisy) |
+| wl1_m32 in place | **0.9978** | 1.0003 | 1.0005 | **1.0030** | 0.9999 | 1.0008 |
+| il_q27_inproj_m128 in place | 0.9988 | 1.0007 | 0.9993 | 0.9995 | 1.0005 | 0.9995 |
+| sub84_m32 in place | 0.9992 | 1.0004 | 1.0002 | 0.9996 | 1.0002 | 1.0003 |
+| sub86o_m32 in place | **1.0014** | **1.0015** | 1.0003 | **1.0021** | **1.0011** | 1.0005 |
+| wl1ws_m32 in place | **1.0031** (noisy) | 1.0022 (noisy) | 1.0014 | 0.9992 (noisy) | 0.9992 | 0.9985 (noisy) |
+| tra_m32 prep | 1.0025 (noisy) | 0.9990 | 0.9995 | 0.9990 (noisy) | 1.0017 | 0.9990 |
+| th16_bf8_m32 prep (BANDS) | 0.9999 | **1.0057** | **1.0061** | 1.0004 | **1.0054** | **1.0052** |
+| th16_bf4_m16 prep | 1.0002 | **1.0053** | **1.0067** | 1.0000 | **1.0052** | **1.0044** |
+| th16_bf16_m16 prep | 1.0001 | **1.0035** | **1.0033** | 0.9998 | **1.0041** | **1.0046** |
+| l70_wo prep | 1.0001 | **1.0011** | **1.0014** | 0.9996 | **1.0013** | **1.0010** |
+| wl1_m32 prep (BANDS) | 1.0000 | **1.0012** | **1.0012** | 0.9996 | **1.0011** | 1.0008 |
+| qsa_kv_m4096 prep (ROWS) | 0.9997 | **1.0036** | **1.0035** | 0.9999 | 1.0001 | 0.9999 |
+| every other cell / variant (BANDS in place, l70_qkv, l70_ff1, dt_up, trb, dt_dn m1024 2D, il_q27 prep, sub84 prep, sub86o prep) | 0.9992-1.0005 | 0.9981-1.0008 | 0.9986-1.0009 | 0.9993-1.0003 | 0.9981-1.0006 | 0.9985-1.0003 |
+
+- The fitted loops remove tra_m32 in place's lottery (QB2 old +0.43 % with a nop, new +0.03 %) and FIT-1b's wl1_m32
+  +0.25 % on QB2.
+- **Not landed:** it fails "no cell slower". sub86o in place is slower on both platforms (+0.14 % / +0.21 %) and still
+  moves with a nop; wl1_m32 in place is +0.30 % on the Galaxy. The 1D programs keep loops over their caches (the tt / amm
+  in0 senders 650-1100 B on NC, mm2d_compute's TRISC1 loops 1.1-2 KB), whose layout this change shifted.
+- BANDS prepared calls are layout-sensitive by up to 0.5-0.7 % on both platforms (old and new alike), the in-place BANDS
+  calls with the same wstream / compute binaries are not: the kernels that differ are astream_out's variant and wstream's
+  runtime path (the piece loop for strips, the fast-row loop in place).
+
+**Attribution (QB2 291143: the new kernels with one `nop` in one RISC group's kernel_main only, ratio to new):**
+
+| cell / variant | NC nop | B nop | TRISC nop |
+|---|---|---|---|
+| th16_bf4_m16 prep (BANDS) | **1.0022** | 1.0004 | 1.0001 |
+| th16_bf8_m32 prep | **1.0010** | 1.0000 | 1.0001 |
+| l70_wo in place | **1.0018** | 0.9998 | 1.0000 |
+| qsa_kv_m4096 prep (ROWS) | 0.9996 | **1.0033** | 0.9996 |
+| tra_m32 in place (1D) | 1.0002 | **1.0021** | 1.0001 |
+| sub86o_m32 in place (1D) | 1.0000 | **1.0010** | 1.0001 |
+| wl1ws in place, tra / sub86o / wl1ws prep, th16 in place, qsa in place | 0.9996-1.0005 | 0.9996-1.0005 | 0.9996-1.0004 |
+
+- TRISC code (the LLK-inlined compute loops, 0.8-2 KB on T1) does not move any cell: measured-stable.
+- BANDS: wstream (NC, 2.1 KB loop). ROWS: astream_out (B, 1.97-2.3 KB against 2 KiB).
+- 1D: the B kernel mm2d_in1_sender_writer moves tra / sub86o by 0.1-0.2 % although its per-block loop is 300-400 B
+  against B's 2 KiB cache. That part is not loop overflow: the firmware invalidates every I$ at each launch and, with the
+  prefetcher off, each kernel's code is fetched cold line by line (>= 8 cycles a 16 B line, 2-4 KB of text a RISC); a
+  4 B shift changes how many lines the critical path's first pass touches (20-40 cycles a call here). Fitting loops
+  removes the per-iteration refetch (tra in place: all-kernel nop +0.43 % on the head, +0.03 % here), not the per-launch
+  cold fetch. The systemic fix for both is the I$ prefetcher.
+
+**The prefetcher (findings 2026-12-17; not run: a device configuration change, needs the user's approval).**
+RISC_PREFETCH_CTRL = Tensix backend config word 208 (BH cfg_defines.h: Enable_Trisc bits 0-2, Enable_Brisc 3,
+Enable_NocRisc 4, Max_Req_Count 5-12, BH uses its low 4 bits; limit addresses *_END_PC words 207 and before, 0 = none);
+one register per core for its five RISCs; resets to 0. tt-metal sets it for Wormhole only (tt-metal #64093,
+2fbf9526995: BRISC firmware writes the HAL's default_risc_prefetch_ctrl() = 0x8F once at boot; BH returns nullopt, so it
+stays off; skipped under ttsim; WH pgm_dispatch -2.3 / -2.7 %). The documented hazard is the invalidation order
+(speculative fetches can refill stale lines if new code is written to L1 after the invalidate); the firmware's per-launch
+invalidate follows the kernel load. RISCV NC cannot reach the backend configuration; RISCV B can. Staged, off by
+default: `kernels/amm_icpf.h` (every B kernel: RISC_PREFETCH_CTRL = AMM_IC_PREFETCH at kernel_main entry, 0 at exit;
+compiled only when an A / B arm's kernel dir defines AMM_IC_PREFETCH; the default build's instruction streams are
+unchanged, 78 mock ELFs). Job prepared (`/data/tcheda/ibwx/scripts_ic3`: new, new + prefetch 0x9F, and the +nop probe of
+each; race, io, ABBA), not submitted.
+
+**wstream / astream_out below their caches (tried 2026-12-18, not landed).** wstream instantiated per mode (fast rows /
+piece loop x forwarding x row-strided), the round's piece bounds hoisted, the contiguous strip's piece walk in closed
+form, the rare packet-size set_state a cold helper (`scratchpad/icache/wstream_wip.patch`): the strip instance 620-750 B,
+fast rows 490-550 B, forwarding 750-1300 B (head: one 2.1 KB loop), text 3.6 -> 8.7 KB; the compiler interleaves the
+instances, and one function per instance was larger (1.4-1.6 KB, closure indirections). astream_out with one read-ahead
+copy: 2.08-2.18 KB (head 2.0-2.3 KB). Neither reaches its cache without rewriting the reader's slot / credit / forward
+state machine, and the cold-fetch part would stay.
+
+**The margin against the layout floor (BANDS cells; amm / tt).** The device-measured BANDS cells of 2026-12-17 (KRN7
+job F, QB2 288489, sustained, tt = the strongest tt config of cmp4r) sit far from tt: th16_bf8 / bf4 / bf16 0.72-0.74
+(in place and prepared), l70_wo 0.75 / 0.76, l70_qkv 0.71 / 0.74, dt_up_bf16_bf4 0.75 / 0.78, wl1 / wl1ws prepared
+0.88 / 0.80, trb prepared 0.84, qsa_kv (ROWS) 0.75. The 11-27 release sweep (release_2026-11-27/data, tt main 21a3626)
+has BANDS points within +-0.5 % of tt, all at the DRAM floor (both sides streaming the weight; re-timed per §0.1 item 9):
+QB2 p01t01 ff1_70b_tp8 L1 M 1 / 8 / 32 1.0002-1.0005 (P 0.9996-0.9999), qkv4k L1 1.0044-1.0057, bf16_hifi2 L1 0.9968,
+ff2_70b_tp8 L1 0.9949-0.9951; QB2 p04t04 ff1_8b L1 1.0096-1.0101, DRAM 0.9887-0.9901; Galaxy ff1_8b DRAM 0.997-1.001,
+g_lmh 1.002-1.010, qkv4k L1 0.996-0.997, gdn_inproj L1 0.994-0.995, ff1 / ff2_70b_tp8 L1 0.994-0.997, bf16_hifi2 L1
+0.994-0.995. Those are pre-KRN / pre-NAT trees; REL's Phase A on 087797f1427 is the current sweep.
+
+**Decision (coordinator, 2026-12-18).** Land the record and the hook (off). The layout effect is a known noise floor of
+the measurement (§0.1 item 9: it sets the protocol, not the bar). The systemic fix is the prefetcher; its A / B is staged (`/data/tcheda/ibwx/scripts_ic3`)
+and waits for the user's approval (a device configuration change).
+
+### 2.61 Straddled banks' block boundary priced; the offline harness's die mode; PLN-4 / PLN-5 / PLN2-1 evidence (PLN3, 2026-12-18)
+
+Branch `tcheda/automatmul-pln3` (on f1efe3909e4, merged with 6a78eae02aa). Offline harness `scratchpad/pln3/h`; device
+exabox **291303** (QB2 qb2-120-p03t06 dies 0-3: 0x1fdf 7 west, 0x27ff, 0x1bff, 0x1ffb) and **291302** (Galaxy
+bh-glx-110-a09u08 dies 10 (0x3ffb) and 0); tree pln3_f1efe3909e4 (= tcheda/automatmul f1efe, fresh clone, gated build,
+-Werror); template v2 (pln3_ibw15w.sbatch = PLN2's), reset first, end reset served, host reset on exit. Every amm arm a
+forced config (AMM_1D_*), ABBA; zones `pln3_zones.py` = PLN2's + the strip read's S_ISS / S_BAR (block issue / landed);
+scripts `scratchpad/pln3/job/scripts`, outputs `scratchpad/pln3/dev/out_29130{2,3}`, tools `scratchpad/pln3/tools`
+(ab.py, sz.py, bank.py). PCC 0.999965 every arm.
+
+**The offline harness ran in die mode since HRV2 (process note).** PLN2's harness (`scratchpad/pln2/h/pharn.cpp`, used
+for every PLN2 gate since its HRV2 merge b80cbb15745, and copied here) built `WeightLayout::phys_x` from each case's die
+columns (the pre-HRV2 probe), while the op plans on `hw::model_columns` on every die (§2.53). So the PLN2 numbers in
+§2.54 from the HRV2 merge on (830 / 498 per-die moves, prices, accuracy) are die-mode numbers. The harness now takes
+HRV2's probe by default (as `scratchpad/r2d2/h/pharn.cpp`: the column model, the readers' east anchor at
+model_east_anchor, the die's columns as die_phys_x for the guard; `die=1` the old probe). In model mode the QB2 dies plan
+identically (0 of 664 suite cells differ between qb2 and d1-d3). The apparent "die 0 picks sub84_m32 prep pcn 3 ibw 8
+near" was die mode (d0's 7-west columns); the op picks pcn 2 ibw 8 1x2 tt near on every die (13.394), measured 14.37 /
+13.09 us on d0 / d1 against tt-metal's 17.69-17.73 / 14.17 (289343): under tt, no release-bar question.
+
+**Landed: a straddled bank's strip block boundary.** A pcn that is not a multiple of the strip width puts a slice over two
+strips of different banks (sub84_m32 prep pcn 3: every one of its 22 slices reads 2 + 1 or 1 + 2 tiles from two banks;
+prepare_weight's strips are 2 tiles wide at N 2048). Such a reader lands its block at the later of its two doors and,
+with the strip read's two slots (no read-ahead: block k + 1 issued after k's barrier), issues the next block only then.
+A door whose every reader straddles therefore has no reader that re-issues while it still serves block k: between its
+blocks it waits one strip read's latency from the block's start (L_RD_IN1: the next block's issue to its first request,
+the request's trip, the first response's trip and barrier). A door with one reader of its own keeps busy across the
+boundary (that reader re-issues as soon as its own block lands; tra_m32's zones: a bank's readers land block 0 over
+1.6-4.8 k cycles and the first re-issues at once). Price (cost1d `straddled_banks`, `ch_time_us(..., strad)`, the strip
+chain's W1): the period is at least the busiest straddled bank's door time + L1. From the slices and strip segments only
+(no die geometry, no constant). Debug hook 1D_STRAD=0: off (A / B only).
+- Measured (291303, us): pcn 3 ibw 8 tt near 16.651 / 16.650 (d0), 14.705 / 14.703 (d1); pcn 2 ibw 8 1x2 tt near 14.369 /
+  14.370, 13.090 / 13.086; amm near 14.58 / 12.90. Priced before / after at 1.35 GHz: model columns 13.401 / 15.817;
+  d0's columns 14.371 / 16.931; d1's 13.393 / 15.782 (pcn 2 13.174 / 15.101 / 13.174, unchanged). The pcn 3 price was
+  12-16 % light (it was die 0's die-mode pick); now 1.6 % over on d0, 7 % over on d1, pcn 2 picked on every die by 2.4 k
+  cycles.
+- Offline against 6a78eae02aa (model mode): 332 / 498 / fabric on: **0 picks, 0 prices move** (no suite pick is a
+  straddled layout); planning max 73 ms warm; determinism bit-identical (3 reps on fresh threads, fabric on, vs the suite
+  run). Accuracy (551): model mode stamped -0.010 / 0.065 -> -0.009 / 0.064, solved +0.004 / 0.055 (same); die mode
+  stamped -0.008 / 0.065 -> -0.008 / 0.064, solved +0.005 / 0.056 (same); the one record that moves is qb2 sub84_m32 prep
+  pcn 3 (sust 15.685): model -0.140 -> +0.008. No pick moves, so every built program is the base's (audit as 6a78eae02aa);
+  no device ABBA needed (the forced pcn 3 / pcn 2 pair above is the mechanism's check).
+
+**PLN2-1 (1D_KGRID) in model mode, measured.** Moves on f1efe: glx sub86o prep amm near -> tt near (a tie: with 1D_KGRID
+amm and tt near price the same at every clock; the base's amm lead was the grid saw near 1.275 GHz), glx tra_m32 prep
+pcn 1 -> pcn 2 1x2 ibw 16 (fabric off and on), glx il_q27_inproj prep fabric on ibw 32 -> 16 (290746: 0.979). The qb2
+sub86o fabric move of §2.54 was die mode. 291302 (us, new / old): glx sub86o tt / amm near d10 13.086 / 13.082 vs 13.155
+/ 13.169 (0.994), d0 13.269 / 13.281 vs 13.277 / 13.266 (1.000); tt-metal 14.37 / 14.70. glx tra_m32 pcn 2 / pcn 1 d10
+13.700 / 13.692 vs 13.645 / 13.635 (1.004), d0 13.985 / 13.981 vs 13.577 / 13.580 (1.030); tt-metal 14.25 / 16.02. **Still
+held**: tra_m32's move is slower on both Galaxy dies (and 290746: 1.013). Its cause is in two parts:
+- the clock solve: the 75 W Galaxy contour solves pcn 1 (64 cores) at 1.324 GHz and pcn 2 at 1.344, where the device
+  stamps 1.346 / 1.3475 (neither throttled; busy 323.9 k vs 299.9 k core-cycles puts pcn 1 just past the contour's 16-core
+  point). At the stamped clocks 1D_KGRID prices pcn 1 13.747 < pcn 2 13.788; at every pinned clock 1.0-1.35 GHz pcn 1
+  wins with 1D_KGRID on or off. (The accuracy set's clock term, +1.2 % on Galaxy, is the same bias: CAL's.)
+- the in-situ door rate (below): pcn 2 ibw 16 1x2 near runs 0-3 % slower than pcn 1, harvest-dependent (QB2 d0 13.98
+  vs 13.66, d1 13.69 vs 13.70; Galaxy d0 +3.0 %, d10 +0.4 %), which the door model does not see.
+
+**PLN-5 evidence: the near amm / tt order is door-service noise.** sub86o prep 2/8 1x2 near, amm vs tt (us): QB2 d0
+13.30 / 13.29, d1 13.26 / 13.16, d2 13.09 / 13.02, d3 13.09 / 13.02; Galaxy d10 13.16 / 13.08, d0 13.27 / 13.28; sub84
+near Galaxy d10 12.95 / 13.07 (290747 FIT2: 12.94 / 13.06), QB2 d0 14.58 / 14.37, d1 12.90 / 13.09. Neither sender wins
+consistently (-1.0 .. +1.5 %, by die). The zones: the tt sender's chain (read, then multicast: 0.91-0.98 of the strip
+period on these layouts) never gates compute (C_WAIT0 ~ 0.02 k cycles every block, both senders); each bank's last
+landing moves by up to ~1 k cycles between consecutive profiled calls and the slowest bank changes. The model pricing
+them equal (and the tie preferring tt) is right; no sender mechanism to add. Galaxy sub86o blind amm: d10 12.687, d0
+17.497 (FIT2's harvest margin's case, §2.48).
+
+**The in-situ door rate (open, §4 PLN3-1).** tra_m32 QB2 d0 zones (pcn 1 ibw 16 and pcn 2 ibw 16 1x2 near; per bank,
+`tools/bank.py` with the layout's flows): the banks' doors move their 4 blocks (557 KB each) in 13.9-15.1 k cycles from
+the first issue (pcn 1) and 12.5-14.6 k (pcn 2): the slowest at about 80 % of the channel rate (11.9 k) where
+door_kresp's factors price 89 %
+(3.1-3.36 k cycles a block); the slowest banks (pcn 2: b0) are not the ones door_kresp ranks highest (b3 / b7; b7 is the
+fastest on the device). Part of it is the harvest: the op places on the column model and d0's physical columns differ,
+so the routes the doors share are not the modelled ones. Both read phases end 2-2.4 k cycles after the model's while the
+tails (last block's compute + writer) are 1 k shorter than priced (pcn 1: 2.0 k, pcn 2: 2.7 k measured).
+
+**PLN-4: the tile-read trb's row order (not landed).** The zones' strict y 8 -> y 2 order at both door columns: a block's
+reads all go to one door column (banks (k ibw + r) % 8), and the column's four doors share its +y request chain (NTP's
+column queue, §2.30). The chain backs up from the doors through every merge, so who advances is set where the rows merge
+onto it, not at each door: each merge router's round robin gives its own row 1/2 and the through traffic 1/2, and the
+readers' rows merge in order y 2 .. 8 before the y 8 -> 9 link every row's traffic passes (a reader's requests leave its
+NIU in order, so one waiting request holds its later ones for the other doors). Galaxy g3_4 agrees where it differs: its
+row y 2 has 3 readers and lands before y 3 / y 4. Prototype `scratchpad/pln3/py/colpri.py` (per column a fluid at 4
+doors x the channel rate x door_hol_frac(4), rows by merge order, the stock reader's chains): QB2 pcn 3 ibw 4 55.5 us
+(merges' round robin; strict priority 54.3; first come first served 37.3) vs 50.8 measured; Galaxy 54.2 vs 54.92; pcn 14
+ibw 4 95 vs 50.0 (16 readers in 2 rows, issue-bound, the column not backed up). Open: the column's rate under the stock
+reader's bursts (b, b, b, b + 1 .. per reader) and the in-row merges.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -12479,20 +12798,23 @@ Each row gives the measured reason. "Off" means the code is still in the tree be
   queue capacity at the served rate and its feasibility bound over a 25 MHz grid. The strip doors' saw between grid
   points found with it: PLN2-1 (held).
 - **PLN-4: the tile-read trb at ibw < 8 (open; FIT-2, §2.46; zones PLN2 §2.54).** Priced 41.11 / 42.79 us (QB2 pcn 14 /
-  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The stamps: the in0 window (nslot0 = 2, as priced) gates the blocks in
-  groups; inside a group the blocks alternate door columns and overlap; the rows are served nearest-first per door (a
-  different row order at each bank's door). Missing: a per-door, per-row service order inside the window (the per-column
-  il_starve over-prices 16-22 %). No release pick or accuracy record is affected.
-- **PLN-5: the sub-device cells' door coupling (open).** sub84_m32 / sub86o_m32 prep (sub-device [0,0]-[7,3] /
-  [2,2]-[9,7]): with door_kresp's closed form the near layout prices 2.4 % over blind and the tt / amm senders tie, but
-  the device runs near / amm 0.5-1.8 % faster (§2.50, 289411 / 289412). The sub-device rectangle concentrates the doors'
-  responses (NAT-4's converging links) in a way the stationary pair model with competitors at their channel share
-  over-weights. Next: per-door stamps on the sub-device (HRV2's sub-device run 289344 has the cells).
+  pcn 3, ibw 4), measured 50.0 / 50.8 (290745). The row order is found (PLN3, §2.61): the door column's +y request chain
+  admits rows by their merge position (y 8 first at every door of either column), not by hops to each door. Missing: the
+  column's rate under the stock reader's per-door bursts and the in-row merges (prototype 55.5 / 54.2 us vs 50.8 / 54.9;
+  pcn 14 not covered). No release pick or accuracy record is affected.
+- **PLN-5: the sub-device cells' door coupling.** CLOSED as a sender question (PLN3, §2.61): near amm vs tt has no
+  consistent order (-1.0 .. +1.5 % by die on QB2 and Galaxy; the tt chain never gates compute); the model's tie is right.
+  The coupled near layouts' door rate itself is PLN3-1.
+- **PLN3-1: the strip doors' in-situ rate (open).** tra_m32 QB2 d0 zones: about 80 % of the channel rate per bank where
+  door_kresp prices about 89 %, and a different slowest bank; pcn 2 ibw 16 1x2 near 0-3 % slower than pcn 1 by die (the
+  op's placement on the column model routes differently on a 7-west die). Next: per-bank stamps on a die whose columns
+  are the model's, and door_kresp's pair draw against the measured landing order.
 - **PLN2-1: the 1D strip door factor saws between kresp_clock's 0.1 GHz grid points (open; fix held).** Up to +7 % in
-  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1: the grid point below's factor, capped by the
-  grid point above's door time) is monotone at every clock but moves Galaxy tra_m32 prep to pcn 2 1x2, 1.3 % slower on
-  290746 (the coupled near layout's door factor is light there, PLN-5's side), and glx sub86o prep (unmeasured). Land it
-  with PLN-5's coupled-door fix, re-measuring both.
+  cycles at each half step as the clock falls (§2.54). The fix (1D_KGRID=1) is monotone at every clock; in model mode it
+  moves glx sub86o prep amm -> tt near (measured 0.994 / 1.000), glx il_q27_inproj fabric on (0.979) and glx tra_m32
+  prep pcn 1 -> pcn 2 1x2, 0.4-3.0 % slower (291302) and 1.3 % (290746). The tra move is the Galaxy clock solve (pcn 1
+  solved 1.324 vs 1.346 stamped; at the stamped or any pinned clock 1D_KGRID keeps pcn 1) plus PLN3-1; held until one of
+  the two is priced.
 - **PLN-2: the fused bias read itself was unpriced in 2D / 1D / GATHER.** CLOSED (PLN2, §2.54): priced from its data
   movement in all three; hidden behind the last block on every suite cell (no price moves).
 - **PF-1: 2D fp32 ibw 4, the absolute time and the prefetch loss (open; not release-blocking: the pick side is
@@ -14409,6 +14731,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   QB2's P 3 plan (four senders, 20.77 vs 23.43 us at 1.344 GHz); then an ABBA of the hook's 127 moves on L1-sharded
   decode calls (GATHER variants) before it goes on.
 
+- **ICACHE-1 (§2.60): the instruction-cache layout effect.** Loops over their RISC's cache: the 1D in0 senders (NC,
+  650-1100 B), the 1D in0r_il receiver (NC, 540-610 B), the writer subblock loop (NC, 1.2 KB), wstream (NC, 2.1 KB),
+  wdist (NC, 830 B), mm2d_in0_sender 2D (NC, 1.8 KB), astream_out (B, 2.0-2.3 KB). Measured movers with a 4 B shift:
+  wstream (BANDS prep up to +0.5 %), astream_out (ROWS +0.35 %), mm2d_in1_sender_writer (1D, +0.1-0.2 %, cold fetch). The
+  systemic fix is the I$ prefetcher (kernel-scoped hook `amm_icpf.h`, off; A / B staged, user approval pending);
+  without it, wstream / astream_out below their caches need the reader state machines rewritten (§2.60).
 - **PIN-1 (2026-12-17, §2.47): microsecond latencies with an AICLK mechanism.** L_L1_US, L_PAGE_DRAM(_US), L_PAGE_L1,
   L_RD_IN1, L_WR_US, L_NOC_US, ROWS_FIXED_US, the launch floors (DISP_E / DISP_CB, FLOOR_A / B, OVH_A / B),
   XRD_LOOP_US, CONV_FIXED_US were measured at ~1.35 GHz and are priced as fixed times; NoC hops, L1 access, the
