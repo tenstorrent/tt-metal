@@ -2,7 +2,7 @@
 //
 // Math (doc/ARCH.md §2, per head; S^T is the state transposed, [128 k, 64 v], fp32):
 //   c   = silu(w0 x_{t-3} + w1 x_{t-2} + w2 x_{t-1} + w3 x_t)            dense "item tile", row = 32 channels
-//   q', k_j = l2norm (q also * 128^-0.5); v_j unchanged                  per-row scale from group sums (matmuls)
+//   q', k_j = l2norm (q also * 128^-0.5); v_j unchanged                  norms from the Gram diagonal (recurrence)
 //   g = exp(-exp(A_log) softplus(dlog + dt_bias)),  b = (beta0, beta1, beta2, 1)
 //   K4 = [k0;k1;k2;q'] (rows),  R = K4 S^T,  G = K4 [k0 k1 k2]  (4x3 Gram)
 //   NA = -diag(b) strict_lower(G),  Winv = (I - NA)^-1 = I + NA (I + NA (I + NA))   (NA nilpotent, 4x4)
@@ -33,6 +33,19 @@
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
+// round to the nearest tf32 (the unpacker truncates fp32 operands of srcA / srcB to tf32: rounding first makes that
+// exact and unbiased)
+template <int ITERATIONS>
+inline void gdp_round_tf32() {
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vInt u = sfpi::as<sfpi::vInt>(x);
+        u = (u + sfpi::vInt(0x1000)) & sfpi::vInt(0xFFFFE000u);
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(u);
+        sfpi::dst_reg++;
+    }
+}
 inline void gdp_bcast_first() {
     sfpi::vFloat v = sfpi::dst_reg[0];
 #pragma GCC unroll 0
@@ -93,6 +106,11 @@ ALWI void softplus_f0(uint32_t d) {
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softplus, (APPROX, DST_ACCUM_MODE, 2), d, VectorMode::None, F_ONE,
         F_ONE, F_TWENTY));
 }
+template <VectorMode VM, int ITER = 8>
+ALWI void rnd_v(uint32_t d) {
+    MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {})));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gdp_round_tf32<ITER>, d, VM)));
+}
 // copies the first 32 values of the tile (face 0, all equal) over the whole tile
 ALWI void bcast_first(uint32_t d) {
     MATH(SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, gdp_bcast_first, d, VectorMode::None));
@@ -127,7 +145,8 @@ ALWI void wait_constants() {
     cb_wait_front(cb_cf, 2);
 }
 
-// Conv + SiLU -> cb_c; squares -> cb_c2; l2 norms -> cb_n; transpose -> cb_nt; row extraction -> cb_k4, cb_v, cb_k3.
+// Conv + SiLU -> cb_n (the item tile; q / k rows are not normalized here: their l2 norms come from the diagonal of
+// the Gram matrix in recurrence_read); row extraction -> cb_v (v rows), cb_k4 (raw k0, k1, k2, q rows).
 // k: the item's position among the items whose state update is still pending (their n stays in cb_n).
 ALWI void dense_stage(uint32_t k = 0) {
     {
@@ -154,57 +173,14 @@ ALWI void dense_stage(uint32_t k = 0) {
         add_binary_tile(0, 2, 0);
         silu_tile_init();
         silu_tile(0);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 0, 1);  // c^2 (the v rows are squared too; Gm ignores them)
+        rnd_v<VectorMode::RC>(0);  // n is read through srcB only
         to_pack();
-        cb_reserve_back(cb_c, 1);
-        pack_to(0, cb_c);
-        cb_push_back(cb_c, 1);
-        cb_reserve_back(cb_c2, 1);
-        pack_to(1, cb_c2);
-        cb_push_back(cb_c2, 1);
+        cb_reserve_back(cb_n, 1);
+        pack_to(0, cb_n);
+        cb_push_back(cb_n, 1);
         end();
         cb_pop_front(cb_h, 3);
         cb_pop_front(cb_x, 1);
-    }
-    {
-        DeviceZoneScopedN("d-gm");
-        // t1 = Gm @ c^2 (sums the 4 rows of each q/k vector; v rows -> 0)
-        cb_wait_front(cb_c2, 1);
-        begin();
-        mm_init(cb_cb, cb_c2);
-        matmul_tiles(cb_cb, cb_c2, c_GM, 0, 0);
-        to_pack();
-        cb_reserve_back(cb_t1, 1);
-        pack_to(0, cb_t1);
-        cb_push_back(cb_t1, 1);
-        end();
-        cb_pop_front(cb_c2, 1);
-    }
-    {
-        DeviceZoneScopedN("d-norm");
-        // s = t1 @ J (row sums, every column); rows 0..15: n = c * rsqrt(s + eps) * rowsc; rows 16..31: n = c
-        cb_wait_front(cb_t1, 1);
-        begin();
-        mm_init(cb_t1, cb_cb);
-        matmul_tiles(cb_t1, cb_cb, 0, c_J, 0);
-        binop_with_scalar_tile_init();
-        add_unary_tile(0, F_EPS_L2, VectorMode::R);
-        rsqrt_tile_init();
-        rsqrt_tile(0, VectorMode::R);
-        cp(cb_cf, 0, 1);
-        mul_binary_tile_init();
-        mul_b<VectorMode::R>(0, 1, 0);
-        cp(cb_c, 0, 1);
-        mul_binary_tile_init();
-        mul_b<VectorMode::R>(1, 0, 1);
-        to_pack();
-        cb_reserve_back(cb_n, 1);
-        pack_to(1, cb_n);
-        cb_push_back(cb_n, 1);
-        end();
-        cb_pop_front(cb_t1, 1);
-        cb_pop_front(cb_c, 1);
     }
     {
         DeviceZoneScopedN("d-sel");
@@ -214,7 +190,7 @@ ALWI void dense_stage(uint32_t k = 0) {
         mm_init(cb_cb, cb_n);
         matmul_tiles(cb_cb, cb_n, c_FSEL + 0, k, 1);
         matmul_tiles(cb_cb, cb_n, c_FSEL + 1, k, 2);
-        to_pack();
+        to_pack();  // (selections of tf32 values: exact, no rounding needed)
         cb_reserve_back(cb_v, 2);
         pack_reconfig_data_format(cb_v);
         pack_tile(1, cb_v);
@@ -312,14 +288,16 @@ ALWI void gate_stage() {
     cb_pop_front(cb_hf, 2);
 }
 
-// R = K4 S^T, G = K4 K4^T, NA, Winv, M, U4 -> cb_u / cb_uc. k: as in dense_stage (cb_s and cb_gb hold the pending
-// items' pages in front of this item's).
+// R = K4 S^T, G = K4 K4^T, NA, Winv, M, U4 -> cb_u / cb_uc, with K4 = diag(rk) K4raw (rk: the inverse l2 norms of
+// k0, k1, k2, q, times 128^-0.5 for q): |k_i|^2 = Graw_ii, G = diag(rk) Graw diag(rk), and R = diag(rk) Rraw enters
+// U4 only through M2 R = (M2 diag(rk)) Rraw. k: as in dense_stage (cb_s, cb_gb and cb_t1 hold the pending items'
+// pages in front of this item's).
 ALWI void recurrence_read(uint32_t k = 0) {
     const uint32_t sb = k * state_tiles, gb = k * 4;
     cb_wait_front(cb_k4, 4);
     cb_wait_front(cb_s, sb + state_tiles);
     cb_wait_front(cb_gb, gb + 4);
-    // R = K4 S^T (dst 0, 1); G = K4 K3 (dst 2) -> NA = (G * Lneg) * Br
+    // Rraw = K4raw S^T (dst 0, 1); Graw = K4raw K4raw^T (dst 2); D = Graw * I4 (dst 3)
     begin();
     mm_init(cb_k4, cb_s);
     for (uint32_t vt = 0; vt < 2; ++vt) {
@@ -327,27 +305,74 @@ ALWI void recurrence_read(uint32_t k = 0) {
             matmul_tiles(cb_k4, cb_s, kt, sb + kt * 2 + vt, vt);
         }
     }
-    mm_init(cb_k4, cb_k4, 1);  // G = K4 K4^T (rows / cols k0, k1, k2, q'; Lneg keeps the strict lower 3 columns)
+    mm_init(cb_k4, cb_k4, 1);
     for (uint32_t kt = 0; kt < 4; ++kt) {
         matmul_tiles(cb_k4, cb_k4, kt, kt, 2);
     }
-    cp(cb_cb, c_LNEG, 3);
+    cp(cb_cb, c_I4, 3);
     mul_binary_tile_init();
-    mul_b<VectorMode::None, 2>(2, 3, 2);  // G is zero outside rows 0..3 x cols 0..2
-    cp(cb_gb, gb + 3, 3);
-    mul_binary_tile_init();
-    mul_b<VectorMode::None, 2>(2, 3, 2);
+    mul_b<VectorMode::None, 2>(3, 2, 3);
+    rnd_v<VectorMode::R, 2>(0);  // Rraw rows 0..3, D: read through srcA / srcB next
+    rnd_v<VectorMode::R, 2>(1);
+    rnd_v<VectorMode::None, 2>(3);
     to_pack();
     cb_reserve_back(cb_r, 2);
     pack_reconfig_data_format(cb_r);
     pack_tile(0, cb_r);
     pack_tile(1, cb_r);
     cb_push_back(cb_r, 2);
-    cb_reserve_back(cb_na, 1);
-    pack_tile(2, cb_na);
-    cb_push_back(cb_na, 1);
+    cb_reserve_back(cb_c, 1);
+    pack_to(2, cb_c);
+    cb_push_back(cb_c, 1);
+    cb_reserve_back(cb_c2, 1);
+    pack_to(3, cb_c2);
+    cb_push_back(cb_c2, 1);
     end();
     cb_pop_front(cb_k4, 4);
+
+    // rr = rsqrt(D J + eps) * qscale_rows (rk by row), rc = rsqrt(J D + eps) * qscale_cols (rk by column);
+    // NA = Graw * rr * rc * Lneg * Br. rr, rc -> cb_t1 (the state update and M2 use them)
+    cb_wait_front(cb_c, 1);
+    cb_wait_front(cb_c2, 1);
+    begin();
+    mm_init(cb_c2, cb_cb);
+    matmul_tiles(cb_c2, cb_cb, 0, c_J, 0);
+    mm_init(cb_cb, cb_c2);
+    matmul_tiles(cb_cb, cb_c2, c_J, 0, 1);
+    binop_with_scalar_tile_init();
+    add_s<VectorMode::R, 2>(0, F_EPS_L2);
+    add_s<VectorMode::None, 2>(1, F_EPS_L2);
+    rsqrt_tile_init();
+    rsqrt_v<VectorMode::R, 2>(0);
+    rsqrt_v<VectorMode::None, 2>(1);
+    cp(cb_cf, c_QROW, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::R, 2>(0, 2, 0);
+    cp(cb_cf, c_QCOL, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(1, 2, 1);
+    cp(cb_c, 0, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 0, 2);
+    mul_b<VectorMode::None, 2>(2, 1, 2);
+    cp(cb_cb, c_LNEG, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 3, 2);  // G is zero outside rows 0..3 x cols 0..2 now
+    cp(cb_gb, gb + 3, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 3, 2);
+    to_pack();
+    cb_reserve_back(cb_na, 1);
+    pack_to(2, cb_na);
+    cb_push_back(cb_na, 1);
+    cb_reserve_back(cb_t1, 2);
+    pack_reconfig_data_format(cb_t1);
+    pack_tile(0, cb_t1);
+    pack_tile(1, cb_t1);
+    cb_push_back(cb_t1, 2);
+    end();
+    cb_pop_front(cb_c, 1);
+    cb_pop_front(cb_c2, 1);
 
     // Winv = I + NA + NA^2 + NA^3 = X + X @ Y with X = I + NA, Y = NA^2 (NA nilpotent)
     cb_wait_front(cb_na, 1);
@@ -373,12 +398,16 @@ ALWI void recurrence_read(uint32_t k = 0) {
     matmul_tiles(cb_na, cb_cb, 0, c_I4, 0);
     mm_init(cb_x1, cb_x2);
     matmul_tiles(cb_x1, cb_x2, 0, 0, 0);
-    // M1 = Winv * Bc ; M2 = Winv * (-Bc g)
+    // M1 = Winv * Bc ; M2 = Winv * (-Bc g) * rc (the row norms of Rraw, by column)
+    cb_wait_front(cb_t1, 2 * k + 2);
     cp(cb_gb, gb + 1, 1);
     cp(cb_gb, gb + 2, 2);
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(1, 0, 1);
     mul_b<VectorMode::None, 2>(2, 0, 2);
+    cp(cb_t1, 2 * k + 1, 3);
+    mul_binary_tile_init();
+    mul_b<VectorMode::None, 2>(2, 3, 2);
     to_pack();
     cb_reserve_back(cb_m, 2);
     pack_reconfig_data_format(cb_m);
@@ -434,14 +463,15 @@ ALWI void zsilu_stage() {
     cb_pop_front(cb_z, 2);
 }
 
-// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles); silu(z) from cb_p (zsilu_stage)
-ALWI void output_stage() {
-    cb_wait_front(cb_uc, 2);
+// p = rmsnorm(o * silu(z)) * o_norm  -> cb_out (bf16, row 3 of 2 tiles); silu(z) from cb_p (zsilu_stage). U4 stays
+// in cb_uc for the state update (k: pending items in front).
+ALWI void output_stage(uint32_t k = 0) {
+    cb_wait_front(cb_uc, 2 * k + 2);
     cb_wait_front(cb_p, 2);
     begin();
-    cp(cb_uc, 0, 0);
+    cp(cb_uc, 2 * k, 0);
     cp(cb_p, 0, 1);
-    cp(cb_uc, 1, 2);
+    cp(cb_uc, 2 * k + 1, 2);
     cp(cb_p, 1, 3);
     cb_pop_front(cb_p, 2);  // unpacked: the pages take -o * silu(z) below
     mul_binary_tile_init();
@@ -460,7 +490,6 @@ ALWI void output_stage() {
     pack_tile(3, cb_p2);
     cb_push_back(cb_p2, 2);
     end();
-    cb_pop_front(cb_uc, 2);
 
     cb_wait_front(cb_p, 2);
     cb_wait_front(cb_p2, 2);
@@ -500,12 +529,34 @@ ALWI void output_stage() {
     cb_pop_front(cb_p2, 2);
 }
 
-// S^T <- g S^T + K3 @ U  -> cb_sn
+// S^T <- g S^T + K3 @ U  -> cb_sn, with K3 = K3raw diag(rk): K3 U = K3raw (diag(rk) U) (rows 0..2: rk = the k norms)
 ALWI void state_update() {
+    cb_wait_front(cb_uc, 2);
+    cb_wait_front(cb_t1, 2);
+    cb_wait_front(cb_u, 2);
+    begin();
+    cp(cb_uc, 0, 0);
+    cp(cb_uc, 1, 1);
+    cp(cb_t1, 0, 2);
+    mul_binary_tile_init();
+    mul_b<VectorMode::R, 2>(0, 2, 0);
+    mul_b<VectorMode::R, 2>(1, 2, 1);
+    rnd_v<VectorMode::R, 2>(0);
+    rnd_v<VectorMode::R, 2>(1);
+    to_pack();
+    cb_reserve_back(cb_m, 2);
+    pack_reconfig_data_format(cb_m);
+    pack_tile(0, cb_m);
+    pack_tile(1, cb_m);
+    cb_push_back(cb_m, 2);
+    end();
+    cb_pop_front(cb_uc, 2);
+    cb_pop_front(cb_u, 2);
+    cb_pop_front(cb_t1, 2);
     k3_stage();
     cb_wait_front(cb_k3, 4);
     cb_wait_front(cb_sc, state_tiles);
-    cb_wait_front(cb_u, 2);
+    cb_wait_front(cb_m, 2);
     cb_reserve_back(cb_sn, state_tiles);
     for (uint32_t t0 = 0; t0 < state_tiles; t0 += 3) {
         const uint32_t n = (state_tiles - t0) < 3 ? (state_tiles - t0) : 3;
@@ -518,10 +569,10 @@ ALWI void state_update() {
         for (uint32_t i = 0; i < n; ++i) {
             mul_binary_tile(i, 3, i);
         }
-        mm_init(cb_k3, cb_u);
+        mm_init(cb_k3, cb_m);
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t t = t0 + i;
-            matmul_tiles(cb_k3, cb_u, t >> 1, t & 1, i);
+            matmul_tiles(cb_k3, cb_m, t >> 1, t & 1, i);
         }
         to_pack();
         pack_reconfig_data_format(cb_sn);
@@ -533,7 +584,7 @@ ALWI void state_update() {
     cb_push_back(cb_sn, state_tiles);
     cb_pop_front(cb_s, state_tiles);
     cb_pop_front(cb_sc, state_tiles);
-    cb_pop_front(cb_u, 2);
+    cb_pop_front(cb_m, 2);
     cb_pop_front(cb_k3, 4);
     cb_pop_front(cb_gb, 4);
     cb_pop_front(cb_hc, 6);
@@ -565,7 +616,7 @@ ALWI void item_front(Tr& tr, uint32_t k, uint32_t pending) {
     tr.mark(0x642 + 8 * k);
     {
         DeviceZoneScopedN("gdp-out");
-        output_stage();
+        output_stage(pending);
     }
     tr.mark(0x643 + 8 * k);
 }

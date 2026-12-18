@@ -138,9 +138,9 @@ class GdpResident:
 class GdpRole:
     """The GDP stage of one block on its cores: CBs, landing, semaphore, Role (added to `prog`)."""
 
-    # CBS entries (first id) whose pages scale with the items per core (13 n, 18 gb, 25 U4: kept until the deferred
+    # CBS entries (first id) whose pages scale with the items per core (12 rk, 13 n, 18 gb, 25 U4: kept until the deferred
     # state updates)
-    PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 13: 1, 18: 4, 25: 2}
+    PER_ITEM = {0: 1, 1: 3, 4: 2, 5: 3, 6: 8, 12: 2, 13: 1, 18: 4, 25: 2}
 
     def __init__(self, prog, consts: "gd.GdpDecode", slot_tab, *, batch: int, origin=(0, 0), users_per_core=1,
                  placement: dict | None = None,

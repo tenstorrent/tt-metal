@@ -46,14 +46,14 @@ void kernel_main() {
     noc_async_read_page(0, slots, slot_l1);
     // cb_cb / cb_cf sit at the resident L1 constant tensors (role.py GdpResident): already loaded
     cb_reserve_back(cb_cb, n_const_bf16);
-    cb_reserve_back(cb_cf, 2);
+    cb_reserve_back(cb_cf, n_const_fp32);
     zero_cb(cb_gt, NI * 3 * BF16_TILE);
     zero_cb(cb_x, NI * BF16_TILE);
     zero_cb(cb_z, NI * 2 * BF16_TILE);
     zero_cb(cb_h, NI * 3 * BF16_TILE);
     noc_async_read_barrier();
     cb_push_back(cb_cb, n_const_bf16);
-    cb_push_back(cb_cf, 2);
+    cb_push_back(cb_cf, n_const_fp32);
     volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
     tr.mark(0x601);
 

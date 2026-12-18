@@ -40,13 +40,13 @@ TB = {BF16: 2048, FP32: 4096}
 # (ids, dtype, pages); ids sharing an entry share the L1 allocation; must match gdp_cbs.h
 CBS = [
     ((0,), BF16, 1), ((1,), BF16, 3), ((2,), BF16, 6), ((3,), FP32, 2), ((4,), BF16, 2), ((5,), BF16, 3),
-    ((6, 7), FP32, 8), ((8,), BF16, 14), ((9,), FP32, 2), ((10,), FP32, 1), ((11,), FP32, 1), ((12,), FP32, 1),
+    ((6, 7), FP32, 8), ((8,), BF16, 14), ((9,), FP32, 4), ((10,), FP32, 1), ((11,), FP32, 1), ((12,), FP32, 2),
     ((13,), FP32, 1), ((14,), FP32, 1), ((15,), FP32, 4), ((16,), FP32, 2), ((17,), FP32, 4), ((18,), FP32, 4),
     ((19,), FP32, 2), ((21,), FP32, 1), ((22,), FP32, 1), ((23,), FP32, 1), ((24,), FP32, 2),
     ((25, 26), FP32, 2), ((27,), FP32, 2), ((28,), FP32, 2), ((29,), BF16, 2), ((30,), FP32, 8),
 ]
 CB_PRJ, PRJ_BYTES = 31, 25 * 2048 + 256 + 4 * 1408
-COPY_FP32_CBS = (3, 7, 9, 10, 18, 26, 27)
+COPY_FP32_CBS = (3, 7, 9, 10, 12, 18, 26, 27)
 
 
 # ----------------------------------------------------------------------------- host-side constants
@@ -74,12 +74,18 @@ def const_tiles_bf16() -> torch.Tensor:
 
 
 def const_tiles_fp32() -> torch.Tensor:
-    """[2*32, 32]: per-row scale after rsqrt (q: 128^-0.5, k: 1, else 0) and per-row add (v rows: 1)."""
-    t = torch.zeros(2, 32, 32)
+    """[4*32, 32]: per-row scale after rsqrt (q: 128^-0.5, k: 1, else 0) and per-row add (v rows: 1) (item-tile rows,
+    unused since the norms come from the Gram diagonal); K4 row scale (rows 0..2: 1, row 3 (q): 128^-0.5) and the
+    same by column."""
+    t = torch.zeros(4, 32, 32)
     t[0, 0:4] = K**-0.5
     t[0, 4:16] = 1.0
     t[1, 16:22] = 1.0
-    return t.reshape(64, 32)
+    t[2, 0:3] = 1.0
+    t[2, 3] = K**-0.5
+    t[3, :, 0:3] = 1.0
+    t[3, :, 3] = K**-0.5
+    return t.reshape(128, 32)
 
 
 def proj_cols_of_head(h: int) -> torch.Tensor:

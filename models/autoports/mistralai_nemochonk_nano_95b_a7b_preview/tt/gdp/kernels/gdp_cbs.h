@@ -21,14 +21,14 @@ constexpr uint32_t cb_gt = B + 5;   // bf16 3: decay logit (every element); beta
 constexpr uint32_t cb_s = B + 6;    // fp32 8 mm  : state S^T [128 k, 64 v], tile (kt, vt) at kt*2+vt
 constexpr uint32_t cb_sc = B + 7;   // fp32 8 copy: the same L1 as cb_s
 constexpr uint32_t cb_cb = B + 8;   // bf16 14: constants (J, Gm, Esel0-3, Fsel0-1, EselT0-3, Lneg, I4), never popped
-constexpr uint32_t cb_cf = B + 9;   // fp32 2 copy: constants (row scale, row add), never popped
+constexpr uint32_t cb_cf = B + 9;   // fp32 4 copy: constants (row scale, row add, q row scale, q col scale), never popped
 // intermediates (compute only)
-constexpr uint32_t cb_c = B + 10;   // fp32 1 copy: conv + silu
-constexpr uint32_t cb_c2 = B + 11;  // fp32 1 mm: c^2
-constexpr uint32_t cb_t1 = B + 12;  // fp32 1 mm: Gm @ c^2
-constexpr uint32_t cb_n = B + 13;   // fp32 1 mm: normalized item tile
+constexpr uint32_t cb_c = B + 10;   // fp32 1 copy: Graw = K4raw K4raw^T
+constexpr uint32_t cb_c2 = B + 11;  // fp32 1 mm: D = Graw * I4
+constexpr uint32_t cb_t1 = B + 12;  // fp32 2 copy (per item): rk by row (rr), rk by column (rc)
+constexpr uint32_t cb_n = B + 13;   // fp32 1 mm (per item): the item tile after conv + silu (not normalized)
 constexpr uint32_t cb_nt = B + 14;  // fp32 1 mm: its transpose
-constexpr uint32_t cb_k4 = B + 15;  // fp32 4 mm: rows k0,k1,k2,q' per k chunk
+constexpr uint32_t cb_k4 = B + 15;  // fp32 4 mm: rows k0,k1,k2,q per k chunk (not normalized)
 constexpr uint32_t cb_v = B + 16;   // fp32 2 mm: rows v0,v1,v2 per v chunk
 constexpr uint32_t cb_k3 = B + 17;  // fp32 4 mm: columns k0,k1,k2 per k chunk
 constexpr uint32_t cb_gb = B + 18;  // fp32 4 copy: g, Bc, -Bc*g, Br
@@ -37,7 +37,7 @@ constexpr uint32_t cb_r = B + 19;   // fp32 2 mm: K4 S^T
 constexpr uint32_t cb_na = B + 21;  // fp32 1 mm: -A (strict lower, row scaled by b)
 constexpr uint32_t cb_x1 = B + 22;  // fp32 1 mm: Horner step 1
 constexpr uint32_t cb_x2 = B + 23;  // fp32 1 mm: Horner step 2
-constexpr uint32_t cb_m = B + 24;   // fp32 2 mm: Winv diag(b), -Winv diag(b g)
+constexpr uint32_t cb_m = B + 24;   // fp32 2 mm: Winv diag(b), -Winv diag(b g rk); state update: diag(rk) U
 constexpr uint32_t cb_u = B + 25;   // fp32 2 mm  : U4 (rows u0,u1,u2,-o)
 constexpr uint32_t cb_uc = B + 26;  // fp32 2 copy: the same L1 as cb_u
 constexpr uint32_t cb_p = B + 27;   // fp32 2 copy: -o * silu(z)
@@ -48,7 +48,8 @@ constexpr uint32_t cb_sn = B + 30;   // fp32 8: new state S^T
 // reader scratch (standalone mode: the projection tiles of one head)
 constexpr uint32_t cb_prj = B + 31;  // bf16 25
 
-constexpr uint32_t n_const_bf16 = 14;
+constexpr uint32_t n_const_bf16 = 14, n_const_fp32 = 4;
+constexpr uint32_t c_QROW = 2, c_QCOL = 3;  // cb_cf: 1 on rows / cols 0..2, 128^-0.5 on row / col 3
 constexpr uint32_t c_J = 0, c_GM = 1, c_ESEL = 2, c_FSEL = 6, c_ESELT = 8, c_LNEG = 12, c_I4 = 13;
 constexpr uint32_t state_tiles = 8;
 }  // namespace gdp

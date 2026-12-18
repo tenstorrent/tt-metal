@@ -38,14 +38,14 @@ void kernel_main() {
     for (uint32_t i = 0; i < n_const_bf16; ++i) {
         noc_async_read_page(i, ccb, get_write_ptr(cb_cb) + i * BF16_TILE);
     }
-    cb_reserve_back(cb_cf, 2);
-    for (uint32_t i = 0; i < 2; ++i) {
+    cb_reserve_back(cb_cf, n_const_fp32);
+    for (uint32_t i = 0; i < n_const_fp32; ++i) {
         noc_async_read_page(i, ccf, get_write_ptr(cb_cf) + i * FP32_TILE);
     }
     zero_item_buffers();
     noc_async_read_barrier();
     cb_push_back(cb_cb, n_const_bf16);
-    cb_push_back(cb_cf, 2);
+    cb_push_back(cb_cf, n_const_fp32);
     volatile tt_l1_ptr uint32_t* slot_tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
 
     for (uint32_t it = 0; it < items; ++it) {
