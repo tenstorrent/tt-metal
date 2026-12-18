@@ -78,6 +78,15 @@ def run_layer(mesh, cfg, layer, batches, ropes, iters=50):
                 rel = ((o - r).norm() / r.norm()).item()
                 msg.append(f"{name}: pcc {pcc(o, r):.6f} rel {rel:.3e}")
             print(f"  B={B} th={th} chip{chip}: " + "  ".join(msg), flush=True)
+            if os.environ.get("P1_DEBUG"):
+                for name, o, r in zip("qkv", outs, (rq, rk, rv)):
+                    print(
+                        f"    {name} dev",
+                        o.shape,
+                        [round(t, 3) for t in o[0, 0, :6].tolist()],
+                        "ref",
+                        [round(t, 3) for t in r[0, 0, :6].tolist()],
+                    )
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
         for _ in range(iters):
             ttnn.generic_op(io, prog)
