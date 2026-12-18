@@ -1242,28 +1242,64 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 T0 = ns > rk ? qsa_kth_largest(lq, ns, rk) : 0;
             }
             stamp<cb_ts>(28);
+            // locals: the captured references would be reloaded around every store (possible aliasing)
+            const uint32_t* const kk = ck;
+            const uint16_t* const ki = ci;
+            uint32_t* const cd = wcd;
+            uint32_t* const ix = wix;
+            const uint32_t nn = nk;
             uint32_t n = 0;
-            for (uint32_t e = 0; e < nk; e++) {
-                const uint32_t v = ck[e];
-                if (v >= T0) {
-                    wix[n & 2047] = e;
-                    wcd[n++] = v;
+            uint32_t* qa = cd;
+            if (nn <= 1024) {  // no threshold: quickselect over all keys in local memory; take() walks the window
+                for (uint32_t e = 0; e < nn; e++) {
+                    lq[e] = kk[e];
                 }
-            }
-            wn = n <= 2048 ? n : 0;
-            if (n < TOPK) {  // sample overshot: all keys
-                n = 0;
-                wn = 0;
-                for (uint32_t e = 0; e < nk; e++) {
-                    wcd[n++] = ck[e];
-                }
-            }
-            uint32_t* qa = wcd;
-            if (n <= 1024) {
-                for (uint32_t e = 0; e < n; e++) {
-                    lq[e] = wcd[e];
-                }
+                n = nn;
                 qa = lq;
+                wn = 0;
+            } else {
+                // collect keys >= T0 in window order with their block indices (ix, first 1024)
+                uint32_t e = 0;
+                for (; e + 4 <= nn; e += 4) {
+                    const uint32_t k0 = kk[e], k1 = kk[e + 1], k2 = kk[e + 2], k3 = kk[e + 3];
+                    if (k0 >= T0) {
+                        ix[n & 1023] = ki[e];
+                        cd[n++] = k0;
+                    }
+                    if (k1 >= T0) {
+                        ix[n & 1023] = ki[e + 1];
+                        cd[n++] = k1;
+                    }
+                    if (k2 >= T0) {
+                        ix[n & 1023] = ki[e + 2];
+                        cd[n++] = k2;
+                    }
+                    if (k3 >= T0) {
+                        ix[n & 1023] = ki[e + 3];
+                        cd[n++] = k3;
+                    }
+                }
+                for (; e < nn; e++) {
+                    const uint32_t k0 = kk[e];
+                    if (k0 >= T0) {
+                        ix[n & 1023] = ki[e];
+                        cd[n++] = k0;
+                    }
+                }
+                if (n < TOPK) {  // sample overshot: all keys
+                    n = 0;
+                    for (uint32_t e2 = 0; e2 < nn; e2++) {
+                        cd[n++] = kk[e2];
+                    }
+                }
+                // wn: cd (in window order, kept: quickselect runs on the local copy) and ix valid for take()
+                wn = n <= 1024 && T0 != 0 ? n : 0;
+                if (n <= 1024) {
+                    for (uint32_t e2 = 0; e2 < n; e2++) {
+                        lq[e2] = cd[e2];
+                    }
+                    qa = lq;
+                }
             }
             stamp<cb_ts>(30);
             const uint32_t T = qsa_kth_largest(qa, n, TOPK);
@@ -1307,19 +1343,31 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 }
                 const uint32_t p = c.j + k * c.G;
                 if constexpr (QSA_STREAM) {
-                    for (uint32_t i = 0; i < 16; i++) {
-                        const uint32_t b = p * 16 + i;
-                        const uint32_t key = p32(st + h * 1024 + i * 4)[0] & 0x7FFFFFFFu;
-                        if (b < c.nb && (!strict || key > tau)) {
-                            if (nk == SCAP) {
-                                compact(lbuf_ptr());
-                                if (key <= tau) {
-                                    continue;
+                    if (!strict && nk + 16 <= SCAP && p * 16 + 16 <= c.nb) {  // whole page, no compaction: 16 keys
+                        const uint32_t* const sp = reinterpret_cast<const uint32_t*>(st + h * 1024);
+                        uint32_t* const kd = ck + nk;
+                        uint16_t* const id = ci + nk;
+                        const uint32_t i0 = k * 16;
+                        for (uint32_t i = 0; i < 16; i++) {
+                            kd[i] = sp[i] & 0x7FFFFFFFu;
+                            id[i] = uint16_t(i0 + i);
+                        }
+                        nk += 16;
+                    } else {
+                        for (uint32_t i = 0; i < 16; i++) {
+                            const uint32_t b = p * 16 + i;
+                            const uint32_t key = p32(st + h * 1024 + i * 4)[0] & 0x7FFFFFFFu;
+                            if (b < c.nb && (!strict || key > tau)) {
+                                if (nk == SCAP) {
+                                    compact(lbuf_ptr());
+                                    if (key <= tau) {
+                                        continue;
+                                    }
                                 }
+                                ck[nk] = key;
+                                ci[nk] = uint16_t(k * 16 + i);
+                                nk++;
                             }
-                            ck[nk] = key;
-                            ci[nk] = uint16_t(k * 16 + i);
-                            nk++;
                         }
                     }
                     if (CA(A_DBGS)) {  // debug: raw scores per (user, block), straight from the score tile row
@@ -1718,21 +1766,29 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
                 T = wsel(gt);
                 stamp<cb_ts>(29);
                 uint32_t quota = TOPK - gt;
-                // keys > T and the earliest == T; wcd (= sl) is consumed: read keys from the window
-                auto take = [&](uint32_t e) {
-                    const uint32_t v = ck[e];
-                    if (v > T || (v == T && quota)) {
-                        quota -= v == T ? 1 : 0;
-                        sl[n++] = ci[e];
-                    }
-                };
-                if (wn) {
-                    for (uint32_t q2 = 0; q2 < wn; q2++) {
-                        take(wix[q2]);
+                // keys > T and the earliest == T, in window order
+                const uint32_t TT = T;
+                if (wn) {  // the collected keys (wcd, in order) and their block indices (wix); sl = wcd: n <= q2
+                    const uint32_t* const cd = wcd;
+                    const uint32_t* const ix = wix;
+                    const uint32_t nw = wn;
+                    for (uint32_t q2 = 0; q2 < nw; q2++) {
+                        const uint32_t v = cd[q2];
+                        if (v > TT || (v == TT && quota)) {
+                            quota -= v == TT ? 1 : 0;
+                            sl[n++] = ix[q2];
+                        }
                     }
                 } else {
-                    for (uint32_t e = 0; e < nk; e++) {
-                        take(e);
+                    const uint32_t* const kk = ck;
+                    const uint16_t* const ki = ci;
+                    const uint32_t nn = nk;
+                    for (uint32_t e = 0; e < nn; e++) {
+                        const uint32_t v = kk[e];
+                        if (v > TT || (v == TT && quota)) {
+                            quota -= v == TT ? 1 : 0;
+                            sl[n++] = ki[e];
+                        }
                     }
                 }
             } else {

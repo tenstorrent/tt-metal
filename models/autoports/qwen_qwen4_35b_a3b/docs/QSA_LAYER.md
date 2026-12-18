@@ -464,9 +464,13 @@ Not kept:
 
 - **Why the earlier bound no longer holds.** Before PLIST (r70) the same bound was 1459 → 1033 µs. That gap came from the chunk plan's 8192-key passes, which held back the request issue. With the compact list (PLIST, B32 32K 1461 → 1193 µs, whole model -2.7 ms per step with ROUTES=text), the K/V phase is about 570 µs at B32 32K.
   - That is 64 chunks per user on one core, about 8.9 µs per chunk.
-  - It is now paced by the TRISC chunk math (8 S matmuls, softmax, 8 PV matmuls on 32-token chunks), not by the read requests.
-  - The layout would also add a tilize on that same TRISC, so it would most likely be slower.
-- **The levers that remain at B32 32K** are compute ones: more ATT cores per user (G = 2 to 3 using the idle HC/PROJ cores), and 64-token chunks to halve the per-chunk fixed cost.
+  - It is paced neither by the read requests nor by the TRISC math. In r77, QSA_XNOCOMP (no TRISC chunk math) gives 1109.3 µs against 1111.5 µs as-is (no selection debug).
+  - That leaves the data-movement side's per-block work: the plan walk, page-table lookups, per-block read issue, the bias and zero fill per slot, and the CB handshakes. That is about 1.1 µs per selected block per core. The r70 "neither" run (no reads, no math) had already put the DM floor of this loop at about 400 µs.
+  - The layout would not remove that work. It would also add a tilize on the TRISC.
+- **The levers that remain at B32 32K:**
+  - Profile and cut the per-block DM path.
+  - More ATT cores per user (G = 2 to 3 using the idle HC/PROJ cores), which divides that per-core work.
+  - 64-token chunks, which halve the per-chunk fixed costs.
 
 The design, for when the chunk loop is no longer compute-bound:
 
