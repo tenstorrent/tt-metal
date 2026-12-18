@@ -1,4 +1,4 @@
-Current item: produce isolated QKV contraction lanes in local memory | started 2026-12-18 22:32:54 UTC | next: validate packed prompts and the combined 32K prefill graph | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
+Current item: size validation pages for mixed cold and resumed prompts | started 2026-12-18 22:36:19 UTC | next: compare multi-row and staged peer transfer timings | latest B1 32768 DRAM utilization: 50.56% repeated pages at caad3ffe173, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -2165,3 +2165,9 @@ At 5c0e6236d8c (0.0152 device h), the separate 72 producers and 36 projection wo
 Estimate 0.12 h integration and 0.02 device h. An expanded bank for the 70 QKV stripes reads 82.58 MB per chip, at least 161.28 µs per visit. At 1.35 GHz eight independent passes through 72 tiles take at least 27.31 µs of FPU time per worker. Read 10.32 MB once, a 20.16 µs DRAM floor, and spread the rows of each RHS tile into one of eight immutable zero patterns with TRISC PACK. Each group overwrites exactly the same 64 locations across eight tiles, without clearing any previously live data apart from the first use. Reading and writing 72 tiles at 16 B/cycle per core would take 13.65 µs plus an initial 1.52 µs to clear sixteen scratch tiles. Expect to save 50–100 µs per visit after staging. Compare against both a dense one-pass schedule and an exactly ordered pre-expanded eight-pass schedule from DRAM, using unmodified FP32 inputs rounded to BF16 for this product test.
 
 At 0e9229e39b7 (0.0158 h device) all 36 short expert tests matched. F saved about 37 µs at 128 and 55 µs at 256, equivalent to about 1.78 and 2.64 ms per prompt. Do not roll this into the precision control without a full-graph check. The local projection probe compares each cold and traced output across 286,720 values per visit, after explicitly checking BF16-exact checkpoint inputs and summing every sparse matrix back to the original. Its target of 4e-6 relative error concerns the matrix unit only. Both inputs and weights are held at the same BF16 values for FP64 reference multiplication.
+
+### Mixed packed-prompt fixture
+
+At 58136e992e1 (0.0368 h device) the seven cold cases all passed on NaN-poisoned pages. Each matched all prompt logits, every live KV and ring word on all ranks and all visits, and three feedback steps. For 16 × 128 tokens time fell from 1.8153 to 1.0867 s and from 1.8098 to 1.0849 s. For seven uneven requests 0.8805→0.5604 s. For three 0.6412→0.5678 s and 1.3500→1.2081 s. For four 0.4191→0.3185 s and for two 0.2282→0.2066 s.
+
+The final mixed case failed in the CPU allocator before device dispatch. Seven cold users, one resumed at 128 with 256 total, eight more cold users and room for three additional tokens require 33 pages per group per side. The test used 32. Derive the maximum from all test lengths including the resumed prefix and verify capacity before every allocation. Keep all cases and checks. Estimate 0.025 h to fix and 0.045 h device to validate with the latest optimized kernels.

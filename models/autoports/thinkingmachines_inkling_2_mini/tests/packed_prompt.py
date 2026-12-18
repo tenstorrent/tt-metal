@@ -19,8 +19,6 @@ from ..tt.wide.segments import capacity
 from ..tt.wide.sequence import Sequence
 
 CONTEXT = 4096
-# Each side uses at most 16 prefill pages and 16 pages of extension per group.
-BLOCKS = 1 + 2 * 32 * GROUPS
 CASES = (
     [128, 128],
     [128] * 16,
@@ -32,7 +30,15 @@ CASES = (
 )
 
 
+MIXED_LENGTHS = [128] * 7 + [256] + [128] * 8
+# Each cold/packed pair uses separate physical pages. Count the complete
+# prefix of the resumed user and all three possible feedback tokens.
+PAGES = max(sum(capacity(n + 3) // 128 for n in lengths) for lengths in (*CASES, MIXED_LENGTHS))
+BLOCKS = 1 + 2 * PAGES * GROUPS
+
+
 def tables(lengths, gen):
+    assert sum(capacity(n + 3) // 128 for n in lengths) <= PAGES
     ids = torch.randperm(BLOCKS - 1, generator=gen, dtype=torch.int32).add_(1)
     x = torch.zeros(2, len(lengths), GROUPS, CONTEXT // 128, dtype=torch.int32)
     for i, n in enumerate(lengths):
@@ -147,7 +153,7 @@ def trial(net, store, seq, narrow, decode, lengths, gen, poison):
 
 
 def mixed(net, store, seq, narrow, gen, poison):
-    lengths = [128] * 7 + [256] + [128] * 8
+    lengths = MIXED_LENGTHS
     starts = [0] * 7 + [128] + [0] * 8
     pages = tables(lengths, gen)
     tokens = torch.randint(0, 150000, (16, 256), dtype=torch.int32, generator=gen)
