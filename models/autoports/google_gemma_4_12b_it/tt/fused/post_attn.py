@@ -55,7 +55,8 @@ R_CORE = (10, 5)
     CB_XO,
     CB_XOB,
     CB_ONES,
-) = range(18)
+    CB_PROF,
+) = range(19)
 SEM_IN0, SEM_REM, SEM_RINV, SEM_X, SEM_H, SEM_FG, SEM_RD, SEM_GO, SEM_RP = range(9)
 
 
@@ -177,6 +178,7 @@ def build_program(
     num_bufs=12,
     fidelity=ttnn.MathFidelity.HiFi2,
     layer_scalar=None,
+    prof=None,
 ):
     assert 1 <= batch <= 16
     ws, banks = workers()
@@ -308,8 +310,10 @@ def build_program(
         SEM_FG,
         SEM_RP,
         int(full),
+        CB_PROF,
     ]
-    wr_ct += ta(xres) + ta(W.gam) + ta(xo) + ta(xob)
+    wr_ct += ta(xres) + ta(W.gam) + ta(xo) + ta(xob) + (ta(prof) if prof is not None else [])
+    pdef = [("P4_PROF", "1")] if prof is not None else []
     cp_ct = [
         CB_A,
         CB_W,
@@ -367,8 +371,9 @@ def build_program(
                 kernel_source=f"{KDIR}/p4_reader.cpp",
                 source_type=FILE,
                 core_ranges=wcrs,
-                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf],
+                compile_time_args=[CB_W, bt, tb, page_bytes, pages, nbuf, CB_PROF],
                 runtime_args=rd_rt,
+                defines=pdef,
                 config=DM(processor=P1, noc=N0),
             ),
             ttnn.KernelDescriptor(
@@ -377,6 +382,7 @@ def build_program(
                 core_ranges=wcrs,
                 compile_time_args=wr_ct,
                 runtime_args=wr_rt,
+                defines=pdef,
                 config=DM(processor=P0, noc=N1),
             ),
             ttnn.KernelDescriptor(
