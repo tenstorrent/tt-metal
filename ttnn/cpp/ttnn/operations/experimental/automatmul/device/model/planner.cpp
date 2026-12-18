@@ -172,6 +172,11 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shr = w_.l1_shr;
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
+    if (epi_.rm) {  // NAT12b: a row-major output: one output block per core, whole subblocks (pack_untilize_dest)
+        kw.nob = kw.nob_min = kw.nobw = 1;
+        kw.rem = false;
+        kw.rm = true;
+    }
     return kw;
 }
 
@@ -269,7 +274,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
 
 std::optional<PlanC> Planner::plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound) {
     const uint32_t Mt = (M + 31) / 32;
-    if (!(cost1d::mt_min(w_, epi_.tra) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
+    if (!(cost1d::mt_min(w_, epi_.tra || epi_.rm) <= Mt && Mt <= cost1d::MT_MAX) || w_.Kt < 1 || w_.batch > 1) {
         return std::nullopt;
     }
     const auto key = std::make_tuple(M, in_l1, out_l1);
@@ -351,7 +356,7 @@ std::vector<PlanC> Planner::plan_others(uint32_t M, std::optional<uint32_t> th, 
         }
     }
     // (NAT-4: not with transpose_a / a sub-device; NAT5: in0_column_offset only on a natural-K-order weight)
-    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev)) {
+    if ((!th || *th == 32) && !(w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev || epi_.rm)) {
         auto pr = rows(M, in_l1, out_l1);
         if (pr) {
             out.push_back(*pr);
@@ -382,7 +387,7 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
     // NAT-4: so do transpose_a (the tt in0 sender's swapped strides) and a sub-device (no bank-anchored placement)
     // (NAT5: in0_column_offset: BANDS / ROWS read the window through astream_out's Kt_in / AMM_IN_KOFF on a natural-K-order
     // weight; a bank-major one (kt8) keeps 1D / 2D)
-    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev;
+    const bool tiles_only = w_.il || epi_.tra || (epi_.coff && w_.kt8) || w_.subdev || epi_.rm;  // (NAT12b: rm)
     if (tiles_only && (fP || (fs && *fs != "1D" && *fs != "2D"))) {
         throw std::invalid_argument(w_.il ? "this weight is read tile by tile in place (1D / 2D plans only)"
                                           : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");

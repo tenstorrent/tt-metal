@@ -99,6 +99,7 @@ struct CostEpi {
     Dt bdt = Dt::BF16;  // NAT: the bias's dtype (its CB bytes)
     bool tra = false;   // NAT-4: transpose_a (the activation stored [K, M]; 1D / 2D with the tt in0 sender, C++ only)
     bool coff = false;  // NAT5: in0_column_offset (a K-column window of a wider activation; 1D / 2D, tt in0 sender)
+    bool rm = false;    // NAT12b: a row-major output (1D / 2D, one output block per core, no remainder subblock)
     bool fp32_out() const { return odt == Dt::FP32; }
     std::optional<OutGeo> out_geo;  // ISR-5: set for an L1-sharded output (native_matmul plan_entry)
 };

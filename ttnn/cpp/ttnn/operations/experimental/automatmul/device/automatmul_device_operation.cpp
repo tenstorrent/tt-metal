@@ -255,6 +255,9 @@ uint64_t native_launch_hash(const NativeLaunch& L, const AutomatmulInputs& t) {
                        uint64_t(L.epi.tra)}) {
         combine(h, v);
     }
+    if (L.epi.rm) {  // NAT12b: only when set, so every other program's hash stays as it was
+        combine(h, 0x726d6f7574ULL);
+    }
     // FAB (DESIGN.md 2.41 item 4): a program built without the fabric bit is never reused with it (and back); off adds
     // nothing, so the default key is unchanged
     if (L.fabric) {

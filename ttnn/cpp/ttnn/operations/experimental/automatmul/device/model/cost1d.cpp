@@ -4102,7 +4102,7 @@ bool enabled() {
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool w_interleaved) {
     const int64_t Mt = cdiv(M, 32);
-    if (!(mt_min(w, epi.tra) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
+    if (!(mt_min(w, epi.tra || epi.rm) <= Mt && Mt <= MT_MAX) || w.Kt < 1) {
         return std::nullopt;
     }
     CandKw kw;  // dict(places=PLANNER_PLACES) + _cand_kw() + geo + w_interleaved + epi_kw
