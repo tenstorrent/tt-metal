@@ -14,17 +14,23 @@ from ..roofline import VISITS
 from .program import FP32_COPIES, buffers, pack, semaphores
 
 
-def validate_grid(mesh, root):
+def validate_grid(mesh, root, *, extended=False):
     """Validate the coordinates consumed by the DM kernels on every rank before issuing a multicast."""
     import ttnn
 
     from ..layer import buffer, kernel, workers
 
-    coords, cores = workers(72)
+    if extended:
+        from .prefill.grid import extended_grid
+
+        coords, cores, routes = extended_grid(mesh)
+        print("Wide grid rectangle count", routes[108], flush=True)
+    else:
+        coords, cores = workers(72)
     physical = [mesh.worker_core_from_logical_core(c) for c in coords]
 
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([72, 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        ttnn.Shape([len(coords), 32, 32]), ttnn.uint32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
     path = root / "models/demos/blackhole/qwen38_flash_next/ttnn/fused/gr_read/kernels/noc_probe.cpp"
     probe = kernel(
@@ -42,7 +48,10 @@ def validate_grid(mesh, root):
     origin = dm[0, 0]
     assert torch.equal(dm[:, :, :2], dm[:, :, 2:])
     assert torch.equal(dm[0, :, :2], torch.tensor([(c.x, c.y) for c in physical]))
-    for i, observed in enumerate(dm[0]):
+    if extended:
+        print("Additional NoC0/1 XY", dm[0, 72:, :2].tolist(), flush=True)
+        assert [x | (y << 8) for x, y in dm[0, :, :2].tolist()] == routes[:108]
+    for i, observed in enumerate(dm[0, :72]):
         # Verify the full extent of each multicast rectangle, including the gap between them.
         left = origin[0] + (2 if i % 9 >= 7 else 0)
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)

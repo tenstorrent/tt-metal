@@ -25,7 +25,7 @@ inline void write(
     uint32_t blocks,
     uint32_t x0,
     uint32_t y0,
-    volatile tt_l1_ptr Plan* full,
+    volatile tt_l1_ptr Full* full,
     Release release,
     Mark mark) {
     DataflowBuffer compact(54), dense(7), scales(45), source(46), stash(47), activation(56);
@@ -46,6 +46,25 @@ inline void write(
     const uint32_t waves = full->waves;
     const uint32_t start = (worker / 9) * waves;
     plan->waves = waves;
+#ifdef INK_MOE_PACKED
+    // Local DMA for the entire token index, then one contiguous read
+    // for this worker row's weights from the coordinator. Barrier 3
+    // holds the shared schedule in place until all row reads finish.
+    const uint32_t addr = reinterpret_cast<uint32_t>(full);
+    noc.async_read(
+        UnicastEndpoint{},
+        compact,
+        header_bytes + 8 * waves * token_bytes,
+        {.noc_x = my_x[0], .noc_y = my_y[0], .addr = addr},
+        {});
+    noc.async_read(
+        UnicastEndpoint{},
+        compact,
+        waves * weight_bytes,
+        {.noc_x = x0, .noc_y = y0, .addr = addr + prefix_bytes + start * weight_bytes},
+        {.offset_bytes = prefix_bytes});
+    noc.async_read_barrier();
+#else
     for (uint32_t b = 0; b < waves * 8; ++b) {
         const uint32_t n = full->length[b];
         plan->length[b] = n;
@@ -63,6 +82,7 @@ inline void write(
             plan->weight[i][j] = full->items[b][j].weight;
         }
     }
+#endif
     compact.push_back(compact_pages);
     // The two synchronization points in parallel dispatch have each
     // added 72 arrivals. All cached input and compact plans are now live.
@@ -72,6 +92,7 @@ inline void write(
     const uint32_t stash_addr = stash.get_write_ptr();
     auto send = [&](uint32_t i) {
         source.wait_front(1);
+        mark(20 + 6 * i);
         const uint32_t b = start + i;
         // Stripe all 8 neighboring blocks over distinct rows. Each of the
         // nine columns holds one activation tile from each assigned block.
@@ -83,11 +104,19 @@ inline void write(
             {.noc_x = x0 + column(worker), .noc_y = y0 + b % 8, .addr = stash_addr + (b / 8) * 2048});
         noc.async_write_barrier();
         source.pop_front(1);
+        mark(21 + 6 * i);
     };
     for (uint32_t i = 0; i < waves; ++i) {
         const uint32_t b = start + i;
         const uint32_t n = plan->length[b];
         dense.reserve_back(72);
+        mark(18 + 6 * i);
+#ifdef INK_MOE_SPLIT_X
+        const bool split = i != 0 && plan->expert[b] == plan->expert[b - 1];
+        if (split) {
+            Semaphore<>(3).set(i + 1);
+        }
+#endif
         if (n < 16) {
             noc.async_write_zeros(dense, (16 - n) * 4608, {.offset_bytes = n * 4608});
             noc.async_write_zeros(dense, (16 - n) * 4608, {.offset_bytes = (16 + n) * 4608});
@@ -100,15 +129,26 @@ inline void write(
             const uint32_t x = x0 + column(token), y = y0 + token % 72 / 9;
             noc.async_read(
                 UnicastEndpoint{}, dense, 4608, {.noc_x = x, .noc_y = y, .addr = src}, {.offset_bytes = index * 4608});
-            noc.async_read(
-                UnicastEndpoint{},
-                dense,
-                4608,
-                {.noc_x = x, .noc_y = y, .addr = src + 4608},
-                {.offset_bytes = (16 + index) * 4608});
+#ifdef INK_MOE_SPLIT_X
+            if (!split)
+#endif
+            {
+                noc.async_read(
+                    UnicastEndpoint{},
+                    dense,
+                    4608,
+                    {.noc_x = x, .noc_y = y, .addr = src + 4608},
+                    {.offset_bytes = (16 + index) * 4608});
+            }
         }
         noc.async_read_barrier();
+#ifdef INK_MOE_SPLIT_X
+        if (split) {
+            Semaphore<>(4).wait_min(i + 1);
+        }
+#endif
         dense.push_back(72);
+        mark(19 + 6 * i);
         if (i > 0) {
             send(i - 1);
         }
@@ -134,8 +174,14 @@ inline void write(
     noc.async_write_zeros(DataflowBuffer(17), blocks * 4096);
     noc.write_zeros_l1_barrier();
     mark(13);
+#ifdef INK_MOE_TIMES
+    uint32_t gather_ticks = 0;
+#endif
     for (uint32_t i = 0; i < waves * 2; ++i) {
         activation.reserve_back(36);
+#ifdef INK_MOE_TIMES
+        const auto begin = get_timestamp_32b();
+#endif
         for (uint32_t j = 0; j < 36; ++j) {
             const uint32_t tile = (j + worker) % 36;
             const uint32_t peer = (i % 2) * 36 + tile;
@@ -148,7 +194,13 @@ inline void write(
         }
         noc.async_read_barrier();
         activation.push_back(36);
+#ifdef INK_MOE_TIMES
+        gather_ticks += get_timestamp_32b() - begin;
+#endif
     }
     mark(12);
+#ifdef INK_MOE_TIMES
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(DataflowBuffer(53).get_write_ptr())[14] = gather_ticks;
+#endif
 }
 }  // namespace ink::moe::prefill::resident

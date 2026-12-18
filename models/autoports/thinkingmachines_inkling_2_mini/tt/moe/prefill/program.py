@@ -54,6 +54,7 @@ def program(
     precise_situ=False,
     precise_norm=False,
     resident=False,
+    experiment="",
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -72,12 +73,16 @@ def program(
             raise ValueError("Expected packed [32,32] FP32 tiled outer factors")
     coords, cores = workers(72)
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
+    test_flags = {"P": "PACKED", "M": "ROW_MOP", "X": "SPLIT_X", "A": "PRIOR"}
+    if experiment and (not resident or set(experiment) - test_flags.keys()):
+        raise ValueError("P, M, X and A are resident XA diagnostics")
     if resident:
         if not (low_x is not None and low_a and exact and scaled):
             raise ValueError("The resident expert diagnostic requires exact XA")
         if dual or share or spread or reuse or exchange != "full":
             raise ValueError("The resident expert diagnostic has its own exchange protocol")
         flags.append(("INK_MOE_RESIDENT", "1"))
+        flags.extend(("INK_MOE_" + name, "1") for key, name in test_flags.items() if key in experiment)
         parallel = True
     if precise_situ:
         flags.append(("INK_MOE_SITU", "1"))
@@ -110,6 +115,8 @@ def program(
     if reuse in ("down", "both"):
         flags.append(("INK_MOE_REUSE_DOWN", "1"))
     sem_ids = [6, 7]
+    if "X" in experiment:
+        sem_ids.extend((3, 4))
     if share:
         sem_ids.append(5)
     if pair:

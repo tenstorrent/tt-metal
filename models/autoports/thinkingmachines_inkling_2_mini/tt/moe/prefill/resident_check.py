@@ -48,6 +48,7 @@ def schedule(ids):
     down_reads = 0
     active = None
     batches = 0
+    pending = None
     for i in range(2 * span):
         group = [owners[i % 2 * 4 + j][i // 2] for j in range(4)]
         assert group == blocks[i * 4 : (i + 1) * 4]
@@ -61,6 +62,9 @@ def schedule(ids):
             first = (mask | 8) >> j
             width = (first & -first).bit_length()
             assert 1 <= width <= 4 - j
+            if pending is not None:
+                assert pending == (i * 4 + j, width)
+                pending = None
             if active is None:
                 active = group[j][0]
                 down_reads += 1
@@ -75,7 +79,17 @@ def schedule(ids):
             batches += 1
             if mask & (1 << (j - 1)):
                 active = None
-    assert active is None and seen == ordered.tolist()
+            else:
+                assert j == 4
+                b = (i + 1) * 4
+                assert b + 4 <= len(blocks) and blocks[b][0] == active
+                rows = 1
+                while rows < 4 and blocks[b + rows][0] == active:
+                    rows += 1
+                ahead = {t for _, ts in blocks[b : b + rows] for t in ts}
+                assert not used.intersection(ahead)
+                pending = (b, rows)
+    assert active is None and pending is None and seen == ordered.tolist()
     unique = sum(bool(a) for a in assignments)
     assert down_reads == unique and unique <= sum(pair_reads) <= unique + 7
     matrix = 2304 * 288 * 2

@@ -85,6 +85,22 @@ def resident_times(profile):
     t = ((raw - raw[:, :1, [2]] + 2**31) % 2**32 - 2**31).float() / 1350
     last = t.amax(1)
     elapsed = last - t[:, :, 2].amin(1)[:, None]
+    w = t[:, :, 16 : 16 + 6 * waves].reshape(4, 72, waves, 6)
+    reserve, inputs, activated, sent = w[:, :, :, 2:].unbind(-1)
+    loaded = w[:, :, :, 1] - w[:, :, :, 0]
+    activation_gather = raw[:, :, 14].float() / 1350
+    writer = {
+        "reader": loaded.median(),
+        "inputs": (inputs - reserve).median(),
+        "produce": (activated - inputs).median(),
+        "store": (sent - activated).median(),
+        "all W2 gathers": activation_gather.median(),
+        "latest worker gathers": activation_gather.amax(1).median(),
+    }
+    if waves > 1:
+        writer["wait input space"] = (reserve[:, :, 1:] - inputs[:, :, :-1]).median()
+        writer["wait issued"] = (activated[:, :, :-1] - inputs[:, :, 1:]).median()
+    print("resident stages us", {name: round(float(v), 2) for name, v in writer.items()}, flush=True)
     tags = {
         3: "routing",
         4: "schedule",
@@ -124,6 +140,7 @@ def check(
     precise_situ=False,
     precise_norm=False,
     resident=False,
+    experiments=("",),
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -155,8 +172,11 @@ def check(
             ]
         elif sweep and mode == "XA":
             variants = [(False, "", False, False), (False, "", True, False), (False, "both", True, False)]
-        for (dual, reuse, share, spread), exchange in itertools.product(variants, exchanges):
-            print("variant", dual, reuse, share, spread, exchange, flush=True)
+        for (dual, reuse, share, spread), exchange, run_id in itertools.product(
+            variants, exchanges, range(len(experiments))
+        ):
+            experiment = experiments[run_id]
+            print("variant", dual, reuse, share, spread, exchange, experiment, flush=True)
             for rows in sizes:
                 padded = (rows + 31) // 32 * 32
                 select = torch.arange(rows) % len(x)
@@ -187,7 +207,7 @@ def check(
                 )
                 residual = input_rows(lo) if "X" in mode else None
                 extra = [] if residual is None else [residual]
-                if fast:
+                if fast and run_id == 0:
 
                     def run():
                         launch(
@@ -225,6 +245,7 @@ def check(
                     precise_situ=precise_situ,
                     precise_norm=precise_norm,
                     resident=resident,
+                    experiment=experiment,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -277,6 +298,8 @@ def main():
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
+    ap.add_argument("--wide-grid", action="store_true")
+    ap.add_argument("--experiments", nargs="+", default=["base"], help="Resident options P M X A, e.g. base PM PMXA")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -287,7 +310,7 @@ def main():
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
     )
     try:
-        validate_grid(mesh, root)
+        validate_grid(mesh, root, extended=args.wide_grid)
         for visit in args.visits:
             check(
                 mesh,
@@ -307,6 +330,7 @@ def main():
                 args.precise_situ,
                 args.precise_norm,
                 args.resident,
+                ["" if v == "base" else v for v in args.experiments],
             )
     finally:
         ttnn.close_mesh_device(mesh)

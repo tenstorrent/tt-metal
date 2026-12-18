@@ -31,7 +31,11 @@ inline void move(const volatile Compact* plan, uint32_t block, uint32_t n, float
 inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
     tilize_rows<7>();
     reconfig_data_format<SrcOrder::Reverse>(0, 1);
+#ifdef INK_MOE_ROW_MOP
+    matmul_block_init<true>(0, 1);
+#else
     matmul_block_init(0, 1);
+#endif
     tile_regs_acquire();
     DataflowBuffer weights(1);
     for (uint32_t half = 0; half < 2; ++half) {
@@ -40,9 +44,13 @@ inline bool gate_up(DataflowBuffer& factors, uint32_t i, bool load) {
             if (load) {
                 weights.wait_front(base + 8);
             }
+#ifdef INK_MOE_ROW_MOP
+            matmul_block_k<true>(0, 1, k, base, half, 0, 1, 1, 1, 8, 1);
+#else
             for (uint32_t j = 0; j < 8; ++j) {
                 matmul_block(0, 1, k + j, base + j, half, 0, 1, 1, 1);
             }
+#endif
         }
     }
     const bool retire = (factors.read_tile_value<uint32_t>(0, factors_flags + i) & 256u) != 0;
@@ -90,6 +98,14 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
     auto* plan = reinterpret_cast<const volatile Compact*>(plan_addr);
     auto* high = reinterpret_cast<float*>(result.get_write_ptr() << 4);
     auto* low = reinterpret_cast<float*>(residual.get_write_ptr() << 4);
+#ifdef INK_MOE_PRIOR
+    bool pending = false;
+    auto prepare = [&](uint32_t b, uint32_t rows) {
+        prior.reserve_back(rows);
+        move<true>(plan, b, rows, reinterpret_cast<float*>(prior.get_write_ptr() << 4), high, low);
+        prior.push_back(rows);
+    };
+#endif
 #endif
     bool next_down = true;
     for (uint32_t group = 0; group < waves * 2; ++group) {
@@ -105,11 +121,20 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
             const uint32_t remaining = (retire | 8u) >> index;
             const uint32_t n = remaining & 1 ? 1 : remaining & 2 ? 2 : remaining & 4 ? 3 : 4;
             [[maybe_unused]] const uint32_t block = group * 4 + index;
+#ifdef INK_MOE_PRIOR
+#ifdef TRISC_PACK
+            if (!pending) {
+                prepare(block, n);
+            }
+            pending = false;
+#endif
+#else
             prior.reserve_back(n);
 #ifdef TRISC_PACK
             move<true>(plan, block, n, reinterpret_cast<float*>(prior.get_write_ptr() << 4), high, low);
 #endif
             prior.push_back(n);
+#endif
             tile_regs_acquire();
             prior.wait_front(n);
             reconfig_data_format_srca(51);
@@ -119,20 +144,42 @@ inline void compute([[maybe_unused]] uint32_t blocks) {
             }
             prior.pop_front(n);
             reconfig_data_format<SrcOrder::Reverse>(56, 48);
+#ifdef INK_MOE_ROW_MOP
+            matmul_block_init<true>(56, 48, 0, 1, n, 9);
+#else
             matmul_block_init(56, 48);
+#endif
             if (next_down) {
                 weights.wait_front(9);
             }
+#ifdef INK_MOE_ROW_MOP
+            matmul_block_k<true>(56, 48, index * 9, 0, 0, 0, 1, n, 9, 9, 1);
+#else
             for (uint32_t j = 0; j < n; ++j) {
                 for (uint32_t k = 0; k < 9; ++k) {
                     matmul_block(56, 48, (index + j) * 9 + k, k, j, 0, 1, 1, 1);
                 }
             }
+#endif
             next_down = (retire & (1u << (index + n - 1))) != 0;
             if (next_down) {
                 weights.pop_front(9);
             }
             tile_regs_commit();
+#if defined(INK_MOE_PRIOR) && defined(TRISC_PACK)
+            // Repeated blocks of the same expert never share tokens.
+            // Begin gathering the next sub-batch during the last dot
+            // products instead of waiting until after the scatter.
+            if (!next_down) {
+                const uint32_t next = block + n;
+                uint32_t rows = 1;
+                while (rows < 4 && plan->expert[next + rows] == plan->expert[next]) {
+                    ++rows;
+                }
+                prepare(next, rows);
+                pending = true;
+            }
+#endif
             partial.reserve_back(n);
             tile_regs_wait();
             pack_reconfig_data_format(49);

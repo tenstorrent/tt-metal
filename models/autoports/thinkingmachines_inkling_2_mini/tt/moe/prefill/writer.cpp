@@ -8,7 +8,11 @@
 #endif
 
 namespace ink::moe::prefill {
+#ifdef INK_MOE_PACKED
+using Schedule = volatile tt_l1_ptr resident::Full*;
+#else
 using Schedule = volatile tt_l1_ptr Plan*;
+#endif
 
 inline void assign_blocks(Schedule plan, Words count, Words cursor) {
     uint32_t blocks = 0;
@@ -21,12 +25,17 @@ inline void assign_blocks(Schedule plan, Words count, Words cursor) {
         }
     }
     while (blocks % 8) {
+#ifdef INK_MOE_PACKED
+        plan->expert[blocks] = plan->expert[blocks - 1];
+#else
         plan->expert[blocks] = 0;
+#endif
         plan->length[blocks++] = 0;
     }
     plan->waves = blocks / 8;
 }
 
+#ifndef INK_MOE_PACKED
 inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, Words cursor) {
     for (uint32_t e = 0; e < 128; ++e) {
         count[e] = 0;
@@ -48,6 +57,7 @@ inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, 
         }
     }
 }
+#endif
 }  // namespace ink::moe::prefill
 
 void kernel_main() {
@@ -333,6 +343,24 @@ void kernel_main() {
                 const uint32_t expert = storage[256 + 16 * i + j];
                 const uint32_t pos = storage[expert];
                 storage[expert] = pos + 1;
+#ifdef INK_MOE_PACKED
+                // Send each entry to its identical offset in the coordinator. Every worker
+                // needs all token IDs but only a local span of weights.
+                auto publish = [&](auto& entry, uint32_t value) {
+                    entry = value;
+                    if (worker != 0) {
+                        const auto addr = reinterpret_cast<uint32_t>(&entry);
+                        noc.async_write(
+                            UnicastEndpoint{},
+                            UnicastEndpoint{},
+                            sizeof(entry),
+                            {.addr = addr},
+                            {.noc_x = x0, .noc_y = y0, .addr = addr});
+                    }
+                };
+                publish(plan->token[pos / group_size][pos % group_size], worker * 32 + i);
+                publish(plan->weight[pos / group_size][pos % group_size], storage[256 + 16 * i + j + 8]);
+#else
                 auto& entry = plan->items[pos / group_size][pos % group_size];
                 entry.token = worker * 32 + i;
                 entry.weight = storage[256 + 16 * i + j + 8];
@@ -347,6 +375,7 @@ void kernel_main() {
                         {.addr = addr},
                         {.noc_x = x0, .noc_y = y0, .addr = addr});
                 }
+#endif
             }
         }
         noc.async_write_barrier();
@@ -358,8 +387,12 @@ void kernel_main() {
 #ifndef INK_MOE_PARALLEL
         make_plan(reinterpret_cast<Words>(dispatch.get_write_ptr()), plan, rows, storage, storage + 128);
 #endif
+#ifdef INK_MOE_PACKED
+        const uint32_t bytes = resident::header_bytes + 8 * resident::token_bytes * plan->waves;
+#else
         constexpr uint32_t header = 64 + 8 * capacity;
         const uint32_t bytes = header + 8 * sizeof(Entry) * group_size * plan->waves;
+#endif
         auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {
             noc.async_write_multicast(
                 meta,

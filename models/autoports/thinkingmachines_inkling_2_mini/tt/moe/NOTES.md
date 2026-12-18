@@ -54,6 +54,8 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 19:38 | Both column sets on B1 | 0.08 | 0.02 | 64a9d833f3 passed 70 cases at B1 and B16. See timing below. |
 | 19:39 | Larger gate/up and down transfers | 0.12 | 0.08 | Native compilation and 3872 simulated worker schedules passed. Awaiting device validation. |
 | 19:42 | Resident weights on hardware | 0.08 | 0.01 | 701bd7cad4 passed all ten comparisons across visits 0 and 5. See timing below. |
+| 19:44 | Diagnostic integration | 0.06 | 0.02 | 5a0856a8481 preserved mode 3 through 1024 and on non-XA. Mode 4 uses resident kernels on larger XA. |
+| 19:46 | Packed routing and projection overlap | 0.40 | 0.12 | Native compilation and CPU checks passed, including prefetch safety on 216 schedules. Device checks pending. |
 
 ### Device results on 8f3296e606b
 
@@ -272,3 +274,14 @@ The 701bd7cad4 diagnostic used distinct long-prompt prefixes, both precision fla
 | 2048 | 9.526 | 8.634 | 9.626 | 8.544 |
 
 Resident traces include route records and timing writes. At 2048 positions the last worker completed compact dispatch in 0.818–0.822 ms, then gate/up through activation storage in another 3.92–4.12 ms. The down projection and final combination took another 3.51–3.55 ms. This fell short of the 5–7 ms estimate despite the weight savings.
+
+### Profiling the remaining long-prompt cost
+
+The optional prefill.scaled_probe --resident --experiments base P PM PMX PMXA --fast4 --wide-grid --precise-situ --precise-norm --long --modes XA --visits 0 5 --rows 128 1024 2048 compares each stage with the decoder. All resident configurations use 1236 KiB per core including timing. Additional timestamps measure input arrival, activation publishing and W2 gather service. The no-transfer grid probe writes each worker's own coordinates to DRAM before any remote L1 operation. It checks all 108 points against the physical coordinates, on both NoCs and all four ranks, in addition to checking the original 9×8 map.
+
+- P separates the token index from the route weights in the dispatch table. Each route owner writes a 16-bit token and a 32-bit weight to identical offsets on the coordinator. Broadcast only the header and token index to all workers, then read the contiguous local range of weights. The previous full-plan and scalar compaction phases took about 440 µs together. At 2048 rows this reduces the broadcast from about 149 KiB to 36 KiB and replaces the local scalar loop with one DMA copy.
+- M runs eight contiguous K steps per gate/up call. It also turns W2 into one 9-step block call for up to four rows of tiles, each using one shared weight stripe. The K order is unchanged.
+- X uses both NoCs to retrieve the 144 KiB high and low terms when the expert's gate/up matrix is already resident. The writer reserves each slab, then the reader and writer own disjoint halves. Synchronization words 3 and 4 count prepared and completed slabs. At expert boundaries the reader streams weights instead.
+- A begins restoring the next W2 batch while PACK waits for the previous result. This only happens within the same expert. The token sets must be disjoint, which is checked by resident_check.py. Pending batches are consumed before the next gather.
+
+These changes leave the 72-core FPU and DRAM floors unchanged. The budget is 0.1–0.25 ms less dispatch time, 0.5–1 ms less W13 time and 0.35–0.8 ms less W2 time. These are estimates before device validation. All five programs compiled offline with PMXA, and 250 original descriptor configurations matched 5a0856a8481. The 108-worker grid code also passed host checks on three simulated rectangular topologies.
