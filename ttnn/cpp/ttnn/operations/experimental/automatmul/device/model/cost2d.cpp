@@ -27,8 +27,9 @@
 // latencies are in us (L_PAGE_*, L_RD_IN1: idle first-response times measured at 1.35 GHz). Per-block terms are in us
 // at f: cycles / (f 1e3). The price is in us.
 // The clock: estimate() solves f = clk::clock(dtype, fid, busy / (T(f) 1e3)) by clk::solve_clock (tol 5e-4 GHz, 10
-// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty) +
-// DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC-only bytes; busy does not depend on f, the span does.
+// iterations; DESIGN §1.8, §2.0, §2.10). busy = nob x kernel_busy (pair and block cycles x DUTY_K at the FPU duty x
+// clk::in0_k, CAL2) + clk::k_dram_b() x DRAM bytes + clk::k_noc_b() x NoC-only bytes (DESIGN §2.60); busy does not
+// depend on f, the span does.
 // Bounds: lower_bound() (per configuration, DESIGN §2.38), GridLB (per grid) and simple_lb (P8, DESIGN §2.39) are each
 // a sum / max of terms a + b / f (a, b >= 0), so the value at F_MAX bounds every clock; their clocked forms take the
 // clock at the bound's own activity (clk::fixed_clock). The block recursion (simulate) and the symbolic max-plus step
@@ -3615,7 +3616,7 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
         }
     }
     // The TDP activity (busy core-cycles; DESIGN §1.8, §2.0 Clock): the kernel's busy cycles x DUTY_K, plus per byte
-    // DRAM_CYC_PER_B for DRAM traffic (the weight, a DRAM activation, a DRAM output) and NOC_CYC_PER_B for NoC-only
+    // clk::k_dram_b() for DRAM traffic (the weight, a DRAM activation, a DRAM output) and k_noc_b() for NoC-only
     // traffic (the activation multicast when nbx > 1, the weight multicast when nby > 1, L1 input / output). The weight
     // is read nobm times, the activation nobw times. SUMMED: they draw on one power budget.
     double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb);

@@ -8,8 +8,9 @@
 //
 // The model (DESIGN §1.8, §2.0 "Clock", §2.10): AICLK is set by the firmware's TDP loop, so f is a function of the
 // load's power, and power is counted in busy core-cycles per second G. The callers form
-//   busy = compute cycles x duty_k(precision, FPU duty) + 0.022 per DRAM byte + 0.011 per NoC-only byte
-// (the per-byte terms, MEAS_cp s3, live in the cost models: cost1d / cost2d / cost_bands), divide by the period T to
+//   busy = compute cycles x duty_k(precision, FPU duty) x in0_k(activation format) + k_dram_b() per DRAM byte +
+//   k_noc_b() per NoC-only byte
+// (CAL2, DESIGN §2.60: the role probes' terms, below; the cost models cost1d / cost2d / cost_bands / cost_rows form it), divide by the period T to
 // get G = busy / (T us x 1e3), and read f = clock(dtype, fid, G) off the die's contour: piecewise linear in G per
 // precision, F_MAX below the measured range, never below F_MIN (the firmware floor). The period itself depends on f
 // (cycles / f), so f is a fixed point f = clock(busy / T(f)); g(f) = clock(...) - f falls with f, so the root is
@@ -158,8 +159,14 @@ double in0_k(double act_bpd);
 // probes "dram_tile:<b>" / "dram_strip:<b>" (DRAM) and "noc_far:<b>" (an L1 read ~11 hops away, a multicast row's
 // path) against the contour kernel on the same die and session (clock.cpp: the points). Every cost model's TDP
 // activity (cost1d / cost2d / cost_bands / cost_rows / ccl_model) takes its byte terms from these (k_dram_b / k_noc_b).
-inline constexpr double K_DRAM_B = 0.0124;  // CAL2_PENDING
-inline constexpr double K_NOC_B = 0.0117;   // CAL2_PENDING
+// QB2 (exabox 291532, qb2-120-p03t06 dies 0-3, 55 / 88 cores, bf8 LoFi, 8-32 KB per K block): DRAM 32 points
+// (tile pages 0.0182, strips 0.0175), mean 0.0178 (sd 0.003); noc_far 16 points, mean 0.0147 (sd 0.0035); noc_near
+// 0.0036. Galaxy (291533, a09u08 chips 0 / 20, 32 cores): 0.0124 / 0.0117 / 0.0014, read on a 32-to-55-core chord of a
+// contour that bends sharply above 32 cores (the chord's slope 42 against >= 53 locally): a lower bound, consistent
+// with QB2's within that bias. One constant for both platforms (the same silicon; ratios die-independent, §2.10): QB2's,
+// whose contour points 22 cores apart read the local slope. DESIGN §2.60.
+inline constexpr double K_DRAM_B = 0.0178;
+inline constexpr double K_NOC_B = 0.0147;
 // the form before CAL2 (MEAS_cp s3: AICLK -1.2 % per 100 GB/s of paced DRAM reads on the bf8 LoFi contour), for the
 // debug hook CAL2=0 only
 inline constexpr double K_DRAM_B_CPS3 = 0.022, K_NOC_B_CPS3 = 0.011;

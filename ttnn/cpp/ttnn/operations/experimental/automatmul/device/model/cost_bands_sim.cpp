@@ -2417,8 +2417,8 @@ std::tuple<double, double, Detail> Sim::run() {
     return {end, busy, det};
 }
 
-// busy core-cycles per second / 1e9 (the contour's G): (compute + 0.022 / DRAM byte + 0.011 / NoC byte) / T (DESIGN
-// §1.8)
+// busy core-cycles per second / 1e9 (the contour's G): (compute x in0_k + k_dram_b / DRAM byte + k_noc_b / NoC byte) / T
+// (DESIGN §1.8, §2.60; busy_cyc carries in0_k)
 double activity(const Detail& det, double T) {
     return (det.busy_cyc + clk::k_dram_b() * det.dram_bytes + clk::k_noc_b() * det.noc_bytes) / (T * 1e3);
 }

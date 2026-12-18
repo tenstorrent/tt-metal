@@ -26,8 +26,8 @@
 // Units: per-block terms are us at f; ILCF2 and the door / NoC terms count AICLK cycles (fk = f x 1e3 cycles per us
 // converts); DRAM channel rates are fixed in GB/s (noc::CH_GBPS), so their cycle cost grows with f.
 // Clock: estimate() solves f = clk::clock(busy / T(f)) (clk::solve_clock, regula falsi, DESIGN §1.8 / §2.0), busy =
-// compute busy cycles x clk::duty_k (FPU duty; FIT2c: every 1D plan) + 0.022 per DRAM byte + 0.011 per NoC-only
-// byte. The il closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no
+// compute busy cycles x clk::duty_k (FPU duty; FIT2c: every 1D plan) x clk::in0_k (the activation's format, CAL2) +
+// clk::k_dram_b() per DRAM byte + clk::k_noc_b() per NoC-only byte (DESIGN §2.60). The il closed form uses clk::fixed_clock (T is a max of a + b / f terms). lower_bound prices at F_MAX (no
 // term grows with f).
 
 #include "cost1d.hpp"

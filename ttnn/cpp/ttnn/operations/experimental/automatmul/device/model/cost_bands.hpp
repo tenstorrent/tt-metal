@@ -19,7 +19,7 @@
 // (= B per ns) or B per cycle.
 //
 // Clock: estimate_plan solves f = clock(activity(T(f))) (clk::solve_clock, regula falsi, tolerance 1e-3): activity =
-// (busy cycles + DRAM_CYC_PER_B x DRAM bytes + NOC_CYC_PER_B x NoC bytes) / T, the clock read from the die's TDP
+// (busy cycles x in0_k + k_dram_b x DRAM bytes + k_noc_b x NoC bytes, §2.60) / T, the clock read from the die's TDP
 // contour for the weight's dtype and fidelity (DESIGN §1.8, §2.0 Clock, §2.10). Some state carries from one clock
 // iteration to the next (each bank's busy fraction ub; with BANDS_SIM=1 also the forward rounds fwd_iv), so the solved
 // price depends on the iteration path (DESIGN §2.38: hysteresis of the iterated state, not a device mechanism).

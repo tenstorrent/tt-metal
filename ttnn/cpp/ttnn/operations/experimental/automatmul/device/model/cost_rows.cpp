@@ -14,8 +14,8 @@
 // tiles) also waits for its first KCB window behind the start-up burst (processor sharing at the aggregate rate, DESIGN
 // §2.18 L1). Output: each core's write issue, or the DRAM output at 8 x CH_GBPS after the first core (the read channel
 // rate; an assumption, CONSTANTS_REGISTER), + the write barrier; T = ROWS_FIXED_US + end (the old fitted fixed term,
-// cost_bands_internal.hpp). The clock: clk::solve_clock on the activity (busy cycles + 0.022 / DRAM byte + 0.011 / NoC
-// byte) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
+// cost_bands_internal.hpp). The clock: clk::solve_clock on the activity (busy cycles x in0_k + k_dram_b / DRAM byte +
+// k_noc_b / NoC byte; CAL2, DESIGN §2.60) / T, tolerance 1e-3 GHz (DESIGN §1.8). Closed form: maxima and sums over cores and rectangles.
 
 #include "cost_bands.hpp"
 #include "cost_bands_internal.hpp"
