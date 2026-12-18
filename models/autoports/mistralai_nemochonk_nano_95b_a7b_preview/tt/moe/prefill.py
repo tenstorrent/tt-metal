@@ -691,6 +691,9 @@ def split_program(y, lc, xc, cores, round_x):
 
 
 GD_FUSED = os.environ.get("NEMO_MOE_GD_FUSED", "1") == "1"
+# measured (moe_pf_gd, decode L1 reserved): gate+down+all-gathers+to_layout 0.937 -> 0.790 ms at T=8192, but
+# 0.249 -> 0.363 ms at T=1024 (the [T,320] fp32 linear on few cores + the split program), 0.248 -> 0.229 at 128
+GD_FUSED_MIN_T = 4096
 
 
 def gate_down(w: MoEWeights, u):
@@ -798,7 +801,7 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
         PROF = {"_T": T}
         _CALLS.append(PROF)
     _mark(mesh, "pre")
-    if GD_FUSED and w.gd_t is not None:
+    if GD_FUSED and w.gd_t is not None and T >= GD_FUSED_MIN_T:
         logits, x = gate_down(w, u)
         _mark(mesh, "gate_down")
     else:
