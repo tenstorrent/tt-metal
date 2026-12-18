@@ -1,4 +1,4 @@
-Current item: combine corrected QKV and output projections in wide prefill | started 2026-12-18 17:43:43 UTC | next: verify all projection corrections against serial decoding | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
+Current item: isolate projection and expert precision on a fixed attention build | started 2026-12-18 17:45:16 UTC | next: reduce decode controller communication | latest B1 32768 DRAM utilization: 45.04% at c0545647df2
 
 # Inkling 2 Mini on QB2
 
@@ -536,3 +536,9 @@ At c0545647df2, 0.025 h device, the S precision run with pipelined QK, team redu
 | 16 | 4,096 | 13958 / 1157 / 12801 | 10676 / 2700 / 7975 | 4358 / 88 / 4271 | 19337 / 13648 / 5689 | 905 / 450 / 454 |
 | 16 | 32,768 | 13950 / 1157 / 12793 | 22423 / 10040 / 12383 | 4858 / 88 / 4770 | 19352 / 13772 / 5579 | 982 / 450 / 532 |
 | 16 | 1,048,448 | 13959 / 1157 / 12802 | 439551 / 270054 / 169496 | 20590 / 88 / 20503 | 19302 / 13710 / 5592 | 1310 / 450 / 860 |
+
+### Precision comparison at fixed scheduling and attention arithmetic
+
+Estimate 0.06 h development, 0.06 h device. Keep identical local reductions, dual KV reads, early expert scheduling, fixed attention and one shared set of 24 scaled weight tensors. Cross activation corrections at QKV, WO and MoE over the same 579 input rows and 553 scored positions. A second QKV term costs ~0.3 ms B1 by the distribution bound above, WO up to ~0.1 ms and the expert trial XA ~0.6 ms. Measure the end-to-end step for the endpoints.
+
+At 086aa7a06df all 25 shapes and visits returned identical outputs with local stripe fences and vector TP sums. At 1,2,4,8,16 rows median pairwise savings were 3.41,2.25,8.63,2.51,7.81 μs per visit. The B1 extrapolation 0.164 ms matches the estimate. Visit 47 regressed across shapes so confirm on full traces. Device 0.009 h. At 61146f346af, dual KV reads cut 32K global time to 134.50 μs B1 and 1486.88 μs B16. Local 42.78 and 196.55 μs. Expected total saving ~0.12 ms B1 and ~3.42 ms B16.
