@@ -46,6 +46,9 @@ void kernel_main() {
     constexpr uint32_t G = NMB * NKB;
 
     auto issue = [&](uint32_t g) {
+#ifdef PMM_ABLATE_W
+        return;
+#endif
         const uint32_t slot = g % NST;
         const uint32_t kb = g % NKB;
         uint32_t l1 = stg + slot * blkb;
@@ -73,10 +76,12 @@ void kernel_main() {
         noc_semaphore_wait_min(credit, nrecv * (g + 1));
         const uint32_t dst = in1_base + (g % S) * UNITB;
         uint32_t src = stg + slot * blkb;
+#ifndef PMM_ABLATE_FWD
         for (uint32_t i = 0; i < nrecv; ++i) {
             noc_async_write(src, get_noc_addr(rx[i], ry[i], dst), UNITB);
             src += UNITB;
         }
+#endif
         noc_async_write_barrier();
         for (uint32_t i = 0; i < nrecv; ++i) {
             noc_semaphore_inc(get_noc_addr(rx[i], ry[i], wvalid_addr), 1);

@@ -53,7 +53,8 @@ for K, N in SHAPES:
         x = ttnn.from_torch(torch.randn(1, 1, M, K) * 0.1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         fpu = (M / 32) * (K / 32) * (N / 32) * 32 / (110 * 1350e6)
         floor = max(fpu, K * N * 1088 / 1024 / 512e9)
-        for act in [None, ACT_GELU] if (K, N) == (3840, 15360) and M == MS[0] else [None]:
+        gelu = (K, N) == (3840, 15360) and M == MS[0] and os.environ.get("NOGELU") != "1"
+        for act in [None, ACT_GELU] if gelu else [None]:
             pc = mm_program(
                 M, K, N, g.x, g.y, act=None if act is None else ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 0.0)
             )
