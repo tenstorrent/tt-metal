@@ -125,7 +125,27 @@ constexpr bool is_local_page_valid(const LtaLayout& layout, uint32_t local_page)
 // Returns whether every page of a node's L1 region with layout `layout` and pages of `page_size` bytes that the
 // `num_bytes` bytes at `byte_offset` touch holds tensor data. An empty range touches no page.
 constexpr bool are_local_bytes_valid(
-    const LtaLayout& /*layout*/, uint32_t /*page_size*/, uint32_t /*byte_offset*/, uint32_t /*num_bytes*/) {
+    const LtaLayout& layout, uint32_t page_size, uint32_t byte_offset, uint32_t num_bytes) {
+    if (num_bytes == 0) {
+        return true;
+    }
+    // The range's last byte must be addressable.
+    if (num_bytes - 1 > 0xFFFFFFFFu - byte_offset) {
+        return false;
+    }
+    const uint32_t first_page = byte_offset / page_size;
+    const uint32_t last_page = (byte_offset + (num_bytes - 1)) / page_size;
+    if (last_page >= layout.num_valid_pages) {
+        return false;
+    }
+    if (!layout.has_gaps) {
+        return true;
+    }
+    for (uint32_t page = first_page; page <= last_page; ++page) {
+        if (!is_local_page_valid(layout, page)) {
+            return false;
+        }
+    }
     return true;
 }
 

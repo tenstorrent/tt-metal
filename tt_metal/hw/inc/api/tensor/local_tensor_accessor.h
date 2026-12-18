@@ -21,6 +21,10 @@
 template <typename T>
 T get_arg_val(int arg_idx);
 
+// Forward declared from api/dataflow/noc.h, which defines it for DM kernels only.
+template <typename T>
+struct noc_traits_t;
+
 /**
  * @brief A minimal accessor for a tensor's node-local L1 region.
  * LocalTensorAccessor is the local-only counterpart to TensorAccessor.
@@ -44,9 +48,10 @@ T get_arg_val(int arg_idx);
  * Notes:
  *  - LocalTensorAccessor replaces the legacy "pinned CB as L1 pointer" pattern.
  *  - The current API is deliberately minimal; more features will be added as use cases arise.
- *  - In LLK debug mode, an accessor on an L1 tensor bound through a Metal 2.0 token knows which of its pages
- *    hold tensor data. operator[] then checks with ASSERT (see api/debug/assert.h for when it's activated) that the
- *    element is in such a page, and LLK ops check the same for each tile of an operand that operand() makes.
+ *  - In LLK debug mode, an accessor on an L1 tensor bound through a Metal 2.0 token knows which of its pages hold
+ *    tensor data (not padding, not unused bank space). operator[], scoped_lock() and NoC transfers then check with
+ *    ASSERT (see api/debug/assert.h for when it's activated) that they touch only those pages, and LLK ops check the
+ *    same for each tile of an operand that operand() makes. local_mem() is never checked.
  *
  * Template parameters:
  * @tparam T  Element type stored in the local region.
@@ -150,13 +155,7 @@ public:
      */
     [[nodiscard]] friend std::optional<bool> is_access_valid(
         const LocalTensorAccessor& accessor, uint32_t index) noexcept {
-#if defined(ENABLE_LLK_ASSERT)
-        return accessor.holds_tensor_data_at(index * sizeof(T));
-#else
-        (void)accessor;
-        (void)index;
-        return std::nullopt;
-#endif
+        return accessor.holds_tensor_data_in(index, 1);
     }
 
 #if defined(COMPILE_FOR_TRISC)
@@ -178,10 +177,14 @@ public:
 
     /** @brief Lock num_elements elements starting at element `offset`.
      *
+     * In LLK debug mode, the locked elements are checked with ASSERT to be in pages that hold tensor data.
+     *
      * @param offset       Index of the first element to lock.
      * @param num_elements Number of T elements to lock.
      */
     [[nodiscard]] auto scoped_lock(uint32_t offset, uint32_t num_elements) const {
+        // The locked elements are in pages that hold tensor data.
+        ASSERT(holds_tensor_data_in(offset, num_elements).value_or(true));
         return (mem_ + offset).scoped_lock(num_elements);
     }
 
@@ -195,6 +198,8 @@ public:
     [[nodiscard]] CoreLocalMem<T> local_mem() const noexcept { return mem_; }
 
 private:
+    friend struct ::noc_traits_t<LocalTensorAccessor>;
+
 #if defined(COMPILE_FOR_TRISC)
     // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base.
     // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
@@ -210,6 +215,19 @@ private:
         return Operand{l1_address};
     }
 #endif
+
+    // Returns true unless the page check is on and some page that the `num_bytes` bytes at `byte_offset` in the region
+    // touch holds no tensor data. Checks NoC transfers.
+    [[nodiscard]] bool passes_bounds_check(uint32_t byte_offset, uint32_t num_bytes) const noexcept {
+#if defined(ENABLE_LLK_ASSERT)
+        return !checks_pages_ ||
+               tensor_accessor::are_local_bytes_valid(page_layout_, aligned_page_size_, byte_offset, num_bytes);
+#else
+        (void)byte_offset;
+        (void)num_bytes;
+        return true;
+#endif
+    }
 
 #if defined(ENABLE_LLK_ASSERT)
     // Turns on the page check of the tensor described by `Args`, given the binding token's page check word offset and
@@ -231,15 +249,32 @@ private:
         checks_pages_ = true;
     }
 
-    // Returns whether the byte at `byte_offset` in the region is in a page that holds tensor data, or no value when
-    // the page check is off.
-    [[nodiscard]] std::optional<bool> holds_tensor_data_at(uint32_t byte_offset) const noexcept {
+#endif
+
+    // Returns whether every element of [offset, offset + num_elements) is in a page that holds tensor data, or no
+    // value when the page check is off (always outside LLK debug mode). An empty range passes.
+    [[nodiscard]] std::optional<bool> holds_tensor_data_in(uint32_t offset, uint32_t num_elements) const noexcept {
+#if defined(ENABLE_LLK_ASSERT)
         if (!checks_pages_) {
             return std::nullopt;
         }
-        return tensor_accessor::is_local_page_valid(page_layout_, byte_offset / aligned_page_size_);
-    }
+        // sizeof(T) is size_t (64-bit on Gen2); narrow explicitly to uint32_t (always safe).
+        constexpr uint32_t kMaxElements = static_cast<uint32_t>(UINT32_MAX / sizeof(T));
+        if (offset > kMaxElements || num_elements > kMaxElements - offset) {
+            // Past the end of the address space: no page there holds tensor data.
+            return num_elements == 0;
+        }
+        return tensor_accessor::are_local_bytes_valid(
+            page_layout_,
+            aligned_page_size_,
+            offset * static_cast<uint32_t>(sizeof(T)),
+            num_elements * static_cast<uint32_t>(sizeof(T)));
+#else
+        (void)offset;
+        (void)num_elements;
+        return std::nullopt;
 #endif
+    }
 
     CoreLocalMem<T> mem_;
 #if defined(ENABLE_LLK_ASSERT)

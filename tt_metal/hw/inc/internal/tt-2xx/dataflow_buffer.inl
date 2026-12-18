@@ -854,7 +854,7 @@ Noc::async_read(
             // The ordinary issue above always traces (noc_async_read_impl<..., true>); so does the pushed one.
             issue_read_maybe_pushed</*trace=*/true>(src, src_args, l1_addr, bytes, NOC_UNICAST_WRITE_VC, issue_at);
         } else {
-            issue_at(get_src_ptr<AddressType::NOC>(src, src_args));
+            issue_at(get_src_ptr<AddressType::NOC>(src, src_args, bytes));
         }
     };
     if constexpr (Pap == dfb::AccessPattern::BLOCKED) {
@@ -913,7 +913,7 @@ Noc::async_write(
             issue_write_maybe_pushed</*posted=*/false, /*use_trid=*/true, /*trace=*/true>(
                 dst, dst_args, src_addr, bytes, NOC_UNICAST_WRITE_VC, txn_id, issue_at);
         } else {
-            issue_at(get_dst_ptr<AddressType::NOC>(dst, dst_args));
+            issue_at(get_dst_ptr<AddressType::NOC>(dst, dst_args, bytes));
         }
     };
     if constexpr (Cap == dfb::AccessPattern::BLOCKED) {
