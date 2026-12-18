@@ -12,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -168,11 +169,12 @@ void fields(cost1d::Cfg& c, F&& fn) {
 
 template <class F>
 void fields(BandsVariant& v, F&& fn) {
-    auto& [swap, act, compact, l1b] = v;
+    auto& [swap, act, compact, l1b, snd] = v;
     fn("swap", swap);
     fn("act", act);
     fn("compact", compact);
     fn("l1b", l1b);
+    fn("snd", snd);  // R2D5 (DESIGN.md 2.64): GATHER's forced sender count; absent in older plans (read as 0)
 }
 
 template <class F>
@@ -336,6 +338,9 @@ void dec(const json& j, T& v, const std::string& at) {
         fields(v, [&j, &at](const char* n, auto& x) {
             const auto it = j.find(n);
             if (it == j.end()) {
+                if (std::string_view(n) == "snd") {  // R2D5: a plan exported before BandsVariant::snd (default 0)
+                    return;
+                }
                 bad(at + "." + n);
             }
             dec(*it, x, at + "." + n);
