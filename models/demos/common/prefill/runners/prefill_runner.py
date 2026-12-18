@@ -18,7 +18,12 @@ from ttnn.stream_hang_detection import StreamHangDetector
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.adapter import PrefillModelAdapter, PrefillRunParams, selected_adapter, validate_manifest_model
+from models.demos.common.prefill.adapter import (
+    PrefillModelAdapter,
+    PrefillRunParams,
+    selected_adapter,
+    validate_manifest_model,
+)
 from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
@@ -314,7 +319,9 @@ if os.environ.get("TT_TRIAGE_OUTPUT_DIR") and not os.environ.get("TRIAGE_OUTPUT_
 _L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", _CAPABILITIES.l1_small_size))
 # A model on the MoE block (tt/moe_impl.py) needs a fabric payload of one combine row; its L1_SMALL_SIZE already holds
 # the block's persistent words.
-_FABRIC_PAYLOAD_SIZE = moe_block_fabric_payload_size(ADAPTER.model_config, ADAPTER.fabric_payload_size()) if ADAPTER else None
+_FABRIC_PAYLOAD_SIZE = (
+    moe_block_fabric_payload_size(ADAPTER.model_config, ADAPTER.fabric_payload_size()) if ADAPTER else None
+)
 if MTP_LEVELS:
     _L1_SMALL_SIZE += 512
 USE_TRACE = os.environ.get("PREFILL_USE_TRACE", "0") == "1"

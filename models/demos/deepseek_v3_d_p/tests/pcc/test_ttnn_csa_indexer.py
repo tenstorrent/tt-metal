@@ -8,8 +8,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig
-from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4Indexer
+from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig, DeepseekV4Indexer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric_1d_plain_device_params
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtCsaIndexer
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology

@@ -23,8 +23,7 @@ import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4Attention
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.test_ttnn_hca import _MESH_CONFIGS, _SEED, _config
 from models.demos.deepseek_v3_d_p.tt.mla.heavily_compressed_attention import TtHCA
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS

@@ -34,13 +34,12 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig
 from models.demos.deepseek_v3_d_p.reference.attention_ops import (
+    AttentionConfig,
     DeepseekV4Attention,
     apply_rotary_pos_emb,
 )
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import V4_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tests.pcc.v4_test_utils import V4_CACHE_PCC, report_chunk_pccs
 from models.demos.deepseek_v3_d_p.tt.mla.compressed_sparse_attention import TtCSA

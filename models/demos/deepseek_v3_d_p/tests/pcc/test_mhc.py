@@ -24,7 +24,6 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     MHCConfig,
     MHCHead,
@@ -33,6 +32,7 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     sinkhorn_knopp,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand as tt_mhc_expand
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology

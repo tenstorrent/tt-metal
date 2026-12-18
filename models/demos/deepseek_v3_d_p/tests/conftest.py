@@ -26,7 +26,6 @@ from models.common.utility_functions import is_blackhole, is_wormhole_b0
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, PrefillModelAdapter, get_adapter
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import load_state_dict
-
 from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 
 TestVariant = PrefillModelAdapter
@@ -42,7 +41,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
-
 from models.demos.deepseek_v3_d_p.utils.test_utils import convert_state_dict, detect_language_model_prefix
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     download_infinitebench_subset,

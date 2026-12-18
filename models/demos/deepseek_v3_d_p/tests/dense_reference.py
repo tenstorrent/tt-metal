@@ -14,6 +14,7 @@ class DenseReference:
     """Fixture for legacy single-layer checks that consume a reference checkpoint."""
 
     name = "dense_reference"
+    default_gate_mode = "DEVICE_FP32"
     model_config = DeepSeekV3Config
     config_builder = None
     config_builder_overrides_checkpoint = False

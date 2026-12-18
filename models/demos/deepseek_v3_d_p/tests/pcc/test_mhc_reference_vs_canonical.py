@@ -11,8 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig
-from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4HyperConnection
+from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig, DeepseekV4HyperConnection
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig, MHCWrap, parametrize
 
 

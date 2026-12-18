@@ -28,12 +28,12 @@ from loguru import logger
 from transformers import DynamicCache
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 from models.demos.deepseek_v3.demo.demo import load_prompts_from_json
 from models.demos.deepseek_v3.utils.config_helpers import sub_state_dict
 from models.demos.deepseek_v3.utils.test_utils import dequantize_state_dict
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.conftest import FABRIC_2D_PREFILL_BLOCK_MESH_PARAMS
+from models.demos.deepseek_v3_d_p.tests.dense_reference import DenseReference
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, moe_fabric_payload
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -50,7 +50,6 @@ from models.demos.deepseek_v3_d_p.utils.transformer_helpers import (
     tokenize_prompt_to_isl,
 )
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
 
 PLOT_DIR = "models/demos/deepseek_v3_d_p/tests"
 

@@ -36,9 +36,7 @@ def dflash_table():
     return table
 
 
-def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
-    dflash_table, monkeypatch, tmp_path
-):
+def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(dflash_table, monkeypatch, tmp_path):
     table = dflash_table
     generator = torch.Generator().manual_seed(17)
     golden_k = torch.randn(5, 8, 32, 128, generator=generator)

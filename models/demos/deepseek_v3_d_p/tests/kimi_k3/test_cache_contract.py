@@ -17,7 +17,6 @@ so every non-gated model's existing cache stays valid: only K3 sets `USE_OUTPUT_
 import pytest
 
 import ttnn
-
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kda.config import KIMI_K3_PROJECTION_DTYPE

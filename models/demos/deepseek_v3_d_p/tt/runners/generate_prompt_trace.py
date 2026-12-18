@@ -252,7 +252,12 @@ def generate(
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--model", choices=sorted(ADAPTER_PATHS), default=os.environ.get("PREFILL_MODEL"), required=not os.environ.get("PREFILL_MODEL"))
+    p.add_argument(
+        "--model",
+        choices=sorted(ADAPTER_PATHS),
+        default=os.environ.get("PREFILL_MODEL"),
+        required=not os.environ.get("PREFILL_MODEL"),
+    )
     p.add_argument("--prompt", default=None, help="raw prompt text")
     p.add_argument("--prompt-file", default=None, help='JSON prompt file ([{"prompt": ...}] or {"prompts": [...]})')
     p.add_argument("--isl", type=int, default=int(os.environ.get("PREFILL_MAX_SEQ_LEN", "1024")))

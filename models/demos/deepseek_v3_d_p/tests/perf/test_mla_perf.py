@@ -33,8 +33,7 @@ def _require_certified_torus_xy():
 
 # Select the scalar path so the signpost filter measures a single forward.
 _CMD_K3_CHUNKED_8X4 = (
-    f"pytest {_CHUNKED_TEST_PATH} "
-    "-k 'deep-50k+5k and k3 and func and torus-xy-8x4 and scalar and sp_only'"
+    f"pytest {_CHUNKED_TEST_PATH} " "-k 'deep-50k+5k and k3 and func and torus-xy-8x4 and scalar and sp_only'"
 )
 
 # Same 50k+5k scenario and mesh as the K3 row, so both are comparable per forward.

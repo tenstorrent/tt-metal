@@ -15,14 +15,14 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.deepseek_v3_d_p.reference.attention_ops import AttentionConfig
 from models.demos.deepseek_v3_d_p.reference.attention_ops import (
+    AttentionConfig,
     DeepseekV4Attention,
     DeepseekV4HCACache,
     DeepseekV4RotaryEmbedding,
 )
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tt.mla.sliding_window_attention import TtSWA
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 

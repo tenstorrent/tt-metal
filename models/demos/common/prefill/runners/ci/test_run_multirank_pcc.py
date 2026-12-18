@@ -330,9 +330,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # real manifests; only their presence and the sc1 override path are under test here.
         manifest_dir = metal / "models/demos/deepseek_v3_d_p/tt/runners/manifests"
         manifest_dir.mkdir(parents=True)
-        for model_key, max_seq_len, num_users in (
-            ("mistral4", 61440, 1),
-        ):
+        for model_key, max_seq_len, num_users in (("mistral4", 61440, 1),):
             (manifest_dir / f"{model_key}.json").write_text(
                 json.dumps({"env": {"PREFILL_MAX_SEQ_LEN": max_seq_len, "PREFILL_NUM_USERS": num_users}})
             )

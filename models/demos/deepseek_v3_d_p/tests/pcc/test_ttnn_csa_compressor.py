@@ -22,8 +22,8 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.attention_ops import DeepseekV4CSACompressor
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tests.op_unit_tests.test_csa_compressor import _torch_csa_compressor
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import V4_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tests.pcc.v4_test_utils import V4_SEED, v4_reference_config
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import CSA_STATE_ROWS, TtCSACompressor

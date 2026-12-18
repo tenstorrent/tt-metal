@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-
 from models.demos.common.prefill.adapter import PrefillRunParams
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 

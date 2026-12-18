@@ -5,9 +5,9 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -27,9 +27,9 @@ SUPPORTED = {
 DEMOS = Path(__file__).resolve().parents[3]
 
 
-def test_serving_inventory(monkeypatch):
+def test_serving_inventory(monkeypatch, expect_error):
     monkeypatch.delenv("PREFILL_MODEL", raising=False)
-    with pytest.raises(ValueError, match="Set PREFILL_MODEL"):
+    with expect_error(ValueError, "Set PREFILL_MODEL"):
         selected_adapter()
     assert set(ADAPTER_PATHS) == SUPPORTED
     manifests = sorted((DEMOS / "deepseek_v3_d_p/tt/runners/manifests").glob("*.json"))
@@ -72,25 +72,26 @@ def test_clean_adapter_import(name):
         "minimax_m2_7",
     ],
 )
-def test_retired_models_fail_before_loading_weights(monkeypatch, name):
+def test_retired_models_fail_before_loading_weights(monkeypatch, name, expect_error):
     monkeypatch.delenv("PREFILL_MODEL", raising=False)
-    with pytest.raises(KeyError, match="Unknown PREFILL_MODEL"):
+    with expect_error(KeyError, "Unknown PREFILL_MODEL"):
         get_adapter(name)
-    with pytest.raises(ValueError, match="Unknown PREFILL_MODEL"):
+    with expect_error(ValueError, "Unknown PREFILL_MODEL"):
         validate_manifest_model({"env": {"PREFILL_MODEL": name}})
-    with pytest.raises(ValueError, match="Unknown PREFILL_MODEL"):
+    with expect_error(ValueError, "Unknown PREFILL_MODEL"):
         validate_manifest_model({"model": {"variant": name}})
 
 
-def test_explicit_model_must_match_manifest(monkeypatch):
+def test_explicit_model_must_match_manifest(monkeypatch, expect_error):
     monkeypatch.setenv("PREFILL_MODEL", "kimi_k3")
-    with pytest.raises(ValueError, match="Conflicting PREFILL_MODEL"):
+    with expect_error(ValueError, "Conflicting PREFILL_MODEL"):
         validate_manifest_model({"env": {"PREFILL_MODEL": "glm_5_3"}})
     validate_manifest_model({"model": {"variant": "kimi_k3"}})
 
 
-def test_drafter_taps_come_from_the_checkpoint():
+def test_drafter_taps_come_from_the_checkpoint(expect_error):
     from types import SimpleNamespace
+
     from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
 
     config = SimpleNamespace(
@@ -102,7 +103,7 @@ def test_drafter_taps_come_from_the_checkpoint():
         num_target_layers=93,
         rms_norm_eps=1e-6,
     )
-    with pytest.raises(ValueError, match="target_layer_ids"):
+    with expect_error(ValueError, "target_layer_ids"):
         DFlashDrafterConfig.from_hf_config(config)
     config.dflash_config = {"target_layer_ids": [7, 23, 51, 67, 83]}
     drafter = DFlashDrafterConfig.from_hf_config(config)

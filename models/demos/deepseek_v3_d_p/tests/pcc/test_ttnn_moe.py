@@ -23,7 +23,6 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole, profiler
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import (
@@ -38,6 +37,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
     torus_y_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tests.reference_runners import run_reference_moe
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -1137,9 +1137,7 @@ def test_mistral4_moe(
         # comes from the deepseek_v3 variant config, so 64 experts cannot reach a device gate.
         pytest.param(GateComputeMode.HOST_ALL, None, None, id="clamped-host"),
         pytest.param(GateComputeMode.HASH_HOST, ProShape.SCORE_FUNC, "HASH_HOST", id="clamped-hash_host"),
-        pytest.param(
-            GateComputeMode.HASH_DEVICE, ProShape.SCORE_FUNC, "HASH_DEVICE", id="clamped-hash_device"
-        ),
+        pytest.param(GateComputeMode.HASH_DEVICE, ProShape.SCORE_FUNC, "HASH_DEVICE", id="clamped-hash_device"),
     ],
 )
 @pytest.mark.parametrize(

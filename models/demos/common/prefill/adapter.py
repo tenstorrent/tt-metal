@@ -431,11 +431,13 @@ _ADAPTERS_OF_CONFIG: dict = {}
 def validate_manifest_model(manifest: dict) -> None:
     """Validate both manifest formats before applying any environment defaults."""
     names = {
-        name for name in (
+        name
+        for name in (
             os.environ.get("PREFILL_MODEL"),
             (manifest.get("env") or {}).get("PREFILL_MODEL"),
             (manifest.get("model") or {}).get("variant"),
-        ) if name
+        )
+        if name
     }
     if len(names) > 1:
         raise ValueError(f"Conflicting PREFILL_MODEL selections: {sorted(names)}")
