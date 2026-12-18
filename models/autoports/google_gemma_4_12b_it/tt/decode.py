@@ -80,6 +80,9 @@ def make_bucket(mesh, cfg: Gemma4Config, B, th):
     return Bucket(B, th, xf, xb, qkv, attn, pos)
 
 
+ABLATE = set(filter(None, os.environ.get("DM_ABLATE", "").split(",")))  # timing ablations (test_decode_model)
+
+
 def sdpa_cores_per_head(glob):
     """Cores per (user, kv head) cap of stock SDPA decode. Its split of a user's keys (and so its reduction order)
     follows min(grid, cap * B * kv_heads) / B: with the default cap 16 it changes with the bucket size B, so a user's
@@ -142,8 +145,18 @@ class DecodeLayer:
         pr1, io1, pr4, io4 = self.build(bk, rope, ready_sem, parity)
         q, k, v = bk.qkv[self.kind]
         ttnn.generic_op(io1, pr1)
-        ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
-        ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
+        if "upd" not in ABLATE:
+            ttnn.experimental.paged_update_cache(k_cache, k, update_idxs_tensor=bk.pos, page_table=page_table)
+            ttnn.experimental.paged_update_cache(v_cache, v, update_idxs_tensor=bk.pos, page_table=page_table)
+        if "sdpa" in ABLATE:  # timing ablation only (wrong results)
+            if "concat" not in ABLATE:
+                g = self.mesh.compute_with_storage_grid_size()
+                full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
+                ttnn.experimental.nlp_concat_heads_decode(
+                    q, num_heads=8, output_tensor=bk.attn[self.kind], sub_core_grids=full
+                )
+            ttnn.generic_op(io4, pr4)
+            return
         grid = self.mesh.compute_with_storage_grid_size()
         y = ttnn.transformer.paged_scaled_dot_product_attention_decode(
             q,
@@ -168,9 +181,10 @@ class DecodeLayer:
         g = self.mesh.compute_with_storage_grid_size()
         full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
         # sub_core_grids: B > 11 users span two grid rows, which the op only takes on its sub-grid path
-        ttnn.experimental.nlp_concat_heads_decode(
-            ys, num_heads=8, output_tensor=bk.attn[self.kind], sub_core_grids=full
-        )
+        if "concat" not in ABLATE:
+            ttnn.experimental.nlp_concat_heads_decode(
+                ys, num_heads=8, output_tensor=bk.attn[self.kind], sub_core_grids=full
+            )
         ttnn.deallocate(ys)
         ttnn.generic_op(io4, pr4)
 

@@ -57,7 +57,8 @@ def main():
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), trace_region_size=256 << 20)
     try:
         t0 = time.time()
-        M = dm.DecodeModel(mesh, max_pos=32768 + 1024)
+        wdt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[os.environ.get("DM_WDTYPE", "bfp8")]
+        M = dm.DecodeModel(mesh, max_pos=32768 + 1024, wdtype=wdt)
         print(f"load {time.time()-t0:.0f}s (layers {M.load_s[0]:.0f}s, rest {M.load_s[1]:.0f}s)", flush=True)
         cfg = M.cfg
         if text:

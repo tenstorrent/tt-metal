@@ -36,28 +36,32 @@ FPU floor: tile matmuls of the busiest chip x 32 cycles/tile (HiFi2) / (110 core
 
 | prompt | seconds (served TTFT, cold) | FPU floor s | FPU util |
 |---|---|---|---|
-| 128 | 0.099 (warm TTFT incl. first token) | 0.005 (weight read 12.4 ms dominates) | 0.047 (0.13 vs weight-read floor) |
-| 2048 | 0.325 | 0.076 | 0.234 |
+| 128 | 0.066 served TTFT incl. first token (adapter prefill 63.5 ms; 85.6 traced with minimal_matmul, 97.8 eager) | 0.005 (weight read 12.4 ms dominates) | 0.08 (0.19 vs weight-read floor) |
+| 2048 | 0.303 | 0.076 | 0.251 |
 | 4096 | (to measure) | 0.155 | |
-| 8192 | 1.517 | 0.317 | 0.209 |
-| 32768 | 7.058 | 1.443 | 0.204 |
+| 8192 | 1.389 | 0.317 | 0.228 |
+| 32768 | 6.547 | 1.443 | 0.220 |
 | 262144 | not run (served max_model_len 65536, see limits) | 24.5 | |
 
-### 3. Served speed (vLLM, commit 942454e4fe6, `serving/bench_served.py`, async decode, device sampling)
+### 3. Served speed (vLLM, `serving/bench_served.py`, async decode, device sampling, greedy, ignore_eos)
+Latest (commit with traced short-chunk prefill + 1D matmuls at 256 rows; bench/g7.json):
 | point | TTFT | ms/token after first | tok/s per user | tok/s total |
 |---|---|---|---|---|
-| 1 user, 128 in / 128 out, warm | 99.4 ms | 18.62 | 53.7 | 51.9 |
-| 4 users, 128/128 cold | 288 ms | 20.13 | 49.7 | 179.9 |
-| 16 users, 128/128 cold | 1286 ms | 24.83 | 40.3 | 461.7 |
-| 1 user, 2048 in cold | 325 ms | 19.68 | 50.8 | |
-| 1 user, 8192 in cold | 1517 ms | 20.02 | 50.0 | |
-| 1 user, 32768 in cold | 7058 ms | 20.03 | 49.9 | |
+| 1 user, 128 in / 128 out, warm | 66.3 ms | 18.58 | 53.8 | 52.8 |
+| 4 users, 128/128 cold | 211 ms | 19.82 | 50.5 | 187.6 |
+| 16 users, 128/128 cold | 948 ms | 24.06 | 41.6 | 510.8 |
+| 1 user, 2048 in cold | 303 ms | 19.52 | 51.2 | |
+| 1 user, 8192 in cold | 1389 ms | 20.39 | 49.1 | |
+| 1 user, 32768 in cold | 6547 ms | 20.41 | 49.0 | |
 
-128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.667 of floor; TTFT floor = weight read
-for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.25 of floor.
-**Tier (tt-inference-server convention): FUNCTIONAL.** Ceiling step = 11.92 B parameters x 2 B / (2 chips x 560 GB/s)
-= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 53.7 tok/s = 114% of ceiling (COMPLETE bar 50%:
-met); TTFT 99.4 ms = 2.33x ceiling (COMPLETE bar <= 2x = 85 ms: missed). TTFT is the bar the next tier misses.
+Before (commit 942454e4fe6, eager prefill): 128/128 TTFT 99.4 ms, 18.62 ms/token; 16x128 TTFT 1286 ms, 461.7 tok/s.
+
+128/128 at 1 user against its floors: decode floor at ~256 context 12.42 ms -> 0.668 of floor; TTFT floor = weight read
+for a 128-token chunk (12.4 ms > FPU 5 ms) + one decode step 12.4 ms = 24.8 ms -> 0.37 of floor.
+**Tier (tt-inference-server convention): COMPLETE.** Ceiling step = 11.92 B parameters x 2 B / (2 chips x 560 GB/s)
+= 21.3 ms: decode ceiling 47.0 tok/s, TTFT ceiling 42.6 ms. Decode 53.8 tok/s = 114% of ceiling (COMPLETE bar >= 50%);
+TTFT 66.3 ms = 1.56x ceiling (COMPLETE bar <= 2x). The next tier has no published bar in this convention; TTFT is the
+weaker of the two (0.37 of its floor).
 
 Served decode ms/token at 1 user (18.6-20.0) equals the generator's traced step: async decode leaves no host gap.
 
@@ -68,7 +72,24 @@ KL mean 0.0215, p95 0.0452, top-1 0.977; positions 0-128: KL 0.126 top-1 0.875; 
 Adapter (served code path), prefill 600 in two chunks then 64 teacher-forced decode steps: KL mean 0.0002, p95 0.0011,
 top-1 0.984; prefill last row KL 0.0020. Chunked prefill at unaligned starts after decode capture is bit-identical to
 the same row prefilled at once. Full served-path table (short positions on 4 texts, long positions 32767-33022):
-`tests/test_served_accuracy.py` (pending run).
+`tests/test_served_accuracy.py` (adapter as the plugin calls it, tracker on, prefill in 2048-token chunks, teacher-forced
+traced decode; commit 74b3c32d188):
+
+| text / positions | KL mean | KL p95 | top-1 | model-written tokens: KL mean / p95 / top-1 |
+|---|---|---|---|---|
+| gpqa 15-868 | 0.0395 | 0.0596 | 0.973 | 0.0011 / 0.0045 / 0.9957 |
+| gpqa 0-128 (system + question) | 0.275 | 0.920 | 0.832 | |
+| code 15-849 | 0.0142 | 0.0449 | 0.971 | 0.0043 / 0.0249 / 0.9850 |
+| agentic 15-316 | 0.1249 | 0.3609 | 0.924 | 0.0017 / 0.0004 / 0.9767 (43 tokens) |
+| math 15-883 | 0.0037 | 0.0110 | 0.987 | 0.0008 / 0.0037 / 0.9962 |
+| long32k 32767-33022 (after a 32768 prefill) | 0.0074 | 0.0387 | 0.965 | (all model-written) |
+
+Reading: model-written tokens (what the evals generate) are within the bound of ports with uncompressed weights (KL
+p95 0.01-0.03); prompt tokens at the start of a text are not (p95 up to 1.1). The prefill study (doc/PREFILL.md)
+reproduced the same error on CPU with fp32 activations and emulated bfp8 weights (KL 0.264 / p95 1.13 vs TT 0.247 /
+0.88 on selfref text): it is the bfp8 weight quantization, not the TT path; bf16 weights halve it. bf16 weights fit
+(12 GB/chip) but nearly double the decode floor (weights 5.8 -> 10.9 GB/chip): bfp8 is an accuracy-for-speed choice,
+recorded here; a bf16-weight TT measurement for the delta is pending (decode kernels take wdtype).
 
 ### 5. Evals (served, against the card, 95% intervals)
 Short checkpoint GPQA-10 running (commit 942454e4fe6). Long evals (GPQA-198, tau2) not started. Setup vs card:
