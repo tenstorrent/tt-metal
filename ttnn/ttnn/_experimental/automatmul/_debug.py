@@ -112,8 +112,8 @@ ones this package applies (the ops' arguments):
   2D_RA0=1            C++: the 2D read-ahead in1 sender's block 0 also priced as overtaken by the readers downstream of
                       it on row 0 (their early block 1, less the door column's queue; DESIGN.md 2.46 W32B; held off: alone
                       it over-prices the read-ahead fill against the device)
-  TINY2D=all          C++ (NAT7): the 1D / 2D programs on tiny tiles priced beside BANDS / GATHER (default: only where
-                      those have no plan)
+  TINY2D=0            C++ (NAT7): the 1D / 2D programs on tiny tiles only where BANDS / GATHER have no plan, as before
+                      2026-12-18 (default: priced beside them; A / B)
   TINY12D=1           C++ (NAT7): bf16 / fp32 16x32 inputs at any row count passed to the planner as they are (no
                       retile / typecast in matmul_io), for device checks of the 1D / 2D tiny-tile programs
   2D_NATW=0           C++: an in-place interleaved weight with an L1-sharded output planned with its strips only, as
