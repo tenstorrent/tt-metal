@@ -31,6 +31,9 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(9);
     constexpr uint32_t cb_cnt = get_compile_time_arg_val(10);
     constexpr uint32_t CAPR = get_compile_time_arg_val(11);  // max entries of one router bucket page
+#ifndef PF_W1_EARLY
+#define PF_W1_EARLY 1  // W1 units 0 and 1 issued before the chunk's x gather
+#endif
 #ifndef PF_PLAN
 #define PF_PLAN 1
 #endif
@@ -349,6 +352,28 @@ void kernel_main() {
             cb_reserve_back(cb_ctl, 1);
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ctl)) = mt;
             cb_push_back(cb_ctl, 1);
+            // W1 units in bank-interleaved order h = perm(i) (consecutive units on different banks), two in flight:
+            // issue unit i, then wait for unit i-1 and push it (compute uses the same order). Units 0 and 1 are
+            // issued before the x gather so that they arrive while the rows are gathered.
+            auto w1_issue = [&](uint32_t i) {
+                const uint32_t h = ((i & 7) << 2) | (i >> 3);
+                const uint32_t trid = (i & 1) + 1;
+                const uint64_t src = get_noc_addr_from_bank_id<true>(h >> 2, ebase + (h & 3) * unit_bytes);
+                noc_async_read_one_packet_set_state<true>(src, PKT);
+                noc_async_read_set_trid(trid);
+                noc_async_read_one_packet_with_state_with_trid((uint32_t)src, 0, w1_wr, trid);
+                noc_async_read_one_packet_with_state_with_trid((uint32_t)src, PKT, w1_wr + PKT, trid);
+                noc_async_read_set_trid(0);
+                w1_wr += 24 * tb;
+                if (w1_wr >= w1_end) {
+                    w1_wr = w1_base;
+                }
+            };
+#if PF_W1_EARLY
+            cb_reserve_back(cb_w1, 48);  // units 0 and 1 (the ring holds 3)
+            w1_issue(0);
+            w1_issue(1);
+#endif
             cb_reserve_back(cb_wt, MT_MAX);
             auto* wt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_wt));
             for (uint32_t m = 0; m < mt; ++m) {
@@ -376,23 +401,25 @@ void kernel_main() {
             cb_push_back(cb_wt, MT_MAX);
             uint32_t t1 = wall();
             tk[2] += t1 - t0;
-            // W1 units in bank-interleaved order h = perm(i) (consecutive units on different banks), two in flight:
-            // issue unit i, then wait for unit i-1 and push it (compute uses the same order)
+#if PF_W1_EARLY
+            for (uint32_t i = 2; i < 32; ++i) {
+                noc_async_read_barrier_with_trid(((i - 2) & 1) + 1);  // unit i-2
+                cb_push_back(cb_w1, 24);
+                cb_reserve_back(cb_w1, 48);  // room for unit i-1 (in flight, not pushed) and unit i
+                const uint32_t t2 = wall();
+                tk[3] += t2 - t1;
+                w1_issue(i);
+                t1 = wall();
+                tk[4] += t1 - t2;
+            }
+            noc_async_read_barrier_with_trid(1);  // unit 30
+            cb_push_back(cb_w1, 24);
+#else
             for (uint32_t i = 0; i < 32; ++i) {
-                const uint32_t h = ((i & 7) << 2) | (i >> 3);
-                const uint32_t trid = (i & 1) + 1;
                 cb_reserve_back(cb_w1, i ? 48 : 24);  // room for unit i-1 (in flight, not pushed) and unit i
                 const uint32_t t2 = wall();
                 tk[3] += t2 - t1;
-                const uint64_t src = get_noc_addr_from_bank_id<true>(h >> 2, ebase + (h & 3) * unit_bytes);
-                noc_async_read_one_packet_set_state<true>(src, PKT);
-                noc_async_read_set_trid(trid);
-                noc_async_read_one_packet_with_state_with_trid((uint32_t)src, 0, w1_wr, trid);
-                noc_async_read_one_packet_with_state_with_trid((uint32_t)src, PKT, w1_wr + PKT, trid);
-                w1_wr += 24 * tb;
-                if (w1_wr >= w1_end) {
-                    w1_wr = w1_base;
-                }
+                w1_issue(i);
                 if (i > 0) {
                     noc_async_read_barrier_with_trid(((i - 1) & 1) + 1);
                     cb_push_back(cb_w1, 24);
@@ -400,9 +427,9 @@ void kernel_main() {
                 t1 = wall();
                 tk[4] += t1 - t2;
             }
+#endif
             noc_async_read_barrier_with_trid(2);  // unit 31
             cb_push_back(cb_w1, 24);
-            noc_async_read_set_trid(0);
             t1 = wall();
             for (uint32_t nb = 0; nb < 6; ++nb) {
                 cb_reserve_back(cb_w2, 128);
