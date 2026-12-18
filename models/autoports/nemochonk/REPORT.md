@@ -1,4 +1,4 @@
-Current item: Verify FP32 history and state coverage on the million-token teacher | Started 2026-12-18T22:34:02Z | Next: Measure long prefill and decode taking the best schedules | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
+Current item: Prove the 64-row GDP projection schedule on a complete 128-token prompt | Started 2026-12-18T22:35:46Z | Next: Recheck W1 and user TTFT through the server | B1 32768 decode DRAM utilization: 68.869% forward, 68.544% sampled (1797626619 combined, split, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1382,3 +1382,7 @@ serving.release combines all prescribed measurements and evaluations with three 
 22:35 UTC. Carry report and CPU checks took 0.016 h, 237+7 tests passed, including missing or duplicate ends, nonfinite values, wrong head and lane. Isolated coverage 12/12 points through 1048576 with relative state L2 .002904/.003272 at L0/L23 and update .003878/.006124 there. The live teacher output report requires ten measurements.
 
 1797633211 1f61ae95a4, B16 with no shadow V and 4 protected shared projections, all gates pass. Agentic mean .001831, p95 .007273 and 99.41% top-1. Short suffix top-1 97.18% vs 99.15% with mixed GDP and BF16 shared. Precision study, no change to selected path. Runtime 85 s.
+
+22:36 UTC. 1797633297 1f61ae95a4 T128 projection ring depths 0/4/8/12 in µs. First GDP layer 441.54/416.34/394.74/389.32, mixed layer 399.62/362.98/359.65/361.48. Expected across 1 BF16 and 31 mixed layers 1.286 ms saved with depth 8 vs 1.235 with 12. Aim to recover 2% of T128. Compare all state bytes and logits on the same input. Estimated harness and service integration 0.10 h, board 0.05 h.
+
+22:37 UTC. Paired short comparison implementation 0.021 h, 237+7 CPU tests passed. Bind both in the full 4096-prompt allocation. Retain each non-GDP callable, compare all 32 outputs at all four TP ranks, history and state, logits and alternating whole-stack traces before release. 1797633317 early shared 2 cost 79/122 µs on L5/27 vs 9382/9381 µs so drop it.

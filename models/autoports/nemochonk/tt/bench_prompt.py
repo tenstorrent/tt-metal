@@ -287,6 +287,9 @@ def main():
     p.add_argument(
         "--vc-readback", action="store_true", help="Inspect incoming and active expert read channels in paired runs"
     )
+    p.add_argument(
+        "--short-depth", type=int, choices=(4, 8, 12), help="Check paired T128 GDP projections before capture"
+    )
     p.add_argument("--paired-mode", type=int, help="In-process GDP control and isolated MoE replays")
     p.add_argument("--trace-bytes", type=int, default=128000000)
     p.add_argument("--trials", type=int, default=3)
@@ -304,6 +307,16 @@ def main():
     p.add_argument("--suffix-at", type=int, nargs="+", default=[4096, 32768, 1048576])
     ring_option(p)
     a = p.parse_args()
+    if a.short_depth is not None and not (
+        a.lengths == [128]
+        and 128 in a.sizes
+        and not a.suffix
+        and a.trials >= 3
+        and a.paired_mode is None
+        and os.getenv("NEMO_SHADOW_V") == "1"
+        and os.getenv("NEMO_DUAL") == "1"
+    ):
+        p.error("--short-depth requires mixed GDP, split experts and T128 with at least three trials")
     if a.record_dsa and not (
         a.parts
         and not a.compare_experts
@@ -379,6 +392,10 @@ def main():
                 from .prefix.state import StateStore
 
                 model.prompt.suffix_store = StateStore(mesh, adapter.cache, 1)
+            if a.short_depth is not None:
+                from .short_projection import compare
+
+                compare(adapter, tokens[:128], a.short_depth, a.trials, recurrent_snapshot)
             if a.compare_experts:
                 from .compare_prompt import prepare_experts
 
@@ -391,7 +408,7 @@ def main():
             a.context,
             a.cache,
             pool=pool,
-            before_capture=prepare if a.suffix or a.compare_experts else None,
+            before_capture=prepare if a.suffix or a.compare_experts or a.short_depth else None,
         )
         try:
             run(model, a, tokens)
