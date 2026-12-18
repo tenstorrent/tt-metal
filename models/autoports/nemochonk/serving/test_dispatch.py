@@ -88,7 +88,7 @@ class TestDispatch(unittest.TestCase):
     def test_batched_launch(self):
         from . import sweep
 
-        extra = ["--pack-dsa", "--pack-head", "--batch-unpack"]
+        extra = ["--pack-dsa", "--pack-head", "--batch-unpack", "--stripe-decode"]
         for key in extra:
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(["--pack-prefill", "0", "--no-dual", key])
@@ -105,10 +105,12 @@ class TestDispatch(unittest.TestCase):
         tt = __package__.rsplit(".", 1)[0] + ".tt"
         gdp = SimpleNamespace(head_waves=0)
         prefill = SimpleNamespace(later_gdp_mode=None)
+        attention = SimpleNamespace()
         moe = SimpleNamespace(half_row=False, bank_mode=None)
         pipe = SimpleNamespace(partition=True, small_groups=32, group_rows=32, pairs=0, block=0)
         modules = {
             tt + ".mixer": SimpleNamespace(GDP=gdp),
+            tt + ".attention": SimpleNamespace(Attention=attention),
             tt + ".prefill": SimpleNamespace(Prefill=prefill),
             tt + ".model": SimpleNamespace(Model=SimpleNamespace()),
             tt + ".moe": SimpleNamespace(MoE=moe),
@@ -122,6 +124,7 @@ class TestDispatch(unittest.TestCase):
                 NEMO_SHADOW_V="1",
                 NEMO_DUAL="1",
                 NEMO_BATCH_UNPACK="1",
+                NEMO_STRIPE_DECODE="1",
                 NEMO_BFP8_W1="2",
                 NEMO_PROTECT_SHARED="1",
             ),
@@ -130,6 +133,7 @@ class TestDispatch(unittest.TestCase):
         ):
             adapter.configure_weights()
             self.assertEqual(prefill.gdp_mode, shadow.MODE)
+            self.assertEqual((moe.stripe_unpack, attention.projection_vc), (3, 11))
             self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)
             self.assertEqual(moe.batch_unpack, 3)
             self.assertEqual((moe.dual_phases, pipe.phases, pipe.balance), (2, 2, 0))

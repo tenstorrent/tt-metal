@@ -97,6 +97,11 @@ def configure_weights():
 
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
         MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
+        if os.getenv("NEMO_STRIPE_DECODE") == "1":
+            from ..tt.attention import Attention
+
+            MoE.stripe_unpack = 3
+            Attention.projection_vc = 11
 
 
 def verify_weights(model):

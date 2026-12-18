@@ -1106,3 +1106,5 @@ Estimate 0.14 h to support using native BF16 cache data for replay. Existing 179
 | Both and VC11 | 6.4117 | 6.6118 |
 
 Combined, C32768 saves 160.5 µs (170.9 µs additive). Forward 6.3829/6.5806 ms, step floors 4.4173/4.5320 ms. Estimate 0.08 h to expose the faster single-row schedule in the adapter and measurements, preserve independent selection of the 1M key scan. Run HTTP comparison before choosing it for release.
+
+20:47 UTC. Single-row schedule through 210+7 CPU tests 0.021 h, expected 0.05 h device. Verify on a 16-user 32896-context server, under the short prompt packing and 1:16 scheduling flags, at 1 × 128/4096/32768, three repeats. Bound vs 1797622135 approximately 0.18 ms per step or 4 tokens/s/user at 150 tokens/s assuming unchanged host gaps.
