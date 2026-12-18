@@ -34,27 +34,26 @@
   team: models
   budget_type: device_perf
 
-- name: Llama 3.3-70B two DRAM readers
+- name: Llama 3.3-70B two DRAM readers accuracy
   cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
     export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct
     export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
-    out=$PWD/generated/test_reports/ds_llama3_70b
-    k="decode-llama3_70b-2-131072-2-10-1-1-False"
+    out=$PWD/generated/test_reports/ds_acc_llama3_70b
     for arm in base ds2; do
       unset TT_TRIAL_DS_WORKERS
       if [ $arm = ds2 ]; then export TT_TRIAL_DS_WORKERS=2; fi
-      mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
-      TT_METAL_CACHE=/tmp/cache_ds_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/run.log 2>&1 || true
-      cp generated/profiler/ttt-device-perf-decode/reports/*/ops_perf_results_*.csv $out/$arm/ || true
-      rm -rf generated/profiler/ttt-device-perf-decode
-      echo "=== arm $arm: two-reader matmuls $(grep -ho "num_workers_per_dram_bank=2" $out/$arm/ops_perf_results_*.csv 2>/dev/null | wc -l)"; tail -3 $out/$arm/run.log
+      mkdir -p $out/$arm
+      for t in performance-ci-token-matching performance-ci-eval-32; do
+        tt-smi -r > /dev/null 2>&1 || true
+        TT_METAL_CACHE=/tmp/cache_acc_$arm timeout -k 30 2400 pytest --timeout 2300 models/ttt_compat/demo/simple_text_demo.py -k "$t" > $out/$arm/$t.log 2>&1 || true
+        echo "=== arm $arm test $t"; grep -E "Top1 Accuracy|t/s/u|tok/s/user|TTFT|passed|failed|Error" $out/$arm/$t.log | tail -15
+      done
     done
     ls -R $out
   model: llk-sweep-ds
   skus:
     bh_quietbox_2:
-      timeout: 45
+      timeout: 120
   owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf
