@@ -497,7 +497,12 @@ z = amm.matmul_reduce_scatter(x, w_rs, cluster_axis=0)
   `bias` / `bias_tensor` (per die [..., 1, N']; the reduce-scatter adds each die's to its partial, as tt-metal), a
   persistent output (written in place), the gather buffer (`persistent_output_buffer` in tt-metal's signatures,
   `gather_buffer` in `all_gather_matmul`), `fused_activation` (the all-gathers only; the reduce-scatters refuse it
-  with ValueError, see Refused), `fuse_swiglu`, `chunks` / `chunk_sizes` and the addcmul ternary (the last two converted: one ttnn op after).
+  with ValueError, see Refused), `fuse_swiglu`, `chunks` / `chunk_sizes` (converted: one ttnn.slice per chunk after) and
+  the addcmul ternary (`scalar`, `addcmul_input_tensor1` / `2`: y = a + s (x W + bias) b; a [.., S, N'], b that or one
+  row [.., 1, N']; no activation with it, as tt-metal). The all-gather applies the addcmul in its 2D programs (the fused
+  path, the split path's 2D plan; DESIGN 2.61); a split call that picks another plan runs one ttnn.addcmul after it
+  (in `last_info()["io"]`). The reduce-scatter's addcmul (on the RS output) stays one ttnn.addcmul after the RS.
+  `all_gather_matmul` takes the same three keywords.
 * **Ignored** (automatmul places its own workers on the fabric the mesh has): semaphores, links, workers, buffers per
   channel, core offsets, configs, topology, force_transpose. **Refused** (ValueError): FSDP weight gathers,
   transpose_a / b, sub-devices and core grids, SwiGLU with a bias, a two-tensor reduce-scatter input, a fused
