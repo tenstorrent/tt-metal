@@ -6,7 +6,10 @@ from pathlib import Path
 import torch
 
 LAYERS = 28
-PAGES = 1024
+# Timed standard sweep includes 5 x 16 completions of 128 tokens.
+# Each multi-user step consumes at least two tokens. Include speculative
+# trailing steps and page zero, the counter page.
+PAGES = 1 + 5 * 16 * (128 + 2) // 2
 WIDTH = 512
 TRIGGER = Path("flush_routes")
 ARTIFACT = Path("served_routes.pt")

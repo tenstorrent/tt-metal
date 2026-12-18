@@ -84,6 +84,8 @@ class Group:
             extra = [layer.short_w1]
         history = getattr(layer, "route_observer", ()) if role == EXPERT else ()
         if history:
+            from ..route_observer import PAGES
+
             assert len(extra) == 8
         for core, bank, r in self.workers:
             if parallel:
@@ -156,7 +158,7 @@ class Group:
                 kernel_source=str(HERE / ("multi_" + name + ".cpp")),
                 core_ranges=self.cores,
                 compile_time_args=[role, rows, n] + (ct if name == "traffic" else []),
-                defines=([("NEMO_ROUTE_AUDIT", "1")] if name == "weight" and history else [])
+                defines=([("NEMO_ROUTE_AUDIT", str(PAGES))] if name == "weight" and history else [])
                 + (
                     [("NEMO_REUSE", str(reuse)), ("NEMO_CACHE_DEPTH", str(depth)), ("NEMO_CREDITS", str(credits))]
                     if reuse and role != SHARED

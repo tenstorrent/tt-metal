@@ -30,6 +30,13 @@ class TestServedRoutes(unittest.TestCase):
         blob[2, 3, 16] = 1
         with self.assertRaisesRegex(ValueError, "Missing"):
             parse(blob)
+        maximum = (16 * (3 + 1 + 1) * 128) // 2
+        blob[0, :, 0] = maximum
+        blob[1 : maximum + 1, :, 16] = torch.arange(1, maximum + 1)[:, None]
+        blob[1 : maximum + 1, :, 17] = 2
+        rows, ids = parse(blob)
+        self.assertEqual(len(rows), maximum)
+        self.assertEqual(ids.shape, (maximum, LAYERS, 16, 10))
         blob[0, :, 0] = PAGES
         with self.assertRaisesRegex(ValueError, "overflow"):
             parse(blob)

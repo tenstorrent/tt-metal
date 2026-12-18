@@ -94,7 +94,7 @@ void kernel_main() {
             ids[16] = seq;
             ids[17] = batch;
             asm volatile("fence" ::: "memory");
-            if (seq < 1024) {
+            if (seq < NEMO_ROUTE_AUDIT) {
                 noc_async_write_one_packet(buf, page(seq), batch * 128);
             }
             noc_async_write_one_packet(buf + 64, page(0), 64);
