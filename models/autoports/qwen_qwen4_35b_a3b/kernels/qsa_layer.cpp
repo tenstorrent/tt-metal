@@ -108,7 +108,8 @@ enum : uint32_t {
     A_CT = 49,     // 109 x (x | y << 16): noc coordinates of cores 0..108
     A_DBGA = 158,  // debug: L1 dump of attention-core CBs (0 = off)
     A_ADV = 159,   // 1: hub advances pos[u] (u < B) after all attention cores have read it (last QSA layer)
-    A_END = 160,
+    A_ACT = 160,   // active-slot mask ([1, 32] int32 ROW_MAJOR, one 128 B page; 0 = no mask, all slots active)
+    A_END = 161,
 };
 #define CA(i) get_common_arg_val<uint32_t>(i)
 #if defined(DM)
@@ -256,10 +257,22 @@ FORCE_INLINE void fabric_send_tiles(uint32_t t0, uint32_t t1, size_t arg_idx) {
 
 // ------------------------------------------------------------------------------------------- attention context
 struct Att {
-    uint32_t a, u, j, G, B, valid, pos, nb, npg, tp, tail, sparse, comp, leader, nown, npairs, nt, lead_a;
+    uint32_t a, u, j, G, B, valid, pos, nb, npg, tp, tail, sparse, comp, leader, nown, npairs, nt, lead_a, idle;
 };
 
-// pos page (int32 [32]) at l1 `pl`
+// active mask page -> l1 `ml` (all ones without a mask)
+FORCE_INLINE void read_mask(uint32_t ml) {
+    if (CA(A_ACT)) {
+        const InterleavedAddrGen<true> ga{.bank_base_address = CA(A_ACT), .page_size = 128};
+        noc_async_read(ga.get_noc_addr(0), ml, 128);
+    } else {
+        for (uint32_t u = 0; u < 32; u++) {
+            p32(ml)[u] = 1;
+        }
+    }
+}
+// pos page (int32 [32]) at l1 `pl`, mask page at `pl + 256`. An inactive slot (u < B, mask 0) is handled as an absent
+// user (no cache writes, no attention); c.idle marks it, so that its leader core still reports to the hub.
 FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
     Att c;
     c.a = idx - ATT0;
@@ -267,7 +280,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
     c.B = CA(A_B);
     c.u = c.a / c.G;
     c.j = c.a % c.G;
-    c.valid = c.u < c.B;
+    invalidate_l1_cache();
+    c.idle = c.u < c.B && p32(pl + 256)[c.u] == 0;
+    c.valid = c.u < c.B && !c.idle;
     c.lead_a = c.u * c.G + c.G - 1;
     c.leader = c.valid && c.j == c.G - 1;
     c.nt = (c.G + 3) / 4;
@@ -531,6 +546,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
     // pos page -> cb_pos (offset 0)
     const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
     noc_async_read(gp.get_noc_addr(0), DMA("pos"), 128);
+    read_mask(DMA("pos") + 256);
     noc_async_read_barrier();
     const Att c = att_ctx(idx, DMA("pos"));
     stamp<cb_ts>(20);
@@ -823,9 +839,14 @@ FORCE_INLINE void att_brisc(uint32_t idx) {
     const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
     const uint32_t pl1 = DMA("pos") + 128;
     noc_async_read(gp.get_noc_addr(0), pl1, 128);
+    read_mask(pl1 + 256);
     noc_async_read_barrier();
     const Att c = att_ctx(idx, pl1);
     if (!c.valid) {
+        if (c.idle && c.j == c.G - 1) {  // inactive slot: its (absent) output rows count as delivered; of rows stay 0
+            noc_semaphore_inc(get_noc_addr(CA(A_HUB), CA(A_HUB + 1), get_semaphore(SEM_OF2)), 1);
+            noc_async_atomic_barrier();
+        }
         return;
     }
     const uint32_t lx = att_x(c.lead_a), ly = att_y(c.lead_a);
@@ -1483,10 +1504,13 @@ void kernel_main() {
             const InterleavedAddrGen<true> gp{.bank_base_address = CA(A_POS), .page_size = 128};
             const uint32_t pb = get_write_ptr(cb_ssr);
             noc_async_read(gp.get_noc_addr(0), pb, 128);
+            read_mask(pb + 256);
             noc_async_read_barrier();
             invalidate_l1_cache();
             for (uint32_t u = 0; u < B; u++) {
-                p32(pb)[u] = p32(pb)[u] + 1;
+                if (p32(pb + 256)[u]) {  // inactive slots keep their position
+                    p32(pb)[u] = p32(pb)[u] + 1;
+                }
             }
             noc_async_write(pb, gp.get_noc_addr(0), 128);
         }

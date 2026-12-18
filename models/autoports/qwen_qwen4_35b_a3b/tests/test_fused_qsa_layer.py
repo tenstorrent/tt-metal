@@ -678,6 +678,69 @@ def main():
                                 )
                             )
                     print(f"chip{c} radix rounds after keys (sent, all in, merged, back) us: {rr}")
+        if int(os.environ.get("MASKCHK", "0")):  # active-slot mask: random half of the users inactive
+            from tt.fused.common import active_tensor, write_active
+
+            def hstm(x, fmt=ttnn.bfloat16, shard=False, layout=ttnn.TILE_LAYOUT):
+                mp = ttnn.ShardTensorToMesh(md, dim=0) if shard else ttnn.ReplicateTensorToMesh(md)
+                return ttnn.from_torch(x, dtype=fmt, layout=layout, mesh_mapper=mp)
+
+            gm = torch.Generator().manual_seed(7)
+            mask = (torch.rand(32, generator=gm) < 0.5).int()
+            if B == 1:
+                mask[0] = int(os.environ.get("MASK_U0", "0"))  # B=1: the one user inactive (or active with 1)
+            if B > 1:
+                mask[0], mask[B - 1] = 1, 0  # at least one active and one inactive user
+            act = active_tensor(md)
+            write_active(act, mask.tolist(), md)
+            t["act"] = act
+            for hh, dd in [
+                (hstm(Kp.view(2 * nblk, 1, 64, 256), shard=True), t["kc"]),
+                (hstm(Vp.view(2 * nblk, 1, 64, 256), shard=True), t["vc"]),
+                (hstm(Cp.view(nblk, 1, 16, 128)), t["cc"]),
+                (hstm(raw.view(32, 512), layout=RM), t["raw"]),
+                (hstm(torch.full((64, 2048), float("nan")), shard=True), t["dbgo"]),
+                (hstm(pos.view(1, 32), fmt=ttnn.int32, layout=RM), t["pos"]),
+            ]:
+                ttnn.copy_host_to_device_tensor(hh, dd)
+            mpm, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 0, adv=1)
+            iom = io_tensors(t)
+            ttnn.generic_op(iom, mpm)
+            ttnn.synchronize_device(md)
+            del t["act"]
+            bits = lambda x: x.contiguous().view(torch.int16)  # noqa: E731  (NaN-exact compare)
+            k2 = back(t["kc"], md).view(2, nblk * 64, 256)
+            v2 = back(t["vc"], md).view(2, nblk * 64, 256)
+            c2 = back(t["cc"], md).view(2, nblk * 16, 128)
+            r2 = back(t["raw"], md).view(2, 32, 4, 128)
+            pn = back(t["pos"], md).view(2, 32)
+            o2 = back(t["dbgo"], md).float().view(2, 32, 2048)
+            bad = []
+            for u in range(B):
+                p = int(pos[u])
+                pg = slice((NPS + u) * 64, (NPS + u) * 64 + 64)
+                cg = slice((NPS + u) * 16, (NPS + u) * 16 + 16)
+                for c in range(2):
+                    if mask[u]:
+                        if int(pn[c, u]) != p + 1:
+                            bad.append((c, u, "pos not advanced"))
+                        if not torch.isfinite(k2[c, (NPS + u) * 64 + p % 64].float()).all():
+                            bad.append((c, u, "K row not written"))
+                        if pcc(o2[c, u], gold["o"][c][u]) < 0.999:
+                            bad.append((c, u, f"attn out pcc {pcc(o2[c, u], gold['o'][c][u]):.5f}"))
+                    else:
+                        if int(pn[c, u]) != p:
+                            bad.append((c, u, "pos changed"))
+                        if not torch.equal(bits(k2[c, pg]), bits(Kp[c, pg])):
+                            bad.append((c, u, "K written"))
+                        if not torch.equal(bits(v2[c, pg]), bits(Vp[c, pg])):
+                            bad.append((c, u, "V written"))
+                        if not torch.equal(bits(c2[c, cg]), bits(Cp[cg])):
+                            bad.append((c, u, "comp written"))
+                        if not torch.equal(bits(r2[c, u]), bits(raw[u])):
+                            bad.append((c, u, "raw written"))
+            na = int(mask[:B].sum())
+            print(f"active mask ({na} of {B} users active): " + ("OK" if not bad else f"WRONG {len(bad)}: {bad[:8]}"))
         if int(os.environ.get("ADVCHK", "1")):
             mpa, _, _ = build(md, t, B, G, p0, ptw, keys_tiles, 0, adv=1)
             ttnn.generic_op(io, mpa)

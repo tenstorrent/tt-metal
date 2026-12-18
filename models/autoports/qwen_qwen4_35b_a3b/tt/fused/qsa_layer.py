@@ -159,7 +159,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
     # DM scratch of attention cores (bytes, 64-aligned sub-buffers)
     doff, o = {}, 0
     for name, n in [
-        ("pos", 256),
+        ("pos", 512),  # NCRISC pos | BRISC pos | NCRISC mask | BRISC mask (128 B each, at 0/128/256/384)
         ("rope", 512),
         ("res", 64),
         ("flag", 64),
@@ -311,7 +311,8 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
     assert len(common) == 158
     common.append(t["dbga"].buffer_address() if t.get("dbga") is not None else 0)
     common.append(adv)
-    assert len(common) == 160
+    common.append(t["act"].buffer_address() if t.get("act") is not None else 0)
+    assert len(common) == 161
     rt = []
     for i in allc:
         lead = noc((i // 8) * 8) if i < 64 else noc(0)
@@ -454,9 +455,11 @@ class QsaAttnLayer:
     """Attention half of QSA layer li. hin/hout: [32, 8192] fp32 per chip (sharded [64, 8192]). Caches from the
     Qwen4State: k[li], v[li] [num_blocks, 1, 64, 256] bf16 (per chip: local kv head), idx_comp[li]
     [num_blocks, 1, 16, 128] bf16 (replicated); idx_rawbuf[li] [32, 512] bf16 ROW_MAJOR (created here if absent).
-    advance=True on the last QSA layer of a step: the program increments qsa_pos[u] (u < B) after use."""
+    advance=True on the last QSA layer of a step: the program increments qsa_pos[u] (u < B, active) after use.
+    The page table (state.qsa_pt) and positions (state.qsa_pos) are read on device every step (only their addresses
+    and the page-table width are baked into the program), so host rewrites in place take effect without a rebuild."""
 
-    def __init__(self, shared, L, li, B, hin, hout, state, advance=False, debug=None):
+    def __init__(self, shared, L, li, B, hin, hout, state, advance=False, debug=None, active=None):
         md = shared.md
         self.md, self.B, self.li = md, B, li
         from tt.weights import load_hc
@@ -492,6 +495,9 @@ class QsaAttnLayer:
             rope=state.qsa_rope,
             qc=state.qsa_qc,
             nw=dev(norm_weights(L, li), md),
+            # active-slot mask (tt.fused.common.active_tensor): slots u < B with 0 do no cache writes, no attention
+            # and no qsa_pos advance; their hout rows are don't-care. None: all slots active.
+            act=active,
         )
         if debug:
             t.update(debug)
@@ -528,6 +534,7 @@ IO_KEYS = (
     "dbgs",
     "dbgt",
     "dbga",
+    "act",
 )
 
 
