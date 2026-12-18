@@ -105,6 +105,7 @@ class Workspace:
             fixed=exact,
             low_wo=self.low_wo,
             low_gate="INKLING_LOW_GATE" in self.variant,
+            fp16_kv="INKLING_FP16_KV" in self.variant,
             poly_exp="INKLING_POLY_EXP" in self.variant,
         )
         timed("project", project, mesh, self.gated, w["o"], self.partial, low=self.low_wo)

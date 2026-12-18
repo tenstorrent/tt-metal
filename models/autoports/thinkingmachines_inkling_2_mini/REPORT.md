@@ -1,4 +1,4 @@
-Current item: measure decode on a shared text prefix with independent page leases | started 2026-12-18 18:08:40 UTC | next: check integrated accuracy and launch API suite | latest B1 32768 DRAM utilization: 45.39% at 87ec43e484f QO
+Current item: measure decode on a shared text prefix with independent page leases | started 2026-12-18 18:08:40 UTC | next: check integrated accuracy and launch API suite | latest B1 32768 DRAM utilization: 46.06% at 53bd63a9bd9 G
 
 # Inkling 2 Mini on QB2
 
@@ -726,3 +726,9 @@ Estimate 0.08 h plus device. B1 MLP layout accounts for 130.5 μs, and the QKV v
 ### Real-history replay
 
 Estimate 0.13 h plus 0.05 device h for the 32K trial. The immutable repeated-page probe models physical reads but reuses one 128-token history. Warm one causal text context, keep a shared prefix on shuffled hybrid pages and allocate six independent next-token pages per active user. Check unprofiled vs profiled and the same active row in two batch sizes. Preserve aligned replay boundaries because the three-entry convolution history rotates on each page. At maximum length measure the last page-aligned decode and the entire 1,048,576-token prefill separately.
+
+46e8df25910 gave identical activation results in all 25 comparisons. Scalar-store and coefficient reuse changes saved a median −2.39/3.41/1.90/9.44/19.60 μs at B1/2/4/8/16. Test reuse only from B4 upward for the full graph. The first 6 visits have a different reduction shape. At visit 5 B16 the combined measurement regressed by 31.10 μs. Device 0.010 h.
+
+93034de1063 matched the narrow results on every live activation in 42 tests at seven widths, visits 0/5 and S/X/XA, with zero padding. B128 / B2048 S 1.185–1.311 / 6.707–6.856 ms. X 2.212–2.360 / 12.740–12.750, XA 2.226–2.381 / 13.506–13.629 ms. Use the same ordered expert path when measuring actual prompt and continuation.
+
+989088c185f failed the strict e5m10 identity diagnostic. The Blackhole HiFi4 source path on one operand omits the least significant fraction bit and flushes subnormals, including 1+2⁻¹⁰ becoming 1. Random GEMM relative error ~0.00060 vs BF16 ~0.00237. Preserve the diagnostic. 655c4939468 supplies separately rounded scaled inputs, with the fixed alignment and storage size of BF16. Testing behind a separate flag on both prefill and decode. Estimated 0.08 h integration and 0.1 h device.
