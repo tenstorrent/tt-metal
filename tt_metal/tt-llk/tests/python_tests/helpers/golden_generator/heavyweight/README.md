@@ -32,7 +32,7 @@ heavyweight/
 │   └── pipelines/              one module per operation
 │       ├── datacopy.py · eltwise.py · matmul.py · reuse_dest.py
 │       ├── reduce.py
-│       └── sfpu.py             SfpuGolden and its ops (Typecast, Fill)
+│       └── sfpu.py             SfpuGolden and its ops (Typecast, Fill, Square)
 │
 ├── data_transfer_blocks/       what the hardware does to a buffer
 │   ├── data_transfer_blocks.py the façade — one delegation per boundary
