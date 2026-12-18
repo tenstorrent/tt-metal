@@ -29,7 +29,24 @@ def project(x, weight, terms):
     return product
 
 
-def sample(ckpt, model, visit, terms):
+def packed_down(x, weight, terms):
+    """Use the same 15-bit payload and the same two residual terms as PACK."""
+    bits = x.view(torch.int32)
+    high = (bits & -65536).view(torch.float32)
+    code = ((bits & 0x8000) | ((bits & 0x7FFE) >> 1)) + 0x2000
+    payload = (code << 16).view(torch.float32).bfloat16()
+    encoded = payload.float().view(torch.int32) >> 16
+    tail = (encoded & 0x8000) | (((encoded - 0x2000) & 0x3FFF) << 1)
+    restore = (high.view(torch.int32) | tail).view(torch.float32)
+    residual = restore - high
+    middle = (residual.view(torch.int32) & -65536).view(torch.float32)
+    last = (residual - middle).bfloat16().float()
+    assert torch.equal(high + middle + last, (bits & -2).view(torch.float32))
+    return linear(high, weight) + (linear(middle, weight) + linear(last, weight))
+
+
+def sample(ckpt, model, visit, terms, fine_a=False):
+    down = packed_down if fine_a else project
     # Hold selected IDs fixed. Compare computed route weights, gate/up
     # and activation independently against the same stored reference.
     saved = torch.load(model / f"reference/artifacts/micro_fp32/layer_{visit:02d}.pt", weights_only=True)
@@ -60,9 +77,9 @@ def sample(ckpt, model, visit, terms):
         d = d.float()
         ref_weight = routes[rows, slots, None] * scale
         fp_down[rows] += linear(y * ref_weight, d)
-        split_down[rows] += project(y * ref_weight, d, terms)
-        computed[rows] += project(y * predicted[rows, slots, None] * scale, d, terms)
-        exact[rows] += project(situ(torch.tanh) * predicted[rows, slots, None] * scale, d, terms)
+        split_down[rows] += down(y * ref_weight, d, terms)
+        computed[rows] += down(y * predicted[rows, slots, None] * scale, d, terms)
+        exact[rows] += down(situ(torch.tanh) * predicted[rows, slots, None] * scale, d, terms)
     return dict(
         x=relative(sum(pieces(x, terms)), x),
         route=relative(predicted, routes),
@@ -80,13 +97,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--visits", type=int, nargs="+", default=[0, 5, 18, 23, 47])
     parser.add_argument("--terms", type=int, nargs="+", choices=(2, 3), default=[2, 3])
+    parser.add_argument("--fine-a", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     model = Path(__file__).resolve().parents[2]
     ckpt = Checkpoint(next((model.parents[3] / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     for visit in args.visits:
         for terms in args.terms:
-            errors = sample(ckpt, model, visit, terms)
+            errors = sample(ckpt, model, visit, terms, args.fine_a)
             print(visit, terms, {name: float(f"{val:.4g}") for name, val in errors.items()}, flush=True)
             assert errors["full"] < 1e-5
 

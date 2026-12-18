@@ -21,7 +21,7 @@ from ..scaled import factor_tile
 from .program import launch, program
 
 
-def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False, planes=1):
+def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False, planes=1, fine_a=False):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([144, 32, 32]), ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
@@ -38,7 +38,10 @@ def decode(mesh, weights, hi, lo, mode, precise_situ=False, precise_norm=False, 
         if precise_norm:
             flags = (*flags, "NORM")
         ttnn.generic_op(
-            tensors, decoder_program(tensors, n, 3, precision=mode.replace("S", ""), diagnostic=flags, planes=planes)
+            tensors,
+            decoder_program(
+                tensors, n, 3, precision=mode.replace("S", ""), diagnostic=flags, planes=planes, fine_a=fine_a
+            ),
         )
         data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
         all_partials.append(data[:, :72].transpose(1, 2).reshape(4, 32, 2304)[:, :n])
@@ -179,6 +182,7 @@ def check(
     experiments=("",),
     planes=1,
     route_planes=1,
+    fine_a=False,
 ):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
@@ -202,7 +206,7 @@ def check(
     configured = (dual, reuse, share, spread)
     for mode in modes:
         print("visit", visit, "mode", mode, flush=True)
-        expected, reference = decode(mesh, weights, hi, lo, mode, precise_situ, precise_norm, planes)
+        expected, reference = decode(mesh, weights, hi, lo, mode, precise_situ, precise_norm, planes, fine_a)
         assert torch.equal(reference, reference[0].expand_as(reference))
         variants = [configured]
         if sweep and mode == "S":
@@ -264,6 +268,7 @@ def check(
                             fast=fast,
                             team_mesh=mesh,
                             planes=planes,
+                            fine_a=fine_a,
                             precise_situ=precise_situ,
                             precise_norm=precise_norm,
                         )
@@ -295,6 +300,7 @@ def check(
                     experiment=experiment,
                     team_mesh=mesh,
                     planes=planes,
+                    fine_a=fine_a,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -348,6 +354,7 @@ def main():
     ap.add_argument("--fast5", action="store_true")
     ap.add_argument("--planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--route-planes", type=int, choices=(1, 8), default=1)
+    ap.add_argument("--fine-a", action="store_true")
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--resident", action="store_true")
@@ -392,6 +399,7 @@ def main():
                 ["" if v == "base" else v for v in args.experiments],
                 args.planes,
                 args.route_planes,
+                args.fine_a,
             )
     finally:
         ttnn.close_mesh_device(mesh)

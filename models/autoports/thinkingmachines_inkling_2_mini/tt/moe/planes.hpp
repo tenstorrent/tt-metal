@@ -10,6 +10,37 @@ namespace ink::moe {
 static_assert(INK_MOE_PLANES == 8);
 
 #ifdef TRISC_PACK
+#ifdef INK_MOE_FINE_A
+// The lower activation half transports 15 lower FP32 bits. Each
+// BF16 payload has a finite, normal exponent independent of its data.
+// Decode two terms by exact subtraction near the truncated high value.
+__attribute__((noinline)) void residual_terms(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst) {
+    constexpr unsigned vl = 8;
+    auto upper = [](vuint32m2_t x) { return __riscv_vand_vx_u32m2(x, 0xffff0000u, vl); };
+    auto join = [&](vuint32m2_t even, vuint32m2_t odd) {
+        return __riscv_vor_vv_u32m2(__riscv_vsrl_vx_u32m2(even, 16, vl), upper(odd), vl);
+    };
+    auto terms = [&](vuint32m2_t h, vuint32m2_t code, vuint32m2_t& first, vuint32m2_t& second) {
+        const auto s = __riscv_vand_vx_u32m2(code, 0x8000u, vl);
+        const auto m = __riscv_vand_vx_u32m2(__riscv_vsub_vx_u32m2(code, 0x2000u, vl), 0x3fff, vl);
+        const auto tail = __riscv_vor_vv_u32m2(s, __riscv_vsll_vx_u32m2(m, 1, vl), vl);
+        const auto x = __riscv_vreinterpret_v_u32m2_f32m2(__riscv_vor_vv_u32m2(h, tail, vl));
+        const auto residual = __riscv_vfsub_vv_f32m2(x, __riscv_vreinterpret_v_u32m2_f32m2(h), vl);
+        first = upper(__riscv_vreinterpret_v_f32m2_u32m2(residual));
+        second = __riscv_vreinterpret_v_f32m2_u32m2(
+            __riscv_vfsub_vv_f32m2(residual, __riscv_vreinterpret_v_u32m2_f32m2(first), vl));
+    };
+    for (unsigned i = 0; i < 256; i += vl) {
+        const auto high = __riscv_vle32_v_u32m2(src + i, vl);
+        const auto code = __riscv_vle32_v_u32m2(src + i + 256, vl);
+        vuint32m2_t a, b, c, d;
+        terms(__riscv_vsll_vx_u32m2(high, 16, vl), code, a, b);
+        terms(upper(high), __riscv_vsrl_vx_u32m2(code, 16, vl), c, d);
+        __riscv_vse32_v_u32m2(dst + i + 256, join(a, c), vl);
+        __riscv_vse32_v_u32m2(dst + i + 768, join(b, d), vl);
+    }
+}
+#endif
 // One selected BF16 per group of eight K values prevents the
 // within-group rounding of nonzero products. Low activations occupy
 // faces 2 and 3, so carry all of them on the first pass only.
@@ -59,6 +90,12 @@ inline void precise_product(uint32_t x, uint32_t w, uint32_t dst) {
     split.reserve_back(8);
 #ifdef TRISC_PACK
     masked_input(reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
+#ifdef INK_MOE_FINE_A
+    if constexpr (X == 47 || X == 56) {
+        residual_terms(
+            reinterpret_cast<const uint32_t*>(addr), reinterpret_cast<uint32_t*>(split.get_write_ptr() << 4));
+    }
+#endif
 #endif
     split.push_back(8);
     split.wait_front(8);

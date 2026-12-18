@@ -60,6 +60,7 @@ def program(
     experiment="",
     team_mesh=None,
     planes=1,
+    fine_a=False,
 ):
     """x is replicated row-major BF16 [padded rows,2304]. out is TILE FP32 with the same shape."""
     blocks = (rows + 31) // 32
@@ -111,6 +112,10 @@ def program(
     flags = [("INK_MOE_OUTER", "1")] if scaled else []
     if tuple(weights[0].shape) in ((8, 2304, 32), (16, 2304, 32), (32, 2304, 32)):
         flags.append(("INK_ROUTE_PLANES", str(weights[0].shape[0] // 4)))
+    if fine_a:
+        if planes != 8:
+            raise ValueError("Packed activation tails require eight planes")
+        flags.append(("INK_MOE_FINE_A", "1"))
     test_flags = {
         "P": "PACKED",
         "M": "ROW_MOP",
@@ -311,6 +316,7 @@ def launch(
     precise_situ=False,
     precise_norm=False,
     planes=1,
+    fine_a=False,
 ):
     """All fast modes preserve ordered FP32 sums.
 
@@ -353,6 +359,7 @@ def launch(
         records=records,
         exact=exact or bool(fast) or planes == 8,
         planes=planes,
+        fine_a=fine_a,
         low_x=low_x,
         low_a=low_a,
         precise_situ=precise_situ,

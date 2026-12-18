@@ -57,7 +57,7 @@ def validate_grid(mesh, root, *, extended=False):
         assert tuple(observed[:2]) == (left + i % 9, origin[1] + i // 9)
 
 
-def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagnostic=(), planes=1):
+def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagnostic=(), planes=1, fine_a=False):
     import ttnn
 
     from ..fabric import fp32_compute_config
@@ -87,6 +87,10 @@ def program(tensors, rows, writer_rows=0, early=False, *, precision=None, diagno
     flags.extend(("INK_MOE_" + name, "1") for name in diagnostic)
     extra = [addresses[2]] if writer_rows else []
     scratch = [buffer(cores, 51, ttnn.bfloat16, 16)] if writer_rows else []
+    if fine_a:
+        if planes != 8:
+            raise ValueError("Packed activation tails require eight planes")
+        flags.append(("INK_MOE_FINE_A", "1"))
     if planes != 1:
         if planes != 8 or precision != "XA" or {"TWIN", "TANDEM"}.intersection(diagnostic):
             raise ValueError("Expert planes require XA and unsplit gate/up readers")
@@ -137,7 +141,7 @@ def upload(mesh, host, shard=False):
     return ttnn.to_device(values, mesh)
 
 
-def cpu_packed(packed, x, ids, scale, *, factors=None, low_a=False):
+def cpu_packed(packed, x, ids, scale, *, factors=None, low_a=False, fine_a=False):
     """Run the same TP partition and BF16 round points in torch using the kernel layouts."""
     result = []
     for _, _, pair, down in packed:
@@ -154,7 +158,9 @@ def cpu_packed(packed, x, ids, scale, *, factors=None, low_a=False):
             if factors is not None:
                 scaled *= factors[expert, 1]
             weighted = scaled.bfloat16().float()
-            if low_a:
+            if fine_a:
+                weighted = (scaled.view(torch.int32) & -2).view(torch.float32)
+            elif low_a:
                 weighted += (scaled - weighted).bfloat16().float()
             b = down.view(128, 72, 288, 32)[expert].float()
             y[rows] += (weighted @ b).transpose(0, 1).flatten(1)

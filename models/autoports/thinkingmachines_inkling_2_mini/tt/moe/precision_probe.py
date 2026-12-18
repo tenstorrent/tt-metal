@@ -96,6 +96,7 @@ def check(
     batches=(1, 16),
     planes=1,
     route_planes=1,
+    fine_a=False,
 ):
     g = torch.load(root / f"layer_{visit:02d}.pt", weights_only=True)
     packed, factors = scaled_pack(ckpt, VISITS[visit])
@@ -127,7 +128,7 @@ def check(
         assert torch.equal(ids.sort(1).values, g["router_ids"][:16].sort(1).values)
         scale = scores.gather(1, ids)
         scale = scale / scale.sum(1, keepdim=True) * 8
-        expected = cpu_packed(packed, true_x, ids, scale, factors=factors, low_a="A" in mode)
+        expected = cpu_packed(packed, true_x, ids, scale, factors=factors, low_a="A" in mode, fine_a=fine_a)
         previous = {}
         for rows in batches:
             baseline = None
@@ -146,6 +147,7 @@ def check(
                     precision=mode.replace("S", ""),
                     diagnostic=flags,
                     planes=planes,
+                    fine_a=fine_a,
                 )
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=16)
                 data = torch.stack([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(out)])
@@ -168,7 +170,9 @@ def check(
                 assert delta < 0.005
                 assert err < 0.015 and abs(gain - 1) < 0.005 and rank < 0.007
                 if baseline is None and planes == 8:
-                    matched = cpu_packed(packed, true_x[:rows], dev_ids[0], dev_scale[0], factors=factors, low_a=True)
+                    matched = cpu_packed(
+                        packed, true_x[:rows], dev_ids[0], dev_scale[0], factors=factors, low_a=True, fine_a=fine_a
+                    )
                     isolated, isolated_gain = stats(partials, matched)
                     print(f"device-route rank {isolated:.7g} gain {isolated_gain:.7g}", flush=True)
                 if rows == 1:
@@ -198,6 +202,7 @@ def main():
     ap.add_argument("--batches", nargs="+", type=int, choices=range(1, 17), default=[1, 16])
     ap.add_argument("--planes", type=int, choices=(1, 8), default=1)
     ap.add_argument("--route-planes", type=int, choices=(1, 8), default=1)
+    ap.add_argument("--fine-a", action="store_true")
     ap.add_argument("--precise-situ", action="store_true")
     ap.add_argument("--precise-norm", action="store_true")
     ap.add_argument("--modes", nargs="+", choices=["S", "A", "X", "XA"], default=["S", "A", "X", "XA"])
@@ -258,6 +263,7 @@ def main():
                 args.batches,
                 args.planes,
                 args.route_planes,
+                args.fine_a,
             )
     finally:
         ttnn.close_mesh_device(mesh)

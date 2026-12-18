@@ -79,6 +79,7 @@ A B1 chip reads 0.59 MB of router weights, 21.23 MB of gate/up and 10.62 MB of d
 | 22:25 | Extend eight product classes to resident prefill | 0.12 | 0.03 | Native builds passed with one and eight router planes. TMXACD instructions unchanged with the option off. |
 | 22:28 | Representation floor with fixed IDs | 0.14 | 0.07 | Ten CPU cases passed across five visits with two and three BF16 terms. |
 | 22:31 | Short schedule hardware comparison | 0.07 | 0.016 | 0e9229e39b passed all 36 bitwise comparisons. |
+| 22:34 | Preserve 15 additional activation bits in W2 | 0.2 | 0.07 | Both native programs compiled. Verified 23068672 synthetic values, 3538944 weighted activation values and 4194304 lanes through the compiled host decoder. |
 
 ### Device results on 8f3296e606b
 
@@ -493,3 +494,11 @@ Run the CPU module tt.moe.plane_floor to keep expert IDs fixed and vary the numb
 | 47 | 2.07e-6 | 3.11e-6 | 3.09e-6 | 4.59e-7 |
 
 Two terms approximate the input itself to 2.45–2.49e-6. Three terms reconstruct all sampled FP32 inputs exactly. At three terms the effect of the tanh approximation alone is 1.36–1.82e-7. The device projection control uses two terms.
+
+### Higher precision W2 input
+
+INK_MOE_FINE_A requires INK_MOE_PLANES=8. Use --fine-a with --planes 8 in either device diagnostic. It leaves X and all coefficients unchanged. The first BF16 word stores the truncated FP32 high part. The second stores bits 1–15 in a normal BF16 encoding. Bit 15 gives the sign and bits 1–14 plus 0x2000 give the magnitude, with biased exponents in 64–191. No additional memory or transmissions are needed.
+
+PACK reconstructs the FP32 value without bit 0, then subtracts the truncated high part. Two BF16 values exactly represent the remainder at ordinary activation magnitudes. The first two passes carry those terms in the lower faces. The eight high passes remain unchanged. The native decoder uses 29 vector operations per 16 values, without vector spills. Restoring one 16×32 tile thus costs about 928 vector operations. Even one operation per cycle would add about 50 µs per full decode wave and 2.54 ms across 410 W2 blocks at 2048 rows.
+
+Maximum relative L2 loss from dropping one bit was 7.04e-8 across the 48 saved weighted activation samples. At fixed expert IDs on visits 0, 5, 18, 23 and 47, the CPU module tt.moe.plane_floor --terms 2 --fine-a predicts total output errors of 1.60, 1.74, 2.07, 2.08 and 2.50 ×10⁻⁶. Hardware results remain pending.
