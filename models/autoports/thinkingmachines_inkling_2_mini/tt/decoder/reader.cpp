@@ -139,26 +139,61 @@ void kernel_main() {
         attn::sdpa_read(grid, p.rows, p.full, pos, pages, kv, profiles, p.chunk);
     }
     stream<1, 24, 8>(o, p.worker * 24);
+#ifndef INK_CTRL_AHEAD
     fabric_reader(link, 0);
+#endif
 #ifdef INK_STRIPE_ROWS
     if (p.control && (p.worker < 24 || Partition(p, true).split)) {
+#ifdef INK_CTRL_AHEAD
+#ifndef INK_RESIDENT
+#error "Early controller reads require one full 48-tile bank"
+#endif
+        // CB1 holds 16 WO tiles. Publishing the last eight of 24
+        // requires the first eight to have been consumed. UNPACK
+        // must therefore have retired all keys from CB21 (alias of
+        // CB15) before this worker reuses the controller bank.
+        const auto local = p.worker % 24;
+        if (local < 8) {
+            stream<15, 36, 36>(ctrl, 3 * 576 + local * 36);
+        }
+        stream<15, 12, 12>(ctrl, 3 * 576 + 288 + local * 12);
+#else
         control::reader(p.worker % 24, 3, ctrl);
+#endif
 #else
     if (p.control && p.worker < 24) {
         control::reader(p.worker, 3, ctrl);
 #endif
     }
+#ifdef INK_CTRL_AHEAD
+    fabric_reader(link, 0);
+#endif
+    auto router = TensorAccessor(a, get_arg_val<uint32_t>(args + 9));
+    auto bias = TensorAccessor(g, get_arg_val<uint32_t>(args + 10));
+#ifdef INK_ROUTER_AHEAD
+#if !defined(INK_MOE_BLOCK) || defined(INK_ROUTE_PLANES)
+#error "Early router reads require one complete 72-tile matrix per owner in CB48"
+#endif
+    // CB48 was last consumed by QKV. Keep all 72 router tiles there
+    // while computing the normalized MLP input. The first W2 load
+    // still waits for the sorted assignment schedule.
+    moe::read_router(p.worker, router, bias);
+    constexpr bool preloaded = true;
+#else
+    constexpr bool preloaded = false;
+#endif
     DataflowBuffer ready(35);
     ready.wait_front(1);
     ready.pop_front(1);
 #ifdef INK_PROFILE
-    moe::reader<true>(
+    constexpr bool profile_moe = true;
 #else
-    moe::reader(
+    constexpr bool profile_moe = false;
 #endif
+    moe::reader<profile_moe, preloaded>(
         p.worker,
-        TensorAccessor(a, get_arg_val<uint32_t>(args + 9)),
-        TensorAccessor(g, get_arg_val<uint32_t>(args + 10)),
+        router,
+        bias,
         TensorAccessor(a, get_arg_val<uint32_t>(args + 11)),
 #ifdef INK_MOE_OUTER
         TensorAccessor(a, get_arg_val<uint32_t>(args + 12)),

@@ -9,23 +9,8 @@
 #endif
 
 namespace ink::moe {
-// A wave has eight expert slots. Column c of row e in the 9x8 worker array
-// owns channels 32*c..32*c+31 of the e-th expert. All 72 workers participate
-// in the down projection, each owning one 32-channel output stripe.
-template <
-    bool Profile = false,
-    typename Router,
-    typename Bias,
-    typename Pair,
-    typename Down,
-    typename Factors = uint32_t>
-inline void reader(
-    uint32_t worker,
-    const Router& router,
-    const Bias& bias,
-    const Pair& pair,
-    const Down& down,
-    [[maybe_unused]] const Factors& factors = {}) {
+template <typename Router, typename Bias>
+inline void read_router(uint32_t worker, const Router& router, const Bias& bias) {
     const Noc noc;
     if (worker < 4) {
         DataflowBuffer b(43);
@@ -47,6 +32,30 @@ inline void reader(
         ink::stream<1, 72, 8>(router, worker * 72);
 #endif
 #endif
+    }
+}
+
+// A wave has eight expert slots. Column c of row e in the 9x8 worker array
+// owns channels 32*c..32*c+31 of the e-th expert. All 72 workers participate
+// in the down projection, each owning one 32-channel output stripe.
+template <
+    bool Profile = false,
+    bool Preloaded = false,
+    typename Router,
+    typename Bias,
+    typename Pair,
+    typename Down,
+    typename Factors = uint32_t>
+inline void reader(
+    uint32_t worker,
+    const Router& router,
+    const Bias& bias,
+    const Pair& pair,
+    const Down& down,
+    [[maybe_unused]] const Factors& factors = {}) {
+    const Noc noc;
+    if constexpr (!Preloaded) {
+        read_router(worker, router, bias);
     }
     DataflowBuffer meta(50), weights(48);
 #ifdef INK_MOE_OUTER

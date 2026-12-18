@@ -1,4 +1,4 @@
-Current item: repair the dynamic stage clock tensor registration | started 2026-12-18 21:56:48 UTC | next: compare early MLP weight delivery before TP and token release | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
+Current item: overlap MLP controller and router reads with the preceding stage | started 2026-12-18 21:57:27 UTC | next: verify 131K served accuracy and break down the longest attention stages | latest B1 32768 DRAM utilization: 50.32% repeated pages at 2c8aaec2bcf, 50.15% latest scheduled real text at b1cc009daea
 
 # Inkling 2 Mini on QB2
 
@@ -1931,3 +1931,5 @@ The MLP controller consumes 576 tiles on the first 24 cores of each controlled l
 ### In-place stage records
 
 The validation trace at aff50acd3c5 stopped at marker zero during warmup, 0.0194 board h. generic_op_device_operation.cpp:143 requires at least one input and one output tensor. Register the timestamp tensor as an in-place update preserving all earlier records. Retain per-rank monotonicity and signature checks and bitwise last-logit equality. Estimate 0.014 h for the fix and 0.03 h device validation.
+
+f5c32f61989 took 0.012 h to the marker correction. The launcher reset after the generic-op fatal and waited 60 seconds. For the two preload experiments (0.024 h to dual native builds), the final WO block fits only after the first eight WO pages have been consumed, proving all attention key storage reusable. CB15 holds 48 tiles, enough for one full controller read, and all 72 router tiles fit CB48 once QKV retires. Require single-plane routing. Both builds compiled with unchanged launch and arithmetic checks.

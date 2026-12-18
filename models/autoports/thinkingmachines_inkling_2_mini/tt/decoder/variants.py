@@ -94,6 +94,8 @@ VARIANTS = (
     "INK_TP_ACK",
     "INK_TP_LOCAL",
     "INK_TP_CLOCK",
+    "INK_CTRL_AHEAD",
+    "INK_ROUTER_AHEAD",
     "INK_TP_EARLY",
     "INK_TP_LATE",
     "INK_TP_FANOUT",
