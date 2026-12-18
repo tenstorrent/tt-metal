@@ -40,6 +40,38 @@ void run() {
         const uint32_t kt = pass == 0 ? 96 : (pass == 1 ? 32 : 24);
         cb_wait_front(weights, 96 * shared_pairs);
         for (uint32_t row = 0; row < batch; row += 32 * blocks) {
+#ifdef NEMO_W1_PIECES
+            // The two W1 columns share the same K stripe. Consume it on
+            // both columns in DST before releasing the tiler's input.
+            if (!pass) {
+                static_assert(kind == 0 && blocks == 1 && shared_pairs == 2);
+                constexpr uint32_t piece = 96 / NEMO_W1_PIECES;
+                static_assert(piece % 8 == 0);
+                matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
+                pack_untilize_dest_init<2>(result);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < 96; k += piece) {
+                    cb_wait_front(tilized, piece);
+                    for (uint32_t c = 0; c < 2; ++c) {
+                        for (uint32_t off = 0; off < piece; off += 8) {
+                            matmul_block_k<true>(tilized, weights, off, c * 96 + k + off, c, 0, 1, 1, 96, 8, 1);
+                        }
+                    }
+                    cb_pop_front(tilized, piece);
+                }
+                tanh_tile_init();
+                activate_prompt<32>(0);
+                activate_prompt<32>(1);
+                tile_regs_commit();
+                cb_reserve_back(result, 2);
+                tile_regs_wait();
+                pack_untilize_dest<2>(result);
+                tile_regs_release();
+                cb_push_back(result, 2);
+                pack_untilize_uninit(result);
+                continue;
+            }
+#endif
 #ifdef NEMO_SHARED_TILES
             // Each shared worker prepares only its 1/32 of the panel.
             // The writer then assembles the K panel in the original order.

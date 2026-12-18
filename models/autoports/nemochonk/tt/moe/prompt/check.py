@@ -271,6 +271,7 @@ def main():
         "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
     )
     p.add_argument("--sum-ahead", type=int, nargs="+", choices=range(4), default=[Prompt.sum_ahead])
+    p.add_argument("--w1-pieces", type=int, nargs="+", choices=(0, 1, 2, 4), default=[Prompt.w1_pieces])
     p.add_argument("--packed-shared", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.packed_shared)])
     p.add_argument("--split-shared", type=int, nargs="+", choices=(0, 1, 2), default=[int(Prompt.split_shared)])
     p.add_argument("--pipeline-input", type=int, nargs="+", choices=(0, 1), default=[Prompt.pipeline_input])
@@ -354,6 +355,7 @@ def main():
                     notify,
                     route_rows,
                     sum_ahead,
+                    w1_pieces,
                     packed_shared,
                     split_shared,
                     stage_shared,
@@ -385,6 +387,7 @@ def main():
                     a.async_notify,
                     a.route_rows,
                     a.sum_ahead,
+                    a.w1_pieces,
                     a.packed_shared,
                     a.split_shared,
                     a.stage_shared,
@@ -430,6 +433,8 @@ def main():
                     Prompt.route_rows = route_rows
                     Prompt.sum_ahead = sum_ahead
                     print("sum ahead", sum_ahead, flush=True)
+                    Prompt.w1_pieces = w1_pieces
+                    print("W1 pieces", w1_pieces, flush=True)
                     Prompt.packed_shared = bool(packed_shared)
                     print("packed shared", packed_shared, flush=True)
                     Prompt.split_shared = split_shared

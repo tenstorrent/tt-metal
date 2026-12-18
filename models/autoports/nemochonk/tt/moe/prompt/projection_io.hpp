@@ -270,15 +270,22 @@ void run() {
                 auto* address = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3));
                 noc_semaphore_wait_min(address, 1);
                 const uint32_t from = *address + start / 32 % 16 * 12288;
-                cb_reserve_back(27, 96);
-                const uint32_t dst = get_write_ptr(27);
-                for (uint32_t i = 0; i < 16; ++i) {
-                    const uint32_t lane = (index + i) % 16;
-                    const uint32_t xy = arg(sources + lane);
-                    noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, from), dst + lane * 12288, 12288);
+#ifdef NEMO_W1_PIECES
+                constexpr uint32_t stripes_per_chunk = 16 / NEMO_W1_PIECES;
+#else
+                constexpr uint32_t stripes_per_chunk = 16;
+#endif
+                for (uint32_t chunk = 0; chunk < 16; chunk += stripes_per_chunk) {
+                    cb_reserve_back(27, 6 * stripes_per_chunk);
+                    const uint32_t dst = get_write_ptr(27);
+                    for (uint32_t i = 0; i < stripes_per_chunk; ++i) {
+                        const uint32_t lane = (index + i) % stripes_per_chunk;
+                        const uint32_t xy = arg(sources + chunk + lane);
+                        noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, from), dst + lane * 12288, 12288);
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(27, 6 * stripes_per_chunk);
                 }
-                noc_async_read_barrier();
-                cb_push_back(27, 96);
 #ifndef NEMO_STREAM_SHARED
                 if ((start + 32) % panel == 0 || start + 32 >= batch) {
                     signal(sources, 16, 8 + p / 4, 1u << (8 * (3 - p % 4)));
@@ -357,11 +364,17 @@ void run() {
 #else
             const auto output_row = start;
 #endif
+#ifdef NEMO_W1_PIECES
+            constexpr uint32_t first_cols = 2;
+#else
+            constexpr uint32_t first_cols = 1;
+#endif
 #ifdef NEMO_PACK_SHARED
-            const uint32_t packed = pass ? 3 : 1;
+            const uint32_t packed = pass ? 3 : first_cols;
             const uint32_t output = pass ? 30 : 28;
 #else
-            constexpr uint32_t packed = 1, output = 28;
+            const uint32_t packed = pass ? 1 : first_cols;
+            constexpr uint32_t output = 28;
 #endif
             for (uint32_t c = 0; c < cols; c += packed) {
                 cb_wait_front(output, blocks * packed);

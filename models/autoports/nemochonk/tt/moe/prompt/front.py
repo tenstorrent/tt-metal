@@ -38,6 +38,7 @@ class Prompt:
     planner = None
     feed = 0
     packed_shared = False
+    w1_pieces = 0
     split_shared = False
     stage_shared = None
     gate_readers = None
@@ -248,6 +249,11 @@ class Prompt:
         # W1 ends after 2 * ceil(rows / 32) single-tile writes. Its
         # pointer need not be aligned for three-tile W2 transactions.
         triplets = [cb(grid, [30], 6, BF16)] if self.packed_shared else []
+        if self.w1_pieces and not down:
+            assert self.w1_pieces in (1, 2, 4) and self.stage_shared
+            assert Pipeline.prompt_activation and self.paired_shared == 2
+            for k in ks:
+                k.defines = [*k.defines, ("NEMO_W1_PIECES", str(self.w1_pieces))]
         if self.packed_shared:
             for k in ks:
                 k.defines = [*k.defines, ("NEMO_PACK_SHARED", "1")]
