@@ -831,7 +831,11 @@ class Qwen4ForCausalLM:
 
     def _pf(self, toks, slot, p0):
         t0 = time.perf_counter()
-        lg = self.P.prefill(toks, slot, p0)
+        tr = getattr(self, "ptrace", None)
+        if tr is not None and tr.eligible(len(toks), p0):
+            lg = tr.prefill(toks, slot)
+        else:
+            lg = self.P.prefill(toks, slot, p0)
         self.tt["prefill"] += time.perf_counter() - t0
         return lg
 
@@ -1029,6 +1033,17 @@ class Qwen4ForCausalLM:
                 f"warmup_shapes(max_ctx={max_ctx}, max_chunk={self.P.max_chunk}), "
                 f"{self.mesh.num_program_cache_entries() - n0} programs"
             )
+            if os.environ.get("QWEN4_PREFILL_TRACE", "0") == "1":
+                # traced fresh prefill for short prompts (tt/prefill_trace.py): captured here, after warmup_shapes and
+                # before the decode capture (no capture while serving). capture_all writes this idle slot's state
+                # and its page-table blocks (block 0: vLLM's null block)
+                from prefill_trace import PrefillTrace
+
+                bk = tuple(int(x) for x in os.environ.get("QWEN4_PREFILL_TRACE_BUCKETS", "128,256,512").split(","))
+                tc = time.time()
+                self.ptrace = PrefillTrace(self.P, buckets=bk)
+                self.ptrace.capture_all(slot)
+                what += f"; prefill traces {bk} captured in {time.time() - tc:.1f} s"
         else:
             lens = [int(x) for x in os.environ.get("QWEN4_WARMUP_LENS", "100,2048").split(",") if x]
             for n in lens:
@@ -1101,7 +1116,8 @@ class Qwen4ForCausalLM:
         log.info(
             "stats: %s prefill unaligned %s snapshots %s decode steps %d host-sampled %d%s",
             self.stats,
-            self.P.stats["unaligned"] if self.P is not None else None,
+            f'{self.P.stats["unaligned"] if self.P is not None else None}'
+            + (f" prefill traces {self.ptrace.stats}" if getattr(self, "ptrace", None) is not None else ""),
             _STORE.stats,
             self.decode_steps,
             self.host_decode_steps,
