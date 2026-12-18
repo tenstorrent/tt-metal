@@ -73,6 +73,11 @@ class L1Support:
     #: L1 formats this architecture's unpacker can read.
     formats: FrozenSet[DataFormat]
 
+    #: Dest formats beyond the shared storage set. Quasar carries UInt16 here:
+    #: it has no UInt16 encoding, so a UInt16 rides the Int16 datapath as raw
+    #: bits, and the model holds those bits as a UInt16 Dest.
+    extra_dest_formats: FrozenSet[DataFormat] = frozenset()
+
     @property
     def name(self) -> str:
         """The architecture's name as refusals spell it."""
@@ -114,7 +119,7 @@ class L1Support:
         go missing instead of raising. When that happens, give `L1Support` its
         own Dest set rather than widening `formats`.
         """
-        return DEST_STORAGE_FORMATS & self.formats
+        return (DEST_STORAGE_FORMATS & self.formats) | self.extra_dest_formats
 
     def check_dest_format(self, dest_format: DataFormat) -> None:
         if dest_format not in self.dest_formats:
