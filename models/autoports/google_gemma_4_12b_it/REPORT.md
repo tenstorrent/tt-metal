@@ -245,6 +245,15 @@ read and computed every K chunk up to the diagonal. Output bit-identical; prefil
 6.008 -> 5.553 s (FPU util 0.240 -> 0.260). The fused decode kernels include the sdpa compute helpers
 (compute_common.hpp) unchanged.
 
+Second: minimal_matmul GeGLU (commits f42c27f83c3, 73e508fb0ad; ttnn/cpp/ttnn/operations/experimental/minimal_matmul:
+device_operation.cpp, program_descriptor.cpp, kernels/swiglu_sfpu.hpp, kernels/compute_metal2.cpp; ~+50 lines).
+`fuse_swiglu=True` with `fused_activation=GELU_TANH` (before: refused) computes gelu_tanh(gate) * up in the existing
+SwiGLU pass: gelu_tanh(g) = g * sigmoid(2 sqrt(2/pi) (g + 0.044715 g^3)), so only the sigmoid's argument changes; in
+that mode the last K block accumulates onto the fp32 partial sums unpacked to DST instead of adding them through the
+FPU source registers. Without GELU_TANH (SwiGLU users) the op is unchanged. Needs a rebuild of _ttnncpp.so / _ttnn.so
+(`ninja -C build _ttnncpp.so _ttnn.so`, copied to build/lib and ttnn/ttnn; the pre-change libraries are kept as
+*.orig).
+
 ## Versions
 tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.32.0; board firmware 19.8.1.0;
 tt-inference-server test suite 560d03fc50f8.
@@ -270,3 +279,4 @@ tt-inference-server test suite 560d03fc50f8.
 | prefill PN: post-attn norm+add+norm and post-ff norm+add+scale as one program each (expected -4.4 ms per 256-row chunk, -14 ms at 4096) | 1.5 | 2.3 | kept (GEMMA4_PREFILL_PN=1): 256-row chunk 59.65 -> 54.40 ms (-5.3), 4096 0.552 -> 0.524 s (-28 ms), 32K 5.509 -> 5.441 s; more accurate than the chain it replaces (fp32 rinv and residual sum on the SFPU): logits KL gpqa 0.0144 -> 0.0102, code 0.0060 -> 0.0041, agentic 0.0764 -> 0.0649 |
 | prefill PQ: q/k/v heads + q/k/v norms + rope as one program (expected -2.1 ms per 256-row chunk from the stock chain's 87/131 µs per sliding/global layer) | 1.5 | 1.4 | kept (GEMMA4_PREFILL_PQ=1): 256-row chunk 54.40 -> 52.14 ms (-2.3), 32K 5.441 -> 5.306 s; norm and rope in fp32 on the SFPU (a first FPU version was less accurate than stock: rinv through the 19-bit source registers); logits KL gpqa 0.0102 -> 0.0074 (top-1 0.979 -> 0.985), code 0.0041 -> 0.0039, agentic 0.0649 -> 0.0640 |
 | defect found by test_prefill chunked: PN chose its column split NG per chunk length, so a row's sum of squares was added in a different order in different chunks (chunked != one-shot, KL up to 3e-3) | - | 0.3 | fixed: NG = 12 for every length; chunked == one-shot bit-exact again in batch-invariant mode (the default mode's 1D-matmul difference on <= 256-row chunks is the known one). Costs PN 567 vs 501 µs at 4096 rows (attn mode; -3 ms per 4096 chunk left for a fixed-order group sum) |
+| prefill GeGLU: gate + up + multiply as one minimal_matmul with the gelu_tanh gate fused (op change below; expected -10 ms per 4096 chunk from the 4096-row microbenchmark) | 1.5 | 1.6 | kept for chunks >= 512 rows (GEMMA4_PREFILL_GEGLU=1): 4096 0.529 -> 0.488 s (-41 ms), 32K 5.356 -> 5.050 s (FPU util 0.269 -> 0.286); 512 rows 497 vs 872 µs, 4096 rows 3.36 vs 3.97 ms per layer. A first version was 5% less accurate than the path it replaces (last K block's partial-sum add through the 19-bit source registers); with the fp32 partials unpacked to DST it is 6% more accurate (rel err 7.49e-3 vs 8.00e-3 vs fp32). Logits KL gpqa 0.0076, code 0.0032, agentic 0.0666 (without: 0.0074 / 0.0039 / 0.0640). 256-row chunks keep the 1D gate and up matmuls (287 vs 370 µs) |

@@ -46,7 +46,7 @@ PREFILL_PN = os.environ.get("GEMMA4_PREFILL_PN", "1") == "1"
 PREFILL_PQ = os.environ.get("GEMMA4_PREFILL_PQ", "1") == "1"
 # gate/up/multiply as one minimal_matmul with the GeGLU gate fused (one [K, 2N] tile-pair-interleaved weight) for chunks
 # of at least GEGLU_MIN_M rows (shorter chunks keep the 1D gate and up matmuls, faster there)
-PREFILL_GEGLU = os.environ.get("GEMMA4_PREFILL_GEGLU", "0") == "1"
+PREFILL_GEGLU = os.environ.get("GEMMA4_PREFILL_GEGLU", "1") == "1"
 GEGLU_MIN_M = int(os.environ.get("GEMMA4_PREFILL_GEGLU_MIN_M", "512"))
 
 

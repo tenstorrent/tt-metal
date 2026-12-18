@@ -100,6 +100,50 @@ def main():
                 )
             if res["fused"] > res["stock"] * 1.05:
                 fails.append((S, res))
+            if os.environ.get("GG_SWEEP") == "1":  # fused GeGLU over block / subblock / grid configs
+                g = mesh.compute_with_storage_grid_size()
+                for mb, kb, nb, sh, sw, gx, gy in [
+                    (8, 8, 8, 2, 2, g.x, g.y),
+                    (4, 8, 8, 2, 2, g.x, g.y),
+                    (2, 8, 8, 2, 2, g.x, g.y),
+                    (1, 8, 8, 1, 4, g.x, g.y),
+                    (2, 8, 8, 1, 4, g.x, g.y),
+                    (8, 8, 4, 2, 2, g.x, g.y),
+                    (8, 4, 8, 2, 2, g.x, g.y),
+                    (8, 12, 4, 2, 2, g.x, g.y),
+                    (4, 12, 4, 2, 2, g.x, g.y),
+                    (8, 8, 8, 4, 2, g.x, g.y),
+                    (8, 8, 2, 2, 2, g.x, g.y),
+                    (1, 12, 4, 1, 4, g.x, g.y),
+                    (8, 8, 8, 2, 2, g.y, g.x),
+                    (8, 8, 4, 2, 2, g.x, 8),
+                    (4, 8, 4, 2, 2, g.x, 8),
+                    (2, 8, 8, 2, 2, 8, g.y),
+                ]:
+                    cfg = ttnn.MinimalMatmulConfig(
+                        M_block_size=mb,
+                        K_block_size=kb,
+                        N_block_size=nb,
+                        subblock_h=sh,
+                        subblock_w=sw,
+                        compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy),
+                    )
+                    fn = lambda: ttnn.deallocate(
+                        ttnn.experimental.minimal_matmul(
+                            h_d,
+                            wgu_d,
+                            fused_activation=act,
+                            fuse_swiglu=True,
+                            compute_kernel_config=pm.mm_ck,
+                            dtype=ttnn.bfloat16,
+                            config=cfg,
+                        )
+                    )
+                    try:
+                        t = traced(mesh, fn, iters)
+                        print(f"  sweep S={S} M{mb} K{kb} N{nb} sb{sh}x{sw} grid {gx}x{gy}: {t*1e6:.1f} us", flush=True)
+                    except Exception as e:  # noqa
+                        print(f"  sweep S={S} M{mb} K{kb} N{nb} sb{sh}x{sw} grid {gx}x{gy}: failed {str(e)[:120]}")
             if iters:
 
                 def free(fn):
