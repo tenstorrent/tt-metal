@@ -129,7 +129,7 @@ class ProtocolTest(unittest.TestCase):
 
     def test_host_remap_and_padding(self):
         model = build()
-        self.assertEqual(model.tt_supported_decode_batch_sizes, (1, 4, 8, 16))
+        self.assertEqual(model.tt_supported_decode_batch_sizes, (1, 2, 4, 8, 16))
         table = torch.arange(1, 65).view(16, 4)
         tokens = torch.arange(16 * 10).view(16, 10)
         predicted = prefill(model, tokens, table).argmax(-1)

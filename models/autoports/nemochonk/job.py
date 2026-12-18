@@ -3,12 +3,15 @@
 import argparse
 import datetime
 import fcntl
+import hashlib
 import os
+import shutil
 import signal
 import subprocess as sp
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +29,39 @@ def idle():
     status = sp.run(["lsof", "-w", *nodes], capture_output=True, text=True)
     if status.returncode != 1 or status.stdout or status.stderr:
         raise RuntimeError(f"Cannot confirm idle devices {status.stdout} {status.stderr}")
+
+
+@contextmanager
+def sources():
+    """Stable include path for the JIT, fresh exclusive export for every job."""
+    tag = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
+    directory = Path(tempfile.gettempdir()) / f"nemochonk-{tag}"
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        # Leave a stale directory or another process's files untouched.
+        with tempfile.TemporaryDirectory(prefix="nemochonk-") as other:
+            yield Path(other)
+        return
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
+
+
+def inspect_output(path):
+    tail = ""
+    unclean = False
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if any(
+                term in line
+                for term in ("TT_FATAL", "TT_THROW", "TT_ASSERT", "force killing remaining process EngineCore")
+            ):
+                unclean = True
+            tail = (tail + line)[-2400:]
+    print(tail)
+    return unclean
 
 
 def main():
@@ -46,10 +82,19 @@ def main():
     snapshot.mkdir()
     # Separate transient sources from persistent logs so cleanup cannot race
     # repository-wide static analysis on the next commit.
-    source = tempfile.TemporaryDirectory(prefix="nemochonk-")
+    plugin = ROOT.parent / "vllm-tt-plugin"
+    if (plugin / ".git").exists():
+        (snapshot / "plugin_commit.txt").write_text(
+            sp.check_output(["git", "-C", plugin, "rev-parse", "HEAD"], text=True)
+        )
+    with sources() as source:
+        return execute(a, rev, name, snapshot, source)
+
+
+def execute(a, rev, name, snapshot, source):
     archive = sp.check_output(["git", "archive", rev, HERE.relative_to(ROOT)])
-    sp.run(["tar", "-xf", "-"], cwd=source.name, input=archive, check=True)
-    env = dict(os.environ, TT_METAL_HOME=str(ROOT), PYTHONPATH=f"{source.name}:{ROOT}", PYTHONUNBUFFERED="1")
+    sp.run(["tar", "-xf", "-"], cwd=source, input=archive, check=True)
+    env = dict(os.environ, TT_METAL_HOME=str(ROOT), PYTHONPATH=f"{source}:{ROOT}", PYTHONUNBUFFERED="1")
     cmd = [sys.executable, "-m", "models.autoports.nemochonk." + a.module, *a.args]
     log = snapshot / "output.log"
     with (WORK / "jobs.log").open("a", buffering=1) as jobs, log.open("w") as out:
@@ -80,14 +125,8 @@ def main():
                 proc.wait()
             print(now(), name, proc.returncode, file=jobs)
             idle()
-        # Regenerate the exported sources from the logged Git revision.
-        # Retain job logs and generated diagnostics, avoid accumulating copies.
-        source.cleanup()
-        data = log.read_text(errors="replace")
-        print(data[-2400:])
-        if proc.returncode < 0 or any(
-            term in data for term in ("TT_FATAL", "TT_THROW", "TT_ASSERT", "force killing remaining process EngineCore")
-        ):
+        unclean = inspect_output(log)
+        if proc.returncode < 0 or unclean:
             print(now(), "unclean exit, resetting QB2", file=jobs)
             sp.run([Path.home() / ".tenstorrent-venv/bin/tt-smi", "-r"], timeout=120, check=True)
             time.sleep(60)

@@ -119,7 +119,7 @@ class ProjectionPair:
                 self.layout._cb(1, wt_type, 1088 if pair.bfp8 else 2048, 2 * chunk * pair.cols),
                 cb(grid, [2], 2 * 4 * chunk, BF16),
                 cb(grid, [3], 2 * k, BF16),
-                cb(grid, [16], 8, BF16),
+                cb(grid, [16], 15 if self.mode & 1024 else 8, BF16),
                 cb(grid, [18], 4 * pair.cols),
                 cb(grid, [19], down * k, BF16),
             ]
@@ -203,6 +203,7 @@ class ProjectionPair:
                 + ([("NEMO_L1_GATE", "1")] if local_gate else [])
                 + ([("NEMO_L1_X", "1")] if helpers else [])
                 + ([("NEMO_GDP_K_BLOCK", "1")] if blocked else [])
+                + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
                 + ([("NEMO_BFP_UP", "1")] if pair.bfp8 and name in ("compute", "block_read") else [])
                 + ([("NEMO_TAGGED", "1")] if tagged else [])
                 + ([("NEMO_TILED_X", "1")] if tiled is not None else [])

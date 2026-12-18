@@ -54,6 +54,16 @@ class Runtime:
         finally:
             self.mesh.set_program_cache_misses_allowed(True)
 
+    def trace_budget(self, batch):
+        view = ttnn.get_memory_view(self.mesh, ttnn.BufferType.TRACE)
+        print(
+            f"Trace arena after B{batch} capture, per chip"
+            f" allocated={view.total_bytes_allocated_per_bank * view.num_banks}"
+            f" free={view.total_bytes_free_per_bank * view.num_banks}"
+            f" total={view.total_bytes_per_bank * view.num_banks} bytes",
+            flush=True,
+        )
+
     def replay(self, trace):
         ttnn.execute_trace(self.mesh, trace, cq_id=0, blocking=False)
 

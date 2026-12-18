@@ -168,11 +168,32 @@ class GeneratorTest(unittest.TestCase):
         self.assertEqual(second.item(), model.cache[6, 1])
         self.assertEqual(gen.ends[3], 34)
         self.assertEqual(gen.positions[0, 0], 34)
-        self.assertEqual(backend.calls, 5)
-        self.assertEqual(len(runtime.traces), 4)
+        self.assertEqual(backend.calls, 6)
+        self.assertEqual(len(runtime.traces), 6)
         model.release_persistent_capture()
         model.release_persistent_capture()
         self.assertFalse(runtime.traces)
+
+    def test_two_live_rows_after_compaction(self):
+        for n in (2, 3, 4, 8, 16):
+            model, gen, runtime, backend = engine(n)
+            self.assertIn(2, model.tt_supported_decode_batch_sizes)
+            table = torch.arange(1, n * 3 + 1).view(n, 3)
+            slots = [n - 1, 0]
+            live = table[slots]
+            outputs = prefill(model, torch.arange(8).reshape(2, 4), live, slots=slots)
+            result = decode(model, outputs.argmax(-1), [4, 4], live, remap=slots + list(range(1, n - 1)), blocking=True)
+            self.assertEqual(gen.active, tuple(slots))
+            self.assertEqual(gen.bindings[2].batch, 2)
+            decode(model, result, [-1, -1], None, reload=False, blocking=True)
+            self.assertEqual(gen.ends, [6] + [0] * (n - 2) + [6])
+            self.assertTrue(torch.equal(result[:, 0], model.cache[live[:, 0], 5]))
+            model.release_request(1)
+            decode(model, result[:1], [6], live[:1], blocking=True)
+            self.assertEqual(gen.active, (n - 1,))
+            self.assertEqual(gen.ends, [0] * (n - 1) + [7])
+            model.release_persistent_capture()
+            self.assertFalse(runtime.traces)
 
     def test_partial_capacity_and_lanes(self):
         model, gen, runtime, backend = engine(3)

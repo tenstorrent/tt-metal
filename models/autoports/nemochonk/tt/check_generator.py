@@ -118,7 +118,7 @@ def check(gen, batch):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--batches", type=int, nargs="+", default=[1, 4, 8, 16])
+    p.add_argument("--batches", type=int, nargs="+", default=[1, 2, 4, 8, 16])
     args = p.parse_args()
     capacity = max(args.batches)
     torch.set_num_threads(4)

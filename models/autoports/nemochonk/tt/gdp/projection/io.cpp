@@ -137,6 +137,30 @@ void kernel_main() {
             if (!start) {
                 stamps.mark(event + 1);
             }
+#ifdef NEMO_PACK_STRIPES
+            // Usually all 5 tiles of an input projection land in one DRAM
+            // page. Split only the stripes that straddle a head boundary.
+            const uint32_t bytes = cols * 64;
+            const uint32_t page = index * bytes / dst_page;
+            const uint32_t off = index * bytes % dst_page;
+            const uint32_t span = dst_page - off < bytes ? dst_page - off : bytes;
+            for (uint32_t i = 0; i < m; ++i) {
+                cb_wait_front(16, cols);
+                if (!start && !i) {
+                    stamps.mark(event + 2);
+                }
+                for (uint32_t t = 0; t < 32 && start + i * 32 + t < rows && page < ngroups; ++t) {
+                    uint32_t line = (start + i * 32 + t) * ngroups + page;
+                    uint32_t p = get_read_ptr(16) + t * bytes;
+                    noc_async_write(p, dest.get_noc_addr(line) + off, span);
+                    if (span < bytes && page + 1 < ngroups) {
+                        noc_async_write(p + span, dest.get_noc_addr(line + 1), bytes - span);
+                    }
+                }
+                noc_async_write_barrier();
+                cb_pop_front(16, cols);
+            }
+#else
             for (uint32_t c = 0; c < cols; ++c) {
                 cb_wait_front(16, m);
                 if (!start && !c) {
@@ -157,6 +181,7 @@ void kernel_main() {
                 noc_async_write_barrier();
                 cb_pop_front(16, m);
             }
+#endif
             if (!start) {
                 stamps.mark(event + 3);
             }

@@ -1,4 +1,4 @@
-Current item: router precision diagnosis during GPQA-10 | Started 2026-12-18T03:21:42Z | Next: profile full step and prefix reuse, API | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
+Current item: warm validation cache and two-user serving | Started 2026-12-18T03:25:50Z | Next: API checks, prioritize profile gaps | B1 32768 decode DRAM utilization: 43.94% forward, 43.79% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -183,3 +183,9 @@ e40d734ce7 queues optional TP4 indexing tests. Replicating the index scan costs 
 Estimate 0.10 h for isolating rounding boundaries on the 14,336 original short golden row/layer pairs. Compare exact expert sets with rounding only the input residuals, mixed vector, shortcut, and combinations. A complete switch to FP32 residuals alone doubles residual storage, another 55,296 bytes per boundary core. Consider alternatives that keep the residual precision gain with less L1. In a92665ee36 the largest KL positions 49 and 227 measured 0.32206 and 0.10284 respectively. Five short positions contribute 54.0% of KL. All short top-token differences have fp32 logit margins below 0.15. Largest long positions 32799, 32768 and 32769 measured 0.17253, 0.14984 and 0.12280. Five contribute 42.8%. Check divergence on the same tokens for precision changes.
 
 CPU rounding diagnosis, 0.009 h. Exact sets match 14,336/14,336 without rounding. Rounding only original residuals, only mixed residuals, only shortcut, then all three changed 143, 136, 139, 272 expert sets respectively. Each mismatch replaced one expert. Mixed rounding alone reproduced the position 511 miss on layer 27. Keeping the mix at FP32 removes 83/272 changes in aggregate when the other two terms are still BF16. Test a shortcut reader that computes both gamma-scaled activations and squares from FP32 registers. 0.15 h planned. Keep the baseline for comparison until validating every bucket.
+
+## Validation and concurrency
+
+Estimate 0.10 h. The 128/128 server sweep compiled 390 of 540 kernels and spent 62 s in engine warmup. Include directories participate in the hash in Kernel::compute_hash. A stable job-specific path used by only one process group at a time should eliminate most of the repeated compile time, up to 62 s per short job. The runner still exports HEAD immediately after taking the lock. No persistent source tree, no reused or overwritten temp directories. Log the plugin revision. No steady-state speed gain expected.
+
+Measured two active GPQA rows occupy the four-lane trace and sustain about 47.1 tok/s each at 27K. Use the existing two-lane trace, which the adapter previously omitted. Estimate 3–5 ms saved per two-user step, subject to capture capacity and live tests. A single active row used its dedicated bucket and sustained 79.5 tok/s at 32K under asynchronous min-p scheduling.

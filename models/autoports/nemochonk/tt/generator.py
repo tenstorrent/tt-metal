@@ -138,6 +138,8 @@ class Generator:
                 if capture:
                     binding.forward_trace = self.runtime.capture(binding.forward)
                     binding.sample_trace = self.runtime.capture(binding.sample)
+                    if hasattr(self.runtime, "trace_budget"):
+                        self.runtime.trace_budget(batch)
                 else:
                     binding.forward()
                     binding.sample()
