@@ -46,7 +46,8 @@ constexpr uint32_t cb_x = NCT("cb_x"), cb_hcst = NCT("cb_hcst"), cb_nw = NCT("cb
                    cb_h = NCT("cb_h"), cb_inj = NCT("cb_inj"), cb_g = NCT("cb_g"), cb_bin = NCT("cb_bin"),
                    cb_hs = NCT("cb_hs"), cb_tmp = NCT("cb_tmp");
 // down reducers: 64 fp32 partials in, h tile (or the 4 inject tiles) out; rcs = HC const tiles (reducer 8 only)
-constexpr uint32_t cb_rdp = NCT("cb_rdp"), cb_rh = NCT("cb_rh"), cb_rt1 = NCT("cb_rt1"), cb_rcs = NCT("cb_rcs");
+constexpr uint32_t cb_rdp = NCT("cb_rdp"), cb_rh = NCT("cb_rh"), cb_rt1 = NCT("cb_rt1"), cb_rcs = NCT("cb_rcs"),
+                   cb_act = NCT("cb_act");
 // out-proj, all-reduce, combine
 constexpr uint32_t cb_wo = NCT("cb_wo"), cb_yp = NCT("cb_yp"), cb_rr = NCT("cb_rr"), cb_ys = NCT("cb_ys"),
                    cb_hn = NCT("cb_hn"), cb_gg = NCT("cb_gg");
@@ -111,6 +112,7 @@ enum : uint32_t {
     A_EMB = 197,   // EMB: embedding table [vocab, 2048] bf16 row-major (4 KB pages)
     A_WBA = 198,   // b|a projection weights [2048, 32] bf16 tiles (64 pages, K-major), per chip
     A_RED = 199,   // 9 x (x, y) of the HC-mix down reducers
+    A_ACT = 217,   // active-slot mask [1, 32] int32 RM (tt.fused.common.active_tensor); 0: every slot active
 };
 constexpr bool EMB = NCT("emb") != 0;  // layer 0: hyper state = 4 copies of embed(token), built in L1
 #define CA(i) get_common_arg_val<uint32_t>(i)
@@ -118,6 +120,63 @@ constexpr bool EMB = NCT("emb") != 0;  // layer 0: hyper state = 4 copies of emb
 #if defined(DM)
 FORCE_INLINE uint32_t base() { return get_write_ptr(cb_ts); }
 FORCE_INLINE uint32_t raddr(uint32_t off) { return base() + off; }
+
+// active-slot mask -> bit r = slot r active (all ones without a mask tensor). Inactive slots (empty / mid-prefill)
+// keep their recurrent state S and conv-state rows bit-identical; their hyper-state rows are don't-care.
+FORCE_INLINE uint32_t read_active() {
+    const uint32_t a = CA(A_ACT);
+    if (a == 0) {
+        return 0xFFFFFFFFu;
+    }
+    cb_reserve_back(cb_act, 1);
+    const uint32_t l1 = get_write_ptr(cb_act);
+    const InterleavedAddrGen<true> g{.bank_base_address = a, .page_size = 128};
+    noc_async_read(g.get_noc_addr(0), l1, 128);
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    const volatile tt_l1_ptr int32_t* v = reinterpret_cast<const volatile tt_l1_ptr int32_t*>(l1);
+    uint32_t m = 0;
+    for (uint32_t r = 0; r < 32; r++) {
+        m |= (v[r] != 0 ? 1u : 0u) << r;
+    }
+    return m;
+}
+
+// Row runs of a row mask in a bf16 tile: row r = 32 B in faces 2*(r/16) and 2*(r/16)+1 at row r%16 (as ple_layer)
+struct RowRuns {
+    uint32_t n = 0;
+    uint16_t off[64], len[64];
+};
+FORCE_INLINE void make_runs(uint32_t mask, RowRuns& rr) {
+    rr.n = 0;
+    for (uint32_t h = 0; h < 2; h++) {
+        const uint32_t m = (mask >> (16 * h)) & 0xFFFFu;
+        uint32_t a = 0;
+        while (a < 16) {
+            if (!((m >> a) & 1u)) {
+                a++;
+                continue;
+            }
+            uint32_t b = a + 1;
+            while (b < 16 && ((m >> b) & 1u)) {
+                b++;
+            }
+            for (uint32_t f = 2 * h; f < 2 * h + 2; f++) {
+                rr.off[rr.n] = f * 512 + a * 32;
+                rr.len[rr.n] = (b - a) * 32;
+                rr.n++;
+            }
+            a = b;
+        }
+    }
+}
+// copy the rows of rr from bf16 tile at L1 `src` into the tile at L1 `dst` (own-L1 NOC reads), wait for them
+FORCE_INLINE void copy_rows(uint32_t src, uint32_t dst, const RowRuns& rr) {
+    for (uint32_t q = 0; q < rr.n; q++) {
+        noc_async_read(get_noc_addr(src + rr.off[q]), dst + rr.off[q], rr.len[q]);
+    }
+    noc_async_read_barrier();
+}
 
 // conv channel tile (0..11 = q4 k4 v4) -> local channel tile in the 128-tile conv layout
 FORCE_INLINE uint32_t ch_tile(uint32_t c, uint32_t h) {
@@ -778,6 +837,9 @@ void kernel_main() {
     if constexpr (Role::proj) {
         const uint32_t nt = proj_nt(idx);
         const uint32_t gx_off = NCT("off_gx");
+        const uint32_t inact = ~read_active();
+        RowRuns rr;
+        make_runs(inact, rr);
         uint32_t ci = 0;
         for (uint32_t i = 0; i < nt; i++) {
             const uint32_t n = proj_n(idx, i);
@@ -789,9 +851,21 @@ void kernel_main() {
                 tsz = 4096;
                 // conv state shift: tap0 <- old tap1, tap1 <- old tap2, tap2 <- x
                 cb_wait_front(cb_po, i + 1);
-                write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
-                write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
-                write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
+                if (inact) {
+                    // inactive rows keep their old taps: merge in L1, then full-tile writes (the conv of this tile
+                    // is done: cb_py has it). tap2' = x|T2, tap1' = T2|T1, tap0' = T1|T0, in that order (in place).
+                    const uint32_t t0 = get_read_ptr(cb_pcs) + ci * 3 * 2048, xa = get_read_ptr(cb_po) + i * 2048;
+                    copy_rows(t0 + 2 * 2048, xa, rr);
+                    write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
+                    copy_rows(t0 + 2048, t0 + 2 * 2048, rr);
+                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
+                    copy_rows(t0, t0 + 2048, rr);
+                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
+                } else {
+                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 1, n, 1, 1);
+                    write_pages(CA(A_CS), cb_pcs, ci * 3 + 2, 128 + n, 1, 1);
+                    write_pages(CA(A_CS), cb_po, i, 256 + n, 1, 1);
+                }
                 ci++;
             } else if (n >= 192) {  // ba: fp32 (the decay is sensitive to a) -> gy slot 12
                 cb_wait_front(cb_pf, i + 1);
@@ -857,11 +931,14 @@ void kernel_main() {
     }
     if constexpr (Role::gdn) {
         const uint32_t h = idx - GDN0;
+        const uint32_t act = read_active();
         stamp<cb_ts>(1);
         for (uint32_t b = 0; b < B; b++) {
             cb_wait_front(cb_sn, 16);
-            write_pages(CA(A_S), cb_sn, 0, (b * 16 + h) * 16, 16, 1);
-            noc_async_write_barrier();
+            if ((act >> b) & 1u) {  // inactive slot: its S stays as it is in DRAM
+                write_pages(CA(A_S), cb_sn, 0, (b * 16 + h) * 16, 16, 1);
+                noc_async_write_barrier();
+            }
             cb_pop_front(cb_sn, 16);
         }
         stamp<cb_ts>(2);

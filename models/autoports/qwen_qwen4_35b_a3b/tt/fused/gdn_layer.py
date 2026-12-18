@@ -205,6 +205,7 @@ def build(md, L, li, t, B, p0, par=0):
         ("rh", "bf16", 4, RED),
         ("rt1", "fp32", 1, RED),
         ("rcs", "bf16", 12, [RED[-1]]),
+        ("act", "bf16", 1, PROJ + GDN),  # active-slot mask page (128 B used)
     ]:
         la.add(name, fmt, n, cores)
     print(f"CB ids {len(la.ids)}, peak L1 for CBs {la.peak_kb():.1f} KB")
@@ -288,6 +289,8 @@ def build(md, L, li, t, B, p0, par=0):
     for i in RED:
         c = noc(i)
         common += [c.x, c.y]
+    assert len(common) == 217
+    common += [t["active"].buffer_address() if t.get("active") is not None else 0]  # A_ACT
     chains = read_chains(md, p0)
     rt = []
     for i in allc:
@@ -454,8 +457,10 @@ class GdnAttnLayer:
     """Attention half of GDN layer li. S: [2*32*16*128, 128] fp32 sharded; cs: [2*96, 4096] bf16 sharded;
     hin/hout: [32, 8192] fp32 per chip (sharded [64, 8192])."""
 
-    def __init__(self, shared, L, li, B, S, cs, hin, hout, tokens=None, emb_table=None):
-        """tokens/emb_table (layer 0): build the hyper state from token ids in L1 instead of reading hin."""
+    def __init__(self, shared, L, li, B, S, cs, hin, hout, tokens=None, emb_table=None, active=None):
+        """tokens/emb_table (layer 0): build the hyper state from token ids in L1 instead of reading hin.
+        active: optional tt.fused.common.active_tensor(md). Slots with 0 keep S and their conv-state rows
+        bit-identical; their hout rows are don't-care. None: every slot is active."""
         md = shared.md
         self.md = md
         hcw_nw = None
@@ -488,6 +493,7 @@ class GdnAttnLayer:
             gsem_addr=shared.gsem_addr,
             tokens=tokens,
             emb_table=emb_table,
+            active=active,
         )
         self.t = t
         self.progs = [build(md, L, li, t, B, p0, par) for par in range(2)]
@@ -514,6 +520,8 @@ class GdnAttnLayer:
                 "rb",
             )
         ]
+        if active is not None:
+            self.io.append(active)
 
     def run(self, par=0):
         ttnn.generic_op(self.io, self.progs[par][0])

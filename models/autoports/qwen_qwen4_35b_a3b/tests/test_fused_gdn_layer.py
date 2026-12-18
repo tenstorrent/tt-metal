@@ -16,7 +16,7 @@ MODEL = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(MODEL, "reference"))
 sys.path.insert(0, MODEL)
 from qwen4_ref import gdn_recurrent, l2norm  # noqa: E402
-from tt.fused.common import open_q4_mesh, ts_read  # noqa: E402
+from tt.fused.common import active_tensor, open_q4_mesh, ts_read, write_active  # noqa: E402
 from tt.fused.gdn_layer import GDN, HC, HUB, LEAD, PROJ, GdnAttnLayer, GdnShared, dev  # noqa: E402
 from tt.weights import WeightLoader, load_embed  # noqa: E402
 
@@ -139,6 +139,15 @@ def main():
         hout = dev(torch.zeros(64, 8192), md, HXT, shard=True)
         S = dev(rec.reshape(2 * 32 * 16 * 128, 128), md, ttnn.float32, shard=True)
         cs = dev(conv_state.reshape(2 * 96, 4096), md, shard=True)
+        # MASK=1: random active-slot mask (slot 0 always active); inactive slots must keep S and conv rows bit-identical
+        act = torch.ones(32, dtype=torch.bool)
+        if os.environ.get("MASK", "0") == "1":
+            act = torch.rand(32, generator=torch.Generator().manual_seed(1)) < 0.5
+            act[0] = True
+            at = active_tensor(md)
+            write_active(at, act.tolist(), md)
+            emb_kw["active"] = at
+            print("active slots:", [i for i in range(32) if act[i]])
         lay = GdnAttnLayer(sh, L, li, B, S, cs, hin, hout, **emb_kw)
         t = dict(lay.t)
         mpd, la = lay.progs[0]
@@ -158,12 +167,19 @@ def main():
         S = back(t["S"], md).view(2, 32, 16, 128, 128)
         cs = back(t["cs"], md).view(2, 3, 32, 4096)
         ok = True
+        A = [b for b in range(B) if act[b]]  # rows checked against the golden (active, < B)
         for c in range(2):
             px = pcc(dbgx[c, :B], gold["xa"][:B])
             po = pcc(dbgo[c, :B], gold["o"][c][:B])
-            ph = pcc(hout[c, :B] - h[:B], gold["hn"][:B] - h[:B])
-            ps = pcc(S[c, :B], gold["S"][c][:B])
-            cse = (cs[c][:, :B] - gold["cs"][c][:, :B]).abs().max().item()  # rows >= B are not defined
+            ph = pcc(hout[c, A] - h[A], gold["hn"][A] - h[A])
+            ps = pcc(S[c, A], gold["S"][c][A])
+            cse = (cs[c][:, A] - gold["cs"][c][:, A]).abs().max().item()  # rows >= B are not defined
+            if not act.all():
+                ina = ~act
+                s_same = torch.equal(S[c, ina], rec[c, ina])
+                c_same = torch.equal(cs[c][:, ina], conv_state[c][:, ina])
+                print(f"chip{c}: inactive slots bit-identical: S {s_same}, conv {c_same}")
+                ok &= s_same and c_same
             print(
                 f"chip{c}: mixed x pcc {px:.6f} | gdn out pcc {po:.6f} | state pcc {ps:.7f} | conv maxabs {cse:.4f} | "
                 f"hyper delta pcc {ph:.6f} maxabs {(hout[c,:B]-gold['hn'][:B]).abs().max():.4f}"
@@ -175,11 +191,11 @@ def main():
                 os.environ["SAVE"],
             )
             for c in range(2):
-                pu = [round(pcc(S[c, b], gold["S"][c][b]), 7) for b in range(B)]
-                print(f"chip{c} per-user state pcc min {min(pu)} at {pu.index(min(pu))}; worst 4:", sorted(pu)[:4])
+                pu = [round(pcc(S[c, b], gold["S"][c][b]), 7) for b in A]
+                print(f"chip{c} per-user state pcc min {min(pu)} at {A[pu.index(min(pu))]}; worst 4:", sorted(pu)[:4])
                 ph_ = [round(pcc(S[c, :B, hh], gold["S"][c][:B, hh]), 7) for hh in range(16)]
                 print(f"chip{c} per-head state pcc:", ph_)
-        same = (hout[0, :B] - hout[1, :B]).abs().max().item()
+        same = (hout[0, A] - hout[1, A]).abs().max().item()
         print(f"chips identical hyper out: maxabs diff {same}")
         print("PASS" if ok and same == 0 else "FAIL")
 
