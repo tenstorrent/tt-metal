@@ -301,7 +301,7 @@ class Gemma4Generator:
         x = ttnn.to_torch(host)
         if kind == "tokens":
             return x.reshape(-1)[:rows].to(torch.int64)
-        return x.reshape(ROWS, -1)[:rows, :VOCAB].float()
+        return x.view(-1, x.shape[-1])[:rows, :VOCAB].float()  # view, then convert only the live rows
 
     # -------------------------------------------------------------- prefill
     def _guarded(self, fn):
