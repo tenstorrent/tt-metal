@@ -49,7 +49,8 @@ class PrefillMatmul:
         self.bw = bw
         self.max_mb = int(os.environ.get("GEMMA4_PMM_MAX_MB", max_mb))
         self.in1_slots = int(os.environ.get("GEMMA4_PMM_IN1_SLOTS", in1_slots))
-        self.in0_slots = int(os.environ.get("GEMMA4_PMM_IN0_SLOTS", 2))
+        self.in0_slots = int(os.environ.get("GEMMA4_PMM_IN0_SLOTS", 3))  # 3 or 4: credit-ahead A = slots - 2
+        assert self.in1_slots >= 3, "pmm_wrecv.cpp credits one group ahead"
         self.n_senders = int(os.environ.get("GEMMA4_PMM_SENDERS", 8))
         self.stage_bytes = int(os.environ.get("GEMMA4_PMM_STAGE_BYTES", 400_000))
         self.f_env = int(os.environ.get("GEMMA4_PMM_F", 0))
@@ -162,6 +163,7 @@ class PrefillMatmul:
         sh = _sub(mb, max(1, 4 // sw))
         comp = [c for _, _, units in plan for c, _ in units]
         ns = min(self.n_senders, nkb * nmb, len(comp))
+        assert ns > self.in0_slots - 2, "count-based ready needs more senders than the credit-ahead distance"
         senders = [comp[(i * len(comp)) // ns] for i in range(ns)]
         sidx = {(c.x, c.y): i for i, c in enumerate(senders)}
         sxy = []
@@ -205,6 +207,7 @@ class PrefillMatmul:
             n_dests=len(self.cores) - 1,
             n_ready=len(comp) - 1,
             n_senders=ns,
+            in0_slots=self.in0_slots,
         )
         named1 = dict(mb=mb, kt=Kt, bw=bw, nkb=nkb, nmb=nmb, pn=pn, f=f, n_senders=ns)
         namedr = dict(
@@ -219,7 +222,17 @@ class PrefillMatmul:
             max_recv=maxr,
             max_inflight=max_if,
         )
-        namedf = dict(bw=bw, f=f, nkb=nkb, nmb=nmb, pn=pn, w_tile_bytes=WTB, in1_slots=self.in1_slots, max_recv=maxr)
+        namedf = dict(
+            bw=bw,
+            f=f,
+            nkb=nkb,
+            nmb=nmb,
+            pn=pn,
+            w_tile_bytes=WTB,
+            in1_slots=self.in1_slots,
+            max_recv=maxr,
+            stage_units=nstu,
+        )
 
         def kd(src, crs, named, rt, ncommon, proc, noc):
             return ttnn.KernelDescriptor(
@@ -250,12 +263,15 @@ class PrefillMatmul:
             # address, the activation multicast covers the reader cores' CB_IN0)
             _cb(self.crs, 0, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
             _cb(self.crs, 1, self.in1_slots * f * bw * pn, ttnn.bfloat8_b, WTB),
-            _cb(_crs(senders), 2, self.in0_slots * mb * bw, ttnn.bfloat16, ATB),
+            _cb(_crs(senders), 2, 2 * mb * bw, ttnn.bfloat16, ATB),
             _cb(ccrs, 4, mb * pn, ttnn.bfloat16, ATB),
             _cb(ccrs, 5, mb * pn, ttnn.float32, FTB),
             _cb(_crs(self.readers), 6, nstu * f * bw * pn, ttnn.bfloat8_b, WTB),
         ]
-        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(5)]
+        # 0 ready, 2 credit, 3 weight valid, 4 valid source word, 5.. per in0 slot valid (1 unused)
+        sems = [
+            ttnn.SemaphoreDescriptor(id=i, core_ranges=self.crs, initial_value=0) for i in range(5 + self.in0_slots)
+        ]
         self._progs[key] = (kernels, cbs, sems)
         return self._progs[key]
 

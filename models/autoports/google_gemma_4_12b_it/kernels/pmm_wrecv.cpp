@@ -28,6 +28,8 @@ void kernel_main() {
     const uint64_t credit = get_noc_addr(rdx, rdy, get_semaphore(SEM_CREDIT));
     volatile tt_l1_ptr uint32_t* wvalid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_WVALID));
     constexpr uint32_t UT = F * BW * PN;
+    constexpr uint32_t G = NMB * (NKB / F);
+    noc_semaphore_inc(credit, 1);  // group 0
     uint32_t g = 0, blk = 0;
     for (uint32_t mb = 0; mb < NMB; ++mb) {
         for (uint32_t gg = 0; gg < NKB / F; ++gg, ++g) {
@@ -48,8 +50,12 @@ void kernel_main() {
                 noc_async_read_barrier();
                 cb_push_back(CB_XS, MB * BW);
             }
-            cb_reserve_back(CB_IN1, UT);
-            noc_semaphore_inc(credit, 1);
+            // slots g and g + 1 free (slot of g + 1 last held group g - 2): credit g + 1 before waiting for g, so
+            // the forwarder never waits on this core's round trip
+            cb_reserve_back(CB_IN1, 2 * UT);
+            if (g + 1 < G) {
+                noc_semaphore_inc(credit, 1);
+            }
             noc_semaphore_wait_min(wvalid, g + 1);
             cb_push_back(CB_IN1, UT);
         }
