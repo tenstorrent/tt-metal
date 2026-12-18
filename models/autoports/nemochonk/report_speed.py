@@ -40,7 +40,8 @@ def close(x, y, tolerance):
         raise ValueError(f"Expected agreement within {tolerance}, got {x} and {y}")
 
 
-def verify_routes(path, batch, routed_us):
+def verify_routes(path, batch, routed_us, tile_bytes=1088):
+    assert tile_bytes in (1088, 896)
     ids = torch.load(path, map_location="cpu", weights_only=True)
     if not len(ids) or ids.shape[1:] != (MOE, batch, 10) or ids.min() < 0 or ids.max() >= 512:
         raise ValueError(f"Invalid expert assignments in {path}")
@@ -50,7 +51,7 @@ def verify_routes(path, batch, routed_us):
     hist = torch.zeros(*ids.shape[:2], 512, dtype=torch.int32)
     hist.scatter_(-1, ids.flatten(2).long(), 1)
     distinct = hist.sum((1, 2)).double().mean().item()
-    close(distinct * EXPERT * (17 / 16) / BANDWIDTH * 1e6, routed_us, 0.00051)
+    close(distinct * EXPERT * (tile_bytes / 1024) / BANDWIDTH * 1e6, routed_us, 0.00051)
     return distinct / MOE
 
 
@@ -64,12 +65,15 @@ def decode_floor(parts):
 
 
 def decode_rows(job):
+    tile_bytes = 1088
     programs = {}
     ends = {}
     results = []
     sampler = None
     pending = None
     for line in (job / "output.log").read_text(errors="replace").splitlines():
+        if line.startswith("expert tile bytes "):
+            tile_bytes = int(line.split()[-1])
         if m := PROFILE.fullmatch(line):
             label, kind, count, elapsed = m.groups()
             if int(count) != {"M": 32, "*": 8, "-": 4, "E": 28}[kind]:
@@ -89,7 +93,7 @@ def decode_rows(job):
             parts = decode_floor(raw)
             close(sum(parts.values()), total, 0.000061)
             close(sum(parts.values()) / elapsed * 100, pct, 0.0016)
-            union = verify_routes(job / f"{label}_routes.pt", b, raw["routed FFN"])
+            union = verify_routes(job / f"{label}_routes.pt", b, raw["routed FFN"], tile_bytes)
             title = f"{mode} B{b} C{c}, {union:.2f} experts per layer"
             results.append((label, title, elapsed, parts))
             pending = None
@@ -134,7 +138,9 @@ def suffix_rows(job):
             raise ValueError(f"Duplicate expert ID for {path}")
         union = sum(layer.unique().numel() for layer in routes.unbind(1))
         parts = row["bytes_per_chip"]
-        close(parts["routed FFN"], union * EXPERT * 17 / 16, 0)
+        tile_bytes = row.get("expert_tile_bytes", 1088)
+        assert tile_bytes in (896, 1088)
+        close(parts["routed FFN"], union * EXPERT * tile_bytes / 1024, 0)
         close(parts["indexer keys"], DSA * start * 256, 0)
         per_token = DSA * (544 if row["compressed"] else 1024)
         close(parts["DSA KV"], 2047 * per_token, 0)

@@ -47,6 +47,12 @@ def reference_routes(directory, batch):
     return torch.stack(layers, 1)
 
 
+def expert_tile_size(model):
+    sizes = {896 if layer.dual else 1088 for kind, layer in zip(model.pattern, model.layers) if kind == "E"}
+    assert len(sizes) == 1, "Mixed expert formats need per-layer union accounting"
+    return sizes.pop()
+
+
 def decode(
     routes,
     context,

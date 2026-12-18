@@ -11,7 +11,7 @@ import torch
 
 import ttnn
 
-from ..floors import BANDWIDTH, decode
+from ..floors import BANDWIDTH, decode, expert_tile_size
 from ..reference.fp32 import Checkpoint, snapshot_path
 from ..reference.value_columns import reduced_columns
 from ..serving.sampler.reference import VOCAB, pack
@@ -75,6 +75,8 @@ def run(mesh, args):
         for kind, layer in zip(model.pattern, model.layers)
         if kind == "M" and layer.bfp8
     )
+    expert_bytes = expert_tile_size(model)
+    print("expert tile bytes", expert_bytes, flush=True)
     bfp8_vocab = 8 * 32 * sum(s.columns for s in model.head.stripes if s.bfp8)
     mem = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     print(
@@ -224,6 +226,7 @@ def run(mesh, args):
                 parts = decode(
                     routes,
                     context,
+                    expert_bytes=expert_bytes / 1024,
                     cache_bytes=17 / 16 if compressed else 2,
                     index_shards=4 if partitioned else 1,
                     kv_shards=4 if heads else 1,

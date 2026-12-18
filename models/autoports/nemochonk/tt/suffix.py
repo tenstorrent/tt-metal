@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from ..floors import BANDWIDTH, DSA, decode, prefill
+from ..floors import BANDWIDTH, DSA, decode, expert_tile_size, prefill
 from ..reference.value_columns import reduced_columns
 from ..serving.routes import selected_ids
 from .cache_size import BF16_SLOTS
@@ -27,6 +27,7 @@ def floors(model, start, routes):
         routes.transpose(0, 1)[None],
         start,
         cache_bytes=cache_bytes,
+        expert_bytes=expert_tile_size(m) / 1024,
         bfp8_gdp_columns=sum(
             reduced_columns(layer.protect_v) for kind, layer in zip(m.pattern, m.layers) if kind == "M" and layer.bfp8
         ),
@@ -49,6 +50,7 @@ def floors(model, start, routes):
         disjoint_read_s=(sum(parts.values()) + upper_extra) / BANDWIDTH,
         fpu_s=fpu,
         bytes_per_chip=parts,
+        expert_tile_bytes=expert_tile_size(m),
         compressed=compressed,
     )
 
