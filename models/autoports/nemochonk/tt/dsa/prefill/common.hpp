@@ -187,11 +187,20 @@ constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 }
 #ifdef MULTICAST_INDEX
 constexpr uint32_t SOURCE_RM = 39, SOURCE_TILES = 40;
-constexpr uint32_t CREDIT = 8, ARRIVED = 11, REGISTER = 12;
+// Credits live on the dedicated loaders. Slot 7 on the disjoint
+// reader cores remains available for the global cutoff exchange.
+#ifdef FOUR_SLOTS
+constexpr uint32_t PAIRS = 4;
+#else
+constexpr uint32_t PAIRS = 3;
+#endif
+constexpr uint32_t ARRIVED = 11, REGISTER = 12, CREDIT = ARRIVED - PAIRS;
 // Each loader reserves 0–4 for its second stream and 5 for metadata.
 // The reader cores keep using their own 0–7 for the original stages.
 constexpr uint32_t METADATA_READY = 5;
-constexpr uint32_t PAIRS = 3, PAIR_BYTES = 16384;
+constexpr uint32_t PAIR_BYTES = 16384;
+constexpr uint32_t pair_offset(uint32_t slot) { return (4 - PAIRS + slot) * PAIR_BYTES; }
+static_assert(pair_offset(PAIRS) == 65536);
 #ifdef MULTICAST_QUARTERS
 constexpr uint32_t READERS = 4;
 constexpr bool other_stream(uint32_t id) { return id >= WORKERS / 2; }

@@ -137,6 +137,7 @@ def bind(
     fast_tail=False,
     adaptive_final=False,
     multicast_halves=False,
+    four_slots=False,
     overlap_loader=False,
     multicast_tiles=False,
     multicast_after=0,
@@ -332,6 +333,13 @@ def bind(
             reuse.update({5: 12, 6: 10})
         if not paired or multicast_index:
             reuse[23] = 18
+    if four_slots:
+        assert multicast_index and queries == 8 and shards == 6 and tokens == 512
+        assert not (multicast_quarters or multicast_tiles or half_index or half_attention or paired)
+        # A private four-tile IQ releases the complete 64 KiB of SUMS
+        # for the multicast ring. Q remains aliased after the scan.
+        assert reuse[3] == 20
+        del reuse[3]
     for earlier, later in reuse.items():
         aliases.setdefault(later, []).extend([earlier, *aliases.pop(earlier, ())])
 
@@ -456,6 +464,8 @@ def bind(
         cache_options.append(("MULTICAST_QUARTERS", "1"))
     if multicast_halves:
         cache_options.append(("MULTICAST_HALVES", "1"))
+    if four_slots:
+        cache_options.append(("FOUR_SLOTS", "1"))
     if overlap_loader:
         assert multicast_index and not multicast_tiles
         cache_options.append(("OVERLAP_LOADER", "1"))

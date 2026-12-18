@@ -142,7 +142,7 @@ void kernel_main() {
             noc_semaphore_wait(credits, (pair / PAIRS) * READERS);
 #endif
         }
-        send(src, target + (slot + 1) * PAIR_BYTES, false);
+        send(src, target + pair_offset(slot), false);
         noc_async_write_barrier();
 #ifdef MULTICAST_TILES
         cb_pop_front(SOURCE_TILES, 8);

@@ -148,6 +148,7 @@ def run(
     fast_tail,
     adaptive_final,
     multicast_halves,
+    four_slots,
     overlap_loader,
     multicast_tiles,
     multicast_after,
@@ -338,6 +339,7 @@ def run(
         fast_tail=fast_tail,
         adaptive_final=adaptive_final,
         multicast_halves=multicast_halves,
+        four_slots=four_slots,
         overlap_loader=overlap_loader,
         multicast_tiles=multicast_tiles,
         multicast_after=multicast_after,
@@ -797,6 +799,7 @@ def check_case(mesh, args, ckpt, path):
                 a.fast_tail,
                 a.adaptive_final and (adaptive_compact or len(variants) == 1),
                 a.multicast_halves,
+                a.four_slots,
                 a.overlap_loader,
                 a.multicast_tiles,
                 a.multicast_after,
@@ -872,6 +875,7 @@ def main():
     parser.add_argument("--fast-tail", action="store_true")
     parser.add_argument("--adaptive-final", action="store_true")
     parser.add_argument("--multicast-halves", action="store_true")
+    parser.add_argument("--four-slots", action="store_true")
     parser.add_argument("--overlap-loader", action="store_true")
     parser.add_argument("--multicast-tiles", action="store_true")
     parser.add_argument("--multicast-after", type=int, default=0)

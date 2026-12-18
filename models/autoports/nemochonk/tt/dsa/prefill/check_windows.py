@@ -96,6 +96,7 @@ def check(mesh, ckpt, args):
             pair.stage.fast_tail = False
             pair.stage.adaptive_final = False
             pair.stage.multicast_halves = False
+            pair.stage.four_slots = False
             pair.stage.overlap_loader = False
             pair.stage.multicast_tiles = False
             pair.stage.multicast_after = 0

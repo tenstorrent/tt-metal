@@ -75,6 +75,7 @@ def main():
         "fast_tail",
         "adaptive_final",
         "multicast_halves",
+        "four_slots",
         "overlap_loader",
         "multicast_tiles",
         "screen_rows",

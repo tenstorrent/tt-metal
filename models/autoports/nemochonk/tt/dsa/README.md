@@ -2157,3 +2157,39 @@ and a stable CPU sort for the winner set. The 71162792-score suffix
 suite retained identical IDs and hashes. The device option
 `--compare-repeat-exit` reuses identical inputs for both selectors
 and checks the full outputs and rank-local IDs against the control.
+
+#### Fourth multicast slot for the six-shard scan (opt-in)
+
+Estimated 0.12 h for the model and 0.10 h for implementation and host
+checks. Actual ~0.05 h each. Job 1797610569 at P811008 spent 13.82 µs
+per query in the critical worker's shared span, including 5.05 µs issuing
+and waiting for arrivals, 0.89 µs for barrier and credit, and 5.86 µs
+consuming and selecting. After the first 32768 unshared keys, one worker
+consumes about 102400 shared keys. At 43.2 GB/s, the 26.2 MB of multicast
+input needs at least 1.19 µs/query for one packet per payload or 3.56
+for three. The HiFi4 floor for 3200 pages at 256 cycles per page and
+1.35 GHz is 1.19 µs/query at T512.
+
+A discrete event model replayed 128 proxy rows from each of eight captured
+layers. It includes screening, compaction, reader skew and the credit
+dependency before a loader can reuse a slot. With 1199 cycles of service
+per raw page, 1800–2500 cycles to issue a pair and a 1600–3000 cycle
+credit delay, the modeled mean maximum shared span fell from 11.00 to
+10.83 µs/query with 16 readers, 10.74 to 10.63 with eight and 12.24
+to 12.01 under heavier screening. Device timings are still needed.
+
+`--four-slots` moves IQ into an independent 8192-byte CB. This frees
+all of SUMS for four 16 KiB payloads while retaining Q at its base after
+the scan. Q waits on Q_RM, which the reader publishes after the final
+arrival even when a consumer detaches. SUMS has one common base on
+loaders and consumers. Descriptor checks for 96 consumer cores predict
+an increase from 745536 B (audit 1797603142) to 753728 B. One additional
+credit word uses existing semaphore 7 on the disjoint loaders, with the
+other credits at 8–10, arrival at 11 and registration at 12. No extra
+launch or program semaphore is allocated. Quarter groups remain disabled.
+
+Host schedule checks for three and four slots, eight and sixteen readers,
+aligned pilot tails, streaming, no pilot and detachment passed 49172
+rank/offset schedules per configuration plus all starts through 1M.
+Across eight configurations they checked 9579592 published payloads,
+88588024 completed reads and 153518 departures.

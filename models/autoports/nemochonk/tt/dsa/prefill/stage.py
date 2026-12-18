@@ -86,6 +86,7 @@ class DSA:
     fast_tail = False
     adaptive_final = False
     multicast_halves = False
+    four_slots = False
     overlap_loader = False
     multicast_tiles = False
     multicast_after = 0
@@ -239,6 +240,7 @@ class DSA:
                     fast_tail=self.fast_tail,
                     adaptive_final=self.adaptive_final,
                     multicast_halves=self.multicast_halves,
+                    four_slots=self.four_slots,
                     overlap_loader=self.overlap_loader,
                     multicast_tiles=self.multicast_tiles,
                     multicast_after=self.multicast_after,

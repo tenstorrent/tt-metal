@@ -623,8 +623,9 @@ void kernel_main() {
                     if (!odd) {
                         noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), pair + 1);
                     }
-                    // IQ only uses the first 8 KiB until the SUMS phase.
-                    const auto addr = get_read_ptr(SUMS) + (1 + slot) * PAIR_BYTES + (odd ? 8192 : 0);
+                    // A shared IQ allocation occupies the first 8 KiB
+                    // in three-slot mode and is separate with four.
+                    const auto addr = get_read_ptr(SUMS) + pair_offset(slot) + (odd ? 8192 : 0);
                     noc_async_read(get_noc_addr(addr), dst, 8192);
                 } else
 #endif
