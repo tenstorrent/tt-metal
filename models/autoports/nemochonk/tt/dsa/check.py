@@ -249,7 +249,7 @@ def main():
     parser.add_argument("--ties", action="store_true")
     parser.add_argument("--dump-scores", action="store_true")
     parser.add_argument("--compressed", action="store_true")
-    parser.add_argument("--index-mode", choices=("base", "packed", "window"), default="base")
+    parser.add_argument("--index-mode", choices=("base", "packed", "window", "prefetch"), default="base")
     a = parser.parse_args()
     torch.set_num_threads(4)
     torch.manual_seed(27)

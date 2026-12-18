@@ -40,7 +40,7 @@ def bind(
     output_stride=1024,
     selected=None,
     score_trace=None,
-    index_mode="base",
+    index_mode=None,
 ):
     """Six flat BF16 input addresses and output at (0,1), strides in BF16 elements.
 
@@ -83,6 +83,10 @@ def bind(
     fp = ttnn.float32
     # Eight bytes per candidate plus histogram, output and prefix scratch.
     stripe = -(-(table.shape[-1] * block_size) // 2048) * 32
+    if index_mode is None:
+        index_mode = "base"
+    assert index_mode in ("base", "packed", "window", "prefetch")
+    prefetch = index_mode == "prefetch"
     cbs = [
         cb(20, 8),
         cb(21, 16),
@@ -103,7 +107,7 @@ def bind(
         cb(36, 1),
         cb(37, 1 + (table_bytes + 2047) // 2048),
         cb(38, 4),
-        cb(39, 8),
+        cb(39, 64 if prefetch else 8),
         cb(40, 4),
         cb(41, 4),
         cb(42, 4, fp),
@@ -111,12 +115,14 @@ def bind(
         cb(44, 1),
     ]
     cache_options = cache.configure(kv, cores, cbs, 16)
-    assert index_mode in ("base", "packed", "window")
     if index_mode != "base":
         assert block_size % 32 == 0
         cache_options.append(("PACKED_INDEX", "1"))
-    if index_mode == "window":
+    if index_mode in ("window", "prefetch"):
         cache_options.append(("WINDOW_INDEX", "1"))
+    if prefetch:
+        assert batch == 1
+        cache_options.append(("PREFETCH_INDEX", "1"))
     read_rt, write_rt, compute_rt = (ttnn.RuntimeArgs() for _ in range(3))
     tensors = (pos, table, kv, ik_cache)
     common = [packed(boundary), y, *peers]

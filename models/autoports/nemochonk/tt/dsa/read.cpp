@@ -70,6 +70,39 @@ void kernel_main() {
         noc_async_read_barrier();
         invalidate_l1_cache();
         auto physical = [&](uint32_t token) { return words(pt)[token / block] * block + token % block; };
+        const auto begin = stripe_start(count, id);
+        const auto end = stripe_start(count, id + 1);
+        uint32_t next = begin;
+#ifdef PACKED_INDEX
+        static_assert(NUM_DRAM_BANKS == 8 && block % 32 == 0);
+        auto load_index_page = [&](uint32_t token, uint32_t dst) {
+            const auto index = physical(token);
+            for (uint32_t j = 0; j < 8; ++j) {
+                const auto bank = (id + j) & 7;
+                noc_async_read(keys.get_noc_addr(index + bank), dst + bank * 1024, 1024);
+            }
+        };
+#endif
+#ifdef PREFETCH_INDEX
+        static_assert(batch == 1);
+        // One 128 KiB ring holds sixteen complete 32-row index-key pages.
+        // Never include the page containing the row being inserted.
+        if (count > TOPK) {
+            const auto stop = end < absolute ? end : absolute;
+            const auto pages = (stop - begin) / 32;
+            const auto pending = pages < 16 ? pages : 16;
+            if (pending) {
+                cb_reserve_back(IK_RM, 4 * pending);
+                const auto dst = get_write_ptr(IK_RM);
+                for (uint32_t i = 0; i < pending; ++i) {
+                    load_index_page(next, dst + i * 8192);
+                    next += 32;
+                }
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, 4 * pending);
+            }
+        }
+#endif
         if (id == 0) {
             wait_for(3, 1 + 8 * b);
             if (active) {
@@ -121,20 +154,26 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(IQ_RM, 4);
-            const auto begin = stripe_start(count, id);
-            const auto end = stripe_start(count, id + 1);
-            for (uint32_t i = begin; i < end; i += 32) {
+#ifdef PREFETCH_INDEX
+            // After the first full ring, groups of four fit without wrapping.
+            while (next + 128 <= end && next + 128 <= count) {
+                cb_reserve_back(IK_RM, 16);
+                const auto dst = get_write_ptr(IK_RM);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    load_index_page(next, dst + i * 8192);
+                    next += 32;
+                }
+                noc_async_read_barrier();
+                cb_push_back(IK_RM, 16);
+            }
+#endif
+            for (uint32_t i = next; i < end; i += 32) {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
                 const auto n = i + 32 <= count ? 32 : count - i;
 #ifdef PACKED_INDEX
-                static_assert(NUM_DRAM_BANKS == 8 && block % 32 == 0);
                 if (n == 32) {
-                    const auto index = physical(i);
-                    for (uint32_t j = 0; j < 8; ++j) {
-                        const auto bank = (id + j) & 7;
-                        noc_async_read(keys.get_noc_addr(index + bank), dst + bank * 1024, 1024);
-                    }
+                    load_index_page(i, dst);
                 } else
 #endif
                 {

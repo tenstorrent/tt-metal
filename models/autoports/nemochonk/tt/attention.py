@@ -27,6 +27,7 @@ class Attention:
     out_k = 32
     in_width = 2304
     done = 8
+    index_mode = None
 
     def __init__(self, mesh, w):
         self.mesh = mesh
@@ -86,6 +87,7 @@ class Attention:
             ik,
             block,
             input_stride=self.in_width,
+            index_mode=self.index_mode,
             batch=batch,
         )
         self.ready = [part.leader]
