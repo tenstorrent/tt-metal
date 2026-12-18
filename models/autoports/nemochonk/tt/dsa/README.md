@@ -1478,3 +1478,24 @@ extra producers add 2 each, so no early release can mask a missing
 index stripe at 14, or a missing QKV completion at 15. Projection
 schedule 3 enables this split only for grouped B1 queries with BF16
 cache through 131072. All other paths keep schedule 2.
+
+### W2 sender reads in groups of eight
+
+Estimate 0.05 h. The T384 output projection in 1797588273 was
+~1.0 µs/token on a separate trace versus 0.19 µs/token at peak
+FPU throughput. Two links each read 192 rows of 6144 bytes. Even
+at 32 B/cycle each link needs 27.3 µs to pull its rows. At 250
+cycles of latency per read barrier, batching eight instead of one
+could recover up to 31.1 µs per sender (~0.08 µs/token). Reuse the
+GDP connection's independent read queue without changing the fabric
+writer, numerical path or row-release conditions. At depth eight
+the sender's payload queue grows by 72 KiB to 96 KiB. Sender scratch
+at 512 rows, with its other 386 KiB of static buffers, stays below
+the W1 peak of 684 KiB. Test jointly with --paired-up and --parts
+so both projection programs are timed separately.
+
+Implementation and host checks took 0.01 h. A C++ host mock of the
+existing pull kernel checked 258624 row addresses and panel waits for
+each of 1, 4, 8 and 16 rows per group, including the final partial
+group, both one- and two-link layouts and capacities 64 through 512.
+Use --dsa-pull-rows 8 to evaluate the eight-row variant.

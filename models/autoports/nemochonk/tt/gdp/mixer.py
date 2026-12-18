@@ -613,6 +613,7 @@ class ProjectionPair:
                 if fast_dsa:
                     assert len(entry.helpers) == len(exit.helpers) == 32
                     entry.panels = exit.panels = exit.rowwise = True
+                    exit.pull_rows = stage.pull_rows
                     sync.pipeline("entry", entry.helpers, "qnorm")
                     sync.pipeline("qnorm", norm, "up")
                     blank.pipeline("down", self.workers, "publish")

@@ -58,6 +58,7 @@ class DSA:
     local_index = 0
     half_index = False
     half_attention = False
+    pull_rows = 1
     paired_up = False
     shared_strips = False
     down128 = False

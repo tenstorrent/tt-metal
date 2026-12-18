@@ -1,4 +1,4 @@
-Current item: Overlap index scoring with completion of the attention projection | Started 2026-12-18T13:24:41Z | Next: Qualify early shared release and packed prompt memory use | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Reduce attention output read barriers and cross-check served floor inputs | Started 2026-12-18T13:26:08Z | Next: Build reproducible speed and tier tables from the HTTP logs | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -910,3 +910,5 @@ Estimate 0.12 h for a B1 MoE tail alternative. Instead of a second fabric public
 13:24 UTC. 1797600079 watchdog at 13:24:09 after 160 s, triage and exit −9 at 13:24:18, automatic reset from 13:24:19. All 64 staging cores reported 128 CB27 pages pushed, 32 popped, occupancy 96, confirming the predicted loss of 96 credits when ownership changed. The 64 original W1 workers had 1536 pushed and popped. 49e40fbb70 assigns the stage to CB24. Exclude this attempt from validation.
 
 128 TTFT minima for the two timed prompts estimated from earlier union counts, 31.033 ms mean, 45.4% of observed. New indexer schedule trial estimated 0.18 h. QKV stragglers finish ~12 µs after index-key and query outputs in B1 DSA. Publish the index rows early and overlap scoring while the other projection workers finish, aiming for 5–10 µs per layer where scoring is active, ~60 µs per C32768 step. Check all updated cache rows, attention and layer outputs for exact agreement.
+
+13:26 UTC. Estimate 0.07 h for testing DSA output pulls in bursts of eight. Two links carry 192 rows apiece in a standard 384-row span. Reduce 192 read barriers to 24. At 0.15 µs exposed per barrier, potential 25.2 µs/window, 17.2 ms at 32K. Measure alongside the same paired W1 control on all four prefixes.
