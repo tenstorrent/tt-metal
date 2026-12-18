@@ -12,10 +12,8 @@ imports this package at module load.
 
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.sparse_mla import SparseMLAPrefillAdapter
 
 __all__ = [
     "MLAPrefillAdapter",
-    "SparseMLAPrefillAdapter",
     "GLM53Adapter",
 ]
