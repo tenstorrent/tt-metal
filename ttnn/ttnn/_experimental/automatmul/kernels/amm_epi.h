@@ -24,8 +24,13 @@
 #error "AMM_MATH_ACT replaces the pack-thread epilogue"
 #endif
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
+// the op's init runs right before every application (NAT12, 2026-12-18): a matmul row MOP (mm_fast.h row_mop_init) and
+// some SFPU inits (reciprocal, typecast, unary max / min, signbit, the compare-with-zero ops) both program ADDR_MOD_6,
+// so an init done before the matmul would leave the SFPU on the MOP's address modifier. A matmul that follows must
+// re-run its own init.
 #define AMM_MATH_EPI(n)                         \
     do {                                        \
+        SFPU_OP_INIT_ACTIVATION                 \
         for (uint32_t i_ = 0; i_ < (n); ++i_) { \
             SFPU_OP_FUNC_ACTIVATION             \
         }                                       \

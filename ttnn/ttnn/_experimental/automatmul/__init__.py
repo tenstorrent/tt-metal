@@ -987,7 +987,9 @@ def _unary_key(u):
     if len(params) > 2:
         raise ValueError(f"automatmul: activation {u} has more than two parameters")
     bits = [_f32_bits(x) for x in params] + [0, 0]
-    return "KEY:UNARY:%d:%d:%d" % (int(u.op_type) | (len(params) << 16), bits[0], bits[1])
+    op = u.op_type
+    op = int(op.value) if hasattr(op, "value") else int(op)  # (a nanobind enum: .value, not int())
+    return "KEY:UNARY:%d:%d:%d" % (op | (len(params) << 16), bits[0], bits[1])
 
 
 def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias,

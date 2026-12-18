@@ -87,7 +87,7 @@ CBFormatDescriptor cbfmt(uint32_t index, tt::DataFormat f, uint32_t page) {
 }
 
 // CB / DFB indices (declaration order) and names
-inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3, kBias = 4, kTl = 5;
+inline constexpr uint32_t kIn0 = 0, kIn1 = 1, kOut = 2, kPart = 3, kBias = 4;
 const char* const kDfbName[6] = {"in0", "in1", "out", "part", "bias", "tl"};
 inline constexpr uint32_t kKin0 = 0, kKin1 = 1, kKcomp = 2;  // kernel order
 const char* const kKName[3] = {"in0", "in1", "compute"};
@@ -102,6 +102,13 @@ CoreRangeSet cores_of(const std::vector<CoreCoord>& v) {
 }
 
 // the relay's tiles: the pipes' ring cut to whole entries (the pipe skips the trailing gap at the wrap)
+// GCB4: the untilize staging DFB's id = its declaration position (declared last: a Metal 2.0 DFB id is the declaration
+// order, and part / bias are declared only when used)
+uint32_t tl_id(const PipeParams& a) {
+    const bool part = a.plan.spill != 0 || a.shape.bias;
+    return part ? (a.shape.bias ? 5u : 4u) : 3u;
+}
+
 uint32_t relay_tiles(const PipeParams& a) {
     const uint32_t entry = a.shape.KB * a.shape.W * a.shape.w_tb;
     const uint32_t ring = a.prefetcher_pipes.front()->ring_size();
@@ -195,18 +202,18 @@ ProgramDescriptor build_descriptor(
         d.format_descriptors.push_back(cbfmt(kPart, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, ptb));
         pd.cbs.push_back(std::move(d));
     }
-    if (s.untilize) {  // GCB4: the tilized result the untilize pass reads (out then holds the row-major rows)
-        CBDescriptor d;
-        d.total_size = s.MR * s.W * s.o_tb;
-        d.core_ranges = wk;
-        d.format_descriptors.push_back(cbfmt(kTl, o_fmt, s.o_tb));
-        pd.cbs.push_back(std::move(d));
-    }
     if (s.bias) {  // this core's bias tiles (W)
         CBDescriptor d;
         d.total_size = s.W * s.b_tb;
         d.core_ranges = wk;
         d.format_descriptors.push_back(cbfmt(kBias, s.b_fmt, s.b_tb));
+        pd.cbs.push_back(std::move(d));
+    }
+    if (s.untilize) {  // GCB4: the tilized result the untilize pass reads (out then holds the row-major rows)
+        CBDescriptor d;
+        d.total_size = s.MR * s.W * s.o_tb;
+        d.core_ranges = wk;
+        d.format_descriptors.push_back(cbfmt(tl_id(attrs), o_fmt, s.o_tb));
         pd.cbs.push_back(std::move(d));
     }
     // race / A-B hooks: PIPE_SWAP=1 puts the activation reads on NoC0 and the pipe consumer on NoC1 (each RISC on its
@@ -275,7 +282,7 @@ ProgramDescriptor build_descriptor(
     ck.source_type = KernelDescriptor::SourceType::FILE_PATH;
     ck.core_ranges = wk;
     const uint32_t cb_recv = p.spill ? kPart : kOut;  // (ks_role 0: never used; an id the program has)
-    ck.compile_time_args = {kIn0, kIn1, s.untilize ? kTl : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
+    ck.compile_time_args = {kIn0, kIn1, s.untilize ? tl_id(attrs) : kOut, kPart, s.MR, s.W, s.KB, s.NB, p.sbh, p.sbw, p.spill, 1u,
                             s.in0_stream ? 0u : 1u, 0u, 0u, s.W, p.sbh, p.sbw, cb_recv};
     for (uint32_t i = 0; i < s.R; ++i) {
         ck.runtime_args.emplace_back(attrs.workers[i], std::vector<uint32_t>{1u, 0u, 0u, 0u, s.ring_order ? i : 0u});
@@ -397,7 +404,7 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         const auto& f = c.format_descriptors.front();
         const uint32_t id = f.buffer_index;
         DataflowBufferSpec d{
-            .unique_id = DFBSpecName{kDfbName[id]},
+            .unique_id = DFBSpecName{(s.untilize && id == tl_id(attrs)) ? "tl" : kDfbName[id]},
             .entry_size = f.page_size,
             .num_entries = c.total_size / f.page_size,
             .data_format_metadata = f.data_format,
