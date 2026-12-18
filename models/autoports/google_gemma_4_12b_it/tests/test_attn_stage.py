@@ -343,7 +343,7 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
         d = torch.load(f"{GOLD}/{text}/layer_{li:02d}.pt", map_location="cpu")
         it = d["intermediates"]
         S = it["q_raw"].shape[0]
-        assert max(act) < S
+        assert not act or max(act) < S
         if not full:
             wv = ck.get(f"layers.{li}.self_attn.v_proj.weight").float()
         gold = it["attn_out_pre_oproj"]
@@ -448,6 +448,15 @@ def run_case(H, li, B, pos, mode, text="window1536", seed=0, iters=1, check=True
             s = qf[b][h] @ ks[h // NQ].T
             ref[b, h * hd : (h + 1) * hd] = torch.softmax(s, -1) @ vs[h // NQ]
     rows = sorted(hist_k)
+    if not rows:  # no active user: all outputs zero, no KV row written
+        res.update(pcc=1.0, gain=1.0, maxerr=0.0, kv_write_relerr=(0.0, 0.0))
+        res["inactive_zero"] = bool(out.abs().max().item() == 0)
+        res["cache_unchanged"] = bool(
+            torch.equal(ttnn.to_torch(kc).float(), Kq) and torch.equal(ttnn.to_torch(vc).float(), Vq)
+        )
+        for t in (kc, vc, pt_dev, pos_dev):
+            ttnn.deallocate(t)
+        return res
     o, r = out[rows], ref[rows]
     res.update(pcc=round(pcc(o, r), 6), gain=round(gain(o, r), 4), maxerr=round((o - r).abs().max().item(), 4))
     res["inactive_zero"] = (
@@ -522,6 +531,15 @@ def main():
         log("harness ready; chunk cores", H.st.N)
         cases = []
         b16 = [0, 1, 31, 32, 33, 100, 511, 1000, 1023, 1024, 1025, 1200, 1400, 1500, 1534, 1535]
+        inactive = [
+            ("golden", 1, [-1]),
+            ("golden", 4, [-1, -1, -1, -1]),
+            ("golden", 16, [-1] * 16),
+            ("golden", 4, [-1, 300, -1, 1200]),
+            ("random", 4, [-1, 3000, -1, 77]),
+        ]
+        if args.cases == "inactive":
+            cases = list(inactive)
         if args.cases == "s16":
             cases = [("golden", 16, b16)]
         if args.cases == "smoke":
@@ -534,7 +552,7 @@ def main():
                 ("golden", 1, [1535]),
                 ("golden", 16, b16),
                 ("golden", 5, [7, -1, 1300, 64, 1100]),
-            ]
+            ] + inactive
         if args.cases == "b16long":  # full layers only (sliding is window-bound)
             cases += [("random", 16, [32767 - 37 * i for i in range(16)])]
         if args.cases in ("long", "all"):
@@ -543,7 +561,12 @@ def main():
             for mode, B, pos in cases:
                 log(f"layer {li} {mode} B={B} pos={pos[:4]}{'...' if len(pos) > 4 else ''}")
                 r = run_case(H, li, B, pos, mode)
-                good = r["pcc"] > 0.999 and abs(r["gain"] - 1) < 0.01 and r["inactive_zero"]
+                good = (
+                    r["pcc"] > 0.999
+                    and abs(r["gain"] - 1) < 0.01
+                    and r["inactive_zero"]
+                    and r.get("cache_unchanged", True)
+                )
                 good = good and max(r["kv_write_relerr"]) < 0.05
                 if "pcc_gold" in r:
                     good = good and r["pcc_gold"] > 0.995
