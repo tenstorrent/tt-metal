@@ -5,11 +5,14 @@ sampler step with each combination of the fast pieces.
   python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tests.test_draw
 Rows (32): greedy with maxima tied within and across chips, min_p off, min_p with 10..100 survivors, top_p < 1, small k,
 several temperatures. For 50 seed steps: every row's device token == the emulation's token on the stage's own sampling
-values (bit-exact integer path), on all 4 chips; then the same through TTSampling (eager and traced). Exit 1 on any
-mismatch.
+values (bit-exact integer path), on all 4 chips; then the same through TTSampling (eager and traced). Seed traps:
+unseeded rows (fresh random seeds) draw independent streams (pairwise and step to step) that follow the distribution;
+seeds above 2^24 (adjacent, near 2^31, 64-bit seeds as set_sampling maps them) give distinct streams, and the same seed
+in two slots gives the same stream. Exit 1 on any mismatch.
 """
 from __future__ import annotations
 
+import math
 import sys
 
 import torch
@@ -123,6 +126,59 @@ def main():
                 ttnn.release_trace(mesh, tid)
             check(not mism, f"TTSampling {label} with the draw stage == host emulation, 10 steps (mismatches "
                   f"{len(mism)}: {mism[:6]})")
+
+        # 4. seed traps (lead): unseeded rows (the adapter gives each a fresh torch.randint(0, 2^30) seed) must not share
+        # or freeze a random state; seeds above 2^24 must stay distinct and reproducible. Every row has the same flat
+        # logits, T = 1, k = 32, no top_p / min_p; 200 steps through TTSampling with the draw stage + plus_one.
+        flat = torch.randn(x.shape[1], generator=torch.Generator().manual_seed(77)) * 0.3
+        h.set_logits(flat.repeat(ROWS, 1))
+        modulus = (1 << 31) - 131072 - 1  # tt/generator.py set_sampling with max_seq_len 128K
+        g = torch.Generator().manual_seed(1234)
+        rnd = [int(torch.randint(0, 2**30, (), generator=g)) for _ in range(ROWS)]
+        sd = list(rnd)
+        sd[4] = sd[5] = (1 << 24) + 12345                   # same large seed: identical streams
+        sd[6], sd[7] = (1 << 24) + 1, (1 << 24) + 2         # adjacent large seeds: distinct streams
+        sd[8], sd[9] = (1 << 31) - 1000, (1 << 31) - 999    # near the top of the range
+        sd[10], sd[11] = (2**40 + 7) % modulus, (2**40 + 8) % modulus  # 64-bit request seeds as set_sampling maps them
+        sd[12] = sd[0]                                      # a seeded request in another slot: same stream
+        unseeded = [r for r in range(ROWS) if r not in (4, 5, 6, 7, 8, 9, 10, 11, 12)]
+        h.set_params([32] * ROWS, [1.0] * ROWS, [1.0] * ROWS, [0.0] * ROWS, sd)
+        s.candidate_stage = dstage
+        STEPS4 = 200
+        toks = torch.zeros(STEPS4, ROWS, dtype=torch.int64)
+        for t in range(STEPS4):
+            s(h.logits, tt_out_tok=h.tok, apply_grammar=False)
+            ttnn.plus_one(s.seeds_tt_tensor)
+            toks[t] = all_chips(h.tok)[0][:ROWS]
+        from .test_sampler_card import host_dist
+
+        dist = host_dist(flat.to(torch.bfloat16).float(), 1.0, 32, 1.0, 0.0, None)
+        coll = sum(q * q for q in dist.values())  # P(two independent draws agree)
+        check(torch.equal(toks[:, 4], toks[:, 5]), "same seed 2^24+12345 in two slots: identical streams")
+        check(torch.equal(toks[:, 0], toks[:, 12]), "same seed in slots 0 and 12: identical streams (batch invariant)")
+        for a, b, what in ((6, 7, "2^24+1 / 2^24+2"), (8, 9, "2^31-1000 / 2^31-999"), (10, 11, "2^40+7 / 2^40+8")):
+            eq = (toks[:, a] == toks[:, b]).float().mean().item()
+            check(eq < coll + 0.1, f"seeds {what}: distinct streams (agree {eq:.3f}, independent {coll:.3f})")
+        pairs = [(a, b) for i, a in enumerate(unseeded) for b in unseeded[i + 1:]]
+        eqs = torch.tensor([(toks[:, a] == toks[:, b]).float().mean().item() for a, b in pairs])
+        check(eqs.max().item() < coll + 0.1, f"unseeded rows ({len(unseeded)}): pairwise agreement mean "
+              f"{eqs.mean().item():.4f} max {eqs.max().item():.3f} (independent {coll:.4f})")
+        u = toks[:, unseeded]
+        n_rep = (u[1:] == u[:-1]).sum().item()
+        n_pairs = (STEPS4 - 1) * len(unseeded)
+        z = (n_rep - n_pairs * coll) / math.sqrt(n_pairs * coll * (1 - coll))
+        check(abs(z) < 5, f"consecutive steps independent: repeats {n_rep} of {n_pairs} (expected "
+              f"{n_pairs * coll:.1f}, z {z:.2f})")
+        cnt = torch.bincount(u.flatten(), minlength=x.shape[1])
+        out = int(sum(c for t, c in enumerate(cnt.tolist()) if c and t not in dist))
+        N4 = u.numel()
+        chi2 = sum((cnt[t].item() - q * N4) ** 2 / (q * N4) for t, q in dist.items())
+        dof = len(dist) - 1
+        zc = (chi2 - dof) / math.sqrt(2 * dof)
+        check(out == 0 and zc < 5, f"unseeded draws follow the distribution: outside {out}, chi2 {chi2:.1f} on {dof} "
+              f"dof (z {zc:.2f}), {N4} draws")
+        h.set_logits(x)
+        h.set_params(k, p, temp, min_p, [base + 7919 * r for r in range(ROWS)], watch=watch)
 
         # 3. timings: the full sampler step (grammar on with 2000 excluded tokens on 16 rows, and off)
         allowed[:16, torch.randperm(x.shape[1])[:2000]] = False
