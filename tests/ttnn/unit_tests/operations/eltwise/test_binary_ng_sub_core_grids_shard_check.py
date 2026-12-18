@@ -2,15 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""A sub_core_grids that misses a shard core of an L1-sharded eltwise-binary operand must fail loud.
-
-The native L1 path splits per-core work over the operands' shard grid while the kernels go on the worker
-grid, so a worker grid that misses a shard core leaves that shard without a kernel: the values there are
-never written (silent wrong values) and a grid smaller than the shard count deadlocks the program. A grid
-that contains the shard grid, and every interleaved operand, are unaffected. Only grids that overlap or
-are disjoint from the shard grid are rejected here; the smaller-than-shard-count hang case is not included
-because it hangs on main too.
-"""
+"""Native L1 binary ops require the worker grid to cover all input and output shard cores."""
 
 import pytest
 import ttnn
@@ -22,6 +14,11 @@ SHAPE = [1, 1, 32, 256]
 SHARD_SHAPE = [32, 64]
 
 
+def width_sharded_config():
+    shard_spec = ttnn.ShardSpec(grid(0, 0, 3, 0), SHARD_SHAPE, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+
 def sharded_pair(device):
     """One sharded input and its torch twin, plus a matching second operand."""
     torch.manual_seed(0)
@@ -29,9 +26,7 @@ def sharded_pair(device):
     torch.manual_seed(1)
     torch_b = torch.rand(SHAPE, dtype=torch.bfloat16)
 
-    shard_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))])
-    input_shard_spec = ttnn.ShardSpec(shard_grid, SHARD_SHAPE, ttnn.ShardOrientation.ROW_MAJOR)
-    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, input_shard_spec)
+    memory_config = width_sharded_config()
 
     def to_dev(t):
         return ttnn.from_torch(
@@ -74,6 +69,38 @@ def test_binary_ng_sub_core_grids_must_contain_shard_cores(ttnn_op, sub_core_gri
 
     with expect_error(RuntimeError, "must contain all shard cores"):
         ttnn_op(a, b, sub_core_grids=sub_core_grids)
+
+
+@pytest.mark.parametrize("output_arg", ["memory_config", "output_tensor"])
+@pytest.mark.parametrize(
+    "ttnn_op, torch_op", [(ttnn.add, torch.add), (ttnn.multiply, torch.mul)], ids=["add", "multiply"]
+)
+def test_binary_ng_sub_core_grids_must_contain_output_shard_cores(ttnn_op, torch_op, output_arg, device, expect_error):
+    values = torch.arange(SHAPE[-2] * SHAPE[-1]).reshape(SHAPE)
+    torch_a = values.remainder(7).to(torch.bfloat16)
+    torch_b = values.remainder(5).add(1).to(torch.bfloat16)
+
+    def to_dev(t, memory_config):
+        return ttnn.from_torch(
+            t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+        )
+
+    # L1 interleaved inputs take the native path with this output config.
+    a = to_dev(torch_a, ttnn.L1_MEMORY_CONFIG)
+    b = to_dev(torch_b, ttnn.L1_MEMORY_CONFIG)
+    memory_config = width_sharded_config()
+    if output_arg == "memory_config":
+        kwargs = {"memory_config": memory_config}
+        output_name = "the output memory config"
+    else:
+        kwargs = {"output_tensor": to_dev(torch.zeros_like(torch_a), memory_config)}
+        output_name = "the output tensor"
+
+    with expect_error(RuntimeError, f"must contain all shard cores of {output_name}"):
+        ttnn_op(a, b, sub_core_grids=grid(1, 0, 4, 0), **kwargs)
+
+    out = ttnn_op(a, b, sub_core_grids=grid(0, 0, 3, 0), **kwargs)
+    assert torch.equal(ttnn.to_torch(out), torch_op(torch_a, torch_b))
 
 
 @pytest.mark.parametrize(

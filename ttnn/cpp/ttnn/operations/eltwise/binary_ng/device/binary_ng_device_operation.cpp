@@ -164,11 +164,11 @@ void validate_sub_core_grids_contain_shard_cores(
 
     const auto& worker_grid = attributes.sub_core_grids.value();
 
-    auto check = [&worker_grid](const Tensor& tensor, const char* name) {
-        if (!tensor.memory_config().is_sharded()) {
+    auto check = [&worker_grid](const MemoryConfig& memory_config, const char* name) {
+        if (!memory_config.is_sharded()) {
             return;
         }
-        const auto& shard_spec = tensor.memory_config().shard_spec();
+        const auto& shard_spec = memory_config.shard_spec();
         TT_FATAL(shard_spec.has_value(), "Native L1 sharding requires a 2-D shard spec for {}", name);
         const auto& shard_grid = shard_spec->grid;
         TT_FATAL(
@@ -180,12 +180,14 @@ void validate_sub_core_grids_contain_shard_cores(
             shard_grid.str());
     };
 
-    check(input_tensor_a, "the LHS operand");
+    check(input_tensor_a.memory_config(), "the LHS operand");
     if (input_tensor_b.has_value()) {
-        check(*input_tensor_b, "the RHS operand");
+        check(input_tensor_b->memory_config(), "the RHS operand");
     }
     if (tensor_args.output_tensor.has_value()) {
-        check(*tensor_args.output_tensor, "the output tensor");
+        check(tensor_args.output_tensor->memory_config(), "the output tensor");
+    } else {
+        check(attributes.memory_config, "the output memory config");
     }
 }
 
