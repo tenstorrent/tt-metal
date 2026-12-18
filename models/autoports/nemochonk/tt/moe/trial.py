@@ -43,6 +43,7 @@ def main():
     p.add_argument("--ahead", type=int, choices=range(24), default=Pipeline.ahead)
     p.add_argument("--rotate", type=int, default=Pipeline.rotate)
     p.add_argument("--issue", type=int, choices=(1, 2), default=Pipeline.issue)
+    p.add_argument("--pull-rows", type=int, choices=(1, 2, 4, 8, 16), default=Prompt.pull_rows)
     p.add_argument("--window", type=int, choices=(64, 128, 256), default=Prompt.window)
     for option in (
         "gate_panels",
@@ -94,6 +95,7 @@ def main():
     Pipeline.partition = a.partition
     Pipeline.group_rows = a.group_rows
     Pipeline.ahead, Pipeline.rotate, Pipeline.issue = a.ahead, a.rotate, a.issue
+    Prompt.pull_rows = a.pull_rows
     Prompt.gate_panels = a.gate_panels
     Prompt.share_tiles = a.share_tiles
     Prompt.overlap_sum = a.overlap_sum

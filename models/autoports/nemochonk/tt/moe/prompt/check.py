@@ -148,6 +148,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                 )
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
+    return old_out
 
 
 def main():
@@ -156,6 +157,7 @@ def main():
     p.add_argument("--cache", type=Path)
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
+    p.add_argument("--pull-rows", type=int, nargs="+", choices=(1, 2, 4, 8, 16), default=[Prompt.pull_rows])
     p.add_argument("--profile", action="store_true")
     p.add_argument("--guard-projection", action="store_true")
     p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
@@ -185,16 +187,24 @@ def main():
             gold = torch.load(a.folder / f"layer_{i:02d}.pt", weights_only=True, mmap=True)
             layer = MoE(mesh, ckpt, i, a.cache)
             for n in a.rows:
-                run(
-                    mesh,
-                    layer,
-                    b,
-                    gold,
-                    ckpt(f"layers.{i}.router_biases"),
-                    n,
-                    lambda key: ckpt(f"layers.{i}." + key),
-                    a.profile,
-                )
+                control = None
+                for burst in a.pull_rows:
+                    print("pull rows", burst, flush=True)
+                    Prompt.pull_rows = burst
+                    output = run(
+                        mesh,
+                        layer,
+                        b,
+                        gold,
+                        ckpt(f"layers.{i}.router_biases"),
+                        n,
+                        lambda key: ckpt(f"layers.{i}." + key),
+                        a.profile,
+                    )
+                    if control is None:
+                        control = output
+                    else:
+                        assert torch.equal(control, output), burst
     finally:
         ttnn.close_mesh_device(mesh)
 

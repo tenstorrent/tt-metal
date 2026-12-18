@@ -23,6 +23,7 @@ def buffers(grid, k, partition=False, l1=False):
 
 
 class Prompt:
+    pull_rows = 1
     gate_panels = False
     share_tiles = False
     overlap_sum = True
@@ -189,7 +190,11 @@ class Prompt:
                 moe=True,
             )
         )
-        cbs.append(cb(senders, [15], 16, BF16))
+        assert self.pull_rows in (1, 2, 4, 8, 16) and self.links in (1, 2)
+        burst = self.pull_rows if n > 256 else 1
+        if burst > 1:
+            ks[-1].defines = [*ks[-1].defines, ("NEMO_PULL_ROWS", str(burst))]
+        cbs.append(cb(senders, [15], max(16, burst * 8), BF16))
         return ks, cbs
 
     def bind(self, timeline=None):

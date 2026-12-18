@@ -15,7 +15,13 @@ void kernel_main() {
 #ifndef NEMO_GDP_PANELS
     await_input(4);
 #endif
-    for (uint32_t i = link; i < rows; i += links) {
+#ifdef NEMO_PULL_ROWS
+    constexpr uint32_t burst = NEMO_PULL_ROWS;
+    static_assert(64 % burst == 0);
+#else
+    constexpr uint32_t burst = 1;
+#endif
+    for (uint32_t i = link; i < rows; i += links * burst) {
 #ifdef NEMO_GDP_PANELS
         if (i % 64 < links) {
             await_panel(4, 1 + i / 64);
@@ -31,9 +37,16 @@ void kernel_main() {
             noc_semaphore_wait_min(flag, 16 * (0x01010101u & (~0u << shift)));
         }
 #endif
-        cb_reserve_back(15, payload_pages);
-        noc_async_read(partial.get_noc_addr(i), get_write_ptr(15), payload_bytes);
+        // One or two links partition each 128-row panel evenly. Only
+        // the final batch can be shorter, so a batch never wraps in L1.
+        const uint32_t pending = (rows - i + links - 1) / links;
+        const uint32_t count = burst == 1 || pending >= burst ? burst : pending;
+        cb_reserve_back(15, payload_pages * count);
+        const uint32_t dst = get_write_ptr(15);
+        for (uint32_t j = 0; j < count; ++j) {
+            noc_async_read(partial.get_noc_addr(i + links * j), dst + payload_bytes * j, payload_bytes);
+        }
         noc_async_read_barrier();
-        cb_push_back(15, payload_pages);
+        cb_push_back(15, payload_pages * count);
     }
 }
