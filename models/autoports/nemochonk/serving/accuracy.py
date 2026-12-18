@@ -16,6 +16,7 @@ from ..reference.fp32 import snapshot_path
 from ..reference.score import score
 from ..tt.cache_size import CacheSize, prefix_features
 from ..tt.dispatch import DEFAULT_TRACE_BYTES, ring_option, worker_l1_size
+from ..tt.prefill import Prefill
 from .adapter import NemoChonkForCausalLM
 from .session import fixed, session, trajectory
 from .trajectory import load_turns, options
@@ -123,6 +124,8 @@ def main():
     p.add_argument("--context", type=int, default=33792)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--chunk", type=int, default=128)
+    p.add_argument("--sizes", type=int, nargs="+", default=Prefill.buckets)
+    p.add_argument("--mode", type=int, default=Prefill.gdp_mode)
     ring_option(p)
     p.add_argument("--trace-bytes", type=int, default=DEFAULT_TRACE_BYTES)
     prefix_features(p)
@@ -133,6 +136,13 @@ def main():
         p.error("Use --session for trajectory, comparison and snapshot options")
     if a.limit < 1 or a.chunk < 1:
         p.error("Use positive chunk and score lengths")
+    if any(n not in (128, 256, 512, 1024, 2048) for n in a.sizes):
+        p.error("Choose supported physical prefill bucket sizes")
+    Prefill.buckets = tuple(sorted(set(a.sizes)))
+    Prefill.gdp_mode = a.mode
+    print(
+        "Physical prompt sizes", Prefill.buckets, "GDP mode", Prefill.gdp_mode, "admission chunk", a.chunk, flush=True
+    )
     pool = None
     if a.kv_tokens is not None:
         if a.kv_tokens < a.context:
