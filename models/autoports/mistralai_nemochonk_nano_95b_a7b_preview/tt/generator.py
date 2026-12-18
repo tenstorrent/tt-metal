@@ -56,6 +56,16 @@ SAMPLER_CANDIDATES = int(os.environ.get("NEMOCHONK_SAMPLER_CANDIDATES", "32"))
 class QB2Sampling(TTSampling):
     """Common top-k/top-p sampler over the four-chip ring (as models/demos/llama31_8b_qb2)."""
 
+    def enable_device_grammar(self):
+        super().enable_device_grammar()
+        # NEMOCHONK_SAMPLER_GMASK=fused: the grammar mask as one sparse in-place program (sampler_fast.GrammarMask);
+        # opt-in until its device check passes
+        from . import sampler_fast
+
+        if sampler_fast.enabled() and not isinstance(self.__dict__.get("_apply_grammar_bitmask"),
+                                                     sampler_fast.GrammarMask):
+            sampler_fast.install(self.mesh_device, self)
+
     def _perform_all_gather(self, tensor, dim, cluster_axis, memory_config, num_links, buffer_key=None):
         return ttnn.experimental.all_gather_async(
             tensor,
