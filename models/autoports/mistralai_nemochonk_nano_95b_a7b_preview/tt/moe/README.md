@@ -162,6 +162,14 @@ written to the landings, a sink Dest for rn; checks routes, pre-norm acc and rn 
 | TP=2, NC=24 | 16 | 15/15 exact | 3.17e-3 / 1.0018 | 3.84e-3 / 0.99995 | 515.5 | 22.3 -> 481.7 | 391.7 |
 | TP=4, NC=24 (moe_role4tp4) | 1 | exact | 3.30e-3 / 0.9967 | 3.45e-3 / 0.99994 | 73.1 | 13.5 -> 51.5 | 32.6 |
 | TP=4, NC=24 | 16 | 15/15 exact | 2.97e-3 / 1.0015 | 3.79e-3 / 0.99995 | 549.9 | 16.3 -> 481.9 | 391.7 |
+| TP=4, NC=24, changed-rows weight fill, 2 workers/bank (moe_role7pb2) | 16 | 15/15 exact | 2.97e-3 / 1.0015 | 3.79e-3 / 0.99995 | 568.0 | 16.3 -> 454.9 | 391.7 |
+| TP=4, NC=24, 4 workers/bank (moe_role7) | 1 | exact | 3.30e-3 / 0.9967 | 3.45e-3 / 0.99994 | 70.0 | 13.2 -> 47.0 | 32.6 |
+| TP=4, NC=24, 4 workers/bank | 16 | 15/15 exact | 2.97e-3 / 1.0015 | 3.79e-3 / 0.99995 | 502.8 | 16.1 -> 443.4 | 391.7 |
+
+Recommended: 4 expert workers per bank (`dram_bank_cores(mesh, 4)`, 32 cores): the expert phase is then DRAM-paced
+(B=1: 33.8 us = 96% of the floor; B=16: 427 us = 92%, compute waits for weights 208 us) instead of unpack-paced
+(2 per bank at B=16: 439 us, the reader waits 327 us for ring room). Chip spans include launch skew between chips
+(the red core's wait for the other chips' partials), which the fused block does not have.
 
 What changed between the first and current version: route records relayed by one core (one multicast instead of B),
 one bbox multicast for x, SFPU work fused into single passes (full-sync DEST), host-expanded constants (the router
@@ -174,7 +182,7 @@ Where the time goes (TP=4, current):
   cross-chip waits of a standalone launch (chip launch skew: the red core waits 8 us for the other chips' partials).
 - B=16: experts 466 us vs 392 us: the expert TRISC is the bound (the reader waits for ring room 420 us): with R=8,
   RT=2 every weight tile is unpacked twice (custom_mm takes at most 8 activation rows), ~1.9 us per expert per row
-  tile per worker. 4 workers per bank halve each worker's tiles (see the pb=4 result in the open items).
+  tile per worker. 4 workers per bank halve each worker's tiles: 427 us (table above).
   The tail at B=16 includes ~40 us of launch skew between the chips in the standalone test.
 
 Open items: the tail's red-core norm (~8-10 us at B=16) could run on the combine cores (each owns its tiles) with
