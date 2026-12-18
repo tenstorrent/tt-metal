@@ -113,6 +113,20 @@ enum : uint32_t {
 constexpr uint32_t P_PEER = 7, P_HCT = 23, NPA = 39;
 
 #if defined(DM)
+
+// Before a DM RISC returns: every NOC transaction it (or its sibling) issued must be complete. The firmware re-reads
+// the NOC status counters into the dynamic-NOC software counters at the next program's start; an ack that lands after
+// that (e.g. of a semaphore inc sent just before exit) leaves hardware > software forever, and the next program's
+// barrier on that NOC never returns (seen: GDN core send_to(..., SEM_OG) at exit -> MoE expert BRISC stuck in
+// noc_async_atomic_barrier on the same core, ~1 in many hundred steps).
+FORCE_INLINE void q4_exit_barrier() {
+    if constexpr (noc_mode == DM_DYNAMIC_NOC) {
+        noc_async_full_barrier(0);
+        noc_async_full_barrier(1);
+    } else {
+        noc_async_full_barrier();
+    }
+}
 FORCE_INLINE uint32_t raddr(uint32_t off) { return get_write_ptr(cb_ts) + off; }
 
 FORCE_INLINE void send_to(uint32_t src, uint32_t nbytes, uint32_t x, uint32_t y, uint32_t dst, uint32_t sem) {
@@ -571,7 +585,9 @@ void kernel_main() {
         stamp<cb_ts>(31);
     }
     stamp<cb_ts>(190);
+    q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
+    q4_exit_barrier();
 
 #elif defined(COMPILE_FOR_BRISC)
     const uint32_t s_ss = get_semaphore(SEM_SS), s_dp = get_semaphore(SEM_DP);
@@ -856,7 +872,9 @@ void kernel_main() {
         stamp<cb_ts>(30);
     }
     stamp<cb_ts>(190);
+    q4_exit_barrier();
     ts_flush<cb_ts>(CA(A_TS), idx);
+    q4_exit_barrier();
 
 #elif defined(COMPILE_FOR_TRISC)
     const uint32_t eps_bits = get_common_arg_val<uint32_t>(0), R = get_common_arg_val<uint32_t>(1),

@@ -177,3 +177,36 @@ to per-chip harvesting / bank-worker maps. I used chip 0's map for both.
 2. Prefetch the first routed expert blocks speculatively? Not possible without routing. Instead, start the router
    on partial x: router quarter q only needs xm tiles 16q..16q+15.
 3. B=32: routing takes ~60 us after xm (router 26 us at B=32); streams run at ~380 GB/s.
+
+## Job 8: weight-stream NOC split, stream depth/placement, top-k (chip0, test_fused_moe_layer)
+
+| change | B=1 end | B=32 end | kept |
+|---|---|---|---|
+| baseline (this session) | 103.4 us | 700.1 us | |
+| HC blob in 8-tile chunks alternating NOC0/NOC1 (`MOE_HC_SPLIT=1`) | 99.6 (hc_w_in 20.4 -> 15.5) | | yes (default) |
+| top-k rows spread over the 4 router cores of a logit tile + hub merge with list heads in registers (`MOE_TK_SPLIT=1`) | 100.4 (B=1 unchanged: 1 row) | 676.5 (routing list 97.7 -> 80.3) | yes (default) |
+
+Tried and not kept (routed stream = ids_mcast -> gu_done_max):
+
+| idea | B=1 routed stream | B=32 | note |
+|---|---|---|---|
+| gate/up blocks alternating NOC0/NOC1 (`MOE_GU_SPLIT=1`) | 33.9 -> 34.3 (30.2 with depth 2, one run) | 668-678 vs 675 | cores balance better, same total |
+| gate/up depth 2/3/4 (`MOE_GU_DEPTH`) | 33.3-33.8 | 677-679 | |
+| per-bank read chain, one core at a time (`MOE_GU_CHAIN=1`) | 36-37 | | worse |
+| 4 expert cores per bank (`MOE_R=4`, placement: nearest free cells) | 39.3 | 805 | worse: more streams per bank |
+
+**What limits the routed stream.** Not the NOC (both-NOC split no gain), not the read depth, not per-core compute
+(R=4 would have helped; and at B=32 the r=1 cores process an item every 7.6 us while r=0/r=2 take 12-13 us). The bank
+delivers ~49 GB/s at B=1 and ~36 GB/s at B=32 with 3 gate/up + 3 down streams per bank; more streams make it slower,
+fewer (chain) too. A DRAM microbench of one bank (streams x request size x depth, reader position) is the next step
+before any more stream changes. Per-bank floor 59-64 GB/s: B=1 stream 26-28 us (now 34), B=32 ~340 us (now 571).
+
+**Top-k at B=32.** RISC-V L1 loads cost ~30 cycles: the per-row router scan (32 loads) and the hub merge (72 loads per
+row) took 23 us and 20 us for 16 rows per RISC. Now each of the 8 RISCs of a tile takes 4 rows (64.5 - 57.8 = 7 us),
+and the merge keeps list heads in registers (16 rows: 14 us, was 20). Next: spread the merge over idle cores
+(routers of tile 8 / q = 1..3), each writing its rows' ids, selected logits and a bitmap to the hub: ~14 -> ~4 us.
+
+**Expert tail (B=1, gu_done_max -> po_sent_max ~9.4 us).** Not built. Splitting the last item's down over the idle
+r=0 core (r=0 finishes ~20 us early: shared + 2 routed vs 3) needs the h all-gather to also reach r=0 and half the
+down weights there; bound ~-2 us at B=1 (down is ~4.5 us). A K-split of one routed item between r=0 and r=1/r=2
+(balancing 8 items as 2.67 per core) bounds at ~-3.7 us.
