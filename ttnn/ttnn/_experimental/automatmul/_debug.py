@@ -127,6 +127,7 @@ ones this package applies (the ops' arguments):
   SP_FORCE=pcn:G:ibw:res:mc:s1:vc  C++: sparse_matmul's plan_sparse keeps only the candidates matching each given
                       field ("*" or empty: any): column parts' width, groups, K block, resident activation, activation
                       multicast, weight read-ahead slots, static VC bank & 3 for the weight reads (SPM2 / SPM4 sweeps)
+  SP_DOOR=1           C++: plan_sparse adds the per-(source, door) read term (SPM4; A / B until validated)
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -141,7 +142,7 @@ and call reset_caches() after changing one in a running process (a newly prepare
 """
 import os
 
-KNOWN = frozenset({"SP_FORCE", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
+KNOWN = frozenset({"SP_FORCE", "SP_DOOR", "ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
