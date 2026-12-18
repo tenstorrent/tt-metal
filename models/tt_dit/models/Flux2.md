@@ -46,6 +46,10 @@ The default size is warmed up untraced, with and without a reference image. With
 every size is warmed up before the first trace is captured, and each has its own denoising and VAE
 traces.
 
+The pipeline warms up one size. Any other size compiles nothing when first used and runs about as
+fast as later requests. Only edits below 1 MP on BH Galaxy build 2 programs, without new kernels,
+and can take twice as long the first time.
+
 `images=[image]` edits one reference image. It is center-cropped to the output's aspect ratio,
 resized to the output size capped at one megapixel, and encoded by `Flux2VaeEncoder`. Each device
 runs its latents shard followed by its reference shard; the reference tokens' position ids have time
