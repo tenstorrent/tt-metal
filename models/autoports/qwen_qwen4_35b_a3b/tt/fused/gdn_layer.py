@@ -204,8 +204,12 @@ def build(md, L, li, t, B, p0, par=0):
     named = la.named_args() + list(sems.items()) + [("emb", 1 if t.get("emb_table") is not None else 0)]
     named += [("ba_core", 92 if BA_BF16 else 255)]
     # NOC of the HC dp partial sends: 1 = the other NOC (NCRISC's: DRAM weight reads run there), 0 = BRISC's own
-    named += [("dp_noc", int(os.environ.get("GDN_DP_NOC", "2")))]  # 0 own NOC, 1 other, 2 own at B <= 16
-    named += [("rd_cap", int(os.environ.get("GDN_RD_CAP", "16")))]  # HC weight-read chunks in flight
+    named += [
+        ("dp_noc", int(os.environ.get("GDN_DP_NOC", "0")))
+    ]  # 0 own NOC (measured best at B=1 and 32), 1 other, 2 by B
+    named += [
+        ("rd_cap", int(os.environ.get("GDN_RD_CAP", "8")))
+    ]  # HC weight-read chunks in flight (8 best: xf 52 us vs 59-69)
     allc = list(range(110))
     cores = crs([core(i) for i in allc])
 
