@@ -474,7 +474,8 @@ inline bool compact(
     uint32_t hist,
     uint32_t& n,
     uint32_t& threshold,
-    [[maybe_unused]] uint32_t scratch) {
+    [[maybe_unused]] uint32_t scratch,
+    bool implicit) {
     auto counts = words(hist);
     uint32_t bin = 2047, kept = 0;
 #ifdef PAIRED_COUNTS
@@ -515,7 +516,9 @@ inline bool compact(
         const auto key = keys[i];
         if (key >= lo) {
             keys[written] = key;
-            ids[written++] = ids[i];
+            // With implicit positions the private counts are dead now.
+            // Reuse their storage for the surviving positions.
+            ids[written++] = implicit ? i : ids[i];
         }
     }
     n = written;
@@ -660,7 +663,24 @@ inline void consume(
             words(ids)[size++] = k + j;
         }
     };
-    if (PACKED_KEYS && n == 32) {
+#ifdef IMPLICIT_FIRST
+    // All finite keys beat the initial zero cutoff. Before the first
+    // compaction their positions equal their offsets. Keep this row's
+    // counts in the unused first 8 KiB of the candidate-ID region.
+    static_assert(QUERIES <= 4 && capacity >= 2048);
+    const bool initial = k < capacity;
+    if (initial) {
+        hist = ids;
+        if (!k) {
+            clear(hist);
+        }
+        // add_scores addresses its row at histogram base + 8192*r.
+        add_scores(r, first, k, end, scores, keys, hist - r * 8192, size);
+    }
+#else
+    constexpr bool initial = false;
+#endif
+    if (!initial && PACKED_KEYS && n == 32) {
         auto scan = [&](bool positive) {
 #if defined(TILED_SCAN) && defined(SCREEN_BANDS)
             // Tiled columns follow token order. The two maxima therefore
@@ -713,7 +733,7 @@ inline void consume(
         {
             scan(false);
         }
-    } else {
+    } else if (!initial) {
         for (uint32_t j = 0; j < n; ++j) {
             const auto c = score_column(j, PACKED_KEYS && k + 32 <= end);
             append(j, scores[(c / 16) * 256 + r * 16 + c % 16], false);
@@ -750,20 +770,22 @@ inline void consume(
             return;
         }
 #endif
-        clear(hist);
+        if (!initial) {
+            clear(hist);
 #ifdef PAIRED_COUNTS
-        static_assert(capacity == 4096);
-        if (!last) {
-            paired_counts::build(words(keys), reinterpret_cast<volatile tt_l1_ptr uint16_t*>(hist), size);
-        } else
+            static_assert(capacity == 4096);
+            if (!last) {
+                paired_counts::build(words(keys), reinterpret_cast<volatile tt_l1_ptr uint16_t*>(hist), size);
+            } else
 #endif
-        {
-            for (uint32_t j = 0; j < size; ++j) {
-                add(hist, words(keys)[j]);
+            {
+                for (uint32_t j = 0; j < size; ++j) {
+                    add(hist, words(keys)[j]);
+                }
             }
         }
 #ifdef COMPACT_INDEX
-        if (!last && compact(keys, ids, hist, size, threshold, scratch)) {
+        if (!last && compact(keys, ids, hist, size, threshold, scratch, initial)) {
             used = size;
             perf.selection += stamp() - selection;
             return;
@@ -787,7 +809,7 @@ inline void consume(
             }
         }
 #endif
-        select<false, true>(keys, out, scratch, size, 0, hist, last && SHARDS == 1, ids);
+        select<false, true>(keys, out, scratch, size, 0, hist, last && SHARDS == 1, initial ? 0 : ids);
 #ifdef SHARED_CUTOFF
         // A shard may now retain fewer than TOP winners. Fill unused
         // merge entries with ordered key zero, below every finite score.

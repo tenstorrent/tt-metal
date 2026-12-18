@@ -112,6 +112,7 @@ def run(
     kv_pairs,
     split_direct,
     split_suffix,
+    implicit_first,
     short_direct,
     prefetch_index,
     scan_profile,
@@ -318,6 +319,7 @@ def run(
         paired_counts=paired_counts,
         parallel_select=parallel_select,
         split_suffix=split_suffix,
+        implicit_first=implicit_first,
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
         share_short=share_short,
@@ -750,6 +752,7 @@ def check_case(mesh, args, ckpt, path):
                 a.kv_pairs,
                 a.split_direct,
                 a.split_suffix,
+                a.implicit_first,
                 a.short_direct,
                 a.prefetch_index,
                 a.scan_profile,
@@ -880,6 +883,7 @@ def main():
     parser.add_argument("--kv-pairs", action="store_true")
     parser.add_argument("--split-kv", action="store_true")
     parser.add_argument("--split-suffix", action="store_true")
+    parser.add_argument("--implicit-first", action="store_true")
     parser.add_argument("--split-direct", action="store_true")
     parser.add_argument("--short-direct", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")

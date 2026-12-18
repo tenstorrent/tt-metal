@@ -94,6 +94,7 @@ def main():
         "kv_pairs",
         "split_direct",
         "split_suffix",
+        "implicit_first",
         "split_pair_suffix",
         "split_small_suffix",
         "short_direct",

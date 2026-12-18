@@ -106,6 +106,7 @@ class DSA:
     kv_pairs = False
     split_direct = True
     split_suffix = False
+    implicit_first = False
     split_pair_suffix = False
     split_small_suffix = False
     short_direct = True
@@ -252,6 +253,11 @@ class DSA:
                 options.update(multicast_tiles=self.multicast_tiles)
             direct = (self.direct or hybrid) and owned and (queries, shards) == (4, 2)
             compact = self.compact or (hybrid and context > 32768)
+            split_suffix = compact and (
+                (self.split_suffix and parallel)
+                or (self.split_pair_suffix and direct and rows == 512)
+                or (self.split_small_suffix and rows in (128, 256) and owned and queries == 2)
+            )
             options.update(
                 fabric=True,
                 queries=queries,
@@ -262,12 +268,8 @@ class DSA:
                 split_kv=self.split_kv and owned,
                 kv_pairs=self.kv_pairs and owned and self.cache[2].shape[-1] == 272,
                 split_direct=self.split_direct and (direct or parallel),
-                split_suffix=compact
-                and (
-                    (self.split_suffix and parallel)
-                    or (self.split_pair_suffix and direct and rows == 512)
-                    or (self.split_small_suffix and rows in (128, 256) and owned and queries == 2)
-                ),
+                split_suffix=split_suffix,
+                implicit_first=split_suffix and self.implicit_first,
                 parallel_select=self.parallel_select and parallel,
                 dual_sender=self.dual_sender and (parallel or (owned and (queries, shards) == (8, 6))),
                 fast_scatter=self.fast_scatter and parallel,

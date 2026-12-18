@@ -102,6 +102,7 @@ def bind(
     kv_pairs=False,
     split_direct=False,
     split_suffix=False,
+    implicit_first=False,
     prefetch_index=False,
     scan_profile=False,
     scan_epochs=False,
@@ -589,6 +590,10 @@ def bind(
             assert direct and tokens == 512 and n == 64 and queries == 4 and shards == 2
         assert not (multicast_index or paired or peer_index or burst or tagged_index or split_index)
         cache_options.append(("SPLIT_SUFFIX", "1"))
+    if implicit_first:
+        assert split_suffix and not (adaptive_compact or paired_counts or share_cutoff or fast_tail)
+        assert not (max_scores or preload_scores)
+        cache_options.append(("IMPLICIT_FIRST", "1"))
     if short_direct:
         assert own_queries and ((queries == 2 and shards in (2, 4)) or queries == shards == 4) and not direct
         cache_options.extend([("SHORT_DIRECT", "1"), ("DIRECT_MERGE", "1")])

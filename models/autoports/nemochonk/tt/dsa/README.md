@@ -2079,3 +2079,36 @@ multicast, across all six candidate timings. Page alignment and
 eligibility were checked for every full-window start through
 1048064. Mocked descriptors had identical storage and semaphore
 counts for all timings and the original schedule.
+
+### Avoid writing IDs before the first suffix compaction
+
+Estimate 0.13 h, through host tests 0.08 h. Job 1797610058 passed
+all 2048-row comparisons from P0 to P131072 with the split 384-row
+suffix. The first full suffix window at P32768 cost 9.585 µs/token,
+up from 5.134 at P30720. Each 384-row subwindow has an index-DRAM
+floor of 393 µs and 49 µs of HiFi4 work per worker at this boundary.
+Each data mover ingests about 16384 scores. Reading each score and
+histogram counter and storing the key and counter costs at least
+48.5 µs at one scalar memory instruction per cycle. RV32IM Zba/Zbb
+compilation of a full eight-key loop suggests about 14 instructions
+per score for direct histogramming versus 18 to append plus 8 to
+build the histogram separately. At ten cycles per key saved, the
+opportunity is 121 µs per window before overlap.
+
+The optional `--implicit-first` works inside the selected split
+suffix layouts. Until the first compaction every finite key beats
+the initial zero floor, so its candidate position equals its local
+offset. Each row uses the first 8 KiB of its unused candidate-ID
+array to count keys. The first compaction or exact fallback now
+writes only surviving positions after the crossing bin is known.
+Later batches use explicit IDs in the same storage. No additional
+CB, semaphore or launch is needed. This is specific to the two- and
+four-query suffix kernels. The six-shard kernel can start with a
+positive pilot threshold, and its candidates need explicit IDs
+as soon as the first key is filtered.
+
+The host harness compared both selectors and a stable CPU sort over
+71162792 scores. All per-shard lists matched, as did the final ordered
+ID hashes for all 96 shared edge cases across the four window sizes.
+The descriptor audit covered table widths through 32768 pages with
+local KV disabled above 8192 pages and preserved all CB sizes.
