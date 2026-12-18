@@ -441,16 +441,17 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
 
     stop_ids = {tokenizer.token_to_id(t) for t in ("<|endoftext|>", "<|user|>", "<|observation|>")}
 
-    def generate(ids: list[int], overwrite: list[int] | None = None) -> list[int]:
+    def generate(ids: list[int], start: int, overwrite: list[int] | None) -> list[int]:
         generated = []
-        slot, start = (0, 0) if overwrite is None else (1, cut)
+        slot = 0 if overwrite is None else 1
         for _ in range(16):
-            if overwrite is not None:
+            if start:
                 # Replaying a growing tail at the same offset overwrites the circular history.
-                # Restore a pristine prefix for each token and replace the source and scratch.
-                _step(mesh_device, rt, caches, sink, 0, 0, ids[:cut])
-                copy(0, 1, cut)
-                _step(mesh_device, rt, caches, sink, 0, 0, overwrite[:cut])
+                # Both split paths start with the same pristine prefix for every token.
+                _step(mesh_device, rt, caches, sink, 0, 0, ids[:start])
+                if overwrite is not None:
+                    copy(0, 1, start)
+                    _step(mesh_device, rt, caches, sink, 0, 0, overwrite[:start])
             tail = ids[start:] + generated
             _step(mesh_device, rt, caches, sink, slot, start, tail)
             # Both the full prompt and the resumed tail fit in the first SP shard.
@@ -469,17 +470,19 @@ def test_glm54_generation_after_migration(mesh_device, device_params, migration)
         # A standalone question fits below the first 32-token resume boundary.
         short = prompt(country)
         assert len(short) < 32
-        for case, ids, overwrite in (
-            ("standalone", short, None),
-            ("full", prompts[country], None),
-            ("migrated", prompts[country], prompts[other]),
+        for case, ids, start, overwrite in (
+            ("standalone", short, 0, None),
+            ("full", prompts[country], 0, None),
+            ("split", prompts[country], cut, None),
+            ("migrated", prompts[country], cut, prompts[other]),
         ):
-            tokens = generate(ids, overwrite)
+            tokens = generate(ids, start, overwrite)
             results[country, case] = tokens
             print(f"{country} {case} prompt={len(ids)} answer={tokenizer.decode(tokens)!r} ids={tokens}", flush=True)
 
     for country, answer in countries.items():
-        assert results[country, "migrated"] == results[country, "full"], country
-        for case in ("standalone", "full", "migrated"):
+        # Isolate the copy: changing the prefill split alone can change greedy wording.
+        assert results[country, "migrated"] == results[country, "split"], country
+        for case in ("standalone", "full", "split", "migrated"):
             text = tokenizer.decode(results[country, case])
             assert [city for city in countries.values() if city in text] == [answer], (country, case, text)
