@@ -5608,8 +5608,16 @@ std::optional<std::pair<double, Chunk>> plan_batched(
     // on NoC0, then the rest; every measured tie: GDN B384 23 27.66 us vs 7 28.44 (289292); P V 8 heads S 1024 / 4096
     // d 128 V interleaved 23 5.85 / 16.28 vs 3 9.51 / 19 27.55 (289046 / 289292); 32 heads S 1024 d 128 pcn 2: 23 11.67,
     // 3 11.77, 7 14.98, 19 14.93 (289046))
-    auto vrank = [](uint32_t v) { return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2; };
-    int best_rank = 3;
+    // (L1SAT: on column-major cores SPLIT with the in0 RISC on NoC0 measured last of the four, 1.4-1.5x the best: QB2
+    // 291402, P V 32 heads d 64 pcn 1 ibw 4: 12.59 vs 8.16 us, d 128 pcn 2 ibw 4: 16.74 vs 11.68; NoC0 brings its
+    // responses down the reader's column, which column-major fills; rank 3 there)
+    auto vrank = [](uint32_t v) {
+        if (v & BL1_COL) {
+            return (v & BL1_SPLIT) && (v & BL1_N0) ? 3 : 1;
+        }
+        return (v & BL1_SPLIT) && (v & BL1_N0) ? 0 : (!(v & BL1_N0) && !(v & BL1_SPLIT)) ? 1 : 2;
+    };
+    int best_rank = 4;
     for (int64_t pcn = 1; pcn <= int64_t(Nt); ++pcn) {
         // (PV: the in-place batch-sharded weight needs pcn = N, also above 16: Q K^T with K^T sharded, N = S)
         const bool pcn_inplace = kw.l1b && kw.l1bps && pcn == int64_t(Nt);
@@ -5783,11 +5791,16 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                         // is not a candidate: its scattered cores are one dispatch core range each, and the launch then
                         // costs ~0.82 us per range, unpriced: Galaxy 290512, 16 / 32 ranges 13.4 / 26.4 us sustained
                         // whatever the data; DESIGN 2.43 L1SAT)
+                        // (not SPLIT with the in0 RISC on NoC0: on column-major cores NoC0 brings both RISCs' responses
+                        // down the readers' column, which column-major fills; measured 1.4-1.5x the other column-major
+                        // variants, QB2 291402, and the bound does not separate it: L1SAT-1)
                         if (!(vs[0] & BL1_INPLACE)) {
-                            for (int i = 0; i < nv; ++i) {
-                                vs[nv + i] = vs[i] | BL1_COL;
+                            const int n0v = nv;
+                            for (int i = 0; i < n0v; ++i) {
+                                if (!((vs[i] & BL1_SPLIT) && (vs[i] & BL1_N0))) {
+                                    vs[nv++] = vs[i] | BL1_COL;
+                                }
                             }
-                            nv *= 2;
                         }
                     }
                     for (int vi = 0; vi < nv; ++vi) {
@@ -5799,6 +5812,14 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                     const bool v_n0 = kw.l1b && (v & BL1_N0);
                     const bool v_dg = kw.l1b && (v & BL1_COL) && !v_in;  // L1SAT: column-major placement
                     const bool v_st = kw.l1b && (v & BL1_STRIDE) && !v_in && !v_dg;  // L1SAT: strided placement
+                    // L1SAT-1 (DESIGN 2.43 L1SAT, open): a TT2 / SPLIT block's reads are issued together and the
+                    // wormhole bound does not see the burst; above 16 weight tiles per block a core's read measured
+                    // 1.1-2.0x slower than the same streams in smaller blocks (QB2 291402: Q K^T 32 heads S 4096 d 128
+                    // pcn 16 ibw 4 80.4 us vs pcn 8 ibw 1 40.1; P V d 128 pcn 2 ibw 8 1.6x ibw 2, 289046). Search
+                    // limit, as pcn / ibw <= 16 above (a candidate bound, not a price)
+                    if (v_tt2 && pcn * ibw > 16) {
+                        continue;
+                    }
                     const int64_t s1 = v_in ? 0 : (v_tt2 ? std::min<int64_t>(s0, 2) : s0);
                     const double cb = double(Mt * ibw * s0) * atb + double(pcn * ibw * s1 * w_tb) +
                                       double(Mt * pcn) * (ocb + 4096.0);
