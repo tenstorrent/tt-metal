@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check saved tt.bench and tt.bench_prompt measurements and tabulate per-stage gaps on the CPU.
+
+Pass job folders from .work, one per benchmark invocation. Decode jobs must
+include --profile and prompt jobs --parts. The printed residual is signed:
+stage timings come from separate probes and need not sum to the step time.
+"""
+
+import argparse
+import ast
+import json
+import math
+import re
+import statistics
+from pathlib import Path
+
+import torch
+
+from .floors import BANDWIDTH, EXPERT, MOE, prefill
+
+STAGES = {"I": "Embedding", "M": "GDP", "*": "DSA", "-": "Dense", "E": "MoE", "O": "Head"}
+DRAM = {
+    "I": ("embedding",),
+    "M": ("GDP input", "GDP output", "GDP state", "GDP conv and norm"),
+    "*": ("DSA query/output", "DSA key/value", "DSA KV", "indexer", "indexer keys", "indexer norm"),
+    "-": ("dense FFN",),
+    "E": ("router", "latent input", "latent output", "shared FFN", "routed FFN", "router bias and latent norm"),
+    "O": ("LM head",),
+}
+# The second reader on each MoE has its own normalization weights.
+READERS = dict(zip(STAGES, (0, 32, 8, 4, 56, 1), strict=True))
+TIMING = re.compile(
+    r"(forward|feedback) B(\d+) (\d+) floor=([.\d]+)ms step=([.\d]+)ms utilization=([.\d]+)% .* samples=(\[.*\])"
+)
+PROFILE = re.compile(r"(\w+_b\d+_c\d+) ([M*E-]) (\d+) mean program .* total_ms (\S+)")
+
+
+def close(x, y, tolerance):
+    if not math.isclose(x, y, rel_tol=0, abs_tol=tolerance):
+        raise ValueError(f"Expected agreement within {tolerance}, got {x} and {y}")
+
+
+def verify_routes(path, batch, routed_us):
+    ids = torch.load(path, map_location="cpu", weights_only=True)
+    if not len(ids) or ids.shape[1:] != (MOE, batch, 10) or ids.min() < 0 or ids.max() >= 512:
+        raise ValueError(f"Invalid expert assignments in {path}")
+    if (ids.sort(-1).values.diff() == 0).any():
+        raise ValueError("Repeated selection within a token")
+    # Histogram gives an independent union count, one per layer and step.
+    hist = torch.zeros(*ids.shape[:2], 512, dtype=torch.int32)
+    hist.scatter_(-1, ids.flatten(2).long(), 1)
+    distinct = hist.sum((1, 2)).double().mean().item()
+    close(distinct * EXPERT * (17 / 16) / BANDWIDTH * 1e6, routed_us, 0.00051)
+    return distinct / MOE
+
+
+def decode_floor(parts):
+    remaining = dict(parts)
+    wide = remaining.pop("wide norm") / sum(READERS.values())
+    times = {k: (sum(remaining.pop(name) for name in names) + READERS[k] * wide) / 1000 for k, names in DRAM.items()}
+    if remaining:
+        raise ValueError(f"Unassigned floor {remaining}")
+    return times
+
+
+def decode_rows(job):
+    programs = {}
+    ends = {}
+    results = []
+    sampler = None
+    pending = None
+    for line in (job / "output.log").read_text(errors="replace").splitlines():
+        if m := PROFILE.fullmatch(line):
+            label, kind, count, elapsed = m.groups()
+            if int(count) != {"M": 32, "*": 8, "-": 4, "E": 28}[kind]:
+                raise ValueError(f"Unexpected layer count {line}")
+            programs.setdefault(label, {})[kind] = float(elapsed)
+        elif m := TIMING.fullmatch(line):
+            if pending:
+                raise ValueError("Missing floor_us")
+            mode, b, c, floor, step, pct, samples = m.groups()
+            label = f"{mode}_b{b}_c{c}"
+            elapsed = float(step)
+            close(statistics.median(json.loads(samples)), elapsed, 0.00011)
+            pending = (label, int(b), int(c), mode, float(floor), elapsed, float(pct))
+        elif line.startswith("floor_us ") and pending:
+            label, b, c, mode, total, elapsed, pct = pending
+            raw = ast.literal_eval(line.removeprefix("floor_us "))
+            parts = decode_floor(raw)
+            close(sum(parts.values()), total, 0.000061)
+            close(sum(parts.values()) / elapsed * 100, pct, 0.0016)
+            union = verify_routes(job / f"{label}_routes.pt", b, raw["routed FFN"])
+            title = f"{mode} B{b} C{c}, {union:.2f} experts per layer"
+            results.append((label, title, elapsed, parts))
+            pending = None
+        elif m := re.fullmatch(r"sample ms (\(.*\))", line):
+            sampler = ast.literal_eval(m[1])[0]
+        elif m := re.fullmatch(r"(embed|head) ms (\(.*\))", line):
+            ends["I" if m[1] == "embed" else "O"] = ast.literal_eval(m[2])[0]
+    if pending or not results:
+        raise ValueError(f"Incomplete decode job {job}")
+    for label, title, elapsed, parts in results:
+        if label not in programs or set(ends) != {"I", "O"}:
+            raise ValueError("Need --profile with embedding and head timing")
+        measured = {**ends, **programs[label]}
+        if sampler is not None and label.startswith("feedback_"):
+            measured["S"] = sampler
+        yield title, elapsed, parts, measured
+
+
+def prompt_rows(job):
+    prompts = [json.loads(path.read_text()) for path in job.glob("prompt_*.json")]
+    for row in sorted(prompts, key=lambda r: r["length"]):
+        length = row["length"]
+        elapsed = row["seconds"]
+        floor = row["floors_s"]
+        close(statistics.median(row["trials"]), elapsed, 1e-10)
+        close(sum(floor.values()) / elapsed, row["fpu"], 1e-10)
+        possible = [sum(prefill(length, index_shards=n).values()) for n in (1, 4)]
+        close(min(abs(sum(floor.values()) - t) for t in possible), 0, 1e-9)
+        yield f"Cold prompt {length}", elapsed, floor, row["synchronized_s"]
+
+
+def table(title, unit, total, floor, measured):
+    if set(floor) != set(STAGES) or set(measured) - {"S"} != set(STAGES):
+        raise ValueError("Incomplete stage data")
+    print(f"\n### {title}\n")
+    print(f"| Stage | Floor ({unit}) | Measured ({unit}) | Gap ({unit}) | Utilization |")
+    print("|---|---:|---:|---:|---:|")
+
+    def entry(stage, x, y):
+        util = f"{100*x/y:.2f}%" if x > 0 and y > 0 else "—"
+        print(f"| {stage} | {x:.6f} | {y:.6f} | {y-x:+.6f} | {util} |")
+
+    for k, stage in STAGES.items():
+        entry(stage, floor[k], measured[k])
+    if "S" in measured:
+        entry("Isolated sampling", 0, measured["S"])
+    entry("Unassigned difference", 0, total - sum(measured.values()))
+    entry("Uninterrupted", sum(floor.values()), total)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("jobs", type=Path, nargs="+")
+    args = parser.parse_args()
+    torch.set_num_threads(2)
+    for job in args.jobs:
+        if any(job.glob("prompt_*.json")):
+            rows, unit = prompt_rows(job), "s"
+        else:
+            rows, unit = decode_rows(job), "ms"
+        print(f"\n## {job.name}\n")
+        if unit == "ms":
+            print(
+                "DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded."
+            )
+        else:
+            print(
+                "FPU floors use useful matmul work. Synchronized stage timings include host waits absent from uninterrupted prompt measurements."
+            )
+        for title, *values in rows:
+            table(title, unit, *values)
+
+
+if __name__ == "__main__":
+    main()

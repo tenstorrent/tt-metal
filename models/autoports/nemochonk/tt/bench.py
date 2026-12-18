@@ -144,14 +144,26 @@ def run(mesh, args):
                 assert all(torch.isfinite(ttnn.to_torch(t)).all() for t in ttnn.get_device_tensors(logits))
                 label = f"{name}_b{batch}_c{context}"
                 print(label, "timed", series, flush=True)
+                expected = read(tokens)
                 if args.profile:
+                    # Replay the actual timed trajectory. Repeating a forward
+                    # call at its terminal token overweights a single route
+                    # distribution and advances the GDP state at a fixed row.
                     samples = []
-                    for _ in range(args.profile):
-                        rt.replay(traces[0])
+                    count = args.trials * args.steps
+                    while len(samples) < args.profile:
+                        prepare(context)
+                        selected_steps = min(count, args.profile - len(samples))
+                        for j in range(count):
+                            rt.replay(trace)
+                            if (j + 1) * selected_steps // count > j * selected_steps // count:
+                                rt.sync()
+                                samples.append(substeps(timeline, len(model.layers)))
                         rt.sync()
-                        samples.append(substeps(timeline, len(model.layers)))
+                        assert torch.equal(read(tokens), expected), label
+                        assert torch.equal(read(pos), end), label
                     report_substeps(label, model.pattern, torch.stack(samples))
-                routes = routes_for(context, name == "feedback", read(tokens))
+                routes = routes_for(context, name == "feedback", expected)
                 assert routes.shape == (args.trials * args.steps, 28, batch, 10)
                 assert (routes >= 0).all() and (routes < 512).all() and (routes.sort().values.diff() > 0).all()
                 filename = label + "_routes.pt"
@@ -179,7 +191,11 @@ def run(mesh, args):
                 )
                 print("floor_us", {k: round(v * 1e6 / BANDWIDTH, 3) for k, v in parts.items()}, flush=True)
         if args.profile:
-            for label, op in [("embed", step.programs[0]), ("head", step.programs[-1])]:
+            # Last logits are resident. The standalone sample benchmark
+            # touches no KV and consumes no sequence positions used later.
+            for label, op in [("embed", step.programs[0]), ("head", step.programs[-1]), ("sample", sample)]:
+                reset(0)
+                rt.sync()
                 traced = rt.capture(op)
                 try:
                     print(label, "ms", measure(rt, traced, args.trials, 32))
@@ -204,9 +220,9 @@ def substeps(timeline, layers):
 
 
 def report_substeps(label, pattern, samples):
-    """Median start-to-start intervals. Final layer ends on its reader's last event."""
+    """Mean start-to-start intervals. Final layer ends on its reader's last event."""
     torch.save(samples, label + "_events.pt")
-    times = samples.mean(1).median(0).values
+    times = samples.mean((0, 1))
     for key in "M*-E":
         rows = times[[i for i, k in enumerate(pattern) if k == key]]
         events = [0, 1, 4, 7]
