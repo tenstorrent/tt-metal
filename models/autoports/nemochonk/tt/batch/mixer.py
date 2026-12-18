@@ -35,6 +35,11 @@ def bind_mixer(layer, b, site, res, out, batch):
     tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
     scatter = tiled and getattr(stage, "scatter_readout", False)
     schedule = getattr(stage, "batch_schedule", 0) if rebalance and batch == 16 else 0
+    if schedule is None:
+        # The last state write overlaps W2 when both gate rows are ready.
+        # Diagnostic layouts may consume the same scratch earlier.
+        paired = tiled and rows == 8 and not scatter and not getattr(stage, "local_input", False)
+        schedule = 33 if paired and getattr(stage, "both_gates", True) and not stage.round_compact else 1
     defer_w2 = bool(schedule & 1)
     grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
     prefix = []
