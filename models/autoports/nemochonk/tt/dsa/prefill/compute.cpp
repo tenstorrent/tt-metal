@@ -350,7 +350,8 @@ ALWI void rank_scores(
     [[maybe_unused]] uint32_t pilot = 0,
     [[maybe_unused]] uint32_t sample_begin = 0,
     [[maybe_unused]] uint32_t initial_begin = 0,
-    [[maybe_unused]] uint32_t width = 0) {
+    [[maybe_unused]] uint32_t width = 0,
+    [[maybe_unused]] bool from_ring = false) {
     tilize_rows<IQ_RM, IQ, 4>();
     cb_wait_front(WEIGHTS, 1);
     uint32_t k = 0;
@@ -413,13 +414,15 @@ ALWI void rank_scores(
 #endif
 #if defined(MULTICAST_TILES) || defined(STRIPED_TAIL) || defined(SHARED_TILES)
         const auto tiled = shared_lo <= k && k < shared_hi;
-#ifdef SHARE_STARTUP
+#ifdef RING_PAIRS
+        const auto source = tiled ? (from_ring ? RING_INPUT : IK_RM) : IK;
+#elif defined(SHARE_STARTUP)
         const auto source = tiled || k - sample_begin < width || k - initial_begin < width ? IK_RM : IK;
 #else
         const auto source = tiled ? IK_RM : IK;
 #endif
-        if (source == IK_RM) {
-            cb_wait_front(IK_RM, 4);
+        if (source != IK) {
+            cb_wait_front(source, 4);
         } else {
             tilize_rows<IK_RM, IK, 4>();
         }
@@ -773,7 +776,10 @@ void kernel_main() {
 #else
             constexpr uint32_t mask_total = 0;
 #endif
-#ifdef SHARE_STARTUP
+#ifdef RING_PAIRS
+            rank_scores(
+                s.hi - s.lo + pilot, true, first, first + span, mask_total, pilot, 0, 0, 0, id % SHARDS != SHARDS - 1);
+#elif defined(SHARE_STARTUP)
             const auto stream = shared_stream(start, live, id % SHARDS);
             const auto sample_begin = stream.sample - pilot_origin(end, id % SHARDS, pilot);
             const auto initial_begin = pilot + stream.initial - s.lo;

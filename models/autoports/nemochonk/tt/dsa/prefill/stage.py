@@ -96,6 +96,7 @@ class DSA:
     striped_tail = False
     shared_tiles = False
     share_startup = False
+    ring_pairs = 0
     pilot_bins = False
     handoff_tail = False
     local_pilot = False
@@ -281,6 +282,7 @@ class DSA:
                     striped_tail=self.striped_tail,
                     shared_tiles=self.shared_tiles,
                     share_startup=self.share_startup,
+                    ring_pairs=self.ring_pairs,
                     pilot_bins=self.pilot_bins,
                     handoff_tail=self.handoff_tail,
                     local_pilot=self.local_pilot,

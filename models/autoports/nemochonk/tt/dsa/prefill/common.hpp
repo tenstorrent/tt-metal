@@ -207,6 +207,9 @@ constexpr uint32_t pilot_origin(uint32_t total, uint32_t shard, uint32_t n) {
 #endif
 #ifdef MULTICAST_INDEX
 constexpr uint32_t SOURCE_RM = 39, SOURCE_TILES = 40;
+#ifdef RING_PAIRS
+constexpr uint32_t RING_INPUT = 43;
+#endif
 // Credits live on the dedicated loaders. Slot 7 on the disjoint
 // reader cores remains available for the global cutoff exchange.
 #ifdef FOUR_SLOTS

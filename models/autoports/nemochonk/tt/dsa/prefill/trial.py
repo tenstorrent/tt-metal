@@ -29,6 +29,7 @@ def main():
     p.add_argument("--pilot-tail", type=int, default=DSA.pilot_tail)
     p.add_argument("--sample-blocks", type=int, choices=range(5), default=DSA.sample_threshold)
     p.add_argument("--paired-counts", type=int, choices=range(3), default=DSA.paired_counts)
+    p.add_argument("--ring-pairs", type=int, choices=(0, 2, 3), default=DSA.ring_pairs)
     p.add_argument("--kv-ties-even", action=argparse.BooleanOptionalAction, default=cache.TIES_EVEN)
     p.add_argument("--tiled-index-cache", action=argparse.BooleanOptionalAction, default=cache.TILED_INDEX)
     options = (
@@ -158,6 +159,7 @@ def main():
     DSA.sample_threshold = a.sample_blocks
     DSA.pilot_tail = a.pilot_tail
     DSA.paired_counts = a.paired_counts
+    DSA.ring_pairs = a.ring_pairs
     DSA.pull_rows = a.dsa_pull_rows
     DSA.stash_up = a.stash_up
     if a.stash_up and not a.overlap_projections:

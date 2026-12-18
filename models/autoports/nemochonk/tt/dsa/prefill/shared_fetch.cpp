@@ -18,10 +18,20 @@ void kernel_main() {
     invalidate_l1_cache();
     const auto start = words(meta)[0] + offset;
     const auto stream = shared_stream(start, valid_rows(meta), shard);
-    for (uint32_t pair = 0; pair < stream.size(); pair += 64) {
-        cb_reserve_back(SOURCE_RM, 8);
+#ifdef RING_PAIRS
+    constexpr uint32_t step = 64 * RING_PAIRS;
+#else
+    constexpr uint32_t step = 64;
+#endif
+    for (uint32_t pair = 0; pair < stream.size(); pair += step) {
+#ifdef RING_PAIRS
+        const auto n = stream.size() - pair < step ? stream.size() - pair : step;
+#else
+        constexpr uint32_t n = step;
+#endif
+        cb_reserve_back(SOURCE_RM, n / 8);
         const auto dst = get_write_ptr(SOURCE_RM);
-        for (uint32_t page = 0; page < 2; ++page) {
+        for (uint32_t page = 0; page < n / 32; ++page) {
             const auto logical = stream.logical(pair + page * 32);
             const auto index = words(pt)[logical / block] * block + logical % block;
             for (uint32_t j = 0; j < 8; ++j) {
@@ -30,6 +40,6 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        cb_push_back(SOURCE_RM, 8);
+        cb_push_back(SOURCE_RM, n / 8);
     }
 }

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef RING_PAIRS
+#include "ring.hpp"
+#endif
 #ifdef STRIPED_TAIL
 #include "striped_reader.hpp"
 #endif
@@ -100,7 +103,17 @@ void kernel_main() {
     cb_push_back(ONES, 1);
     noc_async_read_barrier();
     invalidate_l1_cache();
-    auto slot = [&](uint32_t i) { return words(pt)[i / block] * block + i % block; };
+#ifdef RING_PAIRS
+    uint32_t suffix_begin = ~0u;
+#endif
+    auto slot = [&](uint32_t i) {
+#ifdef RING_PAIRS
+        if (i >= suffix_begin) {
+            return ring::suffix()[i / block - suffix_begin / block] * block + i % block;
+        }
+#endif
+        return words(pt)[i / block] * block + i % block;
+    };
 
     if constexpr (KEY_NORM) {
         const auto params = TensorAccessor(xa, get_arg_val<uint32_t>(9 + WORKERS), 6144);
@@ -303,10 +316,16 @@ void kernel_main() {
 #else
             constexpr bool striped = false;
 #endif
+#ifdef RING_PAIRS
+            // Register only AFTER the private prefix. Until then both
+            // the pilot and direct scan can still read the page table.
+            const bool ring_active = !striped && stream.size();
+#else
             // Cache insertion and its normalization alias are now drained.
             if (!striped && stream.size()) {
                 credit(registered(other_stream(id)));
             }
+#endif
 #ifndef CONSUME_MULTICAST
             [[maybe_unused]] auto copy_shared = [&](uint32_t delta, uint32_t dst) {
 #ifdef STRIPED_TAIL
@@ -357,6 +376,11 @@ void kernel_main() {
                 const auto before = stamp();
 #endif
                 cb_wait_front(SECOND_LOGITS, 1);
+#ifdef RING_PAIRS
+                if (ring_active && begin_shared <= k && k < end_shared) {
+                    ring::retire(k - begin_shared, stream.size(), credit);
+                }
+#endif
 #ifdef CONSUME_MULTICAST
                 // The second score page proves both input pages have left
                 // TRISC. The two-page lookahead leaves three slots in flight.
@@ -688,7 +712,14 @@ void kernel_main() {
 #ifdef SCAN_PROFILE
                 const auto begin = stamp();
 #endif
-#ifdef CONSUME_MULTICAST
+#ifdef RING_PAIRS
+                const bool from_ring = ring_active && begin_shared <= k && k < end_shared;
+                if (from_ring && k == begin_shared) {
+                    suffix_begin = end_shared;
+                    ring::enter(pt, end_shared, hi, credit);
+                }
+                cb_reserve_back(from_ring ? RING_INPUT : IK_RM, 4);
+#elif defined(CONSUME_MULTICAST)
                 const bool shared = begin_shared <= k && k < end_shared;
                 cb_reserve_back(shared ? SOURCE_RM : IK_RM, pages);
 #else
@@ -722,10 +753,17 @@ void kernel_main() {
                 const bool shared = begin_shared <= k && k < end_shared;
 #endif
 #endif
+#ifndef RING_PAIRS
                 const auto pair = delta / 64;
                 const auto slot = pair % PAIRS;
                 const bool odd = (delta & 32) != 0;
-                if (shared) {
+#endif
+#ifdef RING_PAIRS
+                if (from_ring) {
+                    ring::issue(delta);
+                } else
+#endif
+                    if (shared) {
                     copy_shared(delta, dst);
                 } else
 #endif
@@ -762,21 +800,22 @@ void kernel_main() {
 #ifdef SCAN_PROFILE
                 const auto wait_begin = stamp();
 #endif
-#ifdef CONSUME_MULTICAST
-                if (!shared) {
+#ifdef RING_PAIRS
+                if (!from_ring)
+#elif defined(CONSUME_MULTICAST)
+                if (!shared)
+#endif
+                {
                     noc_async_read_barrier();
                     cb_push_back(IK_RM, pages);
                 }
-#else
-                noc_async_read_barrier();
-                cb_push_back(IK_RM, pages);
-#endif
 #if defined(MULTICAST_INDEX) && !defined(CONSUME_MULTICAST)
 #ifdef STRIPED_TAIL
                 if (striped && shared) {
                     stripe::leave(delta / 32, shared_pages);
                 }
 #endif
+#ifndef RING_PAIRS
                 // The source can only wrap after every reader released
                 // both pages. No acknowledgement for the final send.
                 if (!striped && shared && odd && delta + 64 * PAIRS < stream.size()) {
@@ -799,6 +838,7 @@ void kernel_main() {
                     }
 #endif
                 }
+#endif
 #endif
 #ifdef SCAN_PROFILE
                 barrier += stamp() - wait_begin;
@@ -867,6 +907,12 @@ void kernel_main() {
                 for (; next < hi; next += 32) {
                     ingest(next);
                 }
+#ifdef RING_PAIRS
+                if (ring_active) {
+                    ring::restore(loader, pt, needed, credit);
+                    suffix_begin = ~0u;
+                }
+#endif
 #ifdef SCAN_EVENTS
                 const auto finished = stamp();
                 snapshot(6);

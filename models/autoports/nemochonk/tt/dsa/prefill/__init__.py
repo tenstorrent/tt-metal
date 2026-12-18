@@ -148,6 +148,7 @@ def bind(
     striped_tail=False,
     shared_tiles=False,
     share_startup=False,
+    ring_pairs=0,
     pilot_bins=False,
     handoff_tail=False,
     balance_tail=False,
@@ -207,7 +208,8 @@ def bind(
         assert not (multicast_quarters or multicast_halves or multicast_tiles or consume_multicast)
         assert not (cache.TILED_INDEX or paired or share_short or half_index or four_slots)
         # The watermark is above the per-shard lengths in INFO. The loader
-        # also reserves 416 KiB after its shared metadata and page table.
+        # also reserves 416 KiB plus at most 64 KiB of ring prefetch
+        # after its shared metadata and page table.
         assert pos.shape[-1] <= 128 and pt_bytes <= 196608 and table.shape[-1] * block_size <= 1049600
     if shared_tiles:
         assert multicast_index and queries == 8 and shards == 6 and tokens == 512
@@ -217,6 +219,10 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
+    if ring_pairs:
+        assert ring_pairs in (2, 3) and shared_tiles and striped_tail and early_stream
+        assert split_kv and not (share_startup or detach_at or pipeline_ready or expand_compact)
+        assert block_size % 32 == 0 and pt_bytes <= 131200
     if aligned_loaders:
         assert striped_tail
     if key_masks:
@@ -375,6 +381,14 @@ def bind(
     aliases = {16: [33, 13], 18: [8]}
     if key_masks:
         aliases[41] = [42]
+    temp_tiles = (8 if local_kv else 4) + (pt_bytes + 2047) // 2048
+    if ring_pairs:
+        # The page table is live up to the first multicast. Reuse TEMP
+        # for whole groups, then restore the table before the merge.
+        ring_tiles = ring_pairs * 8 * (3 if ring_pairs == 3 else 5)
+        assert temp_tiles <= ring_tiles
+        temp_tiles = ring_tiles
+        aliases[1] = [43]
     if params is not None:
         for norm, base in enumerate((4, 2, 23, 5, 7, 17, 19, 20, 6), start=24):
             aliases[base] = [norm]
@@ -481,7 +495,7 @@ def bind(
         # The multicast sources and destinations use identical L1 offsets.
         *([cb(20, 16, True)] if multicast_index else []),
         cb(0, 1),
-        cb(1, (8 if local_kv else 4) + (pt_bytes + 2047) // 2048),
+        cb(1, temp_tiles),
         cb(2, 4),
         cb(4, 1),
         cb(10, 8),
@@ -590,8 +604,10 @@ def bind(
         cache_options.append(("SHARED_TILES", "1"))
     if share_startup:
         cache_options.append(("SHARE_STARTUP", "1"))
+    if ring_pairs:
+        cache_options.append(("RING_PAIRS", str(ring_pairs)))
     if striped_tail or shared_tiles:
-        cbs.extend([cb(39, 16), cb(40, 3 * 16 * 4)])
+        cbs.extend([cb(39, 16 * max(1, ring_pairs)), cb(40, 3 * 16 * 4)])
     if multicast_tiles:
         cache_options.append(("MULTICAST_TILES", "1"))
         cbs.extend([cb(39, 16), cb(40, 16)])
@@ -904,7 +920,7 @@ def bind(
             # readers for a shard uses the opposite NoC to the first.
             indexed = list(enumerate(loaders))
             streams = [(0, ttnn.ReaderConfigDescriptor(), indexed)]
-            if split_loaders:
+            if split_loaders or ring_pairs:
                 streams = []
                 for lane, noc in enumerate((ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)):
                     assignment = [(j, c) for j, c in indexed if (j % shards + j // shards) % 2 == lane]
@@ -916,7 +932,7 @@ def bind(
             assert sorted(covered) == list(range(len(destinations)))
             for channel, config, group in streams:
                 active_loaders = loader_cores
-                if split_loaders:
+                if split_loaders or ring_pairs:
                     active_loaders = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for _, c in group])
                 loader_rt = ttnn.RuntimeArgs()
                 for j, c in group:
@@ -931,13 +947,15 @@ def bind(
                         *(v for packet in packets for v in packet),
                     ]
                 if shared_tiles:
-                    # BRISC publishes on the same NoC as the reference
-                    # multicast. NCRISC feeds the tilizer independently.
+                    # Each feeder uses the NoC opposite its multicast
+                    # writer. Spread the larger packets over both NoCs.
                     dm = ttnn.DataMovementConfigDescriptor
-                    feeder = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
-                    kernels.append(kernel("shared_fetch.cpp", loader_rt, feeder, loader_cores))
-                    kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
-                    config = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
+                    lane = group[0][0] % 2 if ring_pairs else 0
+                    nocs = (ttnn.NOC.NOC_0, ttnn.NOC.NOC_1)
+                    feeder = dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=nocs[1 - lane])
+                    kernels.append(kernel("shared_fetch.cpp", loader_rt, feeder, active_loaders))
+                    kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, active_loaders))
+                    config = dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=nocs[lane])
                 elif multicast_tiles:
                     kernels.append(kernel("multicast_tilize.cpp", loader_rt, cfg, loader_cores))
                     config = ttnn.WriterConfigDescriptor()

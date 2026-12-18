@@ -76,6 +76,17 @@ def report_scan(events, full):
         costs = last[[21, 7, 8, 9, 10, 11]].float() / (512 * 1350)
         by_shard.append([round(float(v), 3) for v in costs])
     print("last worker on shards 0–5, scan, issue, barrier, wait, consume, cutoff us/token", by_shard)
+    ring = values[:, 24:30]
+    if (ring[:, 0] > 0).any():
+        per_shard = []
+        for shard in range(5):
+            rows = ring[((values[:, 20] - 1) % 6 == shard) & (ring[:, 0] > 0)]
+            if not len(rows):
+                per_shard.append([])
+                continue
+            costs = rows[:, 1:].float().mean(dim=0) / (512 * 1350)
+            per_shard.append([int(rows[0, 0]), *(round(float(v), 3) for v in costs)])
+        print("ring groups, feeder, credit, broadcast, signal, table restore us/token", per_shard)
     checkpoints = values[:, 32:].reshape(-1, 2, 4, 4)
     for half, counters in zip(("BRISC", "NCRISC"), checkpoints.unbind(1), strict=True):
         show(half + " histogram, sync, quantile, sync", counters.sum(dim=1))
@@ -179,6 +190,7 @@ def run(
     striped_tail,
     shared_tiles,
     share_startup,
+    ring_pairs,
     pilot_bins,
     handoff_tail,
     balance_tail,
@@ -389,6 +401,7 @@ def run(
         striped_tail=striped_tail,
         shared_tiles=shared_tiles,
         share_startup=share_startup,
+        ring_pairs=ring_pairs,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
         balance_tail=balance_tail,
@@ -892,6 +905,7 @@ def check_case(mesh, args, ckpt, path):
                 a.striped_tail,
                 a.shared_tiles,
                 a.share_startup,
+                a.ring_pairs,
                 a.pilot_bins,
                 a.handoff_tail,
                 a.balance_tail,
@@ -981,6 +995,7 @@ def main():
     parser.add_argument("--striped-tail", action="store_true")
     parser.add_argument("--shared-tiles", action="store_true")
     parser.add_argument("--share-startup", action="store_true")
+    parser.add_argument("--ring-pairs", type=int, choices=(0, 2, 3), default=0)
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
     parser.add_argument("--balance-tail", action="store_true")

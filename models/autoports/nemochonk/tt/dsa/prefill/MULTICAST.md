@@ -593,3 +593,90 @@ In job 1797619924 the Blackhole linker tried to spill SFPU values
 across calls in the binned pilot. Forcing the vector helpers inline
 fixed the isolated link with the blend, mask and bin paths at
 `-Os`, `-O2` and `-O3` with LTO. This separate repair took 0.01 h.
+
+## Direct delivery of groups of shared index tiles
+
+In replay 1797622523 all 24 comparisons passed. The eight 811008-key
+captures averaged 24.23 µs/query overall, 17.70 for indexing, 3.62 for
+startup and 12.35 for the shared scan. The corresponding last-worker
+service estimates on shards 0–5 were 10.49, 11.08, 11.43, 8.76, 11.48
+and 7.19 µs/query. These subtract the same worker's cutoff time and
+median private interval from scan time, adding back 0.32 µs/query of
+overlapping private cutoff. Accelerating the first five by 20%, 30% or
+40% while fixing the stripe suggests 2.32, 3.48 or 4.29 µs/query of
+headroom before downstream waits. Startup sharing alone in 1797623260
+took 3.30 µs/query at 25.05 overall, so it remains separate.
+
+The shared 3968 pages per ordinary shard need at least 1.47 µs/query
+for HiFi4 score matmuls at 256 cycles/page, or 3.66 µs/query at the
+637 cycles/page observed on pretilized input in 1797605006. Sending
+each 8192-byte page once at 43.2 GB/s also costs at least 1.47 µs/query
+per route. The experiment aims to recover some of the difference by
+sharing the tilization, directly feeding score matmuls from the multicast
+buffers and amortizing barriers over four or six pages.
+
+Before implementing, a CPU event model used 16 groups of eight queries
+per layer from all eight captures at 811008. Counts came from BF16 score
+masks with local pilot thresholds. The model charged 820 cycles/page,
+55 per set bit, 42 per active row and 220k per compaction. At three
+slots, 3550 cycles/pair and 1300 cycles for credit return it estimated
+10.30 µs/query of streaming time. Adding 1550 cycles to the credit lag
+and grouping six pages at 10500, 8250 or 6700 cycles/group gave 10.13,
+8.01 or 6.60 µs/query. Restoring 16 tables of up to 128 KiB per loader
+adds a floor of 0.095 µs/query at 43.2 GB/s. The target net saving is
+1.5–3.4 µs/query if the source sustains the higher rate. Flat throughput
+or waits on the slowest reader can erase the gain.
+
+Use the combined replay arguments above (1797622523) with each of
+
+* `--ring-pairs 3`
+* `--ring-pairs 3 --handoff-tail --pilot-bins`
+
+Keep `--check-transport` and `--scan-epochs`. Compare IDs and outputs
+exactly and examine the additional per-shard group counts and mean
+times for feeder waits, credits, broadcast, signaling (excluding the
+last ready signal) and table restoration. If credits dominate, repeat
+with `--ring-pairs 2`. Default zero leaves the existing path selected.
+The option requires shared tiles, a striped tail, early streaming and
+split KV. It excludes startup sharing, detachment, pipeline readiness,
+explicit split loaders and expanded compact lists. No cutoff boundary,
+candidate order, arithmetic, or persistent allocation changes.
+
+The first five shards spread their loaders over both NoCs. Each feeder
+reads DRAM on the opposite NoC to its multicast writer. The source
+holds two raw groups in CB39 and 24 tiled pairs in CB40, divisible by
+both group sizes. A short final group still contains whole pairs.
+The destination aliases TEMP as CB43, with five 32 KiB slots for two
+pairs or three 48 KiB slots for three. With masks, mocked descriptor
+high water was 774208 or 757824 bytes respectively.
+
+Before registration, each reader completes the private scan reads and
+saves the page addresses needed by its ragged suffix at byte 16384 in
+SUMS, above the 8 KiB query tile area. The loader waits for all 16
+registrations before overwriting their tables. A payload barrier
+precedes its ready signal. The reader exposes one page at a time to
+TRISC and acknowledges each reused slot only after the group's final
+SECOND_LOGITS page has arrived. Loader semaphores 6–10 or 8–10 count
+all 16 retirements per generation. After draining scores each reader
+copies the needed table bytes back from the loader at the common L1
+offset. A read barrier precedes both the second registration and merge
+release. The loader holds its table until all 32 registrations. Empty
+intervals require no registration. The existing seven-port final stripe
+keeps its own protocol throughout.
+
+CPU checks under undefined-behavior sanitization used the actual
+broadcast and feeder kernels with mocked NoCs, tilizers and delayed
+readers. Across 3360 schedules, 2299 empty, they checked 33089344 page
+deliveries, 16976 table restores, 69535 suffix accesses and 6920848
+credits including registrations. Cases covered permuted tables, both
+NoCs, both widths, blocks of 32 and 64, ordinary and balanced shards,
+ring wrap and final partial groups. A separate cutoff simulation
+compared the most advanced demand including two pages of lookahead
+against the slowest reader's released slots through prefix 1049088.
+Across 11173908480 checkpoint interactions, the maximum required
+depths were four of five and three of three slots respectively. Mocked
+descriptor checks covered 2048 pairs and rejected incompatible options.
+Device compilation, trace replay, exact equality and timings remain
+to be checked. Estimated effort was 0.42 agent hours for the change
+and 0.08 for replay. Analysis, implementation and CPU checks took
+about 0.27 h.

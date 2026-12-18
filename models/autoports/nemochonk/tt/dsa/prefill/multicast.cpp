@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "io.hpp"
+#ifdef RING_PAIRS
+#include "ring.hpp"
+#endif
 #ifdef MULTICAST_TILES
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -21,13 +24,13 @@ void kernel_main() {
 #endif
     const auto offset = get_arg_val<uint32_t>(4);
     const auto packets = get_arg_val<uint32_t>(5);
-    auto send = [&](uint32_t src_addr, uint32_t dst_addr, bool signal) {
+    auto send = [&](uint32_t src_addr, uint32_t dst_addr, bool signal, uint32_t bytes = PAIR_BYTES) {
         for (uint32_t j = 0; j < packets; ++j) {
             const auto first = get_arg_val<uint32_t>(6 + 3 * j);
             const auto last = get_arg_val<uint32_t>(7 + 3 * j);
             const auto n = get_arg_val<uint32_t>(8 + 3 * j);
             if (n == 1) {
-                noc_async_write(src_addr, get_noc_addr(first >> 16, first & 65535, dst_addr), signal ? 4 : PAIR_BYTES);
+                noc_async_write(src_addr, get_noc_addr(first >> 16, first & 65535, dst_addr), signal ? 4 : bytes);
                 continue;
             }
             const auto a = noc_index == 0 ? first : last;
@@ -36,7 +39,7 @@ void kernel_main() {
             if (signal) {
                 noc_semaphore_set_multicast(src_addr, dst, n);
             } else {
-                noc_async_write_multicast(src_addr, dst, PAIR_BYTES, n);
+                noc_async_write_multicast(src_addr, dst, bytes, n);
             }
         }
     };
@@ -55,7 +58,12 @@ void kernel_main() {
         if (table_keys.size()) {
             // The pilot can reference later shards than this loader.
             // Its shared interior always ends before the current window.
+#ifdef RING_PAIRS
+            // Readers will restore their entire page table from here.
+            const auto limit = start + valid_rows(meta);
+#else
             const auto limit = table_keys.width ? start : table_keys.hi;
+#endif
             const auto bytes = (((limit - 1) / block + 1) * 4 + 63) & ~63u;
             noc_async_read(table.get_noc_addr(0), pt, bytes < TABLE_BYTES ? bytes : TABLE_BYTES);
             noc_async_read_barrier();
@@ -79,6 +87,10 @@ void kernel_main() {
     if (count_pairs == 0) {
         return;
     }
+#ifdef RING_PAIRS
+    noc_semaphore_wait(words(get_semaphore(REGISTER)), READERS);
+    ring::publish(count_pairs, send);
+#else
     const auto target = get_write_ptr(SUMS);
 #ifndef MULTICAST_TILES
     const auto base = target + other * PAIR_BYTES;
@@ -199,6 +211,7 @@ void kernel_main() {
     }
 #ifdef MULTICAST_TILES
     publish(count_pairs - 1);
+#endif
 #endif
 #endif
 }
