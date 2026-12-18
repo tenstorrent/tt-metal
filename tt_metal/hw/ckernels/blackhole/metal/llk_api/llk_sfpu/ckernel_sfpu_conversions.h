@@ -9,6 +9,7 @@
 #if defined(TRISC_MATH) || defined(LLK_TRISC_MATH)
 #include "cmath_common.h"  // ckernel::math::src_zero_flag_srcb_fmt
 #endif
+#include "sfpi.h"
 
 // Helper function for _sfpu_binary_power_
 // This function is based on _float32_to_int32_, but expects a positive input, which simplifies the code

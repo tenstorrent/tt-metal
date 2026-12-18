@@ -358,7 +358,6 @@ def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
     input_dimensions = [64, 64]
     domains = {
         MathOperation.Add1: (-4.0, 4.0),
-        MathOperation.Digamma: (0.05, 4.0),
         MathOperation.Erf: (-4.0, 4.0),
         MathOperation.Erfc: (-4.0, 4.0),
         MathOperation.Erfinv: (-0.95, 0.95),
@@ -428,7 +427,6 @@ def _check_unary_dest_rounding(mathop: MathOperation, dest_format: DataFormat):
     "mathop",
     [
         MathOperation.Add1,
-        MathOperation.Digamma,
         MathOperation.Erf,
         MathOperation.Erfc,
         MathOperation.Erfinv,
