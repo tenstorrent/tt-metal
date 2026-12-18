@@ -1,4 +1,4 @@
-Current item: Overlap the final shared and routed residual transfers across rows | Started 2026-12-18T07:26:16Z | Next: Compare prefill and compact rounded recurrence on all three accuracy texts | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Reduce compact rounding work to active rows and measure end-to-end precision | Started 2026-12-18T07:27:02Z | Next: Select prompt schedules with latency and accuracy controls | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -759,3 +759,5 @@ Next estimate 0.18 h. 1797577250 at T128 averages 234 distinct experts per layer
 B16 T128 adapter admission serialized 1.188 seconds with the full cold launch in 5.11 s. Estimate 0.7–1.2 agent h for [four-slot packing](tt/packed.md) to save 0.27–0.47 s while preserving caches, recurrence and logits. Add strict dependency checks to local verifier image preparation, no change to grading.
 
 07:26 UTC. Correction to 07:22, 3.32 ms for the first routed sum panel was L27. At L5 it was 4.35 ms with first receive at 4.96 ms. 1797578363 L5 combine finishes 68–79 µs after expansion for each 128-row window. 24 KiB read plus 24 KiB write per helper row, 6.29 MB / 512 GB/s per panel = 12.3 µs transfer minimum. Overlap both with computation using two slots. Target 12–18 µs × 16 ~200–290 µs per layer when the shared branch dominates. Estimate 0.10 h. Per-layer controls include final and intermediate outputs. Compact nearest source rounding 1797578644 passed state checks L0/32/70, state relative error 0.001137/0.001086/0.001453 → 0.000921/0.000956/0.001312.
+
+07:27 UTC. 1797578671 mode 354369531, unrounded decode B16 standard. KL mean / p95 and top1. Short 0.002231/0.005557/99.17%, after 128 0.001094/0.003468/99.15%. Long 0.002520/0.007459/98.34%, agent 0.002071/0.008142/99.41%. Pass. At 32K 6.291 s vs 6.48 s and KL 0.001832 on the unrounded control. Keep comparing with rounded decode. Estimate 0.14 h to avoid work on 75% of tiles' inactive rows, up to 1.5–3 µs per GDP decoder layer. 32 GDP layers simulated, relative state RMS in prefill from 0.002502 to 0.002135, compact 0.002264 to 0.002069. See [reference notes](reference/notes.md).

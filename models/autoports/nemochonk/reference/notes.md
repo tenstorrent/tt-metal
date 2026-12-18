@@ -106,3 +106,18 @@ Ran gdp_sources.py on two CPU threads for layers 0, 32, 34 and 70 with the same 
 | Round every modeled site to nearest | .0006348 | .0004703 |
 
 Values are the root mean square of four layer-relative L2 errors. The largest individual improvements to gated output when restoring one site to FP32 were Gram and its triangular solve (.001408), QK normalization (.001473) and the final gate multiplication (.001588). These are estimates to select device trials and do not establish a change in KL.
+
+### 07:21 UTC, compare rounded source operands across 32 GDP layers
+
+CPU budget 0.04 h, two threads. Actual 0.05 h for two runs ending 07:24. Run gdp_compare.py in the reference directory after generating short layer goldens. For 512 positions, propagate state independently in each of four simulations. Use the same rounded BF16 normalized input, projections, TP4 partials and output residual. Layer inputs always come from fp32 goldens. Compact uses an ordered triangular solve within each row. Its truncation control preserves the exact sigmoid result, as compact CB26 unpacks FP32 directly to DST. Prompt uses eight-row blocks. Both use PyTorch nonlinear functions and full fp32 sums, so this experiment estimates the local effect of source rounding, excluding device SFPU and input normalization differences.
+
+| RMS of 32 relative errors | State | Update | Residual |
+| --- | ---: | ---: | ---: |
+| Compact truncation | .0022639 | .0046292 | .0026847 |
+| Compact nearest | .0020689 | .0042033 | .0026286 |
+| Prompt truncation | .0025018 | .0046091 | .0026810 |
+| Prompt nearest | .0021353 | .0042102 | .0026269 |
+
+Prompt nearest reduced all three metrics on each layer. Largest update reduction was 17.54% at layer 52 and largest residual reduction was 5.46% at layer 32. Compact reduced each metric on 31 of 32 layers. Compact state error rose 1.38% on layer 43. Layer 70 update and residual errors rose 1.74% and 0.50% in simulation. The one-token device comparison with the same starting states in 1797578644 vs 1797577990 measured improvements at all three tested layers including 70, which tests four positions without the full error history of 512 decode steps.
+
+At 07:23 UTC the 1M CPU reference was processing layer 18 through 606208 positions with 20973 s elapsed. The last checkpoint at layer 12 remains available. Project completion around 00:30 UTC on Dec 19, with ±3 h uncertainty from CPU contention and high-context routing.

@@ -14,6 +14,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protect-v", action="store_true", help="keep one stripe of V columns per bank in BF16")
     parser.add_argument("--head", choices=PRECISIONS, default=Model.head_precision)
+    parser.add_argument(
+        "--short-compact", action="store_true", help="round only active rows of compact GDP with overlapped input"
+    )
     parser.add_argument("--round-compact", action="store_true", help="round compact GDP FPU sources to nearest")
     parser.add_argument(
         "--first",
@@ -38,7 +41,8 @@ def main():
     )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    GDP.round_compact = args.round_compact
+    GDP.short_compact = args.short_compact
+    GDP.round_compact = args.round_compact or args.short_compact
     if GDP.round_compact:
         print("Compact GDP with nearest TF32 FPU sources", flush=True)
     elif args.first is None:

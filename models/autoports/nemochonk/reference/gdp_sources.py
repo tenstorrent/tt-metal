@@ -76,7 +76,7 @@ def scan(source, gate, gamma, sites, rounded):
 
 
 @torch.inference_mode()
-def audit(ckpt, index):
+def inputs(ckpt, index):
     gold = torch.load(LOCAL / "short" / f"layer_{index:02d}.pt", mmap=True, weights_only=True)
     x = bf(gold["attention_input"])
 
@@ -100,9 +100,15 @@ def audit(ckpt, index):
     logs = -weight("decay.A_log").exp() * F.softplus(projection("_decay") + weight("decay.dt_bias"))
     beta = projection("_beta").view(-1, 24, 3).sigmoid()
     gamma = weight("o_norm.weight").view(1, 24, 64)
+    return (q, k, v, logs, beta), gate, gamma, gold
+
+
+@torch.inference_mode()
+def audit(ckpt, index):
+    source, gate, gamma, _ = inputs(ckpt, index)
+    q, k, v, logs, beta = source
     direct, state = recurrence(normalize(q), normalize(k), v, logs.exp(), beta)
     ref = rms(direct * gate * (128**-0.5), None) * gamma
-    source = (q, k, v, logs, beta)
     sites = "norm decay gram P V W key read write gate".split()
     trials = {
         "nearest": sites,

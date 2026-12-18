@@ -55,6 +55,7 @@ def stage(
     compact=False,
     head_waves=False,
     round_sources=False,
+    short_rows=False,
     excluded=None,
     routing=(),
 ):
@@ -126,7 +127,8 @@ def stage(
             runtime_args=rt,
             config=config,
             defines=([("DYNAMIC_STATE", "1")] if routing else [])
-            + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else []),
+            + ([("NEMO_ROUND_SOURCES", "1")] if round_sources and name == "compact_compute" else [])
+            + ([("NEMO_SHORT_ROWS", "1")] if short_rows and name == "compact_compute" else []),
         )
 
     compute = ttnn.ComputeConfigDescriptor(

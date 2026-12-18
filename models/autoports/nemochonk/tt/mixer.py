@@ -43,6 +43,7 @@ def input_columns(bank, slot, split, rebalance):
 
 class GDP:
     round_compact = False
+    short_compact = False
     head_waves = False
     rebalance = False
     bfp8_from = None
@@ -93,6 +94,7 @@ class GDP:
                 mixed,
                 compact=self.compact,
                 round_sources=self.round_compact,
+                short_rows=self.short_compact and self.early_gate,
                 routing=self.routing,
             ),
             [*tensors, *self.routing],
