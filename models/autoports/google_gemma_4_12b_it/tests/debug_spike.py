@@ -64,7 +64,9 @@ def read_xn(core, th):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--text", default="agentic")
-    ap.add_argument("--pos", type=int, nargs="+", required=True)
+    ap.add_argument("--pos", type=int, nargs="+", default=[])
+    ap.add_argument("--all", action="store_true", help="per-layer readback at every position (x only, bf16)")
+    ap.add_argument("--max-steps", type=int, default=100000)
     ap.add_argument("--kv", action="store_true", help="also read every layer's K/V rows at the debug positions")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -96,7 +98,10 @@ def main():
         )
         th = 2
         ref = torch.load(f"{G}/{args.text}/logits.pt")["logprobs_fp16"]
-        for p in range(max(args.pos) + 1):
+        last = min(S - 1, args.max_steps) if args.all else max(args.pos)
+        dbg = set(range(last + 1)) if args.all else set(args.pos)
+        res["x_all"], res["kl_all"], res["xn_chk"] = {}, {}, {}
+        for p in range(last + 1):
             tok = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
             pos = torch.full((32,), -1, dtype=torch.int32)
             tok[0, 0, 0, 0] = int(ids[p])
@@ -107,7 +112,7 @@ def main():
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT), inp["positions"]
             )
-            if p not in args.pos:
+            if p not in dbg:
                 core.decode_step(kv, 1, out)
                 continue
             key = (th, out.buffer_address())
@@ -132,8 +137,17 @@ def main():
             lp = torch.log_softmax(lg, -1)
             rf = ref[p].float()
             kl = (rf.exp() * (rf - lp)).sum().item()
-            print(f"pos {p}: KL {kl:.4f} top1 {int(lp.argmax())} ref {int(rf.argmax())}", flush=True)
-            res["pos"][p] = {"x": torch.stack(xs), "xn": torch.stack(xns), "kl": kl, "kv": kvs, "logits": lg.half()}
+            if p in args.pos or not args.all or kl > 0.5 or p % 100 == 0:
+                print(f"pos {p}: KL {kl:.4f} top1 {int(lp.argmax())} ref {int(rf.argmax())}", flush=True)
+            if p in args.pos:
+                res["pos"][p] = {"x": torch.stack(xs), "xn": torch.stack(xns), "kl": kl, "kv": kvs, "logits": lg.half()}
+            if args.all:
+                X = torch.stack(xs)
+                res["x_all"][p] = X.bfloat16()
+                res["kl_all"][p] = kl
+                xn = torch.stack(xns)
+                xr = X * torch.rsqrt(X.pow(2).mean(-1, keepdim=True) + 1e-6)
+                res["xn_chk"][p] = ((xr - xn).norm(dim=-1) / xn.norm(dim=-1)).max().item()
         torch.save(res, args.out)
     finally:
         ttnn.close_device(dev)
