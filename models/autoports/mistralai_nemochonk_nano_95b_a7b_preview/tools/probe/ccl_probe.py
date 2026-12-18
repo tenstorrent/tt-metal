@@ -48,7 +48,7 @@ try:
                     mem = ttnn.L1_MEMORY_CONFIG
                     x = mk(mem)
                     full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-                    sems = [ttnn.create_global_semaphore(mesh, full, 0) for _ in range(3)]
+                    sems = [ttnn.create_global_semaphore(mesh, full, 0) for _ in range(2)]
                     bar = ttnn.create_global_semaphore(mesh, full, 0)
                     def fn():
                         r = ttnn.reduce_scatter(x, dim=3, memory_config=mem, num_links=links, topology=topo)
@@ -58,7 +58,7 @@ try:
                     mem = ttnn.L1_MEMORY_CONFIG
                     x = ttnn.from_torch(torch.randn(n, 1, 32, W // 4), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mem, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
                     full = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-                    sems = [ttnn.create_global_semaphore(mesh, full, 0) for _ in range(3)]
+                    sems = [ttnn.create_global_semaphore(mesh, full, 0) for _ in range(2)]
                     bar = ttnn.create_global_semaphore(mesh, full, 0)
                     fn = lambda: ttnn.experimental.all_gather_async(x, dim=3, multi_device_global_semaphore=sems, barrier_semaphore=bar, num_links=links, topology=topo, memory_config=mem)
                 elif var == "rs":
