@@ -75,6 +75,17 @@ void kernel_main() {
         }
     }
     if (EMIT_RM) {
+#if defined(MHC_RMU)
+        // DSV41_MHCPOST_RMU: the compute has untilized the out tiles into [t][g] rows (64 B each)
+        experimental::CB rmu(RMU_CB);
+        rmu.wait_front(ng);
+        for (uint32_t t = 0; t < T; ++t) {
+            noc.async_write(
+                rmu, m_acc, ng * 64, {.offset_bytes = t * ng * 64}, {.page_id = t, .offset_bytes = j0 * 64});
+        }
+        noc.async_write_barrier();
+        rmu.pop_front(ng);
+#else
         // bf16 row-major [T,1,1,D]: this core's ng tiles of token t are ng * 64 contiguous bytes of page t: stage
         // [t][g] and write ONE chunk per token
         rm.reserve_back(1);
@@ -96,6 +107,7 @@ void kernel_main() {
         for (uint32_t t = 0; t < T; ++t) {
             noc.async_write(rm, m_acc, ng * 64, {.offset_bytes = t * ng * 64}, {.page_id = t, .offset_bytes = j0 * 64});
         }
+#endif
     }
     noc.async_write_barrier();
     out.pop_front(ng);

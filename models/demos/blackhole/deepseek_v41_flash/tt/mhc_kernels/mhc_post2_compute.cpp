@@ -91,7 +91,15 @@ void kernel_main() {
     binop_with_scalar_tile_init();
     add_unary_tile(0, ss_eps_bits);
     rsqrt_tile_init();
+#if defined(MHC_SFR)
+    // DSV41_MHCPOST_SFR: the SFR_IT first SFPU vectors of faces 0 / 1 = token rows 0 .. 2 SFR_IT - 1 (>= this core's
+    // tokens); the other rows of raw are zero (no SSEL row), so mixes keeps 0 there either way and every later op is
+    // row-local
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_rsqrt, (APPROX, SFR_IT, DST_ACCUM_MODE, false), 0, VectorMode::R));
+#else
     rsqrt_tile(0);
+#endif
     mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RAW);
     mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_RAW, 0, 0);
     tile_regs_commit();
@@ -130,7 +138,11 @@ void kernel_main() {
     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_CONSTS);
     add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_CONSTS, BASE_PP, 0);
     sigmoid_tile_init();
+#if defined(MHC_SFR)
+    sigmoid_tile<VectorMode::R, false, DST_ACCUM_MODE, SFR_IT>(0);
+#else
     sigmoid_tile(0);
+#endif
     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_CONSTS);
     add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_CONSTS, OFF_PP, 0);
     mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(CB_CONSTS);

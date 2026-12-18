@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+// MHC_XCH (DSV41_MHCPOST_XCH): each core sends its T partials as row k of R^T (one multicast, or NC - 1 unicast rows)
+// and the compute transposes RT in dst on the exact 32-bit path, because building R here word by word (T x NC volatile
+// loads / stores) is most of the exchange time. The compute then sees the same R tile: bit-identical.
+//
 // Fused mHC collapse + RMSNorm, reader v2 (DSV41_MHC_FRONT_FAST): the x rows are forwarded by the projection cores (no
 // DRAM reads of x). (v1 text:) Fused mHC collapse + RMSNorm, reader (NCRISC).  NC cores (a physically contiguous worker
 // rectangle); core k owns column tiles [k*GPC, (k+1)*GPC).  Token groups of 8 tokens are stacked into one x tile (row
@@ -62,7 +66,15 @@ void kernel_main() {
     const uint32_t slot_base = cbslot.get_write_ptr();
     volatile tt_l1_ptr uint32_t* slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_base);
     // flags are reset at the END of every run (a start-of-run reset could race with an early sender)
+#if !defined(MHC_XCH)
     cbtot.reserve_back(1);
+#else
+    // R^T: rows k < 32 = cores; T <= 16 leaves faces 1 / 3 (tokens 16..31) to nobody, so they are zeroed here (no
+    // remote writer)
+    experimental::CB cbrt(XCH_RT);
+    cbrt.reserve_back(1);
+    const uint32_t rt_base = cbrt.get_write_ptr();
+#endif
     cbpre.reserve_back(1);
     cbw.reserve_back(GPC);
     cba.reserve_back(G);
@@ -74,7 +86,14 @@ void kernel_main() {
         noc.async_read(w_acc, cbw, TILE, {.page_id = j0 + g, .offset_bytes = 0}, {.offset_bytes = g * TILE});
     }
     noc.async_write_zeros(cba, G * TILE, {.offset_bytes = 0});
+#if !defined(MHC_XCH)
     noc.async_write_zeros(cbtot, TILE, {.offset_bytes = 0});
+#else
+    if constexpr (T <= 16) {
+        noc.async_write_zeros(cbrt, 1024, {.offset_bytes = 1024});
+        noc.async_write_zeros(cbrt, 1024, {.offset_bytes = 3072});
+    }
+#endif
     // absent token quads (no valid token): zero their x faces (the forwarded quads are written by the projection cores)
     for (uint32_t gi = 0; gi < GPC; ++gi) {
         for (uint32_t qg = QN; qg < 2 * G; ++qg) {
@@ -108,6 +127,76 @@ void kernel_main() {
     cbx.push_back(GPC * G);
 
     // ---- exchange of the partial sums of squares ----
+#if defined(MHC_XCH)
+    cbp.wait_front(1);
+    {
+        DeviceZoneScopedN("CR_gotP");
+    }
+    // row k of R^T: face 2 (k >> 4) (tokens 0..15) and face 2 (k >> 4) + 1 (tokens 16..31), row k & 15; zeros past T
+    const uint32_t seg0 = ((k >> 4) << 9) + ((k & 15) << 4);
+    {
+        volatile tt_l1_ptr uint32_t* pp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbp.get_read_ptr());
+        volatile tt_l1_ptr uint32_t* rt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rt_base);
+        for (uint32_t t = 0; t < 16; ++t) {
+            rt[seg0 + t] = t < T ? pp[RW(t)] : 0u;
+        }
+        if constexpr (T > 16) {
+            for (uint32_t t = 16; t < 32; ++t) {
+                rt[seg0 + 256 + t - 16] = t < T ? pp[RW(t)] : 0u;
+            }
+        }
+        slots[k] = FLAG;
+    }
+    cbp.pop_front(1);
+#if MHC_XCH == 1
+    // one rectangle (the cores are physically contiguous, MW x NC / MW), sender included; the flag follows the row on
+    // the same NoC and VC, so it cannot overtake it
+    constexpr uint32_t MX1 = MX0 + MW - 1, MY1 = MY0 + NC / MW - 1;
+    const auto mcast = [&](uint32_t a) {
+        return noc_index == 0 ? get_noc_multicast_addr(MX0, MY0, MX1, MY1, a)
+                              : get_noc_multicast_addr(MX1, MY1, MX0, MY0, a);
+    };
+    noc_async_write_multicast_loopback_src(rt_base + seg0 * 4, mcast(rt_base + seg0 * 4), 64, NC);
+    if constexpr (T > 16) {
+        noc_async_write_multicast_loopback_src(rt_base + (seg0 + 256) * 4, mcast(rt_base + (seg0 + 256) * 4), 64, NC);
+    }
+    noc_semaphore_set_multicast_loopback_src(slot_base + k * 4, mcast(slot_base + k * 4), NC);
+#else
+    for (uint32_t d = 1; d < NC; ++d) {
+        const uint32_t kk = (k + d) % NC;
+        noc_async_write(rt_base + seg0 * 4, get_noc_addr(MX0 + (kk % MW), MY0 + kk / MW, rt_base + seg0 * 4), 64);
+        if constexpr (T > 16) {
+            noc_async_write(
+                rt_base + (seg0 + 256) * 4,
+                get_noc_addr(MX0 + (kk % MW), MY0 + kk / MW, rt_base + (seg0 + 256) * 4),
+                64);
+        }
+    }
+    noc_async_writes_flushed();  // the rows have left this core before the flags follow them (same route, in order)
+    for (uint32_t d = 1; d < NC; ++d) {
+        const uint32_t kk = (k + d) % NC;
+        noc_async_write(slot_base + k * 4, get_noc_addr(MX0 + (kk % MW), MY0 + kk / MW, slot_base + k * 4), 4);
+    }
+#endif
+    for (uint32_t kk = 0; kk < NC; ++kk) {
+        // bounded spin: a lost/late flag must not wedge the device (the result is then wrong and the test catches it)
+        for (uint32_t spin = 0; spin < 20000000u; ++spin) {
+            invalidate_l1_cache();
+            if (slots[kk] == FLAG) {
+                break;
+            }
+        }
+    }
+    cbrt.push_back(1);
+    {
+        DeviceZoneScopedN("CR_exchdone");
+    }
+    // the own loopback writes must have landed before the reset, or a late own flag would survive into the next run
+    noc_async_write_barrier();
+    for (uint32_t kk = 0; kk < NC; ++kk) {
+        slots[kk] = 0;
+    }
+#else
     cbp.wait_front(1);
     {
         DeviceZoneScopedN("CR_gotP");
@@ -153,4 +242,5 @@ void kernel_main() {
         slots[kk * SW + SW - 1] = 0;
     }
     noc_async_write_barrier();
+#endif
 }

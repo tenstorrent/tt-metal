@@ -99,6 +99,30 @@ def front_l1_outputs(mesh, T, D, emit_rm):
     return h, rm
 
 
+def mhcpost_flags(T, TL, emit_rm, ff):
+    """mhcpost lane switches (call time, default off; every one bit-identical to the stock front):
+    DSV41_MHCPOST_XCH=1 (multicast) / 2 (unicast): the norm exchange writes each collapse core's partial row of R^T straight into every
+    core's RT tile; the compute transposes it in dst (no per-word transposition on the reader). FRONT_FAST reader only.
+    DSV41_MHCPOST_SFR=1: rsqrt / sigmoid of the post core and the collapse rsqrt on the valid token rows only (T <= 16 / TL <= 16).
+    DSV41_MHCPOST_CNC=1: collapse compute with hoisted inits and up to 4 tiles per dst section.
+    DSV41_MHCPOST_RMU=1: the row-major copy (emit_rm) untilized by the collapse compute. FRONT_FAST writer only.
+    -> dict of the active ones."""
+    e = os.environ.get
+    xch = int(e("DSV41_MHCPOST_XCH", "0") or 0)
+    return {
+        "xch": xch if ff and xch in (1, 2) else 0,
+        "sfr_c": e("DSV41_MHCPOST_SFR", "0") == "1" and T <= 16,
+        "sfr_p": e("DSV41_MHCPOST_SFR", "0") == "1" and TL <= 16,
+        "cnc": e("DSV41_MHCPOST_CNC", "0") == "1",
+        "rmu": e("DSV41_MHCPOST_RMU", "0") == "1" and bool(emit_rm) and ff,
+    }
+
+
+def _sfr_it(rows):
+    """SFPU vectors per face that cover token rows 0..rows-1 (a vector is 4 rows of one column parity)"""
+    return 2 * ((rows + 3) // 4)
+
+
 def mhc_mixes_cn(
     x,
     pre_in,
@@ -300,6 +324,7 @@ def mhc_mixes_cn(
         qrt[cx][cy] = [g * TG, max(0, min(TG, plan.tv - g * TG))]  # first token and valid tokens of the group
     if not par:
         qrt = empty
+    mp = mhcpost_flags(T, TL, emit_rm, ff)
     post_w = _kernel(
         "mhc_post4_writer.cpp" if par else "mhc_post2_writer.cpp",
         q_set,
@@ -319,7 +344,11 @@ def mhc_mixes_cn(
     )
     if defer:
         post_w.defines = [("DEFER_COMB", "1")]
-        post_c.defines = [("DEFER_COMB", "1")]
+    pcdef = ([("DEFER_COMB", "1")] if defer else []) + (
+        [("MHC_SFR", "1"), ("SFR_IT", str(_sfr_it(TL)))] if mp["sfr_p"] else []
+    )
+    if pcdef:
+        post_c.defines = pcdef
     kernels += [
         _kernel(
             "mhc_post3_reader.cpp",
@@ -340,6 +369,7 @@ def mhc_mixes_cn(
     for k, (cx, cy) in enumerate(c_cores):
         rt[cx][cy] = [k]
     A, X_, ONES_, HS, SQ_, P_, TOT, W_, RS, TMP, O, RMB, PRE, SLOT = range(14)
+    RT, RMU = 14, 15  # DSV41_MHCPOST_XCH: R^T rows from every core; DSV41_MHCPOST_RMU: the untilized row-major copy
     if ff:
         X_ = FX
     # the cn kernels use CB indices 0..13: they live on the disjoint rectangle (indices may repeat across disjoint core sets)
@@ -359,8 +389,25 @@ def mhc_mixes_cn(
         _cb(c_set, PRE, 1, TILE, f32),
         _cb(c_set, SLOT, 2, TILE, f32),
     ]
+    if mp["xch"]:
+        cbs.append(_cb(c_set, RT, 1, TILE, f32))
+    if mp["rmu"]:
+        cbs.append(_cb(c_set, RMU, gpc, 2048, bf16))
     eps_bits = _bits(D * norm_eps)
-    kernels += [
+    cn_r_def = [("MHC_XCH", str(mp["xch"])), ("XCH_RT", str(RT))] if mp["xch"] else []
+    cn_w_def = [("MHC_RMU", "1"), ("RMU_CB", str(RMU))] if mp["rmu"] else []
+    cn_c_def = (
+        cn_r_def
+        + cn_w_def
+        + ([("MHC_SFR", "1"), ("SFR_IT", str(_sfr_it(T)))] if mp["sfr_c"] else [])
+        + ([("MHC_CNC", "1")] if mp["cnc"] else [])
+    )
+    cn_cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    if mp["xch"]:
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[RT] = ttnn.UnpackToDestMode.UnpackToDestFp32  # RT reaches dst unrounded (no tf32 src register on the way)
+        cn_cc.unpack_to_dest_mode = modes
+    cn_kernels = [
         _kernel(
             "mhc_cn2_reader.cpp" if ff else "mhc_cn_reader.cpp",
             c_set,
@@ -388,9 +435,13 @@ def mhc_mixes_cn(
             [A, X_, ONES_, HS, SQ_, P_, TOT, W_, RS, TMP, O, T, GG, gpc, eps_bits],
             ttnn.RuntimeArgs(),
             None,
-            ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True),
+            cn_cc,
         ),
     ]
+    for kd, df in zip(cn_kernels, (cn_r_def, cn_w_def, cn_c_def)):
+        if df:
+            kd.defines = df
+    kernels += cn_kernels
     prog = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     prog.custom_program_hash = _hash(
         0x5D2,
@@ -428,6 +479,7 @@ def mhc_mixes_cn(
         int(wbank),
         int(wbf16),
         resident.buffer_address() if resident is not None else -1,
+        *((tuple(sorted(mp.items())),) if any(mp.values()) else ()),
     )
     ttnn.generic_op(
         [x, pre_in, w4, wt, consts, pre, post, comb, h]
