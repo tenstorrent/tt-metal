@@ -15,7 +15,7 @@ from ...gdp.mixer import allocate
 from ...probe import traced_us
 from ...runtime import Runtime
 from .. import MoE
-from .front import bind_prompt
+from .front import Prompt, bind_prompt
 
 
 def host(t):
@@ -111,7 +111,9 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             [ttnn.to_torch(t)[0].view(torch.int32).reshape(8, 32) for t in ttnn.get_device_tensors(timeline)]
         )
         times = ((ticks - ticks[:, 0, 0][:, None, None]) / 1350).median(0).values
-        for i, (name, count) in enumerate([("wide", 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]):
+        for i, (name, count) in enumerate(
+            [("wide", 8 if Prompt.parallel else 10), ("planner", 4), ("up", 8), ("down", 8), ("shared", 7)]
+        ):
             print("events", n, name, " ".join(f"{x:.2f}" for x in times[i, :count]), flush=True)
     assert torch.equal(host(out).reshape(n, -1), old_out)
     print(f"fused prompt MoE {n} rows, {ids.unique().numel()} experts, {us:.3f} us, {us/n:.3f} us/row", flush=True)
@@ -124,7 +126,9 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[16, 128])
     p.add_argument("--layers", type=int, nargs="+", default=[5])
     p.add_argument("--profile", action="store_true")
+    p.add_argument("--parallel", action="store_true", default=Prompt.parallel)
     a = p.parse_args()
+    Prompt.parallel = a.parallel
     torch.set_num_threads(4)
     ckpt = Checkpoint(snapshot_path())
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

@@ -84,8 +84,15 @@ void run() {
         if constexpr (role == 0) {
             events::stamp(2 + pass * 2);
         }
+#ifdef NEMO_PARALLEL_ROUTE
+        if constexpr (role == 24) {
+            signal(shared + 32, 56, 4);
+        } else if constexpr (role == 32) {
+            // Consumers reorder their own latent column after this returns.
+#else
         if constexpr (role != 0) {
             signal(workers, helpers, 4);
+#endif
         } else if (pass == 0) {
             signal(shared, 32, 4);
         } else if (pass == 1) {

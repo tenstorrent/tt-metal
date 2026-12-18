@@ -69,6 +69,9 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
     common.cores = workers
     cbs.append(raw(workers, 24, 32 * 16))
     if full:
+        # Offload top-k onto otherwise idle expert weight readers.
+        if full.parallel:
+            cbs.append(raw(workers, 22, 4224))
         # Routing must finish before any worker may fill CB16. Reuse the
         # projection tilizer storage, rounded to a full 96-tile panel.
         cbs.append(
@@ -90,7 +93,11 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
             "plan.cpp",
             planner,
             ttnn.ReaderConfigDescriptor(),
-            [rows, h, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
+            [
+                rows,
+                len(up) + len(down) if full and full.parallel else h,
+                *ttnn.TensorAccessorArgs(ids).get_compile_time_args(),
+            ],
             args(plan, [ids.buffer_address(), *coords(mesh, up + down)]),
             group_rows=m,
         )
@@ -119,6 +126,11 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
                     reader,
                     *[w.buffer_address() for w in weights],
                     layer.dense[1 if k == 24 else 2].buffer_address(),
+                    i if k == 24 else i + 32,
+                    address,
+                    layer.router.bias.buffer_address(),
+                    full.mem["scores"].buffer_address(),
+                    ids.buffer_address(),
                 ]
                 wr[c.x][c.y] = [
                     i,
@@ -128,12 +140,21 @@ def expert_parts(layer, rows, ids, latent, out, full=None, group_rows=None):
                     *endpoints,
                     *[0] * (32 - k),
                     *full.io_args(i, k),
+                    *(coords(mesh, up + down) if k == 24 and full.parallel else []),
                 ]
                 cm[c.x][c.y] = [int(k == 32 or reader < 2)]
         ct = [k, groups, rows, h, links]
         kernels.extend(
             [
-                kernel("weights.cpp", cores, ttnn.ReaderConfigDescriptor(), ct, rd, moe=full is not None, group_rows=m),
+                kernel(
+                    "weights.cpp",
+                    cores,
+                    ttnn.ReaderConfigDescriptor(),
+                    [*ct, *ttnn.TensorAccessorArgs(ids).get_compile_time_args()],
+                    rd,
+                    moe=full is not None,
+                    group_rows=m,
+                ),
                 kernel(
                     "exchange.cpp",
                     cores,

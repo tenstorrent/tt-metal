@@ -67,8 +67,10 @@ void kernel_main() {
             notify(shared, 32, 0);
         }
     }
+#ifndef NEMO_PARALLEL_ROUTE
     auto bias = TensorAccessor(a, get_arg_val<uint32_t>(7), 2048);
     auto scores = TensorAccessor(a, get_arg_val<uint32_t>(8), 2048);
+#endif
     auto selected = TensorAccessor(a, get_arg_val<uint32_t>(9), 128);
     auto products = TensorAccessor(a, get_arg_val<uint32_t>(10), 2048);
     auto partial = TensorAccessor(a, get_arg_val<uint32_t>(11), 8192);
@@ -77,11 +79,14 @@ void kernel_main() {
     auto update = TensorAccessor(a, get_arg_val<uint32_t>(14), 6144);
     auto out = TensorAccessor(a, get_arg_val<uint32_t>(15), 6144);
     const uint32_t scratch = get_write_ptr(21);
+#ifndef NEMO_PARALLEL_ROUTE
     noc_async_read(bias.get_noc_addr(0), scratch, 2048);
+#endif
     cb_reserve_back(16, 1);
     noc_async_read(peer(17, get_arg_val<uint32_t>(16)), get_write_ptr(16), 2048);
     noc_async_read_barrier();
     cb_push_back(16, 1);
+#ifndef NEMO_PARALLEL_ROUTE
     auto record = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch + 4096);
     for (uint32_t j = 0; j < 32; ++j) {
         record[j] = 0;
@@ -97,6 +102,7 @@ void kernel_main() {
     }
     events::stamp(4);
     notify(plan, 1, 4);
+#endif
     // Expert scatter writes the first 768 values in each 1024-value page.
     // Install zero tails once; each row reuses this same ten-page CB.
     for (uint32_t e = 0; e < 10; ++e) {
@@ -106,7 +112,12 @@ void kernel_main() {
         }
     }
     wait(6, 24);
-    events::stamp(5);
+#ifdef NEMO_PARALLEL_ROUTE
+    constexpr uint32_t last = 3;
+#else
+    constexpr uint32_t last = 5;
+#endif
+    events::stamp(last);
     for (uint32_t row = first; row < rows; row += helpers) {
         cb_reserve_back(18, 10);
         noc_async_read(selected.get_noc_addr(row), scratch, 128);
@@ -125,7 +136,7 @@ void kernel_main() {
         noc_async_write_barrier();
         cb_pop_front(19, 1);
     }
-    events::stamp(6);
+    events::stamp(last + 1);
     notify(senders, links, 6);
     for (uint32_t base = 0; base < rows; base += 256) {
         const uint32_t end = base + 256 < rows ? base + 256 : rows;
@@ -133,7 +144,7 @@ void kernel_main() {
         const uint32_t window = completed - base / helpers;
         wait(5, completed * (1 + 3 * packets));
         if (base == 0) {
-            events::stamp(7);
+            events::stamp(last + 2);
         }
         if (window) {
             cb_reserve_back(4, window * 16);
@@ -147,7 +158,7 @@ void kernel_main() {
         }
         notify(shared, 32, 6);
         if (base == 0) {
-            events::stamp(8);
+            events::stamp(last + 3);
         }
         wait(7, 32 * (1 + base / 256));
         for (uint32_t row = base + first; row < end; row += helpers) {
@@ -167,7 +178,7 @@ void kernel_main() {
             notify(senders, links, 5);
         }
     }
-    events::stamp(9);
+    events::stamp(last + 4);
     if (first == 0) {
         events::flush(0);
     }
