@@ -316,6 +316,9 @@ def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1, res=(0, 0, 0),
             ("dp_raw", int(dp_raw())),
             # tk_merge: row b's top-8 merge on router b, the hub only collects (needs the distributed top-k rows)
             ("tk_merge", int(TK_MERGE)),
+            # xm_direct / h_direct: HC cores multicast mixed x, reducers multicast h, without the mix-hub hop
+            ("xm_direct", int(os.environ.get("MOE_XM_DIRECT", "0"))),
+            ("h_direct", int(os.environ.get("MOE_H_DIRECT", "0"))),
             ("sem_tkr", 10),  # router cores (never expert cores, where id 10 is sem_cnt0)
         ]
         # dp_raw CBs only exist with MOE_DP_RAW=1; the kernel names them in every build
