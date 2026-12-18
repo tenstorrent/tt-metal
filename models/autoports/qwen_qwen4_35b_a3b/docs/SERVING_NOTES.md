@@ -919,3 +919,11 @@ Setup: root 8aff7cec027, `QWEN4_DECODE_BUCKETS=1,32`, concurrency 2. Run dir: ev
   - ncrisc: `flag_wait` (qsa_layer.cpp:499) / `q4::wait_sem` (common.hpp:111), via att_ncrisc:1079.
   - brisc / trisc: cb_wait_front in att_brisc:1679, att_trisc:2269 and mm_cols.
 - Job: rc=125, card reset. Device time 30.5 min, about 20 of it hung. Handed to the QSA owner.
+- **Root cause** (QSA owner, fixed in 9c99f39b9ac): a position-dependent deadlock in QSA's select path, not the bucket switch.
+  - At B=1 (G = 43) each core chose gather-select or radix from its own page count.
+  - Between 44032 and 46783 tokens (pages 689–731), cores owning 17 pages (272 keys) took the radix and the rest took the gather. Each side then waited for the other.
+  - kombu crossed 44032 on B=32, which is unaffected; its first B=1 step after the switch was inside the window.
+  - B=2 has the same window at 21504–22847. B >= 3 cannot hit it.
+  - Fix: every core decides from the group's largest page count. Outside the window it is bit-identical to before.
+  - No QSA program keeps per-user state across steps beyond qsa_pos, the page table, the caches and idx_rawbuf, so bucket switches are safe.
+  - Verification: logs/qsa/r84.log. The served root for the rerun must be at or after 9c99f39b9ac.
