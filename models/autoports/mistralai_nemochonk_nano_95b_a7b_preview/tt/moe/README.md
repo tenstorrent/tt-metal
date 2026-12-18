@@ -273,6 +273,43 @@ hidden as long as it stays under that.
 ### Combine stage
 rn rel err ~1.9e-3 (bf16 level), gain 1.0000-1.0008. Local sum of 32 partials ~770 ticks; chips -> rn ~2750 ticks.
 
+### moe_ffn in the whole decode step (B=1): critical path and fixes
+
+Traced step at 2774ddf (tests/diag_moe_step.py: NEMO_STEP_TRACE=1 plus every program's per-core marks), medians over
+28 programs x 4 chips, us from the program's first mark, slowest core of each role. Program 95.6 us vs a 49.7 us
+DRAM floor (17.1 streamed + 32.6 for 10 experts).
+
+| phase | milestone | us | step |
+|---|---|---|---|
+| head | u relayed / at the streamers | 6.0 / 7.2 | hub pre-read + relay |
+| | J_gate logits at the router | 9.4 | 2.2 |
+| | sigmoid + bias (router TRISC, 4 tiles) | 13.0 | 3.6 |
+| | local top-10 of 128 keys (router BRISC) | 17.6 | 4.6 |
+| | all chips' candidates back (red fabric all-gather, slowest chip) | 21.8 (17.7-25.7) | 4.2 |
+| | merge + route sent / relayed by the lead combine core | 24.8 / 26.4 | 3.0 + 1.6 |
+| experts | experts start -> reads done | 26.5 -> 68.6 | 42.1 (floor 32.6) |
+| | partials sent | 72.8 | 4.2 |
+| tail | combine / acc reduce-scatter | 75.5 / 79.0 | 2.7 / 3.5 |
+| | red s, sq, row-sum stats / stats all-gather / rs + norm | 82.6 / 85.3 / 87.8 | 3.6 / 2.7 / 2.5 |
+| | rn -> relay -> act2 at the streamers / W2s,W_up done / z / CCL | 90.2 / 93.1 / 94.3 / 95.6 | 2.4 / 2.9 / 1.2 / 1.3 |
+
+All streamer weights (gate, down, W1s, W2s|W_up) are read by 18.2 us: the shared/gate DRAM work is inside the head,
+and expert DRAM is idle for 26 us. Experts: the readers wait for ring room 24.9 us, compute waits for weights 9.5 us:
+per expert per worker compute (~3.25 us, 96 bfp8 tiles unpack-bound) equals the per-expert DRAM time (3.26 us), so
+the two do not overlap cleanly. A 65 us program needs: head <= the 17 us of streaming it overlaps, experts
+DRAM-paced (~34-36), tail <= ~14.
+
+Fixes (expected per program; measured below):
+1. 4 expert workers per bank (`NEMO_MOE_EPB=4`, `moe_bank_cores`: streamers then on the free cores nearest their
+   bank): halves compute per worker, expected experts 46 -> ~36 us. Layout: fits at B=1 with the fused-MQA rows;
+   at B=16 no 12-core hub rectangle remains (bank rows hold 4 experts + 4 GDP streamers; rows 2/5/8 are MQA's), so
+   B=16 keeps 2 per bank.
+2. Router K-split (`router_split`: 4 sub-routers per token at B <= 2, 2 at B <= 4): sigmoid and scan on 32 experts
+   each, sub-router 0 merges the TP x NSUB records. Expected head -5.5 us.
+3. Red TRISC (sq as an fp32 CB: one pack format, inits hoisted), combine inits hoisted, route record multicast
+   straight to the experts at B=1. Expected -3 to -4 us.
+4. Program landings + entry handshake for logits/x/cand/routes/acc/stats (L1 contract: -102 KB of residents at B=16).
+
 ### Prefill (v2), block 3, real weights, random u/g, QB2 1x4
 Accuracy against an fp32 torch MoE (same bf16 inputs; "device routing" = the golden uses the device's ids and
 weights, which isolates the arithmetic; "fp32 routing" includes tokens whose top-10 differs from fp32):
