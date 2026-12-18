@@ -85,12 +85,27 @@ ttnn::Tensor slice_write(
     bool rm_only_not_sharded = (input_tensor.layout() == Layout::TILE || output_tensor.layout() == Layout::TILE) &&
                                !can_use_tiled_interleaved &&
                                !(input_tensor.is_sharded() || (output_tensor.is_sharded() && !no_step));
+    // Check the arguments before the layout fallback, so a rejected call never runs on the device.
+    TT_FATAL(!output_tensor.is_sharded(), "Slice Write currently doesn't support sharded output tensors.");
+    const auto& output_logical_shape = output_tensor.logical_shape();
+    for (size_t i = 0; i < ends.size(); ++i) {
+        TT_FATAL(ends[i] >= begins[i], "End {} must be greater than or equal to start {}", ends[i], begins[i]);
+        TT_FATAL(step[i] > 0, "Step must be greater than 0, got {} in dim {}", step[i], i);
+        if (!input_tensor.is_sharded() && !output_tensor.is_sharded() && i < output_logical_shape.rank()) {
+            TT_FATAL(
+                ends[i] <= output_logical_shape[i],
+                "End {} must be less than or equal to output logical shape {} at dim {}",
+                ends[i],
+                output_logical_shape[i],
+                i);
+        }
+    }
+
     ttnn::Tensor input = input_tensor;
     if (rm_only_not_sharded) {
         input = ttnn::to_layout(input_tensor, Layout::ROW_MAJOR);
     }
 
-    TT_FATAL(!output_tensor.is_sharded(), "Slice Write currently doesn't support sharded output tensors.");
     const bool tiled = input.layout() == Layout::TILE;
     bool on_device = input.storage_type() == StorageType::DEVICE;
 
@@ -110,18 +125,7 @@ ttnn::Tensor slice_write(
     padded_shape_vec.reserve(ends.size());
 
     bool empty = false;
-    const auto& output_logical_shape = output_tensor.logical_shape();
     for (size_t i = 0; i < ends.size(); ++i) {
-        TT_FATAL(ends[i] >= begins[i], "End {} must be greater than or equal to start {}", ends[i], begins[i]);
-        TT_FATAL(step[i] > 0, "Step must be greater than 0, got {} in dim {}", step[i], i);
-        if (!input_tensor.is_sharded() && !output_tensor.is_sharded() && i < output_logical_shape.rank()) {
-            TT_FATAL(
-                ends[i] <= output_logical_shape[i],
-                "End {} must be less than or equal to output logical shape {} at dim {}",
-                ends[i],
-                output_logical_shape[i],
-                i);
-        }
         uint32_t offset = step[i] - begins[i] - 1;
         uint32_t dim_size = (ends[i] + offset) / step[i];
         empty |= dim_size == 0;
