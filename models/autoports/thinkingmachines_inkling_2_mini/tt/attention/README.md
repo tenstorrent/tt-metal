@@ -39,3 +39,15 @@ Run the `probe` module with `--sdpa`, `--chunk`, or `--timing` through the job r
 | Decode and 16-row prefill | 2.5 | 0.36 | Initial page reads had a DRAM/L1 alignment mismatch. Matched addresses modulo 64 and passed 10 decode and 20 contiguous cases across visits 0, 5, 18, 23 and 47. Relative gated-context error below 0.0035. |
 | Isolated timing at position 32768 | 0.03 | 0.02 | B1 local/global 63.47/171.90 µs. B16 local/global 224.95/2022.66 µs. Useful KV lower bounds at 512 GB/s were 2.05/65.54 and 32.74/1048.58 µs. |
 | Multi-tile prefill baseline | 0.25 | 0.15 | Ten launches on visits 0 and 5, including 47 rows at 125 and 512 rows at 1015. Maximum row error 0.009532, maximum gain error 0.000197. Local/global 1076/1222 µs at 128, 4593/5165 µs at 512 and 22701/26441 µs at 2048. |
+| Multicast and masked KV tail | 0.10 | 0.09 | At 32768 the same timing cases took 54.93/163.75 µs at B1 and 217.68/2011.74 µs at B16. KV pages were initialized to NaN outside the prefix. |
+| Batch and inactive-row checks | 0.10 | 0.10 | `probe --coverage` passed 40 cases on visits 0 and 5. Every batch size from 1 to 16 was exercised, plus masks with holes and all rows inactive. Maximum relative context error was 0.003723. Inactive rows returned zero and did not modify the ring or KV. |
+
+To multicast barrier releases and gated context in decode, set the writer's `grid.rectangles` to the runtime argument index holding the rectangle count. Packed little-endian x0, y0, x1, y1 bounds must immediately follow. This is `routes + 6` with `front_routes`. Leave this field at zero for the unicast path.
+
+## Parallel prefill
+
+The optional `wide=True` path runs its cache and attention phases in one program across 96 workers. Initially each worker owns an eight-row group from one K or V head. The first four workers snapshot prior raw rows before any ring update. A later group reads its three preceding projected rows from x, including when a group crosses a page. After the second barrier, each worker handles a 32-row query block for one head and streams 128-key pages in order. Each page is shared across 32 queries. Only the pages overlapping the 1024-position relative range require a projected bias. Aligned scratch rows shift this bias to the correct absolute key position for every query. The score, row peak, denominator and context accumulator are FP32. A final RVV step includes the sink before applying the gate.
+
+During a wide call, keep all pages occupied by the input chunk distinct. The local layer also needs all 1023 preceding tokens that exist, with no recycling until the call finishes. A 25-page local pool suffices for an unaligned 2048-row call. The global layer retains its complete prefix.
+
+For extended per-layer tests, run the CPU-only `long_fixture` module with the checkpoint snapshot path. It recomputes 34816 positions using repeated normalized inputs to visits 0 and 5. Run `check_prefill --wide --long` on the device to measure a 4096-token prompt and 2048-token continuations after 4096 and 32768 positions. These tests isolate attention and do not measure model-level KL.

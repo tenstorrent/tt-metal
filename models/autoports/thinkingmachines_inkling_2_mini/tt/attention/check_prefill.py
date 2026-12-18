@@ -86,18 +86,23 @@ def check(mesh, checkpoint, g, visit, start, valid, wide=False):
                 v = ring[:, physical, first : first + 2, (pos % 128) % 3].reshape(-1)
                 ideal = g[key + "_raw"][pos].flatten()
                 assert (v - ideal).norm() / ideal.norm() < 0.005
-    if start == 0:
+    if start % 128 == 0:
         print("traced prefill", visit, start, valid, traced_us(mesh, launch, repeats=8), "us", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wide", action="store_true")
+    parser.add_argument("--long", action="store_true")
     args = parser.parse_args()
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
     root = Path(os.environ["TT_METAL_HOME"])
     ckpt = Checkpoint(next((root.parent / "hf/hub").glob("models--thinkingmachines--Inkling-2-Mini/snapshots/*")))
     directory = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/short"
+    cases = ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048))
+    if args.long:
+        directory = directory.parent / "prefill_34816"
+        cases = ((0, 4096), (4096, 2048), (32768, 2048))
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
@@ -105,7 +110,7 @@ def main():
     try:
         for visit in (0, 5):
             g = torch.load(directory / f"layer_{visit:02d}.pt", weights_only=True)
-            for start, valid in ((0, 128), (125, 47), (1015, 512), (0, 512), (0, 2048)):
+            for start, valid in cases:
                 check(mesh, ckpt, g, visit, start, valid, args.wide)
     finally:
         ttnn.close_mesh_device(mesh)
