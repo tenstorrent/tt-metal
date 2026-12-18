@@ -212,18 +212,26 @@ class Harness:
             if forced:
                 for li in d.moe:
                     d.set_forced(li, routes[li][p : p + 1])
-            if os.environ.get("ACC_POISON") == "1" and p < p0 + 2:  # first steps program by program: NaN check
+            ldump = os.environ.get("ACC_LAYER_DUMP") if p == p0 else None
+            if (os.environ.get("ACC_POISON") == "1" and p < p0 + 2) or ldump:  # program by program: NaN / dump
                 cur = 1
+                hs = {}
                 for k, (name, f) in enumerate(d.prog_a + d.prog_b):
                     if k == len(d.prog_a):
                         self.ttnn_write_emb(d, {0: int(toks[p])})
                     f()
                     h = ttnn.to_torch(d.hx[cur], mesh_composer=ttnn.ConcatMeshToTensor(self.md, dim=0)).float()
+                    hs[name] = (cur, h[[0, 32]].clone())
                     cur ^= 1
+                    if ldump:
+                        continue
                     nan = torch.isnan(h[[0, 32]]).any(-1).tolist()
                     if any(nan):
                         print(f"    pos {p} {name}: NaN in row 0 (chip0, chip1) {nan}", flush=True)
                         break
+                if ldump:  # hx row 0 (both chips) after each program, and which hx buffer it was read from
+                    torch.save(dict(hs=hs, pos=p, names=[n for n, _ in d.prog_a + d.prog_b]), ldump)
+                    print(f"  layer dump at pos {p}: {len(hs)} programs -> {ldump}", flush=True)
             elif self.trace:
                 d.exec_a()
                 self.ttnn_write_emb(d, {0: int(toks[p])})
@@ -524,13 +532,16 @@ def long_main(a, open_q4_mesh):
     rdir = os.path.dirname(a.long)
     ref = torch.load(os.path.join(rdir, f"{name}_decode_logits_fp32.pt"))
     rs = torch.load(os.path.join(rdir, f"{name}_long.pt"))
-    assert int(ref["positions"][0]) == P, (ref["positions"][0], P)
+    assert int(ref["positions"][0]) == P or os.environ.get("ACC_LAYER_DUMP"), (ref["positions"][0], P)
     ref["logits"] = ref["logits"].reshape(len(ref["positions"]), -1)
     steps = min(a.steps or len(ref["positions"]), len(ref["positions"]))
     md = open_q4_mesh((512 if os.environ.get("ACC_TRACE") == "1" else 64) << 20)
     res = {}
     try:
         H = Harness(md, False, None, B=1, nb=(P + steps + 2 * 64) // 64 + 1)
+        if os.environ.get("ACC_LAYER_DUMP"):  # one decode step at P, hx after every program
+            H.run(toks[: P + 2], "free", P, 1)
+            return
         if os.environ.get("ACC_LONG_PROBE") == "1":
             return long_probe(a, H, toks, P, steps, ref, rs)
         lg = H.run(toks[: P + steps + 1], "free", P, steps)
