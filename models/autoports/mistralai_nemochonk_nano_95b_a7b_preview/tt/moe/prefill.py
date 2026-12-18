@@ -304,6 +304,53 @@ W2W = int(os.environ.get("NEMO_MOE_W2W", "2"))  # latent tiles per W2 n-block (2
 
 # L1 contract (doc/DESIGN.md): the decode step's resident buffers own the top 320 KB of every core's L1, so every
 # prefill program's static CBs must fit in tt/gdp/chunked.py l1_cb_budget(mesh) bytes on every core.
+# Explicit matmul program configs (bench_moe_mm, with the decode L1 reserved: the auto configs shrink their blocks once
+# the top 320 KB are taken). T=8192 per chip, auto -> pinned (ms, host-timed incl. dispatch): gate 0.318 -> 0.264,
+# down 0.328 -> 0.264, s1 0.376 -> 0.297 (1D, M over all cores, whole N per core, in0 block 8, out blocks of 4 row
+# tiles); up 0.295 -> 0.261, s2 0.325 -> 0.258 (2D, M over grid rows, N over columns, out blocks of 4 row tiles).
+MM_PIN_MIN_T = 1024
+
+
+def _sub(obh, pn):
+    sw = max(d for d in range(1, 5) if pn % d == 0)
+    sh = max(d for d in range(1, 5) if obh % d == 0 and d * sw <= 4)
+    return sh, sw
+
+
+def mm_cfg(mesh, T, K, N, obh=4):
+    """Program config of [T, K] x [K, N] for T >= MM_PIN_MIN_T (else None: auto). Narrow N (<= 320): 1D over all
+    cores (in1 multicast); wide N: 2D."""
+    if T < MM_PIN_MIN_T:
+        return None
+    g = mesh.compute_with_storage_grid_size()
+    m, k, n = T // 32, K // 32, N // 32
+    bw = max(b for b in (1, 2, 3, 4, 6, 8) if k % b == 0)
+    if N <= 320:
+        pm = -(-m // (g.x * g.y))
+        ob = min(obh, pm)
+        pm = -(-pm // ob) * ob
+        sh, sw = _sub(ob, n)
+        return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=(g.x, g.y), in0_block_w=bw, out_subblock_h=sh, out_subblock_w=sw,
+            out_block_h=ob, out_block_w=n, per_core_M=pm, per_core_N=n, fuse_batch=True, fused_activation=None,
+            mcast_in0=False)
+    nx = min(g.x, n)
+    pn = -(-n // nx)
+    pm = -(-m // g.y)
+    ob = min(obh, pm)
+    pm = -(-pm // ob) * ob
+    sh, sw = _sub(ob, pn)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(nx, g.y), in0_block_w=bw, out_subblock_h=sh, out_subblock_w=sw,
+        per_core_M=pm, per_core_N=pn, transpose_mcast=False, fused_activation=None, out_block_h=ob, out_block_w=pn)
+
+
+def lin(x, wt, dtype, cfg):
+    """ttnn.linear with the pinned program config for this shape (per chip)."""
+    T, K, N = x.shape[-2], x.shape[-1], wt.shape[-1]
+    return ttnn.linear(x, wt, dtype=dtype, compute_kernel_config=cfg, program_config=mm_cfg(x.device(), T, K, N))
+
+
 CB_BYTES = {}  # program name -> static CB bytes per core of the last build (tests print them)
 _BUDGET = {}
 
@@ -598,7 +645,7 @@ def slot_sum(w: MoEWeights, ys, T):
 
 def router_logits(w: MoEWeights, u):
     """fp32 router logits [1,1,T,512], replicated: each chip its 128 experts, then all-gather."""
-    lc = ttnn.linear(u, w.gate_t, dtype=ttnn.float32, compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
+    lc = lin(u, w.gate_t, ttnn.float32, compute_cfg("hifi4", packer_l1_acc=True))
     out = all_gather(lc, dim=3)
     ttnn.deallocate(lc)
     return out
@@ -653,8 +700,7 @@ def latent_x(w: MoEWeights, u):
     """latent x = W_down u [1,1,T,768] bf16, replicated: each chip its 192 columns, then all-gather. With LoFi experts
     the fp32 result is rounded to 1+6 mantissa bits first (exact srcB operand of the experts' first matmul)."""
     lofi = _round_acts(w)
-    xc = ttnn.linear(u, w.down_t, dtype=ttnn.float32 if lofi else ttnn.bfloat16,
-                     compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
+    xc = lin(u, w.down_t, ttnn.float32 if lofi else ttnn.bfloat16, compute_cfg("hifi4", packer_l1_acc=True))
     if lofi:
         xr = ttnn.empty(list(xc.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=w.mesh,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -699,7 +745,7 @@ def moe_prefill(w: MoEWeights, g, u, return_debug=False):
     ttnn.deallocate(acc)
     rn = ttnn.typecast(rn, ttnn.bfloat16) if rn.dtype != ttnn.bfloat16 else rn
     rn_p = ttnn.mesh_partition(rn, dim=3, cluster_axis=1)  # [1,1,T,192]
-    routed = ttnn.linear(rn_p, w.up_t, dtype=ttnn.bfloat16, compute_kernel_config=compute_cfg("hifi4", packer_l1_acc=True))
+    routed = lin(rn_p, w.up_t, ttnn.bfloat16, compute_cfg("hifi4", packer_l1_acc=True))
     ttnn.deallocate(rn_p)
     _mark(mesh, "norm_up")
     sh = shared_expert(w, g)
@@ -721,11 +767,11 @@ def shared_expert(w: MoEWeights, g, fidelity="hifi4", s1=None, s2=None, cfg=None
     hi2 = compute_cfg(fidelity, packer_l1_acc=True) if cfg is None else cfg
     # h in fp32, activation in one SFPU pass with the fp32-accurate tanh (the bf16 ttnn tanh chain biased the output
     # by +0.16%: its polynomial tanh has ~1e-3 relative error, squared by the activation)
-    h = ttnn.linear(g, w.s1_t if s1 is None else s1, dtype=ttnn.float32, compute_kernel_config=hi2)
+    h = lin(g, w.s1_t if s1 is None else s1, ttnn.float32, hi2)
     a = ttnn.empty(list(h.shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=w.mesh,
                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ttnn.generic_op([h, a], round_program(h, a, expert_cores(w.mesh), act=True))
     ttnn.deallocate(h)
-    out = ttnn.linear(a, w.s2_t if s2 is None else s2, dtype=ttnn.bfloat16, compute_kernel_config=hi2)
+    out = lin(a, w.s2_t if s2 is None else s2, ttnn.bfloat16, hi2)
     ttnn.deallocate(a)
     return out
