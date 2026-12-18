@@ -227,6 +227,13 @@ def l1_floor(dev, known_addr):
     return floor
 
 
+def sl_fp32():
+    """O-projection and down-projection output slices (CB_SL) in fp32 instead of bf16: they feed the post-attention
+    and post-feedforward RMS norms, whose output is added to the residual at full weight, so their bf16 rounding was
+    the largest rounding the bf16 CPU simulation did not have (tests/debug_spike.py + local-error attribution)."""
+    return int(os.environ.get("GEMMA4_SL_FP32", "1") == "1")
+
+
 def carry_tiles():
     """Tiles of the next layer's weights a layer's reader prefetches into the ring during its tail (0: off)."""
     return int(
@@ -282,7 +289,8 @@ class DecodeLayerM:
         """Weight ring: as many bfp8 tiles as fit between the static CBs and the lowest L1 buffer (`floor`, from
         l1_floor() when the programs are built), 8 KB spare. Non-ring static CB bytes measured from the clash reports:
         158144 at TH 4, 282560 at TH 16 (linear in TH)."""
-        auto = (floor - 8192 - (116672 + 10368 * self.th)) // 1088 // 8 * 8
+        # fp32 CB_SL (sl_fp32): NSL more bf16-tile-sized pages (512 B per activation row)
+        auto = (floor - 8192 - (116672 + (10368 + 512 * sl_fp32()) * self.th)) // 1088 // 8 * 8
         self.ring_tiles = self.ring_fixed or auto
 
     def wv_tensor(self, w_post_attn, w_post_ff):
@@ -369,6 +377,7 @@ class DecodeLayerM:
             ("rs_mode", int(os.environ.get("GEMMA4_RS_MODE", "0"))),
             ("norm_sfpu", int(os.environ.get("GEMMA4_NORM_SFPU", "1"))),
         ]
+        self._sl_fp32 = sl_fp32() and not x_dbg  # the x_dbg dump copies CB_SL as bf16 pages
         rd, wr, cp = _RA(), _RA(), _RA()
         scalar = f32_bits(L["scalar"])
         for o, c in enumerate(self.cores):
@@ -554,7 +563,7 @@ class DecodeLayerM:
                 self._cbd(CB_ATTN, crs, 256, tensor=b.big),
                 self._cbd(CB_ACT, crs, 8 * ACT_PB, tensor=b.big),
                 self._cbd(CB_QKV, crs, 16),
-                self._cbd(CB_SL, crs, NSL),
+                self._cbd(CB_SL, crs, NSL, dtype=ttnn.float32 if self._sl_fp32 else ttnn.bfloat16),
                 self._cbd(CB_X, crs, NSL, tensor=b.x),
                 self._cbd(CB_H, crs, NSL),
                 self._cbd(CB_SQ, crs, NSL),
