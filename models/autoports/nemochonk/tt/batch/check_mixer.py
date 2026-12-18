@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Independent positions, permuted recurrent lanes and distinct KV pages in one trace."""
+
+import argparse
+from pathlib import Path
+
+import torch
+
+import ttnn
+
+from ...reference.fp32 import Checkpoint, snapshot_path
+from ..attention import Attention, upload
+from ..check_dense import check
+from ..dsa.check import projections
+from ..gdp.cases import fixtures
+from ..mixer import GDP, Mixer
+from ..probe import traced_us
+from .mixer import bind_mixer
+from .wide import Boundary
+
+
+def run(b, ckpt, index, folder, batches):
+    mesh = b.mesh_device
+    sparse = ckpt.config["hybrid_layer_pattern"][index] == "*"
+    layer = Mixer(mesh, ckpt, index, Attention if sparse else GDP, 3 if sparse else 4)
+    gold = torch.load(folder / f"layer_{index:02d}.pt", weights_only=True, mmap=True)
+
+    def w(k):
+        return ckpt(f"layers.{index}.attention." + k)
+
+    pos = torch.tensor([0, 17, 235, 511, *range(119, 131)], dtype=torch.int32)
+    inputs = gold["input"][pos]
+    res = b.alloc(9, inputs)
+    out = b.residuals[1]
+    positions = torch.full((1, 32), -1, dtype=torch.int32)
+    positions[0, :16] = pos
+    places = torch.arange(15, -1, -1, dtype=torch.int32)
+    lanes = torch.zeros((1, 32), dtype=torch.int32)
+    lanes[0, :16] = places
+    if sparse:
+        _, kv, _, ik, _ = projections(gold["attention_input"], w)
+        table = torch.arange(256, dtype=torch.int32).reshape(16, 16).flip(0)
+        layer.stage.cache = (
+            upload(mesh, positions),
+            upload(mesh, table),
+            upload(mesh, kv.repeat(16, 1)),
+            upload(mesh, ik.repeat(16, 1)),
+            32,
+        )
+    else:
+        _, history, state, _, _, _ = fixtures(w, gold["attention_input"], pos.tolist())
+        layer.stage.routing = (upload(mesh, lanes), upload(mesh, positions))
+    for batch in batches:
+        print("testing", index, "batch", batch, flush=True)
+        if not sparse:
+            layer.stage.reset(history.flip(0), state.flip(0))
+        op, x, update = bind_mixer(layer, b, 0, res, out, batch)
+        op()
+        subset = pos[:batch]
+        good = bool(check("normalized", x, gold["attention_input"][subset]))
+        good &= bool(check("update", update, gold["attention_output"][subset]))
+        good &= bool(check("residual", out, gold["post_attention"][subset]))
+        assert good
+        op2, _, _ = bind_mixer(layer, b, 1, res, out, batch)
+        us = traced_us(mesh, lambda: (op(), op2()), group=4) / 2
+        print(f"layer {index} B{batch} {us:.3f} us")
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("folder", type=Path)
+    p.add_argument("--layers", nargs="+", type=int, default=[0, 5, 64, 70])
+    p.add_argument("--batches", nargs="+", type=int, default=[2, 4, 8, 16])
+    a = p.parse_args()
+    torch.set_num_threads(4)
+    ckpt = Checkpoint(snapshot_path())
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=64000000, l1_small_size=24576)
+    try:
+        b = Boundary(mesh)
+        for i in a.layers:
+            run(b, ckpt, i, a.folder, a.batches)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()

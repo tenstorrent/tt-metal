@@ -10,13 +10,17 @@ import torch
 import ttnn
 
 from ...reference.fp32 import Checkpoint, snapshot_path
-from ..attention import upload
 from ..dense import BF16, Wide
 from ..probe import traced_us
 from .check import verify
 from .connection import Exchange
 from .mixer import Sync, allocate
-from .op import dram
+
+
+def upload(mesh, host, sharded=False):
+    mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if sharded else ttnn.ReplicateTensorToMesh(mesh)
+    value = ttnn.from_torch(host.contiguous(), dtype=BF16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mapper)
+    return ttnn.to_device(value, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
 def check(mesh, b, w, gold, rows, timing):
@@ -26,9 +30,13 @@ def check(mesh, b, w, gold, rows, timing):
     update = allocate(mesh, rows, 3072)
     target = gold["attention_output"][:rows]
     # Distinct rank contributions reveal dropped or duplicated sources.
-    partial = dram(mesh, [target * f for f in (0.125, -0.25, 0.5, 0.625)], BF16)
+    partial = upload(mesh, torch.cat([target * f for f in (0.125, -0.25, 0.5, 0.625)]), True)
+    print("uploaded", flush=True)
     op = b.plan(w, res, x, partial, update, out, rows, None, Sync(mesh)).bind([], [])
+    print("launch", flush=True)
     op()
+    ttnn.synchronize_device(mesh)
+    print("synchronized", flush=True)
     good = verify("x", x, [gold["attention_input"][:rows]] * 4, 0.015)
     good &= verify("update", update, [target] * 4, 0.01)
     good &= verify("output", out, [gold["post_attention"][:rows]] * 4, 0.015)
