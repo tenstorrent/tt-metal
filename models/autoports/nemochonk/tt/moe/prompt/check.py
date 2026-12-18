@@ -317,6 +317,7 @@ def main():
     p.add_argument("--block", type=int, nargs="+", choices=range(16), default=[Pipeline.block])
     p.add_argument("--reader-mode", type=int, nargs="+", choices=range(8), default=[Pipeline.reader_mode])
     p.add_argument("--reader-store", type=int, nargs="+", choices=range(4), default=[0])
+    p.add_argument("--early-column", type=int, nargs="+", choices=(0, 1), default=[0])
     p.add_argument("--row-gather", type=int, nargs="+", choices=range(5), default=[0])
     p.add_argument("--slot-reuse", type=int, nargs="+", choices=(0, 128, 256), default=[0])
     p.add_argument("--subpanels", type=int, nargs="+", choices=(0, 1), default=[0])
@@ -394,6 +395,8 @@ def main():
     experiments = controls(a)
     if a.rows is None:
         a.rows = [128] if a.dual or min(a.phases) < 4 else [16, 128]
+    if any(a.early_column) and (a.early_column[0] or a.rows != [4096]):
+        p.error("Start with --early-column 0 for a 4096-row projection control")
     if any(a.lane_plan) and (a.lane_plan[0] or not a.dual or a.balance != [0] or a.rows != [4096]):
         p.error("Use --lane-plan 0 N with --dual --balance 0 --rows 4096")
     if any(a.pack_activation) and (
@@ -514,6 +517,7 @@ def main():
                     lane_pairing,
                     move_readers,
                     fast_dual,
+                    early_column,
                     row_gather,
                     subpanels,
                     fused_mix,
@@ -565,6 +569,7 @@ def main():
                     a.lane_pairing,
                     a.move_readers,
                     a.fast_dual,
+                    a.early_column,
                     a.row_gather,
                     a.subpanels,
                     a.fused_mix,
@@ -572,6 +577,9 @@ def main():
                 ):
                     Prompt.reader_store = reader_store
                     print("reader store", reader_store, flush=True)
+                    Prompt.early_column = bool(early_column)
+                    if any(a.early_column):
+                        print("early column", early_column, flush=True)
                     Prompt.row_gather = row_gather
                     print("row gather", row_gather, flush=True)
                     Prompt.slot_reuse = slot_reuse

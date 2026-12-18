@@ -112,6 +112,21 @@ void kernel_main() {
 #endif
     noc_semaphore_inc(remote(planner, get_semaphore(5)), 1);
     noc_async_atomic_barrier();
+#ifdef NEMO_EARLY_COLUMN
+    // Projection Y has 24 independent 64-byte writers, one per W2
+    // worker. Our own stores have drained. CB27 (alias of CB16) and
+    // CB25/28 (aliases of CB23) are retired on this worker. The route
+    // builder on the other RISC still owns CB22, which we do not use.
+    static_assert(k == 32 && readers == 3 && !MOE_ASSEMBLE_UP && rows == 4096);
+    static_assert(MOE_GROUP == 32 && MOE_LANES == 3 && tile_bytes >= 196608);
+    for (uint32_t part = 0; part < 2; ++part) {
+        uint32_t base = part ? get_write_ptr(23) : tiles + 65536;
+        for (uint32_t r = 0; r < 2048; ++r) {
+            noc_async_read_one_packet(latent.get_noc_addr(2048 * part + r) + slot * 64, base + r * 64, 64);
+        }
+    }
+    noc_async_read_barrier();
+#endif
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
     events::stamp(2);
     if (lane == MOE_LANES) {
@@ -388,6 +403,7 @@ void kernel_main() {
         publish(MOE_ASSEMBLE_UP ? 17 : 4, 0, bank);
     };
     if constexpr (k == producer) {
+#ifndef NEMO_EARLY_COLUMN
         for (uint32_t r = 0; r < rows; ++r) {
 #ifdef MOE_PAYLOAD
             noc_async_read_one_packet(latent.get_noc_addr(r) + (3 * bank + lane) * 64, column_address(r), 64);
@@ -396,6 +412,7 @@ void kernel_main() {
 #endif
         }
         noc_async_read_barrier();
+#endif
 #ifdef MOE_PAYLOAD
 #if NEMO_ROW_GATHER == 4
         noc_semaphore_set(local_column::signal(), 0);
