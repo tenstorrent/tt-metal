@@ -99,12 +99,19 @@ inline u64 from_gap(u64 y, LOCAL u32* cfg) {
 
 // Multiply the 8-bit BF16 significand by the 40-bit significand of
 // log2(e)/T. Shift to Q40 before subtracting the two scaled logits.
+// Only the large-score path needs a left shift. adjusted limits it to seven bits.
+template <bool allow_left_shift = false>
 inline u64 scaled(u32 key, u64 mult, u32 bias) {
     const u32 raw = key ^ ((key & 0x8000) ? 0x8000u : 0xffffu);
     const u32 e = (raw >> 7) & 255u;
     const u32 shift = bias - (e ? e : 1u);
     const u32 m = (raw & 127u) | (e ? 128u : 0u);
-    const u64 value = shift >= 48 ? 0 : (m * mult) >> shift;
+    u64 value = shift >= 48 ? 0 : (m * mult) >> shift;
+    if constexpr (allow_left_shift) {
+        if (e >= bias) {
+            value = (m * mult) << (e - bias);
+        }
+    }
     return raw & 0x8000 ? (0ull - value) : value;
 }
 
@@ -136,8 +143,8 @@ inline u64 adjusted(u32 s, u32 best, LOCAL u32* cfg) {
     const u32 bias = cfg[9];
     const u32 low_exp = ((s & 0x8000) ? s : (s ^ 0xffffu)) >> 7 & 255;
     const u32 high_exp = ((best & 0x8000) ? best : (best ^ 0xffffu)) >> 7 & 255;
-    if (bias > 1 && low_exp < bias && high_exp < bias) {
-        const u64 mult = (static_cast<u64>(cfg[6]) << 32) | cfg[8];
+    const u64 mult = (static_cast<u64>(cfg[6]) << 32) | cfg[8];
+    if (low_exp < bias && high_exp < bias) {
         const u64 gap = scaled(best, mult, bias) - scaled(s, mult, bias);
         if (cfg[3] != 0xff800000) {
             // Compare in Q24 with a guard for rounding of the min-p control.
@@ -149,30 +156,15 @@ inline u64 adjusted(u32 s, u32 best, LOCAL u32* cfg) {
         }
         return from_gap(gap, cfg);
     }
-    if (!admitted(s, best, cfg)) {
+    // At exponent bias + 8 the smallest gap to a distinct BF16 score is
+    // half a significand step. Even with the smallest multiplier (0.5),
+    // this is 0.5 * 2^8 * 0.5 = 64 log2 units. from_gap returns zero at 46.
+    // Below this limit each 48-bit product needs at most seven extra bits.
+    if (low_exp >= bias + 8 || high_exp >= bias + 8 || !admitted(s, best, cfg)) {
         return 0;
     }
-    const float upper = score(best), lower = score(s), inv = as_float(cfg[2]);
-    // The true difference can exceed FLT_MAX even though the scaled
-    // gap is small. Scale the terms first when opposite signs can overflow.
-    float x;
-    if (best >= 0x8000 && s < 0x8000 && (best >= 0xff00 || s < 0x100)) {
-        x = upper * inv - lower * inv;
-    } else {
-        x = (upper - lower) * inv;
-    }
-    // Convert x to log2(exp(x)) in Q24. Clamp before conversion.
-    u32 bits;
-    __builtin_memcpy(&bits, &x, 4);
-    if (bits >= 0x42000000) {
-        return 0;
-    }
-    if (bits < 0x33800000) {
-        return one;
-    }
-    const u32 mantissa = (bits & 0x7fffff) | 0x800000;
-    const u64 product = static_cast<u64>(mantissa) * 24204406u;
-    const u32 y = product >> (150 - (bits >> 23));
-    return from_gap(static_cast<u64>(y) << 16, cfg);
+    // Preserve Q40 even when a common offset makes both scores large.
+    const u64 gap = scaled<true>(best, mult, bias) - scaled<true>(s, mult, bias);
+    return from_gap(gap, cfg);
 }
 }  // namespace radix

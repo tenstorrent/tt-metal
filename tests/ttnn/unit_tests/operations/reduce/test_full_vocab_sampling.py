@@ -129,6 +129,16 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
             x[5, [i, vocab - 1]] = torch.tensor([64.0, 63.75], dtype=torch.bfloat16)
             rows[4], rows[5] = (32, 1, 1, 0), (2, 1, 0.05, 0)
             counters[5] = 2**32 - 1
+            # Adding 63 to both BF16 scores must not move the top-p boundary.
+            # Seed 2 selects the second token if both survive. Exercise the
+            # nearest FP32 cutoff and its neighbors in both sampling programs.
+            cutoff = 0.7523362040519714 + (i - 1) * 2**-24
+            for r, offset in ((22, 0), (23, 63)):
+                x[r, :vocab] = -torch.inf
+                x[r, 0], x[r, vocab - 1] = offset + 1, offset
+                rows[r] = (2 if short else 65, cutoff, 0.9, 0)
+                seeds[r], counters[r] = 2, 0
+                assert _expected(x[r, :vocab], rows[r], _draw(2, 0)) == (vocab - 1 if i == 2 else 0)
             host = ttnn.from_torch(
                 x.view(1, 1, 32, -1),
                 dtype=ttnn.bfloat16,
@@ -167,6 +177,11 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
             if short:
                 with expect_error(ValueError, "Short sampling requires"):
                     state.update(**{**controls, "top_k": [65] * 32})
+            state.update(**controls)
+            sample_full_vocab(logits, state, output_tensor=output)
+            for replica in ttnn.get_device_tensors(output):
+                assert ttnn.to_torch(replica).flatten()[22:24].tolist() == [vocab - 1 if i == 2 else 0] * 2
+            # Replay from the same seed and counter as the eager call.
             state.update(**controls)
             for _ in range(2):
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
