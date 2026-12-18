@@ -104,9 +104,9 @@ ALWI void cp(uint32_t cb, uint32_t tile, uint32_t dst) {
     copy_tile(cb, tile, dst);
 }
 
-ALWI void mm_init(uint32_t in0, uint32_t in1) {
+ALWI void mm_init(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
     reconfig_data_format<SrcOrder::Reverse>(in0, in1);
-    matmul_init(in0, in1);
+    matmul_init(in0, in1, transpose);
 }
 
 ALWI void pack_to(uint32_t dst, uint32_t cb) {
@@ -207,19 +207,13 @@ ALWI void dense_stage() {
     }
     {
         DeviceZoneScopedN("d-sel");
-        // n^T (dst 0) and Vr_vt = Fsel_vt @ n (dst 1, 2) in one pass; then K4_kt = Esel_kt @ n
+        // Vr_vt = Fsel_vt @ n (dst 1, 2); then K4_kt = Esel_kt @ n. n stays for the state update's K3 (k_columns).
         cb_wait_front(cb_n, 1);
         begin();
-        reconfig_data_format_srca(cb_n);
-        transpose_init(cb_n);
-        transpose_tile(cb_n, 0, 0);
         mm_init(cb_cb, cb_n);
         matmul_tiles(cb_cb, cb_n, c_FSEL + 0, 0, 1);
         matmul_tiles(cb_cb, cb_n, c_FSEL + 1, 0, 2);
         to_pack();
-        cb_reserve_back(cb_nt, 1);
-        pack_to(0, cb_nt);
-        cb_push_back(cb_nt, 1);
         cb_reserve_back(cb_v, 2);
         pack_reconfig_data_format(cb_v);
         pack_tile(1, cb_v);
@@ -239,11 +233,25 @@ ALWI void dense_stage() {
         }
         cb_push_back(cb_k4, 4);
         end();
+    }
+}
+
+// K3_kt = n^T @ EselT_kt (columns k0, k1, k2 of chunk kt): only the state update needs it (G = K4 K4^T)
+ALWI void k3_stage() {
+    {
+        cb_wait_front(cb_n, 1);
+        begin();
+        reconfig_data_format_srca(cb_n);
+        transpose_init(cb_n);
+        transpose_tile(cb_n, 0, 0);
+        to_pack();
+        cb_reserve_back(cb_nt, 1);
+        pack_to(0, cb_nt);
+        cb_push_back(cb_nt, 1);
+        end();
         cb_pop_front(cb_n, 1);
     }
     {
-        DeviceZoneScopedN("d-k3");
-        // K3_kt = n^T @ EselT_kt (columns k0, k1, k2 of chunk kt)
         cb_wait_front(cb_nt, 1);
         begin();
         mm_init(cb_nt, cb_cb);
@@ -306,7 +314,6 @@ ALWI void gate_stage() {
 // R = K4 S^T, G = K4 K3, NA, Winv, M, U4 -> cb_u / cb_uc
 ALWI void recurrence_read() {
     cb_wait_front(cb_k4, 4);
-    cb_wait_front(cb_k3, 4);
     cb_wait_front(cb_s, state_tiles);
     cb_wait_front(cb_gb, 4);
     // R = K4 S^T (dst 0, 1); G = K4 K3 (dst 2) -> NA = (G * Lneg) * Br
@@ -317,9 +324,9 @@ ALWI void recurrence_read() {
             matmul_tiles(cb_k4, cb_s, kt, kt * 2 + vt, vt);
         }
     }
-    mm_init(cb_k4, cb_k3);
+    mm_init(cb_k4, cb_k4, 1);  // G = K4 K4^T (rows / cols k0, k1, k2, q'; Lneg keeps the strict lower 3 columns)
     for (uint32_t kt = 0; kt < 4; ++kt) {
-        matmul_tiles(cb_k4, cb_k3, kt, kt, 2);
+        matmul_tiles(cb_k4, cb_k4, kt, kt, 2);
     }
     cp(cb_cb, c_LNEG, 3);
     mul_binary_tile_init();
@@ -492,6 +499,8 @@ ALWI void output_stage() {
 
 // S^T <- g S^T + K3 @ U  -> cb_sn
 ALWI void state_update() {
+    k3_stage();
+    cb_wait_front(cb_k3, 4);
     cb_wait_front(cb_sc, state_tiles);
     cb_wait_front(cb_u, 2);
     cb_reserve_back(cb_sn, state_tiles);
