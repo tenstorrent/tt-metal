@@ -8,17 +8,11 @@ from helpers.llk_params import (
     PERF_RUN_TYPES_QUASAR,
     EltwiseBinaryReuseDestType,
 )
-from helpers.param_config import (
-    parametrize,
-    quasar_dest_sync_modes,
-    runtime,
-    select_perf_tile_sizes,
-)
-from helpers.tile_constants import DEFAULT_TILE_C_DIM, MAX_FACE_R_DIM
+from helpers.param_config import parametrize, quasar_dest_sync_modes, runtime
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
+    BASELINE_TILE_DIMENSIONS,
     REUSE_DEST_FORMATS,
     reuse_dest_input_dimensions,
-    reuse_dest_tile_dimensions,
 )
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
     test_eltwise_binary_reuse_dest_quasar as run_eltwise_binary_reuse_dest,
@@ -26,25 +20,6 @@ from quasar.test_eltwise_binary_reuse_dest_quasar import (
 from quasar.test_eltwise_binary_reuse_dest_quasar import (
     valid_output_dimensions,
 )
-
-
-def _perf_tile_dimensions(formats, math_fidelity, dest_sync):
-    """One tile size per MOP class that the functional sweep runs for this config.
-
-    select_perf_tile_sizes() only matches the (1, 32) representative of the tiny-tile class.
-    HiFi4 sweeps the class with (4, 32) alone, so the class is timed with the functional
-    sweep's own tiny shape (rows below a face, full width) when the representative is absent.
-    """
-    functional = reuse_dest_tile_dimensions(formats, math_fidelity, dest_sync)
-    selected = select_perf_tile_sizes(functional)
-    tiny = [
-        dims
-        for dims in functional
-        if dims[0] < MAX_FACE_R_DIM and dims[1] == DEFAULT_TILE_C_DIM
-    ]
-    if tiny and not any(dims in tiny for dims in selected):
-        selected.append(min(tiny))
-    return selected
 
 
 @pytest.mark.perf
@@ -58,7 +33,8 @@ def _perf_tile_dimensions(formats, math_fidelity, dest_sync):
         EltwiseBinaryReuseDestType.DEST_TO_SRCB,
     ],
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
-    tile_dimensions=runtime(_perf_tile_dimensions),
+    # Perf compares against the 32x32 baseline only; the correctness module owns the shape sweep.
+    tile_dimensions=runtime(lambda: [BASELINE_TILE_DIMENSIONS]),
     input_dimensions=runtime(reuse_dest_input_dimensions),
     output_dimensions=runtime(valid_output_dimensions),
     run_types=PERF_RUN_TYPES_QUASAR,

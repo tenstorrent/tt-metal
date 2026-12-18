@@ -18,7 +18,7 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
-#include "tt_metal/fabric/physical_node_id.hpp"
+#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
 
 namespace tt::tt_metal {
 namespace {

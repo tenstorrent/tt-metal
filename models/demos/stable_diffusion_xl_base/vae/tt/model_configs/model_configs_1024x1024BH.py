@@ -44,11 +44,10 @@ class VAEModelOptimisationsBH(ModelOptimisations1024x1024BH):
             "negative_mask": False,
         }
 
-        # -1: the op picks the block count, raised when that lets each core keep its whole input in L1.
-        self.groupnorm_configs["DRAM_GROUPNORM_AUTO"] = {
+        self.groupnorm_configs["DRAM_GROUPNORM_8"] = {
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
-                "num_out_blocks": -1,
+                "num_out_blocks": 8,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
@@ -59,6 +58,16 @@ class VAEModelOptimisationsBH(ModelOptimisations1024x1024BH):
             "op_config": {
                 "core_grid": ttnn.CoreGrid(y=8, x=8),
                 "num_out_blocks": 12,
+                "inplace": False,
+            },
+            "memory_config": ttnn.DRAM_MEMORY_CONFIG,
+            "negative_mask": False,
+        }
+
+        self.groupnorm_configs["DRAM_GROUPNORM_4"] = {
+            "op_config": {
+                "core_grid": ttnn.CoreGrid(y=8, x=8),
+                "num_out_blocks": 4,
                 "inplace": False,
             },
             "memory_config": ttnn.DRAM_MEMORY_CONFIG,
@@ -173,11 +182,11 @@ class VAEModelOptimisationsBH(ModelOptimisations1024x1024BH):
             return self.groupnorm_configs["DRAM_GROUPNORM_32"]
         elif "down_blocks.1" in module_path:
             if "resnets.0" in module_path and "norm1" in module_path:
-                return self.groupnorm_configs["DRAM_GROUPNORM_AUTO"]
+                return self.groupnorm_configs["DRAM_GROUPNORM_8"]
             else:
                 return self.groupnorm_configs["DRAM_GROUPNORM_12"]
         elif "down_blocks.2" in module_path:
-            return self.groupnorm_configs["DRAM_GROUPNORM_AUTO"]
+            return self.groupnorm_configs["DRAM_GROUPNORM_4"]
         elif "down_blocks.3" in module_path:
             return self.groupnorm_configs["SHARDED_GROUPNORM_NON_INPLACE"]
         else:
@@ -186,7 +195,7 @@ class VAEModelOptimisationsBH(ModelOptimisations1024x1024BH):
             resnet_id = int(parts[parts.index("resnets") + 1])
 
             if block_id == 1:
-                return self.groupnorm_configs["DRAM_GROUPNORM_AUTO"]
+                return self.groupnorm_configs["DRAM_GROUPNORM_4"]
             elif block_id == 2:
                 return self.groupnorm_configs["DRAM_GROUPNORM_12"]
             else:

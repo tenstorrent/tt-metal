@@ -114,7 +114,6 @@ ttnn::operations::moreh::moreh_norm::MorehNormOperation::tensor_return_value_t m
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_norm::MorehNormOperation;
-    operations::check_tensor_on_device(input, "moreh_norm", "input");
 
     auto operation_attributes = OperationType::operation_attributes_t{
         p,

@@ -13,8 +13,6 @@
 #include <array>
 #include <cstdint>
 #include <ostream>
-#include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace tt::tt_fabric {
@@ -54,20 +52,15 @@ public:
 
     RouterChannelLayout get_layout() const;
 
+    void emit_ct_args(std::vector<uint32_t>& ct_args) const override;
+
     /**
-     * Emit the router's channel allocations as named CT args, for the router kernel's channel counts:
-     * - kernel_sender_channels_per_vc: the senders the kernel services in each VC (ACTUAL_VC{v}_SENDER_CHANNELS);
-     *   must equal this allocator's per VC.
-     * - num_kernel_sender_positions: the kernel's sender channel positions (NUM_SENDER_CHANNELS), serviced or not;
-     *   positions past the allocated senders map to an empty entry.
-     * - num_kernel_receiver_channels: the kernel's receiver channels (NUM_RECEIVER_CHANNELS); must equal this
-     *   allocator's.
+     * Emit the complete ChannelAllocations CT arg block including tag, num_entries,
+     * per-channel data, and channel-to-entry index mappings. num_sender_channels is the kernel's sender channel
+     * count; positions past this allocator's channels map to an empty entry.
      */
     void emit_channel_allocations_ct_args(
-        std::unordered_map<std::string, uint32_t>& named_args,
-        const std::array<size_t, builder_config::MAX_NUM_VCS>& kernel_sender_channels_per_vc,
-        size_t num_kernel_sender_positions,
-        size_t num_kernel_receiver_channels) const;
+        std::vector<uint32_t>& ct_args, size_t num_sender_channels, size_t num_used_receiver_channels) const;
 
     /**
      * Get the number of slots for a specific sender channel in a VC.
@@ -201,12 +194,12 @@ private:
         receiver_channels_base_address = {};
 };
 
-// The link peer's receivers as named CT args (no sender entries).
+// The link peer's receivers as a ChannelAllocations CT arg block (no sender entries).
 void emit_peer_receiver_allocations_ct_args(
-    std::unordered_map<std::string, uint32_t>& named_args,
+    std::vector<uint32_t>& ct_args,
     const RouterChannelLayout& peer_layout,
     const FabricStaticSizedChannelsAllocator& local_allocator,
-    size_t num_kernel_receiver_channels);
+    size_t num_receiver_channels);
 
 // Implementation of virtual print method
 inline void FabricStaticSizedChannelsAllocator::print(std::ostream& os) const {

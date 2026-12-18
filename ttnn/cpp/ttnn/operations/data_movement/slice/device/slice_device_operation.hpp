@@ -6,6 +6,7 @@
 
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation_types.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm.hpp"
+#include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_pages.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_sharded.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
@@ -44,7 +45,8 @@ struct SliceDeviceOperation {
         SliceRmShardedProgramFactory,
         SliceRmStrideProgramFactory,
         SliceTileProgramFactory,
-        SliceTileTensorArgsProgramFactory>;
+        SliceTileTensorArgsProgramFactory,
+        SliceRmPagesProgramFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
@@ -73,7 +75,8 @@ SliceDeviceOperation::tensor_return_value_t slice(
     const std::optional<uint32_t>& num_devices = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<Tensor>& preallocated_output = std::nullopt,
-    bool output_mem_config_inherited = false);
+    bool output_mem_config_inherited = false,
+    bool runtime_rows = false);
 
 // Row-major factories retain keyed scalar assignments and refresh only tensor bindings.
 tt::tt_metal::ProgramRunArgs slice_row_major_run_args(const SliceInputs& tensor_args, Tensor& output);

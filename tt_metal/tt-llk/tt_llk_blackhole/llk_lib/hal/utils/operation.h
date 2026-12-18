@@ -70,13 +70,20 @@ inline __attribute__((always_inline)) void run_immediate()
 /**
  * @brief Issue an encoded operation.
  *
- * Issued through the instruction buffer, as production's TT_* macros. The compiler's ttinsn builtin already emits
- * an immediate instruction when the word folds to a constant, so no compile-time check is needed here; one
- * (__builtin_constant_p) kept GCC from hoisting runtime encodings out of unrolled tile loops.
+ * A word known at compile time issues as an immediate instruction; a runtime one is written to the
+ * instruction buffer.
  */
 inline __attribute__((always_inline)) void run(const Operation operation)
 {
-    TT_INSN(operation.word_);
+    const std::uint32_t word = operation.word_;
+    if (__builtin_constant_p(word))
+    {
+        TTI_INSN(word);
+    }
+    else
+    {
+        TT_INSN(word);
+    }
 }
 
 } // namespace hal

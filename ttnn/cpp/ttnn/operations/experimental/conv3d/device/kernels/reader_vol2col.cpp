@@ -16,6 +16,20 @@ uint32_t g_mask_h_start = 0;
 uint32_t g_mask_w_start = 0;
 }  // namespace
 
+// The input's spatial size and the halo section bases that follow from it. Compile-time constants by
+// default; with runtime_shape they come from common runtime args, so one program serves every size.
+struct InputGeometry {
+    uint32_t T_in;
+    uint32_t H_in;
+    uint32_t W_in;
+    uint32_t H_in_W_in;
+    uint32_t halo_h_total;
+    uint32_t halo_htop_base;
+    uint32_t halo_hbot_base;
+    uint32_t halo_wleft_base;
+    uint32_t halo_wright_base;
+};
+
 // Pre-zero CB pages so tile-alignment padding is zero.
 template <uint32_t padded_page_bytes, typename Dst>
 FORCE_INLINE void pre_zero_pages(Noc noc, const Dst& dst, uint32_t offset, uint32_t num_pages) {
@@ -329,29 +343,21 @@ template <
     bool is_padding_zeros,
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
-    uint32_t T_in,
-    uint32_t H_in,
-    uint32_t W_in,
-    uint32_t H_in_W_in,
     uint32_t in_row_size_bytes,
     bool check_padding,
     uint32_t N_TRIDS,
     bool EnableDramReadStaging,
     uint32_t dram_read_alignment,
     bool halo_mode,
-    uint32_t halo_h_total,
     uint32_t halo_padding_h,
     uint32_t halo_padding_w,
-    uint32_t halo_htop_base,
-    uint32_t halo_hbot_base,
-    uint32_t halo_wleft_base,
-    uint32_t halo_wright_base,
     bool mask_mode,
     uint32_t logical_h_mask,
     uint32_t logical_w_mask,
     typename Reader,
     typename HaloReader>
 void gather_rows_to_shard(
+    const InputGeometry& geometry,
     Noc noc,
     const Reader& in_reader,
     const HaloReader& halo_reader,
@@ -368,6 +374,15 @@ void gather_rows_to_shard(
     int32_t w_shard_start,
     uint32_t w_col_start,
     uint32_t w_count) {
+    const uint32_t T_in = geometry.T_in;
+    const uint32_t H_in = geometry.H_in;
+    const uint32_t W_in = geometry.W_in;
+    const uint32_t H_in_W_in = geometry.H_in_W_in;
+    [[maybe_unused]] const uint32_t halo_h_total = geometry.halo_h_total;
+    [[maybe_unused]] const uint32_t halo_htop_base = geometry.halo_htop_base;
+    [[maybe_unused]] const uint32_t halo_hbot_base = geometry.halo_hbot_base;
+    [[maybe_unused]] const uint32_t halo_wleft_base = geometry.halo_wleft_base;
+    [[maybe_unused]] const uint32_t halo_wright_base = geometry.halo_wright_base;
     // N_TRIDS == 0 is a compile-time sentinel: the host-side classifier disabled the trid
     // ring for this shape (compute-bound or scratch-backed reader mode — see
     // conv3d_program_factory.cpp).  In that case all ring code is constexpr-elided and the
@@ -583,11 +598,10 @@ template <
     uint32_t C_in_block_bytes,
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
-    uint32_t W_in,
-    uint32_t H_in_W_in,
     uint32_t GatherTrids,
     typename Reader>
 void gather_rows_to_shard_coalesced(
+    const InputGeometry& geometry,
     Noc noc,
     const Reader& in_reader,
     const experimental::CB& shard_cb,
@@ -604,6 +618,8 @@ void gather_rows_to_shard_coalesced(
     uint32_t w_col_start,
     uint32_t w_count,
     uint32_t scratch_rows) {
+    const uint32_t W_in = geometry.W_in;
+    const uint32_t H_in_W_in = geometry.H_in_W_in;
     static_assert(Reader::DSpec::is_interleaved && Reader::DSpec::is_dram);
     static_assert(GatherTrids == 0, "Coalesced shard reads require gather trid ring disabled");
     ASSERT(c_in_offset_bytes == 0);
@@ -683,29 +699,21 @@ template <
     bool is_padding_zeros,
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
-    uint32_t T_in,
-    uint32_t H_in,
-    uint32_t W_in,
-    uint32_t H_in_W_in,
     uint32_t in_row_size_bytes,
     uint32_t GatherTrids,
     bool EnableCoalescedShardReads,
     bool EnableDramReadStaging,
     uint32_t dram_read_alignment,
     bool halo_mode,
-    uint32_t halo_h_total,
     uint32_t halo_padding_h,
     uint32_t halo_padding_w,
-    uint32_t halo_htop_base,
-    uint32_t halo_hbot_base,
-    uint32_t halo_wleft_base,
-    uint32_t halo_wright_base,
     bool mask_mode,
     uint32_t logical_h_mask,
     uint32_t logical_w_mask,
     typename Reader,
     typename HaloReader>
 void gather_rows_to_shard_selected(
+    const InputGeometry& geometry,
     Noc noc,
     const Reader& in_reader,
     const HaloReader& halo_reader,
@@ -734,9 +742,8 @@ void gather_rows_to_shard_selected(
                 C_in_block_bytes,
                 H_shard_max_W_shard_max,
                 W_shard_max,
-                W_in,
-                H_in_W_in,
                 GatherTrids>(
+                geometry,
                 noc,
                 in_reader,
                 shard_cb,
@@ -767,26 +774,18 @@ void gather_rows_to_shard_selected(
             is_padding_zeros,
             H_shard_max_W_shard_max,
             W_shard_max,
-            T_in,
-            H_in,
-            W_in,
-            H_in_W_in,
             in_row_size_bytes,
             decltype(check_padding_v)::value,
             GatherTrids,
             EnableDramReadStaging,
             dram_read_alignment,
             halo_mode,
-            halo_h_total,
             halo_padding_h,
             halo_padding_w,
-            halo_htop_base,
-            halo_hbot_base,
-            halo_wleft_base,
-            halo_wright_base,
             mask_mode,
             logical_h_mask,
             logical_w_mask>(
+            geometry,
             noc,
             in_reader,
             halo_reader,
@@ -814,9 +813,12 @@ void gather_rows_to_shard_selected(
 void kernel_main() {
     constexpr uint32_t cb_vol2col = get_compile_time_arg_val(0);
     constexpr uint32_t N = get_compile_time_arg_val(1);
-    constexpr uint32_t T_in = get_compile_time_arg_val(2);
-    constexpr uint32_t H_in = get_compile_time_arg_val(3);
-    constexpr uint32_t W_in = get_compile_time_arg_val(4);
+    // With runtime_shape the input's spatial size comes from common runtime args and its
+    // compile-time args are 0.
+    constexpr bool runtime_shape = get_named_compile_time_arg_val("runtime_shape") != 0;
+    const uint32_t T_in = runtime_shape ? get_common_arg_val<uint32_t>(0) : get_compile_time_arg_val(2);
+    const uint32_t H_in = runtime_shape ? get_common_arg_val<uint32_t>(1) : get_compile_time_arg_val(3);
+    const uint32_t W_in = runtime_shape ? get_common_arg_val<uint32_t>(2) : get_compile_time_arg_val(4);
     constexpr uint32_t C_in = get_compile_time_arg_val(5);
     constexpr uint32_t T_out = get_compile_time_arg_val(6);
     constexpr uint32_t H_out = get_compile_time_arg_val(7);
@@ -912,18 +914,26 @@ void kernel_main() {
     }
 
     // Compact halo section bases (pages), layout [H-top | H-bot | W-left | W-right]
-    constexpr uint32_t halo_outer = N * T_in;
-    constexpr uint32_t halo_h_total = H_in + 2 * padding_h;
-    constexpr uint32_t halo_htop_base = 0;
-    constexpr uint32_t halo_hbot_base = halo_outer * padding_h * W_in;
-    constexpr uint32_t halo_wleft_base = 2 * halo_outer * padding_h * W_in;
-    constexpr uint32_t halo_wright_base = halo_wleft_base + halo_outer * padding_w * halo_h_total;
+    const uint32_t halo_outer = N * T_in;
+    const uint32_t halo_h_total = H_in + 2 * padding_h;
+    const uint32_t halo_hbot_base = halo_outer * padding_h * W_in;
+    const uint32_t halo_wleft_base = 2 * halo_outer * padding_h * W_in;
+    const InputGeometry geometry{
+        .T_in = T_in,
+        .H_in = H_in,
+        .W_in = W_in,
+        .H_in_W_in = H_in * W_in,
+        .halo_h_total = halo_h_total,
+        .halo_htop_base = 0,
+        .halo_hbot_base = halo_hbot_base,
+        .halo_wleft_base = halo_wleft_base,
+        .halo_wright_base = halo_wleft_base + halo_outer * padding_w * halo_h_total};
 
     Noc noc;
 
     constexpr uint32_t num_patches = T_block_size * H_block_size * W_block_size;
-    constexpr uint32_t H_in_W_in = H_in * W_in;
-    constexpr uint32_t T_in_H_in_W_in = T_in * H_in * W_in;
+    const uint32_t H_in_W_in = geometry.H_in_W_in;
+    const uint32_t T_in_H_in_W_in = T_in * H_in_W_in;
 
     // L1 prefetch: enabled when the host allocated a shard buffer (T_shard_max > 0).
     // The host decides based on kernel size, dilation, and L1 budget.
@@ -1033,26 +1043,18 @@ void kernel_main() {
                                         is_padding_zeros,
                                         H_shard_max_W_shard_max,
                                         W_shard_max,
-                                        T_in,
-                                        H_in,
-                                        W_in,
-                                        H_in_W_in,
                                         in_row_size_bytes,
                                         gather_trids,
                                         enable_coalesced_shard_reads,
                                         enable_dram_read_staging,
                                         dram_read_alignment,
                                         halo_mode,
-                                        halo_h_total,
                                         padding_h,
                                         padding_w,
-                                        halo_htop_base,
-                                        halo_hbot_base,
-                                        halo_wleft_base,
-                                        halo_wright_base,
                                         mask_mode,
                                         logical_h_mask,
                                         logical_w_mask>(
+                                        geometry,
                                         noc,
                                         in_reader,
                                         halo_reader,
@@ -1092,26 +1094,18 @@ void kernel_main() {
                                                 is_padding_zeros,
                                                 H_shard_max_W_shard_max,
                                                 W_shard_max,
-                                                T_in,
-                                                H_in,
-                                                W_in,
-                                                H_in_W_in,
                                                 in_row_size_bytes,
                                                 gather_trids,
                                                 enable_coalesced_shard_reads,
                                                 enable_dram_read_staging,
                                                 dram_read_alignment,
                                                 halo_mode,
-                                                halo_h_total,
                                                 padding_h,
                                                 padding_w,
-                                                halo_htop_base,
-                                                halo_hbot_base,
-                                                halo_wleft_base,
-                                                halo_wright_base,
                                                 mask_mode,
                                                 logical_h_mask,
                                                 logical_w_mask>(
+                                                geometry,
                                                 noc,
                                                 in_reader,
                                                 halo_reader,

@@ -4,7 +4,8 @@
 
 // Metal 2.0 fork of writer_unary_interleaved_start_id.cpp (reduction op copy). Identical dataflow; the
 // output CB index → dfb:: binding, the destination TensorAccessor → tensor:: binding (dst_addr runtime
-// arg gone), count/start → named RTAs. OUT_SHARDED / BACKWARDS defines preserved.
+// arg gone), count/start → named RTAs. OUT_SHARDED / BACKWARDS defines preserved. The legacy copy is
+// retained for not-yet-ported reduce factories.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"

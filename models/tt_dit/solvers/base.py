@@ -61,13 +61,18 @@ class Solver(ABC):
         """
 
     @abstractmethod
-    def step(self, *, step: int, latent: ttnn.Tensor, velocity_pred: ttnn.Tensor) -> ttnn.Tensor:
+    def step(
+        self, *, step: int, latent: ttnn.Tensor, velocity_pred: ttnn.Tensor, persistent: bool = True
+    ) -> ttnn.Tensor:
         """Advance the latent one step toward the clean data.
 
         Args:
             step: Current step index into the sigmas/alphas schedule.
             latent: Noisy latent at the current step.
             velocity_pred: Predicted velocity at the current step.
+            persistent: Keep the state between steps in buffers that outlive the run, one set per
+                latent shape, as a trace needs. Without it the state is the run's own tensors, so a
+                run at a new shape compiles no copies and leaves nothing allocated.
 
         Returns:
             The predicted latent at the next step.

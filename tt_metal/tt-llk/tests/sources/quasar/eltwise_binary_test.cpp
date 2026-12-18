@@ -34,14 +34,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_A                       = params.buffer_A;
     const Operand& buffer_B                       = params.buffer_B;
 #endif
-    // add_tiles / mul_tiles unpack one tile per call; INPUT / OUTPUT is 1 except for acc_to_dest.
-    const std::uint32_t num_tiles_per_call = ACC_TO_DEST ? 1 : INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
+    // acc_to_dest folds num_tiles_per_accum input tiles into one dest tile; unpack them in one call.
+    const std::uint32_t num_tiles_per_accum = INPUT_NUM_TILES_IN_BLOCK / OUTPUT_NUM_TILES_IN_BLOCK;
 
     {
         START_PERF_MEASURE("INIT")
@@ -53,7 +54,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
-        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_call);
+        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape, num_tiles_per_accum);
         PROFILER_SYNC();
     }
     {
@@ -69,8 +70,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // One call per input tile, acc_to_dest included.
-                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_call)
+                // Accumulation cases unpack two tiles per MOP, exercising per-tile counter resets.
+                for (std::uint32_t i = 0; i < TILE_CNT; i += num_tiles_per_accum)
                 {
                     _llk_unpack_binary_operands_(i, i, tensor_shape);
                 }
@@ -104,6 +105,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT                  = params.TILE_CNT;
     const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
@@ -175,6 +177,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS                = params.NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res                     = params.buffer_Res;

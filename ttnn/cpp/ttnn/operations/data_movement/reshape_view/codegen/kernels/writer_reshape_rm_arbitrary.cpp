@@ -3,23 +3,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
-#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t start_unit = get_arg(args::start_unit);
-    const uint32_t num_units = get_arg(args::num_units);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t start_unit = get_arg_val<uint32_t>(0);
+    const uint32_t num_units = get_arg_val<uint32_t>(1);
 
-    constexpr uint32_t new_stick_bytes = get_arg(args::new_stick_bytes);
-    constexpr uint32_t slab_bytes = get_arg(args::slab_bytes);
-    constexpr uint32_t slot_bytes = get_arg(args::slot_bytes);
-    constexpr uint32_t slabs_per_stick = get_arg(args::slabs_per_stick);
-    constexpr uint32_t batch = get_arg(args::batch);
+    constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
+    constexpr uint32_t new_stick_bytes = get_named_compile_time_arg_val("new_stick_bytes");
+    constexpr uint32_t new_page_bytes = get_named_compile_time_arg_val("new_page_bytes");
+    constexpr uint32_t slab_bytes = get_named_compile_time_arg_val("slab_bytes");
+    constexpr uint32_t slot_bytes = get_named_compile_time_arg_val("slot_bytes");
+    constexpr uint32_t slabs_per_stick = get_named_compile_time_arg_val("slabs_per_stick");
+    constexpr uint32_t batch = get_named_compile_time_arg_val("batch");
+    constexpr auto dst_args = TensorAccessorArgs<0>();
 
-    const auto destination = TensorAccessor(tensor::dst);
+    const auto destination = TensorAccessor(dst_args, dst_addr, new_page_bytes);
     Noc noc;
-    DataflowBuffer out_buffer(dfb::in);
+    CircularBuffer out_buffer(cb_out);
 
     uint32_t unit = start_unit;
     uint32_t units_left = num_units;

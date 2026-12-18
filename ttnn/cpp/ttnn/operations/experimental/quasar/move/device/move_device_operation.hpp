@@ -51,6 +51,5 @@ ttnn::prim::qsr::MoveDeviceOperation::tensor_return_value_t move(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const ttnn::prim::qsr::MoveOpParallelizationStrategy& move_op_parallelization_strategy,
-    bool src_and_dst_overlap = false);
+    const ttnn::prim::qsr::MoveOpParallelizationStrategy& move_op_parallelization_strategy);
 }  // namespace ttnn::prim::qsr

@@ -18,3 +18,7 @@ target_link_libraries(
         TT::Metalium::HostDevCommon
         yaml-cpp::yaml-cpp
 )
+
+if(ENABLE_FAKE_KERNELS_TARGET)
+    add_subdirectory(fake_kernels_target)
+endif()

@@ -4,6 +4,8 @@
 
 from typing import TYPE_CHECKING
 
+from fuser.operand import Operand
+from helpers.format_config import DataFormat
 from helpers.golden_generators import PackGolden
 from helpers.llk_params import DestSync, PerfRunType
 
@@ -14,27 +16,29 @@ if TYPE_CHECKING:
 
 
 def hw_configure_pack(
-    config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
+    output: Operand,
+    dest_acc: str,
+    pack_src: DataFormat,
+    pack_dst: DataFormat,
+    pack_mode: str = "PackMode::Default",
 ) -> str:
-    pack_src = node.pack_src_format
-    dest_acc = config.dest_acc.cpp_enum_value
     return f"_llk_pack_hw_configure_<p_pacr::PACK0, {dest_acc}>(static_cast<DataFormat>({pack_src.cpp_underlying_value}), ReluConfig::from_packed(0));\n"
 
 
 def configure_pack(
-    config: "GlobalConfig", node: "PackNode", previous: "PackNode"
+    output: Operand,
+    dest_acc: str,
+    pack_src: DataFormat,
+    pack_dst: DataFormat,
 ) -> str:
-    if not node.pack_changed(previous):
-        return ""
-    pack_src, pack_dst = node.pack_src_format, node.pack_dst_format
-    return f"_llk_pack_reconfig_data_format_<p_pacr::PACK0>({pack_src.cpp_underlying_value}, {pack_dst.cpp_underlying_value});\n"
+    return f"_llk_pack_hw_configure_<p_pacr::PACK0, {dest_acc}>(static_cast<DataFormat>({pack_src.cpp_underlying_value}), ReluConfig::from_packed(0));\n"
 
 
 def relu_config(
     config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
 ) -> str:
     dest_acc = config.dest_acc.cpp_enum_value
-    pack_src_format = node.pack_src_format
+    pack_src_format = config.sentinel._pack_src
 
     relu_config_val = PackGolden.generate_relu_config(
         node.pack_relu, node.relu_threshold, pack_src_format

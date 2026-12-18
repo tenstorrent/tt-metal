@@ -61,6 +61,7 @@ file(
     transpose/device/kernels/*.cpp
     untilize/device/kernels/*.cpp
     untilize/codegen/kernels/*.cpp
+    untilize/codegen/kernels/*.h
     untilize_with_unpadding/device/kernels/*.cpp
 )
 target_sources(
@@ -78,6 +79,9 @@ target_sources(
             # Existing explicit kernel entries
             reshape_view/device/device/dataflow/reader_reshape_tiled.cpp
             reshape_view/device/device/dataflow/writer_reshape_tiled.cpp
+            reshape_view/device/device/dataflow/reader_reshape_tiled_rows.cpp
+            reshape_view/device/device/dataflow/writer_reshape_tiled_rows.cpp
+            reshape_view/device/device/dataflow/reshape_tiled_rows.hpp
             reshape_view/device/device/rm_reshape_interleaved.cpp
             reshape_view/device/hostdevcommon/common.hpp
             tilize/device/kernels/dataflow/reader_unary_stick_layout_split_rows_singlecore.cpp
@@ -112,11 +116,14 @@ target_sources(
             concat/device/concat_device_operation.hpp
             concat/device/concat_device_operation_types.hpp
             concat/device/concat_program_factory.hpp
+            concat/device/concat_s2i_program_factory.hpp
             concat/device/concat_s2s_multi_program_factory.hpp
             concat/device/concat_block_sharded_program_factory.hpp
             concat/device/concat_s2s_rm_program_factory.hpp
             concat/device/concat_s2s_tiled_program_factory.hpp
             concat/device/concat_tiled_unaligned_program_factory.hpp
+            concat/device/concat_tiled_row_shift_program_factory.hpp
+            concat/device/concat_rm_flat_program_factory.hpp
             # copy/
             copy/copy_nanobind.hpp
             # data_movement nanobind
@@ -161,7 +168,6 @@ target_sources(
             # move/
             move/move.hpp
             move/move_nanobind.hpp
-            move/device/move_bank_split_program_factory.hpp
             move/device/move_device_operation_types.hpp
             move/device/move_overlap_program_factory.hpp
             move/device/move_program_factory.hpp
@@ -258,6 +264,7 @@ target_sources(
             slice/device/slice_device_operation.hpp
             slice/device/slice_device_operation_types.hpp
             slice/device/slice_program_factory_rm.hpp
+            slice/device/slice_program_factory_rm_pages.hpp
             slice/device/slice_program_factory_rm_sharded.hpp
             slice/device/slice_program_factory_rm_stride.hpp
             slice/device/slice_program_factory_tile.hpp

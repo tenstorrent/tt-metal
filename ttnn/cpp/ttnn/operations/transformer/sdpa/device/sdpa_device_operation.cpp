@@ -10,6 +10,7 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/device.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 using namespace tt::tt_metal;
 
@@ -31,6 +32,25 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             !tensors.page_table.has_value() && !attrs.chunk_start_idx.has_value() &&
                 !tensors.chunk_start_idx_tensor.has_value(),
             "output_concat_heads is supported for the plain (non-chunked, non-paged) SDPA only");
+    }
+    if (attrs.runtime_seq_len) {
+        // Bidirectional windows are allowed: the kernels take the window bounds from cu_window_seqlens and
+        // every length from the common runtime args.
+        TT_FATAL(
+            !attrs.is_causal && !use_mla && !attrs.sliding_window_size.has_value() &&
+                attrs.windowed_mode != WindowedMode::Causal && !attrs.output_concat_heads &&
+                !attrs.output_mem_config.is_sharded(),
+            "runtime_seq_len supports non-causal, non-MLA SDPA without a sliding window, causal windows, "
+            "output_concat_heads or a sharded output only");
+        TT_FATAL(
+            !tensors.attn_mask.has_value() && !tensors.attn_mask_block_map.has_value() &&
+                !tensors.page_table.has_value() && !attrs.chunk_start_idx.has_value() &&
+                !tensors.chunk_start_idx_tensor.has_value() && !tensors.attention_sink.has_value(),
+            "runtime_seq_len supports SDPA without a mask, a mask block map, paging, chunks or an attention sink "
+            "only");
+        TT_FATAL(
+            ttnn::get_fp32_dest_acc_en(attrs.compute_kernel_config),
+            "runtime_seq_len supports the standard compute path only, which fp32_dest_acc_en=True selects");
     }
 
     const Tensor& q = tensors.q;
@@ -525,11 +545,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
         // offset >= 0, so it is checked in both offset forms.
         const auto q_rows = static_cast<uint32_t>(q.logical_shape()[-2]);
         const auto k_rows = static_cast<uint32_t>(k.logical_shape()[-2]);
-        TT_FATAL(
-            q_rows <= k_rows,
-            "windowed Q shard has {} rows, more than the K sequence length {}.",
-            q_rows,
-            k_rows);
+        TT_FATAL(q_rows <= k_rows, "windowed Q shard has {} rows, more than the K sequence length {}.", q_rows, k_rows);
         if (!tensors.windowed_q_token_offset_tensor.has_value()) {
             // Scalar form. (When the tensor is supplied it overrides the scalar on device, and its
             // per-device values cannot be validated here without a readback -- tile alignment and
@@ -590,6 +606,49 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
     for (const auto* tensor : {&q, &k, &v}) {
         validate_padding(*tensor);
     }
+}
+
+SDPAOperation::program_factory_t SDPAOperation::select_program_factory(
+    const SDPAParams& attrs, const SDPAInputs& /*tensors*/) {
+    if (attrs.runtime_seq_len) {
+        return SDPARuntimeSeqLenFactory{};
+    }
+    return SDPAProgramFactory{};
+}
+
+ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, const SDPAInputs& tensors) {
+    const auto factory = select_program_factory(attrs, tensors);
+    if (attrs.runtime_seq_len) {
+        // The kernels and runtime args take the sequence lengths (dim 2 of q, k
+        // and v) at run time; only the Q buffer factor, which sizes a circular
+        // buffer, follows them into the program. validate_on_program_cache_miss
+        // allows no other tensor under the flag but the window tensors, which
+        // is why the key can leave the others out: it also runs on every hit.
+        // The window count is a runtime arg, so cu_window_seqlens is keyed
+        // without its length.
+        using ttnn::operations::common::hash_spec_without_rows;
+        const auto window_tensor_key = [](const std::optional<Tensor>& t) -> ttsl::hash::hash_t {
+            if (!t.has_value()) {
+                return 0;
+            }
+            const auto& layout = t->tensor_spec().tensor_layout();
+            return ttsl::hash::hash_objects_with_default_seed(
+                layout.get_data_type(),
+                layout.get_page_config(),
+                layout.get_memory_config(),
+                t->logical_shape().rank());
+        };
+        return tt::tt_metal::operation::hash_operation<SDPAOperation>(
+            attrs,
+            factory.index(),
+            sdpa_q_buffer_factor(attrs, tensors),
+            hash_spec_without_rows(tensors.q),
+            hash_spec_without_rows(tensors.k),
+            hash_spec_without_rows(tensors.v),
+            window_tensor_key(tensors.cu_window_seqlens),
+            window_tensor_key(tensors.windowed_q_token_offset_tensor));
+    }
+    return tt::tt_metal::operation::hash_operation<SDPAOperation>(attrs, tensors, factory.index());
 }
 
 SDPAOperation::spec_return_value_t SDPAOperation::compute_output_specs(
@@ -714,7 +773,8 @@ Tensor sdpa(
     const std::optional<Tensor>& windowed_q_token_offset_tensor,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
     bool output_concat_heads,
-    const std::optional<Tensor>& attn_mask_block_map) {
+    const std::optional<Tensor>& attn_mask_block_map,
+    bool runtime_seq_len) {
     using OperationType = ttnn::prim::SDPAOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
@@ -735,6 +795,7 @@ Tensor sdpa(
             .paged_cache_geometry =
                 paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
             .output_concat_heads = output_concat_heads,
+            .runtime_seq_len = runtime_seq_len,
         },
         OperationType::tensor_args_t{
             .q = input_tensor_q,

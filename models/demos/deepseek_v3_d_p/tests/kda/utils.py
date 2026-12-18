@@ -34,8 +34,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import (
     kda_state_dict_sha256,
     load_kda_layer_state_dict,
 )
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, encode_tail
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_accurate, decode_tail, encode_tail
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
     device_mismatch_marker,
     marker_chips,
@@ -365,6 +364,22 @@ class LayerNrmseThresholds:
     convolution: float
 
 
+def compare_cpu_device(
+    name: str,
+    expected: torch.Tensor,
+    actual: torch.Tensor,
+    *,
+    pcc_threshold: float,
+    nrmse_threshold: float | None,
+) -> tuple[float, list[str]]:
+    """Run the shared accuracy contract without hiding later tensor results."""
+    try:
+        pcc = assert_accurate(expected, actual, name=name, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse_threshold)
+    except AssertionError as error:
+        return float("nan"), [str(error)]
+    return pcc, []
+
+
 def check_kimi_k3_accuracy(
     name: str,
     case: KimiK3TestCase,
@@ -379,8 +394,8 @@ def check_kimi_k3_accuracy(
     pcc_threshold: float,
     nrmse: LayerNrmseThresholds,
     valid_length: int | None = None,
-) -> None:
-    """Reconstruct an SP/TP K3 result and run the shared accuracy contract on every endpoint, reporting every failure.
+) -> dict[str, float]:
+    """Reconstruct an SP/TP K3 result and run the shared accuracy contract on every endpoint.
 
     ``valid_length`` restricts the output to rows before an ``actual_end``; padded rows
     are unspecified. Input rows must be in natural order (``actual_start`` of zero).
@@ -402,15 +417,10 @@ def check_kimi_k3_accuracy(
     golden_convolution = torch.cat(
         (golden_state.q_convolution, golden_state.k_convolution, golden_state.v_convolution), dim=-1
     ).to(torch.bfloat16)
-    failures = list(
-        measure_accuracy(
-            golden_output,
-            actual_output,
-            name=f"{name} output",
-            pcc_threshold=pcc_threshold,
-            nrmse_threshold=nrmse.output,
-        ).failures
+    output_pcc, failures = compare_cpu_device(
+        f"{name} output", golden_output, actual_output, pcc_threshold=pcc_threshold, nrmse_threshold=nrmse.output
     )
+    pcc = {"output": output_pcc}
     for sp_rank in range(sp_size):
         actual_recurrent = reconstruct_state_at_sp_rank(
             state.recurrent, mesh_device, sequence_parallel_axis, tensor_parallel_axis, sp_rank
@@ -424,21 +434,26 @@ def check_kimi_k3_accuracy(
             case.config,
             page_channels,
         )
-        failures += measure_accuracy(
+        recurrent_pcc, recurrent_failures = compare_cpu_device(
+            f"{name} sp_rank={sp_rank} recurrent state",
             golden_state.recurrent,
             actual_recurrent,
-            name=f"{name} sp_rank={sp_rank} recurrent state",
             pcc_threshold=pcc_threshold,
             nrmse_threshold=nrmse.recurrent,
-        ).failures
-        failures += measure_accuracy(
+        )
+        pcc[f"sp_rank_{sp_rank}_recurrent"] = recurrent_pcc
+        failures.extend(recurrent_failures)
+        convolution_pcc, convolution_failures = compare_cpu_device(
+            f"{name} sp_rank={sp_rank} convolution state",
             golden_convolution,
             actual_convolution,
-            name=f"{name} sp_rank={sp_rank} convolution state",
             pcc_threshold=pcc_threshold,
             nrmse_threshold=nrmse.convolution,
-        ).failures
+        )
+        pcc[f"sp_rank_{sp_rank}_convolution"] = convolution_pcc
+        failures.extend(convolution_failures)
     assert not failures, "\n".join(failures)
+    return pcc
 
 
 def _kda_config_from_kimi_k3_constants() -> KDAConfig:

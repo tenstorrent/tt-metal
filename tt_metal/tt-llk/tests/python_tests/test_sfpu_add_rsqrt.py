@@ -153,7 +153,6 @@ def _build_add_rsqrt(
         test_name="sources/sfpu_add_rsqrt_test.cpp",
         formats=formats,
         templates=[
-            LOOP_FACTOR(1),
             APPROX_MODE(approx),
             SFPU_FAST_APPROX(fast_approx),
             SFPU_TYPED_BF16_STORE(typed_bf16_store),
@@ -161,7 +160,7 @@ def _build_add_rsqrt(
             SFPU_UNARY_SCALAR(fp32_bits(addend)),
             VECTOR_MODE(VectorMode.RC),
         ],
-        runtimes=[],
+        runtimes=[LOOP_FACTOR(1)],
         variant_stimuli=StimuliConfig(
             src_A.flatten(),
             formats.input_format,

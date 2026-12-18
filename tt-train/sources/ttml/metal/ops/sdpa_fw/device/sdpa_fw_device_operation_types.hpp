@@ -5,7 +5,6 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
-#include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::sdpa_fw::device {
@@ -15,7 +14,6 @@ struct SDPAForwardParams {
     AttentionMaskType mask_type{AttentionMaskType::Causal};
     float dropout_probability{0.0F};
     bool has_gate{false};
-    SDPAForwardProgramConfig program_config{};
 };
 
 struct SDPAForwardInputs {

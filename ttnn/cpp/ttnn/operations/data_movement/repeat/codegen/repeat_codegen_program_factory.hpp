@@ -8,7 +8,8 @@
 #include <cstdint>
 #include <optional>
 
-#include "ttnn/metal_v2_artifacts.hpp"
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -80,7 +81,7 @@ std::optional<RepeatRmCbPlan> rm_cb_plan_for_call(
     const Tensor& input, const tt::tt_metal::TensorSpec& output_spec, const RepeatCodegenParams& params);
 
 struct RepeatCodegenProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const RepeatCodegenParams& operation_attributes,
         const RepeatCodegenInputs& tensor_args,
         Tensor& tensor_return_value);

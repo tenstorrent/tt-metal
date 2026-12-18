@@ -57,7 +57,8 @@ def _ci_unsupported_param_combos(**params):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 4), topology="ring"),
             id="torus-x-1x4",
         ),
-        # LoudBox 8-chip ring.
+        # LoudBox 8-chip ring, TP on either mesh axis. tp0 is the layout once SP moves to axis 1
+        # for the 4x4 stages.
         pytest.param(
             (1, 8),
             torus_x_device_params(),
@@ -65,20 +66,27 @@ def _ci_unsupported_param_combos(**params):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 8), topology="ring"),
             id="torus-x-1x8",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-1 ring.
+        pytest.param(
+            (8, 1),
+            torus_y_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
+            id="torus-y-8x1-tp0",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-0 line, which keeps no ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4",
+            id="torus-x-4x4-tp0",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4",
+            id="torus-xy-4x4-tp0",
         ),
     ],
     indirect=["mesh_device", "device_params"],

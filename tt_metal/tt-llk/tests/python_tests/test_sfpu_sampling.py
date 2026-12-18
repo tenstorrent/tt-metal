@@ -277,12 +277,11 @@ def test_sfpu_sampling(
             test_name="sources/sfpu_sampling_test.cpp",
             formats=formats,
             templates=[
-                LOOP_FACTOR(1),
                 SAMPLING_OP(sampling_op=op),
                 SFPU_UNARY_SCALAR(value_bits=scalar_bits),
                 VECTOR_MODE(vector_mode=vector_mode),
             ],
-            runtimes=[TILE_COUNT(NUM_TILES)],
+            runtimes=[LOOP_FACTOR(1), TILE_COUNT(NUM_TILES)],
             variant_stimuli=StimuliConfig(
                 src_A,
                 formats.input_format,
@@ -440,8 +439,8 @@ def test_sfpu_sampling_recip_prgm0_hazard(formats, dest_acc, skip_init):
         test_config_kwargs=dict(
             test_name="sources/sfpu_sampling_test.cpp",
             formats=formats,
-            templates=[LOOP_FACTOR(1), *hazard_params],
-            runtimes=[],
+            templates=hazard_params,
+            runtimes=[LOOP_FACTOR(1)],
             variant_stimuli=StimuliConfig(
                 src_A,
                 formats.input_format,

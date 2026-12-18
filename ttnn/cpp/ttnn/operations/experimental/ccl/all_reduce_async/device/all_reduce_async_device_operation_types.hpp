@@ -71,11 +71,9 @@ struct AllReduceAsyncParams {
         one_shot(one_shot) {}
 
     // Add attributes method for reflection
-    // This lists every field except mesh_device. The program-cache key uses attribute_names below, which leaves out
-    // the semaphore on purpose.
     auto attributes() const {
         using ttsl::reflection::Attribute;
-        constexpr std::size_t kNumAttributes = 12;
+        constexpr std::size_t kNumAttributes = 11;
         std::vector<std::tuple<std::string, Attribute>> attrs;
         attrs.reserve(kNumAttributes);
 
@@ -85,9 +83,6 @@ struct AllReduceAsyncParams {
         attrs.emplace_back("output_mem_config", output_mem_config);
         attrs.emplace_back("topology", topology);
         attrs.emplace_back("semaphore", semaphore);
-        if (sub_device_id.has_value()) {
-            attrs.emplace_back("sub_device_id", sub_device_id.value());
-        }
         attrs.emplace_back("use_noc1_only", use_noc1_only);
         attrs.emplace_back("use_optimal_ccl_for_llama", use_optimal_ccl_for_llama);
         attrs.emplace_back("cluster_axis", cluster_axis);

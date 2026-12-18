@@ -43,8 +43,6 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
             gate_column_offset (int): Tile-aligned first gate column; the gate is read from
                 columns ``[offset, offset + H*V)``, so a fused projection's gate columns need not
                 be sliced out first. Defaults to 0.
-            silu_gate (bool): if true, gate with silu(gate) = gate * sigmoid(gate) instead of
-                sigmoid(gate). Defaults to false.
 
         Returns:
             ttnn.Tensor: A new TILE-layout tensor with shape ``[B, T, H*V]``.
@@ -63,8 +61,7 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("output_dtype") = ttnn::DataType::FLOAT32,
-        nb::arg("gate_column_offset") = 0,
-        nb::arg("silu_gate") = false);
+        nb::arg("gate_column_offset") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::kda::sigmoid_gated_rms_norm::detail

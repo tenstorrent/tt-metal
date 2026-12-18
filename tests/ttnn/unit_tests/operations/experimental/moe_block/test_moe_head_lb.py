@@ -20,7 +20,10 @@ import torch
 from loguru import logger
 
 import ttnn
-from tt_py_test_utils_common.moe_block_op_checks import (
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from op_checks import (  # noqa: E402
     BLOCK_OPS,
     PERF_RUNS,
     DeterminismMarker,
@@ -28,10 +31,7 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     median_us,
     traced_op_device_times,
 )
-
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-from head_tail_lb_cases import (  # noqa: E402
+from head_tail_lb_cases import (
     CALLS,
     MODELS,
     PARAMS,

@@ -40,10 +40,8 @@
 #ifdef TRISC_PACK
 #include "ckernel_sfpu_binary.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
-#ifdef ARCH_BLACKHOLE  // SiTU-GLU and the clamped SiLU-GLU build on softcap: Blackhole only
 #include "ckernel_sfpu_situ_glu.h"
 #include "ckernel_sfpu_clamped_silu_glu.h"
-#endif
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
 namespace ckernel::sfpu {
 // The model's activation constants (the named compile-time args above, as floats), in the fields the SFPU functions
@@ -72,32 +70,14 @@ enum class Kind : uint32_t {
     ClampedSilu = 3,
 };
 
-// SiTU-GLU and the clamped SiLU-GLU build on softcap, whose SFPU functions exist on Blackhole only; SiLU and SwiGLU-OAI
-// build on every arch
-template <Kind kind>
-constexpr bool supported() {
-#ifdef ARCH_BLACKHOLE
-    return true;
-#else
-    return kind != Kind::Situ && kind != Kind::ClampedSilu;
-#endif
-}
-
 // The activation's SFPU init (on the PACK thread)
 template <Kind kind>
 ALWI void init() {
-    static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
-#ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
-        return;
-    }
-    if constexpr (kind == Kind::ClampedSilu) {
+    } else if constexpr (kind == Kind::ClampedSilu) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::clamped_silu_glu_init)));
-        return;
-    }
-#endif
-    if constexpr (kind == Kind::SwigluOai) {
+    } else if constexpr (kind == Kind::SwigluOai) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::swiglu_init)));
     } else {
         silu_tile_init_pack();
@@ -108,8 +88,6 @@ ALWI void init() {
 // The activation of one (gate, up) DEST tile pair, in place: DEST gate_tile <- act(gate, up), up at gate_tile + 1
 template <Kind kind>
 ALWI void tile_pair(uint32_t gate_tile) {
-    static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
-#ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ) {
         PACK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
@@ -120,9 +98,7 @@ ALWI void tile_pair(uint32_t gate_tile) {
             gate_tile + 1,
             gate_tile,
             VectorMode::RC)));
-        return;
-    }
-    if constexpr (kind == Kind::ClampedSilu) {
+    } else if constexpr (kind == Kind::ClampedSilu) {
         PACK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
@@ -132,10 +108,7 @@ ALWI void tile_pair(uint32_t gate_tile) {
             gate_tile + 1,
             gate_tile,
             VectorMode::RC)));
-        return;
-    }
-#endif
-    if constexpr (kind == Kind::SwigluOai) {
+    } else if constexpr (kind == Kind::SwigluOai) {
         PACK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
@@ -157,19 +130,6 @@ ALWI void tile_pair(uint32_t gate_tile) {
             gate_tile,
             VectorMode::RC)));
     }
-}
-
-// The activation of rows x pair_columns (gate, up) DEST tiles (rows row_tiles apart) on the PACK thread's SFPU, in
-// the DEST half the packer holds; the packer waits for it
-template <Kind kind>
-ALWI void tile_pairs_in_packer_half(uint32_t rows, uint32_t row_tiles, uint32_t pair_columns) {
-    PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-    for (uint32_t row = 0; row < rows; ++row) {
-        for (uint32_t column = 0; column < pair_columns; column += 2) {
-            tile_pair<kind>(row * row_tiles + column);
-        }
-    }
-    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 }
 
 }  // namespace expert_activation

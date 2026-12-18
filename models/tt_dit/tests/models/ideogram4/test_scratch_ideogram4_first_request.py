@@ -26,6 +26,7 @@ if os.environ.get("SCRATCH_MISS_SIGNAL"):
 
 from ....pipelines.ideogram4 import pipeline_ideogram4
 from ....pipelines.ideogram4.pipeline_ideogram4 import Ideogram4Pipeline
+from ....utils import tensor
 from ....utils.test import line_params
 
 PROMPT = "A red apple on a wooden table, with the word 'FRESH' painted on a small sign."
@@ -94,6 +95,21 @@ def test_ideogram4_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: p
             return torch.randn(1, n_text, pipe.model_config.llm_features_dim).to(torch.bfloat16), n_text
 
         monkeypatch.setattr(pipe, "_encode", encode)
+
+    if os.environ.get("IDEOGRAM_SCRATCH_STUB_VAE"):
+        # The VAE decode hangs on a QuietBox 2 at 1024x1024, upstream main included. For counting
+        # the transformer's programs per size, the decode keeps its latent work (denorm, readback,
+        # unpatch) and returns gray instead of running the VAE.
+        stage = pipe.decode_stage
+
+        def decode(z: ttnn.Tensor, *, grid_h: int, grid_w: int) -> torch.Tensor:
+            z = z * stage.latent_scale + stage.latent_shift
+            z_torch = tensor.to_torch(z, mesh_axes=[None, None, None])
+            z_nchw = pipeline_ideogram4.unpatchify_latent(z_torch, grid_h=grid_h, grid_w=grid_w, patch=stage.patch)
+            b, _, h, w = z_nchw.shape
+            return torch.zeros(b, 3, h * 8, w * 8)
+
+        monkeypatch.setattr(stage, "decode", decode)
 
     # The pipeline runs on its own submesh, which has its own allocator and program cache.
     devices = [mesh_device, pipe.mesh_device]

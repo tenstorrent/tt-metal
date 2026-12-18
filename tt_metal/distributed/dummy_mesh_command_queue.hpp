@@ -17,8 +17,7 @@ protected:
         const std::optional<BufferRegion>& region,
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         std::shared_ptr<experimental::PinnedMemory> pinned_memory = nullptr,
-        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr,
-        uint64_t host_page_stride = 0) override;
+        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr) override;
     void read_shard_from_device(
         const MeshBuffer& buffer,
         const MeshCoordinate& device_coord,

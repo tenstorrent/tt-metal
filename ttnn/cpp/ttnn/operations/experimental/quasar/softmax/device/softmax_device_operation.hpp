@@ -37,8 +37,6 @@ Tensor softmax(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     bool numeric_stable,
-    bool fast_and_approximate_mode,
-    const ThreadPlan& threads = {},
-    bool dim_h = false);
+    const ThreadPlan& threads = {});
 
 }  // namespace ttnn::prim::qsr

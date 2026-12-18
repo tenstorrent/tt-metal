@@ -48,9 +48,8 @@ def test_perf_device_bare_metal(batch_size, test, expected_perf):
 @pytest.mark.parametrize(
     "batch_size, test, expected_perf",
     [
-        # Batch 8 only: batch 7 runs its own 8x7 sharded plan, which has no device target; the demo covers
-        # its end-to-end time.
-        [8, "BERT_LARGE-batch_8-BFLOAT8_B-SHARDED", 682 if is_blackhole() else 394],
+        [7, "BERT_LARGE-batch_8-BFLOAT8_B-SHARDED", 322],
+        [8, "BERT_LARGE-batch_8-BFLOAT8_B-SHARDED", 371],
     ],
 )
 def test_perf_device_bare_metal_wh(batch_size, test, expected_perf):

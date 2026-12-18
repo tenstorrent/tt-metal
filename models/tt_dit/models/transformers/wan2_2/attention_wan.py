@@ -44,10 +44,16 @@ class WanAttention(Module):
         is_self: bool = True,
         sdpa_chunk_size_overrides: dict | None = None,
         lora_enabled: bool = False,
+        row_capacity: int | None = None,
     ) -> None:
+        """`row_capacity` is the largest per-device row count of the spatial input (a multiple of 32).
+        With it, the norms, the head split and merge, the gathers and both attentions take the row
+        count at run time, so one program and one set of buffers serve every row count up to it. The
+        self-attention then needs `N` as a device tensor. None keeps one program per row count."""
         super().__init__()
 
         assert dim % num_heads == 0
+        self.row_capacity = row_capacity
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -73,8 +79,9 @@ class WanAttention(Module):
             "ccl_manager": ccl_manager,
         }
 
-        self.norm_q = DistributedRMSNorm(**rms_kwargs)
-        self.norm_k = DistributedRMSNorm(**rms_kwargs)
+        # The cross-attention's keys come from the prompt, whose length is fixed.
+        self.norm_q = DistributedRMSNorm(**rms_kwargs, row_capacity=row_capacity)
+        self.norm_k = DistributedRMSNorm(**rms_kwargs, row_capacity=row_capacity if is_self else None)
 
         col_parallel_kwargs = {
             "bias": True,
@@ -144,11 +151,8 @@ class WanAttention(Module):
             min_blocked_pack_tiles=2,
         )
 
-        # exp_ring_joint_sdpa runs Ring only; an SP axis that doesn't ring uses ring_joint_sdpa.
         self.use_exp_ring_sdpa = (
-            self.parallel_config.tensor_parallel.factor == 4
-            and self.parallel_config.sequence_parallel.factor == 32
-            and self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis) == ttnn.Topology.Ring
+            self.parallel_config.tensor_parallel.factor == 4 and self.parallel_config.sequence_parallel.factor == 32
         )
 
         if self.use_exp_ring_sdpa:
@@ -165,6 +169,13 @@ class WanAttention(Module):
             math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=False,  # NOTE: Set to True if there's a correctness issue
+        )
+        # SDPA takes the sequence lengths at run time only on its fp32-accumulating path.
+        self.sdpa_runtime_seq_len_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            self.mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
         )
 
         self.rope_compute_kernel_config = ttnn.init_device_compute_kernel_config(
@@ -233,6 +244,16 @@ class WanAttention(Module):
                 bias = _interleave_heads([k_state["bias"].unsqueeze(-1), v_state["bias"].unsqueeze(-1)])
                 state["to_kv.bias"] = bias.squeeze(-1)
 
+    def _gather_tp(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """Gathers `x` on the TP axis along its last dim."""
+        tp_axis = self.parallel_config.tensor_parallel.mesh_axis
+        if self.row_capacity is None:
+            return self.ccl_manager.all_gather_persistent_buffer(x, dim=3, mesh_axis=tp_axis)
+        # A persistent pair would be kept per row count, since the gather returns it as its output.
+        return self.ccl_manager.all_gather(
+            x, dim=3, mesh_axis=tp_axis, use_hyperparams=True, hyperparam_rows=self.row_capacity
+        )
+
     def _to_out_fused_addcmul(
         self,
         x: ttnn.Tensor,
@@ -265,13 +286,13 @@ class WanAttention(Module):
             weight = to_out.weight.data
 
         if parallel_config is not None and parallel_config.tensor_parallel.factor > 1:
-            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
+            M, K, N = self.row_capacity or x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
             full_grid = self.mesh_device.compute_with_storage_grid_size()
             core_grid = ttnn.CoreCoord(full_grid.x, full_grid.y - 1)
             matmul_config = get_matmul_config(M, K, N, core_grid)
 
             ag_persistent_buffer = self.ccl_manager.get_ag_ping_pong_buffer(
-                x.shape, 3, parallel_config.tensor_parallel.mesh_axis, dtype=x.get_dtype()
+                x.shape, 3, parallel_config.tensor_parallel.mesh_axis, dtype=x.get_dtype(), rows=self.row_capacity
             )
             ag_global_semaphores = self.ccl_manager.get_ag_ping_pong_semaphore(
                 parallel_config.tensor_parallel.mesh_axis
@@ -285,7 +306,7 @@ class WanAttention(Module):
                 persistent_output_buffer=ag_persistent_buffer,
                 multi_device_global_semaphore=ag_global_semaphores,
                 num_links=self.ccl_manager.num_links,
-                topology=self.ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis),
+                topology=self.ccl_manager.topology,
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=None,
                 force_transpose=True,
@@ -297,7 +318,7 @@ class WanAttention(Module):
                 dtype=dtype,
             )[0]
         else:
-            M, K, N_out = x.padded_shape[-2], x.padded_shape[-1], weight.padded_shape[-1]
+            M, K, N_out = self.row_capacity or x.padded_shape[-2], x.padded_shape[-1], weight.padded_shape[-1]
             core_grid = self.mesh_device.compute_with_storage_grid_size()
             matmul_config = get_matmul_config(M, K, N_out, core_grid)
 
@@ -358,16 +379,16 @@ class WanAttention(Module):
             self.parallel_config.tensor_parallel.factor > 1
         )
         if use_nonfused_agmm:
-            spatial_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                spatial_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
-            )
+            spatial_1BND = self._gather_tp(spatial_1BND)
 
+        runtime_rows = self.row_capacity is not None
         if self.is_self:
             # Fused QKV matmul with split output for self-attention
             q_1BNF, k_1BNF, v_1BNF = self.to_qkv(
                 spatial_1BND,
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
+                persistent_buffer_rows=self.row_capacity,
             )
         else:
             # Cross-attention: Q from spatial, fused KV from prompt
@@ -377,6 +398,7 @@ class WanAttention(Module):
                 spatial_1BND,
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
+                persistent_buffer_rows=self.row_capacity,
             )
             k_1BNF, v_1BNF = self.to_kv(kv_input, compute_kernel_config=self.mm_compute_kernel_config)
 
@@ -409,6 +431,7 @@ class WanAttention(Module):
                 num_heads=self.n_local_heads,
                 num_kv_heads=0,
                 transpose_k_heads=False,
+                runtime_rows=runtime_rows and self.is_self,
             )
             return out
 
@@ -421,12 +444,14 @@ class WanAttention(Module):
                 dummy_joint = self.dummy_joint_input
                 if sdpa_input_dtype is not None:
                     if v_BHNE.dtype != sdpa_input_dtype:
-                        v_BHNE = ttnn.typecast(v_BHNE, sdpa_input_dtype)
+                        v_BHNE = ttnn.typecast(v_BHNE, sdpa_input_dtype, runtime_rows=runtime_rows)
                     if dummy_joint.dtype != sdpa_input_dtype:
                         dummy_joint = ttnn.typecast(dummy_joint, sdpa_input_dtype)
 
                 # HACK: pass null joint inputs to take advantage of ring attention, even though this is self-attention.
-                if self.use_exp_ring_sdpa:
+                if runtime_rows:
+                    spatial_BHNE = self._ring_sdpa_dynamic(q_BHNE, k_BHNE, v_BHNE, logical_n=N)
+                elif self.use_exp_ring_sdpa:
                     spatial_BHNE, prompt_BHLE, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
                         q_BHNE,
                         k_BHNE,
@@ -451,7 +476,7 @@ class WanAttention(Module):
                         num_links=self.ccl_manager.num_links,
                         cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                         mesh_device=self.mesh_device,
-                        topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
+                        topology=self.ccl_manager.topology,
                         subdevice_id=self.ccl_manager.ccl_sub_device_id,
                         num_workers_per_link=5,
                         num_buffers_per_channel=32,
@@ -481,7 +506,7 @@ class WanAttention(Module):
                         num_links=self.ccl_manager.num_links,
                         cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                         mesh_device=self.mesh_device,
-                        topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
+                        topology=self.ccl_manager.topology,
                         subdevice_id=self.ccl_manager.ccl_sub_device_id,
                         ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
                         use_column_major_ccl=True,
@@ -493,10 +518,12 @@ class WanAttention(Module):
                     v_BHNE,
                     is_causal=False,
                     program_config=self.sdpa_program_config,
-                    compute_kernel_config=self.sdpa_compute_kernel_config,
+                    compute_kernel_config=self._sdpa_compute_kernel_config(runtime_rows),
+                    runtime_seq_len=runtime_rows,
                 )
         else:
             # Cross attention
+            assert not (runtime_rows and cross_attn_mask is not None), "row_capacity takes no cross_attn_mask"
             spatial_BHNE = ttnn.transformer.scaled_dot_product_attention(
                 q_BHNE,
                 k_BHNE,
@@ -504,17 +531,16 @@ class WanAttention(Module):
                 is_causal=False,
                 attn_mask=cross_attn_mask,
                 program_config=self.sdpa_program_config,
-                compute_kernel_config=self.sdpa_compute_kernel_config,
+                compute_kernel_config=self._sdpa_compute_kernel_config(runtime_rows),
+                runtime_seq_len=runtime_rows,
             )
 
-        spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE)
+        spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE, runtime_rows=runtime_rows)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)
 
         if use_nonfused_agmm:
             # Gather spatial on TP axis before projection
-            spatial_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                spatial_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
-            )
+            spatial_1BND = self._gather_tp(spatial_1BND)
 
         if addcmul_residual is not None and addcmul_gate is not None:
             # Fused to_out projection + addcmul (self-attention only)
@@ -530,6 +556,52 @@ class WanAttention(Module):
                 spatial_1BND,
                 compute_kernel_config=self.mm_compute_kernel_config,
                 parallel_config=None if use_nonfused_agmm else self.parallel_config,
+                persistent_buffer_rows=self.row_capacity,
             )
 
         return spatial_1BND
+
+    def _sdpa_compute_kernel_config(self, runtime_seq_len: bool) -> ttnn.DeviceComputeKernelConfig:
+        return self.sdpa_runtime_seq_len_compute_kernel_config if runtime_seq_len else self.sdpa_compute_kernel_config
+
+    def _ring_sdpa_dynamic(
+        self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, logical_n: ttnn.Tensor
+    ) -> ttnn.Tensor:
+        """Ring self-attention with the token count given at run time.
+
+        `dynamic_local_n` leaves the rows per device out of the program, so one program and one pair
+        of K/V gather buffers serve every token count up to `row_capacity` rows per device.
+        `logical_n` is the token count as a one-element uint32 device tensor. The rows per device are
+        whole tiles, all real but the tail of the last device.
+        """
+        sp_axis = self.parallel_config.sequence_parallel.mesh_axis
+        capacity = self.row_capacity * self.parallel_config.sequence_parallel.factor
+        out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            None,
+            None,
+            None,
+            persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                k.shape, 2, sp_axis, dtype=k.dtype, capacity=capacity
+            ),
+            persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                v.shape, 2, sp_axis, dtype=v.dtype, capacity=capacity
+            ),
+            joint_strategy="rear",
+            logical_n=logical_n,
+            program_config=self.ring_sdpa_program_config,
+            compute_kernel_config=self.sdpa_compute_kernel_config,
+            dim=2,
+            multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+            num_links=self.ccl_manager.num_links,
+            cluster_axis=sp_axis,
+            mesh_device=self.mesh_device,
+            topology=self.ccl_manager.topology,
+            subdevice_id=self.ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
+            use_column_major_ccl=True,
+            dynamic_local_n=True,
+        )
+        return out

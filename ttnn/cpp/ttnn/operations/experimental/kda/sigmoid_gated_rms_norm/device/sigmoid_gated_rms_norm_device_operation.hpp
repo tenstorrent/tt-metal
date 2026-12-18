@@ -34,7 +34,6 @@ Tensor sigmoid_gated_rms_norm(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     tt::tt_metal::DataType output_dtype,
-    uint32_t gate_column_offset,
-    bool silu_gate = false);
+    uint32_t gate_column_offset);
 
 }  // namespace ttnn::experimental::prim

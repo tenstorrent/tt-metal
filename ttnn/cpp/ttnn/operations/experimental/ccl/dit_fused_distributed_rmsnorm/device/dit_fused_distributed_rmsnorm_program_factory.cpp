@@ -610,6 +610,9 @@ ProgramDescriptor build_program_descriptor(
     // (per-batch cos/sin). The reader indexes cos/sin by the within-batch seq row plus a per-batch
     // offset of one batch's whole cos/sin block; 0 for the broadcast case.
     const bool rope_per_batch = fuse_rope && batch > 1 && (rope_cos->logical_shape()[0] == batch);
+    // Only RoPE and per-batch affine index rows by batch. Without them the kernels take 1, so one kernel serves
+    // every split of the rows into batches, such as a VAE's [1, h, w, C] at every h.
+    const uint32_t batch_arg = (fuse_rope || per_batch_weight || per_batch_bias) ? batch : 1u;
 
     // ------------------------------------------------------------------------
     // Ring topology: my position + forward/backward fabric neighbors.
@@ -1268,37 +1271,37 @@ ProgramDescriptor build_program_descriptor(
         // consumed + popped per row like per-token.
         static_cast<uint32_t>(per_batch_weight),
         static_cast<uint32_t>(per_batch_bias),
-        batch,
+        batch_arg,
     };
-    TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+    TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     if (has_weight) {
-        TensorAccessorArgs(weight.value().mesh_tensor()).append_to(reader_compile_args);
+        TensorAccessorArgs(weight.value().buffer()).append_to(reader_compile_args);
     } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);  // dummy
+        TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);  // dummy
     }
     if (has_bias) {
-        TensorAccessorArgs(bias.value().mesh_tensor()).append_to(reader_compile_args);
+        TensorAccessorArgs(bias.value().buffer()).append_to(reader_compile_args);
     } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);  // dummy
+        TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);  // dummy
     }
     if (fuse_rope) {
-        TensorAccessorArgs(rope_cos.value().mesh_tensor()).append_to(reader_compile_args);
-        TensorAccessorArgs(rope_sin.value().mesh_tensor()).append_to(reader_compile_args);
+        TensorAccessorArgs(rope_cos.value().buffer()).append_to(reader_compile_args);
+        TensorAccessorArgs(rope_sin.value().buffer()).append_to(reader_compile_args);
     } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);
+        TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
+        TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);
     }
     // Recip LUT accessor (last). Dummy=input when the LUT is unused.
     if (use_recip_lut) {
-        TensorAccessorArgs(reciprocals.value().mesh_tensor()).append_to(reader_compile_args);
+        TensorAccessorArgs(reciprocals.value().buffer()).append_to(reader_compile_args);
     } else {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_args);  // dummy
+        TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_args);  // dummy
     }
     std::map<std::string, std::string> reader_defines;
     if (use_tile_row_map) {
         reader_defines["AFFINE_TILE_ROW_MAP"] = "1";
         reader_compile_args.push_back(tile_row_map_cb_id);
-        TensorAccessorArgs(tile_row_map->mesh_tensor()).append_to(reader_compile_args);
+        TensorAccessorArgs(tile_row_map->buffer()).append_to(reader_compile_args);
     }
 
     // Kernels are pushed in the order pinned by dit_fused_distributed_rmsnorm_dynamic (reader, writer,
@@ -1336,7 +1339,7 @@ ProgramDescriptor build_program_descriptor(
             head_dim_tiles,
             num_workers,
         };
-        TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_args);
+        TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
         // Scalar/eps/trans_mat population args (the writer always populates these
         // CBs so the reader starts the input read ASAP). Appended after the output
         // accessor; the kernel reads them at output_args.next_compile_time_args_offset().
@@ -1348,9 +1351,9 @@ ProgramDescriptor build_program_descriptor(
         writer_compile_args.push_back(std::bit_cast<uint32_t>(args.epsilon));
         writer_compile_args.push_back(static_cast<uint32_t>(fuse_rope));
         if (fuse_rope) {
-            TensorAccessorArgs(trans_mat.value().mesh_tensor()).append_to(writer_compile_args);
+            TensorAccessorArgs(trans_mat.value().buffer()).append_to(writer_compile_args);
         } else {
-            TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(writer_compile_args);  // dummy
+            TensorAccessorArgs(input_tensor.buffer()).append_to(writer_compile_args);  // dummy
         }
 
         writer_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
@@ -1380,7 +1383,7 @@ ProgramDescriptor build_program_descriptor(
             arrival_sem_id,
             go_sem_id,
         };
-        TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_args);
+        TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_args);
         TensorAccessorArgs(stats_dram_buffer).append_to(writer_compile_args);
         writer_compile_args.push_back(reduce_scalar_sum_cb_id);
         writer_compile_args.push_back(reduce_scalar_avg_cb_id);
@@ -1390,9 +1393,9 @@ ProgramDescriptor build_program_descriptor(
         writer_compile_args.push_back(std::bit_cast<uint32_t>(args.epsilon));
         writer_compile_args.push_back(static_cast<uint32_t>(fuse_rope));
         if (fuse_rope) {
-            TensorAccessorArgs(trans_mat.value().mesh_tensor()).append_to(writer_compile_args);
+            TensorAccessorArgs(trans_mat.value().buffer()).append_to(writer_compile_args);
         } else {
-            TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(writer_compile_args);  // dummy
+            TensorAccessorArgs(input_tensor.buffer()).append_to(writer_compile_args);  // dummy
         }
         writer_kernel_idx = ttnn::experimental::ccl::add_kernel_descriptor(
             desc,
@@ -1434,6 +1437,7 @@ ProgramDescriptor build_program_descriptor(
             num_chunks_per_device,
             arrival_sem_id,
             go_sem_id,
+            0u,  // page_offset
         };
         TensorAccessorArgs(stats_dram_buffer).append_to(fwd_ct);
         // DIT_NORM_RUNTIME_ROWS: rounds and present counts come from the common row count and
@@ -1513,7 +1517,7 @@ ProgramDescriptor build_program_descriptor(
         // batch is unused by compute (the reader owns batch indexing); kept for arg stability.
         static_cast<uint32_t>(per_batch_weight),
         static_cast<uint32_t>(per_batch_bias),
-        batch,
+        batch_arg,
         // CT 43: the worker's row range is derived on device from its index and the common row count.
         num_workers,
     };

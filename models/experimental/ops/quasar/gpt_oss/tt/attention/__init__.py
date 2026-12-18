@@ -4,7 +4,6 @@
 import ttnn
 
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig
-from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 
 from .config import AttentionConfig, ProgramConfig
 from .decode import decode_forward
@@ -78,7 +77,6 @@ class Attention:
             weight_dtype=weight_dtype,
             tensor_cache_path=tensor_cache_path,
         )
-        self.weights = prefetch.prepare_attention_weights(self.weights)
 
         # Initialize KV cache
         if create_kv_cache:
@@ -119,8 +117,6 @@ class Attention:
         is_decode=True,
         user_id=0,
         batch_size=1,
-        chunk_page_table=None,
-        chunk_start_idx=None,
     ):
         """
         Forward pass - automatically dispatches to decode or prefill.
@@ -182,6 +178,4 @@ class Attention:
                 page_table=page_table,
                 ccl_manager=self.ccl_manager,
                 batch_size=batch_size,
-                chunk_page_table=chunk_page_table,
-                chunk_start_idx=chunk_start_idx,
             )

@@ -29,7 +29,6 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <internal/mesh_device.hpp>
@@ -172,13 +171,6 @@ TEST_F(ServiceCoreSdFixture, ServiceCoreGridCap) {
     const CoreCoord capped_grid = device->compute_with_storage_grid_size();
     EXPECT_EQ(capped_grid.x, fd_grid.x) << "SD grid x must be capped to FD grid x when service cores are claimed";
     EXPECT_EQ(capped_grid.y, fd_grid.y) << "SD grid y must be capped to FD grid y when service cores are claimed";
-    // The mesh caches its grid and default sub-device, so it must agree with the device in each phase.
-    auto expect_mesh_grid = [&](const CoreCoord& grid, const char* phase) {
-        EXPECT_EQ(mesh_device->compute_with_storage_grid_size(), grid) << phase;
-        EXPECT_EQ(mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, SubDeviceId{0}), grid.x * grid.y)
-            << phase;
-    };
-    expect_mesh_grid(fd_grid, "SD with claimed service cores");
 
     // Phase 5: release service cores and verify the full SD grid is restored
     MetalContext::instance().get_service_core_manager().release(device, free_cores);
@@ -186,7 +178,6 @@ TEST_F(ServiceCoreSdFixture, ServiceCoreGridCap) {
     const CoreCoord restored_grid = device->compute_with_storage_grid_size();
     EXPECT_EQ(restored_grid.x, sd_grid.x) << "SD grid x must be restored to original after release";
     EXPECT_EQ(restored_grid.y, sd_grid.y) << "SD grid y must be restored to original after release";
-    expect_mesh_grid(sd_grid, "SD after the last service core is released");
 
     MetalContext::instance().get_service_core_manager().impl().on_device_close(device->id());
 }
@@ -272,12 +263,12 @@ TEST_F(ServiceCoreSdFixture, PersistentServiceMultiCycle) {
         auto fd_buf = MeshBuffer::create(fd_l1_global, fd_l1_config, mesh_device.get());
         std::vector<uint32_t> fd_src_vec(num_tiles * single_tile_size / sizeof(uint32_t));
         std::iota(fd_src_vec.begin(), fd_src_vec.end(), 100);
-        EnqueueWriteMeshBuffer(mesh_device->mesh_command_queue(0), fd_buf, fd_src_vec);
-        Finish(mesh_device->mesh_command_queue(0));
+        EnqueueWriteMeshBuffer(mesh_device->mesh_command_queue(), fd_buf, fd_src_vec);
+        Finish(mesh_device->mesh_command_queue());
 
         for (const auto& coord : MeshCoordinateRange(mesh_device->shape())) {
             std::vector<uint32_t> dst;
-            ReadShard(mesh_device->mesh_command_queue(0), dst, fd_buf, coord);
+            ReadShard(mesh_device->mesh_command_queue(), dst, fd_buf, coord);
             EXPECT_EQ(dst, fd_src_vec) << "Cycle " << cycle << ": sharded L1 readback failed in FD mode at " << coord;
         }
         assert_counter_incrementing(read_counter, "FD steady-state (cycle " + std::to_string(cycle) + ")");
@@ -287,8 +278,8 @@ TEST_F(ServiceCoreSdFixture, PersistentServiceMultiCycle) {
 
         // Dispatch a trivial workload to stress the dispatch path
         auto stressor = make_trivial_workload(*mesh_device, device);
-        EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *stressor, true);
-        Finish(mesh_device->mesh_command_queue(0));
+        EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *stressor, true);
+        Finish(mesh_device->mesh_command_queue());
 
         // Phase 4: stop kernel, wait via service_done_addr
         const uint32_t one = 1;
@@ -494,10 +485,10 @@ TEST_F(ServiceCoreFdFixture, FDWorkloadAndServiceKernelConcurrent) {
     }
     auto svc_workload = std::make_shared<MeshWorkload>();
     svc_workload->add_program(MeshCoordinateRange(MeshCoordinate{0, 0}, MeshCoordinate{0, 0}), std::move(svc_prog));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *svc_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *svc_workload, false);
 
     // Launch-once: re-enqueuing the same (already-launched) service workload must TT_FATAL.
-    EXPECT_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *svc_workload, false), std::exception);
+    EXPECT_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *svc_workload, false), std::exception);
 
     // Pick a single representative service workload core for sanity checks
     const CoreCoord rep_core = claimable[0];
@@ -513,9 +504,9 @@ TEST_F(ServiceCoreFdFixture, FDWorkloadAndServiceKernelConcurrent) {
 
     // Launch FD workloads on the regular worker grid while the service kernel runs.
     auto fd_workload = make_trivial_workload(*mesh_device, device);
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *fd_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *fd_workload, false);
     assert_counter_incrementing(read_counter, "during FD workload");
-    Finish(mesh_device->mesh_command_queue(0));
+    Finish(mesh_device->mesh_command_queue());
     assert_counter_incrementing(read_counter, "after all FD workloads complete");
 
     // Stop all service kernels and wait for clean exit on each.
@@ -570,17 +561,17 @@ TEST_F(ServiceCoreFdFixture, ServiceWorkloadReenqueueRequiresRelease) {
     MetalContext::instance().get_service_core_manager().claim(device, {svc_core});
 
     auto workload = build_service_workload();
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false);
 
     // Re-enqueue without releasing: launch-once TT_FATALs.
-    EXPECT_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false), std::exception);
+    EXPECT_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false), std::exception);
 
     // Release and re-claim, then enqueue a fresh workload: now allowed (the core's launched flag was
     // cleared by release, and a new workload classifies from scratch).
     MetalContext::instance().get_service_core_manager().release(device, {svc_core});
     MetalContext::instance().get_service_core_manager().claim(device, {svc_core});
     auto workload2 = build_service_workload();
-    EXPECT_NO_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload2, false));
+    EXPECT_NO_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload2, false));
 
     MetalContext::instance().get_service_core_manager().release(device, {svc_core});
 }
@@ -608,7 +599,7 @@ TEST_F(ServiceCoreFdFixture, ServiceWorkloadMixingFatal) {
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
     auto workload = std::make_shared<MeshWorkload>();
     workload->add_program(MeshCoordinateRange(MeshCoordinate{0, 0}, MeshCoordinate{0, 0}), std::move(prog));
-    EXPECT_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false), std::exception);
+    EXPECT_THROW(EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false), std::exception);
 
     MetalContext::instance().get_service_core_manager().release(device, {svc_core});
 }
@@ -654,11 +645,11 @@ TEST_F(ServiceCoreFdFixture, CachedL1ValidationWithServiceClaims) {
     // Worker-grid CBs: the first enqueue validates fully and caches; later enqueues take the shortcut.
     auto workload = make_workload(worker_core);
     auto& prog = workload->get_programs().begin()->second.impl();
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false);
-    Finish(mesh_device->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false);
+    Finish(mesh_device->mesh_command_queue());
     EXPECT_TRUE(prog.simple_l1_validation_usable(mesh));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), *workload, false);
-    Finish(mesh_device->mesh_command_queue(0));
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), *workload, false);
+    Finish(mesh_device->mesh_command_queue());
     EXPECT_TRUE(prog.simple_l1_validation_usable(mesh));
 
     // The shortcut still catches an L1 buffer growing into the CB region.

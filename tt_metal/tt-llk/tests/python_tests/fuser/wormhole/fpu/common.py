@@ -4,32 +4,34 @@
 
 from typing import TYPE_CHECKING
 
+from helpers.format_config import DataFormat
+
 if TYPE_CHECKING:
     from fuser.fuser_config import GlobalConfig
     from fuser.l1_operation import L1Operation
 
 
-def hw_configure_math(dest_acc: str, alu_formats) -> str:
-    src_a, src_b = alu_formats
+def hw_configure_math(dest_acc: str, math_fmt: DataFormat) -> str:
     return (
         f"_llk_math_hw_configure_<{dest_acc}>(\n"
-        f"    {src_a.cpp_underlying_value}, {src_b.cpp_underlying_value}\n"
+        f"    {math_fmt.cpp_underlying_value}, {math_fmt.cpp_underlying_value}\n"
         f");\n"
     )
 
 
 def configure_math(
     dest_acc: str,
-    old_formats,
-    new_formats,
+    old_math: DataFormat,
+    new_math: DataFormat,
 ) -> str:
-    to_from_int8 = str(
-        any(fmt.needs_int8_math_config() for fmt in (*old_formats, *new_formats))
-    ).lower()
-    src_a, src_b = new_formats
+    to_from_int8 = (
+        "true"
+        if old_math.needs_int8_math_config() or new_math.needs_int8_math_config()
+        else "false"
+    )
     return (
         f"_llk_math_reconfig_data_format_<{dest_acc}, {to_from_int8}>(\n"
-        f"    {src_a.cpp_underlying_value}, {src_b.cpp_underlying_value}\n"
+        f"    {new_math.cpp_underlying_value}, {new_math.cpp_underlying_value}\n"
         f");\n"
     )
 

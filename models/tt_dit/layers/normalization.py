@@ -56,14 +56,20 @@ class RMSNorm(Module):
         compute_kernel_config=None,
         program_config: ttnn.LayerNormDefaultProgramConfig | ttnn.LayerNormShardedMultiCoreProgramConfig | None = None,
         row_capacity: int | None = None,
+        folded_row_capacity: int | None = None,
     ) -> ttnn.Tensor:
         """`row_capacity` (largest row count of dim -2, a multiple of 32) selects a program that serves every
-        row count up to it; its result is close to, not bit-identical with, the default one."""
-        if row_capacity is not None:
+        row count up to it; its result is close to, not bit-identical with, the default one.
+        `folded_row_capacity` does the same for the rows of every dim but the last together, each dim -2
+        padded to whole tiles, so the program also serves every size of the dims above dim -2."""
+        if row_capacity is not None or folded_row_capacity is not None:
             if program_config is not None:
                 msg = "row_capacity takes no program_config"
                 raise ValueError(msg)
-            return self._forward_row_capacity(x, compute_kernel_config, row_capacity)
+            if row_capacity is not None and folded_row_capacity is not None:
+                msg = "pass row_capacity or folded_row_capacity, not both"
+                raise ValueError(msg)
+            return self._forward_row_capacity(x, compute_kernel_config, row_capacity, folded_row_capacity)
         return ttnn.experimental.dit_rms_norm_unary_fused(
             x,
             weight=self.weight.data if self.weight is not None else None,
@@ -74,7 +80,9 @@ class RMSNorm(Module):
             activation=self.fused_activation,
         )
 
-    def _forward_row_capacity(self, x: ttnn.Tensor, compute_kernel_config, row_capacity: int) -> ttnn.Tensor:
+    def _forward_row_capacity(
+        self, x: ttnn.Tensor, compute_kernel_config, row_capacity: int | None, folded_row_capacity: int | None
+    ) -> ttnn.Tensor:
         if self.bias is not None or self.fused_activation is not None:
             msg = "row_capacity supports neither a bias nor a fused activation"
             raise ValueError(msg)
@@ -90,7 +98,7 @@ class RMSNorm(Module):
             epsilon=self.norm_eps,
             weight=self.weight.data if self.weight is not None else None,
             compute_kernel_config=compute_kernel_config,
-            row_capacity=row_capacity * folded[1],
+            row_capacity=folded_row_capacity if row_capacity is None else row_capacity * folded[1],
         )
         return x if shape == folded else ttnn.reshape(x, shape)
 
@@ -298,7 +306,7 @@ class DistributedRMSNorm(Module):
             self.mesh_axis,
             self.mesh_device,
             self.ccl_manager.get_ag_ping_pong_semaphore(self.mesh_axis),
-            topology=self.ccl_manager.get_topology(self.mesh_axis),
+            topology=self.ccl_manager.topology,
             persistent_output_buffer=self.ccl_manager.get_fused_norm_stats_buffer(
                 # Everything that changes the stats-buffer geometry (width, row capacity, heads per
                 # device, RoPE and weight presence/width), so modules never share a mismatched buffer.
@@ -365,6 +373,7 @@ class DistributedLayerNorm(Module):
         mesh_axis=0,
         mesh_device=None,
         ccl_manager=None,
+        row_capacity: int | None = None,
     ):
         super().__init__()
 
@@ -377,6 +386,9 @@ class DistributedLayerNorm(Module):
         self.ccl_manager = ccl_manager
         self.mesh_width = tuple(mesh_device.shape)[mesh_axis]
         self.TILE_SIZE = 32
+        # Largest per-device row count (batch * N, multiple of 32) one cached
+        # program and stats buffer serve; None keeps one per input shape.
+        self.row_capacity = row_capacity
 
         self.compute_kernel_config = ttnn.init_device_compute_kernel_config(
             self.mesh_device.arch(),
@@ -458,6 +470,12 @@ class DistributedLayerNorm(Module):
             weight = self.weight.data if self.weight is not None else None
             bias = self.bias.data if self.bias is not None else None
 
+        # A pinned capacity sizes the stats buffer, so every row count up to it
+        # shares one; the input's width is in the key because it sets the stats
+        # geometry too.
+        row_capacity = self.row_capacity
+        stats_key = ("ln", x.shape[-1], row_capacity) if row_capacity is not None else ("ln", tuple(x.shape))
+
         # Fused Welford LayerNorm device op. weight/bias (static or adaLN, bf16 or fp32) are
         # consumed natively in-op — fp32 affine keeps the modulation precision adaLN needs.
         return ttnn.experimental.dit_fused_distributed_layernorm(
@@ -465,14 +483,15 @@ class DistributedLayerNorm(Module):
             self.mesh_axis,
             self.mesh_device,
             self.ccl_manager.get_ag_ping_pong_semaphore(self.mesh_axis),
-            topology=self.ccl_manager.get_topology(self.mesh_axis),
+            topology=self.ccl_manager.topology,
             persistent_output_buffer=self.ccl_manager.get_fused_norm_stats_buffer(
-                ("ln", tuple(x.shape)),
+                stats_key,
                 lambda: ttnn.experimental.dit_fused_distributed_layernorm_create_stats_buffer(
                     x,
                     self.mesh_axis,
                     self.mesh_device,
                     num_links=self.ccl_manager.num_links,
+                    row_capacity=row_capacity,
                 ),
             ),
             epsilon=self.norm_eps,
@@ -482,6 +501,7 @@ class DistributedLayerNorm(Module):
             num_preferred_links=self.ccl_manager.num_links,  # must match create_stats_buffer above
             dtype=dtype,
             reciprocals=self._ensure_fused_ln_recip(x),
+            row_capacity=row_capacity,
         )
 
 
@@ -725,12 +745,6 @@ class GroupNorm(Module):
                 self, batch_size, height * width, channels, self.max_block_rows
             )
         x = x.reshape([batch_size, 1, width * height, channels])
-        pad_channels = self.num_padded_channels - channels
-        if pad_channels > 0:
-            # ttnn.group_norm rejects a channel count that is not tile aligned. The weight, bias
-            # and mask already treat the zero channels as extra groups, so they do not change the
-            # stats of the real groups.
-            x = ttnn.pad(x, [(0, 0), (0, 0), (0, 0), (0, pad_channels)], value=0.0)
         kwargs = dict(
             weight=self.weight.data,
             bias=self.bias.data,
@@ -745,8 +759,6 @@ class GroupNorm(Module):
         if compute_kernel_config is not None:
             kwargs["compute_kernel_config"] = compute_kernel_config
         x = ttnn.group_norm(x, **kwargs)
-        if pad_channels > 0:
-            x = ttnn.slice(x, [0, 0, 0, 0], [batch_size, 1, width * height, channels])
         x = x.reshape([batch_size, height, width, channels])
 
         return _apply_activation_fn(x, self.activation_fn)
@@ -762,6 +774,9 @@ class DistributedGroupNorm(Module):
     ``num_virtual_cols == 1``. Optional ``mesh_axis`` still shards channels
     (whole groups per device); orthogonal to ``cluster_axis``. Per-device
     channel count must be divisible by 32.
+
+    ``second_cluster_axis``: the input is also sharded spatially on this mesh axis. The op
+    then merges the stats over both axes, so the activations need no gather.
 
     ``activation_fn`` (e.g. ``"silu"``) is applied after the norm. On the distributed path it
     is folded into the op's output stage, removing the separate activation op's full-tensor
@@ -781,11 +796,19 @@ class DistributedGroupNorm(Module):
         ccl_manager=None,
         core_grid: ttnn.CoreGrid | None = None,
         activation_fn: str | None = None,
+        second_cluster_axis: int | None = None,
     ) -> None:
         super().__init__()
 
         assert num_channels % num_groups == 0, "num_channels must be divisible by num_groups"
         assert num_channels % 32 == 0, "num_channels must be divisible by tile size (fused v1)"
+        assert second_cluster_axis is None or (
+            cluster_axis is not None and second_cluster_axis != cluster_axis
+        ), "second_cluster_axis needs cluster_axis and must differ from it"
+        assert mesh_axis is None or mesh_axis not in (
+            cluster_axis,
+            second_cluster_axis,
+        ), "the channel axis (mesh_axis) cannot also be a spatial axis whose stats are exchanged"
 
         # Consume the activation into the op when the fused path can absorb it; whatever is
         # left in self.activation_fn is applied separately by forward().
@@ -806,6 +829,15 @@ class DistributedGroupNorm(Module):
 
         self.channel_devices = tuple(mesh_device.shape)[mesh_axis] if mesh_axis is not None else 1
         self.cluster_size = tuple(mesh_device.shape)[cluster_axis] if cluster_axis is not None else 1
+        # A second axis of width 1 needs no exchange.
+        if second_cluster_axis is not None and tuple(mesh_device.shape)[second_cluster_axis] == 1:
+            second_cluster_axis = None
+        # The op exchanges over cluster_axis first and needs it wider than 1.
+        if second_cluster_axis is not None and self.cluster_size == 1:
+            cluster_axis, second_cluster_axis = second_cluster_axis, None
+            self.cluster_axis = cluster_axis
+            self.cluster_size = tuple(mesh_device.shape)[cluster_axis]
+        self.second_cluster_axis = second_cluster_axis
         assert num_groups % self.channel_devices == 0, "num_groups must be divisible by channel mesh width"
 
         if cluster_axis is not None and self.cluster_size > 1:
@@ -883,6 +915,7 @@ class DistributedGroupNorm(Module):
         ccl_manager=None,
         core_grid: ttnn.CoreGrid | None = None,
         activation_fn: str | None = None,
+        second_cluster_axis: int | None = None,
     ) -> DistributedGroupNorm:
         module = cls(
             num_channels=torch_ref.num_channels,
@@ -894,6 +927,7 @@ class DistributedGroupNorm(Module):
             ccl_manager=ccl_manager,
             core_grid=core_grid,
             activation_fn=activation_fn,
+            second_cluster_axis=second_cluster_axis,
         )
         module.load_torch_state_dict(torch_ref.state_dict())
         return module
@@ -923,8 +957,14 @@ class DistributedGroupNorm(Module):
         ]
         return torch.cat(torch_sharded_lst, dim=0)
 
-    def forward(self, x: ttnn.Tensor, num_out_blocks=-1, compute_kernel_config=None) -> ttnn.Tensor:
+    def forward(
+        self, x: ttnn.Tensor, num_out_blocks=-1, compute_kernel_config=None, *, padded_to_real_ratio: float = 1.0
+    ) -> ttnn.Tensor:
+        """`padded_to_real_ratio` is for input whose spatial extent the caller
+        padded with zeros: the padded / real element count over the whole mesh.
+        The statistics then leave the zeros out. It needs the fused path."""
         if self.inner is not None:
+            assert padded_to_real_ratio == 1.0, "padded_to_real_ratio needs the fused path (cluster_axis is not None)"
             out = self.inner.forward(x, num_out_blocks=num_out_blocks, compute_kernel_config=compute_kernel_config)
             return _apply_activation_fn(out, self.activation_fn)
 
@@ -940,17 +980,25 @@ class DistributedGroupNorm(Module):
         x4 = x.reshape([batch_size, 1, width * height, channels])
 
         semaphores = self.ccl_manager.get_ag_ping_pong_semaphore(self.cluster_axis) if self.cluster_size > 1 else []
+        if self.second_cluster_axis is not None:
+            # Peers on the second axis increment semaphore [1]. Taking it from
+            # that axis's own pool keeps every semaphore in step with the ops of
+            # the only devices that touch it.
+            semaphores = [semaphores[0], self.ccl_manager.get_ag_ping_pong_semaphore(self.second_cluster_axis)[0]]
         persistent = None
         if self.cluster_size > 1:
-            # The fused activation does not change the stats geometry (it is applied after the
-            # AG, on the output tile), so it is deliberately NOT part of the cache key.
+            # The stats geometry follows the channels, the groups and the mesh
+            # axes, not H * W, so a new image size reuses the buffer. The fused
+            # activation does not change it either (it is applied after the AG,
+            # on the output tile), so it is deliberately NOT part of the key.
             persistent = self.ccl_manager.get_fused_norm_stats_buffer(
-                ("gn", tuple(x4.shape), self.num_padded_groups, self.cluster_axis),
+                ("gn", channels, self.num_padded_groups, self.cluster_axis, self.second_cluster_axis),
                 lambda: ttnn.experimental.dit_fused_distributed_groupnorm_create_stats_buffer(
                     x4,
                     self.num_padded_groups,
                     self.cluster_axis,
                     self.mesh_device,
+                    second_cluster_axis=self.second_cluster_axis,
                 ),
             )
 
@@ -963,13 +1011,17 @@ class DistributedGroupNorm(Module):
             cluster_axis=self.cluster_axis,
             mesh_device=self.mesh_device,
             multi_device_global_semaphore=semaphores,
-            topology=self.ccl_manager.get_topology(self.cluster_axis) if self.ccl_manager else ttnn.Topology.Linear,
+            topology=self.ccl_manager.topology if self.ccl_manager is not None else ttnn.Topology.Linear,
             input_mask=self.mask.data,
             weight=self.weight.data,
             bias=self.bias.data,
             persistent_output_buffer=persistent,
             compute_kernel_config=compute_kernel_config,
             activation=self.fused_activation,
+            # The op exchanges over the second axis with the second of the two
+            # semaphores.
+            second_cluster_axis=self.second_cluster_axis,
+            padded_to_real_ratio=padded_to_real_ratio,
         )
         out = out.reshape([batch_size, height, width, channels])
         # No-op when the activation was consumed into the op above.

@@ -30,8 +30,6 @@ import ttnn
 
 from models.experimental.ops.quasar.gpt_oss.config import MeshConfig, ModeConfig
 
-from models.experimental.ops.quasar.gpt_oss.tt import prefetch
-
 from .config import ExpertConfig, ProgramConfig
 from .decode import decode_forward
 from .prefill import prefill_forward
@@ -87,7 +85,6 @@ class Experts:
             weight_dtype=weight_dtype,
             tensor_cache_path=tensor_cache_path,
         )
-        self.weights = prefetch.prepare_expert_weights(self.weights)
 
         # Cache prefill sparsity (created once, reused for all prefill calls)
         self.prefill_sparsity = self._create_prefill_sparsity()

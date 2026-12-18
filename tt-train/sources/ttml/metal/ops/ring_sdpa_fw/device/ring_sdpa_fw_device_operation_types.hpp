@@ -5,7 +5,6 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
-#include "metal/ops/common/ring_sdpa_utils.hpp"
 #include "metal/ttnn_all_includes.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn_fixed/distributed/ttnn_ops.hpp"
@@ -23,36 +22,21 @@ struct RingSDPAFwParams {
     ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::None;
     RingDirection ring_direction =
         ttnn_fixed::distributed::RingShiftDirection::Backward;  // Direction K/V is shifting in the ring
-    RingLoadBalancing load_balancing = RingLoadBalancing::None;
-};
-
-struct RingSDPAFwChunk {
-    ttnn::Tensor query;
-    ttnn::Tensor key;
-    ttnn::Tensor value;
-    ttnn::Tensor output;
-    ttnn::Tensor intermediates;
 };
 
 struct RingSDPAFwInputs {
-    std::vector<RingSDPAFwChunk> chunks;
-};
-
-struct RingSDPAFwChunkOutputs {
-    ttnn::Tensor output;
-    ttnn::Tensor intermediates;
-};
-
-struct RingSDPAFwChunkOutputSpecs {
-    tt::tt_metal::TensorSpec output;
-    tt::tt_metal::TensorSpec intermediates;
+    ttnn::Tensor query;
+    ttnn::Tensor key;
+    ttnn::Tensor value;
+    std::optional<ttnn::Tensor> preallocated_output;         // Preallocated output buffer
+    std::optional<ttnn::Tensor> preallocated_intermediates;  // Preallocated intermediates buffer
 };
 
 using operation_attributes_t = RingSDPAFwParams;
 using tensor_args_t = RingSDPAFwInputs;
 
-using tensor_return_value_t = std::vector<RingSDPAFwChunkOutputs>;
+using tensor_return_value_t = std::tuple<ttnn::Tensor, ttnn::Tensor>;  // output, intermediates
 
-using spec_return_value_t = std::vector<RingSDPAFwChunkOutputSpecs>;
+using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
 
 }  // namespace ttml::metal::ops::ring_sdpa_fw

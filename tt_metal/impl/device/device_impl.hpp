@@ -17,7 +17,6 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/dispatch/hardware_command_queue.hpp"
-#include "llrt/hal/generated/dev_msgs.hpp"
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
 #include "impl/trace/trace_buffer.hpp"
@@ -26,8 +25,6 @@
 #include <tt-metalium/experimental/device.hpp>
 
 namespace tt::tt_metal {
-class CqBacking;
-class HostCq;
 class SubDeviceManagerTracker;
 class AllocatorImpl;
 class DispatchTopology;
@@ -41,7 +38,7 @@ class DispatchContext;
 }  // namespace experimental
 
 // A physical PCIexpress Tenstorrent device
-class Device final : public IDevice {
+class Device : public IDevice {
 public:
     Device() = delete;
     Device(
@@ -131,9 +128,7 @@ public:
     uint32_t get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const override;
 
     SystemMemoryManager& sysmem_manager() override;
-    HostCq& host_cq(uint8_t cq_id);
-    CqBacking& cq_backing();
-    HWCommandQueue& command_queue(uint8_t cq_id);
+    HWCommandQueue& command_queue(std::optional<uint8_t> cq_id = std::nullopt);
 
     // Metal trace device capture mode
     uint32_t get_trace_buffers_size() const override { return trace_buffers_size_; }
@@ -152,13 +147,6 @@ public:
     void init_command_queue_device();
 
     void init_command_queue_device_with_topology(DispatchTopology* topology);
-    // Virtual coordinates of the Tensix workers whose mailboxes follow the dispatch mode: the full grid minus claimed
-    // service cores and fabric mux cores.
-    std::unordered_set<CoreCoord> dispatch_mode_worker_cores();
-    // Points every Tensix worker back at launch slot 0 and go row 0, marks its go messages done, and fills its launch
-    // message ring with empty messages in the given dispatch mode. Workers must be idle. Claimed service cores and
-    // fabric mux cores are skipped, since their persistent kernels keep running across dispatch mode switches.
-    void reset_worker_mailboxes(dev_msgs::dispatch_mode mode);
 
     void update_smc_dispatch_telemetry_for_fast_dispatch(
         uint8_t cq_id, const dispatch_telemetry_types::SMCDispatchCoreCoords& coords);
@@ -251,13 +239,10 @@ private:
     // TODO #20966: Remove this member
     std::weak_ptr<distributed::MeshDevice> mesh_device;
 
-    // Host side of the fast-dispatch command queues: where they live, and one HostCq per hardware CQ over it.
-    void create_host_cqs();
-    void destroy_host_cqs();
-    std::unique_ptr<CqBacking> cq_backing_;
-    std::vector<std::unique_ptr<HostCq>> host_cqs_;
+    std::unique_ptr<SystemMemoryManager> sysmem_manager_;
     uint8_t num_hw_cqs_ = 1;
 
+    // SystemMemoryManager is the interface to the hardware command queue
     std::vector<std::unique_ptr<HWCommandQueue>> command_queues_;
 
     std::set<CoreCoord> ethernet_cores_;

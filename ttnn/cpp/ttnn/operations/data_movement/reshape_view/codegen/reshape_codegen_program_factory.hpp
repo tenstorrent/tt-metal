@@ -7,9 +7,10 @@
 #include <optional>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 #include "ttnn/device_operation.hpp"
-#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_plan.hpp"
 
 #include "ttnn/tensor/tensor.hpp"
@@ -38,7 +39,7 @@ struct ReshapeCodegenInputs {
 
 // Row-major stick and slab programs.
 struct ReshapeCodegenRMProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const ReshapeCodegenParams& operation_attributes,
         const ReshapeCodegenInputs& tensor_args,
         Tensor& tensor_return_value);
@@ -46,28 +47,30 @@ struct ReshapeCodegenRMProgramFactory {
 
 // LCM TILE program: the compute engine untilizes and re-tilizes each chunk, so it needs no device-side table.
 struct ReshapeCodegenLcmProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const ReshapeCodegenParams& operation_attributes,
         const ReshapeCodegenInputs& tensor_args,
         Tensor& tensor_return_value);
 };
 
-// Tile-row permutation TILE program. Its plan table is a device tensor the program reads, so the factory parks it on
-// the artifact's op_owned_tensors; the table then lives exactly as long as the cached program.
+// Tile-row permutation TILE program. Its plan table is a device tensor the program reads, so the factory builds the
+// whole workload and parks the table on it; the table then lives exactly as long as the cached workload.
 struct ReshapeCodegenTileRowsProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
         const ReshapeCodegenParams& operation_attributes,
         const ReshapeCodegenInputs& tensor_args,
-        Tensor& tensor_return_value);
+        Tensor& tensor_return_value,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 };
 
 // Segment-map TILE program, for widths that are not multiples of 32, and the fallback for tile-rows and LCM plans
-// that do not fit live L1. Its map is a device tensor parked on the artifact as the tile-rows table is.
+// that do not fit live L1. Its map is a device tensor parked on the workload as the tile-rows table is.
 struct ReshapeCodegenTileMappedProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
         const ReshapeCodegenParams& operation_attributes,
         const ReshapeCodegenInputs& tensor_args,
-        Tensor& tensor_return_value);
+        Tensor& tensor_return_value,
+        const ttnn::MeshCoordinateRangeSet& tensor_coords);
 };
 
 }  // namespace ttnn::prim

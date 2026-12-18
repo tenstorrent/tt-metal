@@ -8,7 +8,6 @@
 
 namespace ttnn {
 
-[[deprecated("moreh_group_norm is deprecated and will be removed after 2026-12-30. Use ttnn::group_norm instead.")]]
 std::vector<std::optional<Tensor>> moreh_group_norm(
     const Tensor& input,
     uint32_t num_groups,

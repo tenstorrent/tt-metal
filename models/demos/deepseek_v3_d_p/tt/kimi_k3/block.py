@@ -19,7 +19,6 @@ answers `writes_kv`, and a residual it talks to rather than carries.
 
 from __future__ import annotations
 
-import os
 from typing import Optional
 
 import ttnn
@@ -74,14 +73,9 @@ class TtKimiK3Block(LightweightModule):
         moe_impl: Optional[str] = None,  # tt/moe_impl.py: "block" (K3's default) / "ttmoe"
     ):
         super().__init__()
-        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7;
-        # PREFILL_FUSED_RMSNORM=0 opts out (a [RING,RING] seam stage, whose host cannot resolve every chip of the mesh).
+        # The attention and FFN norms as one fused distributed op (USE_FUSED_PREFILL_RMSNORM), as GLM-5.3 and K2.7.
         if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = (
-                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                and is_blackhole()
-                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-            )
+            use_fused_rmsnorm = getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False) and is_blackhole()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
         # attention runs per chunk at the per-chunk size; the FFN (ffn_norm, MoE / dense FFN) runs once over
         # all forward_chunks * seq_len tokens, so the MoE is sized for them.
@@ -311,8 +305,6 @@ class TtKimiK3Block(LightweightModule):
         packed_padding_config=None,
         attn_input_tap=None,
         zero_pad: bool = False,
-        d2h_service=None,
-        ack_records: Optional[list] = None,
     ) -> None:
         """One layer of a packed forward, folded into `residual`: ``len(ctxs)`` chunks back to back on each SP
         chip, ``rows // len(ctxs)`` rows each.
@@ -330,14 +322,11 @@ class TtKimiK3Block(LightweightModule):
             MLA layer, its KV write and pad-zero).
         empty: per chunk, whether it is empty. A traced forward runs every position below its active_chunks (an
             empty one there in a scratch slot) and passes the tail past it as empty.
-        zero_pad: on an MLA layer, zero each chunk's KV pad window, acking only through d2h_service.
-        d2h_service / ack_records: chunk position k sends its persistent 12 B record ``ack_records[k]`` after its
-            attention (on an MLA layer, after its KV write and pad-zero).
+        zero_pad: on an MLA layer, zero each chunk's KV pad window without acking it (the caller acks later).
         """
         n = len(ctxs)
         assert n == self.forward_chunks, f"{n} chunks for a block built for {self.forward_chunks}"
         assert len(empty) == n
-        assert d2h_service is None or (ack_records is not None and len(ack_records) == n)
         hidden = residual.open(self.local_idx)
         if attn_input_tap is not None:
             attn_input_tap(self.local_idx, hidden)
@@ -355,7 +344,6 @@ class TtKimiK3Block(LightweightModule):
             out_k = self.attention.forward(normed_k, ctx)
             ttnn.deallocate(normed_k)
             ack = None if on_layer_complete is None else (lambda layer, _k=k: on_layer_complete(layer, _k))
-            record = None if d2h_service is None else ack_records[k]
             if self.attention.writes_kv:
                 zero_pad_and_ack(
                     kvpe_cache=ctx.kvpe_cache,
@@ -369,19 +357,19 @@ class TtKimiK3Block(LightweightModule):
                     seq_len_local=rows,
                     actual_end=ctx.actual_end,
                     metadata=ctx.metadata,
-                    d2h_service=d2h_service,
-                    metadata_msg=record,
+                    d2h_service=None,
+                    metadata_msg=None,
                     on_layer_complete=ack,
                     trace_controller=getattr(self, "_trace_controller", None),
                     tp_axis=self.attention.mla.tp_shard_kv_axis,
-                    zero_only=zero_pad and d2h_service is None,
+                    zero_only=zero_pad,
                 )
-            elif d2h_service is not None or (ack is not None and not zero_pad):
+            elif ack is not None and not zero_pad:
                 send_layer_ack(
                     mesh_device=self.mesh_device,
                     global_layer_idx=self.layer_idx,
-                    d2h_service=d2h_service,
-                    metadata_msg=record,
+                    d2h_service=None,
+                    metadata_msg=None,
                     on_layer_complete=ack,
                     trace_controller=getattr(self, "_trace_controller", None),
                 )

@@ -49,6 +49,12 @@ ALLOWED_UMD_HEADERS = {
     "tt-umd/types/cluster_descriptor_types.hpp",
     "tt-umd/types/core_coordinates.hpp",
     "tt-umd/types/xy_pair.hpp",
+    # PhysicalSystemDescriptor holds a tt::umd::SemVer by value. semver.hpp already reached the
+    # API through cluster_descriptor_types.hpp; it is listed so the header can include it directly.
+    "tt-umd/utils/semver.hpp",
+    # SemVer is defined here; tt-umd/utils/semver.hpp only wraps it. Included directly so
+    # misc-include-cleaner is satisfied.
+    "tt-umd-utils/semver.hpp",
 }
 
 ALLOWED_PREFIXES = {
@@ -57,6 +63,7 @@ ALLOWED_PREFIXES = {
     "tt-metalium",
     "tt_stl",
     "tt-umd",
+    "tt-umd-utils",
     "fmt",
     "enchantum",
     "nlohmann",

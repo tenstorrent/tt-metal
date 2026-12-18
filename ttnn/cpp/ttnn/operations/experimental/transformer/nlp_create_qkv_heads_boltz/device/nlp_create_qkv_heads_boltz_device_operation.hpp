@@ -11,10 +11,8 @@
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"  // exposes ttnn::MemoryConfig alias used in member/signature declarations
 #include "ttnn/distributed/types.hpp"  // exposes ttnn::MeshCoordinate used in override_runtime_arguments()
-#include "ttnn/metal_v2_artifacts.hpp"
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 namespace ttnn::operations::experimental::transformer {
 
@@ -38,12 +36,13 @@ struct NlpCreateHeadsBoltzDeviceOperation {
     using tensor_return_value_t = std::tuple<Tensor, Tensor, Tensor>;
 
     struct Interleaved {
-        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        static tt::tt_metal::ProgramDescriptor create_descriptor(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value);
 
-        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        static void override_runtime_arguments(
+            tt::tt_metal::Program& program,
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,

@@ -23,7 +23,7 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical, decode_tail
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     kda_device_params,
     kda_state_patterns,
@@ -32,7 +32,6 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     read_slab_layer,
     write_slab_layer,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
     KdaContractGeometry,
     KdaStates,
@@ -103,8 +102,8 @@ def _single_stage_layout(mesh_device, slab, count):
     ]
 
 
-# The meshes K3 runs on: SP on axis 0 of the 8x4 Galaxy, of a 2x4 LoudBox and of a 4x4 stage (a Galaxy tray half,
-# run_4x4_stage_tests.sh).
+# The meshes K3 runs on: SP on axis 0 of the 8x4 Galaxy and of a 2x4 LoudBox, SP on the axis-1 ring of a 4x4 stage (a
+# Galaxy tray half, run_4x4_stage_tests.sh).
 @pytest.mark.parametrize(
     "mesh_device,device_params,sp_axis",
     [
@@ -115,7 +114,7 @@ def _single_stage_layout(mesh_device, slab, count):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=f"mesh-{shape[0]}x{shape[1]}"),
             id=case_id,
         )
-        for shape, sp_axis, case_id in (((8, 4), 0, "8x4"), ((2, 4), 0, "2x4"), ((4, 4), 0, "4x4"))
+        for shape, sp_axis, case_id in (((8, 4), 0, "8x4"), ((2, 4), 0, "2x4"), ((4, 4), 1, "4x4-sp1"))
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -150,14 +149,13 @@ def test_slabs_round_trip_and_table(mesh_device, device_params, sp_axis, layer_i
         for row in range(rows):
             for col in range(cols):
                 want_rec, want_conv = _expected_chip(geometry, recurrent, convolution, **stored_by(row, col))
-                assert_equal(
-                    want_rec, rec_shards[(row, col)][batch], name=f"S slot{slot} L{layer} ({row},{col})", bitwise=True
+                assert_bit_identical(
+                    want_rec, rec_shards[(row, col)][batch], name=f"S slot{slot} L{layer} ({row},{col})"
                 )
-                assert_equal(
+                assert_bit_identical(
                     want_conv,
                     decode_tail(conv_shards[(row, col)][batch], KDA_CONVOLUTION_PAGE_CHANNELS),
                     name=f"conv slot{slot} L{layer} ({row},{col})",
-                    bitwise=True,
                 )
 
     def host(state):
@@ -173,7 +171,7 @@ def test_slabs_round_trip_and_table(mesh_device, device_params, sp_axis, layer_i
     # 2. The chips' stored heads assemble back into every chip's native carry.
     for (slot, layer), state in natives.items():
         for index, (want, got) in enumerate(zip(host(state), imported(slot, layer), strict=True)):
-            assert_equal(want, got, name=f"read back slot{slot} L{layer} shard{index}", bitwise=True)
+            assert_bit_identical(want, got, name=f"read back slot{slot} L{layer} shard{index}")
 
     # 4. The address table resolves every (layer, segment, slot) to the right bytes, and the segment
     #    numbering alone reassembles the global state.
@@ -215,9 +213,7 @@ def test_slabs_round_trip_and_table(mesh_device, device_params, sp_axis, layer_i
             )
             for segment in range(geometry.recurrent_segments_per_layer)
         }
-        assert_equal(
-            recurrent, assemble_recurrent(rec_segments, geometry), name=f"table S slot{slot} L{layer}", bitwise=True
-        )
+        assert_bit_identical(recurrent, assemble_recurrent(rec_segments, geometry), name=f"table S slot{slot} L{layer}")
         conv_segments = {
             segment: convolution_segment_to_torch(
                 table.read_device_chunk(
@@ -227,11 +223,8 @@ def test_slabs_round_trip_and_table(mesh_device, device_params, sp_axis, layer_i
             )
             for segment in range(geometry.convolution_segments_per_layer)
         }
-        assert_equal(
-            convolution,
-            assemble_convolution(conv_segments, geometry),
-            name=f"table conv slot{slot} L{layer}",
-            bitwise=True,
+        assert_bit_identical(
+            convolution, assemble_convolution(conv_segments, geometry), name=f"table conv slot{slot} L{layer}"
         )
 
     # 5. A UMD read at the documented address matches the table's own read.

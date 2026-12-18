@@ -66,9 +66,9 @@ void DispatchKernelInitializer::init(
 
     devices_ = devices;
 
-    // Mock devices and emulated chips in slow dispatch run no dispatch firmware
-    if (!cluster_.runs_dispatch_firmware()) {
-        log_info(tt::LogMetal, "Skipping dispatch firmware initialization: the devices run no dispatch firmware");
+    // Mock and emulated devices run no dispatch firmware (tt-emule's command queue stands in for it)
+    if (cluster_.is_mock_or_emulated()) {
+        log_info(tt::LogMetal, "Skipping dispatch firmware initialization for mock/emulated devices");
         return;
     }
 
@@ -99,15 +99,15 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
         return;
     }
 
-    // Mock devices have no dispatch firmware to tear down
-    if (!cluster_.runs_dispatch_firmware()) {
+    // Mock and emulated devices have no dispatch firmware to tear down
+    if (cluster_.is_mock_or_emulated()) {
         init_done.erase(key);
         return;
     }
 
-    // After a device error the dispatcher is stuck on the failed worker and never runs terminate; the RISC reset
+    // After an L1 ECC halt the dispatcher is stuck on the halted worker and never runs terminate; the RISC reset
     // in RiscFirmwareInitializer::teardown stops the dispatch cores instead.
-    const bool dispatch_live = !descriptor_->metal_context().device_error_detected();
+    const bool dispatch_live = !descriptor_->metal_context().l1_ecc_halt_detected();
     if (dispatch_live) {
         terminate_command_queues();
     }
@@ -128,7 +128,7 @@ void DispatchKernelInitializer::teardown(std::unordered_set<InitializerKey>& ini
 bool DispatchKernelInitializer::is_initialized() const { return initialized_; }
 
 void DispatchKernelInitializer::compile_dispatch_kernels() {
-    if (!cluster_.runs_dispatch_firmware()) {
+    if (cluster_.is_mock_or_emulated()) {
         return;
     }
 
@@ -179,7 +179,7 @@ void DispatchKernelInitializer::compile_dispatch_kernels() {
 void DispatchKernelInitializer::init_device_command_queues() {
     // Initialize device-side command queues (parallelized per MMIO device).
 
-    if (!cluster_.runs_dispatch_firmware()) {
+    if (cluster_.is_mock_or_emulated()) {
         return;
     }
 

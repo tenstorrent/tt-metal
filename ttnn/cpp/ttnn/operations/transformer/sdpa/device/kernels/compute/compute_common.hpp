@@ -32,16 +32,6 @@
 #include "experimental/llk_sfpu/ckernel_sfpu_sdpa.h"
 #endif
 
-// SDPA queues share the same producer and consumer pointer updates. Pass the id
-// by value to avoid spilling the CB object, and keep one copy per TRISC.
-static __attribute__((noinline, noclone)) void sdpa_cb_push_back_out_of_line(uint32_t cb_id, uint32_t num_tiles) {
-    CircularBuffer(cb_id).push_back(num_tiles);
-}
-
-static __attribute__((noinline, noclone)) void sdpa_cb_pop_front_out_of_line(uint32_t cb_id, uint32_t num_tiles) {
-    CircularBuffer(cb_id).pop_front(num_tiles);
-}
-
 ALWI void sdpa_reduce_copy_tile_to_dst_init_short(uint32_t cbid, uint32_t transpose = 0) {
     UNPACK((llk_unpack_A_init<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
         transpose, true /*transpose within 16x16 face*/, cbid)));
@@ -321,9 +311,8 @@ void reduce_c(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_
  * the max equals the peak as the FPU later reads it from in0_cb and (in0 - max) peaks at exactly 0.
  * out_cb gets the max in column 0 of each tile, as reduce_c does.
  */
-template <uint32_t rows>
-void reduce_max_row_fp32_impl(
-    uint32_t in0_cb, uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_max, bool is_sink = false) {
+template <uint32_t in0_cb, uint32_t rows>
+void reduce_max_row_fp32(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_max = false) {
     CircularBuffer cb_in0(in0_cb);
     CircularBuffer cb_out(out_cb);
     // Precondition: in0_cb has rows*cols produced, in row-major order
@@ -341,17 +330,14 @@ void reduce_max_row_fp32_impl(
         tile_regs_acquire();
         reconfig_data_format_srca(in0_cb);
         copy_init(in0_cb);
+        binary_max_tile_init();
         copy_tile(in0_cb, i * cols, max_dst_idx);
-        // A sink tile already holds the row maximum in column zero. All other columns are padding.
-        if (!is_sink) {
-            binary_max_tile_init();
-            for (uint32_t j = 1; j < cols; j++) {
-                copy_tile(in0_cb, i * cols + j, in_dst_idx);
-                binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx);
-            }
-            sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
-            sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(max_dst_idx);
+        for (uint32_t j = 1; j < cols; j++) {
+            copy_tile(in0_cb, i * cols + j, in_dst_idx);
+            binary_max_tile(max_dst_idx, in_dst_idx, max_dst_idx);
         }
+        sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
+        sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(max_dst_idx);
         if (do_eltwise_max) {
             reconfig_data_format_srca(prev_cb);
             copy_init(prev_cb);
@@ -365,14 +351,7 @@ void reduce_max_row_fp32_impl(
         tile_regs_release();
     }
 
-    sdpa_cb_push_back_out_of_line(out_cb, rows);
-}
-
-// Keep the CB id in the caller's template interface, but share the reduction
-// across score and sink queues with the same number of rows.
-template <uint32_t in0_cb, uint32_t rows>
-ALWI void reduce_max_row_fp32(uint32_t out_cb, uint32_t prev_cb, uint32_t cols, bool do_eltwise_max = false) {
-    reduce_max_row_fp32_impl<rows>(in0_cb, out_cb, prev_cb, cols, do_eltwise_max);
+    cb_out.push_back(rows);
 }
 
 #ifdef TRISC_MATH
@@ -406,9 +385,9 @@ void recip_block_inplace(uint32_t in_cb, uint32_t num_tiles) {
         pack_tile(0, in_cb);
         tile_regs_release();
     }
-    sdpa_cb_pop_front_out_of_line(in_cb, num_tiles);
+    cb_in.pop_front(num_tiles);
     cb_in.reserve_back(num_tiles);
-    sdpa_cb_push_back_out_of_line(in_cb, num_tiles);
+    cb_in.push_back(num_tiles);
 }
 
 /**
@@ -520,17 +499,24 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
         }
     }
     if constexpr (do_reduce) {
-        sdpa_cb_push_back_out_of_line(reduce_cb, rows);
+        cb_reduce.push_back(rows);
     }
 
     PACK((llk_pack_relu_config(ReluConfig::none())));
 }
 
-// Chunk correction, sink rescaling and normalization perform the same broadcast. Only
-// the packer setup and output CB lifecycle depend on accumulation.
-template <uint32_t rows, uint32_t cols, bool immediate_pop>
-__attribute__((noinline, noclone)) void mul_block_bcast_cols_impl(
-    uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, bool pack_accumulate) {
+/**
+ * out_cb = in0_cb * in1_cb
+ * @tparam rows - Number of rows of tiles
+ * @tparam cols - Number of columns of tiles
+ * @tparam immediate_pop - If true, uses tile-by-tile processing with immediate CB pop after each tile.
+ *                         If false, uses batched processing with deferred CB pop, processing multiple tiles in
+ * parallel.
+ * @tparam pack_accumulate - If true, enables L1 accumulation to accumulate results onto existing tiles
+ *                           in out_cb. Only supported when immediate_pop=false.
+ */
+template <uint32_t rows, uint32_t cols, bool immediate_pop, bool pack_accumulate>
+void mul_block_bcast_cols(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
     CircularBuffer cb_in0(in0_cb);
     CircularBuffer cb_in1(in1_cb);
     CircularBuffer cb_out(out_cb);
@@ -550,6 +536,7 @@ __attribute__((noinline, noclone)) void mul_block_bcast_cols_impl(
     cb_in1.wait_front(rows);
 
     if constexpr (immediate_pop) {
+        static_assert(!pack_accumulate, "Unsupported parameter configuration");
         for (uint32_t i = 0; i < rows; ++i) {
             for (uint32_t j = 0; j < cols; ++j) {
                 tile_regs_acquire();
@@ -592,31 +579,17 @@ __attribute__((noinline, noclone)) void mul_block_bcast_cols_impl(
                 tile_regs_release();
             }
         }
-        sdpa_cb_pop_front_out_of_line(in1_cb, rows);
-        sdpa_cb_pop_front_out_of_line(in0_cb, num_tiles);
+        cb_in1.pop_front(rows);
+        cb_in0.pop_front(num_tiles);
         if (pack_accumulate) {
             PACK((llk_pack_reconfig_l1_acc(false)));
-            sdpa_cb_pop_front_out_of_line(out_cb, num_tiles);
+            cb_out.pop_front(num_tiles);
             cb_out.reserve_back(num_tiles);
+            cb_out.push_back(num_tiles);
+        } else {
+            cb_out.push_back(num_tiles);
         }
-        sdpa_cb_push_back_out_of_line(out_cb, num_tiles);
     }
-}
-
-/**
- * out_cb = in0_cb * in1_cb
- * @tparam rows - Number of rows of tiles
- * @tparam cols - Number of columns of tiles
- * @tparam immediate_pop - If true, uses tile-by-tile processing with immediate CB pop after each tile.
- *                         If false, uses batched processing with deferred CB pop, processing multiple tiles in
- * parallel.
- * @tparam pack_accumulate - If true, enables L1 accumulation to accumulate results onto existing tiles
- *                           in out_cb. Only supported when immediate_pop=false.
- */
-template <uint32_t rows, uint32_t cols, bool immediate_pop, bool pack_accumulate>
-void mul_block_bcast_cols(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
-    static_assert(!immediate_pop || !pack_accumulate, "Unsupported parameter configuration");
-    mul_block_bcast_cols_impl<rows, cols, immediate_pop>(in0_cb, in1_cb, out_cb, pack_accumulate);
 }
 
 /**
@@ -732,12 +705,12 @@ void add_block_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
         tile_regs_release();
     }
 
-    sdpa_cb_pop_front_out_of_line(in0_cb, num_tiles);
+    cb_in0.pop_front(num_tiles);
     if (pop_in1) {
-        sdpa_cb_pop_front_out_of_line(in1_cb, num_tiles);
+        cb_in1.pop_front(num_tiles);
     }
     cb_in0.reserve_back(num_tiles);
-    sdpa_cb_push_back_out_of_line(in0_cb, num_tiles);
+    cb_in0.push_back(num_tiles);
 }
 
 void mul_tiles_bcast_cols_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
@@ -840,7 +813,7 @@ void sub_exp_block(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t n
         tile_regs_wait();
         pack_tile(0, out_cb);
         tile_regs_release();
-        sdpa_cb_push_back_out_of_line(out_cb, 1);
+        cb_out.push_back(1);
     }
 }
 
@@ -1228,9 +1201,9 @@ ALWI void matmul_blocks(
         in0_index_offset += subblock_h * in0_block_w;
         in0_wait_tiles += in0_subblock_num_tiles;
         // Somewhat granularize the push of in0 subblocks
-        sdpa_cb_push_back_out_of_line(out_cb, in0_subblock_all_cols_num_tiles);
+        cb_out.push_back(in0_subblock_all_cols_num_tiles);
     }
-    sdpa_cb_pop_front_out_of_line(in1_cb, K * N);
+    cb_in1.pop_front(K * N);
 }
 
 template <uint32_t M>
@@ -1755,10 +1728,14 @@ void sdpa_inner_loop(
     const ChunkedContext& chunked = {},
     // RING only: padded multicast slots the reader runs after this core's Q chunks; their K/V are drained.
     [[maybe_unused]] const uint32_t padded_q_slots = 0) {
-    // These CB ids stay fixed. For the ping-pong buffers, use the current alias at each call.
+    // Parameter-stable CB locals. Aliases (cb_sum_A/B, cb_max_A/B, cb_out_im_A/B) are
+    // std::swap-mutated below, so they use inline CircularBuffer(alias).method() at the call
+    // sites instead. cb_out is constructed conditionally near its consumer (cur.out target).
+    CircularBuffer cb_q_in_obj(cb_q_in);
     CircularBuffer cb_k_in_obj(cb_k_in);
     CircularBuffer cb_v_in_obj(cb_v_in);
     CircularBuffer cb_qk_im_obj(cb_qk_im);
+    CircularBuffer cb_attention_sink_obj(cb_attention_sink);
     CircularBuffer cb_lse_in_obj(cb_lse_in);
     CircularBuffer cb_prev_out_obj(cb_prev_out);
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
@@ -1862,8 +1839,8 @@ void sdpa_inner_loop(
             if (sdpa_type == RING && !chunked_enabled && k_chunk >= causal_k_limit && is_causal) {
                 cb_k_in_obj.wait_front(k_chunk_tiles);
                 cb_v_in_obj.wait_front(v_chunk_tiles);
-                sdpa_cb_pop_front_out_of_line(cb_k_in, k_chunk_tiles);
-                sdpa_cb_pop_front_out_of_line(cb_v_in, v_chunk_tiles);
+                cb_k_in_obj.pop_front(k_chunk_tiles);
+                cb_v_in_obj.pop_front(v_chunk_tiles);
 
                 continue;
             }
@@ -1953,7 +1930,7 @@ void sdpa_inner_loop(
                     // Warning: this won't work if cb_qk_im is double-buffered -- the stamps would land
                     // in the other buffer, leaving the QK scores unmasked.
                     cb_qk_im_obj.wait_front(Sk_chunk_t * Sq_chunk_t);
-                    sdpa_cb_pop_front_out_of_line(cb_qk_im, Sk_chunk_t * Sq_chunk_t);
+                    cb_qk_im_obj.pop_front(Sk_chunk_t * Sq_chunk_t);
                     cb_qk_im_obj.reserve_back(Sk_chunk_t * Sq_chunk_t);
                     // Chunked-prefill: feed abs K (matches abs q_start_tile so diag stamp lines up).
                     uint32_t k_start_tile_for_mask;
@@ -1997,7 +1974,7 @@ void sdpa_inner_loop(
                         k_start_tile_for_mask,
                         lw_straddle_col,
                         lw_straddle_jump);
-                    sdpa_cb_push_back_out_of_line(cb_qk_im, Sk_chunk_t * Sq_chunk_t);
+                    cb_qk_im_obj.push_back(Sk_chunk_t * Sq_chunk_t);
                 } else {
                     add_block_inplace(cb_qk_im, cb_mask_in, qk_chunk_tiles);
                 }
@@ -2057,7 +2034,7 @@ void sdpa_inner_loop(
                 out_subblock_w,
                 false /*transpose*/);
 
-            sdpa_cb_pop_front_out_of_line(cb_qk_im, qk_chunk_tiles);
+            cb_qk_im_obj.pop_front(qk_chunk_tiles);
             reconfig_data_format(alias_prev_max, alias_cur_max);
 
             /* OUT_ACC += OUT_IM */
@@ -2067,7 +2044,7 @@ void sdpa_inner_loop(
                  * Scale is fused into exp again since max is the max of unscaled scores.
                  */
                 sub_exp_block<scale_fp32>(alias_prev_max, alias_cur_max, cb_exp_max_diff, Sq_chunk_t);
-                sdpa_cb_pop_front_out_of_line(alias_prev_max, Sq_chunk_t);
+                CircularBuffer(alias_prev_max).pop_front(Sq_chunk_t);
 
                 /**
                  * cb_prev_sum *= cb_exp_max_diff
@@ -2117,22 +2094,17 @@ void sdpa_inner_loop(
 
             // 1. Update running max: cur_max = max(prev_max, attention_sink)
             //    This compares the previous max with the sink logit
-#ifdef SDPA_EXACT_FP32_ROW_MAX
-            reduce_max_row_fp32_impl<Sq_chunk_t>(
-                cb_attention_sink, alias_cur_max, alias_prev_max, 1, true, /*is_sink=*/true);
-#else
             reconfig_data_format(cb_attention_sink, cb_identity_scale_in);
 
             reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_attention_sink, cb_identity_scale_in, Sq_chunk_t, 1>(
                 alias_cur_max, alias_prev_max, true);
-#endif
 
             // 2. Compute exp((prev_max - cur_max) * scale) to rescale previous statistics
             //    The max CBs can be fp32 while exp_max_diff stays at the stats format.
             reconfig_data_format(alias_prev_max, alias_cur_max);
             pack_reconfig_data_format(cb_exp_max_diff);
             sub_exp_block<scale_fp32>(alias_prev_max, alias_cur_max, cb_exp_max_diff, Sq_chunk_t);
-            sdpa_cb_pop_front_out_of_line(alias_prev_max, Sq_chunk_t);
+            CircularBuffer(alias_prev_max).pop_front(Sq_chunk_t);
 
             // 3. Rescale previous sum: prev_sum *= exp(prev_max - cur_max)
             mul_tiles_bcast_cols_inplace(alias_prev_sum, cb_exp_max_diff, Sq_chunk_t);
@@ -2226,20 +2198,20 @@ void sdpa_inner_loop(
             mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(alias_mm2_prev_out, alias_prev_sum, cb_out);
 
             // free up cb_prev_max after K chunks
-            sdpa_cb_pop_front_out_of_line(alias_prev_max, Sq_chunk_t);
+            CircularBuffer(alias_prev_max).pop_front(Sq_chunk_t);
         }
 
         // When q_per_core == 1, Q is identical across ring iterations so we keep it
         // fronted in the CB and only pop on the last iteration to avoid redundant DRAM re-reads.
         if (q_per_core > 1 || is_last_ring_iter) {
-            sdpa_cb_pop_front_out_of_line(cb_q_in, q_chunk_tiles);
+            cb_q_in_obj.pop_front(q_chunk_tiles);
         }
 
         // Under global Q scheduling the reader pushes one cb_attention_sink slot per Q iter,
         // so we must drain matching slots inside this loop. Pre-PR the push/pop pair was
         // 1:1 outside the loop; the new cadence is 1:1 per iter.
         if constexpr (use_attention_sink) {
-            sdpa_cb_pop_front_out_of_line(cb_attention_sink, Sq_chunk_t);
+            cb_attention_sink_obj.pop_front(Sq_chunk_t);
         }
     }
 
@@ -2261,16 +2233,16 @@ void sdpa_inner_loop(
                     KV_chunks_processed_in_iter++;
                     cb_k_in_obj.wait_front(k_chunk_tiles);
                     cb_v_in_obj.wait_front(v_chunk_tiles);
-                    sdpa_cb_pop_front_out_of_line(cb_k_in, k_chunk_tiles);
-                    sdpa_cb_pop_front_out_of_line(cb_v_in, v_chunk_tiles);
+                    cb_k_in_obj.pop_front(k_chunk_tiles);
+                    cb_v_in_obj.pop_front(v_chunk_tiles);
                 }
             }
         }
         if (KV_chunks_processed_in_iter % 2 == 0) {
             cb_k_in_obj.wait_front(k_chunk_tiles);
             cb_v_in_obj.wait_front(v_chunk_tiles);
-            sdpa_cb_pop_front_out_of_line(cb_k_in, k_chunk_tiles);
-            sdpa_cb_pop_front_out_of_line(cb_v_in, v_chunk_tiles);
+            cb_k_in_obj.pop_front(k_chunk_tiles);
+            cb_v_in_obj.pop_front(v_chunk_tiles);
         }
     }
 }

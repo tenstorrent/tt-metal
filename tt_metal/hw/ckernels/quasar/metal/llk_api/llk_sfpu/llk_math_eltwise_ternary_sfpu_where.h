@@ -15,8 +15,7 @@ namespace ckernel {
 /**
  * @brief Initializes the SFPU for ternary where operations.
  *
- * Programs ADDR_MOD_7 (dest.incr=0) via the common SFPU init, plus ADDR_MOD_6
- * (dest.incr=2) for the replayed where body's stores.
+ * Programs shared SFPU state (ADDR_MOD_7) via the common ternary init
  *
  * @tparam APPROXIMATE  Unused for where; kept for API parity with other SFPU ops.
  */
@@ -28,14 +27,11 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
 /**
  * @brief Executes a ternary per-lane where select over DEST tiles.
  *
- * Calls @c calculate_where once through the ternary params wrapper; it takes a @c VectorMode argument,
- * so it walks the faces itself.
+ * Dispatches @c calculate_where face-by-face via the ternary params wrapper.
  * Per-lane result: @c out = (cond != 0) ? true_val : false_val.
  *
  * @tparam APPROXIMATE   Unused for where; kept for API parity with other SFPU ops.
- * @tparam DATA_FORMAT   Math-side data format. @c DataFormat::Int32 makes the SFPU load/store Dest as INT32; the
- *                       float and MX formats use the default load/store mode; other formats fail a static_assert in
- *                       @c calculate_where.
+ * @tparam data_format   Unused at call time; kept for API parity with other SFPU ops.
  *
  * @param dst_index0  DEST tile index for the condition operand.
  * @param dst_index1  DEST tile index for the true-branch operand.
@@ -43,7 +39,7 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
  * @param odst        DEST tile index that receives the result.
  * @param vector_mode Must be @c VectorMode::RC; Quasar only supports full-tile mode.
  */
-template <bool APPROXIMATE, DataFormat DATA_FORMAT>
+template <bool APPROXIMATE, DataFormat data_format /*maybe_unused*/>
 inline void llk_math_eltwise_ternary_sfpu_where(
     std::uint32_t dst_index0,
     std::uint32_t dst_index1,
@@ -55,7 +51,7 @@ inline void llk_math_eltwise_ternary_sfpu_where(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_where,
-        (DATA_FORMAT, APPROXIMATE, SFPU_ITERATIONS),
+        (APPROXIMATE, SFPU_ITERATIONS),
         dst_index0,
         dst_index1,
         dst_index2,

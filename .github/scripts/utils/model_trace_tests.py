@@ -166,10 +166,7 @@ def main():
             write_matrix_output(audit_matrix(tests, sku_config, args.skus, args.model))
             return
         test = select_test(tests, args.test_name, args.sku)
-        matrix = build_test_matrix([test], [args.sku], sku_config)
-        if not matrix:
-            raise ValueError(f"{args.test_name!r} is deprecated on SKU {args.sku!r}")
-        entry = matrix[0]
+        entry = build_test_matrix([test], [args.sku], sku_config)[0]
         command = tracked_command(entry["cmd"])
     except ValueError as error:
         parser.error(str(error))

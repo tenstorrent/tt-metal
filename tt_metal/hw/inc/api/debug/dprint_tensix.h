@@ -329,16 +329,9 @@ inline void dprint_tensix_dest_row(DataFormat data_format, uint32_t row) {
 // that rendezvous, so keeping pack off DEST is the caller's responsibility, and the acquire-to-commit
 // window is what provides it: math owns DEST there and pack is still waiting on it. Called outside
 // that window, this races an in-flight pack.
-// With unpack-to-dest, call it after tile_regs_return<MATH, UNPACK>(), and there is no rendezvous: unpack writes DEST
-// only inside a loan, and the return gives the section back to math once unpack's DEST writes have drained.
 inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
-    if constexpr (UnpackToDestEn) {
-        // The return's wait is a Tensix instruction the math RISC runs ahead of; the sync retires it.
-        MATH(ckernel::tensix_sync());
-    } else {
-        UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
-        MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());
-    }
+    UNPACK(ckernel::dbg_thread_halt<ckernel::UnpackThreadId>());
+    MATH(ckernel::dbg_thread_halt<ckernel::MathThreadId>());
     MATH({
         // Reading DEST at the wrong element width yields plausible-looking garbage rather than an
         // obvious failure, so refuse formats this path has not been validated against. Note the
@@ -367,7 +360,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         } else {
             // Program Math's section for MMIO DEST reads. configure_dest_access issues RMWCIB config writes,
             // so wait for the config unit before the first read.
-            ckernel::configure_dest_access<ckernel::ThreadId::MathThreadId>(read_format, /*enable_swizzle=*/true);
+            ckernel::configure_dest_access<ckernel::MathThreadId>(read_format, /*enable_swizzle=*/true);
             ckernel::wait_cfg_idle();
 
             DPRINT("Tile ID = {}\n", tile_id);
@@ -376,9 +369,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
             }
         }
     })
-    if constexpr (!UnpackToDestEn) {
-        MATH(ckernel::dbg_thread_unhalt<ckernel::ThreadId::MathThreadId>());
-    }
+    MATH(ckernel::dbg_thread_unhalt<ckernel::MathThreadId>());
 }
 #else
 // Print the contents of tile with index tile_id within the destination register

@@ -24,6 +24,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
@@ -59,10 +60,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    _perf_unpack_set_valid(ckernel::p_srcs::SrcB);
+                    _perf_unpack_set_valid(ckernel::SrcB);
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        _perf_unpack_set_valid(ckernel::p_srcs::SrcA);
+                        _perf_unpack_set_valid(ckernel::SrcA);
                     }
                 }
             }
@@ -94,6 +95,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX          = params.DST_INDEX;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -121,9 +123,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
                     {
-                        _perf_math_clear_valid(ckernel::p_srcs::SrcA);
+                        _perf_math_clear_valid(ckernel::SrcA);
                     }
-                    _perf_math_clear_valid(ckernel::p_srcs::SrcB);
+                    _perf_math_clear_valid(ckernel::SrcB);
                 }
             }
         }
@@ -168,6 +170,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX          = params.DST_INDEX;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;

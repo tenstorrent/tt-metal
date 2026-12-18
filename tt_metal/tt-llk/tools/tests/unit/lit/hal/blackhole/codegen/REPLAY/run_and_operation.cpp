@@ -55,10 +55,11 @@ extern "C" __attribute__((noinline, used)) void run_runtime_count(const std::uin
     replay::run(replay::BufferRange {5, count});
 }
 
-// TT_REPLAY issues the word through the instruction buffer, in the same operation order as the HAL.
+// lltt::replay issues the word through the instruction buffer like TT_REPLAY,
+// in the same operation order as the HAL.
 extern "C" __attribute__((noinline, used)) void reference_run_runtime_count(const std::uint32_t count)
 {
-    TT_REPLAY(5 /*start*/, count, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    lltt::replay(5 /*start*/, count);
 }
 
 // A runtime start index is encoded in a register and issued through the instruction buffer.
@@ -69,7 +70,7 @@ extern "C" __attribute__((noinline, used)) void run_runtime_start(const std::uin
 
 extern "C" __attribute__((noinline, used)) void reference_run_runtime_start(const std::uint32_t start)
 {
-    TT_REPLAY(start, 5 /*count*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    lltt::replay(start, 5 /*count*/);
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_operation_max_count()

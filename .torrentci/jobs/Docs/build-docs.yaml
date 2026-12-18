@@ -29,14 +29,19 @@ jobs:
           name: ttnn-import-ASan
           path: ttnn-import.tar.zst
     env:
-      TT_METAL_HOME: /workspace
-      PYTHONPATH: /workspace
-      LD_LIBRARY_PATH: /workspace/build/lib
-      LOGURU_LEVEL: INFO
+      - name: TT_METAL_HOME
+        value: /workspace
+      - name: PYTHONPATH
+        value: /workspace
+      - name: LD_LIBRARY_PATH
+        value: /workspace/build/lib
+      - name: LOGURU_LEVEL
+        value: INFO
       # Python is not ASan-built: preload the runtime so the instrumented ttnn
       # extension imports, and skip LeakSanitizer's exit-time reports on
       # Python internals.
-      ASAN_OPTIONS: detect_leaks=0
+      - name: ASAN_OPTIONS
+        value: detect_leaks=0
     steps:
       - id: install-ttnn
         kind: shell

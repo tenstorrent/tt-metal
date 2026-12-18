@@ -19,7 +19,8 @@ from PIL import Image
 
 import ttnn
 
-from ...models.vae.vae_wan2_1 import WanEncoder
+from ...layers.linear import _linear
+from ...models.vae.vae_wan2_1 import WanEncoder, set_runtime_shape
 from ...utils.conv3d import aligned_channels, conv3d_blocking_hash, conv3d_configs, conv_pad_height, conv_pad_width
 from ...utils.tensor import bf16_tensor_2dshard, fast_device_to_host, unflatten
 from .pipeline_wan import WanPipeline, WanPipelineConfig
@@ -158,6 +159,51 @@ def _parse_image_prompts(image_prompt, num_frames: int) -> list[ImagePrompt]:
     return resolved
 
 
+def latent_scatter_matrix(num_patches: int, z_dim: int, channels_per_patch: int) -> torch.Tensor:
+    """The 0/1 matrix that moves each patch's ``z_dim`` latent channels to the front of its
+    ``channels_per_patch`` model-input channels."""
+    scatter = torch.zeros(num_patches * z_dim, num_patches * channels_per_patch)
+    for p in range(num_patches):
+        for c in range(z_dim):
+            scatter[p * z_dim + c, p * channels_per_patch + c] = 1
+    return scatter
+
+
+def scatter_condition(cond: torch.Tensor, num_patches: int, z_dim: int) -> torch.Tensor:
+    """The patchified conditioning at its places in the model input, after each patch's ``z_dim``
+    latent channels, which are zero."""
+    *lead, width = cond.shape
+    cond = cond.reshape(*lead, num_patches, width // num_patches)
+    latent_slots = torch.zeros(*lead, num_patches, z_dim, dtype=cond.dtype)
+    return torch.cat([latent_slots, cond], dim=-1).reshape(*lead, -1)
+
+
+def interleave_model_input(
+    latents: ttnn.Tensor,
+    scattered_cond: ttnn.Tensor,
+    scatter: ttnn.Tensor,
+    *,
+    mesh_device: ttnn.MeshDevice,
+    compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+) -> ttnn.Tensor:
+    """The I2V model input from the patchified latents, the conditioning from `scatter_condition` and
+    the matrix from `latent_scatter_matrix`. No program depends on the sequence length. Every product
+    is a bfloat16 value times one, accumulated in float32 with zeros, so the result equals the
+    concat's exactly."""
+    if latents.dtype == ttnn.float32:
+        latents = ttnn.typecast(latents, ttnn.bfloat16, runtime_rows=True)
+    scattered = _linear(
+        latents,
+        scatter,
+        bias=None,
+        mesh_device=mesh_device,
+        compute_kernel_config=compute_kernel_config,
+        dtype=ttnn.bfloat16,
+        row_independent_matmul_config=True,
+    )
+    return ttnn.add(scattered, scattered_cond)
+
+
 class WanPipelineI2V(WanPipeline):
     @classmethod
     def _config_overrides(cls) -> dict[str, object]:
@@ -179,6 +225,28 @@ class WanPipelineI2V(WanPipeline):
         # initialize without warmup; we warm up below with a sample image_prompt.
         super().__init__(device=device, config=config, scheduler=scheduler, run_warmup=False, lora_enabled=lora_enabled)
 
+        # With `max_tokens`, `get_model_input` interleaves the latents into the conditioning with a
+        # 0/1 matrix instead of a concat of reshapes that change the last dim, so no program depends
+        # on the sequence length.
+        self._latent_scatter = None
+        if self._max_tokens is not None:
+            self._latent_scatter = ttnn.from_torch(
+                latent_scatter_matrix(
+                    math.prod(self._patch_size), self._vae.config.z_dim, self._checkpoint.config.in_channels
+                ),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+            self._latent_scatter_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+                self.mesh_device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+
         # Like the decoder, one image encoder per size, shared by sizes with the same blockings.
         self._vae_encoders: dict[tuple[int, int], WanEncoder] = {}
         encoders_by_blockings: dict[tuple[str, ...], WanEncoder] = {}
@@ -187,6 +255,8 @@ class WanPipelineI2V(WanPipeline):
             self._vae_encoders[width, height] = encoders_by_blockings.setdefault(conv3d_configs(encoder), encoder)
         logger.info(f"{len(encoders_by_blockings)} image encoder(s) for {len(self._resolutions)} resolution(s)")
         for encoder in encoders_by_blockings.values():
+            if self._max_tokens is not None:
+                set_runtime_shape(encoder, True)
             self.residency.register(encoder, self._vae_encoder_spec(encoder))
             self.residency.load(encoder)
 
@@ -281,10 +351,28 @@ class WanPipelineI2V(WanPipeline):
         logger.info(f"Image encoder: conv3d blockings for {width}x{height} T={chunk}")
         return height, width, chunk
 
+    def prepare_condition_host(self, cond_latents: torch.Tensor) -> torch.Tensor:
+        """With `max_tokens`, the conditioning at its places in the model input, zero at the latent's
+        (see `get_model_input`); otherwise unchanged."""
+        if self._latent_scatter is None:
+            return cond_latents
+        return scatter_condition(cond_latents, math.prod(self._patch_size), self._vae.config.z_dim)
+
     def get_model_input(self, latents, cond_latents):
         """
         Adapter function to enable I2V. For base T2V, just return the latents.
+
+        With `max_tokens`, `interleave_model_input` builds it with a matmul and an add instead.
         """
+        if self._latent_scatter is not None:
+            return interleave_model_input(
+                latents,
+                cond_latents,
+                self._latent_scatter,
+                mesh_device=self.mesh_device,
+                compute_kernel_config=self._latent_scatter_compute_kernel_config,
+            )
+
         latents = super().get_model_input(latents, None)
         z_dim = self._vae.config.z_dim
         t_size = latents.shape[-1]
@@ -293,6 +381,33 @@ class WanPipelineI2V(WanPipeline):
             dim=-1,
         )
         return ttnn.reshape(model_input, (*tuple(latents.shape)[:-1], -1))
+
+    def _device_video(self, cond_by_pos: dict[int, ttnn.Tensor], encode_frames: int) -> ttnn.Tensor:
+        """The encoder's input video, assembled on the device from the conditioned frames."""
+        # ---- device: one zeroed video, conditioned frames written in place ---
+        # Assembling by concat instead would hold the pieces and the assembled result live at
+        # once, so it cannot cost less than twice the video. slice_write takes rank 4 and
+        # batch size is 1, so the buffer carries no batch axis and the write offset lands on T.
+        _, _, h_pad, w_pad, c_pad = next(iter(cond_by_pos.values())).shape
+        tt_video_THWC = ttnn.zeros(
+            (encode_frames, h_pad, w_pad, c_pad),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.mesh_device,
+        )
+        for pos, tt_frame in cond_by_pos.items():
+            ttnn.experimental.slice_write(
+                ttnn.squeeze(tt_frame, 0),
+                tt_video_THWC,
+                [pos, 0, 0, 0],
+                [pos + 1, h_pad, w_pad, c_pad],
+                [1, 1, 1, 1],
+            )
+            ttnn.deallocate(tt_frame)
+
+        # Restore the batch axis for the encoder. Free: row major with an unchanged last
+        # dimension reshapes to a view over the same buffer rather than a copy.
+        return ttnn.unsqueeze(tt_video_THWC, 0)
 
     def _preprocess_frame(self, image: Image.Image, height: int, width: int, device) -> torch.Tensor:
         """Conditioning image to a (B,C,H,W) float32 tensor, nominally in [-1,1]. An image of
@@ -339,10 +454,14 @@ class WanPipelineI2V(WanPipeline):
 
         in_channels = 3
         padded_channels = aligned_channels(in_channels)
+        # A size-free encoder takes the video from the host (see below).
+        encoder = self._vae_encoders.get((width, height), self._vae_encoders[self._resolutions[0]])
+        runtime_shape = getattr(encoder, "runtime_shape", False)
 
         # ---- host: preprocess + pad ONLY the conditioned frames --------------
         # Channels stay at 3 through the transfer and are padded on device below.
         cond_by_pos: dict[int, ttnn.Tensor] = {}
+        host_frames: dict[int, torch.Tensor] = {}
         logical_h = None
         logical_w = None
         for image, frame_pos in image_prompt:
@@ -355,6 +474,9 @@ class WanPipelineI2V(WanPipeline):
             frame_BTHWC, logical_w = conv_pad_width(
                 frame_BTHWC, self.vae_parallel_config.width_parallel.factor * self.vae_scale_factor_spatial
             )
+            if runtime_shape:
+                host_frames[frame_pos] = frame_BTHWC
+                continue
             tt_frame = bf16_tensor_2dshard(
                 frame_BTHWC,
                 self.mesh_device,
@@ -375,38 +497,43 @@ class WanPipelineI2V(WanPipeline):
             cond_by_pos[frame_pos] = tt_frame
 
         chunk = _ENCODER_T_CHUNK_BY_MESH.get(tuple(self.mesh_device.shape))
-        encode_frames = _truncated_encode_frames(max(cond_by_pos), num_frames, encoder_t_chunk_size=chunk)
-
-        # ---- device: one zeroed video, conditioned frames written in place ---
-        # Assembling by concat instead would hold the pieces and the assembled result live at
-        # once, so it cannot cost less than twice the video. slice_write takes rank 4 and
-        # batch size is 1, so the buffer carries no batch axis and the write offset lands on T.
-        _, _, h_pad, w_pad, c_pad = next(iter(cond_by_pos.values())).shape
-        tt_video_THWC = ttnn.zeros(
-            (encode_frames, h_pad, w_pad, c_pad),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.mesh_device,
+        encode_frames = _truncated_encode_frames(
+            max(host_frames or cond_by_pos), num_frames, encoder_t_chunk_size=chunk
         )
-        for pos, tt_frame in cond_by_pos.items():
-            ttnn.experimental.slice_write(
-                ttnn.squeeze(tt_frame, 0),
-                tt_video_THWC,
-                [pos, 0, 0, 0],
-                [pos + 1, h_pad, w_pad, c_pad],
-                [1, 1, 1, 1],
-            )
-            ttnn.deallocate(tt_frame)
 
-        # Restore the batch axis for the encoder. Free: row major with an unchanged last
-        # dimension reshapes to a view over the same buffer rather than a copy.
-        tt_video_BTHWC = ttnn.unsqueeze(tt_video_THWC, 0)
+        if runtime_shape:
+            # The zeroed video and the frame writes on the device would build programs per size, so
+            # the host assembles the video with its 3 channels and uploads it, and the device pads the
+            # channels with a pad that serves every size of the same row widths, as a rank 4 view.
+            _, _, h_pad, w_pad, _ = next(iter(host_frames.values())).shape
+            video_BTHWC = torch.zeros(1, encode_frames, h_pad, w_pad, in_channels, dtype=torch.bfloat16)
+            for pos, frame_BTHWC in host_frames.items():
+                video_BTHWC[:, pos : pos + 1] = frame_BTHWC
+            tt_video_BTHWC = bf16_tensor_2dshard(
+                video_BTHWC,
+                self.mesh_device,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                shard_mapping={
+                    self.vae_parallel_config.height_parallel.mesh_axis: 2,
+                    self.vae_parallel_config.width_parallel.mesh_axis: 3,
+                },
+            )
+            if padded_channels != in_channels:
+                _, T, h, w, _ = tt_video_BTHWC.shape
+                tt_video_THWC = ttnn.reshape(tt_video_BTHWC, (T, h, w, in_channels))
+                tt_video_THWC = ttnn.pad(
+                    tt_video_THWC, [(0, 0), (0, 0), (0, 0), (0, padded_channels - in_channels)], 0.0
+                )
+                tt_video_BTHWC = ttnn.reshape(tt_video_THWC, (1, T, h, w, padded_channels))
+        else:
+            tt_video_BTHWC = self._device_video(cond_by_pos, encode_frames)
 
         # The encoder's CCL buffers are cached by shape, so each size would keep its own; the
         # untraced encode releases them once the latents are on the host.
         with self.vae_ccl_manager.transient_ping_pong_buffers():
             pc_before = self.mesh_device.num_program_cache_entries()
-            encoded_BCTHW, new_logical_h, new_logical_w = self._vae_encoders[width, height](
+            # A size that was not configured takes the first size's encoder (see above).
+            encoded_BCTHW, new_logical_h, new_logical_w = encoder(
                 tt_video_BTHWC, logical_h, logical_w=logical_w, encoder_t_chunk_size=chunk
             )
             pc_after = self.mesh_device.num_program_cache_entries()
@@ -421,13 +548,17 @@ class WanPipelineI2V(WanPipeline):
             ttnn.deallocate(tt_video_BTHWC)
 
             # ---- device -> host ----------------------------------------------
+            # A size-free encoder returns (B, T, H, W, C) with all of quant_conv's padded channels.
+            h_dim, w_dim = (2, 3) if runtime_shape else (3, 4)
             concat_dims = [None, None]
-            concat_dims[self.vae_parallel_config.height_parallel.mesh_axis] = 3
-            concat_dims[self.vae_parallel_config.width_parallel.mesh_axis] = 4
+            concat_dims[self.vae_parallel_config.height_parallel.mesh_axis] = h_dim
+            concat_dims[self.vae_parallel_config.width_parallel.mesh_axis] = w_dim
             encoded = fast_device_to_host(
                 encoded_BCTHW, self.mesh_device, concat_dims, ccl_manager=self.vae_ccl_manager
             )
             ttnn.deallocate(encoded_BCTHW)
+            if runtime_shape:
+                encoded = encoded.permute(0, 4, 1, 2, 3)[:, : encoder.z_dim]
             ttnn.synchronize_device(self.mesh_device)
 
         # ---- host: replicate + mask ------------------------------------------

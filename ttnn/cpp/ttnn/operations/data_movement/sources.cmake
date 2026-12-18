@@ -22,6 +22,7 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     concat/device/concat_s2s_rm_program_factory.cpp
     concat/device/concat_s2s_multi_program_factory.cpp
     concat/device/concat_block_sharded_program_factory.cpp
+    concat/device/concat_s2i_program_factory.cpp
     concat/codegen/concat_codegen_device_operation.cpp
     concat/codegen/concat_codegen_program_factory.cpp
     concat/codegen/concat_codegen_supported.cpp
@@ -51,7 +52,6 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     moe_routing_remap/moe_routing_remap.cpp
     moe_routing_remap/device/moe_routing_remap_device_operation.cpp
     moe_routing_remap/device/moe_routing_remap_program_factory.cpp
-    move/device/move_bank_split_program_factory.cpp
     move/device/move_device_operation.cpp
     move/device/move_program_factory.cpp
     move/device/move_overlap_program_factory.cpp
@@ -133,6 +133,7 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     sharded_partial/sharded_to_interleaved_partial/sharded_to_interleaved_partial.cpp
     slice/device/slice_device_operation.cpp
     slice/device/slice_program_factory_rm.cpp
+    slice/device/slice_program_factory_rm_pages.cpp
     slice/device/slice_program_factory_rm_sharded.cpp
     slice/device/slice_program_factory_rm_stride.cpp
     slice/device/slice_program_factory_tile.cpp
@@ -204,6 +205,8 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     gather/codegen/gather_codegen_supported.cpp
     gather/tosa/gather_tosa.cpp
     concat/device/concat_tiled_unaligned_program_factory.cpp
+    concat/device/concat_tiled_row_shift_program_factory.cpp
+    concat/device/concat_rm_flat_program_factory.cpp
     common/synthesize_output_shard_spec.cpp
 )
 

@@ -23,7 +23,6 @@
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/hal.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <internal/service/service_core_manager.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -499,8 +498,7 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
     }
 
     std::vector<uint32_t> zero_word{0};
-    const uint32_t termination_bytes =
-        kTerminationWords * tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
+    const uint32_t termination_bytes = kTerminationWords * hal::get_l1_alignment();
     std::vector<uint32_t> zero_termination(termination_bytes / sizeof(uint32_t), 0);
     for (const auto& coord : coords) {
         auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
@@ -525,8 +523,7 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
             mesh_device_.get(), CoreRangeSet(worker_range), /*initial_value=*/0, BufferType::L1));
 
         if (cfg_.metadata_size_bytes > 0) {
-            const uint32_t l1_align =
-                tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
+            const uint32_t l1_align = hal::get_l1_alignment();
 
             const DeviceAddr aligned_shard_size =
                 tt::align(static_cast<DeviceAddr>(cfg_.metadata_size_bytes), static_cast<DeviceAddr>(l1_align));
@@ -540,7 +537,7 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
                 .bottom_up = std::nullopt,
                 .sub_device_id = std::nullopt,
             };
-            distributed::ReplicatedBufferConfig worker_metadata_mesh{
+            distributed::MeshBufferConfig worker_metadata_mesh = distributed::ReplicatedBufferConfig{
                 .size = aligned_shard_size * static_cast<DeviceAddr>(num_workers_),
             };
             metadata_worker_buffer_ =
@@ -552,8 +549,7 @@ D2HStreamService::D2HStreamService(const std::shared_ptr<distributed::MeshDevice
     }
 
     if (cfg_.metadata_size_bytes > 0) {
-        const uint32_t l1_align =
-            tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
+        const uint32_t l1_align = hal::get_l1_alignment();
         metadata_slot_stride_ = static_cast<uint32_t>(
             tt::align(static_cast<DeviceAddr>(cfg_.metadata_size_bytes), static_cast<DeviceAddr>(l1_align)));
         if (cfg_.metadata_ring) {
@@ -949,12 +945,11 @@ void D2HStreamService::write_termination_word(uint32_t word) {
         return;
     }
     std::vector<uint32_t> one_word{1};
-    const uint32_t l1_alignment =
-        tt::tt_metal::experimental::get_device_properties(*mesh_device_).node_local_mem_alignment();
     for (const auto& [coord, addr] : termination_addrs_) {
         auto* d = tt::tt_metal::internal::get_device(*mesh_device_, coord);
         const CoreCoord chosen = service_cores_.at(coord);
-        tt::tt_metal::detail::WriteToDeviceL1(d, chosen, static_cast<uint32_t>(addr + word * l1_alignment), one_word);
+        tt::tt_metal::detail::WriteToDeviceL1(
+            d, chosen, static_cast<uint32_t>(addr + word * hal::get_l1_alignment()), one_word);
     }
 }
 

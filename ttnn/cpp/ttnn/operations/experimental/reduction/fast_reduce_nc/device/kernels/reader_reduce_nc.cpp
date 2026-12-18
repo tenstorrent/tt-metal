@@ -32,8 +32,7 @@ void kernel_main() {
 
     const Noc noc;
     DataflowBuffer cb_in0_obj(dfb::in0);
-    DataflowBuffer cb_in1_obj(dfb::in1);
-    dataflow_kernel_lib::prepare_zero_tile(cb_in1_obj);
+    dataflow_kernel_lib::prepare_zero_tile<dfb::in1>();
 
     const uint32_t input_tile_bytes = cb_in0_obj.get_entry_size();
 

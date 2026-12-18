@@ -8,9 +8,6 @@ if TYPE_CHECKING:
     from .l1_operation import L1Operation
     from .fuser_config import GlobalConfig
 
-from helpers.chip_architecture import ChipArchitecture
-from helpers.constraints import quasar_sfpu_hardware_format
-
 from .base_sfpu import Sfpu
 from .block_data import BlockData
 from .indexing import KernelInvocation
@@ -22,18 +19,7 @@ class SfpuNode:
 
     def __init__(self, sfpu: Sfpu, index_spec=None):
         self.sfpu = sfpu
-        self.dest_format = None
         self.index_spec = index_spec
-
-    def alu_formats(self, config: "GlobalConfig", current=None):
-        # With dest_acc the SFPU loads and stores dest as 32-bit whatever the ALU source
-        # formats are, so it keeps the current ones instead of forcing a reconfig.
-        if config.dest_acc.value and current is not None:
-            return current
-        fmt = self.dest_format
-        if config.architecture == ChipArchitecture.QUASAR:
-            fmt = quasar_sfpu_hardware_format(fmt)
-        return fmt, fmt
 
     def sfpu_init(
         self,
@@ -41,8 +27,9 @@ class SfpuNode:
         config: "GlobalConfig",
         block: BlockData,
     ):
-        if config.skip_sfpu:
+        if config.skip_math_init:
             return ""
+        config.sentinel.configure_sfpu(config, operation, self)
         return self.sfpu.init(operation, config, self, block)
 
     def sfpu_call(
@@ -52,7 +39,7 @@ class SfpuNode:
         block: BlockData,
         call: KernelInvocation,
     ) -> str:
-        if config.skip_sfpu:
+        if config.skip_math_init:
             return ""
         block.dest_src0 = call.src0
         block.dest_src1 = call.src1
@@ -66,7 +53,7 @@ class SfpuNode:
         config: "GlobalConfig",
         block: BlockData,
     ):
-        if config.skip_sfpu:
+        if config.skip_math_init:
             return ""
         return self.sfpu.uninit(operation, config, self, block)
 

@@ -6,7 +6,6 @@
 
 #include <internal/fabric/inter_domain.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
@@ -23,20 +22,17 @@
 
 namespace tt::tt_fabric {
 
-namespace manifest {
-class PublishedChips;
-}  // namespace manifest
-
 class FabricContext;
+
 
 /**
  * IntermeshVCMode - Defines intermesh VC requirements
  */
-enum class IntermeshVCMode : uint8_t {
-    DISABLED,                    // No intermesh VC (single mesh or no intermesh connectivity)
-    EDGE_ONLY,                   // Intermesh VC on edge nodes only (traffic sinks at mesh boundary)
-    FULL_MESH,                   // Intermesh VC throughout mesh (traffic can traverse nodes within mesh)
-    FULL_MESH_WITH_PASS_THROUGH  // Intermesh VC with inter-mesh pass-through (e.g., A→B→C routing)
+ enum class IntermeshVCMode : uint8_t {
+    DISABLED,                      // No intermesh VC (single mesh or no intermesh connectivity)
+    EDGE_ONLY,                     // Intermesh VC on edge nodes only (traffic sinks at mesh boundary)
+    FULL_MESH,                     // Intermesh VC throughout mesh (traffic can traverse nodes within mesh)
+    FULL_MESH_WITH_PASS_THROUGH    // Intermesh VC with inter-mesh pass-through (e.g., A→B→C routing)
 };
 
 /**
@@ -55,17 +51,21 @@ enum class IntermeshVCMode : uint8_t {
  */
 struct IntermeshVCConfig {
     IntermeshVCMode mode = IntermeshVCMode::DISABLED;
-    bool requires_vc1 = false;                    // True if VC1 needed for intermesh
-    bool requires_vc1_full_mesh = false;          // True if VC1 needed throughout mesh (not just edges)
-    bool requires_vc1_mesh_pass_through = false;  // True if VC1 must support inter-mesh pass-through
-    bool requires_vc2 = false;                    // True if VC2 needed (Blackhole + 2D + no UDM/mux)
-    bool requires_host_rdma = false;              // TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 to enable
+    bool requires_vc1 = false;                      // True if VC1 needed for intermesh
+    bool requires_vc1_full_mesh = false;            // True if VC1 needed throughout mesh (not just edges)
+    bool requires_vc1_mesh_pass_through = false;    // True if VC1 must support inter-mesh pass-through
+    bool requires_vc2 = false;                      // True if VC2 needed (Blackhole + 2D + no UDM/mux)
+    bool requires_host_rdma = false;                // TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 to enable
     bool vc2_forwards = false;
     // TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1: inter-mesh traffic lands on VC0 and goes only N or S from the
     // landing chip. Deadlock-free only for traffic that cannot form a buffer cycle across meshes.
     bool intermesh_vc_disabled = false;
 
-    static IntermeshVCConfig disabled() { return IntermeshVCConfig(); }
+    IntermeshVCConfig() = default;
+
+    static IntermeshVCConfig disabled() {
+        return IntermeshVCConfig();
+    }
 
     static IntermeshVCConfig edge_only() {
         IntermeshVCConfig config;
@@ -106,10 +106,6 @@ struct IntermeshVCConfig {
     bool vc0_crossover_to_vc1_for(bool is_inter_mesh) const { return is_inter_mesh && requires_vc1_full_mesh; }
 };
 
-// True when some pair of meshes is more than one inter-mesh hop apart. A direct neighbor is one hop, so
-// traffic between those two meshes does not cross a third. Edges are treated as undirected.
-bool intermesh_graph_exceeds_one_hop(const InterMeshConnectivity& connectivity);
-
 /**
  * FabricBuilderContext
  *
@@ -126,7 +122,7 @@ bool intermesh_graph_exceeds_one_hop(const InterMeshConnectivity& connectivity);
 class FabricBuilderContext {
 public:
     explicit FabricBuilderContext(const FabricContext& fabric_context);
-    ~FabricBuilderContext();
+    ~FabricBuilderContext() = default;
 
     // Non-copyable, non-movable (owned by FabricContext)
     FabricBuilderContext(const FabricBuilderContext&) = delete;
@@ -158,7 +154,6 @@ public:
     // the kernel resolves a downstream router's register through its own table, and that lookup is
     // only correct if the maps agree.
     const StreamAssignment& get_stream_assignment(MeshId mesh_id) const;
-    CreditTransportPlan get_credit_transport_plan() const;
 
     // ============ Tensix Config ============
     // Call after routing tables are configured. No-op unless fabric tensix is enabled.
@@ -172,12 +167,6 @@ public:
 
     void set_fabric_master_router_chan(ChipId chip_id, chan_id_t chan_id);
     chan_id_t get_fabric_master_router_chan(ChipId chip_id) const;
-
-    // ============ Fabric Manifest ============
-    // Each local chip's finished manifest chip, which its FabricBuilder publishes at build time and the manifest reads
-    // at write time. The builder publishes through the non-const getter, and the manifest reads through the const one.
-    manifest::PublishedChips& get_manifest_chips();
-    const manifest::PublishedChips& get_manifest_chips() const;
 
     // ============ Router Address Info ============
     std::vector<size_t> get_fabric_router_addresses_to_clear() const;
@@ -238,6 +227,7 @@ public:
     bool requires_host_rdma() const { return intermesh_vc_config_.requires_host_rdma; }
 
 private:
+
     IntermeshVCConfig compute_intermesh_vc_config() const;
     StreamAssignment compute_stream_assignment(MeshId mesh_id) const;
 
@@ -277,7 +267,6 @@ private:
     static constexpr uint32_t UNINITIALIZED_ROUTERS = std::numeric_limits<uint32_t>::max();
     std::vector<chan_id_t> master_router_chans_;
     std::vector<uint32_t> num_initialized_routers_;
-    std::unique_ptr<manifest::PublishedChips> manifest_chips_;
 
     RouterChannelLayouts router_channel_layouts_;
 

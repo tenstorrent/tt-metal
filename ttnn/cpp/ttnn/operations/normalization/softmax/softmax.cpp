@@ -23,8 +23,7 @@ Tensor softmax(
     int dim,
     const std::optional<MemoryConfig>& memory_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable,
-    bool fast_and_approximate_mode) {
+    bool numeric_stable) {
     // Constants
     const auto mem_config = memory_config.value_or(input_tensor.memory_config());
     const auto& input_shape = input_tensor.logical_shape();
@@ -50,12 +49,7 @@ Tensor softmax(
 
     // Operation
     auto output_tensor = prim::softmax(
-        input_tensor,
-        static_cast<int8_t>(dim_calculated),
-        mem_config,
-        compute_kernel_config,
-        numeric_stable,
-        fast_and_approximate_mode);
+        input_tensor, static_cast<int8_t>(dim_calculated), mem_config, compute_kernel_config, numeric_stable);
 
     return output_tensor.reshape(input_shape);
 }
@@ -67,8 +61,7 @@ Tensor scale_mask_softmax(
     const std::optional<MemoryConfig>& memory_config,
     bool is_causal_mask,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable,
-    bool fast_and_approximate_mode) {
+    bool numeric_stable) {
     // Constants
     const auto& input_shape = input_tensor.logical_shape();
     const auto rank = input_shape.size();
@@ -93,8 +86,7 @@ Tensor scale_mask_softmax(
         memory_config.value_or(input_tensor.memory_config()),
         is_causal_mask,
         compute_kernel_config,
-        numeric_stable,
-        fast_and_approximate_mode);
+        numeric_stable);
 
     return output_tensor.reshape(input_shape);
 }
@@ -104,8 +96,7 @@ Tensor softmax_in_place(
     int dim,
     const SoftmaxProgramConfig& program_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable,
-    bool fast_and_approximate_mode) {
+    bool numeric_stable) {
     // Constants
     const auto& input_shape = input_tensor.logical_shape();
     const int rank = static_cast<int>(input_shape.size());
@@ -126,12 +117,7 @@ Tensor softmax_in_place(
     // Operation
     auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_tensor);
     auto output_tensor = prim::softmax_in_place(
-        input_tensor_4D,
-        static_cast<int8_t>(dim_calculated),
-        program_config,
-        compute_kernel_config,
-        numeric_stable,
-        fast_and_approximate_mode);
+        input_tensor_4D, static_cast<int8_t>(dim_calculated), program_config, compute_kernel_config, numeric_stable);
 
     return output_tensor.reshape(input_shape);
 }
@@ -143,8 +129,7 @@ Tensor scale_mask_softmax_in_place(
     const SoftmaxProgramConfig& program_config,
     bool is_causal_mask,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable,
-    bool fast_and_approximate_mode) {
+    bool numeric_stable) {
     // Constants
     const auto& input_shape = input_tensor.logical_shape();
     const auto rank = input_shape.size();
@@ -158,14 +143,7 @@ Tensor scale_mask_softmax_in_place(
     // Operation
     auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_tensor);
     auto output_tensor = prim::scale_mask_softmax_in_place(
-        input_tensor_4D,
-        scale,
-        mask,
-        program_config,
-        is_causal_mask,
-        compute_kernel_config,
-        numeric_stable,
-        fast_and_approximate_mode);
+        input_tensor_4D, scale, mask, program_config, is_causal_mask, compute_kernel_config, numeric_stable);
 
     return output_tensor.reshape(input_shape);
 }
@@ -176,8 +154,7 @@ Tensor scale_causal_mask_hw_dims_softmax_in_place(
     const std::optional<const Tensor>& mask,
     const SoftmaxProgramConfig& program_config,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
-    bool numeric_stable,
-    bool fast_and_approximate_mode) {
+    bool numeric_stable) {
     // Constants
     const auto& input_shape = input_tensor.logical_shape();
     const auto rank = input_shape.size();
@@ -191,7 +168,7 @@ Tensor scale_causal_mask_hw_dims_softmax_in_place(
     // Operation
     auto input_tensor_4D = ttnn::unsqueeze_to_4D(input_tensor);
     auto output_tensor = prim::scale_causal_mask_hw_dims_softmax_in_place(
-        input_tensor_4D, scale, mask, program_config, compute_kernel_config, numeric_stable, fast_and_approximate_mode);
+        input_tensor_4D, scale, mask, program_config, compute_kernel_config, numeric_stable);
 
     return output_tensor.reshape(input_shape);
 }

@@ -5,13 +5,11 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-#include "experimental/kernel_args.h"
 
-template <typename DFB>
-inline void fill_rotate_half_trans_mat_bfp8(DFB& cb) {
+inline void fill_rotate_half_trans_mat_bfp8(CircularBuffer& cb) {
     constexpr uint32_t onetile = 1;
     cb.reserve_back(onetile);
     volatile tt_l1_ptr uint8_t* p = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(cb.get_write_ptr());
@@ -29,8 +27,7 @@ inline void fill_rotate_half_trans_mat_bfp8(DFB& cb) {
     cb.push_back(onetile);
 }
 
-template <typename DFB>
-inline void fill_rotate_half_trans_mat_bf16(DFB& cb) {
+inline void fill_rotate_half_trans_mat_bf16(CircularBuffer& cb) {
     constexpr uint32_t onetile = 1;
     constexpr uint16_t one_bf16 = 0x3F80;
     constexpr uint16_t neg_one_bf16 = 0xBF80;
@@ -50,8 +47,7 @@ inline void fill_rotate_half_trans_mat_bf16(DFB& cb) {
     cb.push_back(onetile);
 }
 
-template <typename DFB>
-inline void fill_rotate_half_trans_mat_fp32(DFB& cb) {
+inline void fill_rotate_half_trans_mat_fp32(CircularBuffer& cb) {
     constexpr uint32_t onetile = 1;
     constexpr uint32_t one_fp32 = 0x3F800000;
     constexpr uint32_t neg_one_fp32 = 0xBF800000;
@@ -72,11 +68,11 @@ inline void fill_rotate_half_trans_mat_fp32(DFB& cb) {
 }
 
 void kernel_main() {
-    constexpr uint32_t trans_mat_cb_id = dfb::trans_mat;
+    constexpr uint32_t trans_mat_cb_id = get_compile_time_arg_val(0);
 
-    DataflowBuffer cb_trans_mat(trans_mat_cb_id);
+    CircularBuffer cb_trans_mat(trans_mat_cb_id);
 
-    const uint32_t trans_mat_tile_size = cb_trans_mat.get_tile_size();
+    const uint32_t trans_mat_tile_size = get_tile_size(trans_mat_cb_id);
     if (trans_mat_tile_size == 4096) {
         fill_rotate_half_trans_mat_fp32(cb_trans_mat);
     } else if (trans_mat_tile_size == 2048) {

@@ -203,63 +203,6 @@ def test_slice_write_sharded_cache_hit(layout, shape, device):
     assert_equal(src_b, ttnn.to_torch(tt_out_b))
 
 
-@pytest.mark.parametrize(
-    "out_shape, begins, in_shape",
-    [
-        ((1, 1, 64, 32), (0, 0, 0, 0), (1, 1, 64, 32)),
-        ((1, 1, 128, 64), (0, 0, 32, 0), (1, 1, 64, 64)),
-    ],
-)
-def test_slice_write_rm_sharded_input_rejects_tile_output(out_shape, begins, in_shape, device, expect_error):
-    """A ROW_MAJOR sharded input writes the output as ROW_MAJOR sticks, so a TILE output must be rejected.
-
-    Before the check this ran and left the TILE output corrupted (PCC ~0.01 against the torch reference).
-    """
-    num_cores = 2
-    input_mem_config = _height_sharded_memory_config(device, in_shape[2] // num_cores, in_shape[3], num_cores)
-    ends = [b + s for b, s in zip(begins, in_shape)]
-    tt_in = ttnn.from_torch(
-        _bf16_pattern(in_shape, 0),
-        device=device,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        dtype=ttnn.bfloat16,
-        memory_config=input_mem_config,
-    )
-    tt_out = ttnn.from_torch(
-        torch.zeros(out_shape, dtype=torch.bfloat16),
-        device=device,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat16,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-    with expect_error(RuntimeError, "expects output tensor to be in ROW_MAJOR layout"):
-        ttnn.experimental.slice_write(tt_in, tt_out, list(begins), ends, [1, 1, 1, 1])
-
-
-def test_slice_write_rm_sharded_input_rejects_width_padded_output(device, expect_error):
-    """A ROW_MAJOR sharded input writes output rows with the logical row size as the page size, so an output whose
-    padded last dim differs from its logical last dim must be rejected.
-
-    Before the check this ran and left 56 of 64 rows at the wrong offsets on Blackhole.
-    """
-    in_shape = (1, 1, 64, 32)
-    num_cores = 2
-    input_mem_config = _height_sharded_memory_config(device, in_shape[2] // num_cores, in_shape[3], num_cores)
-    tt_in = ttnn.from_torch(
-        _bf16_pattern(in_shape, 0),
-        device=device,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        dtype=ttnn.bfloat16,
-        memory_config=input_mem_config,
-    )
-    host_out = ttnn.from_torch(torch.zeros(in_shape, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT)
-    host_out = host_out.pad([1, 1, 64, 33], [0, 0, 0, 0], 0.0)
-    tt_out = ttnn.to_device(host_out, device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    assert tt_out.padded_shape[-1] == 33 and tt_out.shape[-1] == 32
-    with expect_error(RuntimeError, "padded last dim to equal its logical last dim"):
-        ttnn.experimental.slice_write(tt_in, tt_out, [0, 0, 0, 0], list(in_shape), [1, 1, 1, 1])
-
-
 @pytest.mark.parametrize("out_width, step", [(256, 8), (1024, 32)])
 def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
     torch.manual_seed(0)
@@ -276,3 +219,53 @@ def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
 
     torch_out[slices] = torch_src
     assert_equal(torch_out, ttnn.to_torch(tt_out))
+
+
+def test_slice_write_runtime_shape_tiled_sharded(device):
+    """With runtime_shape, a tiled height-sharded slice of one extent writes
+    into outputs of several sizes at several starts with one program, clipped to
+    the output's H and W where the slice reaches past them.
+
+    This is how conv2d's fixed 2D DRAM slices write each slice's output.
+    """
+    slice_h, slice_w, channels, num_cores = 4, 64, 64, 8
+    shard_height = slice_h * slice_w // num_cores
+    input_mem_config = _height_sharded_memory_config(device, shard_height, channels, num_cores)
+    # (output H, output W, H start, W start). The first lies inside the output,
+    # the others reach past its H, its W or both, the last two past the whole
+    # tiles of a W that is not whole tiles.
+    cases = [(9, 160, 0, 32), (9, 160, 7, 0), (6, 96, 0, 64), (5, 70, 3, 32), (13, 45, 12, 0)]
+    entries = []
+    for i, (out_h, out_w, h_start, w_start) in enumerate(cases):
+        src = _bf16_pattern((1, 1, slice_h * slice_w, channels), 3 * i + 1)
+        tt_in = ttnn.from_torch(
+            src, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=input_mem_config
+        )
+        background = torch.full((1, out_h, out_w, channels), -1.0, dtype=torch.bfloat16)
+        tt_out = ttnn.from_torch(
+            background,
+            device=device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        before = device.num_program_cache_entries()
+        ttnn.experimental.slice_write(
+            tt_in,
+            tt_out,
+            [0, h_start, w_start, 0],
+            [1, h_start + slice_h, w_start + slice_w, channels],
+            [1, 1, 1, 1],
+            runtime_shape=True,
+        )
+        entries.append(device.num_program_cache_entries() - before)
+        valid_h = min(slice_h, out_h - h_start)
+        valid_w = min(slice_w, out_w - w_start)
+        expected = background.clone()
+        expected[0, h_start : h_start + valid_h, w_start : w_start + valid_w, :] = src.reshape(
+            slice_h, slice_w, channels
+        )[:valid_h, :valid_w, :]
+        assert torch.equal(expected, ttnn.to_torch(tt_out)), f"case {i} {(out_h, out_w, h_start, w_start)}"
+        ttnn.deallocate(tt_out)
+        ttnn.deallocate(tt_in)
+    assert entries[1:] == [0] * (len(entries) - 1), entries

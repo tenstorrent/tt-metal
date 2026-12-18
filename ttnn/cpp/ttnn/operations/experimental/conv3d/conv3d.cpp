@@ -7,7 +7,7 @@
 #include "ttnn/operations/experimental/conv3d/prepare_conv3d_weights.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/common/constants.hpp"
 #include <numeric>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -62,13 +62,13 @@ ttnn::Tensor conv3d(
     const std::optional<ttnn::Tensor>& pad_offset_tensor,
     uint32_t output_pad_h,
     uint32_t output_pad_w,
-    const std::optional<ttnn::Tensor>& weight_lo_tensor) {
+    const std::optional<ttnn::Tensor>& weight_lo_tensor,
+    bool runtime_shape) {
     // Shared with prepare_conv3d_weights so the prepared weight's K-row blocking always matches the
     // conv compute -- a mismatch is near-zero PCC (#47316) -- and the minimal block keeps large
     // kernels within L1 (#42146).
-    const uint32_t default_c_in_block = ttnn::operations::experimental::conv3d::default_c_in_block(
-        kernel_size_[0] * kernel_size_[1] * kernel_size_[2],
-        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment());
+    const uint32_t default_c_in_block =
+        ttnn::operations::experimental::conv3d::default_c_in_block(kernel_size_[0] * kernel_size_[1] * kernel_size_[2]);
 
     auto config = config_opt.value_or(ttnn::experimental::prim::Conv3dConfig(
         tt::tt_metal::DataType::BFLOAT16,                        // weights_dtype
@@ -115,7 +115,8 @@ ttnn::Tensor conv3d(
         pad_offset_tensor,
         output_pad_h,
         output_pad_w,
-        prepared_weight_lo_tensor);
+        prepared_weight_lo_tensor,
+        runtime_shape);
 }
 
 }  // namespace ttnn::experimental

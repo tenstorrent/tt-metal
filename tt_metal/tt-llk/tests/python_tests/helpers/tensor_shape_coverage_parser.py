@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -44,8 +43,7 @@ from helpers.tile_constants import FACE_C_DIM
 
 HELPERS_DIR = Path(__file__).resolve().parent
 PYTHON_TESTS_DIR = HELPERS_DIR.parent
-# The LLK tree whose common/ headers this regenerates: LLK_HOME, or this checkout.
-LLK_ROOT = Path(os.environ.get("LLK_HOME") or PYTHON_TESTS_DIR.parent.parent)
+LLK_ROOT = PYTHON_TESTS_DIR.parent.parent
 COMMON_DIR = LLK_ROOT / "common"
 
 DEFAULT_COVERAGE_JSON = PYTHON_TESTS_DIR / "tensor_shape_coverage" / "coverage.json"
@@ -98,8 +96,6 @@ MATH_FUNCTIONS = (
     "_llk_math_eltwise_unary_datacopy_",
     "_llk_math_eltwise_unary_datacopy_init_",
     "eltwise_unary_configure_mop",
-    "_llk_math_eltwise_unary_broadcast_init_",
-    "_llk_math_matmul_init_",
 )
 
 UNPACK_FUNCTIONS = (
@@ -111,10 +107,6 @@ UNPACK_FUNCTIONS = (
     "_llk_unpack_AB_reduce_init_",
     "_llk_unpack_reduce_init_",
     "_llk_unpack_AB_reduce_mop_config_",
-    "_llk_unpack_unary_broadcast_operands_init_",
-    "_llk_unpack_AB_matmul_init_",
-    "_llk_unpack_AB_matmul_mop_config_",
-    "_llk_unpack_AB_matmul_",
 )
 
 # Predicate name used when seeding from a checked-in TRISC header.

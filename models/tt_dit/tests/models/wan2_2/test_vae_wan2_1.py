@@ -14,6 +14,7 @@ import ttnn
 
 from ....layers.normalization import RMSNorm
 from ....models.vae.vae_wan2_1 import (
+    set_runtime_shape,
     WanAttentionBlock,
     WanCausalConv3d,
     WanDecoder,
@@ -2501,3 +2502,157 @@ def test_wan_encoder(mesh_device, B, C, T, H, W, mean, std, h_axis, w_axis, num_
     logger.info(f"checking output")
     tt_output_torch = trim_tensors_with_warnings(tt_output_torch, torch_output, new_logical_h, new_logical_w)
     assert_quality(torch_output, tt_output_torch, pcc=0.995_000, relative_rmse=0.1)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, h_axis, w_axis, num_links",
+    [((2, 4), 1, 0, 1)],
+    ids=["2x4h1w0nl1"],
+    indirect=["mesh_device"],
+)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True}],
+    ids=["line"],
+    indirect=True,
+)
+def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links):
+    """With runtime_shape, the chunked decoder matches diffusers at latent sizes whose tokens split evenly
+    over the mesh and ones that leave padding, and after the first size builds no programs. The input is
+    bfloat16 on the host already, as a conversion on the device would build programs per size."""
+    from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan as TorchAutoencoderKLWan
+
+    ensure_cached(VAE_CHECKPOINT_NAME)
+    torch_model = TorchAutoencoderKLWan.from_pretrained(VAE_CHECKPOINT_NAME, subfolder="vae")
+    torch_model.eval()
+
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear, num_links=num_links)
+    parallel_config = VaeHWParallelConfig(
+        height_parallel=ParallelFactor(factor=tuple(mesh_device.shape)[h_axis], mesh_axis=h_axis),
+        width_parallel=ParallelFactor(factor=tuple(mesh_device.shape)[w_axis], mesh_axis=w_axis),
+    )
+    tt_model = WanDecoder(
+        base_dim=torch_model.config.base_dim,
+        z_dim=torch_model.config.z_dim,
+        dim_mult=torch_model.config.dim_mult,
+        num_res_blocks=torch_model.config.num_res_blocks,
+        attn_scales=torch_model.config.attn_scales,
+        temperal_downsample=torch_model.config.temperal_downsample,
+        out_channels=torch_model.config.out_channels,
+        is_residual=torch_model.config.is_residual,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        parallel_config=parallel_config,
+        dtype=ttnn.DataType.BFLOAT16,
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    set_runtime_shape(tt_model, True)
+
+    # (T, H, W) of the latents: 480x832, 544x960 and 624x624, whose 78 latent rows leave padding on a
+    # height factor of 4.
+    entries = []
+    for T, H, W in [(3, 60, 104), (2, 68, 120), (2, 78, 78)]:
+        torch.manual_seed(0)
+        torch_input = torch.randn(1, 16, T, H, W).bfloat16()
+        tt_input, logical_h, logical_w = torch_to_tt_input(
+            torch_input,
+            mesh_device=mesh_device,
+            parallel_config=parallel_config,
+            h_axis=h_axis,
+            w_axis=w_axis,
+            dtype=ttnn.bfloat16,
+            pad_channels=True,
+            pad_width=True,
+        )
+        concat_dims = get_concat_dims(h_axis, w_axis, is_channels_last=True)
+        composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=concat_dims)
+        chunks = []
+        for tt_chunk, new_logical_h, new_logical_w in tt_model.forward_chunks(
+            tt_input, logical_h, t_chunk_size=1, logical_w=logical_w
+        ):
+            chunks.append(ttnn.to_torch(tt_chunk, mesh_composer=composer))
+        tt_output_torch = torch.cat(chunks, dim=1).permute(0, 4, 1, 2, 3).float()
+        entries.append(mesh_device.num_program_cache_entries())
+        with torch.no_grad():
+            torch_output = torch_model.decode(torch_input.float(), return_dict=False)[0]
+        tt_output_torch = trim_tensors_with_warnings(tt_output_torch, torch_output, new_logical_h, new_logical_w)
+        logger.info(f"latents {T}x{H}x{W}: {entries[-1]} programs")
+        assert_quality(torch_output, tt_output_torch, pcc=0.999, relative_rmse=0.046)
+    assert entries[1:] == entries[:1] * (len(entries) - 1), f"program cache entries after each size: {entries}"
+
+
+@pytest.mark.parametrize(
+    "mesh_device, h_axis, w_axis, num_links",
+    [((2, 4), 1, 0, 1)],
+    ids=["2x4h1w0nl1"],
+    indirect=["mesh_device"],
+)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "require_exact_physical_num_devices": True}],
+    ids=["line"],
+    indirect=True,
+)
+def test_wan_encoder_runtime_shape(mesh_device, h_axis, w_axis, num_links):
+    """With runtime_shape, the chunked encoder matches diffusers at video sizes whose rows split evenly over
+    the mesh and ones that leave padding, and after the first size builds no programs. The input is
+    bfloat16 on the host already, as a conversion on the device would build programs per size."""
+    from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan as TorchAutoencoderKLWan
+
+    ensure_cached(VAE_CHECKPOINT_NAME)
+    torch_model = TorchAutoencoderKLWan.from_pretrained(VAE_CHECKPOINT_NAME, subfolder="vae")
+    torch_model.eval()
+
+    ccl_manager = CCLManager(mesh_device, topology=ttnn.Topology.Linear, num_links=num_links)
+    parallel_config = VaeHWParallelConfig(
+        height_parallel=ParallelFactor(factor=tuple(mesh_device.shape)[h_axis], mesh_axis=h_axis),
+        width_parallel=ParallelFactor(factor=tuple(mesh_device.shape)[w_axis], mesh_axis=w_axis),
+    )
+    tt_model = WanEncoder(
+        base_dim=torch_model.config.base_dim,
+        in_channels=torch_model.config.in_channels,
+        z_dim=torch_model.config.z_dim,
+        dim_mult=torch_model.config.dim_mult,
+        num_res_blocks=torch_model.config.num_res_blocks,
+        attn_scales=torch_model.config.attn_scales,
+        temperal_downsample=torch_model.config.temperal_downsample,
+        is_residual=torch_model.config.is_residual,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        parallel_config=parallel_config,
+        dtype=ttnn.bfloat16,
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    set_runtime_shape(tt_model, True)
+
+    # (T, H, W) of the video: 480x832, 544x960 and 624x624, whose 624 rows leave padding on a height
+    # factor of 4.
+    entries = []
+    for T, H, W in [(5, 480, 832), (5, 544, 960), (5, 624, 624)]:
+        torch.manual_seed(0)
+        torch_input = torch.randn(1, 3, T, H, W).bfloat16()
+        tt_input, logical_h, logical_w = torch_to_tt_input(
+            torch_input,
+            mesh_device=mesh_device,
+            parallel_config=parallel_config,
+            h_axis=h_axis,
+            w_axis=w_axis,
+            dtype=ttnn.bfloat16,
+            pad_channels=True,
+            pad_width=True,
+            height_factor_multiplier=8,
+            width_factor_multiplier=8,
+        )
+        tt_output, new_logical_h, new_logical_w = tt_model(
+            tt_input, logical_h, logical_w=logical_w, encoder_t_chunk_size=4
+        )
+        concat_dims = get_concat_dims(h_axis, w_axis, is_channels_last=True)
+        composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=concat_dims)
+        tt_output_torch = ttnn.to_torch(tt_output, mesh_composer=composer).permute(0, 4, 1, 2, 3).float()
+        entries.append(mesh_device.num_program_cache_entries())
+        with torch.no_grad():
+            torch_output = torch_model.encode(torch_input.float(), return_dict=False)[0].mode()
+        tt_output_torch = trim_tensors_with_warnings(tt_output_torch, torch_output, new_logical_h, new_logical_w)
+        logger.info(f"video {T}x{H}x{W}: {entries[-1]} programs")
+        assert_quality(torch_output, tt_output_torch, pcc=0.999, relative_rmse=0.05)
+    assert entries[1:] == entries[:1] * (len(entries) - 1), f"program cache entries after each size: {entries}"

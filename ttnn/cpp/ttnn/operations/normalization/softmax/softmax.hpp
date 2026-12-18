@@ -24,8 +24,7 @@ Tensor softmax(
     int dim,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true,
-    bool fast_and_approximate_mode = false);
+    bool numeric_stable = true);
 
 /**
  * @brief Executes a combined scale, mask, and softmax operation in a single fused kernel.
@@ -45,8 +44,7 @@ Tensor scale_mask_softmax(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     bool is_causal_mask = false,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true,
-    bool fast_and_approximate_mode = false);
+    bool numeric_stable = true);
 
 /**
  * @brief Executes the softmax operation in-place, modifying the input tensor directly.
@@ -60,8 +58,7 @@ Tensor softmax_in_place(
     int dim = -1,
     const SoftmaxProgramConfig& program_config = SoftmaxDefaultProgramConfig{},
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true,
-    bool fast_and_approximate_mode = false);
+    bool numeric_stable = true);
 
 /**
  * @brief Executes a combined scale, mask, and softmax operation in-place, modifying the input tensor directly.
@@ -82,8 +79,7 @@ Tensor scale_mask_softmax_in_place(
     const SoftmaxProgramConfig& program_config = SoftmaxDefaultProgramConfig{},
     bool is_causal_mask = false,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = false,
-    bool fast_and_approximate_mode = false);
+    bool numeric_stable = false);
 
 /**
  * @brief Specialized in-place operation for causal masked softmax with height-width dimension constraints.
@@ -105,7 +101,6 @@ Tensor scale_causal_mask_hw_dims_softmax_in_place(
     const std::optional<const Tensor>& mask = std::nullopt,
     const SoftmaxProgramConfig& program_config = SoftmaxDefaultProgramConfig{},
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = false,
-    bool fast_and_approximate_mode = false);
+    bool numeric_stable = false);
 
 }  // namespace ttnn

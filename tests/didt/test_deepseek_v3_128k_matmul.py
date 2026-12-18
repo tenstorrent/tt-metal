@@ -25,8 +25,6 @@ from models.demos.deepseek_v3_d_p.tests.deepseek_v3_matmul_config import (
     SHARED_EXPERT_MATMUL_PARAMS as SHARED_EXPERT_PARAMS,
 )
 from models.demos.deepseek_v3_d_p.tests.deepseek_v3_matmul_config import get_prefill_matmul_program_config
-from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_MATMUL_CONFIG
-from tt_py_test_utils_common.matmul_window import NoBlocksInWindow, NotWindowable, window_matmul
 from tt_py_test_utils_common.op_test_base import OpParameter, OpTestBase
 
 # ---------------------------------------------------------------------------
@@ -83,20 +81,6 @@ class DeepseekV3MatmulTest(OpTestBase):
 # ---------------------------------------------------------------------------
 
 
-# The batched MLA matmuls (batch = heads) run with the model's own config for their per-chip sequence length
-# (mla_config.py), so the test loads the chips as the model does.
-MODEL_MLA_WEIGHT = {"q_nope_wkv_b1": "wkv_b1", "v_out_wkv_b2": "wkv_b2"}
-
-
-def _model_mla_config(workload_id, M):
-    """(program config, output memory config, output dtype) the model runs this batched MLA matmul with."""
-    weight = MODEL_MLA_WEIGHT.get(workload_id)
-    entry = MLA_MATMUL_CONFIG.get(weight, {}).get(M) if weight else None
-    if not isinstance(entry, dict):
-        raise ValueError(f"no model config for batched MLA matmul {workload_id} at M={M}")
-    return entry["program_config"], entry["out_mem_config"], entry["out_dtype"]
-
-
 def _run_matmul_test(
     mesh_device,
     M: int,
@@ -109,21 +93,13 @@ def _run_matmul_test(
     batch: int = 1,
     grid_size: tuple[int, int] = GRID_SIZE,
     workload_id: str | None = None,
-    window_size: tuple[int, int] | None = None,
-    window_origin: tuple[int, int] | None = None,
 ) -> None:
-    """Run one Deepseek V3 matmul DIDT test (DRAM, optional optimal program config).
-
-    window_size / window_origin (--grid-size / --grid-origin): run on that window of the grid_size grid with every
-    core doing the work it does on the full grid (tt_py_test_utils_common/matmul_window.py), for core-exclusion
-    checks. Without a window the test is unchanged."""
+    """Run one Deepseek V3 matmul DIDT test (DRAM, optional optimal program config)."""
     dram_mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
-    out_mem_config, out_dtype = dram_mem_config, ttnn.DataType.BFLOAT16
-    if batch == 1:
-        optimal_config = OPTIMAL_PROGRAM_CONFIG.get(workload_id) if workload_id else None
-        program_config = get_prefill_matmul_program_config(M, K, N, grid_size, optimal_config=optimal_config)
-    else:
-        program_config, out_mem_config, out_dtype = _model_mla_config(workload_id, M)
+    optimal_config = OPTIMAL_PROGRAM_CONFIG.get(workload_id) if workload_id else None
+    program_config = (
+        get_prefill_matmul_program_config(M, K, N, grid_size, optimal_config=optimal_config) if batch == 1 else None
+    )
     ComputeConfigClass = ttnn.types.BlackholeComputeKernelConfig if is_blackhole() else ttnn.WormholeComputeKernelConfig
     compute_config = ComputeConfigClass(
         math_fidelity=math_fidelity,
@@ -131,22 +107,6 @@ def _run_matmul_test(
         fp32_dest_acc_en=False,
         packer_l1_acc=True,
     )
-
-    if window_size is not None:
-        origin = tuple(window_origin or (0, 0))
-        full_config = program_config
-        try:
-            M_window, N_window, program_config = window_matmul(full_config, M, N, tuple(window_size), origin, batch)
-        except NoBlocksInWindow as e:
-            pytest.skip(f"nothing to verify: {e} (those cores are idle on the full grid too)")
-        except NotWindowable as e:
-            pytest.skip(f"cannot run this window with the full grid's per-core work: {e}")
-        logger.info(
-            f"Deepseek V3 DIDT matmul window {window_size[0]}x{window_size[1]} at {origin[0]}x{origin[1]}: every core "
-            f"keeps its full-grid block ({full_config.per_core_M}x{full_config.per_core_N} tiles); "
-            f"output {M_window}x{N_window} of the full {M}x{N}"
-        )
-        M, N = M_window, N_window
 
     in0_shape = [1, batch, M, K]
     in1_shape = [1, batch, K, N]
@@ -162,10 +122,10 @@ def _run_matmul_test(
         in1_shape=in1_shape,
         in0_mem_config=dram_mem_config,
         in1_mem_config=dram_mem_config,
-        out_mem_config=out_mem_config,
+        out_mem_config=dram_mem_config,
         in0_dtype=ttnn.DataType.BFLOAT16,
         in1_dtype=in1_dtype,
-        out_dtype=out_dtype,
+        out_dtype=ttnn.DataType.BFLOAT16,
         in0_layout=ttnn.TILE_LAYOUT,
         in1_layout=ttnn.TILE_LAYOUT,
         program_config=program_config,
@@ -174,11 +134,6 @@ def _run_matmul_test(
         determinism_check_enabled=determinism_check_interval > 0,
         determinism_check_interval=determinism_check_interval,
     )
-
-    # ND core attribution from the program config the test passes: each core computes and writes one output block
-    # (2D: block (by = y, bx = x); 1D: block i on core i, row-major). A windowed config carries the window origin
-    # (allowed_worker_cores).
-    test.nd_core_config = program_config
 
     test.run_op_test()
 
@@ -203,8 +158,6 @@ def test_deepseek_v3_mla_matmul(
     workload_id,
     didt_workload_iterations,
     determinism_check_interval,
-    grid_size,
-    grid_origin,
 ):
     """MLA matmuls: bfloat16 in0, bfloat8_b in1, HiFi2."""
     _run_matmul_test(
@@ -216,8 +169,6 @@ def test_deepseek_v3_mla_matmul(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         didt_workload_iterations=didt_workload_iterations,
         determinism_check_interval=determinism_check_interval,
-        window_size=grid_size,
-        window_origin=grid_origin,
         batch=batch,
         workload_id=workload_id,
     )
@@ -234,8 +185,6 @@ def test_deepseek_v3_gate_matmul(
     mesh_device,
     didt_workload_iterations,
     determinism_check_interval,
-    grid_size,
-    grid_origin,
 ):
     """MoE gate matmul: 4096×1792×256, bfloat16, HiFi2."""
     M, K, N, in1_dtype, workload_id = GATE_MATMUL_CONFIG
@@ -248,8 +197,6 @@ def test_deepseek_v3_gate_matmul(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         didt_workload_iterations=didt_workload_iterations,
         determinism_check_interval=determinism_check_interval,
-        window_size=grid_size,
-        window_origin=grid_origin,
         workload_id=workload_id,
     )
 
@@ -272,8 +219,6 @@ def test_deepseek_v3_dense_mlp_matmul(
     workload_id,
     didt_workload_iterations,
     determinism_check_interval,
-    grid_size,
-    grid_origin,
 ):
     """Dense MLP matmuls: bfloat4_b, LoFi."""
     _run_matmul_test(
@@ -285,8 +230,6 @@ def test_deepseek_v3_dense_mlp_matmul(
         math_fidelity=ttnn.MathFidelity.LoFi,
         didt_workload_iterations=didt_workload_iterations,
         determinism_check_interval=determinism_check_interval,
-        window_size=grid_size,
-        window_origin=grid_origin,
         workload_id=workload_id,
     )
 
@@ -309,8 +252,6 @@ def test_deepseek_v3_shared_expert_matmul(
     workload_id,
     didt_workload_iterations,
     determinism_check_interval,
-    grid_size,
-    grid_origin,
 ):
     """Shared expert matmuls: bfloat4_b, LoFi."""
     _run_matmul_test(
@@ -322,8 +263,6 @@ def test_deepseek_v3_shared_expert_matmul(
         math_fidelity=ttnn.MathFidelity.LoFi,
         didt_workload_iterations=didt_workload_iterations,
         determinism_check_interval=determinism_check_interval,
-        window_size=grid_size,
-        window_origin=grid_origin,
         workload_id=workload_id,
     )
 
@@ -346,8 +285,6 @@ def test_deepseek_v3_routed_expert_matmul(
     workload_id,
     didt_workload_iterations,
     determinism_check_interval,
-    grid_size,
-    grid_origin,
 ):
     """Routed expert matmuls: bfloat4_b, LoFi."""
     _run_matmul_test(
@@ -359,7 +296,5 @@ def test_deepseek_v3_routed_expert_matmul(
         math_fidelity=ttnn.MathFidelity.LoFi,
         didt_workload_iterations=didt_workload_iterations,
         determinism_check_interval=determinism_check_interval,
-        window_size=grid_size,
-        window_origin=grid_origin,
         workload_id=workload_id,
     )

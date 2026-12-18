@@ -12,7 +12,6 @@
 #include "scalar.h"
 #include "sync.h"
 #include "utils/gpr.h"
-#include "utils/helpers.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
 
@@ -563,7 +562,7 @@ inline constexpr __attribute__((always_inline)) std::uint32_t encode(const FifoA
         operation.probe_only,
         operation.increment_log2,
         (operation.capacity_log2 + 1u) & detail::FifoWrapValMask,
-        hal::to_underlying(operation.pointer),
+        static_cast<std::uint32_t>(operation.pointer),
         operation.data.index,
         operation.address.index);
 }

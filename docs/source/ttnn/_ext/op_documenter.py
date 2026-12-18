@@ -148,10 +148,12 @@ class DocstringParser:
         self.returns = self.parse_returns_section(self.sections.get("returns", ""))
 
     def construct_signature(self):
-        params = list(map(Param.to_string, self.args))
+        signature = f"({', '.join(map(Param.to_string, self.args))}"
         if self.kwargs:
-            params += ["*", *map(Param.to_string, self.kwargs)]
-        return f"({', '.join(params)}) -> {self.returns.to_string() if self.returns else 'None'}"
+            signature += f", *, {', '.join(map(Param.to_string, self.kwargs))}"
+        signature += f") -> {self.returns.to_string() if self.returns else 'None'}"
+
+        return signature
 
 
 class FastOperationDocumenter(FunctionDocumenter):

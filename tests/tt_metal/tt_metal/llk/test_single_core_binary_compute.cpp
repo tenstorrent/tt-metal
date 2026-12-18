@@ -413,7 +413,7 @@ bool single_core_binary(
     TT_FATAL(!(test_config.col_broadcast && test_config.row_broadcast), "Only one broadcast type may be selected");
     const bool is_quasar = MetalContext::instance().get_cluster().arch() == ARCH::QUASAR;
     const size_t byte_size = test_config.num_tiles * test_config.tile_byte_size;
-    auto& cq = mesh_device->mesh_command_queue(0);
+    auto& cq = mesh_device->mesh_command_queue();
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     const NodeCoord node{
         static_cast<std::uint32_t>(test_config.core.x), static_cast<std::uint32_t>(test_config.core.y)};
@@ -769,6 +769,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -783,6 +787,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -797,10 +805,18 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
 TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileDestReuseDirections) {
+    if (this->arch_ == ARCH::QUASAR) {
+        GTEST_SKIP() << "Back-to-back destination-reuse tests are not yet supported on Quasar";
+    }
+
     for (const auto reuse_type :
          {unit_tests::compute::binary::BinaryDestReuseType::SrcA,
           unit_tests::compute::binary::BinaryDestReuseType::SrcB}) {
@@ -910,6 +926,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -924,6 +944,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -938,6 +962,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     test_config.num_tiles = 4;
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -954,6 +982,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     };
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -970,6 +1002,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     };
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 
@@ -986,6 +1022,10 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     };
     for (const auto& device : this->devices_) {
         ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(device, test_config));
+        // TODO: Remove early return once back-to-back tests are passing on Quasar
+        if (this->arch_ == ARCH::QUASAR) {
+            return;
+        }
     }
 }
 

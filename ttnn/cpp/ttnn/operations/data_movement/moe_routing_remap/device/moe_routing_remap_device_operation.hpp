@@ -7,8 +7,9 @@
 #include <variant>
 #include <optional>
 
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
 #include "ttnn/distributed/types.hpp"
-#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
@@ -38,13 +39,14 @@ struct MoeRoutingRemapDeviceOperation {
     using tensor_return_value_t = ttnn::Tensor;
 
     struct SingleCore {
-        // One program per coordinate: each bakes in a per-device weight-count offset derived from
-        // cluster_axis + the mesh coordinate.
-        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
+        // Mesh-coord-aware overload: each program in the workload bakes in a per-device
+        // weight-count offset derived from cluster_axis + mesh_coordinate, so the
+        // descriptor framework dispatches one descriptor per coordinate.
+        static tt::tt_metal::ProgramDescriptor create_descriptor(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& tensor_return_value,
-            const ttnn::MeshCoordinateRangeSet& tensor_coords);
+            const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate);
     };
 
     using program_factory_t = std::variant<SingleCore>;

@@ -4,14 +4,15 @@
 
 #pragma once
 
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
 #include "ttnn/operations/data_movement/sharded_partial/sharded_to_interleaved_partial/device/sharded_to_interleaved_partial_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
-#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::prim {
 
 struct ShardedToInterleavedPartialProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const ShardedToInterleavedPartialParams& operation_attributes,
         const ShardedToInterleavedPartialInputs& tensor_args,
         Tensor& output_tensor);

@@ -10,7 +10,6 @@ Topology = ttnn._ttnn.operations.ccl.Topology
 
 get_usable_topology = ttnn._ttnn.operations.ccl.get_usable_topology
 get_num_links = ttnn._ttnn.operations.ccl.get_num_links
-get_axis_topology = ttnn._ttnn.operations.ccl.get_axis_topology
 
 # Experimental CCL enums for all_to_all_dispatch_metadata operation
 DispatchAlgorithm = ttnn._ttnn.operations.experimental.ccl_experimental.DispatchAlgorithm
@@ -716,7 +715,6 @@ __all__ = [
     "Topology",
     "get_usable_topology",
     "get_num_links",
-    "get_axis_topology",
     "DispatchAlgorithm",
     "WorkerMode",
     "MoEActivationFunction",

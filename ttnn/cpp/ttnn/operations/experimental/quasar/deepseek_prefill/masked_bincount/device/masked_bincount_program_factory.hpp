@@ -6,12 +6,12 @@
 
 #include "masked_bincount_device_operation_types.hpp"
 
-#include "ttnn/metal_v2_artifacts.hpp"
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::experimental::prim::qsr {
 
 struct MaskedBincountProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const MaskedBincountParams& operation_attributes,
         const MaskedBincountInputs& tensor_args,
         Tensor& tensor_return_value);

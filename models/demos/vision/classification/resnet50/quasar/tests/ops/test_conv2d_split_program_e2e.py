@@ -59,7 +59,7 @@ def _run(
     if is_wormhole_b0() and use_split and tuple(kernel_size) == (4, 4):
         pytest.xfail(
             "WH split-path Program A (conv_tilize_only) regular tilize_block MATH<->PACK DEST-sync deadlock on "
-            "the 4x4 stem-like geometry (LLK/HW, confirmed with llk asserts on). Not the WH model path. (#69465)"
+            "the 4x4 stem-like geometry (LLK/HW, confirmed with llk asserts on). Not the WH model path."
         )
 
     batch_size = 1

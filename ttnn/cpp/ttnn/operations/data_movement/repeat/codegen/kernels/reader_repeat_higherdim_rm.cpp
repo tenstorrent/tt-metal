@@ -6,27 +6,32 @@
 //
 // Geometry is compile-time so SEQ_REPEAT's per-stick div/mod strength-reduces.
 //
+// CT args: xfer_size, l1_stride, cb_id, NUM_REPEATS, LOWER_PAGES, REP_DIM_PAGES, BATCH,
+//          TensorAccessorArgs(in_t)
+// RT args: src_addr, num_out_pages, out_start_page
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "experimental/kernel_args.h"
+#include "api/dataflow/circular_buffer.h"
 #include "ttnn/operations/data_movement/common/kernels/codegen/sequencers.h"
 
 void kernel_main() {
-    const uint32_t num_out_pages = get_arg(args::num_pages);
-    const uint32_t out_start_page = get_arg(args::start_id);
+    uint32_t src_addr = get_arg_val<uint32_t>(0);
+    uint32_t num_out_pages = get_arg_val<uint32_t>(1);
+    uint32_t out_start_page = get_arg_val<uint32_t>(2);
 
-    constexpr uint32_t xfer_size = get_arg(args::xfer_size);
-    constexpr uint32_t l1_stride = get_arg(args::l1_stride);
-    constexpr uint32_t NUM_REPEATS = get_arg(args::num_repeats);
-    constexpr uint32_t LOWER_PAGES = get_arg(args::lower_pages);
-    constexpr uint32_t REP_DIM_PAGES = get_arg(args::rep_dim_pages);
-    constexpr uint32_t BATCH = get_arg(args::batch);
+    constexpr uint32_t xfer_size = get_compile_time_arg_val(0);
+    constexpr uint32_t l1_stride = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_id = get_compile_time_arg_val(2);
+    constexpr uint32_t NUM_REPEATS = get_compile_time_arg_val(3);
+    constexpr uint32_t LOWER_PAGES = get_compile_time_arg_val(4);
+    constexpr uint32_t REP_DIM_PAGES = get_compile_time_arg_val(5);
+    constexpr uint32_t BATCH = get_compile_time_arg_val(6);
+    constexpr auto src_args = TensorAccessorArgs<7>();
 
-    const auto s = TensorAccessor(tensor::src);
+    const auto s = TensorAccessor(src_args, src_addr);
 
     Noc noc;
-    DataflowBuffer cb_in(dfb::out);
+    CircularBuffer cb_in(cb_id);
 
     SeqRepeatState seq = seq_repeat_init(out_start_page, NUM_REPEATS, LOWER_PAGES, REP_DIM_PAGES);
     uint32_t pages_left = num_out_pages;

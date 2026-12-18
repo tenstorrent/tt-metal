@@ -22,10 +22,6 @@ Tests that allocate large tensors in their body without exposing the shape as a 
 must be marked ``blackhole_scale`` explicitly.
 """
 
-from pathlib import Path
-
-import pytest
-
 from models.experimental.ops.quasar.tests.oft_ops.op_utils import EMU_MAX_ELEMS, EMU_MAX_HW
 
 _HW_PARAMS = ("hw", "h", "w", "height", "width", "in_h", "in_w")
@@ -76,12 +72,9 @@ def pytest_configure(config):
     )
 
 
-_SUITE_DIR = Path(__file__).resolve().parent
-
-
 def pytest_collection_modifyitems(config, items):
-    # The hook sees the whole session's items, including sibling suites collected in the
-    # same run (e.g. vad_variant_ops); classify only this suite's own tests.
+    import pytest
+
     for item in items:
-        if _SUITE_DIR in Path(str(item.fspath)).resolve().parents and _fits_emulator(item):
+        if _fits_emulator(item):
             item.add_marker(pytest.mark.emulator)

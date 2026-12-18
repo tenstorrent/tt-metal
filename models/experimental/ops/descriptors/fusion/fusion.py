@@ -72,8 +72,6 @@ from models.experimental.ops.descriptors.fusion.common import (
     _allocate_fusion_semaphore_bank,
     _cb_has_backing,
     _get_risc_type,
-    _path_within,
-    _require_within_tt_metal_home,
 )
 
 # =============================================================================
@@ -926,8 +924,7 @@ class FusedOp:
         include op names and core ranges, e.g.
         ``reader_rms_norm_matmul_cores_0x0-3x3.cpp``.
         """
-        kernel_root = _require_within_tt_metal_home(kernel_dir)
-        os.makedirs(kernel_root, exist_ok=True)
+        os.makedirs(kernel_dir, exist_ok=True)
 
         # Group kernels by RISC type: name -> [(global_idx, kernel)]
         by_type: dict[str, list] = {}
@@ -945,12 +942,8 @@ class FusedOp:
                     core_tag = _core_range_tag(kernel.core_ranges)
                     tag = f"{label}_{core_tag}" if label else core_tag
                     filename = f"{name}_{tag}.cpp"
-                if filename != os.path.basename(filename) or ".." in filename:
-                    raise ValueError(f"kernel filename {filename!r} must stay inside {kernel_root}")
-                filepath = os.path.join(kernel_root, filename)
-                abspath = _require_within_tt_metal_home(filepath)
-                if not _path_within(kernel_root, abspath):
-                    raise ValueError(f"kernel path {abspath} escapes {kernel_root}")
+                filepath = os.path.join(kernel_dir, filename)
+                abspath = os.path.abspath(filepath)
 
                 if not os.path.exists(abspath):
                     with open(abspath, "w") as f:

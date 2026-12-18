@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "pad_device_operation.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/full/device/full_device_operation.hpp"
 #include "ttnn/operations/creation/creation.hpp"
@@ -38,11 +39,6 @@ bool can_use_sharded_optimized_factory(const PadParams& operation_attributes, co
     if (!operation_attributes.output_mem_config.is_sharded()) {
         return false;
     }
-    // Both sharded factories place dataflow buffers on the output buffer as well as the input, so the output
-    // must be in L1 too.
-    if (!operation_attributes.output_mem_config.is_l1()) {
-        return false;
-    }
     if (operation_attributes.output_mem_config.memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
         return false;
     }
@@ -71,6 +67,39 @@ tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> PadDevic
     tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> result(
         input_tensors, output_tensors, ideal_dev_clock_cycles);
     return result;
+}
+
+// The interleaved row-major program takes the sizes at run time, so its key holds what its kernels and buffers
+// follow: the row widths, the front pad of the last dim, the pad value, the memory configs and, when the sticks do
+// not cover the cores, the stick count, which sets the cores that run.
+ttsl::hash::hash_t PadDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const auto factory = select_program_factory(operation_attributes, tensor_args);
+    if (!std::holds_alternative<PadRmReaderWriterMultiCoreDefaultProgramFactory>(factory) ||
+        !pad_rm_default_is_shape_free(operation_attributes, tensor_args)) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            ttsl::hash::type_hash<PadDeviceOperation>, operation_attributes, tensor_args);
+    }
+    using ttnn::operations::common::hash_spec_row_width;
+    const auto& input = tensor_args.input;
+    const auto& output_padded_shape = operation_attributes.output_padded_shape;
+    const uint32_t num_sticks = output_padded_shape[2] * output_padded_shape[1] * output_padded_shape[0];
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
+    const auto grid = input.device()->compute_with_storage_grid_size();
+    const uint32_t num_grid_cores = sub_core_grids.has_value() ? sub_core_grids->num_cores() : grid.x * grid.y;
+    const uint32_t sticks_key = num_sticks > num_grid_cores ? 0 : num_sticks;
+    const auto& output = tensor_args.preallocated_output;
+    return tt::tt_metal::operation::hash_operation<PadDeviceOperation>(
+        factory.index(),
+        hash_spec_row_width(input),
+        output.has_value() ? hash_spec_row_width(*output) : ttsl::hash::hash_objects_with_default_seed(false),
+        output_padded_shape.rank(),
+        output_padded_shape[-1],
+        operation_attributes.input_tensor_start[-1],
+        operation_attributes.pad_value,
+        operation_attributes.output_mem_config,
+        sub_core_grids,
+        sticks_key);
 }
 
 PadDeviceOperation::program_factory_t PadDeviceOperation::select_program_factory(
@@ -191,8 +220,7 @@ void PadDeviceOperation::validate_on_program_cache_miss(
                                    ? input_tensor.shard_spec().value().shape[1]
                                    : input_tensor.nd_shard_spec().value().shard_shape[-1];
         const uint32_t page_size_bytes = input_tensor.mesh_buffer().page_size();
-        const uint32_t alignment_requirement =
-            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
+        const uint32_t alignment_requirement = hal::get_l1_alignment();
         TT_FATAL(
             page_size_bytes == input_tensor.mesh_buffer().aligned_page_size(),
             "Input row-major shard width {} gives page size {} bytes, which must be aligned to {} bytes",
@@ -207,8 +235,7 @@ void PadDeviceOperation::validate_on_program_cache_miss(
                 ? operation_attributes.output_mem_config.shard_spec().value().shape[1]
                 : operation_attributes.output_mem_config.nd_shard_spec().value().shard_shape[-1];
         uint32_t output_page_size_bytes = output_shard_width * input_tensor.element_size();
-        const uint32_t alignment_requirement =
-            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
+        const uint32_t alignment_requirement = hal::get_l1_alignment();
         TT_FATAL(
             output_page_size_bytes == tt::align(output_page_size_bytes, alignment_requirement),
             "Output row-major shard width {} gives page size {} bytes, which must be aligned to {} bytes",

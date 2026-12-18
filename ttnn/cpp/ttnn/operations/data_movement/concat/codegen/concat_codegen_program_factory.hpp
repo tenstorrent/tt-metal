@@ -8,7 +8,8 @@
 #include <optional>
 #include <vector>
 
-#include "ttnn/metal_v2_artifacts.hpp"
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -26,7 +27,7 @@ struct ConcatCodegenInputs {
 };
 
 struct ConcatCodegenProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const ConcatCodegenParams& operation_attributes,
         const ConcatCodegenInputs& tensor_args,
         Tensor& tensor_return_value);

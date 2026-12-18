@@ -33,6 +33,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t CT_DIM             = params.CT_DIM;
     const std::uint32_t RT_DIM             = params.RT_DIM;
     const std::uint32_t KT_DIM             = params.KT_DIM;
@@ -56,7 +57,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
             num_faces_B,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
-        _llk_unpack_AB_matmul_init_<>(0 /* transpose */, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_unpack_AB_matmul_init_<>(
+            0 /* transpose */,
+            CT_DIM,
+            RT_DIM,
+            KT_DIM,
+            FACE_R_DIM,
+            FACE_R_DIM,
+            4 /* unpA_num_faces */,
+            4 /* unpB_num_faces */,
+            false /* unpA_partial_face */,
+            false /* unpB_partial_face */);
         PROFILER_SYNC();
     }
     {
@@ -86,8 +97,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             in1_index,
                             TILE_SIZE_UNPACK_A,
                             TILE_SIZE_UNPACK_B,
-                            ckernel::DEFAULT_TENSOR_SHAPE,
-                            ckernel::DEFAULT_TENSOR_SHAPE,
+                            false /* unpA_partial_face */,
+                            false /* unpB_partial_face */,
                             CT_DIM,
                             RT_DIM,
                             KT_DIM);
@@ -113,6 +124,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t CT_DIM      = params.CT_DIM;
     const std::uint32_t RT_DIM      = params.RT_DIM;
     const std::uint32_t KT_DIM      = params.KT_DIM;
@@ -174,6 +186,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
+    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t CT_DIM         = params.CT_DIM;
     const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
     const auto& buffer_Res             = params.buffer_Res;

@@ -3,9 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """test_sync_gradients_placements.py on a ``[2, 2]`` mesh: DP x TP, FSDP x TP and HSDP, where a parameter is
-replicated on one data axis and sharded on the other. The Llama tests also cover DP x SP and FSDP x SP, and check,
-under DP x SP and HSDP, that ``SFTTrainer`` clips the gradients after the sync, by the norm of the whole model. Each
-class opens its ``[2, 2]`` through the conftest's ``fresh_device_mesh`` with the bundled descriptor, like
+replicated on one data axis and sharded on the other. The Llama tests also cover DP x SP and FSDP x SP. Each class
+opens its ``[2, 2]`` through the conftest's ``fresh_device_mesh`` with the bundled descriptor, like
 ``test_ccl_topology.py``, and skips on a host with fewer than four chips."""
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ from sync_gradients_placements_common import (
     _placements,
     _reduce_set,
     _shards,
-    assert_sft_trainer_clips_by_whole_model_norm,
     assert_sync_reduces_exactly,
     is_sharded_on_axis,
     llama_backward,
@@ -92,11 +90,6 @@ def _assert_llama_sync_reduces_exactly(case: str) -> None:
     assert_sync_reduces_exactly(params, reductions_by_rule(params, rules))
 
 
-def _assert_llama_trainer_clips_by_whole_model_norm(case: str) -> None:
-    strategy, replicate, data_axes, _ = LLAMA_2X2_CASES[case]
-    assert_sft_trainer_clips_by_whole_model_norm(tiny_llama(strategy, fsdp_replicate=replicate), data_axes)
-
-
 # --- DP x TP on [2, 2] ("dp", "tp") -----------------------------------------------------------------------------
 
 
@@ -128,11 +121,6 @@ class TestDPxTP:
     @pytest.mark.parametrize("case", DP_TP_CASES)
     def test_sync_reduces_exactly(self, dp_tp_mesh, case):
         _assert_llama_sync_reduces_exactly(case)
-
-    def test_sft_trainer_clips_by_the_whole_model_norm(self, dp_tp_mesh):
-        """Every gradient must be averaged over dp, and the norms' summed over tp, before the clip: before the dp
-        average each device holds its own replica's gradients, with another norm."""
-        _assert_llama_trainer_clips_by_whole_model_norm("dp-sp")
 
 
 # --- MoE experts on dp, [2, 2] ("dp", "tp") ----------------------------------------------------------------------
@@ -485,11 +473,6 @@ class TestHSDP:
     @pytest.mark.parametrize("case", HSDP_CASES)
     def test_sync_reduces_exactly(self, hsdp_mesh, case):
         _assert_llama_sync_reduces_exactly(case)
-
-    def test_sft_trainer_clips_by_the_whole_model_norm(self, hsdp_mesh):
-        """Every gradient must be averaged over dp before the clip, the replicated norms over fsdp too; the shards were
-        reduce-scattered over fsdp in backward."""
-        _assert_llama_trainer_clips_by_whole_model_norm("hsdp-replicated-norms")
 
 
 if __name__ == "__main__":

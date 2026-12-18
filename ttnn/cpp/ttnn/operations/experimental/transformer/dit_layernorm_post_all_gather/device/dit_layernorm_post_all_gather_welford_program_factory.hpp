@@ -6,12 +6,13 @@
 
 #include "dit_layernorm_post_all_gather_device_operation_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include "ttnn/metal_v2_artifacts.hpp"
+
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::experimental::prim {
 
 struct PostAllGatherWelfordProgramFactory {
-    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+    static tt::tt_metal::ProgramDescriptor create_descriptor(
         const DitLayernormPostAllGatherParams& operation_attributes,
         const DitLayernormPostAllGatherInputs& tensor_args,
         Tensor& output);

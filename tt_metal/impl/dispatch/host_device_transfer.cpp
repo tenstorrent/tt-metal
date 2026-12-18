@@ -16,7 +16,6 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 
-#include "impl/buffers/buffer_impl.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/emulation/host_sanitizers.hpp"
@@ -31,10 +30,7 @@ namespace {
 using experimental::per_core_allocation::get_shard_base_address;
 
 void WriteToDeviceSharded(
-    Buffer& buffer,
-    ttsl::Span<const uint8_t> host_buffer,
-    const CoreRangeSet* logical_core_filter,
-    tt::umd::SysmemBuffer* pinned_src) {
+    Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet* logical_core_filter) {
     TT_FATAL(
         host_buffer.size() <= buffer.size(),
         "Bounds-Error -- Attempting to write {} bytes to a {} byte buffer",
@@ -83,12 +79,11 @@ void WriteToDeviceSharded(
                     page.size(),
                     tt_cxy_pair(device->id(), core_coordinates),
                     absolute_address,
-                    tt::umd::IoOrdering::Relaxed,
-                    pinned_src);
+                    tt::umd::IoOrdering::Relaxed);
                 written_l1_cores.insert(core_coordinates);
             } else {
                 auto bank_local_address = buffer.address() + (write_device_page * buffer.aligned_page_size()) + offset;
-                WriteToDeviceDRAMChannel(*device, bank_id, bank_local_address, page, pinned_src);
+                WriteToDeviceDRAMChannel(*device, bank_id, bank_local_address, page);
             }
         };
 
@@ -135,8 +130,7 @@ DeviceAddr CalculateAddressDeviceInterleavedContiguous(const Buffer& buffer, uin
     return addr;
 }
 
-void WriteToDeviceInterleavedContiguous(
-    const Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, tt::umd::SysmemBuffer* pinned_src) {
+void WriteToDeviceInterleavedContiguous(const Buffer& buffer, ttsl::Span<const uint8_t> host_buffer) {
     if (GraphTracker::instance().hook_write_to_device(&buffer)) {
         return;
     }
@@ -152,9 +146,8 @@ void WriteToDeviceInterleavedContiguous(
     size_t num_pages = buffer.num_pages();
 
     auto* device = buffer.device();
-    size_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
-    const size_t first_page = page_size == 0 ? 0 : buffer.impl().root_buffer_region().offset / page_size;
-    size_t bank_index = first_page % num_banks;
+    size_t num_banks = device->allocator()->get_num_banks(buffer.buffer_type());
+    size_t bank_index = 0;
     size_t data_index = 0;
 
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
@@ -164,7 +157,7 @@ void WriteToDeviceInterleavedContiguous(
     const size_t remainder_bytes = page_size - aligned_bytes;
     TT_ASSERT(buffer.aligned_page_size() >= page_size);  // Check that we don't write to the end of the buffer
     std::set<CoreCoord> written_l1_cores;
-    for (size_t page_index = first_page; page_index < first_page + num_pages; page_index++) {
+    for (size_t page_index = 0; page_index < num_pages; page_index++) {
         const DeviceAddr address = CalculateAddressDeviceInterleavedContiguous(buffer, bank_index, page_index);
         auto write_chunk = [&](size_t offset, size_t size_in_bytes) {
             if (size_in_bytes == 0) {
@@ -172,9 +165,7 @@ void WriteToDeviceInterleavedContiguous(
             }
             std::span<const std::uint8_t> page(host_buffer.data() + data_index + offset, size_in_bytes);
             switch (buffer.buffer_type()) {
-                case BufferType::DRAM:
-                    WriteToDeviceDRAMChannel(*device, bank_index, address + offset, page, pinned_src);
-                    break;
+                case BufferType::DRAM: WriteToDeviceDRAMChannel(*device, bank_index, address + offset, page); break;
                 case BufferType::L1:
                 case BufferType::L1_SMALL: {
                     const CoreCoord worker_core = device->worker_core_from_logical_core(
@@ -184,8 +175,7 @@ void WriteToDeviceInterleavedContiguous(
                         page.size(),
                         tt_cxy_pair(device->id(), worker_core),
                         address + offset,
-                        tt::umd::IoOrdering::Relaxed,
-                        pinned_src);
+                        tt::umd::IoOrdering::Relaxed);
                     written_l1_cores.insert(worker_core);
                 } break;
                 default: TT_THROW("Unsupported buffer type to write to device!");
@@ -203,11 +193,7 @@ void WriteToDeviceInterleavedContiguous(
     cluster.l1_barrier(device->id(), written_l1_cores);
 }
 
-void WriteToDevice(
-    Buffer& buffer,
-    ttsl::Span<const uint8_t> host_buffer,
-    const CoreRangeSet* logical_core_filter,
-    tt::umd::SysmemBuffer* pinned_src) {
+void WriteToDevice(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet* logical_core_filter) {
     ZoneScoped;
     if (buffer.buffer_layout() == TensorMemoryLayout::INTERLEAVED) {
         if (logical_core_filter != nullptr) {
@@ -217,9 +203,9 @@ void WriteToDevice(
                 "per-core filtering)");
             return;
         }
-        WriteToDeviceInterleavedContiguous(buffer, host_buffer, pinned_src);
+        WriteToDeviceInterleavedContiguous(buffer, host_buffer);
     } else if (is_sharded(buffer.buffer_layout())) {
-        WriteToDeviceSharded(buffer, host_buffer, logical_core_filter, pinned_src);
+        WriteToDeviceSharded(buffer, host_buffer, logical_core_filter);
     } else {
         TT_ASSERT(false && "Unsupported buffer layout");
     }
@@ -230,18 +216,17 @@ void ReadFromDeviceInterleavedContiguous(const Buffer& buffer, uint8_t* host_buf
     size_t num_pages = buffer.num_pages();
 
     auto* device = buffer.device();
-    size_t num_banks = buffer.allocator()->get_num_banks(buffer.buffer_type());
+    size_t num_banks = device->allocator()->get_num_banks(buffer.buffer_type());
 
-    const size_t first_page = page_size == 0 ? 0 : buffer.impl().root_buffer_region().offset / page_size;
     size_t host_idx = 0;
-    size_t bank_index = first_page % num_banks;
+    size_t bank_index = 0;
 
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
     const auto& cluster = metal_ctx.get_cluster();
     size_t aligned_page_size = tt::align(page_size, cluster.get_alignment_requirements(device->id(), page_size));
 
     std::vector<uint8_t> page(aligned_page_size);
-    for (size_t page_index = first_page; page_index < first_page + num_pages; page_index++) {
+    for (size_t page_index = 0; page_index < num_pages; page_index++) {
         const DeviceAddr address = CalculateAddressDeviceInterleavedContiguous(buffer, bank_index, page_index);
         switch (buffer.buffer_type()) {
             case BufferType::DRAM:
@@ -329,16 +314,12 @@ void ReadFromDevice(Buffer& buffer, uint8_t* host_buffer) {
     }
 }
 
-void WriteToBufferImpl(
-    Buffer& buffer,
-    ttsl::Span<const uint8_t> host_buffer,
-    const CoreRangeSet* logical_core_filter,
-    tt::umd::SysmemBuffer* pinned_src = nullptr) {
+void WriteToBufferImpl(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet* logical_core_filter) {
     switch (buffer.buffer_type()) {
         case BufferType::DRAM:  // fallthrough
         case BufferType::L1:    // fallthrough
         case BufferType::L1_SMALL: {
-            WriteToDevice(buffer, host_buffer, logical_core_filter, pinned_src);
+            WriteToDevice(buffer, host_buffer, logical_core_filter);
         } break;
         case BufferType::SYSTEM_MEMORY: {
             TT_THROW("Writing to host memory is unsupported!");
@@ -354,13 +335,6 @@ void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer) {
         emule::check_buffer_allocated(buffer, "WriteToBuffer");
     }
     WriteToBufferImpl(buffer, host_buffer, /*logical_core_filter=*/nullptr);
-}
-
-void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, tt::umd::SysmemBuffer& pinned_src) {
-    if constexpr (emule::kEmuleAsanBuild) {
-        emule::check_buffer_allocated(buffer, "WriteToBuffer (pinned)");
-    }
-    WriteToBufferImpl(buffer, host_buffer, /*logical_core_filter=*/nullptr, &pinned_src);
 }
 
 void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const CoreRangeSet& logical_core_filter) {
@@ -426,24 +400,14 @@ void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id) {
 }
 
 bool WriteToDeviceDRAMChannel(
-    IDevice& device,
-    int dram_channel,
-    uint32_t address,
-    std::span<const uint8_t> host_buffer,
-    tt::umd::SysmemBuffer* pinned_src) {
+    IDevice& device, int dram_channel, uint32_t address, std::span<const uint8_t> host_buffer) {
     TT_FATAL(
         address >= device.allocator()->get_base_allocator_addr(HalMemType::DRAM),
         "Cannot write to reserved DRAM region, addresses [0, {}) are reserved!",
         device.allocator()->get_base_allocator_addr(HalMemType::DRAM));
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
     metal_ctx.get_cluster().write_dram_vec(
-        host_buffer.data(),
-        host_buffer.size(),
-        device.id(),
-        dram_channel,
-        address,
-        tt::umd::IoOrdering::Relaxed,
-        pinned_src);
+        host_buffer.data(), host_buffer.size(), device.id(), dram_channel, address, tt::umd::IoOrdering::Relaxed);
     return true;
 }
 

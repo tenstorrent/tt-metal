@@ -39,18 +39,8 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.demos.gpt_oss.settings import setting
 
-from .config import DECODE_BOUNDARY_CCL, DECODE_BOUNDARY_LINKS, decode_boundary_early_sum, residual_memory_config
-
-
-# GPT_OSS_BOUNDARY_FIDELITY: math fidelity of the boundary RMSNorm's multiplies (default HiFi2; HiFi3 in the
-# gpt-oss-20b release settings). At HiFi2 the SrcB operand of each multiply keeps hidden + 6 mantissa bits
-# (tech_reports/matrix_engine): the rsqrt factor broadcast over the normed vector, gamma and one side of the squares are
-# truncated toward zero.
-def boundary_math_fidelity():
-    return getattr(ttnn.MathFidelity, setting("GPT_OSS_BOUNDARY_FIDELITY", "HiFi2").strip() or "HiFi2")
-
+from .config import DECODE_BOUNDARY_CCL, DECODE_BOUNDARY_LINKS, residual_memory_config
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
 TILE = ttnn.TILE_SIZE
@@ -479,7 +469,7 @@ class DecodeBoundary:
                     compile_time_args=compute_ct,
                     runtime_args=[],
                     config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=boundary_math_fidelity(), fp32_dest_acc_en=True, math_approx_mode=False
+                        math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
                     ),
                 ),
                 ttnn.KernelDescriptor(
@@ -554,8 +544,6 @@ class DecodeBoundary:
         compute_ct += [_f32_bits(1.0 / self.hidden), _f32_bits(self.eps), 1 if norm else 0, cb_y]
         reader_rt = ttnn.RuntimeArgs()
         reader_rt[self.core.x][self.core.y] = [gamma_t.buffer_address(), sem_addr, residual.buffer_address()]
-        # fused_decode.config.decode_boundary_early_sum(): residual + slots published before gamma
-        reader_defines = [("BND_EARLY_SUM", "1")] if decode_boundary_early_sum() else []
 
         def kernels(coord):
             ks = [
@@ -567,7 +555,6 @@ class DecodeBoundary:
                     config=ttnn.DataMovementConfigDescriptor(
                         processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
                     ),
-                    defines=reader_defines,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "boundary_compute.cpp"),
@@ -575,7 +562,7 @@ class DecodeBoundary:
                     compile_time_args=compute_ct,
                     runtime_args=[],
                     config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=boundary_math_fidelity(), fp32_dest_acc_en=True, math_approx_mode=False
+                        math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
                     ),
                 ),
             ]

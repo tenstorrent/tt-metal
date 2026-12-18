@@ -19,8 +19,7 @@ ReduceDeviceOperation::program_factory_t ReduceDeviceOperation::select_program_f
         case ReduceOpParallelizationStrategy::MULTI_CORE_H:
             return ReduceDeviceOperation::ReduceMultiCoreHProgramFactory{};
         case ReduceOpParallelizationStrategy::MULTI_CORE_W:
-            TT_THROW(
-                "The Quasar reduction copy has no W reduce; use ttnn.sum / ttnn.max / ttnn.mean, which run on Quasar");
+            return ReduceDeviceOperation::ReduceMultiCoreWProgramFactory{};
         case ReduceOpParallelizationStrategy::MULTI_CORE_HW:
         case ReduceOpParallelizationStrategy::SINGLE_CORE_HW:
             return ReduceDeviceOperation::ReduceSingleCoreHwProgramFactory{};
@@ -200,7 +199,6 @@ ReduceDeviceOperation::spec_return_value_t ReduceDeviceOperation::compute_output
             output_shape[2] = 1;
             output_shape[3] = 1;
             break;
-        default: TT_THROW("Unsupported reduce dimension");
     }
 
     const tt::tt_metal::Layout output_layout =

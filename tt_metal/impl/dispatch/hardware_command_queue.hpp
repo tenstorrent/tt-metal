@@ -10,7 +10,7 @@
 #include <tt_stl/span.hpp>
 
 namespace tt::tt_metal {
-class HostCq;
+class SystemMemoryManager;
 enum NOC : uint8_t;
 class Device;
 }  // namespace tt::tt_metal
@@ -29,7 +29,7 @@ public:
 
     uint32_t id() const;
 
-    HostCq& host_cq();
+    SystemMemoryManager& sysmem_manager();
 
     Device* device();
 
@@ -38,7 +38,7 @@ public:
 
 private:
     uint32_t id_;
-    HostCq& cq_;
+    SystemMemoryManager& manager_;
 
     Device* device_;
 

@@ -45,14 +45,15 @@
 #include <string>
 #include <vector>
 
-#include "benchmark_mesh_device.hpp"
-
 namespace {
 
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::distributed;
 
-MeshDevice& mesh_device() { return distributed::test::benchmark_mesh_device(); }
+MeshDevice& mesh_device() {
+    static std::shared_ptr<MeshDevice> device = MeshDevice::create(MeshDeviceConfig(std::nullopt));
+    return *device;
+}
 
 constexpr uint32_t kArgs = 16;
 const CoreRange kCores({0, 0}, {4, 2});  // 15 cores
@@ -81,7 +82,7 @@ std::vector<KernelHandle> add_kernels(Program& program) {
 
 template <typename BeforeEnqueue = void (*)()>
 void run(benchmark::State& state, MeshWorkload& workload, BeforeEnqueue before_enqueue = [] {}) {
-    auto& cq = mesh_device().mesh_command_queue(0);
+    auto& cq = mesh_device().mesh_command_queue();
     before_enqueue();
     EnqueueMeshWorkload(cq, workload, false);  // compile, load, assemble
     Finish(cq);

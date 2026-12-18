@@ -31,8 +31,6 @@ def broadcast_tile(tile, operation, node, operand):
         num_faces,
         1,
         tile_shape.face_r_dim,
-        num_faces_r_dim=tile_shape.num_faces_r_dim,
-        num_faces_c_dim=tile_shape.num_faces_c_dim,
     )
     return untilize_block(
         broadcast,
@@ -56,7 +54,7 @@ def transpose_tile(tile, config, operation, node):
     if node.transpose_faces == Transpose.Yes:
         tile = transpose.transpose_faces_multi_tile(
             tile,
-            node.src_format,
+            config.sentinel.golden_math_format,
             1,
             tilize=True,
             untilize=True,
@@ -65,7 +63,7 @@ def transpose_tile(tile, config, operation, node):
     if node.transpose_within_face == Transpose.Yes:
         tile = transpose.transpose_within_faces_multi_tile(
             tile,
-            node.src_format,
+            config.sentinel.golden_math_format,
             1,
             tilize=True,
             untilize=True,

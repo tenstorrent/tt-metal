@@ -5,10 +5,9 @@
 
 The only supported entry points are re-exported here. Internals (``ModelArgs``, ``MLACPU``,
 ``IndexerCPU``, weight loaders, RoPE helpers) are implementation detail — import from this package,
-not its submodules. See ``README.md``.
+not its submodules. See ``API_SPEC.md``.
 """
 
-from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.model import IndexerCacheDtype, IndexerPrecision
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.reference import (
     CANONICAL_WEIGHT_NAMES,
     SparseMLAConfig,
@@ -19,8 +18,6 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.reference import (
 )
 
 __all__ = [
-    "IndexerCacheDtype",
-    "IndexerPrecision",
     "SparseMLAReference",
     "SparseMLAConfig",
     "Weights",

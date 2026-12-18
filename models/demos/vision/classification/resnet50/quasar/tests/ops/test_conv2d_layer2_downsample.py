@@ -46,8 +46,7 @@ def test_quasar_layer2_module1_downsample(mesh_device, shard, monkeypatch):
     if is_wormhole_b0():
         pytest.xfail(
             "known layer2 downsample bugs: HEIGHT drops the 1x1-s2 channel expansion (256 vs 512); BLOCK PCC ~0.75. "
-            "Same as the test_conv2d_resnet_layers downsample xfails; downsamples host-fallbacked in the model. "
-            "(#69466)"
+            "Same as the test_conv2d_resnet_layers downsample xfails; downsamples host-fallbacked in the model."
         )
     device = mesh_device
     torch.manual_seed(0)

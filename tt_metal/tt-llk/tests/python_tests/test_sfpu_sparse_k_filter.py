@@ -129,7 +129,6 @@ def _run(
             test_name="sources/sfpu_sparse_k_filter_test.cpp",
             formats=FORMATS,
             templates=[
-                LOOP_FACTOR(1),
                 SPARSE_K_CONFIG(
                     sparse_k_iterations=iterations,
                     bank_mask=bank_mask,
@@ -139,7 +138,7 @@ def _run(
                     out_shift=out_shift,
                 ),
             ],
-            runtimes=[TILE_COUNT(1)],
+            runtimes=[LOOP_FACTOR(1), TILE_COUNT(1)],
             variant_stimuli=StimuliConfig(
                 src_A,
                 FORMATS.input_format,

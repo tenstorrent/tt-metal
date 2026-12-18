@@ -111,9 +111,8 @@ constexpr InputSpec scalar_at() {
 // The reduce drains `cb_tmp`, so the same buffer carries both transforms of the
 // run: fill it, reduce it, fill it again. `init` re-establishes the unpack and
 // pack configuration the previous reduce left changed.
-template <typename TmpDFB, typename ScalerDFB, typename LocalStatsDFB, typename Init, typename TransformOne>
-ALWI void reduce_transformed_run(
-    TmpDFB& tmp_buf, ScalerDFB& scaler_buf, LocalStatsDFB& local_stats_buf, Init init, TransformOne transform_one) {
+template <typename DFB, typename Init, typename TransformOne>
+ALWI void reduce_transformed_run(DFB& tmp_buf, Init init, TransformOne transform_one) {
     init();
     tmp_buf.reserve_back(chunk_tiles);
     for (uint32_t k = 0; k < chunk_tiles; ++k) {
@@ -134,7 +133,7 @@ ALWI void reduce_transformed_run(
         cb_scaler,
         cb_local_stats,
         compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop>(
-        tmp_buf, scaler_buf, local_stats_buf, compute_kernel_lib::ReduceInputBlockShape::row(chunk_tiles));
+        compute_kernel_lib::ReduceInputBlockShape::row(chunk_tiles));
 }
 
 // Settle a deferred residual write into the run the statistics are about to be taken
@@ -295,8 +294,6 @@ void kernel_main() {
 
         reduce_transformed_run(
             tmp_buf,
-            scaler_buf,
-            local_stats_buf,
             [] {
                 reconfig_data_format(cb_stream, cb_stream);
                 pack_reconfig_data_format(cb_tmp);
@@ -306,8 +303,6 @@ void kernel_main() {
 
         reduce_transformed_run(
             tmp_buf,
-            scaler_buf,
-            local_stats_buf,
             [] {
                 reconfig_data_format(cb_stream, cb_q);
                 pack_reconfig_data_format(cb_tmp);

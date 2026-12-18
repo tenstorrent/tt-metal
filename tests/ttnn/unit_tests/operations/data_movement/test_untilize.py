@@ -3,12 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
+import os
+from pathlib import Path
+
 import pytest
 import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_equal
-from tests.ttnn.utils.docstring_support import (
+from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -3683,8 +3686,8 @@ def test_subtract_scalar_row_major_nd_sharded_dram(device):
     assert_equal(torch_input - 1, ttnn.to_torch(output_tensor))
 
 
-# ND-sharded L1 input whose height is not a multiple of the tile height. The output keeps the input's tile padding, so a
-# 2D output shard spec covers the padded height per plane.
+# ND-sharded L1 input whose height is not a multiple of the tile height. The output has fewer rows per plane than the
+# padded input, so the writer must map rows plane by plane instead of treating the padded rows as one flat range.
 @pytest.mark.parametrize("height", [127, 129])
 @pytest.mark.parametrize(
     "output_kind, output_shard_height",
@@ -3716,11 +3719,10 @@ def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, he
     torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
     input_tensor = ttnn.from_torch(torch_input, spec=tensor_spec, device=device)
 
-    padded_height = (height + 31) // 32 * 32
     if output_kind == "interleaved":
         output_memory_config = ttnn.L1_MEMORY_CONFIG
     elif output_kind == "height":
-        shard_height = padded_height if output_shard_height == "exact" else output_shard_height
+        shard_height = height if output_shard_height == "exact" else output_shard_height
         output_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -3730,62 +3732,17 @@ def test_untilize_multicore_nd_shard_unaligned_height_to_legacy_shard(device, he
         output_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.WIDTH_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(column, (4 * padded_height, 32), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(column, (4 * height, 32), ttnn.ShardOrientation.ROW_MAJOR),
         )
     else:
         output_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.BLOCK_SHARDED,
             ttnn.BufferType.L1,
-            ttnn.ShardSpec(square, (2 * padded_height, 64), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(square, (2 * height, 64), ttnn.ShardOrientation.ROW_MAJOR),
         )
 
     output_tensor = ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
     assert_equal(torch_input, ttnn.to_torch(output_tensor))
-
-
-# A height-sharded input and output with the same shard spec take the factory that copies whole shards. The output keeps
-# the input's tile padding, so the padding row of each plane stays out of the next plane's rows.
-@pytest.mark.parametrize("height", [127, 129])
-def test_untilize_identical_height_shards_unaligned_height(device, height):
-    padded_height = (height + 31) // 32 * 32
-    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
-    memory_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(column, (padded_height, 128), ttnn.ShardOrientation.ROW_MAJOR),
-    )
-    # distinct, bfloat16-exact values that differ between neighbouring rows
-    b, r, c = torch.meshgrid(torch.arange(4), torch.arange(height), torch.arange(128), indexing="ij")
-    torch_input = ((b * 137 + r * 7 + c) % 251 + 1).to(torch.bfloat16)
-    input_tensor = ttnn.from_torch(
-        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
-    )
-
-    output_tensor = ttnn.untilize(input_tensor, memory_config=memory_config, use_multicore=True)
-    assert_equal(torch_input, ttnn.to_torch(output_tensor))
-
-
-# The output keeps the input's tile padding, so 2D shards sized for the logical height don't fit it. The error says so.
-def test_untilize_legacy_shard_for_logical_height_explains_tile_padding(device, expect_error):
-    column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))})
-    nd_shard_spec = ttnn.NdShardSpec(
-        shard_shape=ttnn.Shape([3, 96, 96]), grid=column, orientation=ttnn.ShardOrientation.ROW_MAJOR
-    )
-    tensor_spec = ttnn.TensorSpec(
-        shape=[4, 127, 128],
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        nd_shard_spec=nd_shard_spec,
-        buffer_type=ttnn.BufferType.L1,
-    )
-    input_tensor = ttnn.from_torch(torch.ones(4, 127, 128, dtype=torch.bfloat16), spec=tensor_spec, device=device)
-    output_memory_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(column, (4 * 127, 32), ttnn.ShardOrientation.ROW_MAJOR),
-    )
-    with expect_error(RuntimeError, "untilize keeps the input's tile padding"):
-        ttnn.untilize(input_tensor, memory_config=output_memory_config, use_multicore=True)
 
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.untilize))
@@ -3814,3 +3771,55 @@ def test_untilize_docstring_supported_inputs(shape, dtype, layout, buffer_type, 
     assert output.memory_config() == memory_config
     assert list(output.shape) == list(shape)
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output), signed_zeros=dtype != ttnn.bfloat16)
+
+
+def _untilize_compute_builds() -> set[Path]:
+    """The untilize_variable_num_blocks_metal2 binaries in the JIT cache, one directory per build."""
+    base = Path(os.environ.get("TT_METAL_CACHE", Path.home() / ".cache"))
+    return set(base.glob("tt-metal-cache*/**/kernels/untilize_variable_num_blocks_metal2/*"))
+
+
+def _cliff_tile_rows(cores: int, per_core: int) -> int:
+    """A tile row count that split_blocks_for_tilize gives per_core blocks per
+    full core and a cliff core with fewer."""
+    for tile_rows in range((per_core - 1) * cores + 1, per_core * cores + 1):
+        blocks = -(-tile_rows // cores)
+        if blocks == per_core and tile_rows % blocks:
+            return tile_rows
+    raise AssertionError(f"no tile row count with {per_core} blocks per core and a cliff core")
+
+
+def test_untilize_with_unpadding_heights_share_compute_binary(device):
+    # The interleaved factory gives its full and cliff cores one compute kernel
+    # with the block count as a runtime arg, so two heights with different
+    # block counts per core, each with a cliff core, build one
+    # untilize_variable_num_blocks_metal2 binary. The JIT cache keeps binaries
+    # on disk, so the test looks for a width it hasn't built yet: the first
+    # height's new binary is then in this process's build directory, and the
+    # second height must add none there. The widths stop at 32 tiles, since a
+    # wider input can take the block factory, which uses another kernel.
+    # Nothing in the cache is removed, and the cache is shared across commits,
+    # so once it holds all 24 widths the test skips.
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+
+    def untilize(tile_rows: int, width: int) -> None:
+        torch_input = torch.randn((1, 1, 32 * tile_rows, width), dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        y = ttnn.untilize_with_unpadding(x, output_tensor_end=(0, 0, 32 * tile_rows - 1, width - 1))
+        assert torch.equal(ttnn.to_torch(y), torch_input), (tile_rows, width)
+
+    for width_tiles in range(9, 33):
+        before = _untilize_compute_builds()
+        untilize(_cliff_tile_rows(cores, 3), 32 * width_tiles)
+        new = _untilize_compute_builds() - before
+        if new:
+            break
+    else:
+        pytest.skip("every candidate width is already in the JIT cache")
+    build_dir = next(iter(new)).parent
+    assert len({b for b in new if b.parent == build_dir}) == 1, new
+    before = _untilize_compute_builds()
+    untilize(_cliff_tile_rows(cores, 5), 32 * width_tiles)
+    added = {b for b in _untilize_compute_builds() - before if b.parent == build_dir}
+    assert not added, added

@@ -4,11 +4,10 @@
 import os
 
 import pytest
-from conftest import skip_for_quasar, skip_for_wormhole
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from conftest import skip_for_blackhole, skip_for_quasar, skip_for_wormhole
 from helpers.constraints import distinct_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.format_config import DataFormat
 from helpers.llk_params import (
     ApproximationMode,
     DestAccumulation,
@@ -20,13 +19,8 @@ from helpers.llk_params import (
 )
 from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
-from helpers.sfpu_domains import QUASAR_MAIN_UNARY_OPS, sfpu_unary_ops
-from test_eltwise_unary_sfpu import (
-    RAND_SWEEP,
-    SCAN_SWEEP,
-    UNARY_VECTOR_MODE_SWEEP,
-    eltwise_unary_sfpu,
-)
+from helpers.sfpu_domains import sfpu_unary_ops
+from test_eltwise_unary_sfpu import eltwise_unary_sfpu
 
 _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Abs,
@@ -41,6 +35,7 @@ _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Gelu,
     MathOperation.GeluTanh,
     MathOperation.Hardsigmoid,
+    MathOperation.Log,
     MathOperation.Neg,
     MathOperation.Sin,
     MathOperation.Square,
@@ -88,15 +83,6 @@ _OPS_FUSED_ONLY = {MathOperation.TopKDefuse}
 
 def _get_dest_acc_modes(mathop, formats):
     if mathop in _OPS_FUSED_ONLY:
-        return [DestAccumulation.Yes]
-    if formats.input_format == DataFormat.Float32 and mathop in _QUASAR_MAIN_OPS:
-        # dest_acc picks the Float32 input's route (unpack to a 32-bit Dest, or through the
-        # source registers), so it matters even for _OPS_WITHOUT_DEST_ACC. Quasar measures
-        # these ops at Yes; the full-matrix ops keep their No rows as well.
-        if mathop in _FULL_FORMAT_MATRIX_OPS or mathop in _EXTRA_FULL_FORMAT_OPS:
-            return distinct_dest_accumulation_modes(
-                formats, [DestAccumulation.Yes, DestAccumulation.No]
-            )
         return [DestAccumulation.Yes]
     if mathop in _OPS_WITHOUT_DEST_ACC:
         return [DestAccumulation.No]
@@ -188,20 +174,9 @@ _EXTRA_FULL_FORMAT_OPS = frozenset(
 )
 
 
-# Quasar's main unary family runs every op with a Float32 input on a 32-bit Dest, so these ops
-# also carry the two Float32-input pairs, at dest_acc=Yes (see _get_dest_acc_modes).
-_QUASAR_MAIN_OPS = QUASAR_MAIN_UNARY_OPS
-_FP32_INPUT_FORMAT_PAIRS = [
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-]
-
-
 def _get_formats(mathop):
     if mathop in _FULL_FORMAT_MATRIX_OPS or mathop in _EXTRA_FULL_FORMAT_OPS:
         return _FULL_FORMAT_PAIRS
-    if mathop in _QUASAR_MAIN_OPS:
-        return _REPRESENTATIVE_FORMAT_PAIRS + _FP32_INPUT_FORMAT_PAIRS
     return _REPRESENTATIVE_FORMAT_PAIRS
 
 
@@ -228,9 +203,7 @@ def _get_approx_modes(mathop):
     fused_sort=lambda mathop: _get_fused_sort_modes(mathop),
     dest_sync=[DestSync.Half],
     input_dimensions=[
-        # tile_cnt: 8 (WH/BH) and 4 (a 32-bit Dest holds 4 tiles per section, as on Quasar)
-        [128, 64],
-        [64, 64],
+        [128, 64],  # tile_cnt: 8
     ],  # Specifying different input sizes to cover different tile counts
 )
 def test_perf_eltwise_unary_sfpu(
@@ -285,43 +258,9 @@ def test_perf_eltwise_unary_sfpu(
     )
 
 
-# The per-face dispatch production uses (VectorMode RC, C, R at 8 iterations per face), on
-# test_eltwise_unary_sfpu_vector_mode's sweep. The main sweep above measures the single
-# 32-iteration call (VectorMode::None).
-@pytest.mark.perf
-@parametrize(**UNARY_VECTOR_MODE_SWEEP, loop_factor=[16])
-def test_perf_eltwise_unary_sfpu_vector_mode(
-    perf_report,
-    formats,
-    approx_mode,
-    mathop,
-    fast_mode,
-    dest_acc,
-    vector_mode,
-    iterations,
-    input_dimensions,
-    loop_factor,
-):
-    eltwise_unary_sfpu(
-        formats=formats,
-        dest_acc=dest_acc,
-        approx_mode=approx_mode,
-        mathop=mathop,
-        fast_mode=fast_mode,
-        input_dimensions=input_dimensions,
-        iterations=iterations,
-        vector_mode=vector_mode,
-        loop_factor=loop_factor,
-        is_perf=True,
-        perf_report=perf_report,
-        run_types=ALL_PERF_RUN_TYPES,
-        check_golden=False,
-    )
-
-
 # Extra slices for formats the main sweep does not cover. They must use
 # ALL_PERF_RUN_TYPES so this module's single CSV has one column schema.
-_EXTRA_SLICE_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, as the main sweep
+_EXTRA_SLICE_DIMS = [[128, 64]]  # tile_cnt: 8
 
 # AddInt32/SubInt32 are perf-only until the int32-unary functional sweep is
 # unblocked (tt-llk #495); integer add/sub is covered via the binary path.
@@ -337,18 +276,6 @@ _INT32_UNARY_OPS = [
     MathOperation.Fill,
 ]
 
-# The comparison family over the integer formats, as Quasar's comp family runs it. Int32 takes
-# calculate_comp_int for all six comparisons against zero, plus Signbit's calculate_signbit_int32.
-_INT32_COMP_OPS = [
-    MathOperation.EqualZero,
-    MathOperation.NotEqualZero,
-    MathOperation.LessThanZero,
-    MathOperation.GreaterThanZero,
-    MathOperation.LessThanEqualZero,
-    MathOperation.GreaterThanEqualZero,
-    MathOperation.Signbit,
-]
-
 # uint16 (calculate_comp_uint16) and uint32 (calculate_eqz/nez_uint32) only support
 # equality against zero.
 _UINT_COMP_OPS = [
@@ -357,47 +284,24 @@ _UINT_COMP_OPS = [
 ]
 
 
-# The unsigned comparisons are not measured on Blackhole.
-_COMP_FORMATS = [DataFormat.Int32] + (
-    []
-    if get_chip_architecture() == ChipArchitecture.BLACKHOLE
-    else [DataFormat.UInt16, DataFormat.UInt32]
-)
-
-
-def _comp_ops_for_format(formats):
-    if formats.input_format == DataFormat.Int32:
-        return _INT32_COMP_OPS
-    return _UINT_COMP_OPS
-
-
 def _extra_slice_run(
-    perf_report,
-    formats,
-    mathop,
-    dest_acc,
-    unpack_to_dest,
-    input_dimensions,
-    approx_mode=ApproximationMode.No,
-    clamp_negative=False,
-    **kwargs,
+    perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
 ):
     eltwise_unary_sfpu(
         formats=formats,
         dest_acc=dest_acc,
-        approx_mode=approx_mode,
+        approx_mode=ApproximationMode.No,
         mathop=mathop,
         fast_mode=FastMode.No,
         input_dimensions=input_dimensions,
         dest_sync=DestSync.Half,
-        clamp_negative=clamp_negative,
+        clamp_negative=False,
         unpack_to_dest=unpack_to_dest,
         is_perf=True,
         perf_report=perf_report,
         run_types=ALL_PERF_RUN_TYPES,
         check_golden=False,
         loop_factor=16,
-        **kwargs,
     )
 
 
@@ -454,10 +358,11 @@ def _integer_slice_dest_acc(formats):
     return DestAccumulation.No
 
 
+@skip_for_blackhole
 @pytest.mark.perf
 @parametrize(
-    formats=input_output_formats(_COMP_FORMATS, same=True),
-    mathop=_comp_ops_for_format,
+    formats=input_output_formats([DataFormat.UInt16, DataFormat.UInt32], same=True),
+    mathop=_UINT_COMP_OPS,
     input_dimensions=_EXTRA_SLICE_DIMS,
 )
 def test_perf_eltwise_unary_sfpu_comp(perf_report, formats, mathop, input_dimensions):
@@ -487,80 +392,17 @@ def test_perf_eltwise_unary_sfpu_quick_gelu(
     _extra_slice_run(perf_report, formats, mathop, dest_acc, False, input_dimensions)
 
 
-# Cumsum / Cumprod (cumsum_tile / cumprod_tile: a whole-tile column scan, RC_custom) and Rand
-# (rand_tile_init's seed, then rand_tile per face) are outside the registry-driven main sweep;
-# these slices measure their functional sweeps. scan_chain=True runs first = false on every tile
-# but the first of each Dest block, as a column of tiles does in production; cumsum_compensated=True
-# times the Kahan cumsum ttnn.cumsum runs for Float32.
 @pytest.mark.perf
-@skip_for_quasar
-@parametrize(**SCAN_SWEEP)
-def test_perf_eltwise_unary_sfpu_column_scan(
-    perf_report,
-    formats,
-    mathop,
-    dest_acc,
-    scan_chain,
-    cumsum_compensated,
-    input_dimensions,
-):
-    _extra_slice_run(
-        perf_report,
-        formats,
-        mathop,
-        dest_acc,
-        unpacks_to_dest(formats.input_format, dest_acc),
-        input_dimensions,
-        scan_chain=scan_chain,
-        cumsum_compensated=cumsum_compensated,
-    )
-
-
-@pytest.mark.perf
-@skip_for_quasar
-@parametrize(**RAND_SWEEP)
-def test_perf_eltwise_unary_sfpu_rand(
-    perf_report, formats, mathop, dest_acc, input_dimensions
-):
-    _extra_slice_run(
-        perf_report,
-        formats,
-        mathop,
-        dest_acc,
-        unpacks_to_dest(formats.input_format, dest_acc),
-        input_dimensions,
-    )
-
-
-# clamp_negative changes the Exp and ExpWithBase kernels in both approximation modes:
-# approx_mode=Yes takes the clamped fast path, and on Wormhole approx_mode=No with a
-# 16-bit Dest passes CLAMP_NEGATIVE to the accurate bf16 exponential (two more
-# instructions per row). The main sweep builds them with clamp_negative=False; this
-# slice measures them with the clamp, as production calls exp_tile.
-@pytest.mark.perf
-@skip_for_quasar
 @parametrize(
-    formats=input_output_formats([DataFormat.Float16_b]),
-    mathop=[MathOperation.Exp, MathOperation.ExpWithBase],
-    approx_mode=[ApproximationMode.Yes, ApproximationMode.No],
-    # The accurate rows need a 16-bit Dest to take the clamped bf16 path.
-    dest_acc=lambda approx_mode: (
-        [DestAccumulation.No, DestAccumulation.Yes]
-        if approx_mode == ApproximationMode.Yes
-        else [DestAccumulation.No]
-    ),
+    formats=input_output_formats([DataFormat.Float32]),
+    mathop=[MathOperation.Erfinv],
     input_dimensions=_EXTRA_SLICE_DIMS,
 )
-def test_perf_eltwise_unary_sfpu_exp_clamp_negative(
-    perf_report, formats, mathop, approx_mode, dest_acc, input_dimensions
+def test_perf_eltwise_unary_sfpu_erfinv_fp32(
+    perf_report, formats, mathop, input_dimensions
 ):
+    dest_acc = DestAccumulation.Yes
+    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
     _extra_slice_run(
-        perf_report,
-        formats,
-        mathop,
-        dest_acc,
-        False,
-        input_dimensions,
-        approx_mode=approx_mode,
-        clamp_negative=True,
+        perf_report, formats, mathop, dest_acc, unpack_to_dest, input_dimensions
     )

@@ -23,14 +23,15 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 using namespace ckernel;
 
-template <uint32_t in0_dfb, uint32_t in1_dfb, uint32_t rows, uint32_t cols, typename In0DFB, typename In1DFB>
-void sub_exp_block_bcast_cols_inplace(In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj) {
-    ASSERT(in0_dfb_obj.get_id() == in0_dfb);
-    ASSERT(in1_dfb_obj.get_id() == in1_dfb);
+template <uint32_t in0_dfb, uint32_t in1_dfb, uint32_t rows, uint32_t cols>
+void sub_exp_block_bcast_cols_inplace() {
     // Precondition: in0_cb has rows*cols produced
     // Precondition: in1_cb has rows produced
     // Postcondition: in0_cb has rows*cols produced
     // Postcondition: in1_cb has rows produced
+
+    DataflowBuffer in0_dfb_obj(in0_dfb);
+    DataflowBuffer in1_dfb_obj(in1_dfb);
 
     sub_bcast_cols_init(in0_dfb, in1_dfb);
     exp_tile_init<true>();
@@ -64,15 +65,13 @@ void sub_exp_block_bcast_cols_inplace(In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj) 
 
 namespace {
 
-template <typename In0DFB, typename In1DFB>
-void add_block_bcast_rows_inplace(
-    In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj, uint32_t rows, uint32_t cols, bool first_call) {
+void add_block_bcast_rows_inplace(uint32_t in0_dfb, uint32_t in1_dfb, uint32_t rows, uint32_t cols, bool first_call) {
     // Precondition: in0_cb and in1_cb have num_tiles produced
     // Postcondition: in0_cb has num_tiles produced
     // Postcondition: in1_cb has num_tiles consumed
 
-    const uint32_t in0_dfb = in0_dfb_obj.get_id();
-    const uint32_t in1_dfb = in1_dfb_obj.get_id();
+    DataflowBuffer in0_dfb_obj(static_cast<uint16_t>(in0_dfb));
+    DataflowBuffer in1_dfb_obj(static_cast<uint16_t>(in1_dfb));
 
     const uint32_t num_tiles = rows * cols;
     reconfig_data_format(in0_dfb, in1_dfb);
@@ -102,13 +101,12 @@ void add_block_bcast_rows_inplace(
     }
     in1_dfb_obj.pop_front(static_cast<uint16_t>(cols));
 }
-template <typename In0DFB, typename In1DFB>
-void mul_block_inplace(In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj, uint32_t num_tiles) {
+void mul_block_inplace(uint32_t in0_dfb, uint32_t in1_dfb, uint32_t num_tiles) {
     // Precondition: in0_cb and in1_cb have num_tiles produced
     // Postcondition: in0_cb has num_tiles produced
     // Postcondition: in1_cb has num_tiles produced
-    const uint32_t in0_dfb = in0_dfb_obj.get_id();
-    const uint32_t in1_dfb = in1_dfb_obj.get_id();
+    DataflowBuffer in0_dfb_obj(static_cast<uint16_t>(in0_dfb));
+    DataflowBuffer in1_dfb_obj(static_cast<uint16_t>(in1_dfb));
 
     reconfig_data_format(in0_dfb, in1_dfb);
     mul_init(in0_dfb, in1_dfb);
@@ -130,15 +128,14 @@ void mul_block_inplace(In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj, uint32_t num_ti
         in0_dfb_obj.push_back(1);
     }
 }
-template <typename In0DFB, typename In1DFB>
-void mul_block_bcast_cols_inplace(In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj, uint32_t rows, uint32_t cols) {
+void mul_block_bcast_cols_inplace(uint32_t in0_dfb, uint32_t in1_dfb, uint32_t rows, uint32_t cols) {
     // Precondition: in0_cb has rows*cols produced
     // Precondition: in1_cb has rows produced
     // Postcondition: in0_cb has rows*cols produced
     // Postcondition: in1_cb has rows consumed
 
-    const uint32_t in0_dfb = in0_dfb_obj.get_id();
-    const uint32_t in1_dfb = in1_dfb_obj.get_id();
+    DataflowBuffer in0_dfb_obj(static_cast<uint16_t>(in0_dfb));
+    DataflowBuffer in1_dfb_obj(static_cast<uint16_t>(in1_dfb));
 
     const uint32_t num_tiles = rows * cols;
     mul_bcast_cols_init(in0_dfb, in1_dfb);
@@ -163,12 +160,11 @@ void mul_block_bcast_cols_inplace(In0DFB& in0_dfb_obj, In1DFB& in1_dfb_obj, uint
     in1_dfb_obj.pop_front(static_cast<uint16_t>(rows));
 }
 
-template <typename In0DFB>
-void eqz_block_inplace(In0DFB& in0_dfb_obj, uint32_t num_tiles) {
+void eqz_block_inplace(uint32_t in0_dfb, uint32_t num_tiles) {
     // Precondition: in0_cb have num_tiles produced
     // Postcondition: in0_cb has num_tiles produced
 
-    const uint32_t in0_dfb = in0_dfb_obj.get_id();
+    DataflowBuffer in0_dfb_obj(static_cast<uint16_t>(in0_dfb));
 
     reconfig_data_format_srca(in0_dfb);
     eqz_tile_init();
@@ -192,11 +188,10 @@ void eqz_block_inplace(In0DFB& in0_dfb_obj, uint32_t num_tiles) {
     }
 }
 
-template <typename InDFB>
-void recip_block_inplace(InDFB& in_dfb_obj, uint32_t num_tiles) {
+void recip_block_inplace(uint32_t in_dfb, uint32_t num_tiles) {
     // Precondition: in_cb has num_tiles produced
     // Postcondition: in_cb has num_tiles produced
-    const uint32_t in_dfb = in_dfb_obj.get_id();
+    DataflowBuffer in_dfb_obj(static_cast<uint16_t>(in_dfb));
 
     copy_init(in_dfb);
     recip_tile_init();
@@ -221,16 +216,8 @@ void recip_block_inplace(InDFB& in_dfb_obj, uint32_t num_tiles) {
 
 }  // namespace
 
-template <
-    PoolType pool_type,
-    ReduceDim reduce_dim,
-    uint32_t in_dfb,
-    uint32_t scale_dfb,
-    uint32_t out_dfb,
-    typename InDFB,
-    typename ScaleDFB,
-    typename OutDFB>
-void reduce_c(InDFB& in, ScaleDFB& scale, OutDFB& out, uint32_t rows, uint32_t cols) {
+template <PoolType pool_type, ReduceDim reduce_dim, uint32_t in_dfb, uint32_t scale_dfb, uint32_t out_dfb>
+void reduce_c(uint32_t rows, uint32_t cols) {
     // Precondition: in_cb has rows*cols produced. in_cb has tiles in row-major order
     // Precondition: scale_cb has 1 produced
     // Precondition: out_cb has rows free
@@ -245,7 +232,7 @@ void reduce_c(InDFB& in, ScaleDFB& scale, OutDFB& out, uint32_t rows, uint32_t c
         scale_dfb,
         out_dfb,
         compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
-        in, scale, out, compute_kernel_lib::ReduceInputBlockShape::of(rows, cols));
+        compute_kernel_lib::ReduceInputBlockShape::of(rows, cols));
 }
 
 template <
@@ -263,24 +250,8 @@ template <
     uint32_t values_dfb_index,
     uint32_t output_ind_dfb_index,
     uint32_t tile_width,
-    bool first_call,
-    typename InputDFB,
-    typename ExpertMaskDFB,
-    typename MaskedInputDFB,
-    typename IndexDFB,
-    typename InputTransposedDFB,
-    typename IndexTransposedDFB,
-    typename ValuesDFB,
-    typename OutputIndDFB>
-void mask_and_topk(
-    InputDFB& input_dfb,
-    ExpertMaskDFB& expert_mask_dfb,
-    MaskedInputDFB& masked_input_dfb,
-    IndexDFB& index_dfb,
-    InputTransposedDFB& input_transposed_dfb,
-    IndexTransposedDFB& index_transposed_dfb,
-    ValuesDFB& values_dfb,
-    OutputIndDFB& output_ind_dfb) {
+    bool first_call>
+void mask_and_topk() {
     // dest indices for where to unpack the tiles for the llk
     // the input goes in index 0,1 and the index goes in index 2,3
     constexpr uint32_t input_dest_start = 0;
@@ -288,6 +259,15 @@ void mask_and_topk(
     constexpr uint32_t input_dest_end = 1;
     constexpr uint32_t index_dest_end = 3;
     ckernel::topk_tile_init();
+
+    DataflowBuffer input_dfb(input_dfb_index);
+    DataflowBuffer expert_mask_dfb(expert_mask_dfb_index);
+    DataflowBuffer masked_input_dfb(masked_input_dfb_index);
+    DataflowBuffer index_dfb(index_dfb_index);
+    DataflowBuffer input_transposed_dfb(input_transposed_dfb_index);
+    DataflowBuffer index_transposed_dfb(index_transposed_dfb_index);
+    DataflowBuffer values_dfb(values_dfb_index);
+    DataflowBuffer output_ind_dfb(output_ind_dfb_index);
 
     if (first_call) {
         transpose_init(input_dfb_index);
@@ -471,20 +451,6 @@ void kernel_main() {
 
     constexpr uint32_t Kt = K % tile_width == 0 ? K / tile_width : (K / tile_width) + 1;
 
-    DataflowBuffer input_dfb(dfb::input);
-    DataflowBuffer expert_mask_dfb(dfb::expert_mask);
-    DataflowBuffer masked_input_dfb(dfb::masked_input);
-    DataflowBuffer index_dfb(dfb::index);
-    DataflowBuffer input_transposed_dfb(dfb::input_transposed);
-    DataflowBuffer index_transposed_dfb(dfb::index_transposed);
-    DataflowBuffer values_dfb(dfb::values);
-    DataflowBuffer output_ind_dfb(dfb::output_ind);
-    DataflowBuffer topk_mask_dfb(dfb::topk_mask);
-    DataflowBuffer scale_dfb(dfb::scale);
-    DataflowBuffer cur_max_dfb(dfb::cur_max);
-    DataflowBuffer cur_sum_dfb(dfb::cur_sum);
-    DataflowBuffer out_dfb(dfb::out);
-
     compute_kernel_hw_startup(dfb::input, dfb::input_transposed);
 
     // Apply expert_mask to each input tile pair and run top-k on the masked values.
@@ -503,46 +469,35 @@ void kernel_main() {
         dfb::values,
         dfb::output_ind,
         tile_width,
-        true>(
-        input_dfb,
-        expert_mask_dfb,
-        masked_input_dfb,
-        index_dfb,
-        input_transposed_dfb,
-        index_transposed_dfb,
-        values_dfb,
-        output_ind_dfb);
+        true>();
 
     // mask out all experts except the top-k
-    add_block_bcast_rows_inplace(values_dfb, topk_mask_dfb, Ht, Kt, false);
-    eqz_block_inplace(output_ind_dfb, Ht * Kt);
+    add_block_bcast_rows_inplace(dfb::values, dfb::topk_mask, Ht, Kt, false);
+    eqz_block_inplace(dfb::output_ind, Ht * Kt);
 
     // softmax
-    reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, dfb::values, dfb::scale, dfb::cur_max>(
-        values_dfb, scale_dfb, cur_max_dfb, Ht, Kt);
-    sub_exp_block_bcast_cols_inplace<dfb::values, dfb::cur_max, Ht, Kt>(values_dfb, cur_max_dfb);
-    reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb::values, dfb::scale, dfb::cur_sum>(
-        values_dfb, scale_dfb, cur_sum_dfb, Ht, Kt);
-    recip_block_inplace(cur_sum_dfb, Ht);
-    mul_block_bcast_cols_inplace(values_dfb, cur_sum_dfb, Ht, Kt);
+    reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, dfb::values, dfb::scale, dfb::cur_max>(Ht, Kt);
+    sub_exp_block_bcast_cols_inplace<dfb::values, dfb::cur_max, Ht, Kt>();
+    reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb::values, dfb::scale, dfb::cur_sum>(Ht, Kt);
+    recip_block_inplace(dfb::cur_sum, Ht);
+    mul_block_bcast_cols_inplace(dfb::values, dfb::cur_sum, Ht, Kt);
 
     // select 0th expert
-    mul_block_inplace(values_dfb, output_ind_dfb, Ht * Kt);
+    mul_block_inplace(dfb::values, dfb::output_ind, Ht * Kt);
 
     // final sum
-    reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb::values, dfb::scale, dfb::out>(
-        values_dfb, scale_dfb, out_dfb, Ht, Kt);
+    reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb::values, dfb::scale, dfb::out>(Ht, Kt);
 
     // Buffers this kernel waited and left unpopped, popped here so they are left balanced. All
     // three are produced and consumed entirely within this kernel: sub_exp_block_bcast_cols_inplace
     // waits Ht tiles of dfb::cur_max, mul_block_inplace waits Ht * Kt tiles of dfb::output_ind, and
     // reduce_c waits Ht * Kt tiles of dfb::values.
-    cur_max_dfb.pop_front(Ht);
-    output_ind_dfb.pop_front(Ht * Kt);
-    values_dfb.pop_front(Ht * Kt);
+    DataflowBuffer(dfb::cur_max).pop_front(Ht);
+    DataflowBuffer(dfb::output_ind).pop_front(Ht * Kt);
+    DataflowBuffer(dfb::values).pop_front(Ht * Kt);
 
     // dfb::scale is pushed once by the writer and waited inside compute_kernel_lib::reduce, which
     // leaves it unpopped so one pushed tile serves every reduce call. Pop it here so dfb::scale is
     // left balanced.
-    scale_dfb.pop_front(1);
+    DataflowBuffer(dfb::scale).pop_front(1);
 }

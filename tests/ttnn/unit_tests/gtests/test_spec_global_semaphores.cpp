@@ -220,7 +220,7 @@ protected:
     template <typename Factory>
     void launch(const Attrs& attrs) {
         (void)ttnn::device_operation::launch<GlobalSemaphoreOp<Factory>>(attrs, input());
-        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+        tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue());
     }
 
     // The word at `address` on kCore of every device.

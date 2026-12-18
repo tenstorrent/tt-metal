@@ -7,8 +7,6 @@
 
 #include <cstdint>
 
-#include "../utils/helpers.h"
-
 namespace hal
 {
 namespace cfg
@@ -92,7 +90,7 @@ public:
     // Whether the selected section exists for this field.
     constexpr bool has(Sec s) const
     {
-        return hal::to_underlying(s) < count;
+        return static_cast<std::uint32_t>(s) < count;
     }
 
     // Absolute bit offset of the SEC0 field within its CFG scope.
@@ -126,7 +124,7 @@ private:
         {
             __builtin_trap();
         }
-        return hal::to_underlying(s) * sec_bits;
+        return static_cast<std::uint32_t>(s) * sec_bits;
     }
 };
 

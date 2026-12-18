@@ -30,12 +30,11 @@ using namespace tt::tt_metal;
 namespace {
 
 // Helper to perform host noc_multicast_write with given coordinates.
-// Uses an unreserved L1 address and small payload to only exercise the sanitize check (L1[0] holds the reset jump,
-// which the watcher checks on every dump).
+// Uses valid L1 address and small payload to only exercise the sanitize check.
 // On a mesh NoC (Quasar, Trinity) a wrapping multicast must be rejected.
 void DoHostMcastWrite(ChipId chip_id, CoreCoord core_start, CoreCoord core_end) {
     const auto& hal = MetalContext::instance().hal();
-    const uint64_t l1_addr = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::DEFAULT_UNRESERVED);
+    const uint64_t l1_addr = hal.get_dev_addr(HalProgrammableCoreType::TENSIX, HalL1MemAddrType::BASE);
     uint32_t payload = 0xdeadbeef;
     const uint32_t sz = 4;
     auto write = [&] {

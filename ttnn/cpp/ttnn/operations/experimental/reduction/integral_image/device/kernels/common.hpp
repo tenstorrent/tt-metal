@@ -71,20 +71,21 @@ using std_type_t = typename df_to_std<df>::std_type;
  * Example usage:
  * @code
  * {
- *     ReadCBGuard guard(dfb, num_tiles);
+ *     ReadCBGuard guard(cb_id, num_tiles);
  *     // Safely read from DFB: data is guaranteed ready.
  *     // ...
  * } // Automatically pops the tiles on scope exit.
  * @endcode
  */
-template <typename DFB>
 class ReadCBGuard {
-    DFB& dfb;
+    uint32_t cb;
     uint32_t tiles;
 
 public:
-    ReadCBGuard(DFB& dfb, uint32_t tiles) : dfb{dfb}, tiles{tiles} { dfb.wait_front(tiles); }
-    ~ReadCBGuard() { dfb.pop_front(tiles); }
+    ReadCBGuard(uint32_t cb_id, uint32_t num_tiles) : cb{cb_id}, tiles{num_tiles} {
+        DataflowBuffer(static_cast<uint16_t>(cb_id)).wait_front(static_cast<uint16_t>(num_tiles));
+    }
+    ~ReadCBGuard() { DataflowBuffer(static_cast<uint16_t>(cb)).pop_front(static_cast<uint16_t>(tiles)); }
 
     ReadCBGuard(const ReadCBGuard&) = delete;  // can not allow to touch the object anyhow
     ReadCBGuard(ReadCBGuard&&) = delete;
@@ -112,20 +113,21 @@ public:
  * Example usage:
  * @code
  * {
- *     WriteCBGuard guard(dfb, num_tiles);
+ *     WriteCBGuard guard(cb_id, num_tiles);
  *     // Safely write to DFB: space is guaranteed reserved.
  *     // ...
  * } // Automatically pushes tiles to the DFB on scope exit.
  * @endcode
  */
-template <typename DFB>
 class WriteCBGuard {
-    DFB& dfb;
+    uint32_t cb;
     uint32_t tiles;
 
 public:
-    WriteCBGuard(DFB& dfb, uint32_t tiles) : dfb{dfb}, tiles{tiles} { dfb.reserve_back(tiles); }
-    ~WriteCBGuard() { dfb.push_back(tiles); }
+    WriteCBGuard(uint32_t cb_id, uint32_t num_tiles) : cb{cb_id}, tiles{num_tiles} {
+        DataflowBuffer(static_cast<uint16_t>(cb_id)).reserve_back(static_cast<uint16_t>(num_tiles));
+    }
+    ~WriteCBGuard() { DataflowBuffer(static_cast<uint16_t>(cb)).push_back(static_cast<uint16_t>(tiles)); }
 
     WriteCBGuard(const WriteCBGuard&) = delete;  // can not allow to touch the object anyhow
     WriteCBGuard(WriteCBGuard&&) = delete;

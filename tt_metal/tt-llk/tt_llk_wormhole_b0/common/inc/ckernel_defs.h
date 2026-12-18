@@ -42,29 +42,27 @@ inline bool requires_disabled_src_zero_flag(const std::uint32_t srca_dst_format,
     return (srca_dst_format == static_cast<std::uint32_t>(DataFormat::UInt16)) || (srcb_dst_format == static_cast<std::uint32_t>(DataFormat::UInt16));
 }
 
-// Source register selector, written into instruction fields (e.g. UNPACR Unpack_block_selection).
-// Plain integer constants rather than an enum class so they can be used directly as encoding values.
-struct p_srcs
+enum Srcs
 {
-    constexpr static std::uint32_t SrcA = 0;
-    constexpr static std::uint32_t SrcB = 1;
-    constexpr static std::uint32_t SrcC = 2;
+    SrcA = 0,
+    SrcB = 1,
+    SrcC = 2
 };
 
-enum class Unpackers
+enum Unpackers
 {
     Unp0   = 0,
     Unp1   = 1,
     UnpAll = 2
 };
 
-enum class DstStart
+enum DstStart
 {
     StartZero = 0,
     StartHalf = 1
 };
 
-enum class DstClear
+enum DstClear
 {
     ClearRow    = 0,
     Clear16Rows = 1,
@@ -72,7 +70,7 @@ enum class DstClear
     ClearFull   = 3
 };
 
-enum class ThreadId
+enum ThreadId
 {
     BriscThreadId  = 0,
     UnpackThreadId = 1,
@@ -86,27 +84,27 @@ enum class DataLayout
     ROW_MAJOR = 1
 };
 
-enum class DstTileShape
+enum DstTileShape
 {
     Tile32x32 = 0,
     Tile32x16 = 1,
     Tile16x16 = 2
 };
 
-enum class UnpackDestination
+enum UnpackDestination
 {
     SrcRegs = 0,
     DestReg = 1
 };
 
-enum class register_space_e
+enum register_space_e
 {
     TDMA_REGS     = 0x0,
     LOCAL_REGS    = 0x1,
     ADDR_COUNTERS = 0x2
 };
 
-enum class SortDir : bool
+enum SortDir : bool
 {
     ArgMax = false,
     ArgMin = true,

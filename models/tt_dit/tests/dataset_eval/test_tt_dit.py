@@ -189,9 +189,7 @@ def test_tt_dit_accuracy(
 
     # Create pipeline similar to test_performance_flux1.py
     pipeline = dit_pipeline.create_pipeline(
-        mesh_device=mesh_device,
-        checkpoint_name=model_location_generator(model_metadata["hf_id"]),
-        **model_metadata.get("pipeline_args", {}),
+        mesh_device=mesh_device, checkpoint_name=model_location_generator(model_metadata["hf_id"])
     )
 
     images = []

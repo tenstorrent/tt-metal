@@ -64,6 +64,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
+    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const Operand& buffer_A          = params.buffer_A;
 #endif
 
@@ -136,6 +137,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
+    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
 #endif
 
     std::uint32_t unit_dims[MAX_UNITS];
@@ -202,6 +204,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
     const std::uint32_t BLOCK_RT_DIM = params.BLOCK_RT_DIM;
+    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const Operand& buffer_Res        = params.buffer_Res;
 #endif
 

@@ -18,8 +18,7 @@ namespace ttnn::operations::data_movement {
 namespace nb = nanobind;
 
 void bind_repeat(nb::module_& mod) {
-    // The NaN part of the BFLOAT16 rule in this docstring tracks tenstorrent/tt-metal#31406; drop it once that issue is
-    // fixed. expand_nanobind.cpp states the same rule, since ttnn.expand calls ttnn.repeat: change both together.
+    // The BFLOAT16 NaN rule in this docstring tracks tenstorrent/tt-metal#31406; drop it once that issue is fixed.
     const auto* doc = R"doc(
         Returns a tensor that repeats `input_tensor` along each dimension the number of times given in `repeat_dims`.
 
@@ -49,7 +48,7 @@ void bind_repeat(nb::module_& mod) {
 
             A 0 in ``repeat_dims`` returns an empty tensor.
 
-            For a ``BFLOAT16`` TILE input whose last two dims are not both multiples of 32, input values must not be NaN or -0.0.
+            For a ``BFLOAT16`` TILE input whose last two dims are not both multiples of 32, input values must not be NaN.
 
         Memory Support:
             - Interleaved: DRAM and L1

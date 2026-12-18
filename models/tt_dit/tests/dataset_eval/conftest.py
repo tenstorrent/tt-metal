@@ -96,7 +96,6 @@ targets_setup = {
         "device_params": {
             "fabric_config": ttnn.FabricConfig.FABRIC_1D,
         },
-        "pipeline_args": {"config_overrides": {"topology": ttnn.Topology.Linear}},
         "accuracy": {"16": {"clip_valid_range": [28.25276, 30.00036]}},
         "is_video": True,
         "extra_args": {"output_type": "pil"},

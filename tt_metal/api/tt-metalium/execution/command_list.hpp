@@ -9,7 +9,6 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/experimental/command_list.hpp>
 #include <tt-metalium/workload/utils/arg_value.hpp>
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
@@ -73,8 +72,6 @@ struct CmdListParameters {
     Table<CmdListTensorArgName, std::vector<CmdListTensorArgInfo>> tensor_parameters;
     Table<CmdListRuntimeArgName, std::vector<CmdListRuntimeArgInfo>> runtime_parameters;
     Table<CmdListCommonRuntimeArgName, std::vector<CmdListCommonRuntimeArgInfo>> common_runtime_parameters;
-    // Advanced options (see experimental/command_list.hpp).
-    experimental::CmdListAdvancedParameters advanced_options;
 };
 
 /**
@@ -84,8 +81,6 @@ struct CmdListArgPatch {
     Table<CmdListTensorArgName, ProgramRunArgs::TensorArgument> tensor_args;
     Table<CmdListRuntimeArgName, ArgValue> runtime_args;
     Table<CmdListCommonRuntimeArgName, ArgValue> common_runtime_args;
-    // Advanced options (see experimental/command_list.hpp).
-    experimental::CmdListAdvancedArgPatch advanced_options;
 };
 
 /**

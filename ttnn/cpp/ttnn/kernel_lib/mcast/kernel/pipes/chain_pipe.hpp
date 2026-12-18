@@ -65,7 +65,7 @@ public:
     using RuntimeArguments = ChainRuntimeArguments;
     FORCE_INLINE explicit ChainSenderPipeImpl(const Noc& noc, const RuntimeArguments& args);
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
-    FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size_bytes, uint32_t value = VALID);
+    FORCE_INLINE void send(uint32_t src_l1, uint32_t dst_l1, uint32_t size_bytes);
     template <SourceL1Guard SOURCE_GUARD = SourceL1Guard::Guard>
     FORCE_INLINE void send_signal(uint32_t value = VALID);
 
@@ -95,6 +95,7 @@ public:
     FORCE_INLINE uint32_t receive_signal(uint32_t round = 0);
 
 private:
+    template <bool PAYLOAD>
     FORCE_INLINE uint32_t consume_(uint32_t round);
     detail::ChainLink<NOC_ID, DataReadyBinding, ConsumerReadyBinding, SignalSourceBinding, SIGNAL> link_;
 };

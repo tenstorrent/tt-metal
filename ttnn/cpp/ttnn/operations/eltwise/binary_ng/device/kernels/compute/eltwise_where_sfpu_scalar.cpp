@@ -80,6 +80,4 @@ void kernel_main() {
         dfb_in0.pop_front(num_tiles_per_cycle);
         dfb_out.push_back(num_tiles_per_cycle);
     }
-
-    dfb_in1.pop_front(num_tiles_per_cycle);
 }
