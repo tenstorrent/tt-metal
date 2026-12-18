@@ -377,8 +377,6 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
             y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
         }
         v_endif;
-        v_if(sfpi::is_nan(pow)) { y = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
     }
     v_endif;
 
@@ -406,8 +404,6 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
             }
             v_endif;
         }
-        v_endif;
-        v_if(sfpi::is_nan(pow)) { y = std::numeric_limits<float>::quiet_NaN(); }
         v_endif;
     }
     v_endif;
