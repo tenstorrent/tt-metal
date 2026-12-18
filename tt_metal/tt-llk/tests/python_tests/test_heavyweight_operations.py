@@ -40,6 +40,8 @@ from helpers.golden_generator.heavyweight.operations import (
     Op,
     OpConfig,
     Out,
+    ReduceGolden,
+    ReduceSpec,
     Registers,
     ReuseDestLayout,
     get_golden,
@@ -52,6 +54,8 @@ from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
+    ReduceDimension,
+    ReducePool,
     Transpose,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
@@ -1054,6 +1058,28 @@ def test_a_tilize_copy_reorders_whole_rows_into_tiles(data_copy_type, tile_dimen
     assert torch.equal(out.flatten().float(), expected.flatten())
 
 
+def test_a_tilize_of_32x16_tiles_stacks_their_two_faces():
+    """A 32x16 tile's faces sit in one column, so a tile takes 32 rows of 16."""
+    dims = [32, 32]
+    rows = torch.arange(dims[0] * dims[1], dtype=torch.float32)
+    golden = get_golden(DataCopySpec(DataCopyType.A2D, tilize_ct_dim=2), QUASAR)
+    (image,) = golden.pack_stimuli([rows], DataFormat.Float16_b, num_faces=2)
+    out = golden.run(
+        image,
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        num_faces=2,
+        num_faces_r_dim=2,
+    )
+    expected = tilize_block(
+        rows.to(torch.bfloat16).float(),
+        dims,
+        stimuli_format=DataFormat.Float32,
+        tile_dimensions=[32, 16],
+    )
+    assert torch.equal(out.flatten().float(), expected.flatten())
+
+
 def test_a_tilize_of_32_bit_unpacks_straight_to_dest():
     """Float32 at dest_acc tilizes on its way to Dest and keeps every bit."""
     rows = torch.arange(2 * TILE, dtype=torch.float32) + 2**-20
@@ -1368,6 +1394,109 @@ def test_fewer_formats_than_operands_is_refused():
         DataCopyGolden(arch=QUASAR).run(
             [torch.ones(TILE), torch.ones(TILE)],
             [DataFormat.Float16_b],
+            DataFormat.Float16_b,
+        )
+
+
+# ---------------------------------------------------------------------------
+# ReduceGolden
+
+
+def _reduce_data(pool_type):
+    """A 32x32 matrix whose sums and maxima are exact in Float16_b.
+
+    The sum data is sparse, so even the scalar total stays on the bf16 lattice,
+    and its columns and rows sum to different values, so a misplaced pool shows.
+    """
+    rows = torch.arange(32).unsqueeze(1)
+    cols = torch.arange(32).unsqueeze(0)
+    if pool_type == ReducePool.Max:
+        return ((rows * 5 + cols * 3) % 31 - 15).float()
+    return torch.where(rows % 8 == 0, (cols % 4).float(), torch.zeros(32, 32))
+
+
+def _reduced(matrix, reduce_dim, pool_type):
+    """Where each reduce leaves its result in a 32x32 tile, zero elsewhere."""
+    pool = (
+        (lambda m, dim: m.amax(dim=dim))
+        if pool_type == ReducePool.Max
+        else (lambda m, dim: m.sum(dim=dim))
+    )
+    out = torch.zeros(32, 32)
+    if reduce_dim == ReduceDimension.Column:
+        out[0] = pool(matrix, 0)
+    elif reduce_dim == ReduceDimension.Row:
+        out[:, 0] = pool(matrix, 1)
+    else:
+        out[0, 0] = pool(matrix.flatten(), 0)
+    return out
+
+
+def _run_reduce(spec, data, **kwargs):
+    golden = get_golden(spec, QUASAR)
+    images = golden.pack_stimuli([data, torch.ones(TILE)], DataFormat.Float16_b)
+    return golden.run(images, DataFormat.Float16_b, DataFormat.Float16_b, **kwargs)
+
+
+@pytest.mark.parametrize("pool_type", [ReducePool.Sum, ReducePool.Max], ids=str)
+@pytest.mark.parametrize(
+    "reduce_dim",
+    [ReduceDimension.Column, ReduceDimension.Row, ReduceDimension.Scalar],
+    ids=str,
+)
+def test_a_reduce_packs_only_the_reduced_row_column_or_datum(reduce_dim, pool_type):
+    """Each dimension pools to its own place, and the pack edge mask zeroes
+    every datum the pool did not write."""
+    matrix = _reduce_data(pool_type)
+    out = _run_reduce(ReduceSpec(reduce_dim, pool_type), _tilize(matrix))
+    expected = _reduced(matrix, reduce_dim, pool_type)
+    assert torch.equal(_untilize(out.flatten()), expected)
+
+
+@pytest.mark.parametrize("pool_type", [ReducePool.Sum, ReducePool.Max], ids=str)
+def test_a_reduce_to_one_folds_every_tile_into_one_output(pool_type):
+    """A FoldLayout of two keeps pooling the second tile into the first's Dest."""
+    first = _reduce_data(pool_type)
+    second = first.flip(0, 1)
+    out = _run_reduce(
+        ReduceSpec(ReduceDimension.Column, pool_type),
+        torch.cat([_tilize(first), _tilize(second)]),
+        layout=FoldLayout(2),
+    )
+    expected = _reduced(torch.cat([first, second]), ReduceDimension.Column, pool_type)
+    assert torch.equal(_untilize(out.flatten()), expected)
+
+
+def test_a_tilize_reduce_pools_each_tile_of_whole_rows():
+    """Two tiles side by side in row-major L1 reduce into two outputs."""
+    matrix = torch.cat(
+        [_reduce_data(ReducePool.Sum), 2 * _reduce_data(ReducePool.Sum)], dim=1
+    )
+    out = _run_reduce(
+        ReduceSpec(ReduceDimension.Column, ReducePool.Sum, tilize_ct_dim=2),
+        matrix.flatten(),
+    )
+    tiles = out.flatten().float().reshape(2, TILE)
+    for tile, half in zip(tiles, matrix.split(32, dim=1)):
+        expected = _reduced(half, ReduceDimension.Column, ReducePool.Sum)
+        assert torch.equal(_untilize(tile), expected)
+
+
+def test_a_reduce_refuses_min():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="has no MIN"
+    ):  # allow-pytest.raises: host-only test
+        ReduceGolden(ReduceDimension.Column, ReducePool.Min, arch=QUASAR)
+
+
+def test_a_reduce_refuses_a_scaler_of_more_than_one_tile():
+    golden = get_golden(ReduceSpec(ReduceDimension.Column, ReducePool.Sum), QUASAR)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="scaler operand holds 2 tiles"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(
+            [torch.ones(TILE), torch.ones(2 * TILE)],
+            DataFormat.Float16_b,
             DataFormat.Float16_b,
         )
 

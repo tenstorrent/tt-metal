@@ -114,7 +114,7 @@ form two rows and fewer form one.
 | `pack_to_l1` and `unpack_from_l1` | L1 access, format-checked against the architecture. |
 | `supports(l1_format)` and `supported_dest_formats` | What this architecture can read, and what it can hold in Dest. |
 | `chip_architecture` | Which chip these blocks model. The operations layer passes it to the harness's `effective_dest_acc` so the promotion follows the golden's architecture rather than the one the session targets. |
-| `fpu_*` (seven methods) | Not transfers. These are what the FPU **computes**, and how its multiplier behaves. They are forwarded one at a time so an operation never holds the unit. See [The FPU computes](#the-fpu-computes). |
+| `fpu_*` (nine methods) | Not transfers. These are what the FPU **computes**, and how its multiplier behaves. They are forwarded one at a time so an operation never holds the unit. See [The FPU computes](#the-fpu-computes). |
 
 `src_format` on the unpack blocks overrides the storage format the unpacker
 lands the buffer in, and `None` lets the architecture choose. The override is a
@@ -303,6 +303,7 @@ decides the answer.
 |---|---|
 | `blocks.fpu_broadcast(values, broadcast_type, geometry)` | A register's tiles as the FPU reads them broadcast: the first datum for `Scalar`, column 0 of the left face in each row of faces for `Column`, row 0 of the top face in each column of faces for `Row`. It moves values and never rounds. |
 | `blocks.fpu_elementwise(operation, srcA, srcB)` | One element-wise op (`Elwadd`, `Elwsub` or `Elwmul`) computed in a type exact for the operands it was handed. |
+| `blocks.fpu_column_max(srcA_face)` | GMPOOL: the largest datum down each column of one face, as a one-row face. It compares and never rounds. |
 | `blocks.fpu_sum_of_products(srcB_rows, srcA_cols)` | One matrix multiply, accumulated in `float64`, which is wider than its operands just as the hardware's network is. Which rows and columns go in is the operation's business. |
 | `blocks.fpu_models_fidelity(in_format)` | Whether a multiply on these datums decomposes into phases here. It takes the **format**, because an operation asks while it is building its pipeline, before any register holds a value. |
 | `blocks.fpu_phases(math_fidelity)` | The phase indices to run. `LoFi` is one phase and `HiFi4` is four. |
