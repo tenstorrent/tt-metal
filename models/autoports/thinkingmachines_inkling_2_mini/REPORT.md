@@ -1,4 +1,4 @@
-Current item: test expert selection with eight separate K lanes | started 2026-12-18 20:15:56 UTC | next: compare prefix substitution and full decoder timing | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
+Current item: isolate prefix sensitivity and time the multi-stage decoder | started 2026-12-18 20:20:04 UTC | next: check full router accuracy before another served replay | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 19:57:06 UTC
+## Run cost at 2026-12-18 20:20:04 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$426.3251 API-equivalent · 796,657,557 tokens
+$462.1638 API-equivalent · 867,131,776 tokens
 
-4.5765 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+4.9592 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 788819878 | 782394281 | 0 | 1517506 | 790337384 | 425.0627 | 21.4316 |
+| gpt-6.3-astra | 859175972 | 852359411 | 0 | 1635631 | 860811603 | 460.9015 | 23.3653 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 795103744 | 788535574 | 0 | 1553813 | 796657557 | 426.3251 | 4.5765 |
+| Total (elapsed) | 865459838 | 858500704 | 0 | 1671938 | 867131776 | 462.1638 | 4.9592 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 306226060 | 303621626 | 0 | 545740 | 306771800 | 164.1137 | 4.5765 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 186838331 | 185282872 | 0 | 387205 | 187225536 | 102.0450 | 4.5698 |
+| main | 336500289 | 333744303 | 0 | 596465 | 337096754 | 179.4042 | 4.9592 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 204297645 | 202659525 | 0 | 413890 | 204711535 | 110.7244 | 4.9507 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 163408266 | 162206895 | 0 | 341746 | 163750012 | 88.1636 | 4.3712 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 176474904 | 175192732 | 0 | 367372 | 176842276 | 95.0293 | 4.7599 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 18503356 | 18285679 | 0 | 51359 | 18554715 | 11.1100 | 0.4044 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.5409 |
-| Total (elapsed) | 795103744 | 788535574 | 0 | 1553813 | 796657557 | 426.3251 | 4.5765 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 28059269 | 27765642 | 0 | 66448 | 28125717 | 16.1132 | 0.7878 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.9388 |
+| Total (elapsed) | 865459838 | 858500704 | 0 | 1671938 | 867131776 | 462.1638 | 4.9592 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -150,8 +150,17 @@ $426.3251 API-equivalent · 796,657,557 tokens
 | check distributed prompt stages on real history and replay served trajectories | 5697437 | 5643696 | 0 | 18724 | 5716161 | 3.4364 | 0.0368 |
 | measure prefill read and compute gaps on all four ranks | 1748801 | 1733646 | 0 | 4764 | 1753565 | 1.0053 | 0.0121 |
 | bound amplification using reversed FP32 expert sums | 4522421 | 4468975 | 0 | 15692 | 4538113 | 2.8428 | 0.0271 |
-| replay recorded SWE sessions through the served baseline | 146340 | 144590 | 0 | 228 | 146568 | 0.0810 | 0.0000 |
-| Total (elapsed) | 795103744 | 788535574 | 0 | 1553813 | 796657557 | 426.3251 | 4.5765 |
+| replay recorded SWE sessions through the served baseline | 6187413 | 6145808 | 0 | 15539 | 6202952 | 3.4127 | 0.0273 |
+| pipeline TP4 sums and causal convolution during HTTP replay | 8324196 | 8267459 | 0 | 20157 | 8344353 | 4.5672 | 0.0540 |
+| test two-term matrix formats and route sensitivity during API checks | 3400037 | 3374220 | 0 | 11035 | 3411072 | 1.9976 | 0.0201 |
+| measure continuation sensitivity to local and global cache history | 10310827 | 10266124 | 0 | 17446 | 10328273 | 5.1619 | 0.0461 |
+| align prefix diagnostics with served per-batch scheduling | 6852613 | 6824987 | 0 | 8328 | 6860941 | 3.2841 | 0.0379 |
+| gather immutable QKV input stripes with contiguous NoC reads | 1542878 | 1534950 | 0 | 4801 | 1547679 | 0.8694 | 0.0319 |
+| overlap TP4 prompt row communication and controller computation | 6380192 | 6358076 | 0 | 4497 | 6384689 | 2.9000 | 0.0269 |
+| handle repeated scheduling of one replay request after a passing API suite | 8856961 | 8820795 | 0 | 9923 | 8866884 | 4.2146 | 0.0308 |
+| combine exact single-row controller and B16 transfer schedules | 7159998 | 7097554 | 0 | 11556 | 7171554 | 3.8008 | 0.0389 |
+| test expert selection with eight separate K lanes | 11487319 | 11419747 | 0 | 15071 | 11502390 | 5.7113 | 0.0688 |
+| Total (elapsed) | 865459838 | 858500704 | 0 | 1671938 | 867131776 | 462.1638 | 4.9592 |
 
 <!-- /measured-costs -->
 
@@ -1463,3 +1472,17 @@ At e384a88e3e5 (0.0250 device h) all 60 exact comparisons passed. Relative to th
 | 8 K classes, BF16 | 0 | 0 |
 
 For QKV at visits 0/5/18/47, relative L2 was 1.94/2.14/1.83/2.21 ×10⁻⁴ using BF16 and nearly unchanged under FP16-A. Splitting off the largest two of each eight activation magnitudes gave 0.96/1.03/0.94/1.06 ×10⁻⁴. Eight classes gave 1.49/1.60/1.40/1.70 ×10⁻⁶. The first six router visits alone account for four short and three long flips. A full diagnostic with exactly split weights still has the same logical read floor, but reads 4.13 MB of redundant zeros per visit. For the 48 decoder visits that adds at least 0.387 ms and the four projection cores do ~1.15 ms of extra matrix work at peak. Try the effect on accuracy before spending time hiding this cost. Estimated 0.10 h implementation plus 0.06 device h.
+
+### Prefix-history intervention results
+
+cee31193e94, 0.045 device h. Full 32768 prefill 20.8372 s, FPU floor 0.61465 s and 2.95%. Teacher-forced continuation, cold suffix and resumed split agreed exactly. Recomputed diagnostic 436-position scores with the same boundary logit and the same locally computed convolution state. All four ranks were read back and their storage words verified after each replacement.
+
+| Historical KV replaced from FP32 | Mean KL | p95 KL | Top-1 |
+|---|---:|---:|---:|
+| None | 0.012456 | 0.055976 | 95.64% |
+| Sliding windows only | 0.011277 | 0.026787 | 96.10% |
+| Global only | 0.016955 | 0.049285 | 95.87% |
+| Both | 0.008602 | 0.016727 | 97.71% |
+| Original device pages restored | 0.012456 | 0.055976 | 95.64% |
+
+Every restored logit matched its initial value. Local-window error accounts for much of the p95 change. Replacing both groups closes the long-context gap on this continuation, while global-only substitution increases mean KL. These scores measure propagation through the prefix. Only the unmodified path is eligible to serve. Early CPU accumulation reversal also shows a changed extension expert set at visit 14, compared with zero across the entire short control. Continue testing precision upstream, retaining the initial reference and criteria.
