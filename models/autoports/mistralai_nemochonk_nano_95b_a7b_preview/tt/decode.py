@@ -16,7 +16,7 @@ import ttnn
 
 from . import ckpt
 from .fused.dense_ffn import FF, DenseFFN
-from .fused.embed import Embed
+from .fused.embed import Embed, SlotTable
 from .fused.gdp_block import GdpMixer, gdp_placement
 from .fused.hub import HubPlan, ResidualState, rows_for
 from .fused.lm_head import LMHead
@@ -93,14 +93,16 @@ class DecodeStep:
         mesh, B, lay, st = self.mesh, self.B, self.lay, self.state
         progs = []
         # embedding: its own small program on the hub cores
+        # embedding + the step's GDP slot table (inactive rows -> the dummy slot): one small program
+        dummy = self.model.dummy_slot
+        slot_tab = gd.slot_table(mesh, [dummy] * 32)
         ep = FusedProgram(mesh, "embed")
-        emb = Embed(ep, st, self.model.embed.w, tok)
-        emb.role()
+        Embed(ep, st, self.model.embed.w, tok).role()
+        SlotTable(ep, lay["relay"], pos, slot_tab, B, dummy).role()
         ep.enable_trace()
         progs.append(ep)
         gres = None
         mres = MR.MoEResident(mesh, B, lay["moe"]["red"])
-        slot_tab = gd.slot_table(mesh, list(range(B)))
         self._keep = [slot_tab]
         parity = 0
         head = "first"

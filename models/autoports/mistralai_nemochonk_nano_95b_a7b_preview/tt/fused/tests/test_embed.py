@@ -9,7 +9,9 @@ import torch
 import ttnn
 
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused import mesh as fmesh
-from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.embed import embed_program, embedding_table
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.embed import Embed, SlotTable, embedding_table
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.program import FusedProgram
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.decode import slot_table
 from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.fused.hub import D, HubPlan, ResidualState
 
 
@@ -33,9 +35,25 @@ def main():
                 ids[1] = -1
             tok = ttnn.from_torch(ids.reshape(1, B), dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                                   memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-            prog = embed_program(mesh, state, table, tok, trace=True)
+            # with the per-step GDP slot table: row 1 inactive in trial 1 (pos -1) -> dummy slot B
+            pos = torch.arange(B, dtype=torch.int32) + 7
+            if B > 1 and trial == 1:
+                pos[1] = -1
+            pos_t = ttnn.from_torch(pos, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            tab = slot_table(mesh, [999] * 32)
+            prog = FusedProgram(mesh, "embed")
+            Embed(prog, state, table, tok).role()
+            SlotTable(prog, ttnn.CoreCoord(10, 9), pos_t, tab, B, B).role()
+            prog.enable_trace()
             prog.run()
             ttnn.synchronize_device(mesh)
+            got = ttnn.to_torch(ttnn.get_device_tensors(tab)[0]).reshape(-1).to(torch.int64)
+            exp = torch.tensor([b if (b < B and pos[b] >= 0) else B for b in range(32)])
+            ok &= bool(torch.equal(got, exp))
+            print(f"RES B={B} trial {trial} slot table {'ok' if torch.equal(got, exp) else 'WRONG'} {got[:B + 1].tolist()}",
+                  flush=True)
             ref = W[ids.clamp_min(0).long()].float()
             for chip in range(mesh.shape[1]):
                 X = state.read_x(chip)

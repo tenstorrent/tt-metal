@@ -62,3 +62,20 @@ def embed_program(mesh, state, table, tok, trace=False):
     if trace:
         prog.enable_trace()
     return prog
+
+
+class SlotTable:
+    """Per-step GDP slot table on one core (kernels/slot_role.cpp): slot[b] = pos[b] < 0 ? dummy : b."""
+
+    def __init__(self, prog: FusedProgram, core, pos, slot_tab, B, dummy):
+        self.prog, self.core, self.pos, self.tab, self.B, self.dummy = prog, core, pos, slot_tab, B, dummy
+        prog.io_tensors += [pos, slot_tab]
+        self.cb = prog.cb("slot.scr", [core], ttnn.uint32, 1, page=512)
+
+    def role(self):
+        pos_bytes = max(32, (self.B * 4 + 31) // 32 * 32)
+        args = [self.pos.buffer_address(), pos_bytes, self.tab.buffer_address(),
+                self.B, self.dummy]
+        return self.prog.add_role(Role(
+            name="slot", source=f"{KERNEL_DIR}/slot_role.cpp", named=dict(slot_cb_scr=self.cb),
+            variants=[Variant(cores=[self.core])], per_core={"ncrisc": lambda chip, core: args}))
