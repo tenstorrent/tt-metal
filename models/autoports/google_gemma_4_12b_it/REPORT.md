@@ -1,4 +1,4 @@
-STATUS: current item: fused decode attention (KV update + SDPA + concat) | started at: 2026-12-18T07:25Z | next item: tau2 long eval, P1/P4 gaps | latest decode DRAM util @ b1/32K: 0.648
+STATUS: current item: tau2 long eval + prefill sliding-window SDPA narrowing | started at: 2026-12-18T10:30Z | next item: fused decode attention (profile stock ops first), swe-short | latest decode DRAM util @ b1/32K: 0.648
 
 # google/gemma-4-12B-it on p300 (1x2 Blackhole, TP=2)
 
@@ -166,6 +166,7 @@ test suite 5946 of 9971 steps were host-sampled (logprobs, penalties, min_tokens
   users at full length.
 
 ## Known limits
+- Denied actions (recorded, not retried): `TT_VISIBLE_DEVICES=0,1 tt-smi -r` after stopping the eval server g11 with SIGTERM (2026-12-18 ~12:00Z); the next device job opened the chips without it.
 - Text only: multimodal inputs are rejected.
 - Penalties and logprobs are sampled on the host (vLLM path), slower per step.
 - Max context served: 65536 (pool clamp of the plugin: max_num_blocks_per_req = min(max_model_len/64, num_blocks)).
@@ -184,7 +185,7 @@ tt-metal bringup-base 4a2feaa9efa + this branch; vllm-tt-plugin de09c17; vLLM 0.
 tt-inference-server test suite 560d03fc50f8.
 
 ## Hours and cost
-`python3 bringup/run_cost.py` (latest: $65 API-equivalent over 4.5 h wall, 3.6 h active, at 05:40Z). Per attempt
+`python3 bringup/run_cost.py` (latest: $91 API-equivalent over 10.0 h wall at 11:45Z; per item: before first status line $58 / 3.2 h, served checkpoint $15 / 2.7 h, decode attention study $19 / 4.1 h). Per attempt
 (estimated vs actual): see the log below.
 
 | attempt | est h | actual h | result |
