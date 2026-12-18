@@ -92,7 +92,14 @@ void kernel_main() {
     invalidate_l1_cache();
     events::stamp(3);
     const auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(list);
-    const uint32_t groups = (records[0] + 2 - lane) / 3;
+#if MOE_PAIRS
+    constexpr uint32_t lanes = 24;
+    const uint32_t stream = 3 * bank + lane;
+#else
+    constexpr uint32_t lanes = 3;
+    const uint32_t stream = lane;
+#endif
+    const uint32_t groups = (records[0] + lanes - 1 - stream) / lanes;
     noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2)), 1);
     ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, groups);
     ckernel::mailbox_write(ckernel::ThreadId::MathThreadId, groups);
@@ -102,13 +109,14 @@ void kernel_main() {
 #else
     const uint32_t column = k == 32 ? get_write_ptr(23) : 0;
 #endif
+    auto record = [&](uint32_t g) { return records + stride * (1 + g * lanes + stream); };
+#if !MOE_PAIRS
     auto publish = [&]() {
         for (uint32_t c = 0; c < 8; ++c) {
             noc_semaphore_inc(remote(get_arg_val<uint32_t>(4 + c), get_write_ptr(24) + 16 * bank), 1);
         }
         noc_async_atomic_barrier();
     };
-    auto record = [&](uint32_t g) { return records + stride * (1 + g * 3 + lane); };
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
@@ -150,6 +158,7 @@ void kernel_main() {
             reorder(g);
         }
     }
+#endif
 #ifdef NEMO_STREAM_TAIL
     uint32_t panel = 0;
     constexpr uint32_t panels = (rows + 127) / 128;
@@ -170,6 +179,65 @@ void kernel_main() {
     };
 #endif
     events::stamp(4);
+#if MOE_PAIRS
+    // Each pair consumes a complete group, rotating the starting DRAM
+    // bank by pair. The W2 worker reverses this rotation on a single
+    // 64 KiB handoff, before consuming the K dimension in original order.
+    static_assert(MOE_GROUP == 32 && MOE_PACK_ROWS && ring % 8 == 0);
+    const uint32_t peer = get_arg_val<uint32_t>(4 + bank);
+    const auto credit = remote(peer, get_write_ptr(24));
+    for (uint32_t g = 0; g < groups; ++g) {
+        if (g == groups / 4) {
+            events::stamp(5);
+        }
+        if (g == groups / 2) {
+            events::stamp(6);
+        }
+        const auto entry = record(g);
+        const uint32_t n = entry[1];
+        cb_reserve_back(0, k);
+        const auto dst = get_write_ptr(0);
+        if constexpr (k == 24) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint64_t src = latent.get_noc_addr(entry[2 + i] / 10);
+                for (uint32_t c = 0; c < 24; ++c) {
+                    const uint32_t row = dst + c * 2048 + row_offset(i);
+                    noc_async_read_one_packet(src + 64 * c, row, 32);
+                    noc_async_read_one_packet(src + 64 * c + 32, row + 512, 32);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(0, k);
+            cb_wait_front(16, 32);
+            noc_semaphore_inc(credit, 1);
+            noc_semaphore_wait_min(count(0), g + 1);
+            cb_pop_front(16, 32);
+        } else {
+            noc_semaphore_wait_min(count(0), g + 1);
+            const auto src = remote(peer, tiles + (g % (ring / 8)) * 65536);
+            for (uint32_t b = 0; b < 8; ++b) {
+                noc_async_read_one_packet(src + b * 8192, dst + (bank + b) % 8 * 8192, 8192);
+            }
+            noc_async_read_barrier();
+            noc_semaphore_inc(credit, 1);
+            cb_push_back(0, k);
+            for (uint32_t b = 0; b < 8; ++b) {
+                cb_wait_front(17, 3);
+                const auto src = get_read_ptr(17);
+                for (uint32_t i = 0; i < n; ++i) {
+                    auto addr = out.get_noc_addr(entry[2 + i]) + 192 * ((bank + b) % 8);
+                    noc_async_write_one_packet(src + i * 192, addr, 192);
+                }
+                noc_async_write_barrier();
+                cb_pop_front(17, 3);
+            }
+#ifdef NEMO_STREAM_TAIL
+            ready(lanes * (g + 1) + stream);
+#endif
+        }
+    }
+    noc_async_atomic_barrier();
+#else
     // With a one-group lag, gather the next input while math consumes
     // this one. Two early latents suffice to start W1. Each arrival of
     // W2 input then releases the next latent before draining prior W2.
@@ -235,6 +303,7 @@ void kernel_main() {
 #endif
         }
     }
+#endif
     events::stamp(7);
     if (slot == 0) {
         events::flush(k == 24 ? 2 : 3);

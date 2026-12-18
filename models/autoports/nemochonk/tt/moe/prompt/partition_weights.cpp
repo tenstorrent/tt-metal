@@ -17,18 +17,23 @@ void kernel_main() {
     invalidate_l1_cache();
     auto records = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(20));
     const uint32_t count = records[0];
-    for (uint32_t g = lane; g < count; g += 3) {
-        const uint32_t id = records[(g + 1) * stride];
-        uint64_t src =
-            get_noc_addr_from_bank_id<true>(bank, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 1088;
-        cb_reserve_back(1, 96);
-        const uint32_t dst = get_write_ptr(1);
-        if (!(NEMO_TIMING_MASK & 1) || g < 6) {
-            for (uint32_t i = 0; i < 96 * 1088; i += 4352) {
-                noc_async_read_one_packet(src + i, dst + i, 4352);
+    constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
+    const uint32_t first = MOE_PAIRS ? bank * 3 + lane : lane;
+    for (uint32_t g = first; g < count; g += 3 * banks) {
+        for (uint32_t b = 0; b < banks; ++b) {
+            const uint32_t source = (bank + b) % 8;
+            const uint32_t id = records[(g + 1) * stride];
+            uint64_t src =
+                get_noc_addr_from_bank_id<true>(source, get_arg_val<uint32_t>(2 + id / 64)) + (id % 64) * 96 * 1088;
+            cb_reserve_back(1, 96);
+            const uint32_t dst = get_write_ptr(1);
+            if (!(NEMO_TIMING_MASK & 1) || g < 6) {
+                for (uint32_t i = 0; i < 96 * 1088; i += 4352) {
+                    noc_async_read_one_packet(src + i, dst + i, 4352);
+                }
             }
+            noc_async_read_barrier();
+            cb_push_back(1, 96);
         }
-        noc_async_read_barrier();
-        cb_push_back(1, 96);
     }
 }

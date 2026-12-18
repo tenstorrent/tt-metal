@@ -10,6 +10,8 @@ from .grouped import Pipeline, kernel, placement, raw
 
 def parts(layer, rows, ids, latent, out, m, full=None):
     assert m in (16, 32) and (not Pipeline.packed(m) or m == 32)
+    if Pipeline.pairs:
+        assert m == 32 and Pipeline.packed(m) and Pipeline.stages == 0 and Pipeline.ahead == 8
     assert not Pipeline.multicast and not Pipeline.combined_writes
     mesh = layer.mesh
     up, down, _, other = placement(mesh)

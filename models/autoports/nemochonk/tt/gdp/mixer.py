@@ -342,6 +342,11 @@ class ProjectionPair:
                 )
                 + ([("NEMO_W1_PREFETCH", "1")] if cached and self.mode & 8388608 and name == "block_read" else [])
                 + ([("NEMO_ALTERNATE_X", "1")] if cached and self.mode & 524288 else [])
+                + (
+                    [("NEMO_TWIN_X", "1")]
+                    if cached and name == "io" and self.mode & 524288 and self.mode & 33554432
+                    else []
+                )
                 + ([("NEMO_GDP_K_BLOCK", str(block_m))] if blocked else [])
                 + ([("NEMO_HELPER_DOWN", "1")] if helper_outputs else [])
                 + ([("NEMO_PACK_STRIPES", "1")] if blocked and self.mode & 1024 else [])
@@ -420,6 +425,8 @@ class ProjectionPair:
         if not self.dsa and self.mode & 65536 and rows > WINDOW:
             assert self.mode & 16376 == 16376 and not self.mode & 4
             return piece(0, rows), x, update
+        if self.dsa and getattr(self.stage, "windows384", False):
+            return self.stage.windowed(rows, piece), x, update
         return windows(rows, piece), x, update
 
     def bind(self, x, rows, *, lane=0, start=0, wide=None, metadata=None, cache=None, table=None, row_offset=0):

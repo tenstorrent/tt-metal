@@ -46,7 +46,8 @@ void kernel_main() {
         static_assert(!pack_rows || MOE_GROUP == 32);
         pack_untilize_dest_init<3>(y);
     }
-    for (uint32_t g = 0; g < count; ++g) {
+    constexpr uint32_t banks = MOE_PAIRS ? 8 : 1;
+    for (uint32_t g = 0; g < count * banks; ++g) {
         cb_wait_front(0, k);
         cb_wait_front(1, 96);
         tile_regs_acquire();
@@ -55,7 +56,9 @@ void kernel_main() {
                 matmul_tiles(0, 1, i, j * k + i, j);
             }
         }
-        cb_pop_front(0, k);
+        if (g % banks == banks - 1) {
+            cb_pop_front(0, k);
+        }
         cb_pop_front(1, 96);
         if constexpr (k == 24 && !(NEMO_TIMING_MASK & 256)) {
             binop_with_scalar_tile_init();

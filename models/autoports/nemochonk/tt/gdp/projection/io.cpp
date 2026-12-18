@@ -126,6 +126,31 @@ void kernel_main() {
                         }
                         cb_reserve_back(cb, 3 * slices);
                         const auto dst = get_write_ptr(cb);
+#ifdef NEMO_TWIN_X
+                        if (!col) {
+                            // Exactly one of these slices lives in CB2.
+                            // Read from all 32 helpers before waiting.
+                            const uint32_t other = activation_slot(cache_position(block + 1, index % 2));
+                            cb_reserve_back(other, 3 * slices);
+                            const auto dst2 = get_write_ptr(other);
+                            for (uint32_t r = 0; r < 2 * slices; ++r) {
+                                const uint32_t j = (index + r) % (2 * slices);
+                                const uint32_t i = j / 2, page = start / 32 + i / 4;
+                                if (page * 32 >= rows) {
+                                    continue;
+                                }
+                                const uint32_t helper = ((block + j % 2) * 4 + i % 4 + page * 8) % 32;
+                                const uint32_t xy = get_arg_val<uint32_t>(7 + helper);
+                                auto addr = get_noc_addr(xy >> 16, xy & 65535, cache_base + (page % 16) * 6144);
+                                noc_async_read(addr, (j % 2 ? dst2 : dst) + i * 6144, 6144);
+                            }
+                            noc_async_read_barrier();
+                            cb_push_back(cb, 3 * slices);
+                            cb_push_back(other, 3 * slices);
+                            ++block;
+                            continue;
+                        }
+#endif
                         for (uint32_t r = 0; r < slices; ++r) {
                             const uint32_t i = (index + r) % slices;
                             const uint32_t page = start / 32 + i / 4;

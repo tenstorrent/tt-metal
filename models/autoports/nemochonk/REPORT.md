@@ -1,4 +1,4 @@
-Current item: Profile per-lane stalls in the fused prompt expert program | Started 2026-12-18T06:49:44Z | Next: Rebalance the slowest lane and verify through vLLM | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Test one producer and consumer per expert group instead of eight | Started 2026-12-18T06:52:09Z | Next: Time the exact fused layer on three route distributions | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -662,3 +662,9 @@ At 06:44 UTC, 1797576068-2e438dd497 B16 with pipeline, row activation, exact tai
 06:48 UTC. 8fcf20e6c4 1797576493 helper pull bursts 1/4/8/16 gave 8163.0/7765.5/7601.7/7602.5 µs on T2048 L5. Identical tensors incl. T513, choose eight (699392 vs 786432 B max static CB and tied). Savings 561 µs vs ~450 µs prediction, 0.25 s projected 32K. T513 3573–3584 µs. About 0.11 h elapsed including queue. Enable packed writes on partitioned M32 and eight-row reads for T>256, measure HTTP cold latency. 1797576411 6adbf3b054 with prompt FP32 wide boundary short 0.002231/0.005557/99.17%, long 0.002764/0.008810/99.17% at 7.077 s. Testing BF16 prompt boundary on same schedule for comparison.
 
 06:49 UTC. Probe each W2 lane (~0.05 h). On 1797576493 L5 T2048, W2 bank 0 lane 0 finishes 6290 µs in, yet the weighted output is ready at 7044 µs. 8 tilers must each read, multiply and sum 16 rows × 10 contributions × 1024 BF16 values per panel. At ~140 µs between adjacent completions a 600 µs gap may be sender imbalance. Measure the other 23 lanes to separate arrival skew and summation cost. The weight floor is 2781 µs for 852 groups.
+
+06:52 UTC. Sustained adapter 3f87d27be9 1797576597 T32768 6.48085 s, down 1.666 s from 8.147 s vs predicted 1.22 + 0.40 + 0.25 = 1.87 s. KL mean/p95/top1 short 0.002231/0.005557/99.17%, short with 128 prefilled 0.001031/0.004402/99.15%, long 0.001832/0.004915/98.55%, agent 0.001967/0.007638/99.22%. Lower divergence than the prompt FP32 trial in 1797576411. Keep the BF16 prompt boundary. Causal ordering retained.
+
+Estimate 0.35 h. Instead of 3 lanes each spanning 8 W1 and 8 W2 cores, run 24 independent producer and consumer pairs. Each pair processes ~36 groups with 96 tiles per bank, 8 banks per projection, staggered starting banks. Weights still 2.781 ms, plus 31.46 MB latent read and 31.46 MB scatter (0.123 ms). Each W1 does 36 × 768 × 64 cycles at 1.35 GHz = 1.31 ms before activation. One local exchange per full 65536-byte activation vs eight repeated reads. Target 3.65 ms at 78–80% DRAM vs 4.808 ms, potential ~0.52 s at 32K. Require bitwise equality to packed M32 and checks against fp32.
+
+1797576725 paired tail passed all equivalence tests, 8171→8292 µs T2048, 3575→3605 T513. Arrival skew stalls the earlier window. Decline this option (0.10 h). 1797576520 and 1797576745 direct short DSA exact through 32768, T128 13.972 µs/token at 30720 vs 24.856 control, T256 9.551. 1797576551 exact burst Q4 scan unchanged. 1797576707 paired GDP publication 2803/2974 µs T2048, vs 2833 on 2047995. Next probe adjacent activation fetch (0.12 h, 80–200 µs ceiling).
