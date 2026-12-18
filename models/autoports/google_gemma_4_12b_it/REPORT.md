@@ -1,4 +1,4 @@
-Status: current item: decode accuracy spikes (KL 3–8 at isolated positions; bfp8 simulation running on CPU) + b16 attention throughput | started: 2026-12-18T05:15 | next: served path on the real core, API tests, gpqa10 | decode DRAM util (b1, 32K): 0.864 (29.66 ms traced, floor 25.61 ms)
+Status: current item: accuracy (bf16 KV cache, batch invariance in attention) + served path on the real core | started: 2026-12-18T07:00 | next: served check (determinism, API tests), gpqa10, decode speed (cross-layer streaming) | decode DRAM util (b1, 32K): 0.804 (31.86 ms; attention batch-invariant split regressed full 32K, being fixed)
 
 # google/gemma-4-12B-it on one Blackhole chip (p150 target: chip 2 of a QB2 p300c card)
 
@@ -22,6 +22,12 @@ Work in progress. Sections below are filled as items finish.
 | 12 | Math fidelity HiFi2 → HiFi3 | remove gain bias | 0.2 | 0.2 | HiFi2 q/k/v gains 0.992; HiFi3 0.9998 at +4 µs/layer; HiFi4 +80 µs/layer. Default HiFi3 |
 | 13 | Norm scale and residual in fp32 on the SFPU (was FPU eltwise) | remove −0.6% row-scale bias | 0.5 | 0.4 | device row scale was below even bf16-truncated rsqrt; now x_next gain 0.9992–1.0001 (was 0.9936–0.996), +4–8 µs/layer at TH 2 |
 | 14 | Attention stage integrated (subagent kernels), L1 arena shared with the M engine | full decode | 2 | 0.5 (lead) | b1 4K 28.79 ms (0.873), b1 32K 29.66 ms (0.864), b16 4K 42.08 ms (0.746), b16 32K 55.55 ms (0.706); teacher-forced decode KL vs fp32: agentic mean 0.039 p95 0.20 top-1 92.7%, code 0.016/0.029/98.3%, reasoning 0.064/0.085/96.4% (300 positions) — spikes at isolated positions, same as prefill |
+| 15 | Chain timestamps per layer (GEMMA4_TS, scripts/ts_chain.py) | find the gaps | 0.4 | 0.4 | program gaps 1.1 µs same-kind, 21 µs (M-only) / 36–90 µs (with attention) at sliding↔full changes; LM head 2120 µs vs 2089 floor |
+| 16 | One cached program for sliding and full M layers (CB_ATTN at 256 tiles, runtime args padded) | −0.3 ms | 0.3 | 0.3 | M-only chain gaps all 1.1 µs, 26.58 → 26.27 ms (util 0.957) |
+| 17 | Generator tests and served check on the real core | find integration bugs | 1 | 1.2 | fixed: WEIGHT_DRAM_BYTES class constant; decode L1 released around prefill (prefill CBs clashed with it); attention hang with all rows inactive (attention agent); found: batch variance in attention (determinism probe fails), being fixed |
+| 18 | CPU bit-exact bfp8 simulation of the device (subagent, reference/quant_sim.py) | locate KL spikes | 2.5 | 2.6 | spikes reproduced: bfp8 KV cache is the largest source (reasoning p95 0.033 → 0.061), bfp8 weights of layers 12–23 the rest; KV cache → bf16 (decision) |
+| 19 | bf16 weights in layers 12–23 on device (KV still bfp8) | KL down | 0.5 | 0.5 | no gain with bfp8 KV (reasoning mean 0.061 vs 0.059); +0.42 ms per bf16 layer; off until bf16 KV is measured |
+| 20 | Weight ring sized per TH to the L1 floor (728 tiles at TH 2) | −0.3 ms b1 | 0.2 | 0.2 | b1 4K 29.06 → 28.44 ms (with attention changes in between) |
 
 ### Prefill attempts (prefill subagent; ttnn ops, model folder only)
 | # | Attempt | Expected | Est. h | Actual h | Result |
