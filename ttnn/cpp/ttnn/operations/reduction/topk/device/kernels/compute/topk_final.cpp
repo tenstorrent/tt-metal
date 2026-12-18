@@ -17,9 +17,9 @@
 #include <cstdint>
 
 /**
- * TopK Multicore Compute Kernel Implementation - Final Aggregation Phase
+ * TopK W-Split Compute Kernel Implementation - Final Aggregation Phase
  *
- * This kernel implements the final aggregation stage of the multicore TopK algorithm.
+ * This kernel implements the final aggregation stage of the W-split TopK algorithm.
  * It receives locally optimal TopK results from multiple worker cores and performs
  * a final bitonic merge to produce globally optimal TopK values and indices.
  *
@@ -55,7 +55,7 @@ void kernel_main() {
     constexpr std::uint32_t values_dfb_index = dfb::values;
     constexpr std::uint32_t output_ind_dfb_index = dfb::output_ind;
     constexpr std::uint32_t Ht = get_arg(args::Ht);
-    constexpr std::uint32_t Wt = get_arg(args::Wt);  // Leftover row size after multicore processing
+    constexpr std::uint32_t Wt = get_arg(args::Wt);  // Leftover row size after the W-split local stage
     constexpr std::uint32_t K = get_arg(args::K);
     constexpr std::uint32_t Kt = get_arg(args::Kt);
     constexpr std::uint32_t logk = get_arg(args::logk);
