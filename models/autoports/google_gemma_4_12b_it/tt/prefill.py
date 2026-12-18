@@ -26,7 +26,7 @@ import torch
 import ttnn
 
 from . import weights as W
-from .fused import pnorm
+from .fused import pnorm, pqkv
 from .kv_cache import GLOBAL_BLOCK, SLIDING_BLOCK, KVCache
 from .model_config import Gemma4Config
 
@@ -41,6 +41,9 @@ BUCKETS = (256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192)
 # post-attention / post-feedforward norm + residual as one program each (tt/fused/pnorm.py) instead of
 # rms_norm + add + rms_norm / rms_norm + add + multiply (bf16 residual only)
 PREFILL_PN = os.environ.get("GEMMA4_PREFILL_PN", "1") == "1"
+# q/k/v heads + q/k/v norms + rope as one program (tt/fused/pqkv.py) instead of nlp_create_qkv_heads + 3 rms_norm +
+# 2 rotary_embedding_hf
+PREFILL_PQ = os.environ.get("GEMMA4_PREFILL_PQ", "1") == "1"
 
 
 def _ck(fid, fp32=True, l1acc=False, approx=False):
@@ -123,6 +126,7 @@ class PrefillModel:
             self.gelu_act = None
         self.timer = Timer(mesh, False)
         self.pn = pnorm.PNorm(mesh, cfg.hidden, cfg.eps) if PREFILL_PN else None
+        self.pq = pqkv.PQkv(mesh, cfg.eps) if PREFILL_PQ else None
         self.w = {}
         for i in self.layers:
             self.w[i] = self._load_layer(i)
@@ -202,6 +206,10 @@ class PrefillModel:
                 p + "post_ff_norm", rm("post_ff_norm"), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, False
             ),
         }
+        if PREFILL_PQ:
+            wt = lambda key: (lambda: pqkv.weight_tiles(hw()[0][key]))
+            d["pq_wq"] = self._cached(p + "pq_wq", wt("q_norm"), ttnn.bfloat16, ttnn.TILE_LAYOUT, False)
+            d["pq_wk"] = self._cached(p + "pq_wk", wt("k_norm"), ttnn.bfloat16, ttnn.TILE_LAYOUT, False)
         if PREFILL_PN:
             gt = lambda key: (lambda: pnorm.gamma_tiles(hw()[0][key]))
             d["pn_g_pa"] = self._cached(p + "pn_g_pa", gt("post_attn_norm"), ttnn.bfloat16, ttnn.TILE_LAYOUT, False)
@@ -342,6 +350,12 @@ class PrefillModel:
             mcast_in0=True,
         )
 
+    def _heads(self, nh, S, hd):
+        """A [1, nh, S, hd] bf16 DRAM head tensor (PQ outputs)."""
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, nh, S, hd]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
+
     def _act(self, S):
         """A [1, 1, S, H] bf16 DRAM activation (PN outputs)."""
         return ttnn.allocate_tensor_on_device(
@@ -367,16 +381,21 @@ class PrefillModel:
         T.start()
         qkv = self._mm(self._bf(x), w["wqkv"])
         T.mark(f"{kind}.qkv_mm")
-        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-            qkv, num_heads=nh, num_kv_heads=nkv, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
-        ttnn.deallocate(qkv)
-        q = self._rms(q, w["q_norm"])
-        k = self._rms(k, w["k_norm"])
-        v = self._rms(v)
         cos, sin = ctx.rope[kind]
-        q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.norm_ck)
-        k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.norm_ck)
+        if self.pq is not None:
+            q, k, v = self._heads(nh, S, hd), self._heads(nkv, S, hd), self._heads(nkv, S, hd)
+            self.pq(qkv, nh, nkv, hd, w["pq_wq"], w["pq_wk"], cos, sin, q, k, v)
+            ttnn.deallocate(qkv)
+        else:
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                qkv, num_heads=nh, num_kv_heads=nkv, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            ttnn.deallocate(qkv)
+            q = self._rms(q, w["q_norm"])
+            k = self._rms(k, w["k_norm"])
+            v = self._rms(v)
+            q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, compute_kernel_config=self.norm_ck)
+            k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, compute_kernel_config=self.norm_ck)
         T.mark(f"{kind}.qkv_post")
         lc = ctx.cache.layer(i)
         self._fill(lc.k, k, ctx, lc.group, lc.block_size)
