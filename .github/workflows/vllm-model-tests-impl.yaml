@@ -95,8 +95,9 @@ jobs:
           allow-missing-cmd: "true"
       - name: Apply tier and model filters
         id: apply-filters
+        env:
+          FILTERED: ${{ steps.build-matrix.outputs.matrix }}
         run: |
-          FILTERED='${{ steps.build-matrix.outputs.matrix }}'
           # Filter by tier (manual-run convenience; 'all' = no filter). Every entry
           # runs at the same cadence, so scheduled runs pass tier=all.
           if [ "${{ inputs.tier }}" != "all" ]; then

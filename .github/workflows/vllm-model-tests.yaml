@@ -21,6 +21,7 @@ on:
           - Qwen/Qwen3-VL-32B-Instruct
           - google/gemma-3-27b-it
           - google/gemma-4
+          - ibm-granite/granite-4.2-30b
           - openai/gpt-oss-120b
           - models/vllm_test_utils/no_op_test
       sku:
