@@ -788,3 +788,154 @@ with `--task-id pydata__xarray-3993` and the 1797597639 log above.
 The dry run expects 184320 restored tokens and 80 warm and cold rows,
 including a 916-token continuation. Check this with both policies and
 the exact deployment weights before any default change.
+
+## SWE100 concurrency and larger BF16 pools
+
+**Recommendation for qualification.** Prefer 16 users and 884736 KV
+tokens for total agent throughput if the exact weight configuration
+passes accuracy, warm versus cold replay and the runtime memory checks.
+Keep 32 prompt-only snapshots with `--prefix-consumed`, 4096-token
+chunks, the 1024-row trace and the default two-prefill, one-decode
+schedule. Keep B8/524288 for lower single-request latency or as the
+fallback. Enlarging the pool alone at B8 saved no time in the three
+base cases. The combined precision trial 1797627990 failed the agent
+p95 KL bound. Timing data from that candidate cannot qualify it.
+
+The estimates below use [project_pool.py](project_pool.py). No weights,
+answers or scores are simulated. Startup, verification and fetched-fix
+audits are outside agent wall time. The same input and output lengths
+are used for each pair of configurations. Different samples from the
+model could substantially change the workload.
+
+### Evidence and assumptions
+
+* B8 job 1797626298 at 3cf5fdb78f restored exactly 184320 tokens in
+  five staggered waves, saved 75 snapshots with zero skips and matched
+  all 40 cold generations. The measured warm wave spans totalled 28.45 s,
+  against 30.72 s projected for the recorded steps. Serial cold request
+  spans totalled 54.14 s against 56.62 s projected. These errors of +8.0%
+  and +4.6% are calibration checks on short histories.
+* The 131072-token context limits the TT runner to 4096 page indices
+  per row for every pool here. Increasing pool size adds no per-step
+  table width. With one guard page per user and one null page, the
+  B16 pool has 885216 usable tokens, or 55326 per active user at full
+  occupancy. It needs 9064939520 bytes per chip for BF16 KV and index,
+  up 3693608960 from B8. The B8 trace reported 5413443584 bytes free.
+  The arithmetic leaves 1719834624 bytes before differences in B16
+  workspace and weights. `ConversationPool` checks actual capacity,
+  contiguous space, snapshot space and scratch independently.
+  786432 BF16 tokens are a planning counterfactual. The ordinary
+  allocator would choose compressed KV at that size.
+* Decode times vary with active rows. Job 1797627553 provided T128
+  HTTP step times 6.69 ms at B1 and 22.30 ms at B16. For intermediate
+  counts use mean adjacent adapter starts in stable runs below 8K
+  with at least five steps, dropping the first two transitions. At
+  8/9/12 active rows these were 16.06/18.15/20.25 ms. Increase by 5%
+  per 32K up to 10%. The long B16 burst in that sweep interleaved
+  prefill with groups of eight decodes and used almost entirely B2
+  decode. Its client interval includes prompt work already charged
+  separately here. Suffix costs use the 1797617933 and 1797603646
+  interpolation above, with 2 ms per scheduler fragment added.
+* The CPU model reserves the whole current input at admission. vLLM
+  checks that size and allocates the individual chunks. Uncached output
+  pages are reused first, then cached prompt pages in FIFO order with
+  each suffix evicted first. Only the latest physical release of each
+  trajectory receives hit credit. The planner uses the actual snapshot
+  replacement methods with distinct job and page identities. TT appends
+  hidden running decodes after newly admitted prompt groups. On FCFS
+  pressure the tail victim can therefore be a long-running decode.
+  Replay charges one B1 step per generated input token. Asynchronous
+  lookahead, reclaim timing and duplicate shared pages can change
+  individual admissions and preemptions.
+
+### Projected agent wall and latency
+
+The recent and older workloads each repeat two recordings 50 times.
+The synthetic workload uses the 5160-call difficulty mix above with
+tool delays cycled from all four recordings. Each seed permutes tasks
+and gives each tool delay independent ±5% jitter. Means over seeds
+0–19 are shown, except peak live tokens are maxima. TTFT measures
+simulated admission through first token and excludes HTTP frontend
+latency. Job-level p95s are averaged over seeds. Preemption counts here
+are **runs with at least one preemption out of 20**.
+
+| Source | Users | KV tokens | Wall s | Peak live | p95 TTFT s | p95 call s | Preempted runs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Recent | 8 | 524288 | 6075 | 429856 | 2.66 | 63.8 | 0 |
+| Recent | 16 | 786432 | 4614 | 786432 | 6.33 | 96.2 | 0 |
+| Recent | 16 | 884736 | 4611 | 794816 | 6.34 | 96.3 | 0 |
+| Older | 8 | 524288 | 6136 | 482048 | 2.69 | 53.7 | 0 |
+| Older | 16 | 786432 | 4762 | 786912 | 6.98 | 85.2 | 6 |
+| Older | 16 | 884736 | 4738 | 821952 | 6.79 | 84.4 | 0 |
+| Synthetic | 8 | 524288 | 7153 | 423424 | 0.94 | 8.0 | 0 |
+| Synthetic | 16 | 786432 | 5248 | 635104 | 1.25 | 13.1 | 0 |
+| Synthetic | 16 | 884736 | 5248 | 635104 | 1.25 | 13.1 | 0 |
+
+Relative to B8 the proposed B16 profile reduced wall time 23–27%
+and increased individual response times. Typical recent active rows
+rose from 6.23 to 12.80 per decode step. Additional KV above 786432
+mainly provides protection against longer histories. B16/524288
+preempted in all five sensitivity seeds on each workload. The recent
+case took 9347 s there, including replay of about 83000 generated
+tokens and frequent prompt recomputation.
+
+### Sensitivity and warning signs
+
+Change one factor at a time across seeds 0–4. The baseline in this
+table uses the same five seeds. Smaller prompt buckets and different
+pool sizes are CPU counterfactuals, independent of launcher guards.
+
+| B16/884736 scenario | Recent wall s | Synthetic wall s |
+|---|---:|---:|
+| Baseline | 4623 | 5243 |
+| Ordinary LRU without consumed preference | 5702 | 6904 |
+| 2048 maximum prefill | 4650 | 5228 |
+| Omit 1024-row bucket | 4709 | 5528 |
+| One prefill then eight decodes | 4624 | 5257 |
+| 20% slower prefill | 4860 | 5542 |
+| 25% slower decode above eight active users | 5293 | 5765 |
+| 50% slower decode above eight active users | 5987 | 6300 |
+| Twice as many output tokens only | 7716 | 7900 |
+
+With doubled output, B8 took 10394 and 10754 s respectively. Longer
+inputs have a different effect. On both recorded pairs B16/884736
+beat B8/524288 at 1.30× prompt length but lost at 1.35×. On the
+recent pair this transition increased B16 p95 TTFT from 16.4 to
+27.3 s and cut reuse from 83.2% to 76.4%. At 1.20× the larger B16 pool
+took 5086 s versus 6324 s at 786432. On the less synchronized
+synthetic workload even 1.20× produced no B16 preemptions.
+Watch for sustained mean prompts above roughly 40K, reuse falling
+through 80% and accumulating preemptions together. Use these as planning
+warnings only.
+
+The earlier SWE-short run 1797597639 recorded a median 49 ms and
+mean 115 ms of first-token time outside scheduler queue and prefill.
+Charging every fragment 117 ms instead of 2 ms raised recent wall
+estimates to 6325 s at B8 and 4936 s at B16. This deliberately
+serializes frontend work that can overlap. A CPU-only check of 32
+snapshot keys and 32 timed list-backed owner hits after six warmups
+measured median `PrefixCache.clip` times of 0.31, 0.68 and 1.27 ms at
+32768, 65536 and 131040 tokens. This excludes vLLM block hashing and
+the device copy.
+
+### Reproduction
+
+```bash
+M="$PWD/models/autoports/nemochonk"
+recent="$M/.work/1797597639-429cfca01f"
+older=("$M/.work/1797567445-59d6729848" "$M/.work/1797570113-f7decc1889")
+planner=(python -B -m models.autoports.nemochonk.serving.project_pool)
+"${planner[@]}" "$recent" --seeds 20
+"${planner[@]}" "${older[@]}" --seeds 20
+"${planner[@]}" "$recent" "${older[@]}" --synthetic --seeds 20
+"${planner[@]}" "$recent" --users 16 --tokens 884736 --wide-scale 1.25
+"${planner[@]}" "$recent" --prompt-scale 1.35
+"${planner[@]}" --check-turns "$M/.work/1797626298-3cf5fdb78f"
+```
+
+For the B16 timing backtest supply the completed B16 `check_turns`
+directory to the last command. It uses recorded waves and adapter
+submissions. Verify exact IDs, cache counts and host sampling with
+`check_turns` itself. The timing tool makes no correctness decision.
+
+Estimated 0.55 agent hours. Actual 0.32 through planning and CPU tests.
