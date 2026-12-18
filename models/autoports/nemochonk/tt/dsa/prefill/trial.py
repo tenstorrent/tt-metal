@@ -20,6 +20,7 @@ def main():
     projections.add_argument("--l1-qnorm", action="store_true")
     p.add_argument("--long-shards", type=int, choices=(4, 6))
     p.add_argument("--dsa-pull-rows", type=int, choices=(1, 4, 8, 16), default=DSA.pull_rows)
+    p.add_argument("--stash-up", type=int, choices=(0, 96, 192, 240), default=DSA.stash_up)
     p.add_argument("--dsa-publish-rows", type=int, choices=(1, 2, 4, 8), default=DSA.publish_rows)
     p.add_argument("--dsa-exit-workers", type=int, choices=(32, 64), default=DSA.exit_workers)
     p.add_argument("--multicast-after", type=int, default=DSA.multicast_after)
@@ -154,6 +155,9 @@ def main():
     DSA.pilot_tail = a.pilot_tail
     DSA.paired_counts = a.paired_counts
     DSA.pull_rows = a.dsa_pull_rows
+    DSA.stash_up = a.stash_up
+    if a.stash_up and not a.overlap_projections:
+        p.error("Adjacent input weight caching requires --overlap-projections")
     DSA.publish_rows = a.dsa_publish_rows
     DSA.exit_workers = a.dsa_exit_workers
     DSA.local_index = a.local_index

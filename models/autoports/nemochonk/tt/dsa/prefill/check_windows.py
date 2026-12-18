@@ -78,6 +78,7 @@ def check(mesh, ckpt, args):
             pair.stage.down128 = False
             pair.stage.prefetch_panels = False
             pair.stage.retain_down = False
+            pair.stage.stash_up = 0
             pair.stage.share_short = False
             pair.stage.local_kv = False
             pair.stage.local_index = 0

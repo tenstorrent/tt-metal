@@ -2,12 +2,13 @@
 """Overlap one window's output projection with the next window's input projection."""
 
 from copy import copy
+from pathlib import Path
 
 import ttnn
 
-from ...dense import stream
+from ...dense import BF16, coords, stream
 from ...gdp.mixer import Sync
-from ...gdp.prefill_op import core_set
+from ...gdp.prefill_op import cb, core_set
 
 
 def sequence(sizes, windows):
@@ -86,4 +87,43 @@ def bind(pair, args, wide, offset):
         pair.fragment(*args, 0, 1, sync, helpers=edge.helpers, norm_helpers=norm, row_offset=offset + rows),
         down.fragment(*args, 1, 2, sync),
     ]
+    if stage.stash_up:
+        cache_stripes(pair, norm, rows, parts[1], stage.stash_up)
     return edge.bind(parts, [mixed, projected])
+
+
+def cache_stripes(pair, helpers, rows, part, tiles):
+    """Use each adjacent LayerNorm helper to keep the end of one BF16 stripe."""
+    assert tiles in (96, 192, 240) and rows in (384, 512)
+    assert len(helpers) == len(pair.workers) == 24 and pair.stage.out_k == 32
+    assert len(pair.layout.assignments) == 24
+    kernels, cbs, sems, _ = part
+    assert Path(kernels[0].kernel_source).name == "read.cpp"
+    # The 24 normalizers already own 96 input pages and 26 pages
+    # for normalization, leaving at least 240 BF16 pages per worker.
+    grid = core_set(helpers)
+    cbs.append(cb(grid, [33], tiles, BF16))
+    sems.append(ttnn.SemaphoreDescriptor(id=3, core_ranges=grid.merge(pair.layout.cores), initial_value=0))
+    fills, reads = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for (core, bank, stripe, vc), peer in zip(pair.layout.assignments, helpers, strict=True):
+        args = [pair.decode.weights.buffer_address(), bank, stripe * (288 + 128) * 2048, rows, vc]
+        fills[peer.x][peer.y] = args + coords(pair.mesh, [core])
+        reads[core.x][core.y] = args + coords(pair.mesh, [peer])
+    source = str(Path(__file__).with_name("adjacent_read.cpp"))
+    kernels[0] = ttnn.KernelDescriptor(
+        kernel_source=source,
+        core_ranges=pair.layout.cores,
+        compile_time_args=[tiles],
+        runtime_args=reads,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    kernels.append(
+        ttnn.KernelDescriptor(
+            kernel_source=source,
+            core_ranges=grid,
+            compile_time_args=[tiles],
+            runtime_args=fills,
+            defines=[("DSA_STASH_FILL", "1")],
+            config=ttnn.WriterConfigDescriptor(),
+        )
+    )
