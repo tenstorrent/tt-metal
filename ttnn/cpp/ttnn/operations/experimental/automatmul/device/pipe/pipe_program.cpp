@@ -14,6 +14,7 @@
 #include "../amm_hw.hpp"
 #include "../model/clock.hpp"
 #include "../model/cost_bands_internal.hpp"
+#include "../model/dispatch.hpp"
 #include "../model/noc.hpp"
 
 namespace ttnn::experimental::prim::automatmul::pipe {
@@ -223,7 +224,12 @@ PipePlan plan_pipe(const PipeShape& s) {
     p.t_resident_us = res_cyc / (f * 1e3);
     p.t_stream_us = stream_cyc / (f * 1e3);
     p.t_out_us = out_cyc / (f * 1e3);
-    p.price_us = (std::max(res_cyc, stream_cyc) + out_cyc) / (f * 1e3);
+    // the launch (GCB5, DESIGN.md 2.73 "Dispatch"; dispatch.hpp): one kernel group per worker rectangle (the three
+    // kernels share the workers), a config destination per rectangle and one more (the common runtime args); its
+    // cost is a floor of the period, overlapping the previous program
+    const int64_t n_kg = std::max<int64_t>(1, s.n_rects);
+    p.t_disp_us = dispatch::terms(n_kg + 1, n_kg, f).disp;
+    p.price_us = std::max((std::max(res_cyc, stream_cyc) + out_cyc) / (f * 1e3), p.t_disp_us);
     return p;
 }
 

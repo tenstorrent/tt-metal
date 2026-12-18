@@ -1246,6 +1246,9 @@ void bind_automatmul(nb::module_& mod) {
             d["rpb"] = info.shape.rpb;
             d["turn_cyc"] = info.plan.turn_cyc;
             d["period_cyc"] = info.plan.period_cyc;
+            d["in0_direct"] = info.plan.in0_direct;
+            d["n_rects"] = info.shape.n_rects;
+            d["t_disp_us"] = info.plan.t_disp_us;
             d["f_ghz"] = info.plan.f_ghz;
             d["t_in0_us"] = info.plan.t_in0_us;
             d["t_compute_us"] = info.plan.t_compute_us;

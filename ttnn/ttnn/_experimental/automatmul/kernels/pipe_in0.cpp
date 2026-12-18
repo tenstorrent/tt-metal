@@ -42,6 +42,18 @@
 #include "amm_rd1.h"
 #endif
 
+// GCB5 (DESIGN.md 2.73 "Dispatch"): the NoC x / y list (shard owners or workers) is the same on every worker: common
+// runtime varargs (AMM_IN0_COMMON, set by every pipe program), each worker's own args 0 .. 3 (3: MODE 1's page 0)
+#ifdef AMM_IN0_COMMON
+#define IN0_X(k) get_common_vararg(2 * (k))
+#define IN0_Y(k) get_common_vararg(2 * (k) + 1)
+#define IN0_PAGE0() get_arg_val<uint32_t>(3)
+#else
+#define IN0_X(k) get_arg_val<uint32_t>(3 + 2 * (k))
+#define IN0_Y(k) get_arg_val<uint32_t>(4 + 2 * (k))
+#define IN0_PAGE0() get_arg_val<uint32_t>(3 + 2 * R)
+#endif
+
 #ifndef IN0_WIN
 #define IN0_WIN 8  // blocks / owners in flight (transaction ids 1 .. IN0_WIN)
 #endif
@@ -77,7 +89,7 @@ void kernel_main() {
     const uint32_t a_addr = get_arg_val<uint32_t>(2);
     DeviceZoneScopedN("P_IN0");
     if constexpr (STREAM) {
-        const uint32_t page0 = MODE == 1 ? get_arg_val<uint32_t>(3 + 2 * R) : 0u;
+        const uint32_t page0 = MODE == 1 ? IN0_PAGE0() : 0u;
         const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
         for (uint32_t b = 0; b < NB; ++b) {
             cb_reserve_back(cb_in0, ablk);
@@ -89,7 +101,7 @@ void kernel_main() {
                     while (k < kend) {
                         const uint32_t s = k / PITCH, c = k % PITCH;
                         const uint32_t run = (PITCH - c) < (kend - k) ? (PITCH - c) : (kend - k);
-                        const uint32_t x = get_arg_val<uint32_t>(3 + 2 * s), y = get_arg_val<uint32_t>(4 + 2 * s);
+                        const uint32_t x = IN0_X(s), y = IN0_Y(s);
                         noc_async_read(get_noc_addr(x, y, a_addr + (t * PITCH + c) * tb),
                                        dst0 + (t * KB + (k - b * KB)) * tb, run * tb);
                         k += run;
@@ -148,7 +160,7 @@ void kernel_main() {
                 while (k < kend) {
                     const uint32_t s = k / PITCH, c = k % PITCH;
                     const uint32_t run = (PITCH - c) < (kend - k) ? (PITCH - c) : (kend - k);
-                    const uint32_t x = get_arg_val<uint32_t>(3 + 2 * s), y = get_arg_val<uint32_t>(4 + 2 * s);
+                    const uint32_t x = IN0_X(s), y = IN0_Y(s);
                     noc_async_read(get_noc_addr(x, y, a_addr + (t * PITCH + c) * tb),
                                    base + b * ablk_b + (t * KB + (k - b * KB)) * tb, run * tb);
                     k += run;
@@ -172,7 +184,7 @@ void kernel_main() {
         // GCB5 DIRECT: every block from the banks, K order, WIN blocks in flight (a transaction id each), pushed as the
         // K-order prefix lands; no owners, no bits
         constexpr uint32_t WIN = IN0_WIN < NB ? IN0_WIN : NB;
-        const uint32_t page0 = get_arg_val<uint32_t>(3 + 2 * R);
+        const uint32_t page0 = IN0_PAGE0();
         const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
         (void)me;
         auto issue = [&](uint32_t b) {
@@ -206,7 +218,7 @@ void kernel_main() {
         // phase 1: this worker's blocks, tile pages of the interleaved activation
         {
             DeviceZoneScopedN("P_IN0_OWN");
-            const uint32_t page0 = get_arg_val<uint32_t>(3 + 2 * R);
+            const uint32_t page0 = IN0_PAGE0();
             const uint32_t pg = IN0_DRAM ? NUM_DRAM_BANKS : NUM_L1_BANKS;
             // GCB5 (DESIGN.md 2.73 "Block 0 direct"): block 0 too, when another worker owns it: compute's first block
             // then lands one bank read after the start instead of after its owner's read, bit and the peers' reads
@@ -237,7 +249,7 @@ void kernel_main() {
         Semaphore<> mine(SEM0 + me / 32);
         for (uint32_t w = 0; w < R; ++w) {
             if (w != me) {
-                mine.up(Noc{}, get_arg_val<uint32_t>(3 + 2 * w), get_arg_val<uint32_t>(4 + 2 * w), 1u << (me % 32));
+                mine.up(Noc{}, IN0_X(w), IN0_Y(w), 1u << (me % 32));
             }
         }
         // phase 2: the other workers' blocks out of their L1, owners in K order (owner w holds blocks w, w + R, ...: owner
@@ -255,7 +267,7 @@ void kernel_main() {
             while ((theirs.value() & (1u << (w % 32))) == 0) {
                 invalidate_l1_cache();
             }
-            const uint32_t x = get_arg_val<uint32_t>(3 + 2 * w), y = get_arg_val<uint32_t>(4 + 2 * w);
+            const uint32_t x = IN0_X(w), y = IN0_Y(w);
             noc_async_read_set_trid((j % WIN) + 1);
             for (uint32_t b = b0; b < NB; b += R) {
                 noc_async_read(get_noc_addr(x, y, base + b * ablk_b), base + b * ablk_b, ablk_b);

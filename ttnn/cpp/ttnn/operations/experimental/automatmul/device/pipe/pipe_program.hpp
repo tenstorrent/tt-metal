@@ -45,6 +45,7 @@ struct PipeShape {
     tt::DataFormat w_fmt = tt::DataFormat::Bfp8_b;
     uint32_t ring_blocks = 0;  // whole entries the pipe's ring holds
     uint32_t rpb = 1;          // GCB5: receivers of the busiest pipe (its sender writes each block to all of them)
+    uint32_t n_rects = 1;      // GCB5: the workers' core rectangles (one kernel group each: the dispatch's launches)
     bool ring_order = false;   // gather_in0 + stream_in1: block b of worker i is K block (i + b) % NB
     bool dram_sender = false;  // the pipes' senders are DRAM cores (the tensor prefetcher)
     In0Src in0 = In0Src::Shards;
@@ -80,6 +81,7 @@ struct PipePlan {
     // final pack and epilogue), the matmul with the weight already in the ring, the consumer's share of the stream
     // (blocks arriving one entry time apart), the output writes (interleaved), the price
     double t_in0_us = 0, t_compute_us = 0, t_resident_us = 0, t_stream_us = 0, t_out_us = 0, price_us = 0;
+    double t_disp_us = 0;  // GCB5: the launch's dispatch (dispatch.hpp: a floor of the period, overlapping the previous program)
 };
 
 PipePlan plan_pipe(const PipeShape& s);

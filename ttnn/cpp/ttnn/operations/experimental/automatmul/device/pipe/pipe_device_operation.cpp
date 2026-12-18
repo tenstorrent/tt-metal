@@ -98,7 +98,9 @@ CoreRangeSet cores_of(const std::vector<CoreCoord>& v) {
     for (const auto& c : v) {
         rr.emplace_back(c, c);
     }
-    return CoreRangeSet(rr);
+    // GCB5 (DESIGN.md 2.73 "Dispatch"): merged into rectangles: each range is a kernel group (a launch command and a
+    // config destination per launch); one range per core cost R of them (ring32: 32, ff1_r64_stream: 64)
+    return CoreRangeSet(rr).merge_ranges();
 }
 
 // the relay's tiles: the pipes' ring cut to whole entries (the pipe skips the trailing gap at the wrap)
@@ -118,33 +120,31 @@ uint32_t relay_tiles(const PipeParams& a) {
     return (ring - ring % entry) / a.shape.w_tb;
 }
 
-// the activation kernel's runtime args of worker i (the activation's address is the call's)
-std::vector<uint32_t> in0_rt(const PipeParams& a, ttnn::MeshDevice* dev, uint32_t i, uint32_t a_addr) {
+// the activation kernel's runtime args of worker i (the activation's address is the call's). GCB5 (DESIGN.md 2.73
+// "Dispatch"): the NoC x / y list every worker reads is the same on all of them: common runtime args (in0_crt, one
+// multicast per launch) instead of R copies in every worker's own args (AMM_IN0_COMMON in gcb_in0.cpp / pipe_in0.cpp)
+std::vector<uint32_t> in0_rt(const PipeParams& a, ttnn::MeshDevice* /*dev*/, uint32_t i, uint32_t a_addr) {
+    const auto& s = a.shape;
+    if (s.form == PipeForm::Gather) {  // gcb_in0.cpp: address, ring index
+        return {a_addr, i};
+    }
+    std::vector<uint32_t> v = {1u, i, a_addr};  // pipe_in0.cpp
+    if (s.in0 != In0Src::Shards) {
+        v.push_back(0u);  // the first page of row 0
+    }
+    return v;
+}
+
+// the activation kernel's common runtime args: NoC x / y of the ring cores (gather), the shard owners (MODE 0) or the
+// workers (MODE 1), in this kernel's NoC coordinates
+std::vector<uint32_t> in0_crt(const PipeParams& a, ttnn::MeshDevice* dev) {
     const auto& s = a.shape;
     std::vector<uint32_t> v;
-    if (s.form == PipeForm::Gather) {  // gcb_in0.cpp: address, ring index, the ring's NoC x / y
-        v = {a_addr, i};
-        for (const auto& c : a.workers) {
-            const auto n = dev->worker_core_from_logical_core(c);
-            v.push_back(uint32_t(n.x));
-            v.push_back(uint32_t(n.y));
-        }
-        return v;
-    }
-    v = {1u, i, a_addr};  // pipe_in0.cpp
-    if (s.in0 == In0Src::Shards) {
-        for (const auto& c : a.owners) {
-            const auto n = dev->worker_core_from_logical_core(c);
-            v.push_back(uint32_t(n.x));
-            v.push_back(uint32_t(n.y));
-        }
-    } else {
-        for (const auto& c : a.workers) {
-            const auto n = dev->worker_core_from_logical_core(c);
-            v.push_back(uint32_t(n.x));
-            v.push_back(uint32_t(n.y));
-        }
-        v.push_back(0u);  // the first page of row 0
+    const auto& cores = (s.form == PipeForm::Mcast && s.in0 == In0Src::Shards) ? a.owners : a.workers;
+    for (const auto& c : cores) {
+        const auto n = dev->worker_core_from_logical_core(c);
+        v.push_back(uint32_t(n.x));
+        v.push_back(uint32_t(n.y));
     }
     return v;
 }
@@ -266,6 +266,8 @@ ProgramDescriptor build_descriptor(
     for (uint32_t i = 0; i < s.R; ++i) {
         k0.runtime_args.emplace_back(attrs.workers[i], in0_rt(attrs, dev, i, a_addr));
     }
+    k0.common_runtime_args = in0_crt(attrs, dev);
+    k0.defines.emplace_back("AMM_IN0_COMMON", "1");
     if (const auto w = debug::get("PIPE_IN0W"); w.has_value()) {  // GCB5 A/B hook: the activation reads in flight
         k0.defines.emplace_back("IN0_WIN", *w);
     }
@@ -390,6 +392,10 @@ ProgramRunArgs run_args_of(const PipeParams& attrs, const ProgramDescriptor& pd,
         for (const auto& [core, args] : pd.kernels[ki].runtime_args) {
             kr.advanced_options.runtime_varargs[core] = std::vector<uint32_t>(args.begin(), args.end());
         }
+        if (!pd.kernels[ki].common_runtime_args.empty()) {
+            kr.advanced_options.common_runtime_varargs =
+                std::vector<uint32_t>(pd.kernels[ki].common_runtime_args.begin(), pd.kernels[ki].common_runtime_args.end());
+        }
         ra.kernel_run_args.push_back(std::move(kr));
     }
     if (attrs.shape.out_sharded) {
@@ -461,6 +467,7 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
         }
         ks.advanced_options.compile_time_varargs = std::vector<uint32_t>(k.compile_time_args.begin(), k.compile_time_args.end());
         ks.advanced_options.num_runtime_varargs = static_cast<uint32_t>(k.runtime_args.front().second.size());
+        ks.advanced_options.num_common_runtime_varargs = static_cast<uint32_t>(k.common_runtime_args.size());
         if (const auto* dm = std::get_if<DataMovementConfigDescriptor>(&k.config)) {
             ks.hw_config = DataMovementHardwareConfig{
                 .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{.processor = dm->processor, .noc = dm->noc}};
@@ -785,6 +792,7 @@ Tensor pipe_matmul(
     {
         const CoreRangeSet recv = metal_exp::GetPrefetcherPipeReceiverCores(ttnn::prefetcher_pipe_refs(pipes));
         const CoreRangeSet wk = cores_of(workers);
+        s.n_rects = uint32_t(std::max<size_t>(1, wk.ranges().size()));
         if (recv.num_cores() != wk.num_cores() || !recv.contains(wk)) {
             refuse("the pipes' receivers " + recv.str() + " must be exactly the " + std::to_string(workers.size()) +
                    " workers " + wk.str() + " (as tt-metal: " +
@@ -953,7 +961,7 @@ Tensor pipe_matmul(
                        uint64_t(s.b_fmt), uint64_t(attrs.plan.spill), uint64_t(attrs.plan.sbh),
                        uint64_t(attrs.plan.sbw), uint64_t(attrs.plan.win), uint64_t(attrs.fabric),
                        uint64_t(s.untilize), uint64_t(s.o_row_b), uint64_t(s.m_rows), uint64_t(s.in0_stream),
-                       uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct)}) {
+                       uint64_t(s.in0_tr), uint64_t(s.rpb), uint64_t(attrs.plan.in0_direct), uint64_t(s.n_rects)}) {
         combine(h, v);
     }
     for (const auto& c : workers) {
