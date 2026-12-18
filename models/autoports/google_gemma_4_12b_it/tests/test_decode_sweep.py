@@ -52,7 +52,10 @@ def main():
     args = ap.parse_args()
     pts = [tuple(int(v) for v in p.split(":")) for p in args.points]
     max_ctx = max(c for _, c in pts)
-    dev = ttnn.open_device(device_id=0, trace_region_size=96 * 1024 * 1024)
+    # GEMMA4_CFG_RING_EXTRA=<bytes>: shrink worker L1 by that much, which enlarges the kernel-config ring
+    extra = int(os.environ.get("GEMMA4_CFG_RING_EXTRA", "0"))
+    kw = dict(worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE - extra) if extra else {}
+    dev = ttnn.open_device(device_id=0, trace_region_size=96 * 1024 * 1024, **kw)
     results = []
     gap_fail = []
     try:
