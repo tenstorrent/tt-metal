@@ -302,3 +302,10 @@ vs 32-padded: state 5.3e-4 (tol 5e-3); new n_valid / start / slot compile 0 prog
 hub to activation ready 27.9; wave-1 projection + gather to the GDP landing 46.8; GDP compute 46.8 -> 72.1 (2 items, 12.6
 us each: gate 1.0-1.8, dense 2.0, recurrence 5.1, v conv + U4 1.5, output 2.5; no input waits); p -> wo landing 12;
 wo 3.3; CCL tail. State prefetch done at 29.8 (max 42.9), writes after p: off the critical path.
+
+**Interleaved items** (NEMO_GDP_ILV, default after gdp_ilv on 398b329; two waves): a core's items run section by section
+in turn (gate, gate, conv, conv, sel, sel, R/G, R/G, NA, NA, X, X, Winv+M, ..., v conv, U4, output 1, output 2 per item).
+Updates bit-identical to ILV 0. B=16 upc2 105.91 -> 103.57 us/program; landing -> item 1's p 25.3 -> 22.6 us
+(recurrence for 2 items 8.3 vs 10.2 us). Less than the -6..-8 estimated: the sections are SFPU bound, so there is little
+pack / unpack latency to hide. Item 1's gate waits for the x build (0x604, 3.5 us after the landing). CBs +60 KB per
+core at upc 2 (359 -> 419 KB). B=1 (one item) unchanged: 48.96 us.
