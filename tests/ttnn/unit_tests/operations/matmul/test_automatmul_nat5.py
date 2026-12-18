@@ -186,7 +186,7 @@ def test_nat5_in0_column_offset_refused(device):
 # --------------------------------------------------------------------------------------------- fp32 tiny tiles
 @pytest.mark.parametrize("K", [1024, 2048])
 @pytest.mark.parametrize("tile, M", [((16, 32), 16), ((16, 32), 32), ((16, 32), 48), ((16, 32), 64), ((16, 32), 128),
-                                     ((16, 32), 256), ((8, 32), 8), ((8, 32), 32)])
+                                     ((16, 32), 256), ((16, 32), 288), ((16, 32), 512), ((8, 32), 8), ((8, 32), 32)])
 def test_nat5_fp32_tiny_tiles(device, tile, M, K):
     """float32 activations in 16x32 / 8x32 tiles: refused (open, DESIGN 2.54), and fallback=True gives the right result
     (ttnn.matmul reads them correctly). Regression (NAT5): the route before NAT5 typecast the input to bf16, and

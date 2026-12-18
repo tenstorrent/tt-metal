@@ -320,7 +320,14 @@ Tensor io_impl(
                                  : std::string("(tile width must be 32)")) +
                        "; ttnn cannot retile it on device correctly: pass 32x32 or 16x32 tiles");
             }
-            if (a.dtype() != DataType::BFLOAT16 && a.dtype() != DataType::FLOAT32) {
+            // (NAT5 R3: ttnn's untilize of fp32 16x32 tiles is wrong on Blackhole from the second tile row on, so an fp32
+            // retile is not correct either: refused with the other fp32 tiny tiles below, DESIGN 2.54)
+            if (a.dtype() == DataType::FLOAT32) {
+                refuse("a float32 activation in " + std::to_string(th) + "x32 tiles above 256 rows is not served yet "
+                       "(open, DESIGN 2.54: ttnn's untilize of fp32 tiny tiles is wrong on Blackhole, so no retile is "
+                       "correct); pass 32x32 tiles, or fallback=True (ttnn.matmul)");
+            }
+            if (a.dtype() != DataType::BFLOAT16) {
                 // (NAT round 3: ttnn::typecast of block-float tiny tiles returns wrong data on Blackhole)
                 refuse(std::string("a ") + dt_name(a.dtype()) + " activation in " + std::to_string(th) +
                        "x32 tiles is read natively only by the decode plans (M <= 32, one batch); its retile through "
