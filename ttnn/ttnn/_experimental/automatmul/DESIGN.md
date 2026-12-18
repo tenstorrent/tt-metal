@@ -14683,7 +14683,11 @@ moves to 8:4:1:0:0 (1.012 of the measured best; the head's 16:3:1 1.028, SPM6's 
   293561 confirm the order 8:4:x <= 16:4:1 < 16:3:1 < 16:2:1.
 - Device tests on the program (unchanged by SPM7): sparse tests 87 / 87 (Galaxy 293319 plain and FABRIC_BIT=1, QB2
   293262), the race 6 cases x 100 k producer calls, both consumer NoCs, planted check, 0 bad (Galaxy plain and FAB, QB2).
-- Gates (merge 9e6e7ef869c against origin c6975aa95ee): GATES.
+- Gates (code 9e6e7ef869c = this branch + SPM7-T16 70c0b5af0cd + origin c6975aa95ee, against origin c6975aa95ee):
+  dense picks 0 / 332 and 0 / 498 changed, a second run identical (deterministic), planning max 0.075 s; 551 accuracy
+  identical (stamped -0.009 / 0.064, solved +0.004 / 0.055); krn audit 0 / 830 exposed, fabric off and FABRIC_BIT=1, no
+  diff; sparse audit 39 / 39 doors OK fabric off and on (38 programs differ: the moved picks), with SPM7-T16's 13 32x16
+  cases K18 OK, response-VC lock SAFE, fence OK on all 52 x 2; gated -Werror sandbox build of 710a74461f9 OK.
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
