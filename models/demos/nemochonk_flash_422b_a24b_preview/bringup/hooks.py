@@ -252,6 +252,15 @@ def device_component(mesh, spec, layer, step):
         p = _sublayer_prefix(ck.config, layer, "ffn") + "ffn.ffn."
         mod = TtDenseMlp(mesh, ck[p + "w1.weight"], ck[p + "w2.weight"], ck.config["activation_tanh_clamp_scale"])
         return _RowBoundary(mesh, mod)
+    if step == "shared_mlp":
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.mlp import TtDenseMlp
+
+        # the MoE layer's shared clamped-ReLU^2 expert: the dense MLP's module on the shared weights (7168 / 4 per column)
+        ck = _checkpoint(spec)
+        assert ck.config["ffn_layer_types"][layer] == "moe", f"layer {layer}: no shared expert"
+        p = _sublayer_prefix(ck.config, layer, "attn") + "shared_experts."
+        mod = TtDenseMlp(mesh, ck[p + "w1.weight"], ck[p + "w2.weight"], ck.config["activation_tanh_clamp_scale"])
+        return _RowBoundary(mesh, mod)
     if step == "indexer":
         from models.demos.nemochonk_flash_422b_a24b_preview.tt.indexer import TtDsaIndexer
 

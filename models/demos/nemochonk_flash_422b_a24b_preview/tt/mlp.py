@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: (c) 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Dense clamped-ReLU^2 MLP (linear_dense mlp; layers 0, 1, 50, 51) on the [SP, TP] = [8, 4] mesh.
+"""Dense clamped-ReLU^2 MLP (linear_dense mlp, layers 0, 1, 50, 51; the MoE layers' shared_mlp, I = 7168) on the
+[SP, TP] = [8, 4] mesh.
 
     h   = x w1^T                       w1 [I, H] column-parallel: column c holds rows [c I/TP, (c + 1) I/TP); fp32 out
     a   = relu(clamp tanh(h / clamp))^2    the clamp (16) in fp32, accurate tanh, cast to bf16 like the reference,

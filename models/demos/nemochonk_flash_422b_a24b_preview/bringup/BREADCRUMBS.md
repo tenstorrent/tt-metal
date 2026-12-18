@@ -226,3 +226,13 @@
 - Gate (bf16 weight): pcc 0.9999949. vs CPU rel 0.00249 (limit 0.0069), vs golden 0.00328 (limit 0.0092). layer4 /
   mixed / small / big rel 0.0025. auto_margin_min 2.77, 2 ttnn ops, host FLOPs 0, deterministic.
 - Re-run: `bfw job check --task C.dsa_moe.latent_up --gate-only`.
+
+## C.dsa_moe.shared_mlp (layer 3)
+
+- No new module: the shared expert is the same clamped ReLU^2 MLP as linear_dense mlp, so `device_component` builds
+  `tt/mlp.py:TtDenseMlp` on `layers.<attn sublayer>.shared_experts.w1.weight` [7168, 5632] / `.w2.weight` [5632, 7168]
+  (w1 column-parallel 1792 per column, w2 row-parallel, fp32 partial, reduce_scatter axis 1 fp32, bf16 out).
+  Settings: `MLP_FIDELITY`, `MLP_FP32_ACC` (shared with the dense mlp).
+- Boundary: `_RowBoundary` (ffn_norm full row in, column split [640, 1408] out). linear_moe shared_mlp uses the same branch.
+- Gate: pcc 0.99996, auto_margin_min 1.67, 10 ttnn ops, host FLOPs 0.
+- Re-run: `bfw job check --task C.dsa_moe.shared_mlp --gate-only`.
