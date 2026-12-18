@@ -79,7 +79,12 @@ class Ctx:
         self.mesh = mesh
         t0 = time.time()
         print("loading stand-in core", flush=True)
-        self.core = Gemma4StandinCore(mesh, max_seq_len=MAX_LEN)
+        if os.environ.get("GEMMA4_CORE", "standin") == "fused":
+            from models.autoports.google_gemma_4_12b_it.tt.core import Gemma4Core
+
+            self.core = Gemma4Core(mesh, max_seq_len=MAX_LEN)
+        else:
+            self.core = Gemma4StandinCore(mesh, max_seq_len=MAX_LEN)
         self.gen = Gemma4Generator(self.core, mesh, max_batch=16, max_seq_len=MAX_LEN)
         self.layout = standalone_layout(NUM_BLOCKS, MAX_LEN)
         self.gen.allocate(self.layout)
