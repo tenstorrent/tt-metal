@@ -16,56 +16,49 @@ RpcServerController::~RpcServerController() {
 }
 
 void RpcServerController::start(std::string address) {
-    if (is_running) {
-        log_warning(tt::LogInspector, "Inspector RPC server already running");
-        return;
-    }
-
     std::lock_guard<std::mutex> lock(start_stop_mutex);
 
     if (is_running) {
         log_warning(tt::LogInspector, "Inspector RPC server already running");
         return;
+    }
+
+    // A worker that exited on an error still owns a joinable thread handle.
+    if (server_thread.joinable()) {
+        server_thread.join();
     }
 
     // Create the RPC implementation and set up callbacks
     this->address = std::move(address);
 
     should_stop = false;
-    is_running = true;
     server_start_finished = false;
+    server_start_error_message.clear();
     server_thread = std::thread(&RpcServerController::run_server, this);
 
     // Wait for server to start or fail
-    std::unique_lock start_lock(server_start_mutex);
-    server_start_cv.wait(start_lock, [this] { return this->server_start_finished.load(); });
+    {
+        std::unique_lock start_lock(server_start_mutex);
+        server_start_cv.wait(start_lock, [this] { return this->server_start_finished.load(); });
+    }
     if (!is_running) {
-        if (server_thread.joinable()) {
-            server_thread.join();
-        }
+        server_thread.join();
         throw std::runtime_error(server_start_error_message);
     }
 }
 
 void RpcServerController::stop() {
-    if (!is_running) {
-        return;
-    }
-
     std::lock_guard<std::mutex> lock(start_stop_mutex);
 
-    if (!is_running) {
+    if (!server_thread.joinable()) {
         return;
     }
 
     should_stop = true;
 
-    if (server_thread.joinable()) {
-        server_thread.join();
-    }
+    server_thread.join();
 
     log_trace(tt::LogInspector, "Inspector RPC server stopped");
-    is_running = false;
 }
 
 void RpcServerController::run_server() {
@@ -91,6 +84,7 @@ void RpcServerController::run_server() {
         // Signal back to RpcServerController::start that the server is ready to accept connections
         {
             std::lock_guard lock(server_start_mutex);
+            is_running = true;
             server_start_finished = true;
         }
         server_start_cv.notify_one();
@@ -125,11 +119,10 @@ void RpcServerController::run_server() {
     } catch (const std::exception& e) {
         server_start_error_message = e.what();
     }
-    is_running = false;
-
     // In case of failure, signal back to RpcServerController::start that the server start failed
     {
         std::lock_guard lock(server_start_mutex);
+        is_running = false;
         server_start_finished = true;
     }
     server_start_cv.notify_one();
