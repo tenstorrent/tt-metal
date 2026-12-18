@@ -3,16 +3,32 @@
 #include <cstdint>
 
 namespace lane_plan {
-constexpr uint32_t capacity = 1776, lanes = 3, stride = 34;
-constexpr uint32_t words = ((capacity / lanes + 1) * stride + 31) / 32 * 32;
-static_assert(words * 2 == 40384);
-constexpr uint32_t offset(uint32_t group) { return group % lanes * words + (1 + group / lanes) * stride; }
+#ifdef NEMO_WIDE_PLAN
+constexpr uint32_t rows = 8192;
+#else
+constexpr uint32_t rows = 4096;
+#endif
+constexpr uint32_t capacity = (rows * 10 + 31 * 512) / 32, lanes = 3, stride = 34;
+constexpr uint32_t marks = 1 + rows / 128, header = (marks + stride - 1) / stride;
+constexpr uint32_t words = (((capacity + lanes - 1) / lanes + header) * stride + 31) / 32 * 32;
+static_assert(words * 2 == (rows == 4096 ? 40384 : 69440));
+static_assert(lanes * words < (1u << 17));
+constexpr uint32_t offset(uint32_t group) { return group % lanes * words + (header + group / lanes) * stride; }
+
+// Each expert receives assignments in increasing (row, route) order.
+// Above 65535 their low halfwords wrap once. Save how many are high in
+// the six bits above the length. The high suffix may be the whole group.
+struct Destinations {
+    const uint32_t count, first_high;
+    explicit Destinations(uint32_t length) : count(length & 63), first_high(count - (length >> 6)) {}
+    inline uint32_t get(uint32_t i, uint32_t low) const { return low + (uint32_t(i >= first_high) << 16); }
+};
 
 // Walk lanes 0,1,2 in order, advancing by one record on wrap.
 // The final record on a lane starts strictly below the next header.
 struct Cursor {
     static_assert(lanes == 3 && capacity / lanes * stride < words);
-    uint32_t next = stride;
+    uint32_t next = header * stride;
     inline uint32_t take() {
         const uint32_t prev = next;
         next += words;
@@ -27,7 +43,7 @@ struct Cursor {
 // local list. Release begins only once all copies are visible.
 template <typename Records>
 inline void replicate_header(Records records) {
-    for (uint32_t j = 0; j < 33; ++j) {
+    for (uint32_t j = 0; j < marks; ++j) {
         const auto v = records[j];
         records[words + j] = v;
         records[2 * words + j] = v;

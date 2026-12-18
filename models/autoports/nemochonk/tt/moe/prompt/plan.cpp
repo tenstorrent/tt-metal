@@ -34,7 +34,11 @@ void kernel_main() {
 #endif
 #ifdef NEMO_MOE_LARGE
     constexpr uint32_t stride = 34;
+#ifdef NEMO_WIDE_PLAN
+    static_assert(MOE_GROUP == 32 && rows == 8192 && NEMO_PLANNER == 4);
+#else
     static_assert(MOE_GROUP == 32 && rows <= 4096);
+#endif
 #else
     constexpr uint32_t stride = ((MOE_GROUP + 17) / 16) * 16;
 #endif
@@ -42,7 +46,12 @@ void kernel_main() {
     const auto ids = TensorAccessor(a, get_arg_val<uint32_t>(0), 128);
     const uint32_t dst = get_write_ptr(20);
     const uint32_t tmp = get_write_ptr(22);
-    auto table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp + 128 * rows);
+#ifdef NEMO_WIDE_PLAN
+    constexpr uint32_t scratch_rows = route_slice::rows;
+#else
+    constexpr uint32_t scratch_rows = rows;
+#endif
+    auto table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp + 128 * scratch_rows);
     for (uint32_t e = 0; e < 512; ++e) {
         table[e] = 0;
     }
@@ -70,8 +79,9 @@ void kernel_main() {
         }
 #endif
         stalls.charge(base ? 1 : 0);
+        const uint32_t first_row = scratch_rows == rows ? 0 : base;
         for (uint32_t i = base; i < end; ++i) {
-            noc_async_read(ids.get_noc_addr(i), tmp + 128 * i, 128);
+            noc_async_read(ids.get_noc_addr(i), tmp + 128 * (i - first_row), 128);
         }
         stalls.charge(2);
         noc_async_read_barrier();
@@ -95,7 +105,7 @@ void kernel_main() {
                 uint32_t expert[batch];
 #pragma GCC unroll 5
                 for (uint32_t lane = 0; lane < batch; ++lane) {
-                    expert[lane] = slots[32 * i + first + lane];
+                    expert[lane] = slots[32 * (i - first_row) + first + lane];
                 }
 #if NEMO_PLANNER == 4
                 uint32_t prior[batch];
@@ -117,10 +127,15 @@ void kernel_main() {
                     // The low six bits hold the fill count. Preserve the
                     // halfword offset so a nonempty tile needs no multiply.
                     const uint32_t count = item & 63;
+#ifdef NEMO_WIDE_PLAN
+                    uint32_t offset = (item >> 6) & 0x1ffff;
+#else
                     uint32_t offset = item >> 6;
+#endif
                     if (count == 0) {
 #ifdef NEMO_LANE_PLAN
-                        static_assert(stride == lane_plan::stride && rows == 4096 && sum_panels::rows == 128);
+                        static_assert(
+                            stride == lane_plan::stride && rows == lane_plan::rows && sum_panels::rows == 128);
                         offset = local.take();
                         ++groups;
 #else
@@ -129,9 +144,19 @@ void kernel_main() {
                         records[offset] = e;
                         item = offset << 6;
                     }
+#ifdef NEMO_WIDE_PLAN
+                    const uint32_t dest = 10 * i + j;
+                    // Bits 6..22 hold the offset. Advancing to 32 entries
+                    // cannot carry into it. Bits 23..28 count high slots.
+                    const auto updated = item + 1 + ((dest >> 16) << 23);
+                    records[offset + 1] = (count + 1) | ((updated >> 23) << 6);
+                    records[offset + 2 + count] = static_cast<uint16_t>(dest);
+                    table[e] = count + 1 == MOE_GROUP ? 0 : updated;
+#else
                     records[offset + 1] = count + 1;
                     records[offset + 2 + count] = 10 * i + j;
                     table[e] = count + 1 == MOE_GROUP ? 0 : item + 1;
+#endif
 #else
                     uint32_t g = item >> 6, count = item & 63;
                     if (count == 0) {
@@ -148,7 +173,9 @@ void kernel_main() {
             // Group IDs increase on first use. Each panel needs only
             // groups up to this mark, even if later rows use some of them too.
             constexpr uint32_t width = sum_panels::rows;
-#ifdef NEMO_SUM_SUBPANELS
+#ifdef NEMO_WIDE_PLAN
+            static_assert(lane_plan::marks == 1 + rows / width);
+#elif defined(NEMO_SUM_SUBPANELS)
             static_assert(stride == 34 && 2 * ((rows + width - 1) / width) <= sum_panels::extra);
 #else
             static_assert(stride >= 1 + (rows + width - 1) / width);

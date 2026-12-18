@@ -11,6 +11,9 @@
 #include "sum_panels.hpp"
 #endif
 #include "assignment.hpp"
+#ifdef NEMO_WIDE_PLAN
+#include "lane_plan.hpp"
+#endif
 #ifdef NEMO_READER_STORE
 #include "reader_store.hpp"
 #endif
@@ -105,7 +108,11 @@ void kernel_main() {
         const bool fetch = last[i & 1] != id;
         last[i & 1] = id;
 #else
+#ifdef NEMO_WIDE_PLAN
+        const uint32_t id = records[(g + lane_plan::header) * stride];
+#else
         const uint32_t id = records[(g + 1) * stride];
+#endif
         constexpr bool fetch = true;
 #endif
         const uint64_t src =

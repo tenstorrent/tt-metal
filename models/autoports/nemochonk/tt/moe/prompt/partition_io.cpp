@@ -247,7 +247,7 @@ void kernel_main() {
     const auto order = slot_order::offsets<sum_panels::extra>(records);
     auto record = [&](uint32_t g) { return records + order[assignment::index(stream, g)]; };
 #elif defined(NEMO_LANE_PLAN)
-    auto record = [&](uint32_t g) { return records + stride * (1 + g); };
+    auto record = [&](uint32_t g) { return records + stride * (lane_plan::header + g); };
 #else
     auto record = [&](uint32_t g) { return records + stride * (1 + assignment::index(stream, g)); };
 #endif
@@ -304,7 +304,12 @@ void kernel_main() {
 #endif
     auto reorder = [&](uint32_t g) {
         auto entry = record(g);
+#ifdef NEMO_WIDE_PLAN
+        const lane_plan::Destinations destinations(entry[1]);
+        const uint32_t n = destinations.count;
+#else
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
+#endif
 #ifdef NEMO_ROW_GATHER
         static_assert(k == 32 && readers == 3 && MOE_GROUP == 32 && !MOE_ASSEMBLE_UP);
         const bool local = NEMO_ROW_GATHER == 2 || (NEMO_ROW_GATHER == 4 && g >= lead);
@@ -370,7 +375,11 @@ void kernel_main() {
         }
 #else
         for (uint32_t i = 0; i < n; ++i) {
+#ifdef NEMO_WIDE_PLAN
+            const uint32_t row = destinations.get(i, entry[2 + i]) / 10;
+#else
             const uint32_t row = entry[2 + i] / 10;
+#endif
             const uint32_t dst = x_base + (g % slots_x) * 3 * bytes + row_offset(i);
 #ifdef NEMO_DRAM_REORDER
             if (from_dram(row)) {
@@ -726,9 +735,19 @@ void kernel_main() {
             cb_wait_front(17, 3);
             stalls.charge(4);
             auto entry = record(g);
+#ifdef NEMO_WIDE_PLAN
+            const lane_plan::Destinations destinations(entry[1]);
+            const uint32_t n = destinations.count;
+#else
             const uint32_t n = (NEMO_TIMING_MASK & 32) && g >= ring ? 0 : entry[1];
+#endif
             for (uint32_t i = 0; i < n; ++i) {
-                auto addr = out.get_noc_addr(entry[2 + i]) + 192 * bank;
+#ifdef NEMO_WIDE_PLAN
+                const uint32_t target = destinations.get(i, entry[2 + i]);
+#else
+                const uint32_t target = entry[2 + i];
+#endif
+                auto addr = out.get_noc_addr(target) + 192 * bank;
 #if MOE_PACK_ROWS
                 noc_async_write_one_packet(get_read_ptr(17) + 192 * i, addr, 192);
 #else
