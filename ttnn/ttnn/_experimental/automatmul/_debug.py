@@ -67,8 +67,9 @@ ones this package applies (the ops' arguments):
                       (5 / 7) instead of the largest over the 5- and 7-west variants (DESIGN.md 2.48 FIT2 piece 9; A / B only)
   1D_DUTY=0           C++: the 1D TDP activity before FIT2c: il plans at their FPU duty, every other plan at full activity
                       x power_ratio (PR_LOFI_1x1) instead of clk::duty_k for every plan (DESIGN.md 2.48 FIT2 piece 10; A / B only)
-  2D_CBLK=1           C++: FASTBLK's per-block cost and the remainder switch at FIT2c's stamped 95 / 97 / 79 / 80 and 0
-                      instead of MEAS_cp s10's / the [NM] 60 (the default; DESIGN.md 2.48 FIT2 pieces 7 / 11; A / B only)
+  2D_CBLK=1|old       C++: FASTBLK's per-block cost and the remainder switch: 1 = FIT2c's stamped 95 / 97 / 79 / 80 and 0;
+                      old = MEAS_cp s10's 60 / 130 / 75 and the [NM] 60; default = the stamped 95 at 1 tile, the rest old
+                      (DESIGN.md 2.48 FIT2 pieces 7 / 11 / 13; A / B only)
   PIN1=1              C++: the µs latencies and launch floors measured at 1.35 GHz priced at the call's clock (their
                       AICLK part scaled, a DRAM access's GDDR part fixed; DESIGN.md 2.48 PIN-1; held off)
   1D_SDDOOR=1         C++: a sub-device's interleaved 1D weight read priced through the door model (door_read_cycles)
@@ -107,6 +108,9 @@ ones this package applies (the ops' arguments):
   2D_RXLAW=1          C++: MC_RX_S / MC_COL_RX (fitted) replaced by FIT2's receiver-port law (a multicast at 1 + 0.5 f
                       of its data time, f the other flow's duty at the receivers; DESIGN.md 2.49 R2D; held off until
                       its pick moves are measured)
+  2D_I0RT=1           C++: the 2D tt in0 senders' reads of an L1-sharded input priced on their routes (the busiest link
+                      or port of every sender's shard pages of a K block bounds the block's read; DESIGN.md 2.56 R2D2;
+                      held off: alone it moves QB2 bs_rm_m1024 to the transposed 3/8/8, not yet measured)
   CMO=0               C++: the compute priced as before CMO (math only per subblock, no 1D partials handshake;
                       DESIGN.md 2.32): the old pick on any die (A / B only)
   2D_SIM=1            C++: the 2D estimate by the block simulation (simulate, its rho loop and clock solve) instead of
@@ -134,11 +138,11 @@ and call reset_caches() after changing one in a running process (a newly prepare
 """
 import os
 
-KNOWN = frozenset({"ARGTAB", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
+KNOWN = frozenset({"ARGTAB", "FP32_TINY", "ACT_FAST", "ACT_ROWS", "AG_PATH", "RS_PATH", "XRD_PLACE", "XRD_NOC", "XRD_FIN",
                    "CCL_SWAP", "CCL_LINE", "CCL_MC", "K6", "SKIPMM", "TOUT", "1D_ILQ", "1D_ILR", "1D_ILNOC1", "WRDOOR", "CMO",
                    "2D_SIM", "BANDS_SIM", "IN0_PFWAIT", "1D_IL0",
                    "1D_ILCRED", "1D_ILPOLL", "1D_ILA", "1D_ILEVT", "1D_ILTAIL", "1D_ILCF", "1D_SIM",
-                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
+                   "1D_ILR_THREADS", "1D_ILDOOR", "2D_RESP", "2D_QPATH", "2D_OWL1", "2D_NATW", "2D_RXLAW", "2D_I0RT", "FENCE_EARLY", "1D_TRB8", "1D_ILSTV", "1D_KGRID", "1D_SDDOOR", "1D_FIT3", "PIN1", "2D_CBLK", "1D_HMARGIN", "1D_DUTY",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP"})
 
