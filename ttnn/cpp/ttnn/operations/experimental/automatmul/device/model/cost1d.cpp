@@ -521,7 +521,8 @@ double in0_page_cyc(const Cfg& cfg) { return noc::c_iss(!cfg.in0_amm ? "in0_tt" 
 // banks loaded evenly (occ = block bytes x n / 8: tt-metal's interleaved page map, DRM-16)
 bool trb8_weight(const WeightLayout& w) {
     // BLK (DESIGN.md 2.46): see cost1d.hpp
-    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 &&
+    // (NAT6: not on a DRAM-sharded weight read tile by tile: its pages are not interleaved, WeightLayout::dsh)
+    return w.il && w.trb && w.tr_tiles() && w.l1_banks == 0 && w.batch == 1 && w.tb % 64 == 0 && !w.dsh &&
            debug::get_or("1D_TRB8", "") != "0";
 }
 uint32_t trb8_q(bool weight_ok, uint32_t ibw, uint32_t sw, uint32_t tb) {

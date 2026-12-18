@@ -182,8 +182,9 @@ BandsProgram build_bands_program(
     const tt::DataFormat pfmt = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     pd.cbs.push_back(cb(((sh.spill || epi.bias) ? m_r * wmax : 1) * ptb, everyone, cb_part, pfmt, ptb, th));
     if (epi.bias) {
-        TT_FATAL(th == 32 && !pair, "automatmul BANDS: a fused bias needs 32-row tiles and no SwiGLU");
-        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, 32);  // NAT: the bias's dtype
+        TT_FATAL(!pair, "automatmul BANDS: a fused bias needs no SwiGLU");
+        // NAT: the bias's dtype; NAT6 (R9b): in the input's th x 32 tiles (th < 32: tiny-tile input, as tt-metal's bias)
+        const uint32_t btb = hw::dt_tile_bytes(epi.bdt, th);
         pd.cbs.push_back(cb(wmax * btb, everyone, cb_bias, hw::dt_format(epi.bdt), btb, th));
     }
     pd.cbs.push_back(cb(in1_tiles * w.tb, everyone, cb_in1, weight_format(w.wdtype), w.tb, std::nullopt));
