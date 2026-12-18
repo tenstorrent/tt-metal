@@ -159,6 +159,25 @@ def profile_report(path):
     total = (last[-1][1] - last[0][0]) / mhz
     print(f"PROFILE one replay: {total:.1f} us first start to last end; kernels busy {busy:.1f} us; "
           f"gaps {total - busy:.1f} us over {len(last) - 1} program boundaries")
+    # named zones (DeviceZoneScopedN in the sampler kernels) of that replay on chip 0: duration max / mean over cores
+    zones = collections.defaultdict(list)
+    zopen = {}
+    want = counters[-1] if counters else None
+    for r in rows[1:]:
+        r = [x.strip() for x in r]
+        name = r[ix["zone name"]]
+        if name.endswith("-KERNEL") or name.endswith("-FW") or r[ix["PCIe slot"]] != chip0:
+            continue
+        if want is not None and r[ix["trace id counter"]] != want:
+            continue
+        key = (r[ix["core_x"]], r[ix["core_y"]], r[ix["RISC processor type"]], name)
+        t = int(r[ix["time[cycles since reset]"]])
+        if r[ix["type"]] == "ZONE_START":
+            zopen[key] = t
+        elif key in zopen:
+            zones[name].append((t - zopen.pop(key)) / mhz)
+    for name, d in sorted(zones.items()):
+        print(f"ZONE {name:12s} max {max(d):8.2f} us  mean {sum(d) / len(d):8.2f} us  over {len(d)} (core, risc)")
 
 
 def main():

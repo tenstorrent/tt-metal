@@ -40,7 +40,13 @@ void kernel_main() {
     const uint32_t me = get_arg_val<uint32_t>(0);
 
     // ---- group maxima -> keys, staged per row: stage[r * n + j]
+    const uint32_t land = get_write_ptr(CB_LAND);
+    {
+    DeviceZoneScopedN("TK-WAITC");
     cb_wait_front(CB_OUT, n);
+    }
+    {
+    DeviceZoneScopedN("TK-STAGE");
     const uint32_t outs = get_read_ptr(CB_OUT);
     volatile tt_l1_ptr uint16_t* stage = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(CB_STAGE));
     for (uint32_t j = 0; j < n; ++j) {
@@ -50,13 +56,13 @@ void kernel_main() {
         }
     }
     cb_pop_front(CB_OUT, n);
-    const uint32_t land = get_write_ptr(CB_LAND);
     const uint32_t stage_addr = get_write_ptr(CB_STAGE);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t x = get_arg_val<uint32_t>(1 + 2 * r), y = get_arg_val<uint32_t>(2 + 2 * r);
         noc_async_write(stage_addr + r * n * 2, get_noc_addr(x, y, land + me * n * 2), n * 2);
     }
     noc_async_write_barrier();
+    }
     const uint32_t sem = get_semaphore(0);
     for (uint32_t r = 0; r < 32; ++r) {
         const uint32_t x = get_arg_val<uint32_t>(1 + 2 * r), y = get_arg_val<uint32_t>(2 + 2 * r);
@@ -70,12 +76,17 @@ void kernel_main() {
     // ---- merge: row r = me
     const uint32_t r = me;
     volatile tt_l1_ptr uint32_t* semp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
+    {
+    DeviceZoneScopedN("TK-WAITS");
     noc_semaphore_wait_min(semp, G);
+    }
     volatile tt_l1_ptr uint16_t* keys = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(land);
     const uint32_t total = G * n;
     uint32_t tk[K], tt[K];  // best groups, keys descending
     uint32_t cnt = 0;
     uint32_t thr = 0;
+    {
+    DeviceZoneScopedN("TK-SEL");
     for (uint32_t p = 0; p < total; ++p) {
         const uint32_t k = keys[p];
         if (cnt == K && k <= thr) {
@@ -91,21 +102,27 @@ void kernel_main() {
         tt[i] = p;
         thr = tk[K - 1];
     }
+    }
 
     // the 32 groups' row r from DRAM: two 64 B chunks per group
     const uint32_t scr = get_write_ptr(CB_MSCR);
     const InterleavedAddrGen<true> lg = {.bank_base_address = logits_addr, .page_size = TILE};
+    {
+    DeviceZoneScopedN("TK-GRD");
     for (uint32_t q = 0; q < K; ++q) {
         for (uint32_t h = 0; h < 2; ++h) {
             noc_async_read(lg.get_noc_addr(tt[q], elem_off(r, 16 * h) & ~(A - 1)), scr + (q * 2 + h) * A, A);
         }
     }
     noc_async_read_barrier();
+    }
 
     // top-32 of the 1024 values (keys descending; value bits and shard index alongside)
     uint32_t ek[K], ev[K], ei[K];
     cnt = 0;
     thr = 0;
+    {
+    DeviceZoneScopedN("TK-TOP");
     for (uint32_t q = 0; q < K; ++q) {
         for (uint32_t c = 0; c < 32; ++c) {
             const uint32_t h = c >> 4;
@@ -127,6 +144,7 @@ void kernel_main() {
             ei[i] = tt[q] * 32 + c;
             thr = ek[K - 1];
         }
+    }
     }
 
     // row r of the outputs: rank c at column c

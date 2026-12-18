@@ -18,6 +18,7 @@ void kernel_main() {
     cb_push_back(CB_S, 1);
 
     const InterleavedAddrGen<true> g = {.bank_base_address = logits_addr, .page_size = TILE};
+    DeviceZoneScopedN("TK-READ");
     for (uint32_t b = 0; b < n; b += 8) {
         cb_reserve_back(CB_IN, 8);
         const uint32_t l1 = get_write_ptr(CB_IN);

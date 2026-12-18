@@ -14,6 +14,7 @@ void kernel_main() {
     compute_kernel_hw_startup(CB_IN, CB_S, CB_OUT);
     reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(CB_IN, CB_S, CB_OUT);
     cb_wait_front(CB_S, 1);
+    DeviceZoneScopedN("TK-REDUCE");
     for (uint32_t b = 0; b < n; b += 8) {
         cb_wait_front(CB_IN, 8);
         cb_reserve_back(CB_OUT, 8);

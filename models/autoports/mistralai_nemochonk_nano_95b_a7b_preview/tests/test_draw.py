@@ -130,7 +130,12 @@ def main():
         # 4. seed traps (lead): unseeded rows (the adapter gives each a fresh torch.randint(0, 2^30) seed) must not share
         # or freeze a random state; seeds above 2^24 must stay distinct and reproducible. Every row has the same flat
         # logits, T = 1, k = 32, no top_p / min_p; 200 steps through TTSampling with the draw stage + plus_one.
-        flat = torch.randn(x.shape[1], generator=torch.Generator().manual_seed(77)) * 0.3
+        # 40 tokens at distinct bf16 values 2.0 .. 3.22 above a randn * 0.3 floor (max about 1.6): no ties at rank 32
+        # (the first version, plain randn * 0.3, tied dozens of tokens at the rank-32 value: which of them are in the
+        # top-32 is arbitrary on the device and in torch.topk alike, the documented top-k ties limit)
+        gf = torch.Generator().manual_seed(77)
+        flat = (torch.randn(x.shape[1], generator=gf) * 0.3).clamp(max=1.6)
+        flat[torch.randperm(x.shape[1], generator=gf)[:40]] = 2.0 + 0.03125 * torch.arange(40, dtype=torch.float32)
         h.set_logits(flat.repeat(ROWS, 1))
         modulus = (1 << 31) - 131072 - 1  # tt/generator.py set_sampling with max_seq_len 128K
         g = torch.Generator().manual_seed(1234)
