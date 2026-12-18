@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#include "../kernels/fabric_worker.h"
+#include "../controller/dm.hpp"
+#include "../attention/sdpa_dm.hpp"
+#include "../moe/reader.hpp"
+#include "args.hpp"
+
+void kernel_main() {
+    using namespace ink;
+    using namespace ink::decoder;
+    const Plan p;
+    constexpr auto a = TensorAccessorArgs<0>();
+    constexpr auto b = TensorAccessorArgs<a.next_compile_time_args_offset()>();
+    constexpr auto c = TensorAccessorArgs<b.next_compile_time_args_offset()>();
+    constexpr auto d = TensorAccessorArgs<c.next_compile_time_args_offset()>();
+    constexpr auto e = TensorAccessorArgs<d.next_compile_time_args_offset()>();
+    constexpr auto f = TensorAccessorArgs<e.next_compile_time_args_offset()>();
+    constexpr auto g = TensorAccessorArgs<f.next_compile_time_args_offset()>();
+    const auto ctrl = TensorAccessor(a, get_arg_val<uint32_t>(args));
+    const auto qkv = TensorAccessor(a, get_arg_val<uint32_t>(args + 1));
+    const auto coeff = TensorAccessor(b, get_arg_val<uint32_t>(args + 2));
+    const auto raw = TensorAccessor(c, get_arg_val<uint32_t>(args + 3));
+    const auto pos = TensorAccessor(d, get_arg_val<uint32_t>(args + 4));
+    const auto pages = TensorAccessor(e, get_arg_val<uint32_t>(args + 5));
+    const auto kv = TensorAccessor(f, get_arg_val<uint32_t>(args + 6));
+    const auto profiles = TensorAccessor(a, get_arg_val<uint32_t>(args + 7));
+    const auto o = TensorAccessor(a, get_arg_val<uint32_t>(args + 8));
+    if (p.control) {
+        control::reader(p.worker % 24, p.worker / 24, ctrl);
+    }
+    if (p.worker < 70) {
+        stream<1, 72, 8>(qkv, p.worker * 72);
+        attn::Grid grid{p.worker, peers, 0, 2};
+        attn::prologue_read(grid, p.rows, p.full, coeff, raw, pos, pages, p.chunk);
+        attn::sdpa_read(grid, p.rows, p.full, pos, pages, kv, profiles, p.chunk);
+    }
+    stream<1, 24, 8>(o, p.worker * 24);
+    fabric_reader(link, 0);
+    if (p.control && p.worker < 24) {
+        control::reader(p.worker, 3, ctrl);
+    }
+    DataflowBuffer ready(35);
+    ready.wait_front(1);
+    ready.pop_front(1);
+    moe::reader(
+        p.worker,
+        TensorAccessor(a, get_arg_val<uint32_t>(args + 9)),
+        TensorAccessor(g, get_arg_val<uint32_t>(args + 10)),
+        TensorAccessor(a, get_arg_val<uint32_t>(args + 11)),
+        TensorAccessor(a, get_arg_val<uint32_t>(args + 12)));
+    fabric_reader(link, 1);
+}

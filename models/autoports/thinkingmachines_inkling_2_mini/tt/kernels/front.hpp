@@ -38,7 +38,7 @@ inline void mix_token(uint32_t addr, uint32_t base, uint32_t blocks, uint32_t gr
 // Broadcast only BF16 normalized activations into the input of the projection.
 inline void channel_input(unsigned worker, unsigned rows, unsigned blocks, unsigned groups) {
     DataflowBuffer in(6), mixed(7), landing(2), x(0);
-    if (worker < rows) {
+    if (groups && worker < rows) {
         in.wait_front(11);
         mixed.reserve_back(3);
         const uint32_t addr = in.get_tile_address(0);

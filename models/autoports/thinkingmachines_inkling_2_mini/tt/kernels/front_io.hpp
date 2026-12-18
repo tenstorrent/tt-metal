@@ -34,10 +34,11 @@ struct Group {
             }
         }
     }
-    void complete(uint32_t i, uint32_t rows) const {
+    void complete(uint32_t i, uint32_t rows) const { finish(i, i < rows, rows); }
+    void finish(uint32_t i, bool producer, uint32_t rows) const {
         const Noc noc;
         Semaphore<> done(0), ready(1);
-        if (i < rows) {
+        if (producer) {
             noc.async_write_barrier();
             done.up(noc, x, y, 1);
             noc.async_atomic_barrier();
@@ -65,15 +66,25 @@ struct Group {
 
 template <typename States, typename Queries>
 void deliver(
-    const States& states, const Queries& queries, uint32_t i, uint32_t rows, uint32_t blocks, uint32_t groups) {
+    const States& states,
+    const Queries& queries,
+    uint32_t i,
+    uint32_t rows,
+    uint32_t blocks,
+    uint32_t groups,
+    unsigned route_arg = 7) {
     DataflowBuffer in(6), mixed(7), landing(2);
     const Noc noc;
-    Group grid(7);
+    Group grid(route_arg);
     landing.reserve_back(72);
     if (i < rows) {
         in.reserve_back(11);
         for (uint32_t b = 0; b < blocks; ++b) {
-            noc.async_read(states, in, 9216, {.page_id = b * rows + i}, {.offset_bytes = b * 9216});
+            if constexpr (requires { states.read(b, i, 0); }) {
+                states.read(b, i, in.get_write_ptr() + b * 9216);
+            } else {
+                noc.async_read(states, in, 9216, {.page_id = b * rows + i}, {.offset_bytes = b * 9216});
+            }
         }
         for (uint32_t j = 0; j < groups * 2; ++j) {
             noc.async_read(queries, in, 9216, {.page_id = j}, {.offset_bytes = (5 + j) * 9216});

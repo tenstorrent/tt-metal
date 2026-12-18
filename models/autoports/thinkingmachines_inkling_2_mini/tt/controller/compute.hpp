@@ -77,6 +77,7 @@ static __attribute__((noinline)) void merge(uint32_t inputs, uint32_t gates, uin
 }
 #endif
 
+template <bool Compact = false>
 inline void compute(unsigned local, unsigned rows, unsigned blocks) {
     DataflowBuffer in(6), result(7), pair(8), x(9), partials(10), out(11), gates(12), tiled(13), low(14), weights(15);
     uint32_t input = 0;
@@ -139,6 +140,12 @@ inline void compute(unsigned local, unsigned rows, unsigned blocks) {
         auto g = gates.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
         merge(input, g, result.get_write_ptr() << 4);
+        if constexpr (Compact) {
+            auto row = reinterpret_cast<float*>(result.get_write_ptr() << 4);
+            for (unsigned j = 0; j < hidden; j += lanes) {
+                bf16_store(reinterpret_cast<uint16_t*>(row) + j, read(row + j));
+            }
+        }
 #endif
         result.push_back(3);
         gates.pop_front(5);

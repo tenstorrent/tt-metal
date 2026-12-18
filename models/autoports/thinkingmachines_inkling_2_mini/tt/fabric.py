@@ -94,13 +94,14 @@ class Fabric:
             config=ttnn.ReaderConfigDescriptor() if reader else ttnn.WriterConfigDescriptor(),
         )
 
-    def program(self, kernels_for_rank, cbs, semaphores):
+    def program(self, kernels_for_rank, cbs, semaphores, *, extra_semaphores=()):
         """Return a mesh program with the caller's CB16/17 and semaphores 0..2."""
         if len(semaphores) != 3:
             raise ValueError("Pass program semaphore descriptors 0..2, fabric adds 3 and 4")
         semaphores = list(semaphores) + [
             ttnn.SemaphoreDescriptor(id=i, core_ranges=PARTICIPANTS, initial_value=0) for i in (3, 4)
         ]
+        semaphores.extend(extra_semaphores)
         pages = (4 * PER_LINK * self.valid_rows * 128 + 4095) // 4096
         cbs = [*cbs, fp32_cb(4, 4), fp32_cb(5, pages, TRANSPORT_SET)]
         program = ttnn.MeshProgramDescriptor()

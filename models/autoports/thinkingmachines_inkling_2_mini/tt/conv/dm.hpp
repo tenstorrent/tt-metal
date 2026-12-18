@@ -33,7 +33,9 @@ inline void convolve(
         }
         auto index = p / 128;
         noc_async_read(
-            pages.get_noc_addr(chunk ? 0 : i, (index & ~15u) * 4), reinterpret_cast<uint32_t>(a->pages[i]), 64);
+            pages.get_noc_addr(chunk ? 0 : i, (index & ~15u) * 4),
+            reinterpret_cast<uint32_t>(a->pages[i]),
+            (index % 16 < 8) ? 32 : 64);
         if (index && !(index % 16) && p % 128 < 3) {
             noc_async_read(
                 pages.get_noc_addr(chunk ? 0 : i, (index - 16) * 4 + 32),
