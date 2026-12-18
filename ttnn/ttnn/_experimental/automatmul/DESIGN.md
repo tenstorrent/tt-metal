@@ -13761,7 +13761,7 @@ POLYGAMMA, HARD / SOFTSHRINK, CLAMP_TSS, THRESHOLD only with parameters: the pro
 parameter set (PARAM_OPS), and another set of the same op takes the dearest measured set. The bitwise and shift ops
 need an integer input (get_defines throws for a float matmul output; tt-metal's unary_chain refuses them there too).
 
-**sin against ttnn.sin.** NAT13_SIN.
+**sin against ttnn.sin (NAT13, QB2 293257, qb2-120-p01t01).** test_sin_vs_ttnn_sin: values uniform in [-r, r] (bf16, r = 1, 10, 30, 100, 1000) through an identity weight (the fp32 Dst holds them exactly), automatmul's fused sin vs ttnn.sin on the same values, against torch (float64). fp32 output: max error 5.96e-8 at every r, the same as ttnn.sin on a float32 tensor (mean 1.9e-9 .. 1.4e-8, equal to tt-metal's at every r); bf16 output: max 1.95e-3, mean 6.4e-4 .. 7.7e-4, the same as ttnn.sin on the bf16 tensor. Parity: the same SFPU code on the same value, so the range reduction does not lose accuracy up to |x| = 1000; the lower PCC GCB4 saw for in-kernel sin at |x| 30-100 is the matmul's own error amplified by sin's slope (a fixed absolute error in x is a large relative one in sin x), not the op.
 
 **Price (first principles, measured per op).** The op holds the math thread: each final subblock's math share grows by
 `tiles x tile + call` (cost2d / cost1d tails: `hw::act_cyc_arg` < 0 marks a math-thread epilogue, `act_math_part` goes
