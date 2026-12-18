@@ -102,8 +102,19 @@ def test_missing_shared_elf_is_an_error(tmp_path):
     """No shared ELF means the shared directory name drifted; it must not drop out of the digest."""
     _build(tmp_path, debug=b"/head")
     (tmp_path / f"shared-{get_chip_architecture()}/elf/brisc.elf").unlink()
-    with pytest.raises(ValueError, match="shared ELF"):
+    with pytest.raises(
+        ValueError, match="shared ELF"
+    ):  # allow-pytest.raises: host-only test
         ulp_affected.build_digest(tmp_path, CELL.build)
+
+
+def test_legacy_shared_dir_is_read(tmp_path):
+    """A base build from before the per-arch name keeps its shared ELF in "shared"."""
+    _build(tmp_path, debug=b"/head")
+    arch_dir = tmp_path / f"shared-{get_chip_architecture()}"
+    new = ulp_affected.build_digest(tmp_path, CELL.build)
+    arch_dir.rename(tmp_path / "shared")
+    assert ulp_affected.build_digest(tmp_path, CELL.build) == new
 
 
 ARCH_ROW = Row(input=F16B, output=F16B, arch=measured_arch(), measured=0)

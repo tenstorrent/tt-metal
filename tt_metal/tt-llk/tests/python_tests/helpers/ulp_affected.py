@@ -107,8 +107,12 @@ def build_digest(root: Path, build: str) -> str | None:
     own = sorted((root / build / "elf").glob("*.elf"))
     if not own:
         return None
-    shared = sorted((root / f"shared-{get_chip_architecture()}" / "elf").glob("*.elf"))
-    if not shared:
+    # Builds made before the per-arch name (the PR check's base build) use "shared".
+    for name in (f"shared-{get_chip_architecture()}", "shared"):
+        shared = sorted((root / name / "elf").glob("*.elf"))
+        if shared:
+            break
+    else:
         raise ValueError(
             f"{root} has no shared ELF under shared-{get_chip_architecture()}: "
             "the directory name has drifted from TestConfig.SHARED_DIR"
