@@ -511,28 +511,42 @@ ALWI void state_update() {
     cb_pop_front(cb_hc, 6);
 }
 
-// One item, in critical-path order.
-ALWI void item() {
+// One item, in critical-path order. Trace (fused programs): 0x640 + 8k + stage end (0 dense, 1 gate, 2 recurrence,
+// 3 output, 4 state update).
+struct NoTrace {
+    ALWI void mark(uint32_t) {}
+};
+template <class Tr>
+ALWI void item(Tr& tr, uint32_t k) {
     {
         DeviceZoneScopedN("gdp-dense");
         dense_stage();
     }
+    tr.mark(0x640 + 8 * k);
     {
         DeviceZoneScopedN("gdp-gate");
         gate_stage();
     }
+    tr.mark(0x641 + 8 * k);
     {
         DeviceZoneScopedN("gdp-recur");
         recurrence_read();
     }
+    tr.mark(0x642 + 8 * k);
     {
         DeviceZoneScopedN("gdp-out");
         output_stage();
     }
+    tr.mark(0x643 + 8 * k);
     {
         DeviceZoneScopedN("gdp-supd");
         state_update();
     }
+    tr.mark(0x644 + 8 * k);
+}
+ALWI void item() {
+    NoTrace t;
+    item(t, 0);
 }
 
 }  // namespace gdp

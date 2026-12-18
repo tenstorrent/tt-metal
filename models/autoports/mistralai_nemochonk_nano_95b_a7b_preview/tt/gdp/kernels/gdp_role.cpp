@@ -179,10 +179,13 @@ void kernel_main() {
 
 #else
 void kernel_main() {
+    ncf::Tracer tr;
+    tr.init(get_named_compile_time_arg_val("trace_addr"));
     compute_kernel_hw_startup(gdp::cb_h, gdp::cb_hc, gdp::cb_c);
     gdp::wait_constants();
+    tr.mark(0x620);
     for (uint32_t it = 0; it < NI; ++it) {
-        gdp::item();
+        gdp::item(tr, it);
     }
 }
 #endif
