@@ -235,9 +235,10 @@ def test_eltwise_binary_reuse_dest_quasar(
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
-        golden_tensor = through_cache(
-            lambda: generate_golden.run(
-                [stimuli_A, stimuli_B],
+
+        def run_golden(images):
+            return generate_golden.run(
+                images,
                 formats.input_format,
                 formats.output_format,
                 # A Float32 input does not name its own register family and the
@@ -254,7 +255,8 @@ def test_eltwise_binary_reuse_dest_quasar(
                 # expected intermediate value beside a packed-output mismatch.
                 dest_out=golden_dest,
             )
-        )
+
+        golden_tensor = through_cache(lambda: run_golden([stimuli_A, stimuli_B]))
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -332,9 +334,15 @@ def test_eltwise_binary_reuse_dest_quasar(
         and formats.input_format in ULP_GATED_INPUT_FORMATS
         else None
     )
-    assert passed_test(
+    passed = passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
-    ), describe_mismatch(
+    )
+    if not passed and not golden_dest:
+        # A golden loaded by --use-stimuli comes without its Dest and chain.
+        # Rerun it on the cached images the device ran, for the report only.
+        stimuli = test_config_kwargs["variant_stimuli"]
+        run_golden([stimuli.buffer_A, stimuli.buffer_B])
+    assert passed, describe_mismatch(
         golden_tensor,
         res_tensor,
         context=(
