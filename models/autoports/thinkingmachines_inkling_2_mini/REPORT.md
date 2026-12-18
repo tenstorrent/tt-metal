@@ -1,4 +1,4 @@
-Current item: bound amplification using reversed FP32 expert sums | started 2026-12-18 19:55:28 UTC | next: collect baseline served replay and quantify precision options | latest B1 32768 DRAM utilization: 47.41% at 6ab2e8aa291 scheduled repeated prefix
+Current item: replay recorded SWE sessions through the served baseline | started 2026-12-18 19:57:06 UTC | next: bound TP4 prefill exchange and design a faster residual path | latest B1 32768 DRAM utilization: 47.74% at 6801132df88 real prefix optimized schedule
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 19:45:16 UTC
+## Run cost at 2026-12-18 19:57:06 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$405.4106 API-equivalent · 761,356,500 tokens
+$426.3251 API-equivalent · 796,657,557 tokens
 
-4.3793 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+4.5765 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 753615200 | 747581366 | 0 | 1421127 | 755036327 | 404.1483 | 20.4705 |
+| gpt-6.3-astra | 788819878 | 782394281 | 0 | 1517506 | 790337384 | 425.0627 | 21.4316 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 759899066 | 753722659 | 0 | 1457434 | 761356500 | 405.4106 | 4.3793 |
+| Total (elapsed) | 795103744 | 788535574 | 0 | 1553813 | 796657557 | 426.3251 | 4.5765 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 294064235 | 291582489 | 0 | 526038 | 294590273 | 157.5285 | 4.3793 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 180160753 | 178748900 | 0 | 365487 | 180526240 | 97.4139 | 4.3636 |
+| main | 306226060 | 303621626 | 0 | 545740 | 306771800 | 164.1137 | 4.5765 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 186838331 | 185282872 | 0 | 387205 | 187225536 | 102.0450 | 4.5698 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 156638329 | 155490488 | 0 | 313678 | 156952007 | 83.9260 | 4.1840 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 163408266 | 162206895 | 0 | 341746 | 163750012 | 88.1636 | 4.3712 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 8908018 | 8762280 | 0 | 24468 | 8932486 | 5.6495 | 0.2105 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.3642 |
-| Total (elapsed) | 759899066 | 753722659 | 0 | 1457434 | 761356500 | 405.4106 | 4.3793 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 18503356 | 18285679 | 0 | 51359 | 18554715 | 11.1100 | 0.4044 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 4.5409 |
+| Total (elapsed) | 795103744 | 788535574 | 0 | 1553813 | 796657557 | 426.3251 | 4.5765 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -144,8 +144,14 @@ $405.4106 API-equivalent · 761,356,500 tokens
 | combine distributed controller and SFPU attention in prefill | 7764025 | 7709424 | 0 | 13034 | 7777059 | 4.0419 | 0.0411 |
 | multicast distributed activation tiles within 24-worker groups | 15535272 | 15470951 | 0 | 19030 | 15554302 | 7.4641 | 0.0620 |
 | isolate full precision K and V convolution history | 14317014 | 14247511 | 0 | 23979 | 14340993 | 7.2142 | 0.0637 |
-| measure Blackhole matmul error on identical BF16 operands | 1157333 | 1146528 | 0 | 4214 | 1161547 | 0.7136 | 0.0027 |
-| Total (elapsed) | 759899066 | 753722659 | 0 | 1457434 | 761356500 | 405.4106 | 4.3793 |
+| measure Blackhole matmul error on identical BF16 operands | 4249790 | 4221450 | 0 | 10035 | 4259825 | 2.3167 | 0.0176 |
+| warm all instrumentation before trace capture | 9337989 | 9223991 | 0 | 17523 | 9355512 | 5.3025 | 0.0433 |
+| fit FP32 raw history beside paired KV in decoder scratch | 10659233 | 10523095 | 0 | 33627 | 10692860 | 6.6434 | 0.0629 |
+| check distributed prompt stages on real history and replay served trajectories | 5697437 | 5643696 | 0 | 18724 | 5716161 | 3.4364 | 0.0368 |
+| measure prefill read and compute gaps on all four ranks | 1748801 | 1733646 | 0 | 4764 | 1753565 | 1.0053 | 0.0121 |
+| bound amplification using reversed FP32 expert sums | 4522421 | 4468975 | 0 | 15692 | 4538113 | 2.8428 | 0.0271 |
+| replay recorded SWE sessions through the served baseline | 146340 | 144590 | 0 | 228 | 146568 | 0.0810 | 0.0000 |
+| Total (elapsed) | 795103744 | 788535574 | 0 | 1553813 | 796657557 | 426.3251 | 4.5765 |
 
 <!-- /measured-costs -->
 
@@ -1385,3 +1391,25 @@ The second table gives measured / DRAM / difference in µs. Last column includes
 ### Sensitivity to routing
 
 At 6801132df88 long 32K continuation (0.0305 device h), FP32 history gave 0.017702 / 0.05591 / 94.95% after a 22.158 s prefill. The 3.44-point loss and increased KL still fail the long check. Exact raw storage improved first-visit K relative L2 from 0.000363 to 0.000263 and V from 0.000156 to 0.000132. At visit 7 the error returned to 0.01014 / 0.01120 and at visit 47 it was 0.22934 / 0.28806. All 461 captured continuation logits matched their original TT replay. Keep the FP32 ring experimental. Next control reverses the order of eight FP32 expert contributions while retaining the same inputs, checkpoint, router, normalization and attention (0.04 h implementation and 0.6 CPU job h estimated). Score against the same frozen goldens throughout.
+
+### Real prefix with resident expert weights and revised decoder scheduling
+
+At 6801132df88 (0.028 device h) against 2643dc0ba64, both TP phases with burst transfer, split rows, short-head and reduction scheduling, context RNE and resident experts saved 0.2265 ms at B1 32K and 3.6359 ms at B16. The projected gain based on the synthetic A/B was 0.129 and 3.659 ms. Another 0.530 ms would meet the B1 read target. Shared first rows and the instrumentation replays were bit-exact. Prompt 128/4096/32768 took 0.12319/2.41860/20.81018 s at 1.60/2.77/2.95% of peak useful FPU. The two suffixes took 1.23365 and 1.40164 s with unchanged expert unions and floors, saving 37.3 and 47.5 ms. Per-part cells below are measured / read floor / gap in µs.
+
+| Batch | Prefix | Step ms | DRAM ms | Utilization |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 10.6243 | 5.0086 | 47.14% |
+| 1 | 4,096 | 11.1520 | 5.1437 | 46.12% |
+| 1 | 32,768 | 11.7348 | 5.6024 | 47.74% |
+| 16 | 128 | 40.2093 | 15.4772 | 38.49% |
+| 16 | 4,096 | 44.4612 | 17.4053 | 39.15% |
+| 16 | 32,768 | 50.8936 | 23.0036 | 45.20% |
+
+| Batch | Prefix | Block mixes + gates + QKV | Attention + O | Two TP sums, conv, barriers | Router + experts | Tail + remaining |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 3252 / 1157 / 2095 | 1699 / 354 / 1344 | 1025 / 6 / 1019 | 3964 / 3041 / 923 | 685 / 450 / 234 |
+| 1 | 4,096 | 3258 / 1157 / 2102 | 2190 / 490 / 1700 | 1047 / 6 / 1042 | 3956 / 3041 / 914 | 700 / 450 / 250 |
+| 1 | 32,768 | 3258 / 1157 / 2101 | 2832 / 948 / 1884 | 1028 / 6 / 1022 | 3948 / 3041 / 907 | 669 / 450 / 219 |
+| 16 | 128 | 8947 / 1157 / 7790 | 3635 / 539 / 3096 | 4092 / 88 / 4005 | 22726 / 13244 / 9483 | 808 / 450 / 358 |
+| 16 | 4,096 | 8937 / 1157 / 7780 | 8269 / 2700 / 5568 | 3998 / 88 / 3911 | 22336 / 13010 / 9326 | 921 / 450 / 470 |
+| 16 | 32,768 | 8929 / 1157 / 7772 | 17511 / 10040 / 7470 | 4008 / 88 / 3920 | 19562 / 11268 / 8294 | 884 / 450 / 434 |
