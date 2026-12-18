@@ -727,8 +727,8 @@ kernel loads Dest as, and `dst` what it converts to.
 
 | `SfpuModel` | What runs |
 |---|---|
-| `Granular`, the default | The tile goes into a `DstBits`, and the op issues the kernel's instructions to a `VectorUnit`: the harness boot, the init, then the loop body once for all `num_faces * 8` passes, each at its own address. The instructions are those the compiler emits for each pair, read from the disassembled kernel |
-| `Simplified` | The same result computed on the Dest values with torch, without Dst cells or LRegs. Faster, and it checks nothing about the instructions. Meant for an op too slow to run instruction by instruction |
+| `Granular`, the default | The tile goes into a `Dst`, and the op issues the kernel's instructions to a `VectorUnit`: the harness boot, the init, then the loop body once for all `num_faces * 8` passes, each at its own address. The instructions are those the compiler emits for each pair, read from the disassembled kernel |
+| `Simplified` | The same result computed on the Dest tile with torch, without a `Dst` or LRegs. Faster, and it checks nothing about the instructions. Meant for an op too slow to run instruction by instruction |
 
 The loop body by branch, as `_calculate_typecast_arith_sfp_rows_` compiles:
 
@@ -739,10 +739,10 @@ The loop body by branch, as `_calculate_typecast_arith_sfp_rows_` compiles:
 | int to float | SFPCAST to fp32, then SFPSTOCHRND to FP16B if that is the destination. |
 | int to int | For a signed source and an unsigned destination, negatives become 0 under SFPGT and SFPMOV. Then an SFPSTOCHRND to an 8-bit destination. A 16-bit destination narrows in the store, which wraps. |
 
-An Int32 source is loaded as two's complement and turned sign-magnitude by
-SFPCAST, and an Int32 result is turned back before the store. A 32-bit Dest
+An Int32 source goes through SFPCAST to sign-magnitude, which saturates
+-2**31, and an Int32 result is turned back before the store. A 32-bit Dest
 stores a Float16_b result as fp32 and an 8-bit result as a whole Int32 word,
-sign-magnitude, which the packer narrows. Every other result is stored in its
+which the packer narrows. Every other result is stored in its
 own format. Run it with `dest_format` set to the format the SFPU loads.
 
 Both models match the Quasar simulator bit for bit on all 132 typecast
