@@ -13,3 +13,7 @@
 | integration prep: device embedding, b|a bf16 (precision), fp32 hyper state, decoder module, commit.sh fix | 09:10 | 10:50 | 2.0 | 1.7 | ~1 h of it lost to a proj_n self-recursion hang (bisect) |
 | subagent: MoE layer half + fp32 hyper | 09:10 | 10:20 | 3.0 | 2.3 | B=1 2.8×, B=32 1.47× floor |
 | subagent: LmHead module, PLE program, fp32 hyper, PLE split | 09:10 | 10:29 | 3.0 | 2.3 | PLE 2.4×; LmHead B=32 found at 1.7 ms (scan) |
+| decoder chain (layers 0–4 incl. QSA), routing-flip diagnosis, config-ring finding, whole-model decode timing | 10:50 | 12:20 | 1.5 | 1.5 | 0.25 h lost to a test bug (positions past capacity) |
+| subagent: GDN HC mix v2 port + packed all-reduce + bank map | 10:50 | 11:50 | 1.5 | 2.3 | GDN −16 µs, AR −4 µs per half |
+| subagent: LM head bound board + PLE mask + WLATE | 10:30 | 12:00 | 2.0 | 1.7+1.2 | LM head B=32 1.7 → 0.76 ms |
+| subagent: QSA races/poisoning, quant study, radix | 11:20 | 12:20 | 2.0 | ~2 | 2 races fixed; outliers = near-ties |
