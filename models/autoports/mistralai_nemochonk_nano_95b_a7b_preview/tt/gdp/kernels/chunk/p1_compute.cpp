@@ -35,6 +35,8 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_k, cb_c, cb_kn);
     cb_wait_front(cb_c, N_CONST);
     for (uint32_t it = 0; it < items; ++it) {
+        {
+        DeviceZoneScopedN("c1-gate");
         // ---- gates: G, Gamma = exp(G), ratn = -exp(G_L - G), GLI = exp(G_L) I; B_j (beta broadcast); Dt
         cb_wait_front(cb_ga, 2);
         cb_wait_front(cb_sel, 4);
@@ -75,6 +77,9 @@ void kernel_main() {
         cb_pop_front(cb_ga, 2);
         cb_pop_front(cb_sel, 4);
 
+        }
+        {
+        DeviceZoneScopedN("c1-norm");
         // ---- K rows normalized, transposed
         cb_wait_front(cb_k, 12);
         l2norm_rows(cb_k, 3, cb_c, cb_tmp, cb_rs, cb_kn, 0);
@@ -85,6 +90,9 @@ void kernel_main() {
         cb_wait_front(cb_b, 3);
         cb_wait_front(cb_g, 4);
 
+        }
+        {
+        DeviceZoneScopedN("c1-gram");
         // ---- P = -N, N[j, j'] = B_j * (Kn_j Kn_j'^T) * Dt * mask(j, j')
         for (uint32_t i0 = 0; i0 < 9; i0 += 3) {
             acq();
@@ -124,8 +132,11 @@ void kernel_main() {
             packn(cb_ta, 0, 3);
             rel();
         }
+        }
         // doubling: P <- P^2, T <- T + T P   (T = (I - P0)^-1 after 6 rounds: 2^7 > 96)
         uint32_t p = cb_pa, pn = cb_pb, t = cb_ta, tn = cb_tb;
+        {
+        DeviceZoneScopedN("c1-dbl");
         for (uint32_t r = 0; r < 6; ++r) {
             cb_wait_front(p, 9);
             mm33(p, p, 0xFF, pn);
@@ -144,6 +155,9 @@ void kernel_main() {
         cb_pop_front(p, 9);
         cb_wait_front(t, 9);
 
+        }
+        {
+        DeviceZoneScopedN("c1-wu");
         // ---- W = T diag(b Gamma) K, U0 = T diag(b) V
         emul_n(cb_b, 3, cb_g, 1, 3, cb_tmp2);  // b_j * Gamma
         cb_wait_front(cb_tmp2, 3);
@@ -187,6 +201,9 @@ void kernel_main() {
         cb_pop_front(cb_v, 6);
         cb_pop_front(cb_k, 12);
 
+        }
+        {
+        DeviceZoneScopedN("c1-ab");
         // ---- K~neg = Kn * ratn, transposed; A = GLI (diag tiles) + K~neg^T W; B = -(K~neg^T U0)
         emul_n(cb_kn, 12, cb_g, 2, 12, cb_kb);  // reuse cb_kb for K~neg
         cb_pop_front(cb_kn, 12);
@@ -232,5 +249,6 @@ void kernel_main() {
         cb_pop_front(cb_g, 4);
         cb_pop_front(cb_b, 3);
         cb_pop_front(cb_d, 1);
+        }
     }
 }
