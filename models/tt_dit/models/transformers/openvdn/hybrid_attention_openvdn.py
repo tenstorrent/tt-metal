@@ -303,7 +303,7 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
             out_dim=out_dim,
             num_links=self.ccl_manager.num_links,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            topology=self.ccl_manager.topology,
+            topology=self.ccl_manager.get_topology(self.sp_mesh_axis),
             cluster_axis=self.sp_mesh_axis,
         )
 
@@ -356,7 +356,7 @@ class OpenVDNHybridAttention(MiniMaxH3Attention):
             num_links=self.ccl_manager.num_links,
             cluster_axis=self.sp_mesh_axis,
             mesh_device=self.mesh_device,
-            topology=self.ccl_manager.topology,
+            topology=self.ccl_manager.get_topology(self.sp_mesh_axis),
             subdevice_id=self.ccl_manager.ccl_sub_device_id,
             ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,
