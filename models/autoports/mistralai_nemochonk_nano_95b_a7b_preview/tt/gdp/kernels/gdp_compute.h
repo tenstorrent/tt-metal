@@ -106,10 +106,15 @@ ALWI void softplus_f0(uint32_t d) {
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_softplus, (APPROX, DST_ACCUM_MODE, 2), d, VectorMode::None, F_ONE,
         F_ONE, F_TWENTY));
 }
+ALWI void rnd_init() { MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {}))); }
+template <VectorMode VM, int ITER = 8>
+ALWI void rnd_only(uint32_t d) {
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gdp_round_tf32<ITER>, d, VM)));
+}
 template <VectorMode VM, int ITER = 8>
 ALWI void rnd_v(uint32_t d) {
-    MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>([]() {})));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::gdp_round_tf32<ITER>, d, VM)));
+    rnd_init();
+    rnd_only<VM, ITER>(d);
 }
 // copies the first 32 values of the tile (face 0, all equal) over the whole tile
 ALWI void bcast_first(uint32_t d) {
@@ -312,9 +317,10 @@ ALWI void recurrence_read(uint32_t k = 0) {
     cp(cb_cb, c_I4, 3);
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(3, 2, 3);
-    rnd_v<VectorMode::R, 2>(0);  // Rraw rows 0..3, D: read through srcA / srcB next
-    rnd_v<VectorMode::R, 2>(1);
-    rnd_v<VectorMode::None, 2>(3);
+    rnd_init();  // Rraw rows 0..3, D: read through srcA / srcB next
+    rnd_only<VectorMode::R, 2>(0);
+    rnd_only<VectorMode::R, 2>(1);
+    rnd_only<VectorMode::None, 2>(3);
     to_pack();
     cb_reserve_back(cb_r, 2);
     pack_reconfig_data_format(cb_r);
@@ -330,8 +336,8 @@ ALWI void recurrence_read(uint32_t k = 0) {
     end();
     cb_pop_front(cb_k4, 4);
 
-    // rr = rsqrt(D J + eps) * qscale_rows (rk by row), rc = rsqrt(J D + eps) * qscale_cols (rk by column);
-    // NA = Graw * rr * rc * Lneg * Br. rr, rc -> cb_t1 (the state update and M2 use them)
+    // rr = rsqrt(D J + eps) (the norms by row), rc = rsqrt(J D + eps) * qscale_cols (rk by column);
+    // NA = Graw * rr * rc * (Lneg * qscale_rows) * Br. rr, rc -> cb_t1 (the state update and M2 use them)
     cb_wait_front(cb_c, 1);
     cb_wait_front(cb_c2, 1);
     begin();
@@ -345,9 +351,6 @@ ALWI void recurrence_read(uint32_t k = 0) {
     rsqrt_tile_init();
     rsqrt_v<VectorMode::R, 2>(0);
     rsqrt_v<VectorMode::None, 2>(1);
-    cp(cb_cf, c_QROW, 2);
-    mul_binary_tile_init();
-    mul_b<VectorMode::R, 2>(0, 2, 0);
     cp(cb_cf, c_QCOL, 2);
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(1, 2, 1);
@@ -355,7 +358,7 @@ ALWI void recurrence_read(uint32_t k = 0) {
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(2, 0, 2);
     mul_b<VectorMode::None, 2>(2, 1, 2);
-    cp(cb_cb, c_LNEG, 3);
+    cp(cb_cf, c_LQ, 3);  // Lneg with row 3 (q) times 128^-0.5
     mul_binary_tile_init();
     mul_b<VectorMode::None, 2>(2, 3, 2);  // G is zero outside rows 0..3 x cols 0..2 now
     cp(cb_gb, gb + 3, 3);

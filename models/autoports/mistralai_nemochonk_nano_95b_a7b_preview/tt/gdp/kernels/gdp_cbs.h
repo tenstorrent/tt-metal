@@ -49,7 +49,7 @@ constexpr uint32_t cb_sn = B + 30;   // fp32 8: new state S^T
 constexpr uint32_t cb_prj = B + 31;  // bf16 25
 
 constexpr uint32_t n_const_bf16 = 14, n_const_fp32 = 4;
-constexpr uint32_t c_QROW = 2, c_QCOL = 3;  // cb_cf: 1 on rows / cols 0..2, 128^-0.5 on row / col 3
+constexpr uint32_t c_LQ = 2, c_QCOL = 3;  // cb_cf: Lneg with row 3 times 128^-0.5; 1 on cols 0..2, 128^-0.5 on col 3
 constexpr uint32_t c_J = 0, c_GM = 1, c_ESEL = 2, c_FSEL = 6, c_ESELT = 8, c_LNEG = 12, c_I4 = 13;
 constexpr uint32_t state_tiles = 8;
 }  // namespace gdp

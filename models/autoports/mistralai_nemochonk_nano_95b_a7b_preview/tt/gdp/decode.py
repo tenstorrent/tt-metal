@@ -75,14 +75,15 @@ def const_tiles_bf16() -> torch.Tensor:
 
 def const_tiles_fp32() -> torch.Tensor:
     """[4*32, 32]: per-row scale after rsqrt (q: 128^-0.5, k: 1, else 0) and per-row add (v rows: 1) (item-tile rows,
-    unused since the norms come from the Gram diagonal); K4 row scale (rows 0..2: 1, row 3 (q): 128^-0.5) and the
-    same by column."""
+    unused since the norms come from the Gram diagonal); Lneg (the strict lower 4x4 of -1) with row 3 (q) times
+    128^-0.5; the K4 scale by column (cols 0..2: 1, col 3 (q): 128^-0.5)."""
     t = torch.zeros(4, 32, 32)
     t[0, 0:4] = K**-0.5
     t[0, 4:16] = 1.0
     t[1, 16:22] = 1.0
-    t[2, 0:3] = 1.0
-    t[2, 3] = K**-0.5
+    for j in range(4):
+        for i in range(j):
+            t[2, j, i] = -1.0 * (K**-0.5 if j == 3 else 1.0)
     t[3, :, 0:3] = 1.0
     t[3, :, 3] = K**-0.5
     return t.reshape(128, 32)
