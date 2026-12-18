@@ -104,6 +104,10 @@ gap is below 3e-3 take the device's ids, and any routing difference on a non-tie
 Both chips' hout are bit-identical. The remaining error is the MoE itself (bf16 xm, bfp8 weights, HiFi2 experts,
 bf16 partials before the all-reduce), not the hyper-state path.
 
+**HC mix rebuilt (job 4):** reducers on row 9, dp over NOC1, GO polling, const multicast. xm ready is now 45.1 us at
+B=1 (was 77.6) and 51.4 us at B=32. The layer half takes 105.7 us at B=1 and 698.9 us at B=32. See docs/HC_MIX.md for the
+stages, the floor and the port instructions. Item 1 below is done in moe_layer.
+
 ## Next steps
 1. HC mix chain (~50 us at B=1): shared with the attention half (hc_mix.hpp, owned elsewhere). Overlapping
    hub_down with the leaders' sums, or putting the down-proj partial sums on more cores, is the biggest win for both
