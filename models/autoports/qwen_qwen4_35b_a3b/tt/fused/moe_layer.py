@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fused MoE decode layer half (kernels/moe_layer.cpp): HC mix (mlp hyper-connection) -> MoE (router, top-8,
+routed + shared experts, TP=2 on the expert intermediate dim) -> 2-chip all-reduce over fabric -> HC combine.
+
+MoeLayer(shared, L, li, B, hin, hout) builds the two parity programs of the layer; run(par) launches one (parity 1 is
+the default: the attention half of a layer uses parity 0, and consecutive all-reduces must alternate).
+See docs/MOE_LAYER.md.
+"""
+import os
+
+import torch
+from tt.fused.common import LayoutAlloc, core, crs, f32_bits
+from tt.fused.gdn_layer import PACK_CACHE, dev
+from tt.fused.pack import balanced_banks, pack_blobs, tiles_of
+
+import ttnn
+from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
+    PerCoreRuntimeArgsDescriptor,
+    UnifiedCompileTimeCoreDescriptor,
+    UnifiedKernelDescriptor,
+)
+
+KSRC = "models/autoports/qwen_qwen4_35b_a3b/kernels/moe_layer.cpp"
+EPS = 1e-6
+HC = list(range(64))
+LEAD = [8 * g + 2 for g in range(8)]  # group leaders: not expert cores (leader CBs + expert CBs do not fit L1)
+MHUB = 109  # HC-mix + all-reduce hub (10, 9)
+RHUB = 108  # MoE routing hub (9, 9)
+HCR = list(range(66))  # rectangle (0,0)-(10,5)
+XFR = list(range(99))  # rectangle (0,0)-(10,8): xm multicast (routers + experts + HC)
+NPA = 39  # per-core DM args before the fabric args
+
+
+def lin(x, y):
+    return y * 11 + x
+
+
+def roles(md, R):
+    """Expert cores (b, r) near bank b's NOC1-optimal worker, all in rows 0..8 (inside the xm multicast rect)."""
+    dram = md.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_1)
+    exp = {}
+    for b in range(8):
+        x0, y0 = dram[b].x, dram[b].y
+        offs = [(0, 0), (1, 0), (0, 1), (1, 1)][:R]
+        if y0 == 8:  # keep row 9 free
+            offs = [(0, 0), (1, 0), (0, -1), (1, -1)][:R]
+        for r, (dx, dy) in enumerate(offs):
+            exp[(b, r)] = (x0 + dx, y0 + dy)
+    assert len(set(exp.values())) == 8 * R
+    assert all(y <= 8 and x in (0, 1, 6, 7) for x, y in exp.values()), exp
+    router = {}
+    for y in range(9):
+        for x in range(2, 6):
+            router[y * 4 + (x - 2)] = (x, y)
+    ex = {lin(*v) for v in exp.values()}
+    rt = {lin(*v) for v in router.values()}
+    assert not (ex & rt) and not (ex & set(LEAD)) and MHUB not in ex | rt and RHUB not in ex | rt
+    return exp, router
+
+
+def _hc_blob_host(L, li):
+    """Per HC core j: wd column tiles (4 streams x 9) then wu row tiles (4 streams x 8), bank-packed (bfp8)."""
+    pa = f"layers.{li}.mlp_hyper_connection."
+    wdT = torch.zeros(8192, 288)
+    wdT[:, :256] = L.raw(pa + "input_mix_weight_down.weight").float().T
+    wdT[:, 256:260] = L.raw(pa + "block_inject_weight.weight").float().T
+    td = tiles_of(wdT)  # [256, 9]
+    tu = tiles_of(L.raw(pa + "input_mix_weight_up.weight").float().T.contiguous())  # [8, 256]
+    hb = []
+    for j in HC:
+        a = [td[s * 64 + j, n] for s in range(4) for n in range(9)]
+        b = [tu[k, s * 64 + j] for s in range(4) for k in range(8)]
+        hb.append(torch.stack(a + b))
+    return pack_blobs(hb, balanced_banks([x.shape[0] for x in hb]))
+
+
+def hc_blob(L, li, md):
+    key = f"L{li}.moe_hc.hw"
+    pt, pm = os.path.join(PACK_CACHE, key + ".tensorbin"), os.path.join(PACK_CACHE, key + ".meta.pt")
+    if os.path.exists(pt) and os.path.exists(pm):
+        host, p0 = ttnn.load_tensor(pt), torch.load(pm)
+    else:
+        os.makedirs(PACK_CACHE, exist_ok=True)
+        w, p0 = _hc_blob_host(L, li)
+        host = ttnn.from_torch(
+            w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(md)
+        )
+        ttnn.dump_tensor(pt + ".tmp.tensorbin", host)
+        os.replace(pt + ".tmp.tensorbin", pt)
+        torch.save(p0, pm)
+    return ttnn.to_device(host, md, memory_config=ttnn.DRAM_MEMORY_CONFIG), p0
+
+
+def layout(EXP, RT, EXPR, R, KB, NBLK):
+    la = LayoutAlloc()
+    for name, fmt, n, cores in [
+        # multicast / remote targets first (same offset on every core of the set). Order matters: a CB goes at the
+        # max top over its cores, so role-private CBs of small roles come last (leaders are never expert cores).
+        ("xm", "bf16", 64, XFR + [MHUB]),
+        ("r", "bf16", 4, HCR + [MHUB]),
+        ("h", "bf16", 8, HCR + [MHUB]),
+        ("inj", "bf16", 4, HCR + [MHUB]),
+        ("hcst", "bf16", 12, HC + [MHUB]),
+        ("cst", "bf16", 33, EXPR + [RHUB]),
+        ("W", "fp32", 9, EXPR + [RHUB]),
+        ("rt", "bf16", 1, EXPR + [RHUB]),
+        # HC mix + partial sum + combine
+        ("pin", "fp32", R, HC),
+        ("x", "bf16", 4, HC),
+        ("nw", "bf16", 4, HC),
+        ("wd", "bfp8", 36, HC),
+        ("wu", "bfp8", 32, HC),
+        ("sq", "fp32", 4, HC),
+        ("ss", "fp32", 1, HC),
+        ("xn", "bf16", 4, HC),
+        ("dp", "fp32", 9, HC),
+        ("g", "bf16", 4, HC),
+        ("bin", "bf16", 1, HC),
+        ("tmp", "bf16", 4, HC),
+        ("yp", "bf16", 1, HC),
+        ("rr", "bf16", 1, HC),
+        ("ys", "fp32", 1, HC),
+        ("yi", "fp32", 4, HC),
+        ("hn", "bf16", 4, HC),
+        # experts
+        ("hx", "bf16", 16, EXP),
+        ("gu", "bfp8", NBLK * 2 * KB, EXP),
+        ("dn", "bfp8", 3 * 64, EXP),
+        ("eh", "bf16", 2, EXP),
+        ("acc", "fp32", 16, EXP),
+        ("po", "fp32", 8, EXP),
+        # routers
+        ("lg", "fp32", 9, RT + [RHUB]),
+        ("tk", "bf16", 8, RT + [RHUB]),
+        ("rq", "fp32", 3, RT),
+        ("wr", "bf16", 16, RT),
+        ("rpo", "fp32", 1, RT),
+        ("tks", "bf16", 1, RT),
+        # leaders, hubs
+        ("ssr", "fp32", 8, LEAD + [MHUB]),
+        ("dpr", "fp32", 72, LEAD + [MHUB]),
+        ("ssl", "fp32", 1, LEAD),
+        ("dl", "fp32", 9, LEAD),
+        ("hs", "fp32", 16, [MHUB]),
+        ("gg", "bf16", 64, [MHUB]),
+        ("sel", "fp32", 1, [RHUB]),
+        ("ws", "fp32", 1, [RHUB]),
+        ("p", "fp32", 1, [RHUB]),
+        ("s", "fp32", 1, [RHUB]),
+        ("fid", "bf16", 1, [RHUB]),
+        ("tok", "bf16", 1, [RHUB]),
+        ("tok2", "bf16", 1, [RHUB]),
+        ("ido", "bf16", 1, [RHUB]),
+    ]:
+        la.add(name, fmt, n, cores)
+    return la
+
+
+def build(md, t, B, p0, par, forced, R=3, KB=16, NBLK=8, DEPTH=1):
+    exp, router = roles(md, R)
+    EXP = sorted(lin(*v) for v in exp.values())
+    RT = sorted(lin(*v) for v in router.values())
+    EXPR = [lin(x, y) for x in (0, 1, 6, 7) for y in range(9)]
+    la = layout(EXP, RT, EXPR, R, KB, NBLK)
+    sems = dict(
+        sem_ss=0,
+        sem_dp=1,
+        sem_r=2,
+        sem_h=3,
+        sem_xf=4,
+        sem_go=5,
+        sem_po=6,  # HC cores
+        sem_xg=6,  # mix hub
+        sem_rp=6,  # MoE hub
+        sem_g=7,  # mix hub
+        sem_tk=7,  # MoE hub
+        sem_rq=7,  # router q = 0 cores
+        sem_wr=8,  # mix hub
+        sem_rl=8,  # expert-column rects (multicast)
+        sem_rw=9,
+        sem_cnt0=10,  # 10, 11
+        sem_crd0=12,  # 12, 13
+    )
+    n_sems = 14
+    named = la.named_args() + list(sems.items()) + [("gu_kb", KB), ("gu_nblk", NBLK), ("gu_depth", DEPTH)]
+    allc = list(range(110))
+    cores = crs([core(i) for i in allc])
+    pall = [md.worker_core_from_logical_core(core(i)) for i in allc]
+
+    def noc(i):
+        return pall[i]
+
+    def ncores_in(p0_, p1_):
+        return sum(p0_.x <= p.x <= p1_.x and p0_.y <= p.y <= p1_.y for p in pall)
+
+    def rect5(a, b):
+        pa, pb = noc(a), noc(b)
+        return [pa.x, pa.y, pb.x, pb.y, ncores_in(pa, pb)]
+
+    rects = rect5(lin(0, 0), lin(1, 8)) + rect5(lin(6, 0), lin(7, 8))
+    assert rects[4] == 18 and rects[9] == 18
+    hcr = rect5(0, 65)
+    xfr = rect5(0, 98)
+    assert hcr[4] == 66 and xfr[4] == 99
+    common = [
+        t["hin"],
+        t["cst"],
+        t["hnw"],
+        t["hw"],
+        t["Wr"],
+        t["Wsgu"],
+        t["Wsd"],
+        t["Wegu"],
+        t["Wed"],
+        t["fid"],
+        t["hout"],
+        t["dbgx"],
+        t["dbgo"],
+        t["ids"],
+        t["lg"],
+        t["ts"],
+    ]
+    common = [x.buffer_address() for x in common]
+    common += [B, int(forced), R, t["rb"].buffer_address() + 2048 * par, t["gsem_addr"][par]]
+    assert len(common) == 21
+    common += hcr + xfr + [noc(MHUB).x, noc(MHUB).y, noc(RHUB).x, noc(RHUB).y] + rects
+    assert len(common) == 45
+    common += rect5(0, 109)
+    for j in range(64):
+        common += [noc(j).x, noc(j).y]
+    assert len(common) == 50 + 128
+    inv_exp = {lin(*v): k for k, v in exp.items()}
+    inv_rt = {lin(*v): k for k, v in router.items()}
+    rt_args, tr_args = [], []
+    for i in allc:
+        lead = noc((i // 8) * 8 + 2) if i < 64 else noc(0)
+        b_, r_ = inv_exp.get(i, (0, 0))
+        ridx = inv_rt.get(i, 0)
+        peers = []
+        for p in range(8):
+            q = noc(lin(*exp[(p, r_)])) if i in inv_exp else noc(0)
+            peers += [q.x, q.y]
+        if i in inv_rt:  # router: peer[0] = the q = 0 core of the same N tile
+            q = noc(lin(2, ridx // 4))
+            peers[0:2] = [q.x, q.y]
+        hct = []
+        for m in range(8):
+            q = noc(b_ + 8 * m)
+            hct += [q.x, q.y]
+        a = [i, lead.x, lead.y, p0[i] if i in HC else 0, ridx, b_, r_] + peers + hct
+        assert len(a) == NPA
+        rt_args.append((core(i), a))
+        tr_args.append((core(i), [ridx, r_]))
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * 64
+    for n_ in ("rq", "lg", "sel", "acc", "pin"):
+        modes[la.ids[n_]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+    role_d = [
+        UnifiedCompileTimeCoreDescriptor("is_hc", crs([core(i) for i in HC]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_leader", crs([core(i) for i in LEAD]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_mhub", crs([core(MHUB)]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_router", crs([core(i) for i in RT]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_hub", crs([core(RHUB)]), 1, 0),
+        UnifiedCompileTimeCoreDescriptor("is_exp", crs([core(i) for i in EXP]), 1, 0),
+    ]
+    mpd = ttnn.MeshProgramDescriptor()
+    for col in range(2):
+        coord, other = ttnn.MeshCoordinate(0, col), ttnn.MeshCoordinate(0, 1 - col)
+        ukd = UnifiedKernelDescriptor(
+            kernel_source=KSRC,
+            core_ranges=cores,
+            ncrisc_named_compile_time_args=named,
+            brisc_named_compile_time_args=named,
+            trisc_named_compile_time_args=named,
+            ncrisc_common_runtime_args=common,
+            brisc_common_runtime_args=common,
+            trisc_common_runtime_args=[f32_bits(EPS), R],
+            trisc_compute_config=cfg,
+            unified_compile_time_core_descriptors=role_d,
+            per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
+                ncrisc_args=rt_args, brisc_args=rt_args, trisc_args=tr_args
+            ),
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
+        )
+        kr = ukd.get_kernel_descriptors()
+        sem_d = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(n_sems)]
+        prog = ttnn.ProgramDescriptor(kernels=kr.kernels, cbs=la.descs, semaphores=sem_d)
+        g = kr.get_group_by_arg("is_mhub", 1)
+        src, dst = md.get_fabric_node_id(coord), md.get_fabric_node_id(other)
+        hc_ = core(MHUB)
+        for kidx, link in ((g.ncrisc_kernel_index, 0), (g.brisc_kernel_index, 1)):
+            args = prog.kernels[kidx].runtime_args[hc_.x][hc_.y]
+            assert len(args) == NPA
+            args.extend([int(dst.mesh_id), int(dst.chip_id)])
+            args.extend(ttnn.setup_fabric_connection(md, src, dst, link, prog, hc_))
+        mpd[ttnn.MeshCoordinateRange(coord, coord)] = prog
+    return mpd, la, dict(exp=exp, router=router, EXP=EXP, RT=RT)
+
+
+def u32_ids(v, md):
+    x = ttnn.from_torch(
+        v.to(torch.int32).reshape(1, 256),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(md),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return ttnn.to_device(x, md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+class MoeLayer:
+    """MoE half of layer li. hin/hout: [32, 8192] bf16 per chip (sharded [64, 8192]).
+    forced_ids: optional [B, 8] int expert ids replacing the device top-8 (debug)."""
+
+    def __init__(self, shared, L, li, B, hin, hout, forced_ids=None, R=3, KB=16, NBLK=8, DEPTH=1):
+        from tt.weights import load_hc, load_moe
+
+        md = shared.md
+        self.md = md
+        hcw = load_hc(L, f"layers.{li}.mlp_hyper_connection.", f"L{li}.mlp_hc")
+        mw = load_moe(L, li)
+        hw, p0 = hc_blob(L, li, md)
+        fid = torch.zeros(256, dtype=torch.int32)
+        if forced_ids is not None:
+            fid[: forced_ids.numel()] = forced_ids.flatten().to(torch.int32)
+        t = dict(
+            hin=hin,
+            cst=shared.cst,
+            hnw=hcw.nw,
+            hw=hw,
+            Wr=mw["Wr"],
+            Wsgu=mw["Wsgu"],
+            Wsd=mw["Wsd"],
+            Wegu=mw["Wegu"],
+            Wed=mw["Wed"],
+            fid=u32_ids(fid, md),
+            hout=hout,
+            dbgx=shared.dbgx,
+            dbgo=shared.dbgo,
+            ids=u32_ids(torch.zeros(256, dtype=torch.int32), md),
+            lg=dev(torch.zeros(32, 288), md, ttnn.float32),
+            ts=shared.ts,
+            rb=shared.rb,
+            gsem_addr=shared.gsem_addr,
+        )
+        self.t = t
+        self.progs = [build(md, t, B, p0, par, forced_ids is not None, R, KB, NBLK, DEPTH) for par in range(2)]
+        self.la, self.roles = self.progs[0][1], self.progs[0][2]
+        self.io = [
+            t[k]
+            for k in (
+                "hin",
+                "cst",
+                "hnw",
+                "hw",
+                "Wr",
+                "Wsgu",
+                "Wsd",
+                "Wegu",
+                "Wed",
+                "fid",
+                "hout",
+                "dbgx",
+                "dbgo",
+                "ids",
+                "lg",
+                "ts",
+                "rb",
+            )
+        ]
+
+    def run(self, par=1):
+        ttnn.generic_op(self.io, self.progs[par][0])

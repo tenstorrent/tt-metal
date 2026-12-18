@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Device test of the fused MoE decode layer half (HC mix -> MoE -> 2-chip all-reduce -> HC combine), one program
+per chip, against torch fp32 with real layer weights.
+Env: B (users), LI (layer, default 0), NREP (timed reruns), FORCED=1 (forced routing = fp32 ids), PAR (default 1)."""
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+import ttnn
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(MODEL, "reference"))
+sys.path.insert(0, MODEL)
+sys.path.insert(0, HERE)
+from test_fused_moe import torch_moe  # noqa: E402
+from tt.fused.common import ts_read  # noqa: E402
+from tt.fused.gdn_layer import GdnShared, dev  # noqa: E402
+from tt.fused.moe_layer import HC, LEAD, MHUB, RHUB, MoeLayer  # noqa: E402
+from tt.weights import WeightLoader  # noqa: E402
+
+EPS = 1e-6
+TICK_US = 1 / 1350.0
+TIE = 3e-3
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+def back(t, md):
+    return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).float()
+
+
+def hc_mix(L, li, h):
+    pa = f"layers.{li}.mlp_hyper_connection."
+    nw = L.raw(pa + "hc_norm.weight").float()
+    wd = L.raw(pa + "input_mix_weight_down.weight").float()
+    winj = L.raw(pa + "block_inject_weight.weight").float()
+    wu = L.raw(pa + "input_mix_weight_up.weight").float()
+    T = h.shape[0]
+    xs = h.view(T, 4, 2048)
+    xn = (xs * torch.rsqrt(xs.pow(2).mean(-1, keepdim=True) + EPS)).reshape(T, 8192) * (1 + nw)
+    g = torch.sigmoid(F.silu(xn @ wd.T / 4) @ wu.T).view(T, 4, 2048)
+    xa = (g * xn.view(T, 4, 2048)).mean(1)
+    inj = 2 * torch.sigmoid(xn @ winj.T / 4)
+    return xa, inj
+
+
+def main():
+    B = int(os.environ.get("B", "1"))
+    li = int(os.environ.get("LI", "0"))
+    nrep = int(os.environ.get("NREP", "5"))
+    par = int(os.environ.get("PAR", "1"))
+    forced = os.environ.get("FORCED", "0") == "1"
+    torch.manual_seed(0)
+    h = torch.zeros(32, 8192)
+    h[:B] = torch.randn(B, 8192) * torch.linspace(0.2, 3.0, 8192)
+    h = h.bfloat16().float()
+
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+    md = ttnn.open_mesh_device(ttnn.MeshShape(1, 2))
+    try:
+        L = WeightLoader(md)
+        xa, inj = hc_mix(L, li, h[:B])
+        y_ref, ids_ref, lg_ref, _ = torch_moe(L, li, xa)
+        hn_ref = (h[:B].view(B, 4, 2048) + y_ref[:, None, :] * inj[:, :, None]).reshape(B, 8192)
+        sh = GdnShared(md)
+        hin = dev(torch.cat([h, h]), md, shard=True)
+        hout = dev(torch.zeros(64, 8192), md, shard=True)
+        fids = None
+        if forced:
+            fids = ids_ref
+        lay = MoeLayer(sh, L, li, B, hin, hout, forced_ids=fids)
+        la, rl = lay.la, lay.roles
+        tops = {
+            "HC": max(la.top[i] for i in HC),
+            "HC+exp": max([la.top[i] for i in rl["EXP"] if i < 64] or [0]),
+            "exp": max(la.top[i] for i in rl["EXP"]),
+            "router": max(la.top[i] for i in rl["RT"]),
+            "leader": max(la.top[i] for i in LEAD),
+            "mix hub": la.top[MHUB],
+            "moe hub": la.top[RHUB],
+        }
+        print(f"CB ids {len(la.ids)}, L1 for CBs per role (KB):", {k: round(v / 1024, 1) for k, v in tops.items()})
+        t = lay.t
+        t0 = time.time()
+        lay.run(par)
+        ttnn.synchronize_device(md)
+        print(f"first run (incl. compile) {time.time()-t0:.1f} s")
+        ts = ts_read(t["ts"], md)
+        bad = la.check(ts[0, :, 0, 192:256])
+        print("CB placement:", "OK" if not bad else f"{len(bad)} mismatches, e.g. {bad[:5]}")
+
+        ho = back(t["hout"], md).view(2, 32, 8192)
+        dx = back(t["dbgx"], md).view(2, 32, 2048)
+        dy = back(t["dbgo"], md).view(2, 32, 2048)
+        ids = ttnn.to_torch(t["ids"], mesh_composer=ttnn.ConcatMeshToTensor(md, dim=0)).view(2, 32, 8)[:, :B].long()
+        ok = True
+        # MoE on the device's own mixed x with the device's routing (isolates the MoE stage)
+        xd = dx[0, :B]
+        y_same, ids_d32, lg_d32, _ = torch_moe(L, li, xd, ids=ids[0])
+        _, ids_fp, lgx, _ = torch_moe(L, li, xd)
+        top = lgx.sort(-1, descending=True).values
+        tie = (top[:, 7] - top[:, 8]) < TIE
+        same_set = torch.tensor([set(ids[0, b].tolist()) == set(ids_fp[b].tolist()) for b in range(B)])
+        n_bad = int((~same_set & ~tie).sum())
+        ysum = dy[0, :B] + dy[1, :B]
+        for c in range(2):
+            px = pcc(dx[c, :B], xa)
+            ph = pcc(ho[c, :B] - h[:B], hn_ref - h[:B])
+            print(
+                f"chip{c}: mixed x pcc {px:.6f} | hyper delta pcc {ph:.6f} maxabs "
+                f"{(ho[c, :B] - hn_ref).abs().max():.4f}"
+            )
+            ok &= px > 0.9999 and ph > 0.999
+        py_same = pcc(ysum, y_same)
+        py_ref = pcc(ysum, y_ref)
+        print(
+            f"moe out (sum of chip partials): pcc vs torch on device x + device routing {py_same:.6f} | "
+            f"vs fp32 golden {py_ref:.6f} | routing: ids equal on both chips {bool((ids[0] == ids[1]).all())}, "
+            f"match fp32 top-8 of device x {int(same_set.sum())}/{B} (near-tie rows {int(tie.sum())}, "
+            f"mismatches on non-tie rows {n_bad}) | vs golden x ids {sum(set(ids[0,b].tolist()) == set(ids_ref[b].tolist()) for b in range(B))}/{B}"
+        )
+        ok &= py_same > 0.999 and n_bad == 0 and bool((ids[0] == ids[1]).all())
+        same = (ho[0, :B] - ho[1, :B]).abs().max().item()
+        print(f"chips identical hyper out: maxabs diff {same}")
+        ok &= same == 0
+        print("PASS" if ok else "FAIL")
+
+        U = len(torch.unique(ids[0]))
+        moe_bytes = 576 * 2048 + (1 + U) * 1536 * 1088
+        hc_bytes = 64 * (68 * 1088 + 8 * 2048) + 12 * 2048 * 64
+        floor = (moe_bytes + hc_bytes) / 512e3
+        print(
+            f"B={B} U={U}: bytes/chip MoE {moe_bytes/1e6:.2f} MB + HC mix {hc_bytes/1e6:.2f} MB -> floor "
+            f"{floor:.1f} us @512 GB/s"
+        )
+        if nrep:
+            t0 = time.time()
+            for i in range(nrep):
+                lay.run(par if i % 2 == 0 else 1 - par)  # alternate parities as in the decoder
+            ttnn.synchronize_device(md)
+            print(f"avg wall {(time.time()-t0)/nrep*1e6:.1f} us (untraced, incl. dispatch)")
+            if nrep % 2 == 0:  # last run had parity 1 - par: run once more for the stamps
+                lay.run(par)
+                ttnn.synchronize_device(md)
+            ts = ts_read(t["ts"], md)
+            EXP, RT = rl["EXP"], rl["RT"]
+            for c in range(2):
+                a = ts[c].astype(np.float64)
+                st = a[:, :, 0]
+                t0c = st[st > 0].min()
+
+                def mx(cs, risc, slot):
+                    v = [a[i, risc, slot] for i in cs if a[i, risc, slot] > 0]
+                    return (max(v) - t0c) * TICK_US if v else float("nan")
+
+                def mn(cs, risc, slot):
+                    v = [a[i, risc, slot] for i in cs if a[i, risc, slot] > 0]
+                    return (min(v) - t0c) * TICK_US if v else float("nan")
+
+                d = dict(
+                    hc_w_in=mx(HC, 0, 1),
+                    go=mx([MHUB], 0, 14),
+                    hc_h=mx(HC, 0, 13),
+                    bin_sent=mx(HC, 1, 1),
+                    xm_mcast=mx([MHUB], 1, 3),
+                    xm_ready=mx(EXP + RT, 0, 20),
+                    router_sent=mx(RT, 1, 20),
+                    hub_lg=mx([RHUB], 0, 21),
+                    topk=mx([RHUB], 1, 22),
+                    ids_mcast=mx([RHUB], 1, 23),
+                    W_mcast=mx([RHUB], 1, 24),
+                    gu_done_min=mn(EXP, 1, 25),
+                    gu_done_max=mx(EXP, 1, 25),
+                    po_sent_max=mx(EXP, 1, 26),
+                    pin_max=mx(HC, 0, 24),
+                    yp_sent=mx(HC, 1, 27),
+                    fabric_done=max(mx([MHUB], 0, 31), mx([MHUB], 1, 30)),
+                    rr_in=mx(HC, 0, 26),
+                    hn_written=mx(HC, 1, 28),
+                    end=(a[:, :, 190].max() - t0c) * TICK_US,
+                )
+                print(f"chip{c} (us): " + " ".join(f"{k}={v:.2f}" for k, v in d.items()))
+                if c == 0:
+                    print(f"  measured {d['end']:.1f} us = {d['end']/floor:.2f}x of the 512 GB/s floor")
+            np.save(os.path.join(MODEL, "logs", f"moe_layer_ts_B{B}.npy"), ts)
+    finally:
+        ttnn.close_mesh_device(md)
+
+
+if __name__ == "__main__":
+    main()
