@@ -176,9 +176,9 @@ L1sChoice l1s_choice(
     }
     // NAT: the native 2D plan against GATHER (above one row tile, for a weight read tile by tile at any M); NAT7 (R8):
     // also wherever GATHER does not fit (M <= 32 included). The conversion route only where neither fits
-    // (NAT7: on tiny tiles only where GATHER has no plan, until the tiny-tile 2D is measured against it; debug hook
-    // TINY2D=all prices both, as Planner::plan)
-    const bool tiny_vs_gather = th == 32 || !p || debug::get_or("TINY2D", "") == "all";
+    // (NAT7: on tiny tiles the 1D / 2D programs are priced beside GATHER (coordinator 2026-12-18, NAT10 QB2 292623:
+    // BANDS 1.80 of tt at 16x32 M 256, the tiny 2D 0.885); debug hook TINY2D=0: only where GATHER has no plan, A / B)
+    const bool tiny_vs_gather = th == 32 || !p || debug::get_or("TINY2D", "") != "0";
     if (!force.has_value() && ov.empty() && (M > 32 || tiles_only || !p) && tiny_vs_gather) {
         if (auto pn = native2d()) {
             if (epi.bias && hw::is_pair(epi.act)) {  // NAT: the 2D plan adds a bias after the call only with SwiGLU

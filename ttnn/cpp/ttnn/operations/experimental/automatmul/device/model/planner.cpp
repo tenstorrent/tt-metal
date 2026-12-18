@@ -413,10 +413,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
                                           : "transpose_a / in0_column_offset / a sub-device: 1D / 2D plans only");
     }
     // NAT7: the 2D program on tt-metal's tiny tiles (8 / 16 rows): planned where BANDS has no plan (M above the band
-    // caps, a weight read tile by tile, nothing fits) or when forced ("2D"); debug hook TINY2D=all also prices it
-    // against BANDS below the caps
+    // caps, a weight read tile by tile, nothing fits) or when forced ("2D"), and beside BANDS by default (TINY2D=0: not)
     const bool tiny = th.has_value() && *th != 32;
-    const bool tiny2d = tiny && tiny2d_ok(*th) && (fnone || (fs && *fs == "2D"));
+    const bool tiny2d = tiny && tiny2d_ok(*th) && (fnone || (fs && (*fs == "2D" || *fs == "1D")));  // (NAT7: 1D too)
     if (tiles_only && tiny && !tiny2d) {
         throw std::invalid_argument("a weight read tile by tile needs 32-row activation tiles");
     }
@@ -593,8 +592,9 @@ std::pair<PlanC, std::vector<PlanC>> Planner::plan(
         auto o = plan_others(M, th, in_l1, out_l1, best);
         cands.insert(cands.end(), o.begin(), o.end());
     }
-    // NAT7: the tiny-tile 2D plan where BANDS has none (or, hook TINY2D=all, beside it)
-    if (tiny2d && (cands.empty() || debug::get_or("TINY2D", "") == "all")) {
+    // NAT7: the tiny-tile 1D / 2D plans beside BANDS (default since 2026-12-18: BANDS ran 1.80 of tt at 16x32 M 256,
+    // the tiny 2D 0.885, NAT10 QB2 292623); debug hook TINY2D=0: only where BANDS has none (A / B)
+    if (tiny2d && (cands.empty() || debug::get_or("TINY2D", "") != "0")) {
         // (the 1D program on tiny tiles too, Mt 1 (one th-row tile) .. 16 th-row tiles, as the 32-row 1D's range)
         for (auto pt : {plan2d(M, in_l1, out_l1, std::nullopt, *th),
                         (one_d || cost1d::enabled()) ? plan1d(M, in_l1, out_l1, std::nullopt, *th) : std::nullopt}) {
