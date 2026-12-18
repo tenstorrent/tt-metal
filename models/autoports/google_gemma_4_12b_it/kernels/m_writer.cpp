@@ -41,11 +41,22 @@ static void wait_sem(uint32_t sem_id, uint32_t count) {
 }
 
 // own partial (CB_PART) -> parts CB of every owner; then make the gathered parts visible to compute
-static uint32_t dbg_parts_addr = 0, dbg_parts_page = 0;  // debug: dump gathered partials (owner 0 only)
+static uint32_t dbg_parts_addr = 0, dbg_parts_page = 0,
+                dbg_sq_page = 64;  // debug: dump gathered partials (owner 0 only)
 
 static void gather_partial(uint32_t parts_cb, uint32_t sem_id) {
     const uint32_t base = get_write_ptr(parts_cb);  // same layout on every M core
     cb_wait_front(CB_PART, 1);
+    if (dbg_parts_addr && own == 1 && dbg_sq_page < 96 + 20) {
+        // debug: owner 1's own partial tile and its CB_SQ contents (8 bf16 tiles = 4 fp32-sized pages) at this gather
+        const InterleavedAddrGen<true> gen = {.bank_base_address = dbg_parts_addr, .page_size = PTB};
+        noc_async_write(get_read_ptr(CB_PART), get_noc_addr(dbg_sq_page, gen), PTB);
+        for (uint32_t i = 0; i < 4; ++i) {
+            noc_async_write(get_read_ptr(CB_SQ) + i * PTB, get_noc_addr(dbg_sq_page + 1 + i, gen), PTB);
+        }
+        noc_async_write_barrier();
+        dbg_sq_page += 5;
+    }
     all_gather(get_read_ptr(CB_PART), base, PTB, sem_id);
     cb_pop_front(CB_PART, 1);
     wait_sem(sem_id, N_OWNERS);
