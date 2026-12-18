@@ -15,7 +15,6 @@ the views' lifetime: only buffers alive at the scan are used, and check() assert
 """
 
 import contextlib
-import os
 
 from loguru import logger
 
@@ -167,18 +166,7 @@ class DeadSpace:
     def relocate(self, t, what=""):
         mc = t.memory_config()
         if mc.buffer_type != ttnn.BufferType.L1 or not mc.is_sharded() or mc.shard_spec is None:
-            if mc.buffer_type == ttnn.BufferType.L1:
-                # (DFLASH_B2_R8_IL_DRAM, name kept from the removed 16-row two-user round: interleaved L1 to DRAM)
-                if os.environ.get("DFLASH_B2_R8_IL_DRAM", "1") == "1":
-                    was = getattr(self, "pause", False)
-                    self.pause = True
-                    try:
-                        d = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
-                    finally:
-                        self.pause = was
-                    ttnn.deallocate(t)
-                    self.kept.append((tuple(t.shape), "interleaved L1 -> DRAM " + what))
-                    return d
+            if mc.buffer_type == ttnn.BufferType.L1:  # (interleaved L1 stays where it is)
                 self.kept.append((tuple(t.shape), "interleaved L1 " + what))
             return t
         cores = frozenset((c.x, c.y) for r in mc.shard_spec.grid.ranges() for c in _cores(r))
