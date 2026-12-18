@@ -10,8 +10,11 @@ from ..tt import ckpt
 from ..tt.common import all_reduce, close_mesh, open_mesh, replicate
 
 
+ROWS = int(__import__("os").environ.get("DBG_ROWS", "96"))
+
+
 def ok(mesh, what):
-    x = ttnn.from_torch(torch.randn(1, 1, 96, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+    x = ttnn.from_torch(torch.randn(1, 1, ROWS, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
                         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0) if False else ttnn.ReplicateTensorToMesh(mesh))
     t = time.time()
     y = all_reduce(x)

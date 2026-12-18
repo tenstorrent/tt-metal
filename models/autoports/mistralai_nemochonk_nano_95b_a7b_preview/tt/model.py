@@ -88,7 +88,9 @@ class NemoChonk:
         """Compute ids[start:] at absolute positions start..len-1 for one sequence (state in `slot`, KV through
         page_table_row). Returns the last position's normed final hidden [1,1,1,D] bf16 (replicated) if want_hidden."""
         T = ids.shape[-1] - start
-        Tp = max(32, math.ceil(T / 32) * 32)
+        # rows padded to a multiple of 32 x chips: ttnn.all_reduce (reduce-scatter + all-gather) over 4 chips hung
+        # with 96 rows (3 tiles, job dbg_allreduce); 128-row multiples split evenly
+        Tp = max(128, math.ceil(T / 128) * 128)
         chunk = torch.zeros(1, Tp, dtype=torch.int32)
         chunk[0, :T] = ids[start:].int()
         idt = ttnn.from_torch(chunk, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
