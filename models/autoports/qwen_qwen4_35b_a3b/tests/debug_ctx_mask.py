@@ -41,7 +41,11 @@ def main():
 
         def sdpa_hook(q, k, v, pt, **kw):
             cap["sdpa"] = (q, k, v, pt, kw)
-            return sd(q, k, v, pt, **kw)
+            o = sd(q, k, v, pt, **kw)
+            cap["o"] = tp.host(o, mesh)[0].float()
+            cap["qh"] = tp.host(q, mesh)[0].float()
+            cap["kh"] = tp.host(k, mesh).float()
+            return o
 
         ttnn.transformer.chunked_scaled_dot_product_attention_ext = sdpa_hook
         res = {}
@@ -85,6 +89,14 @@ def main():
             kw = dict(kw, attn_mask=mask)
             return tp.host(sd(q, k, v, pt, **kw), mesh)[0, :, :T].float()
 
+        print("q fine vs coarse", (f["qh"] - c["qh"]).abs().max().item())
+        print("K cache at fine-run time vs coarse-run time", (f["kh"] - c["kh"]).abs().max().item())
+        print("in-run sdpa out fine vs coarse", (f["o"][:, :T] - c["o"][:, :T]).abs().max().item())
+        print(
+            "in-run sdpa out: nonfinite fine/coarse",
+            int((~torch.isfinite(f["o"])).sum()),
+            int((~torch.isfinite(c["o"])).sum()),
+        )
         o_f = run(ptf, kwf, kwf["attn_mask"])
         o_c = run(ptc, kwc, kwc["attn_mask"])
         mf = f["mask"]
@@ -103,6 +115,12 @@ def main():
         o_cn = run(ptc, kwc, None)
         o_fn = run(ptf, kwf, None)
         print("sdpa fine vs coarse (own masks)", (o_f - o_c).abs().max().item())
+        print(
+            "replay vs in-run: fine",
+            (o_f - f["o"][:, :T]).abs().max().item(),
+            "coarse",
+            (o_c - c["o"][:, :T]).abs().max().item(),
+        )
         print("sdpa fine vs coarse pt + fine mask padded NEG", (o_f - o_cp).abs().max().item())
         print("sdpa no mask: fine pt vs coarse pt", (o_fn - o_cn).abs().max().item())
         print("pt fine", tp.host(ptf, mesh).flatten().tolist())
