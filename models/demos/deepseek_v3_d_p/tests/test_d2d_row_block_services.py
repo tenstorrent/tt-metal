@@ -134,6 +134,8 @@ def test_two_row_block_services_on_whole_meshes(mesh):
         mesh_mapper=_full_mapper(mesh),
     )
     metadata_out = _replicated_u32(mesh, [0] * len(METADATA_WORDS))
+    tokens_topology = tokens_out.tensor_topology()
+    metadata_topology = metadata_out.tensor_topology()
     for service in receivers:
         ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
             service,
@@ -143,6 +145,9 @@ def test_two_row_block_services_on_whole_meshes(mesh):
             extras_out=[],
         )
     ttnn.synchronize_device(mesh)
+    # Each service fills one row block of the destinations, so they keep the topology they were created with.
+    assert tokens_out.tensor_topology() == tokens_topology, tokens_out.tensor_topology()
+    assert metadata_out.tensor_topology() == metadata_topology, metadata_out.tensor_topology()
     got = ttnn.to_torch(tokens_out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(SIDE, SIDE), dims=(2, 3)))
     for dev_md in ttnn.get_device_tensors(metadata_out):
         assert ttnn.to_torch(dev_md).flatten().to(torch.int64).tolist() == METADATA_WORDS

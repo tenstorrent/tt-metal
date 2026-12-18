@@ -329,6 +329,12 @@ TEST_F(MeshTensorTest2x4, CombineDeviceTensors) {
     EXPECT_EQ(partial_device_storage.get_coords()[1], (distributed::MeshCoordinate{0, 2}));
     EXPECT_EQ(partial_device_storage.get_coords()[2], (distributed::MeshCoordinate{1, 0}));
     EXPECT_EQ(partial_device_storage.get_coords()[3], (distributed::MeshCoordinate{1, 2}));
+
+    // The topology names the devices the shards are on.
+    const auto& coords = partial_device_storage.get_coords();
+    EXPECT_EQ(
+        partial_tensor.tensor_topology().mesh_coords(),
+        std::vector<distributed::MeshCoordinate>(coords.begin(), coords.end()));
 }
 
 // This is the mini version of MeshTensorTest2x4.CombineDeviceTensors above.
@@ -417,7 +423,11 @@ TEST_F(MeshTensorTest2x4, CombineOneDeviceTensorTakesTheRequestedShardLabel) {
     auto combined = combine_device_tensors(std::vector<Tensor>{device_tensors[1]}, /*shard_dim=*/3);
 
     EXPECT_EQ(
-        combined.tensor_topology(), tt::tt_metal::TensorTopology::create_sharded_tensor_topology(MeshShape(1), 3));
+        combined.tensor_topology(),
+        tt::tt_metal::TensorTopology(
+            MeshShape(1),
+            {distributed::MeshMapperConfig::Shard{3}},
+            {device_tensors[1].device_storage().get_coords()[0]}));
     EXPECT_EQ(device_tensor.tensor_topology(), label);
 }
 
