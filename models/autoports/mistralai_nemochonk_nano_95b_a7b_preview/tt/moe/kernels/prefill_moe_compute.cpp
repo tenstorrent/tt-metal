@@ -38,6 +38,10 @@ inline void calculate_nemo_moe_act_pf2() {
 }  // namespace ckernel::sfpu
 #endif
 
+#ifndef PF_BLOCK
+#define PF_BLOCK 1  // block matmuls (matmul_block_k); 0 = per-tile matmul_tiles (v2 original)
+#endif
+
 void kernel_main() {
     constexpr uint32_t cb_ctl = get_compile_time_arg_val(0);
     constexpr uint32_t cb_xrm = get_compile_time_arg_val(1);
@@ -81,6 +85,12 @@ void kernel_main() {
             cb_wait_front(cb_w1, 24);
             for (uint32_t m0 = 0; m0 < mt; m0 += DB) {
                 const uint32_t mb = mt - m0 < DB ? mt - m0 : DB;
+#if PF_BLOCK
+                // one block call: rt = mb row tiles x ct = 1 (this unit), 24 k steps (in0 row-major [mb][24])
+                matmul_block_init(cb_x, cb_w1, 1, 1, mb, 24);
+                tile_regs_acquire();
+                matmul_block_k(cb_x, cb_w1, m0 * 24, 0, 0, 1, 1, mb, 24, 24, 1);
+#else
                 matmul_init(cb_x, cb_w1, 1);
                 tile_regs_acquire();
                 for (uint32_t m = 0; m < mb; ++m) {
@@ -88,6 +98,7 @@ void kernel_main() {
                         matmul_tiles(cb_x, cb_w1, (m0 + m) * 24 + k, k, m);
                     }
                 }
+#endif
                 MATH(SFPU_UNARY_INIT(softcap));
                 for (uint32_t m = 0; m < mb; ++m) {
                     MATH((_llk_math_eltwise_unary_sfpu_params_(
@@ -113,6 +124,12 @@ void kernel_main() {
             cb_wait_front(cb_w2, 128);
             for (uint32_t m = 0; m < mt; ++m) {
                 reconfig_data_format(cb_w2, cb_h);
+#if PF_BLOCK
+                // rt = 1 x ct = 4 latent tiles, 32 k steps (in1 row-major [h][4])
+                matmul_block_init(cb_h, cb_w2, 1, 4, 1, 32);
+                tile_regs_acquire();
+                matmul_block_k(cb_h, cb_w2, m * 32, 0, 0, 1, 4, 1, 32, 32, 4);
+#else
                 matmul_init(cb_h, cb_w2, 1);
                 tile_regs_acquire();
                 for (uint32_t nl = 0; nl < 4; ++nl) {
@@ -120,6 +137,7 @@ void kernel_main() {
                         matmul_tiles(cb_h, cb_w2, m * 32 + h, h * 4 + nl, nl);
                     }
                 }
+#endif
                 reconfig_data_format_srcb(cb_h, cb_wt);
                 mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_wt);
                 for (uint32_t nl = 0; nl < 4; ++nl) {
