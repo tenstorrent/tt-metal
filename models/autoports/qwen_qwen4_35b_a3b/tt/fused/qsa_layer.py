@@ -420,6 +420,7 @@ def build(md, t, B, G, p0, ptw, keys_tiles, par=0, adv=0):
                     ("QSA_LDM", os.environ.get("QSA_LDM", "1")),  # selection arrays in BRISC local memory
                     ("QSA_GSEL_HIST", os.environ.get("QSA_GSEL_HIST", "0")),  # ranged histogram (r57: 11 us slower)
                     ("QSA_FOLD_BATCH", os.environ.get("QSA_FOLD_BATCH", "1")),  # leader fold: 4 tiles per DEST batch
+                    ("QSA_TAILLATE", os.environ.get("QSA_TAILLATE", "1")),  # tail core: scan before its cache rmw
                     ("QSA_XNOREAD", os.environ.get("QSA_XNOREAD", "0")),  # bound experiments only (wrong results)
                     ("QSA_XNOCOMP", os.environ.get("QSA_XNOCOMP", "0")),
                     ("QSA_XREAD640", os.environ.get("QSA_XREAD640", "0")),

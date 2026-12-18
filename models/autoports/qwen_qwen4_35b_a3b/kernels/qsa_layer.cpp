@@ -315,6 +315,9 @@ FORCE_INLINE Att att_ctx(uint32_t idx, uint32_t pl) {
 #ifndef QSA_GRP_MCAST
 #define QSA_GRP_MCAST 1
 #endif
+#ifndef QSA_TAILLATE
+#define QSA_TAILLATE 1
+#endif
 #ifndef QSA_GSEL_HIST
 #define QSA_GSEL_HIST 0
 #endif
@@ -834,8 +837,15 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
         const uint32_t pg = p32(pt)[c.tp];
         const uint32_t tr = (c.pos % 64) / 32, r = c.pos % 32;
         const uint32_t vk = DMA("vk"), rb = DMA("rmw");
+#if QSA_TAILLATE
+        (void)pg;
+        (void)tr;
+        (void)r;
+        (void)rb;
+#else
         // V row
         rmw_row(CA(A_VC), pg * 16 + tr * 8, 8, r, rb, vk, true);
+#endif
         // raw-key slot pos % 4 (bf16), written back as the whole 1 KB row
         const uint32_t rr = DMA("rawrow");
         const uint32_t s = c.pos & 3;
@@ -859,6 +869,11 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
             }
             cb_push_back(cb_raw4, 4);
         }
+#if QSA_TAILLATE
+    }
+    // indexer scan before the tail core's K / V / compressed-key read-modify-writes (QSA_TAILLATE): the scan of the
+    // tail page gets this step's compressed key patched into its buffer from cb_cn (same bytes the rmw writes)
+#else
         // K row (normed + roped by TRISC, bf16 row 0)
         cb_wait_front(cb_kn, 8);
         rmw_row(CA(A_KC), pg * 16 + tr * 8, 8, r, rb, get_read_ptr(cb_kn), false);
@@ -872,6 +887,7 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
         flag_set(SEM_FTAIL);
         stamp<cb_ts>(23);
     }
+#endif
     // indexer scan: owned pages in pairs (4 tiles per pair; page A -> rows 0..15, page B -> rows 16..31)
     if (c.sparse) {
         const InterleavedAddrGenFast<true> gc{
@@ -893,10 +909,45 @@ FORCE_INLINE void att_ncrisc(uint32_t idx) {
                 }
             }
             noc_async_read_barrier();
+            if (QSA_TAILLATE && c.tail && c.comp) {
+                const uint32_t kt = (c.tp - c.j) / c.G;  // local index of the tail page
+                if (kt / 2 >= q0 && kt / 2 < q0 + nq) {
+                    cb_wait_front(cb_cn, 4);
+                    const uint32_t cn = get_read_ptr(cb_cn), ro = qsa::row_off16(16 * (kt % 2) + (c.nb - 1) % 16);
+                    for (uint32_t d = 0; d < 4; d++) {
+                        const uint32_t dst = w + ((kt / 2 - q0) * 4 + d) * 2048 + ro;
+                        for (uint32_t b = 0; b < 32; b += 4) {
+                            p32(dst + b)[0] = p32(cn + d * 2048 + b)[0];
+                            p32(dst + 512 + b)[0] = p32(cn + d * 2048 + 512 + b)[0];
+                        }
+                    }
+                }
+            }
             cb_push_back(cb_c, 4 * nq);
         }
         stamp<cb_ts>(24);
     }
+#if QSA_TAILLATE
+    if (c.tail) {
+        const uint32_t pg = p32(pt)[c.tp];
+        const uint32_t tr = (c.pos % 64) / 32, r = c.pos % 32;
+        const uint32_t vk = DMA("vk"), rb = DMA("rmw");
+        // V row
+        rmw_row(CA(A_VC), pg * 16 + tr * 8, 8, r, rb, vk, true);
+        // K row (normed + roped by TRISC, bf16 row 0)
+        cb_wait_front(cb_kn, 8);
+        rmw_row(CA(A_KC), pg * 16 + tr * 8, 8, r, rb, get_read_ptr(cb_kn), false);
+        cb_pop_front(cb_kn, 8);
+        if (c.comp) {
+            cb_wait_front(cb_cn, 4);
+            rmw_row(CA(A_CC), pg * 4, 4, (c.nb - 1) % 16, rb, get_read_ptr(cb_cn), false);
+            cb_pop_front(cb_cn, 4);
+        }
+        noc_async_write_barrier();
+        flag_set(SEM_FTAIL);
+        stamp<cb_ts>(23);
+    }
+#endif
     // selection (BRISC) -> K chunks + bias
     flag_wait(SEM_FSEL);
     stamp<cb_ts>(25);
