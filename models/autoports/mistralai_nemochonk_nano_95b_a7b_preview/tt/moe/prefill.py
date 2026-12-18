@@ -300,6 +300,8 @@ def moe_prefill_v1(w: MoEWeights, g, u, return_debug=False):
 
 # ===================================================================================== v2: routing on device, no plan
 MT2 = 6  # row tiles per chunk (192 rows); L1 ~1.1 MB at T = 8192
+PLAN_MAXI = 30  # work items per core at most (prefill_moe_reader.cpp plan)
+PLAN_A = int(os.environ.get("NEMO_MOE_PLAN_A", "6"))  # item cost = max(A, row tiles) + 1: the weight read in row tiles
 
 
 def _tacc(t):
@@ -379,9 +381,13 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     tb = L.tile_bytes(w.fmt)
     wdt = ttnn.bfloat8_b if w.fmt == "bfp8" else ttnn.bfloat4_b
     crs = merged_crs(cores)
-    (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM) = range(10)
+    (CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, CB_CNT, CB_X2, CB_H2, CB_YRM, CB_PLAN) = range(11)
     list_cap = T
     capr = router_layout(T, G)[0]
+    # load-balanced plan (prefill_moe_reader.cpp PF_PLAN): [G][16] totals | [G][TE] table | items scratch
+    max_items = L.E + math.ceil((L.TOPK * T / 32 + L.E) / MT2) + 1
+    TE = 1 + 2 * PLAN_MAXI
+    plan_bytes = G * 64 + G * TE * 4 + max_items * 8
     cbs = [
         _cbd(crs, CB_LIST, ttnn.uint32, 64 + MT2 * 32 * 8, 2),  # one page per chunk
         _cbd(crs, CB_CTL, ttnn.uint32, 16, 2),
@@ -393,12 +399,17 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
         _cbd(crs, CB_X2, ttnn.bfloat16, 2048, MT2 * L.K_TILES, [32, 32]),
         _cbd(crs, CB_H2, ttnn.bfloat16, 2048, MT2 * L.H_TILES, [32, 32]),
         _cbd(crs, CB_YRM, ttnn.bfloat16, 32 * 128 * 2, 2, [32, 32]),
+        _cbd(crs, CB_PLAN, ttnn.uint32, (plan_bytes + 31) // 32 * 32, 1),
     ]
+    SEM_IN, SEM_PLAN = 0, 1
+    xy = [w.mesh.worker_core_from_logical_core(c) for c in cores]
+    packed = [p.x | (p.y << 16) for p in xy]
     rr, cr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for gi, c in enumerate(cores):
         e_lo, e_hi = gi * L.E // G, (gi + 1) * L.E // G
         rr[c.x][c.y] = [bcnt.buffer_address(), blist.buffer_address(), x_rm.buffer_address(),
-                        w.experts.buffer_address(), L.expert_stride(w.fmt), n_rc, gi, e_lo, e_hi, dbg_addr]
+                        w.experts.buffer_address(), L.expert_stride(w.fmt), n_rc, gi, e_lo, e_hi, dbg_addr,
+                        PLAN_A, xy[0].x, xy[0].y, SEM_IN, SEM_PLAN] + (packed if gi == 0 else [])
         cr[c.x][c.y] = []
         wr[c.x][c.y] = [ys.buffer_address(), T, e_hi - e_lo]
     fid = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
@@ -406,7 +417,7 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
     kernels = [
         ttnn.KernelDescriptor(kernel_source=str(KDIR / "prefill_moe_reader.cpp"), core_ranges=crs,
                               compile_time_args=[CB_LIST, CB_CTL, CB_XRM, CB_WT, CB_W1, CB_W2, tb, MT2, list_cap, G,
-                                                 CB_CNT, capr] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
+                                                 CB_CNT, capr, CB_PLAN, TE] + _tacc(bcnt) + _tacc(blist) + _tacc(x_rm),
                               runtime_args=rr,
                               config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1,
                                                                        noc=ttnn.NOC.NOC_1)),
@@ -419,7 +430,9 @@ def experts_program(w: MoEWeights, bcnt, blist, x_rm, ys, T, n_rc, cores, dbg_ad
                               runtime_args=cr,
                               config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)),
     ]
-    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    sems = [ttnn.SemaphoreDescriptor(id=SEM_IN, core_ranges=crs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=SEM_PLAN, core_ranges=crs, initial_value=0)]
+    return ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
 
 
 PROF = None  # set to {} to get per-stage host times (synchronizes between stages; for tests only)

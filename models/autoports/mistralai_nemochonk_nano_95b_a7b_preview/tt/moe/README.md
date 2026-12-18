@@ -306,6 +306,32 @@ History at T=8192: 13.93 ms (first v2) -> 13.47 (router rows split + balanced ex
 rel 6.73e-3, gain 1.0016 either way). Tried and rejected: experts at LoFi (routed rel 1.06e-2 instead of 5.3e-3, no
 speedup: 3.07 / 7.25 ms); shared expert with bf16 DEST accumulation (rel 2.2e-2, gain 1.006, no speedup).
 
+### Prefill floors per part at T=8192, per chip
+
+Per chip: 110 Tensix cores at 950 MHz (measured AICLK under full-grid matmul), 32x32x32 tile-matmul = 16 / 32 / 64
+cycles at LoFi / HiFi2 / HiFi4; DRAM 512 GB/s. Floor = max(FPU, DRAM) of the part's own work; "whole model" is the
+synchronized per-stage time inside the bench (`NEMO_MOE_PROF=sync`, `tests/bench_prefill 8192`, random token ids, mean
+over the 28 MoE blocks), "standalone" is `tests/test_moe_prefill.py` (random u, g).
+
+| part | work per chip | FPU floor | DRAM floor | floor | standalone | whole model |
+|---|---|---|---|---|---|---|
+| gate logits (3072 -> 128, HiFi4) + all-gather | 98k tiles; u 50 MB | 0.060 | 0.098 | 0.10 | 0.50 | 0.49 |
+| latent x (3072 -> 192, HiFi4) + all-gather | 147k tiles; u 50 MB | 0.090 | 0.098 | 0.10 | 0.56 | 0.52 |
+| top-k + buckets | sigmoid + top-10 of 512 per token; logits 17 MB | - | 0.03 | ~0.05 | 1.28 | 1.24 |
+| routed experts (HiFi2; LoFi exact with 1+6-rounded activations) | 3.9M tiles (+ padding); weights 503 x 1.67 MB = 0.84 GB; x gather + y scatter 0.25 GB | 1.21 (LoFi 0.60) | 2.13 | 2.13 | 7.36 | 17.63 |
+| slot sum | read 126 MB, write 25 MB | - | 0.29 | 0.29 | 0.93 | 0.82 |
+| all-reduce latent (fp32, 25 MB) | fabric | - | - | (fabric) | 0.50 | 0.48 |
+| norm + up (192 -> 3072, HiFi4) | 147k tiles; acc 25 MB + out 50 MB | 0.090 | 0.15 | 0.15 | 0.57 | 0.55 |
+| shared expert (3072 -> 1024 -> 3072, HiFi4) | 1.57M tiles; g 50 MB | 0.96 | 0.15 | 0.96 | 1.73 | 1.71 |
+| add | 3 x 50 MB | - | 0.29 | 0.29 | 0.41 | 0.40 |
+| total | | | | ~4.1 + fabric | 11.87 | 23.85 |
+
+The whole-model MoE is slower than the standalone one only in the routed experts (17.6 vs 7.4 ms; every other part
+matches within 0.1 ms): real hidden states route unevenly, and the experts kernel gives each core a fixed range of
+experts and re-reads an expert's weights for every chunk of <= 6 row tiles, so hot experts cost both a long core and
+extra weight traffic. The fixes below target that (load-balanced work items, fewer weight re-reads, block matmuls).
+Gate and down read u twice and all-gather separately: one fused linear (3072 -> 320 per chip) would save one u read.
+
 Floors per chip: routed expert weights of the touched experts (379 / 480 / 503 of 512) at 512 GB/s = 1.24 / 1.57 /
 1.64 ms; FPU at T=8192 (HiFi2 experts 258 GFLOP + HiFi4 shared 103 GFLOP) ~1.6 ms. Before the slot-sum kernel the
 ttnn slot sum (to_layout + typecast + sum) cost 12.8 ms at T=8192.

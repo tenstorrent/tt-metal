@@ -31,7 +31,13 @@ void kernel_main() {
     constexpr uint32_t G = get_compile_time_arg_val(9);
     constexpr uint32_t cb_cnt = get_compile_time_arg_val(10);
     constexpr uint32_t CAPR = get_compile_time_arg_val(11);  // max entries of one router bucket page
-    constexpr auto ca = TensorAccessorArgs<12>();
+#ifndef PF_PLAN
+#define PF_PLAN 1
+#endif
+    constexpr uint32_t cb_plan = get_compile_time_arg_val(12);  // plan landing: [G][16] totals | [G][TE] table | items
+    constexpr uint32_t TE = get_compile_time_arg_val(13);       // table words per core (1 + 2 * MAXI)
+    constexpr uint32_t MAXI = (TE - 1) / 2;
+    constexpr auto ca = TensorAccessorArgs<14>();
     constexpr auto la = TensorAccessorArgs<ca.next_compile_time_args_offset()>();
     constexpr auto xa = TensorAccessorArgs<la.next_compile_time_args_offset()>();
     constexpr uint32_t unit_bytes = 48 * tb;
@@ -57,6 +63,139 @@ void kernel_main() {
     const uint32_t t_start = wall();
     uint32_t t0 = t_start;
 
+#if PF_PLAN
+    // ---- load-balanced work items (one plan for all cores, built on core 0):
+    // 1. core g sums the counts of its expert group over the router ranges -> core 0's plan_in[g] (16 words) + sem_in
+    // 2. core 0: items = experts split into <= MT_MAX row-tile chunks (even parts), cost = max(A, rt) + 1 row tiles;
+    //    LPT (largest first onto the least loaded core, binary heap); table[g] = {n, (e | r0 << 16, rows) x n};
+    //    + sem_plan on every core
+    // 3. every core reads its table entry
+    cb_reserve_back(cb_cnt, 1);
+    const uint32_t cnt_l1 = get_write_ptr(cb_cnt);
+    auto* cnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1);
+    const uint32_t plan_l1 = get_write_ptr(cb_plan);
+    auto* plan_in = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1);              // [G][16] totals
+    auto* table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1 + G * 64);       // [G][TE words]
+    auto* items = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plan_l1 + G * 64 + G * TE * 4);  // scratch
+    const uint32_t c0x = get_arg_val<uint32_t>(11), c0y = get_arg_val<uint32_t>(12);
+    const uint32_t sem_in = get_semaphore(get_arg_val<uint32_t>(13));
+    const uint32_t sem_plan = get_semaphore(get_arg_val<uint32_t>(14));
+    const uint32_t A = get_arg_val<uint32_t>(10);
+    {
+        for (uint32_t rc = 0; rc < n_rc; ++rc) {
+            noc_async_read(bcnt.get_noc_addr(rc, g * 64), cnt_l1 + rc * 64, 64);
+        }
+        noc_async_read_barrier();
+        uint32_t tot[16];
+        for (uint32_t k = 0; k < 16; ++k) {
+            uint32_t v = 0;
+            for (uint32_t rc = 0; rc < n_rc; ++rc) {
+                v += cnt[rc * 16 + k];
+            }
+            tot[k] = v;
+        }
+        auto* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
+        for (uint32_t k = 0; k < 16; ++k) {
+            o[k] = tot[k];
+        }
+        noc_async_write(cnt_l1 + n_rc * 64, get_noc_addr(c0x, c0y, plan_l1 + g * 64), 64);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(c0x, c0y, sem_in), 1);
+        noc_async_atomic_barrier();
+    }
+    if (g == 0) {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_in), G);
+        invalidate_l1_cache();
+        // items, bucketed by cost (descending pass below)
+        constexpr uint32_t CMAX = 64;
+        uint32_t nb_cost[CMAX];
+        for (uint32_t c = 0; c < CMAX; ++c) {
+            nb_cost[c] = 0;
+        }
+        uint32_t ni = 0;
+        for (uint32_t e = 0; e < E; ++e) {
+            const uint32_t ge = ((e + 1) * G + E - 1) / E - 1;
+            const uint32_t n = plan_in[ge * 16 + (e - ge * E / G)];
+            if (n == 0) {
+                continue;
+            }
+            const uint32_t rt = (n + 31) / 32;
+            const uint32_t parts = (rt + MT_MAX - 1) / MT_MAX;
+            const uint32_t base = rt / parts, rem = rt % parts;
+            uint32_t a0 = 0;
+            for (uint32_t p = 0; p < parts; ++p) {
+                const uint32_t len = base + (p < rem ? 1 : 0);
+                const uint32_t r0 = a0 * 32;
+                const uint32_t r1 = (a0 + len) * 32 < n ? (a0 + len) * 32 : n;
+                uint32_t cost = (len > A ? len : A) + 1;
+                cost = cost < CMAX ? cost : CMAX - 1;
+                items[2 * ni] = e | (r0 << 16);
+                items[2 * ni + 1] = (r1 - r0) | (cost << 24);
+                ++ni;
+                ++nb_cost[cost];
+                a0 += len;
+            }
+        }
+        // binary min-heap of (load << 8 | core) over the G cores
+        uint32_t heap[G];
+        for (uint32_t c = 0; c < G; ++c) {
+            heap[c] = c;  // load 0
+            table[c * TE] = 0;
+        }
+        for (uint32_t c = CMAX; c-- > 0;) {
+            if (nb_cost[c] == 0) {
+                continue;
+            }
+            for (uint32_t i = 0; i < ni; ++i) {
+                if ((items[2 * i + 1] >> 24) != c) {
+                    continue;
+                }
+                const uint32_t core = heap[0] & 0xFF;
+                volatile tt_l1_ptr uint32_t* ent = table + core * TE;
+                const uint32_t k = ent[0];
+                ent[1 + 2 * k] = items[2 * i];
+                ent[2 + 2 * k] = items[2 * i + 1] & 0xFFFFFF;
+                ent[0] = k + 1;
+                uint32_t load = (heap[0] >> 8) + c;
+                if (k + 1 == MAXI) {
+                    load = 0xFFFFFF;  // full
+                }
+                heap[0] = (load << 8) | core;
+                // sift down
+                uint32_t j = 0;
+                while (true) {
+                    const uint32_t l = 2 * j + 1, r = l + 1;
+                    uint32_t m = j;
+                    if (l < G && heap[l] < heap[m]) {
+                        m = l;
+                    }
+                    if (r < G && heap[r] < heap[m]) {
+                        m = r;
+                    }
+                    if (m == j) {
+                        break;
+                    }
+                    const uint32_t t = heap[j];
+                    heap[j] = heap[m];
+                    heap[m] = t;
+                    j = m;
+                }
+            }
+        }
+        // release every core (core coords from the args)
+        for (uint32_t c = 1; c < G; ++c) {
+            const uint32_t xy = get_arg_val<uint32_t>(15 + c);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem_plan), 1);
+        }
+        noc_async_atomic_barrier();
+    } else {
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_plan), 1);
+        noc_async_read(get_noc_addr(c0x, c0y, plan_l1 + G * 64 + g * TE * 4), plan_l1 + G * 64 + g * TE * 4, TE * 4);
+        noc_async_read_barrier();
+    }
+    volatile tt_l1_ptr uint32_t* myplan = table + g * TE;
+    const uint32_t ne = myplan[0];
+#else
     // touched experts: OR of the router ranges' bitmaps (16 words after the G*16 count words of each counts page);
     // core g takes touched experts [g*nt/G, (g+1)*nt/G) in id order (balanced by expert count)
     cb_reserve_back(cb_cnt, 1);
@@ -93,6 +232,7 @@ void kernel_main() {
             }
         }
     }
+#endif
     tk[0] = wall() - t0;
 
     // W1 ring: local write pointer (units are issued before they are pushed)
@@ -104,9 +244,18 @@ void kernel_main() {
     // private scratch after the counts: aligned bucket landing area (CAPR entries), then the expert's full list
     auto* scr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_l1 + n_rc * 64);
     auto* full = scr + 2 * CAPR * LB;
+    uint32_t last_e = 0xFFFFFFFF, n = 0;
     for (uint32_t q = 0; q < ne; ++q) {
+#if PF_PLAN
+        const uint32_t e = myplan[1 + 2 * q] & 0xFFFF;
+        const uint32_t i_r0 = myplan[1 + 2 * q] >> 16;
+        const uint32_t i_rows = myplan[2 + 2 * q];
+#else
         const uint32_t e = mine[q];
+#endif
         t0 = wall();
+        if (e != last_e) {
+        last_e = e;
         // e's count in every router range: the 64 B block of its group (16 count words), k = slot in the group
         const uint32_t ge = ((e + 1) * G + E - 1) / E - 1;
         const uint32_t k = e - ge * E / G;
@@ -118,7 +267,7 @@ void kernel_main() {
         for (uint32_t rc = 0; rc < n_rc; ++rc) {
             tot += cnt[rc * 16 + k];
         }
-        const uint32_t n = tot < LIST_CAP ? tot : LIST_CAP;  // host sizes LIST_CAP >= T
+        n = tot < LIST_CAP ? tot : LIST_CAP;  // host sizes LIST_CAP >= T
         if (n == 0) {
             continue;
         }
@@ -144,13 +293,19 @@ void kernel_main() {
                 at += cs[b];
             }
         }
-        tk[1] += wall() - t0;
         tk[10] += 1;
-        tk[9] += n;
+        }  // list gathered
+        tk[1] += wall() - t0;
+#if PF_PLAN
+        const uint32_t c_lo = i_r0, c_hi = i_r0 + i_rows;
+#else
+        const uint32_t c_lo = 0, c_hi = n;
+#endif
+        tk[9] += c_hi - c_lo;
         const uint32_t ebase = w_addr + e * expert_stride;
-        for (uint32_t r0 = 0; r0 < n; r0 += MT_MAX * 32) {
+        for (uint32_t r0 = c_lo; r0 < c_hi; r0 += MT_MAX * 32) {
             t0 = wall();
-            const uint32_t rows = (n - r0) < MT_MAX * 32 ? (n - r0) : MT_MAX * 32;
+            const uint32_t rows = (c_hi - r0) < MT_MAX * 32 ? (c_hi - r0) : MT_MAX * 32;
             const uint32_t mt = (rows + 31) / 32;
             tk[8] += 1;
             auto* ent = full + 2 * r0;
