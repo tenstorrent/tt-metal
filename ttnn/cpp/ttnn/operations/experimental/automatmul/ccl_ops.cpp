@@ -33,6 +33,7 @@
 #include "device/automatmul_device_operation.hpp"
 #include "device/ccl/ccl_program.hpp"
 #include "device/ccl/rs_tern.hpp"
+#include <cstdio>
 #include "device/model/clock.hpp"
 #include "device/model/call_path.hpp"  // GCL2: cb_room_from_allocator
 #include "device/model/planner.hpp"
@@ -1211,6 +1212,23 @@ Tensor all_gather_matmul(
             ent->ag = ccl::plan_fused_ag(L, epi, w.kbw, S, ring.geo, cost::geometry(L), out_l1, w.ilv);
         } else {
             ent->program = x32 ? "tt_all_gather" : "AllGather";
+        }
+        if (prim::debug::get_or("CCL_PLAN_LOG", "") == "1") {  // GCL5-FB diagnosis: the AG call's plan (stderr)
+            std::fprintf(stderr, "AMM_CCL_PLAN ag S=%u N=%u path=%s tern=%u s1=%d", S, outN, kind.c_str(), epi.tern,
+                         int(epi.tern_s1));
+            if (ent->ag) {
+                std::fprintf(stderr, " t_amm=%.2f tpp=%u noc=%d t_pkt=%.4f", ent->ag->t_amm, ent->ag->tpp, ent->ag->noc,
+                             ent->ag->t_pkt);
+                for (const auto& ch : ent->ag->chunks) {
+                    const auto& c = ch.cfg;
+                    std::fprintf(stderr, " | ch mt0=%u Mt=%u nt0=%u Nt=%u grid=%lldx%lld pcm=%lld pcn=%lld ibw=%lld sh=%lld "
+                                         "sw=%lld ra=%d t=%.2f budget=%lld",
+                                 ch.mt0, ch.Mt, ch.nt0, ch.Nt, (long long)c.grid_x, (long long)c.grid_y,
+                                 (long long)c.pcm, (long long)c.pcn, (long long)c.ibw, (long long)c.sh, (long long)c.sw,
+                                 int(c.read_ahead), ch.t_us, (long long)c.budget);
+                }
+            }
+            std::fprintf(stderr, "\n");
         }
         w.calls[key] = ent;
     }
