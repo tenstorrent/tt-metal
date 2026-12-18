@@ -38,7 +38,7 @@ from . import layout as L
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 REC = 192  # candidate record bytes (router_stage.hpp CAND_WORDS * 4)
 ROUTE = 128  # route record bytes
-NW = 16  # expert workers (2 per DRAM bank)
+NW = 16  # default expert workers (2 per DRAM bank; 4 per bank = 32 workers also supported)
 NC = 8  # default number of combine cores (24 / NC latent tiles each; any divisor of 24 with S % (24 / NC) == 0)
 W_RING = 2 * 96  # cb_w tiles: 2 experts of 96 bfp8 tiles
 
@@ -213,7 +213,8 @@ class MoEDecode:
         tb32, tb16 = res.tb32, res.tb16
         NCc = len(combine_cores)
         CT = 24 // NCc
-        assert len(router_cores) == B and len(expert_cores) == NW and 24 % NCc == 0 and S % CT == 0, \
+        NWc = len(expert_cores)
+        assert len(router_cores) == B and NWc in (16, 32) and 24 % NCc == 0 and S % CT == 0, \
             "combine cores: a divisor of 24 whose tiles per core do not straddle a chip slice"
         self.NC, self.CT = NCc, CT
         red = res.red
@@ -246,7 +247,7 @@ class MoEDecode:
         cb_p = prog.cb(f"{n}.p", rt_c, f32, LT, tile=T)
         cb_key = prog.cb(f"{n}.key", rt_c, f32, LT, tile=T)
         cb_rscr = prog.cb(f"{n}.rscr", rt_c, u32, 1, page=4096)
-        cb_part = prog.cb(f"{n}.part", ex + cc, f32, NW * RT * CT, tile=T)
+        cb_part = prog.cb(f"{n}.part", ex + cc, f32, NWc * RT * CT, tile=T)
         cb_x = prog.cb(f"{n}.x", ex, bf16, RT * 24, tile=T, tensor=res.t["x"])
         cb_w = prog.cb(f"{n}.w", ex, ttnn.bfloat8_b, W_RING)
         cb_wt = prog.cb(f"{n}.wt", ex, f32, 2 * RT)
@@ -298,14 +299,16 @@ class MoEDecode:
             j = per_bank.get(b, 0)
             per_bank[b] = j + 1
             widx[(c.x, c.y)] = (i, b, j)
-        assert all(v == 2 for v in per_bank.values()) and len(per_bank) == L.BANKS, "2 workers per DRAM bank"
+        PB = NWc // L.BANKS
+        UW = 4 // PB  # units (hidden tiles) per worker
+        assert all(v == PB for v in per_bank.values()) and len(per_bank) == L.BANKS, f"{PB} workers per DRAM bank"
         stride = L.expert_stride(w.fmt)
         ubytes = L.unit_bytes(w.fmt)
         cxy = [noc_xy(mesh, c) for c in cc]
 
         def e_ncrisc(chip, core):
             i, b, j = widx[(core.x, core.y)]
-            return [routes, s_routes, b, w.experts.buffer_address(), 2 * j * ubytes, stride]
+            return [routes, s_routes, b, w.experts.buffer_address(), UW * j * ubytes, stride]
 
         def e_brisc(chip, core):
             i, b, j = widx[(core.x, core.y)]
@@ -316,7 +319,8 @@ class MoEDecode:
 
         prog.add_role(Role(
             f"{n}.expert", f"{KDIR}/moe_expert_role.cpp",
-            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_NC": NCc, "moe_CT": CT, "moe_hifi": int(hifi), "moe_cb_x": cb_x,
+            {"moe_R": R, "moe_RT": RT, "moe_B": B, "moe_NC": NCc, "moe_CT": CT, "moe_hifi": int(hifi), "moe_U": UW,
+             "moe_cb_x": cb_x,
              "moe_cb_w": cb_w,
              "moe_cb_wt": cb_wt, "moe_cb_a": cb_a, "moe_cb_y": cb_y, "moe_cb_ctl": cb_ctl, "moe_cb_scr": cb_escr,
              "moe_w_ring": W_RING},
@@ -341,7 +345,7 @@ class MoEDecode:
 
         prog.add_role(Role(
             f"{n}.combine", f"{KDIR}/moe_combine_role.cpp",
-            {"moe_R": R, "moe_RT": RT, "moe_NW": NW, "moe_CT": CT, "moe_cb_part": cb_part, "moe_cb_out": cb_out},
+            {"moe_R": R, "moe_RT": RT, "moe_NW": NWc, "moe_CT": CT, "moe_cb_part": cb_part, "moe_cb_out": cb_out},
             [Variant(cc)], unpack_fp32_cbs=(cb_part,), dst_full_sync=True,
             per_core={"ncrisc": lambda chip, core: [s_part], "brisc": c_brisc}))
 

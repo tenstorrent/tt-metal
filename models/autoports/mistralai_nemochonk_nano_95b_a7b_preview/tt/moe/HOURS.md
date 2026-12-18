@@ -16,3 +16,7 @@
 | prefill v2 first device runs, API fixes, merged core ranges, gate/down column split | 0.5 | 0.4 | correct on the first run that reached the device |
 | prefill profiling (stage marks, reader phase ticks), slot-sum kernel, shared-expert precision study | 1.0 | 0.8 | slot sum 12.8 -> 0.8 ms at T=8192 |
 | prefill experts reader: chunk list pages, W2 double buffer, batched bucket reads, W1 two in flight | 0.7 | 0.5 | |
+| prefill router rows split over both DM cores; packer L1 accumulation in gate/latent/up/shared linears | 0.4 | 0.4 | shared 3.29 -> 1.73 ms, moe_prefill 13.47 -> 11.87 ms at T=8192 |
+| LoFi/HiFi gate+down precision emulation on captured real u (28 blocks) | 0.4 | 0.4 | basis of the framework's HiFi2 / bf16 gate choice |
+| fused-block decode roles (router / expert / combine / red kernels, role.py, standalone role test) | 3.0 | 3.0 | correct on the first device run |
+| decode role speedups (bbox multicasts, route relay, one-pass SFPU, host-expanded consts, cheap weight-tile fill, 24 combine cores, optional HiFi2) | 1.5 | 1.2 | B=16 956 -> 516 us, B=1 108 -> 73 us (TP=2) |

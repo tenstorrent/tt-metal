@@ -69,6 +69,7 @@ def main():
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--inactive", type=int, default=5, help="token made inactive (pos -1) when B > it; -1 = none")
     ap.add_argument("--hifi", type=int, default=0, help="expert matmuls at HiFi2 (phase-major)")
+    ap.add_argument("--pb", type=int, default=2, help="expert workers per DRAM bank (2 or 4)")
     ap.add_argument("--nc", type=int, default=24, help="combine cores (a divisor of 24)")
     a = ap.parse_args()
     blk = ckpt.blocks()[a.block]
@@ -95,7 +96,7 @@ def main():
 
         w = MR.MoEDecodeWeights(mesh, blk)
         grid = mesh.compute_with_storage_grid_size()
-        placement = dram_bank_cores(mesh, 2)
+        placement = dram_bank_cores(mesh, a.pb)
         taken = {(c.x, c.y) for _, c in placement}
         free = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
         print(f"TP={TP} grid {grid.x}x{grid.y}; expert cores {[(b, c.x, c.y) for b, c in placement]}", flush=True)
