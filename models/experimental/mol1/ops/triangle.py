@@ -15,8 +15,10 @@ import ttnn
 
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    fp32_matmul_accurate,
     get_compute_kernel_config,
     get_layernorm_compute_config,
+    get_layernorm_program_config,
     get_softmax_compute_config,
     make_key_padding_bias_mask,
     make_valid_pair_mask_2d,
@@ -83,6 +85,7 @@ class TriangleMultiplicationOp:
         ln_out_bias: Optional[ttnn.Tensor] = None,
         w_z: ttnn.Tensor,
         w_g: ttnn.Tensor,
+        high_precision: bool = True,
     ) -> None:
         self.c_z = c_z
         self.c_hidden = c_hidden
@@ -100,8 +103,9 @@ class TriangleMultiplicationOp:
         self.w_z = w_z
         self.w_g = w_g
 
-        self.mm_compute_config = get_compute_kernel_config(device, dtype)
+        self.mm_compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
         self.ln_compute_config = get_layernorm_compute_config(device)
+        self.ln_program_config = get_layernorm_program_config(dtype)
         self._mask_cache: dict[tuple[int, int], ttnn.Tensor] = {}
 
     @classmethod
@@ -184,12 +188,13 @@ class TriangleMultiplicationOp:
         effective_valid = n_in if n_valid is None else int(n_valid)
         assert 0 < effective_valid <= n_in, f"Invalid n_valid={effective_valid} for N_in={n_in}"
 
-        # 1. Input LayerNorm (HiFi4 + fp32_dest_acc_en, eps=1e-5).
+        # 1. Input LayerNorm (HiFi4 + fp32_dest_acc_en, eps=1e-5; Welford in FP32).
         z_norm = ttnn.layer_norm(
             z,
             weight=self.ln_in_weight,
             bias=self.ln_in_bias,
             epsilon=self.eps,
+            program_config=self.ln_program_config,
             compute_kernel_config=self.ln_compute_config,
         )
 
@@ -239,7 +244,10 @@ class TriangleMultiplicationOp:
         ttnn.deallocate(a)
         ttnn.deallocate(b)
 
-        p = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
+        if self.dtype == ttnn.float32:
+            p = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+        else:
+            p = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
         ttnn.deallocate(a_perm)
         ttnn.deallocate(b_perm)
 
@@ -252,6 +260,7 @@ class TriangleMultiplicationOp:
             weight=self.ln_out_weight,
             bias=self.ln_out_bias,
             epsilon=self.eps,
+            program_config=self.ln_program_config,
             compute_kernel_config=self.ln_compute_config,
         )
         ttnn.deallocate(x)
@@ -374,6 +383,7 @@ class TriangleAttentionOp:
         w_g: Optional[ttnn.Tensor],
         w_o: ttnn.Tensor,
         default_fp32_chunk_size: int = 32,
+        high_precision: bool = True,
     ) -> None:
         self.c_in = c_in
         self.c_hidden = c_hidden
@@ -393,8 +403,9 @@ class TriangleAttentionOp:
         self.w_g = w_g
         self.w_o = w_o
 
-        self.mm_compute_config = get_compute_kernel_config(device, dtype)
+        self.mm_compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
         self.ln_compute_config = get_layernorm_compute_config(device)
+        self.ln_program_config = get_layernorm_program_config(dtype)
         self.softmax_compute_config = get_softmax_compute_config(device)
         self._key_mask_cache: dict[tuple[int, int, float], ttnn.Tensor] = {}
 
@@ -513,7 +524,7 @@ class TriangleAttentionOp:
             q_scaled = ttnn.multiply(q, self.scale)
             ttnn.deallocate(q)
 
-            scores = ttnn.matmul(q_scaled, k_t, compute_kernel_config=self.mm_compute_config)
+            scores = fp32_matmul_accurate(q_scaled, k_t, device=self.device)
             ttnn.deallocate(q_scaled)
             ttnn.deallocate(k_t)
 
@@ -525,10 +536,11 @@ class TriangleAttentionOp:
                 dim=-1,
                 compute_kernel_config=self.softmax_compute_config,
                 numeric_stable=True,
+                fast_and_approximate_mode=False,
             )
             ttnn.deallocate(scores_biased)
 
-            o_heads = ttnn.matmul(probs, v, compute_kernel_config=self.mm_compute_config)
+            o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)
             ttnn.deallocate(v)
         else:
@@ -614,6 +626,7 @@ class TriangleAttentionOp:
             weight=self.ln_weight,
             bias=self.ln_bias,
             epsilon=self.eps,
+            program_config=self.ln_program_config,
             compute_kernel_config=self.ln_compute_config,
         )
         if not self.starting:

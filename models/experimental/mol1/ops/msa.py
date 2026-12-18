@@ -20,6 +20,7 @@ from .common import (
     make_key_padding_bias_mask,
     minimal_matmul_linear,
     round_up_tile,
+    safe_deallocate,
 )
 from .normalization import MolLayerNorm
 
@@ -80,6 +81,7 @@ class OuterProductMeanOp:
         dtype: ttnn.DataType = ttnn.bfloat16,
         row_chunk_size: int = 64,
         msa_chunk_size: int = 512,
+        high_precision: bool = True,
         layer_norm: Optional[MolLayerNorm] = None,
         w1: Optional[ttnn.Tensor] = None,
         w2: Optional[ttnn.Tensor] = None,
@@ -99,7 +101,7 @@ class OuterProductMeanOp:
         self.row_chunk_size = int(row_chunk_size)
         self.msa_chunk_size = int(msa_chunk_size)
 
-        self.compute_config = get_compute_kernel_config(device, dtype)
+        self.compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
         self.fp32_compute_config = get_compute_kernel_config(device, ttnn.float32)
 
         self.layer_norm = (
@@ -203,7 +205,7 @@ class OuterProductMeanOp:
         if pad_msa > 0 or pad_n > 0:
             mask_2d_pad = ttnn.pad(mask_2d, [(0, pad_msa), (0, pad_n)], value=0.0)
             if owns_mask_2d:
-                ttnn.deallocate(mask_2d)
+                safe_deallocate(mask_2d, mask_2d_pad)
             owns_mask_2d_pad = True
         else:
             mask_2d_pad = mask_2d
@@ -270,8 +272,8 @@ class OuterProductMeanOp:
         if pad_msa > 0 or pad_n > 0:
             a_pad = ttnn.pad(a, [(0, pad_msa), (0, pad_n), (0, 0)], value=0.0)
             b_pad = ttnn.pad(b, [(0, pad_msa), (0, pad_n), (0, 0)], value=0.0)
-            ttnn.deallocate(a)
-            ttnn.deallocate(b)
+            safe_deallocate(a, a_pad)
+            safe_deallocate(b, b_pad)
             a, b = a_pad, b_pad
 
         # 3. Apply explicit MSA mask (if provided) and prepare normalization factor.
@@ -471,6 +473,7 @@ class MSAPairWeightedAveragingOp:
         *,
         dtype: ttnn.DataType = ttnn.bfloat16,
         msa_chunk_size: int = 128,
+        high_precision: bool = True,
         layernorm_m: Optional[MolLayerNorm] = None,
         layernorm_z: Optional[MolLayerNorm] = None,
         w_mv: Optional[ttnn.Tensor] = None,
@@ -490,7 +493,7 @@ class MSAPairWeightedAveragingOp:
         self.msa_pad_align = max(1, TILE_SIZE // math.gcd(TILE_SIZE, self.c))
         self.msa_chunk_size = round_up_tile(int(msa_chunk_size), align=self.msa_pad_align)
 
-        self.compute_config = get_compute_kernel_config(device, dtype)
+        self.compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
         self.softmax_compute_config = get_softmax_compute_config(device)
         self._sigmoid_activation = ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)
 
@@ -556,7 +559,7 @@ class MSAPairWeightedAveragingOp:
         if n_pad > n_res:
             pad_n = n_pad - n_res
             b_hij_pad = ttnn.pad(b_hij, [(0, 0), (0, pad_n), (0, pad_n)], value=0.0)
-            ttnn.deallocate(b_hij)
+            safe_deallocate(b_hij, b_hij_pad)
             key_mask = make_key_padding_bias_mask(
                 n_res,
                 n_pad,
@@ -573,6 +576,7 @@ class MSAPairWeightedAveragingOp:
             dim=-1,
             compute_kernel_config=self.softmax_compute_config,
             numeric_stable=True,
+            fast_and_approximate_mode=False,
         )
         ttnn.deallocate(b_hij)
         return w_hij
@@ -627,7 +631,7 @@ class MSAPairWeightedAveragingOp:
             pad_n = n_pad - n_res
             if pad_m > 0 or pad_n > 0:
                 v_pad = ttnn.pad(v_chunk, [(0, pad_m), (0, pad_n), (0, 0)], value=0.0)
-                ttnn.deallocate(v_chunk)
+                safe_deallocate(v_chunk, v_pad)
                 v_chunk = v_pad
 
             # Reorder [m_len_pad, n_pad, H*c] -> [H, n_pad, m_len_pad*c] via ROW_MAJOR

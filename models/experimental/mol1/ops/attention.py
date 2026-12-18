@@ -15,8 +15,10 @@ import ttnn
 
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    fp32_matmul_accurate,
     get_compute_kernel_config,
     get_layernorm_compute_config,
+    get_layernorm_program_config,
     get_softmax_compute_config,
     make_key_padding_bias_mask,
     minimal_matmul_linear,
@@ -157,6 +159,7 @@ class AttentionPairBiasOp:
         # Output AdaLN-Zero gate (when has_s=True)
         w_a_last: Optional[ttnn.Tensor] = None,
         b_a_last: Optional[ttnn.Tensor] = None,
+        high_precision: bool = True,
     ) -> None:
         self.has_s = has_s
         self.c_a = c_a
@@ -193,8 +196,9 @@ class AttentionPairBiasOp:
         self.w_a_last = w_a_last
         self.b_a_last = b_a_last
 
-        self.mm_compute_config = get_compute_kernel_config(device, dtype)
+        self.mm_compute_config = get_compute_kernel_config(device, dtype, high_precision=high_precision)
         self.ln_compute_config = get_layernorm_compute_config(device)
+        self.ln_program_config = get_layernorm_program_config(dtype)
         self.softmax_compute_config = get_softmax_compute_config(device)
         self._key_mask_cache: dict[tuple[int, int, float], ttnn.Tensor] = {}
 
@@ -344,6 +348,7 @@ class AttentionPairBiasOp:
             weight=self.ln_z_weight,
             bias=self.ln_z_bias,
             epsilon=self.eps_z,
+            program_config=self.ln_program_config,
             compute_kernel_config=self.ln_compute_config,
         )
         bias = minimal_matmul_linear(
@@ -373,6 +378,7 @@ class AttentionPairBiasOp:
             weight=self.ln_a_weight,
             bias=self.ln_a_bias,
             epsilon=self.eps_a,
+            program_config=self.ln_program_config,
             compute_kernel_config=self.ln_compute_config,
         )
         if not self.has_s:
@@ -384,6 +390,7 @@ class AttentionPairBiasOp:
             weight=self.adaln_s_weight,
             bias=self.adaln_s_bias,
             epsilon=self.eps_s,
+            program_config=self.ln_program_config,
             compute_kernel_config=self.ln_compute_config,
         )
         gate = minimal_matmul_linear(
@@ -509,7 +516,7 @@ class AttentionPairBiasOp:
             q_scaled = ttnn.multiply(q, self.scale)
             ttnn.deallocate(q)
 
-            scores = ttnn.matmul(q_scaled, k_t, compute_kernel_config=self.mm_compute_config)
+            scores = fp32_matmul_accurate(q_scaled, k_t, device=self.device)
             ttnn.deallocate(q_scaled)
             ttnn.deallocate(k_t)
 
@@ -521,10 +528,11 @@ class AttentionPairBiasOp:
                 dim=-1,
                 compute_kernel_config=self.softmax_compute_config,
                 numeric_stable=True,
+                fast_and_approximate_mode=False,
             )
             ttnn.deallocate(scores_biased)
 
-            o_heads = ttnn.matmul(probs, v, compute_kernel_config=self.mm_compute_config)
+            o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)
             ttnn.deallocate(v)
         else:

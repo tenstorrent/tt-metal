@@ -59,6 +59,36 @@ def get_layernorm_compute_config(device):
     )
 
 
+def get_layernorm_program_config(dtype: ttnn.DataType):
+    """Return Welford program config for FP32 LayerNorm (avoids TF32 intake truncation on Blackhole)."""
+    if dtype == ttnn.float32:
+        return ttnn.LayerNormDefaultProgramConfig(use_welford=True)
+    return None
+
+
+def safe_deallocate(tensor: ttnn.Tensor, *keep_tensors: Optional[ttnn.Tensor]) -> None:
+    """Deallocate ``tensor`` only if its device buffer is not aliased by any tensor in ``keep_tensors``.
+
+    Needed because ``ttnn.pad`` on TILE_LAYOUT tensors returns an in-place view sharing the
+    input buffer whenever the requested padded shape fits within ``tensor.padded_shape``.
+    """
+    try:
+        addr = tensor.buffer_address()
+    except Exception:
+        return
+    for keep in keep_tensors:
+        if keep is None:
+            continue
+        if keep is tensor:
+            return
+        try:
+            if keep.buffer_address() == addr:
+                return
+        except Exception:
+            continue
+    ttnn.deallocate(tensor)
+
+
 def get_softmax_compute_config(device):
     """Return HiFi4 + fp32_dest_acc_en config required for FP32 and accurate BF16 softmax."""
     return ttnn.init_device_compute_kernel_config(
@@ -147,6 +177,90 @@ def make_key_padding_bias_mask(
     return ttnn.from_torch(mask, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
+def _split_fp32_to_bf16_pair(x: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """Decompose an FP32 TILE tensor ``x`` into ``(hi, lo)`` BF16 tensors with ``x ≈ hi + lo``.
+
+    Because each BF16 operand has 7 mantissa bits (<= Blackhole FPU's 10-bit TF32 SrcA/SrcB
+    mantissa), both ``hi`` and ``lo`` unpack into the FPU with ZERO one-sided TF32 truncation
+    bias, giving ~15 bits of mantissa precision and ``std_ratio ≈ 1.0000``.
+    """
+    hi = ttnn.typecast(x, ttnn.bfloat16)
+    hi_f32 = ttnn.typecast(hi, ttnn.float32)
+    rem = ttnn.subtract(x, hi_f32)
+    ttnn.deallocate(hi_f32)
+    lo = ttnn.typecast(rem, ttnn.bfloat16)
+    ttnn.deallocate(rem)
+    return hi, lo
+
+
+def fp32_matmul_accurate(
+    a: ttnn.Tensor,
+    b: ttnn.Tensor,
+    bias: Optional[ttnn.Tensor] = None,
+    *,
+    device=None,
+    fused_activation=None,
+) -> ttnn.Tensor:
+    """High-accuracy FP32 matmul avoiding Blackhole's one-sided FP32->TF32 unpack truncation.
+
+    Computes ``a_hi @ b_hi + a_hi @ b_lo + a_lo @ b_hi`` using HiFi4 + FP32 destination
+    accumulation (``packer_l1_acc=False`` so ``ttnn.matmul`` uses ``UnpackToDestFp32`` across K
+    blocks), achieving ~0.03% RMSE/std and ``std_ratio ≈ 1.0000`` vs 0.15% / ``0.9986`` for raw
+    TF32 FP32 matmul.
+    """
+    if device is None:
+        device = a.device()
+    ck = get_compute_kernel_config(device, ttnn.float32, high_precision=True, packer_l1_acc=False)
+    a_hi, a_lo = _split_fp32_to_bf16_pair(a)
+    b_hi, b_lo = _split_fp32_to_bf16_pair(b)
+
+    p0 = ttnn.matmul(a_hi, b_hi, compute_kernel_config=ck, dtype=ttnn.float32)
+    p1 = ttnn.matmul(a_hi, b_lo, compute_kernel_config=ck, dtype=ttnn.float32)
+    ttnn.deallocate(a_hi)
+    ttnn.deallocate(b_lo)
+    s01 = ttnn.add(p0, p1)
+    ttnn.deallocate(p0)
+    ttnn.deallocate(p1)
+
+    p2 = ttnn.matmul(a_lo, b_hi, compute_kernel_config=ck, dtype=ttnn.float32)
+    ttnn.deallocate(a_lo)
+    ttnn.deallocate(b_hi)
+    out = ttnn.add(s01, p2)
+    ttnn.deallocate(s01)
+    ttnn.deallocate(p2)
+
+    if bias is not None:
+        out_b = ttnn.add(out, bias)
+        ttnn.deallocate(out)
+        out = out_b
+
+    if fused_activation is not None:
+        if fused_activation == ttnn.UnaryOpType.SIGMOID or (
+            isinstance(fused_activation, ttnn.UnaryWithParam)
+            and fused_activation.op_type == ttnn.UnaryOpType.SIGMOID
+        ):
+            act = ttnn.sigmoid(out)
+            ttnn.deallocate(out)
+            out = act
+        elif fused_activation == ttnn.UnaryOpType.RELU or (
+            isinstance(fused_activation, ttnn.UnaryWithParam)
+            and fused_activation.op_type == ttnn.UnaryOpType.RELU
+        ):
+            act = ttnn.relu(out)
+            ttnn.deallocate(out)
+            out = act
+        elif fused_activation == ttnn.UnaryOpType.SILU or (
+            isinstance(fused_activation, ttnn.UnaryWithParam)
+            and fused_activation.op_type == ttnn.UnaryOpType.SILU
+        ):
+            act = ttnn.silu(out)
+            ttnn.deallocate(out)
+            out = act
+        else:
+            raise ValueError(f"Unsupported fused_activation in fp32_matmul_accurate: {fused_activation}")
+    return out
+
+
 def minimal_matmul_linear(
     x: ttnn.Tensor,
     weight: ttnn.Tensor,
@@ -156,21 +270,49 @@ def minimal_matmul_linear(
     compute_kernel_config=None,
     fused_activation=None,
     dtype: Optional[ttnn.DataType] = None,
+    config=None,
+    use_fp32_split: bool = True,
 ) -> ttnn.Tensor:
-    """Run ``x @ weight [+ bias]`` with ``ttnn.experimental.minimal_matmul``.
+    """Run ``x @ weight [+ bias]`` with ``ttnn.experimental.minimal_matmul`` (or split-BF16 FP32).
 
     ``weight`` is in TTNN layout ``[K, N]`` (i.e. PyTorch ``Linear.weight.T``),
     and ``bias`` (if present) has shape ``[1, N]``.
+
+    For ``ttnn.float32``:
+      - When ``use_fp32_split=True`` (default), uses ``fp32_matmul_accurate`` (2-term BF16 split
+        with HiFi4 + FP32 accumulation), eliminating Blackhole's one-sided FP32->TF32 unpack
+        truncation bias (``-0.14%/matmul``) and avoiding FP32 ``minimal_matmul`` L1 CB overflow.
+      - When ``use_fp32_split=False``, falls back to ``minimal_matmul`` with a safe 4x4x4 L1
+        ``MinimalMatmulConfig``.
     """
     if device is None:
         device = x.device()
+    is_fp32 = x.dtype == ttnn.float32 or weight.dtype == ttnn.float32 or dtype == ttnn.float32
+    if is_fp32 and use_fp32_split and config is None:
+        return fp32_matmul_accurate(
+            x,
+            weight,
+            bias=bias,
+            device=device,
+            fused_activation=fused_activation,
+        )
     if compute_kernel_config is None:
         compute_kernel_config = get_compute_kernel_config(device, x.dtype)
+    if config is None and is_fp32:
+        config = ttnn.MinimalMatmulConfig(
+            M_block_size=4,
+            K_block_size=4,
+            N_block_size=4,
+            subblock_h=2,
+            subblock_w=2,
+            compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        )
     return ttnn.experimental.minimal_matmul(
         x,
         weight,
         bias_tensor=bias,
         fused_activation=fused_activation,
+        config=config,
         compute_kernel_config=compute_kernel_config,
         dtype=dtype,
     )
