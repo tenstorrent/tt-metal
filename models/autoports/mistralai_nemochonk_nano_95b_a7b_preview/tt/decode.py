@@ -142,8 +142,8 @@ class DecodeStep:
             # ---- FFN
             if b.ffn == "dense":
                 fp = ckpt.sub(b, "ffn")
-                w1 = ckpt.linear(fp + "ffn.w1").float()
-                w2 = ckpt.linear(fp + "ffn.w2").float()
+                w1 = ckpt.linear(fp + "ffn.ffn.w1").float()
+                w2 = ckpt.linear(fp + "ffn.ffn.w2").float()
                 prog = DenseFFN(mesh, st, w1, w2, gamma=ckpt.vec(fp + "ffn_norm.weight"),
                                 read_logits=ckpt.vec(fp + "ffn_connection.reader.read_logit").tolist(),
                                 write_logits=None, retention_logits=None, placement=lay["stream"],
