@@ -18,13 +18,15 @@ constexpr uint32_t TH = get_compile_time_arg_val(CT_TH);
 constexpr uint32_t TB = TH * 64;  // bytes of one [TH, 32] bf16 tile (face 0: TH x 16, then face 1: TH x 16)
 constexpr uint32_t HD = HDT * 32;
 constexpr uint32_t HDTR = HDT / RPH;            // output tiles per reducer
-constexpr uint32_t RBR = (HDTR + 2) * 64;       // partial row bytes per reducer: [O part | l (32) | m (32)] bf16
-constexpr uint32_t RBF = (HDT + 2 * RPH) * 64;  // untilized partial row: RPH reducer rows back to back
+constexpr bool OF32 = get_compile_time_arg_val(CT_OF32) == 1;
+constexpr uint32_t EB = OF32 ? 4 : 2;                // bytes per partial-row element
+constexpr uint32_t RBR = (HDTR + 2) * 32 * EB;       // partial row bytes per reducer: [O part | l (32) | m (32)]
+constexpr uint32_t RBF = (HDT + 2 * RPH) * 32 * EB;  // untilized partial row: RPH reducer rows back to back
 
 static Plan P;
 static Piece pcs[MAXP];
 
-static uint16_t bf16_key(uint16_t v) { return (v & 0x8000) ? (uint16_t)~v : (uint16_t)(v | 0x8000); }
+static uint32_t f32_key(uint32_t v) { return (v & 0x80000000u) ? ~v : (v | 0x80000000u); }  // order of fp32 bits
 FORCE_INLINE uint32_t xy_of(uint32_t chunk_index) { return get_common_arg_val<uint32_t>(chunk_index); }
 
 void kernel_main() {
@@ -169,8 +171,10 @@ void kernel_main() {
         return ((r >> 4) * 2 + (c >> 4)) * 256 + (r & 15) * 16 + (c & 15);
     };
     auto ring_row = [&](uint32_t srow) -> uint32_t { return ((srow / 32) % RB) * 32 + (srow & 31); };
-    auto mptr = [&](uint32_t row) -> volatile uint16_t* {
-        return reinterpret_cast<volatile uint16_t*>(ostk + row * RBR + (HDTR + 1) * 64);
+    auto mval = [&](uint32_t row) -> uint32_t {  // m of a stack row, as fp32 bits
+        const uint32_t a = ostk + row * RBR + (HDTR + 1) * 32 * EB;
+        return OF32 ? *reinterpret_cast<volatile uint32_t*>(a)
+                    : (uint32_t)*reinterpret_cast<volatile uint16_t*>(a) << 16;
     };
     auto push_block = [&](uint32_t k) {
         cb_reserve_back(CB_MREF, 1);
@@ -194,14 +198,14 @@ void kernel_main() {
                     stamp(dbg, DBG_W_RIN);
                     red_first = false;
                 }
-                uint16_t best = *mptr(ring_row(P.row(b, 0)));
+                uint32_t best = mval(ring_row(P.row(b, 0)));
                 for (uint32_t i = 1; i < n; ++i) {
-                    const uint16_t v = *mptr(ring_row(P.row(b, i)));
-                    if (bf16_key(v) > bf16_key(best)) {
+                    const uint32_t v = mval(ring_row(P.row(b, i)));
+                    if (f32_key(v) > f32_key(best)) {
                         best = v;
                     }
                 }
-                mref_of[b] = best;
+                mref_of[b] = (uint16_t)(best >> 16);  // bf16 Mref (any fixed reference per user works)
                 mref_done |= 1u << b;
             }
             const uint32_t r0 = P.row(b, 0), r1 = P.row(b, n - 1);
@@ -315,8 +319,9 @@ void kernel_main() {
             }
             if (i > 0) {
                 const Piece& p = pcs[i - 1];
-                cb_wait_front(CB_ORM, HDT + 2 * RPH);
-                const uint32_t rd = get_read_ptr(CB_ORM);
+                if constexpr (!OF32) {
+                    cb_wait_front(CB_ORM, HDT + 2 * RPH);
+                }
                 if (is_red) {
                     free_pushed();
                 }
@@ -326,19 +331,35 @@ void kernel_main() {
                     wait_freed(p.g, nd);
                 }
                 const uint32_t row = ring_row(P.row(p.b, p.i));
-                for (uint32_t hl = 0; hl < NQ; ++hl) {
+                if constexpr (OF32) {  // rows come one reducer part (W tiles) at a time
                     for (uint32_t part = 0; part < RPH; ++part) {
-                        const uint32_t rc = xy_of(rb + (p.g * NQ + hl) * RPH + part);
-                        noc_async_write(
-                            rd + hl * RBF + part * RBR, get_noc_addr(xy_x(rc), xy_y(rc), ostk + row * RBR), RBR);
+                        cb_wait_front(CB_ORM, HDTR + 2);
+                        const uint32_t rd = get_read_ptr(CB_ORM);
+                        for (uint32_t hl = 0; hl < NQ; ++hl) {
+                            const uint32_t rc = xy_of(rb + (p.g * NQ + hl) * RPH + part);
+                            noc_async_write(rd + hl * RBR, get_noc_addr(xy_x(rc), xy_y(rc), ostk + row * RBR), RBR);
+                        }
+                        noc_async_write_barrier();
+                        cb_pop_front(CB_ORM, HDTR + 2);
                     }
+                } else {
+                    const uint32_t rd = get_read_ptr(CB_ORM);
+                    for (uint32_t hl = 0; hl < NQ; ++hl) {
+                        for (uint32_t part = 0; part < RPH; ++part) {
+                            const uint32_t rc = xy_of(rb + (p.g * NQ + hl) * RPH + part);
+                            noc_async_write(
+                                rd + hl * RBF + part * RBR, get_noc_addr(xy_x(rc), xy_y(rc), ostk + row * RBR), RBR);
+                        }
+                    }
+                    noc_async_write_barrier();
                 }
-                noc_async_write_barrier();
                 for (uint32_t r = 0; r < NQ * RPH; ++r) {
                     const uint32_t rc = xy_of(rb + p.g * NQ * RPH + r);
                     noc_semaphore_inc(get_noc_addr(xy_x(rc), xy_y(rc), cnt + p.b * 4), 1);
                 }
-                cb_pop_front(CB_ORM, HDT + 2 * RPH);
+                if constexpr (!OF32) {
+                    cb_pop_front(CB_ORM, HDT + 2 * RPH);
+                }
             }
             if (i < np && is_red) {  // compute takes these after piece i
                 push_blocks_before(P.need(pcs[i].b, pcs[i].i, RBS));

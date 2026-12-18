@@ -39,6 +39,7 @@ constexpr bool EXP_APPROX = true;  // P = exp(S - m) only; the reducer and corr 
 constexpr bool EXP_APPROX = false;
 #endif
 constexpr uint32_t DG = 4;  // dest tiles per acquire (fp32 dest)
+constexpr bool OF32 = get_compile_time_arg_val(CT_OF32) == 1;  // partial rows / stack in fp32
 
 static uint32_t g_dbg = 0;
 // timestamp from the pack thread (after the preceding packs were issued)
@@ -344,7 +345,9 @@ void chunk_phase(uint32_t np) {
             // O_cur = P V + O_prev * corr; the last chunk packs O straight into the partial rows (FIN)
             cb_wait_front(CB_V, CT);
             static_assert(HDTR % DG == 0, "FIN direct pack: a dest group within one reducer part");
-            if (last) {
+            if (last && OF32) {
+                cb_wait_front(l_cur, 1);
+            } else if (last) {
                 cb_reserve_back(CB_FIN, HDT + 2 * RPH);
                 pack_reconfig_data_format(CB_FIN);
             } else {
@@ -352,6 +355,10 @@ void chunk_phase(uint32_t np) {
                 pack_reconfig_data_format(o_cur);
             }
             for (uint32_t d0 = 0; d0 < HDT; d0 += DG) {
+                if (last && OF32) {
+                    cb_reserve_back(CB_FIN, HDTR + 2);
+                    pack_reconfig_data_format(CB_FIN);
+                }
                 acq();
                 if (!first) {
                     reconfig_data_format(o_prev, CB_CORR);
@@ -367,11 +374,37 @@ void chunk_phase(uint32_t np) {
                         matmul_tiles(CB_P, CB_V, j, j * HDT + d0 + d, d);
                     }
                 }
-                if (last) {
+                if (last && OF32) {
+                    // one reducer part: O (HDTR = DG tiles), then l, m; untilized to rows straight away
+                    rel_pack(DG, CB_FIN, 0, true);
+                    reconfig_data_format_srca(l_cur);
+                    copy_init(l_cur);
+                    acq();
+                    copy_tile(l_cur, 0, 0);
+                    reconfig_data_format_srca(l_cur, m_cur);  // m may be bf16 (ATTN_M_EXACT)
+                    copy_tile(m_cur, 0, 1);
+                    rel_pack(2, CB_FIN, HDTR, true);
+                    cb_push_back(CB_FIN, HDTR + 2);
+                    compute_kernel_lib::untilize<HDTR + 2, CB_FIN, CB_ORM>(1);
+                } else if (last) {
                     rel_pack(DG, CB_FIN, (d0 / HDTR) * (HDTR + 2) + d0 % HDTR, true);
                 } else {
                     rel_pack(DG, o_cur);
                 }
+            }
+            if (last && OF32) {
+                cb_pop_front(CB_V, CT);
+                cb_pop_front(CB_P, KB);
+                cb_pop_front(l_cur, 1);
+                cb_pop_front(m_cur, 1);
+                if (!first) {
+                    cb_pop_front(o_prev, HDT);
+                    cb_pop_front(m_prev, 1);
+                    cb_pop_front(l_prev, 1);
+                    cb_pop_front(CB_CORR, 1);
+                }
+                fin_done = true;
+                break;
             }
             if (last) {
                 // l, m of this piece after each O part
@@ -432,13 +465,20 @@ void chunk_phase(uint32_t np) {
         // partial -> row-major rows [O part 0 | l | m | O part 1 | l | m | ...] (one row segment per reducer)
         if (fin_done) {
             cb_pop_front(CB_Q, HDT);
-            compute_kernel_lib::untilize<HDT + 2 * RPH, CB_FIN, CB_ORM>(1);
+            if constexpr (!OF32) {
+                compute_kernel_lib::untilize<HDT + 2 * RPH, CB_FIN, CB_ORM>(1);
+            }
             cstamp(22);
             continue;
         }
-        cb_reserve_back(CB_FIN, HDT + 2 * RPH);
-        pack_reconfig_data_format(CB_FIN);
+        if constexpr (!OF32) {
+            cb_reserve_back(CB_FIN, HDT + 2 * RPH);
+        }
         for (uint32_t part = 0; part < RPH; ++part) {
+            if constexpr (OF32) {
+                cb_reserve_back(CB_FIN, HDTR + 2);
+            }
+            pack_reconfig_data_format(CB_FIN);
             reconfig_data_format_srca(o_prev);
             copy_init(o_prev);
             for (uint32_t d0 = 0; d0 < HDTR; d0 += DG) {
@@ -456,13 +496,21 @@ void chunk_phase(uint32_t np) {
             reconfig_data_format_srca(l_prev, m_prev);  // m may be bf16 (ATTN_M_EXACT)
             copy_tile(m_prev, 0, 1);
             rel_pack(2, CB_FIN);
+            if constexpr (OF32) {
+                cb_push_back(CB_FIN, HDTR + 2);
+                compute_kernel_lib::untilize<HDTR + 2, CB_FIN, CB_ORM>(1);
+            }
         }
-        cb_push_back(CB_FIN, HDT + 2 * RPH);
+        if constexpr (!OF32) {
+            cb_push_back(CB_FIN, HDT + 2 * RPH);
+        }
         cb_pop_front(o_prev, HDT);
         cb_pop_front(l_prev, 1);
         cb_pop_front(m_prev, 1);
         cb_pop_front(CB_Q, HDT);
-        compute_kernel_lib::untilize<HDT + 2 * RPH, CB_FIN, CB_ORM>(1);
+        if constexpr (!OF32) {
+            compute_kernel_lib::untilize<HDT + 2 * RPH, CB_FIN, CB_ORM>(1);
+        }
         cstamp(22);
     }
 }
@@ -475,7 +523,18 @@ void red_block() {
     const uint32_t k = red_k++;
     reconfig_data_format_srca(CB_OSTK);
     pack_reconfig_data_format(CB_STK);
-    compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(1);
+    if constexpr (OF32) {
+        compute_kernel_lib::tilize<
+            W,
+            CB_OSTK,
+            CB_STK,
+            compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+            compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackAndPackReconfigure,
+            compute_kernel_lib::tilize_config::Fp32Mode::Lossless>(1);
+    } else {
+        compute_kernel_lib::tilize<W, CB_OSTK, CB_STK>(1);
+    }
     cb_wait_front(CB_STK, W);
     if (k == 0) {
         cstamp(23);

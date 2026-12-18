@@ -109,9 +109,11 @@ OFF_QROWS = OFF_HIN + 32768  # H: q rows [32 users, hd] bf16
 OFF_KVP = OFF_QROWS + 32768  # H: K (16 tiles) then V (16), in the cache dtype
 OFF_H_END = OFF_KVP + 32 * 2048
 # reducer stack: ring of RING 32-slot blocks (users' blocks in order); 15 leaves the reducer cores 2 bf16 K/V chunks
-RING = int(os.environ.get("ATTN_RING", "15"))
+# ATTN_O_FP32=1: partial rows (O, l, m) in fp32 (double row bytes, so a ring of 7 blocks fits)
+O_FP32 = os.environ.get("ATTN_O_FP32", "0") == "1"
+RING = int(os.environ.get("ATTN_RING", "7" if O_FP32 else "15"))
 PMAX = RING * 32  # reducer stack rows
-RB_MAX = 384  # reducer stack row bytes ((HD / RPH + 64) * 2)
+RB_MAX = 384 * (2 if O_FP32 else 1)  # reducer stack row bytes ((HD / RPH + 64) * element bytes)
 OFF_OSTK = OFF_COMMON_END  # R: reducer stack, PMAX rows
 OFF_R_END = OFF_OSTK + PMAX * RB_MAX
 ARENA_BYTES = 491520
@@ -444,7 +446,7 @@ class AttnStage:
         HDT, G, NQ, KB, NRT, NKVH, RPH = (gm[k] for k in ("HDT", "G", "NQ", "KB", "NRT", "NKVH", "RPH"))
         HDTR = HDT // RPH
         assert th in (2, 4, 8, 16) and 1 <= B <= th
-        assert (HDT // RPH + 2) * 64 <= RB_MAX
+        assert (HDT // RPH + 2) * 32 * (4 if O_FP32 else 2) <= RB_MAX
         npu, psmin = NPU[full], PSMIN[full]
         assert 1 <= npu <= RING * 32
         pmax = PMAX
@@ -542,6 +544,7 @@ class AttnStage:
             RING,
             int(os.environ.get("ATTN_RING_SCHED", RING)),
             int(kvdt == ttnn.bfloat16),
+            int(O_FP32),
         ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
@@ -666,6 +669,7 @@ class AttnStage:
         W = HDTR + 2  # reducer stack tiles per 32-slot block
         m_exact = os.environ.get("ATTN_M_EXACT", "0") == "1"
         mdt = ttnn.bfloat16 if m_exact else f32
+        odt = f32 if O_FP32 else ttnn.bfloat16  # partial rows and reducer stack
         WF = HDT + 2 * RPH  # finalized partial (all reducer segments)
         nblk = pmax // 32
         cbs = [
@@ -687,8 +691,8 @@ class AttnStage:
             _cb(CB_CORR, crs, 1, f32),
             _cb(CB_OA, crs, HDT),
             _cb(CB_OB, crs, HDT),
-            _cb(CB_FIN, crs, WF),
-            _cb(CB_ORM, crs, WF),
+            _cb(CB_FIN, crs, W if O_FP32 else WF, odt),
+            _cb(CB_ORM, crs, 2 * W if O_FP32 else WF, odt),
             _cb(CB_HX, hcrs, HDT, tensor=self.arena, offset=OFF_HIN),
             _cb(CB_COS, hcrs, 2 * NRT, f32),
             _cb(CB_RSTG, hcrs, 2 * NRT, f32),
@@ -701,9 +705,9 @@ class AttnStage:
             _cb(CB_QROWS, hcrs, HDT, tensor=self.arena, offset=OFF_QROWS),
             _cb(CB_KOUT, hcrs, HDT, kvdt, tensor=self.arena, offset=OFF_KVP, page=KV_TILE),
             _cb(CB_VOUT, hcrs, HDT, kvdt, tensor=self.arena, offset=OFF_KVP + 16 * KV_TILE, page=KV_TILE),
-            _cb(CB_OSTK, rcrs, RING * W, tensor=self.arena, offset=OFF_OSTK),
+            _cb(CB_OSTK, rcrs, RING * W, odt, tensor=self.arena, offset=OFF_OSTK),
             # the reducer streams the stack one 32-slot block at a time
-            _cb(CB_STK, rcrs, 2 * W),
+            _cb(CB_STK, rcrs, 2 * W, odt),
             _cb(CB_MREF, rcrs, 2),
             _cb(CB_SEL, rcrs, 2),
             _cb(CB_E, rcrs, 1, f32),
