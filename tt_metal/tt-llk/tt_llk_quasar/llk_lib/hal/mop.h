@@ -596,7 +596,7 @@ struct QueuedProgram;
  * @tparam Selected: Destination bank, defaults to Bank0.
  * @return A stateless handle to run or encode a MOP on this bank. Reprogramming the bank
  *         replaces its contents even for existing handles.
- * @note Use `handle.run<Count, High>(mask)` for Template 0 or `handle.run({.inner = n})`
+ * @note Use `handle.run<Count, Mask, High>()` for Template 0 or `handle.run<Overrides {.inner = n}>()`
  *       for a Template 1 override. `handle.operation` encodes the same MOP without issuing it.
  * @note For separate init and execution, use @ref Runner::run with the same bank. Wait for
  *       @ref hal::sync::wait::mop_expander_idle before issuing a MOP for the other SW bank while
@@ -620,8 +620,8 @@ inline __attribute__((always_inline)) auto program(const cfg<Plan> &config)
  * @param config: Configuration built by @ref foreach_mask_bit or @ref outer.
  * @return A stateless handle to run or encode a MOP on the active bank, not a reservation
  *         of this queue entry. The default action is @ref BankAction::Release.
- * @note Specify the action last: `handle.run<Count, High, Action>(mask)` for Template 0
- *       or `handle.run<Action>()` for Template 1.
+ * @note Specify the action last: `handle.run<Count, Mask, High, Action>()` for Template 0
+ *       or `handle.run<Overrides {}, Action>()` for Template 1.
  * @note Use @ref BankAction::Keep for repeated runs, ending with @ref BankAction::Release to hand off the
  *       bank. If the queued template invokes REPLAY, coordinate replay bank ownership separately.
  *       Do not mix with SW-controlled @ref program within the same kernel without reconciling bank
@@ -657,10 +657,11 @@ struct Runner;
  * @brief Issue a Template 0 MOP expansion, or describe one and encode it with @ref operation.
  *
  * Quasar splits Template 0's 32-bit z-mask into 8 inline low bits in MOP and 24 high bits in MOP_CFG.
+ * Iteration i reads mask bit i; iterations from 32 on read a clear bit.
  *
- * `Runner<MopTemplate::Template0>::operation<3>(faces)` encodes a SW Bank0 MOP.
- * `operation_queued<3>(faces)` encodes a HW automatic-handoff MOP with Release.
- * The count (1-128) and mask policy are fixed; the mask can depend on the current tile.
+ * `Runner<MopTemplate::Template0>::operation<3, 0b101>()` encodes a SW Bank0 MOP.
+ * `operation_queued<3, 0b101>()` encodes a HW automatic-handoff MOP with Release.
+ * The count (1-128), mask and mask policy are all compile-time.
  */
 template <>
 struct Runner<MopTemplate::Template0>
@@ -670,94 +671,113 @@ private:
     static constexpr std::uint32_t INLINE_COUNT_WIDTH = 7;
     static constexpr std::uint32_t MASK_LO_WIDTH      = 8;
     static constexpr std::uint32_t MASK_LO            = (1u << MASK_LO_WIDTH) - 1u;
+    static constexpr std::uint32_t MASK_WIDTH         = 32;
 
-    template <std::uint32_t Count, MaskHigh High, auto Selection>
-    static constexpr hal::Operation encode(const std::uint32_t mask)
+    template <std::uint32_t Count, std::uint32_t Mask>
+    static constexpr void check_mask()
     {
         static_assert(Count != 0u && Count <= (1u << INLINE_COUNT_WIDTH), "Template 0 MOP inline count must be in [1, 128]");
+        static_assert(Count >= MASK_WIDTH || (Mask >> Count) == 0u, "Template 0 MOP mask sets a bit at or above Count; no iteration reads it");
+    }
+
+    template <std::uint32_t Count, std::uint32_t Mask, MaskHigh High, auto Selection>
+    static constexpr hal::Operation encode()
+    {
+        check_mask<Count, Mask>();
         static_assert(High == MaskHigh::Auto || High == MaskHigh::Preset, "Template 0 MOP MaskHigh must be Auto or Preset");
         static_assert(
             High != MaskHigh::Auto || Count <= MASK_LO_WIDTH,
             "Template 0 MOP operation cannot write the high 24 mask bits; use configure_mask_high and MaskHigh::Preset");
         constexpr auto done = detail::bank_bit<Selection>();
-        return hal::detail::make_operation(TT_OP_MOP(0 /*mop_type*/, done, Count - 1u, mask & MASK_LO));
+        return hal::detail::make_operation(TT_OP_MOP(0 /*mop_type*/, done, Count - 1u, Mask & MASK_LO));
     }
 
-    template <std::uint32_t Count, MaskHigh High, auto Selection>
-    inline __attribute__((always_inline)) static void execute(const std::uint32_t mask)
+    template <std::uint32_t Count, std::uint32_t Mask, MaskHigh High, auto Selection>
+    inline __attribute__((always_inline)) static void execute()
     {
         if constexpr (High == MaskHigh::Auto && Count > MASK_LO_WIDTH)
         {
-            configure_mask_high(mask);
-            hal::run(encode<Count, MaskHigh::Preset, Selection>(mask));
+            configure_mask_high<Mask>();
+            hal::run(encode<Count, Mask, MaskHigh::Preset, Selection>());
         }
         else
         {
-            hal::run(encode<Count, High, Selection>(mask));
+            hal::run(encode<Count, Mask, High, Selection>());
         }
     }
 
 public:
     /** @brief Encode one SW-bank MOP. Counts above 8 require @ref MaskHigh::Preset. */
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, Bank Selected = Bank::Bank0>
-    static constexpr hal::Operation operation(const std::uint32_t mask = 0)
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto, Bank Selected = Bank::Bank0>
+    static constexpr hal::Operation operation()
     {
-        return encode<Count, High, Selected>(mask);
+        return encode<Count, Mask, High, Selected>();
     }
 
     /** @brief Encode one HW automatic-handoff MOP. Counts above 8 require @ref MaskHigh::Preset. */
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
-    static constexpr hal::Operation operation_queued(const std::uint32_t mask = 0)
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    static constexpr hal::Operation operation_queued()
     {
-        return encode<Count, High, Action>(mask);
+        return encode<Count, Mask, High, Action>();
     }
 
     /**
      * @brief Write the high 24 bits of a mask with MOP_CFG for later runs with @ref MaskHigh::Preset.
      *
-     * @param mask: Full 32-bit per-iteration selector mask; bits 8-31 are written.
+     * @tparam Mask: Full 32-bit per-iteration selector mask; bits 8-31 are written.
      */
-    inline __attribute__((always_inline)) static void configure_mask_high(const std::uint32_t mask)
+    template <std::uint32_t Mask>
+    inline __attribute__((always_inline)) static void configure_mask_high()
     {
-        hal::run(hal::detail::make_operation(TT_OP_MOP_CFG(mask >> MASK_LO_WIDTH)));
+        hal::detail::run_immediate<TT_OP_MOP_CFG(Mask >> MASK_LO_WIDTH)>();
     }
 
     /**
      * @brief Run a SW-bank Template 0 configuration.
      *
      * @tparam Count: Number of expansion iterations, valid values = <1-128>.
+     * @tparam Mask: Per-iteration selector mask, consumed least-significant bit first; bits at or above Count must be
+     *         clear, and iterations from 32 on read a clear bit.
      * @tparam High: Who writes the high 24 mask bits, values = <Auto/Preset>.
      * @tparam Selected: Bank previously programmed with @ref program.
-     * @param mask: Per-iteration selector mask, consumed least-significant bit first.
      */
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, Bank Selected = Bank::Bank0>
-    inline __attribute__((always_inline)) static void run(const std::uint32_t mask = 0)
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto, Bank Selected = Bank::Bank0>
+    inline __attribute__((always_inline)) static void run()
     {
-        execute<Count, High, Selected>(mask);
+        execute<Count, Mask, High, Selected>();
     }
 
     /**
      * @brief Run the active HW automatic-handoff Template 0 configuration.
      *
      * @tparam Count: Number of expansion iterations, valid values = <1-128>.
+     * @tparam Mask: Per-iteration selector mask, consumed least-significant bit first; bits at or above Count must be
+     *         clear, and iterations from 32 on read a clear bit.
      * @tparam High: Who writes the high 24 mask bits, values = <Auto/Preset>.
      * @tparam Action: Handoff action, values = <Keep/Release>.
-     * @param mask: Per-iteration selector mask, consumed least-significant bit first.
      * @note Stage and publish a Template 0 configuration via @ref program_queued first.
      */
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
-    inline __attribute__((always_inline)) static void run_queued(const std::uint32_t mask = 0)
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) static void run_queued()
     {
-        execute<Count, High, Action>(mask);
+        execute<Count, Mask, High, Action>();
     }
 };
 
 /**
- * @brief Issue or encode a Template 1 MOP expansion with optional issue-time loop-count overrides.
+ * @brief Template 1 issue-time loop counts, a compile-time argument. Zero keeps the corresponding programmed count.
  *
- * Inline overrides encode independently of the 10-bit MopCfg loop-length registers:
- * - outer_count override is 10 bits ([1, 1023]; 0 uses the programmed LOOP0_LEN).
- * - inner_count override is 9 bits ([1, 511]; 0 uses the programmed LOOP1_LEN, which supports up to 1023).
+ * The inline fields are narrower than the MopCfg loop-length registers: `outer` is 10 bits ([1, 1023]) and
+ * `inner` is 9 bits ([1, 511], although the programmed LOOP1_LEN accepts up to 1023).
+ */
+struct Overrides
+{
+    std::uint32_t outer = 0; ///< Outer count override, or 0 for the programmed LOOP0_LEN.
+    std::uint32_t inner = 0; ///< Inner count override, or 0 for the programmed LOOP1_LEN.
+};
+
+/**
+ * @brief Issue or encode a Template 1 MOP expansion with optional compile-time loop-count @ref Overrides.
  */
 template <>
 struct Runner<MopTemplate::Template1>
@@ -767,69 +787,59 @@ private:
     static constexpr std::uint32_t INLINE_OUTER_OVERRIDE_WIDTH = 10;
     static constexpr std::uint32_t INLINE_INNER_OVERRIDE_WIDTH = 9;
 
-    template <auto Selection>
-    static constexpr hal::Operation encode(const std::uint32_t outer_override, const std::uint32_t inner_override)
+    template <Overrides Counts, auto Selection>
+    static constexpr hal::Operation encode()
     {
+        static_assert(
+            detail::fits_in_bits(Counts.outer, INLINE_OUTER_OVERRIDE_WIDTH),
+            "Template 1 MOP outer count override must fit in 10 bits ([1, 1023], 0 keeps LOOP0_LEN)");
+        static_assert(
+            detail::fits_in_bits(Counts.inner, INLINE_INNER_OVERRIDE_WIDTH),
+            "Template 1 MOP inner count override must fit in 9 bits ([1, 511], 0 keeps LOOP1_LEN)");
         constexpr auto done = detail::bank_bit<Selection>();
-        hal::detail::require(
-            detail::fits_in_bits(outer_override, INLINE_OUTER_OVERRIDE_WIDTH), "Template 1 MOP inline outer count override must fit in 10 bits");
-        hal::detail::require(
-            detail::fits_in_bits(inner_override, INLINE_INNER_OVERRIDE_WIDTH), "Template 1 MOP inline inner count override must fit in 9 bits");
-
-        // outer_override occupies bits [18:9] and inner_override bits [8:0], so a single
-        // shift-and-or produces the exact same encoding as splitting across loop_count[3:0]
-        // and zmask_lo8_or_loop_count[14:9] with fewer runtime instructions.
-        return hal::detail::make_operation(TT_OP_MOP(1 /*mop_type*/, done, 0 /*loop_count*/, (outer_override << INLINE_INNER_OVERRIDE_WIDTH) | inner_override));
+        // outer occupies bits [18:9] and inner bits [8:0] of the MOP word.
+        return hal::detail::make_operation(TT_OP_MOP(1 /*mop_type*/, done, 0 /*loop_count*/, (Counts.outer << INLINE_INNER_OVERRIDE_WIDTH) | Counts.inner));
     }
 
 public:
-    /** @brief Encode a SW-bank MOP instruction with optional live overrides. */
-    template <Bank Selected = Bank::Bank0>
-    static constexpr hal::Operation operation(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
+    /** @brief Encode a SW-bank MOP instruction with optional overrides. */
+    template <Overrides Counts = Overrides {}, Bank Selected = Bank::Bank0>
+    static constexpr hal::Operation operation()
     {
-        return encode<Selected>(outer_override, inner_override);
+        return encode<Counts, Selected>();
     }
 
-    /** @brief Encode a HW automatic-handoff MOP instruction with optional live overrides. */
-    template <BankAction Action = BankAction::Release>
-    static constexpr hal::Operation operation_queued(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
+    /** @brief Encode a HW automatic-handoff MOP instruction with optional overrides. */
+    template <Overrides Counts = Overrides {}, BankAction Action = BankAction::Release>
+    static constexpr hal::Operation operation_queued()
     {
-        return encode<Action>(outer_override, inner_override);
+        return encode<Counts, Action>();
     }
 
     /**
-     * @brief Run a SW-bank Template 1 configuration with optional inline loop-count overrides.
+     * @brief Run a SW-bank Template 1 configuration with optional loop-count overrides.
      *
+     * @tparam Counts: Issue-time loop counts; zero fields keep the programmed counts.
      * @tparam Selected: Bank previously programmed with @ref program.
-     * @param outer_override: Issue-time outer count override ([1, 1023]), or 0 to use programmed LOOP0_LEN.
-     * @param inner_override: Issue-time inner count override ([1, 511]), or 0 to use programmed LOOP1_LEN.
      */
-    template <Bank Selected = Bank::Bank0>
-    inline __attribute__((always_inline)) static void run(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
+    template <Overrides Counts = Overrides {}, Bank Selected = Bank::Bank0>
+    inline __attribute__((always_inline)) static void run()
     {
-        hal::run(operation<Selected>(outer_override, inner_override));
+        hal::run(operation<Counts, Selected>());
     }
 
     /**
-     * @brief Run the active HW automatic-handoff Template 1 configuration with optional inline overrides.
+     * @brief Run the active HW automatic-handoff Template 1 configuration with optional loop-count overrides.
      *
+     * @tparam Counts: Issue-time loop counts; zero fields keep the programmed counts.
      * @tparam Action: Handoff action, values = <Keep/Release>.
-     * @param outer_override: Issue-time outer count override ([1, 1023]), or 0 to use programmed LOOP0_LEN.
-     * @param inner_override: Issue-time inner count override ([1, 511]), or 0 to use programmed LOOP1_LEN.
      * @note Stage and publish a Template 1 configuration via @ref program_queued first.
      */
-    template <BankAction Action = BankAction::Release>
-    inline __attribute__((always_inline)) static void run_queued(const std::uint32_t outer_override = 0, const std::uint32_t inner_override = 0)
+    template <Overrides Counts = Overrides {}, BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) static void run_queued()
     {
-        hal::run(operation_queued<Action>(outer_override, inner_override));
+        hal::run(operation_queued<Counts, Action>());
     }
-};
-
-/** @brief Template 1 issue-time counts. Zero keeps the corresponding programmed count. */
-struct Overrides
-{
-    std::uint32_t outer = 0; // 10 bits
-    std::uint32_t inner = 0; // 9 bits
 };
 
 namespace detail
@@ -837,62 +847,64 @@ namespace detail
 template <Bank Selected>
 struct Program<MopTemplate::Template0, Selected>
 {
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto>
-    constexpr Operation operation(const std::uint32_t mask = 0) const
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto>
+    constexpr Operation operation() const
     {
-        return Runner<MopTemplate::Template0>::operation<Count, High, Selected>(mask);
+        return Runner<MopTemplate::Template0>::operation<Count, Mask, High, Selected>();
     }
 
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto>
-    inline __attribute__((always_inline)) void run(const std::uint32_t mask = 0) const
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto>
+    inline __attribute__((always_inline)) void run() const
     {
-        Runner<MopTemplate::Template0>::run<Count, High, Selected>(mask);
+        Runner<MopTemplate::Template0>::run<Count, Mask, High, Selected>();
     }
 };
 
 template <>
 struct QueuedProgram<MopTemplate::Template0>
 {
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
-    constexpr Operation operation(const std::uint32_t mask = 0) const
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    constexpr Operation operation() const
     {
-        return Runner<MopTemplate::Template0>::operation_queued<Count, High, Action>(mask);
+        return Runner<MopTemplate::Template0>::operation_queued<Count, Mask, High, Action>();
     }
 
-    template <std::uint32_t Count, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
-    inline __attribute__((always_inline)) void run(const std::uint32_t mask = 0) const
+    template <std::uint32_t Count, std::uint32_t Mask = 0, MaskHigh High = MaskHigh::Auto, BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) void run() const
     {
-        Runner<MopTemplate::Template0>::run_queued<Count, High, Action>(mask);
+        Runner<MopTemplate::Template0>::run_queued<Count, Mask, High, Action>();
     }
 };
 
 template <Bank Selected>
 struct Program<MopTemplate::Template1, Selected>
 {
-    constexpr Operation operation(const Overrides counts = {}) const
+    template <Overrides Counts = Overrides {}>
+    constexpr Operation operation() const
     {
-        return Runner<MopTemplate::Template1>::operation<Selected>(counts.outer, counts.inner);
+        return Runner<MopTemplate::Template1>::operation<Counts, Selected>();
     }
 
-    inline __attribute__((always_inline)) void run(const Overrides counts = {}) const
+    template <Overrides Counts = Overrides {}>
+    inline __attribute__((always_inline)) void run() const
     {
-        Runner<MopTemplate::Template1>::run<Selected>(counts.outer, counts.inner);
+        Runner<MopTemplate::Template1>::run<Counts, Selected>();
     }
 };
 
 template <>
 struct QueuedProgram<MopTemplate::Template1>
 {
-    template <BankAction Action = BankAction::Release>
-    constexpr Operation operation(const Overrides counts = {}) const
+    template <Overrides Counts = Overrides {}, BankAction Action = BankAction::Release>
+    constexpr Operation operation() const
     {
-        return Runner<MopTemplate::Template1>::operation_queued<Action>(counts.outer, counts.inner);
+        return Runner<MopTemplate::Template1>::operation_queued<Counts, Action>();
     }
 
-    template <BankAction Action = BankAction::Release>
-    inline __attribute__((always_inline)) void run(const Overrides counts = {}) const
+    template <Overrides Counts = Overrides {}, BankAction Action = BankAction::Release>
+    inline __attribute__((always_inline)) void run() const
     {
-        Runner<MopTemplate::Template1>::run_queued<Action>(counts.outer, counts.inner);
+        Runner<MopTemplate::Template1>::run_queued<Counts, Action>();
     }
 };
 } // namespace detail

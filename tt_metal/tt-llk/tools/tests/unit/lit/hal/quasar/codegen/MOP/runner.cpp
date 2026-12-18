@@ -26,11 +26,11 @@ using Template1Runner = mop::Runner<mop::MopTemplate::Template1>;
 //--- codegen.cpp
 #include "common.h"
 
-// ---- Template 0: 8-bit low mask in MOP, 24-bit high mask in MOP_CFG ----
+// ---- Template 0: compile-time count and mask; 8-bit low mask in MOP, 24-bit high mask in MOP_CFG ----
 
 extern "C" __attribute__((noinline, used)) void run_template0_short()
 {
-    Template0Runner::run<4>(0x5);
+    Template0Runner::run<4, 0x5u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_short()
@@ -41,7 +41,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_short()
 // Boundary: count == 8 and mask == 0xff needs no MOP_CFG.
 extern "C" __attribute__((noinline, used)) void run_template0_boundary()
 {
-    Template0Runner::run<8>(0xff);
+    Template0Runner::run<8, 0xffu>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_boundary()
@@ -52,18 +52,18 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_boundary
 // Past boundary: count == 9 reads bit 8 from MOP_CFG.
 extern "C" __attribute__((noinline, used)) void run_template0_past_boundary()
 {
-    Template0Runner::run<9>(0x5);
+    Template0Runner::run<9, 0x145u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_past_boundary()
 {
-    TTI_MOP_CFG(0 /*zmask_hi24*/);
-    TTI_MOP(0 /*mop_type*/, 0 /*done*/, 8 /*loop_count*/, 0x5 /*zmask_lo8*/);
+    TTI_MOP_CFG(0x1u /*zmask_hi24*/);
+    TTI_MOP(0 /*mop_type*/, 0 /*done*/, 8 /*loop_count*/, 0x45u /*zmask_lo8*/);
 }
 
 extern "C" __attribute__((noinline, used)) void run_template0_long_count()
 {
-    Template0Runner::run<128>(0x5);
+    Template0Runner::run<128, 0x5u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_long_count()
@@ -75,7 +75,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_long_cou
 // Iterations > 8 read the upper 24 mask bits, so MOP_CFG writes them first.
 extern "C" __attribute__((noinline, used)) void run_template0_wide_mask()
 {
-    Template0Runner::run<32>(0xabcdef12u);
+    Template0Runner::run<32, 0xabcdef12u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_wide_mask()
@@ -84,21 +84,10 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_wide_mas
     TTI_MOP(0 /*mop_type*/, 0 /*done*/, 31 /*loop_count*/, 0x12u /*zmask_lo8*/);
 }
 
-// Iterations <= 8 never read the upper 24 mask bits, so MOP_CFG is elided even for a wide mask.
-extern "C" __attribute__((noinline, used)) void run_template0_short_wide_mask()
-{
-    Template0Runner::run<1>(0xabcdef12u);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_run_template0_short_wide_mask()
-{
-    TTI_MOP(0 /*mop_type*/, 0 /*done*/, 0 /*loop_count*/, 0x12u /*zmask_lo8*/);
-}
-
 // SW Bank1 sets done = 1.
 extern "C" __attribute__((noinline, used)) void run_template0_bank1()
 {
-    Template0Runner::run<4, mop::MaskHigh::Auto, mop::Bank::Bank1>(0x5);
+    Template0Runner::run<4, 0x5u, mop::MaskHigh::Auto, mop::Bank::Bank1>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_bank1()
@@ -109,7 +98,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_bank1()
 // HW automatic handoff: Keep -> done = 0, Release -> done = 1.
 extern "C" __attribute__((noinline, used)) void run_template0_queued_keep()
 {
-    Template0Runner::run_queued<4, mop::MaskHigh::Auto, mop::BankAction::Keep>(0x5);
+    Template0Runner::run_queued<4, 0x5u, mop::MaskHigh::Auto, mop::BankAction::Keep>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_queued_keep()
@@ -119,53 +108,20 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_queued_k
 
 extern "C" __attribute__((noinline, used)) void run_template0_queued_release()
 {
-    Template0Runner::run_queued<9>(0x12345u);
+    Template0Runner::run_queued<9, 0x145u>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_queued_release()
 {
-    TTI_MOP_CFG(0x123u /*zmask_hi24*/);
+    TTI_MOP_CFG(0x1u /*zmask_hi24*/);
     TTI_MOP(0 /*mop_type*/, 1 /*done*/, 8 /*loop_count*/, 0x45u /*zmask_lo8*/);
-}
-
-// Constant count <= 8 with runtime mask omits MOP_CFG and the branch.
-extern "C" __attribute__((noinline, used)) void run_template0_runtime_mask_short(const std::uint32_t mask)
-{
-    Template0Runner::run<8>(mask);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_run_template0_runtime_mask_short(const std::uint32_t mask)
-{
-    TT_MOP(0 /*mop_type*/, 0 /*done*/, 7 /*loop_count*/, mask & 0xffu);
-}
-
-// Constant count > 8 with runtime mask writes MOP_CFG unconditionally.
-extern "C" __attribute__((noinline, used)) void run_template0_runtime_mask_long(const std::uint32_t mask)
-{
-    Template0Runner::run<9>(mask);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_run_template0_runtime_mask_long(const std::uint32_t mask)
-{
-    TT_MOP_CFG(mask >> 8);
-    TT_MOP(0 /*mop_type*/, 0 /*done*/, 8 /*loop_count*/, mask & 0xffu);
-}
-
-extern "C" __attribute__((noinline, used)) std::uint32_t get_template0_operation_runtime_mask(const std::uint32_t mask)
-{
-    return Template0Runner::operation_queued<9, mop::MaskHigh::Preset>(mask).word;
-}
-
-extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0_operation_runtime_mask(const std::uint32_t mask)
-{
-    return TT_OP_MOP(0 /*mop_type*/, 1 /*done*/, 8 /*loop_count*/, mask & 0xffu);
 }
 
 // MaskHigh::Preset omits MOP_CFG; configure_mask_high writes the upper 24 bits explicitly.
 extern "C" __attribute__((noinline, used)) void run_template0_preset()
 {
-    Template0Runner::configure_mask_high(0x12345u);
-    Template0Runner::run<32, mop::MaskHigh::Preset>(0x12345u);
+    Template0Runner::configure_mask_high<0x12345u>();
+    Template0Runner::run<32, 0x12345u, mop::MaskHigh::Preset>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template0_preset()
@@ -174,29 +130,9 @@ extern "C" __attribute__((noinline, used)) void reference_run_template0_preset()
     TTI_MOP(0 /*mop_type*/, 0 /*done*/, 31 /*loop_count*/, 0x45u /*zmask_lo8*/);
 }
 
-extern "C" __attribute__((noinline, used)) void run_template0_runtime_preset(const std::uint32_t mask)
-{
-    Template0Runner::run<9, mop::MaskHigh::Preset>(mask);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_run_template0_runtime_preset(const std::uint32_t mask)
-{
-    TT_MOP(0 /*mop_type*/, 0 /*done*/, 8, mask & 0xffu);
-}
-
-extern "C" __attribute__((noinline, used)) void configure_runtime_mask_high(const std::uint32_t mask)
-{
-    Template0Runner::configure_mask_high(mask);
-}
-
-extern "C" __attribute__((noinline, used)) void reference_configure_runtime_mask_high(const std::uint32_t mask)
-{
-    TT_MOP_CFG(mask >> 8);
-}
-
 extern "C" __attribute__((noinline, used)) std::uint32_t get_template0_operation_boundary()
 {
-    return Template0Runner::operation<8>(0xffu).word;
+    return Template0Runner::operation<8, 0xffu>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0_operation_boundary()
@@ -206,7 +142,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_template0_operation_bank1_preset()
 {
-    return Template0Runner::operation<128, mop::MaskHigh::Preset, mop::Bank::Bank1>(0x12345u).word;
+    return Template0Runner::operation<128, 0x12345u, mop::MaskHigh::Preset, mop::Bank::Bank1>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0_operation_bank1_preset()
@@ -216,7 +152,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_template0_operation_queued_release()
 {
-    return Template0Runner::operation_queued<3>(0x5u).word;
+    return Template0Runner::operation_queued<3, 0x5u>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0_operation_queued_release()
@@ -224,7 +160,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template0
     return TT_OP_MOP(0 /*mop_type*/, 1 /*done*/, 2 /*loop_count*/, 0x5u /*zmask_lo8*/);
 }
 
-// ---- Template 1: programmed counts & inline 10-bit outer / 9-bit inner overrides ----
+// ---- Template 1: programmed counts and compile-time 10-bit outer / 9-bit inner overrides ----
 
 extern "C" __attribute__((noinline, used)) void run_template1_bank0()
 {
@@ -238,7 +174,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_template1_bank0()
 
 extern "C" __attribute__((noinline, used)) void run_template1_bank1()
 {
-    Template1Runner::run<mop::Bank::Bank1>();
+    Template1Runner::run<mop::Overrides {}, mop::Bank::Bank1>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template1_bank1()
@@ -248,7 +184,7 @@ extern "C" __attribute__((noinline, used)) void reference_run_template1_bank1()
 
 extern "C" __attribute__((noinline, used)) void run_template1_queued_keep()
 {
-    Template1Runner::run_queued<mop::BankAction::Keep>();
+    Template1Runner::run_queued<mop::Overrides {}, mop::BankAction::Keep>();
 }
 
 extern "C" __attribute__((noinline, used)) void reference_run_template1_queued_keep()
@@ -266,44 +202,44 @@ extern "C" __attribute__((noinline, used)) void reference_run_template1_queued_r
     TTI_MOP(1 /*mop_type*/, 1 /*done*/, 0 /*loop_count*/, 0 /*zmask_lo8_or_loop_count*/);
 }
 
-extern "C" __attribute__((noinline, used)) void run_template1_const_overrides()
+extern "C" __attribute__((noinline, used)) void run_template1_max_overrides()
 {
-    Template1Runner::run(1023u, 511u);
+    Template1Runner::run<mop::Overrides {.outer = 1023u, .inner = 511u}>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_run_template1_const_overrides()
+extern "C" __attribute__((noinline, used)) void reference_run_template1_max_overrides()
 {
     TTI_MOP(1 /*mop_type*/, 0 /*done*/, 1023u >> 6, ((1023u & 0x3fu) << 9) | 511u);
 }
 
-extern "C" __attribute__((noinline, used)) void run_template1_runtime_outer(const std::uint32_t outer)
+extern "C" __attribute__((noinline, used)) void run_template1_outer_only()
 {
-    Template1Runner::run(outer);
+    Template1Runner::run<mop::Overrides {.outer = 5u}>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_run_template1_runtime_outer(const std::uint32_t outer)
+extern "C" __attribute__((noinline, used)) void reference_run_template1_outer_only()
 {
-    TT_MOP(1 /*mop_type*/, 0 /*done*/, 0 /*loop_count*/, outer << 9);
+    TTI_MOP(1 /*mop_type*/, 0 /*done*/, 0 /*loop_count*/, 5u << 9);
 }
 
-extern "C" __attribute__((noinline, used)) void run_template1_runtime_both(const std::uint32_t outer, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void run_template1_bank1_overrides()
 {
-    Template1Runner::run<mop::Bank::Bank1>(outer, inner);
+    Template1Runner::run<mop::Overrides {.outer = 3u, .inner = 4u}, mop::Bank::Bank1>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_run_template1_runtime_both(const std::uint32_t outer, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reference_run_template1_bank1_overrides()
 {
-    TT_MOP(1 /*mop_type*/, 1 /*done*/, 0 /*loop_count*/, (outer << 9) | inner);
+    TTI_MOP(1 /*mop_type*/, 1 /*done*/, 0 /*loop_count*/, (3u << 9) | 4u);
 }
 
-extern "C" __attribute__((noinline, used)) void run_template1_queued_overrides(const std::uint32_t outer, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void run_template1_queued_overrides()
 {
-    Template1Runner::run_queued(outer, inner);
+    Template1Runner::run_queued<mop::Overrides {.outer = 3u, .inner = 4u}>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_run_template1_queued_overrides(const std::uint32_t outer, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reference_run_template1_queued_overrides()
 {
-    TT_MOP(1 /*mop_type*/, 1 /*done*/, 0 /*loop_count*/, (outer << 9) | inner);
+    TTI_MOP(1 /*mop_type*/, 1 /*done*/, 0 /*loop_count*/, (3u << 9) | 4u);
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_template1_operation_default()
@@ -318,7 +254,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template1
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_template1_operation_overrides()
 {
-    return Template1Runner::operation<mop::Bank::Bank1>(0x2a5u, 0x15au).word;
+    return Template1Runner::operation<mop::Overrides {.outer = 0x2a5u, .inner = 0x15au}, mop::Bank::Bank1>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template1_operation_overrides()
@@ -328,7 +264,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template1
 
 extern "C" __attribute__((noinline, used)) std::uint32_t get_template1_operation_queued()
 {
-    return Template1Runner::operation_queued(7u, 3u).word;
+    return Template1Runner::operation_queued<mop::Overrides {.outer = 7u, .inner = 3u}>().word;
 }
 
 extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template1_operation_queued()
@@ -336,44 +272,12 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template1
     return TT_OP_MOP(1 /*mop_type*/, 1 /*done*/, 7u >> 6, ((7u & 0x3fu) << 9) | 3u);
 }
 
-extern "C" __attribute__((noinline, used)) std::uint32_t get_template1_live_overrides(const std::uint32_t outer, const std::uint32_t inner)
-{
-    return Template1Runner::operation_queued<mop::BankAction::Keep>(outer, inner).word;
-}
-
-extern "C" __attribute__((noinline, used)) std::uint32_t reference_get_template1_live_overrides(const std::uint32_t outer, const std::uint32_t inner)
-{
-    return TT_OP_MOP(1 /*mop_type*/, 0 /*done*/, 0 /*loop_count*/, (outer << 9) | inner);
-}
-
 //--- asserts.cpp
 #include "common.h"
-
-// ASSERT-LABEL: <assert_template1_runtime_outer>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void assert_template1_runtime_outer(const std::uint32_t outer)
-{
-    Template1Runner::run(outer);
-}
-
-// ASSERT-LABEL: <assert_template1_runtime_inner>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void assert_template1_runtime_inner(const std::uint32_t inner)
-{
-    Template1Runner::run(0u, inner);
-}
 
 // ASSERT-LABEL: <assert_template1_end_op>:
 // ASSERT: ebreak
 extern "C" __attribute__((noinline, used)) void assert_template1_end_op(hal::Operation end)
 {
     mop::program(mop::outer<2>(mop::inner<1>(hal::nop::operation::scalar()), end, hal::nop::operation::vector()));
-}
-
-// ASSERT-LABEL: <assert_handle_runtime_inner>:
-// ASSERT: ebreak
-extern "C" __attribute__((noinline, used)) void assert_handle_runtime_inner(const std::uint32_t inner)
-{
-    const auto program = mop::program_queued(mop::outer<2>(mop::inner<1>(hal::nop::operation::scalar())));
-    program.run({.inner = inner});
 }

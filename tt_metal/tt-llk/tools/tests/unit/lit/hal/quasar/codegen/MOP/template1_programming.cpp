@@ -193,15 +193,15 @@ extern "C" __attribute__((noinline, used)) void reference_program_last_outer()
 
 // ---- SW Bank1 ----
 
-extern "C" __attribute__((noinline, used)) void program_complete_bank1(const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void program_complete_bank1()
 {
     const auto program = mop::program<mop::Bank::Bank1>(complete);
     program.run();
-    program.run({.inner = inner});
-    hal::run(program.operation({.outer = 2}));
+    program.run<mop::Overrides {.inner = 6u}>();
+    hal::run(program.operation<mop::Overrides {.outer = 2u}>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_program_complete_bank1(const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reference_program_complete_bank1()
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
     hal::sync::wait::mop_expander_idle();
@@ -216,7 +216,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_complete_bank1
     regs->BANK1_LOOP0_LAST_INSTR  = OP_LAST_OUTER.word;
     regs->BANK1_LOOP1_LAST_INSTR  = OP_LAST_INNER.word;
     TTI_MOP(1, 1, 0, 0);
-    TT_MOP(1, 1, 0, inner);
+    TTI_MOP(1, 1, 0, 6u);
     TTI_MOP(1, 1, 0, 2u << 9);
 }
 
@@ -261,17 +261,17 @@ extern "C" __attribute__((noinline, used)) void reference_program_queued_body_on
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
 }
 
-// ---- Reuse a queued program with live overrides, then release it ----
+// ---- Reuse a queued program with overrides, then release it ----
 
-extern "C" __attribute__((noinline, used)) void reuse_queued(hal::Operation body, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reuse_queued(hal::Operation body)
 {
     const auto program = mop::program_queued(mop::outer<2>(mop::inner<4>(body)));
-    program.run<mop::BankAction::Keep>({.inner = inner});
-    hal::run(program.operation<mop::BankAction::Keep>({.outer = 3}));
-    program.run<mop::BankAction::Release>();
+    program.run<mop::Overrides {.inner = 6u}, mop::BankAction::Keep>();
+    hal::run(program.operation<mop::Overrides {.outer = 3u}, mop::BankAction::Keep>());
+    program.run<mop::Overrides {}, mop::BankAction::Release>();
 }
 
-extern "C" __attribute__((noinline, used)) void reference_reuse_queued(const std::uint32_t body, const std::uint32_t inner)
+extern "C" __attribute__((noinline, used)) void reference_reuse_queued(const std::uint32_t body)
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
     regs->BANK0_LOOP0_LEN            = 2;
@@ -283,7 +283,7 @@ extern "C" __attribute__((noinline, used)) void reference_reuse_queued(const std
     regs->BANK0_LOOP0_LAST_INSTR     = body;
     regs->BANK0_LOOP1_LAST_INSTR     = body;
     regs->MOP_CONFIG                 = MOP_CONFIG_REGS__CONFIG__CFG_DONE_bm;
-    TT_MOP(1, 0, 0, inner);
+    TTI_MOP(1, 0, 0, 6u);
     TTI_MOP(1, 0, 0, 3u << 9);
     TTI_MOP(1, 1, 0, 0);
 }

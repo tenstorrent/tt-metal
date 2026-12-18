@@ -86,7 +86,7 @@ void probe()
 void probe()
 {
     using Loop = hal::mop::Runner<hal::mop::MopTemplate::Template0>;
-    hal::replay::record<0>(hal::sequence<Loop::operation<2>(1u)>);
+    hal::replay::record<0>(hal::sequence<Loop::operation<2, 0x1u>()>);
 }
 
 //--- overflow.cpp

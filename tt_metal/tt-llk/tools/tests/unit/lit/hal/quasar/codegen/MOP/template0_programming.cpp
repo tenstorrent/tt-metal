@@ -179,15 +179,15 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
 
 // ---- SW Bank1 ----
 
-extern "C" __attribute__((noinline, used)) void program_a0_a3_b_otherwise_bank1(const std::uint32_t mask)
+extern "C" __attribute__((noinline, used)) void program_a0_a3_b_otherwise_bank1()
 {
     constexpr auto body = mop::foreach_mask_bit(mop::if_clear(OP_A0, OP_A1, OP_A2, OP_A3, OP_B), mop::otherwise(OP_SKIP_A, OP_SKIP_B));
     const auto program  = mop::program<mop::Bank::Bank1>(body);
-    program.run<9>(mask);
-    hal::run(program.operation<9, mop::MaskHigh::Preset>(mask));
+    program.run<9, 0x145u>();
+    hal::run(program.operation<9, 0x145u, mop::MaskHigh::Preset>());
 }
 
-extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherwise_bank1(const std::uint32_t mask)
+extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherwise_bank1()
 {
     volatile mop_config_regs_t *regs = reference_mop_regs();
     hal::sync::wait::mop_expander_idle();
@@ -200,9 +200,9 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
     regs->BANK1_LOOP_INSTR1       = OP_A3.word;
     regs->BANK1_LOOP0_LAST_INSTR  = OP_SKIP_A.word;
     regs->BANK1_LOOP1_LAST_INSTR  = OP_SKIP_B.word;
-    TT_MOP_CFG(mask >> 8);
-    TT_MOP(0, 1, 8, mask & 0xffu);
-    TT_MOP(0, 1, 8, mask & 0xffu);
+    TTI_MOP_CFG(0x1u);
+    TTI_MOP(0, 1, 8, 0x45u);
+    TTI_MOP(0, 1, 8, 0x45u);
 }
 
 // ---- HW automatic handoff (program_queued) ----
@@ -210,7 +210,7 @@ extern "C" __attribute__((noinline, used)) void reference_program_a0_a3_b_otherw
 extern "C" __attribute__((noinline, used)) void program_queued_a0()
 {
     const auto program = mop::program_queued(mop::foreach_mask_bit(mop::if_clear(OP_A0)));
-    program.run<4, mop::MaskHigh::Auto, mop::BankAction::Keep>();
+    program.run<4, 0u, mop::MaskHigh::Auto, mop::BankAction::Keep>();
     hal::run(program.operation<4>());
 }
 
