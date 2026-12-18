@@ -334,3 +334,11 @@
   Device-side checks on the same text: caches within ~2 % of fp32 at all 32K positions, QSA reader correct on them,
   GDN state matches fp32, prefill/decode chunking-invariant. Long-context accuracy is being re-measured on a clean,
   eval-like long agentic transcript.
+- 18:40 served TTFT at 128/128: **0.271 s** on a quiet host (3 runs 0.266–0.277; decode 11.97 ms/token = 83.5
+  tok/s/user) → **tier FUNCTIONAL** (TTFT ≤ 10× its 62.5 ms ceiling, decode ≥ ...). The adapter adds ~20 ms (slot
+  snapshot now skipped below 1024 tokens: −15 ms); the earlier 0.70 s was host CPU contention (prefill dispatch is
+  GIL/CPU-bound; a CPU reference job used ~9 of 16 cores) — TTFT is measured with no CPU jobs running. Prefill
+  device path T=128 182 ms after device-side MoE routing (prefill agent; MOEK/COMBK/DEVROUTE default, all gates
+  pass). Determinism classified: no slot-state leak (bit-exact under slot reuse); a row's MoE output depends on its
+  batch neighbours at ~1e-8 (accumulation order), which then flips near-tie routes → batched ≠ solo token-for-token.
+  Known limit for now; a fixed-order MoE accumulation is being bounded.
