@@ -23,7 +23,7 @@ class TransportUnavailable(Exception):
 
 @dataclass(frozen=True)
 class Transport:
-    """The MPI transport between the ranks (tt-run --transport), chosen once by main() and made TRANSPORT by run_flow.
+    """The MPI transport between the ranks (tt-run --transport), chosen once by main() and made active by run_flow.
     Each kind owns what it needs: the launch line's MCA arguments, each rank's environment, the launcher and its
     libraries, and whether ULFM runs over it. The choice goes on the launch line, where the environment cannot change
     it (launch_env)."""
@@ -58,20 +58,17 @@ class Transport:
         mpi_args: Optional[List[str]] = None,
         *,
         preflight_problem: Optional[str] = None,
-        this_host_runs_ranks: bool = True,
     ) -> "Transport":
-        """--transport auto|roce|tcp.
+        """--transport tcp|roce|roce-relaxed.
 
-        auto: launch as RoCE whenever tt-run can, and let every rank's host check decide: a host that fails it makes
-        the whole job run again over TCP (run_flow). This host's own RDMA port and Open MPI component are checked first
-        only when this host runs ranks too (this_host_runs_ranks: the hosts --mpi-args names include it, or none are
-        named), since that attempt would fail anyway; a launch host that only launches (a CI runner, a login node) does
-        not decide for the workers. Falling back is logged at WARNING when RoCE was within reach (a pml/btl in
-        --mpi-args, a missing or PMIx-less tt-run-rank or --debug-gdbserver disables it) and at INFO when this host
-        runs ranks and simply has no RDMA port or component. A pml or btl in --mpi-args is left alone.
+        tcp and roce are strict: the job runs on that transport or not at all (TransportUnavailable), and a pml or btl
+        in --mpi-args that contradicts the choice is an error, so a line that asks for RoCE never runs over TCP.
 
-        roce and tcp are strict: the job runs on that transport or not at all (TransportUnavailable), and a pml in
-        --mpi-args that contradicts the choice is an error, so a line that asks for RoCE never runs over TCP."""
+        roce-relaxed launches as RoCE and lets every rank's host check decide: a host that cannot carry RoCE stops the
+        job before any program starts and the whole job runs again over TCP (run_flow). Nothing about the hosts is
+        checked up front. Only what would make that back-out impossible keeps the job off RoCE from the start, with a
+        WARNING: a pml or btl in --mpi-args (the job chose its own transport, which tt-run neither changes nor reruns),
+        or no tt-run-rank able to run and cross-check the host checks (preflight_problem)."""
         user = list(mpi_args or [])
         pml = mca_param_value(user, "pml")
         ucx_pml = RoceTransport.ulfm_disabled(user)  # fault tolerance off: the UCX PML; on (the default): ob1 + UCT
@@ -80,48 +77,43 @@ class Transport:
                 raise TransportUnavailable(f"--transport tcp contradicts --mpi-args' pml {pml}: drop one of the two")
             logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (--transport tcp)")
             return TcpTransport()
+        overrides = [k for k in ("pml", "btl") if prrte.has_mca_param(user, k)]
         if choice == "roce":
-            overrides = [k for k in ("pml", "btl") if prrte.has_mca_param(user, k)]
             if overrides:
                 raise TransportUnavailable(
-                    f"--transport roce sets the PML itself: drop {' and '.join(overrides)} from --mpi-args, or use "
-                    "--transport auto, which leaves them to --mpi-args"
+                    f"--transport roce sets the PML and BTL itself: drop {' and '.join(overrides)} from --mpi-args"
+                )
+            if preflight_problem:
+                raise TransportUnavailable(
+                    f"--transport roce cannot run this job: {preflight_problem}. Resolve that, or pass --transport tcp "
+                    "(or roce-relaxed, which backs out to TCP)"
                 )
             roce = RoceTransport(roce_home, explicit=True, ucx_pml=ucx_pml)
-            problems = [preflight_problem] if preflight_problem else roce.problems(this_host=False)
-            if problems:
-                raise TransportUnavailable(
-                    f"--transport roce cannot run this job: {'; '.join(problems)}. Resolve that, or pass --transport "
-                    "tcp (or auto, which takes TCP by itself)"
-                )
-            logger.info(f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; {roce_home or 'installed Open MPI'})")
+            logger.info(
+                f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; every rank checks its host before any "
+                f"program starts; {roce_home or 'installed Open MPI'})"
+            )
             return roce
-        overrides = [k for k in ("pml", "btl") if prrte.has_mca_param(user, k)]
         if overrides:
-            # The job picks its own PML or BTL (--mpi-args wins): tt-run neither switches to RoCE nor reruns it.
             names = " and ".join(f"--mca {k} {mca_param_value(user, k)}" for k in overrides)
             logger.warning(
                 f"{TT_RUN_PREFIX} WARNING: RoCE is disabled for this job: --mpi-args sets {names}, so tt-run adds no "
-                "transport of its own and the job runs as written (no fallback either). Drop it from --mpi-args to let "
-                "--transport auto choose RoCE, or pass --transport roce."
+                "transport of its own and the job runs as written (no back-out either). Drop it from --mpi-args to "
+                "let --transport roce-relaxed launch as RoCE, or pass --transport roce."
+            )
+            return TcpTransport()
+        if preflight_problem:
+            logger.warning(
+                f"{TT_RUN_PREFIX} WARNING: RoCE is disabled for this job and it runs over TCP: {preflight_problem}. "
+                "Resolve that to run over RoCE."
             )
             return TcpTransport()
         roce = RoceTransport(roce_home, ucx_pml=ucx_pml)
-        problems = [preflight_problem] if preflight_problem else roce.problems(this_host=this_host_runs_ranks)
-        if problems:
-            if this_host_runs_ranks and (roce.detect_nic() is None or not roce.has_component(roce.launcher_path())):
-                logger.info(f"{TT_RUN_PREFIX} MPI transport: tcp (RoCE not available: {'; '.join(problems)})")
-            else:  # this host could carry RoCE: something on the tt-run side disables it, which deserves attention
-                logger.warning(
-                    f"{TT_RUN_PREFIX} WARNING: RoCE is disabled for this job and it runs over TCP: "
-                    f"{'; '.join(problems)}. Resolve that to run over RoCE."
-                )
-            return TcpTransport()
-        port = roce.detect_nic() if this_host_runs_ranks else None
+        port = roce.detect_nic()
         logger.info(
-            f"{TT_RUN_PREFIX} MPI transport: roce ({roce.describe()}; "
-            f"{f'port {port}' if port else 'each rank checks its host before any program starts'}, "
-            f"{roce_home or 'installed Open MPI'})"
+            f"{TT_RUN_PREFIX} MPI transport: roce-relaxed ({roce.describe()}; launched as RoCE"
+            f"{f', this host: port {port}' if port else ''}; every rank checks its host before any program starts, "
+            f"and a host that cannot carry RoCE backs the whole job out to TCP; {roce_home or 'installed Open MPI'})"
         )
         return roce
 
@@ -268,7 +260,8 @@ class RoceTransport(Transport):
         )
 
     def cli_args(self) -> List[str]:
-        return ["--transport", "roce", *(["--roce-home", str(self.home)] if self.home else [])]
+        mode = "roce" if self.explicit else "roce-relaxed"
+        return ["--transport", mode, *(["--roce-home", str(self.home)] if self.home else [])]
 
     def __eq__(self, other: object) -> bool:  # the same transport whether chosen by auto or asked for
         return isinstance(other, RoceTransport) and (other.home, other.ucx_pml) == (self.home, self.ucx_pml)
@@ -315,24 +308,6 @@ class RoceTransport(Transport):
             pass
         return None
 
-    def launcher_path(self) -> str:
-        return self.launcher() or prrte.default_mpi_launcher()
-
-    def component(self) -> str:
-        """The Open MPI component this flavour needs: pml/ucx, or btl/uct."""
-        return "UCX PML" if self.ucx_pml else "UCT BTL"
-
-    def has_component(self, launcher: str) -> bool:
-        """Whether this launcher's Open MPI was built with the component this flavour needs (its ompi_info lists
-        pml/ucx or btl/uct; both come with --with-ucx), with the libraries the launcher will run with."""
-        ompi_info = Path(shutil.which(launcher) or launcher).resolve().parent / "ompi_info"
-        env = {**os.environ, "LD_LIBRARY_PATH": self.library_path(os.environ.get("LD_LIBRARY_PATH", ""))}
-        try:
-            out = subprocess.run([str(ompi_info), "--parsable"], capture_output=True, text=True, timeout=30, env=env)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return ("mca:pml:ucx:" if self.ucx_pml else "mca:btl:uct:") in out.stdout
-
     @staticmethod
     def ulfm_requested(mpi_args: List[str]) -> bool:
         """Whether the job asks for ULFM: --with-ft, or mpi_ft_enable on the line (which wins), else in the
@@ -359,19 +334,6 @@ class RoceTransport(Transport):
             elif a.startswith("--with-ft="):
                 value = "0" if a.partition("=")[2].strip().lower() in off else "1"
         return value is not None and value.strip().lower() in off
-
-    def problems(self, this_host: bool = True) -> List[str]:
-        """Why the job cannot run it (none when it can). this_host: this host's RDMA port and the launcher's UCX
-        component; an explicit --transport roce leaves both to every rank's own check (the ranks' Open MPI is what
-        counts: on SC4 the launcher runs its own)."""
-        problems = []
-        if this_host and self.detect_nic() is None:
-            problems.append("no ACTIVE RDMA port with a verbs device (/dev/infiniband) on this host")
-        if this_host and not problems:  # explicit roce: the ranks check their own Open MPI (E103)
-            launcher = self.launcher_path()
-            if not self.has_component(launcher):
-                problems.append(f"{launcher} has no {self.component()} (install-openmpi.sh builds one; or --roce-home)")
-        return problems
 
 
 # One selection for both launch phases and the job-wide TCP retry.

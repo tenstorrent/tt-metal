@@ -238,48 +238,41 @@ tt-run \
 
 ### Transport between hosts
 
-`tt-run --transport auto|roce|tcp` (default `auto`) picks how the ranks talk. tt-run puts the choice on the launch
-line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it (tt-run drops them and says so).
+`tt-run --transport tcp|roce|roce-relaxed` (default `tcp`) picks how the ranks talk. tt-run puts the choice on the
+launch line, so an `OMPI_MCA_pml` or `OMPI_MCA_btl` in the environment cannot change it (tt-run drops them and says
+so).
 
 | `--transport` | Launch line | Each rank gets |
 |---|---|---|
-| `tcp` | `--mca pml ob1 --mca btl self,tcp` and the TCP interface (`--tcp-interface`, else the site's, else all but `docker0,lo`) | `--mca mpi_ft_enable 1` (wrapped ranks) |
+| `tcp` (default) | `--mca pml ob1 --mca btl self,tcp` and the TCP interface (`--tcp-interface`, else the site's, else all but `docker0,lo`) | `--mca mpi_ft_enable 1` (wrapped ranks) |
 | `roce` | `--mca pml ob1 --mca btl self,sm,uct`: Open MPI's fault-tolerant PML over UCX's transport layer | `--mca mpi_ft_enable 1`; its own RDMA device as `OMPI_MCA_btl_uct_memory_domains`, set by tt-run-rank |
 | `roce`, fault tolerance off (`--mpi-args "--mca mpi_ft_enable 0"` or `--with-ft no`) | `--mca pml ucx` | `UCX_TLS=rc,sm,self` |
-| `auto` | launched as `roce` whenever tt-run can, and every rank's host check decides (below); otherwise `tcp`, and the log says why | |
+| `roce-relaxed` | as `roce`; a host that cannot carry RoCE backs the whole job out to `tcp` | as `roce` |
 
 RoCE keeps ULFM: it runs ob1 over the UCT BTL, so a ULFM job (the default for wrapped ranks, or an explicit
 `--with-ft ulfm` / `mpi_ft_enable 1`) gets RDMA and fault tolerance together. Only a job that turns fault tolerance
 off runs the UCX PML, which is faster to set up but which ULFM crashes (a segfault in MPI_Init; Open MPI disables
 `pml/ucx` under `--with-ft ulfm`).
 
-`tcp` and `roce` are strict: tt-run runs the job on that transport or stops before launching anything, naming the
-reason. `auto` is the only mode that falls back, and it decides as late as it can: the job launches as RoCE and each
-rank's tt-run-rank checks its own host before any program starts; if one fails, the whole job runs again over TCP.
-The launch host's own RDMA port and Open MPI component are checked first only when a rank runs on it (the hosts
-`--mpi-args` names with `--host`, a rankfile or a hostfile include it, or none are named), since that launch would
-fail anyway; a host that only launches (a CI runner, a login node) does not decide for the workers. `auto` takes TCP
-without launching when `tt-run-rank` is missing or built without PMIx (the ranks could not cross-check their host
-checks, so every multi-rank job would stop with E601) or `--debug-gdbserver` takes the wrapper's place, with a
-WARNING; a launch host that runs ranks but has no RDMA port or component gets a plain INFO line. In `roce` each of
-these is an error.
+Nothing about the hosts is checked before launching: the launch host may run no rank at all (a CI runner, a login
+node). Each rank's tt-run-rank checks its own host before its program runs and compares every rank's result
+(`README_tt_run_rank.md`); a host without RDMA, without the UCT BTL or UCX PML in the Open MPI it loads, or without
+enough locked memory reports code 1xx (RoCE), and no program starts. What happens then is the only difference between
+the two RoCE modes: `roce` ends the job with that host's reason; `roce-relaxed` warns naming the host and runs the
+whole job again over TCP, since RoCE and TCP ranks cannot share a job. `--job-timeout` is one deadline for the job:
+the TCP rerun gets what the RoCE attempt left of it, and when the attempt spent it tt-run stops instead of rerunning.
 
-`--mpi-args` is the low-level override. A `--mca pml` or `--mca btl` there is the job's own transport choice: `auto`
-leaves it alone, adds nothing (it neither picks RoCE nor reruns anything over TCP) and WARNS that RoCE is disabled for
-the job; `tcp` accepts `pml ob1` or a `btl` list and refuses any other PML; `roce` refuses both, because it sets the
-PML and BTL itself (`btl_uct_memory_domains` may be set, and wins over the rank's own device). Other `--mpi-args` are
-passed through on every transport.
+Two things keep a job off RoCE before launching, because they would make the back-out itself impossible: no
+`tt-run-rank` able to run and cross-check the host checks (missing, built without PMIx, or replaced by
+`--debug-gdbserver`), and a `--mca pml` or `--mca btl` in `--mpi-args`, which is the job's own transport choice.
+`roce-relaxed` then runs over TCP with a WARNING saying that RoCE is disabled and why; `roce` stops with an error.
+`tcp` accepts `pml ob1` or a `btl` list in `--mpi-args` and refuses any other PML. Other `--mpi-args` are passed
+through on every transport (`btl_uct_memory_domains` there wins over the rank's own device).
 
-Each rank's tt-run-rank checks its own host before its program runs and compares every rank's result
-(`README_tt_run_rank.md`); a host without RDMA, UCX or enough locked memory reports code 1xx (RoCE) and no program
-starts. Under `auto` tt-run, reading the reports from its guard, warns naming the host and runs the whole job again
-over TCP, since RoCE and TCP ranks cannot share a job; under `roce` it stops with that host's reason. `--job-timeout`
-is one deadline for the job: the TCP rerun gets what the RoCE attempt left of it, and when the attempt spent it tt-run
-stops instead of rerunning. The wrapper can notify workloads about peer exits over PMIx on either transport. The UCT
-BTL and the UCX PML come from the installed Open MPI when it was built with UCX
-(`dockerfile/scripts/install-openmpi.sh`), or from a separate install: `--roce-home <dir>` (or `TT_RUN_ROCE_HOME`), a
-directory holding `ompi-ucx/` and `ucx/`, whose `mpirun` launches the job and whose libraries come first for every
-rank. `--bare` adds none of this.
+The wrapper can notify workloads about peer exits over PMIx on either transport. The UCT BTL and the UCX PML come from
+the installed Open MPI when it was built with UCX (`dockerfile/scripts/install-openmpi.sh`), or from a separate
+install: `--roce-home <dir>` (or `TT_RUN_ROCE_HOME`), a directory holding `ompi-ucx/` and `ucx/`, whose `mpirun`
+launches the job and whose libraries come first for every rank. `--bare` adds none of this.
 
 ---
 

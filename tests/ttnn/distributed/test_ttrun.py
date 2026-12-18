@@ -3622,9 +3622,9 @@ class TestRankReport:
 
 
 class TestRoceTransport:
-    """--transport: one Transport chosen in main(). RoCE is ob1 over the UCT BTL with ULFM on (the default), or the
-    UCX PML with UCX_TLS in each rank's environment and no ULFM when the job turns fault tolerance off; TCP is the ob1
-    PML over the TCP BTL."""
+    """--transport: one Transport chosen in main(). RoCE (roce, or roce-relaxed, which backs out to TCP when a host
+    cannot carry it) is ob1 over the UCT BTL with ULFM on, or the UCX PML with UCX_TLS in each rank's environment and
+    no ULFM when the job turns fault tolerance off; TCP (the default) is the ob1 PML over the TCP BTL."""
 
     @pytest.fixture(autouse=True)
     def tcp_after(self, monkeypatch):
@@ -3646,9 +3646,10 @@ class TestRoceTransport:
 
     @staticmethod
     def _rdma(m, nic="mlx5_0:1 (Ethernet)", ucx=True):
-        return patch.object(m.RoceTransport, "detect_nic", return_value=nic), patch.object(
-            m.RoceTransport, "has_component", return_value=ucx
-        )
+        """What this host looks like (only the log line reads it now: selection checks nothing about the hosts)."""
+        import contextlib
+
+        return patch.object(m.RoceTransport, "detect_nic", return_value=nic), contextlib.nullcontext()
 
     def test_tcp_is_ob1_over_the_tcp_btl(self):
         from ttnn.distributed import ttrun as m
@@ -3676,25 +3677,22 @@ class TestRoceTransport:
 
         a, b = self._rdma(m)
         with a, b:
-            for choice in ("auto", "roce"):
+            for choice in ("roce-relaxed", "roce"):
                 t, warned = self._warned(lambda: m.Transport.resolve(choice, None, mpi_args))
                 assert (t, warned) == (m.RoceTransport(ucx_pml=ucx_pml), ""), (choice, t, warned)
                 assert t.ulfm is not ucx_pml and t.pml == ("ucx" if ucx_pml else "ob1")
 
-    @pytest.mark.parametrize("ucx", [True, False], ids=["component", "no_component"])
-    def test_auto_warns_when_this_host_could_carry_roce_but_tt_run_cannot_use_it(self, ucx, expect_error):
-        """A fallback the user can act on (a wrapper problem on an RDMA host) is a WARNING; a host without RDMA or a
-        launcher without the component is plain INFO. An explicit roce stops either way."""
+    def test_roce_relaxed_warns_when_tt_run_rank_cannot_run_the_host_checks(self, expect_error):
+        """The one thing that keeps roce-relaxed off RoCE before launching is what would make the back-out itself
+        impossible: no wrapper to run and cross-check the host checks. That is a WARNING; roce stops."""
         from ttnn.distributed import ttrun as m
 
-        a, b = self._rdma(m, ucx=ucx)
-        with a, b:
-            why = "tt-run-rank was not found, so ranks cannot run the RoCE host checks"
-            t, warned = self._warned(lambda: m.Transport.resolve("auto", None, [], preflight_problem=why))
-            assert t == m.TcpTransport()
-            assert ("RoCE is disabled for this job" in warned and why in warned) is ucx, warned
-            with expect_error(m.TransportUnavailable, why):
-                m.Transport.resolve("roce", None, [], preflight_problem=why)
+        why = "tt-run-rank was not found, so ranks cannot run the RoCE host checks"
+        t, warned = self._warned(lambda: m.Transport.resolve("roce-relaxed", None, [], preflight_problem=why))
+        assert t == m.TcpTransport()
+        assert "RoCE is disabled for this job" in warned and why in warned, warned
+        with expect_error(m.TransportUnavailable, why):
+            m.Transport.resolve("roce", None, [], preflight_problem=why)
 
     @pytest.mark.parametrize(
         "choice,mca,outcome",
@@ -3722,7 +3720,7 @@ class TestRoceTransport:
 
     def test_a_wrapper_without_pmix_keeps_auto_on_tcp_and_stops_an_explicit_roce(self, monkeypatch, expect_error):
         """tt-run-rank built without PMIx cannot cross-check the hosts: a multi-rank RoCE job would stop with E601, so
-        auto takes TCP before launching and --transport roce refuses."""
+        roce-relaxed takes TCP before launching and --transport roce refuses."""
         from ttnn.distributed import ttrun as m
 
         m.RoceTransport.wrapper_has_pmix.cache_clear()
@@ -3731,12 +3729,12 @@ class TestRoceTransport:
         assert problem and "without PMIx" in problem
         a, b = self._rdma(m)
         with a, b:
-            t, warned = self._warned(lambda: m.Transport.resolve("auto", None, [], preflight_problem=problem))
+            t, warned = self._warned(lambda: m.Transport.resolve("roce-relaxed", None, [], preflight_problem=problem))
             assert t == m.TcpTransport() and "RoCE is disabled for this job" in warned and problem in warned, warned
             with expect_error(m.TransportUnavailable, "without PMIx"):
                 m.Transport.resolve("roce", None, [], preflight_problem=problem)
 
-    @pytest.mark.parametrize("choice", ["auto", "roce"])
+    @pytest.mark.parametrize("choice", ["roce-relaxed", "roce"])
     def test_roce_puts_ob1_and_the_uct_btl_on_the_line_and_keeps_ulfm(self, monkeypatch, choice):
         from ttnn.distributed import ttrun as m
 
@@ -3751,7 +3749,7 @@ class TestRoceTransport:
         assert m.peer_failure_mca_args([], "tt-run-rank") == ["--mca", "mpi_ft_enable", "1"], "ULFM stays on"
         assert m.default_multihost_mpi_args("eth0", ["--mca", "btl", "self,uct"]) == ["--mca", "pml", "ob1"]
 
-    @pytest.mark.parametrize("choice", ["auto", "roce"])
+    @pytest.mark.parametrize("choice", ["roce-relaxed", "roce"])
     def test_roce_without_fault_tolerance_puts_the_ucx_pml_on_the_line_and_ucx_tls_in_each_rank(
         self, monkeypatch, choice
     ):
@@ -3767,7 +3765,9 @@ class TestRoceTransport:
         assert t.rank_env("/lib") == {"UCX_TLS": "rc,sm,self"}
         assert m.peer_failure_mca_args(off, "tt-run-rank") == [], "ULFM crashes the UCX PML"
 
-    @pytest.mark.parametrize("choice,debug", [("auto", False), ("roce", False), ("auto", True), ("roce", True)])
+    @pytest.mark.parametrize(
+        "choice,debug", [("roce-relaxed", False), ("roce", False), ("roce-relaxed", True), ("roce", True)]
+    )
     def test_both_phases_use_tcp_without_rank_preflight(
         self, choice, debug, runner, monkeypatch, sample_rank_binding_yaml, sample_mesh_graph_descriptor
     ):
@@ -3875,58 +3875,26 @@ class TestRoceTransport:
         assert detect() is None
 
     @pytest.mark.parametrize("mca", [["--mca", "pml", "ucx"], ["--mca", "btl", "self,tcp"]], ids=["pml", "btl"])
-    def test_a_pml_or_btl_in_mpi_args_keeps_auto_off_roce_with_a_warning(self, mca):
-        """The job chose its own MPI transport: auto neither picks RoCE nor reruns it over TCP, and says so."""
+    def test_a_pml_or_btl_in_mpi_args_keeps_roce_relaxed_off_roce_with_a_warning(self, mca):
+        """The job chose its own MPI transport: roce-relaxed neither picks RoCE nor reruns it over TCP, and says so."""
         from ttnn.distributed import ttrun as m
 
         a, b = self._rdma(m)
         with a, b:
-            t, warned = self._warned(lambda: m.Transport.resolve("auto", None, mca))
+            t, warned = self._warned(lambda: m.Transport.resolve("roce-relaxed", None, mca))
         assert t == m.TcpTransport()
         assert "RoCE is disabled for this job" in warned and f"--mca {mca[1]} {mca[2]}" in warned, warned
 
-    def test_without_a_port_here_auto_takes_tcp_and_roce_leaves_it_to_the_ranks(self):
+    def test_without_a_port_here_both_roce_modes_launch_and_leave_it_to_the_ranks(self):
+        """Nothing about the hosts is checked before launching: the launch host may run no rank at all (a CI runner,
+        a login node), and the ranks' own host checks decide."""
         from ttnn.distributed import ttrun as m
 
-        for nic, ucx in ((None, True), ("mlx5_0:1 (Ethernet)", False)):  # no port here; a launcher without the UCT BTL
-            a, b = self._rdma(m, nic=nic, ucx=ucx)
-            with a, b:
-                assert self._warned(lambda: m.Transport.resolve("auto")) == (
-                    m.TcpTransport(),
-                    "",
-                ), "INFO, not a warning"
-                assert self._warned(lambda: m.Transport.resolve("roce")) == (m.RoceTransport(), "")
-
-    def test_auto_launches_as_roce_and_lets_the_ranks_decide_when_this_host_only_launches(self):
-        """A launch host without RDMA (a CI runner, a login node) that runs no rank does not decide for the workers:
-        auto launches as RoCE and the ranks' host checks decide (run_flow backs out to TCP if one fails)."""
-        from ttnn.distributed import ttrun as m
-
-        a, b = self._rdma(m, nic=None, ucx=False)
+        a, b = self._rdma(m, nic=None)
         with a, b:
-            t, warned = self._warned(lambda: m.Transport.resolve("auto", this_host_runs_ranks=False))
-            assert (t, warned) == (m.RoceTransport(), "")
-            why = "tt-run-rank was not found, so ranks cannot run the RoCE host checks"
-            t, warned = self._warned(
-                lambda: m.Transport.resolve("auto", preflight_problem=why, this_host_runs_ranks=False)
-            )
-            assert t == m.TcpTransport() and "RoCE is disabled for this job" in warned, warned
-
-    def test_this_host_runs_ranks_reads_the_hosts_mpi_args_names(self, tmp_path):
-        from ttnn.distributed import ttrun as m
-
-        me = m.prrte._host_names()[0]
-        rankfile = tmp_path / "rankfile"
-        rankfile.write_text("rank 0=nodeA slot=0\nrank 1=nodeB slot=0\n")
-        hostfile = tmp_path / "hostfile"
-        hostfile.write_text("# workers\nnodeC slots=1\nnodeD:2\n")
-        assert m.rank_hosts_in_mpi_args([]) is None and m.this_host_runs_ranks([]), "no hosts named: ranks run here"
-        assert m.rank_hosts_in_mpi_args(["--host", "nodeA:1,nodeB.site:1"]) == {"nodeA", "nodeB"}
-        assert m.rank_hosts_in_mpi_args(["--rankfile", str(rankfile)]) == {"nodeA", "nodeB"}
-        assert m.rank_hosts_in_mpi_args(["-hostfile", str(hostfile), "--host=nodeE"]) == {"nodeC", "nodeD", "nodeE"}
-        assert not m.this_host_runs_ranks(["--rankfile", str(rankfile)])
-        assert m.this_host_runs_ranks(["--host", f"{me}:2,nodeB:2"])
-        assert m.rank_hosts_in_mpi_args(["--rankfile", str(tmp_path / "missing")]) == set(), "unreadable: none"
+            assert self._warned(lambda: m.Transport.resolve("roce-relaxed")) == (m.RoceTransport(), "")
+            assert self._warned(lambda: m.Transport.resolve("roce")) == (m.RoceTransport(explicit=True), "")
+            assert not m.Transport.resolve("roce-relaxed").explicit and m.Transport.resolve("roce").explicit
 
     _STOP_LINE = (
         "[1,1]<stderr>: [rank 1] E101 ROCE_NO_RDMA_PORT: no ACTIVE RDMA port with its verbs device (/dev/infiniband) "
@@ -4003,7 +3971,8 @@ class TestRoceTransport:
         from ttnn.distributed import ttrun as m
 
         assert m.TcpTransport().cli_args() == ["--transport", "tcp"]
-        assert m.RoceTransport(tmp_path).cli_args() == ["--transport", "roce", "--roce-home", str(tmp_path)]
+        assert m.RoceTransport(tmp_path).cli_args() == ["--transport", "roce-relaxed", "--roce-home", str(tmp_path)]
+        assert m.RoceTransport(explicit=True).cli_args() == ["--transport", "roce"]
 
 
 @pytest.mark.parametrize("target", ["wrapper", "child"])

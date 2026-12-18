@@ -234,7 +234,7 @@
         | tee "${PIPELINE_DIR}/mpi_transport_roce.log"
       # the script checks each case's transport itself (the UCX PML and an rc transport for the roce cases); here
       # only that both roce cases ran and passed, so "not tested" can never pass on this pool
-      for c in raw_mpi_roce raw_mpi_roce_ulfm tt_metal_roce tt_metal_auto tt_metal_roce_ucx; do
+      for c in raw_mpi_roce raw_mpi_roce_ulfm tt_metal_roce tt_metal_roce_relaxed tt_metal_roce_ucx; do
         grep -qE "PASS +${c}\b" "${PIPELINE_DIR}/mpi_transport_roce.log" \
           || { echo "::error::${c} did not pass on the RoCE pool"; return 1; }
       done

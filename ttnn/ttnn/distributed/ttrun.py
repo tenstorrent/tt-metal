@@ -22,7 +22,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from enum import Enum
-from typing import Callable, Dict, List, Literal, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import click
 import yaml
@@ -1034,48 +1034,6 @@ def extract_rankfile_path_from_mpi_args_list(mpi_args: List[str]) -> Optional[Pa
             continue
         i += 1
     return None
-
-
-def rank_hosts_in_mpi_args(mpi_args: List[str]) -> Optional[Set[str]]:
-    """The bare host names --mpi-args places ranks on (--host csv with optional :slots, a rankfile, a hostfile), or
-    None when it names none (the ranks then run here)."""
-    hosts: Set[str] = set()
-    named = False
-    i = 0
-    while i < len(mpi_args):
-        arg, value = mpi_args[i], None
-        for opt in ("--host", "-host", "--rankfile", "-rankfile", "-rf", "--hostfile", "-hostfile", "--machinefile"):
-            if arg == opt and i + 1 < len(mpi_args):
-                value, i = mpi_args[i + 1], i + 1
-            elif arg.startswith(opt + "="):
-                value = arg.split("=", 1)[1]
-            else:
-                continue
-            named = True
-            if opt in ("--host", "-host"):
-                hosts.update(t.split(":")[0].strip() for t in value.split(",") if t.strip())
-            elif opt in ("--rankfile", "-rankfile", "-rf"):
-                try:
-                    hosts.update(parse_rankfile(Path(value)).values())
-                except (OSError, ValueError):
-                    pass
-            else:
-                try:
-                    for line in Path(value).read_text().splitlines():
-                        if line.split("#")[0].split():
-                            hosts.add(line.split("#")[0].split()[0].split(":")[0])
-                except OSError:
-                    pass
-            break
-        i += 1
-    return {h.split(".")[0] for h in hosts} if named else None
-
-
-def this_host_runs_ranks(mpi_args: List[str]) -> bool:
-    """Whether a rank of this job runs on the launch host: it is among the hosts --mpi-args names, or none are named.
-    A host that only launches (a CI runner, a login node) must not decide the transport for the workers."""
-    hosts = rank_hosts_in_mpi_args(mpi_args)
-    return hosts is None or any(h.split(".")[0] in hosts for h in prrte._host_names())
 
 
 def mpi_args_host_csvs_need_oversubscribe(mpi_args: List[str]) -> bool:
@@ -3395,7 +3353,7 @@ def run_flow(
 ) -> None:
     """Run a launch flow (Phase 1 and the job) on transport, which becomes transports.active, within one --job-timeout
     budget: the flow gets what is left of it, and so does a retry. When a host turns out unable to carry RoCE (its rank
-    reports a RoCE code before any program starts: RoceTransport.Unusable) and auto chose RoCE, transports.active becomes
+    reports a RoCE code before any program starts: RoceTransport.Unusable) and --transport roce-relaxed chose RoCE, transports.active becomes
     TCP and the whole flow runs again with the remaining budget, with a warning; RoCE and TCP ranks cannot share a job.
     An explicit --transport roce stops instead, and so does a spent budget."""
     deadline = None if job_timeout is None else time.monotonic() + job_timeout
@@ -3407,7 +3365,7 @@ def run_flow(
         if isinstance(transport, RoceTransport) and transport.explicit:
             raise click.ClickException(
                 f"{TT_RUN_PREFIX} --transport roce cannot run this job: {unusable}. Resolve that, or pass "
-                "--transport tcp (or auto, which would have run it over TCP)"
+                "--transport tcp (or roce-relaxed, which backs out to TCP)"
             )
         left = remaining()
         if left is not None and left <= 1.0:
@@ -3530,12 +3488,13 @@ def run_flow(
 )
 @click.option(
     "--transport",
-    type=click.Choice(["auto", "roce", "tcp"]),
-    default="auto",
-    help="MPI transport between hosts. 'auto' (default) uses RoCE (Open MPI UCX PML over RC verbs) when the launch "
-    "host has an ACTIVE RDMA port and UCX, else TCP; 'roce' leaves every host to its rank's check. A host that cannot "
-    "carry RoCE stops the job before any program starts and tt-run runs it again over TCP with a warning naming it; "
-    "'tcp' keeps the TCP defaults. Ignored with --bare.",
+    type=click.Choice(["tcp", "roce", "roce-relaxed"]),
+    default="tcp",
+    help="MPI transport between hosts. 'tcp' (default): ob1 over the TCP BTL. 'roce': RDMA, as ob1 over the UCT BTL "
+    "with ULFM kept (the UCX PML when the job turns fault tolerance off); every rank checks its host before any "
+    "program starts, and a host that cannot carry RoCE ends the job with that reason. 'roce-relaxed': launched as "
+    "'roce', but a host that cannot carry RoCE backs the whole job out to TCP with a warning naming it. Ignored with "
+    "--bare.",
 )
 @click.option(
     "--roce-home",
@@ -3698,7 +3657,6 @@ def main(
                 preflight_problem=RoceTransport.preflight_problem(
                     launcher.find_tt_run_rank_executable(), debug_gdbserver
                 ),
-                this_host_runs_ranks=this_host_runs_ranks(list(mpi_args or [])),
             )
         )
     except TransportUnavailable as e:
