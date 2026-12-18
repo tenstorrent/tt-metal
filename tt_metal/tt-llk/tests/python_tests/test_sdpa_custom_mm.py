@@ -558,4 +558,11 @@ def test_sdpa_custom_mm_after_sdpa_bcast_col_srca_srcb_reuse():
         # --compile-producer stops after the first build; go on to build the second kernel.
         if TestConfig.SKIP_JUST_FOR_COMPILE_MARKER not in str(skip):
             raise
-    _run(2, 64, 64, signal_granularity=1, read_transposed=False, mm_transpose=False)
+    _run(
+        M=2,
+        K=64,
+        N=64,
+        signal_granularity=1,
+        read_transposed=False,
+        mm_transpose=False,
+    )
