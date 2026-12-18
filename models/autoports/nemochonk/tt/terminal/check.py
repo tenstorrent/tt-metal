@@ -43,6 +43,7 @@ def check_embedding(mesh, layer, ids, ref):
 
 
 def compare(name, actual, expected):
+    actual, expected = actual.double(), expected.double()
     xy = (actual * expected).sum(1)
     gain = xy / expected.square().sum(1)
     rel = (actual - expected).norm(dim=1) / expected.norm(dim=1)
@@ -91,7 +92,6 @@ def main():
     p.add_argument("--batches", type=int, nargs="+", default=[1, 16])
     p.add_argument("--readers", type=int, default=4)
     p.add_argument("--feedback", action="store_true")
-    p.add_argument("--tp-embedding", action="store_true")
     p.add_argument("--part", choices=["embedding", "head", "both"], default="both")
     a = p.parse_args()
     if a.feedback and a.part != "both":
@@ -111,7 +111,7 @@ def main():
     try:
         if a.part != "head":
             print("upload embedding", flush=True)
-            embed = Embedding(mesh, ckpt, tp=a.tp_embedding)
+            embed = Embedding(mesh, ckpt)
             print("embedding uploaded", flush=True)
             table = ckpt.raw("tok_embeddings.weight")
             for batch in a.batches:

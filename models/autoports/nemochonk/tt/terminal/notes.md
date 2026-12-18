@@ -50,3 +50,39 @@ per rank. CPU checks recovered every output weight and all 32 boundary IDs exact
 Actual time 0.16 agent hours so far. The sharded option uses a pre-write arrival barrier,
 one multicast in each direction per row into the first wide stream, and a completion
 increment on each sender's last packet before duplication to the other two streams.
+
+## QB2 tests 01:47 UTC
+
+The original single-transfer replicated trial exceeded the watchdog. Split TP4
+successfully ran the checks and saved 1.125 GiB per chip, so TP4 is now the only path.
+The option --tp-embedding from the validation commits is implicit in the current CLI.
+Parent-run traces on b010dc9a4b (.work/1797558448-b010dc9a4b/output.log)
+had identical eager and replay results and identical first-row logits across buckets.
+Every tested embedding, including the first and last token of each of 16 segments,
+matched BF16 exactly on all four ranks.
+
+| Rows | Embedding µs | Head µs | Weight bandwidth / peak |
+|---:|---:|---:|---:|
+| 1 | 5.125 | 906.560 | 86.75% |
+| 2 | 5.557 | 909.876 | 86.43% |
+| 4 | 6.354 | 912.908 | 86.15% |
+| 8 | 8.409 | 954.254 | 82.41% |
+| 16 | 11.243 | 1126.099 | 69.84% |
+
+B1 checks at 0, 17, 235 and 511 and B16 at positions 0–15 matched all 20 top
+tokens from the FP32 teacher, with 19 distinct positions. Maximum KL was 0.0000820.
+B16 KL mean was 0.0000206 and p95 was 0.0000537. Maximum relative logits L2 was
+0.006287. The checker now computes cosine and gain statistics in FP64 to remove
+FP32 reduction artifacts above 1.0. At B16 up to 340 µs of the head is above
+the DRAM weight floor, including serialized readout of 16 users on one core.
+Independent readout cores would require scattering and synchronizing the normalized
+rows. Across all layers this saves at most the gap once per generated step.
+
+Parent-run acbd541fd7a (.work/1797558375-acbd541fd7/output.log) chained the head,
+card sampler and sharded embedding using fixed last-layer residuals. Traces took
+956.583 µs at B1 and 1763.382 µs at B16. The checks at step 1 and 194 matched CPU
+sampling of the TT logits, advanced positions and the next embedding, on all four
+ranks. This covers the three endpoints, excluding transformer layers and HTTP.
+Elapsed agent time through all-bucket verification was 0.27 h including queue waits.
+The earlier serving.check_server recheck on de780ca994 also verified clean shutdown
+with the 45-second timeout.

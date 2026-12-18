@@ -25,23 +25,46 @@ inline uint32_t ordered(uint32_t bits) {
     return bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
 }
 
+// A monotone first digit covering the common exponent range with
+// three mantissa bits. The four saturation buckets recurse on all bits.
+inline uint32_t coarse(uint32_t key) {
+    const uint32_t sign = key >> 31;
+    const uint32_t start = sign ? 0xbb8 : 0x3c8;
+    const uint32_t group = key >> 20;
+    const uint32_t d = group < start ? 0 : (group - start > 127 ? 127 : group - start);
+    return (sign << 7) | d;
+}
+
+inline void clear(uint32_t hist) {
+    for (uint32_t d = 0; d < 256; ++d) {
+        words(hist)[d] = 0;
+    }
+}
+
+inline void add(uint32_t hist, uint32_t key) {
+    auto p = words(hist);
+    const auto d = coarse(key);
+    p[d] = p[d] + 1;
+}
+
 // Select from a bounded stripe plus the preceding winners. Entries equal at
 // the final cutoff are retained in input order, hence absolute token order.
-inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n) {
+inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n, uint32_t counts) {
     if (n <= TOP) {
         return n;
     }
     auto a = words(buf);
     auto out = words(scratch);
-    auto hist = words(scratch + TOP * 8);
+    auto hist = words(counts);
     uint32_t wins = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (uint32_t d = 0; d < 256; ++d) {
-            hist[d] = 0;
-        }
-        for (uint32_t j = 0; j < n; ++j) {
-            const auto d = (a[2 * j] >> shift) & 255;
-            hist[d] = hist[d] + 1;
+    int shift = 32;
+    while (true) {
+        if (shift != 32) {
+            clear(counts);
+            for (uint32_t j = 0; j < n; ++j) {
+                const auto d = (a[2 * j] >> shift) & 255;
+                hist[d] = hist[d] + 1;
+            }
         }
         uint32_t take = TOP - wins, bin = 255;
         while (bin && hist[bin] < take) {
@@ -53,7 +76,7 @@ inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n) {
         for (uint32_t j = 0; j < n; ++j) {
             const auto key = a[2 * j];
             const auto index = a[2 * j + 1];
-            const auto d = (key >> shift) & 255;
+            const auto d = shift == 32 ? coarse(key) : (key >> shift) & 255;
             if (d > bin || (stop && d == bin && take > 0)) {
                 take -= (d == bin);
                 out[2 * wins] = key;
@@ -67,6 +90,12 @@ inline uint32_t select(uint32_t buf, uint32_t scratch, uint32_t n) {
         }
         if (stop) {
             break;
+        }
+        if (shift == 32) {
+            const auto b = bin & 127;
+            shift = (b == 0 || b == 127) ? 24 : 12;
+        } else {
+            shift = shift < 8 ? 0 : shift - 8;
         }
         n = keep;
     }
@@ -85,6 +114,15 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
     uint32_t sizes[2] = {0, 0};
     for (uint32_t base = 0; base < end; base += CHUNK) {
         const auto begin = stamp();
+        const auto hist = scratch + TOP * 8;
+        for (uint32_t r = 0; r < nr; ++r) {
+            const auto counts = hist + r * 1024;
+            clear(counts);
+            auto a = words(data + r * bytes);
+            for (uint32_t j = 0; j < sizes[r]; ++j) {
+                add(counts, a[2 * j]);
+            }
+        }
         const auto high = base + CHUNK < end ? base + CHUNK : end;
         for (uint32_t k = base; k < high; k += 32) {
             cb_wait_front(LOGITS, 1);
@@ -96,6 +134,7 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
                 auto dest = words(data + r * bytes + sizes[r] * 8);
                 for (uint32_t j = 0; j < n; ++j) {
                     const auto key = ordered(scores[(j / 16) * 256 + r * 16 + j % 16]);
+                    add(hist + 1024 * r, key);
                     dest[2 * j] = key;
                     dest[2 * j + 1] = k + j;
                 }
@@ -105,7 +144,7 @@ inline void index(uint32_t start, uint32_t query, Counters& perf) {
         }
         const auto done = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
-            sizes[r] = select(data + r * bytes, scratch, sizes[r]);
+            sizes[r] = select(data + r * bytes, scratch, sizes[r], hist + r * 1024);
         }
         perf.gather += done - begin;
         perf.selection += stamp() - done;
