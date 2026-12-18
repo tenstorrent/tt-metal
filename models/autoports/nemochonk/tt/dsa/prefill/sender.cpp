@@ -10,8 +10,8 @@
 // blocks on that worker. The sender only stages a single outgoing block.
 void kernel_main() {
     using namespace pf;
-    constexpr uint32_t chunk = get_compile_time_arg_val(10);
-    constexpr uint32_t block = TOP * 4 * QUERIES;
+    constexpr uint32_t chunk = get_compile_time_arg_val(11);
+    constexpr uint32_t block = TOP * 4 * LOCAL_ROWS;
     const uint32_t rank = get_arg_val<uint32_t>(0);
     const uint32_t entry = get_arg_val<uint32_t>(1);
     const uint32_t sender = get_arg_val<uint32_t>(2);

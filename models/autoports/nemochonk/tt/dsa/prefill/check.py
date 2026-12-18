@@ -15,7 +15,9 @@ from ..check import compare, extend, pack_cache, projections
 from . import bind
 
 
-def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric, compressed, pad_to):
+def run(
+    mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, queries, fabric, compressed, pad_to, shards
+):
     q, kv, iq, ik, mix = data
     end = prefix + tokens
     kv = extend(kv, end)
@@ -74,6 +76,7 @@ def run(mesh, prefix, tokens, block, data, w, gold, repeats, profile, workers, q
         worker_limit=workers,
         queries=queries,
         fabric=fabric,
+        shards=shards,
         metadata=state[0] if pad_to else None,
     )
     op()
@@ -156,6 +159,7 @@ def main():
     parser.add_argument("--workers", type=int, default=110)
     parser.add_argument("--queries", type=int, default=4)
     parser.add_argument("--fabric", action="store_true")
+    parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--compressed", action="store_true")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
@@ -187,6 +191,7 @@ def main():
                 a.fabric,
                 a.compressed,
                 a.pad_to,
+                a.shards,
             )
     finally:
         ttnn.close_mesh_device(mesh)

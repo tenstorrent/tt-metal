@@ -99,7 +99,7 @@ void kernel_main() {
     cache_barrier(id);
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
-        const auto first = epoch + id * GROUP;
+        const auto first = group_start(epoch, id);
         const auto i = first + rank * QUERIES;
         const auto nr = rows(i, QUERIES, live);
         const auto end = start + i + nr;
@@ -130,7 +130,9 @@ void kernel_main() {
             noc_async_read_barrier();
             cb_push_back(IQ_RM, 4);
             cb_push_back(WEIGHTS, 1);
-            for (uint32_t k = 0; k < end; k += 32) {
+            const auto lo = boundary(end, id % SHARDS);
+            const auto hi = boundary(end, id % SHARDS + 1);
+            for (uint32_t k = lo; k < hi; k += 32) {
                 cb_reserve_back(IK_RM, 4);
                 const auto dst = get_write_ptr(IK_RM);
                 const auto n = k + 32 <= end ? 32 : end - k;
@@ -154,12 +156,13 @@ void kernel_main() {
             cb_wait_front(IDS, 4 * GROUP);
             invalidate_l1_cache();
         }
-        for (uint32_t r = 0; r < rows(first, GROUP, live); ++r) {
-            const uint32_t count = start + first + r + 1;
+        for (uint32_t r = 0; r < live_rows(first, id, live); ++r) {
+            const auto row = query_row(first, id, r);
+            const uint32_t count = start + row + 1;
             const auto valid = length(count);
             const auto cut = valid % 32;
             cb_reserve_back(Q_RM, 8);
-            noc_async_read(x.get_noc_addr(first + r), get_write_ptr(Q_RM), 2048);
+            noc_async_read(x.get_noc_addr(row), get_write_ptr(Q_RM), 2048);
             zero(get_write_ptr(Q_RM) + 2048, 7 * 2048);
             cb_reserve_back(MASK, 1);
             zero(get_write_ptr(MASK), 2048);

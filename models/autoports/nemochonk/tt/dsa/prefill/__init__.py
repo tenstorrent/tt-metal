@@ -27,6 +27,7 @@ def bind(
     queries=4,
     fabric=False,
     metadata=None,
+    shards=1,
 ):
     """Return a prefill invocation. The first absolute position comes from pos[0,0]."""
     if metadata is not None:
@@ -42,10 +43,16 @@ def bind(
     grid = mesh.compute_with_storage_grid_size()
     assert queries in (1, 2, 4)
     pt_bytes = table.shape[-1] * 4
-    queries = min(queries, 2 if tokens < 440 or (fabric and pt_bytes > 65536) else 4)
+    assert shards in (1, 2, 4) and queries % shards == 0
+    if shards > 1:
+        assert fabric
+    else:
+        queries = min(queries, 2 if tokens < 440 or (fabric and pt_bytes > 65536) else 4)
     ranks = 4 if fabric else 1
-    group_size = ranks * queries
+    group_size = ranks * queries // shards
     n = min(110, worker_limit, grid.x * grid.y - int(fabric), (tokens + group_size - 1) // group_size)
+    n = min(n + (-n % shards), min(worker_limit, grid.x * grid.y - int(fabric)) // shards * shards)
+    assert n > 0
     workers = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(n)]
     physical = [mesh.worker_core_from_logical_core(c) for c in workers]
     peers = [(c.x << 16) | c.y for c in physical]
@@ -57,7 +64,10 @@ def bind(
 
         exchange = Exchange(mesh, ttnn.CoreCoord(n % grid.x, n // grid.x), peers)
         shared = cores.merge(exchange.cores)
-    sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0) for i in range(5 if fabric else 2)]
+    sems = [
+        ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, shared, 0)
+        for i in range(6 if shards > 1 else (5 if fabric else 2))
+    ]
 
     # Cache insertion completes on all cores before IQ or QK can start.
     # BRISC releases SORT and CUTOFF when it publishes IDS. TRISC reads
@@ -128,6 +138,7 @@ def bind(
         int(params is not None),
         queries,
         ranks,
+        shards,
     ]
     for a in tensors:
         ct.extend(ttnn.TensorAccessorArgs(a).get_compile_time_args())

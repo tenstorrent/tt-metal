@@ -45,7 +45,14 @@ inline void add(uint32_t hist, uint32_t key) {
 // absolute token order. Cutoff candidates stay in input order throughout every
 // pass so ties at the final bit resolve by earliest position across stripes.
 inline void select(
-    uint32_t buf, uint32_t ids, uint32_t scratch, uint32_t n, uint32_t base, uint32_t counts, bool last) {
+    uint32_t buf,
+    uint32_t ids,
+    uint32_t scratch,
+    uint32_t n,
+    uint32_t base,
+    uint32_t counts,
+    bool last,
+    uint32_t lookup = 0) {
     const auto scores = words(buf);
     auto out = words(ids);
     if (n <= TOP) {
@@ -129,22 +136,21 @@ inline void select(
     }
     auto source = base > 0 ? other : selected;
     for (uint32_t i = 0; i < TOP; ++i) {
-        out[i] = source[i];
+        out[i] = lookup ? words(lookup)[source[i]] : source[i];
     }
 }
 
-inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t positions, Counters& perf) {
-    const uint32_t end = start + query + nr;
+inline void index(uint32_t origin, uint32_t first, uint32_t end, uint32_t nr, uint32_t positions, Counters& perf) {
     constexpr uint32_t bytes = (CHUNK + TOP) * 4;
     // Place the first half of the score rows in SORT (128 KiB), the
     // second half at the high end of CUTOFF (256 KiB). Histograms, the
     // two sets of winners and one full row of candidates grow from below.
-    constexpr uint32_t first = (QUERIES + 1) / 2;
-    static_assert(first * bytes <= 64 * 2048);
-    static_assert(QUERIES * 8192 + TOP * 8 + bytes * (1 + QUERIES - first) <= 64 * 4096);
+    constexpr uint32_t half = (QUERIES + 1) / 2;
+    static_assert(half * bytes <= 64 * 2048);
+    static_assert(QUERIES * 8192 + TOP * 8 + bytes * (1 + QUERIES - half) <= 64 * 4096);
     const auto hist = get_write_ptr(CUTOFF);
     const auto data = get_write_ptr(SORT);
-    auto row_addr = [&](uint32_t r) { return r < first ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes; };
+    auto row_addr = [&](uint32_t r) { return r < half ? data + bytes * r : hist + 64 * 4096 - (QUERIES - r) * bytes; };
     const auto scratch = hist + QUERIES * 8192;
     uint32_t sizes[QUERIES] = {};
     for (uint32_t base = 0; base < end; base += CHUNK) {
@@ -163,7 +169,7 @@ inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t position
             invalidate_l1_cache();
             const auto scores = words(get_read_ptr(LOGITS));
             for (uint32_t r = 0; r < nr; ++r) {
-                const auto limit = start + query + r + 1;
+                const auto limit = first + r + 1;
                 const auto n = k >= limit ? 0 : (k + 32 <= limit ? 32 : limit - k);
                 auto dest = words(row_addr(r) + sizes[r] * 4);
                 const auto counts = hist + 8192 * r;
@@ -192,11 +198,85 @@ inline void index(uint32_t start, uint32_t query, uint32_t nr, uint32_t position
         }
         const auto done = stamp();
         for (uint32_t r = 0; r < nr; ++r) {
-            select(row_addr(r), positions + r * TOP * 4, scratch, sizes[r], base, hist + r * 8192, high == end);
+            select(
+                row_addr(r),
+                positions + r * TOP * 4,
+                scratch,
+                sizes[r],
+                base,
+                hist + r * 8192,
+                SHARDS == 1 && high == end);
             sizes[r] = TOP;
         }
         perf.gather += done - begin;
         perf.selection += stamp() - done;
+    }
+    if constexpr (SHARDS > 1) {
+        // Compact winning keys and their absolute IDs into SORT. Row zero
+        // is already in place and all other source rows lie beyond 64 KiB.
+        static_assert(QUERIES * TOP * 8 <= bytes);
+        for (uint32_t r = 1; r < nr; ++r) {
+            noc_async_read(get_noc_addr(row_addr(r)), data + r * TOP * 8, TOP * 4);
+        }
+        for (uint32_t r = 0; r < nr; ++r) {
+            auto target = words(data + r * TOP * 8 + TOP * 4);
+            auto source = words(positions + r * TOP * 4);
+            const auto n = length(first + r + 1 < end ? first + r + 1 : end);
+            for (uint32_t j = 0; j < n; ++j) {
+                target[j] = origin + source[j];
+            }
+        }
+        noc_async_read_barrier();
+    }
+}
+
+// Publish every local candidate list to the other shards in this cluster.
+// A shard's earliest 2048 winners suffice, including when all scores tie.
+inline void merge(uint32_t id, uint32_t first, uint32_t nr, uint32_t local) {
+    constexpr uint32_t page = TOP * 4;
+    const auto start = id - id % SHARDS;
+    const auto end = first + nr;
+    const auto storage = get_write_ptr(SORT);
+    const auto sem = get_semaphore(5);
+    auto peer = [&](uint32_t j, uint32_t addr) {
+        const auto xy = get_arg_val<uint32_t>(9 + start + j);
+        return get_noc_addr(xy >> 16, xy & 65535, addr);
+    };
+    for (uint32_t j = 0; j < SHARDS; ++j) {
+        noc_semaphore_inc(peer(j, sem), 1);
+    }
+    noc_async_atomic_barrier();
+    noc_semaphore_wait(words(sem), SHARDS);
+    noc_semaphore_set(words(sem), 0);
+    // The global fabric barrier after this merge protects every list from
+    // being reused by softmax until its last remote read has completed.
+    const auto scores = get_write_ptr(CUTOFF);
+    const auto ids = scores + page * SHARDS;
+    const auto hist = ids + page * SHARDS;
+    const auto scratch = hist + 8192;
+    static_assert((3 * SHARDS + 2) * page + 8192 <= 64 * 4096);
+    for (uint32_t i = 0; i < LOCAL_ROWS; ++i) {
+        const auto r = (id % SHARDS) * LOCAL_ROWS + i;
+        if (r >= nr || first + r < TOP) {
+            continue;
+        }
+        uint32_t count = 0;
+        for (uint32_t j = 0; j < SHARDS; ++j) {
+            const auto lo = boundary(end, j);
+            const auto hi = boundary(end, j + 1);
+            const auto rows = length((hi > first + r + 1 ? first + r + 1 : hi) - lo);
+            const auto src = peer(j, storage + 2 * page * r);
+            noc_async_read(src, scores + 4 * count, rows * 4);
+            noc_async_read(src + page, ids + 4 * count, rows * 4);
+            count += rows;
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        clear(hist);
+        for (uint32_t k = 0; k < count; ++k) {
+            add(hist, words(scores)[k]);
+        }
+        select(scores, local + page * i, scratch, count, 0, hist, true, ids);
     }
 }
 
@@ -242,8 +322,8 @@ void kernel_main() {
     }
     const auto rank = get_arg_val<uint32_t>(RANK_ARG);
     for (uint32_t epoch = 0; epoch < TOKENS; epoch += EPOCH) {
-        const auto i = epoch + id * GROUP;
-        const auto nr = rows(i, GROUP, live);
+        const auto i = group_start(epoch, id);
+        const auto nr = live_rows(i, id, live);
         const auto mine = i + rank * QUERIES;
         const auto owned = rows(mine, QUERIES, live);
         const bool sparse = owned && start + mine + owned > TOP;
@@ -253,7 +333,14 @@ void kernel_main() {
             cb_reserve_back(IDS, 4 * GROUP);
             const auto dst_id = get_write_ptr(IDS);
             if (sparse) {
-                index(start, mine, owned, dst_id + rank * QUERIES * TOP * 4, perf);
+                const auto end = start + mine + owned;
+                const auto lo = boundary(end, id % SHARDS);
+                const auto hi = boundary(end, id % SHARDS + 1);
+                const auto local = dst_id + rank * LOCAL_ROWS * TOP * 4;
+                index(lo, start + mine - lo, hi - lo, owned, SHARDS > 1 ? dst_id : local, perf);
+                if constexpr (SHARDS > 1) {
+                    merge(id, start + mine, owned, local);
+                }
             }
             if constexpr (RANKS > 1) {
                 share();
@@ -261,8 +348,8 @@ void kernel_main() {
             if (const auto trace = get_arg_val<uint32_t>(7)) {
                 const auto debug = TensorAccessor(pa, trace, TOP * 4);
                 for (uint32_t r = 0; r < nr; ++r) {
-                    if (start + i + r >= TOP) {
-                        noc_async_write(dst_id + r * TOP * 4, debug.get_noc_addr(i + r), TOP * 4);
+                    if (start + query_row(i, id, r) >= TOP) {
+                        noc_async_write(dst_id + r * TOP * 4, debug.get_noc_addr(query_row(i, id, r)), TOP * 4);
                     }
                 }
                 noc_async_write_barrier();
@@ -282,7 +369,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_pop_front(OUT, 8);
-            noc_async_write(flat, dst.get_noc_addr(i + r), 2048);
+            noc_async_write(flat, dst.get_noc_addr(query_row(i, id, r)), 2048);
             noc_async_write_barrier();
         }
         if constexpr (profile) {
@@ -299,7 +386,7 @@ void kernel_main() {
             timing[4] = perf.index - perf.entry - perf.gather - perf.selection;
             timing[5] = perf.attention - perf.index;
             timing[6] = perf.attention - perf.entry;
-            noc_async_write(flat, debug.get_noc_addr(i), 64);
+            noc_async_write(flat, debug.get_noc_addr(query_row(i, id, 0)), 64);
             noc_async_write_barrier();
         }
     }

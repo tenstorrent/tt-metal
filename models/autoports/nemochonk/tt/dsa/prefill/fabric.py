@@ -36,7 +36,7 @@ class Exchange:
             sender = ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "sender.cpp"),
                 core_ranges=self.cores,
-                compile_time_args=[*ct[:10], self.chunk],
+                compile_time_args=[*ct[:11], self.chunk],
                 runtime_args=rt,
                 config=ttnn.WriterConfigDescriptor(),
             )

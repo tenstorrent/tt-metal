@@ -9,7 +9,7 @@ namespace pf {
 constexpr bool PACKED_KEYS = NUM_DRAM_BANKS == 8 && get_compile_time_arg_val(5) % 32 == 0;
 
 constexpr uint32_t POS_BYTES = get_compile_time_arg_val(3), TABLE_BYTES = get_compile_time_arg_val(4);
-constexpr auto xa = TensorAccessorArgs<10>();
+constexpr auto xa = TensorAccessorArgs<11>();
 constexpr auto pa = TensorAccessorArgs<xa.next_compile_time_args_offset()>();
 constexpr auto ta = TensorAccessorArgs<pa.next_compile_time_args_offset()>();
 constexpr auto ka = TensorAccessorArgs<ta.next_compile_time_args_offset()>();
