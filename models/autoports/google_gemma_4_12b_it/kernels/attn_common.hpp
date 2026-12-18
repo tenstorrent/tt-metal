@@ -33,6 +33,7 @@ constexpr uint32_t CT_RPH = 10;     // reducers per q head (each owns HDT / RPH 
 constexpr uint32_t CT_TH = 11;      // M activation tile height (2/4/8/16): q/k/v in and attn out are [TH, 32] tiles
 constexpr uint32_t CT_PSMIN = 13;   // fewest chunks per piece
 constexpr uint32_t CT_RB = 14;      // reducer stack ring blocks (32 slots each)
+constexpr uint32_t CT_RBS = 15;     // ring blocks the credit schedule assumes (<= CT_RB; < CT_RB only to test)
 constexpr uint32_t CT_NPU =
     12;  // most pieces (partial softmaxes) per user and kv group: fixes the batch-invariant split
 

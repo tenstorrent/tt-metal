@@ -57,6 +57,7 @@ void kernel_main() {
         reinterpret_cast<const volatile uint32_t*>(get_common_arg_addr(N_XY)));
 
     constexpr uint32_t RB = get_compile_time_arg_val(CT_RB);
+    constexpr uint32_t RBS = get_compile_time_arg_val(CT_RBS);
     constexpr uint32_t NRED = NQH * RPH;
     const uint32_t cnt = get_arg_val<uint32_t>(RA_CNT);
     if (ROLE_R && red != NONE) {
@@ -209,10 +210,13 @@ void kernel_main() {
         }
         red_pushed += nb;
     };
+    // only blocks whose slot a later block reuses are freed (blocks < nblk - RBS)
+    const uint32_t nfree = P.nblk > RBS ? P.nblk - RBS : 0;
     auto free_pushed = [&]() {
-        if (red_pushed > red_freed) {
+        const uint32_t upto = red_pushed < nfree ? red_pushed : nfree;
+        if (upto > red_freed) {
             cb_reserve_back(CB_OSTK, RB * (HDTR + 2));  // compute has tilized every pushed block
-            for (; red_freed < red_pushed; ++red_freed) {
+            for (; red_freed < upto; ++red_freed) {
                 mcast_inc_rects(get_semaphore(SEM_FREE), nrect, RA_RECTS, my_x, my_y);
             }
         }
@@ -270,7 +274,7 @@ void kernel_main() {
                     free_pushed();
                 }
                 // its ring slot must have been freed by every reducer
-                const uint32_t nd = P.need(p.b, p.i, RB);
+                const uint32_t nd = P.need(p.b, p.i, RBS);
                 if (nd > 0) {
                     noc_semaphore_wait_min(sem_free, NRED * nd);
                 }
@@ -290,7 +294,7 @@ void kernel_main() {
                 cb_pop_front(CB_ORM, HDT + 2 * RPH);
             }
             if (i < np && is_red) {  // compute takes these after piece i
-                push_users_before(P.need(pcs[i].b, pcs[i].i, RB));
+                push_users_before(P.need(pcs[i].b, pcs[i].i, RBS));
             }
         }
         stamp(dbg, DBG_W_PART);

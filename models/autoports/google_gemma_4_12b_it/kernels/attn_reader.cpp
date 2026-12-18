@@ -63,7 +63,7 @@ void kernel_main() {
         pl[PL_PIECES + PL_W * i + 2] = (p.k1 == P.nch[p.b] && P.mask_last(p.b)) ? 1 : 0;
         // reducer blocks compute takes after this piece (the writer's schedule, see attn_writer.cpp)
         pl[PL_PIECES + PL_W * i + 3] =
-            red != NONE ? P.users_before(P.need(p.b, p.i, get_compile_time_arg_val(CT_RB)), next_user) : 0;
+            red != NONE ? P.users_before(P.need(p.b, p.i, get_compile_time_arg_val(CT_RBS)), next_user) : 0;
     }
     cb_push_back(CB_PLAN, 1);
 

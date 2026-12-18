@@ -95,7 +95,7 @@ BMAXU = 16  # users per batch (plan tables)
 # most pieces (partial softmaxes) per user and kv group: the split of a user's keys into pieces depends only on its
 # position (batch invariance); a reducer combines a user's pieces in the user's own 32-slot stack blocks
 NPU = {False: int(os.environ.get("ATTN_NPU_SLIDING", "9")), True: int(os.environ.get("ATTN_NPU_FULL", "64"))}
-PSMIN = {False: 1, True: int(os.environ.get("ATTN_PSMIN_FULL", "2"))}  # fewest chunks per piece
+PSMIN = {False: 1, True: int(os.environ.get("ATTN_PSMIN_FULL", "4"))}  # fewest chunks per piece
 # persistent L1 arena of the chunk cores (byte offsets; the arena is bufs.big's range on the non-column cores).
 # Common to all roles: stamps, the q rows multicast by the hub. Then per role: H cores their head buffers, reducers
 # their partial stack; the rest of each core's arena holds its K/V chunk buffers (as deep as fits, up to KVD).
@@ -524,7 +524,24 @@ class AttnStage:
             a += [self.xy[hub], 1 if i == hub else 0, qall, self.arena.buffer_address() + OFF_CNT]
             assert len(a) == RA_COUNT, len(a)
             per_core[i] = a
-        ct = [HDT, NQ, G, KB, BST, NRT, 0 if full else 1, nplan, pmax, NKVH, RPH, th, npu, psmin, RING]
+        ct = [
+            HDT,
+            NQ,
+            G,
+            KB,
+            BST,
+            NRT,
+            0 if full else 1,
+            nplan,
+            pmax,
+            NKVH,
+            RPH,
+            th,
+            npu,
+            psmin,
+            RING,
+            int(os.environ.get("ATTN_RING_SCHED", RING)),
+        ]
         src = lambda n: os.path.join(KDIR, n)
         crs = self.crs
         role = ["R" if rid[i] != NONE else ("H" if hkind[i] != HK_NONE else "C") for i in range(self.N)]
