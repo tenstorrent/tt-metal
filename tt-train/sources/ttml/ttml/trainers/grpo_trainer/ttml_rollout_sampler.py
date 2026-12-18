@@ -23,6 +23,7 @@ from ttml.common.utils import (
     run_mode,
 )
 from ttml.modules import RunMode
+from ttml.modules.lora import LoraModel
 from ttml.models.llama import Llama
 from ttml.models.qwen3 import Qwen3
 from ttml.models.qwen3.kv_cache import KVCache as Qwen3KVCache
@@ -77,9 +78,10 @@ class TTMLRolloutSampler(RolloutSampler):
         completions_per_prompt: int,
         batch_layout: Optional[BatchLayout] = None,
     ) -> None:
-        if isinstance(model, Qwen3):
+        base = model.model if isinstance(model, LoraModel) else model
+        if isinstance(base, Qwen3):
             self._kind = "qwen3"
-        elif isinstance(model, Llama):
+        elif isinstance(base, Llama):
             self._kind = "llama"
         else:
             raise TypeError(f"TTMLRolloutSampler supports ttml Llama and Qwen3 models, got {type(model).__name__}")

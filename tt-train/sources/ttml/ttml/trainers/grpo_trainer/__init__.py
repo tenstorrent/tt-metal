@@ -22,6 +22,7 @@ from .grpo_trainer import (
     save_checkpoint,
     upload_micro_advantages,
 )
+from .peft_export import export_peft_adapter, resolve_lora_target_modules
 from .rollout_batch_source import (
     InProcessRolloutBatchSource,
     RolloutBatchSource,
