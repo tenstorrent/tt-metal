@@ -16,12 +16,14 @@ import torch
 import ttnn
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
+from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
+
 NUM_CALLS = 3
 NUM_LINKS = 2
 
 
 def create_fabric_router_config(max_payload_size):
-    config = ttnn._ttnn.fabric.FabricRouterConfig()
+    config = ttnn.FabricRouterConfig()
     config.max_packet_payload_size_bytes = max_payload_size
     return config
 
@@ -43,22 +45,46 @@ def _run(
     gelu=False,
     use_mcast=True,
     force_transpose=False,
+    transpose_core_grid=None,
+    default_config=False,
+    whole_device_grid=False,
+    chunks=1,
+    fuse_swiglu=False,
+    grid_size=None,
+    workers_per_link=None,
+    num_buffers=24,
+    **op_arguments,
 ):
-    """Runs the calls (rows per device of each in rows_per_call) and returns how many programs they added."""
+    """Runs the calls (rows per device of each in rows_per_call) and returns how many programs they added. With
+    default_config the op picks the grid and blocks; with whole_device_grid the config's grid is the
+    whole device. chunks splits each device's n_per_device outputs; fuse_swiglu gives
+    silu(gate) * up, n_per_device wide, from a gate and an up weight. grid_size and workers_per_link override the
+    grid and the in0 senders per link."""
     rows_per_call = rows_per_call or [rows_per_device] * NUM_CALLS
     other_axis = 1 - gather_axis
     ring, others = mesh_device.shape[gather_axis], mesh_device.shape[other_axis]
     full_grid = mesh_device.compute_with_storage_grid_size()
     # The in0 muxes take the column right of the grid, or the row below it when transposed (in0 senders along x).
-    if force_transpose:
+    # The orientation follows the pin, as on Fabric2D: the 1D fabric cases all have M <= N, so none transposes unpinned.
+    if force_transpose if transpose_core_grid is None else transpose_core_grid:
         grid, in0_senders = ttnn.CoreCoord(full_grid.x, full_grid.y - 1), full_grid.x
     else:
         grid, in0_senders = ttnn.CoreCoord(full_grid.x - 1, full_grid.y), full_grid.y
-    assert in0_senders % NUM_LINKS == 0
+    if grid_size is not None:
+        grid = ttnn.CoreCoord(*grid_size)
+        # The transposed grid's in0 muxes take the device's last core row.
+        assert force_transpose and grid.y < full_grid.y, (grid, full_grid)
+    else:
+        assert in0_senders % NUM_LINKS == 0
+        workers_per_link = in0_senders // NUM_LINKS
 
     torch.manual_seed(0)
     torch_inputs = [torch.randn(others * rows, K) for rows in rows_per_call]
-    torch_weight = torch.randn(K, ring * n_per_device)
+    if fuse_swiglu:
+        gate, up = torch.randn(K, ring * n_per_device), torch.randn(K, ring * n_per_device)
+        torch_weight = prepare_for_fused_swiglu(torch.cat([gate, up], -1), ring, gate_is_first=True)
+    else:
+        torch_weight = torch.randn(K, ring * n_per_device)
 
     def dims(row_dim, gather_dim):
         # (tensor dim split over mesh axis 0, tensor dim split over mesh axis 1)
@@ -107,7 +133,7 @@ def _run(
         N_block_size=N_block,
         subblock_h=subblock_h,
         subblock_w=subblock_w,
-        compute_with_storage_grid_size=grid,
+        compute_with_storage_grid_size=full_grid if whole_device_grid else grid,
     )
 
     # Back to back, no synchronisation in between.
@@ -116,7 +142,7 @@ def _run(
         ttnn.experimental.all_gather_minimal_matmul_async(
             input_tensor=tt_input,
             weight_tensor=tt_weight,
-            config=config,
+            config=None if default_config else config,
             compute_kernel_config=compute_config,
             multi_device_global_semaphore=counters,
             barrier_semaphore=barrier,
@@ -124,32 +150,46 @@ def _run(
             topology=topology,
             cluster_axis=gather_axis,
             num_links=NUM_LINKS,
-            num_workers_per_link=in0_senders // NUM_LINKS,
-            num_buffers_per_channel=24,
+            num_workers_per_link=workers_per_link,
+            num_buffers_per_channel=num_buffers,
             force_transpose=force_transpose,
+            transpose_core_grid=transpose_core_grid,
             fused_activation=(ttnn.UnaryOpType.GELU, False) if gelu else None,
             use_mcast=use_mcast,
-        )[0]
+            chunks=chunks,
+            fuse_swiglu=fuse_swiglu,
+            **op_arguments,
+        )
         for tt_input in tt_inputs
     ]
     ttnn.synchronize_device(mesh_device)
 
-    # bfloat8_b weights: compare against the weight as the device holds it.
-    device_weight = ttnn.to_torch(
-        ttnn.from_torch(torch_weight, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT), dtype=torch.float32
-    )
+    # bfloat8_b weights: compare against the weight as the device holds it (rounded per tile, so the SwiGLU
+    # interleave does not change it).
+    def as_device(weight):
+        return ttnn.to_torch(
+            ttnn.from_torch(weight, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT), dtype=torch.float32
+        )
+
+    weights = [as_device(gate), as_device(up)] if fuse_swiglu else [as_device(torch_weight)]
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=shape, dims=dims(0, 1))
-    for call, (rows, torch_input, tt_output) in enumerate(zip(rows_per_call, torch_inputs, outputs)):
-        expected = torch_input.to(torch.bfloat16).float() @ device_weight
+    assert n_per_device % chunks == 0, (n_per_device, chunks)
+    width = n_per_device // chunks
+    for call, (rows, torch_input, tt_outputs) in enumerate(zip(rows_per_call, torch_inputs, outputs)):
+        x = torch_input.to(torch.bfloat16).float()
+        if fuse_swiglu:
+            expected = torch.nn.functional.silu(x @ weights[0]) * (x @ weights[1])
+        else:
+            expected = x @ weights[0]
         if gelu:
             expected = torch.nn.functional.gelu(expected)
-        actual = ttnn.to_torch(tt_output, mesh_composer=composer).float()
-        assert actual.shape == expected.shape, (call, actual.shape, expected.shape)
+        assert len(tt_outputs) == chunks, (call, len(tt_outputs))
+        chunk_outputs = [ttnn.to_torch(t, mesh_composer=composer).float() for t in tt_outputs]
         for i in range(others):
             for j in range(ring):
                 m = slice(i * rows, (i + 1) * rows)
-                n = slice(j * n_per_device, (j + 1) * n_per_device)
-                passed, pcc = comp_pcc(expected[m, n], actual[m, n], 0.9999)
+                actual = torch.cat([c[m, j * width : (j + 1) * width] for c in chunk_outputs], -1)
+                passed, pcc = comp_pcc(expected[m, j * n_per_device : (j + 1) * n_per_device], actual, 0.9999)
                 assert passed, f"call {call}, rows {i}, ring position {j}: {pcc}"
     return mesh_device.num_program_cache_entries() - programs_before
 
@@ -189,10 +229,10 @@ _CASES = [
 ]
 
 
-def _galaxy(fabric_config, id):
+def _galaxy(fabric_config, id, max_payload_size=7168):
     params = {
         "fabric_config": fabric_config,
-        "fabric_router_config": create_fabric_router_config(7168),
+        "fabric_router_config": create_fabric_router_config(max_payload_size),
         "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
     }
     return pytest.param((8, 4), params, id=id)
@@ -220,10 +260,28 @@ def test_all_gather_minimal_matmul_fabric2d_row_count_cache(mesh_device):
 @pytest.mark.parametrize(
     "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
 )
-def test_all_gather_minimal_matmul_fabric2d_linear_on_a_wrapped_axis(mesh_device, expect_error):
+def test_all_gather_minimal_matmul_fabric2d_refusals(mesh_device, expect_error):
     # Torus XY wraps the TP axis: its line's far end is one hop the other way round, so Linear is refused there.
     with expect_error(RuntimeError, "this axis wraps, so use Ring"):
         _run(mesh_device, **dict(_KDA, topology=ttnn.Topology.Linear, K=1024))
+    # The transposed grid keeps the relay on Fabric2D: use_mcast on it is refused, however the grid is asked for.
+    for pin in (dict(), dict(force_transpose=False, transpose_core_grid=True)):
+        with expect_error(RuntimeError, "use_mcast on the transposed grid is not ported to Fabric2D"):
+            _run(mesh_device, **dict(_TRANSPOSED, K=1024, use_mcast=True, **pin))
+    # A grid as tall as the device, with or without a config, would cover the in0 mux row.
+    for whole_device in (dict(default_config=True), dict(whole_device_grid=True)):
+        with expect_error(RuntimeError, "must leave the last core row free for the in0 muxes"):
+            _run(mesh_device, **dict(_TRANSPOSED, K=1024, **whole_device))
+    # A bias is not yet tested on the transposed grid on Fabric2D (refused before its shape is checked).
+    bias = ttnn.from_torch(
+        torch.zeros(1, 32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    with expect_error(RuntimeError, "the transposed grid on Fabric2D does not yet take a bias or addcmul"):
+        _run(mesh_device, **dict(_TRANSPOSED, K=1024, bias_tensor=bias))
 
 
 _LINEAR = dict(_KDA, topology=ttnn.Topology.Linear)
@@ -275,6 +333,10 @@ _FABRIC_1D_CASES = [
 @pytest.mark.parametrize("use_mcast", [True, False], ids=["mcast", "relay"])
 def test_all_gather_minimal_matmul_fabric1d(mesh_device, case, use_mcast):
     _run(mesh_device, **case, use_mcast=use_mcast)
+
+
+# The transposed grid (12 x 9: M over the core columns, N over the rows) keeps the core-to-core relay on Fabric2D.
+_TRANSPOSED = dict(_KDA, force_transpose=True, use_mcast=False, rows_per_device=12 * 2 * 32, n_per_device=9 * 36 * 32)
 
 
 def _run_gather_in1(
@@ -372,6 +434,127 @@ _GATHER_IN1 = dict(
 @pytest.mark.parametrize(
     "case",
     [
+        pytest.param(_TRANSPOSED, id="ring_tp"),
+        pytest.param(dict(_TRANSPOSED, K=1024), id="ring_tp_one_k_block_per_device"),
+        # M goes over the 12 core columns here. 23 tiles: the last core column's output rows are past the tensor.
+        pytest.param(dict(_TRANSPOSED, rows_per_device=23 * 32), id="ring_tp_partial_m_block"),
+        # 4 rows per core: two output blocks per core.
+        pytest.param(dict(_TRANSPOSED, rows_per_device=12 * 4 * 32), id="ring_tp_two_m_blocks"),
+        # 3 rows per core: a 2-row block, then a 1-row block.
+        pytest.param(dict(_TRANSPOSED, rows_per_device=12 * 3 * 32), id="ring_tp_short_last_m_block"),
+        pytest.param(dict(_TRANSPOSED, gelu=True), id="ring_tp_fused_gelu"),
+        # Outputs in 3 chunks, and the fused SwiGLU, on the Ring.
+        pytest.param(dict(_TRANSPOSED, n_per_device=9 * 16 * 32, N_block=8, chunks=3), id="ring_tp_chunks"),
+        pytest.param(
+            dict(_TRANSPOSED, n_per_device=9 * 16 * 32, N_block=8, fuse_swiglu=True), id="ring_tp_fuse_swiglu"
+        ),
+        # 24-column N blocks over the 9 core rows: in1 goes in two chunks of 12 columns.
+        pytest.param(dict(_TRANSPOSED, n_per_device=9 * 24 * 32, N_block=24), id="ring_tp_two_in1_chunks"),
+        pytest.param(dict(_TRANSPOSED, gather_axis=0, n_per_device=9 * 20 * 32, N_block=20), id="ring_sp_8"),
+        # Pinned by transpose_core_grid instead of force_transpose.
+        pytest.param(
+            dict(_TRANSPOSED, force_transpose=False, transpose_core_grid=True), id="ring_tp_explicit_transpose"
+        ),
+        # transpose_core_grid=False wins over force_transpose: the untransposed grid, with use_mcast (_run's default).
+        pytest.param(dict(_KDA, force_transpose=True, transpose_core_grid=False), id="explicit_untransposed_mcast"),
+        # M > N, unpinned, with use_mcast: Fabric2D does not pick the transposed grid on its own.
+        pytest.param(
+            dict(_KDA, K=1024, rows_per_device=1280, n_per_device=11 * 2 * 32, N_block=2, subblock_w=2),
+            id="m_gt_n_untransposed_mcast",
+        ),
+    ],
+)
+def test_all_gather_minimal_matmul_fabric2d_transposed(mesh_device, case):
+    _run(mesh_device, **case)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_transposed_row_count_cache(mesh_device):
+    # As test_all_gather_minimal_matmul_fabric2d_row_count_cache, with M over the 12 core columns: one 2-row M block
+    # per core up to 768 rows per device.
+    mesh_device.clear_program_cache()
+    assert _run(mesh_device, **dict(_TRANSPOSED, K=1024, rows_per_call=[768, 1536, 736, 1152, 768])) == 2
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        _galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_Y, "SP8xTP4-torus-y"),
+        _galaxy(ttnn.FabricConfig.FABRIC_2D, "SP8xTP4-mesh"),
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(dict(_TRANSPOSED, topology=ttnn.Topology.Linear), id="linear_tp"),
+        pytest.param(dict(_TRANSPOSED, topology=ttnn.Topology.Linear, K=4 * 36 * 32), id="linear_tp_k_tail_block"),
+    ],
+)
+def test_all_gather_minimal_matmul_fabric2d_transposed_linear(mesh_device, case):
+    _run(mesh_device, **case)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_X, "SP8xTP4-torus-x")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_transposed_linear_sp(mesh_device):
+    # The SP axis (0) of 8 as a line on the transposed grid: Torus X does not wrap it.
+    _run(
+        mesh_device,
+        **dict(_TRANSPOSED, topology=ttnn.Topology.Linear, gather_axis=0, n_per_device=9 * 20 * 32, N_block=20),
+    )
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_Y, "SP8xTP4-torus-y")], indirect=True
+)
+@pytest.mark.parametrize("case", [pytest.param(_KDA, id="grid"), pytest.param(_TRANSPOSED, id="transposed_grid")])
+def test_all_gather_minimal_matmul_fabric2d_linear_tp2_submeshes(mesh_device, case):
+    # Data parallel over four (4, 2) submeshes, a model on each: K gathered over a Linear line of 2 devices.
+    for submesh in mesh_device.create_submeshes(ttnn.MeshShape(4, 2)):
+        _run(submesh, **dict(case, topology=ttnn.Topology.Linear, K=3072))
+
+
+# FLUX 3 Klein's DP4 groups as above, with the op arguments its ColParallelLinear gets on that path (the DP4 exact-shape
+# table, 8 KB packets): 1024 rows per device, K 3072 over TP 2. to_qkv, 4608 outputs in 3 chunks, on a 12 x 9 grid;
+# proj_mlp, 9216 wide with the fused SwiGLU, on 11 x 9. 6 in0 senders per link.
+_KLEIN_DP4 = dict(
+    _TRANSPOSED, topology=ttnn.Topology.Linear, K=3072, rows_per_device=1024, n_per_device=4608, workers_per_link=6
+)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_Y, "SP8xTP4-torus-y-8k", max_payload_size=8192)],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            dict(_KLEIN_DP4, chunks=3, grid_size=(12, 9), M_block=3, N_block=8, subblock_w=4, num_buffers=24),
+            id="to_qkv_chunks",
+        ),
+        pytest.param(
+            dict(_KLEIN_DP4, fuse_swiglu=True, grid_size=(11, 9), M_block=3, N_block=8, subblock_w=2, num_buffers=16),
+            id="proj_mlp_fuse_swiglu",
+        ),
+    ],
+)
+def test_all_gather_minimal_matmul_fabric2d_transposed_klein_dp4(mesh_device, case):
+    for submesh in mesh_device.create_submeshes(ttnn.MeshShape(4, 2)):
+        _run(submesh, **case)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+@pytest.mark.parametrize(
+    "case",
+    [
         pytest.param(_GATHER_IN1, id="subblock_2x2"),
         pytest.param(dict(_GATHER_IN1, subblock_h=1, subblock_w=4), id="subblock_1x4"),
         # 19 tiles of in1's N over 10 rows of cores, 87 tile rows of the activation over 11 columns: short blocks.
@@ -408,7 +591,7 @@ def test_all_gather_minimal_matmul_fabric2d_gather_in1_rejections(mesh_device, e
     case = dict(_GATHER_IN1, rows=11 * 32, K=1024)
     with expect_error(RuntimeError, "transpose_b needs gather_in1"):
         _run_gather_in1(mesh_device, **case, transpose_b=True, gather_in1=False)
-    for unsupported in (dict(use_mcast=True), dict(chunks=2)):
+    for unsupported in (dict(use_mcast=True), dict(chunks=2), dict(force_transpose=True)):
         with expect_error(RuntimeError, "gather_in1 does not support"):
             _run_gather_in1(mesh_device, **case, transpose_b=False, **unsupported)
     with expect_error(RuntimeError, "gather_in1 requires subblock_h"):

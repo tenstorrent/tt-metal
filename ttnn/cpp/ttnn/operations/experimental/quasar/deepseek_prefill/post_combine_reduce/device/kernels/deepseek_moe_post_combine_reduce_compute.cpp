@@ -7,6 +7,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/bcast.h"
+#include "api/compute/pack.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
@@ -30,6 +31,7 @@ void kernel_main() {
     DataflowBuffer dfb_indices(dfb::indices);
 #endif
     DataflowBuffer dfb_rowmajor(dfb::rowmajor);
+    DataflowBuffer dfb_output(dfb::output);
 
 #ifdef USE_DISPATCH_TABLE_SKIP
     // Wait for writer to finish pre-loading dispatch table (loaded once for all chunks)
@@ -45,6 +47,11 @@ void kernel_main() {
 #endif
 
         dfb_rowmajor.reserve_back(total_token_tiles);
+#ifdef ARCH_QUASAR
+        // On Quasar a pack writes to the buffer the last pack init set up, which is output here
+        // (compute_kernel_hw_startup, then the tilize at the end of each chunk).
+        pack_init(dfb::rowmajor);
+#endif
 
         // Process one expert at a time: both input (c_0) and weight (c_1) are streamed
         // one expert at a time by reader and writer respectively.
@@ -89,6 +96,11 @@ void kernel_main() {
 #endif
 
                 if (skip_expert) {
+#ifdef ARCH_QUASAR
+                    // Quasar needs an unpacker op between each WAIT and its POP, or the POP can retire early.
+                    dummy_unpack(dfb::combine_input);
+                    dummy_unpack(dfb::weights);
+#endif
                     dfb_combine_input.pop_front(emb_dim_dfb_tiles);
                     dfb_weights.pop_front(1);
                     continue;
@@ -124,16 +136,22 @@ void kernel_main() {
 
 #ifdef USE_DISPATCH_TABLE_SKIP
         // Release this chunk's indices so writer can load the next chunk's
+#ifdef ARCH_QUASAR
+        // Indices are only read through L1, so the pop needs an unpacker op after the wait.
+        dummy_unpack(dfb::indices);
+#endif
         dfb_indices.pop_front(TOKENS_PER_CHUNK);
 #endif
 
         dfb_rowmajor.push_back(total_token_tiles);
 
-        compute_kernel_lib::tilize<total_token_tiles, dfb::rowmajor, dfb::output>(1);
+        compute_kernel_lib::tilize<total_token_tiles, dfb::rowmajor, dfb::output>(dfb_rowmajor, dfb_output, 1);
     }
 
 #if defined(ARCH_QUASAR) && defined(USE_DISPATCH_TABLE_SKIP)
-    // Quasar's kernel exit waits for every bound DFB to drain.
+    // Quasar's kernel exit waits for every bound DFB to drain. The table is only read through L1, so the
+    // pop needs an unpacker op after the wait.
+    dummy_unpack(dfb::dispatch_table);
     dfb_dispatch_table.pop_front(dispatch_table_num_pages);
 #endif
 }
