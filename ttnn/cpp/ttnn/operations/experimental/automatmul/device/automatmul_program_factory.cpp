@@ -43,13 +43,21 @@ namespace {
 // io_of_chunk(1).. (the slots up to kIoAfterChunks; the io indices after the chunks start there)
 std::vector<uint32_t> io_addresses(const AutomatmulInputs& t, const Tensor& output) {
     auto ad = [](const Tensor& x) { return static_cast<uint32_t>(x.mesh_buffer().address()); };
-    if (!t.outs.empty()) {
+    if (!t.outs.empty() || t.tern_a.has_value()) {
+        // GCL4 (C8): output chunks at io_of_chunk(1..); GCL5 (C9): the addcmul's a / b at io kIoTern / + 1 (after the
+        // bias, sparsity and chunk slots)
         TT_FATAL(!t.w2.has_value() && t.outs.size() < kMaxOutChunks, "automatmul: {} output chunks", t.outs.size() + 1);
+        TT_FATAL(t.tern_a.has_value() == t.tern_b.has_value(), "automatmul: a fused addcmul needs a and b");
         std::vector<uint32_t> v{ad(t.a), ad(t.w), ad(output), t.bias.has_value() ? ad(*t.bias) : 0u,
                                 t.sparsity.has_value() ? ad(*t.sparsity) : 0u};
         v.resize(kIoAfterChunks, 0u);
         for (size_t c = 0; c < t.outs.size(); ++c) {
             v[io_of_chunk(uint32_t(c + 1))] = ad(t.outs[c]);
+        }
+        if (t.tern_a.has_value()) {
+            v.resize(kIoTern, 0u);
+            v.push_back(ad(*t.tern_a));
+            v.push_back(ad(*t.tern_b));
         }
         return v;
     }
@@ -189,6 +197,13 @@ NativeDescriptor native_descriptor(const NativeLaunch& L, const AutomatmulInputs
         io.sp_addr = addr[4];
         io.sp_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.sparsity->buffer()).get_compile_time_args();
     }
+    if (tensor_args.tern_a.has_value()) {  // GCL5 (C9)
+        io.ta_io = kIoTern;
+        io.ta_addr = addr[kIoTern];
+        io.tb_addr = addr[kIoTern + 1];
+        io.ta_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_a->buffer()).get_compile_time_args();
+        io.tb_accessor_ct = tt::tt_metal::TensorAccessorArgs(*tensor_args.tern_b->buffer()).get_compile_time_args();
+    }
     // as ttnn.TensorAccessorArgs(tensor) does (the device buffer, not the mesh buffer): the same compile-time args as
     // the Python builders'
     io.a_accessor_ct = tt::tt_metal::TensorAccessorArgs(*a.buffer()).get_compile_time_args();
@@ -288,7 +303,7 @@ NativeCachedProgram native_create(
     // address there (it knows only the output's): the conversion then kept chunk 0's address in every chunk's slot, so
     // every core wrote chunk 0 (wrong data, ARGTAB on). Other slots are written with their own address already
     for (const auto& s : io_slots) {
-        if (s.io < kIoChunk1) {
+        if (s.io < kIoChunk1 || s.io >= kIoAfterChunks) {  // (the chunk slots only; GCL5's addcmul a / b are written right)
             continue;
         }
         TT_FATAL(s.io < addr.size() && s.kernel < pd.kernels.size(), "automatmul: io slot {} without an address", s.io);

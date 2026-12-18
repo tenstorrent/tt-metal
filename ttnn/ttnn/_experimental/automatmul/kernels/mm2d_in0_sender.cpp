@@ -28,6 +28,11 @@
 #else
 #define AMM_IN0_RD(src, dst, n) noc_async_read(src, dst, n)
 #endif
+// GCL5 (C9, DESIGN.md 2.75): AMM_TERN: the fused addcmul's a / b block of this core (amm_tern.h), read in pieces after
+// each K block's flag (outside the linked multicast), completed after the last block
+#ifdef AMM_TERN
+#include "amm_tern.h"
+#endif
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -214,6 +219,9 @@ void kernel_main() {
     const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
     uint32_t slot = 0;
     bool prefetched = false;
+#ifdef AMM_TERN
+    auto tern = amm_tern::make_reader();
+#endif
 #ifdef AMM_SPARSE
     const uint32_t ntot = sp_n * nblocks;  // NWT R1: the items this core's group got
 #else
@@ -341,7 +349,14 @@ void kernel_main() {
 #ifdef AMM_IN1_SPLIT
         *sp1_done = blk + 1;  // after the trid barrier: this block's odd in1 tiles have landed
 #endif
+#ifdef AMM_TERN
+        noc_async_writes_flushed();  // the flag has left: the link is closed before these reads
+        tern.after_block(blk);
+#endif
         slot = (slot + 1) % IN0_NSLOT;
     }
+#ifdef AMM_TERN
+    tern.finish();
+#endif
     noc_async_write_barrier();
 }
