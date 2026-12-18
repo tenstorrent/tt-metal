@@ -129,8 +129,9 @@ Both variants use the same MoE two-stage denoising architecture with separate hi
 ## Step caching (DBCache)
 
 The pipeline runs [cache-dit](https://github.com/vipshop/cache-dit) style **Dual Block Cache** step
-skipping **by default on I2V** (T2V is uncached unless a `cache_config` is passed; pass `cache_config=None` to
-`WanPipelineConfig.default` or to a call to disable it on I2V),
+skipping **by default on I2V** (T2V is uncached unless a `cache_config` is passed; pass
+`config_overrides={"cache_config": None}` to `default_config` / `create_pipeline`, or `cache_config=None` to a call, to
+disable it on I2V),
 ported to TT-NN in `models/tt_dit/utils/dbcache.py` (decision logic) and
 `models/tt_dit/pipelines/wan/dbcache.py` (device buffers / tracers). On every denoising step the first
 `Fn` blocks are computed and the change they make to the hidden state is compared with the previous
@@ -163,7 +164,7 @@ pipeline.cache_summary()  # cached steps and residual diffs per expert / branch 
 The pipeline's scheduler defaults to `flow_shift=5.0` (cache-dit's and vLLM's 720p setting) rather than the
 official Wan 2.2 A14B T2V value of 12.0, because the flatter low-noise tail is what makes 15-16 of 40 steps
 cacheable (measurements below). `flow_shift=12.0` is available per call. An uncached pipeline can be built with
-`WanPipelineConfig.default(..., cache_config=None)`.
+`WanPipeline.default_config(..., config_overrides={"cache_config": None})`.
 
 A/B test (same seed, baseline vs. split-without-caching vs. DBCache, with PSNR against the baseline):
 
