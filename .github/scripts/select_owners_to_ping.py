@@ -627,7 +627,9 @@ class Selector:
             pinged, ranked = self.rank(unapproved)
             pinged, ranked = required + pinged, required + ranked
             selected_owners.extend(pinged)
-            any_of = ranked + self.team_co_owners(team_files, files_to_members, ranked)
+            # The pinged prefix stays first; everyone else who can approve is ordered together by availability.
+            additional = self.team_co_owners(team_files, files_to_members, ranked)
+            any_of = pinged + self.by_tier((set(ranked) | set(additional)) - set(pinged))
             record.append({"rule": team, "any_of": any_of, "pinged": pinged})
 
         # Individual patterns
@@ -644,7 +646,8 @@ class Selector:
             usernames = [pair.split("|", 1)[0] for pair in owners.split(",") if pair != ""]
             pinged, ranked = self.rank(self.unapproved_filtered(usernames))
             selected_owners.extend(pinged)
-            any_of = ranked + self.co_owners(files, files_to_members, ranked)
+            additional = self.co_owners(files, files_to_members, ranked)
+            any_of = pinged + self.by_tier((set(ranked) | set(additional)) - set(pinged))
             record.append({"rule": pattern, "any_of": any_of, "pinged": pinged})
 
         # Sort + dedupe individual owners (parity with sort | uniq).
