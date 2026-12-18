@@ -34,6 +34,22 @@ def run(mesh, layer, gold, w, rows):
     def get():
         return torch.stack([ttnn.to_torch(s)[:, :768].float() for s in ttnn.get_device_tensors(out)])
 
+    d = ttnn.to_torch(ttnn.get_device_tensors(out)[0])
+    print("routes", ids[0].tolist(), d[:10, 832:834].view(torch.int16).tolist())
+    print(
+        "latent",
+        x[0, :8].tolist(),
+        d[0, 768:776].tolist(),
+        (d[:, 768:800].reshape(rows, 10, -1) != x.bfloat16()[:, None, :32]).sum().item(),
+    )
+    print("W1", d[:5, 800:806].float().tolist())
+    print(
+        "W2",
+        d[:5, :6].float().tolist(),
+        "peaks",
+        d[:, :768].reshape(-1, 24, 32).float().abs().amax((1, 2))[:16].tolist(),
+        flush=True,
+    )
     parts = get()
     assert torch.isfinite(parts).all()
     combined = (parts.sum(0).reshape(rows, 10, 768) * gold["expert_weights"][:rows, :, None]).sum(1)

@@ -84,6 +84,7 @@ class Boundary:
         self.io = (res, wide.gamma, x, update, out)
         self.partial = partial
         self.tiled = tiled
+        self.profile = None
         assert self.entry or self.exit
         assert 0 < rows <= 1024
         self.senders = b.senders[:rows]
@@ -137,7 +138,8 @@ class Boundary:
                 core_ranges=grid,
                 compile_time_args=ct + ttnn.TensorAccessorArgs(self.io[0]).get_compile_time_args(),
                 runtime_args=rt,
-                defines=[("NEMO_TILED_X", "1")] if self.tiled is not None else [],
+                defines=([("NEMO_TILED_X", "1")] if self.tiled is not None else [])
+                + ([("NEMO_PROFILE", str(self.profile.buffer_address()))] if self.profile is not None else []),
                 config=ttnn.ReaderConfigDescriptor(),
             ),
             ttnn.KernelDescriptor(
@@ -179,6 +181,9 @@ class Boundary:
             tensors.insert(0, self.partial)
         if self.tiled is not None:
             tensors.insert(0, self.tiled)
+        if self.profile is not None:
+            cbs.append(cb(grid, [51], 1, BF16))
+            tensors.insert(0, self.profile)
         return kernels, cbs, sems, tensors
 
     def bind(self, parts, tensors):

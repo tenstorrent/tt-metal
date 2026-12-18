@@ -65,7 +65,8 @@ def assembled(parts, sync, tensors):
 class ProjectionPair:
     """Bind one GDP or DSA projection pair to buffers holding contiguous prompt rows."""
 
-    def __init__(self, decode, stage=None, groups=8, mode=0):
+    def __init__(self, decode, stage=None, groups=8, mode=0, profile=None):
+        self.profile = profile
         self.mode = mode
         self.mesh = decode.mesh_device
         if stage is None:
@@ -100,6 +101,9 @@ class ProjectionPair:
             ]
         else:
             cbs = [cb(grid, [i], n, BF16) for i, n in [(0, 96), (1, chunk * 2), (2, 96 * m), (16, m * 2)]]
+        if self.profile is not None:
+            assert not self.dsa and len(self.workers) <= 48
+            cbs.append(cb(grid, [51], 1, BF16))
         rt, wt, ct = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         for c, b, r, _ in self.layout.assignments:
             index = b * pair.readers + r
@@ -141,7 +145,12 @@ class ProjectionPair:
                     if name == "compute"
                     else []
                 )
-                + ([("NEMO_TILED_X", "1")] if tiled is not None else []),
+                + ([("NEMO_TILED_X", "1")] if tiled is not None else [])
+                + (
+                    [("NEMO_PROFILE", str(self.profile.buffer_address()))]
+                    if self.profile is not None and name == "io"
+                    else []
+                ),
             )
 
         kernels = [
@@ -241,6 +250,7 @@ class ProjectionPair:
                     first=("up", self.workers),
                     last=("down", self.workers),
                 )
+                edge.profile = self.profile
                 grid = grid.merge(edge.reserved)
             history, memory = (stage.history, stage.state) if cache is None else cache
             state = [stage.packed, history, memory]

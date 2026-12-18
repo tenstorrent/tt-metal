@@ -28,7 +28,31 @@ def check_prefix(name, tensor, expected, limit):
     return bool(rel.max() <= limit)
 
 
-def check(layer, gold, w, start, rows, timing, exchange, lane, mode):
+def report(tape, n, rows):
+    # Sample every worker. Cross-core differences use clocks on the same chip.
+    for rank, tensor in enumerate(ttnn.get_device_tensors(tape)):
+        raw = ttnn.to_torch(tensor).long()
+        us = ((raw - raw[0, 0] + 2**31) % 2**32 - 2**31).double() / 1350
+        p = us[:n]
+        w = us[48 : 48 + min(32, rows)]
+        end = torch.stack(
+            (w[:, 0].min(), p[:, 1].max(), p[:, 5].max(), p[:, 7].max(), p[:, 11].max(), w[:, 2].max(), w[:, 3].max())
+        )
+        print(
+            f"rank {rank} critical intervals us [input,up,GDP,down,TP,output]",
+            (end.diff() * 100).round().div(100).tolist(),
+        )
+        for tag, offset in (("up", 1), ("down", 7)):
+            panel = p[:, offset + 1 : offset + 4] - p[:, offset : offset + 3]
+            print(
+                tag,
+                "first panel [input,first column,rest] us median/max",
+                (panel.median(0).values * 100).round().div(100).tolist(),
+                (panel.amax(0) * 100).round().div(100).tolist(),
+            )
+
+
+def check(layer, gold, w, start, rows, timing, exchange, lane, mode, profile):
     mesh = layer.mesh_device
     print("GDP prefill start", start, "rows", rows, flush=True)
     inputs = gold["attention_input"]
@@ -44,7 +68,13 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode):
     if start:
         history[lane], states[lane] = h, s
     layer.stage.reset(history, states)
-    pair = ProjectionPair(layer, mode=mode)
+    tape = None
+    if profile:
+        assert exchange is not None
+        tape = ttnn.empty(
+            [96, 16], device=mesh, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+    pair = ProjectionPair(layer, mode=mode, profile=tape)
     if exchange is None:
         x = upload(mesh, inputs[start : start + rows])
         op, projected, mixed, partial = pair.bind(x, rows, start=start, lane=lane)
@@ -83,6 +113,8 @@ def check(layer, gold, w, start, rows, timing, exchange, lane, mode):
     if good and timing:
         us = traced_us(mesh, op, group=2)
         print(f"prefill pair {rows} rows {us:.3f} us, {us/rows:.3f} us/token")
+    if profile:
+        report(tape, len(pair.workers), rows)
     return good
 
 
@@ -96,6 +128,7 @@ def main():
     parser.add_argument("--lane", type=int, default=0)
     parser.add_argument("--links", type=int, default=1)
     parser.add_argument("--mode", nargs="+", type=int, default=[0])
+    parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ckpt = Checkpoint(snapshot_path())
@@ -115,7 +148,7 @@ def main():
             for rows in args.rows:
                 for mode in args.mode:
                     print("projection mode", mode, flush=True)
-                    assert check(layer, gold, w, args.start, rows, args.timing, exchange, args.lane, mode)
+                    assert check(layer, gold, w, args.start, rows, args.timing, exchange, args.lane, mode, args.profile)
     finally:
         ttnn.close_mesh_device(mesh)
 

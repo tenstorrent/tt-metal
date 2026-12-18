@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../projection/sync.hpp"
+#include "../markers.hpp"
 
 void kernel_main() {
+    Markers stamps;
+    stamps.mark(0);
     constexpr uint32_t entry = get_compile_time_arg_val(0), exit = get_compile_time_arg_val(1);
     constexpr uint32_t workers = get_compile_time_arg_val(2), packets = get_compile_time_arg_val(3);
     constexpr auto a = TensorAccessorArgs<4>();
@@ -65,10 +68,12 @@ void kernel_main() {
         signal_next(8 + links);
 #endif
     }
+    stamps.mark(1);
     if constexpr (exit) {
         uint32_t count = (rows + workers - first - 1) / workers;
         auto ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(5));
         noc_semaphore_wait(ready, count * (1 + 3 * packets));
+        stamps.mark(2);
         for (uint32_t i = first; i < rows; i += workers) {
             cb_reserve_back(4, 12);
             cb_push_back(4, 12);
@@ -84,4 +89,6 @@ void kernel_main() {
             cb_pop_front(12, 9);
         }
     }
+    stamps.mark(3);
+    stamps.write(a, 48 + first);
 }

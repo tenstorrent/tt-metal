@@ -71,6 +71,19 @@ void kernel_main() {
         }
         if constexpr (k == 24) {
             cb_wait_front(16, start + count);
+            if (slot == 0) {
+                for (uint32_t g = start; g < start + count; ++g) {
+                    auto entry = records + 16 * (g + 1);
+                    for (uint32_t i = 0; i < entry[1]; ++i) {
+                        auto src = tiles + 512 * g + i * 32;
+                        auto dst = out.get_noc_addr(entry[2 + i]) + 1600;
+                        noc_async_write_one_packet(src, dst, 32);
+                        noc_async_write_one_packet(src + 256, dst + 32, 32);
+                        noc_async_write_one_packet(list + 32 * (g + 1), dst + 64, 32);
+                    }
+                }
+                noc_async_write_barrier();
+            }
             publish();
         } else {
             for (uint32_t i = 0; i < count; ++i) {
@@ -79,6 +92,11 @@ void kernel_main() {
                 uint32_t n = entry[1];
                 for (uint32_t r = 0; r < n; ++r) {
                     auto dst = out.get_noc_addr(entry[2 + r]) + slot * 64;
+                    if (slot == 0) {
+                        uint32_t x = tiles + 512 * (start + i) + r * 32;
+                        noc_async_write_one_packet(x, dst + 1536, 32);
+                        noc_async_write_one_packet(x + 256, dst + 1568, 32);
+                    }
                     auto src = get_read_ptr(17) + r * 32;
                     noc_async_write_one_packet(src, dst, 32);
                     noc_async_write_one_packet(src + 256, dst + 32, 32);

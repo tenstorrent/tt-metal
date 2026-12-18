@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "sync.hpp"
+#include "../markers.hpp"
 
 // Grouping describes DRAM pages only. One GDP row spans six 784-element
 // groups, so the two halves of a tile can land on different pages.
 void kernel_main() {
+    Markers stamps;
+    stamps.mark(0);
     constexpr uint32_t m = get_compile_time_arg_val(0), k_down = get_compile_time_arg_val(1);
     constexpr uint32_t up = get_compile_time_arg_val(2), down = get_compile_time_arg_val(3);
     constexpr uint32_t first = get_compile_time_arg_val(4), stop = get_compile_time_arg_val(5);
@@ -20,7 +23,9 @@ void kernel_main() {
         const uint32_t dst_page = pass ? 6144 : proj_width * 2 / ngroups;
         const auto src = TensorAccessor(args, get_arg_val<uint32_t>(2 + pass * 2), src_page);
         const auto dest = TensorAccessor(args, get_arg_val<uint32_t>(3 + pass * 2), dst_page);
+        const uint32_t event = 1 + pass * 6;
         await_input(sync);
+        stamps.mark(event);
         for (uint32_t start = 0; start < rows; start += m * 32) {
 #ifdef NEMO_TILED_X
             if (pass == 0) {
@@ -46,8 +51,14 @@ void kernel_main() {
                     noc_async_read_barrier();
                     cb_push_back(0, ktiles);
                 }
+            if (!start) {
+                stamps.mark(event + 1);
+            }
             for (uint32_t c = 0; c < cols; ++c) {
                 cb_wait_front(16, m);
+                if (!start && !c) {
+                    stamps.mark(event + 2);
+                }
                 for (uint32_t half = 0; half < 2; ++half) {
                     uint32_t off = (index * cols + c) * 64 + half * 32;
                     uint32_t page = off / dst_page;
@@ -63,8 +74,14 @@ void kernel_main() {
                 noc_async_write_barrier();
                 cb_pop_front(16, m);
             }
+            if (!start) {
+                stamps.mark(event + 3);
+            }
         }
+        stamps.mark(event + 4);
         signal_next(sync);
+        stamps.mark(event + 5);
         sync += 4 + get_arg_val<uint32_t>(sync + 3);
     }
+    stamps.write(args, index);
 }
