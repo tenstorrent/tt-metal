@@ -4,9 +4,10 @@
 
 * Qwen36ModelArgs._init_tp_config at TP=8 on a grid of 84 or more cores with 8 DRAM banks turns mlp_decode_ds on: one
   packed [gate | up] DRAM-sharded matmul on the RES40 shards (46 cores x 3 output tiles), SiLU(gate) * up into the down
-  input shards (34 cores x 2 tiles), DRAM-sharded down (54 cores x 3 tiles), both on the multicore pipeline, at the
-  math fidelity of the other dense MLP matmuls (args.mlp_math_fidelity, LoFi when None). TP=4, a narrow grid, 7 DRAM
-  banks and MLP_DECODE_DS = False keep the 1D MLP.
+  input shards (34 cores x 2 tiles), DRAM-sharded down (54 cores x 3 tiles), both on the multicore pipeline. TP=4, a
+  narrow grid, 7 DRAM banks and MLP_DECODE_DS = False keep the 1D MLP.
+* Qwen36MLP.__init__ gives both matmuls the math fidelity of the other dense MLP matmuls (args.mlp_math_fidelity when
+  the layer is built, LoFi when None) or MLP_DS_MATH_FIDELITY.
 * load_mlp_weights: the packed per-device [gate_d | up_d] weight (in the gate/up dtype) and the DRAM-sharded down load
   under their own cache keys, w1 and w3 do not load. A layer without the prefill AGMM (the MoE shared expert) or with
   the short-prefill path (prefill_small_m_max) keeps w1 and w3.
@@ -104,8 +105,6 @@ def test_tp8_runs_the_decode_mlp_on_dram_sharded_matmuls(configs):
     # DRAM width shards over the 8 banks: [dim, 2 x hidden / tp] and [hidden / tp, dim]
     assert args.mlp_ds_gateup_weight_memcfg.spec.shape == (DIM, 2 * HIDDEN // 8 // 8)
     assert args.mlp_ds_w2_weight_memcfg.spec.shape == (HIDDEN // 8, DIM // 8)
-    ckc = args.mlp_ds_compute_kernel_config
-    assert ckc.math_fidelity == "LoFi" and ckc.fp32_dest_acc_en and ckc.packer_l1_acc
 
 
 @pytest.mark.parametrize(
@@ -122,17 +121,6 @@ def test_mlp_decode_ds_false_keeps_the_1d_decode_mlp(configs, monkeypatch):
     assert not _tp_args().mlp_decode_ds
 
 
-def test_the_fidelity_constant_sets_both_matmuls(configs, monkeypatch):
-    monkeypatch.setattr(mc, "MLP_DS_MATH_FIDELITY", "HiFi4")
-    assert _tp_args().mlp_ds_compute_kernel_config.math_fidelity == "HiFi4"
-
-
-def test_the_ds_matmuls_take_the_dense_mlp_fidelity(configs):
-    args = SimpleNamespace(num_devices=8, mlp_math_fidelity="HiFi2", **_QWEN38)
-    Qwen36ModelArgs._init_tp_config(args, _mesh(8))
-    assert args.mlp_ds_compute_kernel_config.math_fidelity == "HiFi2"
-
-
 @pytest.fixture
 def as_tensor(monkeypatch):
     calls = []
@@ -147,6 +135,40 @@ def as_tensor(monkeypatch):
 
 def _state():
     return {f"{n}_proj.weight": torch.zeros(1) for n in ("gate", "up", "down")}
+
+
+def _fid_args(fidelity):
+    args = SimpleNamespace(num_devices=8, mlp_math_fidelity=fidelity, **_QWEN38)
+    Qwen36ModelArgs._init_tp_config(args, _mesh(8))
+    return args
+
+
+def _built_mlp(args):
+    m = mlp_mod.Qwen36MLP(_mesh(8), _state(), Path("/cache"), args=args)
+    assert m._decode_ds
+    return m
+
+
+@pytest.mark.parametrize("fidelity, expected", [(None, "LoFi"), ("HiFi2", "HiFi2")])
+def test_the_ds_matmuls_take_the_dense_mlp_fidelity(configs, as_tensor, fidelity, expected):
+    ckc = _built_mlp(_fid_args(fidelity)).compute_kernel_config_ds
+    assert ckc.math_fidelity == expected and ckc.fp32_dest_acc_en and ckc.packer_l1_acc
+
+
+def test_a_fidelity_set_after_the_model_args_init_reaches_the_ds_matmuls(configs, as_tensor):
+    """PplxDeciderModelArgs sets args.mlp_math_fidelity after Qwen36ModelArgs.__init__, before the layers build."""
+    args = _fid_args("HiFi2")
+    args.mlp_math_fidelity = "LoFi"
+    m = _built_mlp(args)
+    assert m.compute_kernel_config_ds.math_fidelity == "LoFi"
+    assert m.compute_kernel_config_decode.math_fidelity == "LoFi"
+
+
+def test_the_fidelity_constant_sets_both_matmuls(configs, as_tensor, monkeypatch):
+    monkeypatch.setattr(mc, "MLP_DS_MATH_FIDELITY", "HiFi4")
+    m = _built_mlp(_fid_args("HiFi2"))
+    assert m.compute_kernel_config_ds.math_fidelity == "HiFi4"
+    assert m.compute_kernel_config_decode.math_fidelity == "HiFi2"
 
 
 def test_ds_weights_load_under_their_own_cache_keys(configs, as_tensor):

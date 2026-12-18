@@ -268,7 +268,6 @@ class Qwen36MLP:
 
         self._fuse_gateup_agmm = tpc.mlp_gateup_agmm_enabled(self.num_devices) and use_gateup_agmm
         self._decode_ds = self.num_devices > 1 and mlp_decode_ds(args, use_gateup_agmm)
-        self.compute_kernel_config_ds = args.mlp_ds_compute_kernel_config if self._decode_ds else None
         # Dense MLP (use_gateup_agmm; the MoE shared expert passes False and keeps BFP4 + LoFi): the model config's
         # precision, args.mlp_gateup_dtype / args.mlp_math_fidelity (default BFP8 + HiFi2 when QWEN36_MLP_GATEUP_DTYPE is
         # unset; None = BFP4 gate/up, LoFi).
@@ -296,6 +295,17 @@ class Qwen36MLP:
         self.compute_kernel_config_decode = ttnn.WormholeComputeKernelConfig(
             math_fidelity=fid, fp32_dest_acc_en=True, packer_l1_acc=True
         )
+        self.compute_kernel_config_ds = None
+        if self._decode_ds:
+            from models.demos.blackhole.qwen36.tt import model_config as mc
+
+            self.compute_kernel_config_ds = self.compute_kernel_config_decode
+            if mc.MLP_DS_MATH_FIDELITY is not None:
+                self.compute_kernel_config_ds = ttnn.WormholeComputeKernelConfig(
+                    math_fidelity=getattr(ttnn.MathFidelity, mc.MLP_DS_MATH_FIDELITY),
+                    fp32_dest_acc_en=True,
+                    packer_l1_acc=True,
+                )
 
     def _gate_up_fused(self):
         """Tile-pair-interleaved [gate|up] weight for the fused SwiGLU prefill matmul (single chip); built once.

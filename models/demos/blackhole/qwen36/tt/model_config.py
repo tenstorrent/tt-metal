@@ -23,7 +23,8 @@ GDN_CONV1D_L1_SMALL_SIZE = 24576
 # False keeps the 1D decode MLP and its interleaved gate and up weights.
 MLP_DECODE_DS = True
 # Math fidelity of the two DRAM-sharded decode MLP matmuls (a ttnn.MathFidelity name). None: the fidelity of the other
-# dense MLP matmuls, args.mlp_math_fidelity (LoFi when that is None).
+# dense MLP matmuls, args.mlp_math_fidelity (LoFi when that is None). Qwen36MLP reads both when it is built, so a
+# subclass that changes args.mlp_math_fidelity after Qwen36ModelArgs.__init__ also sets these matmuls.
 MLP_DS_MATH_FIDELITY = None
 
 
@@ -102,13 +103,6 @@ def _init_mlp_decode_ds(args, mesh_device, tp8):
         args.dim, 2 * args.hidden_dim // args.num_devices
     )
     args.mlp_ds_w2_weight_memcfg = tpc.create_dram_sharded_mem_config(args.hidden_dim // args.num_devices, args.dim)
-    if MLP_DS_MATH_FIDELITY is not None:
-        fidelity = getattr(ttnn.MathFidelity, MLP_DS_MATH_FIDELITY)
-    else:
-        fidelity = getattr(args, "mlp_math_fidelity", None) or ttnn.MathFidelity.LoFi
-    args.mlp_ds_compute_kernel_config = ttnn.WormholeComputeKernelConfig(
-        math_fidelity=fidelity, fp32_dest_acc_en=True, packer_l1_acc=True
-    )
 
 
 @dataclass
