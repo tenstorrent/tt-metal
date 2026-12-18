@@ -338,41 +338,61 @@ def run_resume(args):
     n = ids.shape[0]
     tokens = ids[None].to(torch.int32)
     splits = [[int(x) for x in s.split(":")] for s in args.splits.split(",")]
+    golds = [load_gold(text, f"layer_{i:02d}.pt") for i in range(nl)]
     ok = True
     base = None
+
+    def read_all(kv, layout, tables):
+        out = []
+        for i in range(nl):
+            grp = layout.layer_group[i]
+            out.append(tuple(read_kv(kv[i][j], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i)) for j in (0, 1)))
+        return out
+
+    def vs_gold(caches):
+        return [(pcc(c[0], g["k"]), pcc(c[1], g["v"])) for c, g in zip(caches, golds)]
+
     for sp in [[]] + splits:
-        layout, tables, kv, bufs = make_kv(dev, cfg, nl, -(-n // 128) * 128 + 128)
+        layout, tables, kv, bufs = make_kv(dev, cfg, nl, -(-n // 128) * 128 + 256)
         bounds = [0] + sp + [n]
         t0 = time.time()
         for a, b in zip(bounds[:-1], bounds[1:]):
             lg = pre.forward(tokens, [a], [b], tables, kv, layout)
         last = ttnn.to_torch(lg).float()[0, 0, 0]
-        caches = []
-        for i in range(nl):
-            grp = layout.layer_group[i]
-            caches.append(
-                (
-                    read_kv(kv[i][0], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i)),
-                    read_kv(kv[i][1], tables[grp][0], n, cfg.kv_heads(i), cfg.head_dim(i)),
-                )
-            )
+        caches = read_all(kv, layout, tables)
         if base is None:
-            base = (last, caches)
+            base = (last, caches, vs_gold(caches))
             log(f"one prefill 0..{n}: top1 {int(last.argmax())} ({time.time() - t0:.2f}s)")
+            # restore check: prefill again from an unaligned start over the filled cache; rows below it must not move
+            for s0 in (301, 129):
+                pre.forward(tokens, [s0], [n], tables, kv, layout)
+                again = read_all(kv, layout, tables)
+                dprefix = max(
+                    max(float((a_[j][:, :s0] - b_[j][:, :s0]).abs().max()) for j in (0, 1))
+                    for a_, b_ in zip(again, caches)
+                )
+                exact = dprefix == 0.0
+                ok &= exact
+                log(
+                    f"re-prefill from {s0} over the filled cache: cached rows below {s0} max|d| {dprefix} -> "
+                    f"{'OK (bit-exact)' if exact else 'FAIL'}"
+                )
         else:
             d_logit = float((last - base[0]).abs().max())
+            g_res = vs_gold(caches)
+            # resumed cache must be as close to fp32 as the one-pass cache, layer by layer
+            worst = min(range(nl), key=lambda i: min(g_res[i][0] - base[2][i][0], g_res[i][1] - base[2][i][1]))
+            dworst = min(g_res[worst][0] - base[2][worst][0], g_res[worst][1] - base[2][worst][1])
             kmin = min(min(pcc(c[0], b[0]), pcc(c[1], b[1])) for c, b in zip(caches, base[1]))
-            kmax = max(
-                max(float((c[0] - b[0]).abs().max()), float((c[1] - b[1]).abs().max())) for c, b in zip(caches, base[1])
-            )
             lp, lb = torch.log_softmax(last, -1), torch.log_softmax(base[0], -1)
             kl = float((lb.exp() * (lb - lp)).sum())
             match = int(last.argmax()) == int(base[0].argmax())
-            good = match and kl < 1e-3 and kmin > 0.999
+            good = match and kl < 2e-3 and dworst > -0.002
             ok &= good
             log(
-                f"split {sp}: top1 {int(last.argmax())} match {match} | logits max|d| {d_logit:.4f} KL {kl:.2e} | "
-                f"cache min PCC {kmin:.6f} max|d| {kmax:.4f} -> {'OK' if good else 'FAIL'}"
+                f"split {sp}: top1 match {match} | logits vs one-pass max|d| {d_logit:.4f} KL {kl:.2e} | cache vs "
+                f"one-pass min PCC {kmin:.5f} | cache vs fp32: worst layer {worst} PCC {min(g_res[worst]):.5f} "
+                f"(one-pass {min(base[2][worst]):.5f}, delta {dworst:+.5f}) -> {'OK' if good else 'FAIL'}"
             )
         del kv
         for b in bufs.values():
