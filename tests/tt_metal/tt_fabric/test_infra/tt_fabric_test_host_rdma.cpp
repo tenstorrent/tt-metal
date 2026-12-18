@@ -80,9 +80,6 @@ std::optional<std::string> host_rdma_unsupported_reason(
     if (fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::DISABLED) {
         return "the host_rdma channel is not built with a fabric Tensix extension";
     }
-    if (context.rtoptions().get_fabric_graph_builder()) {
-        return "the host_rdma channel is not built with TT_METAL_FABRIC_GRAPH_BUILDER";
-    }
     if (needs_service && !context.hal().has_programmable_core_type(tt_metal::HalProgrammableCoreType::DRAM)) {
         return "the host_rdma service runs on a DRAM programmable core, and they are off";
     }
