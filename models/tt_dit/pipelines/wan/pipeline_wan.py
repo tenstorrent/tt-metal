@@ -154,7 +154,6 @@ class WanPipelineConfig:
 
         ``height`` and ``width`` configure that single size, and ``resolutions`` a list of
         (width, height); otherwise the sizes `policy.served_resolutions` gives for the mesh apply.
-        ``spatial_buckets_per_frame`` are those of the served sizes, so other sizes run without buckets.
         """
         if (height is None) != (width is None):
             msg = "pass both height and width, or neither"
@@ -166,8 +165,6 @@ class WanPipelineConfig:
             resolutions = ((width, height),)
         if resolutions is None:
             resolutions = served_resolutions(mesh_shape)
-        else:
-            spatial_buckets_per_frame = ()
         if not resolutions:
             msg = "resolutions must not be empty"
             raise ValueError(msg)
@@ -324,6 +321,11 @@ class WanPipeline(PipelineAPIMixin):
             overrides["checkpoint_name"] = checkpoint_name
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_device.shape)
+        if height is not None or width is not None or resolutions is not None:
+            # The preset's buckets are those of the served sizes.
+            pipeline_config = {
+                key: value for key, value in pipeline_config.items() if key != "spatial_buckets_per_frame"
+            }
         return WanPipelineConfig.default(
             mesh_shape=mesh_device.shape,
             height=height,

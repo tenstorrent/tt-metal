@@ -38,7 +38,6 @@ from loguru import logger
 
 import ttnn
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipelineConfig
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
 from models.tt_dit.utils import dram_probe
 from models.tt_dit.utils.dbcache import DBCacheConfig
@@ -226,23 +225,20 @@ def test_wan_i2v_dbcache_ab(
     prompt = os.environ.get("WAN_DBCACHE_PROMPT", _DEFAULT_PROMPT)
     seed = int(os.environ.get("WAN_DBCACHE_SEED", "0"))
 
-    config = WanPipelineConfig.default(
-        mesh_shape=mesh_device.shape,
+    config = WanPipelineI2V.default_config(
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
-        model_type="i2v",
         height=height,
         width=width,
         num_frames=num_frames,
-        **{
-            **pipeline_config,
-            # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
-            # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
-            **(
-                {"vae_t_chunk_size": int(vae_chunk_env)}
-                if (vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"))
-                else {}
-            ),
-        },
+        # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
+        # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
+        config_overrides=(
+            {"vae_t_chunk_size": int(vae_chunk_env)}
+            if (vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"))
+            else None
+        ),
     )
     skip_if_unsupported_num_links(mesh_device, config.num_links)
     mem_probe = os.environ.get("WAN_DBCACHE_MEM_PROBE") == "1"

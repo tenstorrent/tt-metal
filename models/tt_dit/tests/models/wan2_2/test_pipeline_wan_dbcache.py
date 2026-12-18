@@ -31,7 +31,7 @@ from loguru import logger
 import ttnn
 from models.tt_dit.pipelines.events import DenoiseStep, SectionEnd, SectionStart
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.utils.dbcache import DBCacheConfig
 
 from ....utils.test import REQ_EXACT, skip_if_unsupported_num_links
@@ -187,9 +187,9 @@ def test_wan_dbcache_ab(
     shared = {"residual_diff_threshold": float(rdt_env)} if rdt_env else {}  # else: preset default
     runs = os.environ.get("WAN_DBCACHE_RUNS", "baseline,split_nocache,dbcache").split(",")
 
-    config = WanPipelineConfig.default(
-        mesh_shape=mesh_device.shape,
-        **pipeline_config,
+    config = WanPipeline.default_config(
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         checkpoint_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
         height=height,
         width=width,

@@ -39,7 +39,7 @@ from PIL import Image
 import ttnn
 from models.tt_dit.pipelines.events import SectionEnd, SectionStart
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import WanPipelineI2V
 from models.tt_dit.utils.video import export_to_video
 
@@ -93,12 +93,13 @@ def test_wan_resolutions(
     save_dir = os.environ.get("WAN_RES_SAVE")
     video_dir = os.environ.get("WAN_RES_VIDEO")
 
-    config_kwargs: dict[str, Any] = {}
+    sizes: dict[str, int] = {}
     if exact:
         width, height = _parse_size(exact)
-        config_kwargs = {"width": width, "height": height}
+        sizes = {"width": width, "height": height}
+    config_overrides: dict[str, Any] = {}
     if os.environ.get("WAN_RES_NO_DBCACHE") == "1":
-        config_kwargs["cache_config"] = None
+        config_overrides["cache_config"] = None
     if os.environ.get("WAN_RES_NO_MASK") == "1":
         run_step = ExpertCacheRunner.run_step
         monkeypatch.setattr(
@@ -107,13 +108,13 @@ def test_wan_resolutions(
 
     i2v = model == "i2v"
     pipeline_class = WanPipelineI2V if i2v else WanPipeline
-    config = WanPipelineConfig.default(
-        mesh_shape=mesh_device.shape,
-        **pipeline_config,
-        model_type=model,
+    config = pipeline_class.default_config(
+        mesh_device=mesh_device,
+        pipeline_config=pipeline_config,
         checkpoint_name=f"Wan-AI/Wan2.2-{model.upper()}-A14B-Diffusers",
         num_frames=num_frames,
-        **config_kwargs,
+        config_overrides=config_overrides,
+        **sizes,
     )
     skip_if_unsupported_num_links(mesh_device, config.num_links)
     pipeline = pipeline_class(device=mesh_device, config=config)
