@@ -89,6 +89,11 @@ DEVQ = int(
     os.environ.get("DEVQ", "1")
 )  # debug partial check: S from the device q  # golden in the device weight formats (bfp8 weights, bf16 x)
 POISON = int(os.environ.get("POISON", "1"))  # read-before-write check (default on; keep it on)
+# DETREP rerun L1 patterns (bf16 pairs): NaN, zero, 1.0, large negative / -0.47, +inf, denormal
+POISON_PATS = [
+    int(x, 16)
+    for x in os.environ.get("POISON_PATS", "7FC07FC0,00000000,3F803F80,DEADBEEF,7F807F80,00010001").split(",")
+]
 POISONKV = int(os.environ.get("POISONKV", str(POISON)))  # NaN in cache rows / raw slots past the decoded position
 DETREP = int(os.environ.get("DETREP", "0"))  # determinism: rerun the step N times from restored inputs, compare
 TIE_REL = 5e-3  # bf16 comp keys and iq: per-score relative error ~1e-3
@@ -581,8 +586,8 @@ def main():
             for i in range(DETREP):
                 for hh, dd in hosts:
                     ttnn.copy_host_to_device_tensor(hh, dd)
-                if POISON:
-                    run_poison(md, [t["cst"], t["ts"]], l1_lim, NAN2)
+                if POISON:  # a different L1 pattern per rerun: any output change = a read before write
+                    run_poison(md, [t["cst"], t["ts"]], l1_lim, POISON_PATS[i % len(POISON_PATS)])
                 ttnn.generic_op(io, mpd)
                 ttnn.synchronize_device(md)
                 o = back(t["dbgo"], md).float().view(2, 32, 2048)
