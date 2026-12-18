@@ -608,6 +608,7 @@ class ProjectionPair:
                 batch_gate=local_gate is not None and panels and bool(self.mode & 16384),
                 round_sources=bool(self.mode & 67108864),
                 cache_weights=streaming and bool(self.mode & 2147483648),
+                overlap_prepare=bool(self.mode & (1 << 32)),
                 lane=lane,
                 start=start,
                 metadata=metadata,

@@ -75,6 +75,7 @@ def stage(
     batch_gate=False,
     round_sources=False,
     cache_weights=False,
+    overlap_prepare=False,
 ):
     """Return kernels, CBs and semaphores. Optional sync connects upstream and downstream GEMMs.
 
@@ -183,6 +184,8 @@ def stage(
             flags.append(("NEMO_GDP_PANELS", "1"))
         if local_gate is not None and name == "scan_write":
             flags.append(("NEMO_L1_GATE", "1"))
+        if overlap_prepare and name in ("prepare", "prepare_read"):
+            flags.append(("NEMO_OVERLAP_PREPARE", "1"))
         if round_sources and name == "prepare":
             flags.append(("NEMO_ROUND_SOURCES", "1"))
         if batch_gate and not is_prep:

@@ -78,12 +78,16 @@ void kernel_main() {
         const uint32_t left = meta.count > start ? meta.count - start : 0;
         const uint32_t valid = left < 8 ? left : 8;
         cb_reserve_back(25, 11);
+#ifndef NEMO_OVERLAP_PREPARE
         cb_reserve_back(27, 8);
+#endif
         cb_reserve_back(28, 5);
         uint32_t raw = get_write_ptr(25), vec = get_write_ptr(27), control = get_write_ptr(28);
         if (start != first * 8 && valid < 8) {
             zeros(raw, 11 * 2048);
+#ifndef NEMO_OVERLAP_PREPARE
             zeros(vec, 8 * 4096);
+#endif
             noc_async_read_barrier();
         }
         for (uint32_t i = 0; i < 3; ++i) {
@@ -120,17 +124,41 @@ void kernel_main() {
         c[3072] = w[2880];
         c[4096] = w[2881];
         cb_push_back(28, 5);
+#ifdef NEMO_OVERLAP_PREPARE
+        // The preceding solve owns CB27 until the end of its affine
+        // transform. Its raw inputs and controls were released earlier.
+        cb_reserve_back(27, 8);
+        if (start != first * 8 && valid < 8) {
+            zeros(vec, 8 * 4096);
+            noc_async_read_barrier();
+        }
+        noc_async_read_one_packet_set_state(get_noc_addr(get_read_ptr(26)), 64);
+#else
         cb_wait_front(26, 8);
+#endif
         uint32_t act = get_read_ptr(26);
         for (uint32_t n = 0; n < valid; ++n) {
+#ifdef NEMO_OVERLAP_PREPARE
+            cb_wait_front(26, n + 1);
+#endif
             for (uint32_t i = 0; i < 48; ++i) {
                 uint32_t row = n * 4 + (i < 32 ? ((i / 8 + 3) % 4) : i < 44 ? (i - 32) / 4 : 3);
                 uint32_t tile = i < 32 ? (i % 8) / 2 : (i < 44 ? 4 : 6) + (i % 4) / 2;
                 uint32_t dest = vec + tile * 4096 + (row / 16) * 2048 + (i % 2) * 1024 + (row % 16) * 64;
-                noc_async_read(get_noc_addr(act + n * 4096 + i * 64 + (i >= 44 ? 16 : 0)), dest, 64);
+                const uint32_t src = act + n * 4096 + i * 64 + (i >= 44 ? 16 : 0);
+#ifdef NEMO_OVERLAP_PREPARE
+                noc_async_read_one_packet_with_state(src, dest);
+#else
+                noc_async_read(get_noc_addr(src), dest, 64);
+#endif
             }
         }
         noc_async_read_barrier();
+#ifdef NEMO_OVERLAP_PREPARE
+        if (valid < 8) {
+            cb_wait_front(26, 8);
+        }
+#endif
         cb_pop_front(26, 8);
         cb_push_back(27, 8);
     }

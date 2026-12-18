@@ -8,10 +8,15 @@ constexpr uint32_t decays = 36, rates = 37, coeff = 38, beta = 39;
 
 ALWI void conv() {
     cb_wait_front(raw, 11);
+#ifndef NEMO_OVERLAP_PREPARE
     cb_reserve_back(activations, 8);
+#endif
     reconfig_data_format(raw, taps);
     mul_init(raw, taps);
     for (uint32_t t = 0; t < 8; ++t) {
+#ifdef NEMO_OVERLAP_PREPARE
+        cb_reserve_back(activations, 1);
+#endif
         tile_regs_acquire();
         for (uint32_t i = 0; i < 4; ++i) {
             mul_tiles(raw, taps, t + i, i, i);
@@ -24,8 +29,13 @@ ALWI void conv() {
         silu_tile(0);
         round_source(0);
         emit(activations, 1);
+#ifdef NEMO_OVERLAP_PREPARE
+        cb_push_back(activations, 1);
+#endif
     }
+#ifndef NEMO_OVERLAP_PREPARE
     cb_push_back(activations, 8);
+#endif
     cb_pop_front(raw, 11);
 }
 
