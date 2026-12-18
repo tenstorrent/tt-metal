@@ -260,60 +260,10 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
         TT_FATAL(page_table.layout() == Layout::ROW_MAJOR, "Page table must be row major");
         // Check that page table is int32
         TT_FATAL(page_table.dtype() == DataType::INT32, "Page table must be int32");
-        // Optional additive mask (chunked_scaled_dot_product_attention_ext): added on top of the causal
-        // mask. Rows are the local Q rows, columns the virtual key positions the page table describes.
-        if (tensors.attn_mask.has_value()) {
-            const auto& mask = tensors.attn_mask.value();
-            const auto& mask_shape = mask.logical_shape();
-            const auto& q_shape_m = q.logical_shape();
-            TT_FATAL(mask.storage_type() == StorageType::DEVICE, "Chunked SDPA mask must be on device");
-            TT_FATAL(q.device() == mask.device(), "Chunked SDPA mask must be on the same device as Q");
-            TT_FATAL(mask.layout() == Layout::TILE, "Chunked SDPA mask must be TILE layout");
-            TT_FATAL(mask.dtype() == DataType::BFLOAT16, "Chunked SDPA mask must be BFLOAT16, got {}", mask.dtype());
-            TT_FATAL(
-                !mask.is_sharded() && mask.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
-                "Chunked SDPA mask must be DRAM interleaved");
-            TT_FATAL(
-                get_fp32_dest_acc_en(attrs.compute_kernel_config),
-                "Chunked SDPA with attn_mask needs fp32_dest_acc_en=True (standard compute kernel)");
-            TT_FATAL(!use_mla, "Chunked SDPA with attn_mask does not support MLA");
-            TT_FATAL(
-                attrs.sliding_window_size.value_or(0) == 0,
-                "Chunked SDPA with attn_mask does not support sliding_window_size (bake it into the mask)");
-            TT_FATAL(
-                !tensors.attention_sink.has_value(),
-                "Chunked SDPA with attn_mask does not support attention_sink (put the sink in the mask)");
-            TT_FATAL(mask_shape.rank() == 4, "Chunked SDPA mask must be rank 4, got {}", mask_shape);
-            TT_FATAL(
-                mask_shape[0] == 1 || mask_shape[0] == q_shape_m[0],
-                "Chunked SDPA mask batch dim must be 1 or Q's batch ({}), got {}",
-                q_shape_m[0],
-                mask_shape[0]);
-            TT_FATAL(
-                mask_shape[1] == 1 || mask_shape[1] == q_shape_m[1],
-                "Chunked SDPA mask head dim must be 1 or Q's heads ({}), got {}",
-                q_shape_m[1],
-                mask_shape[1]);
-            TT_FATAL(
-                mask_shape[2] == q_shape_m[2] && q_shape_m[2] % tt::constants::TILE_HEIGHT == 0,
-                "Chunked SDPA mask rows ({}) must equal Q's sequence length ({}), a multiple of {}",
-                mask_shape[2],
-                q_shape_m[2],
-                tt::constants::TILE_HEIGHT);
-            const uint32_t virtual_len = page_table.logical_shape()[1] *
-                                         (attrs.paged_cache_geometry.active() ? attrs.paged_cache_geometry.block_size
-                                                                              : k.logical_shape()[2]);
-            TT_FATAL(
-                mask_shape[3] == virtual_len,
-                "Chunked SDPA mask columns ({}) must equal page_table width x block_size ({})",
-                mask_shape[3],
-                virtual_len);
-            TT_FATAL(
-                mask.padded_shape()[2] == mask_shape[2] && mask.padded_shape()[3] == mask_shape[3],
-                "Chunked SDPA mask must not be padded, got logical {} padded {}",
-                mask_shape,
-                mask.padded_shape());
-        }
+        // Validate that first optional tensor (mask) is not provided
+        TT_FATAL(
+            !tensors.attn_mask.has_value(),
+            "Attention mask should not be provided in chunked mode - masking is handled internally");
 
         // Additional chunked-specific validations
         const auto q_shape = q.logical_shape();
@@ -623,54 +573,11 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
     // Validate attention sink if provided
     validate_attention_sink();
 
-    // Softmax-statistics output
-    TT_FATAL(
-        attrs.return_stats == tensors.stats_output.has_value(),
-        "return_stats ({}) requires a preallocated stats_output tensor, and stats_output requires return_stats",
-        attrs.return_stats);
-    if (attrs.return_stats) {
-        TT_FATAL(
-            get_fp32_dest_acc_en(attrs.compute_kernel_config),
-            "return_stats needs fp32_dest_acc_en=True (standard compute kernel)");
-        TT_FATAL(!use_mla, "return_stats is not supported with multi-latent attention");
-        TT_FATAL(!attrs.output_concat_heads, "return_stats is not supported with output_concat_heads");
-        TT_FATAL(!tensors.attention_sink.has_value(), "return_stats is not supported with attention_sink");
-        const auto& stats = tensors.stats_output.value();
-        TT_FATAL(stats.storage_type() == StorageType::DEVICE, "stats_output must be on device");
-        TT_FATAL(stats.is_allocated(), "stats_output must be allocated on device");
-        TT_FATAL(q.device() == stats.device(), "stats_output must be on the same device as Q");
-        const auto expected = sdpa_stats_spec(q);
-        TT_FATAL(
-            stats.logical_shape() == expected.logical_shape() && stats.padded_shape() == expected.padded_shape(),
-            "stats_output must have shape {} (padded {}), got {} (padded {})",
-            expected.logical_shape(),
-            expected.padded_shape(),
-            stats.logical_shape(),
-            stats.padded_shape());
-        TT_FATAL(stats.dtype() == DataType::FLOAT32, "stats_output must be FLOAT32, got {}", stats.dtype());
-        TT_FATAL(stats.layout() == Layout::TILE, "stats_output must be TILE layout, got {}", stats.layout());
-        TT_FATAL(
-            !stats.is_sharded() && stats.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
-            "stats_output must be DRAM interleaved");
-    }
-
     // Check padding: Only the sequence dimension may be padded. For all other dims, logical shape must be equal to
     // legacy shape
     for (const auto* tensor : {&q, &k, &v}) {
         validate_padding(*tensor);
     }
-}
-
-tt::tt_metal::TensorSpec sdpa_stats_spec(const Tensor& input_tensor_q) {
-    const auto& q_shape = input_tensor_q.logical_shape();
-    // Two tiles per (batch, head, 32-row tile): columns [0, 32) = M tile, [32, 64) = L tile.
-    const ttnn::Shape stats_shape({q_shape[0], q_shape[1], q_shape[2], 2u * tt::constants::TILE_WIDTH});
-    return tt::tt_metal::TensorSpec(
-        stats_shape,
-        TensorLayout(
-            DataType::FLOAT32,
-            PageConfig(Layout::TILE),
-            MemoryConfig{TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
 }
 
 SDPAOperation::spec_return_value_t SDPAOperation::compute_output_specs(
@@ -795,8 +702,7 @@ Tensor sdpa(
     const std::optional<Tensor>& windowed_q_token_offset_tensor,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry,
     bool output_concat_heads,
-    const std::optional<Tensor>& attn_mask_block_map,
-    const std::optional<Tensor>& stats_output) {
+    const std::optional<Tensor>& attn_mask_block_map) {
     using OperationType = ttnn::prim::SDPAOperation;
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
@@ -817,7 +723,6 @@ Tensor sdpa(
             .paged_cache_geometry =
                 paged_cache_geometry.value_or(ttnn::operations::transformer::PagedCacheGeometryOverride{}),
             .output_concat_heads = output_concat_heads,
-            .return_stats = stats_output.has_value(),
         },
         OperationType::tensor_args_t{
             .q = input_tensor_q,
@@ -830,7 +735,6 @@ Tensor sdpa(
             .cu_window_seqlens = cu_window_seqlens,
             .windowed_q_token_offset_tensor = windowed_q_token_offset_tensor,
             .attn_mask_block_map = attn_mask_block_map,
-            .stats_output = stats_output,
         });
 }
 }  // namespace ttnn::prim

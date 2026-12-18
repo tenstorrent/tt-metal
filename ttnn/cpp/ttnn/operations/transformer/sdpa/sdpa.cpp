@@ -16,7 +16,6 @@
 #include "ttnn/operations/transformer/sdpa/device/ring_distributed_sdpa_device_operation.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
-#include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::transformer {
 
@@ -180,125 +179,6 @@ ttnn::Tensor chunked_scaled_dot_product_attention(
         0,             // windowed_q_token_offset (windowed mode only)
         std::nullopt,  // windowed_q_token_offset_tensor
         paged_cache_geometry);
-}
-
-SdpaOutputOrWithStats chunked_scaled_dot_product_attention_ext(
-    const ttnn::Tensor& input_tensor_q,
-    const ttnn::Tensor& input_tensor_k,
-    const ttnn::Tensor& input_tensor_v,
-    const ttnn::Tensor& page_table_tensor,
-    std::optional<int64_t> chunk_start_idx,
-    const std::optional<ttnn::Tensor>& chunk_start_idx_tensor,
-    const std::optional<ttnn::Tensor>& attn_mask,
-    bool return_stats,
-    std::optional<float> scale,
-    const std::optional<MemoryConfig>& memory_config,
-    std::optional<ttnn::operations::transformer::SDPAProgramConfig> program_config,
-    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
-    bool attn_mask_is_prescaled) {
-    TT_FATAL(
-        chunk_start_idx.has_value() != chunk_start_idx_tensor.has_value(),
-        "chunked_scaled_dot_product_attention_ext needs exactly one of chunk_start_idx / chunk_start_idx_tensor");
-    auto kernel_config_val = init_device_compute_kernel_config(
-        input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
-
-    // Same semantics as scaled_dot_product_attention: the kernel computes exp((QK + mask - max) * scale),
-    // so the mask is pre-multiplied by 1/scale (-inf stays -inf).
-    std::optional<ttnn::Tensor> effective_mask = attn_mask;
-    if (attn_mask.has_value() && !attn_mask_is_prescaled) {
-        const float effective_scale =
-            scale.value_or(1.0f / std::sqrt(static_cast<float>(input_tensor_q.padded_shape()[-1])));
-        if (effective_scale != 1.0f) {
-            effective_mask = ttnn::multiply(attn_mask.value(), 1.0f / effective_scale);
-        }
-    }
-
-    std::optional<ttnn::Tensor> stats = std::nullopt;
-    if (return_stats) {
-        stats = ttnn::create_device_tensor(ttnn::prim::sdpa_stats_spec(input_tensor_q), input_tensor_q.device());
-    }
-
-    ttnn::Tensor output = ttnn::prim::sdpa(
-        input_tensor_q,
-        input_tensor_k,
-        input_tensor_v,
-        effective_mask,
-        page_table_tensor,  // page_table
-        std::nullopt,       // attention_sink
-        /*is_causal=*/true,
-        scale,
-        std::nullopt,  // sliding_window_size
-        chunk_start_idx,
-        chunk_start_idx_tensor,
-        false,         // use_mla
-        std::nullopt,  // head_dim_v
-        memory_config.value_or(tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG),
-        std::move(program_config),
-        kernel_config_val,
-        std::nullopt,  // cu_window_seqlens
-        0,             // windowed_q_token_offset
-        std::nullopt,  // windowed_q_token_offset_tensor
-        std::nullopt,  // paged_cache_geometry
-        false,         // output_concat_heads
-        std::nullopt,  // attn_mask_block_map
-        stats);
-    if (!stats.has_value()) {
-        return output;
-    }
-    // Same distribution over the mesh as the attention output ([B, NQH, Sq, *] in both).
-    stats->update_tensor_topology(output.tensor_topology());
-    return std::make_tuple(output, stats.value());
-}
-
-std::tuple<ttnn::Tensor, ttnn::Tensor> scaled_dot_product_attention_with_stats(
-    const ttnn::Tensor& input_tensor_q,
-    const ttnn::Tensor& input_tensor_k,
-    const ttnn::Tensor& input_tensor_v,
-    const std::optional<ttnn::Tensor>& attn_mask,
-    bool is_causal,
-    std::optional<float> scale,
-    std::optional<uint32_t> sliding_window_size,
-    const std::optional<MemoryConfig>& memory_config,
-    std::optional<ttnn::operations::transformer::SDPAProgramConfig> program_config,
-    std::optional<DeviceComputeKernelConfig> compute_kernel_config) {
-    auto kernel_config_val = init_device_compute_kernel_config(
-        input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
-    std::optional<ttnn::Tensor> effective_mask = attn_mask;
-    if (attn_mask.has_value()) {
-        const float effective_scale =
-            scale.value_or(1.0f / std::sqrt(static_cast<float>(input_tensor_q.padded_shape()[-1])));
-        if (effective_scale != 1.0f) {
-            effective_mask = ttnn::multiply(attn_mask.value(), 1.0f / effective_scale);
-        }
-    }
-    ttnn::Tensor stats =
-        ttnn::create_device_tensor(ttnn::prim::sdpa_stats_spec(input_tensor_q), input_tensor_q.device());
-    ttnn::Tensor output = ttnn::prim::sdpa(
-        input_tensor_q,
-        input_tensor_k,
-        input_tensor_v,
-        effective_mask,
-        std::nullopt,  // page_table
-        std::nullopt,  // attention_sink
-        is_causal,
-        scale,
-        sliding_window_size,
-        std::nullopt,  // chunk_start_idx
-        std::nullopt,  // chunk_start_idx_tensor
-        false,         // use_mla
-        std::nullopt,  // head_dim_v
-        memory_config.value_or(tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG),
-        std::move(program_config),
-        kernel_config_val,
-        std::nullopt,  // cu_window_seqlens
-        0,             // windowed_q_token_offset
-        std::nullopt,  // windowed_q_token_offset_tensor
-        std::nullopt,  // paged_cache_geometry
-        false,         // output_concat_heads
-        std::nullopt,  // attn_mask_block_map
-        stats);
-    stats.update_tensor_topology(output.tensor_topology());
-    return {output, stats};
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> joint_scaled_dot_product_attention(

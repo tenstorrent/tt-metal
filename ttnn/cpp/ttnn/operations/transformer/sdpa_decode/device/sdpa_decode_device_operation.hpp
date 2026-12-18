@@ -123,24 +123,6 @@ Tensor sdpa_decode(
     std::optional<uint32_t> head_dim_v,
     std::optional<ttnn::operations::transformer::PagedCacheGeometryOverride> paged_cache_geometry = std::nullopt,
     std::optional<uint32_t> cache_position_modulo = std::nullopt,
-    uint32_t spec_multi_pos_tiles = 0,
-    // Optional preallocated softmax-statistics output (see sdpa_decode_stats_spec). When given,
-    // return_stats is set and the op writes the per-(batch, q head) M and L into it in place.
-    const std::optional<Tensor>& stats_output = std::nullopt);
-
-// Spec of the softmax-statistics tensor written when SdpaDecodeParams::return_stats is set.
-//   logical shape [1, B, num_q_heads, 64], TILE layout, BFLOAT16, DRAM interleaved
-//   (padded to [1, B, round_up(num_q_heads, 32), 64]: two 32x32 tiles side by side per
-//   (batch, 32-head tile)). For batch row b and q head h:
-//     stats[0, b, h, 0]  = M = max_j s_j   (raw UNSCALED q.k logit, as the kernel keeps it)
-//     stats[0, b, h, 32] = L = sum_j exp(scale * (s_j - M))
-//   taken on the tree-root core after the cross-core reduction, BEFORE normalisation and
-//   EXCLUDING any attention sink. Effective log-sum-exp: LSE = scale * M + ln(L).
-//   Only columns 0 and 32 are meaningful (columns 1..15 / 33..47 carry kernel scratch, the rest
-//   are never written). Rows of skipped users (cur_pos == -1) are not written.
-// B and num_q_heads follow compute_output_specs: B = page_table rows (per shard when the page
-// table is sharded) in paged mode, K batch otherwise; num_q_heads = Q logical dim 2.
-tt::tt_metal::TensorSpec sdpa_decode_stats_spec(
-    const Tensor& input_tensor_q, const Tensor& input_tensor_k, const std::optional<const Tensor>& page_table_tensor);
+    uint32_t spec_multi_pos_tiles = 0);
 
 }  // namespace ttnn::prim

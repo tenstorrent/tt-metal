@@ -29,37 +29,6 @@
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/kernel_lib/untilize_helpers.hpp"
 
-#ifdef SDPA_DECODE_QK_FP32
-// out_cb = sum(in0_cb, dim=-1) for fp32 scores, on the SFPU (the FPU reduce of an fp32 operand is not exact;
-// the prefill kernel never runs it on fp32 scores either). Sum lands in column 0 of each tile, as reduce_c.
-template <uint32_t in0_cb, uint32_t rows>
-void reduce_sum_row_fp32(uint32_t out_cb, uint32_t cols) {
-    CircularBuffer cb_in0(in0_cb);
-    CircularBuffer cb_out(out_cb);
-    cb_in0.wait_front(rows * cols);
-    cb_out.reserve_back(rows);
-    pack_reconfig_data_format(out_cb);
-    for (uint32_t i = 0; i < rows; i++) {
-        tile_regs_acquire();
-        reconfig_data_format_srca(in0_cb);
-        copy_init(in0_cb);
-        add_binary_tile_init();
-        copy_tile(in0_cb, i * cols, 0);
-        for (uint32_t j = 1; j < cols; j++) {
-            copy_tile(in0_cb, i * cols + j, 1);
-            add_binary_tile(0, 1, 0);
-        }
-        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, out_cb);
-        tile_regs_release();
-    }
-    cb_out.push_back(rows);
-}
-#endif
-
 // Code size: the tree-reduction / finalize move_block calls run once per head, not per K chunk.
 // Without noclone, GCC IPA-CP emits a separate constprop clone of move_block<true> (~0.3-1.7 KB per
 // TRISC each) for every distinct constant CB/tile-count combination. Routing those cold sites
@@ -72,17 +41,6 @@ __attribute__((noinline, noclone)) void move_block_ool(uint32_t in_cb, uint32_t 
 #endif
     move_block<true>(in_cb, out_cb, num_tiles);
 }
-
-#ifdef SDPA_DECODE_RETURN_STATS
-#ifdef SDPA_FP32_DECODE_STATE
-#error "return_stats writes bf16 stats; the factory keeps it off the FP32 decode state"
-#endif
-// Softmax-statistics output: copy num_tiles from in_cb to out_cb WITHOUT popping in_cb, so the
-// root's M / L stay in place for the normal finalize. Only compiled in when stats are requested.
-__attribute__((noinline, noclone)) void copy_block_keep_ool(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
-    move_block<false>(in_cb, out_cb, num_tiles);
-}
-#endif
 
 void kernel_main() {
     // Compile time arguments
@@ -537,9 +495,7 @@ void kernel_main() {
                  * else:
                  *  cur_max = max(qk, dim=-1)
                  */
-#if defined(SDPA_FP32_DECODE_STATE) || defined(SDPA_DECODE_QK_FP32)
-                // fp32 scores: the FPU max reduce keeps 8 significant bits and can miss the peak by more than
-                // exp's range; fold on the SFPU as the prefill kernel does (SDPA_EXACT_FP32_ROW_MAX).
+#ifdef SDPA_FP32_DECODE_STATE
                 reduce_max_row_fp32<cb_qk_im, Sq_chunk_t>(
                     cb_cur_max, cb_prev_max, Sk_chunk_t_dynamic, k_chunk > k_chunk_start);
 #else
@@ -572,12 +528,8 @@ void kernel_main() {
                 pack_reconfig_data_format(cb_cur_sum);
 
                 /* reduce_c performs CUR_SUM = sum(QK, dim = -1) */
-#ifdef SDPA_DECODE_QK_FP32
-                reduce_sum_row_fp32<cb_qk_im, Sq_chunk_t>(cb_cur_sum, Sk_chunk_t_dynamic);
-#else
                 reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, vector_mode>(
                     cb_cur_sum, cb_cur_sum, Sk_chunk_t_dynamic, false);
-#endif
 #endif
 
                 /* OUT_IM = QK @ V_CHUNK */
@@ -756,16 +708,6 @@ void kernel_main() {
             /* SUM = 1.0 / SUM */
             reconfig_data_format(cb_prev_sum, cb_prev_sum);
             pack_reconfig_data_format(cb_prev_sum);
-
-#ifdef SDPA_DECODE_RETURN_STATS
-            // Softmax statistics: final M (cb_prev_max, raw unscaled logits) and final L
-            // (cb_prev_sum) after the tree reduction, captured before the attention sink is folded
-            // in and before 1/L. cb_out_m / cb_out_l are only used by non-root senders (a root has no
-            // parent), so the root reuses them to hand the stats to the writer. All stats CBs share
-            // one data format and tile shape, already configured by the two reconfigs above.
-            copy_block_keep_ool(cb_prev_max, cb_out_m, Sq_chunk_t);
-            copy_block_keep_ool(cb_prev_sum, cb_out_l, Sq_chunk_t);
-#endif
 
             // Handle attention sink here
             if constexpr (use_attention_sink) {

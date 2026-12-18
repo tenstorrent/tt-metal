@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "sdpa_decode_device_operation.hpp"
-#include "ttnn/operations/inkling_opt_in.hpp"
 
 #include <bit>
 #include <climits>
@@ -84,11 +83,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const bool use_cur_pos_tensor = cur_pos_tensor.has_value();
     const bool use_attention_mask = attn_mask.has_value();
     const bool use_attention_sink = attention_sink.has_value();
-    // Softmax-statistics output (SdpaDecodeParams::return_stats). Off: no define, no extra
-    // compile-time or runtime args, so the legacy kernels are byte-for-byte unchanged.
-    const bool return_stats = operation_attributes.return_stats;
-    TT_FATAL(
-        return_stats == tensor_args.stats_output.has_value(), "return_stats requires a stats_output tensor");
     // ========== Tensor Shapes ==========
     auto q_shape = input_tensor_q.padded_shape();
     q_shape[2] = tt::round_up(q_shape[2], tt::constants::TILE_HEIGHT);
@@ -177,22 +171,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const uint32_t PNHt = PNH / q_heads_parallel_factor / TILE_HEIGHT;
     const uint32_t Sk_chunk_t = k_chunk_size / TILE_HEIGHT;
 
-    if (return_stats) {
-        // The writer scatters stats rows to page (cur_batch * PNHt + head_tile) * 2 + {0: M, 1: L}
-        // of the stats tensor, so its geometry must be exactly [1, B, PNHt*32, 64] in tiles.
-        const auto& stats_padded = tensor_args.stats_output->padded_shape();
-        TT_FATAL(q_heads_parallel_factor == 1, "return_stats requires q_heads_parallel_factor == 1");
-        TT_FATAL(!is_output_sharded, "return_stats requires an interleaved output");
-        TT_FATAL(
-            stats_padded[0] == 1 && stats_padded[1] == B && stats_padded[2] == PNHt * TILE_HEIGHT &&
-                stats_padded[3] == 2 * TILE_WIDTH,
-            "stats_output padded shape {} does not match [1, {}, {}, {}]",
-            stats_padded,
-            B,
-            PNHt * TILE_HEIGHT,
-            2 * TILE_WIDTH);
-    }
-
     // ========== Grid & Core Configuration ==========
     CoreCoord grid_size = program_config.has_value() ? program_config->compute_with_storage_grid_size
                                                      : device->compute_with_storage_grid_size();
@@ -246,13 +224,12 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
                                      : true;
 
     // Narrow exact paged-decode repair; keep row-major, speculative, masked,
-    // windowed, MLA and legacy precision paths unchanged. A softmax-statistics decode (return_stats, a new
-    // argument only inkling_2_mini passes; its stats are bf16) keeps its own program.
+    // windowed, MLA and legacy precision paths unchanged.
     const bool fp32_decode_state =
         ttnn::nanbeige::precision() && device->arch() == tt::ARCH::BLACKHOLE && fp32_dest_acc_en && !math_approx_mode && !exp_approx_mode &&
         is_causal && is_paged_attention && !tilize_q && !spec_multi_pos && !use_mla && !apply_geometry_override &&
         !use_attention_sink && !use_attention_mask && sliding_window_size == 0 && !has_block_padding &&
-        !return_stats && input_tensor_q.dtype() == DataType::BFLOAT16 && input_tensor_k.dtype() == input_tensor_v.dtype() &&
+        input_tensor_q.dtype() == DataType::BFLOAT16 && input_tensor_k.dtype() == input_tensor_v.dtype() &&
         (input_tensor_k.dtype() == DataType::BFLOAT16 || input_tensor_k.dtype() == DataType::BFLOAT8_B) &&
         (output_tensor.dtype() == DataType::BFLOAT16 || output_tensor.dtype() == DataType::FLOAT32);
 
@@ -261,7 +238,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     auto* k_buffer = input_tensor_k.buffer();
     auto* v_buffer = input_tensor_v.buffer();
     auto* out_buffer = output_tensor.buffer();
-    Buffer* stats_buffer = return_stats ? tensor_args.stats_output->buffer() : nullptr;
 
     // Optional tensor buffers and metadata
     Buffer* cur_pos_buffer = use_cur_pos_tensor ? cur_pos_tensor.value().buffer() : nullptr;
@@ -544,23 +520,14 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     // P retains default TF32 FPU intake for P@V; state-only buffers bypass Src.
     const tt::DataFormat im_df = fp32_decode_state ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const tt::DataFormat stats_df = im_df;
-    // Opt-in (TTNN_INKLING_PRECISION=1, set by agentic-models inkling_2_mini in its own serving process):
-    // QK scores (cb_qk_im: matmul output, mask add, row max, exp in place, PV operand) in fp32 when the dest
-    // accumulates in fp32, as the prefill SDPA does (sdpa_program_factory qk_im_df): bf16 scores round each
-    // logit by |s| 2^-9 before the softmax. Unset, cb_qk_im stays at im_df and no define is added. Where the
-    // Nanbeige FP32 decode state applies (its scores are already fp32), that program is kept as it is.
-    const bool qk_fp32 = fp32_dest_acc_en && ttnn::inkling::precision() && !fp32_decode_state;
-    const tt::DataFormat qk_im_df = qk_fp32 ? tt::DataFormat::Float32 : im_df;
 
     // ========== Tile Configurations ==========
     const auto half_tile = tt::tt_metal::Tile({16, 32});
     const auto full_tile = tt::tt_metal::Tile({32, 32});
     // Exact exp currently requires full RC tiles in the shared SFPU helper.
     // Keep the half-tile optimization for legacy approximate/non-FP32 paths.
-    // A return_stats decode (never the FP32 decode state, see above) keeps the tile choice it was validated with.
     const bool exact_exp_full_tile =
-        ttnn::nanbeige::precision() && device->arch() == tt::ARCH::BLACKHOLE && fp32_dest_acc_en && !exp_approx_mode && is_causal &&
-        !return_stats;
+        ttnn::nanbeige::precision() && device->arch() == tt::ARCH::BLACKHOLE && fp32_dest_acc_en && !exp_approx_mode && is_causal;
     const bool use_half_tile =
         is_causal && num_q_heads <= 16 && q_df == tt::DataFormat::Float16_b && !exact_exp_full_tile;
     if (spec_multi_pos) {
@@ -608,7 +575,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const uint32_t out_tile_size = out_tile.get_tile_size(out_df);
     const uint32_t scalar_tile_size = scalar_tile.get_tile_size(scalar_df);
     const uint32_t im_tile_size = im_tile.get_tile_size(im_df);
-    const uint32_t qk_im_tile_size = im_tile.get_tile_size(qk_im_df);
     const uint32_t stats_tile_size = stats_tile.get_tile_size(stats_df);
 
     // ========== Debug Logging ==========
@@ -745,7 +711,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     }
 
     // Intermediate CBs
-    add_cb(CBIndex::c_24, qk_tiles * qk_im_tile_size, qk_im_df, qk_im_tile_size, &im_tile);
+    add_cb(CBIndex::c_24, qk_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
     add_cb(CBIndex::c_25, out_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
     add_cb(CBIndex::c_26, out_tiles * im_tile_size, im_df, im_tile_size, &im_tile);
     add_cb(CBIndex::c_27, statistics_tiles * stats_tile_size, stats_df, stats_tile_size, &stats_tile);
@@ -912,10 +878,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         spec_multi_pos_tiles,
     };
     tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args_common);
-    if (return_stats) {
-        // Read by the writer only under SDPA_DECODE_RETURN_STATS, right after the output accessor.
-        tt_metal::TensorAccessorArgs(*stats_buffer).append_to(writer_compile_time_args_common);
-    }
 
     std::vector<uint32_t> compute_compile_time_args_common = {
         St,
@@ -961,12 +923,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             compute_defines["SDPA_FP32_ONLINE_BF16_OUTPUT"] = "1";
         }
     }
-    if (qk_fp32) {
-        compute_defines["SDPA_DECODE_QK_FP32"] = "1";   // exact SFPU row max over the fp32 scores
-    }
-    if (return_stats) {
-        compute_defines["SDPA_DECODE_RETURN_STATS"] = "1";
-    }
 
     if (Sk_chunk_t > 0) {
         auto add_granularity = [&](const char* name, uint32_t value) {
@@ -1007,9 +963,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     writer_desc.core_ranges = core_grid;
     writer_desc.compile_time_args = std::move(writer_compile_time_args_common);
-    if (return_stats) {
-        writer_desc.defines.emplace_back("SDPA_DECODE_RETURN_STATS", "1");
-    }
     writer_desc.config = WriterConfigDescriptor{};
 
     KernelDescriptor compute_desc;
@@ -1164,10 +1117,6 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         // reader note above), so they never go stale on a hit.
         KernelDescriptor::RTArgList writer_rt_args;
         writer_rt_args.push_back(out_buffer);
-        if (return_stats) {
-            // Stats address (BufferBinding, re-patched on cache hits); read right after out_addr.
-            writer_rt_args.push_back(stats_buffer);
-        }
         writer_rt_args.push_back(static_cast<uint32_t>(do_output));
         writer_rt_args.push_back(cur_head);
         writer_rt_args.push_back(cur_batch);
@@ -1224,9 +1173,8 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             // Base args (6) + tree params (3) + children_per_round (MAX_TREE_REDUCTION_ROUNDS) + group coords
             // (2*num_cores_per_head)
             // + reducer coords + output coords
-            // (+1 stats address slot after out_addr when return_stats)
             KernelDescriptor::CoreRuntimeArgs writer_rt_args(
-                6 + 3 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head) + (return_stats ? 1 : 0), 0);
+                6 + 3 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head), 0);
 
             // Compute runtime args - 65 indicates idle core
             // Base args (4) + tree params (2) + children_per_round (MAX_TREE_REDUCTION_ROUNDS)

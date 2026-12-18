@@ -330,7 +330,7 @@ ALWI void sdpa_load_fp32(uint32_t cb_id, uint32_t tile_index, uint32_t dst_index
 }
 #endif
 
-#if defined(SDPA_FP32_SCORE_MATH) || defined(SDPA_EXACT_FP32_ROW_MAX) || defined(SDPA_DECODE_QK_FP32)
+#if defined(SDPA_FP32_SCORE_MATH) || defined(SDPA_EXACT_FP32_ROW_MAX)
 /**
  * out_cb = max(in0_cb, dim=-1), and eltwise_max(prev_cb, ...) if do_eltwise_max.
  *
@@ -1129,32 +1129,6 @@ void move_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
         cb_in.pop_front(num_tiles);
     }
 }
-
-#ifdef SDPA_RETURN_STATS_CB
-/**
- * Softmax-statistics output: copy num_tiles of in_cb to the stats CB WITHOUT popping in_cb, one tile per
- * push (the stats CB holds 2 tiles; the writer drains it). Only compiled in when stats are requested.
- */
-__attribute__((noinline)) void sdpa_emit_stats_tiles(uint32_t in_cb, uint32_t num_tiles) {
-    CircularBuffer cb_in(in_cb);
-    CircularBuffer cb_stats(SDPA_RETURN_STATS_CB);
-    reconfig_data_format_srca(in_cb);
-    pack_reconfig_data_format(SDPA_RETURN_STATS_CB);
-    copy_init(in_cb);
-    cb_in.wait_front(num_tiles);
-#pragma GCC unroll 0
-    for (uint32_t i = 0; i < num_tiles; i++) {
-        cb_stats.reserve_back(1);
-        tile_regs_acquire();
-        copy_tile(in_cb, i, 0 /*dst*/);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, SDPA_RETURN_STATS_CB);
-        tile_regs_release();
-        cb_stats.push_back(1);
-    }
-}
-#endif
 
 void copy_block(uint32_t in_cb, uint32_t out_cb, uint32_t num_tiles) {
     CircularBuffer cb_in(in_cb);
@@ -2129,11 +2103,6 @@ void sdpa_inner_loop(
                 }
                 // Apply mask if causal overlap, sliding window, or this K chunk has padding
                 apply_mask = (q_start_tile < k_high_idx) || (sliding_window_size > 0) || needs_padding_mask;
-#ifdef SDPA_EXT_MASK_SKT
-                // Chunked SDPA with an additive mask: the reader streams a (mask + causal) block for EVERY
-                // K chunk, so every K chunk consumes one.
-                apply_mask = true;
-#endif
             } else if constexpr (use_provided_mask) {
                 apply_mask = true;
             } else if constexpr (use_padded_mask) {
@@ -2342,11 +2311,6 @@ void sdpa_inner_loop(
                 alias_cur_max, alias_prev_max, true);
 
             // 2. Compute exp((prev_max - cur_max) * scale) to rescale previous statistics
-#ifdef SDPA_EXACT_FP32_ROW_MAX_SINK
-            //    The max CBs can be fp32 while exp_max_diff stays at the stats format.
-            reconfig_data_format(alias_prev_max, alias_cur_max);
-            pack_reconfig_data_format(cb_exp_max_diff);
-#endif
             sub_exp_block<scale_fp32>(alias_prev_max, alias_cur_max, cb_exp_max_diff, Sq_chunk_t);
             CircularBuffer(alias_prev_max).pop_front(Sq_chunk_t);
 
@@ -2434,12 +2398,6 @@ void sdpa_inner_loop(
                 copy_block(alias_prev_max, cb_lse_out, Sq_chunk_t);
             }
         } else {
-#ifdef SDPA_RETURN_STATS_CB
-            // Softmax statistics: final row max M (unscaled logits) and final row sum L, the values the
-            // output is normalised with below. M tiles first, then L tiles; the value is in column 0.
-            sdpa_emit_stats_tiles(alias_prev_max, Sq_chunk_t);
-            sdpa_emit_stats_tiles(alias_prev_sum, Sq_chunk_t);
-#endif
             /* cb_cur_sum = 1.0 / cb_cur_sum */
             recip_block_inplace(alias_prev_sum, Sq_chunk_t);
 
