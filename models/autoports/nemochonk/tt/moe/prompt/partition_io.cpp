@@ -197,32 +197,28 @@ void kernel_main() {
         cb_reserve_back(0, k);
         const auto dst = get_write_ptr(0);
         if constexpr (k == 24) {
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint64_t src = latent.get_noc_addr(entry[2 + i] / 10);
+            // A 32-byte read from DRAM into a 32-byte face row can
+            // select the other half of the 64-byte line. Transfer whole
+            // rows, then permute in L1 or tilize on the unpacker.
 #if MOE_PAIRS == 2
-                noc_async_read_one_packet(src, dst + 1536 * i, 1536);
+            const auto raw = dst;
 #else
+            const auto raw = get_write_ptr(17);
+#endif
+            for (uint32_t i = 0; i < n; ++i) {
+                noc_async_read_one_packet(latent.get_noc_addr(entry[2 + i] / 10), raw + 1536 * i, 1536);
+            }
+            noc_async_read_barrier();
+#if MOE_PAIRS == 1
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint64_t src = get_noc_addr(raw + 1536 * i);
                 for (uint32_t c = 0; c < 24; ++c) {
                     const uint32_t row = dst + c * 2048 + row_offset(i);
                     noc_async_read_one_packet(src + 64 * c, row, 32);
                     noc_async_read_one_packet(src + 64 * c + 32, row + 512, 32);
                 }
-#endif
             }
             noc_async_read_barrier();
-#ifndef MOE_PAYLOAD
-            // The standalone check reserves the unused suffix of each
-            // product to verify the routed input and projection handoff.
-            for (uint32_t i = 0; i < n; ++i) {
-                const auto addr = out.get_noc_addr(entry[2 + i]) + 1536;
-#if MOE_PAIRS == 2
-                noc_async_write_one_packet(dst + 1536 * i, addr, 64);
-#else
-                noc_async_write_one_packet(dst + row_offset(i), addr, 32);
-                noc_async_write_one_packet(dst + row_offset(i) + 512, addr + 32, 32);
-#endif
-            }
-            noc_async_write_barrier();
 #endif
             cb_push_back(0, k);
             cb_wait_front(16, 32);
@@ -236,14 +232,6 @@ void kernel_main() {
                 noc_async_read_one_packet(src + b * 8192, dst + (bank + b) % 8 * 8192, 8192);
             }
             noc_async_read_barrier();
-#ifndef MOE_PAYLOAD
-            for (uint32_t i = 0; i < n; ++i) {
-                const auto addr = out.get_noc_addr(entry[2 + i]) + 1600;
-                noc_async_write_one_packet(dst + row_offset(i), addr, 32);
-                noc_async_write_one_packet(dst + row_offset(i) + 512, addr + 32, 32);
-            }
-            noc_async_write_barrier();
-#endif
             noc_semaphore_inc(credit, 1);
             cb_push_back(0, k);
             for (uint32_t b = 0; b < 8; ++b) {

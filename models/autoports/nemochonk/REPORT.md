@@ -1,4 +1,4 @@
-Current item: Integrate six-shard long context attention and verify full KV capacity | Started 2026-12-18T07:00:43Z | Next: Diagnose paired expert routing and quantify schedule savings | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
+Current item: Correct unaligned latent reads in the expert pair trial | Started 2026-12-18T07:03:02Z | Next: Compare aligned local copies and hardware tilization | B1 32768 decode DRAM utilization: 62.952% forward, 62.613% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -695,3 +695,7 @@ At full concurrency the scheduler dispatched B16 steps at 29.94, 30.11 and 26.94
 1797577110 16663fdf7a pair prototype fails T513 fp32 projected error 0.950 vs 0.00204 control. Add a diagnostic copy of 32 pre-W1 and 32 post-W1 elements into unused standalone-check output padding, localize first mismatch. Budget 0.10 h. No paired path active in the server.
 
 07:00 UTC. 1797577158 16663fdf7a six-shard canonical long-table schedule with split merge, L1 norm and split direct KV exact through synthetic 131072 prefix, T2048 elapsed 2.438/8.818/13.745 µs/token at prefixes 0/31744/131072 vs 2.905/9.567/15.405 without L1 norm and split KV/direct. Use throughout long tables from 262144. Verify all traces, 128 through 32768 with million capacity, estimate 0.09 h incl. queue. 1797577133 normal table 384-row attention passed exact output and cache, 2.338/4.267/5.715/7.084/9.745 µs/token at 0/2048/16384/30720/31744. Investigate further before enabling as scheduling overhead may offset ~0.07 s gain.
+
+07:03 UTC. 1797577311 reproduced pair error. CPU diff of 5130 expert inputs showed 82050/164160 BF16 elements wrong at W1 entry. Even rows repeated the first 16-element half over the second and odd rows selected the other half. Two 32-byte reads from a DRAM line had differing 64-byte source/destination offsets. Read 1536 bytes per routed token with matching offsets. Permute using local SRAM (trial 1) or the unpacker (trial 2). Diagnostic padding writes omitted from timing. Keep both original comparisons untouched.
+
+1797577250 at 35c6ffc750 recorded exact traced vs layer-by-layer logits on the six 128/2048 prompts, geometry and KV match 1797576757. Single-user TTFT floors 31.702/47.865/84.694/164.436/647.631 ms (34.37/13.07/11.24/10.81/10.01%) at 128/2048/4096/8192/32768. Decode floors 5.625/5.664/5.672/5.688/5.787 ms (67.41/66.21/66.13/66.06/64.76%). 128/128 COMPLETE, 63.71% of parameter-based decode ceiling and 1.0854× the tier's TTFT reference.

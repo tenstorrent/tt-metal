@@ -70,7 +70,7 @@ def parts(layer, rows, ids, latent, out, m, full=None):
     address = coords(mesh, [planner])[0]
     for cores, peers, weights, k in [(up, down, layer.up, 24), (down, up, layer.down, 32)]:
         common.cores = active = ranges(cores)
-        if Pipeline.pairs == 2 and k == 24:
+        if Pipeline.pairs and k == 24:
             cbs.extend(cb(i, BF16, page, k, tiny=True, rows=m) for i in (0, 17))
         else:
             cbs.append(cb(0, BF16, page, 2 * k, tiny=True, rows=m))
