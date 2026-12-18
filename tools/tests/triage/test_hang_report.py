@@ -27,6 +27,12 @@ REPORT_DIR = METAL_HOME / "generated/test_reports"
 FAKE_TEST_ID = "fake/test_hang.py::test_hung_operation[device0]"
 
 
+def has_pcie_device() -> bool:
+    """Whether the host has a Tenstorrent card, which tt-smi can reset."""
+    devices = Path("/dev/tenstorrent")
+    return devices.is_dir() and any(devices.iterdir())
+
+
 @pytest.fixture
 def reset_device_after_hang():
     """Always reset the card after the test.
@@ -35,11 +41,18 @@ def reset_device_after_hang():
     failure mode where a caller wants to keep the broken state. Without a
     reset here, subsequent test files (e.g. test_triage.py's manual-hang
     fixture) start on a broken device and fail with "Inspector data unavailable".
+    A host without a card has nothing to reset, and tt-smi would only fail there.
     """
     yield
-    subprocess.run(["tt-smi", "-r"], check=True)
+    if has_pcie_device():
+        subprocess.run(["tt-smi", "-r"], check=True)
 
 
+# On a simulator the app would wait for its hung cores with no operation timeout, so it would never report the hang,
+# and when the 90 s timeout below killed it, it would leave the simulator running.
+@pytest.mark.skipif(
+    bool(os.environ.get("TT_METAL_SIMULATOR")), reason="Automatic hang detection cannot be exercised on a simulator"
+)
 @pytest.mark.skipif(not HANG_APP.exists(), reason="Hang app binary not built")
 @pytest.mark.skipif(not TRIAGE_SCRIPT.exists(), reason="tt-triage.py not found")
 @pytest.mark.skipif(not HANG_REPORT_SCRIPT.exists(), reason="hang_report.py not found")
