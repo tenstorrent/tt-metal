@@ -20,3 +20,4 @@
 | LoFi/HiFi gate+down precision emulation on captured real u (28 blocks) | 0.4 | 0.4 | basis of the framework's HiFi2 / bf16 gate choice |
 | fused-block decode roles (router / expert / combine / red kernels, role.py, standalone role test) | 3.0 | 3.0 | correct on the first device run |
 | decode role speedups (bbox multicasts, route relay, one-pass SFPU, host-expanded consts, cheap weight-tile fill, 24 combine cores, optional HiFi2) | 1.5 | 1.2 | B=16 956 -> 516 us, B=1 108 -> 73 us (TP=2) |
+| decode experts: 4 workers per bank option, changed-rows weight fill, HiFi2 measurement, TP=4 runs | 0.5 | 0.5 | B=16 expert phase 466 -> 427 us (92% of DRAM floor), B=1 33.8 us (96%) |
