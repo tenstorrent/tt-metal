@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 import math
 import struct
-from typing import Optional
+from typing import ClassVar, Optional
 
 import mpmath
 import torch
