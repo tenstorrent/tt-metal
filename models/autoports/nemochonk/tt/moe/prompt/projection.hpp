@@ -53,7 +53,9 @@ void run() {
             matmul_block_init<true>(tilized, weights, 0, 1, blocks, 32 * stripes);
             pack_untilize_dest_init<1>(result);
 #elif defined(NEMO_L1_PROJECTION)
+#ifndef NEMO_PROJECTION_PIECES
             cb_wait_front(tilized, 96);
+#endif
             matmul_block_init<true>(tilized, weights, 0, 1, 1, 96);
             pack_untilize_dest_init<1>(result);
 #else
@@ -94,6 +96,18 @@ void run() {
                 }
 #endif
                 tile_regs_acquire();
+#ifdef NEMO_PROJECTION_PIECES
+                // The dot still accumulates all 96 K tiles in order in DST.
+                static_assert(kind != 0 && blocks == 1);
+                constexpr uint32_t width = 96 / NEMO_PROJECTION_PIECES;
+                for (uint32_t begin = 0; begin < 96; begin += width) {
+                    cb_wait_front(tilized, width);
+                    for (uint32_t off = 0; off < width; off += 8) {
+                        matmul_block_k<true>(tilized, weights, off, begin + off, 0, 0, 1, 1, 96, 8, 1);
+                    }
+                    cb_pop_front(tilized, width);
+                }
+#else
                 for (uint32_t off = 0; off < kt; off += 8) {
 #ifdef NEMO_FAST_PROMPT_PROJECTION
                     matmul_block_k<true>(tilized, weights, off, c * kt + off, 0, 0, 1, blocks, 32 * stripes, 8, 1);
@@ -105,6 +119,7 @@ void run() {
                     }
 #endif
                 }
+#endif
                 if constexpr (kind == 24) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
@@ -146,7 +161,9 @@ void run() {
 #ifdef NEMO_FAST_PROMPT_PROJECTION
             pack_untilize_uninit(result);
 #endif
+#ifndef NEMO_PROJECTION_PIECES
             cb_pop_front(tilized, 32 * stripes * blocks);
+#endif
         }
         cb_pop_front(weights, 96 * shared_pairs);
     }

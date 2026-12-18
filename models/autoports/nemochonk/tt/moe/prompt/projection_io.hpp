@@ -82,6 +82,23 @@ void distribute(uint32_t index) {
 void collect(uint32_t start, uint32_t index) {
     // CB27 is allocated jointly on the up and down workers. In the
     // two-slot path its alias CB16 is untouched throughout projection.
+#ifdef NEMO_PROJECTION_PIECES
+    // CB16 aliases the panel base of CB27 but its pointer is untouched
+    // until the expert phase. The CB27 write pointer advances per piece.
+    constexpr uint32_t lanes = 16 / NEMO_PROJECTION_PIECES;
+    const uint32_t src = get_write_ptr(16) + (start / 32 % 16) * 6 * 2048;
+    for (uint32_t begin = 0; begin < 16; begin += lanes) {
+        cb_reserve_back(27, lanes * 6);
+        const uint32_t buf = get_write_ptr(27);
+        for (uint32_t t = 0; t < lanes; ++t) {
+            uint32_t lane = (t + index) % lanes;
+            uint32_t xy = get_arg_val<uint32_t>(tilers + begin + lane);
+            noc_async_read_one_packet(get_noc_addr(xy >> 16, xy & 65535, src), buf + lane * 6 * 2048, 6 * 2048);
+        }
+        noc_async_read_barrier();
+        cb_push_back(27, lanes * 6);
+    }
+#else
     cb_reserve_back(27, 96);
     const uint32_t buf = get_write_ptr(27);
 #ifdef NEMO_PROJECTION_AHEAD
@@ -96,6 +113,7 @@ void collect(uint32_t start, uint32_t index) {
     }
     noc_async_read_barrier();
     cb_push_back(27, 96);
+#endif
     if ((start + 32) % 128 == 0 || start + 32 >= batch) {
         const uint32_t panel = start / 128;
         signal(tilers, 16, 12 + panel / 4, 1u << (8 * (3 - panel % 4)));
@@ -145,7 +163,7 @@ void run() {
 #endif
         }
 #endif
-#ifdef NEMO_PROJECTION_AHEAD
+#if defined(NEMO_PROJECTION_AHEAD) || defined(NEMO_EARLY_PIECES)
         static_assert(blocks == 1 && role != 0);
         auto prefetch = [&](uint32_t next) {
             if (next % 128 == 0) {
@@ -156,7 +174,7 @@ void run() {
         prefetch(0);
 #endif
         for (uint32_t start = 0; start < batch; start += blocks * 32) {
-#ifdef NEMO_PROJECTION_AHEAD
+#if defined(NEMO_PROJECTION_AHEAD) || defined(NEMO_EARLY_PIECES)
             if (start + 32 < batch) {
                 prefetch(start + 32);
             }
@@ -238,7 +256,7 @@ void run() {
             cb_pop_front(30, 6);
             cb_push_back(27, 32 * width);
 #elif defined(NEMO_L1_PROJECTION)
-#ifndef NEMO_PROJECTION_AHEAD
+#if !defined(NEMO_PROJECTION_AHEAD) && !defined(NEMO_EARLY_PIECES)
             collect(start, index);
 #endif
 #else

@@ -68,7 +68,7 @@ class Prompt:
             if self.half_sum:
                 self.window = 64
         self.panels = rows > 256 or self.partitioned
-        self.prefetch = self.projection_ahead and self.partitioned
+        self.prefetch = self.projection_ahead == 1 and self.partitioned
         self.helpers = other[1:17] if self.panels else other[1 : 1 + rows]
         assert not self.panels or len(self.helpers) == 16
         self.senders = b.senders[:rows]
@@ -358,6 +358,14 @@ class Prompt:
             for k in ks:
                 if role(k) == "exchange.cpp":
                     k.defines = [*k.defines, ("NEMO_PROJECTION_AHEAD", "1")]
+        if self.projection_ahead in (2, 4, 6, 8):
+            assert self.l1 and self.partitioned
+            for k in ks:
+                if role(k) in {"exchange.cpp", "experts.cpp"}:
+                    pieces = self.projection_ahead if self.projection_ahead <= 4 else self.projection_ahead - 4
+                    k.defines = [*k.defines, ("NEMO_PROJECTION_PIECES", str(pieces))]
+                    if self.projection_ahead > 4:
+                        k.defines = [*k.defines, ("NEMO_EARLY_PIECES", "1")]
         if self.l1:
             for k in ks:
                 if role(k) in {"wide_io.cpp", "exchange.cpp", "experts.cpp"}:

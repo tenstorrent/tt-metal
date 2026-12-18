@@ -228,7 +228,9 @@ def main():
     p.add_argument("--paired-shared", type=int, nargs="+", choices=(0, 1, 2, 3), default=[Prompt.paired_shared])
     p.add_argument("--shared-network", type=int, nargs="+", choices=range(4), default=[Pipeline.shared_network])
     p.add_argument("--packet-tiles", type=int, nargs="+", choices=(2, 3, 4, 6, 8, 12), default=[Pipeline.packet_tiles])
-    p.add_argument("--projection-ahead", type=int, nargs="+", choices=(0, 1), default=[int(Prompt.projection_ahead)])
+    p.add_argument(
+        "--projection-ahead", type=int, nargs="+", choices=(0, 1, 2, 4, 6, 8), default=[int(Prompt.projection_ahead)]
+    )
     p.add_argument("--compare-prompt", action="store_true")
     p.add_argument("--small-groups", type=int, nargs="+", choices=(0, 16, 32), default=[Pipeline.small_groups])
     p.add_argument("--stage-mix", type=int, nargs="+", choices=range(8), default=[Prompt.stage_mix])
@@ -334,7 +336,7 @@ def main():
                     print("read mode", mode, flush=True)
                     Pipeline.packet_tiles = packet_tiles
                     print("packet tiles", packet_tiles, flush=True)
-                    Prompt.projection_ahead = bool(ahead)
+                    Prompt.projection_ahead = ahead
                     print("projection ahead", ahead, flush=True)
                     print("compare", i, n, small, stage, activation, flush=True)
                     Prompt.stage_mix = stage

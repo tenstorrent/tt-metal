@@ -1,4 +1,4 @@
-Current item: Recheck BFP8_B vocabulary projection with precise routing and unchanged BF16 GDP | Started 2026-12-18T09:45:07Z | Next: Compare end-to-end KL and first-token quality under served min-p | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
+Current item: Stream 24- and 48-tile sections of the gate and latent input | Started 2026-12-18T09:47:12Z | Next: Evaluate first-token HTTP timing and audit active B1 schedules | B1 32768 decode DRAM utilization: 63.593% forward, 63.349% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1221,3 +1221,5 @@ FPU floors use useful matmul work. Synchronized stage timings include host waits
 09:45 UTC. 1797587001 at 64ff306bff. Gate input delivery 0/1/2/3 at L5 with layout 27 124.61/125.22/124.68/124.39 µs, L27 124.19/124.30/124.93/124.33. No measurable gain. Alternate layout 15 also flat. Reject. 1797587021 exact aligned cutoff and delayed multicast C786432/917504/1048064 28.38/30.76/33.22 µs per token, last point 0.71 µs saved.
 
 Earlier CPU projections on reference hidden states estimated 0.000073 KL for the full BFP8_B head compared to BF16. Recheck the device head alone with corrected routing and precision. Earlier reductions bundled GDP or used a less accurate router. BF16 floor 786 µs, BFP8_B 418. Predicted gain from isolated B1 timings 389 µs, ~4%. Do not enable unless it passes short and long accuracy and serving controls. Estimate 0.12 h with BF16 and compact KV.
+
+09:47 UTC. 1797587093, ca12c2cab1 exact all 18 finite and partial prompt checks. Shortcut finished in 602 µs but planner was 1584 vs 1610. L5/27 at 2048 rows 6793/6516→6809/6534, 128 rows 2005/1390→2009/1396. Retain previous defaults. Probe 24/48-tile releases of the input gather. Per block of 32 prompt rows, the 96-tile gather and matching HiFi4 math both have minima near 4.55 µs per worker. Perfect overlap over 64 blocks saves ≤291 µs per 2048 tokens assuming those rates. Two and four pieces trade reduced overlap against fewer barriers, with and without fetching ahead of the prior score write. Estimate 0.14 h.
