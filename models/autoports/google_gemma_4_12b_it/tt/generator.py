@@ -116,6 +116,7 @@ class Gemma4Generator:
         self.kv = self.core.allocate_kv_cache(layout)
         self.inputs = self.core.decode_inputs(self.max_batch)
         self.host_tables = [torch.zeros(ROWS, g.table_width, dtype=torch.int32) for g in layout.groups]
+        self._last_src = [None] * len(layout.groups)
         tables = self.inputs["page_tables"]
         if len(tables) != len(layout.groups):
             raise ValueError("core must create one decode page table per KV group")
@@ -151,13 +152,22 @@ class Gemma4Generator:
 
     def load_page_tables(self, tables):
         """tables: one torch table per KV group, [rows, W]. Uploads only groups whose content changed."""
+        # Fast path: compare the plugin's live rows with what was last uploaded (tables are [rows, up to 8192] per
+        # group at max_model_len 262144; building and checking the full padded table every step cost ~4 ms at 1 row).
+        if not hasattr(self, "_last_src") or len(self._last_src) != len(self.layout.groups):
+            self._last_src = [None] * len(self.layout.groups)
         for g, (src, grp) in enumerate(zip(tables, self.layout.groups)):
-            dst = torch.zeros(ROWS, grp.table_width, dtype=torch.int32)
             r = min(src.shape[0], ROWS)
             w = min(src.shape[1], grp.table_width)
-            dst[:r, :w] = src[:r, :w]
-            if (dst < 0).any() or int(dst.max()) >= self.layout.num_blocks:
+            s = src[:r, :w]
+            last = self._last_src[g]
+            if last is not None and last.shape == s.shape and torch.equal(last, s):
+                continue
+            if s.numel() and (int(s.min()) < 0 or int(s.max()) >= self.layout.num_blocks):
                 raise ValueError(f"page table of group {g} names a block outside the pool")
+            dst = torch.zeros(ROWS, grp.table_width, dtype=torch.int32)
+            dst[:r, :w] = s
+            self._last_src[g] = s.clone()
             if not torch.equal(dst, self.host_tables[g]):
                 self._copy(dst, self.inputs["page_tables"][g], "page_table_uploads")
                 self.host_tables[g] = dst
