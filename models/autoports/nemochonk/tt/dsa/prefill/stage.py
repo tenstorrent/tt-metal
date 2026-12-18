@@ -40,6 +40,7 @@ class DSA:
     canonical = False
     ordered_bits = False
     early_direct = False
+    third_direct = False
     fast_refine = False
     four_head_refine = False
     local_refine = False
@@ -182,6 +183,7 @@ class DSA:
                 sharing = (8, self.long_shards)
                 options.update(
                     split_index=True,
+                    third_direct=self.third_direct,
                     share_cutoff=True,
                     fine_cutoff=True,
                     trim_merge=True,

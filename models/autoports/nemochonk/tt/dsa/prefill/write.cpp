@@ -85,6 +85,84 @@ inline void exchange_short(uint32_t id, uint32_t first, uint32_t nr, uint32_t lo
 static_assert(ALL_HEADS && LOCAL_ROWS == 2 && TOKENS == EPOCH);
 inline uint32_t row_base(uint32_t i) { return i % 2 ? get_write_ptr(CUTOFF) + 128 * 1024 : get_write_ptr(SORT); }
 
+#ifdef THIRD_DIRECT
+// Two owners exchange one row pair in each direction. The helper
+// supplies the last contiguous score stripe to both. A row has at
+// most 32768 positions and the first two stripes have equal length.
+inline void exchange_scores(uint32_t id, uint32_t first, uint32_t count, uint32_t local) {
+    const auto range = direct_mid(first + count);
+    const auto rank = direct_rank(id);
+    const auto group = direct_group(id);
+    const auto hist = get_write_ptr(CUTOFF);
+    const auto tmp = hist + 32768;
+    const auto counts = histogram_base(local);
+    const auto gate = words(get_semaphore(4));
+    const auto sem = get_semaphore(5);
+    static_assert(2 * direct_mid(32768) * 4 <= 96 * 1024);
+    auto peer = [&](uint32_t j, uint32_t addr) {
+        const auto worker = id - id % SHARDS + (j < 2 ? 2 * group + j : 4 + group);
+        const auto xy = get_arg_val<uint32_t>(9 + worker);
+        return get_noc_addr(xy >> 16, xy & 65535, addr);
+    };
+    noc_semaphore_wait(gate, 1);
+    invalidate_l1_cache();
+    // Both remote DATA buffers are out of the index tilizer before
+    // counts can be published. A second-phase signal is worth one,
+    // so two early senders cannot hide a missing phase of four.
+    for (uint32_t j = 0; j < 3; ++j) {
+        if (j != rank) {
+            noc_semaphore_inc(peer(j, sem), 4);
+        }
+    }
+    noc_async_atomic_barrier();
+    noc_semaphore_wait_min(words(sem), 8);
+    for (uint32_t j = 0; j < 2; ++j) {
+        if (j == rank) {
+            continue;
+        }
+        const auto target = counts + (rank == 2 ? 16384 : 0);
+        noc_async_write(hist + j * 16384, peer(j, target), 16384);
+        for (uint32_t r = 0; r < 2; ++r) {
+            const auto row = row_base(r);
+            const auto dst = rank == 2 ? row + range * 8 : tmp + r * range * 4;
+            const auto bytes = rank == 2 ? ((first + count + 31) / 32 * 32 - 2 * range) * 4 : range * 4;
+            noc_async_write(row + j * range * 4, peer(j, dst), bytes);
+        }
+    }
+    noc_async_write_barrier();
+    for (uint32_t j = 0; j < 2; ++j) {
+        if (j != rank) {
+            noc_semaphore_inc(peer(j, sem), 1);
+        }
+    }
+    noc_async_atomic_barrier();
+    if (rank < 2) {
+        noc_semaphore_wait_min(words(sem), 10);
+        invalidate_l1_cache();
+        for (uint32_t r = 0; r < 2; ++r) {
+            const auto offset = (1 - rank) * range * 4;
+            noc_async_read(get_noc_addr(tmp + r * range * 4), row_base(r) + offset, range * 4);
+        }
+        // Both local histograms overlap selection scratch. Finish
+        // reducing them before either processor can start selection.
+        const auto mine = words(hist + rank * 16384);
+        auto result = words(counts);
+        const auto last = words(counts + 16384);
+#pragma GCC unroll 4
+        for (uint32_t i = 0; i < 4096; ++i) {
+            result[i] = mine[i] + result[i] + last[i];
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+    }
+    noc_semaphore_set(gate, 2);
+    if (rank < 2) {
+        select_direct<0>(id, first, count, local, hist, get_write_ptr(SORT));
+    }
+    noc_semaphore_wait(gate, 3);
+    invalidate_l1_cache();
+}
+#else
 inline void exchange_scores(uint32_t id, uint32_t first, uint32_t count, uint32_t local) {
     const auto mid = direct_mid(first + count);
     const auto hist = get_write_ptr(CUTOFF);
@@ -147,6 +225,7 @@ inline void exchange_scores(uint32_t id, uint32_t first, uint32_t count, uint32_
     }
 #endif
 }
+#endif
 #endif
 
 #ifdef PROBE_INDEX

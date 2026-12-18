@@ -31,6 +31,7 @@ def main():
         "canonical",
         "ordered_bits",
         "early_direct",
+        "third_direct",
         "fast_refine",
         "four_head_refine",
         "local_refine",

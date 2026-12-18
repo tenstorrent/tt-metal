@@ -111,7 +111,17 @@ constexpr uint32_t live_rows(uint32_t first, uint32_t id, uint32_t live, uint32_
     }
     return n;
 }
+#ifdef THIRD_DIRECT
+static_assert(QUERIES == 8 && SHARDS == 6 && WORKERS == 96 && TOKENS == EPOCH);
+constexpr uint32_t direct_mid(uint32_t count) { return (count + 95) / 96 * 32; }
+constexpr uint32_t direct_group(uint32_t id) {
+    const auto lane = id % SHARDS;
+    return lane < 4 ? lane / 2 : lane - 4;
+}
+constexpr uint32_t direct_rank(uint32_t id) { return id % SHARDS < 4 ? id % 2 : 2; }
+#else
 constexpr uint32_t direct_mid(uint32_t count) { return (count + 63) / 64 * 32; }
+#endif
 constexpr uint32_t boundary(uint32_t count, uint32_t index) {
 #ifdef DIRECT_MERGE
     if (QUERIES == 4 && SHARDS == 2 && count <= 32768 && index == 1) {
@@ -183,11 +193,21 @@ constexpr Scan scan(uint32_t id, uint32_t first, uint32_t start, uint32_t live) 
 #ifdef EARLY_DIRECT
     static_assert(ALL_HEADS && QUERIES == 8 && LOCAL_ROWS == 2 && SHARDS % 2 == 0);
     if (end <= 32768) {
+#ifdef THIRD_DIRECT
+        const auto sub = first + 4 * direct_group(id);
+        const auto count = rows(sub, 4, first + n);
+        const auto last = start + sub + count;
+        const auto span = direct_mid(last);
+        const auto lo = direct_rank(id) * span;
+        const auto hi = lo + span;
+        return {sub, count, lo < last ? lo : last, hi < last ? hi : last, true};
+#else
         const auto sub = first + (id % SHARDS / 2) * 4;
         const auto count = owns_heads(id) ? rows(sub, 4, first + n) : 0u;
         const auto last = start + sub + count;
         const auto mid = direct_mid(last);
         return {sub, count, id % 2 ? mid : 0u, id % 2 ? last : mid, true};
+#endif
     }
 #endif
     return {first, n, boundary(end, id % SHARDS), boundary(end, id % SHARDS + 1), false};

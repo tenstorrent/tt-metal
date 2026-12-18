@@ -82,6 +82,7 @@ def run(
     canonical,
     ordered_bits,
     early_direct,
+    third_direct,
     fast_refine,
     four_head_refine,
     local_refine,
@@ -291,6 +292,7 @@ def run(
         multicast_quarters=multicast_quarters,
         align_cutoff=align_cutoff,
         global_cutoff=global_cutoff,
+        third_direct=third_direct,
         fast_cutoff=fast_cutoff,
         fifth_cutoff=fifth_cutoff,
         spaced_cutoff=spaced_cutoff,
@@ -627,7 +629,7 @@ def check_case(mesh, args, ckpt, path):
         variants = [(False, False, False), (True, a.spaced_cutoff, a.adaptive_compact)]
     else:
         variants = [(a.global_cutoff, a.spaced_cutoff, a.adaptive_compact)]
-    if a.fast_compact or (a.paired and a.screen_rows):
+    if a.fast_compact or a.third_direct or (a.paired and a.screen_rows):
         a.check_transport = True
     if a.compare_fast_tiles:
         assert a.short_direct and a.queries == a.shards == 4
@@ -685,6 +687,7 @@ def check_case(mesh, args, ckpt, path):
                 a.canonical,
                 a.ordered_bits,
                 a.early_direct,
+                a.third_direct,
                 a.fast_refine,
                 a.four_head_refine,
                 a.local_refine,
@@ -841,6 +844,7 @@ def main():
     parser.add_argument("--full-stripe", action="store_true")
     parser.add_argument("--canonical", action="store_true")
     parser.add_argument("--ordered-bits", action="store_true")
+    parser.add_argument("--third-direct", action="store_true")
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
     parser.add_argument("--four-head-refine", action="store_true")

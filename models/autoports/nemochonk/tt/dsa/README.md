@@ -1640,3 +1640,35 @@ asserts every identity and rejects missing workers on full windows.
 Use --scan-epochs with --global-cutoff and 512 active rows for this
 diagnostic. Each report lists median, maximum and the elapsed cost
 on the slowest shard, in microseconds per input token.
+
+### Three index shards per compact direct query group
+
+Estimate 0.22 h. The compact T4096 cold-profile job 1797603142 took
+0.1244 s on DSA through P4096 and 1.6692 s through P32768. The last
+4096-token window took 0.2597 s, 7.93 µs per token per layer.
+Suffix +4096 after 32768 took 0.8074 s total compared with 0.9216
+s in 1797598608 on the smaller cache. Keep that long path unchanged.
+When using eight queries with six shards, early dispatch through
+32768 keys normally leaves two of the six workers idle. Assign the
+first extra worker to rows 0–3 and the second to rows 4–7. For each
+group of four rows, two original owners plus one helper now scan
+three disjoint partitions under one 512-token trace. Keeping QK,
+PV and output ownership intact preserves their numerical order.
+
+At 32768 the BF16 key traffic floor remains 1.024 µs per input token,
+and the key dot-product time on a worker drops from 512 × 1024 cycles
+to 342 × 1024 cycles at HiFi4, 0.252 µs/token saved at 1.35 GHz.
+Saving one third of the 4.13 µs/token growing term would save up to
+1.38 µs/token near the end or about 0.16 s for a cold 32K prompt.
+Two remote histograms rather than one add one 16 KiB NoC packet per
+owner and 4096 additions, below 0.01 µs/token at issue peak. Reuse
+both halves of DATA after index tilization drains. Before selection,
+stage exchanged scores in the idle 96 KiB above CUTOFF histograms.
+
+Implementation and host checks took 0.047 h. A six-thread NoC mock
+checked 245760 partitions from 2049 through 32768 keys and 768
+concurrent histogram and score exchanges, including partial groups.
+Every owned row matched the complete contiguous scores and full
+2048-bin histogram before either selector reused its scratch.
+Use --third-direct with --early-direct --long-shards 6 in the trial
+or with --early-direct --queries 8 --shards 6 in the isolated check.
