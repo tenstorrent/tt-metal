@@ -7,16 +7,7 @@
 namespace ink::moe::prefill {
 using Schedule = volatile tt_l1_ptr Plan*;
 
-inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, Words cursor) {
-    for (uint32_t e = 0; e < 128; ++e) {
-        count[e] = 0;
-    }
-    for (uint32_t i = 0; i < rows; ++i) {
-        for (uint32_t j = 0; j < 8; ++j) {
-            const uint32_t e = records[i * 16 + j];
-            count[e] = count[e] + 1;
-        }
-    }
+inline void assign_blocks(Schedule plan, Words count, Words cursor) {
     uint32_t blocks = 0;
     for (uint32_t e = 0; e < 128; ++e) {
         cursor[e] = blocks * group_size;
@@ -31,6 +22,19 @@ inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, 
         plan->length[blocks++] = 0;
     }
     plan->waves = blocks / 8;
+}
+
+inline void make_plan(Words records, Schedule plan, uint32_t rows, Words count, Words cursor) {
+    for (uint32_t e = 0; e < 128; ++e) {
+        count[e] = 0;
+    }
+    for (uint32_t i = 0; i < rows; ++i) {
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t e = records[i * 16 + j];
+            count[e] = count[e] + 1;
+        }
+    }
+    assign_blocks(plan, count, cursor);
     for (uint32_t i = 0; i < rows; ++i) {
         for (uint32_t j = 0; j < 8; ++j) {
             const uint32_t e = records[i * 16 + j];
@@ -176,7 +180,11 @@ void kernel_main() {
         scores.pop_front(8);
     }
 #else
+#ifdef INK_MOE_PARALLEL
+    constexpr uint32_t prior_arrivals = 72;
+#else
     constexpr uint32_t prior_arrivals = 0;
+#endif
     if (worker < blocks) {
         const uint32_t remaining = rows - worker * 32;
         for (uint32_t part = 0; part < 32 && part < remaining; part += group_size) {
@@ -215,6 +223,25 @@ void kernel_main() {
         const auto debug = TensorAccessor(c, get_arg_val<uint32_t>(4));
         noc.async_write(scratch, debug, 2048, {.offset_bytes = 1024}, {.page_id = worker});
 #endif
+#ifdef INK_MOE_PARALLEL
+        for (uint32_t e = 0; e < 128; ++e) {
+            storage[e] = 0;
+        }
+        for (uint32_t i = 0; i < 32 && i < remaining; ++i) {
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t expert = storage[256 + 16 * i + j];
+                storage[expert] = storage[expert] + 1;
+            }
+        }
+        // Keep the per-token records local. The coordinator needs just
+        // 128 counts per worker to compute the output ranges.
+        noc.async_write(
+            scratch,
+            UnicastEndpoint{},
+            512,
+            {},
+            {.noc_x = x0, .noc_y = y0, .addr = gathered.get_write_ptr() + worker * 512});
+#else
         // CB47 is scratch until the schedule is published. Reuse it for
         // the 72 gathered activation tiles after dispatch.
         noc.async_write(
@@ -223,14 +250,84 @@ void kernel_main() {
             2048,
             {.offset_bytes = 1024},
             {.noc_x = x0, .noc_y = y0, .addr = gathered.get_write_ptr() + worker * 2048});
+#endif
         noc.async_write_barrier();
     }
 #endif
     mark(3);
+#ifdef INK_MOE_PARALLEL
+    const auto prefixes = reinterpret_cast<Words>(gathered.get_write_ptr());
+    const auto bases = prefixes + blocks * 128;
+    arrivals.up(noc, x0, y0, 1);
+    if (worker == 0) {
+        arrivals.wait_min(72);
+        for (uint32_t e = 0; e < 128; ++e) {
+            storage[e] = 0;
+        }
+        for (uint32_t b = 0; b < blocks; ++b) {
+            const auto values = prefixes + 128 * b;
+#pragma GCC unroll 8
+            for (uint32_t e = 0; e < 128; ++e) {
+                const uint32_t prefix = storage[e];
+                storage[e] = prefix + values[e];
+                values[e] = prefix;
+            }
+        }
+        assign_blocks(plan, storage, bases);
+        auto publish = [&](uint32_t left, uint32_t right, uint32_t peers) {
+            noc.async_write_multicast(
+                gathered,
+                MulticastEndpoint{},
+                512 * (blocks + 1),
+                peers,
+                {},
+                {.noc_x_start = reverse ? right : left,
+                 .noc_y_start = sy,
+                 .noc_x_end = reverse ? left : right,
+                 .noc_y_end = ey,
+                 .addr = gathered.get_write_ptr()});
+        };
+        publish(x0, x0 + 6, 55);
+        publish(x0 + 9, x0 + 10, 16);
+        noc.async_write_barrier();
+        release(1);
+    } else {
+        epoch.wait_min(1);
+    }
+    if (worker < blocks) {
+        for (uint32_t e = 0; e < 128; ++e) {
+            storage[e] = bases[e] + prefixes[worker * 128 + e];
+        }
+        for (uint32_t i = 0; i < 32 && worker * 32 + i < rows; ++i) {
+            for (uint32_t j = 0; j < 8; ++j) {
+                const uint32_t expert = storage[256 + 16 * i + j];
+                const uint32_t pos = storage[expert];
+                storage[expert] = pos + 1;
+                auto& entry = plan->items[pos / group_size][pos % group_size];
+                entry.token = worker * 32 + i;
+                entry.weight = storage[256 + 16 * i + j + 8];
+                // Same offset on both workers. Each assignment has a
+                // disjoint 8-byte destination, including the final block.
+                if (worker != 0) {
+                    const auto addr = reinterpret_cast<uint32_t>(&entry);
+                    noc.async_write(
+                        UnicastEndpoint{},
+                        UnicastEndpoint{},
+                        sizeof(Entry),
+                        {.addr = addr},
+                        {.noc_x = x0, .noc_y = y0, .addr = addr});
+                }
+            }
+        }
+        noc.async_write_barrier();
+    }
+#endif
     arrivals.up(noc, x0, y0, 1);
     if (worker == 0) {
         arrivals.wait_min(prior_arrivals + 72);
+#ifndef INK_MOE_PARALLEL
         make_plan(reinterpret_cast<Words>(gathered.get_write_ptr()), plan, rows, storage, storage + 128);
+#endif
         constexpr uint32_t header = 64 + 8 * capacity;
         const uint32_t bytes = header + 8 * sizeof(Entry) * group_size * plan->waves;
         auto broadcast = [&](uint32_t left, uint32_t right, uint32_t peers) {

@@ -75,7 +75,7 @@ def report(profile, dual):
     )
 
 
-def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges):
+def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, sweep, exchanges, parallel):
     golden = root / "models/autoports/thinkingmachines_inkling_2_mini/reference/artifacts/short"
     if long:
         golden = Path(os.environ["INKLING_LOCAL"]) / "moe_2048"
@@ -151,6 +151,7 @@ def check(mesh, root, visit, sizes, modes, share, long, reuse, dual, spread, swe
                     dual=dual,
                     spread=spread,
                     exchange=exchange,
+                    parallel=parallel,
                 )
                 tensors = [inputs, *weights, *extra, records, out]
                 us = traced_us(mesh, lambda: ttnn.generic_op(tensors, desc), repeats=8)
@@ -192,6 +193,7 @@ def main():
     ap.add_argument("--spread", action="store_true")
     ap.add_argument("--sweep", action="store_true")
     ap.add_argument("--exchanges", nargs="+", choices=["full", "compact", "columns"], default=["full"])
+    ap.add_argument("--parallel", action="store_true")
     args = ap.parse_args()
     if args.long and any(visit not in (0, 5) for visit in args.visits):
         ap.error("Long MoE goldens cover visits 0 and 5")
@@ -217,6 +219,7 @@ def main():
                 args.spread,
                 args.sweep,
                 args.exchanges,
+                args.parallel,
             )
     finally:
         ttnn.close_mesh_device(mesh)
