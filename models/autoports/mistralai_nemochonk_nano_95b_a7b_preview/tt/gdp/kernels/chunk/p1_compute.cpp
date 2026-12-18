@@ -24,8 +24,8 @@ void kernel_main() {
     for (uint32_t it = 0; it < items; ++it) {
         {
             DeviceZoneScopedN("c1-norm");
-            // D_i = (K_i K_i^T) * I (raw bf16 K, exact products); rk by row = rsqrt(D_i J + eps), by column
-            // rsqrt(J D_i + eps) -> cb_rs; b * rk by row -> cb_br
+            // Dr_i = rsqrt((K_i K_i^T) * I + eps) * I (raw bf16 K, exact products): diag(rk); rk by row = Dr_i J, by
+            // column J Dr_i (one nonzero per sum: exact) -> cb_rs; b * rk by row -> cb_br
             cb_wait_front(cb_k, 12);
             acq();
             mm_init(cb_k, cb_k, 1);
@@ -33,6 +33,16 @@ void kernel_main() {
                 for (uint32_t kt = 0; kt < 4; ++kt) {
                     matmul_tiles(cb_k, cb_k, i * 4 + kt, i * 4 + kt, i);
                 }
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                rmul(cb_c, C_I, i);  // off-diagonal Gram entries may be negative: zero them before the rsqrt
+            }
+            for (uint32_t i = 0; i < 3; ++i) {
+                sadd(i, F_EPS_L2);
+            }
+            rsqrt_tile_init();
+            for (uint32_t i = 0; i < 3; ++i) {
+                rsqrt_tile(i);
             }
             for (uint32_t i = 0; i < 3; ++i) {
                 rmul(cb_c, C_I, i);
@@ -54,14 +64,7 @@ void kernel_main() {
                         matmul_tiles(cb_c, cb_tmp, C_J, i, i);
                     }
                 }
-                for (uint32_t i = 0; i < 3; ++i) {
-                    sadd(i, F_EPS_L2);
-                }
-                rsqrt_tile_init();
-                for (uint32_t i = 0; i < 3; ++i) {
-                    rsqrt_tile(i);
-                }
-                commit(3);
+                commit();
                 packn(cb_rs, 0, 3);
                 rel();
             }
