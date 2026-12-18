@@ -387,6 +387,17 @@ Expected step time after each, cumulative:
 | 6 | **The draw inside the candidate stage** (`cand.cpp` built with `CAND_DRAW`, `CandidateStage.draw`, opt-in `NEMOCHONK_SAMPLER_DRAW=fused`; `ad17c3d884f`). It replaces manual_seed (18 us), ttnn.sampling (26 us), and the 31 us dispatch gap before ttnn.sampling. Per row: top-k of the 128 candidates, fixed-point weights 2^31 exp((v_i - v_0)/T) (Q20 values, a 257-entry 2^(-j/256) table, relative error < 1e-6), vLLM top-p (keep rank i while the mass above it is < p), and a 24-bit uniform from a hash of the row seed. The hash has no row id, so a seeded request draws the same in any slot. Host emulation `tt/sampler_draw_ref.py`. Offline (`draw_host_check.py`, 9 configs vs `host_dist` in vLLM order): kept sets equal, probabilities within 4e-7 of the host at bf16(1/T), chi2 fine over 40000 consecutive seeds, uniform 256-bin chi2 257 on 255 dof | candidates + draw about 25-30 us in one program vs 23 + 83 us | about 70-80 us | **measured, opt-in until prof2** (job `draw2`, `550f873ba9f`). Device token == emulation over 50 steps x 32 rows, the same on all 4 chips; through TTSampling eager and traced, 10 steps each. candidates + manual_seed + ttnn.sampling 85.6 us → candidates + draw 29.0 us; full step with LocalTopK 246 → 206.5 us (grammar on), 222 → 183 us (off). Seed traps: the same seed in two slots gives identical streams; 2^24+1 / 2^24+2, 2^31-1000 / -999 and 2^40+7 / +8 give distinct streams; 23 unseeded rows agree pairwise 0.031 (0.031 if independent); consecutive-step repeats z 0.80. test_sampler_card PASS with the draw, and with the draw + LocalTopK. One FAIL, a test artifact: flat randn x 0.3 logits tie dozens of tokens at the rank-32 bf16 value, so which tied tokens make the top-32 is arbitrary on the device and in torch.topk alike (the top-k ties limit, as ttnn.sampling). The test now uses distinct top values (`e8ee3307138`) |
 | 5 | LM head emits its per-chip top-32 (framework agent's `tt/fused/lm_head.py`). This removes the logits write and read and the top-k program; the grammar mask (256 KB per chip) must then be applied inside the LM head | the top-k plus the logits round trip: 60-90 us over 1 + 2 | | a proposal for the framework agent; not built here |
 
+### Profile after LocalTopK (job `prof3`, `9e5a92963ab`; device profiler, chip 0, traced step with LocalTopK + the draw)
+| program | span | note |
+|---|---|---|
+| grammar mask (GrammarMask) | 130 us | prof_sampler's dense mask (30% of tokens excluded on every row); about 25 us with llguidance-like masks (test_draw) |
+| LocalTopK | 139 us | zones: read 11.4, FPU row maxima 13.2, writer stage 19.1, group select 49.4, group reads 2.7, top-32 of 1024 values 53.9 us |
+| all-gather values, indices | 7.1 + 7.0 us | |
+| candidates + draw | 25.5 us | |
+Gaps: 1.8 us over 4 boundaries. LocalTopK alone measures 143 us (stock ttnn.topk 334 us). Most of it is the merge core's serial loops
+on 16-bit volatile loads (about 25-50 cycles per element), so the next cut is the merge (`topk_writer2.cpp`, job
+`topk2`; expected LocalTopK 139 → 35-45 us, step about 204 → 105-110 us).
+
 **Before committing a sampler kernel change:** `python3 tools/check_kernels.py` (host only, no ttnn). It fails a file
 that uses DeviceZoneScoped* / DPRINT without its header, has unbalanced braces/parens/brackets, or is named in
 sampler_fast.py but missing. It exists because `e8ee3307138` put a profiler zone in topk_compute.cpp without
