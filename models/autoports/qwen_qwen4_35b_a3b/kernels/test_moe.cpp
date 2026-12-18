@@ -17,11 +17,11 @@ struct Role {
 struct C {
     static constexpr uint32_t cb_xm = NCT("cb_xm"), cb_cst = NCT("cb_cst"), cb_W = NCT("cb_W"), cb_rt = NCT("cb_rt"),
                               cb_pin = NCT("cb_pin"), cb_out = NCT("cb_out"), cb_ts = NCT("cb_ts"),
-                              cb_rp = NCT("cb_rp"), cb_wr = NCT("cb_wr"), cb_rpo = NCT("cb_rpo"), cb_lg = NCT("cb_lg"),
-                              cb_mask = NCT("cb_mask"), cb_p = NCT("cb_p"), cb_s = NCT("cb_s"), cb_fid = NCT("cb_fid"),
-                              cb_tok = NCT("cb_tok"), cb_ido = NCT("cb_ido"), cb_gu = NCT("cb_gu"),
-                              cb_dn = NCT("cb_dn"), cb_h = NCT("cb_h"), cb_hx = NCT("cb_hx"), cb_acc = NCT("cb_acc"),
-                              cb_po = NCT("cb_po");
+                              cb_rq = NCT("cb_rq"), cb_wr = NCT("cb_wr"), cb_rpo = NCT("cb_rpo"), cb_lg = NCT("cb_lg"),
+                              cb_sel = NCT("cb_sel"), cb_ws = NCT("cb_ws"), cb_p = NCT("cb_p"), cb_s = NCT("cb_s"),
+                              cb_fid = NCT("cb_fid"), cb_tok = NCT("cb_tok"), cb_tok2 = NCT("cb_tok2"),
+                              cb_ido = NCT("cb_ido"), cb_gu = NCT("cb_gu"), cb_dn = NCT("cb_dn"), cb_h = NCT("cb_h"),
+                              cb_hx = NCT("cb_hx"), cb_acc = NCT("cb_acc"), cb_po = NCT("cb_po");
 };
 constexpr uint32_t SEM_XM = NCT("sem_xm"), SEM_RP = NCT("sem_rp"), SEM_RL = NCT("sem_rl"), SEM_RW = NCT("sem_rw"),
                    SEM_PO = NCT("sem_po"), SEM_CNT0 = NCT("sem_cnt0"), SEM_CRD0 = NCT("sem_crd0"),
