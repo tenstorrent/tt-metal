@@ -234,6 +234,18 @@ void bind_conv2d_route(nb::module_& mod) {
                         }
                         result["cores"] = cores;
                     }
+                    if (plan.kind == cg::PlanKind::Lanes) {
+                        result["mode"] = cg::lanes_mode_name(plan.lanes_mode);
+                        result["groups"] = plan.lanes_groups();
+                        result["part_tiles"] = plan.lanes_part_tiles();
+                        result["part_banks"] = plan.lanes_part_banks();
+                        result["store_tiles"] = plan.lanes_store_tiles();
+                        result["read_window"] = plan.lanes_read_window;
+                        result["send_window"] = plan.lanes_send_window;
+                        result["bias_rows"] = plan.lanes_bias_rows;
+                        result["spread"] = plan.lanes_spread;
+                        result["spread_groups"] = plan.lanes_spread_groups;
+                    }
                     if (plan.kind == cg::PlanKind::Ksplit) {
                         result["g_k"] = plan.g_k;
                         result["k_slice_tiles"] = plan.geo.k_t();

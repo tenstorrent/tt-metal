@@ -25,6 +25,7 @@
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_device_operation.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_ksplit.hpp"
+#include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_lanes.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_padgrid.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_placement.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_planes.hpp"
@@ -213,10 +214,10 @@ Geometry geometry_of(const Conv2dCall& c, HostUpload host_upload, bool fp32_dest
     return host_shards_for(geo, geo.m());
 }
 
-// The L1 budget of the op, and of a plan that puts the op's copy of a host input in L1: what a core's L1 has for a
-// call's tensors and for the program below them, less the reserve. That is the allocator's bank where it is less than
-// the unreserved region: the run holds a plan against what the allocator has left (fits_below_l1_tensors), so a budget
-// above the bank would give a call a plan that its own run then leaves.
+// The L1 budget of the op, and of a plan that puts the op's copy of a host input in L1: what a core's L1 has for
+// a call's tensors and for the program below them, less the reserve. That is the allocator's bank where it is less
+// than the unreserved region: the run holds a plan against what the allocator has left (fits_below_l1_tensors,
+// l1_has_a_free_block_of), so a budget above the bank would give a call a plan that its own run then leaves.
 std::pair<i64, i64> l1_budgets(tt::tt_metal::distributed::MeshDevice* device) {
     const auto properties = tt::tt_metal::experimental::get_device_properties(*device);
     const i64 unreserved = static_cast<i64>(properties.max_worker_node_local_mem_unreserved_size());
@@ -265,6 +266,7 @@ tt::tt_metal::MemoryConfig plan_output_memory_config(const Plan& plan, const tt:
     switch (plan.kind) {
         case PlanKind::Pad: return padgrid_output_memory_config(plan, grid);
         case PlanKind::Ksplit: return ksplit_output_memory_config(plan);
+        case PlanKind::Lanes: return lanes_output_memory_config(plan);
         case PlanKind::Base:
         case PlanKind::NeoChannels:
         case PlanKind::Planes: break;
@@ -807,13 +809,25 @@ bool fits_below_l1_tensors(const Plan& plan, tt::tt_metal::distributed::MeshDevi
     return plan.static_bytes() <= l1_below_tensors(device);
 }
 
+// Whether every core's L1 has a free block of `bytes` now: a tensor of that size a core can be allocated.
+bool l1_has_a_free_block_of(i64 bytes, tt::tt_metal::distributed::MeshDevice* device) {
+    const auto view = tt::tt_metal::detail::GetMemoryView(device, BufferType::L1);
+    return bytes <= static_cast<i64>(view.largest_contiguous_bytes_free_per_bank);
+}
+
 // Why a plan does not run in L1 as it is now, for the log and for a message: its program against the L1 below the
-// tensors.
+// tensors, and its store of `bytes` against the largest free block.
 std::string no_room_below_l1_tensors(const Plan& plan, tt::tt_metal::distributed::MeshDevice* device) {
     return fmt::format(
         "its program takes {} B of L1 below the tensors, where {} B are free",
         plan.static_bytes(),
         l1_below_tensors(device));
+}
+std::string no_free_block_of(i64 bytes, tt::tt_metal::distributed::MeshDevice* device) {
+    return fmt::format(
+        "its store takes a free block of {} B on every core, and the largest free block of L1 is {} B",
+        bytes,
+        tt::tt_metal::detail::GetMemoryView(device, BufferType::L1).largest_contiguous_bytes_free_per_bank);
 }
 
 // A plan is the call's only where its clusters pack the output into the shards the native op returns it in (the
@@ -905,6 +919,8 @@ std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& pla
     const bool planes = plan.kind == PlanKind::Planes;
     // regime KSPLIT: a host input and the output block-sharded over the plan's g_m x g_k clusters
     const bool ksplit = plan.kind == PlanKind::Ksplit;
+    // regime LANES: a tiled input on the device, the output on its shards
+    const bool lanes = plan.kind == PlanKind::Lanes;
 
     auto* device = call_device(c);
     const auto grid = device->compute_with_storage_grid_size();
@@ -932,10 +948,25 @@ std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& pla
              static_cast<std::uint32_t>(c.out_channels)}),
         tt::tt_metal::TensorLayout(c.input.dtype(), tt::tt_metal::PageConfig(Layout::TILE), out_memory));
     Tensor output = ttnn::create_device_tensor(out_spec, device);
-    // The plan's program must end below the lowest tensor in L1 as L1 is at the dispatch: with the output there, and
-    // then with the op's copy of a host input.
+    // A LanesPlan's store, for the call: allocated after the output, freed after the dispatch, it leaves no hole. It is
+    // a tensor on every core, so it needs a free block of its size beside what L1 holds with the output there; where L1
+    // has none, the plan cannot run.
+    std::optional<Tensor> store;
+    if (lanes) {
+        if (!l1_has_a_free_block_of(plan.lanes_store_tiles() * plan.geo.tile_bytes, device)) {
+            no_room = no_free_block_of(plan.lanes_store_tiles() * plan.geo.tile_bytes, device);
+            output.deallocate(true);
+            return std::nullopt;
+        }
+        store = ttnn::create_device_tensor(lanes_store_spec(plan, grid, c.input.dtype()), device);
+    }
+    // The plan's program must end below the lowest tensor in L1 as L1 is at the dispatch: with the output there (and a
+    // LanesPlan's store), and then with the op's copy of a host input.
     if (!fits_below_l1_tensors(plan, device)) {
         no_room = no_room_below_l1_tensors(plan, device);
+        if (store) {
+            store->deallocate(true);
+        }
         output.deallocate(true);
         return std::nullopt;
     }
@@ -980,7 +1011,12 @@ std::optional<Conv2dCodegenResult> run_plan(const Conv2dCall& c, const Plan& pla
         .fp32_dest_acc_en = config.fp32_dest_acc_en,
     };
     output = ttnn::prim::conv2d_codegen(
-        params, ttnn::prim::Conv2dCodegenInputs{.input = input, .weight = weight, .bias = bias, .output = output});
+        params,
+        ttnn::prim::Conv2dCodegenInputs{
+            .input = input, .weight = weight, .bias = bias, .output = output, .store = store});
+    if (store) {
+        store->deallocate(true);
+    }
     if (staged) {
         staged->deallocate(true);
     }
@@ -1008,8 +1044,9 @@ std::optional<Conv2dCodegenResult> run(const Conv2dCall& c, std::string* no_room
     if (auto result = run_plan(c, *choice.plan, why)) {
         return result;
     }
-    // L1 holds tensors that the route's plan would reach (the route's budget is that of an L1 holding the call's
-    // tensors alone): the plan the rule gives for the L1 below them, if it has one.
+    // L1 holds tensors that the route's plan would reach, or that leave a LanesPlan's store no room (the route's
+    // budget is that of an L1 holding the call's tensors alone): the plan the rule gives for the L1 below them, if it
+    // has one.
     const PlanChoice below = plan_below_l1_tensors(c, *choice.plan);
     std::string why_below = "the rule has none";
     if (below.plan.has_value()) {

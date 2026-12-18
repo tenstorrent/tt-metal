@@ -88,8 +88,8 @@ std::string scope_refusal(const Conv2dCall& call);
 // refusal says so (the ops that read a conv2d output take its shards for the native op's).
 PlanChoice plan_of_call(const Conv2dCall& call);
 
-// The static scope: the codegen conv2d takes the call and has a plan for it (every design has a program factory here:
-// the base plan, PadPlan, PlanesPlan, NeoChannelsPlan and KsplitPlan).
+// The static scope: the codegen conv2d takes the call and has a plan for it (every design has a program factory
+// here).
 bool supported_by_codegen(const Conv2dCall& call);
 
 // What the program of a PadPlan call decides on the call's device: the head-first wave.
@@ -139,6 +139,8 @@ using Conv2dCodegenResult =
 // lower down (a tensor the caller keeps, or the call's own input left low by what was freed above it), run takes the
 // plan the rule gives for the L1 that is free below them, and returns nullopt where no plan fits there: the call then
 // belongs to the native op. Nothing of the op's stays allocated, and the input is untouched, where it returns nullopt.
+// A LanesPlan's program has no ring; its store is a tensor on every core, allocated for the call after the output:
+// where L1 has no free block of its size then, run goes on as for a program that does not fit.
 //
 // Where the native op returns the call's output height-sharded in L1, the output has the memory config the native op
 // gives it: the ops that read a conv2d output take its shards for the native op's. A plan whose clusters hold those
