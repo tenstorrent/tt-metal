@@ -1193,6 +1193,12 @@ class _Argmax:
         return gi[best, torch.arange(v.shape[1])].tolist()
 
 
+class _Gathered(tuple):
+    """_LaneSample.gather()'s lists; .rows: the real row count (padding rows may follow it)."""
+
+    rows = None
+
+
 class _LaneSample:
     """DFLASH_SAMPLE on the lanes: temperature / top-k / top-p verify draws instead of the argmax. device(): each
     device's top K = 32 logits per row (ttnn.topk over its vocabulary columns); sample(): the devices' lists
@@ -1473,11 +1479,26 @@ class _LaneSample:
             w += [int(seed) & 0x7FFFFFFF, inv, k, pq]
         return w
 
-    @staticmethod
-    def gather(out):
-        """The devices' candidate lists ([R, K] each) all-gathered: ([R, D K] FP32 values, [R, D K] FP32 indices)."""
-        return tuple(ttnn.all_gather(t, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
-                                     memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in out)  # fmt: skip
+    GATHER_ROWS = 256  # (every lane / drafter candidate list is padded to this many rows before its all-gather)
+
+    @classmethod
+    def gather(cls, out):
+        """The devices' candidate lists ([R, K] each) all-gathered: ([R', D K] FP32 values, [R', D K] FP32 indices),
+        R' = GATHER_ROWS (zero rows after the R real ones) when R is below it. One all-gather shape for all lanes and
+        the drafter: each new ttnn.all_gather program keeps its semaphores in the 16 KB L1_SMALL for good, and the
+        per-R shapes left too little of it for batched prefill's warmup at T > 0. The result's .rows is R: sample()
+        never reads the padding rows."""
+        R = out[0].shape[-2]
+        pad = R < cls.GATHER_ROWS
+        if pad:
+            out = [ttnn.pad(t, padding=[(0, 0), (0, 0), (0, cls.GATHER_ROWS - R), (0, 0)], value=0.0) for t in out]
+        g = _Gathered(ttnn.all_gather(t, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                                      memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in out)  # fmt: skip
+        if pad:
+            for t in out:
+                t.deallocate(True)
+        g.rows = R
+        return g
 
     DRAFT_SALT = 0x2545F491  # (the drafter's draws: a stream of their own)
 
@@ -1491,7 +1512,7 @@ class _LaneSample:
         pos_rows: the logical positions)."""
         from ..fused_decode.boundary import KERNEL_DIR
 
-        lrows, width = g[0].shape[-2], g[0].shape[-1]
+        lrows, width = getattr(g, "rows", None) or g[0].shape[-2], g[0].shape[-1]
         rows = rows or row0 + lrows
         assert rows % TILE == 0 and width % TILE == 0 and row0 % TILE == 0 and rows % users == 0, (rows, width, row0)
         merged = len(g) == 1  # (DFLASH_SAMPLE_MERGE: [values | columns] tile pairs per device, one tensor)
@@ -1513,7 +1534,7 @@ class _LaneSample:
                                                                       if nrt * (TILE // r) <= cap)  # fmt: skip
         units = [(t, r0, r0 + rpc) for t in range(nrt) for r0 in range(0, TILE, rpc)]
         allc = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
-        drow0, dlrows = (lev[1], lev[0][0].shape[-2]) if lev is not None else (0, 0)
+        drow0, dlrows = (lev[1], getattr(lev[0], "rows", None) or lev[0][0].shape[-2]) if lev is not None else (0, 0)
         ct = [nct, users, self.per_dev, self.vocab, rows, K, 0, rows // users, row0, drow0, lrows, dlrows]
         io = [g[0], g[1], pos_rows, params, tok]
         encin = lev is not None and len(lev) == 4  # ((dg, drow0, d_tok, look): ENC_IN, the kernel builds enc)
