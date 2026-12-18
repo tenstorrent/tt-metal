@@ -1,4 +1,4 @@
-Current item: Validate expert-cache speed and re-score both KV profiles by position | Started 2026-12-18T13:00:00Z | Next: Recheck late recurrent writes and B1 attention projection | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Combine staged shared expert and overlapped input with reader balance at T4096 | Started 2026-12-18T13:03:23Z | Next: Measure B16 recurrent schedule and B1 histogram lookup | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -799,3 +799,5 @@ Estimate 0.21 h to avoid nine of ten W1 and W2 matmuls for each inactive row at 
 12:58 UTC. 1797598608 at 3bf5a1fc48, 589312 requested plus 512 guard slots BF16. Direct comparison to 1797596132 2048-row BF16: every final logit identical at 128/4096/32768. Wall −69.66/−575.60 ms at 4K/32K. Independent synchronized comparisons at 32K, MoE −505.95 ms, GDP −101.44, attention −55.00, dense −9.88, embedding +0.23, head −0.02. The 4096-row layout saved 10.46% wall but 32K remains at least 325 ms above the served TTFT target. Check actual cold HTTP TTFT at each point twice. Estimate 0.11 h. Production Exchange.precise=False remains standard, compare GDP lag options on this path too (0.05 h).
 
 12:59 UTC. 1797598699 6d64bc89f6 farthest-use eviction. All 716800 IDs agree with 1797596915. B16 at 4096/32768 forward 19.4012/20.2828, feedback 23.6360/24.7323 ms (65.462/65.694%). Savings 0.224/0.285 ms with feedback. Defer changing the default until after the served paired padding run so its control uses the same cache algorithm. Estimate 0.08 h to recompute complete fp32 bucket comparisons. Also test deferral of B16 GDP state stores to protect W2 input release. 1.57 MB stores ~3.07 µs at peak, aim to recover up to 3 µs per layer. Estimate 0.12 h.
+
+13:03 UTC. 1797598798 passed on both L5/27. Combined input pipelining and shared staging saved 62/66, 296/298 and 774/793 µs at T512/2048/4096 respectively, up to 54 ms across 69 routed layers per 4096 prompt tokens. Try balancing 4096 readers and expanding 64 rows (estimate 0.06 h, up to another 300 µs based on split-reader and earlier expansion traces). Probe recurrent schedule at B16 (0.05 h, up to 7 µs on long reader from 480 fewer calls), small digit table at B1 and replay SWE scheduling on CPU.

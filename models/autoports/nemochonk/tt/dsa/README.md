@@ -1362,3 +1362,32 @@ against the final 32768 historical keys from each capture gave
 worker had 276 winners on average, 424 at p95, and 501 at maximum
 out of 512 locally available keys. The real workload has markedly
 uneven selections, beyond the uniform 32 winners per worker average.
+
+### B1 first-digit lookup
+
+At C32768 job 1797598780 took 148.98, 148.17 and 145.50 µs in
+projection schedules 0, 1 and 2. All cache writes, residuals and
+updates were identical. Median projection to score start fell from
+58.02 to 48.05 µs with deferred output reads. Some of this
+gain was lost to longer score and histogram waits. At C2047/2048/65535
+the original path took 97.17/113.60/183.77 versus 94.19/110.94/183.06.
+
+Estimate 0.14 h. The same job shows 25.07 µs for index scores with
+4.90 µs on BRISC waiting for page readiness. Ingestion therefore
+costs 20.17 µs against the 16.38 µs read floor at C32768. Prepare a
+lookup table of all 2048 possible digit addresses in the currently
+unused 8 KiB winner buffer while projections run. Load four adjacent
+keys per face, compute histogram addresses and interleave counter
+updates. First-pass positions are contiguous, so derive IDs from the
+local offset during filtering and skip their stores during ingestion.
+No extra scratch or coefficient buffers. Target 3–4 µs per layer at
+32768. Keep masked tails and the score dump on the original path.
+
+Actual implementation and CPU verification took 0.03 h. The 64-thread
+selection harness matched all 2048 ordered IDs across 132 cases and
+5,296,013 scores, both with the original acknowledgements and with
+reordered, tagged histogram packets. Checked the entire 2048-entry
+address map and four boundary patterns in every 11-bit interval,
+including both zero encodings. Use `dual_digits` with direct reads,
+`group_digits` with grouped reads, `tag_digits` with tagged histograms,
+or `all_digits` with both optimizations.

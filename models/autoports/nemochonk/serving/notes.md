@@ -775,3 +775,39 @@ user's next token until every prefill finishes. Larger contiguous
 prefill groups preserve solo TTFT and extend the interruptions in
 concurrent streams. With 4096-row chunks the default two-step
 interleave already schedules 8192 prompt tokens between decode steps.
+
+## CPU projection of interleaved prompt delays
+
+Estimated 0.04 agent h. Use recorded SWE arrival order and tool times
+to compare one, two or four prefill slices per decode and the cost of
+larger prefill chunks. Run on the CPU only. Keep the runner unchanged.
+
+At 13:01 UTC this took 0.03 agent h including six CPU checks.
+Use `serving.project_eval --swe .work/1797597639-* --slots 32 --users 8`
+from the model directory. Across 100 simulated tasks, 2025 s of decode
+had eight active users, 1440 s had seven, 798 s had six and 414 s had five.
+The five to seven range accounts for 38% of total wall time. Recovering
+0.5 ms per step for those buckets would save about 73 s.
+
+The interleave projection holds the order of admissions fixed. For every
+run of prefill slices between decode steps, partition the run at the
+specified budget. Charge one slice per 2048 new tokens or final partial
+request, including any extra recurrent snapshot tail. Count a pause
+only if a decode is outstanding at its start. For each final prefill,
+charge the remaining prefill work in that group as extra first-decode
+delay. These are device cost estimates. Multiple tiny prefixes may
+share a scheduler step, and interleaving can change task arrival order.
+
+| Prefill slices per decode | Extra transitions | Paused s | Pause p95 s | First decode extra mean / p95 s |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 2223 | 1558 | 0.572 | 0 / 0 |
+| 2 | 860 | 1555 | 1.064 | 0.081 / 0.528 |
+| 4 | 254 | 1551 | 2.027 | 0.201 / 1.064 |
+
+Two slices per decode spends ~23% of wall on prefill with other users
+waiting for a token. Four would save only ~7 s at 12 ms per transition.
+Add `--swe-profile .work/1797598608-* --swe-chunk 4096` for the
+4K-capable build. It projects 1.903 h at 4096 versus 1.918 h with
+`--swe-chunk 2048` on the same suffix profile. At two slices per
+decode the former has a 1.869 s pause p95 versus 1.065 s for the latter.
+No scheduler policy, profile defaults or timing point was changed.

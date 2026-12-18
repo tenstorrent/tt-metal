@@ -34,6 +34,11 @@ def bind_mixer(layer, b, site, res, out, batch):
         batch_gather = 5 if batch == 16 else 0
     tiled = striped and batch == 16 and not waves and getattr(stage, "tiled_readout", False)
     scatter = tiled and getattr(stage, "scatter_readout", False)
+    schedule = getattr(stage, "batch_schedule", 0) if rebalance and batch == 16 else 0
+    defer_w2 = bool(schedule & 1)
+    grouped = [("NEMO_GROUPED_UNPACK", "1")] if schedule & 2 else []
+    if grouped:
+        assert rows == 8
     defer_state = tiled and getattr(stage, "defer_state", False)
     if defer_state:
         assert overlap and stage.paired_conv and not scatter and not getattr(stage, "local_input", False)
@@ -117,7 +122,10 @@ def bind_mixer(layer, b, site, res, out, batch):
                     signals.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
             if defer_state:
                 assert both_gates
-                signals.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, recurring.merge(workers.cores), 0))
+            if defer_w2 or defer_state:
+                # Distinct semaphore owners on disjoint worker sets.
+                combined = recurring.merge(workers.cores) if defer_state else workers.cores
+                signals.append(ttnn.SemaphoreDescriptor(7, ttnn.CoreType.WORKER, combined, 0))
             if timing:
                 assert striped and len(ready) == 48
                 fragment[0].defines = [*fragment[0].defines, *timing, ("NEMO_TIMED_READER", "1")]
@@ -181,7 +189,11 @@ def bind_mixer(layer, b, site, res, out, batch):
         def activation(index, count):
             return workers._cb(index, BF16, 64 * rows, count * groups, tiny=True, rows=rows)
 
-        reader, wcbs = layer.weight_reader(workers, depth, early=early, waves=waves, rebalance=rebalance)
+        reader, wcbs = layer.weight_reader(
+            workers, depth, early=early, waves=waves, rebalance=rebalance, defer=defer_w2
+        )
+        if defer_w2:
+            reader.defines = [*reader.defines, ("NEMO_BANK_SEM", "7")]
         down_input = activation(2, dk)
         cbs = [
             *([down_input] if scatter else []),
@@ -235,7 +247,7 @@ def bind_mixer(layer, b, site, res, out, batch):
             core_ranges=workers.cores,
             compile_time_args=[up, down, dk, chunk, groups],
             runtime_args=layer.projection_args(workers, rebalance=rebalance),
-            defines=layer.projection_defines + flush + divide,
+            defines=layer.projection_defines + flush + divide + grouped,
             config=compute(),
         )
         extra, kernels = b.program(layer.wide, site, peers, res, out, batch, ready, done)

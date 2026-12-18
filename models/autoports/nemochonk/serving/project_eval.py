@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only long-eval planning from recorded completions and tool pauses.
 
-No network or model calls. Estimates exclude startup and verification, assume
+No network or model calls. Estimates exclude startup and verification, default to
 2048-token scheduler slices without simultaneous prompt/decode work, and
 report KV pressure instead of simulating page eviction or preemption.
 """
@@ -35,8 +35,25 @@ def step(count, context):
     return STEP_MS[bucket] * 0.001 * (1 + 0.065 * min(1.6, max(0, (context - 128) / (32768 - 128))))
 
 
-def prefill(size, position=0):
-    small, large = SUFFIX_MS[next(k for k in SUFFIX_MS if k >= size)]
+def profile(root, chunk):
+    """Load the suffix trials for each physical bucket from tt.bench_prompt."""
+    costs = {}
+    with (root / "output.log").open() as stream:
+        for line in stream:
+            if line.startswith("suffix {"):
+                item = json.loads(line[7:])
+                key = item["rows"], item["prefix"]
+                if key in costs or not 0 < item["seconds"] < math.inf:
+                    raise ValueError(f"Invalid suffix profile at {key}")
+                costs[key] = item["seconds"] * 1000
+    try:
+        return {rows: (costs[rows, 4096], costs[rows, 32768]) for rows in (128, 512, 2048, 4096) if rows <= chunk}
+    except KeyError as exc:
+        raise ValueError(f"Missing suffix profile for rows, prefix {exc}") from exc
+
+
+def prefill(size, position=0, costs=SUFFIX_MS):
+    small, large = costs[next(k for k in costs if k >= size)]
     return 0.001 * (small + (large - small) * min(1, max(0, (position - 4096) / (32768 - 4096))))
 
 
@@ -186,8 +203,38 @@ class IDs:
         return len(self.data)
 
 
+def delays(groups, budget):
+    """Replay a fixed admission order. Each chunk includes its final snapshot tail.
+
+    Each group ended in a decode. Project extra decode opportunities at
+    slice boundaries, ignoring feedback from those steps to arrival order.
+    """
+    pauses, first = [], []
+    extra = 0
+    for group in groups:
+        for offset in range(0, len(group), budget):
+            part = group[offset : offset + budget]
+            remaining = 0
+            for duration, final, _ in reversed(part):
+                if final:
+                    first.append(remaining)
+                remaining += duration
+            if part[0][2]:
+                pauses.append(remaining)
+                extra += offset > 0
+    return dict(
+        extra_transitions=extra,
+        interrupted_s=sum(pauses),
+        pause_s=stats(pauses),
+        first_decode_wait_s=stats(first),
+    )
+
+
 class Agents:
-    def __init__(self, tasks, users, slots, seed=0, count=100):
+    def __init__(self, tasks, users, slots, seed=0, count=100, *, chunk=2048, costs=SUFFIX_MS):
+        self.chunk, self.costs = chunk, costs
+        self.groups, self.slices = [], []
+        self.active = Counter()
         self.tasks, self.users = tasks, users
         self.limits = [[overlap(t[i - 1][1], p) if i else 0 for i, (_, p, o) in enumerate(t)] for t in tasks]
         self.cache = PrefixCache(SimpleNamespace(capacity=slots, copy=lambda *a, **k: None))
@@ -241,14 +288,16 @@ class Agents:
         self.stats["lost_hits"] += limit - position
         self.stats["misses"] += position < limit
         while position < len(prompt):
-            end = min(position + 2048, len(prompt))
+            start = self.time
+            end = min(position + self.chunk, len(prompt))
             boundary = self.cache.boundary(end, end == len(prompt))
             if position < boundary:
                 self.cache.save(lane, tokens[:boundary])
-                self.tick(prefill(boundary - position, position), "prefill_s")
+                self.tick(prefill(boundary - position, position, self.costs), "prefill_s")
                 position = boundary
             if position < end:
-                self.tick(prefill(end - position, position), "prefill_s")
+                self.tick(prefill(end - position, position, self.costs), "prefill_s")
+            self.slices.append((self.time - start, end == len(prompt), bool(self.live)))
             position = end
         self.live[lane] = (len(prompt), output - 1)
 
@@ -265,6 +314,10 @@ class Agents:
             n = min(o for p, o in self.live.values())
             if first is not None:
                 n = min(n, math.ceil((self.wait[first] - self.time) / dt))
+            if self.slices:
+                self.groups.append(self.slices)
+                self.slices = []
+            self.active[len(self.live)] += n * dt
             self.tick(n * dt, "decode_s")
             size = sum(p + n + BLOCK for p, o in self.live.values())
             self.peak = max(self.peak, size)
@@ -287,6 +340,9 @@ class Agents:
             skipped=self.cache.skipped,
             peak_tokens=self.peak,
             hours=self.time / 3600,
+            chunk=self.chunk,
+            active_decode_s=self.active,
+            interleave={n: delays(self.groups, n) for n in (1, 2, 4)},
             **self.stats,
         )
 
@@ -297,15 +353,20 @@ def main():
     p.add_argument("--swe", type=Path, nargs="+", help="Serial SWE jobs or a simultaneous swe-short job")
     p.add_argument("--users", type=int, nargs="+", choices=range(1, 17))
     p.add_argument("--slots", type=int, nargs="+", default=[16, 24, 32], choices=range(1, 33))
+    p.add_argument("--swe-chunk", type=int, choices=(2048, 4096), default=2048)
+    p.add_argument("--swe-profile", type=Path, help="tt.bench_prompt job directory with 4K and 32K suffix trials")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--samples", type=int, default=120)
     args = p.parse_args()
+    if args.swe_chunk == 4096 and not args.swe_profile:
+        p.error("Select --swe-profile with 4096-row suffix trials")
     if args.samples < 1 or not (args.gpqa or args.swe):
         p.error("Supply job directories and a positive sample count")
     for root in args.gpqa or []:
         for users in args.users or [8, 16]:
             print(json.dumps(sample_gpqa(root, users, args.seed, args.samples)))
     if args.swe:
+        costs = profile(args.swe_profile, args.swe_chunk) if args.swe_profile else SUFFIX_MS
         tasks = []
         for root in args.swe:
             tasks.extend(recorded_tasks(root))
@@ -318,7 +379,8 @@ def main():
                 )
         for users in args.users or [8]:
             for slots in args.slots:
-                print(json.dumps(Agents(tasks, users, slots, args.seed).run()), flush=True)
+                result = Agents(tasks, users, slots, args.seed, chunk=args.swe_chunk, costs=costs).run()
+                print(json.dumps(dict(suffix_ms=costs, **result)), flush=True)
 
 
 if __name__ == "__main__":

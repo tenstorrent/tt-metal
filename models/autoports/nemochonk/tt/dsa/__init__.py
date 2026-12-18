@@ -99,9 +99,12 @@ def bind(
         index_mode = "dual" if table.shape[-1] * block_size <= 65536 else "window"
         if block_size % 32:
             index_mode = "base"
-    tags = index_mode in ("dual_tags", "group_tags")
-    query_group = {"dual_query": 1, "dual_group": 8, "group_tags": 8}.get(index_mode)
-    prefix = tags or query_group is not None or index_mode == "dual_prefix"
+    digits = index_mode in ("dual_digits", "group_digits", "tag_digits", "all_digits")
+    tags = index_mode in ("dual_tags", "group_tags", "tag_digits", "all_digits")
+    query_group = {"dual_query": 1, "dual_group": 8, "group_tags": 8, "group_digits": 8, "all_digits": 8}.get(
+        index_mode
+    )
+    prefix = digits or tags or query_group is not None or index_mode == "dual_prefix"
     local_filter = prefix or index_mode == "dual_filter"
     if local_filter:
         assert batch == groups == 1 and block_size % 32 == 0
@@ -159,6 +162,9 @@ def bind(
         assert block_size % 32 == 0
         cache_options.append(("TILED_INDEX_CACHE", "1"))
     exchange = None
+    if digits:
+        assert not cache.TILED_INDEX
+        cache_options.append(("DIGIT_LOOKUP", "1"))
     if tags:
         assert table.shape[-1] * block_size <= 131072
         cache_options.append(("PHASE_TAGS", "1"))

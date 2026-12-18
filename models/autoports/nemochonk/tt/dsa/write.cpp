@@ -25,6 +25,10 @@ void kernel_main() {
 #ifdef TP_INDEX
     cb_reserve_back(TP_BUFFER, 1);
 #endif
+#ifdef DIGIT_LOOKUP
+    static_assert(batch == 1 && GROUPS == 1);
+    prepare_digits(get_write_ptr(RADIX));
+#endif
     static_assert(batch % GROUPS == 0);
     for (uint32_t t = 0; t < rounds(batch); ++t) {
         cb_wait_front(INFO, 1);

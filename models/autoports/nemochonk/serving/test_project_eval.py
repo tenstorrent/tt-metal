@@ -2,10 +2,13 @@
 """CPU checks for the diagnostic workload and planning model."""
 
 import array
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from .check_turns import plan, verify
-from .project_eval import Agents, gpqa, interruptions, prefill, step
+from .project_eval import Agents, delays, gpqa, interruptions, prefill, profile, step
 
 
 class TestReplay(unittest.TestCase):
@@ -60,6 +63,40 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(result["adjacent_ms"]["mean"], 1)
         with self.assertRaises(ValueError):
             interruptions([dict(step="prefill", ends=[140], final=[True], end_ns=0)])
+
+    def test_delays(self):
+        batch = [[(0.2, True, False), (0.1, False, True), (0.4, True, True)]]
+        single = delays(batch, 1)
+        self.assertEqual(single["first_decode_wait_s"]["maximum"], 0)
+        self.assertEqual(single["extra_transitions"], 2)
+        self.assertAlmostEqual(single["interrupted_s"], 0.5)
+        double = delays(batch, 2)
+        self.assertEqual(double["first_decode_wait_s"]["maximum"], 0.1)
+        self.assertEqual(double["interrupted_s"], 0.4)
+        self.assertEqual(double["extra_transitions"], 1)
+        self.assertEqual(delays(batch, 4)["first_decode_wait_s"]["maximum"], 0.5)
+
+    def test_wide_profile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data = [
+                "suffix " + json.dumps(dict(prefix=p, rows=r, seconds=r / 4096))
+                for p in (4096, 32768)
+                for r in (128, 512, 2048, 4096)
+            ]
+            (root / "output.log").write_text("\n".join(data))
+            costs = profile(root, 4096)
+            self.assertEqual(prefill(2050, 32768, costs), 1)
+            tasks = [[(0, array.array("i", range(4096)), 3)]]
+            result = Agents(tasks, 1, 1, count=1, chunk=4096, costs=costs).run()
+            self.assertEqual(result["prefill_s"], 1)
+            self.assertEqual(result["active_decode_s"], {1: result["decode_s"]})
+            (root / "output.log").write_text("\n".join(data[:-1]))
+            with self.assertRaisesRegex(ValueError, "Missing suffix"):
+                profile(root, 4096)
+            (root / "output.log").write_text("\n".join(data + data))
+            with self.assertRaisesRegex(ValueError, "Invalid suffix"):
+                profile(root, 4096)
 
     def test_continuous_admission(self):
         result = gpqa([(128, 11), (128, 6), (128, 6)], 2)

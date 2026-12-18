@@ -42,6 +42,7 @@ def run(
     scatter_readout=False,
     paired_conv=False,
     defer_state=False,
+    schedule=0,
     inactive=False,
 ):
     mesh = b.mesh_device
@@ -114,6 +115,7 @@ def run(
                 layer.stage.scatter_readout = False
                 layer.stage.paired_conv = False
                 layer.stage.defer_state = False
+                layer.stage.batch_schedule = 0
                 baseline, x, update = bind_mixer(layer, b, 0, res, out, batch)
                 baseline()
                 expected = readback(x, update, batch)
@@ -137,6 +139,7 @@ def run(
             layer.stage.scatter_readout = scatter_readout
             layer.stage.paired_conv = paired_conv
             layer.stage.defer_state = defer_state
+            layer.stage.batch_schedule = schedule
             layer.stage.reset(history.flip(0), state.flip(0))
         op, x, update = bind_mixer(layer, b, 0, res, out, batch)
         if inactive:
@@ -209,9 +212,20 @@ def main():
     p.add_argument("--scatter-readout", action="store_true")
     p.add_argument("--paired-conv", action="store_true")
     p.add_argument("--defer-state", action="store_true")
+    p.add_argument(
+        "--schedule",
+        type=int,
+        nargs="+",
+        choices=range(4),
+        default=[0],
+        help="B16 BF16 GDP. Bit 0 defers W2, bit 1 combines 8-row groups.",
+    )
     p.add_argument("--control", action="store_true")
     a = p.parse_args()
     GDP.head_waves = a.head_waves
+    if any(a.schedule):
+        assert a.batches == [16] and a.control and not a.tile16
+        a.rebalance = True
     if a.defer_state:
         assert not a.scatter_readout
         a.paired_conv = a.tiled_readout = True
@@ -241,7 +255,12 @@ def main():
         b = Boundary(mesh)
         for i in a.layers:
             guard = (False, True) if a.paired_conv and ckpt.config["hybrid_layer_pattern"][i] == "M" else (False,)
-            for depth, gather, mode, inactive in itertools.product(a.depth, a.gather, a.gdp_readout, guard):
+            for depth, gather, mode, schedule, inactive in itertools.product(
+                a.depth, a.gather, a.gdp_readout, a.schedule, guard
+            ):
+                if any(a.schedule):
+                    assert ckpt.config["hybrid_layer_pattern"][i] == "M"
+                    print("schedule", schedule, flush=True)
                 if any(a.gdp_readout):
                     print("batch readout", mode, flush=True)
                 print("depth", depth, "striped", a.striped, flush=True)
@@ -269,6 +288,7 @@ def main():
                     a.scatter_readout,
                     a.paired_conv,
                     a.defer_state,
+                    schedule,
                     inactive,
                 )
     finally:

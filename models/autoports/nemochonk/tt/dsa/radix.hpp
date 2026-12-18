@@ -104,6 +104,61 @@ inline uint32_t first_digit(uint32_t key) {
     return key >> 26;
 #endif
 }
+#ifdef DIGIT_LOOKUP
+// For B1 there are no candidate exchanges across ranks. Until the
+// first radix pass finishes, the local winner array is unused.
+inline void prepare_digits(uint32_t buf) {
+    auto addresses = words(buf + 4096);
+    for (uint32_t sign = 0; sign < 2; ++sign) {
+        const auto anchor = sign ? 1537u : 479u;
+        const auto offset = buf + 128 * sign;
+#pragma GCC unroll 8
+        for (uint32_t i = 1024 * sign; i < anchor; ++i) {
+            addresses[i] = offset;
+        }
+        for (uint32_t bin = 0; bin < 32; ++bin) {
+            addresses[anchor + bin] = offset + 4 * bin;
+        }
+#pragma GCC unroll 8
+        for (uint32_t i = anchor + 32; i < 1024 * (sign + 1); ++i) {
+            addresses[i] = offset + 124;
+        }
+    }
+}
+
+inline uint32_t key_bits(uint32_t bits) {
+    const auto sign = 0u - (bits >> 31);
+    const auto key = bits ^ (sign | 0x80000000u);
+    return key + (key == 0x7fffffffu);
+}
+
+inline void ingest_keys(uint32_t buf, uint32_t score, uint32_t output) {
+    const auto addresses = words(buf + 4096);
+    const auto data = words(score);
+    auto pairs = words(output);
+    // One read from each of the eight DRAM banks yielded four
+    // successive 256-byte vectors. Restore the original token order.
+    for (uint32_t offset = 0; offset < 4; ++offset) {
+        for (uint32_t face = 0; face < 2; ++face) {
+            uint32_t key[4], bin[4];
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < 4; ++i) {
+                key[i] = key_bits(data[face * 256 + i * 4 + offset]);
+            }
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < 4; ++i) {
+                bin[i] = addresses[key[i] >> 21];
+                pairs[(offset * 8 + face * 4 + i) * 2] = key[i];
+            }
+#pragma GCC unroll 4
+            for (uint32_t i = 0; i < 4; ++i) {
+                auto counter = words(bin[i]);
+                counter[0] = counter[0] + 1;
+            }
+        }
+    }
+}
+#endif
 #ifdef FILTER_INDEX
 // Invert first_digit, including the two saturated tails of each sign.
 // The interval of a bin begins at its lower edge and includes ties.
@@ -377,7 +432,11 @@ inline void refine(uint32_t id, uint32_t count, Epoch& epoch, uint32_t active, b
 #endif
         uint32_t keep = 0;
         auto accept = [&](uint32_t i, uint32_t key, uint32_t digit) {
+#ifdef DIGIT_LOOKUP
+            const auto index = shift == 32 ? stripe_start(count, id) + i : pairs[2 * i + 1];
+#else
             const auto index = pairs[2 * i + 1];
+#endif
             if (digit > bin) {
 #ifdef TP_INDEX
                 if (share) {
@@ -492,6 +551,16 @@ inline uint32_t topk(uint32_t id, uint32_t count, Epoch& epoch, uint32_t user, u
 #endif
         constexpr uint32_t pages = get_compile_time_arg_val(2);
         const uint32_t n = count - first < 32 ? count - first : 32;
+#ifdef DIGIT_LOOKUP
+        if constexpr (pages == 0) {
+            if (n == 32) {
+                ingest_keys(buf, get_read_ptr(RANK_SCORE), buf + 24576 + active * 8);
+                active += 32;
+                cb_pop_front(RANK_SCORE, 1);
+                continue;
+            }
+        }
+#endif
         for (uint32_t c = 0; c < n; ++c) {
 #if defined(PACKED_INDEX) && !defined(TILED_INDEX_CACHE)
             const auto j = n == 32 ? (c % 8) * 4 + c / 8 : c;

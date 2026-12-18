@@ -77,7 +77,11 @@ void stream() {
 #endif
                 // All readers on this bank must finish their W1 columns
                 // before a short reader can use its bandwidth for W2.
+#ifdef NEMO_BANK_SEM
+                const uint32_t sem = get_semaphore(NEMO_BANK_SEM);
+#else
                 const uint32_t sem = get_semaphore(6);
+#endif
 #ifdef NEMO_BANK_PEERS
                 constexpr uint32_t peers = NEMO_BANK_PEERS;
 #else

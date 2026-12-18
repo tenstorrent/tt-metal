@@ -14,7 +14,7 @@ void kernel_main() {
     constexpr auto chunk = get_compile_time_arg_val(3);
     constexpr auto groups = get_compile_time_arg_val(4);
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
-#ifndef NEMO_BFP_UP
+#if !defined(NEMO_BFP_UP) && !defined(NEMO_GROUPED_UNPACK)
     matmul_init(0, 1);
 #endif
     for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -40,6 +40,10 @@ void kernel_main() {
 #else
         constexpr uint32_t weight = 1;
 #endif
+#ifdef NEMO_GROUPED_UNPACK
+        static_assert(groups == 2);
+        matmul_block_init(x, weight, 0, 1, groups, kt);
+#endif
         cb_wait_front(x, kt * groups);
 #ifndef NEMO_FLUSH_COLS
         cb_reserve_back(y, cols * groups);
@@ -48,11 +52,17 @@ void kernel_main() {
             tile_regs_acquire();
             for (uint32_t i = 0; i < kt; i += chunk) {
                 cb_wait_front(weight, chunk);
+#ifdef NEMO_GROUPED_UNPACK
+                // The same 32x32 tile feeds both 8x32 groups. A single
+                // column per K step keeps both destinations in order.
+                matmul_block_k(x, weight, i, 0, 0, 0, 1, groups, kt, chunk, 1);
+#else
                 for (uint32_t g = 0; g < groups; ++g) {
                     for (uint32_t k = 0; k < chunk; ++k) {
                         matmul_tiles(x, weight, g * kt + i + k, k, g);
                     }
                 }
+#endif
                 cb_pop_front(weight, chunk);
             }
             tile_regs_commit();
