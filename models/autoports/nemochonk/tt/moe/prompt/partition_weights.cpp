@@ -5,6 +5,7 @@
 #endif
 
 #include "partition_probe.hpp"
+#include "events.hpp"
 #include "assignment.hpp"
 void kernel_main() {
     constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
@@ -57,6 +58,8 @@ void kernel_main() {
     if constexpr (tagged) {
         reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
     }
+    events::Stalls waits;
+    waits.start();
     for (uint32_t i = 0; i < groups; ++i) {
         const uint32_t g = assignment::index(first, i);
         for (uint32_t b = 0; b < banks; ++b) {
@@ -68,6 +71,7 @@ void kernel_main() {
                 // In tagged mode the previous stripe still owns the CB
                 // write pointer until its transaction completes.
                 cb_reserve_back(1, pending ? 2 * tiles : tiles);
+                waits.charge(0);
                 const uint32_t dst = get_write_ptr(1) + (pending ? bytes : 0);
                 const uint32_t next = tagged && dst == start + 192 * 1088 ? start : dst;
                 const uint32_t tag = pending == 1 ? 2 : 1;
@@ -84,6 +88,7 @@ void kernel_main() {
 #endif
                     }
                 }
+                waits.charge(1);
                 if constexpr (tagged) {
                     if (pending) {
                         noc_async_read_barrier_with_trid(pending);
@@ -94,6 +99,7 @@ void kernel_main() {
                     noc_async_read_barrier();
                     cb_push_back(1, tiles);
                 }
+                waits.charge(2);
             }
         }
     }
@@ -104,4 +110,14 @@ void kernel_main() {
             cb_push_back(1, tiles);
         }
     }
+#ifdef NEMO_WEIGHT_STALLS
+    // The activation mover reports separately at offset zero. Neither
+    // RISC may overwrite the other's counters, even on the final group.
+    static_assert(banks == 1 && MOE_LANES == 3);
+    waits.finish(groups, 128);
+    auto dst = get_noc_addr_from_bank_id<true>(0, NEMO_WEIGHT_STALLS);
+    const auto line = (k == 24 ? 64 : 88) + bank * 3 + lane;
+    noc_async_write_one_packet(get_write_ptr(29) + 128, dst + 128 * line, 128);
+    noc_async_write_barrier();
+#endif
 }

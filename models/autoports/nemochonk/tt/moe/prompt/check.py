@@ -43,7 +43,7 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
     res = upload(mesh, gold["post_attention"][:n].reshape(-1, 3072))
     out = allocate(mesh, n * 3, 3072)
     # Lines 56 and 57 are reserved for shortcut and separate W2.
-    lines = 64
+    lines = 128 if Prompt.profile_stalls else 64
     timeline = allocate(mesh, 8, lines * 64) if profile else None
     prompt = Prompt(layer, b, old, res, out, n)
     op, view = prompt.bind(timeline)
@@ -192,7 +192,8 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
             and not Prompt.guard_projection
         ):
             if Pipeline.partition:
-                down = placement(mesh)[1]
+                up, down, _, _ = placement(mesh)
+                print("W1 placement", [(c.x, c.y) for i, c in enumerate(up) if i % 4 < 3])
                 print("W2 placement", [(c.x, c.y) for c in down])
                 for lane in range(3):
                     lane_times = times[8 + lane : 32 : 3, 8 : 8 + min(16, (n + 127) // 128)]
@@ -201,6 +202,15 @@ def run(mesh, layer, b, gold, bias, n, w, profile):
                             data = ticks[:, start + lane : start + 24 : 3, 24:31].float()
                             assert (data[:, :, 6] > 0).all()
                             rates = data[:, :, :6] / data[:, :, 6:] / 1350
+                            first = 64 if label == "W1" else 88
+                            w = ticks[:, first + lane : first + 24 : 3, 24:31].float()
+                            assert torch.equal(w[:, :, 6], data[:, :, 6])
+                            cost = w[:, :, :3] / w[:, :, 6:] / 1350
+                            print("weights", label, lane, "us/group credit, issue, barrier", cost.mean((0, 1)).tolist())
+                            print("weights", label, lane, "ns/group by rank bank", (cost * 1000).round().int().tolist())
+                            print(
+                                "transfer", label, lane, "ns/group by rank bank", (rates * 1000).round().int().tolist()
+                            )
                             print(
                                 "stalls",
                                 label,

@@ -578,11 +578,19 @@ class Prompt:
             # A union across different CB layouts can allocate inside the
             # shared workers' last output CB. Match each producer's range.
             for cores in (self.up, self.down, self.helpers, [self.plan]):
-                cbs.append(raw(ranges(cores), 29, 128))
+                weight_samples = self.profile_stalls and (cores is self.up or cores is self.down)
+                cbs.append(raw(ranges(cores), 29, 256 if weight_samples else 128))
             if self.spares:
                 cbs.append(raw(ranges(self.spares), 29, 128))
             cbs.append(raw(ranges(self.shared), 29, 128 + 8192 if self.guard_projection else 128))
             for k in ks:
+                if self.profile_stalls and Path(k.kernel_source).name == "partition_weights.cpp":
+                    assert not Pipeline.pairs and timeline.shape[-1] >= 112 * 64
+                    k.defines = [
+                        *k.defines,
+                        ("NEMO_MOE_STALLS", "1"),
+                        ("NEMO_WEIGHT_STALLS", str(timeline.buffer_address())),
+                    ]
                 if role(k) in {"plan.cpp", "exchange.cpp", "wide_io.cpp", "shared_io.cpp"}:
                     k.defines = [*k.defines, ("NEMO_PROMPT_EVENTS", str(timeline.buffer_address()))]
                     if self.profile_stalls and Path(k.kernel_source).name in {"partition_io.cpp", "plan.cpp"}:

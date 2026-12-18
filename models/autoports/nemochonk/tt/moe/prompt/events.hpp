@@ -18,8 +18,8 @@ struct Stalls {
         values[i] += now - last;
         last = now;
     }
-    inline void finish(uint32_t groups) {
-        auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29));
+    inline void finish(uint32_t groups, uint32_t offset = 0) {
+        auto dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(29) + offset);
         for (uint32_t i = 0; i < 6; ++i) {
             dst[24 + i] = values[i];
         }
