@@ -402,6 +402,12 @@ bool out_noc1(bool dout) { return dout; }        // debug hook 1D_WNOC unset: No
 //     round trip. sub84 (4 pages, 4 banks): 292 + 210 + 455 = 957 against ~965 stamped (288412 fence-early less its
 //     zones) and 775 before.
 bool fit3_enabled() { return debug::get_or("1D_FIT3", "1") != "0"; }
+// FIT6 (DESIGN.md 2.48 FIT-3b, FIT6): the dedicated in0 sender's lagged publication (in0d_rd.cpp). RISCV_0 publishes
+// block g's landing (its trid barrier, then the landed count) only after it has issued block g + 1, and it issues block
+// g + 1 only once block g + 1 - IN0_NSLOT has been sent. So the multicaster sees block 0 after two block issues (or its
+// landing, if later), and block g after block g - (IN0_NSLOT - 1)'s multicast, one issue and one poll: a loop of
+// IN0_NSLOT - 1 blocks. Debug hook 1D_DEDPUB=0: block g published at its own landing (the price before FIT6; A / B only)
+bool dedpub_enabled() { return debug::get_or("1D_DEDPUB", "1") != "0"; }
 // FIT4 (DESIGN.md 2.48, FIT2-4): transpose_a's pass before the in1 wait (simulate's t_mm). HELD: debug hook 1D_TRAOV=1
 // opts in (A / B only). It moves QB2 tra_m32 prep pcn 2 ibw 8 1 x 2 -> pcn 1 ibw 16 1 x 1, measured a tie over the dies
 // (291729: d0 +0.01 %, d1 +0.31 %, d2 -0.15 %, d3 -0.19 %) and it prices pcn 1 5 % under its measured time: pcn 1's
@@ -3240,6 +3246,7 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
         const double W1 = ilq ? 0.0 : std::max({L1 + rd1c, rd1ch, iss1, lk + reiss, strad});  // a core's strip block, back to back
         const double Wwin = ilq ? 0.0 : std::max(L1 + rd1c, rd1ch);        // the block's strip window on the doors
         const double ns0 = double(nslot0), ns1 = double(nslot1);
+        const bool dedpub = ded && dedpub_enabled();  // FIT6
         // the in0 read and multicast at a trial period
         auto rd0_at = [&](double lam) {
             double r = rd0;
@@ -3279,6 +3286,11 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 // FAB: two RISCs: RISCV_0 issues and lands (iss0; L0 + R0 per block, nslot0 blocks in flight), RISCV_1
                 // polls the landed count and multicasts (C_ISS_FLOOR + mz); a slot frees when its multicast has left
                 cl[1] = std::max({cl[1], iss0, ded_h + mz});
+                if (dedpub && nslot0 >= 2) {
+                    // FIT6: block g is published after block g + 1's issue, which waits for block g + 1 - nslot0's
+                    // multicast: sent(g) >= sent(g - (nslot0 - 1)) + iss0 + ded_h + mz, nslot0 - 1 blocks a cycle
+                    cl[1] = std::max(cl[1], (iss0 + ded_h + mz) / (ns0 - 1.0));
+                }
                 slots.emplace_back((t_blk + cred + mz + fl0) / ns0, ns0);
                 slots.emplace_back((iss0 + L0 + R0 + ded_h + mz) / ns0, ns0);
             } else {
@@ -3367,7 +3379,10 @@ std::pair<double, Terms> simulate(int64_t Mt, int64_t Kt, int64_t Nt, int64_t w_
                 t = std::max(t + iss0, done1 - q_frac * rd0);
                 slow = C::MC_RESP_SLOW;
             }
-            t = std::max({t, done0 + ded_h, cred});
+            // FIT6: the dedicated sender publishes block 0 after its barrier, which follows block 1's issue (nb >= 2):
+            // the multicaster sees it at max(two block issues, its landing) and one poll
+            const double pub0 = (ded && dedpub && nb >= 2) ? std::max(2.0 * iss0, done0) : done0;
+            t = std::max({t, pub0 + ded_h, cred});
             t = l1_cont ? land_end(t + mc_fix, mc0 - mc_fix, mc_slow, w1) : t + mc0 * slow;
             A0 = t + fl0;
         }
