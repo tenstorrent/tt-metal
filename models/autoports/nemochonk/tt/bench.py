@@ -526,6 +526,8 @@ def main():
         p.error("Index read channel controls require B1")
     if a.batch != 16 and any(v is not None for v in (a.gdp_depth, a.gdp_state_vc, a.gdp_reset_vc, a.gdp_release)):
         p.error("The GDP depth, VC and release controls require --batch 16")
+    if a.compare_schedules == "instrumentation" and a.dsa_timing:
+        p.error("Use the ordinary attention program when comparing timeline markers")
     if a.compare_schedules:
         if not a.server_weights or not a.profile or len(set(a.contexts)) != len(a.contexts):
             p.error("Paired runs need --server-weights, --profile and distinct contexts")

@@ -3,14 +3,17 @@
 
 import sys
 from contextlib import chdir, contextmanager, redirect_stdout
+from copy import copy
 from pathlib import Path
 
 import torch
 
-MODES = ("keys", "batch", "single", "ahead", "late", "networks", "mixer")
+MODES = ("keys", "batch", "single", "ahead", "late", "networks", "mixer", "instrumentation")
 
 
 def plan(mode, batch, contexts):
+    if mode == "instrumentation":
+        return [("unmarked", {}), ("profiled", {})]
     if mode == "keys":
         if batch != 1 or contexts != [1048576]:
             raise ValueError("Key network comparisons require only B1 C1048576")
@@ -179,5 +182,8 @@ def run(model, args, replay):
         directory.mkdir()
         with apply(model, changes), chdir(directory), Path("output.log").open("x") as log, redirect_stdout(Mirror(log)):
             print("schedule", name, changes, flush=True)
-            replay(model, args, verify)
+            case = copy(args)
+            if args.compare_schedules == "instrumentation" and name == "unmarked":
+                case.profile = 0
+            replay(model, case, verify)
             verify.finish()

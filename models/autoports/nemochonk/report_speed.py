@@ -65,6 +65,25 @@ def decode_floor(parts):
 
 
 def decode_rows(job):
+    if not (job / "unmarked").is_dir():
+        yield from decode_pass(job, profile=True)
+        return
+    plain, marked = job / "unmarked", job / "profiled"
+    for control, details in zip(decode_pass(plain, profile=False), decode_pass(marked, profile=True), strict=True):
+        title, step, floor, _ = control
+        label = title.split(",")[0].lower().replace(" ", "_")
+        if title != details[0] or floor != details[2]:
+            raise ValueError(f"Inconsistent profiling data for {title}")
+        ids = [
+            torch.load(path / f"{label}_routes.pt", map_location="cpu", weights_only=True) for path in (plain, marked)
+        ]
+        if ids[0].dtype != ids[1].dtype or not torch.equal(*ids):
+            raise ValueError(f"Route mismatch for {title}")
+        delta = details[1] - step
+        yield f"{title}, marker effect {delta:+.4f} ms", step, floor, details[3]
+
+
+def decode_pass(job, *, profile):
     tile_bytes = 1088
     programs = {}
     ends = {}
@@ -104,6 +123,11 @@ def decode_rows(job):
     if pending or not results:
         raise ValueError(f"Incomplete decode job {job}")
     for label, title, elapsed, parts in results:
+        if not profile:
+            if programs or ends or sampler is not None:
+                raise ValueError("Expected an uninstrumented decode trace")
+            yield title, elapsed, parts, {}
+            continue
         if label not in programs or set(ends) != {"I", "O"}:
             raise ValueError("Need --profile with embedding and head timing")
         measured = {**ends, **programs[label]}
@@ -218,6 +242,10 @@ def main():
             rows, unit = decode_rows(job), "ms"
         print(f"\n## {job.name}\n")
         if unit == "ms":
+            if (job / "unmarked").is_dir():
+                print(
+                    "Uninterrupted timing excludes layer markers. The marker effect compares the medians of the profiled and unmarked replays with identical routes."
+                )
             print(
                 "DRAM floors count actual expert unions. Layer durations are start-to-start on a separate replay, followed by isolated embedding and head probes. The signed difference includes measurement variation and sampling on feedback steps if no isolated sampler timing was recorded."
             )

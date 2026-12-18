@@ -64,6 +64,26 @@ class Compare(unittest.TestCase):
             with self.assertRaises(ValueError):
                 schedules.plan(mode, 8, [c])
 
+    def test_instrumentation(self):
+        seen = []
+
+        def trial(model, args, verify):
+            seen.append((Path.cwd().name, args.profile))
+            verify.check("ranks", [torch.tensor([i]) for i in range(4)])
+
+        opts = SimpleNamespace(
+            compare_schedules="instrumentation",
+            profile=80,
+            batch=16,
+            folder=Path("gold"),
+            compare_routes=None,
+            contexts=[32768],
+        )
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), contextlib.redirect_stdout(io.StringIO()):
+            schedules.run(None, opts, trial)
+        self.assertEqual(seen, [("unmarked", 0), ("profiled", 80)])
+        self.assertEqual(opts.profile, 80)
+
     def test_relays(self):
         from random import Random
 

@@ -1,4 +1,4 @@
-Current item: Validate five BF16 GDP layers on the million profile | Started 2026-12-18T23:12:59Z | Next: Check all served speed points and B16 schedule gains | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
+Current item: Separate marker-free decode throughput from per-layer profiling overhead | Started 2026-12-18T23:13:58Z | Next: Evaluate response channel schedules and the HTTP latency distribution | B1 32768 decode DRAM utilization: 67.153% forward, 66.916% sampled (1797634904, split, full shared W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1503,3 +1503,7 @@ Errors are relative L2 against FP32, after consuming the given number of tokens.
 | 23 | 524288 | 0.018407 | 0.016241 | 12 | 0.039283 |
 | 23 | 1048064 | 0.014182 | 0.007691 | 23 | 0.023171 |
 | 23 | 1048576 | 0.016508 | 0.006331 | 19 | 0.021407 |
+
+23:14 UTC. 1797635533 HTTP B1 32K measures ~6.97 ms, close to the 6.98 ms instrumented measurement. The measured payload of 72 × 8 × 4 bytes of markers is negligible (about 0.005 µs at DRAM peak) but reading the clock, registering the destination and switching state can bias a marker-heavy trace. Even 50 cycles per mark at 6 marks per layer is 16 µs. Compare complete marker-free and instrumented trials with identical routes, tokens, final scores and positions. Keep separate signed differences for the timings. Estimate 0.10 h through CPU checks and 0.03 h board.
+
+23:15 UTC. Marker comparison harness and reprocessing took 0.015 h. Restored the 1797634904 control table independently, including all route unions. All 246+7 CPU checks pass.
