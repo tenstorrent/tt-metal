@@ -60,6 +60,8 @@ for rows, c0 in cases:
     qc = QC or qchunk(rows)
     need = -(-(c0 + rows) // BS)
     width = 1 << (need - 1).bit_length()
+    if FLEX:  # the flexible mode needs page table rows of at least 32 bytes
+        width = max(width, 8)
     ids = perm[torch.arange(width).clamp(max=need - 1)]
     pt = ttnn.from_torch(
         ids.to(torch.int32)[None], dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=D
