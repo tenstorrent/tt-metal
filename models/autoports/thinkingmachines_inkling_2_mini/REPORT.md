@@ -1,4 +1,4 @@
-Current item: reduce per-packet decode overhead and broadcast completion to worker groups | started 2026-12-18 20:44:17 UTC | next: check fused prompt projections and the final 32K row | latest B1 32768 DRAM utilization: 50.30% at 17e95aa29d1, real text
+Current item: verify fused WO with convolution on changing inputs and page tables | started 2026-12-18 20:48:29 UTC | next: instrument controller exchange costs during HTTP capture | latest B1 32768 DRAM utilization: 50.15% at b1cc009daea, real text
 
 # Inkling 2 Mini on QB2
 
@@ -13,31 +13,31 @@ Text only. The supplied [run spec](run_spec.json) selects a 1×4 mesh, TP4, B1 a
 
 <!-- measured-costs -->
 
-## Run cost at 2026-12-18 20:32:42 UTC
+## Run cost at 2026-12-18 20:48:29 UTC
 
 [Run cost script](../../../bringup/run_cost.py) usage and elapsed wall time by status. Overlapping work by agents is included in the current item. Device queue wait counts toward elapsed time.
 
-$476.5363 API-equivalent · 892,959,178 tokens
+$504.2486 API-equivalent · 944,462,942 tokens
 
-5.1698 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+5.4329 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 | Model | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| gpt-6.3-astra | 884953107 | 877866689 | 0 | 1685898 | 886639005 | 475.2739 | 24.4284 |
+| gpt-6.3-astra | 936354903 | 928864153 | 0 | 1787866 | 938142769 | 502.9863 | 25.7232 |
 | gpt-6.2-sol | 6283866 | 6141293 | 0 | 36307 | 6320173 | 1.2623 | 0.5305 |
-| Total (elapsed) | 891236973 | 884007982 | 0 | 1722205 | 892959178 | 476.5363 | 5.1698 |
+| Total (elapsed) | 942638769 | 935005446 | 0 | 1824173 | 944462942 | 504.2486 | 5.4329 |
 
 | Agent | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| main | 346530934 | 343618387 | 0 | 620143 | 347151077 | 185.5535 | 5.1698 |
-| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 211115990 | 209463916 | 0 | 418429 | 211534419 | 113.7393 | 5.1615 |
+| main | 368776223 | 365716119 | 0 | 652140 | 369428363 | 196.8529 | 5.4329 |
+| 01a289bf-c0a1-7133-bf69-938e0ba7d472 | 218988886 | 217210765 | 0 | 432803 | 219421689 | 118.4214 | 5.4256 |
 | 01a289bf-de20-7943-88d3-07c960d5a0b2 | 113843865 | 112997209 | 0 | 191456 | 114035321 | 59.6304 | 2.9689 |
 | 01a289bf-f5c3-7151-9fce-8b7d70ca26ae | 4620155 | 4505899 | 0 | 27880 | 4648035 | 0.9579 | 0.1805 |
-| 01a289ca-11b7-7012-896e-48a6b72368d1 | 180214035 | 178878309 | 0 | 374813 | 180588848 | 97.2297 | 4.9753 |
+| 01a289ca-11b7-7012-896e-48a6b72368d1 | 190369429 | 188963123 | 0 | 400953 | 190770382 | 102.8738 | 5.2381 |
 | 01a28a8e-aff0-7ad3-8a1f-870bad74a606 | 1663711 | 1635394 | 0 | 8427 | 1672138 | 0.3044 | 0.3500 |
-| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 33248283 | 32908868 | 0 | 81057 | 33329340 | 19.1211 | 0.9990 |
-| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.1539 |
-| Total (elapsed) | 891236973 | 884007982 | 0 | 1722205 | 892959178 | 476.5363 | 5.1698 |
+| 01a28aa4-54ba-7a53-99c7-be1f012b404c | 44376500 | 43976937 | 0 | 110514 | 44487014 | 25.2078 | 1.2618 |
+| 01a289bf-6668-73f0-ad76-8c2908c195fb | 0 | 0 | 0 | 0 | 0 | 0.0000 | 5.3959 |
+| Total (elapsed) | 942638769 | 935005446 | 0 | 1824173 | 944462942 | 504.2486 | 5.4329 |
 
 | Work item | input | cached | writes | output | total | USD | hours |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -164,8 +164,13 @@ $476.5363 API-equivalent · 892,959,178 tokens
 | validate the final legal decode position with private copies of partial pages | 8425854 | 8294621 | 0 | 19947 | 8445801 | 5.1656 | 0.0944 |
 | isolate matrix precision in the first six QKV projections | 7559897 | 7490605 | 0 | 16175 | 7576072 | 4.1976 | 0.0589 |
 | amortize Ethernet write acknowledgements across FP32 reduction packets | 4183392 | 4155373 | 0 | 7673 | 4191065 | 2.1932 | 0.0304 |
-| pipeline the output projection into TP4 reduction and convolution | 86663 | 86338 | 0 | 100 | 86763 | 0.0411 | -0.0000 |
-| Total (elapsed) | 891236973 | 884007982 | 0 | 1722205 | 892959178 | 476.5363 | 5.1698 |
+| pipeline the output projection into TP4 reduction and convolution | 15594684 | 15451063 | 0 | 31161 | 15625845 | 8.5758 | 0.0878 |
+| measure the effect of paired attention at every visit | 8112658 | 8046869 | 0 | 15685 | 8128343 | 4.3725 | 0.0362 |
+| validate the 139-reply HTTP trajectory with strict request reattachment | 4249023 | 4227867 | 0 | 6619 | 4255642 | 2.1252 | 0.0171 |
+| accelerate the inner products in decode and distributed QKV | 3891940 | 3873430 | 0 | 6814 | 3898754 | 1.9700 | 0.0263 |
+| add genuine SWE prompts and model-written continuations to FP32 controls | 4963320 | 4930804 | 0 | 10830 | 4974150 | 2.6656 | 0.0257 |
+| reduce per-packet decode overhead and broadcast completion to worker groups | 14676834 | 14553769 | 0 | 30959 | 14707793 | 8.0444 | 0.0700 |
+| Total (elapsed) | 942638769 | 935005446 | 0 | 1824173 | 944462942 | 504.2486 | 5.4329 |
 
 <!-- /measured-costs -->
 
@@ -1640,3 +1645,13 @@ Add independent FP32 checks from the original served SWE smoke run without repla
 d79d0c75031 built the two projection schedules and activation acknowledgement option in 0.042 h including lock waits. At 306095c5d15 the column relay on the decoder produced 18/18 exact results. Controlled MLP distribution 26.55→11.98 µs, median visit savings 16.29/8.44 µs at controlled/plain visits, with one regression. Take it to the full decoder comparison before adoption.
 
 Two 4096-byte streams deliver a 36-stripe packet bank to adjacent ranks then forward disjoint halves to the diagonal. For B16 that costs 18+9 flushed increments per direction in each phase. Reduce to one per complete stream with the same packet counts acknowledged at the receiver. B1 removes one flush from the two-packet first stage. The standalone wide sum saved 583 µs at 2304 packets per link. At 0.25 µs per packet the upper estimate is 6.3 µs per B16 phase or ~0.61 ms per step. Independently multicast the scratch address and completion words to the exact translated 36-worker groups. Replacing 36 atomic increments by a handful of rectangles may save another 0.5–1.5 µs per phase, 0.05–0.14 ms per step. Require every phase of each changing-input replay to reproduce every rank. Estimate 0.08 h implementation plus 0.02 device h.
+
+### Endpoint, attention and full paired KV
+
+b1cc009daea passed the 32K replication and partial-page checks (0.032 device h). At context 32768, B1 and B16 were 11.1724 and 50.4329 ms, DRAM minima 5.6024 and 23.0036 ms. At 32767 they were 11.2500 and 52.8218 ms, minima 5.6024 and 24.4652 ms. All logit comparisons including the full final page rewrite were bitwise exact. The B16 minima vary with the union of selected experts.
+
+At b98136ade14 the attention agent's fenced shared reads and resident scores passed 8/8 exact comparisons, including 2039 rows from 32765. At 4096+2048 local attention fell from 5.001 to 3.649 ms. At 32768+2048 global attention fell from 87.22 to 18.494 ms (previous fast path 30.82). Initial 4096 rows local/global 7.083/10.753 ms. Include the opt-ins at 4ce944cb2a3 in whole-model testing.
+
+04fbf8f5b00 (0.018 device h) measured 553 short tokens at 0.010517 mean KL, 0.036619 p95 and 97.11% top-1. Matched 436 tokens 0.004853 / 0.018393 / 98.39%. B1/B16 diagnostic 32K 13.7964/71.7847 ms. The long comparison is queued.
+
+353e91d77b3 stopped in the Python shape check after 11 s. The pinned Shape binding accepts integer indices only. Convert it to a tuple before checking the final two dimensions. Estimate 0.01 h to fix and rerun with coalesced completion.

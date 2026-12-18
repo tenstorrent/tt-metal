@@ -13,7 +13,7 @@ def all_cores():
 
 
 def producers(workers, blocks, weights, high, low):
-    if blocks % 4 or tuple(weights.shape[-2:]) != (768, 32):
+    if blocks % 4 or tuple(weights.shape)[-2:] != (768, 32):
         raise ValueError("Projection requires complete 128-token waves and 768 input channels")
     if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT for t in (weights, high, low)):
         raise ValueError("Expected tiled BF16 projection inputs")
