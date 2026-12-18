@@ -199,3 +199,13 @@
   back without the chip-to-chip ethernet link (every open: TT_FATAL control_plane.cpp:1712 connected_eth_cores).
   Manual reset of our card only (TT_VISIBLE_DEVICES=0,1 tt-smi -r, under the devjob lock, nothing holding the
   devices), 90 s wait, open check OK. devjob.sh now opens the mesh after every reset and re-resets at most twice.
+- 13:45 decode accuracy harness (tests/acc_decode.py; teacher-forced on acc_text, full logits each step, KL/top-1
+  vs fp32 per bucket; prefill → decode handoff via the decoder's serving interface). B=1 at 095f4f927d2 (11:52Z),
+  all within bounds: free routing after a 128-token prefill KL mean 0.042 / p95 0.117 / top-1 95.1 % (assistant
+  0.0095 / 96.7 %); after 1024: 0.013 / 0.050 / 97.8 %; forced routing 0.0023–0.0035 (= host bfp8 emulation of the
+  device formats, 0.0021: decode is at its format floor). Handoff consistent (prefill-128 vs prefill-1024 on shared
+  positions KL 0.0003 over the first 64). **Two defects found, fixing before speed work:** (a) B=1 decode after any
+  prefill in the same process: KL 0.042 → 0.217 (deterministic; regression between 11:52Z and 12:59Z; decode-only
+  process fine; read-before-write suspect) — bisect on frozen snapshots; (b) B=32: QSA layer 3 wrong for 10 fixed
+  users {2,4,7,8,11,12,16,20,22,24} (5e-2 rel from step 1, inputs identical across slots) — with the QSA owner.
+  Not yet covered: positions > 2048 (QSA sparse path), traced decode.
