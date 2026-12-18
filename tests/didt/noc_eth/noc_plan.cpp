@@ -13,11 +13,11 @@
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <internal/ethernet_cores.hpp>
 #include <internal/mesh_device.hpp>
+#include <internal/noc_test_endpoints.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
-#include <tt-metalium/experimental/ethernet_cores.hpp>
-#include <tt-metalium/experimental/noc_test_endpoints.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -432,8 +432,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         .active_eth_riscs = hal.get_num_risc_processors(HalProgrammableCoreType::ACTIVE_ETH),
         .idle_eth_riscs = hal.get_num_risc_processors(HalProgrammableCoreType::IDLE_ETH),
     };
-    const experimental::ethernet::EthernetL1Range eth_range =
-        experimental::ethernet::get_common_unreserved_l1_range(mesh);
+    const internal::ethernet::EthernetL1Range eth_range = internal::ethernet::get_common_unreserved_l1_range(mesh);
     plan.blackhole_galaxy = GetNumAvailableDevices() == 32;  // the fixture runs on Blackhole only
 
     std::vector<std::shared_ptr<const Dest>> tensix_dests;
@@ -460,7 +459,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     for (const auto& coord : distributed::MeshCoordinateRange(mesh.shape())) {
         ChipPlan chip{.id = internal::get_device(mesh, coord)->id(), .coord = coord};
         std::vector<std::shared_ptr<const Dest>> chip_eth;
-        for (const auto& e : experimental::ethernet::get_ethernet_cores(mesh, coord)) {
+        for (const auto& e : internal::ethernet::get_ethernet_cores(mesh, coord)) {
             const char* mode = e.active ? "active" : "idle";
             if (!p.eth_channels || p.eth_channels->contains(e.channel)) {
                 chip.sources.push_back(

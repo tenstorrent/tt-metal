@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/noc_test_endpoints.hpp>
+#include <internal/noc_test_endpoints.hpp>
 
 #include <mutex>
 #include <set>
@@ -20,7 +20,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include <llrt/tt_cluster.hpp>
 
-namespace tt::tt_metal::experimental::noc_test {
+namespace tt::tt_metal::internal::noc_test {
 
 namespace {
 
@@ -247,4 +247,4 @@ void host_multicast_write(
     cluster.l1_barrier(chip, cores);
 }
 
-}  // namespace tt::tt_metal::experimental::noc_test
+}  // namespace tt::tt_metal::internal::noc_test

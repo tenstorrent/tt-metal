@@ -53,8 +53,8 @@
 #include <tt-metalium/experimental/operation_timeout.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/experimental/ethernet_cores.hpp>
-#include <tt-metalium/experimental/noc_test_endpoints.hpp>
+#include <internal/ethernet_cores.hpp>
+#include <internal/noc_test_endpoints.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/realtime_profiler.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -703,8 +703,7 @@ void device_module(nb::module_& m_device) {
         "ExperimentalGetEthernetCores",
         [](const MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
             std::vector<nb::dict> cores;
-            for (const auto& core :
-                 tt::tt_metal::experimental::ethernet::get_ethernet_cores(mesh_device, device_coord)) {
+            for (const auto& core : tt::tt_metal::internal::ethernet::get_ethernet_cores(mesh_device, device_coord)) {
                 nb::dict entry;
                 entry["logical"] = nb::cast(core.logical);
                 entry["virtual"] = nb::cast(core.virtual_core);
@@ -724,7 +723,7 @@ void device_module(nb::module_& m_device) {
     m_device.def(
         "ExperimentalGetEthernetL1Range",
         [](const MeshDevice& mesh_device) {
-            const auto range = tt::tt_metal::experimental::ethernet::get_common_unreserved_l1_range(mesh_device);
+            const auto range = tt::tt_metal::internal::ethernet::get_common_unreserved_l1_range(mesh_device);
             return std::make_pair(range.start, range.end);
         },
         nb::arg("mesh_device").noconvert(),
@@ -782,7 +781,7 @@ void device_module(nb::module_& m_device) {
         kernel coordinate), ``nocs`` (per NOC, whether to target it), ``index``, ``subchannel``, ``address`` and
         ``expected`` (ARC words a correct read returns). ``pcie``, ``arc`` and ``l2cpu`` take the test settings'
         values: 0 off, 1 on (fails with the reason when the kind cannot be tested safely), 2 on wherever it can be
-        (otherwise left out with a warning). See tt-metalium/experimental/noc_test_endpoints.hpp.
+        (otherwise left out with a warning). See tt_metal/api/internal/noc_test_endpoints.hpp.
     )doc");
 
     m_device.def(
@@ -794,7 +793,7 @@ void device_module(nb::module_& m_device) {
            uint64_t address,
            const std::vector<uint32_t>& words,
            uint8_t noc) {
-            tt::tt_metal::experimental::noc_test::host_multicast_write(
+            tt::tt_metal::internal::noc_test::host_multicast_write(
                 mesh_device, device_coord, logical_start, logical_end, address, words, noc);
         },
         nb::arg("mesh_device").noconvert(),
@@ -807,7 +806,7 @@ void device_module(nb::module_& m_device) {
         R"doc(
         NOC integrity test: multicasts ``words`` from the host into the Tensix cores ``logical_start`` to ``logical_end``
         of the chip at ``device_coord``, through its PCIe tile on NOC ``noc``, as firmware load does, and returns once the
-        writes have landed. See tt-metalium/experimental/noc_test_endpoints.hpp.
+        writes have landed. See tt_metal/api/internal/noc_test_endpoints.hpp.
     )doc");
 
     constexpr std::string_view synchronize_device_doc = R"doc(
