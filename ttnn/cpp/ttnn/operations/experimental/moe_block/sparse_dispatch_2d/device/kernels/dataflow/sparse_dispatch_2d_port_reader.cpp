@@ -141,14 +141,11 @@ struct RowBatch {
     }
     // read the row at `slot` of xbuf into the next page, with the entry words (may reserve, may push a full group)
     template <typename OUT>
-    FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1) {
+    FORCE_INLINE void put(const OUT& out, uint32_t slot, uint32_t w0, uint32_t w1, bool local) {
         open_group();
-        if (staged && (w0 & lay::kStaged)) {
+        if (is_encoded(slot)) {
             for (uint32_t p = 0; p < pieces; ++p) {
-                noc_async_read(
-                    packet_address(base, slot, (w0 & lay::kLocalEncoded) != 0, p),
-                    rows_w + filled * row_bytes + p * wire,
-                    wire);
+                noc_async_read(packet_address(base, slot, local, p), rows_w + filled * row_bytes + p * wire, wire);
             }
         } else {
             noc_async_read(out.get_noc_addr(slot), rows_w + filled * row_bytes, row_bytes);
@@ -230,8 +227,7 @@ void read(const ReaderArgs& args) {
         const uint32_t h = own.hops(own_t, m, order);
         if (h) {
             const uint32_t slot = me * S + own_t;
-            const uint32_t source = own_t >= prefix ? lay::kStaged | lay::kLocalEncoded : 0;
-            batch.put(out, slot, lay::entry_word0(slot, h, order) | source, m);
+            batch.put(out, slot, lay::entry_word0(slot, h, order), m, true);
         }
     }
     batch.put_end(0);
@@ -251,7 +247,7 @@ void read(const ReaderArgs& args) {
                 if (word0 & END) {
                     end_in[k] = static_cast<int32_t>(lay::kPhase.get(word0));
                 } else {
-                    batch.put(out, lay::kSlot.get(word0), word0, word1);
+                    batch.put(out, lay::kSlot.get(word0), word0, word1, false);
                 }
                 did = true;
                 if (k == 0 && end_out < turn && end_in[0] < end_out) {

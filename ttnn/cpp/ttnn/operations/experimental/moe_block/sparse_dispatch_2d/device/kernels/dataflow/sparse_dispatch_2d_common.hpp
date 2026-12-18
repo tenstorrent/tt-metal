@@ -12,7 +12,7 @@
 //   wrap_x, wrap_y             0 / 1: the axis is a ring
 // The two compact ring tables precede the tensor accessors in the positional arguments.
 //
-// Manifest entries are 16 bytes: word 0 = slot, hops left, order, L1 flags (or END and phase), word 1 = the
+// Manifest entries are 16 bytes: word 0 = slot, hops left, order (or END and phase), word 1 = the
 // destination mask (sparse_dispatch_2d_layout.hpp has the fields). A port core's semaphore words (`words`, 16 B apart):
 // the rings' three entry counters, then the neighbour fence's ready word.
 
@@ -44,11 +44,17 @@ constexpr uint32_t pieces = get_named_compile_time_arg_val(sparse_dispatch_2d_na
 constexpr uint32_t groups = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kGroupsPerPiece);
 constexpr uint32_t piece_size = groups * codec::kGroupBytes;
 constexpr uint32_t wire = codec::wire_bytes(groups);
+constexpr uint32_t piece_tiles = codec::tiles(groups);
+constexpr uint32_t landing_stride = piece_tiles * codec::kBfpTile;
+constexpr uint32_t raw_stride = piece_tiles * codec::kTileBytes;
 constexpr uint32_t worker_pages = enc_rows * R * C;
 constexpr uint32_t worker_x = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerX);
 constexpr uint32_t worker_y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerY);
 static_assert(
     prefix > 0 && enc_rows <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
+
+// Every hop uses the same split between direct DRAM rows and staged BFP8 rows.
+constexpr bool is_encoded(uint32_t slot) { return staged && slot % S >= prefix; }
 
 constexpr uint32_t relay_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelaySem);
 constexpr uint32_t relay_read_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelayReadSem);
@@ -67,13 +73,12 @@ FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, u
     const uint32_t worker = t % relay::kWorkers;
     const uint32_t x = relay::x(worker);
     const uint32_t wave = t / relay::kWorkers;
-    const uint32_t page = local ? wave : (slot / S) * enc_rows + wave;
-    const uint32_t offset = local ? worker_pages * pieces * codec::kPage + codec::kTileBytes : 0;
-    const uint32_t stride = local ? codec::kRawPage : codec::kPage;
+    // Owner pages immediately follow the landing pages in the same arena.
+    const uint32_t page = (local ? worker_pages : (slot / S) * enc_rows) + wave;
     return get_noc_addr(
         worker_x + relay::virtual_x_offset(x),
         worker_y + relay::y(worker),
-        base + offset + (page * pieces + piece) * stride + codec::kOffset);
+        base + (page * pieces + piece) * landing_stride);
 }
 // The mesh launches a single merged program with the same semaphore offsets on every chip.
 FORCE_INLINE uint64_t relay_counter() { return get_noc_addr(worker_x, worker_y, get_semaphore(relay_sem)); }
@@ -85,8 +90,9 @@ FORCE_INLINE uint32_t poll_counter() {
 }
 
 // Each packet arrives through four independently ordered 16-byte NoC streams.
-// The high halfwords in the last vector are zero on every valid packet.
-constexpr uint32_t kEmptyWord = 0xffffffffu;
+// The final bytes are BFP8_b mantissas. The packer always encodes zero
+// magnitude with a clear sign, so 0x80 cannot occur in a complete packet.
+constexpr uint32_t kEmptyWord = 0x80808080u;
 FORCE_INLINE volatile tt_l1_ptr uint32_t* last_words(uint32_t src) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + wire - 64 + 12);
 }

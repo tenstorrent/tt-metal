@@ -10,14 +10,12 @@
 """
 
 import sys
-from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.moe_block_op_checks import check_dispatch_landing
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sparse_dispatch_2d_inputs as inputs  # noqa: E402
@@ -108,27 +106,20 @@ def _dispatch_and_check(mesh_device, resources, arena, width, *, cache_hit=False
     rows, x, words = _inputs(
         mesh_device, resources, width, seed=99 if cache_hit else 1234, single_link=cache_hit and arena is not None
     )
-    if cache_hit:
-        # A stride of five changes which workers fall back on successive 64-row waves.
-        bits = x.view(torch.int16)
-        bits[..., ::5, 0] = 0x3200  # Collides with the code for +0.
-        bits[..., 1::5, -1] = -1  # NaN payload must survive bit for bit.
-
-    # Make worker 0 of every potential owner wave send a known encoded row
-    # from chip 0 to chip 1. A row of positive zeros must arrive encoded.
-    probe = arena is not None and ttnn.device.is_blackhole() and tuple(mesh_device.shape) == (8, 4)
-    if probe:
-        # At 10K the three waves must start at row 128, even in 1280 KiB.
-        selected = 128 if rows == 320 else slice(rows % 64, rows, 64)
-        x[0, 0, 0, selected, :] = 0
-        probe_route = words[0].reshape(rows, 2)
-        probe_route[selected, 0] = 1 << 1
-        probe_route[selected, 1] = 0
+    expert_bfp8 = arena is not None and ttnn.device.is_blackhole()
+    if expert_bfp8:
+        # Restrict owner rows to values exact under any shared exponent in
+        # the group. This isolates routing and page addressing from rounding.
+        gen = torch.Generator().manual_seed(99 if cache_hit else 1234)
+        for chip, shard in enumerate(x):
+            shard[..., chip * rows : (chip + 1) * rows, :].random_(-127, 128, generator=gen)
+    elif cache_hit:
+        # Standalone dispatch must preserve all BF16 bits, including NaN payloads.
+        x.view(torch.int16)[..., 1::5, -1] = -1
 
     xbuf = _to_mesh(x, mesh_device, ttnn.bfloat16)
     route = _to_mesh(words, mesh_device, ttnn.uint32)
-    with check_dispatch_landing(mesh_device, arena, expected_word=0) if probe else nullcontext():
-        out = ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, arena=arena)
+    out = ttnn.experimental.moe_block.sparse_dispatch_2d(xbuf, route, resources, arena=arena, expert_bfp8=expert_bfp8)
     inputs.assert_dispatched(_from_mesh(out, tuple(mesh_device.shape)), x, words, rows)
     return xbuf, route
 
@@ -148,10 +139,10 @@ def _cases():
         yield _case("wide", 12352, raw=6144)
         return
 
-    # Two 2048-wide rows fit in a packet. A range failure at width 6144 restores two raw packets.
-    yield _case("paired-scatter-5k-scatter-fallback", 10304, raw=2048, arena=(5120, 6144))
+    # The 5,120 and 7,168 widths end each piece with half a tile.
+    yield _case("paired-scatter-5k-6k", 10304, raw=2048, arena=(5120, 6144))
     yield _case("wide-scatter-7k", 14400, raw=6144, arena=(7168,))
-    # Two packets even when encoded. On Galaxy this also requires compact FIFOs.
+    # Two packets even when encoded, with the production GLM payload.
     yield _case("split", 6208, arena=(6144,), chunk=10240 if _MESH == (8, 4) else CHUNK)
 
 

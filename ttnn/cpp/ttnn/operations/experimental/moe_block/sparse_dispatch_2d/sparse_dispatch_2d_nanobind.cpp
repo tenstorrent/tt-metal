@@ -36,13 +36,15 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
 
             The block's L1 plan caps the group size. Wide rows on an 8x4 torus can use smaller groups.
             Packet count follows row width and fabric payload. With a suitable Blackhole L1 arena,
-            workers losslessly encode eligible BF16 rows. Out-of-range rows travel at full width.
+            workers can pack rows with the routed expert's native BFP8 rounding.
             Manifest batches range from 8 to 96 entries depending on row width, row count and available arena.
 
             Keyword Args:
                 arena: the block's L1 arena, height-sharded over the worker grid. Dispatch uses its first
                     bytes on each port core and, when encoding, scratch space on 64 additional workers.
                     Without an arena the ports use static CBs and send raw rows.
+                expert_bfp8: enable only for a downstream BFP8 expert injector. Received
+                    rows may be quantized and cannot be consumed as exact BF16 activations.
 
             Returns:
                 xbuf.
@@ -52,7 +54,8 @@ void bind_sparse_dispatch_2d(nb::module_& mod) {
         nb::arg("route").noconvert(),
         nb::arg("resources"),
         nb::kw_only(),
-        nb::arg("arena") = nb::none());
+        nb::arg("arena") = nb::none(),
+        nb::arg("expert_bfp8") = false);
 
     mod.def(
         "sparse_dispatch_2d_wiring",

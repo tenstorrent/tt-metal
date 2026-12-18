@@ -14,7 +14,7 @@ void kernel_main() {
     constexpr uint32_t cb_queue = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kQueueCb);
     constexpr uint32_t cb_encoded = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kEncodedCb);
     constexpr uint32_t cb_output = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kOutputCb);
-    constexpr uint32_t incoming_tiles = worker_pages * pieces * kIncomingTiles;
+    constexpr uint32_t incoming_tiles = worker_pages * pieces * piece_tiles;
     constexpr auto out_args = TensorAccessorArgs<accessor_offset>();
 
     moe_block_args::load();
@@ -26,7 +26,7 @@ void kernel_main() {
 
     // Reserve the indexed landing area once. The queue signals readiness per page.
     cb_reserve_back(cb_incoming, incoming_tiles);
-    const uint32_t base = get_write_ptr(cb_incoming) + kOffset;
+    const uint32_t base = get_write_ptr(cb_incoming);
     // Unreceived pages occupy the front. Each completed page moves to the
     // back, where we consume it in submission order without rereading popped commands.
     uint32_t page_order[worker_pages];
@@ -34,7 +34,7 @@ void kernel_main() {
     for (uint32_t j = 0; j < worker_pages; j++) {
         page_order[j] = j;
         for (uint32_t part = 0; part < pieces; ++part) {
-            auto p = last_words(base + (j * pieces + part) * kPage);
+            auto p = last_words(base + (j * pieces + part) * landing_stride);
             for (uint32_t i = 0; i < 16; i += 4) {
                 p[i] = kEmptyWord;
             }
@@ -45,20 +45,7 @@ void kernel_main() {
     noc_async_atomic_barrier();
 
     const auto publish = [&](uint32_t i) {
-        // Ports read the encoded pages in place. Publish a wave only once all
-        // pieces have a range flag in the last high halfword.
-        cb_wait_front(cb_encoded, (i + 1) * pieces * kRawTiles);
-        invalidate_l1_cache();
-        for (uint32_t part = 0; part < pieces; ++part) {
-            auto flags = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                get_read_ptr(cb_encoded) + (i * pieces + part) * kRawPage + kTileBytes + wire);
-            uint32_t invalid = 0;
-#pragma GCC unroll 8
-            for (uint32_t j = 0; j < 32; j++) {
-                invalid |= flags[j] & 0xffff0000u;
-            }
-            flags[31] = (flags[31] & 0xffffu) | invalid;
-        }
+        cb_wait_front(cb_encoded, (i + 1) * pieces * piece_tiles);
         noc_semaphore_inc(wave_counter(i), 1);
     };
 
@@ -67,13 +54,13 @@ void kernel_main() {
     for (uint32_t i = 0; i < enc_rows; i++) {
         const uint32_t slot = home * S + sparse_dispatch::prefix + first + relay::kWorkers * i;
         for (uint32_t part = 0; part < pieces; ++part) {
-            cb_reserve_back(cb_input, kRawTiles);
+            cb_reserve_back(cb_input, piece_tiles);
             noc_async_read(out.get_noc_addr(slot, part * piece_size), get_write_ptr(cb_input), piece_size);
             if (i != 0 && part == 0) {
                 publish(i - 1);
             }
             noc_async_read_barrier();
-            cb_push_back(cb_input, kRawTiles);
+            cb_push_back(cb_input, piece_tiles);
         }
     }
     publish(enc_rows - 1);
@@ -90,13 +77,13 @@ void kernel_main() {
             (page / enc_rows) * S + sparse_dispatch::prefix + first + relay::kWorkers * (page % enc_rows);
         for (uint32_t part = 0; part < pieces; ++part) {
             noc_async_write(
-                get_read_ptr(cb_output) + part * kRawPage,
+                get_read_ptr(cb_output) + part * raw_stride,
                 out.get_noc_addr(slot, part * piece_size, dir),
                 piece_size,
                 dir);
         }
         noc_async_writes_flushed(dir);
-        cb_pop_front(cb_output, kRawTiles * pieces);
+        cb_pop_front(cb_output, piece_tiles * pieces);
     };
     bool drained = false;
     for (;;) {
@@ -108,7 +95,7 @@ void kernel_main() {
             const uint32_t page = page_order[pos];
             bool complete = true;
             for (uint32_t part = 0; part < pieces; ++part) {
-                complete &= complete_piece(base + (page * pieces + part) * kPage);
+                complete &= complete_piece(base + (page * pieces + part) * landing_stride);
             }
             if (complete) {
                 push(page);
@@ -118,7 +105,7 @@ void kernel_main() {
                 ++pos;
             }
         }
-        while (next_output > pending && cb_pages_available_at_front(cb_output, kRawTiles * pieces)) {
+        while (next_output > pending && cb_pages_available_at_front(cb_output, piece_tiles * pieces)) {
             write_next();
         }
         // Include a final scan after all incoming delivery fences.
@@ -129,7 +116,7 @@ void kernel_main() {
     }
     push(worker_pages);
     while (next_output > pending) {
-        cb_wait_front(cb_output, kRawTiles * pieces);
+        cb_wait_front(cb_output, piece_tiles * pieces);
         write_next();
     }
     noc_async_write_barrier(dir);

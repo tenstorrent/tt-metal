@@ -162,13 +162,17 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         batch.manifest = kDefaultBatch;
         sizes = size_for(batch);
     }
-    const auto geometry = pieces ? wire::plan(N, S, pieces, space > sizes.args ? space - sizes.args : 0) : wire::Plan{};
+    const auto geometry =
+        pieces ? wire::plan(N, S, encoded, space > sizes.args ? space - sizes.args : 0) : wire::Plan{};
 
     // The same sender can carry raw rows when the encoding or placement does not fit.
     const auto worker_core = [](uint32_t i) {
         return CoreCoord{relay::kOriginX + relay::x(i), relay::kOriginY + relay::y(i)};
     };
     const auto raw_reason = [&]() -> const char* {
+        if (!args.expert_bfp8) {
+            return "exact BF16 required";
+        }
         if (!arena_buf) {
             return "no arena";
         }
@@ -209,7 +213,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         tt::LogOp,
         "sparse_dispatch_2d: {} ({}), rows/chip={}, row={} B, payload={} B, arena/core={} B, waves={}",
         codec ? "codec" : "raw",
-        codec ? "lossless BF16" : raw_reason,
+        codec ? "expert BFP8" : raw_reason,
         S,
         row_bytes,
         payload,
@@ -333,20 +337,17 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
             // Give workers the same arena base as the ports. Encoded pages and
             // incoming slots stay live until all port readers have finished.
             uint32_t offset = 0;
-            const auto add = [&](uint8_t id,
-                                 uint32_t len,
-                                 uint32_t page = wire::kTileBytes,
-                                 tt::DataFormat format = tt::DataFormat::UInt16) {
+            const auto add = [&](uint8_t id, uint32_t len, uint32_t page, tt::DataFormat format) {
                 auto b = cb(id, len, format, workers, page);
                 b.buffer = arena_buf;
                 b.address_offset = offset;
                 offset += len;
                 desc.cbs.push_back(std::move(b));
             };
-            add(CB_INCOMING, geometry.pages() * pieces * wire::kPage);
-            add(CB_ENCODED, geometry.waves * pieces * wire::kRawPage);
-            add(CB_INPUT, geometry.input_depth() * wire::kRawPage);
-            add(CB_OUTPUT, geometry.output_depth() * wire::kRawPage);
+            add(CB_INCOMING, geometry.incoming_bytes(), wire::kBfpTile, tt::DataFormat::Bfp8_b);
+            add(CB_ENCODED, geometry.encoded_bytes(), wire::kBfpTile, tt::DataFormat::Bfp8_b);
+            add(CB_INPUT, geometry.input_bytes(), wire::kTileBytes, tt::DataFormat::Float16_b);
+            add(CB_OUTPUT, geometry.output_bytes(), wire::kTileBytes, tt::DataFormat::Float16_b);
             add(CB_QUEUE, geometry.queue_bytes(), wire::kCommandBytes, tt::DataFormat::UInt32);
             TT_FATAL(offset == geometry.scratch_bytes(), "Inconsistent dispatch worker scratch size");
             add(CB_ARGS, sizes.args, sizes.args, tt::DataFormat::UInt32);
