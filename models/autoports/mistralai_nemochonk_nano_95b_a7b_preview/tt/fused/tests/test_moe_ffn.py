@@ -212,13 +212,14 @@ def main():
         z_f = csr(g @ w.w1s.double().T) @ w.w2s.double().T + rn_f @ w.up.double().T
 
         # act2 landing on the relay core: shared hidden | pad | rn slice (this chip's)
-        L2 = land.t[f"moe_act2_{TP}"][0]
-        a2 = tiles_to_rows(landing_shard(mesh, L2, lay["relay"], 0), B, m1.K2 * 32, p.R, p.RT).double()
-        KS, P_, S = m1.KS, m1.P, m1.S
-        print(f"RES act2 chip0 shared hidden vs model: pcc {pcc(a2[:, :KS * 32], hq[:, :KS * 32]):.6f} gain "
-              f"{gain(a2[:, :KS * 32], hq[:, :KS * 32]):.5f}; pad max {float(a2[:, KS * 32:(KS + P_) * 32].abs().max()):.3g}; "
-              f"rn vs model: pcc {pcc(a2[active][:, (KS + P_) * 32:], rn_qr[active][:, :S * 32]):.6f} gain "
-              f"{gain(a2[active][:, (KS + P_) * 32:], rn_qr[active][:, :S * 32]):.5f}", flush=True)
+        if f"moe_act2_{TP}" in land.t:  # resident landings only (NCF_LANDINGS=resident); program landings are not read
+            L2 = land.t[f"moe_act2_{TP}"][0]
+            a2 = tiles_to_rows(landing_shard(mesh, L2, lay["relay"], 0), B, m1.K2 * 32, p.R, p.RT).double()
+            KS, P_, S = m1.KS, m1.P, m1.S
+            print(f"RES act2 chip0 shared hidden vs model: pcc {pcc(a2[:, :KS * 32], hq[:, :KS * 32]):.6f} gain "
+                  f"{gain(a2[:, :KS * 32], hq[:, :KS * 32]):.5f}; pad max {float(a2[:, KS * 32:(KS + P_) * 32].abs().max()):.3g}; "
+                  f"rn vs model: pcc {pcc(a2[active][:, (KS + P_) * 32:], rn_qr[active][:, :S * 32]):.6f} gain "
+                  f"{gain(a2[active][:, (KS + P_) * 32:], rn_qr[active][:, :S * 32]):.5f}", flush=True)
         ok_all = True
         for chip in range(TP):
             zd = read_z(state, 1, chip).double()
