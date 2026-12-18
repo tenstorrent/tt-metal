@@ -12,6 +12,7 @@
 #include "device/config/matmul_program_config_types.hpp"
 #include <tt-metalium/experimental/distributed_tensor/topology/tensor_topology.hpp>
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
@@ -410,6 +411,65 @@ static bool auto_config_reads_nd_dram_b(
         matmul_struct));
 }
 
+// Matmul walks an interleaved TILE operand's tiles on the default tile grid of its logical shape and takes its
+// tile counts from the padded shape. An operand whose padded shape has whole tiles past that grid (e.g. from
+// tilize_with_val_padding) is returned rebuilt on it; nullopt means the operand can be used as is.
+static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(
+    const ttnn::Tensor& tensor, const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id) {
+    // The rebuild goes through the default-tile tilize, so a tiny-tile operand stays as it is.
+    if (tensor.layout() != Layout::TILE || tensor.storage_type() != StorageType::DEVICE || tensor.is_sharded() ||
+        tensor.tensor_spec().tile().get_height() != tt::constants::TILE_HEIGHT ||
+        tensor.tensor_spec().tile().get_width() != tt::constants::TILE_WIDTH) {
+        return std::nullopt;
+    }
+    const auto& logical = tensor.logical_shape();
+    const auto& padded = tensor.padded_shape();
+    const auto& tile = tensor.tensor_spec().tile();
+    const auto within_one_tile = [&] {
+        if (logical.rank() < 2 || padded.rank() != logical.rank() || padded[-1] - logical[-1] >= tile.get_width() ||
+            padded[-2] - logical[-2] >= tile.get_height()) {
+            return false;
+        }
+        for (int i = 0; i < static_cast<int>(logical.rank()) - 2; ++i) {
+            if (padded[i] != logical[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (within_one_tile()) {
+        return std::nullopt;
+    }
+    const auto default_padded_shape =
+        tt::tt_metal::TensorSpec(
+            tensor.logical_shape(),
+            tt::tt_metal::TensorLayout(tensor.dtype(), tensor.tensor_spec().page_config(), MemoryConfig{}))
+            .padded_shape();
+    if (tensor.padded_shape() == default_padded_shape) {
+        return std::nullopt;
+    }
+    // The rebuild folds dims 0..rank-4 into one batch, which only keeps the logical batches in order when the dims
+    // between the first and the last four are unpadded.
+    for (int i = 1; i + 4 <= static_cast<int>(logical.rank()); ++i) {
+        TT_FATAL(
+            padded[i] == logical[i],
+            "matmul: an operand padded in batch dim {} (padded shape {}, logical shape {}) is not supported; only the "
+            "first batch dim and the last three dims may carry whole padding tiles at rank > 4",
+            i,
+            padded,
+            logical);
+    }
+    // The rebuild's kernels run on the matmul's sub-device.
+    std::optional<tt::tt_metal::CoreRangeSet> sub_core_grid;
+    if (sub_device_id.has_value()) {
+        auto* device = tensor.device();
+        TT_FATAL(device != nullptr, "matmul: rebuilding an operand requires an allocated device tensor");
+        sub_core_grid = device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *sub_device_id);
+    }
+    return ttnn::reshape(
+        tensor, tensor.logical_shape(), std::nullopt, std::nullopt, ttnn::TileReshapeMapMode::CACHE, sub_core_grid);
+}
+
 static ttnn::Tensor bound_matmul(
     const ttnn::Tensor& input_tensor_a,
     const ttnn::Tensor& input_tensor_b,
@@ -423,6 +483,20 @@ static ttnn::Tensor bound_matmul(
             "ttnn.matmul: Both arguments to matmul need to be at least 1D, but got shapes {} and {}",
             input_tensor_a.logical_shape(),
             input_tensor_b.logical_shape());
+    }
+
+    {
+        const auto a = rebuilt_on_default_tile_grid(input_tensor_a, parameters.sub_device_id);
+        const auto b = rebuilt_on_default_tile_grid(input_tensor_b, parameters.sub_device_id);
+        const auto c = bias.has_value() ? rebuilt_on_default_tile_grid(*bias, parameters.sub_device_id) : std::nullopt;
+        if (a.has_value() || b.has_value() || c.has_value()) {
+            return bound_matmul(
+                a.value_or(input_tensor_a),
+                b.value_or(input_tensor_b),
+                c.has_value() ? std::optional<const Tensor>(*c) : bias,
+                parameters,
+                optional_output_tensor);
+        }
     }
 
     // Auto-generated program configs read a sharded operand's 2D shard spec, which an ND shard spec
