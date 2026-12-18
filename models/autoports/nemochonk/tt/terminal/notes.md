@@ -162,3 +162,36 @@ Maximum KL was 0.0004077 on the same subset. All 24 top tokens matched
 and replay was identical. The marginal B1 saving over mixed precision
 was 45.607 µs. This isolated subset does not establish the end-to-end
 precision choice.
+
+### Parallel sharded readout experiment
+
+Estimate at 12:28 UTC 0.16 agent h. The B16 BFP8_B projection took
+654.5 µs in 1797567374. Independent input weights bound it at 417.792 µs.
+Serial readout computes 16 independent BF16 mixes and normalizations on
+one worker. Its scratch buffer supplies 32 × 96 KiB to the projection
+workers, about 73 µs even with a full 32-byte port at 1.35 GHz. B1
+measured 507.7 µs, giving a target of 90–160 µs saved on B16.
+
+The experiment assigns each row its own readout core. Each worker
+normalizes one row with the unchanged arithmetic, writes one stripe
+per active group member and signals the leader after all writes finish.
+The 16 stripes each hold 6,144 bytes. The projection workers gather
+them into the same tiny-tile layout as before. The leader also
+materializes the original diagnostic scratch. This adds 6 KiB of static
+CB storage, no new persistent allocation, and no changes to output
+precision, reduction order, sampling or prompt execution.
+
+At 12:31 UTC the probe took 0.05 agent h. A CPU-only C++ mock ran
+the new prepare and projection read kernels with unique input bytes,
+simulated synchronous NoC transfers and all 32 projection readers.
+Both the leader scratch and every receiver matched the conventional
+transpose for B2, B4, B8 and B16. The mock checks address and layout
+arithmetic. Device validation must still check compute and synchronization.
+The latest resident B16 baseline at 1797596915 measured 679.41 µs for
+the head and 187.97 µs for the sampler.
+
+Run `tt.terminal.check_sharded --parallel-readout --head-precision bfp8
+--goldens "$short" --batches 2 4 8 16`. This keeps the existing
+contiguous comparison and checks every BF16 readout value and FP32
+logit by integer bit pattern against the serial sharded program, on
+both embedded tokens and saved layer-70 residuals.

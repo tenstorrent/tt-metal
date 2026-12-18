@@ -1,4 +1,4 @@
-Current item: Adopt larger B16 stripe cache and vary the B1 shared projection release | Started 2026-12-18T12:30:23Z | Next: Verify 4096 tracing and mixed host sampling by default | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Fit the independent 4096-row profiling traces, test parallel vocabulary readout | Started 2026-12-18T12:31:58Z | Next: Validate long sparse selection in the full prompt program | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -707,3 +707,9 @@ Run SWE short together with eight-user solver geometry 131072 context, 524288 re
 12:30 UTC. 1797596915 07338bcae5 B16 cache level 4 all 716800 IDs match 1797590741. Feedback 4096/32768 23.8602/25.0173 ms 64.847/64.946%, gains 0.295/0.279 ms vs 0.37 expected. Forward on repeated seeded rows 19.526/20.418 ms. Adopt the larger cache on striped B16 reuse schedules. HTTP probes next.
 
 B1 gate priority estimate 0.09 h. The original 1797593620 timeline showed gate weights ending 25.3 µs, latent 30.0, shared projection 53.7 vs 15.36 µs gate+latent and 49.15 µs total initial DRAM. Launch one or two of four shared reads per bank with the gate to recover up to 4.6 µs at the likely cost of later routing. Test every singleton, paired release and full competition against baseline. Reject if expert stalls dominate.
+
+12:32 UTC. 1797597010 T4096 opt-in fused prompt ran two 128 trials (58.67 and 59.22 ms) and two 4096 trials (567.76 and 568.48 ms). Not validated. Extra synchronized profiling trace failed TRACE buffer allocation at 4096 (245760 needed vs 231424 free per bank at that time) and wrapper invoked reset after TT_FATAL. Ordinary capture took 74162176 B of 96010240 with 926590976 B free for tensors. Retest with a 144 MB profile budget and 589824 KV slots, estimate 0.05 h. The production capture does not retain the extra stage tracers.
+
+1797596915 B16 head 679 µs vs 418 floor. Estimate 0.16 h. Distribute BF16 readout over 16 workers with a parallel gather into projection inputs. Expected 90–160 µs saved if the 32 consumers avoid serialization through the one common 96 KiB source. Require exact normalized scratch and FP32 logits.
+
+1797596828 delayed multicast 65536 + overlapped loader 32.48/44.21 µs at P524288/1048064; 1797596872 adaptive compaction and screening bands + detached multicast 32768 31.20/42.07. Proceed to length 1024 with actual residual and cache checks and the eight recorded P262144 replays. Estimate 0.065 h.

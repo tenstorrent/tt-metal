@@ -43,7 +43,7 @@ class _Readout:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def program(self, res, x, peers, batch, rows, offset, metadata, boundary):
+    def program(self, res, x, peers, batch, rows, offset, metadata, boundary, helpers, stripes):
         cb = self._cb
         mode = 2 if metadata is not None else int(offset is not None)
         source = metadata.buffer_address() if metadata is not None else offset or 0
@@ -51,8 +51,9 @@ class _Readout:
         if boundary is not None:
             mode = 3
             workers = boundary.rows[:batch]
+        local_batch = 1 if helpers else batch
         cbs = [
-            cb(3, batch * 9 * 2048, tensor=None if mode else res),
+            cb(3, local_batch * 9 * 2048, tensor=None if mode else res),
             cb(5, 3 * 2048),
             cb(6, 2048),
             cb(7, 3 * 2048),
@@ -61,8 +62,28 @@ class _Readout:
             cb(10, 3 * 2048, tensor=x if batch == 1 else None),
             cb(11, 3 * 4096, ttnn.float32),
         ]
+        if helpers:
+            readout_rt = ttnn.RuntimeArgs()
+            prepare_rt = ttnn.RuntimeArgs()
+            for row, c in enumerate(helpers):
+                readout_rt[c.x][c.y] = self.scalars
+                prepare_rt[c.x][c.y] = [
+                    self.gamma.buffer_address(),
+                    x.buffer_address(),
+                    res.buffer_address(),
+                    workers[row],
+                    row,
+                    *stripes,
+                    *peers,
+                ]
+        else:
+            readout_rt = args(self.core, self.scalars)
+            prepare_rt = args(
+                self.core,
+                [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), source, *workers],
+            )
         prepare = ttnn.KernelDescriptor(
-            kernel_source=str(HERE / "prepare.cpp"),
+            kernel_source=str(HERE / ("prepare_parallel.cpp" if helpers else "prepare.cpp")),
             core_ranges=self.cores,
             compile_time_args=[
                 len(peers),
@@ -71,23 +92,36 @@ class _Readout:
                 mode,
                 *ttnn.TensorAccessorArgs(self.gamma).get_compile_time_args(),
             ],
-            runtime_args=args(
-                self.core,
-                [self.gamma.buffer_address(), x.buffer_address(), *peers, res.buffer_address(), source, *workers],
-            ),
+            runtime_args=prepare_rt,
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1),
         )
         readout = ttnn.KernelDescriptor(
             kernel_source=str(HERE / "readout.cpp"),
             core_ranges=self.cores,
-            compile_time_args=[batch],
-            runtime_args=args(self.core, self.scalars),
+            compile_time_args=[local_batch],
+            runtime_args=readout_rt,
             config=compute(),
         )
         return cbs, [prepare, readout]
 
 
 class Head(stream._BankStreamOp):
+    parallel_readout = False
+
+    def _helpers(self, batch):
+        # Keep the scratch owner first and the projection reader placement
+        # unchanged. Prefer the residual owners when free.
+        from ..batch.wide import placement
+
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        busy = {(c.x, c.y) for c, *_ in self.assignments}
+        choices = dict.fromkeys(
+            [*placement(self.mesh_device, batch), *((x, y) for y in range(grid.y) for x in range(grid.x))]
+        )
+        cores = [ttnn.CoreCoord(*xy) for xy in choices if xy not in busy][:batch]
+        assert len(cores) == batch and (cores[0].x, cores[0].y) == ring.BOUNDARY_CORE
+        return cores
+
     def __init__(self, mesh, ckpt, readers=4, *, precision="bf16"):
         if tuple(mesh.shape) != (1, 4):
             raise ValueError("Expected TP4 ring")
@@ -166,7 +200,19 @@ class Head(stream._BankStreamOp):
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
-        cbs, readout = self.readout.program(res, x, self.peers, batch, rows, offset, metadata, boundary)
+        helpers = self._helpers(batch) if self.parallel_readout and boundary is not None and batch > 1 else []
+        stripes = coords(self.mesh_device, helpers)
+        reader = copy(self.readout)
+        if helpers:
+            reader.cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in helpers])
+        cbs, readout = reader.program(res, x, self.peers, batch, rows, offset, metadata, boundary, helpers, stripes)
+        participants = self.cores.merge(reader.cores)
+        if helpers:
+            # One descriptor over the entire program places the stripe at
+            # the same L1 address on every sender, owner and reader.
+            shared = copy(reader)
+            shared.cores = participants
+            cbs.insert(0, shared._cb(12, 6144))
         # Each precision has its own disjoint CB formats and compile-time
         # block counts. Preserve the global placement and virtual channels.
         kernels = []
@@ -174,15 +220,15 @@ class Head(stream._BankStreamOp):
         for cols, bfp8 in groups_by_format:
             group = copy(self)
             group._keep(lambda _, r: (self.stripes[r].columns, self.stripes[r].bfp8) == (cols, bfp8))
-            buffers, workers = group._projection(x, logits, rows, groups, cols, bfp8)
+            buffers, workers = group._projection(x, logits, rows, groups, cols, bfp8, stripes)
             cbs.extend(buffers)
             kernels.extend(workers)
-        sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, self.cores.merge(self.readout.cores), 0)
+        sem = ttnn.SemaphoreDescriptor(1, ttnn.CoreType.WORKER, participants, 0)
         program = ttnn.ProgramDescriptor(kernels=[*kernels, *readout], semaphores=[sem], cbs=cbs)
         tensors = [res, *self.weights, self.readout.gamma, x, *([] if metadata is None else [metadata]), logits]
         return lambda: ttnn.generic_op(tensors, program), logits, x
 
-    def _projection(self, x, logits, rows, groups, cols, bfp8):
+    def _projection(self, x, logits, rows, groups, cols, bfp8, stripes):
         read_rt = ttnn.RuntimeArgs()
         write_rt = ttnn.RuntimeArgs()
         for core, bank, r, vc in self.assignments:
@@ -192,6 +238,7 @@ class Head(stream._BankStreamOp):
                 x.buffer_address(),
                 *self.readout.xy,
                 bank * 256 + self.stripes[r].start,
+                *stripes,
             ]
 
         # Four 32-tile windows leave room for the persistent batched residuals.
@@ -222,6 +269,7 @@ class Head(stream._BankStreamOp):
             core_ranges=self.cores,
             compile_time_args=[cols, groups, rows, *ttnn.TensorAccessorArgs(logits).get_compile_time_args()],
             runtime_args=write_rt,
+            defines=[("STRIPED_READOUT", "1")] if stripes else [],
             config=ttnn.WriterConfigDescriptor(),
         )
         project = ttnn.KernelDescriptor(
