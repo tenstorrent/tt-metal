@@ -82,8 +82,14 @@ def _alloc(mesh, shape, dtype, layout):
     return ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, mesh, ttnn.DRAM_MEMORY_CONFIG)
 
 
+def _listw(lists) -> int:
+    """Per-core runtime-arg list width. Passed as the named compile-time arg LISTW so it is part of the program
+    hash: tt-metal rejects a cached program whose per-core runtime-arg count changes (#61385)."""
+    return max(1, max(len(x) for x in lists))
+
+
 def _per_core_lists(lists, cores):
-    width = max(1, max(len(x) for x in lists))
+    width = _listw(lists)
     table = {(c.x, c.y): [len(lst)] + lst + [0] * (width - len(lst)) for c, lst in zip(cores, lists)}
     return lambda chip, c: table[(c.x, c.y)]  # noqa: E731
 
@@ -131,7 +137,7 @@ class Indexer:
         cb["cb_raw"] = P.cb("raw", cores, u32, 1, page=2048)
         cb["cb_bs"] = P.cb("bs", cores, u32, 1, page=6144 + nd * 2048 + (3 * 32 + 512) * 4 + 32 * 1024)
         cb["cb_rec"] = P.cb("rec", cores, u32, 1, page=8192 + 128)
-        named = dict(PASS=PASS, ND=nd, NS=NS, CAP=CAP, STRIDE=stride, SAMP=samp, CAPQ=CAPQ, **cb)
+        named = dict(PASS=PASS, ND=nd, NS=NS, CAP=CAP, STRIDE=stride, SAMP=samp, CAPQ=CAPQ, LISTW=_listw(self.lists), **cb)
         addr = lambda t: t.buffer_address() if t is not None else 0  # noqa: E731
         hin = [addr(h) for h in hins] + [0] * (4 - len(hins))
 
@@ -183,7 +189,7 @@ class Indexer:
         cores = self.cores
         P = FusedProgram(mesh, f"sp_res{phase}")
         cb = dict(cb_bs=P.cb("bs", cores, ttnn.uint32, 1, page=16384 + 16 * 2048 * 4))
-        named = dict(PHASE=phase, ND=nd, CAP=CAP, CAPQ=CAPQ, **cb)
+        named = dict(PHASE=phase, ND=nd, CAP=CAP, CAPQ=CAPQ, LISTW=_listw(self.lists), **cb)
         addr = lambda t: t.buffer_address() if t is not None else 0  # noqa: E731
 
         def common(chip):
@@ -284,7 +290,7 @@ class Attention:
         cb["cb_pt"] = P.cb("pt", cores, u32, 1, page=(pt_bytes + 63) // 64 * 64)
         cb["cb_rec"] = P.cb("rec", cores, u32, 1, page=2048 + 64)
         cb["cb_bs"] = P.cb("bs", cores, u32, 1, page=8192 + 64)
-        named = dict(CAP=CAP, KPU=int(os.environ.get("NEMOCHONK_SP_KPU", "2")), **cb)  # debug knob: 1 or 2
+        named = dict(CAP=CAP, KPU=int(os.environ.get("NEMOCHONK_SP_KPU", "2")), LISTW=_listw(self.lists), **cb)  # debug knob: 1 or 2
         ac = attn_consts(mesh)
         common = [self.cache.kv.buffer_address(), self.pt.buffer_address(), pt_bytes, q16.buffer_address(),
                   rec.buffer_address(), cnt.buffer_address(), ac.buffer_address(), o.buffer_address(),
