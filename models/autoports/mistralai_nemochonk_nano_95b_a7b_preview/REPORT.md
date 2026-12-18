@@ -215,6 +215,11 @@ compiles of the snapshot copy ops and the resumed-prefill shapes; re-measure on 
   sublayer would cost ~2.6 ms/step for 88 reductions; the decode blocks reduce inside the fused program.
 
 ## Log of notable events
+- 21:3xZ MQA decode: small-t gain defect localized to the leader's mesh combine (core partials and in-chip combine
+  within 1-2e-3 of fp32); fix next (mqa_meshdbg). Fused MQA at B=16 (G=2 rects) runs with no hang. Indexer
+  selection margin 1.1-1.3e-3 vs the 1e-3 bound at large threshold scores (0.1-0.2): the 16-bit key radix select's
+  granularity (1 ulp16 = 0.85-1.6e-3 there) plus a +-1-bucket flip; same on the interim path; outputs unaffected
+  (gain within 7e-5). Known limit; a third radix round (~5-8 us at B=1) would remove it.
 - 21:1xZ p0b_card3 (MQA block 3 vs fp32): padding is rounding, not a leak - with equal SDPA chunks padded output is
   bit-identical across 1120/1280/2048 rows; every variant PCC 0.99993, same vs fp32. Buckets and P0 buckets safe on
   accuracy; flip after the warm-up time (p0_warm). New defect (pre-existing, both paths): MQA prefill output gain vs
