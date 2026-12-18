@@ -19,8 +19,8 @@ WARM = 2
 
 # name, K, N, in0 dtype, in1 dtype, fidelity, per_core_N, in0_block_w values, extra variants at the model value
 CASES = [
-    ("ff1", 8192, 7168, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, 7, [1, 2, 4, 8, 16, 32, 64], 8),
-    ("ff2", 7168, 8192, ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, 8, [1, 7, 14, 28], 7),
+    ("ff1", 8192, 7168, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, 7, [1, 2, 4, 8, 16], 8),
+    ("ff2", 7168, 8192, ttnn.bfloat8_b, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi2, 8, [1, 7], 7),
 ]
 GRID = ttnn.CoreGrid(y=4, x=8)  # 32 cores, as in the model
 M = 32
@@ -50,7 +50,9 @@ def run_case(device, name, K, N, in0_dt, in1_dt, fid, per_core_N, ws, w_model):
     out_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1)
     golden = (a.float() @ b.float()).flatten()
 
-    variants = [(w, 1, False) for w in ws] + [(w_model, 2, False), (w_model, 1, True)]
+    variants = [(w, 1, False) for w in ws] + [(w_model, 2, False), (w_model, 4, False), (w_model, 1, True)]
+    if name == "ff1":
+        variants.append((16, 2, False))
     for w, workers, pipe in variants:
         tag = f"{name} w={w} workers={workers} pipeline={int(pipe)}"
         try:

@@ -10,7 +10,7 @@
 - name: LLK matmul block sweep
   cmd: |
     out=$PWD/generated/test_reports/mm_block_sweep
-    K=bmm_dram_sharded_multicore
+    K=bmm_large_block_zm_fused_bias_activation_metal2
     for arm in base null slow200 slow800; do
       unset TT_LLK_NULL TT_LLK_SLOW TT_LLK_SLOW_CYCLES
       case $arm in
@@ -44,8 +44,8 @@
     for arm in base slow200 slow800; do
       unset TT_LLK_SLOW TT_LLK_SLOW_CYCLES
       case $arm in
-        slow200) export TT_LLK_SLOW=bmm_dram_sharded_multicore TT_LLK_SLOW_CYCLES=200 ;;
-        slow800) export TT_LLK_SLOW=bmm_dram_sharded_multicore TT_LLK_SLOW_CYCLES=800 ;;
+        slow200) export TT_LLK_SLOW=bmm_large_block_zm_fused_bias_activation_metal2 TT_LLK_SLOW_CYCLES=200 ;;
+        slow800) export TT_LLK_SLOW=bmm_large_block_zm_fused_bias_activation_metal2 TT_LLK_SLOW_CYCLES=800 ;;
       esac
       mkdir -p $out/$arm; tt-smi -r > /dev/null 2>&1 || true
       TT_METAL_CACHE=/tmp/cache_slow_$arm timeout -k 30 1200 pytest --timeout 1100 models/ttt_compat/tests/test_device_perf.py -k "$k" > $out/$arm/run.log 2>&1 || true
