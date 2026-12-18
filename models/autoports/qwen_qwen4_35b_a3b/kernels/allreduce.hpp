@@ -46,22 +46,35 @@ FORCE_INLINE void hc_pull_rows(uint32_t dst, uint32_t B, uint32_t j, uint32_t ar
 }
 
 // AR core: send rows r = link, link + nlink, ... < B of G to R on the other chip. Fabric args at arg_idx.
+// (sx, sy): the AR core's coordinates as the host gives them (worker_core_from_logical_core); the remote router
+// delivers with translated coordinates, which my_x/my_y are not.
 FORCE_INLINE void ar_send_rows(
-    uint32_t B, uint32_t link, uint32_t nlink, uint32_t g_addr, uint32_t r_addr, uint32_t sem_rr, size_t arg_idx) {
-    const uint32_t sx = my_x[noc_index], sy = my_y[noc_index];
+    uint32_t B,
+    uint32_t link,
+    uint32_t nlink,
+    uint32_t g_addr,
+    uint32_t r_addr,
+    uint32_t sem_rr,
+    uint32_t sx,
+    uint32_t sy,
+    size_t arg_idx) {
     auto conn = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
     conn.open();
     auto rid = PacketHeaderPool::allocate_header_n(1);
     volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr = PacketHeaderPool::header_table[rid].first;
     fabric_set_unicast_route<false>(hdr, 1);
+    // one row = 4 KB = two 2 KB packets (a 4 KB payload exceeds the fabric channel slot)
     for (uint32_t r = link; r < B; r += nlink) {
-        hdr->to_noc_fused_unicast_write_atomic_inc(
-            tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                get_noc_addr(sx, sy, r_addr + r * 4096), get_noc_addr(sx, sy, sem_rr), 1, false},
-            4096);
-        conn.wait_for_empty_write_slot();
-        conn.send_payload_without_header_non_blocking_from_address(g_addr + r * 4096, 4096);
-        conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+        for (uint32_t h = 0; h < 2; h++) {
+            const uint32_t off = r * 4096 + h * 2048;
+            hdr->to_noc_fused_unicast_write_atomic_inc(
+                tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                    get_noc_addr(sx, sy, r_addr + off), get_noc_addr(sx, sy, sem_rr), 1, false},
+                2048);
+            conn.wait_for_empty_write_slot();
+            conn.send_payload_without_header_non_blocking_from_address(g_addr + off, 2048);
+            conn.send_payload_flush_blocking_from_address(reinterpret_cast<uint32_t>(hdr), sizeof(PACKET_HEADER_TYPE));
+        }
     }
     conn.close();
     noc_async_full_barrier();
