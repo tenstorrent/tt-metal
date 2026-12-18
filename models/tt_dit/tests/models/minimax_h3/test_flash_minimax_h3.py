@@ -619,7 +619,8 @@ def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monk
         ("0", {"image": _PICTURE}, False, False),
         ("0.005", {"image": _PICTURE}, True, False),  # a warm-up keeps its own schedule
         ("0.005", {}, False, False),
-        ("0.005", {"image": _PICTURE, "last_image": _PICTURE}, False, False),
+        ("0.005", {"image": _PICTURE, "last_image": _PICTURE}, False, True),  # the still is the start picture's
+        ("0.005", {"image": _PICTURE, "references": [SimpleNamespace(kind="audio", anchor=False)]}, False, False),
     ],
 )
 def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_sigma(
@@ -628,7 +629,8 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
     pipeline = _built_base_pipeline()
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
     pipeline._warming = warming
-    rows = torch.randn(8, 3, generator=torch.Generator().manual_seed(0))  # 1 picture and 3 latent frames of 2 rows
+    anchors = 4 if "last_image" in pictures else 2  # 2 rows a picture, then 3 latent frames of 2 rows
+    rows = torch.randn(anchors + 6, 3, generator=torch.Generator().manual_seed(0))
     grid = pipeline.contract(pf.FLASH_DEFAULT_FORWARDS).modality_sigmas(VIDEO_SHIFT)
 
     def to_the_denoise(self, prompt, *, num_inference_steps, **kwargs):
@@ -636,7 +638,7 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
         scheduler = pm.MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
         scheduler.set_timesteps(sigmas=grid)
         return self._denoise_and_decode(
-            layout=SimpleNamespace(num_condition_video_rows=2),
+            layout=SimpleNamespace(num_condition_video_rows=anchors),
             video_rows=rows.clone(),
             scheduler=scheduler,
             num_latent_frames=3,
@@ -657,9 +659,9 @@ def test_the_start_prior_key_starts_a_start_picture_job_as_a_still_clip_at_its_s
     if not on:
         assert torch.equal(handed["video_rows"], rows) and torch.equal(scheduler.sigmas, grid)
         return
-    # The picture's rows stay; each latent frame is its noise with 0.5 % of them, the sample at sigma 0.995.
-    assert torch.equal(handed["video_rows"][:2], rows[:2])
-    torch.testing.assert_close(handed["video_rows"][2:], 0.995 * rows[2:] + 0.005 * rows[:2].repeat(3, 1))
+    # The pictures' rows stay; each latent frame is its noise with 0.5 % of them, the sample at sigma 0.995.
+    assert torch.equal(handed["video_rows"][:anchors], rows[:anchors])
+    torch.testing.assert_close(handed["video_rows"][anchors:], 0.995 * rows[anchors:] + 0.005 * rows[:2].repeat(3, 1))
     # The first forward starts at that sigma and ends where it did; the others are the grid's.
     torch.testing.assert_close(scheduler.sigmas, torch.cat([torch.tensor([0.995]), grid[1:]]), rtol=0, atol=0)
     torch.testing.assert_close(scheduler.timesteps[0], torch.tensor(0.005), rtol=0, atol=1e-7)
