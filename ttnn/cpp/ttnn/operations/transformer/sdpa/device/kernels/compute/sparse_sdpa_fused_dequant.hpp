@@ -32,7 +32,7 @@ namespace sparse_sdpa::fused_dequant {
 template <uint32_t slot, uint32_t face>
 inline void unpack_scale_face() {
     TTI_SETADCZW(p_setadc::UNP_B, 0, slot, 0, face, 0b0101);
-    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1, (slot == 3), p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TTI_UNPACR(p_srcs::SrcB, 0, 0, 0, 0, 1, (slot == 3), p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 }
 
 // One context covers the consecutive latent tiles that share this scale.
@@ -65,16 +65,16 @@ inline void unpack_block(uint32_t address_a, uint32_t address_b) {
             }
             TTI_SETADCZW(p_setadc::UNP_A, 0, 0, 0, 0, 0b1111);
         }
-        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
         if (unp_cfg_context == 0) {
             TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_address_ADDR32);
         } else {
             TTI_CFGSHIFTMASK(1, 0b011, 32 - 1, 0, 0b11, THCON_SEC0_REG3_Base_cntx1_address_ADDR32);
         }
         TTI_NOP;
-        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
-        TTI_UNPACR(SrcA, 0b00010001, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        TTI_UNPACR(p_srcs::SrcA, 0b00010001, 0, 0, 0, 1, 1 /*dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     }
     t6_semaphore_get(semaphore::UNPACK_SYNC);
     switch_config_context(unp_cfg_context);

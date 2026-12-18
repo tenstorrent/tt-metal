@@ -381,8 +381,12 @@ def test_demo(
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         output_directory = "models/experimental/ops/quasar/qwen3_vl/demo/output"
         os.makedirs(output_directory, exist_ok=True)
-        os.chmod(output_directory, 0o750)
         output_filename = f"{output_directory}/llama_text_demo_output_{timestamp}.txt"
+        # 0o600 is owner read/write. A directory needs the execute bit to be entered, so the restriction
+        # goes on the output file rather than the directory.
+        with open(output_filename, "a"):
+            pass
+        os.chmod(output_filename, 0o600)
 
     # Start profiler
     logger.info(f"Start profiler")

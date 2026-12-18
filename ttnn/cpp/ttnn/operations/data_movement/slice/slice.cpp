@@ -59,7 +59,7 @@ inline bool needs_rm_composite_input(
     if (is_bw_sharded(input.memory_config())) {
         // Only W misalignment breaks the per-shard page split; irregular H is fine.
         return has_nontile_w(input) || width_begin_nonzero ||
-               has_subaligned_shard_row(input.memory_config(), input.element_size());
+               has_subaligned_shard_row(input, input.memory_config(), input.element_size());
     }
     // Require a spec: no-spec HEIGHT output triggers needs_sharded_output_reshard → composite anyway.
     const bool stays_on_sharded_fast_path =
@@ -75,7 +75,7 @@ inline bool needs_rm_composite_output(const ttnn::Tensor& input, const tt::tt_me
     if (input.layout() != Layout::ROW_MAJOR || !is_bw_sharded(output_mc)) {
         return false;
     }
-    return has_nontile_w(input) || has_subaligned_shard_row(output_mc, input.element_size());
+    return has_nontile_w(input) || has_subaligned_shard_row(input, output_mc, input.element_size());
 }
 
 // Sharded-no-spec output that can't seed from the input (not sharded, or layout differs);
@@ -109,8 +109,7 @@ ttnn::Tensor slice(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     // Ensure start and end vectors have matching sizes and correct tensor rank
 
     const auto& input_shape = input_tensor.logical_shape();
@@ -165,7 +164,11 @@ ttnn::Tensor slice(
                     ttnn::MemoryConfig(resolved_mc.memory_layout(), resolved_mc.buffer_type(), in_mc.shard_spec());
             } else {
                 auto spec = operations::data_movement::transpose::generate_transpose_shard_spec(
-                    source, source.padded_shape(), resolved_mc.memory_layout(), orientation_hint);
+                    source,
+                    source.padded_shape(),
+                    resolved_mc.memory_layout(),
+                    resolved_mc.buffer_type(),
+                    orientation_hint);
                 resolved_mc = ttnn::MemoryConfig(resolved_mc.memory_layout(), resolved_mc.buffer_type(), spec);
             }
         }
@@ -301,8 +304,11 @@ ttnn::Tensor slice(
                     shard_spec_val.num_cores(),
                     grid_h,
                     grid_w);
-                uint32_t new_shard_h = tt::div_up(output_height, grid_h);
-                uint32_t new_shard_w = tt::div_up(output_width, grid_w);
+                // A ROW_MAJOR grid splits height over its rows and width over its columns; a COL_MAJOR
+                // grid the other way round, as TensorSpec::block_sharded lays it out.
+                const bool col_major = shard_spec_val.orientation == tt::tt_metal::ShardOrientation::COL_MAJOR;
+                uint32_t new_shard_h = tt::div_up(output_height, col_major ? grid_w : grid_h);
+                uint32_t new_shard_w = tt::div_up(output_width, col_major ? grid_h : grid_w);
                 if (!rm_only) {
                     new_shard_h = std::max(tt::round_up(new_shard_h, tile_shape[0]), tile_shape[0]);
                     new_shard_w = std::max(tt::round_up(new_shard_w, tile_shape[1]), tile_shape[1]);
@@ -407,8 +413,7 @@ ttnn::Tensor slice(
         }
         // Intermediate lives in L1 interleaved; to_memory_config lands the result in the caller's
         // buffer. sub_core_grids is threaded through to bound the recursive slice's work split.
-        auto sliced = ttnn::slice<T>(
-            x, begins, ends, step, interleaved_l1, std::nullopt, pad_value, sub_core_grids, runtime_rows);
+        auto sliced = ttnn::slice<T>(x, begins, ends, step, interleaved_l1, std::nullopt, pad_value, sub_core_grids);
         // sliced is L1-interleaved so resolve_mc falls through to generate_transpose_shard_spec.
         const auto final_mc = resolve_mc(sliced, input_orientation_hint);
         if (sliced.memory_config() == final_mc) {
@@ -483,9 +488,7 @@ ttnn::Tensor slice(
         std::nullopt,
         std::nullopt,
         sub_core_grids,
-        prim_output,
-        /*output_mem_config_inherited=*/false,
-        runtime_rows);
+        prim_output);
     res = ttnn::experimental::view(res, actual_shape, final_padded_shape);
 
     auto dim_needs_fill = [&input_shape, &actual_shape, &final_padded_shape](int i) {
@@ -509,21 +512,12 @@ ttnn::Tensor slice(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     ttsl::Span<const T> start(output_tensor_start.begin(), output_tensor_start.end());
     ttsl::Span<const T> end(output_tensor_end.begin(), output_tensor_end.end());
     ttsl::Span<const T> step_vec(step.begin(), step.end());
     return ttnn::slice<T>(
-        input_tensor,
-        start,
-        end,
-        step_vec,
-        memory_config_arg,
-        optional_output_tensor,
-        pad_value,
-        sub_core_grids,
-        runtime_rows);
+        input_tensor, start, end, step_vec, memory_config_arg, optional_output_tensor, pad_value, sub_core_grids);
 }
 
 template <typename T>
@@ -537,8 +531,7 @@ ttnn::Tensor slice(
     const std::optional<float>& pad_value,
     const std::optional<uint32_t>& slice_dim,
     const std::optional<uint32_t>& num_devices,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     TT_FATAL(
         output_tensor_start.logical_shape().rank() == 1,
         "The start tensor for slicing must be in 1D shape, but got {}D",
@@ -635,8 +628,7 @@ ttnn::Tensor slice(
         memory_config_arg,
         optional_output_tensor,
         pad_value,
-        sub_core_grids,
-        runtime_rows);
+        sub_core_grids);
 }
 
 // Template instantiations for ttnn::slice
@@ -648,8 +640,7 @@ template ttnn::Tensor slice<int32_t>(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows);
+    const std::optional<CoreRangeSet>& sub_core_grids);
 
 template ttnn::Tensor slice<int64_t>(
     const ttnn::Tensor& input_tensor,
@@ -659,8 +650,7 @@ template ttnn::Tensor slice<int64_t>(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows);
+    const std::optional<CoreRangeSet>& sub_core_grids);
 
 template ttnn::Tensor slice<uint32_t>(
     const ttnn::Tensor& input_tensor,
@@ -670,8 +660,7 @@ template ttnn::Tensor slice<uint32_t>(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows);
+    const std::optional<CoreRangeSet>& sub_core_grids);
 
 // Template instantiations for std::array version
 template ttnn::Tensor slice<uint32_t, 4>(
@@ -682,8 +671,7 @@ template ttnn::Tensor slice<uint32_t, 4>(
     const std::optional<MemoryConfig>& memory_config_arg,
     const std::optional<Tensor>& optional_output_tensor,
     const std::optional<float>& pad_value,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows);
+    const std::optional<CoreRangeSet>& sub_core_grids);
 
 // Template instantiations for Tensor version
 template ttnn::Tensor slice<uint32_t>(
@@ -696,7 +684,6 @@ template ttnn::Tensor slice<uint32_t>(
     const std::optional<float>& pad_value,
     const std::optional<uint32_t>& slice_dim,
     const std::optional<uint32_t>& num_devices,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows);
+    const std::optional<CoreRangeSet>& sub_core_grids);
 
 }  // namespace ttnn

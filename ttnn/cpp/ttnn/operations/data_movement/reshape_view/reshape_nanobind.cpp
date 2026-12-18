@@ -43,11 +43,15 @@ void bind_reshape_view_operation(nb::module_& mod) {
             The reshape is a zero-cost view, with no data movement, when all of these hold:
                 * the last dimension does not change
                 * ``memory_config``, if given, matches the input in being sharded or interleaved and in DRAM or L1 placement
-                * for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape
+                * for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape and the input is not padded past the next multiple of 32 in either of its last two dimensions, as ``ttnn.tilize_with_val_padding`` can give
 
             A view keeps the input's memory configuration. If the shape does not change, a ``memory_config`` that
             differs from the input's is applied with a copy. ND sharded tensors are staged through DRAM instead of
             viewed, unless only the logical shape changes.
+
+            Given only `shape`, a host tensor in TILE layout that fails these conditions is re-tiled on the host, where
+            ``BFLOAT8_B`` and ``BFLOAT4_B`` data is decoded to ``FLOAT32`` and re-quantized into the new blocks. The
+            dtype notes below are for device tensors.
 
             Args:
                 input_tensor (ttnn.Tensor): the input tensor.
@@ -56,7 +60,7 @@ void bind_reshape_view_operation(nb::module_& mod) {
             Keyword Args:
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration of the output tensor. Defaults to `None`, which matches the input tensor's memory configuration. If ``memory_config`` specifies a sharded layout without ``shard_spec``, the input tensor's ``shard_spec`` is used as the seed grid (layout should match the input).
                 pad_value (float or int, optional): Value to fill the output tensor's tile padding with when the reshape moves data. Defaults to `None`, which leaves the padding unspecified, except for ``BFLOAT8_B`` and ``BFLOAT4_B`` outputs, whose padding is filled with 0. For ``FLOAT32`` tensors, ``pad_value`` must be a float, such as ``1.0`` rather than ``1``.
-                reshape_tile_mode (ttnn.TileReshapeMapMode, optional): ``CACHE`` and ``RECREATE`` give the same result. ``RUNTIME_ROWS`` behaves like ``CACHE``, except that a tiled reshape that keeps the last dim runs a program whose kernels take the shapes at runtime, and for an interleaved bfloat16, float32, int32 or uint32 tensor with 32x32 tiles, one program serves every shape with that last dim, at more host time per call. Defaults to `CACHE`. The tuple/list shape overload previously named this keyword ``recreate_mapping_tensor``.
+                reshape_tile_mode (ttnn.TileReshapeMapMode, optional): ``CACHE`` and ``RECREATE`` give the same result. Defaults to `CACHE`. The tuple/list shape overload previously named this keyword ``recreate_mapping_tensor``.
                 sub_core_grids (ttnn.CoreRangeSet, optional): Specifies sub-core grid ranges for advanced core selection control, for interleaved input and output. ``BFLOAT8_B`` and ``BFLOAT4_B`` tensors must leave it as `None`. Defaults to `None`, which uses all the cores in the device.
                 skip_padding_fill (bool, optional): If `True`, tile padding is left as-is. Defaults to `False`, which applies ``pad_value`` when one is given. ``BFLOAT8_B`` and ``BFLOAT4_B`` outputs always have their padding filled.
 

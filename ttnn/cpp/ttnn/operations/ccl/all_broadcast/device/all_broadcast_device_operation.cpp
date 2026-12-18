@@ -8,7 +8,9 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
-#include "ttnn/operations/common/hash_without_rows.hpp"
+
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim {
 void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
@@ -36,15 +38,33 @@ void AllBroadcastDeviceOperation::validate_on_program_cache_miss(
             input_tensor.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED,
         "Unsupported memory layout {}.",
         input_tensor.memory_config().memory_layout());
-}
 
-ttsl::hash::hash_t AllBroadcastDeviceOperation::compute_program_hash(
-    const operation_attributes_t& operation_attributes, const Tensor& input) {
-    if (all_broadcast_program_is_row_free(operation_attributes, input)) {
-        return tt::tt_metal::operation::hash_operation<AllBroadcastDeviceOperation>(
-            operation_attributes, ttnn::operations::common::hash_spec_without_rows(input));
+    // The writer walks the output with the input's page geometry: the page size and, for row-major
+    // width/block-sharded tensors, the pages per row. Reject an output whose pages differ.
+    const auto& output_mem_config = operation_attributes.output_mem_config;
+    if (input_tensor.layout() == Layout::ROW_MAJOR) {
+        const auto splits_rows = [](TensorMemoryLayout layout) {
+            return layout == TensorMemoryLayout::WIDTH_SHARDED || layout == TensorMemoryLayout::BLOCK_SHARDED;
+        };
+        TT_FATAL(
+            !(splits_rows(input_tensor.memory_config().memory_layout()) ||
+              splits_rows(output_mem_config.memory_layout())) ||
+                output_mem_config == input_tensor.memory_config(),
+            "all_broadcast: a row-major width- or block-sharded input or output needs the output memory config to "
+            "match the input's. Input: {}, output: {}",
+            input_tensor.memory_config(),
+            output_mem_config);
     }
-    return tt::tt_metal::operation::hash_operation<AllBroadcastDeviceOperation>(operation_attributes, input);
+    const auto output_page_size = compute_output_specs(operation_attributes, input).front().compute_page_size_bytes();
+    const auto output_aligned_page_size =
+        tt::align(output_page_size, input_tensor.device()->allocator()->get_alignment(output_mem_config.buffer_type()));
+    TT_FATAL(
+        output_aligned_page_size == input_tensor.buffer()->aligned_page_size(),
+        "all_broadcast: the output's aligned page size ({} B) must match the input's ({} B). Input: {}, output: {}",
+        output_aligned_page_size,
+        input_tensor.buffer()->aligned_page_size(),
+        input_tensor.memory_config(),
+        output_mem_config);
 }
 
 std::vector<tt::tt_metal::TensorSpec> AllBroadcastDeviceOperation::compute_output_specs(
@@ -96,8 +116,7 @@ std::vector<ttnn::Tensor> all_broadcast(
     const ttnn::MemoryConfig& output_mem_config,
     uint32_t num_links,
     tt::tt_fabric::Topology topology,
-    bool use_l1_small_for_semaphores,
-    bool runtime_rows) {
+    bool use_l1_small_for_semaphores) {
     const auto& tensor_topology = input_tensor.tensor_topology();
     const auto& tensor_topology_shape = tensor_topology.distribution_shape();
 
@@ -126,8 +145,7 @@ std::vector<ttnn::Tensor> all_broadcast(
             .cluster_axis = cluster_axis,
             .sub_device_id = sub_device_id,
             .topology = topology,
-            .use_l1_small_for_semaphores = use_l1_small_for_semaphores,
-            .runtime_rows = runtime_rows},
+            .use_l1_small_for_semaphores = use_l1_small_for_semaphores},
         input_tensor);
 }
 }  // namespace ttnn::prim

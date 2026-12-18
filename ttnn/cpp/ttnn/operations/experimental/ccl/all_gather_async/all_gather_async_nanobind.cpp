@@ -46,8 +46,7 @@ ttnn::Tensor all_gather_async_wrapper_sub_core_grids(
     const std::optional<GlobalSemaphore>& barrier_semaphore,
     const std::optional<CoreRangeSet>& sub_core_grids,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    bool runtime_rows) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     if constexpr (Reversed) {
         return ttnn::experimental::all_gather_async_reversed(
             input_tensor,
@@ -62,8 +61,7 @@ ttnn::Tensor all_gather_async_wrapper_sub_core_grids(
             false,
             sub_core_grids,
             num_workers_per_link,
-            num_buffers_per_channel,
-            runtime_rows);
+            num_buffers_per_channel);
     } else {
         return ttnn::experimental::all_gather_async(
             input_tensor,
@@ -78,8 +76,7 @@ ttnn::Tensor all_gather_async_wrapper_sub_core_grids(
             false,
             sub_core_grids,
             num_workers_per_link,
-            num_buffers_per_channel,
-            runtime_rows);
+            num_buffers_per_channel);
     }
 }
 
@@ -100,8 +97,7 @@ ttnn::Tensor all_gather_async_wrapper_persistent_buffer(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grids) {
     if constexpr (Reversed) {
         return ttnn::experimental::all_gather_async_reversed(
             input_tensor,
@@ -120,8 +116,7 @@ ttnn::Tensor all_gather_async_wrapper_persistent_buffer(
             num_workers_per_link,
             num_buffers_per_channel,
             false,
-            sub_core_grids,
-            runtime_rows);
+            sub_core_grids);
     } else {
         return ttnn::experimental::all_gather_async(
             input_tensor,
@@ -140,8 +135,7 @@ ttnn::Tensor all_gather_async_wrapper_persistent_buffer(
             num_workers_per_link,
             num_buffers_per_channel,
             false,
-            sub_core_grids,
-            runtime_rows);
+            sub_core_grids);
     }
 }
 
@@ -162,8 +156,7 @@ ttnn::Tensor all_gather_async_wrapper_mesh_device(
     const std::optional<GlobalSemaphore>& barrier_semaphore,
     const std::optional<CoreRangeSet>& sub_core_grids,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel,
-    bool runtime_rows) {
+    std::optional<uint32_t> num_buffers_per_channel) {
     if constexpr (Reversed) {
         return ttnn::experimental::all_gather_async_reversed(
             input_tensor,
@@ -182,8 +175,7 @@ ttnn::Tensor all_gather_async_wrapper_mesh_device(
             false,
             sub_core_grids,
             num_workers_per_link,
-            num_buffers_per_channel,
-            runtime_rows);
+            num_buffers_per_channel);
     } else {
         return ttnn::experimental::all_gather_async(
             input_tensor,
@@ -202,8 +194,7 @@ ttnn::Tensor all_gather_async_wrapper_mesh_device(
             false,
             sub_core_grids,
             num_workers_per_link,
-            num_buffers_per_channel,
-            runtime_rows);
+            num_buffers_per_channel);
     }
 }
 
@@ -231,7 +222,6 @@ void bind_all_gather_async(nb::module_& mod) {
             num_links (int, optional): Number of links to use for the all-gather operation. Defaults to the maximum available.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             topology (ttnn.Topology, optional): The topology configuration to run the operation in. Valid options are Ring and Linear. Defaults to `ttnn.Topology.Ring` for overloads without `cluster_axis`; the cluster-axis overload requires an explicit value.
-            runtime_rows (bool, optional): For a tiled gather that takes the composite path, broadcasts with a program that takes the row count at run time, and on dim -2 also concatenates with one, so one program set serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -268,8 +258,7 @@ void bind_all_gather_async(nb::module_& mod) {
             nb::arg("barrier_semaphore") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("num_workers_per_link") = nb::none(),
-            nb::arg("num_buffers_per_channel") = nb::none(),
-            nb::arg("runtime_rows") = false),
+            nb::arg("num_buffers_per_channel") = nb::none()),
         ttnn::overload_t(
             &all_gather_async_wrapper_persistent_buffer<false>,
             nb::arg("input_tensor"),
@@ -288,8 +277,7 @@ void bind_all_gather_async(nb::module_& mod) {
             nb::arg("chunks_per_sync") = nb::none(),
             nb::arg("num_workers_per_link") = nb::none(),
             nb::arg("num_buffers_per_channel") = nb::none(),
-            nb::arg("sub_core_grids") = std::nullopt,
-            nb::arg("runtime_rows") = false),
+            nb::arg("sub_core_grids") = std::nullopt),
         ttnn::overload_t(
             &all_gather_async_wrapper_mesh_device<false>,
             nb::arg("input_tensor"),
@@ -308,8 +296,7 @@ void bind_all_gather_async(nb::module_& mod) {
             nb::arg("barrier_semaphore") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("num_workers_per_link") = nb::none(),
-            nb::arg("num_buffers_per_channel") = nb::none(),
-            nb::arg("runtime_rows") = false));
+            nb::arg("num_buffers_per_channel") = nb::none()));
 
     const auto* all_gather_async_reversed_doc = R"doc(
 
@@ -327,7 +314,6 @@ void bind_all_gather_async(nb::module_& mod) {
             num_links (int, optional): Number of links to use for the all-gather operation. Defaults to the maximum available.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `input tensor memory config`.
             topology (ttnn.Topology, optional): The topology configuration to run the operation in. Valid options are Ring and Linear. Defaults to `ttnn.Topology.Ring`.
-            runtime_rows (bool, optional): For a tiled gather that takes the composite path, broadcasts with a program that takes the row count at run time, and on dim -2 also concatenates with one, so one program set serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
 
         Returns:
             ttnn.Tensor: the all-gathered tensor with reversed device ordering.
@@ -354,8 +340,7 @@ void bind_all_gather_async(nb::module_& mod) {
             nb::arg("barrier_semaphore") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("num_workers_per_link") = nb::none(),
-            nb::arg("num_buffers_per_channel") = nb::none(),
-            nb::arg("runtime_rows") = false),
+            nb::arg("num_buffers_per_channel") = nb::none()),
         ttnn::overload_t(
             &all_gather_async_wrapper_persistent_buffer<true>,
             nb::arg("input_tensor"),
@@ -374,8 +359,7 @@ void bind_all_gather_async(nb::module_& mod) {
             nb::arg("chunks_per_sync") = nb::none(),
             nb::arg("num_workers_per_link") = nb::none(),
             nb::arg("num_buffers_per_channel") = nb::none(),
-            nb::arg("sub_core_grids") = std::nullopt,
-            nb::arg("runtime_rows") = false),
+            nb::arg("sub_core_grids") = std::nullopt),
         ttnn::overload_t(
             &all_gather_async_wrapper_mesh_device<true>,
             nb::arg("input_tensor"),
@@ -394,8 +378,7 @@ void bind_all_gather_async(nb::module_& mod) {
             nb::arg("barrier_semaphore") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
             nb::arg("num_workers_per_link") = nb::none(),
-            nb::arg("num_buffers_per_channel") = nb::none(),
-            nb::arg("runtime_rows") = false));
+            nb::arg("num_buffers_per_channel") = nb::none()));
 }
 
 }  // namespace ttnn::operations::experimental::ccl

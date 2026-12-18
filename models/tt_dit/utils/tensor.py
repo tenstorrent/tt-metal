@@ -517,15 +517,14 @@ def float_to_unit_range(t: ttnn.Tensor) -> ttnn.Tensor:
     return t
 
 
-def float_to_uint8(t: ttnn.Tensor, *, runtime_shape: bool = False) -> ttnn.Tensor:
-    """On-device float-to-uint8: map from [-1.0, 1.0] to [0, 255].
-    `runtime_shape` goes to its layout conversions and typecast."""
-    t = ttnn.to_layout(t, ttnn.TILE_LAYOUT, runtime_rows=runtime_shape)
+def float_to_uint8(t: ttnn.Tensor) -> ttnn.Tensor:
+    """On-device float-to-uint8: map from [-1.0, 1.0] to [0, 255]"""
+    t = ttnn.to_layout(t, ttnn.TILE_LAYOUT)
     t = ttnn.add(t, 1.0)  # shift to [0, 2.0]
     t = ttnn.multiply(t, 0.5 * 255.0)  # scale to [0, 1.0] then [0, 255]
     t = ttnn.clamp(t, min=0.0, max=255.0)
-    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)
-    return ttnn.typecast(t, ttnn.uint8, runtime_rows=runtime_shape)
+    t = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+    return ttnn.typecast(t, ttnn.uint8)
 
 
 def _get_inter_host_axis(mesh_device: ttnn.MeshDevice, view, mesh_shape: tuple[int, ...]) -> int:
@@ -639,13 +638,11 @@ def _reassemble_2d(
             out[tuple(slices)] = shard
         return out
 
-    # A mesh axis without a concat dim holds replicas, so take those at its
-    # coordinate 0.
     if d0 is not None:
-        by_pos = sorted(((c, s) for c, s in zip(mesh_coords, shards) if int(c[1]) == 0), key=lambda x: int(x[0][0]))
+        by_pos = sorted(zip(mesh_coords, shards), key=lambda x: int(x[0][0]))
         return torch.cat([s for _, s in by_pos], dim=d0)
     if d1 is not None:
-        by_pos = sorted(((c, s) for c, s in zip(mesh_coords, shards) if int(c[0]) == 0), key=lambda x: int(x[0][1]))
+        by_pos = sorted(zip(mesh_coords, shards), key=lambda x: int(x[0][1]))
         return torch.cat([s for _, s in by_pos], dim=d1)
     return shards[0]
 
@@ -840,19 +837,17 @@ def upsample(
     *,
     scale_factor: int | Sequence[int],
     memory_config: ttnn.MemoryConfig | None = None,
-    runtime_shape: bool = False,
 ) -> ttnn.Tensor:
-    """Wrapper around ttnn.upsample that allows for padded tensors.
-    `runtime_shape` goes to its layout conversions and upsample."""
+    """Wrapper around ttnn.upsample that allows for padded tensors."""
     change_layout = x.layout == ttnn.TILE_LAYOUT and x.shape != x.padded_shape
 
     if change_layout:
-        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)
+        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
 
-    x = ttnn.upsample(x, scale_factor=scale_factor, memory_config=memory_config, runtime_shape=runtime_shape)
+    x = ttnn.upsample(x, scale_factor=scale_factor, memory_config=memory_config)
 
     if change_layout:
-        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_rows=runtime_shape)
+        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
 
     return x
 

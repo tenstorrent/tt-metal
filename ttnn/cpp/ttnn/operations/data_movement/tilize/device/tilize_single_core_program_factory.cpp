@@ -13,6 +13,7 @@
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -163,9 +164,11 @@ ttnn::device_operation::ProgramArtifacts TilizeSingleCoreProgramFactory::create_
         ComputeHardwareConfig compute_cfg_gen2;
         compute_cfg_gen2.enable_32_bit_dest = compute_cfg.enable_32_bit_dest;
         compute_cfg_gen2.unpack_modes = compute_cfg.unpack_modes;  // TODO(#52269): copied from WH/BH
+        if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+            compute_cfg_gen2.enable_32_bit_dest = true;
+        }
         // Quasar unpacks Int32 only into DEST.
         if (a.dtype() == DataType::INT32) {
-            compute_cfg_gen2.enable_32_bit_dest = true;
             compute_cfg_gen2.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToDest});
         }
         compute_hw = compute_cfg_gen2;
@@ -185,8 +188,8 @@ ttnn::device_operation::ProgramArtifacts TilizeSingleCoreProgramFactory::create_
                  .accessor_name = "out",
                  .endpoint_type = DFBEndpointType::PRODUCER,
              }},
-        .compile_time_args = {{"per_core_block_tile_cnt", num_tiles_per_block}},
-        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt"}},
+        .compile_time_args =
+            {{"per_core_block_cnt", num_tiles / num_tiles_per_block}, {"per_core_block_tile_cnt", num_tiles_per_block}},
         .hw_config = std::move(compute_hw),
     };
 
@@ -220,11 +223,6 @@ ttnn::device_operation::ProgramArtifacts TilizeSingleCoreProgramFactory::create_
             .kernel = WRITER,
             .runtime_arg_values =
                 MakeRuntimeArgsForSingleNode(node, {{"num_pages", num_tiles}, {"start_id", uint32_t{0}}}),
-        },
-        KernelRunArgs{
-            .kernel = COMPUTE,
-            .runtime_arg_values =
-                MakeRuntimeArgsForSingleNode(node, {{"per_core_block_cnt", num_tiles / num_tiles_per_block}}),
         },
     };
     run_args.tensor_args = {{INPUT, a.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};

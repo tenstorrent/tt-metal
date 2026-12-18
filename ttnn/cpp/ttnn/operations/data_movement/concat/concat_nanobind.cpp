@@ -30,9 +30,11 @@ void bind_concat(nb::module_& mod) {
         ROW_MAJOR input is not tile-aligned. A TILE input that is padded along `dim` needs every input to be TILE.
         Sharded inputs must also have the same layout, shard grid, sharding scheme and shard orientation.
 
-        Aliasing: inputs with `logical_shape[dim] == 0` are dropped (torch.cat-lenient); if exactly one survivor
-        remains and its memory_config already matches the output, the result aliases that input's buffer — do not
-        deallocate or in-place write the surviving input until the concat result is no longer read.
+        Inputs whose size along `dim` is 0 are dropped. Dropping any needs an interleaved output and `groups` of 1. If
+        one input remains, or all of them are empty (the first input then stands in), the output is that input in the
+        output's memory configuration. When the input already has that memory configuration, the output is the input
+        tensor itself and shares its buffer: don't deallocate the input or write to it in place while the output is in
+        use.
 
         Args:
             tensors (List[ttnn.Tensor]): the tensors to concatenate.
@@ -43,7 +45,6 @@ void bind_concat(nb::module_& mod) {
             output_tensor (ttnn.Tensor, optional): Must be `None`. Defaults to `None`.
             groups (int, optional): When `groups` is set to a value greater than 1, the inputs are split into N `groups` partitions, and elements are interleaved from each group into the output tensor. Each group is processed independently, and elements from each group are concatenated in an alternating pattern based on the number of groups. This is useful for recombining grouped convolution outputs during residual concatenation. Defaults to `1`. Currently, groups > `1` is only supported for a width concat of two height-sharded tensors in L1.
             sub_core_grids (ttnn.CoreRangeSet, optional): Sub-core grid to use when the inputs and the output are interleaved (L1 or DRAM). If provided, the concatenation will run on the specified sub-core grid instead of the full compute grid. Defaults to `None`.
-            runtime_rows (bool, optional): For an interleaved bfloat16 or float32 TILE concat along `dim` = -2 with 2 to 16 inputs, use one cached program for every input row count, whether or not the rows are whole tiles. It applies when the inputs have 32x32 tiles, equal widths with no padding beyond the last tile and no padded batch dims, and the output is not sharded. The program runs on the full compute grid, and the output's padding columns keep the inputs' values instead of zeros. Without it, inputs whose rows are not whole tiles go through untilize, a row-major concat and retilize, which builds programs for each shape. ``ttnn.all_gather`` and ``ttnn.experimental.all_gather_async`` pass their own ``runtime_rows`` on to it. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -80,8 +81,7 @@ void bind_concat(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor").noconvert() = nb::none(),
         nb::arg("groups") = 1,
-        nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("runtime_rows") = false);
+        nb::arg("sub_core_grids") = nb::none());
 
     // Bound with a plain def rather than ttnn::bind_function: the latter tags the callable for
     // auto_register_ttnn_cpp_operations, which would republish these as ttnn.* operations. They are

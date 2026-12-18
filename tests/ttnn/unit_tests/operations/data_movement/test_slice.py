@@ -10,13 +10,14 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_dram_sharded_on_banks,
     assert_exact,
     block_shards,
     contiguous_1d_shards,
@@ -354,6 +355,33 @@ def test_slice_rm(device, n, c, h, w):
     activation_pyt_padded_out = ttnn.from_device(activation_pyt_padded_out)
     activation_pyt_padded_out = ttnn.to_torch(activation_pyt_padded_out)
     assert_equal(torch_output_tensor, activation_pyt_padded_out)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize(
+    "shape, begin, end",
+    [
+        # The exact case from the issue: output row = 1024*4 = 4096 B, a multiple of 2*align (fp32).
+        ((5, 65, 1025), (0, 0, 1), (5, 64, 1025)),
+        ((3, 129, 2049), (0, 0, 1), (3, 128, 2049)),
+        # Minimal 16-elem row to hit the no-headroom boundary directly (fp32 = 64 B = 2*align).
+        ((5, 65, 17), (0, 0, 1), (5, 64, 17)),
+        # Larger misaligned begin (fp32 = 20 B) so `unpadded + misalignment` crosses an align boundary.
+        ((5, 65, 1029), (0, 0, 5), (5, 64, 1029)),
+    ],
+)
+def test_slice_rm_misaligned_begin_truncated_dim(device, dtype, layout, shape, begin, end):
+    """#57382: a nonzero (misaligned) innermost begin plus a truncated non-innermost dim made the
+    row-major reader spill a stick into the next DFB ring entry, so a discarded padded input row
+    surfaced at batch boundaries. A non-tile-aligned begin downgrades TILE input to ROW_MAJOR, so the
+    TILE cases exercise the same factory. Bit-exact because PCC masked the thin corruption."""
+    torch_input = random_torch_tensor(dtype, shape)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=layout, device=device)
+    tt_output = ttnn.slice(tt_input, list(begin), list(end), [1, 1, 1])
+    got = ttnn.to_torch(ttnn.from_device(tt_output))
+    want = torch_input[begin[0] : end[0], begin[1] : end[1], begin[2] : end[2]]
+    assert_exact(want, got)
 
 
 def slice_test(
@@ -1490,6 +1518,24 @@ def test_slice_tensor_args_upper_dim_offset(input_shape, dim, start, end, device
     ttnn_output_tensor = ttnn.to_torch(ttnn_output)
 
     assert_equal(torch_output_tensor, ttnn_output_tensor)
+
+
+def test_slice_tensor_args_l1_index_tensors(device):
+    # Both index tensors in L1: the reader must read only their num_dims values, since a read sized to
+    # an input tile runs past the end of a small L1 buffer (and of L1 when the buffer sits at the top
+    # of a bank). The simulator flags such a read; silicon tolerates it silently.
+    input_shape = [1, 1, 64, 64]
+    start, end = [0, 0, 32, 0], [1, 1, 64, 64]
+    # Distinct row-major values so a wrong tile-page offset is an exact mismatch.
+    torch_input = offset_increment_tensor(input_shape, dtype=torch.float32)
+
+    ttnn_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32, device=device)
+    ttnn_start_tensor = ttnn.from_torch(torch.tensor(start), device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn_end_tensor = ttnn.from_torch(torch.tensor(end), device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    ttnn_output = ttnn.slice(ttnn_tensor, ttnn_start_tensor, ttnn_end_tensor, slice_dim=2, num_devices=2)
+
+    assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(ttnn_output))
 
 
 @pytest.mark.parametrize(
@@ -2840,14 +2886,6 @@ def test_slice_rm_width_sharded_subaligned_input_into_preallocated(device):
     assert_equal(x[:, :, 16:48, :], ttnn.to_torch(out))
 
 
-def _contiguous_1d_l1_grid(shard_shape, grid_end):
-    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
-    nd_shard_spec = ttnn.NdShardSpec(
-        ttnn.Shape(shard_shape), grid, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D
-    )
-    return ttnn.MemoryConfig(ttnn.BufferType.L1, nd_shard_spec)
-
-
 # Quasar slice of an RM ND-sharded input read and wrote rows by the wrong page size, and an inherited
 # output config overwrote other L1 tensors. Shard [1, 1, 1, 8] and an 8-row slice squeeze the buffer distribution to
 # rank one, which hides how many pages a row spans; the nonzero width-begin takes the composite path.
@@ -2861,7 +2899,7 @@ def _contiguous_1d_l1_grid(shard_shape, grid_end):
 def test_quasar_slice_nd_sharded_rm(device, shard_shape, begins, ends, output_memory_config):
     torch_input = ((torch.arange(64 * 64) % 29 + 1) / 8).reshape(1, 1, 64, 64).bfloat16()
     torch_live = (torch.arange(32 * 64) % 13).reshape(1, 1, 32, 64).bfloat16()
-    input_memory_config = _contiguous_1d_l1_grid(shard_shape, grid_end=(7, 1))
+    input_memory_config = contiguous_1d_shards(shard_shape, grid_end=(7, 1))
     tt_input = ttnn.from_torch(
         torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_memory_config
     )
@@ -2886,7 +2924,7 @@ def test_quasar_slice_nd_sharded_rm(device, shard_shape, begins, ends, output_me
 def test_quasar_slice_nd_sharded_rank1_inherited(device):
     torch_input = torch.arange(256).bfloat16()
     tt_input = ttnn.from_torch(
-        torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=_contiguous_1d_l1([64], num_cores=4)
+        torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=contiguous_1d_shards([64], num_cores=4)
     )
 
     output = ttnn.experimental.quasar.slice(tt_input, [0], [128], [1])
@@ -2902,7 +2940,7 @@ def test_quasar_slice_nd_sharded_tensor_args_inherited(device):
         torch_input,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1([1, 1, 64, 64], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 64, 64], num_cores=4),
     )
     start = ttnn.from_torch(torch.tensor([0, 0, 0, 0]), device=device)
     end = ttnn.from_torch(torch.tensor([1, 1, 128, 64]), device=device)
@@ -2935,7 +2973,7 @@ def test_quasar_slice_nd_sharded_tile_through_rm_staging(device, dtype, begins, 
         dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1([1, 1, 64, 64], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 64, 64], num_cores=4),
     )
     expected = ttnn.to_torch(tt_input)[tuple(slice(b, e, s) for b, e, s in zip(begins, ends, step))]
 
@@ -2953,14 +2991,14 @@ def test_quasar_slice_nd_sharded_width_padded_output(device):
         torch_input,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 8, 8], grid_end=(7, 1)),
+        memory_config=contiguous_1d_shards([1, 1, 8, 8], grid_end=(7, 1)),
     )
     output = ttnn.experimental.quasar.slice(
         tt_input,
         [0, 0, 32, 0],
         [1, 1, 64, 64],
         [1, 1, 1, 1],
-        memory_config=_contiguous_1d_l1([1, 1, 8, 24], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 8, 24], num_cores=4),
     )
     assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(output))
     assert_equal(torch_input, ttnn.to_torch(tt_input))
@@ -2982,7 +3020,7 @@ def test_quasar_slice_nd_sharded_tile_width_sharded_staging(device, dtype, begin
         dtype=dtype,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 64, 32], grid_end=(7, 0)),
+        memory_config=contiguous_1d_shards([1, 1, 64, 32], grid_end=(7, 0)),
     )
     expected = ttnn.to_torch(tt_input)[tuple(slice(b, e) for b, e in zip(begins, ends))]
 
@@ -3005,7 +3043,7 @@ def test_quasar_slice_nd_sharded_tile_width_offset_and_reduction(device, begins,
         torch_input,
         layout=ttnn.TILE_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 32, 32], grid_end=(3, 0)),
+        memory_config=contiguous_1d_shards([1, 1, 32, 32], grid_end=(3, 0)),
     )
 
     output = ttnn.experimental.quasar.slice(tt_input, begins, ends, [1, 1, 1, 1])
@@ -3022,7 +3060,7 @@ def test_quasar_slice_nd_sharded_composite_rejects_non_divisible_contiguous_outp
         torch_input,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
-        memory_config=_contiguous_1d_l1_grid([1, 1, 8, 8], grid_end=(7, 0)),
+        memory_config=contiguous_1d_shards([1, 1, 8, 8], grid_end=(7, 0)),
     )
     with expect_error(RuntimeError, "is CONTIGUOUS_1D but splits the output shape"):
         ttnn.experimental.quasar.slice(
@@ -3030,7 +3068,7 @@ def test_quasar_slice_nd_sharded_composite_rejects_non_divisible_contiguous_outp
             [0, 0, 0, 0],
             [1, 1, 32, 64],
             [1, 1, 1, 1],
-            memory_config=_contiguous_1d_l1_grid([1, 1, 8, 24], grid_end=(7, 0)),
+            memory_config=contiguous_1d_shards([1, 1, 8, 24], grid_end=(7, 0)),
         )
 
 
@@ -3046,7 +3084,7 @@ def test_quasar_slice_nd_sharded_full_range_rejects_non_divisible_contiguous_out
             [0, 0, 0, 0],
             [1, 1, 32, 64],
             [1, 1, 1, 1],
-            memory_config=_contiguous_1d_l1_grid([1, 1, 8, 24], grid_end=(7, 0)),
+            memory_config=contiguous_1d_shards([1, 1, 8, 24], grid_end=(7, 0)),
         )
 
 
@@ -3059,7 +3097,7 @@ def test_quasar_slice_nd_sharded_full_range_small_tile(device):
         layout=ttnn.TILE_LAYOUT,
         tile=ttnn.Tile([16, 32]),
         device=device,
-        memory_config=_contiguous_1d_l1([1, 1, 16, 32], num_cores=4),
+        memory_config=contiguous_1d_shards([1, 1, 16, 32], num_cores=4),
     )
 
     output = ttnn.experimental.quasar.slice(tt_input, [0, 0, 0, 0], [1, 1, 64, 32], [1, 1, 1, 1])
@@ -3175,108 +3213,64 @@ def test_slice_rm_into_one_row_block_shard_on_one_shard_column(device, rows, dty
 
 
 @pytest.mark.parametrize(
-    "heads, out_rows",
-    [(3, 128), (1, 32)],
-    ids=["fewer_tiles_than_cores", "four_tiles"],
+    "grid_x, grid_y, orientation, shard_shape",
+    [
+        (2, 8, ttnn.ShardOrientation.ROW_MAJOR, (32, 128)),
+        (2, 8, ttnn.ShardOrientation.COL_MAJOR, (128, 32)),
+        (8, 2, ttnn.ShardOrientation.ROW_MAJOR, (128, 32)),
+        (8, 2, ttnn.ShardOrientation.COL_MAJOR, (32, 128)),
+    ],
 )
-def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_rows):
-    """With runtime_rows, a tile slice whose output has fewer tiles than the
-    grid has cores and is the same at every input row count builds one program
-    for all of them, and each output is exact."""
+@pytest.mark.parametrize(
+    "layout, slice_end",
+    [
+        (ttnn.TILE_LAYOUT, (1, 1, 256, 224)),
+        (ttnn.TILE_LAYOUT, (1, 1, 224, 256)),
+        (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 256, 192)),
+        (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 192, 256)),
+    ],
+)
+def test_slice_block_sharded_non_square_grid_default_memory_config(
+    device, grid_x, grid_y, orientation, shard_shape, layout, slice_end
+):
+    """A BLOCK_SHARDED input on a non-square grid, sliced without a memory_config, keeps its shard orientation."""
+    compute_grid = device.compute_with_storage_grid_size()
+    if grid_x > compute_grid.x or grid_y > compute_grid.y:
+        pytest.skip(f"needs a {grid_x}x{grid_y} core grid")
     torch.manual_seed(0)
-    grid = device.compute_with_storage_grid_size()
-    assert heads * out_rows * 128 // (32 * 32) < grid.x * grid.y, "the case needs fewer output tiles than cores"
+    torch_input = torch.rand((1, 1, 256, 256), dtype=torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, shard_shape, orientation),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=memory_config
+    )
 
-    def run(rows, start):
-        torch_input = torch.randn(1, heads, rows, 128, dtype=torch.bfloat16)
-        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, heads, start + out_rows, 128], runtime_rows=True)
-        assert torch.equal(ttnn.to_torch(out), torch_input[:, :, start : start + out_rows, :])
+    tt_output = ttnn.slice(tt_input, (0, 0, 0, 0), slice_end, (1, 1, 1, 1))
 
-    run(1152, 0)
-    entries = device.num_program_cache_entries()
-    for rows, start in [(1792, 0), (2176, 0), (3456, 64), (4224, 256)]:
-        run(rows, start)
-    assert device.num_program_cache_entries() == entries
-
-
-def test_tile_slice_small_outputs_of_different_sizes_get_their_own_programs(device):
-    """Small tile slice outputs follow their tile count in the core set, also
-    with runtime_rows, so one with another tile count builds another program,
-    and each output is exact."""
-    torch.manual_seed(0)
-    torch_input = torch.randn(1, 1, 1024, 128, dtype=torch.bfloat16)
-    tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-    entries = []
-    for out_rows in [32, 64, 96]:
-        out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, out_rows, 128], runtime_rows=True)
-        assert torch.equal(ttnn.to_torch(out), torch_input[:, :, :out_rows, :])
-        entries.append(device.num_program_cache_entries())
-    assert entries[0] < entries[1] < entries[2]
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
+    assert tt_output.memory_config().shard_spec.orientation == orientation
+    expected = torch_input[:, :, : slice_end[2], : slice_end[3]]
+    assert_exact(expected, ttnn.to_torch(tt_output))
 
 
-def test_tile_slice_large_outputs_one_program_over_output_rows(device):
-    """With runtime_rows, a tile slice with at least one output tile per core
-    uses the whole grid at every size, so outputs with other row counts, from
-    inputs with other row counts, reuse one program, and each output is
-    exact."""
-    torch.manual_seed(0)
-    grid = device.compute_with_storage_grid_size()
-    cores = grid.x * grid.y
+# A specless DRAM-sharded slice output synthesizes its shard grid via generate_transpose_shard_spec;
+# it must land on DRAM banks (row 0), not compute cores.
+def test_slice_rm_into_specless_dram_height_shards(device):
+    shape = [1, 1, 256, 64]
+    x = ((torch.arange(torch.Size(shape).numel()) % 97 - 48) / 8).reshape(shape).to(torch.bfloat16)
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
-    def run(rows, start, out_rows):
-        assert out_rows * 256 // (32 * 32) >= cores, "the case needs at least one output tile per core"
-        torch_input = torch.randn(1, 1, rows, 256, dtype=torch.bfloat16)
-        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, 1, start + out_rows, 256], runtime_rows=True)
-        assert torch.equal(ttnn.to_torch(out), torch_input[:, :, start : start + out_rows, :])
+    out = ttnn.slice(
+        t,
+        [0, 0, 0, 0],
+        shape,
+        [1, 1, 1, 1],
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM),
+    )
 
-    tiles = 4 * cores
-    run(32 * tiles + 128, 64, 32 * tiles // 8)
-    entries = device.num_program_cache_entries()
-    for rows, start, out_rows in [
-        (32 * tiles, 0, 32 * tiles // 4),
-        (32 * tiles + 640, 96, 32 * tiles // 2 + 32),
-        (64 * tiles, 32 * tiles, 32 * tiles),
-    ]:
-        run(rows, start, out_rows)
-    assert device.num_program_cache_entries() == entries
-
-
-@pytest.mark.parametrize("fills_grid", [False, True], ids=["fewer_tiles_than_cores", "tile_per_core"])
-def test_tile_slice_row_free_hit_with_column_offset_and_batch(device, fills_grid):
-    """With runtime_rows, a tile slice of a batched input that also starts at a
-    column offset, and on the batch and head dims, reuses its program at new
-    input row counts and start rows, and each output is exact."""
-    torch.manual_seed(0)
-    grid = device.compute_with_storage_grid_size()
-    cores = grid.x * grid.y
-    # [2, 3] of [3, 3] outer slices, 128 of 256 columns from column 32: 4 tiles wide.
-    out_rows = 32 * (cores // 4 + 1) if fills_grid else 32
-    assert (6 * out_rows * 128 // (32 * 32) >= cores) == fills_grid
-
-    def run(rows, start):
-        torch_input = torch.randn(3, 3, rows, 256, dtype=torch.bfloat16)
-        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.slice(tt_input, [1, 0, start, 32], [3, 3, start + out_rows, 160], runtime_rows=True)
-        assert torch.equal(ttnn.to_torch(out), torch_input[1:3, :, start : start + out_rows, 32:160])
-
-    run(out_rows + 64, 64)
-    entries = device.num_program_cache_entries()
-    for rows, start in [(out_rows + 128, 64), (out_rows + 320, 160), (2 * out_rows, 0)]:
-        run(rows, start)
-    assert device.num_program_cache_entries() == entries
-
-
-def test_tile_slice_without_runtime_rows_compiles_per_row_count(device):
-    """Without runtime_rows, the program cache keys a tile slice on its row
-    counts, as before the flag: each new input row count builds a program."""
-    torch.manual_seed(0)
-    entries = []
-    for rows in [256, 512, 768]:
-        torch_input = torch.randn(1, 1, rows, 128, dtype=torch.bfloat16)
-        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.slice(tt_input, [0, 0, 64, 0], [1, 1, 128, 128])
-        assert torch.equal(ttnn.to_torch(out), torch_input[:, :, 64:128, :])
-        entries.append(device.num_program_cache_entries())
-    assert entries[0] < entries[1] < entries[2]
+    assert_dram_sharded_on_banks(out, device)
+    assert_exact(x, ttnn.to_torch(out))

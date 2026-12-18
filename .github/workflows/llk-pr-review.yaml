@@ -9,8 +9,8 @@ run-name: "LLK PR Review — PR #${{ inputs.pr_number }} (effort: ${{ inputs.eff
 #
 # The AI reads pull-request text that anyone can write, so it is kept read-only:
 #   * fixed steps prepare everything it may read as files (the exact PR
-#     revisions, the diff, the PR's metadata and discussion, and the team's
-#     private LLK review knowledge);
+#     revisions, the diff, the PR's metadata and discussion); the team's LLK
+#     review knowledge is tracked in tt_metal/tt-llk/.claude/review-knowledge/;
 #   * the AI step has file-reading tools only, confined to the workspace: no
 #     shell, no GitHub access, no MCP servers. It returns its findings as JSON;
 #   * a fixed step posts those findings as review comments on this pull
@@ -43,15 +43,13 @@ jobs:
   review:
     runs-on: ubuntu-latest
     timeout-minutes: 150         # measured full reviews can exceed 85 minutes
-    # OSPO Vault gives the knowledge token only to this environment, on main.
-    environment: llk-review
     # This job runs the AI on text anyone can write, so its GitHub token can only
     # read. The action hands that token to the AI's process; nothing here can
     # write to the repository with it. The job `post` below does the writing.
     permissions:
       contents: read             # read the checkout
       pull-requests: read        # the inputs step reads the pull request and its discussion
-      id-token: write            # OIDC: tailnet join and Vault login
+      id-token: write            # OIDC: tailnet join
     outputs:
       state: ${{ steps.inputs.outputs.state }}
     env:
@@ -66,16 +64,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      # 2. Fetch the private LLK review knowledge, kept out of the public tree and
-      #    pulled at runtime into a scratch dir via a sparse checkout. The token
-      #    for the private repo is a short-lived one from OSPO Vault; no personal
-      #    token is stored. Vault is reachable only over the tailnet, so the job
-      #    joins the tailnet first.
-      #
-      #    Join the tailnet ephemerally via OIDC. The same join also sends
-      #    Anthropic traffic over the allowlisted on-prem egress path configured
-      #    for this repository, and this tag can reach Vault, so the Vault step
-      #    below does not join again.
+      # 2. Join the tailnet ephemerally via OIDC. This sends Anthropic traffic
+      #    over the allowlisted on-prem egress path configured for this
+      #    repository.
       - name: Tailscale
         id: tailscale
         uses: tailscale/github-action@306e68a486fd2350f2bfc3b19fcd143891a4a2d8 # v4.1.2
@@ -83,36 +74,6 @@ jobs:
           oauth-client-id: ${{ vars.TS_GHA_PUBLIC_INTERNET_CLIENT_ID }}
           audience: ${{ vars.TS_GHA_PUBLIC_INTERNET_AUDIENCE }}
           tags: tag:tt-github-actions-public-internet-outbound
-
-      # Read access to tenstorrent/llk_code_gen only. The token can live up to an
-      # hour, so it is revoked right after the one step that uses it.
-      - name: Get ephemeral GitHub token
-        id: vault
-        # A release commit on main of tenstorrent/.github; a new release is a new pin.
-        uses: tenstorrent/.github/actions/vault-secrets@a697f1bb22ad8b488b0ac63f9a261e462179fe13 # vault-secrets-v1.0.0
-        with:
-          role: tenstorrent--tt-metal--llk-review
-          github-token: tenstorrent--tt-metal--llk-knowledge-read
-
-      - name: Fetch private LLK review knowledge
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          repository: tenstorrent/llk_code_gen
-          token: ${{ steps.vault.outputs.token }}
-          path: .llk-review-knowledge-src
-          sparse-checkout: dashboard/pr_review/knowledge
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Revoke the knowledge token
-        if: always() && steps.vault.outcome == 'success'
-        env:
-          KNOWLEDGE_TOKEN: ${{ steps.vault.outputs.token }}
-        run: |
-          curl -fsS -X DELETE \
-            -H "Authorization: Bearer ${KNOWLEDGE_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/installation/token
 
       # 3. Materialize the exact PR revisions. A workflow_dispatch checkout is
       #    normally the reviewer branch, not the PR base or head; allowing agents
@@ -205,8 +166,8 @@ jobs:
             --base-tip-sha "$LLK_PR_BASE_TIP_SHA" \
             --out "${GITHUB_WORKSPACE}/.llk-review-input"
 
-      # 5. Validate the repository-local review instructions and runtime
-      #    knowledge, then build the complete system prompt.
+      # 5. Validate the repository-local review instructions and knowledge,
+      #    then build the complete system prompt.
       #    Task subagents have isolated contexts, so the repository-local
       #    instructions tell each role which source files to read. Keeping the
       #    full corpus out of the parent prompt avoids paying for irrelevant
@@ -214,7 +175,7 @@ jobs:
       - name: Prepare review knowledge
         run: |
           set -euo pipefail
-          src=".llk-review-knowledge-src/dashboard/pr_review/knowledge"
+          src="tt_metal/tt-llk/.claude/review-knowledge"
           review_instructions="tt_metal/tt-llk/.claude/commands/llk-code-review.md"
           out="${GITHUB_WORKSPACE}/.llk-review-system-prompt.md"
           required=(
@@ -244,7 +205,7 @@ jobs:
             echo "# LLK review coordination directive"
             echo
             echo "You are the lead orchestrator for a Tenstorrent LLK pull-request review."
-            echo "The authoritative private knowledge files are under:"
+            echo "The authoritative LLK review knowledge files are under:"
             echo "  $src"
             echo
             echo "The workflow checkout root contains review orchestration, not PR code."
@@ -349,9 +310,9 @@ jobs:
             --json-schema '{"type":"object","properties":{"findings":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"start_line":{"type":"integer"},"body":{"type":"string"}},"required":["path","line","body"]}}},"required":["findings"]}'
             --append-system-prompt-file ${{ github.workspace }}/.llk-review-system-prompt.md
 
-      # The execution file can contain private injected knowledge and tool
-      # arguments. Emit only the cost figures and aggregate denial counts; never
-      # print arguments, paths, prompts, or file contents.
+      # The execution file can contain the injected prompt and tool arguments.
+      # Emit only the cost figures and aggregate denial counts; never print
+      # arguments, paths, prompts, or file contents.
       - name: Report review cost and permission denials
         if: always() && steps.llk_code_review.outputs.execution_file != ''
         env:
@@ -389,8 +350,8 @@ jobs:
             --out "${RUNNER_TEMP}/llk-review-post/findings.json"
 
       # What the posting job needs, and nothing else: the pull request's public
-      # metadata and diff, and the checked findings. The session record and the
-      # review knowledge stay in this job.
+      # metadata and diff, and the checked findings. The session record stays in
+      # this job.
       - name: Collect what the posting job needs
         if: steps.inputs.outcome == 'success' && (steps.inputs.outputs.state != 'open' || steps.check.outcome == 'success')
         run: |
@@ -414,7 +375,7 @@ jobs:
         run: sudo tailscale logout
 
   # The only job that can write to the pull request. It never runs the AI and
-  # never sees the review knowledge or the Vault: it gets the checked findings and
+  # never sees the review session: it gets the checked findings and
   # the pull request's public data, checks the findings again, and posts them.
   post:
     needs: review

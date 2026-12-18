@@ -349,3 +349,9 @@ models/experimental/ops/quasar/tests/qwen3_vl_ops:
   - runner: pytest
     config: 2x3_DISPATCH
     pytest_mark: emulator
+
+# Row-major sharded WH transpose: the iDMA staging writer, with output rows that aren't a multiple of the L1 alignment
+tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_tm_ops.py:
+  - filter: test_quasar_transpose_wh_sharded_rm_unaligned_output_rows
+    runner: pytest
+    config: 2x3_DISPATCH

@@ -117,6 +117,13 @@ def pytest_addoption(parser):
             help="Set by wrapper tests on the child pytest they spawn: every uncollect_if trim "
             "is bypassed, so the wrapper's -k filter fully owns the selection.",
         )
+        parser.addoption(
+            "--mla-determinism-reps",
+            type=int,
+            default=None,
+            help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
+            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
+        )
     except ValueError:
         pass
 
@@ -1207,3 +1214,20 @@ def pytest_collection_finish(session):
     if summary_path:
         with open(summary_path, "a") as fh:
             fh.write(f"⚠️ **Unexpected test count** — {msg}\n")
+
+
+@pytest.fixture
+def ml4_prepared_cache(monkeypatch):
+    """The prepared cache's mesh directory, by the adapter's weight_cache_path rule under the test cache root."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import (
+        STAGE_MESH_SHAPE,
+        STAGE_SP_AXIS,
+        MistralLarge4Adapter,
+    )
+
+    adapter = MistralLarge4Adapter()
+    root = os.environ.get(adapter.ttnn_cache_env)
+    if not root:
+        pytest.skip(f"set {adapter.ttnn_cache_env} to the root of a prepared Mistral Large 4 cache")
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", root)
+    return adapter.weight_cache_path(STAGE_MESH_SHAPE, STAGE_SP_AXIS)

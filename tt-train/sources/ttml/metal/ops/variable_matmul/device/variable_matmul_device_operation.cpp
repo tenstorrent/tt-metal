@@ -272,12 +272,13 @@ ttsl::hash::hash_t VariableMatmulDeviceOperation::compute_program_hash(
     // but placement, aligned page size, and any sharding metadata are compile-time state and must
     // therefore participate in the program key. Hash the generated argument vectors themselves so
     // this stays in sync when TensorAccessorArgs gains another compile-time field.
-    const auto input_accessor_args = TensorAccessorArgs(*a.buffer()).get_compile_time_args();
-    const auto weight_accessor_args = TensorAccessorArgs(*w.buffer()).get_compile_time_args();
-    const auto offsets_accessor_args = TensorAccessorArgs(*tensor_args.offsets_tensor.buffer()).get_compile_time_args();
+    const auto input_accessor_args = TensorAccessorArgs(a.mesh_tensor()).get_compile_time_args();
+    const auto weight_accessor_args = TensorAccessorArgs(w.mesh_tensor()).get_compile_time_args();
+    const auto offsets_accessor_args =
+        TensorAccessorArgs(tensor_args.offsets_tensor.mesh_tensor()).get_compile_time_args();
     const auto output_accessor_args =
         tensor_args.output_tensor.has_value()
-            ? TensorAccessorArgs(*tensor_args.output_tensor->buffer()).get_compile_time_args()
+            ? TensorAccessorArgs(tensor_args.output_tensor->mesh_tensor()).get_compile_time_args()
             : input_accessor_args;
     // For the normal interleaved TILE path, an automatically allocated output inherits in0's
     // dtype/memory config and therefore has the same accessor CTA. A sharded output's CTA also

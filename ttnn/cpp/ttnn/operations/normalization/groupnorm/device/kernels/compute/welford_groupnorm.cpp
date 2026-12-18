@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// welford_groupnorm_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <cstdint>
 
 #define BCAST_LLKOP EltwiseBinaryType::ELWMUL
@@ -22,7 +27,6 @@
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/dataflow_buffer.h"
-#include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/gn_runtime_size_args.h"
 
 // The optional fused activation is applied to the final output tile in DEST, right before it is
 // packed into dfb_out (see "Write out the final output" below). The UNTILIZE_OUT branch routes the
@@ -90,23 +94,16 @@ void kernel_main() {
     constexpr uint32_t num_batches = get_named_compile_time_arg_val("batch");
     constexpr uint32_t num_groups = get_named_compile_time_arg_val("group");
 
-    constexpr uint32_t block_w = get_named_compile_time_arg_val("block_w");
-    constexpr uint32_t per_core_N = get_named_compile_time_arg_val("per_core_N");
-
-#ifdef GN_RUNTIME_SIZE_ARGS
-    const uint32_t block_h = get_arg_val<uint32_t>(gn_core_size_args::COMPUTE_BASE + gn_core_size_args::BLOCK_H);
-    const uint32_t per_core_M = block_h;
-    const uint32_t per_core_MN = block_h * per_core_N;
-    constexpr uint32_t num_out_blocks = 1;
-#else
     constexpr uint32_t block_h = get_named_compile_time_arg_val("block_h");
+    constexpr uint32_t block_w = get_named_compile_time_arg_val("block_w");
+
     constexpr uint32_t per_core_M = get_named_compile_time_arg_val("per_core_M");
+    constexpr uint32_t per_core_N = get_named_compile_time_arg_val("per_core_N");
     constexpr uint32_t per_core_MN = get_named_compile_time_arg_val("per_core_MN");
-    constexpr uint32_t num_out_blocks = get_named_compile_time_arg_val("num_out_blocks");
-#endif
 
     constexpr uint32_t single_tile_size_bytes = get_named_compile_time_arg_val("single_tile_size_bytes");
     constexpr uint32_t num_tiles_input_mask = get_named_compile_time_arg_val("num_tiles_input_mask");
+    constexpr uint32_t num_out_blocks = get_named_compile_time_arg_val("num_out_blocks");
 
     // These are numbers in absolute terms, on a per group, per batch without tiling
     constexpr uint32_t num_channels_per_group = get_named_compile_time_arg_val("num_channels_per_group");
@@ -143,12 +140,7 @@ void kernel_main() {
     // are then required. All-bf16 compiles them out (no-ops). See program factory.
     constexpr bool enable_fp32_reconfig = get_named_compile_time_arg_val("enable_fp32_reconfig") != 0;
     constexpr bool sfpu_two_pass_l1_replay = get_named_compile_time_arg_val("sfpu_two_pass_l1_replay") != 0;
-#ifdef GN_RUNTIME_SIZE_ARGS
-    const uint32_t sfpu_two_pass_reciprocal =
-        get_arg_val<uint32_t>(gn_core_size_args::COMPUTE_BASE + gn_core_size_args::TWO_PASS_RECIPROCAL);
-#else
     constexpr uint32_t sfpu_two_pass_reciprocal = get_named_compile_time_arg_val("sfpu_two_pass_reciprocal");
-#endif
     constexpr uint32_t dfb_eps_id = tt::CBIndex::c_3;
     constexpr uint32_t dfb_gamma_id = tt::CBIndex::c_5;
     constexpr uint32_t dfb_beta_id = tt::CBIndex::c_6;
@@ -162,6 +154,9 @@ void kernel_main() {
     constexpr uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
     constexpr uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
     constexpr uint32_t dfb_ex2pe_id = tt::CBIndex::c_27;
+    // Per-channel mean and 1/std rows, used when a tile can hold several groups (matches the factories' c_1).
+    constexpr uint32_t dfb_row_stats_id = tt::CBIndex::c_1;
+    constexpr bool row_stats_normalize = !fp32_sfpu_normalizer && (num_channels_per_group < tile_width);
 
     // interim cbs reuse
     constexpr uint32_t dfb_reread_write_out_id = tt::CBIndex::c_22;
@@ -209,6 +204,20 @@ void kernel_main() {
     DataflowBuffer dfb_out(dfb_out_id);
     DataflowBuffer dfb_x(dfb_x_id);
     DataflowBuffer dfb_xmm(dfb_xmm_id);
+    DataflowBuffer dfb_row_stats(dfb_row_stats_id);
+#if defined(TILIZE_IN) && defined(READER_REPACK)
+    DataflowBuffer dfb_repack(dfb_repack_id);
+#endif
+#ifdef UNTILIZE_OUT
+    DataflowBuffer dfb_reread_write_out(dfb_reread_write_out_id);
+    static_assert(
+        dfb_untilize_in_id == dfb_in_id || dfb_untilize_in_id == dfb_out_id ||
+        dfb_untilize_in_id == dfb_reread_write_out_id);
+    auto& dfb_untilize_in = dfb_untilize_in_id == dfb_in_id    ? dfb_in
+                            : dfb_untilize_in_id == dfb_out_id ? dfb_out
+                                                               : dfb_reread_write_out;
+    DataflowBuffer dfb_untilize_out(dfb_untilize_out_id);
+#endif
 
 // tilize input from RM to tile layout
 #ifdef TILIZE_IN
@@ -222,7 +231,8 @@ void kernel_main() {
         dfb_in_id,
         compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+        dfb_repack, dfb_in, per_core_M);
 #else
     constexpr uint32_t dfb_in_rm_id = dfb_in0_id;
     compute_kernel_lib::tilize<
@@ -231,18 +241,18 @@ void kernel_main() {
         dfb_in_id,
         compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
         compute_kernel_lib::tilize_config::WaitMode::NoWait,
-        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+        compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(dfb_in0, dfb_in, per_core_M);
 #endif
     dfb_in.wait_front(per_core_MN);
 #else
     compute_kernel_hw_startup(dfb_in0_id, dfb_in0_id, dfb_in0_id);
 #endif
 
-    const uint32_t out_block_h_normal = block_h / num_out_blocks;
+    constexpr uint32_t out_block_h_normal = block_h / num_out_blocks;
     uint32_t num_out_blocks_padded = num_out_blocks;
     bool extra_out_block = false;
     uint32_t out_block_h_last = out_block_h_normal;
-    if (block_h % num_out_blocks != 0) {
+    if constexpr (block_h % num_out_blocks != 0) {
         extra_out_block = true;
         num_out_blocks_padded++;
         out_block_h_last = (block_h % num_out_blocks);
@@ -494,6 +504,49 @@ void kernel_main() {
             dfb_ex2pe_fp32.wait_front(num_groups);
         }
 
+        if constexpr (row_stats_normalize) {
+            // Each channel gets its group's mean (rows [0, per_core_N)) and 1/std (rows [per_core_N, 2 * per_core_N)).
+            for (uint32_t stat = 0; stat < 2; ++stat) {
+                const uint32_t stats_cb_id = stat == 0 ? dfb_ex_global_id : dfb_ex2pe_id;
+                const uint32_t stats_tiles_per_entry = stat == 0 ? stats_tiles_per_group : 1;
+                for (uint32_t g = 0; g < num_groups; ++g) {
+                    const uint32_t first_ch = g * num_channels_per_group;
+                    const uint32_t last_ch = first_ch + num_channels_per_group - 1;
+                    for (uint32_t nt = first_ch / tile_width; nt <= last_ch / tile_width; ++nt) {
+                        reconfig_data_format(dfb_input_mask_id, stats_cb_id);
+                        mul_bcast_scalar_init(dfb_input_mask_id, stats_cb_id);
+                        tile_regs_acquire();
+                        mul_tiles_bcast_scalar(
+                            dfb_input_mask_id,
+                            stats_cb_id,
+                            (g * block_w) + nt - (first_ch / tile_width),
+                            g * stats_tiles_per_entry,
+                            dst0);
+                        if (first_ch > nt * tile_width) {
+                            // The previous group's part of this row is in cb_x.
+                            reconfig_data_format_srca(dfb_x_id);
+                            if constexpr (enable_fp32_reconfig) {
+                                reconfig_data_format_srcb(stats_cb_id, dfb_x_id);
+                            }
+                            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_x_id);
+                            dfb_x.wait_front(1);
+                            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_x_id, 0, dst0);
+                            dfb_x.pop_front(1);
+                        }
+                        tile_regs_commit();
+                        const bool row_done = last_ch >= ((nt + 1) * tile_width) - 1;
+                        auto& dfb_pack = row_done ? dfb_row_stats : dfb_x;
+                        dfb_pack.reserve_back(1);
+                        tile_regs_wait();
+                        pack_tile(dst0, row_done ? dfb_row_stats_id : dfb_x_id);
+                        tile_regs_release();
+                        dfb_pack.push_back(1);
+                    }
+                }
+            }
+            dfb_row_stats.wait_front(2 * per_core_N);
+        }
+
         // Start Final Normalization
         if constexpr (fp32_sfpu_normalizer) {
             sfpu_normalize_bcast_scalar_init();
@@ -529,6 +582,36 @@ void kernel_main() {
                         // alias so its rd_ptr advance (via pop_front below) is synchronized with
                         // the reader's wr_ptr advance on the alias.
                         dfb_in0_welford.wait_front(1);
+                    }
+
+                    if constexpr (row_stats_normalize) {
+                        // (x - mean_row) * inv_std_row normalizes every group in the tile at once.
+                        reconfig_data_format(dfb_in0_id, dfb_row_stats_id);
+                        sub_bcast_rows_init(dfb_in0_id, dfb_row_stats_id);
+                        tile_regs_acquire();
+                        sub_tiles_bcast_rows(dfb_in0_id, dfb_row_stats_id, 0, nt, dst0);
+                        tile_regs_commit();
+                        dfb_xmm.reserve_back(1);
+                        tile_regs_wait();
+                        pack_tile(dst0, dfb_xmm_id);
+                        tile_regs_release();
+                        dfb_xmm.push_back(1);
+
+                        reconfig_data_format_srca(dfb_in0_id, dfb_xmm_id);
+                        mul_bcast_rows_init(dfb_xmm_id, dfb_row_stats_id);
+                        dfb_xmm.wait_front(1);
+                        tile_regs_acquire();
+                        mul_tiles_bcast_rows(dfb_xmm_id, dfb_row_stats_id, 0, per_core_N + nt, dst0);
+                        tile_regs_commit();
+                        dfb_xmm.pop_front(1);
+                        dfb_x.reserve_back(1);
+                        tile_regs_wait();
+                        pack_tile(dst0, dfb_x_id);
+                        tile_regs_release();
+                        dfb_x.push_back(1);
+                        // The affine blocks below expect srcb in cb_xmm's format.
+                        reconfig_data_format_srcb(dfb_xmm_id);
+                        min_group = num_groups;  // Skip the per-group loop.
                     }
 
                     uint32_t group_offset = 0;
@@ -800,13 +883,17 @@ void kernel_main() {
                 dfb_untilize_out_id,
                 compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
                 compute_kernel_lib::untilize_config::WaitMode::WaitUpfront,
-                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(per_core_M);
+                compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
+                dfb_untilize_in, dfb_untilize_out, per_core_M);
 #endif
         }
         // End Final Normalization
 
         dfb_ex_global.pop_front(2 * num_groups);
         dfb_ex2pe.pop_front(num_groups);
+        if constexpr (row_stats_normalize) {
+            dfb_row_stats.pop_front(2 * per_core_N);
+        }
         if constexpr (fp32_sfpu_normalizer) {
             dfb_ex_global_fp32.pop_front(2 * num_groups);
             dfb_ex2pe_fp32.pop_front(num_groups);

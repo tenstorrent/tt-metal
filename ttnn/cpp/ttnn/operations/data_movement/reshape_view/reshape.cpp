@@ -27,9 +27,16 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+
+#include <algorithm>
+#include <cmath>
 
 #include "reshape.hpp"
 #include "reshape_common.hpp"
+#include "reshape_host_retile.hpp"
 #include "device/reshape_device_operation.hpp"
 #include "reshape_force.hpp"
 #include "codegen/reshape_codegen_device_operation.hpp"
@@ -333,21 +340,6 @@ ttnn::Tensor reshape_rm(
         memory_config,
         sub_core_grid);
 }
-// With TileReshapeMapMode::RUNTIME_ROWS, a tiled reshape that keeps the last
-// dim runs natively on ReshapeViewTiledRowsProgramFactory, which compiles once
-// for every shape, where codegen's tile-rows program compiles per shape.
-// reshape_tiled asserts that each of them reaches that factory after the
-// squeeze to rank 3. Without the mode, routing and the native factories are as
-// before the row factory.
-static bool native_takes_row_factory(
-    const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const bool runtime_rows) {
-    const auto dtype = tensor.dtype();
-    const bool native_dtype = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
-                              dtype == DataType::UINT32 || is_block_float(dtype);
-    const auto& in = tensor.logical_shape();
-    return runtime_rows && native_dtype && ttnn::prim::reshape_tiled_rows_layout(tensor) && logical_shape.rank() >= 2 &&
-           in[-1] == logical_shape[-1] && in[-2] != 0 && logical_shape[-2] != 0;
-}
 }  // namespace detail
 
 ttnn::Tensor PerformView(
@@ -355,12 +347,27 @@ ttnn::Tensor PerformView(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     const uint32_t tile_first_dim = tt::constants::TILE_HEIGHT,
-    const uint32_t tile_second_dim = tt::constants::TILE_WIDTH) {
+    const uint32_t tile_second_dim = tt::constants::TILE_WIDTH,
+    const bool keep_input_tiles) {
     if (tensor.logical_shape() == logical_shape && tensor.padded_shape() == padded_shape) {
         return tensor;
     }
     if (logical_shape.rank() == 1) {
         return ttnn::experimental::view(tensor, logical_shape);
+    }
+    // A TILE tensor padded past the next tile multiple (e.g. by tilize_with_val_padding) keeps its tiles where they are
+    // in a view. When the last two dims don't change, the view keeps the input's padded last two dims and so reads the
+    // same tiles; a padded shape rebuilt from the logical shape would read one slice's padding as the next slice.
+    // Only view-style callers (ttnn.view and ttnn.reshape's view paths) ask for this: reshape_tiled's 3D view must
+    // keep the tight padded shape it asks for, since the reshape program it feeds assumes tight tiles.
+    const auto& input_logical_shape = tensor.logical_shape();
+    if (keep_input_tiles && detail::is_padded_past_next_tile(tensor) && logical_shape[-1] == input_logical_shape[-1] &&
+        logical_shape[-2] == input_logical_shape[-2]) {
+        const auto& input_padded_shape = tensor.padded_shape();
+        ttsl::SmallVector<uint32_t> view_padded_shape(logical_shape.cbegin(), logical_shape.cend());
+        view_padded_shape[view_padded_shape.size() - 2] = input_padded_shape[-2];
+        view_padded_shape[view_padded_shape.size() - 1] = input_padded_shape[-1];
+        return ttnn::experimental::view(tensor, logical_shape, ttnn::Shape(view_padded_shape));
     }
     if (tensor.layout() == ttnn::TILE_LAYOUT &&
         (logical_shape[-1] % tile_first_dim != 0 || logical_shape[-2] % tile_second_dim != 0)) {
@@ -405,8 +412,7 @@ ttnn::Tensor reshape_tiled(
     const std::optional<CoreRangeSet>& sub_core_grid,
     bool explicit_memory_config,
     const bool skip_padding_fill,
-    const bool pad_value_explicit,
-    const bool runtime_rows) {
+    const bool pad_value_explicit) {
     // fill_implicit_tile_padding takes float; integer pad is not bit-exact for all dtypes/values.
     const float fill_value = detail::pad_value_as_float(pad_value, tensor.dtype());
     // squeeze input tensor and requested shape to 3D
@@ -426,10 +432,6 @@ ttnn::Tensor reshape_tiled(
     const auto requested_padded_shape_3d = compute_padded_shape(requested_shape_3d);
     const auto input_padded_shape_3d = compute_padded_shape(input_tensor_shape_3d);
     auto tensor3d = PerformView(tensor, input_tensor_shape_3d, input_padded_shape_3d);
-    TT_ASSERT(
-        !detail::native_takes_row_factory(tensor, logical_shape, runtime_rows) ||
-            ttnn::prim::reshape_view_tiled_keeps_last_dim(tensor3d, requested_shape_3d, requested_padded_shape_3d),
-        "A reshape routed to native for the row factory would take the page-map factory");
 
     if (memory_config.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED ||
         memory_config.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
@@ -571,8 +573,7 @@ ttnn::Tensor reshape_tiled(
         requested_padded_shape_3d,
         updated_mem_config,
         recreate_mapping_tensor,
-        sub_core_grid,
-        runtime_rows);
+        sub_core_grid);
 
     // Fill rules:
     //   - Block-float (BFLOAT8_B / BFLOAT4_B): ALWAYS fill (skip_padding_fill is ignored). The downstream
@@ -602,6 +603,145 @@ ttnn::Tensor reshape_tiled(
 namespace ttnn::operations::data_movement::detail {
 namespace {
 
+// The fill value as the decode type T, converted as the device fills convert it: integers are truncated and
+// saturated (pack_scalar_into_uint32).
+template <typename T>
+T host_pad_value(float fill, tt::tt_metal::DataType dtype) {
+    if constexpr (std::is_same_v<T, float>) {
+        return fill;
+    } else if constexpr (std::is_same_v<T, bfloat16>) {
+        return bfloat16(fill);
+    } else if constexpr (std::is_same_v<T, int8_t>) {
+        return std::isnan(fill) ? int8_t{0} : static_cast<int8_t>(std::clamp(std::trunc(fill), -128.0f, 127.0f));
+    } else if constexpr (std::is_same_v<T, int32_t>) {
+        return std::bit_cast<int32_t>(pack_scalar_into_uint32(dtype, fill));
+    } else {
+        // UINT16 and UINT8 come back repeated in every lane; the low lane is the value.
+        return static_cast<T>(pack_scalar_into_uint32(dtype, fill));
+    }
+}
+
+// Decodes the host data as T and encodes it into spec, with fill in the tile padding when given (else 0).
+template <typename T>
+ttnn::Tensor host_encode(
+    const tt::tt_metal::HostTensor& host,
+    const tt::tt_metal::TensorSpec& spec,
+    tt::tt_metal::DataType decode_dtype,
+    std::optional<float> fill) {
+    if (!fill.has_value()) {
+        return ttnn::Tensor(tt::tt_metal::to_tensor_spec<T>(host, spec));
+    }
+    return ttnn::Tensor(
+        tt::tt_metal::host_tensor_to_tensor_spec_with_pad_value<T>(host, spec, host_pad_value<T>(*fill, decode_dtype)));
+}
+
+// to_tensor_spec decodes the host data as T: FLOAT32 when a block format is on either side, else the source dtype.
+ttnn::Tensor host_tensor_to_spec(
+    const ttnn::Tensor& tensor, const tt::tt_metal::TensorSpec& spec, std::optional<float> fill = std::nullopt) {
+    using tt::tt_metal::DataType;
+    const DataType decode_dtype =
+        tt::tt_metal::is_block_float(tensor.dtype()) || tt::tt_metal::is_block_float(spec.data_type())
+            ? DataType::FLOAT32
+            : tensor.dtype();
+    const auto& host = tensor.host_tensor();
+    switch (decode_dtype) {
+        case DataType::FLOAT32: return host_encode<float>(host, spec, decode_dtype, fill);
+        case DataType::BFLOAT16: return host_encode<bfloat16>(host, spec, decode_dtype, fill);
+        case DataType::INT32: return host_encode<int32_t>(host, spec, decode_dtype, fill);
+        case DataType::UINT32: return host_encode<uint32_t>(host, spec, decode_dtype, fill);
+        case DataType::UINT16: return host_encode<uint16_t>(host, spec, decode_dtype, fill);
+        case DataType::UINT8: return host_encode<uint8_t>(host, spec, decode_dtype, fill);
+        case DataType::INT8: return host_encode<int8_t>(host, spec, decode_dtype, fill);
+        default: TT_THROW("reshape: cannot re-tile a host tensor of dtype {}", tensor.dtype());
+    }
+}
+
+// A host TILE buffer is stored in tile order, so giving it a new shape is a reshape only when the tiles keep
+// their order: the this_is_view conditions minus the memory-config clauses, since a host tensor has no
+// placement. The input must also have the standard tile padding for its shape: with a caller-chosen padded
+// shape, the buffer holds more tiles than the new shape's spec describes. An ND-only readback is never kept as a
+// view: the host view of an ND-sharded tensor takes no change of padded shape.
+bool host_tile_view_keeps_order(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
+    const auto& tensor_shape = tensor.logical_shape();
+    // Only the padding matters here, so an interleaved config: a shard spec the tensor inherited may not fit the
+    // standard padded shape and would make the spec throw.
+    const tt::tt_metal::TensorSpec standard_spec(
+        tensor_shape,
+        tt::tt_metal::TensorLayout(
+            tensor.dtype(),
+            tt::tt_metal::PageConfig(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile()),
+            tt::tt_metal::MemoryConfig(tensor.memory_config().buffer_type())));
+    const uint32_t tile_height = tensor.tensor_spec().tile().get_height();
+    const uint32_t shape_last_dim = logical_shape.rank() >= 1 ? logical_shape[-1] : 1;
+    const uint32_t tensor_shape_last_dim = tensor_shape.rank() >= 1 ? tensor_shape[-1] : 1;
+    const uint32_t shape_second_last_dim = logical_shape.rank() >= 2 ? logical_shape[-2] : 1;
+    const uint32_t tensor_shape_second_last_dim = tensor_shape.rank() >= 2 ? tensor_shape[-2] : 1;
+    return !is_nd_sharded_memory_config(tensor.memory_config()) &&
+           tensor.padded_shape() == standard_spec.padded_shape() && tensor_shape_last_dim == shape_last_dim &&
+           (tensor_shape_second_last_dim == shape_second_last_dim ||
+            (shape_second_last_dim % tile_height == 0 && tensor_shape_second_last_dim % tile_height == 0));
+}
+
+// Goes through row-major on the host and tiles the data again with the input's dtype and tile shape. Block formats
+// have no row-major form, so that copy is FLOAT32. fill is the value for the new shape's tile padding;
+// without it the padding is 0. A host readback keeps its device memory config, whose shard spec is sized for the old
+// shape. So the row-major copy is interleaved, and a sharded output gets a shard spec derived for the new shape, as
+// the device reshape derives an inherited one.
+ttnn::Tensor retile_host_tensor(
+    const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, std::optional<float> fill) {
+    using tt::tt_metal::DataType;
+    using tt::tt_metal::PageConfig;
+    using tt::tt_metal::TensorLayout;
+    using tt::tt_metal::TensorSpec;
+    const DataType dtype = tensor.dtype();
+    const DataType row_major_dtype = tt::tt_metal::is_block_float(dtype) ? DataType::FLOAT32 : dtype;
+    const MemoryConfig interleaved(tensor.memory_config().buffer_type());
+    const TensorSpec row_major_spec(
+        tensor.logical_shape(), TensorLayout(row_major_dtype, PageConfig(ttnn::ROW_MAJOR_LAYOUT), interleaved));
+    const ttnn::Tensor reshaped =
+        ttnn::experimental::view(host_tensor_to_spec(tensor, row_major_spec), logical_shape, logical_shape);
+    const PageConfig tile_page(ttnn::TILE_LAYOUT, tensor.tensor_spec().tile());
+    const TensorSpec interleaved_tile_spec(logical_shape, TensorLayout(dtype, tile_page, interleaved));
+    MemoryConfig output_mem_config = drop_normalized_nd_shard_spec(tensor.memory_config());
+    if (is_nd_sharded_memory_config(output_mem_config)) {
+        output_mem_config = derive_nd_shard_spec_for_reshaped_output(
+            output_mem_config, tensor.padded_shape(), interleaved_tile_spec.padded_shape(), /*is_tiled=*/true);
+    } else if (output_mem_config.is_sharded()) {
+        output_mem_config = recompute_shard_spec_for_output(
+            output_mem_config, interleaved_tile_spec, /*explicit_memory_config=*/false, output_mem_config.shard_spec());
+    }
+    return host_tensor_to_spec(
+        reshaped, TensorSpec(logical_shape, TensorLayout(dtype, tile_page, output_mem_config)), fill);
+}
+
+}  // namespace
+
+std::optional<ttnn::Tensor> retile_host_reshape(
+    const ttnn::Tensor& tensor,
+    const ttnn::Shape& logical_shape,
+    const ttnn::Shape& padded_shape,
+    const std::optional<PadValue>& pad_value,
+    bool skip_padding_fill) {
+    if (tensor.layout() != ttnn::TILE_LAYOUT || padded_shape != logical_shape ||
+        logical_shape.volume() != tensor.logical_volume() || host_tile_view_keeps_order(tensor, logical_shape)) {
+        return std::nullopt;
+    }
+    // MX tensors take only views, on the host as on device.
+    TT_FATAL(
+        !tt::tt_metal::is_mx(tensor.dtype()),
+        "reshape of a host MX tensor ({}) supports only views that keep its tiles in order; {} -> {} would re-tile it",
+        tensor.dtype(),
+        tensor.logical_shape(),
+        logical_shape);
+    std::optional<float> fill;
+    if (pad_value.has_value() && (!skip_padding_fill || tt::tt_metal::is_block_float(tensor.dtype()))) {
+        fill = pad_value_as_float(*pad_value, tensor.dtype());
+    }
+    return retile_host_tensor(tensor, logical_shape, fill);
+}
+
+namespace {
+
 enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
 
 // The codegen plan when routing should take it. The padded shape and pad_value are free-function arguments the prim
@@ -612,10 +752,8 @@ std::optional<reshape_codegen::LaunchPlan> routed_codegen_plan(
     const ttnn::Shape& padded_shape,
     const std::optional<PadValue>& pad_value,
     const MemoryConfig& mem_config,
-    const std::optional<CoreRangeSet>& sub_core_grid,
-    const bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grid) {
     if (!operations::data_movement::codegen_supported_on_arch(tensor) ||
-        native_takes_row_factory(tensor, logical_shape, runtime_rows) ||
         reshape_codegen::call_contract_violation(tensor, logical_shape, padded_shape, pad_value) != nullptr) {
         return std::nullopt;
     }
@@ -707,6 +845,9 @@ ttnn::Tensor reshape_dispatch(
     TT_FATAL(logical_shape.volume() != 0, "Tensor volume is not 0, but shape volume is 0");
 
     if (!is_device_tensor(tensor)) {
+        if (auto retiled = retile_host_reshape(tensor, logical_shape, padded_shape, pad_value, skip_padding_fill)) {
+            return *retiled;
+        }
         // This case has been allowed in the past though it means introducing padding values to the data.
         // Host tensors can't be device-sharded, so this is a pure view and a requested ND/sharded
         // output config is not applied here.
@@ -758,7 +899,7 @@ ttnn::Tensor reshape_dispatch(
         tensor.memory_config().nd_shard_spec().has_value() && effective_view_padded_shape == tensor.padded_shape() &&
         shape_last_dim == tensor_shape_last_dim) {
         return operations::data_movement::PerformView(
-            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
+            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
     }
 
     if (nd_output || nd_input) {
@@ -793,6 +934,56 @@ ttnn::Tensor reshape_dispatch(
         return ttnn::to_memory_config(interleaved_result, output_mem_config);
     }
 
+    // A TILE tensor padded past the next tile multiple holds padding between the values of consecutive slices. A view
+    // reads it in place only when the last two dims don't change (PerformView keeps the input's tiles then), and the
+    // reshape programs read tight tiles, so any other reshape first copies the input into tight tiles.
+    if ((shape_last_dim != tensor_shape_last_dim || shape_second_last_dim != tensor_shape_second_last_dim) &&
+        is_padded_past_next_tile(tensor)) {
+        // A sharded input's shard spec describes its over-padded tiles, not the tight ones, so it first moves to DRAM
+        // interleaved, as an ND-sharded input does above, and its copy and reshape run there. The result then goes
+        // where the reshape of a sharded input puts its output: the caller's config, or the input's sharding
+        // re-derived for the new shape.
+        const bool stage_in_dram = tensor.memory_config().is_sharded();
+        const MemoryConfig dram_interleaved{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+        const Tensor working = stage_in_dram ? ttnn::to_memory_config(tensor, dram_interleaved) : tensor;
+        const auto tight_tensor = ttnn::to_layout(
+            ttnn::to_layout(working, ttnn::ROW_MAJOR_LAYOUT, std::nullopt, std::nullopt, sub_core_grid),
+            ttnn::TILE_LAYOUT,
+            tensor.dtype(),
+            std::nullopt,
+            sub_core_grid);
+        auto result = reshape_dispatch(
+            tight_tensor,
+            logical_input_shape,
+            padded_input_shape,
+            stage_in_dram ? std::optional<MemoryConfig>(dram_interleaved) : memory_config,
+            pad_value,
+            reshape_map_mode,
+            sub_core_grid,
+            skip_padding_fill,
+            impl);
+        if (!stage_in_dram) {
+            return result;
+        }
+        if (!mem_config.is_sharded()) {
+            return ttnn::to_memory_config(result, mem_config);
+        }
+        // As in reshape_tiled: the spec handed to recompute_shard_spec_for_output is interleaved in the output's
+        // buffer type, which the derived shard spec takes.
+        const auto output_spec = tt::tt_metal::TensorSpec(
+            result.logical_shape(),
+            tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+                result.dtype(),
+                result.tensor_spec().page_config(),
+                MemoryConfig{TensorMemoryLayout::INTERLEAVED, mem_config.buffer_type()},
+                result.logical_shape(),
+                result.padded_shape()));
+        return ttnn::to_memory_config(
+            result,
+            recompute_shard_spec_for_output(
+                mem_config, output_spec, explicit_memory_config, tensor.memory_config().shard_spec()));
+    }
+
     // A metadata-only view keeps the input's buffer, so it only needs matching sharded-ness and
     // L1/DRAM placement. Full MemoryConfig equality is deliberately avoided: operator== is
     // provenance-sensitive and would force needless reshards on functionally-identical configs.
@@ -806,17 +997,11 @@ ttnn::Tensor reshape_dispatch(
 
     if (this_is_view) {
         return operations::data_movement::PerformView(
-            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
+            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
     }
     if (impl == ReshapeImpl::ROUTED) {
-        if (auto plan = routed_codegen_plan(
-                tensor,
-                logical_shape,
-                padded_shape,
-                pad_value,
-                mem_config,
-                sub_core_grid,
-                reshape_map_mode == TileReshapeMapMode::RUNTIME_ROWS)) {
+        if (auto plan =
+                routed_codegen_plan(tensor, logical_shape, padded_shape, pad_value, mem_config, sub_core_grid)) {
             return ttnn::prim::reshape_codegen(tensor, logical_shape, mem_config, sub_core_grid, std::move(*plan));
         }
     }
@@ -858,8 +1043,7 @@ ttnn::Tensor reshape_dispatch(
         sub_core_grid,
         explicit_memory_config,
         skip_padding_fill,
-        pad_value_explicit,
-        reshape_map_mode == TileReshapeMapMode::RUNTIME_ROWS);
+        pad_value_explicit);
 }
 
 }  // namespace

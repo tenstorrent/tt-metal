@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/reshape_view/device/reshape_device_operation.hpp"
-#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -12,13 +11,9 @@
 namespace ttnn::prim {
 
 ReshapeViewDeviceOperation::program_factory_t ReshapeViewDeviceOperation::select_program_factory(
-    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
     if (tensor_args.input.layout() == Layout::ROW_MAJOR) {
         return ReshapeViewRMProgramFactory{};
-    }
-    if (operation_attributes.runtime_rows &&
-        reshape_view_tiled_keeps_last_dim(operation_attributes, tensor_args.input)) {
-        return ReshapeViewTiledRowsProgramFactory{};
     }
     return ReshapeViewTiledProgramFactory{};
 }
@@ -61,15 +56,12 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
                                               ? reshape_rm_num_dest_write_slots(operation_attributes, tensor_args)
                                               : 0u;
 
-    if (std::holds_alternative<ReshapeViewTiledRowsProgramFactory>(program_factory) &&
-        reshape_view_tiled_rows_is_shape_free(operation_attributes, tensor_args.input)) {
-        // The key keeps only the row (dtype and last dim) and the buffers.
-        const auto& input = tensor_args.input;
-        return tt::tt_metal::operation::hash_operation<ReshapeViewDeviceOperation>(
-            program_factory.index(),
-            operation_attributes.output_mem_config,
-            ttnn::operations::common::hash_spec_row_width(input));
-    }
+    // On Quasar the tiled program's pair count can depend on the L1 free at build time, so two calls with the same
+    // specs can need different programs.
+    const uint32_t tiled_num_pairs =
+        std::holds_alternative<ReshapeViewTiledProgramFactory>(program_factory)
+            ? ReshapeViewTiledProgramFactory::num_pairs(operation_attributes, tensor_args.input)
+            : 0u;
 
     // don't hash on operation_attributes_t::recreate_mapping_tensor
     return tt::tt_metal::operation::hash_operation<ReshapeViewDeviceOperation>(
@@ -81,7 +73,8 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
         operation_attributes.sub_core_grid.has_value() ? operation_attributes.sub_core_grid.value()
                                                        : CoreRangeSet(CoreRange({0, 0}, {0, 0})),
         tensor_args,
-        program_factory.index());
+        program_factory.index(),
+        tiled_num_pairs);
 }
 
 ttnn::Tensor reshape_view(
@@ -90,16 +83,10 @@ ttnn::Tensor reshape_view(
     const ttnn::Shape& padded_output_shape,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool recreate_mapping_tensor,
-    const std::optional<CoreRangeSet>& sub_core_grid,
-    bool runtime_rows) {
+    const std::optional<CoreRangeSet>& sub_core_grid) {
     return ttnn::device_operation::launch<ReshapeViewDeviceOperation>(
         ReshapeViewParams{
-            logical_output_shape,
-            padded_output_shape,
-            output_mem_config,
-            recreate_mapping_tensor,
-            sub_core_grid,
-            runtime_rows},
+            logical_output_shape, padded_output_shape, output_mem_config, recreate_mapping_tensor, sub_core_grid},
         ReshapeViewInputs{input});
 }
 

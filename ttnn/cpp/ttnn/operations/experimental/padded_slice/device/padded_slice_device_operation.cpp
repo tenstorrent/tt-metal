@@ -3,16 +3,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "padded_slice_device_operation.hpp"
-#include "ttnn/operations/common/hash_without_rows.hpp"
+
+#include <cmath>
 
 #include "ttnn/device_operation.hpp"
-#include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
+
+namespace {
+
+// pad_value is a float, but an integer output takes it through a float to integer cast, which is undefined for a
+// fractional, non-finite or out-of-range value. The bounds are powers of two, which a float holds exactly.
+bool pad_value_fits_output_dtype(float value, DataType dtype) {
+    switch (dtype) {
+        case DataType::INT32:
+            return std::isfinite(value) && std::trunc(value) == value && value >= -2147483648.0f &&
+                   value < 2147483648.0f;
+        case DataType::UINT32:
+            return std::isfinite(value) && std::trunc(value) == value && value >= 0.0f && value < 4294967296.0f;
+        case DataType::UINT16:
+            return std::isfinite(value) && std::trunc(value) == value && value >= 0.0f && value < 65536.0f;
+        case DataType::UINT8:
+            return std::isfinite(value) && std::trunc(value) == value && value >= 0.0f && value < 256.0f;
+        case DataType::INT8:
+            return std::isfinite(value) && std::trunc(value) == value && value >= -128.0f && value < 128.0f;
+        default: return true;
+    }
+}
+
+}  // namespace
 
 PaddedSliceDeviceOperation::program_factory_t PaddedSliceDeviceOperation::select_program_factory(
     const operation_attributes_t& /*args*/, const tensor_args_t& tensor_args) {
@@ -40,9 +63,6 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
         input_tensor_a.padded_shape().rank() == args.padded_slice_start.rank() &&
             args.padded_slice_start.rank() == args.padded_slice_end.rank(),
         "Padded slice start, end and input tensor must all have the same rank");
-    // With runtime_shape, the H and W ends of a row-major input may lie past
-    // it, and the reader fills that part with zeros.
-    const bool ends_may_pass_input = padded_slice_rm_is_shape_free(args, tensor_args);
     for (uint32_t i = 0; i < input_tensor_a.padded_shape().rank(); i++) {
         TT_FATAL(
             args.padded_slice_start[i] < input_tensor_a.padded_shape()[i],
@@ -51,7 +71,7 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
             input_tensor_a.padded_shape()[i],
             i);
         TT_FATAL(
-            args.padded_slice_end[i] <= input_tensor_a.padded_shape()[i] || (ends_may_pass_input && (i == 1 || i == 2)),
+            args.padded_slice_end[i] <= input_tensor_a.padded_shape()[i],
             "Ends {} must be less than or equal to the shape of the tensor {}",
             args.padded_slice_end[i],
             input_tensor_a.padded_shape()[i]);
@@ -62,6 +82,16 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
             args.padded_slice_start[i],
             args.padded_slice_end[i]);
     }
+    if (args.pad_value.has_value()) {
+        const auto output_dtype = tensor_args.preallocated_output.has_value()
+                                      ? tensor_args.preallocated_output->dtype()
+                                      : compute_output_specs(args, tensor_args).data_type();
+        TT_FATAL(
+            pad_value_fits_output_dtype(*args.pad_value, output_dtype),
+            "pad_value {} must be a finite integer that fits the {} output dtype",
+            *args.pad_value,
+            output_dtype);
+    }
     if (tensor_args.preallocated_output.has_value()) {
         const auto output_shape_required = compute_output_specs(args, tensor_args).padded_shape();
         const auto& out_tensor = tensor_args.preallocated_output.value();
@@ -71,35 +101,6 @@ void PaddedSliceDeviceOperation::validate_on_program_cache_miss(
             output_shape_required,
             out_tensor.padded_shape());
     }
-}
-
-bool padded_slice_rm_is_shape_free(const PaddedSliceParams& args, const PaddedSliceInputs& tensor_args) {
-    const auto& input = tensor_args.input;
-    return args.runtime_shape && input.layout() == Layout::ROW_MAJOR && !input.is_sharded() &&
-           !tensor_args.preallocated_output.has_value() && args.output_mem_config.is_sharded();
-}
-
-ttsl::hash::hash_t PaddedSliceDeviceOperation::compute_program_hash(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    if (!padded_slice_rm_is_shape_free(args, tensor_args)) {
-        return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<PaddedSliceDeviceOperation>, args, tensor_args);
-    }
-    // The program follows the slice's extent, the output sharding, the channel
-    // start (whether reads are aligned) and the input's row (the page size).
-    // The start and the input's outer and spatial sizes reach it as runtime
-    // args.
-    const auto& input = tensor_args.input;
-    ttsl::SmallVector<uint32_t> extent(args.padded_slice_end.rank());
-    for (uint32_t i = 0; i < extent.size(); i++) {
-        extent[i] = args.padded_slice_end[i] - args.padded_slice_start[i];
-    }
-    return tt::tt_metal::operation::hash_operation<PaddedSliceDeviceOperation>(
-        extent,
-        args.padded_slice_start[-1],
-        args.step,
-        args.output_mem_config,
-        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 tt::tt_metal::TensorSpec PaddedSliceDeviceOperation::compute_output_specs(
@@ -151,7 +152,7 @@ ttnn::experimental::prim::PaddedSliceDeviceOperation::tensor_return_value_t padd
     const ttnn::Shape& step,
     const MemoryConfig& output_mem_config,
     const std::optional<Tensor>& preallocated_output,
-    bool runtime_shape) {
+    const std::optional<float>& pad_value) {
     using OperationType = ttnn::experimental::prim::PaddedSliceDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -159,7 +160,7 @@ ttnn::experimental::prim::PaddedSliceDeviceOperation::tensor_return_value_t padd
         .padded_slice_end = padded_slice_end,
         .step = step,
         .output_mem_config = output_mem_config,
-        .runtime_shape = runtime_shape};
+        .pad_value = pad_value};
     auto tensor_args = OperationType::tensor_args_t{.input = input, .preallocated_output = preallocated_output};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);

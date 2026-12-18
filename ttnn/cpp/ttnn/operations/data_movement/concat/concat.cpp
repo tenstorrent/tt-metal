@@ -270,8 +270,7 @@ ttnn::Tensor concat_native(
     int dim,
     const MemoryConfig& mem_config,
     unsigned int groups,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
     const ttnn::Tensor& first_tensor = input_tensors.front();
     const int rank = first_tensor.logical_shape().rank();
 
@@ -302,15 +301,6 @@ ttnn::Tensor concat_native(
     if (ttnn::prim::can_use_tiled_unaligned_concat(
             input_tensors, static_cast<uint32_t>(dim), groups, mem_config, /*output_already_allocated=*/false)) {
         return ttnn::operations::data_movement::concat_impl(input_tensors, dim, groups, mem_config, sub_core_grids);
-    }
-
-    // With runtime_rows, a tile row concat uses ConcatTiledRowShiftProgramFactory;
-    // without it, inputs whose rows are not whole tiles go through untilize ->
-    // row-major concat -> retilize below.
-    if (runtime_rows && ttnn::prim::can_use_tiled_row_shift_concat(
-                              input_tensors, static_cast<uint32_t>(dim), groups, mem_config, sub_core_grids)) {
-        return ttnn::operations::data_movement::concat_impl(
-            input_tensors, dim, groups, mem_config, sub_core_grids, /*runtime_rows=*/true);
     }
 
     // Issue #43371: When concat is on the last dim and the last dim is not buffer-aligned,
@@ -398,14 +388,13 @@ ttnn::Tensor concat_native(
                     chunk_inputs.push_back(ttnn::slice(t, starts, ends, step, mem_config));
                 }
 
-                chunk_outputs.push_back(
-                    concat_native(chunk_inputs, dim, mem_config, groups, sub_core_grids, runtime_rows));
+                chunk_outputs.push_back(concat_native(chunk_inputs, dim, mem_config, groups, sub_core_grids));
             }
 
             if (chunk_outputs.size() == 1) {
                 return chunk_outputs[0];
             }
-            return concat_native(chunk_outputs, rank - 2, mem_config, 1, sub_core_grids, runtime_rows);
+            return concat_native(chunk_outputs, rank - 2, mem_config, 1, sub_core_grids);
         }
     }
 
@@ -527,8 +516,7 @@ ttnn::Tensor concat_force_native(
     if (prepared.passthrough) {
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
     }
-    return concat_native(
-        prepared.inputs, prepared.dim, prepared.mem_config, groups, sub_core_grids, /*runtime_rows=*/false);
+    return concat_native(prepared.inputs, prepared.dim, prepared.mem_config, groups, sub_core_grids);
 }
 
 ttnn::Tensor concat_force_codegen(
@@ -564,23 +552,13 @@ ttnn::Tensor concat(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<ttnn::Tensor>& optional_output_tensor,
     unsigned int groups,
-    const std::optional<ttnn::CoreRangeSet>& sub_core_grids,
-    bool runtime_rows) {
+    const std::optional<ttnn::CoreRangeSet>& sub_core_grids) {
     namespace dm = operations::data_movement;
     namespace cc = dm::concat_codegen;
     TT_FATAL(!optional_output_tensor.has_value(), "optional output tensor currently unsupported!");
     auto prepared = dm::detail::prepare_concat(input_tensors, dim, memory_config, groups);
     if (prepared.passthrough) {
         return ttnn::to_memory_config(*prepared.passthrough, prepared.mem_config, std::nullopt);
-    }
-
-    // Codegen takes row-major inputs only, so this changes nothing today, but
-    // keeps the row-shift factory if codegen gains tiled inputs.
-    if (runtime_rows &&
-        ttnn::prim::can_use_tiled_row_shift_concat(
-            prepared.inputs, static_cast<uint32_t>(prepared.dim), groups, prepared.mem_config, sub_core_grids)) {
-        return dm::detail::concat_native(
-            prepared.inputs, prepared.dim, prepared.mem_config, groups, sub_core_grids, /*runtime_rows=*/true);
     }
 
     const ttnn::prim::ConcatCodegenParams params{
@@ -594,8 +572,7 @@ ttnn::Tensor concat(
         !cc::is_demoted(prepared.inputs, params) && cc::fits_live_l1(prepared.inputs, params)) {
         return ttnn::prim::concat_codegen(prepared.inputs, params);
     }
-    return dm::detail::concat_native(
-        prepared.inputs, prepared.dim, prepared.mem_config, groups, sub_core_grids, runtime_rows);
+    return dm::detail::concat_native(prepared.inputs, prepared.dim, prepared.mem_config, groups, sub_core_grids);
 }
 
 }  // namespace ttnn

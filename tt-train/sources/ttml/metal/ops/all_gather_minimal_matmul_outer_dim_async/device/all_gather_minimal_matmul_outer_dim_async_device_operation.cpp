@@ -92,9 +92,10 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
                 shape);
         }
     };
-    check_matrix(g_shape, "gathered");
     if (dims.gather_in0) {
         check_matrix(x_shape, "input");  // as the second operand it has no leading dims to fold into M
+    } else {
+        check_matrix(g_shape, "gathered");
     }
     TT_FATAL(
         x_shape[dims.input_k] == g_shape[dims.gathered_k],
@@ -183,10 +184,6 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
     if (attrs.config.has_value()) {
         const auto& cfg = attrs.config.value();
         TT_FATAL(
-            !cfg.transpose_core_grid.has_value(),
-            "{}: chooses its own grid orientation, so the config must not set transpose_core_grid.",
-            kOp);
-        TT_FATAL(
             cfg.M_block_size > 0 && cfg.K_block_size > 0 && cfg.N_block_size > 0,
             "{}: block sizes must be > 0, got M_block_size={}, K_block_size={}, N_block_size={}.",
             kOp,
@@ -237,6 +234,8 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
             get_dest_reg_count(attrs.compute_kernel_config));
     }
 
+    TT_FATAL(
+        !attrs.copy_local_stripe || attrs.gather_in0, "{}: copy_local_stripe is only supported with gather_in0", kOp);
     TT_FATAL(attrs.num_links >= 1, "{}: num_links must be >= 1, got {}.", kOp, attrs.num_links);
     const ttnn::CoreCoord matmul_grid =
         attrs.config.has_value() ? attrs.config->compute_with_storage_grid_size : device_grid;
@@ -332,7 +331,8 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     uint32_t num_links,
     bool transpose_b,
-    bool gather_in0) {
+    bool gather_in0,
+    bool copy_local_stripe) {
     using OperationType =
         ttml::metal::ops::all_gather_minimal_matmul_outer_dim_async::AllGatherMinimalMatmulOuterDimAsyncDeviceOperation;
     // The ring size below comes from the input's mesh, before validation runs.
@@ -365,7 +365,8 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
             .num_links = num_links,
             .semaphores = multi_device_global_semaphore,
             .transpose_b = transpose_b,
-            .gather_in0 = gather_in0},
+            .gather_in0 = gather_in0,
+            .copy_local_stripe = copy_local_stripe},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .gathered_tensor = gathered_tensor,

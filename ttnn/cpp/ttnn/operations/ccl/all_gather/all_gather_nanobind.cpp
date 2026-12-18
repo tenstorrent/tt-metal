@@ -32,7 +32,6 @@ using AllGatherFn = ttnn::Tensor (*)(
     std::optional<uint32_t>,
     std::optional<uint32_t>,
     std::optional<uint32_t>,
-    bool,
     bool);
 
 void bind_all_gather(nb::module_& mod) {
@@ -55,7 +54,6 @@ void bind_all_gather(nb::module_& mod) {
             num_workers_per_link (int, optional): Deprecated and ignored; retained for backward compatibility. Will be removed in a future release.
             num_buffers_per_channel (int, optional): Deprecated and ignored; retained for backward compatibility. Will be removed in a future release.
             use_l1_small_for_semaphores (bool, optional): Deprecated and ignored; retained for backward compatibility. Will be removed in a future release.
-            runtime_rows (bool, optional): For a tiled gather that takes the composite path, broadcasts with a program that takes the row count at run time, and on dim -2 also concatenates with one, so one program set serves every row count. The output's padding columns then keep the inputs' values rather than zeros. Defaults to False.
 
         Returns:
             ttnn.Tensor: The gathered tensor, with output_shape = input_shape for all the unspecified dimensions, and output_shape[dim] = input_shape[dim] * num_devices, where num_devices is the number of devices along the `cluster_axis` if specified, else the total number of devices in the mesh.
@@ -93,8 +91,7 @@ void bind_all_gather(nb::module_& mod) {
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none(),
-        nb::arg("use_l1_small_for_semaphores") = false,
-        nb::arg("runtime_rows") = false);
+        nb::arg("use_l1_small_for_semaphores") = false);
 }
 
 }  // namespace ttnn::operations::ccl
