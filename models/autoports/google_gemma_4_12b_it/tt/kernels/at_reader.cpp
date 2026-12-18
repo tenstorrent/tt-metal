@@ -4,7 +4,7 @@
 // matmul_blocks wants for Q K^T) and the V tiles (slot t*DHt + d) through the page table. With AT_V_WRITER the
 // writer reads V (on the other NoC) and this kernel only K.
 //
-// Compile-time args: cb_q, cb_k, cb_v, cb_ctrl, cb_scr, B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG,
+// Compile-time args: cb_q, cb_k, cb_v, cb_ctrl, cb_scr, B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, TH,
 //                    ktb, MAXE, RB, then TensorAccessor args: k, v, page_table, pos
 // Runtime args: w, q_addr, k_addr, v_addr, pt_addr, pos_addr, pt_page_bytes, then B user cores (x, y)
 #include <stdint.h>
@@ -28,10 +28,11 @@ constexpr uint32_t NKV = get_compile_time_arg_val(10);
 constexpr uint32_t WIN = get_compile_time_arg_val(11);
 constexpr uint32_t CK = get_compile_time_arg_val(12);
 constexpr uint32_t ipw = get_compile_time_arg_val(13);
-constexpr uint32_t ktb = get_compile_time_arg_val(18);
-constexpr uint32_t MAXE = get_compile_time_arg_val(19);
-constexpr uint32_t RB = get_compile_time_arg_val(20);  // reads between barriers (chip-wide reads in flight bounded)
-constexpr uint32_t TA0 = 21;
+constexpr uint32_t TH = get_compile_time_arg_val(18);  // q-row tile height
+constexpr uint32_t ktb = get_compile_time_arg_val(19);
+constexpr uint32_t MAXE = get_compile_time_arg_val(20);
+constexpr uint32_t RB = get_compile_time_arg_val(21);  // reads between barriers (chip-wide reads in flight bounded)
+constexpr uint32_t TA0 = 22;
 
 void kernel_main() {
     uint32_t a = 0;
@@ -65,7 +66,13 @@ void kernel_main() {
     {
         const uint32_t ux = get_arg_val<uint32_t>(uc0 + 2 * u);
         const uint32_t uy = get_arg_val<uint32_t>(uc0 + 2 * u + 1);
-        noc_async_read(get_noc_addr(ux, uy, q_addr), get_write_ptr(cb_q), DHt * 2048);
+        // rows 0..TH-1 of each [32, 32] tile: TH rows of face 0, then of face 1
+        const uint32_t qw = get_write_ptr(cb_q);
+        for (uint32_t d = 0; d < DHt; ++d) {
+            const uint64_t src = get_noc_addr(ux, uy, q_addr + d * 2048);
+            noc_async_read(src, qw + d * TH * 64, TH * 32);
+            noc_async_read(src + 512, qw + d * TH * 64 + TH * 32, TH * 32);
+        }
     }
     noc_async_read_barrier();
     const int32_t pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[u];

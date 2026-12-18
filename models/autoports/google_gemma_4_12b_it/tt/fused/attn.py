@@ -74,6 +74,7 @@ def build_program(
     chunk=None,
     v_on_writer=True,
     rb=None,
+    th=8,
 ):
     glob = kind == "global"
     hd = cfg.g_head_dim if glob else cfg.s_head_dim
@@ -82,6 +83,8 @@ def build_program(
     NQ = 8  # q heads per chip
     HPG = NQ // G
     S = splits or SPLITS[kind]
+    TH = th  # q-row tile height: 8 rows hold the chip's 8 q heads (a full 32-row tile does 4x the matmul work)
+    assert NQ <= TH <= 32
     CK = chunk or CHUNK[kind]
     BT = k_cache.shape[2] // 32  # key tiles per cache block
     NKV = k_cache.shape[1]
@@ -102,21 +105,23 @@ def build_program(
     ids = {}
     cbs = []
 
-    def cb(name, ntiles, df=bf, page=None):
+    tdesc = ttnn.TileDescriptor(TH, 32)
+
+    def cb(name, ntiles, df=bf, page=None, tiny=True):
+        """tiny: a q-row buffer ([TH, 32] bf16 tiles: rows = this chip's q heads)."""
         i = len(ids)
         ids[name] = i
-        pg = page or TB[df]
-        cbs.append(
-            ttnn.CBDescriptor(
-                total_size=pg * ntiles,
-                core_ranges=wcrs,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg)],
-            )
-        )
+        if tiny and df == bf and page is None:
+            pg = TH * 64
+            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg, tile=tdesc)
+        else:
+            pg = page or TB[df]
+            fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=df, page_size=pg)
+        cbs.append(ttnn.CBDescriptor(total_size=pg * ntiles, core_ranges=wcrs, format_descriptors=[fmt]))
 
     cb("q", DHt)  # one (user, kv head) per worker: q is read once
-    cb("k", 2 * CK * DHt, kv_df)
-    cb("v", 2 * CK * DHt, kv_df)
+    cb("k", 2 * CK * DHt, kv_df, tiny=False)
+    cb("v", 2 * CK * DHt, kv_df, tiny=False)
     cb("mask", 2 * CK)
     cb("scale", 1)
     cb("ctrl", 2, ttnn.uint32, page=64)
@@ -148,7 +153,7 @@ def build_program(
     sems = [ttnn.SemaphoreDescriptor(id=r, core_ranges=wcrs, initial_value=0) for r in range(nr)]
 
     ta = lambda t: ttnn.TensorAccessorArgs(t).get_compile_time_args()
-    common = [B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG]
+    common = [B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, TH]
 
     nrd = W * (2 if v_on_writer else 1)  # reading RISCs
     RB = max(1, (512 // nrd) * 1152 // ktb) if rb is None else rb  # the stock SDPA reader's in-flight bound

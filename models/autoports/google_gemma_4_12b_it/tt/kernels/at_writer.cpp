@@ -7,7 +7,7 @@
 // With AT_V_WRITER it also reads the V chunks (on its NoC, beside the reader's K reads).
 //
 // Compile-time args: cb_scale, cb_mask, cb_wscr, cb_io, cb_im, cb_il, cb_so, cb_sm, cb_sl, cb_fin, cb_v,
-//                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, ktb, MAXE, RB,
+//                    B, G, S, DHt, BT, NKV, WIN, CK, ipw, R, rounds, nlev, HPG, TH, ktb, MAXE, RB,
 //                    then TensorAccessor args: pos, v, page_table
 // Runtime args: w, pos_addr, out_addr, v_addr, pt_addr, pt_page_bytes, 8 output cores (x, y), W worker cores (x, y)
 #include <stdint.h>
@@ -39,13 +39,15 @@ constexpr uint32_t CK = get_compile_time_arg_val(18);
 constexpr uint32_t ipw = get_compile_time_arg_val(19);
 constexpr uint32_t rounds = get_compile_time_arg_val(21);
 constexpr uint32_t HPG = get_compile_time_arg_val(23);
-constexpr uint32_t ktb = get_compile_time_arg_val(24);
-constexpr uint32_t RB = get_compile_time_arg_val(26);
-constexpr uint32_t TA0 = 27;
-constexpr uint32_t TILE = 2048;  // bf16 tile bytes
+constexpr uint32_t TH = get_compile_time_arg_val(24);
+constexpr uint32_t ktb = get_compile_time_arg_val(25);
+constexpr uint32_t RB = get_compile_time_arg_val(27);
+constexpr uint32_t TA0 = 28;
+constexpr uint32_t TILE = TH * 64;  // q-row tile bytes ([TH, 32] bf16: face 0 then face 1, TH rows of 16 each)
 constexpr uint32_t NEG_INF = 0xFF80u;
 
-// mask tile: column c of key tile `tile` is 0 when the key is in [lo, p] and in the split, else -inf; all rows alike
+// mask tile ([TH, 32]): column c of key tile `tile` is 0 when the key is in [lo, p] and in the split, else -inf;
+// all rows alike
 inline void fill_mask(uint32_t l1, uint32_t tile, uint32_t end, uint32_t lo, uint32_t p) {
     volatile tt_l1_ptr uint32_t* tp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
     for (uint32_t half = 0; half < 2; ++half) {
@@ -59,12 +61,10 @@ inline void fill_mask(uint32_t l1, uint32_t tile, uint32_t end, uint32_t lo, uin
             }
             wv[c2] = v2;
         }
-        for (uint32_t rf = 0; rf < 2; ++rf) {
-            volatile tt_l1_ptr uint32_t* f = tp + (rf * 2 + half) * 128;
-            for (uint32_t r = 0; r < 16; ++r) {
-                for (uint32_t c2 = 0; c2 < 8; ++c2) {
-                    f[r * 8 + c2] = wv[c2];
-                }
+        volatile tt_l1_ptr uint32_t* f = tp + half * TH * 8;
+        for (uint32_t r = 0; r < TH; ++r) {
+            for (uint32_t c2 = 0; c2 < 8; ++c2) {
+                f[r * 8 + c2] = wv[c2];
             }
         }
     }
@@ -209,12 +209,11 @@ void kernel_main() {
             const uint32_t h = g * HPG + r;
             const uint32_t ox = get_arg_val<uint32_t>(oc0 + 2 * h);
             const uint32_t oy = get_arg_val<uint32_t>(oc0 + 2 * h + 1);
-            const uint32_t srow = (h >> 4) * 1024 + (h & 15) * 32;
             for (uint32_t d = 0; d < DHt; ++d) {
-                const uint32_t s = src0 + d * TILE + srow;
-                const uint64_t dst = get_noc_addr(ox, oy, out_addr + d * TILE + drow);
+                const uint32_t s = src0 + d * TILE + h * 32;  // row h of face 0; face 1 is TH rows on
+                const uint64_t dst = get_noc_addr(ox, oy, out_addr + d * 2048 + drow);
                 noc_async_write(s, dst, 32);
-                noc_async_write(s + 512, dst + 512, 32);
+                noc_async_write(s + TH * 32, dst + 512, 32);
             }
         }
         noc_async_write_barrier();

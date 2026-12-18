@@ -8,7 +8,7 @@
 //
 // Compile-time args: q, k, v, mask, scale, ctrl, qk, oim, acc, cmax, pmax, csum, psum, ed1, ed2, io, im, il, so, sm,
 //                    sl, fin, then 5 x (lo, lm, ll) level buffers, then B, G, S, DHt, BT, NKV, WIN, CK, ipw, R,
-//                    rounds, nlev, HPG, scale_fp32
+//                    rounds, nlev, HPG, TH, scale_fp32
 // Runtime args: w
 #define REDUCE_OP (PoolType::MAX)
 #define REDUCE_DIM (ReduceDim::REDUCE_ROW)
@@ -59,7 +59,10 @@ constexpr uint32_t WIN = get_compile_time_arg_val(C0 + 6);
 constexpr uint32_t CK = get_compile_time_arg_val(C0 + 7);
 constexpr uint32_t ipw = get_compile_time_arg_val(C0 + 8);
 constexpr uint32_t rounds = get_compile_time_arg_val(C0 + 10);
-constexpr uint32_t SCALE = get_compile_time_arg_val(C0 + 13);
+constexpr uint32_t TH = get_compile_time_arg_val(C0 + 13);
+constexpr uint32_t SCALE = get_compile_time_arg_val(C0 + 14);
+// [TH, 32] q-row tiles: faces 0 and 1 only (as the stock decode kernel's half tiles)
+constexpr VectorMode VM = TH < 32 ? VectorMode::R : VectorMode::RC;
 constexpr uint32_t SBW = 4;                // PV output subblock width (DEST holds 4 fp32 tiles)
 constexpr uint32_t QSW = CK < 4 ? CK : 4;  // QK output subblock width
 static_assert(DHt % SBW == 0 && CK % QSW == 0, "subblock shapes");
@@ -97,32 +100,44 @@ inline uint32_t lev_l(uint32_t L) {
 // whichever side is acc.
 template <bool scale_other>
 void scale_add(uint32_t other, uint32_t e_acc, uint32_t e_other) {
+    constexpr uint32_t GR = 2;  // tiles per DEST acquire (fp32 half-sync DEST holds 4: 2 results + 2 addends)
+    static_assert(DHt % GR == 0);
     cb_wait_front(cb_acc, DHt);
     cb_wait_front(other, DHt);
     cb_wait_front(e_acc, 1);
     cb_wait_front(e_other, 1);
     reconfig_data_format(cb_acc, e_acc);
     pack_reconfig_data_format(cb_acc);
-    for (uint32_t i = 0; i < DHt; ++i) {
+    for (uint32_t i = 0; i < DHt; i += GR) {
         tile_regs_acquire();
         mul_bcast_cols_init(cb_acc, e_acc);
-        mul_tiles_bcast_cols(cb_acc, e_acc, 0, 0, 0);
+        for (uint32_t t = 0; t < GR; ++t) {
+            mul_tiles_bcast_cols(cb_acc, e_acc, t, 0, t);
+        }
         if constexpr (scale_other) {
             mul_bcast_cols_init(other, e_other);
-            mul_tiles_bcast_cols(other, e_other, i, 0, 1);
+            for (uint32_t t = 0; t < GR; ++t) {
+                mul_tiles_bcast_cols(other, e_other, i + t, 0, GR + t);
+            }
         } else {
             copy_init(other);
-            copy_tile(other, i, 1);
+            for (uint32_t t = 0; t < GR; ++t) {
+                copy_tile(other, i + t, GR + t);
+            }
         }
         add_binary_tile_init();
-        add_binary_tile(0, 1, 0);
+        for (uint32_t t = 0; t < GR; ++t) {
+            add_binary_tile(t, GR + t, t);
+        }
         tile_regs_commit();
-        cb_pop_front(cb_acc, 1);
-        cb_reserve_back(cb_acc, 1);
+        cb_pop_front(cb_acc, GR);
+        cb_reserve_back(cb_acc, GR);
         tile_regs_wait();
-        pack_tile(0, cb_acc);
+        for (uint32_t t = 0; t < GR; ++t) {
+            pack_tile(t, cb_acc);
+        }
         tile_regs_release();
-        cb_push_back(cb_acc, 1);
+        cb_push_back(cb_acc, GR);
     }
     cb_pop_front(other, DHt);
     cb_pop_front(e_acc, 1);
@@ -142,14 +157,14 @@ void flash_split(const AtGeom& gm, uint32_t j) {
         }
         reconfig_data_format(cb_qk, cb_scale);
         pack_reconfig_data_format(cb_cmax);
-        reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk, cb_scale, 1, VectorMode::RC>(cb_cmax, cb_pmax, CK, k > 0);
+        reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk, cb_scale, 1, VM>(cb_cmax, cb_pmax, CK, k > 0);
         reconfig_data_format(cb_qk, cb_cmax);
         pack_reconfig_data_format(cb_qk);
-        sub_exp_block_bcast_cols_inplace<cb_qk, 1, SCALE, true, false, VectorMode::RC>(cb_cmax, cb_csum, CK);
+        sub_exp_block_bcast_cols_inplace<cb_qk, 1, SCALE, true, false, VM>(cb_cmax, cb_csum, CK);
         cb_wait_front(cb_qk, CK);
         reconfig_data_format(cb_qk, cb_scale);
         pack_reconfig_data_format(cb_csum);
-        reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_qk, cb_scale, 1, VectorMode::RC>(cb_csum, cb_csum, CK, false);
+        reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_qk, cb_scale, 1, VM>(cb_csum, cb_csum, CK, false);
         reconfig_data_format(cb_v, cb_qk);
         pack_reconfig_data_format(cb_oim);
         const uint32_t out_cb = k == 0 ? cb_acc : cb_oim;
@@ -179,7 +194,7 @@ void flash_split(const AtGeom& gm, uint32_t j) {
 void merge(uint32_t lo, uint32_t lm, uint32_t ll, uint32_t ro, uint32_t rm, uint32_t rl) {
     reconfig_data_format(rm, lm);
     pack_reconfig_data_format(cb_cmax);
-    correction_block<SCALE, VectorMode::RC>(rm, rl, cb_cmax, lm, cb_csum, ll, cb_ed1, cb_ed2, 1);
+    correction_block<SCALE, VM>(rm, rl, cb_cmax, lm, cb_csum, ll, cb_ed1, cb_ed2, 1);
     cb_pop_front(lm, 1);
     cb_pop_front(rm, 1);
     if (lo == cb_acc) {
