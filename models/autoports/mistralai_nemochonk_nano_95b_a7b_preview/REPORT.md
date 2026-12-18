@@ -110,6 +110,11 @@ build 4.70 GiB (test caches). Traced step (job decode_step6 at 6833127436b, B=1,
 (134.7 tok/s/user) vs DRAM floor 3.762 ms -> utilization 0.507 (interim MQA mixer ~0.5 ms x 8 still in it).
 At context 32768 (job decode_ctx32k2 at 6d03308687c): same top-1 as the prefill path, KL 2.0e-4, greedy 8/8;
 7.750 ms/step (129.0 tok/s/user) vs floor 3.925 ms -> DRAM utilization 0.506 (target 0.4 reached).
+With the fused MQA mixer (job decode_mqaf at 455a42134af; not yet default, pending a KL check): context 21: 5.765 ms
+(util 0.653), KL 1.15e-3, greedy 8/8; context 32768: 6.118 ms/step (163.5 tok/s/user, util 0.642), KL 2.24e-3
+(interim path 2.0e-4: being explained), greedy 4/4. Per kind at 32K (one traced step, dispatch included):
+gdp_mixer 32 x 54.0 us = 1.73 ms (floor 32.0/program, 1.69x); moe_ffn 28 x 96.1 = 2.69 ms (floor 49.7, 1.93x);
+mqa_mixer 8 x 126.9 = 1.02 ms; dense_ffn 4 x 43.2 = 0.17 ms (1.10x); lm_head ~0.46 ms (418 us floor).
 B=16 build: L1 OOM on one core (8 MQA blocks each allocate their own CCL staging) — being shared.
 
 ## Prefix caching, served (07:55Z, job prefix1; serving/prefix_check.py, interim decode vehicle)
