@@ -823,3 +823,20 @@ with no whole-vector PACK spills. Summed object text was 144,564 and
 152,460 B respectively. The live program size still needs device
 verification. Five builds each for wide QKV, MLP, WO, direct WO and
 MLP probes passed. No serving default changes.
+
+Against its parent, d37fc57c935 preserved all 45 native code streams
+for unchanged configurations, including B1, B16, wide and distributed
+programs with the six successful stripe options.
+
+## Narrow profile capacity
+
+The 7a51c05525-1797636510 profile at 23:28 UTC took 0.0173 device h
+before automatic recovery. Four B16 options passed visit 18. The fifth
+combined all six wide changes and required 130,240 bytes, exceeding
+the kernel configuration buffer by 96 bytes. No data for the relay
+retest yet. A static descriptor check gave 1311 KiB of active worker
+CBs and 24 KiB of small L1 with fixed unpaired resident inputs. The
+--stripe-profile-space option moves 16 KiB into the configuration
+ring for this probe, leaving 17 KiB of worker headroom. No change
+to serving or the default probe. Estimate 0.02 agent h and 0.05
+device h for the corrected retest. About 0.015 agent h to the fix.

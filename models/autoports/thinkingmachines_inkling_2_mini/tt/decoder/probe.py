@@ -175,7 +175,19 @@ if __name__ == "__main__":
     ap.add_argument("--batches", nargs="+", type=int, default=[1, 16])
     ap.add_argument("--dense-planes", type=int, choices=(1, 2, 4, 8), default=1)
     ap.add_argument("--stripe-profile", action="store_true", help="Check an extra replay with per-stripe phase marks")
+    ap.add_argument(
+        "--stripe-profile-space",
+        action="store_true",
+        help="Reserve another 16 KiB for code in unpaired, fixed, resident stripe profiles",
+    )
     args = ap.parse_args()
+    if args.stripe_profile_space and (
+        not args.stripe_profile
+        or not {"INK_STRIPE", "INK_RESIDENT", "INKLING_FIXED_SPLITS"}.issubset(args.variant)
+        or paired_visits(args.variant)
+        or float_history(args.variant)
+    ):
+        ap.error("Extra profile space requires fixed resident stripes and the unpaired history layout")
     torch.set_num_threads(8)
     ckpt = Checkpoint(
         next(
@@ -187,7 +199,10 @@ if __name__ == "__main__":
     golden = Path(os.environ["INKLING_LOCAL"]).parent / "reference/artifacts/micro_fp32"
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
     mesh = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, worker_l1_size=1368 * 1024, trace_region_size=33554432
+        mesh_shape=ttnn.MeshShape(1, 4),
+        l1_small_size=24576,
+        worker_l1_size=(1352 if args.stripe_profile_space else 1368) * 1024,
+        trace_region_size=33554432,
     )
     try:
         fabrics = [Fabric(mesh, rows) for rows in args.batches]
