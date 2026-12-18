@@ -291,3 +291,41 @@ def test_ag_weight_in_l1(mesh_device, device_params, axis, wmem):
     with pytest.raises(ValueError):
         with forced(AG_PATH="fused"):
             amm().all_gather_matmul(x, wt, cluster_axis=axis)
+
+
+@MESH
+@FABRICS
+@AXES
+@pytest.mark.timeout(TIMEOUT)
+@pytest.mark.parametrize("sig", ["amm", "tt"])
+def test_ag_swiglu_bias(mesh_device, device_params, axis, sig):
+    """F22 (GCL4): SwiGLU with a bias (tt-metal's fuse_swiglu + bias_tensor; Galaxy 293045 probe: the bias added before
+    the gate / up fold, PCC 1.0): the split path's 2D program fuses the bias, then folds the pairs"""
+    n = ngroups(axis)[1]
+    S, K, h = 256, 5120, 1088
+    torch.manual_seed(0)
+    Wg = [torch.randn(K, h) / math.sqrt(K) for _ in range(n)]
+    Wu = [torch.randn(K, h) / math.sqrt(K) for _ in range(n)]
+
+    def pairs(g, u):
+        return torch.stack([g.reshape(K, h // 32, 32), u.reshape(K, h // 32, 32)], dim=2).reshape(K, 2 * h)
+
+    Wp = [pairs(Wg[r], Wu[r]) for r in range(n)]
+    wt = ttnn_weight(mesh_device, axis, Wp, "bf8")
+    Wd = {rank_of(axis, e): t.reshape(K, 2 * h) for e, t in enumerate(device_rounded(wt))}
+    x, xs = group_x(mesh_device, axis, S, K // n)
+    b, bias_r = _bias(mesh_device, axis, n, 2 * h)
+    if sig == "amm":
+        y = amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)
+    else:
+        y = amm().all_gather_minimal_matmul_async(x, wt, cluster_axis=axis, fuse_swiglu=True, bias_tensor=b)[0]
+    assert list(y.shape) == [1, 1, S, h]
+
+    def ref(d):
+        z = ag_ref(axis, xs, Wd, d, bias=bias_r).reshape(S, h // 32, 2, 32)
+        return (torch.nn.functional.silu(z[:, :, 0]) * z[:, :, 1]).reshape(S, h)
+
+    check(y, ref, 0.995, f"swiglu + bias {sig}")
+    with pytest.raises(ValueError):
+        with forced(AG_PATH="fused"):
+            amm().all_gather_matmul(x, wt, cluster_axis=axis, activation="swiglu", swiglu=True, bias=b)

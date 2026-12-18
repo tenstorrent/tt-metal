@@ -247,7 +247,20 @@ Tensor io_impl(
     }
     const bool pair = activation.has_value() && prim::hw::is_pair(prim::hw::act_key(activation));
     if (bias.has_value() && pair) {
-        refuse("a bias with activation='swiglu' is not supported (the bias would have to precede the pair's fold)");
+        // GCL4 (F22): a row bias of the paired weight's width [.., 1, N] (32x32 tiles, one weight) is fused by the 2D
+        // program before the gate / up fold (as tt-metal's fused SwiGLU adds it); anything else is refused (the bias
+        // must precede the fold, which no post-op can do)
+        const auto& bs = bias->logical_shape();
+        uint64_t lead = 1;
+        for (size_t i = 0; i + 1 < bs.rank(); ++i) {
+            lead *= bs[i];
+        }
+        if (lead != 1 || bs[-1] != layout->N || layout->batch != 1 || bias->layout() != Layout::TILE ||
+            bias->tensor_spec().tile().get_height() != 32 || a_in.tensor_spec().tile().get_height() != 32 ||
+            (force.has_value() && *force != "2D")) {
+            refuse("a bias with activation='swiglu' is fused by the 2D program only: a row bias [.., 1, " +
+                   std::to_string(layout->N) + "] (the paired weight's width) in 32x32 tiles, 32x32-tile input, one weight");
+        }
     }
     // NAT6 (F7): the activation a bias added after the call carries (act(x W + b)), resolved before any device work, so
     // a call is refused before its matmul runs, never after (it leaked the result before)
@@ -446,7 +459,7 @@ Tensor io_impl(
         const auto bt = bias->tensor_spec().tile();
         // NAT6 (R9b): with th-row input tiles (th < 32) the bias in the same th x 32 tiles is fused too (the tiny-tile
         // BANDS plans' bias CB in the input's tiles), as tt-metal fuses it (get_post_process_bias: padded[-2] == th)
-        bias_try = !pair && lead == 1 && layout->batch == 1 && bs[-1] == (pair ? layout->n_half : layout->N) &&
+        bias_try = lead == 1 && layout->batch == 1 && bs[-1] == layout->N &&  // (GCL4 F22: with SwiGLU, the paired N)
                    bias->layout() == Layout::TILE && bt.get_height() == th && bt.get_width() == 32 &&
                    // NAT: any float bias dtype (its CB format), interleaved or sharded (the kernels read it through
                    // its TensorAccessor), with any output placement
@@ -563,7 +576,9 @@ Tensor io_impl(
     std::optional<Tensor> yc;
     try {
         const BiasAfterScope bias_after_scope;  // GCL4: an unfused bias is added below (bias_after), with the activation
-        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force, kernel_dir, arg_tables,
+        // (GCL4 F22: a bias with SwiGLU is planned on the 2D program, the only one that fuses it before the fold)
+        const auto force_c = (pair && bias.has_value()) ? std::optional<std::string>(force.value_or("2D")) : force;
+        yc = matmul(a, w, layout, core_act, dt_of(core_dt), core_mc, core_out, force_c, kernel_dir, arg_tables,
                     bias_try ? bias : std::nullopt, tra_native, coff);
     } catch (const std::invalid_argument&) {
         if (th == 32 || !allow_tiny || force.has_value()) {
@@ -599,6 +614,8 @@ Tensor io_impl(
     Tensor y = *yc;
     // NAT: the bias still to add (none when the kernels fused it)
     const bool bias_after = bias.has_value() && !(bias_try && last_bias_fused(*layout));
+    // GCL4 (F22): with SwiGLU the bias is fused before the fold or not at all (a bias added after the fold is wrong)
+    TT_FATAL(!(pair && bias_after), "automatmul: internal: a bias with SwiGLU was not fused by the 2D plan");
     const bool post = post0 || bias_after;
     if (out_inplace) {
         for (auto& t : temps) {

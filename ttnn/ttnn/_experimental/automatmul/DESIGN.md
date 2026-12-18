@@ -13575,6 +13575,13 @@ the split path's 2D program writes the chunk tensors itself:
   (io.out_sharded), not converted after; priced as an L1 output (the writes' routes to the shard cores are not priced
   apart: open). DRAM-sharded outputs, folded x and chunked calls keep the conversion.
 
+**F22: SwiGLU with a bias.** tt-metal's fused AG takes `fuse_swiglu` with a `bias_tensor` and adds the bias before
+the gate / up fold (Galaxy 293045 probe: PCC 1.0 against that order). automatmul refused it. Now the 2D program fuses
+the row bias of the paired width before the fold (mm2d_compute: the bias pass, then `epi_pack<2>`), so matmul_io plans
+a SwiGLU + bias call on the 2D program (forced; any other plan or bias shape is refused before anything runs, and a
+TT_FATAL guards the unfused case, whose bias after the fold would be wrong). all_gather_matmul serves it on the split
+path (the fused AG keeps refusing it: a forced fused path raises).
+
 **C4 (the RS split path is two ops: automatmul's matmul, then tt-metal's RS): does not count against the bar.** The
 bar's condition is "tt-metal's fused op is one program and faster"; it is one program but slower on every benched RS
 shape. GCL3's ABBA (exabox 290786 Galaxy 8 x 4 ring, 290788 QB2 (1, 4); `scratchpad/gcl3/exa`, gcl3_an.py), the split

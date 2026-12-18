@@ -1034,11 +1034,10 @@ Tensor all_gather_matmul(
                                     std::to_string(outN) + " into tile-aligned parts (at most " +
                                     std::to_string(prim::kMaxOutChunks) + ", no persistent output)");
     }
+    // GCL4 (F22): a bias with SwiGLU (tt-metal's fused AG takes it: Galaxy 293045 probe, PCC 1.0, the bias added before
+    // the gate / up fold) runs the split path, whose 2D program fuses the bias before the fold (matmul_io)
+    const bool pair_bias = pair && o.bias.has_value();
     if (o.bias) {
-        if (pair) {
-            throw std::invalid_argument("automatmul: a bias with the SwiGLU epilogue is not served (the 2D program "
-                                        "fuses a bias before a plain activation only)");
-        }
         check_bias(*o.bias, L.N);
     }
     // A 2D fabric config (GCL-6): the gather kernels use the 1D fabric API: tt-metal's all_gather (natural K order),
@@ -1053,8 +1052,10 @@ Tensor all_gather_matmul(
                                     "tensor (read in place), not prepare_ag_weight's K-permuted copy");
     }
     const bool l1w = L.l1_banks != 0;  // GCL4: an L1 weight: the split path
-    if (l1w && path && *path == "fused") {
-        throw std::invalid_argument("automatmul: an all-gather weight in L1 runs the split path only");
+    if ((l1w || pair_bias) && path && *path == "fused") {
+        throw std::invalid_argument(std::string("automatmul: ") +
+                                    (l1w ? "an all-gather weight in L1" : "a bias with SwiGLU") +
+                                    " runs the split path only");
     }
     if (x32 && path && *path == "fused") {
         throw std::invalid_argument("automatmul: a 2D fabric config runs the split path only");
@@ -1096,7 +1097,7 @@ Tensor all_gather_matmul(
     } else {  // planned into a local entry: a refused plan (forced path that cannot run) leaves no entry behind
         ent = std::make_shared<CclCall>();
         std::string kind = path.value_or("");
-        if (x32 || l1w) {
+        if (x32 || l1w || pair_bias) {
             kind = "split";
         } else if (kind.empty()) {
             const auto geo = cost::geometry(L);
