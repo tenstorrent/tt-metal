@@ -161,6 +161,7 @@ def bind(
     dual_ring=False,
     relay_ring=False,
     peer_signals=False,
+    relay_prefetch=False,
     window_stream=False,
     pilot_bins=False,
     handoff_tail=False,
@@ -233,6 +234,8 @@ def bind(
     if share_startup:
         assert shared_tiles and striped_tail and early_stream
         assert sample_threshold == 4 and not (pilot_histogram or detach_at)
+    if relay_prefetch:
+        assert relay_ring and peer_signals and lookahead and prefetch_index
     if peer_signals:
         assert relay_ring
     if relay_ring:
@@ -945,6 +948,8 @@ def bind(
 
     def kernel(name, args, config, grid=cores, extra=()):
         defines = cache_options + list(extra)
+        if relay_prefetch and name == "read.cpp":
+            defines.append(("RELAY_PREFETCH", "1"))
         if record is not None and name == "read.cpp":
             defines.append(("NEMO_RECORD_KEYS", str(record.buffer_address())))
         if name == "multicast.cpp":

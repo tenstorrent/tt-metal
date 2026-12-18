@@ -117,6 +117,9 @@ class Group:
                 *route_args,
             ]
 
+        capture = getattr(layer, "gate_capture", None) if role == GATE else None
+        if capture is not None:
+            assert striped
         correction = layer.correction and role == GATE
         columns = 192 if correction else 96
 
@@ -214,6 +217,11 @@ class Group:
                 + ([("NEMO_MOE_TILED_OUT", "1")] if tile_out else [])
                 + ([("NEMO_GATE_CORRECTION", "1")] if correction or parallel else [])
                 + (
+                    [("NEMO_GATE_CAPTURE", str(capture.buffer_address()))]
+                    if capture is not None and name in ("traffic", "compute")
+                    else []
+                )
+                + (
                     [("NEMO_GATE_ACCUMULATORS", str(layer.gate_accumulators))]
                     if name == "compute" and role == GATE and layer.gate_accumulators != 1
                     else []
@@ -250,6 +258,8 @@ class Group:
             m = min(rows, 8)
             groups = rows // m
             f32 = role == GATE
+            if capture is not None:
+                cbs.append(cb(30, ttnn.float32, 128 * m, groups, tiny=True, rows=m))
             activation = cb(0, BF16, 64 * m, columns * groups, tiny=True, rows=m)
             if not alias:
                 cbs.append(activation)
@@ -530,11 +540,13 @@ def bind_moe(
         *storage,
         *b.tensors(site, moe=True),
         *([positions] if positions is not None else []),
+        *([layer.gate_capture] if getattr(layer, "gate_capture", None) is not None else []),
         out,
     ]
     return lambda: ttnn.generic_op(tensors, plan), dict(
         shortcut=storage[0],
         scores=storage[1],
+        gate_capture=getattr(layer, "gate_capture", None),
         selected=storage[2],
         latent=storage[3],
         normalized=b.normed,

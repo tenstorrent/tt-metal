@@ -50,6 +50,8 @@ class Profile:
             "--short-projection",
             "--row-decode",
         ]
+        if self.users == 16:
+            args += ["--batch-route", "both14", "--deep-experts"]
         if self.name == "million":
             args += ["--bf16-million", "--page-order", "xor", "--million-scan", "ring", "--protect-gdp", "half"]
         elif self.snapshots:

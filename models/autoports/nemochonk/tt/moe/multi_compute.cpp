@@ -70,6 +70,13 @@ void emit() {
     cb_reserve_back(out, 1);
     tile_regs_wait();
     pack_tile(0, out);
+#ifdef NEMO_GATE_CAPTURE
+    if constexpr (out == 16) {
+        cb_reserve_back(30, 1);
+        pack_tile(1, 30);
+        cb_push_back(30, 1);
+    }
+#endif
     tile_regs_release();
     cb_push_back(out, 1);
 }

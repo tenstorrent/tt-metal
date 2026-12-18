@@ -77,6 +77,18 @@ void stripe_results(uint32_t dst) {
     }
     noc_async_write_barrier();
     cb_pop_front(16, groups);
+#ifdef NEMO_GATE_CAPTURE
+    static_assert(role == gate);
+    cb_wait_front(30, groups);
+    const auto raw = NEMO_GATE_CAPTURE + dst - get_arg_val<uint32_t>(3);
+    for (uint32_t u = 0; u < batch; ++u) {
+        const auto src = get_read_ptr(30) + (u / m * 2 * m + u % m) * face;
+        noc_async_write_one_packet(src, row(u, raw), face);
+        noc_async_write_one_packet(src + m * face, row(u, raw + face), face);
+    }
+    noc_async_write_barrier();
+    cb_pop_front(30, groups);
+#endif
 }
 #endif
 

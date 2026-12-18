@@ -33,6 +33,12 @@ inline void gate_sigmoid() {
     add_binary_tile(0, 3, 0);
 #endif
 #endif
+#ifdef NEMO_GATE_CAPTURE
+    // x+x is exact for these normal FP32 logits. Only slot 0 enters
+    // the real sigmoid and the router. Host diagnostics halve slot 1.
+    add_binary_tile_init();
+    add_binary_tile(0, 0, 1);
+#endif
     sigmoid_tile_init();
     sigmoid_tile(0);
 }

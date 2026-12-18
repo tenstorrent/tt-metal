@@ -95,11 +95,30 @@ inline void publish(uint32_t total, uint32_t peer_arg, Send send) {
     noc_semaphore_wait(words(get_semaphore(REGISTER)), 2 * READERS);
 }
 
-inline void fetch(uint32_t id, uint32_t first, uint32_t n) {
+#ifdef RELAY_PREFETCH
+// Only NCRISC on a reader issues these transfers. At most two
+// groups are pending and the oldest is always published first.
+static_assert(ring::PAGES == 6 && ring::DEPTH == 3);
+static_assert((SLOTS - 1) * READERS >= 15 + 2 + 3 * ring::PAGES);
+constexpr uint32_t tag(uint32_t page) { return 1 + (page / ring::PAGES) % 2; }
+#endif
+
+inline void fetch(uint32_t id, uint32_t first, uint32_t n, uint32_t pending = 0) {
     const auto block = (first + n - 1) / READERS;
-    cb_reserve_back(RING_INPUT, 4 * n);
+    cb_reserve_back(RING_INPUT, 4 * (pending + n));
     noc_semaphore_wait_min(words(get_semaphore(ARRIVED)), block + 1);
-    const auto target = get_write_ptr(RING_INPUT);
+    auto target = get_write_ptr(RING_INPUT);
+#ifdef RELAY_PREFETCH
+    // Reserve cumulatively. A nonzero pending count is exactly one
+    // earlier full group. Wrap the address, never an individual group.
+    if (pending) {
+        target += pending * PAGE;
+        if (!(first % (ring::DEPTH * ring::PAGES))) {
+            target -= ring::DEPTH * ring::PAGES * PAGE;
+        }
+    }
+    noc_async_read_set_trid(tag(first));
+#endif
     // Mix the first request across source ports. DMA completion still
     // exposes a contiguous group of tiles to the original score kernel.
     uint32_t offset = id / SHARDS % ring::PAGES;
@@ -114,19 +133,41 @@ inline void fetch(uint32_t id, uint32_t first, uint32_t n) {
             offset = 0;
         }
     }
+#ifdef RELAY_PREFETCH
+    noc_async_read_set_trid(0);
+#endif
 }
 
 template <class Credit>
 inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledge) {
+#ifdef RELAY_PREFETCH
+    // At the third page of group g, the two-page lookahead has
+    // consumed all scores through g-1, so g+2 can reuse its slot.
+    // Group g+1 was already requested and has not been published.
+    if (delta % ring::KEYS == 64) {
+        const auto first = (delta - 64) / 32 + 2 * ring::PAGES;
+        if (first < total) {
+            fetch(id, first, ring::page_count(first, total), ring::PAGES);
+        }
+        return;
+    }
+#endif
     if (delta % ring::KEYS) {
         return;
     }
     const auto page = delta / 32;
     const auto n = ring::page_count(page, total);
     if (!page) {
+#ifdef RELAY_PREFETCH
+        reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, noc_index);
+#endif
         fetch(id, 0, n);
     }
+#ifdef RELAY_PREFETCH
+    noc_async_read_barrier_with_trid(tag(page));
+#else
     noc_async_read_barrier();
+#endif
     cb_push_back(RING_INPUT, 4 * n);
     const auto next = page + n;
     const auto block = page / READERS;
@@ -138,7 +179,14 @@ inline void issue(uint32_t id, uint32_t delta, uint32_t total, Credit acknowledg
         if ((next - 1) / READERS != block) {
             acknowledge(credit(block + 1));
         }
-    } else {
+    }
+#ifdef RELAY_PREFETCH
+    // Bootstrap the second group. All later requests use the third
+    // page branch above, and all acknowledgements follow publication.
+    else if (!page) {
+#else
+    else {
+#endif
         fetch(id, next, ring::page_count(next, total));
     }
 }

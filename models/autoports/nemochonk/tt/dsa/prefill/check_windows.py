@@ -113,6 +113,8 @@ def check(mesh, ckpt, args):
             pair.stage.flow_ring = False
             pair.stage.dual_ring = False
             pair.stage.relay_ring = False
+            pair.stage.peer_signals = False
+            pair.stage.relay_prefetch = False
             pair.stage.window_stream = False
             pair.stage.pilot_bins = False
             pair.stage.balance_tail = False

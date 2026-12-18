@@ -37,6 +37,16 @@ def diagnose_routing(index, view, gold, pos, gate, bias):
     logits = x @ gate.T
     sigmoid = logits.sigmoid()
     replay = sigmoid + bias
+    if view.get("gate_capture") is not None:
+        raw = unpack(view["gate_capture"], batch).view(torch.float32)[:, :512] * 0.5
+        parts_x = ring.tile_rows_to_flat(data, batch * parts * 3072).reshape(batch, parts, 3072)
+        assert torch.isfinite(raw).all()
+        for key, diff in (("projection", raw - logits), ("activation", device - raw.sigmoid())):
+            print("gate stage", key, "mean_abs", diff.abs().mean().item(), "max_abs", diff.abs().max().item())
+        torch.save(
+            dict(x=parts_x, gate=gate, projected=raw, sigmoid=device, fp32=ref, bias=bias, positions=pos),
+            f"gate_{index}_b{batch}.pt",
+        )
     error = (device - sigmoid).abs()
     print(f"gate L{index} B{batch} mean_sigmoid_error={error.mean():.9g} max_sigmoid_error={error.max():.9g}")
     actual = device + bias
@@ -162,6 +172,9 @@ def main():
     p.add_argument("--compare-native-w1", action="store_true")
     p.add_argument("--shared-depth", type=int, nargs="+", choices=(1, 2, 3), default=[1])
     p.add_argument("--stride", type=int, help="Select 16 equally-spaced reference rows")
+    p.add_argument(
+        "--capture-gate", action="store_true", help="Retain pre-sigmoid FP32 logits in striped gate validation"
+    )
     p.add_argument("--diagnose-routing", action="store_true", help="Replay the gate on the captured shortcut")
     p.add_argument(
         "--batch-networks",
@@ -224,6 +237,10 @@ def main():
         for index in a.layers:
             print("layer", index)
             model = MoE(mesh, ckpt, index, a.cache)
+            if a.capture_gate:
+                if not a.diagnose_routing or a.striped != [1]:
+                    raise ValueError("--capture-gate requires --diagnose-routing --striped 1")
+                model.gate_capture = b.scratch("raw_gate", 1)
             bias = ckpt(f"layers.{index}.router_biases")
             gold = torch.load(a.folder / f"layer_{index:02d}.pt", weights_only=True, mmap=True)
             pos = torch.tensor([0, 17, 235, 511, *range(119, 131)])

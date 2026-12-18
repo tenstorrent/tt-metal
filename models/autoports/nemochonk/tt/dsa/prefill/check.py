@@ -203,6 +203,8 @@ def run(
     flow_ring,
     dual_ring,
     relay_ring,
+    peer_signals,
+    relay_prefetch,
     window_stream,
     pilot_bins,
     handoff_tail,
@@ -433,6 +435,8 @@ def run(
         flow_ring=flow_ring,
         dual_ring=dual_ring,
         relay_ring=relay_ring,
+        peer_signals=peer_signals,
+        relay_prefetch=relay_prefetch,
         window_stream=window_stream,
         pilot_bins=pilot_bins,
         handoff_tail=handoff_tail,
@@ -952,6 +956,8 @@ def check_case(mesh, args, ckpt, path):
                 a.flow_ring,
                 a.dual_ring,
                 a.relay_ring,
+                a.peer_signals,
+                a.relay_prefetch,
                 a.window_stream,
                 a.pilot_bins,
                 a.handoff_tail,
@@ -1051,6 +1057,8 @@ def main():
     parser.add_argument("--flow-ring", action="store_true")
     parser.add_argument("--dual-ring", action="store_true")
     parser.add_argument("--relay-ring", action="store_true")
+    parser.add_argument("--peer-signals", action="store_true")
+    parser.add_argument("--relay-prefetch", action="store_true")
     parser.add_argument("--window-stream", action="store_true")
     parser.add_argument("--pilot-bins", action="store_true")
     parser.add_argument("--handoff-tail", action="store_true")
