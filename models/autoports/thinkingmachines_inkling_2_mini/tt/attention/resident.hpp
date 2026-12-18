@@ -100,13 +100,21 @@ namespace ink::attn::wide {
 // one peak per row. RVV retains its original horizontal reduction order.
 inline void resident_probability(unsigned stripe, [[maybe_unused]] unsigned state_address) {
     DataflowBuffer k(keys), peaks(max_a), pr(masks), totals(acc_b);
+#ifdef INK_WIDE_BLOCK_K
+    matmul_block_init<true>(query, keys, true, 4, 1, 4);
+#else
     matmul_block_init(query, keys, true, 4, 1, 4);
+#endif
     half_inputs();
     k.wait_front(16);
     tile_regs_acquire();
+#ifdef INK_WIDE_BLOCK_K
+    matmul_block_k<true>(query, keys, 0, 0, 0, true, 4, 1, 4, 4, 4);
+#else
     for (unsigned j = 0; j < 4; ++j) {
         matmul_block(query, keys, j, j * 4, 0, true, 4, 1, 4);
     }
+#endif
     k.pop_front(16);
     peaks.reserve_back(1);
 #if defined(TRISC_PACK) && defined(__riscv_vector)

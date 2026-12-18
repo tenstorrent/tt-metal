@@ -62,14 +62,22 @@ inline void update_stripe(unsigned start) {
 inline void ordered_pv(unsigned distance) {
     unsigned start = (distance % 32) * 4;
     DataflowBuffer value(values), prior(max_a);
+#ifdef INK_WIDE_BLOCK_K
+    matmul_block_init<true>(masks, values, false, 4, 1, 4);
+#else
     matmul_block_init(masks, values, false, 4, 1, 4);
+#endif
     half_inputs();
     pack_reconfig_data_format(24);
     value.wait_front(16);
     tile_regs_acquire();
+#ifdef INK_WIDE_BLOCK_K
+    matmul_block_k<true>(masks, values, 0, 0, 0, false, 4, 1, 4, 4, 4);
+#else
     for (unsigned k = 0; k < 4; ++k) {
         matmul_block(masks, values, k, k * 4, 0, false, 4, 1, 4);
     }
+#endif
     value.pop_front(16);
     bool stable = false;
     if (distance >= 32) {

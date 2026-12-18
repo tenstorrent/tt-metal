@@ -48,6 +48,8 @@ def run(
     stable_pv=False,
     row_softmax=False,
     twin_pv=False,
+    wide_four=False,
+    wide_block_k=False,
 ):
     """Update this layer's K/V cache and ring, then return the gated BF16 output.
 
@@ -89,6 +91,10 @@ def run(
         raise ValueError("Stable PV requires SFPU stripe accumulation")
     if twin_pv and not sfpu_accum:
         raise ValueError("Dual PV updates require SFPU stripe accumulation")
+    if wide_block_k and not resident:
+        raise ValueError("The four-step QK and PV blocks require resident scores")
+    if wide_four and not sfpu_accum:
+        raise ValueError("The four-column fold requires SFPU stripe accumulation")
     if row_softmax and not fused_exp:
         raise ValueError("The row softmax requires fused exponential")
     if resident and not (sfpu_accum and sfpu_cast and sfpu_shift):
@@ -164,6 +170,8 @@ def run(
             stable_pv,
             row_softmax,
             twin_pv,
+            wide_four,
+            wide_block_k,
         )
     coords, cores = workers(72)
     xy = [p.x | (p.y << 8) for p in (mesh.worker_core_from_logical_core(c) for c in coords)]

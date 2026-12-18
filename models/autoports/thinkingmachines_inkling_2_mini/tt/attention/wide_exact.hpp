@@ -315,6 +315,29 @@ inline void accumulate_ordered(
         }
     }
 }
+#ifdef INK_WIDE_FOUR
+// Keep four ordered folds in flight, sharing the broadcast factor.
+// Once the page loop ends the bias workspace is free for a context row.
+__attribute__((noinline)) inline void fold_four(Ordered& state, unsigned row, unsigned splits, unsigned shift) {
+#pragma GCC unroll 2
+    for (unsigned j = 0; j < 128; j += 4 * lanes) {
+        auto a = splat(0), b = splat(0), c = splat(0), d = splat(0);
+#pragma GCC unroll 1
+        for (unsigned s = 0; s < splits; ++s) {
+            auto factor = expand_bits(state.peak[row][s]);
+            unsigned source = (s + shift) % 32;
+            a = madd(read(ordered_vector(state, row, source, j)), factor, a);
+            b = madd(read(ordered_vector(state, row, source, j + lanes)), factor, b);
+            c = madd(read(ordered_vector(state, row, source, j + 2 * lanes)), factor, c);
+            d = madd(read(ordered_vector(state, row, source, j + 3 * lanes)), factor, d);
+        }
+        save(state.bias_row + j, a);
+        save(state.bias_row + j + lanes, b);
+        save(state.bias_row + j + 2 * lanes, c);
+        save(state.bias_row + j + 3 * lanes, d);
+    }
+}
+#endif
 inline void combine_ordered(
     const Parameters& p, const QueryTask& t, Ordered& state, const QueryData& input, uint16_t* out) {
     for (unsigned i = 0; i < 32; ++i) {
@@ -365,13 +388,24 @@ inline void combine_ordered(
             state.peak[i][s] = scalar_bits(f);
         }
 #endif
+#ifdef INK_WIDE_FOUR
+        auto bits = scalar_bits(den);
+        asm volatile("" : "+r"(bits));
+        fold_four(state, i, splits, shift);
+        auto inv = context_inverse(expand_bits(bits));
+#else
         auto inv = context_inverse(den);
+#endif
 #pragma GCC unroll 1
         for (unsigned j = 0; j < 128; j += lanes) {
+#ifdef INK_WIDE_FOUR
+            auto acc = read(state.bias_row + j);
+#else
             Vec acc = splat(0);
             for (unsigned s = 0; s < splits; ++s) {
                 acc = madd(read(ordered_vector(state, i, (s + shift) % 32, j)), expand_bits(state.peak[i][s]), acc);
             }
+#endif
             auto g = gate(read(input.gate[j / 32] + tile_offset(i, (j % 32) / 16)));
             bf16_store(state.gates + j, g);
             auto hi = bf16_load(state.gates + j);

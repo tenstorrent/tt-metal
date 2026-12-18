@@ -93,6 +93,9 @@ def timing(mesh, checkpoint, data, failures):
         "row": rows,
         "row twin": dict(**rows, twin_pv=True),
         "row twin native": dict(**rows, twin_pv=True, native_pack=True),
+        "four": dict(wide_four=True),
+        "block K": dict(wide_block_k=True),
+        "row twin four block K": dict(**rows, twin_pv=True, wide_four=True, wide_block_k=True),
     }
     print("timing baseline", flush=True)
     baseline = check(*args, **common)

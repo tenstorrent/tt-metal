@@ -48,7 +48,7 @@ struct Reduction {
 #endif
 // The local window spans at most nine pages. With a single user
 // there is room for three workers per logical page in each group.
-inline bool split_heads(unsigned batch, bool full, unsigned pos) {
+inline bool split_heads([[maybe_unused]] unsigned batch, [[maybe_unused]] bool full, [[maybe_unused]] unsigned pos) {
 #if defined(INK_HEAD_WORKERS) || defined(INK_HEAD_SHORT)
 #ifndef INKLING_FIXED_SPLITS
 #error "Separate query head workers require fixed split order"

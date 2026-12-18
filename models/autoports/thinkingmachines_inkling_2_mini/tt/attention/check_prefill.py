@@ -69,6 +69,8 @@ def check(
     stable_pv=False,
     row_softmax=False,
     twin_pv=False,
+    wide_four=False,
+    wide_block_k=False,
     last_position=False,
     tail=False,
 ):
@@ -166,6 +168,8 @@ def check(
             stable_pv=stable_pv,
             row_softmax=row_softmax,
             twin_pv=twin_pv,
+            wide_four=wide_four,
+            wide_block_k=wide_block_k,
             full=full,
             wide=wide,
             audit=audit,
@@ -338,6 +342,8 @@ def main():
     parser.add_argument("--stable-pv", action="store_true")
     parser.add_argument("--row-softmax", action="store_true")
     parser.add_argument("--twin-pv", action="store_true")
+    parser.add_argument("--wide-four", action="store_true")
+    parser.add_argument("--wide-block-k", action="store_true")
     parser.add_argument("--orders", action="store_true")
     parser.add_argument("--edge", action="store_true")
     parser.add_argument("--tail", action="store_true")
@@ -412,6 +418,8 @@ def main():
                     stable_pv=args.stable_pv,
                     row_softmax=args.row_softmax,
                     twin_pv=args.twin_pv,
+                    wide_four=args.wide_four,
+                    wide_block_k=args.wide_block_k,
                     **opts,
                 )
                 if (
@@ -419,6 +427,8 @@ def main():
                     or args.stable_pv
                     or args.row_softmax
                     or args.twin_pv
+                    or args.wide_four
+                    or args.wide_block_k
                     or args.native_pack
                     or args.shared_pages
                     or args.sfpu_masked
