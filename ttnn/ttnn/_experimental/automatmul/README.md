@@ -54,7 +54,7 @@ The full matrix, with the serving mode, the conversion cost and the test of each
 | weight, prepared | `prepare_weight(device, torch_w)`: the strip layout, still the fastest for bf4, small weights and mid M (see "Weight layout") |
 | output | bf16 / fp32 / bf8 / bf4 (block-float in 32x32 and 16x32 tiles), tiles of the input's height; DRAM (default) or L1 interleaved; L1 sharded with a spec (ROW_MAJOR or COL_MAJOR) or `L1_WIDTH_SHARDED_MEMORY_CONFIG`; a preallocated output of that spec; `dtype=None` gives the input's dtype, as `ttnn.matmul` |
 | epilogue | fused activation: relu, silu, gelu, gelu_approx, gelu_tanh, tanh, sigmoid, sigmoid_approx, relu6, hardsigmoid, hardtanh, selu, softplus (strings, `ttnn.UnaryOpType` or `ttnn.UnaryWithParam`, or `program_config.fused_activation`); SwiGLU on a paired weight; a row bias (`[N]`, `[1, N]`, `[1, 1, 1, N]`) fused as `act(a W + b)` in BANDS / GATHER / 2D / 1D / ROWS (NAT5: wdist distributes it with the weight) |
-| arguments | `compute_kernel_config` (fidelity; `fp32_dest_acc_en`), `program_config` on the whole grid (see below), `sub_device_id` on a rectangular sub-device, `global_cb` (the DRAM prefetcher: `ttnn.dram_prefetcher` feeds the weight, activation and output L1 width-sharded on the global CB's receivers as tt-metal's gather_in0; DESIGN.md 2.64), `output_tile` = the output's tile, an empty `prefetcher_pipes`, trace capture of warmed signatures, the program cache |
+| arguments | `compute_kernel_config` (fidelity; `fp32_dest_acc_en`), `program_config` on the whole grid (see below), `sub_device_id` on a rectangular sub-device, `global_cb` (the DRAM prefetcher: `ttnn.dram_prefetcher` feeds the weight, activation and output L1 width-sharded on the global CB's receivers as tt-metal's gather_in0; DESIGN.md 2.64), `output_tile` = the output's tile, `prefetcher_pipes` (tt-metal's PrefetcherPipe transport, worker- or DRAM-sender pipes from `ttnn.dram_prefetcher` / the tensor prefetcher, with the `MatmulMultiCoreReuseMultiCast1DProgramConfig` tt-metal requires: gather_in0 or mcast_in0; DESIGN.md 2.74), trace capture of warmed signatures, the program cache |
 | devices | Blackhole dies with 8 DRAM banks and an 11 x 10 (QB2 / p300c) or 12 x 10 (Galaxy) worker grid; one die or a mesh (one program on every die; weights replicated or split per device) |
 
 `program_config`: on the whole grid it is accepted; its `fused_activation` and `untilize_out` are used, and its
@@ -71,7 +71,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   tt-metal refuses it), a preallocated output of another dtype / placement / layout (copy; tt-metal refuses it),
   `untilize_out` / a ROW_MAJOR output_tensor outside the row-major programs' reach (sharded I/O, tiny tiles,
   batched weights, SwiGLU, transpose_a, block-float out; to_layout, listed in last_info()["io"]). Elsewhere it is
-  native (NAT12b / NAT17, DESIGN.md 2.76): the BANDS, ROWS, 1D and 2D programs write row-major pages, or, where the
+  native (NAT12b / NAT17, DESIGN.md 2.77): the BANDS, ROWS, 1D and 2D programs write row-major pages, or, where the
   planner prices it lower, the best tiled plan + to_layout runs (io says so). tt-metal's own untilize_out returns wrong data on BH (T-10);
 * epilogue: a full `[M, N]` bias, a row-major bias, or a row bias with a batched weight (one ttnn.add after the call
   with the activation, selu / softplus included, as its post-op; tt-metal adds these after too, then runs its
@@ -79,7 +79,7 @@ since automatmul plans those itself. A config with a smaller grid is refused (be
   fused on every plan, the L1S conversion route included, also with tiny-tile input (in the input's tiles) and into
   an `output_tensor` in place (NAT6); an
   activation outside the pack-thread list (`exp`, `sqrt`, `mish`, any UnaryOpType / UnaryWithParam: fused too, NAT12,
-  DESIGN.md 2.75: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
+  DESIGN.md 2.76: tt-metal's own SFPU op on the final Dst tiles after the bias, where ttnn.linear runs a trailing
   ttnn.unary_chain and tt-metal's matmul throws on it in program_config.fused_activation).
 
 Every conversion left is one of: a configuration tt-metal's matmul refuses (served here with one op, beyond tt-metal),
@@ -92,9 +92,9 @@ one where tt-metal runs the same extra op itself, or one marked "open" (tt-metal
 | `amm.sparse_matmul` with `core_grid` (ttnn.sparse_matmul refuses it with the program config it requires) or `prefetcher_pipes` (`global_cb` is accepted and ignored, as ttnn.sparse_matmul ignores it) | ValueError naming it (`fallback=True` runs `ttnn.sparse_matmul`) | `fallback=True`, or ttnn.sparse_matmul |
 | `core_grid` | ValueError: `automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. ...` | a rectangular `sub_device_id`, or ttnn.matmul |
 | `program_config` with `compute_with_storage_grid_size` smaller than the device's worker grid (tt_transformers' 8 x 8 on 11 x 10) | ValueError: `automatmul: program_config.compute_with_storage_grid_size (x, y) is smaller than the device's X x Y worker grid: ...` (not checked with a `sub_device_id`) | drop the config, give it the whole grid, or pass a `sub_device_id` |
-| a non-empty `prefetcher_pipes` | ValueError: `automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; ...` | drop the pipes for this call (no model passes them) |
+| `prefetcher_pipes` without tt-metal's 1D config (gather_in0 / mcast_in0), with `transpose_b` / `in0_column_offset`, a bias or `transpose_a` with gather_in0, mcast_in0 with `fuse_batch=False` and a batched activation, a DRAM width-sharded or a height / block-sharded activation (`transpose_a` with mcast_in0 is native) | ValueError naming it (tt-metal refuses every one of these too) | pass the 1D config; `fallback=True` for the rest (DESIGN.md 2.74 PIPE-2..4) |
 | a bias ttnn.add cannot take: integer, in non-32x32 tiles with 32x32-tile input, or not fusable with 8x32-tile input (tt-metal's linear fails or is wrong on each) | ValueError before anything runs (NAT6) | a float `[1, N]` bias in 32x32 tiles (or the input's tiny tiles) |
-| a weight in 32x16 tiles with a bf8 / bf4 output, transpose_a, a bias other than a [1, N] bf16 / fp32 row in 32x16 tiles (fused), transpose_b, transposed tiles, a batch dimension, a tiny-tile or L1-sharded input / output, untilize_out, or in a fused collective | ValueError: `with a weight in 32x16 tiles a bias is fused as a [1, N] bf16 / fp32 row in 32x16 tiles; ...` (and the like) | the weight in 32x32 tiles; interleaved 32x32-tile I/O |
+| a weight in 32x16 tiles with a bias other than a [1, N] bf16 / fp32 row in 32x16 tiles (fused), transpose_b, transposed tiles, a batch dimension, a tiny-tile or L1-sharded input / output, untilize_out, or in a fused collective | ValueError: `with a weight in 32x16 tiles a bias is fused as a [1, N] bf16 / fp32 row in 32x16 tiles; ...` (and the like) | the weight in 32x32 tiles; interleaved 32x32-tile I/O |
 | a weight that is row-major, L1-sharded `[N, K]` under transpose_b, or not in 32x32 / 32x16 tiles | ValueError: `a ttnn weight is read in place only ...; convert it once with ttnn.experimental.automatmul.prepare_weight(device, w)` | `prepare_weight(device, w)` once (host, single device) |
 | an L1 HEIGHT_SHARDED single weight | ValueError: `an L1 HEIGHT_SHARDED weight is not supported (tt-metal refuses it too); ...` | L1 interleaved / WIDTH / BLOCK_SHARDED |
 | `prepare_weight` from torch with a per-device K that is not a multiple of 32 | ValueError: `per-device K = ... must be a multiple of 32` | the ttnn weight read in place (K is padded to whole tiles) |
@@ -715,7 +715,7 @@ y = amm.matmul(x, w, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU, 1.0))
 Accepted: `None`, `"relu"`, `"silu"`, `"gelu"` (accurate, erf; what `ttnn.linear(activation="gelu")` means),
 `"gelu_approx"`, `"gelu_tanh"`, `"tanh"`, `"sigmoid"`, `"sigmoid_approx"`, `"relu6"`, `"hardsigmoid"`, `"hardtanh"`,
 `"selu"`, `"softplus"`, or the `ttnn.UnaryOpType` / `ttnn.UnaryWithParam` of those (parameters as tt-metal's
-`get_activation_params`). NAT12 (DESIGN.md 2.75): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
+`get_activation_params`). NAT12 (DESIGN.md 2.76): ttnn.linear's other activation strings (`exp`, `sqrt`, `mish`, ...)
 and a UnaryOpType / UnaryWithParam of any other op are fused as well: tt-metal's own SFPU op (its `get_defines`) on the
 math thread over the final Dst tiles, after the bias, priced per op; no op runs after the call. An unknown string raises
 `ValueError`. Every fused path supports it: BANDS (all P / column split / K split, tiny tiles), 2D, ROWS, and the L1-sharded

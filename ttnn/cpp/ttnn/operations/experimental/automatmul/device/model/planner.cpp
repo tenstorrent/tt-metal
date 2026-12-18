@@ -273,7 +273,7 @@ std::optional<PlanC> Planner::plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std
         }
         // NAT8 (DESIGN §2.73): a [32, 16] output tile's epilogue covers Dst faces 0-1 (act_half's 16-row form; the
         // program's act_defines, mm2d_program.cpp); N counted in the weight's tiles (w_.Nt of 32 x tw)
-        const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half(epi_.act, 16, 16);
+        const uint32_t ahalf = w_.tw == 32 ? 0 : hw::act_half_t16(epi_.act);
         auto r = cost2d::plan(w_.Kt * 32, w_.Nt * 32, Mt * 32, dt, fid, cost2d::Io{!in_l1, !out_l1, in_mh, in_kw, out_sg, true, in_sg},
                               {w_.gx, w_.gy}, budget, w_.tb, bound, hw::act_cyc_arg(epi_.act, ahalf), 1, kw);
         // R2D (DESIGN 2.49; default on since R2D3, 2.60; 2D_NATW=0: off): an in-place interleaved weight (out_perm)

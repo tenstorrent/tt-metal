@@ -32,6 +32,24 @@
 // first min(KB, max(0, AMM_KV - b KB)) K tiles (the global CB's padded K rows hold whatever the prefetcher read past the
 // weight's shard, as tt-metal's gathered program skips them by its unpadded in0 shard widths); a block with none is
 // still waited for and popped. Without it every block is KB deep (the other programs: unchanged).
+// AMM_KROT (host define, GCB3 2026-12-18, DESIGN.md 2.74): the blocks arrive rotated by this core's ring index
+// (runtime arg 4): stream block b is K block (b + ring) % NB (tt-metal's stream_in1 ring order), so AMM_KV's real
+// depth is taken at that K block.
+// AMM_PIPE (host define, GCB3, DESIGN.md 2.74): a Metal 2.0 program whose weight arrives over a PrefetcherPipe: in1 is
+// the pipe's relay DFB (accessor "in1"), whose TRISC-side pointers must be aligned to the pipe's durable cursor by
+// constructing it once before use (DataflowBuffer(dfb::in1)); every DFB id equals its CB index ct arg (checked).
+// AMM_PIPE_PLANT (race-test hook, pipe programs only, SPILL 0): the planted race: each weight block is popped (its
+// pipe entry handed back to the sender) before the unpacker reads it, which then reads the slot behind the moved
+// read pointer; the race test must catch it.
+// AMM_MATH_ACT (host define, GCB4, DESIGN.md 2.74 "Native epilogue"; pipe programs): any other ttnn unary op, by
+// tt-metal's own SFPU defines (unary_op_utils get_defines, id ACTIVATION, idst i_): SFPU_OP_INIT_ACTIVATION once after
+// the hw startup, SFPU_OP_FUNC_ACTIVATION on the math thread over the final Dst tiles before their commit (after the
+// fused bias), as minimal_matmul's fused activation. Never with AMM_SFPU_ACT / AMM_SWIGLU / AMM_PACK_RELU.
+// AMM_UNTILIZE (host define = the row-major output CB's index, GCB4, DESIGN.md 2.74 "Native epilogue"; pipe programs):
+// tt-metal's untilize_out. The body packs its tilized [MR][W] result (epilogue applied) into cb_out (ct arg 2, then an
+// L1 staging CB) as always; a last pass copies each tile row's W tiles back into Dst, AMM_UNT_B at a time
+// (AMM_UNT_B divides W, <= 4), and pack_untilize_dest<AMM_UNT_B, W> writes them as 32 rows of W x 32 datums into the
+// row-major CB (reserve / push W tiles' bytes per tile row), as tt-metal's reblock_and_untilize.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -42,6 +60,12 @@
 #include "mm_fast.h"
 #ifdef AMM_BIAS
 #include "api/compute/bcast.h"
+#endif
+#ifdef AMM_PIPE
+#include "api/dataflow/dataflow_buffer.h"
+#endif
+#if defined(AMM_PIPE_PLANT) && !defined(AMM_PIPE_PLANT_WAIT)
+#define AMM_PIPE_PLANT_WAIT 8000  // cycles the planted read waits after its pop (the race test's hook only)
 #endif
 #ifndef AMM_FAST_MM
 #define AMM_FAST_MM 0  // 1: mm_fast.h inner loop (32-row activation tiles only; the host sets it)
@@ -66,7 +90,15 @@
 #endif
 #include "amm_rm.h"
 #endif
-#include "amm_epi.h"  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
+#include "amm_epi.h"
+#ifdef AMM_IN0_TR
+// AMM_IN0_TR (host define = the raw activation DFB's id, GCB4 transpose_a; pipe programs, SPILL 1, KCB 1, A_RES 0):
+// the reader lands each block's tiles as stored ([K, M]: transposed tiles) in the raw DFB (resident; AMM_IN0_TR_RING:
+// a two-block ring); before each block's matmul compute transposes its MR x KB tiles into cb_in0 (a two-block ring,
+// 4 tiles per Dst acquire, packer L1 accumulation off for them), then restores the matmul's configuration, as
+// mm2d_compute.cpp's AMM_IN0_TR (tt-metal's transpose_tile_block)
+#include "api/compute/transpose.h"
+#endif  // AMM_MATH_EPI / AMM_MATH_EPI_INIT (AMM_MATH_ACT), amm_epi::untilize_rows (AMM_UNTILIZE)
 #if defined(AMM_SWIGLU)
 // the pack thread waits for the math thread's Dst, folds every gate / up pair into its gate tile, packs those
 #define AMM_OUT_STEP 2
@@ -144,9 +176,17 @@ inline void body() {
     DeviceZoneScopedN("C_ALL");
 #ifdef AMM_KV
     constexpr uint32_t KVT = AMM_KV;
+#ifdef AMM_KROT
+    const uint32_t krot = get_arg_val<uint32_t>(4);
+    auto nk_of = [krot](uint32_t s) -> uint32_t {
+        const uint32_t b = (s + krot) % NB;
+        return KVT > b * KB ? ((KVT - b * KB) < KB ? (KVT - b * KB) : KB) : 0u;
+    };
+#else
     auto nk_of = [](uint32_t b) -> uint32_t {
         return KVT > b * KB ? ((KVT - b * KB) < KB ? (KVT - b * KB) : KB) : 0u;
     };
+#endif
 #else
     auto nk_of = [](uint32_t) -> uint32_t { return KB; };
 #endif
@@ -190,6 +230,20 @@ inline void body() {
             const uint32_t i0 = A_RES ? b * ablk : 0;
             const uint32_t i1 = W_RES ? b * wblk : 0;
             const uint32_t nk = nk_of(b);
+#ifdef AMM_PIPE_PLANT
+            static_assert(!W_RES, "AMM_PIPE_PLANT: a weight ring");
+            // the planted race: hand the block back before reading it, then read it behind the moved pointer
+            cb_pop_front(cb_in1, wslot);
+            UNPACK(({
+                auto& itf = get_local_cb_interface(cb_in1);
+                const uint32_t blk = wslot * itf.fifo_page_size;
+                itf.fifo_rd_ptr = (itf.fifo_rd_ptr - blk >= itf.fifo_limit - itf.fifo_size) ? itf.fifo_rd_ptr - blk
+                                                                                          : itf.fifo_limit - blk;
+            }));
+            // GCB5: hold the read back past one producer credit loop (~1-3 k cycles), so a refill of the handed-back
+            // slot lands before the unpacker reads it (QB2 292978: without the delay the plant went undetected)
+            UNPACK((ckernel::wait(AMM_PIPE_PLANT_WAIT)));
+#endif
             if constexpr (!SKIP) {
                 if constexpr (FAST) {
                     if (nk > 0) {
@@ -204,9 +258,18 @@ inline void body() {
                     }
                 }
             }
+#ifdef AMM_PIPE_PLANT
+            UNPACK(({
+                auto& itf = get_local_cb_interface(cb_in1);
+                const uint32_t blk = wslot * itf.fifo_page_size;
+                itf.fifo_rd_ptr = (itf.fifo_rd_ptr + blk >= itf.fifo_limit) ? itf.fifo_limit - itf.fifo_size
+                                                                          : itf.fifo_rd_ptr + blk;
+            }));
+#else
             if constexpr (!W_RES) {
                 cb_pop_front(cb_in1, wslot);
             }
+#endif
             if constexpr (!A_RES) {
                 cb_pop_front(cb_in0, ablk);
             }
@@ -248,6 +311,50 @@ inline void body() {
         cb_reserve_back(cb_part, MR * W);
         for (uint32_t cbk = 0; cbk < NCB; ++cbk) {
             const uint32_t b0 = cbk * KCB;
+#ifdef AMM_IN0_TR
+            {
+                constexpr uint32_t cb_raw = AMM_IN0_TR;
+                static_assert(!A_RES && KCB == 1, "AMM_IN0_TR: a two-block in0 ring, one block per pass");
+#ifdef AMM_IN0_TR_RING
+                constexpr bool RAW_RES = false;
+#else
+                constexpr bool RAW_RES = true;
+#endif
+                cb_wait_front(cb_raw, RAW_RES ? (b0 + 1) * ablk : ablk);
+                const uint32_t r0 = RAW_RES ? b0 * ablk : 0;
+                pack_reconfig_l1_acc(0);
+                reconfig_data_format_srca(cb_in1, cb_raw);
+                pack_reconfig_data_format(cb_part, cb_in0);
+                transpose_init(cb_raw);
+                for (uint32_t t0 = 0; t0 < ablk; t0 += 4) {
+                    const uint32_t n = (t0 + 4 <= ablk) ? 4 : ablk - t0;
+                    cb_reserve_back(cb_in0, n);
+                    tile_regs_acquire();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        transpose_tile(cb_raw, r0 + t0 + i, i);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < n; ++i) {
+                        pack_tile(i, cb_in0);
+                    }
+                    tile_regs_release();
+                    cb_push_back(cb_in0, n);
+                }
+                if constexpr (!RAW_RES) {
+                    cb_pop_front(cb_raw, ablk);
+                }
+                reconfig_data_format_srca(cb_raw, cb_in1);
+                pack_reconfig_data_format(cb_in0, cb_part);
+                matmul_block_init(cb_in0, cb_in1, AMM_IN1_TR, SBW, SBH, KB);
+                if constexpr (FAST) {
+                    MATH((amm::row_mop_init<MATH_FIDELITY, true>(SBW)));
+                }
+                if (cbk > 0) {
+                    pack_reconfig_l1_acc(1);
+                }
+            }
+#endif
             cb_wait_front(cb_in1, W_RES ? (b0 + KCB) * wblk : KCB * wslot);
             cb_wait_front(cb_in0, A_RES ? (b0 + KCB) * ablk : KCB * ablk);
             const uint32_t i0 = A_RES ? b0 * ablk : 0;
@@ -341,6 +448,9 @@ inline void body() {
             }
         }
         pack_reconfig_l1_acc(0);
+#if defined(AMM_IN0_TR) && !defined(AMM_IN0_TR_RING)
+        cb_pop_front(AMM_IN0_TR, NB * ablk);  // the raw resident blocks
+#endif
         cb_push_back(cb_part, MR * W);
         if (ks_role == 2) {  // K split, other bands: the writer sends cb_part to band 0
             if constexpr (W_RES) {
@@ -399,6 +509,20 @@ void kernel_main() {
     if (get_arg_val<uint32_t>(0) == 0) {
         return;
     }
+#ifdef AMM_PIPE
+    // the Metal 2.0 DFB ids are the ct CB indices (declaration order), and the relay's TRISC pointers start at the
+    // pipe's durable cursor (the constructor aligns them; nothing else is done with the object)
+#ifdef AMM_UNTILIZE
+    static_assert(uint32_t(dfb::in0) == get_compile_time_arg_val(0) && uint32_t(dfb::in1) == get_compile_time_arg_val(1) &&
+                      uint32_t(dfb::tl) == get_compile_time_arg_val(2) && uint32_t(dfb::out) == AMM_UNTILIZE,
+                  "AMM_PIPE: DFB ids differ from the ct CB indices");
+#else
+    static_assert(uint32_t(dfb::in0) == get_compile_time_arg_val(0) && uint32_t(dfb::in1) == get_compile_time_arg_val(1) &&
+                      uint32_t(dfb::out) == get_compile_time_arg_val(2),
+                  "AMM_PIPE: DFB ids differ from the ct CB indices");
+#endif
+    { DataflowBuffer relay_align(dfb::in1); }
+#endif
     if (get_arg_val<uint32_t>(1) == 0) {
         body<get_compile_time_arg_val(5), get_compile_time_arg_val(8), get_compile_time_arg_val(9)>();
     } else {

@@ -765,8 +765,11 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
        weight (shape and dtype; its data arrives through global_cb from ttnn.dram_prefetcher), a is L1 width-sharded on
        the ring (global_cb's receivers, shard i = K block i), memory_config L1 width-sharded on the ring (tt-metal's
        gather_in0 contract); program_config's blocking is ignored as everywhere. automatmul's program reads the global
-       CB in place and hands each page back to the prefetcher as soon as it is consumed. prefetcher_pipes: refused (no
-       model passes them); an empty prefetcher_pipes (ttnn's default) is accepted.
+       CB in place and hands each page back to the prefetcher as soon as it is consumed.
+    prefetcher_pipes (PIPE, DESIGN.md 2.74): tt-metal's PrefetcherPipe transport, served natively with the
+       MatmulMultiCoreReuseMultiCast1DProgramConfig tt-metal requires (gather_in0 or mcast_in0): w is the weight the
+       pipes' producer reads (shape and dtype), the weight's K blocks arrive over the pipes, each entry handed back as
+       soon as compute has drained it. An empty prefetcher_pipes (ttnn's default) is accepted.
     in0_column_offset (USE; NAT5): a's K columns start at this tile-aligned column of a wider interleaved TILE a
        (ttnn.linear's argument): read in place (the in0 readers' row stride is a's width), no copy.
     fallback (USE, DESIGN.md §2.40): True runs a call automatmul refuses (ValueError / TypeError / NotImplementedError,
@@ -790,11 +793,7 @@ def matmul(a, w, *, memory_config=None, output_tensor=None, plan=None, activatio
         if kwargs:
             raise TypeError(f"automatmul: unknown argument(s) {sorted(kwargs)} (pass fallback=True to run such a call "
                             "as ttnn.linear / ttnn.matmul)")
-        if prefetcher_pipes:
-            raise ValueError("automatmul: prefetcher_pipes (the DRAM prefetcher) is not supported; automatmul reads "
-                             "the weight from DRAM itself: drop the prefetcher for this call, or pass fallback=True")
-        return _matmul(a, w, plan=plan, linear_call=linear_call,
-                       **{k: v for k, v in kw.items() if k not in ("prefetcher_pipes", "extra")})
+        return _matmul(a, w, plan=plan, linear_call=linear_call, **{k: v for k, v in kw.items() if k != "extra"})
     except (ValueError, TypeError, NotImplementedError) as e:
         if not _fallback_on(fallback) or "trace capture" in str(e):
             raise
@@ -832,13 +831,15 @@ def _check_config_grid(a, program_config, sub_device_id):
 
 def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fidelity, dtype, bias, transpose_a,
             transpose_b, program_config, compute_kernel_config, core_grid, output_tile, optional_output_tensor,
-            global_cb, sub_device_id, in0_column_offset, linear_call=False):
+            global_cb, sub_device_id, in0_column_offset, prefetcher_pipes=None, linear_call=False):
     if core_grid is not None:  # USE (user decision, 2026-12-16): not ignored silently
         raise ValueError("automatmul: core_grid is not supported: automatmul plans its own grid over the whole device. "
                          "To keep it on a rectangle of cores, pass a rectangular sub_device_id (planned and run on that "
                          "sub-device's workers); to run on exactly this grid, use ttnn.matmul / ttnn.linear (or "
                          "fallback=True)")
-    if global_cb is None:  # GCB: the ring is the activation's shard grid (tt-metal's gather_in0), not the config's
+    if prefetcher_pipes and global_cb is not None:  # (as tt-metal: alternative weight transports)
+        raise ValueError("automatmul: global_cb and prefetcher_pipes are alternative weight transports; pass one")
+    if global_cb is None and not prefetcher_pipes:  # GCB / PIPE: the pipes' receivers fix the cores, not the planner
         _check_config_grid(a, program_config, sub_device_id)
     if optional_output_tensor is not None:
         if output_tensor is not None and output_tensor is not optional_output_tensor:
@@ -861,6 +862,12 @@ def _matmul(a, w, *, memory_config, output_tensor, plan, activation, math_fideli
         # CLK task 2: math_approx_mode=False -> tt-metal's fp32-accurate activation forms (form H otherwise); only a
         # call with a fused activation gets its own layout copy (without one the programs are the same)
         act_exact = activation is not None and not bool(getattr(compute_kernel_config, "math_approx_mode", True))
+    if prefetcher_pipes:  # PIPE (GCB3, DESIGN.md 2.74): the weight arrives over tt-metal PrefetcherPipes
+        return _pipe_matmul(a, w, list(prefetcher_pipes), program_config, activation=activation, trail=trail,
+                            fidelity=fidelity, dst_fp32=dst_fp32, act_exact=act_exact, dtype=dtype, bias=bias,
+                            transpose_a=transpose_a, transpose_b=transpose_b, memory_config=memory_config,
+                            output_tensor=output_tensor, sub_device_id=sub_device_id,
+                            in0_column_offset=in0_column_offset, output_tile=output_tile, linear_call=linear_call)
     if global_cb is not None:  # GCB (DESIGN.md 2.64): the weight arrives through tt-metal's prefetcher
         return _gcb_matmul(a, w, global_cb, activation=activation, trail=trail, fidelity=fidelity, dst_fp32=dst_fp32,
                            act_exact=act_exact, dtype=dtype, bias=bias, transpose_a=transpose_a,
@@ -1012,7 +1019,7 @@ def _unary_after(u):
 
 
 def _unary_key(u):
-    """GCB4 (DESIGN.md 2.69 "Native epilogue"): a ttnn.UnaryWithParam automatmul's own epilogue does not implement ->
+    """GCB4 (DESIGN.md 2.74 "Native epilogue"): a ttnn.UnaryWithParam automatmul's own epilogue does not implement ->
     the C++ key KEY:UNARY:p0:p1:p2 (p0 = UnaryOpType | parameter count << 16, p1 / p2 = the parameters' fp32 bits): the
     pipe programs run tt-metal's SFPU op for it on the final Dst tiles."""
     params = [float(x) for x in (getattr(u, "params", ()) or ())]
@@ -1022,6 +1029,81 @@ def _unary_key(u):
     op = u.op_type
     op = int(op.value) if hasattr(op, "value") else int(op)  # (a nanobind enum: .value, not int())
     return "KEY:UNARY:%d:%d:%d" % (op | (len(params) << 16), bits[0], bits[1])
+
+
+def _pipe_matmul(a, w, pipes, program_config, *, activation, trail, fidelity, dst_fp32, act_exact, dtype, bias,
+                 transpose_a, transpose_b, memory_config, output_tensor, sub_device_id, in0_column_offset,
+                 output_tile, linear_call=False):
+    """PIPE (GCB3, DESIGN.md 2.74): tt-metal's matmul / linear with prefetcher_pipes. As tt-metal, the call needs a
+    MatmulMultiCoreReuseMultiCast1DProgramConfig with gather_in0 or mcast_in0: the pipe transport fixes its form,
+    stream_in1, in0_block_w (mcast_in0: one pipe entry's K depth), per_core_M / per_core_N and the grid (mcast_in0's
+    workers); its other fields (subblocks, hop_cores, ...) are tuning and ignored. w is the weight tensor the pipes'
+    producer reads (its shape and dtype; the data arrives over the pipes)."""
+    pc = program_config
+    gather = bool(getattr(pc, "gather_in0", False)) if pc is not None else False
+    mcast = bool(getattr(pc, "mcast_in0", False)) if pc is not None else False
+    if pc is None or not hasattr(pc, "per_core_N") or not (gather or mcast):
+        raise ValueError("automatmul: prefetcher_pipes needs a MatmulMultiCoreReuseMultiCast1DProgramConfig with "
+                         "gather_in0=True or mcast_in0=True (as tt-metal's matmul: pass that program config)")
+    if isinstance(w, AutoMatmulWeight):
+        raise ValueError("automatmul: prefetcher_pipes takes the weight tensor the pipes' producer reads (its data "
+                         "arrives over the pipes), not a prepared AutoMatmulWeight")
+    if not isinstance(w, ttnn.Tensor):
+        raise TypeError("w must be a ttnn weight tensor with prefetcher_pipes")
+    if transpose_b or in0_column_offset is not None:
+        # (QB2 292977: tt-metal refuses in0_column_offset without its 2D config; transpose_b: the pipes deliver the
+        # weight's K blocks. transpose_a is taken: mcast_in0 with an interleaved [K, M] activation, GCB4)
+        raise ValueError("automatmul: prefetcher_pipes with transpose_b or in0_column_offset is not supported "
+                         "(tt-metal refuses them over pipes too)")
+    if bias is not None and gather:
+        raise ValueError("automatmul: prefetcher_pipes: gather_in0 takes no bias (tt-metal's gather_in0 refuses one too)")
+    if output_tile is not None and list(output_tile.tile_shape) != [32, 32]:
+        raise ValueError(f"automatmul: prefetcher_pipes: output_tile {list(output_tile.tile_shape)} unsupported "
+                         "(32x32 tiles)")
+    if mcast and not getattr(pc, "fuse_batch", True):
+        lead = 1
+        for d in list(a.shape)[:-2]:
+            lead *= int(d)
+        if lead > 1:
+            raise ValueError("automatmul: prefetcher_pipes, mcast_in0 with fuse_batch=False and a batched activation "
+                             "is not supported (GCB3 open item PIPE-2)")
+    act = _act_arg(activation)
+    if _is_swiglu(act):
+        raise ValueError('automatmul: prefetcher_pipes: activation="swiglu" needs automatmul\'s paired weight')
+    after = None
+    if trail is not None:  # GCB4: fused natively (tt-metal's SFPU op on the final Dst tiles), not a unary_chain after
+        if _unary_after(trail):  # NAT13 / NAT17: LGAMMA (no one-tile SFPU form): one ttnn.unary_chain after the call,
+            after = trail        # as ttnn.linear runs every activation (never refused here: the pipes' producer is queued)
+        else:
+            act = _unary_key(trail)
+        trail = None
+    untilize = bool(getattr(pc, "untilize_out", False)) and not linear_call
+    g = _grid_xy(getattr(pc, "compute_with_storage_grid_size", None)) or (1, 1)
+    out_mm = output_tensor
+    y, info = _op().automatmul_pipe_matmul(
+        a, w, pipes, gather=gather, stream_in1=bool(getattr(pc, "stream_in1", False)),
+        in0_block_w=int(getattr(pc, "in0_block_w", 1)), per_core_M=int(getattr(pc, "per_core_M", 1)),
+        per_core_N=int(pc.per_core_N), grid_x=int(g[0]), grid_y=int(g[1]), activation=act, dtype=dtype,
+        memory_config=memory_config, output_tensor=out_mm, bias=bias,
+        fidelity=_fid_name(fidelity) if fidelity is not None else "HiFi2", dst_fp32=bool(dst_fp32),
+        act_exact=bool(act_exact), kernel_dir=KDIR, sub_device_id=sub_device_id,
+        untilize_out=untilize and after is None, transpose_a=bool(transpose_a))
+    # GCB4: the activation (any ttnn unary op) and untilize_out run inside the program: no op before or after it
+    # (NAT17: except LGAMMA: its unary_chain on the tiled result, then the row-major conversion if untilize_out)
+    info = dict(info)
+    info["io"] = []
+    if after is not None:
+        ttnn.unary_chain(y, [after], memory_config=y.memory_config(), output_tensor=y)
+        info["io"].append(f"activation {after} after the call by ttnn.unary_chain (no one-tile SFPU form; as ttnn.linear)")
+        if untilize and output_tensor is None:
+            z = ttnn.to_layout(y, ttnn.ROW_MAJOR_LAYOUT)
+            ttnn.deallocate(y)
+            y = z
+            info["io"].append("out: program_config.untilize_out -> row-major by ttnn.to_layout after the unary_chain")
+    _note_raw(w, info)
+    if output_tensor is not None:
+        return output_tensor
+    return y
 
 
 def linear(input_tensor_a, input_tensor_b, *, bias=None, **kwargs):

@@ -1080,6 +1080,13 @@ template <KernelActivation ACT, uint32_t P0, uint32_t P1, uint32_t P2>
 FORCE_INLINE void apply_tile(uint32_t i) {
     if constexpr (has_fast<ACT, P0, P1>()) {
         PACK((apply_fast<ACT>(i)));
+#if AMM_ACT_HALF
+    } else if constexpr (ACT == KernelActivation::SILU) {
+        // NAT15 (DESIGN.md 2.75): tt-metal's own silu (silu_tile_pack's calculate_silu, the same code and iterations)
+        // on faces 0-1 only (VectorMode::R): the host sets AMM_ACT_HALF for it only on [32, 16] output tiles, whose
+        // two faces are Dst faces 0-1 (hw::act_half_t16); faces 2-3 hold no output
+        PACK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, 8), i, VectorMode::R)));
+#endif
     } else {
         // tt-metal's own forms through its public pack API: whole tile (the host prices them so: _hw.act_half)
         ActivationApplyHelper<ACT, P0, P1, P2>::apply(i);
