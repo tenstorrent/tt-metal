@@ -74,6 +74,12 @@ void kernel_main() {
     busy[1] = 0;
     busy[2] = 0;
 #endif
+#ifdef SCAN_EVENTS
+    auto events = words(get_write_ptr(INFO) + SCAN_EVENTS);
+    for (uint32_t j = 0; j < 64; ++j) {
+        events[j] = 0;
+    }
+#endif
     const auto live = valid_rows(get_write_ptr(INFO));
     cb_push_back(INFO, 1);
     const uint32_t needed = live ? (((start + live - 1) / block + 1) * 4 + 63) & ~63u : 0;
@@ -235,6 +241,17 @@ void kernel_main() {
             uint32_t reserve = 0, issue = 0, barrier = 0, stall = 0, consume_time = 0, cutoff = 0;
             auto profile_data = words(get_read_ptr(INFO) + 1024);
             profile_data[6] = profile_data[7] = 0;
+#ifdef SCAN_EVENTS
+            const auto entered = stamp();
+            auto snapshot = [&](uint32_t at) {
+                events[at] = reserve;
+                events[at + 1] = issue;
+                events[at + 2] = barrier;
+                events[at + 3] = stall;
+                events[at + 4] = consume_time;
+                events[at + 5] = cutoff;
+            };
+#endif
 #endif
             // The upper four rows use the second 64 KiB of selector scratch.
             const auto ingest = [&](uint32_t k) {
@@ -472,6 +489,12 @@ void kernel_main() {
                 }
                 previous = 1 + page;
 #else
+#ifdef SCAN_EVENTS
+                if (!s.early && k == begin_shared && begin_shared < end_shared) {
+                    events[12] = stamp() - entered;
+                    snapshot(0);
+                }
+#endif
                 const bool second = step == 64 && k + 32 < hi;
                 const auto pages = second ? 8u : 4u;
 #ifdef SCAN_PROFILE
@@ -545,6 +568,10 @@ void kernel_main() {
                     // consumer access to the shared slots is possible.
                     if ((pair & 3u) == 0 && (busy[0] || busy[1])) {
                         detached = true;
+#ifdef SCAN_EVENTS
+                        events[13] = stamp() - entered;
+                        events[14] = pair + 1;
+#endif
                         busy[2] = 1;
                         for (uint32_t j = 0; j < PAIRS; ++j) {
                             const auto sem = get_semaphore(credit_base(other_stream(id)) + j);
@@ -618,6 +645,14 @@ void kernel_main() {
                 for (; next < hi; next += 32) {
                     ingest(next);
                 }
+#ifdef SCAN_EVENTS
+                const auto finished = stamp();
+                snapshot(6);
+                events[15] = finished - entered;
+                events[16] = counters.selection;
+                events[17] = (end_shared - begin_shared) / 64;
+                events[18] = (hi - lo + 31) / 32;
+#endif
 #ifdef DETACH_AT
                 if (detached) {
                     // The multicast rectangle still covers our slots.
@@ -627,6 +662,9 @@ void kernel_main() {
                 }
 #endif
 #ifdef SCAN_PROFILE
+#ifdef SCAN_EVENTS
+                events[19] = stamp() - finished;
+#endif
                 profile_data[0] = reserve;
                 profile_data[1] = issue;
                 profile_data[2] = barrier;

@@ -144,6 +144,10 @@ inline void global_cutoff(
         noc_semaphore_wait_min(words(sem), (((1u << bits) - inc) / 7) * (SHARDS - 1));
         invalidate_l1_cache();
     };
+#ifdef SCAN_EVENTS
+    auto events = words(get_read_ptr(INFO) + SCAN_EVENTS + (2 + Half) * 64);
+    const auto start = stamp();
+#endif
     for (uint32_t r = 0; r < 4; ++r) {
         const auto row = hist + r * 8192;
 #ifdef FAST_CUTOFF
@@ -159,7 +163,13 @@ inline void global_cutoff(
 #endif
     }
     const auto inc = 1u << (bits - 6 * round);
+#ifdef SCAN_EVENTS
+    const auto built = stamp();
+#endif
     barrier(inc * 8);
+#ifdef SCAN_EVENTS
+    const auto arrived = stamp();
+#endif
     if (shard < 4) {
 #ifdef FAST_CUTOFF
         const auto bucket = packed_quantile(hist, shard, peer);
@@ -206,7 +216,17 @@ inline void global_cutoff(
     }
     // Both the incoming lists and all six original histograms may be
     // reused only after every reducer has completed its broadcast.
+#ifdef SCAN_EVENTS
+    const auto reduced = stamp();
+#endif
     barrier(inc);
+#ifdef SCAN_EVENTS
+    const auto released = stamp();
+    events[4 * (round - 1)] = built - start;
+    events[4 * (round - 1) + 1] = arrived - built;
+    events[4 * (round - 1) + 2] = reduced - arrived;
+    events[4 * (round - 1) + 3] = released - reduced;
+#endif
 }
 #endif
 // If every shard has at least ceil(TOP/SHARDS) keys in or above a bucket,

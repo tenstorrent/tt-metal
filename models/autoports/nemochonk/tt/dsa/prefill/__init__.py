@@ -97,6 +97,7 @@ def bind(
     split_direct=False,
     prefetch_index=False,
     scan_profile=False,
+    scan_epochs=False,
     multicast_index=False,
     multicast_quarters=False,
     align_cutoff=False,
@@ -470,6 +471,12 @@ def bind(
     if adaptive_compact:
         assert compact and split_index and queries == 8 and shards == 6 and canonical
         cache_options.append(("ADAPTIVE_COMPACT", "1"))
+    if scan_epochs:
+        assert scan_profile and multicast_index and global_cutoff and not fifth_cutoff
+        assert timing is not None and timing.shape[-2] == tokens + 4 * n
+        assert tokens == 512 and n == 96
+        # Leave space for four 64-byte records in the unused tail of INFO.
+        cache_options.append(("SCAN_EVENTS", "1536"))
     if scan_profile:
         assert timing is not None and own_queries and pos.shape[-1] <= 256
         assert not (peer_index or tagged_index)

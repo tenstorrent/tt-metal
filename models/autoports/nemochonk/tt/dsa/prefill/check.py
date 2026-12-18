@@ -18,6 +18,46 @@ from ..check import cache_rows, compare, extend, pack_cache, projections, unpack
 from . import bind
 
 
+def report_scan(events, full):
+    """Per-worker costs in microseconds per input token across a 512-row dispatch."""
+    tables = events.reshape(-1, 96, 64).long()
+    active = tables[:, :, 20] > 0
+    if full:
+        assert active.all()
+    ids = torch.arange(1, 97).expand_as(active)
+    assert (tables[:, :, 20][active] == ids[active]).all()
+    values = tables[active]
+    if not len(values):
+        return
+    assert (values >= 0).all()
+    # Direct reads include a few score pages still in flight at the
+    # switch. For short cases with no common interval, all reads are direct.
+    total = values[:, 15]
+    direct = torch.where(values[:, 12] > 0, values[:, 12], total)
+    detached = values[:, 14] > 0
+    print("mesh scan workers", len(values), "detached", int(detached.sum()))
+
+    def show(label, counts):
+        costs = counts.float() / (512 * 1350)
+        slow = int(values[:, 21].argmax())
+        points = (costs.median(dim=0).values, costs.max(dim=0).values, costs[slow])
+        print(label, "us/token (median, max, last scan)", *[[round(float(v), 3) for v in p] for p in points])
+
+    show(
+        "direct, shared tail, wait after detach, scan total, BRISC select, NCRISC select, through merge",
+        torch.stack(
+            [direct, total - direct, values[:, 19], values[:, 21], values[:, 22], values[:, 16], values[:, 23]], 1
+        ),
+    )
+    before = torch.where((values[:, 12] > 0)[:, None], values[:, :6], values[:, 6:12])
+    for label, columns in (("direct", before), ("tail", values[:, 6:12] - before)):
+        show(label + " reserve, issue, barrier, wait, consume, cutoff", columns)
+    checkpoints = values[:, 32:].reshape(-1, 2, 4, 4)
+    for half, counters in zip(("BRISC", "NCRISC"), checkpoints.unbind(1), strict=True):
+        show(half + " histogram, sync, quantile, sync", counters.sum(dim=1))
+        show(half + " checkpoint 1-4", counters.sum(dim=2))
+
+
 def run(
     mesh,
     prefix,
@@ -69,6 +109,7 @@ def run(
     short_direct,
     prefetch_index,
     scan_profile,
+    scan_epochs,
     multicast_index,
     multicast_quarters,
     align_cutoff,
@@ -190,7 +231,8 @@ def run(
         for x in (pos, table, pack_cache(cache) if compressed and replay is None else cache, kv_format.pack_index(keys))
     ]
     selected = upload(torch.full((capacity, 2048), -1, dtype=torch.int32))
-    timing = upload(torch.zeros(capacity, 16, dtype=torch.int32)) if profile else None
+    timing_rows = capacity + 4 * 96 if scan_epochs else capacity
+    timing = upload(torch.zeros(timing_rows, 16, dtype=torch.int32)) if profile else None
     probe = None
     if dump_row is not None:
         assert 0 <= dump_row < tokens and prefix + dump_row >= 2048
@@ -243,6 +285,7 @@ def run(
         selected=selected,
         timing=timing,
         scan_profile=scan_profile,
+        scan_epochs=scan_epochs,
         local_refine=local_refine,
         multicast_index=multicast_index,
         multicast_quarters=multicast_quarters,
@@ -293,14 +336,17 @@ def run(
             # A fast worker's return timer also includes the wait for
             # later queries. Use the last pre-return worker on the mesh
             # to estimate exposed return time. Entry skew is not removed.
-            all_workers = torch.cat([ttnn.to_torch(t).float() for t in counters])
+            records = torch.stack([ttnn.to_torch(t) for t in counters])
+            if scan_epochs:
+                report_scan(records[:, capacity:], full=prefix >= 32768 and tokens == capacity)
+            all_workers = records[:, :capacity].reshape(-1, 16).float()
             stats = all_workers[all_workers[:, 1] > 0]
             end = stats[:, 6]
             sent = end - stats[:, 15]
             index = end - stats[:, 5]
             tail = torch.stack([index.max(), sent.max() - index.max(), end.max() - sent.max()]) / 1350
             print("mesh last arrivals, us per window, index / attention / return", tail.tolist())
-        data = ttnn.to_torch(counters[0]).float()
+        data = ttnn.to_torch(counters[0])[:capacity].float()
         data = data[data[:, 1] > 0]
         us = data[:, 2:7] / data[:, 1:2] / 1350
         print("microseconds per core per query. score stream / select / ids / attention / total")
@@ -666,6 +712,7 @@ def check_case(mesh, args, ckpt, path):
                 a.short_direct,
                 a.prefetch_index,
                 a.scan_profile,
+                a.scan_epochs and global_cutoff,
                 a.multicast_index,
                 a.multicast_quarters,
                 a.align_cutoff,
@@ -711,6 +758,7 @@ def main():
     parser.add_argument("--block", type=int, default=32)
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--scan-profile", action="store_true")
+    parser.add_argument("--scan-epochs", action="store_true", help="Time all shards and both cutoff barriers")
     parser.add_argument("--multicast-index", action="store_true")
     parser.add_argument("--multicast-quarters", action="store_true")
     parser.add_argument("--align-cutoff", action="store_true")
@@ -803,6 +851,9 @@ def main():
     parser.add_argument("--compressed", action="store_true")
     parser.add_argument("--pad-to", type=int)
     a = parser.parse_args()
+    if a.scan_epochs:
+        assert a.global_cutoff
+        a.scan_profile = True
     torch.set_num_threads(4)
     torch.manual_seed(30)
     ckpt = Checkpoint(snapshot_path())

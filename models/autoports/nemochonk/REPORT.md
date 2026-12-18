@@ -1,4 +1,4 @@
-Current item: Verify API failure classes against response IDs and independent controls | Started 2026-12-18T13:49:13Z | Next: Assess full-cap and greedy API controls | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
+Current item: Bound exact two-format expert reads and validate CPU reconstruction | Started 2026-12-18T13:53:20Z | Next: Classify parameter failures and quantify dual-product cost | B1 32768 decode DRAM utilization: 68.000% forward, 67.845% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -148,37 +148,43 @@ The first run used BF16 KV at 16 slots with a 73728 context limit. The second us
 
 ## API checkpoint
 
-Job 1797566697 on fe907cfdf4 used the unmodified tt-inference-server suite at 560d03fc50f80b6ddbe7870872edc37c89c18bbf, 16 slots, 4096 context. It passed 12 of 22 tests in 540.57 s. Host sampling covered 9327 of 14817 decode calls, including penalties and logprobs. All failures remain recorded. Each failure here is classified as a test assumption about visible output under a fixed generation cap. The evidence below gives the failed cases and the direct checks. The response ID column omits the chatcmpl- prefix. For penalty rows, the two seed lists show empty visible content for baseline and penalty respectively. These requests ended at 1024 tokens with 1023 reasoning tokens.
+The suite used 16 slots, 4096 context and 4096 scheduler tokens, with temperature and penalties as specified by each upstream case. The pytest job returned 1 for the failures below. The vLLM server exited 0. Command lines, per-request logs and step counts are in the job folder. Classes describe the assumption behind a failure. A reply terminating in reasoning can have null visible content even when the API obeys the stop sequence or cap. None of these failures is waived. A prior setup had 12/22, including one additional echo failure, in [the original validation record](serving/validation.md).
 
-| Upstream test | Verdict | Representative ID | Evidence |
-| --- | --- | --- | --- |
-| `test_n[2]` | passed | `8971d2b50cc99795` | 2 choices |
-| `test_n[3]` | passed | `b380094a18b26801` | 3 choices |
-| `test_max_tokens[5]` | passed | `8e12416d5bd98fb0` | 5 tokens, length |
-| `test_max_tokens[10]` | passed | `9408a7d29942e1be` | 10 tokens, length |
-| `test_stop[stop_seq0]` | failed | `bae27444fce1ae18` | First Stop in reasoning, null content |
-| `test_stop[stop_seq1]` | passed | `8ce023d9e8199d5d` | No matching END or DONE |
-| `test_seed_reproducibility` | passed | `93ae1bbf22a6d9ee` | Two identical answers and reasoning traces |
-| `test_coherence_verbatim_echo` | failed | `812a5e209d6223cf` | Last period cut off at 32 tokens |
-| `test_non_uniform_seeding` | failed | `837ba726950b83ca` | All 21 admitted replies ended in reasoning at 50 |
-| `test_logprobs` | passed | `a91d658e16d0aab3` | Nonempty per-token data |
-| `test_determinism_parameters[temperature-0.0]` | passed | `add3ee53837be735` | Two identical nonempty answers |
-| `test_determinism_parameters[top_k-1]` | passed | `ba6f6045b1fcec29` | Two identical nonempty answers |
-| `test_determinism_parameters[top_p-0.01]` | passed | `96f3623b9fdec050` | Two identical nonempty answers |
-| `presence_penalty-1.2-repeat_trap` | failed | `ace2c88782701c1e` | 2 / none |
-| `presence_penalty-1.2-natural_repetition` | passed | `8a3a234494ebe95e` | none / none |
-| `presence_penalty-1.2-semantic_repetition` | failed | `8dd8b1f05f3d0716` | 3, 4, 1234 / none |
-| `frequency_penalty-1.2-repeat_trap` | failed | `845ee32b49664554` | 2 / 1, 2 |
-| `frequency_penalty-1.2-natural_repetition` | passed | `a5fcb2c0047c45e9` | none / none |
-| `frequency_penalty-1.2-semantic_repetition` | failed | `88560ead62b6a1f5` | 3, 4, 1234 / 1, 2, 3, 4, 1234 |
-| `repetition_penalty-1.5-repeat_trap` | failed | `bf90a949f9206e6e` | 2 / 1, 2, 3, 4, 1234 |
-| `repetition_penalty-1.5-natural_repetition` | failed | `9c6bf9727f220730` | none / 1, 2, 3, 4 |
-| `repetition_penalty-1.5-semantic_repetition` | failed | `a31bc2a02be7b41d` | 3, 4, 1234 / 1, 2, 3, 4, 1234 |
+Job 1797601578-f97598354c, suite 560d03fc50f80b6ddbe7870872edc37c89c18bbf. 13/22 passed in 412.18 s. Host sampling 8320/14191 decode steps.
 
-- The first stop test encountered null visible content after Stop in reasoning. The seed-42 control ended exactly before the first matching string, with the requested stop reason.
-- Echo missed its last period after 32 tokens. A 512-token control completed the exact response in 34 tokens.
-- All 21 tested seeds exhausted 50 tokens in reasoning. Each matched the beginning of its longer replay. At 512 tokens all ten same-seed results agreed and all eleven different seeds produced distinct answers.
-- Each of the seven penalty failures had at least one empty response as shown above. All 45 penalty responses differed from their matched baselines. The independent threshold test at 1797568590 moved the greedy decision from token 29180 to 3794 under each of presence 1.2, frequency 1.2 and repetition 1.5. Increasing the bias reversed both additive penalties. [Request details and evidence](serving/validation.md).
+| Upstream test | Verdict | Class | Response ID | Evidence |
+|---|---|---|---|---|
+| `test_n[2]` | passed | Passed | `95203af1f52a5078` | 1 response |
+| `test_n[3]` | passed | Passed | `bc7df02fa26680ec` | 1 response |
+| `test_max_tokens[5]` | passed | Passed | `a56a37c39274e4fd` | 1 response |
+| `test_max_tokens[10]` | passed | Passed | `b25bec569c921324` | 1 response |
+| `test_stop[stop_seq0]` | failed | Visible answer required | `875820741418e7a8` | Stopped on `Stop` in reasoning. Exact prefix with fixed seed. |
+| `test_stop[stop_seq1]` | passed | Passed | `8a70da7738c00b35` | 1 response |
+| `test_seed_reproducibility` | passed | Passed | `93dd4de6e93d1245` | 2 responses |
+| `test_coherence_verbatim_echo` | passed | Passed | `8473802cce220947` | 1 response |
+| `test_non_uniform_seeding` | failed | Output cap | `983e997511dd3e94` | 32 exact prefixes. 16 identical seed-zero, 16/16 distinct varied. |
+| `test_logprobs` | passed | Passed | `a4c5870538139477` | 1 response |
+| `test_determinism_parameters[temperature-0.0]` | passed | Passed | `83b84018de8e22e6` | 2 responses |
+| `test_determinism_parameters[top_k-1]` | passed | Passed | `9a539e888923e034` | 2 responses |
+| `test_determinism_parameters[top_p-0.01]` | passed | Passed | `b5a3356c99ae3e36` | 2 responses |
+| `test_penalties[presence_penalty-1.2-repeat_trap-messages0]` | failed | Visible answer required | `ab80580a23a1ba5b` | Capped seeds 4 / none. All 5 pairs changed. |
+| `test_penalties[presence_penalty-1.2-natural_repetition-messages1]` | passed | Passed | `a914c670347a11a4` | 10 responses |
+| `test_penalties[presence_penalty-1.2-semantic_repetition-messages2]` | failed | Visible answer required | `bb3fcae434c986b1` | Capped seeds 4 / 2. All 5 pairs changed. |
+| `test_penalties[frequency_penalty-1.2-repeat_trap-messages0]` | failed | Visible answer required | `a709d852176fbaa3` | Capped seeds 4 / none. All 5 pairs changed. |
+| `test_penalties[frequency_penalty-1.2-natural_repetition-messages1]` | passed | Passed | `bc34ce0d4fb35438` | 10 responses |
+| `test_penalties[frequency_penalty-1.2-semantic_repetition-messages2]` | failed | Visible answer required | `b22bb222d83ec4e7` | Capped seeds 4 / 1 2 3 4 1234. All 5 pairs changed. |
+| `test_penalties[repetition_penalty-1.5-repeat_trap-messages0]` | failed | Visible answer required | `ba1a7ff5167e4a18` | Capped seeds 4 / 2 3 4 1234. All 5 pairs changed. |
+| `test_penalties[repetition_penalty-1.5-natural_repetition-messages1]` | failed | Visible answer required | `887439d6df682c29` | Capped seeds none / 2. All 5 pairs changed. |
+| `test_penalties[repetition_penalty-1.5-semantic_repetition-messages2]` | failed | Visible answer required | `a88e4115d953e9d3` | Capped seeds 4 / 1 2 3 4 1234. All 5 pairs changed. |
+
+Response IDs omit the chatcmpl- prefix. Penalty seeds list the baseline followed by the penalized requests that exhausted the 1024-token cap without visible text. Independent two-token controls from 1797568590-75907d4f36 used a repeated first token 29180 and an alternative 3794.
+- presence_penalty 1.2 changed the second token from 29180 to 3794.
+- frequency_penalty 1.2 changed the second token from 29180 to 3794.
+- repetition_penalty 1.5 changed the second token from 29180 to 3794.
+
+Diagnostic requests follow the unmodified suite and do not affect its verdicts. Low is the minimum supported reasoning effort.
+
+The fixed-seed stop replay agrees byte for byte up to the first requested stop in the unrestricted control. The 50-token seed test returned no answer text on all 32 calls. At a diagnostic cap of 512 tokens all 32 replies had visible text with the original reasoning as an exact prefix. The penalty controls above are earlier HTTP probes. The release suite will repeat them on the same launch as the original requests.
 
 ## Stage timing checkpoint
 
@@ -1064,3 +1070,7 @@ Estimate 0.12 h for T4096 compact trial. T2048 B1 at 1M has 343058432 bytes free
 13:48 UTC. T1024 is opt-in, 16 MB additional trace space. In 1797597639 SWE replay, generated-page reuse could avoid at most 38144 recomputed rows but fails cold alignment. Keep that off. T1024 projected benefit ~55–98 s at 100 tasks, see serving/notes.md. Require all 40 cold controls to match and all requested 32 snapshots to turn over at B8. 127 CPU tests plus 7 SWE image checks passed. T512 Q8/S6 paired score experiment estimates and host simulations in tt/dsa/README.md. Check both histogram methods on high-skew regional inputs.
 
 13:51 UTC. report_api.py regenerates the full 22-test evidence table from API JSON, raw HTTP logs, replay controls, penalty boundaries and sampling counts. Estimate 0.09 h, actual 0.028 h. 1797566697 reproduced 12/22 with all ten failures independently classified. Job 1797601578 still running. The suite revision and tests are unchanged. In future --diagnostics runs, after all suite accounting, include the greedy repetition threshold check on that server. Reject mismatched ID or divergent echo control. 128 CPU tests and seven SWE image checks passed. The supported efforts are low, high and max. An earlier HTTP request at e0ee886e95 rejected none. Keep low when the request omits effort and max in the evaluation clients.
+
+13:53 UTC. Estimate 0.16 h CPU bound, 0.27 h proof of concept if the bound holds, ~1.5 h full-path integration if justified by measurement. Blackhole has no MXFP4 source format (tensor_types.hpp restricts it to Quasar). E2M1 magnitudes are 0, ½, 1, 1½, 2, 3, 4, 6. For a 32-input group, store sign and integer magnitude as BFP4_B with exponent scale +2, plus the signed half-unit as BFP2_B with exponent scale −1. Both halves duplicate scale per face row. This uses 576+320 = 896 B/tile with exact input-group reconstruction vs 1088 B, 17.65% fewer routed bytes. Theoretical B1 saving 5.76 µs per layer, 0.161 ms per step. At B16 and 120.84 active experts, 1.949 ms of DRAM. Additional dot products and source format changes must be overlapped. T4096 prefill reads 1535 tilesets per layer, DRAM lower by 884 µs against the extra 2.33 ms on the 24-worker W1 or W2 path, likely arithmetic-limited. Investigate a standalone microbenchmark before considering any change of defaults.
+
+13:55 UTC. 1797601578 f97598354c unmodified parameter suite 13/22 after 412.18 s. Recomputed all classes, IDs and visible lengths. Server exited 0, suite status 1. 8320/14191 decode steps sampled on host. 1797602098 compares padded route plus skip-inactive vs padded route alone at B5/8/9/12/16 with T4096 capacity. CPU dual_format on expert 0 in W1 and W2 across all 28 routed layers, 176160768/176160768 checkpoint elements exact. Removing the low term incurs relative L2 0.1502 and changes 55.49M elements. Reject a plain integer-only representation. The two-component cost warrants an isolated test.

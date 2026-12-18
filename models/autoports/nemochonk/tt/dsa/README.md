@@ -1610,3 +1610,33 @@ boundary. There is no new CB or semaphore. Reuse the existing score
 pair helper with two additional SFPU reductions. The device A/B
 uses --paired --screen-rows --multicast-after 32768 --align-cutoff,
 comparing every output and rank-local ID against singleton scores.
+
+### Separate the skewed score scan from shared-cutoff delays
+
+The 1M parts replay of 1797600720 measured 261.4 s for all eight
+attention layers, 31.16 µs/token/layer. The cold unsynchronized run
+took 395.86 s total. Earlier profile samples include only the four
+query owners of each six-worker cluster. Diagnose the skew on all
+96 workers per chip, including the two associates without outputs.
+
+A CPU routing study took 0.05 h. On 512 captured queries at prefix
+262144 (first 64 from each layer, 262080 physical keys), page-strided
+shards examined 3616211 bands compared to 2078477 with contiguous
+shards and caused 1017 full list compactions instead of 137. Reject
+this approach. Using a preliminary sample of one in five pages
+reduced compactions to 22 and the number of 16-key bands to 1503414,
+but rescoring that sample costs at least 0.82 µs/token of additional
+direct traffic and 0.40 µs of extra HiFi4 work. The sample also needs
+a new histogram of more than 8700 elements per worker per query.
+
+Estimate 0.08 h to time the direct and shared portions separately,
+and to split each global cutoff into histogram, first synchronization,
+quantile, and second synchronization. Four 64-byte records per worker
+cost 24 KiB per 512-row window (0.048 µs per chip at 512 GB/s), sent
+after the original timestamps. No new L1 pages or production changes.
+
+Actual 0.043 h including a simulated 384-worker report. The host
+asserts every identity and rejects missing workers on full windows.
+Use --scan-epochs with --global-cutoff and 512 active rows for this
+diagnostic. Each report lists median, maximum and the elapsed cost
+on the slowest shard, in microseconds per input token.

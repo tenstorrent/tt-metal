@@ -635,11 +635,28 @@ void kernel_main() {
         return_heads(id, rank, live, nr, get_write_ptr(IDS), dst);
 #endif
         if constexpr (profile) {
+            perf.attention = stamp();
+            const auto debug = TensorAccessor(pa, get_arg_val<uint32_t>(8), 64);
+#ifdef SCAN_EVENTS
+            if (sparse && !s.early) {
+                // Shards 4 and 5 have no QK/PV rows. Include them here
+                // because they still participate in every cutoff.
+                invalidate_l1_cache();
+                const auto buffer = get_read_ptr(INFO) + SCAN_EVENTS;
+                auto events = words(buffer);
+                events[20] = id + 1;
+                events[21] = perf.gather + perf.selection;
+                events[22] = perf.selection;
+                events[23] = perf.index - perf.entry;
+                for (uint32_t j = 0; j < 4; ++j) {
+                    noc_async_write(buffer + 64 * j, debug.get_noc_addr(TOKENS + 4 * id + j), 64);
+                }
+                noc_async_write_barrier();
+            }
+#endif
             if (!nr) {
                 continue;
             }
-            perf.attention = stamp();
-            const auto debug = TensorAccessor(pa, get_arg_val<uint32_t>(8), 64);
             auto timing = words(flat);
             timing[0] = id;
             timing[1] = nr;
