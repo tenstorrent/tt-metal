@@ -50,7 +50,8 @@ struct Cfg {
     static constexpr bool head_write = get_named_compile_time_arg_val("hub_head_write") == 1;
     static constexpr bool tail_write = get_named_compile_time_arg_val("hub_tail_write") == 1;
     static constexpr bool do_read = get_named_compile_time_arg_val("hub_read") == 1;
-    // test only: 0 normal; the activation carries 1 a, 2 rs, 3 gamma, 4 rs without the rsqrt (sum of squares)
+    // test only: 0 normal; the activation carries 1 a, 2 rs, 3 gamma, 4 rs without the rsqrt (sum of squares),
+    // 5 + h the parts tile of hub h
     static constexpr uint32_t debug = get_named_compile_time_arg_val("hub_debug");
     static constexpr uint32_t NX = 3 * RT * F;
     static constexpr uint32_t NZ = 4 * RT * F;
@@ -297,7 +298,9 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
             tile_regs_release();
         }
         cb_push_back(C::rs, C::RT);
-        cb_pop_front(C::parts, C::H * C::RT);
+        if constexpr (C::debug < 5) {
+            cb_pop_front(C::parts, C::H * C::RT);
+        }
         tr.mark(0x33);
         // normalize
         cb_wait_front(C::a, C::NA);
@@ -314,6 +317,10 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
                 copy_tile(C::rs, r, 1);
                 copy_init(C::gamma);
                 copy_tile(C::gamma, i, 2);
+                if constexpr (C::debug >= 5) {
+                    copy_init(C::parts);
+                    copy_tile(C::parts, (C::debug - 5) * C::RT + r, 1);
+                }
                 if constexpr (C::debug == 0) {
                     MATH(({
                         ncf_sfpu::hub_sfpu_init();
@@ -323,7 +330,7 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_reconfig_data_format(C::act);
-                constexpr uint32_t src = C::debug == 0 ? 0 : (C::debug == 4 ? 1 : C::debug - 1);
+                constexpr uint32_t src = C::debug == 0 ? 0 : (C::debug >= 4 ? 1 : C::debug - 1);
                 pack_tile<true>(src, C::act, i);
                 tile_regs_release();
             }
@@ -332,6 +339,9 @@ FORCE_INLINE void compute(ArgCursor cc, Tracer& tr) {
         cb_pop_front(C::a, C::NA);
         cb_pop_front(C::rs, C::RT);
         cb_pop_front(C::gamma, C::NA);
+        if constexpr (C::debug >= 5) {
+            cb_pop_front(C::parts, C::H * C::RT);
+        }
         tr.mark(0x34);
     }
     if constexpr (C::tail_write) {

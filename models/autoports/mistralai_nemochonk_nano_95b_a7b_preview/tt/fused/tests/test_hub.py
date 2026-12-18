@@ -67,7 +67,11 @@ def main():
         a = torch.einsum("s,tsd->td", torch.sigmoid(ql), X)
         ss = a.pow(2).sum(-1, keepdim=True)
         g = a * torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5) * gamma
-        g = {0: g, 1: a, 2: torch.rsqrt(ss / D + 1e-5).expand(B, D), 3: gamma.expand(B, D), 4: ss.expand(B, D)}[dbg]
+        g = {0: g, 1: a, 2: torch.rsqrt(ss / D + 1e-5).expand(B, D), 3: gamma.expand(B, D), 4: ss.expand(B, D)}.get(dbg, torch.zeros(B, D))
+        if dbg >= 5:
+            hh = dbg - 5
+            sl = to_rtiles(a, p.R, p.RT).reshape(p.RT, p.flat, 1024)[:, hh * p.F:(hh + 1) * p.F]
+            print(f"RES expected part of hub {hh}: per row tile sum of squares {sl.pow(2).sum((1, 2)).tolist()}", flush=True)
         print(f"RES debug mode {dbg}", flush=True)
         out = ttnn.to_torch(ttnn.get_device_tensors(sink_t)[0]).float().reshape(-1)
         gd = from_rtiles(out, p.R, p.RT, D, B)
@@ -75,6 +79,8 @@ def main():
               f"max|g|={float(g.abs().max()):.3g} gain={float((gd * g).sum() / (g * g).sum()):.5f}", flush=True)
         for r in range(min(B, 2)):
             print(f"RES row{r} dev {gd[r, :6].tolist()} ref {g[r, :6].tolist()}", flush=True)
+        if dbg >= 4:
+            print(f"RES raw act first 64 {out[:64].tolist()}", flush=True)
         u = Z.sum(0)
         wr = 2.0 * torch.sigmoid(wl)
         ret = 1.0 - 0.1 * torch.sigmoid(-rl)
