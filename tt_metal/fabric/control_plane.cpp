@@ -3630,7 +3630,14 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         eth_chan,
         sender_channel);
     auto info = get_router_connection_info(fabric_node_id, eth_chan, sender_channel);
-    info.edm_direction = static_cast<uint8_t>(this->get_eth_chan_direction(fabric_node_id, eth_chan));
+    // an inter-domain perimeter router has no fabric link: it faces its port's direction
+    const auto& ports = builder_context.get_inter_domain_ports();
+    const auto port = std::find_if(ports.begin(), ports.end(), [&](const internal::InterDomainPort& p) {
+        return p.node == fabric_node_id && p.eth_chan == eth_chan;
+    });
+    info.edm_direction = static_cast<uint8_t>(
+        port != ports.end() ? this->routing_direction_to_eth_direction(port->direction)
+                            : this->get_eth_chan_direction(fabric_node_id, eth_chan));
     return info;
 }
 
