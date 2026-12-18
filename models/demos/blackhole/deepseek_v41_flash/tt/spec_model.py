@@ -1206,15 +1206,11 @@ class SpecRunner:
             reg = self.m.__dict__.setdefault("_pf_runners", [])
             if self not in reg:
                 reg.append(self)
-            for src in reg:
-                for dst in {src, self}:
+            for other in reg:
+                for src, dst in {(other, self), (self, other), (self, self)}:
                     pk = getattr(src.dec, "pack2", None)
-                    if (
-                        pk is not None
-                        and dst.pf_ready()
-                        and HLP.prefeed_ok(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, src.U)
-                    ):
-                        HLP.prefeed_copy(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, src.U)
+                    if pk is not None:
+                        dst.pf_warm(pk, src.U)
             ttnn.synchronize_device(self.md)
         self.set_bucket(None)
 
@@ -1365,6 +1361,25 @@ class SpecRunner:
         self._use(torch.full((self.B,), self.max_pos))  # (the full-slab traces)
         self.pf_capture()
 
+    def pf_warm(self, pack, U_src):
+        """The copy program of (a pack of U_src users -> this runner) compiled by one eager run with the params zeroed (m = 0: nothing is
+        written). A capture must find its program in the program cache. -> False where the operands do not fit the program.
+        """
+        if not self.pf_ready() or not HLP.prefeed_ok(self.dec.ctrl, pack, self.pf_params, self.U, self.n, U_src):
+            return False
+        hz = self.__dict__.get("_pf_zero")
+        if hz is None:
+            mp = ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(self.rows, self.cols))
+            z = torch.zeros(self.rows * self.U, 2, dtype=torch.int32)
+            hz = self._pf_zero = (z, ttnn.from_torch(z, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mp))
+        ttnn.copy_host_to_device_tensor(hz[1], self.pf_params)
+        self._pf_q_dev = None  # (the device params are zeros now: the next pf_upload writes its params)
+        HLP.prefeed_copy(self.dec.ctrl, pack, self.pf_params, self.U, self.n, U_src)
+        return True
+
+    def _pf_packs(self):
+        return [t[name] for t in self.tr.values() for name in ("pack_b2", "pack_b2m") if t.get(name) is not None]
+
     def pf_capture(self):
         """DSV41_HOSTLOOP_PREFEED: one tiny trace per (pack of this runner's B2 traces, prepared runner) of the draft copy into that runner's
         ctrl: replaying it costs one trace launch where the eager program dispatch to every device of the mesh cost ~0.2 ms of host time.
@@ -1375,22 +1390,30 @@ class SpecRunner:
             return
         tids = self.m.__dict__.setdefault("_pf_tids", {})
         n_cap = 0
-        for t in self.tr.values():
-            for name in ("pack_b2", "pack_b2m"):
-                pk = t.get(name)
-                if pk is None:
-                    continue
-                for dst in reg:
-                    key = (id(pk), id(dst), id(self))
-                    if key in tids or not dst.pf_ready():
-                        continue
-                    if not HLP.prefeed_ok(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, self.U):
-                        continue
-                    tid = ttnn.begin_trace_capture(self.md, cq_id=0)
-                    HLP.prefeed_copy(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, self.U)
-                    ttnn.end_trace_capture(self.md, tid, cq_id=0)
-                    tids[key] = tid
-                    n_cap += 1
+        # (this runner's packs into every runner, and the packs of runners captured earlier into this one)
+        pairs = [(self, pk, dst) for pk in self._pf_packs() for dst in reg]
+        pairs += [
+            (src, pk, self) for src in reg if src is not self and getattr(src, "tr", None) for pk in src._pf_packs()
+        ]
+        for src, pk, dst in pairs:
+            key = (id(pk), id(dst), id(src))
+            if key in tids or not dst.pf_ready():
+                continue
+            if not dst.pf_warm(pk, src.U):
+                continue
+            tid = ttnn.begin_trace_capture(self.md, cq_id=0)
+            try:
+                HLP.prefeed_copy(dst.dec.ctrl, pk, dst.pf_params, dst.U, dst.n, src.U)
+            except Exception as e:  # noqa: BLE001
+                # (the capture must end before anything else runs on the queue; this pair keeps the eager program)
+                ttnn.end_trace_capture(self.md, tid, cq_id=0)
+                ttnn.release_trace(self.md, tid)
+                self.log(f"HOSTLOOP prefeed: copy trace (U_src={src.U} -> k={dst.k}, U={dst.U}) not captured: {e!r}")
+                continue
+            ttnn.end_trace_capture(self.md, tid, cq_id=0)
+            tids[key] = tid
+            n_cap += 1
+        ttnn.synchronize_device(self.md)
         if n_cap:
             self.log(f"HOSTLOOP prefeed: {n_cap} copy traces captured (k={self.k}, U={self.U})")
 

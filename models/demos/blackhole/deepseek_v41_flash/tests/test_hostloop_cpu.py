@@ -209,10 +209,30 @@ def test_prefeed_copy_traces(monkeypatch):
 
     log = []
     ids = iter(range(100, 1000))
-    monkeypatch.setattr(
-        SM.ttnn, "begin_trace_capture", lambda md, cq_id=0: log.append("begin") or next(ids), raising=False
-    )
-    monkeypatch.setattr(SM.ttnn, "end_trace_capture", lambda md, tid, cq_id=0: log.append(("end", tid)), raising=False)
+    cap = {
+        "on": False,
+        "cache": set(),
+    }  # (a program cache: a program first seen inside a capture fails, as on the device)
+
+    def begin(md, cq_id=0):
+        cap["on"] = True
+        log.append("begin")
+        return next(ids)
+
+    def end(md, tid, cq_id=0):
+        cap["on"] = False
+        log.append(("end", tid))
+
+    def copy(ctrl, pack, params, U, n, U_src):
+        key = (U_src, U, n)
+        if cap["on"] and key not in cap["cache"]:
+            raise RuntimeError("Cannot load new binaries during trace capture")
+        cap["cache"].add(key)
+        log.append(("eager", id(pack)) if not cap["on"] else ("captured", id(pack)))
+
+    monkeypatch.setattr(SM.ttnn, "begin_trace_capture", begin, raising=False)
+    monkeypatch.setattr(SM.ttnn, "end_trace_capture", end, raising=False)
+    monkeypatch.setattr(SM.ttnn, "synchronize_device", lambda md: None, raising=False)
     monkeypatch.setattr(
         SM.ttnn, "execute_trace", lambda md, tid, cq_id=0, blocking=False: log.append(("exec", tid)), raising=False
     )
@@ -221,7 +241,7 @@ def test_prefeed_copy_traces(monkeypatch):
     monkeypatch.setattr(SM.ttnn, "from_torch", lambda t, **k: object(), raising=False)
     monkeypatch.setattr(SM.ttnn, "ShardTensor2dMesh", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(HLP, "prefeed_ok", lambda *a, **k: True)
-    monkeypatch.setattr(HLP, "prefeed_copy", lambda ctrl, pack, params, U, n, U_src: log.append(("eager", id(pack))))
+    monkeypatch.setattr(HLP, "prefeed_copy", copy)
     m = types.SimpleNamespace(log=print)
 
     def runner(k, U):
@@ -233,12 +253,19 @@ def test_prefeed_copy_traces(monkeypatch):
         r.tr = {None: {"pack_b2": object()}, 1024: {"pack_b2": object(), "pack_b2m": object()}}
         return r
 
-    r3, r5 = runner(3, 4), runner(5, 4)
+    r3, r5, r1 = runner(3, 4), runner(5, 4), runner(3, 1)
     m._pf_runners = [r3, r5]
     r3.pf_capture()
     r5.pf_capture()
+    assert len(m._pf_tids) == 3 * 2 * 2
+    m._pf_runners.append(
+        r1
+    )  # (a bucket runner prepared and captured later: no program of its pairs compiled beforehand)
+    r1.pf_capture()
     tids = m._pf_tids
-    assert len(tids) == 3 * 2 * 2  # (3 packs per source x 2 destinations, both sources)
+    assert (
+        len(tids) == 12 + 3 * 3 + 2 * 3
+    )  # (+ r1's packs into all three, + r3's / r5's packs into r1; every pair warmed first)
     pk = r3.tr[1024]["pack_b2m"]
     X, base, params = (
         torch.zeros(16, 6, dtype=torch.long),
@@ -258,4 +285,4 @@ def test_prefeed_copy_traces(monkeypatch):
     log.clear()
     r3.release()
     rel = [e[1] for e in log if isinstance(e, tuple) and e[0] == "release"]
-    assert len(rel) == 6 and all(k[2] == id(r5) for k in tids) and len(tids) == 6
+    assert len(rel) == 9 and all(k[2] != id(r3) for k in tids) and len(tids) == 18
