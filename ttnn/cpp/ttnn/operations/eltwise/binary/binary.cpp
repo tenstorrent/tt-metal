@@ -9,11 +9,11 @@
 #include <cmath>
 #include <limits>
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
@@ -770,6 +770,25 @@ inline auto invoke_binary_ng_impl(
         }
     }
 
+    // The promoted result is floating point. Writing it into an integer output (an in-place op such as
+    // multiply_(int32_tensor, 1.5), or an explicit integer dtype / output_tensor) would truncate it
+    // silently; torch refuses the same call ("result type Float can't be cast to the desired output type").
+    if (scalar_needs_promotion) {
+        const auto is_integer_dtype = [](DataType dt) { return !tt::tt_metal::is_floating_point(dt); };
+        std::optional<DataType> requested_output_dtype;
+        if (output_preallocated) {
+            requested_output_dtype = output->dtype();
+        } else if (dtype.has_value()) {
+            requested_output_dtype = *dtype;
+        }
+        TT_FATAL(
+            !requested_output_dtype.has_value() || !is_integer_dtype(*requested_output_dtype),
+            "Binary: an integer {} tensor with a floating scalar gives a floating result, which cannot be written to "
+            "an integer {} output; pass an integer scalar or a floating output",
+            a_dtype,
+            *requested_output_dtype);
+    }
+
     // Mixed float x 32-bit-integer arithmetic: binary_ng has no value conversion for a mismatched
     // integer operand, so its raw bits are reinterpreted as float when the integer CB is unpacked in
     // fp32 mode, producing inf / garbage (e.g. div(bf16, uint32) -> inf). Promote the integer operand
@@ -801,9 +820,7 @@ inline auto invoke_binary_ng_impl(
                 a_dtype,
                 scalar_value,
                 a_dtype);
-        } else if (
-            binary_op_type == operations::binary::BinaryOpType::SUB &&
-            (a_dtype == DataType::UINT8 || a_dtype == DataType::INT8)) {
+        } else if (operations::binary::utils::is_8bit_wrapping_op(binary_op_type, a_dtype)) {
             const float scalar_value = std::visit([](auto v) { return static_cast<float>(v); }, rhs);
             TT_FATAL(
                 operations::binary::utils::scalar_fits_integer_dtype(scalar_value, a_dtype),
@@ -1342,6 +1359,11 @@ Tensor binary_operation_addalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "addalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::detail::invoke_binary_ng(
         lhs,
@@ -1365,6 +1387,11 @@ Tensor binary_operation_subalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "subalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::detail::invoke_binary_ng(
         lhs,
@@ -1619,6 +1646,11 @@ constexpr std::array fused_activation_routes{
         1.0f,
         operations::binary::BinaryOpType::GEGLU_TANH,
         tt::ARCH::BLACKHOLE},
+    FusedActivationRoute{
+        operations::unary::UnaryOpType::SILU,
+        std::nullopt,
+        operations::binary::BinaryOpType::SILU_GLU,
+        tt::ARCH::BLACKHOLE},
 };
 
 struct FusedActivationOperands {
@@ -1652,10 +1684,11 @@ std::optional<FusedActivationOperands> fused_activation_operands(
         if (gate.size() != 1 || !up.empty()) {
             return std::nullopt;
         }
-        const auto parameters = gate[0].get_params_if<float>();
+        const auto parameter = gate[0].get_param_as<float>(0);
+        const bool one_parameter = parameter.has_value() && !gate[0].get_param_as<float>(1).has_value();
         for (const auto& route : fused_activation_routes) {
             const bool same_call = route.gate_parameter.has_value()
-                                       ? parameters.size() == 1 && parameters[0] == *route.gate_parameter
+                                       ? one_parameter && *parameter == *route.gate_parameter
                                        : !gate[0].has_parameter();
             if (route.gate_activation == gate[0].type() && route.arch == arch && same_call) {
                 return route.op;

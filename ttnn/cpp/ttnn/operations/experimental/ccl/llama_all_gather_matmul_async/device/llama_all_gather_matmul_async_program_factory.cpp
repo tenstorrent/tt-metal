@@ -8,11 +8,11 @@
 #include <ranges>
 #include <optional>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include "ttnn/operations/experimental/ccl/all_reduce_async/device/all_reduce_async_program_factory.hpp"
@@ -212,7 +212,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         tt::tt_metal::CircularBufferConfig(
             intermediate_tensor_shard_num_pages * intermediate_tensor_page_size, {{inter_cb_index, df}})
             .set_page_size(inter_cb_index, intermediate_tensor_page_size)
-            .set_globally_allocated_address(*intermediate_tensor.buffer());
+            .set_globally_allocated_address(intermediate_tensor.mesh_tensor());
     desc.cbs.push_back(ttnn::experimental::ccl::make_cb_descriptor(
         cb_inter_config, CoreRangeSet(intermediate_tensor_cores), nullptr, intermediate_tensor.buffer()));
 

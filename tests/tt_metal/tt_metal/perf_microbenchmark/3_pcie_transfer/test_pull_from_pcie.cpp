@@ -9,10 +9,10 @@
 #include <immintrin.h>
 #include <smmintrin.h>
 #include <cstdlib>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -28,19 +28,19 @@
 
 #include <tt_stl/assert.hpp>
 #include "impl/dispatch/command_queue_common.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "dispatch/memcpy.hpp"
-#include <tt-metalium/dispatch_core_common.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include "test_common.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/tt_metal/perf_microbenchmark/common/util.hpp"
 #include <tt-umd/types/xy_pair.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
         uint32_t host_write_ptr = 0;
 
         uint32_t prefetch_q_base = MetalContext::instance().dispatch_mem_map().get_device_command_queue_addr(
-            CommandQueueDeviceAddrType::UNRESERVED, device->mesh_command_queue().id());
+            CommandQueueDeviceAddrType::UNRESERVED, device->mesh_command_queue(0).id());
 
         uint32_t reg_addr = prefetch_q_base;
         uint32_t num_reg_entries = 128;
@@ -327,8 +327,8 @@ int main(int argc, char** argv) {
             // Execute application
             std::thread t1([&]() {
                 if (enable_kernel_read) {
-                    tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(), mesh_workload, false);
-                    tt_metal::distributed::Finish(device->mesh_command_queue());
+                    tt_metal::distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), mesh_workload, false);
+                    tt_metal::distributed::Finish(device->mesh_command_queue(0));
                 }
             });
 
