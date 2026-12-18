@@ -98,6 +98,7 @@ def run(
     tiled_scan,
     early_stream,
     interleave_rows,
+    sfpu_keys,
     fast_refine,
     four_head_refine,
     local_refine,
@@ -327,6 +328,7 @@ def run(
         tiled_scan=tiled_scan,
         early_stream=early_stream,
         interleave_rows=interleave_rows,
+        sfpu_keys=sfpu_keys,
         sample_threshold=sample_threshold,
         pilot_histogram=pilot_histogram,
         pilot_carry=pilot_carry,
@@ -560,6 +562,7 @@ def run(
             or share_short
             or local_kv
             or local_index
+            or sfpu_keys
             or fast_tiles
             or fast_compact
             or half_index
@@ -756,6 +759,7 @@ def check_case(mesh, args, ckpt, path):
                 a.tiled_scan,
                 a.early_stream,
                 a.interleave_rows,
+                a.sfpu_keys,
                 a.fast_refine,
                 a.four_head_refine,
                 a.local_refine,
@@ -939,6 +943,7 @@ def main():
     parser.add_argument("--tiled-scan", action="store_true")
     parser.add_argument("--early-stream", action="store_true")
     parser.add_argument("--interleave-rows", action="store_true")
+    parser.add_argument("--sfpu-keys", action="store_true")
     parser.add_argument("--early-direct", action="store_true")
     parser.add_argument("--fast-refine", action="store_true")
     parser.add_argument("--four-head-refine", action="store_true")

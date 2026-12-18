@@ -132,6 +132,29 @@ ALWI void pack_result() {
 }
 
 #ifdef TRISC_MATH
+#ifdef SFPU_KEYS
+// Retire the second and third head slots after blending. The raw score
+// remains available to the partial-row, boundary and suffix selectors.
+inline void encode_key(sfpi::vFloat score) {
+    static_assert(PITCH == 4 && QUERIES == 4);
+    using namespace sfpi;
+    const vUInt bits = as<vUInt>(score);
+    const vUInt flipped = bits ^ vUInt(0x80000000u);
+    vUInt key = flipped;
+    v_if((bits >> 31) != 0u) { key = ~bits; }
+    v_endif;
+    v_if(flipped == 0u) { key = vUInt(0x80000000u); }
+    v_endif;
+    // No ordered key is packed as a float directly. Exponent bits
+    // 24:23 of a are 01 and bits 30:29 of b are 10. Both operands
+    // are normal FP32 and their XOR recovers all 32 bits exactly.
+    const vUInt a = (key & vUInt(0xfe7fffffu)) ^ vUInt(0x40800000u);
+    const vUInt b = key ^ a;
+    dst_reg[PITCH / 2] = as<vFloat>(a);
+    dst_reg[PITCH] = as<vFloat>(b);
+}
+#endif
+
 template <uint32_t W>
 inline void blend() {
     // Four rows per SFPU register pair. With eight queries the last two
@@ -143,9 +166,13 @@ inline void blend() {
         auto v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[0]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W]);
         v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[second]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + second]) + v;
         v = sfpi::max(sfpi::vFloat(sfpi::dst_reg[third]), 0.0f) * sfpi::vFloat(sfpi::dst_reg[W + third]) + v;
-        sfpi::dst_reg[0] = sfpi::max(sfpi::vFloat(sfpi::dst_reg[third + second]), 0.0f) *
-                               sfpi::vFloat(sfpi::dst_reg[W + third + second]) +
-                           v;
+        const sfpi::vFloat score = sfpi::max(sfpi::vFloat(sfpi::dst_reg[third + second]), 0.0f) *
+                                       sfpi::vFloat(sfpi::dst_reg[W + third + second]) +
+                                   v;
+        sfpi::dst_reg[0] = score;
+#ifdef SFPU_KEYS
+        encode_key(score);
+#endif
         sfpi::dst_reg++;
     }
 }

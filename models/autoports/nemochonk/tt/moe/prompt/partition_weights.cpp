@@ -11,6 +11,9 @@
 #include "sum_panels.hpp"
 #endif
 #include "assignment.hpp"
+#if NEMO_ROW_GATHER == 4
+#include "local_column.hpp"
+#endif
 void kernel_main() {
     constexpr uint32_t packet = MOE_PACKET_TILES * 1088;
     static_assert(96 % MOE_PACKET_TILES == 0 && packet <= 16384);
@@ -88,6 +91,9 @@ void kernel_main() {
             noc_async_read_one_packet(src + 96 * 576 + t * 320, get_write_ptr(2) + t * 320, chunk * 320);
         }
         waits.charge(1);
+#if NEMO_ROW_GATHER == 4
+        local_column::fill(records, lane, i, groups);
+#endif
         noc_async_read_barrier();
         cb_push_back(1, 128);
         cb_push_back(2, 96);
@@ -157,6 +163,9 @@ void kernel_main() {
                     }
                     pending = tag;
                 } else {
+#if NEMO_ROW_GATHER == 4
+                    local_column::fill(records, lane, i, groups);
+#endif
                     noc_async_read_barrier();
                     cb_push_back(1, tiles);
                 }

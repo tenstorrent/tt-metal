@@ -17,8 +17,17 @@ def value_slots():
 VALUE_SLOTS = value_slots()
 
 
-def reduced_columns(protect_v):
-    """Useful columns at BFP8_B precision, excluding the 12 zero channels per head."""
+def reduced_columns(protect_v, *, shadow_panel_width=False):
+    """Count useful columns read from BFP8_B, excluding the 12 zero channels per head.
+
+    Set shadow_panel_width only for a mixed W1 prompt with four tiles per
+    reader. Its eight BF16 tiles per bank include three rounded copies.
+    Decode and five-tile readers consume the original streams.
+    """
+    if shadow_panel_width:
+        if not protect_v:
+            raise ValueError("GDP shadow panels require protected value columns")
+        return sum(i % 784 < 772 and not shadow_panel(i // 640, i // 128 % 5)[0] for i in range(6 * 784))
     return sum(i % 784 < 772 and (not protect_v or VALUE_SLOTS[i // 640] != i // 160 % 4) for i in range(6 * 784))
 
 

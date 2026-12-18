@@ -55,6 +55,9 @@ uint64_t remote(uint32_t xy, uint32_t offset) { return get_noc_addr(xy >> 16, xy
 
 #include "partition_probe.hpp"
 #include "assignment.hpp"
+#if NEMO_ROW_GATHER == 4
+#include "local_column.hpp"
+#endif
 void kernel_main() {
     events::stamp(0);
 #ifdef MOE_PAYLOAD
@@ -262,7 +265,7 @@ void kernel_main() {
         const uint32_t n = (NEMO_TIMING_MASK & 16) && g >= ring ? 0 : entry[1];
 #ifdef NEMO_ROW_GATHER
         static_assert(k == 32 && readers == 3 && MOE_GROUP == 32 && !MOE_ASSEMBLE_UP);
-        constexpr bool local = NEMO_ROW_GATHER == 2;
+        const bool local = NEMO_ROW_GATHER == 2 || (NEMO_ROW_GATHER == 4 && g >= lead);
         const uint32_t dst_base = x_base + (g % slots_x) * 3 * bytes;
 #if NEMO_ROW_GATHER == 3
         uint32_t source[32];
@@ -290,6 +293,11 @@ void kernel_main() {
         // Every remote row is exactly two 32-byte face reads. Account
         // for the entire group before the next barrier, including n=0.
         noc_async_read_inc_num_issued(n * (local ? 4 : 6));
+#if NEMO_ROW_GATHER == 4
+        if (local) {
+            noc_semaphore_wait_min(local_column::signal(), g + 1);
+        }
+#else
         if constexpr (local) {
             // The caller's lane owns the matching immutable column.
             // Its two faces can be filled while remote reads are pending.
@@ -304,6 +312,7 @@ void kernel_main() {
             }
             asm volatile("fence" ::: "memory");
         }
+#endif
 #elif (MOE_READ_MODE & 1) && defined(MOE_PAYLOAD)
         // Every row for a column is on the same peer. Set the header
         // once for all face reads, then vary only the two L1 addresses.
@@ -365,7 +374,9 @@ void kernel_main() {
         }
         noc_async_read_barrier();
 #ifdef MOE_PAYLOAD
-#if NEMO_ROW_GATHER == 2
+#if NEMO_ROW_GATHER == 4
+        noc_semaphore_set(local_column::signal(), 0);
+#elif NEMO_ROW_GATHER == 2
         invalidate_l1_cache();
 #endif
         // Columns are immutable until every group finishes. The three

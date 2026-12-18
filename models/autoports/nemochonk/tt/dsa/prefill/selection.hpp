@@ -166,8 +166,15 @@ inline void add_row_pair(
         for (uint32_t bank = 0; bank < 8; ++bank) {
             const auto j = row * 8 + bank;
             const auto at = Odd * 16 + (bank / 4) * 256 + (bank % 4) * 4;
+#ifdef SFPU_KEYS
+            constexpr uint32_t a = PITCH * 16, b = 2 * a;
+            const auto x0 = scores[at + a], x1 = scores[at + a + 32];
+            const auto y0 = scores[at + b], y1 = scores[at + b + 32];
+            const auto key0 = x0 ^ y0, key1 = x1 ^ y1;
+#else
             const auto a = scores[at], b = scores[at + 32];
             const auto key0 = direct_key(a), key1 = direct_key(b);
+#endif
             auto counter0 = h0 + coarse(key0), counter1 = h1 + coarse(key1);
             const auto x = counter0[0], y = counter1[0];
             out0[j] = key0;

@@ -2212,3 +2212,33 @@ ordered IDs, references, page writes and full cache contents remain.
 The host check took about 0.04 h including implementation. All eight
 811008-prefix captures and 512-row extensions round-tripped exactly,
 covering 6492160 rows and 3531735040 packed bytes.
+
+#### Encode ordered direct keys during SFPU blending
+
+Estimated 0.12 h, actual ~0.05 h for implementation and host checks.
+Job 1797612290 at P32384 took 402.58 µs/window for 256 score pages.
+Odd/even processors spent 320.69/316.09 µs consuming 16384 scores
+apiece concurrently, about 26 cycles per key. The HiFi4 floor for
+four tile products per page is 48.55 µs. Four scalar memory operations
+per key at one per cycle would also cost 48.55 µs. Replacing the load
+and six ordering instructions with two loads and an XOR could save
+48.55 µs per T384 window at full length or ~16 ms across all eight
+layers of a cold 32768-row prompt, subject to SFPU and L1 contention.
+
+The optional `--sfpu-keys` uses the second and third head slots after
+the last weighted sum of four heads. The SFPU calculates the same
+integer key as the scalar processor, including mapping -0 to +0. For
+key k, write a = (k & 0xfe7fffff) XOR 0x40800000 and b = k XOR a.
+Bits 24–23 of a are 01 and bits 30–29 of b are 10, so both are normal
+FP32 words regardless of k. Only full pairs of chronological rows in
+the direct scan use a XOR b. The original score stays in the first slot
+for suffix, boundary and partial processing. L1 allocation is unchanged.
+
+An integer host model checked all 4294967296 input bit patterns for
+normal payloads and exact reconstruction. The paired CPU mock matched
+1904826 stored keys and all bins, including 7999 accelerated pairs.
+The Blackhole compiler accepted the helper and generated identical
+assembly to the original blend with this feature disabled. Clang for
+RV32IM Zba/Zbb reduced the inner 16-key group from 208 instructions
+to 144 before loop maintenance. For device comparison, add
+`--sfpu-keys` to 1797612290 with `--check-transport`.

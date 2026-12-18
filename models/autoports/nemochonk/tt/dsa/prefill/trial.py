@@ -41,6 +41,7 @@ def main():
         "resident_compact",
         "expand_compact",
         "interleave_rows",
+        "sfpu_keys",
         "fast_refine",
         "four_head_refine",
         "local_refine",

@@ -78,6 +78,7 @@ def bind(
     resident_compact=False,
     expand_compact=False,
     interleave_rows=False,
+    sfpu_keys=False,
     fast_refine=False,
     four_head_refine=False,
     local_refine=False,
@@ -640,6 +641,10 @@ def bind(
         assert queries == 8 and shards == 6 and n == 96 and tokens == 512
         assert pt_bytes >= 32768 and block_size % 32 == 0 and not (local_kv or local_index)
         cache_options.append(("RESIDENT_COMPACT", "1"))
+    if sfpu_keys:
+        assert interleave_rows and short_direct and queries == shards == 4
+        assert not (paired or max_scores or screen_rows or half_index) and probe is None
+        cache_options.append(("SFPU_KEYS", "1"))
     if interleave_rows:
         assert block_size % 32 == 0 and not cache.TILED_INDEX
         assert (short_direct and split_direct and queries == shards == 4) or (

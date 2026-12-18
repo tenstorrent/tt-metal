@@ -118,6 +118,7 @@ def check(mesh, ckpt, args):
             pair.stage.direct = False
             pair.stage.dense_groups = False
             pair.stage.block_qk = False
+            pair.stage.sfpu_keys = False
             pair.stage.split_kv = False
             pair.stage.kv_pairs = False
             pair.stage.split_direct = False

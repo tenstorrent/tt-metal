@@ -642,9 +642,13 @@ class Prompt:
             assert Pipeline.group_rows == 32 and not (Pipeline.assemble_up or Pipeline.pairs or Pipeline.stages)
             assert Pipeline.lanes == 3 and Pipeline.latent_push == 0
             if self.row_gather:
-                assert self.row_gather in (1, 2, 3) and not (self.feed or Pipeline.read_mode)
+                assert self.row_gather in (1, 2, 3, 4) and not (self.feed or Pipeline.read_mode)
+                if self.row_gather == 4:
+                    assert self.rows == 4096 and not (self.slot_reuse or Pipeline.column_reads)
                 for k in ks:
-                    if role(k) == "exchange.cpp" and k.compile_time_args[0] == 32:
+                    if (
+                        role(k) == "exchange.cpp" or (self.row_gather == 4 and role(k) == "weights.cpp")
+                    ) and k.compile_time_args[0] == 32:
                         k.defines = [*k.defines, ("NEMO_ROW_GATHER", str(self.row_gather))]
             if self.slot_reuse:
                 assert self.rows == 4096 and not (l.dual or self.feed or Pipeline.column_reads or Pipeline.pairs)
