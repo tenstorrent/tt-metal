@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../controller/compute.hpp"
+
+namespace ink::stripe {
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+using namespace ink::rv;
+constexpr unsigned width = 96;
+static __attribute__((noinline)) void products(uint32_t addr, uint32_t temp, unsigned blocks, bool controlled) {
+    auto src = reinterpret_cast<const float*>(addr);
+    Vec ss = splat(0), dots = splat(0);
+    for (unsigned j = 0; j < blocks + (controlled ? 2 : 0); ++j) {
+        unsigned idx = j < blocks ? j : 5 + j - blocks;
+        auto a = src + idx * width;
+        auto b = src + (j < blocks ? 7 : 8) * width;
+        auto xx = splat(0), xy = splat(0);
+#pragma GCC unroll 1
+        for (unsigned k = 0; k < width; k += lanes) {
+            auto v = read(a + k);
+            xx = madd(v, v, xx);
+            xy = madd(v, read(b + k), xy);
+        }
+        ss = __riscv_vslideup_vx_f32m4(ss, sum(xx), idx, idx + 1);
+        dots = __riscv_vslideup_vx_f32m4(dots, sum(xy), idx, idx + 1);
+    }
+    // Each participant publishes a single 64-byte line with up to seven pairs.
+    auto row = reinterpret_cast<float*>(temp);
+    __riscv_vse32_v_f32m4(row, ss, 8);
+    __riscv_vse32_v_f32m4(row + 8, dots, 8);
+}
+static inline Vec combine(uint32_t addr) {
+    auto src = reinterpret_cast<const float*>(addr);
+    auto a = splat(0), b = splat(0);
+#pragma GCC unroll 1
+    for (unsigned j = 0; j < 24; j += 2) {
+        a = add(a, read(src + j * lanes));
+        b = add(b, read(src + (j + 1) * lanes));
+    }
+    return add(a, b);
+}
+static __attribute__((noinline)) void mix(
+    uint32_t input, uint32_t rows, uint32_t temp, unsigned blocks, bool controlled) {
+    auto src = reinterpret_cast<float*>(input);
+
+    for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
+        asm volatile("" ::: "memory");
+        auto total = combine(rows);
+        auto base = z ? 5u : 0u;
+        unsigned n = z ? 2 : blocks;
+        auto ss = __riscv_vslidedown_vx_f32m4(total, base, lanes);
+        auto dq = __riscv_vslidedown_vx_f32m4(total, base + 8, lanes);
+        auto coeff = coefficients(ss, dq, n);
+        auto sq = splat(0);
+        for (unsigned j = 0; j < width; j += lanes) {
+            auto y = splat(0);
+            for (unsigned b = 0; b < n; ++b) {
+                y = madd(read(src + (base + b) * width + j), lane(coeff, b), y);
+            }
+            save(src + (7 + z) * width + j, y);
+            sq = madd(y, y, sq);
+        }
+        __riscv_vse32_v_f32m4(reinterpret_cast<float*>(temp) + z, sum(sq), 1);
+    }
+}
+static __attribute__((noinline)) void normalize(
+    uint32_t input, uint32_t rows, uint32_t result, bool controlled, bool first) {
+    auto src = reinterpret_cast<const float*>(input);
+    auto dst = reinterpret_cast<uint16_t*>(result);
+    auto inv = rms_inv(combine(rows));
+    for (unsigned z = 0; z < (controlled ? 2u : 1u); ++z) {
+        auto scale = lane(inv, z);
+        for (unsigned j = 0; j < width; j += lanes) {
+            auto y = mul(read(src + (first ? 0 : 7 + z) * width + j), scale);
+            if (!controlled) {
+                y = mul(y, read(src + 9 * width + j));
+            }
+            bf16_store(dst + z * width + j, y);
+        }
+    }
+}
+static __attribute__((noinline)) void reduce_low(uint32_t input, uint32_t output) {
+    auto src = reinterpret_cast<const float*>(input);
+    auto dst = reinterpret_cast<uint16_t*>(output);
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned k = (j / 2) * 1024 + (j % 2) * 256;
+        auto a = add(read(src + k), read(src + k + 2048));
+        auto b = add(read(src + k + 4096), read(src + k + 6144));
+        bf16_store(dst + k, add(a, b));
+    }
+}
+static __attribute__((noinline)) void apply(uint32_t input, uint32_t up, uint32_t target) {
+    auto src = reinterpret_cast<float*>(input);
+    auto gates = reinterpret_cast<const float*>(up);
+    for (unsigned j = 0; j < 12; ++j) {
+        unsigned pos = j % 6 * lanes;
+        auto v = control::soft_sign(read(gates + (j / 2) * 1024 + (j % 2) * 256));
+        auto y = src + 7 * width + pos;
+        if (j < 6) {
+            save(y, mul(sub(splat(1), v), read(y)));
+        } else {
+            save(y, madd(v, read(y + width), read(y)));
+        }
+    }
+    Vec ss = splat(0);
+    for (unsigned j = 0; j < width; j += lanes) {
+        auto y = read(src + 7 * width + j);
+        ss = madd(y, y, ss);
+    }
+    save(reinterpret_cast<float*>(target), sum(ss));
+}
+#endif
+
+inline void compute(unsigned local, unsigned blocks, bool controlled) {
+    DataflowBuffer in(6), result(7), scratch(8), x(9), gather(10), up(11), norms(12), tiled(13), low(14), weights(15);
+    in.wait_front(11);
+    auto input = in.get_tile_address(0);
+    scratch.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    products(input, scratch.get_write_ptr() << 4, blocks, controlled);
+#endif
+    scratch.push_back(1);
+    gather.wait_front(8);
+    auto rows = gather.get_tile_address(0);
+    if (blocks > 1) {
+        scratch.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        mix(input, rows, scratch.get_write_ptr() << 4, blocks, controlled);
+#endif
+        scratch.push_back(1);
+        gather.pop_front(8);
+        norms.wait_front(5);
+        rows = norms.get_tile_address(0);
+    }
+    if (controlled) {
+        scratch.reserve_back(1);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        normalize(input, rows, scratch.get_write_ptr() << 4, true, false);
+#endif
+        scratch.push_back(1);
+        norms.pop_front(5);
+        if (local < 8) {
+            x.wait_front(36);
+            tiled.reserve_back(36);
+            auto src = x.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+            control::stripe(src, tiled.get_write_ptr() << 4, 1);
+#endif
+            tiled.push_back(36);
+            x.pop_front(36);
+            reconfig_data_format<SrcOrder::Reverse>(13, 15);
+            pack_reconfig_data_format(16);
+            project<13, 15, 16, 36, 6>();
+        }
+        gather.wait_front(8);
+        auto parts = gather.get_tile_address(0);
+        low.reserve_back(2);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        reduce_low(parts, low.get_write_ptr() << 4);
+#endif
+        low.push_back(2);
+        gather.pop_front(8);
+        low.wait_front(2);
+        weights.wait_front(12);
+        reconfig_data_format<SrcOrder::Reverse>(14, 15);
+        pack_reconfig_data_format(11);
+        matmul_block_init(14, 15);
+        for (unsigned half = 0; half < 2; ++half) {
+            up.reserve_back(3);
+            tile_regs_acquire();
+            for (unsigned t = 0; t < 3; ++t) {
+                for (unsigned k = 0; k < 2; ++k) {
+                    matmul_block(14, 15, k, half * 6 + t * 2 + k, t, 0, 1, 1, 1);
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (unsigned t = 0; t < 3; ++t) {
+                pack_tile(t, 11);
+            }
+            tile_regs_release();
+            up.push_back(3);
+        }
+        low.pop_front(2);
+        weights.pop_front(12);
+        up.wait_front(6);
+        scratch.reserve_back(1);
+        auto gates = up.get_tile_address(0);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+        apply(input, gates, scratch.get_write_ptr() << 4);
+#endif
+        scratch.push_back(1);
+        up.pop_front(6);
+        norms.wait_front(5);
+        rows = norms.get_tile_address(0);
+    }
+    result.reserve_back(3);
+#if defined(TRISC_PACK) && defined(__riscv_vector)
+    normalize(input, rows, result.get_write_ptr() << 4, false, blocks == 1);
+#endif
+    result.push_back(3);
+    if (blocks > 1) {
+        norms.pop_front(5);
+    } else {
+        gather.pop_front(8);
+    }
+    in.pop_front(11);
+}
+}  // namespace ink::stripe

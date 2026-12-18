@@ -1,0 +1,87 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "../controller/dm.hpp"
+
+namespace ink::stripe {
+inline void exchange(control::Group group, unsigned local, unsigned sem, DataflowBuffer& dest, unsigned size) {
+    DataflowBuffer scratch(8);
+    dest.reserve_back(size);
+    scratch.wait_front(1);
+    for (unsigned p = 0; p < 24; ++p) {
+        group.send(scratch, 0, p, dest.get_write_ptr() + local * 64, 64);
+    }
+    group.notify(24, sem);
+    scratch.pop_front(1);
+    group.await(sem, 24);
+    dest.push_back(size);
+}
+template <bool Separate = false, typename States, typename Params>
+inline void writer(
+    unsigned local,
+    unsigned blocks,
+    bool controlled,
+    unsigned branch,
+    control::Group group,
+    const States& states,
+    const Params& params) {
+    const Noc noc;
+    DataflowBuffer in(6), scratch(8), x(9), gather(10), norms(12), down(16);
+    in.reserve_back(11);
+    for (unsigned b = 0; b < blocks + (controlled ? 2u : 0u); ++b) {
+        auto dst = in.get_write_ptr() + (b < blocks ? b : 5 + b - blocks) * 384;
+        if constexpr (Separate) {
+            states.read(b, 0, dst, local * 384, 384);
+        } else {
+            noc_async_read(states.get_noc_addr(b, local * 384), dst, 384);
+        }
+    }
+    for (unsigned k = 0; k < 3; ++k) {
+        if (!controlled && k == 1) {
+            continue;
+        }
+        auto page = controlled ? branch * 3 + k : branch * 2 + k / 2;
+        noc_async_read(params.get_noc_addr(page, local * 384), in.get_write_ptr() + (7 + k) * 384, 384);
+    }
+    noc.async_read_barrier();
+    in.push_back(11);
+    exchange(group, local, 5, gather, 8);
+    if (blocks > 1) {
+        exchange(group, local, 6, norms, 5);
+    }
+    if (!controlled) {
+        return;
+    }
+    if (local < 8) {
+        x.reserve_back(36);
+    }
+    scratch.wait_front(1);
+    for (unsigned k = 0; k < 4; ++k) {
+        auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
+        group.send(scratch, (k / 2) * 192, peer, x.get_write_ptr() + local % 12 * 192, 192);
+    }
+    noc.async_write_barrier();
+    for (unsigned k = 0; k < 4; ++k) {
+        auto xy = group.coord((k / 2) * 4 + (local / 12) * 2 + k % 2);
+        Semaphore<>(5).up(noc, xy & 255, xy >> 8, 1);
+    }
+    noc.async_atomic_barrier();
+    scratch.pop_front(1);
+    gather.reserve_back(8);
+    if (local < 8) {
+        group.await(5, 12);
+        x.push_back(36);
+        down.wait_front(1);
+        for (unsigned p = 0; p < 24; ++p) {
+            for (unsigned off : {0u, 1024u}) {
+                group.send(down, off, p, gather.get_write_ptr() + local * 4096 + off, 64);
+            }
+        }
+        group.notify(24, 7);
+        down.pop_front(1);
+    }
+    group.await(7, 8);
+    gather.push_back(8);
+    exchange(group, local, 5, norms, 5);
+}
+}  // namespace ink::stripe

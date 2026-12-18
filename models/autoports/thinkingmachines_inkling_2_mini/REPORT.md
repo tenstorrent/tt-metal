@@ -1,4 +1,4 @@
-Current item: first real vLLM and all 22 TTI cases | started 2026-12-18 16:18:22 UTC | next: served-path accuracy and decoder stage profile | latest B1 32768 DRAM utilization: unmeasured
+Current item: B1 distributed block attention and cross-pass gates | started 2026-12-18 16:27:17 UTC | next: stage sweep and fp32 accuracy | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -128,3 +128,9 @@ The cbcb08edfa8 measurement stalled on the first memory-mapped expert layer. The
 ### Initial text server
 
 Estimate 0.25 h. Serve synchronous decode with full-logit host sampling as an initial reference point. Use one or 16 rows by active request count, trace the entire 48-visit graph, retain all KV, K/V conv and post-reduction conv histories by physical page, pad partial chunks with disabled positions, and project only the final prefill row. Use a 65,536-token limit with a 131,072-token KV pool in the initial API check. Each 128-token page currently uses 48 × (131072 + 3072 + 55296) bytes per chip. First 128-token prediction estimate 0.5 s at 8 × 60 ms from the short chunk timings. Expect host-sampled single-user decode below 43 tokens/s from the 23.33 ms device step. The queue now pins the committed snapshot at submission.
+
+The first API test at 31fee0bef95 started 16:21:45 UTC with 16 concurrent requests by 16:22:01. The supplied effort setting of `none` still allowed the model to spend a 32-token budget on reasoning. A controlled local reproduction with the same prompt gave no visible sentence. Seeding the assistant text header yielded the requested sentence. An offline check of the pinned Inkling parser confirmed that plain text following this seed is parsed correctly. Keep the normal reasoning path for tool calls and evals. First cached load measured 45.73 s, down from about 130 s. Trace capture at d59018a5e17 failed with a program cache miss because the instrumentation variant had not been warmed. Correct this by warming both programs in 6d25cf86a51.
+
+### Single-row residual attention and gates
+
+Estimate 0.25 h to first result. The serial 2304-channel reduction and two controller passes cost about 190 µs per controlled branch at B1. Partition each branch among 24 workers with 96 channels apiece. Exchange partial dot products and squared norms, run the low-rank projection on eight workers, distribute its 64 outputs and merge on the 24 owners. Target 30–60 µs per controlled branch, or roughly 6–8 ms saved across 48 controlled branches per step plus savings in the earlier passes. Controller weights require 2.304 µs per branch at full chip read bandwidth.

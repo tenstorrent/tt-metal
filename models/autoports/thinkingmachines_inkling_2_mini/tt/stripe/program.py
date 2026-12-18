@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Resources shared with the block attention and MoE phases."""
+
+import ttnn
+
+from ..controller.program import buffers
+from ..layer import buffer, kernel, workers
+
+
+def probe_descriptor(mesh, states, params, weight, out, groups, blocks, mlp, controlled):
+    assert groups in (1, 3) and 1 <= blocks <= 5
+    coords, cores = workers(24 * groups)
+    xy = [mesh.worker_core_from_logical_core(c) for c in coords]
+    codes = [c.x | (c.y << 8) for c in xy]
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
+    )
+    cfg.enable_trisc2_rvv = True
+    rargs = []
+    wargs = []
+    for i, c in enumerate(coords):
+        branch = 3 if mlp and controlled else i // 24
+        rargs.append((c, [i, branch, weight.buffer_address(), int(controlled)]))
+        wargs.append(
+            (
+                c,
+                [
+                    i,
+                    int(controlled),
+                    blocks,
+                    branch,
+                    states.buffer_address(),
+                    params.buffer_address(),
+                    out.buffer_address(),
+                    *codes[i // 24 * 24 : i // 24 * 24 + 24],
+                ],
+            )
+        )
+    cargs = [(c, [i, blocks, int(controlled)]) for i, c in enumerate(coords)]
+    return ttnn.ProgramDescriptor(
+        kernels=[
+            kernel("../stripe/probe_reader.cpp", cores, [weight], ttnn.ReaderConfigDescriptor(), rargs),
+            kernel("../stripe/probe_writer.cpp", cores, [states, out], ttnn.WriterConfigDescriptor(), wargs),
+            kernel("../stripe/probe_compute.cpp", cores, [], cfg, cargs),
+        ],
+        cbs=[*buffers(cores), buffer(cores, 16, ttnn.float32, 1)],
+        semaphores=[ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in range(8)],
+    )
