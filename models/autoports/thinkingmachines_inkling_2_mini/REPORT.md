@@ -1,4 +1,4 @@
-Current item: wide prompt residual and projection fusion | started 2026-12-18 16:32:53 UTC | next: B1 stage sweep and fp32 accuracy | latest B1 32768 DRAM utilization: unmeasured
+Current item: wide attention output projection | started 2026-12-18 16:35:57 UTC | next: API failure classification and B1 stage sweep | latest B1 32768 DRAM utilization: unmeasured
 
 # Inkling 2 Mini on QB2
 
@@ -140,3 +140,5 @@ Extend the same reduction tree to 16 rows for exact batch invariance (0.04 h est
 ### Wide prompt programs
 
 Initial implementation estimate 0.45 h. At 128 and 2048 tokens the useful QKV MAC floors are 8.3 and 133.5 µs/visit at 1350 MHz HiFi4. Output projection needs 3.0 and 47.7 µs. The initial fused 16-row program would take 8 and 128 invocations, respectively. Use 96 workers in four disjoint 24-worker groups. Each group owns 32 tokens of one branch, reuses the decoder's 16-row fixed reduction tree twice, multicasts normalized stripes, tilizes, then multiplies by three resident 32-channel weight columns per worker. Streaming normalized activations independently to all column owners would read ~660 MB/chip at 2048 rows even with one shared input, costing at least 1.29 ms. The same grouping can produce the router input for grouped expert prefill. Check against the exact supplied rows and repeated tile groups. The 96-worker attention, two-row fabric exchange and grouped experts require different core layouts and L1 lifetimes. Size these programs and measure boundaries before further fusion.
+
+The wide front implementation took 0.034 h to a committed probe. Output projection estimate 0.12 h. At 2048 rows, having all 72 columns read a private copy of the context would read 226 MB. Partition into three multicast groups of 24 columns, one source per input tile in each group. This lowers the traffic floor from 0.486 to 0.062 ms including weights and output. Overlap eight-row-tile broadcasts with accumulation on the prior eight.
