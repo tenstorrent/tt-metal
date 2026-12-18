@@ -352,16 +352,14 @@ class MQADecode:
         # ---- cross-chip: CCL staging (L1 on the CCL core) and global semaphores on the group cores
         q_off, h_off, p_off = 0, batch * 2048, batch * 2048 + 2 * batch * HB
         stg_bytes = p_off + batch * (nd - 1) * 4 * LROW  # partial rows: no slot for this chip
-        rows = -(-stg_bytes // 1024)
-        shard = ttnn.ShardSpec(crs([cc]), [rows, 256], ttnn.ShardOrientation.ROW_MAJOR)
-        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard)
-        # shared by every instance with the same CCL core / group cores (the model's MQA blocks run one after
-        # another, and each global semaphore is reset by its waiter after use): one copy in L1, not one per block
-        self._skey = (id(mesh), cc.x, cc.y, rows)
-        self._gkey = (id(mesh), tuple(sorted((c.x, c.y) for c in cores)))
-        self.stg = _shared(self._skey, lambda: ttnn.allocate_tensor_on_device(
-            ttnn.Shape([rows, 256]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, mc))
+        # the staging lives in the decode step's shared L1 scratch (fused.ccl.scratch: same address on every core;
+        # only this program's CCL core touches it here). The global semaphores are shared by every instance with
+        # the same group cores (the MQA blocks run one after another; each waiter resets its semaphore after use)
+        from ..fused.ccl import scratch
+
+        self.stg = scratch(mesh, stg_bytes)
         stg = self.stg.buffer_address()
+        self._gkey = (id(mesh), tuple(sorted((c.x, c.y) for c in cores)))
         self.gsem_handles = _shared(self._gkey, lambda: [ttnn.create_global_semaphore(mesh, crs(cores), 0)
                                                         for _ in range(4)])
         GQ, GH0, GH1, GP = [int(ttnn.get_global_semaphore_address(h)) for h in self.gsem_handles]
@@ -470,10 +468,7 @@ class MQADecode:
         for t in [getattr(self.prog, "trace_tensor", None), self.dbg, self.dbgk] + own_lands:
             if t is not None:
                 ttnn.deallocate(t)
-        if self.stg is not None:
-            stg = _unshare(self._skey)
-            if stg is not None:
-                ttnn.deallocate(stg)
+        if self.stg is not None:  # the scratch stays (shared)
             _unshare(self._gkey)
             self.stg = None
         self.lands = None
