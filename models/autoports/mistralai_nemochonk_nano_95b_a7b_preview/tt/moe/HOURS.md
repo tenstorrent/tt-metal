@@ -9,3 +9,7 @@
 | combine stage kernel + test | 0.5 | 0.3 | |
 | U>1 workers, pattern-B timing, act-rounding variant | 0.3 | 0.2 | |
 | prefill v1 (host plan, expert generic_op, combine/up/shared in ttnn) + test | 1.5 | 0.6 | |
+| prefill v2 (device router + bucketing, expert kernel over token lists, no host plan) | 1.5 | 1.0 | host routing alone cost ~30 ms at T=8192 |
+| offline kernel compile checker (kcheck.py) | 0.3 | 0.3 | saves board resets on compile errors |
+| decode gap analysis (wall-clock ticks per worker, ne slope, router scan unroll, opt level) | 0.5 | 0.4 | |
+| device queue waits (not agent work) | - | ~1.5 | jobs wait 20-40 min for the lock |

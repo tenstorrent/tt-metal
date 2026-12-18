@@ -119,15 +119,47 @@ the boards): `python $M/tt/moe/kcheck.py {compute|ncrisc|brisc} KERNEL.cpp --ct 
 
 ## Results
 
-Decode expert stage, block 3, 10 random experts, real weights, standalone generic_op, trace of 200 ops:
+### Decode expert stage
+Block 3, 10 random experts, real weights, standalone generic_op on a 1x2 card, trace of 200 ops. "host" = trace time
+per op (includes ~3-6 us of program launch that a fused layer does not pay); "device" = wall-clock span of the
+slowest chip from the first kernel start to the last write (AICLK 1.35 GHz); read stream = median per-worker time
+from first to last weight packet. Floor = 16.71 MB/chip / 512 GB/s = 32.6 us.
 
-| variant | us/op | GB/s per chip | floor (16.71 MB / 512 GB/s) |
-|---|---|---|---|
-| NOC0, 4 workers/bank (U=1) | 51.4-51.8 | 325 | 32.6 us |
-| NOC1, 4 workers/bank | 59.1 | 283 | |
-| NOC0, 2 workers/bank (U=2) | 54.5 | 307 | |
-| NOC0, 1 worker/bank (U=4) | 55.9 | 299 | |
-| NOC0, 4/bank, standard [E,N,K] tensor access pattern (timing only) | 56.7 | 295 | |
+| variant | host us | device span us (chip0/chip1) | reads done med/max us | read rate (all workers) |
+|---|---|---|---|---|
+| NOC0, 4 workers/bank (U=1) | 46.4 | 40.5 / 44.5 | 33.6 / 38.9 (chip0) | 435 / 397 GB/s |
+| NOC0, 2 workers/bank (U=2) | 44.0 | 43.5 / 37.0 | 32.8 / 34.5 (chip1) | 411 / 490 GB/s |
+| NOC0, 1 worker/bank (U=4) | 42.8 | 41.7 / 41.6 | 33.5 / 34.0 | 498 / 499 GB/s |
+| NOC1, 2 workers/bank | 59.4 | 58.7 / 54.1 | 41.6 / 56.2 | 300 / 327 GB/s |
+| NOC0 4/bank, ne=5 | 26.9 | 22.3 / 25.4 | | floor 16.3 us |
+| NOC0 4/bank, ne=1 | 15.0 | 10.0 / 9.8 | | floor 3.3 us |
+| NOC0 4/bank, standard [E,N,K] tensor access (timing only, earlier run) | 56.7 | | | |
 
-Accuracy vs fp64 golden of the same bf16 x (sum over 32 workers and 4 chips): PCC 0.999996, rel 9.5e-3,
-gain 0.991 (identical for all worker splits).
+Where the gap goes (device span vs 32.6 us floor):
+- The weight stream itself is at the floor with one reader per bank: 33.0 us = 498 GB/s (97% of 512).
+- Compute tail after the last packet: one worker per bank computes 192 tiles per expert at ~26 cycles/tile, a bit
+  slower than its bank streams, so it ends 7.4 us after the reads (cb_w holds 2 experts). Two workers per bank halve
+  the compute (tail ~2.5 us); four workers lose more to imbalance between workers of a bank (one slow worker sets the
+  span: reads max 38.9 vs median 33.6 us).
+- Prologue: every worker reads the route record and x from bank 0 (0.5-4.4 us). In the fused layer these come by
+  multicast from the router core, so this goes away.
+- Fixed cost: ne=1 still takes ~10 us of span (prologue + one expert's latency + tail).
+- Recommendation for the fused layer: 2 workers per bank on NOC0 (U=2): read stream ~33 us + tail ~2.5 us.
+  NOC1 is clearly slower for these bank-local reads.
+
+Accuracy vs fp64 golden of the same bf16 x (sum over 32 workers and 2 chips of a card): per-core PCC 0.99999,
+routed latent PCC 0.999994, rel 9.3e-3, gain 0.991 (identical for all worker splits; custom_mm is LoFi only). The
+gain bias comes from LoFi truncation of the activations; it is a near-uniform scale of the routed sum, which the
+routed_expert_norm RMSNorm divides out, so the direction error left is ~3.5e-3 (bf16 level). Rounding the activation
+to 6 mantissa bits (NEMO_MOE_ACT_RND) gives rel 6.3e-3 at gain 1.0055, i.e. the same direction error: kept off.
+
+### Router stage
+16 random seeds against fp32 torch: selected ids exact and equal to fp32 top-10 in all seeds (smallest 10th/11th
+margin 2e-4), p rel err 2e-7, weights rel err <= 2.6e-7. DM wall clock (AICLK ticks): local top-10 over 4 x 128
+keys 23-26K (one chip's 128: ~4.3 us), finalize over 40 candidates 4.0-5.0K (~3.2 us), one-level 512 + finalize
+13.5-16.3K. -O3 and -Os give the same time. The scan is bound by L1 loads (~20 cycles per rejected key) and by
+insertions; in the fused layer the router runs while the shared expert streams (~13 us of DRAM time), so it is
+hidden as long as it stays under that.
+
+### Combine stage
+rn rel err ~1.9e-3 (bf16 level), gain 1.0000-1.0008. Local sum of 32 partials ~770 ticks; chips -> rn ~2750 ticks.
