@@ -118,6 +118,14 @@ def main():
     p.add_argument("--parallel-shortcut", type=int, nargs="+", choices=(0, 1), default=[int(MoE.parallel_shortcut)])
     p.add_argument("--row-activation", type=int, nargs="+", choices=(0, 1), default=[int(MoE.row_activation)])
     p.add_argument("--compare-native-w1", action="store_true")
+    p.add_argument(
+        "--batch-networks",
+        type=int,
+        nargs="+",
+        choices=range(16),
+        default=[0],
+        help="On B16 read weights over NoC1 for down=1, up=2, gate=4 and shared=8",
+    )
     p.add_argument("--plane-reads", nargs="+", type=int, choices=range(10), default=[MoE.plane_reads])
     p.add_argument("--publish-activation", type=int, nargs="+", choices=range(8), default=[MoE.publish_activation])
     p.add_argument("--steady-up", nargs="+", type=int, choices=(0, 1, 2), default=[MoE.steady_up])
@@ -130,6 +138,10 @@ def main():
         p.error("Comparing BFP8_B phases requires single-stream full-row input groups")
     if a.dual_phases != [4] and not MoE.dual:
         p.error("Reducing phases requires split expert operands")
+    if any(a.batch_networks) and (
+        a.batch_networks[0] or a.batches != [16] or not MoE.dual or a.striped != [1] or a.pipeline != [1]
+    ):
+        p.error("Compare --batch-networks 0 N with --dual --batches 16 --striped 1 --pipeline 1")
     if any(a.plane_reads) and not MoE.dual:
         p.error("Plane reads require split expert operands")
     if any(a.publish_activation) and (
@@ -195,6 +207,7 @@ def main():
                         fast_dual,
                         phases,
                         plane_reads,
+                        networks,
                         steady_up,
                         publish,
                         native_w1,
@@ -218,12 +231,16 @@ def main():
                         a.fast_dual,
                         ([4, 2] if a.compare_input_passes else a.dual_phases),
                         a.plane_reads,
+                        a.batch_networks,
                         a.steady_up,
                         a.publish_activation,
                         (False, True) if a.compare_native_w1 else (False,),
                     ):
                         model.batch_native_w1 = native_w1
                         print("native W1", native_w1, flush=True)
+                        model.batch_networks = networks
+                        if any(a.batch_networks):
+                            print("B16 networks", networks, flush=True)
                         model.plane_reads = plane_reads
                         print("plane reads", plane_reads, flush=True)
                         model.publish_activation = publish

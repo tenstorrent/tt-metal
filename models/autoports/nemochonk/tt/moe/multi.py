@@ -220,9 +220,19 @@ class Group:
                 config=config,
             )
 
+        # The activation mailbox belongs to BRISC. Swap only the
+        # networks, keeping both requests and their barriers together.
+        move = {LATENT: 1, EXPERT: 2, GATE: 4, SHARED: 8}[role]
+        if rows == 16 and layer.batch_networks & move:
+            assert layer.dual and striped == (role in (GATE, LATENT))
+            reader = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1)
+            writer = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0)
+        else:
+            reader = ttnn.ReaderConfigDescriptor()
+            writer = ttnn.WriterConfigDescriptor()
         kernels = [
-            kernel("weight", ttnn.ReaderConfigDescriptor(), rt),
-            kernel("traffic", ttnn.WriterConfigDescriptor(), wt),
+            kernel("weight", reader, rt),
+            kernel("traffic", writer, wt),
             kernel("compute", config, scalars),
         ]
         cb = self._cb
