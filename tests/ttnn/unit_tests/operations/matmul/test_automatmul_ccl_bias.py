@@ -221,7 +221,11 @@ def test_rs_split_native_output(mesh_device, device_params, axis, opt):
         assert y.memory_config().memory_layout == kw["memory_config"].memory_layout
         assert y.memory_config().buffer_type == kw["memory_config"].buffer_type
     assert not any(k in e for e in (io or []) for k in ("typecast", "rs out:", "copy")), io
-    # (bf4_b: the partials are bf4_b too, reduced as tt-metal's fused RS reduces its matmul dtype: two bf4 roundings;
-    # QB2 291830: 0.960)
-    floor = {ttnn.bfloat8_b: 0.995, ttnn.bfloat4_b: 0.95}.get(want_dt, 0.998)
+    # bf4_b: the partials are bf4_b too, reduced as tt-metal's fused RS reduces its matmul dtype, so the output carries
+    # n + 1 bf4 roundings (the die's partial, then one per ring hop's add). With PCC = 1 / sqrt(1 + r s2) for r roundings
+    # of relative error variance s2 each, the measured 0.960 (QB2, n 4, 291830) and 0.930 (Galaxy axis 0, n 8, 291832)
+    # both give s2 = 0.017-0.021 per bf4 rounding; the floor takes s2 = 0.03 (QB2 0.934, Galaxy n 8 0.877). bf8_b keeps a
+    # fixed floor (its s2 is ~1 / 256 of bf4's).
+    floor = 1.0 / math.sqrt(1.0 + (n + 1) * 0.03) if want_dt == ttnn.bfloat4_b else (
+        0.995 if want_dt == ttnn.bfloat8_b else 0.998)
     check(y, lambda d: rs_ref(axis, xs, Wr, d, bias_r), floor, f"rs {opt}")
