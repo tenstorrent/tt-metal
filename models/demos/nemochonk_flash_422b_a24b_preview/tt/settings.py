@@ -56,6 +56,20 @@ TABLE = {
         "selection is precision-bound: with bfp8 weights the layer-0-input probe's worst row overlap is 0.913 on device "
         "(CPU model 0.921, limit 0.925); bf16 weights 0.958 in the CPU model",
     ),
+    "DSA_FIDELITY": Setting(
+        "HiFi4",
+        ("HiFi4", "HiFi3", "HiFi2", "LoFi"),
+        "ENGINEER rule 7: the DSA sparse MQA's projections, q k^T, softmax and p v (tt/dsa_attention.py)",
+    ),
+    "DSA_FP32_ACC": Setting(
+        True, (True, False), "ENGINEER rule 7: fp32 accumulation in the DSA sparse MQA (scores and softmax in fp32)"
+    ),
+    "DSA_ROW_BLOCK": Setting(
+        32,
+        (32, 160),
+        "query rows per gather + attention block in the DSA sparse MQA (32: [32 x 2048, 512] bf16 gathered K / V, "
+        "64 MB per block; 160: one block per chip)",
+    ),
 }
 
 MAX_PRECISION = {
@@ -68,6 +82,8 @@ MAX_PRECISION = {
     "INDEXER_FIDELITY": "HiFi4",
     "INDEXER_FP32_ACC": True,
     "INDEXER_WEIGHT_DTYPE": "bfloat16",
+    "DSA_FIDELITY": "HiFi4",
+    "DSA_FP32_ACC": True,
 }
 
 settings = Settings("NEMOCHONK_FLASH_422B_A24B_PREVIEW_", TABLE, max_precision=MAX_PRECISION)

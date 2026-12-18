@@ -133,6 +133,32 @@ class _IndexerBoundary:
         return host
 
 
+class _SparseAttnBoundary:
+    """fn(dctx, x, top) for the DSA sparse MQA: the reference [T, H] attn_norm full row and [T, topk] top-k (chunk
+    order, -1 pads) -> device (per chip the SP row's rows / the chip's 160 top-k rows); the key / value caches as of
+    dctx's prefix (zeros at start 0); the module; its column-split [T, H] output in chunk order. The caches after the
+    chunk stay on the module (module.key / module.value)."""
+
+    def __init__(self, mesh, module):
+        self.mesh, self.module = mesh, module
+
+    def __call__(self, dctx, x, top):
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt import dsa_attention, layout
+
+        xd = layout.full_row_to_device(self.mesh, x, dctx.start)
+        td = dsa_attention.topk_to_device(self.mesh, top, dctx.start)
+        if dctx.start == 0:
+            self.module.reset()
+        else:
+            self.module.load_state(dctx.extra["state_prefix"], dctx.start)
+        out = self.module(xd, td, dctx.start)
+        ttnn_free(xd)
+        ttnn_free(td)
+        host = layout.col_split_to_host(self.mesh, out, dctx.start)
+        ttnn_free(out)
+        return host
+
+
 def ttnn_free(t) -> None:
     import ttnn
 
@@ -214,6 +240,18 @@ def device_component(mesh, spec, layer, step):
             )
             mod = TtGdpAttention(mesh, ck.config, {n: ck[p + n] for n in names}, int(spec.get("target.chunk")))
             return _StatefulBoundary(mesh, mod)
+        from models.demos.nemochonk_flash_422b_a24b_preview.tt.dsa_attention import TtDsaAttention
+
+        p = _sublayer_prefix(ck.config, layer, "attn") + "attention."
+        names = ("wq.weight", "wk.weight", "wv.weight", "wo.weight")
+        mod = TtDsaAttention(
+            mesh,
+            ck.config,
+            {n: ck[p + n] for n in names},
+            int(spec.get("target.chunk")),
+            int(spec.get("target.seq")),
+        )
+        return _SparseAttnBoundary(mesh, mod)
     raise NotImplementedError(f"implement stage: no device module for {step} yet")
 
 

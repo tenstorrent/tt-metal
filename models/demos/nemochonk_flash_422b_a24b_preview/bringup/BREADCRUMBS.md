@@ -113,3 +113,36 @@
   starts not a multiple of 640 (asserted). For starts not a multiple of 5120, update_padded_kv_cache's offset math
   has not been checked against the gather's layout. The prefix gather reallocates each call (no persistent buffer).
 - Re-run: `bfw job check --task C.dsa_moe.indexer --gate-only`.
+
+## C.dsa_moe.attention (2026-12-18)
+
+- `tt/dsa_attention.py:TtDsaAttention`: the NoPE sparse MQA (32 heads x 256, one shared K / V head of 256, scale
+  1/16). K = x wk^T and V = x wv^T (bf16) for the SP row's 640 rows, identical on the 4 TP chips. They are typecast
+  to bfp8 and written by `update_padded_kv_cache` (cluster_axis 0, kv_actual_global = start) into the served key /
+  value caches: bfp8 TILE, ND-sharded [1, 1, 32, 256] ROUND_ROBIN_1D, `[slots, 1, 7040, 256]` per chip, the same
+  block-cyclic layout as the indexer's index_key.
+- Prefix: the first C x 640 cache rows (C = ceil(end / 5120)) are sliced, cast to bf16 and packed [v | k] (512 wide).
+  They are all_gathered over axis 0, permuted to natural order and converted to ROW_MAJOR. That gives one table, with
+  row = absolute position.
+- Ids: the chip's top-k [1, 1, 160, 2048] uint32 (the indexer's output layout) goes to TILE and is cast to fp32. Pads
+  are ids >= L or < 0, so both the 0xFFFFFFFF sentinel and -1 count. A pad becomes id 0 plus a -1e9 additive score
+  mask. Per block of `DSA_ROW_BLOCK` (32) rows: `ttnn.embedding` gathers [32, 2048, 512], then a batched
+  `matmul(q [1, b, 32, 256], k, transpose_b)` in fp32, x 1/16, + mask, fp32 `ttnn.softmax`, bf16 probabilities,
+  `matmul` with v. The rows are all_gathered over axis 1 to [640, 8192], then multiplied by wo, which is
+  column-parallel over the output hidden ([8192, 1408] per column). No collective after it.
+- Not sparse_sdpa: the stock op keeps its running state in bf16 with an approximate exp (known issue), and this
+  tt-metal has no sdpa fork. The gather path is exact up to bf16 operands.
+- Boundary: `bringup/hooks.py:_SparseAttnBoundary`. `tt/dsa_attention.py:topk_to_device` maps the reference [T, 2048]
+  (-1 pads) to the per-chip uint32 layout. `load_state(state_prefix, start)` uploads key / value [0, start)
+  block-cyclic, and start 0 resets. `cache_to_torch(name, n)` reads a cache back in natural order (not used by the
+  gate yet).
+- Settings: `DSA_FIDELITY` (HiFi4) and `DSA_FP32_ACC` (True), both in MAX_PRECISION, plus `DSA_ROW_BLOCK` (32).
+  Weights are bfp8.
+- Gate: pcc 0.99991, rel vs CPU 0.0133 (limit 0.0237), worst row 0.026, ratio [0.9941, 1.0098], bias +0.0009.
+  chunk0 / mixed / small / big rel 0.0149 / 0.0140 / 0.0143 / 0.0151 (limit 0.03). auto_margin_min 1.41, 112 ttnn
+  ops, host FLOPs 0, deterministic.
+- Not done: actual_end (`valid_global`, `zero_padded_kv_cache` pad_align 32); slot selection (module.slot = 0);
+  starts that are not a multiple of 640 (asserted). The prefix gather and the K / V gathers allocate on every call
+  (no persistent buffers). Each block gathers 64 MB of K / V per chip, so a perf follow-up is sparse_sdpa with a
+  high-precision fork.
+- Re-run: `bfw job check --task C.dsa_moe.attention --gate-only`.
