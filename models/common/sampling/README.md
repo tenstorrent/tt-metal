@@ -87,7 +87,9 @@ plus `apply_decode_state(...)`.
 
 ## Param Distribution API
 
-**`SamplingParams`**: Canonical dataclass for sampling parameters (temp, top_k, top_p, penalties, seed, log_probs). Import from `models.common.sampling`. vLLM has its own duck-type-compatible `TTSamplingParams`.
+**`SamplingParams`** carries temperature, `top_k`, `top_p`, `min_p`, penalties, seeds and log probability settings. Import it from `models.common.sampling`. The vLLM plugin supplies compatible `TTSamplingParams` objects.
+
+`format_sampling_params` treats a scalar temperature as one active row. For that row, `min_p=0.05` and `min_p=[0.05]` are equivalent. With multiple temperatures, a scalar threshold applies to every active row and a one-element list applies only to the first row. Use `min_p=[0.05, 0.0]` to filter the first of two requests.
 
 **`broadcast_sampling_params(params, idx, slot_len=32)`**: Expand a single user's params to fill `slot_len` slots. Used during prefill.
 

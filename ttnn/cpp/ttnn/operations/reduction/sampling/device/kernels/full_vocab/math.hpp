@@ -16,6 +16,29 @@ using u16 = uint16_t;
 constexpr u32 invalid = 0xffffffffu;
 constexpr u64 one = 1ull << 44;
 
+// Word offsets in the 64-byte row written by _full_vocab_sampling._controls.
+// Each worker appends the two shared exponent tables after its row in L1.
+namespace control {
+constexpr u32 top_k = 0;
+constexpr u32 top_p_bits = 1;
+constexpr u32 inverse_temperature = 2;
+constexpr u32 min_p_bound = 3;
+constexpr u32 seed = 4;
+constexpr u32 counter = 5;
+constexpr u32 multiplier_high = 6;
+constexpr u32 inactive = 7;
+constexpr u32 multiplier_low = 8;
+constexpr u32 exponent_bias = 9;
+constexpr u32 bound_residual = 10;
+constexpr u32 bound_scale = 11;
+constexpr u32 min_p_q24 = 12;
+constexpr u32 invalid_score = 13;
+constexpr u32 row_words = 16;
+constexpr u32 exp_high = row_words;
+constexpr u32 exp_low = exp_high + 256;
+constexpr u32 workspace_bytes = (exp_low + 256) * sizeof(u32);
+}  // namespace control
+
 // Map BF16 to ordered unsigned keys, canonicalizing signed zero.
 inline u32 key(u32 b) {
     if (b == 0x8000) {
@@ -55,14 +78,6 @@ inline u64 nucleus_index(u64 total, u32 p_bits) {
     return (high << (32 - shift)) | (static_cast<u32>(low - 1) >> shift);
 }
 
-inline u32 mix(u32 x) {
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    return x ^ (x >> 16);
-}
-
 // Each 16-token face row begins on the same 64-byte alignment as the DRAM read.
 inline u32 at(LOCAL u16* row, u32 i) { return row[(i / 16) * 32 + i % 16]; }
 
@@ -88,8 +103,8 @@ inline u64 from_gap(u64 y, LOCAL u32* cfg) {
         return 0;
     }
     const u32 shift = y >> 40;
-    const u64 hi = cfg[16 + ((y >> 32) & 255)];
-    const u64 lo = cfg[272 + ((y >> 24) & 255)];
+    const u64 hi = cfg[control::exp_high + ((y >> 32) & 255)];
+    const u64 lo = cfg[control::exp_low + ((y >> 24) & 255)];
     u64 frac = (hi * lo + (1u << 17)) >> 18;
     // 45426 = round(ln(2) * 65536). The remaining exponent is < 2^-16.
     const u32 decay = (((y & 0xffffffu) * 45426u) + (1u << 23)) >> 24;
@@ -99,32 +114,42 @@ inline u64 from_gap(u64 y, LOCAL u32* cfg) {
 
 // Multiply the 8-bit BF16 significand by the 40-bit significand of
 // log2(e)/T. Shift to Q40 before subtracting the two scaled logits.
+// Only the large-score path needs a left shift. adjusted limits it to seven bits.
+template <bool allow_left_shift = false>
 inline u64 scaled(u32 key, u64 mult, u32 bias) {
     const u32 raw = key ^ ((key & 0x8000) ? 0x8000u : 0xffffu);
     const u32 e = (raw >> 7) & 255u;
     const u32 shift = bias - (e ? e : 1u);
     const u32 m = (raw & 127u) | (e ? 128u : 0u);
-    const u64 value = shift >= 48 ? 0 : (m * mult) >> shift;
+    u64 value = shift >= 48 ? 0 : (m * mult) >> shift;
+    if constexpr (allow_left_shift) {
+        if (e >= bias) {
+            value = (m * mult) << (e - bias);
+        }
+    }
     return raw & 0x8000 ? (0ull - value) : value;
 }
 
 // Only used near the min-p boundary or outside the integer fast path.
 // TwoSum recovers the rounding residual when the leading FP32 values tie.
 inline bool admitted(u32 s, u32 best, LOCAL u32* cfg) {
-    if (cfg[3] == 0xff800000) {
+    if (cfg[control::min_p_bound] == 0xff800000) {
         return true;
     }
-    if ((cfg[3] & 0x7fffffff) == 0) {
+    if ((cfg[control::min_p_bound] & 0x7fffffff) == 0) {
         return false;
     }
-    const float scale = as_float(cfg[11]);
-    const float a = score(best) * scale, b = -score(s) * scale;
-    const float gap = a + b, bound = as_float(cfg[3]);
+    const float scale = as_float(cfg[control::bound_scale]);
+    const float scaled_best = score(best) * scale;
+    const float negated_score = -score(s) * scale;
+    const float gap = scaled_best + negated_score;
+    const float bound = as_float(cfg[control::min_p_bound]);
     if (gap != bound) {
         return gap < bound;
     }
-    const float z = gap - a;
-    return (a - (gap - z)) + (b - z) <= as_float(cfg[10]);
+    const float z = gap - scaled_best;
+    const float residual = (scaled_best - (gap - z)) + (negated_score - z);
+    return residual <= as_float(cfg[control::bound_residual]);
 }
 
 inline u64 adjusted(u32 s, u32 best, LOCAL u32* cfg) {
@@ -133,15 +158,15 @@ inline u64 adjusted(u32 s, u32 best, LOCAL u32* cfg) {
     }
     // Avoid scalar floating-point emulation for ordinary scores. Fall back
     // for extreme magnitudes and near the min-p cutoff.
-    const u32 bias = cfg[9];
+    const u32 bias = cfg[control::exponent_bias];
     const u32 low_exp = ((s & 0x8000) ? s : (s ^ 0xffffu)) >> 7 & 255;
     const u32 high_exp = ((best & 0x8000) ? best : (best ^ 0xffffu)) >> 7 & 255;
-    if (bias > 1 && low_exp < bias && high_exp < bias) {
-        const u64 mult = (static_cast<u64>(cfg[6]) << 32) | cfg[8];
+    const u64 mult = (static_cast<u64>(cfg[control::multiplier_high]) << 32) | cfg[control::multiplier_low];
+    if (low_exp < bias && high_exp < bias) {
         const u64 gap = scaled(best, mult, bias) - scaled(s, mult, bias);
-        if (cfg[3] != 0xff800000) {
+        if (cfg[control::min_p_bound] != 0xff800000) {
             // Compare in Q24 with a guard for rounding of the min-p control.
-            const u32 bound = cfg[12];
+            const u32 bound = cfg[control::min_p_q24];
             const u32 coarse_gap = gap >> 16;
             if (coarse_gap > bound + 2 || (coarse_gap + 2 >= bound && !admitted(s, best, cfg))) {
                 return 0;
@@ -149,30 +174,15 @@ inline u64 adjusted(u32 s, u32 best, LOCAL u32* cfg) {
         }
         return from_gap(gap, cfg);
     }
-    if (!admitted(s, best, cfg)) {
+    // At exponent bias + 8 the smallest gap to a distinct BF16 score is
+    // half a significand step. Even with the smallest multiplier (0.5),
+    // this is 0.5 * 2^8 * 0.5 = 64 log2 units. from_gap returns zero at 46.
+    // Below this limit each 48-bit product needs at most seven extra bits.
+    if (low_exp >= bias + 8 || high_exp >= bias + 8 || !admitted(s, best, cfg)) {
         return 0;
     }
-    const float upper = score(best), lower = score(s), inv = as_float(cfg[2]);
-    // The true difference can exceed FLT_MAX even though the scaled
-    // gap is small. Scale the terms first when opposite signs can overflow.
-    float x;
-    if (best >= 0x8000 && s < 0x8000 && (best >= 0xff00 || s < 0x100)) {
-        x = upper * inv - lower * inv;
-    } else {
-        x = (upper - lower) * inv;
-    }
-    // Convert x to log2(exp(x)) in Q24. Clamp before conversion.
-    u32 bits;
-    __builtin_memcpy(&bits, &x, 4);
-    if (bits >= 0x42000000) {
-        return 0;
-    }
-    if (bits < 0x33800000) {
-        return one;
-    }
-    const u32 mantissa = (bits & 0x7fffff) | 0x800000;
-    const u64 product = static_cast<u64>(mantissa) * 24204406u;
-    const u32 y = product >> (150 - (bits >> 23));
-    return from_gap(static_cast<u64>(y) << 16, cfg);
+    // Preserve Q40 even when a common offset makes both scores large.
+    const u64 gap = scaled<true>(best, mult, bias) - scaled<true>(s, mult, bias);
+    return from_gap(gap, cfg);
 }
 }  // namespace radix

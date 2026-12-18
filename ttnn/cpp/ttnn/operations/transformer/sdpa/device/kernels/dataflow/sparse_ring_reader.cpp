@@ -22,6 +22,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_joint_chain_layout.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_balance_plan.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/sparse_ring_k_chunk.hpp"
 
 namespace ring_joint = ttnn::operations::transformer::sdpa::ring_joint;
 
@@ -46,8 +47,8 @@ SPARSE_RING_HOT void live_bits(
     }
 }
 
-// The kept blocks of a mask row slice (nb words at row_addr) that hold a real token.
-template <uint32_t kWords>
+// The kept blocks of a mask row slice (an entry per kFactor blocks at row_addr) that hold a real token.
+template <uint32_t kWords, uint32_t kFactor>
 SPARSE_RING_HOT void row_bits(
     uint32_t (&words)[kWords], uint32_t row_addr, uint32_t nb, const uint32_t (&live)[kWords]) {
     CoreLocalMem<volatile uint32_t> row(row_addr);
@@ -55,7 +56,7 @@ SPARSE_RING_HOT void row_bits(
         words[w] = 0;
     }
     for (uint32_t b = 0; b < nb; ++b) {
-        if (row[b] != 0) {
+        if (row[b / kFactor] != 0) {
             words[b >> 5] |= 1u << (b & 31);
         }
     }
@@ -64,33 +65,32 @@ SPARSE_RING_HOT void row_bits(
     }
 }
 
-// Piece k (blocks [k * kBlocksPerPiece, (k + 1) * kBlocksPerPiece)) is kept when any of its blocks is: bit k of
-// (lo, hi).
-template <uint32_t kWords, uint32_t kPieces, uint32_t kBlocksPerPiece>
-SPARSE_RING_HOT void piece_bits(const uint32_t (&words)[kWords], uint32_t nb, uint32_t& lo, uint32_t& hi) {
-    static_assert(kPieces <= 64, "piece bits are two words");
-    uint32_t l = 0;
-    uint32_t h = 0;
-    for (uint32_t k = 0; k < kPieces; ++k) {
+// Piece k (blocks [k * blocks_per_piece, (k + 1) * blocks_per_piece)) is kept when any of its blocks is: bit k of
+// piece_words (word k/32, bit k%32).
+template <uint32_t kWords>
+SPARSE_RING_HOT void piece_bits(
+    const uint32_t (&words)[kWords], uint32_t nb, uint32_t pieces, uint32_t blocks_per_piece, uint32_t* piece_words) {
+    static_assert(sparse_ring_k_chunk::kMaxPieces <= 32 * sparse_ring_k_chunk::kPieceWords, "one bit per piece");
+    ASSERT(pieces <= sparse_ring_k_chunk::kMaxPieces);
+    uint32_t bits[sparse_ring_k_chunk::kPieceWords] = {};
+    for (uint32_t k = 0; k < pieces; ++k) {
         bool kept = false;
-        for (uint32_t j = 0; j < kBlocksPerPiece && !kept; ++j) {
-            const uint32_t b = k * kBlocksPerPiece + j;
+        for (uint32_t j = 0; j < blocks_per_piece && !kept; ++j) {
+            const uint32_t b = k * blocks_per_piece + j;
             kept = b < nb && ((words[b >> 5] >> (b & 31)) & 1u) != 0;
         }
         if (kept) {
-            if (k < 32) {
-                l |= 1u << k;
-            } else {
-                h |= 1u << (k - 32);
-            }
+            bits[k >> 5] |= 1u << (k & 31);
         }
     }
-    lo = l;
-    hi = h;
+    for (uint32_t w = 0; w < sparse_ring_k_chunk::kPieceWords; ++w) {
+        piece_words[w] = bits[w];
+    }
 }
 
-// A unit's load-balancing cost before kUnitCost: its kept blocks holding a real token, over its whole mask row.
-template <bool has_counts>
+// A unit's load-balancing cost before kUnitCost: its kept blocks holding a real token, over its whole mask row (an
+// entry per kFactor blocks).
+template <bool has_counts, uint32_t kFactor>
 SPARSE_RING_HOT uint32_t row_cost(
     uint32_t row_addr,
     const pooled_bias_gen::Geometry& geo,
@@ -98,11 +98,11 @@ SPARSE_RING_HOT uint32_t row_cost(
     uint32_t shards) {
     const uint32_t* row = reinterpret_cast<const uint32_t*>(row_addr);
     uint32_t n = 0;
-    for (uint32_t s = 0; s < shards; ++s, row += geo.nb_pad) {
+    for (uint32_t s = 0; s < shards; ++s, row += geo.nb_pad / kFactor) {
         if constexpr (has_counts) {
             const volatile tt_l1_ptr uint8_t* c = counts + s * geo.nb_pad;
             for (uint32_t b = 0; b < geo.nb; ++b) {
-                n += (row[b] != 0 && c[b] != 0) ? 1u : 0u;
+                n += (row[b / kFactor] != 0 && c[b] != 0) ? 1u : 0u;
             }
         } else {
             // Geometric lengths: the blocks holding a real token are a prefix of the shard.
@@ -112,7 +112,7 @@ SPARSE_RING_HOT uint32_t row_cost(
             const uint32_t live = (tokens + pooled_bias_gen::kBlockTokens - 1) / pooled_bias_gen::kBlockTokens;
             const uint32_t end = live < geo.nb ? live : geo.nb;
             for (uint32_t b = 0; b < end; ++b) {
-                n += row[b] != 0 ? 1u : 0u;
+                n += row[b / kFactor] != 0 ? 1u : 0u;
             }
         }
     }
@@ -133,14 +133,15 @@ void kernel_main() {
     constexpr uint32_t DHt = get_compile_time_arg_val(3);
     constexpr uint32_t vDHt = get_compile_time_arg_val(4);
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(5);
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(6);
+    // K chunk ceiling in tiles: the K/V CB entry. Sk_chunk_t below is the call's chunk.
+    constexpr uint32_t Sk_max_t = get_compile_time_arg_val(6);
     static_assert(Sq_chunk_t == pooled_bias_gen::kBlockTiles, "one Q block (q chunk) per mask row");
-    static_assert(Sk_chunk_t % pooled_bias_gen::kBlockTiles == 0, "a K/V piece holds whole blocks");
-    constexpr uint32_t q_local_padded_Nt = get_compile_time_arg_val(7);
-    constexpr uint32_t kv_local_padded_Nt = get_compile_time_arg_val(8);
+    static_assert(Sk_max_t % pooled_bias_gen::kBlockTiles == 0, "a K/V piece holds whole blocks");
+    constexpr uint32_t q_local_padded_Nt_ct = get_compile_time_arg_val(7);
+    constexpr uint32_t kv_local_padded_Nt_ct = get_compile_time_arg_val(8);
     // Slots 9-12 and 14 are the joint-token sizes (no joint tokens), 17-19 the subblock and causal flags.
-    constexpr uint32_t num_local_k_chunks = get_compile_time_arg_val(13);
-    constexpr uint32_t num_q_chunks = get_compile_time_arg_val(15);
+    constexpr uint32_t num_local_k_chunks_ct = get_compile_time_arg_val(13);
+    constexpr uint32_t num_q_chunks_ct = get_compile_time_arg_val(15);
     constexpr uint32_t ring_size = get_compile_time_arg_val(16);
     constexpr bool use_zigzag_balancing = get_compile_time_arg_val(20) == 1;
     constexpr bool chunked_enabled = get_compile_time_arg_val(21) == 1;
@@ -148,9 +149,32 @@ void kernel_main() {
     constexpr uint32_t chunk_size_t = get_compile_time_arg_val(23);
     constexpr uint32_t kv_stripe_split = get_named_compile_time_arg_val("kv_stripe_split");
     static_assert(
-        kv_stripe_split > 0 && q_local_padded_Nt % kv_stripe_split == 0, "Q slab must split into whole KV regions");
-    constexpr uint32_t kv_region_Nt = q_local_padded_Nt / kv_stripe_split;
-    static_assert(kv_region_Nt * ring_size == chunk_size_t, "chunk_size_t must span one KV region per ring rank");
+        kv_stripe_split > 0 && q_local_padded_Nt_ct % kv_stripe_split == 0, "Q slab must split into whole KV regions");
+    static_assert(
+        q_local_padded_Nt_ct / kv_stripe_split * ring_size == chunk_size_t,
+        "chunk_size_t must span one KV region per ring rank");
+    // dynamic_local_n: the row-derived compile-time slots hold the gathered capacity's values (bounds only); the
+    // call's per-device tiles, the busiest core's Q block count and whether load balancing runs for the call are the
+    // common args at dynamic_args, and Q and K/V share the rows.
+    constexpr bool dynamic_local_n = get_named_compile_time_arg_val("dynamic_local_n") == 1;
+    constexpr uint32_t dynamic_args = get_named_compile_time_arg_val("dynamic_args");
+    const uint32_t q_local_padded_Nt =
+        dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args) : q_local_padded_Nt_ct;
+    const uint32_t kv_local_padded_Nt = dynamic_local_n ? q_local_padded_Nt : kv_local_padded_Nt_ct;
+    // The call's K chunk: Sk_max_t, or derived from the call's rows (derived_k_chunk). A piece fills the first
+    // Sk_chunk_t rows of its Sk_max_t-row CB entry.
+    constexpr bool derived_k_chunk = get_named_compile_time_arg_val("derived_k_chunk") == 1;
+    const uint32_t Sk_chunk_t =
+        sparse_ring_k_chunk::call_k_chunk_tiles<derived_k_chunk, Sk_max_t, pooled_bias_gen::kBlockTiles>(
+            kv_local_padded_Nt);
+    const uint32_t num_local_k_chunks =
+        dynamic_local_n ? (kv_local_padded_Nt + Sk_chunk_t - 1) / Sk_chunk_t : num_local_k_chunks_ct;
+    ASSERT(
+        Sk_chunk_t <= Sk_max_t && Sk_chunk_t % pooled_bias_gen::kBlockTiles == 0 &&
+        num_local_k_chunks <= sparse_ring_k_chunk::kMaxPieces);
+    const uint32_t num_q_chunks = dynamic_local_n ? (q_local_padded_Nt + Sq_chunk_t - 1) / Sq_chunk_t : num_q_chunks_ct;
+    const uint32_t call_chunk_size_t = q_local_padded_Nt * ring_size;
+    const uint32_t kv_region_Nt = q_local_padded_Nt / kv_stripe_split;
     // Slots 24, 25, 27-29 are KV-cache, KV-pad rotation, latent V, attention sink and sliding window (all off).
     constexpr uint32_t NHV = get_compile_time_arg_val(26);
     constexpr bool v_shares_k_buffer = false;
@@ -249,13 +273,22 @@ void kernel_main() {
     // Balance args: +0 core index, +1 cost table, +2 / +3 balance core NoC x / y, +4 / +5 import Q / mask (remote).
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
+    // A call without balancing keeps its static split; cb_balance is still handed to compute.
+    const bool balanced = balance && (!dynamic_local_n || get_common_arg_val<uint32_t>(dynamic_args + 2) != 0);
+    // The static split's Q permutation stride within each head (dynamic_local_n: the call's, a common arg).
+    const uint32_t q_perm_stride = dynamic_local_n ? get_common_arg_val<uint32_t>(dynamic_args + 3)
+                                                   : get_named_compile_time_arg_val("q_perm_stride");
     const uint32_t balance_base = sparse_args_base + 4;
     constexpr uint32_t kBalanceArgs = balance ? 6 : 0;
     const uint32_t pooled_bias_table_base = balance_base + kBalanceArgs;
-    constexpr uint32_t mask_nb = get_named_compile_time_arg_val("mask_nb");
+    constexpr uint32_t mask_nb_ct = get_named_compile_time_arg_val("mask_nb");
     constexpr uint32_t mask_nb_pad = get_named_compile_time_arg_val("mask_nb_pad");
     constexpr uint32_t mask_n_blocks_pad = get_named_compile_time_arg_val("mask_n_blocks_pad");
     constexpr uint32_t mask_nqb_pad = get_named_compile_time_arg_val("mask_nqb_pad");
+    // Blocks per mask entry along each axis: Q block q reads mask row q / F, block b of a shard its entry b / F of the
+    // shard's mask_nw_pad. The import mask (cross-device balancing) has a row per Q block.
+    constexpr uint32_t mask_block_factor = get_named_compile_time_arg_val("mask_block_factor");
+    constexpr uint32_t mask_nw_pad = get_named_compile_time_arg_val("mask_nw_pad");
     constexpr uint32_t pooled_chunks = get_named_compile_time_arg_val("pooled_chunks");
     constexpr uint32_t pooled_last_tiles = get_named_compile_time_arg_val("pooled_last_tiles");
     constexpr uint32_t mask_row_bytes = get_named_compile_time_arg_val("mask_row_bytes");
@@ -266,7 +299,10 @@ void kernel_main() {
     constexpr bool pooled_route = get_named_compile_time_arg_val("pooled_route") == 1;
     // Words of per-shard kept-block bits in every plan record (block-form mask).
     constexpr uint32_t plan_block_words = get_named_compile_time_arg_val("plan_block_words");
-    static_assert(plan_block_words * 32 >= mask_nb, "block words cover the shard");
+    static_assert(plan_block_words * 32 >= mask_nb_ct, "block words cover the shard");
+    const uint32_t mask_nb =
+        dynamic_local_n ? (kv_local_padded_Nt + pooled_bias_gen::kBlockTiles - 1) / pooled_bias_gen::kBlockTiles
+                        : mask_nb_ct;
     constexpr uint32_t plan_header_bytes = get_named_compile_time_arg_val("plan_header_words") * sizeof(uint32_t);
     // Head group delivery: one producer per head group reads each piece from DRAM and multicasts it to every other
     // member (no forwarding). The head chain's membership and semaphores are reused: sender = the producer's credit
@@ -285,8 +321,12 @@ void kernel_main() {
     // factory gives every working core at least num_q_passes blocks). The first pass runs the ring with the
     // all-gather's arrival waits; later passes replay the same ring order over the gathered K/V without waits.
     constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
-    constexpr uint32_t num_q_passes = get_named_compile_time_arg_val("num_q_passes");
-    static_assert(num_q_passes >= 1 && resident_slots >= 1 && resident_slots <= 32, "passes of 1..32 Q blocks");
+    constexpr uint32_t num_q_passes_ct = get_named_compile_time_arg_val("num_q_passes");
+    static_assert(num_q_passes_ct >= 1 && resident_slots >= 1 && resident_slots <= 32, "passes of 1..32 Q blocks");
+    // dynamic_local_n: every core takes the passes the call's busiest core needs (common arg: its Q block count).
+    const uint32_t num_q_passes =
+        dynamic_local_n ? (get_common_arg_val<uint32_t>(dynamic_args + 1) + resident_slots - 1) / resident_slots
+                        : num_q_passes_ct;
     static_assert(GROUPED_KV_SOURCE_COUNT == 1, "no grouped K/V sources");
     // Float16_b 32x32 bias tiles (pooled_bias_gen.hpp); the CB only exists with the pooled route.
     constexpr uint32_t pooled_bias_tile_bytes = pooled_route ? get_tile_size(cb_pooled_bias) : 2048u;
@@ -303,8 +343,11 @@ void kernel_main() {
     constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
     constexpr uint32_t v_tile_bytes = get_tile_size(cb_v_in);
 
-    constexpr uint32_t k_chunk_tiles = Sk_chunk_t * DHt;
-    constexpr uint32_t v_chunk_tiles = Sk_chunk_t * vDHt;
+    // CB pages of a K/V entry, and the tiles a piece fills (and moves between cores).
+    constexpr uint32_t k_chunk_tiles = Sk_max_t * DHt;
+    constexpr uint32_t v_chunk_tiles = Sk_max_t * vDHt;
+    const uint32_t k_piece_tiles = Sk_chunk_t * DHt;
+    const uint32_t v_piece_tiles = Sk_chunk_t * vDHt;
 
     Noc noc;
 
@@ -314,14 +357,7 @@ void kernel_main() {
     {
         CircularBuffer cb_plan(cb_sparse_plan);
         cb_plan.reserve_back(1);
-        const auto len = sparse_ring_length::read<
-            full_mesh_rank_mapping,
-            ring_size,
-            kv_local_padded_Nt,
-            Sk_chunk_t,
-            num_local_k_chunks,
-            chunk_size_t,
-            kv_region_Nt>(
+        const auto len = sparse_ring_length::read<full_mesh_rank_mapping, ring_size>(
             noc,
             logical_n_args,
             get_common_arg_val<uint32_t>(0),
@@ -329,7 +365,10 @@ void kernel_main() {
             fused_op_receiver.seq,
             mesh_rows,
             mesh_cols,
-            snake_orientation);
+            snake_orientation,
+            kv_local_padded_Nt,
+            Sk_chunk_t,
+            num_local_k_chunks);
         logical_n_tokens = len.logical_n;
         logical_nt = len.logical_nt;
         active_ring_iter_mask = len.active_ring_iter_mask;
@@ -403,8 +442,8 @@ void kernel_main() {
     [[maybe_unused]] volatile tt_l1_ptr uint8_t* counts_table = nullptr;
     if constexpr (has_block_counts) {
         // One byte per global block, read in place by compute for the whole op. The given counts (one uint32 page of
-        // n_blocks_pad words) are staged in the plan page's scratch, which holds a whole mask row of the same size;
-        // the plan's later reserves return the same page.
+        // n_blocks_pad words) are staged in the plan page's scratch, sized for them; the plan's later reserves return
+        // the same page.
         CircularBuffer cb_counts(cb_block_counts);
         cb_counts.reserve_back(1);
         counts_table = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(cb_counts.get_write_ptr());
@@ -414,7 +453,7 @@ void kernel_main() {
         noc.async_read(
             TensorAccessor(block_counts_args, block_counts_addr),
             CoreLocalMem<uint32_t>(stage),
-            mask_row_bytes,
+            mask_n_blocks_pad * sizeof(uint32_t),
             {.page_id = 0},
             {});
         noc.async_read_barrier();
@@ -454,7 +493,7 @@ void kernel_main() {
     // Load balancing: publish this core's static unit costs, then wait for its unit table (units become positions).
     [[maybe_unused]] volatile tt_l1_ptr uint32_t* unit_table = nullptr;
     [[maybe_unused]] bool imports_ready = false;
-    if constexpr (balance) {
+    if (balanced) {
         constexpr uint32_t cost_words = get_named_compile_time_arg_val("balance_cost_words");
         // The plan pages are free before the first iteration: a mask row, then the costs (64-byte aligned).
         CircularBuffer cb_plan(cb_sparse_plan);
@@ -467,11 +506,12 @@ void kernel_main() {
                 mask_reader,
                 CoreLocalMem<uint32_t>(row_addr),
                 mask_row_bytes,
-                {.page_id = (f / num_q_chunks) * mask_nqb_pad + f % num_q_chunks},
+                {.page_id = (f / num_q_chunks) * mask_nqb_pad + (f % num_q_chunks) / mask_block_factor},
                 {});
             noc.async_read_barrier();
             invalidate_l1_cache();
-            const uint32_t c = sparse_ring_bits::row_cost<has_block_counts>(row_addr, geo, counts_table, ring_size) +
+            const uint32_t c = sparse_ring_bits::row_cost<has_block_counts, mask_block_factor>(
+                                   row_addr, geo, counts_table, ring_size) +
                                get_named_compile_time_arg_val("balance_unit_cost");
             costs[f - global_q_start] = c < sparse_balance::kMaxUnitCost ? c : sparse_balance::kMaxUnitCost;
         }
@@ -490,31 +530,34 @@ void kernel_main() {
             noc.async_atomic_barrier();
         }
         Semaphore<>(get_named_compile_time_arg_val("balance_sem_table")).wait_min(1);
+    }
+    if constexpr (balance) {
         CircularBuffer cb_table(get_named_compile_time_arg_val("cb_balance"));
         cb_table.reserve_back(1);
-        unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table.get_write_ptr());
-        invalidate_l1_cache();
-        global_q_start = 0;
-        global_q_end = unit_table[0];
+        if (balanced) {
+            unit_table = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table.get_write_ptr());
+            invalidate_l1_cache();
+            global_q_start = 0;
+            global_q_end = unit_table[0];
+        }
         cb_table.push_back(1);
     }
     const uint32_t q_per_core = global_q_end - global_q_start;
     const auto unit_at = [&](uint32_t k) -> uint32_t {
         if constexpr (balance) {
-            return sparse_balance::unit_of(unit_table[1 + k]);
-        } else {
-            // The factory's static permutation within each head (q_perm_stride; 1: identity).
-            constexpr uint32_t s = get_named_compile_time_arg_val("q_perm_stride");
-            if constexpr (s == 1) {
-                return k;
-            } else {
-                const uint32_t j = k % num_q_chunks;
-                return k - j + (j * s) % num_q_chunks;
+            if (balanced) {
+                return sparse_balance::unit_of(unit_table[1 + k]);
             }
         }
+        // The factory's static permutation within each head (q_perm_stride; 1: identity).
+        if (q_perm_stride == 1) {
+            return k;
+        }
+        const uint32_t j = k % num_q_chunks;
+        return k - j + (j * q_perm_stride) % num_q_chunks;
     };
     [[maybe_unused]] const auto swapped_in = [&](uint32_t k) -> bool {
-        return balance_remote && sparse_balance::is_imported(unit_table[1 + k]);
+        return balance_remote && balanced && sparse_balance::is_imported(unit_table[1 + k]);
     };
     // The ring order before any iteration, replayed by the passes after the first.
     const auto ring_seq_start = fused_op_receiver.seq;
@@ -548,7 +591,7 @@ void kernel_main() {
             const uint32_t do_pooled = (pooled_route && pooled_pending) ? 1u : 0u;
             // Per ring iteration:
             //   1. on the pass's first active iteration, the pass's Q chunks into cb_q_in;
-            //   2. one plan record per resident chunk [this shard's kept-block words, head-group piece union lo, hi,
+            //   2. one plan record per resident chunk [this shard's kept-block words, head-group piece union words,
             //      do_pooled]; a chunk keeps a piece when it keeps any block of it;
             //   3. the shard's pieces once each, heads interleaved per k, skipping a piece no head-group member keeps
             //      (compute mirrors both rules);
@@ -558,7 +601,7 @@ void kernel_main() {
             const uint32_t n_res = pass_q_end - pass_q_start;
             ASSERT(n_res <= resident_slots);
 #if defined(ARCH_WORMHOLE)
-            // Wormhole: NCRISC's stack is ~2.2 KB, so the seven per-chunk tables (896 B) live in this core's 2 KB slice
+            // Wormhole: NCRISC's stack is ~2.2 KB, so the per-chunk tables (1408 B) live in this core's 2 KB slice
             // of the L1 stack-scratch CB (slice 3; slices 0-2 are the compute threads'), not on the stack.
             constexpr uint32_t cb_stack_scratch = get_named_compile_time_arg_val("cb_stack_scratch");
             uint32_t* const reader_tables = reinterpret_cast<uint32_t*>(get_write_ptr(cb_stack_scratch) + 3 * 2048);
@@ -603,7 +646,7 @@ void kernel_main() {
                         false,
                         q_barrier_threshold);
                 }
-                if constexpr (num_q_passes > 1) {
+                if constexpr (num_q_passes_ct > 1 || dynamic_local_n) {
                     // Fill cb_q_in to its capacity (resident_slots blocks) so compute pops it whole at the end of the
                     // pass and every pass's Q starts at the buffer's base: compute addresses Q block i at i blocks past
                     // the read pointer, which must not wrap.
@@ -622,23 +665,26 @@ void kernel_main() {
             CircularBuffer cb_plan(cb_sparse_plan);
             cb_plan.reserve_back(1);
             uint32_t scratch = cb_plan.get_write_ptr() + plan_header_bytes;
+            const auto mask_page = [&](uint32_t i) -> uint32_t {
+                return imported(i) ? res_nq[i] * mask_nqb_pad * mask_block_factor + res_qc[i]
+                                   : res_nq[i] * mask_nqb_pad + res_qc[i] / mask_block_factor;
+            };
             const auto read_chunk_row = [&](uint32_t i) {
                 noc.async_read(
                     imported(i) ? import_mask_reader : mask_reader,
                     CoreLocalMem<uint32_t>(scratch),
                     mask_row_bytes,
-                    {.page_id = res_nq[i] * mask_nqb_pad + res_qc[i]},
+                    {.page_id = mask_page(i)},
                     {});
                 noc.async_read_barrier();
             };
-            // This shard's slice of a row (nb_pad words from block ring_id * nb_pad) into the scratch.
+            // This shard's slice of a row (mask_nw_pad entries from entry ring_id * mask_nw_pad) into the scratch.
             const auto read_shard_slice = [&](uint32_t i) {
                 noc.async_read(
                     imported(i) ? import_mask_reader : mask_reader,
                     CoreLocalMem<uint32_t>(scratch),
-                    mask_nb_pad * sizeof(uint32_t),
-                    {.page_id = res_nq[i] * mask_nqb_pad + res_qc[i],
-                     .offset_bytes = ring_id * mask_nb_pad * sizeof(uint32_t)},
+                    mask_nw_pad * sizeof(uint32_t),
+                    {.page_id = mask_page(i), .offset_bytes = ring_id * mask_nw_pad * sizeof(uint32_t)},
                     {});
                 noc.async_read_barrier();
             };
@@ -646,30 +692,30 @@ void kernel_main() {
             // blocks that hold a real token, so a (Q chunk, shard) may keep none (compute creates a chunk's state at
             // its first kept block, wherever that is).
             constexpr uint32_t kBlockWords = plan_block_words;
-            constexpr uint32_t kBlocksPerPiece = Sk_chunk_t / pooled_bias_gen::kBlockTiles;
+            const uint32_t blocks_per_piece = Sk_chunk_t / pooled_bias_gen::kBlockTiles;
             uint32_t live_bits[kBlockWords];  // the shard's blocks holding a real token, once per ring iteration
             sparse_ring_bits::live_bits<kBlockWords, has_block_counts>(live_bits, geo, counts_table, ring_id);
             const auto row_block_bits = [&](uint32_t(&words)[kBlockWords]) {
-                sparse_ring_bits::row_bits<kBlockWords>(words, scratch, mask_nb, live_bits);
+                sparse_ring_bits::row_bits<kBlockWords, mask_block_factor>(words, scratch, mask_nb, live_bits);
             };
             // Piece k is kept when any of its blocks is: the streaming / chain-union granularity.
-            const auto piece_bits = [&](const uint32_t(&words)[kBlockWords], uint32_t& lo, uint32_t& hi) {
-                sparse_ring_bits::piece_bits<kBlockWords, num_local_k_chunks, kBlocksPerPiece>(words, mask_nb, lo, hi);
+            const auto piece_bits = [&](const uint32_t(&words)[kBlockWords], uint32_t* piece_words) {
+                sparse_ring_bits::piece_bits<kBlockWords>(
+                    words, mask_nb, num_local_k_chunks, blocks_per_piece, piece_words);
             };
+            // Chunk i's piece words (res_words) and its head segment's union (seg_words), kPieceWords from word
+            // i * kPieceWords.
+            constexpr uint32_t kPW = sparse_ring_k_chunk::kPieceWords;
 #if defined(ARCH_WORMHOLE)
-            uint32_t* const res_lo = reader_tables + 3 * kResMax;
-            uint32_t* const res_hi = reader_tables + 4 * kResMax;
-            uint32_t* const seg_ulo = reader_tables + 5 * kResMax;
-            uint32_t* const seg_uhi = reader_tables + 6 * kResMax;
+            uint32_t* const res_words = reader_tables + 3 * kResMax;
+            uint32_t* const seg_words = reader_tables + (3 + kPW) * kResMax;
 #else
-            uint32_t res_lo[kResMax];
-            uint32_t res_hi[kResMax];
-            uint32_t seg_ulo[kResMax];
-            uint32_t seg_uhi[kResMax];
+            uint32_t res_words[kResMax * kPW];
+            uint32_t seg_words[kResMax * kPW];
 #endif
-            // One-page plan (plan_rec_base != 0): every chunk's record [kept-block words][union lo, hi][do_pooled]
+            // One-page plan (plan_rec_base != 0): every chunk's record [kept-block words][union words][do_pooled]
             // from word plan_rec_base (past the shard slice in the scratch), pushed once per iteration.
-            constexpr uint32_t kPlanRec = kBlockWords + 3;
+            constexpr uint32_t kPlanRec = kBlockWords + kPW + 1;
             [[maybe_unused]] const auto plan_rec = [&](uint32_t i) {
                 return CoreLocalMem<volatile uint32_t>(
                     cb_plan.get_write_ptr() + (plan_rec_base + i * kPlanRec) * sizeof(uint32_t));
@@ -684,37 +730,39 @@ void kernel_main() {
                         rec[w] = words[w];
                     }
                 }
-                piece_bits(words, res_lo[i], res_hi[i]);
+                piece_bits(words, res_words + i * kPW);
             }
             // Head segments and their chain-wide unions. The chain members cover the head this core participates
             // in; a segment of another head is a non-participant there (it reads its own K/V), so union = own.
             for (uint32_t i0 = 0; i0 < n_res;) {
                 uint32_t i1 = i0;
-                uint32_t ulo = 0;
-                uint32_t uhi = 0;
+                uint32_t u[kPW] = {};
                 while (i1 < n_res && res_nq[i1] == res_nq[i0]) {
-                    ulo |= res_lo[i1];
-                    uhi |= res_hi[i1];
+                    for (uint32_t w = 0; w < kPW; ++w) {
+                        u[w] |= res_words[i1 * kPW + w];
+                    }
                     ++i1;
                 }
                 if (head_cfg.participates && res_nq[i0] == head_cfg.head) {
                     // Chain / group members stream every piece holding a live block of this shard: a superset of the
                     // members' union that needs no mask reads and is the same on every member. Compute skips a piece
                     // it keeps no block of.
-                    piece_bits(live_bits, ulo, uhi);
+                    piece_bits(live_bits, u);
                 }
                 for (uint32_t i = i0; i < i1; ++i) {
-                    seg_ulo[i] = ulo;
-                    seg_uhi[i] = uhi;
+                    for (uint32_t w = 0; w < kPW; ++w) {
+                        seg_words[i * kPW + w] = u[w];
+                    }
                 }
                 i0 = i1;
             }
             if constexpr (plan_rec_base != 0) {
                 for (uint32_t i = 0; i < n_res; ++i) {
                     auto rec = plan_rec(i);
-                    rec[kBlockWords] = seg_ulo[i];
-                    rec[kBlockWords + 1] = seg_uhi[i];
-                    rec[kBlockWords + 2] = do_pooled;
+                    for (uint32_t w = 0; w < kPW; ++w) {
+                        rec[kBlockWords + w] = seg_words[i * kPW + w];
+                    }
+                    rec[kBlockWords + kPW] = do_pooled;
                 }
                 cb_plan.push_back(1);
             } else {
@@ -731,9 +779,10 @@ void kernel_main() {
                     for (uint32_t w = 0; w < kBlockWords; ++w) {
                         plan_words[w] = words[w];
                     }
-                    plan_words[kBlockWords] = seg_ulo[i];
-                    plan_words[kBlockWords + 1] = seg_uhi[i];
-                    plan_words[kBlockWords + 2] = do_pooled;
+                    for (uint32_t w = 0; w < kPW; ++w) {
+                        plan_words[kBlockWords + w] = seg_words[i * kPW + w];
+                    }
+                    plan_words[kBlockWords + kPW] = do_pooled;
                     cb_plan.push_back(1);
                 }
             }
@@ -792,7 +841,7 @@ void kernel_main() {
                     v_chain.signal_ready(noc);
                 }
                 if (k_chain_moves && k_chain.should_forward(nq, 0)) {
-                    k_chain.forward_at(noc, k_addr, k_chunk_tiles, k_tile_bytes);
+                    k_chain.forward_at(noc, k_addr, k_piece_tiles, k_tile_bytes);
                 }
                 if (!v_reserved) {
                     cb_v.reserve_back(v_chunk_tiles);
@@ -817,7 +866,7 @@ void kernel_main() {
                     k_chain.signal_ready(noc);
                 }
                 if (v_chain_moves && v_chain.should_forward(nv, 0)) {
-                    v_chain.forward_at(noc, v_addr, v_chunk_tiles, v_tile_bytes);
+                    v_chain.forward_at(noc, v_addr, v_piece_tiles, v_tile_bytes);
                 }
             };
             // After each streamed piece's K/V: one key-bias tile per block of the piece whose real tokens end inside a
@@ -827,8 +876,8 @@ void kernel_main() {
             const auto push_key_bias = [&](uint32_t k) {
                 if constexpr (key_bias_tiles > 0) {
                     uint32_t n = 0;
-                    for (uint32_t j = 0; j < kBlocksPerPiece; ++j) {
-                        n += block_count(ring_id, k * kBlocksPerPiece + j) % 32 != 0 ? 1u : 0u;
+                    for (uint32_t j = 0; j < blocks_per_piece; ++j) {
+                        n += block_count(ring_id, k * blocks_per_piece + j) % 32 != 0 ? 1u : 0u;
                     }
                     if (n == 0) {
                         return;
@@ -839,8 +888,8 @@ void kernel_main() {
                         cb_kb.push_back(key_bias_tiles - kb_pos);
                         kb_pos = 0;
                     }
-                    for (uint32_t j = 0; j < kBlocksPerPiece; ++j) {
-                        const uint32_t real_cols = block_count(ring_id, k * kBlocksPerPiece + j) % 32;
+                    for (uint32_t j = 0; j < blocks_per_piece; ++j) {
+                        const uint32_t real_cols = block_count(ring_id, k * blocks_per_piece + j) % 32;
                         if (real_cols != 0) {
                             cb_kb.reserve_back(1);
                             pooled_bias_gen::generate_key_bias_tile<key_bias_tile_bytes>(
@@ -951,7 +1000,7 @@ void kernel_main() {
                         noc.async_write_multicast(
                             CoreLocalMem<uint32_t>(k_addr),
                             MulticastEndpoint{},
-                            k_chunk_tiles * k_tile_bytes,
+                            k_piece_tiles * k_tile_bytes,
                             n_dests,
                             {},
                             {.noc_x_start = x0, .noc_y_start = y0, .noc_x_end = x1, .noc_y_end = y1, .addr = k_addr},
@@ -959,7 +1008,7 @@ void kernel_main() {
                         noc.async_write_multicast(
                             CoreLocalMem<uint32_t>(v_addr),
                             MulticastEndpoint{},
-                            v_chunk_tiles * v_tile_bytes,
+                            v_piece_tiles * v_tile_bytes,
                             n_dests,
                             {},
                             {.noc_x_start = x0, .noc_y_start = y0, .noc_x_end = x1, .noc_y_end = y1, .addr = v_addr},
@@ -983,12 +1032,15 @@ void kernel_main() {
                     for (uint32_t k = 0; k < num_local_k_chunks; ++k) {
                         // Compute uses kv_chunk_starts_before_logical_end<false, false, ...>: keep the two equal.
                         static_assert(!chunked_enabled, "the sparse op is not chunked");
-                        if (!chunked_kv_chunk_is_live<
-                                false,  // no KV-pad rotation
-                                chunked_enabled,
+                        if (!chunked_kv_chunk_is_live<false /* no KV-pad rotation */, chunked_enabled>(
+                                ring_id,
+                                k,
+                                Sk_chunk_t,
+                                logical_nt,
+                                logical_nt,
                                 kv_local_padded_Nt,
-                                chunk_size_t,
-                                kv_region_Nt>(ring_id, k, Sk_chunk_t, logical_nt, logical_nt)) {
+                                call_chunk_size_t,
+                                kv_region_Nt)) {
                             continue;
                         }
                         for (uint32_t i0 = 0; i0 < n_res;) {
@@ -996,8 +1048,7 @@ void kernel_main() {
                             while (i1 < n_res && res_nq[i1] == res_nq[i0]) {
                                 ++i1;
                             }
-                            const bool union_kept =
-                                k < 32 ? ((seg_ulo[i0] >> k) & 1u) != 0 : ((seg_uhi[i0] >> (k - 32)) & 1u) != 0;
+                            const bool union_kept = ((seg_words[i0 * kPW + (k >> 5)] >> (k & 31)) & 1u) != 0;
                             if (union_kept) {
                                 if (pass == 0) {
                                     ++n_pieces;
@@ -1045,8 +1096,8 @@ void kernel_main() {
                         }
                         const uint32_t nq = res_nq[i0];
                         for (uint32_t pc = 0; pc < pooled_chunks; ++pc) {
-                            const uint32_t tiles = pc + 1 == pooled_chunks ? pooled_last_tiles : Sk_chunk_t;
-                            const uint32_t row0 = pc * Sk_chunk_t;
+                            const uint32_t tiles = pc + 1 == pooled_chunks ? pooled_last_tiles : Sk_max_t;
+                            const uint32_t row0 = pc * Sk_max_t;
                             CircularBuffer cb_k(cb_k_in);
                             cb_k.reserve_back(k_chunk_tiles);
                             pooled_k_generator.issue_reads(
@@ -1055,7 +1106,7 @@ void kernel_main() {
                                 cb_k_in,
                                 cb_k.get_write_ptr(),
                                 k_tile_bytes,
-                                k_tile_bytes * Sk_chunk_t,
+                                k_tile_bytes * Sk_max_t,
                                 0);
                             noc.async_read_barrier();
                             noc.write_zeros_l1_barrier();
@@ -1088,15 +1139,14 @@ void kernel_main() {
                                         imported(i) ? import_mask_reader : mask_reader,
                                         CoreLocalMem<uint32_t>(scratch),
                                         slice_bytes,
-                                        {.page_id = res_nq[i] * mask_nqb_pad + res_qc[i],
-                                         .offset_bytes = row0 * 32 * sizeof(uint32_t)},
+                                        {.page_id = mask_page(i), .offset_bytes = row0 * 32 * sizeof(uint32_t)},
                                         {});
                                     noc.async_read_barrier();
                                 } else {
                                     read_chunk_row(i);
                                 }
                                 CircularBuffer cb_bias(cb_pooled_bias);
-                                cb_bias.reserve_back(Sk_chunk_t);
+                                cb_bias.reserve_back(Sk_max_t);
                                 // Block-form row: exact iff the block's own bit is set on a block with a real token.
                                 if (from_lut) {
                                     pooled_bias_gen::generate_rows<pooled_bias_tile_bytes>(
@@ -1112,7 +1162,7 @@ void kernel_main() {
                                         pooled_bias_table_base,
                                         counts_table);
                                 }
-                                cb_bias.push_back(Sk_chunk_t);
+                                cb_bias.push_back(Sk_max_t);
                             }
                         }
                         i0 = i1;

@@ -2673,10 +2673,17 @@ class TestFormatSamplingParamsLanes:
             assert out.top_k[lane] == 1, f"lane {lane}"
             assert out.temperature[lane] == pytest.approx(1.0), f"lane {lane}"
 
+    @pytest.mark.parametrize("min_p, expected", [(None, 0.0), ([0.0], 0.0), ([0.05], 0.05), (0.05, 0.05)])
+    def test_scalar_temperature_keeps_min_p_flat(self, min_p, expected):
+        """A single active lane accepts a scalar or one-element list without nesting."""
+        out = self._fmt(temperature=0.75, top_k=32, top_p=1.0, min_p=min_p)
+        assert out.min_p == [expected] + [0.0] * (BATCH_SIZE - 1)
+
     def test_scalar_companion_broadcasts_across_active_lanes(self):
         """A scalar top_k/top_p must not leave active lanes on the greedy default."""
         active = 8
-        out = self._fmt(temperature=[0.8] * active, top_k=8, top_p=0.9)
+        out = self._fmt(temperature=[0.8] * active, top_k=8, top_p=0.9, min_p=0.05)
+        assert out.min_p == [0.05] * active + [0.0] * (BATCH_SIZE - active)
         for lane in range(active):
             assert out.top_k[lane] == 8, f"active lane {lane} fell back to the k=1 default"
             assert out.top_p[lane] == pytest.approx(0.9), f"active lane {lane}"

@@ -824,10 +824,10 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
     Converts scalar fields to lists, pads all lists to ``max_batch_size``, inverts
     temperature, clamps top-p/top-k, and normalises penalties.
 
-    ``temperature`` defines the ACTIVE lane count: ``active_len = len(temperature)`` after
-    the scalar->list normalisation below. Three field groups, each with its own rule:
+    A scalar ``temperature`` describes one active lane. A list describes one lane per
+    element. Each field follows its own normalization rule.
 
-    * **Per-user fields** — ``temperature``, ``top_p``, ``top_k``, and the three penalties.
+    * **Per-user fields** include ``temperature``, ``top_p``, ``top_k``, ``min_p`` and the three penalties.
       A scalar broadcasts across the active lanes; a list is used as given. Inactive lanes
       (``active_len..max_batch_size``) are padded with the field default. A list that is
       neither length 1 nor long enough to cover the active lanes is rejected: silently
@@ -843,10 +843,6 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
 
     Returns a **new** SamplingParams — the input is never mutated.
     """
-    if not isinstance(sampling_params.temperature, List):
-        update_dict = {field.name: [getattr(sampling_params, field.name)] for field in fields(sampling_params)}
-        sampling_params = replace(sampling_params, **update_dict)
-
     target_len = max_batch_size
     assert target_len % 32 == 0, f"Sampling batch size must be a multiple of 32, got {target_len}"
 
@@ -871,15 +867,13 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
             return list(lst)
         return list(lst) + [defaults[name]] * (target_len - len(lst))
 
-    # Number of lanes the caller is actually describing. temperature is the reference
-    # because it is the field that decides whether a lane samples at all.
-    active_len = len(sampling_params.temperature)
+    # Other fields can already be lists even when temperature is a scalar.
+    active_len = len(sampling_params.temperature) if isinstance(sampling_params.temperature, list) else 1
 
     def _pad_per_user(value, name):
         """Normalise one per-user field to a target_len list. See the docstring."""
         if value is None:
-            # Only reachable for the penalties, whose defaults are no-ops.
-            return _pad([defaults[name]], name)
+            return [defaults[name]] * target_len
         if not isinstance(value, List):
             # Scalar: the caller means "this value, for every lane I am describing".
             return _pad([value] * active_len, name)
@@ -974,8 +968,7 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
         repetition_penalty=repetition_penalty,
         seed=seed,
     )
-    # Only include logprobs fields if the input dataclass has them
-    # (vLLM's TTSamplingParams may not have these fields)
+    # Preserve the caller's schema when optional controls are absent.
     input_fields = {f.name for f in fields(sampling_params)}
     if "min_p" in input_fields:
         kwargs["min_p"] = _pad_per_user(sampling_params.min_p, "min_p")

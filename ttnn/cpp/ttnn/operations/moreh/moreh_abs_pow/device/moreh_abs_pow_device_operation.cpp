@@ -74,6 +74,7 @@ ttnn::operations::moreh::moreh_abs_pow::MorehAbsPowOperation::tensor_return_valu
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_abs_pow::MorehAbsPowOperation;
+    operations::check_tensor_on_device(input, "moreh_abs_pow", "input");
     const OperationType::operation_attributes_t operation_attributes{
         p,
         memory_config.value_or(input.memory_config()),
