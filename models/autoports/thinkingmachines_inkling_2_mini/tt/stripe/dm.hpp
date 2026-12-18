@@ -165,7 +165,25 @@ inline void writer(
     stamp(6);
     for (unsigned k = 0; k < 4; ++k) {
         auto peer = (k / 2) * 4 + (local / 12) * 2 + k % 2;
-#ifdef INK_CORRECT_CTRL
+#if defined(INK_CTRL_PACKET) && defined(INK_CORRECT_CTRL)
+        // A peer always receives three adjacent tiles. Keep the destination
+        // coordinate and the live fragment length in the packet registers.
+        auto xy = group.coord(peer);
+        auto src = pair.get_read_ptr() + (k / 2 * 3) * 2048;
+        auto dst = x.get_write_ptr() + (local % 12 * 3) * 2048;
+        noc_async_write_one_packet_set_state(get_noc_addr(xy & 255, xy >> 8, dst), count == 16 ? 2048 : count * 32);
+        if (count == 16) {
+#pragma GCC unroll 3
+            for (unsigned j = 0; j < 3; ++j) {
+                noc_async_write_one_packet_with_state(src + j * 2048, dst + j * 2048);
+            }
+        } else {
+#pragma GCC unroll 12
+            for (unsigned j = 0; j < 12; ++j) {
+                noc_async_write_one_packet_with_state(src + j * 512, dst + j * 512);
+            }
+        }
+#elif defined(INK_CORRECT_CTRL)
         for (unsigned j = 0; j < 3; ++j) {
             auto from = (k / 2 * 3 + j) * 2048;
             auto to = x.get_write_ptr() + (local % 12 * 3 + j) * 2048;
@@ -214,6 +232,34 @@ inline void writer(
         stamp(7);
         down.wait_front(1);
         stamp(8);
+#ifdef INK_CTRL_PULL
+        // The eight producers publish readiness. The 24 consumers pull
+        // in staggered order, before the next norm exchange retires CB16.
+        group.notify(24, 7);
+    }
+    group.await(7, 8);
+    for (unsigned p = 0; p < 8; ++p) {
+        unsigned peer = (local + p) % 8;
+        auto xy = group.coord(peer);
+        auto src = down.get_read_ptr();
+        auto dst = gather.get_write_ptr() + peer * 4096;
+#ifdef INK_CORRECT_CTRL
+        constexpr unsigned faces = 4;
+#else
+        constexpr unsigned faces = 2;
+#endif
+        if (count == 16) {
+            noc_async_read<4096>(get_noc_addr(xy & 255, xy >> 8, src), dst, faces * 1024);
+        } else {
+            noc_async_read_one_packet_set_state(get_noc_addr(xy & 255, xy >> 8, src), count * 64);
+#pragma GCC unroll 4
+            for (unsigned j = 0; j < faces; ++j) {
+                noc_async_read_one_packet_with_state(src + j * 1024, dst + j * 1024);
+            }
+        }
+    }
+    noc_async_read_barrier();
+#else
         for (unsigned p = 0; p < 24; ++p) {
 #ifdef INK_CORRECT_CTRL
             if (count == 16) {
@@ -231,12 +277,18 @@ inline void writer(
         down.pop_front(1);
     }
     group.await(7, 8);
+#endif
     gather.push_back(8);
     stamp(9);
 #ifdef INK_STRIPE_VECTOR
     exchange(group, local, 5, norms, 6, 1, 10);
 #else
     exchange(group, local, 5, norms, 6, count, 10);
+#endif
+#ifdef INK_CTRL_PULL
+    if (local < 8) {
+        down.pop_front(1);
+    }
 #endif
 }
 }  // namespace ink::stripe

@@ -412,7 +412,12 @@ inline void compute(
 #ifdef INK_CTRL_SFPU
             binop_with_scalar_tile_init();
             for (unsigned t = 0; t < 3; ++t) {
-                controller_tanh_tile(t);
+#ifdef INK_CTRL_SHORT
+                if (count == 1) {
+                    controller_tanh_row(t);
+                } else
+#endif
+                    controller_tanh_tile(t);
             }
 #endif
             tile_regs_commit();

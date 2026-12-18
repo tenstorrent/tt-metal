@@ -46,4 +46,11 @@ namespace ckernel {
 inline void controller_tanh_tile([[maybe_unused]] uint32_t tile) {
     MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, controller_tanh, (8), tile, VectorMode::R));
 }
+#ifdef INK_CTRL_SHORT
+inline void controller_tanh_row([[maybe_unused]] uint32_t tile) {
+    // The first SFPU iteration contains row zero. The LLK advances to
+    // the second top face independently of the iteration count.
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, controller_tanh, (1), tile, VectorMode::R));
+}
+#endif
 }  // namespace ckernel

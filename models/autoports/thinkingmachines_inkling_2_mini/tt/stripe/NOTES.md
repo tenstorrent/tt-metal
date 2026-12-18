@@ -41,3 +41,29 @@ of the mixed norms. Keys 6–11 are normalization and BF16 decomposition, tile d
 down projection, partial delivery, reduction plus up projection and application, and
 output norm exchange. Keys 12–15 are final normalization, output sends, release and
 last reads. Timing deltas along this path include any skew accumulated by the workers.
+
+f5ecc35682c passed offline PACK, BRISC and NCRISC checks. Elapsed 0.044 h including
+time waiting on the commit lock. Only the opt-in replay passes stripe instrumentation
+to the writer. The ordinary probe and its exact comparisons are unchanged.
+
+## Single-row gate and packet scheduling
+
+Estimate 0.08 agent h and 0.015 device h. The first exact SFPU gate experiment at
+46834662622 saved 78.10 µs per visit at B16 but lost 1.85 µs at B1, medians over five
+visits. At B1 the top two tile faces need one of eight 32-lane SFPU iterations each.
+INK_CTRL_SHORT skips 84 iterations over six tiles, saving 3.11 µs at 50 instructions
+per iteration before control overhead. Apply it only with INK_CTRL_SFPU.
+
+INK_CTRL_PACKET sets the coordinate and transfer length once for each of the four
+down workers receiving a paired stripe. At B1 the 48 individual transfers are
+still required but 44 command register setups disappear per sender. At B16 three
+whole tiles share one setup. Expect a saving of 0.5–1 µs at B1 in this stage,
+whose uncorrected B1 time was 0.91 µs at dbc1cd8afc8. INK_CTRL_PULL moves the
+partial-tile distribution loop from 8 producers to 24 consumers. At B1 the longest
+command sequence falls from 96 writes to 32 reads. At B16 the maximum injected
+payload remains 96 KiB per producer, but each consumer can submit requests
+independently and each producer issues only semaphore increments. The older
+producer-push path cost 3.13 µs in the B1 uncorrected probe and 6.08 µs for
+corrected B16 in the wide v23 MLP at 32a3c87bc3. Expect 1–2 µs saved each time.
+CB16 stays reserved until every partial read is complete, using the existing
+output RMS exchange to establish completion. No additional L1 or DRAM is required.
