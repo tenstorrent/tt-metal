@@ -67,6 +67,21 @@ Not done, with bounds:
 - Next lever: the remaining ~12.5k ticks per user are many small matmuls and reconfigs per user (selection-matrix
   matmuls Q32_b/R32_b/P32_b). Batching steps 1-2 over all users would remove most of them.
 
+### Per-user step, second pass (MoE job 8)
+
+- dec = exp(g_b): `dec_tile()` computes exp(gb tile 0) once per layer into cb_t1. Column 0 of that tile holds
+  exp(g_b) for every user row, and each user reads its element [b, 0] with `read_tile_value` as an SFPU immediate.
+  This drops 2 selection matmuls, the E0 matmul, the exp and the copy per user. The sc tile 1 (beta at [1, 0]) is
+  now packed directly by R32_b.gb1.
+- The M, U and O steps run in fewer DST batches, with one init per op type: M and O take all 4 tiles in one batch,
+  U takes 2 tiles plus the beta tile per batch. The A/V and kc transpose steps are also in one batch each (no
+  measurable change).
+
+User 0 phases (ticks): A/V 1.1k, dec 0.5k (was 2.3k), kc/gram 1.7k, M 2.3k, U 2.2k (was 2.6k), O 0.9k (was 1.8k),
+S update 5.7k. B=32 user phase 582k -> 473k ticks. Layer end (AR links) at B=32: 758k -> 643k ticks; EMB=1 B=32 ->
+692k. B=1 unchanged (165k). All checks PASS at B=1, 17, 32, EMB=1 and MASK=1.
+Next: the S update (5.7k, 16 fp32 tiles: copy, dec scale, kc.U, pack) is now 39% of a user.
+
 ## Active-slot mask (serving)
 
 `GdnAttnLayer(..., active=tt.fused.common.active_tensor(md))` (A_ACT = common arg 217; 0 = all active). Proj and

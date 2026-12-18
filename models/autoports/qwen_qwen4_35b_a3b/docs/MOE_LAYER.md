@@ -210,3 +210,54 @@ and the merge keeps list heads in registers (16 rows: 14 us, was 20). Next: spre
 r=0 core (r=0 finishes ~20 us early: shared + 2 routed vs 3) needs the h all-gather to also reach r=0 and half the
 down weights there; bound ~-2 us at B=1 (down is ~4.5 us). A K-split of one routed item between r=0 and r=1/r=2
 (balancing 8 items as 2.67 per core) bounds at ~-3.7 us.
+
+### Job 8b: DRAM microbenchmark, gate/up NOC balance
+
+`tests/bench_dram.py` (`kernels/bench_dram.cpp`): reader cores on the MoE expert cells, each RISC streams from its own
+bank with the ReadPipe pattern (trid per block, `depth` blocks in flight). chip0, GB/s per bank (64 nominal):
+
+| scenario | per bank | total |
+|---|---|---|
+| 1 core, 1 NOC, depth 1 / 4 / 8 | 28-31 / 42 / 42 | 221 / 333 / 333 |
+| 2 cores, 1 NOC | 42 | 336 |
+| 3 cores, 1 NOC (NOC1), depth 1 / 2 / 4 | 37-49 | ~295-300 |
+| 3 cores, 1 NOC (NOC0) | 47-50 | 377 |
+| 3 cores, 16 KB / 4 KB / 2 KB packets | 37-50 | ~300 |
+| 4 cores, 1 NOC | 29-44 | 235 |
+| 3 cores, blocks alternating NOC0/NOC1 | **62-63** | **494-504** |
+| 1 core, BRISC NOC1 + NCRISC NOC0 | 58-63 | 464 |
+| B=1 shape: 3 cores, gate/up 1.25 MB on NOC1 + down 0.63 MB on NOC0 | 51-56 (37.0 us) | 407 |
+
+**Cause.** A bank's reads over one NOC cap at ~42-49 GB/s whatever the depth, packet size or number of cores.
+Both NOCs together reach the bank's ~63 GB/s. The MoE stream put gate/up (2/3 of the bytes) on BRISC's NOC and down
+(1/3) on NCRISC's NOC. `MOE_GU_SPLIT=1` (alternate blocks) only moved the imbalance to the other NOC
+(gate/up 1/2 + down 1/3 = 5/6 on NOC0), which is why it gave nothing.
+
+**Fix.** `gu_split = n` puts every n-th gate/up block on the other NOC. n = 4 gives 1/2 and 1/2 per NOC; n = 3 gives
+5/9 and 4/9. Default: 3 at B <= 8, 4 above.
+
+| | B=1 end | B=32 end (random tokens) |
+|---|---|---|
+| gu_split 0 | 100.8 us | 690.3 us |
+| 4 | 97.7 | **626.1** |
+| 3 | **96.5** | 634.7 |
+| 2 | 98.3 | 680.2 |
+
+Whole model, B=32, ROUTES=text (124.5 experts per layer): MoE program 601 -> 559 us, step 48.57 -> 46.90 ms (A/B, same code otherwise).
+Checkpoint at HEAD (with the GDN changes): B=1 12.11 ms (MoE 117 us, attn 172 us mean); B=32 random tokens 42.60 ms
+(MoE 319 us at 84 experts, attn 595 us); B=32 ROUTES=text 46.75 ms (MoE 568 us).
+B=1: MoE program 122 -> 115 us, step 12.36 -> 12.11 ms.
+
+**Remaining routed-stream gap.** At B=32 the expert cores finish 476-603 us (split 4): per-core speed differs by cell.
+Item -> core assignment is fixed (i = r + t*R, the same in every bank, which the h all-gather relies on), so dynamic
+stealing within a bank would also need per-item peer sets. At B=1 the r=0 cores finish ~17 us early (the shared
+expert is prefetched before routing; 8 routed items over 3 cores is 3/3/2).
+
+**Hub merge (not built).** Bound at B=32: router_sent -> topk = 14.4 us. Spreading it over 16 router cores
+(one row per RISC, ~1 us) still needs the union: either the hub reads 32 rows of ids (256 L1 loads, ~6 us) or the
+mergers set per-expert flags in the hub (256 inline writes, then 64 loads, ~2 us). Gain ~8-10 us per MoE layer at
+B=32 (~0.4 ms per step, <1%); 0 at B=1. The GDN per-user work was the larger lever (see GDN_LAYER.md).
+
+**Expert-tail split (not built).** At B=1 all three cores of a bank finish their last item together (9 items: the
+shared one plus 8 routed, 3 per core), so splitting the last item's down over 2 cores of the bank only moves work
+between busy cores. Only r=0 (free ~17 us early) could take a share, which is the K-split bound above (~-3.7 us).
