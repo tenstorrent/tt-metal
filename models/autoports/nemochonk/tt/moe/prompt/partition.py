@@ -119,16 +119,16 @@ def parts(layer, rows, ids, latent, out, m, full=None):
                 # CB22 on the other RISC is live during the projection.
                 # Its last route has been published before CB0 is used.
                 assert full.l1 and not full.share_tiles
-                for size, ids in ((131072, [23, 25, 28]), (65536, [22, 0])):
+                for nbytes, indices in ((131072, [23, 25, 28]), (65536, [22, 0])):
                     cbs.append(
                         ttnn.CBDescriptor(
                             core_ranges=active,
-                            total_size=size,
+                            total_size=nbytes,
                             format_descriptors=[
                                 ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.uint32, page_size=32)
                                 if i in (22, 23)
                                 else ttnn.CBFormatDescriptor(buffer_index=i, data_format=BF16, page_size=2048)
-                                for i in ids
+                                for i in indices
                             ],
                         )
                     )

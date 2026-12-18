@@ -1,4 +1,4 @@
-Current item: Overlap the second shared projection with the first during prefill | Started 2026-12-18T12:04:25Z | Next: Validate 4096 footprints and served preemption recovery | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
+Current item: Repair the 4096-row buffer descriptor and verify L1 placement | Started 2026-12-18T12:06:00Z | Next: Trace shared W2 overlap in routed layers | B1 32768 decode DRAM utilization: 67.512% forward, 67.321% with sampling (seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -632,3 +632,5 @@ Try an independent use of those workers after shortcut readout, estimate 0.24 h.
 1797595300 fanout probe. The eight W1 captains relaying on each bank (schedule 129040391) improve 116.650/116.581/117.058 to 116.196/116.216/116.058 µs on layers 5/27/61. Potentially 17 µs/step. Estimate 0.04 h for direct full route comparison. 1797595269 multicast delayed to 131072 improved 19.840 to 19.276 µs/token at 262144, eight recorded sparse layers passed. Still testing overlap with detached attention.
 
 12:04 UTC. Parallel shared W2 estimate 0.22 h. At T2048 in 1797594392 L27 shared W1/W2 completed around 2.42/3.42 ms. The first exchange starts after W2 but has its first weighted sums available near 2.58 ms. With W2 on the 16 former shortcut workers and firing every 128 rows, the whole 0.84 ms could disappear. W2 HiFi4 math ~583 µs per worker, versus W1 interval 1.52 ms. First bound the version that retains one end barrier before the exchange. Target 0.2–0.5 ms per block after DRAM and compute overlap with experts, at most 0.38 s for 32768.
+
+12:06 UTC. 1797595381 chunk 128 greedy preemption passed twice, one eviction each, 130 suffix tokens replayed, host 0/318 and 0/321. 1797595515 failed before launching the T4096 kernel. A buffer index list in the large W2 alias descriptors shadowed the routing ID tensor. Rename locals, repeat unchanged audit and checks. Estimate 0.025 h.
