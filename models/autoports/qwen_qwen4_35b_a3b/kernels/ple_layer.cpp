@@ -341,15 +341,17 @@ void kernel_main() {
         cb_reserve_back(cb_emb, KT);
         cb_push_back(cb_emb, KT);
         stamp<cb_ts>(4);
-        // conv state shift, part 1: rows 0..7 <- old rows 1..8 (independent of the compute). WLATE: after the partial
-        // is sent, in the window where DRAM idles (hub math), instead of during the weight stream
+        // conv state shift, part 1: rows 0..7 <- old rows 1..8 (independent of the compute). WLATE and every slot
+        // active: after the partial is sent, in the window where DRAM idles (hub math), instead of during the weight
+        // stream (-9 us). With a partial mask the many small row writes stay early, where the BRISC is idle.
+        const bool late = WLATE && act == 0xFFFFFFFFu;
         auto shift_rows = [&]() {
             cb_wait_front(cb_st, 36);
             for (uint32_t r = 0; r < 8; r++) {
                 write_pages_masked(ca(A_ST), cb_st, (r + 1) * 4, r * 256 + j, 4, 64, act);
             }
         };
-        if constexpr (!WLATE) {
+        if (!late) {
             shift_rows();
         }
         // partial -> group leader (slot j % 8) -> hub (slot j / 8)
@@ -371,7 +373,7 @@ void kernel_main() {
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(SEM_LP)), 1);
         }
-        if constexpr (WLATE) {
+        if (late) {
             shift_rows();
         }
         wait_sem(get_semaphore(SEM_G), 1);

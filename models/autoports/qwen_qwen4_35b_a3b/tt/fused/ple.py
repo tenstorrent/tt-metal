@@ -132,7 +132,7 @@ class Plan:
         self.kc = int(os.environ.get("PLE_KC", "8"))
         self.dfl = int(os.environ.get("PLE_DFL", "4"))
         self.se = int(os.environ.get("PLE_SE", "1"))
-        self.wlate = int(os.environ.get("PLE_WLATE", "0"))
+        self.wlate = int(os.environ.get("PLE_WLATE", "1"))
 
 
 def build(md, plan, t, ts, par, rx, gsem):
