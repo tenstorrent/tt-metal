@@ -9,6 +9,7 @@ rg, rg + RG, ..., and its core cg the hidden column tiles [cg * CW, (cg + 1) * C
 cores of a row group exchange the partials over the NoC and each computes rinv itself, then normalizes its tiles.
 Arithmetic in fp32 (dest), outputs rounded once to bf16 (the stock chain rounds after each op).
 """
+import os
 import struct
 
 import torch
@@ -50,8 +51,9 @@ class PNorm:
     def layout(self, RT):
         """(row groups, cores per row group): fewest tiles per core (rows per core x CW), then most row groups."""
         best = None
+        force = int(os.environ.get("GEMMA4_PN_NG", "0"))
         for ng in range(1, self.HT + 1):
-            if self.HT % ng:
+            if self.HT % ng or (force and ng != force):
                 continue
             rg = min(RT, len(self.cores) // ng)
             if rg == 0:
@@ -89,7 +91,7 @@ class PNorm:
         cb("sq", CW, f32)
         cb("psum", 1, f32)
         cb("parts", 2 * NG, f32)
-        cb("rinv", 2, bf)
+        cb("rinv", 1, f32)
         cb("x2w", CW, out1.dtype)
         cb("x2c", CW if MODE == 0 else 1, bf)
         cb("h", CW if MODE == 0 else 1, bf)
@@ -120,7 +122,8 @@ class PNorm:
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
         )
         modes = [ttnn.UnpackToDestMode.Default] * 64  # one per circular buffer id of the runtime
-        modes[ids["parts"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        for n in ("parts", "rinv"):
+            modes[ids[n]] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cp_cfg.unpack_to_dest_mode = modes
         kernels = [
             ttnn.KernelDescriptor(
