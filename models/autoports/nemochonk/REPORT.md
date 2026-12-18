@@ -1,4 +1,4 @@
-Current item: Validate the B1 attention probability exchange with six projection buffers | Started 2026-12-18T16:23:51Z | Next: Check the reversed GDP pair and choose an explicit expert channel assignment | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
+Current item: Combine explicit expert channel 1 with directed GDP projections | Started 2026-12-18T16:25:40Z | Next: Profile stalls in the three expert lanes under that read policy | B1 32768 decode DRAM utilization: 68.943% forward, 68.578% with sampling (split routed weights, seeded KV)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1444,3 +1444,7 @@ B16 direct receive estimate 0.10 h. For L70 schedule 97, readout/W2 complete at 
 1797610940 a02e8a95f8 B1 all_digits exact updates, outputs and cache at every schedule, T2047/2048/4096/32768/65535. 4 buffers with probability push → 6 buffers with 4 credits and probability pull plus 8-way relays. 94.44→93.67, 107.29→103.62, 109.99→104.89, 136.32→131.21, 173.68→168.73 µs. Predicted ~41 µs on 8 layers at both target contexts. Estimated 0.07 h integration and test. Limit use to tested attention configurations, maintain explicit controls.
 
 16:24 UTC. Reversed 1797610963 973006d5dd again exact. Directed/standard GDP 127.999/137.614 ms, experts 343.835/322.852 ms, isolated expert slowdown 748.0 µs per layer after directed GDP. Both orders show all 28 layers slower. 1797611028 verified each of the 31 shadow copies, 9,437,184 elements per layer, so proceed with full windows, 0.06 h estimate to check against fp32.
+
+16:25 UTC. Attention full-trace control 3fb3d2cfc41 0.02 h through submission. 1797611049 native W1 on B2/4/8/16. L5 Δ −5.856/−7.496/−5.922/+1.063 µs, L27 −2.277/−3.336/−9.067/−0.724, L61 −7.715/−6.180/−7.701/−8.302. Test all-batch setting with production HTTP. Initial 1797611085 W1 and W2 channel mapping for L5: inherit/gdp4/gdp5/one/bank/split/rotate 10189/11235/11981/10191/10565/12407/10729 µs. With directed GDP plus explicit channel 1, expect a 0.401 s gain at 32K from MoE (1.790 ms per layer per 4096 rows) vs 1797608622 before attention changes. Paired control and full combination 0.10 h est.
+
+16:27 UTC. 1797611085 L27 with inherited/gdp4/gdp5/one/bank/split/rotate 10293/11355/12108/10297/10676/12520/10824 µs. Matches both orders of paired tests at the 749 µs differential. W2 last lane 0 on L5 gdp5 11297 vs one 9600 µs, other lanes all under 10 ms. 1797611154 T384 split suffix exact P32384/32768/65536/131072 4.914/8.974/11.363/17.053 µs per token. Test attention early exit on identical surviving keys (0.15 h est.). In L39 host probes with long ties, exact repeated-key detection saves up to 0.16–1.27 ms per T384 window at 4–32K, matching all proxy rows.

@@ -107,6 +107,7 @@ class DSA:
     split_direct = True
     split_suffix = False
     implicit_first = False
+    repeat_exit = False
     split_pair_suffix = False
     split_small_suffix = False
     short_direct = True
@@ -180,6 +181,7 @@ class DSA:
         canonical = self.canonical or self.hybrid
         options = dict(
             canonical=canonical,
+            repeat_exit=self.repeat_exit,
             ordered_bits=self.ordered_bits and canonical,
             early_direct=self.early_direct and canonical,
         )

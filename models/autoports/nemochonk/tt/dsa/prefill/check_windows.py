@@ -122,6 +122,7 @@ def check(mesh, ckpt, args):
             pair.stage.split_direct = False
             pair.stage.split_suffix = False
             pair.stage.implicit_first = False
+            pair.stage.repeat_exit = False
             pair.stage.split_pair_suffix = False
             pair.stage.split_small_suffix = False
             pair.stage.short_direct = False

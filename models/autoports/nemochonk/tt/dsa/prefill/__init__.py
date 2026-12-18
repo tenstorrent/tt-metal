@@ -103,6 +103,7 @@ def bind(
     split_direct=False,
     split_suffix=False,
     implicit_first=False,
+    repeat_exit=False,
     prefetch_index=False,
     scan_profile=False,
     scan_epochs=False,
@@ -590,6 +591,8 @@ def bind(
             assert direct and tokens == 512 and n == 64 and queries == 4 and shards == 2
         assert not (multicast_index or paired or peer_index or burst or tagged_index or split_index)
         cache_options.append(("SPLIT_SUFFIX", "1"))
+    if repeat_exit:
+        cache_options.append(("REPEAT_EXIT", "1"))
     if implicit_first:
         assert split_suffix and not (adaptive_compact or paired_counts or share_cutoff or fast_tail)
         assert not (max_scores or preload_scores)

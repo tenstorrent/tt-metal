@@ -214,6 +214,32 @@ inline void add_scores(
     size += n;
 }
 
+#ifdef REPEAT_EXIT
+// Large exact ties arise when all four index heads are inactive.
+// A match on the current radix digit alone never proves equality.
+template <typename Offset>
+inline bool same_keys(volatile tt_l1_ptr uint32_t* scores, volatile tt_l1_ptr Offset* candidates, uint32_t n) {
+    const auto key = scores[candidates[0]];
+    if (scores[candidates[n - 1]] != key) {
+        return false;
+    }
+    uint32_t i = 1;
+    for (; i + 4 < n; i += 4) {
+        const auto a = candidates[i], b = candidates[i + 1], c = candidates[i + 2], d = candidates[i + 3];
+        const auto diff = (scores[a] ^ key) | (scores[b] ^ key) | (scores[c] ^ key) | (scores[d] ^ key);
+        if (diff) {
+            return false;
+        }
+    }
+    for (; i + 1 < n; ++i) {
+        if (scores[candidates[i]] != key) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 // Only previous winners have an explicit position. New keys are contiguous in
 // absolute token order. Cutoff candidates stay in input order throughout every
 // pass so ties at the final bit resolve by earliest position across stripes.
@@ -260,6 +286,16 @@ inline void select(
     uint32_t wins = Resume ? base : 0;
     int shift = Resume ? FirstShift : 32;
     while (true) {
+#ifdef REPEAT_EXIT
+        // Every remaining digit would preserve this candidate order.
+        // Earlier winners stay in place, including a split first pass.
+        if (shift != 32 && n >= 512 && same_keys(scores, candidates, n)) {
+            for (uint32_t j = 0; j < TOP - wins; ++j) {
+                selected[wins + j] = candidates[j];
+            }
+            break;
+        }
+#endif
         if (shift != 32 && !(Precount && shift == FirstShift)) {
             clear(counts, 256);
             for (uint32_t j = 0; j < n; ++j) {

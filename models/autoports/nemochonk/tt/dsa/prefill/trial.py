@@ -95,6 +95,7 @@ def main():
         "split_direct",
         "split_suffix",
         "implicit_first",
+        "repeat_exit",
         "split_pair_suffix",
         "split_small_suffix",
         "short_direct",

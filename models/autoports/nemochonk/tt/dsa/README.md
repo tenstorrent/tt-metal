@@ -2112,3 +2112,48 @@ The host harness compared both selectors and a stable CPU sort over
 ID hashes for all 96 shared edge cases across the four window sizes.
 The descriptor audit covered table widths through 32768 pages with
 local KV disabled above 8192 pages and preserved all CB sizes.
+
+### Exit radix selection early on a repeated key
+
+Estimate 0.15 h. Implementation, host measurements and checks took
+0.08 h in addition to 0.06 h estimating cutoff occupancy. With
+`--repeat-exit`, whenever at least 512 candidates remain after an
+initial digit, compare their complete 32-bit ordered keys. A single
+mismatch continues normal radix selection. If every key matches, the
+remaining passes would preserve the entire candidate list in its
+current order. Emit the first positions needed after the previously
+selected winners. This works for the split direct selector and for
+explicit candidate lists after compaction.
+
+On the host, combine the first 384 captured L39 queries with the
+first 32768 captured index keys. Compute FP32 scores with causal
+windows ending at the lengths below. These are proxy measurements
+of tie frequency. The query positions come from longer contexts.
+The table shows queries taking the early exit and the largest
+verified equal-key list among them for each capture.
+
+| Last key count | P262144 rows | Largest | P811008 rows | Largest |
+|---|---:|---:|---:|---:|
+| 4096 | 377 | 3640 | 382 | 3947 |
+| 8192 | 147 | 7472 | 289 | 7850 |
+| 16384 | 24 | 15302 | 64 | 15533 |
+| 24576 | 6 | 23060 | 18 | 23242 |
+| 32768 | 0 | 0 | 8 | 31166 |
+
+On the 31166-key row, even with the second histogram ready, the
+original three remaining passes require at least 3 loads/stores for
+each scatter and 4 for each of two histogram updates per key before
+the final tie. Verification reads two words per candidate and copies
+at most 2048 IDs. At a single scalar memory operation per cycle,
+removing 12 such instructions per key represents about 277 µs at
+1.35 GHz. At 55 cycles saved per key, a slow 384-row window could
+recover about 1.27 ms. Most other layers rarely have these ties.
+
+The two-processor C++ mock matched original ordered IDs over 7000
+synthetic cases and 120996523 keys in each of two scatter modes.
+It included single differing keys at the beginning, middle and last
+two positions. All 3840 proxy rows agreed with the original order
+and a stable CPU sort for the winner set. The 71162792-score suffix
+suite retained identical IDs and hashes. The device option
+`--compare-repeat-exit` reuses identical inputs for both selectors
+and checks the full outputs and rank-local IDs against the control.

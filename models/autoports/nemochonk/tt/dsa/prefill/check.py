@@ -113,6 +113,7 @@ def run(
     split_direct,
     split_suffix,
     implicit_first,
+    repeat_exit,
     short_direct,
     prefetch_index,
     scan_profile,
@@ -320,6 +321,7 @@ def run(
         parallel_select=parallel_select,
         split_suffix=split_suffix,
         implicit_first=implicit_first,
+        repeat_exit=repeat_exit,
         dual_sender=dual_sender,
         fast_scatter=fast_scatter,
         share_short=share_short,
@@ -533,6 +535,7 @@ def run(
             or tiled_scan
             or parallel_select
             or split_suffix
+            or repeat_exit
             or dual_sender
             or fast_scatter
             or share_short
@@ -677,10 +680,14 @@ def check_case(mesh, args, ckpt, path):
         assert a.global_cutoff
         a.check_transport = True
     configurations = (False, True) if a.compare_fast_cutoff else (a.fast_cutoff,)
-    cases = [(*test, active) for test in tests for active in configurations]
+    if a.compare_repeat_exit:
+        assert a.parallel_select or a.split_suffix or a.screen_rows
+        a.check_transport = True
+    repeats = (False, True) if a.compare_repeat_exit else (a.repeat_exit,)
+    cases = [(*test, active, repeat) for test in tests for active in configurations for repeat in repeats]
     for p in a.prefix:
         state = torch.get_rng_state()
-        for global_cutoff, spaced_cutoff, adaptive_compact, fast_tiles, fast_cutoff in cases:
+        for global_cutoff, spaced_cutoff, adaptive_compact, fast_tiles, fast_cutoff, repeat_exit in cases:
             torch.set_rng_state(state)
             print(
                 "layer",
@@ -695,6 +702,8 @@ def check_case(mesh, args, ckpt, path):
                 spaced_cutoff,
                 "adaptive",
                 adaptive_compact,
+                "repeat exit",
+                repeat_exit,
                 "fast tiles",
                 fast_tiles,
                 flush=True,
@@ -753,6 +762,7 @@ def check_case(mesh, args, ckpt, path):
                 a.split_direct,
                 a.split_suffix,
                 a.implicit_first,
+                repeat_exit,
                 a.short_direct,
                 a.prefetch_index,
                 a.scan_profile,
@@ -884,6 +894,8 @@ def main():
     parser.add_argument("--split-kv", action="store_true")
     parser.add_argument("--split-suffix", action="store_true")
     parser.add_argument("--implicit-first", action="store_true")
+    parser.add_argument("--repeat-exit", action="store_true")
+    parser.add_argument("--compare-repeat-exit", action="store_true")
     parser.add_argument("--split-direct", action="store_true")
     parser.add_argument("--short-direct", action="store_true")
     parser.add_argument("--prefetch-index", action="store_true")
