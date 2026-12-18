@@ -5,6 +5,8 @@
 #include "api/dataflow/dataflow_buffer.h"
 #if defined(TRISC_PACK) && defined(__riscv_vector)
 #include <riscv_vector.h>
+#elif defined(TRISC_PACK)
+#error "RVV support missing"
 #endif
 
 void kernel_main() {
@@ -14,7 +16,7 @@ void kernel_main() {
     const uint32_t ptr = src.get_tile_address(0);
 #if defined(TRISC_PACK) && defined(__riscv_vector)
     const float* input = reinterpret_cast<const float*>(ptr);
-    float* result = reinterpret_cast<float*>(out.get_write_ptr());
+    float* result = reinterpret_cast<float*>(out.get_write_ptr() << 4);
     for (uint32_t i = 0; i < 1024;) {
         size_t vl = __riscv_vsetvl_e32m4(1024 - i);
         auto x = __riscv_vle32_v_f32m4(input + i, vl);
