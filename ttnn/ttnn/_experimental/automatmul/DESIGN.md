@@ -14990,6 +14990,18 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **PV-1: closed on QB2 by L1SAT (§2.43 L1SAT, 291402: 0.951 / 0.968 / 0.793 / 0.761 of tt).** On Galaxy d 128 is closed (0.823 / 0.854, 291793) but d 64 is not:
   **PV-1g (open)**: S 1024 1.081 (the default's tie on the 12 x 10 grid; BL1_COL forced 0.956), S 4096 1.016 (BL1_COL
   forced the same). Next: price the tie (the variant the bound cannot separate) and a Galaxy d 64 probe round.
+- **L1SAT-2 (2026-12-18, §2.43 L1SAT; coordinator: accepted with the merge of 8d88859d5d1, open): the moves slower than
+  before.** Old (the shared branch's pick) -> new (L1SAT's), forced in the same job, sustained us; every new pick is
+  below tt-metal's best (the sweep). QB2 291792: P V 32 heads S 128 d 64 il 2.903 -> 2.991 (1.030); P V 8 heads S 1024
+  d 128 il 5.849 -> 6.281 (1.074); P V 8 heads S 128 d 64 il 2.317 -> 2.376 (1.025); P V 8 heads S 256 d 64 il 2.713 ->
+  2.800 (1.032); Q K^T 32 heads S 256 d 128 il 4.746 -> 4.797 (1.011); Q K^T 32 heads S 256 d 64 il 3.491 -> 3.550
+  (1.017); Q K^T 32 heads S 4096 d 128 il 40.156 -> 41.559 (1.035); Q K^T 8 heads S 1024 d 128 il 4.772 -> 4.853
+  (1.017); Q K^T 8 heads S 1024 d 64 il 3.497 -> 3.581 (1.024); Q K^T 8 heads S 256 d 128 il 2.922 -> 2.979 (1.020).
+  Galaxy 291793: P V 32 heads S 128 d 64 il 2.910 -> 3.056 (1.050); P V 8 heads S 1024 d 128 il 6.075 -> 6.401 (1.054);
+  P V 8 heads S 128 d 64 il 2.324 -> 2.367 (1.019); Q K^T 32 heads S 256 d 128 il 4.944 -> 5.021 (1.016); Q K^T 32 heads
+  S 256 d 64 il 3.473 -> 3.576 (1.030); Q K^T 32 heads S 4096 d 128 il 46.132 -> 46.375 (1.005); Q K^T 8 heads S 1024
+  d 64 il 3.473 -> 3.598 (1.036); Q K^T 8 heads S 256 d 128 il 2.928 -> 3.042 (1.039). The bound prices these within
+  its 0.79-1.10 band and picks by it; the misses are L1SAT-1 (bytes in flight) and the column-major ties.
 - **NWT-3b: closed by PV (§2.43 PV, 2026-12-17).** The "10 B/cycle per NoC1 reader" was the shared row link of readers
   on one grid row (NoC1 routes Y then X); the batched L1 program now swaps its NoCs where that prices lower (BL1_N0), and
   RD1_L1 is gone. The original entry: the NoC1 RISC's L1 reads at ~10 B/cycle per reader (RD1_L1, Measured), half the
