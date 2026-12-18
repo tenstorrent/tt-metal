@@ -521,11 +521,16 @@ struct TinyK {
 const TinyK* tiny_tab(const std::string& dtype, const std::string& fid, uint32_t th) {
     static const std::map<std::tuple<std::string, std::string, uint32_t>, TinyK> tab = [] {
         std::map<std::tuple<std::string, std::string, uint32_t>, std::array<std::vector<Point>, 3>> raw{
-            {{"bf16", "HiFi4", 8}, {{{{0.582, 0.530}}, {{0.640, 0.541}, {0.646, 0.539}}, {{0.646, 0.490}}}}},
-            {{"bf16", "HiFi4", 16}, {{{{0.570, 0.759}}, {}, {{0.619, 0.775}}}}},
-            {{"bf8", "HiFi2", 8}, {{{{0.436, 0.428}}, {{0.627, 0.556}}, {{0.627, 0.516}}}}},
-            {{"bf8", "HiFi2", 16}, {{{}, {{0.577, 0.807}}, {}}}},
-            {{"bf4", "LoFi", 8}, {{{}, {{0.399, 0.416}}, {}}}}};
+            // TINY5: QB2 294927 (qb2-120-p03t06 dies 0 / 2, 88 / 110 cores) merged: a class's k is the mean of the two
+            // platforms' means where both measured it (they agree within 1-5 %: QB2 0.559 / 0.550 / 0.559 / 0.500 vs
+            // Galaxy 0.530 / 0.539 / 0.541 / 0.490 at 8 rows bf16), the one platform's mean where only one did (QB2's
+            // censored 8-row bf8 1x1 points dropped; Galaxy had no 16-row 1x4 bf16, 16-row bf8 1x1 / 4x1, 16-row bf4)
+            {{"bf16", "HiFi4", 8}, {{{{0.582, 0.545}}, {{0.640, 0.550}, {0.646, 0.545}}, {{0.646, 0.495}}}}},
+            {{"bf16", "HiFi4", 16}, {{{{0.570, 0.773}}, {{0.619, 0.848}}, {{0.619, 0.791}}}}},
+            {{"bf8", "HiFi2", 8}, {{{{0.436, 0.428}}, {{0.627, 0.558}}, {{0.627, 0.522}}}}},
+            {{"bf8", "HiFi2", 16}, {{{{0.435, 0.659}}, {{0.577, 0.818}}, {{0.577, 0.815}}}}},
+            {{"bf4", "LoFi", 8}, {{{}, {{0.399, 0.416}}, {}}}},
+            {{"bf4", "LoFi", 16}, {{{}, {{0.395, 0.635}}, {{0.331, 0.555}}}}}};
         std::map<std::tuple<std::string, std::string, uint32_t>, TinyK> out;
         for (auto& [k, c] : raw) {
             TinyK t;
