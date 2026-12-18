@@ -53,7 +53,7 @@ def reduce_log(path: Path):
             assert x["mode"] == mode and len(samples) == x["iteration"]
             samples.append(x["cycles"])
         if x["kind"] == "checked":
-            assert x["mode"] == mode and x["rows"] == (mode in ("waits", "real"))
+            assert x["mode"] == mode and x["rows"] == (mode in ("waits", "real", "whole", "seven", "four"))
             a = np.array(samples) / MHZ
             assert a.shape == (12, 32, 6) and a.min() >= 0
             total = a.sum(axis=2)

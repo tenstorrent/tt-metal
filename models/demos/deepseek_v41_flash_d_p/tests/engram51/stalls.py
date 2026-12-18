@@ -120,10 +120,38 @@ def measure_waits(r, s):
 
 
 def configure(mode, patch):
-    assert mode in MODES + FOLLOW
+    assert mode in MODES + FOLLOW + ("whole", "seven", "four")
     if mode == "real":
         return
     r, s = ed._READER, ed._SEND
+    if mode in ("whole", "seven", "four"):
+        # Preserve original addresses and contents. Split within each 13-row page.
+        # Never reuse a header before the earlier payload has left local SRAM.
+        cap = {"whole": 13, "seven": 7, "four": 4}[mode]
+        s = patch_once(s, "for (uint32_t j = 0; j < previous;", "uint32_t serial=0; for (uint32_t j = 0; j < previous;")
+        begin = s.index("const uint32_t index = (j / RPP) % NH;")
+        end = s.index("} else {", begin)
+        s = (
+            s[:begin]
+            + """
+                        constexpr uint32_t cap=MAX_FRAGMENT;
+                        for (uint32_t i=0; i<n; i+=cap) {
+                            const uint32_t index=serial%NH;
+                            if (serial && !index) {noc_async_writes_flushed();}
+                            ++serial;
+                            const uint32_t bytes=(n-i<cap?n-i:cap)*STAGE_BYTES;
+                            auto packet=row_headers[index];
+                            packet->to_noc_unicast_write(NocUnicastCommandHeader{IB.get_noc_addr(page,i*STAGE_BYTES)},bytes);
+                            conn.wait_for_empty_write_slot();
+                            conn.send_current_slot_non_blocking(src+i*STAGE_BYTES,bytes,reinterpret_cast<uint32_t>(packet));
+                        }
+                    """.replace(
+                "MAX_FRAGMENT", str(cap)
+            )
+            + s[end:]
+        )
+        patch.setattr(ed, "_SEND", s)
+        return
     if mode == "waits":
         r, s = measure_waits(r, s)
     else:
@@ -255,7 +283,7 @@ def diagnose(mesh, lookup, inputs, load, mode, collect, read_shards, emit):
         import torch
 
         assert not any(map(any, lookup.read_status()))
-        if mode in ("real", "waits"):
+        if mode in ("real", "waits", "whole", "seven", "four"):
             for layer in (1, 14):
                 assert torch.equal(collect(lookup.out[layer]), load("first" + str(layer))["rows"])
 
@@ -297,6 +325,6 @@ def diagnose(mesh, lookup, inputs, load, mode, collect, read_shards, emit):
                 assert sum(r[4] for r, _ in metrics) == 5120 * 48
                 emit("waits", iteration=i, metrics=metrics)
         check()
-        emit("checked", mode=mode, rows=mode in ("real", "waits"))
+        emit("checked", mode=mode, rows=mode in ("real", "waits", "whole", "seven", "four"))
     finally:
         ttnn.release_trace(mesh, trace)
