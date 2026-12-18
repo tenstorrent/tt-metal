@@ -6,7 +6,7 @@
 // Twice (once for the mean, once for the variance) every core unicasts its Ht-tile partial into its
 // own slot of the ROOT's gather buffer and bumps a semaphore there. The root waits for all
 // num_cores arrivals, then publishes the whole gather buffer to its compute kernel in one push.
-// That is `reduce_root_mcast` from ttnn/ttnn/operations/examples/tensix_all_reduce: all fan-in to
+// That is `reduce_root_mcast` from tt_metal/third_party/tt_ops_code_gen/examples/tensix_all_reduce: all fan-in to
 // one core, all the reduction work on that core. See the host file for why this op stays on that
 // shape and where to look if the shard grid grows.
 //
