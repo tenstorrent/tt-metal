@@ -9,8 +9,8 @@ import torch
 class Packed:
     segment = 128
     pack_gdp = os.getenv("NEMO_PACK_GDP") == "1"
-    pack_head = False
-    pack_dsa = False
+    pack_head = os.getenv("NEMO_PACK_HEAD") == "1"
+    pack_dsa = os.getenv("NEMO_PACK_DSA") == "1"
     cold = ()
     pack_mixed = os.getenv("NEMO_PACK_MIXED") == "1"
 

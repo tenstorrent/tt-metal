@@ -35,6 +35,19 @@ def interleave_options(parser):
         "--dual", action=argparse.BooleanOptionalAction, help="Split routed expert tiles into BFP4_B and BFP2_B"
     )
     parser.add_argument(
+        "--batch-unpack",
+        action=argparse.BooleanOptionalAction,
+        help="Unpack both expert projections one full stripe at a time in batched split decode",
+    )
+    parser.add_argument(
+        "--pack-dsa",
+        action=argparse.BooleanOptionalAction,
+        help="Run packed attention on groups of four independent 128-row prompts",
+    )
+    parser.add_argument(
+        "--pack-head", action=argparse.BooleanOptionalAction, help="Project packed last-token states together"
+    )
+    parser.add_argument(
         "--bf16-million",
         action=argparse.BooleanOptionalAction,
         help="Use BF16 KV for a single million-token sequence with --dual",
@@ -150,6 +163,10 @@ def options(argv=None):
         parser.error("--shadow-v requires the real model")
     if args.dual and args.standin:
         parser.error("--dual requires the real model")
+    if args.batch_unpack and not args.dual:
+        parser.error("--batch-unpack requires --dual")
+    if (args.pack_head or args.pack_dsa) and not args.pack_prefill:
+        parser.error("--pack-head and --pack-dsa require short prompt packing")
     if args.bf16_million and not args.dual:
         parser.error("--bf16-million requires --dual")
     if args.pack_gdp and not args.pack_prefill:
@@ -220,6 +237,7 @@ def weight_environment(args):
         **shared_environment(args),
         NEMO_SHADOW_V=str(int(bool(args.shadow_v))),
         NEMO_DUAL=str(int(bool(args.dual))),
+        NEMO_BATCH_UNPACK=str(int(bool(args.batch_unpack))),
         NEMO_BF16_MILLION=str(int(bool(args.bf16_million))),
     )
 
@@ -253,6 +271,8 @@ def command(args, directory):
         **weight_environment(args),
         "NEMO_PACK_PREFILL": str(args.pack_prefill),
         "NEMO_PACK_GDP": str(int(bool(args.pack_gdp))),
+        "NEMO_PACK_DSA": str(int(bool(args.pack_dsa))),
+        "NEMO_PACK_HEAD": str(int(bool(args.pack_head))),
         "NEMO_PACK_MIXED": str(int(bool(args.pack_mixed))),
         "NEMO_PREFILL_256": str(int(args.prefill_256)),
         "NEMO_PREFILL_1024": str(int(args.prefill_1024)),

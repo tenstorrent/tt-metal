@@ -126,7 +126,8 @@ class Group:
         if alias:
             assert striped and reuse
         dual = layer.dual and role != SHARED
-        stripe_unpack = role != SHARED and layer.stripe_unpack & (1 if up else 2)
+        mask = layer.stripe_unpack if layer.batch_unpack is None else layer.batch_unpack
+        stripe_unpack = role != SHARED and mask & (1 if up else 2)
         if stripe_unpack:
             assert layer.input_groups and reuse and layer.expert_phases == 2
             assert not dual or layer.fast_dual

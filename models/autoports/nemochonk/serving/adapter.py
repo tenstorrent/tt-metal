@@ -91,6 +91,7 @@ def configure_weights():
         from ..tt.moe.prompt.grouped import Pipeline
 
         split_experts(Model, MoE, Pipeline, Prompt, bf16_million=os.getenv("NEMO_BF16_MILLION") == "1")
+        MoE.batch_unpack = 3 if os.getenv("NEMO_BATCH_UNPACK") == "1" else 0
 
 
 def verify_weights(model):

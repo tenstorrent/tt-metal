@@ -3,10 +3,12 @@
 
 import argparse
 import importlib
+import io
 import json
 import os
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -64,6 +66,20 @@ class TestDispatch(unittest.TestCase):
             self.assertEqual(child["NEMO_SHADOW_V"], str(int("--shadow-v" in extra)))
             self.assertEqual(child["NEMO_DUAL"], str(int("--dual" in extra)))
 
+    def test_batched_launch(self):
+        from . import sweep
+
+        extra = ["--pack-dsa", "--pack-head", "--batch-unpack"]
+        for key in extra:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(["--pack-prefill", "0", "--no-dual", key])
+        config = options(["--users", "16", "--dual", "--pack-prefill", "16", *extra])
+        self.assertTrue(set(extra).issubset(sweep.flags(config)))
+        with TemporaryDirectory() as tmp:
+            env, _ = command(config, tmp)
+        for key in extra:
+            self.assertEqual(env["NEMO_" + key[2:].upper().replace("-", "_")], "1")
+
     def test_weight_configuration(self):
         from . import adapter, shadow
 
@@ -82,13 +98,21 @@ class TestDispatch(unittest.TestCase):
         }
         with (
             patch.dict(sys.modules, modules),
-            patch.dict(os.environ, NEMO_SHADOW_V="1", NEMO_DUAL="1", NEMO_BFP8_W1="2", NEMO_PROTECT_SHARED="1"),
+            patch.dict(
+                os.environ,
+                NEMO_SHADOW_V="1",
+                NEMO_DUAL="1",
+                NEMO_BATCH_UNPACK="1",
+                NEMO_BFP8_W1="2",
+                NEMO_PROTECT_SHARED="1",
+            ),
             patch.object(shadow, "verify") as verify_shadow,
             patch.object(adapter, "verify_shared") as verify_shared,
         ):
             adapter.configure_weights()
             self.assertEqual(prefill.gdp_mode, shadow.MODE)
             self.assertTrue(gdp.protect_v and gdp.shadow_v and gdp.pace_output and moe.dual)
+            self.assertEqual(moe.batch_unpack, 3)
             self.assertEqual((moe.dual_phases, pipe.phases, pipe.balance), (2, 2, 0))
             model = object()
             adapter.verify_weights(model)

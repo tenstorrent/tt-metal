@@ -1,4 +1,4 @@
-Current item: Align offline warmup with the launch sampler and retry the million-token prompt | Started 2026-12-18T19:53:27Z | Next: Measure B16 digit ingestion and KV overlap | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
+Current item: Exercise batched expert unpack and packed DSA and vocabulary on the launcher | Started 2026-12-18T19:54:55Z | Next: Check seeded routes and the cold prompt sweep | B1 32768 decode DRAM utilization: 68.224% forward, 68.190% sampled (1797621945, protected W1)
 
 # NemoChonk Nano 95B A7B on QB2
 
@@ -1984,3 +1984,7 @@ Bound 0.05 h estimate, 0.028 h elapsed. 1797617615 prefix 811008, mean index 18.
 19:53 UTC. Both lookup modes tested with ASan and UBSan on 524288 random and signed-zero scores each, all ordered keys, bins and explicit positions exact. Both endpoints of every worker lane at all counts 2049–131072 reconstructed, elapsed 0.021 h. 1797623496 dual split L61 output relative error 0.00130, exact route, final routed output relative error 0.00506. 1797623365 P1044480 27.258 µs/query.
 
 1797623515 failed in 0.018 h during adapter initialization before prompt dispatch. The launch plan requests on-device first-token sampling. The offline helper hardcoded its warmup capability to false even when the adapter advertised true. Use the advertised capability for warmup, as the plugin does. Preserve the sampler assertion, return full logits to the offline measurement without passing sampling parameters. Estimated 0.04 h fix, actual 0.005 h, 0.27 h device retry.
+
+19:54 UTC. 1797623581 whole-stripe unpack L5/L27 at B16 took 553.007/550.820 µs control, 514.782/512.350 W2, 562.915/553.960 W1, 500.352/482.366 both. Exact rank outputs, IDs and weights. Removing per-tile unpack work in both projections saves 52.655/68.454 µs, more than projected for W2 alone, and the gain depends on both. The 28-layer estimate is 1.70 ms/step. Launcher integration and host tests 0.09 h estimated, device checks 0.09 h including B2/4/8. Keep B1 unchanged until measured. Also expose the independent packed DSA and output projection controls to isolate cold HTTP effects. Use conditional flags with no dtype or phase change.
+
+19:55 UTC. 0.020 h for launcher changes. The initial negative launch test inherited automatic 16-way packing. Explicitly disable packing and split mode for the rejection cases. 190 CPU checks and 7 image checks pass. 1797623598, two-phase control / tiled / shared ahead / both 9633.8 / 9533.7 / 9600.2 / 9610.5 µs L5 and 9664.8 / 9643.1 / 9681.9 / 9707.7 L27. Only tiled wins on both. Upper bound 22 ms on T32768. Combine with a faster routed path before measuring the entire prompt again.
