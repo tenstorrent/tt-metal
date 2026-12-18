@@ -590,7 +590,7 @@ class Gemma4Prefill:
         a = ttnn.multiply(
             g,
             u,
-            input_tensor_a_activations=None if self.gelu_fused else [self.gelu_act],
+            input_tensor_a_activations=[] if self.gelu_fused else [self.gelu_act],
             memory_config=DRAM,
         )
         ttnn.deallocate(g)
