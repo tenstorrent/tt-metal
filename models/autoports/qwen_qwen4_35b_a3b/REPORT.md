@@ -478,10 +478,13 @@
 - 22:23Z QSA compact block list, valid re-measure (frozen efac9108c01, ROUTES=text 124.5 experts/layer, aliased
   pages, B=32, interleaved ×2): 32K **49.21 ms** (PLIST=0: 51.93 ms; −2.72 ms = 10 layers × the unit −267 µs), DRAM util
   0.523; 4K **45.74 ms** (no change), util 0.537. These replace the 23:40 B=32 numbers.
-- 22:28Z not built, with reason: token-contiguous K/V layout (one 2 KB read per 4-token block). Bound before the
-  compact block list was −426 µs per B=32 32K QSA program; measured after it with the exact read pattern (QSA_XREAD2K)
-  −5 µs (B=1 0), because the read-issue stall it targeted is gone and the K/V phase is now compute-bound; it would
-  also add a tilize on the same core and 16–20 h across prefill, decode and tooling (docs/QSA_LAYER.md, r76).
+- 22:28Z not built, with reason (bound corrected 23:30Z): token-contiguous K/V layout (one 2 KB read per 4-token
+  block). Measured with the exact read pattern on every read path (QSA_XREAD2K, r80): −325 µs per QSA program at
+  B=32 32K (−3.3 ms/step), −213 at B=32 4K (−2.1 ms), −15 / −10 µs at B=1 32K / 4K (−0.15 / −0.10 ms), before the
+  per-chunk tilize it adds on the same, then TRISC-bound core (estimated to give back 40–70 % at B=32). The K/V reads
+  are bound by request count, not bytes. ~16–20 h across prefill, decode, serving and tooling, in the last day
+  before long evals, for a B=32-only gain: not done. (An earlier bound of ≈ 0 missed the coalesced read path.)
+  Stateful NOC reads (QSA_KVSTATE, bit-identical) recover −86 µs per program at B=32 (≈ −0.85 ms/step), on for B ≥ 22.
 - 22:38Z decode at 262144 context works with QSA_STREAM=1 (fixed-size per-core candidate window; r77): B=1 CTX
   200000 12.78 ms, 262000 13.15 ms; B=32 (ROUTES=text, aliased pages) 61.69 / 65.25 ms; finite, no hang. The
   window costs +2.05 ms/step at B=32 32K (+4.2 %; B=1 +0.04 ms), so it is enabled at build time only when
