@@ -34,10 +34,15 @@ Five full scoring passes cost ~5x the scoring floor at HiFi4 (at 1M: ~0.3 s per 
 key once:
 - passes 1-4 over 1 in 16 key tiles (`STRIDE`): the exact 16-bit key of rank 2 x 2048 x (sample / positions) in the
   sample (rows with <= 2048 nd positions: every key is a candidate);
-- pass 6: full scoring, keys >= that sampled threshold are candidates: (local key index, 16-bit key) appended per row
-  (<= CAPQ = 6144 per chip), 256-bin histogram of key >> 8 per row (expected ~4096 candidates per row);
-- `sel_resolve.cpp` (BRISC only): phase 1 = high byte from the all-gathered histograms, low-byte histogram of the own
-  candidates in it; phase 2 = threshold key and tie quota per chip, selection, union records (as pass 5).
+- pass 6: full scoring, keys >= that sampled threshold are candidates: (local key index, 32-bit order key of the fp32
+  score) appended per row (<= CAPQ = 6144 per chip), 256-bin histogram of key >> 24 per row (~4096 candidates per row
+  expected);
+- `sel_resolve.cpp` (BRISC only), 4 rounds of 8 bits: phases 1-3 = the prefix from the all-gathered histograms, the
+  next byte's histogram over the own candidates with that prefix; phase 4 = threshold key and tie quota per chip,
+  selection, union records (as pass 5).
+- why 32 bits: a 16-bit key is the bf16 of the score; on the test data the 2048th score sits near -0.3 where one key
+  step is 2.4e-3, so ties in the 16-bit key broke the 1e-3 fp32 margin (card run sp_t7: 13 of 512 rows at 1.87e-3).
+  The 5-pass fallback still selects on 16-bit keys.
 - exactness: the candidates hold the mesh top-2048 iff every row has >= 2048 candidates (or all its keys) and no
   list overflowed; phase 1 flags any other query tile and the host then runs the 5-pass indexer for the chunk.
 

@@ -1,0 +1,156 @@
+"""Shape-stable MQA prefill (NEMOCHONK_PREFILL_P0_BUCKETS=1, stable.py) on one card: no new programs per start
+position, and the same output and caches as the default path.
+
+Per case "p0+n": the prefix [0, p0) is filled by the default path; a warm-up continuation at another start p0w with
+the same buckets (chunk rows, key bucket, shift family) runs with the flag on; then the measured continuation (p0, n):
+  (a) flag on: program-cache entries added must be 0;
+  (b) padded == unpadded: y (per-chip partials summed) and the caches of [0, p0 + n) vs the flag-off call
+      (y PCC >= 0.9999; caches max|diff| within test_mqa_prefill's chunked-vs-one bounds);
+  timing: the flag-on call (warm) vs the flag-off call run twice (first = compile, second = warm), per layer.
+Run: python -m models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill.test_p0_buckets
+     [cases...]  (LANE=card snapjob; default cases are the lead's served-turn list plus unaligned ones)
+"""
+import os
+import sys
+import time
+
+import torch
+
+import ttnn
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import ckpt
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt import common as CM
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.gdp.chunked import reserve_decode_l1
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.model import PREFILL_BUCKETS
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import cache as C
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import golden as G
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa import prefill as P
+from models.autoports.mistralai_nemochonk_nano_95b_a7b_preview.tt.mqa.sparse_prefill import stable
+
+FLAG = "NEMOCHONK_PREFILL_P0_BUCKETS"
+
+
+def pcc(a, b):
+    a, b = a.flatten().double(), b.flatten().double()
+    return float(torch.corrcoef(torch.stack([a, b]))[0, 1])
+
+
+def entries(mesh):
+    f = getattr(mesh, "num_program_cache_entries", None)
+    return f() if f else -1
+
+
+def t0_bucket(n):
+    for b in PREFILL_BUCKETS:
+        if n <= b:
+            return b
+    return (n + 2047) // 2048 * 2048
+
+
+def family(p0, n, nd):
+    """What the stable path's shapes depend on: chunk rows, shift family, key bucket."""
+    T0 = t0_bucket(n)
+    a = p0 % 32
+    T = T0 if (a == 0 or a + n <= T0) else T0 + 32
+    R = min(1024, max(32, (T // nd + 31) // 32 * 32))
+    Tp = (T + nd * R - 1) // (nd * R) * (nd * R)
+    return (T0, a > 0, T, stable.key_bucket(p0 - a + Tp))
+
+
+def warm_start(p0, n, nd):
+    """Another start with the same family (and a different a when unaligned)."""
+    f = family(p0, n, nd)
+    for d in list(range(32, p0, 32)) + list(range(1, p0)):
+        q = p0 - d
+        if q > 0 and family(q, n, nd) == f and (p0 % 32 == 0 or q % 32 != p0 % 32):
+            return q
+    return None
+
+
+def main():
+    cases = sys.argv[1:] or ["1024+128", "2048+128", "3072+300", "5120+640", "6144+2000", "9000+700", "3037+263",
+                             "32768+1000", "49152+2000"]
+    cases = [tuple(int(x) for x in c.split("+")) for c in cases]
+    blk = [b for b in ckpt.blocks() if b.mixer == "mqa"][0]
+    W = G.load_weights(blk)
+    mesh = CM.open_mesh()
+    l1_guard = reserve_decode_l1(mesh)  # noqa: F841 (decode residents' top 320 KB)
+    nd = int(mesh.shape[1])
+    fails = []
+    try:
+        w = P.prepare_mqa_weights(mesh, blk)
+        total = max(p + n for p, n in cases)
+        B = C.block_size_for(nd)
+        nb = (total + B - 1) // B + 8
+        caches = C.allocate(mesh, nb)
+        pt_row = torch.randperm(nb, generator=torch.Generator().manual_seed(5))[: (total + B - 1) // B].tolist()
+        h_all = G.synthetic_h(W, total, seed=11).bfloat16()
+
+        def run(p0, n, flag):
+            os.environ[FLAG] = flag
+            T0 = t0_bucket(n)
+            hp = torch.zeros(T0, 3072, dtype=torch.bfloat16)
+            hp[:n] = h_all[p0:p0 + n]
+            hd = ttnn.from_torch(hp.reshape(1, 1, T0, 3072), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                 device=mesh, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            ttnn.synchronize_device(mesh)
+            t = time.perf_counter()
+            y = P.mqa_prefill(w, hd, caches, pt_row, p0, n)
+            ttnn.synchronize_device(mesh)
+            dt = (time.perf_counter() - t) * 1e3
+            yt = sum(ttnn.to_torch(x).float() for x in ttnn.get_device_tensors(y)).reshape(T0, 3072)[:n]
+            ttnn.deallocate(y)
+            ttnn.deallocate(hd)
+            return yt, dt
+
+        def cache_rows(n_rows):
+            os.environ[FLAG] = "0"
+            ptt = C.page_table_tensor(mesh, pt_row)
+            n32 = (n_rows + 31) // 32 * 32
+            kv = ttnn.to_torch(ttnn.get_device_tensors(C.gather_kv(mesh, caches, ptt, n_rows))[0]).float()
+            ki = ttnn.to_torch(ttnn.get_device_tensors(C.gather_idx(mesh, caches, ptt, n32))[0]).float()[0, 0, :n_rows]
+            return kv, ki
+
+        filled = 0
+        for p0, n in sorted(cases):
+            # prefix [filled, p0) by the default path, chunks <= 8192
+            while filled < p0:
+                m = min(8192, p0 - filled)
+                run(filled, m, "0")
+                filled += m
+            q = warm_start(p0, n, nd)
+            tag = f"{p0}+{n}"
+            if q is None:
+                print(f"RES {tag}: no warm-up start with the same buckets", flush=True)
+                fails.append(f"{tag} warm")
+                continue
+            run(q, n, "1")  # warm-up (rewrites [q, q + n) with the same rows)
+            e0 = entries(mesh)
+            y1, t1 = run(p0, n, "1")
+            e1 = entries(mesh)
+            c1 = cache_rows(p0 + n)
+            y0, t0c = run(p0, n, "0")
+            y0b, t0 = run(p0, n, "0")
+            c0 = cache_rows(p0 + n)
+            filled = max(filled, p0 + n)
+            p_ = pcc(y1, y0)
+            r_ = float((y1 - y0).norm() / y0.norm())
+            dkv, dki = float((c1[0] - c0[0]).abs().max()), float((c1[1] - c0[1]).abs().max())
+            fam = family(p0, n, nd)
+            print(f"RES {tag} (warm-up at {q}; T0 {fam[0]} T {fam[2]} Lb {fam[3]}): new programs {e1 - e0}; "
+                  f"y pcc {p_:.6f} rel {r_:.2e}; caches max|diff| kv {dkv:.3g} kI {dki:.3g}", flush=True)
+            print(f"TIME {tag}: per layer stable {t1:.1f} ms | default warm {t0:.1f} ms, first call {t0c:.1f} ms",
+                  flush=True)
+            if e1 - e0 != 0:
+                fails.append(f"{tag} new programs {e1 - e0}")
+            # caches: as test_mqa_prefill's chunked-vs-one bound (matmul blocking may differ with the row count)
+            if not (p_ >= 0.9999) or dkv > 0.01 * float(c0[0].abs().max()) or dki > 0.05:
+                fails.append(f"{tag} pcc {p_:.6f} dkv {dkv} dki {dki}")
+    finally:
+        os.environ[FLAG] = "0"
+        CM.close_mesh(mesh)
+    print("FAILS", fails, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

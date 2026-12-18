@@ -99,6 +99,17 @@ class Indexer:
         self.cores = _grid(mesh)
         B = 32 * self.nd
         costs = [(p0 + 32 * qt) / B + 2 for qt in range(self.nqt)]
+        from . import stable
+
+        if stable.enabled():
+            # shape-stable programs: every core, ceil(nqt / ncores) tiles each (snake order over the costs)
+            nc = len(self.cores)
+            lists = [[] for _ in range(nc)]
+            for i, qt in enumerate(sorted(range(self.nqt), key=lambda q: -costs[q])):
+                r, k = divmod(i, nc)
+                lists[k if r % 2 == 0 else nc - 1 - k].append(qt)
+            self.lists = lists
+            return
         lists = _lpt(costs, len(self.cores))
         used = [i for i, lst in enumerate(lists) if lst]
         self.cores = [self.cores[i] for i in used]
